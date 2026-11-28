@@ -169,6 +169,25 @@ impl GpuEffect {
         }
     }
 
+    /// The effect as a fusible spatial [`kerf_kernel::spatial::SpatialOp`] (`Resample` or `Crop`),
+    /// when covered.
+    pub fn as_spatial_op(&self) -> Option<kerf_kernel::spatial::SpatialOp> {
+        match self {
+            Self::Op(op) => super::gpu::as_spatial_op(op),
+            Self::Kernel(_) => None,
+        }
+    }
+
+    /// Run a spatial entry fused with a trailing chain of pointwise ops in a single GPU dispatch.
+    pub fn run_spatial_fused(
+        frame: &mut kerf_gpu::Frame<'static>,
+        picture: kerf_gpu::Picture,
+        spatial: kerf_kernel::spatial::SpatialOp,
+        tail: &[kerf_kernel::fusion::PixelOp],
+    ) -> Option<kerf_gpu::Picture> {
+        super::gpu::run_spatial_fused(frame, picture, spatial, tail)
+    }
+
     /// Run a chain of fusible pointwise ops in a single fused GPU dispatch.
     pub fn run_fused(
         frame: &mut kerf_gpu::Frame<'static>,

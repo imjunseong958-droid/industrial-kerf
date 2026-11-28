@@ -317,3 +317,185 @@ fn eval_fused_matches_sequential_evaluation() {
         }
     }
 }
+
+#[test]
+fn spatial_fusion_pullback_box_and_crop_cancel_gauge_and_match_sequential() {
+    use kerf_kernel::spatial::{
+        compile_spatial, eval_spatial_fused, SpatialEntry, SpatialOp, SpatialSignature,
+    };
+
+    let tail_kinds = vec![
+        OpKind::BrightnessContrast,
+        OpKind::Gamma,
+        OpKind::AscCdl,
+        OpKind::ColorBalance,
+    ];
+    let tail_ops = vec![
+        PixelOp::BrightnessContrast { br: 0.04, co: 1.12 },
+        PixelOp::Gamma { g: 1.08 },
+        PixelOp::AscCdl {
+            slope: [1.06, 0.98, 0.92],
+            offset: [0.02, -0.01, 0.01],
+            power: [1.04, 1.0, 0.96],
+            sat: 1.12,
+        },
+        PixelOp::ColorBalance {
+            shadows: [0.04, -0.02, 0.01],
+            middles: [0.01, 0.02, -0.03],
+            highlights: [-0.01, 0.01, 0.03],
+            preserve: true,
+        },
+    ];
+
+    for entry in [
+        SpatialEntry::Pullback,
+        SpatialEntry::BoxStencil {
+            vertical: false,
+            repeat: true,
+        },
+        SpatialEntry::BoxStencil {
+            vertical: true,
+            repeat: false,
+        },
+        SpatialEntry::Crop,
+    ] {
+        let sig = SpatialSignature {
+            entry,
+            tail: tail_kinds.clone(),
+        };
+        let compiled = compile_spatial(&sig);
+        // 4 sRGB-space tail ops have 3 adjacent boundaries × 3 channels = 9 redundant conversions
+        // that must cancel in the SSA graph even when fused behind a spatial entry stage.
+        assert!(
+            compiled.stats.gauge_cancellations >= 9,
+            "entry {entry:?}: expected >= 9 gauge cancellations, got {:?}",
+            compiled.stats
+        );
+        let fn_start = compiled
+            .wgsl
+            .find("fn fused(")
+            .expect("fused entry present");
+        let body = &compiled.wgsl[fn_start..];
+        assert_eq!(
+            body.matches("lin_to_srgb(").count(),
+            3,
+            "{entry:?}:\n{body}"
+        );
+        assert_eq!(
+            body.matches("srgb_to_lin(").count(),
+            3,
+            "{entry:?}:\n{body}"
+        );
+    }
+
+    // Verify CPU fused evaluation matches sequential (spatial -> pointwise) identically.
+    let (w, h) = (16usize, 12usize);
+    let mut img = vec![[0.0f32; 4]; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let a = if (x + y) % 7 == 0 { 0.0 } else { 0.85 };
+            img[y * w + x] = [
+                (x as f32 / w as f32) * a,
+                (y as f32 / h as f32) * a,
+                (((x * 3 + y * 5) % 17) as f32 / 16.0) * a,
+                a,
+            ];
+        }
+    }
+
+    let spatial_ops = [
+        SpatialOp::Pullback {
+            inv: [0.95, 0.08, -0.08, 0.95, 0.4, 0.2],
+            rect: [1, 15, 1, 11],
+            opacity: 0.9,
+            valid: true,
+        },
+        SpatialOp::BoxStencil {
+            radius: 2,
+            vertical: true,
+            repeat: true,
+        },
+        SpatialOp::Crop {
+            x0: 2.0,
+            x1: 14.0,
+            y0: 1.5,
+            y1: 10.5,
+            feather: 2.5,
+        },
+    ];
+    for spatial_op in spatial_ops {
+        let fused = eval_spatial_fused(&img, w, h, &spatial_op, &tail_ops);
+        let stage1 = eval_spatial_fused(&img, w, h, &spatial_op, &[]);
+        for (idx, (&f_px, &s1_px)) in fused.iter().zip(&stage1).enumerate() {
+            let seq_px = eval_fused(s1_px, &tail_ops);
+            for ch in 0..4 {
+                assert!(
+                    (f_px[ch] - seq_px[ch]).abs() < 1e-5,
+                    "spatial {spatial_op:?} px {idx} ch {ch}: fused={} seq={}",
+                    f_px[ch],
+                    seq_px[ch]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn dual_ad_autograde_recovers_cdl_grade_and_handles_edge_cases() {
+    use kerf_kernel::autograde::{
+        extract_srgb_palette, solve_cdl_match, solve_cdl_match_srgb, CdlGrade,
+    };
+
+    // Synthetic diverse linear palette transformed by a ground-truth 10-parameter ASC CDL.
+    let truth = CdlGrade {
+        slope: [1.18, 0.94, 0.82],
+        offset: [0.04, -0.02, 0.03],
+        power: [0.88, 1.05, 1.16],
+        saturation: 1.24,
+    };
+    let mut src_lin = Vec::new();
+    for i in 0..32 {
+        let r = 0.02 + 0.85 * ((i * 7) % 31) as f32 / 30.0;
+        let g = 0.02 + 0.85 * ((i * 13 + 5) % 31) as f32 / 30.0;
+        let b = 0.02 + 0.85 * ((i * 19 + 11) % 31) as f32 / 30.0;
+        src_lin.push([r.srgb_to_linear(), g.srgb_to_linear(), b.srgb_to_linear()]);
+    }
+    let dst_lin: Vec<[f32; 3]> = src_lin.iter().map(|&c| truth.apply_linear(c)).collect();
+
+    let sol = solve_cdl_match(&src_lin, &dst_lin, 40);
+    assert!(
+        sol.before_rms > 0.05,
+        "expected non-trivial initial error, got {}",
+        sol.before_rms
+    );
+    assert!(
+        sol.after_rms < 2e-3,
+        "expected Dual-AD LM solver to recover ground-truth CDL within 2e-3 sRGB RMS, got {:?}",
+        sol
+    );
+    assert!(sol.converged, "expected convergence: {sol:?}");
+
+    // Edge case: underdetermined single solid color should match cleanly with finite parameters.
+    let solid = solve_cdl_match_srgb(&[[0.35, 0.40, 0.50]], &[[0.60, 0.45, 0.30]], 30);
+    assert!(solid.after_rms < 1e-3, "solid match failed: {solid:?}");
+    for v in solid.grade.to_vec() {
+        assert!(v.is_finite(), "non-finite CDL parameter: {solid:?}");
+    }
+
+    // Palette extraction from 8-bit RGBA preserves tonal ordering and skips transparent pixels.
+    let mut rgba = Vec::new();
+    for i in 0..64u8 {
+        rgba.extend_from_slice(&[i * 4, (i * 3) % 255, 255 - i * 3, 255]);
+    }
+    rgba.extend_from_slice(&[255, 0, 0, 0]); // transparent pixel ignored
+    let palette = extract_srgb_palette(&rgba, 12);
+    assert_eq!(palette.len(), 12);
+    for pair in palette.windows(2) {
+        let l0 = 0.2126 * pair[0][0] + 0.7152 * pair[0][1] + 0.0722 * pair[0][2];
+        let l1 = 0.2126 * pair[1][0] + 0.7152 * pair[1][1] + 0.0722 * pair[1][2];
+        assert!(
+            l0 <= l1 + 1e-5,
+            "palette luma must be monotonic: {l0} > {l1}"
+        );
+    }
+}

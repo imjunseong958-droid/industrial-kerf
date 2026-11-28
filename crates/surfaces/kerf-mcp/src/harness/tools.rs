@@ -346,6 +346,9 @@ pub(super) struct LookInput {
     pub(super) takes: Option<String>,
     /// Inverse physics director for 3D `physics=dynamic|static` clips: pass `clip`, `target` (`[x, y, z]`, `x` in frame widths, `y` and `z` in frame heights), and `at` to solve the exact initial velocity so `clip` arrives at `target` under the sequence's XPBD simulation and return a ready-to-run `set` script; or pass `follow` (with optional `camera`, `offset`, `smoothing`, `fov`, `every`) to plan a smooth gimbal-lock-free $SE(3)$ tracking camera script following a simulated body. Used alone, or with `sequence` or `proposal`.
     pub(super) direct: Option<DirectInput>,
+    /// Differentiable auto-grade solver (`kerf_kernel::dual::Dual` forward-mode AD + Levenberg-Marquardt): pass `clip` (optional `at`, defaulting to the clip's midpoint) and a reference look via `targetAt` (program position) and/or `targetMedia` (media id) to solve optimal `color.asccdl` parameters (`slope`, `offset`, `power`, `saturation`) and return a ready-to-run `fx <clip> add color.asccdl …` script. Used alone, or with `sequence` or `proposal`.
+    #[serde(rename = "matchGrade")]
+    pub(super) match_grade: Option<MatchGradeInput>,
 }
 
 /// What `cuts` or `eye` is given: `true`, or an object that says more of what is asked
@@ -498,6 +501,18 @@ impl JsonSchema for CameraName {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({"type": ["string", "integer"]})
     }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = fields_unsaid)]
+pub(crate) struct MatchGradeInput {
+    pub(crate) clip: String,
+    pub(crate) at: Option<String>,
+    #[serde(rename = "targetAt")]
+    pub(crate) target_at: Option<String>,
+    #[serde(rename = "targetMedia")]
+    pub(crate) target_media: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

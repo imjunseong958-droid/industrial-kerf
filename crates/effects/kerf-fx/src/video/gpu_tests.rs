@@ -1023,3 +1023,213 @@ fn fused_pointwise_chains_match_cpu_on_gpu() {
         );
     }
 }
+
+#[test]
+fn spatial_fused_chains_translate_to_opencl_and_match_cpu_on_gpu() {
+    use kerf_kernel::fusion::OpKind;
+    use kerf_kernel::spatial::{compile_spatial, SpatialEntry, SpatialSignature};
+
+    for entry in [
+        SpatialEntry::Pullback,
+        SpatialEntry::BoxStencil {
+            vertical: false,
+            repeat: true,
+        },
+        SpatialEntry::BoxStencil {
+            vertical: true,
+            repeat: false,
+        },
+        SpatialEntry::Crop,
+    ] {
+        for tail in [
+            vec![OpKind::BrightnessContrast, OpKind::AscCdl, OpKind::Gamma],
+            vec![OpKind::Levels, OpKind::AlphaAdjust, OpKind::Invert(4)],
+        ] {
+            let sig = SpatialSignature { entry, tail };
+            let compiled = compile_spatial(&sig);
+            let kernels = kerf_gpu::written_for_opencl(&compiled.wgsl).unwrap_or_else(|why| {
+                panic!(
+                    "spatial fused {sig:?} failed OpenCL translation: {why}\n{}",
+                    compiled.wgsl
+                )
+            });
+            assert_eq!(kernels, 1, "expected 1 spatial fused kernel for {sig:?}");
+        }
+    }
+
+    let Some(gpu) = kerf_gpu::shared() else {
+        eprintln!("no GPU; skipping");
+        return;
+    };
+    let (w, h) = (96usize, 54usize);
+    let image = Image {
+        w,
+        h,
+        px: picture(w as u32, h as u32),
+    };
+    let chains: Vec<(&str, Vec<EffectInstance>)> = vec![
+        (
+            "resample (crop zoom) + grade",
+            vec![
+                effect(
+                    "crop",
+                    &[
+                        ("left", fl(15.0)),
+                        ("right", fl(10.0)),
+                        ("top", fl(12.0)),
+                        ("bottom", fl(8.0)),
+                        ("zoom", ParamValue::Bool(true)),
+                    ],
+                ),
+                effect(
+                    "brightness_contrast",
+                    &[("brightness", fl(12.0)), ("contrast", fl(18.0))],
+                ),
+                effect(
+                    "asc_cdl",
+                    &[
+                        ("r_slope", fl(1.12)),
+                        ("g_offset", fl(-0.02)),
+                        ("b_power", fl(0.92)),
+                        ("saturation", fl(1.15)),
+                    ],
+                ),
+                effect("gamma_correction", &[("gamma", fl(11.0))]),
+            ],
+        ),
+        (
+            "crop + levels + color_balance",
+            vec![
+                effect(
+                    "crop",
+                    &[
+                        ("left", fl(12.0)),
+                        ("right", fl(10.0)),
+                        ("top", fl(8.0)),
+                        ("bottom", fl(14.0)),
+                        ("feather", fl(6.0)),
+                    ],
+                ),
+                effect(
+                    "levels",
+                    &[
+                        ("in_black", fl(10.0)),
+                        ("in_white", fl(245.0)),
+                        ("gamma", fl(105.0)),
+                    ],
+                ),
+                effect(
+                    "color_balance",
+                    &[
+                        ("shadow_r", fl(12.0)),
+                        ("mid_g", fl(-8.0)),
+                        ("hi_b", fl(14.0)),
+                        ("preserve", ParamValue::Bool(true)),
+                    ],
+                ),
+            ],
+        ),
+        (
+            "gaussian + cdl + tint",
+            vec![
+                effect(
+                    "gaussian_blur",
+                    &[
+                        ("blurriness", fl(4.0)),
+                        ("repeat_edge", ParamValue::Bool(true)),
+                    ],
+                ),
+                effect(
+                    "brightness_contrast",
+                    &[("brightness", fl(8.0)), ("contrast", fl(14.0))],
+                ),
+                effect(
+                    "asc_cdl",
+                    &[
+                        ("r_slope", fl(1.08)),
+                        ("b_slope", fl(0.92)),
+                        ("saturation", fl(1.2)),
+                    ],
+                ),
+                effect(
+                    "tint",
+                    &[
+                        ("black", col(0.04, 0.02, 0.08)),
+                        ("white", col(0.96, 0.92, 0.84)),
+                        ("amount", fl(25.0)),
+                    ],
+                ),
+            ],
+        ),
+        (
+            "resample (crop zoom) + alpha_adjust",
+            vec![
+                effect(
+                    "crop",
+                    &[
+                        ("left", fl(10.0)),
+                        ("right", fl(10.0)),
+                        ("zoom", ParamValue::Bool(true)),
+                    ],
+                ),
+                effect(
+                    "alpha_adjust",
+                    &[("opacity", fl(75.0)), ("invert", ParamValue::Bool(true))],
+                ),
+            ],
+        ),
+    ];
+
+    for (name, chain) in chains {
+        let cx = cx(Tick::ZERO, 1.0);
+        let ops: Vec<FxOp> = chain
+            .iter()
+            .map(|e| FxOp::eval(e, &cx, w, h).expect("a GPU op"))
+            .collect();
+        let mut cpu = image.clone();
+        for op in &ops {
+            op.apply(&mut cpu);
+        }
+        let gpu_px = on_gpu(gpu, &image, &ops);
+        let (worst, flips) = compare(&cpu.px, &gpu_px);
+        println!("spatial fused `{name}`: worst {worst:.2e}, flips {flips:.4}");
+        assert!(
+            worst <= EXACT * 6.0 && flips <= FLIPS,
+            "spatial fused `{name}`: worst {worst:.2e}, flips {flips:.4}"
+        );
+    }
+
+    // Also test a rotated & scaled affine UV pullback (`FxOp::Resample`) fused with CDL + Gamma.
+    let rot_inv = kerf_geom::Affine::translate(w as f64 * 0.5, h as f64 * 0.5)
+        .then_apply(&kerf_geom::Affine::rotate_deg(12.0))
+        .then_apply(&kerf_geom::Affine::scale(0.88, 0.92))
+        .then_apply(&kerf_geom::Affine::translate(
+            -(w as f64) * 0.5,
+            -(h as f64) * 0.5,
+        ));
+    let rot_ops = vec![
+        FxOp::Resample(crate::video::gpufx::Resample {
+            inv: Some(rot_inv),
+            rect: [4, (w - 4) as u32, 3, (h - 3) as u32],
+            opacity: 0.85,
+        }),
+        FxOp::AscCdl {
+            slope: [1.14, 0.96, 0.88],
+            offset: [0.02, -0.01, 0.01],
+            power: [0.95, 1.02, 1.08],
+            sat: 1.18,
+        },
+        FxOp::Gamma { g: 1.1 },
+    ];
+    let mut cpu = image.clone();
+    for op in &rot_ops {
+        op.apply(&mut cpu);
+    }
+    let gpu_px = on_gpu(gpu, &image, &rot_ops);
+    let (worst, flips) = compare(&cpu.px, &gpu_px);
+    println!("spatial fused `rotated pullback + cdl + gamma`: worst {worst:.2e}, flips {flips:.4}");
+    assert!(
+        worst <= EXACT * 6.0 && flips <= FLIPS,
+        "rotated pullback + cdl + gamma: worst {worst:.2e}, flips {flips:.4}"
+    );
+}

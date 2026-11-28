@@ -5592,3 +5592,90 @@ sequence s1 rate=24 size=320x180 audio=48000
     assert_eq!(cam_applied["status"], "accepted", "{cam_applied}");
     assert_eq!(cam_applied["check"]["valid"], true, "{cam_applied}");
 }
+
+#[test]
+fn match_grade_solves_cdl_via_dual_ad_and_applies_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    // Two identical multi-tone clips back-to-back: `ref_clip` (0..24f) has a strong warm CDL grade,
+    // `raw_clip` (24..48f) is ungraded. `look({matchGrade})` solves a CDL for `raw_clip` to match
+    // `ref_clip` via `kerf_kernel::dual::Dual` forward-mode AD and emits an executable `fx` script.
+    std::fs::write(
+        dir.path().join("project.kerf"),
+        "kerf 1
+project name=\"autograde\"
+sequence s1 rate=24 size=320x180 audio=48000
+  track V1 video
+    clip ref_clip gen=shape@1 at=0f dur=24f
+      set width=2 height=2 fill_kind=corners fill=#1e3a5f fill_2=#c86030 fill_3=#2a8050 fill_4=#d8c8a0
+      fx color.asccdl r_slope=1.22 g_slope=0.96 b_slope=0.78 r_offset=0.05 g_offset=-0.02 b_offset=-0.03 r_power=0.92 g_power=1.04 b_power=1.15 saturation=1.25
+    clip raw_clip gen=shape@1 at=24f dur=24f
+      set width=2 height=2 fill_kind=corners fill=#1e3a5f fill_2=#c86030 fill_3=#2a8050 fill_4=#d8c8a0
+",
+    )
+    .unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+    router.set_permissions(Some(kerf_mcp::permissions::Permissions {
+        mode: kerf_mcp::permissions::Mode::Auto,
+        ..kerf_mcp::permissions::Permissions::default()
+    }));
+
+    let matched = ok(
+        &router,
+        "look",
+        json!({"matchGrade": {"clip": "raw_clip", "at": "36f", "targetAt": "12f"}}),
+    );
+    let before = matched["beforeRms"].as_f64().unwrap();
+    let after = matched["afterRms"].as_f64().unwrap();
+    assert!(
+        before > 0.05,
+        "expected distinct initial grade gap: {matched}"
+    );
+    assert!(
+        after < 0.015,
+        "expected Dual-AD auto-grade to converge tightly: {matched}"
+    );
+    let script = matched["script"].as_str().unwrap();
+    assert!(
+        script.starts_with("fx raw_clip add color.asccdl "),
+        "{script}"
+    );
+
+    let applied = ok(&router, "edit", json!({"script": script}));
+    assert_eq!(applied["status"], "accepted", "{applied}");
+    assert_eq!(applied["check"]["valid"], true, "{applied}");
+
+    // Render both graded clips via Compositor and confirm real pixel RMS matches tightly.
+    let (_, doc) = router.runtime().get_document(false).unwrap();
+    let project = kerf_lang::parse_document(&doc, kerf_model::Catalog::builtin())
+        .unwrap()
+        .project;
+    let comp = kerf_compose::Compositor::new(
+        &project,
+        kerf_model::Catalog::builtin(),
+        &kerf_compose::ComposeOptions::default(),
+    )
+    .unwrap();
+    let f_ref = comp.frame(kerf_model::Rate::FPS_24.time_of(12), 1.0);
+    let f_new = comp.frame(kerf_model::Rate::FPS_24.time_of(36), 1.0);
+    let mut sum_sq = 0.0f64;
+    let mut count = 0usize;
+    for (a, b) in f_ref
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(f_new.rgba.as_chunks::<4>().0.iter())
+    {
+        for ch in 0..3 {
+            let d = (f64::from(a[ch]) - f64::from(b[ch])) / 255.0;
+            sum_sq += d * d;
+            count += 1;
+        }
+    }
+    let pixel_rms = (sum_sq / count as f64).sqrt();
+    assert!(
+        pixel_rms < 0.02,
+        "rendered auto-graded frame RMS too high: {pixel_rms:.4} (match output: {matched})"
+    );
+}

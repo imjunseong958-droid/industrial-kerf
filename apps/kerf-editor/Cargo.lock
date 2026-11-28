@@ -3989,6 +3989,7 @@ dependencies = [
  "kerf-generate",
  "kerf-geom",
  "kerf-interchange",
+ "kerf-kernel",
  "kerf-lang",
  "kerf-model",
  "kerf-paths",

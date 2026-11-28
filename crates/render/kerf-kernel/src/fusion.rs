@@ -214,7 +214,7 @@ pub fn param_vec4s(kinds: &[OpKind]) -> usize {
 // ------------------------------------------------------------------------- Generic Num primitives
 
 #[inline(always)]
-fn enc3<N: Num>(c: [N; 3]) -> [N; 3] {
+pub(crate) fn enc3<N: Num>(c: [N; 3]) -> [N; 3] {
     let zero = N::lit(0.0);
     [
         c[0].max(zero).linear_to_srgb(),
@@ -224,7 +224,7 @@ fn enc3<N: Num>(c: [N; 3]) -> [N; 3] {
 }
 
 #[inline(always)]
-fn dec3<N: Num>(c: [N; 3]) -> [N; 3] {
+pub(crate) fn dec3<N: Num>(c: [N; 3]) -> [N; 3] {
     let (zero, one) = (N::lit(0.0), N::lit(1.0));
     [
         c[0].clamp(zero, one).srgb_to_linear(),
@@ -234,12 +234,34 @@ fn dec3<N: Num>(c: [N; 3]) -> [N; 3] {
 }
 
 #[inline(always)]
-fn luma709<N: Num>(c: [N; 3]) -> N {
+pub(crate) fn luma709<N: Num>(c: [N; 3]) -> N {
     N::lit(0.2126) * c[0] + N::lit(0.7152) * c[1] + N::lit(0.0722) * c[2]
 }
 
+/// Core ASC CDL transfer in sRGB-encoded space (`[0, 1]³`), generic over [`Num`] so CPU (`f32`),
+/// GPU SSA (`Sym`), and forward-mode AD (`Dual`) execute identical arithmetic.
 #[inline(always)]
-fn apply_rgb_op<N: Num>(c: [N; 3], kind: OpKind, mut next: impl FnMut() -> [N; 4]) -> [N; 3] {
+pub fn asc_cdl_srgb<N: Num>(
+    e: [N; 3],
+    slope: [N; 3],
+    offset: [N; 3],
+    power: [N; 3],
+    sat: N,
+) -> [N; 3] {
+    let (zero, one) = (N::lit(0.0), N::lit(1.0));
+    let pw = [power[0].max(zero), power[1].max(zero), power[2].max(zero)];
+    let v: [N; 3] =
+        std::array::from_fn(|k| (e[k] * slope[k] + offset[k]).clamp(zero, one).powf(pw[k]));
+    let l = luma709(v);
+    [0, 1, 2].map(|k| (l + sat * (v[k] - l)).clamp(zero, one))
+}
+
+#[inline(always)]
+pub(crate) fn apply_rgb_op<N: Num>(
+    c: [N; 3],
+    kind: OpKind,
+    mut next: impl FnMut() -> [N; 4],
+) -> [N; 3] {
     let (zero, half, one) = (N::lit(0.0), N::lit(0.5), N::lit(1.0));
     match kind {
         OpKind::BrightnessContrast => {
@@ -321,12 +343,9 @@ fn apply_rgb_op<N: Num>(c: [N; 3], kind: OpKind, mut next: impl FnMut() -> [N; 4
             let p2 = next();
             let (s, sat) = ([p0[0], p0[1], p0[2]], p0[3]);
             let o = [p1[0], p1[1], p1[2]];
-            let pw = [p2[0].max(zero), p2[1].max(zero), p2[2].max(zero)];
+            let pw = [p2[0], p2[1], p2[2]];
             let e = enc3(c);
-            let v: [N; 3] =
-                std::array::from_fn(|k| (e[k] * s[k] + o[k]).clamp(zero, one).powf(pw[k]));
-            let l = luma709(v);
-            dec3([0, 1, 2].map(|k| (l + sat * (v[k] - l)).clamp(zero, one)))
+            dec3(asc_cdl_srgb(e, s, o, pw, sat))
         }
         OpKind::ChannelMix => {
             let r = next();
@@ -493,7 +512,7 @@ pub struct FusedShader {
     pub stats: GraphStats,
 }
 
-const FUSED_HELPERS: &str = r#"fn lin_to_srgb(v: f32) -> f32 {
+pub(crate) const FUSED_HELPERS: &str = r#"fn lin_to_srgb(v: f32) -> f32 {
     if v <= 0.0031308 {
         return v * 12.92;
     }
