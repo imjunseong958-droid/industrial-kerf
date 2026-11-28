@@ -135,8 +135,20 @@ pub fn reference(catalog: &Catalog) -> String {
     for domain in [Domain::Video, Domain::Audio] {
         writeln!(out, "\n## {} clip properties", capitalized(domain.name()))
             .expect("writing to a String cannot fail");
+        let mut omitted = 0usize;
         for param in catalog.props(domain) {
+            if domain == Domain::Video && BRIEF_PHYSICS_PROPS.contains(&param.name.as_str()) {
+                omitted += 1;
+                continue;
+            }
             writeln!(out, "- {}", describe(param)).expect("writing to a String cannot fail");
+        }
+        if omitted > 0 {
+            writeln!(
+                out,
+                "- {omitted} more physics properties (`vel_x`/`vel_y`/`vel_z`, `mass`, `restitution`, `friction`, `world_gravity`, `linear_drag`, `pin_distance`): `look` with `effect`"
+            )
+            .expect("writing to a String cannot fail");
         }
     }
     for (kind, title) in [
@@ -236,11 +248,30 @@ in stack order beside FilmCraft's effects. `look` with
 `effect: \"<id>\"` lists one's parameters. An id EffectCraft had that Kerf no longer does is an error
 that names what to use instead.";
 
+/// Secondary 3D physics clip properties summarized on one line in [`reference`] (full descriptions
+/// remain available via `look` with `effect: "<name>"`).
+const BRIEF_PHYSICS_PROPS: &[&str] = &[
+    "mass",
+    "restitution",
+    "friction",
+    "world_gravity",
+    "vel_x",
+    "vel_y",
+    "vel_z",
+    "linear_drag",
+    "pin_distance",
+];
+
 /// The generators with the most parameters, each with the ones the reference keeps: those a
 /// first line of one is written with. `look` with `effect` lists them all, as it does for
 /// every effect, so the reference has room for what every edit is written by. A reference
 /// with no room left could not say what an agent was found to guess at.
 const BRIEF: &[(&str, &[&str])] = &[
+    ("camera", &["pan", "tilt", "roll", "fov"]),
+    (
+        "mesh",
+        &["kind", "width", "height", "length", "color", "file"],
+    ),
     (
         "particles",
         &[
