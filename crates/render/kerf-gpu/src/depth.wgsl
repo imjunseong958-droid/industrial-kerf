@@ -208,6 +208,75 @@ fn lets_through(index: u32, start: vec3<f32>, way: vec3<f32>, reach: f32) -> f32
     return 1.0 - (top + (bottom - top) * t.y) * casters[index].origin.w;
 }
 
+// Stackless BVH ray-triangle intersection for a GPU mesh shadow caster (`mesh::Standing`).
+fn mesh_ray_hit(m: u32, start: vec3<f32>, way: vec3<f32>, reach: f32) -> bool {
+    let base = scene.counts.w + m * 4u;
+    let box_start = tables[base + 1u];
+    let box_count = tables[base + 2u];
+    if box_count == 0u {
+        return false;
+    }
+    let inv = vec3(
+        1.0 / select(way.x, 1e-20, abs(way.x) < 1e-20),
+        1.0 / select(way.y, 1e-20, abs(way.y) < 1e-20),
+        1.0 / select(way.z, 1e-20, abs(way.z) < 1e-20),
+    );
+    let t_min = 1e-4;
+    let t_max = reach;
+    var node = 0u;
+    while node < box_count {
+        let nb = box_start + node * 4u;
+        let bi = tables[nb];
+        let least = vec3(floats[bi], floats[bi + 1u], floats[bi + 2u]);
+        let most = vec3(floats[bi + 3u], floats[bi + 4u], floats[bi + 5u]);
+        let t0 = (least - start) * inv;
+        let t1 = (most - start) * inv;
+        let enters = max(
+            t_min,
+            max(min(t0.x, t1.x), max(min(t0.y, t1.y), min(t0.z, t1.z))),
+        );
+        let leaves = min(
+            t_max,
+            min(max(t0.x, t1.x), min(max(t0.y, t1.y), max(t0.z, t1.z))),
+        );
+        if enters > leaves {
+            node = tables[nb + 3u];
+            continue;
+        }
+        let tri_count = tables[nb + 2u];
+        if tri_count > 0u {
+            let tri_base = tables[nb + 1u];
+            for (var k = 0u; k < tri_count; k++) {
+                let tf = tri_base + k * 9u;
+                let corner = vec3(floats[tf], floats[tf + 1u], floats[tf + 2u]);
+                let e1 = vec3(floats[tf + 3u], floats[tf + 4u], floats[tf + 5u]);
+                let e2 = vec3(floats[tf + 6u], floats[tf + 7u], floats[tf + 8u]);
+                let across = cross(way, e2);
+                let facing = dot(e1, across);
+                if abs(facing) < 1e-12 {
+                    continue;
+                }
+                let from_c = start - corner;
+                let u_b = dot(from_c, across) / facing;
+                if u_b < 0.0 || u_b > 1.0 {
+                    continue;
+                }
+                let beside = cross(from_c, e1);
+                let v_b = dot(way, beside) / facing;
+                if v_b < 0.0 || u_b + v_b > 1.0 {
+                    continue;
+                }
+                let t_hit = dot(e2, beside) / facing;
+                if t_hit > t_min && t_hit < t_max {
+                    return true;
+                }
+            }
+        }
+        node += 1u;
+    }
+    return false;
+}
+
 // `Scene::gets_through`.
 fn gets_through(at: vec3<f32>, way: vec3<f32>, reach: f32, shadow: f32) -> f32 {
     if shadow <= 0.0 {
@@ -217,6 +286,12 @@ fn gets_through(at: vec3<f32>, way: vec3<f32>, reach: f32, shadow: f32) -> f32 {
     for (var index = 0u; index < scene.counts.y; index++) {
         if casters[index].what.x != u.what.x {
             through *= lets_through(index, at, way, reach);
+        }
+    }
+    for (var m = 0u; m < scene.counts.z; m++) {
+        let base = scene.counts.w + m * 4u;
+        if tables[base] != u.what.x && mesh_ray_hit(m, at, way, reach) {
+            through *= 1.0 - floats[tables[base + 3u]];
         }
     }
     return 1.0 - shadow * (1.0 - through);
@@ -447,7 +522,46 @@ fn gets_through_across(
         }
     }
     var through = 1.0;
-    if some > 0u {
+    if scene.counts.z > 0u {
+        let a = Across(at, sides[0], sides[1], toward, radius, spread * scene.near.y / 2.0, point);
+        var per_ray: array<f32, 32>;
+        for (var ray = 0u; ray < RAYS; ray++) {
+            per_ray[ray] = 1.0;
+        }
+        if some > 0u {
+            for (var index = 0u; index < scene.counts.y; index++) {
+                if casters[index].what.x == u.what.x {
+                    continue;
+                }
+                let summed = is_summed(index);
+                if takes(index, summed, a.at, around).x != TAKES_SOME {
+                    continue;
+                }
+                let caster = casters[index];
+                for (var ray = 0u; ray < RAYS; ray++) {
+                    per_ray[ray] *= lets_some_through(caster, summed, index, a.at, nth_ray(a, ray), a.grows);
+                }
+            }
+        }
+        for (var m = 0u; m < scene.counts.z; m++) {
+            let base = scene.counts.w + m * 4u;
+            if tables[base] == u.what.x {
+                continue;
+            }
+            let keep_m = 1.0 - floats[tables[base + 3u]];
+            for (var ray = 0u; ray < RAYS; ray++) {
+                let r = nth_ray(a, ray);
+                if mesh_ray_hit(m, a.at, r.xyz, r.w) {
+                    per_ray[ray] *= keep_m;
+                }
+            }
+        }
+        var sum_r = 0.0;
+        for (var ray = 0u; ray < RAYS; ray++) {
+            sum_r += per_ray[ray];
+        }
+        through = sum_r / f32(RAYS);
+    } else if some > 0u {
         let a = Across(at, sides[0], sides[1], toward, radius, spread * scene.near.y / 2.0, point);
         if some == 1u {
             through = mean_through(a, one, one_summed);
@@ -500,6 +614,11 @@ fn lit(at: vec3<f32>, normal: vec3<f32>, outside: bool) -> vec3<f32> {
             let radius = scene.lights[index].color.w;
             let to = place - at;
             let way = unit(to);
+            let cosine = dot(way, normal);
+            let facing = select(abs(cosine), max(cosine, 0.0), outside);
+            if facing == 0.0 {
+                continue;
+            }
             let reach = sqrt(dot(to, to));
             var through: f32;
             if radius > 0.0 {
@@ -507,21 +626,22 @@ fn lit(at: vec3<f32>, normal: vec3<f32>, outside: bool) -> vec3<f32> {
             } else {
                 through = gets_through(at, way, reach, shadow);
             }
-            let cosine = dot(way, normal);
-            let facing = select(abs(cosine), max(cosine, 0.0), outside);
             sum += color * facing * through;
         } else if kind == DIRECTIONAL {
             let back = scene.lights[index].place.xyz;
             let shadow = scene.lights[index].place.w;
             let spread = scene.lights[index].color.w;
+            let cosine = dot(back, normal);
+            let facing = select(abs(cosine), max(cosine, 0.0), outside);
+            if facing == 0.0 {
+                continue;
+            }
             var through: f32;
             if spread > 0.0 {
                 through = gets_through_across(at, back, spread, spread, shadow, false, back);
             } else {
                 through = gets_through(at, back, FAR, shadow);
             }
-            let cosine = dot(back, normal);
-            let facing = select(abs(cosine), max(cosine, 0.0), outside);
             sum += color * facing * through;
         } else if scene.lights[index].what.z != 0u {
             // A flat clip faces whichever way it is seen from.
@@ -761,4 +881,34 @@ fn solid(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     put(id.xy, vec4(sum, covered), select(near.ahead, first, first >= 0.0));
+}
+
+// Deferred G-buffer lighting, soft/hard shadows (planes + mesh BVHs), and environment IBL for 3D
+// meshes. `src` holds premultiplied linear albedo (RGBA32F); `distance` holds `(nx, ny, nz, tag)`
+// in RGBA32F (`tag >= NO_DEPTH * 0.5` for background, `tag > 0` for lit pixel at depth `tag`,
+// `tag < 0` for unlit/own-color pixel at depth `-tag`).
+@compute @workgroup_size(16, 16)
+fn gbuffer(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= u.size.x || id.y >= u.size.y {
+        return;
+    }
+    let p = vec2<i32>(id.xy);
+    var color = textureLoad(src, p, 0);
+    let g = textureLoad(distance, p, 0);
+    let ahead = abs(g.w);
+    if color.a <= 0.0 || ahead >= NO_DEPTH * 0.5 {
+        put(id.xy, vec4(0.0), NO_DEPTH);
+        return;
+    }
+    if scene.counts.x > 0u && g.w > 0.0 {
+        let place = vec2<f32>(id.xy) + 0.5;
+        let ray = scene.right.xyz * (place.x - scene.down.w)
+            + scene.down.xyz * (place.y - scene.forward.w)
+            + scene.forward.xyz * scene.right.w;
+        let hit = ray * (ahead / max(scene.right.w, 1e-12));
+        let normal = unit(g.xyz);
+        let light = lit(hit, normal, true);
+        color = vec4(color.rgb * light, color.a);
+    }
+    put(id.xy, color, ahead);
 }

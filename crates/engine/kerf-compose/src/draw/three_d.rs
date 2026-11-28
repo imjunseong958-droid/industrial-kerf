@@ -570,6 +570,11 @@ impl Scene {
         }
     }
 
+    /// World position of the camera eye in output pixels.
+    pub(super) fn camera_eye(&self) -> Vector {
+        self.camera.eye
+    }
+
     /// Spatial camera twist $\xi \in \mathfrak{se}(3)$ over `dt` seconds satisfying
     /// $T_{\text{next}} = \exp(\xi \cdot \Delta t)\,T_{\text{now}}$, in pixel-world coordinates.
     pub(super) fn camera_twist(&self, next: &Scene, dt: f64) -> kerf_geom::lie::Twist {

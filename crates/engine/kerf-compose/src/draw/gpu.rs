@@ -293,7 +293,7 @@ impl Drawing {
         let clip = plan.clip.id.as_str();
         if matches!(plan.source, Source::Mesh) {
             why.push(format!(
-                "clip `{clip}` is a mesh, under a light that casts a shadow or shines from a picture, which the CPU draws"
+                "clip `{clip}` is a masked or effected mesh under shadows or an environment light, which the CPU draws"
             ));
             return;
         }
@@ -469,11 +469,12 @@ impl Drawing {
         if matches!(plan.source, Source::Adjustment) && self.pass != Pass::Picture {
             return true;
         }
-        // A mesh is drawn on the CPU and handed over as a picture and how far off it is,
-        // which does where its light is the scene's lights alone: a shadow is cast through
-        // the GPU's own planes and a light from a picture is the GPU's to read.
+        // A mesh with no post-raster masks/effects/wipe is shaded via the GPU deferred G-buffer
+        // kernel (`depth.wgsl::gbuffer`), including shadows (planes + mesh BVHs) and environment
+        // IBL. Meshes that also carry CPU-side masks/effects stay on CPU only when shadows or
+        // environment lights are active.
         if matches!(plan.source, Source::Mesh) {
-            if self.pass != Pass::Picture {
+            if self.pass != Pass::Picture || self.gpu_mesh_gbuffer_eligible(shown) {
                 return true;
             }
             let size = output_size(sequence.width, sequence.height, scale);
@@ -894,7 +895,7 @@ impl Drawing {
         frame: &mut GpuFrame<'static>,
         canvas: GpuPicture,
         (sequence, shown): (&SequencePlan, &Shown),
-        depth: Option<&mut Depth>,
+        mut depth: Option<&mut Depth>,
         (at, scale): (Time, f64),
         blend: Blend,
     ) -> Option<GpuPicture> {
@@ -914,6 +915,20 @@ impl Drawing {
         let blend = self.blend(blend);
         let size = (canvas.w, canvas.h);
         if matches!(plan.source, Source::Mesh) {
+            if self.gpu_mesh_gbuffer_eligible(shown)
+                && let Some(depth) = depth.as_deref_mut()
+            {
+                let Some((drawn, opacity)) =
+                    self.gpu_mesh_shade(frame, sequence, shown, depth, (at, scale), size, None)?
+                else {
+                    return Some(canvas);
+                };
+                let whole = Rect::new(0.0, 0.0, f64::from(size.0), f64::from(size.1));
+                let over =
+                    frame.composite(canvas, &drawn, &Affine::IDENTITY, whole, opacity, blend);
+                frame.release(drawn);
+                return Some(over);
+            }
             // Drawn on the CPU, as the scene sees it, and laid over what is there.
             let moment = Moment {
                 at,
@@ -1019,6 +1034,7 @@ impl Drawing {
         let mut distances = Vec::new();
         let mut ready: Vec<(kerf_model::Id, GpuReady)> = Vec::new();
         let mut casters = Vec::new();
+        let mut mesh_casters = Vec::new();
         if scene.casts_shadows() {
             for shown in tracks
                 .iter()
@@ -1029,6 +1045,25 @@ impl Drawing {
                         && !matches!(shown.plan.source, Source::Nothing | Source::Adjustment)
                 })
             {
+                if matches!(shown.plan.source, Source::Mesh) {
+                    let placement = plan.placement(&shown.plan, at).scaled(scale);
+                    let time = placement.time();
+                    let fade = match shown.reveal {
+                        Some((Reveal::Dissolve, start, end)) => progress(at, start, end),
+                        _ => 1.0,
+                    };
+                    let opacity =
+                        (number(&param(&shown.plan.clip, "opacity").value_at(time)) * fade) as f32;
+                    if opacity <= 0.0 {
+                        continue;
+                    }
+                    let number = depth_numbers.len() as u32;
+                    depth_numbers.push(shown.plan.clip.id.clone());
+                    let standing_mesh =
+                        three_d::mesh::Standing::of(&scene, &shown.plan, &placement, opacity);
+                    mesh_casters.push(standing_mesh.to_gpu_caster(scene.camera_eye(), number));
+                    continue;
+                }
                 let Some(one) =
                     self.gpu_ready(frame, plan, shown, (at, scale), canvas, Some(&scene))?
                 else {
@@ -1109,7 +1144,7 @@ impl Drawing {
                 picture,
             })
             .collect();
-        let built = frame.depth_scene(&scene.seen(), &standing, &environments)?;
+        let built = frame.depth_scene(&scene.seen(), &standing, &environments, &mesh_casters)?;
         drop(standing);
         drop(environments);
         for (_, picture) in around {
@@ -1222,6 +1257,73 @@ impl Drawing {
         }
     }
 
+    /// True when a `Source::Mesh` clip can be shaded through the GPU deferred G-buffer pipeline
+    /// (`depth.wgsl::gbuffer`), offloading all lighting, shadows, and environment IBL onto the GPU.
+    fn gpu_mesh_gbuffer_eligible(&self, shown: &Shown) -> bool {
+        self.pass == Pass::Picture
+            && shown.plan.effects.is_empty()
+            && shown.plan.clip.masks.is_empty()
+            && !matches!(shown.reveal, Some((Reveal::Wipe { .. }, _, _)))
+    }
+
+    /// Rasterize a mesh clip's geometry into a G-buffer and shade it on the GPU with full lights,
+    /// plane + mesh BVH shadows, environment IBL, and optional depth-of-field blur.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPU mesh shading threads frame, sequence, clip, depth scene, timing, size, and optional depth target"
+    )]
+    fn gpu_mesh_shade(
+        &self,
+        frame: &mut GpuFrame<'static>,
+        sequence: &SequencePlan,
+        shown: &Shown,
+        depth: &mut Depth,
+        (at, scale): (Time, f64),
+        size: (u32, u32),
+        depths: Option<kerf_gpu::depth::Depths>,
+    ) -> Option<Option<(GpuPicture, f32)>> {
+        let plan = &shown.plan;
+        let clip = &plan.clip;
+        let placement = sequence.placement(plan, at).scaled(scale);
+        let time = placement.time();
+        let fade = match shown.reveal {
+            Some((Reveal::Dissolve, start, end)) => progress(at, start, end),
+            _ => 1.0,
+        };
+        let opacity = (number(&param(clip, "opacity").value_at(time)) * fade) as f32;
+        if opacity <= 0.0 {
+            return Some(None);
+        }
+        let number = depth.number(&clip.id);
+        let depths = depths.or_else(|| {
+            depth.scene.has_aperture().then(|| {
+                depth
+                    .depths
+                    .get_or_insert_with(|| frame.depths(size))
+                    .clone()
+            })
+        });
+        let (albedo_img, gbuf_img) = three_d::mesh::draw_gbuffer(
+            &depth.scene,
+            plan,
+            &placement,
+            (size.0 as usize, size.1 as usize),
+        );
+        let albedo = frame.image(&albedo_img);
+        let gbuf = frame.image(&gbuf_img);
+        let drawn =
+            frame.shade_gbuffer(&depth.built, &albedo, &gbuf, number, size, depths.as_ref());
+        frame.release(albedo);
+        frame.release(gbuf);
+        let drawn = match (drawn, depths) {
+            (Some(drawn), Some(depths)) if depth.scene.has_aperture() => {
+                gpu_out_of_focus(frame, &depth.scene, drawn, &depths)
+            }
+            (drawn, _) => drawn,
+        }?;
+        Some(Some((drawn, opacity)))
+    }
+
     /// Clips in depth that cross, each cut where it meets another, over `canvas`.
     fn gpu_crossing(
         &self,
@@ -1237,6 +1339,29 @@ impl Drawing {
         for shown in run {
             let id = &shown.plan.clip.id;
             if matches!(shown.plan.source, Source::Mesh) {
+                if self.gpu_mesh_gbuffer_eligible(shown) {
+                    let depths = layers.next_depths();
+                    let Some((drawn, opacity)) = self.gpu_mesh_shade(
+                        frame,
+                        sequence,
+                        shown,
+                        depth,
+                        (at, scale),
+                        size,
+                        Some(depths),
+                    )?
+                    else {
+                        continue;
+                    };
+                    let (drawn, opacity) = if self.hard {
+                        (frame.harden(drawn, opacity, &[self.id_color(id)])?, 1.0)
+                    } else {
+                        (drawn, opacity)
+                    };
+                    frame.lay(&mut layers, &drawn, opacity, self.blend(shown.plan.blend));
+                    frame.release(drawn);
+                    continue;
+                }
                 // Drawn on the CPU, as the scene sees it, and laid with the rest.
                 let moment = Moment {
                     at,

@@ -128,16 +128,23 @@ fn a_mesh_among_clips_in_depth_holds_to_the_cpu() {
         "      set kind=ball width=0.5 height=0.5 length=0.5 color=#ffcc00 opacity=0.6\n",
     );
     holds("a mesh alone", alone);
-    // Where a light casts a shadow the frame is the CPU's, a mesh standing in its way by
-    // its triangles.
-    if kerf_gpu::shared().is_some() {
-        let shadowed = crossing.replace(
-            "kind=point x=0.2 y=-0.3 z=-1",
-            "kind=point x=0.2 y=-0.3 z=-1 shadow=1",
-        );
-        let at = Rate::FPS_24.time_of(12);
-        assert!(!compositor(&shadowed, Accel::Always).draws_on_gpu(at, 1.0));
-    }
+    // Deferred GPU G-buffer lighting + BVH shadow casters handle hard and soft shadows on meshes
+    // directly on the GPU, matching the CPU reference.
+    let shadowed = crossing.replace(
+        "kind=point x=0.2 y=-0.3 z=-1",
+        "kind=point x=0.2 y=-0.3 z=-1 shadow=1",
+    );
+    holds("a mesh across a wall, shadowed", &shadowed);
+    let soft = crossing.replace(
+        "kind=point x=0.2 y=-0.3 z=-1",
+        "kind=point x=0.2 y=-0.3 z=-1 shadow=0.8 size=0.15",
+    );
+    holds("a mesh across a wall, soft", &soft);
+    let directional = crossing.replace(
+        "kind=point x=0.2 y=-0.3 z=-1",
+        "kind=directional x=-0.3 y=0.2 z=1 shadow=0.9",
+    );
+    holds("a mesh under directional shadow", &directional);
 }
 
 #[test]
@@ -400,6 +407,12 @@ fn a_light_all_around_holds_to_the_cpu() {
         "environment on a solid",
         &format!(
             "  track V1 video\n    clip t gen=title@1 at=0f dur=24f\n      set text=\"Lit\" size=0.4 three_d=true depth=0.1 rotate_y=30\n  track V2 video\n    clip l gen=light@1 at=0f dur=24f\n      set kind=environment image=V9\n{around}"
+        ),
+    );
+    holds(
+        "environment on a mesh",
+        &format!(
+            "  track V1 video\n    clip m gen=mesh@1 at=0f dur=24f\n      set kind=ball width=0.5 height=0.5 length=0.5 color=#ffffff\n  track V2 video\n    clip l gen=light@1 at=0f dur=24f\n      set kind=environment image=V9 intensity=1.4\n{around}"
         ),
     );
 }
