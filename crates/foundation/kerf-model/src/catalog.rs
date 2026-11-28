@@ -871,9 +871,8 @@ fn builtin_catalog() -> Catalog {
             .range(-36000.0, 36000.0)
             .unit("degrees")
             .doc("With `three_d`, turned about the line down its middle."),
-        P::choice("physics", &["none", "dynamic", "static"]).doc(
-            "With `three_d` or `gen=mesh@1`, join the sequence's deterministic rigid-body simulation (`dynamic` moves under gravity and contacts; `static` is an immovable collider).",
-        ),
+        P::choice("physics", &["none", "dynamic", "static"])
+            .doc("With `three_d` or `gen=mesh@1`, join rigid-body simulation."),
         P::number("mass", 1.0)
             .range(0.01, 10_000.0)
             .doc("With `physics=dynamic`, mass of the rigid body."),
