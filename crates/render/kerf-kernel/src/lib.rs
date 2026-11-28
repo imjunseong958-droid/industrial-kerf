@@ -2,9 +2,11 @@
 //! differentiates via [`dual::Dual`], compiles into an algebraic/color-gauge-simplified SSA graph
 //! ([`ir::Graph`]) for multi-op GPU fusion ([`fusion`]), and writes itself out as WGSL over [`Traced`].
 
+pub mod autograde;
 pub mod dual;
 pub mod fusion;
 pub mod ir;
+pub mod spatial;
 
 use std::cell::{Cell, RefCell};
 use std::ops::{Add, Div, Mul, Neg, Sub};

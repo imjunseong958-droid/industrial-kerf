@@ -1734,9 +1734,9 @@ impl Drawing {
     }
 }
 
-/// Run a sequence of GPU clip ops, fusing contiguous runs of two or more pointwise `Op::Effect`s
-/// into a single compiled GPU dispatch to avoid intermediate VRAM round-trips and redundant
-/// sRGB↔linear conversions.
+/// Run a sequence of GPU clip ops, fusing spatial ops (`Resample`/`Crop`) with trailing pointwise
+/// ops and fusing contiguous runs of two or more pointwise `Op::Effect`s into a single compiled GPU
+/// dispatch to avoid intermediate VRAM round-trips and redundant sRGB↔linear conversions.
 fn run_gpu_ops(
     frame: &mut GpuFrame<'static>,
     mut picture: GpuPicture,
@@ -1744,6 +1744,27 @@ fn run_gpu_ops(
 ) -> Option<GpuPicture> {
     let mut i = 0;
     while i < ops.len() {
+        if let Op::Effect(effect) = &ops[i]
+            && let Some(spatial) = effect.as_spatial_op()
+        {
+            let mut tail = Vec::new();
+            let mut j = i + 1;
+            while j < ops.len() {
+                if let Op::Effect(next) = &ops[j]
+                    && let Some(pixel_op) = next.as_pixel_op()
+                {
+                    tail.push(pixel_op);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if !tail.is_empty() {
+                picture = GpuEffect::run_spatial_fused(frame, picture, spatial, &tail)?;
+                i = j;
+                continue;
+            }
+        }
         let mut fused = Vec::new();
         let mut j = i;
         while j < ops.len() {

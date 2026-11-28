@@ -7,6 +7,7 @@
 use super::gpufx::FxOp;
 use kerf_gpu::{wgpu, Frame, Gpu, Picture};
 use kerf_kernel::fusion::{self, OpKind, PixelOp};
+use kerf_kernel::spatial::{self, SpatialOp, SpatialSignature};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -394,6 +395,7 @@ struct Stage {
     run: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     fused_cache: Mutex<HashMap<Vec<OpKind>, Arc<wgpu::ComputePipeline>>>,
+    spatial_cache: Mutex<HashMap<SpatialSignature, Arc<wgpu::ComputePipeline>>>,
 }
 
 /// Cap cached fused pipelines so pathological dynamic op permutations cannot grow unbounded.
@@ -428,6 +430,7 @@ impl Stage {
                 run,
                 layout,
                 fused_cache: Mutex::new(HashMap::new()),
+                spatial_cache: Mutex::new(HashMap::new()),
             }
         });
         built
@@ -478,6 +481,56 @@ impl Stage {
             cache.clear();
         }
         cache.insert(kinds.to_vec(), Arc::clone(&pipeline));
+        Some(pipeline)
+    }
+
+    fn spatial_pipeline(
+        &self,
+        gpu: &Gpu,
+        sig: &SpatialSignature,
+    ) -> Option<Arc<wgpu::ComputePipeline>> {
+        {
+            let cache = self
+                .spatial_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(pipeline) = cache.get(sig) {
+                return Some(Arc::clone(pipeline));
+            }
+        }
+        let compiled = spatial::compile_spatial(sig);
+        let pipeline = gpu
+            .build(|device| {
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("kerf-fx-spatial-fused"),
+                    source: wgpu::ShaderSource::Wgsl(compiled.wgsl.into()),
+                });
+                let pipeline_layout =
+                    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("kerf-fx-spatial-fused"),
+                        bind_group_layouts: &[Some(&self.layout)],
+                        immediate_size: 0,
+                    });
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("fused"),
+                    layout: Some(&pipeline_layout),
+                    module: &module,
+                    entry_point: Some("fused"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            })
+            .map_err(|error| eprintln!("kerf-fx: spatial fused kernel did not build: {error}"))
+            .ok()?;
+        let pipeline = Arc::new(pipeline);
+        let mut cache = self
+            .spatial_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cache.len() >= MAX_CACHED_FUSED {
+            cache.clear();
+        }
+        cache.insert(sig.clone(), Arc::clone(&pipeline));
         Some(pipeline)
     }
 }
@@ -536,6 +589,99 @@ pub fn as_pixel_op(op: &FxOp) -> Option<PixelOp> {
         },
         _ => return None,
     })
+}
+
+/// Convert a spatial [`FxOp`] (`Resample` or `Crop`) into a fusible [`SpatialOp`].
+pub fn as_spatial_op(op: &FxOp) -> Option<SpatialOp> {
+    Some(match op {
+        FxOp::Resample(r) => {
+            let opacity = if (r.opacity - 1.0).abs() < 1e-6 {
+                1.0
+            } else {
+                r.opacity
+            };
+            match &r.inv {
+                Some(m) => SpatialOp::Pullback {
+                    inv: [
+                        m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32,
+                    ],
+                    rect: r.rect,
+                    opacity,
+                    valid: true,
+                },
+                None => SpatialOp::Pullback {
+                    inv: [0.0; 6],
+                    rect: [0; 4],
+                    opacity: 0.0,
+                    valid: false,
+                },
+            }
+        }
+        FxOp::Crop {
+            x0,
+            x1,
+            y0,
+            y1,
+            feather,
+        } => SpatialOp::Crop {
+            x0: *x0,
+            x1: *x1,
+            y0: *y0,
+            y1: *y1,
+            feather: *feather,
+        },
+        _ => return None,
+    })
+}
+
+/// Run a [`SpatialOp`] fused with a trailing chain of pointwise [`PixelOp`]s in a single compute
+/// dispatch (spilling any extra trailing ops past [`fusion::MAX_FUSED_VEC4S`] into [`run_fused`]).
+pub fn run_spatial_fused(
+    frame: &mut Frame<'static>,
+    picture: Picture,
+    spatial_op: SpatialOp,
+    tail: &[PixelOp],
+) -> Option<Picture> {
+    let stage = stage(frame.gpu())?;
+    let entry = spatial_op.entry();
+    let mut vec4s = entry.vec4s();
+    let mut split = 0usize;
+    while split < tail.len() {
+        let need = tail[split].kind().vec4s();
+        if vec4s + need > fusion::MAX_FUSED_VEC4S {
+            break;
+        }
+        vec4s += need;
+        split += 1;
+    }
+    let fused_tail = &tail[..split];
+    let sig = SpatialSignature {
+        entry,
+        tail: fused_tail.iter().map(PixelOp::kind).collect(),
+    };
+    let pipeline = stage.spatial_pipeline(frame.gpu(), &sig)?;
+    let packed = spatial::pack_spatial_params(&spatial_op, fused_tail);
+    let mut bytes = Vec::with_capacity(packed.len() * 16);
+    for row in &packed {
+        for value in row {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let (w, h) = (picture.w, picture.h);
+    let out = frame.take(w, h);
+    frame.dispatch(
+        &pipeline,
+        &stage.layout,
+        &bytes,
+        (&picture.view, &out.view, None),
+        (w.div_ceil(16), h.div_ceil(16)),
+    );
+    frame.release(picture);
+    if split < tail.len() {
+        run_fused(frame, out, &tail[split..])
+    } else {
+        Some(out)
+    }
 }
 
 /// Run a chain of pointwise [`PixelOp`]s in a single fused compute dispatch (splitting only if
@@ -598,11 +744,68 @@ pub fn available(gpu: &'static Gpu) -> bool {
 }
 
 /// `ops` run in order on `picture`, or `None` when the kernels did not build.
-/// Contiguous runs of two or more fusible pointwise ops execute in a single fused dispatch.
+/// Contiguous runs of two or more fusible pointwise ops execute in a single fused dispatch, and
+/// spatial ops (`Resample`, `Crop`, or the final per-pixel pass of a separable `Gaussian` blur)
+/// fuse directly with any trailing pointwise chain into a single compute dispatch.
 pub fn run(frame: &mut Frame<'static>, picture: Picture, ops: &[FxOp]) -> Option<Picture> {
     let mut current = picture;
     let mut i = 0;
     while i < ops.len() {
+        // 1. Fuse a spatial pullback (`Resample`) or `Crop` directly with trailing pointwise ops.
+        if let Some(spatial_op) = as_spatial_op(&ops[i]) {
+            let mut tail = Vec::new();
+            let mut j = i + 1;
+            while j < ops.len() {
+                if let Some(pixel_op) = as_pixel_op(&ops[j]) {
+                    tail.push(pixel_op);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if !tail.is_empty() {
+                current = run_spatial_fused(frame, current, spatial_op, &tail)?;
+                i = j;
+                continue;
+            }
+        }
+        // 2. Fuse the final per-pixel separable box pass of `Gaussian` with trailing pointwise ops.
+        if let FxOp::Gaussian { rx, ry, repeat } = &ops[i] {
+            let mut tail = Vec::new();
+            let mut j = i + 1;
+            while j < ops.len() {
+                if let Some(pixel_op) = as_pixel_op(&ops[j]) {
+                    tail.push(pixel_op);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if !tail.is_empty() {
+                let mut blur_steps = Vec::new();
+                boxes(rx, false, *repeat, &mut blur_steps);
+                boxes(ry, true, *repeat, &mut blur_steps);
+                if let Some(last) = blur_steps.last()
+                    && !last.run
+                    && last.code == OP_BOX
+                    && last.i1[0] > 0
+                {
+                    let last = blur_steps.pop().expect("non-empty");
+                    if !blur_steps.is_empty() {
+                        current = run_steps(frame, current, blur_steps)?;
+                    }
+                    let spatial_op = SpatialOp::BoxStencil {
+                        radius: last.i1[0],
+                        vertical: last.i1[2] != 0,
+                        repeat: last.i1[1] != 0,
+                    };
+                    current = run_spatial_fused(frame, current, spatial_op, &tail)?;
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        // 3. Fuse contiguous pointwise chains (>= 2 ops).
         let mut fused = Vec::new();
         let mut j = i;
         while j < ops.len() {
@@ -625,12 +828,20 @@ pub fn run(frame: &mut Frame<'static>, picture: Picture, ops: &[FxOp]) -> Option
 }
 
 fn run_unfused(frame: &mut Frame<'static>, picture: Picture, ops: &[FxOp]) -> Option<Picture> {
+    run_steps(frame, picture, ops.iter().flat_map(steps))
+}
+
+fn run_steps(
+    frame: &mut Frame<'static>,
+    picture: Picture,
+    step_list: impl IntoIterator<Item = Step>,
+) -> Option<Picture> {
     let stage = stage(frame.gpu())?;
     let (w, h) = (picture.w, picture.h);
     let mut current = picture;
     // Unsharp Mask: the picture its blur started from, kept until the combine.
     let mut original: Option<Picture> = None;
-    for step in ops.iter().flat_map(steps) {
+    for step in step_list {
         // (an Unsharp without blur passes, radius 0, combines the original with itself)
         if (step.unsharp_blur || step.combine) && original.is_none() {
             original = Some(current.clone());
