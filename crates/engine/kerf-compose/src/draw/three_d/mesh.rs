@@ -1191,6 +1191,52 @@ impl Standing {
         }
     }
 
+    /// Convert this BVH into an eye-relative GPU [`kerf_gpu::depth::MeshCaster`] for GPU shadow
+    /// ray traversal in `depth.wgsl`.
+    pub(in crate::draw) fn to_gpu_caster(
+        &self,
+        eye: Vector,
+        clip: u32,
+    ) -> kerf_gpu::depth::MeshCaster {
+        let rel = |p: Vector| {
+            [
+                (p[0] - eye[0]) as f32,
+                (p[1] - eye[1]) as f32,
+                (p[2] - eye[2]) as f32,
+            ]
+        };
+        let vec_f32 = |v: Vector| [v[0] as f32, v[1] as f32, v[2] as f32];
+        let boxes = self
+            .tree
+            .boxes
+            .iter()
+            .map(|b| {
+                let (tri_start, tri_count) = match b.run {
+                    Some((start, end)) => (start as u32, (end - start) as u32),
+                    None => (0, 0),
+                };
+                kerf_gpu::depth::BvhBox {
+                    least: rel(b.least),
+                    most: rel(b.most),
+                    tri_start,
+                    tri_count,
+                    after: b.after as u32,
+                }
+            })
+            .collect();
+        let triangles = self
+            .triangles
+            .iter()
+            .map(|[c, e1, e2]| [rel(*c), vec_f32(*e1), vec_f32(*e2)])
+            .collect();
+        kerf_gpu::depth::MeshCaster {
+            clip,
+            opacity: self.opacity,
+            boxes,
+            triangles,
+        }
+    }
+
     /// The box about all of it: nowhere, for a mesh of no triangles.
     fn about(&self) -> (Vector, Vector) {
         self.tree
@@ -1637,6 +1683,198 @@ pub(in crate::draw) fn draw(
         return (out, depth, Within::all((w, h)));
     }
     (out, depth, Within { columns, rows })
+}
+
+/// Rasterize the geometry of a `gen=mesh@1` clip into a deferred G-buffer for GPU lighting,
+/// shadows (planes + mesh BVHs), and environment IBL (`kerf_gpu::depth::Frame::shade_gbuffer`):
+/// - `albedo`: premultiplied linear RGBA32F (unlit base color × coverage),
+/// - `gbuf`: RGBA32F `(nx, ny, nz, ahead)` with camera-facing unit normal (`[0; 3]` for unlit
+///   `own`-colored parts) and mean hit distance (`1e30` for background).
+pub(in crate::draw) fn draw_gbuffer(
+    scene: &Scene,
+    plan: &ClipPlan,
+    placement: &Placement,
+    (w, h): (usize, usize),
+) -> (Image, Image) {
+    let (mesh, space, points) = at_moment(scene, plan, placement);
+    let ways = [space.x, space.y, space.z];
+    let normals: Vec<Vector> = mesh
+        .normals
+        .iter()
+        .map(|normal| {
+            let along = |axis: usize| {
+                times(
+                    ways[axis],
+                    normal[axis] / dot(ways[axis], ways[axis]).max(1e-18),
+                )
+            };
+            unit(add(add(along(0), along(1)), along(2)))
+        })
+        .collect();
+    let seen: Vec<Vector> = points
+        .iter()
+        .map(|point| {
+            let from = minus(*point, scene.camera.eye);
+            [
+                dot(from, scene.camera.right),
+                dot(from, scene.camera.down),
+                dot(from, scene.camera.forward),
+            ]
+        })
+        .collect();
+    let near = NEAR * scene.camera.height;
+    let onto = |cut: Cut| {
+        let by = scene.camera.focal / cut.seen[2] * SAMPLES as f64;
+        (
+            scene.camera.center.0 * SAMPLES as f64 + cut.seen[0] * by,
+            scene.camera.center.1 * SAMPLES as f64 + cut.seen[1] * by,
+            cut,
+        )
+    };
+    let pictured = mesh.parts.iter().any(|part| part.texture.is_some());
+    let mut on_screen: Vec<(u32, OnScreen)> = Vec::with_capacity(mesh.triangles.len());
+    let mut sizes = vec![0.0f32; if pictured { mesh.triangles.len() } else { 0 }];
+    for (index, triangle) in mesh.triangles.iter().enumerate() {
+        let corners = [0, 1, 2].map(|corner| Cut {
+            seen: seen[triangle[corner] as usize],
+            of: [0, 1, 2].map(|other| if other == corner { 1.0 } else { 0.0 }),
+        });
+        let cut = cut_near(&corners, near);
+        for last in 2..cut.len() {
+            on_screen.push((
+                index as u32,
+                [onto(cut[0]), onto(cut[last - 1]), onto(cut[last])],
+            ));
+        }
+        let texture = mesh
+            .part_of(index)
+            .and_then(|part| part.texture)
+            .and_then(|(texture, _)| mesh.file.as_ref()?.textures.get(texture));
+        if let (Some(texture), true) = (texture, cut.len() >= 3) {
+            let places = mesh.places(index);
+            let on = [cut[0], cut[1], cut[2]].map(|cut| {
+                let (x, y, _) = onto(cut);
+                let place = [0, 1].map(|axis| {
+                    (0..3)
+                        .map(|corner| cut.of[corner] * places[corner][axis])
+                        .sum::<f64>()
+                });
+                ((x, y), place)
+            });
+            let area = |[a, b, c]: [(f64, f64); 3]| {
+                ((b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)).abs()
+            };
+            let (wide, tall) = texture.size();
+            let texels = area(on.map(|(_, place)| (place[0], place[1]))) * (wide * tall) as f64;
+            let read = area(on.map(|(screen, _)| screen));
+            if texels > 0.0 && read > 0.0 {
+                sizes[index] = (0.5 * (texels / read).log2()).max(0.0) as f32;
+            }
+        }
+    }
+
+    let (mut nearest, columns, rows) = Nearest::over(&on_screen, (w, h));
+    nearest.take_all(&on_screen);
+
+    let mut albedo = Image::new(w, h);
+    let mut gbuf = Image::new(w, h);
+    gbuf.px.par_chunks_mut(w.max(1) * 4).for_each(|row| {
+        for px in row.chunks_mut(4) {
+            px[3] = 1e30;
+        }
+    });
+    let share = 1.0 / (SAMPLES * SAMPLES) as f32;
+    albedo
+        .px
+        .par_chunks_mut(w.max(1) * 4)
+        .zip(gbuf.px.par_chunks_mut(w.max(1) * 4))
+        .enumerate()
+        .skip(rows.start)
+        .take(rows.len())
+        .for_each(|(y, (a_row, g_row))| {
+            for x in columns.clone() {
+                let mut col_sum = [0.0f32; 4];
+                let mut n_sum = [0.0f64; 3];
+                let mut first_n = [0.0f64; 3];
+                let mut min_ahead = f32::INFINITY;
+                let mut hits = 0u32;
+                let mut lit_hits = 0u32;
+                let mut last_lit: Option<(u32, Vector, [f32; 3])> = None;
+                for sub in 0..SAMPLES * SAMPLES {
+                    let at = nearest.at(x * SAMPLES + sub % SAMPLES, y * SAMPLES + sub / SAMPLES);
+                    let triangle = nearest.triangle[at];
+                    if triangle == NONE {
+                        continue;
+                    }
+                    let ahead = nearest.ahead[at];
+                    hits += 1;
+                    min_ahead = min_ahead.min(ahead);
+                    let of = nearest.of[at];
+                    let shares = [
+                        f64::from(of[0]),
+                        f64::from(of[1]),
+                        f64::from(1.0 - of[0] - of[1]),
+                    ];
+                    let Some(part) = mesh.part_of(triangle as usize) else {
+                        for c in &mut col_sum[..3] {
+                            *c += share;
+                        }
+                        col_sum[3] += share;
+                        continue;
+                    };
+                    let color = if part.own {
+                        mesh.own_color(part, triangle as usize, shares, &sizes)
+                    } else if let Some((prev_tri, prev_n, prev_col)) = last_lit
+                        && prev_tri == triangle
+                    {
+                        n_sum = add(n_sum, prev_n);
+                        lit_hits += 1;
+                        prev_col
+                    } else {
+                        let corners = mesh.triangles[triangle as usize];
+                        let mixed = |all: &[Vector]| {
+                            let mut sum = [0.0; 3];
+                            for (corner, s) in corners.iter().zip(shares) {
+                                sum = add(sum, times(all[*corner as usize], s));
+                            }
+                            sum
+                        };
+                        let world_p = mixed(&points);
+                        let mut n = unit(mixed(&normals));
+                        if dot(minus(scene.camera.eye, world_p), n) < 0.0 {
+                            n = times(n, -1.0);
+                        }
+                        if lit_hits == 0 {
+                            first_n = n;
+                        }
+                        n_sum = add(n_sum, n);
+                        lit_hits += 1;
+                        last_lit = Some((triangle, n, part.color));
+                        part.color
+                    };
+                    for (slot, c) in col_sum[..3].iter_mut().zip(color) {
+                        *slot += c * share;
+                    }
+                    col_sum[3] += share;
+                }
+                if hits > 0 {
+                    a_row[x * 4..x * 4 + 4].copy_from_slice(&col_sum);
+                    let (n_out, depth_tag) = if lit_hits > 0 {
+                        let n = if dot(n_sum, n_sum) > 1e-12 {
+                            unit(n_sum)
+                        } else {
+                            first_n
+                        };
+                        ([n[0] as f32, n[1] as f32, n[2] as f32], min_ahead)
+                    } else {
+                        ([0.0; 3], -min_ahead)
+                    };
+                    g_row[x * 4..x * 4 + 4]
+                        .copy_from_slice(&[n_out[0], n_out[1], n_out[2], depth_tag]);
+                }
+            }
+        });
+    (albedo, gbuf)
 }
 
 #[cfg(test)]

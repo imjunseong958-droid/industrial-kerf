@@ -18,6 +18,7 @@ pub struct Kernels {
     project_layout: wgpu::BindGroupLayout,
     flat: wgpu::ComputePipeline,
     solid: wgpu::ComputePipeline,
+    gbuffer: wgpu::ComputePipeline,
     prep_layout: wgpu::BindGroupLayout,
     alpha_of: wgpu::ComputePipeline,
     table_rows: wgpu::ComputePipeline,
@@ -188,6 +189,7 @@ impl Kernels {
         Self {
             flat: pipeline(&project, "flat"),
             solid: pipeline(&project, "solid"),
+            gbuffer: pipeline(&project, "gbuffer"),
             project_layout,
             alpha_of: pipeline(&prep, "alpha_of"),
             table_rows: pipeline(&prep, "table_rows"),
@@ -299,6 +301,28 @@ pub struct Environment<'p> {
     pub picture: &'p Picture,
 }
 
+/// One stackless BVH node in a GPU [`MeshCaster`], in eye-relative coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct BvhBox {
+    pub least: [f32; 3],
+    pub most: [f32; 3],
+    /// Leaf triangle range `[tri_start, tri_start + tri_count)` (`tri_count == 0` for interior).
+    pub tri_start: u32,
+    pub tri_count: u32,
+    /// Next node index to jump to when a ray misses this AABB.
+    pub after: u32,
+}
+
+/// A 3D mesh shadow caster encoded as a flat stackless BVH of eye-relative triangles.
+#[derive(Clone, Debug)]
+pub struct MeshCaster {
+    pub clip: u32,
+    pub opacity: f32,
+    pub boxes: Vec<BvhBox>,
+    /// Triangles as `[corner, edge1, edge2]` in eye-relative pixel coordinates.
+    pub triangles: Vec<[[f32; 3]; 3]>,
+}
+
 /// A scene with what it reads made ready, for [`Frame::project`].
 pub struct Scene {
     seen: wgpu::Buffer,
@@ -402,7 +426,7 @@ impl Frame<'_> {
             self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("kerf-depth"),
                 size,
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
         });
@@ -490,12 +514,14 @@ impl Frame<'_> {
     }
 
     /// Make ready what a scene reads: the pictures of what stands in a light's way, as far as its
-    /// lights read them, and how much light comes from those it has all around.
+    /// lights read them, how much light comes from those it has all around, and any 3D mesh BVH
+    /// shadow casters.
     pub fn depth_scene(
         &mut self,
         seen: &Seen,
         casters: &[Caster<'_>],
         environments: &[Environment<'_>],
+        meshes: &[MeshCaster],
     ) -> Option<Scene> {
         let gpu = self.gpu;
         let kernels = gpu.depth_kernels()?;
@@ -524,12 +550,67 @@ impl Frame<'_> {
             }
             places.push((alpha, table));
         }
+
+        // Pack mesh BVH casters right after plane caster floats/tables.
+        let mesh_float_start = float_at;
+        let mesh_table_start = table_at;
+        let mut mesh_floats: Vec<u8> = Vec::new();
+        let mut mesh_tables: Vec<u8> = Vec::new();
+        if !meshes.is_empty() {
+            // Reserve 4 u32s per mesh caster header at `mesh_table_start`.
+            let header_u32s = meshes.len() as u64 * 4;
+            let mut cur_f = mesh_float_start;
+            let mut cur_t = mesh_table_start + header_u32s;
+            let mut body_tables: Vec<u8> = Vec::new();
+            for mesh in meshes {
+                let opacity_f = cur_f as u32;
+                push(&mut mesh_floats, &[mesh.opacity]);
+                cur_f += 1;
+
+                let tri_base_f = cur_f as u32;
+                for tri in &mesh.triangles {
+                    for v in tri {
+                        push(&mut mesh_floats, v);
+                    }
+                }
+                cur_f += mesh.triangles.len() as u64 * 9;
+
+                let box_start_t = cur_t as u32;
+                for b in &mesh.boxes {
+                    let bounds_f = cur_f as u32;
+                    push(&mut mesh_floats, &b.least);
+                    push(&mut mesh_floats, &b.most);
+                    cur_f += 6;
+                    push_whole(
+                        &mut body_tables,
+                        &[bounds_f, tri_base_f + b.tri_start * 9, b.tri_count, b.after],
+                    );
+                    cur_t += 4;
+                }
+                push_whole(
+                    &mut mesh_tables,
+                    &[mesh.clip, box_start_t, mesh.boxes.len() as u32, opacity_f],
+                );
+            }
+            mesh_tables.extend_from_slice(&body_tables);
+            float_at = cur_f;
+            table_at = cur_t;
+        }
+
         let most = gpu.device.limits().max_storage_buffer_binding_size;
         if float_at * 4 > most || table_at * 4 > most {
             return None;
         }
         let floats = self.working_buffer(float_at * 4);
         let tables = self.working_buffer(table_at * 4);
+        if !mesh_floats.is_empty() {
+            gpu.queue
+                .write_buffer(&floats, mesh_float_start * 4, &mesh_floats);
+        }
+        if !mesh_tables.is_empty() {
+            gpu.queue
+                .write_buffer(&tables, mesh_table_start * 4, &mesh_tables);
+        }
         for (place, environment) in environments.iter().enumerate() {
             let at = place as u64 * cells * 2;
             let both = (&floats, &tables);
@@ -582,7 +663,15 @@ impl Frame<'_> {
         push_way(&mut scene, seen.right, seen.focal);
         push_way(&mut scene, seen.down, seen.center[0]);
         push_way(&mut scene, seen.forward, seen.center[1]);
-        push_whole(&mut scene, &[seen.lights.len() as u32, count, 0, 0]);
+        push_whole(
+            &mut scene,
+            &[
+                seen.lights.len() as u32,
+                count,
+                meshes.len() as u32,
+                mesh_table_start as u32,
+            ],
+        );
         push(&mut scene, &[seen.near, seen.share, 0.0, 0.0]);
         for on in &seen.spiral {
             push(&mut scene, on);
@@ -751,6 +840,103 @@ impl Frame<'_> {
         } else {
             &kernels.flat
         });
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(size.0.div_ceil(16), size.1.div_ceil(16), 1);
+        drop(pass);
+        Some(out)
+    }
+
+    /// Deferred GPU shading for a 3D mesh G-buffer (`albedo` RGBA32F + `gbuf` `(nx, ny, nz, ahead)`
+    /// RGBA32F), evaluating all scene lights, plane + mesh BVH shadows, and environment IBL on GPU.
+    pub fn shade_gbuffer(
+        &mut self,
+        scene: &Scene,
+        albedo: &Picture,
+        gbuf: &Picture,
+        clip: u32,
+        size: (u32, u32),
+        depths: Option<&Depths>,
+    ) -> Option<Picture> {
+        let gpu = self.gpu;
+        let kernels = gpu.depth_kernels()?;
+        let own = self.working_buffer(16);
+        let mut uniforms = Vec::with_capacity(176);
+        push_whole(
+            &mut uniforms,
+            &[
+                size.0,
+                size.1,
+                albedo.w,
+                albedo.h,
+                clip,
+                u32::from(depths.is_some()),
+                depths.map_or(0, |d| d.first_row),
+                0,
+            ],
+        );
+        uniforms.resize(176, 0);
+        let buffer = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kerf-gbuffer-uniforms"),
+                contents: &uniforms,
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let out = self.take(size.0, size.1);
+        let depth_view = depths.map_or(&kernels.no_depth, |d| &d.view);
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kerf-gbuffer"),
+            layout: &kernels.project_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&albedo.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&out.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: scene.seen.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: scene.casters.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: scene.floats.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: scene.tables.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: own.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&gbuf.view),
+                },
+            ],
+        });
+        let mut pass = self
+            .encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("kerf-gbuffer"),
+                timestamp_writes: None,
+            });
+        pass.set_pipeline(&kernels.gbuffer);
         pass.set_bind_group(0, &group, &[]);
         pass.dispatch_workgroups(size.0.div_ceil(16), size.1.div_ceil(16), 1);
         drop(pass);
