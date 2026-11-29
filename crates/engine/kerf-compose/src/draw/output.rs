@@ -104,6 +104,108 @@ impl Drawing {
         frame
     }
 
+    /// Draw multiple passes of a sequence simultaneously at `(at, scale)`, sharing one GPU frame,
+    /// one 3D scene setup, one lock-free tile-binned mesh grid (`BinnedMeshes`), and one command
+    /// submission + readback across all GPU-eligible passes (deriving `Pass::Relative` from
+    /// `Pass::Depth` and mattes from `Pass::Ids` without extra GPU passes).
+    pub fn draw_passes(drawings: &[&Drawing], at: Time, scale: f64, sixteen: bool) -> Vec<Frame> {
+        if drawings.is_empty() {
+            return Vec::new();
+        }
+        if drawings.len() == 1 {
+            let frame = if sixteen {
+                drawings[0].frame16(at, scale)
+            } else {
+                drawings[0].frame(at, scale)
+            };
+            return vec![frame];
+        }
+        let _dones: Vec<DoneWith<'_>> = drawings.iter().map(|d| DoneWith(d, at)).collect();
+        let mut out: Vec<Option<Frame>> = vec![None; drawings.len()];
+        let mut keys: Vec<(Option<u64>, Option<u128>)> = Vec::with_capacity(drawings.len());
+        let mut missing_idx: Vec<usize> = Vec::with_capacity(drawings.len());
+        for (i, d) in drawings.iter().enumerate() {
+            let key = if sixteen {
+                d.disk.is_some().then(|| d.frame_key(at, scale)).flatten()
+            } else {
+                (d.keep_frames || d.disk.is_some())
+                    .then(|| d.frame_key(at, scale))
+                    .flatten()
+            };
+            let kept = (!sixteen)
+                .then_some(key)
+                .flatten()
+                .filter(|_| d.keep_frames);
+            if let Some(frame) = kept.and_then(frames::get) {
+                out[i] = Some(frame);
+                keys.push((kept, None));
+                continue;
+            }
+            let on_disk = d.disk_key(key, at, scale);
+            if let Some((disk, dkey)) = d.disk.as_ref().zip(on_disk)
+                && let Some(frame) = disk.get(dkey, sixteen)
+            {
+                if let Some(kept) = kept {
+                    frames::put(kept, frame.clone());
+                }
+                out[i] = Some(frame);
+                keys.push((kept, on_disk));
+                continue;
+            }
+            keys.push((kept, on_disk));
+            missing_idx.push(i);
+        }
+
+        if missing_idx.len() >= 2 {
+            let missing_drawings: Vec<&Drawing> =
+                missing_idx.iter().map(|&i| drawings[i]).collect();
+            let gpu_frames = Self::gpu_frame_passes(&missing_drawings, at, scale, sixteen);
+            for (slot, drawn) in missing_idx.iter().zip(gpu_frames) {
+                if let Some(frame) = drawn {
+                    let (kept, on_disk) = keys[*slot];
+                    if let Some(kept) = kept {
+                        frames::put(kept, frame.clone());
+                    }
+                    if let Some((disk, dkey)) = drawings[*slot].disk.as_ref().zip(on_disk) {
+                        disk.put(dkey, sixteen, frame.clone());
+                    }
+                    out[*slot] = Some(frame);
+                }
+            }
+        }
+
+        out.into_iter()
+            .enumerate()
+            .map(|(i, frame)| match frame {
+                Some(frame) => frame,
+                None => {
+                    let frame = if sixteen {
+                        drawings[i].draw_frame16(at, scale)
+                    } else {
+                        drawings[i].draw_frame(at, scale)
+                    };
+                    let (kept, on_disk) = keys[i];
+                    if let Some(kept) = kept {
+                        frames::put(kept, frame.clone());
+                    }
+                    if let Some((disk, dkey)) = drawings[i].disk.as_ref().zip(on_disk) {
+                        disk.put(dkey, sixteen, frame.clone());
+                    }
+                    frame
+                }
+            })
+            .collect()
+    }
+
+    /// See [`Compositor::frame_passes_on_gpu`](crate::Compositor::frame_passes_on_gpu).
+    pub(crate) fn frame_passes_on_gpu(
+        drawings: &[&Drawing],
+        at: Time,
+        scale: f64,
+    ) -> Vec<Option<Frame>> {
+        Self::gpu_frame_passes(drawings, at, scale, false)
+    }
+
     /// The frame at `at` as the GPU draws it, or `None` where [`Drawing::frame`] would give it to the
     /// CPU, even partway through.
     pub(crate) fn frame_on_gpu(&self, at: Time, scale: f64) -> Option<Frame> {

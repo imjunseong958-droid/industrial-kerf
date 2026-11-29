@@ -395,6 +395,7 @@ pub struct Environment<'p> {
 
 /// GPU-resident lock-free 16×16 tile-binned 3D mesh triangles ready for one or more simultaneous
 /// shading/guide passes ([`Frame::raster_lit`], [`Frame::raster_guide`]).
+#[derive(Clone)]
 pub struct BinnedMeshes {
     tris: wgpu::Buffer,
     heads: wgpu::Buffer,

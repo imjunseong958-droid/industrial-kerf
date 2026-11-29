@@ -93,8 +93,27 @@ struct GpuReady {
     opaque: bool,
 }
 
+/// Shared GPU 3D scene and lock-free 16×16 tile-binned mesh cache across simultaneous AI-render
+/// AOV passes rendered inside a single [`GpuFrame`] (`Compositor::draw_passes`).
+///
+/// Invariant: every `BinnedMeshes` entry is keyed by `(ordered clip_ids, motion_step_flicks)` and
+/// is strictly immutable once written by `bin_meshes`, so `Picture`, `Ids`, `Depth`, `Relative`,
+/// `Normals`, and `Motion` all consume the exact same GPU tile grid without re-projecting,
+/// re-uploading, or re-binning meshes.
+struct MultiPassCache {
+    /// Lightweight bare clone of sequence 0's `three_d::Scene::at`, populated on the first pass.
+    bare_scene: Option<three_d::Scene>,
+    /// Cached next-frame scenes keyed by motion step flicks (`three_d::Scene::ahead`).
+    next_scenes: HashMap<i64, three_d::Scene>,
+    /// Motion step of a non-simulated `Pass::Motion` drawing in the batch so the first pass packs
+    /// `RASTER_MOTION_STRIDE = 36` once and every subsequent pass (including `Motion`) reuses it.
+    motion_step: Option<Time>,
+    /// Cached GPU-resident tile-binned meshes keyed by `(ordered clip_ids, motion_step_flicks)`.
+    binned: HashMap<(Vec<u32>, Option<i64>), Option<kerf_gpu::depth::BinnedMeshes>>,
+}
+
 /// How the clips in depth of a sequence are seen and lit at a moment, and what they read ready.
-struct Depth {
+struct Depth<'c> {
     scene: three_d::Scene,
     built: kerf_gpu::depth::Scene,
     /// The pictures of those that stand in a light's way, which drawing them need not make again.
@@ -106,9 +125,11 @@ struct Depth {
     distances: Vec<(kerf_model::Id, kerf_gpu::depth::Distance)>,
     /// Where a clip that does not cross another writes how far off it is, for a camera's blur.
     depths: Option<kerf_gpu::depth::Depths>,
+    /// Optional multi-pass cache shared across simultaneous AOV passes in one `GpuFrame`.
+    multi: Option<&'c mut MultiPassCache>,
 }
 
-impl Depth {
+impl Depth<'_> {
     fn number(&mut self, clip: &kerf_model::Id) -> u32 {
         let place = self.numbers.iter().position(|id| id == clip);
         place.unwrap_or_else(|| {
@@ -190,7 +211,7 @@ impl Drawing {
             return None;
         }
         let mut frame = gpu.frame();
-        let mut canvas = self.gpu_draw(&mut frame, 0, at, scale, None)?;
+        let mut canvas = self.gpu_draw_cached(&mut frame, 0, at, scale, None, None)?;
         if self.pass == Pass::Motion {
             canvas = frame.whole_or_nothing(canvas)?;
         }
@@ -200,6 +221,230 @@ impl Drawing {
             height: h as u32,
             rgba,
         })
+    }
+
+    /// Draw multiple same-sequence AOV passes (`Picture`, `Ids`, `Depth`, `Relative`, `Normals`,
+    /// `Motion`, mattes) simultaneously inside ONE [`GpuFrame`], sharing one 3D scene setup, one
+    /// GPU tile-binned mesh grid (`BinnedMeshes`), and one command submission + readback
+    /// (`Frame::finish_many`).
+    ///
+    /// Returns a `Vec<Option<Frame>>` aligned with `drawings`: entries that cannot run in the
+    /// shared GPU batch (e.g. `Accel::Never`, different sequence/only_filmed, unsupported GPU op)
+    /// are returned as `None` so the caller falls back cleanly to per-pass `frame()`.
+    pub(super) fn gpu_frame_passes(
+        drawings: &[&Drawing],
+        at: Time,
+        scale: f64,
+        sixteen: bool,
+    ) -> Vec<Option<Frame>> {
+        let mut results: Vec<Option<Frame>> = vec![None; drawings.len()];
+        if drawings.len() < 2 {
+            return results;
+        }
+        let scale = scale.clamp(1.0 / 16.0, 1.0);
+        // Find the first GPU-eligible drawing to anchor the shared sequence & GPU handle.
+        struct Anchor<'a> {
+            gpu: &'static Gpu,
+            size: (usize, usize),
+            seq_name: &'a str,
+            only_filmed: bool,
+            first: usize,
+        }
+        let mut anchor: Option<Anchor<'_>> = None;
+        let mut eligible: Vec<usize> = Vec::with_capacity(drawings.len());
+        for (i, drawing) in drawings.iter().enumerate() {
+            let plan = &drawing.sequences[0];
+            let (w, h) = output_size(plan.width, plan.height, scale);
+            if matches!(drawing.accel, Accel::Auto | Accel::Settled) && w * h < SMALLEST_PIXELS {
+                continue;
+            }
+            let Some(gpu) = drawing.gpu() else {
+                continue;
+            };
+            if !drawing.gpu_can_draw(gpu, 0, at, scale) {
+                continue;
+            }
+            match &anchor {
+                None => {
+                    anchor = Some(Anchor {
+                        gpu,
+                        size: (w, h),
+                        seq_name: plan.name.as_str(),
+                        only_filmed: drawing.only_filmed,
+                        first: i,
+                    });
+                    eligible.push(i);
+                }
+                Some(a)
+                    if a.size == (w, h)
+                        && plan.name.as_str() == a.seq_name
+                        && drawing.only_filmed == a.only_filmed
+                        && drawing.ids == drawings[a.first].ids
+                        && plan.tracks.len() == drawings[a.first].sequences[0].tracks.len() =>
+                {
+                    eligible.push(i);
+                }
+                Some(_) => {}
+            }
+        }
+        let Some(Anchor {
+            gpu, size: (w, h), ..
+        }) = anchor
+        else {
+            return results;
+        };
+        if eligible.len() < 2 {
+            return results;
+        }
+
+        // Deduplicate derived passes inside the batch:
+        // 1. `Pass::Relative` (with no matte) is bit-identical to `Pass::Depth` before
+        //    `stretch_to_its_own`, so derive it directly from `Depth`'s raw bytes.
+        // 2. Matte passes (`Pass::Ids` with non-empty `matte`) are bit-identical to `Pass::Ids`
+        //    (matching `hard` flag) before `finish_pass_bytes`, so derive them from the first
+        //    `Pass::Ids` pass with the same `hard` flag.
+        let mut primary: Vec<usize> = Vec::with_capacity(eligible.len());
+        let mut derived: Vec<(usize, usize)> = Vec::new();
+        let depth_primary = eligible
+            .iter()
+            .copied()
+            .find(|&i| drawings[i].pass == Pass::Depth && drawings[i].matte.is_empty());
+        let mut ids_primary_by_hard: [Option<usize>; 2] = [None; 2];
+        for &i in &eligible {
+            let d = drawings[i];
+            if d.pass == Pass::Ids {
+                let slot = usize::from(d.hard);
+                if d.matte.is_empty() && ids_primary_by_hard[slot].is_none() {
+                    ids_primary_by_hard[slot] = Some(i);
+                }
+            }
+        }
+        for &i in &eligible {
+            let d = drawings[i];
+            if d.pass == Pass::Ids && ids_primary_by_hard[usize::from(d.hard)].is_none() {
+                ids_primary_by_hard[usize::from(d.hard)] = Some(i);
+            }
+        }
+        for &i in &eligible {
+            let d = drawings[i];
+            if d.pass == Pass::Relative
+                && d.matte.is_empty()
+                && let Some(src) = depth_primary
+            {
+                derived.push((i, src));
+                continue;
+            }
+            if d.pass == Pass::Ids
+                && !d.matte.is_empty()
+                && let Some(src) = ids_primary_by_hard[usize::from(d.hard)]
+                && src != i
+            {
+                derived.push((i, src));
+                continue;
+            }
+            primary.push(i);
+        }
+
+        // Order `Pass::Picture` first so it builds the full lit scene and populates `bare_scene`
+        // and `binned` once for every guide pass that follows.
+        primary.sort_by_key(|&i| {
+            if drawings[i].pass == Pass::Picture {
+                0u8
+            } else {
+                1u8
+            }
+        });
+
+        let motion_step = primary
+            .iter()
+            .copied()
+            .find(|&i| drawings[i].pass == Pass::Motion)
+            .map(|i| drawings[i].step);
+
+        let mut frame = gpu.frame();
+        let mut cache = MultiPassCache {
+            bare_scene: None,
+            next_scenes: HashMap::new(),
+            motion_step,
+            binned: HashMap::new(),
+        };
+
+        let mut canvases: Vec<(usize, GpuPicture, kerf_gpu::Finish)> =
+            Vec::with_capacity(primary.len());
+        for &i in &primary {
+            let drawing = drawings[i];
+            let Some(mut canvas) =
+                drawing.gpu_draw_cached(&mut frame, 0, at, scale, None, Some(&mut cache))
+            else {
+                return results;
+            };
+            if drawing.pass == Pass::Motion {
+                let Some(cleaned) = frame.whole_or_nothing(canvas) else {
+                    return results;
+                };
+                canvas = cleaned;
+            }
+            let hdr = drawing
+                .hdr
+                .as_ref()
+                .filter(|_| drawing.pass == Pass::Picture);
+            let (out_pic, finish_mode) = match (sixteen, hdr) {
+                (false, Some(output)) => {
+                    let sdr = frame.hdr_output(&canvas, output, false);
+                    frame.release(canvas);
+                    (sdr, kerf_gpu::Finish::Eight)
+                }
+                (false, None) => (canvas, kerf_gpu::Finish::Eight),
+                (true, Some(output)) => {
+                    let signal = frame.hdr_output(&canvas, output, true);
+                    frame.release(canvas);
+                    (signal, kerf_gpu::Finish::Signal)
+                }
+                (true, None) => (canvas, kerf_gpu::Finish::Sixteen),
+            };
+            canvases.push((i, out_pic, finish_mode));
+        }
+
+        let items: Vec<(&GpuPicture, kerf_gpu::Finish)> =
+            canvases.iter().map(|(_, pic, mode)| (pic, *mode)).collect();
+        let Some(raw_bytes) = frame.finish_many(&items) else {
+            return results;
+        };
+
+        // Keep raw pre-matte bytes for any derived pass (Relative from Depth, matte from Ids).
+        let mut raw_by_index: HashMap<usize, Vec<u8>> = HashMap::new();
+        let need_raw: std::collections::HashSet<usize> =
+            derived.iter().map(|&(_, src)| src).collect();
+        for ((i, _, _), mut rgba) in canvases.into_iter().zip(raw_bytes) {
+            if need_raw.contains(&i) {
+                raw_by_index.insert(i, rgba.clone());
+            }
+            if sixteen {
+                drawings[i].finish_pass_bytes16(&mut rgba);
+            } else {
+                drawings[i].finish_pass_bytes(&mut rgba);
+            }
+            results[i] = Some(Frame {
+                width: w as u32,
+                height: h as u32,
+                rgba,
+            });
+        }
+        for (dst, src) in derived {
+            if let Some(mut rgba) = raw_by_index.get(&src).cloned() {
+                if sixteen {
+                    drawings[dst].finish_pass_bytes16(&mut rgba);
+                } else {
+                    drawings[dst].finish_pass_bytes(&mut rgba);
+                }
+                results[dst] = Some(Frame {
+                    width: w as u32,
+                    height: h as u32,
+                    rgba,
+                });
+            }
+        }
+        results
     }
 
     fn gpu(&self) -> Option<&'static Gpu> {
@@ -734,6 +979,20 @@ impl Drawing {
         scale: f64,
         angle: Option<&kerf_model::Id>,
     ) -> Option<GpuPicture> {
+        self.gpu_draw_cached(frame, index, at, scale, angle, None)
+    }
+
+    /// Sequence `index` at its time `at`, optionally sharing 3D scene and tile-binned GPU meshes
+    /// via `multi` across simultaneous AOV passes in the same [`GpuFrame`].
+    fn gpu_draw_cached(
+        &self,
+        frame: &mut GpuFrame<'static>,
+        index: usize,
+        at: Time,
+        scale: f64,
+        angle: Option<&kerf_model::Id>,
+        multi: Option<&mut MultiPassCache>,
+    ) -> Option<GpuPicture> {
         let plan = &self.sequences[index];
         let (w, h) = output_size(plan.width, plan.height, scale);
         let mut canvas = frame.clear(w as u32, h as u32);
@@ -745,7 +1004,7 @@ impl Drawing {
                 .any(|shown| shown.shows(at) && shown.plan.three_d)
         });
         let mut depth = if in_depth {
-            Some(self.gpu_depth(frame, plan, &tracks, at, scale, (w, h))?)
+            Some(self.gpu_depth(frame, plan, &tracks, at, scale, (w, h), multi)?)
         } else {
             None
         };
@@ -1049,7 +1308,11 @@ impl Drawing {
 
     /// How the clips in depth of `tracks` are seen and lit at `at`, with their pictures ready when a
     /// light casts shadows, and only then, and the pictures of the lights all around.
-    fn gpu_depth(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPU depth setup threads frame, sequence, tracks, timing, canvas size, and optional multi-pass cache"
+    )]
+    fn gpu_depth<'c>(
         &self,
         frame: &mut GpuFrame<'static>,
         plan: &SequencePlan,
@@ -1057,15 +1320,54 @@ impl Drawing {
         at: Time,
         scale: f64,
         size: (usize, usize),
-    ) -> Option<Depth> {
-        let scene = three_d::Scene::at(plan, at, size);
+        mut multi: Option<&'c mut MultiPassCache>,
+    ) -> Option<Depth<'c>> {
         let scene = if self.pass == Pass::Picture {
-            scene
+            let full = three_d::Scene::at(plan, at, size);
+            if let Some(cache) = multi.as_deref_mut()
+                && cache.bare_scene.is_none()
+            {
+                cache.bare_scene = Some(full.bare_clone());
+            }
+            full
+        } else if let Some(cache) = multi.as_deref_mut() {
+            if let Some(bare) = &cache.bare_scene {
+                bare.bare_clone()
+            } else {
+                let bare = three_d::Scene::at(plan, at, size).bare();
+                cache.bare_scene = Some(bare.bare_clone());
+                bare
+            }
         } else {
-            scene.bare()
+            three_d::Scene::at(plan, at, size).bare()
         };
         let canvas = (size.0 as u32, size.1 as u32);
-        let mut depth_numbers = Vec::new();
+        // Pre-register every showing 3D clip in deterministic track order so simultaneous passes
+        // (`Picture`, `Ids`, `Depth`, `Relative`, `Normals`, `Motion`) assign identical `clip_id`
+        // integers and hit the exact same cached `BinnedMeshes` entries.
+        let mut depth_numbers: Vec<kerf_model::Id> = Vec::new();
+        for shown in tracks
+            .iter()
+            .flat_map(|track| &track.shown)
+            .filter(|shown| {
+                shown.shows(at)
+                    && shown.plan.three_d
+                    && !matches!(shown.plan.source, Source::Nothing | Source::Adjustment)
+            })
+        {
+            if !depth_numbers.iter().any(|id| id == &shown.plan.clip.id) {
+                depth_numbers.push(shown.plan.clip.id.clone());
+            }
+        }
+        let number_of = |numbers: &mut Vec<kerf_model::Id>, id: &kerf_model::Id| -> u32 {
+            numbers
+                .iter()
+                .position(|known| known == id)
+                .unwrap_or_else(|| {
+                    numbers.push(id.clone());
+                    numbers.len() - 1
+                }) as u32
+        };
         let mut distances = Vec::new();
         let mut ready: Vec<(kerf_model::Id, GpuReady)> = Vec::new();
         let mut casters = Vec::new();
@@ -1092,8 +1394,7 @@ impl Drawing {
                     if opacity <= 0.0 {
                         continue;
                     }
-                    let number = depth_numbers.len() as u32;
-                    depth_numbers.push(shown.plan.clip.id.clone());
+                    let number = number_of(&mut depth_numbers, &shown.plan.clip.id);
                     let standing_mesh =
                         three_d::mesh::Standing::of(&scene, &shown.plan, &placement, opacity);
                     mesh_casters.push(standing_mesh.to_gpu_caster(scene.camera_eye(), number));
@@ -1111,8 +1412,7 @@ impl Drawing {
                 let deep = three_d::depth_of(&shown.plan, time, height);
                 let bevel = three_d::bevel_of(&shown.plan, time, height);
                 let round = three_d::bevel_is_round(&shown.plan);
-                let number = depth_numbers.len() as u32;
-                depth_numbers.push(shown.plan.clip.id.clone());
+                let number = number_of(&mut depth_numbers, &shown.plan.clip.id);
                 let crop = one.crop.unwrap_or_else(|| Rect::new(0.0, 0.0, pw, ph));
                 let distance = if bevel > 0.0 {
                     let width = bevel / plane.pixel_size();
@@ -1197,6 +1497,7 @@ impl Drawing {
             numbers: depth_numbers,
             distances,
             depths: None,
+            multi,
         })
     }
 
@@ -1335,39 +1636,102 @@ impl Drawing {
         &self,
         frame: &mut GpuFrame<'static>,
         sequence: &SequencePlan,
-        depth: &Depth,
+        depth: &mut Depth<'_>,
         specs: &[(&ClipPlan, Placement, u32)],
         (at, scale): (Time, f64),
         size: (u32, u32),
         depths: Option<&kerf_gpu::depth::Depths>,
     ) -> Option<Option<GpuPicture>> {
         let canvas_usize = (size.0 as usize, size.1 as usize);
-        let next_motion = (self.pass == Pass::Motion).then(|| {
-            let next_scene = three_d::Scene::ahead(sequence, at, self.step, canvas_usize);
-            let next_placements: Vec<Placement> = specs
-                .iter()
-                .map(
-                    |(plan, placement, _)| match sequence.moving(plan, at, scale) {
-                        Some(moving) => {
-                            let (there, moved) = moving.to(at + self.step);
-                            there.with(moved.then_apply(&placement.to_output))
-                        }
-                        None => *placement,
-                    },
-                )
-                .collect();
-            (next_scene, next_placements)
+        let bin_step = if self.pass == Pass::Motion {
+            Some(self.step)
+        } else if !depth.scene.has_simulated() {
+            depth.multi.as_deref().and_then(|cache| cache.motion_step)
+        } else {
+            None
+        };
+        let cache_key = depth.multi.as_ref().map(|_| {
+            (
+                specs.iter().map(|(_, _, id)| *id).collect::<Vec<u32>>(),
+                bin_step.map(Time::flicks),
+            )
         });
-        let packed = three_d::mesh::pack_gpu_tris(
-            &depth.scene,
-            specs,
-            canvas_usize,
-            next_motion.as_ref().map(|(ns, np)| (ns, np.as_slice())),
-        );
-        if packed.tris.is_empty() {
-            return Some(None);
-        }
-        let binned = frame.bin_meshes(&packed.tris, packed.stride, size, packed.max_nodes)?;
+
+        let cached_bin = cache_key
+            .as_ref()
+            .and_then(|key| depth.multi.as_deref()?.binned.get(key).cloned());
+        let binned = match cached_bin {
+            Some(Some(binned)) => binned,
+            Some(None) => return Some(None),
+            None => {
+                let use_shared = depth.multi.is_none() && self.sharing.is_some();
+                let next_placements: Option<Vec<Placement>> = bin_step.map(|step| {
+                    specs
+                        .iter()
+                        .map(
+                            |(plan, placement, _)| match sequence.moving(plan, at, scale) {
+                                Some(moving) => {
+                                    let (there, moved) = moving.to(at + step);
+                                    there.with(moved.then_apply(&placement.to_output))
+                                }
+                                None => *placement,
+                            },
+                        )
+                        .collect()
+                });
+                let owned_next: Option<three_d::Scene>;
+                let next_scene_ref: Option<&three_d::Scene> = match bin_step {
+                    Some(step) => {
+                        if let Some(cache) = depth.multi.as_deref_mut() {
+                            let entry =
+                                cache.next_scenes.entry(step.flicks()).or_insert_with(|| {
+                                    three_d::Scene::ahead(sequence, at, step, canvas_usize)
+                                });
+                            Some(&*entry)
+                        } else {
+                            owned_next =
+                                Some(three_d::Scene::ahead(sequence, at, step, canvas_usize));
+                            owned_next.as_ref()
+                        }
+                    }
+                    None => None,
+                };
+                let clip_ids: Vec<u32> = specs.iter().map(|(_, _, id)| *id).collect();
+                let pack = || {
+                    three_d::mesh::pack_gpu_tris(
+                        &depth.scene,
+                        specs,
+                        canvas_usize,
+                        next_scene_ref.zip(next_placements.as_deref()),
+                    )
+                };
+                let packed = if use_shared {
+                    self.shared_packed_tris(
+                        sequence,
+                        (at, scale),
+                        canvas_usize,
+                        bin_step.map(Time::flicks),
+                        clip_ids,
+                        pack,
+                    )
+                } else {
+                    std::sync::Arc::new(pack())
+                };
+                let built = if packed.tris.is_empty() {
+                    None
+                } else {
+                    Some(frame.bin_meshes(&packed.tris, packed.stride, size, packed.max_nodes)?)
+                };
+                if let (Some(cache), Some(key)) = (depth.multi.as_deref_mut(), cache_key) {
+                    cache.binned.insert(key, built.clone());
+                }
+                match built {
+                    Some(binned) => binned,
+                    None => return Some(None),
+                }
+            }
+        };
+
         let drawn = match self.pass {
             Pass::Picture => frame.raster_lit(&binned, &depth.built, depths)?,
             Pass::Ids => {
@@ -1405,7 +1769,17 @@ impl Drawing {
                 depths,
             )?,
             Pass::Motion => {
-                let (next_scene, _) = next_motion.as_ref()?;
+                let step = self.step;
+                let owned_next: Option<three_d::Scene>;
+                let next_scene: &three_d::Scene = if let Some(cache) = depth.multi.as_deref_mut() {
+                    cache
+                        .next_scenes
+                        .entry(step.flicks())
+                        .or_insert_with(|| three_d::Scene::ahead(sequence, at, step, canvas_usize))
+                } else {
+                    owned_next = Some(three_d::Scene::ahead(sequence, at, step, canvas_usize));
+                    owned_next.as_ref()?
+                };
                 let (next_focal, next_center) = next_scene.camera_projection();
                 let height = f64::from(size.1) * self.kept;
                 frame.raster_guide(

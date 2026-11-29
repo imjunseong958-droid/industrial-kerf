@@ -123,8 +123,9 @@ impl Following {
     /// The take's depth at sequence time `at`, a byte a pixel, nearer whiter, row by row at
     /// [`Self::size`].
     pub fn frame(&mut self, at: Time, take: &[u8]) {
-        let guide = self.depth.frame(at, self.scale);
-        let ids = self.ids.frame(at, self.scale);
+        let mut passes = Compositor::draw_passes(&[&self.depth, &self.ids], at, self.scale);
+        let ids = passes.pop().expect("ids pass");
+        let guide = passes.pop().expect("depth pass");
         let pixels = (guide.width * guide.height) as usize;
         if take.len() != pixels || ids.rgba.len() != guide.rgba.len() {
             return;

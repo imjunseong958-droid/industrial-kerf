@@ -195,13 +195,18 @@ impl Placing {
     /// The take's picture at sequence time `at`, four bytes a pixel, row by row at
     /// [`Self::size`]. Frames are given in order; those past [`MOST_FRAMES`] are left.
     pub fn frame(&mut self, at: Time, take: &[u8]) {
-        let ids = self.ids.frame(at, self.scale);
-        if take.len() != ids.rgba.len() || self.take.len() >= MOST_FRAMES {
+        if self.take.len() >= MOST_FRAMES {
+            return;
+        }
+        let mut passes = Compositor::draw_passes(&[&self.ids, &self.picture], at, self.scale);
+        let picture = passes.pop().expect("picture pass");
+        let ids = passes.pop().expect("ids pass");
+        if take.len() != ids.rgba.len() {
             return;
         }
         self.guide
             .push(box_of(&ids.rgba, ids.width as usize, self.color));
-        self.drawn.push(self.picture.frame(at, self.scale).rgba);
+        self.drawn.push(picture.rgba);
         self.take.push(take.to_vec());
     }
 

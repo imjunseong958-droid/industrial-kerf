@@ -706,3 +706,139 @@ fn mesh_ai_guide_passes_hold_to_the_cpu() {
     holds_pass("mesh guide normals", scene, Pass::Normals);
     holds_pass("mesh guide motion", scene, Pass::Motion);
 }
+
+#[test]
+fn simultaneous_multi_aov_passes_match_individual_draws() {
+    if kerf_gpu::shared().is_none() {
+        eprintln!("multi-aov: no GPU here");
+        return;
+    }
+    let body = concat!(
+        "  track V1 video\n    clip floor gen=solid@1 at=0f dur=24f\n",
+        "      set color=#a0a0a0 three_d=true rotate_x=-90 y=0.35 z=1.8 scale=6\n",
+        "  track V2 video\n    clip m1 gen=mesh@1 at=0f dur=24f\n",
+        "      set kind=box width=0.4 height=0.4 length=0.4 color=#c04030 x={0f:-0.35 24f:-0.05} y=0.12 z=0.8 rotate_y=25\n",
+        "  track V3 video\n    clip m2 gen=mesh@1 at=0f dur=24f\n",
+        "      set kind=ball width=0.32 height=0.32 length=0.32 color=#3060c0 x=0.05 y=0.14 z=0.15\n",
+        "  track V4 video\n    clip m3 gen=mesh@1 at=0f dur=24f\n",
+        "      set kind=cylinder width=0.28 height=0.46 length=0.28 color=#40a050 x=0.26 y=0.10 z=1.5\n",
+        "  track V5 video\n    clip sun gen=light@1 at=0f dur=24f\n",
+        "      set kind=directional x=0.35 y=1 z=0.45 shadow=0.9\n",
+        "  track V6 video\n    clip cam gen=camera@1 at=0f dur=24f\n",
+        "      set x={0f:-0.08 24f:0.08}\n",
+    );
+    let text =
+        format!("kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=960x540 audio=48000\n{body}");
+    let project = parse_document(&text, Catalog::builtin())
+        .unwrap_or_else(|errors| panic!("{errors:?}"))
+        .project;
+    let specs: Vec<(&str, ComposeOptions)> = vec![
+        (
+            "picture",
+            ComposeOptions {
+                pass: Pass::Picture,
+                accel: Accel::Always,
+                frame_folder: None,
+                keep_frames: false,
+                ..ComposeOptions::default()
+            },
+        ),
+        (
+            "ids",
+            ComposeOptions {
+                pass: Pass::Ids,
+                hard_edges: true,
+                accel: Accel::Always,
+                frame_folder: None,
+                keep_frames: false,
+                ..ComposeOptions::default()
+            },
+        ),
+        (
+            "depth",
+            ComposeOptions {
+                pass: Pass::Depth,
+                accel: Accel::Always,
+                frame_folder: None,
+                keep_frames: false,
+                ..ComposeOptions::default()
+            },
+        ),
+        (
+            "relative",
+            ComposeOptions {
+                pass: Pass::Relative,
+                accel: Accel::Always,
+                frame_folder: None,
+                keep_frames: false,
+                ..ComposeOptions::default()
+            },
+        ),
+        (
+            "normals",
+            ComposeOptions {
+                pass: Pass::Normals,
+                accel: Accel::Always,
+                frame_folder: None,
+                keep_frames: false,
+                ..ComposeOptions::default()
+            },
+        ),
+        (
+            "motion",
+            ComposeOptions {
+                pass: Pass::Motion,
+                accel: Accel::Always,
+                frame_folder: None,
+                keep_frames: false,
+                ..ComposeOptions::default()
+            },
+        ),
+        (
+            "matte m2",
+            ComposeOptions {
+                pass: Pass::Ids,
+                hard_edges: true,
+                matte: vec!["m2".to_owned()],
+                accel: Accel::Always,
+                frame_folder: None,
+                keep_frames: false,
+                ..ComposeOptions::default()
+            },
+        ),
+    ];
+    let compositors: Vec<Compositor> = specs
+        .iter()
+        .map(|(_, opts)| Compositor::new(&project, Catalog::builtin(), opts).expect("composes"))
+        .collect();
+    let refs: Vec<&Compositor> = compositors.iter().collect();
+    let at = Rate::FPS_24.time_of(12);
+
+    let batch = Compositor::frame_passes_on_gpu(&refs, at, 1.0);
+    assert_eq!(batch.len(), specs.len());
+    for ((name, _), (comp, drawn)) in specs.iter().zip(compositors.iter().zip(batch)) {
+        let drawn = drawn.unwrap_or_else(|| panic!("{name} fell back to CPU in multi-AOV batch"));
+        let solo = comp
+            .frame_on_gpu(at, 1.0)
+            .unwrap_or_else(|| panic!("{name} fell back to CPU solo"));
+        assert_eq!(
+            (drawn.width, drawn.height),
+            (solo.width, solo.height),
+            "{name} size mismatch"
+        );
+        assert!(
+            drawn.rgba == solo.rgba,
+            "{name} multi-AOV output diverged from solo GPU pass"
+        );
+    }
+
+    // 16-bit simultaneous batch matches individual 16-bit draws byte-for-byte.
+    let batch16 = Compositor::draw_passes16(&refs, at, 1.0);
+    for ((name, _), (comp, drawn16)) in specs.iter().zip(compositors.iter().zip(batch16)) {
+        let solo16 = comp.frame16(at, 1.0);
+        assert!(
+            drawn16.rgba == solo16.rgba,
+            "{name} 16-bit multi-AOV diverged from solo frame16"
+        );
+    }
+}

@@ -626,6 +626,22 @@ impl Scene {
         self
     }
 
+    /// Lightweight clone of the camera, carried parent rigs, and physics poses with no lights,
+    /// shadow casters, or depth-of-field aperture — used when sharing one [`Scene`] across
+    /// simultaneous AI guide passes (`Ids`, `Depth`, `Relative`, `Normals`, `Motion`).
+    pub(super) fn bare_clone(&self) -> Self {
+        Self {
+            camera: self.camera,
+            lights: Vec::new(),
+            casters: Vec::new(),
+            standing: mesh::InTheWay::default(),
+            focus: self.focus,
+            aperture: 0.0,
+            carried: self.carried.clone(),
+            simulated: self.simulated.clone(),
+        }
+    }
+
     /// Depth-pass normalization distance `unit` (`unit / (unit + ahead)`).
     pub(super) fn near_unit(&self) -> f32 {
         (self.camera.height / 2.0 / (DEFAULT_FOV.to_radians() / 2.0).tan()) as f32

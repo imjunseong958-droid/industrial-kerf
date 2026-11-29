@@ -2019,6 +2019,74 @@ impl<'a> Frame<'a> {
         bytes
     }
 
+    /// Encode and read back multiple finished pictures in a single command submission and a single
+    /// device wait (used for simultaneous multi-AOV AI guide passes).
+    pub fn finish_many(mut self, items: &[(&Picture, Finish)]) -> Option<Vec<Vec<u8>>> {
+        if items.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut pending = Vec::with_capacity(items.len());
+        for &(picture, finish) in items {
+            pending.push(self.encode_finish(picture, finish));
+        }
+        let submission = self.submit();
+        self.working.clear();
+        self.working_r32.clear();
+        self.sent.clear();
+        self.gpu.give_back(std::mem::take(&mut self.used));
+        self.gpu
+            .keep_buffers(std::mem::take(&mut self.used_buffers));
+
+        let mut receivers = Vec::with_capacity(pending.len());
+        for (buffer, _, _, _) in &pending {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    let _ = sender.send(result);
+                });
+            receivers.push(receiver);
+        }
+        self.gpu
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(FRAME_TIMEOUT),
+            })
+            .ok()?;
+
+        let mut out = Vec::with_capacity(pending.len());
+        for ((buffer, row, tight, total), receiver) in pending.into_iter().zip(receivers) {
+            receiver.recv_timeout(FRAME_TIMEOUT).ok()?.ok()?;
+            let bytes = {
+                let slice = buffer.slice(..);
+                let data = slice.get_mapped_range().ok()?;
+                if row as usize == tight {
+                    data[..total].to_vec()
+                } else {
+                    let mut packed = Vec::with_capacity(total);
+                    for line in data.chunks_exact(row as usize) {
+                        packed.extend_from_slice(&line[..tight]);
+                    }
+                    packed
+                }
+            };
+            buffer.unmap();
+            let size = buffer.size();
+            self.gpu
+                .pool()
+                .staging
+                .entry(size)
+                .or_default()
+                .push(buffer);
+            out.push(bytes);
+        }
+        if self.gpu.failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(out)
+    }
+
     /// Submit the frame and read `picture` back as it is, for tests of the kernels.
     pub fn read_floats(mut self, picture: &Picture) -> Option<Vec<f32>> {
         let row = align_row(picture.w * 16);
@@ -2041,7 +2109,11 @@ impl<'a> Frame<'a> {
         Some(rows)
     }
 
-    fn finish_encoded(&mut self, picture: &Picture, finish: Finish) -> Option<Vec<u8>> {
+    fn encode_finish(
+        &mut self,
+        picture: &Picture,
+        finish: Finish,
+    ) -> (wgpu::Buffer, u32, usize, usize) {
         let gpu = self.gpu;
         let (w, h) = (picture.w, picture.h);
         let (format, per_pixel, layout, pipeline) = match finish {
@@ -2103,6 +2175,11 @@ impl<'a> Frame<'a> {
         self.used.push((key, target));
         let tight = (w * per_pixel) as usize;
         let total = tight * h as usize;
+        (buffer, row, tight, total)
+    }
+
+    fn finish_encoded(&mut self, picture: &Picture, finish: Finish) -> Option<Vec<u8>> {
+        let (buffer, row, tight, total) = self.encode_finish(picture, finish);
         self.submit_and_map(buffer, |data| {
             if row as usize == tight {
                 data[..total].to_vec()
@@ -2244,8 +2321,8 @@ fn align_row(bytes: u32) -> u32 {
 }
 
 /// How a finished picture comes back.
-#[derive(Clone, Copy)]
-enum Finish {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finish {
     /// 8-bit sRGB.
     Eight,
     /// 16-bit sRGB.

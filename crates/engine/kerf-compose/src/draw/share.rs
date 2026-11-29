@@ -47,21 +47,34 @@ pub(super) struct SeenKey {
     pub(super) by: u64,
 }
 
+/// Projected GPU 3D mesh triangle stream shared across parallel pass drawings
+/// ([`crate::Compositor::passes`]) at the same frame, scale, canvas, and clip-ID batch.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct PackedTrisKey {
+    pub(super) sequence: usize,
+    pub(super) at: i64,
+    pub(super) scale: u64,
+    pub(super) canvas: (usize, usize),
+    pub(super) motion_step: Option<i64>,
+    pub(super) clip_ids: Vec<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Key {
     Ready(ReadyKey),
     Seen(Box<SeenKey>),
+    PackedTris(Box<PackedTrisKey>),
 }
 
 impl Key {
     /// The frame of the program's sequence it is of, by its time: none for one of a sequence it
     /// nests, which may be of more than one.
     fn frame(&self) -> Option<i64> {
-        let ready = match self {
-            Self::Ready(ready) => ready,
-            Self::Seen(seen) => &seen.ready,
-        };
-        (ready.sequence == 0).then_some(ready.at)
+        match self {
+            Self::Ready(ready) => (ready.sequence == 0).then_some(ready.at),
+            Self::Seen(seen) => (seen.ready.sequence == 0).then_some(seen.ready.at),
+            Self::PackedTris(tris) => (tris.sequence == 0).then_some(tris.at),
+        }
     }
 }
 
@@ -70,6 +83,7 @@ enum Thing {
     /// None where the clip draws nothing then.
     Ready(Option<Ready>),
     Seen(Arc<three_d::Seen>),
+    PackedTris(Arc<three_d::mesh::PackedMeshTris>),
 }
 
 impl Thing {
@@ -77,6 +91,7 @@ impl Thing {
         match self {
             Self::Ready(ready) => ready.as_ref().map_or(0, |ready| ready.picture.px.len() * 4),
             Self::Seen(seen) => seen.bytes(),
+            Self::PackedTris(tris) => tris.tris.len() * std::mem::size_of::<f32>(),
         }
     }
 }
@@ -326,7 +341,9 @@ impl Share<'_> {
             Thing::Seen(Arc::new(see()))
         }) {
             Thing::Seen(seen) => seen,
-            Thing::Ready(_) => unreachable!("a key of what is seen is made only into that"),
+            Thing::Ready(_) | Thing::PackedTris(_) => {
+                unreachable!("a key of what is seen is made only into that")
+            }
         }
     }
 }
@@ -410,7 +427,46 @@ impl Drawing {
         let Sharing { shared, me } = share.sharing;
         match shared.thing(*me, Key::Ready(share.ready), || Thing::Ready(make())) {
             Thing::Ready(ready) => ready,
-            Thing::Seen(_) => unreachable!("a key of a picture is made only into that"),
+            Thing::Seen(_) | Thing::PackedTris(_) => {
+                unreachable!("a key of a picture is made only into that")
+            }
+        }
+    }
+
+    /// Projected GPU 3D triangle stream for `sequence` at `(at, scale)`, shared across parallel
+    /// pass drawings (`Compositor::passes`) when this drawing participates in sharing.
+    pub(super) fn shared_packed_tris(
+        &self,
+        sequence: &SequencePlan,
+        (at, scale): (Time, f64),
+        canvas: (usize, usize),
+        motion_step: Option<i64>,
+        clip_ids: Vec<u32>,
+        make: impl FnOnce() -> three_d::mesh::PackedMeshTris,
+    ) -> Arc<three_d::mesh::PackedMeshTris> {
+        let Some(Sharing { shared, me }) = &self.sharing else {
+            return Arc::new(make());
+        };
+        let Some(seq_idx) = self
+            .sequences
+            .iter()
+            .position(|other| std::ptr::eq(other, sequence))
+        else {
+            return Arc::new(make());
+        };
+        let key = Key::PackedTris(Box::new(PackedTrisKey {
+            sequence: seq_idx,
+            at: at.flicks(),
+            scale: scale.to_bits(),
+            canvas,
+            motion_step,
+            clip_ids,
+        }));
+        match shared.thing(*me, key, || Thing::PackedTris(Arc::new(make()))) {
+            Thing::PackedTris(tris) => tris,
+            Thing::Ready(_) | Thing::Seen(_) => {
+                unreachable!("a packed-tris key is made only into that")
+            }
         }
     }
 }
