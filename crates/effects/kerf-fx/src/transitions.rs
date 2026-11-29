@@ -25,7 +25,7 @@ use rayon::prelude::*;
 
 pub mod cards;
 mod dissolve;
-mod flow;
+pub mod flow;
 pub mod gpu;
 mod grunge;
 mod legacy;

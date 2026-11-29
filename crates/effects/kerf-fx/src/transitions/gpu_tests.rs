@@ -183,6 +183,7 @@ fn which_transitions_have_kernels() {
         "light-sweep",
         "liquid-distortion",
         "luma-fade",
+        "morph-cut",
         "mosaic",
         "neon-wipe",
         "panel-wipe",
@@ -205,7 +206,7 @@ fn which_transitions_have_kernels() {
         "whip",
         "zoom-blur",
     ];
-    const ON_THE_CPU: &[&str] = &["morph-cut"];
+    const ON_THE_CPU: &[&str] = &[];
     let params = Params::new();
     let (mut with, mut without) = (Vec::new(), Vec::new());
     for def in transitions() {
@@ -221,4 +222,66 @@ fn which_transitions_have_kernels() {
     assert_eq!(with, KERNELS);
     assert_eq!(without, ON_THE_CPU);
     assert_eq!(with.len() + without.len(), 54);
+}
+
+/// High-resolution (`w > WORK_W = 640`) optical-flow test: exercises `work_luma` downscaling,
+/// multi-level pyramid Lucas-Kanade, lock-free deterministic forward splat, hole filling, and
+/// flow-scaled `warp_blend` against CPU, and checks that uniform motion lands accurately at the
+/// half-way ground truth rather than ghosting like frame blending.
+#[test]
+fn morph_cut_high_res_tracks_motion_and_matches_cpu() {
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    const HW: usize = 960;
+    const HH: usize = 540;
+    let scene = |dx: f32, dy: f32| {
+        paint(HW, HH, |x, y| {
+            let (u, v) = (x - dx, y - dy);
+            let l = 0.35
+                + 0.15 * (u * 0.045).sin() * (v * 0.037).cos()
+                + 0.10 * ((u + v) * 0.025).sin()
+                + 0.05 * (u * 0.11 - v * 0.07).cos();
+            [l, l * 0.9, l * 0.8, 1.0]
+        })
+    };
+    let a = scene(0.0, 0.0);
+    let b = scene(18.0, -9.0);
+    let want = scene(9.0, -4.5);
+    let blend = a.clone().lerp(&b, 0.5);
+    let def = Catalog::builtin()
+        .all()
+        .find(|d| d.id.as_str() == "morph-cut")
+        .expect("morph-cut in catalog");
+    let params = Params::new();
+    let fx = Fx::new(def, &params).expect("morph-cut builds");
+    let kernel = Kernel::of(&fx, (HW, HH), 0.5, 1.0).expect("morph-cut runs on gpu");
+    let cpu = apply_scaled(&fx, &a, &b, 0.5, 1.0);
+    let found = on_gpu(gpu, &kernel, &a, &b);
+    let (worst, off) = apart(&cpu.px, &found, 5e-4);
+    assert!(
+        off <= 0.005,
+        "high-res morph-cut GPU vs CPU diverged: worst {worst}, {:.3}% off",
+        off * 100.0
+    );
+    let interior_err = |px: &[f32]| -> f32 {
+        let margin = 36;
+        let (mut sum, mut n) = (0.0f32, 0usize);
+        for y in margin..HH - margin {
+            for x in margin..HW - margin {
+                let i = (y * HW + x) * 4;
+                for c in 0..3 {
+                    sum += (px[i + c] - want.px[i + c]).abs();
+                }
+                n += 3;
+            }
+        }
+        sum / n as f32
+    };
+    let e_gpu = interior_err(&found);
+    let e_blend = interior_err(&blend.px);
+    assert!(
+        e_gpu < 0.008 && e_gpu * 5.0 < e_blend,
+        "high-res GPU optical flow ({e_gpu}) must track motion accurately and beat blend ({e_blend})"
+    );
 }

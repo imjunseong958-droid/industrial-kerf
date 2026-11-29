@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use wgpu::util::DeviceExt;
 
 pub mod depth;
+mod flow;
 pub mod focus;
 pub mod kept;
 pub mod pass;
@@ -110,6 +111,7 @@ pub struct Gpu {
     building: Mutex<()>,
     failed: Arc<AtomicBool>,
     depth: OnceLock<Option<depth::Kernels>>,
+    flow: OnceLock<Option<flow::Kernels>>,
     focus: OnceLock<Option<focus::Kernels>>,
     pass: OnceLock<Option<pass::Kernels>>,
     mask: OnceLock<Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>>,
@@ -921,6 +923,7 @@ impl Gpu {
             building: Mutex::new(()),
             failed,
             depth: OnceLock::new(),
+            flow: OnceLock::new(),
             focus: OnceLock::new(),
             pass: OnceLock::new(),
             mask: OnceLock::new(),
@@ -2966,6 +2969,8 @@ mod tests {
             ("focus", include_str!("focus.wgsl")),
             ("pass", include_str!("pass.wgsl")),
             ("mask", include_str!("mask.wgsl")),
+            ("flow", include_str!("flow.wgsl")),
+            ("flow_splat", include_str!("flow_splat.wgsl")),
         ] {
             let kernels = written_for_opencl(source).unwrap_or_else(|why| panic!("{name}: {why}"));
             assert!(kernels > 0, "{name} has no kernel");

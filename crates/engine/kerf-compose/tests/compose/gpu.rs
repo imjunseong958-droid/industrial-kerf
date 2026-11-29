@@ -114,6 +114,10 @@ fn scenes() -> Vec<(&'static str, String)> {
             "two frames cross-faded",
             "  track V1 video\n    clip c1 media=m src=0f at=0f dur=24f speed=1/2 retime=blend\n      set scale=0.9\n".to_owned(),
         ),
+        (
+            "two frames by optical flow",
+            "  track V1 video\n    clip c1 media=m src=0f at=0f dur=24f speed=1/2 retime=flow\n      set scale=0.9\n".to_owned(),
+        ),
         ("flipped", clip("      set scale_x=-1 scale=0.9\n")),
         ("cropped", clip("      set crop_l=0.1 crop_t=0.05 crop_r=0.2 scale=0.9\n")),
         ("faint", clip("      set opacity=0.6 scale=0.9\n")),
@@ -281,8 +285,7 @@ fn every_transition_draws_as_the_cpu_draws_it() {
     let transitions = Catalog::builtin()
         .all()
         .filter(|def| kerf_fx::transitions::filmcraft_id(def.id.as_str()).is_some())
-        .map(|def| def.id.as_str())
-        .filter(|id| !["morph-cut"].contains(id));
+        .map(|def| def.id.as_str());
     for id in transitions {
         let document = format!(
             "{media}  track V1 video\n    clip c1 media=m src=0f at=0f dur=12f\n    clip c2 media=m src=6f at=12f dur=12f\n    transition t1 from=c1 to=c2 fx={id}@1 dur=12f\n"
@@ -520,10 +523,7 @@ fn what_the_kernels_cannot_draw_goes_to_the_cpu() {
         footage(dir.path())
     );
     let time = Rate::FPS_24.time_of(6);
-    let refused = [
-        format!("{CLIP}      fx noise.median\n"),
-        "  track V1 video\n    clip c1 media=m src=0f at=0f dur=12f\n    clip c2 media=m src=6f at=12f dur=12f\n    transition t1 from=c1 to=c2 fx=morph-cut@1 dur=12f\n".to_owned(),
-    ];
+    let refused = [format!("{CLIP}      fx noise.median\n")];
     for body in refused {
         let document = format!("{media}{body}");
         let gpu = compositor(&document, Accel::Always, false);

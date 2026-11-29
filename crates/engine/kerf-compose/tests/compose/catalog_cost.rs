@@ -161,6 +161,9 @@ fn what_the_catalog_sends_to_the_cpu() {
                 .any(|def| def.kind == FxKind::Transition && def.id.as_str() == id.as_str())
         })
         .collect();
-    assert_eq!(transitions, ["morph-cut"], "transitions on the CPU");
+    assert!(
+        transitions.is_empty(),
+        "transitions on the CPU: {transitions:?}"
+    );
     assert!(reached.is_empty(), "looks reach the CPU: {reached:?}");
 }
