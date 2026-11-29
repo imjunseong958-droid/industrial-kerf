@@ -471,9 +471,9 @@ jobs:
 
   # The whole workspace on macOS, split into two parallel nextest shards so
   # macOS arm64's 3-core runner does not dominate total CI wall time. Shard 1
-  # owns the cache save on main and keychain (hash:1/2 holds heavier suites);
-  # shard 2 runs hash:2/2 plus tests/compose (kept under `cargo test` so Metal
-  # WGSL pipelines compile once per process) and doc-tests to balance wall time.
+  # owns the cache save on main, tests/compose (kept under `cargo test` so Metal
+  # WGSL pipelines compile once per process), doc-tests, and keychain to balance
+  # hash:1/2 against the heavier hash:2/2 shard.
   macos-workspace-1:
     needs: changes
     if: ${{ needs.changes.outputs.workspace == 'true' }}
@@ -500,10 +500,13 @@ jobs:
       # sound for up to a second at a time. With the stats on, a playback test
       # that fails says what its device and clock did (the lines are part of
       # a test's own output, so a passing test shows none).
-      - name: Test workspace (shard 1/2)
+      - name: Test workspace (shard 1/2 + compose + docs)
         env:
           KERF_PLAYBACK_STATS: "1"
-        run: cargo nextest run --workspace --no-fail-fast --partition hash:1/2 -E 'not (package(kerf-compose) & binary(compose))'
+        run: |
+          cargo nextest run --workspace --no-fail-fast --partition hash:1/2 -E 'not (package(kerf-compose) & binary(compose))'
+          cargo test --workspace --test compose
+          cargo test --workspace --doc
       # The real store API keys and the Kerf Cloud token go to, which every
       # other test replaces with one in memory: here the login keychain.
       # Asked of the whole workspace, so the tests built above are the ones
@@ -532,13 +535,10 @@ jobs:
           save-if: false
       - name: Build workspace tests
         run: cargo nextest run --workspace --no-run
-      - name: Test workspace (shard 2/2 + compose + docs)
+      - name: Test workspace (shard 2/2)
         env:
           KERF_PLAYBACK_STATS: "1"
-        run: |
-          cargo nextest run --workspace --no-fail-fast --partition hash:2/2 -E 'not (package(kerf-compose) & binary(compose))'
-          cargo test --workspace --test compose
-          cargo test --workspace --doc
+        run: cargo nextest run --workspace --no-fail-fast --partition hash:2/2 -E 'not (package(kerf-compose) & binary(compose))'
 
   # The one check main's ruleset requires, so it has to run however the others
   # end: a job skipped for want of a success counts as passed. It fails unless
