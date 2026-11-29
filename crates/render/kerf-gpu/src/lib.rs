@@ -822,6 +822,7 @@ impl Gpu {
                 }),
             working: HashMap::new(),
             working_r32: HashMap::new(),
+            working_out: HashMap::new(),
             used: Vec::new(),
             used_buffers: Vec::new(),
             fields_to_keep: Vec::new(),
@@ -925,6 +926,8 @@ pub struct Frame<'a> {
     working: HashMap<(u32, u32), Vec<Picture>>,
     /// Free `R32Float` depth textures reusable across chunked depth passes in this frame.
     working_r32: HashMap<(u32, u32), Vec<wgpu::Texture>>,
+    /// Encoded finish target textures reused across multiple [`Frame::queue_finish`] passes.
+    working_out: HashMap<TextureKey, wgpu::Texture>,
     /// Every texture the frame holds, to give back when it is submitted.
     used: Vec<(TextureKey, wgpu::Texture)>,
     /// Every working buffer it holds, the same way.
@@ -936,6 +939,15 @@ pub struct Frame<'a> {
     /// sent from. Held until the frame is submitted, so that nothing else comes to be where those
     /// bytes are while the frame knows them by it.
     sent: HashMap<Sent, (wgpu::Texture, Holder)>,
+}
+
+/// A finished output picture encoded into a staging buffer inside a [`Frame`], waiting for
+/// [`Frame::read_queued`] to submit and map all queued outputs in one batch.
+pub struct QueuedOutput {
+    buffer: wgpu::Buffer,
+    row: u32,
+    tight: usize,
+    total: usize,
 }
 
 /// The most places one run of `smear.wgsl` adds up (`places` in its `U`).
@@ -2019,15 +2031,28 @@ impl<'a> Frame<'a> {
         bytes
     }
 
-    /// Encode and read back multiple finished pictures in a single command submission and a single
-    /// device wait (used for simultaneous multi-AOV AI guide passes).
-    pub fn finish_many(mut self, items: &[(&Picture, Finish)]) -> Option<Vec<Vec<u8>>> {
-        if items.is_empty() {
+    /// Encode `picture` into a staging buffer inside this frame and immediately release `picture`
+    /// back into the frame's working pool (reusing one encoded target texture across passes) so
+    /// simultaneous multi-AOV passes never bloat live VRAM past the pool budget.
+    pub fn queue_finish(&mut self, picture: Picture, finish: Finish) -> QueuedOutput {
+        let (buffer, row, tight, total) = self.encode_finish_reused(&picture, finish);
+        self.release(picture);
+        QueuedOutput {
+            buffer,
+            row,
+            tight,
+            total,
+        }
+    }
+
+    /// Submit all commands recorded in this frame and read back every [`QueuedOutput`] in one
+    /// submission and one device wait.
+    pub fn read_queued(mut self, queued: Vec<QueuedOutput>) -> Option<Vec<Vec<u8>>> {
+        if queued.is_empty() {
             return Some(Vec::new());
         }
-        let mut pending = Vec::with_capacity(items.len());
-        for &(picture, finish) in items {
-            pending.push(self.encode_finish(picture, finish));
+        for (key, target) in self.working_out.drain() {
+            self.used.push((key, target));
         }
         let submission = self.submit();
         self.working.clear();
@@ -2037,10 +2062,10 @@ impl<'a> Frame<'a> {
         self.gpu
             .keep_buffers(std::mem::take(&mut self.used_buffers));
 
-        let mut receivers = Vec::with_capacity(pending.len());
-        for (buffer, _, _, _) in &pending {
+        let mut receivers = Vec::with_capacity(queued.len());
+        for item in &queued {
             let (sender, receiver) = std::sync::mpsc::channel();
-            buffer
+            item.buffer
                 .slice(..)
                 .map_async(wgpu::MapMode::Read, move |result| {
                     let _ = sender.send(result);
@@ -2055,30 +2080,30 @@ impl<'a> Frame<'a> {
             })
             .ok()?;
 
-        let mut out = Vec::with_capacity(pending.len());
-        for ((buffer, row, tight, total), receiver) in pending.into_iter().zip(receivers) {
+        let mut out = Vec::with_capacity(queued.len());
+        for (item, receiver) in queued.into_iter().zip(receivers) {
             receiver.recv_timeout(FRAME_TIMEOUT).ok()?.ok()?;
             let bytes = {
-                let slice = buffer.slice(..);
+                let slice = item.buffer.slice(..);
                 let data = slice.get_mapped_range().ok()?;
-                if row as usize == tight {
-                    data[..total].to_vec()
+                if item.row as usize == item.tight {
+                    data[..item.total].to_vec()
                 } else {
-                    let mut packed = Vec::with_capacity(total);
-                    for line in data.chunks_exact(row as usize) {
-                        packed.extend_from_slice(&line[..tight]);
+                    let mut packed = Vec::with_capacity(item.total);
+                    for line in data.chunks_exact(item.row as usize) {
+                        packed.extend_from_slice(&line[..item.tight]);
                     }
                     packed
                 }
             };
-            buffer.unmap();
-            let size = buffer.size();
+            item.buffer.unmap();
+            let size = item.buffer.size();
             self.gpu
                 .pool()
                 .staging
                 .entry(size)
                 .or_default()
-                .push(buffer);
+                .push(item.buffer);
             out.push(bytes);
         }
         if self.gpu.failed.load(Ordering::Relaxed) {
@@ -2107,6 +2132,98 @@ impl<'a> Frame<'a> {
             out
         })?;
         Some(rows)
+    }
+
+    fn encode_finish_reused(
+        &mut self,
+        picture: &Picture,
+        finish: Finish,
+    ) -> (wgpu::Buffer, u32, usize, usize) {
+        let gpu = self.gpu;
+        let (w, h) = (picture.w, picture.h);
+        let (format, per_pixel, layout, pipeline) = match finish {
+            Finish::Eight => (
+                wgpu::TextureFormat::Rgba8Unorm,
+                4,
+                &gpu.finish_layout,
+                &gpu.finish,
+            ),
+            Finish::Sixteen => (
+                wgpu::TextureFormat::Rgba16Uint,
+                8,
+                &gpu.finish16_layout,
+                &gpu.finish16,
+            ),
+            Finish::Signal => (
+                wgpu::TextureFormat::Rgba16Uint,
+                8,
+                &gpu.finish16_layout,
+                &gpu.finish_signal,
+            ),
+        };
+        let key = (
+            w,
+            h,
+            format,
+            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        );
+        let target = self
+            .working_out
+            .entry(key)
+            .or_insert_with(|| gpu.texture(key));
+        let target_view = target.create_view(&Default::default());
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kerf-finish"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&picture.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&target_view),
+                },
+            ],
+        });
+        {
+            let mut pass = self
+                .encoder
+                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("kerf-finish"),
+                    timestamp_writes: None,
+                });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+        }
+        let row = align_row(w * per_pixel);
+        let buffer = self.staging(u64::from(row) * u64::from(h));
+        let target = self.working_out.get(&key).expect("target present");
+        self.encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let tight = (w * per_pixel) as usize;
+        let total = tight * h as usize;
+        (buffer, row, tight, total)
     }
 
     fn encode_finish(

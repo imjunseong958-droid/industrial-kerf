@@ -447,6 +447,7 @@ pub struct MeshCaster {
 }
 
 /// A scene with what it reads made ready, for [`Frame::project`].
+#[derive(Clone)]
 pub struct Scene {
     seen: wgpu::Buffer,
     casters: wgpu::Buffer,

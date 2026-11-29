@@ -103,6 +103,8 @@ struct GpuReady {
 struct MultiPassCache {
     /// Lightweight bare clone of sequence 0's `three_d::Scene::at`, populated on the first pass.
     bare_scene: Option<three_d::Scene>,
+    /// Shared GPU bare depth scene (`0` lights/casters/meshes) reused by all guide passes.
+    bare_built: Option<kerf_gpu::depth::Scene>,
     /// Cached next-frame scenes keyed by motion step flicks (`three_d::Scene::ahead`).
     next_scenes: HashMap<i64, three_d::Scene>,
     /// Motion step of a non-simulated `Pass::Motion` drawing in the batch so the first pass packs
@@ -364,13 +366,13 @@ impl Drawing {
         let mut frame = gpu.frame();
         let mut cache = MultiPassCache {
             bare_scene: None,
+            bare_built: None,
             next_scenes: HashMap::new(),
             motion_step,
             binned: HashMap::new(),
         };
 
-        let mut canvases: Vec<(usize, GpuPicture, kerf_gpu::Finish)> =
-            Vec::with_capacity(primary.len());
+        let mut queued: Vec<(usize, kerf_gpu::QueuedOutput)> = Vec::with_capacity(primary.len());
         for &i in &primary {
             let drawing = drawings[i];
             let Some(mut canvas) =
@@ -402,20 +404,29 @@ impl Drawing {
                 }
                 (true, None) => (canvas, kerf_gpu::Finish::Sixteen),
             };
-            canvases.push((i, out_pic, finish_mode));
+            // Encode finish + copy to staging and immediately release `out_pic` back into
+            // `frame.working` so peak VRAM stays bounded to a single frame's textures.
+            queued.push((i, frame.queue_finish(out_pic, finish_mode)));
         }
 
-        let items: Vec<(&GpuPicture, kerf_gpu::Finish)> =
-            canvases.iter().map(|(_, pic, mode)| (pic, *mode)).collect();
-        let Some(raw_bytes) = frame.finish_many(&items) else {
+        let (indices, outputs): (Vec<usize>, Vec<kerf_gpu::QueuedOutput>) =
+            queued.into_iter().unzip();
+        let Some(raw_bytes) = frame.read_queued(outputs) else {
             return results;
         };
 
-        // Keep raw pre-matte bytes for any derived pass (Relative from Depth, matte from Ids).
+        // Keep raw pre-matte bytes ONLY when a derived pass reads from a source whose own
+        // `finish_pass_bytes` mutates its bytes; `Pass::Depth` and matte-free `Pass::Ids` are
+        // untouched by `finish_pass_bytes`, so derived passes read directly from `results[src]`.
         let mut raw_by_index: HashMap<usize, Vec<u8>> = HashMap::new();
-        let need_raw: std::collections::HashSet<usize> =
-            derived.iter().map(|&(_, src)| src).collect();
-        for ((i, _, _), mut rgba) in canvases.into_iter().zip(raw_bytes) {
+        let need_raw: std::collections::HashSet<usize> = derived
+            .iter()
+            .filter(|&&(_, src)| {
+                drawings[src].pass == Pass::Relative || !drawings[src].matte.is_empty()
+            })
+            .map(|&(_, src)| src)
+            .collect();
+        for (i, mut rgba) in indices.into_iter().zip(raw_bytes) {
             if need_raw.contains(&i) {
                 raw_by_index.insert(i, rgba.clone());
             }
@@ -430,18 +441,31 @@ impl Drawing {
                 rgba,
             });
         }
-        for (dst, src) in derived {
-            if let Some(mut rgba) = raw_by_index.get(&src).cloned() {
-                if sixteen {
-                    drawings[dst].finish_pass_bytes16(&mut rgba);
-                } else {
-                    drawings[dst].finish_pass_bytes(&mut rgba);
-                }
-                results[dst] = Some(Frame {
-                    width: w as u32,
-                    height: h as u32,
-                    rgba,
-                });
+        if !derived.is_empty() {
+            let built_derived: Vec<(usize, Option<Frame>)> = derived
+                .par_iter()
+                .map(|&(dst, src)| {
+                    let source_rgba = raw_by_index
+                        .get(&src)
+                        .map(Vec::as_slice)
+                        .or_else(|| results[src].as_ref().map(|f| f.rgba.as_slice()));
+                    let frame = source_rgba.map(|bytes| {
+                        let rgba = if sixteen {
+                            drawings[dst].derived_pass_bytes16(bytes)
+                        } else {
+                            drawings[dst].derived_pass_bytes(bytes)
+                        };
+                        Frame {
+                            width: w as u32,
+                            height: h as u32,
+                            rgba,
+                        }
+                    });
+                    (dst, frame)
+                })
+                .collect();
+            for (dst, frame) in built_derived {
+                results[dst] = frame;
             }
         }
         results
@@ -1479,7 +1503,19 @@ impl Drawing {
                 picture,
             })
             .collect();
-        let built = frame.depth_scene(&scene.seen(), &standing, &environments, &mesh_casters)?;
+        let built = if self.pass != Pass::Picture
+            && let Some(cache) = multi.as_deref_mut()
+        {
+            if let Some(cached) = &cache.bare_built {
+                cached.clone()
+            } else {
+                let b = frame.depth_scene(&scene.seen(), &[], &[], &[])?;
+                cache.bare_built = Some(b.clone());
+                b
+            }
+        } else {
+            frame.depth_scene(&scene.seen(), &standing, &environments, &mesh_casters)?
+        };
         drop(standing);
         drop(environments);
         for (_, picture) in around {
@@ -1618,10 +1654,7 @@ impl Drawing {
                     .is_some()
             }
             Pass::Ids | Pass::Depth | Pass::Relative | Pass::Normals => true,
-            Pass::Motion => {
-                let size = output_size(sequence.width, sequence.height, scale);
-                !three_d::Scene::at(sequence, at, size).has_simulated()
-            }
+            Pass::Motion => sequence.physics.is_none(),
         }
     }
 

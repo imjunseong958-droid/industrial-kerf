@@ -280,6 +280,93 @@ impl Drawing {
         }
     }
 
+    /// Compute finished 8-bit pass bytes directly from an unmodified source pass (`Depth` ->
+    /// `Relative`, or `Ids` -> `Matte`) in a single parallel pass without an intermediate copy.
+    pub(super) fn derived_pass_bytes(&self, src: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; src.len()];
+        if self.pass == Pass::Relative && self.matte.is_empty() {
+            let (least, most) = src
+                .par_chunks(16_384)
+                .map(|chunk| {
+                    let (mut lo, mut hi) = (u8::MAX, 0u8);
+                    for p in chunk.as_chunks::<4>().0 {
+                        if p[0] > 0 {
+                            lo = lo.min(p[0]);
+                            hi = hi.max(p[0]);
+                        }
+                    }
+                    (lo, hi)
+                })
+                .reduce(|| (u8::MAX, 0u8), |a, b| (a.0.min(b.0), a.1.max(b.1)));
+            if most == 0 {
+                out.par_chunks_mut(16_384)
+                    .zip(src.par_chunks(16_384))
+                    .for_each(|(dst, s)| dst.copy_from_slice(s));
+                return out;
+            }
+            let mut lut = [0u8; 256];
+            let span = f64::from(most - least).max(1.0);
+            for v in least..=most {
+                lut[usize::from(v)] = if most > least {
+                    (1.0 + f64::from(v - least) / span * 254.0).round() as u8
+                } else {
+                    u8::MAX
+                };
+            }
+            out.par_chunks_mut(16_384)
+                .zip(src.par_chunks(16_384))
+                .for_each(|(dst, s)| {
+                    for (dp, sp) in dst
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(s.as_chunks::<4>().0)
+                    {
+                        let g = lut[usize::from(sp[0])];
+                        *dp = if sp[0] > 0 { [g, g, g, sp[3]] } else { *sp };
+                    }
+                });
+            return out;
+        }
+        if self.pass != Pass::Relative && !self.matte.is_empty() {
+            let matte = &self.matte;
+            out.par_chunks_mut(16_384)
+                .zip(src.par_chunks(16_384))
+                .for_each(|(dst, s)| {
+                    for (dp, sp) in dst
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(s.as_chunks::<4>().0)
+                    {
+                        let its = matte.iter().any(|color| {
+                            color[0].abs_diff(sp[0]) <= NEAR
+                                && color[1].abs_diff(sp[1]) <= NEAR
+                                && color[2].abs_diff(sp[2]) <= NEAR
+                        });
+                        let v = if its { u8::MAX } else { 0 };
+                        *dp = [v, v, v, sp[3]];
+                    }
+                });
+            return out;
+        }
+        out.par_chunks_mut(16_384)
+            .zip(src.par_chunks(16_384))
+            .for_each(|(dst, s)| dst.copy_from_slice(s));
+        self.finish_pass_bytes(&mut out);
+        out
+    }
+
+    /// 16-bit counterpart of [`Self::derived_pass_bytes`].
+    pub(super) fn derived_pass_bytes16(&self, src: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; src.len()];
+        out.par_chunks_mut(32_768)
+            .zip(src.par_chunks(32_768))
+            .for_each(|(dst, s)| dst.copy_from_slice(s));
+        self.finish_pass_bytes16(&mut out);
+        out
+    }
+
     /// Finish 8-bit pass bytes after sRGB encoding: relative-depth stretching and matte selection.
     pub(super) fn finish_pass_bytes(&self, rgba: &mut [u8]) {
         if self.pass == Pass::Relative {
@@ -487,22 +574,37 @@ fn hash_pairs(hash: &mut DefaultHasher, track: &TrackPlan, place: usize, at: Tim
 /// written: what is in depth goes from one above black, the farthest, to white, the
 /// nearest, and what is not stays black. A frame with one distance alone is white there.
 fn stretch_to_its_own(rgba: &mut [u8]) {
-    let (mut least, mut most) = (u8::MAX, 0u8);
-    for pixel in rgba.as_chunks::<4>().0.iter().filter(|pixel| pixel[0] > 0) {
-        (least, most) = (least.min(pixel[0]), most.max(pixel[0]));
-    }
+    let (least, most) = rgba
+        .par_chunks(16_384)
+        .map(|chunk| {
+            let (mut lo, mut hi) = (u8::MAX, 0u8);
+            for pixel in chunk.as_chunks::<4>().0 {
+                if pixel[0] > 0 {
+                    lo = lo.min(pixel[0]);
+                    hi = hi.max(pixel[0]);
+                }
+            }
+            (lo, hi)
+        })
+        .reduce(|| (u8::MAX, 0u8), |a, b| (a.0.min(b.0), a.1.max(b.1)));
     if most == 0 {
         return;
     }
+    let mut lut = [0u8; 256];
     let span = f64::from(most - least).max(1.0);
-    rgba.par_chunks_mut(4).for_each(|pixel| {
-        if pixel[0] > 0 {
-            let grey = if most > least {
-                (1.0 + f64::from(pixel[0] - least) / span * 254.0).round() as u8
-            } else {
-                u8::MAX
-            };
-            pixel[..3].fill(grey);
+    for v in least..=most {
+        lut[usize::from(v)] = if most > least {
+            (1.0 + f64::from(v - least) / span * 254.0).round() as u8
+        } else {
+            u8::MAX
+        };
+    }
+    rgba.par_chunks_mut(16_384).for_each(|chunk| {
+        for pixel in chunk.as_chunks_mut::<4>().0 {
+            if pixel[0] > 0 {
+                let grey = lut[usize::from(pixel[0])];
+                pixel[..3].fill(grey);
+            }
         }
     });
 }
