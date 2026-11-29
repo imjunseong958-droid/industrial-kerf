@@ -3,8 +3,8 @@
 //! set, an input wired in and let go, a step added and one taken out, and a
 //! take gone back to.
 //!
-//! In a file of its own: it reads a generation file of its own for the whole
-//! process ([`Generator::use_file`]), which the other tests' process must not see.
+//! Runs isolated via [`crate::alone`] because it overrides the process-wide
+//! generation file ([`Generator::use_file`]).
 
 use kerf_generate::Generator;
 use kerf_mcp::KerfMcpRouter;
@@ -101,6 +101,9 @@ fn proposed(router: &KerfMcpRouter, proposal: &Value) -> String {
 
 #[test]
 fn an_agent_reads_a_shots_graph_and_sets_what_a_person_sets_there() {
+    if !crate::alone("shot_graph::an_agent_reads_a_shots_graph_and_sets_what_a_person_sets_there") {
+        return;
+    }
     let folder = tempfile::tempdir().unwrap();
     let dir = folder.path();
     std::fs::create_dir(dir.join("shots")).unwrap();

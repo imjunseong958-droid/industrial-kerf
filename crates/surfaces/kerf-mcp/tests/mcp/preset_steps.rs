@@ -7,9 +7,8 @@
 //! and plate are made of the footage the slot is bound to, and a shot from a
 //! guide, whose scene comes with the preset.
 //!
-//! In a file of its own: it reads a generation file of its own for the whole
-//! process ([`Generator::use_file`]), which the other tests' process must not see.
-#![cfg(unix)]
+//! Runs isolated via [`crate::alone`] because it overrides the process-wide
+//! generation file ([`Generator::use_file`]).
 
 use kerf_generate::Generator;
 use kerf_mcp::permissions::{Mode, Permissions};
@@ -163,6 +162,11 @@ fn router(dir: &Path) -> KerfMcpRouter {
     reason = "a test runs the programs it checks, and git or FFmpeg to set itself up, and waits on each"
 )]
 fn a_preset_carries_how_its_media_are_made_and_they_are_made_where_it_is_applied() {
+    if !crate::alone(
+        "preset_steps::a_preset_carries_how_its_media_are_made_and_they_are_made_where_it_is_applied",
+    ) {
+        return;
+    }
     if Command::new("ffmpeg").arg("-version").output().is_err() {
         eprintln!("skipping: ffmpeg is not installed");
         return;

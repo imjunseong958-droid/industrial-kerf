@@ -4,8 +4,6 @@
 //! the queue, and titles placed by the generator insert op on a sequence
 //! whose frame rate was set while it was empty.
 
-#![cfg(any(unix, windows))]
-
 use kerf_runtime::{
     Author, AuthorKind, EditOp, RenderQuality, RuntimeClient, StartRenderOptions, StateSnapshot,
 };

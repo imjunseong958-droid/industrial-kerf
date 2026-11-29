@@ -372,16 +372,17 @@ jobs:
         with:
           shared-key: windows-runtime
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Build kerfd and every Windows-tested package together once so shared
-      # crates such as kerf-compose are not recompiled across separate `-p`
-      # feature sets.
+      # Build kerfd and every Windows-tested package together in a single Cargo
+      # invocation so shared crates (kerf-compose, kerf-fx, kerf-engine, etc.)
+      # are not compiled twice across separate feature sets. Cargo builds
+      # target/debug/kerfd.exe automatically alongside kerf-runtime's integration
+      # tests.
       - name: Build daemon and Windows tests
         shell: pwsh
         run: |
-          cargo build --locked -p kerf-runtime --bin kerfd
+          cargo nextest run --no-run --locked -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerf-sidecar -p kerf-engine -p kerf-bridge
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo nextest run --no-run -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerf-sidecar -p kerf-engine -p kerf-bridge
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path target\debug\kerfd.exe)) { throw "target\debug\kerfd.exe was not built" }
       # The kernel, durable runtime (starting real kerfd daemons over the named
       # pipe), and sidecar supervision (job objects).
       - name: Test kernel, runtime, and sidecars
@@ -449,23 +450,12 @@ jobs:
     timeout-minutes: 90
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      HOMEBREW_NO_INSTALL_CLEANUP: "1"
-      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
     steps:
       - uses: actions/checkout@v7
       # The release rust-toolchain.toml names, with clippy and rustfmt.
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
-      # Homebrew's current FFmpeg, as developers and scripts/install-kerf-local.sh
-      # build against; ffmpeg-next 9 binds it.
-      - name: Install native media dependencies
-        run: |
-          brew install ffmpeg pkg-config
-          ffmpeg_prefix="$(brew --prefix ffmpeg)"
-          echo "$ffmpeg_prefix/bin" >> "$GITHUB_PATH"
-          echo "FFMPEG_DIR=$ffmpeg_prefix" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_PATH=$ffmpeg_prefix/lib/pkgconfig" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/macos-setup
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/kerf-editor -> target
@@ -481,9 +471,9 @@ jobs:
 
   # The whole workspace on macOS, split into two parallel nextest shards so
   # macOS arm64's 3-core runner does not dominate total CI wall time. Shard 1
-  # owns the cache save on main and keychain (hash:1/2 holds heavier suites);
-  # shard 2 runs hash:2/2 plus tests/compose (kept under `cargo test` so Metal
-  # WGSL pipelines compile once per process) and doc-tests to balance wall time.
+  # owns the cache save on main, tests/compose (kept under `cargo test` so Metal
+  # WGSL pipelines compile once per process), doc-tests, and keychain to balance
+  # hash:1/2 against the heavier hash:2/2 shard.
   macos-workspace-1:
     needs: changes
     if: ${{ needs.changes.outputs.workspace == 'true' }}
@@ -491,9 +481,6 @@ jobs:
     timeout-minutes: 90
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      HOMEBREW_NO_INSTALL_CLEANUP: "1"
-      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
     steps:
       - uses: actions/checkout@v7
       # The release rust-toolchain.toml names, with clippy and rustfmt.
@@ -502,15 +489,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      # Homebrew's current FFmpeg, as developers and scripts/install-kerf-local.sh
-      # build against; ffmpeg-next 9 binds it.
-      - name: Install native media dependencies
-        run: |
-          brew install ffmpeg pkg-config
-          ffmpeg_prefix="$(brew --prefix ffmpeg)"
-          echo "$ffmpeg_prefix/bin" >> "$GITHUB_PATH"
-          echo "FFMPEG_DIR=$ffmpeg_prefix" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_PATH=$ffmpeg_prefix/lib/pkgconfig" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/macos-setup
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: macos
@@ -521,10 +500,13 @@ jobs:
       # sound for up to a second at a time. With the stats on, a playback test
       # that fails says what its device and clock did (the lines are part of
       # a test's own output, so a passing test shows none).
-      - name: Test workspace (shard 1/2)
+      - name: Test workspace (shard 1/2 + compose + docs)
         env:
           KERF_PLAYBACK_STATS: "1"
-        run: cargo nextest run --workspace --no-fail-fast --partition hash:1/2 -E 'not (package(kerf-compose) & binary(compose))'
+        run: |
+          cargo nextest run --workspace --no-fail-fast --partition hash:1/2 -E 'not (package(kerf-compose) & binary(compose))'
+          cargo test --workspace --test compose
+          cargo test --workspace --doc
       # The real store API keys and the Kerf Cloud token go to, which every
       # other test replaces with one in memory: here the login keychain.
       # Asked of the whole workspace, so the tests built above are the ones
@@ -539,9 +521,6 @@ jobs:
     timeout-minutes: 90
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      HOMEBREW_NO_INSTALL_CLEANUP: "1"
-      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
     steps:
       - uses: actions/checkout@v7
       - name: Install the pinned Rust toolchain
@@ -549,26 +528,17 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - name: Install native media dependencies
-        run: |
-          brew install ffmpeg pkg-config
-          ffmpeg_prefix="$(brew --prefix ffmpeg)"
-          echo "$ffmpeg_prefix/bin" >> "$GITHUB_PATH"
-          echo "FFMPEG_DIR=$ffmpeg_prefix" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_PATH=$ffmpeg_prefix/lib/pkgconfig" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/macos-setup
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: macos
           save-if: false
       - name: Build workspace tests
         run: cargo nextest run --workspace --no-run
-      - name: Test workspace (shard 2/2 + compose + docs)
+      - name: Test workspace (shard 2/2)
         env:
           KERF_PLAYBACK_STATS: "1"
-        run: |
-          cargo nextest run --workspace --no-fail-fast --partition hash:2/2 -E 'not (package(kerf-compose) & binary(compose))'
-          cargo test --workspace --test compose
-          cargo test --workspace --doc
+        run: cargo nextest run --workspace --no-fail-fast --partition hash:2/2 -E 'not (package(kerf-compose) & binary(compose))'
 
   # The one check main's ruleset requires, so it has to run however the others
   # end: a job skipped for want of a success counts as passed. It fails unless

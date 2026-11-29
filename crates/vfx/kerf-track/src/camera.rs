@@ -24,8 +24,8 @@ mod adjust;
 mod follow;
 mod math;
 mod reconstruct;
-#[cfg(test)]
-mod scene;
+#[doc(hidden)]
+pub mod scene;
 #[cfg(test)]
 mod tests;
 mod views;

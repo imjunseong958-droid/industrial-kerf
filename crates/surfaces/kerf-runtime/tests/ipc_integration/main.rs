@@ -2,6 +2,10 @@
 //! or a named pipe on Windows.
 #![cfg(any(unix, windows))]
 
+#[cfg(unix)]
+mod collab;
+mod review_ipc;
+
 use kerf_engine::process::sidecar::Sidecar;
 use kerf_runtime::{
     response_value, EditKey, EditParam, EndpointAddress, ErrorCode, Interp, ProjectionStatus,
