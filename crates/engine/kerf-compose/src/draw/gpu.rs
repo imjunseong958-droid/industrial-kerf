@@ -1292,9 +1292,12 @@ impl Drawing {
         }
     }
 
-    /// True when a `Source::Mesh` clip can be shaded through the GPU deferred G-buffer pipeline
-    /// (`depth.wgsl::gbuffer`), including GPU masks, reveal wipes, and GPU-capable post-raster
-    /// effects.
+    /// True when a `Source::Mesh` clip can be rasterized and shaded on the GPU:
+    /// - `Pass::Picture`: via the GPU compute 3D rasterizer (`raster_lit`) for solids/flat glTFs or
+    ///   the tight-cropped G-buffer kernel (`gbuffer`) for textured glTFs, including GPU masks,
+    ///   reveal wipes, and GPU-capable post-raster effects.
+    /// - AI guide passes (`Ids`, `Depth`, `Relative`, `Normals`, and non-simulated `Motion`):
+    ///   directly via the GPU compute 3D rasterizer (`raster_guide`).
     fn gpu_mesh_gbuffer_eligible(
         &self,
         sequence: &SequencePlan,
@@ -1302,22 +1305,130 @@ impl Drawing {
         at: Time,
         scale: f64,
     ) -> bool {
-        if self.pass != Pass::Picture {
-            return false;
-        }
         let plan = &shown.plan;
-        if plan.effects.is_empty() {
-            return true;
+        match self.pass {
+            Pass::Picture => {
+                if plan.effects.is_empty() {
+                    return true;
+                }
+                let time = plan.clip.time_at(at);
+                let shape = self.gpu_shape(sequence, plan, at, scale, None);
+                self.gpu_ops(sequence, plan, time, at, scale, &shape)
+                    .is_some()
+            }
+            Pass::Ids | Pass::Depth | Pass::Relative | Pass::Normals => true,
+            Pass::Motion => {
+                let size = output_size(sequence.width, sequence.height, scale);
+                !three_d::Scene::at(sequence, at, size).has_simulated()
+            }
         }
-        let time = plan.clip.time_at(at);
-        let shape = self.gpu_shape(sequence, plan, at, scale, None);
-        self.gpu_ops(sequence, plan, time, at, scale, &shape)
-            .is_some()
     }
 
-    /// Rasterize a mesh clip's tight-cropped DoD geometry into a G-buffer and shade it on the GPU
-    /// with full lights, plane + mesh BVH shadows, environment IBL, optional depth-of-field blur,
-    /// reveal wipes, masks, and GPU effects.
+    /// Rasterize one or more GPU-rasterizable 3D meshes in a single lock-free 16×16 tile-binned
+    /// 2×2 MSAA compute pass for the active `self.pass` (`Picture`, `Ids`, `Depth`, `Relative`,
+    /// `Normals`, or non-simulated `Motion`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPU mesh rasterization threads frame, sequence, depth scene, mesh specs, timing, size, and optional depth target"
+    )]
+    fn gpu_raster_meshes(
+        &self,
+        frame: &mut GpuFrame<'static>,
+        sequence: &SequencePlan,
+        depth: &Depth,
+        specs: &[(&ClipPlan, Placement, u32)],
+        (at, scale): (Time, f64),
+        size: (u32, u32),
+        depths: Option<&kerf_gpu::depth::Depths>,
+    ) -> Option<Option<GpuPicture>> {
+        let canvas_usize = (size.0 as usize, size.1 as usize);
+        let next_motion = (self.pass == Pass::Motion).then(|| {
+            let next_scene = three_d::Scene::ahead(sequence, at, self.step, canvas_usize);
+            let next_placements: Vec<Placement> = specs
+                .iter()
+                .map(
+                    |(plan, placement, _)| match sequence.moving(plan, at, scale) {
+                        Some(moving) => {
+                            let (there, moved) = moving.to(at + self.step);
+                            there.with(moved.then_apply(&placement.to_output))
+                        }
+                        None => *placement,
+                    },
+                )
+                .collect();
+            (next_scene, next_placements)
+        });
+        let packed = three_d::mesh::pack_gpu_tris(
+            &depth.scene,
+            specs,
+            canvas_usize,
+            next_motion.as_ref().map(|(ns, np)| (ns, np.as_slice())),
+        );
+        if packed.tris.is_empty() {
+            return Some(None);
+        }
+        let binned = frame.bin_meshes(&packed.tris, packed.stride, size, packed.max_nodes)?;
+        let drawn = match self.pass {
+            Pass::Picture => frame.raster_lit(&binned, &depth.built, depths)?,
+            Pass::Ids => {
+                let max_id = specs
+                    .iter()
+                    .map(|(_, _, clip_id)| *clip_id as usize)
+                    .max()
+                    .unwrap_or(0);
+                let mut id_colors = vec![[0.0f32; 4]; max_id + 1];
+                for (plan, _, clip_id) in specs {
+                    id_colors[*clip_id as usize] = self.id_color(&plan.clip.id);
+                }
+                frame.raster_guide(
+                    &binned,
+                    &depth.scene.seen(),
+                    kerf_gpu::depth::GuideMode::Ids { hard: true },
+                    &id_colors,
+                    depths,
+                )?
+            }
+            Pass::Depth | Pass::Relative => frame.raster_guide(
+                &binned,
+                &depth.scene.seen(),
+                kerf_gpu::depth::GuideMode::Depth {
+                    near_unit: depth.scene.near_unit(),
+                },
+                &[],
+                depths,
+            )?,
+            Pass::Normals => frame.raster_guide(
+                &binned,
+                &depth.scene.seen(),
+                kerf_gpu::depth::GuideMode::Normals,
+                &[],
+                depths,
+            )?,
+            Pass::Motion => {
+                let (next_scene, _) = next_motion.as_ref()?;
+                let (next_focal, next_center) = next_scene.camera_projection();
+                let height = f64::from(size.1) * self.kept;
+                frame.raster_guide(
+                    &binned,
+                    &depth.scene.seen(),
+                    kerf_gpu::depth::GuideMode::Motion {
+                        next_focal,
+                        next_center,
+                        next_near: next_scene.camera_near(),
+                        most_motion: three_d::motion_max(height),
+                    },
+                    &[],
+                    depths,
+                )?
+            }
+        };
+        Some(Some(drawn))
+    }
+
+    /// Rasterize and shade a single mesh clip on the GPU (via lock-free compute rasterization for
+    /// solids/flat glTFs and all AI guide passes, or via tight-cropped DoD G-buffer for textured
+    /// glTFs), with full lights, plane + mesh BVH shadows, environment IBL, optional depth-of-field
+    /// blur, reveal wipes, masks, and GPU effects.
     #[expect(
         clippy::too_many_arguments,
         reason = "GPU mesh shading threads frame, sequence, clip, depth scene, timing, size, and optional depth target"
@@ -1347,14 +1458,6 @@ impl Drawing {
         if opacity <= 0.0 {
             return Some(None);
         }
-        let Some(cropped) = three_d::mesh::draw_gbuffer(
-            &depth.scene,
-            plan,
-            &placement,
-            (size.0 as usize, size.1 as usize),
-        ) else {
-            return Some(None);
-        };
         let number = depth.number(&clip.id);
         let depths = depths.or_else(|| {
             depth.scene.has_aperture().then(|| {
@@ -1364,15 +1467,41 @@ impl Drawing {
                     .clone()
             })
         });
-        let drawn = frame.shade_gbuffer(
-            &depth.built,
-            &cropped.albedo,
-            &cropped.gbuf,
-            cropped.origin,
-            number,
-            size,
-            depths.as_ref(),
-        );
+        let use_gpu_raster = three_d::mesh::can_gpu_raster(plan, time, self.pass == Pass::Picture)
+            && (self.pass != Pass::Motion || !depth.scene.has_simulated());
+        let drawn = if use_gpu_raster {
+            let Some(drawn) = self.gpu_raster_meshes(
+                frame,
+                sequence,
+                depth,
+                &[(plan, placement, number)],
+                (at, scale),
+                size,
+                depths.as_ref(),
+            )?
+            else {
+                return Some(None);
+            };
+            Some(drawn)
+        } else {
+            let Some(cropped) = three_d::mesh::draw_gbuffer(
+                &depth.scene,
+                plan,
+                &placement,
+                (size.0 as usize, size.1 as usize),
+            ) else {
+                return Some(None);
+            };
+            frame.shade_gbuffer(
+                &depth.built,
+                &cropped.albedo,
+                &cropped.gbuf,
+                cropped.origin,
+                number,
+                size,
+                depths.as_ref(),
+            )
+        };
         let mut drawn = match (drawn, depths) {
             (Some(drawn), Some(depths)) if depth.scene.has_aperture() => {
                 gpu_out_of_focus(frame, &depth.scene, drawn, &depths)
@@ -1404,17 +1533,26 @@ impl Drawing {
         Some(Some((drawn, opacity)))
     }
 
-    /// True when a `Source::Mesh` clip can be merged into a single Z-buffered deferred G-buffer
-    /// batch alongside other opaque normal-blended meshes in a crossing 3D run.
-    fn gpu_mesh_batchable(&self, sequence: &SequencePlan, shown: &Shown, at: Time) -> bool {
-        if self.pass != Pass::Picture || self.hard {
+    /// True when a `Source::Mesh` clip can be merged into a single unified GPU 3D raster pass (or
+    /// occlusion-exact G-buffer bin) alongside other opaque normal-blended meshes in a crossing run.
+    fn gpu_mesh_batchable(
+        &self,
+        sequence: &SequencePlan,
+        shown: &Shown,
+        depth: &Depth,
+        at: Time,
+    ) -> bool {
+        if self.pass == Pass::Picture && self.hard {
+            return false;
+        }
+        if self.pass == Pass::Motion && depth.scene.has_simulated() {
             return false;
         }
         let plan = &shown.plan;
         if !matches!(plan.source, Source::Mesh)
-            || plan.blend != Blend::Normal
+            || (self.pass == Pass::Picture && plan.blend != Blend::Normal)
             || !plan.clip.masks.is_empty()
-            || !plan.effects.is_empty()
+            || (self.pass == Pass::Picture && !plan.effects.is_empty())
         {
             return false;
         }
@@ -1430,12 +1568,14 @@ impl Drawing {
 
     /// Clips in depth that cross, each cut where it meets another, over `canvas`.
     ///
-    /// - Opaque normal-blended 3D meshes (`>= 2`) in a crossing run are packed into screen-space
-    ///   disjoint deferred G-buffer bins via greedy AABB graph coloring (`draw_gbuffer_bins`),
-    ///   preserving exact per-mesh silhouette compositing while collapsing dozens of solids into a
-    ///   handful of GPU layers.
-    /// - Runs still exceeding a single stacked GPU batch (e.g. >7 4K 3D planes or >15 1080p layers)
-    ///   are merged in bounded-VRAM chunks using carried nearest-depth output.
+    /// - Opaque normal-blended GPU-rasterizable 3D meshes in a crossing run collapse into ONE
+    ///   lock-free 16×16 tile-binned 2×2 MSAA GPU raster pass (`raster_lit` / `raster_guide`),
+    ///   avoiding CPU rasterization and G-buffer upload while handling multi-mesh silhouettes at
+    ///   subsample resolution.
+    /// - Textured/vertex-colored glTF meshes in `Pass::Picture` pack into occlusion-exact G-buffer
+    ///   bins via `draw_gbuffer_bins`.
+    /// - Runs still exceeding a single stacked GPU batch (e.g. >28 4K or >32 1080p layers) are
+    ///   merged in bounded-VRAM chunks using carried nearest-depth output.
     fn gpu_crossing(
         &self,
         frame: &mut GpuFrame<'static>,
@@ -1455,33 +1595,65 @@ impl Drawing {
         };
         let max_batch = kerf_gpu::depth::MOST_LAYERS.min((max_cols * max_rows).max(2));
 
-        // Pack >= 2 opaque normal-blended 3D meshes into screen-disjoint G-buffer bins.
+        let mut gpu_raster_specs: Vec<(&ClipPlan, Placement, u32)> = Vec::new();
         let mut mesh_bins: Vec<three_d::mesh::BatchedGbuffer> = Vec::new();
         let remaining_owned: Vec<&Shown>;
         let active_run: &[&Shown] = if !depth.scene.has_aperture()
             && run
                 .iter()
-                .filter(|shown| self.gpu_mesh_batchable(sequence, shown, at))
+                .filter(|shown| self.gpu_mesh_batchable(sequence, shown, depth, at))
                 .count()
                 >= 2
         {
-            let mut specs = Vec::new();
+            let mut cpu_gbuf_specs = Vec::new();
             let mut others = Vec::new();
+            let require_flat = self.pass == Pass::Picture;
             for &shown in run {
-                if self.gpu_mesh_batchable(sequence, shown, at) {
+                if self.gpu_mesh_batchable(sequence, shown, depth, at) {
                     let placement = sequence.placement(&shown.plan, at).scaled(scale);
                     let clip_id = depth.number(&shown.plan.clip.id);
-                    specs.push((&shown.plan, placement, clip_id));
+                    if three_d::mesh::can_gpu_raster(&shown.plan, placement.time(), require_flat) {
+                        gpu_raster_specs.push((&shown.plan, placement, clip_id));
+                    } else {
+                        cpu_gbuf_specs.push((&shown.plan, placement, clip_id));
+                    }
                 } else {
                     others.push(shown);
                 }
             }
-            mesh_bins = three_d::mesh::draw_gbuffer_bins(
-                &depth.scene,
-                &specs,
-                (size.0 as usize, size.1 as usize),
-            );
-            if others.is_empty() && mesh_bins.len() <= 1 {
+            if !cpu_gbuf_specs.is_empty() {
+                mesh_bins = three_d::mesh::draw_gbuffer_bins(
+                    &depth.scene,
+                    &cpu_gbuf_specs,
+                    (size.0 as usize, size.1 as usize),
+                );
+            }
+            let mesh_layers = usize::from(!gpu_raster_specs.is_empty()) + mesh_bins.len();
+            if others.is_empty() && mesh_layers <= 1 {
+                if !gpu_raster_specs.is_empty() {
+                    if let Some(drawn) = self.gpu_raster_meshes(
+                        frame,
+                        sequence,
+                        depth,
+                        &gpu_raster_specs,
+                        (at, scale),
+                        size,
+                        None,
+                    )? {
+                        let whole = Rect::new(0.0, 0.0, f64::from(size.0), f64::from(size.1));
+                        let out = frame.composite(
+                            canvas,
+                            &drawn,
+                            &Affine::IDENTITY,
+                            whole,
+                            1.0,
+                            Blend::Normal,
+                        );
+                        frame.release(drawn);
+                        return Some(out);
+                    }
+                    return Some(canvas);
+                }
                 if let Some(bin) = mesh_bins.pop() {
                     let drawn = frame.shade_gbuffer(
                         &depth.built,
@@ -1512,7 +1684,8 @@ impl Drawing {
             run
         };
 
-        let total_layers = active_run.len() + mesh_bins.len();
+        let has_gpu_raster = !gpu_raster_specs.is_empty();
+        let total_layers = active_run.len() + usize::from(has_gpu_raster) + mesh_bins.len();
         if total_layers == 0 {
             return Some(canvas);
         }
@@ -1527,6 +1700,21 @@ impl Drawing {
                 (at, scale),
                 size,
             )?;
+            if has_gpu_raster {
+                let depths = layers.next_depths();
+                if let Some(drawn) = self.gpu_raster_meshes(
+                    frame,
+                    sequence,
+                    depth,
+                    &gpu_raster_specs,
+                    (at, scale),
+                    size,
+                    Some(&depths),
+                )? {
+                    frame.lay(&mut layers, &drawn, 1.0, Blend::Normal);
+                    frame.release(drawn);
+                }
+            }
             for bin in &mesh_bins {
                 let depths = layers.next_depths();
                 let drawn = frame.shade_gbuffer(
@@ -1544,14 +1732,18 @@ impl Drawing {
             return frame.by_depth(canvas, layers, self.hard);
         }
 
-        // Chunked bounded-VRAM depth compositing across both `active_run` and `mesh_bins`.
+        // Chunked bounded-VRAM depth compositing across `active_run`, GPU-rasterized meshes, and `mesh_bins`.
         enum Entry<'a> {
             Clip(&'a Shown),
+            GpuRaster,
             Bin(&'a three_d::mesh::BatchedGbuffer),
         }
         let mut entries: Vec<Entry<'_>> = Vec::with_capacity(total_layers);
         for &shown in active_run {
             entries.push(Entry::Clip(shown));
+        }
+        if has_gpu_raster {
+            entries.push(Entry::GpuRaster);
         }
         for bin in &mesh_bins {
             entries.push(Entry::Bin(bin));
@@ -1585,6 +1777,21 @@ impl Drawing {
                             (at, scale),
                             size,
                         )?;
+                    }
+                    Entry::GpuRaster => {
+                        let depths = layers.next_depths();
+                        if let Some(drawn) = self.gpu_raster_meshes(
+                            frame,
+                            sequence,
+                            depth,
+                            &gpu_raster_specs,
+                            (at, scale),
+                            size,
+                            Some(&depths),
+                        )? {
+                            frame.lay(&mut layers, &drawn, 1.0, Blend::Normal);
+                            frame.release(drawn);
+                        }
                     }
                     Entry::Bin(bin) => {
                         let depths = layers.next_depths();

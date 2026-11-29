@@ -2312,6 +2312,277 @@ pub(in crate::draw) fn draw_gbuffer_bins(
         .collect()
 }
 
+/// Projected 3D triangles packed for lock-free GPU 16×16 tile binning (`kerf_gpu::depth::bin_meshes`).
+pub(in crate::draw) struct PackedMeshTris {
+    /// Flat `f32` triangle stream (`stride` floats per triangle).
+    pub tris: Vec<f32>,
+    /// Floats per triangle (`RASTER_STRIDE` or `RASTER_MOTION_STRIDE`).
+    pub stride: u32,
+    /// Exact upper bound on tile-triangle overlap nodes so `raster_bin` cannot overflow.
+    pub max_nodes: u32,
+}
+
+/// True when `plan`'s mesh can be rasterized directly on the GPU compute rasterizer.
+///
+/// For `Pass::Picture` (`require_flat_albedo = true`), all procedural solids (`box`, `ball`,
+/// `cylinder`) and untextured flat-colored glTF meshes qualify; textured/vertex-colored glTFs
+/// use `draw_gbuffer_bins`. For AI guide passes (`Ids`, `Depth`, `Relative`, `Normals`, `Motion`),
+/// `require_flat_albedo = false` so ALL meshes rasterize directly on GPU.
+pub(in crate::draw) fn can_gpu_raster(
+    plan: &ClipPlan,
+    at: Time,
+    require_flat_albedo: bool,
+) -> bool {
+    if !require_flat_albedo {
+        return true;
+    }
+    let mesh = Mesh::of(&plan.clip, at);
+    mesh.file.is_none() || mesh.parts.iter().all(|part| !part.own)
+}
+
+/// Project, near-plane clip, orient, and pack one or more 3D meshes into a single compact GPU
+/// triangle stream (`RASTER_STRIDE = 24` floats/tri, or `RASTER_MOTION_STRIDE = 36` when
+/// `next_motion` supplies next-frame camera & placements for `Pass::Motion`).
+///
+/// Invariant: `max_nodes` equals the exact sum of clamped 16×16 tile AABB areas across all
+/// emitted triangles, guaranteeing `raster_bin` never drops a triangle due to pool exhaustion.
+pub(in crate::draw) fn pack_gpu_tris(
+    scene: &Scene,
+    specs: &[(&ClipPlan, Placement, u32)],
+    (w, h): (usize, usize),
+    next_motion: Option<(&Scene, &[Placement])>,
+) -> PackedMeshTris {
+    let stride = if next_motion.is_some() {
+        kerf_gpu::depth::RASTER_MOTION_STRIDE
+    } else {
+        kerf_gpu::depth::RASTER_STRIDE
+    };
+    if specs.is_empty() || w == 0 || h == 0 {
+        return PackedMeshTris {
+            tris: Vec::new(),
+            stride,
+            max_nodes: 0,
+        };
+    }
+    let near = NEAR * scene.camera.height;
+    let sub_w = (w * SAMPLES) as f64;
+    let sub_h = (h * SAMPLES) as f64;
+    let max_sx = (w * SAMPLES - 1) as u32;
+    let max_sy = (h * SAMPLES - 1) as u32;
+    let tiles_x = (w as u32).div_ceil(16);
+    let tiles_y = (h as u32).div_ceil(16);
+    let own_edge = |(px, py): (f64, f64), (qx, qy): (f64, f64)| {
+        let (dx, dy) = (qx - px, qy - py);
+        dy < 0.0 || (dy == 0.0 && dx > 0.0)
+    };
+
+    let chunks: Vec<(Vec<f32>, u64)> = specs
+        .par_iter()
+        .enumerate()
+        .map(|(spec_i, (plan, placement, clip_id))| {
+            let (mesh, space, points) = at_moment(scene, plan, placement);
+            let ways = [space.x, space.y, space.z];
+            let normals: Vec<Vector> = mesh
+                .normals
+                .iter()
+                .map(|normal| {
+                    let along = |axis: usize| {
+                        times(
+                            ways[axis],
+                            normal[axis] / dot(ways[axis], ways[axis]).max(1e-18),
+                        )
+                    };
+                    unit(add(add(along(0), along(1)), along(2)))
+                })
+                .collect();
+            let seen: Vec<Vector> = points
+                .iter()
+                .map(|point| {
+                    let from = minus(*point, scene.camera.eye);
+                    [
+                        dot(from, scene.camera.right),
+                        dot(from, scene.camera.down),
+                        dot(from, scene.camera.forward),
+                    ]
+                })
+                .collect();
+            let later_seen: Option<Vec<Vector>> = next_motion.and_then(|(next, placements)| {
+                let (_, _, later) = at_moment(next, plan, &placements[spec_i]);
+                (later.len() == points.len()).then(|| {
+                    later
+                        .iter()
+                        .map(|point| {
+                            let from = minus(*point, next.camera.eye);
+                            [
+                                dot(from, next.camera.right),
+                                dot(from, next.camera.down),
+                                dot(from, next.camera.forward),
+                            ]
+                        })
+                        .collect()
+                })
+            });
+            let onto = |cut: Cut| {
+                let by = scene.camera.focal / cut.seen[2] * SAMPLES as f64;
+                (
+                    scene.camera.center.0 * SAMPLES as f64 + cut.seen[0] * by,
+                    scene.camera.center.1 * SAMPLES as f64 + cut.seen[1] * by,
+                    cut,
+                )
+            };
+
+            let mut out = Vec::with_capacity(mesh.triangles.len() * stride as usize);
+            let mut node_budget = 0u64;
+            for (tri_i, tri) in mesh.triangles.iter().enumerate() {
+                let corners = [0, 1, 2].map(|corner| Cut {
+                    seen: seen[tri[corner] as usize],
+                    of: [0, 1, 2].map(|other| if other == corner { 1.0 } else { 0.0 }),
+                });
+                let cut = cut_near(&corners, near);
+                if cut.len() < 3 {
+                    continue;
+                }
+                let part = mesh.part_of(tri_i);
+                let color = part.map_or([1.0; 3], |p| p.color);
+                let is_own = part.is_some_and(|p| p.own);
+                let tag_f32 = ((*clip_id << 1) | u32::from(is_own)) as f32;
+                let tri_n = [
+                    normals[tri[0] as usize],
+                    normals[tri[1] as usize],
+                    normals[tri[2] as usize],
+                ];
+                let tri_later = later_seen.as_ref().map(|ls| {
+                    [
+                        ls[tri[0] as usize],
+                        ls[tri[1] as usize],
+                        ls[tri[2] as usize],
+                    ]
+                });
+                let mix3 = |arr: &[Vector; 3], of: [f64; 3]| -> Vector {
+                    add(
+                        add(times(arr[0], of[0]), times(arr[1], of[1])),
+                        times(arr[2], of[2]),
+                    )
+                };
+
+                let v0 = onto(cut[0]);
+                for last in 2..cut.len() {
+                    let mut v1 = onto(cut[last - 1]);
+                    let mut v2 = onto(cut[last]);
+                    // Compute winding, area, and top-left edge ownership on the exact f32 vertex
+                    // coordinates the GPU rasterizer evaluates, so sliver silhouette triangles
+                    // never flip sign when rounded from f64 to f32.
+                    let (ax, ay) = (f64::from(v0.0 as f32), f64::from(v0.1 as f32));
+                    let (mut bx, mut by) = (f64::from(v1.0 as f32), f64::from(v1.1 as f32));
+                    let (mut cx, mut cy) = (f64::from(v2.0 as f32), f64::from(v2.1 as f32));
+                    let mut area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+                    if area.abs() <= 1e-12 {
+                        continue;
+                    }
+                    if area < 0.0 {
+                        std::mem::swap(&mut v1, &mut v2);
+                        std::mem::swap(&mut bx, &mut cx);
+                        std::mem::swap(&mut by, &mut cy);
+                        area = -area;
+                    }
+                    let min_x = ax.min(bx).min(cx);
+                    let max_x = ax.max(bx).max(cx);
+                    let min_y = ay.min(by).min(cy);
+                    let max_y = ay.max(by).max(cy);
+                    if max_x < 0.5 || max_y < 0.5 || min_x >= sub_w || min_y >= sub_h {
+                        continue;
+                    }
+                    let sx0 = (min_x - 0.5).floor().max(0.0) as u32;
+                    let sx1 = ((max_x - 0.5).ceil().max(0.0) as u32).min(max_sx);
+                    let sy0 = (min_y - 0.5).floor().max(0.0) as u32;
+                    let sy1 = ((max_y - 0.5).ceil().max(0.0) as u32).min(max_sy);
+                    if sx0 > sx1 || sy0 > sy1 {
+                        continue;
+                    }
+                    let tx0 = sx0 >> 5;
+                    let tx1 = (sx1 >> 5).min(tiles_x - 1);
+                    let ty0 = sy0 >> 5;
+                    let ty1 = (sy1 >> 5).min(tiles_y - 1);
+                    node_budget += u64::from(tx1 - tx0 + 1) * u64::from(ty1 - ty0 + 1);
+
+                    let own0 = own_edge((bx, by), (cx, cy));
+                    let own1 = own_edge((cx, cy), (ax, ay));
+                    let own2 = own_edge((ax, ay), (bx, by));
+                    let owns_f32 =
+                        (u32::from(own0) | (u32::from(own1) << 1) | (u32::from(own2) << 2)) as f32;
+
+                    let n0 = unit(mix3(&tri_n, v0.2.of));
+                    let n1 = unit(mix3(&tri_n, v1.2.of));
+                    let n2 = unit(mix3(&tri_n, v2.2.of));
+
+                    out.extend_from_slice(&[
+                        v0.0 as f32,
+                        v0.1 as f32,
+                        (1.0 / v0.2.seen[2]) as f32,
+                        v1.0 as f32,
+                        v1.1 as f32,
+                        (1.0 / v1.2.seen[2]) as f32,
+                        v2.0 as f32,
+                        v2.1 as f32,
+                        (1.0 / v2.2.seen[2]) as f32,
+                        n0[0] as f32,
+                        n0[1] as f32,
+                        n0[2] as f32,
+                        n1[0] as f32,
+                        n1[1] as f32,
+                        n1[2] as f32,
+                        n2[0] as f32,
+                        n2[1] as f32,
+                        n2[2] as f32,
+                        color[0],
+                        color[1],
+                        color[2],
+                        tag_f32,
+                        area as f32,
+                        owns_f32,
+                    ]);
+                    if stride == kerf_gpu::depth::RASTER_MOTION_STRIDE {
+                        if let Some(ref tl) = tri_later {
+                            let l0 = mix3(tl, v0.2.of);
+                            let l1 = mix3(tl, v1.2.of);
+                            let l2 = mix3(tl, v2.2.of);
+                            out.extend_from_slice(&[
+                                l0[0] as f32,
+                                l0[1] as f32,
+                                l0[2] as f32,
+                                l1[0] as f32,
+                                l1[1] as f32,
+                                l1[2] as f32,
+                                l2[0] as f32,
+                                l2[1] as f32,
+                                l2[2] as f32,
+                                0.0,
+                                0.0,
+                                0.0,
+                            ]);
+                        } else {
+                            out.extend_from_slice(&[0.0; 12]);
+                        }
+                    }
+                }
+            }
+            (out, node_budget)
+        })
+        .collect();
+
+    let total_floats: usize = chunks.iter().map(|(v, _)| v.len()).sum();
+    let total_nodes: u64 = chunks.iter().map(|(_, n)| *n).sum();
+    let mut tris = Vec::with_capacity(total_floats);
+    for (chunk, _) in chunks {
+        tris.extend_from_slice(&chunk);
+    }
+    PackedMeshTris {
+        tris,
+        stride,
+        max_nodes: u32::try_from(total_nodes).unwrap_or(u32::MAX),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

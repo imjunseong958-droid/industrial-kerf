@@ -2301,6 +2301,8 @@ mod tests {
             ("planes", include_str!("planes.wgsl")),
             ("output", include_str!("output.wgsl")),
             ("depth", include_str!("depth.wgsl")),
+            ("raster_bin", include_str!("raster_bin.wgsl")),
+            ("raster_guide", include_str!("raster_guide.wgsl")),
             ("depth_prep", include_str!("depth_prep.wgsl")),
             ("by_depth", by_depth.as_str()),
             ("distance", include_str!("distance.wgsl")),

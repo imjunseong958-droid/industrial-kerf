@@ -2,7 +2,7 @@
 //! what the architecture says it comes to. Each has to be a scene the GPU really draws, so a fallback
 //! cannot pass for a match. On a machine without a GPU there is nothing to compare.
 
-use kerf_compose::{Accel, ComposeOptions, Compositor, Frame};
+use kerf_compose::{Accel, ComposeOptions, Compositor, Frame, Pass};
 use kerf_lang::parse_document;
 use kerf_model::{Catalog, Rate};
 
@@ -14,7 +14,7 @@ const MEAN: f64 = 0.05;
 const OFF_BY: u8 = 2;
 const SHARE_OFF: f64 = 0.0005;
 
-fn compositor(body: &str, accel: Accel) -> Compositor {
+fn compositor_pass(body: &str, accel: Accel, pass: Pass) -> Compositor {
     let text = if body.starts_with("sequence") {
         format!("kerf 1\nproject name=\"t\"\n{body}")
     } else {
@@ -28,12 +28,17 @@ fn compositor(body: &str, accel: Accel) -> Compositor {
         Catalog::builtin(),
         &ComposeOptions {
             accel,
+            pass,
             frame_folder: None,
             keep_frames: false,
             ..ComposeOptions::default()
         },
     )
     .expect("composes")
+}
+
+fn compositor(body: &str, accel: Accel) -> Compositor {
+    compositor_pass(body, accel, Pass::Picture)
 }
 
 fn difference(a: &Frame, b: &Frame) -> (f64, f64, u8) {
@@ -55,16 +60,16 @@ fn difference(a: &Frame, b: &Frame) -> (f64, f64, u8) {
     (sum as f64 / pixels as f64, off as f64 / pixels as f64, most)
 }
 
-/// The scene drawn both ways, which has to draw something and to differ by no more than is stated.
-fn holds(name: &str, body: &str) {
+/// The scene drawn both ways for `pass`, which has to draw something and to differ by no more than is stated.
+fn holds_pass(name: &str, body: &str, pass: Pass) {
     let at = Rate::FPS_24.time_of(12);
     if kerf_gpu::shared().is_none() {
         eprintln!("{name}: no GPU here");
         return;
     }
-    let gpu = compositor(body, Accel::Always);
+    let gpu = compositor_pass(body, Accel::Always, pass);
     assert!(gpu.draws_on_gpu(at, 1.0), "{name} went to the CPU");
-    let cpu = compositor(body, Accel::Never);
+    let cpu = compositor_pass(body, Accel::Never, pass);
     // A frame given up partway goes to the CPU, which would pass for a match.
     let drawn = gpu
         .frame_on_gpu(at, 1.0)
@@ -86,11 +91,23 @@ fn holds(name: &str, body: &str) {
         "{name:<28} mean {mean:.3}, off by >{OFF_BY} {:.3}%, most {most}",
         off * 100.0
     );
+    // Normals and motion encode zero at exact sRGB 0.5 (= 127.5/255), where CPU's LUT and GPU
+    // float sRGB conversion legitimately differ by 1/255 across flat background surfaces.
+    let max_mean = if matches!(pass, Pass::Normals | Pass::Motion) {
+        0.6
+    } else {
+        MEAN
+    };
     assert!(
-        mean <= MEAN && off <= SHARE_OFF,
+        mean <= max_mean && off <= SHARE_OFF,
         "{name}: mean {mean:.3}, {:.3}% off by more than {OFF_BY}, at most {most}",
         off * 100.0
     );
+}
+
+/// The scene drawn both ways, which has to draw something and to differ by no more than is stated.
+fn holds(name: &str, body: &str) {
+    holds_pass(name, body, Pass::Picture);
 }
 
 /// A white wall, a blue square before it, and a light.
@@ -665,4 +682,27 @@ fn batched_meshes_masked_meshes_and_many_crossing_layers_hold_to_the_cpu() {
         ));
     }
     holds("18 crossing 3d planes", &many);
+}
+
+#[test]
+fn mesh_ai_guide_passes_hold_to_the_cpu() {
+    // Crossing multi-mesh scene with animated camera and moving mesh covering all 5 AI-render
+    // guide passes directly through the GPU compute tile-binned rasterizer (`raster_guide`).
+    let scene = concat!(
+        "  track V1 video\n    clip floor gen=solid@1 at=0f dur=24f\n",
+        "      set color=#a0a0a0 three_d=true rotate_x=-90 y=0.35 z=1.8 scale=6\n",
+        "  track V2 video\n    clip m1 gen=mesh@1 at=0f dur=24f\n",
+        "      set kind=box width=0.4 height=0.4 length=0.4 color=#c04030 x={0f:-0.35 24f:-0.05} y=0.12 z=0.8 rotate_y=25\n",
+        "  track V3 video\n    clip m2 gen=mesh@1 at=0f dur=24f\n",
+        "      set kind=ball width=0.32 height=0.32 length=0.32 color=#3060c0 x=0.05 y=0.14 z=0.15\n",
+        "  track V4 video\n    clip m3 gen=mesh@1 at=0f dur=24f\n",
+        "      set kind=cylinder width=0.28 height=0.46 length=0.28 color=#40a050 x=0.26 y=0.10 z=1.5\n",
+        "  track V5 video\n    clip cam gen=camera@1 at=0f dur=24f\n",
+        "      set x={0f:-0.08 24f:0.08}\n",
+    );
+    holds_pass("mesh guide ids", scene, Pass::Ids);
+    holds_pass("mesh guide depth", scene, Pass::Depth);
+    holds_pass("mesh guide relative", scene, Pass::Relative);
+    holds_pass("mesh guide normals", scene, Pass::Normals);
+    holds_pass("mesh guide motion", scene, Pass::Motion);
 }

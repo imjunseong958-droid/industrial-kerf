@@ -626,12 +626,35 @@ impl Scene {
         self
     }
 
+    /// Depth-pass normalization distance `unit` (`unit / (unit + ahead)`).
+    pub(super) fn near_unit(&self) -> f32 {
+        (self.camera.height / 2.0 / (DEFAULT_FOV.to_radians() / 2.0).tan()) as f32
+    }
+
+    /// Near-clipping distance along the camera's forward axis, in pixels.
+    pub(super) fn camera_near(&self) -> f32 {
+        (NEAR * self.camera.height) as f32
+    }
+
+    /// Camera focal length and principal point for GPU motion guide projection.
+    pub(super) fn camera_projection(&self) -> (f32, [f32; 2]) {
+        (
+            self.camera.focal as f32,
+            [self.camera.center.0 as f32, self.camera.center.1 as f32],
+        )
+    }
+
+    /// Whether the scene has XPBD rigid-body kinematic state requiring analytical twist motion.
+    pub(super) fn has_simulated(&self) -> bool {
+        !self.simulated.is_empty()
+    }
+
     /// How near what is `ahead` along the camera's way is, as a depth pass says it, from 1 at the
     /// camera toward 0 far away: a half where a clip at `z=0` stands before a camera left where it
     /// is. It goes by one over the distance, as a model that reads depth is given it, and by no
     /// more than the scene's own numbers, so that it holds still from frame to frame.
     fn nearness(&self, ahead: f64) -> f32 {
-        let unit = self.camera.height / 2.0 / (DEFAULT_FOV.to_radians() / 2.0).tan();
+        let unit = f64::from(self.near_unit());
         (unit / (unit + ahead.max(0.0))) as f32
     }
 
@@ -948,6 +971,10 @@ pub(super) const MOST_MOTION: f64 = 0.125;
 /// a motion pass has it: red by how far right and green by how far down, mid grey for not at all
 /// and full for [`MOST_MOTION`] of the frame's height, and blue full, which says something is
 /// there. The color is a display's, as a model reads a file, and the picture is light.
+pub(super) fn motion_max(height: f64) -> f32 {
+    (MOST_MOTION * height.max(1.0)) as f32
+}
+
 pub(super) fn motion_color((across, down): (f64, f64), height: f64) -> [f32; 3] {
     let most = MOST_MOTION * height.max(1.0);
     let side =
