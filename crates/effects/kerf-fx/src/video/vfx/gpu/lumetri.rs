@@ -33,13 +33,15 @@ struct LumetriMore {
     curves: [Option<Vec<f32>>; 9],
 }
 
-/// `hsl_secondary` with no Denoise: its key, the blur over it, and what it does inside it.
+/// `hsl_secondary`: its key, optional median denoise, optional blur over it, and what it does
+/// inside it.
 #[derive(Clone, Debug, PartialEq)]
 struct HslSecondary {
     hue: [f32; 2],
     saturation: f32,
     luma: [f32; 2],
     soft: f32,
+    denoise: Option<(u32, f32)>,
     blur: Option<FxOp>,
     show_mask: u32,
     /// Temperature, tint, saturation, hue shift.
@@ -94,8 +96,7 @@ fn lumetri_table(curves: &[Option<Vec<f32>>; 9], first: usize, lut: Option<&Lut>
 
 impl Lumetri {
     /// A Lumetri that its plain numbers do not say all of, or `None`: when they do, which the op
-    /// draws; in HDR; and for what stays on the CPU, a LUT with a 1D shaper and the HSL Secondary's
-    /// Denoise, a median that costs the GPU what it costs the CPU.
+    /// draws; in HDR; and for what stays on the CPU (a LUT with a 1D shaper).
     pub(super) fn eval(e: &EffectInstance, cx: &FxCtx, (w, h): (usize, usize)) -> Option<Self> {
         let mut base = FxOp::eval(e, cx, w, h)?;
         let FxOp::Lumetri {
@@ -173,9 +174,10 @@ impl Lumetri {
                 });
         let hsl = if crate::video::effects::b(e, "hsl_on") {
             let denoise = f(e, "hsl_denoise", cx).clamp(0.0, 100.0) / 100.0;
-            if denoise > 0.0 {
-                return None;
-            }
+            let denoise = (denoise > 0.0).then(|| {
+                let r = ((1.0 + 2.0 * denoise) * cx.px_scale).round().max(1.0) as u32;
+                (r, denoise.min(1.0))
+            });
             let sigma = f(e, "hsl_blur", cx).clamp(0.0, 100.0) / 100.0 * 20.0 * cx.px_scale;
             let radii = || {
                 boxes_for_gauss(sigma, 3)
@@ -194,6 +196,7 @@ impl Lumetri {
                     f(e, "hsl_luma_max", cx) / 100.0,
                 ],
                 soft: (f(e, "hsl_soft", cx) / 100.0 * 0.3).max(0.01),
+                denoise,
                 blur: (sigma >= 0.3).then(|| FxOp::Gaussian {
                     rx: radii(),
                     ry: radii(),
@@ -315,6 +318,24 @@ impl Lumetri {
                     ..U::default()
                 },
             );
+            let key = match hsl.denoise {
+                Some((r, amount)) => {
+                    let denoised = stage.pass(
+                        frame,
+                        &stage.hsl_denoise,
+                        &key,
+                        None,
+                        &U {
+                            a: [r, 0, 0, 0],
+                            p0: [amount, 0.0, 0.0, 0.0],
+                            ..U::default()
+                        },
+                    );
+                    frame.release(key);
+                    denoised
+                }
+                None => key,
+            };
             let key = match &hsl.blur {
                 Some(blur) => run_ops(frame, key, std::slice::from_ref(blur))?,
                 None => key,

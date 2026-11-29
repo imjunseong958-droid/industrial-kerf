@@ -418,6 +418,28 @@ fn lumetri_past_its_plain_numbers_matches_the_effect() {
             ],
         ),
         (
+            "HSL denoised",
+            vec![
+                ("hsl_on", on.clone()),
+                ("hsl_hue", fl(120.0)),
+                ("hsl_hue_range", fl(90.0)),
+                ("hsl_sat", fl(150.0)),
+                ("hsl_denoise", fl(50.0)),
+            ],
+        ),
+        (
+            "HSL denoised and blurred",
+            vec![
+                ("hsl_on", on.clone()),
+                ("hsl_hue", fl(120.0)),
+                ("hsl_hue_range", fl(90.0)),
+                ("hsl_sat", fl(150.0)),
+                ("hsl_denoise", fl(75.0)),
+                ("hsl_blur", fl(25.0)),
+                ("hsl_show_mask", ParamValue::Choice(3)),
+            ],
+        ),
+        (
             "HSL mask, gray",
             vec![
                 ("hsl_on", on.clone()),
