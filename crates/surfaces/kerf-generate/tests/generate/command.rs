@@ -1,5 +1,4 @@
 //! A model that is a program on the person's computer, run as a making runs it.
-#![cfg(unix)]
 
 use kerf_engine::error::EngineError;
 use kerf_engine::process::sidecar::CancellationToken;

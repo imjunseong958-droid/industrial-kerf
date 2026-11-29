@@ -10,8 +10,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// The scene `kerf-track`'s own solve tests film, known cameras and all.
-#[path = "../../../vfx/kerf-track/src/camera/scene.rs"]
-mod scene;
+use kerf_track::camera::scene;
 
 #[expect(
     clippy::disallowed_methods,
@@ -340,7 +339,7 @@ impl kerf_text::fonts::FontSource for TestFont {
             italic: false,
             index: 0,
             data: kerf_text::fonts::FaceData::Static(include_bytes!(
-                "../../../foundation/kerf-text/testdata/KerfTestVariable.ttf"
+                "../../../../foundation/kerf-text/testdata/KerfTestVariable.ttf"
             )),
             origin: "test",
             names: Vec::new(),
@@ -3667,6 +3666,11 @@ fn a_medias_takes_are_listed_and_what_changed_since_is_named() {
 #[cfg(unix)]
 #[test]
 fn what_would_refuse_a_making_is_said_before_anyone_is_asked_to_make_it() {
+    if !crate::alone(
+        "harness::what_would_refuse_a_making_is_said_before_anyone_is_asked_to_make_it",
+    ) {
+        return;
+    }
     if !ffmpeg_available() {
         return;
     }

@@ -372,16 +372,17 @@ jobs:
         with:
           shared-key: windows-runtime
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Build kerfd and every Windows-tested package together once so shared
-      # crates such as kerf-compose are not recompiled across separate `-p`
-      # feature sets.
+      # Build kerfd and every Windows-tested package together in a single Cargo
+      # invocation so shared crates (kerf-compose, kerf-fx, kerf-engine, etc.)
+      # are not compiled twice across separate feature sets. Cargo builds
+      # target/debug/kerfd.exe automatically alongside kerf-runtime's integration
+      # tests.
       - name: Build daemon and Windows tests
         shell: pwsh
         run: |
-          cargo build --locked -p kerf-runtime --bin kerfd
+          cargo nextest run --no-run --locked -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerf-sidecar -p kerf-engine -p kerf-bridge
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo nextest run --no-run -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerf-sidecar -p kerf-engine -p kerf-bridge
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path target\debug\kerfd.exe)) { throw "target\debug\kerfd.exe was not built" }
       # The kernel, durable runtime (starting real kerfd daemons over the named
       # pipe), and sidecar supervision (job objects).
       - name: Test kernel, runtime, and sidecars
@@ -449,23 +450,12 @@ jobs:
     timeout-minutes: 90
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      HOMEBREW_NO_INSTALL_CLEANUP: "1"
-      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
     steps:
       - uses: actions/checkout@v7
       # The release rust-toolchain.toml names, with clippy and rustfmt.
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
-      # Homebrew's current FFmpeg, as developers and scripts/install-kerf-local.sh
-      # build against; ffmpeg-next 9 binds it.
-      - name: Install native media dependencies
-        run: |
-          brew install ffmpeg pkg-config
-          ffmpeg_prefix="$(brew --prefix ffmpeg)"
-          echo "$ffmpeg_prefix/bin" >> "$GITHUB_PATH"
-          echo "FFMPEG_DIR=$ffmpeg_prefix" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_PATH=$ffmpeg_prefix/lib/pkgconfig" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/macos-setup
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/kerf-editor -> target
@@ -491,9 +481,6 @@ jobs:
     timeout-minutes: 90
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      HOMEBREW_NO_INSTALL_CLEANUP: "1"
-      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
     steps:
       - uses: actions/checkout@v7
       # The release rust-toolchain.toml names, with clippy and rustfmt.
@@ -502,15 +489,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      # Homebrew's current FFmpeg, as developers and scripts/install-kerf-local.sh
-      # build against; ffmpeg-next 9 binds it.
-      - name: Install native media dependencies
-        run: |
-          brew install ffmpeg pkg-config
-          ffmpeg_prefix="$(brew --prefix ffmpeg)"
-          echo "$ffmpeg_prefix/bin" >> "$GITHUB_PATH"
-          echo "FFMPEG_DIR=$ffmpeg_prefix" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_PATH=$ffmpeg_prefix/lib/pkgconfig" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/macos-setup
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: macos
@@ -539,9 +518,6 @@ jobs:
     timeout-minutes: 90
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      HOMEBREW_NO_INSTALL_CLEANUP: "1"
-      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
     steps:
       - uses: actions/checkout@v7
       - name: Install the pinned Rust toolchain
@@ -549,13 +525,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - name: Install native media dependencies
-        run: |
-          brew install ffmpeg pkg-config
-          ffmpeg_prefix="$(brew --prefix ffmpeg)"
-          echo "$ffmpeg_prefix/bin" >> "$GITHUB_PATH"
-          echo "FFMPEG_DIR=$ffmpeg_prefix" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_PATH=$ffmpeg_prefix/lib/pkgconfig" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/macos-setup
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: macos

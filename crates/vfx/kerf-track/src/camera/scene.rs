@@ -211,27 +211,68 @@ fn texture(u: f64, v: f64, seed: f64) -> f64 {
 
 /// `shot`'s picture of `surfaces`, as RGBA.
 pub fn picture(surfaces: &[Surface], shot: &Shot, width: usize, height: usize) -> Vec<u8> {
+    use rayon::prelude::*;
+
+    struct Prepared {
+        origin: [f64; 3],
+        axis_u: [f64; 3],
+        axis_v: [f64; 3],
+        reach: [f64; 2],
+        seed: f64,
+        normal: [f64; 3],
+        numer: f64,
+    }
+    let prepared: Vec<Prepared> = surfaces
+        .iter()
+        .map(|surface| {
+            let normal = cross(surface.axis_u, surface.axis_v);
+            let numer = dot(normal, minus(surface.origin, shot.place));
+            Prepared {
+                origin: surface.origin,
+                axis_u: surface.axis_u,
+                axis_v: surface.axis_v,
+                reach: surface.reach,
+                seed: surface.seed,
+                normal,
+                numer,
+            }
+        })
+        .collect();
+
     let mut rgba = vec![255u8; width * height * 4];
     let (cx, cy) = (width as f64 / 2.0, height as f64 / 2.0);
-    let threads = std::thread::available_parallelism().map_or(1, |count| count.get());
-    let rows_each = height.div_ceil(threads).max(1);
-    std::thread::scope(|scope| {
-        for (part, rows) in rgba.chunks_mut(rows_each * width * 4).enumerate() {
-            scope.spawn(move || {
-                for (row, pixels) in rows.chunks_exact_mut(width * 4).enumerate() {
-                    let y = part * rows_each + row;
-                    for (x, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        let way = shot.ray(x as f64 + 0.5 - cx, y as f64 + 0.5 - cy);
-                        let value = first_hit(surfaces, shot.place, way)
-                            .map_or(0.0, |(index, _, at)| {
-                                texture(at[0], at[1], surfaces[index].seed)
-                            });
-                        let byte = (value.clamp(0.0, 1.0) * 255.0) as u8;
-                        pixel[..3].fill(byte);
+    rgba.par_chunks_mut(width * 4)
+        .enumerate()
+        .for_each(|(y, pixels)| {
+            let dy = y as f64 + 0.5 - cy;
+            for (x, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let way = shot.ray(x as f64 + 0.5 - cx, dy);
+                let mut best: Option<(usize, f64, [f64; 2])> = None;
+                for (index, surface) in prepared.iter().enumerate() {
+                    let toward = dot(surface.normal, way);
+                    if toward.abs() < 1e-9 {
+                        continue;
+                    }
+                    let along = surface.numer / toward;
+                    if along <= 0.01 || best.is_some_and(|(_, nearest, _)| along >= nearest) {
+                        continue;
+                    }
+                    let hit = [
+                        shot.place[0] + way[0] * along - surface.origin[0],
+                        shot.place[1] + way[1] * along - surface.origin[1],
+                        shot.place[2] + way[2] * along - surface.origin[2],
+                    ];
+                    let (u, v) = (dot(hit, surface.axis_u), dot(hit, surface.axis_v));
+                    if u.abs() <= surface.reach[0] && v.abs() <= surface.reach[1] {
+                        best = Some((index, along, [u, v]));
                     }
                 }
-            });
-        }
-    });
+                let value = best.map_or(0.0, |(index, _, at)| {
+                    texture(at[0], at[1], prepared[index].seed)
+                });
+                let byte = (value.clamp(0.0, 1.0) * 255.0) as u8;
+                pixel[..3].fill(byte);
+            }
+        });
     rgba
 }

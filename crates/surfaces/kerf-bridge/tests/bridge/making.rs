@@ -5,7 +5,6 @@
 //!
 //! Needs kerfd built beside this test (`cargo build -p kerf-runtime --bin
 //! kerfd`).
-#![cfg(unix)]
 
 use kerf_bridge::Bridge;
 use kerf_generate::Generator;
@@ -164,6 +163,9 @@ impl Editor {
 
 #[test]
 fn a_making_says_what_its_steps_say_as_they_say_it() {
+    if !crate::alone("making::a_making_says_what_its_steps_say_as_they_say_it") {
+        return;
+    }
     // A step that says two things, the second twice, and one that has Kerf draw the take.
     let project = Project::new(
         "making",
@@ -220,6 +222,9 @@ fn a_making_says_what_its_steps_say_as_they_say_it() {
 
 #[test]
 fn a_making_that_is_cancelled_asks_its_step_to_end_and_leaves_no_take() {
+    if !crate::alone("making::a_making_that_is_cancelled_asks_its_step_to_end_and_leaves_no_take") {
+        return;
+    }
     // A step that waits, as a model's program waits on its server, and takes its job back
     // when it is asked to end.
     let project = Project::new("cancel", &["generate model=wait prompt=\"a word\""]);
@@ -277,6 +282,9 @@ fn a_making_that_is_cancelled_asks_its_step_to_end_and_leaves_no_take() {
 
 #[test]
 fn a_bridge_let_go_is_waited_for_until_its_making_has_ended() {
+    if !crate::alone("making::a_bridge_let_go_is_waited_for_until_its_making_has_ended") {
+        return;
+    }
     // A step that waits, and once asked to end takes half a second over it.
     let project = Project::new("linger", &["generate model=linger prompt=\"a word\""]);
     let _ = fs::remove_file(gone());
@@ -297,6 +305,11 @@ fn a_bridge_let_go_is_waited_for_until_its_making_has_ended() {
 
 #[test]
 fn several_takes_are_made_one_after_another_and_the_cast_is_read_and_set() {
+    if !crate::alone(
+        "making::several_takes_are_made_one_after_another_and_the_cast_is_read_and_set",
+    ) {
+        return;
+    }
     let project = Project::new("rolls", &["render s2 {out}"]);
     let mut editor = Editor::open(&project.0);
 
@@ -372,6 +385,9 @@ fn several_takes_are_made_one_after_another_and_the_cast_is_read_and_set() {
 
 #[test]
 fn a_recipe_file_is_carried_into_the_document_once_a_person_says_yes() {
+    if !crate::alone("making::a_recipe_file_is_carried_into_the_document_once_a_person_says_yes") {
+        return;
+    }
     let project = Project::new("carry", &[]);
     let file = project.0.join("project.kerf");
     let text = fs::read_to_string(&file).unwrap().replace(

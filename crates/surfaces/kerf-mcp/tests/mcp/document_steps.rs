@@ -7,9 +7,8 @@
 //! one model's matte is read by the next, and a shot from a guide, which Kerf
 //! draws from a sequence and hands to a model.
 //!
-//! In a file of its own: it reads a generation file of its own for the whole
-//! process ([`Generator::use_file`]), which the other tests' process must not see.
-#![cfg(unix)]
+//! Runs isolated via [`crate::alone`] because it overrides the process-wide
+//! generation file ([`Generator::use_file`]).
 
 use kerf_generate::Generator;
 use kerf_mcp::permissions::{Mode, Permissions};
@@ -97,6 +96,10 @@ fn files_ending(folder: &Path, ending: &str) -> Vec<PathBuf> {
     reason = "a test runs the programs it checks, and git or FFmpeg to set itself up, and waits on each"
 )]
 fn an_agent_writes_a_makings_steps_in_the_document_and_makes_it() {
+    if !crate::alone("document_steps::an_agent_writes_a_makings_steps_in_the_document_and_makes_it")
+    {
+        return;
+    }
     if Command::new("ffmpeg").arg("-version").output().is_err() {
         eprintln!("skipping: ffmpeg is not installed");
         return;

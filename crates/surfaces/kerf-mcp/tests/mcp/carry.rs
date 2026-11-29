@@ -5,9 +5,8 @@
 //! next change are of steps in the document. Nothing is made from a recipe's
 //! file, so the take one made is written here as such a making left it.
 //!
-//! In a file of its own: it reads a generation file of its own for the whole
-//! process ([`Generator::use_file`]), which the other tests' process must not see.
-#![cfg(unix)]
+//! Runs isolated via [`crate::alone`] because it overrides the process-wide
+//! generation file ([`Generator::use_file`]).
 
 use kerf_generate::Generator;
 use kerf_mcp::permissions::{Mode, Permissions};
@@ -102,6 +101,9 @@ fn legacy_take(dir: &Path) {
     reason = "a test runs the programs it checks, and git or FFmpeg to set itself up, and waits on each"
 )]
 fn an_agent_carries_a_recipe_into_the_document_and_its_takes_stay() {
+    if !crate::alone("carry::an_agent_carries_a_recipe_into_the_document_and_its_takes_stay") {
+        return;
+    }
     if Command::new("ffmpeg").arg("-version").output().is_err() {
         eprintln!("skipping: ffmpeg is not installed");
         return;
@@ -261,6 +263,9 @@ fn an_agent_carries_a_recipe_into_the_document_and_its_takes_stay() {
 /// Carried in the same edit as the lines that change its steps: the carry comes first.
 #[test]
 fn a_recipe_is_carried_and_its_steps_changed_in_one_edit() {
+    if !crate::alone("carry::a_recipe_is_carried_and_its_steps_changed_in_one_edit") {
+        return;
+    }
     let folder = tempfile::tempdir().unwrap();
     let dir = folder.path();
     std::fs::create_dir(dir.join("shots")).unwrap();

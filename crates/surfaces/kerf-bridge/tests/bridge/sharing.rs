@@ -3,7 +3,6 @@
 //! and live, and a project started from a preset by the launcher.
 //!
 //! These need Unix sockets (kerfd), git, and ffmpeg for the media parts.
-#![cfg(unix)]
 
 use kerf_bridge::{preset_inspect, project_inspect, Bridge, Task, TaskDone, TaskStatus};
 use kerf_collab::git;
@@ -61,7 +60,7 @@ fn hermetic(test: &str) -> bool {
     let empty = home.join("gitconfig");
     fs::write(&empty, "").unwrap();
     let out = Command::new(std::env::current_exe().unwrap())
-        .args([test, "--exact"])
+        .args([&format!("sharing::{test}"), "--exact"])
         .env(HERMETIC, "1")
         .env("HOME", &home)
         .env("GIT_CONFIG_GLOBAL", &empty)

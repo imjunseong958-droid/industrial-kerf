@@ -187,6 +187,14 @@ struct Hard {
     boxy: bool,
 }
 
+#[derive(Clone, Copy)]
+struct Moment {
+    c: [f64; 2],
+    s: f64,
+    co: f64,
+    by: f64,
+}
+
 impl Hard {
     fn center(&self, (w, h): (usize, usize), t: f64) -> [f64; 2] {
         let reach = self.radius * (1.0 + self.grow);
@@ -210,14 +218,36 @@ impl Hard {
         ]
     }
 
-    /// Where a point of the frame falls on the subject at `t`, as a point of it at rest, and whether that
-    /// is on it.
-    fn on_it(&self, size: (usize, usize), t: f64, (px, py): (f64, f64)) -> ([f64; 2], bool) {
+    fn moment(&self, size: (usize, usize), t: f64) -> Moment {
         let c = self.center(size, t);
         let (s, co) = (self.turn * t).to_radians().sin_cos();
         let by = 1.0 + self.grow * (t * 0.6).sin();
-        let (dx, dy) = ((px - c[0]) / by, (py - c[1]) / by);
-        let (x, y) = (dx * co + dy * s, -dx * s + dy * co);
+        Moment { c, s, co, by }
+    }
+
+    fn bounds(&self, moments: &[Moment]) -> (f64, f64, f64, f64) {
+        let diag = self.radius.hypot(self.radius / 2.0);
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for m in moments {
+            let r = m.by * diag + 1.0;
+            min_x = min_x.min(m.c[0] - r);
+            max_x = max_x.max(m.c[0] + r);
+            min_y = min_y.min(m.c[1] - r);
+            max_y = max_y.max(m.c[1] + r);
+        }
+        (min_x, max_x, min_y, max_y)
+    }
+
+    /// Where a point of the frame falls on the subject at `m`, as a point of it at rest, and whether that
+    /// is on it.
+    fn at_moment(&self, m: &Moment, (px, py): (f64, f64)) -> ([f64; 2], bool) {
+        let (dx, dy) = ((px - m.c[0]) / m.by, (py - m.c[1]) / m.by);
+        let (x, y) = (dx * m.co + dy * m.s, -dx * m.s + dy * m.co);
         let (a, b) = (self.radius, self.radius / 2.0);
         if self.boxy {
             return ([x, y], (x / a).powi(4) + (y / b).powi(4) < 1.0);
@@ -229,74 +259,119 @@ impl Hard {
     /// covered for 4 would count, and that is a sixteenth of the blur further out than the true edge at
     /// both ends.
     fn half_covered(&self, (w, h): (usize, usize), frame: usize) -> Vec<bool> {
-        let moments: Vec<f64> = (0..33)
-            .map(|at| frame as f64 + self.shutter * 7.0 / 8.0 * f64::from(at) / 32.0)
+        let moments: Vec<Moment> = (0..33)
+            .map(|at| {
+                let t = frame as f64 + self.shutter * 7.0 / 8.0 * f64::from(at) / 32.0;
+                self.moment((w, h), t)
+            })
             .collect();
-        let at = |i: usize| {
-            let (px, py) = ((i % w) as f64 + 0.5, (i / w) as f64 + 0.5);
-            moments
-                .iter()
-                .filter(|t| self.on_it((w, h), **t, (px, py)).1)
-                .count()
-                * 2
-                > moments.len()
-        };
-        (0..w * h).into_par_iter().map(at).collect()
+        let (min_x, max_x, min_y, max_y) = self.bounds(&moments);
+        let need = moments.len() / 2 + 1;
+        let mut out = vec![false; w * h];
+        out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            let py = y as f64 + 0.5;
+            if py < min_y || py > max_y {
+                return;
+            }
+            let x0 = (min_x.floor().max(0.0) as usize).min(w);
+            let x1 = (max_x.ceil().max(0.0) as usize).min(w);
+            for (x, slot) in row[x0..x1].iter_mut().enumerate() {
+                let px = (x0 + x) as f64 + 0.5;
+                let mut hits = 0usize;
+                for (seen, m) in moments.iter().enumerate() {
+                    if self.at_moment(m, (px, py)).1 {
+                        hits += 1;
+                        if hits >= need {
+                            *slot = true;
+                            break;
+                        }
+                    }
+                    if hits + (moments.len() - 1 - seen) < need {
+                        break;
+                    }
+                }
+            }
+        });
+        out
     }
 
     /// The frame as a shutter sees it, and how much of each pixel the subject covers.
     fn scene(&self, (w, h): (usize, usize), frame: usize) -> (Vec<u8>, Vec<f32>) {
-        let moments: Vec<f64> = if self.shutter > 0.0 {
+        let moments: Vec<Moment> = if self.shutter > 0.0 {
             (0..8)
-                .map(|at| frame as f64 + self.shutter * at as f64 / 8.0)
+                .map(|at| self.moment((w, h), frame as f64 + self.shutter * at as f64 / 8.0))
                 .collect()
         } else {
-            vec![frame as f64]
+            vec![self.moment((w, h), frame as f64)]
         };
-        let mut rgba = Vec::with_capacity(w * h * 4);
-        let mut covered = Vec::with_capacity(w * h);
-        for y in 0..h {
-            for x in 0..w {
-                let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
-                let (n, m) = (noise(px, py, 5), noise(px * 1.7, py * 1.7, 9));
-                let behind = if self.alike {
-                    [0.1 + 0.4 * m, 0.2 + 0.4 * n, 0.15 + 0.4 * m]
-                } else {
-                    [0.05 + 0.25 * m, 0.3 + 0.4 * n, 0.45 + 0.4 * m]
-                };
-                let (mut sum, mut hits) = ([0.0; 3], 0.0);
-                for t in &moments {
-                    let (at, on) = self.on_it((w, h), *t, (px, py));
-                    let color = if on {
-                        hits += 1.0;
-                        let n = noise(at[0] + 500.0, at[1] + 500.0, 11);
-                        if self.alike {
-                            [0.35 + 0.3 * n, 0.4 + 0.3 * n, 0.3 + 0.3 * n]
-                        } else {
-                            [0.75 + 0.25 * n, 0.35 + 0.3 * n, 0.1 + 0.15 * n]
+        let (min_x, max_x, min_y, max_y) = self.bounds(&moments);
+        let share = moments.len() as f64;
+        let mut rgba = vec![0u8; w * h * 4];
+        let mut covered = vec![0.0f32; w * h];
+        rgba.par_chunks_mut(w * 4)
+            .zip(covered.par_chunks_mut(w))
+            .enumerate()
+            .for_each(|(y, (rgba_row, cov_row))| {
+                let py = y as f64 + 0.5;
+                let row_in_box = py >= min_y && py <= max_y;
+                for x in 0..w {
+                    let px = x as f64 + 0.5;
+                    let (n, m) = (noise(px, py, 5), noise(px * 1.7, py * 1.7, 9));
+                    let behind = if self.alike {
+                        [0.1 + 0.4 * m, 0.2 + 0.4 * n, 0.15 + 0.4 * m]
+                    } else {
+                        [0.05 + 0.25 * m, 0.3 + 0.4 * n, 0.45 + 0.4 * m]
+                    };
+                    let base = x * 4;
+                    if !row_in_box || px < min_x || px > max_x {
+                        for k in 0..3 {
+                            rgba_row[base + k] = (behind[k] * 255.0) as u8;
                         }
-                    } else {
-                        behind
-                    };
-                    // A shutter adds up light, not code values.
-                    for k in 0..3 {
-                        sum[k] += f64::from(super::soft::linear(color[k] as f32));
+                        rgba_row[base + 3] = 255;
+                        continue;
                     }
+                    let (mut sum, mut hits) = ([0.0; 3], 0usize);
+                    for moment in &moments {
+                        let (at, on) = self.at_moment(moment, (px, py));
+                        if on {
+                            hits += 1;
+                            let n = noise(at[0] + 500.0, at[1] + 500.0, 11);
+                            let color = if self.alike {
+                                [0.35 + 0.3 * n, 0.4 + 0.3 * n, 0.3 + 0.3 * n]
+                            } else {
+                                [0.75 + 0.25 * n, 0.35 + 0.3 * n, 0.1 + 0.15 * n]
+                            };
+                            for k in 0..3 {
+                                sum[k] += f64::from(super::soft::linear(color[k] as f32));
+                            }
+                        }
+                    }
+                    if hits == 0 {
+                        for k in 0..3 {
+                            rgba_row[base + k] = (behind[k] * 255.0) as u8;
+                        }
+                        rgba_row[base + 3] = 255;
+                        continue;
+                    }
+                    let misses = (moments.len() - hits) as f64;
+                    if misses > 0.0 {
+                        for k in 0..3 {
+                            sum[k] += misses * f64::from(super::soft::linear(behind[k] as f32));
+                        }
+                    }
+                    for (k, value) in sum.into_iter().enumerate() {
+                        let light = value / share;
+                        let code = if light <= 0.0031308 {
+                            light * 12.92
+                        } else {
+                            1.055 * light.powf(1.0 / 2.4) - 0.055
+                        };
+                        rgba_row[base + k] = (code * 255.0) as u8;
+                    }
+                    rgba_row[base + 3] = 255;
+                    cov_row[x] = (hits as f64 / share) as f32;
                 }
-                let share = moments.len() as f64;
-                for value in sum {
-                    let light = value / share;
-                    let code = if light <= 0.0031308 {
-                        light * 12.92
-                    } else {
-                        1.055 * light.powf(1.0 / 2.4) - 0.055
-                    };
-                    rgba.push((code * 255.0) as u8);
-                }
-                rgba.push(255);
-                covered.push((hits / share) as f32);
-            }
-        }
+            });
         (rgba, covered)
     }
 
@@ -315,16 +390,38 @@ impl Hard {
         let (mut sum, mut worst) = (0.0, 1.0f64);
         for (frame, outline) in followed.outlines.iter().enumerate() {
             let polygon: Vec<[f64; 2]> = outline.iter().map(|at| [at[0] * w, at[1] * h]).collect();
-            let covered = self.half_covered(size, frame);
-            let (mut both, mut either) = (0usize, 0usize);
-            for y in 0..size.1 {
-                for x in 0..size.0 {
-                    let a = in_polygon(&polygon, [x as f64 + 0.5, y as f64 + 0.5]);
-                    let b = covered[y * size.0 + x];
-                    both += usize::from(a && b);
-                    either += usize::from(a || b);
-                }
+            let (mut min_x, mut max_x, mut min_y, mut max_y) = (
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            );
+            for p in &polygon {
+                min_x = min_x.min(p[0]);
+                max_x = max_x.max(p[0]);
+                min_y = min_y.min(p[1]);
+                max_y = max_y.max(p[1]);
             }
+            let covered = self.half_covered(size, frame);
+            let (both, either): (usize, usize) = (0..size.1)
+                .into_par_iter()
+                .map(|y| {
+                    let py = y as f64 + 0.5;
+                    let row = &covered[y * size.0..(y + 1) * size.0];
+                    if py < min_y || py > max_y {
+                        let c = row.iter().filter(|b| **b).count();
+                        return (0usize, c);
+                    }
+                    let (mut both, mut either) = (0usize, 0usize);
+                    for (x, &b) in row.iter().enumerate() {
+                        let px = x as f64 + 0.5;
+                        let a = px >= min_x && px <= max_x && in_polygon(&polygon, [px, py]);
+                        both += usize::from(a && b);
+                        either += usize::from(a || b);
+                    }
+                    (both, either)
+                })
+                .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
             let overlap = both as f64 / either.max(1) as f64;
             sum += overlap;
             worst = worst.min(overlap);

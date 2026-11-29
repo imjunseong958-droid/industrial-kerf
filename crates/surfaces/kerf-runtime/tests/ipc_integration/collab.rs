@@ -1,6 +1,5 @@
 //! Two people editing one shared project through real kerfd daemons, a
 //! bare repository standing in for GitHub, and the structural merge driver.
-#![cfg(unix)]
 
 use kerf_collab::git;
 use kerf_collab::scaffold::{self, NewProject, Template};
