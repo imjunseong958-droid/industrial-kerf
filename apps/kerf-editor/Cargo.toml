@@ -180,3 +180,15 @@ opt-level = 3
 
 [profile.dev.package.kerf-track]
 opt-level = 3
+
+[profile.dev.package.kerf-draw]
+opt-level = 2
+
+[profile.dev.package.kerf-fx]
+opt-level = 2
+
+[profile.dev.package.kerf-sim]
+opt-level = 2
+
+[profile.dev.package.kerf-compose]
+opt-level = 2

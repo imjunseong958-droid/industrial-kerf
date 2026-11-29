@@ -12,7 +12,12 @@ fn files(folder: &Path, out: &mut Vec<PathBuf>) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            files(&path, out);
+            if path
+                .file_name()
+                .is_none_or(|name| name != "tests" && name != "testdata")
+            {
+                files(&path, out);
+            }
         } else if path
             .extension()
             .and_then(|extension| extension.to_str())

@@ -1,0 +1,40 @@
+name: Windows setup
+description: What every Windows job builds against, the pinned FFmpeg and LLVM/lld-link.
+runs:
+  using: composite
+  steps:
+    # kerf-runtime reaches libav through kerf-engine and kerf-compose
+    # (ffmpeg-sys-next), which needs FFmpeg's headers and import libraries
+    # and libclang for bindgen. The runner has LLVM but no FFmpeg, so take
+    # a pinned shared build; its DLLs go on PATH for the tests. The build the
+    # Windows package carries (package.yml), so that is what is tested.
+    # Kept in the Actions cache, as on Linux, and fetched with retries over
+    # several minutes only when it is not there.
+    - uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/ffmpeg-archive
+        key: ffmpeg-n9.0.2-17-g2a571b6068-win64-gpl-shared-9.0
+    - name: Install FFmpeg and configure LLVM
+      shell: pwsh
+      run: |
+        $build = 'autobuild-2026-09-30-13-08'
+        $name = 'ffmpeg-n9.0.2-17-g2a571b6068-win64-gpl-shared-9.0'
+        $sha256 = '3da6c7b60bb9ccd73ec5b5e815ba804a0879eb362ba0e3beebce50174c022696'
+        $folder = New-Item -ItemType Directory -Force -Path (Join-Path $env:RUNNER_TEMP 'ffmpeg-archive')
+        $archive = Join-Path $folder "$name.zip"
+        $target = Join-Path $env:RUNNER_TEMP 'ffmpeg'
+        if (-not (Test-Path $archive)) {
+          Invoke-WebRequest "https://github.com/BtbN/FFmpeg-Builds/releases/download/$build/$name.zip" -OutFile $archive -MaximumRetryCount 8 -RetryIntervalSec 30
+        }
+        if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $sha256) { throw "FFmpeg $name archive does not match its checksum" }
+        7z x $archive "-o$target" | Out-Null
+        $root = (Get-ChildItem $target -Directory | Select-Object -First 1).FullName
+        "FFMPEG_DIR=$root" >> $env:GITHUB_ENV
+        "$root\bin" >> $env:GITHUB_PATH
+        $llvm = 'C:\Program Files\LLVM\bin'
+        if (-not (Test-Path "$llvm\libclang.dll")) { throw "libclang.dll not found in $llvm" }
+        "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+        if (Test-Path "$llvm\lld-link.exe") {
+          "$llvm" >> $env:GITHUB_PATH
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link.exe" >> $env:GITHUB_ENV
+        }
