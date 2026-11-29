@@ -753,5 +753,54 @@ fn fx_px(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(dst, p, pixel(u.i0.x, p));
 }
 
+// Transpose (u.i0.y x u.i0.z) -> (u.i0.z x u.i0.y) so horizontal box passes run coalesced along
+// contiguous memory rows as vertical passes.
+@compute @workgroup_size(16, 16)
+fn fx_transpose(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= u.i0.y || id.y >= u.i0.z {
+        return;
+    }
+    let p = vec2<i32>(id.xy);
+    textureStore(dst, vec2<i32>(p.y, p.x), textureLoad(src, p, 0));
+}
+
+// Strip-parallel O(1)-per-pixel vertical running-sum box blur: adjacent lanes in a 64-wide
+// wavefront access contiguous columns (100% coalesced) while splitting each column into independent
+// strips of length `u.i1.z` to saturate GPU compute units and bound floating-point drift.
+@compute @workgroup_size(64, 1)
+fn fx_box_strip(@builtin(global_invocation_id) id: vec3<u32>) {
+    let w = i32(u.i0.y);
+    let n = i32(u.i0.z);
+    let col = i32(id.x);
+    let strip = i32(u.i1.z);
+    let start = i32(id.y) * strip;
+    if col >= w || start >= n || n <= 0 {
+        return;
+    }
+    let end = min(start + strip, n);
+    let r = i32(u.i1.x);
+    let repeat = u.i1.y != 0u;
+    var acc = vec4<f32>(0.0);
+    for (var i = start - r; i <= start + r; i++) {
+        if repeat || (i >= 0 && i < n) {
+            acc += textureLoad(src, vec2<i32>(col, clamp(i, 0, n - 1)), 0);
+        }
+    }
+    let inv = 1.0 / f32(2 * r + 1);
+    for (var y = start; y < end; y++) {
+        textureStore(dst, vec2<i32>(col, y), acc * inv);
+        if y + 1 < end {
+            let leaving = y - r;
+            if repeat || (leaving >= 0 && leaving < n) {
+                acc -= textureLoad(src, vec2<i32>(col, clamp(leaving, 0, n - 1)), 0);
+            }
+            let coming = y + r + 1;
+            if repeat || (coming >= 0 && coming < n) {
+                acc += textureLoad(src, vec2<i32>(col, clamp(coming, 0, n - 1)), 0);
+            }
+        }
+    }
+}
+
 // `fx_run`, a box pass as a running sum along one row or column per invocation, and `color_balance_px`
 // are written out from `kerf_kernel` and go on the end of this.

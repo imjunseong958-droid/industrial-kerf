@@ -22,7 +22,7 @@
 
 use crate::footage::{frame_count, ClipSource, Pictures};
 use crate::{domains, frames};
-use crate::{Accel, ComposeError, ComposeOptions, Frame, Pass};
+use crate::{Accel, ComposeError, ComposeOptions, Frame, Pass, PassOutput};
 use kerf_color::{HdrOutput, WorkingSpace};
 use kerf_core::program::{canvas, program_sequence};
 use kerf_draw::blend::{composite, composite_placed, composite_smeared};

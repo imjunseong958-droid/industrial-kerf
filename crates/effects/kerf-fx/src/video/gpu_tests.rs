@@ -1268,3 +1268,81 @@ fn spatial_fused_chains_translate_to_opencl_and_match_cpu_on_gpu() {
         "rotated pullback + cdl + gamma: worst {worst:.2e}, flips {flips:.4}"
     );
 }
+
+/// Strip-parallel transposed O(1) box blur across non-square multi-strip dimensions matches CPU
+/// `FxOp::apply` for horizontal-only, vertical-only, mixed-radius 2D, radius > dimension, and
+/// large-radius Unsharp Mask (where `original` stays untransposed).
+#[test]
+fn strip_parallel_box_blur_matches_cpu_across_strips() {
+    let Some(gpu) = kerf_gpu::shared() else {
+        eprintln!("no GPU; skipping");
+        return;
+    };
+    let (w, h) = (257usize, 149usize);
+    let image = Image {
+        w,
+        h,
+        px: picture(w as u32, h as u32),
+    };
+    let cases: &[(&str, FxOp)] = &[
+        (
+            "horizontal-only repeat=false",
+            FxOp::Gaussian {
+                rx: vec![12, 12, 3],
+                ry: vec![],
+                repeat: false,
+            },
+        ),
+        (
+            "horizontal-only repeat=true",
+            FxOp::Gaussian {
+                rx: vec![19, 19, 18],
+                ry: vec![],
+                repeat: true,
+            },
+        ),
+        (
+            "vertical-only repeat=false",
+            FxOp::Gaussian {
+                rx: vec![],
+                ry: vec![17, 17, 16],
+                repeat: false,
+            },
+        ),
+        (
+            "2d large radius > height repeat=true",
+            FxOp::Gaussian {
+                rx: vec![45, 45, 44],
+                ry: vec![180],
+                repeat: true,
+            },
+        ),
+        (
+            "2d large radius > height repeat=false",
+            FxOp::Gaussian {
+                rx: vec![31, 31],
+                ry: vec![160],
+                repeat: false,
+            },
+        ),
+        (
+            "unsharp large radius",
+            FxOp::Unsharp {
+                rx: vec![14, 14, 13],
+                ry: vec![11, 11, 10],
+                amount: 1.5,
+                threshold: 0.02,
+            },
+        ),
+    ];
+    for (name, op) in cases {
+        let mut cpu = image.clone();
+        op.apply(&mut cpu);
+        let gpu_px = on_gpu(gpu, &image, std::slice::from_ref(op));
+        let (worst, flips) = compare(&cpu.px, &gpu_px);
+        assert!(
+            worst <= EXACT && flips == 0.0,
+            "{name}: worst {worst:.2e}, flips {flips:.4}"
+        );
+    }
+}

@@ -306,9 +306,25 @@ pub(super) fn past_frame(
     (x, y): (f64, f64),
 ) -> Vec<mask::FlatMask> {
     if (x, y) != (0.0, 0.0) {
-        for point in masks.iter_mut().flat_map(|mask| &mut mask.points) {
-            point[0] += x as f32;
-            point[1] += y as f32;
+        let (dx, dy) = (x as f32, y as f32);
+        for m in &mut masks {
+            for point in &mut m.points {
+                point[0] += dx;
+                point[1] += dy;
+            }
+            match &mut m.analytic {
+                Some(mask::AnalyticShape::Rect([l, t, r, b])) => {
+                    *l += dx;
+                    *t += dy;
+                    *r += dx;
+                    *b += dy;
+                }
+                Some(mask::AnalyticShape::Ellipse([cx, cy, _, _])) => {
+                    *cx += dx;
+                    *cy += dy;
+                }
+                None => {}
+            }
         }
     }
     masks

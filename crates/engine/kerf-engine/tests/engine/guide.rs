@@ -819,3 +819,131 @@ fn what_clips_of_a_guide_say_they_are_goes_to_a_model_with_where_each_is() {
     .unwrap();
     assert!(request.get("regions").is_none(), "{request}");
 }
+
+#[test]
+fn simultaneous_multi_aov_mixed_sections_whole_and_cancellation() {
+    use kerf_compose::Pass;
+    use kerf_engine::render::{render_passes_with_cancellation, CacheFolder, RenderOptions};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sections_dir = dir.path().join("sections");
+    // 60 frames at 24 fps (>= least_frames(24) = 48) and 640x360 (>= GPU threshold) so `.mp4`
+    // passes use section caching while 24 fps `.mkv` passes encode whole, exercising GPU
+    // `draw_passes_as` + `finish_grey16.wgsl` + mixed PassMode::Sections/Whole simultaneously.
+    let project = parse_document(
+        "kerf 1\nproject name=\"aov\"\n\
+         sequence s1 rate=24 size=640x360 audio=48000\n\
+         \x20 track V1 video\n\
+         \x20   clip floor gen=solid@1 at=0f dur=60f\n\
+         \x20     set color=#808080 three_d=true rotate_x=-80 y=0.25 z=1.5 scale=5\n\
+         \x20 track V2 video\n\
+         \x20   clip box1 gen=mesh@1 at=0f dur=60f\n\
+         \x20     set kind=box width=0.3 height=0.3 length=0.3 color=#d04030 x={0f:-0.3 60f:0.3} y=0.05 z=0.6\n\
+         \x20 track V3 video\n\
+         \x20   clip sun gen=light@1 at=0f dur=60f\n\
+         \x20     set kind=directional x=0.3 y=1 z=0.4 shadow=0.8\n",
+        Catalog::builtin(),
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"))
+    .project;
+
+    let make_opts = |file: &str, pass: Pass, matte: Vec<String>| RenderOptions {
+        output: dir.path().join(file).to_string_lossy().into_owned(),
+        pass,
+        matte,
+        sound: false,
+        frame_cache: CacheFolder::Off,
+        section_cache: CacheFolder::At(sections_dir.clone()),
+        ..RenderOptions::default()
+    };
+
+    let opts = vec![
+        make_opts("picture.mp4", Pass::Picture, Vec::new()),
+        make_opts("ids.mp4", Pass::Ids, Vec::new()),
+        make_opts("matte.mp4", Pass::Ids, vec!["box1".to_owned()]),
+        make_opts("depth.mp4", Pass::Depth, Vec::new()),
+        make_opts("depth.mkv", Pass::Depth, Vec::new()),
+        make_opts("relative.mkv", Pass::Relative, Vec::new()),
+    ];
+
+    let mut progress_seen = Vec::new();
+    render_passes_with_cancellation(
+        &project,
+        None,
+        None,
+        &opts,
+        &CancellationToken::new(),
+        Some(|p: f64| progress_seen.push(p)),
+    )
+    .expect("cold simultaneous multi-AOV render");
+    assert!(
+        progress_seen.last().is_some_and(|&p| p >= 0.99),
+        "progress did not complete: {progress_seen:?}"
+    );
+
+    let greys16 = |file: &str| -> Vec<u16> {
+        decoded(&dir.path().join(file), "gray16le")
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect()
+    };
+    let d_mkv = greys16("depth.mkv");
+    let d_mp4 = greys16("depth.mp4");
+    let r_mkv = greys16("relative.mkv");
+    assert_eq!(d_mkv.len(), 60 * 640 * 360);
+    assert_eq!(d_mp4.len(), 60 * 640 * 360);
+    assert_eq!(r_mkv.len(), 60 * 640 * 360);
+    // Exact 10-bit quantization parity between simultaneous depth.mp4 and depth.mkv.
+    for (&ten, &deep) in d_mp4.iter().zip(&d_mkv) {
+        let q = (u32::from(deep) * 1023 + 32_767) / 65_535;
+        let expected = ((q << 6) | (q >> 4)) as u16;
+        assert_eq!(ten, expected);
+    }
+    // Relative depth stretches farthest non-black pixel to 257 (= 65535/255) and nearest to 65535.
+    let first_rel = &r_mkv[..640 * 360];
+    assert_eq!(
+        first_rel.iter().filter(|&&g| g > 0).min().copied(),
+        Some(257)
+    );
+    assert_eq!(first_rel.iter().max().copied(), Some(u16::MAX));
+
+    // Warm re-render: `.mp4` passes hit cached sections while `.mkv` passes still encode whole.
+    render_passes_with_cancellation(
+        &project,
+        None,
+        None,
+        &opts,
+        &CancellationToken::new(),
+        None::<fn(f64)>,
+    )
+    .expect("warm mixed-cache multi-AOV render");
+    assert_eq!(greys16("depth.mkv"), d_mkv);
+    assert_eq!(greys16("relative.mkv"), r_mkv);
+
+    // Mid-render cancellation terminates promptly with EngineError::Cancelled (zero deadlock).
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    let cancel_opts = vec![
+        make_opts("cancel_pic.mp4", Pass::Picture, Vec::new()),
+        make_opts("cancel_depth.mkv", Pass::Depth, Vec::new()),
+    ];
+    let err = render_passes_with_cancellation(
+        &project,
+        None,
+        None,
+        &cancel_opts,
+        &cancel,
+        Some(move |p: f64| {
+            if p > 0.05 {
+                cancel_trigger.cancel();
+            }
+        }),
+    )
+    .expect_err("cancelled multi-AOV render must return Err");
+    assert!(
+        matches!(err, kerf_engine::EngineError::Cancelled),
+        "expected Cancelled, got {err:?}"
+    );
+}

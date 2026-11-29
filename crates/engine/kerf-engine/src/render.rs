@@ -457,9 +457,14 @@ impl FramesIn {
         }
     }
 
-    /// Whether they are drawn at 16 bits a component.
-    fn deep(self) -> bool {
-        self != Self::Rgba
+    /// Pixel encoding matching this FFmpeg input mode (`kerf_compose::PassOutput`).
+    fn pass_output(self) -> kerf_compose::PassOutput {
+        match self {
+            Self::Rgba => kerf_compose::PassOutput::Rgba8,
+            Self::Rgba16 => kerf_compose::PassOutput::Rgba16,
+            Self::Grey16 => kerf_compose::PassOutput::Grey16,
+            Self::Grey10 => kerf_compose::PassOutput::Grey10,
+        }
     }
 }
 
@@ -1290,10 +1295,11 @@ fn compose_options(sequence: Option<&str>, opts: &RenderOptions) -> ComposeOptio
     }
 }
 
-/// [`render_passes_with_cancellation`] of two passes or more: each rendered on a thread of its own
-/// by a compositor that shares with the others ([`Compositor::passes`]), so that they draw the same
-/// frames at about the same time. Each draws its share of the frames one render draws at once, and
-/// one at the least.
+/// [`render_passes_with_cancellation`] of two passes or more: shares one GPU frame, one 3D scene
+/// build, one lock-free GPU tile-binned mesh grid, and zero-GPU `Relative`/matte derivation across
+/// all passes that share the same `(times, scale, size)` grid via [`Compositor::draw_passes_as`],
+/// piping each pass concurrently into its own FFmpeg encoder (preserving per-pass section caching).
+/// Falls back to per-pass threads when passes differ in grid or need HDR10 light measurement.
 fn render_composited_passes<F>(
     project: &kerf_model::Project,
     sequence: Option<&str>,
@@ -1313,6 +1319,38 @@ where
         .map(|opts| compose_options(sequence, opts))
         .collect();
     let compositors = Compositor::passes(project, kerf_model::Catalog::builtin(), &options)?;
+
+    let can_batch = !opts.iter().any(|o| needs_measuring(project, sequence, o));
+    if can_batch {
+        let mut renders = Vec::with_capacity(opts.len());
+        for (compositor, opt) in compositors.iter().zip(opts) {
+            renders.push(composited_render(
+                project,
+                sequence,
+                range,
+                opt,
+                compositor.size(),
+                cancellation,
+            )?);
+        }
+        let same_grid = renders.first().is_some_and(|first| {
+            renders.iter().all(|r| {
+                r.times == first.times
+                    && r.scale.to_bits() == first.scale.to_bits()
+                    && r.size == first.size
+            })
+        });
+        if same_grid {
+            return render_passes_simultaneous(
+                &compositors,
+                &renders,
+                opts,
+                cancellation,
+                on_progress,
+            );
+        }
+    }
+
     let drawers = RENDER_DRAWERS.div_ceil(opts.len());
     // Stopped when the render is, or when one of the passes fails.
     let together = CancellationToken::new();
@@ -1379,6 +1417,448 @@ where
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+/// Planned section-caching work for one pass in [`render_passes_simultaneous`].
+struct PlannedSections {
+    kept: Kept,
+    stretches: Vec<(std::ops::Range<usize>, Option<String>, Option<PathBuf>)>,
+}
+
+/// Plan section-cached stretches for `compositor` + `render`, returning `None` when the pass
+/// should encode whole (section cache off, too few frames, or unkeyed).
+fn plan_sections(
+    compositor: &Compositor,
+    render: &CompositedRender,
+    opts: &RenderOptions,
+) -> Option<PlannedSections> {
+    let sections = render.sections.as_ref()?;
+    let kept = Kept::open(&opts.section_cache)?;
+    let total = render.times.len();
+    let keys: Vec<Option<u64>> = render
+        .times
+        .iter()
+        .map(|at| compositor.frame_key(*at, render.scale))
+        .collect();
+    if total < crate::render::sections::least_frames(render.rate.fps())
+        || keys.iter().flatten().count() * 2 < total
+    {
+        return None;
+    }
+    let mut encoded = format!("{}\n{}", resolve_ffmpeg_bin(), ffmpeg_version());
+    for arg in &sections.encode {
+        encoded.push('\n');
+        encoded.push_str(arg);
+    }
+    let stretches = crate::render::sections::stretches(&keys, render.rate.fps())
+        .into_iter()
+        .map(|stretch| {
+            let name = stretch.keyed.then(|| {
+                crate::render::sections::name(encoded.as_bytes(), &keys[stretch.frames.clone()])
+            });
+            let file = name
+                .as_deref()
+                .and_then(|name| kept.find(name, &sections.extension));
+            (stretch.frames, name, file)
+        })
+        .collect();
+    Some(PlannedSections { kept, stretches })
+}
+
+/// Draw all passes sharing one `(times, scale, size)` grid simultaneously via
+/// [`Compositor::draw_passes_as`] and stream each pass into its own concurrent FFmpeg consumer.
+fn render_passes_simultaneous<F>(
+    compositors: &[Compositor],
+    renders: &[CompositedRender],
+    opts: &[RenderOptions],
+    cancellation: &CancellationToken,
+    mut on_progress: Option<F>,
+) -> Result<()>
+where
+    F: FnMut(f64),
+{
+    let total = renders[0].times.len();
+    let scale = renders[0].scale;
+    let plans: Vec<Option<PlannedSections>> = compositors
+        .iter()
+        .zip(renders)
+        .zip(opts)
+        .map(|((comp, render), opt)| plan_sections(comp, render, opt))
+        .collect();
+
+    // Exact per-frame set of passes needing a frame drawn (skipping cached stretches).
+    let mut need_at: Vec<Vec<usize>> = vec![Vec::new(); total];
+    for (pass_idx, plan) in plans.iter().enumerate() {
+        match plan {
+            None => {
+                for needed in &mut need_at {
+                    needed.push(pass_idx);
+                }
+            }
+            Some(planned) => {
+                for (frames, _, file) in &planned.stretches {
+                    if file.is_none() {
+                        for frame_idx in frames.clone() {
+                            need_at[frame_idx].push(pass_idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let formats: Vec<kerf_compose::PassOutput> =
+        renders.iter().map(|r| r.frames.pass_output()).collect();
+    let together = CancellationToken::new();
+    let ended: Vec<Result<()>> = thread::scope(|scope| {
+        let (told, telling) = mpsc::channel::<(usize, f64)>();
+        let mut senders = Vec::with_capacity(opts.len());
+        let mut consumers = Vec::with_capacity(opts.len());
+        for (index, ((compositor, render), plan)) in
+            compositors.iter().zip(renders).zip(plans).enumerate()
+        {
+            let (tx, rx) = mpsc::sync_channel::<Frame>(4);
+            senders.push(tx);
+            let (told, together) = (told.clone(), &together);
+            consumers.push(scope.spawn(move || {
+                let mut stops = Stops(together, true);
+                let result =
+                    consume_pass_frames(compositor, render, plan, rx, together, |done_frames| {
+                        let frac = if total == 0 {
+                            1.0
+                        } else {
+                            done_frames as f64 / total as f64
+                        };
+                        let _ = told.send((index, frac));
+                    });
+                stops.1 = result.is_err();
+                result
+            }));
+        }
+        drop(told);
+
+        let producer_together = &together;
+        let producer = scope.spawn(move || {
+            let mut stops = Stops(producer_together, true);
+            let times = &renders[0].times;
+            let result = draw_in_order_items(
+                total,
+                RENDER_DRAWERS,
+                |frame_idx| {
+                    let needed = &need_at[frame_idx];
+                    if needed.is_empty() {
+                        return Vec::new();
+                    }
+                    let comps: Vec<&Compositor> = needed.iter().map(|&k| &compositors[k]).collect();
+                    let fmts: Vec<kerf_compose::PassOutput> =
+                        needed.iter().map(|&k| formats[k]).collect();
+                    let frames = Compositor::draw_passes_as(&comps, &fmts, times[frame_idx], scale);
+                    needed.iter().copied().zip(frames).collect::<Vec<_>>()
+                },
+                |batch| {
+                    for (pass_idx, frame) in batch {
+                        if producer_together.is_cancelled() {
+                            return Err(EngineError::Cancelled);
+                        }
+                        if senders[pass_idx].send(frame).is_err() {
+                            return Err(EngineError::Cancelled);
+                        }
+                    }
+                    Ok(())
+                },
+                producer_together,
+            );
+            drop(senders);
+            stops.1 = result.is_err();
+            result
+        });
+
+        let mut done = vec![0.0; opts.len()];
+        loop {
+            match telling.recv_timeout(CANCEL_FILE_POLL_INTERVAL) {
+                Ok((index, so_far)) => {
+                    done[index] = so_far;
+                    if let Some(callback) = on_progress.as_mut() {
+                        callback(done.iter().sum::<f64>() / done.len() as f64);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            if cancellation.is_cancelled() {
+                together.cancel();
+            }
+        }
+
+        let producer_res = producer
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let mut results: Vec<Result<()>> = consumers
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect();
+        results.push(producer_res);
+        results
+    });
+    for compositor in compositors {
+        compositor.flush_frames();
+    }
+    if cancellation.is_cancelled() {
+        return Err(EngineError::Cancelled);
+    }
+    let mut failed = ended.into_iter().filter_map(Result::err);
+    let first = failed.next();
+    match first {
+        Some(EngineError::Cancelled) => Err(failed.next().unwrap_or(EngineError::Cancelled)),
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Receive one frame from `rx`, stopping promptly if `cancellation` triggers.
+fn recv_frame(rx: &mpsc::Receiver<Frame>, cancellation: &CancellationToken) -> Result<Frame> {
+    loop {
+        if cancellation.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+        match rx.recv_timeout(CANCEL_FILE_POLL_INTERVAL) {
+            Ok(frame) => return Ok(frame),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(if cancellation.is_cancelled() {
+                    EngineError::Cancelled
+                } else {
+                    EngineError::msg("the drawing threads stopped")
+                });
+            }
+        }
+    }
+}
+
+/// Consume pre-drawn frames for one pass from `rx` into FFmpeg (either whole or section-cached).
+fn consume_pass_frames(
+    compositor: &Compositor,
+    render: &CompositedRender,
+    plan: Option<PlannedSections>,
+    rx: mpsc::Receiver<Frame>,
+    cancellation: &CancellationToken,
+    mut on_frames: impl FnMut(usize),
+) -> Result<()> {
+    let total = render.times.len();
+    if let (Some(planned), Some(sections)) = (plan, render.sections.as_ref()) {
+        let mut consumed_all = false;
+        match consume_in_sections(
+            render,
+            sections,
+            planned,
+            &rx,
+            &mut consumed_all,
+            cancellation,
+            &mut on_frames,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+            Err(_) if consumed_all => {
+                crate::render::sections::count_whole();
+                let mut written = 0;
+                return encode_frames(
+                    compositor,
+                    render,
+                    0..total,
+                    &render.args,
+                    || {
+                        written += 1;
+                        on_frames(written);
+                    },
+                    cancellation,
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let mut written = 0;
+    pipe_frames_to_ffmpeg(render.size, &render.args, |write| {
+        for _ in 0..total {
+            let frame = recv_frame(&rx, cancellation)?;
+            write(frame)?;
+            written += 1;
+            on_frames(written);
+        }
+        Ok(())
+    })
+}
+
+/// Section-cached consumer counterpart of [`render_in_sections`] reading uncached frames from `rx`.
+fn consume_in_sections(
+    render: &CompositedRender,
+    sections: &SectionArgs,
+    planned: PlannedSections,
+    rx: &mpsc::Receiver<Frame>,
+    consumed_all: &mut bool,
+    cancellation: &CancellationToken,
+    progress: &mut dyn FnMut(usize),
+) -> Result<()> {
+    let total = render.times.len();
+    let kept = &planned.kept;
+    let stretches = planned.stretches;
+    let drawn: usize = stretches
+        .iter()
+        .filter(|(_, _, file)| file.is_none())
+        .map(|(frames, ..)| frames.len())
+        .sum();
+    let busy = drawn * 8 > total;
+    let sound_name = sections.sound.as_deref().and_then(sound_name);
+    let sound_kept = sound_name
+        .as_deref()
+        .and_then(|name| kept.find(name, &sections.extension));
+    let sound_made = Mutex::new(None);
+    let sound_file = &sound_made;
+    let mut files = Vec::new();
+    let mut scratch = Vec::new();
+    let mut done = 0;
+    let made = thread::scope(|scope| {
+        let mixing = match (&sections.sound, &sound_kept) {
+            (Some(args), None) => Some(scope.spawn(move || {
+                let from_kept = match &sections.mix {
+                    Some(mix) => crate::render::kept_sound::make(
+                        mix,
+                        kept,
+                        &sections.extension,
+                        busy,
+                        cancellation,
+                    ),
+                    None => Err(EngineError::msg("a sound with nothing to mix")),
+                };
+                match from_kept {
+                    Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
+                    Err(_) => {
+                        let file = kept.making(&sections.extension);
+                        let mut command =
+                            crate::process::ffmpeg::hidden_command(resolve_ffmpeg_bin());
+                        command.args(args).arg(&file);
+                        let mixed =
+                            sidecar::run(command, cancellation, |_| {}).and_then(finished_well);
+                        if mixed.is_err() {
+                            let _ = std::fs::remove_file(&file);
+                        }
+                        mixed.map(|()| crate::render::kept_sound::Made {
+                            file,
+                            used: Vec::new(),
+                        })
+                    }
+                    made => made,
+                }
+                .inspect(|made| {
+                    *sound_file.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some(made.file.clone());
+                })
+            })),
+            _ => None,
+        };
+        for (frames, name, file) in stretches {
+            if cancellation.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            if let Some(file) = file {
+                crate::render::sections::count_kept(frames.len());
+                done += frames.len();
+                progress(done);
+                files.push((file, frames.len()));
+                continue;
+            }
+            let making = kept.making(&sections.extension);
+            scratch.push(making.clone());
+            let mut args = sections.encode.clone();
+            args.push(making.to_string_lossy().into_owned());
+            let count = frames.len();
+            pipe_frames_to_ffmpeg(render.size, &args, |write| {
+                for _ in 0..count {
+                    let frame = recv_frame(rx, cancellation)?;
+                    write(frame)?;
+                    done += 1;
+                    progress(done);
+                }
+                Ok(())
+            })?;
+            crate::render::sections::count_encoded(count);
+            let file = match &name {
+                Some(name) => kept.keep(&making, name, &sections.extension)?,
+                None => making,
+            };
+            files.push((file, count));
+        }
+        *consumed_all = true;
+        let sound = match (mixing, sound_kept.clone()) {
+            (Some(mixing), _) => {
+                let made = mixing
+                    .join()
+                    .map_err(|_| EngineError::msg("mixing the sound stopped"))??;
+                crate::render::sections::count_sound(false);
+                files.extend(made.used.into_iter().map(|file| (file, 0)));
+                Some(match &sound_name {
+                    Some(name) => kept.keep(&made.file, name, &sections.extension)?,
+                    None => {
+                        scratch.push(made.file.clone());
+                        made.file
+                    }
+                })
+            }
+            (None, Some(kept)) => {
+                crate::render::sections::count_sound(true);
+                Some(kept)
+            }
+            (None, None) => None,
+        };
+        let mut list = String::from("ffconcat version 1.0\n");
+        for (file, frames) in &files {
+            let seconds = render.rate.time_of(*frames as i64).seconds();
+            list.push_str(&format!(
+                "file '{}'\nduration {seconds:.9}\n",
+                file.to_string_lossy().replace('\'', "'\\''")
+            ));
+        }
+        let listed = kept.making("ffconcat");
+        scratch.push(listed.clone());
+        std::fs::write(&listed, list)?;
+        let mut command = crate::process::ffmpeg::hidden_command(resolve_ffmpeg_bin());
+        command.args(["-y", "-hide_banner"]);
+        if let Some(sound) = &sound {
+            command.arg("-i").arg(sound);
+        }
+        command
+            .args(["-f", "concat", "-safe", "0", "-i"])
+            .arg(&listed)
+            .args(&sections.join);
+        finished_well(sidecar::run(command, cancellation, |_| {})?)?;
+        files.extend(sound.map(|sound| (sound, 0)));
+        let output = sections
+            .join
+            .last()
+            .expect("the section arguments push the render's file last onto `join`");
+        match picture_frames(output) {
+            Some(frames) if frames == total => Ok(()),
+            found => Err(EngineError::msg(format!(
+                "the stretches joined to {found:?} frames, not {total}"
+            ))),
+        }
+    });
+    if made.is_err() {
+        scratch.extend(
+            sound_made
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+    for file in scratch {
+        let _ = std::fs::remove_file(file);
+    }
+    let joined: Vec<PathBuf> = files.into_iter().map(|(file, _)| file).collect();
+    kept.tidy(&joined);
+    made
 }
 
 /// Cancels its token when dropped while it says to: a render of a pass that ended badly, or did
@@ -1512,15 +1992,12 @@ where
     drawn
 }
 
-/// Draw `frames` of `render` and hand them to an FFmpeg run with `args`, calling `drawn` as each
-/// goes.
-fn encode_frames(
-    compositor: &Compositor,
-    render: &CompositedRender,
-    frames: std::ops::Range<usize>,
+/// Start an FFmpeg sidecar with `args`, verify each fed frame matches `size`, pipe its encoded
+/// bytes directly to stdin, and check exit status cleanly.
+fn pipe_frames_to_ffmpeg(
+    size: (u32, u32),
     args: &[String],
-    mut drawn: impl FnMut(),
-    cancellation: &CancellationToken,
+    feed: impl FnOnce(&mut dyn FnMut(Frame) -> Result<()>) -> Result<()>,
 ) -> Result<()> {
     // A sidecar: it is ended with the render whichever way that ends, a panic while drawing too.
     let mut ffmpeg = sidecar::Sidecar::start(
@@ -1540,35 +2017,17 @@ fn encode_frames(
         }
         text
     });
-    let first = frames.start;
-    let result = draw_in_order(
-        frames.len(),
-        render.drawers,
-        |index| {
-            if render.frames.deep() {
-                compositor.frame16(render.times[first + index], render.scale)
-            } else {
-                compositor.frame(render.times[first + index], render.scale)
-            }
-        },
-        |frame| {
-            if (frame.width, frame.height) != render.size {
-                return Err(EngineError::msg(format!(
-                    "a frame came out {}x{}, not {}x{}",
-                    frame.width, frame.height, render.size.0, render.size.1
-                )));
-            }
-            match render.frames {
-                FramesIn::Rgba | FramesIn::Rgba16 => stdin.write_all(&frame.rgba)?,
-                FramesIn::Grey16 | FramesIn::Grey10 => {
-                    stdin.write_all(&greys(&frame.rgba, render.frames == FramesIn::Grey10))?;
-                }
-            }
-            drawn();
-            Ok(())
-        },
-        cancellation,
-    );
+    let mut write_frame = |frame: Frame| -> Result<()> {
+        if (frame.width, frame.height) != size {
+            return Err(EngineError::msg(format!(
+                "a frame came out {}x{}, not {}x{}",
+                frame.width, frame.height, size.0, size.1
+            )));
+        }
+        stdin.write_all(&frame.rgba)?;
+        Ok(())
+    };
+    let result = feed(&mut write_frame);
     drop(stdin);
     if result.is_err() {
         // Killed at once, as what it has written is not wanted: nothing of it is waited for.
@@ -1589,21 +2048,31 @@ fn encode_frames(
     }
 }
 
-/// The first component of each pixel of 16-bit RGBA, as 16-bit greys, or rounded to 10 bits.
-fn greys(rgba: &[u8], ten: bool) -> Vec<u8> {
-    rgba.as_chunks::<8>()
-        .0
-        .iter()
-        .flat_map(|pixel| {
-            let grey = u16::from_le_bytes([pixel[0], pixel[1]]);
-            let grey = if ten {
-                ((u32::from(grey) * 1023 + 32_767) / 65_535) as u16
-            } else {
-                grey
-            };
-            grey.to_le_bytes()
-        })
-        .collect()
+/// Draw `frames` of `render` and hand them to an FFmpeg run with `args`, calling `drawn` as each
+/// goes.
+fn encode_frames(
+    compositor: &Compositor,
+    render: &CompositedRender,
+    frames: std::ops::Range<usize>,
+    args: &[String],
+    mut drawn: impl FnMut(),
+    cancellation: &CancellationToken,
+) -> Result<()> {
+    let first = frames.start;
+    let output = render.frames.pass_output();
+    pipe_frames_to_ffmpeg(render.size, args, |write| {
+        draw_in_order(
+            frames.len(),
+            render.drawers,
+            |index| compositor.frame_as(render.times[first + index], render.scale, output),
+            |frame| {
+                write(frame)?;
+                drawn();
+                Ok(())
+            },
+            cancellation,
+        )
+    })
 }
 
 /// Render with the picture encoded a stretch at a time ([`crate::render::sections`]): the stretches
@@ -1943,7 +2412,18 @@ pub(crate) fn draw_in_order(
     count: usize,
     threads: usize,
     draw: impl Fn(usize) -> Frame + Sync,
-    mut write: impl FnMut(Frame) -> Result<()>,
+    write: impl FnMut(Frame) -> Result<()>,
+    cancellation: &CancellationToken,
+) -> Result<()> {
+    draw_in_order_items(count, threads, draw, write, cancellation)
+}
+
+/// Generic counterpart of [`draw_in_order`] for single frames or multi-AOV frame batches.
+fn draw_in_order_items<T: Send>(
+    count: usize,
+    threads: usize,
+    draw: impl Fn(usize) -> T + Sync,
+    mut write: impl FnMut(T) -> Result<()>,
     cancellation: &CancellationToken,
 ) -> Result<()> {
     let ahead = threads * 2;
@@ -1951,7 +2431,7 @@ pub(crate) fn draw_in_order(
     let stop = AtomicBool::new(false);
     let written = (Mutex::new(0_usize), Condvar::new());
     thread::scope(|scope| {
-        let (sender, receiver) = mpsc::channel::<(usize, Frame)>();
+        let (sender, receiver) = mpsc::channel::<(usize, T)>();
         for _ in 0..threads.max(1) {
             let sender = sender.clone();
             let (next, stop, written, draw) = (&next, &stop, &written, &draw);
@@ -1985,16 +2465,16 @@ pub(crate) fn draw_in_order(
                     return Err(EngineError::Cancelled);
                 }
                 match receiver.recv_timeout(CANCEL_FILE_POLL_INTERVAL) {
-                    Ok((index, frame)) => {
-                        pending.insert(index, frame);
+                    Ok((index, item)) => {
+                        pending.insert(index, item);
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         return Err(EngineError::msg("the drawing threads stopped"));
                     }
                 }
-                while let Some(frame) = pending.remove(&done) {
-                    write(frame)?;
+                while let Some(item) = pending.remove(&done) {
+                    write(item)?;
                     done += 1;
                     let (lock, ready) = &written;
                     *lock

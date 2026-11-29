@@ -58,6 +58,18 @@ fn multiply(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(dst, p, textureLoad(src, p, 0) * textureLoad(aux, p, 0).r);
 }
 
+// Analytic directional wipe (`kerf_draw::wipe::coverage_within`), zero host texture upload.
+@compute @workgroup_size(16, 16)
+fn wipe(@builtin(global_invocation_id) id: vec3<u32>) {
+    if !inside(id) { return; }
+    let p = vec2<i32>(id.xy);
+    let across = clamp((f32(id.x) - u.rect.x) * u.rect.z, 0.0, 1.0);
+    let down = clamp((f32(id.y) - u.rect.y) * u.rect.w, 0.0, 1.0);
+    let position = (across * u.range.x + down * u.range.y - u.range.z) * u.range.w;
+    let covered = clamp((u.p.x - position) * u.p.y, 0.0, 1.0);
+    textureStore(dst, p, textureLoad(src, p, 0) * covered);
+}
+
 // The picture at half its size, each pixel the mean of four (`Image::downsample2`).
 @compute @workgroup_size(16, 16)
 fn halve(@builtin(global_invocation_id) id: vec3<u32>) {

@@ -28,7 +28,8 @@ struct Scene {
     right: vec4<f32>,   // w: focal
     down: vec4<f32>,    // w: center x
     forward: vec4<f32>, // w: center y
-    counts: vec4<u32>,  // lights, stand-ins
+    counts: vec4<u32>,  // lights, stand-ins, mesh casters, mesh table start
+    tlas: vec4<u32>,    // mesh TLAS table start, TLAS node count, unused, unused
     near: vec4<f32>,    // how near is seen, each ray's share of a light
     spiral: array<vec2<f32>, 32>,
     lights: array<Light>,
@@ -296,13 +297,46 @@ fn gets_through(at: vec3<f32>, way: vec3<f32>, reach: f32, shadow: f32, clip_id:
             }
         }
     }
-    for (var m = 0u; m < scene.counts.z; m++) {
-        let base = scene.counts.w + m * 4u;
-        if tables[base] != clip_id && mesh_ray_hit(m, at, way, reach) {
-            through *= 1.0 - floats[tables[base + 3u]];
-            if through <= 0.0 {
-                return 1.0 - shadow;
+    let tlas_count = scene.tlas.y;
+    if tlas_count > 0u {
+        let tlas_start = scene.tlas.x;
+        let inv = vec3(
+            1.0 / select(way.x, 1e-20, abs(way.x) < 1e-20),
+            1.0 / select(way.y, 1e-20, abs(way.y) < 1e-20),
+            1.0 / select(way.z, 1e-20, abs(way.z) < 1e-20),
+        );
+        let t_min = 1e-4;
+        var node = 0u;
+        while node < tlas_count {
+            let nb = tlas_start + node * 4u;
+            let bi = tables[nb];
+            let least = vec3(floats[bi], floats[bi + 1u], floats[bi + 2u]);
+            let most = vec3(floats[bi + 3u], floats[bi + 4u], floats[bi + 5u]);
+            let t0 = (least - at) * inv;
+            let t1 = (most - at) * inv;
+            let enters = max(
+                t_min,
+                max(min(t0.x, t1.x), max(min(t0.y, t1.y), min(t0.z, t1.z))),
+            );
+            let leaves = min(
+                reach,
+                min(max(t0.x, t1.x), min(max(t0.y, t1.y), max(t0.z, t1.z))),
+            );
+            if enters > leaves {
+                node = tables[nb + 3u];
+                continue;
             }
+            if tables[nb + 2u] != 0u {
+                let m = tables[nb + 1u];
+                let base = scene.counts.w + m * 4u;
+                if tables[base] != clip_id && mesh_ray_hit(m, at, way, reach) {
+                    through *= 1.0 - floats[tables[base + 3u]];
+                    if through <= 0.0 {
+                        return 1.0 - shadow;
+                    }
+                }
+            }
+            node += 1u;
         }
     }
     return 1.0 - shadow * (1.0 - through);
@@ -534,12 +568,13 @@ fn gets_through_across(
         }
     }
     var through = 1.0;
-    if scene.counts.z > 0u {
+    if scene.tlas.y > 0u {
         let a = Across(at, sides[0], sides[1], toward, radius, spread * scene.near.y / 2.0, point);
         var per_ray: array<f32, 32>;
         for (var ray = 0u; ray < RAYS; ray++) {
             per_ray[ray] = 1.0;
         }
+        var active_mask = 0xffffffffu;
         if some > 0u {
             for (var index = 0u; index < scene.counts.y; index++) {
                 if casters[index].what.x == clip_id {
@@ -551,82 +586,122 @@ fn gets_through_across(
                 }
                 let caster = casters[index];
                 for (var ray = 0u; ray < RAYS; ray++) {
-                    per_ray[ray] *= lets_some_through(caster, summed, index, a.at, nth_ray(a, ray), a.grows);
-                }
-            }
-        }
-        // Conservative 4-plane beam frustum culling per mesh root AABB: skips all 32 rays
-        // whenever a mesh lies completely outside the circumscribed square cone of the light.
-        var n0 = cross(around[0].xyz, around[1].xyz);
-        if dot(way, n0) < 0.0 { n0 = -n0; }
-        var n1 = cross(around[1].xyz, around[2].xyz);
-        if dot(way, n1) < 0.0 { n1 = -n1; }
-        var n2 = cross(around[2].xyz, around[3].xyz);
-        if dot(way, n2) < 0.0 { n2 = -n2; }
-        var n3 = cross(around[3].xyz, around[0].xyz);
-        if dot(way, n3) < 0.0 { n3 = -n3; }
-        let beam_ok = dot(way, n0) > 1e-5
-            && dot(way, n1) > 1e-5
-            && dot(way, n2) > 1e-5
-            && dot(way, n3) > 1e-5;
-        let max_reach = max(max(around[0].w, around[1].w), max(around[2].w, around[3].w));
-        let max_reach2 = max_reach * max_reach;
-        for (var m = 0u; m < scene.counts.z; m++) {
-            let base = scene.counts.w + m * 4u;
-            if tables[base] == clip_id {
-                continue;
-            }
-            let box_count = tables[base + 2u];
-            if box_count == 0u {
-                continue;
-            }
-            if beam_ok {
-                let bi = tables[tables[base + 1u]];
-                let least = vec3(floats[bi], floats[bi + 1u], floats[bi + 2u]);
-                let most = vec3(floats[bi + 3u], floats[bi + 4u], floats[bi + 5u]);
-                let far_w = select(least, most, way >= vec3(0.0)) - a.at;
-                if dot(far_w, way) < -1e-4 {
-                    continue;
-                }
-                let far0 = select(least, most, n0 >= vec3(0.0)) - a.at;
-                if dot(far0, n0) < -1e-4 {
-                    continue;
-                }
-                let far1 = select(least, most, n1 >= vec3(0.0)) - a.at;
-                if dot(far1, n1) < -1e-4 {
-                    continue;
-                }
-                let far2 = select(least, most, n2 >= vec3(0.0)) - a.at;
-                if dot(far2, n2) < -1e-4 {
-                    continue;
-                }
-                let far3 = select(least, most, n3 >= vec3(0.0)) - a.at;
-                if dot(far3, n3) < -1e-4 {
-                    continue;
-                }
-                if point {
-                    let near_p = clamp(a.at, least, most) - a.at;
-                    if dot(near_p, near_p) > max_reach2 {
+                    let bit = 1u << ray;
+                    if (active_mask & bit) == 0u {
                         continue;
                     }
+                    let next = per_ray[ray] * lets_some_through(caster, summed, index, a.at, nth_ray(a, ray), a.grows);
+                    per_ray[ray] = next;
+                    if next <= 0.0 {
+                        active_mask &= ~bit;
+                    }
+                }
+                if active_mask == 0u {
+                    break;
                 }
             }
-            let keep_m = 1.0 - floats[tables[base + 3u]];
+        }
+        if active_mask != 0u {
+            // 2-level SAH TLAS with conservative 4-plane light beam frustum culling: skips whole
+            // subtrees of meshes outside the circumscribed square cone of the light in O(log M),
+            // and breaks immediately once `active_mask == 0u` (full umbra saturation).
+            var n0 = cross(around[0].xyz, around[1].xyz);
+            if dot(way, n0) < 0.0 { n0 = -n0; }
+            var n1 = cross(around[1].xyz, around[2].xyz);
+            if dot(way, n1) < 0.0 { n1 = -n1; }
+            var n2 = cross(around[2].xyz, around[3].xyz);
+            if dot(way, n2) < 0.0 { n2 = -n2; }
+            var n3 = cross(around[3].xyz, around[0].xyz);
+            if dot(way, n3) < 0.0 { n3 = -n3; }
+            let beam_ok = dot(way, n0) > 1e-5
+                && dot(way, n1) > 1e-5
+                && dot(way, n2) > 1e-5
+                && dot(way, n3) > 1e-5;
+            let max_reach = max(max(around[0].w, around[1].w), max(around[2].w, around[3].w));
+            let max_reach2 = max_reach * max_reach;
+            let tlas_start = scene.tlas.x;
+            let tlas_count = scene.tlas.y;
+            var node = 0u;
+            while node < tlas_count {
+                let nb = tlas_start + node * 4u;
+                if beam_ok || point {
+                    let bi = tables[nb];
+                    let least = vec3(floats[bi], floats[bi + 1u], floats[bi + 2u]);
+                    let most = vec3(floats[bi + 3u], floats[bi + 4u], floats[bi + 5u]);
+                    if beam_ok {
+                        let far_w = select(least, most, way >= vec3(0.0)) - a.at;
+                        if dot(far_w, way) < -1e-4 {
+                            node = tables[nb + 3u];
+                            continue;
+                        }
+                        let far0 = select(least, most, n0 >= vec3(0.0)) - a.at;
+                        if dot(far0, n0) < -1e-4 {
+                            node = tables[nb + 3u];
+                            continue;
+                        }
+                        let far1 = select(least, most, n1 >= vec3(0.0)) - a.at;
+                        if dot(far1, n1) < -1e-4 {
+                            node = tables[nb + 3u];
+                            continue;
+                        }
+                        let far2 = select(least, most, n2 >= vec3(0.0)) - a.at;
+                        if dot(far2, n2) < -1e-4 {
+                            node = tables[nb + 3u];
+                            continue;
+                        }
+                        let far3 = select(least, most, n3 >= vec3(0.0)) - a.at;
+                        if dot(far3, n3) < -1e-4 {
+                            node = tables[nb + 3u];
+                            continue;
+                        }
+                    }
+                    if point {
+                        let near_p = clamp(a.at, least, most) - a.at;
+                        if dot(near_p, near_p) > max_reach2 {
+                            node = tables[nb + 3u];
+                            continue;
+                        }
+                    }
+                }
+                if tables[nb + 2u] != 0u {
+                    let m = tables[nb + 1u];
+                    let base = scene.counts.w + m * 4u;
+                    if tables[base] != clip_id {
+                        let keep_m = 1.0 - floats[tables[base + 3u]];
+                        for (var ray = 0u; ray < RAYS; ray++) {
+                            let bit = 1u << ray;
+                            if (active_mask & bit) == 0u {
+                                continue;
+                            }
+                            let r = nth_ray(a, ray);
+                            if mesh_ray_hit(m, a.at, r.xyz, r.w) {
+                                let next = per_ray[ray] * keep_m;
+                                per_ray[ray] = next;
+                                if next <= 0.0 {
+                                    active_mask &= ~bit;
+                                    if active_mask == 0u {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if active_mask == 0u {
+                            break;
+                        }
+                    }
+                }
+                node += 1u;
+            }
+        }
+        if active_mask == 0u {
+            through = 0.0;
+        } else {
+            var sum_r = 0.0;
             for (var ray = 0u; ray < RAYS; ray++) {
-                if per_ray[ray] <= 0.0 {
-                    continue;
-                }
-                let r = nth_ray(a, ray);
-                if mesh_ray_hit(m, a.at, r.xyz, r.w) {
-                    per_ray[ray] *= keep_m;
-                }
+                sum_r += per_ray[ray];
             }
+            through = sum_r / f32(RAYS);
         }
-        var sum_r = 0.0;
-        for (var ray = 0u; ray < RAYS; ray++) {
-            sum_r += per_ray[ray];
-        }
-        through = sum_r / f32(RAYS);
     } else if some > 0u {
         let a = Across(at, sides[0], sides[1], toward, radius, spread * scene.near.y / 2.0, point);
         if some == 1u {

@@ -56,6 +56,19 @@ pub enum Accel {
 /// `render` step under a media's line, so the model holds it ([`kerf_model::Pass`]).
 pub use kerf_model::Pass;
 
+/// Pixel encoding requested from [`Compositor::frame_as`] or [`Compositor::draw_passes_as`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PassOutput {
+    /// 8-bit sRGB RGBA (`4` bytes/pixel).
+    Rgba8,
+    /// 16-bit little-endian RGBA (`8` bytes/pixel; signal values for HDR `Pass::Picture`).
+    Rgba16,
+    /// 16-bit little-endian single-channel grey (`2` bytes/pixel, red channel of sRGB 16-bit).
+    Grey16,
+    /// 10-bit rounded single-channel grey in 16-bit little-endian slots (`2` bytes/pixel).
+    Grey10,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ComposeOptions {
     /// The sequence to draw; the first one when absent.
@@ -340,19 +353,40 @@ impl Compositor {
         self.drawing.frame16(at, scale)
     }
 
+    /// The picture at sequence time `at` over black, at `scale` of the canvas, encoded as
+    /// `output` (`Rgba8`, `Rgba16`, `Grey16`, or `Grey10`).
+    pub fn frame_as(&self, at: Time, scale: f64, output: PassOutput) -> Frame {
+        self.drawing.frame_as(at, scale, output)
+    }
+
     /// Draw multiple passes (`Picture`, `Ids`, `Depth`, `Relative`, `Normals`, `Motion`, mattes)
     /// simultaneously at sequence time `at` and `scale`, sharing a single GPU frame, 3D scene
     /// evaluation, GPU tile-binned mesh grid, and command submission across all GPU-eligible
     /// passes. Returns one [`Frame`] per compositor in the same order.
     pub fn draw_passes(compositors: &[&Self], at: Time, scale: f64) -> Vec<Frame> {
         let drawings: Vec<&draw::Drawing> = compositors.iter().map(|c| &c.drawing).collect();
-        draw::Drawing::draw_passes(&drawings, at, scale, false)
+        let outputs = vec![PassOutput::Rgba8; drawings.len()];
+        draw::Drawing::draw_passes_as(&drawings, &outputs, at, scale)
     }
 
     /// 16-bit counterpart of [`Self::draw_passes`].
     pub fn draw_passes16(compositors: &[&Self], at: Time, scale: f64) -> Vec<Frame> {
         let drawings: Vec<&draw::Drawing> = compositors.iter().map(|c| &c.drawing).collect();
-        draw::Drawing::draw_passes(&drawings, at, scale, true)
+        let outputs = vec![PassOutput::Rgba16; drawings.len()];
+        draw::Drawing::draw_passes_as(&drawings, &outputs, at, scale)
+    }
+
+    /// Mixed-format counterpart of [`Self::draw_passes`] allowing 8-bit color passes (`Picture`,
+    /// `Ids`, `Normals`, `Motion`, mattes) and 16-bit/10-bit single-channel grey passes (`Depth`,
+    /// `Relative`) to share ONE GPU frame, ONE tile-binned mesh grid, and ONE readback batch.
+    pub fn draw_passes_as(
+        compositors: &[&Self],
+        outputs: &[PassOutput],
+        at: Time,
+        scale: f64,
+    ) -> Vec<Frame> {
+        let drawings: Vec<&draw::Drawing> = compositors.iter().map(|c| &c.drawing).collect();
+        draw::Drawing::draw_passes_as(&drawings, outputs, at, scale)
     }
 
     /// Simultaneous GPU-only counterpart of [`Self::draw_passes`] for testing multi-AOV GPU parity

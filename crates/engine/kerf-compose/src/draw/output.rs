@@ -104,27 +104,67 @@ impl Drawing {
         frame
     }
 
-    /// Draw multiple passes of a sequence simultaneously at `(at, scale)`, sharing one GPU frame,
-    /// one 3D scene setup, one lock-free tile-binned mesh grid (`BinnedMeshes`), and one command
-    /// submission + readback across all GPU-eligible passes (deriving `Pass::Relative` from
-    /// `Pass::Depth` and mattes from `Pass::Ids` without extra GPU passes).
-    pub fn draw_passes(drawings: &[&Drawing], at: Time, scale: f64, sixteen: bool) -> Vec<Frame> {
+    /// Draw a single frame encoded according to `output` (`Rgba8`, `Rgba16`, `Grey16`, or `Grey10`).
+    pub fn frame_as(&self, at: Time, scale: f64, output: PassOutput) -> Frame {
+        match output {
+            PassOutput::Rgba8 => self.frame(at, scale),
+            PassOutput::Rgba16 => self.frame16(at, scale),
+            PassOutput::Grey16 | PassOutput::Grey10 => {
+                let ten_bit = output == PassOutput::Grey10;
+                let _done = DoneWith(self, at);
+                let key = self
+                    .disk
+                    .is_some()
+                    .then(|| self.frame_key(at, scale))
+                    .flatten();
+                let on_disk = self.disk_key(key, at, scale);
+                if let Some((disk, dkey)) = self.disk.as_ref().zip(on_disk)
+                    && let Some(rgba16) = disk.get(dkey, true)
+                {
+                    return Frame {
+                        width: rgba16.width,
+                        height: rgba16.height,
+                        rgba: rgba16_to_grey(&rgba16.rgba, ten_bit),
+                    };
+                }
+                let clamped = scale.clamp(1.0 / 16.0, 1.0);
+                if let Some(frame) = self.gpu_frame_grey(at, clamped, ten_bit) {
+                    return frame;
+                }
+                let rgba16 = self.draw_frame16(at, clamped);
+                Frame {
+                    width: rgba16.width,
+                    height: rgba16.height,
+                    rgba: rgba16_to_grey(&rgba16.rgba, ten_bit),
+                }
+            }
+        }
+    }
+
+    /// Draw multiple passes of a sequence simultaneously at `(at, scale)` with per-pass pixel
+    /// encoding `outputs`, sharing one GPU frame, one 3D scene setup, one lock-free tile-binned
+    /// mesh grid (`BinnedMeshes`), and one command submission + readback across all GPU-eligible
+    /// passes (deriving `Pass::Relative` from `Pass::Depth` and mattes from `Pass::Ids` without
+    /// extra GPU passes).
+    pub fn draw_passes_as(
+        drawings: &[&Drawing],
+        outputs: &[PassOutput],
+        at: Time,
+        scale: f64,
+    ) -> Vec<Frame> {
+        assert_eq!(drawings.len(), outputs.len());
         if drawings.is_empty() {
             return Vec::new();
         }
         if drawings.len() == 1 {
-            let frame = if sixteen {
-                drawings[0].frame16(at, scale)
-            } else {
-                drawings[0].frame(at, scale)
-            };
-            return vec![frame];
+            return vec![drawings[0].frame_as(at, scale, outputs[0])];
         }
         let _dones: Vec<DoneWith<'_>> = drawings.iter().map(|d| DoneWith(d, at)).collect();
         let mut out: Vec<Option<Frame>> = vec![None; drawings.len()];
         let mut keys: Vec<(Option<u64>, Option<u128>)> = Vec::with_capacity(drawings.len());
         let mut missing_idx: Vec<usize> = Vec::with_capacity(drawings.len());
-        for (i, d) in drawings.iter().enumerate() {
+        for (i, (d, &fmt)) in drawings.iter().zip(outputs).enumerate() {
+            let sixteen = !matches!(fmt, PassOutput::Rgba8);
             let key = if sixteen {
                 d.disk.is_some().then(|| d.frame_key(at, scale)).flatten()
             } else {
@@ -143,8 +183,21 @@ impl Drawing {
             }
             let on_disk = d.disk_key(key, at, scale);
             if let Some((disk, dkey)) = d.disk.as_ref().zip(on_disk)
-                && let Some(frame) = disk.get(dkey, sixteen)
+                && let Some(cached) = disk.get(dkey, sixteen)
             {
+                let frame = match fmt {
+                    PassOutput::Grey16 => Frame {
+                        width: cached.width,
+                        height: cached.height,
+                        rgba: rgba16_to_grey(&cached.rgba, false),
+                    },
+                    PassOutput::Grey10 => Frame {
+                        width: cached.width,
+                        height: cached.height,
+                        rgba: rgba16_to_grey(&cached.rgba, true),
+                    },
+                    PassOutput::Rgba8 | PassOutput::Rgba16 => cached,
+                };
                 if let Some(kept) = kept {
                     frames::put(kept, frame.clone());
                 }
@@ -159,15 +212,20 @@ impl Drawing {
         if missing_idx.len() >= 2 {
             let missing_drawings: Vec<&Drawing> =
                 missing_idx.iter().map(|&i| drawings[i]).collect();
-            let gpu_frames = Self::gpu_frame_passes(&missing_drawings, at, scale, sixteen);
+            let missing_outputs: Vec<PassOutput> =
+                missing_idx.iter().map(|&i| outputs[i]).collect();
+            let gpu_frames = Self::gpu_frame_passes(&missing_drawings, &missing_outputs, at, scale);
             for (slot, drawn) in missing_idx.iter().zip(gpu_frames) {
                 if let Some(frame) = drawn {
+                    let fmt = outputs[*slot];
                     let (kept, on_disk) = keys[*slot];
                     if let Some(kept) = kept {
                         frames::put(kept, frame.clone());
                     }
-                    if let Some((disk, dkey)) = drawings[*slot].disk.as_ref().zip(on_disk) {
-                        disk.put(dkey, sixteen, frame.clone());
+                    if matches!(fmt, PassOutput::Rgba8 | PassOutput::Rgba16)
+                        && let Some((disk, dkey)) = drawings[*slot].disk.as_ref().zip(on_disk)
+                    {
+                        disk.put(dkey, fmt == PassOutput::Rgba16, frame.clone());
                     }
                     out[*slot] = Some(frame);
                 }
@@ -179,17 +237,33 @@ impl Drawing {
             .map(|(i, frame)| match frame {
                 Some(frame) => frame,
                 None => {
-                    let frame = if sixteen {
-                        drawings[i].draw_frame16(at, scale)
-                    } else {
-                        drawings[i].draw_frame(at, scale)
+                    let fmt = outputs[i];
+                    let frame = match fmt {
+                        PassOutput::Rgba8 => drawings[i].draw_frame(at, scale),
+                        PassOutput::Rgba16 => drawings[i].draw_frame16(at, scale),
+                        PassOutput::Grey16 | PassOutput::Grey10 => {
+                            let ten_bit = fmt == PassOutput::Grey10;
+                            let clamped = scale.clamp(1.0 / 16.0, 1.0);
+                            if let Some(grey) = drawings[i].gpu_frame_grey(at, clamped, ten_bit) {
+                                grey
+                            } else {
+                                let rgba16 = drawings[i].draw_frame16(at, clamped);
+                                Frame {
+                                    width: rgba16.width,
+                                    height: rgba16.height,
+                                    rgba: rgba16_to_grey(&rgba16.rgba, ten_bit),
+                                }
+                            }
+                        }
                     };
                     let (kept, on_disk) = keys[i];
                     if let Some(kept) = kept {
                         frames::put(kept, frame.clone());
                     }
-                    if let Some((disk, dkey)) = drawings[i].disk.as_ref().zip(on_disk) {
-                        disk.put(dkey, sixteen, frame.clone());
+                    if matches!(fmt, PassOutput::Rgba8 | PassOutput::Rgba16)
+                        && let Some((disk, dkey)) = drawings[i].disk.as_ref().zip(on_disk)
+                    {
+                        disk.put(dkey, fmt == PassOutput::Rgba16, frame.clone());
                     }
                     frame
                 }
@@ -203,7 +277,8 @@ impl Drawing {
         at: Time,
         scale: f64,
     ) -> Vec<Option<Frame>> {
-        Self::gpu_frame_passes(drawings, at, scale, false)
+        let outputs = vec![PassOutput::Rgba8; drawings.len()];
+        Self::gpu_frame_passes(drawings, &outputs, at, scale)
     }
 
     /// The frame at `at` as the GPU draws it, or `None` where [`Drawing::frame`] would give it to the
@@ -613,31 +688,166 @@ fn stretch_to_its_own(rgba: &mut [u8]) {
 /// above black at 8 bits, so that it is not taken for black at any depth the file has.
 fn stretch_to_its_own16(rgba: &mut [u8]) {
     let grey = |pixel: &[u8]| u16::from_le_bytes([pixel[0], pixel[1]]);
-    let (mut least, mut most) = (u16::MAX, 0u16);
-    for pixel in rgba
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .filter(|pixel| grey(&pixel[..]) > 0)
-    {
-        (least, most) = (least.min(grey(pixel)), most.max(grey(pixel)));
-    }
+    let (least, most) = rgba
+        .par_chunks(32_768)
+        .map(|chunk| {
+            let (mut lo, mut hi) = (u16::MAX, 0u16);
+            for pixel in chunk.as_chunks::<8>().0 {
+                let g = grey(pixel);
+                if g > 0 {
+                    lo = lo.min(g);
+                    hi = hi.max(g);
+                }
+            }
+            (lo, hi)
+        })
+        .reduce(|| (u16::MAX, 0u16), |a, b| (a.0.min(b.0), a.1.max(b.1)));
     if most == 0 {
         return;
     }
     const FARTHEST: f64 = 65_535.0 / 255.0;
     let span = f64::from(most - least).max(1.0);
-    rgba.par_chunks_mut(8).for_each(|pixel| {
-        let here = grey(pixel);
-        if here > 0 {
-            let stretched = if most > least {
-                (FARTHEST + f64::from(here - least) / span * (65_535.0 - FARTHEST)).round() as u16
-            } else {
-                u16::MAX
-            };
-            for channel in 0..3 {
-                pixel[channel * 2..channel * 2 + 2].copy_from_slice(&stretched.to_le_bytes());
+    rgba.par_chunks_mut(32_768).for_each(|chunk| {
+        for pixel in chunk.as_chunks_mut::<8>().0 {
+            let here = grey(pixel);
+            if here > 0 {
+                let stretched = if most > least {
+                    (FARTHEST + f64::from(here - least) / span * (65_535.0 - FARTHEST)).round()
+                        as u16
+                } else {
+                    u16::MAX
+                };
+                let bytes = stretched.to_le_bytes();
+                for channel in 0..3 {
+                    pixel[channel * 2..channel * 2 + 2].copy_from_slice(&bytes);
+                }
             }
         }
     });
+}
+
+/// Stretch a single-channel 16-bit little-endian depth buffer in place to `Pass::Relative` range
+/// (and optionally round to 10-bit code values for `PassOutput::Grey10`).
+pub(super) fn stretch_grey16_in_place(grey: &mut [u8], ten_bit: bool) {
+    let (least, most) = grey
+        .par_chunks(16_384)
+        .map(|chunk| {
+            let (mut lo, mut hi) = (u16::MAX, 0u16);
+            for pixel in chunk.as_chunks::<2>().0 {
+                let g = u16::from_le_bytes(*pixel);
+                if g > 0 {
+                    lo = lo.min(g);
+                    hi = hi.max(g);
+                }
+            }
+            (lo, hi)
+        })
+        .reduce(|| (u16::MAX, 0u16), |a, b| (a.0.min(b.0), a.1.max(b.1)));
+    if most == 0 {
+        return;
+    }
+    const FARTHEST: f64 = 65_535.0 / 255.0;
+    let span = f64::from(most - least).max(1.0);
+    grey.par_chunks_mut(16_384).for_each(|chunk| {
+        for pixel in chunk.as_chunks_mut::<2>().0 {
+            let here = u16::from_le_bytes(*pixel);
+            if here > 0 {
+                let mut stretched = if most > least {
+                    (FARTHEST + f64::from(here - least) / span * (65_535.0 - FARTHEST)).round()
+                        as u16
+                } else {
+                    u16::MAX
+                };
+                if ten_bit {
+                    stretched = ((u32::from(stretched) * 1023 + 32_767) / 65_535) as u16;
+                }
+                *pixel = stretched.to_le_bytes();
+            }
+        }
+    });
+}
+
+/// Derive a 16-bit (or 10-bit rounded) `Pass::Relative` grey buffer directly from a 16-bit
+/// `Pass::Depth` grey buffer in one parallel allocation + transform.
+pub(super) fn derived_relative_grey16(src_grey16: &[u8], ten_bit: bool) -> Vec<u8> {
+    let mut out = vec![0u8; src_grey16.len()];
+    let (least, most) = src_grey16
+        .par_chunks(16_384)
+        .map(|chunk| {
+            let (mut lo, mut hi) = (u16::MAX, 0u16);
+            for pixel in chunk.as_chunks::<2>().0 {
+                let g = u16::from_le_bytes(*pixel);
+                if g > 0 {
+                    lo = lo.min(g);
+                    hi = hi.max(g);
+                }
+            }
+            (lo, hi)
+        })
+        .reduce(|| (u16::MAX, 0u16), |a, b| (a.0.min(b.0), a.1.max(b.1)));
+    if most == 0 {
+        return out;
+    }
+    const FARTHEST: f64 = 65_535.0 / 255.0;
+    let span = f64::from(most - least).max(1.0);
+    out.par_chunks_mut(16_384)
+        .zip(src_grey16.par_chunks(16_384))
+        .for_each(|(dst, src)| {
+            for (dp, sp) in dst
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<2>().0)
+            {
+                let here = u16::from_le_bytes(*sp);
+                if here > 0 {
+                    let mut stretched = if most > least {
+                        (FARTHEST + f64::from(here - least) / span * (65_535.0 - FARTHEST)).round()
+                            as u16
+                    } else {
+                        u16::MAX
+                    };
+                    if ten_bit {
+                        stretched = ((u32::from(stretched) * 1023 + 32_767) / 65_535) as u16;
+                    }
+                    *dp = stretched.to_le_bytes();
+                }
+            }
+        });
+    out
+}
+
+/// Round a 16-bit single-channel grey buffer to 10-bit code values in place (`PassOutput::Grey10`).
+pub(super) fn grey16_to_grey10_in_place(grey: &mut [u8]) {
+    grey.par_chunks_mut(16_384).for_each(|chunk| {
+        for pixel in chunk.as_chunks_mut::<2>().0 {
+            let g = u16::from_le_bytes(*pixel);
+            *pixel = (((u32::from(g) * 1023 + 32_767) / 65_535) as u16).to_le_bytes();
+        }
+    });
+}
+
+/// Extract single-channel 16-bit (or 10-bit rounded) grey pixels from 16-bit RGBA bytes in parallel.
+pub(super) fn rgba16_to_grey(rgba16: &[u8], ten_bit: bool) -> Vec<u8> {
+    let pixels = rgba16.len() / 8;
+    let mut out = vec![0u8; pixels * 2];
+    out.par_chunks_mut(8_192)
+        .zip(rgba16.par_chunks(32_768))
+        .for_each(|(dst, src)| {
+            for (dp, sp) in dst
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<8>().0)
+            {
+                let g = u16::from_le_bytes([sp[0], sp[1]]);
+                let g = if ten_bit {
+                    ((u32::from(g) * 1023 + 32_767) / 65_535) as u16
+                } else {
+                    g
+                };
+                *dp = g.to_le_bytes();
+            }
+        });
+    out
 }
