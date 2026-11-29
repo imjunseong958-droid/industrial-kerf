@@ -142,6 +142,16 @@ impl super::Said for Said {
             _ => None,
         }
     }
+
+    fn thinking(&self) -> Option<&str> {
+        match &self.event {
+            Event::ContentBlockDelta {
+                delta: Delta::Thinking { thinking },
+                ..
+            } => Some(thinking),
+            _ => None,
+        }
+    }
 }
 
 /// The events of a streamed reply that are read; any other is [`Event::Other`].
@@ -239,10 +249,19 @@ pub(super) fn reply(mut said: Vec<Said>) -> Vec<ProviderChunk> {
     streamed(said)
 }
 
-/// A reply that came whole: its text told at once, then its end.
+/// A reply that came whole: its thinking and text told at once, then its end.
 fn whole(content: Vec<Block>, stop_reason: String) -> Vec<ProviderChunk> {
-    let text = text_of(&content);
     let mut chunks = Vec::new();
+    for block in &content {
+        if let Block::Thinking { thinking, .. } = block
+            && !thinking.is_empty()
+        {
+            chunks.push(ProviderChunk::ThinkingDelta {
+                text: thinking.clone(),
+            });
+        }
+    }
+    let text = text_of(&content);
     if !text.is_empty() {
         chunks.push(ProviderChunk::TextDelta { text });
     }
@@ -274,10 +293,11 @@ fn streamed(said: Vec<Said>) -> Vec<ProviderChunk> {
                     }
                     chunks.push(ProviderChunk::TextDelta { text });
                 }
-                Delta::Thinking { thinking } => {
+                Delta::Thinking { thinking } if !thinking.is_empty() => {
                     if let Some(Block::Thinking { thinking: said, .. }) = blocks.get_mut(index) {
                         said.push_str(&thinking);
                     }
+                    chunks.push(ProviderChunk::ThinkingDelta { text: thinking });
                 }
                 Delta::Signature {
                     signature: Some(signature),

@@ -1927,6 +1927,85 @@ fn a_working_turn_keeps_its_steps_and_streams_its_answer() {
 }
 
 #[test]
+fn a_working_turn_tracks_chronological_thinking_tools_prose_and_steers() {
+    use kerf_editor::store::WorkEntry;
+
+    let mut state = EditorState::default();
+    state.choose(Some("c-1".into()));
+    state.apply(&event(json!({
+        "type": "conversation",
+        "id": "c-1",
+        "items": [
+            {"id": "i1", "kind": "you", "text": "trim intro", "at": "2026-01-01T00:00:00Z"},
+            {"id": "i2", "kind": "kerf", "text": "Done.", "at": "2026-01-01T00:00:05Z"}
+        ]
+    })));
+    // Repeating an earlier prompt must NOT clear `work.request` until the new
+    // `you` item is appended at the end of the conversation.
+    state.work.request = Some("trim intro".into());
+    state.work.conversation = Some("c-1".into());
+    state.apply(&event(json!({
+        "type": "conversation",
+        "id": "c-1",
+        "items": [
+            {"id": "i1", "kind": "you", "text": "trim intro", "at": "2026-01-01T00:00:00Z"},
+            {"id": "i2", "kind": "kerf", "text": "Done.", "at": "2026-01-01T00:00:05Z"}
+        ]
+    })));
+    assert_eq!(state.work.request.as_deref(), Some("trim intro"));
+
+    apply_all(
+        &mut state,
+        &[
+            json!({"type": "agent_busy", "busy": true}),
+            json!({"type": "agent", "kind": "thinking", "text": "Check "}),
+            json!({"type": "agent", "kind": "thinking", "text": "timing."}),
+        ],
+    );
+    assert!(state.work.is_thinking());
+    assert_eq!(state.work.thinking, "Check timing.");
+
+    apply_all(
+        &mut state,
+        &[
+            json!({"type": "agent", "kind": "tool", "id": "t1", "state": "running", "text": "Looking at the project"}),
+            json!({"type": "agent", "kind": "tool", "id": "t1", "state": "done", "text": "Looked at the project"}),
+            json!({"type": "agent", "kind": "delta", "text": "Trimming clip 1."}),
+        ],
+    );
+    assert!(!state.work.is_thinking());
+
+    // Optimistic steer turns absorbed when confirmed by bridge.
+    state
+        .work
+        .record_optimistic_steer("keep first 2s".into(), Some(2.0));
+    assert!(matches!(
+        state.work.activity.last(),
+        Some(WorkEntry::Steer { text, absorbed: false, .. }) if text == "keep first 2s"
+    ));
+    state.apply(&event(
+        json!({"type": "agent", "kind": "steered", "text": "keep first 2s", "at": 2.0}),
+    ));
+    assert_eq!(state.work.activity.len(), 4);
+    assert!(matches!(
+        &state.work.activity[0],
+        WorkEntry::Thinking { text, ended: Some(_), .. } if text == "Check timing."
+    ));
+    assert!(matches!(
+        &state.work.activity[1],
+        WorkEntry::Tool(step) if step.state == StepState::Done && step.text == "Looked at the project"
+    ));
+    assert!(matches!(
+        &state.work.activity[2],
+        WorkEntry::Prose(text) if text == "Trimming clip 1."
+    ));
+    assert!(matches!(
+        &state.work.activity[3],
+        WorkEntry::Steer { text, absorbed: true, at: Some(2.0) } if text == "keep first 2s"
+    ));
+}
+
+#[test]
 fn a_turn_that_ends_in_a_conversation_not_looked_at_leaves_a_dot() {
     let mut state = EditorState::default();
     state.apply(&event(

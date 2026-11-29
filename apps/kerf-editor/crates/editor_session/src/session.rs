@@ -1968,12 +1968,35 @@ impl Session {
                 .work
                 .started
                 .get_or_insert_with(std::time::Instant::now);
+            self.state.work.clear_turn();
             self.state.work.status = label.to_owned();
-            self.state.work.answer.clear();
-            self.state.work.steps.clear();
             self.state.next_steps.clear();
             self.live_changes.clear();
             self.activity.push("agent", "Request sent");
+        }
+        sent
+    }
+
+    /// Sends a follow-up message while Kerf is working, steering the active turn
+    /// directly without waiting for it to finish.
+    pub fn steer_at(&mut self, text: &str, at: f64) -> bool {
+        let text = text.trim();
+        if text.is_empty() || !self.state.work.busy() {
+            return false;
+        }
+        let timeline = self.timeline();
+        let focus = ask_focus(timeline, None, AskScope::Sequence, at);
+        let stamp = self.stamps().then_some(at).filter(|t| t.is_finite());
+        let sent = self.send(Command::AgentSteer {
+            text: text.to_owned(),
+            focus: Some(focus),
+            at: stamp,
+        });
+        if sent {
+            self.state
+                .work
+                .record_optimistic_steer(text.to_owned(), stamp);
+            self.activity.push("agent", "Follow-up sent");
         }
         sent
     }
@@ -2768,6 +2791,8 @@ pub fn activity_of(event: &Event) -> Option<(&'static str, String)> {
         Event::Agent(update) => {
             let (kind, text) = match update {
                 AgentUpdate::Delta { text } => ("delta", text),
+                AgentUpdate::Thinking { text } => ("thinking", text),
+                AgentUpdate::Steered { text, .. } => ("steered", text),
                 AgentUpdate::Status { text } => ("status", text),
                 AgentUpdate::Tool { text, .. } => ("tool", text),
                 AgentUpdate::Done { text } => ("done", text),
@@ -2778,7 +2803,7 @@ pub fn activity_of(event: &Event) -> Option<(&'static str, String)> {
                 return None;
             }
             match (kind, update) {
-                ("delta" | "done", _) => None,
+                ("delta" | "thinking" | "done", _) => None,
                 (
                     "tool",
                     AgentUpdate::Tool {

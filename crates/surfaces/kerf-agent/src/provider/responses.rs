@@ -123,9 +123,6 @@ pub(super) fn input_of(transcript: &[Value]) -> Vec<Item> {
                 content => content.into_blocks(),
             };
             let text = text_of(&blocks);
-            if !text.trim().is_empty() {
-                output.push(said(Role::User, text));
-            }
             for block in blocks {
                 let Block::ToolResult {
                     tool_use_id: id,
@@ -155,6 +152,9 @@ pub(super) fn input_of(transcript: &[Value]) -> Vec<Item> {
                     output: text,
                 }));
                 output.extend(shown);
+            }
+            if !text.trim().is_empty() {
+                output.push(said(Role::User, text));
             }
             continue;
         }
@@ -203,6 +203,13 @@ impl super::Said for Said {
             _ => None,
         }
     }
+
+    fn thinking(&self) -> Option<&str> {
+        match &self.event {
+            Event::ReasoningDelta { delta } => delta.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// The events of a streamed reply that are read; any other is [`Event::Other`].
@@ -211,6 +218,14 @@ impl super::Said for Said {
 enum Event {
     #[serde(rename = "response.output_text.delta")]
     TextDelta {
+        #[serde(default, deserialize_with = "as_said")]
+        delta: Option<String>,
+    },
+    #[serde(
+        rename = "response.reasoning_summary_text.delta",
+        alias = "response.reasoning_text.delta"
+    )]
+    ReasoningDelta {
         #[serde(default, deserialize_with = "as_said")]
         delta: Option<String>,
     },
@@ -398,6 +413,9 @@ fn streamed(said: Vec<Said>) -> Vec<ProviderChunk> {
                 text.push_str(&delta);
                 chunks.push(ProviderChunk::TextDelta { text: delta });
             }
+            Event::ReasoningDelta { delta: Some(delta) } if !delta.is_empty() => {
+                chunks.push(ProviderChunk::ThinkingDelta { text: delta });
+            }
             Event::Item {
                 item:
                     OutputItem::FunctionCall {
@@ -410,7 +428,7 @@ fn streamed(said: Vec<Said>) -> Vec<ProviderChunk> {
                 let call = calls.entry(call_key(call_id, id.clone())).or_default();
                 call.0 = id.unwrap_or_default();
                 call.1 = name;
-                if let Some(arguments) = arguments {
+                if let Some(arguments) = arguments.filter(|arguments| !arguments.is_empty()) {
                     call.2 = arguments;
                 }
             }
@@ -421,8 +439,18 @@ fn streamed(said: Vec<Said>) -> Vec<ProviderChunk> {
                 name,
                 delta,
             } => {
-                let key = call_id.or(item_id).or(output_index);
-                let call = calls.entry(key.unwrap_or_else(|| "0".into())).or_default();
+                let matched = item_id.as_deref().and_then(|item_id| {
+                    calls
+                        .iter()
+                        .find(|(_, (stored_id, _, _))| stored_id == item_id)
+                        .map(|(key, _)| key.clone())
+                });
+                let key = matched
+                    .or(call_id)
+                    .or(item_id)
+                    .or(output_index)
+                    .unwrap_or_else(|| "0".into());
+                let call = calls.entry(key).or_default();
                 if let Some(name) = name {
                     call.1 = name;
                 }

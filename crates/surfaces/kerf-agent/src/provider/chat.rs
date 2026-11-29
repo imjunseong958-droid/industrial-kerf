@@ -147,11 +147,7 @@ pub(super) fn messages_of(transcript: &[Value]) -> Vec<Message> {
                 content => content.into_blocks(),
             };
             let text = text_of(&blocks);
-            if !text.trim().is_empty() {
-                output.push(Message::User {
-                    content: UserContent::Text(text),
-                });
-            }
+            let mut shown = Vec::new();
             for block in blocks {
                 let Block::ToolResult {
                     tool_use_id: id,
@@ -162,22 +158,27 @@ pub(super) fn messages_of(transcript: &[Value]) -> Vec<Message> {
                     continue;
                 };
                 let (text, images) = visuals(&content);
-                let shown = (!images.is_empty()).then(|| {
+                if !images.is_empty() {
                     let mut parts = vec![Part::Text {
                         text: super::visual_link_text(&id),
                     }];
                     parts.extend(images.into_iter().map(|url| Part::ImageUrl {
                         image_url: ImageUrl { url },
                     }));
-                    Message::User {
+                    shown.push(Message::User {
                         content: UserContent::Parts(parts),
-                    }
-                });
+                    });
+                }
                 output.push(Message::Tool {
                     tool_call_id: id,
                     content: text,
                 });
-                output.extend(shown);
+            }
+            output.extend(shown);
+            if !text.trim().is_empty() {
+                output.push(Message::User {
+                    content: UserContent::Text(text),
+                });
             }
             continue;
         }
@@ -223,6 +224,10 @@ impl super::Said for Said {
     fn text(&self) -> Option<&str> {
         self.choices.delta.content.as_deref()
     }
+
+    fn thinking(&self) -> Option<&str> {
+        self.choices.delta.thinking()
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -237,13 +242,26 @@ struct Choice {
     finish_reason: Option<String>,
 }
 
-/// What the model said, or a piece of it: its text, and its tool calls.
+/// What the model said, or a piece of it: its text, reasoning, and its tool calls.
 #[derive(Default, Deserialize)]
 struct Reply {
     #[serde(default, deserialize_with = "as_said")]
     content: Option<String>,
+    #[serde(default, deserialize_with = "as_said")]
+    reasoning_content: Option<String>,
+    #[serde(default, deserialize_with = "as_said")]
+    reasoning: Option<String>,
     #[serde(default, deserialize_with = "each_object_said")]
     tool_calls: Vec<CallSaid>,
+}
+
+impl Reply {
+    fn thinking(&self) -> Option<&str> {
+        self.reasoning_content
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .or_else(|| self.reasoning.as_deref().filter(|text| !text.is_empty()))
+    }
 }
 
 /// A tool call, or a piece of one.
@@ -285,8 +303,9 @@ pub(super) fn reply(mut said: Vec<Said>) -> Vec<ProviderChunk> {
     streamed(said)
 }
 
-/// A reply that came whole: its text told at once, then its end.
+/// A reply that came whole: its reasoning and text told at once, then its end.
 fn whole(message: Reply, finish_reason: Option<String>) -> Vec<ProviderChunk> {
+    let thinking = message.thinking().map(str::to_owned);
     let mut content = Vec::new();
     if let Some(text) = message.content.filter(|text| !text.is_empty()) {
         content.push(Block::text(text));
@@ -300,6 +319,9 @@ fn whole(message: Reply, finish_reason: Option<String>) -> Vec<ProviderChunk> {
     }));
     let text = text_of(&content);
     let mut chunks = Vec::new();
+    if let Some(text) = thinking {
+        chunks.push(ProviderChunk::ThinkingDelta { text });
+    }
     if !text.is_empty() {
         chunks.push(ProviderChunk::TextDelta { text });
     }
@@ -317,13 +339,16 @@ fn streamed(said: Vec<Said>) -> Vec<ProviderChunk> {
     let mut chunks = Vec::new();
     for said in said {
         let choice = said.choices;
+        if let Some(piece) = choice.delta.thinking().map(str::to_owned) {
+            chunks.push(ProviderChunk::ThinkingDelta { text: piece });
+        }
         if let Some(piece) = choice.delta.content.filter(|piece| !piece.is_empty()) {
             text.push_str(&piece);
             chunks.push(ProviderChunk::TextDelta { text: piece });
         }
         for call in choice.delta.tool_calls {
             let (id, name, arguments) = calls.entry(call.index).or_default();
-            if let Some(said) = call.id {
+            if let Some(said) = call.id.filter(|id| !id.is_empty()) {
                 *id = said;
             }
             name.push_str(call.function.name.as_deref().unwrap_or_default());

@@ -4,6 +4,7 @@
 //! and the cards of what it asked to have made; and under each, Copy, or
 //! Ask again where it failed or was stopped.
 
+use super::working::{step_icon, thought_headline};
 use super::ChatView;
 use editor_session::commands::RevealPicture;
 use editor_state::model::{self, Proposal, Speaker, Turn, TurnShow};
@@ -103,16 +104,32 @@ impl ChatView {
     ) -> AnyElement {
         let turn = &turns[index];
         let id = SharedString::from(format!("turn-{}", turn.id));
+        let group = SharedString::from(format!("turn-grp-{}", turn.id));
         let body = match turn.speaker() {
             // A request can be copied, as an answer can.
             Speaker::You => {
                 let copy = (!turn.text.trim().is_empty()).then(|| turn.text.clone());
-                let actions = self.turn_actions(&turn.id, copy, None, cx);
+                let actions = self.turn_actions(&turn.id, copy, None, group.clone(), cx);
                 self.you(&turn.text, turn.timecode, &turn.id, cx)
+                    .group(group)
                     .child(actions)
             }
             Speaker::Kerf => {
-                let mut column = div().flex().flex_col().gap(px(10.0));
+                let mut column = div().flex().flex_col().gap(px(10.0)).group(group.clone());
+                if let Some(thinking) = turn
+                    .thinking
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    column = column.child(self.thought_fold(
+                        &turn.id,
+                        thinking,
+                        turn.thought_seconds,
+                        window,
+                        cx,
+                    ));
+                }
                 if !turn.steps.is_empty() || turn.seconds.is_some() {
                     column = column.child(self.worked(turn, window, cx));
                 }
@@ -160,7 +177,7 @@ impl ChatView {
                     .map(str::to_owned);
                 let copy = (!turn.text.trim().is_empty()).then(|| turn.text.clone());
                 if again.is_some() || copy.is_some() {
-                    column = column.child(self.turn_actions(&turn.id, copy, again, cx));
+                    column = column.child(self.turn_actions(&turn.id, copy, again, group, cx));
                 }
                 column
             }
@@ -171,19 +188,25 @@ impl ChatView {
         .into_any_element()
     }
 
-    /// Under an answer: Copy, and Ask again where it failed or was stopped.
+    /// Under an answer: Copy (revealed on hover or while "Copied"), and Ask
+    /// again (always visible where it failed or was stopped).
     fn turn_actions(
         &self,
         turn: &str,
         copy: Option<String>,
         again: Option<String>,
+        group: SharedString,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let copied = self.copied.as_deref() == Some(turn);
+        let always_visible = copied || again.is_some();
         div()
             .flex()
             .items_center()
             .gap(px(theme::space::S12))
+            .when(!always_visible, |row| {
+                row.opacity(0.0).group_hover(group, |row| row.opacity(1.0))
+            })
             .when_some(copy, |row, words| {
                 let turn = turn.to_owned();
                 row.child(
@@ -241,7 +264,9 @@ impl ChatView {
                         .h(px(20.0))
                         .px(px(theme::space::S6))
                         .rounded(px(theme::radius::SMALL))
-                        .bg(theme::raised())
+                        .bg(theme::card())
+                        .border_1()
+                        .border_color(theme::line())
                         .text_color(theme::accent_ink())
                         .cursor_pointer()
                         .hover(|chip| chip.bg(theme::hover2()))
@@ -257,9 +282,11 @@ impl ChatView {
                 theme::reading(div())
                     .max_w(gpui::relative(0.8))
                     .px(px(14.0))
-                    .py(px(9.0))
-                    .rounded(px(theme::radius::PANEL))
+                    .py(px(10.0))
+                    .rounded(px(theme::radius::PANEL + 2.0))
                     .bg(theme::raised())
+                    .border_1()
+                    .border_color(theme::line())
                     .text_color(theme::ink())
                     .child(selectable::selectable(
                         &self.selections,
@@ -271,10 +298,69 @@ impl ChatView {
             )
     }
 
-    /// "Worked for …", which unfolds the steps the turn took.
+    /// Saved reasoning for a completed turn, collapsed to "Thought for …" by default.
+    fn thought_fold(
+        &self,
+        turn_id: &str,
+        thinking: &str,
+        seconds: Option<f64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let key = format!("think-{turn_id}");
+        let open = self.is_open(&key);
+        let toggle = key.clone();
+        let mut column = div().flex().flex_col().gap(px(theme::space::S6)).child(
+            div()
+                .id(ElementId::Name(key.clone().into()))
+                .flex()
+                .items_center()
+                .gap(px(theme::space::S6))
+                .cursor_pointer()
+                .hover(|row| row.text_color(theme::ink2()))
+                .child(Icon::Sparkle.view(11.0, theme::ink3()))
+                .child(ui::label(
+                    thought_headline(seconds),
+                    text::META,
+                    theme::ink3(),
+                ))
+                .child(self.chevron(&key, theme::ink3(), window))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&toggle, cx))),
+        );
+        if open {
+            column = column.child(
+                div()
+                    .pl(px(10.0))
+                    .py(px(2.0))
+                    .border_l_1()
+                    .border_color(theme::line())
+                    .child(
+                        theme::type_style(div(), text::CONTROL)
+                            .text_color(theme::ink3())
+                            .child(selectable::selectable(
+                                &self.selections,
+                                ElementId::Name(format!("{key}-body").into()),
+                                key.clone(),
+                                0,
+                                thinking.to_owned(),
+                            )),
+                    )
+                    .with_animation(
+                        ElementId::Name(format!("{key}-open").into()),
+                        motion::animation(scene::FADE),
+                        |body, t| body.opacity(t),
+                    ),
+            );
+        }
+        column
+    }
+
+    /// "Worked for …", which unfolds the steps the turn took with true
+    /// succeeded vs failed status icons.
     fn worked(&self, turn: &Turn, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let key = format!("steps-{}", turn.id);
         let open = self.is_open(&key);
+        let failed_count = turn.failed_steps.len();
         let headline = div()
             .flex()
             .items_center()
@@ -284,18 +370,40 @@ impl ChatView {
                 worked_headline(turn.seconds, turn.steps.len()),
                 text::META,
                 theme::ink3(),
-            ));
+            ))
+            .when(failed_count > 0, |row| {
+                row.child(ui::label(
+                    format!("· {failed_count} failed"),
+                    text::META,
+                    theme::neg(),
+                ))
+            });
+        let hairline = || div().h(px(1.0)).flex_1().bg(theme::line());
         let mut column = div().flex().flex_col().gap(px(theme::space::S8));
         if turn.steps.is_empty() {
-            return column.child(headline);
+            return column.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::space::S8))
+                    .child(headline)
+                    .child(hairline()),
+            );
         }
         let toggle = key.clone();
         column = column.child(
-            headline
-                .id(ElementId::Name(key.clone().into()))
-                .cursor_pointer()
-                .child(self.chevron(&key, theme::ink3(), window))
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&toggle, cx))),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(theme::space::S8))
+                .child(
+                    headline
+                        .id(ElementId::Name(key.clone().into()))
+                        .cursor_pointer()
+                        .child(self.chevron(&key, theme::ink3(), window))
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&toggle, cx))),
+                )
+                .child(hairline()),
         );
         if open {
             column = column.child(
@@ -305,14 +413,20 @@ impl ChatView {
                     .gap(px(theme::space::S4))
                     .pl(px(10.0))
                     .border_l_1()
-                    .border_color(theme::line2())
-                    .children(turn.steps.iter().map(|step| {
+                    .border_color(theme::line())
+                    .children(turn.steps.iter().enumerate().map(|(step_index, step)| {
+                        let failed = turn.failed_steps.contains(&step_index);
+                        let (icon, icon_color, ink) = if failed {
+                            (Icon::Close, theme::neg(), theme::neg())
+                        } else {
+                            (step_icon(step), theme::ink3(), theme::ink2())
+                        };
                         div()
                             .flex()
                             .items_center()
                             .gap(px(theme::space::S6))
-                            .child(Icon::Check.view(12.0, theme::ink3()))
-                            .child(ui::line(step.clone(), text::CONTROL, theme::ink2()))
+                            .child(icon.view(12.0, icon_color))
+                            .child(ui::line(step.clone(), text::CONTROL, ink))
                     }))
                     .with_animation(
                         ElementId::Name(format!("{key}-open").into()),

@@ -16,10 +16,11 @@ use kerf_mcp::permissions::{Mode, Permissions};
 use kerf_mcp::KerfMcpRouter;
 use kerf_runtime::RuntimeClient;
 use native::native_agent;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use versions::run_versions;
 
 /// The agent behind a chat: Kerf's own loop on a model API, with the router
@@ -47,11 +48,61 @@ impl Abort {
     }
 }
 
+/// What injects mid-turn follow-up messages into a running agent.
+#[derive(Clone)]
+pub(crate) enum Steer {
+    Native(Arc<Mutex<VecDeque<String>>>),
+    ClaudeCode(claude_code::Steer),
+}
+
+impl Steer {
+    fn is_claude(&self) -> bool {
+        matches!(self, Self::ClaudeCode(_))
+    }
+
+    fn send(&self, text: &str) -> bool {
+        match self {
+            Self::Native(queue) => {
+                queue
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push_back(text.to_owned());
+                true
+            }
+            Self::ClaudeCode(steer) => steer.send(text),
+        }
+    }
+
+    fn close(&self) {
+        if let Self::ClaudeCode(steer) = self {
+            steer.close();
+        }
+    }
+
+    fn drain_unconsumed(&self) -> Vec<String> {
+        match self {
+            Self::Native(queue) => queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .drain(..)
+                .collect(),
+            Self::ClaudeCode(_) => Vec::new(),
+        }
+    }
+}
+
 impl Agent {
     fn abort_handle(&self) -> Abort {
         match self {
             Self::Native(session, _) => Abort::Native(session.abort_handle()),
             Self::ClaudeCode(session) => Abort::ClaudeCode(session.abort_handle()),
+        }
+    }
+
+    fn steer_handle(&self) -> Steer {
+        match self {
+            Self::Native(session, _) => Steer::Native(session.steer_handle()),
+            Self::ClaudeCode(session) => Steer::ClaudeCode(session.steer_handle()),
         }
     }
 
@@ -144,7 +195,15 @@ pub(crate) fn agent_worker(
     // A turn whose request could not be kept still has a session of its own.
     let mut loose: Option<(AgentSettings, Agent)> = None;
     let store = conversations::Store::of(&directory);
-    while let Ok(request) = rx.recv() {
+    let mut followup: Option<AgentRequest> = None;
+    loop {
+        let request = match followup.take() {
+            Some(next) => next,
+            None => match rx.recv() {
+                Ok(request) => request,
+                Err(_) => break,
+            },
+        };
         if shared.closed.load(Ordering::Relaxed) {
             break;
         }
@@ -172,6 +231,7 @@ pub(crate) fn agent_worker(
             let _ = commands.send(Command::Refresh);
             continue;
         }
+        shared.agent.begin_turn();
         // The turn in its conversation: the person's request first, and the
         // open proposals, to find the one this turn stages.
         let mut kept = request
@@ -198,10 +258,12 @@ pub(crate) fn agent_worker(
             tx: &tx,
             commands: &commands,
             directory: &directory,
+            shared: &shared,
             conversation: conversation.clone(),
             turn: kept.as_mut().map(|(_, turn, _)| turn),
             running: std::collections::HashMap::new(),
             heard: false,
+            aborted: false,
         };
         let open = || new_agent(&shared, &directory, &binary, &request.settings, &tx);
         let mut result = (|| {
@@ -265,7 +327,12 @@ pub(crate) fn agent_worker(
                 .map(str::to_owned)
                 .unwrap_or(err)
         });
+        let aborted = turn_events.aborted;
         drop(turn_events);
+        let failed = result.is_err();
+        let (claude_steers, next_steer) = shared
+            .agent
+            .finish_turn(aborted, failed || shared.closed.load(Ordering::Relaxed));
         let outcome = match &result {
             Ok(()) => conversations::Outcome::Done(String::new()),
             Err(err) => conversations::Outcome::Failed(err.clone()),
@@ -290,7 +357,10 @@ pub(crate) fn agent_worker(
         }
         // What the session knows, kept for the next launch.
         let claude_session = conversation.as_deref().and_then(|id| sessions.kept(id));
-        if let Some((client, turn, before)) = kept {
+        if let Some((client, mut turn, before)) = kept {
+            for (prompt, at) in claude_steers {
+                turn.steered(&prompt, at);
+            }
             let proposal = client
                 .get_state()
                 .ok()
@@ -299,7 +369,18 @@ pub(crate) fn agent_worker(
                 error(&tx, format!("Kerf's reply was not kept: {err}"));
             }
         }
-        shared.agent.turn_is_over();
+        if let Some(pending) = next_steer {
+            followup = Some(AgentRequest {
+                text: pending.text,
+                settings: request.settings.clone(),
+                versions: 0,
+                turn: Some((pending.prompt, conversation, pending.at)),
+                permissions: request.permissions,
+            });
+            // Keep AgentBusy true seamlessly while running the follow-up.
+            let _ = commands.send(Command::Refresh);
+            continue;
+        }
         shared.agent.end();
         emit(&tx, Event::AgentBusy { busy: false });
         // The runtime worker is gone only as the bridge closes, with nothing to refresh.
@@ -311,13 +392,44 @@ pub(crate) fn agent_worker(
 /// tried once more on a fresh one.
 const RESTORED_FAILED: &str = "\u{0}restored: ";
 
+/// A follow-up message sent while a turn was running.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingSteer {
+    pub(crate) prompt: String,
+    pub(crate) text: String,
+    pub(crate) at: Option<f64>,
+}
+
+/// Outcome of trying to steer the running turn from `Bridge::send`.
+pub(crate) enum SteerOutcome {
+    Refused,
+    SentLive { prompt: String, at: Option<f64> },
+    Queued,
+}
+
+#[derive(Default)]
+struct TurnSteering {
+    /// True while a single-agent turn is active (not `agent_versions`).
+    accepting: bool,
+    /// Live steer handle for the running agent, once started.
+    live: Option<Steer>,
+    /// Steers sent while `accepting == true` before `live` attached.
+    early: VecDeque<PendingSteer>,
+    /// User prompt + timecode metadata for steers handed to the active turn.
+    in_turn: VecDeque<PendingSteer>,
+    /// Fallback follow-ups if steering arrived right as the turn finished.
+    followups: VecDeque<PendingSteer>,
+}
+
 /// Kerf's agent, as its thread and the bridge's callers share it: whether a request (a
-/// turn, or a request's versions) has it, and what stops each.
+/// turn, or a request's versions) has it, what stops each, and how mid-turn steers reach it.
 #[derive(Default)]
 pub(crate) struct Turns {
     busy: AtomicBool,
     /// What stops the turn running.
     abort: Mutex<Option<Abort>>,
+    /// Mid-turn steering state for the active single-agent turn.
+    steering: Mutex<TurnSteering>,
     /// What stops each agent making a version of a request, while they run.
     versions: Mutex<Vec<Abort>>,
 }
@@ -333,17 +445,134 @@ impl Turns {
         self.busy.store(false, Ordering::SeqCst);
     }
 
-    /// The turn's agent has started: `abort` stops it.
-    fn turn_runs(&self, abort: Abort) {
-        if let Ok(mut running) = self.abort.lock() {
-            *running = Some(abort);
+    /// A single-agent turn is starting and can accept mid-turn steers.
+    fn begin_turn(&self) {
+        let mut steering = self.steering.lock().unwrap_or_else(PoisonError::into_inner);
+        steering.accepting = true;
+        steering.live = None;
+        steering.early.clear();
+        steering.in_turn.clear();
+    }
+
+    /// Steer the active turn with a follow-up message.
+    pub(crate) fn steer(&self, prompt: String, text: String, at: Option<f64>) -> SteerOutcome {
+        if prompt.trim().is_empty() || !self.busy.load(Ordering::SeqCst) {
+            return SteerOutcome::Refused;
+        }
+        let mut steering = self.steering.lock().unwrap_or_else(PoisonError::into_inner);
+        if !steering.accepting {
+            return SteerOutcome::Refused;
+        }
+        let entry = PendingSteer {
+            prompt: prompt.clone(),
+            text: text.clone(),
+            at,
+        };
+        if let Some(live) = &steering.live {
+            if live.send(&text) {
+                let is_claude = live.is_claude();
+                steering.in_turn.push_back(entry);
+                if is_claude {
+                    SteerOutcome::SentLive { prompt, at }
+                } else {
+                    SteerOutcome::Queued
+                }
+            } else {
+                steering.followups.push_back(entry);
+                SteerOutcome::Queued
+            }
+        } else {
+            steering.early.push_back(entry);
+            SteerOutcome::Queued
         }
     }
 
-    fn turn_is_over(&self) {
+    /// The turn's agent has started: `abort` stops it and `steer` steers it.
+    /// Returns any early steers immediately written to Claude Code's live stdin.
+    fn turn_runs(&self, abort: Abort, steer: Steer) -> Vec<(String, Option<f64>)> {
+        if let Ok(mut running) = self.abort.lock() {
+            *running = Some(abort);
+        }
+        let mut steering = self.steering.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut sent_live = Vec::new();
+        let early: Vec<PendingSteer> = steering.early.drain(..).collect();
+        for entry in early {
+            if steer.send(&entry.text) {
+                if steer.is_claude() {
+                    sent_live.push((entry.prompt.clone(), entry.at));
+                }
+                steering.in_turn.push_back(entry);
+            } else {
+                steering.followups.push_back(entry);
+            }
+        }
+        steering.live = Some(steer);
+        sent_live
+    }
+
+    /// Pop the original prompt + timecode for a steer absorbed by the native agent.
+    fn take_native_steer_meta(&self, fallback: &str) -> (String, Option<f64>) {
+        let mut steering = self.steering.lock().unwrap_or_else(PoisonError::into_inner);
+        steering
+            .in_turn
+            .pop_front()
+            .map(|entry| (entry.prompt, entry.at))
+            .unwrap_or_else(|| (fallback.to_owned(), None))
+    }
+
+    /// Close the active turn, returning any Claude Code in-turn steers to record in
+    /// the conversation plus a follow-up request if a steer arrived at the turn
+    /// boundary without being consumed.
+    fn finish_turn(
+        &self,
+        aborted: bool,
+        stop_followups: bool,
+    ) -> (Vec<(String, Option<f64>)>, Option<PendingSteer>) {
         if let Ok(mut running) = self.abort.lock() {
             *running = None;
         }
+        let mut steering = self.steering.lock().unwrap_or_else(PoisonError::into_inner);
+        steering.accepting = false;
+        let live = steering.live.take();
+        if let Some(live) = &live {
+            live.close();
+        }
+        if aborted {
+            if let Some(live) = &live {
+                let _ = live.drain_unconsumed();
+            }
+            steering.early.clear();
+            steering.in_turn.clear();
+            steering.followups.clear();
+            return (Vec::new(), None);
+        }
+        let mut claude_steers = Vec::new();
+        if let Some(live) = &live {
+            if live.is_claude() {
+                for entry in steering.in_turn.drain(..) {
+                    claude_steers.push((entry.prompt, entry.at));
+                }
+            } else {
+                let unconsumed = live.drain_unconsumed().len();
+                let keep_from = steering.in_turn.len().saturating_sub(unconsumed);
+                let mut unconsumed_entries: VecDeque<PendingSteer> =
+                    steering.in_turn.drain(keep_from..).collect();
+                steering.in_turn.clear();
+                while let Some(entry) = unconsumed_entries.pop_back() {
+                    steering.followups.push_front(entry);
+                }
+            }
+        }
+        let early: Vec<PendingSteer> = steering.early.drain(..).collect();
+        for entry in early {
+            steering.followups.push_back(entry);
+        }
+        if stop_followups {
+            steering.followups.clear();
+            return (claude_steers, None);
+        }
+        let next = combine_followups(&mut steering.followups);
+        (claude_steers, next)
     }
 
     /// One more agent is making a version: `abort` stops it.
@@ -362,6 +591,7 @@ impl Turns {
     /// Stop what is running, for the person who asked: without waiting for the turn's
     /// handle, and false when it could not be had this moment, so they may ask again.
     pub(crate) fn try_stop(&self) -> bool {
+        self.clear_steering();
         self.stop_versions();
         match self.abort.try_lock() {
             Ok(abort) => {
@@ -376,12 +606,22 @@ impl Turns {
 
     /// Stop what is running, as the bridge is let go.
     pub(crate) fn stop(&self) {
+        self.clear_steering();
         if let Ok(abort) = self.abort.lock()
             && let Some(abort) = &*abort
         {
             abort.abort();
         }
         self.stop_versions();
+    }
+
+    fn clear_steering(&self) {
+        let mut steering = self.steering.lock().unwrap_or_else(PoisonError::into_inner);
+        steering.early.clear();
+        steering.followups.clear();
+        if let Some(live) = &steering.live {
+            live.close();
+        }
     }
 
     fn stop_versions(&self) {
@@ -393,6 +633,28 @@ impl Turns {
     }
 }
 
+fn combine_followups(queue: &mut VecDeque<PendingSteer>) -> Option<PendingSteer> {
+    let first = queue.pop_front()?;
+    if queue.is_empty() {
+        return Some(first);
+    }
+    let mut prompts = vec![first.prompt];
+    let mut texts = vec![first.text];
+    let mut at = first.at;
+    while let Some(item) = queue.pop_front() {
+        prompts.push(item.prompt);
+        texts.push(item.text);
+        if item.at.is_some() {
+            at = item.at;
+        }
+    }
+    Some(PendingSteer {
+        prompt: prompts.join("\n\n"),
+        text: texts.join("\n\n"),
+        at,
+    })
+}
+
 /// What a turn's events go to: the editor, the conversation that keeps the
 /// turn, and the tool calls under way, by id.
 struct TurnEvents<'a> {
@@ -400,11 +662,14 @@ struct TurnEvents<'a> {
     commands: &'a SyncSender<Command>,
     /// The project folder, where kerf-mcp keeps what it asks the person to make.
     directory: &'a std::path::Path,
+    shared: &'a Shared,
     conversation: Option<String>,
     turn: Option<&'a mut conversations::Turn>,
     running: std::collections::HashMap<String, kerf_agent::AgentTargetSummary>,
     /// Whether anything of the turn has been heard yet.
     heard: bool,
+    /// Whether the turn was stopped by the user.
+    aborted: bool,
 }
 
 impl TurnEvents<'_> {
@@ -424,8 +689,27 @@ impl TurnEvents<'_> {
                     conversation: self.conversation.clone(),
                 },
             ),
+            AgentEvent::ThinkingDelta(text) => {
+                if let Some(turn) = self.turn.as_deref_mut() {
+                    turn.thinking(&text);
+                }
+                emit(tx, Event::Agent(AgentUpdate::Thinking { text }));
+            }
             AgentEvent::TextDelta(text) => {
+                if let Some(turn) = self.turn.as_deref_mut() {
+                    turn.end_thinking();
+                }
                 emit(tx, Event::Agent(AgentUpdate::Delta { text }));
+            }
+            AgentEvent::Steered { text } => {
+                if let Some(turn) = self.turn.as_deref_mut() {
+                    turn.end_thinking();
+                }
+                let (prompt, at) = self.shared.agent.take_native_steer_meta(&text);
+                if let Some(turn) = self.turn.as_deref_mut() {
+                    turn.steered(&prompt, at);
+                }
+                emit(tx, Event::Agent(AgentUpdate::Steered { text: prompt, at }));
             }
             AgentEvent::TurnStarted { .. } => emit(
                 tx,
@@ -436,6 +720,9 @@ impl TurnEvents<'_> {
             // A tool call is one row of the work log: said as it starts, and
             // again in its place once it ends.
             AgentEvent::ToolCallStarted { id, name, targets } => {
+                if let Some(turn) = self.turn.as_deref_mut() {
+                    turn.end_thinking();
+                }
                 if let Some(focus) = focus_event(&name, &targets) {
                     emit(tx, focus);
                 }
@@ -490,7 +777,7 @@ impl TurnEvents<'_> {
                     }),
                 );
                 if let Some(turn) = self.turn.as_deref_mut() {
-                    turn.step(&text);
+                    turn.step_with_ok(&text, ok);
                 }
                 // A making the person is asked to run: a card with Make. What the card shows
                 // is the ask's parts as kerf-mcp kept them, for the ask the agent was answered
@@ -532,12 +819,15 @@ impl TurnEvents<'_> {
             }
             AgentEvent::Done { text } => {
                 if let Some(turn) = self.turn.as_deref_mut() {
+                    turn.end_thinking();
                     turn.done(&text);
                 }
                 emit(tx, Event::Agent(AgentUpdate::Done { text }));
             }
             AgentEvent::Aborted => {
+                self.aborted = true;
                 if let Some(turn) = self.turn.as_deref_mut() {
+                    turn.end_thinking();
                     turn.stopped();
                 }
                 emit(
@@ -573,7 +863,15 @@ fn run_turn(
         _ => request.text.clone(),
     };
     agent.set_permissions(request.permissions);
-    shared.agent.turn_runs(agent.abort_handle());
+    let sent_live = shared
+        .agent
+        .turn_runs(agent.abort_handle(), agent.steer_handle());
+    for (prompt, at) in sent_live {
+        emit(
+            events.tx,
+            Event::Agent(AgentUpdate::Steered { text: prompt, at }),
+        );
+    }
     let unit = agent.context_unit();
     agent.run_with_events(&text, |event| events.hear(event, unit))?;
     emit(

@@ -39,6 +39,29 @@ pub enum StepState {
     Failed,
 }
 
+/// One chronological entry in a running turn's live timeline: model reasoning,
+/// a tool call, streamed prose, or a mid-turn follow-up message from the user.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WorkEntry {
+    /// Reasoning streamed by the model; `ended` is `None` while still streaming.
+    Thinking {
+        text: String,
+        started: Instant,
+        ended: Option<Instant>,
+    },
+    /// A tool call, updated in place by `id` as it moves from Running to Done/Failed.
+    Tool(Step),
+    /// Streamed assistant text for the current round.
+    Prose(String),
+    /// A user follow-up sent while Kerf was working.
+    Steer {
+        text: String,
+        at: Option<f64>,
+        /// True once the bridge confirmed delivery into the active turn.
+        absorbed: bool,
+    },
+}
+
 /// What Kerf is doing in the turn under way.
 #[derive(Clone, Debug, Default)]
 pub struct Work {
@@ -48,7 +71,11 @@ pub struct Work {
     pub status: String,
     /// Its answer so far, as it streams.
     pub answer: String,
+    /// Reasoning streamed so far in this turn.
+    pub thinking: String,
     pub steps: Vec<Step>,
+    /// Chronological activity entries for the live timeline.
+    pub activity: Vec<WorkEntry>,
     /// running, awaiting_review, aborted, completed, failed.
     pub state: String,
     pub message: Option<String>,
@@ -61,6 +88,144 @@ pub struct Work {
 impl Work {
     pub fn busy(&self) -> bool {
         self.started.is_some()
+    }
+
+    /// True while the model is actively streaming reasoning tokens.
+    pub fn is_thinking(&self) -> bool {
+        matches!(
+            self.activity.last(),
+            Some(WorkEntry::Thinking { ended: None, .. })
+        )
+    }
+
+    /// Clear per-turn streaming state when a fresh turn starts.
+    pub fn clear_turn(&mut self) {
+        self.answer.clear();
+        self.thinking.clear();
+        self.steps.clear();
+        self.activity.clear();
+        self.status.clear();
+        self.message = None;
+    }
+
+    /// Finish the latest active thinking block, if any.
+    pub fn close_thinking(&mut self, now: Instant) {
+        if let Some(WorkEntry::Thinking {
+            ended: ended @ None,
+            ..
+        }) = self.activity.last_mut()
+        {
+            *ended = Some(now);
+        }
+    }
+
+    /// Append a streamed reasoning chunk.
+    pub fn push_thinking(&mut self, delta: &str, now: Instant) {
+        if delta.is_empty() {
+            return;
+        }
+        self.thinking.push_str(delta);
+        if let Some(WorkEntry::Thinking {
+            text, ended: None, ..
+        }) = self.activity.last_mut()
+        {
+            text.push_str(delta);
+        } else {
+            self.activity.push(WorkEntry::Thinking {
+                text: delta.to_owned(),
+                started: now,
+                ended: None,
+            });
+        }
+    }
+
+    /// Append streamed assistant prose, starting a new prose entry after tools/thinking.
+    pub fn push_prose(&mut self, delta: &str, now: Instant) {
+        if delta.is_empty() {
+            return;
+        }
+        self.close_thinking(now);
+        self.answer.push_str(delta);
+        if let Some(WorkEntry::Prose(prose)) = self.activity.last_mut() {
+            prose.push_str(delta);
+        } else {
+            self.activity.push(WorkEntry::Prose(delta.to_owned()));
+        }
+    }
+
+    /// Record or update a tool call in both `steps` and `activity`.
+    pub fn push_tool(&mut self, id: String, state: StepState, text: String, now: Instant) {
+        self.close_thinking(now);
+        match self.steps.iter_mut().find(|step| step.id == id) {
+            Some(step) => {
+                step.text = text.clone();
+                step.state = state;
+            }
+            None => self.steps.push(Step {
+                id: id.clone(),
+                text: text.clone(),
+                state,
+            }),
+        }
+        let existing = self
+            .activity
+            .iter_mut()
+            .rev()
+            .find_map(|entry| match entry {
+                WorkEntry::Tool(step) if step.id == id => Some(step),
+                _ => None,
+            });
+        match existing {
+            Some(step) => {
+                step.text = text;
+                step.state = state;
+            }
+            None => self
+                .activity
+                .push(WorkEntry::Tool(Step { id, text, state })),
+        }
+    }
+
+    /// Show a mid-turn follow-up optimistically in the live timeline as soon as the user sends it.
+    pub fn record_optimistic_steer(&mut self, text: String, at: Option<f64>) {
+        let text = text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        self.activity.push(WorkEntry::Steer {
+            text,
+            at,
+            absorbed: false,
+        });
+    }
+
+    /// Mark an optimistic steer as absorbed by the active turn, or append one if none matched.
+    pub fn confirm_steer(&mut self, text: &str, at: Option<f64>, now: Instant) {
+        self.close_thinking(now);
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let existing = self.activity.iter_mut().find_map(|entry| match entry {
+            WorkEntry::Steer {
+                text: queued,
+                at: queued_at,
+                absorbed,
+            } if !*absorbed && queued == text => Some((queued_at, absorbed)),
+            _ => None,
+        });
+        if let Some((queued_at, absorbed)) = existing {
+            *absorbed = true;
+            if at.is_some() {
+                *queued_at = at;
+            }
+        } else {
+            self.activity.push(WorkEntry::Steer {
+                text: text.to_owned(),
+                at,
+                absorbed: true,
+            });
+        }
     }
 }
 
@@ -710,13 +875,49 @@ impl EditorState {
                 // Only the chosen conversation shows: another window's turns
                 // in other conversations change the sidebar's list, not this.
                 if self.chosen.as_deref() == Some(id.as_str()) {
+                    let prev_len = self
+                        .open_conversation
+                        .as_ref()
+                        .filter(|open| open.id == id)
+                        .map_or(0, |open| open.items.len());
                     // What it keeps of the request replaces the one shown while sending.
-                    if conversation
-                        .items
-                        .iter()
-                        .any(|turn| Some(&turn.text) == self.work.request.as_ref())
-                    {
-                        self.work.request = None;
+                    // Check the newest item so repeating an earlier prompt does not clear
+                    // the in-flight request prematurely.
+                    if let Some(last) = conversation.items.last() {
+                        if last.kind == "you" && Some(&last.text) == self.work.request.as_ref() {
+                            self.work.request = None;
+                        }
+                        if self.work.busy() && conversation.items.len() > prev_len {
+                            if last.kind == "you" {
+                                // A boundary fallback steer just persisted as a follow-up turn.
+                                if let Some(index) = self.work.activity.iter().position(|entry| {
+                                    matches!(
+                                        entry,
+                                        WorkEntry::Steer { text, absorbed: false, .. }
+                                            if text == &last.text
+                                    )
+                                }) {
+                                    self.work.activity.remove(index);
+                                }
+                            } else if last.kind == "kerf" && self.work.request.is_none() {
+                                // The completed turn just persisted: clear its finished live rows
+                                // while preserving any unabsorbed boundary steers so the answer
+                                // never renders twice or loses pending follow-ups.
+                                self.work.answer.clear();
+                                self.work.thinking.clear();
+                                self.work.steps.clear();
+                                self.work.activity.retain(|entry| {
+                                    matches!(
+                                        entry,
+                                        WorkEntry::Steer {
+                                            absorbed: false,
+                                            ..
+                                        }
+                                    )
+                                });
+                                self.work.started = Some(Instant::now());
+                            }
+                        }
                     }
                     self.open_conversation = Some(conversation);
                 }
@@ -726,11 +927,8 @@ impl EditorState {
                 if *busy {
                     if !self.work.busy() {
                         self.work.started = Some(Instant::now());
-                        self.work.answer.clear();
-                        self.work.steps.clear();
-                        self.work.status.clear();
+                        self.work.clear_turn();
                         self.work.state = "running".into();
-                        self.work.message = None;
                         self.next_steps.clear();
                     }
                     Change::Work
@@ -758,12 +956,24 @@ impl EditorState {
                 Change::Work
             }
             Event::Agent(update) => {
+                let now = Instant::now();
                 match update {
-                    AgentUpdate::Delta { text } => self.work.answer.push_str(text),
+                    AgentUpdate::Delta { text } => self.work.push_prose(text, now),
+                    AgentUpdate::Thinking { text } => self.work.push_thinking(text, now),
+                    AgentUpdate::Steered { text, at } => self.work.confirm_steer(text, *at, now),
                     AgentUpdate::Status { text } => self.work.status = simplified(text),
                     AgentUpdate::Done { text } => {
+                        self.work.close_thinking(now);
                         if !text.is_empty() {
                             self.work.answer = text.clone();
+                            if !self
+                                .work
+                                .activity
+                                .iter()
+                                .any(|entry| matches!(entry, WorkEntry::Prose(_)))
+                            {
+                                self.work.activity.push(WorkEntry::Prose(text.clone()));
+                            }
                         }
                     }
                     AgentUpdate::Tool {
@@ -779,17 +989,7 @@ impl EditorState {
                         if !said.is_empty() {
                             self.work.status = said;
                         }
-                        match self.work.steps.iter_mut().find(|step| step.id == *id) {
-                            Some(step) => {
-                                step.text = text.clone();
-                                step.state = state;
-                            }
-                            None => self.work.steps.push(Step {
-                                id: id.clone(),
-                                text: text.clone(),
-                                state,
-                            }),
-                        }
+                        self.work.push_tool(id.clone(), state, text.clone(), now);
                     }
                     AgentUpdate::Other { .. } => {}
                 }
@@ -1179,6 +1379,8 @@ impl EditorState {
         }
         self.work.started = None;
         self.work.request = None;
+        self.work.thinking.clear();
+        self.work.activity.clear();
         self.agent_focus.clear();
         self.agent_clips.clear();
     }

@@ -1,7 +1,7 @@
 //! `look`: which reading its arguments ask for, refused where they do not go together, and
 //! what it reads beside the project: the catalog's effects and clip properties, and fonts.
 
-use super::tools::{input, CutsWith, EyeWith, LookInput, Toggle};
+use super::tools::{input, strip_top_level_nulls, CutsWith, EyeWith, LookInput, Toggle};
 use super::{catalog, program, MAX_LOOK_FRAMES, MAX_SHEET_FRAMES};
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
 use kerf_lang::{print_document, PrintOptions};
@@ -20,6 +20,7 @@ const MAX_FOUND_PROPERTIES: usize = 6;
 
 impl KerfMcpRouter {
     pub(crate) fn look(&self, arguments: Value) -> Result<Value, McpError> {
+        let arguments = strip_top_level_nulls(arguments);
         let preset_only = arguments.as_object().is_some_and(|o| o.len() == 1);
         let beside_eye = arguments.as_object().is_some_and(|given| {
             given.keys().all(|name| {

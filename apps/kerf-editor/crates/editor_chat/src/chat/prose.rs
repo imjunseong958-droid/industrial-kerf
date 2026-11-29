@@ -8,41 +8,78 @@ use super::ChatView;
 use editor_session::commands::RevealPicture;
 use editor_ui::selectable;
 use editor_ui::theme::{self, text};
+use editor_ui::ui;
 use gpui::{div, prelude::*, px, AnyElement, App, ElementId, FontWeight, Rgba, TextRun};
+
+/// Match a markdown ordered list item ("1. item", "12. item") returning the
+/// number label and item body.
+fn ordered_item(line: &str) -> Option<(&str, &str)> {
+    let dot = line.find(". ")?;
+    let number = &line[..dot];
+    (!number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| (&line[..=dot], line[dot + 2..].trim_start()))
+}
+
+/// True for a markdown thematic break ("---", "***", "___").
+fn is_rule(line: &str) -> bool {
+    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.len() >= 3
+        && (compact.bytes().all(|b| b == b'-')
+            || compact.bytes().all(|b| b == b'*')
+            || compact.bytes().all(|b| b == b'_'))
+}
 
 impl ChatView {
     /// What Kerf said, set for reading: paragraphs (their line breaks kept),
-    /// lists, headings and code, with bold, code and timecode links inline.
-    /// Its words can be chosen with the pointer as one run, `key`'s.
+    /// unordered and ordered lists, blockquotes, rules, headings and code,
+    /// with bold, code and timecode links inline. Its words can be chosen with
+    /// the pointer as one run, `key`'s.
     pub(super) fn prose(&self, words: &str, key: &str, ink: Rgba, cx: &App) -> gpui::Div {
         let mut column = div().flex().flex_col().gap(px(theme::space::S8));
-        let mut code: Option<Vec<String>> = None;
+        let mut code: Option<(Option<String>, Vec<String>)> = None;
         let mut paragraph: Vec<String> = Vec::new();
         // The pieces so far, and whether the last was a list's item.
         let mut piece = 0usize;
         let mut listing = false;
         for line in words.lines() {
-            if line.trim_start().starts_with("```") {
+            if let Some(fence) = line.trim_start().strip_prefix("```") {
                 match code.take() {
-                    Some(lines) => {
-                        column = column.child(self.code_block(key, piece, lines));
+                    Some((lang, lines)) => {
+                        column = column.child(self.code_block(key, piece, lang, lines));
                         piece += 1;
                     }
                     None => {
                         column = self.flush(column, key, &mut piece, &mut paragraph, ink, cx);
-                        code = Some(Vec::new());
+                        let lang = fence.trim();
+                        code = Some(((!lang.is_empty()).then(|| lang.to_owned()), Vec::new()));
                     }
                 }
                 listing = false;
                 continue;
             }
-            if let Some(lines) = code.as_mut() {
+            if let Some((_, lines)) = code.as_mut() {
                 lines.push(line.to_owned());
                 continue;
             }
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 column = self.flush(column, key, &mut piece, &mut paragraph, ink, cx);
+                listing = false;
+            } else if is_rule(trimmed) {
+                column = self.flush(column, key, &mut piece, &mut paragraph, ink, cx);
+                column = column.child(div().w_full().h(px(1.0)).my(px(2.0)).bg(theme::line()));
+                listing = false;
+            } else if let Some(quoted) = trimmed.strip_prefix("> ") {
+                column = self.flush(column, key, &mut piece, &mut paragraph, ink, cx);
+                column = column.child(
+                    div()
+                        .pl(px(10.0))
+                        .py(px(2.0))
+                        .border_l_2()
+                        .border_color(theme::line2())
+                        .child(self.rich(key, piece, "\n\n", quoted, theme::ink2(), cx)),
+                );
+                piece += 1;
                 listing = false;
             } else if let Some(item) = trimmed
                 .strip_prefix("- ")
@@ -55,6 +92,28 @@ impl ChatView {
                         .flex()
                         .gap(px(theme::space::S8))
                         .child(theme::reading(div()).text_color(theme::ink3()).child("•"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(self.rich(key, piece, before, item, ink, cx)),
+                        ),
+                );
+                piece += 1;
+                listing = true;
+            } else if let Some((number, item)) = ordered_item(trimmed) {
+                column = self.flush(column, key, &mut piece, &mut paragraph, ink, cx);
+                let before = if listing { "\n" } else { "\n\n" };
+                column = column.child(
+                    div()
+                        .flex()
+                        .gap(px(theme::space::S8))
+                        .child(
+                            theme::type_style(div(), text::TIMECODE)
+                                .pt(px(3.0))
+                                .text_color(theme::ink3())
+                                .child(number.to_owned()),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -77,6 +136,7 @@ impl ChatView {
                     .collect();
                 column = column.child(
                     theme::type_style(div(), text::TITLE)
+                        .when(piece > 0, |h| h.pt(px(theme::space::S4)))
                         .text_color(theme::ink())
                         .child(selectable::selectable(
                             &self.selections,
@@ -96,8 +156,8 @@ impl ChatView {
                 listing = false;
             }
         }
-        if let Some(lines) = code {
-            column = column.child(self.code_block(key, piece, lines));
+        if let Some((lang, lines)) = code {
+            column = column.child(self.code_block(key, piece, lang, lines));
             piece += 1;
         }
         self.flush(column, key, &mut piece, &mut paragraph, ink, cx)
@@ -200,19 +260,45 @@ impl ChatView {
             .into_any_element()
     }
 
-    /// Code Kerf wrote, in mono on the well: piece `piece` of `key`'s run.
-    fn code_block(&self, key: &str, piece: usize, lines: Vec<String>) -> gpui::Div {
-        theme::type_style(div(), text::TIMECODE)
-            .p(px(10.0))
-            .rounded(px(theme::radius::CONTROL))
+    /// Code Kerf wrote, in mono on the well with a subtle hairline frame and
+    /// optional language label: piece `piece` of `key`'s run.
+    fn code_block(
+        &self,
+        key: &str,
+        piece: usize,
+        lang: Option<String>,
+        lines: Vec<String>,
+    ) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .rounded(px(theme::radius::CARD))
             .bg(theme::well())
-            .text_color(theme::ink2())
-            .child(selectable::selectable(
-                &self.selections,
-                ElementId::Name(format!("{key}-{piece}").into()),
-                key.to_owned(),
-                piece,
-                lines.join("\n"),
-            ))
+            .border_1()
+            .border_color(theme::line())
+            .overflow_hidden()
+            .when_some(lang, |card, lang| {
+                card.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .border_b_1()
+                        .border_color(theme::line())
+                        .bg(theme::chrome())
+                        .child(ui::label(lang, text::MONO_SMALL, theme::ink3())),
+                )
+            })
+            .child(
+                theme::type_style(div(), text::TIMECODE)
+                    .p(px(10.0))
+                    .text_color(theme::ink2())
+                    .child(selectable::selectable(
+                        &self.selections,
+                        ElementId::Name(format!("{key}-{piece}").into()),
+                        key.to_owned(),
+                        piece,
+                        lines.join("\n"),
+                    )),
+            )
     }
 }

@@ -270,7 +270,7 @@ pub(super) struct LookInput {
     pub(super) area: Option<String>,
     /// A media id from the document.
     pub(super) media: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_or_many_strings")]
     #[schemars(
         length(min = 1, max = MAX_LOOK_FRAMES),
         description = format!("Frames to see: media positions with `media`, otherwise sequence positions. {TIME} {ANCHORS}")
@@ -603,14 +603,14 @@ pub(super) struct EditInput {
     #[serde(rename = "restoreTake")]
     pub(super) restore_take: Option<RestoreInput>,
     /// Media that still name a recipe file (`recipe=`), to carry into the document: each recipe's `render`, `generate` and `join` lines are written as steps under its media, files named from the project's folder, and `recipe=` comes off its line. Its takes stay, and those made from the recipe as it stands are not asked for again; the answer's `carried` says how many (`takesHeld`) and what did not come with it (`notes`). The lines are first in the edit's script, so the `script` of the same edit can change the steps (`step <media> set <n> …`). A recipe with a `run` line cannot be carried, a document naming no program: its program is set up in the person's own generation file, and a `generate` step asks it.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_or_many_strings")]
     #[schemars(length(min = 1))]
     pub(super) carry: Vec<String>,
     /// Lines to add to the project's cast file, each `cast <name> "<who or what it is>" [ref=<picture> …]` or `style <name> "<how a shot looks>"`, for who and what a step of this edit shows that `look`'s `cast` and `styles` have not. They are written at once, since adding one asks for no shot again; one the file has is the person's to change, and is refused.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_or_many_strings")]
     pub(super) cast: Vec<String>,
     /// Sequence positions to read scopes at once the edit is made, as `look` with `scopes` reads them: the answer's `scopes` has a reading for each, with `before`, what was read there before the edit. A grade and its numbers in one call.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_or_many_strings")]
     #[schemars(length(max = MAX_LOOK_FRAMES))]
     pub(super) scopes: Vec<String>,
 }
@@ -638,12 +638,32 @@ pub(super) struct RenderInput {
     pub(super) handoff: Option<String>,
 }
 
+/// A list of strings, or a single string taken as a one-element list, or null as empty.
+fn one_or_many_strings<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    match Value::deserialize(deserializer)? {
+        Value::Null => Ok(Vec::new()),
+        Value::String(one) => Ok(vec![one]),
+        other => Vec::<String>::deserialize(other).map_err(serde::de::Error::custom),
+    }
+}
+
+/// Remove top-level `null` entries from a tool argument object so models that
+/// explicitly pass `null` for unused optional fields (including `bool`, `Vec`,
+/// and `BTreeMap` defaults) do not trigger spurious `INVALID_ARGUMENTS` errors.
+pub(crate) fn strip_top_level_nulls(arguments: Value) -> Value {
+    match arguments {
+        Value::Null => json!({}),
+        Value::Object(mut fields) => {
+            fields.retain(|_, value| !value.is_null());
+            Value::Object(fields)
+        }
+        other => other,
+    }
+}
+
 pub(crate) fn input<T: DeserializeOwned>(arguments: Value) -> Result<T, McpError> {
-    let arguments = if arguments.is_null() {
-        json!({})
-    } else {
-        arguments
-    };
-    serde_json::from_value(arguments)
+    serde_json::from_value(strip_top_level_nulls(arguments))
         .map_err(|error| McpError::new(McpCode::InvalidArguments, error.to_string()))
 }
