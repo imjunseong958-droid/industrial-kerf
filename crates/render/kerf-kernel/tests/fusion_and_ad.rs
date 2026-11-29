@@ -499,3 +499,236 @@ fn dual_ad_autograde_recovers_cdl_grade_and_handles_edge_cases() {
         );
     }
 }
+
+#[test]
+fn stacked_lumetri_cancels_color_gauge_and_new_algebraic_rules_fold() {
+    use kerf_kernel::fusion::{
+        eval_fused_at, LUMETRI_CONTRAST, LUMETRI_CREATIVE, LUMETRI_FADED, LUMETRI_SAT,
+        LUMETRI_TONE, LUMETRI_VIGNETTE, LUMETRI_WHEELS,
+    };
+
+    // A Lumetri look+wheels followed by PhotoFilter, AscCdl, and Vignette cancels ALL intermediate
+    // sRGB <-> linear transfers (3 boundaries × 3 channels = 9 gauge cancellations) and compiles
+    // into one single compute shader with only 3 entry `lin_to_srgb` and 3 exit `srgb_to_lin`.
+    let kinds = [
+        OpKind::Lumetri {
+            flags: LUMETRI_TONE | LUMETRI_CONTRAST | LUMETRI_SAT | LUMETRI_WHEELS,
+            look: 1,
+        },
+        OpKind::PhotoFilter,
+        OpKind::AscCdl,
+        OpKind::Vignette { round_sign: 1 },
+    ];
+    let compiled = compile_fused(&kinds);
+    assert!(
+        compiled.stats.gauge_cancellations >= 9,
+        "expected >= 9 gauge cancellations across Lumetri + PhotoFilter + AscCdl + Vignette, got {:?}",
+        compiled.stats
+    );
+    let fn_start = compiled.wgsl.find("fn fused(").expect("fused entry");
+    let body = &compiled.wgsl[fn_start..];
+    assert_eq!(
+        body.matches("lin_to_srgb(").count(),
+        3,
+        "expected exactly 3 lin_to_srgb calls:\n{body}"
+    );
+    assert_eq!(
+        body.matches("srgb_to_lin(").count(),
+        3,
+        "expected exactly 3 srgb_to_lin calls:\n{body}"
+    );
+
+    // Consecutive Lumetri grades still fuse into one single GPU dispatch (zero intermediate VRAM
+    // round-trip) while preserving the exact inter-grade sRGB boundary for bit-for-bit nested
+    // sequence associativity across GPU backends.
+    let stacked_lumetri = compile_fused(&[
+        OpKind::Lumetri {
+            flags: LUMETRI_TONE | LUMETRI_CONTRAST | LUMETRI_SAT | LUMETRI_WHEELS,
+            look: 1,
+        },
+        OpKind::Lumetri {
+            flags: LUMETRI_FADED | LUMETRI_CREATIVE | LUMETRI_WHEELS,
+            look: 2,
+        },
+        OpKind::Lumetri {
+            flags: LUMETRI_SAT | LUMETRI_VIGNETTE | LUMETRI_WHEELS,
+            look: 7,
+        },
+    ]);
+    let s_start = stacked_lumetri.wgsl.find("fn fused(").expect("fused entry");
+    let s_body = &stacked_lumetri.wgsl[s_start..];
+    assert_eq!(
+        s_body.matches("lin_to_srgb(").count(),
+        9,
+        "expected exact inter-Lumetri sRGB boundaries (3 × 3):\n{s_body}"
+    );
+
+    // Stronger IR algebraic rules: nested power cancellation, constant reassociation, (x*c)/c -> x.
+    let (graph, roots) = Graph::trace(|| {
+        let x = Graph::input("x").max(Num::lit(0.0));
+        let pow_id = x.pow(2.4).pow(1.0 / 2.4);
+        let mul_div = (pow_id * Num::lit(3.5)) / Num::lit(3.5);
+        let reassoc = (mul_div + Num::lit(2.0)) + Num::lit(-2.0);
+        vec![reassoc]
+    });
+    let (wgsl_body, _, stats) = graph.emit_wgsl_body(&roots, "");
+    assert_eq!(
+        stats.live_nodes, 1,
+        "expected only max(x, 0.0) live after power/mul-div/reassoc folds:\n{wgsl_body}"
+    );
+
+    // Verify `eval_fused_at` matches sequential evaluation for Lumetri + Vignette + Extract +
+    // PhotoFilter + Unmult.
+    let ops = [
+        PixelOp::Lumetri {
+            ge: [1.05, 1.0, 0.96],
+            b0: -0.02,
+            w0: 0.98,
+            sh_k: 0.1,
+            hl_k: -0.08,
+            contrast: 0.25,
+            faded: 0.15,
+            sat: 1.15,
+            vib: 0.2,
+            creative_on: true,
+            st_k: [0.02, -0.01, 0.03],
+            ht_k: [-0.01, 0.02, 0.01],
+            vignette_on: true,
+            va: -1.5,
+            vmid: 0.5,
+            vfeather: 0.5,
+            vround_aspect: 1.2,
+            look: 1,
+            look_k: 0.6,
+            wheels: Some([[0.02, -0.01, 0.01], [0.0, 0.01, -0.01], [0.05, 0.0, -0.04]]),
+        },
+        PixelOp::Vignette {
+            amount: 0.3,
+            midpoint: 0.45,
+            roundness: 0.2,
+            feather: 0.5,
+            target: [0.0, 0.0, 0.0],
+        },
+        PixelOp::PhotoFilter {
+            told: PhotoFilter {
+                color: [0.95, 0.7, 0.4],
+                density: 0.35,
+                keep: 1.0,
+            },
+        },
+        PixelOp::Unmult {
+            told: Unmult {
+                white: 0.0,
+                start: 0.05,
+                width: 0.4,
+                decontaminate: 1.0,
+                clip: 1.0,
+            },
+        },
+    ];
+    let p = [0.32f32, 0.41, 0.24, 0.85];
+    let fused = eval_fused_at(p, &ops, [40.0, 22.0], [160.0, 90.0]);
+    let mut seq = p;
+    for op in &ops {
+        seq = eval_fused_at(seq, &[*op], [40.0, 22.0], [160.0, 90.0]);
+    }
+    for ch in 0..4 {
+        assert!(
+            (fused[ch] - seq[ch]).abs() < 1e-5,
+            "channel {ch}: fused={} seq={}",
+            fused[ch],
+            seq[ch]
+        );
+    }
+}
+
+#[test]
+fn sliced_ot_autograde_recovers_chromatic_cdl_on_unpaired_clouds() {
+    use kerf_kernel::autograde::{
+        extract_srgb_palette, extract_srgb_samples, solve_cdl_match_sliced_ot,
+        solve_cdl_match_srgb, CdlGrade,
+    };
+
+    // Construct a diverse 3D sRGB cloud containing opposite-hue pairs with IDENTICAL luma
+    // (where 1D luma-band palette averaging collapses chroma toward grey, while 3D Sliced
+    // Wasserstein OT preserves full chromatic variance across R, G, B, R-G, and Y-B axes).
+    let mut src = Vec::with_capacity(192);
+    for i in 0..192usize {
+        let l = 0.12 + 0.72 * ((i / 6) as f32 / 31.0);
+        let phase = i % 6;
+        let (dr, dg, db) = match phase {
+            0 => (0.22, -0.07, 0.02),
+            1 => (-0.22, 0.07, -0.02),
+            2 => (0.04, 0.10, -0.26),
+            3 => (-0.04, -0.10, 0.26),
+            4 => (0.16, -0.02, -0.18),
+            _ => (-0.16, 0.02, 0.18),
+        };
+        src.push([
+            (l + dr).clamp(0.02, 0.96),
+            (l + dg).clamp(0.02, 0.96),
+            (l + db).clamp(0.02, 0.96),
+        ]);
+    }
+
+    // Pure chromatic grade (strong split slope + offset + saturation boost) applied to a
+    // SHUFFLED copy of `src` so there is NO 1-to-1 sample pairing.
+    let truth = CdlGrade {
+        slope: [1.16, 0.96, 0.84],
+        offset: [0.03, -0.01, 0.04],
+        power: [0.92, 1.04, 1.12],
+        saturation: 1.45,
+    };
+    let mut dst: Vec<[f32; 3]> = src.iter().map(|&c| truth.apply_srgb(c)).collect();
+    dst.reverse(); // completely unpaired
+
+    let ot = solve_cdl_match_sliced_ot(&src, &dst, 40);
+    assert!(ot.converged, "expected Sliced OT convergence: {ot:?}");
+    assert!(
+        ot.after_rms < 5e-3,
+        "expected Sliced OT SW2 RMS < 5e-3, got {ot:?}"
+    );
+
+    // Measure actual per-pixel 3D sRGB RMS against ground-truth graded pixels and compare
+    // against legacy 1D luma-band palette matching on the exact same RGBA frames.
+    let to_rgba = |pts: &[[f32; 3]]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(pts.len() * 4);
+        for &c in pts {
+            out.push((c[0] * 255.0).round() as u8);
+            out.push((c[1] * 255.0).round() as u8);
+            out.push((c[2] * 255.0).round() as u8);
+            out.push(255);
+        }
+        out
+    };
+    let src_rgba = to_rgba(&src);
+    let dst_rgba = to_rgba(&dst);
+    let pal_s = extract_srgb_palette(&src_rgba, 24);
+    let pal_t = extract_srgb_palette(&dst_rgba, 24);
+    let legacy = solve_cdl_match_srgb(&pal_s, &pal_t, 40);
+
+    let pixel_rms = |grade: CdlGrade| -> f32 {
+        let mut sq = 0.0f64;
+        for &s in &src {
+            let expected = truth.apply_srgb(s);
+            let got = grade.apply_srgb(s);
+            for k in 0..3 {
+                let d = f64::from(got[k] - expected[k]);
+                sq += d * d;
+            }
+        }
+        (sq / (3 * src.len()) as f64).sqrt() as f32
+    };
+    let ot_err = pixel_rms(ot.grade);
+    let legacy_err = pixel_rms(legacy.grade);
+    assert!(
+        ot_err < 0.015 && ot_err * 2.0 < legacy_err,
+        "expected Sliced OT ({ot_err:.4}) to beat 1D luma palette ({legacy_err:.4}) by >2x"
+    );
+
+    // Sample extractor skips transparent pixels and caps sample count cleanly.
+    let mut mixed = src_rgba.clone();
+    mixed.extend_from_slice(&[255, 0, 0, 0, 0, 255, 0, 10]);
+    let samples = extract_srgb_samples(&mixed, 64);
+    assert_eq!(samples.len(), 64);
+}

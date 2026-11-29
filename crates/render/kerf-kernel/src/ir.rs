@@ -181,6 +181,16 @@ impl Graph {
             Op::Lit(v) => *v <= 1.0,
             Op::Min(a, b) => self.is_at_most_one(*a) || self.is_at_most_one(*b),
             Op::Max(a, b) => self.is_at_most_one(*a) && self.is_at_most_one(*b),
+            Op::Mul(a, b) => {
+                self.is_non_negative(*a)
+                    && self.is_at_most_one(*a)
+                    && self.is_non_negative(*b)
+                    && self.is_at_most_one(*b)
+            }
+            Op::PowConst(a, p) => *p >= 0.0 && self.is_non_negative(*a) && self.is_at_most_one(*a),
+            Op::Pow(a, b) => {
+                self.is_non_negative(*a) && self.is_at_most_one(*a) && self.is_non_negative(*b)
+            }
             Op::LinearToSrgb(a) | Op::SrgbToLinear(a) => self.is_at_most_one(*a),
             Op::SelectAtMost { yes, no, .. } => {
                 self.is_at_most_one(*yes) && self.is_at_most_one(*no)
@@ -220,6 +230,41 @@ impl Graph {
         if self.as_lit(b) == Some(0.0) {
             self.stats.algebraic_rewrites += 1;
             return Sym(a);
+        }
+        if matches!(self.nodes[a as usize], Op::Neg(x) if x == b)
+            || matches!(self.nodes[b as usize], Op::Neg(x) if x == a)
+        {
+            self.stats.algebraic_rewrites += 1;
+            return self.lit(0.0);
+        }
+        // Reassociate `(x + c1) + c2 -> x + (c1 + c2)`.
+        if let Some(c2) = self.as_lit(b)
+            && let Op::Add(l, r) = self.nodes[a as usize]
+        {
+            if let Some(c1) = self.as_lit(r) {
+                self.stats.algebraic_rewrites += 1;
+                let c = self.lit(c1 + c2).0;
+                return self.add(l, c);
+            }
+            if let Some(c1) = self.as_lit(l) {
+                self.stats.algebraic_rewrites += 1;
+                let c = self.lit(c1 + c2).0;
+                return self.add(r, c);
+            }
+        }
+        if let Some(c1) = self.as_lit(a)
+            && let Op::Add(l, r) = self.nodes[b as usize]
+        {
+            if let Some(c2) = self.as_lit(r) {
+                self.stats.algebraic_rewrites += 1;
+                let c = self.lit(c1 + c2).0;
+                return self.add(l, c);
+            }
+            if let Some(c2) = self.as_lit(l) {
+                self.stats.algebraic_rewrites += 1;
+                let c = self.lit(c1 + c2).0;
+                return self.add(r, c);
+            }
         }
         let (x, y) = if a <= b { (a, b) } else { (b, a) };
         self.intern_node(Op::Add(x, y))
@@ -264,6 +309,52 @@ impl Graph {
             self.stats.algebraic_rewrites += 1;
             return Sym(a);
         }
+        // Cancel `(x / c) * c -> x` for non-zero constant `c`.
+        if let Some(c) = self.as_lit(b)
+            && c != 0.0
+            && let Op::Div(num, den) = self.nodes[a as usize]
+            && self.as_lit(den) == Some(c)
+        {
+            self.stats.algebraic_rewrites += 1;
+            return Sym(num);
+        }
+        if let Some(c) = self.as_lit(a)
+            && c != 0.0
+            && let Op::Div(num, den) = self.nodes[b as usize]
+            && self.as_lit(den) == Some(c)
+        {
+            self.stats.algebraic_rewrites += 1;
+            return Sym(num);
+        }
+        // Reassociate `(x * c1) * c2 -> x * (c1 * c2)`.
+        if let Some(c2) = self.as_lit(b)
+            && let Op::Mul(l, r) = self.nodes[a as usize]
+        {
+            if let Some(c1) = self.as_lit(r) {
+                self.stats.algebraic_rewrites += 1;
+                let c = self.lit(c1 * c2).0;
+                return self.mul(l, c);
+            }
+            if let Some(c1) = self.as_lit(l) {
+                self.stats.algebraic_rewrites += 1;
+                let c = self.lit(c1 * c2).0;
+                return self.mul(r, c);
+            }
+        }
+        if let Some(c1) = self.as_lit(a)
+            && let Op::Mul(l, r) = self.nodes[b as usize]
+        {
+            if let Some(c2) = self.as_lit(r) {
+                self.stats.algebraic_rewrites += 1;
+                let c = self.lit(c1 * c2).0;
+                return self.mul(l, c);
+            }
+            if let Some(c2) = self.as_lit(l) {
+                self.stats.algebraic_rewrites += 1;
+                let c = self.lit(c1 * c2).0;
+                return self.mul(r, c);
+            }
+        }
         let (x, y) = if a <= b { (a, b) } else { (b, a) };
         self.intern_node(Op::Mul(x, y))
     }
@@ -286,6 +377,20 @@ impl Graph {
         {
             self.stats.algebraic_rewrites += 1;
             return self.lit(0.0);
+        }
+        // Cancel `(x * c) / c -> x` for non-zero constant `c`.
+        if let Some(c) = self.as_lit(b)
+            && c != 0.0
+            && let Op::Mul(l, r) = self.nodes[a as usize]
+        {
+            if self.as_lit(r) == Some(c) {
+                self.stats.algebraic_rewrites += 1;
+                return Sym(l);
+            }
+            if self.as_lit(l) == Some(c) {
+                self.stats.algebraic_rewrites += 1;
+                return Sym(r);
+            }
         }
         self.intern_node(Op::Div(a, b))
     }
@@ -399,6 +504,19 @@ impl Graph {
             self.stats.algebraic_rewrites += 1;
             return self.mul(a, a);
         }
+        // Compose nested constant powers `(x^q)^p -> x^(q*p)` for `x >= 0`.
+        if let Op::PowConst(inner, q) = self.nodes[a as usize]
+            && self.is_non_negative(inner)
+        {
+            let combined = q * p;
+            if combined.is_finite() {
+                self.stats.algebraic_rewrites += 1;
+                if (combined - 1.0).abs() < 1e-6 {
+                    return Sym(inner);
+                }
+                return self.pow_const(inner, combined);
+            }
+        }
         self.intern_node(Op::PowConst(a, p))
     }
 
@@ -457,6 +575,15 @@ impl Graph {
         self.intern_node(Op::LinearToSrgb(a))
     }
 
+    fn linear_to_srgb_exact(&mut self, a: u32) -> Sym {
+        self.stats.raw_ops += 1;
+        if let Some(x) = self.as_lit(a) {
+            self.stats.folded_constants += 1;
+            return self.lit(x.linear_to_srgb());
+        }
+        self.intern_node(Op::LinearToSrgb(a))
+    }
+
     fn srgb_to_linear(&mut self, a: u32) -> Sym {
         self.stats.raw_ops += 1;
         if let Some(x) = self.as_lit(a) {
@@ -476,6 +603,14 @@ impl Graph {
     fn select_at_most(&mut self, lhs: u32, rhs: u32, yes: u32, no: u32) -> Sym {
         self.stats.raw_ops += 1;
         if yes == no {
+            self.stats.algebraic_rewrites += 1;
+            return Sym(yes);
+        }
+        if lhs == rhs {
+            self.stats.algebraic_rewrites += 1;
+            return Sym(yes);
+        }
+        if self.as_lit(lhs) == Some(0.0) && self.is_non_negative(rhs) {
             self.stats.algebraic_rewrites += 1;
             return Sym(yes);
         }
@@ -660,6 +795,9 @@ impl Num for Sym {
     }
     fn linear_to_srgb(self) -> Self {
         ACTIVE.with(|cell| cell.borrow_mut().linear_to_srgb(self.0))
+    }
+    fn linear_to_srgb_exact(self) -> Self {
+        ACTIVE.with(|cell| cell.borrow_mut().linear_to_srgb_exact(self.0))
     }
     fn srgb_to_linear(self) -> Self {
         ACTIVE.with(|cell| cell.borrow_mut().srgb_to_linear(self.0))

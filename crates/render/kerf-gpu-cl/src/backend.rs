@@ -392,6 +392,7 @@ impl DeviceInterface for Device {
             held: Held::new(&self.shared, desc.size as usize),
             shared: self.shared.clone(),
             mapped: Mutex::new(desc.mapped_at_creation.then_some(Mapped::ToWrite)),
+            read_scratch: Mutex::new(Vec::new()),
         })))
     }
 
@@ -607,12 +608,23 @@ impl QueueInterface for Queue {
                 .report("a write that does not fit its texture or its bytes");
             return;
         };
-        for span in rows.spans() {
-            self.write(
-                &inner.held,
-                span.texture,
-                &data[span.other..span.other + span.bytes],
-            );
+        let spans = rows.spans();
+        if spans.len() > 1 && rows.texture_step == rows.bytes {
+            // Pack strided host rows into one contiguous buffer so PCIe upload is a single
+            // blocking write instead of up to thousands of per-row blocking round-trips.
+            let mut packed = Vec::with_capacity(rows.bytes * rows.count);
+            for span in &spans {
+                packed.extend_from_slice(&data[span.other..span.other + span.bytes]);
+            }
+            self.write(&inner.held, rows.texture, &packed);
+        } else {
+            for span in spans {
+                self.write(
+                    &inner.held,
+                    span.texture,
+                    &data[span.other..span.other + span.bytes],
+                );
+            }
         }
     }
 
@@ -736,6 +748,9 @@ struct BufferInner {
     /// None where the device had no memory for it.
     held: Option<Arc<Held>>,
     mapped: Mutex<Option<Mapped>>,
+    /// Reusable host readback buffer kept across pooled staging frames to avoid repeated
+    /// multi-megabyte mmap/page-fault/munmap cycles on 4K readback.
+    read_scratch: Mutex<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -765,7 +780,11 @@ impl BufferInterface for Buffer {
                 if from > to || to > held.bytes {
                     Err("a map past the end of its buffer".to_owned())
                 } else {
-                    let mut bytes = vec![0u8; to - from];
+                    let len = to - from;
+                    let mut bytes = std::mem::take(&mut *lock(&inner.read_scratch));
+                    if bytes.len() != len {
+                        bytes.resize(len, 0);
+                    }
                     let cl = lock(&inner.shared.cl);
                     let memory = lock(&held.memory);
                     // The queue runs in order, so this waits for all that was submitted before.
@@ -785,7 +804,10 @@ impl BufferInterface for Buffer {
                             });
                             Ok(())
                         }
-                        Err(error) => Err(format!("a buffer did not come back: {error}")),
+                        Err(error) => {
+                            *lock(&inner.read_scratch) = bytes;
+                            Err(format!("a buffer did not come back: {error}"))
+                        }
                     }
                 }
             }
@@ -821,24 +843,31 @@ impl BufferInterface for Buffer {
             None => Vec::new(),
         };
         let writes = matches!(mapped.as_ref(), Some(Mapped::ToWrite));
+        let recycle = (!writes && !bytes.is_empty()).then(|| self.0.clone());
         Ok(DispatchBufferMappedRange::custom(MappedRange {
             bytes,
             into: writes.then(|| (self.0.clone(), sub_range.start as usize)),
+            recycle,
         }))
     }
 
     fn unmap(&self) {
-        *lock(&self.0.mapped) = None;
+        if let Some(Mapped::Read { bytes, .. }) = lock(&self.0.mapped).take()
+            && !bytes.is_empty()
+        {
+            *lock(&self.0.read_scratch) = bytes;
+        }
     }
 
     fn destroy(&self) {}
 }
 
 /// A view of a mapped buffer: bytes of its own, which go up as it is let go where the mapping
-/// is one to write through.
+/// is one to write through, or return to the buffer's scratch pool when read-only.
 struct MappedRange {
     bytes: Vec<u8>,
     into: Option<(Arc<BufferInner>, usize)>,
+    recycle: Option<Arc<BufferInner>>,
 }
 
 impl std::fmt::Debug for MappedRange {
@@ -867,14 +896,20 @@ impl BufferMappedRangeInterface for MappedRange {
 
 impl Drop for MappedRange {
     fn drop(&mut self) {
-        let Some((buffer, at)) = self.into.take() else {
-            return;
-        };
-        if let Some(held) = &buffer.held {
-            Queue {
-                shared: buffer.shared.clone(),
+        if let Some((buffer, at)) = self.into.take() {
+            if let Some(held) = &buffer.held {
+                Queue {
+                    shared: buffer.shared.clone(),
+                }
+                .write(held, at, &self.bytes);
             }
-            .write(held, at, &self.bytes);
+            return;
+        }
+        if let Some(buffer) = self.recycle.take() {
+            let bytes = std::mem::take(&mut self.bytes);
+            if !bytes.is_empty() {
+                *lock(&buffer.read_scratch) = bytes;
+            }
         }
     }
 }

@@ -805,6 +805,11 @@ impl Gpu {
         w > 0 && h > 0 && w <= most && h <= most
     }
 
+    /// Maximum 2D texture side supported by this device.
+    pub fn max_texture_dimension(&self) -> u32 {
+        self.device.limits().max_texture_dimension_2d
+    }
+
     /// Start a frame.
     pub fn frame(&self) -> Frame<'_> {
         self.kept().tick();
@@ -816,6 +821,7 @@ impl Gpu {
                     label: Some("kerf-frame"),
                 }),
             working: HashMap::new(),
+            working_r32: HashMap::new(),
             used: Vec::new(),
             used_buffers: Vec::new(),
             fields_to_keep: Vec::new(),
@@ -917,6 +923,8 @@ pub struct Frame<'a> {
     /// Pictures free for this frame's later commands, which run after everything recorded before
     /// them.
     working: HashMap<(u32, u32), Vec<Picture>>,
+    /// Free `R32Float` depth textures reusable across chunked depth passes in this frame.
+    working_r32: HashMap<(u32, u32), Vec<wgpu::Texture>>,
     /// Every texture the frame holds, to give back when it is submitted.
     used: Vec<(TextureKey, wgpu::Texture)>,
     /// Every working buffer it holds, the same way.
@@ -2094,12 +2102,17 @@ impl<'a> Frame<'a> {
         self.copy_out(&target, &buffer, row, (w, h));
         self.used.push((key, target));
         let tight = (w * per_pixel) as usize;
+        let total = tight * h as usize;
         self.submit_and_map(buffer, |data| {
-            let mut out = Vec::with_capacity(tight * h as usize);
-            for line in data.chunks_exact(row as usize) {
-                out.extend_from_slice(&line[..tight]);
+            if row as usize == tight {
+                data[..total].to_vec()
+            } else {
+                let mut out = Vec::with_capacity(total);
+                for line in data.chunks_exact(row as usize) {
+                    out.extend_from_slice(&line[..tight]);
+                }
+                out
             }
-            out
         })
     }
 
@@ -2153,6 +2166,7 @@ impl<'a> Frame<'a> {
     ) -> Option<T> {
         let submission = self.submit();
         self.working.clear();
+        self.working_r32.clear();
         // Its textures are others' to write from here on.
         self.sent.clear();
         self.gpu.give_back(std::mem::take(&mut self.used));

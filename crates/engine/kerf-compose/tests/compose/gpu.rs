@@ -534,6 +534,54 @@ fn what_the_kernels_cannot_draw_goes_to_the_cpu() {
 }
 
 #[test]
+fn hybrid_multi_clip_keeps_gpu_tracks_on_gpu_when_one_clip_is_cpu_only() {
+    if kerf_gpu_missing() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a folder");
+    let media = format!(
+        "kerf 1\nproject name=\"t\"\nmedia m path=\"{}\" rate=24 dur=24f video=320x180\nsequence s1 rate=24 size=320x180 audio=48000\n",
+        footage(dir.path())
+    );
+    let time = Rate::FPS_24.time_of(6);
+    // V1 is GPU-graded footage; V2 is an overlay using a CPU-only effect (`noise.median`).
+    // Hybrid execution keeps the frame on GPU and falls back only V2 to CPU+upload.
+    let hybrid_2d = format!(
+        "{media}  track V1 video\n    clip c1 media=m src=0f at=0f dur=24f\n      fx look.grade.steel-blue@1\n  track V2 video\n    clip c2 gen=solid@1 at=0f dur=24f\n      set color=#ff6622 scale=0.4 x=0.15 y=-0.1 opacity=0.8\n      fx noise.median\n"
+    );
+    // V1+V2 are GPU 3D lit clips; V3 is a CPU-only effected overlay.
+    let hybrid_3d = concat!(
+        "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000\n",
+        "  track V1 video\n    clip w gen=solid@1 at=0f dur=24f\n",
+        "      set color=#c0c0c0 three_d=true scale=0.9 rotate_y=25\n",
+        "  track V2 video\n    clip l gen=light@1 at=0f dur=24f\n",
+        "      set kind=directional x=0.3 y=0.6 z=1\n",
+        "  track V3 video\n    clip ov gen=solid@1 at=0f dur=24f\n",
+        "      set color=#3090ff scale=0.35 x=-0.2 y=0.15 opacity=0.7\n",
+        "      fx noise.median\n",
+    )
+    .to_owned();
+
+    for (name, doc) in [("hybrid 2d", hybrid_2d), ("hybrid 3d", hybrid_3d)] {
+        let gpu = compositor(&doc, Accel::Always, false);
+        let cpu = compositor(&doc, Accel::Never, false);
+        assert!(gpu.draws_on_gpu(time, 1.0), "{name} should stay on GPU");
+        let drawn = gpu
+            .frame_on_gpu(time, 1.0)
+            .unwrap_or_else(|| panic!("{name} gave up on GPU"));
+        let reference = cpu.frame(time, 1.0);
+        let worst = drawn
+            .rgba
+            .iter()
+            .zip(&reference.rgba)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(worst <= 2, "{name}: max channel diff {worst} exceeds 2/255");
+    }
+}
+
+#[test]
 fn small_frames_stay_on_the_cpu_unless_asked() {
     if kerf_gpu_missing() {
         return;

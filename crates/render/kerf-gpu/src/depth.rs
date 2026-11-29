@@ -10,8 +10,11 @@ use super::*;
 const BUFFER_STEP: u64 = 1 << 20;
 /// What a [`Pool`] keeps of buffers between frames.
 const POOL_BUFFER_BYTES: u64 = 768 << 20;
-/// How many clips cross at most, as many as a 1080p picture can stack in the tallest texture.
-pub const MOST_LAYERS: usize = 15;
+/// How many clips cross at most in one single `by_depth` tile-grid pass (matching `MOST_LAYERS` in `by_depth.wgsl`).
+pub const MOST_LAYERS: usize = 32;
+/// Sentinel `clip` id passed to [`Frame::shade_gbuffer`] when multiple opaque meshes are packed
+/// into one Z-buffered G-buffer (`albedo.a = ((clip_id << 3) | hits) as f32`).
+pub const BATCHED_CLIP: u32 = u32::MAX;
 
 /// The kernels of this module, built the first time a frame in depth may need them.
 pub struct Kernels {
@@ -144,6 +147,7 @@ impl Kernels {
                 texture_entry(3),
                 texture_entry(4),
                 buffer_entry(5, true),
+                storage_entry(6, wgpu::TextureFormat::R32Float),
             ],
         });
         let by_depth = pipelines("kerf-by-depth", by_depth_source(), &by_depth_layout);
@@ -363,19 +367,27 @@ pub struct Distance {
     view: wgpu::TextureView,
 }
 
-/// Pictures of clips that cross, one below another, with how far off each is at each pixel.
+/// Pictures of clips that cross, tiled in a `cols × rows` 2D grid, with how far off each is at
+/// each pixel.
 pub struct Layers {
     pictures: Picture,
     depths: wgpu::Texture,
     depths_view: wgpu::TextureView,
+    w: u32,
     h: u32,
+    cols: u32,
+    rows: u32,
     laid: Vec<[u8; 16]>,
 }
 
 /// Where [`Frame::project`] writes how far off a clip is at each pixel.
 #[derive(Clone)]
 pub struct Depths {
+    pub(super) texture: wgpu::Texture,
     pub(super) view: wgpu::TextureView,
+    pub(super) w: u32,
+    pub(super) h: u32,
+    pub(super) first_col: u32,
     pub(super) first_row: u32,
 }
 
@@ -387,11 +399,20 @@ enum DistanceOut<'v> {
 }
 
 impl Layers {
+    fn tile_origin(&self, slot: u32) -> (u32, u32) {
+        ((slot % self.cols) * self.w, (slot / self.cols) * self.h)
+    }
+
     /// Where the next one's depth goes.
     pub fn next_depths(&self) -> Depths {
+        let (first_col, first_row) = self.tile_origin(self.laid.len() as u32);
         Depths {
+            texture: self.depths.clone(),
             view: self.depths_view.clone(),
-            first_row: self.laid.len() as u32 * self.h,
+            w: self.w,
+            h: self.h,
+            first_col,
+            first_row,
         }
     }
 }
@@ -731,7 +752,7 @@ impl Frame<'_> {
         };
         let summed = matches!(clip.back, Some((_, false)));
         let plane = &clip.plane;
-        let mut uniforms = Vec::with_capacity(160);
+        let mut uniforms = Vec::with_capacity(192);
         push_whole(
             &mut uniforms,
             &[
@@ -770,6 +791,10 @@ impl Frame<'_> {
             ]
         });
         push(&mut uniforms, &numbers);
+        push_whole(
+            &mut uniforms,
+            &[depths.map_or(0, |depths| depths.first_col), 0, 0, 0],
+        );
         let buffer = gpu
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -846,35 +871,69 @@ impl Frame<'_> {
         Some(out)
     }
 
-    /// Deferred GPU shading for a 3D mesh G-buffer (`albedo` RGBA32F + `gbuf` `(nx, ny, nz, ahead)`
-    /// RGBA32F), evaluating all scene lights, plane + mesh BVH shadows, and environment IBL on GPU.
+    /// Deferred GPU shading for a tight-cropped 3D mesh G-buffer (`albedo` RGBA32F + `gbuf`
+    /// `(nx, ny, nz, ahead)` RGBA32F) anchored at canvas pixel `origin`, evaluating all scene
+    /// lights, plane + mesh BVH shadows, and environment IBL on GPU.
+    ///
+    /// Uploads `albedo` and `gbuf` directly as read-only textures (avoiding extra VRAM copies).
+    /// Pass [`BATCHED_CLIP`] for `clip` when shading a combined multi-mesh Z-buffered G-buffer.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "deferred mesh shading binds scene, cropped albedo/gbuf images, origin, clip id, canvas size, and optional depth target"
+    )]
     pub fn shade_gbuffer(
         &mut self,
         scene: &Scene,
-        albedo: &Picture,
-        gbuf: &Picture,
+        albedo: &Image,
+        gbuf: &Image,
+        origin: (u32, u32),
         clip: u32,
         size: (u32, u32),
         depths: Option<&Depths>,
     ) -> Option<Picture> {
         let gpu = self.gpu;
         let kernels = gpu.depth_kernels()?;
+        let (aw, ah) = (albedo.w as u32, albedo.h as u32);
+        let albedo_tex = self.upload(
+            WORKING_FORMAT,
+            (aw, ah),
+            bytemuck::cast_slice(&albedo.px),
+            aw * 16,
+        );
+        let gbuf_tex = self.upload(
+            WORKING_FORMAT,
+            (aw, ah),
+            bytemuck::cast_slice(&gbuf.px),
+            aw * 16,
+        );
+        let albedo_view = albedo_tex.create_view(&Default::default());
+        let gbuf_view = gbuf_tex.create_view(&Default::default());
         let own = self.working_buffer(16);
-        let mut uniforms = Vec::with_capacity(176);
+        let mut uniforms = Vec::with_capacity(192);
         push_whole(
             &mut uniforms,
             &[
                 size.0,
                 size.1,
-                albedo.w,
-                albedo.h,
+                aw,
+                ah,
                 clip,
                 u32::from(depths.is_some()),
                 depths.map_or(0, |d| d.first_row),
                 0,
             ],
         );
+        push(
+            &mut uniforms,
+            &[
+                origin.0 as f32,
+                origin.1 as f32,
+                (origin.0 + aw) as f32,
+                (origin.1 + ah) as f32,
+            ],
+        );
         uniforms.resize(176, 0);
+        push_whole(&mut uniforms, &[depths.map_or(0, |d| d.first_col), 0, 0, 0]);
         let buffer = gpu
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -894,7 +953,7 @@ impl Frame<'_> {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&albedo.view),
+                    resource: wgpu::BindingResource::TextureView(&albedo_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -926,7 +985,7 @@ impl Frame<'_> {
                 },
                 wgpu::BindGroupEntry {
                     binding: 9,
-                    resource: wgpu::BindingResource::TextureView(&gbuf.view),
+                    resource: wgpu::BindingResource::TextureView(&gbuf_view),
                 },
             ],
         });
@@ -1114,42 +1173,93 @@ impl Frame<'_> {
         Some(out)
     }
 
-    /// Room for how far off one clip at a time is on a canvas of `(w, h)`.
-    pub fn depths(&mut self, (w, h): (u32, u32)) -> Depths {
+    fn take_r32(&mut self, w: u32, h: u32) -> wgpu::Texture {
+        if let Some(texture) = self.working_r32.get_mut(&(w, h)).and_then(Vec::pop) {
+            return texture;
+        }
         let key = (
             w,
             h,
             wgpu::TextureFormat::R32Float,
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
         );
         let texture = self.gpu.texture(key);
         self.used.push((key, texture.clone()));
+        texture
+    }
+
+    fn release_r32(&mut self, w: u32, h: u32, texture: wgpu::Texture) {
+        self.working_r32.entry((w, h)).or_default().push(texture);
+    }
+
+    /// Room for how far off one clip at a time is on a canvas of `(w, h)`.
+    pub fn depths(&mut self, (w, h): (u32, u32)) -> Depths {
+        let texture = self.take_r32(w, h);
         Depths {
             view: texture.create_view(&Default::default()),
+            texture,
+            w,
+            h,
+            first_col: 0,
             first_row: 0,
         }
     }
 
+    /// Return a standalone [`Depths`] texture for reuse later in the same frame.
+    pub fn release_depths(&mut self, depths: Depths) {
+        self.release_r32(depths.w, depths.h, depths.texture);
+    }
+
     /// Room for `count` clips that cross on a canvas of `(w, h)`.
+    ///
+    /// Stacks vertically while `h * count` fits in the device's max 2D texture dimension, and
+    /// spills across a `cols × rows` 2D tile grid beyond that so up to [`MOST_LAYERS`] (32)
+    /// crossing layers composite in a single exact `by_depth` pass.
     pub fn depth_layers(&mut self, (w, h): (u32, u32), count: u32) -> Layers {
-        let key = (
-            w,
-            h * count,
-            wgpu::TextureFormat::R32Float,
-            wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST,
-        );
-        let depths = self.gpu.texture(key);
-        self.used.push((key, depths.clone()));
+        let max_dim = self.gpu.max_texture_dimension();
+        let max_rows = (max_dim / h.max(1)).max(1);
+        let max_cols = (max_dim / w.max(1)).max(1);
+        let (cols, rows) = if count <= max_rows {
+            (1, count.max(1))
+        } else {
+            let cols = count.div_ceil(max_rows).min(max_cols).max(1);
+            let rows = count.div_ceil(cols).min(max_rows).max(1);
+            (cols, rows)
+        };
+        let depths = self.take_r32(w * cols, h * rows);
         let depths_view = depths.create_view(&Default::default());
         Layers {
-            pictures: self.take(w, h * count),
+            pictures: self.take(w * cols, h * rows),
             depths,
             depths_view,
+            w,
             h,
+            cols,
+            rows,
             laid: Vec::new(),
         }
+    }
+
+    /// Copy a standalone depth buffer (`src`) into the next tile slot of `layers`.
+    pub fn copy_depths(&mut self, layers: &Layers, src: &Depths) {
+        let (x, y) = layers.tile_origin(layers.laid.len() as u32);
+        self.encoder.copy_texture_to_texture(
+            src.texture.as_image_copy(),
+            wgpu::TexelCopyTextureInfo {
+                texture: &layers.depths,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: layers.w,
+                height: layers.h,
+                depth_or_array_layers: 1,
+            },
+        );
     }
 
     /// How far off the next of `layers` is at each pixel, where it was drawn off the GPU:
@@ -1164,16 +1274,13 @@ impl Frame<'_> {
             return;
         }
         let drawn = self.upload(wgpu::TextureFormat::R32Float, (w, h), &bytes, w * 4);
+        let (x, y) = layers.tile_origin(layers.laid.len() as u32);
         self.encoder.copy_texture_to_texture(
             drawn.as_image_copy(),
             wgpu::TexelCopyTextureInfo {
                 texture: &layers.depths,
                 mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: 0,
-                    y: layers.laid.len() as u32 * layers.h,
-                    z: 0,
-                },
+                origin: wgpu::Origin3d { x, y, z: 0 },
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::Extent3d {
@@ -1184,19 +1291,15 @@ impl Frame<'_> {
         );
     }
 
-    /// `picture` as the next of `layers`, which is the row its [`Frame::project`] wrote depth to.
+    /// `picture` as the next of `layers`, which is the tile its [`Frame::project`] wrote depth to.
     pub fn lay(&mut self, layers: &mut Layers, picture: &Picture, opacity: f32, mode: Blend) {
-        let row = layers.laid.len() as u32;
+        let (x, y) = layers.tile_origin(layers.laid.len() as u32);
         self.encoder.copy_texture_to_texture(
             picture.texture.as_image_copy(),
             wgpu::TexelCopyTextureInfo {
                 texture: &layers.pictures.texture,
                 mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: 0,
-                    y: row * layers.h,
-                    z: 0,
-                },
+                origin: wgpu::Origin3d { x, y, z: 0 },
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::Extent3d {
@@ -1214,17 +1317,33 @@ impl Frame<'_> {
     /// `layers` over `canvas`, at each pixel in the order of their depth there, the nearest last.
     /// When `hard`, a pixel along the crossing line belongs wholly to whichever covers more of it.
     pub fn by_depth(&mut self, canvas: Picture, layers: Layers, hard: bool) -> Option<Picture> {
+        self.by_depth_into(canvas, layers, hard, None)
+    }
+
+    /// [`Self::by_depth`], optionally writing each pixel's nearest contributing depth into
+    /// `depth_out` so arbitrarily large crossing runs can be composited in bounded VRAM chunks.
+    pub fn by_depth_into(
+        &mut self,
+        canvas: Picture,
+        layers: Layers,
+        hard: bool,
+        depth_out: Option<&Depths>,
+    ) -> Option<Picture> {
         let gpu = self.gpu;
         let kernels = gpu.depth_kernels()?;
         let Layers {
             pictures,
-            depths: _,
+            depths,
             depths_view,
-            h: _,
+            w,
+            h,
+            cols,
+            rows,
             laid,
         } = layers;
         if laid.is_empty() {
             self.release(pictures);
+            self.release_r32(w * cols, h * rows, depths);
             return Some(canvas);
         }
         let contents: Vec<u8> = laid.into_iter().flatten().collect();
@@ -1240,13 +1359,14 @@ impl Frame<'_> {
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("kerf-uniforms"),
                 contents: &Uniforms {
-                    a: [u32::from(hard), 0, 0, 0],
+                    a: [u32::from(hard), u32::from(depth_out.is_some()), cols, 0],
                     ..Uniforms::default()
                 }
                 .bytes(),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
         let out = self.take(canvas.w, canvas.h);
+        let depth_target = depth_out.map_or(&kernels.no_depth, |d| &d.view);
         let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("kerf-by-depth"),
             layout: &kernels.by_depth_layout,
@@ -1275,6 +1395,10 @@ impl Frame<'_> {
                     binding: 5,
                     resource: list.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(depth_target),
+                },
             ],
         });
         {
@@ -1290,6 +1414,7 @@ impl Frame<'_> {
         }
         self.release(canvas);
         self.release(pictures);
+        self.release_r32(w * cols, h * rows, depths);
         Some(out)
     }
 }

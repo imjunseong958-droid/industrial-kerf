@@ -1685,17 +1685,25 @@ pub(in crate::draw) fn draw(
     (out, depth, Within { columns, rows })
 }
 
-/// Rasterize the geometry of a `gen=mesh@1` clip into a deferred G-buffer for GPU lighting,
-/// shadows (planes + mesh BVHs), and environment IBL (`kerf_gpu::depth::Frame::shade_gbuffer`):
-/// - `albedo`: premultiplied linear RGBA32F (unlit base color × coverage),
-/// - `gbuf`: RGBA32F `(nx, ny, nz, ahead)` with camera-facing unit normal (`[0; 3]` for unlit
-///   `own`-colored parts) and mean hit distance (`1e30` for background).
+/// Tight screen-space cropped G-buffer (Domain of Definition) for deferred GPU mesh shading.
+pub(in crate::draw) struct CroppedGbuffer {
+    /// Top-left pixel offset `(x0, y0)` on the output canvas.
+    pub origin: (u32, u32),
+    /// Premultiplied linear RGBA32F unlit base color × coverage over the tight crop.
+    pub albedo: Image,
+    /// RGBA32F `(nx, ny, nz, tag)` over the tight crop (`1e30` for background).
+    pub gbuf: Image,
+}
+
+/// Rasterize the geometry of a `gen=mesh@1` clip into a tight-cropped deferred G-buffer for GPU
+/// lighting, shadows (planes + mesh BVHs), and environment IBL (`kerf_gpu::depth::Frame::shade_gbuffer`).
+/// Returns `None` when the mesh projects completely outside the canvas.
 pub(in crate::draw) fn draw_gbuffer(
     scene: &Scene,
     plan: &ClipPlan,
     placement: &Placement,
     (w, h): (usize, usize),
-) -> (Image, Image) {
+) -> Option<CroppedGbuffer> {
     let (mesh, space, points) = at_moment(scene, plan, placement);
     let ways = [space.x, space.y, space.z];
     let normals: Vec<Vector> = mesh
@@ -1774,11 +1782,23 @@ pub(in crate::draw) fn draw_gbuffer(
     }
 
     let (mut nearest, columns, rows) = Nearest::over(&on_screen, (w, h));
+    if columns.is_empty() || rows.is_empty() {
+        return None;
+    }
     nearest.take_all(&on_screen);
 
-    let mut albedo = Image::new(w, h);
-    let mut gbuf = Image::new(w, h);
-    gbuf.px.par_chunks_mut(w.max(1) * 4).for_each(|row| {
+    let x0 = columns.start;
+    let y0 = rows.start;
+    let raw_bw = columns.len();
+    let raw_bh = rows.len();
+    // Bucket crop dimensions to 64-pixel multiples (clamped to canvas) so GPU texture pool
+    // reuse stays high across animated frames while eliminating >80% of empty canvas upload.
+    let bw = raw_bw.next_multiple_of(64).min(w - x0);
+    let bh = raw_bh.next_multiple_of(64).min(h - y0);
+
+    let mut albedo = Image::new(bw, bh);
+    let mut gbuf = Image::new(bw, bh);
+    gbuf.px.par_chunks_mut(bw.max(1) * 4).for_each(|row| {
         for px in row.chunks_mut(4) {
             px[3] = 1e30;
         }
@@ -1786,17 +1806,18 @@ pub(in crate::draw) fn draw_gbuffer(
     let share = 1.0 / (SAMPLES * SAMPLES) as f32;
     albedo
         .px
-        .par_chunks_mut(w.max(1) * 4)
-        .zip(gbuf.px.par_chunks_mut(w.max(1) * 4))
+        .par_chunks_mut(bw.max(1) * 4)
+        .zip(gbuf.px.par_chunks_mut(bw.max(1) * 4))
         .enumerate()
-        .skip(rows.start)
-        .take(rows.len())
-        .for_each(|(y, (a_row, g_row))| {
-            for x in columns.clone() {
+        .take(raw_bh)
+        .for_each(|(ly, (a_row, g_row))| {
+            let y = y0 + ly;
+            for lx in 0..raw_bw {
+                let x = x0 + lx;
                 let mut col_sum = [0.0f32; 4];
                 let mut n_sum = [0.0f64; 3];
                 let mut first_n = [0.0f64; 3];
-                let mut min_ahead = f32::INFINITY;
+                let mut ahead_sum = 0.0f64;
                 let mut hits = 0u32;
                 let mut lit_hits = 0u32;
                 let mut last_lit: Option<(u32, Vector, [f32; 3])> = None;
@@ -1808,7 +1829,7 @@ pub(in crate::draw) fn draw_gbuffer(
                     }
                     let ahead = nearest.ahead[at];
                     hits += 1;
-                    min_ahead = min_ahead.min(ahead);
+                    ahead_sum += f64::from(ahead);
                     let of = nearest.of[at];
                     let shares = [
                         f64::from(of[0]),
@@ -1858,23 +1879,437 @@ pub(in crate::draw) fn draw_gbuffer(
                     col_sum[3] += share;
                 }
                 if hits > 0 {
-                    a_row[x * 4..x * 4 + 4].copy_from_slice(&col_sum);
+                    let avg_ahead = (ahead_sum / f64::from(hits)) as f32;
+                    a_row[lx * 4..lx * 4 + 4].copy_from_slice(&col_sum);
                     let (n_out, depth_tag) = if lit_hits > 0 {
                         let n = if dot(n_sum, n_sum) > 1e-12 {
                             unit(n_sum)
                         } else {
                             first_n
                         };
-                        ([n[0] as f32, n[1] as f32, n[2] as f32], min_ahead)
+                        ([n[0] as f32, n[1] as f32, n[2] as f32], avg_ahead)
                     } else {
-                        ([0.0; 3], -min_ahead)
+                        ([0.0; 3], -avg_ahead)
                     };
-                    g_row[x * 4..x * 4 + 4]
+                    g_row[lx * 4..lx * 4 + 4]
                         .copy_from_slice(&[n_out[0], n_out[1], n_out[2], depth_tag]);
                 }
             }
         });
-    (albedo, gbuf)
+    Some(CroppedGbuffer {
+        origin: (x0 as u32, y0 as u32),
+        albedo,
+        gbuf,
+    })
+}
+
+/// One screen-disjoint batched G-buffer layer ready for GPU `shade_gbuffer`.
+pub(in crate::draw) struct BatchedGbuffer {
+    /// Either a single mesh's clip ID (when the bin holds one mesh) or [`kerf_gpu::depth::BATCHED_CLIP`].
+    pub clip_id: u32,
+    pub cropped: CroppedGbuffer,
+}
+
+/// Prepared per-mesh rasterized tile before packing into screen-disjoint G-buffer bins.
+struct MeshTile {
+    clip_id: u32,
+    x0: usize,
+    y0: usize,
+    raw_w: usize,
+    raw_h: usize,
+    /// Premultiplied linear RGBA32F (`albedo.a` = raw coverage `[0, 1]`, or packed when merged).
+    albedo_px: Vec<f32>,
+    /// `(nx, ny, nz, depth_tag)` RGBA32F.
+    gbuf_px: Vec<f32>,
+    /// Per-pixel subsample hit count (`0..=4`) for lossless packing when merged into a multi-mesh bin.
+    hits: Vec<u8>,
+}
+
+/// Exact pixel-level conflict test for sharing one batched G-buffer layer.
+///
+/// Two opaque normal-blended meshes conflict only if there is a pixel covered by both where the
+/// strictly closer mesh has partial coverage (`hits < 4`). When the closer mesh covers all 4
+/// subsamples (`hits == 4`, `alpha == 1.0`), `by_depth` gives the farther mesh zero weight
+/// (`(1.0 - 1.0) * back == 0`), so keeping the closer pixel in one G-buffer layer is
+/// mathematically identical to separate layers.
+fn tiles_conflict(a: &MeshTile, b: &MeshTile) -> bool {
+    let (ax0, ay0, ax1, ay1) = (a.x0, a.y0, a.x0 + a.raw_w, a.y0 + a.raw_h);
+    let (bx0, by0, bx1, by1) = (b.x0, b.y0, b.x0 + b.raw_w, b.y0 + b.raw_h);
+    let ix0 = ax0.max(bx0);
+    let iy0 = ay0.max(by0);
+    let ix1 = ax1.min(bx1);
+    let iy1 = ay1.min(by1);
+    if ix0 >= ix1 || iy0 >= iy1 {
+        return false;
+    }
+    for y in iy0..iy1 {
+        let a_row = (y - ay0) * a.raw_w + (ix0 - ax0);
+        let b_row = (y - by0) * b.raw_w + (ix0 - bx0);
+        for dx in 0..(ix1 - ix0) {
+            let ha = a.hits[a_row + dx];
+            let hb = b.hits[b_row + dx];
+            if ha == 0 || hb == 0 {
+                continue;
+            }
+            let da = a.gbuf_px[(a_row + dx) * 4 + 3].abs();
+            let db = b.gbuf_px[(b_row + dx) * 4 + 3].abs();
+            let front_full = (da < db && ha == 4) || (db < da && hb == 4);
+            if !front_full {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Pack a set of opaque normal-blended `gen=mesh@1` clips into compact, occlusion-exact
+/// deferred G-buffer layers via pixel-level conflict graph coloring with minimum-area bbox growth.
+///
+/// Invariant: two meshes share a layer only if at every overlapping pixel the strictly closer
+/// mesh covers all 4 subsamples (`hits == 4`, `alpha == 1.0`). Consequently, no partial-coverage
+/// silhouette ever mixes geometry, normals, or clip IDs across meshes, making batched GPU shading
+/// mathematically identical to shading each mesh individually while collapsing dense multi-mesh
+/// scenes (e.g. a 53-mesh street) into a small number of tight GPU layers.
+pub(in crate::draw) fn draw_gbuffer_bins(
+    scene: &Scene,
+    specs: &[(&ClipPlan, Placement, u32)],
+    (w, h): (usize, usize),
+) -> Vec<BatchedGbuffer> {
+    if specs.is_empty() {
+        return Vec::new();
+    }
+    let near = NEAR * scene.camera.height;
+    let share = 1.0 / (SAMPLES * SAMPLES) as f32;
+
+    // 1. Rasterize every mesh independently inside its own tight screen bbox in parallel.
+    let mut tiles: Vec<MeshTile> = specs
+        .par_iter()
+        .filter_map(|(plan, placement, clip_id)| {
+            let (mesh, space, points) = at_moment(scene, plan, placement);
+            let ways = [space.x, space.y, space.z];
+            let normals: Vec<Vector> = mesh
+                .normals
+                .iter()
+                .map(|normal| {
+                    let along = |axis: usize| {
+                        times(
+                            ways[axis],
+                            normal[axis] / dot(ways[axis], ways[axis]).max(1e-18),
+                        )
+                    };
+                    unit(add(add(along(0), along(1)), along(2)))
+                })
+                .collect();
+            let seen: Vec<Vector> = points
+                .iter()
+                .map(|point| {
+                    let from = minus(*point, scene.camera.eye);
+                    [
+                        dot(from, scene.camera.right),
+                        dot(from, scene.camera.down),
+                        dot(from, scene.camera.forward),
+                    ]
+                })
+                .collect();
+            let onto = |cut: Cut| {
+                let by = scene.camera.focal / cut.seen[2] * SAMPLES as f64;
+                (
+                    scene.camera.center.0 * SAMPLES as f64 + cut.seen[0] * by,
+                    scene.camera.center.1 * SAMPLES as f64 + cut.seen[1] * by,
+                    cut,
+                )
+            };
+            let pictured = mesh.parts.iter().any(|part| part.texture.is_some());
+            let mut on_screen: Vec<(u32, OnScreen)> = Vec::with_capacity(mesh.triangles.len());
+            let mut sizes = vec![0.0f32; if pictured { mesh.triangles.len() } else { 0 }];
+            for (index, triangle) in mesh.triangles.iter().enumerate() {
+                let corners = [0, 1, 2].map(|corner| Cut {
+                    seen: seen[triangle[corner] as usize],
+                    of: [0, 1, 2].map(|other| if other == corner { 1.0 } else { 0.0 }),
+                });
+                let cut = cut_near(&corners, near);
+                for last in 2..cut.len() {
+                    on_screen.push((
+                        index as u32,
+                        [onto(cut[0]), onto(cut[last - 1]), onto(cut[last])],
+                    ));
+                }
+                let texture = mesh
+                    .part_of(index)
+                    .and_then(|part| part.texture)
+                    .and_then(|(texture, _)| mesh.file.as_ref()?.textures.get(texture));
+                if let (Some(texture), true) = (texture, cut.len() >= 3) {
+                    let places = mesh.places(index);
+                    let on = [cut[0], cut[1], cut[2]].map(|cut| {
+                        let (x, y, _) = onto(cut);
+                        let place = [0, 1].map(|axis| {
+                            (0..3)
+                                .map(|corner| cut.of[corner] * places[corner][axis])
+                                .sum::<f64>()
+                        });
+                        ((x, y), place)
+                    });
+                    let area = |[a, b, c]: [(f64, f64); 3]| {
+                        ((b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)).abs()
+                    };
+                    let (wide, tall) = texture.size();
+                    let texels =
+                        area(on.map(|(_, place)| (place[0], place[1]))) * (wide * tall) as f64;
+                    let read = area(on.map(|(screen, _)| screen));
+                    if texels > 0.0 && read > 0.0 {
+                        sizes[index] = (0.5 * (texels / read).log2()).max(0.0) as f32;
+                    }
+                }
+            }
+            let (mut nearest, columns, rows) = Nearest::over(&on_screen, (w, h));
+            if columns.is_empty() || rows.is_empty() {
+                return None;
+            }
+            nearest.take_all(&on_screen);
+            let x0 = columns.start;
+            let y0 = rows.start;
+            let raw_w = columns.len();
+            let raw_h = rows.len();
+            let mut albedo_px = vec![0.0f32; raw_w * raw_h * 4];
+            let mut gbuf_px = vec![0.0f32; raw_w * raw_h * 4];
+            let mut hits_buf = vec![0u8; raw_w * raw_h];
+            for px in gbuf_px.chunks_mut(4) {
+                px[3] = 1e30;
+            }
+            for ly in 0..raw_h {
+                let y = y0 + ly;
+                let row_off = ly * raw_w;
+                for lx in 0..raw_w {
+                    let x = x0 + lx;
+                    let mut col_sum = [0.0f32; 4];
+                    let mut n_sum = [0.0f64; 3];
+                    let mut first_n = [0.0f64; 3];
+                    let mut ahead_sum = 0.0f64;
+                    let mut hits = 0u8;
+                    let mut lit_hits = 0u32;
+                    let mut last_lit: Option<(u32, Vector, [f32; 3])> = None;
+                    for sub in 0..SAMPLES * SAMPLES {
+                        let at =
+                            nearest.at(x * SAMPLES + sub % SAMPLES, y * SAMPLES + sub / SAMPLES);
+                        let triangle = nearest.triangle[at];
+                        if triangle == NONE {
+                            continue;
+                        }
+                        let ahead = nearest.ahead[at];
+                        hits += 1;
+                        ahead_sum += f64::from(ahead);
+                        let of = nearest.of[at];
+                        let shares = [
+                            f64::from(of[0]),
+                            f64::from(of[1]),
+                            f64::from(1.0 - of[0] - of[1]),
+                        ];
+                        let Some(part) = mesh.part_of(triangle as usize) else {
+                            for c in &mut col_sum[..3] {
+                                *c += share;
+                            }
+                            col_sum[3] += share;
+                            continue;
+                        };
+                        let color = if part.own {
+                            mesh.own_color(part, triangle as usize, shares, &sizes)
+                        } else if let Some((prev_tri, prev_n, prev_col)) = last_lit
+                            && prev_tri == triangle
+                        {
+                            n_sum = add(n_sum, prev_n);
+                            lit_hits += 1;
+                            prev_col
+                        } else {
+                            let corners = mesh.triangles[triangle as usize];
+                            let mixed = |all: &[Vector]| {
+                                let mut sum = [0.0; 3];
+                                for (corner, s) in corners.iter().zip(shares) {
+                                    sum = add(sum, times(all[*corner as usize], s));
+                                }
+                                sum
+                            };
+                            let world_p = mixed(&points);
+                            let mut n = unit(mixed(&normals));
+                            if dot(minus(scene.camera.eye, world_p), n) < 0.0 {
+                                n = times(n, -1.0);
+                            }
+                            if lit_hits == 0 {
+                                first_n = n;
+                            }
+                            n_sum = add(n_sum, n);
+                            lit_hits += 1;
+                            last_lit = Some((triangle, n, part.color));
+                            part.color
+                        };
+                        for (slot, c) in col_sum[..3].iter_mut().zip(color) {
+                            *slot += c * share;
+                        }
+                        col_sum[3] += share;
+                    }
+                    if hits > 0 {
+                        let avg_ahead = (ahead_sum / f64::from(hits)) as f32;
+                        let idx = row_off + lx;
+                        hits_buf[idx] = hits;
+                        albedo_px[idx * 4..idx * 4 + 4].copy_from_slice(&col_sum);
+                        let (n_out, depth_tag) = if lit_hits > 0 {
+                            let n = if dot(n_sum, n_sum) > 1e-12 {
+                                unit(n_sum)
+                            } else {
+                                first_n
+                            };
+                            ([n[0] as f32, n[1] as f32, n[2] as f32], avg_ahead)
+                        } else {
+                            ([0.0; 3], -avg_ahead)
+                        };
+                        gbuf_px[idx * 4..idx * 4 + 4]
+                            .copy_from_slice(&[n_out[0], n_out[1], n_out[2], depth_tag]);
+                    }
+                }
+            }
+            Some(MeshTile {
+                clip_id: *clip_id,
+                x0,
+                y0,
+                raw_w,
+                raw_h,
+                albedo_px,
+                gbuf_px,
+                hits: hits_buf,
+            })
+        })
+        .collect();
+
+    if tiles.is_empty() {
+        return Vec::new();
+    }
+
+    // 2. Greedy pixel-conflict graph coloring (largest area first), choosing the conflict-free
+    //    bin with minimum union-bbox area growth so distant small meshes do not bloat a bin's
+    //    G-buffer across the whole frame.
+    tiles.sort_by_key(|a| std::cmp::Reverse(a.raw_w * a.raw_h));
+    struct Bin {
+        items: Vec<usize>,
+        ux0: usize,
+        uy0: usize,
+        ux1: usize,
+        uy1: usize,
+    }
+    const MAX_COMPACT_BINS: usize = 8;
+    let mut bins: Vec<Bin> = Vec::new();
+    for (ti, tile) in tiles.iter().enumerate() {
+        let (ax0, ay0, ax1, ay1) = (tile.x0, tile.y0, tile.x0 + tile.raw_w, tile.y0 + tile.raw_h);
+        let tile_area = tile.raw_w * tile.raw_h;
+        let mut best: Option<(usize, usize)> = None;
+        for (bi, bin) in bins.iter().enumerate() {
+            if bin
+                .items
+                .iter()
+                .any(|&other| tiles_conflict(tile, &tiles[other]))
+            {
+                continue;
+            }
+            let old_area = (bin.ux1 - bin.ux0) * (bin.uy1 - bin.uy0);
+            let new_area =
+                (bin.ux1.max(ax1) - bin.ux0.min(ax0)) * (bin.uy1.max(ay1) - bin.uy0.min(ay0));
+            let added = new_area.saturating_sub(old_area);
+            if best.is_none_or(|(_, best_added)| added < best_added) {
+                best = Some((bi, added));
+            }
+        }
+        let open_new = match best {
+            None => true,
+            Some((_, added)) => {
+                bins.len() < MAX_COMPACT_BINS && added > tile_area.saturating_mul(4)
+            }
+        };
+        if open_new {
+            bins.push(Bin {
+                items: vec![ti],
+                ux0: ax0,
+                uy0: ay0,
+                ux1: ax1,
+                uy1: ay1,
+            });
+        } else if let Some((bi, _)) = best {
+            let bin = &mut bins[bi];
+            bin.items.push(ti);
+            bin.ux0 = bin.ux0.min(ax0);
+            bin.uy0 = bin.uy0.min(ay0);
+            bin.ux1 = bin.ux1.max(ax1);
+            bin.uy1 = bin.uy1.max(ay1);
+        }
+    }
+
+    // 3. Blit each bin into one bucket-sized CroppedGbuffer, keeping the closer mesh wherever
+    //    a fully-covered (4/4) foreground pixel occludes a farther mesh.
+    bins.into_par_iter()
+        .map(|bin| {
+            let (ux0, uy0, ux1, uy1) = (bin.ux0, bin.uy0, bin.ux1, bin.uy1);
+            let bw = (ux1 - ux0).next_multiple_of(64).min(w - ux0);
+            let bh = (uy1 - uy0).next_multiple_of(64).min(h - uy0);
+            let mut albedo = Image::new(bw, bh);
+            let mut gbuf = Image::new(bw, bh);
+            for px in gbuf.px.chunks_mut(4) {
+                px[3] = 1e30;
+            }
+            let multi = bin.items.len() > 1;
+            if multi {
+                for &ti in &bin.items {
+                    let t = &tiles[ti];
+                    let ox = t.x0 - ux0;
+                    let oy = t.y0 - uy0;
+                    for ly in 0..t.raw_h {
+                        let dst_row = ((oy + ly) * bw + ox) * 4;
+                        let src_row = ly * t.raw_w * 4;
+                        let hits_row = ly * t.raw_w;
+                        for lx in 0..t.raw_w {
+                            let h = t.hits[hits_row + lx];
+                            if h == 0 {
+                                continue;
+                            }
+                            let d = dst_row + lx * 4;
+                            let s = src_row + lx * 4;
+                            let d_new = t.gbuf_px[s + 3].abs();
+                            let d_cur = gbuf.px[d + 3].abs();
+                            if d_new < d_cur {
+                                gbuf.px[d..d + 4].copy_from_slice(&t.gbuf_px[s..s + 4]);
+                                albedo.px[d] = t.albedo_px[s];
+                                albedo.px[d + 1] = t.albedo_px[s + 1];
+                                albedo.px[d + 2] = t.albedo_px[s + 2];
+                                albedo.px[d + 3] = ((t.clip_id << 3) | u32::from(h)) as f32;
+                            }
+                        }
+                    }
+                }
+            } else {
+                let t = &tiles[bin.items[0]];
+                let ox = t.x0 - ux0;
+                let oy = t.y0 - uy0;
+                for ly in 0..t.raw_h {
+                    let dst_row = ((oy + ly) * bw + ox) * 4;
+                    let src_row = ly * t.raw_w * 4;
+                    let span = t.raw_w * 4;
+                    gbuf.px[dst_row..dst_row + span]
+                        .copy_from_slice(&t.gbuf_px[src_row..src_row + span]);
+                    albedo.px[dst_row..dst_row + span]
+                        .copy_from_slice(&t.albedo_px[src_row..src_row + span]);
+                }
+            }
+            let clip_id = if multi {
+                kerf_gpu::depth::BATCHED_CLIP
+            } else {
+                tiles[bin.items[0]].clip_id
+            };
+            BatchedGbuffer {
+                clip_id,
+                cropped: CroppedGbuffer {
+                    origin: (ux0 as u32, uy0 as u32),
+                    albedo,
+                    gbuf,
+                },
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

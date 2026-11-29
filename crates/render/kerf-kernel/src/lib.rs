@@ -65,6 +65,13 @@ pub trait Num:
         );
         out
     }
+
+    /// Linear-to-sRGB transfer without cancelling an immediately preceding [`Self::srgb_to_linear`],
+    /// used where bit-for-bit associativity with an intermediate linear framebuffer is required.
+    #[inline(always)]
+    fn linear_to_srgb_exact(self) -> Self {
+        self.linear_to_srgb()
+    }
 }
 
 impl Num for f32 {

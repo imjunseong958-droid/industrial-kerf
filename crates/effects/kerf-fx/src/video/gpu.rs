@@ -390,16 +390,61 @@ fn source() -> String {
     )
 }
 
+struct LruPipelines<K> {
+    tick: u64,
+    cap: usize,
+    entries: HashMap<K, (u64, Arc<wgpu::ComputePipeline>)>,
+}
+
+impl<K: Clone + Eq + std::hash::Hash> LruPipelines<K> {
+    fn new(cap: usize) -> Self {
+        Self {
+            tick: 0,
+            cap,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get<Q>(&mut self, key: &Q) -> Option<Arc<wgpu::ComputePipeline>>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + std::hash::Hash + ?Sized,
+    {
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        let entry = self.entries.get_mut(key)?;
+        entry.0 = now;
+        Some(Arc::clone(&entry.1))
+    }
+
+    fn insert(&mut self, key: K, pipeline: Arc<wgpu::ComputePipeline>) {
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= self.cap
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (stamp, _))| *stamp)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(key, (now, pipeline));
+    }
+}
+
 struct Stage {
     px: wgpu::ComputePipeline,
     run: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
-    fused_cache: Mutex<HashMap<Vec<OpKind>, Arc<wgpu::ComputePipeline>>>,
-    spatial_cache: Mutex<HashMap<SpatialSignature, Arc<wgpu::ComputePipeline>>>,
+    fused_cache: Mutex<LruPipelines<Vec<OpKind>>>,
+    spatial_cache: Mutex<LruPipelines<SpatialSignature>>,
 }
 
-/// Cap cached fused pipelines so pathological dynamic op permutations cannot grow unbounded.
-const MAX_CACHED_FUSED: usize = 128;
+/// Cap cached fused pipelines so dynamic AI-agent op permutations evict only the least-recently-used
+/// entry instead of flushing the entire cache.
+const MAX_CACHED_FUSED: usize = 256;
 
 impl Stage {
     fn new(gpu: &Gpu) -> Option<Self> {
@@ -429,8 +474,8 @@ impl Stage {
                 px,
                 run,
                 layout,
-                fused_cache: Mutex::new(HashMap::new()),
-                spatial_cache: Mutex::new(HashMap::new()),
+                fused_cache: Mutex::new(LruPipelines::new(MAX_CACHED_FUSED)),
+                spatial_cache: Mutex::new(LruPipelines::new(MAX_CACHED_FUSED)),
             }
         });
         built
@@ -440,12 +485,12 @@ impl Stage {
 
     fn fused_pipeline(&self, gpu: &Gpu, kinds: &[OpKind]) -> Option<Arc<wgpu::ComputePipeline>> {
         {
-            let cache = self
+            let mut cache = self
                 .fused_cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if let Some(pipeline) = cache.get(kinds) {
-                return Some(Arc::clone(pipeline));
+                return Some(pipeline);
             }
         }
         let compiled = fusion::compile_fused(kinds);
@@ -477,9 +522,6 @@ impl Stage {
             .fused_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if cache.len() >= MAX_CACHED_FUSED {
-            cache.clear();
-        }
         cache.insert(kinds.to_vec(), Arc::clone(&pipeline));
         Some(pipeline)
     }
@@ -490,12 +532,12 @@ impl Stage {
         sig: &SpatialSignature,
     ) -> Option<Arc<wgpu::ComputePipeline>> {
         {
-            let cache = self
+            let mut cache = self
                 .spatial_cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if let Some(pipeline) = cache.get(sig) {
-                return Some(Arc::clone(pipeline));
+                return Some(pipeline);
             }
         }
         let compiled = spatial::compile_spatial(sig);
@@ -527,9 +569,6 @@ impl Stage {
             .spatial_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if cache.len() >= MAX_CACHED_FUSED {
-            cache.clear();
-        }
         cache.insert(sig.clone(), Arc::clone(&pipeline));
         Some(pipeline)
     }
@@ -563,6 +602,17 @@ pub fn as_pixel_op(op: &FxOp) -> Option<PixelOp> {
         },
         FxOp::Gamma { g } => PixelOp::Gamma { g },
         FxOp::Levels { ib, iw, ob, ow, g } => PixelOp::Levels { ib, iw, ob, ow, g },
+        FxOp::Extract {
+            lo,
+            hi,
+            soft,
+            invert,
+        } => PixelOp::Extract {
+            lo,
+            hi,
+            soft,
+            invert,
+        },
         FxOp::Invert { channel, blend } => PixelOp::Invert { channel, blend },
         FxOp::AscCdl {
             slope,
@@ -586,6 +636,77 @@ pub fn as_pixel_op(op: &FxOp) -> Option<PixelOp> {
             ignore,
             invert,
             mask_only,
+        },
+        FxOp::Vignette {
+            amount,
+            midpoint,
+            roundness,
+            feather,
+            target,
+        } if amount.abs() >= 1e-5 => PixelOp::Vignette {
+            amount,
+            midpoint,
+            roundness,
+            feather,
+            target,
+        },
+        FxOp::Lumetri {
+            gains,
+            exposure,
+            contrast,
+            hl,
+            sh,
+            wh,
+            bl,
+            sat,
+            creative_on,
+            faded,
+            vib,
+            st,
+            ht,
+            vignette_on,
+            va,
+            vmid,
+            vround,
+            vfeather,
+            aspect,
+            look,
+            look_k,
+            wheels,
+            ..
+        } => PixelOp::Lumetri {
+            ge: [
+                gains[0] * exposure,
+                gains[1] * exposure,
+                gains[2] * exposure,
+            ],
+            b0: -bl * 0.15,
+            w0: 1.0 - wh * 0.15,
+            sh_k: sh * 0.35,
+            hl_k: hl * 0.35,
+            contrast,
+            faded,
+            sat,
+            vib,
+            creative_on,
+            st_k: [
+                (st[0] - 0.5) * 0.3,
+                (st[1] - 0.5) * 0.3,
+                (st[2] - 0.5) * 0.3,
+            ],
+            ht_k: [
+                (ht[0] - 0.5) * 0.3,
+                (ht[1] - 0.5) * 0.3,
+                (ht[2] - 0.5) * 0.3,
+            ],
+            vignette_on,
+            va,
+            vmid,
+            vfeather,
+            vround_aspect: super::gpufx::lumetri_vignette_aspect(aspect, vround),
+            look: look as u8,
+            look_k,
+            wheels: wheels.map(|w| [w.lift, w.mid, w.gain]),
         },
         _ => return None,
     })
@@ -805,7 +926,8 @@ pub fn run(frame: &mut Frame<'static>, picture: Picture, ops: &[FxOp]) -> Option
                 }
             }
         }
-        // 3. Fuse contiguous pointwise chains (>= 2 ops).
+        // 3. Fuse contiguous pointwise chains (commuting a following `Crop` past RGB-only ops,
+        //    and also fusing single ops that prefer fusion such as `Lumetri` look+wheels).
         let mut fused = Vec::new();
         let mut j = i;
         while j < ops.len() {
@@ -816,7 +938,25 @@ pub fn run(frame: &mut Frame<'static>, picture: Picture, ops: &[FxOp]) -> Option
                 break;
             }
         }
-        if fused.len() >= 2 {
+        if !fused.is_empty()
+            && fused.iter().all(|p| p.kind().rgb_only())
+            && j < ops.len()
+            && let Some(crop @ SpatialOp::Crop { .. }) = as_spatial_op(&ops[j])
+        {
+            let mut k = j + 1;
+            while k < ops.len() {
+                if let Some(pixel_op) = as_pixel_op(&ops[k]) {
+                    fused.push(pixel_op);
+                    k += 1;
+                } else {
+                    break;
+                }
+            }
+            current = run_spatial_fused(frame, current, crop, &fused)?;
+            i = k;
+            continue;
+        }
+        if fused.len() >= 2 || (fused.len() == 1 && fused[0].kind().prefers_fused()) {
             current = run_fused(frame, current, &fused)?;
             i = j;
             continue;

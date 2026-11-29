@@ -8,7 +8,8 @@
 //! simplification, CSE, and color-gauge cancellation (`linear_to_srgb ∘ srgb_to_linear → id`).
 
 use crate::fusion::{
-    apply_rgb_op, eval_chain, eval_fused, FusedShader, OpKind, PixelOp, FUSED_HELPERS,
+    apply_rgb_op, eval_chain_at, eval_fused_at, CoordCtx, FusedShader, OpKind, PixelOp,
+    FUSED_HELPERS,
 };
 use crate::ir::Graph;
 
@@ -171,13 +172,19 @@ pub fn compile_spatial(sig: &SpatialSignature) -> FusedShader {
     let (graph, roots) = if all_rgb {
         Graph::trace(|| {
             let mut cursor = entry_slots;
+            let coord = CoordCtx {
+                px: [Graph::input("f32(id.x)"), Graph::input("f32(id.y)")],
+                size: [Graph::input("f32(size.x)"), Graph::input("f32(size.y)")],
+            };
             let mut c = [
                 Graph::input("c.x"),
                 Graph::input("c.y"),
                 Graph::input("c.z"),
             ];
+            let mut prev_lumetri = false;
             for &kind in &sig.tail {
-                c = apply_rgb_op(c, kind, || {
+                let is_lumetri = matches!(kind, OpKind::Lumetri { .. });
+                c = apply_rgb_op(c, kind, coord, prev_lumetri && is_lumetri, || {
                     let slot = cursor;
                     cursor += 1;
                     [
@@ -187,19 +194,24 @@ pub fn compile_spatial(sig: &SpatialSignature) -> FusedShader {
                         Graph::input(format!("u.p[{slot}u].w")),
                     ]
                 });
+                prev_lumetri = is_lumetri;
             }
             vec![c[0], c[1], c[2]]
         })
     } else {
         Graph::trace(|| {
             let mut cursor = entry_slots;
+            let coord = CoordCtx {
+                px: [Graph::input("f32(id.x)"), Graph::input("f32(id.y)")],
+                size: [Graph::input("f32(size.x)"), Graph::input("f32(size.y)")],
+            };
             let q = [
                 Graph::input("q.x"),
                 Graph::input("q.y"),
                 Graph::input("q.z"),
                 Graph::input("q.w"),
             ];
-            let out = eval_chain(q, &sig.tail, || {
+            let out = eval_chain_at(q, &sig.tail, coord, || {
                 let slot = cursor;
                 cursor += 1;
                 [
@@ -411,7 +423,7 @@ pub fn eval_spatial_fused(
             dst[y * w + x] = if tail.is_empty() {
                 q
             } else {
-                eval_fused(q, tail)
+                eval_fused_at(q, tail, [x as f32, y as f32], [w as f32, h as f32])
             };
         }
     }

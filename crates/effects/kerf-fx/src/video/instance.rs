@@ -165,6 +165,15 @@ impl GpuEffect {
                     told: *told,
                 })
             }
+            Self::Kernel(super::vfx::gpu::Kernel::Kept(kept)) => match kept.as_ref() {
+                super::vfx::gpu::KeptColor::PhotoFilter(told) => {
+                    Some(kerf_kernel::fusion::PixelOp::PhotoFilter { told: *told })
+                }
+                super::vfx::gpu::KeptColor::Unmult(told) => {
+                    Some(kerf_kernel::fusion::PixelOp::Unmult { told: *told })
+                }
+                _ => None,
+            },
             Self::Kernel(_) => None,
         }
     }
@@ -176,6 +185,12 @@ impl GpuEffect {
             Self::Op(op) => super::gpu::as_spatial_op(op),
             Self::Kernel(_) => None,
         }
+    }
+
+    /// The effect as a fusible `Crop` spatial op (commutable past RGB-only pointwise ops).
+    pub fn as_crop_op(&self) -> Option<kerf_kernel::spatial::SpatialOp> {
+        self.as_spatial_op()
+            .filter(|op| matches!(op, kerf_kernel::spatial::SpatialOp::Crop { .. }))
     }
 
     /// Run a spatial entry fused with a trailing chain of pointwise ops in a single GPU dispatch.

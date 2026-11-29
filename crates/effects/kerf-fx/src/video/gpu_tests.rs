@@ -1178,6 +1178,41 @@ fn spatial_fused_chains_translate_to_opencl_and_match_cpu_on_gpu() {
                 ),
             ],
         ),
+        (
+            "lumetri look+wheels + crop commutation + cdl + vignette",
+            vec![
+                effect(
+                    "lumetri",
+                    &[
+                        ("contrast", fl(25.0)),
+                        ("saturation", fl(120.0)),
+                        ("faded_film", fl(15.0)),
+                        ("look", ch(1)),
+                        ("look_intensity", fl(65.0)),
+                        ("vignette_amount", fl(-1.5)),
+                    ],
+                ),
+                effect(
+                    "crop",
+                    &[
+                        ("left", fl(10.0)),
+                        ("right", fl(10.0)),
+                        ("top", fl(8.0)),
+                        ("bottom", fl(8.0)),
+                        ("feather", fl(5.0)),
+                    ],
+                ),
+                effect(
+                    "asc_cdl",
+                    &[
+                        ("r_slope", fl(1.1)),
+                        ("b_slope", fl(0.92)),
+                        ("saturation", fl(1.12)),
+                    ],
+                ),
+                effect("vignette", &[("amount", fl(35.0)), ("midpoint", fl(45.0))]),
+            ],
+        ),
     ];
 
     for (name, chain) in chains {
