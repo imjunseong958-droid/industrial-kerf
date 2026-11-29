@@ -138,7 +138,7 @@ repeating their numbers, so changing a value does not make it wrong.
 | A capture run | `--screenshot FILE` (with `--quit-after-ms`, else half a second) | Nothing moves for it: once the time is up the first window is asked for a frame (waiting at most `CAPTURE_FRAME_WAIT`) and read back as the run quits; a window that has drawn nothing yet (an X server with no window manager) is woken with an Expose (again each `CAPTURE_REWAKE` while no frame comes, since one can go unheard) and given `CAPTURE_SETTLE` for what comes in (fades, the stage) to be in place before the frame that is read | `app::screenshot_then_quit`, `app::x11_rgba` | `window::x11_pixels_read_back_as_they_were`, `window::x11_pixels_of_other_layouts_are_read` |
 
 "none" means it has only been checked in a real window. Motion can only be judged
-there, or from screenshots taken while it runs (see `.claude/skills/run-kerf-editor`).
+there, or from screenshots taken while it runs (see `.agents/skills/run-kerf-editor`).
 
 ## What to reuse
 

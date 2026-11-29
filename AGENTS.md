@@ -60,6 +60,8 @@
 workspace-wide commands above leave it out: check, test and lint it with
 `--manifest-path apps/kerf-editor/Cargo.toml --workspace`. Its root is a package as well,
 so without `--workspace` they cover only that package, not the editor's crates.
+To launch, drive, or screenshot the editor in a real window, follow
+`.agents/skills/run-kerf-editor/SKILL.md`.
 
 ## Home folder
 
