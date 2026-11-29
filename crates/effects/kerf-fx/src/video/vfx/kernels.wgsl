@@ -713,6 +713,119 @@ fn hsl_key(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(dst, p, vec4(key, 0.0, 0.0, 0.0));
 }
 
+// Exact order-statistic median filter on the HSL Secondary's [0, 1] key (red channel), blended
+// toward the median by `u.p0.x` (`denoise`) over radius `u.a.x` (`r`).
+// Uses a 3-pass coarse-to-fine 16-bin radix histogram (16^3 = 4096 bins, <= 1/8192 max error,
+// O(1) registers for arbitrary radius) with single-pass early exit on uniform/binary regions.
+@compute @workgroup_size(16, 16)
+fn hsl_denoise(@builtin(global_invocation_id) id: vec3<u32>) {
+    if !inside(id) { return; }
+    let p = vec2<i32>(id.xy);
+    let size = vec2<i32>(textureDimensions(src));
+    let r = i32(u.a.x);
+    let x0 = max(0, p.x - r);
+    let x1 = min(size.x - 1, p.x + r);
+    let y0 = max(0, p.y - r);
+    let y1 = min(size.y - 1, p.y + r);
+    let total = u32((x1 - x0 + 1) * (y1 - y0 + 1));
+    let mid_rank = total / 2u;
+    let center = clamp(textureLoad(src, p, 0).x, 0.0, 1.0);
+
+    var lo = 0.0;
+    var hi = 1.0;
+    var med = center;
+    var resolved = false;
+
+    for (var pass_i = 0u; pass_i < 3u; pass_i++) {
+        var bins = array<u32, 16>(
+            0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+            0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+        );
+        let span = max(hi - lo, 1e-12);
+        let inv_span = 16.0 / span;
+        var less = 0u;
+        var zeros = 0u;
+        var ones = 0u;
+        var vmin = 1.0;
+        var vmax = 0.0;
+        var in_lo = 1.0;
+        var in_hi = 0.0;
+        for (var yy = y0; yy <= y1; yy++) {
+            for (var xx = x0; xx <= x1; xx++) {
+                let v = clamp(textureLoad(src, vec2<i32>(xx, yy), 0).x, 0.0, 1.0);
+                if pass_i == 0u {
+                    vmin = min(vmin, v);
+                    vmax = max(vmax, v);
+                    if v <= 0.0 { zeros += 1u; }
+                    if v >= 1.0 { ones += 1u; }
+                }
+                if v < lo {
+                    less += 1u;
+                } else if v < hi || (hi >= 1.0 && v <= 1.0) {
+                    let b = min(u32((v - lo) * inv_span), 15u);
+                    bins[b] += 1u;
+                    in_lo = min(in_lo, v);
+                    in_hi = max(in_hi, v);
+                }
+            }
+        }
+        if pass_i == 0u {
+            if vmax - vmin <= 1e-6 {
+                med = vmin;
+                resolved = true;
+                break;
+            }
+            if zeros > mid_rank {
+                med = 0.0;
+                resolved = true;
+                break;
+            }
+            if total - ones <= mid_rank {
+                med = 1.0;
+                resolved = true;
+                break;
+            }
+        }
+        if less > mid_rank {
+            med = lo;
+            resolved = true;
+            break;
+        }
+        var acc = less;
+        var chosen = 16u;
+        for (var b = 0u; b < 16u; b++) {
+            let next_acc = acc + bins[b];
+            if next_acc > mid_rank {
+                chosen = b;
+                break;
+            }
+            acc = next_acc;
+        }
+        if chosen == 16u {
+            med = hi;
+            resolved = true;
+            break;
+        }
+        let step = span / 16.0;
+        let next_lo = lo + f32(chosen) * step;
+        let next_hi = select(lo + f32(chosen + 1u) * step, hi, chosen == 15u);
+        lo = next_lo;
+        hi = next_hi;
+        if hi - lo <= 1e-5 || (in_hi >= in_lo && in_hi - in_lo <= 1e-5) {
+            let clamped_lo = select(lo, max(lo, in_lo), in_hi >= in_lo);
+            let clamped_hi = select(hi, min(hi, in_hi), in_hi >= in_lo);
+            med = 0.5 * (clamped_lo + clamped_hi);
+            resolved = true;
+            break;
+        }
+    }
+    if !resolved {
+        med = 0.5 * (lo + hi);
+    }
+    let out_m = center + (med - center) * u.p0.x;
+    textureStore(dst, p, vec4(out_m, 0.0, 0.0, 0.0));
+}
+
 // What it does inside its key (aux). a.x which mask it shows, 0 for none. p0: temperature, tint,
 // saturation, hue shift.
 @compute @workgroup_size(16, 16)

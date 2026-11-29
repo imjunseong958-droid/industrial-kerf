@@ -340,6 +340,28 @@ impl Compositor {
         self.drawing.frame16(at, scale)
     }
 
+    /// Draw multiple passes (`Picture`, `Ids`, `Depth`, `Relative`, `Normals`, `Motion`, mattes)
+    /// simultaneously at sequence time `at` and `scale`, sharing a single GPU frame, 3D scene
+    /// evaluation, GPU tile-binned mesh grid, and command submission across all GPU-eligible
+    /// passes. Returns one [`Frame`] per compositor in the same order.
+    pub fn draw_passes(compositors: &[&Self], at: Time, scale: f64) -> Vec<Frame> {
+        let drawings: Vec<&draw::Drawing> = compositors.iter().map(|c| &c.drawing).collect();
+        draw::Drawing::draw_passes(&drawings, at, scale, false)
+    }
+
+    /// 16-bit counterpart of [`Self::draw_passes`].
+    pub fn draw_passes16(compositors: &[&Self], at: Time, scale: f64) -> Vec<Frame> {
+        let drawings: Vec<&draw::Drawing> = compositors.iter().map(|c| &c.drawing).collect();
+        draw::Drawing::draw_passes(&drawings, at, scale, true)
+    }
+
+    /// Simultaneous GPU-only counterpart of [`Self::draw_passes`] for testing multi-AOV GPU parity
+    /// without silent CPU fallback.
+    pub fn frame_passes_on_gpu(compositors: &[&Self], at: Time, scale: f64) -> Vec<Option<Frame>> {
+        let drawings: Vec<&draw::Drawing> = compositors.iter().map(|c| &c.drawing).collect();
+        draw::Drawing::frame_passes_on_gpu(&drawings, at, scale)
+    }
+
     /// A number for everything the frame at sequence time `at` depends on: two frames with the same
     /// number are the same picture, whichever document or compositor they come from. `None` when
     /// the frame depends on more than the document says, such as a LUT file or another track.

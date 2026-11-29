@@ -15,13 +15,26 @@ pub const MOST_LAYERS: usize = 32;
 /// Sentinel `clip` id passed to [`Frame::shade_gbuffer`] when multiple opaque meshes are packed
 /// into one Z-buffered G-buffer (`albedo.a = ((clip_id << 3) | hits) as f32`).
 pub const BATCHED_CLIP: u32 = u32::MAX;
+/// Floats per projected triangle in [`Frame::bin_meshes`] for Picture / Ids / Depth / Normals.
+pub const RASTER_STRIDE: u32 = 24;
+/// Floats per projected triangle in [`Frame::bin_meshes`] when next-frame camera-space positions
+/// are appended for [`GuideMode::Motion`].
+pub const RASTER_MOTION_STRIDE: u32 = 36;
 
 /// The kernels of this module, built the first time a frame in depth may need them.
 pub struct Kernels {
     project_layout: wgpu::BindGroupLayout,
+    raster_project_layout: wgpu::BindGroupLayout,
+    raster_read_layout: wgpu::BindGroupLayout,
     flat: wgpu::ComputePipeline,
     solid: wgpu::ComputePipeline,
     gbuffer: wgpu::ComputePipeline,
+    raster_lit: wgpu::ComputePipeline,
+    raster_bin_layout: wgpu::BindGroupLayout,
+    raster_clear: wgpu::ComputePipeline,
+    raster_bin: wgpu::ComputePipeline,
+    raster_guide_layout: wgpu::BindGroupLayout,
+    raster_guide: wgpu::ComputePipeline,
     prep_layout: wgpu::BindGroupLayout,
     alpha_of: wgpu::ComputePipeline,
     table_rows: wgpu::ComputePipeline,
@@ -124,6 +137,73 @@ impl Kernels {
             include_str!("depth.wgsl").to_owned(),
             &project_layout,
         );
+        let raster_project_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("kerf-raster-project"),
+                entries: &[
+                    uniform_entry(0),
+                    storage_entry(2, WORKING_FORMAT),
+                    storage_entry(3, wgpu::TextureFormat::R32Float),
+                    buffer_entry(4, true),
+                    buffer_entry(5, true),
+                    buffer_entry(6, true),
+                    buffer_entry(7, true),
+                ],
+            });
+        let raster_read_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("kerf-raster-read"),
+                entries: &[
+                    buffer_entry(0, true),
+                    buffer_entry(1, true),
+                    buffer_entry(2, true),
+                ],
+            });
+        let raster_lit_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kerf-raster-lit"),
+            bind_group_layouts: &[Some(&raster_project_layout), Some(&raster_read_layout)],
+            immediate_size: 0,
+        });
+        let raster_lit = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("raster_lit"),
+            layout: Some(&raster_lit_layout),
+            module: &project.0,
+            entry_point: Some("raster_lit"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let raster_bin_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kerf-raster-bin"),
+            entries: &[
+                uniform_entry(0),
+                buffer_entry(1, true),
+                buffer_entry(2, false),
+                buffer_entry(3, false),
+            ],
+        });
+        let raster_bin_mod = pipelines(
+            "kerf-raster-bin",
+            include_str!("raster_bin.wgsl").to_owned(),
+            &raster_bin_layout,
+        );
+        let raster_guide_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("kerf-raster-guide"),
+                entries: &[
+                    uniform_entry(0),
+                    buffer_entry(1, true),
+                    buffer_entry(2, true),
+                    buffer_entry(3, true),
+                    buffer_entry(4, true),
+                    storage_entry(5, WORKING_FORMAT),
+                    storage_entry(6, wgpu::TextureFormat::R32Float),
+                ],
+            });
+        let raster_guide_mod = pipelines(
+            "kerf-raster-guide",
+            include_str!("raster_guide.wgsl").to_owned(),
+            &raster_guide_layout,
+        );
         let prep_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kerf-depth-prep"),
             entries: &[
@@ -194,7 +274,15 @@ impl Kernels {
             flat: pipeline(&project, "flat"),
             solid: pipeline(&project, "solid"),
             gbuffer: pipeline(&project, "gbuffer"),
+            raster_lit,
             project_layout,
+            raster_project_layout,
+            raster_read_layout,
+            raster_clear: pipeline(&raster_bin_mod, "raster_clear"),
+            raster_bin: pipeline(&raster_bin_mod, "raster_bin"),
+            raster_bin_layout,
+            raster_guide: pipeline(&raster_guide_mod, "raster_guide"),
+            raster_guide_layout,
             alpha_of: pipeline(&prep, "alpha_of"),
             table_rows: pipeline(&prep, "table_rows"),
             table_columns: pipeline(&prep, "table_columns"),
@@ -305,6 +393,37 @@ pub struct Environment<'p> {
     pub picture: &'p Picture,
 }
 
+/// GPU-resident lock-free 16×16 tile-binned 3D mesh triangles ready for one or more simultaneous
+/// shading/guide passes ([`Frame::raster_lit`], [`Frame::raster_guide`]).
+#[derive(Clone)]
+pub struct BinnedMeshes {
+    tris: wgpu::Buffer,
+    heads: wgpu::Buffer,
+    nodes: wgpu::Buffer,
+    pub size: (u32, u32),
+    tiles_x: u32,
+    stride: u32,
+    max_nodes: u32,
+}
+
+/// Which AI-render guide pass [`Frame::raster_guide`] emits from a [`BinnedMeshes`] tile grid.
+#[derive(Clone, Copy, Debug)]
+pub enum GuideMode {
+    /// Per-clip flat ID color matte (hard-edged when `hard` is true).
+    Ids { hard: bool },
+    /// Linearized nearness depth pass (`unit / (unit + ahead)`).
+    Depth { near_unit: f32 },
+    /// Camera-space unit surface normals encoded to `[0, 1]` linear RGB.
+    Normals,
+    /// Two-frame perspective-correct screen-space motion vectors.
+    Motion {
+        next_focal: f32,
+        next_center: [f32; 2],
+        next_near: f32,
+        most_motion: f32,
+    },
+}
+
 /// One stackless BVH node in a GPU [`MeshCaster`], in eye-relative coordinates.
 #[derive(Clone, Copy, Debug)]
 pub struct BvhBox {
@@ -328,6 +447,7 @@ pub struct MeshCaster {
 }
 
 /// A scene with what it reads made ready, for [`Frame::project`].
+#[derive(Clone)]
 pub struct Scene {
     seen: wgpu::Buffer,
     casters: wgpu::Buffer,
@@ -998,6 +1118,337 @@ impl Frame<'_> {
         pass.set_pipeline(&kernels.gbuffer);
         pass.set_bind_group(0, &group, &[]);
         pass.dispatch_workgroups(size.0.div_ceil(16), size.1.div_ceil(16), 1);
+        drop(pass);
+        Some(out)
+    }
+
+    /// Upload projected 3D triangles and build lock-free 16×16 screen-tile linked lists on GPU.
+    ///
+    /// `max_nodes` must be at least the sum of `(tx1 - tx0 + 1) * (ty1 - ty0 + 1)` across all
+    /// triangles so `raster_bin` cannot overflow. The returned [`BinnedMeshes`] may be consumed by
+    /// any combination of [`Frame::raster_lit`] and [`Frame::raster_guide`] passes in the same
+    /// frame without re-uploading or re-binning.
+    pub fn bin_meshes(
+        &mut self,
+        tris: &[f32],
+        stride: u32,
+        size: (u32, u32),
+        max_nodes: u32,
+    ) -> Option<BinnedMeshes> {
+        let gpu = self.gpu;
+        let kernels = gpu.depth_kernels()?;
+        let (w, h) = (size.0.max(1), size.1.max(1));
+        let tiles_x = w.div_ceil(16);
+        let tiles_y = h.div_ceil(16);
+        let tile_count = tiles_x * tiles_y;
+        let stride = stride.max(RASTER_STRIDE);
+        let num_tris = (tris.len() / stride as usize) as u32;
+        let max_nodes = max_nodes.max(1);
+
+        let tris_bytes: &[u8] = if tris.is_empty() {
+            bytemuck::cast_slice(&[0.0f32; 4])
+        } else {
+            bytemuck::cast_slice(tris)
+        };
+        let tris_buf = self.working_buffer(tris_bytes.len() as u64);
+        gpu.queue.write_buffer(&tris_buf, 0, tris_bytes);
+        let heads = self.working_buffer(u64::from(tile_count + 1) * 4);
+        let nodes = self.working_buffer(u64::from(max_nodes) * 8);
+
+        let mut uniforms = Vec::with_capacity(32);
+        push_whole(
+            &mut uniforms,
+            &[
+                w, h, tiles_x, tiles_y, num_tris, max_nodes, tile_count, stride,
+            ],
+        );
+        let u_buf = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kerf-raster-bin-u"),
+                contents: &uniforms,
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kerf-raster-bin"),
+            layout: &kernels.raster_bin_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: u_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: tris_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: heads.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: nodes.as_entire_binding(),
+                },
+            ],
+        });
+        {
+            let mut pass = self
+                .encoder
+                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("kerf-raster-clear"),
+                    timestamp_writes: None,
+                });
+            pass.set_pipeline(&kernels.raster_clear);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups((tile_count + 1).div_ceil(64), 1, 1);
+        }
+        if num_tris > 0 {
+            let mut pass = self
+                .encoder
+                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("kerf-raster-bin"),
+                    timestamp_writes: None,
+                });
+            pass.set_pipeline(&kernels.raster_bin);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(num_tris.div_ceil(64), 1, 1);
+        }
+        Some(BinnedMeshes {
+            tris: tris_buf,
+            heads,
+            nodes,
+            size: (w, h),
+            tiles_x,
+            stride,
+            max_nodes,
+        })
+    }
+
+    /// Rasterize and shade all GPU-binned 3D meshes in one unified 2×2 MSAA compute pass (with
+    /// direct lighting, hard/soft BVH shadows, environment IBL, and per-subsample multi-mesh
+    /// silhouettes).
+    pub fn raster_lit(
+        &mut self,
+        binned: &BinnedMeshes,
+        scene: &Scene,
+        depths: Option<&Depths>,
+    ) -> Option<Picture> {
+        let gpu = self.gpu;
+        let kernels = gpu.depth_kernels()?;
+        let (w, h) = binned.size;
+        let mut uniforms = Vec::with_capacity(192);
+        push_whole(
+            &mut uniforms,
+            &[
+                w,
+                h,
+                binned.tiles_x,
+                binned.stride,
+                BATCHED_CLIP,
+                u32::from(depths.is_some()),
+                depths.map_or(0, |d| d.first_row),
+                binned.max_nodes,
+            ],
+        );
+        uniforms.resize(176, 0);
+        push_whole(&mut uniforms, &[depths.map_or(0, |d| d.first_col), 0, 0, 0]);
+        let u_buf = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kerf-raster-lit-u"),
+                contents: &uniforms,
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let out = self.take(w, h);
+        let depth_view = depths.map_or(&kernels.no_depth, |d| &d.view);
+        let group0 = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kerf-raster-lit-0"),
+            layout: &kernels.raster_project_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: u_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&out.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: scene.seen.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: scene.casters.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: scene.floats.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: scene.tables.as_entire_binding(),
+                },
+            ],
+        });
+        let group1 = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kerf-raster-lit-1"),
+            layout: &kernels.raster_read_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: binned.tris.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: binned.heads.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: binned.nodes.as_entire_binding(),
+                },
+            ],
+        });
+        let mut pass = self
+            .encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("kerf-raster-lit"),
+                timestamp_writes: None,
+            });
+        pass.set_pipeline(&kernels.raster_lit);
+        pass.set_bind_group(0, &group0, &[]);
+        pass.set_bind_group(1, &group1, &[]);
+        pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+        drop(pass);
+        Some(out)
+    }
+
+    /// Rasterize an AI-render guide pass (`Ids`, `Depth`, `Normals`, or `Motion`) directly from a
+    /// [`BinnedMeshes`] tile grid on GPU.
+    pub fn raster_guide(
+        &mut self,
+        binned: &BinnedMeshes,
+        seen: &Seen,
+        mode: GuideMode,
+        id_colors: &[[f32; 4]],
+        depths: Option<&Depths>,
+    ) -> Option<Picture> {
+        let gpu = self.gpu;
+        let kernels = gpu.depth_kernels()?;
+        let (w, h) = binned.size;
+        let (mode_id, near_unit, next_focal, next_cx, next_cy, next_near, most_motion, hard) =
+            match mode {
+                GuideMode::Ids { hard } => (0u32, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, hard),
+                GuideMode::Depth { near_unit } => (1u32, near_unit, 1.0, 0.0, 0.0, 0.0, 1.0, false),
+                GuideMode::Normals => (2u32, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, false),
+                GuideMode::Motion {
+                    next_focal,
+                    next_center,
+                    next_near,
+                    most_motion,
+                } => (
+                    3u32,
+                    1.0,
+                    next_focal,
+                    next_center[0],
+                    next_center[1],
+                    next_near,
+                    most_motion,
+                    false,
+                ),
+            };
+        let mut uniforms = Vec::with_capacity(112);
+        push_whole(
+            &mut uniforms,
+            &[
+                w,
+                h,
+                binned.tiles_x,
+                binned.stride,
+                mode_id,
+                u32::from(depths.is_some()),
+                depths.map_or(0, |d| d.first_row),
+                depths.map_or(0, |d| d.first_col),
+            ],
+        );
+        push_way(&mut uniforms, seen.right, seen.focal);
+        push_way(&mut uniforms, seen.down, seen.center[0]);
+        push_way(&mut uniforms, seen.forward, seen.center[1]);
+        push(&mut uniforms, &[near_unit, next_focal, next_cx, next_cy]);
+        push(
+            &mut uniforms,
+            &[
+                next_near,
+                most_motion,
+                if hard { 1.0 } else { 0.0 },
+                binned.max_nodes as f32,
+            ],
+        );
+        let u_buf = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kerf-raster-guide-u"),
+                contents: &uniforms,
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let color_slice: &[[f32; 4]] = if id_colors.is_empty() {
+            &[[0.0; 4]]
+        } else {
+            id_colors
+        };
+        let color_bytes = bytemuck::cast_slice(color_slice);
+        let color_buf = self.working_buffer(color_bytes.len() as u64);
+        gpu.queue.write_buffer(&color_buf, 0, color_bytes);
+
+        let out = self.take(w, h);
+        let depth_view = depths.map_or(&kernels.no_depth, |d| &d.view);
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kerf-raster-guide"),
+            layout: &kernels.raster_guide_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: u_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: binned.tris.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: binned.heads.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: binned.nodes.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: color_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&out.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(depth_view),
+                },
+            ],
+        });
+        let mut pass = self
+            .encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("kerf-raster-guide"),
+                timestamp_writes: None,
+            });
+        pass.set_pipeline(&kernels.raster_guide);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
         drop(pass);
         Some(out)
     }
