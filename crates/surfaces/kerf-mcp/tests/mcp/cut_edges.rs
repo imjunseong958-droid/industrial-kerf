@@ -194,25 +194,50 @@ fn recording_in(room: &Room, seed: u64) -> Recording {
         let whole = lead + length + hiss_after.unwrap_or(0.0).max(decay * 9.0);
         let (mut first, mut last, mut stops) = (None, 0.0, 0.0);
         let mut smooth = 0.0;
+        let omega = std::f64::consts::TAU * pitch / RATE as f64;
+        let hiss_omega = std::f64::consts::TAU * 5500.0 / RATE as f64;
         for n in 0..(whole * RATE as f64) as usize {
             let t = n as f64 / RATE as f64;
-            let harmonics: f64 = (1..=12)
-                .map(|k| (std::f64::consts::TAU * pitch * k as f64 * t).sin() / k as f64)
-                .sum::<f64>()
-                / 1.6;
+            let v = voice(t);
+            let h = hiss(t);
             // Noise in a band around 5.5 kHz, where an `s` is.
+            // Advance PRNG and filter state on every sample so the synthetic
+            // recording stays identical even when `h == 0.0`.
             smooth += 0.2 * (dice.between(-1.0, 1.0) - smooth);
-            let band = smooth * 6.0 * (std::f64::consts::TAU * 5500.0 * t).sin();
-            let sample = (voice(t) * harmonics + hiss(t) * band) as f32;
+            let harmonics = if v != 0.0 {
+                // sin(k * theta) for k = 1..=12 via Chebyshev recurrence:
+                // sin(k * theta) = 2*cos(theta)*sin((k-1)*theta) - sin((k-2)*theta).
+                let (s1, c1) = (omega * n as f64).sin_cos();
+                let two_c = 2.0 * c1;
+                let (mut prev2, mut prev1) = (0.0, s1);
+                let mut sum = s1;
+                let mut k = 2usize;
+                while k <= 12 {
+                    let cur = two_c * prev1 - prev2;
+                    sum += cur / k as f64;
+                    prev2 = prev1;
+                    prev1 = cur;
+                    k += 1;
+                }
+                sum / 1.6
+            } else {
+                0.0
+            };
+            let band = if h != 0.0 {
+                smooth * 6.0 * (hiss_omega * n as f64).sin()
+            } else {
+                0.0
+            };
+            let sample = (v * harmonics + h * band) as f32;
             // Over what the word before left sounding, where it runs on.
             match samples.get_mut(begins + n) {
                 Some(under) => *under += sample,
                 None => samples.push(sample),
             }
-            if voice(t).max(hiss(t)) >= audible {
+            if v.max(h) >= audible {
                 first.get_or_insert(t);
                 last = t;
-                if t < lead + length || hiss(t) >= audible {
+                if t < lead + length || h >= audible {
                     stops = t;
                 }
             }
@@ -253,7 +278,7 @@ fn recording_in(room: &Room, seed: u64) -> Recording {
     let mut word = 0;
     for (at, sample) in samples.iter_mut().enumerate() {
         // The room: the sum of three rolls is near enough to a bell.
-        let roll: f64 = (0..3).map(|_| dice.between(-1.0, 1.0)).sum();
+        let roll = dice.between(-1.0, 1.0) + dice.between(-1.0, 1.0) + dice.between(-1.0, 1.0);
         while word + 1 < WORDS && at >= starts[word + 1] {
             word += 1;
         }
@@ -285,7 +310,7 @@ fn write_wav(path: &Path, samples: &[f32]) {
     wav.extend(b"data");
     wav.extend(bytes.to_le_bytes());
     for sample in samples {
-        wav.extend(((sample.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+        wav.extend_from_slice(&((sample.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
     }
     std::fs::write(path, wav).unwrap();
 }

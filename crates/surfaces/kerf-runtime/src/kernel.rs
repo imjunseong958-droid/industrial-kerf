@@ -101,17 +101,35 @@ pub fn use_proxies(project: &mut Project, directory: &std::path::Path) {
     }
 }
 
+#[derive(Default)]
+struct FactsMemo {
+    speech: BTreeMap<String, Speech>,
+    unheard: BTreeMap<String, Vec<(f64, f64)>>,
+    sound: BTreeMap<String, Option<Sound>>,
+    breaks: BTreeMap<String, Option<Breaks>>,
+}
+
 /// What analysis already made of a project's media, read from the
 /// project's cache when a script line asks. Nothing is analysed here.
+///
+/// Each instance is scoped to one edit, check, or reading and memoizes lookups
+/// per media path so multi-line scripts do not re-read and re-parse derivative
+/// caches for every line.
 pub struct CachedFacts {
-    directory: std::path::PathBuf,
+    directory: PathBuf,
+    memo: Mutex<FactsMemo>,
 }
 
 impl CachedFacts {
-    pub fn new(directory: impl Into<std::path::PathBuf>) -> Self {
+    pub fn new(directory: impl Into<PathBuf>) -> Self {
         Self {
             directory: directory.into(),
+            memo: Mutex::new(FactsMemo::default()),
         }
+    }
+
+    fn memo(&self) -> MutexGuard<'_, FactsMemo> {
+        self.memo.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -119,11 +137,14 @@ impl Facts for CachedFacts {
     /// The words transcripts already made of `media` heard, and the ranges
     /// they cover. Nothing is transcribed.
     fn speech(&self, media: &Media) -> Speech {
+        if let Some(found) = self.memo().speech.get(&media.path) {
+            return found.clone();
+        }
         let path = self.directory.join(&media.path);
         let cache = kerf_engine::media::derivatives::DerivativeCache::new(&self.directory);
         let transcripts =
             kerf_engine::cached_transcripts(&path.to_string_lossy(), &cache).unwrap_or_default();
-        Speech {
+        let speech = Speech {
             covered: transcripts
                 .iter()
                 .map(|transcript| (transcript.range.start, transcript.range.end))
@@ -138,40 +159,64 @@ impl Facts for CachedFacts {
                     text: word.text.trim().to_owned(),
                 })
                 .collect(),
-        }
+        };
+        self.memo()
+            .speech
+            .insert(media.path.clone(), speech.clone());
+        speech
     }
 
     /// Where the sound the transcripts kept reads as speech and they have no
     /// words. Nothing is transcribed.
     fn unheard(&self, media: &Media) -> Vec<(f64, f64)> {
+        if let Some(found) = self.memo().unheard.get(&media.path) {
+            return found.clone();
+        }
         let path = self.directory.join(&media.path);
         let cache = kerf_engine::media::derivatives::DerivativeCache::new(&self.directory);
-        kerf_engine::unheard_speech(&path.to_string_lossy(), &cache)
+        let unheard: Vec<(f64, f64)> = kerf_engine::unheard_speech(&path.to_string_lossy(), &cache)
             .into_iter()
             .map(|stretch| (stretch.start, stretch.end))
-            .collect()
+            .collect();
+        self.memo()
+            .unheard
+            .insert(media.path.clone(), unheard.clone());
+        unheard
     }
 
     /// Where the media index made on import found cuts, and the pauses its
     /// sound has between words and longer, with the shorter gaps two words
     /// said in one breath part for. Nothing is indexed here.
     fn breaks(&self, media: &Media) -> Option<Breaks> {
+        if let Some(found) = self.memo().breaks.get(&media.path) {
+            return found.clone();
+        }
         let path = self.directory.join(&media.path);
         let cache = kerf_engine::media::derivatives::DerivativeCache::new(&self.directory);
-        let index = kerf_engine::cached_media_index(&path, &cache)?;
-        let sound = kerf_engine::cached_media_sound(&path, &cache);
-        Some(Breaks {
-            pauses: sound.as_ref().map(Sound::pauses).unwrap_or_default(),
-            gaps: sound.as_ref().map(Sound::gaps).unwrap_or_default(),
-            cuts: index.cuts,
-        })
+        let breaks = kerf_engine::cached_media_index(&path, &cache).map(|index| {
+            let sound = self.sound(media);
+            Breaks {
+                pauses: sound.as_ref().map(Sound::pauses).unwrap_or_default(),
+                gaps: sound.as_ref().map(Sound::gaps).unwrap_or_default(),
+                cuts: index.cuts,
+            }
+        });
+        self.memo()
+            .breaks
+            .insert(media.path.clone(), breaks.clone());
+        breaks
     }
 
     /// How loud the media's sound is, as its index measured it.
     fn sound(&self, media: &Media) -> Option<Sound> {
+        if let Some(found) = self.memo().sound.get(&media.path) {
+            return found.clone();
+        }
         let path = self.directory.join(&media.path);
         let cache = kerf_engine::media::derivatives::DerivativeCache::new(&self.directory);
-        kerf_engine::cached_media_sound(&path, &cache)
+        let sound = kerf_engine::cached_media_sound(&path, &cache);
+        self.memo().sound.insert(media.path.clone(), sound.clone());
+        sound
     }
 }
 
