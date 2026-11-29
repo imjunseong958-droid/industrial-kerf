@@ -1518,9 +1518,11 @@ mod tests {
     #[test]
     fn mid_turn_steer_skips_remaining_tools_preserves_matching_results_and_continues_after_end_turn(
     ) {
+        type SteerQueue = Arc<Mutex<VecDeque<String>>>;
+
         struct ScriptedProvider {
             requests: Arc<Mutex<Vec<ProviderRequest>>>,
-            steer_on_end_turn: Arc<Mutex<Option<Arc<Mutex<VecDeque<String>>>>>>,
+            steer_on_end_turn: Arc<Mutex<Option<SteerQueue>>>,
         }
         impl LlmProvider for ScriptedProvider {
             fn name(&self) -> ProviderName {

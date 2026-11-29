@@ -500,13 +500,15 @@ enum ApiEvent {
 
 /// How a block of the answer grew: by text, thinking, or otherwise.
 #[derive(Default, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type")]
 enum Delta {
-    TextDelta {
+    #[serde(rename = "text_delta")]
+    Text {
         #[serde(default, deserialize_with = "as_said")]
         text: Option<String>,
     },
-    ThinkingDelta {
+    #[serde(rename = "thinking_delta")]
+    Thinking {
         #[serde(default, deserialize_with = "as_said")]
         thinking: Option<String>,
     },
@@ -687,11 +689,11 @@ impl Stream {
                     stop_reason: String::new(),
                 }),
                 ApiEvent::ContentBlockDelta {
-                    delta: Delta::TextDelta { text: Some(text) },
+                    delta: Delta::Text { text: Some(text) },
                 } => emit(AgentEvent::TextDelta(text)),
                 ApiEvent::ContentBlockDelta {
                     delta:
-                        Delta::ThinkingDelta {
+                        Delta::Thinking {
                             thinking: Some(thinking),
                         },
                 } if !thinking.is_empty() => emit(AgentEvent::ThinkingDelta(thinking)),
