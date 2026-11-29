@@ -39,7 +39,7 @@ mod transport;
 pub use activity::{kerf_cutting, pulse_level};
 pub use hud::{render_card_shows, render_stop_holds, RenderCard};
 pub use paint::stroke_over;
-pub use picture::{shown_aspect, wide, zoom_words, zoomed, WIDE_FROM, ZOOMS};
+pub use picture::{shown_aspect, snap_bounds, wide, zoom_words, zoomed, WIDE_FROM, ZOOMS};
 pub use preview::{preview_chip_words, previewed_version};
 pub use reel::{base64_decode, compare_at};
 pub use shown::shows_program;
@@ -63,7 +63,7 @@ use gpui::{
 use kerf_bridge::event::{Check, Finding};
 use kerf_bridge::Event;
 use overlay::{Overlap, Pt};
-use picture::{place, Painting, Placement};
+use picture::{place, FramePicture, Painting, Placement, ScaledPicture};
 use serde_json::Value;
 use shown::{Drag, Shown};
 use skim::forget_skim;
@@ -289,6 +289,9 @@ pub struct StageView {
     wipe_armed: Option<Arc<RenderImage>>,
     wipe: Option<(Arc<RenderImage>, Instant)>,
     last_frame: Option<Arc<RenderImage>>,
+    /// Display-sized resample of the paused frame when the stage resized or
+    /// zoomed after `Session::show_frame` uploaded it.
+    scaled: Rc<RefCell<Option<ScaledPicture>>>,
     /// Pictures let go of, for the atlas to drop as the stage next draws.
     retired: Rc<RefCell<Vec<Arc<RenderImage>>>>,
     /// Drawn again as a drop held for kerfd's answer runs out (`HOLD`).
@@ -376,6 +379,7 @@ impl StageView {
             wipe_armed: None,
             wipe: None,
             last_frame: None,
+            scaled: Rc::new(RefCell::new(None)),
             retired: Rc::new(RefCell::new(Vec::new())),
             hold_ends: motion::Redraw::default(),
             _subscriptions: subscriptions,
@@ -475,6 +479,9 @@ impl StageView {
                     forget_skim(session.entity_id(), cx);
                 }
                 self.kept = None;
+                if let Some(old) = self.scaled.borrow_mut().take() {
+                    self.retired.borrow_mut().push(old.image);
+                }
                 cx.notify();
             }
             // An edit kerfd refused says so: what was dropped goes back.
@@ -618,10 +625,14 @@ impl Render for StageView {
         let session = self.session.read(cx);
         let aspect = shown_aspect(session);
         let frame_size = picture::frame_size(session);
-        let frame = session
-            .picture
-            .as_ref()
-            .map(|picture| (picture.image.clone(), picture.width, picture.height));
+        let frame = session.picture.as_ref().map(|picture| FramePicture {
+            id: picture.id,
+            image: picture.image.clone(),
+            pixels: picture.pixels.clone(),
+            width: picture.width,
+            height: picture.height,
+            shown_size: picture.shown_size,
+        });
         let framed = frame.is_some();
         let safe_zones = session.prefs.safe_zones;
         let chosen_mask = session.chosen_mask.clone();
@@ -644,10 +655,14 @@ impl Render for StageView {
 
         // Overlays sit on the picture as it was placed last frame.
         // The canvas is placed in window coordinates; the overlays in the stage's own.
-        let placed = self
-            .area
-            .get()
-            .map(|area| place(Bounds::new(point(px(0.0), px(0.0)), area.size), aspect));
+        let scale = window.scale_factor();
+        let placed = self.area.get().map(|area| {
+            place(
+                Bounds::new(point(px(0.0), px(0.0)), area.size),
+                aspect,
+                scale,
+            )
+        });
         let stage = self.picture_canvas(
             Painting {
                 aspect,

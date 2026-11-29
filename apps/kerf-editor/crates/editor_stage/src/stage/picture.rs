@@ -97,7 +97,19 @@ pub fn wide(aspect: f32) -> bool {
 /// Where a picture's aspect starts to be wide.
 pub const WIDE_FROM: f32 = 1.2;
 
-pub(super) fn place(area: Bounds<Pixels>, aspect: f32) -> Placement {
+/// Snaps `bounds` onto whole device pixels at `scale` device pixels to the
+/// point so a pre-filtered video frame draws 1:1 with no sub-pixel blur or
+/// stroke beating.
+pub fn snap_bounds(bounds: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
+    let scale = scale.max(1.0);
+    let x = (f32::from(bounds.origin.x) * scale).round() / scale;
+    let y = (f32::from(bounds.origin.y) * scale).round() / scale;
+    let w = (f32::from(bounds.size.width) * scale).round().max(1.0) / scale;
+    let h = (f32::from(bounds.size.height) * scale).round().max(1.0) / scale;
+    Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+}
+
+pub(super) fn place(area: Bounds<Pixels>, aspect: f32, scale: f32) -> Placement {
     let phone = !wide(aspect);
     let margin = px(24.0);
     let bezel = if phone { px(9.0) } else { px(8.0) };
@@ -112,19 +124,25 @@ pub(super) fn place(area: Bounds<Pixels>, aspect: f32) -> Placement {
     } else {
         (inner.width, inner.width / aspect)
     };
-    let picture = Bounds::new(
-        point(
-            area.origin.x + (area.size.width - width) / 2.0,
-            area.origin.y + (area.size.height - height) / 2.0,
+    let picture = snap_bounds(
+        Bounds::new(
+            point(
+                area.origin.x + (area.size.width - width) / 2.0,
+                area.origin.y + (area.size.height - height) / 2.0,
+            ),
+            size(width, height),
         ),
-        size(width, height),
+        scale,
     );
     let device = Bounds::new(
         point(picture.origin.x - bezel, picture.origin.y - bezel),
-        size(width + bezel * 2.0, height + bezel * 2.0),
+        size(
+            picture.size.width + bezel * 2.0,
+            picture.size.height + bezel * 2.0,
+        ),
     );
     let (device_radius, picture_radius) = if phone {
-        let radius = (width.min(height) * 0.14).min(px(46.0));
+        let radius = (picture.size.width.min(picture.size.height) * 0.14).min(px(46.0));
         (radius + bezel, radius)
     } else {
         (px(14.0), px(6.0))
@@ -205,6 +223,25 @@ pub(super) fn apart(a: Pt, b: Pt) -> f64 {
 
 // ------------------------------------------------------------------ canvas
 
+/// The frame currently shown on the stage, with its source RGBA bytes and
+/// uploaded dimensions so prepaint can resample cleanly on resize or zoom.
+pub(super) struct FramePicture {
+    pub(super) id: u64,
+    pub(super) image: Arc<RenderImage>,
+    pub(super) pixels: Arc<[u8]>,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) shown_size: (u32, u32),
+}
+
+/// Cached display-sized resample kept when the stage resizes or zooms while
+/// showing a paused frame.
+pub(super) struct ScaledPicture {
+    frame_id: u64,
+    size: (u32, u32),
+    pub(super) image: Arc<RenderImage>,
+}
+
 /// What the picture's canvas paints this frame, worked out as the stage
 /// draws.
 pub(super) struct Painting {
@@ -214,7 +251,7 @@ pub(super) struct Painting {
     pub(super) frame_size: (u32, u32),
     pub(super) zoom: f32,
     /// The frame shown, and its pixels.
-    pub(super) frame: Option<(Arc<RenderImage>, u32, u32)>,
+    pub(super) frame: Option<FramePicture>,
     /// A poster stands in whole over it: the frame is not drawn.
     pub(super) covering: bool,
     /// The frame wiping away as a reel's side changed, and how far.
@@ -237,6 +274,14 @@ pub(super) struct Painting {
     pub(super) dragging: Option<CursorStyle>,
 }
 
+/// What `picture_canvas`'s prepaint hands to `paint_picture`.
+struct Prepared {
+    placement: Placement,
+    drawn: Bounds<Pixels>,
+    framed: bool,
+    display: Option<(Bounds<Pixels>, Arc<RenderImage>)>,
+}
+
 impl StageView {
     /// The picture as last placed, in the window's coordinates: where the
     /// workspace's export flight leaves from (`Workspace::fly_export_home`).
@@ -251,15 +296,19 @@ impl StageView {
     /// nothing drawn from now on shows them.
     pub(super) fn picture_canvas(
         &self,
-        painting: Painting,
+        mut painting: Painting,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let area_cell = self.area.clone();
         let picture_cell = self.picture.clone();
         let canvas_cell = self.canvas.clone();
         let shown_cell = self.shown.clone();
+        let scaled_cell = self.scaled.clone();
         let retired = self.retired.clone();
+        let session = self.session.clone();
         let (aspect, frame_size, zoom) = (painting.aspect, painting.frame_size, painting.zoom);
+        let covering = painting.covering;
+        let frame = painting.frame.take();
         let shown = painting.shown.clone();
         let this = cx.entity().downgrade();
         canvas(
@@ -271,15 +320,81 @@ impl StageView {
                     area_cell.set(Some(bounds));
                     window.refresh();
                 }
-                let placement = place(bounds, aspect);
+                let scale = window.scale_factor().max(1.0);
+                let placement = place(bounds, aspect, scale);
                 picture_cell.set(Some(placement.picture));
-                let drawn = zoomed(placement.picture, frame_size, zoom, window.scale_factor());
+                let drawn = snap_bounds(zoomed(placement.picture, frame_size, zoom, scale), scale);
                 canvas_cell.set(Some(drawn));
                 *shown_cell.borrow_mut() = shown;
-                (placement, drawn)
+                let target_rect = if zoom > 0.0 { drawn } else { placement.picture };
+                let target_px = (
+                    (f32::from(target_rect.size.width) * scale).round().max(1.0) as u32,
+                    (f32::from(target_rect.size.height) * scale)
+                        .round()
+                        .max(1.0) as u32,
+                );
+                session.read(cx).set_picture_target(target_px);
+                let framed = frame.is_some();
+                let display = if let (Some(frame), false) = (frame, covering) {
+                    let card = snap_bounds(contain(target_rect, frame.width, frame.height), scale);
+                    let card_px = (
+                        (f32::from(card.size.width) * scale).round().max(1.0) as u32,
+                        (f32::from(card.size.height) * scale).round().max(1.0) as u32,
+                    );
+                    let wanted =
+                        editor_session::session::fitted_size((frame.width, frame.height), card_px);
+                    let image = if frame.shown_size == wanted {
+                        if let Some(old) = scaled_cell.borrow_mut().take() {
+                            cx.drop_image(old.image, Some(window));
+                        }
+                        frame.image
+                    } else {
+                        let frame_id = frame.id;
+                        let cached = scaled_cell
+                            .borrow()
+                            .as_ref()
+                            .filter(|entry| entry.frame_id == frame_id && entry.size == wanted)
+                            .map(|entry| entry.image.clone());
+                        match cached {
+                            Some(image) => image,
+                            None => match editor_session::session::render_image_scaled(
+                                &frame.pixels,
+                                frame.width,
+                                frame.height,
+                                Some(wanted),
+                            ) {
+                                Some((image, size)) => {
+                                    if let Some(old) =
+                                        scaled_cell.borrow_mut().replace(ScaledPicture {
+                                            frame_id,
+                                            size,
+                                            image: image.clone(),
+                                        })
+                                    {
+                                        cx.drop_image(old.image, Some(window));
+                                    }
+                                    image
+                                }
+                                None => frame.image,
+                            },
+                        }
+                    };
+                    Some((card, image))
+                } else {
+                    if let Some(old) = scaled_cell.borrow_mut().take() {
+                        cx.drop_image(old.image, Some(window));
+                    }
+                    None
+                };
+                Prepared {
+                    placement,
+                    drawn,
+                    framed,
+                    display,
+                }
             },
-            move |bounds, (placement, drawn): (Placement, Bounds<Pixels>), window, cx| {
-                paint_picture(bounds, placement, drawn, painting, &this, window, cx);
+            move |bounds, prepared: Prepared, window, cx| {
+                paint_picture(bounds, prepared, painting, &this, window, cx);
             },
         )
         .absolute()
@@ -293,17 +408,20 @@ impl StageView {
 /// the light round the edge; a drag in hand holds the pointer.
 fn paint_picture(
     bounds: Bounds<Pixels>,
-    placement: Placement,
-    drawn: Bounds<Pixels>,
+    prepared: Prepared,
     painting: Painting,
     this: &WeakEntity<StageView>,
     window: &mut Window,
     cx: &mut App,
 ) {
+    let Prepared {
+        placement,
+        drawn,
+        framed,
+        display,
+    } = prepared;
     let Painting {
         zoom,
-        frame,
-        covering,
         wipe,
         compare,
         safe_zones,
@@ -317,7 +435,6 @@ fn paint_picture(
         dragging,
         ..
     } = painting;
-    let framed = frame.is_some();
     // The device: a bezel, a hairline round it.
     window.paint_quad(quad(
         placement.device,
@@ -337,7 +454,7 @@ fn paint_picture(
     ));
     // A poster standing in: under the cut Kerf builds it covers
     // the frame; with none, it is the picture until one comes.
-    if let (Some((image, width, height)), false) = (frame, covering) {
+    if let Some((card, image)) = display {
         // Whole, at its own shape; zoomed, cut to the picture.
         if zoom > 0.0 {
             window.with_content_mask(
@@ -345,19 +462,14 @@ fn paint_picture(
                     bounds: placement.picture,
                 }),
                 |window| {
-                    if let Err(error) = window.paint_image(
-                        contain(drawn, width, height),
-                        Corners::default(),
-                        image,
-                        0,
-                        false,
-                    ) {
+                    if let Err(error) =
+                        window.paint_image(card, Corners::default(), image, 0, false)
+                    {
                         log::warn!("the viewer's picture did not draw: {error}");
                     }
                 },
             );
         } else {
-            let card = contain(placement.picture, width, height);
             if let Err(error) = window.paint_image(
                 card,
                 Corners::all(placement.picture_radius),

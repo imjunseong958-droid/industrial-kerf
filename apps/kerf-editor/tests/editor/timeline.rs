@@ -9,10 +9,10 @@ use kerf_editor::prefs::TrackHeights;
 use kerf_editor::store::MediaActivity;
 use kerf_editor::theme::{layout, motion};
 use kerf_editor::timeline::{
-    activity_label, add_gain_key, band_line, drawn_along, extend, gain_at, gain_y, shown_version,
-    signal_at, signal_points, stepped_height, strip_has_transport, watch_look, watched_clips,
-    zoom_of_share, zoom_share, ClipWatch, StripFit, Tool, WatchLook, GAIN_CEILING, GAIN_FLOOR,
-    TRACK_LEAST, TRACK_MOST, TRACK_STEPS,
+    activity_label, add_gain_key, band_line, drawn_along, edge_pan_velocity, extend, gain_at,
+    gain_y, page_left, shown_version, signal_at, signal_points, stepped_height,
+    strip_has_transport, watch_look, watched_clips, zoom_of_share, zoom_share, ClipWatch, StripFit,
+    Tool, WatchLook, GAIN_CEILING, GAIN_FLOOR, TRACK_LEAST, TRACK_MOST, TRACK_STEPS,
 };
 use proptest::prelude::*;
 use serde_json::json;
@@ -906,6 +906,70 @@ proptest! {
         prop_assert_eq!(watched.ring, shown);
         prop_assert_eq!(watched.dim, 0.0);
         prop_assert_eq!(other, WatchLook { dim: shown, ..WatchLook::default() });
+    }
+}
+
+// ------------------------------------------------------------- viewport paging & edge pan
+
+#[test]
+fn fit_mode_never_pages_past_the_right_edge_and_zoomed_mode_pages_once() {
+    let width = 800.0_f32;
+    let end = 30.0_f64;
+    let fit = (width - 20.0) / end as f32;
+    // Near and at the right edge in Fit mode (where x > width - 24): never
+    // jump left away from 0, whether the playhead moved or held still.
+    for position in [0.0, 15.0, 29.5, 29.9, 30.0, 32.0] {
+        assert_eq!(page_left(false, 0.0, width, fit, end, position, true), 0.0);
+        assert_eq!(page_left(false, 0.0, width, fit, end, position, false), 0.0);
+    }
+    // Zoomed in (100 pt/s, ~7.9 s across): reaching the right margin pages
+    // forward so the playhead sits inside the viewport, and staying put does
+    // not bounce back.
+    let pps = 100.0_f32;
+    let paged = page_left(true, 0.0, width, pps, end, 7.8, true);
+    assert!(paged > 6.5 && paged < 7.8, "paged to {paged}");
+    assert_eq!(page_left(true, paged, width, pps, end, 7.8, false), paged);
+    assert_eq!(page_left(true, paged, width, pps, end, 8.2, true), paged);
+}
+
+proptest! {
+    #[test]
+    fn viewport_paging_is_zero_in_fit_and_bounded_when_zoomed(
+        width in 120.0f32..2000.0,
+        end in 2.0f64..600.0,
+        zoom_factor in 1.1f32..20.0,
+        left_share in 0.0f64..1.0,
+        pos_share in 0.0f64..1.1,
+        follow in any::<bool>(),
+    ) {
+        let fit = (width - 20.0) / end as f32;
+        let position = end * pos_share;
+        prop_assert_eq!(page_left(false, end * left_share, width, fit, end, position, follow), 0.0);
+
+        let pps = fit * zoom_factor;
+        let seconds = f64::from((width - 10.0).max(0.0) / pps);
+        let max_left = (end - seconds * 0.5).max(0.0);
+        let left = max_left * left_share;
+        let next = page_left(true, left, width, pps, end, position, follow);
+        prop_assert!(next >= 0.0 && next <= max_left + 1e-9, "{next} outside 0..={max_left}");
+    }
+
+    #[test]
+    fn edge_pan_velocity_is_smooth_symmetric_and_clamped(
+        width in 100.0f32..2000.0,
+        a in -500.0f32..2500.0,
+        b in -500.0f32..2500.0,
+    ) {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        let vlo = edge_pan_velocity(lo, width);
+        let vhi = edge_pan_velocity(hi, width);
+        // Monotonic across the lanes and symmetric about the centre.
+        prop_assert!(vlo <= vhi + 1e-4, "{lo}->{vlo} vs {hi}->{vhi}");
+        prop_assert!((edge_pan_velocity(width - lo, width) + vlo).abs() < 1e-3);
+        // Zero in the middle, bounded even far outside the window.
+        prop_assert_eq!(edge_pan_velocity(width * 0.5, width), 0.0);
+        prop_assert!(vlo.abs() <= 720.0 + 1e-3);
+        prop_assert!(vhi.abs() <= 720.0 + 1e-3);
     }
 }
 

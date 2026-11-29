@@ -12,6 +12,7 @@ use kerf_editor::focus::{
     typed_time, Region, NO_FRAME, TRACK_SIZE,
 };
 use kerf_editor::model::{Clip, Snapshot, SnapshotShow, Timeline};
+use kerf_editor::session::{fitted_size, resample_bgra};
 use kerf_editor::stage::overlay::{
     canvas_of, dragged, drawn, follow_point, mask_add, mask_names, mask_set, masks_of,
     new_mask_name, overlap_at, parse_path, path_holds, path_of, path_text, placement, property_at,
@@ -20,8 +21,8 @@ use kerf_editor::stage::overlay::{
 };
 use kerf_editor::stage::{
     base64_decode, hud, kerf_cutting, placed_clips, poster_source, preview_chip_words,
-    previewed_version, releases_cover, shows_program, transport_reasons, transport_tip, wide,
-    zoom_words, zoomed, Heard, Kept, TRANSPORT, WIDE_FROM, ZOOMS,
+    previewed_version, releases_cover, shows_program, snap_bounds, transport_reasons,
+    transport_tip, wide, zoom_words, zoomed, Heard, Kept, TRANSPORT, WIDE_FROM, ZOOMS,
 };
 use kerf_editor::store::{EditorState, Making, Preview};
 use kerf_editor::workspace::render_stop_holds;
@@ -940,6 +941,93 @@ fn the_zoom_draws_the_frame_at_its_own_pixels_centred() {
     let shown = zoomed(card, (1920, 1080), 0.5, 1.0);
     assert_eq!(shown.size, size(px(960.0), px(540.0)));
     assert_eq!(shown.center(), card.center());
+}
+
+#[test]
+fn area_downsampling_keeps_thin_strokes_even_and_preserves_uniform_colors() {
+    // Thin 1-pixel horizontal white strokes every 3 rows (like fine text
+    // strokes in a 1080p video) downscaled 3:1: linear-light area averaging
+    // keeps every row evenly lit instead of dropping/doubling strokes.
+    let (sw, sh) = (90u32, 99u32);
+    let mut rgba = vec![0u8; (sw * sh * 4) as usize];
+    for y in 0..sh {
+        let level = if y % 3 == 0 { 255u8 } else { 0u8 };
+        for x in 0..sw {
+            let at = ((y * sw + x) * 4) as usize;
+            rgba[at] = level;
+            rgba[at + 1] = level;
+            rgba[at + 2] = level;
+            rgba[at + 3] = 255;
+        }
+    }
+    let bgra = resample_bgra(&rgba, sw, sh, 30, 33).expect("downsampled");
+    let rows: Vec<u8> = (0..33usize).map(|y| bgra[(y * 30 + 15) * 4]).collect();
+    let min = *rows.iter().min().unwrap();
+    let max = *rows.iter().max().unwrap();
+    assert_eq!(
+        min, max,
+        "even 3:1 strokes must not beat across rows: {rows:?}"
+    );
+    // 1/3 luminance in linear light encodes to ~156 sRGB (not 85 in sRGB).
+    assert!(
+        (150..=162).contains(&min),
+        "expected linear-light 1/3 brightness (~156), got {min}"
+    );
+
+    // Every sRGB code value 0..=255 round-trips bit-exact through downscaling,
+    // and RGBA channels land in BGRA order.
+    for value in 0..=255u8 {
+        let mut solid = Vec::with_capacity(6 * 6 * 4);
+        for _ in 0..36 {
+            solid.extend_from_slice(&[value, 255 - value, value / 2, 255]);
+        }
+        let out = resample_bgra(&solid, 6, 6, 3, 3).expect("solid");
+        assert_eq!(
+            &out[0..4],
+            &[value / 2, 255 - value, value, 255],
+            "value {value}"
+        );
+    }
+}
+
+proptest! {
+    #[test]
+    fn fitted_size_preserves_aspect_without_upscaling(
+        sw in 16u32..3840,
+        sh in 16u32..2160,
+        mw in 16u32..3840,
+        mh in 16u32..2160,
+    ) {
+        let (w, h) = fitted_size((sw, sh), (mw, mh));
+        prop_assert!(w >= 1 && h >= 1);
+        prop_assert!(w <= sw && h <= sh, "never upscales: ({w},{h}) > ({sw},{sh})");
+        prop_assert!(w <= mw && h <= mh, "fits max: ({w},{h}) > ({mw},{mh})");
+        if sw <= mw && sh <= mh {
+            prop_assert_eq!((w, h), (sw, sh));
+        }
+    }
+
+    #[test]
+    fn snap_bounds_aligns_origin_and_size_to_device_pixels(
+        x in -100.0f32..1600.0,
+        y in -100.0f32..1000.0,
+        w in 0.1f32..1600.0,
+        h in 0.1f32..1000.0,
+        scale in prop::sample::select(vec![1.0f32, 1.5, 2.0, 3.0]),
+    ) {
+        let snapped = snap_bounds(Bounds::new(point(px(x), px(y)), size(px(w), px(h))), scale);
+        for coord in [
+            f32::from(snapped.origin.x),
+            f32::from(snapped.origin.y),
+            f32::from(snapped.size.width),
+            f32::from(snapped.size.height),
+        ] {
+            let dev = coord * scale;
+            prop_assert!((dev - dev.round()).abs() < 1e-3, "{coord} * {scale} = {dev}");
+        }
+        prop_assert!(f32::from(snapped.size.width) * scale >= 1.0 - 1e-3);
+        prop_assert!(f32::from(snapped.size.height) * scale >= 1.0 - 1e-3);
+    }
 }
 
 #[test]

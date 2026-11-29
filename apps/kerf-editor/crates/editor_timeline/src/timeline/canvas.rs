@@ -107,6 +107,14 @@ impl Pen {
     pub(super) fn at(&self, x: f32, y: f32) -> Point<Pixels> {
         point(px(self.x + x), px(self.y + y))
     }
+
+    /// Horizontal range of the active content mask in canvas-local points.
+    pub(super) fn visible_x(&self, window: &Window) -> (f32, f32) {
+        let mask = window.content_mask().bounds;
+        let left = f32::from(mask.origin.x) - self.x;
+        let right = left + f32::from(mask.size.width);
+        (left, right)
+    }
 }
 
 pub(super) struct Fonts {
@@ -927,8 +935,9 @@ fn paint_transition(
     if x1 < 0.0 || x0 > width {
         return;
     }
+    let (left, right) = (x0.max(-4.0), x1.min(width + 4.0));
     let tall = row.height - 2.0 * CLIP_INSET;
-    let mark = pen.rect(x0, y + CLIP_INSET + tall * 0.25, x1 - x0, tall * 0.5);
+    let mark = pen.rect(left, y + CLIP_INSET + tall * 0.25, right - left, tall * 0.5);
     let hatch = pattern_slash(theme::with_alpha(theme::ink(), 0.55).into(), 1.0, 3.0);
     let outline = theme::with_alpha(theme::ink2(), 0.7);
     window.paint_quad(quad(

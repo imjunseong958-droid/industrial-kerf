@@ -89,7 +89,7 @@ pub use pointer::extend;
 pub use signal::{signal_at, signal_points};
 pub use strip::{strip_has_transport, StripFit};
 pub use tools::Tool;
-pub use viewport::{zoom_of_share, zoom_share};
+pub use viewport::{edge_pan_velocity, page_left, zoom_of_share, zoom_share};
 pub use watch::{watch_look, watched_clips, ClipWatch, WatchLook};
 
 use drag::{Gesture, Pending};
@@ -111,6 +111,7 @@ use serde_json::Value;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
+use std::time::Instant;
 use strip::StripWidths;
 use viewport::{Viewport, ZOOM_STEP};
 
@@ -157,6 +158,11 @@ pub struct TimelineView {
     /// Where the zoom slider was last laid out, in the window.
     slider: Rc<Cell<Bounds<Pixels>>>,
     gesture: Option<Gesture>,
+    /// Pointer position (local x, window y) while a clip or scrub drag is
+    /// held, and when edge panning last ticked, so holding past the edge
+    /// pans smoothly frame by frame.
+    drag_pointer: Option<(f32, f32)>,
+    last_edge_pan: Option<Instant>,
     hover: Option<Hover>,
     pending: Option<Pending>,
     /// The playhead as last laid out, to follow it when it moves.
@@ -244,6 +250,8 @@ impl TimelineView {
             bounds: Rc::new(Cell::new(Bounds::default())),
             slider: Rc::new(Cell::new(Bounds::default())),
             gesture: None,
+            drag_pointer: None,
+            last_edge_pan: None,
             hover: None,
             pending: None,
             last_position: 0.0,
@@ -447,6 +455,7 @@ impl Render for TimelineView {
         // again.
         self.let_pending_go(cx);
         self.lay_out(cx);
+        self.tick_edge_pan(window, cx);
         self.follow(cx);
         // Skimming the picture or the lanes moves what it shows, not the
         // playhead: the picture keeps the window's playhead where it was.

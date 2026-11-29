@@ -1,5 +1,5 @@
 //! What travels over the window ([`Flight`]): a frame of the picture going
-//! home to the project's row (Manual export, Going home), the clips of a cut
+//! home to the project's row (Manual export), the clips of a cut
 //! Kerf builds flying from their footage to the timeline, the picture's
 //! stand-in growing out of what it came from, the picture going back into its
 //! card, and what is let go as its landing goes. Where each is at a moment
@@ -49,9 +49,6 @@ pub enum FlightKind {
     /// Manual export: a frame of the picture, fading as it goes
     /// ([`export_flight_at`]).
     Export,
-    /// Going home: the picture itself, whole and clear until it lands
-    /// ([`home_flight_at`]).
-    Home,
     /// A clip of a cut being built, from its footage tile (or over the
     /// composer) to where the timeline draws it, ringed and named
     /// ([`clip_flight_at`]); it lands where the clip is drawn now.
@@ -80,7 +77,6 @@ impl FlightKind {
     pub fn at(&self, elapsed: Duration) -> Option<(f32, f32)> {
         match self {
             FlightKind::Export => export_flight_at(elapsed),
-            FlightKind::Home => home_flight_at(elapsed),
             FlightKind::Clip { .. } => clip_flight_at(elapsed),
             FlightKind::Grow { released, .. } => grow_flight_at(
                 elapsed,
@@ -99,10 +95,7 @@ impl FlightKind {
         match self {
             FlightKind::Clip { .. } => goes == PaneGoes::Picture,
             FlightKind::Grow { .. } => goes == PaneGoes::Timeline,
-            FlightKind::Export
-            | FlightKind::Home
-            | FlightKind::Back { .. }
-            | FlightKind::LetGo { .. } => true,
+            FlightKind::Export | FlightKind::Back { .. } | FlightKind::LetGo { .. } => true,
         }
     }
 }
@@ -169,60 +162,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Going home: Kerf rendered the whole cut itself in the turn that ended,
-    /// so the picture shrinks into the project's row in the sidebar and the
-    /// panel goes, the conversation taking the room back. Not under Reduce
-    /// Motion (nothing moves; the panel stays), nor with no picture showing or
-    /// the sidebar away (no row to go into).
-    pub(super) fn go_home(&mut self, cx: &mut Context<Self>) {
-        if motion::reduced()
-            || !self.sidebar_open
-            || self.sidebar_gives_way
-            || !self.panel_open
-            || self.picture_shown.target() < 0.5
-            || self.modal.is_some()
-        {
-            return;
-        }
-        let Some(row) = self.sidebar.read(cx).project_row_bounds() else {
-            return;
-        };
-        let session = self.session.read(cx);
-        let Some(picture) = session.picture.as_ref() else {
-            return;
-        };
-        let Some(from) = self.stage.read(cx).picture_bounds().or_else(|| {
-            self.stage_slot
-                .get()
-                .map(|slot| picture_within(slot.bounds, picture.width, picture.height))
-        }) else {
-            return;
-        };
-        let flight = Flight {
-            image: picture.image.clone(),
-            frame: true,
-            from,
-            to: landing_in(row),
-            started: Instant::now(),
-            kind: FlightKind::Home,
-        };
-        // What flew into the panel has nowhere to land now.
-        self.let_flights_go(PaneGoes::Panel);
-        self.flights.push(flight);
-        // The panel goes as the picture does, and stays gone: the snapshot
-        // the turn's end brings (and any after it) does not open it again,
-        // so it does not come back the moment it went. Asked for, it comes.
-        self.panel_open = false;
-        self.panel_by_hand = true;
-        self.panel_shown.go(0.0, scene::STAGE);
-        if self.media_open {
-            self.media_open = false;
-            self.media_shown.go(0.0, scene::STAGE);
-        }
-        self.settle_soon(cx);
-        self.tell_picture_open(cx);
-    }
-
     /// What flies this frame: each flight where it has got to and how
     /// clear, `to` following what it lands on (a clip where the timeline
     /// draws it now, the picture where it is to be, a card where the
@@ -250,7 +189,7 @@ impl Workspace {
                 FlightKind::Clip { clip, .. } => self.timeline.read(cx).clip_bounds(clip),
                 FlightKind::Grow { .. } => picture_home,
                 FlightKind::Back { proposal } => self.chat.read(cx).cut_picture_bounds(proposal),
-                FlightKind::Export | FlightKind::Home | FlightKind::LetGo { .. } => None,
+                FlightKind::Export | FlightKind::LetGo { .. } => None,
             }
             .unwrap_or(flight.to);
             let mut flight = Flight { to, ..flight };
@@ -695,9 +634,7 @@ pub(super) fn flown(drawn: Drawn) -> AnyElement {
     let (radius, whole) = match &kind {
         FlightKind::Clip { .. } => (theme::radius::SMALL, false),
         FlightKind::Grow { .. } | FlightKind::Back { .. } => (theme::radius::CARD, true),
-        FlightKind::Export | FlightKind::Home | FlightKind::LetGo { .. } => {
-            (theme::radius::CARD, false)
-        }
+        FlightKind::Export | FlightKind::LetGo { .. } => (theme::radius::CARD, false),
     };
     let fit = if whole {
         ObjectFit::Contain
@@ -765,21 +702,6 @@ pub fn export_flight_at(elapsed: Duration) -> Option<(f32, f32)> {
     let opacity = FLIGHT_FROM + (FLIGHT_TO - FLIGHT_FROM) * t;
     let fading = ((elapsed - flight) / land).clamp(0.0, 1.0);
     Some((motion::ease(t), opacity * (1.0 - fading)))
-}
-
-/// Where the picture going home is at `elapsed`: how far along (eased,
-/// 0..1) over [`scene::STAGE`], whole and clear, then how clear as it fades
-/// where it landed over [`scene::FLIGHT_LAND`]. None once it has gone.
-pub fn home_flight_at(elapsed: Duration) -> Option<(f32, f32)> {
-    if elapsed >= scene::STAGE + scene::FLIGHT_LAND {
-        return None;
-    }
-    let travel = scene::STAGE.as_secs_f32();
-    let land = scene::FLIGHT_LAND.as_secs_f32();
-    let elapsed = elapsed.as_secs_f32();
-    let t = (elapsed / travel).clamp(0.0, 1.0);
-    let fading = ((elapsed - travel) / land).clamp(0.0, 1.0);
-    Some((motion::ease(t), 1.0 - fading))
 }
 
 /// How clear a manual export's frame is as it leaves the picture and as it lands.

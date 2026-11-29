@@ -71,14 +71,59 @@ impl SignalDraw {
     }
 }
 
-/// A signal's values 0..1 spread across `(x, y, w, h)`, filled under.
+/// A signal's values 0..1 spread across `(x, y, w, h)`, filled under,
+/// sliced to the visible content mask and thinned when zoomed out.
 pub(super) fn paint_signal(
     values: &[f64],
     (x, y, w, h): (f32, f32, f32, f32),
     pen: Pen,
     window: &mut Window,
 ) {
-    let points = signal_points(values, (x, y, w, h));
+    if values.is_empty() || w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let (vis_left, vis_right) = pen.visible_x(window);
+    let (clip_left, clip_right) = (vis_left - 2.0, vis_right + 2.0);
+    if x + w < clip_left || x > clip_right {
+        return;
+    }
+    if values.len() == 1 {
+        let left = x.max(clip_left);
+        let right = (x + w).min(clip_right);
+        if right > left {
+            let py = y + h - values[0].clamp(0.0, 1.0) as f32 * h;
+            window.paint_quad(fill(
+                pen.rect(left, py, right - left, (y + h - py).max(0.0)),
+                lane_ink::peak(false),
+            ));
+            window.paint_quad(fill(
+                pen.rect(left, py - 0.5, right - left, 1.0),
+                lane_ink::rms(false),
+            ));
+        }
+        return;
+    }
+    let last = values.len() - 1;
+    let first = (((clip_left - x) / w) * last as f32).floor().max(0.0) as usize;
+    let first = first.min(last.saturating_sub(1));
+    let end =
+        ((((clip_right - x) / w) * last as f32).ceil().max(0.0) as usize).clamp(first + 1, last);
+    let vis_w = (clip_right - clip_left).max(1.0).min(w);
+    let step = ((end - first) / ((vis_w.ceil() as usize) * 2).max(1)).max(1);
+    let point_at = |index: usize| {
+        let along = index as f32 / last as f32;
+        (
+            x + along * w,
+            y + h - values[index].clamp(0.0, 1.0) as f32 * h,
+        )
+    };
+    let mut points = Vec::with_capacity((end - first) / step + 2);
+    let mut index = first;
+    while index < end {
+        points.push(point_at(index));
+        index += step;
+    }
+    points.push(point_at(end));
     if points.len() < 2 {
         return;
     }
@@ -135,24 +180,45 @@ pub(super) fn paint_drawn(
     pen: Pen,
     window: &mut Window,
 ) {
+    if drawn.is_empty() || w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let (vis_left, vis_right) = pen.visible_x(window);
+    let (clip_left, clip_right) = (vis_left - 2.0, vis_right + 2.0);
+    if x + w < clip_left || x > clip_right {
+        return;
+    }
     let last = (frames - 1).max(1) as f32;
+    if drawn.len() == 1 {
+        if let Some((frame, value)) = drawn.iter().next() {
+            let (cx_, cy) = (x + w * *frame as f32 / last, y + h - h * *value as f32);
+            if (clip_left..=clip_right).contains(&cx_) {
+                window.paint_quad(fill(pen.rect(cx_ - 1.0, cy - 1.0, 2.0, 2.0), theme::ink()));
+            }
+        }
+        return;
+    }
+    let lo = (((clip_left - x) / w) * last).floor().max(0.0) as i64;
+    let hi = (((clip_right - x) / w) * last).ceil().max(0.0) as i64;
+    let before = drawn.range(..lo).next_back();
+    let middle = drawn.range(lo..=hi);
+    let after = drawn
+        .range((std::ops::Bound::Excluded(hi), std::ops::Bound::Unbounded))
+        .next();
     let mut line = PathBuilder::stroke(px(1.5));
-    for (index, (frame, value)) in drawn.iter().enumerate() {
+    let mut count = 0usize;
+    for (frame, value) in before.into_iter().chain(middle).chain(after) {
         let at = pen.at(x + w * *frame as f32 / last, y + h - h * *value as f32);
-        if index == 0 {
+        if count == 0 {
             line.move_to(at);
         } else {
             line.line_to(at);
         }
+        count += 1;
     }
-    if drawn.len() == 1 {
-        if let Some((frame, value)) = drawn.iter().next() {
-            let (cx_, cy) = (x + w * *frame as f32 / last, y + h - h * *value as f32);
-            window.paint_quad(fill(pen.rect(cx_ - 1.0, cy - 1.0, 2.0, 2.0), theme::ink()));
-        }
-        return;
-    }
-    if let Ok(path) = line.build() {
+    if count >= 2
+        && let Ok(path) = line.build()
+    {
         window.paint_path(path, theme::ink());
     }
 }

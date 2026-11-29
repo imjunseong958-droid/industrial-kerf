@@ -10,7 +10,7 @@ use super::lane_ink;
 use super::lanes::ClipBox;
 use super::TimelineView;
 use editor_state::model::{ClipShow, EditKey, EditParam, GainKey, Interp};
-use gpui::{px, Context, PathBuilder, Window};
+use gpui::{fill, px, Context, PathBuilder, Window};
 use serde_json::json;
 
 /// The lowest and highest a sound clip's rubber band reads, in dB.
@@ -218,26 +218,72 @@ fn line_y(points: &[(f32, f32)], x: f32) -> Option<f32> {
     })
 }
 
-/// A rubber band: the line, and a diamond on each key.
+/// A rubber band: the line, and a diamond on each key, clipped to the visible
+/// mask so zoomed clips never pass off-screen coordinates to the path builder.
 pub(super) fn paint_band(points: &[(f32, f32)], keyed: bool, pen: Pen, window: &mut Window) {
-    let mut line = PathBuilder::stroke(px(1.0));
-    for (index, (x, y)) in points.iter().enumerate() {
-        if index == 0 {
-            line.move_to(pen.at(*x, *y));
+    let (vis_left, vis_right) = pen.visible_x(window);
+    let (clip_left, clip_right) = (vis_left - 2.0, vis_right + 2.0);
+    let mut visible: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let mut all_flat = true;
+    for pair in points.windows(2) {
+        let ((ax, ay), (bx, by)) = (pair[0], pair[1]);
+        if bx < clip_left || ax > clip_right {
+            continue;
+        }
+        let span = bx - ax;
+        let (cx0, cy0) = if ax < clip_left && span > 0.0 {
+            (clip_left, ay + (by - ay) * (clip_left - ax) / span)
         } else {
-            line.line_to(pen.at(*x, *y));
+            (ax, ay)
+        };
+        let (cx1, cy1) = if bx > clip_right && span > 0.0 {
+            (clip_right, ay + (by - ay) * (clip_right - ax) / span)
+        } else {
+            (bx, by)
+        };
+        if (cy0 - cy1).abs() > 0.01 {
+            all_flat = false;
+        }
+        visible.push((cx0, cy0, cx1, cy1));
+    }
+    if visible.is_empty() {
+        return;
+    }
+    if all_flat {
+        for &(ax, ay, bx, _) in &visible {
+            if bx > ax {
+                window.paint_quad(fill(
+                    pen.rect(ax, ay - 0.5, bx - ax, 1.0),
+                    lane_ink::rubber_band(),
+                ));
+            }
+        }
+    } else {
+        let mut line = PathBuilder::stroke(px(1.0));
+        let mut pen_at: Option<(f32, f32)> = None;
+        for &(ax, ay, bx, by) in &visible {
+            let contiguous =
+                pen_at.is_some_and(|(px_, py)| (px_ - ax).abs() < 1e-3 && (py - ay).abs() < 1e-3);
+            if !contiguous {
+                line.move_to(pen.at(ax, ay));
+            }
+            line.line_to(pen.at(bx, by));
+            pen_at = Some((bx, by));
+        }
+        if let Ok(path) = line.build() {
+            window.paint_path(path, lane_ink::rubber_band());
         }
     }
-    if let Ok(path) = line.build() {
-        window.paint_path(path, lane_ink::rubber_band());
-    }
     if keyed && points.len() > 2 {
-        for (x, y) in &points[1..points.len() - 1] {
+        for &(x, y) in &points[1..points.len() - 1] {
+            if x < vis_left - 5.0 || x > vis_right + 5.0 {
+                continue;
+            }
             let mut diamond = PathBuilder::fill();
-            diamond.move_to(pen.at(*x, y - 4.0));
-            diamond.line_to(pen.at(x + 4.0, *y));
-            diamond.line_to(pen.at(*x, y + 4.0));
-            diamond.line_to(pen.at(x - 4.0, *y));
+            diamond.move_to(pen.at(x, y - 4.0));
+            diamond.line_to(pen.at(x + 4.0, y));
+            diamond.line_to(pen.at(x, y + 4.0));
+            diamond.line_to(pen.at(x - 4.0, y));
             diamond.close();
             if let Ok(path) = diamond.build() {
                 window.paint_path(path, lane_ink::key());

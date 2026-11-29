@@ -5,6 +5,10 @@
 //! regions that draw it ([`Playhead`]). Without a project (the launcher)
 //! there is no bridge.
 
+mod scale;
+
+pub use scale::{fitted_size, resample_bgra};
+
 use editor_state::model::{ClipShow, SourceShow, Timeline, TimelineShow};
 use editor_state::prefs::{Prefs, Provider};
 use editor_state::store::{Change, EditorState};
@@ -18,6 +22,7 @@ use kerf_bridge::{
     FocusScope,
 };
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::{self, Future};
 use std::path::{Path, PathBuf};
@@ -74,9 +79,18 @@ pub enum KeyKept {
 
 /// The newest picture playback drew, ready to draw.
 pub struct Picture {
+    /// Monotonic id assigned on each frame shown, so the stage's resize cache
+    /// never confuses two frames whose buffers reused an address.
+    pub id: u64,
     pub image: Arc<RenderImage>,
+    /// Source RGBA frame (`width` × `height`), kept for this newest frame so
+    /// the stage can resample cleanly on resize or zoom without re-decoding.
+    pub pixels: Arc<[u8]>,
     pub width: u32,
     pub height: u32,
+    /// Pixel dimensions of `image` (downscaled to display device pixels when
+    /// the stage draws smaller than `width` × `height`).
+    pub shown_size: (u32, u32),
     pub time: f64,
     /// The last frame of the playback before, standing in since playback
     /// was opened again until the new one's first frame comes.
@@ -112,6 +126,11 @@ pub struct Session {
     pub state: EditorState,
     pub prefs: Prefs,
     pub picture: Option<Picture>,
+    /// Target device pixels the stage last drew the picture into, so new
+    /// playback frames downsample straight to 1:1 display pixels before
+    /// uploading to GPUI's atlas.
+    picture_target: Cell<Option<(u32, u32)>>,
+    picture_id: u64,
     /// Notified when the playhead, the picture or the caption change ([`Playhead`]).
     pub playhead: Entity<Playhead>,
     /// The playhead was moved here (a seek) rather than by a clock: the
@@ -486,6 +505,8 @@ impl Session {
                 state: EditorState::default(),
                 prefs,
                 picture: None,
+                picture_target: Cell::new(None),
+                picture_id: 0,
                 playhead: cx.new(|_| Playhead),
                 moved: false,
                 conversation: None,
@@ -795,6 +816,19 @@ impl Session {
         Pump::Wait(self.pump_due)
     }
 
+    /// The device pixel size the stage last drew the picture into, if known.
+    pub fn picture_target(&self) -> Option<(u32, u32)> {
+        self.picture_target.get()
+    }
+
+    /// Records the stage's current display target in device pixels so incoming
+    /// frames are pre-filtered to match it 1:1.
+    pub fn set_picture_target(&self, size: (u32, u32)) {
+        if size.0 > 0 && size.1 > 0 {
+            self.picture_target.set(Some(size));
+        }
+    }
+
     /// Shows `frame` as the picture; whether it did.
     fn show_frame(
         &mut self,
@@ -822,14 +856,22 @@ impl Session {
                 self.pointer = None;
             }
         }
-        let Some(image) = render_image(&frame.pixels, frame.width, frame.height) else {
+        let target = self.picture_target.get();
+        let Some((image, shown_size)) =
+            render_image_scaled(&frame.pixels, frame.width, frame.height, target)
+        else {
             return false;
         };
+        let pixels = frame.pixels;
+        self.picture_id = self.picture_id.wrapping_add(1);
         self.drop_picture(window, cx);
         self.picture = Some(Picture {
+            id: self.picture_id,
             image,
+            pixels,
             width: frame.width,
             height: frame.height,
+            shown_size,
             time: frame.time,
             standing_in: false,
         });
@@ -2859,18 +2901,28 @@ pub fn activity_of_command(
 /// A playback picture (RGBA, `width` × `height`) as an image GPUI draws,
 /// whose textures take BGRA.
 pub fn render_image(pixels: &[u8], width: u32, height: u32) -> Option<Arc<RenderImage>> {
-    let expected = (width as usize)
-        .checked_mul(height as usize)?
-        .checked_mul(4)?;
-    if width == 0 || height == 0 || pixels.len() != expected {
-        return None;
-    }
-    let mut bgra = pixels.to_vec();
-    for pixel in bgra.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    let buffer = image::RgbaImage::from_raw(width, height, bgra)?;
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+    render_image_scaled(pixels, width, height, None).map(|(image, _)| image)
+}
+
+/// A playback picture (RGBA, `width` × `height`) downsampled in linear light
+/// to fit within `max` device pixels (never upscaled) and converted to BGRA
+/// for GPUI's atlas, returning the image and its actual pixel size.
+pub fn render_image_scaled(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    max: Option<(u32, u32)>,
+) -> Option<(Arc<RenderImage>, (u32, u32))> {
+    let (dst_w, dst_h) = match max {
+        Some(max) => fitted_size((width, height), max),
+        None => (width, height),
+    };
+    let bgra = resample_bgra(pixels, width, height, dst_w, dst_h)?;
+    let buffer = image::RgbaImage::from_raw(dst_w, dst_h, bgra)?;
+    Some((
+        Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])),
+        (dst_w, dst_h),
+    ))
 }
 
 /// The kerfd beside the editor, else the checkout's build, else the PATH's.

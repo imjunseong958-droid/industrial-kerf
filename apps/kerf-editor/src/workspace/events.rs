@@ -19,7 +19,7 @@ use editor_timeline::timeline::TimelineView;
 use editor_ui::input::{InputEvent, TextInput};
 use editor_ui::theme::motion as scene;
 use gpui::{App, Context, Entity, FocusHandle, Subscription, Window};
-use kerf_bridge::event::{AgentState, AgentUpdate, ConnectionStatus, Export, ExportStatus};
+use kerf_bridge::event::{AgentState, ConnectionStatus, Export, ExportStatus};
 use kerf_bridge::{Command, CommandName, ConversationsRequest, Event};
 use std::collections::HashSet;
 
@@ -326,9 +326,6 @@ impl Workspace {
             // front on it.
             Change::TurnEnded => {
                 self.live_seen.clear();
-                if std::mem::take(&mut self.turn_rendered) {
-                    self.go_home(cx);
-                }
                 let ended = self.working_in.take();
                 if !window.is_window_active()
                     && let Some(ended) = ended
@@ -349,14 +346,6 @@ impl Workspace {
     /// stays there); a failed turn's goes when the next turn starts.
     fn bridge_event(&mut self, event: &Event, cx: &mut Context<Self>) {
         match event {
-            // The cut itself was rendered in this turn (not a range, a
-            // draft or a proposal): it goes home when the turn ends.
-            Event::Agent(AgentUpdate::Tool {
-                rendered: Some(true),
-                ..
-            }) => {
-                self.turn_rendered = true;
-            }
             // When the project was last edited, for the title's tooltip.
             Event::State { snapshot } => {
                 self.revision_time = snapshot

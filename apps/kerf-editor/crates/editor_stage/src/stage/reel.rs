@@ -210,9 +210,12 @@ impl StageView {
         let Some(rgba) = base64_decode(&preview.rgba) else {
             return;
         };
-        if let Some(still) =
-            editor_session::session::render_image(&rgba, preview.width, preview.height)
-        {
+        if let Some((still, _)) = editor_session::session::render_image_scaled(
+            &rgba,
+            preview.width,
+            preview.height,
+            self.session.read(cx).picture_target(),
+        ) {
             if let Some((old, _)) = self.compare.replace((still, Instant::now())) {
                 self.retire(old);
             }
