@@ -611,8 +611,9 @@ impl Bridge {
                     Some(focus) => kerf_agent::focused_request(&text, focus),
                     None => text.clone(),
                 };
-                match self.shared.agent.steer(text, focused, at) {
+                match self.shared.agent.steer(text, focused, at, &self.events_tx) {
                     agent::SteerOutcome::Refused => false,
+                    agent::SteerOutcome::EmittedLive => true,
                     agent::SteerOutcome::SentLive { prompt, at } => {
                         let tx = self.events_tx.clone();
                         self.shared.workers.spawn("bridge:steer", move || {
