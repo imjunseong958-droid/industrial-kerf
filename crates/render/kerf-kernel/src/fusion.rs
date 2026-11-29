@@ -108,13 +108,11 @@ impl OpKind {
         !matches!(self, Self::Invert(4) | Self::AlphaAdjust | Self::Unmult)
     }
 
-    /// Whether this op already benefits from fused compilation even when run alone (e.g. a
-    /// `Lumetri` look+wheels grade that unfused `fx.wgsl` splits across two VRAM passes).
+    /// Whether this op already benefits from fused compilation even when run alone (all `Lumetri`
+    /// grades strip dead stages via bitmask specialization and fuse Basic+Look+Wheels into one
+    /// pass, keeping standalone and stacked grades bit-identical).
     pub const fn prefers_fused(self) -> bool {
-        matches!(
-            self,
-            Self::Lumetri { flags, look } if look > 0 || (flags & LUMETRI_WHEELS) != 0
-        )
+        matches!(self, Self::Lumetri { .. })
     }
 }
 
@@ -483,6 +481,16 @@ pub(crate) fn enc3<N: Num>(c: [N; 3]) -> [N; 3] {
 }
 
 #[inline(always)]
+fn enc3_exact<N: Num>(c: [N; 3]) -> [N; 3] {
+    let zero = N::lit(0.0);
+    [
+        c[0].max(zero).linear_to_srgb_exact(),
+        c[1].max(zero).linear_to_srgb_exact(),
+        c[2].max(zero).linear_to_srgb_exact(),
+    ]
+}
+
+#[inline(always)]
 pub(crate) fn dec3<N: Num>(c: [N; 3]) -> [N; 3] {
     let (zero, one) = (N::lit(0.0), N::lit(1.0));
     [
@@ -594,6 +602,7 @@ pub(crate) fn apply_rgb_op<N: Num>(
     c: [N; 3],
     kind: OpKind,
     coord: CoordCtx<N>,
+    exact_srgb_entry: bool,
     mut next: impl FnMut() -> [N; 4],
 ) -> [N; 3] {
     let (zero, half, one) = (N::lit(0.0), N::lit(0.5), N::lit(1.0));
@@ -738,11 +747,16 @@ pub(crate) fn apply_rgb_op<N: Num>(
         OpKind::Lumetri { flags, look } => {
             let two = N::lit(2.0);
             let three = N::lit(3.0);
-            let mut v = if (flags & LUMETRI_GAIN) != 0 {
+            let lin_in = if (flags & LUMETRI_GAIN) != 0 {
                 let ge = next();
-                enc3([c[0] * ge[0], c[1] * ge[1], c[2] * ge[2]])
+                [c[0] * ge[0], c[1] * ge[1], c[2] * ge[2]]
             } else {
-                enc3(c)
+                c
+            };
+            let mut v = if exact_srgb_entry {
+                enc3_exact(lin_in)
+            } else {
+                enc3(lin_in)
             };
             if (flags & LUMETRI_TONE) != 0 {
                 let p = next();
@@ -989,8 +1003,17 @@ pub(crate) fn eval_chain_at<N: Num>(
                 || p,
                 || {
                     let mut c = [p[0] / a, p[1] / a, p[2] / a];
+                    let mut prev_lumetri = false;
                     for &kind in run {
-                        c = apply_rgb_op(c, kind, coord, &mut next_param);
+                        let is_lumetri = matches!(kind, OpKind::Lumetri { .. });
+                        c = apply_rgb_op(
+                            c,
+                            kind,
+                            coord,
+                            prev_lumetri && is_lumetri,
+                            &mut next_param,
+                        );
+                        prev_lumetri = is_lumetri;
                     }
                     [c[0] * a, c[1] * a, c[2] * a, a]
                 },
@@ -1044,12 +1067,15 @@ pub fn eval_fused_at<N: Num>(mut p: [N; 4], ops: &[PixelOp], px: [N; 2], size: [
                 || {
                     let mut idx = run_start;
                     let mut c = [p[0] / a, p[1] / a, p[2] / a];
+                    let mut prev_lumetri = false;
                     for &kind in run {
-                        c = apply_rgb_op(c, kind, coord, || {
+                        let is_lumetri = matches!(kind, OpKind::Lumetri { .. });
+                        c = apply_rgb_op(c, kind, coord, prev_lumetri && is_lumetri, || {
                             let row = packed[idx];
                             idx += 1;
                             row.map(N::lit)
                         });
+                        prev_lumetri = is_lumetri;
                     }
                     [c[0] * a, c[1] * a, c[2] * a, a]
                 },
@@ -1132,8 +1158,10 @@ pub fn compile_fused(kinds: &[OpKind]) -> FusedShader {
                 Graph::input("c.y"),
                 Graph::input("c.z"),
             ];
+            let mut prev_lumetri = false;
             for &kind in kinds {
-                c = apply_rgb_op(c, kind, coord, || {
+                let is_lumetri = matches!(kind, OpKind::Lumetri { .. });
+                c = apply_rgb_op(c, kind, coord, prev_lumetri && is_lumetri, || {
                     let slot = cursor;
                     cursor += 1;
                     [
@@ -1143,6 +1171,7 @@ pub fn compile_fused(kinds: &[OpKind]) -> FusedShader {
                         Graph::input(format!("u.p[{slot}u].w")),
                     ]
                 });
+                prev_lumetri = is_lumetri;
             }
             vec![c[0], c[1], c[2]]
         })

@@ -181,8 +181,10 @@ pub fn compile_spatial(sig: &SpatialSignature) -> FusedShader {
                 Graph::input("c.y"),
                 Graph::input("c.z"),
             ];
+            let mut prev_lumetri = false;
             for &kind in &sig.tail {
-                c = apply_rgb_op(c, kind, coord, || {
+                let is_lumetri = matches!(kind, OpKind::Lumetri { .. });
+                c = apply_rgb_op(c, kind, coord, prev_lumetri && is_lumetri, || {
                     let slot = cursor;
                     cursor += 1;
                     [
@@ -192,6 +194,7 @@ pub fn compile_spatial(sig: &SpatialSignature) -> FusedShader {
                         Graph::input(format!("u.p[{slot}u].w")),
                     ]
                 });
+                prev_lumetri = is_lumetri;
             }
             vec![c[0], c[1], c[2]]
         })

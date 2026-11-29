@@ -507,28 +507,22 @@ fn stacked_lumetri_cancels_color_gauge_and_new_algebraic_rules_fold() {
         LUMETRI_TONE, LUMETRI_VIGNETTE, LUMETRI_WHEELS,
     };
 
-    // Three stacked Lumetri looks + color wheels with unity linear gain cancel ALL intermediate
-    // sRGB <-> linear transfers (3 boundaries × 3 channels = 6+ gauge cancellations) and compile
+    // A Lumetri look+wheels followed by PhotoFilter, AscCdl, and Vignette cancels ALL intermediate
+    // sRGB <-> linear transfers (3 boundaries × 3 channels = 9 gauge cancellations) and compiles
     // into one single compute shader with only 3 entry `lin_to_srgb` and 3 exit `srgb_to_lin`.
     let kinds = [
         OpKind::Lumetri {
             flags: LUMETRI_TONE | LUMETRI_CONTRAST | LUMETRI_SAT | LUMETRI_WHEELS,
             look: 1,
         },
-        OpKind::Lumetri {
-            flags: LUMETRI_FADED | LUMETRI_CREATIVE | LUMETRI_WHEELS,
-            look: 2,
-        },
-        OpKind::Lumetri {
-            flags: LUMETRI_SAT | LUMETRI_VIGNETTE | LUMETRI_WHEELS,
-            look: 7,
-        },
         OpKind::PhotoFilter,
+        OpKind::AscCdl,
+        OpKind::Vignette { round_sign: 1 },
     ];
     let compiled = compile_fused(&kinds);
     assert!(
         compiled.stats.gauge_cancellations >= 9,
-        "expected >= 9 gauge cancellations across 3 Lumetris + PhotoFilter, got {:?}",
+        "expected >= 9 gauge cancellations across Lumetri + PhotoFilter + AscCdl + Vignette, got {:?}",
         compiled.stats
     );
     let fn_start = compiled.wgsl.find("fn fused(").expect("fused entry");
@@ -542,6 +536,31 @@ fn stacked_lumetri_cancels_color_gauge_and_new_algebraic_rules_fold() {
         body.matches("srgb_to_lin(").count(),
         3,
         "expected exactly 3 srgb_to_lin calls:\n{body}"
+    );
+
+    // Consecutive Lumetri grades still fuse into one single GPU dispatch (zero intermediate VRAM
+    // round-trip) while preserving the exact inter-grade sRGB boundary for bit-for-bit nested
+    // sequence associativity across GPU backends.
+    let stacked_lumetri = compile_fused(&[
+        OpKind::Lumetri {
+            flags: LUMETRI_TONE | LUMETRI_CONTRAST | LUMETRI_SAT | LUMETRI_WHEELS,
+            look: 1,
+        },
+        OpKind::Lumetri {
+            flags: LUMETRI_FADED | LUMETRI_CREATIVE | LUMETRI_WHEELS,
+            look: 2,
+        },
+        OpKind::Lumetri {
+            flags: LUMETRI_SAT | LUMETRI_VIGNETTE | LUMETRI_WHEELS,
+            look: 7,
+        },
+    ]);
+    let s_start = stacked_lumetri.wgsl.find("fn fused(").expect("fused entry");
+    let s_body = &stacked_lumetri.wgsl[s_start..];
+    assert_eq!(
+        s_body.matches("lin_to_srgb(").count(),
+        9,
+        "expected exact inter-Lumetri sRGB boundaries (3 × 3):\n{s_body}"
     );
 
     // Stronger IR algebraic rules: nested power cancellation, constant reassociation, (x*c)/c -> x.
