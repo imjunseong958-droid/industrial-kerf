@@ -403,7 +403,15 @@ pub(crate) struct PendingSteer {
 /// Outcome of trying to steer the running turn from `Bridge::send`.
 pub(crate) enum SteerOutcome {
     Refused,
-    SentLive { prompt: String, at: Option<f64> },
+    /// Live Claude Code steer whose `AgentUpdate::Steered` event was already enqueued under the
+    /// steering lock before `finish_turn` could emit turn completion.
+    EmittedLive,
+    /// Live Claude Code steer whose immediate `try_send` hit a full event outbox and must be
+    /// delivered asynchronously by a helper thread so `Bridge::send` never blocks.
+    SentLive {
+        prompt: String,
+        at: Option<f64>,
+    },
     Queued,
 }
 
@@ -455,7 +463,18 @@ impl Turns {
     }
 
     /// Steer the active turn with a follow-up message.
-    pub(crate) fn steer(&self, prompt: String, text: String, at: Option<f64>) -> SteerOutcome {
+    ///
+    /// Invariant: for a live Claude Code steer, enqueue `AgentUpdate::Steered` on `events` via
+    /// non-blocking `try_send` *while still holding `self.steering`*, establishing happens-before
+    /// ordering ahead of `finish_turn` (which acquires `self.steering` before emitting
+    /// `Event::Conversation`).
+    pub(crate) fn steer(
+        &self,
+        prompt: String,
+        text: String,
+        at: Option<f64>,
+        events: &Outbox,
+    ) -> SteerOutcome {
         if prompt.trim().is_empty() || !self.busy.load(Ordering::SeqCst) {
             return SteerOutcome::Refused;
         }
@@ -473,7 +492,17 @@ impl Turns {
                 let is_claude = live.is_claude();
                 steering.in_turn.push_back(entry);
                 if is_claude {
-                    SteerOutcome::SentLive { prompt, at }
+                    if events
+                        .try_send(Event::Agent(AgentUpdate::Steered {
+                            text: prompt.clone(),
+                            at,
+                        }))
+                        .is_ok()
+                    {
+                        SteerOutcome::EmittedLive
+                    } else {
+                        SteerOutcome::SentLive { prompt, at }
+                    }
                 } else {
                     SteerOutcome::Queued
                 }
