@@ -29,11 +29,23 @@ use rayon::prelude::*;
 /// Flattening tolerance, in pixels drawn.
 const TOLERANCE: f64 = 0.05;
 
+/// Analytic shape backing a [`FlatMask`] when it came from a `Rect` or `Ellipse`, enabling exact
+/// Euclidean SDF evaluation (matching the GPU `mask.wgsl` kernel without polygon chord error).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AnalyticShape {
+    /// Axis-aligned rectangle `[left, top, right, bottom]` in pixel coordinates.
+    Rect([f32; 4]),
+    /// Axis-aligned ellipse `[cx, cy, |rx|, |ry|]` in pixel coordinates.
+    Ellipse([f32; 4]),
+}
+
 /// One mask ready to draw, in the pixels of the picture it cuts.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlatMask {
     /// A closed polygon: the last corner joins the first.
     pub points: Vec<[f32; 2]>,
+    /// Exact analytic shape when known (`Rect` or `Ellipse`), or `None` for arbitrary polygons.
+    pub analytic: Option<AnalyticShape>,
     /// How much wider than `feather` the edge's fall-off is at each corner, or empty for not at all.
     pub soft: Vec<f32>,
     pub feather: f32,
@@ -101,6 +113,22 @@ pub fn prepare(masks: &[Mask], size: (f64, f64), scale: f64, at: Time) -> Vec<Fl
                     .unwrap_or(0.0)
             };
             let shape = mask.shape.at(at);
+            let (w, h) = (size.0 * scale, size.1 * scale);
+            let analytic = match shape.as_ref() {
+                MaskShape::Rect([l, t, r, b]) => Some(AnalyticShape::Rect([
+                    (l * w) as f32,
+                    (t * h) as f32,
+                    (r * w) as f32,
+                    (b * h) as f32,
+                ])),
+                MaskShape::Ellipse([x, y, rx, ry]) => Some(AnalyticShape::Ellipse([
+                    (x * w) as f32,
+                    (y * h) as f32,
+                    (rx * w).abs() as f32,
+                    (ry * h).abs() as f32,
+                ])),
+                _ => None,
+            };
             let soft = match shape.as_ref() {
                 MaskShape::Polygon { soft, .. } => {
                     soft.iter().map(|soft| (soft * scale) as f32).collect()
@@ -108,7 +136,12 @@ pub fn prepare(masks: &[Mask], size: (f64, f64), scale: f64, at: Time) -> Vec<Fl
                 _ => Vec::new(),
             };
             FlatMask {
-                points: outline(&shape, size.0, size.1, scale),
+                points: if analytic.is_some() {
+                    Vec::new()
+                } else {
+                    outline(&shape, size.0, size.1, scale)
+                },
+                analytic,
                 soft,
                 feather: (number("feather").max(0.0) * scale) as f32,
                 expansion: (number("expansion") * scale) as f32,
@@ -175,12 +208,96 @@ struct NearEdge {
     corner: usize,
 }
 
-/// One mask's coverage of row `y` into `out`: the winding from the row's
-/// crossings, the distance only to edges near the row.
+/// Exact signed distance (positive inside) to an axis-aligned rectangle `[l, t, r, b]`.
+#[inline]
+fn rect_sdf(px: f32, py: f32, [l, t, r, b]: [f32; 4]) -> f32 {
+    let (min_x, max_x) = (l.min(r), l.max(r));
+    let (min_y, max_y) = (t.min(b), t.max(b));
+    let hx = 0.5 * (max_x - min_x);
+    let hy = 0.5 * (max_y - min_y);
+    let qx = (px - 0.5 * (min_x + max_x)).abs() - hx;
+    let qy = (py - 0.5 * (min_y + max_y)).abs() - hy;
+    let outside = qx.max(0.0).hypot(qy.max(0.0));
+    let inside = qx.max(qy).min(0.0);
+    -(outside + inside)
+}
+
+/// Exact Euclidean signed distance (positive inside) to an axis-aligned ellipse `[cx, cy, a, b]`
+/// via David Eberly's safeguarded Newton-Bisection on the strictly decreasing convex Lagrange
+/// multiplier equation (matching `kerf-gpu/src/mask.wgsl`).
+#[inline]
+fn ellipse_sdf(px: f32, py: f32, [cx, cy, rx, ry]: [f32; 4]) -> f32 {
+    let (mut qx, mut qy) = ((px - cx).abs(), (py - cy).abs());
+    let (mut a, mut b) = (rx.abs(), ry.abs());
+    if a <= 1e-6 || b <= 1e-6 {
+        return -(qx - a).max(0.0).hypot((qy - b).max(0.0));
+    }
+    if (a - b).abs() <= 1e-5 * a.max(b) {
+        return a - qx.hypot(qy);
+    }
+    if b > a {
+        std::mem::swap(&mut a, &mut b);
+        std::mem::swap(&mut qx, &mut qy);
+    }
+    let z0 = qx / a;
+    let z1 = qy / b;
+    let g = z0 * z0 + z1 * z1 - 1.0;
+    if g.abs() <= 1e-7 {
+        return 0.0;
+    }
+    let (ex, ey) = if qy <= 1e-7 * b {
+        let numer = a * qx;
+        let denom = a * a - b * b;
+        if numer < denom {
+            let xde = numer / denom;
+            (a * xde, b * (1.0 - xde * xde).max(0.0).sqrt())
+        } else {
+            (a, 0.0)
+        }
+    } else if qx <= 1e-7 * a {
+        (0.0, b)
+    } else {
+        let r = (a / b) * (a / b);
+        let rz0 = r * z0;
+        let mut lo = z1 - 1.0;
+        let mut hi = if g > 0.0 {
+            (rz0 * rz0 + z1 * z1).sqrt() - 1.0
+        } else {
+            0.0
+        };
+        let mut t = 0.5 * (lo + hi);
+        for _ in 0..12 {
+            let d0 = t + r;
+            let d1 = t + 1.0;
+            let q0 = rz0 / d0;
+            let q1 = z1 / d1;
+            let f = q0 * q0 + q1 * q1 - 1.0;
+            if f > 0.0 {
+                lo = t;
+            } else {
+                hi = t;
+            }
+            let df = -2.0 * (q0 * q0 / d0 + q1 * q1 / d1);
+            let mut next = t - f / df;
+            if !(next > lo && next < hi) {
+                next = 0.5 * (lo + hi);
+            }
+            t = next;
+        }
+        ((r * a * z0) / (t + r), (b * z1) / (t + 1.0))
+    };
+    let dist = (qx - ex).hypot(qy - ey);
+    if g > 0.0 {
+        -dist
+    } else {
+        dist
+    }
+}
+
+/// One mask's coverage of row `y` into `out`: exact analytic SDF for rectangles/ellipses, or the
+/// winding from the row's crossings and edge distance for arbitrary polygons.
 fn mask_row(mask: &FlatMask, y: usize, out: &mut [f32]) {
-    let n = mask.points.len();
     let py = y as f32 + 0.5;
-    let band = band(mask);
     let kept = |covered: f32| {
         mask.opacity
             * if mask.inverted {
@@ -190,6 +307,25 @@ fn mask_row(mask: &FlatMask, y: usize, out: &mut [f32]) {
             }
     };
     let value = |distance: f32| kept(falloff(distance + mask.expansion, mask.feather));
+    if let Some(analytic) = mask.analytic
+        && mask.soft.is_empty()
+    {
+        match analytic {
+            AnalyticShape::Rect(rect) => {
+                for (x, out) in out.iter_mut().enumerate() {
+                    *out = value(rect_sdf(x as f32 + 0.5, py, rect));
+                }
+            }
+            AnalyticShape::Ellipse(ellipse) => {
+                for (x, out) in out.iter_mut().enumerate() {
+                    *out = value(ellipse_sdf(x as f32 + 0.5, py, ellipse));
+                }
+            }
+        }
+        return;
+    }
+    let n = mask.points.len();
+    let band = band(mask);
     if n < 3 {
         out.fill(value(-band));
         return;
@@ -292,8 +428,24 @@ mod tests {
     use super::*;
 
     fn flat(shape: MaskShape, size: f64, mode: MaskMode) -> FlatMask {
+        let analytic = match shape {
+            MaskShape::Rect([l, t, r, b]) => Some(AnalyticShape::Rect([
+                (l * size) as f32,
+                (t * size) as f32,
+                (r * size) as f32,
+                (b * size) as f32,
+            ])),
+            MaskShape::Ellipse([x, y, rx, ry]) => Some(AnalyticShape::Ellipse([
+                (x * size) as f32,
+                (y * size) as f32,
+                (rx * size).abs() as f32,
+                (ry * size).abs() as f32,
+            ])),
+            _ => None,
+        };
         FlatMask {
             points: outline(&shape, size, size, 1.0),
+            analytic,
             soft: Vec::new(),
             feather: 0.0,
             expansion: 0.0,

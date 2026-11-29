@@ -72,11 +72,20 @@ fn step(code: u32, i1: [u32; 4], p: &[f32]) -> Step {
 
 /// Box passes along x (vertical = false) or y for the radii (radius 0 is a no-op on the CPU).
 fn boxes(radii: &[u32], vertical: bool, repeat: bool, out: &mut Vec<Step>) {
+    // When any horizontal pass uses the transposed strip-parallel path, keep the whole horizontal
+    // pass group in transposed space so we pay at most one transpose pair per axis.
+    let force_strip_axis = !vertical && radii.iter().any(|&r| r > BOX_PER_PIXEL_MAX);
     for &r in radii.iter().filter(|r| **r > 0) {
         let mut s = step(OP_BOX, [r, repeat as u32, vertical as u32, 0], &[]);
-        s.run = r > BOX_PER_PIXEL_MAX;
+        s.run = force_strip_axis || r > BOX_PER_PIXEL_MAX;
         out.push(s);
     }
+}
+
+/// Strip length along the blur axis for `fx_box_strip`: `max(64, 2*r)` keeps amortized reads per
+/// pixel at <= 3.0 while exposing tens of thousands of coalesced threads across the GPU.
+fn box_strip_len(radius: u32, axis_len: u32) -> u32 {
+    radius.saturating_mul(2).max(64).min(axis_len.max(1)).max(1)
 }
 
 /// The passes of an op (empty: no-op). Unsharp's blur passes come first, then the combine.
@@ -436,7 +445,8 @@ impl<K: Clone + Eq + std::hash::Hash> LruPipelines<K> {
 
 struct Stage {
     px: wgpu::ComputePipeline,
-    run: wgpu::ComputePipeline,
+    box_strip: wgpu::ComputePipeline,
+    transpose: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     fused_cache: Mutex<LruPipelines<Vec<OpKind>>>,
     spatial_cache: Mutex<LruPipelines<SpatialSignature>>,
@@ -469,10 +479,15 @@ impl Stage {
                     cache: None,
                 })
             };
-            let (px, run) = (kernel("fx_px"), kernel("fx_run"));
+            let (px, box_strip, transpose) = (
+                kernel("fx_px"),
+                kernel("fx_box_strip"),
+                kernel("fx_transpose"),
+            );
             Self {
                 px,
-                run,
+                box_strip,
+                transpose,
                 layout,
                 fused_cache: Mutex::new(LruPipelines::new(MAX_CACHED_FUSED)),
                 spatial_cache: Mutex::new(LruPipelines::new(MAX_CACHED_FUSED)),
@@ -971,41 +986,89 @@ fn run_unfused(frame: &mut Frame<'static>, picture: Picture, ops: &[FxOp]) -> Op
     run_steps(frame, picture, ops.iter().flat_map(steps))
 }
 
+fn pack_step_uniforms(code: u32, w: u32, h: u32, i1: [u32; 4], p: &[f32; 24]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(128);
+    for value in [code, w, h, 0].iter().chain(&i1) {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    for value in p {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+fn transpose_picture(frame: &mut Frame<'static>, stage: &Stage, picture: &Picture) -> Picture {
+    let (w, h) = (picture.w, picture.h);
+    let out = frame.take(h, w);
+    let bytes = pack_step_uniforms(0, w, h, [0; 4], &[0.0; 24]);
+    frame.dispatch(
+        &stage.transpose,
+        &stage.layout,
+        &bytes,
+        (&picture.view, &out.view, None),
+        (w.div_ceil(16), h.div_ceil(16)),
+    );
+    out
+}
+
 fn run_steps(
     frame: &mut Frame<'static>,
     picture: Picture,
     step_list: impl IntoIterator<Item = Step>,
 ) -> Option<Picture> {
     let stage = stage(frame.gpu())?;
-    let (w, h) = (picture.w, picture.h);
     let mut current = picture;
+    if current.w == 0 || current.h == 0 {
+        return Some(current);
+    }
     // Unsharp Mask: the picture its blur started from, kept until the combine.
     let mut original: Option<Picture> = None;
+    let mut transposed = false;
+    let release_if_not_original =
+        |frame: &mut Frame<'static>, original: &Option<Picture>, previous: Picture| {
+            if original
+                .as_ref()
+                .is_none_or(|kept| kept.texture != previous.texture)
+            {
+                frame.release(previous);
+            }
+        };
     for step in step_list {
         // (an Unsharp without blur passes, radius 0, combines the original with itself)
         if (step.unsharp_blur || step.combine) && original.is_none() {
             original = Some(current.clone());
         }
-        let out = frame.take(w, h);
-        let mut bytes = Vec::with_capacity(128);
-        for value in [step.code, w, h, 0].iter().chain(&step.i1) {
-            bytes.extend_from_slice(&value.to_le_bytes());
+        let horizontal_strip = step.run && step.code == OP_BOX && step.i1[2] == 0;
+        if horizontal_strip && !transposed {
+            let previous = current;
+            current = transpose_picture(frame, stage, &previous);
+            release_if_not_original(frame, &original, previous);
+            transposed = true;
+        } else if !horizontal_strip && transposed {
+            let previous = current;
+            current = transpose_picture(frame, stage, &previous);
+            release_if_not_original(frame, &original, previous);
+            transposed = false;
         }
-        for value in &step.p {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-        let groups = if step.run {
-            let lines = if step.i1[2] != 0 { w } else { h };
-            (lines.div_ceil(64), 1)
+        let (cw, ch) = (current.w, current.h);
+        let out = frame.take(cw, ch);
+        let (pipeline, i1, groups) = if step.run && step.code == OP_BOX {
+            let strip = box_strip_len(step.i1[0], ch);
+            (
+                &stage.box_strip,
+                [step.i1[0], step.i1[1], strip, 0],
+                (cw.div_ceil(64), ch.div_ceil(strip)),
+            )
         } else {
-            (w.div_ceil(16), h.div_ceil(16))
+            (&stage.px, step.i1, (cw.div_ceil(16), ch.div_ceil(16)))
         };
+        let bytes = pack_step_uniforms(step.code, cw, ch, i1, &step.p);
         let aux = original
             .as_ref()
             .filter(|_| step.combine)
             .map(|picture| &picture.view);
         frame.dispatch(
-            if step.run { &stage.run } else { &stage.px },
+            pipeline,
             &stage.layout,
             &bytes,
             (&current.view, &out.view, aux),
@@ -1013,17 +1076,17 @@ fn run_steps(
         );
         let previous = std::mem::replace(&mut current, out);
         // The kept original stays out of the frame's free pictures.
-        if original
-            .as_ref()
-            .is_none_or(|kept| kept.texture != previous.texture)
-        {
-            frame.release(previous);
-        }
+        release_if_not_original(frame, &original, previous);
         if step.combine
             && let Some(kept) = original.take()
         {
             frame.release(kept);
         }
+    }
+    if transposed {
+        let previous = current;
+        current = transpose_picture(frame, stage, &previous);
+        release_if_not_original(frame, &original, previous);
     }
     Some(current)
 }

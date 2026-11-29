@@ -841,4 +841,101 @@ fn simultaneous_multi_aov_passes_match_individual_draws() {
             "{name} 16-bit multi-AOV diverged from solo frame16"
         );
     }
+
+    // Mixed-format batch (`Rgba8` color/IDs/normals/motion/matte + `Grey16` Depth/Relative, plus
+    // `Grey10` Depth/Relative) matches individual `frame16` + grey extraction byte-for-byte.
+    for depth_fmt in [
+        kerf_compose::PassOutput::Grey16,
+        kerf_compose::PassOutput::Grey10,
+    ] {
+        let formats: Vec<kerf_compose::PassOutput> = specs
+            .iter()
+            .map(|(_, opts)| {
+                if matches!(opts.pass, Pass::Depth | Pass::Relative) {
+                    depth_fmt
+                } else {
+                    kerf_compose::PassOutput::Rgba8
+                }
+            })
+            .collect();
+        let mixed = Compositor::draw_passes_as(&refs, &formats, at, 1.0);
+        for ((name, _), ((comp, fmt), drawn)) in specs
+            .iter()
+            .zip(compositors.iter().zip(&formats).zip(mixed))
+        {
+            let solo = comp.frame_as(at, 1.0, *fmt);
+            assert!(
+                drawn.rgba == solo.rgba,
+                "{name} mixed ({fmt:?}) multi-AOV diverged from solo frame_as"
+            );
+            if matches!(
+                fmt,
+                kerf_compose::PassOutput::Grey16 | kerf_compose::PassOutput::Grey10
+            ) {
+                let solo16 = comp.frame16(at, 1.0);
+                let ten = *fmt == kerf_compose::PassOutput::Grey10;
+                let expected_grey: Vec<u8> = solo16
+                    .rgba
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .flat_map(|px| {
+                        let g = u16::from_le_bytes([px[0], px[1]]);
+                        let g = if ten {
+                            ((u32::from(g) * 1023 + 32_767) / 65_535) as u16
+                        } else {
+                            g
+                        };
+                        g.to_le_bytes()
+                    })
+                    .collect();
+                assert!(
+                    drawn.rgba == expected_grey,
+                    "{name} ({fmt:?}) diverged from frame16 grey extraction"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tlas_multi_mesh_hard_and_soft_shadows_hold_to_the_cpu() {
+    let mut tracks = String::from(
+        "  track V1 video\n    clip floor gen=solid@1 at=0f dur=24f\n      set color=#a8a8a8 three_d=true rotate_x=-90 y=0.35 z=2.2 scale=8\n",
+    );
+    let mut track_idx = 2;
+    for row in 0..4 {
+        for col in 0..4 {
+            let x = -0.54 + col as f64 * 0.36;
+            let z = 0.25 + row as f64 * 0.60;
+            let h = 0.28 + ((row + col) % 3) as f64 * 0.12;
+            let y = 0.35 - h * 0.5;
+            let kind = match (row + col) % 3 {
+                0 => "box",
+                1 => "cylinder",
+                _ => "ball",
+            };
+            tracks.push_str(&format!(
+                "  track V{track_idx} video\n    clip m{track_idx} gen=mesh@1 at=0f dur=24f\n      set kind={kind} width=0.14 height={h:.2} length=0.14 color=#c06040 x={x:.2} y={y:.2} z={z:.2}\n"
+            ));
+            track_idx += 1;
+        }
+    }
+    let hard_scene = format!(
+        "{tracks}  track V{track_idx} video\n    clip sun gen=light@1 at=0f dur=24f\n      set kind=directional x=0.45 y=1 z=0.35 shadow=1.0\n  track V{} video\n    clip cam gen=camera@1 at=0f dur=24f\n      set y=-0.35 z=-0.8 tilt=-14\n",
+        track_idx + 1
+    );
+    holds("tlas 16-mesh hard directional shadows", &hard_scene);
+
+    let soft_dir_scene = format!(
+        "{tracks}  track V{track_idx} video\n    clip sun gen=light@1 at=0f dur=24f\n      set kind=directional x=0.45 y=1 z=0.35 shadow=1.0 size=8\n  track V{} video\n    clip cam gen=camera@1 at=0f dur=24f\n      set y=-0.35 z=-0.8 tilt=-14\n",
+        track_idx + 1
+    );
+    holds("tlas 16-mesh soft directional shadows", &soft_dir_scene);
+
+    let soft_point_scene = format!(
+        "{tracks}  track V{track_idx} video\n    clip lamp gen=light@1 at=0f dur=24f\n      set kind=point x=0.15 y=-0.45 z=0.70 intensity=1.4 shadow=1.0 size=0.09\n  track V{} video\n    clip cam gen=camera@1 at=0f dur=24f\n      set y=-0.35 z=-0.8 tilt=-14\n",
+        track_idx + 1
+    );
+    holds("tlas 16-mesh soft point shadows", &soft_point_scene);
 }

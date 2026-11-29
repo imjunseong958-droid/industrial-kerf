@@ -553,6 +553,106 @@ fn push_way(out: &mut Vec<u8>, way: [f32; 3], last: f32) {
     push(out, &[way[0], way[1], way[2], last]);
 }
 
+fn aabb_union(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> ([f32; 3], [f32; 3]) {
+    (
+        [a.0[0].min(b.0[0]), a.0[1].min(b.0[1]), a.0[2].min(b.0[2])],
+        [a.1[0].max(b.1[0]), a.1[1].max(b.1[1]), a.1[2].max(b.1[2])],
+    )
+}
+
+fn aabb_half_area(least: [f32; 3], most: [f32; 3]) -> f32 {
+    let dx = (most[0] - least[0]).max(0.0);
+    let dy = (most[1] - least[1]).max(0.0);
+    let dz = (most[2] - least[2]).max(0.0);
+    dx * dy + dy * dz + dz * dx
+}
+
+struct TlasEntry {
+    mesh: u32,
+    root_bounds_f: u32,
+    least: [f32; 3],
+    most: [f32; 3],
+    center: [f32; 3],
+}
+
+struct TlasNode {
+    bounds_f: u32,
+    mesh: u32,
+    is_leaf: u32,
+    after: u32,
+}
+
+/// Build an exact-SAH stackless top-level BVH (TLAS) over mesh root AABBs so shadow rays and
+/// soft-shadow light beams prune whole groups of meshes in O(log M) instead of O(M).
+fn build_mesh_tlas(
+    entries: &mut [TlasEntry],
+    mesh_floats: &mut Vec<u8>,
+    cur_f: &mut u64,
+    out: &mut Vec<TlasNode>,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    if entries.len() == 1 {
+        let idx = out.len() as u32;
+        out.push(TlasNode {
+            bounds_f: entries[0].root_bounds_f,
+            mesh: entries[0].mesh,
+            is_leaf: 1,
+            after: idx + 1,
+        });
+        return;
+    }
+    let mut bounds = (entries[0].least, entries[0].most);
+    for entry in &entries[1..] {
+        bounds = aabb_union(bounds, (entry.least, entry.most));
+    }
+    let my_idx = out.len();
+    let bounds_f = *cur_f as u32;
+    push(mesh_floats, &bounds.0);
+    push(mesh_floats, &bounds.1);
+    *cur_f += 6;
+    out.push(TlasNode {
+        bounds_f,
+        mesh: 0,
+        is_leaf: 0,
+        after: 0,
+    });
+
+    let n = entries.len();
+    let mut best_axis = 0usize;
+    let mut best_split = n / 2;
+    let mut best_cost = f32::INFINITY;
+    let mut left_areas = vec![0.0f32; n];
+    for axis in 0..3 {
+        entries.sort_by(|a, b| a.center[axis].total_cmp(&b.center[axis]));
+        let mut prefix = (entries[0].least, entries[0].most);
+        left_areas[0] = aabb_half_area(prefix.0, prefix.1);
+        for i in 1..(n - 1) {
+            prefix = aabb_union(prefix, (entries[i].least, entries[i].most));
+            left_areas[i] = aabb_half_area(prefix.0, prefix.1);
+        }
+        let mut suffix = (entries[n - 1].least, entries[n - 1].most);
+        for split in (1..n).rev() {
+            if split < n - 1 {
+                suffix = aabb_union(suffix, (entries[split].least, entries[split].most));
+            }
+            let cost = split as f32 * left_areas[split - 1]
+                + (n - split) as f32 * aabb_half_area(suffix.0, suffix.1);
+            if cost < best_cost {
+                best_cost = cost;
+                best_axis = axis;
+                best_split = split;
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.center[best_axis].total_cmp(&b.center[best_axis]));
+    let (left, right) = entries.split_at_mut(best_split);
+    build_mesh_tlas(left, mesh_floats, cur_f, out);
+    build_mesh_tlas(right, mesh_floats, cur_f, out);
+    out[my_idx].after = out.len() as u32;
+}
+
 /// How many u32s a picture's summed table takes.
 fn table_size(w: u32, h: u32) -> u64 {
     u64::from(w + 1) * u64::from(h + 1)
@@ -560,14 +660,16 @@ fn table_size(w: u32, h: u32) -> u64 {
 
 impl Frame<'_> {
     /// A buffer the frame's kernels may read and write, whatever was in it.
-    fn working_buffer(&mut self, bytes: u64) -> wgpu::Buffer {
+    pub(super) fn working_buffer(&mut self, bytes: u64) -> wgpu::Buffer {
         let size = bytes.max(16).next_multiple_of(BUFFER_STEP);
         let kept = self.gpu.pool().buffers.get_mut(&size).and_then(Vec::pop);
         let buffer = kept.unwrap_or_else(|| {
             self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("kerf-depth"),
                 size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             })
         });
@@ -692,18 +794,22 @@ impl Frame<'_> {
             places.push((alpha, table));
         }
 
-        // Pack mesh BVH casters right after plane caster floats/tables.
+        // Pack mesh BVH casters right after plane caster floats/tables, followed by a 2-level SAH
+        // stackless TLAS over mesh root AABBs.
         let mesh_float_start = float_at;
         let mesh_table_start = table_at;
         let mut mesh_floats: Vec<u8> = Vec::new();
         let mut mesh_tables: Vec<u8> = Vec::new();
+        let mut tlas_start = 0u32;
+        let mut tlas_count = 0u32;
         if !meshes.is_empty() {
             // Reserve 4 u32s per mesh caster header at `mesh_table_start`.
             let header_u32s = meshes.len() as u64 * 4;
             let mut cur_f = mesh_float_start;
             let mut cur_t = mesh_table_start + header_u32s;
             let mut body_tables: Vec<u8> = Vec::new();
-            for mesh in meshes {
+            let mut tlas_entries: Vec<TlasEntry> = Vec::with_capacity(meshes.len());
+            for (mesh_index, mesh) in meshes.iter().enumerate() {
                 let opacity_f = cur_f as u32;
                 push(&mut mesh_floats, &[mesh.opacity]);
                 cur_f += 1;
@@ -717,8 +823,12 @@ impl Frame<'_> {
                 cur_f += mesh.triangles.len() as u64 * 9;
 
                 let box_start_t = cur_t as u32;
+                let mut root_bounds_f = None;
                 for b in &mesh.boxes {
                     let bounds_f = cur_f as u32;
+                    if root_bounds_f.is_none() {
+                        root_bounds_f = Some(bounds_f);
+                    }
                     push(&mut mesh_floats, &b.least);
                     push(&mut mesh_floats, &b.most);
                     cur_f += 6;
@@ -728,10 +838,41 @@ impl Frame<'_> {
                     );
                     cur_t += 4;
                 }
+                if let (Some(root_bounds_f), Some(root)) = (root_bounds_f, mesh.boxes.first()) {
+                    tlas_entries.push(TlasEntry {
+                        mesh: mesh_index as u32,
+                        root_bounds_f,
+                        least: root.least,
+                        most: root.most,
+                        center: [
+                            0.5 * (root.least[0] + root.most[0]),
+                            0.5 * (root.least[1] + root.most[1]),
+                            0.5 * (root.least[2] + root.most[2]),
+                        ],
+                    });
+                }
                 push_whole(
                     &mut mesh_tables,
                     &[mesh.clip, box_start_t, mesh.boxes.len() as u32, opacity_f],
                 );
+            }
+            if !tlas_entries.is_empty() {
+                let mut tlas_nodes = Vec::with_capacity(tlas_entries.len() * 2);
+                build_mesh_tlas(
+                    &mut tlas_entries,
+                    &mut mesh_floats,
+                    &mut cur_f,
+                    &mut tlas_nodes,
+                );
+                tlas_start = cur_t as u32;
+                tlas_count = tlas_nodes.len() as u32;
+                for node in &tlas_nodes {
+                    push_whole(
+                        &mut body_tables,
+                        &[node.bounds_f, node.mesh, node.is_leaf, node.after],
+                    );
+                    cur_t += 4;
+                }
             }
             mesh_tables.extend_from_slice(&body_tables);
             float_at = cur_f;
@@ -800,7 +941,7 @@ impl Frame<'_> {
         if stand_ins.is_empty() {
             stand_ins.resize(144, 0);
         }
-        let mut scene = Vec::with_capacity(432 + seen.lights.len() * 48);
+        let mut scene = Vec::with_capacity(448 + seen.lights.len() * 48);
         push_way(&mut scene, seen.right, seen.focal);
         push_way(&mut scene, seen.down, seen.center[0]);
         push_way(&mut scene, seen.forward, seen.center[1]);
@@ -813,6 +954,7 @@ impl Frame<'_> {
                 mesh_table_start as u32,
             ],
         );
+        push_whole(&mut scene, &[tlas_start, tlas_count, 0, 0]);
         push(&mut scene, &[seen.near, seen.share, 0.0, 0.0]);
         for on in &seen.spiral {
             push(&mut scene, on);

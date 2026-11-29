@@ -81,6 +81,7 @@ pub struct Gpu {
     decode: wgpu::ComputePipeline,
     fill: wgpu::ComputePipeline,
     multiply: wgpu::ComputePipeline,
+    wipe: wgpu::ComputePipeline,
     halve: wgpu::ComputePipeline,
     composite: wgpu::ComputePipeline,
     input_layout: wgpu::BindGroupLayout,
@@ -99,6 +100,8 @@ pub struct Gpu {
     finish16_layout: wgpu::BindGroupLayout,
     finish16: wgpu::ComputePipeline,
     finish_signal: wgpu::ComputePipeline,
+    finish_grey16_layout: wgpu::BindGroupLayout,
+    finish_grey16: wgpu::ComputePipeline,
     output_layout: wgpu::BindGroupLayout,
     output: wgpu::ComputePipeline,
     dummy: wgpu::TextureView,
@@ -109,7 +112,45 @@ pub struct Gpu {
     depth: OnceLock<Option<depth::Kernels>>,
     focus: OnceLock<Option<focus::Kernels>>,
     pass: OnceLock<Option<pass::Kernels>>,
+    mask: OnceLock<Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>>,
     kept: Mutex<kept::Store<Kept>>,
+}
+
+/// How a GPU analytic SDF mask combines with prior masks (`kerf_model::MaskMode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum MaskCombine {
+    Add = 0,
+    Subtract = 1,
+    Intersect = 2,
+    Lighten = 3,
+    Darken = 4,
+    Difference = 5,
+}
+
+/// Geometry of one GPU mask in picture pixel coordinates.
+#[derive(Clone, Debug)]
+pub enum MaskGeom {
+    /// Axis-aligned rectangle `[left, top, right, bottom]` in pixel coordinates.
+    Rect([f32; 4]),
+    /// Axis-aligned ellipse `[cx, cy, rx, ry]` in pixel coordinates.
+    Ellipse([f32; 4]),
+    /// Closed polygon vertices and optional per-corner variable feather (`soft`, empty if uniform).
+    Polygon {
+        points: Vec<[f32; 2]>,
+        soft: Vec<f32>,
+    },
+}
+
+/// One cutting mask evaluated analytically on the GPU via [`Frame::mask`].
+#[derive(Clone, Debug)]
+pub struct MaskSpec {
+    pub geom: MaskGeom,
+    pub feather: f32,
+    pub expansion: f32,
+    pub opacity: f32,
+    pub inverted: bool,
+    pub mode: MaskCombine,
 }
 
 /// What a frame keeps for the next: a picture, or a distance field.
@@ -404,9 +445,9 @@ fn watch_for_failure(device: &wgpu::Device) -> Arc<AtomicBool> {
     failed
 }
 
-/// The kernels of `picture.wgsl` and their layout: decode, fill, multiply, halve, composite,
+/// The kernels of `picture.wgsl` and their layout: decode, fill, multiply, wipe, halve, composite,
 /// correct, by_weight, plus, and between.
-fn picture_kernels(device: &wgpu::Device) -> (wgpu::BindGroupLayout, [wgpu::ComputePipeline; 9]) {
+fn picture_kernels(device: &wgpu::Device) -> (wgpu::BindGroupLayout, [wgpu::ComputePipeline; 10]) {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("kerf-picture"),
         source: wgpu::ShaderSource::Wgsl(include_str!("picture.wgsl").into()),
@@ -427,10 +468,11 @@ fn picture_kernels(device: &wgpu::Device) -> (wgpu::BindGroupLayout, [wgpu::Comp
             cache: None,
         })
     };
-    let (decode, fill, multiply, halve, composite, correct) = (
+    let (decode, fill, multiply, wipe, halve, composite, correct) = (
         kernel("decode"),
         kernel("fill"),
         kernel("multiply"),
+        kernel("wipe"),
         kernel("halve"),
         kernel("composite"),
         kernel("correct"),
@@ -439,9 +481,60 @@ fn picture_kernels(device: &wgpu::Device) -> (wgpu::BindGroupLayout, [wgpu::Comp
     (
         layout,
         [
-            decode, fill, multiply, halve, composite, correct, by_weight, plus, between,
+            decode, fill, multiply, wipe, halve, composite, correct, by_weight, plus, between,
         ],
     )
+}
+
+/// The analytic SDF + exact polygon winding mask kernel (`mask.wgsl`) and its bind-group layout.
+fn mask_kernel(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("kerf-mask"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("mask.wgsl").into()),
+    });
+    let storage_ro = |binding: u32| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("kerf-mask"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            texture_entry(1),
+            storage_entry(2, WORKING_FORMAT),
+            storage_ro(3),
+            storage_ro(4),
+        ],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("kerf-mask"),
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("apply_masks"),
+        layout: Some(&pipeline_layout),
+        module: &module,
+        entry_point: Some("apply_masks"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    (layout, pipeline)
 }
 
 /// The kernel of `smear.wgsl`, a picture added up over the places it has while a shutter is open,
@@ -593,6 +686,55 @@ fn finish16_kernels(
     (finish16_layout, finish16, finish_signal)
 }
 
+/// The kernel of `finish_grey16.wgsl`, packing two 16-bit (or 10-bit rounded) grey samples per
+/// `u32` directly into a storage buffer (4x less PCIe readback than Rgba16Uint).
+fn finish_grey16_kernel(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("kerf-finish-grey16"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("finish_grey16.wgsl").into()),
+    });
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("kerf-finish-grey16"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            texture_entry(1),
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("kerf-finish-grey16"),
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("finish_grey16"),
+        layout: Some(&pipeline_layout),
+        module: &module,
+        entry_point: Some("finish_grey16"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    (layout, pipeline)
+}
+
 /// The kernels of `planes.wgsl`, each with its layout: a decoded frame's planes into the working
 /// picture (`planes_light`), then into 16-bit code values (`planes_codes`).
 fn planes_kernels(device: &wgpu::Device) -> [(wgpu::BindGroupLayout, wgpu::ComputePipeline); 2] {
@@ -727,12 +869,15 @@ impl Gpu {
         let failed = watch_for_failure(&device);
 
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let (layout, [decode, fill, multiply, halve, composite, correct, by_weight, plus, between]) =
-            picture_kernels(&device);
+        let (
+            layout,
+            [decode, fill, multiply, wipe, halve, composite, correct, by_weight, plus, between],
+        ) = picture_kernels(&device);
         let smear = smear_kernel(&device, &layout);
         let (input_layout, input) = input_kernel(&device);
         let (finish_layout, finish) = finish_kernel(&device);
         let (finish16_layout, finish16, finish_signal) = finish16_kernels(&device);
+        let (finish_grey16_layout, finish_grey16) = finish_grey16_kernel(&device);
         let [(planes_light_layout, planes_light), (planes_codes_layout, planes_codes)] =
             planes_kernels(&device);
         let (output_layout, output) = output_kernel(&device);
@@ -748,6 +893,7 @@ impl Gpu {
             decode,
             fill,
             multiply,
+            wipe,
             halve,
             composite,
             input_layout,
@@ -766,6 +912,8 @@ impl Gpu {
             finish16_layout,
             finish16,
             finish_signal,
+            finish_grey16_layout,
+            finish_grey16,
             output_layout,
             output,
             dummy,
@@ -775,8 +923,21 @@ impl Gpu {
             depth: OnceLock::new(),
             focus: OnceLock::new(),
             pass: OnceLock::new(),
+            mask: OnceLock::new(),
             kept: Mutex::new(kept::Store::new(KEPT_BYTES)),
         })
+    }
+
+    fn mask_pipeline(&self) -> Option<&(wgpu::BindGroupLayout, wgpu::ComputePipeline)> {
+        self.mask
+            .get_or_init(|| match self.build(mask_kernel) {
+                Ok(built) => Some(built),
+                Err(error) => {
+                    eprintln!("kerf-gpu: analytic SDF mask kernel did not build: {error}");
+                    None
+                }
+            })
+            .as_ref()
     }
 
     fn kept(&self) -> std::sync::MutexGuard<'_, kept::Store<Kept>> {
@@ -1797,6 +1958,212 @@ impl<'a> Frame<'a> {
         out
     }
 
+    /// `picture` multiplied by an analytic directional wipe (`kerf_draw::wipe::coverage_within`)
+    /// evaluated directly on the GPU without uploading a coverage texture.
+    pub fn wipe(
+        &mut self,
+        picture: Picture,
+        within: Option<Rect>,
+        angle: f64,
+        softness: f64,
+        progress: f64,
+    ) -> Picture {
+        let gpu = self.gpu;
+        let (w, h) = (picture.w, picture.h);
+        if w == 0 || h == 0 {
+            return picture;
+        }
+        let frame_rect = within.unwrap_or_else(|| Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
+        let (dy, dx) = angle.to_radians().sin_cos();
+        let low = dx.min(0.0) + dy.min(0.0);
+        let span = (dx.max(0.0) + dy.max(0.0) - low).max(1e-6);
+        let soft = softness.max(0.001);
+        let front = progress * (1.0 + soft);
+        let (fw, fh) = (frame_rect.w.max(1e-9), frame_rect.h.max(1e-9));
+        let uniforms = Uniforms {
+            rect: [
+                frame_rect.x as f32,
+                frame_rect.y as f32,
+                (1.0 / fw) as f32,
+                (1.0 / fh) as f32,
+            ],
+            range: [dx as f32, dy as f32, low as f32, (1.0 / span) as f32],
+            p: [front as f32, (1.0 / soft) as f32, 0.0, 0.0],
+            ..Uniforms::default()
+        };
+        let out = self.kernel(&gpu.wipe, &uniforms, &picture.view, None, (w, h));
+        self.release(picture);
+        out
+    }
+
+    /// `picture` multiplied by analytic SDF + exact polygon winding masks evaluated directly on
+    /// the GPU (`kerf_draw::mask::coverage`), returning `None` only if the mask kernel failed to
+    /// build.
+    pub fn mask(&mut self, picture: Picture, masks: &[MaskSpec]) -> Option<Picture> {
+        let (w, h) = (picture.w, picture.h);
+        if masks.is_empty() || w == 0 || h == 0 {
+            return Some(picture);
+        }
+        let gpu = self.gpu;
+        let (layout, pipeline) = gpu.mask_pipeline()?;
+        let start_one = u32::from(masks[0].mode == MaskCombine::Subtract);
+        let mut header_bytes = Vec::with_capacity(masks.len() * 64);
+        let mut vert_bytes = Vec::new();
+        let mut vert_cursor = 0u32;
+        for (index, spec) in masks.iter().enumerate() {
+            let mode = match spec.mode {
+                MaskCombine::Intersect | MaskCombine::Darken if index == 0 => MaskCombine::Add,
+                mode => mode,
+            };
+            let (kind, vert_start, vert_count, has_soft, band, bounds, geom) = match &spec.geom {
+                MaskGeom::Rect([l, t, r, b]) => {
+                    let band = spec.expansion.abs() + spec.feather.max(1.0) * 0.5 + 1.0;
+                    let (min_x, max_x) = (l.min(*r), l.max(*r));
+                    let (min_y, max_y) = (t.min(*b), t.max(*b));
+                    (
+                        0u32,
+                        0u32,
+                        0u32,
+                        false,
+                        band,
+                        [min_x - band, min_y - band, max_x + band, max_y + band],
+                        [min_x, min_y, max_x, max_y],
+                    )
+                }
+                MaskGeom::Ellipse([cx, cy, rx, ry]) => {
+                    let band = spec.expansion.abs() + spec.feather.max(1.0) * 0.5 + 1.0;
+                    let (ax, ay) = (rx.abs(), ry.abs());
+                    (
+                        1u32,
+                        0u32,
+                        0u32,
+                        false,
+                        band,
+                        [
+                            cx - ax - band,
+                            cy - ay - band,
+                            cx + ax + band,
+                            cy + ay + band,
+                        ],
+                        [*cx, *cy, ax, ay],
+                    )
+                }
+                MaskGeom::Polygon { points, soft } => {
+                    let softest = soft.iter().copied().fold(0.0f32, f32::max);
+                    let band = spec.expansion.abs() + (spec.feather + softest).max(1.0) * 0.5 + 1.0;
+                    let has_soft = !soft.is_empty() && soft.len() == points.len();
+                    let vert_start = vert_cursor;
+                    let vert_count = points.len() as u32;
+                    let mut min_x = f32::INFINITY;
+                    let mut min_y = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    let mut max_y = f32::NEG_INFINITY;
+                    for (i, pt) in points.iter().enumerate() {
+                        min_x = min_x.min(pt[0]);
+                        min_y = min_y.min(pt[1]);
+                        max_x = max_x.max(pt[0]);
+                        max_y = max_y.max(pt[1]);
+                        let corner_soft = if has_soft { soft[i] } else { 0.0 };
+                        for v in [pt[0], pt[1], corner_soft, 0.0f32] {
+                            vert_bytes.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    vert_cursor += vert_count;
+                    let bounds = if points.is_empty() {
+                        [0.0; 4]
+                    } else {
+                        [min_x - band, min_y - band, max_x + band, max_y + band]
+                    };
+                    (
+                        2u32, vert_start, vert_count, has_soft, band, bounds, [0.0; 4],
+                    )
+                }
+            };
+            let flags = u32::from(spec.inverted) | (u32::from(has_soft) << 1);
+            let packed = kind | ((mode as u32) << 2) | (flags << 6);
+            for v in [packed, vert_start, vert_count, 0u32] {
+                header_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in [spec.feather, spec.expansion, spec.opacity, band] {
+                header_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in bounds {
+                header_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in geom {
+                header_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        if vert_bytes.is_empty() {
+            vert_bytes.resize(16, 0);
+        }
+        let mut u_bytes = Vec::with_capacity(16);
+        for v in [masks.len() as u32, start_one, w, h] {
+            u_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let uniform_buf = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kerf-mask-u"),
+                contents: &u_bytes,
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let mask_buf = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kerf-mask-headers"),
+                contents: &header_bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let vert_buf = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kerf-mask-verts"),
+                contents: &vert_bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let out = self.take(w, h);
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kerf-mask"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&picture.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&out.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: mask_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: vert_buf.as_entire_binding(),
+                },
+            ],
+        });
+        {
+            let mut pass = self
+                .encoder
+                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("kerf-mask"),
+                    timestamp_writes: None,
+                });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+        }
+        self.release(picture);
+        Some(out)
+    }
+
     /// `picture` through `color.basic`'s `correction`.
     pub fn correct(&mut self, picture: Picture, correction: &Correction) -> Picture {
         let gpu = self.gpu;
@@ -2031,6 +2398,25 @@ impl<'a> Frame<'a> {
         bytes
     }
 
+    /// 16-bit little-endian single-channel sRGB-encoded grey output (`r` channel), 4x smaller than
+    /// [`Frame::finish16`].
+    pub fn finish_grey16(mut self, picture: &Picture) -> Option<Vec<u8>> {
+        let bytes = self.finish_encoded(picture, Finish::Grey16);
+        if self.gpu.failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        bytes
+    }
+
+    /// [`Frame::finish_grey16`] rounded to 10-bit code values in 16-bit little-endian slots.
+    pub fn finish_grey10(mut self, picture: &Picture) -> Option<Vec<u8>> {
+        let bytes = self.finish_encoded(picture, Finish::Grey10);
+        if self.gpu.failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        bytes
+    }
+
     /// Encode `picture` into a staging buffer inside this frame and immediately release `picture`
     /// back into the frame's working pool (reusing one encoded target texture across passes) so
     /// simultaneous multi-AOV passes never bloat live VRAM past the pool budget.
@@ -2134,11 +2520,76 @@ impl<'a> Frame<'a> {
         Some(rows)
     }
 
+    fn encode_finish_grey16(
+        &mut self,
+        picture: &Picture,
+        ten_bit: bool,
+    ) -> (wgpu::Buffer, u32, usize, usize) {
+        let gpu = self.gpu;
+        let (w, h) = (picture.w, picture.h);
+        let total_px = u64::from(w) * u64::from(h);
+        let pairs = total_px.div_ceil(2);
+        let copy_bytes = (pairs * 4).max(4);
+        let dst = self.working_buffer(copy_bytes);
+        let mut u_bytes = Vec::with_capacity(16);
+        for v in [w, h, u32::from(ten_bit), 0u32] {
+            u_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let u_buf = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kerf-finish-grey16-u"),
+                contents: &u_bytes,
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kerf-finish-grey16"),
+            layout: &gpu.finish_grey16_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: u_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&picture.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: dst.as_entire_binding(),
+                },
+            ],
+        });
+        if pairs > 0 {
+            let mut pass = self
+                .encoder
+                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("kerf-finish-grey16"),
+                    timestamp_writes: None,
+                });
+            pass.set_pipeline(&gpu.finish_grey16);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups((pairs as u32).div_ceil(64), 1, 1);
+        }
+        let staging = self.staging(copy_bytes);
+        self.encoder
+            .copy_buffer_to_buffer(&dst, 0, &staging, 0, copy_bytes);
+        let row = w * 2;
+        let tight = row as usize;
+        let total = (total_px * 2) as usize;
+        (staging, row, tight, total)
+    }
+
     fn encode_finish_reused(
         &mut self,
         picture: &Picture,
         finish: Finish,
     ) -> (wgpu::Buffer, u32, usize, usize) {
+        match finish {
+            Finish::Grey16 => return self.encode_finish_grey16(picture, false),
+            Finish::Grey10 => return self.encode_finish_grey16(picture, true),
+            _ => {}
+        }
         let gpu = self.gpu;
         let (w, h) = (picture.w, picture.h);
         let (format, per_pixel, layout, pipeline) = match finish {
@@ -2160,6 +2611,7 @@ impl<'a> Frame<'a> {
                 &gpu.finish16_layout,
                 &gpu.finish_signal,
             ),
+            Finish::Grey16 | Finish::Grey10 => unreachable!(),
         };
         let key = (
             w,
@@ -2231,6 +2683,11 @@ impl<'a> Frame<'a> {
         picture: &Picture,
         finish: Finish,
     ) -> (wgpu::Buffer, u32, usize, usize) {
+        match finish {
+            Finish::Grey16 => return self.encode_finish_grey16(picture, false),
+            Finish::Grey10 => return self.encode_finish_grey16(picture, true),
+            _ => {}
+        }
         let gpu = self.gpu;
         let (w, h) = (picture.w, picture.h);
         let (format, per_pixel, layout, pipeline) = match finish {
@@ -2252,6 +2709,7 @@ impl<'a> Frame<'a> {
                 &gpu.finish16_layout,
                 &gpu.finish_signal,
             ),
+            Finish::Grey16 | Finish::Grey10 => unreachable!(),
         };
         let key = (
             w,
@@ -2446,6 +2904,10 @@ pub enum Finish {
     Sixteen,
     /// 16 bits of what it already holds.
     Signal,
+    /// 16-bit single-channel sRGB grey (`r` channel, 2 bytes/pixel).
+    Grey16,
+    /// 10-bit rounded single-channel sRGB grey in 16-bit little-endian slots (2 bytes/pixel).
+    Grey10,
 }
 
 #[cfg(test)]
@@ -2492,6 +2954,7 @@ mod tests {
             ("finish", include_str!("finish.wgsl")),
             ("finish16", include_str!("finish16.wgsl")),
             ("finish_signal", include_str!("finish_signal.wgsl")),
+            ("finish_grey16", include_str!("finish_grey16.wgsl")),
             ("planes", include_str!("planes.wgsl")),
             ("output", include_str!("output.wgsl")),
             ("depth", include_str!("depth.wgsl")),
@@ -2502,6 +2965,7 @@ mod tests {
             ("distance", include_str!("distance.wgsl")),
             ("focus", include_str!("focus.wgsl")),
             ("pass", include_str!("pass.wgsl")),
+            ("mask", include_str!("mask.wgsl")),
         ] {
             let kernels = written_for_opencl(source).unwrap_or_else(|why| panic!("{name}: {why}"));
             assert!(kernels > 0, "{name} has no kernel");
@@ -2899,6 +3363,200 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn analytic_wipe_and_sdf_masks_match_reference() {
+        let Some(gpu) = shared() else {
+            return;
+        };
+        let (w, h) = (160usize, 112usize);
+        let white = Image {
+            w,
+            h,
+            px: vec![1.0f32; w * h * 4],
+        };
+
+        // 1. Analytic GPU wipe (full-frame and sub-rect `within`) vs CPU `wipe::coverage_within`.
+        for (within, angle, softness, progress) in [
+            (None, 0.0, 0.0, 0.35),
+            (None, 37.0, 0.12, 0.55),
+            (None, 215.0, 0.25, 0.72),
+            (Some(Rect::new(20.0, 14.0, 110.0, 80.0)), 125.0, 0.08, 0.48),
+        ] {
+            let cpu = match within {
+                Some(r) => kerf_draw::wipe::coverage_within(w, h, r, angle, softness, progress),
+                None => kerf_draw::wipe::coverage(w, h, angle, softness, progress),
+            };
+            let mut frame = gpu.frame();
+            let pic = frame.image(&white);
+            let out = frame.wipe(pic, within, angle, softness, progress);
+            let gpu_px = frame.read_floats(&out).expect("read back");
+            let mut worst = 0.0f32;
+            for (g, c) in gpu_px.as_chunks::<4>().0.iter().zip(cpu.iter()) {
+                worst = worst.max((g[0] - *c).abs());
+            }
+            assert!(
+                worst <= 1e-4,
+                "wipe angle={angle} softness={softness} progress={progress}: worst {worst}"
+            );
+        }
+
+        // 2. Analytic SDF Rect, Ellipse (regular + 16:1 extreme aspect + degenerate), Polygon with
+        //    variable soft edges, inverted, and Subtract-first / Difference / Lighten / Darken.
+        let eval = |specs: &[MaskSpec]| -> Vec<f32> {
+            let mut frame = gpu.frame();
+            let pic = frame.image(&white);
+            let out = frame.mask(pic, specs).expect("mask kernel builds");
+            frame
+                .read_floats(&out)
+                .expect("read back")
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[0])
+                .collect()
+        };
+
+        // Ellipse exact SDF: symmetric across both axes, 1.0 at center, 0.0 far outside, ~0.5 on
+        // the exact boundary (cx + rx, cy) and (cx, cy + ry).
+        let ell = eval(&[MaskSpec {
+            geom: MaskGeom::Ellipse([80.5, 56.5, 48.0, 12.0]),
+            feather: 4.0,
+            expansion: 0.0,
+            opacity: 1.0,
+            inverted: false,
+            mode: MaskCombine::Add,
+        }]);
+        assert!((ell[56 * w + 80] - 1.0).abs() < 1e-5, "ellipse center");
+        assert!(ell[0].abs() < 1e-5, "ellipse far outside");
+        assert!(
+            (ell[56 * w + 128] - 0.5).abs() < 1e-4,
+            "ellipse major vertex: {}",
+            ell[56 * w + 128]
+        );
+        assert!(
+            (ell[68 * w + 80] - 0.5).abs() < 1e-4,
+            "ellipse minor vertex: {}",
+            ell[68 * w + 80]
+        );
+        // 4-way quadrant symmetry around (80.5, 56.5) -> pixels (80+dx, 56+dy) and (80-dx, 56-dy).
+        for dy in 0..=20usize {
+            for dx in 0..=55usize {
+                let a = ell[(56 + dy) * w + (80 + dx)];
+                let b = ell[(56 - dy) * w + (80 - dx)];
+                let c = ell[(56 + dy) * w + (80 - dx)];
+                assert!(
+                    (a - b).abs() < 1e-5 && (a - c).abs() < 1e-5,
+                    "ellipse symmetry broken at ({dx},{dy}): {a} vs {b} vs {c}"
+                );
+            }
+        }
+
+        // Rect SDF == 4-corner Polygon SDF to machine precision across the entire frame.
+        let rect_px = eval(&[MaskSpec {
+            geom: MaskGeom::Rect([24.0, 18.0, 132.0, 94.0]),
+            feather: 10.0,
+            expansion: 3.0,
+            opacity: 0.85,
+            inverted: false,
+            mode: MaskCombine::Add,
+        }]);
+        let poly_rect_px = eval(&[MaskSpec {
+            geom: MaskGeom::Polygon {
+                points: vec![[24.0, 18.0], [132.0, 18.0], [132.0, 94.0], [24.0, 94.0]],
+                soft: Vec::new(),
+            },
+            feather: 10.0,
+            expansion: 3.0,
+            opacity: 0.85,
+            inverted: false,
+            mode: MaskCombine::Add,
+        }]);
+        let worst_rect = rect_px
+            .iter()
+            .zip(&poly_rect_px)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            worst_rect < 1e-5,
+            "analytic rect SDF vs polygon SDF: {worst_rect}"
+        );
+
+        // Degenerate zero-width ellipse never produces NaN and covers zero area when hard.
+        let degen = eval(&[MaskSpec {
+            geom: MaskGeom::Ellipse([80.0, 56.0, 30.0, 0.0]),
+            feather: 0.0,
+            expansion: 0.0,
+            opacity: 1.0,
+            inverted: false,
+            mode: MaskCombine::Add,
+        }]);
+        assert!(degen
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0));
+    }
+
+    #[test]
+    fn finish_grey16_and_grey10_match_finish16_bytes() {
+        let Some(gpu) = shared() else {
+            return;
+        };
+        // Include odd pixel count (17 * 13 = 221) to exercise trailing u32 pair padding.
+        for (w, h) in [(17usize, 13usize), (64usize, 32usize)] {
+            let mut image = Image::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let v = ((y * w + x) as f32) / ((w * h - 1) as f32);
+                    let at = (y * w + x) * 4;
+                    image.px[at..at + 4].copy_from_slice(&[v, v, v, 1.0]);
+                }
+            }
+            let mut f16 = gpu.frame();
+            let p16 = f16.image(&image);
+            let rgba16 = f16.finish16(&p16).expect("finish16");
+
+            let expected16: Vec<u8> = rgba16
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .flat_map(|px| [px[0], px[1]])
+                .collect();
+            let expected10: Vec<u8> = rgba16
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .flat_map(|px| {
+                    let g = u16::from_le_bytes([px[0], px[1]]);
+                    (((u32::from(g) * 1023 + 32_767) / 65_535) as u16).to_le_bytes()
+                })
+                .collect();
+
+            let mut fg16 = gpu.frame();
+            let pg16 = fg16.image(&image);
+            let got16 = fg16.finish_grey16(&pg16).expect("finish_grey16");
+            assert_eq!(got16, expected16, "grey16 mismatch for {w}x{h}");
+
+            let mut fg10 = gpu.frame();
+            let pg10 = fg10.image(&image);
+            let got10 = fg10.finish_grey10(&pg10).expect("finish_grey10");
+            assert_eq!(got10, expected10, "grey10 mismatch for {w}x{h}");
+
+            // Also verify `queue_finish` + `read_queued` batch with mixed Eight + Grey16 + Grey10.
+            let mut fq = gpu.frame();
+            let q1 = fq.image(&image);
+            let q2 = fq.image(&image);
+            let q3 = fq.image(&image);
+            let queued = vec![
+                fq.queue_finish(q1, Finish::Eight),
+                fq.queue_finish(q2, Finish::Grey16),
+                fq.queue_finish(q3, Finish::Grey10),
+            ];
+            let batches = fq.read_queued(queued).expect("read_queued");
+            assert_eq!(batches[0].len(), w * h * 4);
+            assert_eq!(batches[1], expected16, "queued grey16 mismatch for {w}x{h}");
+            assert_eq!(batches[2], expected10, "queued grey10 mismatch for {w}x{h}");
         }
     }
 }

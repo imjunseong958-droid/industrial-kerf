@@ -7,7 +7,9 @@ use super::*;
 use kerf_fx::transitions::gpu::Kernel as TransitionKernel;
 use kerf_fx::video::catalog::Headroom;
 use kerf_fx::video::instance::GpuEffect;
-use kerf_gpu::{AsDecoded, Frame as GpuFrame, Gpu, Picture as GpuPicture};
+use kerf_gpu::{
+    AsDecoded, Frame as GpuFrame, Gpu, MaskCombine, MaskGeom, MaskSpec, Picture as GpuPicture,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, Once, PoisonError};
 use std::time::Duration;
@@ -197,6 +199,32 @@ impl Drawing {
         Some(frame)
     }
 
+    /// Single-channel 16-bit (or 10-bit rounded) greyscale frame at `at`, reading back 2 bytes per
+    /// pixel directly from the GPU (`finish_grey16.wgsl`, 4x less PCIe bandwidth than `gpu_frame16`).
+    pub(super) fn gpu_frame_grey(&self, at: Time, scale: f64, ten_bit: bool) -> Option<Frame> {
+        if !self.matte.is_empty() || (self.hdr.is_some() && self.pass == Pass::Picture) {
+            let rgba16 = self.gpu_frame16(at, scale)?;
+            return Some(Frame {
+                width: rgba16.width,
+                height: rgba16.height,
+                rgba: output::rgba16_to_grey(&rgba16.rgba, ten_bit),
+            });
+        }
+        let needs_stretch = self.pass == Pass::Relative;
+        let gpu_ten = ten_bit && !needs_stretch;
+        let mut frame = self.gpu_frame_as(at, scale, move |frame, canvas| {
+            if gpu_ten {
+                frame.finish_grey10(canvas)
+            } else {
+                frame.finish_grey16(canvas)
+            }
+        })?;
+        if needs_stretch {
+            output::stretch_grey16_in_place(&mut frame.rgba, ten_bit);
+        }
+        Some(frame)
+    }
+
     fn gpu_frame_as(
         &self,
         at: Time,
@@ -235,9 +263,9 @@ impl Drawing {
     /// are returned as `None` so the caller falls back cleanly to per-pass `frame()`.
     pub(super) fn gpu_frame_passes(
         drawings: &[&Drawing],
+        outputs: &[PassOutput],
         at: Time,
         scale: f64,
-        sixteen: bool,
     ) -> Vec<Option<Frame>> {
         let mut results: Vec<Option<Frame>> = vec![None; drawings.len()];
         if drawings.len() < 2 {
@@ -300,45 +328,56 @@ impl Drawing {
         }
 
         // Deduplicate derived passes inside the batch:
-        // 1. `Pass::Relative` (with no matte) is bit-identical to `Pass::Depth` before
-        //    `stretch_to_its_own`, so derive it directly from `Depth`'s raw bytes.
-        // 2. Matte passes (`Pass::Ids` with non-empty `matte`) are bit-identical to `Pass::Ids`
-        //    (matching `hard` flag) before `finish_pass_bytes`, so derive them from the first
-        //    `Pass::Ids` pass with the same `hard` flag.
-        let mut primary: Vec<usize> = Vec::with_capacity(eligible.len());
-        let mut derived: Vec<(usize, usize)> = Vec::new();
-        let depth_primary = eligible
-            .iter()
-            .copied()
-            .find(|&i| drawings[i].pass == Pass::Depth && drawings[i].matte.is_empty());
-        let mut ids_primary_by_hard: [Option<usize>; 2] = [None; 2];
+        // 1. `Pass::Relative` (with no matte) derives directly from a `Pass::Depth` pass in the
+        //    same bit-depth/channel class (`Rgba8`, `Rgba16`, or `Grey16|Grey10`).
+        // 2. Matte passes (`Pass::Ids` with non-empty `matte`) derive from the first `Pass::Ids`
+        //    pass matching `(hard, output)` (for `Rgba8` / `Rgba16`).
+        let depth_class = |fmt: PassOutput| match fmt {
+            PassOutput::Rgba8 => 0usize,
+            PassOutput::Rgba16 => 1usize,
+            PassOutput::Grey16 | PassOutput::Grey10 => 2usize,
+        };
+        let mut depth_primary_by_class: [Option<usize>; 3] = [None; 3];
         for &i in &eligible {
             let d = drawings[i];
-            if d.pass == Pass::Ids {
-                let slot = usize::from(d.hard);
-                if d.matte.is_empty() && ids_primary_by_hard[slot].is_none() {
-                    ids_primary_by_hard[slot] = Some(i);
+            if d.pass == Pass::Depth && d.matte.is_empty() {
+                let class = depth_class(outputs[i]);
+                if depth_primary_by_class[class].is_none() {
+                    depth_primary_by_class[class] = Some(i);
                 }
             }
         }
+        let mut ids_primary: HashMap<(bool, PassOutput), usize> = HashMap::new();
         for &i in &eligible {
             let d = drawings[i];
-            if d.pass == Pass::Ids && ids_primary_by_hard[usize::from(d.hard)].is_none() {
-                ids_primary_by_hard[usize::from(d.hard)] = Some(i);
+            if d.pass == Pass::Ids
+                && d.matte.is_empty()
+                && matches!(outputs[i], PassOutput::Rgba8 | PassOutput::Rgba16)
+            {
+                ids_primary.entry((d.hard, outputs[i])).or_insert(i);
             }
         }
+        for &i in &eligible {
+            let d = drawings[i];
+            if d.pass == Pass::Ids && matches!(outputs[i], PassOutput::Rgba8 | PassOutput::Rgba16) {
+                ids_primary.entry((d.hard, outputs[i])).or_insert(i);
+            }
+        }
+
+        let mut primary: Vec<usize> = Vec::with_capacity(eligible.len());
+        let mut derived: Vec<(usize, usize)> = Vec::new();
         for &i in &eligible {
             let d = drawings[i];
             if d.pass == Pass::Relative
                 && d.matte.is_empty()
-                && let Some(src) = depth_primary
+                && let Some(src) = depth_primary_by_class[depth_class(outputs[i])]
             {
                 derived.push((i, src));
                 continue;
             }
             if d.pass == Pass::Ids
                 && !d.matte.is_empty()
-                && let Some(src) = ids_primary_by_hard[usize::from(d.hard)]
+                && let Some(&src) = ids_primary.get(&(d.hard, outputs[i]))
                 && src != i
             {
                 derived.push((i, src));
@@ -363,6 +402,12 @@ impl Drawing {
             .find(|&i| drawings[i].pass == Pass::Motion)
             .map(|i| drawings[i].step);
 
+        // If a `Grey10` depth pass has a derived `Pass::Relative` consumer, read it back at full
+        // 16-bit (`Finish::Grey16`) first so `Relative` stretches exact 16-bit depth, then round
+        // the `Depth` buffer to 10-bit after derivation.
+        let has_derived_consumer: std::collections::HashSet<usize> =
+            derived.iter().map(|&(_, src)| src).collect();
+
         let mut frame = gpu.frame();
         let mut cache = MultiPassCache {
             bare_scene: None,
@@ -372,9 +417,11 @@ impl Drawing {
             binned: HashMap::new(),
         };
 
-        let mut queued: Vec<(usize, kerf_gpu::QueuedOutput)> = Vec::with_capacity(primary.len());
+        let mut queued: Vec<(usize, kerf_gpu::Finish, kerf_gpu::QueuedOutput)> =
+            Vec::with_capacity(primary.len());
         for &i in &primary {
             let drawing = drawings[i];
+            let fmt = outputs[i];
             let Some(mut canvas) =
                 drawing.gpu_draw_cached(&mut frame, 0, at, scale, None, Some(&mut cache))
             else {
@@ -390,35 +437,61 @@ impl Drawing {
                 .hdr
                 .as_ref()
                 .filter(|_| drawing.pass == Pass::Picture);
-            let (out_pic, finish_mode) = match (sixteen, hdr) {
-                (false, Some(output)) => {
+            let direct_grey = drawing.matte.is_empty() && hdr.is_none();
+            let (out_pic, finish_mode) = match (fmt, hdr) {
+                (PassOutput::Rgba8, Some(output)) => {
                     let sdr = frame.hdr_output(&canvas, output, false);
                     frame.release(canvas);
                     (sdr, kerf_gpu::Finish::Eight)
                 }
-                (false, None) => (canvas, kerf_gpu::Finish::Eight),
-                (true, Some(output)) => {
+                (PassOutput::Rgba8, None) => (canvas, kerf_gpu::Finish::Eight),
+                (PassOutput::Rgba16, Some(output)) => {
                     let signal = frame.hdr_output(&canvas, output, true);
                     frame.release(canvas);
                     (signal, kerf_gpu::Finish::Signal)
                 }
-                (true, None) => (canvas, kerf_gpu::Finish::Sixteen),
+                (PassOutput::Rgba16, None) => (canvas, kerf_gpu::Finish::Sixteen),
+                (PassOutput::Grey16, _) if direct_grey => (canvas, kerf_gpu::Finish::Grey16),
+                (PassOutput::Grey10, _) if direct_grey => {
+                    let mode =
+                        if drawing.pass == Pass::Relative || has_derived_consumer.contains(&i) {
+                            kerf_gpu::Finish::Grey16
+                        } else {
+                            kerf_gpu::Finish::Grey10
+                        };
+                    (canvas, mode)
+                }
+                (PassOutput::Grey16 | PassOutput::Grey10, Some(output)) => {
+                    let signal = frame.hdr_output(&canvas, output, true);
+                    frame.release(canvas);
+                    (signal, kerf_gpu::Finish::Signal)
+                }
+                (PassOutput::Grey16 | PassOutput::Grey10, None) => {
+                    (canvas, kerf_gpu::Finish::Sixteen)
+                }
             };
             // Encode finish + copy to staging and immediately release `out_pic` back into
             // `frame.working` so peak VRAM stays bounded to a single frame's textures.
-            queued.push((i, frame.queue_finish(out_pic, finish_mode)));
+            queued.push((i, finish_mode, frame.queue_finish(out_pic, finish_mode)));
         }
 
-        let (indices, outputs): (Vec<usize>, Vec<kerf_gpu::QueuedOutput>) =
-            queued.into_iter().unzip();
-        let Some(raw_bytes) = frame.read_queued(outputs) else {
+        let mut indices = Vec::with_capacity(queued.len());
+        let mut modes = Vec::with_capacity(queued.len());
+        let mut gpu_outputs = Vec::with_capacity(queued.len());
+        for (idx, mode, out) in queued {
+            indices.push(idx);
+            modes.push(mode);
+            gpu_outputs.push(out);
+        }
+        let Some(raw_bytes) = frame.read_queued(gpu_outputs) else {
             return results;
         };
 
-        // Keep raw pre-matte bytes ONLY when a derived pass reads from a source whose own
-        // `finish_pass_bytes` mutates its bytes; `Pass::Depth` and matte-free `Pass::Ids` are
-        // untouched by `finish_pass_bytes`, so derived passes read directly from `results[src]`.
+        // Keep raw pre-finish bytes ONLY when a derived pass reads from a source whose own
+        // finalization mutates its bytes (e.g. a matte-bearing `Ids`, or a `Grey10` depth pass
+        // read back as `Grey16` before in-place 10-bit rounding).
         let mut raw_by_index: HashMap<usize, Vec<u8>> = HashMap::new();
+        let mut deferred_grey10: Vec<usize> = Vec::new();
         let need_raw: std::collections::HashSet<usize> = derived
             .iter()
             .filter(|&&(_, src)| {
@@ -426,34 +499,55 @@ impl Drawing {
             })
             .map(|&(_, src)| src)
             .collect();
-        for (i, mut rgba) in indices.into_iter().zip(raw_bytes) {
+        for ((i, mode), mut bytes) in indices.into_iter().zip(modes).zip(raw_bytes) {
             if need_raw.contains(&i) {
-                raw_by_index.insert(i, rgba.clone());
+                raw_by_index.insert(i, bytes.clone());
             }
-            if sixteen {
-                drawings[i].finish_pass_bytes16(&mut rgba);
-            } else {
-                drawings[i].finish_pass_bytes(&mut rgba);
+            let fmt = outputs[i];
+            match (fmt, mode) {
+                (PassOutput::Rgba8, _) => drawings[i].finish_pass_bytes(&mut bytes),
+                (PassOutput::Rgba16, _) => drawings[i].finish_pass_bytes16(&mut bytes),
+                (PassOutput::Grey16, kerf_gpu::Finish::Grey16) => {
+                    if drawings[i].pass == Pass::Relative {
+                        output::stretch_grey16_in_place(&mut bytes, false);
+                    }
+                }
+                (PassOutput::Grey10, kerf_gpu::Finish::Grey16) => {
+                    if drawings[i].pass == Pass::Relative {
+                        output::stretch_grey16_in_place(&mut bytes, true);
+                    } else if has_derived_consumer.contains(&i) {
+                        // Defer 10-bit rounding until after derived `Relative` reads full 16-bit.
+                        deferred_grey10.push(i);
+                    } else {
+                        output::grey16_to_grey10_in_place(&mut bytes);
+                    }
+                }
+                (PassOutput::Grey10, kerf_gpu::Finish::Grey10) => {}
+                (PassOutput::Grey16 | PassOutput::Grey10, _) => {
+                    drawings[i].finish_pass_bytes16(&mut bytes);
+                    bytes = output::rgba16_to_grey(&bytes, fmt == PassOutput::Grey10);
+                }
             }
             results[i] = Some(Frame {
                 width: w as u32,
                 height: h as u32,
-                rgba,
+                rgba: bytes,
             });
         }
         if !derived.is_empty() {
             let built_derived: Vec<(usize, Option<Frame>)> = derived
                 .par_iter()
                 .map(|&(dst, src)| {
-                    let source_rgba = raw_by_index
+                    let source_bytes = raw_by_index
                         .get(&src)
                         .map(Vec::as_slice)
                         .or_else(|| results[src].as_ref().map(|f| f.rgba.as_slice()));
-                    let frame = source_rgba.map(|bytes| {
-                        let rgba = if sixteen {
-                            drawings[dst].derived_pass_bytes16(bytes)
-                        } else {
-                            drawings[dst].derived_pass_bytes(bytes)
+                    let frame = source_bytes.map(|bytes| {
+                        let rgba = match outputs[dst] {
+                            PassOutput::Rgba8 => drawings[dst].derived_pass_bytes(bytes),
+                            PassOutput::Rgba16 => drawings[dst].derived_pass_bytes16(bytes),
+                            PassOutput::Grey16 => output::derived_relative_grey16(bytes, false),
+                            PassOutput::Grey10 => output::derived_relative_grey16(bytes, true),
                         };
                         Frame {
                             width: w as u32,
@@ -466,6 +560,11 @@ impl Drawing {
                 .collect();
             for (dst, frame) in built_derived {
                 results[dst] = frame;
+            }
+        }
+        for i in deferred_grey10 {
+            if let Some(frame) = results[i].as_mut() {
+                output::grey16_to_grey10_in_place(&mut frame.rgba);
             }
         }
         results
@@ -1916,20 +2015,13 @@ impl Drawing {
             (drawn, _) => drawn,
         }?;
         if let Some((Reveal::Wipe { angle, softness }, progress)) = reveal {
-            let covered = wipe::coverage(
-                drawn.w as usize,
-                drawn.h as usize,
-                angle,
-                softness,
-                progress,
-            );
-            drawn = frame.multiply(drawn, &covered);
+            drawn = frame.wipe(drawn, None, angle, softness, progress);
         }
         if !clip.masks.is_empty() {
             let frame_size = (f64::from(plan.size.0), f64::from(plan.size.1));
-            let masks = mask::prepare(&clip.masks, frame_size, scale, time);
-            if let Some(covered) = mask::coverage(&masks, drawn.w as usize, drawn.h as usize) {
-                drawn = frame.multiply(drawn, &covered);
+            let specs = gpu_mask_specs(&clip.masks, frame_size, scale, time, (0.0, 0.0));
+            if !specs.is_empty() {
+                drawn = frame.mask(drawn, &specs)?;
             }
         }
         if self.pass == Pass::Picture && !plan.effects.is_empty() {
@@ -2421,10 +2513,10 @@ impl Drawing {
             frame.release(picture);
             picture = boxed;
         } else {
-            let at = past.map_or((0.0, 0.0), |past| (past.x, past.y));
-            let masks = past_frame(mask::prepare(&clip.masks, size, source_per, time), at);
-            if let Some(covered) = mask::coverage(&masks, picture.w as usize, picture.h as usize) {
-                picture = frame.multiply(picture, &covered);
+            let at_past = past.map_or((0.0, 0.0), |past| (past.x, past.y));
+            let specs = gpu_mask_specs(&clip.masks, size, source_per, time, at_past);
+            if !specs.is_empty() {
+                picture = frame.mask(picture, &specs)?;
             }
         }
         picture = run_gpu_ops(frame, picture, &ops)?;
@@ -2462,12 +2554,7 @@ impl Drawing {
             .map(|(reveal, start, end)| (reveal, progress(at, start, end)));
         if let Some((Reveal::Wipe { angle, softness }, progress)) = reveal {
             // Across its frame, wherever that is in its picture.
-            let (pw, ph) = (picture.w as usize, picture.h as usize);
-            let covered = match past {
-                Some(past) => wipe::coverage_within(pw, ph, past, angle, softness, progress),
-                None => wipe::coverage(pw, ph, angle, softness, progress),
-            };
-            picture = frame.multiply(picture, &covered);
+            picture = frame.wipe(picture, past, angle, softness, progress);
         }
         let fade = match reveal {
             Some((Reveal::Dissolve, progress)) => progress,
@@ -2576,9 +2663,9 @@ impl Drawing {
         let time = placement.time();
         let size = (f64::from(plan.size.0), f64::from(plan.size.1));
         let mut weight = frame.filled(canvas.w, canvas.h, [1.0; 4]);
-        let masks = mask::prepare(&plan.clip.masks, size, scale, time);
-        if let Some(covered) = mask::coverage(&masks, w, h) {
-            weight = frame.multiply(weight, &covered);
+        let specs = gpu_mask_specs(&plan.clip.masks, size, scale, time, (0.0, 0.0));
+        if !specs.is_empty() {
+            weight = frame.mask(weight, &specs)?;
         }
         let place = placement
             .to_output
@@ -2771,6 +2858,102 @@ fn run_gpu_ops(
         i += 1;
     }
     Some(picture)
+}
+
+/// Convert cutting clip masks at `at` into analytic GPU [`MaskSpec`] primitives (exact box/ellipse
+/// SDFs or polygon vertices), eliminating CPU mask rasterization and full-frame uploads.
+fn gpu_mask_specs(
+    masks: &[kerf_model::Mask],
+    size: (f64, f64),
+    scale: f64,
+    at: Time,
+    offset: (f64, f64),
+) -> Vec<MaskSpec> {
+    let (w, h) = (size.0 * scale, size.1 * scale);
+    let (ox, oy) = offset;
+    masks
+        .iter()
+        .filter(|m| mask::cuts(m))
+        .filter_map(|m| {
+            let mode = match m.mode {
+                kerf_model::MaskMode::Add => MaskCombine::Add,
+                kerf_model::MaskMode::Subtract => MaskCombine::Subtract,
+                kerf_model::MaskMode::Intersect => MaskCombine::Intersect,
+                kerf_model::MaskMode::Lighten => MaskCombine::Lighten,
+                kerf_model::MaskMode::Darken => MaskCombine::Darken,
+                kerf_model::MaskMode::Difference => MaskCombine::Difference,
+                kerf_model::MaskMode::None => return None,
+            };
+            let number = |name: &str| {
+                m.params
+                    .get(name)
+                    .and_then(|param| param.value_at(at).as_number())
+                    .or_else(|| {
+                        kerf_model::Catalog::builtin()
+                            .mask_prop(name)
+                            .and_then(|def| def.default.as_number())
+                    })
+                    .unwrap_or(0.0)
+            };
+            let shape = m.shape.at(at);
+            let geom = match shape.as_ref() {
+                kerf_model::MaskShape::Rect([l, t, r, b]) => MaskGeom::Rect([
+                    (l * w + ox) as f32,
+                    (t * h + oy) as f32,
+                    (r * w + ox) as f32,
+                    (b * h + oy) as f32,
+                ]),
+                kerf_model::MaskShape::Ellipse([x, y, rx, ry]) => MaskGeom::Ellipse([
+                    (x * w + ox) as f32,
+                    (y * h + oy) as f32,
+                    (rx * w) as f32,
+                    (ry * h) as f32,
+                ]),
+                kerf_model::MaskShape::Polygon { points, soft, .. } => MaskGeom::Polygon {
+                    points: points
+                        .iter()
+                        .map(|[x, y]| [(x * w + ox) as f32, (y * h + oy) as f32])
+                        .collect(),
+                    soft: soft.iter().map(|s| (s * scale) as f32).collect(),
+                },
+                kerf_model::MaskShape::Moving(keys) => match keys.first().map(|k| &k.shape) {
+                    Some(kerf_model::MaskShape::Rect([l, t, r, b])) => MaskGeom::Rect([
+                        (l * w + ox) as f32,
+                        (t * h + oy) as f32,
+                        (r * w + ox) as f32,
+                        (b * h + oy) as f32,
+                    ]),
+                    Some(kerf_model::MaskShape::Ellipse([x, y, rx, ry])) => MaskGeom::Ellipse([
+                        (x * w + ox) as f32,
+                        (y * h + oy) as f32,
+                        (rx * w) as f32,
+                        (ry * h) as f32,
+                    ]),
+                    Some(kerf_model::MaskShape::Polygon { points, soft, .. }) => {
+                        MaskGeom::Polygon {
+                            points: points
+                                .iter()
+                                .map(|[x, y]| [(x * w + ox) as f32, (y * h + oy) as f32])
+                                .collect(),
+                            soft: soft.iter().map(|s| (s * scale) as f32).collect(),
+                        }
+                    }
+                    _ => MaskGeom::Polygon {
+                        points: Vec::new(),
+                        soft: Vec::new(),
+                    },
+                },
+            };
+            Some(MaskSpec {
+                geom,
+                feather: (number("feather").max(0.0) * scale) as f32,
+                expansion: (number("expansion") * scale) as f32,
+                opacity: number("opacity").clamp(0.0, 1.0) as f32,
+                inverted: m.inverted,
+                mode,
+            })
+        })
+        .collect()
 }
 
 /// The kernel of a transition at sequence time `at`, on pictures of `size`, or `None` when it stays
