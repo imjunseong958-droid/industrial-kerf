@@ -549,16 +549,15 @@ cargo clippy --manifest-path apps/kerf-editor/Cargo.toml --workspace --all-targe
 cargo test --manifest-path apps/kerf-editor/Cargo.toml --workspace
 ```
 
-`.claude/verify.sh` runs these in this order, and CI runs them on Linux. CI also runs
-the workspace's clippy on Windows, for code only Windows compiles: a clean run on Linux
-or macOS can still meet a warning there. The Rust release is the one
-`rust-toolchain.toml` names, which rustup installs on first use.
+CI runs these on Linux, and also runs the workspace's clippy on Windows, for code only
+Windows compiles: a clean run on Linux or macOS can still meet a warning there. The
+Rust release is the one `rust-toolchain.toml` names, which rustup installs on first use.
 
 CI also holds both workspaces' dependencies to `deny.toml`, with
 [cargo-deny](https://github.com/EmbarkStudios/cargo-deny): none with a known
 vulnerability or a withdrawn release, each under a license the file names, all
-from crates.io. It is not in `.claude/verify.sh`, since it wants cargo-deny
-installed and fetches the advisories each time:
+from crates.io. To run it locally (with cargo-deny installed; it fetches the advisories
+each time):
 
 ```bash
 cargo deny check
