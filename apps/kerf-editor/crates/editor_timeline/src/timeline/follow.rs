@@ -78,6 +78,8 @@ impl TimelineView {
                 // unsent, and nothing is pointed at.
                 if !connected {
                     self.gesture = None;
+                    self.drag_pointer = None;
+                    self.last_edge_pan = None;
                     self.hover = None;
                     self.tip = None;
                     self.end_skim(cx);
@@ -150,6 +152,8 @@ impl TimelineView {
         };
         if ends {
             self.gesture = None;
+            self.drag_pointer = None;
+            self.last_edge_pan = None;
         }
         if self
             .hover

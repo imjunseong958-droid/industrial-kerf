@@ -29,9 +29,7 @@
 //! until it comes.
 
 use editor_state::model::Source;
-use gpui::{
-    point, px, Bounds, ContentMask, Corners, PathBuilder, Pixels, RenderImage, Rgba, Window,
-};
+use gpui::{point, px, Bounds, ContentMask, Corners, Pixels, RenderImage, Rgba, Window};
 use kerf_sidecar::Sidecar;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
@@ -347,15 +345,15 @@ pub fn waveform_columns(
         .collect()
 }
 
-/// The most columns painted as one path (a path's points are counted in
-/// 16 bits).
-const COLUMNS_PER_PATH: usize = 2048;
-
 /// Paints `peaks` from `from` to `to` seconds of the source across
-/// `bounds`, a column for each pixel of the screen and only where the
-/// content mask lets it show: the envelope of the extremes in `peak`, the
-/// RMS inside it in `body`, either side of the centre line, at clip gain
-/// `gain` (linear; 1 for none). `to` before `from` draws it reversed.
+/// `bounds`, only where the content mask lets it show: the envelope of the
+/// extremes in `peak`, the RMS inside it in `body`, either side of the
+/// centre line, at clip gain `gain` (linear; 1 for none). `to` before `from`
+/// draws it reversed.
+///
+/// Drawn as batched vertical quads (merging adjacent runs of equal height)
+/// rather than a filled path, so zoomed audio clips avoid per-frame CPU
+/// tessellation and GPU MSAA render-pass breaks.
 #[expect(
     clippy::too_many_arguments,
     reason = "painting takes the window, the bounds and each measure it draws with"
@@ -377,73 +375,81 @@ pub fn paint_waveform(
     }
     let mask = window.content_mask().bounds;
     let ratio = window.scale_factor().max(1.0);
-    let step = 1.0 / ratio;
+    let step = 1.0_f32;
     let left_edge = f32::from(bounds.origin.x);
     let mut left = left_edge.max(f32::from(mask.origin.x));
     let right = (left_edge + width).min(f32::from(mask.origin.x + mask.size.width) + 1.0);
-    left = ((left * ratio).floor() / ratio).max(left_edge);
+    left = left.floor().max(left_edge);
     if right <= left {
         return;
     }
     let per_x = (to - from) / f64::from(width);
-    let columns = ((right - left) * ratio).ceil() as usize;
+    let columns = ((right - left) / step).ceil().max(1.0) as usize;
     let raise = waveform_raise(peaks, gain);
     let start = from + f64::from(left - left_edge) * per_x;
     let end = start + columns as f64 * f64::from(step) * per_x;
     let shape = waveform_columns(peaks, start, end, columns, raise);
     let centre = f32::from(bounds.origin.y) + height / 2.0;
     let half = height / 2.0;
-    for (chunk, columns) in shape.chunks(COLUMNS_PER_PATH).enumerate() {
-        let first = left + (chunk * COLUMNS_PER_PATH) as f32 * step;
-        let place = Placing {
-            first,
-            step,
-            centre,
-            half,
-        };
-        if let Some(path) = place.outline(columns, |column| (column.high, column.low)) {
-            window.paint_path(path, peak);
-        }
-        if let Some(path) = place.outline(columns, |column| (column.body_high, column.body_low)) {
-            window.paint_path(path, body);
-        }
-    }
+    let min_tall = 1.0 / ratio;
+    paint_waveform_runs(
+        window,
+        &shape,
+        (left, step, centre, half, ratio, min_tall),
+        peak,
+        |column| (column.high, column.low),
+    );
+    paint_waveform_runs(
+        window,
+        &shape,
+        (left, step, centre, half, ratio, min_tall),
+        body,
+        |column| (column.body_high, column.body_low),
+    );
 }
 
-/// Where a run of a waveform's columns goes on the screen.
-struct Placing {
-    first: f32,
-    step: f32,
-    centre: f32,
-    half: f32,
-}
-
-impl Placing {
-    /// The shape between each column's top and bottom (`edges`), out to
-    /// the columns' outer edges.
-    fn outline(
-        &self,
-        columns: &[Column],
-        edges: impl Fn(&Column) -> (f64, f64),
-    ) -> Option<gpui::Path<Pixels>> {
-        let (first_column, last_column) = (columns.first()?, columns.last()?);
-        let y = |level: f64| px(self.centre - level as f32 * self.half);
-        let x = |index: usize| px(self.first + (index as f32 + 0.5) * self.step);
-        let end = px(self.first + columns.len() as f32 * self.step);
-        let mut path = PathBuilder::fill();
-        path.move_to(point(px(self.first), y(edges(first_column).0)));
-        for (index, column) in columns.iter().enumerate() {
-            path.line_to(point(x(index), y(edges(column).0)));
+/// Paints one pass (peaks or RMS) of a waveform as merged quad runs so
+/// zoomed-in flat spans emit one quad instead of one per column.
+fn paint_waveform_runs(
+    window: &mut Window,
+    columns: &[Column],
+    (left, step, centre, half, ratio, min_tall): (f32, f32, f32, f32, f32, f32),
+    color: Rgba,
+    edges: impl Fn(&Column) -> (f64, f64),
+) {
+    let mut run: Option<(usize, usize, f32, f32)> = None;
+    let flush = |window: &mut Window, run: &mut Option<(usize, usize, f32, f32)>| {
+        if let Some((start, end, top, bottom)) = run.take() {
+            let rect = Bounds {
+                origin: point(px(left + start as f32 * step), px(top)),
+                size: gpui::size(px((end - start) as f32 * step), px(bottom - top)),
+            };
+            window.paint_quad(gpui::fill(rect, color));
         }
-        path.line_to(point(end, y(edges(last_column).0)));
-        path.line_to(point(end, y(edges(last_column).1)));
-        for (index, column) in columns.iter().enumerate().rev() {
-            path.line_to(point(x(index), y(edges(column).1)));
+    };
+    for (index, column) in columns.iter().enumerate() {
+        let (high, low) = edges(column);
+        if high - low <= 1e-4 {
+            flush(window, &mut run);
+            continue;
         }
-        path.line_to(point(px(self.first), y(edges(first_column).1)));
-        path.close();
-        path.build().ok()
+        let top = ((centre - high as f32 * half) * ratio).floor() / ratio;
+        let bottom = (((centre - low as f32 * half) * ratio).ceil() / ratio).max(top + min_tall);
+        match &mut run {
+            Some((_, end, run_top, run_bottom))
+                if *end == index
+                    && (*run_top - top).abs() < 1e-4
+                    && (*run_bottom - bottom).abs() < 1e-4 =>
+            {
+                *end = index + 1;
+            }
+            _ => {
+                flush(window, &mut run);
+                run = Some((index, index + 1, top, bottom));
+            }
+        }
     }
+    flush(window, &mut run);
 }
 
 // -------------------------------------------------------------- pictures
@@ -666,22 +672,26 @@ pub fn paint_filmstrip(
     if height <= 0.0 || pixels_per_second <= 0.0 {
         return false;
     }
-    let wanted = strip_height(height * window.scale_factor());
-    if artwork.frame_at(source, 0.0, wanted as f32).is_none() {
+    let mask = window.content_mask().bounds;
+    let visible = bounds.intersect(&mask);
+    if visible.size.width <= px(0.0) || visible.size.height <= px(0.0) {
         return false;
     }
+    let wanted = strip_height(height * window.scale_factor());
+    let Some(frames) = artwork.strip_source(source, wanted) else {
+        return false;
+    };
     let tile = (height * 16.0 / 9.0).round().max(6.0);
     let step = tile + 1.0;
     let left = f32::from(bounds.origin.x);
-    let mask = window.content_mask().bounds;
     let right =
         (left + f32::from(bounds.size.width)).min(f32::from(mask.origin.x + mask.size.width) + 1.0);
     let mut x = left + ((f32::from(mask.origin.x) - left) / step).floor().max(0.0) * step;
-    window.with_content_mask(Some(ContentMask { bounds }), |window| {
-        window.paint_quad(gpui::fill(bounds, gpui::black()));
+    window.with_content_mask(Some(ContentMask { bounds: visible }), |window| {
+        window.paint_quad(gpui::fill(visible, gpui::black()));
         while x < right {
             let seconds = source_at(f64::from((x - left) / pixels_per_second));
-            if let Some(image) = artwork.frame_at(source, seconds, wanted as f32) {
+            if let Some(image) = frames.frame_at(seconds) {
                 let tile_bounds = Bounds {
                     origin: point(px(x), bounds.origin.y),
                     size: gpui::size(px(tile), bounds.size.height),
@@ -695,6 +705,27 @@ pub fn paint_filmstrip(
 }
 
 // ---------------------------------------------------------------- the cache
+
+/// What is ready to paint a clip's filmstrip tiles with.
+enum StripSource {
+    Strip {
+        strip: Arc<Filmstrip>,
+        fallback: Option<Arc<RenderImage>>,
+    },
+    Poster(Arc<RenderImage>),
+}
+
+impl StripSource {
+    fn frame_at(&self, seconds: f64) -> Option<Arc<RenderImage>> {
+        match self {
+            Self::Strip { strip, fallback } => strip
+                .frame_index(seconds)
+                .and_then(|index| strip.frames.get(index).cloned())
+                .or_else(|| fallback.clone()),
+            Self::Poster(poster) => Some(poster.clone()),
+        }
+    }
+}
 
 /// What is known of a piece of artwork.
 enum Slot<T> {
@@ -944,7 +975,14 @@ impl Artwork {
     /// about `height` pixels ([`strip_height`]); its poster until the strip
     /// comes, which this asks for the first time. None with neither.
     pub fn frame_at(&self, id: &str, seconds: f64, height: f32) -> Option<Arc<RenderImage>> {
-        let height = strip_height(height);
+        self.strip_source(id, strip_height(height))?
+            .frame_at(seconds)
+    }
+
+    /// Acquires media `id`'s filmstrip (at quantized pixel `height`) and its
+    /// fallback poster in a single lock, queueing the strip job on first ask.
+    /// Returns `None` when neither a ready strip nor a poster is available.
+    fn strip_source(&self, id: &str, height: u32) -> Option<StripSource> {
         let mut state = self.shared.lock();
         let entry = state.entries.get_mut(id)?;
         let poster = entry.poster.as_ref().and_then(Slot::ready);
@@ -953,12 +991,12 @@ impl Artwork {
         }
         match entry.strips.get(&height) {
             Some(Slot::Ready(strip)) => {
-                return strip
-                    .frame_index(seconds)
-                    .and_then(|index| strip.frames.get(index).cloned())
-                    .or(poster);
+                return Some(StripSource::Strip {
+                    strip: strip.clone(),
+                    fallback: poster,
+                });
             }
-            Some(_) => return poster,
+            Some(_) => return poster.map(StripSource::Poster),
             None => {}
         }
         // Not asked for at this height yet: once the poster is there (a file
@@ -967,7 +1005,7 @@ impl Artwork {
             if matches!(entry.poster, Some(Slot::Failed) | None) {
                 entry.strips.insert(height, Slot::Failed);
             }
-            return poster;
+            return poster.map(StripSource::Poster);
         }
         entry.strips.insert(height, Slot::Asked);
         let job = Job {
@@ -983,7 +1021,7 @@ impl Artwork {
         self.start_workers(&mut state);
         drop(state);
         self.shared.wake.notify_all();
-        poster
+        poster.map(StripSource::Poster)
     }
 
     /// Has `on_change` called from the thread that made it each time

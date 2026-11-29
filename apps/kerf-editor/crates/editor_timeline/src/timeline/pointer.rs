@@ -32,6 +32,8 @@ impl TimelineView {
         // made then would never reach kerfd.
         if self.offline(cx) {
             self.gesture = None;
+            self.drag_pointer = None;
+            self.last_edge_pan = None;
             return;
         }
         window.focus(&self.focus_handle);
@@ -68,6 +70,8 @@ impl TimelineView {
                     });
                 }
                 self.gesture = Some(Gesture::Scrub);
+                self.drag_pointer = Some((x, f32::from(event.position.y)));
+                self.last_edge_pan = None;
                 self.seek(time, true, cx);
             }
         }
@@ -192,6 +196,8 @@ impl TimelineView {
                 ClipDrag::new(&lanes, row, index, zone, self.tool, time, lane_y, playhead);
             drag.press_window = f32::from(event.position.y);
             self.gesture = Some(Gesture::Clip(drag));
+            self.drag_pointer = Some((x, f32::from(event.position.y)));
+            self.last_edge_pan = None;
         }
     }
 
@@ -227,7 +233,7 @@ impl TimelineView {
         });
     }
 
-    fn seek(&mut self, time: f64, scrub: bool, cx: &mut Context<Self>) {
+    pub(super) fn seek(&mut self, time: f64, scrub: bool, cx: &mut Context<Self>) {
         self.last_position = time;
         self.session.update(cx, |session, cx| {
             session.seek(time, scrub);
@@ -287,7 +293,10 @@ impl TimelineView {
             }
             _ => {}
         }
-        self.edge_pan(x);
+        self.drag_pointer = Some((x, f32::from(event.position.y)));
+        if super::viewport::edge_pan_velocity(x, self.view.width) == 0.0 {
+            self.last_edge_pan = None;
+        }
         let time = self.view.time(x).max(0.0);
         let lanes = self.lanes.clone();
         let view = self.view;
@@ -304,6 +313,8 @@ impl TimelineView {
     }
 
     pub(super) fn release(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.drag_pointer = None;
+        self.last_edge_pan = None;
         let Some(gesture) = self.gesture.take() else {
             return;
         };

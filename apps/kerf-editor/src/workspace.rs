@@ -40,8 +40,8 @@ pub use bars::{
     standing_problem, sync_failed, StandingInput,
 };
 pub use flights::{
-    back_flight_at, clip_flight_at, export_flight_at, grow_flight_at, grow_shows, home_flight_at,
-    landing_in, lerp_bounds, let_go_flight_at, placed_since, FlightKind, PaneGoes, PlacedClip,
+    back_flight_at, clip_flight_at, export_flight_at, grow_flight_at, grow_shows, landing_in,
+    lerp_bounds, let_go_flight_at, placed_since, FlightKind, PaneGoes, PlacedClip,
 };
 pub use keys::{escape_goes, holds_keys_itself, settle_keys, EscapeAt, EscapeGoes, Holder, KeysGo};
 pub use panel::{
@@ -112,8 +112,8 @@ pub struct Workspace {
     sidebar_shown: Tween,
     panel_open: bool,
     panel_shown: Tween,
-    /// The person closed the panel, or it went home with the picture: a
-    /// cut arriving does not open it again until something asks for it.
+    /// The person closed the panel: a cut arriving does not open it again
+    /// until something asks for it.
     panel_by_hand: bool,
     media_open: bool,
     media_shown: Tween,
@@ -144,9 +144,9 @@ pub struct Workspace {
     activity_open: bool,
     /// The renders this window queued, by job: one that finishes flies home.
     queued_here: HashSet<String>,
-    /// What travels over the window: a frame going home (Manual export,
-    /// Going home), the clips of a cut being built, the picture growing
-    /// out of what it came from or going back into its card.
+    /// What travels over the window: a frame going home (Manual export),
+    /// the clips of a cut being built, the picture growing out of what it
+    /// came from or going back into its card.
     flights: Vec<Flight>,
     /// The clips a cut being built placed, waiting for the timeline to
     /// draw them (and for the picture to have grown) before they fly.
@@ -189,8 +189,6 @@ pub struct Workspace {
     working_in: Option<String>,
     /// When the project was last edited (`revisionTime`), seconds since 1970.
     revision_time: Option<i64>,
-    /// Kerf rendered the cut itself in the turn under way (Going home).
-    turn_rendered: bool,
     /// While what a proposal changed is watched, the stage reaches over
     /// the conversation, which falls back (`ChatView` dims itself).
     reel_reach: Tween,
@@ -328,7 +326,6 @@ impl Workspace {
             keys_found_their_place: false,
             working_in: None,
             revision_time: None,
-            turn_rendered: false,
             reel_reach: Tween::at(0.0),
             mask_tool_seen: None,
             ages: editor_ui::motion::Redraw::default(),

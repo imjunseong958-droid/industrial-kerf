@@ -194,8 +194,14 @@ fn paint_pins(frame: &Frame, pen: Pen, width: f32, window: &mut Window) {
     for mark in &frame.lanes.markers {
         let x = view.x(mark.time);
         if mark.duration > 0.0 {
-            let band = pen.rect(x, layout::RULER - 5.0, mark.duration as f32 * view.pps, 3.0);
-            window.paint_quad(fill(band, theme::with_alpha(mark.color, 0.5)));
+            let (left, right) = (
+                x.max(-2.0),
+                (x + mark.duration as f32 * view.pps).min(width + 2.0),
+            );
+            if right > left {
+                let band = pen.rect(left, layout::RULER - 5.0, right - left, 3.0);
+                window.paint_quad(fill(band, theme::with_alpha(mark.color, 0.5)));
+            }
         }
         if (-6.0..width + 6.0).contains(&x) {
             let mut pin = PathBuilder::fill();

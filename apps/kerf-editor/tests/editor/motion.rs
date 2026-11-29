@@ -8,8 +8,8 @@ use kerf_editor::motion::{ease, shimmer_at, Tween};
 use kerf_editor::stage::{compare_at, pulse_level};
 use kerf_editor::theme::motion as scene;
 use kerf_editor::workspace::{
-    back_flight_at, clip_flight_at, export_flight_at, grow_flight_at, grow_shows, home_flight_at,
-    landing_in, lerp_bounds, let_go_flight_at, picture_within, placed_since, FlightKind, PaneGoes,
+    back_flight_at, clip_flight_at, export_flight_at, grow_flight_at, grow_shows, landing_in,
+    lerp_bounds, let_go_flight_at, picture_within, placed_since, FlightKind, PaneGoes,
     STAND_IN_RELEASE, TIMELINE_LEAD,
 };
 use kerf_editor::{motion, sidebar, theme};
@@ -144,7 +144,7 @@ fn what_flies_into_a_pane_is_let_go_as_the_pane_goes() {
         was: Box::new(stand_in.clone()),
         clear: 1.0,
     };
-    for kind in [FlightKind::Export, FlightKind::Home, back, let_go] {
+    for kind in [FlightKind::Export, back, let_go] {
         for goes in [PaneGoes::Panel, PaneGoes::Picture, PaneGoes::Timeline] {
             assert!(kind.flies_on(goes), "{kind:?} as {goes:?} goes");
         }
@@ -352,19 +352,6 @@ fn the_working_dot_pulses_down_and_back() {
         let level = pulse_level(step as f32 / 24.0);
         assert!((0.35 - 1e-6..=1.0 + 1e-6).contains(&level));
     }
-}
-
-#[test]
-fn going_home_travels_whole_then_fades_where_it_landed() {
-    let (start, clear) = home_flight_at(Duration::ZERO).unwrap();
-    assert_eq!((start, clear), (0.0, 1.0));
-    let stage = kerf_editor::theme::motion::STAGE;
-    let land = kerf_editor::theme::motion::FLIGHT_LAND;
-    let (there, clear) = home_flight_at(stage).unwrap();
-    assert!((there - 1.0).abs() < 1e-6 && (clear - 1.0).abs() < 1e-6);
-    let (_, fading) = home_flight_at(stage + land / 2).unwrap();
-    assert!(fading > 0.0 && fading < 1.0);
-    assert_eq!(home_flight_at(stage + land), None);
 }
 
 #[test]
