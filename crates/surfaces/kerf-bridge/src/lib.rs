@@ -606,6 +606,26 @@ impl Bridge {
                     true
                 }
             }
+            Command::AgentSteer { text, focus, at } => {
+                let focused = match &focus {
+                    Some(focus) => kerf_agent::focused_request(&text, focus),
+                    None => text.clone(),
+                };
+                match self.shared.agent.steer(text, focused, at) {
+                    agent::SteerOutcome::Refused => false,
+                    agent::SteerOutcome::SentLive { prompt, at } => {
+                        let tx = self.events_tx.clone();
+                        self.shared.workers.spawn("bridge:steer", move || {
+                            emit(
+                                &tx,
+                                Event::Agent(event::AgentUpdate::Steered { text: prompt, at }),
+                            );
+                        });
+                        true
+                    }
+                    agent::SteerOutcome::Queued => true,
+                }
+            }
             Command::AgentVersions {
                 text,
                 count,

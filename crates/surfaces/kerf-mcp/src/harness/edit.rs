@@ -3,7 +3,7 @@
 //! person lets an agent's edits be; and a stale proposal brought onto the project as it is.
 
 use super::preview::changed_range;
-use super::tools::{input, EditInput};
+use super::tools::{input, strip_top_level_nulls, EditInput};
 use super::{catalog, diagnostics, not_pending, operation_key, parse};
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
 use kerf_lang::{apply_script, apply_script_with, print_document, PrintOptions};
@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 impl KerfMcpRouter {
     pub(crate) fn edit(&self, arguments: Value) -> Result<Value, McpError> {
+        let arguments = strip_top_level_nulls(arguments);
         let alone = arguments.as_object().is_some_and(|given| given.len() == 1);
         let input: EditInput = input(arguments)?;
         // `revise` starts again from the project, so what its proposal added is not there either.

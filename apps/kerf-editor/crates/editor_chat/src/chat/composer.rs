@@ -18,7 +18,7 @@ use editor_ui::icons::Icon;
 use editor_ui::input::InputEvent;
 use editor_ui::motion;
 use editor_ui::theme::{self, layout, motion as scene, text};
-use editor_ui::ui::{self, icon_button};
+use editor_ui::ui;
 use gpui::{
     anchored, deferred, div, point, prelude::*, px, AnimationExt, AnyElement, App, Context, Corner,
     Edges, ElementId, Focusable, Rgba, Window,
@@ -79,6 +79,7 @@ pub fn over_composer(composer: gpui::Bounds<gpui::Pixels>) -> gpui::Bounds<gpui:
 struct ComposerFacts {
     busy: bool,
     empty: bool,
+    focused: bool,
     /// Why nothing can be asked now, if so: said over the words and Send.
     refused: Option<String>,
     /// What to ask next: Kerf's next steps, then what the last check found
@@ -227,6 +228,7 @@ impl ChatView {
         ComposerFacts {
             busy,
             empty,
+            focused: typing_in,
             refused,
             next,
             offer_qc,
@@ -248,6 +250,11 @@ impl ChatView {
     /// The box: Shift-Tab in it goes round what Kerf does without asking;
     /// the words, and its chips under them.
     fn composer_box(&self, facts: ComposerFacts, cx: &Context<Self>) -> gpui::Div {
+        let border = if facts.focused {
+            theme::lineh()
+        } else {
+            theme::line2()
+        };
         div()
             .key_context(COMPOSER_CONTEXT)
             .on_action(cx.listener(|this, _: &CyclePermissions, _, cx| {
@@ -257,11 +264,13 @@ impl ChatView {
             .flex()
             .flex_col()
             .gap(px(theme::space::S8))
-            .p(px(theme::space::S12))
-            .rounded(px(theme::radius::CARD + 4.0))
+            .px(px(14.0))
+            .pt(px(12.0))
+            .pb(px(10.0))
+            .rounded(px(theme::radius::PANEL + 2.0))
             .bg(theme::raised())
             .border_1()
-            .border_color(theme::line2())
+            .border_color(border)
             .child(self.composer_field(facts.refused.clone()))
             .child(self.composer_chips(facts, cx))
     }
@@ -305,7 +314,7 @@ impl ChatView {
         div()
             .flex()
             .items_center()
-            .gap(px(theme::space::S6))
+            .gap(px(theme::space::S4))
             .child(self.menu_chip(
                 Menu::Folder,
                 "folder-chip",
@@ -334,7 +343,7 @@ impl ChatView {
             .when_some(context, |row, context| {
                 row.child(self.context_meter(context, cx))
             })
-            .child(send_or_stop(busy, stopping, empty, refused, cx))
+            .child(composer_actions(busy, stopping, empty, refused, cx))
     }
 
     /// A chip in the composer's row that opens its menu over it: its icon
@@ -367,10 +376,10 @@ impl ChatView {
                 .min_w_0()
                 .items_center()
                 .gap(px(theme::space::S4))
-                .h(px(20.0))
-                .pl(px(theme::space::S8))
-                .rounded(px(10.0))
-                .bg(theme::raised())
+                .h(px(theme::height::H24))
+                .pl(px(theme::space::S6))
+                .rounded(px(theme::radius::CONTROL))
+                .when(open, |chip| chip.bg(theme::on()))
                 .text_color(ink)
                 .when_some(icon, |chip, icon| {
                     chip.child(
@@ -387,7 +396,7 @@ impl ChatView {
                         .child(ui::cut_line(words)),
                 )
                 .id(id)
-                .pr(px(theme::space::S4))
+                .pr(px(3.0))
                 .cursor_pointer()
                 .hover(move |chip| {
                     let chip = chip.bg(theme::hover2());
@@ -596,7 +605,12 @@ fn queued_row(queued: &str, cx: &Context<ChatView>) -> impl IntoElement + use<> 
         .flex()
         .items_center()
         .gap(px(theme::space::S8))
-        .pl(px(theme::space::S4))
+        .px(px(10.0))
+        .py(px(6.0))
+        .rounded(px(theme::radius::CARD))
+        .bg(theme::card())
+        .border_1()
+        .border_color(theme::line())
         .child(Icon::Clock.view(12.0, theme::ink3()))
         .child(
             ui::line(format!("Next: {line}"), text::META, theme::ink2())
@@ -617,53 +631,83 @@ fn queued_row(queued: &str, cx: &Context<ChatView>) -> impl IntoElement + use<> 
         })
 }
 
-/// Stop while Kerf works (its tip "Stopping…" once pressed, `stopping`);
-/// else Send, lit while there are words and nothing refuses them, its tip
-/// saying why not (`refused`).
-fn send_or_stop(
+/// Composer primary actions: Send is always available (steering immediately by
+/// default while Kerf works), paired cleanly beside Stop while a turn runs.
+fn composer_actions(
     busy: bool,
     stopping: bool,
     empty: bool,
     refused: Option<String>,
     cx: &Context<ChatView>,
 ) -> AnyElement {
-    if busy {
-        icon_button("stop", Icon::Stop)
-            .tooltip(if stopping { "Stopping…" } else { "Stop Kerf" })
-            .key("Esc")
-            .color(theme::ink())
-            .disabled(stopping)
-            .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-            .into_any_element()
-    } else {
-        let live = !empty && refused.is_none();
-        let tip = match refused {
-            Some(reason) => ui::Tip::new(reason),
-            None => ui::Tip::new("Send").key("↩"),
-        };
-        let send = div()
-            .id("send")
-            .size(px(28.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .bg(if live { theme::accent() } else { theme::on() })
-            .when(live, |send| {
-                send.cursor_pointer()
-                    .hover(|send| send.bg(theme::accent_hover()))
-            })
-            .child(Icon::Send.view(
-                16.0,
-                if live {
-                    theme::accent_text()
-                } else {
-                    theme::dis()
-                },
-            ))
-            .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)));
-        ui::tipped("send-tip", tip, send).into_any_element()
+    let live = !empty && refused.is_none();
+    let send_tip = match refused {
+        Some(reason) => ui::Tip::new(reason),
+        None if busy => ui::Tip::new("Send follow-up").key("↩"),
+        None => ui::Tip::new("Send").key("↩"),
+    };
+    let send = div()
+        .id("send")
+        .size(px(28.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(if live { theme::accent() } else { theme::on() })
+        .when(live, |send| {
+            send.cursor_pointer()
+                .hover(|send| send.bg(theme::accent_hover()))
+        })
+        .child(Icon::Send.view(
+            15.0,
+            if live {
+                theme::accent_text()
+            } else {
+                theme::dis()
+            },
+        ))
+        .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)));
+    let send = ui::tipped("send-tip", send_tip, send);
+
+    if !busy {
+        return send.into_any_element();
     }
+
+    let stop = div()
+        .id("stop")
+        .size(px(28.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(theme::on())
+        .border_1()
+        .border_color(theme::line2())
+        .when(!stopping, |button| {
+            button
+                .cursor_pointer()
+                .hover(|button| button.bg(theme::hover2()).border_color(theme::lineh()))
+        })
+        .when(stopping, |button| button.opacity(0.55))
+        .child(Icon::Stop.view(12.0, if stopping { theme::dis() } else { theme::ink() }))
+        .on_click(cx.listener(|this, _, _, cx| {
+            if !this.stopping {
+                this.stop(cx);
+            }
+        }));
+    let stop = ui::tipped(
+        "stop-tip",
+        ui::Tip::new(if stopping { "Stopping…" } else { "Stop Kerf" }).key("Esc"),
+        stop,
+    );
+
+    div()
+        .flex()
+        .items_center()
+        .gap(px(theme::space::S6))
+        .child(stop)
+        .child(send)
+        .into_any_element()
 }
 
 /// The stamp: the request goes without the playhead's time, which shows
@@ -675,7 +719,7 @@ fn stamp_chip(timecode: String, cx: &Context<ChatView>) -> AnyElement {
         .flex_none()
         .items_center()
         .gap(px(theme::space::S4))
-        .h(px(20.0))
+        .h(px(theme::height::H24))
         .px(px(theme::space::S6))
         .rounded(px(theme::radius::CONTROL))
         .text_color(theme::ink3())

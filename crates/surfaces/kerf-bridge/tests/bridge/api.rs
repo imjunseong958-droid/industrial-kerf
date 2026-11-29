@@ -243,7 +243,7 @@ fn a_bridge_let_go_leaves_none_of_the_threads_it_started_at_work() {
 #[cfg(unix)]
 const STAND_IN_CLAUDE: &str = r#"#!/bin/sh
 here=$(dirname "$0")
-cat >/dev/null
+IFS= read -r _line
 trap 'echo asked >"$here/asked"; exit 143' TERM
 sh -c 'sleep 600 & echo $! >>"$1/pids"; wait' long "$here" >/dev/null 2>&1 &
 echo $! >>"$here/pids"
@@ -356,7 +356,7 @@ fn a_stopped_claude_code_turn_leaves_nothing_it_started_running() {
 /// says what that file holds, as Claude Code says a turn on its stream.
 #[cfg(unix)]
 const REPLAYING_CLAUDE: &str = r#"#!/bin/sh
-cat >/dev/null
+IFS= read -r _line
 cat "$(dirname "$0")/said.jsonl"
 "#;
 
@@ -504,4 +504,117 @@ fn a_long_ask_reaches_the_editor_cut_short() {
         assert!(kept_why.len() <= 4 * 1024, "{}", kept_why.len());
         assert!(ask["steps"].is_null() && ask["notes"].is_null(), "{ask}");
     }
+}
+
+/// Stands in for Claude Code in `--input-format stream-json`: reads the first
+/// user NDJSON line, emits thinking + a failed MCP tool call (with structured
+/// object error), waits for a mid-turn steered user NDJSON line on stdin, and
+/// finishes quoting the steer so the test verifies live delivery end to end.
+#[cfg(unix)]
+const STEERING_CLAUDE: &str = r#"#!/bin/sh
+IFS= read -r _first
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"steer-1","mcp_servers":[]}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Checking timeline first."}}}'
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__kerf__edit","input":{}}]}}'
+printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":[{"type":"text","text":"{\"ok\":false,\"error\":{\"code\":\"INVALID_ARGUMENTS\",\"message\":\"missing script\"}}"}]}]}}'
+if IFS= read -r steer; then
+  printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Steered OK\"}"
+else
+  printf '%s\n' '{"type":"result","subtype":"success","is_error\":false,"result":"No steer"}'
+fi
+"#;
+
+#[cfg(unix)]
+#[test]
+fn mid_turn_steer_thinking_and_failed_tool_reason_flow_through_claude_code() {
+    let named = std::env::temp_dir()
+        .join(format!("kq-steer-{}", std::process::id()))
+        .join("claude");
+    if !alone(
+        "api::mid_turn_steer_thinking_and_failed_tool_reason_flow_through_claude_code",
+        &[
+            ("KERF_CLAUDE_BIN", named.as_os_str()),
+            ("KERF_MCP_BIN", "kerf-mcp".as_ref()),
+        ],
+    ) {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let claude = PathBuf::from(std::env::var_os("KERF_CLAUDE_BIN").unwrap());
+    let folder = Project(claude.parent().unwrap().to_owned());
+    fs::create_dir_all(&folder.0).unwrap();
+    fs::write(&claude, STEERING_CLAUDE).unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let project = Project::new();
+    let mut bridge = Bridge::open(&project.0, &kerfd());
+    assert!(send(
+        &mut bridge,
+        &json!({"type": "agent", "text": "Trim opening", "provider": "claude-code"})
+    ));
+
+    let mut saw_thinking = false;
+    let mut failed_tool_text = None;
+    let mut saw_steered = false;
+    let mut steered_sent = false;
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let kept = loop {
+        match poll(&mut bridge) {
+            Some(event) => {
+                if event["type"] == "agent" && event["kind"] == "thinking" {
+                    saw_thinking = true;
+                }
+                if event["type"] == "agent" && event["kind"] == "tool" && event["state"] == "failed"
+                {
+                    failed_tool_text = event["text"].as_str().map(str::to_owned);
+                    if !steered_sent {
+                        assert!(send(
+                            &mut bridge,
+                            &json!({"type": "agent_steer", "text": "keep first 2s", "at": 2.0})
+                        ));
+                        steered_sent = true;
+                    }
+                }
+                if event["type"] == "agent" && event["kind"] == "steered" {
+                    saw_steered = true;
+                }
+                if event["type"] == "conversation"
+                    && event["items"]
+                        .as_array()
+                        .is_some_and(|items| items.last().is_some_and(|i| i["kind"] == "kerf"))
+                {
+                    break event;
+                }
+                events.push(event);
+            }
+            None => {
+                assert!(Instant::now() < deadline, "turn timed out: {events:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+
+    assert!(saw_thinking, "expected live thinking update");
+    assert!(saw_steered, "expected live steered update");
+    assert!(
+        failed_tool_text
+            .as_deref()
+            .is_some_and(|text| text.contains("missing script")),
+        "expected structured MCP error reason in failed tool text, got: {failed_tool_text:?}"
+    );
+    let items = kept["items"].as_array().unwrap();
+    assert_eq!(
+        items.len(),
+        3,
+        "expected initial prompt, mid-turn steer, and kerf reply: {items:?}"
+    );
+    assert_eq!(items[0]["kind"], "you");
+    assert_eq!(items[0]["text"], "Trim opening");
+    assert_eq!(items[1]["kind"], "you");
+    assert_eq!(items[1]["text"], "keep first 2s");
+    assert_eq!(items[2]["kind"], "kerf");
+    assert_eq!(items[2]["text"], "Steered OK");
+    assert_eq!(items[2]["thinking"], "Checking timeline first.");
+    assert_eq!(items[2]["failedSteps"], json!([0]));
 }

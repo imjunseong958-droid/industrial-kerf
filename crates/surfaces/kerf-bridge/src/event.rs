@@ -593,6 +593,18 @@ pub enum AgentUpdate {
         #[serde(default)]
         text: String,
     },
+    /// Reasoning streamed by the model while working.
+    Thinking {
+        #[serde(default)]
+        text: String,
+    },
+    /// A follow-up message injected into the running turn.
+    Steered {
+        #[serde(default)]
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<f64>,
+    },
     /// What the agent is doing: planning its next step, an MCP server connected or
     /// skipped, stopped.
     Status {
@@ -643,7 +655,7 @@ impl<'de> Deserialize<'de> for AgentUpdate {
         let value = Value::deserialize(deserializer)?;
         let text = |key: &str| value[key].as_str().unwrap_or_default().to_owned();
         match value["kind"].as_str() {
-            Some("delta" | "status" | "tool" | "done") => {
+            Some("delta" | "thinking" | "steered" | "status" | "tool" | "done") => {
                 AgentUpdate::deserialize(value).map_err(serde::de::Error::custom)
             }
             _ => Ok(AgentUpdate::Other {
@@ -787,6 +799,15 @@ pub struct ConversationItem {
     /// Kerf's finished tool calls and statuses, one line each.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<String>,
+    /// Indices into `steps` of tool calls that failed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed_steps: Vec<usize>,
+    /// Reasoning streamed by the model during this turn, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    /// How long the model spent thinking in this turn, in seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thought_seconds: Option<f64>,
     /// How long Kerf worked, in seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seconds: Option<f64>,

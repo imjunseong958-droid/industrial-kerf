@@ -63,7 +63,11 @@ pub(crate) fn run_prompt(session: &mut AgentSession, prompt: &str) -> Result<Str
             }
         }
         AgentEvent::Aborted => eprintln!("\nagent aborted"),
-        AgentEvent::TurnStarted { .. } | AgentEvent::Done { .. } | AgentEvent::Context { .. } => {}
+        AgentEvent::ThinkingDelta(_)
+        | AgentEvent::Steered { .. }
+        | AgentEvent::TurnStarted { .. }
+        | AgentEvent::Done { .. }
+        | AgentEvent::Context { .. } => {}
     })?;
     if text.is_empty() {
         text = result;

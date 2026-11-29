@@ -5679,3 +5679,61 @@ sequence s1 rate=24 size=320x180 audio=48000
         "rendered auto-graded frame RMS too high: {pixel_rms:.4} (match output: {matched})"
     );
 }
+
+#[test]
+fn tools_tolerate_null_optional_fields_and_single_string_lists() {
+    let directory = TempDir::new().unwrap();
+    std::fs::write(
+        directory.path().join("project.kerf"),
+        "kerf 1\nproject name=\"Nulls\"\n\
+         sequence s1 rate=24 size=64x64 audio=48000\n\
+         \x20 track V1 video\n\
+         \x20   clip g1 gen=solid@1 at=0f dur=24f\n",
+    )
+    .unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(directory.path(), Some(&kerfd));
+    // Explicit nulls on bool/Vec/Option fields should not fail deserialization.
+    let doc = ok(
+        &router,
+        "look",
+        json!({
+            "media": null,
+            "presets": null,
+            "at": null,
+            "transcript": null,
+            "scopes": null,
+            "proposal": null
+        }),
+    );
+    assert!(doc["document"].as_str().is_some(), "{doc}");
+    // Standalone checks (`effects`, `presets`) must ignore top-level null keys.
+    let fx = ok(
+        &router,
+        "look",
+        json!({"effects": "glow", "area": null, "media": null}),
+    );
+    assert!(fx.is_object(), "{fx}");
+    let presets = ok(&router, "look", json!({"presets": true, "media": null}));
+    assert!(presets.is_object(), "{presets}");
+    // Single-string `at` coerces to a one-element list.
+    let scope = ok(&router, "look", json!({"at": "0f", "scopes": true}));
+    assert!(scope["readings"].is_array(), "{scope}");
+    // `edit` accepts explicit nulls on unused optional fields and single-string `scopes`.
+    let edited = ok(
+        &router,
+        "edit",
+        json!({
+            "script": "set g1 opacity=0.5",
+            "extend": null,
+            "revise": null,
+            "bindings": null,
+            "texts": null,
+            "carry": null,
+            "cast": null,
+            "scopes": "0f"
+        }),
+    );
+    assert_eq!(edited["status"], "awaiting_review", "{edited}");
+    assert!(edited["scopes"].is_array(), "{edited}");
+}

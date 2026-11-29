@@ -8,12 +8,12 @@ use base64::Engine;
 use kerf_skills::{compose_system_prompt, Skill};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 mod context;
 mod focus;
@@ -24,7 +24,7 @@ pub use context::ContextBudget;
 pub use focus::{focused_request, Focus, FocusScope};
 pub use provider::{
     to_openai_messages, to_openai_responses_input, to_openai_responses_tool, to_openai_tool,
-    AnthropicProvider, JsonHttpClient, LlmProvider, NormalizedTool, OpenAiProvider,
+    AnthropicProvider, JsonHttpClient, LivePiece, LlmProvider, NormalizedTool, OpenAiProvider,
     OpenAiResponsesProvider, ProviderChunk, ProviderError, ProviderRequest, UreqHttpClient,
     DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, DEFAULT_RESPONSES_MODEL,
 };
@@ -186,6 +186,10 @@ pub type ContextSource = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentEvent {
     TextDelta(String),
+    ThinkingDelta(String),
+    Steered {
+        text: String,
+    },
     TurnStarted {
         stop_reason: String,
     },
@@ -273,6 +277,9 @@ pub struct AgentSession {
     /// What the last request took of its input allowance, and the allowance.
     context_use: (usize, usize),
     aborted: Arc<AtomicBool>,
+    /// Follow-up messages sent while a turn is running, injected at the next tool
+    /// or turn boundary so the user can steer Kerf mid-turn.
+    steer: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl fmt::Debug for AgentSession {
@@ -397,11 +404,16 @@ impl AgentSession {
             snapshot: None,
             context_use: (0, 0),
             aborted: Arc::new(AtomicBool::new(false)),
+            steer: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
     pub fn abort(&self) {
         self.aborted.store(true, Ordering::SeqCst);
+        self.steer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     pub fn is_aborted(&self) -> bool {
@@ -410,6 +422,40 @@ impl AgentSession {
 
     pub fn abort_handle(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.aborted)
+    }
+
+    /// Queue a follow-up message to steer an in-flight turn at the next boundary.
+    pub fn steer(&self, message: impl Into<String>) {
+        let message = message.into();
+        if message.trim().is_empty() {
+            return;
+        }
+        self.steer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(message);
+    }
+
+    /// Shared handle for injecting mid-turn steering messages from another thread.
+    pub fn steer_handle(&self) -> Arc<Mutex<VecDeque<String>>> {
+        Arc::clone(&self.steer)
+    }
+
+    fn has_steer(&self) -> bool {
+        !self
+            .steer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
+    fn take_steers(&self) -> Vec<String> {
+        self.steer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+            .filter(|text| !text.trim().is_empty())
+            .collect()
     }
 
     pub fn normalized_tools(&self) -> Vec<NormalizedTool> {
@@ -490,10 +536,10 @@ impl AgentSession {
         })
     }
 
-    /// One request to the model, its text told to `on_text` as it arrives.
+    /// One request to the model, its text and thinking told as they arrive.
     fn stream_bounded(
         &mut self,
-        on_text: &mut dyn FnMut(&str),
+        on_piece: &mut dyn FnMut(LivePiece<'_>),
     ) -> Result<Vec<ProviderChunk>, AgentError> {
         let budget = self.context_budget.clone();
         let request = self.provider_request(&budget)?;
@@ -502,7 +548,7 @@ impl AgentSession {
         // No tools have run for a refused request. Retry once; never restart
         // an edit or replay a mutating tool call. A refusal comes before any
         // of the reply, so nothing has been told twice.
-        match self.llm.stream_live(&request, on_text, &stop) {
+        match self.llm.stream_live_pieces(&request, on_piece, &stop) {
             Ok(chunks) => Ok(chunks),
             Err(error) if is_context_limit(&error) => {
                 let mut smaller = budget;
@@ -510,7 +556,7 @@ impl AgentSession {
                 self.context_budget = smaller.clone();
                 let request = self.provider_request(&smaller)?;
                 self.llm
-                    .stream_live(&request, on_text, &stop)
+                    .stream_live_pieces(&request, on_piece, &stop)
                     .map_err(AgentError::Provider)
             }
             Err(error) if is_thinking_mismatch(&error) => {
@@ -519,7 +565,7 @@ impl AgentSession {
                 self.view.thinking_from = self.messages.len();
                 let request = self.provider_request(&budget)?;
                 self.llm
-                    .stream_live(&request, on_text, &stop)
+                    .stream_live_pieces(&request, on_piece, &stop)
                     .map_err(AgentError::Provider)
             }
             Err(error) => Err(AgentError::Provider(error)),
@@ -548,11 +594,15 @@ impl AgentSession {
                 });
                 return Ok(final_text);
             }
-            let chunks = self.stream_bounded(&mut |text| {
-                emit(AgentEvent::TextDelta(bounded_text(
+            let chunks = self.stream_bounded(&mut |piece| match piece {
+                LivePiece::Text(text) => emit(AgentEvent::TextDelta(bounded_text(
                     text,
                     MAX_AGENT_EVENT_TEXT_BYTES,
-                )))
+                ))),
+                LivePiece::Thinking(thinking) => emit(AgentEvent::ThinkingDelta(bounded_text(
+                    thinking,
+                    MAX_AGENT_EVENT_TEXT_BYTES,
+                ))),
             })?;
             let (used, limit) = self.context_use;
             emit(AgentEvent::Context {
@@ -612,6 +662,19 @@ impl AgentSession {
                 .push(json!({"role": "assistant", "content": content}));
             let text = text_from_blocks(&content);
             if stop_reason != "tool_use" {
+                let steers = self.take_steers();
+                if !steers.is_empty() {
+                    let mut blocks = Vec::with_capacity(steers.len());
+                    for steer in steers {
+                        emit(AgentEvent::Steered {
+                            text: bounded_text(&steer, MAX_AGENT_EVENT_TEXT_BYTES),
+                        });
+                        blocks.push(json!({"type": "text", "text": steer}));
+                    }
+                    self.messages
+                        .push(json!({"role": "user", "content": blocks}));
+                    continue;
+                }
                 final_text.push_str(&text);
                 emit(AgentEvent::Done {
                     text: bounded_text(&final_text, MAX_AGENT_EVENT_TEXT_BYTES),
@@ -632,6 +695,18 @@ impl AgentSession {
                     .unwrap_or_default()
                     .to_owned();
                 let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                if !self.is_aborted() && self.has_steer() {
+                    // Close the unexecuted tool call cleanly so provider transcripts
+                    // keep a matching tool_result for every tool_use block, then hand
+                    // control immediately to the user's follow-up message.
+                    result_blocks.push(json!({
+                        "type": "tool_result",
+                        "tool_use_id": id,
+                        "content": "{\"skipped\":\"User sent a follow-up message.\"}",
+                        "is_error": false,
+                    }));
+                    continue;
+                }
                 let event_name = name.clone();
                 let targets = summarize_targets(&input);
                 emit(AgentEvent::ToolCallStarted {
@@ -673,6 +748,14 @@ impl AgentSession {
                     "content": canonical,
                     "is_error": !ok,
                 }));
+            }
+            if !self.is_aborted() {
+                for steer in self.take_steers() {
+                    emit(AgentEvent::Steered {
+                        text: bounded_text(&steer, MAX_AGENT_EVENT_TEXT_BYTES),
+                    });
+                    result_blocks.push(json!({"type": "text", "text": steer}));
+                }
             }
             self.messages
                 .push(json!({"role": "user", "content": result_blocks}));
@@ -1430,5 +1513,143 @@ mod tests {
             sensitive.error.as_deref(),
             Some("sensitive tool error redacted")
         );
+    }
+
+    #[test]
+    fn mid_turn_steer_skips_remaining_tools_preserves_matching_results_and_continues_after_end_turn(
+    ) {
+        struct ScriptedProvider {
+            requests: Arc<Mutex<Vec<ProviderRequest>>>,
+            steer_on_end_turn: Arc<Mutex<Option<Arc<Mutex<VecDeque<String>>>>>>,
+        }
+        impl LlmProvider for ScriptedProvider {
+            fn name(&self) -> ProviderName {
+                ProviderName::Anthropic
+            }
+            fn default_model(&self) -> &'static str {
+                "test"
+            }
+            fn stream(
+                &self,
+                request: &ProviderRequest,
+            ) -> Result<Vec<ProviderChunk>, ProviderError> {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(request.clone());
+                match requests.len() {
+                    1 => Ok(vec![
+                        ProviderChunk::ThinkingDelta {
+                            text: "Plan first.".into(),
+                        },
+                        ProviderChunk::MessageEnd {
+                            stop_reason: "tool_use".into(),
+                            content: vec![
+                                json!({"type":"tool_use","id":"t1","name":"first","input":{}}),
+                                json!({"type":"tool_use","id":"t2","name":"second","input":{}}),
+                            ],
+                        },
+                    ]),
+                    2 => {
+                        // Simulate a steer arriving during a non-tool-use reply.
+                        if let Some(handle) = self.steer_on_end_turn.lock().unwrap().take() {
+                            handle
+                                .lock()
+                                .unwrap()
+                                .push_back("also brighten clip 2".into());
+                        }
+                        Ok(vec![ProviderChunk::MessageEnd {
+                            stop_reason: "end_turn".into(),
+                            content: vec![json!({"type":"text","text":"First steer handled."})],
+                        }])
+                    }
+                    _ => Ok(vec![ProviderChunk::MessageEnd {
+                        stop_reason: "end_turn".into(),
+                        content: vec![json!({"type":"text","text":"All done."})],
+                    }]),
+                }
+            }
+        }
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let steer_slot = Arc::new(Mutex::new(None::<Arc<Mutex<VecDeque<String>>>>));
+        let steer_for_tool = Arc::clone(&steer_slot);
+        let steer_for_provider = Arc::new(Mutex::new(None::<Arc<Mutex<VecDeque<String>>>>));
+        let mut tools = ToolMap::new();
+        tools.insert(
+            "first".into(),
+            AgentTool::new("first", "runs first", json!({"type":"object"}), move |_| {
+                steer_for_tool
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .push_back("keep the first 2 seconds".into());
+                Ok(json!({"ok": true}))
+            }),
+        );
+        tools.insert(
+            "second".into(),
+            AgentTool::new(
+                "second",
+                "must be skipped on steer",
+                json!({"type":"object"}),
+                |_| panic!("second tool should have been skipped after mid-turn steer"),
+            ),
+        );
+        let mut session = AgentSession::from_provider(
+            Box::new(ScriptedProvider {
+                requests: Arc::clone(&requests),
+                steer_on_end_turn: Arc::clone(&steer_for_provider),
+            }),
+            None,
+            None,
+            vec![],
+            tools,
+            6,
+            OpenAiApiMode::Chat,
+            None,
+        );
+        *steer_slot.lock().unwrap() = Some(session.steer_handle());
+        *steer_for_provider.lock().unwrap() = Some(session.steer_handle());
+
+        let mut events = Vec::new();
+        let answer = session
+            .run_with_events("trim intro", |event| events.push(event))
+            .unwrap();
+        assert_eq!(answer, "All done.");
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ThinkingDelta(t) if t == "Plan first.")));
+        let steers: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Steered { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(steers, ["keep the first 2 seconds", "also brighten clip 2"]);
+
+        // Invariant: every tool_use_id has a matching tool_result before the steer text block,
+        // and user/assistant roles alternate cleanly.
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        let tool_reply = &reqs[1].messages[2];
+        assert_eq!(tool_reply["role"], "user");
+        let blocks = tool_reply["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0]["tool_use_id"], "t1");
+        assert_eq!(blocks[0]["is_error"], false);
+        assert_eq!(blocks[1]["tool_use_id"], "t2");
+        assert_eq!(blocks[1]["is_error"], false);
+        assert_eq!(blocks[2]["type"], "text");
+        assert_eq!(blocks[2]["text"], "keep the first 2 seconds");
+        // Roles alternate strictly across all 3 requests.
+        let roles: Vec<&str> = reqs[2]
+            .messages
+            .iter()
+            .filter_map(|m| m["role"].as_str())
+            .collect();
+        assert_eq!(roles, ["user", "assistant", "user", "assistant", "user"]);
     }
 }

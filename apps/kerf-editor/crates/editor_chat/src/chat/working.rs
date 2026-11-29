@@ -1,23 +1,22 @@
-//! While Kerf works, under your request ([`ChatView::working`]): "Working"
-//! with a band of light passing over it, the time so far and the step it
-//! is on; its last steps; the first cut it is making, as a card at work;
-//! the footage it starts on; three dots until it says anything; and its
-//! answer as it streams. And what the view follows of the turn for them,
-//! as the session changes ([`ChatView::follow_turn`]) and as it draws
-//! ([`ChatView::follow_newest`], [`ChatView::follow_clock`]).
+//! While Kerf works, under your request ([`ChatView::working`]): a live
+//! chronological timeline of model reasoning, grouped tool calls, streamed
+//! prose, mid-turn follow-up steers, the cut card being built, the footage
+//! gathered, and a compact status footer.
 
 use super::picture::{cut_frames, poster_layer, PictureState, CARD_CROSSFADE, CARD_DONE};
 use super::script::script_summary;
+use super::turns::work_length;
 use super::ChatView;
 use editor_state::model::TimelineShow;
-use editor_state::store::{Step, StepState};
+use editor_state::store::{Step, StepState, WorkEntry};
 use editor_ui::icons::Icon;
 use editor_ui::motion;
+use editor_ui::selectable;
 use editor_ui::theme::{self, motion as scene, text};
 use editor_ui::ui;
 use gpui::{
-    div, linear_color_stop, linear_gradient, prelude::*, px, AnimationExt, AnyElement, App,
-    Context, ElementId, Window,
+    div, prelude::*, px, AnimationExt, AnyElement, App, Context, ElementId, HighlightStyle, Rgba,
+    StyledText, Window,
 };
 use std::time::{Duration, Instant};
 
@@ -28,7 +27,13 @@ pub use editor_ui::theme::motion::DRAFT_BEAT;
 /// The most footage tiles that gather.
 pub const FOOTAGE_MOST: usize = 8;
 
-/// The clock beside "Working": minutes and seconds so far, "0:07", "12:40".
+/// How many steps a live tool group shows before collapsing earlier completed ones.
+const LIVE_TOOLS_FOLD_AFTER: usize = 5;
+const LIVE_TOOLS_TAIL: usize = 4;
+/// How many tail lines of live reasoning show before the user expands the block.
+const THINKING_PREVIEW_LINES: usize = 3;
+
+/// The clock beside live work: minutes and seconds so far, "0:07", "12:40".
 pub fn work_clock(seconds: f64) -> String {
     let whole = if seconds.is_finite() {
         seconds.max(0.0).floor() as u64
@@ -45,6 +50,125 @@ pub fn draft_dot(elapsed: Duration, reduced: bool) -> Option<usize> {
         return None;
     }
     Some((elapsed.as_millis() / DRAFT_BEAT.as_millis().max(1)) as usize % 3)
+}
+
+/// Semantic icon for a finished tool step line, shared by the live work log
+/// and completed turn folds.
+pub(super) fn step_icon(line: &str) -> Icon {
+    let trimmed = line.trim();
+    if trimmed.starts_with("Looked") || trimmed.starts_with("Looking") {
+        Icon::Eye
+    } else if trimmed.starts_with("Proposed")
+        || trimmed.starts_with("Changed")
+        || trimmed.starts_with("Edited")
+        || trimmed.starts_with("Editing")
+    {
+        Icon::Scissors
+    } else if trimmed.starts_with("Rendered")
+        || trimmed.starts_with("Rendering")
+        || trimmed.starts_with("Started a render")
+    {
+        Icon::Film
+    } else if trimmed.starts_with("Made")
+        || trimmed.starts_with("Making")
+        || trimmed.starts_with("Asked to make")
+        || trimmed.starts_with("Preparing a making")
+        || trimmed.starts_with("Checked the making")
+        || trimmed.starts_with("Stopped making")
+        || trimmed.starts_with("Suggested")
+        || trimmed.starts_with("Suggesting")
+    {
+        Icon::Sparkle
+    } else if trimmed.starts_with("Read earlier") || trimmed.starts_with("Reading earlier") {
+        Icon::Search
+    } else {
+        Icon::Check
+    }
+}
+
+/// Headline for a finished thinking block ("Thought for 4s", or "Thought").
+pub(super) fn thought_headline(seconds: Option<f64>) -> String {
+    match seconds.filter(|seconds| seconds.is_finite() && *seconds >= 0.5) {
+        Some(seconds) => format!("Thought for {}", work_length(seconds)),
+        None => "Thought".to_owned(),
+    }
+}
+
+/// Tail preview of live thinking text: the latest `max_lines` non-empty lines.
+fn thinking_preview(text: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.len() <= max_lines {
+        lines.join("\n")
+    } else {
+        format!("…\n{}", lines[lines.len() - max_lines..].join("\n"))
+    }
+}
+
+/// Chronological groups built from `Work::activity` for rendering.
+enum LiveChunk {
+    Thinking {
+        index: usize,
+        text: String,
+        started: Instant,
+        ended: Option<Instant>,
+    },
+    Tools {
+        index: usize,
+        steps: Vec<Step>,
+    },
+    Prose {
+        index: usize,
+        text: String,
+    },
+    Steer {
+        index: usize,
+        text: String,
+        at: Option<f64>,
+        absorbed: bool,
+    },
+}
+
+fn group_activity(activity: &[WorkEntry]) -> Vec<LiveChunk> {
+    let mut chunks = Vec::new();
+    for (index, entry) in activity.iter().enumerate() {
+        match entry {
+            WorkEntry::Thinking {
+                text,
+                started,
+                ended,
+            } => chunks.push(LiveChunk::Thinking {
+                index,
+                text: text.clone(),
+                started: *started,
+                ended: *ended,
+            }),
+            WorkEntry::Tool(step) => {
+                if let Some(LiveChunk::Tools { steps, .. }) = chunks.last_mut() {
+                    steps.push(step.clone());
+                } else {
+                    chunks.push(LiveChunk::Tools {
+                        index,
+                        steps: vec![step.clone()],
+                    });
+                }
+            }
+            WorkEntry::Prose(text) => chunks.push(LiveChunk::Prose {
+                index,
+                text: text.clone(),
+            }),
+            WorkEntry::Steer { text, at, absorbed } => chunks.push(LiveChunk::Steer {
+                index,
+                text: text.clone(),
+                at: *at,
+                absorbed: *absorbed,
+            }),
+        }
+    }
+    chunks
 }
 
 impl ChatView {
@@ -93,47 +217,117 @@ impl ChatView {
         work.busy() && work.started.is_some() && work.conversation == session.conversation
     }
 
-    /// What Kerf is doing now, under your request: "Working", the time so
-    /// far and the step it is on; its last steps; the first cut it is
-    /// making, as a card at work; the footage it starts on; three dots
-    /// until it says anything; and its answer as it streams.
+    /// What Kerf is doing now, under your request: chronological reasoning,
+    /// grouped tool calls, interleaved prose, mid-turn steers, the building
+    /// cut card, gathered footage, and a compact live status footer.
     pub(super) fn working(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let started = self.session.read(cx).state.work.started?;
-        // The clock goes on once a second (under Reduce Motion, from the
-        // timer `follow_clock` keeps as this draws); the light 30 times a
-        // second while it shows.
         if !motion::reduced() {
             window.request_animation_frame();
         }
-        let session = self.session.read(cx);
-        let work = &session.state.work;
-        let status = if self.stopping {
-            "Stopping…".to_owned()
-        } else {
-            work.status.clone()
+        let (activity, steps, answer, status, is_thinking) = {
+            let session = self.session.read(cx);
+            let work = &session.state.work;
+            (
+                work.activity.clone(),
+                work.steps.clone(),
+                work.answer.clone(),
+                work.status.clone(),
+                work.is_thinking(),
+            )
         };
-        let head = working_head(started, status);
-        let steps = work
-            .steps
-            .iter()
-            .rev()
-            .take(4)
-            .rev()
-            .cloned()
-            .collect::<Vec<_>>();
-        let answer = work.answer.clone();
-        let mut column = div()
-            .flex()
-            .flex_col()
-            .gap(px(theme::space::S8))
-            .child(head);
-        if !steps.is_empty() {
-            column = column.child(recent_steps(steps));
+        let chunks = if !activity.is_empty() {
+            group_activity(&activity)
+        } else {
+            let mut fallback = Vec::new();
+            if !steps.is_empty() {
+                fallback.push(LiveChunk::Tools { index: 0, steps });
+            }
+            if !answer.trim().is_empty() {
+                fallback.push(LiveChunk::Prose {
+                    index: 1,
+                    text: answer,
+                });
+            }
+            fallback
+        };
+
+        let mut column = div().flex().flex_col().gap(px(12.0));
+        let mut has_running_tool = false;
+        let mut last_was_prose = false;
+
+        for chunk in chunks {
+            match chunk {
+                LiveChunk::Thinking {
+                    index,
+                    text,
+                    started: think_started,
+                    ended,
+                } => {
+                    last_was_prose = false;
+                    column = column.child(self.live_thinking(
+                        index,
+                        &text,
+                        think_started,
+                        ended,
+                        window,
+                        cx,
+                    ));
+                }
+                LiveChunk::Tools { index, steps } => {
+                    last_was_prose = false;
+                    if steps.iter().any(|step| step.state == StepState::Running) {
+                        has_running_tool = true;
+                    }
+                    column = column.child(self.live_tools(index, steps, cx));
+                }
+                LiveChunk::Prose { index, text } => {
+                    if !text.trim().is_empty() {
+                        last_was_prose = true;
+                        column = column.child(self.prose(
+                            &text,
+                            &format!("live-prose-{index}"),
+                            theme::ink(),
+                            cx,
+                        ));
+                    }
+                }
+                LiveChunk::Steer {
+                    index,
+                    text,
+                    at,
+                    absorbed,
+                } => {
+                    last_was_prose = false;
+                    let mut steer = self.you(&text, at, &format!("live-steer-{index}"), cx);
+                    if !absorbed {
+                        steer = steer.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(theme::space::S4))
+                                .child(
+                                    div()
+                                        .size(px(4.0))
+                                        .rounded_full()
+                                        .bg(theme::activity::kerf()),
+                                )
+                                .child(ui::label("Steering…", text::META, theme::ink3())),
+                        );
+                    }
+                    column = column.child(steer.with_animation(
+                        ElementId::Name(format!("live-steer-in-{index}").into()),
+                        motion::animation(scene::APPEAR),
+                        |item, t| item.opacity(t).mt(px(scene::APPEAR_RISE * (1.0 - t))),
+                    ));
+                }
+            }
         }
+
         // The first cut it is making: its card, at work.
         if let Some(card) = self.building_card(window, cx) {
             column = column.child(card);
@@ -142,16 +336,193 @@ impl ChatView {
         if let Some(tiles) = self.footage_sheet(cx) {
             column = column.child(tiles);
         }
-        if answer.trim().is_empty() {
-            // Before it has said anything, three dots in turn.
-            column = column.child(drafting_dots(draft_dot(
-                started.elapsed(),
-                motion::reduced(),
-            )));
-        } else {
-            column = column.child(self.prose(&answer, "live", theme::ink(), cx));
+
+        // Compact live footer at the bottom of the stream. When actively
+        // streaming a Thinking block (and not stopping), the Thinking header
+        // itself carries the live indicator and clock.
+        if self.stopping || !is_thinking {
+            let phase_word = if self.stopping {
+                "Stopping…"
+            } else if has_running_tool {
+                "Working"
+            } else if last_was_prose {
+                "Writing"
+            } else {
+                "Thinking"
+            };
+            let detail = if self.stopping || has_running_tool || last_was_prose {
+                String::new()
+            } else {
+                status
+            };
+            column = column.child(live_footer(started, phase_word, detail, self.stopping));
         }
+
         Some(column.into_any_element())
+    }
+
+    /// A live or finished reasoning block inside the running turn.
+    fn live_thinking(
+        &self,
+        index: usize,
+        text: &str,
+        started: Instant,
+        ended: Option<Instant>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let key = format!("live-think-{index}");
+        let expanded = self.is_open(&key);
+        let toggle = key.clone();
+        let active = ended.is_none();
+
+        let header = if active {
+            let secs = started.elapsed().as_secs_f64();
+            let elapsed = (secs >= 1.0).then(|| format!(" · {}", work_clock(secs)));
+            div()
+                .id(ElementId::Name(key.clone().into()))
+                .flex()
+                .items_center()
+                .gap(px(theme::space::S6))
+                .cursor_pointer()
+                .child(Icon::Sparkle.view(12.0, theme::accent_ink()))
+                .child(shimmer_word("Thinking", started, theme::ink3()))
+                .when_some(elapsed, |row, elapsed| {
+                    row.child(ui::label(elapsed, text::MONO_SMALL, theme::ink3()).flex_none())
+                })
+                .child(self.chevron(&key, theme::ink3(), window))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&toggle, cx)))
+        } else {
+            let seconds = ended
+                .map(|end| end.saturating_duration_since(started).as_secs_f64())
+                .filter(|seconds| *seconds >= 0.5);
+            div()
+                .id(ElementId::Name(key.clone().into()))
+                .flex()
+                .items_center()
+                .gap(px(theme::space::S6))
+                .cursor_pointer()
+                .hover(|row| row.text_color(theme::ink2()))
+                .child(Icon::Sparkle.view(11.0, theme::ink3()))
+                .child(ui::label(
+                    thought_headline(seconds),
+                    text::META,
+                    theme::ink3(),
+                ))
+                .child(self.chevron(&key, theme::ink3(), window))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&toggle, cx)))
+        };
+
+        let mut block = div()
+            .flex()
+            .flex_col()
+            .gap(px(theme::space::S6))
+            .child(header);
+        let trimmed = text.trim();
+        let show_body = !trimmed.is_empty() && (active || expanded);
+        if show_body {
+            let shown = if expanded {
+                trimmed.to_owned()
+            } else {
+                thinking_preview(trimmed, THINKING_PREVIEW_LINES)
+            };
+            block = block.child(
+                div()
+                    .pl(px(10.0))
+                    .py(px(2.0))
+                    .border_l_1()
+                    .border_color(if active {
+                        theme::line2()
+                    } else {
+                        theme::line()
+                    })
+                    .child(
+                        theme::type_style(div(), text::CONTROL)
+                            .text_color(theme::ink3())
+                            .child(selectable::selectable(
+                                &self.selections,
+                                ElementId::Name(format!("live-think-body-{index}").into()),
+                                format!("live-think-{index}"),
+                                0,
+                                shown,
+                            )),
+                    ),
+            );
+        }
+        block
+    }
+
+    /// A grouped block of tool calls inside the live timeline, folding long
+    /// earlier runs cleanly while keeping running/failed calls visible.
+    fn live_tools(&self, index: usize, steps: Vec<Step>, cx: &mut Context<Self>) -> gpui::Div {
+        let key = format!("live-tools-{index}");
+        let expanded = self.is_open(&key);
+        let total = steps.len();
+        let latest = total.saturating_sub(1);
+        let tail_start = total.saturating_sub(LIVE_TOOLS_TAIL);
+
+        let mut hidden = 0usize;
+        let mut visible: Vec<(usize, Step)> = Vec::with_capacity(total);
+        for (i, step) in steps.into_iter().enumerate() {
+            let keep = expanded
+                || total <= LIVE_TOOLS_FOLD_AFTER
+                || i >= tail_start
+                || step.state != StepState::Done;
+            if keep {
+                visible.push((i, step));
+            } else {
+                hidden += 1;
+            }
+        }
+
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap(px(theme::space::S4))
+            .pl(px(10.0))
+            .border_l_1()
+            .border_color(theme::line());
+
+        if hidden > 0 {
+            let toggle = key.clone();
+            let label = if hidden == 1 {
+                "Show 1 earlier step".to_owned()
+            } else {
+                format!("Show {hidden} earlier steps")
+            };
+            list = list.child(
+                div()
+                    .id(ElementId::Name(key.into()))
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::space::S4))
+                    .cursor_pointer()
+                    .child(Icon::ChevronRight.view(11.0, theme::ink3()))
+                    .child(ui::label(label, text::META, theme::ink3()))
+                    .hover(|row| row.text_color(theme::ink2()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&toggle, cx))),
+            );
+        }
+
+        list.children(visible.into_iter().map(|(i, step)| {
+            let (icon, color) = match step.state {
+                StepState::Running => (Icon::Dot, theme::activity::kerf()),
+                StepState::Done => (step_icon(&step.text), theme::ink3()),
+                StepState::Failed => (Icon::Close, theme::neg()),
+            };
+            let ink = match step.state {
+                StepState::Failed => theme::neg(),
+                StepState::Running => theme::ink(),
+                StepState::Done if i == latest => theme::ink2(),
+                StepState::Done => theme::ink3(),
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(theme::space::S6))
+                .child(icon.view(12.0, color))
+                .child(ui::line(step.text, text::CONTROL, ink))
+        }))
     }
 
     /// Follows the turn and the first cut it makes as the session changes,
@@ -413,100 +784,97 @@ impl ChatView {
     }
 }
 
-/// "Working" with a band of light passing over it once each
-/// `WORK_SHIMMER` (still under Reduce Motion), the time since `started`,
-/// and the step Kerf is on (`status`).
-fn working_head(started: Instant, status: String) -> gpui::Div {
-    let clock = format!(" · {}", work_clock(started.elapsed().as_secs_f64()));
-    let phase = motion::phase(started, scene::WORK_SHIMMER);
-    let mut label = ui::label("Working", text::CONTROL_STRONG, theme::ink2())
-        .relative()
-        .flex_none()
-        .overflow_hidden();
-    if let Some(at) = motion::shimmer_at(phase, 1.0).filter(|_| !motion::reduced()) {
-        // A band of light, brightest at its middle, passing over the word.
-        let half = |rising: bool| {
-            let (from, to) = if rising { (0.0, 0.28) } else { (0.28, 0.0) };
-            div().h_full().w(gpui::relative(0.5)).bg(linear_gradient(
-                90.0,
-                linear_color_stop(theme::with_alpha(theme::ink(), from), 0.0),
-                linear_color_stop(theme::with_alpha(theme::ink(), to), 1.0),
-            ))
-        };
-        label = label.child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(gpui::relative(at - 0.2))
-                .w(gpui::relative(0.4))
-                .flex()
-                .child(half(true))
-                .child(half(false)),
-        );
+/// A label whose letters brighten in a soft travelling wave once each
+/// `WORK_SHIMMER` (still under Reduce Motion).
+fn shimmer_word(word: &'static str, started: Instant, base: Rgba) -> gpui::Div {
+    if motion::reduced() {
+        return ui::label(word, text::CONTROL_STRONG, theme::ink2()).flex_none();
     }
+    let phase = motion::phase(started, scene::WORK_SHIMMER);
+    let Some(at) = motion::shimmer_at(phase, 1.0) else {
+        return ui::label(word, text::CONTROL_STRONG, base).flex_none();
+    };
+    let peak = theme::ink();
+    let count = word.chars().count().max(1) as f32;
+    let half_width = 0.32_f32;
+    let runs: Vec<(std::ops::Range<usize>, HighlightStyle)> = word
+        .char_indices()
+        .enumerate()
+        .filter_map(|(i, (byte, ch))| {
+            let center = (i as f32 + 0.5) / count;
+            let dist = (center - at).abs();
+            if dist >= half_width {
+                return None;
+            }
+            let t = 0.5 * (1.0 + (std::f32::consts::PI * dist / half_width).cos());
+            let blended = Rgba {
+                r: base.r + (peak.r - base.r) * t,
+                g: base.g + (peak.g - base.g) * t,
+                b: base.b + (peak.b - base.b) * t,
+                a: base.a + (peak.a - base.a) * t,
+            };
+            Some((
+                byte..byte + ch.len_utf8(),
+                HighlightStyle {
+                    color: Some(blended.into()),
+                    ..Default::default()
+                },
+            ))
+        })
+        .collect();
+    theme::type_style(div(), text::CONTROL_STRONG)
+        .text_color(base)
+        .flex_none()
+        .child(StyledText::new(word).with_highlights(runs))
+}
+
+/// Compact live status row at the foot of an active turn.
+fn live_footer(
+    started: Instant,
+    phase_word: &'static str,
+    detail: String,
+    stopping: bool,
+) -> gpui::Div {
+    let clock = format!(" · {}", work_clock(started.elapsed().as_secs_f64()));
+    let dot_alpha = if stopping {
+        0.4
+    } else if motion::reduced() {
+        0.85
+    } else {
+        let phase = motion::phase(started, scene::WORK_PULSE);
+        0.35 + 0.65 * (0.5 - 0.5 * (phase * std::f32::consts::TAU).cos())
+    };
+    let label = if stopping {
+        ui::label(phase_word, text::CONTROL_STRONG, theme::ink3()).flex_none()
+    } else {
+        shimmer_word(phase_word, started, theme::ink3())
+    };
     div()
         .flex()
         .items_center()
+        .gap(px(theme::space::S6))
+        .pt(px(2.0))
         .min_w_0()
+        .child(
+            div()
+                .size(px(5.0))
+                .flex_none()
+                .rounded_full()
+                .bg(if stopping {
+                    theme::ink3()
+                } else {
+                    theme::activity::kerf()
+                })
+                .opacity(dot_alpha),
+        )
         .child(label)
         .child(ui::label(clock, text::MONO_SMALL, theme::ink3()).flex_none())
-        .when(!status.trim().is_empty(), |row| {
+        .when(!detail.trim().is_empty(), |row| {
             row.child(
-                ui::line(status, text::CONTROL, theme::ink3())
-                    .ml(px(theme::space::S8))
+                ui::line(detail, text::META, theme::ink3())
+                    .ml(px(theme::space::S4))
                     .flex_1()
                     .min_w_0(),
             )
         })
-}
-
-/// Kerf's last steps on a hairline, the latest in ink and one that failed
-/// in brick.
-fn recent_steps(steps: Vec<Step>) -> gpui::Div {
-    let latest = steps.len() - 1;
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(theme::space::S4))
-        .pl(px(10.0))
-        .border_l_1()
-        .border_color(theme::line2())
-        .children(steps.into_iter().enumerate().map(|(index, step)| {
-            let (icon, color) = match step.state {
-                StepState::Running => (Icon::Dot, theme::activity::kerf()),
-                StepState::Done => (Icon::Check, theme::ink3()),
-                StepState::Failed => (Icon::Close, theme::neg()),
-            };
-            let ink = match step.state {
-                StepState::Failed => theme::neg(),
-                _ if index == latest => theme::ink(),
-                _ => theme::ink2(),
-            };
-            div()
-                .flex()
-                .items_center()
-                .gap(px(theme::space::S6))
-                .child(icon.view(12.0, color))
-                .child(ui::line(step.text, text::CONTROL, ink))
-        }))
-}
-
-/// Before Kerf has said anything, three dots lit in turn (`lit`; all three
-/// under Reduce Motion).
-fn drafting_dots(lit: Option<usize>) -> gpui::Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(3.0))
-        .h(px(16.0))
-        .pl(px(theme::space::S2))
-        .children((0..3).map(|dot| {
-            let full = lit.is_none_or(|lit| lit == dot);
-            div()
-                .size(px(3.0))
-                .rounded_full()
-                .bg(theme::ink3())
-                .opacity(if full { 1.0 } else { 0.45 })
-        }))
 }

@@ -8,6 +8,10 @@ use editor_session::session::Focused;
 use editor_state::store::Connection;
 use gpui::{prelude::*, Context, SharedString, Window};
 
+/// Placeholder while Kerf is actively working in this conversation, signaling
+/// that follow-ups send immediately to steer the turn by default.
+pub(super) const STEER_PLACEHOLDER: &str = "Send a follow-up to steer Kerf…";
+
 /// A request written while Kerf works, joined to the one already waiting.
 pub fn join_queued(waiting: Option<&str>, text: &str) -> String {
     let text = text.trim();
@@ -206,11 +210,12 @@ impl ChatView {
             busy,
             self.ask_reason.as_deref(),
         );
-        let placeholder: SharedString = self
-            .refusal
-            .as_ref()
-            .map_or(PLACEHOLDER, |refused| refused.placeholder)
-            .into();
+        let working_here = busy && session.state.work.conversation == session.conversation;
+        let placeholder: SharedString = match self.refusal.as_ref() {
+            Some(refused) => refused.placeholder.into(),
+            None if working_here => STEER_PLACEHOLDER.into(),
+            None => PLACEHOLDER.into(),
+        };
         if placeholder != self.placeholder {
             self.placeholder = placeholder.clone();
             self.composer
@@ -218,8 +223,9 @@ impl ChatView {
         }
     }
 
-    /// Sends what is written; while Kerf works, it waits for the turn to end,
-    /// joining what already waits.
+    /// Sends what is written: while Kerf is working in this conversation,
+    /// steers the active turn directly by default (falling back cleanly if the
+    /// turn just ended or runs in another conversation).
     pub(super) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).text().trim().to_owned();
         if text.is_empty() {
@@ -240,10 +246,32 @@ impl ChatView {
             });
             return;
         }
-        let session = self.session.read(cx);
-        if session.state.work.busy() {
-            // It goes with the playhead time the latest request was written at.
-            let at = session.state.position;
+        let (busy, here, at) = {
+            let session = self.session.read(cx);
+            (
+                session.state.work.busy(),
+                session.state.work.conversation == session.conversation,
+                session.state.position,
+            )
+        };
+        if busy {
+            if here && self.steer(&text, at, cx) {
+                self.composer.update(cx, |composer, cx| composer.clear(cx));
+                self.focus_composer(window, cx);
+                cx.notify();
+                return;
+            }
+            // If the turn ended on this exact tick, send as a fresh turn; otherwise
+            // (e.g. another conversation or parallel versions running), queue it so
+            // nothing is lost.
+            if !self.session.read(cx).state.work.busy() {
+                if self.ask(&text, Some(at), cx) {
+                    self.composer.update(cx, |composer, cx| composer.clear(cx));
+                }
+                self.focus_composer(window, cx);
+                cx.notify();
+                return;
+            }
             self.queued.push(&text, at);
             self.composer.update(cx, |composer, cx| composer.clear(cx));
             self.focus_composer(window, cx);
@@ -255,6 +283,19 @@ impl ChatView {
         }
         self.focus_composer(window, cx);
         cx.notify();
+    }
+
+    /// Steers the running turn in this conversation with `text`, stamped `at`.
+    fn steer(&mut self, text: &str, at: f64, cx: &mut Context<Self>) -> bool {
+        let sent = self.session.update(cx, |session, cx| {
+            let sent = session.steer_at(text, at);
+            cx.notify();
+            sent
+        });
+        if sent {
+            self.scroll.scroll_to_bottom();
+        }
+        sent
     }
 
     /// Asks Kerf `text`, stamped `at` (the playhead time it was written at;

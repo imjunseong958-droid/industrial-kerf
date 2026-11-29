@@ -3,15 +3,18 @@
 //!
 //! Your request and Kerf's answer fade in where they are; the list keeps to
 //! the latest unless you scrolled away. While Kerf works, under your request
-//! "Working" has a band of light passing over it once each `WORK_SHIMMER`
-//! (still under Reduce Motion), with the time so far and the steps it took;
-//! done, it folds to "Worked for …", which unfolds its steps, its chevron
-//! turning over `FADE`.
+//! a chronological live timeline streams reasoning ("Thinking", auto-collapsing
+//! to "Thought for …"), grouped tool calls with semantic icons, interleaved
+//! prose, and inline mid-turn follow-up steers, with a compact shimmering footer
+//! (`WORK_SHIMMER`, still under Reduce Motion). Done, reasoning folds to
+//! "Thought for …" and steps fold to "Worked for …", unfolding with true
+//! succeeded/failed icons and chevron turning over `FADE`.
 //!
-//! What Kerf writes reads as written: bold, code, and the timecodes it names
-//! as links that move the playhead there. Under a finished answer, Copy; under
-//! a failed or stopped one, Ask again. A request written while Kerf works
-//! waits over the composer ("Next: …") and goes when the turn ends.
+//! What Kerf writes reads as written: bold, code, lists, blockquotes, rules,
+//! and the timecodes it names as links that move the playhead there. Under a
+//! finished answer, Copy (revealed on hover); under a failed or stopped one,
+//! Ask again. While Kerf works, Stop and Send stay side-by-side and sending
+//! steers the active turn immediately by default.
 //!
 //! Proposal cards say what each proposal does and the clips it changes (a
 //! colour change on one clip in a line of its own), with its versions; the

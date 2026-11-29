@@ -20,13 +20,18 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 /// The name the server goes by in Claude Code; its tools are `mcp__kerf__*`.
 const SERVER: &str = "kerf";
 const TOOL_PREFIX: &str = "mcp__kerf__";
+/// Explicit tool allowlist covering prefix, wildcard, and qualified MCP names
+/// across Claude Code versions so Kerf's tools are never blocked by permission
+/// mismatches.
+const ALLOWED_TOOLS: &str =
+    "mcp__kerf,mcp__kerf__*,mcp__kerf__look,mcp__kerf__edit,mcp__kerf__render,mcp__kerf__make";
 /// The most of Claude Code's error output kept for a failed turn.
 const MAX_STDERR_BYTES: usize = 4 * 1024;
 /// The context window assumed, in tokens, until a turn's result names the model's.
@@ -53,6 +58,7 @@ pub(crate) struct ClaudeCodeSession {
     /// The model's context window in tokens, once a turn's result has said.
     context_window: u64,
     abort: Abort,
+    steer: Steer,
 }
 
 impl ClaudeCodeSession {
@@ -79,11 +85,16 @@ impl ClaudeCodeSession {
             session: None,
             context_window: DEFAULT_CONTEXT_WINDOW,
             abort: Abort::default(),
+            steer: Steer::default(),
         })
     }
 
     pub(crate) fn abort_handle(&self) -> Abort {
         self.abort.clone()
+    }
+
+    pub(crate) fn steer_handle(&self) -> Steer {
+        self.steer.clone()
     }
 
     /// Go on in Claude Code's session `id`, kept from an earlier launch.
@@ -111,6 +122,10 @@ impl ClaudeCodeSession {
                 self.model.as_deref(),
                 self.session.as_deref(),
             ))
+            // Keep Kerf's 4 MCP tools eagerly loaded even when their combined
+            // schemas exceed Claude Code's tool-search threshold, since built-in
+            // ToolSearch is disabled by `--tools ""`.
+            .env("ENABLE_TOOL_SEARCH", "false")
             // The account Claude Code is signed in to pays for the turn, not
             // a key that happens to be in Kerf's environment.
             .env_remove("ANTHROPIC_API_KEY")
@@ -140,6 +155,7 @@ impl ClaudeCodeSession {
             .map_err(|error| format!("Could not start Claude Code: {error}"))?;
         self.abort.runs(claude.stopper());
         let read = self.read(&mut claude, text, &mut emit);
+        self.steer.close();
         if read.is_err() {
             claude.kill();
         }
@@ -197,11 +213,13 @@ impl ClaudeCodeSession {
             let _ = stderr.read_to_string(&mut text);
             text
         });
-        // The request goes on stdin: list options would take it as a value.
+        // The request goes on stdin as stream-json NDJSON; keeping stdin open
+        // lets mid-turn follow-up messages steer the live session until the
+        // turn's `result` closes stdin cleanly.
         if let Some(mut stdin) = claude.stdin.take() {
-            stdin
-                .write_all(text.as_bytes())
+            write_user_message(&mut stdin, text)
                 .map_err(|error| format!("Could not send the request to Claude Code: {error}"))?;
+            self.steer.attach(stdin);
         }
         let mut stream = Stream {
             context_window: self.context_window,
@@ -212,8 +230,15 @@ impl ClaudeCodeSession {
             let Some(line) = Line::read(&line) else {
                 continue;
             };
+            let finished = matches!(line.message, Message::Finished { .. });
             stream.read(line, emit);
+            if finished {
+                // Closing stdin sends EOF after any buffered mid-turn steers, so
+                // Claude Code finishes them and exits cleanly with no deadlock.
+                self.steer.close();
+            }
         }
+        self.steer.close();
         Ok((stream, errors))
     }
 }
@@ -283,10 +308,56 @@ fn stop(claude: Stopper) {
     }
 }
 
+/// Live stdin handle for steering an active `--input-format stream-json` turn.
+#[derive(Clone, Default)]
+pub(crate) struct Steer(Arc<Mutex<Option<ChildStdin>>>);
+
+impl Steer {
+    fn attach(&self, stdin: ChildStdin) {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(stdin);
+    }
+
+    pub(crate) fn close(&self) {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *slot = None;
+    }
+
+    /// Write a follow-up user message to the live Claude Code process.
+    /// Returns `false` if stdin is already closed or the write failed.
+    pub(crate) fn send(&self, text: &str) -> bool {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(stdin) = slot.as_mut() else {
+            return false;
+        };
+        if write_user_message(stdin, text).is_ok() {
+            true
+        } else {
+            *slot = None;
+            false
+        }
+    }
+}
+
+fn write_user_message(stdin: &mut ChildStdin, text: &str) -> std::io::Result<()> {
+    let payload = json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": text,
+        }
+    });
+    serde_json::to_writer(&mut *stdin, &payload).map_err(std::io::Error::other)?;
+    stdin.write_all(b"\n")?;
+    stdin.flush()
+}
+
 /// Claude Code's command line for one turn.
 fn arguments(mcp_config: &str, model: Option<&str>, session: Option<&str>) -> Vec<String> {
     let mut arguments: Vec<String> = [
         "--print",
+        "--input-format",
+        "stream-json",
         "--output-format",
         "stream-json",
         "--verbose",
@@ -299,7 +370,7 @@ fn arguments(mcp_config: &str, model: Option<&str>, session: Option<&str>) -> Ve
         "--tools",
         "",
         "--allowedTools",
-        "mcp__kerf",
+        ALLOWED_TOOLS,
         "--append-system-prompt",
         EDITOR_GUIDE,
     ]
@@ -427,13 +498,17 @@ enum ApiEvent {
     Other,
 }
 
-/// How a block of the answer grew: by text, or otherwise.
+/// How a block of the answer grew: by text, thinking, or otherwise.
 #[derive(Default, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Delta {
     TextDelta {
         #[serde(default, deserialize_with = "as_said")]
         text: Option<String>,
+    },
+    ThinkingDelta {
+        #[serde(default, deserialize_with = "as_said")]
+        thinking: Option<String>,
     },
     #[default]
     #[serde(other)]
@@ -614,6 +689,12 @@ impl Stream {
                 ApiEvent::ContentBlockDelta {
                     delta: Delta::TextDelta { text: Some(text) },
                 } => emit(AgentEvent::TextDelta(text)),
+                ApiEvent::ContentBlockDelta {
+                    delta:
+                        Delta::ThinkingDelta {
+                            thinking: Some(thinking),
+                        },
+                } if !thinking.is_empty() => emit(AgentEvent::ThinkingDelta(thinking)),
                 _ => {}
             },
             Message::Assistant { message } => {
@@ -872,8 +953,9 @@ mod tests {
             arguments[index + 1].clone()
         };
         assert!(arguments.contains(&"--strict-mcp-config".to_owned()));
+        assert_eq!(after("--input-format"), "stream-json");
         assert_eq!(after("--tools"), "");
-        assert_eq!(after("--allowedTools"), "mcp__kerf");
+        assert_eq!(after("--allowedTools"), ALLOWED_TOOLS);
         assert_eq!(after("--model"), "opus");
         assert_eq!(after("--resume"), "s1");
         let fresh = super::arguments("{}", None, None);

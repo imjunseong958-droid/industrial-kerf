@@ -204,7 +204,11 @@ fn collect_result_fields(value: &Value, summary: &mut ToolResultSummary, nodes: 
                             .map(|value| bounded_text(value, MAX_AGENT_SUMMARY_TEXT_BYTES))
                     }
                     "error" if summary.error.is_none() => {
-                        summary.error = value.as_str().map(compact_error)
+                        summary.error = value
+                            .as_str()
+                            .or_else(|| value.get("message").and_then(Value::as_str))
+                            .or_else(|| value.get("code").and_then(Value::as_str))
+                            .map(compact_error);
                     }
                     "path" | "output" => {
                         let Some(path) = value.as_str() else {

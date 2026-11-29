@@ -3,8 +3,8 @@
 //! keep what the API put on them, since they go back to it in the transcript.
 
 use kerf_agent::{
-    AnthropicProvider, JsonHttpClient, LlmProvider, OpenAiProvider, OpenAiResponsesProvider,
-    ProviderChunk, ProviderError, ProviderRequest,
+    summarize_tool_result, AnthropicProvider, JsonHttpClient, LivePiece, LlmProvider,
+    OpenAiProvider, OpenAiResponsesProvider, ProviderChunk, ProviderError, ProviderRequest,
 };
 use proptest::prelude::*;
 use serde_json::{json, Map, Value};
@@ -276,4 +276,122 @@ fn a_field_said_otherwise_than_its_api_says_it_costs_only_itself() {
         kerf_agent::to_openai_messages(&[json!({"role": "assistant", "content": numbered})]),
         [json!({"role": "assistant", "content": null})]
     );
+}
+
+#[test]
+fn streaming_thinking_and_tool_call_edge_cases_across_providers() {
+    let req = ProviderRequest {
+        model: "model".into(),
+        system: String::new(),
+        tools: Vec::new(),
+        messages: vec![json!({"role": "user", "content": "cut it"})],
+    };
+
+    // 1. Anthropic live thinking + text arrive in order.
+    let anthropic =
+        AnthropicProvider::with_client(Arc::new(Replay(stream(Api::Anthropic))), None, None);
+    let mut seen = Vec::new();
+    anthropic
+        .stream_live_pieces(
+            &req,
+            &mut |piece| match piece {
+                LivePiece::Thinking(t) => seen.push(format!("think:{t}")),
+                LivePiece::Text(t) => seen.push(format!("text:{t}")),
+            },
+            &|| false,
+        )
+        .unwrap();
+    assert_eq!(seen, ["think:Plan.", "text:Cut", "text:ting."]);
+
+    // 2. OpenAI Chat: empty continuation `id: ""` must not overwrite tool call id,
+    // and `reasoning_content` streams as ThinkingDelta / LivePiece::Thinking.
+    let chat_events = vec![
+        json!({"choices": [{"index": 0, "delta": {"reasoning_content": "Check cut."}}]}),
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_abc", "type": "function", "function": {"name": "edit", "arguments": "{\"script\":"}}]}}]}),
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "", "function": {"arguments": "\"set c1 x=1\"}"}}]}}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+    ];
+    let chat = OpenAiProvider::with_client(Arc::new(Replay(chat_events)), None, None);
+    let mut chat_thoughts = String::new();
+    let chunks = chat
+        .stream_live_pieces(
+            &req,
+            &mut |piece| {
+                if let LivePiece::Thinking(t) = piece {
+                    chat_thoughts.push_str(t);
+                }
+            },
+            &|| false,
+        )
+        .unwrap();
+    assert_eq!(chat_thoughts, "Check cut.");
+    let Some(ProviderChunk::MessageEnd { content, .. }) = chunks.last() else {
+        panic!("expected MessageEnd");
+    };
+    assert_eq!(content[0]["id"], "call_abc");
+    assert_eq!(content[0]["input"], json!({"script": "set c1 x=1"}));
+
+    // 3. OpenAI Responses: `function_call_arguments.delta` keyed by `item_id` attaches
+    // to the call created by `output_item.added`, empty `arguments: ""` on `done` does
+    // not erase deltas, and `reasoning_summary_text.delta` streams as thinking.
+    let resp_events = vec![
+        json!({"type": "response.reasoning_summary_text.delta", "delta": "Inspecting timeline."}),
+        json!({"type": "response.output_item.added", "item": {"type": "function_call", "id": "fc_42", "call_id": "call_42", "name": "look", "arguments": ""}}),
+        json!({"type": "response.function_call_arguments.delta", "item_id": "fc_42", "delta": "{\"at\":"}),
+        json!({"type": "response.function_call_arguments.delta", "item_id": "fc_42", "delta": "[\"2s\"]}"}),
+        json!({"type": "response.output_item.done", "item": {"type": "function_call", "id": "fc_42", "call_id": "call_42", "name": "look", "arguments": ""}}),
+    ];
+    let responses =
+        OpenAiResponsesProvider::with_client(Arc::new(Replay(resp_events)), None, None, None);
+    let mut resp_thoughts = String::new();
+    let chunks = responses
+        .stream_live_pieces(
+            &req,
+            &mut |piece| {
+                if let LivePiece::Thinking(t) = piece {
+                    resp_thoughts.push_str(t);
+                }
+            },
+            &|| false,
+        )
+        .unwrap();
+    assert_eq!(resp_thoughts, "Inspecting timeline.");
+    let Some(ProviderChunk::MessageEnd { content, .. }) = chunks.last() else {
+        panic!("expected MessageEnd");
+    };
+    assert_eq!(
+        content.len(),
+        1,
+        "must not split into two calls: {content:?}"
+    );
+    assert_eq!(content[0]["id"], "call_42");
+    assert_eq!(content[0]["input"], json!({"at": ["2s"]}));
+
+    // 4. MCP object-shaped errors extract their message cleanly.
+    let summary = summarize_tool_result(&json!({
+        "ok": false,
+        "error": {
+            "code": "INVALID_ARGUMENTS",
+            "message": "unknown field `bogus`"
+        }
+    }));
+    assert_eq!(summary.error.as_deref(), Some("unknown field `bogus`"));
+
+    // 5. Tool results with a mid-turn steer text block translate with tool outputs
+    // BEFORE the trailing user steer message (required by OpenAI Chat Completions).
+    let mixed = vec![
+        json!({"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "look", "input": {}}]}),
+        json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "c1", "content": "{\"ok\":true}"},
+            {"type": "text", "text": "actually keep the intro"}
+        ]}),
+    ];
+    let chat_msgs = kerf_agent::to_openai_messages(&mixed);
+    assert_eq!(chat_msgs[1]["role"], "tool");
+    assert_eq!(chat_msgs[2]["role"], "user");
+    assert_eq!(chat_msgs[2]["content"], "actually keep the intro");
+    let resp_in = kerf_agent::to_openai_responses_input(&mixed);
+    assert_eq!(resp_in[1]["type"], "function_call_output");
+    assert_eq!(resp_in[2]["role"], "user");
+    assert_eq!(resp_in[2]["content"], "actually keep the intro");
 }

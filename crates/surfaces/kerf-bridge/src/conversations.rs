@@ -17,7 +17,7 @@ use crate::CommandName;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Where conversations are kept, relative to the project folder.
 pub(crate) const FOLDER: &str = ".kerf/conversations";
@@ -27,6 +27,8 @@ const TITLE_CHARS: usize = 60;
 /// The most steps one turn keeps, and the longest of them, in bytes.
 const MAX_STEPS: usize = 256;
 const MAX_STEP_BYTES: usize = 512;
+/// The most reasoning text one turn keeps, in bytes.
+const MAX_THINKING_BYTES: usize = 16 * 1024;
 
 /// One conversation as its file holds it.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -62,6 +64,15 @@ pub(crate) struct Item {
     /// Kerf's finished tool calls and statuses, one line each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<String>,
+    /// Indices into `steps` of tool calls that failed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_steps: Vec<usize>,
+    /// Reasoning streamed by the model during this turn, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    /// How long the model spent thinking in this turn, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_seconds: Option<f64>,
     /// How long Kerf worked, in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seconds: Option<f64>,
@@ -162,6 +173,9 @@ impl From<&Item> for crate::event::ConversationItem {
             at: item.at.clone(),
             timecode: item.timecode,
             steps: item.steps.clone(),
+            failed_steps: item.failed_steps.clone(),
+            thinking: item.thinking.clone(),
+            thought_seconds: item.thought_seconds,
             seconds: item.seconds,
             error: item.error,
             stopped: item.stopped,
@@ -445,6 +459,11 @@ pub(crate) struct Turn {
     conversation: Conversation,
     started: Instant,
     steps: Vec<String>,
+    failed_steps: Vec<usize>,
+    thinking: String,
+    thinking_started: Option<Instant>,
+    thinking_elapsed: Duration,
+    steers: Vec<(String, Option<f64>)>,
     asks: Vec<Ask>,
     answer: Option<String>,
     stopped: bool,
@@ -482,6 +501,11 @@ impl Turn {
             conversation,
             started: Instant::now(),
             steps: Vec::new(),
+            failed_steps: Vec::new(),
+            thinking: String::new(),
+            thinking_started: None,
+            thinking_elapsed: Duration::ZERO,
+            steers: Vec::new(),
             asks: Vec::new(),
             answer: None,
             stopped: false,
@@ -531,8 +555,9 @@ impl Turn {
         ))
     }
 
-    /// One line of what the agent did: a finished tool call or a status.
-    pub(crate) fn step(&mut self, line: &str) {
+    /// One line of what the agent did: a finished tool call or a status, and
+    /// whether it succeeded.
+    pub(crate) fn step_with_ok(&mut self, line: &str, ok: bool) {
         let line = line.trim();
         if line.is_empty() || self.steps.len() >= MAX_STEPS {
             return;
@@ -544,7 +569,53 @@ impl Turn {
         while !line.is_char_boundary(end) {
             end -= 1;
         }
+        let index = self.steps.len();
         self.steps.push(line[..end].to_owned());
+        if !ok {
+            self.failed_steps.push(index);
+        }
+    }
+
+    /// Reasoning streamed by the model while working on this turn.
+    pub(crate) fn thinking(&mut self, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        if self.thinking_started.is_none() {
+            self.thinking_started = Some(Instant::now());
+        }
+        if self.thinking.len() >= MAX_THINKING_BYTES {
+            return;
+        }
+        let remaining = MAX_THINKING_BYTES - self.thinking.len();
+        if delta.len() <= remaining {
+            self.thinking.push_str(delta);
+        } else {
+            let mut end = remaining;
+            while !delta.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.thinking.push_str(&delta[..end]);
+        }
+    }
+
+    /// Mark the end of the current thinking burst so its duration stops ticking.
+    pub(crate) fn end_thinking(&mut self) {
+        if let Some(started) = self.thinking_started.take() {
+            self.thinking_elapsed += started.elapsed();
+        }
+    }
+
+    /// Record a user follow-up message injected while this turn was running.
+    pub(crate) fn steered(&mut self, text: &str, timecode: Option<f64>) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.steers.push((
+            text.to_owned(),
+            timecode.filter(|seconds| seconds.is_finite() && *seconds >= 0.0),
+        ));
     }
 
     /// A making the agent asked the person to run.
@@ -589,13 +660,35 @@ impl Turn {
             "" => "Done.".to_owned(),
             text => text.to_owned(),
         };
+        self.end_thinking();
         let now = kerf_runtime::author::timestamp();
+        for (steer, timecode) in std::mem::take(&mut self.steers) {
+            self.conversation.items.push(Item {
+                id: format!("i-{}", fresh_id()),
+                kind: "you".into(),
+                text: steer,
+                at: now.clone(),
+                timecode,
+                ..Item::default()
+            });
+        }
+        let thinking = {
+            let trimmed = self.thinking.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let thought_seconds = thinking
+            .as_ref()
+            .map(|_| self.thinking_elapsed.as_secs_f64())
+            .filter(|seconds| *seconds > 0.0);
         self.conversation.items.push(Item {
             id: format!("i-{}", fresh_id()),
             kind: "kerf".into(),
             text,
             at: now.clone(),
             steps: std::mem::take(&mut self.steps),
+            failed_steps: std::mem::take(&mut self.failed_steps),
+            thinking,
+            thought_seconds,
             seconds: Some(self.started.elapsed().as_secs_f64()),
             error: failed,
             stopped: self.stopped,

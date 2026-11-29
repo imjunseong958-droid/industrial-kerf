@@ -49,6 +49,8 @@ pub struct ProviderRequest {
 pub enum ProviderChunk {
     #[serde(rename = "text_delta")]
     TextDelta { text: String },
+    #[serde(rename = "thinking_delta")]
+    ThinkingDelta { text: String },
     #[serde(rename = "message_end")]
     MessageEnd {
         #[serde(rename = "stopReason")]
@@ -81,6 +83,13 @@ impl fmt::Display for ProviderError {
 
 impl std::error::Error for ProviderError {}
 
+/// One streamed piece handed live to a caller before the full reply ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LivePiece<'a> {
+    Text(&'a str),
+    Thinking(&'a str),
+}
+
 /// Provider interface used by AgentSession and deterministic conformance
 /// fixtures. Implementations return normalized chunks in response order.
 pub trait LlmProvider: Send + Sync {
@@ -108,31 +117,58 @@ pub trait LlmProvider: Send + Sync {
         }
         Ok(chunks)
     }
+
+    /// As [`LlmProvider::stream_live`], handing both text and reasoning pieces
+    /// to a single callback as they arrive.
+    fn stream_live_pieces(
+        &self,
+        request: &ProviderRequest,
+        on_piece: &mut dyn FnMut(LivePiece<'_>),
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<ProviderChunk>, ProviderError> {
+        let chunks =
+            self.stream_live(request, &mut |text| on_piece(LivePiece::Text(text)), stop)?;
+        for chunk in &chunks {
+            if let ProviderChunk::ThinkingDelta { text } = chunk {
+                on_piece(LivePiece::Thinking(text));
+            }
+        }
+        Ok(chunks)
+    }
 }
 
-/// Told of each thing a server says as it is read, with the text it adds to the reply, if
-/// any; answers whether to read on.
-type OnSaid<'a> = dyn FnMut(Option<&str>) -> bool + 'a;
+/// Told of each thing a server says as it is read, with the text and thinking it
+/// adds to the reply, if any; answers whether to read on.
+type OnSaid<'a> = dyn FnMut(Option<&str>, Option<&str>) -> bool + 'a;
 
-/// Run one exchange, telling `on_text` its text as each event brings it, or
-/// all of it at the end where no event did (a reply that came whole).
+/// Run one exchange, telling `on_piece` text and thinking as each event brings
+/// them, or all at the end where no event did (a reply that came whole).
 fn relay_live(
     exchange: impl FnOnce(&mut OnSaid) -> Result<Vec<ProviderChunk>, ProviderError>,
-    on_text: &mut dyn FnMut(&str),
+    on_piece: &mut dyn FnMut(LivePiece<'_>),
     stop: &dyn Fn() -> bool,
 ) -> Result<Vec<ProviderChunk>, ProviderError> {
-    let mut live = false;
-    let chunks = exchange(&mut |text| {
+    let mut live_text = false;
+    let mut live_thinking = false;
+    let chunks = exchange(&mut |text, thinking| {
+        if let Some(thinking) = thinking.filter(|text| !text.is_empty()) {
+            live_thinking = true;
+            on_piece(LivePiece::Thinking(thinking));
+        }
         if let Some(text) = text.filter(|text| !text.is_empty()) {
-            live = true;
-            on_text(text);
+            live_text = true;
+            on_piece(LivePiece::Text(text));
         }
         !stop()
     })?;
-    if !live {
+    if !live_text || !live_thinking {
         for chunk in &chunks {
-            if let ProviderChunk::TextDelta { text } = chunk {
-                on_text(text);
+            match chunk {
+                ProviderChunk::ThinkingDelta { text } if !live_thinking => {
+                    on_piece(LivePiece::Thinking(text))
+                }
+                ProviderChunk::TextDelta { text } if !live_text => on_piece(LivePiece::Text(text)),
+                _ => {}
             }
         }
     }
@@ -147,10 +183,15 @@ trait Said: Sized {
 
     /// The text it adds to the reply as it streams.
     fn text(&self) -> Option<&str>;
+
+    /// The reasoning text it adds as it streams.
+    fn thinking(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Send `request` to `url` and read each thing the server says as an `S`, once, as it comes:
-/// `on_said` is told the text each adds and answers whether to read on.
+/// `on_said` is told the text and thinking each adds and answers whether to read on.
 fn exchange<S: Said>(
     client: &dyn JsonHttpClient,
     url: &str,
@@ -162,7 +203,7 @@ fn exchange<S: Said>(
     let mut read = Vec::new();
     let said = client.post_stream_each(url, headers, &body, &mut |said| {
         let said = S::read(said);
-        let more = on_said(said.text());
+        let more = on_said(said.text(), said.thinking());
         read.push(said);
         more
     })?;
@@ -441,7 +482,7 @@ impl LlmProvider for AnthropicProvider {
     }
 
     fn stream(&self, request: &ProviderRequest) -> Result<Vec<ProviderChunk>, ProviderError> {
-        self.exchange(request, &mut |_| true)
+        self.exchange(request, &mut |_, _| true)
     }
 
     fn stream_live(
@@ -450,7 +491,24 @@ impl LlmProvider for AnthropicProvider {
         on_text: &mut dyn FnMut(&str),
         stop: &dyn Fn() -> bool,
     ) -> Result<Vec<ProviderChunk>, ProviderError> {
-        relay_live(|on_said| self.exchange(request, on_said), on_text, stop)
+        self.stream_live_pieces(
+            request,
+            &mut |piece| {
+                if let LivePiece::Text(text) = piece {
+                    on_text(text);
+                }
+            },
+            stop,
+        )
+    }
+
+    fn stream_live_pieces(
+        &self,
+        request: &ProviderRequest,
+        on_piece: &mut dyn FnMut(LivePiece<'_>),
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<ProviderChunk>, ProviderError> {
+        relay_live(|on_said| self.exchange(request, on_said), on_piece, stop)
     }
 }
 
@@ -526,7 +584,7 @@ impl LlmProvider for OpenAiProvider {
     }
 
     fn stream(&self, request: &ProviderRequest) -> Result<Vec<ProviderChunk>, ProviderError> {
-        self.exchange(request, &mut |_| true)
+        self.exchange(request, &mut |_, _| true)
     }
 
     fn stream_live(
@@ -535,7 +593,24 @@ impl LlmProvider for OpenAiProvider {
         on_text: &mut dyn FnMut(&str),
         stop: &dyn Fn() -> bool,
     ) -> Result<Vec<ProviderChunk>, ProviderError> {
-        relay_live(|on_said| self.exchange(request, on_said), on_text, stop)
+        self.stream_live_pieces(
+            request,
+            &mut |piece| {
+                if let LivePiece::Text(text) = piece {
+                    on_text(text);
+                }
+            },
+            stop,
+        )
+    }
+
+    fn stream_live_pieces(
+        &self,
+        request: &ProviderRequest,
+        on_piece: &mut dyn FnMut(LivePiece<'_>),
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<ProviderChunk>, ProviderError> {
+        relay_live(|on_said| self.exchange(request, on_said), on_piece, stop)
     }
 }
 
@@ -621,7 +696,7 @@ impl LlmProvider for OpenAiResponsesProvider {
     }
 
     fn stream(&self, request: &ProviderRequest) -> Result<Vec<ProviderChunk>, ProviderError> {
-        self.exchange(request, &mut |_| true)
+        self.exchange(request, &mut |_, _| true)
     }
 
     fn stream_live(
@@ -630,7 +705,24 @@ impl LlmProvider for OpenAiResponsesProvider {
         on_text: &mut dyn FnMut(&str),
         stop: &dyn Fn() -> bool,
     ) -> Result<Vec<ProviderChunk>, ProviderError> {
-        relay_live(|on_said| self.exchange(request, on_said), on_text, stop)
+        self.stream_live_pieces(
+            request,
+            &mut |piece| {
+                if let LivePiece::Text(text) = piece {
+                    on_text(text);
+                }
+            },
+            stop,
+        )
+    }
+
+    fn stream_live_pieces(
+        &self,
+        request: &ProviderRequest,
+        on_piece: &mut dyn FnMut(LivePiece<'_>),
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<ProviderChunk>, ProviderError> {
+        relay_live(|on_said| self.exchange(request, on_said), on_piece, stop)
     }
 }
 

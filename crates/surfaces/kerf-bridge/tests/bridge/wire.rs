@@ -749,6 +749,8 @@ fn agent() -> impl Strategy<Value = Event> {
     let tool_state = select(vec![ToolState::Running, ToolState::Done, ToolState::Failed]);
     let update = prop_oneof![
         text().prop_map(|text| AgentUpdate::Delta { text }),
+        text().prop_map(|text| AgentUpdate::Thinking { text }),
+        (text(), option::of(number())).prop_map(|(text, at)| AgentUpdate::Steered { text, at }),
         text().prop_map(|text| AgentUpdate::Status { text }),
         (text(), tool_state, text(), option::of(any::<bool>())).prop_map(
             |(id, state, text, rendered)| AgentUpdate::Tool {

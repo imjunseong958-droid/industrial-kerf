@@ -140,15 +140,18 @@ fn run_version(
                 AgentEvent::ToolCallFinished {
                     name, ok, summary, ..
                 } => {
-                    turn.step(&format!(
-                        "{name} · {}{}",
-                        if ok { "done" } else { "failed" },
-                        summary
-                            .status
-                            .as_ref()
-                            .map(|status| format!(" · {status}"))
-                            .unwrap_or_default(),
-                    ));
+                    turn.step_with_ok(
+                        &format!(
+                            "{name} · {}{}",
+                            if ok { "done" } else { "failed" },
+                            summary
+                                .status
+                                .as_ref()
+                                .map(|status| format!(" · {status}"))
+                                .unwrap_or_default(),
+                        ),
+                        ok,
+                    );
                     if staged_proposal(&summary) {
                         if let Some(id) = &summary.proposal {
                             proposal = Some(id.clone());
@@ -164,6 +167,8 @@ fn run_version(
                     turn.stopped();
                 }
                 AgentEvent::TextDelta(_)
+                | AgentEvent::ThinkingDelta(_)
+                | AgentEvent::Steered { .. }
                 | AgentEvent::TurnStarted { .. }
                 | AgentEvent::Context { .. } => {}
             },

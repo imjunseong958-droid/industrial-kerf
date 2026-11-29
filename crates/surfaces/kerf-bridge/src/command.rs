@@ -168,6 +168,19 @@ pub enum Command {
         #[serde(flatten)]
         settings: AgentSettings,
     },
+    /// Steer the running agent turn with a follow-up message. Accepted only while
+    /// a single-agent turn is running and `text` is non-empty; delivered immediately
+    /// into the active session (or run right after it if the turn finished at the
+    /// same instant).
+    AgentSteer {
+        text: String,
+        /// The clip, range, or playhead the follow-up is about, in sequence frames.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus: Option<kerf_agent::Focus>,
+        /// Where the playhead was when it was sent, in seconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<f64>,
+    },
     /// The same request made by several agents at once (`count`, at most 3), each staging
     /// its own proposal in a conversation of its own: `agent_version` events follow each
     /// one. Refused while a turn runs, with empty text, or with a count of 0.
@@ -483,6 +496,7 @@ impl Command {
             Self::Reject { .. } => &CommandName::Reject,
             Self::Forward { .. } => &CommandName::Forward,
             Self::Agent { .. } => &CommandName::Agent,
+            Self::AgentSteer { .. } => &CommandName::AgentSteer,
             Self::AgentVersions { .. } => &CommandName::AgentVersions,
             Self::Abort => &CommandName::Abort,
             Self::Play => &CommandName::Play,
@@ -585,6 +599,7 @@ kerf_runtime::named! {
         Reject = "reject",
         Forward = "forward",
         Agent = "agent",
+        AgentSteer = "agent_steer",
         AgentVersions = "agent_versions",
         Abort = "abort",
         Play = "play",
