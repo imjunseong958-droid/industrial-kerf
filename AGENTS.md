@@ -1,20 +1,11 @@
-<!-- BEGIN Lim_claude: managed by lim.sh and replaced on update. Put repo-specific rules below the END line. -->
-## Order of work
-
-1. Implement, running the tests related to the change as you go.
-2. Run the change once (Verification 1).
-3. Commit, push, and open the PR.
-4. Merge it (Merging).
-
-Fixes and updates after the PR is open: make the change, run the related tests, commit, and push.
-
+<!-- BEGIN lim_agent [automerge]: managed by lim.sh (replaced on update). Put repo-specific rules below the END line. -->
 ## Verification
 
 1. Done means you ran the change once the way a user would (the CLI with real arguments, the changed endpoint, the changed page) and saw it do what the task asked. Passing unit tests alone is not done.
-2. With CI, do not run the full suite, build, or linter locally: CI runs them on the PR. Without CI, run them once on the final code before pushing.
-3. Never change tests, snapshots, golden files, lint settings, or CI config to get a pass. Change a test only when the task changes the behavior it checks, and say so in the PR.
+2. While iterating, run only the tests related to the change. When CI runs on PRs, let CI run the full suite, build, and linter; otherwise run them once on the final code before finishing.
+3. Never change tests, snapshots, golden files, lint settings, or CI config to get a pass. Change a test only when the task changes the behavior it checks, and say so in your reply or PR.
 4. Fix warnings your change introduces. Do not silence them.
-5. Flaky test: no rerunning until green, sleeps, longer timeouts, or skips. Find the cause. If you can't, delete the test, say which and why in the PR, and do not merge that PR yourself.
+5. Flaky test: no rerunning until green, sleeps, longer timeouts, or skips. Find the cause. If you can't, delete the test, explain which one and why in your reply or PR, and do not merge that PR yourself.
 6. If a check still fails after 3 fix attempts, stop and report what fails, what you tried, and your best guess why.
 
 ## Tests
@@ -22,12 +13,12 @@ Fixes and updates after the PR is open: make the change, run the related tests, 
 1. Add a test only for behavior the task adds or changes, or to reproduce a bug you fixed. Not for coverage or to show work.
 2. A new test must be able to fail: break the behavior (undo the fix or change the code under test), see it fail, restore. Delete it if it passes either way.
 3. Cover new or changed behavior with end-to-end or golden tests through the public interface (CLI, HTTP endpoint, public API), extending the existing suite, where practical. Unit tests only for logic hard to reach that way.
-4. When golden or snapshot output changes on purpose, regenerate it, confirm every changed line is intended, and list the files in the PR.
+4. When golden or snapshot output changes on purpose, regenerate it, confirm every changed line is intended, and list the files in your reply or PR.
 5. No tests that mirror the implementation, check only your own mocks, check that a constructor stores its arguments, cover trivial getters or setters, or test the language, a framework, or a library.
 6. Extend existing test files before adding new ones. Do not repeat a case already covered.
 7. One-off checks are scratch commands or programs, deleted afterwards, not tests.
-8. Parsing and encoding: property tests (round-trip, idempotency) where practical. Refactors and optimizations meant to keep behavior: compare old and new (or naive and optimized) output on the same inputs instead of adding tests. Normalize differences that don't matter, such as whitespace, and list intended ones in the PR.
-9. State machines, concurrency, permission checks, and anything that must never happen (data loss, a double charge, a skipped check): state each invariant in one sentence in the PR and check it mechanically. Enumerate every combination when inputs are few. Otherwise run random operation sequences against a simple reference model (a stateful property test). Use a model checker only if the repo already has one.
+8. Parsing and encoding: property tests (round-trip, idempotency) where practical. Refactors and optimizations meant to keep behavior: compare old and new (or naive and optimized) output on the same inputs instead of adding tests. Normalize differences that don't matter, such as whitespace, and list intended ones in your reply or PR.
+9. State machines, concurrency, permission checks, and anything that must never happen (data loss, a double charge, a skipped check): state each invariant in one sentence in your reply or PR and check it mechanically. Enumerate every combination when inputs are few. Otherwise run random operation sequences against a simple reference model (a stateful property test). Use a model checker only if the repo already has one.
 
 ## Docs
 
@@ -36,26 +27,22 @@ Fixes and updates after the PR is open: make the change, run the related tests, 
 3. Plans, progress notes, and verification reports go in your reply or the PR, not in repo files.
 4. When your change makes part of a doc wrong (usage, options, setup), fix it in the same change.
 
-## Git and PRs
+## Git
 
-1. New work: a short-lived branch from the latest default branch. Continuing a task or PR: its branch. Never push to the default branch.
-2. Never discard uncommitted work. Commit only the task's changes.
-3. Commit, push, and open or update the PR without asking. Ask before force-pushing.
-4. Keep the PR description short: what changed, what you ran to check it and what you saw, what you did not check and why, and any tests or config you changed.
+1. New work: a short-lived branch from the latest default branch. Continuing a task or PR: its branch. Never push directly to the default branch.
+2. Never discard uncommitted work. Commit only the task's changes. Ask before force-pushing.
+3. When opening or updating a PR, keep the description short: what changed, what you ran to verify it and what you saw, what you did not check and why, and any tests or config you changed.
 
-## Merging
+## Autonomous PRs and merging
 
-1. Merge the PRs you opened for a task, and those the user asks you to, without asking. No others.
-2. Merge once CI on the PR has passed (without CI, once the PR is open). If the default branch moved on since, do not merge it into the PR branch or wait for CI again: merge as long as the host shows no conflicts.
-3. On a conflict, merge the latest default branch into the PR branch (do not rebase: that needs a force-push), keep what both sides meant, run the tests related to the conflicting files, push, and merge. Never drop a side to make a conflict go away. If both changed the same behavior differently and you cannot tell which is right, ask the user.
-4. If the host will not merge until required checks pass on the new commit, or until the branch is up to date, do what it asks, then merge. Never bypass branch protection or required checks.
-5. If CI fails, fix it on the PR branch and push (Verification 6).
-6. Do not merge, and tell the user instead, if a person requested changes or left unresolved comments, or the PR deletes a flaky test.
-7. Use the repo's merge method (squash, merge commit, or rebase).
-
-## Subagents
-
-Spawn none unless the user asks.
+1. Order of work: implement while running related tests, verify the change once (Verification 1), then commit, push, open or update the PR, and merge it without asking. For follow-up fixes on an open PR, make the change, run the related tests, commit, and push.
+2. Merge only the PRs you opened for the task and those the user asks you to merge. No others.
+3. Merge once CI on the PR has passed (without CI, once the PR is open). If the default branch moved on since, do not merge it into the PR branch or wait for CI again: merge as long as the host shows no conflicts.
+4. On a conflict, merge the latest default branch into the PR branch (do not rebase: that needs a force-push), keep what both sides meant, run the tests related to the conflicting files, push, and merge. Never drop a side to make a conflict go away. If both changed the same behavior differently and you cannot tell which is right, ask the user.
+5. If the host will not merge until required checks pass on the new commit, or until the branch is up to date, do what it asks, then merge. Never bypass branch protection or required checks.
+6. If CI fails, fix it on the PR branch and push (Verification 6).
+7. Do not merge, and tell the user instead, if a person requested changes or left unresolved comments, or the PR deletes a flaky test.
+8. Use the repo's merge method (squash, merge commit, or rebase).
 
 ## Rust
 
@@ -65,7 +52,7 @@ Spawn none unless the user asks.
 4. Put behavior tests in `tests/` against the public API or the built binary. Use `proptest` for property tests.
 5. Make states that must never happen unrepresentable: enums for states and newtypes for validated values, instead of flags and runtime checks.
 6. Do not add `#[ignore]` to get past a failing test.
-<!-- END Lim_claude -->
+<!-- END lim_agent -->
 
 ## Editor
 
