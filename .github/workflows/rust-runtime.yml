@@ -162,7 +162,7 @@ jobs:
               [ "$tries" -lt 300 ] || { echo "gnome-keyring never took org.freedesktop.secrets" >&2; exit 1; }
               sleep 0.1
             done
-            cargo nextest run --workspace --run-ignored only -E "kind(lib) & test(real_keychain)"'
+            cargo nextest run -j 1 --workspace --run-ignored only -E "kind(lib) & test(real_keychain)"'
       # Which of the catalog goes to the CPU, asked of Mesa's llvmpipe in place
       # of a GPU: looks, grades and transitions stay on the GPU.
       - name: Test what the catalog sends to the CPU
@@ -363,7 +363,7 @@ jobs:
       - name: Test the system keychain
         if: ${{ !cancelled() }}
         shell: pwsh
-        run: cargo nextest run -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerf-sidecar -p kerf-engine -p kerf-bridge --run-ignored only -E 'package(kerf-bridge) & kind(lib) & test(real_keychain)'
+        run: cargo nextest run -j 1 -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerf-sidecar -p kerf-engine -p kerf-bridge --run-ignored only -E 'package(kerf-bridge) & kind(lib) & test(real_keychain)'
       # The editor's bridge starts kerfd and edits through the pipe beside
       # another client. On Windows it also fails on any access violation,
       # handled or not; it runs a few times, since a crash once came and
@@ -501,7 +501,7 @@ jobs:
       # Asked of the whole workspace, so the tests built above are the ones
       # run and nothing is built again.
       - name: Test the system keychain
-        run: cargo nextest run --workspace --run-ignored only -E 'kind(lib) & test(real_keychain)'
+        run: cargo nextest run -j 1 --workspace --run-ignored only -E 'kind(lib) & test(real_keychain)'
 
   # The one check main's ruleset requires, so it has to run however the others
   # end: a job skipped for want of a success counts as passed. It fails unless
