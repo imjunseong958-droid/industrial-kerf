@@ -19,7 +19,7 @@ runs:
       id: apt
       shell: bash
       run: |
-        packages="libclang-dev libasound2-dev \
+        packages="libclang-dev libasound2-dev mold \
           libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev \
           libx11-xcb-dev libfontconfig-dev libfreetype-dev libvulkan1 libvulkan-dev \
           mesa-vulkan-drivers xvfb xauth fonts-dejavu-core gnome-keyring dbus-daemon"
@@ -86,4 +86,5 @@ runs:
         echo "$root/bin" >> "$GITHUB_PATH"
         echo "FFMPEG_DIR=$root" >> "$GITHUB_ENV"
         echo "LD_LIBRARY_PATH=$root/lib" >> "$GITHUB_ENV"
+        echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
         LD_LIBRARY_PATH="$root/lib" "$root/bin/ffmpeg" -hide_banner -version | head -n 1

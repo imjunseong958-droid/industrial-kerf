@@ -112,12 +112,15 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
       - uses: ./.github/actions/linux-setup
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       # Caches the registry and dependency builds, keyed on Cargo.lock.
-      # Workspace crates, the EffectCraft ones included, rebuild each run.
-      # Only main saves: a pull request's own cache would serve only that
-      # pull request, so pull requests restore main's. The editor job of a
-      # system builds a part of what its test job builds, so it restores
-      # that job's cache and saves none.
+      # Workspace crates rebuild each run. Only main saves: a pull request's
+      # own cache would serve only that pull request, so pull requests restore
+      # main's. The editor jobs keep caches of their own because apps/kerf-editor
+      # is a separate workspace with its own lock file and GPUI/preserve_order
+      # dependency tree.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: linux
@@ -125,9 +128,11 @@ jobs:
       # Built in a step of its own, so the run's page says how long the
       # build took and how long the tests did.
       - name: Build workspace tests
-        run: cargo test --workspace --no-run
+        run: cargo nextest run --workspace --no-run
       - name: Test workspace
-        run: cargo test --workspace
+        run: |
+          cargo nextest run --workspace --no-fail-fast
+          cargo test --workspace --doc
       # The real store API keys and the Kerf Cloud token go to, which every
       # other test replaces with one in memory: here the Secret Service,
       # gnome-keyring on a session bus of its own, its login keyring unlocked
@@ -157,7 +162,7 @@ jobs:
               [ "$tries" -lt 300 ] || { echo "gnome-keyring never took org.freedesktop.secrets" >&2; exit 1; }
               sleep 0.1
             done
-            cargo test --workspace --lib real_keychain -- --ignored'
+            cargo nextest run --workspace --run-ignored only -E "kind(lib) & test(real_keychain)"'
       # Which of the catalog goes to the CPU, asked of Mesa's llvmpipe in place
       # of a GPU: looks, grades and transitions stay on the GPU.
       - name: Test what the catalog sends to the CPU
@@ -244,16 +249,27 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
       - uses: ./.github/actions/linux-setup
+      # The editor has its own Cargo.lock and builds GPUI (plus preserve_order
+      # variants of shared crates), so give it its own target directory and
+      # cache entry rather than cold-building GPUI against the root workspace
+      # cache. kerfd stays in the root target/debug where media.rs and KERFD_BIN
+      # expect it.
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: linux
-          save-if: false
+          workspaces: |
+            . -> target
+            apps/kerf-editor -> target
+          shared-key: linux-editor
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # --locked: each of the two lock files, the repository's and the editor's,
       # has to be what its manifests ask for. Without it cargo writes a lock
       # that is behind afresh and the build passes, which is how the editor's
       # went without the OpenCL crates for four pull requests.
       - name: Build the editor and the daemon
-        run: cargo build --locked -p kerf-runtime --bin kerfd && cargo build --locked --manifest-path apps/kerf-editor/Cargo.toml
+        run: |
+          cargo build --locked -p kerf-runtime --bin kerfd
+          CARGO_TARGET_DIR="${{ github.workspace }}/apps/kerf-editor/target" \
+            cargo build --locked --manifest-path apps/kerf-editor/Cargo.toml
       # It has to open its window and quit on its own when asked to. Xvfb
       # needs the Composite extension, or the editor's Vulkan frames come
       # out black.
@@ -263,7 +279,7 @@ jobs:
           KERFD_BIN: ${{ github.workspace }}/target/debug/kerfd
         run: |
           xvfb-run -a -s "-screen 0 1600x1000x24 +extension Composite" \
-            target/debug/kerf-editor --settings-dir "$RUNNER_TEMP/editor-settings" \
+            apps/kerf-editor/target/debug/kerf-editor --settings-dir "$RUNNER_TEMP/editor-settings" \
             --screenshot "$RUNNER_TEMP/editor-start.png" --quit-after-ms 5000
           test -s "$RUNNER_TEMP/editor-start.png"
       # And on a project with a cut: it starts kerfd for it, which keeps the
@@ -283,7 +299,7 @@ jobs:
             'sequence main rate=24 size=1280x720' '  track V1 video' \
             '    clip one media=a src=0f at=0f dur=72f' > "$project/project.kerf"
           xvfb-run -a -s "-screen 0 1600x1000x24 +extension Composite" \
-            target/debug/kerf-editor "$project" --quit-after-ms 8000
+            apps/kerf-editor/target/debug/kerf-editor "$project" --quit-after-ms 8000
           test -f "$project/.kerf-runtime.checkpoint.json"
       # And with that project's window closed as a window manager closes it
       # for the title bar's button, which --quit-after-ms never goes through:
@@ -298,10 +314,14 @@ jobs:
           KERF_EDITOR_PREFS: ${{ runner.temp }}/editor-prefs/editor.json
         run: |
           xvfb-run -a -s "-screen 0 1600x1000x24 +extension Composite" \
-            scripts/smoke-editor-close.sh target/debug/kerf-editor "$RUNNER_TEMP/smoke-project"
+            scripts/smoke-editor-close.sh apps/kerf-editor/target/debug/kerf-editor "$RUNNER_TEMP/smoke-project"
       - name: Lint the editor
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/apps/kerf-editor/target
         run: cargo clippy --manifest-path apps/kerf-editor/Cargo.toml --workspace --all-targets -- -D warnings
       - name: Test the editor
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/apps/kerf-editor/target
         run: cargo test --manifest-path apps/kerf-editor/Cargo.toml --workspace
 
   windows-runtime:
@@ -314,62 +334,36 @@ jobs:
       # The release rust-toolchain.toml names, with clippy and rustfmt.
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
-      # kerf-runtime reaches libav through kerf-engine and kerf-compose
-      # (ffmpeg-sys-next), which needs FFmpeg's headers and import libraries
-      # and libclang for bindgen. The runner has LLVM but no FFmpeg, so take
-      # a pinned shared build; its DLLs go on PATH for the tests. The build the
-      # Windows package carries (package.yml), so that is what is tested.
-      # Kept in the Actions cache, as on Linux, and fetched with retries over
-      # several minutes only when it is not there.
-      - uses: actions/cache@v6
+      - uses: ./.github/actions/windows-setup
+      - uses: taiki-e/install-action@v2
         with:
-          path: ${{ runner.temp }}/ffmpeg-archive
-          key: ffmpeg-n9.0.2-17-g2a571b6068-win64-gpl-shared-9.0
-      - name: Install FFmpeg
-        shell: pwsh
-        run: |
-          $build = 'autobuild-2026-09-30-13-08'
-          $name = 'ffmpeg-n9.0.2-17-g2a571b6068-win64-gpl-shared-9.0'
-          $sha256 = '3da6c7b60bb9ccd73ec5b5e815ba804a0879eb362ba0e3beebce50174c022696'
-          $folder = New-Item -ItemType Directory -Force -Path (Join-Path $env:RUNNER_TEMP 'ffmpeg-archive')
-          $archive = Join-Path $folder "$name.zip"
-          $target = Join-Path $env:RUNNER_TEMP 'ffmpeg'
-          if (-not (Test-Path $archive)) {
-            Invoke-WebRequest "https://github.com/BtbN/FFmpeg-Builds/releases/download/$build/$name.zip" -OutFile $archive -MaximumRetryCount 8 -RetryIntervalSec 30
-          }
-          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $sha256) { throw "FFmpeg $name archive does not match its checksum" }
-          7z x $archive "-o$target" | Out-Null
-          $root = (Get-ChildItem $target -Directory | Select-Object -First 1).FullName
-          "FFMPEG_DIR=$root" >> $env:GITHUB_ENV
-          "$root\bin" >> $env:GITHUB_PATH
-          $llvm = 'C:\Program Files\LLVM\bin'
-          if (-not (Test-Path "$llvm\libclang.dll")) { throw "libclang.dll not found in $llvm" }
-          "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+          tool: cargo-nextest
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: windows-runtime
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The kernel and the durable runtime against Windows paths, line
-      # endings, and processes. The runtime's integration tests start real
-      # kerfd daemons and reach them over the named pipe.
-      - name: Test kernel and interchange
-        run: cargo test -p kerf-model -p kerf-lang -p kerf-interchange
-      - name: Test durable runtime
-        run: cargo test -p kerf-runtime --all-targets
-      # Sidecars run in job objects, which end them with kerfd.
-      - name: Test sidecar supervision
-        run: cargo test -p kerf-sidecar && cargo test -p kerf-engine --lib "sidecar::"
-      # The editor steps run even when a test above failed, so the editor
-      # and the bridge it links are built regardless.
-      # --locked, as linux-editor has it: a lock file that is behind fails.
-      - name: Build the editor and the daemon
-        if: ${{ !cancelled() }}
-        run: cargo build --locked -p kerf-runtime --bin kerfd && cargo build --locked --manifest-path apps/kerf-editor/Cargo.toml
+      # Build kerfd and every Windows-tested package together once so shared
+      # crates such as kerf-compose are not recompiled across separate `-p`
+      # feature sets.
+      - name: Build daemon and Windows tests
+        shell: pwsh
+        run: |
+          cargo build --locked -p kerf-runtime --bin kerfd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo nextest run --no-run -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerf-sidecar -p kerf-engine -p kerf-bridge
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # The kernel, durable runtime (starting real kerfd daemons over the named
+      # pipe), and sidecar supervision (job objects).
+      - name: Test kernel, runtime, and sidecars
+        shell: pwsh
+        run: cargo nextest run --no-fail-fast -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerf-sidecar -p kerf-engine -p kerf-bridge -E 'package(kerf-model) | package(kerf-lang) | package(kerf-interchange) | package(kerf-runtime) | package(kerf-sidecar) | (package(kerf-engine) & kind(lib) & test(sidecar::))'
       # The real store API keys and the Kerf Cloud token go to, which every
       # other test replaces with one in memory: here Credential Manager, which
       # also refuses a value over 1280 UTF-16 units.
       - name: Test the system keychain
         if: ${{ !cancelled() }}
-        run: cargo test -p kerf-bridge --lib real_keychain -- --ignored
+        shell: pwsh
+        run: cargo nextest run -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerf-sidecar -p kerf-engine -p kerf-bridge --run-ignored only -E 'package(kerf-bridge) & kind(lib) & test(real_keychain)'
       # The editor's bridge starts kerfd and edits through the pipe beside
       # another client. On Windows it also fails on any access violation,
       # handled or not; it runs a few times, since a crash once came and
@@ -377,9 +371,10 @@ jobs:
       - name: Test editor connection to kerfd
         if: ${{ !cancelled() }}
         timeout-minutes: 10
+        shell: pwsh
         run: |
           for ($run = 1; $run -le 5; $run++) {
-            cargo test -q -p kerf-bridge --test connection -- --nocapture
+            cargo nextest run --no-capture -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerf-sidecar -p kerf-engine -p kerf-bridge -E 'package(kerf-bridge) & binary(connection)'
             if ($LASTEXITCODE -ne 0) { "failed on run $run"; exit 1 }
           }
       # Clippy as linux-lint runs it, for what only Windows compiles and so
@@ -387,14 +382,33 @@ jobs:
       # handler's exception filter, and test helpers left unused once their
       # cfg(unix) tests drop out. Last, so a lint failure skips no test, and
       # run whatever the tests did, so a failing test does not hide the lint.
-      # Of the builds above it reuses only the build scripts and proc macros,
-      # as it would anywhere in the job, so where it goes saves no time. The
-      # dependencies it checks afresh each run until main saves a new cache,
-      # which it does only after a change to Cargo.lock, a manifest or the
-      # toolchain (an entry is never overwritten); from then on it keeps them.
       - name: Lint workspace
         if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets --no-deps -- -D warnings
+
+  windows-editor:
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' }}
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+      # The release rust-toolchain.toml names, with clippy and rustfmt.
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: ./.github/actions/windows-setup
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/kerf-editor -> target
+          shared-key: windows-editor
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Built beside windows-runtime so the editor and its GPUI cache do not
+      # block or cold-rebuild inside the runtime tests. kerfd is built with
+      # --locked in windows-runtime.
+      - name: Build the editor
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}\apps\kerf-editor\target
+        run: cargo build --locked --manifest-path apps/kerf-editor/Cargo.toml
 
   macos-editor:
     needs: changes
@@ -421,13 +435,16 @@ jobs:
           echo "PKG_CONFIG_PATH=$ffmpeg_prefix/lib/pkgconfig" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: macos
-          save-if: false
+          workspaces: apps/kerf-editor -> target
+          shared-key: macos-editor
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Only what Linux cannot show: the editor against Homebrew's libav,
-      # drawn with GPUI's Metal renderer, and the daemon beside it.
+      # drawn with GPUI's Metal renderer (macos-workspace builds kerfd).
       # --locked, as linux-editor has it: a lock file that is behind fails.
-      - name: Build the editor and the daemon
-        run: cargo build --locked -p kerf-runtime --bin kerfd && cargo build --locked --manifest-path apps/kerf-editor/Cargo.toml
+      - name: Build the editor
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/apps/kerf-editor/target
+        run: cargo build --locked --manifest-path apps/kerf-editor/Cargo.toml
 
   macos-workspace:
     needs: changes
@@ -443,6 +460,9 @@ jobs:
       # The release rust-toolchain.toml names, with clippy and rustfmt.
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       # Homebrew's current FFmpeg, as developers and scripts/install-kerf-local.sh
       # build against; ffmpeg-next 9 binds it.
       - name: Install native media dependencies
@@ -461,21 +481,27 @@ jobs:
       # parity tests run somewhere other than a developer's Mac. "kerf-gpu: no
       # usable GPU" in this step's log means they skipped.
       - name: Build workspace tests
-        run: cargo test --workspace --no-run
+        run: cargo nextest run --workspace --no-run
       # The runner's sound device is a virtual one that stops asking for
       # sound for up to a second at a time. With the stats on, a playback test
       # that fails says what its device and clock did (the lines are part of
       # a test's own output, so a passing test shows none).
+      # tests/compose stays under `cargo test` so its Metal GPU parity tests
+      # share one device and compile WGSL pipelines once per process; every
+      # other binary runs across cores under nextest.
       - name: Test workspace
         env:
           KERF_PLAYBACK_STATS: "1"
-        run: cargo test --workspace
+        run: |
+          cargo nextest run --workspace --no-fail-fast -E 'not (package(kerf-compose) & binary(compose))'
+          cargo test --workspace --test compose
+          cargo test --workspace --doc
       # The real store API keys and the Kerf Cloud token go to, which every
       # other test replaces with one in memory: here the login keychain.
       # Asked of the whole workspace, so the tests built above are the ones
       # run and nothing is built again.
       - name: Test the system keychain
-        run: cargo test --workspace --lib real_keychain -- --ignored
+        run: cargo nextest run --workspace --run-ignored only -E 'kind(lib) & test(real_keychain)'
 
   # The one check main's ruleset requires, so it has to run however the others
   # end: a job skipped for want of a success counts as passed. It fails unless
@@ -490,6 +516,7 @@ jobs:
       - deny
       - linux-editor
       - windows-runtime
+      - windows-editor
       - macos-editor
       - macos-workspace
     runs-on: ubuntu-26.04

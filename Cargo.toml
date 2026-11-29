@@ -162,3 +162,16 @@ opt-level = 3
 [profile.dev.package.kerf-track]
 opt-level = 3
 
+# FilmCraft's CPU renderer, effects/transitions, and XPBD world solver run
+# per-pixel and per-substep loops during live preview and CPU/GPU parity tests.
+[profile.dev.package.kerf-draw]
+opt-level = 2
+
+[profile.dev.package.kerf-fx]
+opt-level = 2
+
+[profile.dev.package.kerf-sim]
+opt-level = 2
+
+[profile.dev.package.kerf-compose]
+opt-level = 2
