@@ -15,6 +15,7 @@ struct U {
     to_u: vec4<f32>,
     to_v: vec4<f32>,
     bevel: vec4<f32>,  // how wide its bevel is and how deep the solid, in the pixels the picture is read at; 1 if round; `Plane::stretch`
+    depth_at: vec4<u32>, // depth tile x origin (`first_col`), unused, unused, unused
 };
 
 struct Light {
@@ -278,20 +279,26 @@ fn mesh_ray_hit(m: u32, start: vec3<f32>, way: vec3<f32>, reach: f32) -> bool {
 }
 
 // `Scene::gets_through`.
-fn gets_through(at: vec3<f32>, way: vec3<f32>, reach: f32, shadow: f32) -> f32 {
+fn gets_through(at: vec3<f32>, way: vec3<f32>, reach: f32, shadow: f32, clip_id: u32) -> f32 {
     if shadow <= 0.0 {
         return 1.0;
     }
     var through = 1.0;
     for (var index = 0u; index < scene.counts.y; index++) {
-        if casters[index].what.x != u.what.x {
+        if casters[index].what.x != clip_id {
             through *= lets_through(index, at, way, reach);
+            if through <= 0.0 {
+                return 1.0 - shadow;
+            }
         }
     }
     for (var m = 0u; m < scene.counts.z; m++) {
         let base = scene.counts.w + m * 4u;
-        if tables[base] != u.what.x && mesh_ray_hit(m, at, way, reach) {
+        if tables[base] != clip_id && mesh_ray_hit(m, at, way, reach) {
             through *= 1.0 - floats[tables[base + 3u]];
+            if through <= 0.0 {
+                return 1.0 - shadow;
+            }
         }
     }
     return 1.0 - shadow * (1.0 - through);
@@ -454,13 +461,13 @@ fn mean_through(a: Across, index: u32, summed: bool) -> f32 {
 
 // The mean of what gets past several casters along each ray. The room for this many numbers costs
 // enough at each pixel that it is made only where it is needed.
-fn mean_through_all(a: Across, around: array<vec4<f32>, 4>) -> f32 {
+fn mean_through_all(a: Across, around: array<vec4<f32>, 4>, clip_id: u32) -> f32 {
     var through: array<f32, 32>;
     for (var ray = 0u; ray < RAYS; ray++) {
         through[ray] = 1.0;
     }
     for (var index = 0u; index < scene.counts.y; index++) {
-        if casters[index].what.x == u.what.x {
+        if casters[index].what.x == clip_id {
             continue;
         }
         let summed = is_summed(index);
@@ -488,6 +495,7 @@ fn gets_through_across(
     shadow: f32,
     point: bool,
     toward: vec3<f32>,
+    clip_id: u32,
 ) -> f32 {
     if shadow <= 0.0 {
         return 1.0;
@@ -505,7 +513,7 @@ fn gets_through_across(
     var one = 0u;
     var one_summed = false;
     for (var index = 0u; index < scene.counts.y; index++) {
-        if casters[index].what.x == u.what.x {
+        if casters[index].what.x == clip_id {
             continue;
         }
         let summed = is_summed(index);
@@ -530,7 +538,7 @@ fn gets_through_across(
         }
         if some > 0u {
             for (var index = 0u; index < scene.counts.y; index++) {
-                if casters[index].what.x == u.what.x {
+                if casters[index].what.x == clip_id {
                     continue;
                 }
                 let summed = is_summed(index);
@@ -543,13 +551,67 @@ fn gets_through_across(
                 }
             }
         }
+        // Conservative 4-plane beam frustum culling per mesh root AABB: skips all 32 rays
+        // whenever a mesh lies completely outside the circumscribed square cone of the light.
+        var n0 = cross(around[0].xyz, around[1].xyz);
+        if dot(way, n0) < 0.0 { n0 = -n0; }
+        var n1 = cross(around[1].xyz, around[2].xyz);
+        if dot(way, n1) < 0.0 { n1 = -n1; }
+        var n2 = cross(around[2].xyz, around[3].xyz);
+        if dot(way, n2) < 0.0 { n2 = -n2; }
+        var n3 = cross(around[3].xyz, around[0].xyz);
+        if dot(way, n3) < 0.0 { n3 = -n3; }
+        let beam_ok = dot(way, n0) > 1e-5
+            && dot(way, n1) > 1e-5
+            && dot(way, n2) > 1e-5
+            && dot(way, n3) > 1e-5;
+        let max_reach = max(max(around[0].w, around[1].w), max(around[2].w, around[3].w));
+        let max_reach2 = max_reach * max_reach;
         for (var m = 0u; m < scene.counts.z; m++) {
             let base = scene.counts.w + m * 4u;
-            if tables[base] == u.what.x {
+            if tables[base] == clip_id {
                 continue;
+            }
+            let box_count = tables[base + 2u];
+            if box_count == 0u {
+                continue;
+            }
+            if beam_ok {
+                let bi = tables[tables[base + 1u]];
+                let least = vec3(floats[bi], floats[bi + 1u], floats[bi + 2u]);
+                let most = vec3(floats[bi + 3u], floats[bi + 4u], floats[bi + 5u]);
+                let far_w = select(least, most, way >= vec3(0.0)) - a.at;
+                if dot(far_w, way) < -1e-4 {
+                    continue;
+                }
+                let far0 = select(least, most, n0 >= vec3(0.0)) - a.at;
+                if dot(far0, n0) < -1e-4 {
+                    continue;
+                }
+                let far1 = select(least, most, n1 >= vec3(0.0)) - a.at;
+                if dot(far1, n1) < -1e-4 {
+                    continue;
+                }
+                let far2 = select(least, most, n2 >= vec3(0.0)) - a.at;
+                if dot(far2, n2) < -1e-4 {
+                    continue;
+                }
+                let far3 = select(least, most, n3 >= vec3(0.0)) - a.at;
+                if dot(far3, n3) < -1e-4 {
+                    continue;
+                }
+                if point {
+                    let near_p = clamp(a.at, least, most) - a.at;
+                    if dot(near_p, near_p) > max_reach2 {
+                        continue;
+                    }
+                }
             }
             let keep_m = 1.0 - floats[tables[base + 3u]];
             for (var ray = 0u; ray < RAYS; ray++) {
+                if per_ray[ray] <= 0.0 {
+                    continue;
+                }
                 let r = nth_ray(a, ray);
                 if mesh_ray_hit(m, a.at, r.xyz, r.w) {
                     per_ray[ray] *= keep_m;
@@ -566,7 +628,7 @@ fn gets_through_across(
         if some == 1u {
             through = mean_through(a, one, one_summed);
         } else {
-            through = mean_through_all(a, around);
+            through = mean_through_all(a, around, clip_id);
         }
     }
     return 1.0 - shadow * (1.0 - all_alike * through);
@@ -601,7 +663,7 @@ fn table_toward(start: u32, normal: vec3<f32>) -> vec3<f32> {
 }
 
 // `Scene::lit_by`, with what comes of no lights at all left to whoever asks.
-fn lit(at: vec3<f32>, normal: vec3<f32>, outside: bool) -> vec3<f32> {
+fn lit(at: vec3<f32>, normal: vec3<f32>, outside: bool, clip_id: u32) -> vec3<f32> {
     var sum = vec3(0.0);
     for (var index = 0u; index < scene.counts.x; index++) {
         let kind = scene.lights[index].what.x;
@@ -622,9 +684,9 @@ fn lit(at: vec3<f32>, normal: vec3<f32>, outside: bool) -> vec3<f32> {
             let reach = sqrt(dot(to, to));
             var through: f32;
             if radius > 0.0 {
-                through = gets_through_across(at, way, radius, radius / max(reach, 1e-12), shadow, true, to);
+                through = gets_through_across(at, way, radius, radius / max(reach, 1e-12), shadow, true, to, clip_id);
             } else {
-                through = gets_through(at, way, reach, shadow);
+                through = gets_through(at, way, reach, shadow, clip_id);
             }
             sum += color * facing * through;
         } else if kind == DIRECTIONAL {
@@ -638,9 +700,9 @@ fn lit(at: vec3<f32>, normal: vec3<f32>, outside: bool) -> vec3<f32> {
             }
             var through: f32;
             if spread > 0.0 {
-                through = gets_through_across(at, back, spread, spread, shadow, false, back);
+                through = gets_through_across(at, back, spread, spread, shadow, false, back, clip_id);
             } else {
-                through = gets_through(at, back, FAR, shadow);
+                through = gets_through(at, back, FAR, shadow, clip_id);
             }
             sum += color * facing * through;
         } else if scene.lights[index].what.z != 0u {
@@ -657,7 +719,7 @@ fn put(id: vec2<u32>, color: vec4<f32>, depth: f32) {
     let p = vec2<i32>(id);
     textureStore(dst, p, color);
     if u.what.y != 0u {
-        textureStore(depth_out, p + vec2(0, i32(u.what.z)), vec4(depth, 0.0, 0.0, 0.0));
+        textureStore(depth_out, p + vec2(i32(u.depth_at.x), i32(u.what.z)), vec4(depth, 0.0, 0.0, 0.0));
     }
 }
 
@@ -683,7 +745,7 @@ fn flat(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     if scene.counts.x > 0u {
-        let light = lit(met.hit, u.normal.xyz, false);
+        let light = lit(met.hit, u.normal.xyz, false, u.what.x);
         color = vec4(color.rgb * light, color.a);
     }
     put(id.xy, color, met.ahead);
@@ -865,7 +927,7 @@ fn solid(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         var light = vec3(1.0);
         if scene.counts.x > 0u {
-            light = lit(hit, facing, true);
+            light = lit(hit, facing, true, u.what.x);
         }
         sum += color.rgb / color.a * light * more;
         covered = reached;
@@ -884,22 +946,42 @@ fn solid(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 // Deferred G-buffer lighting, soft/hard shadows (planes + mesh BVHs), and environment IBL for 3D
-// meshes. `src` holds premultiplied linear albedo (RGBA32F); `distance` holds `(nx, ny, nz, tag)`
-// in RGBA32F (`tag >= NO_DEPTH * 0.5` for background, `tag > 0` for lit pixel at depth `tag`,
-// `tag < 0` for unlit/own-color pixel at depth `-tag`).
+// meshes. `src` holds tight-cropped premultiplied linear albedo (RGBA32F); `distance` holds
+// tight-cropped `(nx, ny, nz, tag)` in RGBA32F (`tag >= NO_DEPTH * 0.5` for background, `tag > 0`
+// for lit pixel at depth `tag`, `tag < 0` for unlit/own-color pixel at depth `-tag`), anchored at
+// canvas origin `(u.crop.x, u.crop.y)` with crop extent `(u.size.z, u.size.w)`.
+// When `u.what.x == 0xffffffffu`, multiple opaque meshes are batched into a single Z-buffered
+// G-buffer where `src.a` packs `(clip_id << 3) | hits` (`hits` in `1..=4`, `alpha = hits * 0.25`).
 @compute @workgroup_size(16, 16)
 fn gbuffer(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= u.size.x || id.y >= u.size.y {
         return;
     }
-    let p = vec2<i32>(id.xy);
-    var color = textureLoad(src, p, 0);
-    let g = textureLoad(distance, p, 0);
-    let ahead = abs(g.w);
-    if color.a <= 0.0 || ahead >= NO_DEPTH * 0.5 {
+    let lx = i32(id.x) - i32(u.crop.x);
+    let ly = i32(id.y) - i32(u.crop.y);
+    if lx < 0 || ly < 0 || lx >= i32(u.size.z) || ly >= i32(u.size.w) {
         put(id.xy, vec4(0.0), NO_DEPTH);
         return;
     }
+    let lp = vec2<i32>(lx, ly);
+    var color = textureLoad(src, lp, 0);
+    let g = textureLoad(distance, lp, 0);
+    let ahead = abs(g.w);
+    var clip_id = u.what.x;
+    var alpha = color.a;
+    if u.what.x == 0xffffffffu {
+        let packed = u32(floor(color.a + 0.5));
+        if packed == 0u || ahead >= NO_DEPTH * 0.5 {
+            put(id.xy, vec4(0.0), NO_DEPTH);
+            return;
+        }
+        clip_id = packed >> 3u;
+        alpha = f32(packed & 7u) * 0.25;
+    } else if alpha <= 0.0 || ahead >= NO_DEPTH * 0.5 {
+        put(id.xy, vec4(0.0), NO_DEPTH);
+        return;
+    }
+    var rgb = color.rgb;
     if scene.counts.x > 0u && g.w > 0.0 {
         let place = vec2<f32>(id.xy) + 0.5;
         let ray = scene.right.xyz * (place.x - scene.down.w)
@@ -907,8 +989,8 @@ fn gbuffer(@builtin(global_invocation_id) id: vec3<u32>) {
             + scene.forward.xyz * scene.right.w;
         let hit = ray * (ahead / max(scene.right.w, 1e-12));
         let normal = unit(g.xyz);
-        let light = lit(hit, normal, true);
-        color = vec4(color.rgb * light, color.a);
+        let light = lit(hit, normal, true, clip_id);
+        rgb = rgb * light;
     }
-    put(id.xy, color, ahead);
+    put(id.xy, vec4(rgb, alpha), ahead);
 }

@@ -122,140 +122,264 @@ fn box_support_depth(
     (-dist, deepest)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BodyAabb {
+    index: usize,
+    min: Vec3,
+    max: Vec3,
+}
+
+#[inline]
+fn finite_aabb(index: usize, body: &RigidBody) -> Option<BodyAabb> {
+    let t = body.pose.trans;
+    match body.collider {
+        Collider::Sphere { radius } => Some(BodyAabb {
+            index,
+            min: [t[0] - radius, t[1] - radius, t[2] - radius],
+            max: [t[0] + radius, t[1] + radius, t[2] + radius],
+        }),
+        Collider::Box { half_extents } => {
+            let [ax, ay, az] = body.pose.rot.to_basis();
+            let ex = [0, 1, 2].map(|k| {
+                ax[k].abs() * half_extents[0]
+                    + ay[k].abs() * half_extents[1]
+                    + az[k].abs() * half_extents[2]
+            });
+            Some(BodyAabb {
+                index,
+                min: [t[0] - ex[0], t[1] - ex[1], t[2] - ex[2]],
+                max: [t[0] + ex[0], t[1] + ex[1], t[2] + ex[2]],
+            })
+        }
+        Collider::Plane { .. } => None,
+    }
+}
+
+/// Exact narrowphase contact test between `bodies[i]` and `bodies[j]` (`i < j`).
+fn test_pair(bodies: &[RigidBody], i: usize, j: usize) -> Option<Contact> {
+    let (a, b) = (&bodies[i], &bodies[j]);
+    if !a.is_dynamic() && !b.is_dynamic() {
+        return None;
+    }
+    match (a.collider, b.collider) {
+        (Collider::Sphere { radius: ra }, Collider::Sphere { radius: rb }) => {
+            let delta = sub(a.pose.trans, b.pose.trans);
+            let dist = norm(delta);
+            let sum = ra + rb;
+            if dist < sum {
+                let normal = if dist > 1e-12 {
+                    scale(delta, 1.0 / dist)
+                } else {
+                    [0.0, -1.0, 0.0]
+                };
+                let point = add(b.pose.trans, scale(normal, rb));
+                return Some(Contact {
+                    a: i,
+                    b: j,
+                    normal,
+                    penetration: sum - dist,
+                    point,
+                });
+            }
+        }
+        (Collider::Sphere { radius }, Collider::Plane { normal, offset }) => {
+            let dist = dot(a.pose.trans, normal) - offset;
+            if dist < radius {
+                let point = sub(a.pose.trans, scale(normal, dist));
+                return Some(Contact {
+                    a: i,
+                    b: j,
+                    normal,
+                    penetration: radius - dist,
+                    point,
+                });
+            }
+        }
+        (Collider::Plane { normal, offset }, Collider::Sphere { radius }) => {
+            let dist = dot(b.pose.trans, normal) - offset;
+            if dist < radius {
+                let point = sub(b.pose.trans, scale(normal, dist));
+                return Some(Contact {
+                    a: j,
+                    b: i,
+                    normal,
+                    penetration: radius - dist,
+                    point,
+                });
+            }
+        }
+        (Collider::Box { half_extents }, Collider::Plane { normal, offset }) => {
+            let (pen, point) = box_support_depth(a, half_extents, normal, offset);
+            if pen > 0.0 {
+                return Some(Contact {
+                    a: i,
+                    b: j,
+                    normal,
+                    penetration: pen,
+                    point,
+                });
+            }
+        }
+        (Collider::Plane { normal, offset }, Collider::Box { half_extents }) => {
+            let (pen, point) = box_support_depth(b, half_extents, normal, offset);
+            if pen > 0.0 {
+                return Some(Contact {
+                    a: j,
+                    b: i,
+                    normal,
+                    penetration: pen,
+                    point,
+                });
+            }
+        }
+        (Collider::Sphere { radius }, Collider::Box { half_extents }) => {
+            // Transform sphere center into box local frame.
+            let local = b.pose.inverse().apply_point(a.pose.trans);
+            let clamped = [
+                local[0].clamp(-half_extents[0], half_extents[0]),
+                local[1].clamp(-half_extents[1], half_extents[1]),
+                local[2].clamp(-half_extents[2], half_extents[2]),
+            ];
+            let world_closest = b.pose.apply_point(clamped);
+            let delta = sub(a.pose.trans, world_closest);
+            let dist = norm(delta);
+            if dist < radius {
+                let normal = if dist > 1e-12 {
+                    scale(delta, 1.0 / dist)
+                } else {
+                    [0.0, -1.0, 0.0]
+                };
+                return Some(Contact {
+                    a: i,
+                    b: j,
+                    normal,
+                    penetration: radius - dist,
+                    point: world_closest,
+                });
+            }
+        }
+        (Collider::Box { half_extents }, Collider::Sphere { radius }) => {
+            let local = a.pose.inverse().apply_point(b.pose.trans);
+            let clamped = [
+                local[0].clamp(-half_extents[0], half_extents[0]),
+                local[1].clamp(-half_extents[1], half_extents[1]),
+                local[2].clamp(-half_extents[2], half_extents[2]),
+            ];
+            let world_closest = a.pose.apply_point(clamped);
+            let delta = sub(b.pose.trans, world_closest);
+            let dist = norm(delta);
+            if dist < radius {
+                let normal = if dist > 1e-12 {
+                    scale(delta, 1.0 / dist)
+                } else {
+                    [0.0, -1.0, 0.0]
+                };
+                return Some(Contact {
+                    a: j,
+                    b: i,
+                    normal,
+                    penetration: radius - dist,
+                    point: world_closest,
+                });
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+/// Detect all rigid-body contacts using an exact 3D AABB **Sweep-and-Prune (SAP)** broadphase
+/// along the maximum-variance axis, with canonical `(min(a,b), max(a,b))` ordering so output is
+/// bit-for-bit identical to naive $O(N^2)$ all-pairs checking while scaling to $O(N \log N + k)$.
 fn detect_contacts(bodies: &[RigidBody]) -> Vec<Contact> {
     let mut contacts = Vec::new();
-    for i in 0..bodies.len() {
-        for j in (i + 1)..bodies.len() {
-            let (a, b) = (&bodies[i], &bodies[j]);
-            if !a.is_dynamic() && !b.is_dynamic() {
-                continue;
+    let mut planes = Vec::new();
+    let mut finites = Vec::with_capacity(bodies.len());
+    for (idx, body) in bodies.iter().enumerate() {
+        if let Some(aabb) = finite_aabb(idx, body) {
+            finites.push(aabb);
+        } else {
+            planes.push(idx);
+        }
+    }
+
+    // 1. Finite-vs-finite Sweep-and-Prune along maximum-variance center axis.
+    if finites.len() >= 2 {
+        let inv_n = 1.0 / finites.len() as f64;
+        let mut mean = [0.0f64; 3];
+        for b in &finites {
+            for k in 0..3 {
+                mean[k] += 0.5 * (b.min[k] + b.max[k]);
             }
-            match (a.collider, b.collider) {
-                (Collider::Sphere { radius: ra }, Collider::Sphere { radius: rb }) => {
-                    let delta = sub(a.pose.trans, b.pose.trans);
-                    let dist = norm(delta);
-                    let sum = ra + rb;
-                    if dist < sum {
-                        let normal = if dist > 1e-12 {
-                            scale(delta, 1.0 / dist)
-                        } else {
-                            [0.0, -1.0, 0.0]
-                        };
-                        let point = add(b.pose.trans, scale(normal, rb));
-                        contacts.push(Contact {
-                            a: i,
-                            b: j,
-                            normal,
-                            penetration: sum - dist,
-                            point,
-                        });
-                    }
+        }
+        for m in &mut mean {
+            *m *= inv_n;
+        }
+        let mut var = [0.0f64; 3];
+        for b in &finites {
+            for k in 0..3 {
+                let d = 0.5 * (b.min[k] + b.max[k]) - mean[k];
+                var[k] += d * d;
+            }
+        }
+        let axis = if var[0] >= var[1] && var[0] >= var[2] {
+            0
+        } else if var[1] >= var[2] {
+            1
+        } else {
+            2
+        };
+        let (other1, other2) = match axis {
+            0 => (1, 2),
+            1 => (0, 2),
+            _ => (0, 1),
+        };
+        finites.sort_by(|a, b| {
+            a.min[axis]
+                .total_cmp(&b.min[axis])
+                .then_with(|| a.index.cmp(&b.index))
+        });
+        for p in 0..finites.len() {
+            let a = finites[p];
+            for b in &finites[p + 1..] {
+                if b.min[axis] > a.max[axis] {
+                    break;
                 }
-                (Collider::Sphere { radius }, Collider::Plane { normal, offset }) => {
-                    let dist = dot(a.pose.trans, normal) - offset;
-                    if dist < radius {
-                        let point = sub(a.pose.trans, scale(normal, dist));
-                        contacts.push(Contact {
-                            a: i,
-                            b: j,
-                            normal,
-                            penetration: radius - dist,
-                            point,
-                        });
-                    }
+                if a.max[other1] < b.min[other1]
+                    || b.max[other1] < a.min[other1]
+                    || a.max[other2] < b.min[other2]
+                    || b.max[other2] < a.min[other2]
+                {
+                    continue;
                 }
-                (Collider::Plane { normal, offset }, Collider::Sphere { radius }) => {
-                    let dist = dot(b.pose.trans, normal) - offset;
-                    if dist < radius {
-                        let point = sub(b.pose.trans, scale(normal, dist));
-                        contacts.push(Contact {
-                            a: j,
-                            b: i,
-                            normal,
-                            penetration: radius - dist,
-                            point,
-                        });
-                    }
+                let (lo, hi) = if a.index < b.index {
+                    (a.index, b.index)
+                } else {
+                    (b.index, a.index)
+                };
+                if let Some(contact) = test_pair(bodies, lo, hi) {
+                    contacts.push(contact);
                 }
-                (Collider::Box { half_extents }, Collider::Plane { normal, offset }) => {
-                    let (pen, point) = box_support_depth(a, half_extents, normal, offset);
-                    if pen > 0.0 {
-                        contacts.push(Contact {
-                            a: i,
-                            b: j,
-                            normal,
-                            penetration: pen,
-                            point,
-                        });
-                    }
-                }
-                (Collider::Plane { normal, offset }, Collider::Box { half_extents }) => {
-                    let (pen, point) = box_support_depth(b, half_extents, normal, offset);
-                    if pen > 0.0 {
-                        contacts.push(Contact {
-                            a: j,
-                            b: i,
-                            normal,
-                            penetration: pen,
-                            point,
-                        });
-                    }
-                }
-                (Collider::Sphere { radius }, Collider::Box { half_extents }) => {
-                    // Transform sphere center into box local frame.
-                    let local = b.pose.inverse().apply_point(a.pose.trans);
-                    let clamped = [
-                        local[0].clamp(-half_extents[0], half_extents[0]),
-                        local[1].clamp(-half_extents[1], half_extents[1]),
-                        local[2].clamp(-half_extents[2], half_extents[2]),
-                    ];
-                    let world_closest = b.pose.apply_point(clamped);
-                    let delta = sub(a.pose.trans, world_closest);
-                    let dist = norm(delta);
-                    if dist < radius {
-                        let normal = if dist > 1e-12 {
-                            scale(delta, 1.0 / dist)
-                        } else {
-                            [0.0, -1.0, 0.0]
-                        };
-                        contacts.push(Contact {
-                            a: i,
-                            b: j,
-                            normal,
-                            penetration: radius - dist,
-                            point: world_closest,
-                        });
-                    }
-                }
-                (Collider::Box { half_extents }, Collider::Sphere { radius }) => {
-                    let local = a.pose.inverse().apply_point(b.pose.trans);
-                    let clamped = [
-                        local[0].clamp(-half_extents[0], half_extents[0]),
-                        local[1].clamp(-half_extents[1], half_extents[1]),
-                        local[2].clamp(-half_extents[2], half_extents[2]),
-                    ];
-                    let world_closest = a.pose.apply_point(clamped);
-                    let delta = sub(b.pose.trans, world_closest);
-                    let dist = norm(delta);
-                    if dist < radius {
-                        let normal = if dist > 1e-12 {
-                            scale(delta, 1.0 / dist)
-                        } else {
-                            [0.0, -1.0, 0.0]
-                        };
-                        contacts.push(Contact {
-                            a: j,
-                            b: i,
-                            normal,
-                            penetration: radius - dist,
-                            point: world_closest,
-                        });
-                    }
-                }
-                _ => {}
             }
         }
     }
+
+    // 2. Finite-vs-plane pairs (planes have unbounded extent).
+    for &p_idx in &planes {
+        for f in &finites {
+            let (lo, hi) = if f.index < p_idx {
+                (f.index, p_idx)
+            } else {
+                (p_idx, f.index)
+            };
+            if let Some(contact) = test_pair(bodies, lo, hi) {
+                contacts.push(contact);
+            }
+        }
+    }
+
+    // Canonical order matching `for i in 0..n { for j in i+1..n }` for bit-identical determinism.
+    contacts.sort_unstable_by_key(|c| (c.a.min(c.b), c.a.max(c.b)));
     contacts
 }
 
@@ -699,5 +823,85 @@ pub fn interpolate_state(a: &WorldState, b: &WorldState, alpha: f64) -> WorldSta
         bodies,
         particles,
         next_particle_id: b.next_particle_id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn detect_contacts_naive(bodies: &[RigidBody]) -> Vec<Contact> {
+        let mut contacts = Vec::new();
+        for i in 0..bodies.len() {
+            for j in (i + 1)..bodies.len() {
+                if let Some(c) = test_pair(bodies, i, j) {
+                    contacts.push(c);
+                }
+            }
+        }
+        contacts
+    }
+
+    #[test]
+    fn sap_broadphase_matches_naive_all_pairs_bit_for_bit() {
+        for seed in [1u64, 17, 42, 999] {
+            let mut bodies = Vec::with_capacity(204);
+            // Four boundary planes (floor + 3 walls).
+            bodies.push(RigidBody::static_plane([0.0, -1.0, 0.0], -2.0));
+            bodies.push(RigidBody::static_plane([1.0, 0.0, 0.0], -4.0));
+            bodies.push(RigidBody::static_plane([-1.0, 0.0, 0.0], -4.0));
+            bodies.push(RigidBody::static_plane([0.0, 0.0, 1.0], -4.0));
+            // 200 mixed dynamic & static spheres and rotated oriented boxes.
+            for id in 0..200u64 {
+                let x = (rand01(seed, id, 0) - 0.5) * 8.0;
+                let y = (rand01(seed, id, 1) - 0.5) * 4.4;
+                let z = (rand01(seed, id, 2) - 0.5) * 8.0;
+                let mut body = if id % 2 == 0 {
+                    let r = 0.08 + rand01(seed, id, 3) * 0.25;
+                    RigidBody::dynamic_sphere([x, y, z], [0.0; 3], r, 1.0)
+                } else {
+                    let half = [
+                        0.08 + rand01(seed, id, 3) * 0.2,
+                        0.08 + rand01(seed, id, 4) * 0.2,
+                        0.08 + rand01(seed, id, 5) * 0.2,
+                    ];
+                    let mut b = RigidBody::dynamic_box([x, y, z], [0.0; 3], half, 1.5);
+                    b.pose.rot = Quat::exp([
+                        (rand01(seed, id, 6) - 0.5) * 3.0,
+                        (rand01(seed, id, 7) - 0.5) * 3.0,
+                        (rand01(seed, id, 8) - 0.5) * 3.0,
+                    ]);
+                    b
+                };
+                if id % 11 == 0 {
+                    body.inv_mass = 0.0; // static obstacle
+                }
+                bodies.push(body);
+            }
+
+            let sap = detect_contacts(&bodies);
+            let naive = detect_contacts_naive(&bodies);
+            assert!(
+                !naive.is_empty(),
+                "expected contacts in dense 200-body scene for seed {seed}"
+            );
+            assert_eq!(sap.len(), naive.len(), "seed {seed} contact count mismatch");
+            for (k, (s, n)) in sap.iter().zip(&naive).enumerate() {
+                assert_eq!(
+                    (s.a, s.b),
+                    (n.a, n.b),
+                    "seed {seed} pair {k} order mismatch"
+                );
+                assert_eq!(
+                    s.penetration.to_bits(),
+                    n.penetration.to_bits(),
+                    "seed {seed} pair {k} penetration mismatch"
+                );
+                for axis in 0..3 {
+                    assert_eq!(s.normal[axis].to_bits(), n.normal[axis].to_bits());
+                    assert_eq!(s.point[axis].to_bits(), n.point[axis].to_bits());
+                }
+            }
+        }
     }
 }

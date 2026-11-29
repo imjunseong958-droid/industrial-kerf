@@ -353,15 +353,67 @@ impl Drawing {
     ) -> bool {
         let plan = &self.sequences[index];
         let (w, h) = output_size(plan.width, plan.height, scale);
-        if !gpu.fits(w, h) {
+        if !gpu.fits(w, h) || !self.gpu_can_draw_depth(gpu, plan, at, scale, angle) {
             return false;
         }
-        self.gpu_can_draw_depth(gpu, plan, at, scale, angle)
-            && plan
-                .tracks
-                .iter()
-                .filter(|track| track.drawn(angle))
-                .all(|track| self.gpu_can_draw_track(gpu, plan, track, at, scale))
+        let mut gpu_native = 0usize;
+        let mut cpu_fallback = 0usize;
+        for track in plan.tracks.iter().filter(|track| track.drawn(angle)) {
+            for (shown_idx, shown) in track.shown.iter().enumerate() {
+                if !shown.shows(at) {
+                    continue;
+                }
+                if track
+                    .pair_at(shown_idx, at)
+                    .is_some_and(|pair| transition_kernel(pair, at, (w, h), scale).is_none())
+                {
+                    return false;
+                }
+                if self.gpu_can_draw_clip(gpu, plan, shown, at, scale) {
+                    if !matches!(shown.plan.source, Source::Nothing) {
+                        gpu_native += 1;
+                    }
+                } else if self.gpu_can_fallback_clip(gpu, plan, shown, at, scale) {
+                    cpu_fallback += 1;
+                } else {
+                    return false;
+                }
+            }
+        }
+        // Keep single-clip CPU-only timelines on CPU (avoiding upload+readback overhead),
+        // while allowing hybrid GPU+CPU execution on multi-clip frames so one CPU-only effect
+        // does not demote an entire 4K/3D composition off the GPU.
+        cpu_fallback == 0 || gpu_native > 0
+    }
+
+    /// Whether a clip lacking a native GPU kernel (e.g. CPU-only effect or `retime=flow`) can be
+    /// rendered individually on CPU via [`Drawing::ready`] and uploaded once into a hybrid GPU
+    /// frame without demoting other GPU tracks.
+    fn gpu_can_fallback_clip(
+        &self,
+        gpu: &Gpu,
+        sequence: &SequencePlan,
+        shown: &Shown,
+        at: Time,
+        scale: f64,
+    ) -> bool {
+        let plan = &shown.plan;
+        if matches!(
+            plan.source,
+            Source::Adjustment | Source::Mesh | Source::Nothing
+        ) {
+            return false;
+        }
+        let time = plan.clip.time_at(at);
+        if self.nests_filmed(plan, time) {
+            return false;
+        }
+        let reach = self.gpu_reach(sequence, plan, at, scale);
+        let shape = self.gpu_shape(sequence, plan, at, scale, reach);
+        let past = shape.past.as_ref().map(frame_in);
+        let tall = past.map_or(f64::from(plan.size.1) * shape.source_per, |past| past.h);
+        let pad = border(plan, time, tall).map_or(0, |(width, _)| 2 * width.ceil() as usize);
+        gpu.fits(shape.source.0 + pad, shape.source.1 + pad)
     }
 
     /// Whether the kernels can draw what is in depth in this sequence at its time `at`. A camera's
@@ -387,7 +439,9 @@ impl Drawing {
             return true;
         }
         let (w, h) = output_size(plan.width, plan.height, scale);
-        if count > kerf_gpu::depth::MOST_LAYERS || !gpu.fits(w, h * count) {
+        // Chunked depth compositing handles arbitrarily many 3D clips in bounded VRAM as long as
+        // at least two stacked layer rows fit within the device's max 2D texture height.
+        if count >= 2 && !gpu.fits(w, h * 2) {
             return false;
         }
         if self.pass != Pass::Picture {
@@ -403,26 +457,6 @@ impl Drawing {
                 .find(|track| track.id.as_str() == wanted)
                 .and_then(|track| track.shown.iter().find(|shown| shown.shows(at)))
                 .is_none_or(|shown| self.gpu_can_draw_clip(gpu, plan, shown, at, scale))
-        })
-    }
-
-    fn gpu_can_draw_track(
-        &self,
-        gpu: &Gpu,
-        sequence: &SequencePlan,
-        track: &TrackPlan,
-        at: Time,
-        scale: f64,
-    ) -> bool {
-        let size = output_size(sequence.width, sequence.height, scale);
-        track.shown.iter().enumerate().all(|(index, shown)| {
-            if !shown.shows(at) {
-                return true;
-            }
-            track
-                .pair_at(index, at)
-                .is_none_or(|pair| transition_kernel(pair, at, size, scale).is_some())
-                && self.gpu_can_draw_clip(gpu, sequence, shown, at, scale)
         })
     }
 
@@ -469,12 +503,13 @@ impl Drawing {
         if matches!(plan.source, Source::Adjustment) && self.pass != Pass::Picture {
             return true;
         }
-        // A mesh with no post-raster masks/effects/wipe is shaded via the GPU deferred G-buffer
-        // kernel (`depth.wgsl::gbuffer`), including shadows (planes + mesh BVHs) and environment
-        // IBL. Meshes that also carry CPU-side masks/effects stay on CPU only when shadows or
-        // environment lights are active.
+        // A mesh is shaded via the GPU deferred G-buffer kernel (`depth.wgsl::gbuffer`), including
+        // shadows (planes + mesh BVHs), environment IBL, masks, reveal wipes, and any GPU-capable
+        // post-raster effects. Only meshes carrying a CPU-only effect under shadows/IBL stay on CPU.
         if matches!(plan.source, Source::Mesh) {
-            if self.pass != Pass::Picture || self.gpu_mesh_gbuffer_eligible(shown) {
+            if self.pass != Pass::Picture
+                || self.gpu_mesh_gbuffer_eligible(sequence, shown, at, scale)
+            {
                 return true;
             }
             let size = output_size(sequence.width, sequence.height, scale);
@@ -915,7 +950,7 @@ impl Drawing {
         let blend = self.blend(blend);
         let size = (canvas.w, canvas.h);
         if matches!(plan.source, Source::Mesh) {
-            if self.gpu_mesh_gbuffer_eligible(shown)
+            if self.gpu_mesh_gbuffer_eligible(sequence, shown, at, scale)
                 && let Some(depth) = depth.as_deref_mut()
             {
                 let Some((drawn, opacity)) =
@@ -1258,16 +1293,31 @@ impl Drawing {
     }
 
     /// True when a `Source::Mesh` clip can be shaded through the GPU deferred G-buffer pipeline
-    /// (`depth.wgsl::gbuffer`), offloading all lighting, shadows, and environment IBL onto the GPU.
-    fn gpu_mesh_gbuffer_eligible(&self, shown: &Shown) -> bool {
-        self.pass == Pass::Picture
-            && shown.plan.effects.is_empty()
-            && shown.plan.clip.masks.is_empty()
-            && !matches!(shown.reveal, Some((Reveal::Wipe { .. }, _, _)))
+    /// (`depth.wgsl::gbuffer`), including GPU masks, reveal wipes, and GPU-capable post-raster
+    /// effects.
+    fn gpu_mesh_gbuffer_eligible(
+        &self,
+        sequence: &SequencePlan,
+        shown: &Shown,
+        at: Time,
+        scale: f64,
+    ) -> bool {
+        if self.pass != Pass::Picture {
+            return false;
+        }
+        let plan = &shown.plan;
+        if plan.effects.is_empty() {
+            return true;
+        }
+        let time = plan.clip.time_at(at);
+        let shape = self.gpu_shape(sequence, plan, at, scale, None);
+        self.gpu_ops(sequence, plan, time, at, scale, &shape)
+            .is_some()
     }
 
-    /// Rasterize a mesh clip's geometry into a G-buffer and shade it on the GPU with full lights,
-    /// plane + mesh BVH shadows, environment IBL, and optional depth-of-field blur.
+    /// Rasterize a mesh clip's tight-cropped DoD geometry into a G-buffer and shade it on the GPU
+    /// with full lights, plane + mesh BVH shadows, environment IBL, optional depth-of-field blur,
+    /// reveal wipes, masks, and GPU effects.
     #[expect(
         clippy::too_many_arguments,
         reason = "GPU mesh shading threads frame, sequence, clip, depth scene, timing, size, and optional depth target"
@@ -1286,14 +1336,25 @@ impl Drawing {
         let clip = &plan.clip;
         let placement = sequence.placement(plan, at).scaled(scale);
         let time = placement.time();
-        let fade = match shown.reveal {
-            Some((Reveal::Dissolve, start, end)) => progress(at, start, end),
+        let reveal = shown
+            .reveal
+            .map(|(reveal, start, end)| (reveal, progress(at, start, end)));
+        let fade = match reveal {
+            Some((Reveal::Dissolve, progress)) => progress,
             _ => 1.0,
         };
         let opacity = (number(&param(clip, "opacity").value_at(time)) * fade) as f32;
         if opacity <= 0.0 {
             return Some(None);
         }
+        let Some(cropped) = three_d::mesh::draw_gbuffer(
+            &depth.scene,
+            plan,
+            &placement,
+            (size.0 as usize, size.1 as usize),
+        ) else {
+            return Some(None);
+        };
         let number = depth.number(&clip.id);
         let depths = depths.or_else(|| {
             depth.scene.has_aperture().then(|| {
@@ -1303,28 +1364,78 @@ impl Drawing {
                     .clone()
             })
         });
-        let (albedo_img, gbuf_img) = three_d::mesh::draw_gbuffer(
-            &depth.scene,
-            plan,
-            &placement,
-            (size.0 as usize, size.1 as usize),
+        let drawn = frame.shade_gbuffer(
+            &depth.built,
+            &cropped.albedo,
+            &cropped.gbuf,
+            cropped.origin,
+            number,
+            size,
+            depths.as_ref(),
         );
-        let albedo = frame.image(&albedo_img);
-        let gbuf = frame.image(&gbuf_img);
-        let drawn =
-            frame.shade_gbuffer(&depth.built, &albedo, &gbuf, number, size, depths.as_ref());
-        frame.release(albedo);
-        frame.release(gbuf);
-        let drawn = match (drawn, depths) {
+        let mut drawn = match (drawn, depths) {
             (Some(drawn), Some(depths)) if depth.scene.has_aperture() => {
                 gpu_out_of_focus(frame, &depth.scene, drawn, &depths)
             }
             (drawn, _) => drawn,
         }?;
+        if let Some((Reveal::Wipe { angle, softness }, progress)) = reveal {
+            let covered = wipe::coverage(
+                drawn.w as usize,
+                drawn.h as usize,
+                angle,
+                softness,
+                progress,
+            );
+            drawn = frame.multiply(drawn, &covered);
+        }
+        if !clip.masks.is_empty() {
+            let frame_size = (f64::from(plan.size.0), f64::from(plan.size.1));
+            let masks = mask::prepare(&clip.masks, frame_size, scale, time);
+            if let Some(covered) = mask::coverage(&masks, drawn.w as usize, drawn.h as usize) {
+                drawn = frame.multiply(drawn, &covered);
+            }
+        }
+        if self.pass == Pass::Picture && !plan.effects.is_empty() {
+            let shape = self.gpu_shape(sequence, plan, at, scale, None);
+            let ops = self.gpu_ops(sequence, plan, time, at, scale, &shape)?;
+            drawn = run_gpu_ops(frame, drawn, &ops)?;
+        }
         Some(Some((drawn, opacity)))
     }
 
+    /// True when a `Source::Mesh` clip can be merged into a single Z-buffered deferred G-buffer
+    /// batch alongside other opaque normal-blended meshes in a crossing 3D run.
+    fn gpu_mesh_batchable(&self, sequence: &SequencePlan, shown: &Shown, at: Time) -> bool {
+        if self.pass != Pass::Picture || self.hard {
+            return false;
+        }
+        let plan = &shown.plan;
+        if !matches!(plan.source, Source::Mesh)
+            || plan.blend != Blend::Normal
+            || !plan.clip.masks.is_empty()
+            || !plan.effects.is_empty()
+        {
+            return false;
+        }
+        let fade = match shown.reveal {
+            None | Some((Reveal::Over, _, _)) => 1.0,
+            Some((Reveal::Dissolve, start, end)) => progress(at, start, end),
+            Some((Reveal::Wipe { .. }, _, _)) => return false,
+        };
+        let time = sequence.placement(plan, at).time();
+        let opacity = (number(&param(&plan.clip, "opacity").value_at(time)) * fade) as f32;
+        opacity >= 1.0 - 1e-6
+    }
+
     /// Clips in depth that cross, each cut where it meets another, over `canvas`.
+    ///
+    /// - Opaque normal-blended 3D meshes (`>= 2`) in a crossing run are packed into screen-space
+    ///   disjoint deferred G-buffer bins via greedy AABB graph coloring (`draw_gbuffer_bins`),
+    ///   preserving exact per-mesh silhouette compositing while collapsing dozens of solids into a
+    ///   handful of GPU layers.
+    /// - Runs still exceeding a single stacked GPU batch (e.g. >7 4K 3D planes or >15 1080p layers)
+    ///   are merged in bounded-VRAM chunks using carried nearest-depth output.
     fn gpu_crossing(
         &self,
         frame: &mut GpuFrame<'static>,
@@ -1335,11 +1446,193 @@ impl Drawing {
         (at, scale): (Time, f64),
     ) -> Option<GpuPicture> {
         let size = (canvas.w, canvas.h);
-        let mut layers = frame.depth_layers(size, run.len() as u32);
-        for shown in run {
+        let max_dim = frame.gpu().max_texture_dimension();
+        let max_rows = (max_dim / size.1.max(1)).max(1) as usize;
+        let max_cols = if depth.scene.has_aperture() {
+            1usize
+        } else {
+            (max_dim / size.0.max(1)).max(1) as usize
+        };
+        let max_batch = kerf_gpu::depth::MOST_LAYERS.min((max_cols * max_rows).max(2));
+
+        // Pack >= 2 opaque normal-blended 3D meshes into screen-disjoint G-buffer bins.
+        let mut mesh_bins: Vec<three_d::mesh::BatchedGbuffer> = Vec::new();
+        let remaining_owned: Vec<&Shown>;
+        let active_run: &[&Shown] = if !depth.scene.has_aperture()
+            && run
+                .iter()
+                .filter(|shown| self.gpu_mesh_batchable(sequence, shown, at))
+                .count()
+                >= 2
+        {
+            let mut specs = Vec::new();
+            let mut others = Vec::new();
+            for &shown in run {
+                if self.gpu_mesh_batchable(sequence, shown, at) {
+                    let placement = sequence.placement(&shown.plan, at).scaled(scale);
+                    let clip_id = depth.number(&shown.plan.clip.id);
+                    specs.push((&shown.plan, placement, clip_id));
+                } else {
+                    others.push(shown);
+                }
+            }
+            mesh_bins = three_d::mesh::draw_gbuffer_bins(
+                &depth.scene,
+                &specs,
+                (size.0 as usize, size.1 as usize),
+            );
+            if others.is_empty() && mesh_bins.len() <= 1 {
+                if let Some(bin) = mesh_bins.pop() {
+                    let drawn = frame.shade_gbuffer(
+                        &depth.built,
+                        &bin.cropped.albedo,
+                        &bin.cropped.gbuf,
+                        bin.cropped.origin,
+                        bin.clip_id,
+                        size,
+                        None,
+                    )?;
+                    let whole = Rect::new(0.0, 0.0, f64::from(size.0), f64::from(size.1));
+                    let out = frame.composite(
+                        canvas,
+                        &drawn,
+                        &Affine::IDENTITY,
+                        whole,
+                        1.0,
+                        Blend::Normal,
+                    );
+                    frame.release(drawn);
+                    return Some(out);
+                }
+                return Some(canvas);
+            }
+            remaining_owned = others;
+            &remaining_owned
+        } else {
+            run
+        };
+
+        let total_layers = active_run.len() + mesh_bins.len();
+        if total_layers == 0 {
+            return Some(canvas);
+        }
+        if total_layers <= max_batch {
+            let mut layers = frame.depth_layers(size, total_layers as u32);
+            self.gpu_crossing_lay(
+                frame,
+                sequence,
+                active_run,
+                depth,
+                &mut layers,
+                (at, scale),
+                size,
+            )?;
+            for bin in &mesh_bins {
+                let depths = layers.next_depths();
+                let drawn = frame.shade_gbuffer(
+                    &depth.built,
+                    &bin.cropped.albedo,
+                    &bin.cropped.gbuf,
+                    bin.cropped.origin,
+                    bin.clip_id,
+                    size,
+                    Some(&depths),
+                )?;
+                frame.lay(&mut layers, &drawn, 1.0, Blend::Normal);
+                frame.release(drawn);
+            }
+            return frame.by_depth(canvas, layers, self.hard);
+        }
+
+        // Chunked bounded-VRAM depth compositing across both `active_run` and `mesh_bins`.
+        enum Entry<'a> {
+            Clip(&'a Shown),
+            Bin(&'a three_d::mesh::BatchedGbuffer),
+        }
+        let mut entries: Vec<Entry<'_>> = Vec::with_capacity(total_layers);
+        for &shown in active_run {
+            entries.push(Entry::Clip(shown));
+        }
+        for bin in &mesh_bins {
+            entries.push(Entry::Bin(bin));
+        }
+
+        let step = (max_batch - 1).max(1);
+        let mut accum: Option<(GpuPicture, kerf_gpu::depth::Depths)> = None;
+        let mut start = 0usize;
+        while start < entries.len() {
+            let slots = if accum.is_some() { step } else { max_batch };
+            let end = (start + slots).min(entries.len());
+            let is_last = end == entries.len();
+            let batch = &entries[start..end];
+            let layer_count = batch.len() + usize::from(accum.is_some());
+            let mut layers = frame.depth_layers(size, layer_count as u32);
+            if let Some((prev_pic, prev_depth)) = accum.take() {
+                frame.copy_depths(&layers, &prev_depth);
+                frame.lay(&mut layers, &prev_pic, 1.0, Blend::Normal);
+                frame.release(prev_pic);
+                frame.release_depths(prev_depth);
+            }
+            for entry in batch {
+                match entry {
+                    Entry::Clip(shown) => {
+                        self.gpu_crossing_lay(
+                            frame,
+                            sequence,
+                            std::slice::from_ref(shown),
+                            depth,
+                            &mut layers,
+                            (at, scale),
+                            size,
+                        )?;
+                    }
+                    Entry::Bin(bin) => {
+                        let depths = layers.next_depths();
+                        let drawn = frame.shade_gbuffer(
+                            &depth.built,
+                            &bin.cropped.albedo,
+                            &bin.cropped.gbuf,
+                            bin.cropped.origin,
+                            bin.clip_id,
+                            size,
+                            Some(&depths),
+                        )?;
+                        frame.lay(&mut layers, &drawn, 1.0, Blend::Normal);
+                        frame.release(drawn);
+                    }
+                }
+            }
+            if is_last {
+                return frame.by_depth(canvas, layers, self.hard);
+            }
+            let empty = frame.clear(size.0, size.1);
+            let next_depth = frame.depths(size);
+            let merged = frame.by_depth_into(empty, layers, self.hard, Some(&next_depth))?;
+            accum = Some((merged, next_depth));
+            start = end;
+        }
+        Some(canvas)
+    }
+
+    /// Shade or project each clip in `batch` and append it into `layers`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "layer laying threads frame, sequence, batch, depth scene, target layers, timing, and size"
+    )]
+    fn gpu_crossing_lay(
+        &self,
+        frame: &mut GpuFrame<'static>,
+        sequence: &SequencePlan,
+        batch: &[&Shown],
+        depth: &mut Depth,
+        layers: &mut kerf_gpu::depth::Layers,
+        (at, scale): (Time, f64),
+        size: (u32, u32),
+    ) -> Option<()> {
+        for shown in batch {
             let id = &shown.plan.clip.id;
             if matches!(shown.plan.source, Source::Mesh) {
-                if self.gpu_mesh_gbuffer_eligible(shown) {
+                if self.gpu_mesh_gbuffer_eligible(sequence, shown, at, scale) {
                     let depths = layers.next_depths();
                     let Some((drawn, opacity)) = self.gpu_mesh_shade(
                         frame,
@@ -1358,7 +1651,7 @@ impl Drawing {
                     } else {
                         (drawn, opacity)
                     };
-                    frame.lay(&mut layers, &drawn, opacity, self.blend(shown.plan.blend));
+                    frame.lay(layers, &drawn, opacity, self.blend(shown.plan.blend));
                     frame.release(drawn);
                     continue;
                 }
@@ -1383,8 +1676,8 @@ impl Drawing {
                 } else {
                     (drawn, mesh.opacity)
                 };
-                frame.lay_depths(&layers, &mesh.depth, size.0);
-                frame.lay(&mut layers, &drawn, opacity, self.blend(shown.plan.blend));
+                frame.lay_depths(layers, &mesh.depth, size.0);
+                frame.lay(layers, &drawn, opacity, self.blend(shown.plan.blend));
                 frame.release(drawn);
                 continue;
             }
@@ -1408,11 +1701,11 @@ impl Drawing {
             } else {
                 (drawn, ready.opacity)
             };
-            frame.lay(&mut layers, &drawn, opacity, self.blend(shown.plan.blend));
+            frame.lay(layers, &drawn, opacity, self.blend(shown.plan.blend));
             frame.release(drawn);
             frame.release(ready.picture);
         }
-        frame.by_depth(canvas, layers, self.hard)
+        Some(())
     }
 
     /// A shown clip's picture with its effects and reveal done, as [`Drawing::ready`] makes it, a
@@ -1432,7 +1725,51 @@ impl Drawing {
         let time = clip.time_at(at);
         let reach = self.reach(sequence, plan, at, scale, scene);
         let shape = self.gpu_shape(sequence, plan, at, scale, reach);
-        let ops = self.gpu_ops(sequence, plan, time, at, scale, &shape)?;
+        let nested_on_cpu = match &plan.source {
+            Source::Nested {
+                sequence: nested,
+                map,
+                angle,
+            } => {
+                let inner = &self.sequences[*nested];
+                let inner_at = map.nested(time, inner.rate);
+                !self.gpu_can_draw_of(frame.gpu(), *nested, inner_at, scale, angle.as_ref())
+            }
+            _ => false,
+        };
+        let ops = if clip.retime == kerf_model::Retime::Flow || nested_on_cpu {
+            None
+        } else {
+            self.gpu_ops(sequence, plan, time, at, scale, &shape)
+        };
+        let Some(ops) = ops else {
+            // Hybrid multi-clip fallback: evaluate only this clip on CPU and upload its finished
+            // linear picture so all other GPU/3D tracks stay on the device.
+            if self.nests_filmed(plan, time) {
+                return None;
+            }
+            let Some(ready) = self.ready(
+                sequence,
+                shown,
+                at,
+                scale,
+                (canvas.0 as usize, canvas.1 as usize),
+                scene,
+            ) else {
+                return Some(None);
+            };
+            if !frame.gpu().fits(ready.picture.w, ready.picture.h) {
+                return None;
+            }
+            let picture = frame.image(&ready.picture);
+            return Some(Some(GpuReady {
+                picture,
+                placement: ready.placement,
+                crop: ready.crop,
+                opacity: ready.opacity,
+                opaque: false,
+            }));
+        };
         // Media that cannot be read draws nothing, as on the CPU.
         let Some(picture) = self.gpu_source(frame, sequence, plan, time, scale, &shape)? else {
             return Some(None);
@@ -1735,8 +2072,9 @@ impl Drawing {
 }
 
 /// Run a sequence of GPU clip ops, fusing spatial ops (`Resample`/`Crop`) with trailing pointwise
-/// ops and fusing contiguous runs of two or more pointwise `Op::Effect`s into a single compiled GPU
-/// dispatch to avoid intermediate VRAM round-trips and redundant sRGB↔linear conversions.
+/// ops, commuting `Crop` past leading RGB-only ops into one spatial-fused dispatch, and fusing
+/// contiguous pointwise chains (or single ops that prefer fusion, such as `Lumetri` look+wheels)
+/// into a single compiled GPU dispatch.
 fn run_gpu_ops(
     frame: &mut GpuFrame<'static>,
     mut picture: GpuPicture,
@@ -1777,7 +2115,30 @@ fn run_gpu_ops(
                 break;
             }
         }
-        if fused.len() >= 2 {
+        // Algebraic commutation: `[RGB-only*, Crop, PixelOp*] -> [Crop, RGB-only*, PixelOp*]`
+        // merges all of them into a single spatial-fused compute dispatch.
+        if !fused.is_empty()
+            && fused.iter().all(|p| p.kind().rgb_only())
+            && j < ops.len()
+            && let Op::Effect(effect) = &ops[j]
+            && let Some(crop) = effect.as_crop_op()
+        {
+            let mut k = j + 1;
+            while k < ops.len() {
+                if let Op::Effect(next) = &ops[k]
+                    && let Some(pixel_op) = next.as_pixel_op()
+                {
+                    fused.push(pixel_op);
+                    k += 1;
+                } else {
+                    break;
+                }
+            }
+            picture = GpuEffect::run_spatial_fused(frame, picture, crop, &fused)?;
+            i = k;
+            continue;
+        }
+        if fused.len() >= 2 || (fused.len() == 1 && fused[0].kind().prefers_fused()) {
             picture = GpuEffect::run_fused(frame, picture, &fused)?;
             i = j;
             continue;

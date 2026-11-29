@@ -1,23 +1,24 @@
 //! Differentiable Auto-Grade Solver for `look` with `matchGrade`.
 //!
 //! Renders the clip's source frame and the reference target frame (from a sequence position or
-//! media), extracts matched Rec.709 luma-band sRGB palettes, solves for the optimal 10-parameter
-//! ASC CDL grade via `kerf_kernel::autograde::solve_cdl_match_srgb` (`Dual` forward-mode AD +
-//! Levenberg-Marquardt), and returns a ready-to-apply `fx <clip> add color.asccdl …` script.
+//! media), extracts stratified opaque sRGB pixel clouds, solves for the optimal 10-parameter
+//! ASC CDL grade via `kerf_kernel::autograde::solve_cdl_match_sliced_ot` (3D Sliced Wasserstein
+//! Optimal Transport + `Dual` forward-mode AD + Levenberg-Marquardt), and returns a ready-to-apply
+//! `fx <clip> add color.asccdl …` script.
 
 use super::tools::MatchGradeInput;
 use super::{catalog, program, program_position};
 use crate::{KerfMcpRouter, McpCode, McpError};
 use kerf_compose::{Accel, ComposeOptions, Compositor};
-use kerf_kernel::autograde::{extract_srgb_palette, solve_cdl_match_srgb};
+use kerf_kernel::autograde::{extract_srgb_samples, solve_cdl_match_sliced_ot};
 use kerf_lang::Clock;
 use kerf_model::{Clip, Content, Id, Project, Sequence, Speed, Time, Track, TrackKind};
 use serde_json::{json, Value};
 
-/// Analysis width for fast frame sampling during palette extraction.
+/// Analysis width for fast frame sampling during 3D color cloud extraction.
 const MATCH_WIDTH: f64 = 480.0;
-/// Number of Rec.709 luma quantile bands paired between source and target frames.
-const PALETTE_BANDS: usize = 24;
+/// Maximum stratified opaque pixel samples extracted per frame for Sliced Wasserstein OT.
+const MATCH_SAMPLES: usize = 256;
 
 fn round4(v: f32) -> f64 {
     ((f64::from(v) * 10_000.0).round() / 10_000.0) + 0.0
@@ -146,16 +147,16 @@ impl KerfMcpRouter {
             (compositor.frame(target_time, scale), at_str.to_owned())
         };
 
-        let src_palette = extract_srgb_palette(&src_frame.rgba, PALETTE_BANDS);
-        let dst_palette = extract_srgb_palette(&dst_frame.rgba, PALETTE_BANDS);
-        if src_palette.is_empty() || dst_palette.is_empty() {
+        let src_samples = extract_srgb_samples(&src_frame.rgba, MATCH_SAMPLES);
+        let dst_samples = extract_srgb_samples(&dst_frame.rgba, MATCH_SAMPLES);
+        if src_samples.is_empty() || dst_samples.is_empty() {
             return Err(McpError::new(
                 McpCode::RenderFailed,
                 "source or target frame has no opaque pixels to match",
             ));
         }
 
-        let sol = solve_cdl_match_srgb(&src_palette, &dst_palette, 40);
+        let sol = solve_cdl_match_sliced_ot(&src_samples, &dst_samples, 40);
         let g = sol.grade;
         let script = format!(
             "fx {} add color.asccdl r_slope={} r_offset={} r_power={} g_slope={} g_offset={} g_power={} b_slope={} b_offset={} b_power={} saturation={}",

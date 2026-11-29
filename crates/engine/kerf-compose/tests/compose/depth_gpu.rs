@@ -604,3 +604,65 @@ fn generators_that_reach_past_their_frame_hold_to_the_cpu() {
     );
     holds("past the frame, shadowed", &lit);
 }
+
+#[test]
+fn batched_meshes_masked_meshes_and_many_crossing_layers_hold_to_the_cpu() {
+    // 1. A 3D mesh with a mask and a GPU effect under a shadow-casting light stays on GPU.
+    let masked_mesh = concat!(
+        "  track V1 video\n    clip floor gen=solid@1 at=0f dur=24f\n",
+        "      set color=#a0a0a0 three_d=true rotate_x=-90 y=0.35 z=1.5 scale=4\n",
+        "  track V2 video\n    clip b gen=mesh@1 at=0f dur=24f\n",
+        "      set kind=ball width=0.5 height=0.5 length=0.5 color=#ff6040 z=0.8\n",
+        "      mask m ellipse=0.5,0.5,0.22,0.22 feather=4\n",
+        "      fx color.basic exposure=0.4\n",
+        "  track V3 video\n    clip l gen=light@1 at=0f dur=24f\n",
+        "      set kind=directional x=0.3 y=0.8 z=0.6 shadow=0.9\n",
+    );
+    holds("masked & effected mesh", masked_mesh);
+
+    // 2. Multiple crossing opaque meshes merged into a single Z-buffered GPU G-buffer batch
+    //    under hard and soft shadows.
+    let multi_mesh = |light: &str| {
+        format!(
+            concat!(
+                "  track V1 video\n    clip floor gen=solid@1 at=0f dur=24f\n",
+                "      set color=#b0a890 three_d=true rotate_x=-90 y=0.4 z=2 scale=8\n",
+                "  track V2 video\n    clip m1 gen=mesh@1 at=0f dur=24f\n",
+                "      set kind=box width=0.45 height=0.45 length=0.45 color=#c04030 x=-0.25 y=0.15 z=1.1 rotate_y=25\n",
+                "  track V3 video\n    clip m2 gen=mesh@1 at=0f dur=24f\n",
+                "      set kind=ball width=0.45 height=0.45 length=0.45 color=#3060c0 x=0.05 y=0.15 z=0.9\n",
+                "  track V4 video\n    clip m3 gen=mesh@1 at=0f dur=24f\n",
+                "      set kind=cylinder width=0.3 height=0.5 length=0.3 color=#40a050 x=0.28 y=0.12 z=1.2\n",
+                "  track V5 video\n    clip l gen=light@1 at=0f dur=24f\n",
+                "      set {light}\n",
+                "  track V6 video\n    clip amb gen=light@1 at=0f dur=24f\n",
+                "      set kind=ambient intensity=0.3\n",
+            ),
+            light = light
+        )
+    };
+    holds(
+        "batched meshes hard shadow",
+        &multi_mesh("kind=directional x=0.35 y=1 z=0.45 shadow=0.9"),
+    );
+    holds(
+        "batched meshes soft shadow",
+        &multi_mesh("kind=directional x=0.35 y=1 z=0.45 shadow=0.9 size=4"),
+    );
+
+    // 3. More than MOST_LAYERS (15) crossing 3D planes force chunked `by_depth_into` merging.
+    let mut many = String::new();
+    for i in 0..18 {
+        let track = i + 1;
+        let x = -0.35 + (i as f64) * 0.042;
+        let z = 0.2 + ((i % 3) as f64) * 0.05;
+        let rot = if i % 2 == 0 { 42 } else { -38 };
+        let r = 80 + (i * 9) % 160;
+        let g = 60 + (i * 17) % 170;
+        let b = 220 - (i * 8) % 160;
+        many.push_str(&format!(
+            "  track V{track} video\n    clip p{track} gen=solid@1 at=0f dur=24f\n      set color=#{r:02x}{g:02x}{b:02x} three_d=true scale=0.32 x={x:.3} z={z:.3} rotate_y={rot}\n"
+        ));
+    }
+    holds("18 crossing 3d planes", &many);
+}

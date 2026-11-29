@@ -7,10 +7,32 @@
 //! ([`crate::dual::Dual`]).
 
 use crate::ir::{Graph, GraphStats};
-use crate::{cineon, Balance, Cineon, Num};
+use crate::{cineon, unmult, Balance, Cineon, Num, PhotoFilter, Unmult};
 
-/// Maximum `vec4<f32>` slots packed into one fused uniform buffer (1024 bytes).
-pub const MAX_FUSED_VEC4S: usize = 64;
+/// Maximum `vec4<f32>` slots packed into one fused uniform buffer (2048 bytes, well inside the
+/// 16 KB guaranteed uniform buffer limit while fitting 10+ stacked `Lumetri` looks in one pass).
+pub const MAX_FUSED_VEC4S: usize = 128;
+
+/// Bitmask flags specializing [`OpKind::Lumetri`] so inactive stages emit zero GPU instructions
+/// and omit unused uniform slots.
+pub const LUMETRI_GAIN: u8 = 1 << 0;
+pub const LUMETRI_TONE: u8 = 1 << 1;
+pub const LUMETRI_CONTRAST: u8 = 1 << 2;
+pub const LUMETRI_FADED: u8 = 1 << 3;
+pub const LUMETRI_SAT: u8 = 1 << 4;
+pub const LUMETRI_CREATIVE: u8 = 1 << 5;
+pub const LUMETRI_VIGNETTE: u8 = 1 << 6;
+pub const LUMETRI_WHEELS: u8 = 1 << 7;
+
+const LUMETRI_CORE_MASK: u8 = LUMETRI_CONTRAST | LUMETRI_FADED | LUMETRI_SAT;
+
+/// Pixel coordinate and canvas size context supplied to coordinate-dependent fused ops
+/// (e.g. `Vignette` and `Lumetri` vignette).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CoordCtx<N> {
+    pub px: [N; 2],
+    pub size: [N; 2],
+}
 
 /// Structural signature of a fusible pointwise op (used as the GPU pipeline cache key).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -21,10 +43,15 @@ pub enum OpKind {
     ColorBalance,
     Gamma,
     Levels,
+    Extract { invert: bool, soft: bool },
     Invert(u32),
     AscCdl,
     ChannelMix,
     AlphaAdjust,
+    Vignette { round_sign: i8 },
+    Lumetri { flags: u8, look: u8 },
+    PhotoFilter,
+    Unmult,
     Cineon(u32),
 }
 
@@ -38,10 +65,39 @@ impl OpKind {
             Self::ColorBalance => 3,
             Self::Gamma => 1,
             Self::Levels => 2,
+            Self::Extract { .. } => 1,
             Self::Invert(_) => 1,
             Self::AscCdl => 3,
             Self::ChannelMix => 3,
             Self::AlphaAdjust => 1,
+            Self::Vignette { .. } => 2,
+            Self::Lumetri { flags, look } => {
+                let mut n = 0usize;
+                if (flags & LUMETRI_GAIN) != 0 {
+                    n += 1;
+                }
+                if (flags & LUMETRI_TONE) != 0 {
+                    n += 1;
+                }
+                if (flags & LUMETRI_CORE_MASK) != 0 {
+                    n += 1;
+                }
+                if (flags & LUMETRI_CREATIVE) != 0 {
+                    n += 2;
+                }
+                if (flags & LUMETRI_VIGNETTE) != 0 {
+                    n += 1;
+                }
+                if look > 0 {
+                    n += 1;
+                }
+                if (flags & LUMETRI_WHEELS) != 0 {
+                    n += 3;
+                }
+                n
+            }
+            Self::PhotoFilter => 2,
+            Self::Unmult => 2,
             Self::Cineon(_) => 2,
         }
     }
@@ -49,7 +105,16 @@ impl OpKind {
     /// Whether this op only modifies straight linear RGB (preserving alpha and leaving `a <= 1e-6`
     /// pixels unchanged).
     pub const fn rgb_only(self) -> bool {
-        !matches!(self, Self::Invert(4) | Self::AlphaAdjust)
+        !matches!(self, Self::Invert(4) | Self::AlphaAdjust | Self::Unmult)
+    }
+
+    /// Whether this op already benefits from fused compilation even when run alone (e.g. a
+    /// `Lumetri` look+wheels grade that unfused `fx.wgsl` splits across two VRAM passes).
+    pub const fn prefers_fused(self) -> bool {
+        matches!(
+            self,
+            Self::Lumetri { flags, look } if look > 0 || (flags & LUMETRI_WHEELS) != 0
+        )
     }
 }
 
@@ -82,6 +147,12 @@ pub enum PixelOp {
         ow: f32,
         g: f32,
     },
+    Extract {
+        lo: f32,
+        hi: f32,
+        soft: f32,
+        invert: bool,
+    },
     Invert {
         channel: u32,
         blend: f32,
@@ -101,6 +172,41 @@ pub enum PixelOp {
         invert: bool,
         mask_only: bool,
     },
+    Vignette {
+        amount: f32,
+        midpoint: f32,
+        roundness: f32,
+        feather: f32,
+        target: [f32; 3],
+    },
+    Lumetri {
+        ge: [f32; 3],
+        b0: f32,
+        w0: f32,
+        sh_k: f32,
+        hl_k: f32,
+        contrast: f32,
+        faded: f32,
+        sat: f32,
+        vib: f32,
+        creative_on: bool,
+        st_k: [f32; 3],
+        ht_k: [f32; 3],
+        vignette_on: bool,
+        va: f32,
+        vmid: f32,
+        vfeather: f32,
+        vround_aspect: f32,
+        look: u8,
+        look_k: f32,
+        wheels: Option<[[f32; 3]; 3]>,
+    },
+    PhotoFilter {
+        told: PhotoFilter<f32>,
+    },
+    Unmult {
+        told: Unmult<f32>,
+    },
     Cineon {
         way: u32,
         told: Cineon<f32>,
@@ -108,7 +214,7 @@ pub enum PixelOp {
 }
 
 impl PixelOp {
-    pub const fn kind(&self) -> OpKind {
+    pub fn kind(&self) -> OpKind {
         match *self {
             Self::BrightnessContrast { .. } => OpKind::BrightnessContrast,
             Self::Tint { .. } => OpKind::Tint,
@@ -116,10 +222,94 @@ impl PixelOp {
             Self::ColorBalance { .. } => OpKind::ColorBalance,
             Self::Gamma { .. } => OpKind::Gamma,
             Self::Levels { .. } => OpKind::Levels,
+            Self::Extract { soft, invert, .. } => OpKind::Extract {
+                invert,
+                soft: soft > 0.0,
+            },
             Self::Invert { channel, .. } => OpKind::Invert(channel),
             Self::AscCdl { .. } => OpKind::AscCdl,
             Self::ChannelMix { .. } => OpKind::ChannelMix,
             Self::AlphaAdjust { .. } => OpKind::AlphaAdjust,
+            Self::Vignette { roundness, .. } => OpKind::Vignette {
+                round_sign: if roundness > 0.0 {
+                    1
+                } else if roundness < 0.0 {
+                    -1
+                } else {
+                    0
+                },
+            },
+            Self::Lumetri {
+                ge,
+                b0,
+                w0,
+                sh_k,
+                hl_k,
+                contrast,
+                faded,
+                sat,
+                vib,
+                creative_on,
+                st_k,
+                ht_k,
+                vignette_on,
+                va,
+                look,
+                look_k,
+                wheels,
+                ..
+            } => {
+                let mut flags = 0u8;
+                if (ge[0] - 1.0).abs() > 1e-6
+                    || (ge[1] - 1.0).abs() > 1e-6
+                    || (ge[2] - 1.0).abs() > 1e-6
+                {
+                    flags |= LUMETRI_GAIN;
+                }
+                if b0.abs() > 1e-6
+                    || (w0 - 1.0).abs() > 1e-6
+                    || sh_k.abs() > 1e-6
+                    || hl_k.abs() > 1e-6
+                {
+                    flags |= LUMETRI_TONE;
+                }
+                if contrast.abs() > 1e-4 {
+                    flags |= LUMETRI_CONTRAST;
+                }
+                if faded > 0.0 {
+                    flags |= LUMETRI_FADED;
+                }
+                if (sat - 1.0).abs() > 1e-6 || vib.abs() > 1e-6 {
+                    flags |= LUMETRI_SAT;
+                }
+                if creative_on
+                    && (st_k[0].abs() > 1e-6
+                        || st_k[1].abs() > 1e-6
+                        || st_k[2].abs() > 1e-6
+                        || ht_k[0].abs() > 1e-6
+                        || ht_k[1].abs() > 1e-6
+                        || ht_k[2].abs() > 1e-6)
+                {
+                    flags |= LUMETRI_CREATIVE;
+                }
+                if vignette_on && va.abs() > 1e-4 {
+                    flags |= LUMETRI_VIGNETTE;
+                }
+                if wheels.is_some() {
+                    flags |= LUMETRI_WHEELS;
+                }
+                let active_look = if look > 0 && look_k.abs() > 1e-6 {
+                    look
+                } else {
+                    0
+                };
+                OpKind::Lumetri {
+                    flags,
+                    look: active_look,
+                }
+            }
+            Self::PhotoFilter { .. } => OpKind::PhotoFilter,
+            Self::Unmult { .. } => OpKind::Unmult,
             Self::Cineon { way, .. } => OpKind::Cineon(way),
         }
     }
@@ -157,6 +347,7 @@ impl PixelOp {
                 out.push([ib, iw, ob, ow]);
                 out.push([g, 0.0, 0.0, 0.0]);
             }
+            Self::Extract { lo, hi, soft, .. } => out.push([lo, hi, soft, 0.0]),
             Self::Invert { blend, .. } => out.push([blend, 0.0, 0.0, 0.0]),
             Self::AscCdl {
                 slope,
@@ -185,6 +376,74 @@ impl PixelOp {
                     if invert { 1.0 } else { 0.0 },
                     if mask_only { 1.0 } else { 0.0 },
                 ]);
+            }
+            Self::Vignette {
+                amount,
+                midpoint,
+                roundness,
+                feather,
+                target,
+            } => {
+                out.push([amount.abs(), midpoint, roundness, feather]);
+                out.push([target[0], target[1], target[2], 0.0]);
+            }
+            Self::Lumetri {
+                ge,
+                b0,
+                w0,
+                sh_k,
+                hl_k,
+                contrast,
+                faded,
+                sat,
+                vib,
+                st_k,
+                ht_k,
+                va,
+                vmid,
+                vfeather,
+                vround_aspect,
+                look_k,
+                wheels,
+                ..
+            } => {
+                let OpKind::Lumetri { flags, look } = self.kind() else {
+                    unreachable!();
+                };
+                if (flags & LUMETRI_GAIN) != 0 {
+                    out.push([ge[0], ge[1], ge[2], 0.0]);
+                }
+                if (flags & LUMETRI_TONE) != 0 {
+                    let inv_denom = 1.0 / (w0 - b0).max(1e-3);
+                    out.push([b0, inv_denom, sh_k, hl_k]);
+                }
+                if (flags & LUMETRI_CORE_MASK) != 0 {
+                    out.push([contrast, faded, sat, vib]);
+                }
+                if (flags & LUMETRI_CREATIVE) != 0 {
+                    out.push([st_k[0], st_k[1], st_k[2], 0.0]);
+                    out.push([ht_k[0], ht_k[1], ht_k[2], 0.0]);
+                }
+                if (flags & LUMETRI_VIGNETTE) != 0 {
+                    out.push([va, vmid, vfeather.max(0.01), vround_aspect]);
+                }
+                if look > 0 {
+                    out.push([look_k, 0.0, 0.0, 0.0]);
+                }
+                if (flags & LUMETRI_WHEELS) != 0 {
+                    let [lift, mid, gain] = wheels.unwrap_or([[0.0; 3]; 3]);
+                    out.push([lift[0], lift[1], lift[2], 0.0]);
+                    out.push([mid[0], mid[1], mid[2], 0.0]);
+                    out.push([gain[0], gain[1], gain[2], 0.0]);
+                }
+            }
+            Self::PhotoFilter { told } => {
+                out.push([told.color[0], told.color[1], told.color[2], told.density]);
+                out.push([told.keep, 0.0, 0.0, 0.0]);
+            }
+            Self::Unmult { told } => {
+                out.push([told.white, told.start, told.width, told.decontaminate]);
+                out.push([told.clip, 0.0, 0.0, 0.0]);
             }
             Self::Cineon { told, .. } => {
                 out.push([told.black, told.white, told.black_inside, told.white_inside]);
@@ -257,9 +516,84 @@ pub fn asc_cdl_srgb<N: Num>(
 }
 
 #[inline(always)]
+fn look_curve<N: Num>(c: [N; 3], k: f32) -> [N; 3] {
+    let (zero, one, two, three, kf) = (
+        N::lit(0.0),
+        N::lit(1.0),
+        N::lit(2.0),
+        N::lit(3.0),
+        N::lit(k),
+    );
+    [0, 1, 2].map(|i| {
+        let x = c[i].clamp(zero, one);
+        x + (x * x * (three - two * x) - x) * kf
+    })
+}
+
+#[inline(always)]
+fn apply_lumetri_look<N: Num>(look: u8, c: [N; 3]) -> [N; 3] {
+    let l = luma709(c);
+    let one = N::lit(1.0);
+    let grey = [l, l, l];
+    match look {
+        1 => {
+            let nl = one - l;
+            look_curve(
+                [
+                    c[0] + N::lit(0.1) * l,
+                    c[1] + N::lit(0.08) * nl + N::lit(0.04) * l,
+                    c[2] + N::lit(0.1) * nl - N::lit(0.06) * l,
+                ],
+                0.35,
+            )
+        }
+        2 => {
+            let warm = [
+                c[0] * N::lit(1.06) + N::lit(0.02),
+                c[1] + N::lit(0.01),
+                c[2] * N::lit(0.9),
+            ];
+            [0, 1, 2].map(|k| {
+                (warm[k] + (grey[k] - warm[k]) * N::lit(0.15)) * N::lit(0.94) + N::lit(0.04)
+            })
+        }
+        3 => look_curve(
+            [
+                c[0] * N::lit(0.9),
+                c[1] * N::lit(0.98),
+                c[2] * N::lit(1.1) + N::lit(0.02),
+            ],
+            0.2,
+        ),
+        4 => look_curve(
+            [0, 1, 2].map(|k| c[k] + (grey[k] - c[k]) * N::lit(0.55)),
+            0.6,
+        ),
+        5 => [0, 1, 2]
+            .map(|k| (c[k] + (grey[k] - c[k]) * N::lit(0.25)) * N::lit(0.84) + N::lit(0.08)),
+        6 => look_curve(grey, 0.3),
+        7 => look_curve(
+            [
+                c[0] * N::lit(1.1) + N::lit(0.03),
+                c[1] * N::lit(1.02) + N::lit(0.01),
+                c[2] * N::lit(0.82),
+            ],
+            0.15,
+        ),
+        8 => [
+            c[0] * N::lit(0.75 * 0.8),
+            c[1] * N::lit(0.85 * 0.8),
+            c[2] * N::lit(1.15 * 0.8),
+        ],
+        _ => c,
+    }
+}
+
+#[inline(always)]
 pub(crate) fn apply_rgb_op<N: Num>(
     c: [N; 3],
     kind: OpKind,
+    coord: CoordCtx<N>,
     mut next: impl FnMut() -> [N; 4],
 ) -> [N; 3] {
     let (zero, half, one) = (N::lit(0.0), N::lit(0.5), N::lit(1.0));
@@ -325,6 +659,22 @@ pub(crate) fn apply_rgb_op<N: Num>(
                 ob + v.powf(g) * out_span
             }))
         }
+        OpKind::Extract { invert, soft } => {
+            let p0 = next();
+            let (lo, hi, soft_w) = (p0[0], p0[1], p0[2]);
+            let l = luma709(c).max(zero).linear_to_srgb();
+            let inside = if soft {
+                ((l - lo) / soft_w)
+                    .clamp(zero, one)
+                    .min(((hi - l) / soft_w).clamp(zero, one))
+            } else {
+                let [gt_lo] = l.if_at_most(lo, || [zero], || [one]);
+                let [lt_hi] = hi.if_at_most(l, || [zero], || [one]);
+                gt_lo * lt_hi
+            };
+            let out = if invert { one - inside } else { inside };
+            [out, out, out]
+        }
         OpKind::Invert(ch) => {
             let blend = next()[0];
             let e = enc3(c);
@@ -355,6 +705,171 @@ pub(crate) fn apply_rgb_op<N: Num>(
             let row = |m: [N; 4]| (m[0] * v[0] + m[1] * v[1] + m[2] * v[2] + m[3]).clamp(zero, one);
             dec3([row(r), row(g), row(b)])
         }
+        OpKind::Vignette { round_sign } => {
+            let p0 = next();
+            let p1 = next();
+            let (abs_amt, mid, round, feather) = (p0[0], p0[1], p0[2], p0[3]);
+            let tgt = [p1[0], p1[1], p1[2]];
+            let two = N::lit(2.0);
+            let three = N::lit(3.0);
+            let w = coord.size[0];
+            let h = coord.size[1];
+            let mut nx = (coord.px[0] + half) / w * two - one;
+            let ny = (coord.px[1] + half) / h * two - one;
+            if round_sign > 0 {
+                let aspect = w / h;
+                nx = nx * (one + (aspect - one) * round);
+            }
+            let d = if round_sign < 0 {
+                let p_exp = two + (-round) * N::lit(6.0);
+                let inv_p = one / p_exp;
+                (nx.abs().powf(p_exp) + ny.abs().powf(p_exp)).powf(inv_p) / two.powf(inv_p)
+            } else {
+                (nx * nx + ny * ny).sqrt() / N::lit(std::f32::consts::SQRT_2)
+            };
+            let e0 = mid - feather * half;
+            let e1 = mid + feather * half;
+            let t = ((d - e0) / (e1 - e0).max(N::lit(1e-6))).clamp(zero, one);
+            let edge = t * t * (three - two * t);
+            let ec = enc3(c);
+            let k = edge * abs_amt;
+            dec3([0, 1, 2].map(|i| ec[i] + (tgt[i] - ec[i]) * k))
+        }
+        OpKind::Lumetri { flags, look } => {
+            let two = N::lit(2.0);
+            let three = N::lit(3.0);
+            let mut v = if (flags & LUMETRI_GAIN) != 0 {
+                let ge = next();
+                enc3([c[0] * ge[0], c[1] * ge[1], c[2] * ge[2]])
+            } else {
+                enc3(c)
+            };
+            if (flags & LUMETRI_TONE) != 0 {
+                let p = next();
+                let (b0, inv_denom, sh_k, hl_k) = (p[0], p[1], p[2], p[3]);
+                v = [0, 1, 2].map(|k| (v[k] - b0) * inv_denom);
+                let l = luma709(v);
+                let ws_val = (one - l).clamp(zero, one);
+                let ws = ws_val * ws_val * ws_val;
+                let whl_val = l.clamp(zero, one);
+                let whl = whl_val * whl_val * whl_val;
+                let nl = (l + sh_k * ws + hl_k * whl).max(zero);
+                v = l.if_at_most(
+                    N::lit(1e-5),
+                    || v,
+                    || {
+                        let k = nl / l;
+                        [v[0] * k, v[1] * k, v[2] * k]
+                    },
+                );
+            }
+            if (flags & LUMETRI_CORE_MASK) != 0 {
+                let p = next();
+                let (contrast, faded, sat, vib) = (p[0], p[1], p[2], p[3]);
+                if (flags & LUMETRI_CONTRAST) != 0 {
+                    let k = one + contrast;
+                    let q = [
+                        v[0].clamp(zero, one),
+                        v[1].clamp(zero, one),
+                        v[2].clamp(zero, one),
+                    ];
+                    let sc = [0, 1, 2].map(|i| q[i] * q[i] * (three - two * q[i]));
+                    v = one.if_at_most(
+                        k,
+                        || [0, 1, 2].map(|i| q[i] + (sc[i] - q[i]) * (k - one)),
+                        || [0, 1, 2].map(|i| half + (q[i] - half) * k),
+                    );
+                }
+                if (flags & LUMETRI_FADED) != 0 {
+                    let scale = one - N::lit(0.25) * faded;
+                    let lift = N::lit(0.12) * faded;
+                    v = [0, 1, 2].map(|i| v[i] * scale + lift);
+                }
+                if (flags & LUMETRI_CREATIVE) != 0 {
+                    let st_k = next();
+                    let ht_k = next();
+                    let l2 = luma709(v).clamp(zero, one);
+                    let nl2 = one - l2;
+                    v = [0, 1, 2].map(|i| v[i] + st_k[i] * nl2 + ht_k[i] * l2);
+                }
+                if (flags & LUMETRI_SAT) != 0 {
+                    let l3 = luma709(v);
+                    let cur_sat = v[0].max(v[1]).max(v[2]) - v[0].min(v[1]).min(v[2]);
+                    let sat_mult = sat * (one + vib * (one - cur_sat.clamp(zero, one)));
+                    v = [0, 1, 2].map(|i| l3 + (v[i] - l3) * sat_mult);
+                }
+            } else if (flags & LUMETRI_CREATIVE) != 0 {
+                let st_k = next();
+                let ht_k = next();
+                let l2 = luma709(v).clamp(zero, one);
+                let nl2 = one - l2;
+                v = [0, 1, 2].map(|i| v[i] + st_k[i] * nl2 + ht_k[i] * l2);
+            }
+            if (flags & LUMETRI_VIGNETTE) != 0 {
+                let p = next();
+                let (va, vmid, vfeather, vround_aspect) = (p[0], p[1], p[2], p[3]);
+                let nx = (coord.px[0] / coord.size[0] - half) * two * vround_aspect;
+                let ny = (coord.px[1] / coord.size[1] - half) * two;
+                let d = (nx * nx + ny * ny).sqrt() / N::lit(std::f32::consts::SQRT_2);
+                let edge = ((d - vmid * N::lit(0.9)) / (vfeather * N::lit(0.9))).clamp(zero, one);
+                let e2 = edge * edge * (three - two * edge);
+                let k = one + va * N::lit(0.2) * e2;
+                v = va.if_at_most(
+                    zero,
+                    || {
+                        let km = k.max(zero);
+                        [v[0] * km, v[1] * km, v[2] * km]
+                    },
+                    || [0, 1, 2].map(|i| v[i] + (one - v[i]) * (k - one)),
+                );
+            }
+            if look > 0 || (flags & LUMETRI_WHEELS) != 0 {
+                // Exact equivalence to `dec(v)` followed by `enc(c)` between basic and look/wheels
+                // without paying any sRGB <-> linear transcendental round-trip!
+                v = [
+                    v[0].clamp(zero, one),
+                    v[1].clamp(zero, one),
+                    v[2].clamp(zero, one),
+                ];
+                if look > 0 {
+                    let look_k = next()[0];
+                    let looked = apply_lumetri_look(look, v);
+                    v = [0, 1, 2].map(|i| v[i] + (looked[i] - v[i]) * look_k);
+                }
+                if (flags & LUMETRI_WHEELS) != 0 {
+                    let lift = next();
+                    let mid = next();
+                    let gain = next();
+                    let l = luma709(v).clamp(zero, one);
+                    let wsh = (one - l) * (one - l);
+                    let whi = l * l;
+                    let wmid = (one - wsh - whi).max(zero);
+                    v = [0, 1, 2]
+                        .map(|i| (v[i] + lift[i] * wsh + mid[i] * wmid) * (one + gain[i] * whi));
+                }
+            }
+            dec3(v)
+        }
+        OpKind::PhotoFilter => {
+            let p0 = next();
+            let p1 = next();
+            let (color, density, keep) = ([p0[0], p0[1], p0[2]], p0[3], p1[0]);
+            let x = [
+                c[0].clamp(zero, one).linear_to_srgb(),
+                c[1].clamp(zero, one).linear_to_srgb(),
+                c[2].clamp(zero, one).linear_to_srgb(),
+            ];
+            let o: [N; 3] = std::array::from_fn(|k| x[k] + (x[k] * color[k] - x[k]) * density);
+            let o = keep.if_at_most(
+                zero,
+                || o,
+                || {
+                    let (was, is) = (luma709(x), luma709(o).max(N::lit(1e-6)));
+                    [o[0] * was / is, o[1] * was / is, o[2] * was / is]
+                },
+            );
+            dec3(o)
+        }
         OpKind::Cineon(way) => {
             let p0 = next();
             let p1 = next();
@@ -370,7 +885,7 @@ pub(crate) fn apply_rgb_op<N: Num>(
             let e = enc3(c);
             dec3([0, 1, 2].map(|k| cineon(e[k], way, &told).clamp(zero, one)))
         }
-        OpKind::AlphaAdjust => c,
+        OpKind::AlphaAdjust | OpKind::Unmult => c,
     }
 }
 
@@ -407,6 +922,44 @@ fn apply_alpha_op<N: Num>(p: [N; 4], kind: OpKind, mut next: impl FnMut() -> [N;
                 },
             )
         }
+        OpKind::Unmult => {
+            let p0 = next();
+            let p1 = next();
+            let told = Unmult {
+                white: p0[0],
+                start: p0[1],
+                width: p0[2],
+                decontaminate: p0[3],
+                clip: p1[0],
+            };
+            let a0 = p[3];
+            let kept = a0.if_at_most(
+                eps,
+                || [zero; 4],
+                || {
+                    let v = [
+                        (p[0] / a0).clamp(zero, one).linear_to_srgb(),
+                        (p[1] / a0).clamp(zero, one).linear_to_srgb(),
+                        (p[2] / a0).clamp(zero, one).linear_to_srgb(),
+                    ];
+                    [v[0] * a0, v[1] * a0, v[2] * a0, a0]
+                },
+            );
+            let u = unmult(kept, &told);
+            let a1 = u[3].clamp(zero, one);
+            a1.if_at_most(
+                eps,
+                || [zero; 4],
+                || {
+                    let v = [
+                        (u[0] / a1).clamp(zero, one).srgb_to_linear(),
+                        (u[1] / a1).clamp(zero, one).srgb_to_linear(),
+                        (u[2] / a1).clamp(zero, one).srgb_to_linear(),
+                    ];
+                    [v[0] * a1, v[1] * a1, v[2] * a1, a1]
+                },
+            )
+        }
         _ => p,
     }
 }
@@ -415,9 +968,10 @@ fn apply_alpha_op<N: Num>(p: [N; 4], kind: OpKind, mut next: impl FnMut() -> [N;
 /// Consecutive RGB-only ops share a single unpremultiply/repremultiply region so intermediate
 /// color-gauge round-trips cancel automatically inside [`Graph`].
 #[inline(always)]
-pub fn eval_chain<N: Num>(
+pub(crate) fn eval_chain_at<N: Num>(
     mut p: [N; 4],
     kinds: &[OpKind],
+    coord: CoordCtx<N>,
     mut next_param: impl FnMut() -> [N; 4],
 ) -> [N; 4] {
     let eps = N::lit(1e-6);
@@ -432,20 +986,15 @@ pub fn eval_chain<N: Num>(
             let a = p[3];
             p = a.if_at_most(
                 eps,
-                || {
-                    // Consume the same parameter count even on the skip path in eager tracing.
-                    p
-                },
+                || p,
                 || {
                     let mut c = [p[0] / a, p[1] / a, p[2] / a];
                     for &kind in run {
-                        c = apply_rgb_op(c, kind, &mut next_param);
+                        c = apply_rgb_op(c, kind, coord, &mut next_param);
                     }
                     [c[0] * a, c[1] * a, c[2] * a, a]
                 },
             );
-            // When `N` is `f32`/`Dual` and `a <= 1e-6`, advance parameter cursor past the skipped run.
-            // (On `Sym`, `if_at_most` evaluates both closures, so `next_param` was already consumed.)
         } else {
             p = apply_alpha_op(p, kinds[i], &mut next_param);
             i += 1;
@@ -454,11 +1003,26 @@ pub fn eval_chain<N: Num>(
     p
 }
 
-/// Evaluate a slice of runtime [`PixelOp`]s over any [`Num`] (`f32` or [`crate::dual::Dual`]) with
-/// indexed parameter lookup (always safe under lazy short-circuiting).
-pub fn eval_fused<N: Num>(mut p: [N; 4], ops: &[PixelOp]) -> [N; 4] {
+/// Apply a sequence of [`OpKind`]s to a premultiplied linear RGBA pixel over any [`Num`].
+#[inline(always)]
+pub fn eval_chain<N: Num>(
+    p: [N; 4],
+    kinds: &[OpKind],
+    next_param: impl FnMut() -> [N; 4],
+) -> [N; 4] {
+    let coord = CoordCtx {
+        px: [N::lit(0.0), N::lit(0.0)],
+        size: [N::lit(1.0), N::lit(1.0)],
+    };
+    eval_chain_at(p, kinds, coord, next_param)
+}
+
+/// Evaluate a slice of runtime [`PixelOp`]s over any [`Num`] (`f32` or [`crate::dual::Dual`]) at
+/// pixel `(px_x, px_y)` on a canvas `(size_x, size_y)`.
+pub fn eval_fused_at<N: Num>(mut p: [N; 4], ops: &[PixelOp], px: [N; 2], size: [N; 2]) -> [N; 4] {
     let packed = pack_params(ops);
     let kinds: Vec<OpKind> = ops.iter().map(PixelOp::kind).collect();
+    let coord = CoordCtx { px, size };
     let eps = N::lit(1e-6);
     let mut cursor = 0usize;
     let mut i = 0usize;
@@ -481,7 +1045,7 @@ pub fn eval_fused<N: Num>(mut p: [N; 4], ops: &[PixelOp]) -> [N; 4] {
                     let mut idx = run_start;
                     let mut c = [p[0] / a, p[1] / a, p[2] / a];
                     for &kind in run {
-                        c = apply_rgb_op(c, kind, || {
+                        c = apply_rgb_op(c, kind, coord, || {
                             let row = packed[idx];
                             idx += 1;
                             row.map(N::lit)
@@ -502,6 +1066,17 @@ pub fn eval_fused<N: Num>(mut p: [N; 4], ops: &[PixelOp]) -> [N; 4] {
         }
     }
     p
+}
+
+/// Evaluate a slice of runtime [`PixelOp`]s over any [`Num`] (`f32` or [`crate::dual::Dual`]) with
+/// indexed parameter lookup (always safe under lazy short-circuiting).
+pub fn eval_fused<N: Num>(p: [N; 4], ops: &[PixelOp]) -> [N; 4] {
+    eval_fused_at(
+        p,
+        ops,
+        [N::lit(0.0), N::lit(0.0)],
+        [N::lit(1.0), N::lit(1.0)],
+    )
 }
 
 /// Compiled WGSL compute shader for a fused sequence of pointwise ops.
@@ -548,13 +1123,17 @@ pub fn compile_fused(kinds: &[OpKind]) -> FusedShader {
     let (graph, roots) = if all_rgb {
         Graph::trace(|| {
             let mut cursor = 0usize;
+            let coord = CoordCtx {
+                px: [Graph::input("f32(id.x)"), Graph::input("f32(id.y)")],
+                size: [Graph::input("f32(size.x)"), Graph::input("f32(size.y)")],
+            };
             let mut c = [
                 Graph::input("c.x"),
                 Graph::input("c.y"),
                 Graph::input("c.z"),
             ];
             for &kind in kinds {
-                c = apply_rgb_op(c, kind, || {
+                c = apply_rgb_op(c, kind, coord, || {
                     let slot = cursor;
                     cursor += 1;
                     [
@@ -570,13 +1149,17 @@ pub fn compile_fused(kinds: &[OpKind]) -> FusedShader {
     } else {
         Graph::trace(|| {
             let mut cursor = 0usize;
+            let coord = CoordCtx {
+                px: [Graph::input("f32(id.x)"), Graph::input("f32(id.y)")],
+                size: [Graph::input("f32(size.x)"), Graph::input("f32(size.y)")],
+            };
             let q = [
                 Graph::input("q.x"),
                 Graph::input("q.y"),
                 Graph::input("q.z"),
                 Graph::input("q.w"),
             ];
-            let out = eval_chain(q, kinds, || {
+            let out = eval_chain_at(q, kinds, coord, || {
                 let slot = cursor;
                 cursor += 1;
                 [
