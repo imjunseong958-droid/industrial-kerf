@@ -678,7 +678,7 @@ pub fn paint_filmstrip(
         return false;
     }
     let wanted = strip_height(height * window.scale_factor());
-    let Some((strip, poster)) = artwork.strip_source(source, wanted) else {
+    let Some(frames) = artwork.strip_source(source, wanted) else {
         return false;
     };
     let tile = (height * 16.0 / 9.0).round().max(6.0);
@@ -691,15 +691,7 @@ pub fn paint_filmstrip(
         window.paint_quad(gpui::fill(visible, gpui::black()));
         while x < right {
             let seconds = source_at(f64::from((x - left) / pixels_per_second));
-            let image = strip
-                .as_ref()
-                .and_then(|strip| {
-                    strip
-                        .frame_index(seconds)
-                        .and_then(|index| strip.frames.get(index).cloned())
-                })
-                .or_else(|| poster.clone());
-            if let Some(image) = image {
+            if let Some(image) = frames.frame_at(seconds) {
                 let tile_bounds = Bounds {
                     origin: point(px(x), bounds.origin.y),
                     size: gpui::size(px(tile), bounds.size.height),
@@ -713,6 +705,27 @@ pub fn paint_filmstrip(
 }
 
 // ---------------------------------------------------------------- the cache
+
+/// What is ready to paint a clip's filmstrip tiles with.
+enum StripSource {
+    Strip {
+        strip: Arc<Filmstrip>,
+        fallback: Option<Arc<RenderImage>>,
+    },
+    Poster(Arc<RenderImage>),
+}
+
+impl StripSource {
+    fn frame_at(&self, seconds: f64) -> Option<Arc<RenderImage>> {
+        match self {
+            Self::Strip { strip, fallback } => strip
+                .frame_index(seconds)
+                .and_then(|index| strip.frames.get(index).cloned())
+                .or_else(|| fallback.clone()),
+            Self::Poster(poster) => Some(poster.clone()),
+        }
+    }
+}
 
 /// What is known of a piece of artwork.
 enum Slot<T> {
@@ -962,24 +975,14 @@ impl Artwork {
     /// about `height` pixels ([`strip_height`]); its poster until the strip
     /// comes, which this asks for the first time. None with neither.
     pub fn frame_at(&self, id: &str, seconds: f64, height: f32) -> Option<Arc<RenderImage>> {
-        let (strip, poster) = self.strip_source(id, strip_height(height))?;
-        strip
-            .and_then(|strip| {
-                strip
-                    .frame_index(seconds)
-                    .and_then(|index| strip.frames.get(index).cloned())
-            })
-            .or(poster)
+        self.strip_source(id, strip_height(height))?
+            .frame_at(seconds)
     }
 
     /// Acquires media `id`'s filmstrip (at quantized pixel `height`) and its
     /// fallback poster in a single lock, queueing the strip job on first ask.
     /// Returns `None` when neither a ready strip nor a poster is available.
-    fn strip_source(
-        &self,
-        id: &str,
-        height: u32,
-    ) -> Option<(Option<Arc<Filmstrip>>, Option<Arc<RenderImage>>)> {
+    fn strip_source(&self, id: &str, height: u32) -> Option<StripSource> {
         let mut state = self.shared.lock();
         let entry = state.entries.get_mut(id)?;
         let poster = entry.poster.as_ref().and_then(Slot::ready);
@@ -987,8 +990,13 @@ impl Artwork {
             return None;
         }
         match entry.strips.get(&height) {
-            Some(Slot::Ready(strip)) => return Some((Some(strip.clone()), poster)),
-            Some(_) => return poster.map(|poster| (None, Some(poster))),
+            Some(Slot::Ready(strip)) => {
+                return Some(StripSource::Strip {
+                    strip: strip.clone(),
+                    fallback: poster,
+                });
+            }
+            Some(_) => return poster.map(StripSource::Poster),
             None => {}
         }
         // Not asked for at this height yet: once the poster is there (a file
@@ -997,7 +1005,7 @@ impl Artwork {
             if matches!(entry.poster, Some(Slot::Failed) | None) {
                 entry.strips.insert(height, Slot::Failed);
             }
-            return poster.map(|poster| (None, Some(poster)));
+            return poster.map(StripSource::Poster);
         }
         entry.strips.insert(height, Slot::Asked);
         let job = Job {
@@ -1013,7 +1021,7 @@ impl Artwork {
         self.start_workers(&mut state);
         drop(state);
         self.shared.wake.notify_all();
-        poster.map(|poster| (None, Some(poster)))
+        poster.map(StripSource::Poster)
     }
 
     /// Has `on_change` called from the thread that made it each time
