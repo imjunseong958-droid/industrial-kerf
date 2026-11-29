@@ -575,6 +575,15 @@ impl Graph {
         self.intern_node(Op::LinearToSrgb(a))
     }
 
+    fn linear_to_srgb_exact(&mut self, a: u32) -> Sym {
+        self.stats.raw_ops += 1;
+        if let Some(x) = self.as_lit(a) {
+            self.stats.folded_constants += 1;
+            return self.lit(x.linear_to_srgb());
+        }
+        self.intern_node(Op::LinearToSrgb(a))
+    }
+
     fn srgb_to_linear(&mut self, a: u32) -> Sym {
         self.stats.raw_ops += 1;
         if let Some(x) = self.as_lit(a) {
@@ -786,6 +795,9 @@ impl Num for Sym {
     }
     fn linear_to_srgb(self) -> Self {
         ACTIVE.with(|cell| cell.borrow_mut().linear_to_srgb(self.0))
+    }
+    fn linear_to_srgb_exact(self) -> Self {
+        ACTIVE.with(|cell| cell.borrow_mut().linear_to_srgb_exact(self.0))
     }
     fn srgb_to_linear(self) -> Self {
         ACTIVE.with(|cell| cell.borrow_mut().srgb_to_linear(self.0))
