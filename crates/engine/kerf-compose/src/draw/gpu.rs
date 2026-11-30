@@ -3377,10 +3377,11 @@ impl Drawing {
         Some(Some(pic))
     }
 
-    /// Run a sequence of GPU clip ops, fusing spatial ops (`Resample`/`Crop`) with trailing
-    /// pointwise ops, commuting `Crop` past leading RGB-only ops into one spatial-fused dispatch,
-    /// fusing contiguous pointwise chains into a single compiled GPU dispatch, and evaluating
-    /// `TrackMatte` / `PosterizeTime` natively on GPU.
+    /// Run a sequence of GPU clip ops, optimizing maximal contiguous runs of spatial (`Resample`,
+    /// `Crop`) and pointwise color/tone effects through the bounded Fiber-Bundle E-Graph compiler
+    /// (`PGL(3)` homography folding, fiber commutation, `GL(3)` linear color matrix folding, 1D
+    /// tone LUT folding, and color-gauge cancellation), while evaluating `TrackMatte` /
+    /// `PosterizeTime` natively on GPU.
     fn run_gpu_ops_ctx(
         &self,
         frame: &mut GpuFrame<'static>,
@@ -3390,64 +3391,21 @@ impl Drawing {
     ) -> Option<GpuPicture> {
         let mut i = 0;
         while i < ops.len() {
-            if let Op::Effect(effect) = &ops[i]
-                && let Some(spatial) = effect.as_spatial_op()
-            {
-                let mut tail = Vec::new();
-                let mut j = i + 1;
-                while j < ops.len() {
-                    if let Op::Effect(next) = &ops[j]
-                        && let Some(pixel_op) = next.as_pixel_op()
-                    {
-                        tail.push(pixel_op);
-                        j += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if !tail.is_empty() {
-                    picture = GpuEffect::run_spatial_fused(frame, picture, spatial, &tail)?;
-                    i = j;
-                    continue;
-                }
-            }
-            let mut fused = Vec::new();
+            let size = (picture.w, picture.h);
+            let mut chain: Vec<&GpuEffect> = Vec::new();
             let mut j = i;
             while j < ops.len() {
                 if let Op::Effect(effect) = &ops[j]
-                    && let Some(pixel_op) = effect.as_pixel_op()
+                    && effect.as_pipeline_stage(size).is_some()
                 {
-                    fused.push(pixel_op);
+                    chain.push(effect);
                     j += 1;
                 } else {
                     break;
                 }
             }
-            // Algebraic commutation: `[RGB-only*, Crop, PixelOp*] -> [Crop, RGB-only*, PixelOp*]`
-            // merges all of them into a single spatial-fused compute dispatch.
-            if !fused.is_empty()
-                && fused.iter().all(|p| p.kind().rgb_only())
-                && j < ops.len()
-                && let Op::Effect(effect) = &ops[j]
-                && let Some(crop) = effect.as_crop_op()
-            {
-                let mut k = j + 1;
-                while k < ops.len() {
-                    if let Op::Effect(next) = &ops[k]
-                        && let Some(pixel_op) = next.as_pixel_op()
-                    {
-                        fused.push(pixel_op);
-                        k += 1;
-                    } else {
-                        break;
-                    }
-                }
-                picture = GpuEffect::run_spatial_fused(frame, picture, crop, &fused)?;
-                i = k;
-                continue;
-            }
-            if fused.len() >= 2 || (fused.len() == 1 && fused[0].kind().prefers_fused()) {
-                picture = GpuEffect::run_fused(frame, picture, &fused)?;
+            if chain.len() >= 2 || (chain.len() == 1 && chain[0].prefers_fused()) {
+                picture = GpuEffect::run_effect_chain(frame, picture, &chain)?;
                 i = j;
                 continue;
             }

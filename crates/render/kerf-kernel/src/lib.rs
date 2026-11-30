@@ -4,6 +4,7 @@
 
 pub mod autograde;
 pub mod dual;
+pub mod egraph;
 pub mod fusion;
 pub mod ir;
 pub mod spatial;
@@ -72,6 +73,13 @@ pub trait Num:
     fn linear_to_srgb_exact(self) -> Self {
         self.linear_to_srgb()
     }
+
+    /// Look up a 1024-interval linearly interpolated 1D tone LUT (`ToneLut1D`) on channel `ch`
+    /// stored in GPU `aux` texture row `row` (for `Sym`/`Traced`, `lut` is unused).
+    #[inline(always)]
+    fn sample_lut1d(self, _lut: Option<&egraph::ToneLut1D>, _channel: usize, _row: u16) -> Self {
+        self
+    }
 }
 
 impl Num for f32 {
@@ -130,6 +138,13 @@ impl Num for f32 {
             yes()
         } else {
             no()
+        }
+    }
+    #[inline(always)]
+    fn sample_lut1d(self, lut: Option<&egraph::ToneLut1D>, channel: usize, _row: u16) -> f32 {
+        match lut {
+            Some(lut) => lut.eval_channel(self, channel),
+            None => self.clamp(0.0, 1.0),
         }
     }
 }
@@ -267,6 +282,14 @@ impl Num for Traced {
                 limit.name()
             ))
         })
+    }
+    fn sample_lut1d(self, _lut: Option<&egraph::ToneLut1D>, channel: usize, row: u16) -> Traced {
+        let suffix = match channel {
+            0 => "r",
+            1 => "g",
+            _ => "b",
+        };
+        Traced::of(&format!("sample_lut1d_{suffix}({}, {row})", self.name()))
     }
 }
 

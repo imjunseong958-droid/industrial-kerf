@@ -332,6 +332,43 @@ pub struct UltraKey {
     corrects: bool,
 }
 
+/// Convert an RGB-only [`KeptColor::Curves`] table (no alpha curve) into a 1024-interval
+/// [`kerf_kernel::egraph::ToneLut1D`] so `color.curves` fuses directly with adjacent tone/color
+/// ops inside the E-Graph compiler.
+pub fn curves_as_tone_lut(
+    curved: u32,
+    table: &[f32],
+) -> Option<std::sync::Arc<kerf_kernel::egraph::ToneLut1D>> {
+    if (curved & (1u32 << 4)) != 0 {
+        return None;
+    }
+    let w = KEPT_CURVE_STEPS + 1;
+    if table.len() != w * 4 * 4 {
+        return None;
+    }
+    let curve_of = |which: usize, x: f32| -> f32 {
+        if (curved & (1u32 << which)) == 0 {
+            return x;
+        }
+        if !(0.0..=1.0).contains(&x) {
+            let end_row = if x < 0.0 { 2 } else { 3 };
+            let at = (end_row * w + which) * 4;
+            return table[at + 1] + (x - table[at]) * table[at + 2];
+        }
+        let f = x * KEPT_CURVE_STEPS as f32;
+        let i = (f as usize).min(KEPT_CURVE_STEPS - 1);
+        let row = which / 4;
+        let ch = which % 4;
+        let lo = table[(row * w + i) * 4 + ch];
+        let hi = table[(row * w + i + 1) * 4 + ch];
+        lo + (hi - lo) * (f - i as f32)
+    };
+    let lut = kerf_kernel::egraph::ToneLut1D::from_fn(|x, ch| {
+        curve_of(ch + 1, curve_of(0, x)).clamp(0.0, 1.0)
+    });
+    Some(std::sync::Arc::new(lut))
+}
+
 /// Whether `gpu` can run these kernels.
 pub fn available(gpu: &'static Gpu) -> bool {
     stage::stage(gpu).is_some()

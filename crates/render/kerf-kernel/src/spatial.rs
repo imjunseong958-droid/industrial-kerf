@@ -7,9 +7,10 @@
 //! round-trip between transform/blur/crop and color grading while preserving algebraic
 //! simplification, CSE, and color-gauge cancellation (`linear_to_srgb ∘ srgb_to_linear → id`).
 
+use crate::egraph::{EGraphLimits, Homography3};
 use crate::fusion::{
     apply_rgb_op, eval_chain_at, eval_fused_at, CoordCtx, FusedShader, OpKind, PixelOp,
-    FUSED_HELPERS,
+    FUSED_HELPERS, FUSED_LUT1D_HELPERS,
 };
 use crate::ir::Graph;
 
@@ -18,6 +19,8 @@ use crate::ir::Graph;
 pub enum SpatialEntry {
     /// Inverse affine UV pullback with bilinear sampling, output rect bounds, and opacity scale.
     Pullback,
+    /// Inverse projective `PGL(3)` `3x3` homography UV pullback with bilinear sampling.
+    Homography,
     /// Separable 1D box stencil (`2r + 1` taps) along X (`vertical = false`) or Y (`vertical = true`).
     BoxStencil { vertical: bool, repeat: bool },
     /// Axis-aligned rectangular feather crop.
@@ -29,6 +32,7 @@ impl SpatialEntry {
     pub const fn vec4s(self) -> usize {
         match self {
             Self::Pullback => 3,
+            Self::Homography => 4,
             Self::BoxStencil { .. } => 1,
             Self::Crop => 2,
         }
@@ -61,6 +65,16 @@ pub enum SpatialOp {
         opacity: f32,
         valid: bool,
     },
+    /// Inverse projective `3x3` homography (`PGL(3)`) `dst -> src`, output rect `[x0, x1, y0, y1]`,
+    /// alpha scale `opacity`, validity flag, and whether `rect` covers the entire frame (no interior
+    /// clipping, enabling exact `PGL(3)` composition with subsequent pullbacks).
+    Homography {
+        h: Homography3,
+        rect: [u32; 4],
+        opacity: f32,
+        valid: bool,
+        full_rect: bool,
+    },
     /// Separable 1D box blur pass with integer radius `radius`.
     BoxStencil {
         radius: u32,
@@ -81,6 +95,7 @@ impl SpatialOp {
     pub const fn entry(&self) -> SpatialEntry {
         match *self {
             Self::Pullback { .. } => SpatialEntry::Pullback,
+            Self::Homography { .. } => SpatialEntry::Homography,
             Self::BoxStencil {
                 vertical, repeat, ..
             } => SpatialEntry::BoxStencil { vertical, repeat },
@@ -99,6 +114,23 @@ impl SpatialOp {
             } => {
                 out.push([inv[0], inv[1], inv[2], inv[3]]);
                 out.push([inv[4], inv[5], opacity, if valid { 1.0 } else { 0.0 }]);
+                out.push([
+                    rect[0] as f32,
+                    rect[1] as f32,
+                    rect[2] as f32,
+                    rect[3] as f32,
+                ]);
+            }
+            Self::Homography {
+                h,
+                rect,
+                opacity,
+                valid,
+                ..
+            } => {
+                out.push([h.m[0][0], h.m[0][1], h.m[0][2], h.m[1][0]]);
+                out.push([h.m[1][1], h.m[1][2], h.m[2][0], h.m[2][1]]);
+                out.push([h.m[2][2], opacity, if valid { 1.0 } else { 0.0 }, 0.0]);
                 out.push([
                     rect[0] as f32,
                     rect[1] as f32,
@@ -168,6 +200,10 @@ pub fn compile_spatial(sig: &SpatialSignature) -> FusedShader {
     let vec4s = sig.param_vec4s();
     let entry_slots = sig.entry.vec4s();
     let all_rgb = sig.tail.iter().all(|k| k.rgb_only());
+    let has_lut = sig
+        .tail
+        .iter()
+        .any(|k| matches!(k, OpKind::ToneLut1D { .. }));
 
     let (graph, roots) = if all_rgb {
         Graph::trace(|| {
@@ -184,7 +220,7 @@ pub fn compile_spatial(sig: &SpatialSignature) -> FusedShader {
             let mut prev_lumetri = false;
             for &kind in &sig.tail {
                 let is_lumetri = matches!(kind, OpKind::Lumetri { .. });
-                c = apply_rgb_op(c, kind, coord, prev_lumetri && is_lumetri, || {
+                c = apply_rgb_op(c, kind, coord, prev_lumetri && is_lumetri, &[], || {
                     let slot = cursor;
                     cursor += 1;
                     [
@@ -211,7 +247,7 @@ pub fn compile_spatial(sig: &SpatialSignature) -> FusedShader {
                 Graph::input("q.z"),
                 Graph::input("q.w"),
             ];
-            let out = eval_chain_at(q, &sig.tail, coord, || {
+            let out = eval_chain_at(q, &sig.tail, coord, &[], || {
                 let slot = cursor;
                 cursor += 1;
                 [
@@ -225,12 +261,14 @@ pub fn compile_spatial(sig: &SpatialSignature) -> FusedShader {
         })
     };
 
+    let (graph, roots) = graph.saturate_egraph(&roots, EGraphLimits::default());
     let (body, exprs, stats) = graph.emit_wgsl_body(&roots, "    ");
 
     let extra_helpers = match sig.entry {
-        SpatialEntry::Pullback => PULLBACK_HELPERS,
+        SpatialEntry::Pullback | SpatialEntry::Homography => PULLBACK_HELPERS,
         SpatialEntry::BoxStencil { .. } | SpatialEntry::Crop => "",
     };
+    let lut_helpers = if has_lut { FUSED_LUT1D_HELPERS } else { "" };
 
     let prologue = match sig.entry {
         SpatialEntry::Pullback => r#"    let s = vec2<i32>(size);
@@ -243,6 +281,24 @@ pub fn compile_spatial(sig: &SpatialSignature) -> FusedShader {
         let vv = u.p[0u].y * pc.x + u.p[0u].w * pc.y + u.p[1u].y;
         if uu >= -1.0 && vv >= -1.0 && uu <= f32(s.x) + 1.0 && vv <= f32(s.y) + 1.0 {
             q = sample_bilinear(uu, vv, s) * u.p[1u].z;
+        }
+    }
+"#
+        .to_owned(),
+        SpatialEntry::Homography => r#"    let s = vec2<i32>(size);
+    let fx = f32(id.x);
+    let fy = f32(id.y);
+    var q = vec4(0.0);
+    if u.p[2u].z != 0.0 && fx >= u.p[3u].x && fx < u.p[3u].y && fy >= u.p[3u].z && fy < u.p[3u].w {
+        let pc = vec2<f32>(id.xy) + vec2(0.5, 0.5);
+        let hw = u.p[1u].z * pc.x + u.p[1u].w * pc.y + u.p[2u].x;
+        if abs(hw) > 1e-6 {
+            let inv_w = 1.0 / hw;
+            let uu = (u.p[0u].x * pc.x + u.p[0u].y * pc.y + u.p[0u].z) * inv_w;
+            let vv = (u.p[0u].w * pc.x + u.p[1u].x * pc.y + u.p[1u].y) * inv_w;
+            if uu >= -1.0 && vv >= -1.0 && uu <= f32(s.x) + 1.0 && vv <= f32(s.y) + 1.0 {
+                q = sample_bilinear(uu, vv, s) * u.p[2u].y;
+            }
         }
     }
 "#
@@ -298,7 +354,7 @@ pub fn compile_spatial(sig: &SpatialSignature) -> FusedShader {
     };
 
     let wgsl = format!(
-        "struct U {{\n    p: array<vec4<f32>, {vec4s}>,\n}};\n\n@group(0) @binding(0) var<uniform> u: U;\n@group(0) @binding(1) var src: texture_2d<f32>;\n@group(0) @binding(2) var dst: texture_storage_2d<rgba32float, write>;\n@group(0) @binding(3) var aux: texture_2d<f32>;\n\n{FUSED_HELPERS}{extra_helpers}\n@compute @workgroup_size(16, 16)\nfn fused(@builtin(global_invocation_id) id: vec3<u32>) {{\n    let size = textureDimensions(dst);\n    if id.x >= size.x || id.y >= size.y {{\n        return;\n    }}\n    let coord = vec2<i32>(id.xy);\n{prologue}{store}}}\n"
+        "struct U {{\n    p: array<vec4<f32>, {vec4s}>,\n}};\n\n@group(0) @binding(0) var<uniform> u: U;\n@group(0) @binding(1) var src: texture_2d<f32>;\n@group(0) @binding(2) var dst: texture_storage_2d<rgba32float, write>;\n@group(0) @binding(3) var aux: texture_2d<f32>;\n\n{FUSED_HELPERS}{lut_helpers}{extra_helpers}\n@compute @workgroup_size(16, 16)\nfn fused(@builtin(global_invocation_id) id: vec3<u32>) {{\n    let size = textureDimensions(dst);\n    if id.x >= size.x || id.y >= size.y {{\n        return;\n    }}\n    let coord = vec2<i32>(id.xy);\n{prologue}{store}}}\n"
     );
 
     FusedShader {
@@ -369,6 +425,32 @@ pub fn eval_spatial_fused(
                             [0.0; 4]
                         } else {
                             sample_bilinear_cpu(src, w, h, uu, vv).map(|v| v * opacity)
+                        }
+                    }
+                }
+                SpatialOp::Homography {
+                    h: hom,
+                    rect,
+                    opacity,
+                    valid,
+                    ..
+                } => {
+                    let (ux, uy) = (x as u32, y as u32);
+                    if !valid || ux < rect[0] || ux >= rect[1] || uy < rect[2] || uy >= rect[3] {
+                        [0.0; 4]
+                    } else {
+                        let pcx = x as f32 + 0.5;
+                        let pcy = y as f32 + 0.5;
+                        match hom.eval(pcx, pcy) {
+                            Some([uu, vv])
+                                if uu >= -1.0
+                                    && vv >= -1.0
+                                    && uu <= w as f32 + 1.0
+                                    && vv <= h as f32 + 1.0 =>
+                            {
+                                sample_bilinear_cpu(src, w, h, uu, vv).map(|v| v * opacity)
+                            }
+                            _ => [0.0; 4],
                         }
                     }
                 }

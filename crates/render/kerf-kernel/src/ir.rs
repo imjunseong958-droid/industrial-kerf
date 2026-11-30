@@ -21,10 +21,12 @@ pub struct GraphStats {
     pub gauge_cancellations: usize,
     pub cse_hits: usize,
     pub live_nodes: usize,
+    pub egraph_rewrites: usize,
+    pub egraph_nodes: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Op {
+pub(crate) enum Op {
     Lit(f32),
     Input(String),
     Add(u32, u32),
@@ -43,7 +45,13 @@ enum Op {
     Log10(u32),
     RemEuclid(u32, u32),
     LinearToSrgb(u32),
+    LinearToSrgbExact(u32),
     SrgbToLinear(u32),
+    Lut1D {
+        x: u32,
+        channel: u8,
+        row: u16,
+    },
     SelectAtMost {
         lhs: u32,
         rhs: u32,
@@ -72,7 +80,9 @@ enum OpKey {
     Log10(u32),
     RemEuclid(u32, u32),
     LinearToSrgb(u32),
+    LinearToSrgbExact(u32),
     SrgbToLinear(u32),
+    Lut1D(u32, u8, u16),
     SelectAtMost(u32, u32, u32, u32),
 }
 
@@ -104,7 +114,9 @@ fn op_key(op: &Op) -> OpKey {
         Op::Log10(a) => OpKey::Log10(*a),
         Op::RemEuclid(a, b) => OpKey::RemEuclid(*a, *b),
         Op::LinearToSrgb(a) => OpKey::LinearToSrgb(*a),
+        Op::LinearToSrgbExact(a) => OpKey::LinearToSrgbExact(*a),
         Op::SrgbToLinear(a) => OpKey::SrgbToLinear(*a),
+        Op::Lut1D { x, channel, row } => OpKey::Lut1D(*x, *channel, *row),
         Op::SelectAtMost { lhs, rhs, yes, no } => OpKey::SelectAtMost(*lhs, *rhs, *yes, *no),
     }
 }
@@ -121,7 +133,7 @@ pub(crate) fn fmt_f32(v: f32) -> String {
 }
 
 /// SSA computation graph built by tracing generic [`Num`] functions over [`Sym`].
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Graph {
     nodes: Vec<Op>,
     intern: HashMap<OpKey, u32>,
@@ -150,6 +162,85 @@ impl Graph {
         self.stats
     }
 
+    pub(crate) fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub(crate) fn node(&self, idx: usize) -> &Op {
+        &self.nodes[idx]
+    }
+
+    pub(crate) fn push_interned(&mut self, op: Op) -> Sym {
+        self.intern_node(op)
+    }
+
+    pub(crate) fn inherit_stats(
+        &mut self,
+        prev: GraphStats,
+        egraph_rewrites: usize,
+        gauge_hits: usize,
+        egraph_nodes: usize,
+    ) {
+        self.stats = prev;
+        self.stats.egraph_rewrites += egraph_rewrites;
+        self.stats.gauge_cancellations += gauge_hits;
+        self.stats.egraph_nodes = egraph_nodes;
+    }
+
+    /// Run bounded E-Graph equality saturation over `roots`, returning an algebraically simplified
+    /// equivalent [`Graph`] and remapped root handles.
+    pub fn saturate_egraph(
+        &self,
+        roots: &[Sym],
+        limits: crate::egraph::EGraphLimits,
+    ) -> (Self, Vec<Sym>) {
+        crate::egraph::saturate_ir_graph(self, roots, limits)
+    }
+
+    pub(crate) fn live_mask(&self, roots: &[Sym]) -> Vec<bool> {
+        let mut live = vec![false; self.nodes.len()];
+        let mut stack: Vec<u32> = roots.iter().map(|s| s.0).collect();
+        while let Some(id) = stack.pop() {
+            let idx = id as usize;
+            if live[idx] {
+                continue;
+            }
+            live[idx] = true;
+            match &self.nodes[idx] {
+                Op::Lit(_) | Op::Input(_) => {}
+                Op::Neg(a)
+                | Op::Sqrt(a)
+                | Op::Abs(a)
+                | Op::PowConst(a, _)
+                | Op::Exp(a)
+                | Op::Log10(a)
+                | Op::LinearToSrgb(a)
+                | Op::LinearToSrgbExact(a)
+                | Op::SrgbToLinear(a)
+                | Op::Lut1D { x: a, .. } => stack.push(*a),
+                Op::Add(a, b)
+                | Op::Sub(a, b)
+                | Op::Mul(a, b)
+                | Op::Div(a, b)
+                | Op::Min(a, b)
+                | Op::Max(a, b)
+                | Op::Hypot(a, b)
+                | Op::Pow(a, b)
+                | Op::RemEuclid(a, b) => {
+                    stack.push(*a);
+                    stack.push(*b);
+                }
+                Op::SelectAtMost { lhs, rhs, yes, no } => {
+                    stack.push(*lhs);
+                    stack.push(*rhs);
+                    stack.push(*yes);
+                    stack.push(*no);
+                }
+            }
+        }
+        live
+    }
+
     fn as_lit(&self, id: u32) -> Option<f32> {
         match self.nodes[id as usize] {
             Op::Lit(v) => Some(v),
@@ -168,7 +259,10 @@ impl Graph {
             }
             Op::PowConst(a, p) => self.is_non_negative(*a) || *p == 2.0,
             Op::Pow(a, _) => self.is_non_negative(*a),
-            Op::LinearToSrgb(a) | Op::SrgbToLinear(a) => self.is_non_negative(*a),
+            Op::LinearToSrgb(a) | Op::LinearToSrgbExact(a) | Op::SrgbToLinear(a) => {
+                self.is_non_negative(*a)
+            }
+            Op::Lut1D { .. } => true,
             Op::SelectAtMost { yes, no, .. } => {
                 self.is_non_negative(*yes) && self.is_non_negative(*no)
             }
@@ -191,7 +285,10 @@ impl Graph {
             Op::Pow(a, b) => {
                 self.is_non_negative(*a) && self.is_at_most_one(*a) && self.is_non_negative(*b)
             }
-            Op::LinearToSrgb(a) | Op::SrgbToLinear(a) => self.is_at_most_one(*a),
+            Op::LinearToSrgb(a) | Op::LinearToSrgbExact(a) | Op::SrgbToLinear(a) => {
+                self.is_at_most_one(*a)
+            }
+            Op::Lut1D { .. } => true,
             Op::SelectAtMost { yes, no, .. } => {
                 self.is_at_most_one(*yes) && self.is_at_most_one(*no)
             }
@@ -581,7 +678,7 @@ impl Graph {
             self.stats.folded_constants += 1;
             return self.lit(x.linear_to_srgb());
         }
-        self.intern_node(Op::LinearToSrgb(a))
+        self.intern_node(Op::LinearToSrgbExact(a))
     }
 
     fn srgb_to_linear(&mut self, a: u32) -> Sym {
@@ -598,6 +695,11 @@ impl Graph {
             return Sym(inner);
         }
         self.intern_node(Op::SrgbToLinear(a))
+    }
+
+    fn lut1d(&mut self, x: u32, channel: u8, row: u16) -> Sym {
+        self.stats.raw_ops += 1;
+        self.intern_node(Op::Lut1D { x, channel, row })
     }
 
     fn select_at_most(&mut self, lhs: u32, rhs: u32, yes: u32, no: u32) -> Sym {
@@ -622,46 +724,10 @@ impl Graph {
     }
 
     /// Emit dead-code-eliminated WGSL statements computing `roots`, returning `(body, root_exprs, stats)`.
-    /// Expects `kpow`, `lin_to_srgb`, and `srgb_to_lin` helpers in scope.
+    /// Expects `kpow`, `lin_to_srgb`, and `srgb_to_lin` helpers in scope (plus `sample_lut1d_{r,g,b}`
+    /// when any `ToneLut1D` op is present).
     pub fn emit_wgsl_body(&self, roots: &[Sym], indent: &str) -> (String, Vec<String>, GraphStats) {
-        let mut live = vec![false; self.nodes.len()];
-        let mut stack: Vec<u32> = roots.iter().map(|s| s.0).collect();
-        while let Some(id) = stack.pop() {
-            let idx = id as usize;
-            if live[idx] {
-                continue;
-            }
-            live[idx] = true;
-            match &self.nodes[idx] {
-                Op::Lit(_) | Op::Input(_) => {}
-                Op::Neg(a)
-                | Op::Sqrt(a)
-                | Op::Abs(a)
-                | Op::PowConst(a, _)
-                | Op::Exp(a)
-                | Op::Log10(a)
-                | Op::LinearToSrgb(a)
-                | Op::SrgbToLinear(a) => stack.push(*a),
-                Op::Add(a, b)
-                | Op::Sub(a, b)
-                | Op::Mul(a, b)
-                | Op::Div(a, b)
-                | Op::Min(a, b)
-                | Op::Max(a, b)
-                | Op::Hypot(a, b)
-                | Op::Pow(a, b)
-                | Op::RemEuclid(a, b) => {
-                    stack.push(*a);
-                    stack.push(*b);
-                }
-                Op::SelectAtMost { lhs, rhs, yes, no } => {
-                    stack.push(*lhs);
-                    stack.push(*rhs);
-                    stack.push(*yes);
-                    stack.push(*no);
-                }
-            }
-        }
+        let live = self.live_mask(roots);
 
         let atom = |id: u32| -> String {
             match &self.nodes[id as usize] {
@@ -703,8 +769,18 @@ impl Graph {
                     let (sa, sb) = (atom(*a), atom(*b));
                     format!("{sa} - {sb} * floor({sa} / {sb})")
                 }
-                Op::LinearToSrgb(a) => format!("lin_to_srgb({})", atom(*a)),
+                Op::LinearToSrgb(a) | Op::LinearToSrgbExact(a) => {
+                    format!("lin_to_srgb({})", atom(*a))
+                }
                 Op::SrgbToLinear(a) => format!("srgb_to_lin({})", atom(*a)),
+                Op::Lut1D { x, channel, row } => {
+                    let suffix = match channel {
+                        0 => "r",
+                        1 => "g",
+                        _ => "b",
+                    };
+                    format!("sample_lut1d_{suffix}({}, {row})", atom(*x))
+                }
                 Op::SelectAtMost { lhs, rhs, yes, no } => format!(
                     "select({}, {}, {} <= {})",
                     atom(*no),
@@ -813,5 +889,13 @@ impl Num for Sym {
             let mut graph = cell.borrow_mut();
             std::array::from_fn(|at| graph.select_at_most(self.0, limit.0, yes[at].0, no[at].0))
         })
+    }
+    fn sample_lut1d(
+        self,
+        _lut: Option<&crate::egraph::ToneLut1D>,
+        channel: usize,
+        row: u16,
+    ) -> Self {
+        ACTIVE.with(|cell| cell.borrow_mut().lut1d(self.0, channel as u8, row))
     }
 }

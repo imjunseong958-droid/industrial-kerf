@@ -220,6 +220,25 @@ impl Num for Dual {
             no()
         }
     }
+
+    #[inline(always)]
+    fn sample_lut1d(
+        self,
+        lut: Option<&crate::egraph::ToneLut1D>,
+        channel: usize,
+        _row: u16,
+    ) -> Self {
+        match lut {
+            Some(lut) => {
+                let (value, slope) = lut.eval_channel_deriv(self.value, channel);
+                Self {
+                    value,
+                    deriv: slope * self.deriv,
+                }
+            }
+            None => self.clamp(Self::constant(0.0), Self::constant(1.0)),
+        }
+    }
 }
 
 /// Evaluate `f(x)` and its exact derivative `f'(x)` at `at`.
