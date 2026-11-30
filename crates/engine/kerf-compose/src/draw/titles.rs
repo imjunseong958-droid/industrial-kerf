@@ -148,6 +148,61 @@ pub(super) fn title_on(title: &TitlePlan, run: &SourceRun) -> Image {
     image
 }
 
+/// Cache key for [`title_on_roi`] restricted to the tight subrectangle `(x0, y0, w, h)`.
+pub(super) fn title_roi_key(title: &TitlePlan, run: &SourceRun, roi: dod::PixelBox) -> String {
+    format!(
+        "{}|roi={},{},{}x{}",
+        title_key(title, run),
+        roi.x0,
+        roi.y0,
+        roi.width(),
+        roi.height()
+    )
+}
+
+/// A title drawn directly onto a tight `roi.width() × roi.height()` subrectangle whose top-left
+/// sits at `(roi.x0, roi.y0)` in the full picture of `run`, producing bit-identical pixels to
+/// cropping [`title_on`] without allocating or uploading the transparent exterior.
+pub(super) fn title_on_roi(title: &TitlePlan, run: &SourceRun, roi: dod::PixelBox) -> Image {
+    let (w, h) = (roi.width() as usize, roi.height() as usize);
+    let mut image = Image::new(w, h);
+    let time = run.at;
+    let axes = title_axes(title, time);
+    let text = title_text(title, &axes, run.size.1 as f64);
+    let mid = run.middle();
+    let at = [
+        (mid[0] - f64::from(roi.x0)) as f32,
+        (mid[1] - f64::from(roi.y0)) as f32,
+    ];
+    let Some(reveal) = &title.reveal else {
+        text::draw(&mut image, &text, at, 0.5);
+        return image;
+    };
+    let read = |param: &Param| number(&param.value_at(time));
+    let (progress, soft) = (read(&reveal.reveal), read(&reveal.soft).max(0.01));
+    let down = run.size.1 as f64;
+    let (from_x, from_y, from_scale, from_rotation, from_opacity) = (
+        read(&reveal.from[0]) * down,
+        read(&reveal.from[1]) * down,
+        read(&reveal.scale),
+        read(&reveal.rotation).to_radians(),
+        read(&reveal.opacity),
+    );
+    let look = |piece: usize, pieces: usize| {
+        let coming = ((progress * (pieces as f64 + soft) - piece as f64) / soft).clamp(0.0, 1.0);
+        let along = coming * coming * (3.0 - 2.0 * coming);
+        let away = 1.0 - along;
+        text::Piece {
+            offset: [(from_x * away) as f32, (from_y * away) as f32],
+            scale: (from_scale + (1.0 - from_scale) * along) as f32,
+            rotation: (from_rotation * away) as f32,
+            opacity: (from_opacity + (1.0 - from_opacity) * along) as f32,
+        }
+    };
+    text::draw_pieces(&mut image, &text, at, 0.5, reveal.by_word, &look);
+    image
+}
+
 /// The size a caption's text is drawn at.
 pub(super) fn caption_size(sequence: &SequencePlan, scale: f64) -> f64 {
     (f64::from(sequence.height) * 0.045).max(12.0) * scale
@@ -174,7 +229,7 @@ pub(super) fn caption_text(caption: &CaptionPlan, size: f64) -> Text<'_> {
     }
 }
 
-/// All that goes into what [`caption_on`] draws, to keep that picture by.
+/// All that goes into what [`caption_on_roi`] draws, to keep that picture by.
 pub(super) fn caption_key(
     caption: &CaptionPlan,
     sequence: &SequencePlan,
@@ -194,15 +249,67 @@ pub(super) fn caption_key(
     )
 }
 
-/// A caption drawn on a transparent `w` × `h` picture.
-pub(super) fn caption_on(
+/// Conservative tight pixel bounding box of a caption on a `(w, h)` canvas, or `None` when
+/// the caption draws nothing.
+pub(super) fn caption_extent(
     caption: &CaptionPlan,
     sequence: &SequencePlan,
     scale: f64,
     (w, h): (usize, usize),
+) -> Option<dod::PixelBox> {
+    let size = caption_size(sequence, scale);
+    let text = caption_text(caption, size);
+    let [left, top, right, bottom] = text::extent(&text, [w as f32 / 2.0, h as f32 * 0.95], 1.0)?;
+    let em = f64::from(text.size);
+    let around = em / 2.0
+        + text
+            .outline
+            .map_or(0.0, |(_, width)| f64::from(width) + 2.0)
+        + 2.0;
+    let rect = Rect::new(
+        f64::from(left) - around,
+        f64::from(top) - around,
+        f64::from(right - left) + 2.0 * around,
+        f64::from(bottom - top) + 2.0 * around,
+    );
+    let boxed =
+        dod::PixelBox::from_rect_ceil(rect).clamp_to(dod::PixelBox::from_size(w as u32, h as u32));
+    (!boxed.is_empty()).then_some(boxed)
+}
+
+/// Cache key for [`caption_on_roi`].
+pub(super) fn caption_roi_key(
+    caption: &CaptionPlan,
+    sequence: &SequencePlan,
+    scale: f64,
+    size: (usize, usize),
+    roi: dod::PixelBox,
+) -> String {
+    format!(
+        "{}|roi={},{},{}x{}",
+        caption_key(caption, sequence, scale, size),
+        roi.x0,
+        roi.y0,
+        roi.width(),
+        roi.height()
+    )
+}
+
+/// A caption drawn directly onto a tight `roi.width() × roi.height()` subrectangle whose top-left
+/// sits at `(roi.x0, roi.y0)` on a `(w, h)` canvas.
+pub(super) fn caption_on_roi(
+    caption: &CaptionPlan,
+    sequence: &SequencePlan,
+    scale: f64,
+    (w, h): (usize, usize),
+    roi: dod::PixelBox,
 ) -> Image {
-    let mut image = Image::new(w, h);
+    let mut image = Image::new(roi.width() as usize, roi.height() as usize);
     let text = caption_text(caption, caption_size(sequence, scale));
-    text::draw(&mut image, &text, [w as f32 / 2.0, h as f32 * 0.95], 1.0);
+    let at = [
+        w as f32 / 2.0 - roi.x0 as f32,
+        h as f32 * 0.95 - roi.y0 as f32,
+    ];
+    text::draw(&mut image, &text, at, 1.0);
     image
 }

@@ -1212,3 +1212,177 @@ fn yuv420p_yuv420p10_and_async_stream_match_cpu() {
         assert_eq!(emitted, 2);
     }
 }
+
+#[test]
+fn dod_roi_tight_overlays_and_conservative_fullframe_match_cpu() {
+    if kerf_gpu::shared().is_none() {
+        eprintln!("no GPU; skipping");
+        return;
+    }
+    let check = |name: &str, body: &str, captions: bool, frame_idx: i64| {
+        let document = format!(
+            "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=640x360 audio=48000\n{body}"
+        );
+        let gpu = compositor(&document, Accel::Always, captions);
+        let cpu = compositor(&document, Accel::Never, captions);
+        let at = Rate::FPS_24.time_of(frame_idx);
+        let on_gpu = gpu
+            .frame_on_gpu(at, 1.0)
+            .unwrap_or_else(|| panic!("{name} fell back to CPU"));
+        let on_cpu = cpu.frame(at, 1.0);
+        let mut sum = 0u64;
+        let mut worst = 0u8;
+        for (&a, &b) in on_gpu.rgba.iter().zip(&on_cpu.rgba) {
+            let d = a.abs_diff(b);
+            sum += u64::from(d);
+            worst = worst.max(d);
+        }
+        let mean = sum as f64 / on_gpu.rgba.len() as f64;
+        assert!(
+            mean < 0.3 && worst <= 3,
+            "{name}: mean {mean:.4}, worst {worst}"
+        );
+    };
+
+    // 1. Tight-RoI multi-overlay scene: small title + Gaussian blur + saturation + choker spread
+    //    + small linear-gradient stroked shape + particles + burned-in caption over a dark backdrop.
+    check(
+        "tight roi overlays + blur + choke + caption",
+        concat!(
+            "  track V1 video\n",
+            "    clip bg gen=solid@1 at=0f dur=24f\n",
+            "      set color=#182436\n",
+            "  track V2 video\n",
+            "    clip badge gen=shape@1 at=0f dur=24f\n",
+            "      set kind=ellipse width=0.18 height=0.22 fill_kind=linear fill=#ff6020 fill_2=#ffe040 stroke=#ffffff stroke_width=4 x=-0.25 y=-0.15\n",
+            "      fx blur.gaussian radius=10\n",
+            "      fx color.lumetri saturation=130\n",
+            "  track V3 video\n",
+            "    clip title1 gen=title@1 at=0f dur=24f\n",
+            "      set text=\"KERF\" size=0.09 color=#f0f8ff x=0.18 y=-0.1\n",
+            "      fx blur.gaussian radius=8\n",
+            "      fx matte.simplechoker chokeMatte=-3.0\n",
+            "  track V4 video\n",
+            "    clip sparks gen=particles@1 at=0f dur=24f\n",
+            "      set rate=30 spread=0.15 velocity=0.12 size=6 color=#60e0ff x=0.0 y=0.0\n",
+            "      fx blur.gaussian radius=4\n",
+            "  track S1 subtitle\n",
+            "    clip sub1 caption=\"Tight RoI caption\" at=0f dur=24f\n",
+        ),
+        true,
+        8,
+    );
+
+    // 2. Non-reversed trackmatte shrinks a full-frame solid's DoD to the small matte track's DoD
+    //    (`DoD(A ⊙ M) = DoD(A) ∩ DoD(M)`) + masked solid overlay + downscaled overlay (Landing::halves).
+    check(
+        "tight roi non-reversed trackmatte + masked solid + downscaled",
+        concat!(
+            "  track V1 video\n",
+            "    clip bg gen=solid@1 at=0f dur=24f\n",
+            "      set color=#101820\n",
+            "  track V2 video\n",
+            "    clip fg gen=solid@1 at=0f dur=24f\n",
+            "      set color=#f07030\n",
+            "      fx key.trackmatte@1 matte=V3 composite=matte-alpha\n",
+            "      fx blur.gaussian radius=6\n",
+            "  track V3 video enabled=false\n",
+            "    clip m gen=shape@1 at=0f dur=24f\n",
+            "      set kind=rect width=0.22 height=0.22 fill=#ffffff x=-0.15 y=0.05\n",
+            "  track V4 video\n",
+            "    clip pip gen=solid@1 at=0f dur=24f\n",
+            "      set color=#40d090 scale=0.35 x=0.25 y=-0.2\n",
+            "      mask m1 ellipse=0.5,0.5,0.2,0.25 feather=8\n",
+        ),
+        false,
+        4,
+    );
+
+    // 3. Invariant check — transparency-breaking ops MUST conservatively promote DoD = FullFrame
+    //    with zero RoI clipping artifacts:
+    //    (a) `channel.invert` (alpha channel invert makes exterior opaque!)
+    check(
+        "invariant fullframe invert alpha",
+        concat!(
+            "  track V1 video\n",
+            "    clip bg gen=solid@1 at=0f dur=24f\n",
+            "      set color=#c04020\n",
+            "  track V2 video\n",
+            "    clip dot gen=shape@1 at=0f dur=24f\n",
+            "      set kind=ellipse width=0.16 height=0.16 fill=#20a0ff\n",
+            "      fx channel.invert channel=alpha\n",
+        ),
+        false,
+        2,
+    );
+
+    //    (b) `noise.noise` on a small title generates noise across the whole frame.
+    check(
+        "invariant fullframe noise",
+        concat!(
+            "  track V1 video\n",
+            "    clip bg gen=solid@1 at=0f dur=24f\n",
+            "      set color=#203040\n",
+            "  track V2 video\n",
+            "    clip t gen=title@1 at=0f dur=24f\n",
+            "      set text=\"Hi\" size=0.08\n",
+            "      fx noise.noise amount=40 grain_size=2\n",
+        ),
+        false,
+        3,
+    );
+
+    //    (c) `key.trackmatte` with `reverse=true` keeps the exterior outside a small matte.
+    check(
+        "invariant fullframe reverse trackmatte",
+        concat!(
+            "  track V1 video\n",
+            "    clip bg gen=solid@1 at=0f dur=24f\n",
+            "      set color=#102030\n",
+            "  track V2 video\n",
+            "    clip fg gen=solid@1 at=0f dur=24f\n",
+            "      set color=#e0c030\n",
+            "      fx key.trackmatte@1 matte=V3 composite=matte-alpha reverse=true\n",
+            "  track V3 video enabled=false\n",
+            "    clip hole gen=shape@1 at=0f dur=24f\n",
+            "      set kind=ellipse width=0.2 height=0.2 fill=#ffffff\n",
+        ),
+        false,
+        2,
+    );
+
+    //    (d) Non-zero offset color op (`color.levels` output_black lift & `color.basic` brightness)
+    //        on a small blurred shape.
+    check(
+        "invariant fullframe nonzero offset color",
+        concat!(
+            "  track V1 video\n",
+            "    clip bg gen=solid@1 at=0f dur=24f\n",
+            "      set color=#101018\n",
+            "  track V2 video\n",
+            "    clip s gen=shape@1 at=0f dur=24f\n",
+            "      set kind=ellipse width=0.18 height=0.18 fill=#305080\n",
+            "      fx blur.gaussian radius=12\n",
+            "      fx color.levels out_black=35\n",
+            "      fx color.basic brightness=0.15\n",
+        ),
+        false,
+        2,
+    );
+
+    // 4. Off-screen empty-RoI early cull produces exact backdrop match.
+    check(
+        "offscreen empty roi early cull",
+        concat!(
+            "  track V1 video\n",
+            "    clip bg gen=solid@1 at=0f dur=24f\n",
+            "      set color=#224466\n",
+            "  track V2 video\n",
+            "    clip off gen=shape@1 at=0f dur=24f\n",
+            "      set kind=rect width=0.2 height=0.2 fill=#ff00ff x=3.0 y=3.0\n",
+            "      fx blur.gaussian radius=16\n",
+        ),
+        false,
+        2,
+    );
+}

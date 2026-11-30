@@ -1655,6 +1655,28 @@ impl<'a> Frame<'a> {
         out
     }
 
+    /// Copy the `[x0..x0+w) × [y0..y0+h)` subrectangle of `picture` into a tight pooled working
+    /// [`Picture`] of size `(w, h)`.
+    pub fn crop_subrect(&mut self, picture: &Picture, x0: u32, y0: u32, w: u32, h: u32) -> Picture {
+        debug_assert!(w > 0 && h > 0 && x0 + w <= picture.w && y0 + h <= picture.h);
+        let out = self.take(w, h);
+        self.encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &picture.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: x0, y: y0, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            out.texture.as_image_copy(),
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        out
+    }
+
     /// `adjusted` over `canvas`, weighed at each pixel by the alpha of `weight` and by `opacity`,
     /// as an adjustment layer mixes.
     pub fn mix_weighted(
@@ -2560,6 +2582,117 @@ impl<'a> Frame<'a> {
             self.release(half);
             return out;
         }
+        let canvas_size = (canvas.w as usize, canvas.h as usize);
+        let Some(at) = Landing::new(size, canvas_size, m, rect) else {
+            return canvas;
+        };
+        let inverse = &at.inverse;
+        let uniforms = Uniforms {
+            a: [mode as u32, 0, 0, 0],
+            bounds: [
+                at.columns.start as u32,
+                at.columns.end as u32,
+                at.rows.start as u32,
+                at.rows.end as u32,
+            ],
+            m0: [
+                inverse.a as f32,
+                inverse.b as f32,
+                inverse.c as f32,
+                inverse.d as f32,
+            ],
+            m1: [
+                inverse.e as f32,
+                inverse.f as f32,
+                at.across as f32,
+                at.down as f32,
+            ],
+            rect: [
+                at.rect.x as f32,
+                at.rect.y as f32,
+                at.rect.right() as f32,
+                at.rect.bottom() as f32,
+            ],
+            range: [
+                at.lo[0] as f32,
+                at.lo[1] as f32,
+                at.hi[0] as f32,
+                at.hi[1] as f32,
+            ],
+            p: [opacity, 0.0, 0.0, 0.0],
+        };
+        let rx0 = at.columns.start as u32;
+        let rx1 = at.columns.end as u32;
+        let ry0 = at.rows.start as u32;
+        let ry1 = at.rows.end as u32;
+        let rw = rx1.saturating_sub(rx0);
+        let rh = ry1.saturating_sub(ry0);
+        if rw == 0 || rh == 0 {
+            return canvas;
+        }
+        let gpu = self.gpu;
+        // Tight-RoI subrect composite: when the landing rectangle covers strictly less than half
+        // the canvas and `canvas` is an unshared working picture, composite only over `[rx0..rx1)
+        // × [ry0..ry1)` in place using the same `composite` pipeline with `a.zw = (rx0, ry0)`.
+        if canvas.kept.is_none()
+            && u64::from(rw) * u64::from(rh) * 2 < u64::from(canvas.w) * u64::from(canvas.h)
+        {
+            let roi_uniforms = Uniforms {
+                a: [mode as u32, 0, rx0, ry0],
+                ..uniforms
+            };
+            let sub_src = self.crop_subrect(&canvas, rx0, ry0, rw, rh);
+            let sub_dst = self.kernel(
+                &gpu.composite,
+                &roi_uniforms,
+                &sub_src.view,
+                Some(&source.view),
+                (rw, rh),
+            );
+            self.release(sub_src);
+            self.encoder.copy_texture_to_texture(
+                sub_dst.texture.as_image_copy(),
+                wgpu::TexelCopyTextureInfo {
+                    texture: &canvas.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: rx0,
+                        y: ry0,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: rw,
+                    height: rh,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.release(sub_dst);
+            return canvas;
+        }
+        let out = self.kernel(
+            &gpu.composite,
+            &uniforms,
+            &canvas.view,
+            Some(&source.view),
+            (canvas.w, canvas.h),
+        );
+        self.release(canvas);
+        out
+    }
+
+    #[cfg(test)]
+    fn composite_full_for_test(
+        &mut self,
+        canvas: Picture,
+        source: &Picture,
+        m: &Affine,
+        rect: Rect,
+        opacity: f32,
+        mode: Blend,
+    ) -> Picture {
+        let size = (source.w as usize, source.h as usize);
         let canvas_size = (canvas.w as usize, canvas.h as usize);
         let Some(at) = Landing::new(size, canvas_size, m, rect) else {
             return canvas;
@@ -4593,5 +4726,65 @@ mod tests {
             .finish_yuv420p(&p, YuvOutput::BT709_LIMITED)
             .expect("healthy after ring drops");
         assert_eq!(bytes.len(), 128 * 72 * 3 / 2);
+    }
+
+    #[test]
+    fn composite_roi_matches_full_composite_and_cpu_on_all_blends() {
+        let Some(gpu) = shared() else {
+            eprintln!("no GPU: nothing to compare");
+            return;
+        };
+        // Small 28x20 overlay landed inside a 192x128 canvas (< 2.5% area -> triggers composite_roi)
+        // with non-zero odd offsets so Dissolve's `hash2(cid.x, cid.y)` and subrect copy origins
+        // are exercised across all 27 blend modes.
+        let (cw, ch) = (192, 128);
+        let backdrop = test_picture(cw, ch, 0.42);
+        let overlay = test_picture(28, 20, 0.19);
+        let placements = [
+            (Affine::translate(73.25, 41.75), "shifted"),
+            (
+                Affine::motion(
+                    kerf_draw::Vec2::new(115.0, 67.0),
+                    kerf_draw::Vec2::new(1.15, 0.85),
+                    23.0,
+                    kerf_draw::Vec2::new(14.0, 10.0),
+                ),
+                "rotated",
+            ),
+            // Partially clipped at canvas right/bottom edge.
+            (Affine::translate(178.5, 117.5), "edge_clipped"),
+        ];
+        let rect = Rect::new(1.0, 1.0, 26.0, 18.0);
+        for (m, label) in &placements {
+            for mode in Blend::ALL {
+                let mut cpu = backdrop.clone();
+                composite_placed(&mut cpu, &overlay, m, rect, 0.77, mode);
+
+                let mut f_roi = gpu.frame();
+                let c_roi = f_roi.image(&backdrop);
+                let l_roi = f_roi.image(&overlay);
+                let out_roi = f_roi.composite(c_roi, &l_roi, m, rect, 0.77, mode);
+                let roi_px = f_roi.read_floats(&out_roi).expect("read roi");
+
+                let mut f_full = gpu.frame();
+                let c_full = f_full.image(&backdrop);
+                let l_full = f_full.image(&overlay);
+                let out_full = f_full.composite_full_for_test(c_full, &l_full, m, rect, 0.77, mode);
+                let full_px = f_full.read_floats(&out_full).expect("read full");
+
+                assert_close(
+                    &roi_px,
+                    &full_px,
+                    0.0,
+                    &format!("composite_roi vs full {mode:?} {label}"),
+                );
+                assert_close(
+                    &roi_px,
+                    &cpu.px,
+                    2e-3,
+                    &format!("composite_roi vs cpu {mode:?} {label}"),
+                );
+            }
+        }
     }
 }

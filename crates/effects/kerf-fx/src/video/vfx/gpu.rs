@@ -369,6 +369,159 @@ pub fn curves_as_tone_lut(
     Some(std::sync::Arc::new(lut))
 }
 
+/// Spatial Domain-of-Definition (DoD) / Region-of-Interest (RoI) semantics of a GPU effect.
+///
+/// Any operation that breaks transparency preservation (`f(0, 0, 0, 0) != (0, 0, 0, 0)`),
+/// introduces a non-zero color offset on black, depends on frame coordinates, or reads global
+/// image statistics conservatively promotes to [`OpDomain::FullFrame`], guaranteeing zero RoI
+/// clipping artifacts across all effect combinations.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OpDomain {
+    /// Shift-invariant, transparency-preserving pointwise op (`f(0) = 0`):
+    /// `F(B) = B`, `B(R) = R`.
+    Pointwise,
+    /// Shift-invariant, transparency-preserving local stencil with half-width `(rx, ry)`:
+    /// `F(B) = B ⊕ [-rx, rx] × [-ry, ry]`, `B(R) = R ⊕ [-rx, rx] × [-ry, ry]`.
+    /// When `repeat_edge` is true, out-of-bounds taps clamp to the texture border, so tight-RoI
+    /// buffers include a 1-pixel transparent guard ring wherever the RoI edge is strictly inside
+    /// the full frame.
+    Stencil { rx: i32, ry: i32, repeat_edge: bool },
+    /// Axis-aligned rectangular crop `[x0, x1) × [y0, y1)` in source pixels (`F(B) = B ∩ C`,
+    /// `B(R) = R ∩ C`), shift-invariant once its bounds are shifted by `(-roi.x0, -roi.y0)`.
+    Crop { x0: i32, y0: i32, x1: i32, y1: i32 },
+    /// Affine / projective resample (`inv: dst -> src`, output bounds `rect = [x0, x1, y0, y1]`):
+    /// `F(B) = AABB(M(B)) ∩ rect`, `B(R) = AABB(M^{-1}(R ∩ rect))`.
+    Affine {
+        inv: Option<kerf_geom::Affine>,
+        rect: [u32; 4],
+    },
+    /// Conservative full-frame promotion: breaks transparency preservation, depends on global
+    /// frame coordinates/histograms, or performs a general spatial warp.
+    FullFrame,
+}
+
+impl Kernel {
+    /// Conservative DoD/RoI spatial semantics for this [`Kernel`].
+    pub fn domain_semantics(&self) -> OpDomain {
+        match self {
+            Kernel::Nothing | Kernel::ColorKey { .. } | Kernel::LumaKey { .. } => {
+                OpDomain::Pointwise
+            }
+            Kernel::LogoCutout { invert, .. } => {
+                if *invert {
+                    OpDomain::FullFrame
+                } else {
+                    OpDomain::Pointwise
+                }
+            }
+            Kernel::Choke {
+                radius,
+                choked,
+                dilate,
+                matte,
+                ..
+            } => {
+                if *matte {
+                    OpDomain::FullFrame
+                } else if !*choked {
+                    OpDomain::Pointwise
+                } else if *dilate {
+                    let fill_r =
+                        kerf_raster_fx::box_radii(3.0, 3).into_iter().sum::<usize>() as i32;
+                    let r = (*radius as i32 + 1).max(fill_r);
+                    OpDomain::Stencil {
+                        rx: r,
+                        ry: r,
+                        repeat_edge: false,
+                    }
+                } else {
+                    let r = *radius as i32 + 1;
+                    OpDomain::Stencil {
+                        rx: r,
+                        ry: r,
+                        repeat_edge: true,
+                    }
+                }
+            }
+            Kernel::KeyCleaner { around, .. } => match around {
+                Some(radii) => {
+                    let r = radii.iter().copied().sum::<u32>() as i32 + 1;
+                    OpDomain::Stencil {
+                        rx: r,
+                        ry: r,
+                        repeat_edge: true,
+                    }
+                }
+                None => OpDomain::Pointwise,
+            },
+            Kernel::Kept(kept) => match kept.as_ref() {
+                KeptColor::Through | KeptColor::PhotoFilter(_) | KeptColor::Spill { .. } => {
+                    OpDomain::Pointwise
+                }
+                KeptColor::Curves { curved, table } => {
+                    if (curved & (1u32 << 4)) != 0 {
+                        return OpDomain::FullFrame;
+                    }
+                    let w = KEPT_CURVE_STEPS + 1;
+                    if table.len() != w * 4 * 4 {
+                        return OpDomain::FullFrame;
+                    }
+                    // Any active master/R/G/B curve that lifts 0 to a non-zero value promotes to
+                    // FullFrame as a non-zero offset color op.
+                    for (which, &val) in table.iter().enumerate().take(4) {
+                        if (curved & (1u32 << which)) != 0 && val.abs() > 1e-5 {
+                            return OpDomain::FullFrame;
+                        }
+                    }
+                    OpDomain::Pointwise
+                }
+                KeptColor::HueSaturation {
+                    master, colorize, ..
+                } => {
+                    if colorize.is_some() || master[2] > 1e-6 {
+                        OpDomain::FullFrame
+                    } else {
+                        OpDomain::Pointwise
+                    }
+                }
+                KeptColor::SelectiveColor { .. } | KeptColor::Unmult(_) => OpDomain::FullFrame,
+            },
+            Kernel::Bilateral { ri, colorize, .. } => {
+                if *colorize {
+                    OpDomain::FullFrame
+                } else {
+                    OpDomain::Stencil {
+                        rx: *ri as i32,
+                        ry: *ri as i32,
+                        repeat_edge: true,
+                    }
+                }
+            }
+            Kernel::Median { radius } | Kernel::DustScratches { radius, .. } => OpDomain::Stencil {
+                rx: *radius as i32,
+                ry: *radius as i32,
+                repeat_edge: true,
+            },
+            Kernel::Noise { .. }
+            | Kernel::Grain(_)
+            | Kernel::Cineon { .. }
+            | Kernel::UltraKey(_)
+            | Kernel::RadialZoom { .. }
+            | Kernel::Lumetri(_)
+            | Kernel::Mosaic { .. }
+            | Kernel::Optics { .. }
+            | Kernel::Sphere { .. }
+            | Kernel::PlaneToSphere { .. }
+            | Kernel::Lens { .. }
+            | Kernel::AutoCorrect { .. }
+            | Kernel::ShadowHighlight(_)
+            | Kernel::AutoSpill { .. }
+            | Kernel::Upscale(_)
+            | Kernel::VrFilter { .. } => OpDomain::FullFrame,
+        }
+    }
+}
+
 /// Whether `gpu` can run these kernels.
 pub fn available(gpu: &'static Gpu) -> bool {
     stage::stage(gpu).is_some()

@@ -47,6 +47,7 @@ use std::sync::Arc;
 
 mod bevel;
 mod builder;
+mod dod;
 mod effects;
 mod focus;
 mod geometry;
