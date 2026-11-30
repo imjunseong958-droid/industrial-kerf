@@ -104,6 +104,8 @@ pub struct Gpu {
     finish_signal: wgpu::ComputePipeline,
     finish_grey16_layout: wgpu::BindGroupLayout,
     finish_grey16: wgpu::ComputePipeline,
+    finish_yuv420: wgpu::ComputePipeline,
+    finish_p010: wgpu::ComputePipeline,
     output_layout: wgpu::BindGroupLayout,
     output: wgpu::ComputePipeline,
     dummy: wgpu::TextureView,
@@ -739,6 +741,44 @@ fn finish_grey16_kernel(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::
     (layout, pipeline)
 }
 
+/// The fused OETF + Y'CbCr + 4:2:0 chroma decimation kernels (`finish_yuv420.wgsl` and
+/// `finish_p010.wgsl`), sharing the `[uniform, texture, storage_rw]` layout with `finish_grey16`.
+fn finish_yuv_kernels(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+) -> (wgpu::ComputePipeline, wgpu::ComputePipeline) {
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("kerf-finish-yuv"),
+        bind_group_layouts: &[Some(layout)],
+        immediate_size: 0,
+    });
+    let yuv420_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("kerf-finish-yuv420"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("finish_yuv420.wgsl").into()),
+    });
+    let finish_yuv420 = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("finish_yuv420"),
+        layout: Some(&pipeline_layout),
+        module: &yuv420_module,
+        entry_point: Some("finish_yuv420"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let p010_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("kerf-finish-p010"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("finish_p010.wgsl").into()),
+    });
+    let finish_p010 = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("finish_p010"),
+        layout: Some(&pipeline_layout),
+        module: &p010_module,
+        entry_point: Some("finish_p010"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    (finish_yuv420, finish_p010)
+}
+
 /// The kernels of `planes.wgsl`, each with its layout: a decoded frame's planes into the working
 /// picture (`planes_light`), then into 16-bit code values (`planes_codes`).
 fn planes_kernels(device: &wgpu::Device) -> [(wgpu::BindGroupLayout, wgpu::ComputePipeline); 2] {
@@ -882,6 +922,7 @@ impl Gpu {
         let (finish_layout, finish) = finish_kernel(&device);
         let (finish16_layout, finish16, finish_signal) = finish16_kernels(&device);
         let (finish_grey16_layout, finish_grey16) = finish_grey16_kernel(&device);
+        let (finish_yuv420, finish_p010) = finish_yuv_kernels(&device, &finish_grey16_layout);
         let [(planes_light_layout, planes_light), (planes_codes_layout, planes_codes)] =
             planes_kernels(&device);
         let (output_layout, output) = output_kernel(&device);
@@ -918,6 +959,8 @@ impl Gpu {
             finish_signal,
             finish_grey16_layout,
             finish_grey16,
+            finish_yuv420,
+            finish_p010,
             output_layout,
             output,
             dummy,
@@ -1116,13 +1159,200 @@ pub struct Frame<'a> {
     sent: HashMap<Sent, (wgpu::Texture, Holder)>,
 }
 
+/// How bytes in a mapped staging buffer unpack into the caller's tight output buffer.
+#[derive(Clone, Copy, Debug)]
+enum UnpackLayout {
+    /// Already tightly packed (`total` contiguous bytes at offset 0).
+    Tight { total: usize },
+    /// Single 2D image with row alignment padding (`row > tight`).
+    Strided {
+        row: usize,
+        tight: usize,
+        total: usize,
+    },
+    /// Three planar YUV planes whose GPU rows were padded to whole `u32` words (odd / non-aligned widths).
+    PlanarYuv {
+        y_rows: usize,
+        y_row_bytes: usize,
+        y_tight: usize,
+        c_rows: usize,
+        c_row_bytes: usize,
+        c_tight: usize,
+        u_offset: usize,
+        v_offset: usize,
+        total: usize,
+    },
+}
+
+impl UnpackLayout {
+    fn total(self) -> usize {
+        match self {
+            Self::Tight { total } | Self::Strided { total, .. } | Self::PlanarYuv { total, .. } => {
+                total
+            }
+        }
+    }
+
+    fn unpack(self, data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Tight { total } => data[..total].to_vec(),
+            Self::Strided { row, tight, total } => {
+                let mut packed = Vec::with_capacity(total);
+                for line in data.chunks_exact(row) {
+                    packed.extend_from_slice(&line[..tight]);
+                }
+                packed
+            }
+            Self::PlanarYuv {
+                y_rows,
+                y_row_bytes,
+                y_tight,
+                c_rows,
+                c_row_bytes,
+                c_tight,
+                u_offset,
+                v_offset,
+                total,
+            } => {
+                let mut packed = Vec::with_capacity(total);
+                for r in 0..y_rows {
+                    let start = r * y_row_bytes;
+                    packed.extend_from_slice(&data[start..start + y_tight]);
+                }
+                for r in 0..c_rows {
+                    let start = u_offset + r * c_row_bytes;
+                    packed.extend_from_slice(&data[start..start + c_tight]);
+                }
+                for r in 0..c_rows {
+                    let start = v_offset + r * c_row_bytes;
+                    packed.extend_from_slice(&data[start..start + c_tight]);
+                }
+                packed
+            }
+        }
+    }
+}
+
 /// A finished output picture encoded into a staging buffer inside a [`Frame`], waiting for
 /// [`Frame::read_queued`] to submit and map all queued outputs in one batch.
 pub struct QueuedOutput {
     buffer: wgpu::Buffer,
-    row: u32,
-    tight: usize,
-    total: usize,
+    layout: UnpackLayout,
+}
+
+/// An in-flight GPU frame whose commands and non-blocking `map_async` readback have already been
+/// submitted, waiting to be collected by [`PendingReadback::wait_and_read`].
+///
+/// Dropping a `PendingReadback` without resolving it (for instance on render cancellation or an
+/// FFmpeg I/O error) cleanly discards the staging buffer without deadlocking or returning a
+/// still-mapped buffer to the pool.
+pub struct PendingReadback<'a> {
+    gpu: &'a Gpu,
+    submission: wgpu::SubmissionIndex,
+    buffer: Option<wgpu::Buffer>,
+    receiver: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    layout: UnpackLayout,
+}
+
+impl PendingReadback<'_> {
+    /// Wait for this frame's GPU submission and DMA readback, unpack its bytes, and recycle the
+    /// staging buffer back into the GPU pool. Returns `None` if the device failed or timed out.
+    pub fn wait_and_read(mut self) -> Option<Vec<u8>> {
+        let buffer = self.buffer.take()?;
+        let waited = self.gpu.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(self.submission),
+            timeout: Some(FRAME_TIMEOUT),
+        });
+        if waited.is_err() {
+            return None;
+        }
+        if !matches!(self.receiver.recv_timeout(FRAME_TIMEOUT), Ok(Ok(()))) {
+            return None;
+        }
+        let out = {
+            let data = buffer.slice(..).get_mapped_range().ok()?;
+            self.layout.unpack(&data)
+        };
+        buffer.unmap();
+        let size = buffer.size();
+        self.gpu
+            .pool()
+            .staging
+            .entry(size)
+            .or_default()
+            .push(buffer);
+        if self.gpu.failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(out)
+    }
+}
+
+/// Little's Law 2-slot ring buffer for asynchronous GPU staging readback.
+///
+/// Keeps at most 2 staging buffers in flight simultaneously so GPU execution + DMA of frame `N + 1`
+/// overlaps with CPU post-processing and FFmpeg pipe I/O of frame `N`. Dropping the ring early on
+/// cancellation or downstream error cleanly drops any in-flight slots without blocking or leaking
+/// mapped buffers into the staging pool.
+pub struct ReadbackRing<'a, M = ()> {
+    slots: [Option<(PendingReadback<'a>, M)>; 2],
+    head: usize,
+    len: usize,
+}
+
+impl<'a, M> Default for ReadbackRing<'a, M> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<'a, M> ReadbackRing<'a, M> {
+    pub fn new() -> Self {
+        Self {
+            slots: [None, None],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Enqueue a newly submitted `pending` frame. Once both slots hold in-flight work, waits for
+    /// and returns the older slot while the newly submitted frame stays executing on the GPU.
+    pub fn push(&mut self, pending: PendingReadback<'a>, meta: M) -> Option<(Option<Vec<u8>>, M)> {
+        if self.len < 2 {
+            let tail = (self.head + self.len) & 1;
+            self.slots[tail] = Some((pending, meta));
+            self.len += 1;
+            if self.len == 2 {
+                return self.pop();
+            }
+            return None;
+        }
+        // Already full (defensive): drain oldest first, then insert.
+        let oldest = self.pop();
+        let tail = (self.head + self.len) & 1;
+        self.slots[tail] = Some((pending, meta));
+        self.len += 1;
+        oldest
+    }
+
+    /// Wait for and return the oldest in-flight slot, or `None` when the ring is empty.
+    pub fn pop(&mut self) -> Option<(Option<Vec<u8>>, M)> {
+        if self.len == 0 {
+            return None;
+        }
+        let (pending, meta) = self.slots[self.head].take()?;
+        self.head = (self.head + 1) & 1;
+        self.len -= 1;
+        Some((pending.wait_and_read(), meta))
+    }
 }
 
 /// The most places one run of `smear.wgsl` adds up (`places` in its `U`).
@@ -2524,18 +2754,65 @@ impl<'a> Frame<'a> {
         bytes
     }
 
+    /// Submit the frame and read `picture` back directly packed as 8-bit planar YUV 4:2:0
+    /// (`yuv420p`, 1.5 bytes/pixel), fusing OETF + color matrix + 2x2 chroma decimation on GPU.
+    pub fn finish_yuv420p(mut self, picture: &Picture, yuv: YuvOutput) -> Option<Vec<u8>> {
+        let bytes = self.finish_encoded(picture, Finish::Yuv420p(yuv));
+        if self.gpu.failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        bytes
+    }
+
+    /// Submit the frame and read `picture` back directly packed as 10-bit planar little-endian
+    /// YUV 4:2:0 (`yuv420p10le`, 3 bytes/pixel), fusing sRGB/PQ/HLG OETF + BT.709/BT.2020 Y'CbCr
+    /// + 2x2 chroma decimation on GPU.
+    pub fn finish_yuv420p10(mut self, picture: &Picture, yuv: YuvOutput) -> Option<Vec<u8>> {
+        let bytes = self.finish_encoded(picture, Finish::Yuv420p10(yuv));
+        if self.gpu.failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        bytes
+    }
+
+    /// Encode `picture` with `finish`, submit all GPU commands recorded in this frame, release its
+    /// transient textures/buffers back to the pool, initiate non-blocking `map_async` DMA readback,
+    /// and return a [`PendingReadback`] without blocking so frame `N + 1` can be prepared and
+    /// submitted while frame `N` executes and transfers.
+    pub fn finish_async(mut self, picture: &Picture, finish: Finish) -> PendingReadback<'a> {
+        let (buffer, layout) = self.encode_finish(picture, finish);
+        for (key, target) in self.working_out.drain() {
+            self.used.push((key, target));
+        }
+        let submission = self.submit();
+        self.working.clear();
+        self.working_r32.clear();
+        self.sent.clear();
+        self.gpu.give_back(std::mem::take(&mut self.used));
+        self.gpu
+            .keep_buffers(std::mem::take(&mut self.used_buffers));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        PendingReadback {
+            gpu: self.gpu,
+            submission,
+            buffer: Some(buffer),
+            receiver,
+            layout,
+        }
+    }
+
     /// Encode `picture` into a staging buffer inside this frame and immediately release `picture`
     /// back into the frame's working pool (reusing one encoded target texture across passes) so
     /// simultaneous multi-AOV passes never bloat live VRAM past the pool budget.
     pub fn queue_finish(&mut self, picture: Picture, finish: Finish) -> QueuedOutput {
-        let (buffer, row, tight, total) = self.encode_finish_reused(&picture, finish);
+        let (buffer, layout) = self.encode_finish_reused(&picture, finish);
         self.release(picture);
-        QueuedOutput {
-            buffer,
-            row,
-            tight,
-            total,
-        }
+        QueuedOutput { buffer, layout }
     }
 
     /// Submit all commands recorded in this frame and read back every [`QueuedOutput`] in one
@@ -2576,30 +2853,22 @@ impl<'a> Frame<'a> {
         for receiver in receivers {
             receiver.recv_timeout(FRAME_TIMEOUT).ok()?.ok()?;
         }
-        let unpack = |data: &[u8], item: &QueuedOutput| -> Vec<u8> {
-            if item.row as usize == item.tight {
-                data[..item.total].to_vec()
-            } else {
-                let mut packed = Vec::with_capacity(item.total);
-                for line in data.chunks_exact(item.row as usize) {
-                    packed.extend_from_slice(&line[..item.tight]);
-                }
-                packed
-            }
-        };
         let out = {
             let mut views = Vec::with_capacity(queued.len());
             for item in &queued {
                 views.push(item.buffer.slice(..).get_mapped_range().ok()?);
             }
-            if queued.len() >= 2 && queued.iter().map(|q| q.total).sum::<usize>() >= 256 * 1024 {
+            if queued.len() >= 2
+                && queued.iter().map(|q| q.layout.total()).sum::<usize>() >= 256 * 1024
+            {
                 let mut out: Vec<Vec<u8>> = vec![Vec::new(); queued.len()];
                 std::thread::scope(|s| {
                     for ((slot, view), item) in out.iter_mut().zip(views.iter()).zip(queued.iter())
                     {
                         let data: &[u8] = view;
+                        let layout = item.layout;
                         s.spawn(move || {
-                            *slot = unpack(data, item);
+                            *slot = layout.unpack(data);
                         });
                     }
                 });
@@ -2608,7 +2877,7 @@ impl<'a> Frame<'a> {
                 views
                     .iter()
                     .zip(queued.iter())
-                    .map(|(view, item)| unpack(view, item))
+                    .map(|(view, item)| item.layout.unpack(view))
                     .collect()
             }
         };
@@ -2651,7 +2920,7 @@ impl<'a> Frame<'a> {
         &mut self,
         picture: &Picture,
         ten_bit: bool,
-    ) -> (wgpu::Buffer, u32, usize, usize) {
+    ) -> (wgpu::Buffer, UnpackLayout) {
         let gpu = self.gpu;
         let (w, h) = (picture.w, picture.h);
         let total_px = u64::from(w) * u64::from(h);
@@ -2701,20 +2970,170 @@ impl<'a> Frame<'a> {
         let staging = self.staging(copy_bytes);
         self.encoder
             .copy_buffer_to_buffer(&dst, 0, &staging, 0, copy_bytes);
-        let row = w * 2;
-        let tight = row as usize;
         let total = (total_px * 2) as usize;
-        (staging, row, tight, total)
+        (staging, UnpackLayout::Tight { total })
+    }
+
+    fn encode_finish_yuv(
+        &mut self,
+        picture: &Picture,
+        yuv: YuvOutput,
+        ten_bit: bool,
+    ) -> (wgpu::Buffer, UnpackLayout) {
+        let gpu = self.gpu;
+        let (w, h) = (picture.w, picture.h);
+        let cw = w.div_ceil(2);
+        let ch = h.div_ceil(2);
+        let (y_row_words, c_row_words, sample_bytes): (u32, u32, usize) = if ten_bit {
+            (w.div_ceil(2), cw.div_ceil(2), 2)
+        } else {
+            (w.div_ceil(4), cw.div_ceil(4), 1)
+        };
+        let u_base_word = h * y_row_words;
+        let v_base_word = u_base_word + ch * c_row_words;
+        let total_words = v_base_word + ch * c_row_words;
+        let copy_bytes = (u64::from(total_words) * 4).max(4);
+        let dst = self.working_buffer(copy_bytes);
+
+        let (kr, kb) = yuv.matrix.kr_kb();
+        let kg = 1.0 - kr - kb;
+        let step = if ten_bit { 4.0f32 } else { 1.0f32 };
+        let top = if ten_bit { 1023.0f32 } else { 255.0f32 };
+        let (y_offset, y_scale, c_offset, c_scale) = match yuv.range {
+            kerf_color::Range::Limited => (16.0 * step, 219.0 * step, 128.0 * step, 224.0 * step),
+            kerf_color::Range::Full => (0.0, top, 128.0 * step, top),
+        };
+        let inv_2kb = 1.0 / (2.0 * (1.0 - kb));
+        let inv_2kr = 1.0 / (2.0 * (1.0 - kr));
+        let m_y = [y_scale * kr, y_scale * kg, y_scale * kb, y_offset];
+        let m_cb = [
+            -c_scale * kr * inv_2kb,
+            -c_scale * kg * inv_2kb,
+            c_scale * 0.5,
+            c_offset,
+        ];
+        let m_cr = [
+            c_scale * 0.5,
+            -c_scale * kg * inv_2kr,
+            -c_scale * kb * inv_2kr,
+            c_offset,
+        ];
+        let (transfer_mode, hdr_spec) = match yuv.transfer {
+            YuvTransfer::Srgb => (0u32, None),
+            YuvTransfer::Pq => (1u32, HdrOutput::new(kerf_color::ColorSpace::Rec2100Pq)),
+            YuvTransfer::Hlg => (2u32, HdrOutput::new(kerf_color::ColorSpace::Rec2100Hlg)),
+            YuvTransfer::Signal => (3u32, None),
+        };
+        let (hdr_m, bt2020_luma, hlg_scale, hlg_gamma) = match hdr_spec {
+            Some(h) => (h.to_bt2020, h.bt2020_luma, h.hlg_scale, h.hlg_gamma),
+            None => ([[0.0; 3]; 3], [0.0; 3], 1.0, 1.0),
+        };
+
+        let mut u_bytes = Vec::with_capacity(160);
+        for v in [
+            w,
+            h,
+            y_row_words,
+            c_row_words,
+            u_base_word,
+            v_base_word,
+            transfer_mode,
+            0u32,
+        ] {
+            u_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let floats = [
+            m_y,
+            m_cb,
+            m_cr,
+            [hdr_m[0][0], hdr_m[0][1], hdr_m[0][2], 0.0],
+            [hdr_m[1][0], hdr_m[1][1], hdr_m[1][2], 0.0],
+            [hdr_m[2][0], hdr_m[2][1], hdr_m[2][2], 0.0],
+            [bt2020_luma[0], bt2020_luma[1], bt2020_luma[2], hlg_scale],
+            [hlg_gamma, 0.0, 0.0, 0.0],
+        ];
+        for v in floats.iter().flatten() {
+            u_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let u_buf = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kerf-finish-yuv-u"),
+                contents: &u_bytes,
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kerf-finish-yuv"),
+            layout: &gpu.finish_grey16_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: u_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&picture.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: dst.as_entire_binding(),
+                },
+            ],
+        });
+        if c_row_words > 0 && ch > 0 {
+            let pipeline = if ten_bit {
+                &gpu.finish_p010
+            } else {
+                &gpu.finish_yuv420
+            };
+            let mut pass = self
+                .encoder
+                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("kerf-finish-yuv"),
+                    timestamp_writes: None,
+                });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(c_row_words.div_ceil(16), ch.div_ceil(8), 1);
+        }
+        let staging = self.staging(copy_bytes);
+        self.encoder
+            .copy_buffer_to_buffer(&dst, 0, &staging, 0, copy_bytes);
+
+        let y_row_bytes = (y_row_words * 4) as usize;
+        let c_row_bytes = (c_row_words * 4) as usize;
+        let y_tight = w as usize * sample_bytes;
+        let c_tight = cw as usize * sample_bytes;
+        let total = y_tight * h as usize + 2 * c_tight * ch as usize;
+        let layout = if y_row_bytes == y_tight && c_row_bytes == c_tight {
+            UnpackLayout::Tight { total }
+        } else {
+            UnpackLayout::PlanarYuv {
+                y_rows: h as usize,
+                y_row_bytes,
+                y_tight,
+                c_rows: ch as usize,
+                c_row_bytes,
+                c_tight,
+                u_offset: (u_base_word * 4) as usize,
+                v_offset: (v_base_word * 4) as usize,
+                total,
+            }
+        };
+        (staging, layout)
     }
 
     fn encode_finish_reused(
         &mut self,
         picture: &Picture,
         finish: Finish,
-    ) -> (wgpu::Buffer, u32, usize, usize) {
+    ) -> (wgpu::Buffer, UnpackLayout) {
         match finish {
             Finish::Grey16 => return self.encode_finish_grey16(picture, false),
             Finish::Grey10 => return self.encode_finish_grey16(picture, true),
+            Finish::Yuv420p(yuv) => return self.encode_finish_yuv(picture, yuv, false),
+            Finish::Yuv420p10(yuv) => return self.encode_finish_yuv(picture, yuv, true),
             _ => {}
         }
         let gpu = self.gpu;
@@ -2738,7 +3157,9 @@ impl<'a> Frame<'a> {
                 &gpu.finish16_layout,
                 &gpu.finish_signal,
             ),
-            Finish::Grey16 | Finish::Grey10 => unreachable!(),
+            Finish::Grey16 | Finish::Grey10 | Finish::Yuv420p(_) | Finish::Yuv420p10(_) => {
+                unreachable!()
+            }
         };
         let key = (
             w,
@@ -2802,17 +3223,24 @@ impl<'a> Frame<'a> {
         );
         let tight = (w * per_pixel) as usize;
         let total = tight * h as usize;
-        (buffer, row, tight, total)
+        let unpack = if row as usize == tight {
+            UnpackLayout::Tight { total }
+        } else {
+            UnpackLayout::Strided {
+                row: row as usize,
+                tight,
+                total,
+            }
+        };
+        (buffer, unpack)
     }
 
-    fn encode_finish(
-        &mut self,
-        picture: &Picture,
-        finish: Finish,
-    ) -> (wgpu::Buffer, u32, usize, usize) {
+    fn encode_finish(&mut self, picture: &Picture, finish: Finish) -> (wgpu::Buffer, UnpackLayout) {
         match finish {
             Finish::Grey16 => return self.encode_finish_grey16(picture, false),
             Finish::Grey10 => return self.encode_finish_grey16(picture, true),
+            Finish::Yuv420p(yuv) => return self.encode_finish_yuv(picture, yuv, false),
+            Finish::Yuv420p10(yuv) => return self.encode_finish_yuv(picture, yuv, true),
             _ => {}
         }
         let gpu = self.gpu;
@@ -2836,7 +3264,9 @@ impl<'a> Frame<'a> {
                 &gpu.finish16_layout,
                 &gpu.finish_signal,
             ),
-            Finish::Grey16 | Finish::Grey10 => unreachable!(),
+            Finish::Grey16 | Finish::Grey10 | Finish::Yuv420p(_) | Finish::Yuv420p10(_) => {
+                unreachable!()
+            }
         };
         let key = (
             w,
@@ -2877,22 +3307,21 @@ impl<'a> Frame<'a> {
         self.used.push((key, target));
         let tight = (w * per_pixel) as usize;
         let total = tight * h as usize;
-        (buffer, row, tight, total)
+        let unpack = if row as usize == tight {
+            UnpackLayout::Tight { total }
+        } else {
+            UnpackLayout::Strided {
+                row: row as usize,
+                tight,
+                total,
+            }
+        };
+        (buffer, unpack)
     }
 
     fn finish_encoded(&mut self, picture: &Picture, finish: Finish) -> Option<Vec<u8>> {
-        let (buffer, row, tight, total) = self.encode_finish(picture, finish);
-        self.submit_and_map(buffer, |data| {
-            if row as usize == tight {
-                data[..total].to_vec()
-            } else {
-                let mut out = Vec::with_capacity(total);
-                for line in data.chunks_exact(row as usize) {
-                    out.extend_from_slice(&line[..tight]);
-                }
-                out
-            }
-        })
+        let (buffer, layout) = self.encode_finish(picture, finish);
+        self.submit_and_map(buffer, |data| layout.unpack(data))
     }
 
     fn staging(&self, size: u64) -> wgpu::Buffer {
@@ -3027,6 +3456,50 @@ fn align_row(bytes: u32) -> u32 {
     bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
 }
 
+/// OETF applied inside fused GPU YUV finish kernels (`finish_yuv420.wgsl` / `finish_p010.wgsl`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum YuvTransfer {
+    /// Linear Rec.709 RGB -> sRGB OETF -> Y'CbCr.
+    Srgb,
+    /// Linear Rec.709 working RGB -> BT.2020 gamut + SMPTE ST 2084 PQ OETF -> Y'CbCr.
+    Pq,
+    /// Linear Rec.709 working RGB -> BT.2020 gamut + ARIB STD-B67 HLG OETF -> Y'CbCr.
+    Hlg,
+    /// Input texture already holds `[0, 1]` OETF-encoded signal -> Y'CbCr directly.
+    Signal,
+}
+
+/// Color matrix, signal range, and OETF for direct GPU planar YUV packing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct YuvOutput {
+    pub matrix: kerf_color::Matrix,
+    pub range: kerf_color::Range,
+    pub transfer: YuvTransfer,
+}
+
+impl YuvOutput {
+    /// Standard SDR delivery: sRGB OETF into BT.709 limited (TV) range.
+    pub const BT709_LIMITED: Self = Self {
+        matrix: kerf_color::Matrix::Bt709,
+        range: kerf_color::Range::Limited,
+        transfer: YuvTransfer::Srgb,
+    };
+
+    /// HDR10 PQ delivery: fused BT.709->BT.2020 + PQ OETF into BT.2020 NCL limited range.
+    pub const BT2020_PQ_LIMITED: Self = Self {
+        matrix: kerf_color::Matrix::Bt2020Ncl,
+        range: kerf_color::Range::Limited,
+        transfer: YuvTransfer::Pq,
+    };
+
+    /// HDR HLG delivery: fused BT.709->BT.2020 + HLG OETF into BT.2020 NCL limited range.
+    pub const BT2020_HLG_LIMITED: Self = Self {
+        matrix: kerf_color::Matrix::Bt2020Ncl,
+        range: kerf_color::Range::Limited,
+        transfer: YuvTransfer::Hlg,
+    };
+}
+
 /// How a finished picture comes back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Finish {
@@ -3040,6 +3513,10 @@ pub enum Finish {
     Grey16,
     /// 10-bit rounded single-channel sRGB grey in 16-bit little-endian slots (2 bytes/pixel).
     Grey10,
+    /// 8-bit planar YUV 4:2:0 (`yuv420p`, 1.5 bytes/pixel).
+    Yuv420p(YuvOutput),
+    /// 10-bit planar little-endian YUV 4:2:0 (`yuv420p10le`, 3 bytes/pixel).
+    Yuv420p10(YuvOutput),
 }
 
 #[cfg(test)]
@@ -3087,6 +3564,8 @@ mod tests {
             ("finish16", include_str!("finish16.wgsl")),
             ("finish_signal", include_str!("finish_signal.wgsl")),
             ("finish_grey16", include_str!("finish_grey16.wgsl")),
+            ("finish_yuv420", include_str!("finish_yuv420.wgsl")),
+            ("finish_p010", include_str!("finish_p010.wgsl")),
             ("planes", include_str!("planes.wgsl")),
             ("output", include_str!("output.wgsl")),
             ("depth", include_str!("depth.wgsl")),
@@ -3755,6 +4234,8 @@ mod tests {
                     Finish::Grey16 => f1.finish_grey16(&pic),
                     Finish::Grey10 => f1.finish_grey10(&pic),
                     Finish::Signal => f1.finish_signal(&pic),
+                    Finish::Yuv420p(yuv) => f1.finish_yuv420p(&pic, yuv),
+                    Finish::Yuv420p10(yuv) => f1.finish_yuv420p10(&pic, yuv),
                 }
                 .expect("single finish");
                 assert_eq!(
@@ -3763,5 +4244,354 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Reference CPU linear -> OETF -> Y'CbCr 4:2:0 packing matching `finish_yuv420.wgsl` and
+    /// `finish_p010.wgsl`.
+    fn cpu_pack_yuv420(image: &Image, yuv: YuvOutput, ten_bit: bool) -> Vec<u8> {
+        let (w, h) = (image.w, image.h);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let hdr = match yuv.transfer {
+            YuvTransfer::Pq => HdrOutput::new(kerf_color::ColorSpace::Rec2100Pq),
+            YuvTransfer::Hlg => HdrOutput::new(kerf_color::ColorSpace::Rec2100Hlg),
+            YuvTransfer::Srgb | YuvTransfer::Signal => None,
+        };
+        let encode = |x: usize, y: usize| -> [f32; 3] {
+            let cx = x.min(w - 1);
+            let cy = y.min(h - 1);
+            let at = (cy * w + cx) * 4;
+            let rgb = [image.px[at], image.px[at + 1], image.px[at + 2]];
+            match yuv.transfer {
+                YuvTransfer::Srgb => rgb.map(|v| kerf_color::linear_to_srgb(v.clamp(0.0, 1.0))),
+                YuvTransfer::Signal => rgb.map(|v| v.clamp(0.0, 1.0)),
+                YuvTransfer::Pq | YuvTransfer::Hlg => hdr
+                    .as_ref()
+                    .expect("hdr")
+                    .signal(rgb)
+                    .map(|v| v.clamp(0.0, 1.0)),
+            }
+        };
+        let (kr, kb) = yuv.matrix.kr_kb();
+        let kg = 1.0 - kr - kb;
+        let step = if ten_bit { 4.0f32 } else { 1.0f32 };
+        let top = if ten_bit { 1023.0f32 } else { 255.0f32 };
+        let (y_off, y_scale, c_off, c_scale) = match yuv.range {
+            kerf_color::Range::Limited => (16.0 * step, 219.0 * step, 128.0 * step, 224.0 * step),
+            kerf_color::Range::Full => (0.0, top, 128.0 * step, top),
+        };
+        let inv_2kb = 1.0 / (2.0 * (1.0 - kb));
+        let inv_2kr = 1.0 / (2.0 * (1.0 - kr));
+        let sample_bytes = if ten_bit { 2 } else { 1 };
+        let mut out = Vec::with_capacity((w * h + 2 * cw * ch) * sample_bytes);
+        let push_code = |buf: &mut Vec<u8>, v: f32| {
+            let q = (v + 0.5).clamp(0.0, top) as u16;
+            if ten_bit {
+                buf.extend_from_slice(&q.to_le_bytes());
+            } else {
+                buf.push(q as u8);
+            }
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let c = encode(x, y);
+                let luma = kr * c[0] + kg * c[1] + kb * c[2];
+                push_code(&mut out, y_off + y_scale * luma);
+            }
+        }
+        let mut u_plane = Vec::with_capacity(cw * ch * sample_bytes);
+        let mut v_plane = Vec::with_capacity(cw * ch * sample_bytes);
+        for cy in 0..ch {
+            for cx in 0..cw {
+                let c00 = encode(cx * 2, cy * 2);
+                let c01 = encode(cx * 2 + 1, cy * 2);
+                let c10 = encode(cx * 2, cy * 2 + 1);
+                let c11 = encode(cx * 2 + 1, cy * 2 + 1);
+                let avg = [0, 1, 2].map(|k| (c00[k] + c01[k] + c10[k] + c11[k]) * 0.25);
+                let y = kr * avg[0] + kg * avg[1] + kb * avg[2];
+                let cb = (avg[2] - y) * inv_2kb;
+                let cr = (avg[0] - y) * inv_2kr;
+                push_code(&mut u_plane, c_off + c_scale * cb);
+                push_code(&mut v_plane, c_off + c_scale * cr);
+            }
+        }
+        out.extend_from_slice(&u_plane);
+        out.extend_from_slice(&v_plane);
+        out
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test runs FFmpeg directly to compare its reference YUV420p output against the GPU kernel"
+    )]
+    fn finish_yuv420_and_p010_match_cpu_and_ffmpeg_psnr() {
+        let Some(gpu) = shared() else {
+            return;
+        };
+        // Cover odd, tiny, non-multiple-of-8, and standard aligned resolutions.
+        for (w, h) in [(1usize, 1usize), (17, 13), (37, 11), (160, 90)] {
+            let mut image = Image::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let u = x as f32 / w.max(2) as f32;
+                    let v = y as f32 / h.max(2) as f32;
+                    let mut rgb = [u, v, ((u + v) * 0.5).fract()];
+                    if (x / 16 + y / 16) % 2 == 0 && x > w / 2 {
+                        rgb = [0.75, 0.05, 0.45];
+                    }
+                    let at = (y * w + x) * 4;
+                    image.px[at..at + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 1.0]);
+                }
+            }
+
+            // 8-bit yuv420p (BT.709 limited and full).
+            for range in [kerf_color::Range::Limited, kerf_color::Range::Full] {
+                let yuv = YuvOutput {
+                    matrix: kerf_color::Matrix::Bt709,
+                    range,
+                    transfer: YuvTransfer::Srgb,
+                };
+                let expected = cpu_pack_yuv420(&image, yuv, false);
+                let mut frame = gpu.frame();
+                let pic = frame.image(&image);
+                let got = frame.finish_yuv420p(&pic, yuv).expect("finish_yuv420p");
+                assert_eq!(got.len(), expected.len(), "yuv420p len {w}x{h} {range:?}");
+                let worst = got
+                    .iter()
+                    .zip(&expected)
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    worst <= 1,
+                    "yuv420p {w}x{h} {range:?} worst diff {worst} > 1"
+                );
+            }
+
+            // 10-bit yuv420p10le (SDR BT.709, HDR PQ BT.2020, HDR HLG BT.2020).
+            let mut hdr_image = image.clone();
+            for px in hdr_image.px.as_chunks_mut::<4>().0 {
+                px[0] *= 4.0;
+                px[1] *= 3.0;
+                px[2] *= 2.5;
+            }
+            for (img, yuv, label) in [
+                (&image, YuvOutput::BT709_LIMITED, "sdr10"),
+                (&hdr_image, YuvOutput::BT2020_PQ_LIMITED, "pq10"),
+                (&hdr_image, YuvOutput::BT2020_HLG_LIMITED, "hlg10"),
+            ] {
+                let expected = cpu_pack_yuv420(img, yuv, true);
+                let mut frame = gpu.frame();
+                let pic = frame.image(img);
+                let got = frame.finish_yuv420p10(&pic, yuv).expect("finish_yuv420p10");
+                assert_eq!(got.len(), expected.len(), "{label} len {w}x{h}");
+                let worst = got
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(expected.as_chunks::<2>().0.iter())
+                    .map(|(a, b)| u16::from_le_bytes(*a).abs_diff(u16::from_le_bytes(*b)))
+                    .max()
+                    .unwrap_or(0);
+                assert!(worst <= 2, "{label} {w}x{h} worst diff {worst} > 2");
+            }
+        }
+
+        // Verify Invariant 1 against real FFmpeg `rgba -> yuv420p` and `rgba64le -> yuv420p10le`
+        // (PSNR >= 45 dB).
+        let ffmpeg = std::env::var("KERF_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_owned());
+        if std::process::Command::new(&ffmpeg)
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let (w, h) = (160usize, 90usize);
+            let mut img = Image::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let u = x as f32 / (w - 1) as f32;
+                    let v = y as f32 / (h - 1) as f32;
+                    let mut rgb = [
+                        kerf_color::srgb_to_linear(u),
+                        kerf_color::srgb_to_linear(v),
+                        kerf_color::srgb_to_linear((u + v) * 0.5),
+                    ];
+                    if (x / 16 + y / 16) % 2 == 0 && x > 80 {
+                        rgb = [
+                            kerf_color::srgb_to_linear(220.0 / 255.0),
+                            kerf_color::srgb_to_linear(40.0 / 255.0),
+                            kerf_color::srgb_to_linear(180.0 / 255.0),
+                        ];
+                    }
+                    let at = (y * w + x) * 4;
+                    img.px[at..at + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 1.0]);
+                }
+            }
+            let run_ffmpeg_yuv = |in_fmt: &str, out_fmt: &str, matrix: &str, input: &[u8]| {
+                use std::io::Write;
+                let mut child = std::process::Command::new(&ffmpeg)
+                    .args([
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "rawvideo",
+                        "-pix_fmt",
+                        in_fmt,
+                        "-s",
+                        &format!("{w}x{h}"),
+                        "-i",
+                        "pipe:0",
+                        "-vf",
+                        &format!("scale=out_color_matrix={matrix}:out_range=tv"),
+                        "-f",
+                        "rawvideo",
+                        "-pix_fmt",
+                        out_fmt,
+                        "-",
+                    ])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("spawn ffmpeg");
+                child
+                    .stdin
+                    .take()
+                    .expect("stdin")
+                    .write_all(input)
+                    .expect("write");
+                let out = child.wait_with_output().expect("wait");
+                assert!(
+                    out.status.success(),
+                    "ffmpeg failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                out.stdout
+            };
+
+            let rgba8 = img.to_rgba8_over_black();
+            let ff8 = run_ffmpeg_yuv("rgba", "yuv420p", "bt709", &rgba8);
+            let mut f8 = gpu.frame();
+            let p8 = f8.image(&img);
+            let gpu8 = f8
+                .finish_yuv420p(&p8, YuvOutput::BT709_LIMITED)
+                .expect("gpu yuv420p");
+            assert_eq!(gpu8.len(), ff8.len());
+            let mse8: f64 = gpu8
+                .iter()
+                .zip(&ff8)
+                .map(|(&a, &b)| {
+                    let d = f64::from(a) - f64::from(b);
+                    d * d
+                })
+                .sum::<f64>()
+                / gpu8.len() as f64;
+            let psnr8 = if mse8 == 0.0 {
+                99.0
+            } else {
+                10.0 * (255.0_f64 * 255.0 / mse8).log10()
+            };
+            assert!(
+                psnr8 >= 45.0,
+                "GPU yuv420p PSNR vs FFmpeg {psnr8:.2} dB < 45 dB"
+            );
+
+            let hdr = HdrOutput::new(kerf_color::ColorSpace::Rec2100Pq).expect("PQ");
+            let rgba16 = img.to_signal16_over_black(|c| hdr.signal(c));
+            let ff10 = run_ffmpeg_yuv("rgba64le", "yuv420p10le", "bt2020nc", &rgba16);
+            let mut f10 = gpu.frame();
+            let p10 = f10.image(&img);
+            let gpu10 = f10
+                .finish_yuv420p10(&p10, YuvOutput::BT2020_PQ_LIMITED)
+                .expect("gpu yuv420p10");
+            assert_eq!(gpu10.len(), ff10.len());
+            let mse10: f64 = gpu10
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(ff10.as_chunks::<2>().0.iter())
+                .map(|(a, b)| {
+                    let d = f64::from(u16::from_le_bytes(*a)) - f64::from(u16::from_le_bytes(*b));
+                    d * d
+                })
+                .sum::<f64>()
+                / (gpu10.len() / 2) as f64;
+            let psnr10 = if mse10 == 0.0 {
+                99.0
+            } else {
+                10.0 * (1023.0_f64 * 1023.0 / mse10).log10()
+            };
+            assert!(
+                psnr10 >= 45.0,
+                "GPU yuv420p10 PSNR vs FFmpeg {psnr10:.2} dB < 45 dB"
+            );
+        }
+    }
+
+    #[test]
+    fn readback_ring_async_pipelining_and_cancellation_safety() {
+        let Some(gpu) = shared() else {
+            return;
+        };
+        // 1. Stream 10 frames (odd & aligned sizes) through 2-slot ReadbackRing and verify
+        //    byte-exact parity with synchronous `finish_yuv420p` / `finish_yuv420p10`.
+        for (w, h, mode) in [
+            (163usize, 91usize, Finish::Yuv420p(YuvOutput::BT709_LIMITED)),
+            (
+                192usize,
+                108usize,
+                Finish::Yuv420p10(YuvOutput::BT2020_PQ_LIMITED),
+            ),
+        ] {
+            let mut ring: ReadbackRing<'_, usize> = ReadbackRing::new();
+            let mut expected = Vec::new();
+            let mut got = Vec::new();
+            for idx in 0..10usize {
+                let img = test_picture(w, h, idx as f32 * 0.11);
+                let mut sync_frame = gpu.frame();
+                let sync_pic = sync_frame.image(&img);
+                let sync_bytes = match mode {
+                    Finish::Yuv420p(yuv) => sync_frame.finish_yuv420p(&sync_pic, yuv),
+                    Finish::Yuv420p10(yuv) => sync_frame.finish_yuv420p10(&sync_pic, yuv),
+                    _ => unreachable!(),
+                }
+                .expect("sync finish");
+                expected.push((idx, sync_bytes));
+
+                let mut async_frame = gpu.frame();
+                let async_pic = async_frame.image(&img);
+                let pending = async_frame.finish_async(&async_pic, mode);
+                if let Some((bytes, ready_idx)) = ring.push(pending, idx) {
+                    got.push((ready_idx, bytes.expect("ring readback")));
+                }
+                assert!(ring.len() <= 1, "2-slot ring pops whenever 2nd slot pushes");
+            }
+            while let Some((bytes, ready_idx)) = ring.pop() {
+                got.push((ready_idx, bytes.expect("ring drain")));
+            }
+            assert!(ring.is_empty());
+            assert_eq!(got, expected, "async ring output diverged for {w}x{h}");
+        }
+
+        // 2. Invariant 2: dropping an occupied ReadbackRing early on cancellation/error must
+        //    never deadlock or corrupt the staging buffer pool for subsequent frames.
+        for iter in 0..16usize {
+            let mut ring: ReadbackRing<'_, usize> = ReadbackRing::new();
+            let img = test_picture(128, 72, iter as f32 * 0.07);
+            let mut f = gpu.frame();
+            let p = f.image(&img);
+            let pending = f.finish_async(&p, Finish::Yuv420p(YuvOutput::BT709_LIMITED));
+            assert!(ring.push(pending, iter).is_none());
+            drop(ring);
+        }
+        // Device and pool remain completely healthy afterward.
+        let img = test_picture(128, 72, 0.5);
+        let mut f = gpu.frame();
+        let p = f.image(&img);
+        let bytes = f
+            .finish_yuv420p(&p, YuvOutput::BT709_LIMITED)
+            .expect("healthy after ring drops");
+        assert_eq!(bytes.len(), 128 * 72 * 3 / 2);
     }
 }

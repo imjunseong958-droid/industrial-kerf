@@ -4,6 +4,7 @@
 //! a depth pass stretched to its own nearest and farthest and a matte made of an ids pass.
 
 use super::*;
+use crate::disk;
 
 /// A motion pass's picture with every pixel a thing's or nothing's. One that things cover half
 /// of or more says how far they go, as if they covered it all, and one they cover less of says
@@ -21,6 +22,19 @@ fn whole_or_nothing(image: &mut Image) {
             pixel.fill(0.0);
         }
     });
+}
+
+/// Per-slot metadata held alongside an in-flight [`kerf_gpu::PendingReadback`] in
+/// [`Drawing::stream_frames_as`].
+struct AsyncSlotMeta {
+    at: Time,
+    width: u32,
+    height: u32,
+    output: PassOutput,
+    needs_stretch_grey: bool,
+    gpu_was_rgba16: bool,
+    kept: Option<u64>,
+    on_disk: Option<(u128, disk::DiskFormat)>,
 }
 
 /// A frame being drawn, which the drawings that share their work are told the drawing is done
@@ -104,7 +118,8 @@ impl Drawing {
         frame
     }
 
-    /// Draw a single frame encoded according to `output` (`Rgba8`, `Rgba16`, `Grey16`, or `Grey10`).
+    /// Draw a single frame encoded according to `output` (`Rgba8`, `Rgba16`, `Grey16`, `Grey10`,
+    /// `Yuv420p`, or `Yuv420p10`).
     pub fn frame_as(&self, at: Time, scale: f64, output: PassOutput) -> Frame {
         match output {
             PassOutput::Rgba8 => self.frame(at, scale),
@@ -138,6 +153,242 @@ impl Drawing {
                     rgba: rgba16_to_grey(&rgba16.rgba, ten_bit),
                 }
             }
+            PassOutput::Yuv420p => {
+                let _done = DoneWith(self, at);
+                let key = self
+                    .disk
+                    .is_some()
+                    .then(|| self.frame_key(at, scale))
+                    .flatten();
+                let on_disk = self.disk_key(key, at, scale);
+                if let Some((disk, dkey)) = self.disk.as_ref().zip(on_disk)
+                    && let Some(frame) = disk.get_as(dkey, disk::DiskFormat::Yuv420p)
+                {
+                    return frame;
+                }
+                let clamped = scale.clamp(1.0 / 16.0, 1.0);
+                let frame = self
+                    .gpu_frame_yuv420p(at, clamped)
+                    .unwrap_or_else(|| self.draw_cpu_yuv420p(at, clamped));
+                if let Some((disk, dkey)) = self.disk.as_ref().zip(on_disk) {
+                    disk.put_as(dkey, disk::DiskFormat::Yuv420p, frame.clone());
+                }
+                frame
+            }
+            PassOutput::Yuv420p10 => {
+                let _done = DoneWith(self, at);
+                let key = self
+                    .disk
+                    .is_some()
+                    .then(|| self.frame_key(at, scale))
+                    .flatten();
+                let on_disk = self.disk_key(key, at, scale);
+                if let Some((disk, dkey)) = self.disk.as_ref().zip(on_disk)
+                    && let Some(frame) = disk.get_as(dkey, disk::DiskFormat::Yuv420p10)
+                {
+                    return frame;
+                }
+                let clamped = scale.clamp(1.0 / 16.0, 1.0);
+                let frame = self
+                    .gpu_frame_yuv420p10(at, clamped)
+                    .unwrap_or_else(|| self.draw_cpu_yuv420p10(at, clamped));
+                if let Some((disk, dkey)) = self.disk.as_ref().zip(on_disk) {
+                    disk.put_as(dkey, disk::DiskFormat::Yuv420p10, frame.clone());
+                }
+                frame
+            }
+        }
+    }
+
+    /// Stream `times` in order using a 2-slot asynchronous GPU staging readback ring so GPU
+    /// execution and DMA of frame `N + 1` overlap with `emit` (e.g. FFmpeg pipe writes) of
+    /// frame `N`. Falls back transparently to CPU drawing for frames that cannot run on GPU,
+    /// preserving strict frame ordering and clean cancellation without leaking staging buffers.
+    pub fn stream_frames_as<E>(
+        &self,
+        times: &[Time],
+        scale: f64,
+        output: PassOutput,
+        mut check_stop: impl FnMut() -> std::result::Result<(), E>,
+        mut emit: impl FnMut(Frame) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let clamped = scale.clamp(1.0 / 16.0, 1.0);
+        let disk_format = match output {
+            PassOutput::Rgba8 => Some(disk::DiskFormat::Rgba8),
+            PassOutput::Rgba16 => Some(disk::DiskFormat::Rgba16),
+            PassOutput::Yuv420p => Some(disk::DiskFormat::Yuv420p),
+            PassOutput::Yuv420p10 => Some(disk::DiskFormat::Yuv420p10),
+            PassOutput::Grey16 | PassOutput::Grey10 => None,
+        };
+        let mut ring: kerf_gpu::ReadbackRing<'static, AsyncSlotMeta> =
+            kerf_gpu::ReadbackRing::new();
+
+        let finish_slot = |bytes: Option<Vec<u8>>,
+                           meta: AsyncSlotMeta,
+                           emit: &mut dyn FnMut(Frame) -> std::result::Result<(), E>|
+         -> std::result::Result<(), E> {
+            let frame = match bytes {
+                Some(mut raw) => {
+                    match meta.output {
+                        PassOutput::Rgba8 => self.finish_pass_bytes(&mut raw),
+                        PassOutput::Rgba16 => self.finish_pass_bytes16(&mut raw),
+                        PassOutput::Grey16 | PassOutput::Grey10 if meta.gpu_was_rgba16 => {
+                            self.finish_pass_bytes16(&mut raw);
+                            raw = rgba16_to_grey(&raw, meta.output == PassOutput::Grey10);
+                        }
+                        PassOutput::Grey16 | PassOutput::Grey10 if meta.needs_stretch_grey => {
+                            stretch_grey16_in_place(&mut raw, meta.output == PassOutput::Grey10);
+                        }
+                        PassOutput::Grey16
+                        | PassOutput::Grey10
+                        | PassOutput::Yuv420p
+                        | PassOutput::Yuv420p10 => {}
+                    }
+                    Frame {
+                        width: meta.width,
+                        height: meta.height,
+                        rgba: raw,
+                    }
+                }
+                None => self.draw_cpu_as(meta.at, clamped, meta.output),
+            };
+            if let Some(kept) = meta.kept {
+                frames::put(kept, frame.clone());
+            }
+            if let (Some(disk), Some((dkey, fmt))) = (self.disk.as_ref(), meta.on_disk) {
+                disk.put_as(dkey, fmt, frame.clone());
+            }
+            emit(frame)
+        };
+
+        for &at in times {
+            check_stop()?;
+            let _done = DoneWith(self, at);
+            let want_mem = self.keep_frames && output == PassOutput::Rgba8;
+            let key = (want_mem || self.disk.is_some())
+                .then(|| self.frame_key(at, clamped))
+                .flatten();
+            let kept = want_mem.then_some(key).flatten();
+            if let Some(frame) = kept.and_then(frames::get) {
+                while let Some((bytes, meta)) = ring.pop() {
+                    check_stop()?;
+                    finish_slot(bytes, meta, &mut emit)?;
+                }
+                emit(frame)?;
+                continue;
+            }
+            let on_disk = self.disk_key(key, at, clamped);
+            if let (Some(disk), Some(dkey)) = (self.disk.as_ref(), on_disk) {
+                let hit = match disk_format {
+                    Some(fmt) => disk.get_as(dkey, fmt),
+                    None => disk.get(dkey, true).map(|rgba16| Frame {
+                        width: rgba16.width,
+                        height: rgba16.height,
+                        rgba: rgba16_to_grey(&rgba16.rgba, output == PassOutput::Grey10),
+                    }),
+                };
+                if let Some(frame) = hit {
+                    if let Some(kept) = kept {
+                        frames::put(kept, frame.clone());
+                    }
+                    while let Some((bytes, meta)) = ring.pop() {
+                        check_stop()?;
+                        finish_slot(bytes, meta, &mut emit)?;
+                    }
+                    emit(frame)?;
+                    continue;
+                }
+            }
+
+            if let Some((pending, gpu_meta)) = self.gpu_frame_submit_async(at, clamped, output) {
+                let slot_meta = AsyncSlotMeta {
+                    at,
+                    width: gpu_meta.width,
+                    height: gpu_meta.height,
+                    output,
+                    needs_stretch_grey: gpu_meta.needs_stretch_grey,
+                    gpu_was_rgba16: gpu_meta.gpu_was_rgba16,
+                    kept,
+                    on_disk: on_disk.zip(disk_format),
+                };
+                if let Some((bytes, older)) = ring.push(pending, slot_meta) {
+                    check_stop()?;
+                    finish_slot(bytes, older, &mut emit)?;
+                }
+            } else {
+                while let Some((bytes, meta)) = ring.pop() {
+                    check_stop()?;
+                    finish_slot(bytes, meta, &mut emit)?;
+                }
+                let frame = self.draw_cpu_as(at, clamped, output);
+                if let Some(kept) = kept {
+                    frames::put(kept, frame.clone());
+                }
+                if let (Some(disk), Some(dkey), Some(fmt)) =
+                    (self.disk.as_ref(), on_disk, disk_format)
+                {
+                    disk.put_as(dkey, fmt, frame.clone());
+                }
+                emit(frame)?;
+            }
+        }
+
+        while let Some((bytes, meta)) = ring.pop() {
+            check_stop()?;
+            finish_slot(bytes, meta, &mut emit)?;
+        }
+        Ok(())
+    }
+
+    fn draw_cpu_as(&self, at: Time, scale: f64, output: PassOutput) -> Frame {
+        match output {
+            PassOutput::Rgba8 => self.draw_frame(at, scale),
+            PassOutput::Rgba16 => self.draw_frame16(at, scale),
+            PassOutput::Grey16 | PassOutput::Grey10 => {
+                let rgba16 = self.draw_frame16(at, scale);
+                Frame {
+                    width: rgba16.width,
+                    height: rgba16.height,
+                    rgba: rgba16_to_grey(&rgba16.rgba, output == PassOutput::Grey10),
+                }
+            }
+            PassOutput::Yuv420p => self.draw_cpu_yuv420p(at, scale),
+            PassOutput::Yuv420p10 => self.draw_cpu_yuv420p10(at, scale),
+        }
+    }
+
+    pub(super) fn draw_cpu_yuv420p(&self, at: Time, scale: f64) -> Frame {
+        let rgba8 = self.draw_frame(at, scale);
+        Frame {
+            width: rgba8.width,
+            height: rgba8.height,
+            rgba: rgba8_to_yuv420p(
+                &rgba8.rgba,
+                rgba8.width,
+                rgba8.height,
+                kerf_color::Matrix::Bt709,
+                kerf_color::Range::Limited,
+            ),
+        }
+    }
+
+    pub(super) fn draw_cpu_yuv420p10(&self, at: Time, scale: f64) -> Frame {
+        let rgba16 = self.draw_frame16(at, scale);
+        let matrix = if self.hdr.is_some() && self.pass == Pass::Picture {
+            kerf_color::Matrix::Bt2020Ncl
+        } else {
+            kerf_color::Matrix::Bt709
+        };
+        Frame {
+            width: rgba16.width,
+            height: rgba16.height,
+            rgba: rgba16_to_yuv420p10(
+                &rgba16.rgba,
+                rgba16.width,
+                rgba16.height,
+                matrix,
+                kerf_color::Range::Limited,
+            ),
         }
     }
 
@@ -164,15 +415,23 @@ impl Drawing {
         let mut keys: Vec<(Option<u64>, Option<u128>)> = Vec::with_capacity(drawings.len());
         let mut missing_idx: Vec<usize> = Vec::with_capacity(drawings.len());
         for (i, (d, &fmt)) in drawings.iter().zip(outputs).enumerate() {
-            let sixteen = !matches!(fmt, PassOutput::Rgba8);
-            let key = if sixteen {
+            let disk_fmt = match fmt {
+                PassOutput::Rgba8 => disk::DiskFormat::Rgba8,
+                PassOutput::Rgba16 | PassOutput::Grey16 | PassOutput::Grey10 => {
+                    disk::DiskFormat::Rgba16
+                }
+                PassOutput::Yuv420p => disk::DiskFormat::Yuv420p,
+                PassOutput::Yuv420p10 => disk::DiskFormat::Yuv420p10,
+            };
+            let mem_cacheable = matches!(fmt, PassOutput::Rgba8);
+            let key = if !mem_cacheable {
                 d.disk.is_some().then(|| d.frame_key(at, scale)).flatten()
             } else {
                 (d.keep_frames || d.disk.is_some())
                     .then(|| d.frame_key(at, scale))
                     .flatten()
             };
-            let kept = (!sixteen)
+            let kept = mem_cacheable
                 .then_some(key)
                 .flatten()
                 .filter(|_| d.keep_frames);
@@ -183,7 +442,7 @@ impl Drawing {
             }
             let on_disk = d.disk_key(key, at, scale);
             if let Some((disk, dkey)) = d.disk.as_ref().zip(on_disk)
-                && let Some(cached) = disk.get(dkey, sixteen)
+                && let Some(cached) = disk.get_as(dkey, disk_fmt)
             {
                 let frame = match fmt {
                     PassOutput::Grey16 => Frame {
@@ -196,7 +455,10 @@ impl Drawing {
                         height: cached.height,
                         rgba: rgba16_to_grey(&cached.rgba, true),
                     },
-                    PassOutput::Rgba8 | PassOutput::Rgba16 => cached,
+                    PassOutput::Rgba8
+                    | PassOutput::Rgba16
+                    | PassOutput::Yuv420p
+                    | PassOutput::Yuv420p10 => cached,
                 };
                 if let Some(kept) = kept {
                     frames::put(kept, frame.clone());
@@ -222,10 +484,17 @@ impl Drawing {
                     if let Some(kept) = kept {
                         frames::put(kept, frame.clone());
                     }
-                    if matches!(fmt, PassOutput::Rgba8 | PassOutput::Rgba16)
-                        && let Some((disk, dkey)) = drawings[*slot].disk.as_ref().zip(on_disk)
+                    let put_fmt = match fmt {
+                        PassOutput::Rgba8 => Some(disk::DiskFormat::Rgba8),
+                        PassOutput::Rgba16 => Some(disk::DiskFormat::Rgba16),
+                        PassOutput::Yuv420p => Some(disk::DiskFormat::Yuv420p),
+                        PassOutput::Yuv420p10 => Some(disk::DiskFormat::Yuv420p10),
+                        PassOutput::Grey16 | PassOutput::Grey10 => None,
+                    };
+                    if let (Some(disk_fmt), Some((disk, dkey))) =
+                        (put_fmt, drawings[*slot].disk.as_ref().zip(on_disk))
                     {
-                        disk.put(dkey, fmt == PassOutput::Rgba16, frame.clone());
+                        disk.put_as(dkey, disk_fmt, frame.clone());
                     }
                     out[*slot] = Some(frame);
                 }
@@ -238,12 +507,12 @@ impl Drawing {
                 Some(frame) => frame,
                 None => {
                     let fmt = outputs[i];
+                    let clamped = scale.clamp(1.0 / 16.0, 1.0);
                     let frame = match fmt {
                         PassOutput::Rgba8 => drawings[i].draw_frame(at, scale),
                         PassOutput::Rgba16 => drawings[i].draw_frame16(at, scale),
                         PassOutput::Grey16 | PassOutput::Grey10 => {
                             let ten_bit = fmt == PassOutput::Grey10;
-                            let clamped = scale.clamp(1.0 / 16.0, 1.0);
                             if let Some(grey) = drawings[i].gpu_frame_grey(at, clamped, ten_bit) {
                                 grey
                             } else {
@@ -255,15 +524,28 @@ impl Drawing {
                                 }
                             }
                         }
+                        PassOutput::Yuv420p => drawings[i]
+                            .gpu_frame_yuv420p(at, clamped)
+                            .unwrap_or_else(|| drawings[i].draw_cpu_yuv420p(at, clamped)),
+                        PassOutput::Yuv420p10 => drawings[i]
+                            .gpu_frame_yuv420p10(at, clamped)
+                            .unwrap_or_else(|| drawings[i].draw_cpu_yuv420p10(at, clamped)),
                     };
                     let (kept, on_disk) = keys[i];
                     if let Some(kept) = kept {
                         frames::put(kept, frame.clone());
                     }
-                    if matches!(fmt, PassOutput::Rgba8 | PassOutput::Rgba16)
-                        && let Some((disk, dkey)) = drawings[i].disk.as_ref().zip(on_disk)
+                    let put_fmt = match fmt {
+                        PassOutput::Rgba8 => Some(disk::DiskFormat::Rgba8),
+                        PassOutput::Rgba16 => Some(disk::DiskFormat::Rgba16),
+                        PassOutput::Yuv420p => Some(disk::DiskFormat::Yuv420p),
+                        PassOutput::Yuv420p10 => Some(disk::DiskFormat::Yuv420p10),
+                        PassOutput::Grey16 | PassOutput::Grey10 => None,
+                    };
+                    if let (Some(disk_fmt), Some((disk, dkey))) =
+                        (put_fmt, drawings[i].disk.as_ref().zip(on_disk))
                     {
-                        disk.put(dkey, fmt == PassOutput::Rgba16, frame.clone());
+                        disk.put_as(dkey, disk_fmt, frame.clone());
                     }
                     frame
                 }
@@ -847,6 +1129,173 @@ pub(super) fn rgba16_to_grey(rgba16: &[u8], ten_bit: bool) -> Vec<u8> {
                     g
                 };
                 *dp = g.to_le_bytes();
+            }
+        });
+    out
+}
+
+/// Convert 8-bit sRGB RGBA bytes into tightly packed 8-bit planar YUV 4:2:0 (`yuv420p`) using
+/// the same color matrix and 2x2 chroma box average as `finish_yuv420.wgsl`.
+pub(super) fn rgba8_to_yuv420p(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    matrix: kerf_color::Matrix,
+    range: kerf_color::Range,
+) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let y_len = w * h;
+    let c_len = cw * ch;
+    let mut out = vec![0u8; y_len + 2 * c_len];
+    if w == 0 || h == 0 {
+        return out;
+    }
+
+    let (kr, kb) = matrix.kr_kb();
+    let kg = 1.0 - kr - kb;
+    let (y_off, y_scale, c_off, c_scale) = match range {
+        kerf_color::Range::Limited => (16.0f32, 219.0f32, 128.0f32, 224.0f32),
+        kerf_color::Range::Full => (0.0f32, 255.0f32, 128.0f32, 255.0f32),
+    };
+    let inv_2kb = 1.0 / (2.0 * (1.0 - kb));
+    let inv_2kr = 1.0 / (2.0 * (1.0 - kr));
+    let (y_plane, uv_planes) = out.split_at_mut(y_len);
+    let (u_plane, v_plane) = uv_planes.split_at_mut(c_len);
+
+    y_plane
+        .par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(y, y_row)| {
+            let src_row = &rgba[y * w * 4..(y + 1) * w * 4];
+            for (x, dst) in y_row.iter_mut().enumerate() {
+                let p = x * 4;
+                let r = f32::from(src_row[p]) / 255.0;
+                let g = f32::from(src_row[p + 1]) / 255.0;
+                let b = f32::from(src_row[p + 2]) / 255.0;
+                let luma = kr * r + kg * g + kb * b;
+                *dst = (y_off + y_scale * luma + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        });
+
+    u_plane
+        .par_chunks_mut(cw)
+        .zip(v_plane.par_chunks_mut(cw))
+        .enumerate()
+        .for_each(|(cy, (u_row, v_row))| {
+            let y0 = cy * 2;
+            let y1 = (y0 + 1).min(h - 1);
+            let row0 = &rgba[y0 * w * 4..(y0 + 1) * w * 4];
+            let row1 = &rgba[y1 * w * 4..(y1 + 1) * w * 4];
+            for cx in 0..cw {
+                let x0 = cx * 2;
+                let x1 = (x0 + 1).min(w - 1);
+                let (p0, p1) = (x0 * 4, x1 * 4);
+                let r = (f32::from(row0[p0])
+                    + f32::from(row0[p1])
+                    + f32::from(row1[p0])
+                    + f32::from(row1[p1]))
+                    * (0.25 / 255.0);
+                let g = (f32::from(row0[p0 + 1])
+                    + f32::from(row0[p1 + 1])
+                    + f32::from(row1[p0 + 1])
+                    + f32::from(row1[p1 + 1]))
+                    * (0.25 / 255.0);
+                let b = (f32::from(row0[p0 + 2])
+                    + f32::from(row0[p1 + 2])
+                    + f32::from(row1[p0 + 2])
+                    + f32::from(row1[p1 + 2]))
+                    * (0.25 / 255.0);
+                let y = kr * r + kg * g + kb * b;
+                let cb = (b - y) * inv_2kb;
+                let cr = (r - y) * inv_2kr;
+                u_row[cx] = (c_off + c_scale * cb + 0.5).clamp(0.0, 255.0) as u8;
+                v_row[cx] = (c_off + c_scale * cr + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        });
+    out
+}
+
+/// Convert 16-bit little-endian RGBA (sRGB or PQ/HLG signal) bytes into tightly packed 10-bit
+/// planar little-endian YUV 4:2:0 (`yuv420p10le`) matching `finish_p010.wgsl`.
+pub(super) fn rgba16_to_yuv420p10(
+    rgba16: &[u8],
+    width: u32,
+    height: u32,
+    matrix: kerf_color::Matrix,
+    range: kerf_color::Range,
+) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let y_bytes = w * h * 2;
+    let c_bytes = cw * ch * 2;
+    let mut out = vec![0u8; y_bytes + 2 * c_bytes];
+    if w == 0 || h == 0 {
+        return out;
+    }
+
+    let (kr, kb) = matrix.kr_kb();
+    let kg = 1.0 - kr - kb;
+    let (y_off, y_scale, c_off, c_scale) = match range {
+        kerf_color::Range::Limited => (64.0f32, 876.0f32, 512.0f32, 896.0f32),
+        kerf_color::Range::Full => (0.0f32, 1023.0f32, 512.0f32, 1023.0f32),
+    };
+    let inv_2kb = 1.0 / (2.0 * (1.0 - kb));
+    let inv_2kr = 1.0 / (2.0 * (1.0 - kr));
+    let sample = |row: &[u8], off: usize| -> f32 {
+        f32::from(u16::from_le_bytes([row[off], row[off + 1]])) / 65_535.0
+    };
+    let (y_plane, uv_planes) = out.split_at_mut(y_bytes);
+    let (u_plane, v_plane) = uv_planes.split_at_mut(c_bytes);
+
+    y_plane
+        .par_chunks_mut(w * 2)
+        .enumerate()
+        .for_each(|(y, y_row)| {
+            let src_row = &rgba16[y * w * 8..(y + 1) * w * 8];
+            for (x, dst) in y_row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let p = x * 8;
+                let r = sample(src_row, p);
+                let g = sample(src_row, p + 2);
+                let b = sample(src_row, p + 4);
+                let luma = kr * r + kg * g + kb * b;
+                let code = (y_off + y_scale * luma + 0.5).clamp(0.0, 1023.0) as u16;
+                *dst = code.to_le_bytes();
+            }
+        });
+
+    u_plane
+        .par_chunks_mut(cw * 2)
+        .zip(v_plane.par_chunks_mut(cw * 2))
+        .enumerate()
+        .for_each(|(cy, (u_row, v_row))| {
+            let y0 = cy * 2;
+            let y1 = (y0 + 1).min(h - 1);
+            let row0 = &rgba16[y0 * w * 8..(y0 + 1) * w * 8];
+            let row1 = &rgba16[y1 * w * 8..(y1 + 1) * w * 8];
+            for cx in 0..cw {
+                let x0 = cx * 2;
+                let x1 = (x0 + 1).min(w - 1);
+                let (p0, p1) = (x0 * 8, x1 * 8);
+                let r = (sample(row0, p0) + sample(row0, p1) + sample(row1, p0) + sample(row1, p1))
+                    * 0.25;
+                let g = (sample(row0, p0 + 2)
+                    + sample(row0, p1 + 2)
+                    + sample(row1, p0 + 2)
+                    + sample(row1, p1 + 2))
+                    * 0.25;
+                let b = (sample(row0, p0 + 4)
+                    + sample(row0, p1 + 4)
+                    + sample(row1, p0 + 4)
+                    + sample(row1, p1 + 4))
+                    * 0.25;
+                let y = kr * r + kg * g + kb * b;
+                let cb = (b - y) * inv_2kb;
+                let cr = (r - y) * inv_2kr;
+                let uc = (c_off + c_scale * cb + 0.5).clamp(0.0, 1023.0) as u16;
+                let vc = (c_off + c_scale * cr + 0.5).clamp(0.0, 1023.0) as u16;
+                u_row[cx * 2..cx * 2 + 2].copy_from_slice(&uc.to_le_bytes());
+                v_row[cx * 2..cx * 2 + 2].copy_from_slice(&vc.to_le_bytes());
             }
         });
     out
