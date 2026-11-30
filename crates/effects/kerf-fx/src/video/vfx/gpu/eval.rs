@@ -161,6 +161,20 @@ impl Kernel {
                     soft: (fv(e, "softness", cx) / 100.0).clamp(0.0, 1.0),
                 }
             }
+            "median" => {
+                let r = crate::video::effects::median_radius(
+                    f(e, "radius", cx),
+                    cx.px_scale,
+                    size.0.max(size.1),
+                );
+                if r <= 0 {
+                    Kernel::Nothing
+                } else if r <= 12 {
+                    Kernel::Median { radius: r as u32 }
+                } else {
+                    return None;
+                }
+            }
             _ => return None,
         })
     }

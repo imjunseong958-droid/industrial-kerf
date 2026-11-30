@@ -523,7 +523,7 @@ fn what_the_kernels_cannot_draw_goes_to_the_cpu() {
         footage(dir.path())
     );
     let time = Rate::FPS_24.time_of(6);
-    let refused = [format!("{CLIP}      fx noise.median\n")];
+    let refused = [format!("{CLIP}      fx noise.removegrain\n")];
     for body in refused {
         let document = format!("{media}{body}");
         let gpu = compositor(&document, Accel::Always, false);
@@ -544,10 +544,10 @@ fn hybrid_multi_clip_keeps_gpu_tracks_on_gpu_when_one_clip_is_cpu_only() {
         footage(dir.path())
     );
     let time = Rate::FPS_24.time_of(6);
-    // V1 is GPU-graded footage; V2 is an overlay using a CPU-only effect (`noise.median`).
+    // V1 is GPU-graded footage; V2 is an overlay using a CPU-only effect (`noise.removegrain`).
     // Hybrid execution keeps the frame on GPU and falls back only V2 to CPU+upload.
     let hybrid_2d = format!(
-        "{media}  track V1 video\n    clip c1 media=m src=0f at=0f dur=24f\n      fx look.grade.steel-blue@1\n  track V2 video\n    clip c2 gen=solid@1 at=0f dur=24f\n      set color=#ff6622 scale=0.4 x=0.15 y=-0.1 opacity=0.8\n      fx noise.median\n"
+        "{media}  track V1 video\n    clip c1 media=m src=0f at=0f dur=24f\n      fx look.grade.steel-blue@1\n  track V2 video\n    clip c2 gen=solid@1 at=0f dur=24f\n      set color=#ff6622 scale=0.4 x=0.15 y=-0.1 opacity=0.8\n      fx noise.removegrain\n"
     );
     // V1+V2 are GPU 3D lit clips; V3 is a CPU-only effected overlay.
     let hybrid_3d = concat!(
@@ -558,7 +558,7 @@ fn hybrid_multi_clip_keeps_gpu_tracks_on_gpu_when_one_clip_is_cpu_only() {
         "      set kind=directional x=0.3 y=0.6 z=1\n",
         "  track V3 video\n    clip ov gen=solid@1 at=0f dur=24f\n",
         "      set color=#3090ff scale=0.35 x=-0.2 y=0.15 opacity=0.7\n",
-        "      fx noise.median\n",
+        "      fx noise.removegrain\n",
     )
     .to_owned();
 

@@ -417,7 +417,14 @@ pub fn color_kernel(
                 }
             }
         }
-        // Its other method finds the key by adding up the whole picture, which a kernel cannot.
+        "key.advancedspill" if values.e("method") == 0 => {
+            let share = |id: &str| values.f(id) as f32 / 100.0;
+            return Some(Kernel::AutoSpill {
+                amount: share("suppression"),
+                range: share("ultraSettings/spillRange"),
+                luma: share("ultraSettings/lumaCorrection"),
+            });
+        }
         "key.advancedspill" if values.e("method") == 1 => {
             let key = values.color("ultraSettings/keyColor");
             let primary = if key[1] >= key[0] && key[1] >= key[2] {
@@ -441,6 +448,90 @@ pub fn color_kernel(
                 desaturate: share("ultraSettings/desaturate"),
                 neutral: share("ultraSettings/spillColorCorrection"),
             }
+        }
+        "blur.bilateral" => {
+            let r = values.f("radius") * per_source;
+            if r < 0.5 {
+                KeptColor::Through
+            } else {
+                let range = values.f("threshold") as f32 / 100.0;
+                return Some(Kernel::Bilateral {
+                    ri: r.ceil() as u32,
+                    stride: ((r / 6.0).ceil() as u32).max(1),
+                    r2_lim: (r * r + 0.5) as f32,
+                    sig_s2: (2.0 * (r / 2.0).max(0.5).powi(2)) as f32,
+                    sig_r2: 2.0 * range.max(1e-3).powi(2),
+                    colorize: values.b("colorize"),
+                });
+            }
+        }
+        "noise.dustscratches" => {
+            let r = (values.f("radius") * per_source).round().max(0.0) as usize;
+            if r == 0 {
+                KeptColor::Through
+            } else if r <= 12 {
+                return Some(Kernel::DustScratches {
+                    radius: r as u32,
+                    threshold: values.f("threshold") as f32 / 255.0,
+                    on_alpha: values.b("operateOnAlpha"),
+                });
+            } else {
+                return None;
+            }
+        }
+        "color.autolevels" | "color.autocontrast" | "color.autocolor" => {
+            if values.f("temporalSmoothing") > 0.0 {
+                return None;
+            }
+            let kind = match effect.fx.as_str() {
+                "color.autolevels" => 0,
+                "color.autocontrast" => 1,
+                _ => 2,
+            };
+            return Some(Kernel::AutoCorrect {
+                kind,
+                black_clip: (values.f("blackClip").clamp(0.0, 49.0) / 100.0) as f32,
+                white_clip: (values.f("whiteClip").clamp(0.0, 49.0) / 100.0) as f32,
+                snap_midtones: kind == 2 && values.b("snapNeutralMidtones"),
+                blend: (values.f("blend") / 100.0).clamp(0.0, 1.0) as f32,
+            });
+        }
+        "color.shadowhighlight" => {
+            let auto_amounts = values.b("autoAmounts");
+            if auto_amounts && values.f("temporalSmoothing") > 0.0 {
+                return None;
+            }
+            let s_r = values.f("moreOptions/shadowRadius").max(0.0) * per_source / 2.0;
+            let h_r = values.f("moreOptions/highlightRadius").max(0.0) * per_source / 2.0;
+            let radii = |sigma: f64| -> Vec<u32> {
+                if sigma > 0.05 {
+                    kerf_raster_fx::box_radii(sigma, 3)
+                        .into_iter()
+                        .map(|r| r as u32)
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            };
+            return Some(Kernel::ShadowHighlight(Box::new(
+                crate::video::vfx::gpu::ShadowHighlight {
+                    auto_amounts,
+                    shadow_amount: values.f("shadowAmount") as f32 / 100.0,
+                    highlight_amount: values.f("highlightAmount") as f32 / 100.0,
+                    shadow_tonal_width: (values.f("moreOptions/shadowTonalWidth") as f32 / 100.0)
+                        .max(0.01),
+                    highlight_tonal_width: (values.f("moreOptions/highlightTonalWidth") as f32
+                        / 100.0)
+                        .max(0.01),
+                    shadow_radii: radii(s_r),
+                    highlight_radii: radii(h_r),
+                    color_correction: values.f("moreOptions/colorCorrection") as f32 / 100.0,
+                    midtone_contrast: values.f("moreOptions/midtoneContrast") as f32 / 100.0,
+                    blend: (values.f("blend") / 100.0).clamp(0.0, 1.0) as f32,
+                    black_clip: (values.f("moreOptions/blackClip").clamp(0.0, 49.0) / 100.0) as f32,
+                    white_clip: (values.f("moreOptions/whiteClip").clamp(0.0, 49.0) / 100.0) as f32,
+                },
+            )));
         }
         _ => return None,
     };
@@ -1315,6 +1406,178 @@ mod tests {
                 .fold(0.0f32, f32::max);
             if worst > 2e-3 {
                 failures.push(format!("{id} {params:?}: differs by {worst:.2e}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(kerf_gpu::shared().is_some(), "the device failed");
+    }
+
+    /// Wave 5 kept GPU kernels: Bilateral Blur, Dust & Scratches, Auto Levels/Contrast/Color,
+    /// Shadow/Highlight, and Standard Auto-Spill against their CPU reference implementations.
+    #[test]
+    fn histogram_and_spatial_kept_kernels_match_the_effects() {
+        let Some(gpu) = kerf_gpu::shared() else {
+            eprintln!("no GPU; skipping");
+            return;
+        };
+        let number = Value::Number;
+        let choice = |s: &str| Value::Enum(s.into());
+        type Case<'a> = (&'a str, Vec<(&'a str, Value)>, f64);
+        let cases: Vec<Case<'_>> = vec![
+            ("blur.bilateral", vec![], 0.0),
+            (
+                "blur.bilateral",
+                vec![("radius", number(18.0)), ("threshold", number(25.0))],
+                0.0,
+            ),
+            (
+                "blur.bilateral",
+                vec![
+                    ("radius", number(6.0)),
+                    ("threshold", number(15.0)),
+                    ("colorize", Value::Bool(false)),
+                ],
+                0.0,
+            ),
+            ("blur.bilateral", vec![("radius", number(0.2))], 0.0),
+            ("noise.dustscratches", vec![], 0.005),
+            (
+                "noise.dustscratches",
+                vec![("radius", number(2.0)), ("threshold", number(12.0))],
+                0.005,
+            ),
+            (
+                "noise.dustscratches",
+                vec![
+                    ("radius", number(3.0)),
+                    ("threshold", number(5.0)),
+                    ("operateOnAlpha", Value::Bool(true)),
+                ],
+                0.005,
+            ),
+            ("noise.dustscratches", vec![("radius", number(0.0))], 0.0),
+            ("color.autolevels", vec![], 0.0),
+            (
+                "color.autolevels",
+                vec![
+                    ("blackClip", number(5.0)),
+                    ("whiteClip", number(5.0)),
+                    ("blend", number(25.0)),
+                ],
+                0.0,
+            ),
+            ("color.autocontrast", vec![], 0.0),
+            (
+                "color.autocontrast",
+                vec![
+                    ("blackClip", number(3.0)),
+                    ("whiteClip", number(4.0)),
+                    ("blend", number(30.0)),
+                ],
+                0.0,
+            ),
+            ("color.autocolor", vec![], 0.0),
+            (
+                "color.autocolor",
+                vec![
+                    ("blackClip", number(2.0)),
+                    ("whiteClip", number(2.0)),
+                    ("snapNeutralMidtones", Value::Bool(true)),
+                    ("blend", number(20.0)),
+                ],
+                0.0,
+            ),
+            ("color.shadowhighlight", vec![], 0.0),
+            (
+                "color.shadowhighlight",
+                vec![
+                    ("autoAmounts", Value::Bool(false)),
+                    ("shadowAmount", number(50.0)),
+                    ("highlightAmount", number(40.0)),
+                    ("moreOptions/shadowRadius", number(12.0)),
+                    ("moreOptions/highlightRadius", number(24.0)),
+                    ("moreOptions/colorCorrection", number(30.0)),
+                    ("moreOptions/midtoneContrast", number(20.0)),
+                    ("blend", number(15.0)),
+                ],
+                0.0,
+            ),
+            (
+                "color.shadowhighlight",
+                vec![
+                    ("autoAmounts", Value::Bool(true)),
+                    ("moreOptions/shadowRadius", number(10.0)),
+                    ("moreOptions/highlightRadius", number(10.0)),
+                    ("moreOptions/blackClip", number(2.0)),
+                    ("moreOptions/whiteClip", number(2.0)),
+                ],
+                0.0,
+            ),
+            (
+                "key.advancedspill",
+                vec![
+                    ("method", choice("standard")),
+                    ("suppression", number(85.0)),
+                    ("ultraSettings/spillRange", number(40.0)),
+                    ("ultraSettings/lumaCorrection", number(35.0)),
+                ],
+                0.0,
+            ),
+        ];
+
+        // Include green-, blue-, and red-dominant images so auto-spill argmax tests all 3 channels.
+        let base = colors(96, 54);
+        let tinted = |tint: [f32; 3]| -> kerf_draw::Image {
+            let mut img = base.clone();
+            for px in img.px.as_chunks_mut::<4>().0 {
+                let a = px[3];
+                if a > 1e-4 {
+                    px[0] = (px[0] * tint[0]).min(a);
+                    px[1] = (px[1] * tint[1]).min(a);
+                    px[2] = (px[2] * tint[2]).min(a);
+                }
+            }
+            img
+        };
+
+        let mut failures = Vec::new();
+        for (id, params, allowed_flips) in cases {
+            let imgs: Vec<(&str, kerf_draw::Image)> = if id == "key.advancedspill" {
+                vec![
+                    ("green-dom", tinted([0.3, 1.0, 0.3])),
+                    ("blue-dom", tinted([0.3, 0.3, 1.0])),
+                    ("red-dom", tinted([1.0, 0.3, 0.3])),
+                ]
+            } else {
+                vec![("colors", base.clone())]
+            };
+            for (tag, image) in imgs {
+                let effect = set(id, &params);
+                let mut cpu = image.clone();
+                apply(&mut cpu, &effect, &run());
+                let kernel = color_kernel(&effect, Time::ZERO, (image.w, image.h), 1.0)
+                    .unwrap_or_else(|| panic!("{id} {params:?} returned no kernel"));
+                let mut frame = gpu.frame();
+                let picture = frame.image(&image);
+                let out = kernel.run(&mut frame, picture).expect("the stage builds");
+                let drawn = frame.read_floats(&out).expect("read back");
+                let mut worst = 0.0f32;
+                let mut off = 0usize;
+                for (a, b) in cpu.px.iter().zip(&drawn) {
+                    let d = (a - b).abs();
+                    worst = worst.max(d);
+                    if d > 3e-3 {
+                        off += 1;
+                    }
+                }
+                let share = off as f64 / cpu.px.len() as f64;
+                if share > allowed_flips {
+                    failures.push(format!(
+                        "{id} ({tag}) {params:?}: worst {worst:.2e}, {:.3}% off (> {:.3}%)",
+                        share * 100.0,
+                        allowed_flips * 100.0
+                    ));
+                }
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));

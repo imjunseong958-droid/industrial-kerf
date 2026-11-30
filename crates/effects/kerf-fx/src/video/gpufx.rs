@@ -255,6 +255,15 @@ impl FxOp {
                 blend: f(e, "blend", cx) / 100.0,
             },
             "gaussian_blur" => eval_gaussian_blur(e, cx, w, h),
+            "reduce_interlace_flicker" => {
+                let s = crate::video::vfx::fv(e, "softness", cx) * cx.px_scale.max(0.25);
+                let (rx, ry) = gaussian_boxes(w, h, 0.0, s);
+                FxOp::Gaussian {
+                    rx,
+                    ry,
+                    repeat: true,
+                }
+            }
             "directional_blur" => eval_directional_blur(e, cx),
             "sharpen" => eval_sharpen(e, cx, w, h),
             "unsharp_mask" => eval_unsharp_mask(e, cx, w, h),

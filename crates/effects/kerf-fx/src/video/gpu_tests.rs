@@ -305,6 +305,16 @@ fn cases() -> Vec<Case> {
         ),
         ("invert", vec![("channel", ParamValue::Choice(9))], false),
         ("gaussian_blur", vec![("blurriness", fl(0.0))], false),
+        (
+            "reduce_interlace_flicker",
+            vec![("softness", fl(1.0))],
+            false,
+        ),
+        (
+            "reduce_interlace_flicker",
+            vec![("softness", fl(12.0))],
+            false,
+        ),
         ("gaussian_blur", vec![("blurriness", fl(5.0))], false),
         (
             "gaussian_blur",

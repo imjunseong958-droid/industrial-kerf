@@ -125,7 +125,7 @@ const MEDIAN_MAX_RADIUS: f32 = 100.0;
 /// converts to the working image (no cap at 4 working pixels: that made Radius > 4 look the same
 /// at full resolution). It stays within the parameter's range whatever a project file says, since
 /// the filter costs radius² per pixel, and within the image.
-fn median_radius(radius: f32, px_scale: f32, longest_side: usize) -> isize {
+pub(crate) fn median_radius(radius: f32, px_scale: f32, longest_side: usize) -> isize {
     let scale = if px_scale.is_finite() {
         px_scale.max(0.0)
     } else {
