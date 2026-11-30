@@ -206,6 +206,7 @@ impl KernelEffect for Kept {
             | "color.photofilter"
             | "color.selectivecolor"
             | "color.shadowhighlight"
+            | "distort.upscale"
             | "key.unmult"
             | "key.advancedspill"
             | "noise.dustscratches" => {

@@ -3,19 +3,17 @@
 
 use super::tools::LookInput;
 use super::{
-    catalog, inline_image, io_error, program, program_position, resolve_project_source_path,
-    MAX_SHEET_FRAMES,
+    catalog, inline_image, program, program_position, resolve_project_source_path, MAX_SHEET_FRAMES,
 };
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
 use kerf_engine::media::derivatives::{DerivativeCache, SourceIdentity};
-use kerf_engine::render::{render_program, RenderOptions};
+use kerf_engine::render::still;
 use kerf_lang::{print_document, Clock, PrintOptions};
 use kerf_model::{Clip, Content, Media, Project, Time};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::thread;
 
 /// Onsets a media index lists without a range.
 const MAX_INDEX_ONSETS: usize = 100;
@@ -785,60 +783,54 @@ impl KerfMcpRouter {
         if columns.is_some() {
             required.push("sheet.jpg");
         }
-        if !entry.is_complete(&required) {
-            let frame = sequence.rate.frame_duration();
-            let duration = sequence.duration();
-            // One frame long render of each time, so a frame never comes
-            // from a draft's lower size or rate.
-            let render = |index: usize| -> Result<(), McpError> {
-                let start = times[index];
-                let clip = entry.path(&format!("frame-{index:03}.mp4"));
-                render_program::<fn(f64)>(
-                    project,
-                    Some(sequence.id.as_str()),
-                    Some((start, (start + frame).min(duration))),
-                    &RenderOptions {
-                        output: clip.to_string_lossy().into_owned(),
-                        force_software: true,
-                        project_dir: Some(self.dir.clone()),
-                        ..RenderOptions::default()
-                    },
-                    None,
-                )
+        if !entry.is_complete(&required) && !times.is_empty() {
+            // Draw every requested frame directly through one shared settled-GPU compositor
+            // (preserving open decoders, 3D caches, and GPU texture pools across the whole
+            // batch) and stream raw RGBA into one FFmpeg JPEG scaler/encoder — zero MP4
+            // round-trips, zero audio graph compiles, zero subprocesses per frame.
+            let compositor =
+                still::drawer_settled(project, Some(sequence.id.as_str())).map_err(engine_error)?;
+            let size = compositor.size();
+            let out_dir = entry.path(&names[0]);
+            let out_dir = out_dir.parent().unwrap_or_else(|| Path::new("."));
+            let monotonic = times.windows(2).all(|w| w[0] <= w[1]);
+            if monotonic {
+                still::write_jpegs_from(size, out_dir, width, |emit| {
+                    let mut last: Option<(Time, still::Frame)> = None;
+                    for &at in times {
+                        let frame = match &last {
+                            Some((prev, cached)) if *prev == at => cached,
+                            _ => {
+                                let drawn = compositor.frame(at, 1.0);
+                                last = Some((at, drawn));
+                                &last.as_ref().expect("just stored").1
+                            }
+                        };
+                        emit(frame)?;
+                    }
+                    Ok(())
+                })
                 .map_err(engine_error)?;
-                let directory = entry.path(&format!("frame-{index:03}"));
-                let grabbed = kerf_engine::media::probe::extract_exact_frames(
-                    &clip.to_string_lossy(),
-                    &[0.0],
-                    &directory,
-                    width,
-                )
-                .map_err(engine_error)?;
-                fs::rename(&grabbed[0].path, entry.path(&names[index])).map_err(io_error)?;
-                // The frame is out; what is left in the cache entry is only clutter.
-                let _ = fs::remove_dir_all(directory);
-                let _ = fs::remove_file(clip);
-                Ok(())
-            };
-            let render = &render;
-            thread::scope(|scope| {
-                let handles: Vec<_> = (0..times.len())
-                    .map(|index| scope.spawn(move || render(index)))
-                    .collect();
-                // Every one is joined, so that a render that panicked is told as an error
-                // rather than panicking the scope at its end; the first error is the one told.
-                let mut rendered = Ok(());
-                for handle in handles {
-                    let frame = handle.join().unwrap_or_else(|_| {
-                        Err(McpError::new(
-                            McpCode::RenderFailed,
-                            "a frame's render stopped with a panic",
-                        ))
-                    });
-                    rendered = rendered.and(frame);
+            } else {
+                // Draw unique timestamps in chronological order so video decoders stream forward
+                // without back-seeks, then emit in the caller's requested order.
+                let mut unique: Vec<Time> = times.to_vec();
+                unique.sort_unstable();
+                unique.dedup();
+                let mut by_time: HashMap<i64, still::Frame> = HashMap::with_capacity(unique.len());
+                for at in unique {
+                    by_time.insert(at.flicks(), compositor.frame(at, 1.0));
                 }
-                rendered
-            })?;
+                still::write_jpegs_from(size, out_dir, width, |emit| {
+                    for &at in times {
+                        if let Some(frame) = by_time.get(&at.flicks()) {
+                            emit(frame)?;
+                        }
+                    }
+                    Ok(())
+                })
+                .map_err(engine_error)?;
+            }
             if let Some(columns) = columns {
                 let paths: Vec<String> = names
                     .iter()
