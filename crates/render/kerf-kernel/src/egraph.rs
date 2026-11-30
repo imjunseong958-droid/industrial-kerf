@@ -1597,21 +1597,23 @@ pub fn optimize_pipeline(
             }
             StageNode::LinearMat(id, c) => {
                 let cc = child_cost(c)?;
-                // Folded matrix (origin = None) costs 12; single-op matrix costs 14.
-                let self_cost = if arena.matrices[id as usize].origin.is_none() {
-                    12
-                } else {
-                    14
+                // Folded matrices (`origin = None`) and explicit `PixelOp::ColorMatrix` inputs win
+                // cleanly over `OtherPixel` (20); an unfolded single op keeps its original `PixelOp`
+                // so e.g. stacked `Lumetri` grades preserve bit-exact inter-Lumetri `enc3_exact`.
+                let keep_mat = match &arena.matrices[id as usize].origin {
+                    None | Some(PixelOp::ColorMatrix { .. }) => true,
+                    Some(_) => false,
                 };
+                let self_cost = if keep_mat { 12 } else { 24 };
                 Some(cc + self_cost)
             }
             StageNode::SrgbMat(id, c) => {
                 let cc = child_cost(c)?;
-                let self_cost = if arena.matrices[id as usize].origin.is_none() {
-                    8
-                } else {
-                    12
+                let keep_mat = match &arena.matrices[id as usize].origin {
+                    None | Some(PixelOp::ColorMatrix { .. }) => true,
+                    Some(_) => false,
                 };
+                let self_cost = if keep_mat { 8 } else { 24 };
                 Some(cc + self_cost)
             }
             StageNode::ToneLut(id, c) => {

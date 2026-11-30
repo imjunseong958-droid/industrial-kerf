@@ -1012,4 +1012,60 @@ fn egraph_fiber_bundle_homography_matrix_lut_folding_and_bounds() {
     // Keep ToneLut1D identity sanity covered.
     let id_lut = ToneLut1D::identity();
     assert!(id_lut.is_identity());
+
+    // 6. Unfolded single-op `Lumetri` grades stay `PixelOp::Lumetri` so stacked grades preserve
+    //    bit-exact `enc3_exact` inter-Lumetri boundaries across backends (OpenCL/Metal/llvmpipe).
+    let lumetri_pair = vec![
+        PipelineStage::Pixel(PixelOp::Lumetri {
+            ge: [1.0; 3],
+            b0: 0.0,
+            w0: 1.0,
+            sh_k: 0.0,
+            hl_k: 0.0,
+            contrast: 0.0,
+            faded: 0.0,
+            sat: 0.5,
+            vib: 0.0,
+            creative_on: false,
+            st_k: [0.0; 3],
+            ht_k: [0.0; 3],
+            vignette_on: false,
+            va: 0.0,
+            vmid: 0.5,
+            vfeather: 0.5,
+            vround_aspect: 1.0,
+            look: 0,
+            look_k: 0.0,
+            wheels: None,
+        }),
+        PipelineStage::Pixel(PixelOp::Lumetri {
+            ge: [1.0; 3],
+            b0: 0.0,
+            w0: 1.0,
+            sh_k: 0.0,
+            hl_k: 0.0,
+            contrast: 0.1,
+            faded: 0.0,
+            sat: 1.0,
+            vib: 0.0,
+            creative_on: false,
+            st_k: [0.0; 3],
+            ht_k: [0.0; 3],
+            vignette_on: false,
+            va: 0.0,
+            vmid: 0.5,
+            vfeather: 0.5,
+            vround_aspect: 1.0,
+            look: 0,
+            look_k: 0.0,
+            wheels: Some([[-0.125, -0.217, 0.0], [0.0; 3], [0.065, 0.241, 0.0]]),
+        }),
+    ];
+    let (opt_lum, _) = optimize_pipeline(&lumetri_pair, EGraphLimits::default());
+    assert_eq!(opt_lum.len(), 2);
+    assert!(
+        matches!(opt_lum[0], PipelineStage::Pixel(PixelOp::Lumetri { .. }))
+            && matches!(opt_lum[1], PipelineStage::Pixel(PixelOp::Lumetri { .. })),
+        "unfolded Lumetri pair must retain Lumetri op kind: {opt_lum:?}"
+    );
 }
