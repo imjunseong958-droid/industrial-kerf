@@ -496,6 +496,9 @@ pub fn local_tools() -> Tools {
     let version = |program: &str, args: &[&str]| {
         let mut command = self::program(program);
         command.args(args);
+        if program == "gh" {
+            command.env("GH_NO_UPDATE_NOTIFIER", "1");
+        }
         succeeds(command)
     };
     let gh = version("gh", &["--version"]);
@@ -508,6 +511,14 @@ pub fn local_tools() -> Tools {
     }
 }
 
+/// Whether the GitHub CLI is installed and holds a token, without spawning `git` or `git-lfs`
+/// and without asking GitHub anything.
+pub fn gh_available() -> bool {
+    let mut version = program("gh");
+    version.arg("--version").env("GH_NO_UPDATE_NOTIFIER", "1");
+    succeeds(version) && gh_signed_in()
+}
+
 /// Whether `gh` holds a token, without printing it or asking GitHub.
 #[expect(
     clippy::disallowed_methods,
@@ -518,6 +529,7 @@ fn gh_signed_in() -> bool {
     command
         .args(["auth", "token"])
         .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     command.status().is_ok_and(|status| status.success())
