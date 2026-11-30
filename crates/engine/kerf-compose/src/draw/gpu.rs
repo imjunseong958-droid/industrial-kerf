@@ -665,12 +665,6 @@ impl Drawing {
             ));
             return;
         }
-        if plan.clip.retime == kerf_model::Retime::Flow {
-            why.push(format!(
-                "clip `{clip}` makes frames between frames along their motion with `retime=flow`"
-            ));
-            return;
-        }
         let time = plan.clip.time_at(at);
         let reach = self.gpu_reach(sequence, plan, at, scale);
         let shape = self.gpu_shape(sequence, plan, at, scale, reach);
@@ -863,11 +857,6 @@ impl Drawing {
         scale: f64,
     ) -> bool {
         let plan = &shown.plan;
-        // Frames between frames, each moved along the motion between them, are made on the
-        // CPU. Two cross-faded are made here.
-        if plan.clip.retime == kerf_model::Retime::Flow {
-            return false;
-        }
         if matches!(plan.source, Source::Adjustment) && self.pass != Pass::Picture {
             return true;
         }
@@ -2443,7 +2432,7 @@ impl Drawing {
             }
             _ => false,
         };
-        let ops = if clip.retime == kerf_model::Retime::Flow || nested_on_cpu {
+        let ops = if nested_on_cpu {
             None
         } else {
             self.gpu_ops(sequence, plan, time, at, scale, &shape)
@@ -2741,10 +2730,17 @@ impl Drawing {
                 };
                 let shown = taken(&decoded.picture)?;
                 match &decoded.toward {
-                    // Between two frames: each in linear light, then the one toward the other.
+                    // Between two frames: each in linear light, then interpolated along optical
+                    // flow (`Retime::Flow`) or cross-faded (`Retime::Blend`).
                     Some((next, along)) => {
                         let next = taken(next)?;
-                        let between = frame.between(shown, &next, *along);
+                        let between = if plan.clip.retime == kerf_model::Retime::Flow {
+                            let out = frame.optical_flow(&shown, &next, *along)?;
+                            frame.release(shown);
+                            out
+                        } else {
+                            frame.between(shown, &next, *along)
+                        };
                         frame.release(next);
                         between
                     }

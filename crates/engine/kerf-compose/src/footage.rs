@@ -375,18 +375,24 @@ impl Pictures {
         if let Some(picture) = lock(&self.cache).get(&key) {
             return Some(picture);
         }
-        let from = raster(&*self.whole(clip, first, size)?);
-        let to = raster(&*self.whole(clip, first + 1, size)?);
+        let from_pic = self.whole(clip, first, size)?;
+        let to_pic = self.whole(clip, first + 1, size)?;
         let along = f32::from(between) / 64.0;
-        let made = match clip.retime {
-            Retime::Flow => kerf_raster::flow::interpolate(&from, &to, along),
-            _ => kerf_raster::flow::mix(&from, &to, along),
+        let picture = match clip.retime {
+            Retime::Flow => Arc::new(kerf_fx::transitions::flow::interpolate(
+                &from_pic, &to_pic, along,
+            )),
+            _ => {
+                let from = raster(&from_pic);
+                let to = raster(&to_pic);
+                let made = kerf_raster::flow::mix(&from, &to, along);
+                let mut picture = Picture::new(made.width as usize, made.height as usize);
+                for (pixel, value) in picture.px.as_chunks_mut::<4>().0.iter_mut().zip(&made.data) {
+                    pixel.copy_from_slice(value);
+                }
+                Arc::new(picture)
+            }
         };
-        let mut picture = Picture::new(made.width as usize, made.height as usize);
-        for (pixel, value) in picture.px.as_chunks_mut::<4>().0.iter_mut().zip(&made.data) {
-            pixel.copy_from_slice(value);
-        }
-        let picture = Arc::new(picture);
         lock(&self.cache).insert(key, picture.clone());
         Some(picture)
     }

@@ -15,12 +15,8 @@ use kerf_gpu::{wgpu, Frame, Gpu, Picture};
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::sync::OnceLock;
 
-/// Why a transition stays on the CPU, by its FilmCraft id. The test in `gpu_tests.rs` says which they
-/// are by the catalog's names.
-const ON_THE_CPU: &[(&str, &str)] = &[(
-    "morph_cut",
-    "dense optical flow between the two frames, which needs both read back",
-)];
+/// Why a transition stays on the CPU, by its FilmCraft id. All 54 transitions now run on the GPU.
+const ON_THE_CPU: &[(&str, &str)] = &[];
 
 /// The most cards a pixel of a card scene reads over all of its moments: three at each.
 const MOST_CARDS: usize = 3 * MOST_MOMENTS;
@@ -140,6 +136,8 @@ enum How {
     CenterSplit {
         off: (f64, f64),
     },
+    /// Motion-compensated optical flow morph cut (`kerf_gpu::Frame::optical_flow`).
+    MorphCut,
 }
 
 fn truth(value: bool) -> f32 {
@@ -319,6 +317,7 @@ impl Kernel {
                 }
                 out
             }
+            How::MorphCut => frame.optical_flow(a, b, self.p)?,
         })
     }
 }
@@ -506,6 +505,7 @@ fn how_mix(id: &str, t: &Tx) -> Option<How> {
     let env = bell(p);
     let mixes = |kind: u32, numbers: Vec<f32>| How::One(Pass::new(Entry::Mixes, kind, numbers));
     Some(match id {
+        "morph_cut" => How::MorphCut,
         "additive_dissolve" => {
             let (ka, kb) = ((2.0 * (1.0 - p)).min(1.0), (2.0 * p).min(1.0));
             mixes(1, vec![ka, kb])
