@@ -86,7 +86,6 @@ pub struct Gpu {
     wipe: wgpu::ComputePipeline,
     halve: wgpu::ComputePipeline,
     composite: wgpu::ComputePipeline,
-    composite_roi: wgpu::ComputePipeline,
     input_layout: wgpu::BindGroupLayout,
     input: wgpu::ComputePipeline,
     correct: wgpu::ComputePipeline,
@@ -453,8 +452,8 @@ fn watch_for_failure(device: &wgpu::Device) -> Arc<AtomicBool> {
 }
 
 /// The kernels of `picture.wgsl` and their layout: decode, fill, multiply, wipe, halve, composite,
-/// composite_roi, correct, by_weight, plus, and between.
-fn picture_kernels(device: &wgpu::Device) -> (wgpu::BindGroupLayout, [wgpu::ComputePipeline; 11]) {
+/// correct, by_weight, plus, and between.
+fn picture_kernels(device: &wgpu::Device) -> (wgpu::BindGroupLayout, [wgpu::ComputePipeline; 10]) {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("kerf-picture"),
         source: wgpu::ShaderSource::Wgsl(include_str!("picture.wgsl").into()),
@@ -475,31 +474,20 @@ fn picture_kernels(device: &wgpu::Device) -> (wgpu::BindGroupLayout, [wgpu::Comp
             cache: None,
         })
     };
-    let (decode, fill, multiply, wipe, halve, composite, composite_roi, correct) = (
+    let (decode, fill, multiply, wipe, halve, composite, correct) = (
         kernel("decode"),
         kernel("fill"),
         kernel("multiply"),
         kernel("wipe"),
         kernel("halve"),
         kernel("composite"),
-        kernel("composite_roi"),
         kernel("correct"),
     );
     let (by_weight, plus, between) = (kernel("by_weight"), kernel("plus"), kernel("between"));
     (
         layout,
         [
-            decode,
-            fill,
-            multiply,
-            wipe,
-            halve,
-            composite,
-            composite_roi,
-            correct,
-            by_weight,
-            plus,
-            between,
+            decode, fill, multiply, wipe, halve, composite, correct, by_weight, plus, between,
         ],
     )
 }
@@ -927,7 +915,7 @@ impl Gpu {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let (
             layout,
-            [decode, fill, multiply, wipe, halve, composite, composite_roi, correct, by_weight, plus, between],
+            [decode, fill, multiply, wipe, halve, composite, correct, by_weight, plus, between],
         ) = picture_kernels(&device);
         let smear = smear_kernel(&device, &layout);
         let (input_layout, input) = input_kernel(&device);
@@ -953,7 +941,6 @@ impl Gpu {
             wipe,
             halve,
             composite,
-            composite_roi,
             input_layout,
             input,
             correct,
@@ -2646,14 +2633,18 @@ impl<'a> Frame<'a> {
         let gpu = self.gpu;
         // Tight-RoI subrect composite: when the landing rectangle covers strictly less than half
         // the canvas and `canvas` is an unshared working picture, composite only over `[rx0..rx1)
-        // × [ry0..ry1)` in place, eliminating full-frame reads/writes outside the overlay's RoI.
+        // × [ry0..ry1)` in place using the same `composite` pipeline with `a.zw = (rx0, ry0)`.
         if canvas.kept.is_none()
             && u64::from(rw) * u64::from(rh) * 2 < u64::from(canvas.w) * u64::from(canvas.h)
         {
+            let roi_uniforms = Uniforms {
+                a: [mode as u32, 0, rx0, ry0],
+                ..uniforms
+            };
             let sub_src = self.crop_subrect(&canvas, rx0, ry0, rw, rh);
             let sub_dst = self.kernel(
-                &gpu.composite_roi,
-                &uniforms,
+                &gpu.composite,
+                &roi_uniforms,
                 &sub_src.view,
                 Some(&source.view),
                 (rw, rh),
@@ -4781,12 +4772,10 @@ mod tests {
                 let out_full = f_full.composite_full_for_test(c_full, &l_full, m, rect, 0.77, mode);
                 let full_px = f_full.read_floats(&out_full).expect("read full");
 
-                // Allow 1-ULP Metal fast-math uniform-hoisted FMA reassociation at coord ~115
-                // (~7.6e-6, < 1/250th of an 8-bit LSB).
                 assert_close(
                     &roi_px,
                     &full_px,
-                    1e-5,
+                    0.0,
                     &format!("composite_roi vs full {mode:?} {label}"),
                 );
                 assert_close(

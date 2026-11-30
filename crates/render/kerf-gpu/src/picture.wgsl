@@ -4,7 +4,7 @@
 // FilmCraft's GPU compositor (`composite.wgsl`).
 
 struct U {
-    a: vec4<u32>,   // blend mode, the picture's transparency counts, unused, unused
+    a: vec4<u32>,   // blend mode, the picture's transparency counts, roi origin x, roi origin y
     bounds: vec4<u32>, // x0, x1, y0, y1
     m0: vec4<f32>,  // inverse a, b, c, d
     m1: vec4<f32>,  // inverse e, f, across, down
@@ -251,7 +251,21 @@ fn mix(d: vec4<f32>, color: vec4<f32>, id: vec2<u32>, mode: u32) -> vec4<f32> {
     return vec4(sp.rgb * (1.0 - da) + d.rgb * (1.0 - sa) + sa * da * mixed, sa + da - sa * da);
 }
 
-fn composite_at(d: vec4<f32>, cid: vec2<u32>) -> vec4<f32> {
+// `aux` placed over `src` (`blend::composite_placed`, `Placement::sample`).
+// When compositing a tight RoI subrectangle `[bounds.x..bounds.y) x [bounds.z..bounds.w)`,
+// `src` and `dst` hold that subrectangle and `u.a.zw` carries `(bounds.x, bounds.z)`, so
+// `cid = id.xy + u.a.zw` recovers exact global canvas coordinates through the identical shader
+// instruction sequence as full-frame compositing (bit-identical even under Metal fast-math).
+@compute @workgroup_size(16, 16)
+fn composite(@builtin(global_invocation_id) id: vec3<u32>) {
+    if !inside(id) { return; }
+    let p = vec2<i32>(id.xy);
+    let d = textureLoad(src, p, 0);
+    let cid = id.xy + vec2<u32>(u.a.z, u.a.w);
+    if cid.x < u.bounds.x || cid.x >= u.bounds.y || cid.y < u.bounds.z || cid.y >= u.bounds.w {
+        textureStore(dst, p, d);
+        return;
+    }
     let px = f32(cid.x) + 0.5;
     let py = f32(cid.y) + 0.5;
     let x = u.m0.x * px + u.m0.z * py + u.m1.x;
@@ -261,39 +275,14 @@ fn composite_at(d: vec4<f32>, cid: vec2<u32>) -> vec4<f32> {
         * edge(y - u.rect.y, u.m1.w)
         * edge(u.rect.w - y, u.m1.w);
     if covered <= 0.0 {
-        return d;
+        textureStore(dst, p, d);
+        return;
     }
     let color = sample(
         clamp(x, u.range.x + 0.5, max(u.range.z - 0.5, u.range.x + 0.5)),
         clamp(y, u.range.y + 0.5, max(u.range.w - 0.5, u.range.y + 0.5)),
     );
-    return mix(d, color * covered * u.p.x, cid, u.a.x);
-}
-
-// `aux` placed over `src` (`blend::composite_placed`, `Placement::sample`).
-@compute @workgroup_size(16, 16)
-fn composite(@builtin(global_invocation_id) id: vec3<u32>) {
-    if !inside(id) { return; }
-    let p = vec2<i32>(id.xy);
-    let d = textureLoad(src, p, 0);
-    if id.x < u.bounds.x || id.x >= u.bounds.y || id.y < u.bounds.z || id.y >= u.bounds.w {
-        textureStore(dst, p, d);
-        return;
-    }
-    textureStore(dst, p, composite_at(d, id.xy));
-}
-
-// Tight-RoI variant of `composite`: `src` and `dst` hold only `[u.bounds.x..u.bounds.y) x
-// [u.bounds.z..u.bounds.w)` of the canvas (with `id.xy` local to that subrectangle), while
-// `cid = id.xy + vec2<u32>(u.bounds.x, u.bounds.z)` recovers exact global canvas coordinates
-// for the inverse affine map and `Dissolve`'s `hash2(cid.x, cid.y)`.
-@compute @workgroup_size(16, 16)
-fn composite_roi(@builtin(global_invocation_id) id: vec3<u32>) {
-    if !inside(id) { return; }
-    let p = vec2<i32>(id.xy);
-    let d = textureLoad(src, p, 0);
-    let cid = id.xy + vec2<u32>(u.bounds.x, u.bounds.z);
-    textureStore(dst, p, composite_at(d, cid));
+    textureStore(dst, p, mix(d, color * covered * u.p.x, cid, u.a.x));
 }
 
 // `color.basic` (`kerf_draw::correct::Correction`). p: gain, contrast, brightness, saturation;
