@@ -1841,7 +1841,13 @@ impl Drawing {
                 let built = if packed.tris.is_empty() {
                     None
                 } else {
-                    Some(frame.bin_meshes(&packed.tris, packed.stride, size, packed.max_nodes)?)
+                    Some(frame.bin_meshes(
+                        &packed.tris,
+                        packed.stride,
+                        size,
+                        packed.max_nodes,
+                        packed.textures.as_ref().map(|t| (t.words(), t.cache_key())),
+                    )?)
                 };
                 if let (Some(cache), Some(key)) = (depth.multi.as_deref_mut(), cache_key) {
                     cache.binned.insert(key, built.clone());
@@ -1962,8 +1968,10 @@ impl Drawing {
                     .clone()
             })
         });
-        let use_gpu_raster = three_d::mesh::can_gpu_raster(plan, time, self.pass == Pass::Picture)
-            && (self.pass != Pass::Motion || !depth.scene.has_simulated());
+        let max_storage = frame.gpu().max_storage_buffer_binding_size();
+        let use_gpu_raster =
+            three_d::mesh::can_gpu_raster(plan, time, self.pass == Pass::Picture, max_storage)
+                && (self.pass != Pass::Motion || !depth.scene.has_simulated());
         let drawn = if use_gpu_raster {
             let Some(drawn) = self.gpu_raster_meshes(
                 frame,
@@ -2095,12 +2103,18 @@ impl Drawing {
         {
             let mut cpu_gbuf_specs = Vec::new();
             let mut others = Vec::new();
-            let require_flat = self.pass == Pass::Picture;
+            let require_fit = self.pass == Pass::Picture;
+            let max_storage = frame.gpu().max_storage_buffer_binding_size();
             for &shown in run {
                 if self.gpu_mesh_batchable(sequence, shown, depth, at) {
                     let placement = sequence.placement(&shown.plan, at).scaled(scale);
                     let clip_id = depth.number(&shown.plan.clip.id);
-                    if three_d::mesh::can_gpu_raster(&shown.plan, placement.time(), require_flat) {
+                    if three_d::mesh::can_gpu_raster(
+                        &shown.plan,
+                        placement.time(),
+                        require_fit,
+                        max_storage,
+                    ) {
                         gpu_raster_specs.push((&shown.plan, placement, clip_id));
                     } else {
                         cpu_gbuf_specs.push((&shown.plan, placement, clip_id));

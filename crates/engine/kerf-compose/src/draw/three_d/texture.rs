@@ -29,6 +29,15 @@ impl Wrap {
         }
     }
 
+    /// Compact 2-bit code read by `depth.wgsl::raster_wrap`.
+    fn code(self) -> u32 {
+        match self {
+            Self::Repeat => 0,
+            Self::Mirror => 1,
+            Self::Clamp => 2,
+        }
+    }
+
     /// Which of `size` texels texel `at` is.
     fn within(self, at: i64, size: usize) -> usize {
         let size = size as i64;
@@ -45,6 +54,11 @@ impl Wrap {
             }
         }) as usize
     }
+}
+
+/// Pack horizontal and vertical wrap modes into 4 bits (`u | (v << 2)`) for GPU sampling.
+pub(super) fn wrap_bits(wrap: [Wrap; 2]) -> u32 {
+    wrap[0].code() | (wrap[1].code() << 2)
 }
 
 struct Level {
@@ -145,6 +159,23 @@ impl Texture {
     /// How many texels across and down it is.
     pub(super) fn size(&self) -> (usize, usize) {
         (self.levels[0].width, self.levels[0].height)
+    }
+
+    /// Append this texture's mipmap pyramid descriptors (`[rel_texel_off, w, h, max_level]`)
+    /// into `meta` and packed RGB8 texels (`r | (g << 8) | (b << 16)`) into `texels`, returning
+    /// the entry index of mip level 0.
+    pub(super) fn append_packed(&self, meta: &mut Vec<u32>, texels: &mut Vec<u32>) -> u32 {
+        let first_level = (meta.len() / 4) as u32;
+        let max_level = self.levels.len().saturating_sub(1) as u32;
+        for level in &self.levels {
+            let rel_off = texels.len() as u32;
+            meta.extend_from_slice(&[rel_off, level.width as u32, level.height as u32, max_level]);
+            texels.reserve(level.px.len());
+            for &[r, g, b] in &level.px {
+                texels.push(u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16));
+            }
+        }
+        first_level
     }
 
     /// Its color in linear light at `u` and `v`, read from the sizes either side of `level`:

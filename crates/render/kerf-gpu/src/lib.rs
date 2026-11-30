@@ -974,6 +974,10 @@ impl Gpu {
         self.device.limits().max_texture_dimension_2d
     }
 
+    pub fn max_storage_buffer_binding_size(&self) -> u64 {
+        self.device.limits().max_storage_buffer_binding_size
+    }
+
     /// Start a frame.
     pub fn frame(&self) -> Frame<'_> {
         self.kept().tick();
