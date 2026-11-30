@@ -140,6 +140,15 @@ fn hardware_or_software_codec(
     ))
 }
 
+/// Metadata-only colour tags for frames already packed as BT.709 limited-range YUV 4:2:0 on GPU
+/// (eliminates CPU `libswscale` conversion).
+const SETPARAMS_BT709: &str =
+    "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv";
+/// Metadata-only colour tags for HDR frames already packed as BT.2020 limited-range 10-bit YUV 4:2:0.
+const SETPARAMS_PQ: &str =
+    "setparams=colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084:range=tv";
+const SETPARAMS_HLG: &str =
+    "setparams=colorspace=bt2020nc:color_primaries=bt2020:color_trc=arib-std-b67:range=tv";
 /// How a master converts drawn RGBA: the Rec.709 matrix into limited
 /// range, with the frames tagged so the encoder writes the tags too.
 const MASTER_CONVERT: &str = "scale=out_color_matrix=bt709:out_range=tv,\
@@ -445,6 +454,12 @@ enum FramesIn {
     /// [`Self::Grey16`] rounded to 10 bits, for a file that holds no more, so that FFmpeg has
     /// nothing to bring down, which it would dither.
     Grey10,
+    /// 8-bit planar YUV 4:2:0 (`yuv420p`, 1.5 bytes/pixel, BT.709 limited range) packed directly
+    /// on GPU, eliminating 62.5% of PCIe/pipe I/O and CPU `libswscale`.
+    Yuv420p,
+    /// 10-bit planar little-endian YUV 4:2:0 (`yuv420p10le`, 3 bytes/pixel) packed directly on GPU
+    /// with fused PQ/HLG/sRGB OETF, eliminating 62.5% of PCIe/pipe I/O and CPU `libswscale`.
+    Yuv420p10,
 }
 
 impl FramesIn {
@@ -454,6 +469,8 @@ impl FramesIn {
             Self::Rgba16 => "rgba64le",
             Self::Grey16 => "gray16le",
             Self::Grey10 => "gray10le",
+            Self::Yuv420p => "yuv420p",
+            Self::Yuv420p10 => "yuv420p10le",
         }
     }
 
@@ -464,6 +481,8 @@ impl FramesIn {
             Self::Rgba16 => kerf_compose::PassOutput::Rgba16,
             Self::Grey16 => kerf_compose::PassOutput::Grey16,
             Self::Grey10 => kerf_compose::PassOutput::Grey10,
+            Self::Yuv420p => kerf_compose::PassOutput::Yuv420p,
+            Self::Yuv420p10 => kerf_compose::PassOutput::Yuv420p10,
         }
     }
 }
@@ -573,9 +592,20 @@ fn encoding(opts: &RenderOptions, color: ColorSpace) -> Result<Encoding> {
     let plain = |video| Encoding {
         video,
         pix_fmt: "yuv420p",
-        convert: None,
-        output: Vec::new(),
-        frames: FramesIn::Rgba,
+        convert: Some(SETPARAMS_BT709),
+        output: [
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
+        ]
+        .map(String::from)
+        .into(),
+        frames: FramesIn::Yuv420p,
         pass: false,
     };
     if opts.draft {
@@ -598,9 +628,9 @@ fn encoding(opts: &RenderOptions, color: ColorSpace) -> Result<Encoding> {
                 opts.prefer_hardware,
                 opts.force_software,
             )?);
-            encoding.output = ["-c:a", "aac", "-b:a", "320k", "-movflags", "+faststart"]
-                .map(String::from)
-                .into();
+            encoding.output.extend(
+                ["-c:a", "aac", "-b:a", "320k", "-movflags", "+faststart"].map(String::from),
+            );
             Ok(encoding)
         }
         RenderPreset::HevcHdr => hevc_hdr_encoding(opts, color),
@@ -659,8 +689,8 @@ fn hevc_hdr_encoding(opts: &RenderOptions, color: ColorSpace) -> Result<Encoding
         ));
     }
     let (transfer, convert, hdr) = match color {
-        ColorSpace::Rec2100Pq => ("smpte2084", MASTER_CONVERT_PQ, true),
-        ColorSpace::Rec2100Hlg => ("arib-std-b67", MASTER_CONVERT_HLG, false),
+        ColorSpace::Rec2100Pq => ("smpte2084", SETPARAMS_PQ, true),
+        ColorSpace::Rec2100Hlg => ("arib-std-b67", SETPARAMS_HLG, false),
         _ => {
             return Err(EngineError::msg(
                 "HEVC HDR needs a sequence finished in HDR: color=rec2100-pq or rec2100-hlg",
@@ -719,7 +749,7 @@ fn hevc_hdr_encoding(opts: &RenderOptions, color: ColorSpace) -> Result<Encoding
         pix_fmt: "yuv420p10le",
         convert: Some(convert),
         output,
-        frames: FramesIn::Rgba16,
+        frames: FramesIn::Yuv420p10,
         pass: false,
     })
 }
@@ -2060,18 +2090,41 @@ fn encode_frames(
 ) -> Result<()> {
     let first = frames.start;
     let output = render.frames.pass_output();
+    let use_async_ring = !frames.is_empty()
+        && u64::from(render.size.0) * u64::from(render.size.1) >= 640 * 360
+        && compositor.draws_on_gpu(render.times[first], render.scale);
     pipe_frames_to_ffmpeg(render.size, args, |write| {
-        draw_in_order(
-            frames.len(),
-            render.drawers,
-            |index| compositor.frame_as(render.times[first + index], render.scale, output),
-            |frame| {
-                write(frame)?;
-                drawn();
-                Ok(())
-            },
-            cancellation,
-        )
+        if use_async_ring {
+            compositor.stream_frames_as(
+                &render.times[frames],
+                render.scale,
+                output,
+                || {
+                    if cancellation.is_cancelled() {
+                        Err(EngineError::Cancelled)
+                    } else {
+                        Ok(())
+                    }
+                },
+                |frame| {
+                    write(frame)?;
+                    drawn();
+                    Ok(())
+                },
+            )
+        } else {
+            draw_in_order(
+                frames.len(),
+                render.drawers,
+                |index| compositor.frame_as(render.times[first + index], render.scale, output),
+                |frame| {
+                    write(frame)?;
+                    drawn();
+                    Ok(())
+                },
+                cancellation,
+            )
+        }
     })
 }
 

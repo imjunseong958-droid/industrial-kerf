@@ -67,6 +67,11 @@ pub enum PassOutput {
     Grey16,
     /// 10-bit rounded single-channel grey in 16-bit little-endian slots (`2` bytes/pixel).
     Grey10,
+    /// 8-bit planar YUV 4:2:0 (`yuv420p`, `1.5` bytes/pixel, BT.709 limited range).
+    Yuv420p,
+    /// 10-bit planar little-endian YUV 4:2:0 (`yuv420p10le`, `3` bytes/pixel;
+    /// BT.2020 limited range for HDR PQ/HLG sequences, BT.709 limited range for SDR).
+    Yuv420p10,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -354,9 +359,25 @@ impl Compositor {
     }
 
     /// The picture at sequence time `at` over black, at `scale` of the canvas, encoded as
-    /// `output` (`Rgba8`, `Rgba16`, `Grey16`, or `Grey10`).
+    /// `output` (`Rgba8`, `Rgba16`, `Grey16`, `Grey10`, `Yuv420p`, or `Yuv420p10`).
     pub fn frame_as(&self, at: Time, scale: f64, output: PassOutput) -> Frame {
         self.drawing.frame_as(at, scale, output)
+    }
+
+    /// Stream `times` in order at `scale` encoded as `output`, using a 2-slot asynchronous GPU
+    /// staging readback ring so GPU execution and DMA transfer of frame `N + 1` overlap with
+    /// `emit` (for example piping frame `N` into FFmpeg). Stops immediately without deadlocking
+    /// or leaking staging buffers if `check_stop` or `emit` returns `Err`.
+    pub fn stream_frames_as<E>(
+        &self,
+        times: &[Time],
+        scale: f64,
+        output: PassOutput,
+        check_stop: impl FnMut() -> Result<(), E>,
+        emit: impl FnMut(Frame) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.drawing
+            .stream_frames_as(times, scale, output, check_stop, emit)
     }
 
     /// Draw multiple passes (`Picture`, `Ids`, `Depth`, `Relative`, `Normals`, `Motion`, mattes)

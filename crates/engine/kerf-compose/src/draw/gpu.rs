@@ -235,6 +235,14 @@ struct Shape {
     past: Option<SourceRun>,
 }
 
+/// Metadata returned alongside an asynchronous GPU frame submission ([`Drawing::gpu_frame_submit_async`]).
+pub(super) struct AsyncGpuMeta {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) needs_stretch_grey: bool,
+    pub(super) gpu_was_rgba16: bool,
+}
+
 impl Drawing {
     /// The frame at `at`, when the GPU draws it.
     pub(super) fn gpu_frame(&self, at: Time, scale: f64) -> Option<Frame> {
@@ -288,6 +296,167 @@ impl Drawing {
             output::stretch_grey16_in_place(&mut frame.rgba, ten_bit);
         }
         Some(frame)
+    }
+
+    /// Directly packed 8-bit planar YUV 4:2:0 (`yuv420p`, 1.5 B/px, BT.709 limited range) frame
+    /// finished on GPU via `finish_yuv420.wgsl` (62.5% less PCIe readback than `gpu_frame`).
+    pub(super) fn gpu_frame_yuv420p(&self, at: Time, scale: f64) -> Option<Frame> {
+        if !self.matte.is_empty() || self.pass == Pass::Relative {
+            let rgba = self.gpu_frame(at, scale)?;
+            return Some(Frame {
+                width: rgba.width,
+                height: rgba.height,
+                rgba: output::rgba8_to_yuv420p(
+                    &rgba.rgba,
+                    rgba.width,
+                    rgba.height,
+                    kerf_color::Matrix::Bt709,
+                    kerf_color::Range::Limited,
+                ),
+            });
+        }
+        let hdr = self.hdr.clone().filter(|_| self.pass == Pass::Picture);
+        self.gpu_frame_as(at, scale, move |mut frame, canvas| match &hdr {
+            Some(output) => {
+                let sdr = frame.hdr_output(canvas, output, false);
+                frame.finish_yuv420p(&sdr, kerf_gpu::YuvOutput::BT709_LIMITED)
+            }
+            None => frame.finish_yuv420p(canvas, kerf_gpu::YuvOutput::BT709_LIMITED),
+        })
+    }
+
+    /// Directly packed 10-bit planar little-endian YUV 4:2:0 (`yuv420p10le`, 3 B/px) frame
+    /// finished on GPU via `finish_p010.wgsl`, fusing PQ/HLG/sRGB OETF + BT.2020/BT.709 Y'CbCr
+    /// in a single GPU pass (62.5% less PCIe readback than `gpu_frame16`).
+    pub(super) fn gpu_frame_yuv420p10(&self, at: Time, scale: f64) -> Option<Frame> {
+        if !self.matte.is_empty() || self.pass == Pass::Relative {
+            let rgba16 = self.gpu_frame16(at, scale)?;
+            let matrix = if self.hdr.is_some() && self.pass == Pass::Picture {
+                kerf_color::Matrix::Bt2020Ncl
+            } else {
+                kerf_color::Matrix::Bt709
+            };
+            return Some(Frame {
+                width: rgba16.width,
+                height: rgba16.height,
+                rgba: output::rgba16_to_yuv420p10(
+                    &rgba16.rgba,
+                    rgba16.width,
+                    rgba16.height,
+                    matrix,
+                    kerf_color::Range::Limited,
+                ),
+            });
+        }
+        let yuv = match self.hdr.as_ref().filter(|_| self.pass == Pass::Picture) {
+            Some(output) if output.pq => kerf_gpu::YuvOutput::BT2020_PQ_LIMITED,
+            Some(_) => kerf_gpu::YuvOutput::BT2020_HLG_LIMITED,
+            None => kerf_gpu::YuvOutput::BT709_LIMITED,
+        };
+        self.gpu_frame_as(at, scale, move |frame, canvas| {
+            frame.finish_yuv420p10(canvas, yuv)
+        })
+    }
+
+    /// Record and asynchronously submit one GPU frame without blocking on `device.poll`, returning
+    /// a [`kerf_gpu::PendingReadback`] suitable for the 2-slot [`kerf_gpu::ReadbackRing`].
+    pub(super) fn gpu_frame_submit_async(
+        &self,
+        at: Time,
+        scale: f64,
+        output: PassOutput,
+    ) -> Option<(kerf_gpu::PendingReadback<'static>, AsyncGpuMeta)> {
+        if matches!(output, PassOutput::Yuv420p | PassOutput::Yuv420p10)
+            && (!self.matte.is_empty() || self.pass == Pass::Relative)
+        {
+            return None;
+        }
+        let plan = &self.sequences[0];
+        let (w, h) = output_size(plan.width, plan.height, scale);
+        if matches!(self.accel, Accel::Auto | Accel::Settled) && w * h < SMALLEST_PIXELS {
+            return None;
+        }
+        let gpu = self.gpu()?;
+        if !self.gpu_can_draw(gpu, 0, at, scale) {
+            return None;
+        }
+        let mut frame = gpu.frame();
+        let mut canvas = self.gpu_draw_cached(&mut frame, 0, at, scale, None, None)?;
+        if self.pass == Pass::Motion {
+            canvas = frame.whole_or_nothing(canvas)?;
+        }
+        let hdr = self.hdr.as_ref().filter(|_| self.pass == Pass::Picture);
+        let needs_stretch_grey = matches!(output, PassOutput::Grey16 | PassOutput::Grey10)
+            && self.pass == Pass::Relative;
+        let direct_grey = self.matte.is_empty() && hdr.is_none();
+        let mut gpu_was_rgba16 = false;
+        let (target, finish_mode) = match (output, hdr) {
+            (PassOutput::Rgba8, Some(out_hdr)) => {
+                let sdr = frame.hdr_output(&canvas, out_hdr, false);
+                frame.release(canvas);
+                (sdr, kerf_gpu::Finish::Eight)
+            }
+            (PassOutput::Rgba8, None) => (canvas, kerf_gpu::Finish::Eight),
+            (PassOutput::Rgba16, Some(out_hdr)) => {
+                let signal = frame.hdr_output(&canvas, out_hdr, true);
+                frame.release(canvas);
+                (signal, kerf_gpu::Finish::Signal)
+            }
+            (PassOutput::Rgba16, None) => (canvas, kerf_gpu::Finish::Sixteen),
+            (PassOutput::Grey16, _) if direct_grey => (canvas, kerf_gpu::Finish::Grey16),
+            (PassOutput::Grey10, _) if direct_grey => {
+                let mode = if needs_stretch_grey {
+                    kerf_gpu::Finish::Grey16
+                } else {
+                    kerf_gpu::Finish::Grey10
+                };
+                (canvas, mode)
+            }
+            (PassOutput::Grey16 | PassOutput::Grey10, Some(out_hdr)) => {
+                gpu_was_rgba16 = true;
+                let signal = frame.hdr_output(&canvas, out_hdr, true);
+                frame.release(canvas);
+                (signal, kerf_gpu::Finish::Signal)
+            }
+            (PassOutput::Grey16 | PassOutput::Grey10, None) => {
+                gpu_was_rgba16 = true;
+                (canvas, kerf_gpu::Finish::Sixteen)
+            }
+            (PassOutput::Yuv420p, Some(out_hdr)) => {
+                let sdr = frame.hdr_output(&canvas, out_hdr, false);
+                frame.release(canvas);
+                (
+                    sdr,
+                    kerf_gpu::Finish::Yuv420p(kerf_gpu::YuvOutput::BT709_LIMITED),
+                )
+            }
+            (PassOutput::Yuv420p, None) => (
+                canvas,
+                kerf_gpu::Finish::Yuv420p(kerf_gpu::YuvOutput::BT709_LIMITED),
+            ),
+            (PassOutput::Yuv420p10, Some(out_hdr)) => {
+                let yuv = if out_hdr.pq {
+                    kerf_gpu::YuvOutput::BT2020_PQ_LIMITED
+                } else {
+                    kerf_gpu::YuvOutput::BT2020_HLG_LIMITED
+                };
+                (canvas, kerf_gpu::Finish::Yuv420p10(yuv))
+            }
+            (PassOutput::Yuv420p10, None) => (
+                canvas,
+                kerf_gpu::Finish::Yuv420p10(kerf_gpu::YuvOutput::BT709_LIMITED),
+            ),
+        };
+        let pending = frame.finish_async(&target, finish_mode);
+        Some((
+            pending,
+            AsyncGpuMeta {
+                width: w as u32,
+                height: h as u32,
+                needs_stretch_grey,
+                gpu_was_rgba16,
+            },
+        ))
     }
 
     fn gpu_frame_as(
@@ -398,18 +567,20 @@ impl Drawing {
         // 2. Matte passes (`Pass::Ids` with non-empty `matte`) derive from the first `Pass::Ids`
         //    pass matching `(hard, output)` (for `Rgba8` / `Rgba16`).
         let depth_class = |fmt: PassOutput| match fmt {
-            PassOutput::Rgba8 => 0usize,
-            PassOutput::Rgba16 => 1usize,
-            PassOutput::Grey16 | PassOutput::Grey10 => 2usize,
+            PassOutput::Rgba8 => Some(0usize),
+            PassOutput::Rgba16 => Some(1usize),
+            PassOutput::Grey16 | PassOutput::Grey10 => Some(2usize),
+            PassOutput::Yuv420p | PassOutput::Yuv420p10 => None,
         };
         let mut depth_primary_by_class: [Option<usize>; 3] = [None; 3];
         for &i in &eligible {
             let d = drawings[i];
-            if d.pass == Pass::Depth && d.matte.is_empty() {
-                let class = depth_class(outputs[i]);
-                if depth_primary_by_class[class].is_none() {
-                    depth_primary_by_class[class] = Some(i);
-                }
+            if d.pass == Pass::Depth
+                && d.matte.is_empty()
+                && let Some(class) = depth_class(outputs[i])
+                && depth_primary_by_class[class].is_none()
+            {
+                depth_primary_by_class[class] = Some(i);
             }
         }
         let mut ids_primary: HashMap<(bool, PassOutput), usize> = HashMap::new();
@@ -435,7 +606,8 @@ impl Drawing {
             let d = drawings[i];
             if d.pass == Pass::Relative
                 && d.matte.is_empty()
-                && let Some(src) = depth_primary_by_class[depth_class(outputs[i])]
+                && let Some(class) = depth_class(outputs[i])
+                && let Some(src) = depth_primary_by_class[class]
             {
                 derived.push((i, src));
                 continue;
@@ -534,6 +706,54 @@ impl Drawing {
                 (PassOutput::Grey16 | PassOutput::Grey10, None) => {
                     (canvas, kerf_gpu::Finish::Sixteen)
                 }
+                (PassOutput::Yuv420p, Some(output))
+                    if drawing.matte.is_empty() && drawing.pass != Pass::Relative =>
+                {
+                    let sdr = frame.hdr_output(&canvas, output, false);
+                    frame.release(canvas);
+                    (
+                        sdr,
+                        kerf_gpu::Finish::Yuv420p(kerf_gpu::YuvOutput::BT709_LIMITED),
+                    )
+                }
+                (PassOutput::Yuv420p, None)
+                    if drawing.matte.is_empty() && drawing.pass != Pass::Relative =>
+                {
+                    (
+                        canvas,
+                        kerf_gpu::Finish::Yuv420p(kerf_gpu::YuvOutput::BT709_LIMITED),
+                    )
+                }
+                (PassOutput::Yuv420p, Some(output)) => {
+                    let sdr = frame.hdr_output(&canvas, output, false);
+                    frame.release(canvas);
+                    (sdr, kerf_gpu::Finish::Eight)
+                }
+                (PassOutput::Yuv420p, None) => (canvas, kerf_gpu::Finish::Eight),
+                (PassOutput::Yuv420p10, Some(output))
+                    if drawing.matte.is_empty() && drawing.pass != Pass::Relative =>
+                {
+                    let yuv = if output.pq {
+                        kerf_gpu::YuvOutput::BT2020_PQ_LIMITED
+                    } else {
+                        kerf_gpu::YuvOutput::BT2020_HLG_LIMITED
+                    };
+                    (canvas, kerf_gpu::Finish::Yuv420p10(yuv))
+                }
+                (PassOutput::Yuv420p10, None)
+                    if drawing.matte.is_empty() && drawing.pass != Pass::Relative =>
+                {
+                    (
+                        canvas,
+                        kerf_gpu::Finish::Yuv420p10(kerf_gpu::YuvOutput::BT709_LIMITED),
+                    )
+                }
+                (PassOutput::Yuv420p10, Some(output)) => {
+                    let signal = frame.hdr_output(&canvas, output, true);
+                    frame.release(canvas);
+                    (signal, kerf_gpu::Finish::Signal)
+                }
+                (PassOutput::Yuv420p10, None) => (canvas, kerf_gpu::Finish::Sixteen),
             };
             // Encode finish + copy to staging and immediately release `out_pic` back into
             // `frame.working` so peak VRAM stays bounded to a single frame's textures.
@@ -592,6 +812,33 @@ impl Drawing {
                     drawings[i].finish_pass_bytes16(&mut bytes);
                     bytes = output::rgba16_to_grey(&bytes, fmt == PassOutput::Grey10);
                 }
+                (PassOutput::Yuv420p, kerf_gpu::Finish::Yuv420p(_))
+                | (PassOutput::Yuv420p10, kerf_gpu::Finish::Yuv420p10(_)) => {}
+                (PassOutput::Yuv420p, _) => {
+                    drawings[i].finish_pass_bytes(&mut bytes);
+                    bytes = output::rgba8_to_yuv420p(
+                        &bytes,
+                        w as u32,
+                        h as u32,
+                        kerf_color::Matrix::Bt709,
+                        kerf_color::Range::Limited,
+                    );
+                }
+                (PassOutput::Yuv420p10, _) => {
+                    drawings[i].finish_pass_bytes16(&mut bytes);
+                    let matrix = if drawings[i].hdr.is_some() && drawings[i].pass == Pass::Picture {
+                        kerf_color::Matrix::Bt2020Ncl
+                    } else {
+                        kerf_color::Matrix::Bt709
+                    };
+                    bytes = output::rgba16_to_yuv420p10(
+                        &bytes,
+                        w as u32,
+                        h as u32,
+                        matrix,
+                        kerf_color::Range::Limited,
+                    );
+                }
             }
             results[i] = Some(Frame {
                 width: w as u32,
@@ -613,6 +860,7 @@ impl Drawing {
                             PassOutput::Rgba16 => drawings[dst].derived_pass_bytes16(bytes),
                             PassOutput::Grey16 => output::derived_relative_grey16(bytes, false),
                             PassOutput::Grey10 => output::derived_relative_grey16(bytes, true),
+                            PassOutput::Yuv420p | PassOutput::Yuv420p10 => unreachable!(),
                         };
                         Frame {
                             width: w as u32,

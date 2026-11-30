@@ -1120,3 +1120,95 @@ fn burnin_overlays_and_mesh_warp_run_on_gpu_and_match_cpu() {
         &[8],
     );
 }
+
+#[test]
+fn yuv420p_yuv420p10_and_async_stream_match_cpu() {
+    use kerf_compose::PassOutput;
+    if kerf_gpu::shared().is_none() {
+        eprintln!("no GPU; skipping");
+        return;
+    }
+
+    for (label, color_clause, fmt) in [
+        ("sdr yuv420p", "", PassOutput::Yuv420p),
+        ("sdr yuv420p10", "", PassOutput::Yuv420p10),
+        ("pq yuv420p", " color=rec2100-pq", PassOutput::Yuv420p),
+        ("pq yuv420p10", " color=rec2100-pq", PassOutput::Yuv420p10),
+        ("hlg yuv420p10", " color=rec2100-hlg", PassOutput::Yuv420p10),
+    ] {
+        let document = format!(
+            "kerf 1\nproject name=\"yuv\"\nsequence s1 rate=24 size=320x180 audio=48000{color_clause}\n\
+             \x20 track V1 video\n\
+             \x20   clip plate gen=shape@1 at=0f dur=12f\n\
+             \x20     set kind=rect width=1.0 height=1.0 fill_kind=corners fill=#e04030 fill_2=#30d070 fill_3=#2050e0 fill_4=#f0c020\n\
+             \x20     fx color.basic@1 exposure={{0f:-0.2 11f:0.5}} saturation=1.15\n"
+        );
+        let gpu = compositor(&document, Accel::Always, false);
+        let cpu = compositor(&document, Accel::Never, false);
+        let times: Vec<_> = (0..6).map(|i| Rate::FPS_24.time_of(i)).collect();
+
+        let mut streamed = Vec::new();
+        gpu.stream_frames_as::<()>(
+            &times,
+            1.0,
+            fmt,
+            || Ok(()),
+            |frame| {
+                streamed.push(frame);
+                Ok(())
+            },
+        )
+        .expect("stream succeeds");
+        assert_eq!(streamed.len(), times.len(), "{label}");
+
+        for (idx, (&at, got)) in times.iter().zip(&streamed).enumerate() {
+            let sync_gpu = gpu.frame_as(at, 1.0, fmt);
+            assert_eq!(
+                got.rgba, sync_gpu.rgba,
+                "{label} frame {idx}: stream_frames_as must match frame_as byte-for-byte"
+            );
+            let on_cpu = cpu.frame_as(at, 1.0, fmt);
+            assert_eq!(got.rgba.len(), on_cpu.rgba.len(), "{label} len");
+            if fmt == PassOutput::Yuv420p {
+                let worst = got
+                    .rgba
+                    .iter()
+                    .zip(&on_cpu.rgba)
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap_or(0);
+                assert!(worst <= 2, "{label} frame {idx}: worst diff {worst} > 2");
+            } else {
+                let worst = got
+                    .rgba
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(on_cpu.rgba.as_chunks::<2>().0.iter())
+                    .map(|(a, b)| u16::from_le_bytes(*a).abs_diff(u16::from_le_bytes(*b)))
+                    .max()
+                    .unwrap_or(0);
+                assert!(worst <= 4, "{label} frame {idx}: worst diff {worst} > 4");
+            }
+        }
+
+        // Cancellation mid-stream returns caller error cleanly without deadlocking.
+        let mut emitted = 0usize;
+        let stopped = gpu.stream_frames_as::<&'static str>(
+            &times,
+            1.0,
+            fmt,
+            || Ok(()),
+            |_frame| {
+                emitted += 1;
+                if emitted == 2 {
+                    Err("cancelled")
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(stopped, Err("cancelled"));
+        assert_eq!(emitted, 2);
+    }
+}

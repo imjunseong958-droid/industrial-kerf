@@ -38,9 +38,52 @@ pub struct FrameCacheStats {
     pub evicted: u64,
 }
 
+/// Encoded pixel layout stored in one on-disk frame cache entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum DiskFormat {
+    Rgba8 = 0,
+    Rgba16 = 1,
+    Yuv420p = 2,
+    Yuv420p10 = 3,
+}
+
+impl DiskFormat {
+    fn from_deep(deep: bool) -> Self {
+        if deep {
+            Self::Rgba16
+        } else {
+            Self::Rgba8
+        }
+    }
+
+    fn tag(self) -> u8 {
+        self as u8
+    }
+
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Rgba8 => "",
+            Self::Rgba16 => "d",
+            Self::Yuv420p => "y",
+            Self::Yuv420p10 => "p",
+        }
+    }
+
+    fn expected_len(self, width: u32, height: u32) -> usize {
+        let (w, h) = (width as usize, height as usize);
+        match self {
+            Self::Rgba8 => w * h * 4,
+            Self::Rgba16 => w * h * 8,
+            Self::Yuv420p => w * h + 2 * w.div_ceil(2) * h.div_ceil(2),
+            Self::Yuv420p10 => (w * h + 2 * w.div_ceil(2) * h.div_ceil(2)) * 2,
+        }
+    }
+}
+
 struct Job {
     key: u128,
-    deep: bool,
+    format: DiskFormat,
     frame: Frame,
 }
 
@@ -63,21 +106,21 @@ fn checksum(bytes: &[u8]) -> u64 {
     })
 }
 
-fn encode(frame: &Frame, deep: bool) -> Vec<u8> {
+fn encode(frame: &Frame, format: DiskFormat) -> Vec<u8> {
     let packed = lz4_flex::compress_prepend_size(&frame.rgba);
     let mut out = Vec::with_capacity(HEADER + packed.len());
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&frame.width.to_le_bytes());
     out.extend_from_slice(&frame.height.to_le_bytes());
-    out.push(u8::from(deep));
+    out.push(format.tag());
     out.extend_from_slice(&checksum(&packed).to_le_bytes());
     out.extend_from_slice(&packed);
     out
 }
 
 /// The frame in `bytes`, unless they are not what [`encode`] wrote.
-fn decode(bytes: &[u8], deep: bool) -> Option<Frame> {
-    if bytes.len() < HEADER || &bytes[..4] != MAGIC || bytes[12] != u8::from(deep) {
+fn decode(bytes: &[u8], format: DiskFormat) -> Option<Frame> {
+    if bytes.len() < HEADER || &bytes[..4] != MAGIC || bytes[12] != format.tag() {
         return None;
     }
     let word =
@@ -90,8 +133,7 @@ fn decode(bytes: &[u8], deep: bool) -> Option<Frame> {
         return None;
     }
     let rgba = lz4_flex::decompress_size_prepended(packed).ok()?;
-    let bytes_a_pixel = if deep { 8 } else { 4 };
-    (rgba.len() == width as usize * height as usize * bytes_a_pixel).then_some(Frame {
+    (rgba.len() == format.expected_len(width, height)).then_some(Frame {
         width,
         height,
         rgba,
@@ -210,19 +252,24 @@ impl DiskFrames {
         }
     }
 
-    fn path(folder: &Path, key: u128, deep: bool) -> PathBuf {
-        let name = format!("{key:032x}{}", if deep { "d" } else { "" });
+    fn path(folder: &Path, key: u128, format: DiskFormat) -> PathBuf {
+        let name = format!("{key:032x}{}", format.suffix());
         folder.join(&name[..2]).join(name)
     }
 
     /// The frame kept under `key`, which then counts as just used.
     pub fn get(&self, key: u128, deep: bool) -> Option<Frame> {
-        let path = Self::path(&self.folder, key, deep);
+        self.get_as(key, DiskFormat::from_deep(deep))
+    }
+
+    /// The frame kept under `key` with encoded `format`, which then counts as just used.
+    pub fn get_as(&self, key: u128, format: DiskFormat) -> Option<Frame> {
+        let path = Self::path(&self.folder, key, format);
         let Ok(bytes) = std::fs::read(&path) else {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
-        match decode(&bytes, deep) {
+        match decode(&bytes, format) {
             Some(frame) => {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 if let Ok(file) = std::fs::File::options().write(true).open(&path) {
@@ -243,8 +290,13 @@ impl DiskFrames {
 
     /// Keep `frame` under `key`, soon, or not at all if writing has fallen behind.
     pub fn put(&self, key: u128, deep: bool, frame: Frame) {
+        self.put_as(key, DiskFormat::from_deep(deep), frame);
+    }
+
+    /// Keep `frame` under `key` with encoded `format`.
+    pub fn put_as(&self, key: u128, format: DiskFormat, frame: Frame) {
         self.pending.fetch_add(1, Ordering::SeqCst);
-        if let Err(error) = self.queue.try_send(Job { key, deep, frame }) {
+        if let Err(error) = self.queue.try_send(Job { key, format, frame }) {
             self.pending.fetch_sub(1, Ordering::SeqCst);
             if matches!(error, TrySendError::Full(_)) {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -330,13 +382,13 @@ impl Writer {
             let Ok(job) = job else {
                 return;
             };
-            self.write(job.key, job.deep, &job.frame);
+            self.write(job.key, job.format, &job.frame);
             self.pending.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
-    fn write(&self, key: u128, deep: bool, frame: &Frame) {
-        let path = DiskFrames::path(&self.folder, key, deep);
+    fn write(&self, key: u128, format: DiskFormat, frame: &Frame) {
+        let path = DiskFrames::path(&self.folder, key, format);
         if path.is_file() {
             return;
         }
@@ -346,7 +398,7 @@ impl Writer {
         if std::fs::create_dir_all(shard).is_err() {
             return;
         }
-        let bytes = encode(frame, deep);
+        let bytes = encode(frame, format);
         let partial = path.with_extension(format!("{}.partial", std::process::id()));
         if std::fs::write(&partial, &bytes).is_err() {
             return;
@@ -424,7 +476,7 @@ mod tests {
         ] {
             frames.put(index, false, frame(9, 32, 18, false));
             frames.flush();
-            let path = DiskFrames::path(&frames.folder, index, false);
+            let path = DiskFrames::path(&frames.folder, index, DiskFormat::Rgba8);
             let mut bytes = std::fs::read(&path).expect("written");
             damage(&mut bytes);
             std::fs::write(&path, bytes).expect("damaged");

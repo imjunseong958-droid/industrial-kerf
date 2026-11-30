@@ -9,6 +9,7 @@
 use crate::cl::{Cl, Memory};
 use crate::format::Texel;
 use crate::translate::{self, Bound, Translated};
+use opencl3::event::Event;
 use opencl3::kernel::{ExecuteKernel, Kernel};
 use opencl3::memory::ClMem;
 use opencl3::types::{cl_int, cl_uint, CL_BLOCKING, CL_NON_BLOCKING};
@@ -72,17 +73,19 @@ const PENDING_WRITES_CAP: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
 struct PendingWrites {
-    /// Holds both the device memory handle and the pinned host slice until `clFinish`.
-    items: Vec<(Arc<Held>, Box<[u8]>)>,
+    /// Holds `(next_submission_seq, device_memory, pinned_host_slice)` until that submission finishes.
+    items: Vec<(u64, Arc<Held>, Box<[u8]>)>,
     bytes: usize,
 }
 
 struct PendingRead {
     buffer: Arc<BufferInner>,
-    /// Keeps the device memory alive until `clFinish` completes the async DMA read.
+    /// Keeps the device memory alive until the async DMA read event completes.
     _held: Arc<Held>,
     bytes: Box<[u8]>,
     from: u64,
+    submission: u64,
+    event: Event,
     callback: BufferMapCallback,
 }
 
@@ -178,6 +181,8 @@ impl Shared {
 struct Held {
     memory: Mutex<Memory>,
     bytes: usize,
+    /// Submission index of the latest device copy writing into this buffer.
+    last_write_submission: AtomicU64,
 }
 
 impl std::fmt::Debug for Held {
@@ -192,6 +197,7 @@ impl Held {
             Ok(memory) => Some(Arc::new(Self {
                 memory: Mutex::new(memory),
                 bytes,
+                last_write_submission: AtomicU64::new(0),
             })),
             Err(why) => {
                 shared.report(format!("no memory for {bytes} bytes: {why}"));
@@ -527,8 +533,70 @@ impl DeviceInterface for Device {
 
     fn poll(
         &self,
-        _poll_type: wgpu::wgt::PollType<u64>,
+        poll_type: wgpu::wgt::PollType<u64>,
     ) -> Result<wgpu::PollStatus, wgpu::PollError> {
+        if let wgpu::wgt::PollType::Wait {
+            submission_index: Some(target),
+            ..
+        } = poll_type
+        {
+            let waiting_empty = lock(&self.shared.waiting).is_empty();
+            if waiting_empty {
+                let mut ready = Vec::new();
+                let has_later = {
+                    let mut all = lock(&self.shared.pending_reads);
+                    let mut later = Vec::with_capacity(all.len());
+                    for read in all.drain(..) {
+                        if read.submission <= target {
+                            ready.push(read);
+                        } else {
+                            later.push(read);
+                        }
+                    }
+                    let more = !later.is_empty();
+                    *all = later;
+                    more
+                };
+                if has_later && !ready.is_empty() {
+                    // Wait ONLY on the OpenCL read events up to `target` without holding `self.shared.cl`
+                    // or calling `clFinish`, so newer frame submissions keep executing on the GPU.
+                    let mut wait_err = None;
+                    for read in &ready {
+                        if let Err(err) = read.event.wait() {
+                            wait_err.get_or_insert(err);
+                        }
+                    }
+                    {
+                        let mut writes = lock(&self.shared.pending_writes);
+                        writes.items.retain(|(seq, _, _)| *seq > target);
+                        writes.bytes = writes.items.iter().map(|(_, _, b)| b.len()).sum();
+                    }
+                    if let Some(error) = wait_err {
+                        self.shared
+                            .report(format!("the readback event did not finish: {error}"));
+                        for read in ready {
+                            *lock(&read.buffer.read_scratch) = Some(read.bytes);
+                            (read.callback)(Err(wgpu::BufferAsyncError));
+                        }
+                    } else {
+                        for read in ready {
+                            *lock(&read.buffer.mapped) = Some(Mapped::Read {
+                                bytes: read.bytes,
+                                from: read.from,
+                            });
+                            (read.callback)(Ok(()));
+                        }
+                    }
+                    return Ok(wgpu::PollStatus::WaitSucceeded);
+                }
+                if !ready.is_empty() {
+                    // Put `ready` back and fall through to full queue finish below.
+                    let mut all = lock(&self.shared.pending_reads);
+                    ready.append(&mut *all);
+                    *all = ready;
+                }
+            }
+        }
         let finish_err = lock(&self.shared.cl).queue.finish().err();
         {
             let mut writes = lock(&self.shared.pending_writes);
@@ -615,9 +683,10 @@ impl Queue {
         drop(memory);
         match wrote {
             Ok(_) => {
+                let seq = self.shared.submitted.load(Ordering::Relaxed) + 1;
                 let mut writes = lock(&self.shared.pending_writes);
                 writes.bytes += owned.len();
-                writes.items.push((Arc::clone(held), owned));
+                writes.items.push((seq, Arc::clone(held), owned));
             }
             Err(error) => {
                 drop(cl);
@@ -747,17 +816,21 @@ impl QueueInterface for Queue {
 
     fn submit(&self, command_buffers: &mut dyn Iterator<Item = DispatchCommandBuffer>) -> u64 {
         let mut failed = Vec::new();
-        {
+        let sub_id = {
             // All of a submission goes to the queue as one: whatever another thread submits or
             // writes meanwhile comes wholly before it or wholly after, as wgpu has it. A frame
             // drawn beside another reads what the other keeps, and must find it whole.
             let cl = lock(&self.shared.cl);
+            let sub_id = self.shared.submitted.fetch_add(1, Ordering::Relaxed) + 1;
             for buffer in command_buffers {
                 let Some(buffer) = buffer.as_custom::<CommandBuffer>() else {
                     continue;
                 };
                 let commands = std::mem::take(&mut *lock(&buffer.0));
                 for command in commands {
+                    if let Command::Copy { to, .. } = &command {
+                        to.last_write_submission.store(sub_id, Ordering::Release);
+                    }
                     if let Err(why) = command.run(&cl) {
                         failed.push(why);
                     }
@@ -766,11 +839,12 @@ impl QueueInterface for Queue {
             if let Err(error) = cl.queue.flush() {
                 failed.push(format!("the queue did not take its work: {error}"));
             }
-        }
+            sub_id
+        };
         for why in failed {
             self.shared.report(why);
         }
-        self.shared.submitted.fetch_add(1, Ordering::Relaxed) + 1
+        sub_id
     }
 
     fn get_timestamp_period(&self) -> f32 {
@@ -927,12 +1001,16 @@ impl BufferInterface for Buffer {
                 };
                 drop(memory);
                 match read {
-                    Ok(_) => {
+                    Ok(event) => {
+                        let _ = cl.queue.flush();
+                        let submission = held.last_write_submission.load(Ordering::Acquire);
                         lock(&inner.shared.pending_reads).push(PendingRead {
                             buffer: Arc::clone(inner),
                             _held: Arc::clone(held),
                             bytes,
                             from: range.start,
+                            submission,
+                            event,
                             callback,
                         });
                     }
