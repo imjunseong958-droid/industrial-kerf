@@ -30,6 +30,8 @@ pub mod scene;
 mod tests;
 mod views;
 
+pub use adjust::{adjust_with_loss, se3_left_update, so3_left_jacobian, RobustLoss};
+
 use math::{transposed, Matrix};
 use std::collections::BTreeMap;
 

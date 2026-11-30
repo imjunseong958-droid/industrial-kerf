@@ -3340,7 +3340,13 @@ impl Drawing {
                 let key = title_key(title, &run);
                 frame.image_kept(&key, || title_on(title, &run))
             }
-            Source::Sound(show) => frame.image(&self.sound_on(sequence, plan, show, &run)),
+            Source::Sound(show) => match self.sound_gpu_data(sequence, plan, show, &run, None) {
+                Some(data) => frame.draw_sound(&data)?,
+                None => {
+                    let (sw, sh) = run.picture();
+                    frame.clear(sw as u32, sh as u32)
+                }
+            },
             Source::Drawn(source) => {
                 let render_gpu = |frame: &mut GpuFrame<'static>| -> Option<GpuPicture> {
                     match source.id() {
@@ -3484,6 +3490,15 @@ impl Drawing {
                 "particles" => particles_dod(&plan.clip, run).clamp_to(frame_box),
                 _ => frame_box,
             },
+            Source::Sound(show) => {
+                let mut rect = sound_extent(show, run.size);
+                rect.x += run.beyond.0 as f64;
+                rect.y += run.beyond.1 as f64;
+                let pad = (show.line * run.size.1 as f64 * 0.5).ceil() as i32 + 2;
+                dod::PixelBox::from_rect_ceil(rect)
+                    .dilate(pad, pad)
+                    .clamp_to(frame_box)
+            }
             Source::Solid(color) => {
                 if color.a == 0 {
                     dod::PixelBox::EMPTY
@@ -3593,7 +3608,7 @@ impl Drawing {
             || plan.letterboxed
             || matches!(
                 plan.source,
-                Source::Adjustment | Source::Mesh | Source::Nested { .. } | Source::Sound(_)
+                Source::Adjustment | Source::Mesh | Source::Nested { .. }
             )
         {
             return canvas_box;
@@ -3711,6 +3726,13 @@ impl Drawing {
                 frame.image_kept(&key, || title_on_roi(title, &run, roi))
             }
             Source::Solid(color) => frame.filled(rw, rh, premultiplied(*color)),
+            Source::Sound(show) => {
+                let roi_rect = (roi.x0 as u32, roi.y0 as u32, rw, rh);
+                match self.sound_gpu_data(sequence, plan, show, &run, Some(roi_rect)) {
+                    Some(data) => frame.draw_sound(&data)?,
+                    None => frame.clear(rw, rh),
+                }
+            }
             Source::Drawn(source) => {
                 let render_gpu = |frame: &mut GpuFrame<'static>| -> Option<GpuPicture> {
                     match source.id() {

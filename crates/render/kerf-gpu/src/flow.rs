@@ -40,6 +40,11 @@ pub struct Kernels {
     splat_min_score: wgpu::ComputePipeline,
     splat_min_id: wgpu::ComputePipeline,
     splat_gather: wgpu::ComputePipeline,
+    metrics_layout: wgpu::BindGroupLayout,
+    flicker_map: wgpu::ComputePipeline,
+    sobel_edges: wgpu::ComputePipeline,
+    jfa_edge_step: wgpu::ComputePipeline,
+    chamfer_map: wgpu::ComputePipeline,
     no_picture: wgpu::TextureView,
     dummy_rw0: wgpu::Buffer,
     dummy_rw1: wgpu::Buffer,
@@ -136,6 +141,26 @@ impl Kernels {
             immediate_size: 0,
         });
 
+        let metrics_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kerf-flow-metrics"),
+            entries: &[
+                uniform_entry(0),
+                texture_entry(1),
+                texture_entry(2),
+                texture_entry(3),
+                storage_entry(4, WORKING_FORMAT),
+            ],
+        });
+        let metrics_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("kerf-flow-metrics"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("flow_metrics.wgsl").into()),
+        });
+        let metrics_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kerf-flow-metrics"),
+            bind_group_layouts: &[Some(&metrics_layout)],
+            immediate_size: 0,
+        });
+
         let no_picture = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("kerf-flow-tiny"),
@@ -183,10 +208,15 @@ impl Kernels {
             splat_min_score: pipe(&splat_clear_pl, &splat_module, "splat_min_score"),
             splat_min_id: pipe(&splat_full_pl, &splat_module, "splat_min_id"),
             splat_gather: pipe(&splat_full_pl, &splat_module, "splat_gather"),
+            flicker_map: pipe(&metrics_pl, &metrics_module, "flicker_map"),
+            sobel_edges: pipe(&metrics_pl, &metrics_module, "sobel_edges"),
+            jfa_edge_step: pipe(&metrics_pl, &metrics_module, "jfa_edge_step"),
+            chamfer_map: pipe(&metrics_pl, &metrics_module, "chamfer_map"),
             main_layout,
             splat_g0,
             splat_g1,
             splat_g2,
+            metrics_layout,
             no_picture,
             dummy_rw0,
             dummy_rw1,
@@ -715,5 +745,215 @@ impl Frame<'_> {
         self.release(ft);
         self.release(dual_flow);
         Some(out)
+    }
+
+    fn metrics_pass(
+        &mut self,
+        kernels: &Kernels,
+        pipeline: &wgpu::ComputePipeline,
+        a: [u32; 4],
+        p: [f32; 4],
+        views: [&wgpu::TextureView; 3],
+        dst: &Picture,
+    ) {
+        let u_buf = self.flow_uniform(a, p);
+        let group = self
+            .gpu
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("kerf-flow-metrics"),
+                layout: &kernels.metrics_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: u_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(views[0]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(views[1]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(views[2]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&dst.view),
+                    },
+                ],
+            });
+        let mut pass = self
+            .encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(dst.w.div_ceil(16), dst.h.div_ceil(16), 1);
+    }
+
+    /// Compute per-pixel occlusion-masked optical-flow photometric flicker error map between
+    /// `prev` and `next` (`r = |I_t - I_{t+1}(x + u)|`, `g = valid`, `b = fb_err`).
+    pub fn flow_flicker_map(&mut self, prev: &Picture, next: &Picture) -> Option<Picture> {
+        if (prev.w, prev.h) != (next.w, next.h) || prev.w == 0 || prev.h == 0 {
+            return None;
+        }
+        let kernels = self.gpu.flow_kernels()?;
+        let s = prev.w.div_ceil(WORK_W).max(1);
+        let pyr = self.dual_pyramid(kernels, prev, next, s);
+        let Some(dual_flow) = self.dense_dual_flow(kernels, &pyr) else {
+            for p in pyr {
+                self.release(p);
+            }
+            return None;
+        };
+        let (ww, wh) = (pyr[0].w, pyr[0].h);
+        let out = self.take(ww, wh);
+        let np = &kernels.no_picture;
+        self.metrics_pass(
+            kernels,
+            &kernels.flicker_map,
+            [0; 4],
+            [2.0, 0.0, 0.0, 0.0],
+            [&pyr[0].view, np, &dual_flow.view],
+            &out,
+        );
+        self.release(dual_flow);
+        for p in pyr {
+            self.release(p);
+        }
+        Some(out)
+    }
+
+    fn sobel_and_jfa(
+        &mut self,
+        kernels: &Kernels,
+        pic: &Picture,
+        threshold: f32,
+    ) -> (Picture, Picture) {
+        let (w, h) = (pic.w, pic.h);
+        let np = &kernels.no_picture;
+        let seeds = self.take(w, h);
+        self.metrics_pass(
+            kernels,
+            &kernels.sobel_edges,
+            [0; 4],
+            [threshold, 0.0, 0.0, 0.0],
+            [&pic.view, np, np],
+            &seeds,
+        );
+        let mut ping = self.copy(&seeds);
+        let mut pong = self.take(w, h);
+        let max_dim = w.max(h).max(2);
+        let mut step = (max_dim.next_power_of_two() / 2).max(1);
+        while step >= 1 {
+            self.metrics_pass(
+                kernels,
+                &kernels.jfa_edge_step,
+                [step, 0, 0, 0],
+                [0.0; 4],
+                [&ping.view, np, np],
+                &pong,
+            );
+            std::mem::swap(&mut ping, &mut pong);
+            if step == 1 {
+                break;
+            }
+            step /= 2;
+        }
+        self.release(pong);
+        (seeds, ping)
+    }
+
+    /// Compute bidirectional Chamfer distance maps `(take->guide, guide->take)` using Sobel edges
+    /// and GPU Jump-Flood Euclidean Distance Transform (`flow_metrics.wgsl`).
+    pub fn chamfer_maps(
+        &mut self,
+        take: &Picture,
+        guide: &Picture,
+        edge_threshold: f32,
+    ) -> Option<(Picture, Picture)> {
+        if (take.w, take.h) != (guide.w, guide.h) || take.w == 0 || take.h == 0 {
+            return None;
+        }
+        let kernels = self.gpu.flow_kernels()?;
+        let np = &kernels.no_picture;
+        let (edges_t, jfa_t) = self.sobel_and_jfa(kernels, take, edge_threshold);
+        let (edges_g, jfa_g) = self.sobel_and_jfa(kernels, guide, edge_threshold);
+        let map_tg = self.take(take.w, take.h);
+        self.metrics_pass(
+            kernels,
+            &kernels.chamfer_map,
+            [0; 4],
+            [0.0; 4],
+            [&edges_t.view, &jfa_g.view, np],
+            &map_tg,
+        );
+        let map_gt = self.take(take.w, take.h);
+        self.metrics_pass(
+            kernels,
+            &kernels.chamfer_map,
+            [0; 4],
+            [0.0; 4],
+            [&edges_g.view, &jfa_t.view, np],
+            &map_gt,
+        );
+        self.release(edges_t);
+        self.release(jfa_t);
+        self.release(edges_g);
+        self.release(jfa_g);
+        Some((map_tg, map_gt))
+    }
+}
+
+impl Gpu {
+    /// Mean occlusion-masked optical-flow photometric flicker energy `E_flicker ∈ [0, 1]` between
+    /// two consecutive frames `prev` and `next` evaluated on GPU.
+    pub fn score_flow_flicker(&self, prev: &Image, next: &Image) -> Option<f64> {
+        let mut frame = self.frame();
+        let p0 = frame.image(prev);
+        let p1 = frame.image(next);
+        let map = frame.flow_flicker_map(&p0, &p1)?;
+        let vals = frame.read_floats(&map)?;
+        let (mut sum, mut valid) = (0.0f64, 0.0f64);
+        for px in vals.as_chunks::<4>().0 {
+            if px[1] > 0.5 {
+                sum += f64::from(px[0]);
+                valid += 1.0;
+            }
+        }
+        Some(if valid > 0.0 { sum / valid } else { 0.0 })
+    }
+
+    /// Symmetric Chamfer Distance-Transform edge alignment error `E_chamfer ∈ [0, 1]` (normalized
+    /// by frame diagonal) between `take` and `guide` evaluated on GPU via Sobel + Jump-Flood EDT.
+    pub fn score_chamfer_edges(
+        &self,
+        take: &Image,
+        guide: &Image,
+        edge_threshold: f32,
+    ) -> Option<f64> {
+        let diag = (take.w as f64).hypot(take.h as f64).max(1.0);
+        let dir_mean = |swap: bool| -> Option<f64> {
+            let mut frame = self.frame();
+            let pt = frame.image(if swap { guide } else { take });
+            let pg = frame.image(if swap { take } else { guide });
+            let (m_ab, m_ba) = frame.chamfer_maps(&pt, &pg, edge_threshold)?;
+            frame.release(m_ba);
+            let vals = frame.read_floats(&m_ab)?;
+            let (mut sum, mut cnt) = (0.0f64, 0.0f64);
+            for px in vals.as_chunks::<4>().0 {
+                if px[1] > 0.5 {
+                    sum += f64::from(px[0]);
+                    cnt += 1.0;
+                }
+            }
+            Some(if cnt > 0.0 { sum / (cnt * diag) } else { 0.0 })
+        };
+        let a = dir_mean(false)?;
+        let b = dir_mean(true)?;
+        Some(0.5 * (a + b))
     }
 }

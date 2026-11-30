@@ -4113,7 +4113,9 @@ dependencies = [
 name = "kerf-shots"
 version = "0.1.7"
 dependencies = [
+ "kerf-draw",
  "kerf-engine",
+ "kerf-gpu",
  "kerf-model",
  "kerf-track",
  "serde",
