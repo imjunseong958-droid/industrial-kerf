@@ -98,6 +98,34 @@ fn kernels_match_the_effects() {
         ("median", vec![("radius", fl(1.0))]),
         ("median", vec![("radius", fl(2.0))]),
         ("median", vec![("radius", fl(5.0))]),
+        ("vr_blur", vec![("blurriness", fl(0.0))]),
+        ("vr_blur", vec![("blurriness", fl(8.0))]),
+        (
+            "vr_blur",
+            vec![("blurriness", fl(10.0)), ("frame_layout", choice(1))],
+        ),
+        (
+            "vr_blur",
+            vec![("blurriness", fl(10.0)), ("frame_layout", choice(2))],
+        ),
+        ("vr_sharpen", vec![("amount", fl(80.0))]),
+        (
+            "vr_sharpen",
+            vec![("amount", fl(120.0)), ("frame_layout", choice(1))],
+        ),
+        ("vr_denoise", vec![("amount", fl(50.0))]),
+        (
+            "vr_denoise",
+            vec![
+                ("amount", fl(60.0)),
+                ("noise_type", choice(1)),
+                ("frame_layout", choice(2)),
+            ],
+        ),
+        (
+            "vr_denoise",
+            vec![("amount", fl(40.0)), ("show_noise", on.clone())],
+        ),
         ("color_key", vec![]),
         (
             "color_key",

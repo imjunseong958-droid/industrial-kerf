@@ -117,13 +117,28 @@ impl Kernel {
                 around,
                 strength,
                 contrast,
-            } => key_cleaner(stage, frame, picture, around, *strength, *contrast)?,
+                reduce_chatter,
+            } => key_cleaner(
+                stage,
+                frame,
+                picture,
+                around,
+                (*strength, *contrast),
+                *reduce_chatter,
+            )?,
             Kernel::Choke {
                 radius,
                 between,
                 choked,
+                dilate,
                 matte,
-            } => choke(stage, frame, picture, *radius, *between, *choked, *matte),
+            } => choke(
+                stage,
+                frame,
+                picture,
+                (*radius, *between),
+                (*choked, *dilate, *matte),
+            )?,
             Kernel::Optics {
                 center,
                 fit,
@@ -217,6 +232,20 @@ impl Kernel {
                 range,
                 luma,
             } => auto_spill(stage, frame, picture, *amount, *range, *luma),
+            Kernel::Upscale(up) => upscale(stage, frame, picture, up)?,
+            Kernel::VrFilter {
+                mode,
+                layout,
+                sigma,
+                param,
+                show_noise,
+            } => vr_filter(
+                stage,
+                frame,
+                picture,
+                (*mode, *layout, *show_noise),
+                (*sigma, *param),
+            )?,
         })
     }
 }
@@ -437,19 +466,19 @@ fn kept_numbers<'s>(
 }
 
 /// The Key Cleaner: the colors around each pixel, where it looks for any, and the key's edge
-/// cleaned up with them.
+/// cleaned up with them (including optional `reduce_chatter` matte smoothing).
 fn key_cleaner(
     stage: &Stage,
     frame: &mut Frame<'static>,
     picture: Picture,
     around: &Option<Vec<u32>>,
-    strength: f32,
-    contrast: f32,
+    (strength, contrast): (f32, f32),
+    reduce_chatter: bool,
 ) -> Option<Picture> {
     let encoded = stage.pass(frame, &stage.encode_kept, &picture, None, &U::default());
     let around = match around {
         Some(radii) => {
-            let again = stage.pass(frame, &stage.encode_kept, &picture, None, &U::default());
+            let again = frame.copy(&encoded);
             if radii.iter().all(|radius| *radius == 0) {
                 Some(again)
             } else {
@@ -466,6 +495,16 @@ fn key_cleaner(
         }
         None => None,
     };
+    let chatter_blurred = if reduce_chatter {
+        let radii: Vec<u32> = kerf_raster_fx::box_radii(1.0, 3)
+            .into_iter()
+            .map(|r| r as u32)
+            .collect();
+        let copy = frame.copy(&encoded);
+        Some(blur_plane_repeat(frame, copy, &radii)?)
+    } else {
+        None
+    };
     frame.release(picture);
     let cleaned = stage.pass(
         frame,
@@ -473,7 +512,7 @@ fn key_cleaner(
         &encoded,
         around.as_ref(),
         &U {
-            a: [u32::from(around.is_some()), 0, 0, 0],
+            a: [u32::from(around.is_some()), u32::from(reduce_chatter), 0, 0],
             p0: [strength, contrast, 0.0, 0.0],
             ..U::default()
         },
@@ -482,33 +521,96 @@ fn key_cleaner(
         frame.release(around);
     }
     frame.release(encoded);
-    let out = stage.pass(frame, &stage.decode_kept, &cleaned, None, &U::default());
-    frame.release(cleaned);
+    let final_encoded = if let Some(chatter) = chatter_blurred {
+        let out = stage.pass(
+            frame,
+            &stage.key_clean_chatter,
+            &cleaned,
+            Some(&chatter),
+            &U {
+                p0: [0.0, contrast, 0.0, 0.0],
+                ..U::default()
+            },
+        );
+        frame.release(chatter);
+        frame.release(cleaned);
+        out
+    } else {
+        cleaned
+    };
+    let out = stage.pass(
+        frame,
+        &stage.decode_kept,
+        &final_encoded,
+        None,
+        &U::default(),
+    );
+    frame.release(final_encoded);
     Some(out)
 }
 
-/// The Simple Choker: its matte drawn in across, then down, then put on the picture.
+/// The Simple Choker: its matte eroded (`dilate = false`) or spread (`dilate = true`) across,
+/// then down, then put on the picture (filling transparent RGB via σ=3 blur on spread).
 fn choke(
     stage: &Stage,
     frame: &mut Frame<'static>,
     picture: Picture,
-    radius: u32,
-    between: f32,
-    choked: bool,
-    matte: bool,
-) -> Picture {
-    let numbers = U {
-        a: [radius, u32::from(choked), u32::from(matte), 0],
-        p0: [between, 0.0, 0.0, 0.0],
+    (radius, between): (u32, f32),
+    (choked, dilate, matte): (bool, bool, bool),
+) -> Option<Picture> {
+    let numbers_morph = U {
+        a: [radius, u32::from(dilate), 0, 0],
         ..U::default()
     };
-    let across = stage.pass(frame, &stage.choke_rows, &picture, None, &numbers);
-    let down = stage.pass(frame, &stage.choke_columns, &across, None, &numbers);
+    let across = stage.pass(frame, &stage.choke_rows, &picture, None, &numbers_morph);
+    let down = stage.pass(frame, &stage.choke_columns, &across, None, &numbers_morph);
     frame.release(across);
-    let out = stage.pass(frame, &stage.choke_put, &picture, Some(&down), &numbers);
+    let out = if dilate && choked && !matte {
+        let encoded = stage.pass(frame, &stage.encode_kept, &picture, None, &U::default());
+        frame.release(picture);
+        let radii: Vec<u32> = kerf_raster_fx::box_radii(3.0, 3)
+            .into_iter()
+            .map(|r| r as u32)
+            .collect();
+        let blur_in = frame.copy(&encoded);
+        let blurred = run_ops(
+            frame,
+            blur_in,
+            &[FxOp::Gaussian {
+                rx: radii.clone(),
+                ry: radii,
+                repeat: false,
+            }],
+        )?;
+        let filled = stage.pass(
+            frame,
+            &stage.choke_fill,
+            &encoded,
+            Some(&blurred),
+            &U::default(),
+        );
+        frame.release(encoded);
+        frame.release(blurred);
+        let numbers_put = U {
+            a: [radius, u32::from(choked), u32::from(matte), 1],
+            p0: [between, 0.0, 0.0, 0.0],
+            ..U::default()
+        };
+        let out = stage.pass(frame, &stage.choke_put, &filled, Some(&down), &numbers_put);
+        frame.release(filled);
+        out
+    } else {
+        let numbers_put = U {
+            a: [radius, u32::from(choked), u32::from(matte), 0],
+            p0: [between, 0.0, 0.0, 0.0],
+            ..U::default()
+        };
+        let out = stage.pass(frame, &stage.choke_put, &picture, Some(&down), &numbers_put);
+        frame.release(picture);
+        out
+    };
     frame.release(down);
-    frame.release(picture);
-    out
+    Some(out)
 }
 
 /// `blur_plane` of `vfx`, with its plane in the red of a picture.
@@ -870,6 +972,159 @@ fn auto_spill(
     let out = stage.pass(frame, &stage.decode_kept, &done, None, &U::default());
     frame.release(done);
     out
+}
+
+/// GPU-resident Detail-preserving Upscale (`distort.upscale`): optional pre-denoise, exact 4×4
+/// Catmull-Rom bicubic resample into a tight padded crop, and optional detail unsharp enhancement.
+fn upscale(
+    stage: &Stage,
+    frame: &mut Frame<'static>,
+    picture: Picture,
+    up: &Upscale,
+) -> Option<Picture> {
+    let (w, h) = (picture.w, picture.h);
+    let encoded = stage.pass(frame, &stage.encode_kept, &picture, None, &U::default());
+    frame.release(picture);
+    let src = blur_plane_repeat(frame, encoded, &up.noise_radii)?;
+    let has_detail = up.detail > 0.0;
+    let pad = if has_detail {
+        let wanted: u32 = up.detail_radii.iter().copied().sum();
+        if frame
+            .gpu()
+            .fits((w + 2 * wanted) as usize, (h + 2 * wanted) as usize)
+        {
+            wanted
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let (pw, ph) = (w + 2 * pad, h + 2 * pad);
+    let upscaled = frame.take(pw, ph);
+    let u_bicubic = U {
+        a: [up.w_up, up.h_up, pad, u32::from(up.bilinear_alpha)],
+        p0: [up.kx, up.ky, up.off_x, up.off_y],
+        ..U::default()
+    };
+    frame.dispatch(
+        &stage.upscale_bicubic,
+        &stage.layout,
+        &u_bicubic.bytes(),
+        (&src.view, &upscaled.view, None),
+        (pw.div_ceil(16), ph.div_ceil(16)),
+    );
+    frame.release(src);
+    let done = if has_detail {
+        let blur_in = frame.copy(&upscaled);
+        let blurred = blur_plane_repeat(frame, blur_in, &up.detail_radii)?;
+        let out = frame.take(w, h);
+        let u_det = U {
+            a: [pad, 0, 0, 0],
+            p0: [up.detail * 1.5, 0.0, 0.0, 0.0],
+            ..U::default()
+        };
+        frame.dispatch(
+            &stage.upscale_detail,
+            &stage.layout,
+            &u_det.bytes(),
+            (&upscaled.view, &out.view, Some(&blurred.view)),
+            (w.div_ceil(16), h.div_ceil(16)),
+        );
+        frame.release(upscaled);
+        frame.release(blurred);
+        out
+    } else {
+        upscaled
+    };
+    let out = stage.pass(frame, &stage.decode_kept, &done, None, &U::default());
+    frame.release(done);
+    Some(out)
+}
+
+/// GPU-resident 360° VR Blur (`mode = 0`), VR Sharpen (`mode = 1`), and VR De-Noise (`mode = 2`).
+fn vr_filter(
+    stage: &Stage,
+    frame: &mut Frame<'static>,
+    picture: Picture,
+    (mode, layout, show_noise): (u32, u32, bool),
+    (sigma, param): (f32, f32),
+) -> Option<Picture> {
+    let (w, h) = (picture.w, picture.h);
+    let orig = (mode != 0).then(|| frame.copy(&picture));
+    let mut cur = picture;
+    if sigma > 0.3 {
+        // 3-pass latitude-compensated horizontal wrap-around box blur per view.
+        let strip_h: u32 = 64;
+        let u_h = U {
+            a: [layout, strip_h, 0, 0],
+            p0: [sigma, 0.0, 0.0, 0.0],
+            ..U::default()
+        };
+        let u_h_bytes = u_h.bytes();
+        for _ in 0..3 {
+            let next = frame.take(w, h);
+            frame.dispatch(
+                &stage.vr_box_wrap_h,
+                &stage.layout,
+                &u_h_bytes,
+                (&cur.view, &next.view, None),
+                (w.div_ceil(strip_h), h.div_ceil(64)),
+            );
+            frame.release(cur);
+            cur = next;
+        }
+        // Vertical per-view clamped Gaussian (3 box passes).
+        let view_h = if layout == 1 && h >= 2 { h / 2 } else { h };
+        let (_, ry) = gaussian_boxes(w as usize, view_h as usize, 0.0, sigma);
+        if layout != 1 {
+            cur = run_ops(
+                frame,
+                cur,
+                &[FxOp::Gaussian {
+                    rx: Vec::new(),
+                    ry,
+                    repeat: true,
+                }],
+            )?;
+        } else {
+            for r in ry.into_iter().filter(|&r| r > 0) {
+                let strip_v = (r * 2).max(64).min(h.max(1)).max(1);
+                let u_v = U {
+                    a: [r, layout, strip_v, 0],
+                    ..U::default()
+                };
+                let next = frame.take(w, h);
+                frame.dispatch(
+                    &stage.vr_box_clamp_v,
+                    &stage.layout,
+                    &u_v.bytes(),
+                    (&cur.view, &next.view, None),
+                    (w.div_ceil(64), h.div_ceil(strip_v)),
+                );
+                frame.release(cur);
+                cur = next;
+            }
+        }
+    }
+    if let Some(orig) = orig {
+        let out = stage.pass(
+            frame,
+            &stage.vr_finish,
+            &orig,
+            Some(&cur),
+            &U {
+                a: [mode, u32::from(show_noise), 0, 0],
+                p0: [param, 0.0, 0.0, 0.0],
+                ..U::default()
+            },
+        );
+        frame.release(orig);
+        frame.release(cur);
+        Some(out)
+    } else {
+        Some(cur)
+    }
 }
 
 /// The numbers of the kernels drawn in one pass, as each one's entry point in `kernels.wgsl` reads

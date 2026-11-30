@@ -81,14 +81,17 @@ pub enum Kernel {
         around: Option<Vec<u32>>,
         strength: f32,
         contrast: f32,
+        reduce_chatter: bool,
     },
-    /// The Simple Choker, kept from EffectCraft, drawing its matte in.
+    /// The Simple Choker, kept from EffectCraft, drawing its matte in or spreading it out.
     Choke {
-        /// The whole pixels its matte comes in by, and how far toward one more.
+        /// The whole pixels its matte moves by, and how far toward one more.
         radius: u32,
         between: f32,
-        /// Whether it comes in at all: a view of the matte alone does not.
+        /// Whether it moves at all: a view of the matte alone does not.
         choked: bool,
+        /// True when spreading the matte outward (`chokeMatte < 0`), false when choking inward.
+        dilate: bool,
         matte: bool,
     },
     /// Optics Compensation, kept from EffectCraft: a lens's curve put in or taken out.
@@ -158,6 +161,31 @@ pub enum Kernel {
         range: f32,
         luma: f32,
     },
+    /// Detail-preserving Upscale (`distort.upscale`): Catmull-Rom 4×4 bicubic + pre-denoise + detail.
+    Upscale(Box<Upscale>),
+    /// 360° VR Blur (`mode = 0`), VR Sharpen (`mode = 1`), and VR De-Noise (`mode = 2`).
+    VrFilter {
+        mode: u32,
+        layout: u32,
+        sigma: f32,
+        param: f32,
+        show_noise: bool,
+    },
+}
+
+/// Detail-preserving Upscale parameters for GPU execution (`distort.upscale`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Upscale {
+    pub w_up: u32,
+    pub h_up: u32,
+    pub kx: f32,
+    pub ky: f32,
+    pub off_x: f32,
+    pub off_y: f32,
+    pub bilinear_alpha: bool,
+    pub noise_radii: Vec<u32>,
+    pub detail: f32,
+    pub detail_radii: Vec<u32>,
 }
 
 /// Shadow/Highlight parameters for GPU execution (`color.shadowhighlight`).

@@ -165,9 +165,8 @@ pub fn optics_kernel(
     })
 }
 
-/// The Simple Choker as a kernel, with its parameters read as [`apply`] reads them, or `None` for
-/// what stays on the CPU: a matte spread, which grows the picture and finds colors for what was
-/// clear.
+/// The Simple Choker as a kernel, with its parameters read as [`apply`] reads them: both matte
+/// choke (`chokeMatte > 0`, erosion) and matte spread (`chokeMatte < 0`, dilation with σ=3 RGB fill).
 pub fn choker_kernel(
     effect: &Effect,
     at: Time,
@@ -187,25 +186,23 @@ pub fn choker_kernel(
     }
     let choke = values.f("chokeMatte") * per_source;
     let matte = values.e("view") == 1;
-    if choke < -1e-6 {
-        return None;
-    }
-    if choke <= 1e-6 && !matte {
+    let mag = choke.abs();
+    if mag <= 1e-6 && !matte {
         return Some(Kernel::Nothing);
     }
-    let choke = choke.max(0.0);
-    let whole = choke.floor();
-    let between = (choke - whole) as f32;
+    let whole = mag.floor();
+    let between = (mag - whole) as f32;
     Some(Kernel::Choke {
         radius: whole as u32,
         between: if between < 1e-4 { 0.0 } else { between },
-        choked: choke > 1e-6,
+        choked: mag > 1e-6,
+        dilate: choke < -1e-6,
         matte,
     })
 }
 
-/// The Key Cleaner as a kernel, with its parameters read as [`apply`] reads them, or `None` for
-/// what stays on the CPU: Reduce Chatter, which blurs the matte by passes of another kind.
+/// The Key Cleaner as a kernel, with its parameters read as [`apply`] reads them (including
+/// `reduceChatter` matte smoothing).
 pub fn key_cleaner_kernel(
     effect: &Effect,
     at: Time,
@@ -223,9 +220,7 @@ pub fn key_cleaner_kernel(
             value_at(param, &effect.params, at, layer_size),
         );
     }
-    if values.b("reduceChatter") {
-        return None;
-    }
+    let reduce_chatter = values.b("reduceChatter");
     let radius = (values.f("additionalEdgeRadius") * per_source).max(0.0);
     let strength = values.f("strength") as f32 / 100.0;
     let sigma = radius * 0.5;
@@ -245,6 +240,7 @@ pub fn key_cleaner_kernel(
         around,
         strength,
         contrast: values.f("alphaContrast") as f32 / 100.0,
+        reduce_chatter,
     })
 }
 
@@ -532,6 +528,56 @@ pub fn color_kernel(
                     white_clip: (values.f("moreOptions/whiteClip").clamp(0.0, 49.0) / 100.0) as f32,
                 },
             )));
+        }
+        "distort.upscale" => {
+            if size.0 == 0 || size.1 == 0 {
+                return None;
+            }
+            let k = (values.f("scale") / 100.0).clamp(1.0, 10.0);
+            if (k - 1.0).abs() < 1e-9 {
+                KeptColor::Through
+            } else {
+                let w_up = ((size.0 as f64 * k).round() as u32).clamp(1, 16384);
+                let h_up = ((size.1 as f64 * k).round() as u32).clamp(1, 16384);
+                let kx = w_up as f64 / size.0 as f64;
+                let ky = h_up as f64 / size.1 as f64;
+                let off_x = (size.0 as f64 * 0.5 * (kx - 1.0)).round() as f32;
+                let off_y = (size.1 as f64 * 0.5 * (ky - 1.0)).round() as f32;
+                let detail = (values.f("detail") / 100.0) as f32;
+                let noise = values.f("reduceNoise") / 100.0;
+                let radii = |sigma: f64| -> Vec<u32> {
+                    if sigma > 0.05 {
+                        kerf_raster_fx::box_radii(sigma, 3)
+                            .into_iter()
+                            .map(|r| r as u32)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                let noise_radii = if noise > 0.0 {
+                    radii(noise * 1.5)
+                } else {
+                    Vec::new()
+                };
+                let detail_radii = if detail > 0.0 {
+                    radii(0.6 * k)
+                } else {
+                    Vec::new()
+                };
+                return Some(Kernel::Upscale(Box::new(crate::video::vfx::gpu::Upscale {
+                    w_up,
+                    h_up,
+                    kx: kx as f32,
+                    ky: ky as f32,
+                    off_x,
+                    off_y,
+                    detail,
+                    bilinear_alpha: values.e("alpha") == 0,
+                    noise_radii,
+                    detail_radii,
+                })));
+            }
         }
         _ => return None,
     };
@@ -858,7 +904,7 @@ mod tests {
             }
             effect
         };
-        // A whole pixel, between two, many, and the matte shown, drawn in and as it is.
+        // Choke (>0), spread (<0, with σ=3 RGB fill), fractional, large, and matte views.
         for (said, params) in [
             ("1", vec![("chokeMatte", number(1.0))]),
             ("2.4", vec![("chokeMatte", number(2.4))]),
@@ -868,6 +914,13 @@ mod tests {
                 vec![("chokeMatte", number(3.0)), ("view", choice("matte"))],
             ),
             ("its matte", vec![("view", choice("matte"))]),
+            ("spread -1", vec![("chokeMatte", number(-1.0))]),
+            ("spread -2.4", vec![("chokeMatte", number(-2.4))]),
+            ("spread -5.5", vec![("chokeMatte", number(-5.5))]),
+            (
+                "spread -3, its matte",
+                vec![("chokeMatte", number(-3.0)), ("view", choice("matte"))],
+            ),
         ] {
             let effect = choker(params);
             let mut cpu = image.clone();
@@ -900,18 +953,11 @@ mod tests {
             assert!(worst < 2e-3, "{said}: differs by {worst:.2e}");
             assert_ne!(cpu.px, image.px, "{said} changes nothing");
         }
-        // Nothing asked is nothing done, and a matte spread is the CPU's.
+        // Nothing asked is nothing done.
         assert!(matches!(
             choker_kernel(&choker(vec![]), Time::ZERO, (w, h), 1.0),
             Some(crate::video::vfx::gpu::Kernel::Nothing)
         ));
-        assert!(choker_kernel(
-            &choker(vec![("chokeMatte", number(-2.0))]),
-            Time::ZERO,
-            (w, h),
-            1.0
-        )
-        .is_none());
     }
 
     #[test]
@@ -951,7 +997,9 @@ mod tests {
             }
             effect
         };
-        // As it comes, wider and half as strong, the matte's contrast alone, and too near to blur.
+        // As it comes, wider and half as strong, the matte's contrast alone, too near to blur,
+        // and Reduce Chatter (alone and combined with edge cleaning and contrast).
+        let flag = |value: bool| kerf_model::Param::Static(Value::Bool(value));
         for (said, params) in [
             ("as it comes", vec![]),
             (
@@ -966,6 +1014,16 @@ mod tests {
                 vec![("alphaContrast", number(250.0)), ("strength", number(0.0))],
             ),
             ("near", vec![("additionalEdgeRadius", number(0.08))]),
+            ("reduceChatter", vec![("reduceChatter", flag(true))]),
+            (
+                "reduceChatter + wide + contrast",
+                vec![
+                    ("reduceChatter", flag(true)),
+                    ("additionalEdgeRadius", number(12.0)),
+                    ("strength", number(60.0)),
+                    ("alphaContrast", number(180.0)),
+                ],
+            ),
         ] {
             let effect = cleaner(params);
             let mut cpu = image.clone();
@@ -997,11 +1055,6 @@ mod tests {
                 .fold(0.0f32, f32::max);
             assert!(worst < 2e-3, "{said}: differs by {worst:.2e}");
         }
-        let chatter = cleaner(vec![(
-            "reduceChatter",
-            kerf_model::Param::Static(Value::Bool(true)),
-        )]);
-        assert!(key_cleaner_kernel(&chatter, Time::ZERO, (w, h), 1.0).is_none());
     }
 
     #[test]
@@ -1521,6 +1574,27 @@ mod tests {
                     ("ultraSettings/spillRange", number(40.0)),
                     ("ultraSettings/lumaCorrection", number(35.0)),
                 ],
+                0.0,
+            ),
+            ("distort.upscale", vec![("scale", number(100.0))], 0.0),
+            (
+                "distort.upscale",
+                vec![("scale", number(200.0)), ("detail", number(20.0))],
+                0.0,
+            ),
+            (
+                "distort.upscale",
+                vec![
+                    ("scale", number(250.0)),
+                    ("reduceNoise", number(40.0)),
+                    ("detail", number(60.0)),
+                    ("alpha", choice("bilinear")),
+                ],
+                0.0,
+            ),
+            (
+                "distort.upscale",
+                vec![("scale", number(150.0)), ("detail", number(0.0))],
                 0.0,
             ),
         ];

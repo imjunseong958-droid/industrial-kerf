@@ -997,25 +997,56 @@ fn key_clean(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     var a = clamp((px.a - 0.5) * u.p0.y + 0.5, 0.0, 1.0);
     if px.a <= 1e-6 { a = 0.0; }
+    if u.a.y != 0u {
+        a = px.a;
+    }
     textureStore(dst, p, vec4(c * a, a));
 }
 
-// `matte::simple_choker` drawing a matte in: `util::morph_frac`'s two erosions at once, the least of
-// a picture's alpha along a row within a.x pixels in its red and within one more in its green, the
-// picture held at its edges.
+// Second pass of `keying::key_cleaner` when `reduceChatter` is enabled: replaces alpha using the
+// blurred matte in `aux.a` (`((blur_a - 0.5) * 1.5 + 0.5)`), then applies `alphaContrast` (`u.p0.y`).
+@compute @workgroup_size(16, 16)
+fn key_clean_chatter(@builtin(global_invocation_id) id: vec3<u32>) {
+    if !inside(id) { return; }
+    let p = vec2<i32>(id.xy);
+    let px = textureLoad(src, p, 0);
+    if px.a <= 1e-6 {
+        textureStore(dst, p, vec4(0.0));
+        return;
+    }
+    let c = px.rgb / px.a;
+    let chattered = clamp((textureLoad(aux, p, 0).a - 0.5) * 1.5 + 0.5, 0.0, 1.0);
+    let a = clamp((chattered - 0.5) * u.p0.y + 0.5, 0.0, 1.0);
+    textureStore(dst, p, vec4(c * a, a));
+}
+
+// `matte::simple_choker` erosion (a.y == 0) or spread/dilation (a.y != 0): `util::morph_frac`'s
+// two radii at once (a.x in .r, a.x + 1 in .g). Erosion clamps at edges; dilation pads transparent
+// zeros outside the picture (matching CPU `b.pad((-c).ceil() + 1)`).
 @compute @workgroup_size(16, 16)
 fn choke_rows(@builtin(global_invocation_id) id: vec3<u32>) {
     if !inside(id) { return; }
     let p = vec2<i32>(id.xy);
-    let last = i32(textureDimensions(src).x) - 1;
+    let w = i32(textureDimensions(src).x);
     let r = i32(u.a.x);
-    var least = vec2(1e30);
+    let dilate = u.a.y != 0u;
+    var best = select(vec2(1e30), vec2(-1e30), dilate);
     for (var d = -r - 1; d <= r + 1; d++) {
-        let a = textureLoad(src, vec2(clamp(p.x + d, 0, last), p.y), 0).a;
-        least.y = min(least.y, a);
-        if abs(d) <= r { least.x = min(least.x, a); }
+        let sx = p.x + d;
+        var a = 0.0;
+        if dilate {
+            if sx >= 0 && sx < w {
+                a = textureLoad(src, vec2(sx, p.y), 0).a;
+            }
+            best.y = max(best.y, a);
+            if abs(d) <= r { best.x = max(best.x, a); }
+        } else {
+            a = textureLoad(src, vec2(clamp(sx, 0, w - 1), p.y), 0).a;
+            best.y = min(best.y, a);
+            if abs(d) <= r { best.x = min(best.x, a); }
+        }
     }
-    textureStore(dst, p, vec4(least, 0.0, 0.0));
+    textureStore(dst, p, vec4(best, 0.0, 0.0));
 }
 
 // The same down a column, of what `choke_rows` made.
@@ -1023,31 +1054,73 @@ fn choke_rows(@builtin(global_invocation_id) id: vec3<u32>) {
 fn choke_columns(@builtin(global_invocation_id) id: vec3<u32>) {
     if !inside(id) { return; }
     let p = vec2<i32>(id.xy);
-    let last = i32(textureDimensions(src).y) - 1;
+    let h = i32(textureDimensions(src).y);
     let r = i32(u.a.x);
-    var least = vec2(1e30);
+    let dilate = u.a.y != 0u;
+    var best = select(vec2(1e30), vec2(-1e30), dilate);
     for (var d = -r - 1; d <= r + 1; d++) {
-        let m = textureLoad(src, vec2(p.x, clamp(p.y + d, 0, last)), 0).xy;
-        least.y = min(least.y, m.y);
-        if abs(d) <= r { least.x = min(least.x, m.x); }
+        let sy = p.y + d;
+        if dilate {
+            var m = vec2(0.0);
+            if sy >= 0 && sy < h {
+                m = textureLoad(src, vec2(p.x, sy), 0).xy;
+            }
+            best.y = max(best.y, m.y);
+            if abs(d) <= r { best.x = max(best.x, m.x); }
+        } else {
+            let m = textureLoad(src, vec2(p.x, clamp(sy, 0, h - 1)), 0).xy;
+            best.y = min(best.y, m.y);
+            if abs(d) <= r { best.x = min(best.x, m.x); }
+        }
     }
-    textureStore(dst, p, vec4(least, 0.0, 0.0));
+    textureStore(dst, p, vec4(best, 0.0, 0.0));
+}
+
+// Color fill for `matte::simple_choker` spread (`c < 0`) on encoded pictures (`src` = encoded,
+// `aux` = gaussian_blur(encoded, 3.0)): outputs straight RGB in `.rgb` (from `src` where `a > 1e-4`,
+// else from `aux`) and original alpha in `.a`, matching `util::set_alpha`.
+@compute @workgroup_size(16, 16)
+fn choke_fill(@builtin(global_invocation_id) id: vec3<u32>) {
+    if !inside(id) { return; }
+    let p = vec2<i32>(id.xy);
+    let px = textureLoad(src, p, 0);
+    var c = vec3(0.0);
+    if px.a > 1e-4 {
+        c = px.rgb / px.a;
+    } else {
+        let f = textureLoad(aux, p, 0);
+        if f.a > 1e-6 {
+            c = f.rgb / f.a;
+        }
+    }
+    textureStore(dst, p, vec4(c, px.a));
 }
 
 // The picture with its matte drawn in (`util::set_alpha`), there and back in the one pass. a.y:
-// whether it is drawn in; a.z: whether the matte is shown in place of the picture; p0.x: how far
-// between the two erosions in aux.
+// whether it is drawn in; a.z: whether the matte is shown in place of the picture; a.w: 1 when
+// `src` already holds straight encoded RGB from `choke_fill`; p0.x: how far between the two
+// morphologies in aux.
 @compute @workgroup_size(16, 16)
 fn choke_put(@builtin(global_invocation_id) id: vec3<u32>) {
     if !inside(id) { return; }
     let p = vec2<i32>(id.xy);
-    var px = kept_in(textureLoad(src, p, 0));
+    let prefilled = u.a.w != 0u;
+    var px = textureLoad(src, p, 0);
+    if !prefilled {
+        px = kept_in(px);
+    }
     if u.a.y != 0u {
         let m = textureLoad(aux, p, 0).xy;
         let to = clamp(m.x + (m.y - m.x) * u.p0.x, 0.0, 1.0);
         var c = vec3(0.0);
-        if px.a > 1e-6 { c = px.rgb / px.a; }
+        if prefilled {
+            c = px.rgb;
+        } else if px.a > 1e-6 {
+            c = px.rgb / px.a;
+        }
         px = vec4(c * to, to);
+    } else if prefilled {
+        px = vec4(px.rgb * px.a, px.a);
     }
     if u.a.z != 0u {
         let a = clamp(px.a, 0.0, 1.0);
@@ -1782,4 +1855,217 @@ fn sh_luma(@builtin(global_invocation_id) id: vec3<u32>) {
     let px = textureLoad(src, p, 0);
     let c = select(vec3(0.0), px.rgb / px.a, px.a > 1e-6);
     textureStore(dst, p, vec4(luma(c), 0.0, 0.0, 1.0));
+}
+
+fn vfx_cubic_w(t_in: f32) -> f32 {
+    let t = abs(t_in);
+    if t < 1.0 {
+        return 1.5 * t * t * t - 2.5 * t * t + 1.0;
+    }
+    if t < 2.0 {
+        return -0.5 * t * t * t + 2.5 * t * t - 4.0 * t + 2.0;
+    }
+    return 0.0;
+}
+
+// `distort3::upscale` bicubic Catmull-Rom resampling into the cropped (padded) output window.
+// a.x: w_up, a.y: h_up, a.z: pad, a.w: bilinear_alpha (0 or 1).
+// p0: [kx, ky, off_x, off_y].
+@compute @workgroup_size(16, 16)
+fn upscale_bicubic(@builtin(global_invocation_id) id: vec3<u32>) {
+    if !inside(id) { return; }
+    let src_size = vec2<i32>(textureDimensions(src));
+    let w_up = i32(u.a.x);
+    let h_up = i32(u.a.y);
+    let pad = i32(u.a.z);
+    let off_x = i32(round(u.p0.z));
+    let off_y = i32(round(u.p0.w));
+    let gx = clamp(i32(id.x) - pad + off_x, 0, w_up - 1);
+    let gy = clamp(i32(id.y) - pad + off_y, 0, h_up - 1);
+    let sx = (f32(gx) + 0.5) / u.p0.x;
+    let sy = (f32(gy) + 0.5) / u.p0.y;
+    let fx = sx - 0.5;
+    let fy = sy - 0.5;
+    let x0 = i32(floor(fx));
+    let y0 = i32(floor(fy));
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let wx = vec4(vfx_cubic_w(1.0 + tx), vfx_cubic_w(tx), vfx_cubic_w(1.0 - tx), vfx_cubic_w(2.0 - tx));
+    let wy = vec4(vfx_cubic_w(1.0 + ty), vfx_cubic_w(ty), vfx_cubic_w(1.0 - ty), vfx_cubic_w(2.0 - ty));
+    var o = vec4(0.0);
+    for (var j = 0; j < 4; j++) {
+        var row = vec4(0.0);
+        for (var i = 0; i < 4; i++) {
+            row += vfx_load_clamped(x0 - 1 + i, y0 - 1 + j, src_size) * wx[i];
+        }
+        o += row * wy[j];
+    }
+    let a = clamp(o.a, 0.0, 1.0);
+    var res = vec4(
+        clamp(o.r, 0.0, max(a, o.r)),
+        clamp(o.g, 0.0, max(a, o.g)),
+        clamp(o.b, 0.0, max(a, o.b)),
+        a,
+    );
+    if u.a.w != 0u {
+        let ba = bilinear_clamped(src, sx, sy).a;
+        let k = select(0.0, ba / res.a, res.a > 1e-6);
+        res = vec4(res.rgb * k, ba);
+    }
+    textureStore(dst, vec2<i32>(id.xy), res);
+}
+
+// `distort3::upscale` detail unsharp pass cropping the `pad` border (`src` = upscaled, `aux` = blurred).
+// a.x: pad, p0.x: detail * 1.5.
+@compute @workgroup_size(16, 16)
+fn upscale_detail(@builtin(global_invocation_id) id: vec3<u32>) {
+    if !inside(id) { return; }
+    let pad = i32(u.a.x);
+    let sp = vec2<i32>(id.xy) + vec2(pad, pad);
+    let p = textureLoad(src, sp, 0);
+    let q = textureLoad(aux, sp, 0);
+    let k = u.p0.x;
+    let a = p.a;
+    let rgb = vec3(
+        clamp(p.r + (p.r - q.r) * k, 0.0, max(a, p.r)),
+        clamp(p.g + (p.g - q.g) * k, 0.0, max(a, p.g)),
+        clamp(p.b + (p.b - q.b) * k, 0.0, max(a, p.b)),
+    );
+    textureStore(dst, vec2<i32>(id.xy), vec4(rgb, a));
+}
+
+// Strip-parallel O(1) horizontal wrap-around box blur per VR view (`immersive::blur_rows_wrap`).
+// Dispatched as (ceil(w / strip), h, 1). a.x: layout (0=mono, 1=OU, 2=SBS), a.y: strip_len, p0.x: sigma.
+@compute @workgroup_size(1, 64)
+fn vr_box_wrap_h(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = vec2<i32>(textureDimensions(dst));
+    let y = i32(id.y);
+    if y >= size.y { return; }
+    let strip = max(1, i32(u.a.y));
+    let x_start = i32(id.x) * strip;
+    if x_start >= size.x { return; }
+    let x_end = min(x_start + strip, size.x);
+    let vr_layout = u.a.x;
+
+    // Determine vertical view bounds (vy, vh).
+    var vh = size.y;
+    var vy = y;
+    if vr_layout == 1u && size.y >= 2 {
+        let half_h = size.y / 2;
+        if y < half_h {
+            vh = half_h;
+            vy = y;
+        } else {
+            vh = size.y - half_h;
+            vy = y - half_h;
+        }
+    }
+
+    // Iterate horizontal view slices overlapping [x_start, x_end).
+    let half_w = size.x / 2;
+    let sbs = vr_layout == 2u && size.x >= 2;
+    let num_v = select(1, 2, sbs);
+    for (var vi = 0; vi < num_v; vi++) {
+        let vx0 = select(0, half_w, vi == 1);
+        let vw = select(size.x, select(half_w, size.x - half_w, vi == 1), sbs);
+        let seg_lo = max(x_start, vx0);
+        let seg_hi = min(x_end, vx0 + vw);
+        if seg_lo >= seg_hi {
+            continue;
+        }
+        let lat = (0.5 - (f32(vy) + 0.5) / f32(vh)) * 3.14159265;
+        let s = min(u.p0.x / max(cos(lat), 1e-3), f32(vw) * 0.25);
+        var r = 0;
+        if s > 0.3 {
+            r = clamp(i32(round((sqrt(4.0 * s * s + 1.0) - 1.0) * 0.5)), 1, max(0, (vw - 1) / 2));
+        }
+        if r == 0 {
+            for (var x = seg_lo; x < seg_hi; x++) {
+                textureStore(dst, vec2(x, y), textureLoad(src, vec2(x, y), 0));
+            }
+            continue;
+        }
+        let inv = 1.0 / f32(2 * r + 1);
+        var acc = vec4(0.0);
+        let lx0 = seg_lo - vx0;
+        for (var j = -r; j <= r; j++) {
+            var idx = (lx0 + j) % vw;
+            if idx < 0 { idx += vw; }
+            acc += textureLoad(src, vec2(vx0 + idx, y), 0);
+        }
+        for (var x = seg_lo; x < seg_hi; x++) {
+            textureStore(dst, vec2(x, y), acc * inv);
+            let lx = x - vx0;
+            var out_i = (lx - r) % vw;
+            if out_i < 0 { out_i += vw; }
+            var in_i = (lx + r + 1) % vw;
+            if in_i < 0 { in_i += vw; }
+            acc += textureLoad(src, vec2(vx0 + in_i, y), 0) - textureLoad(src, vec2(vx0 + out_i, y), 0);
+        }
+    }
+}
+
+// Strip-parallel O(1) vertical clamped box blur per VR view (`immersive::vr_blur_image` vertical axis).
+// Dispatched as (w, ceil(h / strip), 1). a.x: radius r, a.y: layout (0=mono, 1=OU, 2=SBS), a.z: strip_len.
+@compute @workgroup_size(64, 1)
+fn vr_box_clamp_v(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = vec2<i32>(textureDimensions(dst));
+    let x = i32(id.x);
+    if x >= size.x { return; }
+    let strip = max(1, i32(u.a.z));
+    let y_start = i32(id.y) * strip;
+    if y_start >= size.y { return; }
+    let y_end = min(y_start + strip, size.y);
+    let r = i32(u.a.x);
+    let vr_layout = u.a.y;
+    let ou = vr_layout == 1u && size.y >= 2;
+    let half_h = size.y / 2;
+    let num_v = select(1, 2, ou);
+    let inv = 1.0 / f32(2 * r + 1);
+    for (var vi = 0; vi < num_v; vi++) {
+        let vy0 = select(0, half_h, vi == 1);
+        let vh = select(size.y, select(half_h, size.y - half_h, vi == 1), ou);
+        let vy_last = vy0 + vh - 1;
+        let seg_lo = max(y_start, vy0);
+        let seg_hi = min(y_end, vy0 + vh);
+        if seg_lo >= seg_hi {
+            continue;
+        }
+        var acc = vec4(0.0);
+        for (var j = -r; j <= r; j++) {
+            acc += textureLoad(src, vec2(x, clamp(seg_lo + j, vy0, vy_last)), 0);
+        }
+        for (var y = seg_lo; y < seg_hi; y++) {
+            textureStore(dst, vec2(x, y), acc * inv);
+            let out_y = clamp(y - r, vy0, vy_last);
+            let in_y = clamp(y + r + 1, vy0, vy_last);
+            acc += textureLoad(src, vec2(x, in_y), 0) - textureLoad(src, vec2(x, out_y), 0);
+        }
+    }
+}
+
+// `immersive::apply` post-combine for `vr_sharpen` (a.x == 1) and `vr_denoise` (a.x == 2).
+// src = original, aux = vr_blurred. a.y: show_noise (for denoise). p0.x: amt or thr.
+@compute @workgroup_size(16, 16)
+fn vr_finish(@builtin(global_invocation_id) id: vec3<u32>) {
+    if !inside(id) { return; }
+    let p_xy = vec2<i32>(id.xy);
+    let p = textureLoad(src, p_xy, 0);
+    let q = textureLoad(aux, p_xy, 0);
+    if u.a.x == 1u {
+        let rgb = max(p.rgb + (p.rgb - q.rgb) * u.p0.x, vec3(0.0));
+        textureStore(dst, p_xy, vec4(rgb, p.a));
+    } else {
+        let diff = abs(p.rgb - q.rgb);
+        let d = max(max(diff.r, diff.g), diff.b);
+        let thr = u.p0.x;
+        let k = exp(-(d * d) / (thr * thr));
+        let o = p + (q - p) * k;
+        if u.a.y != 0u {
+            let vis = max((p.rgb - o.rgb) * 4.0 + vec3(0.18), vec3(0.0)) * p.a;
+            textureStore(dst, p_xy, vec4(vis, p.a));
+        } else {
+            textureStore(dst, p_xy, o);
+        }
+    }
 }

@@ -118,6 +118,50 @@ impl Kernel {
                     layout: chv(e, "frame_layout"),
                 }
             }
+            "vr_blur" => {
+                let sigma = fv(e, "blurriness", cx) * cx.px_scale * 0.5;
+                if sigma <= 0.3 {
+                    Kernel::Nothing
+                } else {
+                    Kernel::VrFilter {
+                        mode: 0,
+                        layout: chv(e, "frame_layout"),
+                        sigma,
+                        param: 0.0,
+                        show_noise: false,
+                    }
+                }
+            }
+            "vr_sharpen" => {
+                let amt = fv(e, "amount", cx) / 100.0;
+                if amt <= 0.0 {
+                    Kernel::Nothing
+                } else {
+                    Kernel::VrFilter {
+                        mode: 1,
+                        layout: chv(e, "frame_layout"),
+                        sigma: cx.px_scale.max(0.35) * 1.2,
+                        param: amt,
+                        show_noise: false,
+                    }
+                }
+            }
+            "vr_denoise" => {
+                let level = fv(e, "amount", cx) / 100.0;
+                if level <= 0.0 {
+                    Kernel::Nothing
+                } else {
+                    let slow = chv(e, "noise_type") == 1;
+                    let sigma = (level * if slow { 3.0 } else { 1.8 }) * cx.px_scale.max(0.35);
+                    Kernel::VrFilter {
+                        mode: 2,
+                        layout: chv(e, "frame_layout"),
+                        sigma,
+                        param: 0.02 + level * 0.12,
+                        show_noise: bv(e, "show_noise"),
+                    }
+                }
+            }
             "lens_distortion" => {
                 let (w, h) = (size.0 as f64, size.1 as f64);
                 let off = |id: &str, across: f64| {
