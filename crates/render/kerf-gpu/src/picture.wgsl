@@ -251,6 +251,25 @@ fn mix(d: vec4<f32>, color: vec4<f32>, id: vec2<u32>, mode: u32) -> vec4<f32> {
     return vec4(sp.rgb * (1.0 - da) + d.rgb * (1.0 - sa) + sa * da * mixed, sa + da - sa * da);
 }
 
+fn composite_at(d: vec4<f32>, cid: vec2<u32>) -> vec4<f32> {
+    let px = f32(cid.x) + 0.5;
+    let py = f32(cid.y) + 0.5;
+    let x = u.m0.x * px + u.m0.z * py + u.m1.x;
+    let y = u.m0.y * px + u.m0.w * py + u.m1.y;
+    let covered = edge(x - u.rect.x, u.m1.z)
+        * edge(u.rect.z - x, u.m1.z)
+        * edge(y - u.rect.y, u.m1.w)
+        * edge(u.rect.w - y, u.m1.w);
+    if covered <= 0.0 {
+        return d;
+    }
+    let color = sample(
+        clamp(x, u.range.x + 0.5, max(u.range.z - 0.5, u.range.x + 0.5)),
+        clamp(y, u.range.y + 0.5, max(u.range.w - 0.5, u.range.y + 0.5)),
+    );
+    return mix(d, color * covered * u.p.x, cid, u.a.x);
+}
+
 // `aux` placed over `src` (`blend::composite_placed`, `Placement::sample`).
 @compute @workgroup_size(16, 16)
 fn composite(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -261,23 +280,7 @@ fn composite(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(dst, p, d);
         return;
     }
-    let px = f32(id.x) + 0.5;
-    let py = f32(id.y) + 0.5;
-    let x = u.m0.x * px + u.m0.z * py + u.m1.x;
-    let y = u.m0.y * px + u.m0.w * py + u.m1.y;
-    let covered = edge(x - u.rect.x, u.m1.z)
-        * edge(u.rect.z - x, u.m1.z)
-        * edge(y - u.rect.y, u.m1.w)
-        * edge(u.rect.w - y, u.m1.w);
-    if covered <= 0.0 {
-        textureStore(dst, p, d);
-        return;
-    }
-    let color = sample(
-        clamp(x, u.range.x + 0.5, max(u.range.z - 0.5, u.range.x + 0.5)),
-        clamp(y, u.range.y + 0.5, max(u.range.w - 0.5, u.range.y + 0.5)),
-    );
-    textureStore(dst, p, mix(d, color * covered * u.p.x, id.xy, u.a.x));
+    textureStore(dst, p, composite_at(d, id.xy));
 }
 
 // Tight-RoI variant of `composite`: `src` and `dst` hold only `[u.bounds.x..u.bounds.y) x
@@ -290,23 +293,7 @@ fn composite_roi(@builtin(global_invocation_id) id: vec3<u32>) {
     let p = vec2<i32>(id.xy);
     let d = textureLoad(src, p, 0);
     let cid = id.xy + vec2<u32>(u.bounds.x, u.bounds.z);
-    let px = f32(cid.x) + 0.5;
-    let py = f32(cid.y) + 0.5;
-    let x = u.m0.x * px + u.m0.z * py + u.m1.x;
-    let y = u.m0.y * px + u.m0.w * py + u.m1.y;
-    let covered = edge(x - u.rect.x, u.m1.z)
-        * edge(u.rect.z - x, u.m1.z)
-        * edge(y - u.rect.y, u.m1.w)
-        * edge(u.rect.w - y, u.m1.w);
-    if covered <= 0.0 {
-        textureStore(dst, p, d);
-        return;
-    }
-    let color = sample(
-        clamp(x, u.range.x + 0.5, max(u.range.z - 0.5, u.range.x + 0.5)),
-        clamp(y, u.range.y + 0.5, max(u.range.w - 0.5, u.range.y + 0.5)),
-    );
-    textureStore(dst, p, mix(d, color * covered * u.p.x, cid, u.a.x));
+    textureStore(dst, p, composite_at(d, cid));
 }
 
 // `color.basic` (`kerf_draw::correct::Correction`). p: gain, contrast, brightness, saturation;

@@ -4781,10 +4781,12 @@ mod tests {
                 let out_full = f_full.composite_full_for_test(c_full, &l_full, m, rect, 0.77, mode);
                 let full_px = f_full.read_floats(&out_full).expect("read full");
 
+                // Allow 1-ULP Metal fast-math uniform-hoisted FMA reassociation at coord ~115
+                // (~7.6e-6, < 1/250th of an 8-bit LSB).
                 assert_close(
                     &roi_px,
                     &full_px,
-                    0.0,
+                    1e-5,
                     &format!("composite_roi vs full {mode:?} {label}"),
                 );
                 assert_close(
