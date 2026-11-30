@@ -22,9 +22,8 @@ impl PictureSource for ShapeSource {
     fn draw(&self, clip: &Clip, run: &SourceRun) -> Image {
         let (w, h) = run.picture();
         let mut image = Image::new(w, h);
-        let (shape, across) = shape_of(clip, run);
-        let [x, y] = run.middle();
-        shape.draw(&mut image, [(x + across) as f32, y as f32]);
+        let (shape, center) = shape_for_clip(clip, run);
+        shape.draw(&mut image, center);
         image
     }
 
@@ -74,8 +73,53 @@ impl PictureSource for ShapeSource {
     }
 }
 
-/// The shape of a `gen=shape` clip as it is drawn on a picture of the run's size, and how far
-/// across from the picture's middle it is drawn ([`aligned`]).
+/// Evaluate a `gen=shape@1` clip into its [`Shape`] and pixel center for `run`.
+pub fn shape_for_clip(clip: &Clip, run: &SourceRun) -> (Shape, [f32; 2]) {
+    let (shape, across) = shape_of(clip, run);
+    let [x, y] = run.middle();
+    (shape, [(x + across) as f32, y as f32])
+}
+
+/// Evaluate a `gen=particles@1` clip into its [`Emitter`] for `run`.
+pub fn emitter_for_clip(clip: &Clip, run: &SourceRun) -> Emitter {
+    let height = run.size.1 as f64;
+    let read = Reading::generator(clip, "particles", run.at);
+    // Who is alive and where they are comes from the rate and the rest at the start, since
+    // a particle's way is worked out from its birth.
+    let start = Reading::generator(clip, "particles", Time::ZERO);
+    let origin = run.middle();
+    let bounce = start.number("bounce");
+    Emitter {
+        rate: start.number("rate"),
+        life: start.number("life"),
+        velocity: start.number("velocity") * height,
+        vary: start.number("vary"),
+        direction: start.number("direction"),
+        spread: start.number("spread"),
+        gravity: start.number("gravity") * height,
+        drag: start.number("drag"),
+        bounce,
+        floor_y: if bounce > 0.0 {
+            Some(origin[1] + start.number("floor") * height)
+        } else {
+            None
+        },
+        turbulence: start.number("turbulence") * height,
+        turbulence_scale: (height * 0.2).max(16.0),
+        size: (
+            read.number("size") * height,
+            read.number("size_end") * height,
+        ),
+        color: (read.color("color"), read.color("color_end")),
+        soft: read.number("soft"),
+        origin,
+        area: [
+            read.number("area_width") * height,
+            read.number("area_height") * height,
+        ],
+        seed: read.number("seed").round() as u64,
+    }
+}
 fn shape_of(clip: &Clip, run: &SourceRun) -> (Shape, f64) {
     let height = run.size.1 as f64;
     let read = Reading::generator(clip, "shape", run.at);
@@ -143,44 +187,7 @@ impl PictureSource for Particles {
     fn draw(&self, clip: &Clip, run: &SourceRun) -> Image {
         let (w, h) = run.picture();
         let mut image = Image::new(w, h);
-        let height = run.size.1 as f64;
-        let read = Reading::generator(clip, "particles", run.at);
-        // Who is alive and where they are comes from the rate and the rest at the start, since
-        // a particle's way is worked out from its birth.
-        let start = Reading::generator(clip, "particles", Time::ZERO);
-        let origin = run.middle();
-        let bounce = start.number("bounce");
-        Emitter {
-            rate: start.number("rate"),
-            life: start.number("life"),
-            velocity: start.number("velocity") * height,
-            vary: start.number("vary"),
-            direction: start.number("direction"),
-            spread: start.number("spread"),
-            gravity: start.number("gravity") * height,
-            drag: start.number("drag"),
-            bounce,
-            floor_y: if bounce > 0.0 {
-                Some(origin[1] + start.number("floor") * height)
-            } else {
-                None
-            },
-            turbulence: start.number("turbulence") * height,
-            turbulence_scale: (height * 0.2).max(16.0),
-            size: (
-                read.number("size") * height,
-                read.number("size_end") * height,
-            ),
-            color: (read.color("color"), read.color("color_end")),
-            soft: read.number("soft"),
-            origin,
-            area: [
-                read.number("area_width") * height,
-                read.number("area_height") * height,
-            ],
-            seed: read.number("seed").round() as u64,
-        }
-        .draw_at(&mut image, run.at);
+        emitter_for_clip(clip, run).draw_at(&mut image, run.at);
         image
     }
 }

@@ -9,4 +9,4 @@ mod sources;
 pub use outline::Combine;
 pub use particles::Emitter;
 pub use shape::{Figure, Outline, Paint, Shape};
-pub use sources::SOURCES;
+pub use sources::{emitter_for_clip, shape_for_clip, SOURCES};

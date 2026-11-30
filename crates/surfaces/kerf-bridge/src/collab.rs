@@ -170,6 +170,9 @@ struct Collab {
     /// kerfd, with time for merges; made when first needed.
     client: Option<RuntimeClient>,
     gh: bool,
+    /// Non-blocking startup probe for `gh` availability so slow external CLI/keychain lookups
+    /// never delay initial Git status or `collab_status` replies.
+    gh_probe: Option<Receiver<bool>>,
     live: bool,
     interval: Duration,
     next_cycle: Instant,
@@ -200,8 +203,16 @@ pub(crate) fn run(
     shared: Arc<Shared>,
 ) {
     let mut collab = Collab::new(directory, &binary, runtime, tx, shared);
-    let tools = git::local_tools();
-    collab.gh = tools.gh && tools.gh_signed_in;
+    let (gh_tx, gh_rx) = std::sync::mpsc::sync_channel(1);
+    if std::thread::Builder::new()
+        .name("bridge:gh-probe".into())
+        .spawn(move || {
+            let _ = gh_tx.send(git::gh_available());
+        })
+        .is_ok()
+    {
+        collab.gh_probe = Some(gh_rx);
+    }
     if git::is_repository(&collab.directory) {
         collab.ensure_driver();
     }
@@ -236,6 +247,7 @@ impl Collab {
             shared,
             client: None,
             gh: false,
+            gh_probe: None,
             live: false,
             interval: DEFAULT_INTERVAL,
             next_cycle: Instant::now() + DEFAULT_INTERVAL,
@@ -283,6 +295,21 @@ impl Collab {
 
     /// Between commands: follow edits, and run live sync when it is due.
     fn tick(&mut self) {
+        if let Some(rx) = &self.gh_probe {
+            match rx.try_recv() {
+                Ok(gh) => {
+                    self.gh_probe = None;
+                    if self.gh != gh {
+                        self.gh = gh;
+                        self.emit_status(false);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.gh_probe = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let now = Instant::now();
         let generation = self.shared.revision.load(Ordering::SeqCst);
         if generation != self.generation {
