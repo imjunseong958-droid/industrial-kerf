@@ -548,3 +548,56 @@ pub fn apply_track_matte(
     frame.release(layer);
     Some(out)
 }
+
+/// Apply a `3×3` projective homography UV pullback (`dst -> src`) on GPU with Riemannian pullback
+/// metric (`G = J^T J`) anisotropic Heckbert EWA filtering (`kernels.wgsl::ewa_homography`).
+pub fn apply_ewa_homography(
+    frame: &mut kerf_gpu::Frame<'static>,
+    picture: kerf_gpu::Picture,
+    h: [[f32; 3]; 3],
+    opacity: f32,
+    repeat_edge: bool,
+) -> Option<kerf_gpu::Picture> {
+    let stage = stage::stage(frame.gpu())?;
+    let numbers = stage::U {
+        p0: [h[0][0], h[0][1], h[0][2], h[1][0]],
+        p1: [h[1][1], h[1][2], h[2][0], h[2][1]],
+        p2: [h[2][2], opacity, if repeat_edge { 1.0 } else { 0.0 }, 0.0],
+        ..stage::U::default()
+    };
+    let out = stage.pass(frame, &stage.ewa_homography, &picture, None, &numbers);
+    frame.release(picture);
+    Some(out)
+}
+
+/// Multi-resolution Dual Kawase blur (`O(N)` bandwidth for large blur radii `r > 16 px`).
+pub fn dual_kawase_blur(
+    frame: &mut kerf_gpu::Frame<'static>,
+    picture: kerf_gpu::Picture,
+    sigma: f32,
+    repeat_edge: bool,
+) -> Option<kerf_gpu::Picture> {
+    frame.dual_kawase_blur(picture, sigma, repeat_edge)
+}
+
+/// Multi-resolution Dual Kawase glow/bloom (`O(N)` bandwidth with soft-knee luminance extract).
+pub fn dual_kawase_glow(
+    frame: &mut kerf_gpu::Frame<'static>,
+    picture: kerf_gpu::Picture,
+    sigma: f32,
+    threshold: f32,
+    knee: f32,
+    intensity: f32,
+) -> Option<kerf_gpu::Picture> {
+    frame.dual_kawase_glow(picture, sigma, threshold, knee, intensity)
+}
+
+/// SVD low-rank 2D PSF convolution (`O(k r)` separable passes, `k ∈ {1, 2, 3}`).
+pub fn convolve_low_rank_psf(
+    frame: &mut kerf_gpu::Frame<'static>,
+    picture: kerf_gpu::Picture,
+    psf: &kerf_gpu::pyramid::LowRankPsf,
+    repeat_edge: bool,
+) -> Option<kerf_gpu::Picture> {
+    frame.convolve_low_rank_psf(picture, psf, repeat_edge)
+}

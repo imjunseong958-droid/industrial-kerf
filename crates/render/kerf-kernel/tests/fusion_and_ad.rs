@@ -1069,3 +1069,163 @@ fn egraph_fiber_bundle_homography_matrix_lut_folding_and_bounds() {
         "unfolded Lumetri pair must retain Lumetri op kind: {opt_lum:?}"
     );
 }
+
+#[test]
+fn pullback_metric_ewa_matches_dual_ad_unit_scale_and_suppresses_aliasing() {
+    use kerf_kernel::egraph::Homography3;
+    use kerf_kernel::spatial::{
+        compile_spatial, eval_spatial_fused, PullbackMetric, SpatialEntry, SpatialOp,
+        SpatialSignature,
+    };
+
+    // 1. Analytic projective metric `G = J^T J` agrees with `Dual` forward-mode AD across points.
+    let hom = Homography3 {
+        m: [[3.2, 0.7, 4.0], [-0.4, 1.4, 2.5], [0.004, -0.002, 1.0]],
+    };
+    for (x, y) in [(5.5f32, 7.5f32), (24.5, 19.5), (41.5, 33.5)] {
+        let analytic = PullbackMetric::from_homography_at(&hom, x, y).expect("valid point");
+        let ad = PullbackMetric::from_dual_map(
+            |[dx, dy]| {
+                let c = Dual::constant;
+                let w = c(hom.m[2][0]) * dx + c(hom.m[2][1]) * dy + c(hom.m[2][2]);
+                let u = (c(hom.m[0][0]) * dx + c(hom.m[0][1]) * dy + c(hom.m[0][2])) / w;
+                let v = (c(hom.m[1][0]) * dx + c(hom.m[1][1]) * dy + c(hom.m[1][2])) / w;
+                [u, v]
+            },
+            x,
+            y,
+        );
+        assert!((analytic.a - ad.a).abs() < 1e-4);
+        assert!((analytic.b - ad.b).abs() < 1e-4);
+        assert!((analytic.c - ad.c).abs() < 1e-4);
+        assert!((analytic.lambda_max - ad.lambda_max).abs() < 1e-4);
+        assert!((analytic.lambda_min - ad.lambda_min).abs() < 1e-4);
+        assert!((analytic.mip_level - ad.mip_level).abs() < 1e-4);
+        assert!((analytic.anisotropy - ad.anisotropy).abs() < 1e-4);
+        // Verify G * v_max == lambda_max * v_max (eigenvector identity).
+        let gx = analytic.a * analytic.v_max[0] + analytic.b * analytic.v_max[1];
+        let gy = analytic.b * analytic.v_max[0] + analytic.c * analytic.v_max[1];
+        assert!((gx - analytic.lambda_max * analytic.v_max[0]).abs() < 1e-3);
+        assert!((gy - analytic.lambda_max * analytic.v_max[1]).abs() < 1e-3);
+    }
+
+    // 2. Core invariant: at unit scale (J = I, pure rotation, pure translation, magnification),
+    //    EWA reduces BIT-IDENTICALLY to standard bilinear `Homography`.
+    let (w, h) = (32, 24);
+    let img: Vec<[f32; 4]> = (0..w * h)
+        .map(|i| {
+            let x = (i % w) as f32 / w as f32;
+            let y = (i / w) as f32 / h as f32;
+            let a = 0.25 + 0.75 * ((x + y) * 0.5);
+            [x * a, y * a, (1.0 - x) * a, a]
+        })
+        .collect();
+    let angle = 0.43f32;
+    let (ca, sa) = (angle.cos(), angle.sin());
+    let unit_cases = [
+        Homography3::identity(),
+        Homography3::from_affine([ca, sa, -sa, ca, 3.25, -1.75]),
+        Homography3::from_affine([0.5, 0.0, 0.0, 0.5, 4.0, 3.0]), // 2x magnification
+    ];
+    for h_unit in unit_cases {
+        let std_out = eval_spatial_fused(
+            &img,
+            w,
+            h,
+            &SpatialOp::Homography {
+                h: h_unit,
+                rect: [0, w as u32, 0, h as u32],
+                opacity: 1.0,
+                valid: true,
+                full_rect: true,
+            },
+            &[],
+        );
+        let ewa_out = eval_spatial_fused(
+            &img,
+            w,
+            h,
+            &SpatialOp::HomographyEwa {
+                h: h_unit,
+                rect: [0, w as u32, 0, h as u32],
+                opacity: 1.0,
+                valid: true,
+                full_rect: true,
+            },
+            &[],
+        );
+        assert_eq!(
+            ewa_out, std_out,
+            "EWA must match standard bilinear bit-for-bit at unit/magnifying scale"
+        );
+    }
+
+    // 3. Anisotropic 5x horizontal minification of a 1-px vertical stripe pattern: EWA suppresses
+    //    aliasing energy dramatically compared to single-tap bilinear while preserving DC average
+    //    and constant premultiplied color.
+    let (sw, sh) = (128, 32);
+    let stripes: Vec<[f32; 4]> = (0..sw * sh)
+        .map(|i| {
+            let v = if (i % sw) % 2 == 0 { 1.0 } else { 0.0 };
+            [v, v, v, 1.0]
+        })
+        .collect();
+    // Minify horizontally by 4.37x (incommensurate with 2-px stripe period -> strong bilinear moire).
+    let aniso = Homography3::from_affine([4.37, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    let bil = eval_spatial_fused(
+        &stripes,
+        sw,
+        sh,
+        &SpatialOp::Homography {
+            h: aniso,
+            rect: [0, 24, 0, sh as u32],
+            opacity: 1.0,
+            valid: true,
+            full_rect: false,
+        },
+        &[],
+    );
+    let ewa = eval_spatial_fused(
+        &stripes,
+        sw,
+        sh,
+        &SpatialOp::HomographyEwa {
+            h: aniso,
+            rect: [0, 24, 0, sh as u32],
+            opacity: 1.0,
+            valid: true,
+            full_rect: false,
+        },
+        &[],
+    );
+    let interior_var = |buf: &[[f32; 4]]| {
+        let mut vals = Vec::new();
+        for y in 4..(sh - 4) {
+            for x in 3..21 {
+                vals.push(buf[y * sw + x][0]);
+            }
+        }
+        let mean = vals.iter().sum::<f32>() / vals.len() as f32;
+        let var = vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / vals.len() as f32;
+        (mean, var)
+    };
+    let (bil_mean, bil_var) = interior_var(&bil);
+    let (ewa_mean, ewa_var) = interior_var(&ewa);
+    assert!(
+        (ewa_mean - 0.5).abs() < 0.03 && (bil_mean - 0.5).abs() < 0.1,
+        "DC mean drifted: ewa={ewa_mean}, bil={bil_mean}"
+    );
+    assert!(
+        ewa_var < bil_var * 0.25,
+        "expected EWA to cut moire variance by >4x: ewa_var={ewa_var:.5}, bil_var={bil_var:.5}"
+    );
+
+    // 4. Verify `compile_spatial` emits valid WGSL for `HomographyEwa` fused with color grading.
+    let sig = SpatialSignature {
+        entry: SpatialEntry::HomographyEwa,
+        tail: vec![kerf_kernel::fusion::OpKind::Gamma],
+    };
+    let shader = compile_spatial(&sig);
+    assert!(shader.wgsl.contains("fn sample_ewa("));
+    assert!(shader.wgsl.contains("fn fused("));
+}

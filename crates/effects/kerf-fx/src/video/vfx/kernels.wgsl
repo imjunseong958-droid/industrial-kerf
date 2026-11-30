@@ -2116,3 +2116,80 @@ fn track_matte(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     textureStore(dst, p, px * clamp(v, 0.0, 1.0));
 }
+
+// Projective `3x3` homography UV pullback with Riemannian pullback metric tensor (`G = J^T J`)
+// anisotropic Heckbert EWA filtering (reduces identically to bilinear at unit/magnifying scale).
+// p0: [h00, h01, h02, h10], p1: [h11, h12, h20, h21], p2: [h22, opacity, repeat_edge, 0].
+@compute @workgroup_size(16, 16)
+fn ewa_homography(@builtin(global_invocation_id) id: vec3<u32>) {
+    if !inside(id) { return; }
+    let p = vec2<i32>(id.xy);
+    let s = vec2<i32>(textureDimensions(src));
+    let pc = vec2<f32>(id.xy) + 0.5;
+    let hw = u.p1.z * pc.x + u.p1.w * pc.y + u.p2.x;
+    if abs(hw) <= 1e-6 {
+        textureStore(dst, p, vec4<f32>(0.0));
+        return;
+    }
+    let inv_w = 1.0 / hw;
+    let uu = (u.p0.x * pc.x + u.p0.y * pc.y + u.p0.z) * inv_w;
+    let vv = (u.p0.w * pc.x + u.p1.x * pc.y + u.p1.y) * inv_w;
+    let repeat_edge = u.p2.z != 0.0;
+    if !repeat_edge && (uu < -1.0 || vv < -1.0 || uu > f32(s.x) + 1.0 || vv > f32(s.y) + 1.0) {
+        textureStore(dst, p, vec4<f32>(0.0));
+        return;
+    }
+    let ux = (u.p0.x - uu * u.p1.z) * inv_w;
+    let uy = (u.p0.y - uu * u.p1.w) * inv_w;
+    let vx = (u.p0.w - vv * u.p1.z) * inv_w;
+    let vy = (u.p1.x - vv * u.p1.w) * inv_w;
+    let ga = ux * ux + vx * vx;
+    let gb = ux * uy + vx * vy;
+    let gc = uy * uy + vy * vy;
+    let half_tr = 0.5 * (ga + gc);
+    let diff = 0.5 * (ga - gc);
+    let disc = sqrt(diff * diff + gb * gb);
+    let lambda_max = max(half_tr + disc, 0.0);
+    let lambda_min = max(half_tr - disc, 0.0);
+    var color: vec4<f32>;
+    if lambda_max <= 1.0001 {
+        color = select(sample(uu, vv), bilinear_clamped(src, uu, vv), repeat_edge);
+    } else {
+        var vmax = vec2<f32>(1.0, 0.0);
+        if abs(gb) > 1e-10 * max(ga + gc, 1.0) {
+            let e1 = vec2<f32>(lambda_max - gc, gb);
+            let e2 = vec2<f32>(gb, lambda_max - ga);
+            let chosen = select(e2, e1, dot(e1, e1) >= dot(e2, e2));
+            vmax = chosen * (1.0 / sqrt(max(dot(chosen, chosen), 1e-20)));
+        } else if gc > ga {
+            vmax = vec2<f32>(0.0, 1.0);
+        }
+        let vmin = vec2<f32>(-vmax.y, vmax.x);
+        let major_uv = vec2<f32>(ux * vmax.x + uy * vmax.y, vx * vmax.x + vy * vmax.y);
+        let minor_uv = vec2<f32>(ux * vmin.x + uy * vmin.y, vx * vmin.x + vy * vmin.y);
+        let n_maj = i32(clamp(ceil(sqrt(lambda_max)), 1.0, 8.0));
+        let n_min = i32(clamp(ceil(sqrt(lambda_min)), 1.0, 4.0));
+        var acc = vec4<f32>(0.0);
+        var wsum = 0.0;
+        for (var j = 0; j < n_min; j++) {
+            var tj = 0.0;
+            if n_min > 1 {
+                tj = (f32(j) + 0.5) / f32(n_min) - 0.5;
+            }
+            for (var i = 0; i < n_maj; i++) {
+                var ti = 0.0;
+                if n_maj > 1 {
+                    ti = (f32(i) + 0.5) / f32(n_maj) - 0.5;
+                }
+                let wt = exp(-2.0 * (ti * ti + tj * tj));
+                let sx = uu + major_uv.x * ti + minor_uv.x * tj;
+                let sy = vv + major_uv.y * ti + minor_uv.y * tj;
+                let tap = select(sample(sx, sy), bilinear_clamped(src, sx, sy), repeat_edge);
+                acc += tap * wt;
+                wsum += wt;
+            }
+        }
+        color = acc * (1.0 / max(wsum, 1e-8));
+    }
+    textureStore(dst, p, color * u.p2.y);
+}

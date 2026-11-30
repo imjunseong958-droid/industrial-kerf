@@ -1559,3 +1559,77 @@ fn egraph_wave2_opencl_lowering_gpu_parity_and_lru_cache() {
     );
     assert!(lru.get(&3).is_some() && lru.get(&4).is_some());
 }
+
+#[test]
+fn wave4_fused_homography_ewa_and_vfx_ewa_match_cpu_and_opencl_lower() {
+    use kerf_kernel::egraph::Homography3;
+    use kerf_kernel::fusion::{OpKind, PixelOp};
+    use kerf_kernel::spatial::{
+        compile_spatial, eval_spatial_fused, SpatialEntry, SpatialOp, SpatialSignature,
+    };
+
+    // 1. OpenCL lowering for fused `HomographyEwa + Gamma` WGSL shader.
+    let ewa_wgsl = compile_spatial(&SpatialSignature {
+        entry: SpatialEntry::HomographyEwa,
+        tail: vec![OpKind::Gamma],
+    })
+    .wgsl;
+    let lowered = kerf_gpu::written_for_opencl(&ewa_wgsl)
+        .unwrap_or_else(|why| panic!("HomographyEwa OpenCL lowering failed: {why}"));
+    assert!(lowered > 0);
+
+    let Some(gpu) = kerf_gpu::shared() else {
+        eprintln!("no GPU; skipping wave4_fused_homography_ewa GPU execution");
+        return;
+    };
+
+    let (w, h) = (96usize, 64usize);
+    let image = Image {
+        w,
+        h,
+        px: picture(w as u32, h as u32),
+    };
+    let src_px: Vec<[f32; 4]> = image.px.as_chunks::<4>().0.to_vec();
+
+    // 2. Fused anisotropic projective `HomographyEwa` + `Gamma` matches CPU `eval_spatial_fused`.
+    let hom = Homography3 {
+        m: [[2.4, 0.35, 3.0], [-0.25, 1.35, 2.0], [0.002, 0.001, 1.0]],
+    };
+    let spatial = SpatialOp::HomographyEwa {
+        h: hom,
+        rect: [0, w as u32, 0, h as u32],
+        opacity: 0.92,
+        valid: true,
+        full_rect: true,
+    };
+    let tail = [PixelOp::Gamma { g: 1.12 }];
+    let cpu_ref: Vec<f32> = eval_spatial_fused(&src_px, w, h, &spatial, &tail)
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut frame = gpu.frame();
+    let pic = frame.image(&image);
+    let out = run_spatial_fused(&mut frame, pic, spatial, &tail).expect("fused HomographyEwa");
+    let gpu_px = frame.read_floats(&out).expect("read back");
+    let (worst, flips) = compare(&cpu_ref, &gpu_px);
+    assert!(
+        worst <= 2e-4 && flips == 0.0,
+        "fused HomographyEwa drifted from CPU: worst {worst:.2e}, flips {flips:.4}"
+    );
+
+    // 3. Standalone `vfx::gpu::apply_ewa_homography` matches `eval_spatial_fused` with empty tail.
+    let cpu_raw: Vec<f32> = eval_spatial_fused(&src_px, w, h, &spatial, &[])
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut frame2 = gpu.frame();
+    let pic2 = frame2.image(&image);
+    let out2 = crate::video::vfx::gpu::apply_ewa_homography(&mut frame2, pic2, hom.m, 0.92, false)
+        .expect("vfx ewa_homography");
+    let gpu_px2 = frame2.read_floats(&out2).expect("read back");
+    let (worst2, flips2) = compare(&cpu_raw, &gpu_px2);
+    assert!(
+        worst2 <= 2e-4 && flips2 == 0.0,
+        "vfx::gpu::apply_ewa_homography drifted from CPU: worst {worst2:.2e}, flips {flips2:.4}"
+    );
+}

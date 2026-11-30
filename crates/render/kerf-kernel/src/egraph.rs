@@ -1200,7 +1200,7 @@ pub fn optimize_pipeline(
                         cur = next;
                     }
                 }
-                SpatialOp::BoxStencil { .. } => {
+                SpatialOp::BoxStencil { .. } | SpatialOp::HomographyEwa { .. } => {
                     let id = arena.add_stencil(*sp);
                     if let Some(next) = eg.add(StageNode::BoxStencil(id, cur)) {
                         cur = next;

@@ -285,6 +285,89 @@ fn composite(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(dst, p, mix(d, color * covered * u.p.x, cid, u.a.x));
 }
 
+// Anisotropic Heckbert EWA composite driven by the Riemannian pullback metric tensor `G = J^T J`
+// of the inverse affine Jacobian `J = [[m0.x, m0.z], [m0.y, m0.w]]`. At unit/magnifying scale
+// (`lambda_max <= 1 + 1e-4`), reduces identically to single-tap `sample(...)`.
+@compute @workgroup_size(16, 16)
+fn composite_ewa(@builtin(global_invocation_id) id: vec3<u32>) {
+    if !inside(id) { return; }
+    let p = vec2<i32>(id.xy);
+    let d = textureLoad(src, p, 0);
+    let cid = id.xy + vec2<u32>(u.a.z, u.a.w);
+    if cid.x < u.bounds.x || cid.x >= u.bounds.y || cid.y < u.bounds.z || cid.y >= u.bounds.w {
+        textureStore(dst, p, d);
+        return;
+    }
+    let px = f32(cid.x) + 0.5;
+    let py = f32(cid.y) + 0.5;
+    let x = u.m0.x * px + u.m0.z * py + u.m1.x;
+    let y = u.m0.y * px + u.m0.w * py + u.m1.y;
+    let covered = edge(x - u.rect.x, u.m1.z)
+        * edge(u.rect.z - x, u.m1.z)
+        * edge(y - u.rect.y, u.m1.w)
+        * edge(u.rect.w - y, u.m1.w);
+    if covered <= 0.0 {
+        textureStore(dst, p, d);
+        return;
+    }
+    let ux = u.m0.x;
+    let uy = u.m0.z;
+    let vx = u.m0.y;
+    let vy = u.m0.w;
+    let ga = ux * ux + vx * vx;
+    let gb = ux * uy + vx * vy;
+    let gc = uy * uy + vy * vy;
+    let half_tr = 0.5 * (ga + gc);
+    let diff = 0.5 * (ga - gc);
+    let disc = sqrt(diff * diff + gb * gb);
+    let lambda_max = max(half_tr + disc, 0.0);
+    let lambda_min = max(half_tr - disc, 0.0);
+    let x_lo = u.range.x + 0.5;
+    let x_hi = max(u.range.z - 0.5, x_lo);
+    let y_lo = u.range.y + 0.5;
+    let y_hi = max(u.range.w - 0.5, y_lo);
+    var color: vec4<f32>;
+    if lambda_max <= 1.0001 {
+        color = sample(clamp(x, x_lo, x_hi), clamp(y, y_lo, y_hi));
+    } else {
+        var vmax = vec2<f32>(1.0, 0.0);
+        if abs(gb) > 1e-10 * max(ga + gc, 1.0) {
+            let e1 = vec2<f32>(lambda_max - gc, gb);
+            let e2 = vec2<f32>(gb, lambda_max - ga);
+            let chosen = select(e2, e1, dot(e1, e1) >= dot(e2, e2));
+            vmax = chosen * (1.0 / sqrt(max(dot(chosen, chosen), 1e-20)));
+        } else if gc > ga {
+            vmax = vec2<f32>(0.0, 1.0);
+        }
+        let vmin = vec2<f32>(-vmax.y, vmax.x);
+        let major_uv = vec2<f32>(ux * vmax.x + uy * vmax.y, vx * vmax.x + vy * vmax.y);
+        let minor_uv = vec2<f32>(ux * vmin.x + uy * vmin.y, vx * vmin.x + vy * vmin.y);
+        let n_maj = i32(clamp(ceil(sqrt(lambda_max)), 1.0, 8.0));
+        let n_min = i32(clamp(ceil(sqrt(lambda_min)), 1.0, 2.0));
+        var acc = vec4<f32>(0.0);
+        var wsum = 0.0;
+        for (var j = 0; j < n_min; j++) {
+            var tj = 0.0;
+            if n_min > 1 {
+                tj = (f32(j) + 0.5) / f32(n_min) - 0.5;
+            }
+            for (var i = 0; i < n_maj; i++) {
+                var ti = 0.0;
+                if n_maj > 1 {
+                    ti = (f32(i) + 0.5) / f32(n_maj) - 0.5;
+                }
+                let w = exp(-2.0 * (ti * ti + tj * tj));
+                let sx = clamp(x + major_uv.x * ti + minor_uv.x * tj, x_lo, x_hi);
+                let sy = clamp(y + major_uv.y * ti + minor_uv.y * tj, y_lo, y_hi);
+                acc += sample(sx, sy) * w;
+                wsum += w;
+            }
+        }
+        color = acc * (1.0 / max(wsum, 1e-8));
+    }
+    textureStore(dst, p, mix(d, color * covered * u.p.x, cid, u.a.x));
+}
+
 // `color.basic` (`kerf_draw::correct::Correction`). p: gain, contrast, brightness, saturation;
 // rect: gamma, highlights, vibrance; range: shadows; a.y: which parts run, 1 exposure, 2 eq,
 // 4 balance, 8 vibrance.
