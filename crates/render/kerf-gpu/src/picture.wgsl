@@ -280,6 +280,35 @@ fn composite(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(dst, p, mix(d, color * covered * u.p.x, id.xy, u.a.x));
 }
 
+// Tight-RoI variant of `composite`: `src` and `dst` hold only `[u.bounds.x..u.bounds.y) x
+// [u.bounds.z..u.bounds.w)` of the canvas (with `id.xy` local to that subrectangle), while
+// `cid = id.xy + vec2<u32>(u.bounds.x, u.bounds.z)` recovers exact global canvas coordinates
+// for the inverse affine map and `Dissolve`'s `hash2(cid.x, cid.y)`.
+@compute @workgroup_size(16, 16)
+fn composite_roi(@builtin(global_invocation_id) id: vec3<u32>) {
+    if !inside(id) { return; }
+    let p = vec2<i32>(id.xy);
+    let d = textureLoad(src, p, 0);
+    let cid = id.xy + vec2<u32>(u.bounds.x, u.bounds.z);
+    let px = f32(cid.x) + 0.5;
+    let py = f32(cid.y) + 0.5;
+    let x = u.m0.x * px + u.m0.z * py + u.m1.x;
+    let y = u.m0.y * px + u.m0.w * py + u.m1.y;
+    let covered = edge(x - u.rect.x, u.m1.z)
+        * edge(u.rect.z - x, u.m1.z)
+        * edge(y - u.rect.y, u.m1.w)
+        * edge(u.rect.w - y, u.m1.w);
+    if covered <= 0.0 {
+        textureStore(dst, p, d);
+        return;
+    }
+    let color = sample(
+        clamp(x, u.range.x + 0.5, max(u.range.z - 0.5, u.range.x + 0.5)),
+        clamp(y, u.range.y + 0.5, max(u.range.w - 0.5, u.range.y + 0.5)),
+    );
+    textureStore(dst, p, mix(d, color * covered * u.p.x, cid, u.a.x));
+}
+
 // `color.basic` (`kerf_draw::correct::Correction`). p: gain, contrast, brightness, saturation;
 // rect: gamma, highlights, vibrance; range: shadows; a.y: which parts run, 1 exposure, 2 eq,
 // 4 balance, 8 vibrance.

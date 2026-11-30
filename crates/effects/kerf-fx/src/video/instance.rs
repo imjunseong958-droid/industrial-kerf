@@ -127,6 +127,8 @@ pub fn apply(picture: &mut kerf_draw::Image, instance: &EffectInstance, run: &Ru
     super::effects::apply(picture, instance, &cx);
 }
 
+pub use super::vfx::gpu::OpDomain;
+
 /// An effect as the GPU runs it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum GpuEffect {
@@ -278,6 +280,198 @@ impl GpuEffect {
         match self {
             Self::Op(op) => super::gpu::run(frame, picture, std::slice::from_ref(op)),
             Self::Kernel(kernel) => kernel.run(frame, picture),
+        }
+    }
+
+    /// Conservative Domain-of-Definition (DoD) / Region-of-Interest (RoI) spatial semantics for
+    /// this effect.
+    pub fn domain_semantics(&self) -> OpDomain {
+        use super::gpufx::FxOp;
+        match self {
+            Self::Kernel(kernel) => kernel.domain_semantics(),
+            Self::Op(op) => match op {
+                FxOp::BlackWhite
+                | FxOp::LeaveColor { .. }
+                | FxOp::ChangeToColor { .. }
+                | FxOp::ColorPass { .. } => OpDomain::Pointwise,
+                FxOp::BrightnessContrast { br, co } | FxOp::ProcAmp { br, co, .. } => {
+                    if (br + 0.5 * (1.0 - co)).abs() <= 1e-6 {
+                        OpDomain::Pointwise
+                    } else {
+                        OpDomain::FullFrame
+                    }
+                }
+                FxOp::Tint { black, amount, .. } => {
+                    if (black[0].abs() + black[1].abs() + black[2].abs()) * amount.abs() <= 1e-6 {
+                        OpDomain::Pointwise
+                    } else {
+                        OpDomain::FullFrame
+                    }
+                }
+                FxOp::ColorBalance { sh, .. } => {
+                    if sh.iter().all(|v| v.abs() <= 1e-6) {
+                        OpDomain::Pointwise
+                    } else {
+                        OpDomain::FullFrame
+                    }
+                }
+                FxOp::Gamma { g } => {
+                    if *g > 0.0 {
+                        OpDomain::Pointwise
+                    } else {
+                        OpDomain::FullFrame
+                    }
+                }
+                FxOp::Levels { ib, ob, .. } => {
+                    if *ib >= 0.0 && ob.abs() <= 1e-6 {
+                        OpDomain::Pointwise
+                    } else {
+                        OpDomain::FullFrame
+                    }
+                }
+                FxOp::Extract {
+                    lo, soft, invert, ..
+                } => {
+                    if *invert || *lo < 0.0 || (*lo == 0.0 && *soft > 0.0) {
+                        OpDomain::FullFrame
+                    } else {
+                        OpDomain::Pointwise
+                    }
+                }
+                FxOp::Invert { .. } | FxOp::Vignette { .. } => OpDomain::FullFrame,
+                FxOp::Resample(r) => OpDomain::Affine {
+                    inv: r.inv,
+                    rect: r.rect,
+                },
+                FxOp::Gaussian { rx, ry, repeat } => OpDomain::Stencil {
+                    rx: rx.iter().copied().sum::<u32>() as i32,
+                    ry: ry.iter().copied().sum::<u32>() as i32,
+                    repeat_edge: *repeat,
+                },
+                FxOp::DirectionalBlur { dx, dy, steps } => {
+                    if *steps < 2 {
+                        OpDomain::Pointwise
+                    } else {
+                        OpDomain::Stencil {
+                            rx: (dx.abs() * 0.5).ceil() as i32 + 1,
+                            ry: (dy.abs() * 0.5).ceil() as i32 + 1,
+                            repeat_edge: true,
+                        }
+                    }
+                }
+                FxOp::Unsharp { rx, ry, amount, .. } => {
+                    if *amount >= 0.0 {
+                        OpDomain::Stencil {
+                            rx: rx.iter().copied().sum::<u32>() as i32,
+                            ry: ry.iter().copied().sum::<u32>() as i32,
+                            repeat_edge: true,
+                        }
+                    } else {
+                        OpDomain::FullFrame
+                    }
+                }
+                FxOp::Crop { x0, x1, y0, y1, .. } => OpDomain::Crop {
+                    x0: x0.floor() as i32 - 1,
+                    y0: y0.floor() as i32 - 1,
+                    x1: x1.ceil() as i32 + 1,
+                    y1: y1.ceil() as i32 + 1,
+                },
+                FxOp::AscCdl { offset, power, .. } => {
+                    if offset.iter().all(|v| v.abs() <= 1e-6) && power.iter().all(|v| *v > 0.0) {
+                        OpDomain::Pointwise
+                    } else {
+                        OpDomain::FullFrame
+                    }
+                }
+                FxOp::ChannelMix { m } => {
+                    if m.iter().all(|row| row[3].abs() <= 1e-6) {
+                        OpDomain::Pointwise
+                    } else {
+                        OpDomain::FullFrame
+                    }
+                }
+                FxOp::ColorReplace { target, sim, .. } => {
+                    let black_dist =
+                        (target[0] * target[0] + target[1] * target[1] + target[2] * target[2])
+                            .sqrt();
+                    if black_dist > *sim {
+                        OpDomain::Pointwise
+                    } else {
+                        OpDomain::FullFrame
+                    }
+                }
+                FxOp::AlphaAdjust {
+                    ignore,
+                    invert,
+                    mask_only,
+                    ..
+                } => {
+                    if *ignore || *invert || *mask_only {
+                        OpDomain::FullFrame
+                    } else {
+                        OpDomain::Pointwise
+                    }
+                }
+                FxOp::VideoLimiter { warn, .. } => {
+                    if *warn {
+                        OpDomain::FullFrame
+                    } else {
+                        OpDomain::Pointwise
+                    }
+                }
+                FxOp::Lumetri {
+                    contrast,
+                    bl,
+                    creative_on,
+                    faded,
+                    st,
+                    vignette_on,
+                    va,
+                    look,
+                    look_k,
+                    wheels,
+                    ..
+                } => {
+                    let has_vignette = *vignette_on && va.abs() > 1e-4;
+                    let lifts_black = *faded > 1e-6
+                        || *bl < -1e-6
+                        || *contrast < -1e-4
+                        || (*creative_on && st.iter().any(|&v| v > 0.5 + 1e-6))
+                        || (*look > 0 && look_k.abs() > 1e-6)
+                        || wheels.is_some();
+                    if has_vignette || lifts_black {
+                        OpDomain::FullFrame
+                    } else {
+                        OpDomain::Pointwise
+                    }
+                }
+            },
+        }
+    }
+
+    /// Return a copy of this effect shifted into a tight RoI subrectangle whose top-left sits at
+    /// `(ox, oy)` in the full source picture, or `None` when the effect requires full-frame
+    /// coordinates.
+    pub fn shifted_for_roi(&self, ox: i32, oy: i32) -> Option<Self> {
+        match self.domain_semantics() {
+            OpDomain::FullFrame | OpDomain::Affine { .. } => None,
+            OpDomain::Pointwise | OpDomain::Stencil { .. } => Some(self.clone()),
+            OpDomain::Crop { .. } => match self {
+                Self::Op(super::gpufx::FxOp::Crop {
+                    x0,
+                    x1,
+                    y0,
+                    y1,
+                    feather,
+                }) => Some(Self::Op(super::gpufx::FxOp::Crop {
+                    x0: x0 - ox as f32,
+                    x1: x1 - ox as f32,
+                    y0: y0 - oy as f32,
+                    y1: y1 - oy as f32,
+                    feather: *feather,
+                })),
+                _ => None,
+            },
         }
     }
 }

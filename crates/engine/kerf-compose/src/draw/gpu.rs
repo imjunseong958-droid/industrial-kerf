@@ -1501,18 +1501,15 @@ impl Drawing {
         }
         if self.captions && self.pass == Pass::Picture {
             for caption in plan.captions.iter().filter(|caption| caption.shows(at)) {
-                let key = caption_key(caption, plan, scale, (w, h));
-                let picture = frame.image_kept(&key, || caption_on(caption, plan, scale, (w, h)));
-                let whole = Rect::new(0.0, 0.0, w as f64, h as f64);
-                canvas = frame.composite(
-                    canvas,
-                    &picture,
-                    &Affine::IDENTITY,
-                    whole,
-                    1.0,
-                    Blend::Normal,
-                );
-                frame.release(picture);
+                if let Some(roi) = caption_extent(caption, plan, scale, (w, h)) {
+                    let key = caption_roi_key(caption, plan, scale, (w, h), roi);
+                    let picture = frame
+                        .image_kept(&key, || caption_on_roi(caption, plan, scale, (w, h), roi));
+                    let whole = Rect::new(0.0, 0.0, f64::from(picture.w), f64::from(picture.h));
+                    let placed = Affine::translate(f64::from(roi.x0), f64::from(roi.y0));
+                    canvas = frame.composite(canvas, &picture, &placed, whole, 1.0, Blend::Normal);
+                    frame.release(picture);
+                }
             }
         }
         Some(canvas)
@@ -1881,7 +1878,9 @@ impl Drawing {
             let Some(shown) = shown else {
                 continue;
             };
-            if let Some(one) = self.gpu_ready(frame, plan, shown, (at, scale), canvas, None)? {
+            if let Some(one) =
+                self.gpu_ready_inner(frame, plan, shown, (at, scale), canvas, None, false)?
+            {
                 around.push((light, one.picture));
             }
         }
@@ -2749,9 +2748,26 @@ impl Drawing {
         frame: &mut GpuFrame<'static>,
         sequence: &SequencePlan,
         shown: &Shown,
+        moment: (Time, f64),
+        canvas: (u32, u32),
+        scene: Option<&three_d::Scene>,
+    ) -> Option<Option<GpuReady>> {
+        self.gpu_ready_inner(frame, sequence, shown, moment, canvas, scene, true)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "gpu_ready_inner adds an explicit allow_tight_roi flag for full-canvas environment map reads"
+    )]
+    fn gpu_ready_inner(
+        &self,
+        frame: &mut GpuFrame<'static>,
+        sequence: &SequencePlan,
+        shown: &Shown,
         (at, scale): (Time, f64),
         canvas: (u32, u32),
         scene: Option<&three_d::Scene>,
+        allow_tight_roi: bool,
     ) -> Option<Option<GpuReady>> {
         let plan = &shown.plan;
         let clip = &plan.clip;
@@ -2837,48 +2853,171 @@ impl Drawing {
         } else {
             (shape.size.0 as u32, shape.size.1 as u32)
         };
-        let (mut picture, mut crop, ops_tail): (GpuPicture, Option<Rect>, &[Op]) =
-            if let Some((pt_pos, delta, effect_index)) = last_posterize
-                && let seq_at = clip.sequence_time(time + delta)
-                && let Some(q_pic) =
-                    self.gpu_posterized_picture(frame, &ctx, seq_at, working, effect_index)?
-            {
-                let size = (f64::from(plan.size.0), f64::from(plan.size.1));
-                let past = shape.past.as_ref().map(frame_in);
-                let crop = if plan.letterboxed {
-                    None
-                } else {
-                    match past {
-                        Some(past) => {
-                            let whole = Rect::new(0.0, 0.0, f64::from(q_pic.w), f64::from(q_pic.h));
-                            crop_past(plan, time, past, whole)
-                        }
-                        None => crop_rect(
-                            plan,
-                            time,
-                            size,
-                            shape.source_per,
-                            (q_pic.w as usize, q_pic.h as usize),
-                        ),
-                    }
-                };
-                (q_pic, crop, &ops[pt_pos + 1..])
+        let shutter = number(&param(clip, "shutter").value_at(time));
+        let past_rect = shape.past.as_ref().map(frame_in);
+        let tall_for_border = past_rect.map_or(f64::from(plan.size.1) * shape.source_per, |p| p.h);
+        let bordered = border(plan, time, tall_for_border);
+        let reveal = shown
+            .reveal
+            .map(|(reveal, start, end)| (reveal, progress(at, start, end)));
+        let has_wipe = matches!(reveal, Some((Reveal::Wipe { .. }, _)));
+        let allow_tight = allow_tight_roi
+            && !plan.three_d
+            && !plan.letterboxed
+            && bordered.is_none()
+            && !has_wipe
+            && !(shutter.is_finite() && shutter > 0.0)
+            && last_posterize.is_none()
+            && matches!(
+                plan.source,
+                Source::Title(_) | Source::Drawn(_) | Source::Solid(_) | Source::Media { .. }
+            );
+        let mut roi_offset: Option<dod::PixelBox> = None;
+        if allow_tight {
+            let frame_box = dod::PixelBox::from_size(shape.size.0 as u32, shape.size.1 as u32);
+            let canvas_box = dod::PixelBox::from_size(canvas.0, canvas.1);
+            let (cw, ch) = output_size(sequence.width, sequence.height, scale);
+            let run = shape.past.unwrap_or_else(|| SourceRun::new(time, (cw, ch)));
+            let src_dod = self.gpu_source_dod(plan, &run, frame_box);
+            let at_past = past_rect.map_or((0.0, 0.0), |p| (p.x, p.y));
+            let mask_specs = gpu_mask_specs(
+                &plan.clip.masks,
+                (f64::from(plan.size.0), f64::from(plan.size.1)),
+                shape.source_per,
+                time,
+                at_past,
+            );
+            let masked_dod = if mask_specs.is_empty() {
+                src_dod
             } else {
-                // Media that cannot be read draws nothing, as on the CPU.
-                let Some((pic, crop)) =
-                    self.gpu_clip_input(frame, sequence, plan, at, scale, canvas, &shape)?
-                else {
-                    return Some(None);
-                };
-                (pic, crop, &ops[..])
+                src_dod.intersect(dod::mask_specs_dod(&mask_specs, frame_box))
             };
-        let source_per = shape.source_per;
-        let past = shape.past.as_ref().map(frame_in);
-        picture = self.run_gpu_ops_ctx(frame, picture, ops_tail, &ctx)?;
-        let mut to_output = shape.to_output;
-        let mut past = past;
-        let tall = past.map_or(f64::from(plan.size.1) * source_per, |past| past.h);
-        let bordered = border(plan, time, tall);
+            let dom_ops = self.gpu_domain_ops(
+                &ops,
+                sequence,
+                (at, scale),
+                canvas,
+                &shape.to_output,
+                frame_box,
+                0,
+            );
+            let pre_crop = match past_rect {
+                Some(past) => {
+                    let whole = Rect::new(0.0, 0.0, shape.size.0 as f64, shape.size.1 as f64);
+                    crop_past(plan, time, past, whole)
+                }
+                None => crop_rect(
+                    plan,
+                    time,
+                    (f64::from(plan.size.0), f64::from(plan.size.1)),
+                    shape.source_per,
+                    shape.size,
+                ),
+            };
+            let dom_plan = dod::solve_clip_domain(
+                frame_box,
+                masked_dod,
+                &dom_ops,
+                pre_crop,
+                &shape.to_output,
+                canvas_box,
+            );
+            if dom_plan.culled {
+                return Some(None);
+            }
+            roi_offset = dom_plan.tight_work_box;
+        }
+        let mut shifted_ops: Option<Vec<Op>> = None;
+        if let Some(roi) = roi_offset {
+            let mut shifted = Vec::with_capacity(ops.len());
+            let mut ok = true;
+            for op in &ops {
+                match op {
+                    Op::Effect(effect) => {
+                        if let Some(s) = effect.shifted_for_roi(roi.x0, roi.y0) {
+                            shifted.push(Op::Effect(s));
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    Op::Correct(c) => shifted.push(Op::Correct(*c)),
+                    Op::TrackMatte {
+                        track,
+                        use_luma,
+                        reverse: false,
+                    } => shifted.push(Op::TrackMatte {
+                        track: *track,
+                        use_luma: *use_luma,
+                        reverse: false,
+                    }),
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                shifted_ops = Some(shifted);
+            } else {
+                roi_offset = None;
+            }
+        }
+        let (mut picture, mut crop, ops_tail, to_output): (
+            GpuPicture,
+            Option<Rect>,
+            &[Op],
+            Affine,
+        ) = if let Some(roi) = roi_offset
+            && let Some(shifted) = shifted_ops.as_deref()
+        {
+            let Some((pic, crop)) =
+                self.gpu_clip_input_roi(frame, sequence, plan, at, scale, &shape, roi)?
+            else {
+                return Some(None);
+            };
+            let shifted_to_output = shape
+                .to_output
+                .then_apply(&Affine::translate(f64::from(roi.x0), f64::from(roi.y0)));
+            (pic, crop, shifted, shifted_to_output)
+        } else if let Some((pt_pos, delta, effect_index)) = last_posterize
+            && let seq_at = clip.sequence_time(time + delta)
+            && let Some(q_pic) =
+                self.gpu_posterized_picture(frame, &ctx, seq_at, working, effect_index)?
+        {
+            let size = (f64::from(plan.size.0), f64::from(plan.size.1));
+            let past = shape.past.as_ref().map(frame_in);
+            let crop = if plan.letterboxed {
+                None
+            } else {
+                match past {
+                    Some(past) => {
+                        let whole = Rect::new(0.0, 0.0, f64::from(q_pic.w), f64::from(q_pic.h));
+                        crop_past(plan, time, past, whole)
+                    }
+                    None => crop_rect(
+                        plan,
+                        time,
+                        size,
+                        shape.source_per,
+                        (q_pic.w as usize, q_pic.h as usize),
+                    ),
+                }
+            };
+            (q_pic, crop, &ops[pt_pos + 1..], shape.to_output)
+        } else {
+            // Media that cannot be read draws nothing, as on the CPU.
+            let Some((pic, crop)) =
+                self.gpu_clip_input(frame, sequence, plan, at, scale, canvas, &shape)?
+            else {
+                return Some(None);
+            };
+            (pic, crop, &ops[..], shape.to_output)
+        };
+        let run_ctx = OpCtx { to_output, ..ctx };
+        picture = self.run_gpu_ops_ctx(frame, picture, ops_tail, &run_ctx)?;
+        let mut to_output = to_output;
+        let mut past = past_rect;
         if let Some((width, color)) = bordered {
             let whole = Rect::new(0.0, 0.0, f64::from(picture.w), f64::from(picture.h));
             let kept = crop.unwrap_or(whole);
@@ -2904,9 +3043,6 @@ impl Drawing {
             // A wipe goes across the card.
             past = Some(card);
         }
-        let reveal = shown
-            .reveal
-            .map(|(reveal, start, end)| (reveal, progress(at, start, end)));
         if let Some((Reveal::Wipe { angle, softness }, progress)) = reveal {
             // Across its frame, wherever that is in its picture.
             picture = frame.wipe(picture, past, angle, softness, progress);
@@ -3257,6 +3393,334 @@ impl Drawing {
         )
     }
 
+    /// Conservative source Domain-of-Definition in `frame_box` source pixels.
+    fn gpu_source_dod(
+        &self,
+        plan: &ClipPlan,
+        run: &SourceRun,
+        frame_box: dod::PixelBox,
+    ) -> dod::PixelBox {
+        match &plan.source {
+            Source::Title(title) => {
+                let Some(mut rect) = title_extent(title, run.size, run.at) else {
+                    return dod::PixelBox::EMPTY;
+                };
+                rect.x += run.beyond.0 as f64;
+                rect.y += run.beyond.1 as f64;
+                dod::PixelBox::from_rect_ceil(rect)
+                    .dilate(2, 2)
+                    .clamp_to(frame_box)
+            }
+            Source::Drawn(source) => match source.id() {
+                "shape" => shape_dod(&plan.clip, run).clamp_to(frame_box),
+                "particles" => particles_dod(&plan.clip, run).clamp_to(frame_box),
+                _ => frame_box,
+            },
+            Source::Solid(color) => {
+                if color.a == 0 {
+                    dod::PixelBox::EMPTY
+                } else {
+                    frame_box
+                }
+            }
+            _ => frame_box,
+        }
+    }
+
+    /// Translate clip GPU [`Op`]s into conservative [`dod::DomainOp`] lattice transfer functions.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "DoD translation needs ops, sequence, timing, canvas, clip placement, frame box, and track recursion depth"
+    )]
+    fn gpu_domain_ops(
+        &self,
+        ops: &[Op],
+        sequence: &SequencePlan,
+        (at, scale): (Time, f64),
+        canvas: (u32, u32),
+        to_output: &Affine,
+        frame_box: dod::PixelBox,
+        depth: u8,
+    ) -> Vec<dod::DomainOp> {
+        use kerf_fx::video::instance::OpDomain;
+        ops.iter()
+            .map(|op| match op {
+                Op::Effect(effect) => match effect.domain_semantics() {
+                    OpDomain::Pointwise => dod::DomainOp::Pointwise,
+                    OpDomain::Stencil {
+                        rx,
+                        ry,
+                        repeat_edge,
+                    } => dod::DomainOp::Stencil {
+                        rx,
+                        ry,
+                        repeat_edge,
+                    },
+                    OpDomain::Crop { x0, y0, x1, y1 } => {
+                        dod::DomainOp::Crop(dod::PixelBox::new(x0, y0, x1, y1))
+                    }
+                    OpDomain::Affine { inv, rect } => dod::DomainOp::from_inverse_affine(inv, rect),
+                    OpDomain::FullFrame => dod::DomainOp::FullFrame,
+                },
+                Op::Correct(c) => {
+                    let zero_offset = c.brightness.abs() <= 1e-6
+                        && (c.contrast - 1.0).abs() <= 1e-6
+                        && c.shadows.iter().all(|v| v.abs() <= 1e-6);
+                    if zero_offset {
+                        dod::DomainOp::Pointwise
+                    } else {
+                        dod::DomainOp::FullFrame
+                    }
+                }
+                Op::TrackMatte { track, reverse, .. } => {
+                    if *reverse || *track >= sequence.tracks.len() {
+                        dod::DomainOp::TrackMatte {
+                            matte_in_clip: frame_box,
+                            reverse: *reverse,
+                        }
+                    } else {
+                        let matte_canvas =
+                            self.gpu_track_dod(sequence, *track, (at, scale), canvas, depth + 1);
+                        let matte_in_clip = if matte_canvas.is_empty() {
+                            dod::PixelBox::EMPTY
+                        } else {
+                            dod::affine_backward_box(to_output, matte_canvas, frame_box, 2)
+                                .clamp_to(frame_box)
+                        };
+                        dod::DomainOp::TrackMatte {
+                            matte_in_clip,
+                            reverse: false,
+                        }
+                    }
+                }
+                Op::Held(_)
+                | Op::Gamut(_)
+                | Op::HeldCorrect(_)
+                | Op::PosterizeTime { .. }
+                | Op::Overlay { .. }
+                | Op::MeshWarp { .. } => dod::DomainOp::FullFrame,
+            })
+            .collect()
+    }
+
+    /// Conservative canvas-space DoD of a single clip for cross-track `key.trackmatte` analysis.
+    fn gpu_clip_canvas_dod(
+        &self,
+        sequence: &SequencePlan,
+        shown: &Shown,
+        (at, scale): (Time, f64),
+        canvas: (u32, u32),
+        depth: u8,
+    ) -> dod::PixelBox {
+        let canvas_box = dod::PixelBox::from_size(canvas.0, canvas.1);
+        let plan = &shown.plan;
+        if matches!(plan.source, Source::Nothing) {
+            return dod::PixelBox::EMPTY;
+        }
+        if plan.three_d
+            || plan.letterboxed
+            || matches!(
+                plan.source,
+                Source::Adjustment | Source::Mesh | Source::Nested { .. } | Source::Sound(_)
+            )
+        {
+            return canvas_box;
+        }
+        let time = plan.clip.time_at(at);
+        let shutter = number(&param(&plan.clip, "shutter").value_at(time));
+        if shutter.is_finite() && shutter > 0.0 {
+            return canvas_box;
+        }
+        let shape = self.gpu_shape(sequence, plan, at, scale, None);
+        let Some(ops) = self.gpu_ops(sequence, plan, time, at, scale, &shape) else {
+            return canvas_box;
+        };
+        let frame_box = dod::PixelBox::from_size(shape.size.0 as u32, shape.size.1 as u32);
+        let (cw, ch) = output_size(sequence.width, sequence.height, scale);
+        let run = shape.past.unwrap_or_else(|| SourceRun::new(time, (cw, ch)));
+        let src_dod = self.gpu_source_dod(plan, &run, frame_box);
+        let mask_specs = gpu_mask_specs(
+            &plan.clip.masks,
+            (f64::from(plan.size.0), f64::from(plan.size.1)),
+            shape.source_per,
+            time,
+            (0.0, 0.0),
+        );
+        let masked_dod = if mask_specs.is_empty() {
+            src_dod
+        } else {
+            src_dod.intersect(dod::mask_specs_dod(&mask_specs, frame_box))
+        };
+        let dom_ops = self.gpu_domain_ops(
+            &ops,
+            sequence,
+            (at, scale),
+            canvas,
+            &shape.to_output,
+            frame_box,
+            depth,
+        );
+        let pre_crop = crop_rect(
+            plan,
+            time,
+            (f64::from(plan.size.0), f64::from(plan.size.1)),
+            shape.source_per,
+            shape.size,
+        );
+        let dom_plan = dod::solve_clip_domain(
+            frame_box,
+            masked_dod,
+            &dom_ops,
+            pre_crop,
+            &shape.to_output,
+            canvas_box,
+        );
+        dom_plan.canvas_dod
+    }
+
+    /// Conservative canvas-space DoD of video track `track_index` at `(at, scale)`.
+    fn gpu_track_dod(
+        &self,
+        sequence: &SequencePlan,
+        track_index: usize,
+        (at, scale): (Time, f64),
+        canvas: (u32, u32),
+        depth: u8,
+    ) -> dod::PixelBox {
+        let canvas_box = dod::PixelBox::from_size(canvas.0, canvas.1);
+        if depth >= MAX_GPU_TRACK_DEPTH {
+            return canvas_box;
+        }
+        let Some(track) = sequence.tracks.get(track_index) else {
+            return dod::PixelBox::EMPTY;
+        };
+        if self.pass == Pass::Picture && track.dips.iter().any(|dip| dip.shows(at)) {
+            return canvas_box;
+        }
+        let mut acc = dod::PixelBox::EMPTY;
+        for (index, shown) in track.shown.iter().enumerate() {
+            if !shown.shows(at) {
+                continue;
+            }
+            if track.pair_at(index, at).is_some() {
+                return canvas_box;
+            }
+            acc = acc.union(self.gpu_clip_canvas_dod(sequence, shown, (at, scale), canvas, depth));
+            if acc == canvas_box {
+                break;
+            }
+        }
+        acc.clamp_to(canvas_box)
+    }
+
+    /// Draw a clip's GPU source picture directly inside the tight working subrectangle `roi`,
+    /// shifting analytic masks and clip crop into `roi`-local pixel coordinates.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "tight-RoI clip input mirrors gpu_clip_input with an explicit source-space RoI box"
+    )]
+    fn gpu_clip_input_roi(
+        &self,
+        frame: &mut GpuFrame<'static>,
+        sequence: &SequencePlan,
+        plan: &ClipPlan,
+        at: Time,
+        scale: f64,
+        shape: &Shape,
+        roi: dod::PixelBox,
+    ) -> Option<Option<(GpuPicture, Option<Rect>)>> {
+        let time = plan.clip.time_at(at);
+        let (cw, ch) = output_size(sequence.width, sequence.height, scale);
+        let run = shape.past.unwrap_or_else(|| SourceRun::new(time, (cw, ch)));
+        let (rw, rh) = (roi.width(), roi.height());
+        let mut picture = match &plan.source {
+            Source::Title(title) => {
+                let key = title_roi_key(title, &run, roi);
+                frame.image_kept(&key, || title_on_roi(title, &run, roi))
+            }
+            Source::Solid(color) => frame.filled(rw, rh, premultiplied(*color)),
+            Source::Drawn(source) => {
+                let render_gpu = |frame: &mut GpuFrame<'static>| -> Option<GpuPicture> {
+                    match source.id() {
+                        "shape" => {
+                            let data = build_gpu_shape_roi(&plan.clip, &run, Some(roi))?;
+                            frame.draw_shape(&data)
+                        }
+                        "particles" => {
+                            let data = build_gpu_particles_roi(&plan.clip, &run, Some(roi))?;
+                            frame.draw_particles(&data)
+                        }
+                        _ => None,
+                    }
+                };
+                match drawn_key(source.id(), &plan.clip, &run) {
+                    Some(base_key) => {
+                        let key = format!("{base_key}|roi={},{},{rw}x{rh}", roi.x0, roi.y0);
+                        if let Some(pic) = frame.picture_kept(&key, render_gpu) {
+                            pic
+                        } else {
+                            let full =
+                                frame.image_kept(&base_key, || source.draw(&plan.clip, &run));
+                            let sub =
+                                frame.crop_subrect(&full, roi.x0 as u32, roi.y0 as u32, rw, rh);
+                            frame.release(full);
+                            sub
+                        }
+                    }
+                    None => {
+                        let full = frame.image(&source.draw(&plan.clip, &run));
+                        let sub = frame.crop_subrect(&full, roi.x0 as u32, roi.y0 as u32, rw, rh);
+                        frame.release(full);
+                        sub
+                    }
+                }
+            }
+            Source::Media { .. } => {
+                let Some(full) = self.gpu_source(frame, sequence, plan, time, scale, shape)? else {
+                    return Some(None);
+                };
+                if roi.x0 >= 0 && roi.y0 >= 0 && roi.x1 as u32 <= full.w && roi.y1 as u32 <= full.h
+                {
+                    let sub = frame.crop_subrect(&full, roi.x0 as u32, roi.y0 as u32, rw, rh);
+                    frame.release(full);
+                    sub
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        let size = (f64::from(plan.size.0), f64::from(plan.size.1));
+        let source_per = shape.source_per;
+        let past = shape.past.as_ref().map(frame_in);
+        let full_crop = match past {
+            Some(past) => {
+                let whole = Rect::new(0.0, 0.0, shape.size.0 as f64, shape.size.1 as f64);
+                crop_past(plan, time, past, whole)
+            }
+            None => crop_rect(plan, time, size, source_per, shape.size),
+        };
+        let crop = full_crop.map(|r| {
+            let lx0 = (r.x - f64::from(roi.x0)).clamp(0.0, f64::from(rw));
+            let ly0 = (r.y - f64::from(roi.y0)).clamp(0.0, f64::from(rh));
+            let lx1 = (r.right() - f64::from(roi.x0)).clamp(lx0, f64::from(rw));
+            let ly1 = (r.bottom() - f64::from(roi.y0)).clamp(ly0, f64::from(rh));
+            Rect::new(lx0, ly0, lx1 - lx0, ly1 - ly0)
+        });
+        let at_past = past.map_or((0.0, 0.0), |p| (p.x, p.y));
+        let specs = gpu_mask_specs(
+            &plan.clip.masks,
+            size,
+            source_per,
+            time,
+            (at_past.0 - f64::from(roi.x0), at_past.1 - f64::from(roi.y0)),
+        );
+        if !specs.is_empty() {
+            picture = frame.mask(picture, &specs)?;
+        }
+        Some(Some((picture, crop)))
+    }
+
     /// Draw a clip's GPU source picture at `at` with letterboxing or analytic clip masks applied,
     /// matching CPU [`Drawing::input`].
     #[expect(
@@ -3569,21 +4033,114 @@ fn drawn_key(source_id: &str, clip: &kerf_model::Clip, run: &SourceRun) -> Optio
     }
 }
 
+/// Tight pixel Domain-of-Definition of a `gen=shape@1` clip in source picture coordinates.
+fn shape_dod(clip: &kerf_model::Clip, run: &SourceRun) -> dod::PixelBox {
+    let (w, h) = run.picture();
+    if w == 0 || h == 0 {
+        return dod::PixelBox::EMPTY;
+    }
+    let frame_box = dod::PixelBox::from_size(w as u32, h as u32);
+    let (shape, center) = kerf_motion::shape_for_clip(clip, run);
+    let (contours, closed) = shape.contours();
+    let placed: Vec<Vec<[f32; 2]>> = contours
+        .iter()
+        .map(|contour| {
+            contour
+                .iter()
+                .map(|p| [p[0] + center[0], p[1] + center[1]])
+                .collect()
+        })
+        .collect();
+    let mut acc = dod::PixelBox::EMPTY;
+    if shape.fill.shows() && closed && placed.iter().any(|c| c.len() >= 3) {
+        let mut p_min = [f32::INFINITY; 2];
+        let mut p_max = [f32::NEG_INFINITY; 2];
+        for p in placed.iter().flatten() {
+            p_min[0] = p_min[0].min(p[0]);
+            p_min[1] = p_min[1].min(p[1]);
+            p_max[0] = p_max[0].max(p[0]);
+            p_max[1] = p_max[1].max(p[1]);
+        }
+        if p_min[0] <= p_max[0] && p_min[1] <= p_max[1] {
+            let fill_box = dod::PixelBox::from_rect_ceil(Rect::new(
+                f64::from(p_min[0]) - 1.0,
+                f64::from(p_min[1]) - 1.0,
+                f64::from(p_max[0] - p_min[0]) + 2.0,
+                f64::from(p_max[1] - p_min[1]) + 2.0,
+            ));
+            acc = acc.union(fill_box);
+        }
+    }
+    for (ab, halves) in shape.stroke_segments(&placed, closed) {
+        let reach = f64::from(halves[0].max(halves[1])) + 2.0;
+        let x0 = f64::from(ab[0].min(ab[2])) - reach;
+        let y0 = f64::from(ab[1].min(ab[3])) - reach;
+        let x1 = f64::from(ab[0].max(ab[2])) + reach;
+        let y1 = f64::from(ab[1].max(ab[3])) + reach;
+        acc = acc.union(dod::PixelBox::from_rect_ceil(Rect::new(
+            x0,
+            y0,
+            x1 - x0,
+            y1 - y0,
+        )));
+    }
+    acc.clamp_to(frame_box)
+}
+
+/// Tight pixel Domain-of-Definition of a `gen=particles@1` clip in source picture coordinates.
+fn particles_dod(clip: &kerf_model::Clip, run: &SourceRun) -> dod::PixelBox {
+    let (w, h) = run.picture();
+    if w == 0 || h == 0 {
+        return dod::PixelBox::EMPTY;
+    }
+    let frame_box = dod::PixelBox::from_size(w as u32, h as u32);
+    let emitter = kerf_motion::emitter_for_clip(clip, run);
+    let splats = emitter.alive_splats(run.at);
+    if splats.is_empty() {
+        return dod::PixelBox::EMPTY;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (pos_rad, _) in splats {
+        let reach = f64::from(pos_rad[2]) + 2.0;
+        min_x = min_x.min(f64::from(pos_rad[0]) - reach);
+        min_y = min_y.min(f64::from(pos_rad[1]) - reach);
+        max_x = max_x.max(f64::from(pos_rad[0]) + reach);
+        max_y = max_y.max(f64::from(pos_rad[1]) + reach);
+    }
+    dod::PixelBox::from_rect_ceil(Rect::new(min_x, min_y, max_x - min_x, max_y - min_y))
+        .clamp_to(frame_box)
+}
+
 /// Build Y-band-binned fill edges and 16x16 tile-binned stroke segments for GPU `gen=shape@1`
 /// rasterization, returning `None` if memory bounds are exceeded (clean CPU fallback).
 fn build_gpu_shape(
     clip: &kerf_model::Clip,
     run: &SourceRun,
 ) -> Option<kerf_gpu::motion::GpuShapeData> {
+    build_gpu_shape_roi(clip, run, None)
+}
+
+/// Build [`kerf_gpu::motion::GpuShapeData`] either for the full `run.picture()` or shifted directly
+/// into the tight RoI subrectangle `roi`.
+fn build_gpu_shape_roi(
+    clip: &kerf_model::Clip,
+    run: &SourceRun,
+    roi: Option<dod::PixelBox>,
+) -> Option<kerf_gpu::motion::GpuShapeData> {
     use kerf_gpu::motion::{GpuPaint, GpuShapeData, GpuStrokeSeg, TILE_SIZE};
     const MAX_FILL_BAND_REFS: usize = 512_000;
     const MAX_STROKE_TILE_REFS: usize = 2_000_000;
 
-    let (w, h) = run.picture();
+    let (w, h) = roi.map_or(run.picture(), |r| (r.width() as usize, r.height() as usize));
     if w == 0 || h == 0 {
         return None;
     }
-    let (shape, center) = kerf_motion::shape_for_clip(clip, run);
+    let (ox, oy) = roi.map_or((0.0f32, 0.0f32), |r| (r.x0 as f32, r.y0 as f32));
+    let (shape, raw_center) = kerf_motion::shape_for_clip(clip, run);
+    let center = [raw_center[0] - ox, raw_center[1] - oy];
     let (contours, closed) = shape.contours();
     let placed: Vec<Vec<[f32; 2]>> = contours
         .iter()
@@ -3796,13 +4353,24 @@ fn build_gpu_particles(
     clip: &kerf_model::Clip,
     run: &SourceRun,
 ) -> Option<kerf_gpu::motion::GpuParticlesData> {
+    build_gpu_particles_roi(clip, run, None)
+}
+
+/// Build [`kerf_gpu::motion::GpuParticlesData`] either for the full `run.picture()` or shifted
+/// directly into the tight RoI subrectangle `roi`.
+fn build_gpu_particles_roi(
+    clip: &kerf_model::Clip,
+    run: &SourceRun,
+    roi: Option<dod::PixelBox>,
+) -> Option<kerf_gpu::motion::GpuParticlesData> {
     use kerf_gpu::motion::{GpuParticle, GpuParticlesData, TILE_SIZE};
     const MAX_PARTICLE_TILE_REFS: usize = 4_000_000;
 
-    let (w, h) = run.picture();
+    let (w, h) = roi.map_or(run.picture(), |r| (r.width() as usize, r.height() as usize));
     if w == 0 || h == 0 {
         return None;
     }
+    let (ox, oy) = roi.map_or((0.0f32, 0.0f32), |r| (r.x0 as f32, r.y0 as f32));
     let emitter = kerf_motion::emitter_for_clip(clip, run);
     let splats = emitter.alive_splats(run.at);
     if splats.is_empty() {
@@ -3823,7 +4391,13 @@ fn build_gpu_particles(
     let mut p_tiles: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(splats.len());
     let mut total_refs = 0usize;
 
-    for (pos_rad, color) in splats {
+    for (raw_pos_rad, color) in splats {
+        let pos_rad = [
+            raw_pos_rad[0] - ox,
+            raw_pos_rad[1] - oy,
+            raw_pos_rad[2],
+            raw_pos_rad[3],
+        ];
         let reach = pos_rad[2] + 1.0;
         let x_from = (pos_rad[0] - reach).floor().clamp(0.0, w as f32) as usize;
         let x_to = (pos_rad[0] + reach).ceil().clamp(0.0, w as f32) as usize;
