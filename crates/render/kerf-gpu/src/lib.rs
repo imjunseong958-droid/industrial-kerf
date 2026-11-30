@@ -28,6 +28,7 @@ use wgpu::util::DeviceExt;
 pub mod depth;
 mod flow;
 pub mod focus;
+pub mod inpaint;
 pub mod kept;
 pub mod motion;
 pub mod pass;
@@ -121,6 +122,7 @@ pub struct Gpu {
     motion: OnceLock<Option<motion::Kernels>>,
     pass: OnceLock<Option<pass::Kernels>>,
     pyramid: OnceLock<Option<pyramid::Kernels>>,
+    inpaint: OnceLock<Option<inpaint::Kernels>>,
     mask: OnceLock<Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>>,
     kept: Mutex<kept::Store<Kept>>,
 }
@@ -988,6 +990,7 @@ impl Gpu {
             motion: OnceLock::new(),
             pass: OnceLock::new(),
             pyramid: OnceLock::new(),
+            inpaint: OnceLock::new(),
             mask: OnceLock::new(),
             kept: Mutex::new(kept::Store::new(KEPT_BYTES)),
         })
@@ -3902,6 +3905,8 @@ mod tests {
             ("motion_particles", include_str!("motion_particles.wgsl")),
             ("motion_warp", include_str!("motion_warp.wgsl")),
             ("pyramid", include_str!("pyramid.wgsl")),
+            ("poisson_mg", include_str!("poisson_mg.wgsl")),
+            ("patchmatch", include_str!("patchmatch.wgsl")),
         ] {
             let kernels = written_for_opencl(source).unwrap_or_else(|why| panic!("{name}: {why}"));
             assert!(kernels > 0, "{name} has no kernel");
@@ -5194,5 +5199,252 @@ mod tests {
             .expect("gpu hex const");
         let gpu_hc = fh.read_floats(&out_hc).expect("read hex const");
         assert_close(&gpu_hc, &constant.px, 1e-5, "svd psf premul const");
+    }
+
+    #[test]
+    fn wave6_multigrid_poisson_and_checkerboard_patchmatch_invariants() {
+        let Some(gpu) = shared() else {
+            eprintln!("no GPU; skipping wave6_multigrid_poisson_and_checkerboard_patchmatch");
+            return;
+        };
+
+        // 1. Inhomogeneous Poisson PDE `∇²u = f` on `Ω` with Dirichlet boundary `∂Ω ∪ Ω^c`:
+        //    - Monotone residual norm decay `||r_k||_2 / ||r_0||_2` across V-cycles 0..=4
+        //    - Boundary & exterior pixels untouched (`0 LSB`, bit-identical)
+        //    - Solution converges accurately to exact discrete ground truth `u*`
+        let (w, h) = (160usize, 160usize);
+        let mut exact = Image::new(w, h);
+        let mut hole = vec![false; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f32 / w as f32;
+                let fy = y as f32 / h as f32;
+                let r = 0.30
+                    + 0.40 * fx
+                    + 0.15 * fy
+                    + 0.12
+                        * (std::f32::consts::TAU * fx).sin()
+                        * (std::f32::consts::TAU * fy).sin();
+                let g = 0.25 + 0.35 * fy + 0.15 * (std::f32::consts::PI * fx).sin();
+                let b = 0.20 + 0.30 * fx + 0.20 * (std::f32::consts::PI * fy).sin();
+                let at = (y * w + x) * 4;
+                exact.px[at..at + 4].copy_from_slice(&[r, g, b, 1.0]);
+                if (40..120).contains(&x) && (40..120).contains(&y) {
+                    hole[y * w + x] = true;
+                }
+            }
+        }
+        // Compute exact discrete Laplacian `f = Δ_h u*` and zero interior in initial guess `u0`.
+        let mut rhs_img = Image::new(w, h);
+        let mut init_img = exact.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                if !hole[idx] {
+                    continue;
+                }
+                let at = idx * 4;
+                let mut sum = [0.0f32; 4];
+                let mut cnt = 0.0f32;
+                for (nx, ny) in [
+                    (x.wrapping_sub(1), y),
+                    (x + 1, y),
+                    (x, y.wrapping_sub(1)),
+                    (x, y + 1),
+                ] {
+                    if nx < w && ny < h {
+                        let na = (ny * w + nx) * 4;
+                        for c in 0..4 {
+                            sum[c] += exact.px[na + c];
+                        }
+                        cnt += 1.0;
+                    }
+                }
+                for c in 0..4 {
+                    rhs_img.px[at + c] = sum[c] - exact.px[at + c] * cnt;
+                    init_img.px[at + c] = 0.0;
+                }
+            }
+        }
+
+        let mut res_norms = Vec::with_capacity(6);
+        let mut final_u = Vec::new();
+        for v_cycles in 0..=5usize {
+            let mut f = gpu.frame();
+            let u0 = f.image(&init_img);
+            let rhs = f.image(&rhs_img);
+            let mask = f.upload_bool_mask(w as u32, h as u32, &hole);
+            let solved = f
+                .solve_poisson_multigrid(u0, Some(&rhs), &mask, v_cycles)
+                .expect("mg solve");
+            let r_pic = f
+                .poisson_residual_picture(&solved, Some(&rhs), &mask)
+                .expect("mg res");
+            let r_vals = f.read_floats(&r_pic).expect("read res");
+            let norm = r_vals
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                .sqrt();
+            res_norms.push(norm);
+            if v_cycles == 5 {
+                let mut f2 = gpu.frame();
+                let u0b = f2.image(&init_img);
+                let rhsb = f2.image(&rhs_img);
+                let maskb = f2.upload_bool_mask(w as u32, h as u32, &hole);
+                let solvedb = f2
+                    .solve_poisson_multigrid(u0b, Some(&rhsb), &maskb, 5)
+                    .expect("mg solve 5");
+                final_u = f2.read_floats(&solvedb).expect("read solved 5");
+            }
+        }
+        for k in 1..res_norms.len() {
+            assert!(
+                res_norms[k] < res_norms[k - 1],
+                "Poisson Multigrid residual did not strictly decrease at V-cycle {k}: {res_norms:?}"
+            );
+        }
+        let ratio = res_norms[5] / res_norms[0].max(1e-12);
+        assert!(
+            ratio < 5e-4,
+            "Poisson Multigrid residual ratio after 5 V-cycles too high: {ratio:.3e} ({res_norms:?})"
+        );
+        for (idx, &is_hole) in hole.iter().enumerate() {
+            let at = idx * 4;
+            if !is_hole {
+                for c in 0..4 {
+                    assert_eq!(
+                        final_u[at + c].to_bits(),
+                        exact.px[at + c].to_bits(),
+                        "Poisson Multigrid modified exterior pixel {idx} channel {c}"
+                    );
+                }
+            } else {
+                for c in 0..4 {
+                    let err = (final_u[at + c] - exact.px[at + c]).abs();
+                    assert!(
+                        err < 2e-3,
+                        "Poisson Multigrid solution error at interior pixel {idx} ch {c}: {err:.3e}"
+                    );
+                }
+            }
+        }
+
+        // 2. Checkerboard parallel GPU PatchMatch (`patchmatch_fill`):
+        //    - Exact bit-identical determinism on identical seed
+        //    - Exact 0 LSB preservation outside hole `Ω`
+        //    - Accurate repeating-texture reconstruction inside hole (`PSNR >= 24 dB`)
+        let (pw, ph) = (160usize, 128usize);
+        let mut pat = Image::new(pw, ph);
+        let mut pm_hole = vec![false; pw * ph];
+        for y in 0..ph {
+            for x in 0..pw {
+                let stripe = ((x / 8) + (y / 8)) % 2 == 0;
+                let r = if stripe { 0.78 } else { 0.22 };
+                let g = if (x % 16) < 8 { 0.65 } else { 0.18 };
+                let b = if (y % 16) < 8 { 0.55 } else { 0.24 };
+                let at = (y * pw + x) * 4;
+                pat.px[at..at + 4].copy_from_slice(&[r, g, b, 1.0]);
+                if (62..94).contains(&x) && (46..78).contains(&y) {
+                    pm_hole[y * pw + x] = true;
+                }
+            }
+        }
+        let mut corrupted = pat.clone();
+        for (idx, &is_hole) in pm_hole.iter().enumerate() {
+            if is_hole {
+                let at = idx * 4;
+                corrupted.px[at..at + 4].copy_from_slice(&[0.0, 0.95, 0.0, 1.0]);
+            }
+        }
+        let run_pm = |seed: u32| -> Vec<f32> {
+            let mut f = gpu.frame();
+            let p = f.image(&corrupted);
+            let out = f.patchmatch_fill(p, &pm_hole, 7, seed).expect("pm fill");
+            f.read_floats(&out).expect("read pm")
+        };
+        let pm_a = run_pm(42);
+        let pm_b = run_pm(42);
+        assert_eq!(pm_a.len(), pm_b.len(), "PatchMatch output length mismatch");
+        for (i, (&a, &b)) in pm_a.iter().zip(&pm_b).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "PatchMatch not deterministic at float index {i}: {a} vs {b}"
+            );
+        }
+        let mut mse = 0.0f64;
+        let mut hole_cnt = 0usize;
+        for (idx, &is_hole) in pm_hole.iter().enumerate() {
+            let at = idx * 4;
+            if !is_hole {
+                for c in 0..4 {
+                    assert_eq!(
+                        pm_a[at + c].to_bits(),
+                        corrupted.px[at + c].to_bits(),
+                        "PatchMatch modified exterior pixel {idx} ch {c}"
+                    );
+                }
+            } else {
+                for c in 0..3 {
+                    let d = f64::from(pm_a[at + c] - pat.px[at + c]);
+                    mse += d * d;
+                }
+                hole_cnt += 1;
+            }
+        }
+        mse /= (hole_cnt * 3) as f64;
+        let psnr = if mse > 1e-12 {
+            -10.0 * mse.log10()
+        } else {
+            99.0
+        };
+        assert!(
+            psnr >= 24.0,
+            "PatchMatch repeating-texture reconstruction PSNR too low: {psnr:.2} dB"
+        );
+
+        // 3. GPU `clone_stroke` and `heal_stroke` leave exterior pixels bit-identical (`0 LSB`).
+        let mut cov = vec![0.0f32; 32 * 32];
+        for y in 4..28 {
+            for x in 4..28 {
+                let d = ((x as f32 - 15.5).hypot(y as f32 - 15.5) / 12.0).clamp(0.0, 1.0);
+                cov[y * 32 + x] = 1.0 - d;
+            }
+        }
+        let spec = inpaint::GpuStrokeSpec {
+            left: 56,
+            top: 44,
+            width: 32,
+            height: 32,
+            coverage: cov,
+            from: [-32.0, -24.0],
+            opacity: 1.0,
+        };
+        for is_heal in [false, true] {
+            let mut f = gpu.frame();
+            let p = f.image(&corrupted);
+            let out = if is_heal {
+                f.heal_stroke(p, None, &spec).expect("heal")
+            } else {
+                f.clone_stroke(p, None, &spec).expect("clone")
+            };
+            let got = f.read_floats(&out).expect("read stroke");
+            for y in 0..ph {
+                for x in 0..pw {
+                    let inside = (56..88).contains(&x) && (44..76).contains(&y);
+                    if !inside {
+                        let at = (y * pw + x) * 4;
+                        for c in 0..4 {
+                            assert_eq!(
+                                got[at + c].to_bits(),
+                                corrupted.px[at + c].to_bits(),
+                                "stroke(heal={is_heal}) modified exterior ({x},{y}) ch {c}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

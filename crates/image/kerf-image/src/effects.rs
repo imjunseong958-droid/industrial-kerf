@@ -124,6 +124,137 @@ pub fn warp_triangles(
     crate::warp::moved_triangles(size, &p.chains, p.radius, p.amount)
 }
 
+/// Resolved tight-bbox brush stroke parameters for GPU `image.clone` / `image.heal`.
+#[derive(Clone, Debug)]
+pub struct StrokePlan {
+    pub left: usize,
+    pub top: usize,
+    pub width: usize,
+    pub height: usize,
+    pub coverage: Vec<f32>,
+    pub from: [f32; 2],
+    pub from_frame: i32,
+    pub opacity: f32,
+    pub auto_source: bool,
+    pub stroke: Stroke,
+}
+
+fn param_number(effect: &Effect, name: &str, at: Time) -> f64 {
+    let def = kerf_model::Catalog::builtin().fx(effect.fx.as_str());
+    effect
+        .params
+        .get(name)
+        .map(|p| p.value_at(at))
+        .or_else(|| def.and_then(|d| d.find(name)).map(|p| p.default.clone()))
+        .and_then(|v| v.as_number())
+        .unwrap_or(0.0)
+}
+
+fn param_text(effect: &Effect, name: &str, at: Time) -> Option<String> {
+    let def = kerf_model::Catalog::builtin().fx(effect.fx.as_str());
+    effect
+        .params
+        .get(name)
+        .map(|p| p.value_at(at))
+        .or_else(|| def.and_then(|d| d.find(name)).map(|p| p.default.clone()))
+        .and_then(|v| match v {
+            kerf_model::Value::Text(s) | kerf_model::Value::Enum(s) => Some(s),
+            _ => None,
+        })
+}
+
+/// Evaluate `image.clone` / `image.heal` stroke parameters and tight bounding-box coverage at `at`.
+pub fn stroke_plan((w, h): (usize, usize), effect: &Effect, at: Time) -> Option<StrokePlan> {
+    let points_text = param_text(effect, "points", at)?;
+    let raw_points = parse_points(&points_text).ok()?;
+    let (wf, hf) = (w as f64, h as f64);
+    let moved = [
+        param_number(effect, "move_x", at),
+        param_number(effect, "move_y", at),
+    ];
+    let stroke = Stroke {
+        points: raw_points
+            .into_iter()
+            .map(|p| {
+                [
+                    ((p[0] + moved[0]) * wf) as f32,
+                    ((p[1] + moved[1]) * hf) as f32,
+                ]
+            })
+            .collect(),
+        radius: (param_number(effect, "radius", at) * hf) as f32,
+        hardness: param_number(effect, "hardness", at) as f32,
+        opacity: param_number(effect, "opacity", at) as f32,
+    };
+    let cov = crate::stroke::covered(&stroke, (w, h))?;
+    let from = [
+        (param_number(effect, "from_x", at) * wf) as f32,
+        (param_number(effect, "from_y", at) * hf) as f32,
+    ];
+    let from_frame = param_number(effect, "from_frame", at).round() as i32;
+    let auto_source = from == [0.0, 0.0] && from_frame == 0;
+    Some(StrokePlan {
+        left: cov.left,
+        top: cov.top,
+        width: cov.width,
+        height: cov.height,
+        coverage: cov.values,
+        from,
+        from_frame,
+        opacity: stroke.opacity,
+        auto_source,
+        stroke,
+    })
+}
+
+/// Resolved single-frame inpainting parameters for GPU `image.fill` (`smooth` or `patches`).
+#[derive(Clone, Debug)]
+pub struct FillPlan {
+    pub hole: Vec<bool>,
+    pub smooth: bool,
+    pub patch_size: u32,
+}
+
+/// Whether `image.fill` at `at` runs on the single-frame GPU path (`smooth` or `patches`),
+/// returning `false` only for multi-frame `method=video`.
+pub fn fill_supports_gpu(effect: &Effect, at: Time) -> bool {
+    param_text(effect, "method", at).as_deref() != Some("video")
+}
+
+/// Evaluate `image.fill` mask and parameters for GPU Multigrid / PatchMatch execution.
+/// Returns `None` when the effect has no active mask coverage.
+pub fn fill_plan(
+    (w, h): (usize, usize),
+    per_source: f64,
+    masks: &[kerf_model::Mask],
+    effect: &Effect,
+    at: Time,
+) -> Option<FillPlan> {
+    let method = param_text(effect, "method", at);
+    if method.as_deref() == Some("video") {
+        return None;
+    }
+    let name = param_text(effect, "path", at)?;
+    let mut outline = masks.iter().find(|m| m.name.as_str() == name)?.clone();
+    outline.mode = MaskMode::Add;
+    let ps = per_source.max(1e-6);
+    let size = (w as f64 / ps, h as f64 / ps);
+    let flat = mask::prepare(std::slice::from_ref(&outline), size, ps, at);
+    let covered = mask::coverage(&flat, w, h)?;
+    let raw_hole: Vec<bool> = covered.iter().map(|c| *c > 0.5).collect();
+    if !raw_hole.contains(&true) {
+        return None;
+    }
+    let grow = (param_number(effect, "expand", at).max(0.0) * ps).round() as usize;
+    let hole = dilate(&raw_hole, w, h, grow);
+    let patch_size = param_number(effect, "patch", at).round().clamp(3.0, 11.0) as u32;
+    Some(FillPlan {
+        hole,
+        smooth: method.as_deref() == Some("smooth"),
+        patch_size,
+    })
+}
+
 /// What turns a point of the document, in fractions of the picture, into its pixels, moved with the
 /// picture by the effect's `move_x` and `move_y`.
 fn placing(

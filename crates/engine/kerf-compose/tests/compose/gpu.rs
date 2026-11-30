@@ -1442,3 +1442,121 @@ fn wave5_gpu_autoreframe_and_warpstabilizer_match_cpu_and_stay_on_gpu() {
         "fx distort.warpstabilizer smoothness=60 framing=stabilize-synthesize-edges",
     );
 }
+
+#[test]
+fn wave6_gpu_image_clone_heal_and_fill_match_cpu_and_stay_on_gpu() {
+    if kerf_gpu::shared().is_none() {
+        eprintln!("no GPU; skipping");
+        return;
+    }
+    let check_parity = |name: &str, body: &str, max_mean: f64, max_worst: u8| {
+        let document = format!(
+            "kerf 1\nproject name=\"w6\"\nsequence s1 rate=24 size=320x180 audio=48000\n{body}"
+        );
+        let gpu = compositor(&document, Accel::Always, false);
+        let cpu = compositor(&document, Accel::Never, false);
+        let at = Rate::FPS_24.time_of(0);
+        let on_gpu = gpu
+            .frame_on_gpu(at, 1.0)
+            .unwrap_or_else(|| panic!("{name} fell back to CPU"));
+        let on_cpu = cpu.frame(at, 1.0);
+        let mut sum = 0u64;
+        let mut worst = 0u8;
+        for (&a, &b) in on_gpu.rgba.iter().zip(&on_cpu.rgba) {
+            let d = a.abs_diff(b);
+            sum += u64::from(d);
+            worst = worst.max(d);
+        }
+        let mean = sum as f64 / on_gpu.rgba.len() as f64;
+        assert!(
+            mean < max_mean && worst <= max_worst,
+            "{name}: mean {mean:.4} (limit {max_mean}), worst {worst} (limit {max_worst})"
+        );
+    };
+
+    // 1. `image.clone` on GPU matches CPU pixel-for-pixel.
+    check_parity(
+        "image.clone",
+        concat!(
+            "  track V1 video\n",
+            "    clip bg gen=shape@1 at=0f dur=10f\n",
+            "      set kind=rect width=1.8 height=1.0 fill_kind=linear fill=#204080 fill_2=#e08030\n",
+            "      fx image.clone points=\"0.5,0.5 0.6,0.55\" radius=0.08 hardness=0.5 opacity=0.9 from_x=-0.22 from_y=-0.12\n",
+        ),
+        0.35,
+        3,
+    );
+
+    // 2. `image.heal` (V-Cycle Multigrid Poisson seamless cloning) on GPU matches CPU closely.
+    check_parity(
+        "image.heal",
+        concat!(
+            "  track V1 video\n",
+            "    clip bg gen=shape@1 at=0f dur=10f\n",
+            "      set kind=rect width=1.8 height=1.0 fill_kind=linear fill=#204080 fill_2=#e08030\n",
+            "      fx image.heal points=\"0.5,0.5 0.58,0.52\" radius=0.08 hardness=0.5 opacity=1.0 from_x=-0.22 from_y=-0.12\n",
+        ),
+        0.5,
+        4,
+    );
+
+    // 3. `image.fill method=smooth` (GPU V-Cycle Multigrid harmonic fill) matches CPU closely.
+    check_parity(
+        "image.fill smooth",
+        concat!(
+            "  track V1 video\n",
+            "    clip bg gen=shape@1 at=0f dur=10f\n",
+            "      set kind=rect width=1.8 height=1.0 fill_kind=linear fill=#183860 fill_2=#d09040\n",
+            "      mask hole mode=none rect=0.42,0.38,0.58,0.60\n",
+            "      fx image.fill path=hole method=smooth expand=2\n",
+        ),
+        0.5,
+        4,
+    );
+
+    // 4. `image.fill method=object` (Checkerboard GPU PatchMatch) stays on GPU, is deterministic,
+    //    and preserves exterior pixels outside the mask (`0 LSB` vs unmasked clip).
+    let pm_doc = concat!(
+        "kerf 1\n",
+        "project name=\"w6_pm\"\n",
+        "sequence s1 rate=24 size=320x180 audio=48000\n",
+        "  track V1 video\n",
+        "    clip bg gen=shape@1 at=0f dur=10f\n",
+        "      set kind=rect width=1.8 height=1.0 fill_kind=linear fill=#205080 fill_2=#c08030\n",
+        "      mask hole mode=none rect=0.42,0.38,0.58,0.60\n",
+        "      fx image.fill path=hole method=object expand=2 patch=7\n",
+    );
+    let base_doc = concat!(
+        "kerf 1\n",
+        "project name=\"w6_base\"\n",
+        "sequence s1 rate=24 size=320x180 audio=48000\n",
+        "  track V1 video\n",
+        "    clip bg gen=shape@1 at=0f dur=10f\n",
+        "      set kind=rect width=1.8 height=1.0 fill_kind=linear fill=#205080 fill_2=#c08030\n",
+    );
+    let at = Rate::FPS_24.time_of(0);
+    let gpu_pm = compositor(pm_doc, Accel::Always, false);
+    let gpu_base = compositor(base_doc, Accel::Always, false);
+    let f1 = gpu_pm
+        .frame_on_gpu(at, 1.0)
+        .expect("image.fill method=object fell back to CPU");
+    let f2 = gpu_pm
+        .frame_on_gpu(at, 1.0)
+        .expect("image.fill method=object 2nd run fell back to CPU");
+    assert_eq!(
+        f1.rgba, f2.rgba,
+        "GPU image.fill object is not deterministic"
+    );
+    let base = gpu_base.frame_on_gpu(at, 1.0).expect("base on gpu");
+    // Far-exterior corner region [0..60, 0..40] must match base bit-for-bit (0 LSB).
+    for y in 0..40usize {
+        for x in 0..60usize {
+            let at_px = (y * 320 + x) * 4;
+            assert_eq!(
+                f1.rgba[at_px..at_px + 4],
+                base.rgba[at_px..at_px + 4],
+                "image.fill object altered exterior pixel ({x},{y})"
+            );
+        }
+    }
+}

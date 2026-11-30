@@ -184,6 +184,25 @@ enum Op {
         at: Time,
         per_source: f64,
     },
+    /// GPU Clone Stroke (`image.clone`): tight-bbox bilinear stamp without CPU round-trip.
+    ImageClone {
+        effect: kerf_model::Effect,
+        at: Time,
+        effect_index: usize,
+    },
+    /// GPU Heal Stroke (`image.heal`): tight-bbox V-Cycle Geometric Multigrid Poisson cloning.
+    ImageHeal {
+        effect: kerf_model::Effect,
+        at: Time,
+        effect_index: usize,
+    },
+    /// GPU Fill Area (`image.fill` `smooth` Multigrid Laplace or `object` Checkerboard PatchMatch).
+    ImageFill {
+        effect: kerf_model::Effect,
+        at: Time,
+        per_source: f64,
+        seed: u32,
+    },
 }
 
 /// Execution context for GPU ops that sample another track (`TrackMatte`) or another clip moment
@@ -1363,6 +1382,44 @@ impl Drawing {
                 ops.push(Op::MeshWarp {
                     effect: effect.clone(),
                     at: time,
+                });
+                continue;
+            }
+            if effect.fx.as_str() == "image.clone" {
+                if let Some(plan) = kerf_image::stroke_plan(shape.size, effect, time) {
+                    if plan.auto_source {
+                        return None;
+                    }
+                    ops.push(Op::ImageClone {
+                        effect: effect.clone(),
+                        at: time,
+                        effect_index: index,
+                    });
+                }
+                continue;
+            }
+            if effect.fx.as_str() == "image.heal" {
+                if let Some(plan) = kerf_image::stroke_plan(shape.size, effect, time) {
+                    if plan.auto_source {
+                        return None;
+                    }
+                    ops.push(Op::ImageHeal {
+                        effect: effect.clone(),
+                        at: time,
+                        effect_index: index,
+                    });
+                }
+                continue;
+            }
+            if effect.fx.as_str() == "image.fill" {
+                if !kerf_image::fill_supports_gpu(effect, time) {
+                    return None;
+                }
+                ops.push(Op::ImageFill {
+                    effect: effect.clone(),
+                    at: time,
+                    per_source: shape.per_source,
+                    seed: kerf_core::raster::seed(plan.clip.id.as_str()).wrapping_add(index as u32),
                 });
                 continue;
             }
@@ -3510,7 +3567,10 @@ impl Drawing {
                 | Op::PosterizeTime { .. }
                 | Op::Overlay { .. }
                 | Op::MeshWarp { .. }
-                | Op::TemporalWarp { .. } => dod::DomainOp::FullFrame,
+                | Op::TemporalWarp { .. }
+                | Op::ImageClone { .. }
+                | Op::ImageHeal { .. }
+                | Op::ImageFill { .. } => dod::DomainOp::FullFrame,
             })
             .collect()
     }
@@ -4011,6 +4071,126 @@ impl Drawing {
                             }
                             None => picture,
                         }
+                    }
+                }
+                Op::ImageClone {
+                    effect,
+                    at,
+                    effect_index,
+                } => {
+                    match kerf_image::stroke_plan(
+                        (picture.w as usize, picture.h as usize),
+                        effect,
+                        *at,
+                    ) {
+                        Some(plan) if !plan.auto_source => {
+                            let other = if plan.from_frame != 0 && !ctx.nested {
+                                let fps = ctx.sequence.rate.fps().max(1.0);
+                                let frame_sec = 1.0 / fps;
+                                let last = (ctx.plan.clip.duration.seconds() - frame_sec).max(0.0);
+                                let t_sec = (at.seconds() + f64::from(plan.from_frame) * frame_sec)
+                                    .clamp(0.0, last);
+                                Time::from_seconds(t_sec).and_then(|clip_t| {
+                                    let seq_t = ctx.plan.clip.sequence_time(clip_t);
+                                    self.gpu_posterized_picture(
+                                        frame,
+                                        ctx,
+                                        seq_t,
+                                        (picture.w, picture.h),
+                                        *effect_index,
+                                    )
+                                    .flatten()
+                                })
+                            } else {
+                                None
+                            };
+                            let spec = kerf_gpu::inpaint::GpuStrokeSpec {
+                                left: plan.left as u32,
+                                top: plan.top as u32,
+                                width: plan.width as u32,
+                                height: plan.height as u32,
+                                coverage: plan.coverage,
+                                from: plan.from,
+                                opacity: plan.opacity,
+                            };
+                            let out = frame.clone_stroke(picture, other.as_ref(), &spec)?;
+                            if let Some(pic) = other {
+                                frame.release(pic);
+                            }
+                            out
+                        }
+                        _ => picture,
+                    }
+                }
+                Op::ImageHeal {
+                    effect,
+                    at,
+                    effect_index,
+                } => {
+                    match kerf_image::stroke_plan(
+                        (picture.w as usize, picture.h as usize),
+                        effect,
+                        *at,
+                    ) {
+                        Some(plan) if !plan.auto_source => {
+                            let other = if plan.from_frame != 0 && !ctx.nested {
+                                let fps = ctx.sequence.rate.fps().max(1.0);
+                                let frame_sec = 1.0 / fps;
+                                let last = (ctx.plan.clip.duration.seconds() - frame_sec).max(0.0);
+                                let t_sec = (at.seconds() + f64::from(plan.from_frame) * frame_sec)
+                                    .clamp(0.0, last);
+                                Time::from_seconds(t_sec).and_then(|clip_t| {
+                                    let seq_t = ctx.plan.clip.sequence_time(clip_t);
+                                    self.gpu_posterized_picture(
+                                        frame,
+                                        ctx,
+                                        seq_t,
+                                        (picture.w, picture.h),
+                                        *effect_index,
+                                    )
+                                    .flatten()
+                                })
+                            } else {
+                                None
+                            };
+                            let spec = kerf_gpu::inpaint::GpuStrokeSpec {
+                                left: plan.left as u32,
+                                top: plan.top as u32,
+                                width: plan.width as u32,
+                                height: plan.height as u32,
+                                coverage: plan.coverage,
+                                from: plan.from,
+                                opacity: plan.opacity,
+                            };
+                            let out = frame.heal_stroke(picture, other.as_ref(), &spec)?;
+                            if let Some(pic) = other {
+                                frame.release(pic);
+                            }
+                            out
+                        }
+                        _ => picture,
+                    }
+                }
+                Op::ImageFill {
+                    effect,
+                    at,
+                    per_source,
+                    seed,
+                } => {
+                    match kerf_image::fill_plan(
+                        (picture.w as usize, picture.h as usize),
+                        *per_source,
+                        &ctx.plan.clip.masks,
+                        effect,
+                        *at,
+                    ) {
+                        Some(plan) if plan.smooth => {
+                            frame.smooth_fill_gpu(picture, &plan.hole, 4)?
+                        }
+                        Some(plan) => {
+                            frame.patchmatch_fill(picture, &plan.hole, plan.patch_size, *seed)?
+                        }
+                        None => picture,
                     }
                 }
             };

@@ -19,12 +19,12 @@ pub struct Stroke {
 }
 
 /// How much of the pixels in a rectangle of the picture a stroke covers.
-struct Covered {
-    left: usize,
-    top: usize,
-    width: usize,
-    height: usize,
-    values: Vec<f32>,
+pub struct Covered {
+    pub left: usize,
+    pub top: usize,
+    pub width: usize,
+    pub height: usize,
+    pub values: Vec<f32>,
 }
 
 /// How far (`x`, `y`) is from the line from `a` to `b`.
@@ -39,7 +39,7 @@ fn distance_to(a: [f32; 2], b: [f32; 2], x: f32, y: f32) -> f32 {
     (x - a[0] - t * dx).hypot(y - a[1] - t * dy)
 }
 
-fn covered(stroke: &Stroke, (w, h): (usize, usize)) -> Option<Covered> {
+pub fn covered(stroke: &Stroke, (w, h): (usize, usize)) -> Option<Covered> {
     if stroke.points.is_empty() || stroke.radius <= 0.0 || w == 0 || h == 0 {
         return None;
     }
