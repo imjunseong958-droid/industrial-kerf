@@ -61,6 +61,7 @@ struct Caster {
 @group(1) @binding(0) var<storage, read> raster_tris: array<f32>;
 @group(1) @binding(1) var<storage, read> raster_heads: array<u32>;
 @group(1) @binding(2) var<storage, read> raster_nodes: array<u32>;
+@group(1) @binding(3) var<storage, read> raster_tex: array<u32>;
 
 const RAYS: u32 = 32u;
 const MOST_STEPS: u32 = 1024u;
@@ -1084,11 +1085,85 @@ fn canon_edge(px: f32, py: f32, qx: f32, qy: f32, sx: f32, sy: f32) -> f32 {
     return -((px - qx) * (sy - qy) - (py - qy) * (sx - qx));
 }
 
-// Unified GPU compute 2x2 MSAA 3D mesh rasterizer + direct lighting, hard/soft BVH shadows, and
-// environment IBL. Reads lock-free 16x16 tile lists built by `raster_bin.wgsl`, shading single-mesh
-// interior pixels once and multi-mesh silhouette pixels per distinct clip subsample so an entire
-// multi-mesh 3D scene (e.g. 53 solids) resolves into ONE single GPU layer with zero CPU
-// rasterization and zero G-buffer upload.
+fn raster_srgb1(u8_val: u32) -> f32 {
+    let c = f32(u8_val) / 255.0;
+    if c <= 0.04045 {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn raster_decode_texel(packed: u32) -> vec3<f32> {
+    return vec3(
+        raster_srgb1(packed & 255u),
+        raster_srgb1((packed >> 8u) & 255u),
+        raster_srgb1((packed >> 16u) & 255u),
+    );
+}
+
+fn raster_wrap(at: i32, size: i32, mode: u32) -> i32 {
+    if mode == 2u {
+        return clamp(at, 0, size - 1);
+    }
+    if mode == 1u {
+        let twice_sz = size * 2;
+        var t = at % twice_sz;
+        if t < 0 {
+            t += twice_sz;
+        }
+        return select(twice_sz - 1 - t, t, t < size);
+    }
+    var r = at % size;
+    if r < 0 {
+        r += size;
+    }
+    return r;
+}
+
+fn raster_sample_level(entry: u32, u_coord: f32, v_coord: f32, wrap_u: u32, wrap_v: u32) -> vec3<f32> {
+    let off = raster_tex[entry * 4u];
+    let w = i32(raster_tex[entry * 4u + 1u]);
+    let h = i32(raster_tex[entry * 4u + 2u]);
+    let x = u_coord * f32(w) - 0.5;
+    let y = v_coord * f32(h) - 0.5;
+    let fl_x = floor(x);
+    let fl_y = floor(y);
+    let rs = x - fl_x;
+    let bs = y - fl_y;
+    let left = i32(fl_x);
+    let top = i32(fl_y);
+    let c0 = raster_wrap(left, w, wrap_u);
+    let c1 = raster_wrap(left + 1, w, wrap_u);
+    let r0 = raster_wrap(top, h, wrap_v);
+    let r1 = raster_wrap(top + 1, h, wrap_v);
+    let a = raster_decode_texel(raster_tex[off + u32(r0 * w + c0)]);
+    let b = raster_decode_texel(raster_tex[off + u32(r0 * w + c1)]);
+    let c = raster_decode_texel(raster_tex[off + u32(r1 * w + c0)]);
+    let d = raster_decode_texel(raster_tex[off + u32(r1 * w + c1)]);
+    let upper = a + (b - a) * rs;
+    let lower = c + (d - c) * rs;
+    return upper + (lower - upper) * bs;
+}
+
+fn raster_sample_tex(first_level: u32, uv: vec2<f32>, lod_in: f32, wrap_bits: u32) -> vec3<f32> {
+    let max_lvl = raster_tex[first_level * 4u + 3u];
+    let lod = clamp(lod_in, 0.0, f32(max_lvl));
+    let finer = u32(floor(lod));
+    let share = lod - f32(finer);
+    let wrap_u = wrap_bits & 3u;
+    let wrap_v = (wrap_bits >> 2u) & 3u;
+    let fine = raster_sample_level(first_level + finer, uv.x, uv.y, wrap_u, wrap_v);
+    if share <= 0.0 || finer >= max_lvl {
+        return fine;
+    }
+    let coarse = raster_sample_level(first_level + finer + 1u, uv.x, uv.y, wrap_u, wrap_v);
+    return fine + (coarse - fine) * share;
+}
+
+// Unified GPU compute 2x2 MSAA 3D mesh rasterizer + direct lighting, hard/soft BVH shadows,
+// environment IBL, and unlit glTF vertex-color / mipmapped albedo textures. Reads lock-free
+// 16x16 tile lists built by `raster_bin.wgsl`, shading flat interior pixels once and
+// multi-mesh silhouettes / textured pixels per subsample.
 @compute @workgroup_size(16, 16)
 fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= u.size.x || id.y >= u.size.y {
@@ -1201,24 +1276,32 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     let inv_focal = 1.0 / max(scene.right.w, 1e-12);
+    let has_albedo = stride == 40u || stride == 52u;
+    let albedo_off = select(24u, 36u, stride == 52u);
+    let first_own = (u32(raster_tris[first_tri * stride + 21u] + 0.5) & 1u) != 0u;
+    let shade_once = same_tri && !(first_own && has_albedo);
 
     // Unified shading loop with ONE single `lit()` call site and dynamic iteration bound
-    // (`1` when all hit subsamples share one triangle — >95% of pixels — and `4` with per-triangle
-    // reuse on triangle creases and multi-mesh silhouettes). Matches CPU `mesh::draw` subsample
-    // shading exactly without averaging normals across distinct triangles before `max(N·L, 0)`,
-    // and keeps shader IR compact so software Vulkan (llvmpipe) JITs cleanly.
+    // (`1` when all hit subsamples share one flat-albedo triangle — >95% of lit pixels — and `4`
+    // for triangle creases, multi-mesh silhouettes, and textured/vertex-colored glTF surfaces
+    // whose own albedo varies across subsamples). Matches CPU `mesh::draw` subsample shading
+    // exactly while keeping shader IR compact so software Vulkan (llvmpipe) JITs cleanly.
     var rgb = vec3(0.0);
     var shaded = array<vec3<f32>, 4>(vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
-    let shade_iters = select(4u, 1u, same_tri);
-    let weight = select(0.25, f32(hits) * 0.25, same_tri);
+    let shade_iters = select(4u, 1u, shade_once);
+    let weight = select(0.25, f32(hits) * 0.25, shade_once);
     for (var iter = 0u; iter < shade_iters; iter++) {
-        let s = select(iter, first_s, same_tri);
+        let s = select(iter, first_s, shade_once);
         let ti = best_tri[s];
         if ti == 0xffffffffu {
             continue;
         }
+        let base = ti * stride;
+        let tag = u32(raster_tris[base + 21u] + 0.5);
+        let clip_id = tag >> 1u;
+        let is_own = (tag & 1u) != 0u;
         var reused = false;
-        if !same_tri {
+        if !shade_once && !(is_own && has_albedo) {
             for (var prev = 0u; prev < s; prev++) {
                 if best_tri[prev] == ti {
                     shaded[s] = shaded[prev];
@@ -1231,31 +1314,49 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
             rgb += shaded[s] * weight;
             continue;
         }
-        let base = ti * stride;
-        let tag = u32(raster_tris[base + 21u] + 0.5);
-        let clip_id = tag >> 1u;
-        let is_own = (tag & 1u) != 0u;
-        var col = vec3(
-            raster_tris[base + 18u],
-            raster_tris[base + 19u],
-            raster_tris[base + 20u],
-        );
-        if scene.counts.x > 0u && !is_own {
+        var col: vec3<f32>;
+        if is_own && has_albedo {
             let b0 = best_b0[s];
             let b1 = best_b1[s];
             let b2 = 1.0 - b0 - b1;
-            let n0 = vec3(raster_tris[base + 9u], raster_tris[base + 10u], raster_tris[base + 11u]);
-            let n1 = vec3(raster_tris[base + 12u], raster_tris[base + 13u], raster_tris[base + 14u]);
-            let n2 = vec3(raster_tris[base + 15u], raster_tris[base + 16u], raster_tris[base + 17u]);
-            var n = unit(n0 * b0 + n1 * b1 + n2 * b2);
-            let ray_s = scene.right.xyz * (sub_x[s] * 0.5 - scene.down.w)
-                + scene.down.xyz * (sub_y[s] * 0.5 - scene.forward.w)
-                + scene.forward.xyz * scene.right.w;
-            let hit_s = ray_s * (best_z[s] * inv_focal);
-            if dot(-hit_s, n) < 0.0 {
-                n = -n;
+            let ab = base + albedo_off;
+            let vc0 = vec3(raster_tris[ab], raster_tris[ab + 1u], raster_tris[ab + 2u]);
+            let vc1 = vec3(raster_tris[ab + 3u], raster_tris[ab + 4u], raster_tris[ab + 5u]);
+            let vc2 = vec3(raster_tris[ab + 6u], raster_tris[ab + 7u], raster_tris[ab + 8u]);
+            col = vc0 * b0 + vc1 * b1 + vc2 * b2;
+            let tex_plus_1 = u32(raster_tris[base + 18u] + 0.5);
+            if tex_plus_1 > 0u {
+                let uv0 = vec2(raster_tris[ab + 9u], raster_tris[ab + 10u]);
+                let uv1 = vec2(raster_tris[ab + 11u], raster_tris[ab + 12u]);
+                let uv2 = vec2(raster_tris[ab + 13u], raster_tris[ab + 14u]);
+                let uv = uv0 * b0 + uv1 * b1 + uv2 * b2;
+                let lod = raster_tris[ab + 15u];
+                let wrap_bits = u32(raster_tris[base + 19u] + 0.5);
+                col = col * raster_sample_tex(tex_plus_1 - 1u, uv, lod, wrap_bits);
             }
-            col = col * lit(hit_s, n, true, clip_id);
+        } else {
+            col = vec3(
+                raster_tris[base + 18u],
+                raster_tris[base + 19u],
+                raster_tris[base + 20u],
+            );
+            if scene.counts.x > 0u && !is_own {
+                let b0 = best_b0[s];
+                let b1 = best_b1[s];
+                let b2 = 1.0 - b0 - b1;
+                let n0 = vec3(raster_tris[base + 9u], raster_tris[base + 10u], raster_tris[base + 11u]);
+                let n1 = vec3(raster_tris[base + 12u], raster_tris[base + 13u], raster_tris[base + 14u]);
+                let n2 = vec3(raster_tris[base + 15u], raster_tris[base + 16u], raster_tris[base + 17u]);
+                var n = unit(n0 * b0 + n1 * b1 + n2 * b2);
+                let ray_s = scene.right.xyz * (sub_x[s] * 0.5 - scene.down.w)
+                    + scene.down.xyz * (sub_y[s] * 0.5 - scene.forward.w)
+                    + scene.forward.xyz * scene.right.w;
+                let hit_s = ray_s * (best_z[s] * inv_focal);
+                if dot(-hit_s, n) < 0.0 {
+                    n = -n;
+                }
+                col = col * lit(hit_s, n, true, clip_id);
+            }
         }
         shaded[s] = col;
         rgb += col * weight;

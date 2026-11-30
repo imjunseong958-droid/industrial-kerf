@@ -2312,37 +2312,71 @@ pub(in crate::draw) fn draw_gbuffer_bins(
         .collect()
 }
 
+/// Packed mipmapped RGB8 texture atlas attached to [`PackedMeshTris`] when any batched glTF mesh
+/// carries albedo textures. Single-glTF scenes share the cached `Arc<GpuTextureAtlas>` directly
+/// with zero CPU copy and GPU buffer reuse across frames.
+pub(in crate::draw) enum PackedRasterTextures {
+    Single(Arc<super::gltf::GpuTextureAtlas>),
+    Merged(Vec<u32>),
+}
+
+impl PackedRasterTextures {
+    pub fn words(&self) -> &[u32] {
+        match self {
+            Self::Single(atlas) => &atlas.words,
+            Self::Merged(words) => words,
+        }
+    }
+
+    pub fn cache_key(&self) -> u64 {
+        match self {
+            Self::Single(atlas) => atlas.cache_key,
+            Self::Merged(_) => 0,
+        }
+    }
+}
+
 /// Projected 3D triangles packed for lock-free GPU 16×16 tile binning (`kerf_gpu::depth::bin_meshes`).
 pub(in crate::draw) struct PackedMeshTris {
     /// Flat `f32` triangle stream (`stride` floats per triangle).
     pub tris: Vec<f32>,
-    /// Floats per triangle (`RASTER_STRIDE` or `RASTER_MOTION_STRIDE`).
+    /// Floats per triangle (`RASTER_STRIDE`, `RASTER_MOTION_STRIDE`, `RASTER_ALBEDO_STRIDE`, or
+    /// `RASTER_ALBEDO_MOTION_STRIDE`).
     pub stride: u32,
     /// Exact upper bound on tile-triangle overlap nodes so `raster_bin` cannot overflow.
     pub max_nodes: u32,
+    /// Optional packed mipmapped albedo textures for textured glTF parts in this batch.
+    pub textures: Option<PackedRasterTextures>,
 }
 
 /// True when `plan`'s mesh can be rasterized directly on the GPU compute rasterizer.
 ///
-/// For `Pass::Picture` (`require_flat_albedo = true`), all procedural solids (`box`, `ball`,
-/// `cylinder`) and untextured flat-colored glTF meshes qualify; textured/vertex-colored glTFs
-/// use `draw_gbuffer_bins`. For AI guide passes (`Ids`, `Depth`, `Relative`, `Normals`, `Motion`),
-/// `require_flat_albedo = false` so ALL meshes rasterize directly on GPU.
+/// All procedural solids (`box`, `ball`, `cylinder`), flat-colored glTFs, vertex-colored glTFs,
+/// and mipmapped textured glTFs qualify for GPU rasterization across both `Pass::Picture` and all
+/// AI guide passes, falling back to CPU `draw_gbuffer_bins` only if a glTF's packed texture atlas
+/// exceeds `max_storage_bytes` (`device.limits().max_storage_buffer_binding_size`).
 pub(in crate::draw) fn can_gpu_raster(
     plan: &ClipPlan,
     at: Time,
-    require_flat_albedo: bool,
+    require_textures_fit: bool,
+    max_storage_bytes: u64,
 ) -> bool {
-    if !require_flat_albedo {
+    if !require_textures_fit {
         return true;
     }
     let mesh = Mesh::of(&plan.clip, at);
-    mesh.file.is_none() || mesh.parts.iter().all(|part| !part.own)
+    let Some(file) = &mesh.file else {
+        return true;
+    };
+    if !mesh.parts.iter().any(|part| part.texture.is_some()) {
+        return true;
+    }
+    (file.gpu_textures().words.len() as u64).saturating_mul(4) <= max_storage_bytes
 }
 
 /// Project, near-plane clip, orient, and pack one or more 3D meshes into a single compact GPU
-/// triangle stream (`RASTER_STRIDE = 24` floats/tri, or `RASTER_MOTION_STRIDE = 36` when
-/// `next_motion` supplies next-frame camera & placements for `Pass::Motion`).
+/// triangle stream (`RASTER_STRIDE = 24`, `RASTER_MOTION_STRIDE = 36`, `RASTER_ALBEDO_STRIDE = 40`,
+/// or `RASTER_ALBEDO_MOTION_STRIDE = 52`), along with any packed mipmapped glTF albedo textures.
 ///
 /// Invariant: `max_nodes` equals the exact sum of clamped 16×16 tile AABB areas across all
 /// emitted triangles, guaranteeing `raster_bin` never drops a triangle due to pool exhaustion.
@@ -2352,18 +2386,98 @@ pub(in crate::draw) fn pack_gpu_tris(
     (w, h): (usize, usize),
     next_motion: Option<(&Scene, &[Placement])>,
 ) -> PackedMeshTris {
-    let stride = if next_motion.is_some() {
-        kerf_gpu::depth::RASTER_MOTION_STRIDE
-    } else {
-        kerf_gpu::depth::RASTER_STRIDE
-    };
+    let has_motion = next_motion.is_some();
     if specs.is_empty() || w == 0 || h == 0 {
+        let stride = if has_motion {
+            kerf_gpu::depth::RASTER_MOTION_STRIDE
+        } else {
+            kerf_gpu::depth::RASTER_STRIDE
+        };
         return PackedMeshTris {
             tris: Vec::new(),
             stride,
             max_nodes: 0,
+            textures: None,
         };
     }
+
+    let moments: Vec<(Mesh, Affine3, Vec<Vector>)> = specs
+        .par_iter()
+        .map(|(plan, placement, _)| at_moment(scene, plan, placement))
+        .collect();
+    let has_own = moments
+        .iter()
+        .any(|(mesh, _, _)| mesh.parts.iter().any(|part| part.own));
+    let stride = match (has_own, has_motion) {
+        (false, false) => kerf_gpu::depth::RASTER_STRIDE,
+        (false, true) => kerf_gpu::depth::RASTER_MOTION_STRIDE,
+        (true, false) => kerf_gpu::depth::RASTER_ALBEDO_STRIDE,
+        (true, true) => kerf_gpu::depth::RASTER_ALBEDO_MOTION_STRIDE,
+    };
+
+    // Collect distinct textured glTF atlases across the batch. Single-glTF scenes share the cached
+    // `Arc<GpuTextureAtlas>` directly with zero CPU copy; multi-glTF batches merge cleanly.
+    let mut unique_atlases: Vec<Arc<super::gltf::GpuTextureAtlas>> = Vec::new();
+    let mut spec_atlas_idx: Vec<Option<usize>> = vec![None; moments.len()];
+    if has_own {
+        for (i, (mesh, _, _)) in moments.iter().enumerate() {
+            if !mesh.parts.iter().any(|part| part.texture.is_some()) {
+                continue;
+            }
+            let Some(file) = &mesh.file else {
+                continue;
+            };
+            let atlas = file.gpu_textures();
+            if atlas.words.is_empty() {
+                continue;
+            }
+            let pos = if let Some(pos) = unique_atlases
+                .iter()
+                .position(|a| a.cache_key == atlas.cache_key && atlas.cache_key != 0)
+            {
+                pos
+            } else {
+                unique_atlases.push(atlas.clone());
+                unique_atlases.len() - 1
+            };
+            spec_atlas_idx[i] = Some(pos);
+        }
+    }
+    let mut atlas_level_base: Vec<u32> = Vec::with_capacity(unique_atlases.len());
+    let textures = match unique_atlases.len() {
+        0 => None,
+        1 => {
+            atlas_level_base.push(0);
+            Some(PackedRasterTextures::Single(unique_atlases[0].clone()))
+        }
+        _ => {
+            let total_meta_words: usize = unique_atlases.iter().map(|a| a.meta_words).sum();
+            let total_texel_words: usize = unique_atlases
+                .iter()
+                .map(|a| a.words.len() - a.meta_words)
+                .sum();
+            let mut merged = Vec::with_capacity(total_meta_words + total_texel_words);
+            let mut running_meta = 0u32;
+            let mut running_texel = total_meta_words as u32;
+            for atlas in &unique_atlases {
+                atlas_level_base.push(running_meta / 4);
+                let old_meta = atlas.meta_words as u32;
+                for entry in atlas.words[..atlas.meta_words].as_chunks::<4>().0 {
+                    merged.push((entry[0] - old_meta) + running_texel);
+                    merged.push(entry[1]);
+                    merged.push(entry[2]);
+                    merged.push(entry[3]);
+                }
+                running_meta += old_meta;
+                running_texel += (atlas.words.len() - atlas.meta_words) as u32;
+            }
+            for atlas in &unique_atlases {
+                merged.extend_from_slice(&atlas.words[atlas.meta_words..]);
+            }
+            Some(PackedRasterTextures::Merged(merged))
+        }
+    };
+
     let near = NEAR * scene.camera.height;
     let sub_w = (w * SAMPLES) as f64;
     let sub_h = (h * SAMPLES) as f64;
@@ -2378,196 +2492,311 @@ pub(in crate::draw) fn pack_gpu_tris(
 
     let chunks: Vec<(Vec<f32>, u64)> = specs
         .par_iter()
+        .zip(moments.par_iter())
         .enumerate()
-        .map(|(spec_i, (plan, placement, clip_id))| {
-            let (mesh, space, points) = at_moment(scene, plan, placement);
-            let ways = [space.x, space.y, space.z];
-            let normals: Vec<Vector> = mesh
-                .normals
-                .iter()
-                .map(|normal| {
-                    let along = |axis: usize| {
-                        times(
-                            ways[axis],
-                            normal[axis] / dot(ways[axis], ways[axis]).max(1e-18),
-                        )
-                    };
-                    unit(add(add(along(0), along(1)), along(2)))
-                })
-                .collect();
-            let seen: Vec<Vector> = points
-                .iter()
-                .map(|point| {
-                    let from = minus(*point, scene.camera.eye);
-                    [
-                        dot(from, scene.camera.right),
-                        dot(from, scene.camera.down),
-                        dot(from, scene.camera.forward),
-                    ]
-                })
-                .collect();
-            let later_seen: Option<Vec<Vector>> = next_motion.and_then(|(next, placements)| {
-                let (_, _, later) = at_moment(next, plan, &placements[spec_i]);
-                (later.len() == points.len()).then(|| {
-                    later
-                        .iter()
-                        .map(|point| {
-                            let from = minus(*point, next.camera.eye);
-                            [
-                                dot(from, next.camera.right),
-                                dot(from, next.camera.down),
-                                dot(from, next.camera.forward),
-                            ]
-                        })
-                        .collect()
-                })
-            });
-            let onto = |cut: Cut| {
-                let by = scene.camera.focal / cut.seen[2] * SAMPLES as f64;
-                (
-                    scene.camera.center.0 * SAMPLES as f64 + cut.seen[0] * by,
-                    scene.camera.center.1 * SAMPLES as f64 + cut.seen[1] * by,
-                    cut,
-                )
-            };
-
-            let mut out = Vec::with_capacity(mesh.triangles.len() * stride as usize);
-            let mut node_budget = 0u64;
-            for (tri_i, tri) in mesh.triangles.iter().enumerate() {
-                let corners = [0, 1, 2].map(|corner| Cut {
-                    seen: seen[tri[corner] as usize],
-                    of: [0, 1, 2].map(|other| if other == corner { 1.0 } else { 0.0 }),
+        .map(
+            |(spec_i, ((plan, _placement, clip_id), (mesh, space, points)))| {
+                let ways = [space.x, space.y, space.z];
+                let normals: Vec<Vector> = mesh
+                    .normals
+                    .iter()
+                    .map(|normal| {
+                        let along = |axis: usize| {
+                            times(
+                                ways[axis],
+                                normal[axis] / dot(ways[axis], ways[axis]).max(1e-18),
+                            )
+                        };
+                        unit(add(add(along(0), along(1)), along(2)))
+                    })
+                    .collect();
+                let seen: Vec<Vector> = points
+                    .iter()
+                    .map(|point| {
+                        let from = minus(*point, scene.camera.eye);
+                        [
+                            dot(from, scene.camera.right),
+                            dot(from, scene.camera.down),
+                            dot(from, scene.camera.forward),
+                        ]
+                    })
+                    .collect();
+                let later_seen: Option<Vec<Vector>> = next_motion.and_then(|(next, placements)| {
+                    let (_, _, later) = at_moment(next, plan, &placements[spec_i]);
+                    (later.len() == points.len()).then(|| {
+                        later
+                            .iter()
+                            .map(|point| {
+                                let from = minus(*point, next.camera.eye);
+                                [
+                                    dot(from, next.camera.right),
+                                    dot(from, next.camera.down),
+                                    dot(from, next.camera.forward),
+                                ]
+                            })
+                            .collect()
+                    })
                 });
-                let cut = cut_near(&corners, near);
-                if cut.len() < 3 {
-                    continue;
-                }
-                let part = mesh.part_of(tri_i);
-                let color = part.map_or([1.0; 3], |p| p.color);
-                let is_own = part.is_some_and(|p| p.own);
-                let tag_f32 = ((*clip_id << 1) | u32::from(is_own)) as f32;
-                let tri_n = [
-                    normals[tri[0] as usize],
-                    normals[tri[1] as usize],
-                    normals[tri[2] as usize],
-                ];
-                let tri_later = later_seen.as_ref().map(|ls| {
-                    [
-                        ls[tri[0] as usize],
-                        ls[tri[1] as usize],
-                        ls[tri[2] as usize],
-                    ]
-                });
-                let mix3 = |arr: &[Vector; 3], of: [f64; 3]| -> Vector {
-                    add(
-                        add(times(arr[0], of[0]), times(arr[1], of[1])),
-                        times(arr[2], of[2]),
+                let onto = |cut: Cut| {
+                    let by = scene.camera.focal / cut.seen[2] * SAMPLES as f64;
+                    (
+                        scene.camera.center.0 * SAMPLES as f64 + cut.seen[0] * by,
+                        scene.camera.center.1 * SAMPLES as f64 + cut.seen[1] * by,
+                        cut,
                     )
                 };
+                let spec_atlas =
+                    spec_atlas_idx[spec_i].map(|idx| (&unique_atlases[idx], atlas_level_base[idx]));
 
-                let v0 = onto(cut[0]);
-                for last in 2..cut.len() {
-                    let mut v1 = onto(cut[last - 1]);
-                    let mut v2 = onto(cut[last]);
-                    // Compute winding, area, and top-left edge ownership on the exact f32 vertex
-                    // coordinates the GPU rasterizer evaluates, so sliver silhouette triangles
-                    // never flip sign when rounded from f64 to f32.
-                    let (ax, ay) = (f64::from(v0.0 as f32), f64::from(v0.1 as f32));
-                    let (mut bx, mut by) = (f64::from(v1.0 as f32), f64::from(v1.1 as f32));
-                    let (mut cx, mut cy) = (f64::from(v2.0 as f32), f64::from(v2.1 as f32));
-                    let mut area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-                    if area.abs() <= 1e-12 {
+                let mut out = Vec::with_capacity(mesh.triangles.len() * stride as usize);
+                let mut node_budget = 0u64;
+                for (tri_i, tri) in mesh.triangles.iter().enumerate() {
+                    let corners = [0, 1, 2].map(|corner| Cut {
+                        seen: seen[tri[corner] as usize],
+                        of: [0, 1, 2].map(|other| if other == corner { 1.0 } else { 0.0 }),
+                    });
+                    let cut = cut_near(&corners, near);
+                    if cut.len() < 3 {
                         continue;
                     }
-                    if area < 0.0 {
-                        std::mem::swap(&mut v1, &mut v2);
-                        std::mem::swap(&mut bx, &mut cx);
-                        std::mem::swap(&mut by, &mut cy);
-                        area = -area;
-                    }
-                    let min_x = ax.min(bx).min(cx);
-                    let max_x = ax.max(bx).max(cx);
-                    let min_y = ay.min(by).min(cy);
-                    let max_y = ay.max(by).max(cy);
-                    if max_x < 0.5 || max_y < 0.5 || min_x >= sub_w || min_y >= sub_h {
-                        continue;
-                    }
-                    let sx0 = (min_x - 0.5).floor().max(0.0) as u32;
-                    let sx1 = ((max_x - 0.5).ceil().max(0.0) as u32).min(max_sx);
-                    let sy0 = (min_y - 0.5).floor().max(0.0) as u32;
-                    let sy1 = ((max_y - 0.5).ceil().max(0.0) as u32).min(max_sy);
-                    if sx0 > sx1 || sy0 > sy1 {
-                        continue;
-                    }
-                    let tx0 = sx0 >> 5;
-                    let tx1 = (sx1 >> 5).min(tiles_x - 1);
-                    let ty0 = sy0 >> 5;
-                    let ty1 = (sy1 >> 5).min(tiles_y - 1);
-                    node_budget += u64::from(tx1 - tx0 + 1) * u64::from(ty1 - ty0 + 1);
+                    let part = mesh.part_of(tri_i);
+                    let color = part.map_or([1.0; 3], |p| p.color);
+                    let is_own = part.is_some_and(|p| p.own);
+                    let tag_f32 = ((*clip_id << 1) | u32::from(is_own)) as f32;
+                    let tri_n = [
+                        normals[tri[0] as usize],
+                        normals[tri[1] as usize],
+                        normals[tri[2] as usize],
+                    ];
+                    let tri_later = later_seen.as_ref().map(|ls| {
+                        [
+                            ls[tri[0] as usize],
+                            ls[tri[1] as usize],
+                            ls[tri[2] as usize],
+                        ]
+                    });
+                    let mix3 = |arr: &[Vector; 3], of: [f64; 3]| -> Vector {
+                        add(
+                            add(times(arr[0], of[0]), times(arr[1], of[1])),
+                            times(arr[2], of[2]),
+                        )
+                    };
 
-                    let own0 = own_edge((bx, by), (cx, cy));
-                    let own1 = own_edge((cx, cy), (ax, ay));
-                    let own2 = own_edge((ax, ay), (bx, by));
-                    let owns_f32 =
-                        (u32::from(own0) | (u32::from(own1) << 1) | (u32::from(own2) << 2)) as f32;
+                    // Pre-compute per-triangle own albedo metadata (vertex colors, UVs, mipmap LOD,
+                    // texture level index, wrap bits) when `is_own && has_own`.
+                    let (base_c0, base_c1, base_c2, tri_vc, tri_uv, tri_lod) = if is_own && has_own
+                    {
+                        let vc = [0, 1, 2].map(|corner| {
+                            let raw = mesh
+                                .file
+                                .as_ref()
+                                .map_or([1.0; 3], |file| file.colors[tri[corner] as usize]);
+                            [
+                                f64::from(color[0] * raw[0]),
+                                f64::from(color[1] * raw[1]),
+                                f64::from(color[2] * raw[2]),
+                            ]
+                        });
+                        let places = mesh.places(tri_i);
+                        let (tex_plus_1, wrap_bits, lod) =
+                            match (part.and_then(|p| p.texture), spec_atlas) {
+                                (Some((tex_idx, wrap)), Some((atlas, level_base))) => {
+                                    let lod = mesh
+                                        .file
+                                        .as_ref()
+                                        .and_then(|file| file.textures.get(tex_idx))
+                                        .map_or(0.0f32, |tex| {
+                                            let on = [cut[0], cut[1], cut[2]].map(|c| {
+                                                let (x, y, _) = onto(c);
+                                                let place = [0, 1].map(|axis| {
+                                                    (0..3)
+                                                        .map(|corner| {
+                                                            c.of[corner] * places[corner][axis]
+                                                        })
+                                                        .sum::<f64>()
+                                                });
+                                                ((x, y), place)
+                                            });
+                                            let tri_area = |[a, b, c]: [(f64, f64); 3]| {
+                                                ((b.0 - a.0) * (c.1 - a.1)
+                                                    - (b.1 - a.1) * (c.0 - a.0))
+                                                    .abs()
+                                            };
+                                            let (wide, tall) = tex.size();
+                                            let texels =
+                                                tri_area(on.map(|(_, place)| (place[0], place[1])))
+                                                    * (wide * tall) as f64;
+                                            let read = tri_area(on.map(|(screen, _)| screen));
+                                            if texels > 0.0 && read > 0.0 {
+                                                (0.5 * (texels / read).log2()).max(0.0) as f32
+                                            } else {
+                                                0.0
+                                            }
+                                        });
+                                    let entry = level_base + atlas.first_levels[tex_idx] + 1;
+                                    (entry as f32, super::texture::wrap_bits(wrap) as f32, lod)
+                                }
+                                _ => (0.0, 0.0, 0.0),
+                            };
+                        (tex_plus_1, wrap_bits, 0.0, vc, places, lod)
+                    } else {
+                        (
+                            color[0],
+                            color[1],
+                            color[2],
+                            [[0.0; 3]; 3],
+                            [[0.0; 2]; 3],
+                            0.0,
+                        )
+                    };
 
-                    let n0 = unit(mix3(&tri_n, v0.2.of));
-                    let n1 = unit(mix3(&tri_n, v1.2.of));
-                    let n2 = unit(mix3(&tri_n, v2.2.of));
+                    let v0 = onto(cut[0]);
+                    for last in 2..cut.len() {
+                        let mut v1 = onto(cut[last - 1]);
+                        let mut v2 = onto(cut[last]);
+                        // Compute winding, area, and top-left edge ownership on the exact f32 vertex
+                        // coordinates the GPU rasterizer evaluates, so sliver silhouette triangles
+                        // never flip sign when rounded from f64 to f32.
+                        let (ax, ay) = (f64::from(v0.0 as f32), f64::from(v0.1 as f32));
+                        let (mut bx, mut by) = (f64::from(v1.0 as f32), f64::from(v1.1 as f32));
+                        let (mut cx, mut cy) = (f64::from(v2.0 as f32), f64::from(v2.1 as f32));
+                        let mut area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+                        if area.abs() <= 1e-12 {
+                            continue;
+                        }
+                        if area < 0.0 {
+                            std::mem::swap(&mut v1, &mut v2);
+                            std::mem::swap(&mut bx, &mut cx);
+                            std::mem::swap(&mut by, &mut cy);
+                            area = -area;
+                        }
+                        let min_x = ax.min(bx).min(cx);
+                        let max_x = ax.max(bx).max(cx);
+                        let min_y = ay.min(by).min(cy);
+                        let max_y = ay.max(by).max(cy);
+                        if max_x < 0.5 || max_y < 0.5 || min_x >= sub_w || min_y >= sub_h {
+                            continue;
+                        }
+                        let sx0 = (min_x - 0.5).floor().max(0.0) as u32;
+                        let sx1 = ((max_x - 0.5).ceil().max(0.0) as u32).min(max_sx);
+                        let sy0 = (min_y - 0.5).floor().max(0.0) as u32;
+                        let sy1 = ((max_y - 0.5).ceil().max(0.0) as u32).min(max_sy);
+                        if sx0 > sx1 || sy0 > sy1 {
+                            continue;
+                        }
+                        let tx0 = sx0 >> 5;
+                        let tx1 = (sx1 >> 5).min(tiles_x - 1);
+                        let ty0 = sy0 >> 5;
+                        let ty1 = (sy1 >> 5).min(tiles_y - 1);
+                        node_budget += u64::from(tx1 - tx0 + 1) * u64::from(ty1 - ty0 + 1);
 
-                    out.extend_from_slice(&[
-                        v0.0 as f32,
-                        v0.1 as f32,
-                        (1.0 / v0.2.seen[2]) as f32,
-                        v1.0 as f32,
-                        v1.1 as f32,
-                        (1.0 / v1.2.seen[2]) as f32,
-                        v2.0 as f32,
-                        v2.1 as f32,
-                        (1.0 / v2.2.seen[2]) as f32,
-                        n0[0] as f32,
-                        n0[1] as f32,
-                        n0[2] as f32,
-                        n1[0] as f32,
-                        n1[1] as f32,
-                        n1[2] as f32,
-                        n2[0] as f32,
-                        n2[1] as f32,
-                        n2[2] as f32,
-                        color[0],
-                        color[1],
-                        color[2],
-                        tag_f32,
-                        area as f32,
-                        owns_f32,
-                    ]);
-                    if stride == kerf_gpu::depth::RASTER_MOTION_STRIDE {
-                        if let Some(ref tl) = tri_later {
-                            let l0 = mix3(tl, v0.2.of);
-                            let l1 = mix3(tl, v1.2.of);
-                            let l2 = mix3(tl, v2.2.of);
-                            out.extend_from_slice(&[
-                                l0[0] as f32,
-                                l0[1] as f32,
-                                l0[2] as f32,
-                                l1[0] as f32,
-                                l1[1] as f32,
-                                l1[2] as f32,
-                                l2[0] as f32,
-                                l2[1] as f32,
-                                l2[2] as f32,
-                                0.0,
-                                0.0,
-                                0.0,
-                            ]);
-                        } else {
-                            out.extend_from_slice(&[0.0; 12]);
+                        let own0 = own_edge((bx, by), (cx, cy));
+                        let own1 = own_edge((cx, cy), (ax, ay));
+                        let own2 = own_edge((ax, ay), (bx, by));
+                        let owns_f32 = (u32::from(own0)
+                            | (u32::from(own1) << 1)
+                            | (u32::from(own2) << 2)) as f32;
+
+                        let n0 = unit(mix3(&tri_n, v0.2.of));
+                        let n1 = unit(mix3(&tri_n, v1.2.of));
+                        let n2 = unit(mix3(&tri_n, v2.2.of));
+
+                        out.extend_from_slice(&[
+                            v0.0 as f32,
+                            v0.1 as f32,
+                            (1.0 / v0.2.seen[2]) as f32,
+                            v1.0 as f32,
+                            v1.1 as f32,
+                            (1.0 / v1.2.seen[2]) as f32,
+                            v2.0 as f32,
+                            v2.1 as f32,
+                            (1.0 / v2.2.seen[2]) as f32,
+                            n0[0] as f32,
+                            n0[1] as f32,
+                            n0[2] as f32,
+                            n1[0] as f32,
+                            n1[1] as f32,
+                            n1[2] as f32,
+                            n2[0] as f32,
+                            n2[1] as f32,
+                            n2[2] as f32,
+                            base_c0,
+                            base_c1,
+                            base_c2,
+                            tag_f32,
+                            area as f32,
+                            owns_f32,
+                        ]);
+                        if has_motion {
+                            if let Some(ref tl) = tri_later {
+                                let l0 = mix3(tl, v0.2.of);
+                                let l1 = mix3(tl, v1.2.of);
+                                let l2 = mix3(tl, v2.2.of);
+                                out.extend_from_slice(&[
+                                    l0[0] as f32,
+                                    l0[1] as f32,
+                                    l0[2] as f32,
+                                    l1[0] as f32,
+                                    l1[1] as f32,
+                                    l1[2] as f32,
+                                    l2[0] as f32,
+                                    l2[1] as f32,
+                                    l2[2] as f32,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                ]);
+                            } else {
+                                out.extend_from_slice(&[0.0; 12]);
+                            }
+                        }
+                        if has_own {
+                            if is_own {
+                                let c0 = mix3(&tri_vc, v0.2.of);
+                                let c1 = mix3(&tri_vc, v1.2.of);
+                                let c2 = mix3(&tri_vc, v2.2.of);
+                                let mix2 = |of: [f64; 3]| -> [f32; 2] {
+                                    [
+                                        (tri_uv[0][0] * of[0]
+                                            + tri_uv[1][0] * of[1]
+                                            + tri_uv[2][0] * of[2])
+                                            as f32,
+                                        (tri_uv[0][1] * of[0]
+                                            + tri_uv[1][1] * of[1]
+                                            + tri_uv[2][1] * of[2])
+                                            as f32,
+                                    ]
+                                };
+                                let uv0 = mix2(v0.2.of);
+                                let uv1 = mix2(v1.2.of);
+                                let uv2 = mix2(v2.2.of);
+                                out.extend_from_slice(&[
+                                    c0[0] as f32,
+                                    c0[1] as f32,
+                                    c0[2] as f32,
+                                    c1[0] as f32,
+                                    c1[1] as f32,
+                                    c1[2] as f32,
+                                    c2[0] as f32,
+                                    c2[1] as f32,
+                                    c2[2] as f32,
+                                    uv0[0],
+                                    uv0[1],
+                                    uv1[0],
+                                    uv1[1],
+                                    uv2[0],
+                                    uv2[1],
+                                    tri_lod,
+                                ]);
+                            } else {
+                                out.extend_from_slice(&[0.0; 16]);
+                            }
                         }
                     }
                 }
-            }
-            (out, node_budget)
-        })
+                (out, node_budget)
+            },
+        )
         .collect();
 
     let total_floats: usize = chunks.iter().map(|(v, _)| v.len()).sum();
@@ -2580,6 +2809,7 @@ pub(in crate::draw) fn pack_gpu_tris(
         tris,
         stride,
         max_nodes: u32::try_from(total_nodes).unwrap_or(u32::MAX),
+        textures,
     }
 }
 

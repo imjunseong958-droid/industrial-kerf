@@ -1500,3 +1500,206 @@ fn what_is_added_to_a_set_is_hidden_by_the_sets_sides_before_it() {
     let grey = |x: u32, y: u32| pixel(&depth, x, y)[0];
     assert!(grey(150, 90) > grey(170, 90) && grey(170, 90) > grey(190, 60));
 }
+
+#[test]
+fn textured_and_colored_gltfs_match_cpu_on_gpu_and_share_multi_aov_bins() {
+    if kerf_gpu::shared().is_none() {
+        eprintln!("no GPU; skipping");
+        return;
+    }
+    let folder = tempfile::tempdir().expect("a folder");
+
+    // 1. Textured glTF with Clamp wrap + baseColorFactor tint (exercises GPU cache_key hit).
+    let grad = png(16, 16, |x, y| {
+        [(x * 16).min(255) as u8, (y * 16).min(255) as u8, 220]
+    });
+    let mut g1 = Writing::default();
+    let (pts, idx) = g1.sheet();
+    let nrm = g1.floats(3, &[0.0, 0.0, 1.0].repeat(4));
+    let uvs = g1.floats(2, &[-0.2, -0.2, 1.2, -0.2, 1.2, 1.2, -0.2, 1.2]);
+    let pic = g1.view(&grad);
+    g1.glb(
+        folder.path(),
+        "grad_clamp.glb",
+        &format!(
+            concat!(
+                "{},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{},\"TEXCOORD_0\":{}}},",
+                "\"indices\":{},\"material\":0}}]}}],",
+                "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorFactor\":[0.9,0.8,1.0,1.0],\"baseColorTexture\":{{\"index\":0}}}}}}],",
+                "\"textures\":[{{\"source\":0,\"sampler\":0}}],\"samplers\":[{{\"wrapS\":33071,\"wrapT\":33071}}],",
+                "\"images\":[{{\"bufferView\":{},\"mimeType\":\"image/png\"}}]",
+            ),
+            SCENE, pts, nrm, uvs, idx, pic
+        ),
+    );
+
+    // 2. Second distinct textured glTF with Mirror + Repeat wrap + mipmapped 128×128 checkerboard
+    // (exercises multi-atlas merging + trilinear mipmap sampling + non-zero Motion vectors).
+    let checks = png(128, 128, |x, y| {
+        if ((x / 2) + (y / 2)) % 2 == 0 {
+            [240, 200, 60]
+        } else {
+            [30, 80, 190]
+        }
+    });
+    let mut g2 = Writing::default();
+    let (pts, idx) = g2.sheet();
+    let nrm = g2.floats(3, &[0.0, 0.0, 1.0].repeat(4));
+    let uvs = g2.floats(2, &[-0.5, 0.0, 2.5, 0.0, 2.5, 2.5, -0.5, 2.5]);
+    let pic = g2.view(&checks);
+    g2.glb(
+        folder.path(),
+        "checks_mirror.glb",
+        &format!(
+            concat!(
+                "{},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{},\"TEXCOORD_0\":{}}},",
+                "\"indices\":{},\"material\":0}}]}}],",
+                "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}}}}}}],",
+                "\"textures\":[{{\"source\":0,\"sampler\":0}}],\"samplers\":[{{\"wrapS\":33648,\"wrapT\":10497}}],",
+                "\"images\":[{{\"bufferView\":{},\"mimeType\":\"image/png\"}}]",
+            ),
+            SCENE, pts, nrm, uvs, idx, pic
+        ),
+    );
+
+    // 3. Vertex-colored glTF (`COLOR_0` linear interpolation, unlit despite sun light).
+    let mut g3 = Writing::default();
+    let (pts, idx) = g3.sheet();
+    let cols = g3.shares(
+        4,
+        &[
+            [255u8, 30, 30, 255],
+            [30, 255, 30, 255],
+            [30, 30, 255, 255],
+            [255, 255, 30, 255],
+        ]
+        .concat(),
+    );
+    g3.glb(
+        folder.path(),
+        "vcolor.glb",
+        &format!(
+            "{SCENE},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{pts},\"COLOR_0\":{cols}}},\"indices\":{idx}}}]}}]"
+        ),
+    );
+
+    // Single textured glTF GPU vs CPU + second-frame GPU texture cache hit check.
+    let single_doc = format!(
+        concat!(
+            "kerf 1\nproject name=\"SingleTex\"\nsequence s1 rate=24 size=320x180\n",
+            "  track V1 video\n    clip t1 gen=mesh@1 at=0f dur=24f\n",
+            "      set file=\"{}\" height=0.6 rotate_y=25\n",
+        ),
+        folder.path().join("grad_clamp.glb").display()
+    );
+    let single_proj = parse_document(&single_doc, Catalog::builtin())
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .project;
+    let make_comp = |proj: &kerf_model::Project, pass: Pass, accel: kerf_compose::Accel| {
+        Compositor::new(
+            proj,
+            Catalog::builtin(),
+            &ComposeOptions {
+                pass,
+                accel,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let at = Rate::FPS_24.time_of(4);
+    let single_gpu = make_comp(&single_proj, Pass::Picture, kerf_compose::Accel::Always);
+    let single_cpu = make_comp(&single_proj, Pass::Picture, kerf_compose::Accel::Never);
+    let g_f1 = single_gpu
+        .frame_on_gpu(at, 1.0)
+        .expect("single glTF on GPU");
+    let g_f2 = single_gpu
+        .frame_on_gpu(at, 1.0)
+        .expect("single glTF cache hit");
+    assert_eq!(g_f1.rgba, g_f2.rgba, "cached texture atlas diverged");
+    let c_f1 = single_cpu.frame(at, 1.0);
+    let diff_stats = |a: &kerf_compose::Frame, b: &kerf_compose::Frame| -> (f64, f64, u8) {
+        let mut sum = 0u64;
+        let mut over2 = 0usize;
+        let mut most = 0u8;
+        for (&x, &y) in a.rgba.iter().zip(&b.rgba) {
+            let d = x.abs_diff(y);
+            sum += u64::from(d);
+            most = most.max(d);
+            if d > 2 {
+                over2 += 1;
+            }
+        }
+        (
+            sum as f64 / a.rgba.len() as f64,
+            over2 as f64 / a.rgba.len() as f64,
+            most,
+        )
+    };
+    let (mean, over2, most) = diff_stats(&g_f1, &c_f1);
+    assert!(
+        mean < 0.25 && over2 < 0.002,
+        "single textured glTF GPU vs CPU: mean {mean:.3}, >2 {:.3}%, most {most}",
+        over2 * 100.0
+    );
+
+    // Mixed scene: TWO distinct textured glTFs + vertex-colored glTF + lit box under sun shadow.
+    let mixed_doc = format!(
+        concat!(
+            "kerf 1\nproject name=\"MixedGltf\"\nsequence s1 rate=24 size=320x180\n",
+            "  track V1 video\n",
+            "    clip t1 gen=mesh@1 at=0f dur=24f\n",
+            "      set file=\"{}\" height=0.55 x=-0.35 z=0.05 rotate_y=20\n",
+            "  track V2 video\n",
+            "    clip t2 gen=mesh@1 at=0f dur=24f\n",
+            "      set file=\"{}\" height=0.55 x={{0f:0.05 12f:0.25}} z=-0.02 rotate_y=-18\n",
+            "  track V3 video\n",
+            "    clip vc gen=mesh@1 at=0f dur=24f\n",
+            "      set file=\"{}\" height=0.45 x=0.42 z=0.08 rotate_y=-25\n",
+            "  track V4 video\n",
+            "    clip box gen=mesh@1 at=0f dur=24f\n",
+            "      set kind=box width=0.25 height=0.25 length=0.25 color=#d05040 x=-0.1 y=0.05 z=-0.12 rotate_y=30\n",
+            "  track V5 video\n",
+            "    clip sun gen=light@1 at=0f dur=24f\n",
+            "      set kind=directional rotate_y=45 rotate_x=30 shadow=1\n",
+        ),
+        folder.path().join("grad_clamp.glb").display(),
+        folder.path().join("checks_mirror.glb").display(),
+        folder.path().join("vcolor.glb").display(),
+    );
+    let mixed_proj = parse_document(&mixed_doc, Catalog::builtin())
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .project;
+    let passes = [
+        ("Picture", Pass::Picture),
+        ("Ids", Pass::Ids),
+        ("Depth", Pass::Depth),
+        ("Normals", Pass::Normals),
+        ("Motion", Pass::Motion),
+    ];
+    let gpu_comps: Vec<Compositor> = passes
+        .iter()
+        .map(|(_, pass)| make_comp(&mixed_proj, *pass, kerf_compose::Accel::Always))
+        .collect();
+    let refs: Vec<&Compositor> = gpu_comps.iter().collect();
+    let batch = Compositor::frame_passes_on_gpu(&refs, at, 1.0);
+    assert_eq!(batch.len(), passes.len());
+
+    for ((name, pass), (gpu_comp, drawn)) in passes.iter().zip(gpu_comps.iter().zip(batch)) {
+        let drawn = drawn.unwrap_or_else(|| panic!("{name} fell back to CPU in multi-AOV batch"));
+        let solo = gpu_comp
+            .frame_on_gpu(at, 1.0)
+            .unwrap_or_else(|| panic!("{name} fell back to CPU solo"));
+        assert_eq!(
+            drawn.rgba, solo.rgba,
+            "{name} multi-AOV batch diverged from solo GPU pass"
+        );
+        let cpu = make_comp(&mixed_proj, *pass, kerf_compose::Accel::Never).frame(at, 1.0);
+        let (mean, over2, most) = diff_stats(&drawn, &cpu);
+        assert!(
+            mean < 1.0 && over2 < 0.005,
+            "mixed glTF {name} GPU vs CPU: mean {mean:.3}, >2 {:.3}%, most {most}",
+            over2 * 100.0
+        );
+    }
+}

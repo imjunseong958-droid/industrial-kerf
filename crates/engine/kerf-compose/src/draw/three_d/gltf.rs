@@ -41,6 +41,54 @@ pub(super) struct Read {
     rig: Rig,
     /// Whether its surface closes round what it holds, once that has been asked.
     closed: std::sync::OnceLock<bool>,
+    /// Packed mipmapped RGB8 texture atlas for GPU albedo rasterization, built lazily once.
+    gpu_textures: std::sync::OnceLock<std::sync::Arc<GpuTextureAtlas>>,
+}
+
+/// Immutable packed mipmapped texture atlas for one glTF file (`[meta_words..., texels...]`).
+pub(in crate::draw) struct GpuTextureAtlas {
+    /// Entry index of mip level 0 for each texture in `Read::textures`.
+    pub first_levels: Vec<u32>,
+    /// Number of `u32` words occupied by mip-level metadata at the start of `words`.
+    pub meta_words: usize,
+    /// Combined `[meta_shifted..., packed_rgb8_texels...]` ready for GPU upload.
+    pub words: Vec<u32>,
+    /// Monotonic non-zero cache key for GPU buffer reuse across frames.
+    pub cache_key: u64,
+}
+
+static NEXT_ATLAS_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+impl Read {
+    /// Lazily build and cache this glTF file's packed GPU mipmap atlas.
+    pub(super) fn gpu_textures(&self) -> &std::sync::Arc<GpuTextureAtlas> {
+        self.gpu_textures.get_or_init(|| {
+            let mut meta = Vec::new();
+            let mut texels = Vec::new();
+            let mut first_levels = Vec::with_capacity(self.textures.len());
+            for tex in &self.textures {
+                first_levels.push(tex.append_packed(&mut meta, &mut texels));
+            }
+            let meta_words = meta.len();
+            for entry in meta.as_chunks_mut::<4>().0 {
+                entry[0] = entry[0].saturating_add(meta_words as u32);
+            }
+            let mut words = Vec::with_capacity(meta_words + texels.len());
+            words.extend_from_slice(&meta);
+            words.extend_from_slice(&texels);
+            let cache_key = if words.is_empty() {
+                0
+            } else {
+                NEXT_ATLAS_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            };
+            std::sync::Arc::new(GpuTextureAtlas {
+                first_levels,
+                meta_words,
+                words,
+                cache_key,
+            })
+        })
+    }
 }
 
 /// Whether `triangles` close round what is in them: every edge between two different places
@@ -1304,6 +1352,7 @@ pub(super) fn read(path: &Path) -> Result<Read, String> {
             skins: file.skins()?,
         },
         closed: std::sync::OnceLock::new(),
+        gpu_textures: std::sync::OnceLock::new(),
     };
     for index in shown {
         let node = &told[index];

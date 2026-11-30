@@ -20,6 +20,56 @@ pub const RASTER_STRIDE: u32 = 24;
 /// Floats per projected triangle in [`Frame::bin_meshes`] when next-frame camera-space positions
 /// are appended for [`GuideMode::Motion`].
 pub const RASTER_MOTION_STRIDE: u32 = 36;
+/// Floats per projected triangle in [`Frame::bin_meshes`] when per-vertex linear colors, UVs, and
+/// mipmap LOD are appended for textured / vertex-colored glTF albedo rasterization.
+pub const RASTER_ALBEDO_STRIDE: u32 = 40;
+/// Floats per projected triangle in [`Frame::bin_meshes`] when BOTH next-frame motion positions
+/// (`24..36`) and glTF albedo attributes (`36..52`) are appended for shared multi-AOV binning.
+pub const RASTER_ALBEDO_MOTION_STRIDE: u32 = 52;
+
+const MAX_TEX_CACHE_ENTRIES: usize = 8;
+const MAX_TEX_CACHE_BYTES: u64 = 256 << 20;
+
+struct RasterTexCache {
+    entries: Vec<(u64, u64, wgpu::Buffer)>,
+    total_bytes: u64,
+}
+
+impl RasterTexCache {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn get_or_upload(&mut self, device: &wgpu::Device, key: u64, bytes: &[u8]) -> wgpu::Buffer {
+        if let Some(pos) = self.entries.iter().position(|(k, _, _)| *k == key) {
+            let entry = self.entries.remove(pos);
+            let buf = entry.2.clone();
+            self.entries.push(entry);
+            return buf;
+        }
+        let size = bytes.len() as u64;
+        while !self.entries.is_empty()
+            && (self.entries.len() >= MAX_TEX_CACHE_ENTRIES
+                || self.total_bytes.saturating_add(size) > MAX_TEX_CACHE_BYTES)
+        {
+            let (_, evicted, _) = self.entries.remove(0);
+            self.total_bytes = self.total_bytes.saturating_sub(evicted);
+        }
+        let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("kerf-raster-tex"),
+            contents: bytes,
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        if size <= MAX_TEX_CACHE_BYTES {
+            self.entries.push((key, size, buf.clone()));
+            self.total_bytes += size;
+        }
+        buf
+    }
+}
 
 /// The kernels of this module, built the first time a frame in depth may need them.
 pub struct Kernels {
@@ -54,6 +104,10 @@ pub struct Kernels {
     no_distance: wgpu::TextureView,
     no_places: wgpu::TextureView,
     no_picture: wgpu::TextureView,
+    /// Dummy 16-byte storage buffer bound when a rasterized scene has no glTF albedo textures.
+    no_tex: wgpu::Buffer,
+    /// Bounded GPU buffer cache for immutable per-glTF packed mipmap texture atlases.
+    tex_cache: Mutex<RasterTexCache>,
 }
 
 /// The WGSL of the kernel that lays layers by their depth: a picture's kernels, whose blending
@@ -157,6 +211,7 @@ impl Kernels {
                     buffer_entry(0, true),
                     buffer_entry(1, true),
                     buffer_entry(2, true),
+                    buffer_entry(3, true),
                 ],
             });
         let raster_lit_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -270,6 +325,11 @@ impl Kernels {
         let no_places = tiny(wgpu::TextureFormat::Rg32Float, both);
         let no_distance = tiny(wgpu::TextureFormat::R32Float, both);
         let no_picture = tiny(WORKING_FORMAT, both);
+        let no_tex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("kerf-raster-no-tex"),
+            contents: &[0u8; 16],
+            usage: wgpu::BufferUsages::STORAGE,
+        });
         Self {
             flat: pipeline(&project, "flat"),
             solid: pipeline(&project, "solid"),
@@ -300,6 +360,8 @@ impl Kernels {
             no_distance,
             no_places,
             no_picture,
+            no_tex,
+            tex_cache: Mutex::new(RasterTexCache::new()),
         }
     }
 }
@@ -400,6 +462,7 @@ pub struct BinnedMeshes {
     tris: wgpu::Buffer,
     heads: wgpu::Buffer,
     nodes: wgpu::Buffer,
+    textures: Option<wgpu::Buffer>,
     pub size: (u32, u32),
     tiles_x: u32,
     stride: u32,
@@ -1264,18 +1327,19 @@ impl Frame<'_> {
         Some(out)
     }
 
-    /// Upload projected 3D triangles and build lock-free 16×16 screen-tile linked lists on GPU.
+    /// Upload projected 3D triangles (plus optional packed mipmapped glTF albedo textures) and
+    /// build lock-free 16×16 screen-tile linked lists on GPU.
     ///
     /// `max_nodes` must be at least the sum of `(tx1 - tx0 + 1) * (ty1 - ty0 + 1)` across all
-    /// triangles so `raster_bin` cannot overflow. The returned [`BinnedMeshes`] may be consumed by
-    /// any combination of [`Frame::raster_lit`] and [`Frame::raster_guide`] passes in the same
-    /// frame without re-uploading or re-binning.
+    /// triangles so `raster_bin` cannot overflow. When `textures` has a non-zero `cache_key`, its
+    /// immutable GPU storage buffer is reused across frames from a bounded LRU cache.
     pub fn bin_meshes(
         &mut self,
         tris: &[f32],
         stride: u32,
         size: (u32, u32),
         max_nodes: u32,
+        textures: Option<(&[u32], u64)>,
     ) -> Option<BinnedMeshes> {
         let gpu = self.gpu;
         let kernels = gpu.depth_kernels()?;
@@ -1287,15 +1351,38 @@ impl Frame<'_> {
         let num_tris = (tris.len() / stride as usize) as u32;
         let max_nodes = max_nodes.max(1);
 
+        let most = gpu.device.limits().max_storage_buffer_binding_size;
         let tris_bytes: &[u8] = if tris.is_empty() {
             bytemuck::cast_slice(&[0.0f32; 4])
         } else {
             bytemuck::cast_slice(tris)
         };
+        let heads_bytes = u64::from(tile_count + 1) * 4;
+        let nodes_bytes = u64::from(max_nodes) * 8;
+        if tris_bytes.len() as u64 > most || heads_bytes > most || nodes_bytes > most {
+            return None;
+        }
+        let tex_buf = match textures {
+            Some((words, key)) if !words.is_empty() => {
+                let bytes: &[u8] = bytemuck::cast_slice(words);
+                if bytes.len() as u64 > most {
+                    return None;
+                }
+                if key != 0 {
+                    let mut cache = kernels.tex_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    Some(cache.get_or_upload(&gpu.device, key, bytes))
+                } else {
+                    let buf = self.working_buffer(bytes.len() as u64);
+                    gpu.queue.write_buffer(&buf, 0, bytes);
+                    Some(buf)
+                }
+            }
+            _ => None,
+        };
         let tris_buf = self.working_buffer(tris_bytes.len() as u64);
         gpu.queue.write_buffer(&tris_buf, 0, tris_bytes);
-        let heads = self.working_buffer(u64::from(tile_count + 1) * 4);
-        let nodes = self.working_buffer(u64::from(max_nodes) * 8);
+        let heads = self.working_buffer(heads_bytes);
+        let nodes = self.working_buffer(nodes_bytes);
 
         let mut uniforms = Vec::with_capacity(32);
         push_whole(
@@ -1359,6 +1446,7 @@ impl Frame<'_> {
             tris: tris_buf,
             heads,
             nodes,
+            textures: tex_buf,
             size: (w, h),
             tiles_x,
             stride,
@@ -1437,6 +1525,7 @@ impl Frame<'_> {
                 },
             ],
         });
+        let tex_binding = binned.textures.as_ref().unwrap_or(&kernels.no_tex);
         let group1 = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("kerf-raster-lit-1"),
             layout: &kernels.raster_read_layout,
@@ -1452,6 +1541,10 @@ impl Frame<'_> {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: binned.nodes.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: tex_binding.as_entire_binding(),
                 },
             ],
         });
