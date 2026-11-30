@@ -601,3 +601,70 @@ pub fn convolve_low_rank_psf(
 ) -> Option<kerf_gpu::Picture> {
     frame.convolve_low_rank_psf(picture, psf, repeat_edge)
 }
+
+/// Apply a resolved [`temporal::TemporalWarp`] (`transform.autoreframe` or `distort.warpstabilizer`
+/// with `Stabilize Only`, `Crop`, `Auto-scale`, or `Synthesize Edges` border handling) directly on
+/// the GPU texture without a CPU readback round-trip.
+pub fn apply_temporal_warp(
+    frame: &mut kerf_gpu::Frame<'static>,
+    picture: kerf_gpu::Picture,
+    plan: &temporal::TemporalWarp,
+) -> Option<kerf_gpu::Picture> {
+    let (w, h) = (picture.w as usize, picture.h as usize);
+    if plan.is_identity(w, h) {
+        return Some(picture);
+    }
+    let whole = kerf_draw::Rect::new(0.0, 0.0, picture.w as f64, picture.h as f64);
+    let blank = frame.clear(picture.w, picture.h);
+    let warped = frame.composite(
+        blank,
+        &picture,
+        &plan.affine,
+        whole,
+        1.0,
+        kerf_draw::Blend::Normal,
+    );
+    match plan.framing {
+        1 => {
+            frame.release(picture);
+            let [x0, y0, x1, y1] = plan.crop_px;
+            crate::video::gpu::run(
+                frame,
+                warped,
+                &[FxOp::Crop {
+                    x0,
+                    x1,
+                    y0,
+                    y1,
+                    feather: 0.0,
+                }],
+            )
+        }
+        3 => {
+            let Some(inv) = plan.affine.inverse() else {
+                frame.release(picture);
+                return Some(warped);
+            };
+            let stage = stage::stage(frame.gpu())?;
+            let numbers = stage::U {
+                p0: [inv.a as f32, inv.b as f32, inv.c as f32, inv.d as f32],
+                p1: [inv.e as f32, inv.f as f32, 0.0, 0.0],
+                ..stage::U::default()
+            };
+            let out = stage.pass(
+                frame,
+                &stage.warp_synthesize_edges,
+                &picture,
+                Some(&warped),
+                &numbers,
+            );
+            frame.release(warped);
+            frame.release(picture);
+            Some(out)
+        }
+        _ => {
+            frame.release(picture);
+            Some(warped)
+        }
+    }
+}

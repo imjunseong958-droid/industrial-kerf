@@ -1633,3 +1633,352 @@ fn wave4_fused_homography_ewa_and_vfx_ewa_match_cpu_and_opencl_lower() {
         "vfx::gpu::apply_ewa_homography drifted from CPU: worst {worst2:.2e}, flips {flips2:.4}"
     );
 }
+
+#[test]
+fn wave5_l1_camera_path_crop_invariant_cache_and_gpu_temporal_warp_match_cpu() {
+    use crate::video::effects::FxCtx;
+    use crate::video::project::{find_effect, EffectInstance, ParamValue, TrackMethod};
+    use crate::video::tick::Tick;
+    use crate::video::vfx::temporal::{
+        auto_reframe_cache_key, auto_reframe_plan, clear_stabilizer_cache, l1_optimal_path_1d,
+        solve_banded_spd_b3, stabilizer_analysis_key, stabilizer_corrections_key,
+        warp_stabilizer_plan, L1PathWeights,
+    };
+    use crate::video::vfx::FxEnv;
+
+    // 1. Exact O(T) banded heptadiagonal Cholesky solver residual check.
+    let n = 64usize;
+    let mut upper = vec![[0.0f64; 4]; n];
+    for (i, row) in upper.iter_mut().enumerate() {
+        row[0] = 12.0 + (i % 5) as f64;
+        if i + 1 < n {
+            row[1] = -2.5;
+        }
+        if i + 2 < n {
+            row[2] = 0.75;
+        }
+        if i + 3 < n {
+            row[3] = -0.2;
+        }
+    }
+    let rhs_orig: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.37).sin() * 5.0).collect();
+    let mut x = rhs_orig.clone();
+    solve_banded_spd_b3(&upper, &mut x);
+    let mut max_res = 0.0f64;
+    for i in 0..n {
+        let mut ax = upper[i][0] * x[i];
+        for d in 1..=3 {
+            if i + d < n {
+                ax += upper[i][d] * x[i + d];
+            }
+            if i >= d {
+                ax += upper[i - d][d] * x[i - d];
+            }
+        }
+        max_res = max_res.max((ax - rhs_orig[i]).abs());
+    }
+    assert!(
+        max_res < 1e-11,
+        "banded heptadiagonal Cholesky residual too large: {max_res:.3e}"
+    );
+
+    // 2. L1 optimal camera path: jitter suppression + exact hard crop-boundary invariant `|P_t - C_t| <= m_crop`.
+    let t_len = 80usize;
+    let raw_pan: Vec<f64> = (0..t_len)
+        .map(|t| {
+            let trend = if t < 25 {
+                0.0
+            } else if t < 55 {
+                (t - 25) as f64 * 1.4
+            } else {
+                42.0
+            };
+            let jitter = ((t as f64 * 1.9).sin() * 4.5) + ((t as f64 * 3.1).cos() * 2.5);
+            trend + jitter
+        })
+        .collect();
+    let m_crop = 3.2f64;
+    let bounds: Vec<(f64, f64)> = raw_pan.iter().map(|&c| (c - m_crop, c + m_crop)).collect();
+    let solved = l1_optimal_path_1d(&raw_pan, Some(&bounds), L1PathWeights::default());
+    for (t, (&p, &c)) in solved.iter().zip(&raw_pan).enumerate() {
+        assert!(
+            (p - c).abs() <= m_crop + 1e-12,
+            "crop boundary violated at t={t}: |{p} - {c}| = {} > {m_crop}",
+            (p - c).abs()
+        );
+    }
+    let tv_d2 = |xs: &[f64]| -> f64 {
+        xs.windows(3)
+            .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+            .sum::<f64>()
+    };
+    assert!(
+        tv_d2(&solved) < tv_d2(&raw_pan) * 0.45,
+        "L1 path did not suppress camera acceleration jitter: solved={} raw={}",
+        tv_d2(&solved),
+        tv_d2(&raw_pan)
+    );
+
+    // 3. Deterministic cache keys distinguish clip ID, parameters, and analysis window.
+    let k0 = stabilizer_analysis_key(10, TrackMethod::Position, false, 24.0, 48, (1920, 1080));
+    assert_ne!(
+        k0,
+        stabilizer_analysis_key(11, TrackMethod::Position, false, 24.0, 48, (1920, 1080))
+    );
+    assert_ne!(
+        k0,
+        stabilizer_analysis_key(
+            10,
+            TrackMethod::PositionScaleRotation,
+            false,
+            24.0,
+            48,
+            (1920, 1080)
+        )
+    );
+    assert_ne!(
+        k0,
+        stabilizer_analysis_key(10, TrackMethod::Position, true, 24.0, 48, (1920, 1080))
+    );
+    assert_ne!(
+        k0,
+        stabilizer_analysis_key(10, TrackMethod::Position, false, 30.0, 48, (1920, 1080))
+    );
+    assert_ne!(
+        k0,
+        stabilizer_analysis_key(10, TrackMethod::Position, false, 24.0, 60, (1920, 1080))
+    );
+    let ck0 = stabilizer_corrections_key(k0, 12.0, false, false, 2, 1.5);
+    assert_ne!(
+        ck0,
+        stabilizer_corrections_key(k0, 18.0, false, false, 2, 1.5)
+    );
+    assert_ne!(
+        ck0,
+        stabilizer_corrections_key(k0, 12.0, true, false, 2, 1.5)
+    );
+    assert_ne!(
+        ck0,
+        stabilizer_corrections_key(k0, 12.0, false, false, 1, 1.5)
+    );
+    let rk0 = auto_reframe_cache_key(10, 1, 1, 1.0, 24.0, 48, ((1920, 1080), (1080, 1920)));
+    assert_ne!(
+        rk0,
+        auto_reframe_cache_key(10, 2, 1, 1.0, 24.0, 48, ((1920, 1080), (1080, 1920)))
+    );
+    assert_ne!(
+        rk0,
+        auto_reframe_cache_key(10, 1, 0, 1.0, 24.0, 48, ((1920, 1080), (1080, 1920)))
+    );
+
+    // 4. Synthetic shaking clip: verify zero black borders under heavy shake + bit-identical
+    //    random seek + GPU-vs-CPU parity across all framing modes and Auto Reframe.
+    struct ShakeEnv {
+        w: usize,
+        h: usize,
+        fps: f64,
+        secs: f64,
+        now: f64,
+        key: u64,
+        seq: (u32, u32),
+    }
+    impl ShakeEnv {
+        fn render(&self, t: f64, scale: f32) -> Image {
+            let w = ((self.w as f32 * scale).round() as usize).max(16);
+            let h = ((self.h as f32 * scale).round() as usize).max(16);
+            // Violent shake (±18 px on 160x120 exceeds 120% zoom crop if unconstrained!)
+            let dx = (t * 29.0).sin() * 14.0 + (t * 53.0).cos() * 6.0;
+            let dy = (t * 23.0).cos() * 11.0 + (t * 47.0).sin() * 5.0;
+            let sx = self.w as f64 / w as f64;
+            let sy = self.h as f64 / h as f64;
+            let mut img = Image::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let u = x as f64 * sx + dx;
+                    let v = y as f64 * sy + dy;
+                    let r = 0.5 + 0.35 * (u * 0.14).sin() * (v * 0.11).cos();
+                    let g = 0.45 + 0.35 * (u * 0.09 + v * 0.12).cos();
+                    let b = 0.4 + 0.35 * ((u - v) * 0.08).sin();
+                    let at = (y * w + x) * 4;
+                    img.px[at..at + 4].copy_from_slice(&[r as f32, g as f32, b as f32, 1.0]);
+                }
+            }
+            img
+        }
+    }
+    impl FxEnv for ShakeEnv {
+        fn frame(&self, dt: f64, _: &EffectInstance) -> Option<Image> {
+            Some(self.render((self.now + dt).clamp(0.0, self.secs), 1.0))
+        }
+        fn source_frame(&self, dt: f64, scale: f32) -> Option<Image> {
+            Some(self.render((self.now + dt).clamp(0.0, self.secs), scale))
+        }
+        fn track(&self, _: usize) -> Option<Image> {
+            None
+        }
+        fn layer_to_output(&self) -> kerf_draw::Affine {
+            kerf_draw::Affine::IDENTITY
+        }
+        fn clip_seconds(&self) -> f64 {
+            self.secs
+        }
+        fn clip_offset(&self) -> f64 {
+            self.now
+        }
+        fn frame_rate(&self) -> f64 {
+            self.fps
+        }
+        fn media_timecode(&self) -> String {
+            String::new()
+        }
+        fn file_name(&self) -> String {
+            String::new()
+        }
+        fn sequence_name(&self) -> String {
+            String::new()
+        }
+        fn sequence_size(&self) -> (u32, u32) {
+            self.seq
+        }
+        fn source_size(&self) -> (u32, u32) {
+            (self.w as u32, self.h as u32)
+        }
+        fn clip_key(&self) -> u64 {
+            self.key
+        }
+    }
+
+    let inst = |id: &str| find_effect(id).expect("def").instance();
+    let set = |e: &mut EffectInstance, k: &str, v: ParamValue| {
+        if let Some(p) = e.params.get_mut(k) {
+            p.value = v;
+        }
+    };
+    fn mk_cx<'a>(now: f64, env: &'a dyn FxEnv) -> FxCtx<'a> {
+        FxCtx {
+            t: Tick::ZERO,
+            px_scale: 1.0,
+            seconds: now,
+            timecode: "01:00:00:00",
+            clip_name: "clip",
+            project: None,
+            env: Some(env),
+            frame_rate: 24.0,
+            working: kerf_color::WorkingSpace::Rec709,
+        }
+    }
+    let (w, h) = (160usize, 120usize);
+    let mk_env = |now: f64| ShakeEnv {
+        w,
+        h,
+        fps: 24.0,
+        secs: 1.0,
+        now,
+        key: 0x0057_4156_4535_u64,
+        seq: (90, 120),
+    };
+
+    let mut stab = inst("warp_stabilizer");
+    set(&mut stab, "result", ParamValue::Choice(0)); // Smooth Motion
+    set(&mut stab, "smoothness", ParamValue::Float(80.0));
+    set(&mut stab, "framing", ParamValue::Choice(2)); // Auto-scale
+    set(&mut stab, "max_scale", ParamValue::Float(120.0)); // tight 120% budget
+
+    // Bit-identical random seek vs sequential seek after cache clear.
+    clear_stabilizer_cache();
+    let seq_order = [0usize, 5, 11, 17, 22];
+    let seq_plans: Vec<_> = seq_order
+        .iter()
+        .map(|&f| {
+            let now = f as f64 / 24.0;
+            let env = mk_env(now);
+            let cx = mk_cx(now, &env);
+            warp_stabilizer_plan((w, h), &stab, &cx).expect("stab plan")
+        })
+        .collect();
+    clear_stabilizer_cache();
+    let scrambled = [22usize, 5, 0, 17, 11];
+    for &f in &scrambled {
+        let now = f as f64 / 24.0;
+        let env = mk_env(now);
+        let cx = mk_cx(now, &env);
+        let got = warp_stabilizer_plan((w, h), &stab, &cx).expect("stab plan");
+        let pos = seq_order.iter().position(|&x| x == f).unwrap();
+        assert_eq!(got, seq_plans[pos], "random seek diverged at frame {f}");
+    }
+
+    // Zero black border pixels invariant on Auto-scale (framing == 2) even under heavy shake.
+    for &f in &seq_order {
+        let now = f as f64 / 24.0;
+        let env = mk_env(now);
+        let mut cpu = env.render(now, 1.0);
+        let cx = mk_cx(now, &env);
+        crate::video::effects::apply(&mut cpu, &stab, &cx);
+        let min_alpha = cpu
+            .px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[3])
+            .fold(1.0f32, f32::min);
+        assert!(
+            min_alpha >= 0.999,
+            "Auto-scale exposed border pixel at frame {f}: min_alpha={min_alpha}"
+        );
+    }
+
+    // GPU vs CPU pixel parity for all 4 Warp Stabilizer framing modes and Auto Reframe.
+    let Some(gpu) = kerf_gpu::shared() else {
+        eprintln!("no GPU; skipping wave5 GPU execution");
+        return;
+    };
+    let now = 9.0 / 24.0;
+    let env = mk_env(now);
+    let src = env.render(now, 1.0);
+    let cx = mk_cx(now, &env);
+
+    for framing in 0..=3u32 {
+        let mut e = stab.clone();
+        set(&mut e, "framing", ParamValue::Choice(framing));
+        let mut cpu = src.clone();
+        crate::video::effects::apply(&mut cpu, &e, &cx);
+        let plan = warp_stabilizer_plan((w, h), &e, &cx).expect("plan");
+        let mut frame = gpu.frame();
+        let pic = frame.image(&src);
+        let out = crate::video::vfx::gpu::apply_temporal_warp(&mut frame, pic, &plan)
+            .expect("gpu temporal warp");
+        let gpu_px = frame.read_floats(&out).expect("read back");
+        let (worst, flips) = compare(&cpu.px, &gpu_px);
+        assert!(
+            worst <= 1e-3 && flips == 0.0,
+            "warp_stabilizer framing={framing} GPU drifted from CPU: worst {worst:.2e}, flips {flips:.4}"
+        );
+    }
+
+    let mut reframe = inst("auto_reframe");
+    set(&mut reframe, "aspect", ParamValue::Choice(1)); // Vertical 9:16
+    set(&mut reframe, "zoom", ParamValue::Float(115.0));
+    let mut cpu_rf = src.clone();
+    crate::video::effects::apply(&mut cpu_rf, &reframe, &cx);
+    let rf_plan = auto_reframe_plan((w, h), &reframe, &cx, None).expect("reframe plan");
+    let mut frame_rf = gpu.frame();
+    let pic_rf = frame_rf.image(&src);
+    let out_rf = crate::video::vfx::gpu::apply_temporal_warp(&mut frame_rf, pic_rf, &rf_plan)
+        .expect("gpu auto_reframe");
+    let gpu_rf = frame_rf.read_floats(&out_rf).expect("read back");
+    let (worst_rf, flips_rf) = compare(&cpu_rf.px, &gpu_rf);
+    assert!(
+        worst_rf <= 1e-3 && flips_rf == 0.0,
+        "auto_reframe GPU drifted from CPU: worst {worst_rf:.2e}, flips {flips_rf:.4}"
+    );
+    let min_alpha_rf = gpu_rf
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| p[3])
+        .fold(1.0f32, f32::min);
+    assert!(
+        min_alpha_rf >= 0.999,
+        "auto_reframe exposed border pixel: min_alpha={min_alpha_rf}"
+    );
+}

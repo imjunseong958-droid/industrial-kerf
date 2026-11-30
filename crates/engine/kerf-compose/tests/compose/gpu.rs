@@ -1386,3 +1386,59 @@ fn dod_roi_tight_overlays_and_conservative_fullframe_match_cpu() {
         2,
     );
 }
+
+#[test]
+fn wave5_gpu_autoreframe_and_warpstabilizer_match_cpu_and_stay_on_gpu() {
+    if kerf_gpu::shared().is_none() {
+        eprintln!("no GPU; skipping");
+        return;
+    }
+    let check = |name: &str, fx_line: &str| {
+        let document = format!(
+            concat!(
+                "kerf 1\n",
+                "project name=\"w5\"\n",
+                "sequence s1 rate=24 size=320x180 audio=48000\n",
+                "  track V1 video\n",
+                "    clip s gen=shape@1 at=0f dur=16f\n",
+                "      set kind=ellipse width=0.35 height=0.35 fill_kind=linear fill=#e05020 fill_2=#20a0f0 x={{0f:-0.15 8f:0.18 15f:-0.05}} y={{0f:0.06 8f:-0.08 15f:0.04}}\n",
+                "      {fx_line}\n",
+            ),
+            fx_line = fx_line
+        );
+        let gpu = compositor(&document, Accel::Always, false);
+        let cpu = compositor(&document, Accel::Never, false);
+        for &frame_idx in &[0i64, 6, 12] {
+            let at = Rate::FPS_24.time_of(frame_idx);
+            let on_gpu = gpu
+                .frame_on_gpu(at, 1.0)
+                .unwrap_or_else(|| panic!("{name} frame {frame_idx} fell back to CPU"));
+            let on_cpu = cpu.frame(at, 1.0);
+            let mut sum = 0u64;
+            let mut worst = 0u8;
+            for (&a, &b) in on_gpu.rgba.iter().zip(&on_cpu.rgba) {
+                let d = a.abs_diff(b);
+                sum += u64::from(d);
+                worst = worst.max(d);
+            }
+            let mean = sum as f64 / on_gpu.rgba.len() as f64;
+            assert!(
+                mean < 0.35 && worst <= 3,
+                "{name} frame {frame_idx}: mean {mean:.4}, worst {worst}"
+            );
+        }
+    };
+
+    check(
+        "transform.autoreframe",
+        "fx transform.autoreframe aspect=vertical-9-16 zoom=120",
+    );
+    check(
+        "distort.warpstabilizer auto-scale",
+        "fx distort.warpstabilizer smoothness=60 framing=stabilize-crop-auto-scale max_scale=130",
+    );
+    check(
+        "distort.warpstabilizer synthesize-edges",
+        "fx distort.warpstabilizer smoothness=60 framing=stabilize-synthesize-edges",
+    );
+}
