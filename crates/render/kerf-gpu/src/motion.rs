@@ -136,6 +136,40 @@ pub struct GpuWarpData {
     pub tile_refs: Vec<u32>,
 }
 
+/// Compact KB-scale audio-reactive visualization payload for [`Frame::draw_sound`].
+#[derive(Clone, Debug)]
+pub struct GpuSoundData {
+    pub width: u32,
+    pub height: u32,
+    /// Origin offset `(x0, y0)` in full-frame pixel coordinates (supports Wave 3 tight-RoI).
+    pub origin: [f32; 2],
+    /// Left edge `middle_x - wide / 2` in full-frame pixel coordinates.
+    pub left_x: f32,
+    /// Bottom edge `middle_y + high / 2` (spectrum) or center `middle_y` (waveform).
+    pub base_y: f32,
+    pub wide: f32,
+    pub high: f32,
+    /// Bar fill ratio `0.7` (spectrum) or half stroke width `0.5 * line_px` (waveform).
+    pub ratio_or_half_stroke: f32,
+    /// Horizontal spacing per bar (`wide / bars`) or per waveform sample (`wide / (bars - 1)`).
+    pub step_x: f32,
+    /// `0` = spectrum bars, `1` = waveform polyline.
+    pub mode: u32,
+    /// Premultiplied linear RGBA color.
+    pub color: [f32; 4],
+    /// Per-bar loudness `[0, 1]` (spectrum) or clamped wave samples `[-1, 1]` (waveform).
+    pub values: Vec<f32>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SoundUniforms {
+    dims: [u32; 4],
+    origin_box: [f32; 4],
+    geom: [f32; 4],
+    color: [f32; 4],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct ShapeUniforms {
@@ -222,7 +256,7 @@ fn src_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-/// Lazy-compiled GPU pipelines for `gen=shape@1`, `gen=particles@1`, and `image.warp`.
+/// Lazy-compiled GPU pipelines for `gen=shape@1`, `gen=particles@1`, `gen=sound`, and `image.warp`.
 pub struct Kernels {
     shape_layout: wgpu::BindGroupLayout,
     shape_pipeline: wgpu::ComputePipeline,
@@ -230,6 +264,8 @@ pub struct Kernels {
     particles_pipeline: wgpu::ComputePipeline,
     warp_layout: wgpu::BindGroupLayout,
     warp_pipeline: wgpu::ComputePipeline,
+    sound_layout: wgpu::BindGroupLayout,
+    sound_pipeline: wgpu::ComputePipeline,
 }
 
 impl Kernels {
@@ -322,6 +358,28 @@ impl Kernels {
             cache: None,
         });
 
+        let sound_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kerf-motion-sound"),
+            entries: &[uniform_entry(0), dst_entry(1), storage_entry(2)],
+        });
+        let sound_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("kerf-motion-sound"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("motion_sound.wgsl").into()),
+        });
+        let sound_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kerf-motion-sound"),
+            bind_group_layouts: &[Some(&sound_layout)],
+            immediate_size: 0,
+        });
+        let sound_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("sound_draw"),
+            layout: Some(&sound_pl),
+            module: &sound_module,
+            entry_point: Some("sound_draw"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
         Self {
             shape_layout,
             shape_pipeline,
@@ -329,6 +387,8 @@ impl Kernels {
             particles_pipeline,
             warp_layout,
             warp_pipeline,
+            sound_layout,
+            sound_pipeline,
         }
     }
 }
@@ -711,6 +771,65 @@ impl Frame<'_> {
             pass.dispatch_workgroups(tiles_x, tiles_y, 1);
         }
         self.release(picture);
+        Some(out)
+    }
+
+    /// Rasterize a `gen=sound` spectrum or waveform directly on the GPU from its KB-scale audio
+    /// band/sample buffer (`motion_sound.wgsl`), avoiding full-frame CPU rasterization and upload.
+    pub fn draw_sound(&mut self, data: &GpuSoundData) -> Option<Picture> {
+        let (w, h) = (data.width, data.height);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        if data.values.len() < 2 || data.color[3] <= 0.0 {
+            return Some(self.clear(w, h));
+        }
+        let gpu = self.gpu;
+        let kernels = gpu.motion_kernels()?;
+        let uniforms = SoundUniforms {
+            dims: [w, h, data.values.len() as u32, data.mode],
+            origin_box: [data.origin[0], data.origin[1], data.left_x, data.base_y],
+            geom: [data.wide, data.high, data.ratio_or_half_stroke, data.step_x],
+            color: data.color,
+        };
+        let u_buf = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kerf-sound-u"),
+                contents: bytemuck::bytes_of(&uniforms),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let val_buf = storage_buf(&gpu.device, "kerf-sound-values", &data.values, &0.0f32);
+        let out = self.take(w, h);
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kerf-motion-sound"),
+            layout: &kernels.sound_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: u_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&out.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: val_buf.as_entire_binding(),
+                },
+            ],
+        });
+        {
+            let mut pass = self
+                .encoder
+                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("sound_draw"),
+                    timestamp_writes: None,
+                });
+            pass.set_pipeline(&kernels.sound_pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+        }
         Some(out)
     }
 }

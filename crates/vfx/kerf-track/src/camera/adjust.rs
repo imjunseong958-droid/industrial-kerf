@@ -40,16 +40,83 @@ pub struct Options {
     pub iterations: usize,
 }
 
-/// What a sighting behind its camera costs.
-const BEHIND: f64 = 1e6;
+/// Robust M-estimator loss applied to reprojection residuals in IRLS bundle adjustment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RobustLoss {
+    /// Quadratic below `delta`, linear above `delta` (convex, moderate outlier resistance).
+    Huber(f64),
+    /// Logarithmic redescending loss `delta² * ln(1 + r² / delta²)` (strong outlier rejection).
+    Cauchy(f64),
+}
 
-fn huber(square: f64, limit: f64) -> f64 {
-    if square <= limit * limit {
-        square
-    } else {
-        2.0 * limit * square.sqrt() - limit * limit
+impl RobustLoss {
+    #[inline]
+    pub fn cost(self, square: f64) -> f64 {
+        match self {
+            Self::Huber(limit) => {
+                if square <= limit * limit {
+                    square
+                } else {
+                    2.0 * limit * square.sqrt() - limit * limit
+                }
+            }
+            Self::Cauchy(delta) => {
+                let d2 = (delta * delta).max(1e-12);
+                d2 * (1.0 + square / d2).ln()
+            }
+        }
+    }
+
+    #[inline]
+    pub fn weight(self, error: f64) -> f64 {
+        match self {
+            Self::Huber(limit) => {
+                if error <= limit {
+                    1.0
+                } else {
+                    limit / error
+                }
+            }
+            Self::Cauchy(delta) => {
+                let d2 = (delta * delta).max(1e-12);
+                1.0 / (1.0 + (error * error) / d2)
+            }
+        }
     }
 }
+
+/// Exact closed-form `SO(3)` left Jacobian `V(ω) = I + ((1 - cos θ)/θ²)[ω]× + ((θ - sin θ)/θ³)[ω]×²`
+/// used by the Lie group `SE(3)` exponential map `exp(ξ̂) = [exp([ω]×), V(ω) ρ; 0, 1]`.
+pub fn so3_left_jacobian(omega: Vector) -> Matrix {
+    let k = skew(omega);
+    let k2 = product(&k, &k);
+    let theta2 = dot(omega, omega);
+    let (a, b) = if theta2 < 1e-12 {
+        (0.5 - theta2 / 24.0, (1.0 / 6.0) - theta2 / 120.0)
+    } else {
+        let theta = theta2.sqrt();
+        (
+            (1.0 - theta.cos()) / theta2,
+            (theta - theta.sin()) / (theta2 * theta),
+        )
+    };
+    plus_scaled(&plus_scaled(&IDENTITY, &k, a), &k2, b)
+}
+
+/// Exact Lie-group `SE(3)` left-perturbation update `T' = exp(ξ̂) · T` for `ξ = (ω, ρ) ∈ se(3)`:
+/// `R' = exp([ω]×) R`, `t' = exp([ω]×) t + V(ω) ρ` (where `X_c = R X + t`).
+pub fn se3_left_update(view: &View, xi: [f64; 6]) -> View {
+    let omega = [xi[0], xi[1], xi[2]];
+    let rho = [xi[3], xi[4], xi[5]];
+    let dr = rotation(omega);
+    let v = so3_left_jacobian(omega);
+    let new_turn = product(&dr, &view.turn);
+    let new_shift = add(apply(&dr, view.shift()), apply(&v, rho));
+    View::from_shift(new_turn, new_shift)
+}
+
+/// What a sighting behind its camera costs.
+const BEHIND: f64 = 1e6;
 
 /// How far `point` lands from `at`, in pixels: none behind the camera.
 pub fn off(camera: &Camera, point: Vector, at: [f64; 2]) -> Option<[f64; 2]> {
@@ -70,21 +137,27 @@ const PART: usize = 1024;
 /// that the same sightings cost the same every time: split wherever a thread took the work up, the
 /// sum came out a unit or two apart in its last place from one run to the next, and a last step no
 /// better than that was taken in one solve of a shot and not in the next.
-fn cost(cameras: &[Camera], points: &[Vector], sightings: &[Sighting], options: &Options) -> f64 {
-    let parts: Vec<f64> = sightings
-        .par_chunks(PART)
-        .map(|part| {
-            part.iter()
-                .map(|sighting| {
-                    let camera = &cameras[sighting.camera as usize];
-                    match off(camera, points[sighting.point as usize], sighting.at) {
-                        Some(r) => huber(r[0] * r[0] + r[1] * r[1], options.huber),
-                        None => BEHIND,
-                    }
-                })
-                .sum::<f64>()
-        })
-        .collect();
+fn cost_with_loss(
+    cameras: &[Camera],
+    points: &[Vector],
+    sightings: &[Sighting],
+    loss: RobustLoss,
+) -> f64 {
+    let part_cost = |part: &[Sighting]| -> f64 {
+        part.iter()
+            .map(|sighting| {
+                let camera = &cameras[sighting.camera as usize];
+                match off(camera, points[sighting.point as usize], sighting.at) {
+                    Some(r) => loss.cost(r[0] * r[0] + r[1] * r[1]),
+                    None => BEHIND,
+                }
+            })
+            .sum::<f64>()
+    };
+    if sightings.len() < PART * 4 {
+        return sightings.chunks(PART).map(part_cost).sum();
+    }
+    let parts: Vec<f64> = sightings.par_chunks(PART).map(part_cost).collect();
     parts.iter().sum()
 }
 
@@ -143,7 +216,7 @@ impl Layout {
 fn point_system(
     index: usize,
     (cameras, points, sightings, by_point): (&[Camera], &[Vector], &[Sighting], &[Vec<u32>]),
-    (layout, options): (&Layout, &Options),
+    (layout, options, loss): (&Layout, &Options, RobustLoss),
     s: &mut [f64],
     b: &mut [f64],
 ) -> PointSystem {
@@ -169,11 +242,7 @@ fn point_system(
         ];
         let r = [landed[0] - sighting.at[0], landed[1] - sighting.at[1]];
         let error = r[0].hypot(r[1]);
-        let weight = if error <= options.huber {
-            1.0
-        } else {
-            options.huber / error
-        };
+        let weight = loss.weight(error);
         let a = [
             [
                 camera.focal * over_z,
@@ -188,17 +257,14 @@ fn point_system(
         ];
         camera_terms.clear();
         if let Some(start) = layout.start[which] {
-            // A small turn moves what it sees by -[seen]x.
+            // Left perturbation in `se(3)`: `∂(exp(ξ̂) X_c)/∂ξ = [-[X_c]×, I_3]`.
             let k = skew(seen);
             for axis in 0..3 {
                 let g = [-k[0][axis], -k[1][axis], -k[2][axis]];
                 camera_terms.push((start + axis, [dot(a[0], g), dot(a[1], g)]));
             }
-            // A step of the camera moves what it sees by -R.
-            let turn = &camera.view.turn;
             for axis in 0..3 {
-                let g = [-turn[0][axis], -turn[1][axis], -turn[2][axis]];
-                camera_terms.push((start + 3 + axis, [dot(a[0], g), dot(a[1], g)]));
+                camera_terms.push((start + 3 + axis, [a[0][axis], a[1][axis]]));
             }
         }
         if let Some(focal) = layout.focal.or(layout.own[which]) {
@@ -244,12 +310,31 @@ fn point_system(
     system
 }
 
-/// Levenberg-Marquardt over `cameras` and `points`, in place: the final cost.
+/// Levenberg-Marquardt on the Lie manifold `SE(3)` with Schur complement elimination over
+/// `cameras` and `points` in place, using `RobustLoss::Huber(options.huber)`: returns final cost.
 pub fn adjust(
     cameras: &mut [Camera],
     points: &mut [Vector],
     sightings: &[Sighting],
     options: &Options,
+) -> f64 {
+    adjust_with_loss(
+        cameras,
+        points,
+        sightings,
+        options,
+        RobustLoss::Huber(options.huber),
+    )
+}
+
+/// Levenberg-Marquardt on the Lie manifold `SE(3)` with Schur complement elimination and a
+/// configurable [`RobustLoss`] (`Huber` or `Cauchy` IRLS): returns final robust cost.
+pub fn adjust_with_loss(
+    cameras: &mut [Camera],
+    points: &mut [Vector],
+    sightings: &[Sighting],
+    options: &Options,
+    loss: RobustLoss,
 ) -> f64 {
     let layout = Layout::of(cameras.len(), options);
     let n = layout.size;
@@ -258,7 +343,7 @@ pub fn adjust(
     for (index, sighting) in sightings.iter().enumerate() {
         by_point[sighting.point as usize].push(index as u32);
     }
-    let mut now = cost(cameras, points, sightings, options);
+    let mut now = cost_with_loss(cameras, points, sightings, loss);
     if n == 0 && options.fixed_points {
         return now;
     }
@@ -266,7 +351,7 @@ pub fn adjust(
     for _ in 0..options.iterations {
         let tied = (&*cameras, &*points, sightings, by_point.as_slice());
         // Build by chunks of points when a copy of the camera system for each is small enough.
-        let (base_s, base_b, systems) = if n <= 700 && count > 64 {
+        let (base_s, base_b, systems) = if n <= 700 && count >= 512 {
             let chunks = rayon::current_num_threads().clamp(1, 16);
             let per = count.div_ceil(chunks);
             let parts: Vec<(Vec<f64>, Vec<f64>, Vec<PointSystem>)> = (0..chunks)
@@ -274,7 +359,9 @@ pub fn adjust(
                 .map(|chunk| {
                     let (mut s, mut b) = (vec![0.0; n * n], vec![0.0; n]);
                     let systems = (chunk * per..((chunk + 1) * per).min(count))
-                        .map(|index| point_system(index, tied, (&layout, options), &mut s, &mut b))
+                        .map(|index| {
+                            point_system(index, tied, (&layout, options, loss), &mut s, &mut b)
+                        })
                         .collect();
                     (s, b, systems)
                 })
@@ -290,7 +377,7 @@ pub fn adjust(
         } else {
             let (mut s, mut b) = (vec![0.0; n * n], vec![0.0; n]);
             let systems = (0..count)
-                .map(|index| point_system(index, tied, (&layout, options), &mut s, &mut b))
+                .map(|index| point_system(index, tied, (&layout, options, loss), &mut s, &mut b))
                 .collect();
             (s, b, systems)
         };
@@ -303,20 +390,20 @@ pub fn adjust(
                 let d = s[i * n + i];
                 s[i * n + i] = d + damping * d.max(1e-6 * mean);
             }
+            let invert_pt = |system: &PointSystem| {
+                let mut v = system.v;
+                let mean = (v[0][0] + v[1][1] + v[2][2]) / 3.0;
+                for k in 0..3 {
+                    v[k][k] += damping * v[k][k].max(1e-6 * mean.max(1e-12)) + 1e-12;
+                }
+                inverse(&v)
+            };
             let inverses: Vec<Option<Matrix>> = if options.fixed_points {
                 vec![None; count]
+            } else if count >= 512 {
+                systems.par_iter().map(invert_pt).collect()
             } else {
-                systems
-                    .par_iter()
-                    .map(|system| {
-                        let mut v = system.v;
-                        let mean = (v[0][0] + v[1][1] + v[2][2]) / 3.0;
-                        for k in 0..3 {
-                            v[k][k] += damping * v[k][k].max(1e-6 * mean.max(1e-12)) + 1e-12;
-                        }
-                        inverse(&v)
-                    })
-                    .collect()
+                systems.iter().map(invert_pt).collect()
             };
             if !options.fixed_points {
                 let reduce = |range: std::ops::Range<usize>, s: &mut [f64], rhs: &mut [f64]| {
@@ -339,7 +426,7 @@ pub fn adjust(
                     }
                 };
                 let chunks = rayon::current_num_threads().clamp(1, 8);
-                if n <= 1200 && count >= 64 && chunks > 1 {
+                if n <= 1200 && count >= 512 && chunks > 1 {
                     let per = count.div_ceil(chunks);
                     let parts: Vec<(Vec<f64>, Vec<f64>)> = (0..chunks)
                         .into_par_iter()
@@ -354,9 +441,13 @@ pub fn adjust(
                         })
                         .collect();
                     for (ds, dr) in parts {
-                        s.par_iter_mut()
-                            .zip(ds.par_iter())
-                            .for_each(|(x, y)| *x += y);
+                        if n * n >= 16_384 {
+                            s.par_iter_mut()
+                                .zip(ds.par_iter())
+                                .for_each(|(x, y)| *x += y);
+                        } else {
+                            s.iter_mut().zip(ds.iter()).for_each(|(x, y)| *x += y);
+                        }
                         rhs.iter_mut().zip(dr).for_each(|(x, y)| *x += y);
                     }
                 } else {
@@ -371,12 +462,15 @@ pub fn adjust(
             let mut moved: Vec<Camera> = cameras.to_vec();
             for (index, camera) in moved.iter_mut().enumerate() {
                 if let Some(start) = layout.start[index] {
-                    let turn = [step[start], step[start + 1], step[start + 2]];
-                    camera.view.turn = product(&rotation(turn), &camera.view.turn);
-                    camera.view.place = add(
-                        camera.view.place,
-                        [step[start + 3], step[start + 4], step[start + 5]],
-                    );
+                    let xi = [
+                        step[start],
+                        step[start + 1],
+                        step[start + 2],
+                        step[start + 3],
+                        step[start + 4],
+                        step[start + 5],
+                    ];
+                    camera.view = se3_left_update(&camera.view, xi);
                 }
                 if let Some(focal) = layout.focal.or(layout.own[index]) {
                     camera.focal *= step[focal].clamp(-0.5, 0.5).exp();
@@ -384,7 +478,7 @@ pub fn adjust(
             }
             let mut placed: Vec<Vector> = points.to_vec();
             if !options.fixed_points {
-                placed.par_iter_mut().enumerate().for_each(|(j, point)| {
+                let update_pt = |(j, point): (usize, &mut Vector)| {
                     let Some(vi) = &inverses[j] else {
                         return;
                     };
@@ -394,9 +488,14 @@ pub fn adjust(
                         b = minus(b, times(*w, step[*i]));
                     }
                     *point = add(*point, apply(vi, b));
-                });
+                };
+                if count >= 512 {
+                    placed.par_iter_mut().enumerate().for_each(update_pt);
+                } else {
+                    placed.iter_mut().enumerate().for_each(update_pt);
+                }
             }
-            let then = cost(&moved, &placed, sightings, options);
+            let then = cost_with_loss(&moved, &placed, sightings, loss);
             if then.is_finite() && then < now {
                 cameras.copy_from_slice(&moved);
                 points.copy_from_slice(&placed);
@@ -530,11 +629,277 @@ mod tests {
                 });
             }
             let costs = (0..2000)
-                .map(|_| cost(&cameras, &points, &sightings, &options).to_bits())
+                .map(|_| {
+                    cost_with_loss(
+                        &cameras,
+                        &points,
+                        &sightings,
+                        RobustLoss::Huber(options.huber),
+                    )
+                    .to_bits()
+                })
                 .collect();
             busy.store(false, std::sync::atomic::Ordering::Relaxed);
             costs
         });
         assert_eq!(costs.len(), 1, "{costs:?}");
+    }
+
+    /// Dense full-Hessian `(6C + 3P) × (6C + 3P)` LM reference solver on `SE(3)` for verifying
+    /// Schur-complement accuracy and asymptotic speedup invariant.
+    fn adjust_dense_reference(
+        cameras: &mut [Camera],
+        points: &mut [Vector],
+        sightings: &[Sighting],
+        options: &Options,
+        loss: RobustLoss,
+    ) -> f64 {
+        let layout = Layout::of(cameras.len(), options);
+        let nc = layout.size;
+        let np = points.len() * 3;
+        let total = nc + np;
+        let mut now = cost_with_loss(cameras, points, sightings, loss);
+        let mut damping = 1e-4;
+        for _ in 0..options.iterations {
+            let mut h = vec![0.0f64; total * total];
+            let mut g = vec![0.0f64; total];
+            for s in sightings {
+                let c_idx = s.camera as usize;
+                let p_idx = s.point as usize;
+                let cam = &cameras[c_idx];
+                let seen = cam.view.seen(points[p_idx]);
+                if seen[2] <= 1e-9 {
+                    continue;
+                }
+                let inv_z = 1.0 / seen[2];
+                let landed = [cam.focal * seen[0] * inv_z, cam.focal * seen[1] * inv_z];
+                let r = [landed[0] - s.at[0], landed[1] - s.at[1]];
+                let w = loss.weight(r[0].hypot(r[1]));
+                let a = [
+                    [cam.focal * inv_z, 0.0, -cam.focal * seen[0] * inv_z * inv_z],
+                    [0.0, cam.focal * inv_z, -cam.focal * seen[1] * inv_z * inv_z],
+                ];
+                let mut terms: Vec<(usize, [f64; 2])> = Vec::with_capacity(10);
+                if let Some(st) = layout.start[c_idx] {
+                    let k = skew(seen);
+                    for axis in 0..3 {
+                        let d = [-k[0][axis], -k[1][axis], -k[2][axis]];
+                        terms.push((st + axis, [dot(a[0], d), dot(a[1], d)]));
+                    }
+                    for axis in 0..3 {
+                        terms.push((st + 3 + axis, [a[0][axis], a[1][axis]]));
+                    }
+                }
+                let jp = [
+                    apply_back(&cam.view.turn, a[0]),
+                    apply_back(&cam.view.turn, a[1]),
+                ];
+                let p_base = nc + p_idx * 3;
+                for axis in 0..3 {
+                    terms.push((p_base + axis, [jp[0][axis], jp[1][axis]]));
+                }
+                for (i, ji) in &terms {
+                    g[*i] -= w * (ji[0] * r[0] + ji[1] * r[1]);
+                    for (j, jj) in &terms {
+                        h[i * total + j] += w * (ji[0] * jj[0] + ji[1] * jj[1]);
+                    }
+                }
+            }
+            let mean = ((0..total).map(|i| h[i * total + i]).sum::<f64>() / total.max(1) as f64)
+                .max(1e-12);
+            let mut improved = false;
+            for _ in 0..10 {
+                let mut hd = h.clone();
+                for i in 0..total {
+                    let d = hd[i * total + i];
+                    hd[i * total + i] = d + damping * d.max(1e-6 * mean) + 1e-12;
+                }
+                let mut step = g.clone();
+                if !solve_positive(&mut hd, total, &mut step) {
+                    damping *= 10.0;
+                    continue;
+                }
+                let mut moved = cameras.to_vec();
+                for (i, cam) in moved.iter_mut().enumerate() {
+                    if let Some(st) = layout.start[i] {
+                        cam.view = se3_left_update(
+                            &cam.view,
+                            [
+                                step[st],
+                                step[st + 1],
+                                step[st + 2],
+                                step[st + 3],
+                                step[st + 4],
+                                step[st + 5],
+                            ],
+                        );
+                    }
+                }
+                let mut placed = points.to_vec();
+                for (p_idx, pt) in placed.iter_mut().enumerate() {
+                    let b = nc + p_idx * 3;
+                    *pt = add(*pt, [step[b], step[b + 1], step[b + 2]]);
+                }
+                let then = cost_with_loss(&moved, &placed, sightings, loss);
+                if then.is_finite() && then < now {
+                    cameras.copy_from_slice(&moved);
+                    points.copy_from_slice(&placed);
+                    let gain = now - then;
+                    now = then;
+                    damping = (damping / 3.0).max(1e-9);
+                    improved = gain > 1e-6 * now.max(1e-12);
+                    break;
+                }
+                damping *= 4.0;
+            }
+            if !improved {
+                break;
+            }
+        }
+        now
+    }
+
+    #[test]
+    fn wave7_se3_schur_matches_or_beats_dense_lm_and_cauchy_rejects_outliers() {
+        let mut part = parts(2026);
+        let truth: Vec<Vector> = (0..120)
+            .map(|_| [part() * 6.0, part() * 4.0, 7.0 + part() * 4.0])
+            .collect();
+        let focal = 850.0;
+        let true_cams: Vec<Camera> = (0..8)
+            .map(|i| {
+                let fi = i as f64;
+                Camera {
+                    view: View {
+                        turn: rotation([0.02 * fi, -0.05 * fi, 0.015 * fi]),
+                        place: [0.35 * fi, 0.06 * fi, -0.05 * fi],
+                    },
+                    focal,
+                }
+            })
+            .collect();
+        let mut sightings = Vec::new();
+        for (c, cam) in true_cams.iter().enumerate() {
+            for (p, pt) in truth.iter().enumerate() {
+                sightings.push(Sighting {
+                    camera: c as u32,
+                    point: p as u32,
+                    at: off(cam, *pt, [0.0, 0.0]).unwrap(),
+                });
+            }
+        }
+        let mut init_cams = true_cams.clone();
+        for (i, cam) in init_cams.iter_mut().enumerate().skip(2) {
+            cam.view = se3_left_update(
+                &cam.view,
+                [
+                    0.015 * (i as f64 * 0.3).sin(),
+                    -0.012,
+                    0.01,
+                    0.04,
+                    -0.03,
+                    0.02,
+                ],
+            );
+        }
+        let init_pts: Vec<Vector> = truth
+            .iter()
+            .map(|pt| add(*pt, [part() * 0.12, part() * 0.12, part() * 0.25]))
+            .collect();
+        let opts = Options {
+            free_focal: false,
+            own_focals: false,
+            fixed_points: false,
+            fixed: vec![true, true, false, false, false, false, false, false],
+            huber: 2.0,
+            iterations: 25,
+        };
+
+        // 1. Compare Schur Complement SE(3) LM vs Dense full-Hessian SE(3) LM.
+        let mut schur_cams = init_cams.clone();
+        let mut schur_pts = init_pts.clone();
+        let t_schur = std::time::Instant::now();
+        let schur_cost = adjust_with_loss(
+            &mut schur_cams,
+            &mut schur_pts,
+            &sightings,
+            &opts,
+            RobustLoss::Huber(2.0),
+        );
+        let schur_dt = t_schur.elapsed();
+
+        let mut dense_cams = init_cams.clone();
+        let mut dense_pts = init_pts.clone();
+        let t_dense = std::time::Instant::now();
+        let dense_cost = adjust_dense_reference(
+            &mut dense_cams,
+            &mut dense_pts,
+            &sightings,
+            &opts,
+            RobustLoss::Huber(2.0),
+        );
+        let dense_dt = t_dense.elapsed();
+
+        let schur_rmse = (schur_cost / sightings.len() as f64).sqrt();
+        let dense_rmse = (dense_cost / sightings.len() as f64).sqrt();
+        assert!(
+            schur_rmse <= dense_rmse + 1e-4 && schur_rmse < 1e-3,
+            "Schur RMSE ({schur_rmse:.3e}) worse than dense ({dense_rmse:.3e})"
+        );
+        assert!(
+            schur_dt < dense_dt,
+            "Schur LM ({schur_dt:?}) should be faster than dense LM ({dense_dt:?})"
+        );
+        // Verify exact SO(3) orthogonality `R^T R = I` for every camera.
+        for cam in &schur_cams {
+            let rtr = product(&transposed(&cam.view.turn), &cam.view.turn);
+            for r in 0..3 {
+                for c in 0..3 {
+                    let target = if r == c { 1.0 } else { 0.0 };
+                    assert!(
+                        (rtr[r][c] - target).abs() < 1e-12,
+                        "SO(3) orthogonality drifted: {rtr:?}"
+                    );
+                }
+            }
+        }
+
+        // 2. Cauchy IRLS robustness with 12% gross 60px outliers.
+        let mut noisy_sightings = sightings.clone();
+        let mut is_outlier = vec![false; noisy_sightings.len()];
+        for (idx, s) in noisy_sightings.iter_mut().enumerate() {
+            if idx % 9 == 0 {
+                s.at[0] += 60.0;
+                s.at[1] -= 45.0;
+                is_outlier[idx] = true;
+            }
+        }
+        let mut cauchy_cams = init_cams;
+        let mut cauchy_pts = init_pts;
+        let _ = adjust_with_loss(
+            &mut cauchy_cams,
+            &mut cauchy_pts,
+            &noisy_sightings,
+            &opts,
+            RobustLoss::Cauchy(1.5),
+        );
+        let (mut inlier_se, mut inlier_n) = (0.0, 0usize);
+        for (idx, s) in noisy_sightings.iter().enumerate() {
+            if !is_outlier[idx] {
+                let err = off(
+                    &cauchy_cams[s.camera as usize],
+                    cauchy_pts[s.point as usize],
+                    s.at,
+                )
+                .expect("in front");
+                inlier_se += err[0] * err[0] + err[1] * err[1];
+                inlier_n += 1;
+            }
+        }
+        let inlier_rmse = (inlier_se / inlier_n as f64).sqrt();
+        assert!(
+            inlier_rmse < 0.05,
+            "Cauchy SE(3) BA failed to reject gross outliers: inlier_rmse={inlier_rmse:.4}"
+        );
     }
 }

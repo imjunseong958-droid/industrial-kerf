@@ -154,6 +154,82 @@ impl Drawing {
         }
         image
     }
+
+    /// Build compact KB-scale [`kerf_gpu::motion::GpuSoundData`] for GPU-native `gen=sound`
+    /// rasterization (`motion_sound.wgsl`), uploading only per-bar levels or waveform samples
+    /// instead of a 133 MB 4K CPU image.
+    pub(super) fn sound_gpu_data(
+        &self,
+        sequence: &SequencePlan,
+        plan: &ClipPlan,
+        show: &SoundShow,
+        run: &SourceRun,
+        roi: Option<(u32, u32, u32, u32)>,
+    ) -> Option<kerf_gpu::motion::GpuSoundData> {
+        let (full_w, full_h) = run.picture();
+        let (ox, oy, out_w, out_h) = roi.unwrap_or((0, 0, full_w as u32, full_h as u32));
+        let rate = crate::sound::RATE;
+        let frames = ((show.window * f64::from(rate)) as usize).clamp(16, 1 << 16);
+        let at = plan.clip.sequence_time(run.at).seconds() - show.window / 2.0;
+        let stereo = self.heard(sequence, &show.track, at, frames, rate)?;
+        let wave: Vec<f64> = stereo
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[left, right]| f64::from(left + right) / 2.0)
+            .collect();
+        let tall = run.size.1 as f64;
+        let (wide, high) = (show.width * tall, show.height * tall);
+        let [middle_x, middle_y] = run.middle();
+        let color = premultiplied(show.color);
+        let bars = show.bars.max(2);
+        let left_x = (middle_x - wide / 2.0) as f32;
+        match show.heard {
+            Heard::Spectrum => {
+                let values: Vec<f32> = loudness(&wave, f64::from(rate), bars)
+                    .into_iter()
+                    .map(|v| v as f32)
+                    .collect();
+                Some(kerf_gpu::motion::GpuSoundData {
+                    width: out_w,
+                    height: out_h,
+                    origin: [ox as f32, oy as f32],
+                    left_x,
+                    base_y: (middle_y + high / 2.0) as f32,
+                    wide: wide as f32,
+                    high: high as f32,
+                    ratio_or_half_stroke: 0.7,
+                    step_x: (wide / bars as f64) as f32,
+                    mode: 0,
+                    color,
+                    values,
+                })
+            }
+            Heard::Waveform => {
+                let last = (wave.len() - 1) as f64;
+                let values: Vec<f32> = (0..bars)
+                    .map(|index| {
+                        let along = index as f64 / (bars - 1) as f64;
+                        wave[(along * last).round() as usize].clamp(-1.0, 1.0) as f32
+                    })
+                    .collect();
+                Some(kerf_gpu::motion::GpuSoundData {
+                    width: out_w,
+                    height: out_h,
+                    origin: [ox as f32, oy as f32],
+                    left_x,
+                    base_y: middle_y as f32,
+                    wide: wide as f32,
+                    high: high as f32,
+                    ratio_or_half_stroke: (show.line * tall * 0.5) as f32,
+                    step_x: (wide / (bars - 1) as f64) as f32,
+                    mode: 1,
+                    color,
+                    values,
+                })
+            }
+        }
+    }
 }
 
 /// `figure` filled in `fill` and stroked `width` wide in `stroke`, all of it, untapered.

@@ -1560,3 +1560,108 @@ fn wave6_gpu_image_clone_heal_and_fill_match_cpu_and_stay_on_gpu() {
         }
     }
 }
+
+#[test]
+fn wave7_gpu_source_sound_spectrum_and_waveform_match_cpu() {
+    if kerf_gpu::shared().is_none() {
+        eprintln!("no GPU; skipping");
+        return;
+    }
+    // Synthesize a deterministic 1-second 48 kHz stereo PCM WAV without external tools.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wav_path = dir.path().join("tone.wav");
+    {
+        let rate = 48_000u32;
+        let frames = rate as usize;
+        let data_bytes = (frames * 2 * 2) as u32;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        buf.extend_from_slice(&rate.to_le_bytes());
+        buf.extend_from_slice(&(rate * 4).to_le_bytes());
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let t = i as f64 / f64::from(rate);
+            let s = 0.45 * (std::f64::consts::TAU * 330.0 * t).sin()
+                + 0.35 * (std::f64::consts::TAU * 1320.0 * t).sin()
+                + 0.15 * (std::f64::consts::TAU * 4200.0 * t).sin();
+            let q = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            buf.extend_from_slice(&q.to_le_bytes());
+            buf.extend_from_slice(&q.to_le_bytes());
+        }
+        std::fs::write(&wav_path, &buf).expect("write wav");
+    }
+    let path_str = wav_path.to_string_lossy().replace('\\', "/");
+
+    for (label, set_line) in [
+        (
+            "spectrum",
+            "track=A1 kind=spectrum width=1.1 height=0.55 bars=32 color=#ff8830",
+        ),
+        (
+            "waveform",
+            "track=A1 kind=waveform width=1.1 height=0.55 bars=64 line=0.015 color=#30d0ff",
+        ),
+    ] {
+        let document = format!(
+            concat!(
+                "kerf 1\n",
+                "project name=\"w7_sound\"\n",
+                "media a path=\"{path}\" rate=24 dur=24f audio=2ch@48000\n",
+                "sequence s1 rate=24 size=480x270 audio=48000\n",
+                "  track V1 video\n",
+                "    clip bg gen=solid@1 at=0f dur=24f\n",
+                "      set color=#121824\n",
+                "  track V2 video\n",
+                "    clip viz gen=sound@1 at=0f dur=24f\n",
+                "      set {set_line}\n",
+                "  track A1 audio\n",
+                "    clip a1 media=a src=0f at=0f dur=24f\n",
+            ),
+            path = path_str,
+            set_line = set_line
+        );
+        let gpu = compositor(&document, Accel::Always, false);
+        let cpu = compositor(&document, Accel::Never, false);
+        let at = Rate::FPS_24.time_of(10);
+        let on_gpu = gpu
+            .frame_on_gpu(at, 1.0)
+            .unwrap_or_else(|| panic!("Source::Sound {label} fell back to CPU"));
+        let on_cpu = cpu.frame(at, 1.0);
+        let mut sum = 0u64;
+        let mut worst = 0u8;
+        let mut lit_pixels = 0usize;
+        for (a, b) in on_gpu
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(on_cpu.rgba.as_chunks::<4>().0)
+        {
+            if a[0] > 40 || a[2] > 40 {
+                lit_pixels += 1;
+            }
+            for c in 0..4 {
+                let d = a[c].abs_diff(b[c]);
+                sum += u64::from(d);
+                worst = worst.max(d);
+            }
+        }
+        let mean = sum as f64 / on_gpu.rgba.len() as f64;
+        assert!(
+            lit_pixels > 500,
+            "Source::Sound {label} drew too few pixels ({lit_pixels})"
+        );
+        assert!(
+            mean < 0.3 && worst <= 3,
+            "Source::Sound {label} GPU vs CPU drifted: mean {mean:.4}, worst {worst}"
+        );
+    }
+}

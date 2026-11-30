@@ -3904,6 +3904,8 @@ mod tests {
             ("motion_shape", include_str!("motion_shape.wgsl")),
             ("motion_particles", include_str!("motion_particles.wgsl")),
             ("motion_warp", include_str!("motion_warp.wgsl")),
+            ("motion_sound", include_str!("motion_sound.wgsl")),
+            ("flow_metrics", include_str!("flow_metrics.wgsl")),
             ("pyramid", include_str!("pyramid.wgsl")),
             ("poisson_mg", include_str!("poisson_mg.wgsl")),
             ("patchmatch", include_str!("patchmatch.wgsl")),
