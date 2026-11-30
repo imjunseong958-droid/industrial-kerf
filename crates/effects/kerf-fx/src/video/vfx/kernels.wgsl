@@ -2069,3 +2069,50 @@ fn vr_finish(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
 }
+
+fn load_aux_or_clear(p: vec2<i32>) -> vec4<f32> {
+    let size = vec2<i32>(textureDimensions(aux));
+    if p.x < 0 || p.y < 0 || p.x >= size.x || p.y >= size.y {
+        return vec4(0.0);
+    }
+    return textureLoad(aux, p, 0);
+}
+
+fn sample_aux(x: f32, y: f32) -> vec4<f32> {
+    let f = vec2(x, y) - 0.5;
+    let p0 = floor(f);
+    let t = f - p0;
+    let p = vec2<i32>(p0);
+    let a = load_aux_or_clear(p);
+    let b = load_aux_or_clear(p + vec2(1, 0));
+    let c = load_aux_or_clear(p + vec2(0, 1));
+    let d = load_aux_or_clear(p + vec2(1, 1));
+    let top = a + (b - a) * t.x;
+    let bottom = c + (d - c) * t.x;
+    return top + (bottom - top) * t.y;
+}
+
+// `color::apply_matte` (`key.trackmatte`): multiplies `src` (layer) by `aux` (output-sized
+// matte track) sampled through affine `to_output` (`x' = a*x + c*y + e`, `y' = b*x + d*y + f`).
+// a.x: use_luma (0=alpha, 1=luma), a.y: reverse (0 or 1).
+// p0: [a, b, c, d], p1.xy: [e, f].
+@compute @workgroup_size(16, 16)
+fn track_matte(@builtin(global_invocation_id) id: vec3<u32>) {
+    if !inside(id) { return; }
+    let p = vec2<i32>(id.xy);
+    let px = textureLoad(src, p, 0);
+    let lx = f32(id.x) + 0.5;
+    let ly = f32(id.y) + 0.5;
+    let ox = u.p0.x * lx + u.p0.z * ly + u.p1.x;
+    let oy = u.p0.y * lx + u.p0.w * ly + u.p1.y;
+    let s = sample_aux(ox, oy);
+    var v = s.a;
+    if u.a.x != 0u {
+        let lv = clamp(luma(s.rgb), 0.0, 1.0);
+        v = select(1.055 * pow(lv, 1.0 / 2.4) - 0.055, lv * 12.92, lv <= 0.0031308);
+    }
+    if u.a.y != 0u {
+        v = 1.0 - v;
+    }
+    textureStore(dst, p, px * clamp(v, 0.0, 1.0));
+}

@@ -54,6 +54,17 @@ pub enum OnGpu {
     Nothing,
     Effect(instance::GpuEffect),
     Correct(Correction),
+    /// Track Matte Key (`key.trackmatte`): multiplies the layer by 0-based video track `track`.
+    TrackMatte {
+        track: usize,
+        use_luma: bool,
+        reverse: bool,
+    },
+    /// Posterize Time (`time.posterizetime`): replaces the layer with the clip evaluated `dt`
+    /// seconds earlier (up to this effect index, with nested temporal effects skipped).
+    PosterizeTime {
+        dt: f64,
+    },
 }
 
 /// An effect of this crate as the GPU runs it, beside how the CPU does: the same effect,
@@ -267,6 +278,45 @@ impl KernelEffect for Carried {
         let Some(instance) = instance::instance(effect, run.at, on, run.track) else {
             return Some(OnGpu::Nothing);
         };
+        if instance.effect == "track_matte" {
+            let choice = |key: &str| {
+                instance.params.get(key).map_or(0, |p| match p.value {
+                    crate::video::project::ParamValue::Choice(v) => v,
+                    _ => 0,
+                })
+            };
+            let flag = |key: &str| {
+                instance.params.get(key).is_some_and(|p| {
+                    matches!(p.value, crate::video::project::ParamValue::Bool(true))
+                })
+            };
+            let idx = choice("matte") as usize;
+            if idx == 0 {
+                return Some(OnGpu::Nothing);
+            }
+            return Some(OnGpu::TrackMatte {
+                track: idx - 1,
+                use_luma: choice("composite") == 1,
+                reverse: flag("reverse"),
+            });
+        }
+        if instance.effect == "posterize_time" {
+            let rate = instance
+                .params
+                .get("rate")
+                .map_or(24.0, |p| match p.value {
+                    crate::video::project::ParamValue::Float(v) => v,
+                    _ => 24.0,
+                })
+                .max(0.01);
+            let t = run.at.seconds();
+            let q = (t * rate + 1e-6).floor() / rate;
+            let dt = q - t;
+            if dt.abs() < 1e-6 {
+                return Some(OnGpu::Nothing);
+            }
+            return Some(OnGpu::PosterizeTime { dt });
+        }
         // One that reads the clip's other frames reads them on the CPU.
         if vfx::is_temporal(&instance.effect) {
             return None;

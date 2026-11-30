@@ -336,3 +336,25 @@ pub struct UltraKey {
 pub fn available(gpu: &'static Gpu) -> bool {
     stage::stage(gpu).is_some()
 }
+
+/// Apply Track Matte Key (`key.trackmatte`) directly on GPU: multiplies `layer` by `matte`
+/// (output-sized track picture) sampled through affine `to_output = [a, b, c, d, e, f]`.
+pub fn apply_track_matte(
+    frame: &mut kerf_gpu::Frame<'static>,
+    layer: kerf_gpu::Picture,
+    matte: &kerf_gpu::Picture,
+    to_output: [f32; 6],
+    use_luma: bool,
+    reverse: bool,
+) -> Option<kerf_gpu::Picture> {
+    let stage = stage::stage(frame.gpu())?;
+    let numbers = stage::U {
+        a: [u32::from(use_luma), u32::from(reverse), 0, 0],
+        p0: [to_output[0], to_output[1], to_output[2], to_output[3]],
+        p1: [to_output[4], to_output[5], 0.0, 0.0],
+        ..stage::U::default()
+    };
+    let out = stage.pass(frame, &stage.track_matte, &layer, Some(matte), &numbers);
+    frame.release(layer);
+    Some(out)
+}

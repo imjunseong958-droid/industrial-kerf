@@ -153,6 +153,58 @@ enum Op {
     Correct(Correction),
     /// [`Op::Correct`], written for 0 to 1, on a picture holding values over 1.
     HeldCorrect(Correction),
+    /// Track Matte Key (`key.trackmatte`): multiplies the layer by 0-based video track `track`.
+    TrackMatte {
+        track: usize,
+        use_luma: bool,
+        reverse: bool,
+    },
+    /// Posterize Time (`time.posterizetime`): replaces the picture with the clip evaluated `dt`
+    /// seconds earlier up to `effect_index` (with nested temporal effects skipped).
+    PosterizeTime {
+        dt: f64,
+        effect_index: usize,
+    },
+}
+
+/// Execution context for GPU ops that sample another track (`TrackMatte`) or another clip moment
+/// (`PosterizeTime`).
+#[derive(Clone, Copy)]
+struct OpCtx<'a> {
+    sequence: &'a SequencePlan,
+    plan: &'a ClipPlan,
+    at: Time,
+    scale: f64,
+    canvas: (u32, u32),
+    to_output: Affine,
+    nested: bool,
+}
+
+const MAX_GPU_TRACK_DEPTH: u8 = 2;
+
+thread_local! {
+    static GPU_TRACK_DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+struct TrackDepthGuard;
+
+impl TrackDepthGuard {
+    fn enter() -> Option<Self> {
+        GPU_TRACK_DEPTH.with(|depth| {
+            let cur = depth.get();
+            if cur >= MAX_GPU_TRACK_DEPTH {
+                return None;
+            }
+            depth.set(cur + 1);
+            Some(Self)
+        })
+    }
+}
+
+impl Drop for TrackDepthGuard {
+    fn drop(&mut self) {
+        GPU_TRACK_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
 }
 
 /// What a clip's picture is before its effects, in numbers.
@@ -1067,6 +1119,19 @@ impl Drawing {
                 kerf_fx::picture::OnGpu::Nothing => {}
                 kerf_fx::picture::OnGpu::Effect(op) => ops.push(Op::Effect(op)),
                 kerf_fx::picture::OnGpu::Correct(correction) => ops.push(Op::Correct(correction)),
+                kerf_fx::picture::OnGpu::TrackMatte {
+                    track,
+                    use_luma,
+                    reverse,
+                } => ops.push(Op::TrackMatte {
+                    track,
+                    use_luma,
+                    reverse,
+                }),
+                kerf_fx::picture::OnGpu::PosterizeTime { dt } => ops.push(Op::PosterizeTime {
+                    dt,
+                    effect_index: index,
+                }),
             }
             if ops.len() > before {
                 match (way, ops.pop()) {
@@ -1141,48 +1206,15 @@ impl Drawing {
             }
             let track = tracks[next];
             next += 1;
-            for (index, shown) in track.shown.iter().enumerate() {
-                if !shown.shows(at) {
-                    continue;
-                }
-                canvas = match track.pair_at(index, at) {
-                    // Drawn once, at the first of its clips that shows.
-                    Some(pair) if index == pair.from || !track.shown[pair.from].shows(at) => {
-                        let on = (plan, track);
-                        self.gpu_pair(frame, canvas, on, pair, depth.as_mut(), (at, scale))?
-                    }
-                    Some(_) => canvas,
-                    None => {
-                        let (on, moment) = ((plan, shown), (at, scale));
-                        let blend = shown.plan.blend;
-                        self.gpu_layer(frame, canvas, on, depth.as_mut(), moment, blend)?
-                    }
-                };
-            }
-            if self.pass == Pass::Picture {
-                for dip in track.dips.iter().filter(|dip| dip.shows(at)) {
-                    let opacity = f64::from(dip.color.a) / 255.0
-                        * (1.0 - (2.0 * progress(at, dip.from, dip.to) - 1.0).abs());
-                    let solid = frame.filled(
-                        w as u32,
-                        h as u32,
-                        premultiplied(Rgba {
-                            a: 255,
-                            ..dip.color
-                        }),
-                    );
-                    let whole = Rect::new(0.0, 0.0, w as f64, h as f64);
-                    canvas = frame.composite(
-                        canvas,
-                        &solid,
-                        &Affine::IDENTITY,
-                        whole,
-                        opacity as f32,
-                        Blend::Normal,
-                    );
-                    frame.release(solid);
-                }
-            }
+            canvas = self.gpu_render_track(
+                frame,
+                canvas,
+                plan,
+                track,
+                depth.as_mut(),
+                (at, scale),
+                (w, h),
+            )?;
         }
         if self.captions && self.pass == Pass::Picture {
             for caption in plan.captions.iter().filter(|caption| caption.shows(at)) {
@@ -2024,7 +2056,16 @@ impl Drawing {
         if self.pass == Pass::Picture && !plan.effects.is_empty() {
             let shape = self.gpu_shape(sequence, plan, at, scale, None);
             let ops = self.gpu_ops(sequence, plan, time, at, scale, &shape)?;
-            drawn = run_gpu_ops(frame, drawn, &ops)?;
+            let ctx = OpCtx {
+                sequence,
+                plan,
+                at,
+                scale,
+                canvas: size,
+                to_output: Affine::IDENTITY,
+                nested: false,
+            };
+            drawn = self.run_gpu_ops_ctx(frame, drawn, &ops, &ctx)?;
         }
         Some(Some((drawn, opacity)))
     }
@@ -2479,50 +2520,78 @@ impl Drawing {
                 opaque: false,
             }));
         };
-        // Media that cannot be read draws nothing, as on the CPU.
-        let Some(picture) = self.gpu_source(frame, sequence, plan, time, scale, &shape)? else {
-            return Some(None);
+        let ctx = OpCtx {
+            sequence,
+            plan,
+            at,
+            scale,
+            canvas,
+            to_output: shape.to_output,
+            nested: false,
         };
-        let mut picture = picture;
-        let size = (f64::from(plan.size.0), f64::from(plan.size.1));
+        // Dead-code elimination for `time.posterizetime`: because `PosterizeTime` discards the
+        // current picture and replaces it with the clip evaluated at `seq_at` through `0..upto`,
+        // jumping straight to the last `PosterizeTime` in `ops` avoids decoding, rasterizing,
+        // uploading, and running earlier effects on a frame at `at` that would be thrown away
+        // (while still keeping `crop` and `to_output` from `at`, matching CPU).
+        let last_posterize = if !matches!(
+            plan.source,
+            Source::Adjustment | Source::Mesh | Source::Nothing
+        ) {
+            ops.iter().enumerate().rev().find_map(|(pos, op)| match op {
+                Op::PosterizeTime { dt, effect_index } => {
+                    Time::from_seconds(*dt).map(|delta| (pos, delta, *effect_index))
+                }
+                _ => None,
+            })
+        } else {
+            None
+        };
+        let working = if plan.letterboxed {
+            canvas
+        } else if matches!(plan.source, Source::Media { .. }) {
+            (0, 0)
+        } else {
+            (shape.size.0 as u32, shape.size.1 as u32)
+        };
+        let (mut picture, mut crop, ops_tail): (GpuPicture, Option<Rect>, &[Op]) =
+            if let Some((pt_pos, delta, effect_index)) = last_posterize
+                && let seq_at = clip.sequence_time(time + delta)
+                && let Some(q_pic) =
+                    self.gpu_posterized_picture(frame, &ctx, seq_at, working, effect_index)?
+            {
+                let size = (f64::from(plan.size.0), f64::from(plan.size.1));
+                let past = shape.past.as_ref().map(frame_in);
+                let crop = if plan.letterboxed {
+                    None
+                } else {
+                    match past {
+                        Some(past) => {
+                            let whole = Rect::new(0.0, 0.0, f64::from(q_pic.w), f64::from(q_pic.h));
+                            crop_past(plan, time, past, whole)
+                        }
+                        None => crop_rect(
+                            plan,
+                            time,
+                            size,
+                            shape.source_per,
+                            (q_pic.w as usize, q_pic.h as usize),
+                        ),
+                    }
+                };
+                (q_pic, crop, &ops[pt_pos + 1..])
+            } else {
+                // Media that cannot be read draws nothing, as on the CPU.
+                let Some((pic, crop)) =
+                    self.gpu_clip_input(frame, sequence, plan, at, scale, canvas, &shape)?
+                else {
+                    return Some(None);
+                };
+                (pic, crop, &ops[..])
+            };
         let source_per = shape.source_per;
         let past = shape.past.as_ref().map(frame_in);
-        let mut crop = match past {
-            Some(past) => {
-                let whole = Rect::new(0.0, 0.0, f64::from(picture.w), f64::from(picture.h));
-                crop_past(plan, time, past, whole)
-            }
-            None => crop_rect(
-                plan,
-                time,
-                size,
-                source_per,
-                (picture.w as usize, picture.h as usize),
-            ),
-        };
-        if plan.letterboxed {
-            let place = sequence.placement(plan, at).scaled(scale).to_output;
-            let m = place.then_apply(&Affine::scale(1.0 / source_per, 1.0 / source_per));
-            let whole = Rect::new(0.0, 0.0, picture.w as f64, picture.h as f64);
-            let boxed = frame.filled(canvas.0, canvas.1, [0.0, 0.0, 0.0, 1.0]);
-            let boxed = frame.composite(
-                boxed,
-                &picture,
-                &m,
-                crop.take().unwrap_or(whole),
-                1.0,
-                Blend::Normal,
-            );
-            frame.release(picture);
-            picture = boxed;
-        } else {
-            let at_past = past.map_or((0.0, 0.0), |past| (past.x, past.y));
-            let specs = gpu_mask_specs(&clip.masks, size, source_per, time, at_past);
-            if !specs.is_empty() {
-                picture = frame.mask(picture, &specs)?;
-            }
-        }
-        picture = run_gpu_ops(frame, picture, &ops)?;
+        picture = self.run_gpu_ops_ctx(frame, picture, ops_tail, &ctx)?;
         let mut to_output = shape.to_output;
         let mut past = past;
         let tall = past.map_or(f64::from(plan.size.1) * source_per, |past| past.h);
@@ -2661,7 +2730,16 @@ impl Drawing {
         let (sequence, plan, at, scale) = placed;
         let (w, h) = (canvas.w as usize, canvas.h as usize);
         let mut adjusted = frame.copy(&canvas);
-        adjusted = run_gpu_ops(frame, adjusted, ops)?;
+        let ctx = OpCtx {
+            sequence,
+            plan,
+            at,
+            scale,
+            canvas: (canvas.w, canvas.h),
+            to_output: Affine::IDENTITY,
+            nested: false,
+        };
+        adjusted = self.run_gpu_ops_ctx(frame, adjusted, ops, &ctx)?;
         let placement = sequence.placement(plan, at).scaled(scale);
         let time = placement.time();
         let size = (f64::from(plan.size.0), f64::from(plan.size.1));
@@ -2776,98 +2854,440 @@ impl Drawing {
                 frame.image_kept(&key, || title_on(title, &run))
             }
             Source::Sound(show) => frame.image(&self.sound_on(sequence, plan, show, &run)),
-            Source::Drawn(source) => frame.image(&source.draw(&plan.clip, &run)),
+            Source::Drawn(source) => match drawn_key(source.id(), &plan.clip, &run) {
+                Some(key) => frame.image_kept(&key, || source.draw(&plan.clip, &run)),
+                None => frame.image(&source.draw(&plan.clip, &run)),
+            },
             Source::Adjustment | Source::Nothing | Source::Mesh => return None,
         }))
     }
-}
 
-/// Run a sequence of GPU clip ops, fusing spatial ops (`Resample`/`Crop`) with trailing pointwise
-/// ops, commuting `Crop` past leading RGB-only ops into one spatial-fused dispatch, and fusing
-/// contiguous pointwise chains (or single ops that prefer fusion, such as `Lumetri` look+wheels)
-/// into a single compiled GPU dispatch.
-fn run_gpu_ops(
-    frame: &mut GpuFrame<'static>,
-    mut picture: GpuPicture,
-    ops: &[Op],
-) -> Option<GpuPicture> {
-    let mut i = 0;
-    while i < ops.len() {
-        if let Op::Effect(effect) = &ops[i]
-            && let Some(spatial) = effect.as_spatial_op()
-        {
-            let mut tail = Vec::new();
-            let mut j = i + 1;
+    /// Render a single video track's active clips, transitions, and dips onto `canvas`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPU track rendering threads frame, canvas, sequence, track, optional depth scene, timing, and size"
+    )]
+    fn gpu_render_track(
+        &self,
+        frame: &mut GpuFrame<'static>,
+        mut canvas: GpuPicture,
+        plan: &SequencePlan,
+        track: &TrackPlan,
+        mut depth: Option<&mut Depth>,
+        (at, scale): (Time, f64),
+        (w, h): (usize, usize),
+    ) -> Option<GpuPicture> {
+        for (index, shown) in track.shown.iter().enumerate() {
+            if !shown.shows(at) {
+                continue;
+            }
+            canvas = match track.pair_at(index, at) {
+                // Drawn once, at the first of its clips that shows.
+                Some(pair) if index == pair.from || !track.shown[pair.from].shows(at) => {
+                    let on = (plan, track);
+                    self.gpu_pair(frame, canvas, on, pair, depth.as_deref_mut(), (at, scale))?
+                }
+                Some(_) => canvas,
+                None => {
+                    let (on, moment) = ((plan, shown), (at, scale));
+                    let blend = shown.plan.blend;
+                    self.gpu_layer(frame, canvas, on, depth.as_deref_mut(), moment, blend)?
+                }
+            };
+        }
+        if self.pass == Pass::Picture {
+            for dip in track.dips.iter().filter(|dip| dip.shows(at)) {
+                let opacity = f64::from(dip.color.a) / 255.0
+                    * (1.0 - (2.0 * progress(at, dip.from, dip.to) - 1.0).abs());
+                let solid = frame.filled(
+                    w as u32,
+                    h as u32,
+                    premultiplied(Rgba {
+                        a: 255,
+                        ..dip.color
+                    }),
+                );
+                let whole = Rect::new(0.0, 0.0, w as f64, h as f64);
+                canvas = frame.composite(
+                    canvas,
+                    &solid,
+                    &Affine::IDENTITY,
+                    whole,
+                    opacity as f32,
+                    Blend::Normal,
+                );
+                frame.release(solid);
+            }
+        }
+        Some(canvas)
+    }
+
+    /// Render a single track as its own output-sized GPU picture for `key.trackmatte` (matching CPU
+    /// `ClipEnv::track`), with cycle protection via [`TrackDepthGuard`].
+    fn gpu_track_canvas(
+        &self,
+        frame: &mut GpuFrame<'static>,
+        sequence: &SequencePlan,
+        track_index: usize,
+        (at, scale): (Time, f64),
+        canvas: (u32, u32),
+    ) -> Option<GpuPicture> {
+        let _guard = TrackDepthGuard::enter()?;
+        let track = sequence.tracks.get(track_index)?;
+        let (w, h) = (canvas.0 as usize, canvas.1 as usize);
+        let in_depth = track.shown.iter().any(|shown| shown.plan.three_d);
+        let mut depth = if in_depth {
+            Some(self.gpu_depth(frame, sequence, &[track], at, scale, (w, h), None)?)
+        } else {
+            None
+        };
+        let empty = frame.clear(canvas.0, canvas.1);
+        self.gpu_render_track(
+            frame,
+            empty,
+            sequence,
+            track,
+            depth.as_mut(),
+            (at, scale),
+            (w, h),
+        )
+    }
+
+    /// Draw a clip's GPU source picture at `at` with letterboxing or analytic clip masks applied,
+    /// matching CPU [`Drawing::input`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPU clip input mirrors Drawing::input parameters"
+    )]
+    fn gpu_clip_input(
+        &self,
+        frame: &mut GpuFrame<'static>,
+        sequence: &SequencePlan,
+        plan: &ClipPlan,
+        at: Time,
+        scale: f64,
+        canvas: (u32, u32),
+        shape: &Shape,
+    ) -> Option<Option<(GpuPicture, Option<Rect>)>> {
+        let time = plan.clip.time_at(at);
+        let Some(mut picture) = self.gpu_source(frame, sequence, plan, time, scale, shape)? else {
+            return Some(None);
+        };
+        let size = (f64::from(plan.size.0), f64::from(plan.size.1));
+        let source_per = shape.source_per;
+        let past = shape.past.as_ref().map(frame_in);
+        let mut crop = match past {
+            Some(past) => {
+                let whole = Rect::new(0.0, 0.0, f64::from(picture.w), f64::from(picture.h));
+                crop_past(plan, time, past, whole)
+            }
+            None => crop_rect(
+                plan,
+                time,
+                size,
+                source_per,
+                (picture.w as usize, picture.h as usize),
+            ),
+        };
+        if plan.letterboxed {
+            let place = sequence.placement(plan, at).scaled(scale).to_output;
+            let m = place.then_apply(&Affine::scale(1.0 / source_per, 1.0 / source_per));
+            let whole = Rect::new(0.0, 0.0, picture.w as f64, picture.h as f64);
+            let boxed = frame.filled(canvas.0, canvas.1, [0.0, 0.0, 0.0, 1.0]);
+            let boxed = frame.composite(
+                boxed,
+                &picture,
+                &m,
+                crop.take().unwrap_or(whole),
+                1.0,
+                Blend::Normal,
+            );
+            frame.release(picture);
+            picture = boxed;
+        } else {
+            let at_past = past.map_or((0.0, 0.0), |past| (past.x, past.y));
+            let specs = gpu_mask_specs(&plan.clip.masks, size, source_per, time, at_past);
+            if !specs.is_empty() {
+                picture = frame.mask(picture, &specs)?;
+            }
+        }
+        Some(Some((picture, crop)))
+    }
+
+    /// Evaluate `ctx.plan` at quantized sequence time `seq_at` (source + letterbox/masks + resize
+    /// to `working` + effects `0..upto` with nested temporal effects skipped), matching CPU
+    /// `ClipEnv::picture_at` for `time.posterizetime`.
+    fn gpu_posterized_picture(
+        &self,
+        frame: &mut GpuFrame<'static>,
+        ctx: &OpCtx<'_>,
+        seq_at: Time,
+        working: (u32, u32),
+        upto: usize,
+    ) -> Option<Option<GpuPicture>> {
+        let q_time = ctx.plan.clip.time_at(seq_at);
+        let q_shape = self.gpu_shape(ctx.sequence, ctx.plan, seq_at, ctx.scale, None);
+        let Some((mut pic, _)) = self.gpu_clip_input(
+            frame,
+            ctx.sequence,
+            ctx.plan,
+            seq_at,
+            ctx.scale,
+            ctx.canvas,
+            &q_shape,
+        )?
+        else {
+            return Some(None);
+        };
+        if working.0 > 0 && working.1 > 0 && (pic.w, pic.h) != working {
+            let fit = Affine::scale(
+                f64::from(working.0) / f64::from(pic.w.max(1)),
+                f64::from(working.1) / f64::from(pic.h.max(1)),
+            );
+            let whole = Rect::new(0.0, 0.0, f64::from(pic.w), f64::from(pic.h));
+            let resized = frame.clear(working.0, working.1);
+            let resized = frame.composite(resized, &pic, &fit, whole, 1.0, Blend::Normal);
+            frame.release(pic);
+            pic = resized;
+        }
+        if upto > 0 {
+            let mut earlier_ops = Vec::new();
+            for index in 0..upto {
+                let mut one = self.gpu_ops_of(
+                    ctx.sequence,
+                    ctx.plan,
+                    (q_time, seq_at, ctx.scale),
+                    &q_shape,
+                    Some(index),
+                )?;
+                earlier_ops.append(&mut one);
+            }
+            let nested_ctx = OpCtx {
+                at: seq_at,
+                to_output: q_shape.to_output,
+                nested: true,
+                ..*ctx
+            };
+            pic = self.run_gpu_ops_ctx(frame, pic, &earlier_ops, &nested_ctx)?;
+        }
+        Some(Some(pic))
+    }
+
+    /// Run a sequence of GPU clip ops, fusing spatial ops (`Resample`/`Crop`) with trailing
+    /// pointwise ops, commuting `Crop` past leading RGB-only ops into one spatial-fused dispatch,
+    /// fusing contiguous pointwise chains into a single compiled GPU dispatch, and evaluating
+    /// `TrackMatte` / `PosterizeTime` natively on GPU.
+    fn run_gpu_ops_ctx(
+        &self,
+        frame: &mut GpuFrame<'static>,
+        mut picture: GpuPicture,
+        ops: &[Op],
+        ctx: &OpCtx<'_>,
+    ) -> Option<GpuPicture> {
+        let mut i = 0;
+        while i < ops.len() {
+            if let Op::Effect(effect) = &ops[i]
+                && let Some(spatial) = effect.as_spatial_op()
+            {
+                let mut tail = Vec::new();
+                let mut j = i + 1;
+                while j < ops.len() {
+                    if let Op::Effect(next) = &ops[j]
+                        && let Some(pixel_op) = next.as_pixel_op()
+                    {
+                        tail.push(pixel_op);
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if !tail.is_empty() {
+                    picture = GpuEffect::run_spatial_fused(frame, picture, spatial, &tail)?;
+                    i = j;
+                    continue;
+                }
+            }
+            let mut fused = Vec::new();
+            let mut j = i;
             while j < ops.len() {
-                if let Op::Effect(next) = &ops[j]
-                    && let Some(pixel_op) = next.as_pixel_op()
+                if let Op::Effect(effect) = &ops[j]
+                    && let Some(pixel_op) = effect.as_pixel_op()
                 {
-                    tail.push(pixel_op);
+                    fused.push(pixel_op);
                     j += 1;
                 } else {
                     break;
                 }
             }
-            if !tail.is_empty() {
-                picture = GpuEffect::run_spatial_fused(frame, picture, spatial, &tail)?;
+            // Algebraic commutation: `[RGB-only*, Crop, PixelOp*] -> [Crop, RGB-only*, PixelOp*]`
+            // merges all of them into a single spatial-fused compute dispatch.
+            if !fused.is_empty()
+                && fused.iter().all(|p| p.kind().rgb_only())
+                && j < ops.len()
+                && let Op::Effect(effect) = &ops[j]
+                && let Some(crop) = effect.as_crop_op()
+            {
+                let mut k = j + 1;
+                while k < ops.len() {
+                    if let Op::Effect(next) = &ops[k]
+                        && let Some(pixel_op) = next.as_pixel_op()
+                    {
+                        fused.push(pixel_op);
+                        k += 1;
+                    } else {
+                        break;
+                    }
+                }
+                picture = GpuEffect::run_spatial_fused(frame, picture, crop, &fused)?;
+                i = k;
+                continue;
+            }
+            if fused.len() >= 2 || (fused.len() == 1 && fused[0].kind().prefers_fused()) {
+                picture = GpuEffect::run_fused(frame, picture, &fused)?;
                 i = j;
                 continue;
             }
+            picture = match &ops[i] {
+                Op::Effect(op) => op.run(frame, picture)?,
+                Op::Held(op) => op.run_held(frame, picture)?,
+                Op::Gamut(op) => op.run_in_gamut(frame, picture)?,
+                Op::Correct(correction) => frame.correct(picture, correction),
+                Op::HeldCorrect(correction) => {
+                    video::vfx::gpu::Kernel::held(frame, picture, |frame, unit| {
+                        Some(frame.correct(unit, correction))
+                    })?
+                }
+                Op::TrackMatte {
+                    track,
+                    use_luma,
+                    reverse,
+                } => {
+                    if *track >= ctx.sequence.tracks.len() {
+                        picture
+                    } else {
+                        let matte = self.gpu_track_canvas(
+                            frame,
+                            ctx.sequence,
+                            *track,
+                            (ctx.at, ctx.scale),
+                            ctx.canvas,
+                        )?;
+                        let m = ctx.to_output;
+                        let out = video::vfx::gpu::apply_track_matte(
+                            frame,
+                            picture,
+                            &matte,
+                            [
+                                m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32,
+                                m.f as f32,
+                            ],
+                            *use_luma,
+                            *reverse,
+                        )?;
+                        frame.release(matte);
+                        out
+                    }
+                }
+                Op::PosterizeTime { dt, effect_index } => {
+                    if ctx.nested
+                        || matches!(
+                            ctx.plan.source,
+                            Source::Adjustment | Source::Mesh | Source::Nothing
+                        )
+                    {
+                        picture
+                    } else if let Some(delta) = Time::from_seconds(*dt) {
+                        let clip_at = ctx.plan.clip.time_at(ctx.at) + delta;
+                        let seq_at = ctx.plan.clip.sequence_time(clip_at);
+                        match self.gpu_posterized_picture(
+                            frame,
+                            ctx,
+                            seq_at,
+                            (picture.w, picture.h),
+                            *effect_index,
+                        )? {
+                            Some(q_pic) => {
+                                frame.release(picture);
+                                q_pic
+                            }
+                            None => picture,
+                        }
+                    } else {
+                        picture
+                    }
+                }
+            };
+            i += 1;
         }
-        let mut fused = Vec::new();
-        let mut j = i;
-        while j < ops.len() {
-            if let Op::Effect(effect) = &ops[j]
-                && let Some(pixel_op) = effect.as_pixel_op()
-            {
-                fused.push(pixel_op);
-                j += 1;
-            } else {
-                break;
+        Some(picture)
+    }
+}
+
+/// Deterministic GPU texture cache key for known pure [`Source::Drawn`] generators (`shape`,
+/// `particles`), reusing rasterized GPU textures across frames, `key.trackmatte` reads,
+/// `time.posterizetime` held frames, and multi-AOV passes whenever their evaluated inputs match.
+fn drawn_key(source_id: &str, clip: &kerf_model::Clip, run: &SourceRun) -> Option<String> {
+    use kerf_model::{Content, Value};
+    use std::fmt::Write;
+    let params = match &clip.content {
+        Content::Generator { params, .. } => params,
+        _ => return None,
+    };
+    let write_value = |out: &mut String, name: &str, value: &Value| {
+        let _ = write!(out, "|{name:?}=");
+        match value {
+            Value::Number(v) => {
+                let bits = if *v == 0.0 { 0.0_f64 } else { *v }.to_bits();
+                let _ = write!(out, "n:{bits:x}");
+            }
+            Value::Bool(b) => {
+                let _ = write!(out, "b:{b}");
+            }
+            Value::Text(s) => {
+                let _ = write!(out, "t:{s:?}");
+            }
+            Value::Color(c) => {
+                let _ = write!(out, "c:{:02x}{:02x}{:02x}{:02x}", c.r, c.g, c.b, c.a);
+            }
+            Value::Enum(e) => {
+                let _ = write!(out, "e:{e:?}");
             }
         }
-        // Algebraic commutation: `[RGB-only*, Crop, PixelOp*] -> [Crop, RGB-only*, PixelOp*]`
-        // merges all of them into a single spatial-fused compute dispatch.
-        if !fused.is_empty()
-            && fused.iter().all(|p| p.kind().rgb_only())
-            && j < ops.len()
-            && let Op::Effect(effect) = &ops[j]
-            && let Some(crop) = effect.as_crop_op()
-        {
-            let mut k = j + 1;
-            while k < ops.len() {
-                if let Op::Effect(next) = &ops[k]
-                    && let Some(pixel_op) = next.as_pixel_op()
-                {
-                    fused.push(pixel_op);
-                    k += 1;
-                } else {
-                    break;
+    };
+    let ((w, h), (across, down)) = (run.size, run.beyond);
+    let time = run.at;
+    match source_id {
+        "shape" => {
+            let mut key = format!("drawn|shape|{w}x{h}+{across}+{down}");
+            for (name, param) in params {
+                write_value(&mut key, name, &param.value_at(time));
+            }
+            for effect in &clip.effects {
+                if effect.enabled && effect.fx.as_str() == kerf_model::SHAPE_OUTLINE {
+                    key.push_str("|outline");
+                    for (name, param) in &effect.params {
+                        write_value(&mut key, name, &param.value_at(time));
+                    }
                 }
             }
-            picture = GpuEffect::run_spatial_fused(frame, picture, crop, &fused)?;
-            i = k;
-            continue;
+            Some(key)
         }
-        if fused.len() >= 2 || (fused.len() == 1 && fused[0].kind().prefers_fused()) {
-            picture = GpuEffect::run_fused(frame, picture, &fused)?;
-            i = j;
-            continue;
-        }
-        picture = match &ops[i] {
-            Op::Effect(op) => op.run(frame, picture)?,
-            Op::Held(op) => op.run_held(frame, picture)?,
-            Op::Gamut(op) => op.run_in_gamut(frame, picture)?,
-            Op::Correct(correction) => frame.correct(picture, correction),
-            Op::HeldCorrect(correction) => {
-                video::vfx::gpu::Kernel::held(frame, picture, |frame, unit| {
-                    Some(frame.correct(unit, correction))
-                })?
+        "particles" => {
+            let mut key = format!(
+                "drawn|particles|{w}x{h}+{across}+{down}|t={}",
+                time.flicks()
+            );
+            for (name, param) in params {
+                write_value(&mut key, name, &param.value_at(time));
             }
-        };
-        i += 1;
+            key.push_str("|at0");
+            for (name, param) in params {
+                write_value(&mut key, name, &param.value_at(Time::ZERO));
+            }
+            Some(key)
+        }
+        _ => None,
     }
-    Some(picture)
 }
 
 /// Convert cutting clip masks at `at` into analytic GPU [`MaskSpec`] primitives (exact box/ellipse

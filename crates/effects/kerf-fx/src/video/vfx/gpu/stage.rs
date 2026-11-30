@@ -119,6 +119,7 @@ pub(super) struct Stage {
     pub(super) vr_box_wrap_h: wgpu::ComputePipeline,
     pub(super) vr_box_clamp_v: wgpu::ComputePipeline,
     pub(super) vr_finish: wgpu::ComputePipeline,
+    pub(super) track_matte: wgpu::ComputePipeline,
     // Atomic histogram / reduction stage (`hist.wgsl`).
     pub(super) hist_g0: wgpu::BindGroupLayout,
     pub(super) hist_g1: wgpu::BindGroupLayout,
@@ -330,6 +331,7 @@ impl Stage {
                 vr_box_wrap_h: kernel("vr_box_wrap_h"),
                 vr_box_clamp_v: kernel("vr_box_clamp_v"),
                 vr_finish: kernel("vr_finish"),
+                track_matte: kernel("track_matte"),
                 hist_clear: hpipe(&hist_pl2, "hist_clear"),
                 hist_accum: hpipe(&hist_pl2, "hist_accum"),
                 hist_solve_auto: hpipe(&hist_pl3, "hist_solve_auto"),
