@@ -783,3 +783,117 @@ fn frames_the_gpu_makes_from_their_planes_match_what_the_cpu_makes_of_them() {
         assert_eq!(worst, 0, "{mean} {most}");
     }
 }
+
+#[test]
+fn track_matte_and_posterize_time_run_on_gpu_and_match_cpu() {
+    if kerf_gpu::shared().is_none() {
+        eprintln!("no GPU; skipping");
+        return;
+    }
+    let check_case = |name: &str, body: &str, frame_idx: i64| {
+        let document = format!(
+            "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000\n{body}"
+        );
+        let gpu = compositor(&document, Accel::Always, false);
+        let cpu = compositor(&document, Accel::Never, false);
+        let at = Rate::FPS_24.time_of(frame_idx);
+        let on_gpu = gpu
+            .frame_on_gpu(at, 1.0)
+            .unwrap_or_else(|| panic!("{name} fell back to CPU"));
+        let on_cpu = cpu.frame(at, 1.0);
+        let mut sum = 0u64;
+        let mut worst = 0u8;
+        for (&a, &b) in on_gpu.rgba.iter().zip(&on_cpu.rgba) {
+            let d = a.abs_diff(b);
+            sum += u64::from(d);
+            worst = worst.max(d);
+        }
+        let mean = sum as f64 / on_gpu.rgba.len() as f64;
+        assert!(
+            mean < 0.3 && worst <= 3,
+            "{name}: mean {mean:.3}, worst {worst}"
+        );
+        on_gpu
+    };
+
+    // 1. Track Matte Alpha on a rotated + scaled layer filled through a shaped matte track.
+    check_case(
+        "trackmatte alpha rotated",
+        concat!(
+            "  track V1 video\n",
+            "    clip fg gen=solid@1 at=0f dur=24f\n",
+            "      set color=#e05030 scale=0.85 rotation=18 x=0.05\n",
+            "      fx key.trackmatte@1 matte=V2 composite=matte-alpha\n",
+            "  track V2 video\n",
+            "    clip mask_shape gen=shape@1 at=0f dur=24f\n",
+            "      set kind=ellipse width=0.5 height=0.5 fill=#ffffff opacity=0.8\n",
+        ),
+        4,
+    );
+
+    // 2. Track Matte Luma + Reverse.
+    check_case(
+        "trackmatte luma reverse",
+        concat!(
+            "  track V1 video\n",
+            "    clip fg gen=solid@1 at=0f dur=24f\n",
+            "      set color=#30b0e0\n",
+            "      fx key.trackmatte@1 matte=V2 composite=matte-luma reverse=true\n",
+            "  track V2 video\n",
+            "    clip grad gen=shape@1 at=0f dur=24f\n",
+            "      set kind=rect width=1.0 height=1.0 fill_kind=linear fill=#000000 fill_2=#ffffff\n",
+        ),
+        4,
+    );
+
+    // 3. Posterize Time at index 0 (fast path: skips decoding discarded intermediate frame) —
+    // frame 3f at rate=6fps (step=4f at 24fps) must equal frame 0f and match CPU.
+    let pt0_doc = concat!(
+        "  track V1 video\n",
+        "    clip anim gen=shape@1 at=0f dur=24f\n",
+        "      set kind=rect width={0f:0.2 12f:0.9} height=0.6 fill=#ff2020\n",
+        "      fx time.posterizetime@2 rate=6\n",
+    );
+    let f0 = check_case("posterizetime fast 0f", pt0_doc, 0);
+    let f3 = check_case("posterizetime fast 3f", pt0_doc, 3);
+    let f4 = check_case("posterizetime fast 4f", pt0_doc, 4);
+    assert_eq!(f0.rgba, f3.rgba, "posterizetime rate=6 must hold 0f..3f");
+    assert_ne!(f0.rgba, f4.rgba, "posterizetime rate=6 must step at 4f");
+
+    // 4. Posterize Time mid-chain (effect before + effect after) combined with Track Matte.
+    check_case(
+        "posterizetime mid-chain + trackmatte",
+        concat!(
+            "  track V1 video\n",
+            "    clip anim gen=shape@1 at=0f dur=24f\n",
+            "      set kind=rect width={0f:0.25 12f:0.85} height=0.6 fill=#ff4020\n",
+            "      fx color.basic@1 exposure={0f:-0.5 12f:0.8}\n",
+            "      fx time.posterizetime@2 rate=6\n",
+            "      fx blur.gaussian@1 radius=4\n",
+            "      fx key.trackmatte@1 matte=V2 composite=matte-alpha\n",
+            "  track V2 video\n",
+            "    clip mask_shape gen=shape@1 at=0f dur=24f\n",
+            "      set kind=rect width=0.6 height=0.5 round=0.1 fill=#ffffff\n",
+        ),
+        3,
+    );
+
+    // 5. Chained 2-level Track Matte (V1 matted by V2, which is matted by V3).
+    check_case(
+        "chained 2-level trackmatte",
+        concat!(
+            "  track V1 video\n",
+            "    clip fg gen=solid@1 at=0f dur=24f\n",
+            "      set color=#f0a020\n",
+            "      fx key.trackmatte@1 matte=V2 composite=matte-alpha\n",
+            "  track V2 video\n",
+            "    clip mid gen=shape@1 at=0f dur=24f\n",
+            "      set kind=rect width=0.7 height=0.7 fill=#ffffff\n",
+            "      fx key.trackmatte@1 matte=V3 composite=matte-alpha\n",
+            "  track V3 video\n",
+            "    clip mask_circle gen=shape@1 at=0f dur=24f\n",
+            "      set kind=ellipse width=0.5 height=0.5 fill=#ffffff\n",
+        ),
+        2,
+    );
+}
