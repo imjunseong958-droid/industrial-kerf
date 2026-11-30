@@ -172,6 +172,10 @@ impl GpuEffect {
                 super::vfx::gpu::KeptColor::Unmult(told) => {
                     Some(kerf_kernel::fusion::PixelOp::Unmult { told: *told })
                 }
+                super::vfx::gpu::KeptColor::Curves { curved, table } => {
+                    super::vfx::gpu::curves_as_tone_lut(*curved, table)
+                        .map(|lut| kerf_kernel::fusion::PixelOp::ToneLut1D { lut })
+                }
                 _ => None,
             },
             Self::Kernel(_) => None,
@@ -185,6 +189,59 @@ impl GpuEffect {
             Self::Op(op) => super::gpu::as_spatial_op(op),
             Self::Kernel(_) => None,
         }
+    }
+
+    /// The effect as a fusible spatial [`kerf_kernel::spatial::SpatialOp`] annotated with whether
+    /// a `Resample` covers the full `(w, h)` frame (enabling exact `PGL(3)` homography folding).
+    pub fn as_spatial_op_sized(&self, size: (u32, u32)) -> Option<kerf_kernel::spatial::SpatialOp> {
+        match self {
+            Self::Op(op) => super::gpu::as_spatial_op_sized(op, size),
+            Self::Kernel(_) => None,
+        }
+    }
+
+    /// Whether this effect can participate in the bounded Fiber-Bundle E-Graph pipeline compiler.
+    pub fn as_pipeline_stage(
+        &self,
+        size: (u32, u32),
+    ) -> Option<kerf_kernel::egraph::PipelineStage> {
+        if let Some(sp) = self.as_spatial_op_sized(size) {
+            Some(kerf_kernel::egraph::PipelineStage::Spatial(sp))
+        } else {
+            self.as_pixel_op()
+                .map(kerf_kernel::egraph::PipelineStage::Pixel)
+        }
+    }
+
+    /// Whether this single effect prefers execution through the fused E-Graph path even alone.
+    pub fn prefers_fused(&self) -> bool {
+        self.as_pixel_op()
+            .is_some_and(|op| op.kind().prefers_fused())
+    }
+
+    /// Optimize and execute a contiguous sequence of fusible [`GpuEffect`]s through the bounded
+    /// Fiber-Bundle E-Graph compiler.
+    pub fn run_effect_chain(
+        frame: &mut kerf_gpu::Frame<'static>,
+        picture: kerf_gpu::Picture,
+        effects: &[&Self],
+    ) -> Option<kerf_gpu::Picture> {
+        let size = (picture.w, picture.h);
+        let stages: Vec<kerf_kernel::egraph::PipelineStage> = effects
+            .iter()
+            .filter_map(|e| e.as_pipeline_stage(size))
+            .collect();
+        super::gpu::run_pipeline(frame, picture, &stages)
+    }
+
+    /// Optimize and execute a contiguous sequence of fusible spatial/pointwise stages through the
+    /// bounded Fiber-Bundle E-Graph compiler.
+    pub fn run_pipeline(
+        frame: &mut kerf_gpu::Frame<'static>,
+        picture: kerf_gpu::Picture,
+        stages: &[kerf_kernel::egraph::PipelineStage],
+    ) -> Option<kerf_gpu::Picture> {
+        super::gpu::run_pipeline(frame, picture, stages)
     }
 
     /// The effect as a fusible `Crop` spatial op (commutable past RGB-only pointwise ops).

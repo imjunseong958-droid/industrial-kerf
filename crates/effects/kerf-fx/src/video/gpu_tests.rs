@@ -1356,3 +1356,206 @@ fn strip_parallel_box_blur_matches_cpu_across_strips() {
         );
     }
 }
+
+#[test]
+fn egraph_wave2_opencl_lowering_gpu_parity_and_lru_cache() {
+    use kerf_kernel::egraph::{
+        eval_pipeline_cpu, optimize_pipeline, ColorMatrix4, EGraphLimits, Homography3,
+        PipelineStage, ToneLut1D,
+    };
+    use kerf_kernel::fusion::{compile_fused, OpKind, PixelOp};
+    use kerf_kernel::spatial::{compile_spatial, SpatialEntry, SpatialOp, SpatialSignature};
+    use std::sync::Arc;
+
+    // 1. Register every new Wave 2 WGSL shape (ColorMatrix, ToneLut1D, Homography) in OpenCL lowering.
+    let fused_cases: &[&[OpKind]] = &[
+        &[
+            OpKind::ColorMatrix {
+                linear: true,
+                clamp_out: false,
+            },
+            OpKind::ToneLut1D { row: 0 },
+        ],
+        &[
+            OpKind::ColorMatrix {
+                linear: false,
+                clamp_out: true,
+            },
+            OpKind::ToneLut1D { row: 0 },
+            OpKind::ColorBalance,
+            OpKind::ToneLut1D { row: 1 },
+        ],
+    ];
+    for kinds in fused_cases {
+        let compiled = compile_fused(kinds);
+        let n = kerf_gpu::written_for_opencl(&compiled.wgsl)
+            .unwrap_or_else(|why| panic!("Wave 2 fused {kinds:?} failed OpenCL lowering: {why}"));
+        assert_eq!(n, 1);
+    }
+    let hom_sig = SpatialSignature {
+        entry: SpatialEntry::Homography,
+        tail: vec![
+            OpKind::ColorMatrix {
+                linear: true,
+                clamp_out: false,
+            },
+            OpKind::ToneLut1D { row: 0 },
+        ],
+    };
+    let hom_shader = compile_spatial(&hom_sig);
+    let n = kerf_gpu::written_for_opencl(&hom_shader.wgsl)
+        .unwrap_or_else(|why| panic!("Wave 2 Homography shader failed OpenCL lowering: {why}"));
+    assert_eq!(n, 1);
+
+    let Some(gpu) = kerf_gpu::shared() else {
+        eprintln!("no GPU; skipping");
+        return;
+    };
+
+    // 2. Real GPU parity (AMD MI250 OpenCL & llvmpipe software) for fiber-bundle E-Graph folding:
+    //    (a) `[LinearGain, Homography1, LinearGain2, Homography2, Gamma, Levels, Curves, AscCdl(sat=1)]`
+    let (w, h) = (96usize, 54usize);
+    let image = Image {
+        w,
+        h,
+        px: picture(w as u32, h as u32),
+    };
+    let src_px: Vec<[f32; 4]> = image.px.as_chunks::<4>().0.to_vec();
+
+    let curve_lut = Arc::new(ToneLut1D::from_fn(|x, ch| {
+        let s = x * x * (3.0 - 2.0 * x);
+        let k = [0.25f32, 0.15, 0.35][ch];
+        (x + (s - x) * k).clamp(0.0, 1.0)
+    }));
+    let h1 = Homography3::from_affine([1.0, 0.0, 0.0, 1.0, 2.0, -1.0]);
+    let h2 = Homography3 {
+        m: [
+            [0.88, 0.015, 5.0],
+            [-0.015, 0.88, 4.0],
+            [0.0004, -0.0002, 1.0],
+        ],
+    };
+    let stages = vec![
+        PipelineStage::Pixel(PixelOp::ColorMatrix {
+            linear: true,
+            m: ColorMatrix4::diag(1.12, 0.94, 1.06).m,
+            clamp_out: false,
+        }),
+        PipelineStage::Spatial(SpatialOp::Homography {
+            h: h1,
+            rect: [0, w as u32, 0, h as u32],
+            opacity: 0.95,
+            valid: true,
+            full_rect: true,
+        }),
+        PipelineStage::Pixel(PixelOp::ColorMatrix {
+            linear: true,
+            m: ColorMatrix4::diag(0.95, 1.05, 0.92).m,
+            clamp_out: false,
+        }),
+        PipelineStage::Spatial(SpatialOp::Homography {
+            h: h2,
+            rect: [0, w as u32, 0, h as u32],
+            opacity: 0.9,
+            valid: true,
+            full_rect: true,
+        }),
+        PipelineStage::Pixel(PixelOp::Gamma { g: 1.14 }),
+        PipelineStage::Pixel(PixelOp::Levels {
+            ib: 0.03,
+            iw: 0.97,
+            ob: 0.02,
+            ow: 0.98,
+            g: 1.06,
+        }),
+        PipelineStage::Pixel(PixelOp::ToneLut1D { lut: curve_lut }),
+        PipelineStage::Pixel(PixelOp::AscCdl {
+            slope: [1.04, 0.98, 0.96],
+            offset: [0.01, 0.0, -0.01],
+            power: [0.97, 1.03, 1.08],
+            sat: 1.0,
+        }),
+    ];
+    let (opt, stats) = optimize_pipeline(&stages, EGraphLimits::default());
+    assert_eq!(
+        opt.len(),
+        3,
+        "expected 8-stage pipeline to collapse to [Homography, ColorMatrix, ToneLut1D], got {opt:?}"
+    );
+    assert!(stats.homographies_folded >= 1 && stats.matrices_folded >= 1 && stats.luts_folded >= 3);
+
+    // Note: h1 is an exact integer shift, so H1 o H2 has zero double-blur difference vs sequential!
+    let cpu_ref: Vec<f32> = eval_pipeline_cpu(&src_px, w, h, &stages)
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut frame = gpu.frame();
+    let pic = frame.image(&image);
+    let out = run_pipeline(&mut frame, pic, &stages).expect("run_pipeline builds");
+    let gpu_px = frame.read_floats(&out).expect("read back");
+    let (worst, flips) = compare(&cpu_ref, &gpu_px);
+    println!("wave2 egraph pipeline (8->3->1 dispatch): worst {worst:.2e}, flips {flips:.4}");
+    assert!(
+        worst <= 1.0 / 255.0 && flips == 0.0,
+        "Wave 2 GPU pipeline exceeded 1/255 invariant: worst {worst:.2e}, flips {flips:.4}"
+    );
+
+    // 3. Test `KeptColor::Curves` -> `ToneLut1D` parity against CPU `KeptColor::Curves` shader.
+    let curves_table = crate::video::vfx::gpu::curves_table(&[
+        Some(kerf_raster_fx::Curve::parse("0,0 0.5,0.62 1,1").unwrap()),
+        Some(kerf_raster_fx::Curve::parse("0,0.05 1,0.95").unwrap()),
+        None,
+        Some(kerf_raster_fx::Curve::parse("0,0 0.5,0.42 1,1").unwrap()),
+        None,
+    ])
+    .expect("curves table");
+    let lut = crate::video::vfx::gpu::curves_as_tone_lut(0b1011, &curves_table)
+        .expect("RGB-only curves converts to ToneLut1D");
+    assert!(
+        crate::video::vfx::gpu::curves_as_tone_lut(0b10001, &curves_table).is_none(),
+        "alpha curve must not convert to RGB-only ToneLut1D"
+    );
+    let kept_kernel =
+        crate::video::vfx::gpu::Kernel::Kept(Box::new(crate::video::vfx::gpu::KeptColor::Curves {
+            curved: 0b1011,
+            table: curves_table,
+        }));
+    let mut frame_ref = gpu.frame();
+    let p_ref = frame_ref.image(&image);
+    let out_ref = kept_kernel
+        .run(&mut frame_ref, p_ref)
+        .expect("curves kernel");
+    let ref_px = frame_ref.read_floats(&out_ref).expect("read back");
+
+    let mut frame_lut = gpu.frame();
+    let p_lut = frame_lut.image(&image);
+    let out_lut = run_fused(&mut frame_lut, p_lut, &[PixelOp::ToneLut1D { lut }]).expect("lut");
+    let lut_px = frame_lut.read_floats(&out_lut).expect("read back");
+    let (c_worst, c_flips) = compare(&ref_px, &lut_px);
+    assert!(
+        c_worst <= 1e-4 && c_flips == 0.0,
+        "curves_as_tone_lut drifted from KeptColor::Curves: worst {c_worst:.2e}, flips {c_flips:.4}"
+    );
+
+    // 4. Bounded LRU eviction on pipeline cache (`LruPipelines`).
+    let stage_ref = stage(gpu).expect("stage builds");
+    let dummy_pipe = stage_ref
+        .fused_pipeline(gpu, &[OpKind::BlackWhite])
+        .expect("pipeline builds");
+    let mut lru: LruPipelines<u32> = LruPipelines::new(3);
+    lru.insert(1, Arc::clone(&dummy_pipe));
+    lru.insert(2, Arc::clone(&dummy_pipe));
+    lru.insert(3, Arc::clone(&dummy_pipe));
+    assert!(lru.get(&1).is_some()); // touch 1 so 2 becomes least recently used
+    lru.insert(4, Arc::clone(&dummy_pipe));
+    assert_eq!(lru.len(), 3);
+    assert!(
+        lru.get(&1).is_some(),
+        "recently touched entry 1 must remain"
+    );
+    assert!(
+        lru.get(&2).is_none(),
+        "least-recently-used entry 2 must be evicted"
+    );
+    assert!(lru.get(&3).is_some() && lru.get(&4).is_some());
+}

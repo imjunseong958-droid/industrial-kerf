@@ -6,8 +6,10 @@
 //! The exact same generic [`Num`] math evaluates on CPU (`f32`) and with forward-mode AD
 //! ([`crate::dual::Dual`]).
 
+use crate::egraph::{apply_color_matrix_num, EGraphLimits, ToneLut1D, LUT1D_ENTRIES};
 use crate::ir::{Graph, GraphStats};
 use crate::{cineon, unmult, Balance, Cineon, Num, PhotoFilter, Unmult};
+use std::sync::Arc;
 
 /// Maximum `vec4<f32>` slots packed into one fused uniform buffer (2048 bytes, well inside the
 /// 16 KB guaranteed uniform buffer limit while fitting 10+ stacked `Lumetri` looks in one pass).
@@ -43,16 +45,33 @@ pub enum OpKind {
     ColorBalance,
     Gamma,
     Levels,
-    Extract { invert: bool, soft: bool },
+    Extract {
+        invert: bool,
+        soft: bool,
+    },
     Invert(u32),
     AscCdl,
     ChannelMix,
     AlphaAdjust,
-    Vignette { round_sign: i8 },
-    Lumetri { flags: u8, look: u8 },
+    Vignette {
+        round_sign: i8,
+    },
+    Lumetri {
+        flags: u8,
+        look: u8,
+    },
     PhotoFilter,
     Unmult,
     Cineon(u32),
+    /// Homogeneous `4x4` (`GL(3)` / `Aff(3)`) color transform in linear or sRGB space.
+    ColorMatrix {
+        linear: bool,
+        clamp_out: bool,
+    },
+    /// 1024-interval 1D per-channel sRGB tone LUT stored in `aux` texture row `row`.
+    ToneLut1D {
+        row: u16,
+    },
 }
 
 impl OpKind {
@@ -99,6 +118,8 @@ impl OpKind {
             Self::PhotoFilter => 2,
             Self::Unmult => 2,
             Self::Cineon(_) => 2,
+            Self::ColorMatrix { .. } => 3,
+            Self::ToneLut1D { .. } => 0,
         }
     }
 
@@ -110,14 +131,18 @@ impl OpKind {
 
     /// Whether this op already benefits from fused compilation even when run alone (all `Lumetri`
     /// grades strip dead stages via bitmask specialization and fuse Basic+Look+Wheels into one
-    /// pass, keeping standalone and stacked grades bit-identical).
+    /// pass, keeping standalone and stacked grades bit-identical; folded `ColorMatrix` and
+    /// `ToneLut1D` ops also execute through the fused path).
     pub const fn prefers_fused(self) -> bool {
-        matches!(self, Self::Lumetri { .. })
+        matches!(
+            self,
+            Self::Lumetri { .. } | Self::ColorMatrix { .. } | Self::ToneLut1D { .. }
+        )
     }
 }
 
 /// Runtime-evaluated parameters of a fusible pointwise pixel op.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PixelOp {
     BrightnessContrast {
         br: f32,
@@ -209,11 +234,25 @@ pub enum PixelOp {
         way: u32,
         told: Cineon<f32>,
     },
+    /// Folded `GL(3)` / `Aff(3)` homogeneous `4x4` color matrix (3 rows of `[r, g, b, offset]`).
+    ColorMatrix {
+        linear: bool,
+        m: [[f32; 4]; 3],
+        clamp_out: bool,
+    },
+    /// Folded 1024-interval 1D per-channel sRGB tone LUT (uploaded in `aux` texture).
+    ToneLut1D {
+        lut: Arc<ToneLut1D>,
+    },
 }
 
 impl PixelOp {
     pub fn kind(&self) -> OpKind {
-        match *self {
+        self.kind_with_lut_row(0)
+    }
+
+    pub fn kind_with_lut_row(&self, lut_row: u16) -> OpKind {
+        match self {
             Self::BrightnessContrast { .. } => OpKind::BrightnessContrast,
             Self::Tint { .. } => OpKind::Tint,
             Self::BlackWhite => OpKind::BlackWhite,
@@ -221,17 +260,17 @@ impl PixelOp {
             Self::Gamma { .. } => OpKind::Gamma,
             Self::Levels { .. } => OpKind::Levels,
             Self::Extract { soft, invert, .. } => OpKind::Extract {
-                invert,
-                soft: soft > 0.0,
+                invert: *invert,
+                soft: *soft > 0.0,
             },
-            Self::Invert { channel, .. } => OpKind::Invert(channel),
+            Self::Invert { channel, .. } => OpKind::Invert(*channel),
             Self::AscCdl { .. } => OpKind::AscCdl,
             Self::ChannelMix { .. } => OpKind::ChannelMix,
             Self::AlphaAdjust { .. } => OpKind::AlphaAdjust,
             Self::Vignette { roundness, .. } => OpKind::Vignette {
-                round_sign: if roundness > 0.0 {
+                round_sign: if *roundness > 0.0 {
                     1
-                } else if roundness < 0.0 {
+                } else if *roundness < 0.0 {
                     -1
                 } else {
                     0
@@ -274,13 +313,13 @@ impl PixelOp {
                 if contrast.abs() > 1e-4 {
                     flags |= LUMETRI_CONTRAST;
                 }
-                if faded > 0.0 {
+                if *faded > 0.0 {
                     flags |= LUMETRI_FADED;
                 }
                 if (sat - 1.0).abs() > 1e-6 || vib.abs() > 1e-6 {
                     flags |= LUMETRI_SAT;
                 }
-                if creative_on
+                if *creative_on
                     && (st_k[0].abs() > 1e-6
                         || st_k[1].abs() > 1e-6
                         || st_k[2].abs() > 1e-6
@@ -290,14 +329,14 @@ impl PixelOp {
                 {
                     flags |= LUMETRI_CREATIVE;
                 }
-                if vignette_on && va.abs() > 1e-4 {
+                if *vignette_on && va.abs() > 1e-4 {
                     flags |= LUMETRI_VIGNETTE;
                 }
                 if wheels.is_some() {
                     flags |= LUMETRI_WHEELS;
                 }
-                let active_look = if look > 0 && look_k.abs() > 1e-6 {
-                    look
+                let active_look = if *look > 0 && look_k.abs() > 1e-6 {
+                    *look
                 } else {
                     0
                 };
@@ -308,20 +347,27 @@ impl PixelOp {
             }
             Self::PhotoFilter { .. } => OpKind::PhotoFilter,
             Self::Unmult { .. } => OpKind::Unmult,
-            Self::Cineon { way, .. } => OpKind::Cineon(way),
+            Self::Cineon { way, .. } => OpKind::Cineon(*way),
+            Self::ColorMatrix {
+                linear, clamp_out, ..
+            } => OpKind::ColorMatrix {
+                linear: *linear,
+                clamp_out: *clamp_out,
+            },
+            Self::ToneLut1D { .. } => OpKind::ToneLut1D { row: lut_row },
         }
     }
 
     /// Append this op's uniform `vec4<f32>` slots into `out`.
     pub fn pack(&self, out: &mut Vec<[f32; 4]>) {
-        match *self {
-            Self::BrightnessContrast { br, co } => out.push([br, co, 0.0, 0.0]),
+        match self {
+            Self::BrightnessContrast { br, co } => out.push([*br, *co, 0.0, 0.0]),
             Self::Tint {
                 black,
                 white,
                 amount,
             } => {
-                out.push([black[0], black[1], black[2], amount]);
+                out.push([black[0], black[1], black[2], *amount]);
                 out.push([white[0], white[1], white[2], 0.0]);
             }
             Self::BlackWhite => {}
@@ -335,29 +381,29 @@ impl PixelOp {
                     shadows[0],
                     shadows[1],
                     shadows[2],
-                    if preserve { 1.0 } else { 0.0 },
+                    if *preserve { 1.0 } else { 0.0 },
                 ]);
                 out.push([middles[0], middles[1], middles[2], 0.0]);
                 out.push([highlights[0], highlights[1], highlights[2], 0.0]);
             }
-            Self::Gamma { g } => out.push([g, 0.0, 0.0, 0.0]),
+            Self::Gamma { g } => out.push([*g, 0.0, 0.0, 0.0]),
             Self::Levels { ib, iw, ob, ow, g } => {
-                out.push([ib, iw, ob, ow]);
-                out.push([g, 0.0, 0.0, 0.0]);
+                out.push([*ib, *iw, *ob, *ow]);
+                out.push([*g, 0.0, 0.0, 0.0]);
             }
-            Self::Extract { lo, hi, soft, .. } => out.push([lo, hi, soft, 0.0]),
-            Self::Invert { blend, .. } => out.push([blend, 0.0, 0.0, 0.0]),
+            Self::Extract { lo, hi, soft, .. } => out.push([*lo, *hi, *soft, 0.0]),
+            Self::Invert { blend, .. } => out.push([*blend, 0.0, 0.0, 0.0]),
             Self::AscCdl {
                 slope,
                 offset,
                 power,
                 sat,
             } => {
-                out.push([slope[0], slope[1], slope[2], sat]);
+                out.push([slope[0], slope[1], slope[2], *sat]);
                 out.push([offset[0], offset[1], offset[2], 0.0]);
                 out.push([power[0], power[1], power[2], 0.0]);
             }
-            Self::ChannelMix { m } => {
+            Self::ChannelMix { m } | Self::ColorMatrix { m, .. } => {
                 out.push(m[0]);
                 out.push(m[1]);
                 out.push(m[2]);
@@ -369,10 +415,10 @@ impl PixelOp {
                 mask_only,
             } => {
                 out.push([
-                    opacity,
-                    if ignore { 1.0 } else { 0.0 },
-                    if invert { 1.0 } else { 0.0 },
-                    if mask_only { 1.0 } else { 0.0 },
+                    *opacity,
+                    if *ignore { 1.0 } else { 0.0 },
+                    if *invert { 1.0 } else { 0.0 },
+                    if *mask_only { 1.0 } else { 0.0 },
                 ]);
             }
             Self::Vignette {
@@ -382,7 +428,7 @@ impl PixelOp {
                 feather,
                 target,
             } => {
-                out.push([amount.abs(), midpoint, roundness, feather]);
+                out.push([amount.abs(), *midpoint, *roundness, *feather]);
                 out.push([target[0], target[1], target[2], 0.0]);
             }
             Self::Lumetri {
@@ -413,20 +459,20 @@ impl PixelOp {
                 }
                 if (flags & LUMETRI_TONE) != 0 {
                     let inv_denom = 1.0 / (w0 - b0).max(1e-3);
-                    out.push([b0, inv_denom, sh_k, hl_k]);
+                    out.push([*b0, inv_denom, *sh_k, *hl_k]);
                 }
                 if (flags & LUMETRI_CORE_MASK) != 0 {
-                    out.push([contrast, faded, sat, vib]);
+                    out.push([*contrast, *faded, *sat, *vib]);
                 }
                 if (flags & LUMETRI_CREATIVE) != 0 {
                     out.push([st_k[0], st_k[1], st_k[2], 0.0]);
                     out.push([ht_k[0], ht_k[1], ht_k[2], 0.0]);
                 }
                 if (flags & LUMETRI_VIGNETTE) != 0 {
-                    out.push([va, vmid, vfeather.max(0.01), vround_aspect]);
+                    out.push([*va, *vmid, vfeather.max(0.01), *vround_aspect]);
                 }
                 if look > 0 {
-                    out.push([look_k, 0.0, 0.0, 0.0]);
+                    out.push([*look_k, 0.0, 0.0, 0.0]);
                 }
                 if (flags & LUMETRI_WHEELS) != 0 {
                     let [lift, mid, gain] = wheels.unwrap_or([[0.0; 3]; 3]);
@@ -447,8 +493,44 @@ impl PixelOp {
                 out.push([told.black, told.white, told.black_inside, told.white_inside]);
                 out.push([told.gamma, told.rolloff, told.offset, 0.0]);
             }
+            Self::ToneLut1D { .. } => {}
         }
     }
+}
+
+/// Extract structural [`OpKind`]s for `ops`, assigning sequential `aux` texture rows to any
+/// [`PixelOp::ToneLut1D`] entries.
+pub fn op_kinds(ops: &[PixelOp]) -> Vec<OpKind> {
+    let mut lut_row = 0u16;
+    ops.iter()
+        .map(|op| {
+            let kind = op.kind_with_lut_row(lut_row);
+            if matches!(op, PixelOp::ToneLut1D { .. }) {
+                lut_row = lut_row.saturating_add(1);
+            }
+            kind
+        })
+        .collect()
+}
+
+/// Pack all [`PixelOp::ToneLut1D`] tables in `ops` into an RGBA32F `(1025, num_luts)` texture
+/// payload for binding as `aux` (`None` when no `ToneLut1D` ops are present).
+pub fn pack_luts(ops: &[PixelOp]) -> Option<(usize, usize, Vec<f32>)> {
+    let count = ops
+        .iter()
+        .filter(|op| matches!(op, PixelOp::ToneLut1D { .. }))
+        .count();
+    if count == 0 {
+        return None;
+    }
+    let width = LUT1D_ENTRIES + 1;
+    let mut px = Vec::with_capacity(width * count * 4);
+    for op in ops {
+        if let PixelOp::ToneLut1D { lut } = op {
+            lut.write_rgba_row(&mut px);
+        }
+    }
+    Some((width, count, px))
 }
 
 /// Pack a slice of [`PixelOp`]s into a uniform byte buffer matching [`compile_fused`].
@@ -603,6 +685,7 @@ pub(crate) fn apply_rgb_op<N: Num>(
     kind: OpKind,
     coord: CoordCtx<N>,
     exact_srgb_entry: bool,
+    luts: &[Arc<ToneLut1D>],
     mut next: impl FnMut() -> [N; 4],
 ) -> [N; 3] {
     let (zero, half, one) = (N::lit(0.0), N::lit(0.5), N::lit(1.0));
@@ -899,6 +982,40 @@ pub(crate) fn apply_rgb_op<N: Num>(
             let e = enc3(c);
             dec3([0, 1, 2].map(|k| cineon(e[k], way, &told).clamp(zero, one)))
         }
+        OpKind::ColorMatrix { linear, clamp_out } => {
+            let r = next();
+            let g = next();
+            let b = next();
+            if linear {
+                let out = apply_color_matrix_num(c, [r, g, b]);
+                if clamp_out {
+                    [
+                        out[0].clamp(zero, one),
+                        out[1].clamp(zero, one),
+                        out[2].clamp(zero, one),
+                    ]
+                } else {
+                    out
+                }
+            } else {
+                let e = enc3(c);
+                let out = apply_color_matrix_num(e, [r, g, b]);
+                if clamp_out {
+                    dec3(out)
+                } else {
+                    [
+                        out[0].max(zero).srgb_to_linear(),
+                        out[1].max(zero).srgb_to_linear(),
+                        out[2].max(zero).srgb_to_linear(),
+                    ]
+                }
+            }
+        }
+        OpKind::ToneLut1D { row } => {
+            let e = enc3(c);
+            let lut = luts.get(row as usize).map(Arc::as_ref);
+            dec3([0, 1, 2].map(|k| e[k].sample_lut1d(lut, k, row)))
+        }
         OpKind::AlphaAdjust | OpKind::Unmult => c,
     }
 }
@@ -986,6 +1103,7 @@ pub(crate) fn eval_chain_at<N: Num>(
     mut p: [N; 4],
     kinds: &[OpKind],
     coord: CoordCtx<N>,
+    luts: &[Arc<ToneLut1D>],
     mut next_param: impl FnMut() -> [N; 4],
 ) -> [N; 4] {
     let eps = N::lit(1e-6);
@@ -1011,6 +1129,7 @@ pub(crate) fn eval_chain_at<N: Num>(
                             kind,
                             coord,
                             prev_lumetri && is_lumetri,
+                            luts,
                             &mut next_param,
                         );
                         prev_lumetri = is_lumetri;
@@ -1037,14 +1156,21 @@ pub fn eval_chain<N: Num>(
         px: [N::lit(0.0), N::lit(0.0)],
         size: [N::lit(1.0), N::lit(1.0)],
     };
-    eval_chain_at(p, kinds, coord, next_param)
+    eval_chain_at(p, kinds, coord, &[], next_param)
 }
 
 /// Evaluate a slice of runtime [`PixelOp`]s over any [`Num`] (`f32` or [`crate::dual::Dual`]) at
 /// pixel `(px_x, px_y)` on a canvas `(size_x, size_y)`.
 pub fn eval_fused_at<N: Num>(mut p: [N; 4], ops: &[PixelOp], px: [N; 2], size: [N; 2]) -> [N; 4] {
     let packed = pack_params(ops);
-    let kinds: Vec<OpKind> = ops.iter().map(PixelOp::kind).collect();
+    let kinds = op_kinds(ops);
+    let luts: Vec<Arc<ToneLut1D>> = ops
+        .iter()
+        .filter_map(|op| match op {
+            PixelOp::ToneLut1D { lut } => Some(Arc::clone(lut)),
+            _ => None,
+        })
+        .collect();
     let coord = CoordCtx { px, size };
     let eps = N::lit(1e-6);
     let mut cursor = 0usize;
@@ -1070,7 +1196,7 @@ pub fn eval_fused_at<N: Num>(mut p: [N; 4], ops: &[PixelOp], px: [N; 2], size: [
                     let mut prev_lumetri = false;
                     for &kind in run {
                         let is_lumetri = matches!(kind, OpKind::Lumetri { .. });
-                        c = apply_rgb_op(c, kind, coord, prev_lumetri && is_lumetri, || {
+                        c = apply_rgb_op(c, kind, coord, prev_lumetri && is_lumetri, &luts, || {
                             let row = packed[idx];
                             idx += 1;
                             row.map(N::lit)
@@ -1141,11 +1267,43 @@ fn kpow(x: f32, y: f32) -> f32 {
 }
 "#;
 
+pub(crate) const FUSED_LUT1D_HELPERS: &str = r#"fn sample_lut1d_r(v: f32, row: i32) -> f32 {
+    let t = clamp(v, 0.0, 1.0) * 1024.0;
+    let i0 = i32(t);
+    let i1 = min(i0 + 1, 1024);
+    let f = t - f32(i0);
+    let a = textureLoad(aux, vec2<i32>(i0, row), 0).x;
+    let b = textureLoad(aux, vec2<i32>(i1, row), 0).x;
+    return a + (b - a) * f;
+}
+
+fn sample_lut1d_g(v: f32, row: i32) -> f32 {
+    let t = clamp(v, 0.0, 1.0) * 1024.0;
+    let i0 = i32(t);
+    let i1 = min(i0 + 1, 1024);
+    let f = t - f32(i0);
+    let a = textureLoad(aux, vec2<i32>(i0, row), 0).y;
+    let b = textureLoad(aux, vec2<i32>(i1, row), 0).y;
+    return a + (b - a) * f;
+}
+
+fn sample_lut1d_b(v: f32, row: i32) -> f32 {
+    let t = clamp(v, 0.0, 1.0) * 1024.0;
+    let i0 = i32(t);
+    let i1 = min(i0 + 1, 1024);
+    let f = t - f32(i0);
+    let a = textureLoad(aux, vec2<i32>(i0, row), 0).z;
+    let b = textureLoad(aux, vec2<i32>(i1, row), 0).z;
+    return a + (b - a) * f;
+}
+"#;
+
 /// Compile a sequence of [`OpKind`]s into a single OpenCL-safe WGSL compute shader with entry point
 /// `fused` matching `kerf_gpu::kernel_layout`.
 pub fn compile_fused(kinds: &[OpKind]) -> FusedShader {
     let vec4s = param_vec4s(kinds);
     let all_rgb = kinds.iter().all(|k| k.rgb_only());
+    let has_lut = kinds.iter().any(|k| matches!(k, OpKind::ToneLut1D { .. }));
     let (graph, roots) = if all_rgb {
         Graph::trace(|| {
             let mut cursor = 0usize;
@@ -1161,7 +1319,7 @@ pub fn compile_fused(kinds: &[OpKind]) -> FusedShader {
             let mut prev_lumetri = false;
             for &kind in kinds {
                 let is_lumetri = matches!(kind, OpKind::Lumetri { .. });
-                c = apply_rgb_op(c, kind, coord, prev_lumetri && is_lumetri, || {
+                c = apply_rgb_op(c, kind, coord, prev_lumetri && is_lumetri, &[], || {
                     let slot = cursor;
                     cursor += 1;
                     [
@@ -1188,7 +1346,7 @@ pub fn compile_fused(kinds: &[OpKind]) -> FusedShader {
                 Graph::input("q.z"),
                 Graph::input("q.w"),
             ];
-            let out = eval_chain_at(q, kinds, coord, || {
+            let out = eval_chain_at(q, kinds, coord, &[], || {
                 let slot = cursor;
                 cursor += 1;
                 [
@@ -1202,7 +1360,9 @@ pub fn compile_fused(kinds: &[OpKind]) -> FusedShader {
         })
     };
 
+    let (graph, roots) = graph.saturate_egraph(&roots, EGraphLimits::default());
     let (body, exprs, stats) = graph.emit_wgsl_body(&roots, "    ");
+    let lut_helpers = if has_lut { FUSED_LUT1D_HELPERS } else { "" };
     let store = if all_rgb {
         format!(
             "    if q.a <= 1e-6 {{\n        textureStore(dst, coord, q);\n        return;\n    }}\n    let c = q.rgb / q.a;\n{body}    textureStore(dst, coord, vec4({} * q.a, {} * q.a, {} * q.a, q.a));\n",
@@ -1216,7 +1376,7 @@ pub fn compile_fused(kinds: &[OpKind]) -> FusedShader {
     };
 
     let wgsl = format!(
-        "struct U {{\n    p: array<vec4<f32>, {vec4s}>,\n}};\n\n@group(0) @binding(0) var<uniform> u: U;\n@group(0) @binding(1) var src: texture_2d<f32>;\n@group(0) @binding(2) var dst: texture_storage_2d<rgba32float, write>;\n@group(0) @binding(3) var aux: texture_2d<f32>;\n\n{FUSED_HELPERS}\n@compute @workgroup_size(16, 16)\nfn fused(@builtin(global_invocation_id) id: vec3<u32>) {{\n    let size = textureDimensions(dst);\n    if id.x >= size.x || id.y >= size.y {{\n        return;\n    }}\n    let coord = vec2<i32>(id.xy);\n    let q = textureLoad(src, coord, 0);\n{store}}}\n"
+        "struct U {{\n    p: array<vec4<f32>, {vec4s}>,\n}};\n\n@group(0) @binding(0) var<uniform> u: U;\n@group(0) @binding(1) var src: texture_2d<f32>;\n@group(0) @binding(2) var dst: texture_storage_2d<rgba32float, write>;\n@group(0) @binding(3) var aux: texture_2d<f32>;\n\n{FUSED_HELPERS}{lut_helpers}\n@compute @workgroup_size(16, 16)\nfn fused(@builtin(global_invocation_id) id: vec3<u32>) {{\n    let size = textureDimensions(dst);\n    if id.x >= size.x || id.y >= size.y {{\n        return;\n    }}\n    let coord = vec2<i32>(id.xy);\n    let q = textureLoad(src, coord, 0);\n{store}}}\n"
     );
 
     FusedShader {

@@ -6,6 +6,7 @@
 
 use super::gpufx::FxOp;
 use kerf_gpu::{wgpu, Frame, Gpu, Picture};
+use kerf_kernel::egraph::{self, EGraphLimits, Homography3, PipelineStage};
 use kerf_kernel::fusion::{self, OpKind, PixelOp};
 use kerf_kernel::spatial::{self, SpatialOp, SpatialSignature};
 use std::collections::HashMap;
@@ -441,6 +442,11 @@ impl<K: Clone + Eq + std::hash::Hash> LruPipelines<K> {
         }
         self.entries.insert(key, (now, pipeline));
     }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 struct Stage {
@@ -729,6 +735,13 @@ pub fn as_pixel_op(op: &FxOp) -> Option<PixelOp> {
 
 /// Convert a spatial [`FxOp`] (`Resample` or `Crop`) into a fusible [`SpatialOp`].
 pub fn as_spatial_op(op: &FxOp) -> Option<SpatialOp> {
+    as_spatial_op_sized(op, (0, 0))
+}
+
+/// Convert a spatial [`FxOp`] (`Resample` or `Crop`) into a fusible [`SpatialOp`], promoting
+/// full-frame `Resample`s (`rect == [0, w, 0, h]`) to [`SpatialOp::Homography`] with
+/// `full_rect = true` so adjacent projective/affine pullbacks fold via `PGL(3)` composition.
+pub fn as_spatial_op_sized(op: &FxOp, size: (u32, u32)) -> Option<SpatialOp> {
     Some(match op {
         FxOp::Resample(r) => {
             let opacity = if (r.opacity - 1.0).abs() < 1e-6 {
@@ -736,15 +749,29 @@ pub fn as_spatial_op(op: &FxOp) -> Option<SpatialOp> {
             } else {
                 r.opacity
             };
+            let full_rect = size.0 > 0 && size.1 > 0 && r.rect == [0, size.0, 0, size.1];
             match &r.inv {
-                Some(m) => SpatialOp::Pullback {
-                    inv: [
+                Some(m) => {
+                    let inv = [
                         m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32,
-                    ],
-                    rect: r.rect,
-                    opacity,
-                    valid: true,
-                },
+                    ];
+                    if full_rect {
+                        SpatialOp::Homography {
+                            h: Homography3::from_affine(inv),
+                            rect: r.rect,
+                            opacity,
+                            valid: true,
+                            full_rect: true,
+                        }
+                    } else {
+                        SpatialOp::Pullback {
+                            inv,
+                            rect: r.rect,
+                            opacity,
+                            valid: true,
+                        }
+                    }
+                }
                 None => SpatialOp::Pullback {
                     inv: [0.0; 6],
                     rect: [0; 4],
@@ -793,7 +820,7 @@ pub fn run_spatial_fused(
     let fused_tail = &tail[..split];
     let sig = SpatialSignature {
         entry,
-        tail: fused_tail.iter().map(PixelOp::kind).collect(),
+        tail: fusion::op_kinds(fused_tail),
     };
     let pipeline = stage.spatial_pipeline(frame.gpu(), &sig)?;
     let packed = spatial::pack_spatial_params(&spatial_op, fused_tail);
@@ -803,15 +830,20 @@ pub fn run_spatial_fused(
             bytes.extend_from_slice(&value.to_le_bytes());
         }
     }
+    let lut_pic =
+        fusion::pack_luts(fused_tail).map(|(w, h, px)| frame.image(&kerf_draw::Image { w, h, px }));
     let (w, h) = (picture.w, picture.h);
     let out = frame.take(w, h);
     frame.dispatch(
         &pipeline,
         &stage.layout,
         &bytes,
-        (&picture.view, &out.view, None),
+        (&picture.view, &out.view, lut_pic.as_ref().map(|p| &p.view)),
         (w.div_ceil(16), h.div_ceil(16)),
     );
+    if let Some(lut_pic) = lut_pic {
+        frame.release(lut_pic);
+    }
     frame.release(picture);
     if split < tail.len() {
         run_fused(frame, out, &tail[split..])
@@ -844,7 +876,7 @@ pub fn run_fused(
             end += 1;
         }
         let chunk = &ops[start..end];
-        let kinds: Vec<OpKind> = chunk.iter().map(PixelOp::kind).collect();
+        let kinds = fusion::op_kinds(chunk);
         let pipeline = stage.fused_pipeline(frame.gpu(), &kinds)?;
         let packed = fusion::pack_params(chunk);
         let mut bytes = Vec::with_capacity(packed.len() * 16);
@@ -853,18 +885,72 @@ pub fn run_fused(
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
         }
+        let lut_pic =
+            fusion::pack_luts(chunk).map(|(w, h, px)| frame.image(&kerf_draw::Image { w, h, px }));
         let (w, h) = (picture.w, picture.h);
         let out = frame.take(w, h);
         frame.dispatch(
             &pipeline,
             &stage.layout,
             &bytes,
-            (&picture.view, &out.view, None),
+            (&picture.view, &out.view, lut_pic.as_ref().map(|p| &p.view)),
             (w.div_ceil(16), h.div_ceil(16)),
         );
+        if let Some(lut_pic) = lut_pic {
+            frame.release(lut_pic);
+        }
         frame.release(picture);
         picture = out;
         start = end;
+    }
+    Some(picture)
+}
+
+/// Optimize a sequence of spatial and pointwise [`PipelineStage`]s via bounded Fiber-Bundle
+/// E-Graph equality saturation (`PGL(3)` homography composition, fiber commutation, `GL(3)`
+/// linear color matrix folding, 1D tone LUT folding, and color-gauge cancellation) and execute
+/// the minimized schedule on GPU.
+pub fn run_pipeline(
+    frame: &mut Frame<'static>,
+    mut picture: Picture,
+    stages: &[PipelineStage],
+) -> Option<Picture> {
+    if stages.is_empty() {
+        return Some(picture);
+    }
+    let (opt, _) = egraph::optimize_pipeline(stages, EGraphLimits::default());
+    let mut k = 0;
+    while k < opt.len() {
+        match &opt[k] {
+            PipelineStage::Spatial(sp) => {
+                let mut tail = Vec::new();
+                let mut m = k + 1;
+                while m < opt.len() {
+                    if let PipelineStage::Pixel(op) = &opt[m] {
+                        tail.push(op.clone());
+                        m += 1;
+                    } else {
+                        break;
+                    }
+                }
+                picture = run_spatial_fused(frame, picture, *sp, &tail)?;
+                k = m;
+            }
+            PipelineStage::Pixel(_) => {
+                let mut run = Vec::new();
+                let mut m = k;
+                while m < opt.len() {
+                    if let PipelineStage::Pixel(op) = &opt[m] {
+                        run.push(op.clone());
+                        m += 1;
+                    } else {
+                        break;
+                    }
+                }
+                picture = run_fused(frame, picture, &run)?;
+                k = m;
+            }
+        }
     }
     Some(picture)
 }
@@ -880,44 +966,31 @@ pub fn available(gpu: &'static Gpu) -> bool {
 }
 
 /// `ops` run in order on `picture`, or `None` when the kernels did not build.
-/// Contiguous runs of two or more fusible pointwise ops execute in a single fused dispatch, and
-/// spatial ops (`Resample`, `Crop`, or the final per-pixel pass of a separable `Gaussian` blur)
-/// fuse directly with any trailing pointwise chain into a single compute dispatch.
+/// Maximal contiguous runs of fusible spatial (`Resample`, `Crop`) and pointwise ops execute
+/// through the bounded Fiber-Bundle E-Graph compiler ([`run_pipeline`]), and the final per-pixel
+/// pass of a separable `Gaussian` blur also fuses directly with any trailing pointwise chain.
 pub fn run(frame: &mut Frame<'static>, picture: Picture, ops: &[FxOp]) -> Option<Picture> {
     let mut current = picture;
     let mut i = 0;
     while i < ops.len() {
-        // 1. Fuse a spatial pullback (`Resample`) or `Crop` directly with trailing pointwise ops.
-        if let Some(spatial_op) = as_spatial_op(&ops[i]) {
-            let mut tail = Vec::new();
-            let mut j = i + 1;
-            while j < ops.len() {
-                if let Some(pixel_op) = as_pixel_op(&ops[j]) {
-                    tail.push(pixel_op);
-                    j += 1;
-                } else {
-                    break;
-                }
-            }
-            if !tail.is_empty() {
-                current = run_spatial_fused(frame, current, spatial_op, &tail)?;
-                i = j;
-                continue;
-            }
-        }
-        // 2. Fuse the final per-pixel separable box pass of `Gaussian` with trailing pointwise ops.
+        let size = (current.w, current.h);
+        // 1. Fuse the final per-pixel separable box pass of `Gaussian` with any trailing fusible
+        //    stages through the E-Graph pipeline optimizer.
         if let FxOp::Gaussian { rx, ry, repeat } = &ops[i] {
-            let mut tail = Vec::new();
+            let mut tail_stages = Vec::new();
             let mut j = i + 1;
             while j < ops.len() {
-                if let Some(pixel_op) = as_pixel_op(&ops[j]) {
-                    tail.push(pixel_op);
+                if let Some(sp) = as_spatial_op_sized(&ops[j], size) {
+                    tail_stages.push(PipelineStage::Spatial(sp));
+                    j += 1;
+                } else if let Some(px) = as_pixel_op(&ops[j]) {
+                    tail_stages.push(PipelineStage::Pixel(px));
                     j += 1;
                 } else {
                     break;
                 }
             }
-            if !tail.is_empty() {
+            if !tail_stages.is_empty() {
                 let mut blur_steps = Vec::new();
                 boxes(rx, false, *repeat, &mut blur_steps);
                 boxes(ry, true, *repeat, &mut blur_steps);
@@ -935,44 +1008,34 @@ pub fn run(frame: &mut Frame<'static>, picture: Picture, ops: &[FxOp]) -> Option
                         vertical: last.i1[2] != 0,
                         repeat: last.i1[1] != 0,
                     };
-                    current = run_spatial_fused(frame, current, spatial_op, &tail)?;
+                    let mut stages = Vec::with_capacity(1 + tail_stages.len());
+                    stages.push(PipelineStage::Spatial(spatial_op));
+                    stages.extend(tail_stages);
+                    current = run_pipeline(frame, current, &stages)?;
                     i = j;
                     continue;
                 }
             }
         }
-        // 3. Fuse contiguous pointwise chains (commuting a following `Crop` past RGB-only ops,
-        //    and also fusing single ops that prefer fusion such as `Lumetri` look+wheels).
-        let mut fused = Vec::new();
+        // 2. Collect maximal contiguous run of fusible spatial + pointwise stages and optimize
+        //    via bounded Fiber-Bundle E-Graph saturation.
+        let mut stages = Vec::new();
         let mut j = i;
         while j < ops.len() {
-            if let Some(pixel_op) = as_pixel_op(&ops[j]) {
-                fused.push(pixel_op);
+            if let Some(sp) = as_spatial_op_sized(&ops[j], size) {
+                stages.push(PipelineStage::Spatial(sp));
+                j += 1;
+            } else if let Some(px) = as_pixel_op(&ops[j]) {
+                stages.push(PipelineStage::Pixel(px));
                 j += 1;
             } else {
                 break;
             }
         }
-        if !fused.is_empty()
-            && fused.iter().all(|p| p.kind().rgb_only())
-            && j < ops.len()
-            && let Some(crop @ SpatialOp::Crop { .. }) = as_spatial_op(&ops[j])
-        {
-            let mut k = j + 1;
-            while k < ops.len() {
-                if let Some(pixel_op) = as_pixel_op(&ops[k]) {
-                    fused.push(pixel_op);
-                    k += 1;
-                } else {
-                    break;
-                }
-            }
-            current = run_spatial_fused(frame, current, crop, &fused)?;
-            i = k;
-            continue;
-        }
-        if fused.len() >= 2 || (fused.len() == 1 && fused[0].kind().prefers_fused()) {
-            current = run_fused(frame, current, &fused)?;
+        let single_prefers = stages.len() == 1
+            && matches!(&stages[0], PipelineStage::Pixel(op) if op.kind().prefers_fused());
+        if stages.len() >= 2 || single_prefers {
+            current = run_pipeline(frame, current, &stages)?;
             i = j;
             continue;
         }

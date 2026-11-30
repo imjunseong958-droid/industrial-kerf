@@ -305,7 +305,7 @@ fn eval_fused_matches_sequential_evaluation() {
         let fused = eval_fused(p, &ops);
         let mut seq = p;
         for op in &ops {
-            seq = eval_fused(seq, &[*op]);
+            seq = eval_fused(seq, std::slice::from_ref(op));
         }
         for c in 0..4 {
             assert!(
@@ -630,7 +630,7 @@ fn stacked_lumetri_cancels_color_gauge_and_new_algebraic_rules_fold() {
     let fused = eval_fused_at(p, &ops, [40.0, 22.0], [160.0, 90.0]);
     let mut seq = p;
     for op in &ops {
-        seq = eval_fused_at(seq, &[*op], [40.0, 22.0], [160.0, 90.0]);
+        seq = eval_fused_at(seq, std::slice::from_ref(op), [40.0, 22.0], [160.0, 90.0]);
     }
     for ch in 0..4 {
         assert!(
@@ -731,4 +731,285 @@ fn sliced_ot_autograde_recovers_chromatic_cdl_on_unpaired_clouds() {
     mixed.extend_from_slice(&[255, 0, 0, 0, 0, 255, 0, 10]);
     let samples = extract_srgb_samples(&mixed, 64);
     assert_eq!(samples.len(), 64);
+}
+
+#[test]
+fn egraph_fiber_bundle_homography_matrix_lut_folding_and_bounds() {
+    use kerf_kernel::egraph::{
+        eval_pipeline_cpu, optimize_pipeline, ColorMatrix4, EGraphLimits, Homography3,
+        PipelineStage, ToneLut1D,
+    };
+    use kerf_kernel::spatial::SpatialOp;
+
+    // 1. Fiber-bundle commutation (C o phi* == phi* o C) + PGL(3) homography composition
+    //    (phi_2* o phi_1* == (phi_1 o phi_2)*) + GL(3) linear matrix contraction.
+    let (w, h) = (32usize, 24usize);
+    let mut img = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let u = x as f32 / (w - 1) as f32;
+            let v = y as f32 / (h - 1) as f32;
+            let a = if (x + y) % 9 == 0 { 0.5 } else { 1.0 };
+            img.push([
+                (0.15 + 0.6 * u) * a,
+                (0.1 + 0.7 * v) * a,
+                (0.2 + 0.5 * (1.0 - u)) * a,
+                a,
+            ]);
+        }
+    }
+
+    let h1 = Homography3::from_affine([1.0, 0.0, 0.0, 1.0, 1.0, -1.0]);
+    let h2 = Homography3::from_affine([1.0, 0.0, 0.0, 1.0, -2.0, 2.0]);
+    let gain1 = PixelOp::ColorMatrix {
+        linear: true,
+        m: ColorMatrix4::diag(1.15, 0.95, 1.05).m,
+        clamp_out: false,
+    };
+    let gain2 = PixelOp::ColorMatrix {
+        linear: true,
+        m: ColorMatrix4::diag(0.92, 1.08, 0.96).m,
+        clamp_out: false,
+    };
+    let stages_bundle = vec![
+        PipelineStage::Pixel(gain1),
+        PipelineStage::Spatial(SpatialOp::Homography {
+            h: h1,
+            rect: [0, w as u32, 0, h as u32],
+            opacity: 0.9,
+            valid: true,
+            full_rect: true,
+        }),
+        PipelineStage::Pixel(gain2),
+        PipelineStage::Spatial(SpatialOp::Homography {
+            h: h2,
+            rect: [0, w as u32, 0, h as u32],
+            opacity: 0.85,
+            valid: true,
+            full_rect: true,
+        }),
+        PipelineStage::Pixel(PixelOp::BlackWhite),
+    ];
+    let (opt_bundle, stats_bundle) = optimize_pipeline(&stages_bundle, EGraphLimits::default());
+    assert_eq!(
+        opt_bundle.len(),
+        2,
+        "expected 5-stage bundle to collapse to [Homography, ColorMatrix], got {opt_bundle:?}"
+    );
+    assert!(
+        matches!(
+            opt_bundle[0],
+            PipelineStage::Spatial(SpatialOp::Homography { .. } | SpatialOp::Pullback { .. })
+        ) && matches!(
+            opt_bundle[1],
+            PipelineStage::Pixel(PixelOp::ColorMatrix { linear: true, .. })
+        ),
+        "unexpected folded stages: {opt_bundle:?}"
+    );
+    assert!(
+        stats_bundle.homographies_folded >= 1
+            && stats_bundle.matrices_folded >= 2
+            && stats_bundle.commutations >= 1,
+        "expected homography, matrix, and commutation stats: {stats_bundle:?}"
+    );
+
+    let ref_bundle = eval_pipeline_cpu(&img, w, h, &stages_bundle);
+    let opt_bundle_px = eval_pipeline_cpu(&img, w, h, &opt_bundle);
+    let mut worst = 0.0f32;
+    for (a, b) in ref_bundle.iter().zip(&opt_bundle_px) {
+        for k in 0..4 {
+            worst = worst.max((a[k] - b[k]).abs());
+        }
+    }
+    assert!(
+        worst <= 1e-4,
+        "fiber-bundle folded output drifted from unfused reference: worst={worst:.3e}"
+    );
+
+    // 2. Non-trivial projective PGL(3) homography composition (`m[2][0], m[2][1] != 0`) matches
+    //    exact mathematical composition `h1.compose(&h2)`.
+    let p1 = Homography3 {
+        m: [
+            [1.02, 0.01, -0.5],
+            [-0.01, 0.98, 0.4],
+            [0.0005, -0.0003, 1.0],
+        ],
+    };
+    let p2 = Homography3 {
+        m: [
+            [0.97, -0.02, 0.6],
+            [0.015, 1.03, -0.3],
+            [-0.0002, 0.0004, 1.0],
+        ],
+    };
+    let p12 = p1.compose(&p2);
+    for y in [2.5f32, 11.5, 20.5] {
+        for x in [3.5f32, 16.5, 29.5] {
+            let mid = p2.eval(x, y).unwrap();
+            let seq = p1.eval(mid[0], mid[1]).unwrap();
+            let comp = p12.eval(x, y).unwrap();
+            assert!((seq[0] - comp[0]).abs() < 1e-4 && (seq[1] - comp[1]).abs() < 1e-4);
+        }
+    }
+
+    // 3. Consecutive 1D nonlinear tone curves collapse into a single 1024-entry `ToneLut1D`
+    //    within `<= 2e-4 < 1/255` across all channels, AND forward-mode AD (`Dual`) matches FD.
+    let tone_chain = vec![
+        PipelineStage::Pixel(PixelOp::BrightnessContrast { br: 0.03, co: 1.1 }),
+        PipelineStage::Pixel(PixelOp::Gamma { g: 1.18 }),
+        PipelineStage::Pixel(PixelOp::Levels {
+            ib: 0.04,
+            iw: 0.96,
+            ob: 0.02,
+            ow: 0.98,
+            g: 1.07,
+        }),
+        PipelineStage::Pixel(PixelOp::AscCdl {
+            slope: [1.05, 0.98, 0.94],
+            offset: [0.01, -0.01, 0.02],
+            power: [0.96, 1.04, 1.12],
+            sat: 1.0,
+        }),
+        PipelineStage::Pixel(PixelOp::Cineon {
+            way: 0,
+            told: Cineon {
+                black: 95.0,
+                white: 685.0,
+                black_inside: 0.0,
+                white_inside: 1.0,
+                gamma: 1.7,
+                rolloff: 0.1,
+                offset: cineon_offset(95.0, 685.0),
+            },
+        }),
+    ];
+    let (opt_tone, stats_tone) = optimize_pipeline(&tone_chain, EGraphLimits::default());
+    assert_eq!(
+        opt_tone.len(),
+        1,
+        "expected 5 consecutive 1D curves to fold into 1 ToneLut1D, got {opt_tone:?}"
+    );
+    assert!(
+        matches!(opt_tone[0], PipelineStage::Pixel(PixelOp::ToneLut1D { .. })),
+        "expected ToneLut1D stage, got {opt_tone:?}"
+    );
+    assert!(
+        stats_tone.luts_folded >= 4,
+        "expected >= 4 LUT folds, got {stats_tone:?}"
+    );
+
+    let ref_tone = eval_pipeline_cpu(&img, w, h, &tone_chain);
+    let opt_tone_px = eval_pipeline_cpu(&img, w, h, &opt_tone);
+    let mut tone_worst = 0.0f32;
+    for (a, b) in ref_tone.iter().zip(&opt_tone_px) {
+        for k in 0..4 {
+            tone_worst = tone_worst.max((a[k] - b[k]).abs());
+        }
+    }
+    assert!(
+        tone_worst <= 1.0 / 255.0,
+        "ToneLut1D exceeded 1/255 invariant: worst={tone_worst:.3e}"
+    );
+
+    // Dual AD through ToneLut1D matches central finite differences.
+    if let PipelineStage::Pixel(lut_op @ PixelOp::ToneLut1D { .. }) = &opt_tone[0] {
+        let eps = 2e-3f32;
+        let base = [0.35f32, 0.52, 0.24];
+        let (val, grad) = gradient(
+            |c: [Dual; 3]| {
+                let out = eval_fused(
+                    [c[0], c[1], c[2], Dual::constant(1.0)],
+                    std::slice::from_ref(lut_op),
+                );
+                out[0] + out[1] + out[2]
+            },
+            base,
+        );
+        let eval_sum = |c: [f32; 3]| -> f32 {
+            let o = eval_fused([c[0], c[1], c[2], 1.0], std::slice::from_ref(lut_op));
+            o[0] + o[1] + o[2]
+        };
+        assert!((val - eval_sum(base)).abs() < 1e-5);
+        for axis in 0..3 {
+            let mut p = base;
+            let mut m = base;
+            p[axis] += eps;
+            m[axis] -= eps;
+            let fd = (eval_sum(p) - eval_sum(m)) / (2.0 * eps);
+            assert!(
+                (grad[axis] - fd).abs() < 3e-2 * (1.0 + fd.abs()),
+                "ToneLut1D AD mismatch on axis {axis}: dual={} fd={fd}",
+                grad[axis]
+            );
+        }
+    }
+
+    // Singular cusp curve (`Gamma(0.05)`) stays within `<= 1/255` because LUT baking rejects
+    // intervals whose linear error exceeds the threshold and falls back to exact analytical ops.
+    let singular = vec![
+        PipelineStage::Pixel(PixelOp::Gamma { g: 0.05 }),
+        PipelineStage::Pixel(PixelOp::BrightnessContrast { br: 0.02, co: 0.95 }),
+    ];
+    let (opt_sing, _) = optimize_pipeline(&singular, EGraphLimits::default());
+    let ref_sing = eval_pipeline_cpu(&img, w, h, &singular);
+    let opt_sing_px = eval_pipeline_cpu(&img, w, h, &opt_sing);
+    let mut sing_worst = 0.0f32;
+    for (a, b) in ref_sing.iter().zip(&opt_sing_px) {
+        for k in 0..4 {
+            sing_worst = sing_worst.max((a[k] - b[k]).abs());
+        }
+    }
+    assert!(
+        sing_worst <= 1.0 / 255.0,
+        "singular curve folding drifted beyond 1/255: worst={sing_worst:.3e}"
+    );
+
+    // 4. Scalar SSA E-Graph factoring (`0.3*x + 0.7*x -> x`) and affine contraction.
+    let (raw_graph, raw_roots) = Graph::trace(|| {
+        let x = Graph::input("x");
+        let factored = x * Num::lit(0.3) + x * Num::lit(0.7);
+        let affine = (x * Num::lit(2.0) + Num::lit(0.25)) * Num::lit(0.5) + Num::lit(0.125);
+        vec![factored, affine]
+    });
+    let (sat_graph, sat_roots) = raw_graph.saturate_egraph(&raw_roots, EGraphLimits::default());
+    let (body, exprs, stats) = sat_graph.emit_wgsl_body(&sat_roots, "");
+    assert_eq!(
+        exprs[0], "x",
+        "expected `0.3*x + 0.7*x` to simplify to `x`, got {}:\n{body}",
+        exprs[0]
+    );
+    assert!(
+        stats.live_nodes <= 1 && stats.egraph_rewrites > 0,
+        "expected affine contraction to <= 1 live op, got {stats:?}:\n{body}"
+    );
+
+    // 5. Strict node/iteration cap guarantees O(1) ms compile time on a 60-stage pipeline.
+    let mut huge = Vec::with_capacity(60);
+    for idx in 0..30 {
+        let s = 0.98 + (idx % 5) as f32 * 0.01;
+        huge.push(PipelineStage::Pixel(PixelOp::ColorMatrix {
+            linear: true,
+            m: ColorMatrix4::diag(s, 1.0 / s, 1.0).m,
+            clamp_out: false,
+        }));
+        huge.push(PipelineStage::Pixel(PixelOp::Gamma { g: 1.02 }));
+    }
+    let limits = EGraphLimits {
+        max_nodes: 2048,
+        max_iters: 6,
+    };
+    let t0 = std::time::Instant::now();
+    let (_, huge_stats) = optimize_pipeline(&huge, limits);
+    let elapsed = t0.elapsed();
+    assert!(
+        huge_stats.egraph_nodes <= limits.max_nodes && huge_stats.egraph_iters <= limits.max_iters,
+        "E-Graph exceeded resource caps: {huge_stats:?}"
+    );
+    assert!(
+        elapsed.as_millis() < 200,
+        "expected O(1) ms compile time, took {elapsed:?}"
+    );
+    // Keep ToneLut1D identity sanity covered.
+    let id_lut = ToneLut1D::identity();
+    assert!(id_lut.is_identity());
 }
