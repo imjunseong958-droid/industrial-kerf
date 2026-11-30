@@ -1022,3 +1022,101 @@ fn shapes_and_particles_rasterize_on_gpu_and_match_cpu() {
         &[16, 28],
     );
 }
+
+#[test]
+fn burnin_overlays_and_mesh_warp_run_on_gpu_and_match_cpu() {
+    if kerf_gpu::shared().is_none() {
+        eprintln!("no GPU; skipping");
+        return;
+    }
+    let check_case = |name: &str, body: &str, frames: &[i64]| {
+        let document = format!(
+            "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000\n{body}"
+        );
+        let gpu = compositor(&document, Accel::Always, false);
+        let cpu = compositor(&document, Accel::Never, false);
+        let mut outs = Vec::with_capacity(frames.len());
+        for &frame_idx in frames {
+            let at = Rate::FPS_24.time_of(frame_idx);
+            let on_gpu = gpu
+                .frame_on_gpu(at, 1.0)
+                .unwrap_or_else(|| panic!("{name}@{frame_idx} fell back to CPU"));
+            let on_cpu = cpu.frame(at, 1.0);
+            let mut sum = 0u64;
+            let mut worst = 0u8;
+            for (&a, &b) in on_gpu.rgba.iter().zip(&on_cpu.rgba) {
+                let d = a.abs_diff(b);
+                sum += u64::from(d);
+                worst = worst.max(d);
+            }
+            let mean = sum as f64 / on_gpu.rgba.len() as f64;
+            assert!(
+                mean < 0.3 && worst <= 3,
+                "{name}@{frame_idx}: mean {mean:.3}, worst {worst}"
+            );
+            outs.push(on_gpu);
+        }
+        outs
+    };
+
+    // 1. text.timecode + text.clipname (changing timecode + static clipname across frames).
+    let tc = check_case(
+        "text.timecode + text.clipname",
+        concat!(
+            "  track V1 video\n",
+            "    clip hero gen=shape@1 at=0f dur=48f\n",
+            "      set kind=rect width=1.0 height=1.0 fill_kind=linear fill=#204060 fill_2=#b06030\n",
+            "      fx text.timecode@2 position_x=0.5 position_y=0.8 size=14 opacity=85\n",
+            "      fx text.clipname@1 position_x=0.5 position_y=0.2 size=12\n",
+        ),
+        &[0, 5, 12],
+    );
+    assert_ne!(
+        tc[0].rgba, tc[1].rgba,
+        "timecode must advance across frames"
+    );
+
+    // 2. text.burnin across multiple metadata sources, alignments, prefix, and color.
+    check_case(
+        "text.burnin metadata sources",
+        concat!(
+            "  track V1 video\n",
+            "    clip shot_a gen=solid@1 at=0f dur=48f\n",
+            "      set color=#304050\n",
+            "      fx text.burnin@1 source=sequence-timecode prefix=\"SEQ\" alignment=bottom-right size=8 color=#ffe040 opacity=70\n",
+            "      fx text.burnin@1 source=frame-count prefix=\"F\" alignment=top-left size=8 color=#80f0ff opacity=60\n",
+            "      fx text.burnin@1 source=sequence-name alignment=top-right size=7 color=#ffffff opacity=50\n",
+        ),
+        &[0, 10],
+    );
+
+    // 3. image.warp multi-chain animated liquify warp over high-frequency checker pattern.
+    let warped = check_case(
+        "image.warp animated multi-chain",
+        concat!(
+            "  track V1 video\n",
+            "    clip grid gen=shape@1 at=0f dur=48f\n",
+            "      set kind=rect width=1.0 height=1.0 fill_kind=checker fill_cell=0.1 fill=#e05020 fill_2=#183050\n",
+            "      fx image.warp@1 moves=\"0.3,0.5>0.55,0.42 0.7,0.6>0.58,0.72\" radius=0.25 amount={0f:0 12f:1}\n",
+        ),
+        &[0, 6, 12],
+    );
+    assert_ne!(
+        warped[0].rgba, warped[2].rgba,
+        "mesh warp must deform picture"
+    );
+
+    // 4. Combined GPU dailies chain: shape -> image.warp -> color.basic -> text.burnin.
+    check_case(
+        "combined warp + grade + burnin",
+        concat!(
+            "  track V1 video\n",
+            "    clip plate gen=shape@1 at=0f dur=48f\n",
+            "      set kind=rect width=1.0 height=1.0 fill_kind=corners fill=#ff3040 fill_2=#30e080 fill_3=#2060ff fill_4=#f0d020\n",
+            "      fx image.warp@1 moves=\"0.4,0.4>0.6,0.55\" radius=0.3 amount=0.8\n",
+            "      fx color.basic@1 exposure=0.2 contrast=0.15\n",
+            "      fx text.burnin@1 source=media-timecode prefix=\"SRC\" alignment=bottom-left size=9 opacity=75\n",
+        ),
+        &[8],
+    );
+}

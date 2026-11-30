@@ -193,22 +193,33 @@ fn draw_triangle(
     }
 }
 
-/// Warp `picture` by `chains` of points in its pixels, each dragging what is at its first point
-/// through the rest, and `radius` around it, `amount` of the way along.
-pub fn warp(picture: &mut Image, chains: &[Vec<[f32; 2]>], radius: f32, amount: f32) {
-    if radius <= 0.0 || picture.w == 0 || picture.h == 0 {
-        return;
+/// Compute the moved destination/source triangle pairs `[([dst_x, dst_y], [src_x, src_y]); 3]`
+/// for [`warp`], shared between CPU band rasterization and GPU tile-binned mesh warping.
+pub fn moved_triangles(
+    (w, h): (usize, usize),
+    chains: &[Vec<[f32; 2]>],
+    radius: f32,
+    amount: f32,
+) -> Vec<[([f32; 2], [f32; 2]); 3]> {
+    if radius <= 0.0 || w == 0 || h == 0 {
+        return Vec::new();
     }
     let steps: Vec<Step> = chains
         .iter()
         .flat_map(|chain| steps_of(chain, amount, radius))
         .collect();
     if steps.is_empty() {
-        return;
+        return Vec::new();
     }
-    let mut mesh = Mesh::new((picture.w, picture.h), radius);
+    let mut mesh = Mesh::new((w, h), radius);
     mesh.drag(&steps, radius);
-    let triangles = mesh.moved_triangles();
+    mesh.moved_triangles()
+}
+
+/// Warp `picture` by `chains` of points in its pixels, each dragging what is at its first point
+/// through the rest, and `radius` around it, `amount` of the way along.
+pub fn warp(picture: &mut Image, chains: &[Vec<[f32; 2]>], radius: f32, amount: f32) {
+    let triangles = moved_triangles((picture.w, picture.h), chains, radius, amount);
     if triangles.is_empty() {
         return;
     }

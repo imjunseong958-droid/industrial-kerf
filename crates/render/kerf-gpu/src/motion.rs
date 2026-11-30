@@ -110,6 +110,32 @@ pub struct GpuParticlesData {
     pub tile_refs: Vec<u32>,
 }
 
+/// One moved mesh-warp triangle for `motion_warp.wgsl` (64 bytes, 16-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuWarpTri {
+    /// `[ax, ay, bx, by]` in destination pixels.
+    pub ab: [f32; 4],
+    /// `[cx, cy, inv_area, 0.0]` where `area = (b - a) x (c - a)`.
+    pub c_inv: [f32; 4],
+    /// `[sa.x, sa.y, sb.x, sb.y]` in source pixels.
+    pub sab: [f32; 4],
+    /// `[sc.x, sc.y, 0.0, 0.0]` in source pixels.
+    pub sc: [f32; 4],
+}
+
+/// Pre-binned moved mesh-warp triangles for [`Frame::warp_mesh`].
+#[derive(Clone, Debug)]
+pub struct GpuWarpData {
+    pub width: u32,
+    pub height: u32,
+    pub tris: Vec<GpuWarpTri>,
+    /// CSR offsets per 16x16 tile (`tiles_x * tiles_y + 1` entries).
+    pub tile_offsets: Vec<u32>,
+    /// Triangle indices per 16x16 tile.
+    pub tile_refs: Vec<u32>,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct ShapeUniforms {
@@ -183,12 +209,27 @@ fn dst_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-/// Lazy-compiled GPU pipelines for `gen=shape@1` and `gen=particles@1`.
+fn src_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+/// Lazy-compiled GPU pipelines for `gen=shape@1`, `gen=particles@1`, and `image.warp`.
 pub struct Kernels {
     shape_layout: wgpu::BindGroupLayout,
     shape_pipeline: wgpu::ComputePipeline,
     particles_layout: wgpu::BindGroupLayout,
     particles_pipeline: wgpu::ComputePipeline,
+    warp_layout: wgpu::BindGroupLayout,
+    warp_pipeline: wgpu::ComputePipeline,
 }
 
 impl Kernels {
@@ -252,11 +293,42 @@ impl Kernels {
             cache: None,
         });
 
+        let warp_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kerf-motion-warp"),
+            entries: &[
+                uniform_entry(0),
+                src_entry(1),
+                dst_entry(2),
+                storage_entry(3),
+                storage_entry(4),
+                storage_entry(5),
+            ],
+        });
+        let warp_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("kerf-motion-warp"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("motion_warp.wgsl").into()),
+        });
+        let warp_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kerf-motion-warp"),
+            bind_group_layouts: &[Some(&warp_layout)],
+            immediate_size: 0,
+        });
+        let warp_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("warp_mesh"),
+            layout: Some(&warp_pl),
+            module: &warp_module,
+            entry_point: Some("warp_mesh"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
         Self {
             shape_layout,
             shape_pipeline,
             particles_layout,
             particles_pipeline,
+            warp_layout,
+            warp_pipeline,
         }
     }
 }
@@ -556,6 +628,89 @@ impl Frame<'_> {
             pass.set_bind_group(0, &group, &[]);
             pass.dispatch_workgroups(tiles_x, tiles_y, 1);
         }
+        Some(out)
+    }
+
+    /// Apply a tile-binned mesh warp (`image.warp`) to `picture` directly on GPU.
+    pub fn warp_mesh(&mut self, picture: Picture, data: &GpuWarpData) -> Option<Picture> {
+        let (w, h) = (picture.w, picture.h);
+        if w == 0 || h == 0 || w != data.width || h != data.height {
+            return None;
+        }
+        if data.tris.is_empty() || data.tile_refs.is_empty() {
+            return Some(picture);
+        }
+        let gpu = self.gpu;
+        let kernels = gpu.motion_kernels()?;
+
+        let tiles_x = w.div_ceil(TILE_SIZE as u32);
+        let tiles_y = h.div_ceil(TILE_SIZE as u32);
+        let uniforms = ParticleUniforms {
+            width: w,
+            height: h,
+            tiles_x,
+            tiles_y,
+        };
+
+        let u_buf = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kerf-warp-u"),
+                contents: bytemuck::bytes_of(&uniforms),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let tri_buf = storage_buf(
+            &gpu.device,
+            "kerf-warp-tris",
+            &data.tris,
+            &GpuWarpTri::default(),
+        );
+        let offs_buf = storage_buf(&gpu.device, "kerf-warp-offs", &data.tile_offsets, &0u32);
+        let refs_buf = storage_buf(&gpu.device, "kerf-warp-refs", &data.tile_refs, &0u32);
+
+        let out = self.take(w, h);
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kerf-motion-warp"),
+            layout: &kernels.warp_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: u_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&picture.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&out.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: tri_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: offs_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: refs_buf.as_entire_binding(),
+                },
+            ],
+        });
+        {
+            let mut pass = self
+                .encoder
+                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("warp_mesh"),
+                    timestamp_writes: None,
+                });
+            pass.set_pipeline(&kernels.warp_pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(tiles_x, tiles_y, 1);
+        }
+        self.release(picture);
         Some(out)
     }
 }

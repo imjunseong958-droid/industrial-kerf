@@ -18,7 +18,7 @@ mod distort;
 pub mod gpu;
 mod immersive;
 mod temporal;
-mod text;
+pub(crate) mod text;
 
 #[cfg(test)]
 mod tests;

@@ -11,4 +11,4 @@ pub mod fill;
 pub mod stroke;
 pub mod warp;
 
-pub use effects::EFFECTS;
+pub use effects::{warp_triangles, EFFECTS};

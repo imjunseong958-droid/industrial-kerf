@@ -165,6 +165,19 @@ enum Op {
         dt: f64,
         effect_index: usize,
     },
+    /// Tight premultiplied linear HUD overlay patch (`text.timecode`, `text.clipname`,
+    /// `text.burnin`) composited directly over the GPU picture at `(x0, y0)`.
+    Overlay {
+        patch: Box<Image>,
+        x0: i32,
+        y0: i32,
+        key: String,
+    },
+    /// Mesh Warp (`image.warp`): tile-binned moved-triangle barycentric warp on GPU.
+    MeshWarp {
+        effect: kerf_model::Effect,
+        at: Time,
+    },
 }
 
 /// Execution context for GPU ops that sample another track (`TrackMatte`) or another clip moment
@@ -1092,6 +1105,13 @@ impl Drawing {
                 return None;
             }
             let before = ops.len();
+            if effect.fx.as_str() == "image.warp" {
+                ops.push(Op::MeshWarp {
+                    effect: effect.clone(),
+                    at: time,
+                });
+                continue;
+            }
             // The effect says what it is on the GPU, as it says what it is on the CPU: one this
             // crate does not find, or that has no kernel as it is set, sends the frame there.
             let track = |id: &str| {
@@ -1102,6 +1122,13 @@ impl Drawing {
                     .map(|place| place + 1)
             };
             let timecode = format_timecode(sequence.start + at, sequence.rate, sequence.drop_frame);
+            let media_timecode = || {
+                let source = match plan.clip.time_map() {
+                    Some(map) => sequence.rate.time_of(map.frame(at, sequence.rate)),
+                    None => plan.clip.time_at(at),
+                };
+                format_timecode(source, sequence.rate, sequence.drop_frame)
+            };
             let run = kerf_fx::picture::KernelRun {
                 at: time,
                 timecode: &timecode,
@@ -1111,6 +1138,8 @@ impl Drawing {
                 seed: kerf_core::raster::seed(plan.clip.id.as_str()).wrapping_add(index as u32),
                 working: self.working(),
                 clip_name: &plan.name,
+                sequence_name: &sequence.name,
+                media_timecode: &media_timecode,
                 frame_rate: sequence.rate.fps(),
                 files: &self.files,
                 track: &track,
@@ -1131,6 +1160,12 @@ impl Drawing {
                 kerf_fx::picture::OnGpu::PosterizeTime { dt } => ops.push(Op::PosterizeTime {
                     dt,
                     effect_index: index,
+                }),
+                kerf_fx::picture::OnGpu::Overlay { patch, x0, y0, key } => ops.push(Op::Overlay {
+                    patch: Box::new(patch),
+                    x0,
+                    y0,
+                    key,
                 }),
             }
             if ops.len() > before {
@@ -3237,6 +3272,23 @@ impl Drawing {
                         picture
                     }
                 }
+                Op::Overlay { patch, x0, y0, key } => {
+                    let patch_pic = frame.image_kept(key, || (**patch).clone());
+                    let whole = Rect::new(0.0, 0.0, f64::from(patch_pic.w), f64::from(patch_pic.h));
+                    let moved = Affine::translate(f64::from(*x0), f64::from(*y0));
+                    let out =
+                        frame.composite(picture, &patch_pic, &moved, whole, 1.0, Blend::Normal);
+                    frame.release(patch_pic);
+                    out
+                }
+                Op::MeshWarp { effect, at } => {
+                    let data =
+                        build_gpu_warp((picture.w as usize, picture.h as usize), effect, *at)?;
+                    match data {
+                        Some(warp) => frame.warp_mesh(picture, &warp)?,
+                        None => picture,
+                    }
+                }
             };
             i += 1;
         }
@@ -3626,6 +3678,98 @@ fn build_gpu_particles(
         tile_offsets,
         tile_refs,
     })
+}
+
+/// Build 16x16 tile-binned moved mesh triangles for GPU `image.warp` (`None` = exceeds cap,
+/// fall back to CPU; `Some(None)` = no moved triangles, no-op).
+fn build_gpu_warp(
+    (w, h): (usize, usize),
+    effect: &kerf_model::Effect,
+    at: Time,
+) -> Option<Option<kerf_gpu::motion::GpuWarpData>> {
+    use kerf_gpu::motion::{GpuWarpData, GpuWarpTri, TILE_SIZE};
+    const MAX_WARP_TILE_REFS: usize = 4_000_000;
+
+    if w == 0 || h == 0 {
+        return Some(None);
+    }
+    let raw = kerf_image::warp_triangles((w, h), effect, at);
+    if raw.is_empty() {
+        return Some(None);
+    }
+
+    let tiles_x = w.div_ceil(TILE_SIZE);
+    let tiles_y = h.div_ceil(TILE_SIZE);
+    let tile_count = tiles_x * tiles_y;
+    let mut counts = vec![0u32; tile_count];
+    let mut tris: Vec<GpuWarpTri> = Vec::with_capacity(raw.len());
+    let mut t_tiles: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(raw.len());
+    let mut total_refs = 0usize;
+
+    for [(a, sa), (b, sb), (c, sc)] in raw {
+        let area = f64::from(b[0] - a[0]) * f64::from(c[1] - a[1])
+            - f64::from(b[1] - a[1]) * f64::from(c[0] - a[0]);
+        if area.abs() < 1e-9 {
+            continue;
+        }
+        let x_from = a[0].min(b[0]).min(c[0]).floor().clamp(0.0, w as f32) as usize;
+        let x_to = a[0].max(b[0]).max(c[0]).ceil().clamp(0.0, w as f32) as usize;
+        let y_from = a[1].min(b[1]).min(c[1]).floor().clamp(0.0, h as f32) as usize;
+        let y_to = a[1].max(b[1]).max(c[1]).ceil().clamp(0.0, h as f32) as usize;
+        if x_to <= x_from || y_to <= y_from {
+            continue;
+        }
+        let (tx0, tx1) = (x_from / TILE_SIZE, x_to.div_ceil(TILE_SIZE));
+        let (ty0, ty1) = (y_from / TILE_SIZE, y_to.div_ceil(TILE_SIZE));
+        total_refs = total_refs.checked_add((tx1 - tx0) * (ty1 - ty0))?;
+        if total_refs > MAX_WARP_TILE_REFS {
+            return None;
+        }
+        for ty in ty0..ty1 {
+            let row = ty * tiles_x;
+            for count in &mut counts[row + tx0..row + tx1] {
+                *count += 1;
+            }
+        }
+        tris.push(GpuWarpTri {
+            ab: [a[0], a[1], b[0], b[1]],
+            c_inv: [c[0], c[1], (1.0 / area) as f32, 0.0],
+            sab: [sa[0], sa[1], sb[0], sb[1]],
+            sc: [sc[0], sc[1], 0.0, 0.0],
+        });
+        t_tiles.push((tx0, tx1, ty0, ty1));
+    }
+
+    if tris.is_empty() {
+        return Some(None);
+    }
+
+    let mut tile_offsets = vec![0u32; tile_count + 1];
+    let mut cursor = 0u32;
+    for (tile, &count) in counts.iter().enumerate() {
+        tile_offsets[tile] = cursor;
+        cursor += count;
+    }
+    tile_offsets[tile_count] = cursor;
+    let mut tile_refs = vec![0u32; cursor as usize];
+    let mut write = tile_offsets[..tile_count].to_vec();
+    for (tri_idx, &(tx0, tx1, ty0, ty1)) in t_tiles.iter().enumerate() {
+        for ty in ty0..ty1 {
+            let row = ty * tiles_x;
+            for slot in &mut write[row + tx0..row + tx1] {
+                tile_refs[*slot as usize] = tri_idx as u32;
+                *slot += 1;
+            }
+        }
+    }
+
+    Some(Some(GpuWarpData {
+        width: w as u32,
+        height: h as u32,
+        tris,
+        tile_offsets,
+        tile_refs,
+    }))
 }
 
 /// Convert cutting clip masks at `at` into analytic GPU [`MaskSpec`] primitives (exact box/ellipse
