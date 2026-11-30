@@ -11,4 +11,6 @@ pub mod fill;
 pub mod stroke;
 pub mod warp;
 
-pub use effects::{warp_triangles, EFFECTS};
+pub use effects::{
+    fill_plan, fill_supports_gpu, stroke_plan, warp_triangles, FillPlan, StrokePlan, EFFECTS,
+};
