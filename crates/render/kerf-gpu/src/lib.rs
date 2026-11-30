@@ -31,6 +31,7 @@ pub mod focus;
 pub mod kept;
 pub mod motion;
 pub mod pass;
+pub mod pyramid;
 
 pub use wgpu;
 
@@ -86,6 +87,7 @@ pub struct Gpu {
     wipe: wgpu::ComputePipeline,
     halve: wgpu::ComputePipeline,
     composite: wgpu::ComputePipeline,
+    composite_ewa: wgpu::ComputePipeline,
     input_layout: wgpu::BindGroupLayout,
     input: wgpu::ComputePipeline,
     correct: wgpu::ComputePipeline,
@@ -118,6 +120,7 @@ pub struct Gpu {
     focus: OnceLock<Option<focus::Kernels>>,
     motion: OnceLock<Option<motion::Kernels>>,
     pass: OnceLock<Option<pass::Kernels>>,
+    pyramid: OnceLock<Option<pyramid::Kernels>>,
     mask: OnceLock<Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>>,
     kept: Mutex<kept::Store<Kept>>,
 }
@@ -452,8 +455,8 @@ fn watch_for_failure(device: &wgpu::Device) -> Arc<AtomicBool> {
 }
 
 /// The kernels of `picture.wgsl` and their layout: decode, fill, multiply, wipe, halve, composite,
-/// correct, by_weight, plus, and between.
-fn picture_kernels(device: &wgpu::Device) -> (wgpu::BindGroupLayout, [wgpu::ComputePipeline; 10]) {
+/// composite_ewa, correct, by_weight, plus, and between.
+fn picture_kernels(device: &wgpu::Device) -> (wgpu::BindGroupLayout, [wgpu::ComputePipeline; 11]) {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("kerf-picture"),
         source: wgpu::ShaderSource::Wgsl(include_str!("picture.wgsl").into()),
@@ -474,20 +477,31 @@ fn picture_kernels(device: &wgpu::Device) -> (wgpu::BindGroupLayout, [wgpu::Comp
             cache: None,
         })
     };
-    let (decode, fill, multiply, wipe, halve, composite, correct) = (
+    let (decode, fill, multiply, wipe, halve, composite, composite_ewa, correct) = (
         kernel("decode"),
         kernel("fill"),
         kernel("multiply"),
         kernel("wipe"),
         kernel("halve"),
         kernel("composite"),
+        kernel("composite_ewa"),
         kernel("correct"),
     );
     let (by_weight, plus, between) = (kernel("by_weight"), kernel("plus"), kernel("between"));
     (
         layout,
         [
-            decode, fill, multiply, wipe, halve, composite, correct, by_weight, plus, between,
+            decode,
+            fill,
+            multiply,
+            wipe,
+            halve,
+            composite,
+            composite_ewa,
+            correct,
+            by_weight,
+            plus,
+            between,
         ],
     )
 }
@@ -915,7 +929,7 @@ impl Gpu {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let (
             layout,
-            [decode, fill, multiply, wipe, halve, composite, correct, by_weight, plus, between],
+            [decode, fill, multiply, wipe, halve, composite, composite_ewa, correct, by_weight, plus, between],
         ) = picture_kernels(&device);
         let smear = smear_kernel(&device, &layout);
         let (input_layout, input) = input_kernel(&device);
@@ -941,6 +955,7 @@ impl Gpu {
             wipe,
             halve,
             composite,
+            composite_ewa,
             input_layout,
             input,
             correct,
@@ -972,6 +987,7 @@ impl Gpu {
             focus: OnceLock::new(),
             motion: OnceLock::new(),
             pass: OnceLock::new(),
+            pyramid: OnceLock::new(),
             mask: OnceLock::new(),
             kept: Mutex::new(kept::Store::new(KEPT_BYTES)),
         })
@@ -2682,6 +2698,176 @@ impl<'a> Frame<'a> {
         out
     }
 
+    /// Mip-assisted Riemannian pullback metric (`G = J^T J`) anisotropic Heckbert EWA composite of
+    /// `source` placed through `m` over `canvas`.
+    ///
+    /// - At unit or magnifying scale (`lambda_max <= 1 + 1e-4`), reduces identically to
+    ///   [`Self::composite`].
+    /// - Under isotropic or anisotropic minification, selects mip level
+    ///   `l = floor(0.5 * log2(max(lambda_min, 1)))` via `halve` and filters along the pushforward
+    ///   major eigenvector with up to 8 normalized Gaussian taps (`Σ w_i = 1.0`), eliminating
+    ///   moiré on 4K downscales and steep perspective tilts.
+    pub fn composite_ewa(
+        &mut self,
+        canvas: Picture,
+        source: &Picture,
+        m: &Affine,
+        rect: Rect,
+        opacity: f32,
+        mode: Blend,
+    ) -> Picture {
+        let Some(inv) = m.inverse() else {
+            return canvas;
+        };
+        let (ux, uy, vx, vy) = (inv.a, inv.c, inv.b, inv.d);
+        let ga = ux * ux + vx * vx;
+        let gb = ux * uy + vx * vy;
+        let gc = uy * uy + vy * vy;
+        let half_tr = 0.5 * (ga + gc);
+        let diff = 0.5 * (ga - gc);
+        let disc = (diff * diff + gb * gb).sqrt();
+        let lambda_max = (half_tr + disc).max(0.0);
+        let lambda_min = (half_tr - disc).max(0.0);
+        if lambda_max <= 1.0 + 1e-4 {
+            return self.composite(canvas, source, m, rect, opacity, mode);
+        }
+        let mip_target = (0.5 * lambda_min.max(1.0).log2()).floor().clamp(0.0, 6.0) as u32;
+        let mut cur_m = *m;
+        let mut cur_rect = rect;
+        let mut mip_pic: Option<Picture> = None;
+        let gpu = self.gpu;
+        for _ in 0..mip_target {
+            let (sw, sh) = mip_pic
+                .as_ref()
+                .map_or((source.w, source.h), |p| (p.w, p.h));
+            if sw < 4 || sh < 4 {
+                break;
+            }
+            let src_view = mip_pic
+                .as_ref()
+                .map_or_else(|| source.view.clone(), |p| p.view.clone());
+            let half = self.kernel(
+                &gpu.halve,
+                &Uniforms::default(),
+                &src_view,
+                None,
+                ((sw / 2).max(1), (sh / 2).max(1)),
+            );
+            if let Some(prev) = mip_pic.replace(half) {
+                self.release(prev);
+            }
+            cur_m = cur_m.then_apply(&Affine::scale(2.0, 2.0));
+            cur_rect = Rect::new(
+                cur_rect.x / 2.0,
+                cur_rect.y / 2.0,
+                cur_rect.w / 2.0,
+                cur_rect.h / 2.0,
+            );
+        }
+        let read_src = mip_pic.as_ref().unwrap_or(source);
+        let size = (read_src.w as usize, read_src.h as usize);
+        let canvas_size = (canvas.w as usize, canvas.h as usize);
+        let Some(at) = Landing::new(size, canvas_size, &cur_m, cur_rect) else {
+            if let Some(p) = mip_pic {
+                self.release(p);
+            }
+            return canvas;
+        };
+        let rx0 = at.columns.start as u32;
+        let rx1 = at.columns.end as u32;
+        let ry0 = at.rows.start as u32;
+        let ry1 = at.rows.end as u32;
+        let rw = rx1.saturating_sub(rx0);
+        let rh = ry1.saturating_sub(ry0);
+        if rw == 0 || rh == 0 {
+            if let Some(p) = mip_pic {
+                self.release(p);
+            }
+            return canvas;
+        }
+        let inverse = &at.inverse;
+        let uniforms = Uniforms {
+            a: [mode as u32, 0, 0, 0],
+            bounds: [rx0, rx1, ry0, ry1],
+            m0: [
+                inverse.a as f32,
+                inverse.b as f32,
+                inverse.c as f32,
+                inverse.d as f32,
+            ],
+            m1: [
+                inverse.e as f32,
+                inverse.f as f32,
+                at.across as f32,
+                at.down as f32,
+            ],
+            rect: [
+                at.rect.x as f32,
+                at.rect.y as f32,
+                at.rect.right() as f32,
+                at.rect.bottom() as f32,
+            ],
+            range: [
+                at.lo[0] as f32,
+                at.lo[1] as f32,
+                at.hi[0] as f32,
+                at.hi[1] as f32,
+            ],
+            p: [opacity, 0.0, 0.0, 0.0],
+        };
+        let out = if canvas.kept.is_none()
+            && u64::from(rw) * u64::from(rh) * 2 < u64::from(canvas.w) * u64::from(canvas.h)
+        {
+            let roi_uniforms = Uniforms {
+                a: [mode as u32, 0, rx0, ry0],
+                ..uniforms
+            };
+            let sub_src = self.crop_subrect(&canvas, rx0, ry0, rw, rh);
+            let sub_dst = self.kernel(
+                &gpu.composite_ewa,
+                &roi_uniforms,
+                &sub_src.view,
+                Some(&read_src.view),
+                (rw, rh),
+            );
+            self.release(sub_src);
+            self.encoder.copy_texture_to_texture(
+                sub_dst.texture.as_image_copy(),
+                wgpu::TexelCopyTextureInfo {
+                    texture: &canvas.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: rx0,
+                        y: ry0,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: rw,
+                    height: rh,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.release(sub_dst);
+            canvas
+        } else {
+            let res = self.kernel(
+                &gpu.composite_ewa,
+                &uniforms,
+                &canvas.view,
+                Some(&read_src.view),
+                (canvas.w, canvas.h),
+            );
+            self.release(canvas);
+            res
+        };
+        if let Some(p) = mip_pic {
+            self.release(p);
+        }
+        out
+    }
+
     #[cfg(test)]
     fn composite_full_for_test(
         &mut self,
@@ -3715,6 +3901,7 @@ mod tests {
             ("motion_shape", include_str!("motion_shape.wgsl")),
             ("motion_particles", include_str!("motion_particles.wgsl")),
             ("motion_warp", include_str!("motion_warp.wgsl")),
+            ("pyramid", include_str!("pyramid.wgsl")),
         ] {
             let kernels = written_for_opencl(source).unwrap_or_else(|why| panic!("{name}: {why}"));
             assert!(kernels > 0, "{name} has no kernel");
@@ -4786,5 +4973,226 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wave4_ewa_dual_kawase_and_svd_psf_match_cpu_and_preserve_invariants() {
+        let Some(gpu) = shared() else {
+            eprintln!("no GPU: nothing to compare");
+            return;
+        };
+
+        // 1. EWA unit-scale invariance: at J = I / pure translation / rotation / magnification,
+        //    `composite_ewa` matches `composite` bit-for-bit (`0.0` diff).
+        let backdrop = test_picture(128, 96, 0.35);
+        let src = test_picture(64, 48, 0.2);
+        let rect = Rect::new(0.0, 0.0, 64.0, 48.0);
+        for (m, label) in [
+            (Affine::translate(21.5, 17.25), "translate"),
+            (
+                Affine::motion(
+                    kerf_draw::Vec2::new(64.0, 48.0),
+                    kerf_draw::Vec2::new(1.25, 1.15),
+                    19.0,
+                    kerf_draw::Vec2::new(32.0, 24.0),
+                ),
+                "magnify_rotate",
+            ),
+        ] {
+            let mut f_std = gpu.frame();
+            let c1 = f_std.image(&backdrop);
+            let s1 = f_std.image(&src);
+            let out_std = f_std.composite(c1, &s1, &m, rect, 0.9, Blend::Normal);
+            let px_std = f_std.read_floats(&out_std).expect("read std");
+
+            let mut f_ewa = gpu.frame();
+            let c2 = f_ewa.image(&backdrop);
+            let s2 = f_ewa.image(&src);
+            let out_ewa = f_ewa.composite_ewa(c2, &s2, &m, rect, 0.9, Blend::Normal);
+            let px_ewa = f_ewa.read_floats(&out_ewa).expect("read ewa");
+
+            assert_close(&px_ewa, &px_std, 0.0, &format!("ewa unit scale {label}"));
+        }
+
+        // 2. Anisotropic EWA (5.3x horizontal shrink, 1.0x vertical):
+        //    (a) On vertical 1-px stripes (minified 5.3x along X), EWA eliminates moire vs
+        //        single-tap bilinear (`composite_full_for_test`) by >20x.
+        //    (b) On horizontal 1-px stripes (unscaled along Y), EWA uses mip level from
+        //        `lambda_min = 1.0` (`mip = 0`) and preserves crisp vertical contrast (> 0.95),
+        //        whereas isotropic mip halving (`composite`) blurs Y and destroys contrast to 0.
+        let (sw, sh) = (256usize, 64usize);
+        let mut v_stripes = Image::new(sw, sh);
+        let mut h_stripes = Image::new(sw, sh);
+        for y in 0..sh {
+            for x in 0..sw {
+                let vv = if x % 2 == 0 { 1.0 } else { 0.0 };
+                let hv = if y % 2 == 0 { 1.0 } else { 0.0 };
+                let at = (y * sw + x) * 4;
+                v_stripes.px[at..at + 4].copy_from_slice(&[vv, vv, vv, 1.0]);
+                h_stripes.px[at..at + 4].copy_from_slice(&[hv, hv, hv, 1.0]);
+            }
+        }
+        let empty = Image::new(64, 64);
+        let aniso_m = Affine::scale(1.0 / 5.3, 1.0);
+        let srect = Rect::new(0.0, 0.0, sw as f64, sh as f64);
+
+        let mut f_bil = gpu.frame();
+        let cb = f_bil.image(&empty);
+        let sb = f_bil.image(&v_stripes);
+        let out_bil = f_bil.composite_full_for_test(cb, &sb, &aniso_m, srect, 1.0, Blend::Normal);
+        let px_bil = f_bil.read_floats(&out_bil).expect("read bil");
+
+        let mut f_ewa = gpu.frame();
+        let ce = f_ewa.image(&empty);
+        let se = f_ewa.image(&v_stripes);
+        let out_ewa = f_ewa.composite_ewa(ce, &se, &aniso_m, srect, 1.0, Blend::Normal);
+        let px_ewa = f_ewa.read_floats(&out_ewa).expect("read ewa");
+
+        let interior_stats = |px: &[f32]| {
+            let mut vals = Vec::new();
+            for y in 8..56 {
+                for x in 6..40 {
+                    vals.push(px[(y * 64 + x) * 4]);
+                }
+            }
+            let mean = vals.iter().sum::<f32>() / vals.len() as f32;
+            let var = vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / vals.len() as f32;
+            (mean, var)
+        };
+        let (bil_mean, bil_var) = interior_stats(&px_bil);
+        let (ewa_mean, ewa_var) = interior_stats(&px_ewa);
+        assert!(
+            (ewa_mean - 0.5).abs() < 0.02,
+            "EWA DC drifted: {ewa_mean} (bil={bil_mean})"
+        );
+        assert!(
+            ewa_var < bil_var * 0.1,
+            "EWA did not suppress moire vs bilinear: ewa_var={ewa_var:.6}, bil_var={bil_var:.6}"
+        );
+
+        let mut f_iso = gpu.frame();
+        let ci = f_iso.image(&empty);
+        let si = f_iso.image(&h_stripes);
+        let out_iso = f_iso.composite(ci, &si, &aniso_m, srect, 1.0, Blend::Normal);
+        let px_iso = f_iso.read_floats(&out_iso).expect("read iso");
+
+        let mut f_hewa = gpu.frame();
+        let che = f_hewa.image(&empty);
+        let she = f_hewa.image(&h_stripes);
+        let out_hewa = f_hewa.composite_ewa(che, &she, &aniso_m, srect, 1.0, Blend::Normal);
+        let px_hewa = f_hewa.read_floats(&out_hewa).expect("read hewa");
+
+        let (_, iso_v_var) = interior_stats(&px_iso);
+        let (_, ewa_v_var) = interior_stats(&px_hewa);
+        assert!(
+            ewa_v_var > 0.24 && iso_v_var < 0.01,
+            "anisotropic EWA must preserve crisp Y stripes while isotropic halve blurs them: ewa={ewa_v_var:.4}, iso={iso_v_var:.4}"
+        );
+
+        // 3. Dual Kawase pyramid: GPU vs CPU parity + DC energy & premultiplied invariance +
+        //    variance scaling with target sigma across large radii (16, 32, 64 px).
+        let img = test_picture(160, 120, 0.17);
+        for &sigma in &[12.0f32, 28.0] {
+            let cpu = pyramid::dual_kawase_blur_cpu(&img, sigma, true);
+            let mut f = gpu.frame();
+            let p = f.image(&img);
+            let blurred = f.dual_kawase_blur(p, sigma, true).expect("kawase blur");
+            let got = f.read_floats(&blurred).expect("read kawase");
+            assert_close(&got, &cpu.px, 2e-4, &format!("dual_kawase sigma={sigma}"));
+        }
+
+        // Premultiplied constant invariance (`Σ w_i = 1.0`) for both Dual Kawase and SVD PSF.
+        let mut constant = Image::new(128, 96);
+        let premul = [0.24f32, 0.42, 0.18, 0.6];
+        for px in constant.px.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&premul);
+        }
+        let mut fc = gpu.frame();
+        let pc = fc.image(&constant);
+        let kc = fc.dual_kawase_blur(pc, 24.0, true).expect("kawase const");
+        let got_const = fc.read_floats(&kc).expect("read const");
+        assert_close(&got_const, &constant.px, 1e-5, "dual_kawase premul const");
+
+        // Impulse energy conservation & variance monotonicity for Dual Kawase (256x256 canvas
+        // keeps > 99.8% of the Gaussian tail inside the frame up to sigma=32).
+        let (iw, ih) = (256usize, 256usize);
+        let mut impulse = Image::new(iw, ih);
+        let center = (128 * iw + 128) * 4;
+        impulse.px[center..center + 4].copy_from_slice(&[100.0, 50.0, 25.0, 100.0]);
+        let mut prev_var = 0.0f64;
+        for &sigma in &[8.0f32, 16.0, 32.0] {
+            let mut fi = gpu.frame();
+            let pi = fi.image(&impulse);
+            let bi = fi.dual_kawase_blur(pi, sigma, false).expect("impulse blur");
+            let px = fi.read_floats(&bi).expect("read impulse");
+            let mut sum_a = 0.0f64;
+            let mut m2_x = 0.0f64;
+            for y in 0..ih {
+                for x in 0..iw {
+                    let a = f64::from(px[(y * iw + x) * 4 + 3]);
+                    sum_a += a;
+                    let dx = x as f64 - 128.0;
+                    m2_x += a * dx * dx;
+                }
+            }
+            assert!(
+                (sum_a - 100.0).abs() < 0.5,
+                "Dual Kawase energy not conserved at sigma={sigma}: sum_a={sum_a}"
+            );
+            let std_eff = (m2_x / sum_a).sqrt();
+            assert!(
+                std_eff > prev_var && (std_eff - f64::from(sigma)).abs() < f64::from(sigma) * 0.35,
+                "Dual Kawase std mismatch at sigma={sigma}: std_eff={std_eff:.2}"
+            );
+            prev_var = std_eff;
+        }
+
+        // 4. Dual Kawase Glow runs cleanly and brightens highlight regions monotonically.
+        let mut fg = gpu.frame();
+        let pg = fg.image(&img);
+        let glowed = fg
+            .dual_kawase_glow(pg, 16.0, 0.4, 0.2, 0.75)
+            .expect("kawase glow");
+        let px_glow = fg.read_floats(&glowed).expect("read glow");
+        let base_energy: f32 = img.px.iter().sum();
+        let glow_energy: f32 = px_glow.iter().sum();
+        assert!(glow_energy > base_energy);
+
+        // 5. SVD Low-Rank 2D PSF (anamorphic elliptical bokeh & hexagonal iris bokeh):
+        //    - Exact DC gain = 1.0
+        //    - High Frobenius energy capture (> 0.92 at rank 3)
+        //    - GPU separable O(kr) matches CPU low-rank reference (< 2e-4) AND stays close to
+        //      dense O(r^2) 2D PSF ground truth
+        //    - Preserves constant premultiplied color identically (< 1e-5)
+        let (anamo_k, aw, ah) = pyramid::anamorphic_bokeh_psf(9.0, 4.0, 0.45, 0.35);
+        let psf_anamo = pyramid::LowRankPsf::decompose(&anamo_k, aw, ah, 3).expect("svd anamo");
+        assert!((psf_anamo.dc_sum() - 1.0).abs() < 1e-5);
+        assert!(
+            psf_anamo.energy_captured > 0.92,
+            "low energy capture: {}",
+            psf_anamo.energy_captured
+        );
+        let cpu_lr = pyramid::convolve_low_rank_psf_cpu(&img, &psf_anamo, true);
+        let cpu_2d = pyramid::convolve_2d_psf_cpu(&img, &anamo_k, aw, ah, true);
+        let mut fp = gpu.frame();
+        let pp = fp.image(&img);
+        let out_psf = fp
+            .convolve_low_rank_psf(pp, &psf_anamo, true)
+            .expect("gpu psf");
+        let gpu_psf = fp.read_floats(&out_psf).expect("read psf");
+        assert_close(&gpu_psf, &cpu_lr.px, 2e-4, "svd psf gpu vs cpu low-rank");
+        assert_close(&gpu_psf, &cpu_2d.px, 2.5e-2, "svd psf gpu vs dense 2d");
+
+        let (hex_k, hw, hh) = pyramid::polygonal_bokeh_psf(7.0, 6, 0.25);
+        let psf_hex = pyramid::LowRankPsf::decompose(&hex_k, hw, hh, 3).expect("svd hex");
+        assert!((psf_hex.dc_sum() - 1.0).abs() < 1e-5);
+        assert!(psf_hex.energy_captured > 0.95);
+        let mut fh = gpu.frame();
+        let ph = fh.image(&constant);
+        let out_hc = fh
+            .convolve_low_rank_psf(ph, &psf_hex, true)
+            .expect("gpu hex const");
+        let gpu_hc = fh.read_floats(&out_hc).expect("read hex const");
+        assert_close(&gpu_hc, &constant.px, 1e-5, "svd psf premul const");
     }
 }

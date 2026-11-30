@@ -7,12 +7,125 @@
 //! round-trip between transform/blur/crop and color grading while preserving algebraic
 //! simplification, CSE, and color-gauge cancellation (`linear_to_srgb ∘ srgb_to_linear → id`).
 
+use crate::dual::Dual;
 use crate::egraph::{EGraphLimits, Homography3};
 use crate::fusion::{
     apply_rgb_op, eval_chain_at, eval_fused_at, CoordCtx, FusedShader, OpKind, PixelOp,
     FUSED_HELPERS, FUSED_LUT1D_HELPERS,
 };
 use crate::ir::Graph;
+
+/// Maximum anisotropy ratio (`rho = sqrt(lambda_max / lambda_min)`) sampled by Heckbert EWA.
+pub const EWA_MAX_ANISOTROPY: f32 = 8.0;
+
+/// Riemannian pullback metric tensor `G = J^T J` of a 2D UV pullback `φ(x, y) = (u, v)`.
+///
+/// Given Jacobian `J = ∂(u, v) / ∂(x, y) = [[ux, uy], [vx, vy]]`, `G = [[a, b], [b, c]]` is
+/// symmetric positive semi-definite with eigenvalues `lambda_max >= lambda_min >= 0`, mipmap level
+/// `l = 0.5 * log2(max(lambda_min, 1))`, and anisotropy ratio `rho = min(sqrt(lambda_max /
+/// lambda_min), 8)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PullbackMetric {
+    pub a: f32,
+    pub b: f32,
+    pub c: f32,
+    pub lambda_max: f32,
+    pub lambda_min: f32,
+    pub mip_level: f32,
+    pub anisotropy: f32,
+    /// Unit screen-space eigenvector corresponding to `lambda_max`.
+    pub v_max: [f32; 2],
+    /// Pushforward major axis `J * v_max` in source UV pixels (length `sqrt(lambda_max)`).
+    pub major_uv: [f32; 2],
+    /// Pushforward minor axis `J * v_min` in source UV pixels (length `sqrt(lambda_min)`).
+    pub minor_uv: [f32; 2],
+}
+
+impl PullbackMetric {
+    /// Compute the exact pullback metric `G = J^T J` and its eigendecomposition from the `2×2`
+    /// Jacobian `j = [[du/dx, du/dy], [dv/dx, dv/dy]]`.
+    pub fn from_jacobian(j: [[f32; 2]; 2]) -> Self {
+        let [ux, uy] = j[0];
+        let [vx, vy] = j[1];
+        let a = ux * ux + vx * vx;
+        let b = ux * uy + vx * vy;
+        let c = uy * uy + vy * vy;
+        let half_tr = 0.5 * (a + c);
+        let diff = 0.5 * (a - c);
+        let disc = (diff * diff + b * b).sqrt();
+        let lambda_max = (half_tr + disc).max(0.0);
+        let lambda_min = (half_tr - disc).max(0.0);
+        let mip_level = 0.5 * lambda_min.max(1.0).log2();
+        let anisotropy = if lambda_max <= 1e-12 {
+            1.0
+        } else if lambda_min <= 1e-8 * lambda_max {
+            EWA_MAX_ANISOTROPY
+        } else {
+            (lambda_max / lambda_min)
+                .sqrt()
+                .clamp(1.0, EWA_MAX_ANISOTROPY)
+        };
+        let v_max = if b.abs() > 1e-10 * (a + c).max(1.0) {
+            let e1 = [lambda_max - c, b];
+            let e2 = [b, lambda_max - a];
+            let n1 = e1[0] * e1[0] + e1[1] * e1[1];
+            let n2 = e2[0] * e2[0] + e2[1] * e2[1];
+            let chosen = if n1 >= n2 { e1 } else { e2 };
+            let inv = 1.0 / (chosen[0] * chosen[0] + chosen[1] * chosen[1]).sqrt();
+            [chosen[0] * inv, chosen[1] * inv]
+        } else if a >= c {
+            [1.0, 0.0]
+        } else {
+            [0.0, 1.0]
+        };
+        let v_min = [-v_max[1], v_max[0]];
+        let major_uv = [ux * v_max[0] + uy * v_max[1], vx * v_max[0] + vy * v_max[1]];
+        let minor_uv = [ux * v_min[0] + uy * v_min[1], vx * v_min[0] + vy * v_min[1]];
+        Self {
+            a,
+            b,
+            c,
+            lambda_max,
+            lambda_min,
+            mip_level,
+            anisotropy,
+            v_max,
+            major_uv,
+            minor_uv,
+        }
+    }
+
+    /// Analytic projective Jacobian and pullback metric of a `PGL(3)` [`Homography3`] at `(x, y)`.
+    pub fn from_homography_at(h: &Homography3, x: f32, y: f32) -> Option<Self> {
+        let w = h.m[2][0] * x + h.m[2][1] * y + h.m[2][2];
+        if w.abs() <= 1e-6 {
+            return None;
+        }
+        let inv_w = 1.0 / w;
+        let u = (h.m[0][0] * x + h.m[0][1] * y + h.m[0][2]) * inv_w;
+        let v = (h.m[1][0] * x + h.m[1][1] * y + h.m[1][2]) * inv_w;
+        let ux = (h.m[0][0] - u * h.m[2][0]) * inv_w;
+        let uy = (h.m[0][1] - u * h.m[2][1]) * inv_w;
+        let vx = (h.m[1][0] - v * h.m[2][0]) * inv_w;
+        let vy = (h.m[1][1] - v * h.m[2][1]) * inv_w;
+        Some(Self::from_jacobian([[ux, uy], [vx, vy]]))
+    }
+
+    /// Forward-mode [`Dual`] AD pullback metric for any smooth UV map `φ(x, y) = (u, v)`
+    /// (e.g. lens distortion, projective warps, or procedural distortions).
+    pub fn from_dual_map<F: Fn([Dual; 2]) -> [Dual; 2]>(map: F, x: f32, y: f32) -> Self {
+        let dx = map([Dual::variable(x), Dual::constant(y)]);
+        let dy = map([Dual::constant(x), Dual::variable(y)]);
+        Self::from_jacobian([[dx[0].deriv, dy[0].deriv], [dx[1].deriv, dy[1].deriv]])
+    }
+
+    /// True when the pullback does not minify along any direction (`lambda_max <= 1 + 1e-4`), so
+    /// EWA reduces identically to standard single-tap bilinear sampling.
+    #[inline]
+    pub fn is_unit_or_magnifying(&self) -> bool {
+        self.lambda_max <= 1.0 + 1e-4
+    }
+}
 
 /// Structural signature of a fusible spatial entry stage (part of the GPU pipeline cache key).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -21,6 +134,10 @@ pub enum SpatialEntry {
     Pullback,
     /// Inverse projective `PGL(3)` `3x3` homography UV pullback with bilinear sampling.
     Homography,
+    /// Inverse projective `PGL(3)` `3x3` homography UV pullback with Riemannian pullback-metric
+    /// (`G = J^T J`) anisotropic Heckbert EWA filtering (reduces identically to bilinear at unit
+    /// scale `lambda_max <= 1`).
+    HomographyEwa,
     /// Separable 1D box stencil (`2r + 1` taps) along X (`vertical = false`) or Y (`vertical = true`).
     BoxStencil { vertical: bool, repeat: bool },
     /// Axis-aligned rectangular feather crop.
@@ -32,7 +149,7 @@ impl SpatialEntry {
     pub const fn vec4s(self) -> usize {
         match self {
             Self::Pullback => 3,
-            Self::Homography => 4,
+            Self::Homography | Self::HomographyEwa => 4,
             Self::BoxStencil { .. } => 1,
             Self::Crop => 2,
         }
@@ -75,6 +192,15 @@ pub enum SpatialOp {
         valid: bool,
         full_rect: bool,
     },
+    /// Inverse projective `3x3` homography (`PGL(3)`) with Riemannian pullback metric tensor
+    /// (`G = J^T J`) anisotropic Heckbert EWA filtering.
+    HomographyEwa {
+        h: Homography3,
+        rect: [u32; 4],
+        opacity: f32,
+        valid: bool,
+        full_rect: bool,
+    },
     /// Separable 1D box blur pass with integer radius `radius`.
     BoxStencil {
         radius: u32,
@@ -96,6 +222,7 @@ impl SpatialOp {
         match *self {
             Self::Pullback { .. } => SpatialEntry::Pullback,
             Self::Homography { .. } => SpatialEntry::Homography,
+            Self::HomographyEwa { .. } => SpatialEntry::HomographyEwa,
             Self::BoxStencil {
                 vertical, repeat, ..
             } => SpatialEntry::BoxStencil { vertical, repeat },
@@ -122,6 +249,13 @@ impl SpatialOp {
                 ]);
             }
             Self::Homography {
+                h,
+                rect,
+                opacity,
+                valid,
+                ..
+            }
+            | Self::HomographyEwa {
                 h,
                 rect,
                 opacity,
@@ -191,6 +325,87 @@ fn sample_bilinear(x: f32, y: f32, s: vec2<i32>) -> vec4<f32> {
     let top = a + (b - a) * tx;
     let bot = c + (d - c) * tx;
     return top + (bot - top) * ty;
+}
+"#;
+
+const EWA_PULLBACK_HELPERS: &str = r#"fn ld_or_clear(p: vec2<i32>, s: vec2<i32>) -> vec4<f32> {
+    if p.x < 0 || p.y < 0 || p.x >= s.x || p.y >= s.y {
+        return vec4(0.0);
+    }
+    return textureLoad(src, p, 0);
+}
+
+fn sample_bilinear(x: f32, y: f32, s: vec2<i32>) -> vec4<f32> {
+    let fx = x - 0.5;
+    let fy = y - 0.5;
+    let x0 = floor(fx);
+    let y0 = floor(fy);
+    let tx = fx - x0;
+    let ty = fy - y0;
+    let i = vec2<i32>(i32(x0), i32(y0));
+    let a = ld_or_clear(i, s);
+    let b = ld_or_clear(i + vec2(1, 0), s);
+    let c = ld_or_clear(i + vec2(0, 1), s);
+    let d = ld_or_clear(i + vec2(1, 1), s);
+    let top = a + (b - a) * tx;
+    let bot = c + (d - c) * tx;
+    return top + (bot - top) * ty;
+}
+
+// Heckbert Elliptical Weighted Average (EWA) driven by the Riemannian pullback metric tensor
+// G = J^T J. Reduces identically to `sample_bilinear(uu, vv, s)` at unit/magnifying scale
+// (`lambda_max <= 1 + 1e-4`), and otherwise evaluates energy-normalized Gaussian taps along
+// the principal pushforward ellipse axes `(major_uv, minor_uv)` with anisotropy clamped to 8.
+fn sample_ewa(uu: f32, vv: f32, ux: f32, uy: f32, vx: f32, vy: f32, s: vec2<i32>) -> vec4<f32> {
+    let a = ux * ux + vx * vx;
+    let b = ux * uy + vx * vy;
+    let c = uy * uy + vy * vy;
+    let half_tr = 0.5 * (a + c);
+    let diff = 0.5 * (a - c);
+    let disc = sqrt(diff * diff + b * b);
+    let lambda_max = max(half_tr + disc, 0.0);
+    let lambda_min = max(half_tr - disc, 0.0);
+    if lambda_max <= 1.0001 {
+        return sample_bilinear(uu, vv, s);
+    }
+    var vmax = vec2<f32>(1.0, 0.0);
+    if abs(b) > 1e-10 * max(a + c, 1.0) {
+        let e1 = vec2<f32>(lambda_max - c, b);
+        let e2 = vec2<f32>(b, lambda_max - a);
+        let n1 = dot(e1, e1);
+        let n2 = dot(e2, e2);
+        let chosen = select(e2, e1, n1 >= n2);
+        vmax = chosen * (1.0 / sqrt(max(dot(chosen, chosen), 1e-20)));
+    } else if c > a {
+        vmax = vec2<f32>(0.0, 1.0);
+    }
+    let vmin = vec2<f32>(-vmax.y, vmax.x);
+    let major_uv = vec2<f32>(ux * vmax.x + uy * vmax.y, vx * vmax.x + vy * vmax.y);
+    let minor_uv = vec2<f32>(ux * vmin.x + uy * vmin.y, vx * vmin.x + vy * vmin.y);
+    let sigma_maj = sqrt(lambda_max);
+    let sigma_min = sqrt(lambda_min);
+    let n_maj = i32(clamp(ceil(sigma_maj), 1.0, 8.0));
+    let n_min = i32(clamp(ceil(sigma_min), 1.0, 4.0));
+    var acc = vec4<f32>(0.0);
+    var wsum = 0.0;
+    for (var j = 0; j < n_min; j++) {
+        var tj = 0.0;
+        if n_min > 1 {
+            tj = (f32(j) + 0.5) / f32(n_min) - 0.5;
+        }
+        for (var i = 0; i < n_maj; i++) {
+            var ti = 0.0;
+            if n_maj > 1 {
+                ti = (f32(i) + 0.5) / f32(n_maj) - 0.5;
+            }
+            let r2 = ti * ti + tj * tj;
+            let w = exp(-2.0 * r2);
+            let pos = vec2<f32>(uu, vv) + major_uv * ti + minor_uv * tj;
+            acc += sample_bilinear(pos.x, pos.y, s) * w;
+            wsum += w;
+        }
+    }
+    return acc * (1.0 / max(wsum, 1e-8));
 }
 "#;
 
@@ -266,6 +481,7 @@ pub fn compile_spatial(sig: &SpatialSignature) -> FusedShader {
 
     let extra_helpers = match sig.entry {
         SpatialEntry::Pullback | SpatialEntry::Homography => PULLBACK_HELPERS,
+        SpatialEntry::HomographyEwa => EWA_PULLBACK_HELPERS,
         SpatialEntry::BoxStencil { .. } | SpatialEntry::Crop => "",
     };
     let lut_helpers = if has_lut { FUSED_LUT1D_HELPERS } else { "" };
@@ -298,6 +514,28 @@ pub fn compile_spatial(sig: &SpatialSignature) -> FusedShader {
             let vv = (u.p[0u].w * pc.x + u.p[1u].x * pc.y + u.p[1u].y) * inv_w;
             if uu >= -1.0 && vv >= -1.0 && uu <= f32(s.x) + 1.0 && vv <= f32(s.y) + 1.0 {
                 q = sample_bilinear(uu, vv, s) * u.p[2u].y;
+            }
+        }
+    }
+"#
+        .to_owned(),
+        SpatialEntry::HomographyEwa => r#"    let s = vec2<i32>(size);
+    let fx = f32(id.x);
+    let fy = f32(id.y);
+    var q = vec4(0.0);
+    if u.p[2u].z != 0.0 && fx >= u.p[3u].x && fx < u.p[3u].y && fy >= u.p[3u].z && fy < u.p[3u].w {
+        let pc = vec2<f32>(id.xy) + vec2(0.5, 0.5);
+        let hw = u.p[1u].z * pc.x + u.p[1u].w * pc.y + u.p[2u].x;
+        if abs(hw) > 1e-6 {
+            let inv_w = 1.0 / hw;
+            let uu = (u.p[0u].x * pc.x + u.p[0u].y * pc.y + u.p[0u].z) * inv_w;
+            let vv = (u.p[0u].w * pc.x + u.p[1u].x * pc.y + u.p[1u].y) * inv_w;
+            if uu >= -1.0 && vv >= -1.0 && uu <= f32(s.x) + 1.0 && vv <= f32(s.y) + 1.0 {
+                let ux = (u.p[0u].x - uu * u.p[1u].z) * inv_w;
+                let uy = (u.p[0u].y - uu * u.p[1u].w) * inv_w;
+                let vx = (u.p[0u].w - vv * u.p[1u].z) * inv_w;
+                let vy = (u.p[1u].x - vv * u.p[1u].w) * inv_w;
+                q = sample_ewa(uu, vv, ux, uy, vx, vy, s) * u.p[2u].y;
             }
         }
     }
@@ -394,6 +632,47 @@ fn sample_bilinear_cpu(src: &[[f32; 4]], w: usize, h: usize, x: f32, y: f32) -> 
     })
 }
 
+fn sample_ewa_cpu(
+    src: &[[f32; 4]],
+    w: usize,
+    h: usize,
+    uu: f32,
+    vv: f32,
+    metric: &PullbackMetric,
+) -> [f32; 4] {
+    if metric.is_unit_or_magnifying() {
+        return sample_bilinear_cpu(src, w, h, uu, vv);
+    }
+    let n_maj = metric.lambda_max.sqrt().ceil().clamp(1.0, 8.0) as i32;
+    let n_min = metric.lambda_min.sqrt().ceil().clamp(1.0, 4.0) as i32;
+    let mut acc = [0.0f32; 4];
+    let mut wsum = 0.0f32;
+    for j in 0..n_min {
+        let tj = if n_min > 1 {
+            (j as f32 + 0.5) / n_min as f32 - 0.5
+        } else {
+            0.0
+        };
+        for i in 0..n_maj {
+            let ti = if n_maj > 1 {
+                (i as f32 + 0.5) / n_maj as f32 - 0.5
+            } else {
+                0.0
+            };
+            let wt = (-2.0 * (ti * ti + tj * tj)).exp();
+            let px = uu + metric.major_uv[0] * ti + metric.minor_uv[0] * tj;
+            let py = vv + metric.major_uv[1] * ti + metric.minor_uv[1] * tj;
+            let s = sample_bilinear_cpu(src, w, h, px, py);
+            for k in 0..4 {
+                acc[k] += s[k] * wt;
+            }
+            wsum += wt;
+        }
+    }
+    let inv = 1.0 / wsum.max(1e-8);
+    acc.map(|v| v * inv)
+}
+
 /// Evaluate a [`SpatialOp`] fused with a trailing slice of pointwise [`PixelOp`]s on CPU over a
 /// premultiplied RGBA32F image buffer of dimensions `(w, h)`.
 pub fn eval_spatial_fused(
@@ -449,6 +728,35 @@ pub fn eval_spatial_fused(
                                     && vv <= h as f32 + 1.0 =>
                             {
                                 sample_bilinear_cpu(src, w, h, uu, vv).map(|v| v * opacity)
+                            }
+                            _ => [0.0; 4],
+                        }
+                    }
+                }
+                SpatialOp::HomographyEwa {
+                    h: hom,
+                    rect,
+                    opacity,
+                    valid,
+                    ..
+                } => {
+                    let (ux, uy) = (x as u32, y as u32);
+                    if !valid || ux < rect[0] || ux >= rect[1] || uy < rect[2] || uy >= rect[3] {
+                        [0.0; 4]
+                    } else {
+                        let pcx = x as f32 + 0.5;
+                        let pcy = y as f32 + 0.5;
+                        match (
+                            hom.eval(pcx, pcy),
+                            PullbackMetric::from_homography_at(&hom, pcx, pcy),
+                        ) {
+                            (Some([uu, vv]), Some(metric))
+                                if uu >= -1.0
+                                    && vv >= -1.0
+                                    && uu <= w as f32 + 1.0
+                                    && vv <= h as f32 + 1.0 =>
+                            {
+                                sample_ewa_cpu(src, w, h, uu, vv, &metric).map(|v| v * opacity)
                             }
                             _ => [0.0; 4],
                         }
