@@ -68,6 +68,9 @@ fn every_kernel_is_written_out_for_opencl() {
     let kernels =
         kerf_gpu::written_for_opencl(&stage::source()).unwrap_or_else(|why| panic!("{why}"));
     assert!(kernels > 0);
+    let hist =
+        kerf_gpu::written_for_opencl(stage::hist_source()).unwrap_or_else(|why| panic!("{why}"));
+    assert!(hist > 0);
 }
 
 #[test]
@@ -91,6 +94,10 @@ fn kernels_match_the_effects() {
         ),
         ("noise", vec![("amount", fl(20.0)), ("clip", on.clone())]),
         ("noise", vec![("amount", fl(0.0))]),
+        ("median", vec![("radius", fl(0.0))]),
+        ("median", vec![("radius", fl(1.0))]),
+        ("median", vec![("radius", fl(2.0))]),
+        ("median", vec![("radius", fl(5.0))]),
         ("color_key", vec![]),
         (
             "color_key",

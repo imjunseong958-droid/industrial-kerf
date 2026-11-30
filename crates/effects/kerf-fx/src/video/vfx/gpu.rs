@@ -123,6 +123,58 @@ pub enum Kernel {
         reach: f32,
         curvature: f32,
     },
+    /// Bilateral Blur (`blur.bilateral`): Gaussian spatial × Gaussian range edge-preserving blur.
+    Bilateral {
+        ri: u32,
+        stride: u32,
+        r2_lim: f32,
+        sig_s2: f32,
+        sig_r2: f32,
+        colorize: bool,
+    },
+    /// Median filter (`noise.median`) on linear RGBA over `(2r+1)²`.
+    Median {
+        radius: u32,
+    },
+    /// Dust & Scratches (`noise.dustscratches`): 512-level median replacement above `threshold`.
+    DustScratches {
+        radius: u32,
+        threshold: f32,
+        on_alpha: bool,
+    },
+    /// Auto Levels (`kind = 0`), Auto Contrast (`kind = 1`), Auto Color (`kind = 2`).
+    AutoCorrect {
+        kind: u32,
+        black_clip: f32,
+        white_clip: f32,
+        snap_midtones: bool,
+        blend: f32,
+    },
+    /// Shadow/Highlight tonal recovery with optional GPU histogram auto-amounts & black/white clip.
+    ShadowHighlight(Box<ShadowHighlight>),
+    /// Advanced Spill Suppressor Standard (`method = 0`): GPU auto-dominant-channel detection.
+    AutoSpill {
+        amount: f32,
+        range: f32,
+        luma: f32,
+    },
+}
+
+/// Shadow/Highlight parameters for GPU execution (`color.shadowhighlight`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShadowHighlight {
+    pub auto_amounts: bool,
+    pub shadow_amount: f32,
+    pub highlight_amount: f32,
+    pub shadow_tonal_width: f32,
+    pub highlight_tonal_width: f32,
+    pub shadow_radii: Vec<u32>,
+    pub highlight_radii: Vec<u32>,
+    pub color_correction: f32,
+    pub midtone_contrast: f32,
+    pub blend: f32,
+    pub black_clip: f32,
+    pub white_clip: f32,
 }
 
 /// What [`Kernel::Kept`] does between the way there and the way back.

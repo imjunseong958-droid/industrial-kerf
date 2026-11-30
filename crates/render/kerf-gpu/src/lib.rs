@@ -1280,6 +1280,42 @@ impl<'a> Frame<'a> {
         pass.dispatch_workgroups(groups.0, groups.1, 1);
     }
 
+    /// Run `pipeline` with caller-constructed bind groups (`0..groups.len()`) on `workgroups`.
+    pub fn dispatch_groups(
+        &mut self,
+        pipeline: &wgpu::ComputePipeline,
+        groups: &[&wgpu::BindGroup],
+        workgroups: (u32, u32, u32),
+    ) {
+        let mut pass = self
+            .encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("kerf-kernel-groups"),
+                timestamp_writes: None,
+            });
+        pass.set_pipeline(pipeline);
+        for (i, group) in groups.iter().enumerate() {
+            pass.set_bind_group(i as u32, *group, &[]);
+        }
+        pass.dispatch_workgroups(workgroups.0, workgroups.1, workgroups.2);
+    }
+
+    /// A pooled GPU-side storage buffer of at least `bytes` bytes, returned to the pool after submit.
+    pub fn storage_buffer(&mut self, bytes: u64) -> wgpu::Buffer {
+        self.working_buffer(bytes)
+    }
+
+    /// A uniform buffer initialized with `bytes`.
+    pub fn uniform_buffer(&self, bytes: &[u8]) -> wgpu::Buffer {
+        self.gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kerf-uniforms"),
+                contents: bytes,
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
+    }
+
     fn kernel(
         &mut self,
         pipeline: &wgpu::ComputePipeline,
@@ -2469,32 +2505,52 @@ impl<'a> Frame<'a> {
             })
             .ok()?;
 
-        let mut out = Vec::with_capacity(queued.len());
-        for (item, receiver) in queued.into_iter().zip(receivers) {
+        for receiver in receivers {
             receiver.recv_timeout(FRAME_TIMEOUT).ok()?.ok()?;
-            let bytes = {
-                let slice = item.buffer.slice(..);
-                let data = slice.get_mapped_range().ok()?;
-                if item.row as usize == item.tight {
-                    data[..item.total].to_vec()
-                } else {
-                    let mut packed = Vec::with_capacity(item.total);
-                    for line in data.chunks_exact(item.row as usize) {
-                        packed.extend_from_slice(&line[..item.tight]);
-                    }
-                    packed
+        }
+        let unpack = |data: &[u8], item: &QueuedOutput| -> Vec<u8> {
+            if item.row as usize == item.tight {
+                data[..item.total].to_vec()
+            } else {
+                let mut packed = Vec::with_capacity(item.total);
+                for line in data.chunks_exact(item.row as usize) {
+                    packed.extend_from_slice(&line[..item.tight]);
                 }
-            };
+                packed
+            }
+        };
+        let out = {
+            let mut views = Vec::with_capacity(queued.len());
+            for item in &queued {
+                views.push(item.buffer.slice(..).get_mapped_range().ok()?);
+            }
+            if queued.len() >= 2 && queued.iter().map(|q| q.total).sum::<usize>() >= 256 * 1024 {
+                let mut out: Vec<Vec<u8>> = vec![Vec::new(); queued.len()];
+                std::thread::scope(|s| {
+                    for ((slot, view), item) in out.iter_mut().zip(views.iter()).zip(queued.iter())
+                    {
+                        let data: &[u8] = view;
+                        s.spawn(move || {
+                            *slot = unpack(data, item);
+                        });
+                    }
+                });
+                out
+            } else {
+                views
+                    .iter()
+                    .zip(queued.iter())
+                    .map(|(view, item)| unpack(view, item))
+                    .collect()
+            }
+        };
+        let mut pool = self.gpu.pool();
+        for item in queued {
             item.buffer.unmap();
             let size = item.buffer.size();
-            self.gpu
-                .pool()
-                .staging
-                .entry(size)
-                .or_default()
-                .push(item.buffer);
-            out.push(bytes);
+            pool.staging.entry(size).or_default().push(item.buffer);
         }
+        drop(pool);
         if self.gpu.failed.load(Ordering::Relaxed) {
             return None;
         }
@@ -3562,6 +3618,74 @@ mod tests {
             assert_eq!(batches[0].len(), w * h * 4);
             assert_eq!(batches[1], expected16, "queued grey16 mismatch for {w}x{h}");
             assert_eq!(batches[2], expected10, "queued grey10 mismatch for {w}x{h}");
+        }
+    }
+
+    /// Exercises parallel host unpack (`total >= 256 KiB`) and OpenCL `CL_NON_BLOCKING` pipelined
+    /// readback + scratch-buffer recycling across repeated 6-AOV multi-format batches.
+    #[test]
+    fn pipelined_multi_aov_read_queued_matches_single_finish() {
+        let Some(gpu) = shared() else {
+            return;
+        };
+        let (w, h) = (320usize, 180usize);
+        let make = |seed: f32| {
+            let mut img = Image::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let u = x as f32 / w as f32;
+                    let v = y as f32 / h as f32;
+                    let at = (y * w + x) * 4;
+                    img.px[at..at + 4].copy_from_slice(&[
+                        (u + seed) % 1.0,
+                        (v + seed * 0.5) % 1.0,
+                        (0.25 + 0.5 * u * v) % 1.0,
+                        1.0,
+                    ]);
+                }
+            }
+            img
+        };
+        let modes = [
+            Finish::Eight,
+            Finish::Sixteen,
+            Finish::Grey16,
+            Finish::Grey10,
+            Finish::Eight,
+            Finish::Grey16,
+        ];
+        // Run three consecutive frames to verify pooled staging & read_scratch reuse.
+        for iter in 0..3 {
+            let imgs: Vec<Image> = (0..modes.len())
+                .map(|k| make(iter as f32 * 0.17 + k as f32 * 0.13))
+                .collect();
+            let mut fq = gpu.frame();
+            let queued: Vec<QueuedOutput> = imgs
+                .iter()
+                .zip(modes)
+                .map(|(img, mode)| {
+                    let pic = fq.image(img);
+                    fq.queue_finish(pic, mode)
+                })
+                .collect();
+            let batched = fq.read_queued(queued).expect("read_queued");
+            assert_eq!(batched.len(), modes.len());
+            for (idx, ((img, mode), got)) in imgs.iter().zip(modes).zip(&batched).enumerate() {
+                let mut f1 = gpu.frame();
+                let pic = f1.image(img);
+                let expected = match mode {
+                    Finish::Eight => f1.finish(&pic),
+                    Finish::Sixteen => f1.finish16(&pic),
+                    Finish::Grey16 => f1.finish_grey16(&pic),
+                    Finish::Grey10 => f1.finish_grey10(&pic),
+                    Finish::Signal => f1.finish_signal(&pic),
+                }
+                .expect("single finish");
+                assert_eq!(
+                    got, &expected,
+                    "pipelined read_queued mismatch at iter={iter}, slot={idx}, mode={mode:?}"
+                );
+            }
         }
     }
 }

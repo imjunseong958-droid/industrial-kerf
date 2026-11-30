@@ -2,7 +2,7 @@
 //! [`Kernel::in_gamut`], which bring a picture to where an effect written for less works on it and
 //! put it back.
 
-use super::stage::{stage, Stage, U};
+use super::stage::{hist_u_bytes, stage, Stage, U};
 use super::*;
 use crate::video::effects::gaussian_boxes;
 use crate::video::gpu::run as run_ops;
@@ -164,6 +164,59 @@ impl Kernel {
                 let numbers = U::cineon(*way, told);
                 one_pass(stage, frame, picture, &stage.cineon, &numbers)
             }
+            Kernel::Bilateral {
+                ri,
+                stride,
+                r2_lim,
+                sig_s2,
+                sig_r2,
+                colorize,
+            } => {
+                let numbers = U {
+                    a: [*ri, *stride, u32::from(*colorize), 0],
+                    p0: [*r2_lim, *sig_s2, *sig_r2, 0.0],
+                    ..U::default()
+                };
+                encoded_pass(stage, frame, picture, &stage.bilateral, &numbers)
+            }
+            Kernel::Median { radius } => {
+                let numbers = U {
+                    a: [*radius, 0, 0, 0],
+                    ..U::default()
+                };
+                one_pass(stage, frame, picture, &stage.median_rgba, &numbers)
+            }
+            Kernel::DustScratches {
+                radius,
+                threshold,
+                on_alpha,
+            } => {
+                let numbers = U {
+                    a: [*radius, u32::from(*on_alpha), 0, 0],
+                    p0: [*threshold, 0.0, 0.0, 0.0],
+                    ..U::default()
+                };
+                encoded_pass(stage, frame, picture, &stage.dust_scratches, &numbers)
+            }
+            Kernel::AutoCorrect {
+                kind,
+                black_clip,
+                white_clip,
+                snap_midtones,
+                blend,
+            } => auto_correct(
+                stage,
+                frame,
+                picture,
+                (*kind, *snap_midtones),
+                [*black_clip, *white_clip, *blend],
+            ),
+            Kernel::ShadowHighlight(sh) => shadow_highlight(stage, frame, picture, sh)?,
+            Kernel::AutoSpill {
+                amount,
+                range,
+                luma,
+            } => auto_spill(stage, frame, picture, *amount, *range, *luma),
         })
     }
 }
@@ -473,6 +526,350 @@ fn blur_plane(frame: &mut Frame<'static>, plane: Picture, sigma: f32) -> Option<
             repeat: false,
         }],
     )
+}
+
+/// Blur a single-channel plane using repeated-edge box passes (matching `kerf_raster_fx::gauss_plane`).
+fn blur_plane_repeat(
+    frame: &mut Frame<'static>,
+    picture: Picture,
+    radii: &[u32],
+) -> Option<Picture> {
+    if radii.is_empty() || radii.iter().all(|&r| r == 0) {
+        return Some(picture);
+    }
+    let rx = radii.to_vec();
+    let ry = radii.to_vec();
+    run_ops(
+        frame,
+        picture,
+        &[FxOp::Gaussian {
+            rx,
+            ry,
+            repeat: true,
+        }],
+    )
+}
+
+/// GPU-resident Auto Levels (`kind = 0`), Auto Contrast (`kind = 1`), and Auto Color (`kind = 2`).
+fn auto_correct(
+    stage: &Stage,
+    frame: &mut Frame<'static>,
+    picture: Picture,
+    (kind, snap_midtones): (u32, bool),
+    [black_clip, white_clip, blend]: [f32; 3],
+) -> Picture {
+    let encoded = stage.pass(frame, &stage.encode_kept, &picture, None, &U::default());
+    frame.release(picture);
+    let (w, h) = (encoded.w, encoded.h);
+    let np = &stage.no_picture;
+    let hist_buf = frame.storage_buffer(3 * 1024 * 4);
+    let params_buf = frame.storage_buffer(16 * 4);
+
+    // 1. Clear 3x1024 histogram bins.
+    let g0_clear = stage.hist_g0(
+        frame,
+        &hist_u_bytes([3 * 1024, 0, 0, 0], [0.0; 4], [0.0; 4], [0.0; 4]),
+        [np, np, np],
+    );
+    let g1_hist = stage.hist_g1(frame, &hist_buf, &stage.dummy_dst);
+    frame.dispatch_groups(
+        &stage.hist_clear,
+        &[&g0_clear, &g1_hist],
+        ((3 * 1024u32).div_ceil(64), 1, 1),
+    );
+
+    // 2. Accumulate 3x1024 alpha-weighted R/G/B histograms.
+    let g0_accum = stage.hist_g0(
+        frame,
+        &hist_u_bytes([w, h, 0, 0], [0.0; 4], [0.0; 4], [0.0; 4]),
+        [&encoded.view, np, np],
+    );
+    frame.dispatch_groups(
+        &stage.hist_accum,
+        &[&g0_accum, &g1_hist],
+        (w.div_ceil(16), h.div_ceil(16), 1),
+    );
+
+    // 3. Single-thread CDF percentile clip into `params_buf[0..9]`.
+    let g0_solve = stage.hist_g0(
+        frame,
+        &hist_u_bytes(
+            [w, h, kind, 0],
+            [black_clip, white_clip, 0.0, 0.0],
+            [0.0; 4],
+            [0.0; 4],
+        ),
+        [np, np, np],
+    );
+    let g1_params = stage.hist_g1(frame, &params_buf, &stage.dummy_dst);
+    let g2_hist_ro = stage.hist_g2(frame, &hist_buf);
+    frame.dispatch_groups(
+        &stage.hist_solve_auto,
+        &[&g0_solve, &g1_params, &g2_hist_ro],
+        (1, 1, 1),
+    );
+
+    // 4. Optional Auto Color neutral-midtone gamma solve (reuses `hist_buf[0..4]`).
+    let g2_params_ro = stage.hist_g2(frame, &params_buf);
+    if kind == 2 && snap_midtones {
+        let g0_clear4 = stage.hist_g0(
+            frame,
+            &hist_u_bytes([4, 0, 0, 0], [0.0; 4], [0.0; 4], [0.0; 4]),
+            [np, np, np],
+        );
+        frame.dispatch_groups(&stage.hist_clear, &[&g0_clear4, &g1_hist], (1, 1, 1));
+
+        let g0_mid = stage.hist_g0(
+            frame,
+            &hist_u_bytes([w, h, 0, 0], [0.0; 4], [0.0; 4], [0.0; 4]),
+            [&encoded.view, np, np],
+        );
+        frame.dispatch_groups(
+            &stage.auto_midtone_accum,
+            &[&g0_mid, &g1_hist, &g2_params_ro],
+            (w.div_ceil(16), h.div_ceil(16), 1),
+        );
+        frame.dispatch_groups(
+            &stage.hist_solve_midtones,
+            &[&g0_clear4, &g1_params, &g2_hist_ro],
+            (1, 1, 1),
+        );
+    }
+
+    // 5. Apply stretch + gamma + blend into `done`, then decode to linear light.
+    let done = frame.take(w, h);
+    let g0_apply = stage.hist_g0(
+        frame,
+        &hist_u_bytes([w, h, 0, 0], [blend, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4]),
+        [&encoded.view, np, np],
+    );
+    let g1_done = stage.hist_g1(frame, &stage.dummy_rw, &done.view);
+    frame.dispatch_groups(
+        &stage.auto_apply,
+        &[&g0_apply, &g1_done, &g2_params_ro],
+        (w.div_ceil(16), h.div_ceil(16), 1),
+    );
+    frame.release(encoded);
+    let out = stage.pass(frame, &stage.decode_kept, &done, None, &U::default());
+    frame.release(done);
+    out
+}
+
+/// GPU-resident Shadow/Highlight tonal recovery using strip-parallel box blur + atomic luma CDF.
+fn shadow_highlight(
+    stage: &Stage,
+    frame: &mut Frame<'static>,
+    picture: Picture,
+    sh: &ShadowHighlight,
+) -> Option<Picture> {
+    let encoded = stage.pass(frame, &stage.encode_kept, &picture, None, &U::default());
+    frame.release(picture);
+    let (w, h) = (encoded.w, encoded.h);
+    let np = &stage.no_picture;
+    let needs_clip = sh.black_clip > 0.0 || sh.white_clip > 0.0;
+    let hist_buf = frame.storage_buffer(1024 * 4);
+    let params_buf = frame.storage_buffer(16 * 4);
+    let g1_hist = stage.hist_g1(frame, &hist_buf, &stage.dummy_dst);
+    let g1_params = stage.hist_g1(frame, &params_buf, &stage.dummy_dst);
+    let g2_hist_ro = stage.hist_g2(frame, &hist_buf);
+    let g2_params_ro = stage.hist_g2(frame, &params_buf);
+
+    // 1. Pre-adjust luma histogram (when auto_amounts or black/white clip needs it).
+    if sh.auto_amounts || needs_clip {
+        let g0_clear = stage.hist_g0(
+            frame,
+            &hist_u_bytes([1024, 0, 0, 0], [0.0; 4], [0.0; 4], [0.0; 4]),
+            [np, np, np],
+        );
+        frame.dispatch_groups(
+            &stage.hist_clear,
+            &[&g0_clear, &g1_hist],
+            (1024u32.div_ceil(64), 1, 1),
+        );
+        let g0_accum = stage.hist_g0(
+            frame,
+            &hist_u_bytes([w, h, 1, 0], [0.0; 4], [0.0; 4], [0.0; 4]),
+            [&encoded.view, np, np],
+        );
+        frame.dispatch_groups(
+            &stage.hist_accum,
+            &[&g0_accum, &g1_hist],
+            (w.div_ceil(16), h.div_ceil(16), 1),
+        );
+    }
+    let g0_solve0 = stage.hist_g0(
+        frame,
+        &hist_u_bytes(
+            [w, h, 0, u32::from(sh.auto_amounts)],
+            [
+                sh.shadow_amount,
+                sh.highlight_amount,
+                sh.black_clip,
+                sh.white_clip,
+            ],
+            [0.0; 4],
+            [0.0; 4],
+        ),
+        [np, np, np],
+    );
+    frame.dispatch_groups(
+        &stage.hist_solve_sh,
+        &[&g0_solve0, &g1_params, &g2_hist_ro],
+        (1, 1, 1),
+    );
+
+    // 2. Local luminance planes blurred via O(1) strip-parallel box blur.
+    let luma = stage.pass(frame, &stage.sh_luma, &encoded, None, &U::default());
+    let same_radii = sh.shadow_radii == sh.highlight_radii;
+    let luma_h_src = (!same_radii).then(|| frame.copy(&luma));
+    let base_s = blur_plane_repeat(frame, luma, &sh.shadow_radii)?;
+    let base_h = match luma_h_src {
+        Some(src) => Some(blur_plane_repeat(frame, src, &sh.highlight_radii)?),
+        None => None,
+    };
+
+    // 3. Apply Shadow/Highlight curve.
+    let mut done = frame.take(w, h);
+    let g0_apply = stage.hist_g0(
+        frame,
+        &hist_u_bytes(
+            [w, h, 0, 0],
+            [
+                sh.shadow_tonal_width,
+                sh.highlight_tonal_width,
+                sh.color_correction,
+                sh.midtone_contrast,
+            ],
+            [sh.blend, 0.0, 0.0, 0.0],
+            [0.0; 4],
+        ),
+        [
+            &encoded.view,
+            &base_s.view,
+            base_h.as_ref().map_or(&base_s.view, |p| &p.view),
+        ],
+    );
+    let g1_done = stage.hist_g1(frame, &stage.dummy_rw, &done.view);
+    frame.dispatch_groups(
+        &stage.sh_apply,
+        &[&g0_apply, &g1_done, &g2_params_ro],
+        (w.div_ceil(16), h.div_ceil(16), 1),
+    );
+    frame.release(encoded);
+    frame.release(base_s);
+    if let Some(bh) = base_h {
+        frame.release(bh);
+    }
+
+    // 4. Optional post-adjust Black / White Clip range restoration.
+    if needs_clip {
+        let g0_clear = stage.hist_g0(
+            frame,
+            &hist_u_bytes([1024, 0, 0, 0], [0.0; 4], [0.0; 4], [0.0; 4]),
+            [np, np, np],
+        );
+        frame.dispatch_groups(
+            &stage.hist_clear,
+            &[&g0_clear, &g1_hist],
+            (1024u32.div_ceil(64), 1, 1),
+        );
+        let g0_accum = stage.hist_g0(
+            frame,
+            &hist_u_bytes([w, h, 1, 0], [0.0; 4], [0.0; 4], [0.0; 4]),
+            [&done.view, np, np],
+        );
+        frame.dispatch_groups(
+            &stage.hist_accum,
+            &[&g0_accum, &g1_hist],
+            (w.div_ceil(16), h.div_ceil(16), 1),
+        );
+        let g0_solve1 = stage.hist_g0(
+            frame,
+            &hist_u_bytes(
+                [w, h, 1, 0],
+                [0.0, 0.0, sh.black_clip, sh.white_clip],
+                [0.0; 4],
+                [0.0; 4],
+            ),
+            [np, np, np],
+        );
+        frame.dispatch_groups(
+            &stage.hist_solve_sh,
+            &[&g0_solve1, &g1_params, &g2_hist_ro],
+            (1, 1, 1),
+        );
+        let clipped = frame.take(w, h);
+        let g0_clip = stage.hist_g0(
+            frame,
+            &hist_u_bytes([w, h, 0, 0], [0.0; 4], [0.0; 4], [0.0; 4]),
+            [&done.view, np, np],
+        );
+        let g1_clipped = stage.hist_g1(frame, &stage.dummy_rw, &clipped.view);
+        frame.dispatch_groups(
+            &stage.sh_clip_apply,
+            &[&g0_clip, &g1_clipped, &g2_params_ro],
+            (w.div_ceil(16), h.div_ceil(16), 1),
+        );
+        frame.release(done);
+        done = clipped;
+    }
+
+    let out = stage.pass(frame, &stage.decode_kept, &done, None, &U::default());
+    frame.release(done);
+    Some(out)
+}
+
+/// GPU-resident Advanced Spill Suppressor Standard (`method = 0`): atomic excess reduction + suppress.
+fn auto_spill(
+    stage: &Stage,
+    frame: &mut Frame<'static>,
+    picture: Picture,
+    amount: f32,
+    range: f32,
+    luma: f32,
+) -> Picture {
+    let encoded = stage.pass(frame, &stage.encode_kept, &picture, None, &U::default());
+    frame.release(picture);
+    let (w, h) = (encoded.w, encoded.h);
+    let np = &stage.no_picture;
+    let ex_buf = frame.storage_buffer(16);
+
+    let g0_clear = stage.hist_g0(
+        frame,
+        &hist_u_bytes([4, 0, 0, 0], [0.0; 4], [0.0; 4], [0.0; 4]),
+        [np, np, np],
+    );
+    let g1_ex = stage.hist_g1(frame, &ex_buf, &stage.dummy_dst);
+    frame.dispatch_groups(&stage.hist_clear, &[&g0_clear, &g1_ex], (1, 1, 1));
+
+    let g0_accum = stage.hist_g0(
+        frame,
+        &hist_u_bytes([w, h, 2, 0], [0.0; 4], [0.0; 4], [0.0; 4]),
+        [&encoded.view, np, np],
+    );
+    frame.dispatch_groups(
+        &stage.hist_accum,
+        &[&g0_accum, &g1_ex],
+        (w.div_ceil(16), h.div_ceil(16), 1),
+    );
+
+    let done = frame.take(w, h);
+    let g0_apply = stage.hist_g0(
+        frame,
+        &hist_u_bytes([w, h, 0, 0], [amount, range, luma, 0.0], [0.0; 4], [0.0; 4]),
+        [&encoded.view, np, np],
+    );
+    let g1_done = stage.hist_g1(frame, &stage.dummy_rw, &done.view);
+    let g2_ex_ro = stage.hist_g2(frame, &ex_buf);
+    frame.dispatch_groups(
+        &stage.spill_auto_apply,
+        &[&g0_apply, &g1_done, &g2_ex_ro],
+        (w.div_ceil(16), h.div_ceil(16), 1),
+    );
+    frame.release(encoded);
+    let out = stage.pass(frame, &stage.decode_kept, &done, None, &U::default());
+    frame.release(done);
+    out
 }
 
 /// The numbers of the kernels drawn in one pass, as each one's entry point in `kernels.wgsl` reads

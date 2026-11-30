@@ -197,12 +197,20 @@ impl KernelEffect for Kept {
             "noise.addgrain" => {
                 kept::grain_kernel(effect, run.at, run.size, run.per_source, run.seed)?
             }
-            "color.curves"
+            "blur.bilateral"
+            | "color.autocolor"
+            | "color.autocontrast"
+            | "color.autolevels"
+            | "color.curves"
             | "color.huesaturation"
             | "color.photofilter"
             | "color.selectivecolor"
+            | "color.shadowhighlight"
             | "key.unmult"
-            | "key.advancedspill" => kept::color_kernel(effect, run.at, run.size, run.per_source)?,
+            | "key.advancedspill"
+            | "noise.dustscratches" => {
+                kept::color_kernel(effect, run.at, run.size, run.per_source)?
+            }
             _ => return None,
         };
         Some(OnGpu::Effect(instance::GpuEffect::Kernel(kernel)))

@@ -1499,3 +1499,287 @@ fn selective_color(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     textureStore(dst, p, kept_out(vec4(max(o, vec3(0.0)) * px.a, px.a)));
 }
+
+fn vfx_load_clamped(x: i32, y: i32, size: vec2<i32>) -> vec4<f32> {
+    return textureLoad(src, vec2(clamp(x, 0, size.x - 1), clamp(y, 0, size.y - 1)), 0);
+}
+
+// Exact branchless 9-element median sorting network.
+fn vfx_median9(v0_i: f32, v1_i: f32, v2_i: f32, v3_i: f32, v4_i: f32, v5_i: f32, v6_i: f32, v7_i: f32, v8_i: f32) -> f32 {
+    var a = v0_i; var b = v1_i; var c = v2_i;
+    var d = v3_i; var e = v4_i; var f = v5_i;
+    var g = v6_i; var h = v7_i; var i = v8_i;
+    var lo = 0.0; var hi = 0.0;
+    lo = min(a, b); hi = max(a, b); a = lo; b = hi;
+    lo = min(b, c); hi = max(b, c); b = lo; c = hi;
+    lo = min(a, b); hi = max(a, b); a = lo; b = hi;
+
+    lo = min(d, e); hi = max(d, e); d = lo; e = hi;
+    lo = min(e, f); hi = max(e, f); e = lo; f = hi;
+    lo = min(d, e); hi = max(d, e); d = lo; e = hi;
+
+    lo = min(g, h); hi = max(g, h); g = lo; h = hi;
+    lo = min(h, i); hi = max(h, i); h = lo; i = hi;
+    lo = min(g, h); hi = max(g, h); g = lo; h = hi;
+
+    a = max(a, max(d, g));
+    c = min(c, min(f, i));
+    lo = min(b, e); hi = max(b, e); b = lo; e = hi;
+    lo = min(e, h); hi = max(e, h); e = lo; h = hi;
+    lo = min(b, e); hi = max(b, e); b = lo; e = hi;
+
+    lo = min(a, e); hi = max(a, e); a = lo; e = hi;
+    lo = min(e, c); hi = max(e, c); e = lo; c = hi;
+    return max(a, e);
+}
+
+// `blur2::bilateral` on an already-encoded kept picture (`encode_kept -> bilateral -> decode_kept`).
+// a.x: ri (ceil(r)), a.y: stride, a.z: colorize (1 = color, 0 = luma grayscale).
+// p0: [r*r + 0.5, sig_s2, sig_r2, 0.0].
+@compute @workgroup_size(16, 16)
+fn bilateral(@builtin(global_invocation_id) id: vec3<u32>) {
+    if !inside(id) { return; }
+    let size = vec2<i32>(textureDimensions(src));
+    let p = vec2<i32>(id.xy);
+    let ri = i32(u.a.x);
+    let stride = max(1, i32(u.a.y));
+    let r2_lim = u.p0.x;
+    let inv_s2 = 1.0 / u.p0.y;
+    let inv_r2 = 1.0 / u.p0.z;
+    let c = textureLoad(src, p, 0);
+    var acc = vec4(0.0);
+    var wsum = 0.0;
+    for (var dy = -ri; dy <= ri; dy += stride) {
+        for (var dx = -ri; dx <= ri; dx += stride) {
+            let d2 = f32(dx * dx + dy * dy);
+            if d2 <= r2_lim {
+                let q = vfx_load_clamped(p.x + dx, p.y + dy, size);
+                let diff = q - c;
+                let dc = dot(diff, diff);
+                let w = exp(-d2 * inv_s2 - dc * inv_r2);
+                if w > 0.0 {
+                    acc += q * w;
+                    wsum += w;
+                }
+            }
+        }
+    }
+    var out = select(c, acc / wsum, wsum > 0.0);
+    if u.a.z == 0u && out.a > 1e-6 {
+        let l = luma(out.rgb / out.a);
+        out = vec4(l * out.a, l * out.a, l * out.a, out.a);
+    }
+    textureStore(dst, p, out);
+}
+
+// Exact adaptive 4-pass 16-bin radix order-statistic median for arbitrary float channel `ch`.
+fn vfx_median_chan(p: vec2<i32>, size: vec2<i32>, r: i32, ch: i32) -> f32 {
+    let side = 2 * r + 1;
+    let mid_rank = u32((side * side) / 2);
+    var vmin = 1e30;
+    var vmax = -1e30;
+    for (var dy = -r; dy <= r; dy++) {
+        for (var dx = -r; dx <= r; dx++) {
+            let v = vfx_load_clamped(p.x + dx, p.y + dy, size)[ch];
+            if v == v {
+                vmin = min(vmin, v);
+                vmax = max(vmax, v);
+            }
+        }
+    }
+    if !(vmax > vmin) || (vmax - vmin) <= 1e-6 * max(1.0, abs(vmin)) {
+        return vmin;
+    }
+    var lo = vmin;
+    var hi = vmax;
+    var hi_incl = true;
+    for (var pass_i = 0u; pass_i < 4u; pass_i++) {
+        let span = hi - lo;
+        if span <= 1e-6 * max(1.0, abs(lo)) {
+            return 0.5 * (lo + hi);
+        }
+        let inv_span = 16.0 / span;
+        var bins = array<u32, 16>(
+            0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+            0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+        );
+        var less = 0u;
+        for (var dy = -r; dy <= r; dy++) {
+            for (var dx = -r; dx <= r; dx++) {
+                let v = vfx_load_clamped(p.x + dx, p.y + dy, size)[ch];
+                if v < lo {
+                    less += 1u;
+                } else if v < hi || (hi_incl && v <= hi) {
+                    let b = min(u32(floor((v - lo) * inv_span)), 15u);
+                    bins[b] += 1u;
+                }
+            }
+        }
+        var acc = less;
+        var chosen = 15u;
+        for (var b = 0u; b < 16u; b++) {
+            acc += bins[b];
+            if acc > mid_rank {
+                chosen = b;
+                break;
+            }
+        }
+        let step = span / 16.0;
+        let new_lo = lo + f32(chosen) * step;
+        let new_hi = select(new_lo + step, hi, chosen == 15u);
+        hi_incl = hi_incl && (chosen == 15u);
+        lo = new_lo;
+        hi = new_hi;
+    }
+    return 0.5 * (lo + hi);
+}
+
+// `effects::median` on linear RGBA (`u.a.x = r`). Uses 19-swap sorting network for r=1 and
+// 4-pass 16-bin adaptive radix order-statistic selection for r >= 2.
+@compute @workgroup_size(16, 16)
+fn median_rgba(@builtin(global_invocation_id) id: vec3<u32>) {
+    if !inside(id) { return; }
+    let size = vec2<i32>(textureDimensions(src));
+    let p = vec2<i32>(id.xy);
+    let r = i32(u.a.x);
+    if r == 1 {
+        let p0 = vfx_load_clamped(p.x - 1, p.y - 1, size);
+        let p1 = vfx_load_clamped(p.x,     p.y - 1, size);
+        let p2 = vfx_load_clamped(p.x + 1, p.y - 1, size);
+        let p3 = vfx_load_clamped(p.x - 1, p.y,     size);
+        let p4 = vfx_load_clamped(p.x,     p.y,     size);
+        let p5 = vfx_load_clamped(p.x + 1, p.y,     size);
+        let p6 = vfx_load_clamped(p.x - 1, p.y + 1, size);
+        let p7 = vfx_load_clamped(p.x,     p.y + 1, size);
+        let p8 = vfx_load_clamped(p.x + 1, p.y + 1, size);
+        let mr = vfx_median9(p0.r, p1.r, p2.r, p3.r, p4.r, p5.r, p6.r, p7.r, p8.r);
+        let mg = vfx_median9(p0.g, p1.g, p2.g, p3.g, p4.g, p5.g, p6.g, p7.g, p8.g);
+        let mb = vfx_median9(p0.b, p1.b, p2.b, p3.b, p4.b, p5.b, p6.b, p7.b, p8.b);
+        let ma = vfx_median9(p0.a, p1.a, p2.a, p3.a, p4.a, p5.a, p6.a, p7.a, p8.a);
+        textureStore(dst, p, vec4(mr, mg, mb, ma));
+        return;
+    }
+    let mr = vfx_median_chan(p, size, r, 0);
+    let mg = vfx_median_chan(p, size, r, 1);
+    let mb = vfx_median_chan(p, size, r, 2);
+    let ma = vfx_median_chan(p, size, r, 3);
+    textureStore(dst, p, vec4(mr, mg, mb, ma));
+}
+
+fn vfx_quant512(v: f32) -> u32 {
+    return min(u32(round(clamp(v, 0.0, 1.0) * 511.0)), 511u);
+}
+
+// Exact 512-level 2-pass radix median for `noise::dust_scratches` (`NB = 512`, 9-bit exact).
+fn vfx_dust_median_chan(p: vec2<i32>, size: vec2<i32>, r: i32, ch: i32) -> f32 {
+    let side = 2 * r + 1;
+    let mid_rank = u32((side * side) / 2);
+    var coarse = array<u32, 16>(
+        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+    );
+    for (var dy = -r; dy <= r; dy++) {
+        for (var dx = -r; dx <= r; dx++) {
+            let q = vfx_quant512(vfx_load_clamped(p.x + dx, p.y + dy, size)[ch]);
+            coarse[q >> 5u] += 1u;
+        }
+    }
+    var acc = 0u;
+    var top = 15u;
+    for (var b = 0u; b < 16u; b++) {
+        if acc + coarse[b] > mid_rank {
+            top = b;
+            break;
+        }
+        acc += coarse[b];
+    }
+    var even = array<u32, 16>(
+        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+    );
+    var odd = array<u32, 16>(
+        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+    );
+    for (var dy = -r; dy <= r; dy++) {
+        for (var dx = -r; dx <= r; dx++) {
+            let q = vfx_quant512(vfx_load_clamped(p.x + dx, p.y + dy, size)[ch]);
+            if (q >> 5u) == top {
+                let mid = (q >> 1u) & 15u;
+                if (q & 1u) == 0u {
+                    even[mid] += 1u;
+                } else {
+                    odd[mid] += 1u;
+                }
+            }
+        }
+    }
+    for (var i = 0u; i < 16u; i++) {
+        if acc + even[i] > mid_rank {
+            return f32((top << 5u) | (i << 1u)) / 511.0;
+        }
+        acc += even[i];
+        if acc + odd[i] > mid_rank {
+            return f32((top << 5u) | (i << 1u) | 1u) / 511.0;
+        }
+        acc += odd[i];
+    }
+    return f32((top << 5u) | 31u) / 511.0;
+}
+
+// `noise::dust_scratches` on an already-encoded kept picture (`encode_kept -> dust_scratches -> decode_kept`).
+// a.x: r, a.y: operateOnAlpha (0 or 1), p0.x: threshold / 255.0.
+@compute @workgroup_size(16, 16)
+fn dust_scratches(@builtin(global_invocation_id) id: vec3<u32>) {
+    if !inside(id) { return; }
+    let size = vec2<i32>(textureDimensions(src));
+    let p = vec2<i32>(id.xy);
+    let r = i32(u.a.x);
+    let orig = textureLoad(src, p, 0);
+    var m: vec4<f32>;
+    if r == 1 {
+        let q0 = round(clamp(vfx_load_clamped(p.x - 1, p.y - 1, size), vec4(0.0), vec4(1.0)) * 511.0);
+        let q1 = round(clamp(vfx_load_clamped(p.x,     p.y - 1, size), vec4(0.0), vec4(1.0)) * 511.0);
+        let q2 = round(clamp(vfx_load_clamped(p.x + 1, p.y - 1, size), vec4(0.0), vec4(1.0)) * 511.0);
+        let q3 = round(clamp(vfx_load_clamped(p.x - 1, p.y,     size), vec4(0.0), vec4(1.0)) * 511.0);
+        let q4 = round(clamp(vfx_load_clamped(p.x,     p.y,     size), vec4(0.0), vec4(1.0)) * 511.0);
+        let q5 = round(clamp(vfx_load_clamped(p.x + 1, p.y,     size), vec4(0.0), vec4(1.0)) * 511.0);
+        let q6 = round(clamp(vfx_load_clamped(p.x - 1, p.y + 1, size), vec4(0.0), vec4(1.0)) * 511.0);
+        let q7 = round(clamp(vfx_load_clamped(p.x,     p.y + 1, size), vec4(0.0), vec4(1.0)) * 511.0);
+        let q8 = round(clamp(vfx_load_clamped(p.x + 1, p.y + 1, size), vec4(0.0), vec4(1.0)) * 511.0);
+        m = vec4(
+            vfx_median9(q0.r, q1.r, q2.r, q3.r, q4.r, q5.r, q6.r, q7.r, q8.r),
+            vfx_median9(q0.g, q1.g, q2.g, q3.g, q4.g, q5.g, q6.g, q7.g, q8.g),
+            vfx_median9(q0.b, q1.b, q2.b, q3.b, q4.b, q5.b, q6.b, q7.b, q8.b),
+            vfx_median9(q0.a, q1.a, q2.a, q3.a, q4.a, q5.a, q6.a, q7.a, q8.a),
+        ) / 511.0;
+    } else {
+        m = vec4(
+            vfx_dust_median_chan(p, size, r, 0),
+            vfx_dust_median_chan(p, size, r, 1),
+            vfx_dust_median_chan(p, size, r, 2),
+            vfx_dust_median_chan(p, size, r, 3),
+        );
+    }
+    var cand = orig;
+    if u.a.y != 0u {
+        let a = clamp(m.a, 0.0, 1.0);
+        cand = vec4(min(m.r, a), min(m.g, a), min(m.b, a), a);
+    } else if m.a > 1e-4 {
+        let straight = min(m.rgb / m.a, vec3(1.0));
+        cand = vec4(straight * orig.a, orig.a);
+    }
+    let d = abs(cand - orig);
+    let diff = max(max(d.r, d.g), max(d.b, d.a));
+    textureStore(dst, p, select(orig, cand, diff > u.p0.x));
+}
+
+// Extract unpremultiplied Rec.709 luminance plane for `color.shadowhighlight` local blur.
+@compute @workgroup_size(16, 16)
+fn sh_luma(@builtin(global_invocation_id) id: vec3<u32>) {
+    if !inside(id) { return; }
+    let p = vec2<i32>(id.xy);
+    let px = textureLoad(src, p, 0);
+    let c = select(vec3(0.0), px.rgb / px.a, px.a > 1e-6);
+    textureStore(dst, p, vec4(luma(c), 0.0, 0.0, 1.0));
+}

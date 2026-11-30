@@ -11,7 +11,7 @@ use crate::format::Texel;
 use crate::translate::{self, Bound, Translated};
 use opencl3::kernel::{ExecuteKernel, Kernel};
 use opencl3::memory::ClMem;
-use opencl3::types::{cl_int, cl_uint, CL_BLOCKING};
+use opencl3::types::{cl_int, cl_uint, CL_BLOCKING, CL_NON_BLOCKING};
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -65,15 +65,47 @@ struct Errors {
     handler: Option<Arc<dyn wgpu::UncapturedErrorHandler>>,
 }
 
+/// Maximum byte size copied into the async write staging queue for borrowed `Queue::write` calls.
+const ASYNC_WRITE_COPY_MAX: usize = 64 * 1024;
+/// Upper bound on total host bytes pinned by in-flight non-blocking writes before flushing.
+const PENDING_WRITES_CAP: usize = 16 * 1024 * 1024;
+
+#[derive(Default)]
+struct PendingWrites {
+    /// Holds both the device memory handle and the pinned host slice until `clFinish`.
+    items: Vec<(Arc<Held>, Box<[u8]>)>,
+    bytes: usize,
+}
+
+struct PendingRead {
+    buffer: Arc<BufferInner>,
+    /// Keeps the device memory alive until `clFinish` completes the async DMA read.
+    _held: Arc<Held>,
+    bytes: Box<[u8]>,
+    from: u64,
+    callback: BufferMapCallback,
+}
+
 /// The device, as every object made on it reaches it.
 pub(crate) struct Shared {
     cl: Mutex<Cl>,
     errors: Mutex<Errors>,
     /// What to tell once the queue has run what it was handed.
     waiting: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    /// In-flight non-blocking host->device writes kept alive until `clFinish`.
+    pending_writes: Mutex<PendingWrites>,
+    /// In-flight non-blocking device->host reads completed in batch on `Device::poll`.
+    pending_reads: Mutex<Vec<PendingRead>>,
     submitted: AtomicU64,
     limits: wgpu::Limits,
     info: wgpu::AdapterInfo,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // Ensure all in-flight non-blocking DMA transfers complete before pinned host buffers drop.
+        let _ = lock(&self.cl).queue.finish();
+    }
 }
 
 impl std::fmt::Debug for Shared {
@@ -113,6 +145,8 @@ impl Shared {
             cl: Mutex::new(cl),
             errors: Mutex::default(),
             waiting: Mutex::default(),
+            pending_writes: Mutex::default(),
+            pending_reads: Mutex::default(),
             submitted: AtomicU64::new(0),
             limits,
             info,
@@ -392,7 +426,7 @@ impl DeviceInterface for Device {
             held: Held::new(&self.shared, desc.size as usize),
             shared: self.shared.clone(),
             mapped: Mutex::new(desc.mapped_at_creation.then_some(Mapped::ToWrite)),
-            read_scratch: Mutex::new(Vec::new()),
+            read_scratch: Mutex::new(None),
         })))
     }
 
@@ -495,9 +529,28 @@ impl DeviceInterface for Device {
         &self,
         _poll_type: wgpu::wgt::PollType<u64>,
     ) -> Result<wgpu::PollStatus, wgpu::PollError> {
-        if let Err(error) = lock(&self.shared.cl).queue.finish() {
+        let finish_err = lock(&self.shared.cl).queue.finish().err();
+        {
+            let mut writes = lock(&self.shared.pending_writes);
+            writes.items.clear();
+            writes.bytes = 0;
+        }
+        let reads = std::mem::take(&mut *lock(&self.shared.pending_reads));
+        if let Some(error) = finish_err {
             self.shared
                 .report(format!("the queue did not finish: {error}"));
+            for read in reads {
+                *lock(&read.buffer.read_scratch) = Some(read.bytes);
+                (read.callback)(Err(wgpu::BufferAsyncError));
+            }
+        } else {
+            for read in reads {
+                *lock(&read.buffer.mapped) = Some(Mapped::Read {
+                    bytes: read.bytes,
+                    from: read.from,
+                });
+                (read.callback)(Ok(()));
+            }
         }
         let waiting = std::mem::take(&mut *lock(&self.shared.waiting));
         for tell in waiting {
@@ -523,8 +576,58 @@ struct Queue {
 }
 
 impl Queue {
-    /// `data` into `held`, `at` bytes in, done before this returns.
-    fn write(&self, held: &Held, at: usize, data: &[u8]) {
+    /// Enqueue a non-blocking write from an owned pinned host slice, keeping both the device
+    /// handle and host slice alive in `pending_writes` until `clFinish` completes.
+    fn write_owned(&self, held: &Arc<Held>, at: usize, owned: Box<[u8]>) {
+        if owned.is_empty() {
+            return;
+        }
+        if at
+            .checked_add(owned.len())
+            .is_none_or(|end| end > held.bytes)
+        {
+            self.shared
+                .report("a write past the end of what it writes into");
+            return;
+        }
+        if owned.len() > PENDING_WRITES_CAP {
+            self.write_blocking(held, at, &owned);
+            return;
+        }
+        let cl = lock(&self.shared.cl);
+        {
+            let mut writes = lock(&self.shared.pending_writes);
+            if writes.bytes + owned.len() > PENDING_WRITES_CAP {
+                let _ = cl.queue.finish();
+                writes.items.clear();
+                writes.bytes = 0;
+            }
+        }
+        let mut memory = lock(&held.memory);
+        #[expect(
+            unsafe_code,
+            reason = "non-blocking write within buffer bounds; owned Box<[u8]> and Arc<Held> remain pinned in pending_writes until clFinish"
+        )]
+        let wrote = unsafe {
+            cl.queue
+                .enqueue_write_buffer(&mut memory, CL_NON_BLOCKING, at, &owned, &[])
+        };
+        drop(memory);
+        match wrote {
+            Ok(_) => {
+                let mut writes = lock(&self.shared.pending_writes);
+                writes.bytes += owned.len();
+                writes.items.push((Arc::clone(held), owned));
+            }
+            Err(error) => {
+                drop(cl);
+                self.shared
+                    .report(format!("a write did not go up: {error}"));
+            }
+        }
+    }
+
+    fn write_blocking(&self, held: &Held, at: usize, data: &[u8]) {
         if data.is_empty() {
             return;
         }
@@ -547,8 +650,22 @@ impl Queue {
                 .enqueue_write_buffer(&mut memory, CL_BLOCKING, at, data, &[])
         };
         if let Err(error) = wrote {
+            drop(memory);
+            drop(cl);
             self.shared
                 .report(format!("a write did not go up: {error}"));
+        }
+    }
+
+    /// `data` into `held`, `at` bytes in (async for small writes, blocking for large borrowed buffers).
+    fn write(&self, held: &Arc<Held>, at: usize, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if data.len() <= ASYNC_WRITE_COPY_MAX {
+            self.write_owned(held, at, data.to_vec().into_boxed_slice());
+        } else {
+            self.write_blocking(held, at, data);
         }
     }
 }
@@ -611,12 +728,12 @@ impl QueueInterface for Queue {
         let spans = rows.spans();
         if spans.len() > 1 && rows.texture_step == rows.bytes {
             // Pack strided host rows into one contiguous buffer so PCIe upload is a single
-            // blocking write instead of up to thousands of per-row blocking round-trips.
+            // write instead of up to thousands of per-row blocking round-trips.
             let mut packed = Vec::with_capacity(rows.bytes * rows.count);
             for span in &spans {
                 packed.extend_from_slice(&data[span.other..span.other + span.bytes]);
             }
-            self.write(&inner.held, rows.texture, &packed);
+            self.write_owned(&inner.held, rows.texture, packed.into_boxed_slice());
         } else {
             for span in spans {
                 self.write(
@@ -740,7 +857,7 @@ enum Mapped {
     /// Nothing yet: what is written through it goes up as each view of it is let go.
     ToWrite,
     /// What was read back, from `from` bytes in.
-    Read { bytes: Vec<u8>, from: u64 },
+    Read { bytes: Box<[u8]>, from: u64 },
 }
 
 struct BufferInner {
@@ -748,9 +865,9 @@ struct BufferInner {
     /// None where the device had no memory for it.
     held: Option<Arc<Held>>,
     mapped: Mutex<Option<Mapped>>,
-    /// Reusable host readback buffer kept across pooled staging frames to avoid repeated
-    /// multi-megabyte mmap/page-fault/munmap cycles on 4K readback.
-    read_scratch: Mutex<Vec<u8>>,
+    /// Reusable fixed-address host readback buffer kept across pooled staging frames to avoid
+    /// repeated multi-megabyte mmap/page-fault/munmap cycles on 4K readback.
+    read_scratch: Mutex<Option<Box<[u8]>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -770,57 +887,72 @@ impl BufferInterface for Buffer {
         callback: BufferMapCallback,
     ) {
         let inner = &self.0;
-        let done = match (&inner.held, mode) {
+        match (&inner.held, mode) {
             (Some(_), wgpu::MapMode::Write) => {
                 *lock(&inner.mapped) = Some(Mapped::ToWrite);
-                Ok(())
+                lock(&inner.shared.waiting).push(Box::new(move || callback(Ok(()))));
             }
             (Some(held), wgpu::MapMode::Read) => {
                 let (from, to) = (range.start as usize, range.end as usize);
                 if from > to || to > held.bytes {
-                    Err("a map past the end of its buffer".to_owned())
-                } else {
-                    let len = to - from;
-                    let mut bytes = std::mem::take(&mut *lock(&inner.read_scratch));
-                    if bytes.len() != len {
-                        bytes.resize(len, 0);
+                    inner.shared.report("a map past the end of its buffer");
+                    lock(&inner.shared.waiting)
+                        .push(Box::new(move || callback(Err(wgpu::BufferAsyncError))));
+                    return;
+                }
+                let len = to - from;
+                if len == 0 {
+                    *lock(&inner.mapped) = Some(Mapped::Read {
+                        bytes: Box::new([]),
+                        from: range.start,
+                    });
+                    lock(&inner.shared.waiting).push(Box::new(move || callback(Ok(()))));
+                    return;
+                }
+                let mut bytes = match lock(&inner.read_scratch).take() {
+                    Some(buf) if buf.len() == len => buf,
+                    _ => vec![0u8; len].into_boxed_slice(),
+                };
+                let cl = lock(&inner.shared.cl);
+                let memory = lock(&held.memory);
+                // Non-blocking read on the in-order queue pipelines multiple multi-AOV readbacks
+                // over PCIe and resolves them together in one `clFinish` inside `Device::poll`.
+                #[expect(
+                    unsafe_code,
+                    reason = "non-blocking read within buffer bounds into a Box<[u8]> kept pinned and unaliased in pending_reads until clFinish"
+                )]
+                let read = unsafe {
+                    cl.queue
+                        .enqueue_read_buffer(&memory, CL_NON_BLOCKING, from, &mut bytes, &[])
+                };
+                drop(memory);
+                match read {
+                    Ok(_) => {
+                        lock(&inner.shared.pending_reads).push(PendingRead {
+                            buffer: Arc::clone(inner),
+                            _held: Arc::clone(held),
+                            bytes,
+                            from: range.start,
+                            callback,
+                        });
                     }
-                    let cl = lock(&inner.shared.cl);
-                    let memory = lock(&held.memory);
-                    // The queue runs in order, so this waits for all that was submitted before.
-                    #[expect(
-                        unsafe_code,
-                        reason = "a blocking read within the buffer's length, checked above, into bytes that live through the call"
-                    )]
-                    let read = unsafe {
-                        cl.queue
-                            .enqueue_read_buffer(&memory, CL_BLOCKING, from, &mut bytes, &[])
-                    };
-                    match read {
-                        Ok(_) => {
-                            *lock(&inner.mapped) = Some(Mapped::Read {
-                                bytes,
-                                from: range.start,
-                            });
-                            Ok(())
-                        }
-                        Err(error) => {
-                            *lock(&inner.read_scratch) = bytes;
-                            Err(format!("a buffer did not come back: {error}"))
-                        }
+                    Err(error) => {
+                        drop(cl);
+                        *lock(&inner.read_scratch) = Some(bytes);
+                        inner
+                            .shared
+                            .report(format!("a buffer did not come back: {error}"));
+                        lock(&inner.shared.waiting)
+                            .push(Box::new(move || callback(Err(wgpu::BufferAsyncError))));
                     }
                 }
             }
-            (None, _) => Err("a map of a buffer that was not made".to_owned()),
-        };
-        let told = match done {
-            Ok(()) => Ok(()),
-            Err(why) => {
-                inner.shared.report(why);
-                Err(wgpu::BufferAsyncError)
+            (None, _) => {
+                inner.shared.report("a map of a buffer that was not made");
+                lock(&inner.shared.waiting)
+                    .push(Box::new(move || callback(Err(wgpu::BufferAsyncError))));
             }
-        };
-        lock(&inner.shared.waiting).push(Box::new(move || callback(told)));
+        }
     }
 
     fn get_mapped_range(
@@ -834,8 +966,8 @@ impl BufferInterface for Buffer {
             Some(Mapped::Read { bytes, from }) => {
                 let start = sub_range.start.saturating_sub(*from) as usize;
                 if sub_range.start == *from && length == bytes.len() {
-                    // All of it: handed over as it is.
-                    std::mem::take(bytes)
+                    // All of it: handed over as it is with zero copy.
+                    std::mem::replace(bytes, Box::new([])).into_vec()
                 } else {
                     bytes.get(start..start + length).unwrap_or(&[]).to_vec()
                 }
@@ -855,7 +987,7 @@ impl BufferInterface for Buffer {
         if let Some(Mapped::Read { bytes, .. }) = lock(&self.0.mapped).take()
             && !bytes.is_empty()
         {
-            *lock(&self.0.read_scratch) = bytes;
+            *lock(&self.0.read_scratch) = Some(bytes);
         }
     }
 
@@ -898,17 +1030,18 @@ impl Drop for MappedRange {
     fn drop(&mut self) {
         if let Some((buffer, at)) = self.into.take() {
             if let Some(held) = &buffer.held {
+                let owned = std::mem::take(&mut self.bytes).into_boxed_slice();
                 Queue {
                     shared: buffer.shared.clone(),
                 }
-                .write(held, at, &self.bytes);
+                .write_owned(held, at, owned);
             }
             return;
         }
         if let Some(buffer) = self.recycle.take() {
             let bytes = std::mem::take(&mut self.bytes);
             if !bytes.is_empty() {
-                *lock(&buffer.read_scratch) = bytes;
+                *lock(&buffer.read_scratch) = Some(bytes.into_boxed_slice());
             }
         }
     }
