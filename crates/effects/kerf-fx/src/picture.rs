@@ -42,6 +42,8 @@ pub struct KernelRun<'a> {
     pub seed: u32,
     pub working: kerf_color::WorkingSpace,
     pub clip_name: &'a str,
+    pub sequence_name: &'a str,
+    pub media_timecode: &'a dyn Fn() -> String,
     pub frame_rate: f64,
     pub files: &'a Files,
     /// A picture track's place from 1, by its id.
@@ -64,6 +66,14 @@ pub enum OnGpu {
     /// seconds earlier (up to this effect index, with nested temporal effects skipped).
     PosterizeTime {
         dt: f64,
+    },
+    /// Tight premultiplied linear HUD overlay patch (`text.timecode`, `text.clipname`,
+    /// `text.burnin`) composited directly over the GPU picture at `(x0, y0)`.
+    Overlay {
+        patch: Image,
+        x0: i32,
+        y0: i32,
+        key: String,
     },
 }
 
@@ -316,6 +326,83 @@ impl KernelEffect for Carried {
                 return Some(OnGpu::Nothing);
             }
             return Some(OnGpu::PosterizeTime { dt });
+        }
+        if matches!(
+            instance.effect.as_str(),
+            "timecode" | "clip_name" | "metadata_burnin"
+        ) {
+            struct BurninEnv<'a> {
+                frame_rate: f64,
+                media_timecode: String,
+                clip_name: &'a str,
+                sequence_name: &'a str,
+                size: (u32, u32),
+            }
+            impl FxEnv for BurninEnv<'_> {
+                fn frame(&self, _: f64, _: &EffectInstance) -> Option<Image> {
+                    None
+                }
+                fn source_frame(&self, _: f64, _: f32) -> Option<Image> {
+                    None
+                }
+                fn track(&self, _: usize) -> Option<Image> {
+                    None
+                }
+                fn layer_to_output(&self) -> Affine {
+                    Affine::IDENTITY
+                }
+                fn clip_seconds(&self) -> f64 {
+                    0.0
+                }
+                fn clip_offset(&self) -> f64 {
+                    0.0
+                }
+                fn frame_rate(&self) -> f64 {
+                    self.frame_rate
+                }
+                fn media_timecode(&self) -> String {
+                    self.media_timecode.clone()
+                }
+                fn file_name(&self) -> String {
+                    self.clip_name.to_owned()
+                }
+                fn sequence_name(&self) -> String {
+                    self.sequence_name.to_owned()
+                }
+                fn sequence_size(&self) -> (u32, u32) {
+                    self.size
+                }
+                fn source_size(&self) -> (u32, u32) {
+                    self.size
+                }
+                fn clip_key(&self) -> u64 {
+                    0
+                }
+            }
+            let env = BurninEnv {
+                frame_rate: run.frame_rate,
+                media_timecode: (run.media_timecode)(),
+                clip_name: run.clip_name,
+                sequence_name: run.sequence_name,
+                size: (run.size.0 as u32, run.size.1 as u32),
+            };
+            let cx = crate::video::effects::FxCtx {
+                t: crate::video::tick::Tick(run.at.flicks()),
+                seconds: run.at.seconds(),
+                timecode: run.timecode,
+                clip_name: run.clip_name,
+                px_scale: run.per_source as f32,
+                project: None,
+                env: Some(&env),
+                frame_rate: run.frame_rate,
+                working: run.working,
+            };
+            return Some(
+                match crate::video::vfx::text::burnin_gpu_patch(run.size, &instance, &cx) {
+                    Some((patch, x0, y0, key)) => OnGpu::Overlay { patch, x0, y0, key },
+                    None => OnGpu::Nothing,
+                },
+            );
         }
         // One that reads the clip's other frames reads them on the CPU.
         if vfx::is_temporal(&instance.effect) {

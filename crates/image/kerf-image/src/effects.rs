@@ -52,25 +52,76 @@ impl PictureEffect for Warp {
     }
 
     fn apply(&self, picture: &mut Image, effect: &Effect, run: &EffectRun) {
-        let Some(moves) = run.text(effect, "moves") else {
+        let Some(p) = warp_params((picture.w, picture.h), effect, run.at) else {
             return;
         };
-        let Ok(chains) = parse_moves(&moves) else {
-            return;
-        };
-        let place = placing(picture, effect, run);
-        let chains: Vec<Vec<[f32; 2]>> = chains
-            .iter()
-            .map(|chain| chain.iter().map(|point| place(*point)).collect())
-            .collect();
-        let radius = (run.number(effect, "radius") * picture.h as f64) as f32;
-        warp(
-            picture,
-            &chains,
-            radius,
-            run.number(effect, "amount") as f32,
-        );
+        warp(picture, &p.chains, p.radius, p.amount);
     }
+}
+
+struct WarpParams {
+    chains: Vec<Vec<[f32; 2]>>,
+    radius: f32,
+    amount: f32,
+}
+
+/// Evaluate `image.warp` parameters into pixel-space chains, radius, and amount at `at`.
+fn warp_params((w, h): (usize, usize), effect: &Effect, at: Time) -> Option<WarpParams> {
+    let def = kerf_model::Catalog::builtin().fx("image.warp");
+    let number = |name: &str| {
+        effect
+            .params
+            .get(name)
+            .map(|p| p.value_at(at))
+            .or_else(|| def.and_then(|d| d.find(name)).map(|p| p.default.clone()))
+            .and_then(|v| v.as_number())
+            .unwrap_or(0.0)
+    };
+    let moves = effect
+        .params
+        .get("moves")
+        .map(|p| p.value_at(at))
+        .or_else(|| def.and_then(|d| d.find("moves")).map(|p| p.default.clone()))
+        .and_then(|v| match v {
+            kerf_model::Value::Text(s) | kerf_model::Value::Enum(s) => Some(s),
+            _ => None,
+        })?;
+    let chains = parse_moves(&moves).ok()?;
+    let (wf, hf) = (w as f64, h as f64);
+    let moved = [number("move_x"), number("move_y")];
+    let chains: Vec<Vec<[f32; 2]>> = chains
+        .iter()
+        .map(|chain| {
+            chain
+                .iter()
+                .map(|point| {
+                    [
+                        ((point[0] + moved[0]) * wf) as f32,
+                        ((point[1] + moved[1]) * hf) as f32,
+                    ]
+                })
+                .collect()
+        })
+        .collect();
+    let radius = (number("radius") * hf) as f32;
+    let amount = number("amount") as f32;
+    Some(WarpParams {
+        chains,
+        radius,
+        amount,
+    })
+}
+
+/// Evaluate `image.warp` moved triangles for a `(w, h)` picture at clip time `at`, for GPU warping.
+pub fn warp_triangles(
+    size: (usize, usize),
+    effect: &Effect,
+    at: Time,
+) -> Vec<[([f32; 2], [f32; 2]); 3]> {
+    let Some(p) = warp_params(size, effect, at) else {
+        return Vec::new();
+    };
+    crate::warp::moved_triangles(size, &p.chains, p.radius, p.amount)
 }
 
 /// What turns a point of the document, in fractions of the picture, into its pixels, moved with the

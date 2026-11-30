@@ -3102,6 +3102,7 @@ mod tests {
             ("flow_splat", include_str!("flow_splat.wgsl")),
             ("motion_shape", include_str!("motion_shape.wgsl")),
             ("motion_particles", include_str!("motion_particles.wgsl")),
+            ("motion_warp", include_str!("motion_warp.wgsl")),
         ] {
             let kernels = written_for_opencl(source).unwrap_or_else(|why| panic!("{name}: {why}"));
             assert!(kernels > 0, "{name} has no kernel");
