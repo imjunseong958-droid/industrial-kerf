@@ -640,6 +640,25 @@ impl Shape {
         (outline::offset(&region, self.offset), true)
     }
 
+    /// Trimmed and tapered stroke segments `([ax, ay, bx, by], [half_a, half_b])` along `placed`
+    /// contours, sharing exact geometry with CPU [`Shape::draw`] for GPU rasterization.
+    pub fn stroke_segments(&self, placed: &[Contour], closed: bool) -> Vec<([f32; 4], [f32; 2])> {
+        if self.stroke[3] <= 0.0 || self.stroke_width <= 0.0 {
+            return Vec::new();
+        }
+        let mut segs = Vec::new();
+        for contour in placed {
+            let runs = trimmed(contour, closed, self.trim);
+            for (run, halves) in tapered(runs, self.stroke_width / 2.0, self.taper) {
+                for (index, pair) in run.windows(2).enumerate() {
+                    let (a, b) = (pair[0], pair[1]);
+                    segs.push(([a[0], a[1], b[0], b[1]], [halves[index], halves[index + 1]]));
+                }
+            }
+        }
+        segs
+    }
+
     /// Draw it over `image`, centered on `center`.
     pub fn draw(&self, image: &mut Image, center: [f32; 2]) {
         let (w, h) = (image.w, image.h);

@@ -223,9 +223,32 @@ impl Emitter {
         }
     }
 
-    fn draw_simulated(&self, image: &mut Image, time: Time) {
+    fn splat_params(&self, at: [f64; 2], age: f64) -> Option<([f32; 4], [f32; 4])> {
+        if age < 0.0 || age >= self.life {
+            return None;
+        }
+        let along = age / self.life;
+        let size = self.size.0 + (self.size.1 - self.size.0) * along;
+        let radius = size / 2.0;
+        if radius <= 0.0 {
+            return None;
+        }
+        let paint: [f32; 4] = std::array::from_fn(|k| {
+            self.color.0[k] + (self.color.1[k] - self.color.0[k]) * along as f32
+        });
+        if paint[3] <= 0.0 {
+            return None;
+        }
+        let inner = radius * (1.0 - self.soft.clamp(0.0, 1.0));
+        Some((
+            [at[0] as f32, at[1] as f32, radius as f32, inner as f32],
+            paint,
+        ))
+    }
+
+    fn simulated_particles(&self, time: Time) -> Option<Vec<([f64; 2], f64)>> {
         if self.rate <= 0.0 || self.life <= 0.0 || time.flicks() < 0 {
-            return;
+            return None;
         }
         let pf = self.particle_field_spec();
         let key = SimCacheKey::from_spec(&pf);
@@ -264,9 +287,52 @@ impl Emitter {
             let mut timeline = WorldTimeline::new(spec, 12, 32);
             timeline.state_at(time)
         };
+        Some(
+            state
+                .particles
+                .iter()
+                .map(|p| ([p.pos[0], p.pos[1]], p.age))
+                .collect(),
+        )
+    }
 
-        for p in &state.particles {
-            self.splat(image, [p.pos[0], p.pos[1]], p.age);
+    /// Alive visible particle splats `([x, y, radius, inner], premul_linear_rgba)` at `time`,
+    /// ordered oldest-first to preserve exact Porter-Duff `over` layering on the GPU.
+    pub fn alive_splats(&self, time: Time) -> Vec<([f32; 4], [f32; 4])> {
+        let mut out = Vec::new();
+        if self.uses_physics() {
+            if let Some(particles) = self.simulated_particles(time) {
+                out.reserve(particles.len());
+                for (pos, age) in particles {
+                    if let Some(splat) = self.splat_params(pos, age) {
+                        out.push(splat);
+                    }
+                }
+            }
+        } else {
+            let t = time.seconds();
+            let rate = self.rate.min(MOST_ALIVE / self.life.max(1e-6));
+            let range = self.alive(t);
+            out.reserve((range.end.saturating_sub(range.start)) as usize);
+            for id in range {
+                let age = t - id as f64 / rate;
+                if age < 0.0 || age >= self.life {
+                    continue;
+                }
+                let at = self.place(id, age);
+                if let Some(splat) = self.splat_params(at, age) {
+                    out.push(splat);
+                }
+            }
+        }
+        out
+    }
+
+    fn draw_simulated(&self, image: &mut Image, time: Time) {
+        if let Some(particles) = self.simulated_particles(time) {
+            for (pos, age) in particles {
+                self.splat(image, pos, age);
+            }
         }
     }
 

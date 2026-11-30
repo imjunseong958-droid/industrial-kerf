@@ -2854,10 +2854,31 @@ impl Drawing {
                 frame.image_kept(&key, || title_on(title, &run))
             }
             Source::Sound(show) => frame.image(&self.sound_on(sequence, plan, show, &run)),
-            Source::Drawn(source) => match drawn_key(source.id(), &plan.clip, &run) {
-                Some(key) => frame.image_kept(&key, || source.draw(&plan.clip, &run)),
-                None => frame.image(&source.draw(&plan.clip, &run)),
-            },
+            Source::Drawn(source) => {
+                let render_gpu = |frame: &mut GpuFrame<'static>| -> Option<GpuPicture> {
+                    match source.id() {
+                        "shape" => {
+                            let data = build_gpu_shape(&plan.clip, &run)?;
+                            frame.draw_shape(&data)
+                        }
+                        "particles" => {
+                            let data = build_gpu_particles(&plan.clip, &run)?;
+                            frame.draw_particles(&data)
+                        }
+                        _ => None,
+                    }
+                };
+                match drawn_key(source.id(), &plan.clip, &run) {
+                    Some(key) => {
+                        if let Some(pic) = frame.picture_kept(&key, render_gpu) {
+                            pic
+                        } else {
+                            frame.image_kept(&key, || source.draw(&plan.clip, &run))
+                        }
+                    }
+                    None => frame.image(&source.draw(&plan.clip, &run)),
+                }
+            }
             Source::Adjustment | Source::Nothing | Source::Mesh => return None,
         }))
     }
@@ -3288,6 +3309,323 @@ fn drawn_key(source_id: &str, clip: &kerf_model::Clip, run: &SourceRun) -> Optio
         }
         _ => None,
     }
+}
+
+/// Build Y-band-binned fill edges and 16x16 tile-binned stroke segments for GPU `gen=shape@1`
+/// rasterization, returning `None` if memory bounds are exceeded (clean CPU fallback).
+fn build_gpu_shape(
+    clip: &kerf_model::Clip,
+    run: &SourceRun,
+) -> Option<kerf_gpu::motion::GpuShapeData> {
+    use kerf_gpu::motion::{GpuPaint, GpuShapeData, GpuStrokeSeg, TILE_SIZE};
+    const MAX_FILL_BAND_REFS: usize = 512_000;
+    const MAX_STROKE_TILE_REFS: usize = 2_000_000;
+
+    let (w, h) = run.picture();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let (shape, center) = kerf_motion::shape_for_clip(clip, run);
+    let (contours, closed) = shape.contours();
+    let placed: Vec<Vec<[f32; 2]>> = contours
+        .iter()
+        .map(|contour| {
+            contour
+                .iter()
+                .map(|p| [p[0] + center[0], p[1] + center[1]])
+                .collect()
+        })
+        .collect();
+
+    let mut fill_bbox = [0u32; 4];
+    let mut around = [0.0f32; 4];
+    let mut fill_edges: Vec<[f32; 4]> = Vec::new();
+    let mut fill_band_offsets: Vec<u32> = Vec::new();
+    let mut fill_band_refs: Vec<u32> = Vec::new();
+
+    if shape.fill.shows() && closed && placed.iter().any(|c| c.len() >= 3) {
+        let mut a_min = [f32::INFINITY; 2];
+        let mut a_max = [f32::NEG_INFINITY; 2];
+        for p in contours.iter().flatten() {
+            a_min[0] = a_min[0].min(p[0]);
+            a_min[1] = a_min[1].min(p[1]);
+            a_max[0] = a_max[0].max(p[0]);
+            a_max[1] = a_max[1].max(p[1]);
+        }
+        if a_min[0] <= a_max[0] && a_min[1] <= a_max[1] {
+            around = [a_min[0], a_min[1], a_max[0], a_max[1]];
+        }
+
+        let mut p_min = [f32::INFINITY; 2];
+        let mut p_max = [f32::NEG_INFINITY; 2];
+        for p in placed.iter().flatten() {
+            p_min[0] = p_min[0].min(p[0]);
+            p_min[1] = p_min[1].min(p[1]);
+            p_max[0] = p_max[0].max(p[0]);
+            p_max[1] = p_max[1].max(p[1]);
+        }
+        let x0 = p_min[0].floor().clamp(0.0, w as f32) as u32;
+        let y0 = p_min[1].floor().clamp(0.0, h as f32) as u32;
+        let x1 = p_max[0].ceil().clamp(0.0, w as f32) as u32;
+        let y1 = p_max[1].ceil().clamp(0.0, h as f32) as u32;
+        fill_bbox = [x0, y0, x1, y1];
+
+        if x1 > x0 && y1 > y0 {
+            let num_bands = h.div_ceil(TILE_SIZE);
+            let mut band_counts = vec![0u32; num_bands];
+            let mut edge_bands: Vec<(usize, usize)> = Vec::new();
+            let mut total_refs = 0usize;
+
+            for contour in &placed {
+                let n = contour.len();
+                if n < 3 {
+                    continue;
+                }
+                for i in 0..n {
+                    let a = contour[i];
+                    let b = contour[(i + 1) % n];
+                    if a[1] == b[1] {
+                        continue;
+                    }
+                    let (lo, hi) = if a[1] < b[1] { (a, b) } else { (b, a) };
+                    // Edges strictly right of `w` never flip left-parity or intersect `[0, w)`.
+                    if lo[0].min(hi[0]) >= w as f32 {
+                        continue;
+                    }
+                    let y_from = lo[1].floor().clamp(0.0, h as f32) as usize;
+                    let y_to = hi[1].ceil().clamp(0.0, h as f32) as usize;
+                    if y_to <= y_from {
+                        continue;
+                    }
+                    let b0 = y_from / TILE_SIZE;
+                    let b1 = y_to.div_ceil(TILE_SIZE);
+                    total_refs = total_refs.checked_add(b1 - b0)?;
+                    if total_refs > MAX_FILL_BAND_REFS {
+                        return None;
+                    }
+                    for count in &mut band_counts[b0..b1] {
+                        *count += 1;
+                    }
+                    fill_edges.push([lo[0], lo[1], hi[1], (hi[0] - lo[0]) / (hi[1] - lo[1])]);
+                    edge_bands.push((b0, b1));
+                }
+            }
+
+            if !fill_edges.is_empty() {
+                fill_band_offsets = vec![0u32; num_bands + 1];
+                let mut cursor = 0u32;
+                for (band, &count) in band_counts.iter().enumerate() {
+                    fill_band_offsets[band] = cursor;
+                    cursor += count;
+                }
+                fill_band_offsets[num_bands] = cursor;
+                fill_band_refs = vec![0u32; cursor as usize];
+                let mut write = fill_band_offsets[..num_bands].to_vec();
+                for (edge_idx, &(b0, b1)) in edge_bands.iter().enumerate() {
+                    for slot in &mut write[b0..b1] {
+                        fill_band_refs[*slot as usize] = edge_idx as u32;
+                        *slot += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let raw_stroke = shape.stroke_segments(&placed, closed);
+    let mut stroke_segs: Vec<GpuStrokeSeg> = Vec::new();
+    let mut stroke_tile_offsets: Vec<u32> = Vec::new();
+    let mut stroke_tile_refs: Vec<u32> = Vec::new();
+
+    if !raw_stroke.is_empty() {
+        let tiles_x = w.div_ceil(TILE_SIZE);
+        let tiles_y = h.div_ceil(TILE_SIZE);
+        let tile_count = tiles_x * tiles_y;
+        let mut counts = vec![0u32; tile_count];
+        let mut seg_tiles: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(raw_stroke.len());
+        let mut total_refs = 0usize;
+
+        for (ab, halves) in raw_stroke {
+            let reach = halves[0].max(halves[1]) + 1.0;
+            let x_from = (ab[0].min(ab[2]) - reach).floor().clamp(0.0, w as f32) as usize;
+            let x_to = (ab[0].max(ab[2]) + reach).ceil().clamp(0.0, w as f32) as usize;
+            let y_from = (ab[1].min(ab[3]) - reach).floor().clamp(0.0, h as f32) as usize;
+            let y_to = (ab[1].max(ab[3]) + reach).ceil().clamp(0.0, h as f32) as usize;
+            if x_to <= x_from || y_to <= y_from {
+                continue;
+            }
+            let (tx0, tx1) = (x_from / TILE_SIZE, x_to.div_ceil(TILE_SIZE));
+            let (ty0, ty1) = (y_from / TILE_SIZE, y_to.div_ceil(TILE_SIZE));
+            total_refs = total_refs.checked_add((tx1 - tx0) * (ty1 - ty0))?;
+            if total_refs > MAX_STROKE_TILE_REFS {
+                return None;
+            }
+            for ty in ty0..ty1 {
+                let row = ty * tiles_x;
+                for count in &mut counts[row + tx0..row + tx1] {
+                    *count += 1;
+                }
+            }
+            stroke_segs.push(GpuStrokeSeg {
+                ab,
+                halves: [halves[0], halves[1], 0.0, 0.0],
+            });
+            seg_tiles.push((tx0, tx1, ty0, ty1));
+        }
+
+        if !stroke_segs.is_empty() {
+            stroke_tile_offsets = vec![0u32; tile_count + 1];
+            let mut cursor = 0u32;
+            for (tile, &count) in counts.iter().enumerate() {
+                stroke_tile_offsets[tile] = cursor;
+                cursor += count;
+            }
+            stroke_tile_offsets[tile_count] = cursor;
+            stroke_tile_refs = vec![0u32; cursor as usize];
+            let mut write = stroke_tile_offsets[..tile_count].to_vec();
+            for (seg_idx, &(tx0, tx1, ty0, ty1)) in seg_tiles.iter().enumerate() {
+                for ty in ty0..ty1 {
+                    let row = ty * tiles_x;
+                    for slot in &mut write[row + tx0..row + tx1] {
+                        stroke_tile_refs[*slot as usize] = seg_idx as u32;
+                        *slot += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let paint = match shape.fill {
+        kerf_motion::Paint::Solid(c) => GpuPaint::Solid(c),
+        kerf_motion::Paint::Linear { from, to, colors } => GpuPaint::Linear { from, to, colors },
+        kerf_motion::Paint::Radial { from, to, colors } => GpuPaint::Radial { from, to, colors },
+        kerf_motion::Paint::Corners(colors) => GpuPaint::Corners(colors),
+        kerf_motion::Paint::Checker { from, cell, colors } => {
+            GpuPaint::Checker { from, cell, colors }
+        }
+        kerf_motion::Paint::Grid {
+            from,
+            cell,
+            line,
+            colors,
+        } => GpuPaint::Grid {
+            from,
+            cell,
+            line,
+            colors,
+        },
+    };
+
+    Some(GpuShapeData {
+        width: w as u32,
+        height: h as u32,
+        center,
+        fill_bbox,
+        around,
+        paint,
+        fill_edges,
+        fill_band_offsets,
+        fill_band_refs,
+        stroke_color: shape.stroke,
+        stroke_segs,
+        stroke_tile_offsets,
+        stroke_tile_refs,
+    })
+}
+
+/// Build 16x16 tile-binned alive particles (preserving exact oldest-first Porter-Duff `over`
+/// layering) for GPU `gen=particles@1` rasterization, returning `None` if tile refs exceed cap.
+fn build_gpu_particles(
+    clip: &kerf_model::Clip,
+    run: &SourceRun,
+) -> Option<kerf_gpu::motion::GpuParticlesData> {
+    use kerf_gpu::motion::{GpuParticle, GpuParticlesData, TILE_SIZE};
+    const MAX_PARTICLE_TILE_REFS: usize = 4_000_000;
+
+    let (w, h) = run.picture();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let emitter = kerf_motion::emitter_for_clip(clip, run);
+    let splats = emitter.alive_splats(run.at);
+    if splats.is_empty() {
+        return Some(GpuParticlesData {
+            width: w as u32,
+            height: h as u32,
+            particles: Vec::new(),
+            tile_offsets: Vec::new(),
+            tile_refs: Vec::new(),
+        });
+    }
+
+    let tiles_x = w.div_ceil(TILE_SIZE);
+    let tiles_y = h.div_ceil(TILE_SIZE);
+    let tile_count = tiles_x * tiles_y;
+    let mut counts = vec![0u32; tile_count];
+    let mut particles: Vec<GpuParticle> = Vec::with_capacity(splats.len());
+    let mut p_tiles: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(splats.len());
+    let mut total_refs = 0usize;
+
+    for (pos_rad, color) in splats {
+        let reach = pos_rad[2] + 1.0;
+        let x_from = (pos_rad[0] - reach).floor().clamp(0.0, w as f32) as usize;
+        let x_to = (pos_rad[0] + reach).ceil().clamp(0.0, w as f32) as usize;
+        let y_from = (pos_rad[1] - reach).floor().clamp(0.0, h as f32) as usize;
+        let y_to = (pos_rad[1] + reach).ceil().clamp(0.0, h as f32) as usize;
+        if x_to <= x_from || y_to <= y_from {
+            continue;
+        }
+        let (tx0, tx1) = (x_from / TILE_SIZE, x_to.div_ceil(TILE_SIZE));
+        let (ty0, ty1) = (y_from / TILE_SIZE, y_to.div_ceil(TILE_SIZE));
+        total_refs = total_refs.checked_add((tx1 - tx0) * (ty1 - ty0))?;
+        if total_refs > MAX_PARTICLE_TILE_REFS {
+            return None;
+        }
+        for ty in ty0..ty1 {
+            let row = ty * tiles_x;
+            for count in &mut counts[row + tx0..row + tx1] {
+                *count += 1;
+            }
+        }
+        particles.push(GpuParticle { pos_rad, color });
+        p_tiles.push((tx0, tx1, ty0, ty1));
+    }
+
+    if particles.is_empty() {
+        return Some(GpuParticlesData {
+            width: w as u32,
+            height: h as u32,
+            particles,
+            tile_offsets: Vec::new(),
+            tile_refs: Vec::new(),
+        });
+    }
+
+    let mut tile_offsets = vec![0u32; tile_count + 1];
+    let mut cursor = 0u32;
+    for (tile, &count) in counts.iter().enumerate() {
+        tile_offsets[tile] = cursor;
+        cursor += count;
+    }
+    tile_offsets[tile_count] = cursor;
+    let mut tile_refs = vec![0u32; cursor as usize];
+    let mut write = tile_offsets[..tile_count].to_vec();
+    for (p_idx, &(tx0, tx1, ty0, ty1)) in p_tiles.iter().enumerate() {
+        for ty in ty0..ty1 {
+            let row = ty * tiles_x;
+            for slot in &mut write[row + tx0..row + tx1] {
+                tile_refs[*slot as usize] = p_idx as u32;
+                *slot += 1;
+            }
+        }
+    }
+
+    Some(GpuParticlesData {
+        width: w as u32,
+        height: h as u32,
+        particles,
+        tile_offsets,
+        tile_refs,
+    })
 }
 
 /// Convert cutting clip masks at `at` into analytic GPU [`MaskSpec`] primitives (exact box/ellipse

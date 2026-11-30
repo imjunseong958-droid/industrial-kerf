@@ -897,3 +897,128 @@ fn track_matte_and_posterize_time_run_on_gpu_and_match_cpu() {
         2,
     );
 }
+
+#[test]
+fn shapes_and_particles_rasterize_on_gpu_and_match_cpu() {
+    if kerf_gpu::shared().is_none() {
+        eprintln!("no GPU; skipping");
+        return;
+    }
+    let check_case = |name: &str, body: &str, frames: &[i64]| {
+        let document = format!(
+            "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000\n{body}"
+        );
+        let gpu = compositor(&document, Accel::Always, false);
+        let cpu = compositor(&document, Accel::Never, false);
+        let mut outs = Vec::with_capacity(frames.len());
+        for &frame_idx in frames {
+            let at = Rate::FPS_24.time_of(frame_idx);
+            let on_gpu = gpu
+                .frame_on_gpu(at, 1.0)
+                .unwrap_or_else(|| panic!("{name}@{frame_idx} fell back to CPU"));
+            let on_cpu = cpu.frame(at, 1.0);
+            let mut sum = 0u64;
+            let mut worst = 0u8;
+            for (&a, &b) in on_gpu.rgba.iter().zip(&on_cpu.rgba) {
+                let d = a.abs_diff(b);
+                sum += u64::from(d);
+                worst = worst.max(d);
+            }
+            let mean = sum as f64 / on_gpu.rgba.len() as f64;
+            assert!(
+                mean < 0.3 && worst <= 3,
+                "{name}@{frame_idx}: mean {mean:.3}, worst {worst}"
+            );
+            outs.push(on_gpu);
+        }
+        outs
+    };
+
+    // 1. Boolean hole + offset + Paint::Corners + trimmed/tapered stroke across repeated frames
+    //    (exercises Y-band even-odd fill, Corners sRGB blend, 16x16 stroke binning, picture_kept).
+    let repeated = check_case(
+        "shape boolean corners tapered stroke",
+        concat!(
+            "  track V1 video\n",
+            "    clip s gen=shape@1 at=0f dur=24f\n",
+            "      set kind=rect width=0.85 height=0.7 round=0.08 offset=0.02\n",
+            "      set fill_kind=corners fill=#ff3040 fill_2=#20d080 fill_3=#3060ff fill_4=#f0e020\n",
+            "      set stroke=#ffffff stroke_width=0.04 trim_start=0.1 trim_end=0.85 trim_offset=0.2 taper_start=0.25 taper_end=0.2\n",
+            "      fx shape.outline@1 mode=subtract kind=ellipse width=0.35 height=0.35\n",
+        ),
+        &[0, 1, 2],
+    );
+    assert_eq!(repeated[0].rgba, repeated[2].rgba);
+
+    // 2. Remaining Paint modes: Linear, Radial, Checker, Grid + open smooth path + left-edge clip
+    //    (verifies edges left of x=0 keep inside_left parity exact).
+    check_case(
+        "shape radial star align-left",
+        concat!(
+            "  track V1 video\n",
+            "    clip s gen=shape@1 at=0f dur=24f\n",
+            "      set kind=star sides=5 inner=0.45 width=0.9 height=0.9 align=left\n",
+            "      set fill_kind=radial fill=#ffe040 fill_2=#8010c0 fill_start_x=0 fill_start_y=0 fill_end_x=0.45 fill_end_y=0\n",
+        ),
+        &[4],
+    );
+    check_case(
+        "shape checker polygon clipped-left",
+        concat!(
+            "  track V1 video\n",
+            "    clip s gen=shape@1 at=0f dur=24f\n",
+            "      set kind=polygon sides=6 width=1.4 height=0.85 align=right x=-0.15\n",
+            "      set fill_kind=checker fill_cell=0.1 fill=#e06020 fill_2=#182840\n",
+        ),
+        &[4],
+    );
+    check_case(
+        "shape grid + open smooth path",
+        concat!(
+            "  track V1 video\n",
+            "    clip bg gen=shape@1 at=0f dur=24f\n",
+            "      set kind=rect width=1.2 height=0.9 fill_kind=grid fill_cell=0.12 fill_line=0.02 fill=#f0f0f0 fill_2=#203048\n",
+            "  track V2 video\n",
+            "    clip curve gen=shape@1 at=0f dur=24f\n",
+            "      set kind=path closed=false smooth=true points=\"-0.6,-0.2 -0.2,0.3 0.2,-0.3 0.6,0.2\" fill=#ffffff00 stroke=#ff8020 stroke_width=0.05 trim_end=0.8\n",
+        ),
+        &[4],
+    );
+
+    // 3. Animated shape changing every frame (verifies GPU rasterizer does not serve stale cache).
+    let anim = check_case(
+        "shape animated linear",
+        concat!(
+            "  track V1 video\n",
+            "    clip s gen=shape@1 at=0f dur=24f\n",
+            "      set kind=rect width={0f:0.2 12f:0.9} height=0.5 fill_kind=linear fill=#ff2040 fill_2=#20a0ff\n",
+        ),
+        &[0, 4, 8],
+    );
+    assert_ne!(anim[0].rgba, anim[1].rgba);
+    assert_ne!(anim[1].rgba, anim[2].rgba);
+
+    // 4. Ballistic soft overlapping particles with color + size fade (exact oldest-first over).
+    check_case(
+        "particles ballistic soft",
+        concat!(
+            "  track V1 video\n",
+            "    clip p gen=particles@1 at=0f dur=48f\n",
+            "      set rate=180 life=1.2 velocity=0.35 spread=240 gravity=0.25 size=0.06 size_end=0.015 soft=0.7\n",
+            "      set color=#ff6020cc color_end=#2080ff40 area_width=0.3 area_height=0.15 seed=42\n",
+        ),
+        &[12, 24],
+    );
+
+    // 5. Simulated physics particles (drag + floor bounce + curl turbulence via kerf-sim).
+    check_case(
+        "particles simulated physics",
+        concat!(
+            "  track V1 video\n",
+            "    clip p gen=particles@1 at=0f dur=48f\n",
+            "      set rate=90 life=1.5 velocity=0.25 direction=90 spread=60 gravity=0.9 drag=0.4 bounce=0.75 floor=0.35 turbulence=0.2\n",
+            "      set size=0.045 size_end=0.02 soft=0.5 color=#40e0ffdd color_end=#ff40a060 seed=7\n",
+        ),
+        &[16, 28],
+    );
+}

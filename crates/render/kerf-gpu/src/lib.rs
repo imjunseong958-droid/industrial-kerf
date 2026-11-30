@@ -29,6 +29,7 @@ pub mod depth;
 mod flow;
 pub mod focus;
 pub mod kept;
+pub mod motion;
 pub mod pass;
 
 pub use wgpu;
@@ -113,6 +114,7 @@ pub struct Gpu {
     depth: OnceLock<Option<depth::Kernels>>,
     flow: OnceLock<Option<flow::Kernels>>,
     focus: OnceLock<Option<focus::Kernels>>,
+    motion: OnceLock<Option<motion::Kernels>>,
     pass: OnceLock<Option<pass::Kernels>>,
     mask: OnceLock<Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>>,
     kept: Mutex<kept::Store<Kept>>,
@@ -925,6 +927,7 @@ impl Gpu {
             depth: OnceLock::new(),
             flow: OnceLock::new(),
             focus: OnceLock::new(),
+            motion: OnceLock::new(),
             pass: OnceLock::new(),
             mask: OnceLock::new(),
             kept: Mutex::new(kept::Store::new(KEPT_BYTES)),
@@ -994,6 +997,7 @@ impl Gpu {
             used: Vec::new(),
             used_buffers: Vec::new(),
             fields_to_keep: Vec::new(),
+            pictures_to_keep: Vec::new(),
             sent: HashMap::new(),
         }
     }
@@ -1103,6 +1107,9 @@ pub struct Frame<'a> {
     /// Distance fields it makes to keep, by key and bytes. They are kept once it is submitted:
     /// before that their making is only recorded, and a frame that read one would read nothing.
     fields_to_keep: Vec<(String, usize, depth::Distance)>,
+    /// GPU-generated pictures to publish into `gpu.kept` strictly after this frame submits,
+    /// while remaining immediately reusable by later commands within the same frame.
+    pictures_to_keep: Vec<(String, usize, Picture)>,
     /// The footage [`Frame::decoded`] has sent up, each texture with what holds the bytes it was
     /// sent from. Held until the frame is submitted, so that nothing else comes to be where those
     /// bytes are while the frame knows them by it.
@@ -1980,6 +1987,63 @@ impl<'a> Frame<'a> {
         };
         gpu.kept().put(key, bytes, Kept::Picture(picture.clone()));
         picture
+    }
+
+    /// Cache a GPU-rendered [`Picture`] under `key` with queue-ordered publication: hits both
+    /// textures already published in `gpu.kept` and textures made earlier in this same [`Frame`],
+    /// and publishes new repeated textures into `gpu.kept` only after this frame submits.
+    pub fn picture_kept(
+        &mut self,
+        key: &str,
+        make: impl FnOnce(&mut Self) -> Option<Picture>,
+    ) -> Option<Picture> {
+        if let Some((_, _, picture)) = self.pictures_to_keep.iter().find(|(k, ..)| k == key) {
+            return Some(picture.clone());
+        }
+        if let Some(Kept::Picture(picture)) = self.gpu.kept().get(key) {
+            return Some(picture);
+        }
+        let picture = make(self)?;
+        let (w, h) = (picture.w, picture.h);
+        let bytes = (w as usize) * (h as usize) * 16;
+        if !self.gpu.kept().wants(key, bytes) {
+            return Some(picture);
+        }
+        let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kerf-kept"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: WORKING_FORMAT,
+            usage: WORKING_USAGE,
+            view_formats: &[],
+        });
+        self.encoder.copy_texture_to_texture(
+            picture.texture.as_image_copy(),
+            texture.as_image_copy(),
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.release(picture);
+        let view = texture.create_view(&Default::default());
+        let kept = Picture {
+            w,
+            h,
+            texture,
+            view,
+            kept: Some(key.into()),
+        };
+        self.pictures_to_keep
+            .push((key.to_owned(), bytes, kept.clone()));
+        Some(kept)
     }
 
     /// `picture` with every value by `coverage`, one number a pixel.
@@ -2914,6 +2978,11 @@ impl<'a> Frame<'a> {
                 kept.put(&key, bytes, Kept::Distance(distance));
             }
         }
+        for (key, bytes, picture) in self.pictures_to_keep.drain(..) {
+            if kept.get(&key).is_none() {
+                kept.put(&key, bytes, Kept::Picture(picture));
+            }
+        }
         submission
     }
 
@@ -3031,6 +3100,8 @@ mod tests {
             ("mask", include_str!("mask.wgsl")),
             ("flow", include_str!("flow.wgsl")),
             ("flow_splat", include_str!("flow_splat.wgsl")),
+            ("motion_shape", include_str!("motion_shape.wgsl")),
+            ("motion_particles", include_str!("motion_particles.wgsl")),
         ] {
             let kernels = written_for_opencl(source).unwrap_or_else(|why| panic!("{name}: {why}"));
             assert!(kernels > 0, "{name} has no kernel");
