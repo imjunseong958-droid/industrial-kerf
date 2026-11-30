@@ -2193,3 +2193,28 @@ fn ewa_homography(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     textureStore(dst, p, color * u.p2.y);
 }
+
+// Warp Stabilizer Synthesize Edges border fill: composites the already-warped `aux` picture over
+// clamped bilinear samples from the unwarped `src` picture at `inv * (p + 0.5)` wherever
+// `aux.a < 0.999` (exact match to CPU `temporal::warp_stabilizer` framing == 3).
+// p0 = (inv.a, inv.b, inv.c, inv.d), p1 = (inv.e, inv.f, 0, 0).
+@compute @workgroup_size(16, 16)
+fn warp_synthesize_edges(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(dst);
+    if id.x >= size.x || id.y >= size.y {
+        return;
+    }
+    let p = vec2<i32>(id.xy);
+    let warped = textureLoad(aux, p, 0);
+    if warped.a >= 0.999 {
+        textureStore(dst, p, warped);
+        return;
+    }
+    let x = f32(p.x) + 0.5;
+    let y = f32(p.y) + 0.5;
+    let sx = u.p0.x * x + u.p0.z * y + u.p1.x;
+    let sy = u.p0.y * x + u.p0.w * y + u.p1.y;
+    let fill = bilinear_clamped(src, sx, sy);
+    let k = 1.0 - warped.a;
+    textureStore(dst, p, warped + fill * k);
+}

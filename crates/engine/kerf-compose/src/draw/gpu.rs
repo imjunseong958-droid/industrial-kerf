@@ -178,6 +178,12 @@ enum Op {
         effect: kerf_model::Effect,
         at: Time,
     },
+    /// L1-optimal temporal camera warp (`transform.autoreframe`, `distort.warpstabilizer`).
+    TemporalWarp {
+        instance: Box<kerf_fx::video::project::EffectInstance>,
+        at: Time,
+        per_source: f64,
+    },
 }
 
 /// Execution context for GPU ops that sample another track (`TrackMatte`) or another clip moment
@@ -1414,6 +1420,11 @@ impl Drawing {
                     x0,
                     y0,
                     key,
+                }),
+                kerf_fx::picture::OnGpu::TemporalWarp(instance) => ops.push(Op::TemporalWarp {
+                    instance,
+                    at: time,
+                    per_source: shape.per_source,
                 }),
             }
             if ops.len() > before {
@@ -3498,7 +3509,8 @@ impl Drawing {
                 | Op::HeldCorrect(_)
                 | Op::PosterizeTime { .. }
                 | Op::Overlay { .. }
-                | Op::MeshWarp { .. } => dod::DomainOp::FullFrame,
+                | Op::MeshWarp { .. }
+                | Op::TemporalWarp { .. } => dod::DomainOp::FullFrame,
             })
             .collect()
     }
@@ -3957,6 +3969,48 @@ impl Drawing {
                     match data {
                         Some(warp) => frame.warp_mesh(picture, &warp)?,
                         None => picture,
+                    }
+                }
+                Op::TemporalWarp {
+                    instance,
+                    at,
+                    per_source,
+                } => {
+                    if ctx.nested {
+                        picture
+                    } else {
+                        let placed = Placed {
+                            sequence: ctx.sequence,
+                            at: ctx.at,
+                            scale: ctx.scale,
+                            to_output: ctx.to_output,
+                            per_source: *per_source,
+                            env: true,
+                            reach: None,
+                        };
+                        let env = ClipEnv {
+                            drawing: self,
+                            plan: ctx.plan,
+                            placed: &placed,
+                            upto: 0,
+                            working: (picture.w as usize, picture.h as usize),
+                            lift: None,
+                        };
+                        let req = kerf_fx::picture::TemporalResolve {
+                            at: *at,
+                            duration: ctx.plan.clip.duration,
+                            size: (picture.w as usize, picture.h as usize),
+                            per_source: *per_source,
+                            frame_rate: ctx.sequence.rate.fps(),
+                            working: self.working(),
+                            host: &env,
+                        };
+                        match kerf_fx::picture::resolve_temporal_warp(instance, &req) {
+                            Some(plan) => {
+                                video::vfx::gpu::apply_temporal_warp(frame, picture, &plan)?
+                            }
+                            None => picture,
+                        }
                     }
                 }
             };

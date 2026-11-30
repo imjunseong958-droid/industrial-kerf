@@ -17,7 +17,7 @@ pub(crate) use color::cdl;
 mod distort;
 pub mod gpu;
 mod immersive;
-mod temporal;
+pub mod temporal;
 pub(crate) mod text;
 
 #[cfg(test)]

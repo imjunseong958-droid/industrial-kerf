@@ -121,6 +121,7 @@ pub(super) struct Stage {
     pub(super) vr_finish: wgpu::ComputePipeline,
     pub(super) track_matte: wgpu::ComputePipeline,
     pub(super) ewa_homography: wgpu::ComputePipeline,
+    pub(super) warp_synthesize_edges: wgpu::ComputePipeline,
     // Atomic histogram / reduction stage (`hist.wgsl`).
     pub(super) hist_g0: wgpu::BindGroupLayout,
     pub(super) hist_g1: wgpu::BindGroupLayout,
@@ -334,6 +335,7 @@ impl Stage {
                 vr_finish: kernel("vr_finish"),
                 track_matte: kernel("track_matte"),
                 ewa_homography: kernel("ewa_homography"),
+                warp_synthesize_edges: kernel("warp_synthesize_edges"),
                 hist_clear: hpipe(&hist_pl2, "hist_clear"),
                 hist_accum: hpipe(&hist_pl2, "hist_accum"),
                 hist_solve_auto: hpipe(&hist_pl3, "hist_solve_auto"),

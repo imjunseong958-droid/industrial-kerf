@@ -75,6 +75,9 @@ pub enum OnGpu {
         y0: i32,
         key: String,
     },
+    /// L1-optimal temporal camera warp (`transform.autoreframe`, `distort.warpstabilizer`),
+    /// whose trajectory is solved via cached analysis and executed natively on the GPU texture.
+    TemporalWarp(Box<EffectInstance>),
 }
 
 /// An effect of this crate as the GPU runs it, beside how the CPU does: the same effect,
@@ -404,6 +407,9 @@ impl KernelEffect for Carried {
                 },
             );
         }
+        if matches!(instance.effect.as_str(), "auto_reframe" | "warp_stabilizer") {
+            return Some(OnGpu::TemporalWarp(Box::new(instance)));
+        }
         // One that reads the clip's other frames reads them on the CPU.
         if vfx::is_temporal(&instance.effect) {
             return None;
@@ -494,5 +500,100 @@ impl FxEnv for Env<'_> {
 
     fn clip_key(&self) -> u64 {
         self.host.clip_key()
+    }
+}
+
+/// Host context needed to resolve a cached L1-optimal GPU warp for `transform.autoreframe` or
+/// `distort.warpstabilizer`.
+pub struct TemporalResolve<'a> {
+    pub at: Time,
+    pub duration: Time,
+    pub size: (usize, usize),
+    pub per_source: f64,
+    pub frame_rate: f64,
+    pub working: kerf_color::WorkingSpace,
+    pub host: &'a dyn EffectHost,
+}
+
+struct TemporalHostEnv<'a>(&'a TemporalResolve<'a>);
+
+impl FxEnv for TemporalHostEnv<'_> {
+    fn frame(&self, _: f64, _: &EffectInstance) -> Option<Image> {
+        None
+    }
+
+    fn source_frame(&self, dt: f64, scale: f32) -> Option<Image> {
+        self.0
+            .host
+            .source_at(self.0.at + Time::from_seconds(dt)?, scale)
+    }
+
+    fn track(&self, _: usize) -> Option<Image> {
+        None
+    }
+
+    fn layer_to_output(&self) -> Affine {
+        self.0.host.to_output()
+    }
+
+    fn clip_seconds(&self) -> f64 {
+        self.0.duration.seconds()
+    }
+
+    fn clip_offset(&self) -> f64 {
+        self.0.at.seconds()
+    }
+
+    fn frame_rate(&self) -> f64 {
+        self.0.frame_rate
+    }
+
+    fn media_timecode(&self) -> String {
+        String::new()
+    }
+
+    fn file_name(&self) -> String {
+        String::new()
+    }
+
+    fn sequence_name(&self) -> String {
+        self.0.host.sequence_name()
+    }
+
+    fn sequence_size(&self) -> (u32, u32) {
+        self.0.host.sequence_size()
+    }
+
+    fn source_size(&self) -> (u32, u32) {
+        self.0.host.source_size()
+    }
+
+    fn clip_key(&self) -> u64 {
+        self.0.host.clip_key()
+    }
+}
+
+/// Resolve the cached L1-optimal geometric warp for `auto_reframe` or `warp_stabilizer` so the
+/// GPU pipeline executes the exact same transform and border mode as the CPU path.
+pub fn resolve_temporal_warp(
+    instance: &EffectInstance,
+    req: &TemporalResolve<'_>,
+) -> Option<vfx::temporal::TemporalWarp> {
+    let env = TemporalHostEnv(req);
+    let cx = crate::video::effects::FxCtx {
+        t: crate::video::tick::Tick(req.at.flicks()),
+        seconds: req.at.seconds(),
+        timecode: "",
+        clip_name: "",
+        px_scale: req.per_source as f32,
+        project: None,
+        env: Some(&env),
+        frame_rate: req.frame_rate,
+        working: req.working,
+    };
+    match instance.effect.as_str() {
+        "auto_reframe" => vfx::temporal::auto_reframe_plan(req.size, instance, &cx, None),
+        "warp_stabilizer" => vfx::temporal::warp_stabilizer_plan(req.size, instance, &cx),
+        _ => None,
     }
 }
