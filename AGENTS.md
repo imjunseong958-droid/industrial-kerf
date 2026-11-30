@@ -1,4 +1,4 @@
-<!-- BEGIN lim_agent [automerge,theory=imjunseong958-droid/lim_agent]: managed by lim.sh (replaced on update). Put repo-specific rules below the END line. -->
+<!-- BEGIN lim_agent [automerge,theory]: managed by lim.sh (replaced on update). Put repo-specific rules below the END line. -->
 ## Verification
 
 1. Done means you ran the change once the way a user would (the CLI with real arguments, the changed endpoint, the changed page) and saw it do what the task asked. Passing unit tests alone is not done.
@@ -39,10 +39,10 @@
 2. Ground any adopted theory: state its key assumptions, check whether they hold in the real system, and verify the concrete gain by running it (Verification 1).
 3. Push the solution as far as current theory allows. If an exact formulation is unavailable or intractable, ship a principled approximation whenever it produces a measurable gain, and state the approximation gap and limits in your reply or PR.
 4. Record an open problem only when you hit a genuine theoretical frontier that current math, physics, or domain theory cannot yet close — an unproven guarantee, missing tractable formulation, or foundational limit that blocks going further. Never log bugs, tuning issues, engineering or compute constraints, or gaps you have not checked against existing theory.
-5. Open-problem filing is strictly write-only: never list, read, or search existing open problems during normal tasks (`gh issue list`, `gh issue view`, `gh search issues`) so unrelated problems do not pollute context. Duplicate filings are fine — frequency signals priority and is triaged separately.
-6. File genuine open problems to `imjunseong958-droid/lim_agent` with a single command (keep the formulation self-contained and abstract; omit secrets, customer data, and unnecessary proprietary internals):
+5. Open-problem filing is strictly write-only: never list, read, or search existing `[Open Problem]` issues during normal tasks so unrelated problems do not pollute context (ordinary issues are unaffected). Duplicate filings are fine — frequency signals priority and is triaged separately.
+6. File genuine open problems to this repo's GitHub Issues with a single command (keep the formulation self-contained and abstract; omit secrets, customer data, and unnecessary proprietary internals):
    ```bash
-   gh issue create -R imjunseong958-droid/lim_agent --title "[Open Problem] <domain>: <concise title>" --body-file - <<'EOF'
+   gh issue create --title "[Open Problem] <domain>: <concise title>" --body-file - <<'EOF'
    ## Problem
    <Formal statement of what must be solved and the discipline (math, physics, etc.).>
 
@@ -56,7 +56,7 @@
    <Concrete mathematical/physical properties, bounds, or invariants a valid solution must satisfy.>
    EOF
    ```
-   Cite the created issue URL in your reply or PR. If `gh issue create` fails (offline, missing `gh`, or no write access), do not create a new repo doc file; include the formatted entry and command in your reply or PR instead.
+   Cite the created issue URL in your reply or PR. If `gh issue create` is refused (some cloud agent sessions allow only the REST API), send the same title and body with `gh api repos/{owner}/{repo}/issues -f title="<title>" -F body=@-`. If no issue can be created (offline, missing `gh`, or no write access), do not create a new repo doc file; include the formatted entry and command in your reply or PR instead.
 
 ## Autonomous PRs and merging
 
