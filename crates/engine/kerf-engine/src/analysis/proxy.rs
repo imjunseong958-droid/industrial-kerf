@@ -1346,18 +1346,24 @@ pub struct TrustReport {
 }
 
 /// Write a greyscale epistemic precision trust video (`guide_trust`) comparing proxy silhouettes
-/// (`Pass::Ids`) of `clips` against a source matte video (`matte_path`) at the sequence's own size
-/// and rate.
-pub fn write_epistemic_trust_video(
+/// (`Pass::Ids`) of `clips` against in-memory target silhouette masks (`source_frames`) at `size`
+/// and the sequence's own frame rate.
+pub fn write_epistemic_trust_from_masks(
     project: &Project,
     sequence: Option<&str>,
     clips: &[String],
-    matte_path: &Path,
+    source_frames: &[(Time, BinaryMask)],
+    size: (u32, u32),
     out_path: &Path,
 ) -> Result<TrustReport> {
     use std::io::Write as _;
     use std::process::Stdio;
 
+    if source_frames.is_empty() {
+        return Err(EngineError::msg(
+            "write_epistemic_trust_from_masks requires at least one frame",
+        ));
+    }
     let seq = crate::program::program_sequence(project, sequence)?;
     let fps = sequence_fps(seq.rate);
     let comp = Compositor::new(
@@ -1378,25 +1384,7 @@ pub fn write_epistemic_trust_video(
             seq.id
         )));
     }
-    let size = (seq.width.max(2) & !1, seq.height.max(2) & !1);
-    let ends = seq.duration();
-
-    let mut source_frames: Vec<(Time, BinaryMask)> = Vec::new();
-    crate::media::index::small_grey_frames(matte_path, fps, size, |seconds, grey| {
-        if let Some(at) = Time::from_seconds(seconds).filter(|at| *at < ends) {
-            source_frames.push((
-                at,
-                BinaryMask::from_grey(size.0 as usize, size.1 as usize, grey, 128),
-            ));
-        }
-    })?;
-    if source_frames.is_empty() {
-        return Err(EngineError::msg(format!(
-            "`{}` has no frames within sequence `{}`",
-            matte_path.display(),
-            seq.id
-        )));
-    }
+    let size = (size.0.max(2) & !1, size.1.max(2) & !1);
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1442,26 +1430,18 @@ pub fn write_epistemic_trust_video(
     let mut bg = 0u64;
     let scale = f64::from(size.1) / f64::from(seq.height.max(1));
 
-    for (at, src_mask) in &source_frames {
+    for (at, raw_src) in source_frames {
+        let resized_src;
+        let src_mask = if raw_src.width != size.0 as usize || raw_src.height != size.1 as usize {
+            resized_src = resize_binary_mask(raw_src, size.0 as usize, size.1 as usize);
+            &resized_src
+        } else {
+            raw_src
+        };
         let ids = comp.frame(*at, scale);
         let mut proxy_mask = BinaryMask::from_ids(&ids, &colors);
-        // Guard against 1px rounding differences when height was odd.
         if proxy_mask.width != src_mask.width || proxy_mask.height != src_mask.height {
-            let mut resized = vec![false; src_mask.width * src_mask.height];
-            for y in 0..src_mask.height {
-                let sy = (y * proxy_mask.height / src_mask.height.max(1))
-                    .min(proxy_mask.height.saturating_sub(1));
-                for x in 0..src_mask.width {
-                    let sx = (x * proxy_mask.width / src_mask.width.max(1))
-                        .min(proxy_mask.width.saturating_sub(1));
-                    resized[y * src_mask.width + x] = proxy_mask.fg[sy * proxy_mask.width + sx];
-                }
-            }
-            proxy_mask = BinaryMask {
-                width: src_mask.width,
-                height: src_mask.height,
-                fg: resized,
-            };
+            proxy_mask = resize_binary_mask(&proxy_mask, src_mask.width, src_mask.height);
         }
         let trust = epistemic_trust(&proxy_mask, src_mask);
         for &v in &trust {
@@ -1490,6 +1470,56 @@ pub fn write_epistemic_trust_video(
         boundary_share: round4(boundary as f64 / total),
         bg_share: round4(bg as f64 / total),
     })
+}
+
+fn resize_binary_mask(mask: &BinaryMask, width: usize, height: usize) -> BinaryMask {
+    let mut resized = vec![false; width * height];
+    for y in 0..height {
+        let sy = (y * mask.height / height.max(1)).min(mask.height.saturating_sub(1));
+        for x in 0..width {
+            let sx = (x * mask.width / width.max(1)).min(mask.width.saturating_sub(1));
+            resized[y * width + x] = mask.fg[sy * mask.width + sx];
+        }
+    }
+    BinaryMask {
+        width,
+        height,
+        fg: resized,
+    }
+}
+
+/// Write a greyscale epistemic precision trust video (`guide_trust`) comparing proxy silhouettes
+/// (`Pass::Ids`) of `clips` against a source matte video (`matte_path`) at the sequence's own size
+/// and rate.
+pub fn write_epistemic_trust_video(
+    project: &Project,
+    sequence: Option<&str>,
+    clips: &[String],
+    matte_path: &Path,
+    out_path: &Path,
+) -> Result<TrustReport> {
+    let seq = crate::program::program_sequence(project, sequence)?;
+    let fps = sequence_fps(seq.rate);
+    let size = (seq.width.max(2) & !1, seq.height.max(2) & !1);
+    let ends = seq.duration();
+
+    let mut source_frames: Vec<(Time, BinaryMask)> = Vec::new();
+    crate::media::index::small_grey_frames(matte_path, fps, size, |seconds, grey| {
+        if let Some(at) = Time::from_seconds(seconds).filter(|at| *at < ends) {
+            source_frames.push((
+                at,
+                BinaryMask::from_grey(size.0 as usize, size.1 as usize, grey, 128),
+            ));
+        }
+    })?;
+    if source_frames.is_empty() {
+        return Err(EngineError::msg(format!(
+            "`{}` has no frames within sequence `{}`",
+            matte_path.display(),
+            seq.id
+        )));
+    }
+    write_epistemic_trust_from_masks(project, sequence, clips, &source_frames, size, out_path)
 }
 
 /// Helper: resolve sequence frame rate as rounded integer fps.
@@ -2417,6 +2447,838 @@ pub fn fit_proxy_track_video(
     fit_proxy_track_masks(project, sequence, clip_id, &chosen, num_knots, scale, 220)
 }
 
+// ------------------------------------------------------------------ Zero-Model Horizon, Matte & AutoBlock
+
+/// Projective horizon & implied camera tilt estimated directly from an RGB(A) frame via
+/// structure-tensor receding-line duality in $\mathbb{P}^{2*}$ with zero external ML models.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HorizonEstimate {
+    /// Normalized vertical image coordinate of the horizon (`0.0` top .. `1.0` bottom).
+    pub v: f64,
+    /// Implied Kerf camera tilt in degrees (`+` pitches up, moving horizon below `0.5`).
+    pub tilt_deg: f64,
+    /// Confidence in `0.0..=1.0` based on vanishing-pair agreement around the Huber mode.
+    pub confidence: f64,
+    /// Number of oblique receding-line pairs contributing votes.
+    pub pairs: usize,
+    /// Suggested ground plane height (`groundY`) for [`lift_ground_track`].
+    pub suggested_ground_y: f64,
+}
+
+/// Estimate the projective horizon line and implied Kerf camera tilt from an RGBA frame using
+/// Scharr 2D structure-tensor edgelets and robust $\mathbb{P}^{2*}$ vanishing-line voting.
+pub fn estimate_horizon_from_rgba(
+    width: usize,
+    height: usize,
+    rgba: &[u8],
+    fov_deg: f64,
+) -> HorizonEstimate {
+    let fallback = HorizonEstimate {
+        v: 0.5,
+        tilt_deg: 0.0,
+        confidence: 0.0,
+        pairs: 0,
+        suggested_ground_y: 0.55,
+    };
+    if width < 12 || height < 12 || rgba.len() < width * height * 4 {
+        return fallback;
+    }
+
+    // 1. Convert RGBA to luma [0, 1].
+    let mut luma = vec![0.0f64; width * height];
+    for (dst, px) in luma.iter_mut().zip(rgba.as_chunks::<4>().0.iter()) {
+        *dst = (0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2]))
+            / 255.0;
+    }
+
+    // 2. Rotation-isotropic 3x3 Scharr gradients.
+    let mut gx = vec![0.0f64; width * height];
+    let mut gy = vec![0.0f64; width * height];
+    for y in 1..height - 1 {
+        let rm = (y - 1) * width;
+        let r0 = y * width;
+        let rp = (y + 1) * width;
+        for x in 1..width - 1 {
+            let xm = x - 1;
+            let xp = x + 1;
+            gx[r0 + x] = (-3.0 * luma[rm + xm] + 3.0 * luma[rm + xp] - 10.0 * luma[r0 + xm]
+                + 10.0 * luma[r0 + xp]
+                - 3.0 * luma[rp + xm]
+                + 3.0 * luma[rp + xp])
+                / 32.0;
+            gy[r0 + x] = (-3.0 * luma[rm + xm] - 10.0 * luma[rm + x] - 3.0 * luma[rm + xp]
+                + 3.0 * luma[rp + xm]
+                + 10.0 * luma[rp + x]
+                + 3.0 * luma[rp + xp])
+                / 32.0;
+        }
+    }
+
+    // 3. 5x5 structure-tensor edgelets, spatially cell-deduplicated into left/right receding bundles.
+    #[derive(Clone, Copy)]
+    struct Edgelet {
+        nx: f64,
+        ny: f64,
+        c: f64, // nx * x + ny * y + c = 0 in pixel space
+        score: f64,
+        cell: usize,
+    }
+
+    let step = (width.min(height) / 64).clamp(2, 5);
+    let cell_sz = (width.min(height) / 20).max(4);
+    let cells_x = width / cell_sz + 1;
+
+    let mut left_raw = Vec::new();
+    let mut right_raw = Vec::new();
+    for y in (3..height - 3).step_by(step) {
+        for x in (3..width - 3).step_by(step) {
+            let (mut jxx, mut jxy, mut jyy) = (0.0, 0.0, 0.0);
+            for dy in -2isize..=2 {
+                let row = ((y as isize + dy) as usize) * width;
+                for dx in -2isize..=2 {
+                    let idx = row + (x as isize + dx) as usize;
+                    let ix = gx[idx];
+                    let iy = gy[idx];
+                    jxx += ix * ix;
+                    jxy += ix * iy;
+                    jyy += iy * iy;
+                }
+            }
+            let tr = jxx + jyy;
+            let diff = jxx - jyy;
+            let disc = (diff * diff + 4.0 * jxy * jxy).sqrt();
+            let lam1 = 0.5 * (tr + disc);
+            let lam2 = 0.5 * (tr - disc).max(0.0);
+            if lam1 < 0.0025 {
+                continue;
+            }
+            let coh = (lam1 - lam2) / (lam1 + lam2 + 1e-12);
+            if coh < 0.65 {
+                continue;
+            }
+            let theta = 0.5 * (2.0 * jxy).atan2(diff);
+            let (mut nx, mut ny) = (theta.cos(), theta.sin());
+            if ny < 0.0 {
+                nx = -nx;
+                ny = -ny;
+            }
+            // Keep oblique perspective lines (exclude near-vertical & near-horizontal).
+            if nx.abs() < 0.14 || ny < 0.14 || nx.abs() > 0.97 {
+                continue;
+            }
+            let px = x as f64 + 0.5;
+            let py = y as f64 + 0.5;
+            let e = Edgelet {
+                nx,
+                ny,
+                c: -(nx * px + ny * py),
+                score: lam1.sqrt() * coh,
+                cell: (y / cell_sz) * cells_x + (x / cell_sz),
+            };
+            if nx > 0.0 {
+                left_raw.push(e);
+            } else {
+                right_raw.push(e);
+            }
+        }
+    }
+
+    let select_bundle = |mut raw: Vec<Edgelet>| -> Vec<Edgelet> {
+        raw.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let mut seen = std::collections::HashSet::new();
+        let mut kept = Vec::with_capacity(72);
+        for e in raw {
+            if seen.insert(e.cell) {
+                kept.push(e);
+                if kept.len() >= 72 {
+                    break;
+                }
+            }
+        }
+        kept
+    };
+    let left = select_bundle(left_raw);
+    let right = select_bundle(right_raw);
+    if left.is_empty() || right.is_empty() {
+        return fallback;
+    }
+
+    // 4. Pairwise projective intersections v = l_i x l_j in P^2.
+    let w_f = width as f64;
+    let h_f = height as f64;
+    let mut votes: Vec<(f64, f64)> = Vec::with_capacity(left.len() * right.len());
+    let mut total_w = 0.0;
+    for a in &left {
+        for b in &right {
+            let vz = a.nx * b.ny - a.ny * b.nx;
+            if vz.abs() < 0.18 {
+                continue;
+            }
+            let vx = a.ny * b.c - a.c * b.ny;
+            let vy = a.c * b.nx - a.nx * b.c;
+            let x_n = (vx / vz) / w_f;
+            let y_n = (vy / vz) / h_f;
+            if !(0.05..=0.95).contains(&y_n) || !(-0.5..=1.5).contains(&x_n) {
+                continue;
+            }
+            let wt = a.score * b.score * vz.abs();
+            votes.push((y_n, wt));
+            total_w += wt;
+        }
+    }
+    if votes.len() < 6 || total_w <= 1e-12 {
+        return fallback;
+    }
+
+    // 5. Smooth Gaussian Parzen KDE mode over y in [0.05, 0.95], refined with 4-iter Huber M-estimator.
+    let mut best_y = 0.5;
+    let mut best_density = -1.0;
+    let inv_2sig2 = 1.0 / (2.0 * 0.025 * 0.025);
+    for bin in 5..=95 {
+        let y_cand = bin as f64 / 100.0;
+        let mut dens = 0.0;
+        for &(yv, wt) in &votes {
+            let d = yv - y_cand;
+            dens += wt * (-d * d * inv_2sig2).exp();
+        }
+        if dens > best_density {
+            best_density = dens;
+            best_y = y_cand;
+        }
+    }
+    let delta = 0.04;
+    let mut v_h = best_y;
+    for _ in 0..4 {
+        let (mut num, mut den) = (0.0, 0.0);
+        for &(yv, wt) in &votes {
+            let r = (yv - v_h).abs();
+            if r > 0.16 {
+                continue;
+            }
+            let huber = if r <= delta { 1.0 } else { delta / r };
+            let eff = wt * huber;
+            num += eff * yv;
+            den += eff;
+        }
+        if den > 1e-12 {
+            v_h = (num / den).clamp(0.05, 0.95);
+        }
+    }
+
+    let inlier_w: f64 = votes
+        .iter()
+        .filter(|&&(yv, _)| (yv - v_h).abs() <= 0.06)
+        .map(|&(_, wt)| wt)
+        .sum();
+    let count_factor = (votes.len() as f64 / 24.0).min(1.0);
+    let confidence = ((inlier_w / total_w) * count_factor).clamp(0.0, 1.0);
+    if confidence < 0.12 {
+        return HorizonEstimate {
+            v: 0.5,
+            tilt_deg: 0.0,
+            confidence: round4(confidence),
+            pairs: votes.len(),
+            suggested_ground_y: 0.55,
+        };
+    }
+
+    let fov = fov_deg.clamp(5.0, 170.0).to_radians();
+    let tilt_deg = (2.0 * (v_h - 0.5) * (0.5 * fov).tan()).atan().to_degrees();
+    HorizonEstimate {
+        v: round4(v_h),
+        tilt_deg: round4(tilt_deg),
+        confidence: round4(confidence),
+        pairs: votes.len(),
+        suggested_ground_y: 0.55,
+    }
+}
+
+/// Estimate the projective horizon line of a sequence's frame at `at` with zero external ML models.
+pub fn estimate_sequence_horizon(
+    project: &Project,
+    sequence: Option<&str>,
+    at: Time,
+) -> Result<HorizonEstimate> {
+    let seq = crate::program::program_sequence(project, sequence)?;
+    let scale = (320.0 / f64::from(seq.width.max(1))).min(1.0);
+    let comp = Compositor::new(
+        project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            sequence: Some(seq.id.to_string()),
+            ..ComposeOptions::default()
+        },
+    )?;
+    let frame = comp.frame(at, scale);
+    let fov = seq
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .find(|c| matches!(&c.content, Content::Generator { fx, .. } if fx == "camera"))
+        .map_or(39.597_75, |c| {
+            static_num(c, "fov", c.time_at(at), 39.597_75)
+        });
+    Ok(estimate_horizon_from_rgba(
+        frame.width as usize,
+        frame.height as usize,
+        &frame.rgba,
+        fov,
+    ))
+}
+
+/// Exact scanline even-odd rasterization of a normalized closed polygon (`[x, y] in 0..=1`) into a
+/// [`BinaryMask`] of dimensions `(width, height)`.
+pub fn rasterize_outline_mask(width: usize, height: usize, outline: &[[f64; 2]]) -> BinaryMask {
+    let mut fg = vec![false; width * height];
+    let n = outline.len();
+    if n < 3 || width == 0 || height == 0 {
+        return BinaryMask { width, height, fg };
+    }
+    let wf = width as f64;
+    let hf = height as f64;
+    let mut xs = Vec::with_capacity(n);
+    for row in 0..height {
+        let py = (row as f64 + 0.5) / hf;
+        xs.clear();
+        for i in 0..n {
+            let a = outline[i];
+            let b = outline[(i + 1) % n];
+            let (y0, y1) = (a[1], b[1]);
+            if (y0 <= py && y1 > py) || (y1 <= py && y0 > py) {
+                let t = (py - y0) / (y1 - y0);
+                xs.push(a[0] + t * (b[0] - a[0]));
+            }
+        }
+        if xs.len() < 2 {
+            continue;
+        }
+        xs.sort_by(f64::total_cmp);
+        let base = row * width;
+        for pair in xs.as_chunks::<2>().0 {
+            let x_lo = (pair[0] * wf - 0.5).ceil().max(0.0) as usize;
+            let x_hi = ((pair[1] * wf - 0.5).floor() + 1.0).clamp(0.0, wf) as usize;
+            for col in x_lo..x_hi.min(width) {
+                fg[base + col] = true;
+            }
+        }
+    }
+    BinaryMask { width, height, fg }
+}
+
+/// Extract per-frame foot-contact [`TrackObservation`]s (`u`, `v`, `height_share`) from zero-model
+/// tracked object outlines (`kerf_track::follow_object`).
+pub fn observations_from_outlines(
+    first_frame: i64,
+    outlines: &[Vec<[f64; 2]>],
+) -> Vec<TrackObservation> {
+    let mut out = Vec::with_capacity(outlines.len());
+    for (idx, poly) in outlines.iter().enumerate() {
+        if poly.len() < 3 {
+            continue;
+        }
+        let (mut x_min, mut x_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut y_min, mut y_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &[x, y] in poly {
+            x_min = x_min.min(x);
+            x_max = x_max.max(x);
+            y_min = y_min.min(y);
+            y_max = y_max.max(y);
+        }
+        let span_y = (y_max - y_min).clamp(0.03, 0.95);
+        // Bottom 15% vertex band approximates the actual foot/wheel contact X.
+        let band = y_max - 0.15 * span_y;
+        let (mut sum_x, mut cnt) = (0.0, 0usize);
+        for &[x, y] in poly {
+            if y >= band {
+                sum_x += x;
+                cnt += 1;
+            }
+        }
+        let u = if cnt > 0 {
+            (sum_x / cnt as f64).clamp(0.0, 1.0)
+        } else {
+            (0.5 * (x_min + x_max)).clamp(0.0, 1.0)
+        };
+        out.push(TrackObservation {
+            frame: first_frame + idx as i64,
+            u,
+            v: y_max.clamp(0.0, 1.0),
+            height_share: Some(span_y),
+        });
+    }
+    out
+}
+
+/// Write a sequence of binary silhouette masks as a crisp greyscale H.264 matte video (`0` / `255`).
+pub fn write_grey_masks_video(masks: &[BinaryMask], fps: u32, out_path: &Path) -> Result<()> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let Some(first) = masks.first() else {
+        return Err(EngineError::msg(
+            "write_grey_masks_video requires at least one mask",
+        ));
+    };
+    let size = (
+        (first.width as u32).max(2) & !1,
+        (first.height as u32).max(2) & !1,
+    );
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut cmd =
+        crate::process::ffmpeg::hidden_command(crate::process::ffmpeg::resolve_ffmpeg_bin());
+    cmd.args([
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "gray",
+        "-s",
+        &format!("{}x{}", size.0, size.1),
+        "-r",
+        &fps.max(1).to_string(),
+        "-i",
+        "-",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-crf",
+        "18",
+    ])
+    .arg(out_path)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    let mut child = kerf_sidecar::Sidecar::start_uncancellable(&mut cmd)?;
+    let stderr_handle = crate::process::sidecar::drain_stderr(child.stderr.take());
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| EngineError::msg("ffmpeg stdin unavailable for matte video"))?;
+    let mut buf = vec![0u8; size.0 as usize * size.1 as usize];
+    for mask in masks {
+        let m_resized;
+        let src = if mask.width != size.0 as usize || mask.height != size.1 as usize {
+            m_resized = resize_binary_mask(mask, size.0 as usize, size.1 as usize);
+            &m_resized
+        } else {
+            mask
+        };
+        for (dst, &fg) in buf.iter_mut().zip(&src.fg) {
+            *dst = if fg { 255 } else { 0 };
+        }
+        stdin.write_all(&buf)?;
+    }
+    drop(stdin);
+    let status = child.wait()?;
+    let msg = stderr_handle.join().unwrap_or_default();
+    if !status.success() {
+        return Err(EngineError::msg(format!(
+            "ffmpeg failed writing matte video `{}`: {}",
+            out_path.display(),
+            msg.trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Parameters for one-shot zero-model video-to-3D-proxy sketching ([`auto_block_proxy`]).
+pub struct AutoBlockSpec<'a> {
+    /// Target coarse 3D proxy primitive kind (`"car"`, `"human"`, `"box"`, or `"room"`).
+    pub kind: &'a str,
+    /// Clip ID to assign to the emitted proxy clip.
+    pub clip_id: &'a str,
+    /// Zero-model object segmentation hints (`box`, `inside`, `outside`) on the first frame.
+    pub hints: kerf_track::Hints,
+    /// Start and end range in sequence time.
+    pub from: Time,
+    pub to: Time,
+    /// Optional explicit ground plane height (`None` uses horizon-suggested `groundY`).
+    pub ground_y: Option<f64>,
+    /// Anisotropic bundle-adjustment smoothness weight for 2D->3D lifting.
+    pub smooth: f64,
+    /// Control knot count for multi-knot Bilevel silhouette refinement (`2..=6`).
+    pub knots: usize,
+    /// Whether to run dynamic Bilevel silhouette refinement after lifting.
+    pub refine: bool,
+    /// Whether to prepend a 1-line `kind=room` background enclosure to the generated script.
+    pub add_room: bool,
+    /// Optional output path to write the zero-model tracked `matte.mp4`.
+    pub matte_out: Option<&'a Path>,
+    /// Optional output path to write the epistemic `trust.mp4`.
+    pub trust_out: Option<&'a Path>,
+}
+
+/// Result of one-shot zero-model video-to-3D-proxy sketching ([`auto_block_proxy`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutoBlockReport {
+    pub clip: String,
+    pub kind: String,
+    pub tracked_frames: usize,
+    pub lost_at: Option<i64>,
+    pub horizon: HorizonEstimate,
+    pub lift: LiftResult,
+    pub fit: Option<FitTrackResult>,
+    pub trust: Option<TrustReport>,
+    pub elapsed_ms: u64,
+    /// Ready-to-execute Kerf edit script creating the track, proxy clip, and 3D trajectory.
+    pub script: String,
+}
+
+fn proxy_kind_defaults(kind: &str) -> (&'static str, [f64; 3], &'static str, Option<&'static str>) {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "car" | "vehicle" | "sedan" => ("car", [0.85, 0.45, 1.55], "#b82c24", None),
+        "human" | "person" | "walker" | "character" => {
+            ("human", [0.38, 0.95, 0.28], "#2668b8", Some("walk"))
+        }
+        "room" | "interior" => ("room", [6.0, 3.2, 6.0], "#3b424c", None),
+        _ => ("box", [0.60, 0.60, 0.60], "#888888", None),
+    }
+}
+
+/// One-shot zero-model video-to-3D-proxy pipeline:
+/// 1. Estimates horizon & camera tilt on Frame 0 via structure-tensor $\mathbb{P}^{2*}$ duality.
+/// 2. Tracks subject silhouettes across `from..=to` via `kerf_track::follow_object` (zero ML).
+/// 3. Optionally rasterizes `matte.mp4` directly from the tracked polygons.
+/// 4. Extracts foot contacts and lifts a smooth 3D trajectory via Anisotropic Projective Bundle
+///    Adjustment (`lift_ground_track`).
+/// 5. Optionally refines the placed `kind=` coarse 3D proxy against the tracked silhouettes via
+///    dynamic multi-knot Bilevel optimization (`fit_proxy_track_masks`) and writes `trust.mp4`.
+/// 6. Emits a complete ready-to-run Kerf edit script.
+pub fn auto_block_proxy(
+    project: &Project,
+    sequence: Option<&str>,
+    spec: &AutoBlockSpec<'_>,
+) -> Result<AutoBlockReport> {
+    let started = Instant::now();
+    let seq = crate::program::program_sequence(project, sequence)?;
+    let seq_id = seq.id.as_str();
+    let rate = seq.rate;
+    let duration = seq.duration();
+    let frame_ticks = rate.frame_duration().flicks().max(1);
+    let first_f = spec.from.flicks().div_euclid(frame_ticks).max(0);
+    let span_f = ((spec.to.flicks() - spec.from.flicks()).div_euclid(frame_ticks))
+        .clamp(1, MOST_FRAMES as i64 * 4);
+    let frame_count = (span_f + 1) as usize;
+
+    // 1. Decode sequence frames once at analysis resolution (`<= 640px` wide).
+    let scale = (640.0 / f64::from(seq.width.max(1))).min(1.0);
+    let drawer = crate::render::still::drawer(project, Some(seq_id))?;
+    let mut decoded: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(frame_count);
+    for idx in 0..frame_count {
+        let at = rate.time_of(first_f + idx as i64);
+        let clamped = if at >= duration { spec.to } else { at };
+        let fr = drawer.frame(clamped, scale);
+        decoded.push((fr.width as usize, fr.height as usize, fr.rgba));
+    }
+    let Some((fw, fh, first_rgba)) = decoded.first() else {
+        return Err(EngineError::msg("auto_block_proxy decoded zero frames"));
+    };
+
+    // 2. Estimate projective horizon on Frame 0.
+    let fov = seq
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .find(|c| matches!(&c.content, Content::Generator { fx, .. } if fx == "camera"))
+        .map_or(39.597_75, |c| {
+            static_num(c, "fov", c.time_at(spec.from), 39.597_75)
+        });
+    let horizon = estimate_horizon_from_rgba(*fw, *fh, first_rgba, fov);
+    let ground_y = spec.ground_y.unwrap_or(horizon.suggested_ground_y);
+
+    // 3. Zero-model GraphCut + GrabCut + Video SnapCut object tracking across the decoded frames.
+    let followed =
+        kerf_track::follow_object(frame_count, &spec.hints, |idx| decoded.get(idx).cloned());
+    if followed.outlines.is_empty() {
+        return Err(EngineError::msg(
+            "auto_block_proxy could not segment the subject on the first frame; adjust `box` or `inside`/`outside`",
+        ));
+    }
+
+    // 4. Optional full-size matte video written straight from tracked outlines (zero ML models).
+    let fps = sequence_fps(rate);
+    let out_size = (seq.width.max(2) & !1, seq.height.max(2) & !1);
+    if let Some(matte_path) = spec.matte_out {
+        let matte_masks: Vec<BinaryMask> = followed
+            .outlines
+            .iter()
+            .map(|poly| rasterize_outline_mask(out_size.0 as usize, out_size.1 as usize, poly))
+            .collect();
+        write_grey_masks_video(&matte_masks, fps, matte_path)?;
+    }
+
+    // 5. Extract foot contacts and lift 2D -> 3D trajectory via Anisotropic Projective BA.
+    let (canonical_kind, [def_w, def_h, def_l], color, anim) = proxy_kind_defaults(spec.kind);
+    let observations = observations_from_outlines(first_f, &followed.outlines);
+    if observations.is_empty() {
+        return Err(EngineError::msg(
+            "auto_block_proxy found no valid object outlines to lift",
+        ));
+    }
+    let lift = lift_ground_track(
+        project,
+        Some(seq_id),
+        spec.clip_id,
+        &observations,
+        ground_y,
+        spec.smooth,
+        def_h,
+    )?;
+
+    // 6. Build lightweight proxy-only scratch project (camera + new 3D proxy clip) for fast Bilevel
+    // refinement and epistemic trust video writing without decoding source video frames.
+    let mut scratch = project.clone();
+    let clip_id_valid = Id::new(spec.clip_id)
+        .map_err(|e| EngineError::msg(format!("invalid clip id `{}`: {e}", spec.clip_id)))?;
+    let clip_start = rate.time_of(first_f);
+    let clip_dur = rate.time_of(followed.outlines.len().max(1) as i64);
+    let init_scale = (lift.estimated_height / def_h.max(0.05)).clamp(0.15, 6.0);
+
+    let mut proxy_clip = Clip::new(
+        clip_id_valid,
+        Content::Generator {
+            fx: Id::new("mesh").expect("valid id"),
+            version: 1,
+            params: {
+                let mut p = std::collections::BTreeMap::new();
+                p.insert(
+                    "kind".to_owned(),
+                    Param::Static(Value::Text(canonical_kind.to_owned())),
+                );
+                p.insert("width".to_owned(), Param::Static(Value::Number(def_w)));
+                p.insert("height".to_owned(), Param::Static(Value::Number(def_h)));
+                p.insert("length".to_owned(), Param::Static(Value::Number(def_l)));
+                p.insert(
+                    "color".to_owned(),
+                    Param::Static(Value::Text(color.to_owned())),
+                );
+                if let Some(a) = anim {
+                    p.insert(
+                        "animation".to_owned(),
+                        Param::Static(Value::Text(a.to_owned())),
+                    );
+                }
+                p
+            },
+        },
+        clip_start,
+        clip_dur,
+    );
+    let lift_times: Vec<Time> = lift.points.iter().map(|p| rate.time_of(p.frame)).collect();
+    let lift_xs: Vec<f64> = lift.points.iter().map(|p| p.x).collect();
+    let lift_zs: Vec<f64> = lift.points.iter().map(|p| p.z).collect();
+    let lift_rots: Vec<f64> = lift.points.iter().map(|p| p.rotate_y).collect();
+    let lift_y = lift.points.first().map_or(ground_y - 0.5 * def_h, |p| p.y);
+    let x_param = Param::Animated(
+        lift_times
+            .iter()
+            .zip(&lift_xs)
+            .map(|(&t, &v)| Keyframe {
+                at: proxy_clip.time_at(t),
+                value: Value::Number(v),
+                interp: Interp::Linear,
+            })
+            .collect(),
+    );
+    let z_param = Param::Animated(
+        lift_times
+            .iter()
+            .zip(&lift_zs)
+            .map(|(&t, &v)| Keyframe {
+                at: proxy_clip.time_at(t),
+                value: Value::Number(v),
+                interp: Interp::Linear,
+            })
+            .collect(),
+    );
+    let r_param = Param::Animated(
+        lift_times
+            .iter()
+            .zip(&lift_rots)
+            .map(|(&t, &v)| Keyframe {
+                at: proxy_clip.time_at(t),
+                value: Value::Number(v),
+                interp: Interp::Linear,
+            })
+            .collect(),
+    );
+    proxy_clip.props.insert("x".to_owned(), x_param);
+    proxy_clip
+        .props
+        .insert("y".to_owned(), Param::Static(Value::Number(lift_y)));
+    proxy_clip.props.insert("z".to_owned(), z_param);
+    proxy_clip
+        .props
+        .insert("scale".to_owned(), Param::Static(Value::Number(init_scale)));
+    proxy_clip.props.insert("rotate_y".to_owned(), r_param);
+
+    if let Some(sseq) = scratch.sequences.iter_mut().find(|s| s.id == seq_id) {
+        // Keep only camera clips so Bilevel ID rendering never decodes 2D source footage.
+        for track in &mut sseq.tracks {
+            track
+                .clips
+                .retain(|c| matches!(&c.content, Content::Generator { fx, .. } if fx == "camera"));
+        }
+        sseq.tracks.retain(|t| !t.clips.is_empty());
+        let mut ptrack = Track::new(
+            Id::new("__V_autoblock").expect("valid id"),
+            TrackKind::Video,
+        );
+        ptrack.clips.push(proxy_clip);
+        sseq.tracks.push(ptrack);
+    }
+
+    // 7. Optional multi-knot Bilevel silhouette refinement directly against tracked outlines.
+    let fit_scale = (FIT_HEIGHT / f64::from(seq.height.max(1))).min(1.0);
+    let fit_w = ((f64::from(seq.width.max(1)) * fit_scale).round() as usize).max(2);
+    let fit_h = ((f64::from(seq.height.max(1)) * fit_scale).round() as usize).max(2);
+    let all_fit_masks: Vec<(Time, BinaryMask)> = followed
+        .outlines
+        .iter()
+        .enumerate()
+        .map(|(idx, poly)| {
+            (
+                rate.time_of(first_f + idx as i64),
+                rasterize_outline_mask(fit_w, fit_h, poly),
+            )
+        })
+        .collect();
+
+    let fit = if spec.refine && canonical_kind != "room" && all_fit_masks.len() >= 2 {
+        let take_k = 6usize.min(all_fit_masks.len());
+        let sampled: Vec<(Time, BinaryMask)> = (0..take_k)
+            .map(|i| {
+                let idx = i * (all_fit_masks.len() - 1) / (take_k - 1).max(1);
+                all_fit_masks[idx].clone()
+            })
+            .collect();
+        let res = fit_proxy_track_masks(
+            &scratch,
+            Some(seq_id),
+            spec.clip_id,
+            &sampled,
+            spec.knots.clamp(2, 6),
+            fit_scale,
+            180,
+        )?;
+        // Apply refined pose onto scratch so trustOut reflects the refined 3D proxy.
+        let k_times: Vec<Time> = res
+            .knot_poses
+            .iter()
+            .map(|&(f, _, _, _)| rate.time_of(f))
+            .collect();
+        let k_xs: Vec<f64> = res.knot_poses.iter().map(|&(_, x, _, _)| x).collect();
+        let k_zs: Vec<f64> = res.knot_poses.iter().map(|&(_, _, z, _)| z).collect();
+        let k_rs: Vec<f64> = res.knot_poses.iter().map(|&(_, _, _, r)| r).collect();
+        set_clip_track(
+            &mut scratch,
+            seq_id,
+            spec.clip_id,
+            &TrackKnots {
+                times: &k_times,
+                y: res.y,
+                scale: res.scale,
+                xs: &k_xs,
+                zs: &k_zs,
+                rots: &k_rs,
+            },
+        );
+        Some(res)
+    } else {
+        None
+    };
+
+    // 8. Optional epistemic trust video comparing refined proxy silhouette vs tracked matte.
+    let trust = if let Some(trust_path) = spec.trust_out {
+        let full_masks: Vec<(Time, BinaryMask)> = followed
+            .outlines
+            .iter()
+            .enumerate()
+            .map(|(idx, poly)| {
+                (
+                    rate.time_of(first_f + idx as i64),
+                    rasterize_outline_mask(out_size.0 as usize, out_size.1 as usize, poly),
+                )
+            })
+            .collect();
+        Some(write_epistemic_trust_from_masks(
+            &scratch,
+            Some(seq_id),
+            &[spec.clip_id.to_owned()],
+            &full_masks,
+            out_size,
+            trust_path,
+        )?)
+    } else {
+        None
+    };
+
+    // 9. Build ready-to-execute Kerf edit script adding free track(s) + proxy clip + pose keys.
+    let free_track = |taken: &mut Vec<String>| -> String {
+        for i in 1.. {
+            let name = format!("V{i}");
+            if seq.track(&name).is_none() && !taken.contains(&name) {
+                taken.push(name.clone());
+                return name;
+            }
+        }
+        unreachable!()
+    };
+    let mut taken_tracks = Vec::new();
+    let mut lines = Vec::new();
+    let dur_f = followed.outlines.len().max(1);
+    if spec.add_room {
+        let rt = free_track(&mut taken_tracks);
+        lines.push(format!("track add {rt} video"));
+        lines.push(format!(
+            "overwrite gen=mesh@1 at={first_f}f dur={dur_f}f on={rt} as=proxy_room"
+        ));
+        lines.push(
+            "set proxy_room kind=room width=6.5 height=3.2 length=6.5 color=#3b424c x=0 y=0 z=3.2"
+                .to_owned(),
+        );
+    }
+    let pt = free_track(&mut taken_tracks);
+    lines.push(format!("track add {pt} video"));
+    lines.push(format!(
+        "overwrite gen=mesh@1 at={first_f}f dur={dur_f}f on={pt} as={}",
+        spec.clip_id
+    ));
+    let mut base_props = format!(
+        "set {} kind={canonical_kind} width={def_w} height={def_h} length={def_l} color={color}",
+        spec.clip_id
+    );
+    if let Some(a) = anim {
+        base_props.push_str(&format!(" animation=\"{a}\""));
+    }
+    lines.push(base_props);
+    if let Some(ref f) = fit {
+        lines.push(f.script.clone());
+    } else {
+        lines.push(format!("{} scale={}", lift.script, round4(init_scale)));
+    }
+
+    Ok(AutoBlockReport {
+        clip: spec.clip_id.to_owned(),
+        kind: canonical_kind.to_owned(),
+        tracked_frames: followed.outlines.len(),
+        lost_at: followed.lost_at.map(|i| first_f + i as i64),
+        horizon,
+        lift,
+        fit,
+        trust,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        script: lines.join("\n"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2682,5 +3544,157 @@ mod tests {
             "{}",
             fit.script
         );
+    }
+
+    #[test]
+    fn projective_horizon_recovers_level_and_tilted_3d_corridor() {
+        let render_corridor = |tilt_deg: f64| -> HorizonEstimate {
+            // Corridor with distinct floor/wall contrast so receding floor/wall edges are sharp.
+            let doc = format!(
+                "kerf 1\n\
+                 project name=\"horizon\"\n\
+                 sequence s1 rate=16 size=320x180 audio=48000\n  \
+                   track V1 video\n    \
+                     clip room gen=mesh@1 at=0f dur=4f\n      \
+                       set kind=room width=4.0 height=2.2 length=8.0 color=#d0d4dc x=0 y=0 z=4.0\n  \
+                   track V2 video\n    \
+                     clip left_curb gen=mesh@1 at=0f dur=4f\n      \
+                       set kind=box width=0.18 height=0.12 length=7.5 color=#202834 x=-0.9 y=0.52 z=4.0\n  \
+                   track V3 video\n    \
+                     clip right_curb gen=mesh@1 at=0f dur=4f\n      \
+                       set kind=box width=0.18 height=0.12 length=7.5 color=#202834 x=0.9 y=0.52 z=4.0\n  \
+                   track V4 video\n    \
+                     clip cam gen=camera@1 at=0f dur=4f\n      \
+                       set tilt={tilt_deg} fov=39.6\n"
+            );
+            let proj = parse_document(&doc, Catalog::builtin()).unwrap().project;
+            estimate_sequence_horizon(&proj, Some("s1"), Time::ZERO).unwrap()
+        };
+
+        let h_level = render_corridor(0.0);
+        let h_up = render_corridor(8.0);
+        let h_down = render_corridor(-8.0);
+
+        assert!(
+            h_level.confidence > 0.25 && h_level.pairs >= 10,
+            "level corridor must detect coherent receding lines: {h_level:?}"
+        );
+        assert!(
+            (h_level.v - 0.50).abs() < 0.06,
+            "level corridor horizon should lie near 0.50: {h_level:?}"
+        );
+        assert!(
+            h_up.v > 0.60 && (h_up.tilt_deg - 8.0).abs() < 4.5,
+            "camera pitched +8° up should push horizon down (~0.695): {h_up:?}"
+        );
+        assert!(
+            h_down.v < 0.40 && (h_down.tilt_deg + 8.0).abs() < 4.5,
+            "camera pitched -8° down should lift horizon up (~0.305): {h_down:?}"
+        );
+        assert!(
+            h_down.v < h_level.v && h_level.v < h_up.v,
+            "horizon must move monotonically with camera tilt: down={h_down:?} level={h_level:?} up={h_up:?}"
+        );
+    }
+
+    #[test]
+    fn outline_rasterizer_and_auto_block_sketch_moving_car_zero_models() {
+        // Check exact polygon rasterization area invariant on a known rectangle [0.25..0.75] x [0.25..0.75].
+        let rect = [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]];
+        let mask = rasterize_outline_mask(100, 100, &rect);
+        assert!(
+            (mask.coverage() - 0.25).abs() < 0.015,
+            "half-width x half-height square should cover 25%: got {}",
+            mask.coverage()
+        );
+
+        // End-to-end zero-model auto_block_proxy on a moving red car against a bright room backdrop.
+        let doc = "kerf 1\n\
+            project name=\"autoblock_src\"\n\
+            sequence s1 rate=16 size=320x180 audio=48000\n  \
+              track V1 video\n    \
+                clip bg gen=solid@1 at=0f dur=10f\n      \
+                  set color=#d8dee8\n  \
+              track V2 video\n    \
+                clip truth_car gen=mesh@1 at=0f dur=10f\n      \
+                  set kind=car width=0.85 height=0.45 length=1.55 color=#d42420 x={0f:-0.32 9f:0.26} y=0.22 z={0f:2.5 9f:2.1} rotate_y={0f:65 9f:80}\n";
+        let proj = parse_document(doc, Catalog::builtin()).unwrap().project;
+        let tmp = tempfile::tempdir().unwrap();
+        let matte_out = tmp.path().join("auto_matte.mp4");
+        let trust_out = tmp.path().join("auto_trust.mp4");
+
+        // Compute Frame-0 bounding box of the red car directly (simulating a coarse VLM box click).
+        let comp = Compositor::new(
+            &proj,
+            Catalog::builtin(),
+            &ComposeOptions {
+                sequence: Some("s1".to_owned()),
+                pass: Pass::Ids,
+                hard_edges: true,
+                accel: kerf_compose::Accel::Never,
+                ..ComposeOptions::default()
+            },
+        )
+        .unwrap();
+        let ids0 = comp.frame(Time::ZERO, 1.0);
+        let car_colors = clip_colors(&comp, &["truth_car".to_owned()]);
+        let car_mask0 = BinaryMask::from_ids(&ids0, &car_colors);
+        let (mut x0, mut y0, mut x1, mut y1) = (1.0f64, 1.0f64, 0.0f64, 0.0f64);
+        for y in 0..car_mask0.height {
+            for x in 0..car_mask0.width {
+                if car_mask0.fg[y * car_mask0.width + x] {
+                    x0 = x0.min(x as f64 / car_mask0.width as f64);
+                    y0 = y0.min(y as f64 / car_mask0.height as f64);
+                    x1 = x1.max((x + 1) as f64 / car_mask0.width as f64);
+                    y1 = y1.max((y + 1) as f64 / car_mask0.height as f64);
+                }
+            }
+        }
+        let bbox = [
+            (x0 - 0.05).max(0.0),
+            (y0 - 0.05).max(0.0),
+            (x1 + 0.05).min(1.0),
+            (y1 + 0.05).min(1.0),
+        ];
+
+        let spec = AutoBlockSpec {
+            kind: "car",
+            clip_id: "hero_car",
+            hints: kerf_track::Hints {
+                inside: vec![],
+                outside: vec![],
+                bbox: Some(bbox),
+            },
+            from: Time::ZERO,
+            to: Rate::new(16, 1).unwrap().time_of(9),
+            ground_y: Some(0.45),
+            smooth: 6.0,
+            knots: 2,
+            refine: true,
+            add_room: true,
+            matte_out: Some(&matte_out),
+            trust_out: Some(&trust_out),
+        };
+        let report = auto_block_proxy(&proj, Some("s1"), &spec).unwrap();
+        assert_eq!(
+            report.tracked_frames, 10,
+            "should track all 10 frames: {report:?}"
+        );
+        assert!(matte_out.is_file() && std::fs::metadata(&matte_out).unwrap().len() > 200);
+        assert!(trust_out.is_file() && std::fs::metadata(&trust_out).unwrap().len() > 200);
+        let fit = report
+            .fit
+            .as_ref()
+            .expect("refine=true must produce fit report");
+        assert!(
+            fit.after.mean_iou > 0.72,
+            "zero-model autoBlock should recover high moving-car silhouette IoU (>0.72): before={} after={} elapsed={}ms",
+            fit.before.mean_iou,
+            fit.after.mean_iou,
+            report.elapsed_ms
+        );
+        assert!(report.script.contains("kind=room"));
+        assert!(report.script.contains("kind=car"));
+        assert!(report.script.contains("set hero_car x={"));
     }
 }

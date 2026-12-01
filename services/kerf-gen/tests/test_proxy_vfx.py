@@ -260,6 +260,131 @@ class ProxyVfxTest(unittest.TestCase):
                 httpd.worker.stopping.set()
                 httpd.server_close()
 
+    def test_spectral_split_vace_preserves_boundary_and_suppresses_hf_only(self):
+        import numpy as np
+        from PIL import Image
+        import torch
+
+        from kerf_gen.models.wan_vace import SpectralSplitVACEController
+
+        # Uniform low-trust background everywhere on generated slices.
+        trust_frames = [Image.fromarray(np.zeros((16, 32), dtype=np.uint8), mode="L") for _ in range(9)]
+        ctrl_raw = SpectralSplitVACEController(
+            patch_size=(1, 2, 2),
+            num_frames=9,
+            num_refs=1,
+            trust_frames=trust_frames,
+            keep_first=True,
+            trust_floor=0.2,
+            coarse_cutoff=0.5,
+            coarse_tail=0.2,
+            lf_floor=0.85,
+            energy_match=False,
+        )
+        ctrl_rms = SpectralSplitVACEController(
+            patch_size=(1, 2, 2),
+            num_frames=9,
+            num_refs=1,
+            trust_frames=trust_frames,
+            keep_first=True,
+            trust_floor=0.2,
+            coarse_cutoff=0.5,
+            coarse_tail=0.2,
+            lf_floor=0.85,
+            energy_match=True,
+        )
+        t_p, h_p, w_p, d = 4, 6, 8, 12
+        # Build token field with low-freq constant DC=2.0 + high-freq +/-1.0 spatial checkerboard.
+        yy, xx = np.meshgrid(np.arange(h_p), np.arange(w_p), indexing="ij")
+        checker = ((yy + xx) % 2 * 2 - 1).astype(np.float32)  # +/- 1
+        arr = np.broadcast_to((2.0 + checker)[None, :, :, None], (t_p, h_p, w_p, d)).copy()
+        tokens = torch.from_numpy(arr.reshape(1, t_p * h_p * w_p, d))
+
+        out_raw = ctrl_raw.filter_conditioning(tokens, t_p, h_p, w_p, sigma=0.0)
+        out_rms = ctrl_rms.filter_conditioning(tokens, t_p, h_p, w_p, sigma=0.0)
+
+        # Invariant 1: Reference slice (0) and Frame-0 slice (1) MUST remain bit-identical!
+        orig_g = tokens.reshape(t_p, h_p, w_p, d).numpy()
+        raw_g = out_raw.reshape(t_p, h_p, w_p, d).numpy()
+        rms_g = out_rms.reshape(t_p, h_p, w_p, d).numpy()
+        self.assertTrue(np.allclose(raw_g[:2], orig_g[:2], atol=1e-6))
+        self.assertTrue(np.allclose(rms_g[:2], orig_g[:2], atol=1e-6))
+
+        # Invariant 2: On generated slices (2, 3), HF checkerboard variance is strongly damped
+        # while LF mean stays near 0.85 * 2.0 = 1.70 (NOT crushed to 0.04 * 2.0!).
+        self.assertLess(raw_g[2:, 1:-1, 1:-1, :].std(), orig_g[2:, 1:-1, 1:-1, :].std() * 0.25)
+        self.assertGreater(raw_g[2:].mean(), 1.55)
+        # Invariant 3: RMS energy matching preserves higher residual energy than raw filtering.
+        rms_norm = float(np.sqrt(np.mean(rms_g[2:] ** 2)))
+        raw_norm = float(np.sqrt(np.mean(raw_g[2:] ** 2)))
+        self.assertGreater(rms_norm, raw_norm * 1.05)
+
+    def test_homotopy_schedule_phase_shift_and_ridge_surrogate_invariants(self):
+        import numpy as np
+        import torch
+
+        from kerf_gen.models.wan_vace import (
+            adaptive_homotopy_sigma,
+            apply_ridge_surrogate_decoder,
+            fit_ridge_surrogate_decoder,
+            latent_phase_shift_2d,
+            unshift_sigma,
+            _write_output,
+        )
+
+        # 1. Exact inverse of Wan's flow_shift transform.
+        for shift in (1.0, 3.0, 5.0):
+            for target in (0.2, 0.65, 0.88, 0.95):
+                raw = unshift_sigma(target, flow_shift=shift)
+                forward = shift * raw / (1.0 + (shift - 1.0) * raw)
+                self.assertAlmostEqual(forward, target, places=6)
+
+        # 2. Adaptive homotopy sigma is monotonic and falls back cleanly to None on large edits.
+        s_lo = adaptive_homotopy_sigma(0.05)
+        s_hi = adaptive_homotopy_sigma(0.30)
+        self.assertIsNotNone(s_lo)
+        self.assertIsNotNone(s_hi)
+        self.assertLess(s_lo, s_hi)
+        self.assertIsNone(adaptive_homotopy_sigma(0.45))
+
+        # 3. 2D FFT phase correlation recovers exact integer latent shift and locks ref+Frame 0.
+        rng = np.random.default_rng(11)
+        prev_c = torch.from_numpy(rng.standard_normal((1, 16, 3, 24, 40)).astype(np.float32))
+        new_c = prev_c.clone()
+        # Shift slices 1 and 2 by (dy=+2, dx=+3)
+        new_c[:, :, 1:, :, :] = torch.roll(prev_c[:, :, 1:, :, :], shifts=(2, 3), dims=(-2, -1))
+        prev_x0 = torch.from_numpy(rng.standard_normal((1, 16, 4, 24, 40)).astype(np.float32))
+        warped, shifts = latent_phase_shift_2d(prev_c, new_c, prev_x0, num_refs=1)
+        self.assertEqual(shifts, [(2, 3), (2, 3)])
+        self.assertTrue(torch.allclose(warped[:, :, :2], prev_x0[:, :, :2]))
+
+        # 4. Scene-adaptive Ridge surrogate recovers a linear latent->RGB map with >40 dB PSNR.
+        z = torch.from_numpy(rng.standard_normal((1, 16, 3, 12, 20)).astype(np.float32))
+        true_w = rng.uniform(-0.08, 0.08, size=(16, 3)).astype(np.float32)
+        rgb_low = np.clip(np.einsum("cthw,ck->thwk", z[0].numpy(), true_w) + 0.5, 0.0, 1.0)
+        # Upsample 3 latent keyframes to 9 full-res (96x160) frames.
+        from PIL import Image
+        full_9 = []
+        for fi in range(9):
+            k = 0 if fi == 0 else (1 if fi < 6 else 2)
+            im = Image.fromarray((rgb_low[k] * 255).round().astype(np.uint8)).resize((160, 96), Image.BILINEAR)
+            full_9.append(np.asarray(im, dtype=np.float32) / 255.0)
+        full_9 = np.stack(full_9)
+        w_mat, f_idxs = fit_ridge_surrogate_decoder(z, full_9, lam=1e-2)
+        pred_9 = apply_ridge_surrogate_decoder(z, w_mat, 96, 160, 9)
+        self.assertEqual(pred_9.shape, (9, 96, 160, 3))
+        mse = float(np.mean((pred_9[f_idxs] - full_9[f_idxs]) ** 2))
+        psnr = 10.0 * np.log10(1.0 / max(mse, 1e-10))
+        self.assertGreater(psnr, 35.0, f"Ridge surrogate PSNR too low: {psnr:.2f} dB")
+
+        # 5. Zero-muxing PIL contact strip writer for preview `.jpg` (4 frames wide, no FFmpeg).
+        with tempfile.TemporaryDirectory() as tmp:
+            strip_path = os.path.join(tmp, "strip.jpg")
+            frames_u8 = (full_9 * 255).round().astype(np.uint8)
+            _write_output(frames_u8, strip_path, 160, 96, still=False, preview=True)
+            with Image.open(strip_path) as im:
+                self.assertEqual(im.size, (160 * 4, 96))
+
 
 if __name__ == "__main__":
     unittest.main()

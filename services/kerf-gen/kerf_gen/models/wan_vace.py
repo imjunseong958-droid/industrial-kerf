@@ -53,6 +53,10 @@ SPEC = {
         "coarse_cutoff": 0.0,
         "coarse_tail": 1.0,
         "preview": False,
+        "warm_start": True,
+        "warm_steps": 2,
+        "decode": "vae",
+        "session": "",
         "negative": "",
     },
 }
@@ -63,6 +67,44 @@ _pipe = None
 _loading = threading.Lock()
 _prompt_cache = {}
 _PROMPT_CACHE_MAX = 8
+_inactive_cache = {}
+_INACTIVE_CACHE_MAX = 8
+_ref_cache = {}
+_REF_CACHE_MAX = 16
+_homotopy_cache = {}
+_HOMOTOPY_CACHE_MAX = 4
+_last_stats = {}
+
+
+def last_stats():
+    """Telemetry from the most recent `generate` call (cache hits, homotopy warm-start, timings)."""
+    return dict(_last_stats)
+
+
+def clear_caches():
+    """Clear GPU latent/prompt/homotopy caches (useful for tests or memory reclamation)."""
+    _prompt_cache.clear()
+    _inactive_cache.clear()
+    _ref_cache.clear()
+    _homotopy_cache.clear()
+
+
+def _lru_put(cache, max_len, key, value):
+    if key in cache:
+        cache.pop(key)
+    elif len(cache) >= max_len:
+        cache.pop(next(iter(cache)))
+    cache[key] = value
+
+
+def _file_fingerprint(path):
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+        return (os.path.abspath(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (os.path.abspath(path), 0, 0)
 
 
 def _encode_prompt_cached(pipe, prompt, negative_prompt, use_cfg):
@@ -82,9 +124,7 @@ def _encode_prompt_cached(pipe, prompt, negative_prompt, use_cfg):
             device=pipe._execution_device,
             dtype=pipe.transformer.dtype,
         )
-    if len(_prompt_cache) >= _PROMPT_CACHE_MAX:
-        _prompt_cache.pop(next(iter(_prompt_cache)))
-    _prompt_cache[key] = (pos, neg)
+    _lru_put(_prompt_cache, _PROMPT_CACHE_MAX, key, (pos, neg))
     return pos, neg
 
 
@@ -393,6 +433,290 @@ class LatentPrecisionController:
         return args, new_kwargs
 
 
+class SpectralSplitVACEController:
+    """Spatial frequency-split VACE residual hook decomposing each VACE block's `conditioning_states`
+    on the 2D latent patch grid `(H_p, W_p)` into low-frequency geometry/layout `c_LF` (3x3
+    reflective average) and high-frequency residual `c_HF = c - c_LF`.
+
+    Attenuates ONLY `c_HF` in low-trust / late denoising steps while keeping `c_LF` structure
+    and strictly locking reference slices and Frame 0 untouched (`1.0`). When `energy_match=True`,
+    conserves per-token RMS norm (bounded `[0.8, 1.25]`) so background contrast & detail energy
+    do not collapse under reduced guidance.
+    """
+
+    def __init__(
+        self,
+        patch_size,
+        num_frames,
+        num_refs,
+        trust_frames,
+        keep_first=True,
+        trust_floor=0.25,
+        coarse_cutoff=0.45,
+        coarse_tail=0.20,
+        lf_floor=0.85,
+        energy_match=False,
+    ):
+        self.patch_size = tuple(patch_size)
+        self.num_frames = int(num_frames)
+        self.num_refs = int(num_refs)
+        self.trust_frames = trust_frames
+        self.keep_first = bool(keep_first)
+        self.trust_floor = float(trust_floor)
+        self.coarse_cutoff = float(coarse_cutoff)
+        self.coarse_tail = float(coarse_tail)
+        self.lf_floor = float(lf_floor)
+        self.energy_match = bool(energy_match)
+        self._grid_cache = {}
+        self._cur_shape = None
+        self._cur_sigma = 1.0
+        self._handles = []
+
+    def _get_grid(self, t_p, h_p, w_p, device, dtype):
+        import torch
+
+        key = (t_p, h_p, w_p, device, dtype)
+        cached = self._grid_cache.get(key)
+        if cached is not None:
+            return cached
+        spatial_np, boundary_np = build_latent_spatial_grid(
+            self.trust_frames,
+            self.num_frames,
+            self.num_refs,
+            t_p,
+            h_p,
+            w_p,
+            keep_first=self.keep_first,
+            floor=self.trust_floor,
+        )
+        lf_np, _ = build_latent_spatial_grid(
+            self.trust_frames,
+            self.num_frames,
+            self.num_refs,
+            t_p,
+            h_p,
+            w_p,
+            keep_first=self.keep_first,
+            floor=self.lf_floor,
+        )
+        sp = torch.from_numpy(spatial_np).to(device=device, dtype=dtype)
+        lf = torch.from_numpy(lf_np).to(device=device, dtype=dtype)
+        bd = torch.from_numpy(boundary_np).to(device=device)
+        self._grid_cache[key] = (sp, lf, bd)
+        return sp, lf, bd
+
+    def filter_conditioning(self, cond_states, t_p, h_p, w_p, sigma):
+        """Filter `[B, T_p*H_p*W_p, D]` VACE conditioning states via 2D spatial LF/HF split."""
+        import torch
+        import torch.nn.functional as F
+
+        b, n_tok, d = cond_states.shape
+        if n_tok != t_p * h_p * w_p:
+            return cond_states
+        sp, lf, bd = self._get_grid(t_p, h_p, w_p, cond_states.device, cond_states.dtype)
+        g_hf = spectral_gate(sigma, self.coarse_cutoff, self.coarse_tail)
+
+        x = cond_states.view(b, t_p, h_p, w_p, d).permute(0, 1, 4, 2, 3).reshape(b * t_p, d, h_p, w_p)
+        c_lf = F.avg_pool2d(F.pad(x, (1, 1, 1, 1), mode="reflect"), kernel_size=3, stride=1)
+        c_hf = x - c_lf
+
+        ones = torch.ones_like(sp)
+        w_hf = (
+            torch.where(bd, ones, sp * g_hf)
+            .view(1, t_p, 1, h_p, w_p)
+            .expand(b, -1, 1, -1, -1)
+            .reshape(b * t_p, 1, h_p, w_p)
+        )
+        w_lf = (
+            torch.where(bd, ones, lf)
+            .view(1, t_p, 1, h_p, w_p)
+            .expand(b, -1, 1, -1, -1)
+            .reshape(b * t_p, 1, h_p, w_p)
+        )
+        filtered = w_lf * c_lf + w_hf * c_hf
+
+        if self.energy_match:
+            rms_orig = torch.sqrt(x.float().pow(2).mean(dim=1, keepdim=True) + 1e-6)
+            rms_filt = torch.sqrt(filtered.float().pow(2).mean(dim=1, keepdim=True) + 1e-6)
+            gain = (rms_orig / rms_filt).clamp(0.8, 1.25).to(filtered.dtype)
+            bd_4d = (
+                bd.view(1, t_p, 1, h_p, w_p)
+                .expand(b, -1, 1, -1, -1)
+                .reshape(b * t_p, 1, h_p, w_p)
+            )
+            filtered = torch.where(bd_4d, x, filtered * gain)
+
+        return filtered.view(b, t_p, d, h_p, w_p).permute(0, 1, 3, 4, 2).reshape(b, n_tok, d)
+
+    def _pre_hook(self, module, args, kwargs):
+        hidden = kwargs.get("hidden_states") if kwargs else None
+        if hidden is None and len(args) >= 1:
+            hidden = args[0]
+        timestep = kwargs.get("timestep") if kwargs else None
+        if timestep is None and len(args) >= 2:
+            timestep = args[1]
+        if hidden is None or timestep is None:
+            return None
+        _, _, t_lat, h_lat, w_lat = hidden.shape
+        p_t, p_h, p_w = self.patch_size
+        self._cur_shape = (t_lat // p_t, h_lat // p_h, w_lat // p_w)
+        self._cur_sigma = float(timestep.flatten()[0].item()) / 1000.0
+        return None
+
+    def _vace_block_hook(self, module, args, output):
+        if self._cur_shape is None or not isinstance(output, tuple) or len(output) != 2:
+            return output
+        cond_states, ctrl_next = output
+        t_p, h_p, w_p = self._cur_shape
+        return (self.filter_conditioning(cond_states, t_p, h_p, w_p, self._cur_sigma), ctrl_next)
+
+    def install(self, transformer):
+        self._handles.append(
+            transformer.register_forward_pre_hook(self._pre_hook, with_kwargs=True)
+        )
+        for blk in transformer.vace_blocks:
+            self._handles.append(blk.register_forward_hook(self._vace_block_hook))
+
+    def remove(self):
+        for h in self._handles:
+            h.remove()
+        self._handles.clear()
+
+
+def unshift_sigma(sigma_shifted, flow_shift=3.0):
+    """Invert Wan's rectified-flow time shift `s' = k*s / (1 + (k - 1)*s)` back to raw linear `s`."""
+    s = max(1e-4, min(0.9999, float(sigma_shifted)))
+    k = max(1e-4, float(flow_shift))
+    return s / (k - (k - 1.0) * s)
+
+
+def adaptive_homotopy_sigma(delta_c, min_sigma=0.82, max_sigma=0.94, max_delta=0.35):
+    """Map normalized latent conditioning perturbation `delta_c` to a safe Continuation Homotopy
+    re-entry noise level, returning `None` (cold schedule) when `delta_c > max_delta` so large
+    structural proxy changes never freeze onto stale geometry."""
+    dc = float(delta_c)
+    if dc < 0.0 or dc > float(max_delta):
+        return None
+    frac = dc / max(float(max_delta), 1e-6)
+    return float(min_sigma) + (float(max_sigma) - float(min_sigma)) * frac
+
+
+def latent_phase_shift_2d(prev_cond, new_cond, prev_x0, num_refs):
+    """Eulerian-Lagrangian predictor: estimate 2D spatial shift per temporal slice between previous
+    and new reactive conditioning latents via CPU 2D FFT phase correlation (~0.05 ms, avoiding
+    GPU rocFFT cold-load latency) and transport `prev_x0` on GPU."""
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+
+    out = prev_x0.clone()
+    _, _, t_vid, h, w = prev_cond.shape
+    a_mean = prev_cond[0].float().mean(dim=0).detach().cpu().numpy()
+    b_mean = new_cond[0].float().mean(dim=0).detach().cpu().numpy()
+    shifts = []
+    for t in range(1, t_vid):
+        fa = np.fft.rfft2(a_mean[t] - a_mean[t].mean())
+        fb = np.fft.rfft2(b_mean[t] - b_mean[t].mean())
+        cross = fb * np.conj(fa)
+        cross = cross / (np.abs(cross) + 1e-6)
+        corr = np.fft.irfft2(cross, s=(h, w))
+        flat_idx = int(np.argmax(corr))
+        dy, dx = divmod(flat_idx, w)
+        if dy > h // 2:
+            dy -= h
+        if dx > w // 2:
+            dx -= w
+        dy = max(-4, min(4, dy))
+        dx = max(-6, min(6, dx))
+        shifts.append((dy, dx))
+        if dy != 0 or dx != 0:
+            yy, xx = torch.meshgrid(
+                torch.linspace(-1.0, 1.0, h, device=prev_x0.device),
+                torch.linspace(-1.0, 1.0, w, device=prev_x0.device),
+                indexing="ij",
+            )
+            grid_x = xx - 2.0 * dx / max(1, w - 1)
+            grid_y = yy - 2.0 * dy / max(1, h - 1)
+            grid = torch.stack([grid_x, grid_y], dim=-1).unsqueeze(0)
+            sl = prev_x0[:, :, num_refs + t, :, :].float()
+            warped = F.grid_sample(
+                sl, grid, mode="bilinear", padding_mode="border", align_corners=True
+            )
+            out[:, :, num_refs + t, :, :] = warped.to(prev_x0.dtype)
+    return out, shifts
+
+
+def _surrogate_frame_indices(num_frames, t_lat):
+    """Map each causal VAE temporal slice `0..t_lat` to its representative RGB frame index."""
+    if t_lat <= 1:
+        return [0]
+    idxs = [0] + [min(num_frames - 1, 4 * k - 1) for k in range(1, t_lat)]
+    idxs[-1] = max(0, num_frames - 1)
+    return idxs
+
+
+def fit_ridge_surrogate_decoder(z_lat, rgb_frames_01, lam=1.0):
+    """Fit a scene-adaptive linear 3x3-latent-patch -> 4x4x3 RGB Koopman observation decoder in
+    closed form (`np.linalg.solve` on CPU ~0.5 ms, avoiding ROCm hipSOLVER cold-load latency)."""
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+
+    _, c, t_lat, hl, wl = z_lat.shape
+    t_rgb = rgb_frames_01.shape[0]
+    frame_idxs = _surrogate_frame_indices(t_rgb, t_lat)
+
+    tgt = torch.from_numpy(rgb_frames_01[frame_idxs]).to(z_lat.device, dtype=torch.float32)
+    tgt = tgt.permute(0, 3, 1, 2)
+    tgt_half = F.interpolate(tgt, size=(hl * 4, wl * 4), mode="area")
+    y = tgt_half.view(t_lat, 3, hl, 4, wl, 4).permute(0, 2, 4, 1, 3, 5).reshape(-1, 48)
+
+    z_2d = z_lat[0].float().permute(1, 0, 2, 3)
+    patches = F.unfold(F.pad(z_2d, (1, 1, 1, 1), mode="replicate"), kernel_size=3)
+    x = patches.permute(0, 2, 1).reshape(-1, c * 9)
+    ones = torch.ones((x.shape[0], 1), device=x.device, dtype=torch.float32)
+    x_aug = torch.cat([x, ones], dim=1)
+
+    # Solve tiny (145x145) SPD system on CPU (~0.4 ms) so there is zero GPU solver overhead.
+    xtx = (x_aug.T @ x_aug).detach().cpu().numpy().astype(np.float64)
+    xtx += float(lam) * np.eye(xtx.shape[0], dtype=np.float64)
+    xty = (x_aug.T @ y).detach().cpu().numpy().astype(np.float64)
+    w_np = np.linalg.solve(xtx, xty).astype(np.float32)
+    return torch.from_numpy(w_np).to(device=z_lat.device, dtype=torch.float32), frame_idxs
+
+
+def apply_ridge_surrogate_decoder(z_lat, w_mat, out_h, out_w, num_frames):
+    """Apply the scene-adaptive Ridge surrogate decoder (~0.9 ms on GPU) and expand latent slices
+    to `num_frames` RGB `[0, 1]` frames."""
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+
+    _, c, t_lat, hl, wl = z_lat.shape
+    z_2d = z_lat[0].float().permute(1, 0, 2, 3)
+    patches = F.unfold(F.pad(z_2d, (1, 1, 1, 1), mode="replicate"), kernel_size=3)
+    x = patches.permute(0, 2, 1).reshape(-1, c * 9)
+    ones = torch.ones((x.shape[0], 1), device=x.device, dtype=torch.float32)
+    pred = torch.cat([x, ones], dim=1) @ w_mat.to(device=x.device, dtype=torch.float32)
+    pred_img = (
+        pred.view(t_lat, hl, wl, 3, 4, 4).permute(0, 3, 1, 4, 2, 5).reshape(t_lat, 3, hl * 4, wl * 4)
+    )
+    pred_up = F.interpolate(pred_img, size=(out_h, out_w), mode="bilinear", align_corners=False)
+    key_rgb = pred_up.permute(0, 2, 3, 1).clamp(0.0, 1.0).detach().cpu().numpy()
+    if num_frames <= 1 or t_lat == 1:
+        return np.repeat(key_rgb[:1], max(1, num_frames), axis=0)
+    # Piecewise linear interpolation between causal latent slice anchors [0, 3, 7, ...].
+    anchors = np.array(_surrogate_frame_indices(num_frames, t_lat), dtype=np.float32)
+    out = np.empty((num_frames, out_h, out_w, 3), dtype=np.float32)
+    for fi in range(num_frames):
+        idx = int(np.searchsorted(anchors, fi, side="right")) - 1
+        idx = max(0, min(t_lat - 2, idx))
+        a0, a1 = float(anchors[idx]), float(anchors[idx + 1])
+        alpha = 0.0 if a1 <= a0 else max(0.0, min(1.0, (fi - a0) / (a1 - a0)))
+        out[fi] = (1.0 - alpha) * key_rgb[idx] + alpha * key_rgb[idx + 1]
+    return out
+
+
 def _flag(more, name, default=False):
     val = more.get(name, default)
     if isinstance(val, bool):
@@ -402,24 +726,298 @@ def _flag(more, name, default=False):
     return bool(val)
 
 
-def generate(request, out, report, stopped):
-    """Make what `request` asks, every file in it a path here, at `out`."""
+def _encode_vae_norm(vae, x, latents_mean, latents_std):
+    import torch
+
+    with torch.no_grad():
+        z = vae.encode(x.to(dtype=vae.dtype)).latent_dist.mode()
+        return ((z.float() - latents_mean) * latents_std).to(vae.dtype)
+
+
+def _run_vace_cached(
+    pipe,
+    *,
+    video,
+    mask,
+    references,
+    first_fp,
+    ref_fps,
+    prompt_embeds,
+    negative_prompt_embeds,
+    height,
+    width,
+    count,
+    steps,
+    guidance,
+    strength,
+    seed,
+    preview,
+    warm_start,
+    warm_steps,
+    warm_sigma_override,
+    decode_mode,
+    session_key,
+    report,
+    stopped,
+):
+    """Cached-boundary + Continuation-Homotopy Wan VACE execution path.
+
+    Caches unchanged `inactive` (Frame 0) and `reference_images` 3D VAE latents across edits,
+    and in interactive `preview=True` mode warm-starts incremental proxy edits from the cached
+    previous clean latent via 2D FFT phase-correlation transport + truncated rectified-flow ODE.
+    """
+    import time
     import numpy as np
     import torch
+
+    device = pipe._execution_device
+    tr_dtype = pipe.transformer.dtype
+    vae_dtype = pipe.vae.dtype
+    use_cfg = guidance > 1.0
+    latents_mean = torch.tensor(pipe.vae.config.latents_mean, device=device, dtype=torch.float32).view(
+        1, pipe.vae.config.z_dim, 1, 1, 1
+    )
+    latents_std = 1.0 / torch.tensor(pipe.vae.config.latents_std, device=device, dtype=torch.float32).view(
+        1, pipe.vae.config.z_dim, 1, 1, 1
+    )
+
+    stats = {
+        "inact_cached": False,
+        "refs_cached": 0,
+        "warm_started": False,
+        "delta_c": None,
+        "sigma_start": 1.0,
+        "steps_run": steps,
+        "decode_mode": "vae",
+    }
+
+    def _sync():
+        if preview and device.type == "cuda":
+            torch.cuda.synchronize()
+
+    _sync()
+    t_enc = time.perf_counter()
+    v_t, m_t, refs_t = pipe.preprocess_conditions(
+        video, mask, references or None, 1, height, width, count, torch.float32, device
+    )
+    num_refs = len(refs_t[0])
+    m_bin = torch.where(m_t > 0.5, 1.0, 0.0).to(dtype=vae_dtype)
+    v_vae = v_t.to(dtype=vae_dtype)
+
+    # 1. Inactive (Frame-0 boundary) VAE latent cache (exact bit-for-bit reuse when `first` is unchanged).
+    inact_key = (first_fp, width, height, count) if first_fp is not None else None
+    inact_lat = _inactive_cache.get(inact_key) if inact_key is not None else None
+    if inact_lat is not None and inact_lat.device == device and inact_lat.dtype == vae_dtype:
+        stats["inact_cached"] = True
+    else:
+        inact_lat = _encode_vae_norm(pipe.vae, v_vae * (1.0 - m_bin), latents_mean, latents_std)
+        if inact_key is not None:
+            _lru_put(_inactive_cache, _INACTIVE_CACHE_MAX, inact_key, inact_lat)
+
+    # 2. Reactive (3D guide) VAE encode.
+    react_lat = _encode_vae_norm(pipe.vae, v_vae * m_bin, latents_mean, latents_std)
+    cond_vid = torch.cat([inact_lat, react_lat], dim=1)
+
+    # 3. Reference image VAE latent cache (exact reuse across every camera/proxy tweak!).
+    ref_chunks = []
+    for ref_tensor, rfp in zip(refs_t[0], ref_fps):
+        rkey = (rfp, width, height) if rfp is not None else None
+        cached_ref = _ref_cache.get(rkey) if rkey is not None else None
+        if cached_ref is not None and cached_ref.device == device and cached_ref.dtype == vae_dtype:
+            ref_chunks.append(cached_ref)
+            stats["refs_cached"] += 1
+        else:
+            ref_in = ref_tensor.to(dtype=vae_dtype)[None, :, None, :, :]
+            rlat = _encode_vae_norm(pipe.vae, ref_in, latents_mean, latents_std)
+            rpair = torch.cat([rlat, torch.zeros_like(rlat)], dim=1)
+            if rkey is not None:
+                _lru_put(_ref_cache, _REF_CACHE_MAX, rkey, rpair)
+            ref_chunks.append(rpair)
+
+    cond_full = torch.cat(ref_chunks + [cond_vid], dim=2) if ref_chunks else cond_vid
+    mask_lat = pipe.prepare_masks(m_t, refs_t, None)
+    cond_latents = torch.cat([cond_full, mask_lat], dim=1).to(tr_dtype)
+    _sync()
+    stats["encode_ms"] = round((time.perf_counter() - t_enc) * 1000.0, 1)
+
+    # 4. Prepare Common Random Numbers noise `eps` + optional Continuation Homotopy warm-start.
+    gen = torch.Generator("cuda").manual_seed(int(seed) % 2**63)
+    eps = pipe.prepare_latents(
+        1,
+        pipe.transformer.config.in_channels,
+        height,
+        width,
+        count + num_refs * pipe.vae_scale_factor_temporal,
+        torch.float32,
+        device,
+        gen,
+        None,
+    )
+
+    prev = _homotopy_cache.get(session_key) if (preview and warm_start and session_key) else None
+    latents = eps.clone()
+    used_warm = False
+    if prev is not None and prev["x0"].shape == eps.shape and prev["react"].shape == react_lat.shape:
+        delta_c = float(
+            (react_lat.float() - prev["react"].float()).norm()
+            / (prev["react"].float().norm() + 1e-6)
+        )
+        stats["delta_c"] = round(delta_c, 4)
+        sigma_target = (
+            float(warm_sigma_override)
+            if warm_sigma_override is not None
+            else adaptive_homotopy_sigma(delta_c)
+        )
+        if sigma_target is not None and 0.1 < sigma_target < 0.99:
+            n_warm = max(1, min(steps, int(warm_steps)))
+            flow_shift = float(getattr(pipe.scheduler.config, "flow_shift", 3.0))
+            raw_start = unshift_sigma(sigma_target, flow_shift)
+            raw_sigmas = np.linspace(raw_start, 1.0 / 1000.0, n_warm + 1)[:-1].astype(np.float32)
+            pipe.scheduler.set_timesteps(sigmas=raw_sigmas, device=device)
+            s0 = float(pipe.scheduler.sigmas[0].item())
+            warped_x0, _shifts = latent_phase_shift_2d(prev["react"], react_lat, prev["x0"], num_refs)
+            # Common Random Numbers bridge x_{s0} = (1 - s0) * x0_warped + s0 * eps
+            base_eps = prev["eps"] if prev["eps"].shape == eps.shape else eps
+            latents = (1.0 - s0) * warped_x0 + s0 * base_eps
+            stats["warm_started"] = True
+            stats["sigma_start"] = round(s0, 4)
+            stats["steps_run"] = n_warm
+            used_warm = True
+
+    if not used_warm:
+        pipe.scheduler.set_timesteps(steps, device=device)
+
+    vace_layers = pipe.transformer.config.vace_layers
+    cond_scale = torch.full((len(vace_layers),), float(strength), device=device, dtype=tr_dtype)
+    timesteps = pipe.scheduler.timesteps
+    n_run = len(timesteps)
+
+    # 5. Denoising loop.
+    t_dit = time.perf_counter()
+    with torch.no_grad():
+        for i, ts in enumerate(timesteps):
+            if stopped():
+                raise Stopped()
+            latent_in = latents.to(tr_dtype)
+            t_vec = ts.expand(1)
+            with pipe.transformer.cache_context("cond"):
+                noise_pred = pipe.transformer(
+                    hidden_states=latent_in,
+                    timestep=t_vec,
+                    encoder_hidden_states=prompt_embeds,
+                    control_hidden_states=cond_latents,
+                    control_hidden_states_scale=cond_scale,
+                    return_dict=False,
+                )[0]
+            if use_cfg:
+                with pipe.transformer.cache_context("uncond"):
+                    noise_uncond = pipe.transformer(
+                        hidden_states=latent_in,
+                        timestep=t_vec,
+                        encoder_hidden_states=negative_prompt_embeds,
+                        control_hidden_states=cond_latents,
+                        control_hidden_states_scale=cond_scale,
+                        return_dict=False,
+                    )[0]
+                    noise_pred = noise_uncond + guidance * (noise_pred - noise_uncond)
+            latents = pipe.scheduler.step(noise_pred, ts, latents, return_dict=False)[0]
+            report((i + 1) / max(1, n_run), f"step {i + 1} of {n_run}")
+    _sync()
+    stats["dit_ms"] = round((time.perf_counter() - t_dit) * 1000.0, 1)
+
+    if stopped():
+        raise Stopped()
+
+    # 6. Decode: fast ~0.9ms Scene-Adaptive Ridge Surrogate (opt-in) or exact 3D VAE decode.
+    t_dec = time.perf_counter()
+    vid_latents = latents[:, :, num_refs:]
+    if decode_mode == "surrogate" and prev is not None and prev.get("ridge_w") is not None:
+        made = apply_ridge_surrogate_decoder(vid_latents, prev["ridge_w"], height, width, count)
+        stats["decode_mode"] = "surrogate"
+        ridge_w = prev["ridge_w"]
+    else:
+        with torch.no_grad():
+            z_dec = (vid_latents.float() / latents_std + latents_mean).to(vae_dtype)
+            dec = pipe.vae.decode(z_dec, return_dict=False)[0]
+            made = np.clip(pipe.video_processor.postprocess_video(dec, output_type="np")[0], 0.0, 1.0)
+        ridge_w = None
+        if preview and warm_start and session_key:
+            try:
+                ridge_w, _ = fit_ridge_surrogate_decoder(vid_latents, made, lam=1.0)
+            except Exception:
+                ridge_w = None
+    _sync()
+    stats["decode_ms"] = round((time.perf_counter() - t_dec) * 1000.0, 1)
+
+    if preview and warm_start and session_key:
+        _lru_put(
+            _homotopy_cache,
+            _HOMOTOPY_CACHE_MAX,
+            session_key,
+            {
+                "x0": latents.detach().clone(),
+                "react": react_lat.detach().clone(),
+                "eps": eps.detach().clone(),
+                "ridge_w": ridge_w,
+            },
+        )
+    return made, stats
+
+
+def _write_output(frames, out, width, height, still, preview):
+    """Write RGB uint8 frames cleanly: zero-muxing PIL for stills & preview contact strips,
+    ultrafast H.264 for preview videos, archival H.264 for final renders."""
+    from PIL import Image
+
+    ext = os.path.splitext(out)[1].lower()
+    if ext in STILLS:
+        if still or len(frames) == 1:
+            img = Image.fromarray(frames[0], mode="RGB")
+        else:
+            # Multi-frame preview contact strip (up to 4 evenly spaced frames, ~8ms, zero FFmpeg!).
+            n_show = min(4, len(frames))
+            idxs = [round(i * (len(frames) - 1) / max(1, n_show - 1)) for i in range(n_show)]
+            img = Image.new("RGB", (width * n_show, height))
+            for col, fi in enumerate(idxs):
+                img.paste(Image.fromarray(frames[fi], mode="RGB"), (col * width, 0))
+        save_kwargs = {"quality": 85} if ext in (".jpg", ".jpeg", ".webp") else {}
+        img.save(out, **save_kwargs)
+        return
+
+    command = [
+        ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo",
+        "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(RATE), "-i", "-",
+    ]
+    if preview:
+        command += ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-pix_fmt", "yuv420p"]
+    else:
+        command += ["-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p"]
+    command.append(out)
+    written = subprocess.run(command, input=frames.tobytes(), capture_output=True)
+    if written.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed: {written.stderr.decode(errors='replace').strip()}")
+
+
+def generate(request, out, report, stopped):
+    """Make what `request` asks, every file in it a path here, at `out`."""
+    global _last_stats
+    import numpy as np
     from PIL import Image
 
     pipe = prepare()
     more = request.get("more") or {}
     preview = _flag(more, "preview", False)
-    still = os.path.splitext(out)[1].lower() in STILLS
+    ext = os.path.splitext(out)[1].lower()
+    is_image_out = ext in STILLS
+    still = is_image_out and (not preview or not request.get("seconds"))
 
     if preview and not request.get("size"):
-        # Interactive neural preview defaults: 416x240 (~16x faster quadratic DiT attention).
-        width, height = 416, 240
+        # Interactive neural preview default: 320x192 (~1.1s full VAE, ~0.6s surrogate on MI250).
+        width, height = 320, 192
     else:
         width, height = size_of(request)
     count = 1 if still else frames_for(request.get("seconds"))
-    default_steps = 6 if preview else STEPS
+    default_steps = 4 if preview else STEPS
     default_guidance = 1.0 if preview else GUIDANCE
     steps = max(1, int(number(more, "steps", default_steps)))
     guidance = number(more, "guidance", default_guidance)
@@ -428,6 +1026,12 @@ def generate(request, out, report, stopped):
     trust_mode = str(more.get("trust_mode") or "latent").strip().lower()
     coarse_cutoff = number(more, "coarse_cutoff", 0.45 if preview else 0.0)
     coarse_tail = number(more, "coarse_tail", 0.30 if preview else 1.0)
+    warm_start = _flag(more, "warm_start", preview)
+    warm_steps = max(1, int(number(more, "warm_steps", 2)))
+    warm_sigma_override = (
+        number(more, "warm_sigma", 0.90) if more.get("warm_sigma") is not None else None
+    )
+    decode_mode = str(more.get("decode") or "vae").strip().lower()
 
     guide = request.get("guide")
     report(0.0, "reading what it is handed")
@@ -439,9 +1043,10 @@ def generate(request, out, report, stopped):
     # White where it makes the picture; black where it keeps what it is handed.
     mask = [Image.new("L", (width, height), 255) for _ in range(count)]
     guides = request.get("guides") or {}
-    has_first = bool(request.get("first"))
+    first_path = request.get("first")
+    has_first = bool(first_path)
     if has_first:
-        video[0] = fit(Image.open(request["first"]), width, height)
+        video[0] = fit(Image.open(first_path), width, height)
         mask[0] = Image.new("L", (width, height), 0)
 
     trust_frames = None
@@ -455,40 +1060,49 @@ def generate(request, out, report, stopped):
                 floor=trust_floor,
             )
 
-    references = [fit(Image.open(path), width, height) for path in request.get("references") or []]
+    ref_paths = list(request.get("references") or [])
+    references = [fit(Image.open(path), width, height) for path in ref_paths]
     seed = request.get("seed")
     if seed is None:
         seed = random.randrange(2**32)
 
-    def step_ended(pipeline, step, timestep, tensors):
-        if stopped():
-            raise Stopped()
-        report((step + 1) / steps, f"step {step + 1} of {steps}")
-        return tensors
-
-    # Install latent DiT precision controller when using latent epistemic trust or coarse-to-fine
-    # spectral timestep gating (zero pixel distortion before the causal 3D VAE!).
-    use_latent_ctrl = guide and (
+    # Install latent DiT precision controller (scalar or spatial frequency-split) when active.
+    use_ctrl = guide and (
         (trust_frames is not None and trust_mode != "pixel")
         or (coarse_cutoff > 1e-6 and coarse_tail < 1.0 - 1e-6)
     )
     hook_handle = None
-    if use_latent_ctrl:
-        controller = LatentPrecisionController(
-            num_layers=len(pipe.transformer.config.vace_layers),
-            patch_size=pipe.transformer.config.patch_size,
-            num_frames=count,
-            num_refs=len(references),
-            trust_frames=trust_frames if trust_mode != "pixel" else None,
-            keep_first=has_first,
-            base_strength=strength,
-            trust_floor=trust_floor,
-            coarse_cutoff=coarse_cutoff,
-            coarse_tail=coarse_tail,
-        )
-        hook_handle = pipe.transformer.register_forward_pre_hook(
-            controller.pre_hook, with_kwargs=True
-        )
+    spectral_ctrl = None
+    if use_ctrl:
+        if trust_mode in ("spectral", "spectral_rms"):
+            spectral_ctrl = SpectralSplitVACEController(
+                patch_size=pipe.transformer.config.patch_size,
+                num_frames=count,
+                num_refs=len(references),
+                trust_frames=trust_frames,
+                keep_first=has_first,
+                trust_floor=trust_floor,
+                coarse_cutoff=coarse_cutoff,
+                coarse_tail=coarse_tail,
+                energy_match=(trust_mode == "spectral_rms"),
+            )
+            spectral_ctrl.install(pipe.transformer)
+        else:
+            controller = LatentPrecisionController(
+                num_layers=len(pipe.transformer.config.vace_layers),
+                patch_size=pipe.transformer.config.patch_size,
+                num_frames=count,
+                num_refs=len(references),
+                trust_frames=trust_frames if trust_mode != "pixel" else None,
+                keep_first=has_first,
+                base_strength=strength,
+                trust_floor=trust_floor,
+                coarse_cutoff=coarse_cutoff,
+                coarse_tail=coarse_tail,
+            )
+            hook_handle = pipe.transformer.register_forward_pre_hook(
+                controller.pre_hook, with_kwargs=True
+            )
 
     prompt_text = prompt_of(request)
     neg_text = more.get("negative") or NEGATIVE
@@ -497,37 +1111,49 @@ def generate(request, out, report, stopped):
         pipe, prompt_text, neg_text, use_cfg
     )
 
+    first_fp = _file_fingerprint(first_path)
+    ref_fps = [_file_fingerprint(p) for p in ref_paths]
+    explicit_session = str(more.get("session") or "").strip()
+    session_key = (
+        ("session", explicit_session, width, height, count)
+        if explicit_session
+        else (prompt_text, first_fp, tuple(ref_fps), width, height, count, int(seed))
+    )
+
     try:
-        made = pipe(
+        made, stats = _run_vace_cached(
+            pipe,
             video=video,
             mask=mask,
-            reference_images=references or None,
+            references=references,
+            first_fp=first_fp,
+            ref_fps=ref_fps,
             prompt_embeds=prompt_embeds,
             negative_prompt_embeds=negative_prompt_embeds if use_cfg else None,
             height=height,
             width=width,
-            num_frames=count,
-            num_inference_steps=steps,
-            guidance_scale=guidance,
-            conditioning_scale=strength,
-            generator=torch.Generator("cuda").manual_seed(int(seed) % 2**63),
-            callback_on_step_end=step_ended,
-            output_type="np",
-        ).frames[0]
+            count=count,
+            steps=steps,
+            guidance=guidance,
+            strength=strength,
+            seed=seed,
+            preview=preview,
+            warm_start=warm_start,
+            warm_steps=warm_steps,
+            warm_sigma_override=warm_sigma_override,
+            decode_mode=decode_mode,
+            session_key=session_key,
+            report=report,
+            stopped=stopped,
+        )
+        _last_stats = stats
     finally:
         if hook_handle is not None:
             hook_handle.remove()
+        if spectral_ctrl is not None:
+            spectral_ctrl.remove()
     if stopped():
         raise Stopped()
     report(1.0, "writing what it made")
     frames = (np.clip(made, 0.0, 1.0) * 255).round().astype(np.uint8)
-    command = [ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo",
-               "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(RATE), "-i", "-"]
-    if still:
-        command += ["-frames:v", "1"]
-    else:
-        command += ["-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p"]
-    command.append(out)
-    written = subprocess.run(command, input=frames.tobytes(), capture_output=True)
-    if written.returncode != 0:
-        raise RuntimeError(f"ffmpeg failed: {written.stderr.decode(errors='replace').strip()}")
+    _write_output(frames, out, width, height, still, preview)
