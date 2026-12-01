@@ -17,6 +17,7 @@ pub(crate) fn shared(directory: &Path) -> Shared {
         agent: Default::default(),
         viewer: Default::default(),
         preview: Default::default(),
+        neural: Default::default(),
         effect_previews: AtomicU64::new(0),
         media: Default::default(),
         check: Default::default(),

@@ -333,6 +333,7 @@ pub(crate) fn exit_preview(shared: &Arc<Shared>, tx: &Outbox) {
 /// What follows an exit, once its previews are asked to stop.
 fn exited_preview(shared: &Shared, tx: &Outbox) {
     cancel_preview(shared);
+    crate::viewer::neural::deactivate(shared, tx);
     let model = shared.model.lock().ok().and_then(|model| model.clone());
     if let (Some(model), Ok(mut slot)) = (model, shared.viewer.project.lock()) {
         // A preview that was not stopped in time is waiting in the slot or
@@ -433,6 +434,65 @@ fn remove_preview(file: &Path) -> bool {
         Ok(()) => true,
         Err(err) => err.kind() == std::io::ErrorKind::NotFound,
     }
+}
+
+/// A project that plays a video-only rendered neural preview (`output`, `width × height`) in
+/// place of the program inside the stage viewer.
+pub(crate) fn rendered_video_only_preview(
+    program: &Project,
+    output: &str,
+    width: u32,
+    height: u32,
+    duration: Time,
+) -> Option<Project> {
+    let sequence = program.sequences.first()?;
+    let id = |text: &str| Id::new(text).ok();
+    let media = id("neural-preview")?;
+    let clip = Clip::new(
+        id("neural-preview-picture")?,
+        Content::Media {
+            media: media.clone(),
+            source_in: Time::ZERO,
+            speed: Ratio::ONE.into(),
+        },
+        Time::ZERO,
+        duration,
+    );
+    let mut picture = Track::new(id("V1")?, TrackKind::Video);
+    picture.clips.push(clip);
+    Some(Project {
+        name: program.name.clone(),
+        media: vec![Media {
+            id: media,
+            path: output.to_owned(),
+            rate: sequence.rate,
+            drop_frame: false,
+            start: Time::ZERO,
+            duration,
+            video: Some(VideoInfo {
+                width,
+                height,
+                alpha: false,
+                ..Default::default()
+            }),
+            audio: None,
+            reel: None,
+            recipe: None,
+            steps: Vec::new(),
+            sync: None,
+        }],
+        sequences: vec![Sequence {
+            id: id("program")?,
+            name: String::new(),
+            width,
+            height,
+            tracks: vec![picture],
+            markers: Vec::new(),
+            start: Time::ZERO,
+            ..sequence.clone()
+        }],
+        retired: Default::default(),
+    })
 }
 
 /// A project that plays a rendered preview of `program` in its place: all

@@ -130,6 +130,13 @@ impl StageView {
             });
             return (Some(Hue::Computer), said);
         }
+        if state.neural.rendering() {
+            let mode = if state.neural.fast() { "Fast" } else { "Crisp" };
+            return (
+                Some(Hue::Computer),
+                Some(Said::words(format!("Neural preview ({mode})…"))),
+            );
+        }
         // A change reel's previews and a first cut's are the reel's and the
         // cut card's to say, not the chip's too; an export still is.
         let quiet = state.preview.rendering() && (session.reel().is_some() || session.cutting());

@@ -5,8 +5,8 @@
 use kerf_engine::error::{EngineError, Result};
 use kerf_engine::recipe::model::Generation;
 use kerf_generate_api::{
-    path, ApiError, Created, GenerateRequest, GenerationState, ModelList, NamedModel, Sha256,
-    AUTHORIZATION,
+    path, ApiError, Created, GenerateRequest, GenerationState, ModelList, NamedModel,
+    PreviewResponse, Sha256, AUTHORIZATION,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256 as Hasher};
@@ -329,6 +329,85 @@ impl Asking<'_> {
         }
         Ok(())
     }
+}
+
+/// Telemetry returned by a synchronous `POST /v1/preview` call.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PreviewResult {
+    pub elapsed_ms: f64,
+    pub stats: Option<serde_json::Value>,
+}
+
+/// Ask provider `provider`, the server at `url`, for a synchronous low-latency neural preview
+/// (`POST /v1/preview`), skipping batch queue polling and writing the returned file to `out`.
+pub(crate) fn preview(
+    provider: &str,
+    url: &str,
+    model: &str,
+    generation: &Generation,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<PreviewResult> {
+    let key = key(provider).ok_or_else(|| {
+        failed(format!(
+            "provider `{provider}` has no key: set it in Settings ▸ Generation, or in {KEY_ENV}"
+        ))
+    })?;
+    let asking = Asking {
+        url,
+        key,
+        agent: agent(Some(Duration::from_secs(120))),
+    };
+    let request: &GenerateRequest = generation.request;
+    let out = Path::new(&request.out);
+    let mut sent: BTreeMap<String, Sha256> = BTreeMap::new();
+    let mut sending = |file: String| -> Result<Sha256> {
+        if let Some(sha256) = sent.get(&file) {
+            return Ok(sha256.clone());
+        }
+        if generation.cancellation.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+        let sha256 = asking.send(Path::new(&file))?;
+        sent.insert(file, sha256.clone());
+        Ok(sha256)
+    };
+    let mut asked = request.clone().try_map(&mut sending)?;
+    asked.model = model.to_owned();
+    asked
+        .more
+        .entry("preview".to_owned())
+        .or_insert_with(|| "true".to_owned());
+    asked.out = out
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "preview.mp4".to_owned());
+    if generation.cancellation.is_cancelled() {
+        return Err(EngineError::Cancelled);
+    }
+    on_line(&format!("previewing on {provider}/{model}"));
+    let mut response = asking
+        .agent
+        .post(asking.at(path::PREVIEW))
+        .header(AUTHORIZATION, asking.bearer())
+        .send_json(&asked)
+        .map_err(|error| failed(format!("cannot reach {url}: {error}")))?;
+    if !response.status().is_success() {
+        return Err(failed(refused(url, &mut response)));
+    }
+    let PreviewResponse {
+        out: made,
+        elapsed_ms,
+        stats,
+    } = response.body_mut().read_json().map_err(|error| {
+        failed(format!(
+            "{url} answered /v1/preview in a way Kerf does not read: {error}"
+        ))
+    })?;
+    if generation.cancellation.is_cancelled() {
+        return Err(EngineError::Cancelled);
+    }
+    asking.fetch(&made, out)?;
+    Ok(PreviewResult { elapsed_ms, stats })
 }
 
 /// Ask provider `provider`, the server at `url`, for what `generation` asks of its model

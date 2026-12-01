@@ -19,7 +19,7 @@ use settings::{ProviderSettings, Settings};
 use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock};
 
-pub use endpoint::{give_key, key, models as ask_models, secret_name, KEY_ENV};
+pub use endpoint::{give_key, key, models as ask_models, secret_name, PreviewResult, KEY_ENV};
 pub use kerf_generate_api as api;
 
 /// The file this process reads in place of the one the environment names, set by
@@ -118,6 +118,87 @@ impl Generator {
     /// with why: the models it is known to reach are those Kerf's cache last kept, if any.
     pub fn unreached(&self) -> &[(String, String)] {
         &self.unreached
+    }
+
+    /// Pick the first configured guide-following model suitable for live neural preview
+    /// (preferring endpoint servers with `/v1/preview`), returning its callable name.
+    pub fn neural_preview_model(&self) -> Option<String> {
+        let endpoint_names: std::collections::BTreeSet<&str> = self
+            .settings
+            .providers()
+            .filter_map(|(name, cfg)| {
+                matches!(cfg, ProviderSettings::Endpoint { .. }).then_some(name)
+            })
+            .collect();
+        let format_name = |m: &CatalogModel| {
+            let count = self
+                .catalog
+                .models
+                .iter()
+                .filter(|other| other.name == m.name)
+                .count();
+            if count > 1 {
+                format!("{}/{}", m.provider, m.name)
+            } else {
+                m.name.clone()
+            }
+        };
+        // Prefer an endpoint model that explicitly declares reading `guide`.
+        if let Some(m) = self.catalog.models.iter().find(|m| {
+            endpoint_names.contains(m.provider.as_str())
+                && m.spec
+                    .as_ref()
+                    .and_then(|s| s.follows_a_guide())
+                    .unwrap_or(false)
+        }) {
+            return Some(format_name(m));
+        }
+        // Fallback: any guide-following model.
+        self.catalog
+            .models
+            .iter()
+            .find(|m| {
+                m.spec
+                    .as_ref()
+                    .and_then(|s| s.follows_a_guide())
+                    .unwrap_or(false)
+            })
+            .map(format_name)
+    }
+
+    /// Synchronous low-latency neural preview (`POST /v1/preview` on endpoint providers,
+    /// falling back to normal `generate` for local command providers).
+    pub fn preview(
+        &self,
+        generation: &Generation,
+        on_line: &mut dyn FnMut(&str),
+    ) -> Result<PreviewResult> {
+        let model = self.catalog.find(&generation.request.model)?;
+        let provider = self
+            .settings
+            .providers()
+            .find(|(name, _)| *name == model.provider)
+            .map(|(_, said)| said)
+            .expect("every model of the catalog is a provider's");
+        match provider {
+            ProviderSettings::Endpoint { url } => {
+                endpoint::preview(&model.provider, url, &model.name, generation, on_line)
+            }
+            ProviderSettings::Command { run, takes } => {
+                let started = std::time::Instant::now();
+                command::generate(
+                    &generation.request.model,
+                    run,
+                    takes.as_ref(),
+                    generation,
+                    on_line,
+                )?;
+                Ok(PreviewResult {
+                    elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    stats: None,
+                })
+            }
+        }
     }
 }
 

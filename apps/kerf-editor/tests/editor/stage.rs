@@ -20,11 +20,12 @@ use kerf_editor::stage::overlay::{
     Projective, Props, Pt, DRAW_LEAST, SAMPLED_STEPS,
 };
 use kerf_editor::stage::{
-    base64_decode, hud, kerf_cutting, placed_clips, poster_source, preview_chip_words,
-    previewed_version, releases_cover, shows_program, snap_bounds, transport_reasons,
-    transport_tip, wide, zoom_words, zoomed, Heard, Kept, TRANSPORT, WIDE_FROM, ZOOMS,
+    base64_decode, hud, kerf_cutting, neural_button_label, neural_button_tip, neural_decode_label,
+    placed_clips, poster_source, preview_chip_words, previewed_version, releases_cover,
+    shows_program, snap_bounds, transport_reasons, transport_tip, wide, zoom_words, zoomed, Heard,
+    Kept, TRANSPORT, WIDE_FROM, ZOOMS,
 };
-use kerf_editor::store::{EditorState, Making, Preview};
+use kerf_editor::store::{Change, EditorState, Making, Preview};
 use kerf_editor::workspace::render_stop_holds;
 use proptest::prelude::*;
 use serde_json::{json, Value};
@@ -2366,4 +2367,70 @@ fn a_preview_to_render_says_why() {
         ..Preview::default()
     };
     assert_eq!(ready.reason(), None);
+}
+
+#[test]
+fn neural_preview_state_transitions_and_transport_labels() {
+    let mut state = EditorState::default();
+    assert!(!state.neural.active);
+    assert_eq!(neural_button_label(&state.neural), "Neural");
+    assert_eq!(neural_decode_label(state.neural.fast()), "Crisp");
+    assert!(neural_button_tip(&state.neural).contains("click to enable"));
+
+    // Rendering in Fast (surrogate) mode.
+    let change = state.apply(&event(json!({
+        "type": "neural_preview",
+        "active": true,
+        "status": "rendering",
+        "decodeMode": "surrogate",
+        "model": "wan-vace"
+    })));
+    assert_eq!(change, Change::Preview);
+    assert!(state.neural.active);
+    assert!(state.neural.rendering());
+    assert!(state.neural.fast());
+    assert_eq!(neural_button_label(&state.neural), "Neural…");
+    assert_eq!(neural_decode_label(state.neural.fast()), "Fast");
+    assert!(neural_button_tip(&state.neural).contains("Fast"));
+
+    // Ready after warm sub-second MI250 render.
+    let change = state.apply(&event(json!({
+        "type": "neural_preview",
+        "active": true,
+        "status": "ready",
+        "elapsedMs": 789.7,
+        "warmStarted": true,
+        "decodeMode": "surrogate",
+        "model": "wan-vace"
+    })));
+    assert_eq!(change, Change::Preview);
+    assert!(state.neural.active);
+    assert!(!state.neural.rendering());
+    assert_eq!(neural_button_label(&state.neural), "Neural · 0.8s");
+    let ready_tip = neural_button_tip(&state.neural);
+    assert!(ready_tip.contains("wan-vace"), "{ready_tip}");
+    assert!(ready_tip.contains("warm, Fast"), "{ready_tip}");
+
+    // Disconnecting kerfd resets active neural preview cleanly.
+    state.apply(&event(json!({
+        "type": "connection",
+        "status": "disconnected",
+        "message": "lost"
+    })));
+    assert!(!state.neural.active);
+    assert_eq!(state.neural.status, "off");
+
+    // Error event surfaces message in tooltip and in-place preview notice.
+    state.apply(&event(json!({
+        "type": "neural_preview",
+        "active": false,
+        "status": "error",
+        "message": "no generation endpoint"
+    })));
+    assert!(!state.neural.active);
+    assert!(neural_button_tip(&state.neural).contains("no generation endpoint"));
+    assert!(state
+        .notices
+        .iter()
+        .any(|notice| notice.error && notice.text.contains("no generation endpoint")));
 }

@@ -48,6 +48,8 @@ struct Arguments {
     window_size: Option<(f32, f32)>,
     screenshot: Option<PathBuf>,
     render_preview: bool,
+    neural_preview: bool,
+    neural_decode: Option<String>,
     /// `--graph` and `--graph-node`: the shot's graph to open.
     graph: Option<kerf_editor::making::GraphStart>,
 }
@@ -63,11 +65,11 @@ impl Arguments {
     /// question to GitHub) and neither hands links over nor takes them: a
     /// smoke run, or one that renders a preview.
     fn quiet(&self) -> bool {
-        self.smoke() || self.render_preview
+        self.smoke() || self.render_preview || self.neural_preview
     }
 }
 
-const USAGE: &str = "usage: kerf-editor [project | kerf://link…] [kerfd] [--quit-after-ms MS] [--settings-dir DIR] [--window-size WxH] [--render-preview] [--screenshot FILE] [--graph MEDIA [--graph-node ID]]\n       kerf-editor --serve-mcp --dir PROJECT";
+const USAGE: &str = "usage: kerf-editor [project | kerf://link…] [kerfd] [--quit-after-ms MS] [--settings-dir DIR] [--window-size WxH] [--render-preview] [--neural-preview [--neural-decode fast|crisp]] [--screenshot FILE] [--graph MEDIA [--graph-node ID]]\n       kerf-editor --serve-mcp --dir PROJECT";
 
 fn arguments(raw: &[String]) -> Result<Arguments, String> {
     let mut raw = raw.to_vec();
@@ -79,6 +81,8 @@ fn arguments(raw: &[String]) -> Result<Arguments, String> {
     let mut window_size = None;
     let mut screenshot = None;
     let mut render_preview = false;
+    let mut neural_preview = false;
+    let mut neural_decode = None;
     let mut iter = raw.iter();
     while let Some(argument) = iter.next() {
         // `--option=value` as well as `--option value`.
@@ -112,6 +116,8 @@ fn arguments(raw: &[String]) -> Result<Arguments, String> {
             }
             "--screenshot" => screenshot = Some(PathBuf::from(value("a file")?)),
             "--render-preview" => render_preview = true,
+            "--neural-preview" => neural_preview = true,
+            "--neural-decode" => neural_decode = Some(value("a decode mode (fast|crisp)")?),
             "--help" | "-h" => return Err(USAGE.into()),
             other if other.starts_with("--") => return Err(format!("unknown option {other}")),
             other if links::is_link(other) => links.push(other.to_owned()),
@@ -140,6 +146,8 @@ fn arguments(raw: &[String]) -> Result<Arguments, String> {
         window_size,
         screenshot,
         render_preview,
+        neural_preview,
+        neural_decode,
         graph,
     })
 }
@@ -245,6 +253,8 @@ fn main() {
             .flatten()
     });
     let render_preview = arguments.render_preview && project.is_some();
+    let neural_preview = arguments.neural_preview && project.is_some();
+    let neural_decode = arguments.neural_decode;
     let graph = arguments
         .graph
         .filter(|_| project.is_some() || link.is_some());
@@ -308,6 +318,9 @@ fn main() {
         }
         if render_preview {
             app::render_preview_when_up(cx);
+        }
+        if neural_preview {
+            app::neural_preview_when_up(neural_decode, cx);
         }
         if let Some(start) = graph {
             app::open_graph_when_up(start, cx);

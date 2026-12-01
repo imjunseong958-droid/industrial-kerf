@@ -947,6 +947,36 @@ pub fn render_preview_when_up(cx: &mut App) {
     .detach();
 }
 
+/// Enables Live Neural Viewport preview on the first project open once kerfd
+/// has it (`--neural-preview`).
+pub fn neural_preview_when_up(decode: Option<String>, cx: &mut App) {
+    let Some(session) = cx
+        .try_global::<Opened>()
+        .and_then(|opened| opened.0.first())
+        .and_then(|open| open.session.upgrade())
+    else {
+        return;
+    };
+    fn start(session: &Entity<Session>, decode: Option<&str>, cx: &mut App) {
+        session.update(cx, |session, cx| {
+            session.set_neural_preview(true, decode);
+            cx.notify();
+        });
+    }
+    if session.read(cx).state.opened_or_failed() {
+        start(&session, decode.as_deref(), cx);
+        return;
+    }
+    let mut waiting = true;
+    cx.subscribe(&session, move |session, _: &Change, cx| {
+        if waiting && session.read(cx).state.opened_or_failed() {
+            waiting = false;
+            start(&session, decode.as_deref(), cx);
+        }
+    })
+    .detach();
+}
+
 /// Opens the shot's graph `start` names (`--graph`, `--graph-node`) in the
 /// first project's window, once its project has said that media
 /// ([`editor_making::making::open_when_ready`]).

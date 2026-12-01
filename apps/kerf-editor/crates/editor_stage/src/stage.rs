@@ -46,7 +46,10 @@ pub use shown::shows_program;
 pub use skim::{skim, Heard, Kept};
 pub use stand_in::{placed_clips, poster_source, releases_cover};
 pub use tools::{mask_tool_id, MaskTool};
-pub use transport::{transport_reasons, transport_tip, TRANSPORT};
+pub use transport::{
+    neural_button_label, neural_button_tip, neural_decode_label, transport_reasons, transport_tip,
+    TRANSPORT,
+};
 
 use activity::{Hue, Said};
 use editor_session::session::{BridgeEvent, Session};

@@ -9,6 +9,139 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
 
+/// Render `frame_count` frames of `sequence` in `pass` at `(width, height)` and `fps` to an
+/// ultrafast preview MP4 (`out_path`) using a single FFmpeg sidecar (for low-latency live neural
+/// previews).
+pub fn write_guide_mp4(
+    project: &Project,
+    sequence: Option<&str>,
+    pass: kerf_compose::Pass,
+    size: (u32, u32),
+    fps: u32,
+    frame_count: usize,
+    out_path: &Path,
+) -> Result<()> {
+    let seq = crate::program::program_sequence(project, sequence)?;
+    let count = frame_count.max(1);
+    let target_w = size.0.max(16) & !1;
+    let target_h = size.1.max(16) & !1;
+    let scale = (f64::from(target_w) / f64::from(seq.width.max(1)))
+        .max(f64::from(target_h) / f64::from(seq.height.max(1)))
+        .min(1.0);
+    let comp = Compositor::new(
+        project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            sequence: Some(seq.id.to_string()),
+            pass,
+            captions: false,
+            ..ComposeOptions::default()
+        },
+    )?;
+    let first_frame = comp.frame(Time::ZERO, scale);
+    let (fw, fh) = (first_frame.width.max(2), first_frame.height.max(2));
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let filter = format!(
+        "scale={target_w}:{target_h}:force_original_aspect_ratio=increase,crop={target_w}:{target_h}"
+    );
+    let mut cmd = crate::process::ffmpeg::hidden_command(resolve_ffmpeg_bin());
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-s"])
+        .arg(format!("{fw}x{fh}"))
+        .args(["-r", &fps.max(1).to_string(), "-i", "-", "-vf", &filter])
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(out_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = kerf_sidecar::Sidecar::start_uncancellable(&mut cmd)?;
+    let errors = crate::process::sidecar::drain_stderr(child.stderr.take());
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| EngineError::msg("ffmpeg stdin unavailable for guide preview"))?;
+    let dur_secs = seq.duration().seconds().max(0.0);
+    let step_secs = 1.0 / f64::from(fps.max(1));
+    stdin.write_all(&first_frame.rgba)?;
+    for idx in 1..count {
+        let t_secs = (idx as f64 * step_secs).min(dur_secs);
+        let at = Time::from_seconds(t_secs).unwrap_or(Time::ZERO);
+        let fr = comp.frame(at, scale);
+        stdin.write_all(&fr.rgba)?;
+    }
+    drop(stdin);
+    let status = child.wait()?;
+    let errors = errors.join().unwrap_or_default();
+    if !status.success() {
+        return Err(EngineError::msg(format!(
+            "ffmpeg could not write preview guide {}: {}",
+            out_path.display(),
+            errors.trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Extract a single anchored frame (`@first`, `@last`, `@Nf`, `@Ss`) from `video` to `out_png`.
+pub fn extract_anchor_frame(
+    video: &Path,
+    anchor: kerf_model::making::FrameAnchor,
+    out_png: &Path,
+) -> Result<()> {
+    use kerf_model::making::FrameAnchor;
+
+    let mut cmd = crate::process::ffmpeg::hidden_command(resolve_ffmpeg_bin());
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    match anchor {
+        FrameAnchor::First | FrameAnchor::Frame(0) => {
+            cmd.arg("-i").arg(video).args(["-frames:v", "1"]);
+        }
+        FrameAnchor::Last => {
+            cmd.args(["-sseof", "-0.25", "-i"])
+                .arg(video)
+                .args(["-update", "1", "-frames:v", "1"]);
+        }
+        FrameAnchor::Frame(n) => {
+            cmd.arg("-i").arg(video).args([
+                "-vf",
+                &format!("select=eq(n\\,{n})"),
+                "-fps_mode",
+                "vfr",
+                "-frames:v",
+                "1",
+            ]);
+        }
+        FrameAnchor::Time(t) => {
+            cmd.args(["-ss", &format!("{:.6}", t.seconds().max(0.0)), "-i"])
+                .arg(video)
+                .args(["-frames:v", "1"]);
+        }
+    }
+    cmd.arg(out_png);
+    let output = kerf_sidecar::output(&mut cmd)?;
+    if !output.status.success() || !out_png.is_file() {
+        return Err(EngineError::msg(format!(
+            "ffmpeg could not extract frame from {}: {}",
+            video.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
 /// Write `frame` to `path` as a PNG.
 pub fn write_png(frame: &Frame, path: &Path) -> Result<()> {
     #[expect(
