@@ -2,6 +2,7 @@
 //! playback session, its frames put where the editor takes them and its clock, state and
 //! levels said as events.
 
+pub(crate) mod neural;
 pub(crate) mod preview;
 
 use crate::event::{Preview, PreviewStatus};

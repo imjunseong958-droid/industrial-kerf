@@ -67,6 +67,7 @@ fn publish_snapshot(
                     shared.revision.fetch_add(1, Ordering::SeqCst);
                     install_project(shared, &mut slot, MediaProject::Native(project));
                 }
+                crate::viewer::neural::refresh_if_active(shared, tx);
             }
             Err(err) => error(tx, err.message),
         }

@@ -8,7 +8,8 @@ use crate::model::{
     TimelineShow, TurnShow,
 };
 use kerf_bridge::event::{
-    self, AgentUpdate, ConnectionStatus, Event, Export, ExportStatus, PresetInspection, ToolState,
+    self, AgentUpdate, ConnectionStatus, Event, Export, ExportStatus, NeuralPreviewStatus,
+    PresetInspection, ToolState,
 };
 use kerf_bridge::CommandName;
 use serde_json::Value;
@@ -463,6 +464,44 @@ pub struct Preview {
     pub proposal: Option<String>,
 }
 
+/// Live Neural Viewport preview state (`neural_preview` events).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NeuralPreview {
+    pub active: bool,
+    /// `"off"`, `"rendering"`, `"ready"`, `"error"`, or an unknown wire status.
+    pub status: String,
+    pub elapsed_ms: Option<f64>,
+    pub warm_started: bool,
+    /// `"vae"` (Crisp) or `"surrogate"` (Fast).
+    pub decode_mode: String,
+    pub model: Option<String>,
+    pub message: Option<String>,
+}
+
+impl Default for NeuralPreview {
+    fn default() -> Self {
+        Self {
+            active: false,
+            status: "off".to_owned(),
+            elapsed_ms: None,
+            warm_started: false,
+            decode_mode: "vae".to_owned(),
+            model: None,
+            message: None,
+        }
+    }
+}
+
+impl NeuralPreview {
+    pub fn rendering(&self) -> bool {
+        self.status == "rendering"
+    }
+
+    pub fn fast(&self) -> bool {
+        self.decode_mode == "surrogate"
+    }
+}
+
 /// What a preview needing a render says when the bridge gives no reason.
 pub const PREVIEW_REQUIRED: &str = "Rendered preview required";
 
@@ -603,6 +642,7 @@ pub struct EditorState {
     pub dropped: u64,
     pub playing: bool,
     pub preview: Preview,
+    pub neural: NeuralPreview,
     pub renders: Vec<RenderJob>,
     pub makings: BTreeMap<String, Making>,
     pub notices: Vec<Notice>,
@@ -805,6 +845,8 @@ impl EditorState {
                 if self.connection != Connection::Connected {
                     self.playing = false;
                     self.caption.clear();
+                    self.neural.active = false;
+                    self.neural.status = "off".to_owned();
                 }
                 Change::Connection
             }
@@ -1113,6 +1155,30 @@ impl EditorState {
                         hold
                     };
                     self.say_in_place(StatusLine::Preview, &said, failure, hold);
+                }
+                Change::Preview
+            }
+            Event::NeuralPreview(neural) => {
+                let decode_mode = neural
+                    .decode_mode
+                    .clone()
+                    .filter(|mode| !mode.trim().is_empty())
+                    .unwrap_or_else(|| self.neural.decode_mode.clone());
+                self.neural = NeuralPreview {
+                    active: neural.active,
+                    status: neural.status.as_str().to_owned(),
+                    elapsed_ms: neural.elapsed_ms,
+                    warm_started: neural.warm_started,
+                    decode_mode,
+                    model: neural.model.clone().or_else(|| self.neural.model.clone()),
+                    message: neural.message.clone(),
+                };
+                if neural.status == NeuralPreviewStatus::Error {
+                    let message = neural
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| "Neural preview failed".into());
+                    self.say_in_place(StatusLine::Preview, &message, true, None);
                 }
                 Change::Preview
             }

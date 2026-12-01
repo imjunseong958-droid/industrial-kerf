@@ -39,6 +39,8 @@ pub mod path {
     pub const MODELS: &str = "/v1/models";
     /// `POST`: a request.
     pub const GENERATIONS: &str = "/v1/generations";
+    /// `POST`: a synchronous low-latency preview request.
+    pub const PREVIEW: &str = "/v1/preview";
 
     /// `HEAD`, `PUT` and `GET`: the file of this SHA-256.
     pub fn file(sha256: &super::Sha256) -> String {
@@ -515,6 +517,17 @@ pub struct ModelList {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Created {
     pub id: String,
+}
+
+/// What `POST /v1/preview` answers: the preview asset's SHA-256, server timing, and optional
+/// cache/homotopy telemetry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PreviewResponse {
+    pub out: Sha256,
+    #[serde(default)]
+    pub elapsed_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<Value>,
 }
 
 /// How a request is going, as `GET /v1/generations/{id}` answers it. Once it is done, has

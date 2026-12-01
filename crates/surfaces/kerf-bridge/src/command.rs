@@ -96,6 +96,22 @@ pub enum Command {
     /// {status: exited}`, then `viewer_reset` and the program's own preview status when a
     /// preview was showing.
     PreviewExit,
+    /// Toggle or reconfigure Live Neural Preview (`POST /v1/preview`): while `enabled` is true,
+    /// renders the active sequence's 3D proxy guide (`Pass::Clay` or the shot's configured guide
+    /// pass), submits it synchronously to `kerf-gen` with boundary/reference VAE caching and
+    /// Continuation Homotopy warm-start, plays the resulting neural preview in the stage viewer,
+    /// and auto-refreshes whenever the project changes.
+    NeuralPreview {
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seconds: Option<f64>,
+    },
     /// Bring a file into the project. A project with a `media/` folder gets a copy there
     /// first (`<stem>-<8 hex of its SHA-256>.<ext>`, so every collaborator's copy of one file
     /// has one name), and the path is stored relative to the project. A file that does not
@@ -488,6 +504,7 @@ impl Command {
             Self::Preview { .. } => &CommandName::Preview,
             Self::PreviewStop => &CommandName::PreviewStop,
             Self::PreviewExit => &CommandName::PreviewExit,
+            Self::NeuralPreview { .. } => &CommandName::NeuralPreview,
             Self::Import { .. } => &CommandName::Import,
             Self::Edit { .. } => &CommandName::Edit,
             Self::Undo { .. } => &CommandName::Undo,
@@ -591,6 +608,7 @@ kerf_runtime::named! {
         Preview = "preview",
         PreviewStop = "preview_stop",
         PreviewExit = "preview_exit",
+        NeuralPreview = "neural_preview",
         Import = "import",
         Edit = "edit",
         Undo = "undo",

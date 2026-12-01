@@ -6144,3 +6144,272 @@ fn proxy_horizon_and_auto_block_sketch_from_footage_in_one_call() {
     assert_eq!(applied["status"], "accepted", "{applied}");
     assert_eq!(applied["check"]["valid"], true, "{applied}");
 }
+
+/// Multi-turn `AgentSession` + real `KerfMcpRouter` + bundled `proxy-scene` skill end-to-end
+/// verification: starts from raw 2D footage (zero 3D clips/metadata), inspects media, calls
+/// zero-model `autoBlock`, applies the 3D proxy script, adds a Frame-0 anchored 20° camera orbit,
+/// picks submodular multi-view references, and wires the `wan-vace` `spectral_rms` shot recipe.
+#[test]
+fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_spectral_render() {
+    use kerf_agent::{
+        AgentSession, LlmProvider, OpenAiApiMode, ProviderChunk, ProviderError, ProviderName,
+        ProviderRequest,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    if !ffmpeg_available() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    // Create unseen 2D driving video (bright street + moving red sedan) and drop ONLY the MP4
+    // into a fresh project with zero 3D proxies or matte files.
+    let footage_doc = "kerf 1\n\
+        project name=\"footage_src\"\n\
+        media m_src path=\"footage.mp4\" rate=16 dur=10f video=320x180\n  \
+          render s1 {out} size=320x180 rate=16\n\
+        sequence s1 rate=16 size=320x180 audio=48000\n  \
+          track V1 video\n    \
+            clip bg gen=solid@1 at=0f dur=10f\n      \
+              set color=#d8dee8\n  \
+          track V2 video\n    \
+            clip curb_l gen=mesh@1 at=0f dur=10f\n      \
+              set kind=box width=0.14 height=0.10 length=7.5 color=#26303d x=-0.95 y=0.52 z=4.0\n  \
+          track V3 video\n    \
+            clip curb_r gen=mesh@1 at=0f dur=10f\n      \
+              set kind=box width=0.14 height=0.10 length=7.5 color=#26303d x=0.95 y=0.52 z=4.0\n  \
+          track V4 video\n    \
+            clip car gen=mesh@1 at=0f dur=10f\n      \
+              set kind=car width=0.85 height=0.45 length=1.55 color=#d42420 x={0f:-0.28 9f:0.24} y=0.22 z={0f:2.5 9f:2.1} rotate_y={0f:65 9f:80}\n";
+    let src_proj = kerf_lang::parse_document(footage_doc, kerf_model::Catalog::builtin())
+        .unwrap()
+        .project;
+    let empty_gen = kerf_generate::Generator::read(&dir.path().join("no_models.json")).unwrap();
+    let plan = kerf_engine::recipe::plan(&src_proj, dir.path(), "m_src", &empty_gen).unwrap();
+    let made = kerf_engine::recipe::make(
+        &src_proj,
+        dir.path(),
+        &plan,
+        &empty_gen,
+        &kerf_engine::CancellationToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    std::fs::copy(
+        dir.path().join(&made.stored),
+        dir.path().join("footage.mp4"),
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.path().join("project.kerf"),
+        "kerf 1\n\
+         project name=\"AgentE2E\"\n\
+         media m1 path=\"footage.mp4\" rate=16 dur=10f video=320x180\n\
+         sequence s1 rate=16 size=320x180 audio=48000\n  \
+           track V1 video\n    \
+             clip src media=m1 at=0f dur=10f\n",
+    )
+    .unwrap();
+
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+    router.set_permissions(Some(kerf_mcp::permissions::Permissions {
+        mode: kerf_mcp::permissions::Mode::Auto,
+        ..kerf_mcp::permissions::Permissions::default()
+    }));
+
+    // Load bundled skills (including `proxy-scene`) and real MCP tools from the router.
+    let empty_dirs: [&std::path::Path; 0] = [];
+    let skills = kerf_skills::load_skills_with_bundled(&empty_dirs).unwrap();
+    assert!(
+        skills.iter().any(|s| s.name == "proxy-scene"),
+        "bundled skills must include proxy-scene"
+    );
+
+    /// Reactive multi-turn agent driver: parses actual MCP tool results from `request.messages`
+    /// and feeds real returned scripts (`autoBlock.script`, `cameraPath.script`, `refs.recipeArgs`)
+    /// into subsequent `edit` calls.
+    struct ProxySceneAgent {
+        turn: AtomicUsize,
+    }
+
+    fn last_tool_json(request: &ProviderRequest, tool_use_id: &str) -> Option<Value> {
+        for msg in request.messages.iter().rev() {
+            if let Some(arr) = msg["content"].as_array() {
+                for block in arr {
+                    if block["type"] == "tool_result" && block["tool_use_id"] == tool_use_id {
+                        if let Some(s) = block["content"].as_str() {
+                            return serde_json::from_str(s).ok();
+                        }
+                        if let Some(items) = block["content"].as_array() {
+                            for item in items {
+                                if let Some(s) = item["text"].as_str()
+                                    && let Ok(v) = serde_json::from_str(s)
+                                {
+                                    return Some(v);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    impl LlmProvider for ProxySceneAgent {
+        fn name(&self) -> ProviderName {
+            ProviderName::Anthropic
+        }
+        fn default_model(&self) -> &'static str {
+            "proxy-scene-harness"
+        }
+        fn stream(&self, request: &ProviderRequest) -> Result<Vec<ProviderChunk>, ProviderError> {
+            assert!(
+                request.system.contains("proxy-scene") && request.system.contains("autoBlock"),
+                "system prompt must advertise proxy-scene autoBlock workflow"
+            );
+            let step = self.turn.fetch_add(1, Ordering::SeqCst);
+            let (stop_reason, content) = match step {
+                0 => (
+                    "tool_use",
+                    vec![
+                        json!({
+                            "type": "tool_use",
+                            "id": "call_media",
+                            "name": "look",
+                            "input": {"media": "m1"}
+                        }),
+                        json!({
+                            "type": "tool_use",
+                            "id": "call_autoblock",
+                            "name": "look",
+                            "input": {
+                                "proxy": {
+                                    "autoBlock": {
+                                        "kind": "car",
+                                        "clip": "hero_car",
+                                        "box": [0.16, 0.42, 0.58, 0.78],
+                                        "groundY": 0.45,
+                                        "knots": 2,
+                                        "addRoom": true,
+                                        "matteOut": "guides/matte.mp4",
+                                        "trustOut": "guides/trust.mp4"
+                                    }
+                                }
+                            }
+                        }),
+                    ],
+                ),
+                1 => {
+                    let ab =
+                        last_tool_json(request, "call_autoblock").expect("autoBlock JSON result");
+                    let block_script = ab["autoBlock"]["script"]
+                        .as_str()
+                        .expect("autoBlock returned script")
+                        .to_owned();
+                    (
+                        "tool_use",
+                        vec![
+                            json!({
+                                "type": "tool_use",
+                                "id": "call_edit_proxy",
+                                "name": "edit",
+                                "input": {"script": block_script}
+                            }),
+                            json!({
+                                "type": "tool_use",
+                                "id": "call_orbit",
+                                "name": "look",
+                                "input": {
+                                    "direct": {
+                                        "cameraPath": "orbit",
+                                        "degrees": 20.0,
+                                        "focusDepth": 2.5
+                                    }
+                                }
+                            }),
+                            json!({
+                                "type": "tool_use",
+                                "id": "call_refs",
+                                "name": "look",
+                                "input": {"proxy": {"refs": 3, "media": "footage.mp4"}}
+                            }),
+                        ],
+                    )
+                }
+                2 => {
+                    let orbit = last_tool_json(request, "call_orbit").expect("orbit JSON");
+                    let cam_script = orbit["script"].as_str().expect("cameraPath script");
+                    let refs = last_tool_json(request, "call_refs").expect("refs JSON");
+                    let recipe_args = refs["refs"]["recipeArgs"]
+                        .as_str()
+                        .expect("refs recipeArgs");
+                    assert!(
+                        recipe_args.contains("first=footage.mp4@0f"),
+                        "submodular refs must anchor Frame 0: {recipe_args}"
+                    );
+                    let final_script = format!(
+                        "{cam_script}\n\
+                         media add shot_orbit path=\"shots/orbit.mp4\" rate=16 dur=10f video=320x180\n\
+                         step shot_orbit add render s1 {{clay.mp4}} size=320x180 rate=16 pass=clay\n\
+                         step shot_orbit add generate model=wan-vace prompt=\"cinematic crimson car 20 degree orbit\" guide={{clay.mp4}} {recipe_args} guide_trust=guides/trust.mp4 trust_mode=spectral_rms seconds=0.625 seed=7"
+                    );
+                    (
+                        "tool_use",
+                        vec![json!({
+                            "type": "tool_use",
+                            "id": "call_edit_final",
+                            "name": "edit",
+                            "input": {"script": final_script}
+                        })],
+                    )
+                }
+                _ => (
+                    "end_turn",
+                    vec![json!({
+                        "type": "text",
+                        "text": "Reconstructed 3D proxy via zero-model autoBlock, added Frame-0 anchored 20-degree orbit camera, and wired wan-vace spectral_rms render steps."
+                    })],
+                ),
+            };
+            Ok(vec![ProviderChunk::MessageEnd {
+                stop_reason: stop_reason.to_owned(),
+                content,
+            }])
+        }
+    }
+
+    let mut session = AgentSession::from_provider(
+        Box::new(ProxySceneAgent {
+            turn: AtomicUsize::new(0),
+        }),
+        None,
+        None,
+        skills,
+        router.agent_tools(),
+        8,
+        OpenAiApiMode::Chat,
+        None,
+    );
+
+    let outcome = session
+        .run("Take footage.mp4, sketch a 3D car proxy without external models, orbit the camera 20 degrees, and wire a wan-vace spectral_rms neural render.")
+        .expect("AgentSession completed multi-turn proxy-scene workflow");
+
+    assert!(outcome.contains("spectral_rms"), "{outcome}");
+    assert!(dir.path().join("guides/matte.mp4").is_file());
+    assert!(dir.path().join("guides/trust.mp4").is_file());
+
+    // Verify the committed project.kerf contains the auto-blocked 3D proxy, geodesic Frame-0
+    // orbit camera, clay pass, Frame-0 anchor, guide_trust, and trust_mode=spectral_rms.
+    let doc = std::fs::read_to_string(dir.path().join("project.kerf")).unwrap();
+    assert!(doc.contains("kind=car"), "{doc}");
+    assert!(doc.contains("kind=room"), "{doc}");
+    assert!(doc.contains("geodesic=true"), "{doc}");
+    assert!(doc.contains("pass=clay"), "{doc}");
+    assert!(doc.contains("first=footage.mp4@0f"), "{doc}");
+    assert!(doc.contains("guide_trust=guides/trust.mp4"), "{doc}");
+    assert!(doc.contains("trust_mode=spectral_rms"), "{doc}");
+}

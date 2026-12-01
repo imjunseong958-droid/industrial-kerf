@@ -9,6 +9,7 @@ use super::shown::Shown;
 use super::tools::MaskTool;
 use super::StageView;
 use editor_state::model;
+use editor_state::store::{Connection, NeuralPreview};
 use editor_ui::icons::Icon;
 use editor_ui::theme::{self, layout, text};
 use editor_ui::ui::{self, icon_button};
@@ -41,6 +42,64 @@ pub fn transport_tip(name: &str, reason: Option<&str>) -> String {
         Some(reason) => format!("{name} · {reason}"),
         None => name.to_owned(),
     }
+}
+
+/// What the transport's Neural preview button says: "Neural" while off,
+/// "Neural…" while rendering on GPU, and "Neural · 0.8s" once ready.
+pub fn neural_button_label(neural: &NeuralPreview) -> String {
+    if neural.rendering() {
+        "Neural…".to_owned()
+    } else if neural.active {
+        match neural.elapsed_ms {
+            Some(ms) if ms.is_finite() && ms >= 0.0 => format!("Neural · {:.1}s", ms / 1000.0),
+            _ => "Neural".to_owned(),
+        }
+    } else {
+        "Neural".to_owned()
+    }
+}
+
+/// What the Neural preview decode-mode switch says: "Fast" (surrogate) or "Crisp" (VAE).
+pub fn neural_decode_label(fast: bool) -> &'static str {
+    if fast {
+        "Fast"
+    } else {
+        "Crisp"
+    }
+}
+
+/// Tooltip for the transport's Neural preview toggle button.
+pub fn neural_button_tip(neural: &NeuralPreview) -> String {
+    if neural.rendering() {
+        let mode = neural_decode_label(neural.fast());
+        return format!("Rendering live neural preview ({mode}) on GPU…");
+    }
+    if neural.active {
+        let mut parts = vec!["Live neural preview".to_owned()];
+        if let Some(model) = neural.model.as_deref().filter(|m| !m.is_empty()) {
+            parts.push(model.to_owned());
+        }
+        if let Some(ms) = neural.elapsed_ms
+            && ms.is_finite()
+            && ms >= 0.0
+        {
+            let kind = if neural.warm_started { "warm" } else { "cold" };
+            let mode = neural_decode_label(neural.fast());
+            parts.push(format!("{:.2}s ({kind}, {mode})", ms / 1000.0));
+        }
+        parts.push("click to return to 3D proxy".to_owned());
+        return parts.join(" · ");
+    }
+    if neural.status == "error"
+        && let Some(msg) = neural
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+    {
+        return format!("Neural preview failed · {msg} · click to retry");
+    }
+    "Live neural preview (3D proxy → GPU diffusion) · click to enable".to_owned()
 }
 
 /// Why each transport control cannot run in `context` (the registry's
@@ -123,6 +182,7 @@ impl StageView {
         let marked = mark_in.is_some() || mark_out.is_some();
         let drawable = shown.is_some_and(|shown| shown.placement.picture.shows());
         let preview_control = self.preview_control(cx);
+        let neural_controls = self.neural_controls(cx);
         div()
             .h(px(layout::TRANSPORT))
             .flex_none()
@@ -156,6 +216,56 @@ impl StageView {
             }))
             .child(div().flex_1())
             .children(preview_control)
+            .child(neural_controls)
+    }
+
+    /// Live Neural Viewport toggle ("Neural") and Fast/Crisp decode mode button.
+    fn neural_controls(&self, cx: &Context<Self>) -> Div {
+        let session = self.session.read(cx);
+        let connected = session.state.connection == Connection::Connected;
+        let neural = session.state.neural.clone();
+        let label = neural_button_label(&neural);
+        let tip = neural_button_tip(&neural);
+        let mut toggle = ui::button("neural-preview-toggle", label)
+            .small()
+            .icon(Icon::Sparkle)
+            .disabled(!connected)
+            .tooltip(tip)
+            .reason("Connect to kerfd to enable live neural preview")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.session.update(cx, |session, cx| {
+                    session.toggle_neural_preview();
+                    cx.notify();
+                });
+            }));
+        if neural.active {
+            toggle = toggle.primary();
+        }
+        let decode_button = neural.active.then(|| {
+            let mode_label = neural_decode_label(neural.fast());
+            let mode_tip = if neural.fast() {
+                "Fast decode (scene-adaptive ridge surrogate) · click for Crisp (VAE)"
+            } else {
+                "Crisp decode (3D VAE) · click for Fast (ridge surrogate)"
+            };
+            ui::button("neural-preview-decode", mode_label)
+                .small()
+                .ghost()
+                .disabled(!connected)
+                .tooltip(mode_tip)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.session.update(cx, |session, cx| {
+                        session.toggle_neural_decode();
+                        cx.notify();
+                    });
+                }))
+        });
+        div()
+            .flex()
+            .items_center()
+            .gap(px(theme::space::S4))
+            .children(decode_button)
+            .child(toggle)
     }
 
     /// The viewer's zoom ("Fit", "50%"), which opens its menu over it.

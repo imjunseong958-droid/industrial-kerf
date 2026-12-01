@@ -1254,6 +1254,52 @@ impl Session {
         self.send(command)
     }
 
+    /// Enables, disables, or reconfigures Live Neural Viewport preview on the stage.
+    pub fn set_neural_preview(&mut self, enabled: bool, decode: Option<&str>) -> bool {
+        let decode_str = decode
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.state.neural.decode_mode.clone());
+        let sent = self.send(Command::NeuralPreview {
+            enabled,
+            decode: Some(decode_str),
+            prompt: None,
+            model: None,
+            seconds: None,
+        });
+        if sent {
+            self.activity.push(
+                "preview",
+                if enabled {
+                    "Live neural preview on"
+                } else {
+                    "Live neural preview off"
+                },
+            );
+        }
+        sent
+    }
+
+    /// Toggles Live Neural Viewport preview between 3D proxy and GPU diffusion.
+    pub fn toggle_neural_preview(&mut self) -> bool {
+        let next = !self.state.neural.active;
+        self.set_neural_preview(next, None)
+    }
+
+    /// Switches neural preview decode between Fast (`surrogate`) and Crisp (`vae`).
+    pub fn toggle_neural_decode(&mut self) -> bool {
+        let next_mode = if self.state.neural.fast() {
+            "vae"
+        } else {
+            "surrogate"
+        };
+        if self.state.neural.active {
+            self.set_neural_preview(true, Some(next_mode))
+        } else {
+            self.state.neural.decode_mode = next_mode.to_owned();
+            true
+        }
+    }
+
     pub fn import(&mut self, path: &Path, media_only: bool) {
         let sent = self.send(Command::Import {
             path: path.to_string_lossy().into_owned(),

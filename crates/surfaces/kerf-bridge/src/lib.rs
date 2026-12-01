@@ -189,6 +189,8 @@ struct Shared {
     viewer: viewer::Showing,
     /// The viewer's preview renders.
     preview: viewer::preview::Previews,
+    /// Live neural viewport preview state.
+    neural: viewer::neural::Neural,
     /// The latest effect preview request; older ones stop.
     effect_previews: AtomicU64,
     /// The media files, as last seen, and the copies of them under way.
@@ -379,6 +381,7 @@ impl Bridge {
             agent: Default::default(),
             viewer: Default::default(),
             preview: Default::default(),
+            neural: Default::default(),
             effect_previews: AtomicU64::new(0),
             media: Default::default(),
             check: Default::default(),
@@ -557,6 +560,26 @@ impl Bridge {
                 exit_preview(&self.shared, &self.events_tx);
                 true
             }
+            Command::NeuralPreview {
+                enabled,
+                decode,
+                prompt,
+                model,
+                seconds,
+            } => {
+                viewer::neural::set(
+                    &self.shared,
+                    &self.events_tx,
+                    viewer::neural::NeuralRequest {
+                        enabled,
+                        decode,
+                        prompt,
+                        model,
+                        seconds,
+                    },
+                );
+                true
+            }
             Command::PresetLibrary => {
                 let directory = self.shared.directory.clone();
                 let tx = self.events_tx.clone();
@@ -732,6 +755,7 @@ impl Drop for Bridge {
         // process may exit before the media worker stops, so the files go now;
         // one a playback worker still holds open is left for the media worker.
         cancel_preview(&self.shared);
+        self.shared.neural.cancel_current();
         discard_previews(&self.shared);
         qc::cancel(&self.shared);
         // A making nobody would see the end of: its program is asked to end.

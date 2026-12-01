@@ -200,6 +200,8 @@ pub enum Event {
     ViewerReset,
     /// How the viewer's picture stands, and a viewer preview's render.
     Preview(Preview),
+    /// Live neural viewport preview status, latency, and warm-start telemetry.
+    NeuralPreview(NeuralPreview),
     /// How an effect, or a generator, looks on a clip: one per entry of `effect_previews`
     /// that has a picture.
     EffectPreview(EffectPreview),
@@ -922,6 +924,49 @@ impl PreviewStatus {
             Self::Other => "",
         }
     }
+}
+
+/// Status of the live neural viewport preview.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NeuralPreviewStatus {
+    #[default]
+    Off,
+    Rendering,
+    Ready,
+    Error,
+    #[serde(other)]
+    Other,
+}
+
+impl NeuralPreviewStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Rendering => "rendering",
+            Self::Ready => "ready",
+            Self::Error => "error",
+            Self::Other => "",
+        }
+    }
+}
+
+/// Live neural viewport preview state & server telemetry.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NeuralPreview {
+    pub active: bool,
+    pub status: NeuralPreviewStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<f64>,
+    #[serde(default)]
+    pub warm_started: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// How an effect looks: `width` by `height` RGBA pixels, base64 (padded), and the entry's
