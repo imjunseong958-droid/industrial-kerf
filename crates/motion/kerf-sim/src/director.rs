@@ -1046,7 +1046,9 @@ mod tests {
                 w_vel: 0.4,
             };
             let adj = adjoint_gradients(&spec, &ctrl, &goal).expect("adjoint");
-            let eps = 1e-6;
+            // Optimal central-FD step for f64 (~eps_mach^(1/3)) avoids catastrophic cancellation
+            // when a random proptest sample lands near a zero-crossing of a gradient component.
+            let eps = 1e-5;
 
             // Verify forward rollout matches real `step_world` loss identically.
             let ref_loss = eval_loss_via_step_world(&spec, &ctrl, &goal);
