@@ -235,7 +235,13 @@ impl VideoDecoder {
         self.preview_graph = release_early;
         self.serve_epoch = serve_epoch;
         self.live = Live::for_clip(clip, timeline.fps)?;
-        self.aim(timeline, timeline_time);
+        let was_eof = self.eof;
+        let sought = self.aim(timeline, timeline_time);
+        if was_eof && !sought {
+            return Err(PlaybackError::Ffmpeg(
+                "reopen non-seekable still image after eof".into(),
+            ));
+        }
         self.filter = None;
         let graph = match self.build_filter(timeline, source) {
             Ok(graph) => graph,
@@ -251,8 +257,9 @@ impl VideoDecoder {
     }
 
     /// Start over at the frame of the program showing at `timeline_time`: forget what was
-    /// read, and seek the file to the frame of the media the clip shows there.
-    fn aim(&mut self, timeline: &PlaybackTimeline, timeline_time: f64) {
+    /// read, and seek the file to the frame of the media the clip shows there. Returns
+    /// `false` if the container cannot seek (e.g. a single-frame still image).
+    fn aim(&mut self, timeline: &PlaybackTimeline, timeline_time: f64) -> bool {
         self.first = timeline.frame_at(timeline_time);
         self.served = 0;
         self.current = None;
@@ -263,8 +270,9 @@ impl VideoDecoder {
         let pts = i128::from(self.pts_of(self.wanted(0)));
         let micros = (pts * i128::from(num) * 1_000_000).div_euclid(i128::from(den)) as i64;
         self.decoder.flush();
-        libav::seek_to(&mut self.input, micros);
+        let sought = libav::seek_to(&mut self.input, micros);
         self.decoder.flush();
+        sought
     }
 
     /// The frame of the media the clip shows at the `ahead`th frame of the program from the

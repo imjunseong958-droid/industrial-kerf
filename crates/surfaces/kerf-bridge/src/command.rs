@@ -105,12 +105,22 @@ pub enum Command {
         enabled: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         decode: Option<String>,
+        /// When `true`, render a single playhead still frame (`count = 1`, zero FFmpeg) for
+        /// ultra-fast lookdev; when `false`, render a short preview clip (`seconds`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        still: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt: Option<String>,
+        /// Optional live lookdev reference image path (project-relative or absolute).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reference: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seconds: Option<f64>,
+        /// Optional playhead position in seconds for 1-frame still lookdev.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        playhead: Option<f64>,
     },
     /// Bring a file into the project. A project with a `media/` folder gets a copy there
     /// first (`<stem>-<8 hex of its SHA-256>.<ext>`, so every collaborator's copy of one file

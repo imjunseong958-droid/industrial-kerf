@@ -409,11 +409,156 @@ fn discs(points: &[[f64; 2]], radius: f64, w: usize, h: usize) -> Vec<bool> {
     out
 }
 
+/// Shadow-tolerant opponent color coordinates `(r - g, 0.5*(r + g) - b, 0.35 * Y)`:
+/// down-weighting luminance keeps cast shadows near road chromaticity while contrasting
+/// colored or reflective foreground objects against their immediate border ring.
+#[inline]
+fn opponent_color(c: [f32; 3]) -> [f64; 3] {
+    let r = f64::from(c[0]);
+    let g = f64::from(c[1]);
+    let b = f64::from(c[2]);
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    [r - g, 0.5 * (r + g) - b, 0.35 * y]
+}
+
+/// For box-only GrabCut (`hints.inside` empty, `bbox` given), compute:
+/// - `fg_samples`: whole-interior pixels weighted by local border-ring Mahalanobis contrast
+///   (so a single contrasting badge/plate at the box center never collapses the foreground GMM),
+/// - `bg_samples`: pixels from the immediate local border ring around `bbox` (modeling the
+///   actual surrounding ground/shadows rather than distant sky),
+/// - `saliency_seeds`: soft spatial support mask of the top-contrast interior pixels for `clean`.
+fn box_only_init(
+    rgb: &[[f32; 3]],
+    w: usize,
+    h: usize,
+    b: [f64; 4],
+    bgs: &[bool],
+) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<bool>) {
+    let bw = (b[2] - b[0]).max(1.0);
+    let bh = (b[3] - b[1]).max(1.0);
+    let ring_pad = (0.18 * bw.max(bh)).clamp(4.0, 48.0);
+    let rx0 = (b[0] - ring_pad).floor().max(0.0) as usize;
+    let ry0 = (b[1] - ring_pad).floor().max(0.0) as usize;
+    let rx1 = ((b[2] + ring_pad).ceil().max(0.0) as usize).min(w);
+    let ry1 = ((b[3] + ring_pad).ceil().max(0.0) as usize).min(h);
+
+    let mut ring_mean = [0.0f64; 3];
+    let mut ring_m2 = [0.0f64; 3];
+    let mut ring_n = 0usize;
+    let mut ring_bg = Vec::new();
+    for y in ry0..ry1 {
+        for x in rx0..rx1 {
+            let idx = y * w + x;
+            if !bgs[idx] {
+                continue;
+            }
+            let c = rgb[idx];
+            ring_bg.push(c);
+            let op = opponent_color(c);
+            ring_n += 1;
+            let inv = 1.0 / ring_n as f64;
+            for k in 0..3 {
+                let delta = op[k] - ring_mean[k];
+                ring_mean[k] += delta * inv;
+                ring_m2[k] += delta * (op[k] - ring_mean[k]);
+            }
+        }
+    }
+    let var = if ring_n > 2 {
+        ring_m2.map(|m| m / (ring_n - 1) as f64 + 0.015)
+    } else {
+        [0.05; 3]
+    };
+
+    // Score every pixel inside `bbox` by its opponent-space diagonal Mahalanobis distance
+    // from the local surrounding ring.
+    let bx0 = (b[0].floor().max(0.0) as usize).min(w);
+    let by0 = (b[1].floor().max(0.0) as usize).min(h);
+    let bx1 = (b[2].ceil().max(0.0) as usize).min(w);
+    let by1 = (b[3].ceil().max(0.0) as usize).min(h);
+    let core_x0 = b[0] + 0.12 * bw;
+    let core_x1 = b[2] - 0.12 * bw;
+    let core_y0 = b[1] + 0.12 * bh;
+    let core_y1 = b[3] - 0.12 * bh;
+
+    let mut scored: Vec<(usize, f64, bool)> = Vec::new();
+    for y in by0..by1 {
+        for x in bx0..bx1 {
+            let idx = y * w + x;
+            if bgs[idx] {
+                continue;
+            }
+            let op = opponent_color(rgb[idx]);
+            let d2 = (0..3)
+                .map(|k| (op[k] - ring_mean[k]).powi(2) / var[k])
+                .sum::<f64>();
+            let px = x as f64 + 0.5;
+            let py = y as f64 + 0.5;
+            let in_core = px >= core_x0 && px <= core_x1 && py >= core_y0 && py <= core_y1;
+            scored.push((idx, d2, in_core));
+        }
+    }
+
+    let mut scores_only: Vec<f64> = scored.iter().map(|&(_, s, _)| s).collect();
+    scores_only.sort_by(f64::total_cmp);
+    let fg_thresh = scores_only
+        .get(scores_only.len() * 35 / 100)
+        .copied()
+        .unwrap_or(0.0);
+    let seed_thresh = scores_only
+        .get(scores_only.len() * 75 / 100)
+        .copied()
+        .unwrap_or(0.0);
+
+    // Whole-box Rother-GrabCut style foreground GMM samples, trimming only the bottom 35%
+    // background-like border pixels inside the box when contrast exists.
+    let mut fg_samples: Vec<[f32; 3]> = scored
+        .iter()
+        .filter(|&&(_, s, in_core)| s >= fg_thresh || (in_core && s >= fg_thresh * 0.5))
+        .map(|&(idx, _, _)| rgb[idx])
+        .collect();
+    if fg_samples.len() < 32 {
+        fg_samples = scored.iter().map(|&(idx, _, _)| rgb[idx]).collect();
+    }
+
+    let mut seeds = vec![false; w * h];
+    let mut seed_count = 0usize;
+    for &(idx, s, in_core) in &scored {
+        if in_core && s >= seed_thresh {
+            seeds[idx] = true;
+            seed_count += 1;
+        }
+    }
+    if seed_count == 0 {
+        for &(idx, _, in_core) in &scored {
+            if in_core {
+                seeds[idx] = true;
+            }
+        }
+    }
+
+    // Prefer local border-ring background samples so the 5-component BG GMM concentrates on
+    // immediate road/shadows/curbs; blend a sparse global subsample if the ring is tiny.
+    let bg_samples = if ring_bg.len() >= 128 {
+        let mut out = ring_bg;
+        let stride = (w * h / 2000).max(1);
+        for idx in (0..w * h).step_by(stride) {
+            if bgs[idx] {
+                out.push(rgb[idx]);
+            }
+        }
+        out
+    } else {
+        samples(rgb, |i| bgs[i])
+    };
+    (fg_samples, bg_samples, seeds)
+}
+
 /// The first frame's matte from its hints, and the colour models that made it.
 fn first_matte(picture: &Picture, hints: &Hints) -> Option<(Vec<u8>, Gmm, Gmm)> {
     let (w, h) = (picture.width, picture.height);
     let pixel = |point: &[f64; 2]| [point[0] * w as f64, point[1] * h as f64];
-    let mut inside: Vec<[f64; 2]> = hints.inside.iter().map(pixel).collect();
+    let inside: Vec<[f64; 2]> = hints.inside.iter().map(pixel).collect();
     let outside: Vec<[f64; 2]> = hints.outside.iter().map(pixel).collect();
     let bbox = hints.bbox.map(|b| {
         [
@@ -423,15 +568,12 @@ fn first_matte(picture: &Picture, hints: &Hints) -> Option<(Vec<u8>, Gmm, Gmm)> 
             b[3] * h as f64,
         ]
     });
-    // A box alone says the object is around its middle.
-    if let (true, Some(b)) = (inside.is_empty(), bbox) {
-        inside.push([(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0]);
-    }
-    if inside.is_empty() {
+    let box_only = inside.is_empty() && bbox.is_some();
+    if inside.is_empty() && bbox.is_none() {
         return None;
     }
     let radius = (w.max(h) as f64 / 80.0).max(2.0);
-    let fgs = discs(&inside, radius, w, h);
+    let mut fgs = discs(&inside, radius, w, h);
     let mut bgs = discs(&outside, radius, w, h);
     if let Some(b) = bbox {
         for y in 0..h {
@@ -443,7 +585,7 @@ fn first_matte(picture: &Picture, hints: &Hints) -> Option<(Vec<u8>, Gmm, Gmm)> 
             }
         }
     }
-    let hard: Vec<u8> = fgs
+    let mut hard: Vec<u8> = fgs
         .iter()
         .zip(&bgs)
         .map(|(f, b)| {
@@ -457,8 +599,19 @@ fn first_matte(picture: &Picture, hints: &Hints) -> Option<(Vec<u8>, Gmm, Gmm)> 
         })
         .collect();
     let rgb = &picture.rgb;
-    let fg_samples = samples(rgb, |i| hard[i] == HARD_FG);
-    let mut bg_samples = samples(rgb, |i| hard[i] == HARD_BG);
+    let (fg_samples, mut bg_samples) = if let (true, Some(b)) = (box_only, bbox) {
+        let (fg_s, bg_s, sal_seeds) = box_only_init(rgb, w, h, b, &bgs);
+        fgs = sal_seeds;
+        (fg_s, bg_s)
+    } else {
+        (
+            samples(rgb, |i| hard[i] == HARD_FG),
+            samples(rgb, |i| hard[i] == HARD_BG),
+        )
+    };
+    if fg_samples.is_empty() {
+        return None;
+    }
     if bg_samples.len() < 64 {
         // No word of what it is not: what is far from what it is.
         let distance = matting::distance(&fgs, w, h);
@@ -472,7 +625,11 @@ fn first_matte(picture: &Picture, hints: &Hints) -> Option<(Vec<u8>, Gmm, Gmm)> 
         Gmm::fit(&fg_samples, COMPONENTS, MAX_SAMPLES),
         Gmm::fit(&bg_samples, COMPONENTS, MAX_SAMPLES),
     );
-    let mut labels: Vec<u8> = fgs.iter().map(|v| u8::from(*v)).collect();
+    let mut labels: Vec<u8> = if box_only {
+        bgs.iter().map(|b| u8::from(!*b)).collect()
+    } else {
+        fgs.iter().map(|v| u8::from(*v)).collect()
+    };
     for (label, known) in labels.iter_mut().zip(&hard) {
         if *known != 0 {
             *label = u8::from(*known == HARD_FG);
@@ -481,6 +638,15 @@ fn first_matte(picture: &Picture, hints: &Hints) -> Option<(Vec<u8>, Gmm, Gmm)> 
     let free = vec![true; w * h];
     for round in 0..3 {
         cut(rgb, w, h, &mut labels, &free, &hard, &fg, &bg, None);
+        if round == 0 && box_only && !labels.contains(&1) {
+            // Degenerate zero-contrast fallback: anchor the top-saliency core seeds gently.
+            for (h_cell, &seed) in hard.iter_mut().zip(&fgs) {
+                if seed && *h_cell == 0 {
+                    *h_cell = HARD_FG;
+                }
+            }
+            cut(rgb, w, h, &mut labels, &free, &hard, &fg, &bg, None);
+        }
         if round < 2 {
             let (a, b) = fit_models(rgb, &labels);
             if !a.is_empty() && !b.is_empty() {

@@ -469,6 +469,7 @@ impl Bridge {
                 if !position.is_finite() || position < 0.0 {
                     return false;
                 }
+                self.shared.neural.set_playhead(position);
                 // The worker holds this only to take the seek out, and a seek
                 // refused for that moment would be lost.
                 match self.shared.viewer.seek.lock() {
@@ -477,6 +478,9 @@ impl Bridge {
                             position,
                             exact: !scrub,
                         });
+                        if !scrub {
+                            viewer::neural::refresh_if_still_seek(&self.shared, &self.events_tx);
+                        }
                         true
                     }
                     _ => false,
@@ -563,9 +567,12 @@ impl Bridge {
             Command::NeuralPreview {
                 enabled,
                 decode,
+                still,
                 prompt,
+                reference,
                 model,
                 seconds,
+                playhead,
             } => {
                 viewer::neural::set(
                     &self.shared,
@@ -573,9 +580,12 @@ impl Bridge {
                     viewer::neural::NeuralRequest {
                         enabled,
                         decode,
+                        still,
                         prompt,
+                        reference,
                         model,
                         seconds,
+                        playhead,
                     },
                 );
                 true

@@ -4,6 +4,7 @@
 //! its menu, the mask tools with the hint of the one out, and at its end
 //! what the preview needs or plays.
 
+use super::lookdev::LookdevView;
 use super::picture::{zoom_words, ZOOMS};
 use super::shown::Shown;
 use super::tools::MaskTool;
@@ -68,24 +69,67 @@ pub fn neural_decode_label(fast: bool) -> &'static str {
     }
 }
 
+/// What the Neural preview frame-mode switch says: "Still" (1-frame playhead lookdev)
+/// or "Clip" (short motion preview).
+pub fn neural_frame_mode_label(still: bool) -> &'static str {
+    if still {
+        "Still"
+    } else {
+        "Clip"
+    }
+}
+
+/// What the Neural Lookdev popover trigger says: while off, "Look" (or "Look •" with
+/// custom prompt/reference); while active, the compact frame mode ("Still"/"Clip", with
+/// " •" when a custom prompt or reference override is active) so the transport stays
+/// two buttons wide and never overflows narrow stage panes.
+pub fn neural_lookdev_button_label(neural: &NeuralPreview) -> &'static str {
+    match (neural.active, neural.still, neural.has_custom_look()) {
+        (false, _, false) => "Look",
+        (false, _, true) => "Look •",
+        (true, true, false) => "Still",
+        (true, true, true) => "Still •",
+        (true, false, false) => "Clip",
+        (true, false, true) => "Clip •",
+    }
+}
+
 /// Tooltip for the transport's Neural preview toggle button.
 pub fn neural_button_tip(neural: &NeuralPreview) -> String {
     if neural.rendering() {
+        let frame = neural_frame_mode_label(neural.still);
         let mode = neural_decode_label(neural.fast());
-        return format!("Rendering live neural preview ({mode}) on GPU…");
+        return format!("Rendering live neural preview ({frame}, {mode}) on GPU…");
     }
     if neural.active {
         let mut parts = vec!["Live neural preview".to_owned()];
         if let Some(model) = neural.model.as_deref().filter(|m| !m.is_empty()) {
             parts.push(model.to_owned());
         }
+        let frame = neural_frame_mode_label(neural.still);
         if let Some(ms) = neural.elapsed_ms
             && ms.is_finite()
             && ms >= 0.0
         {
             let kind = if neural.warm_started { "warm" } else { "cold" };
             let mode = neural_decode_label(neural.fast());
-            parts.push(format!("{:.2}s ({kind}, {mode})", ms / 1000.0));
+            parts.push(format!("{:.2}s ({frame}, {kind}, {mode})", ms / 1000.0));
+        } else {
+            parts.push(frame.to_owned());
+        }
+        if let Some(prompt) = neural
+            .prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            let short = if prompt.chars().count() > 42 {
+                let cut: String = prompt.chars().take(41).collect();
+                format!("{cut}…")
+            } else {
+                prompt.to_owned()
+            };
+            parts.push(format!("“{short}”"));
         }
         parts.push("click to return to 3D proxy".to_owned());
         return parts.join(" · ");
@@ -189,7 +233,7 @@ impl StageView {
             .flex()
             .items_center()
             .gap(px(theme::space::S4))
-            .px(px(theme::space::S12))
+            .px(px(theme::space::S8))
             // Go to start, Previous frame, Play, Next frame, Go to end: each
             // its command, its key in its tip, greyed with why while it
             // cannot run.
@@ -198,15 +242,15 @@ impl StageView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(theme::space::S6))
-                    .pl(px(theme::space::S8))
+                    .gap(px(theme::space::S4))
+                    .pl(px(theme::space::S4))
                     .child(ui::label(position, text::TIMECODE_STRONG, theme::ink()))
                     .child(ui::label("/", text::TIMECODE, theme::ink3()))
                     .child(ui::label(length, text::TIMECODE, theme::ink3())),
             )
             .child(loop_button(looping, marked, &keys, cx))
             .child(self.zoom_button(&keys, cx))
-            .child(ui::hairline(false).h(px(16.0)).mx(px(theme::space::S6)))
+            .child(ui::hairline(false).h(px(16.0)).mx(px(theme::space::S4)))
             .children(self.tool_buttons(drawable, cx))
             .children(self.tool.map(|tool| {
                 ui::line(tool.hint(), text::CONTROL, theme::ink3())
@@ -219,7 +263,9 @@ impl StageView {
             .child(neural_controls)
     }
 
-    /// Live Neural Viewport toggle ("Neural") and Fast/Crisp decode mode button.
+    /// Live Neural Viewport controls: a single compact Lookdev/mode trigger ("Look",
+    /// "Still •", "Clip") opening the anchored Live Lookdev popover (prompt, reference,
+    /// Still/Clip, Fast/Crisp), beside the primary "Neural" toggle.
     fn neural_controls(&self, cx: &Context<Self>) -> Div {
         let session = self.session.read(cx);
         let connected = session.state.connection == Connection::Connected;
@@ -241,31 +287,90 @@ impl StageView {
         if neural.active {
             toggle = toggle.primary();
         }
-        let decode_button = neural.active.then(|| {
-            let mode_label = neural_decode_label(neural.fast());
-            let mode_tip = if neural.fast() {
-                "Fast decode (scene-adaptive ridge surrogate) · click for Crisp (VAE)"
+        let look_open = self.lookdev_menu.is_some();
+        let look_label = neural_lookdev_button_label(&neural);
+        let look_tip = (!look_open).then(|| {
+            let frame = neural_frame_mode_label(neural.still);
+            let mode = neural_decode_label(neural.fast());
+            ui::Tip::new(if neural.has_custom_look() {
+                format!("Live Lookdev ({frame}, {mode}, custom look) · click to edit")
             } else {
-                "Crisp decode (3D VAE) · click for Fast (ridge surrogate)"
-            };
-            ui::button("neural-preview-decode", mode_label)
-                .small()
-                .ghost()
-                .disabled(!connected)
-                .tooltip(mode_tip)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.session.update(cx, |session, cx| {
-                        session.toggle_neural_decode();
-                        cx.notify();
-                    });
-                }))
+                format!("Live Lookdev ({frame}, {mode}) · click to edit prompt, reference, or mode")
+            })
         });
+        let look_trigger = ui::tip_on(
+            theme::type_style(
+                ui::capture_trigger("neural-lookdev-toggle", {
+                    let this = cx.entity().downgrade();
+                    move |_, window, cx| {
+                        this.update(cx, |this, cx| {
+                            if this.session.read(cx).state.connection == Connection::Connected {
+                                this.toggle_lookdev_popover(window, cx);
+                            }
+                        })
+                        .ok();
+                    }
+                }),
+                text::CONTROL,
+            )
+            .flex()
+            .items_center()
+            .h(px(22.0))
+            .px(px(7.0))
+            .rounded(px(theme::radius::CONTROL))
+            .when(connected, |el| el.cursor_pointer())
+            .text_color(if !connected {
+                theme::ink3()
+            } else if look_open || neural.has_custom_look() || neural.active {
+                theme::ink()
+            } else {
+                theme::ink2()
+            })
+            .when(look_open, |button| button.bg(theme::on()))
+            .when(connected && !look_open, |button| {
+                button.hover(|style| style.bg(theme::raised()).text_color(theme::ink()))
+            })
+            .child(look_label),
+            look_tip,
+        );
         div()
+            .relative()
+            .flex_none()
             .flex()
             .items_center()
             .gap(px(theme::space::S4))
-            .children(decode_button)
+            .child(look_trigger)
             .child(toggle)
+            .children(self.lookdev_popover())
+    }
+
+    /// Opens or closes the Live Lookdev popover anchored over the Neural controls.
+    pub fn toggle_lookdev_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lookdev_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let session = self.session.clone();
+        let view = cx.new(|cx| LookdevView::new(session, window, cx));
+        view.read(cx).focus(window, cx);
+        let dismissed = cx.subscribe(&view, |this, _, _: &DismissEvent, cx| {
+            this.lookdev_menu = None;
+            cx.notify();
+        });
+        self.lookdev_menu = Some((view, dismissed));
+        cx.notify();
+    }
+
+    /// The Live Lookdev popover, anchored right above the transport's Neural controls.
+    fn lookdev_popover(&self) -> Option<impl IntoElement + use<>> {
+        let (popover, _) = self.lookdev_menu.as_ref()?;
+        Some(
+            div()
+                .absolute()
+                .bottom(px(layout::TRANSPORT - 4.0))
+                .right(px(0.0))
+                .child(popover.clone()),
+        )
     }
 
     /// The viewer's zoom ("Fit", "50%"), which opens its menu over it.

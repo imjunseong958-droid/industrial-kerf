@@ -1,7 +1,8 @@
 //! Live Neural Viewport previews: renders a fast `320×192` 3D proxy guide (`Pass::Clay` or the
-//! shot's configured guide pass) directly from Kerf's compositor, submits it synchronously to
-//! `kerf-gen`'s `POST /v1/preview` (with boundary/reference VAE caching and Continuation Homotopy
-//! warm-start), and swaps the resulting preview video live into the stage viewer slot.
+//! shot's configured guide pass) directly from Kerf's compositor — either as a 1-frame still PNG
+//! (`still = true`, zero FFmpeg, ultra-fast lookdev) or a short clip (`still = false`) — submits
+//! it synchronously to `kerf-gen`'s `POST /v1/preview` (with boundary/reference VAE caching and
+//! Continuation Homotopy warm-start), and swaps the resulting preview live into the stage viewer.
 
 use crate::event::{NeuralPreview, NeuralPreviewStatus};
 use crate::viewer::preview::{discard_preview, install_project, rendered_video_only_preview};
@@ -15,20 +16,25 @@ use kerf_model::making::{Source, Step};
 use kerf_model::{Catalog, Project, Time};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const PREVIEW_WIDTH: u32 = 320;
 const PREVIEW_HEIGHT: u32 = 192;
 const PREVIEW_FPS: u32 = 16;
 const DEFAULT_SECONDS: f64 = 0.5;
+const EDIT_DEBOUNCE: Duration = Duration::from_millis(150);
+const DEBOUNCE_SLICE: Duration = Duration::from_millis(15);
 const DEFAULT_PROMPT: &str =
     "photorealistic cinema scene faithful to the first frame lighting and 3D proxy layout";
 
 #[derive(Clone, Debug)]
 struct NeuralConfig {
     decode: String,
+    still: bool,
     prompt: Option<String>,
+    reference: Option<String>,
     model: Option<String>,
     seconds: f64,
 }
@@ -37,7 +43,9 @@ impl Default for NeuralConfig {
     fn default() -> Self {
         Self {
             decode: "vae".to_owned(),
+            still: false,
             prompt: None,
+            reference: None,
             model: None,
             seconds: DEFAULT_SECONDS,
         }
@@ -49,6 +57,7 @@ impl Default for NeuralConfig {
 pub(crate) struct Neural {
     pub(crate) active: AtomicBool,
     seq: AtomicU64,
+    playhead_us: AtomicI64,
     config: Mutex<NeuralConfig>,
     cancel: Mutex<Option<CancellationToken>>,
 }
@@ -61,6 +70,26 @@ impl Neural {
             token.cancel();
         }
     }
+
+    pub(crate) fn set_playhead(&self, seconds: f64) {
+        if seconds.is_finite() && seconds >= 0.0 {
+            let us = (seconds * 1_000_000.0).round().clamp(0.0, i64::MAX as f64) as i64;
+            self.playhead_us.store(us, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn playhead(&self) -> f64 {
+        (self.playhead_us.load(Ordering::Relaxed).max(0) as f64) / 1_000_000.0
+    }
+}
+
+fn config_snapshot(shared: &Shared) -> NeuralConfig {
+    shared
+        .neural
+        .config
+        .lock()
+        .map(|c| c.clone())
+        .unwrap_or_default()
 }
 
 /// Turn off Live Neural Preview without swapping the viewer slot (used when `preview_exit`
@@ -71,7 +100,7 @@ pub(crate) fn deactivate(shared: &Shared, tx: &Outbox) {
     }
     shared.neural.seq.fetch_add(1, Ordering::SeqCst);
     shared.neural.cancel_current();
-    let decode_mode = shared.neural.config.lock().ok().map(|c| c.decode.clone());
+    let cfg = config_snapshot(shared);
     emit(
         tx,
         Event::NeuralPreview(NeuralPreview {
@@ -79,7 +108,10 @@ pub(crate) fn deactivate(shared: &Shared, tx: &Outbox) {
             status: NeuralPreviewStatus::Off,
             elapsed_ms: None,
             warm_started: false,
-            decode_mode,
+            decode_mode: Some(cfg.decode),
+            still: cfg.still,
+            prompt: cfg.prompt,
+            reference: cfg.reference,
             model: None,
             message: None,
         }),
@@ -91,13 +123,19 @@ pub(crate) fn deactivate(shared: &Shared, tx: &Outbox) {
 pub(crate) struct NeuralRequest {
     pub(crate) enabled: bool,
     pub(crate) decode: Option<String>,
+    pub(crate) still: Option<bool>,
     pub(crate) prompt: Option<String>,
+    pub(crate) reference: Option<String>,
     pub(crate) model: Option<String>,
     pub(crate) seconds: Option<f64>,
+    pub(crate) playhead: Option<f64>,
 }
 
 /// Enable, disable, or reconfigure Live Neural Preview.
 pub(crate) fn set(shared: &Arc<Shared>, tx: &Outbox, req: NeuralRequest) {
+    if let Some(at) = req.playhead {
+        shared.neural.set_playhead(at);
+    }
     if let Ok(mut cfg) = shared.neural.config.lock() {
         if let Some(d) = req.decode {
             let norm = d.trim().to_ascii_lowercase();
@@ -107,11 +145,26 @@ pub(crate) fn set(shared: &Arc<Shared>, tx: &Outbox, req: NeuralRequest) {
                 "vae".to_owned()
             };
         }
+        if let Some(still) = req.still {
+            cfg.still = still;
+        }
         if req.prompt.is_some() {
-            cfg.prompt = req.prompt.filter(|s| !s.trim().is_empty());
+            cfg.prompt = req
+                .prompt
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+        }
+        if req.reference.is_some() {
+            cfg.reference = req
+                .reference
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
         }
         if req.model.is_some() {
-            cfg.model = req.model.filter(|s| !s.trim().is_empty());
+            cfg.model = req
+                .model
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
         }
         if let Some(sec) = req.seconds
             && sec.is_finite()
@@ -125,7 +178,7 @@ pub(crate) fn set(shared: &Arc<Shared>, tx: &Outbox, req: NeuralRequest) {
         shared.neural.seq.fetch_add(1, Ordering::SeqCst);
         shared.neural.cancel_current();
         restore_native(shared);
-        let decode_mode = shared.neural.config.lock().ok().map(|c| c.decode.clone());
+        let cfg = config_snapshot(shared);
         emit(
             tx,
             Event::NeuralPreview(NeuralPreview {
@@ -133,7 +186,10 @@ pub(crate) fn set(shared: &Arc<Shared>, tx: &Outbox, req: NeuralRequest) {
                 status: NeuralPreviewStatus::Off,
                 elapsed_ms: None,
                 warm_started: false,
-                decode_mode,
+                decode_mode: Some(cfg.decode),
+                still: cfg.still,
+                prompt: cfg.prompt,
+                reference: cfg.reference,
                 model: None,
                 message: None,
             }),
@@ -142,13 +198,24 @@ pub(crate) fn set(shared: &Arc<Shared>, tx: &Outbox, req: NeuralRequest) {
     }
 
     shared.neural.active.store(true, Ordering::SeqCst);
-    trigger(shared, tx);
+    trigger(shared, tx, None);
 }
 
-/// Re-run a live neural preview automatically when the project changes while Neural Preview is ON.
+/// Re-run a live neural preview automatically (debounced by 150 ms so continuous 3D slider
+/// drags coalesce into one GPU call) when the project changes while Neural Preview is ON.
 pub(crate) fn refresh_if_active(shared: &Arc<Shared>, tx: &Outbox) {
     if shared.neural.active.load(Ordering::SeqCst) && !shared.closed.load(Ordering::Relaxed) {
-        trigger(shared, tx);
+        trigger(shared, tx, Some(EDIT_DEBOUNCE));
+    }
+}
+
+/// Re-run 1-frame Still Lookdev (debounced) when the user moves the playhead to another frame.
+pub(crate) fn refresh_if_still_seek(shared: &Arc<Shared>, tx: &Outbox) {
+    if shared.neural.active.load(Ordering::SeqCst)
+        && !shared.closed.load(Ordering::Relaxed)
+        && config_snapshot(shared).still
+    {
+        trigger(shared, tx, Some(EDIT_DEBOUNCE));
     }
 }
 
@@ -169,20 +236,7 @@ fn restore_native(shared: &Shared) {
     }
 }
 
-fn trigger(shared: &Arc<Shared>, tx: &Outbox) {
-    let my_seq = shared.neural.seq.fetch_add(1, Ordering::SeqCst) + 1;
-    shared.neural.cancel_current();
-    let token = CancellationToken::new();
-    if let Ok(mut guard) = shared.neural.cancel.lock() {
-        *guard = Some(token.clone());
-    }
-    let cfg = shared
-        .neural
-        .config
-        .lock()
-        .map(|c| c.clone())
-        .unwrap_or_default();
-
+fn emit_rendering(tx: &Outbox, cfg: &NeuralConfig) {
     emit(
         tx,
         Event::NeuralPreview(NeuralPreview {
@@ -191,14 +245,54 @@ fn trigger(shared: &Arc<Shared>, tx: &Outbox) {
             elapsed_ms: None,
             warm_started: false,
             decode_mode: Some(cfg.decode.clone()),
+            still: cfg.still,
+            prompt: cfg.prompt.clone(),
+            reference: cfg.reference.clone(),
             model: cfg.model.clone(),
             message: None,
         }),
     );
+}
+
+fn trigger(shared: &Arc<Shared>, tx: &Outbox, delay: Option<Duration>) {
+    let my_seq = shared.neural.seq.fetch_add(1, Ordering::SeqCst) + 1;
+    shared.neural.cancel_current();
+    let token = CancellationToken::new();
+    if let Ok(mut guard) = shared.neural.cancel.lock() {
+        *guard = Some(token.clone());
+    }
+    let cfg = config_snapshot(shared);
+
+    if delay.is_none() {
+        emit_rendering(tx, &cfg);
+    }
 
     let shared = shared.clone();
     let tx = tx.clone();
     shared.workers.clone().spawn("bridge:neural", move || {
+        if let Some(wait) = delay {
+            let deadline = Instant::now() + wait;
+            while Instant::now() < deadline {
+                if token.is_cancelled()
+                    || shared.neural.seq.load(Ordering::SeqCst) != my_seq
+                    || !shared.neural.active.load(Ordering::SeqCst)
+                    || shared.closed.load(Ordering::Relaxed)
+                {
+                    return;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(remaining.min(DEBOUNCE_SLICE));
+            }
+            if token.is_cancelled()
+                || shared.neural.seq.load(Ordering::SeqCst) != my_seq
+                || !shared.neural.active.load(Ordering::SeqCst)
+                || shared.closed.load(Ordering::Relaxed)
+            {
+                return;
+            }
+            emit_rendering(&tx, &cfg);
+        }
+
         match run_once(&shared, &cfg, &token) {
             Ok(done) => {
                 let current = shared.neural.seq.load(Ordering::SeqCst) == my_seq
@@ -226,6 +320,9 @@ fn trigger(shared: &Arc<Shared>, tx: &Outbox) {
                         elapsed_ms: Some(done.elapsed_ms),
                         warm_started: done.warm_started,
                         decode_mode: Some(done.decode_mode),
+                        still: cfg.still,
+                        prompt: cfg.prompt,
+                        reference: cfg.reference,
                         model: Some(done.model),
                         message: None,
                     }),
@@ -250,6 +347,9 @@ fn trigger(shared: &Arc<Shared>, tx: &Outbox) {
                         elapsed_ms: None,
                         warm_started: false,
                         decode_mode: Some(cfg.decode),
+                        still: cfg.still,
+                        prompt: cfg.prompt,
+                        reference: cfg.reference,
                         model: cfg.model,
                         message: Some(why),
                     }),
@@ -391,30 +491,70 @@ fn run_once(
     // Wan frames are 4k + 1 (0.5s @ 16fps -> 9 frames).
     let frames = (((seconds * f64::from(PREVIEW_FPS) / 4.0).round() as usize) * 4 + 1).clamp(5, 33);
 
+    static RUN_ID: AtomicU64 = AtomicU64::new(0);
     let stamp = format!(
         "kerf-neural-{}-{}",
         std::process::id(),
-        shared.neural.seq.load(Ordering::Relaxed)
+        RUN_ID.fetch_add(1, Ordering::Relaxed)
     );
     let work_dir = std::env::temp_dir().join(&stamp);
     std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
-    let guide_mp4 = work_dir.join("guide.mp4");
-    let out_mp4 = std::env::temp_dir().join(format!("{stamp}-out.mp4"));
-
-    // 1. Render lightweight 320×192 3D clay/guide clip directly from Kerf's compositor (~25 ms).
-    kerf_engine::render::still::write_guide_mp4(
-        &project,
-        Some(seq_id),
-        spec.pass,
-        (PREVIEW_WIDTH, PREVIEW_HEIGHT),
-        PREVIEW_FPS,
-        frames,
-        &guide_mp4,
-    )
-    .map_err(|e| {
-        let _ = std::fs::remove_dir_all(&work_dir);
-        e.to_string()
-    })?;
+    let (guide_path, out_path, req_seconds, preview_dur) = if cfg.still {
+        // 1-frame Still Lookdev: draw only the current playhead frame directly to PNG (~2 ms,
+        // zero FFmpeg) and ask the server for a single lossless `.png` frame (`count = 1`, `T_lat = 1`).
+        let guide_png = work_dir.join("guide.png");
+        let out_png = std::env::temp_dir().join(format!("{stamp}-out.png"));
+        let comp = Compositor::new(
+            &project,
+            Catalog::builtin(),
+            &ComposeOptions {
+                sequence: Some(seq_id.to_owned()),
+                pass: spec.pass,
+                captions: false,
+                ..ComposeOptions::default()
+            },
+        )
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&work_dir);
+            e.to_string()
+        })?;
+        let seq_dur = seq.duration().seconds().max(0.0);
+        let frame_step = (1.0 / seq.rate.fps().max(1.0)).min(seq_dur);
+        let max_at = (seq_dur - frame_step).max(0.0);
+        let at_secs = shared.neural.playhead().clamp(0.0, max_at);
+        let at = Time::from_seconds(at_secs).unwrap_or(Time::ZERO);
+        let scale = (f64::from(PREVIEW_WIDTH) / f64::from(seq.width.max(1)))
+            .max(f64::from(PREVIEW_HEIGHT) / f64::from(seq.height.max(1)))
+            .min(1.0);
+        let frame = comp.frame(at, scale);
+        kerf_engine::render::still::write_png(&frame, &guide_png).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&work_dir);
+            e.to_string()
+        })?;
+        let hold_dur = seq
+            .duration()
+            .max(Time::from_seconds(DEFAULT_SECONDS).unwrap_or(Time::ZERO));
+        (guide_png, out_png, None, hold_dur)
+    } else {
+        // Short clip mode: render lightweight 320×192 3D clay/guide clip (~25 ms).
+        let guide_mp4 = work_dir.join("guide.mp4");
+        let out_mp4 = std::env::temp_dir().join(format!("{stamp}-out.mp4"));
+        kerf_engine::render::still::write_guide_mp4(
+            &project,
+            Some(seq_id),
+            spec.pass,
+            (PREVIEW_WIDTH, PREVIEW_HEIGHT),
+            PREVIEW_FPS,
+            frames,
+            &guide_mp4,
+        )
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&work_dir);
+            e.to_string()
+        })?;
+        let clip_dur = Time::from_seconds(seconds).unwrap_or(seq.duration());
+        (guide_mp4, out_mp4, Some(seconds), clip_dur)
+    };
 
     if token.is_cancelled() {
         let _ = std::fs::remove_dir_all(&work_dir);
@@ -460,7 +600,7 @@ fn run_once(
             kerf_engine::render::still::write_png(&frame0, &png).ok()?;
             Some(png.to_string_lossy().into_owned())
         });
-    let references: Vec<String> = spec
+    let mut references: Vec<String> = spec
         .references
         .iter()
         .enumerate()
@@ -468,6 +608,22 @@ fn run_once(
             resolve_source_file(&shared.directory, s, &work_dir, &format!("ref_{i}"))
         })
         .collect();
+    if let Some(ref_raw) = cfg.reference.as_deref() {
+        let p = Path::new(ref_raw);
+        let resolved = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            shared.directory.join(p)
+        };
+        if !resolved.is_file() {
+            let _ = std::fs::remove_dir_all(&work_dir);
+            return Err(format!("Reference image not found: {}", resolved.display()));
+        }
+        let resolved_str = resolved.to_string_lossy().into_owned();
+        if !references.iter().any(|existing| existing == &resolved_str) {
+            references.insert(0, resolved_str);
+        }
+    }
     let guides: Vec<(String, String)> = spec
         .guides
         .iter()
@@ -497,19 +653,19 @@ fn run_once(
             .clone()
             .or(spec.prompt)
             .unwrap_or_else(|| DEFAULT_PROMPT.to_owned()),
-        guide: Some(guide_mp4.to_string_lossy().into_owned()),
+        guide: Some(guide_path.to_string_lossy().into_owned()),
         guides,
         first,
         last: None,
         references,
-        seconds: Some(seconds),
+        seconds: req_seconds,
         size: Some([PREVIEW_WIDTH, PREVIEW_HEIGHT]),
         seed: Some(spec.seed.unwrap_or(7)),
         signals: Vec::new(),
         moves: Vec::new(),
         regions: Vec::new(),
         more,
-        out: out_mp4.to_string_lossy().into_owned(),
+        out: out_path.to_string_lossy().into_owned(),
         from: None,
     };
 
@@ -523,20 +679,19 @@ fn run_once(
     let preview_res = generator.preview(&generation, &mut |_| {});
     let _ = std::fs::remove_dir_all(&work_dir);
     let preview_res = preview_res.map_err(|e| {
-        let _ = std::fs::remove_file(&out_mp4);
+        let _ = std::fs::remove_file(&out_path);
         e.to_string()
     })?;
 
-    let preview_dur = Time::from_seconds(seconds).unwrap_or(seq.duration());
     let wrapped = rendered_video_only_preview(
         &project,
-        &out_mp4.to_string_lossy(),
+        &out_path.to_string_lossy(),
         PREVIEW_WIDTH,
         PREVIEW_HEIGHT,
         preview_dur,
     )
     .ok_or_else(|| {
-        let _ = std::fs::remove_file(&out_mp4);
+        let _ = std::fs::remove_file(&out_path);
         "could not build neural preview playback wrapper".to_owned()
     })?;
 
@@ -556,7 +711,7 @@ fn run_once(
 
     Ok(NeuralDone {
         project: wrapped,
-        out_file: out_mp4,
+        out_file: out_path,
         elapsed_ms: preview_res.elapsed_ms,
         warm_started,
         decode_mode,
@@ -567,9 +722,13 @@ fn run_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kerf_playback::{PlaybackConfig, PlaybackEvent, PlaybackSession};
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
+
+    static TEST_GEN_LOCK: Mutex<()> = Mutex::new(());
 
     fn read_http_request(stream: &mut std::net::TcpStream) -> (String, String, Vec<u8>) {
         let mut buf = Vec::new();
@@ -621,19 +780,217 @@ mod tests {
         let _ = stream.flush();
     }
 
-    #[test]
-    fn neural_preview_sends_guide_to_v1_preview_installs_rendered_and_restores_native() {
-        // Build a minimal real project with a 3D proxy clip.
-        let dir = tempfile::tempdir().unwrap();
+    struct MockServer {
+        addr: std::net::SocketAddr,
+        seen: Arc<Mutex<Vec<serde_json::Value>>>,
+        uploaded: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+        preview_calls: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockServer {
+        fn start(sample_bytes: Vec<u8>, elapsed_ms: f64, decode_mode: &str) -> Self {
+            let sample_sha = {
+                use sha2::Digest as _;
+                hex::encode(sha2::Sha256::digest(&sample_bytes))
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let seen_c = seen.clone();
+            let uploaded = Arc::new(Mutex::new({
+                let mut m = std::collections::HashMap::new();
+                m.insert(sample_sha.clone(), sample_bytes);
+                m
+            }));
+            let uploaded_c = uploaded.clone();
+            let preview_calls = Arc::new(AtomicUsize::new(0));
+            let calls_c = preview_calls.clone();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_c = stop.clone();
+            let decode_owned = decode_mode.to_owned();
+
+            let thread = std::thread::spawn(move || {
+                while !stop_c.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let (method, path, body) = read_http_request(&mut stream);
+                            if method == "GET" && path == "/v1/models" {
+                                let json = serde_json::json!({
+                                    "models": [{
+                                        "name": "wan-vace",
+                                        "reads": ["guide", "first", "ref"],
+                                        "size": [832, 480],
+                                        "rate": 16,
+                                        "seconds": 5.0
+                                    }]
+                                })
+                                .to_string();
+                                write_http(
+                                    &mut stream,
+                                    "200 OK",
+                                    "application/json",
+                                    json.as_bytes(),
+                                );
+                            } else if let Some(sha) = path.strip_prefix("/v1/files/") {
+                                match method.as_str() {
+                                    "HEAD" => {
+                                        let has = uploaded_c.lock().unwrap().contains_key(sha);
+                                        if has {
+                                            write_http(
+                                                &mut stream,
+                                                "200 OK",
+                                                "application/octet-stream",
+                                                b"",
+                                            );
+                                        } else {
+                                            write_http(
+                                                &mut stream,
+                                                "404 Not Found",
+                                                "application/json",
+                                                b"{}",
+                                            );
+                                        }
+                                    }
+                                    "PUT" => {
+                                        uploaded_c.lock().unwrap().insert(sha.to_owned(), body);
+                                        let resp = serde_json::json!({"sha256": sha}).to_string();
+                                        write_http(
+                                            &mut stream,
+                                            "201 Created",
+                                            "application/json",
+                                            resp.as_bytes(),
+                                        );
+                                    }
+                                    "GET" => {
+                                        let data = uploaded_c.lock().unwrap().get(sha).cloned();
+                                        if let Some(bytes) = data {
+                                            write_http(
+                                                &mut stream,
+                                                "200 OK",
+                                                "application/octet-stream",
+                                                &bytes,
+                                            );
+                                        } else {
+                                            write_http(
+                                                &mut stream,
+                                                "404 Not Found",
+                                                "application/json",
+                                                b"{}",
+                                            );
+                                        }
+                                    }
+                                    _ => write_http(
+                                        &mut stream,
+                                        "405 Method Not Allowed",
+                                        "text/plain",
+                                        b"",
+                                    ),
+                                }
+                            } else if method == "POST" && path == "/v1/preview" {
+                                let val: serde_json::Value =
+                                    serde_json::from_slice(&body).unwrap_or_default();
+                                seen_c.lock().unwrap().push(val);
+                                calls_c.fetch_add(1, Ordering::SeqCst);
+                                let resp = serde_json::json!({
+                                    "out": sample_sha,
+                                    "elapsed_ms": elapsed_ms,
+                                    "stats": {"warm_started": true, "decode_mode": decode_owned}
+                                })
+                                .to_string();
+                                write_http(
+                                    &mut stream,
+                                    "200 OK",
+                                    "application/json",
+                                    resp.as_bytes(),
+                                );
+                            } else {
+                                write_http(&mut stream, "404 Not Found", "application/json", b"{}");
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Self {
+                addr,
+                seen,
+                uploaded,
+                preview_calls,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn configure_generator(&self, dir: &Path) {
+            let gen_file = dir.join("generation.json");
+            std::fs::write(
+                &gen_file,
+                serde_json::json!({
+                    "providers": {
+                        "mock": { "url": format!("http://{}", self.addr) }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            kerf_generate::Generator::use_file(&gen_file);
+            kerf_generate::give_key("mock", Some("test-token"));
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+            kerf_generate::give_key("mock", None);
+        }
+    }
+
+    fn proxy_project() -> Project {
         let doc = "kerf 1\n\
             project name=\"NeuralTest\"\n\
             sequence s1 rate=16 size=320x192 audio=48000\n  \
               track V1 video\n    \
-                clip car gen=mesh@1 at=0f dur=16f\n      \
+                clip car gen=mesh@1 at=0f dur=24f\n      \
                   set kind=car width=0.85 height=0.45 length=1.55 color=#d93829 z=2.4\n";
-        let project = kerf_runtime::parse_document(doc).unwrap();
+        kerf_runtime::parse_document(doc).unwrap()
+    }
 
-        // Pre-make a tiny real valid MP4 payload that our mock /v1/preview server returns.
+    fn sample_png_bytes(project: &Project, dir: &Path) -> Vec<u8> {
+        let png = dir.join("mock_still.png");
+        let comp = Compositor::new(
+            project,
+            Catalog::builtin(),
+            &ComposeOptions {
+                sequence: Some("s1".to_owned()),
+                pass: Pass::Picture,
+                captions: false,
+                ..ComposeOptions::default()
+            },
+        )
+        .unwrap();
+        let frame = comp.frame(Time::ZERO, 1.0);
+        kerf_engine::render::still::write_png(&frame, &png).unwrap();
+        std::fs::read(&png).unwrap()
+    }
+
+    #[test]
+    fn neural_preview_sends_guide_to_v1_preview_installs_rendered_and_restores_native() {
+        let _guard = TEST_GEN_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let project = proxy_project();
+
         let sample_mp4 = dir.path().join("mock_preview.mp4");
         if kerf_engine::render::still::write_guide_mp4(
             &project,
@@ -646,178 +1003,56 @@ mod tests {
         )
         .is_err()
         {
-            // Skip cleanly when ffmpeg is absent from PATH.
             return;
         }
-        let sample_bytes = std::fs::read(&sample_mp4).unwrap();
-        let sample_sha = {
-            use sha2::Digest as _;
-            hex::encode(sha2::Sha256::digest(&sample_bytes))
-        };
-
-        // Start mock kerf-gen server implementing /v1/models, /v1/files/<sha>, and /v1/preview.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let seen_preview_body = Arc::new(Mutex::new(None::<serde_json::Value>));
-        let seen_clone = seen_preview_body.clone();
-        let stop_srv = Arc::new(AtomicBool::new(false));
-        let stop_clone = stop_srv.clone();
-        let sample_bytes_srv = sample_bytes.clone();
-        let sample_sha_srv = sample_sha.clone();
-        listener.set_nonblocking(true).unwrap();
-
-        let srv_thread = std::thread::spawn(move || {
-            let mut files: std::collections::HashMap<String, Vec<u8>> = Default::default();
-            files.insert(sample_sha_srv.clone(), sample_bytes_srv);
-            while !stop_clone.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let (method, path, body) = read_http_request(&mut stream);
-                        if method == "GET" && path == "/v1/models" {
-                            let json = serde_json::json!({
-                                "models": [{
-                                    "name": "wan-vace",
-                                    "reads": ["guide", "first", "ref"],
-                                    "size": [832, 480],
-                                    "rate": 16,
-                                    "seconds": 5.0
-                                }]
-                            })
-                            .to_string();
-                            write_http(&mut stream, "200 OK", "application/json", json.as_bytes());
-                        } else if let Some(sha) = path.strip_prefix("/v1/files/") {
-                            match method.as_str() {
-                                "HEAD" => {
-                                    if files.contains_key(sha) {
-                                        write_http(
-                                            &mut stream,
-                                            "200 OK",
-                                            "application/octet-stream",
-                                            b"",
-                                        );
-                                    } else {
-                                        write_http(
-                                            &mut stream,
-                                            "404 Not Found",
-                                            "application/json",
-                                            b"{}",
-                                        );
-                                    }
-                                }
-                                "PUT" => {
-                                    files.insert(sha.to_owned(), body);
-                                    let resp = serde_json::json!({"sha256": sha}).to_string();
-                                    write_http(
-                                        &mut stream,
-                                        "201 Created",
-                                        "application/json",
-                                        resp.as_bytes(),
-                                    );
-                                }
-                                "GET" => {
-                                    if let Some(bytes) = files.get(sha) {
-                                        write_http(
-                                            &mut stream,
-                                            "200 OK",
-                                            "application/octet-stream",
-                                            bytes,
-                                        );
-                                    } else {
-                                        write_http(
-                                            &mut stream,
-                                            "404 Not Found",
-                                            "application/json",
-                                            b"{}",
-                                        );
-                                    }
-                                }
-                                _ => write_http(
-                                    &mut stream,
-                                    "405 Method Not Allowed",
-                                    "text/plain",
-                                    b"",
-                                ),
-                            }
-                        } else if method == "POST" && path == "/v1/preview" {
-                            let val: serde_json::Value =
-                                serde_json::from_slice(&body).unwrap_or_default();
-                            *seen_clone.lock().unwrap() = Some(val);
-                            let resp = serde_json::json!({
-                                "out": sample_sha_srv,
-                                "elapsed_ms": 612.5,
-                                "stats": {"warm_started": true, "decode_mode": "surrogate"}
-                            })
-                            .to_string();
-                            write_http(&mut stream, "200 OK", "application/json", resp.as_bytes());
-                        } else {
-                            write_http(&mut stream, "404 Not Found", "application/json", b"{}");
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        let gen_file = dir.path().join("generation.json");
-        std::fs::write(
-            &gen_file,
-            serde_json::json!({
-                "providers": {
-                    "mock": { "url": format!("http://{addr}") }
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        kerf_generate::Generator::use_file(&gen_file);
-        kerf_generate::give_key("mock", Some("test-token"));
+        let srv = MockServer::start(std::fs::read(&sample_mp4).unwrap(), 612.5, "surrogate");
+        srv.configure_generator(dir.path());
 
         let shared = Arc::new(crate::tests_support::shared(dir.path()));
         *shared.model.lock().unwrap() = Some(project);
         let (tx, rx) = crate::wake::outbox(16);
 
-        // Turn ON Live Neural Preview in fast surrogate mode.
         set(
             &shared,
             &tx,
             NeuralRequest {
                 enabled: true,
                 decode: Some("surrogate".to_owned()),
+                still: Some(false),
                 prompt: Some("sunlit sports car".to_owned()),
+                reference: None,
                 model: None,
                 seconds: Some(0.5),
+                playhead: None,
             },
         );
 
-        // First event: Rendering.
         let ev1 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(
-            matches!(ev1, Event::NeuralPreview(ref n) if n.active && n.status == NeuralPreviewStatus::Rendering),
+            matches!(ev1, Event::NeuralPreview(ref n) if n.active && !n.still && n.status == NeuralPreviewStatus::Rendering),
             "expected Rendering event, got {ev1:?}"
         );
-        // Second event: Ready with server telemetry.
         let ev2 = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         match ev2 {
             Event::NeuralPreview(n) => {
                 assert!(n.active);
+                assert!(!n.still);
                 assert_eq!(n.status, NeuralPreviewStatus::Ready);
                 assert_eq!(n.elapsed_ms, Some(612.5));
                 assert!(n.warm_started);
                 assert_eq!(n.decode_mode.as_deref(), Some("surrogate"));
                 assert_eq!(n.model.as_deref(), Some("wan-vace"));
+                assert_eq!(n.prompt.as_deref(), Some("sunlit sports car"));
             }
             other => panic!("expected Ready NeuralPreview event, got {other:?}"),
         }
 
-        // Verify /v1/preview received guide, omitted flat proxy `first`, and sent preview flags.
-        let req_val = seen_preview_body
+        let req_val = srv
+            .seen
             .lock()
             .unwrap()
-            .clone()
+            .last()
+            .cloned()
             .expect("/v1/preview called");
         assert!(req_val["guide"].as_str().is_some());
         assert!(
@@ -828,13 +1063,11 @@ mod tests {
         assert_eq!(req_val["more"]["warm_start"], "true");
         assert_eq!(req_val["more"]["decode"], "surrogate");
 
-        // Viewer slot must hold Rendered neural preview video.
         assert!(matches!(
             *shared.viewer.project.lock().unwrap(),
             Some(MediaProject::Rendered(..))
         ));
 
-        // Turn OFF -> restores Native project and emits Off.
         set(
             &shared,
             &tx,
@@ -852,9 +1085,202 @@ mod tests {
             *shared.viewer.project.lock().unwrap(),
             Some(MediaProject::Native(..))
         ));
+    }
 
-        stop_srv.store(true, Ordering::Relaxed);
-        let _ = srv_thread.join();
-        kerf_generate::give_key("mock", None);
+    #[test]
+    fn still_lookdev_sends_png_guide_custom_ref_and_playback_survives_seeks() {
+        let _guard = TEST_GEN_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let project = proxy_project();
+        let png_bytes = sample_png_bytes(&project, dir.path());
+
+        // Write a project-relative reference image for live lookdev override.
+        let ref_rel = "refs/mood.png";
+        let ref_abs = dir.path().join(ref_rel);
+        std::fs::create_dir_all(ref_abs.parent().unwrap()).unwrap();
+        std::fs::write(&ref_abs, &png_bytes).unwrap();
+
+        let srv = MockServer::start(png_bytes, 240.0, "vae");
+        srv.configure_generator(dir.path());
+
+        let shared = Arc::new(crate::tests_support::shared(dir.path()));
+        *shared.model.lock().unwrap() = Some(project);
+        let (tx, rx) = crate::wake::outbox(16);
+
+        set(
+            &shared,
+            &tx,
+            NeuralRequest {
+                enabled: true,
+                decode: Some("vae".to_owned()),
+                still: Some(true),
+                prompt: Some("cyberpunk neon Tokyo rain street".to_owned()),
+                reference: Some(ref_rel.to_owned()),
+                model: None,
+                seconds: None,
+                playhead: Some(0.5),
+            },
+        );
+
+        let ev1 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(ev1, Event::NeuralPreview(ref n) if n.active && n.still && n.status == NeuralPreviewStatus::Rendering),
+            "expected still Rendering event, got {ev1:?}"
+        );
+        let ev2 = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        match ev2 {
+            Event::NeuralPreview(n) => {
+                assert!(n.active && n.still);
+                assert_eq!(n.status, NeuralPreviewStatus::Ready);
+                assert_eq!(n.elapsed_ms, Some(240.0));
+                assert_eq!(
+                    n.prompt.as_deref(),
+                    Some("cyberpunk neon Tokyo rain street")
+                );
+                assert_eq!(n.reference.as_deref(), Some(ref_rel));
+            }
+            other => panic!("expected still Ready event, got {other:?}"),
+        }
+
+        // Verify zero-FFmpeg PNG guide, `seconds: null`, `.png` output, and uploaded reference.
+        let req_val = srv
+            .seen
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("/v1/preview called");
+        assert!(
+            req_val["seconds"].is_null(),
+            "still lookdev must omit `seconds` so wan_vace runs 1-frame still mode: {req_val}"
+        );
+        assert!(
+            req_val["out"].as_str().is_some_and(|o| o.ends_with(".png")),
+            "still lookdev output must be `.png`, got {}",
+            req_val["out"]
+        );
+        let guide_sha = req_val["guide"].as_str().expect("guide sha256");
+        let guide_blob = srv
+            .uploaded
+            .lock()
+            .unwrap()
+            .get(guide_sha)
+            .cloned()
+            .expect("guide uploaded");
+        assert!(
+            guide_blob.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "still lookdev guide must be a direct PNG (no ffmpeg)"
+        );
+        assert_eq!(
+            req_val["references"].as_array().map(Vec::len),
+            Some(1),
+            "custom reference image must be attached"
+        );
+
+        // Open the installed rendered still project in a real PlaybackSession and verify it
+        // decodes a non-empty frame at t=0.5s and survives repeated seeks without going blank.
+        let wrapped = match shared.viewer.project.lock().unwrap().as_ref() {
+            Some(MediaProject::Rendered(p, file, None)) => {
+                assert!(file.exists());
+                p.clone()
+            }
+            _ => panic!("expected MediaProject::Rendered in viewer slot"),
+        };
+        let session = PlaybackSession::open(
+            wrapped,
+            PlaybackConfig::default().with_frame_size(PREVIEW_WIDTH, PREVIEW_HEIGHT),
+        )
+        .expect("open still playback session");
+        let wait_frame = |target: f64| {
+            session.handle().seek(target).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                for ev in session.drain_events() {
+                    if let PlaybackEvent::Frame(f) = ev
+                        && (f.timeline_time - target).abs() < 0.15
+                    {
+                        return f;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("no decoded frame arrived at target {target}s after seek");
+        };
+        let f1 = wait_frame(0.5);
+        assert_eq!((f1.width, f1.height), (PREVIEW_WIDTH, PREVIEW_HEIGHT));
+        let f2 = wait_frame(1.0);
+        assert_eq!((f2.width, f2.height), (PREVIEW_WIDTH, PREVIEW_HEIGHT));
+        let f3 = wait_frame(0.1);
+        assert_eq!((f3.width, f3.height), (PREVIEW_WIDTH, PREVIEW_HEIGHT));
+        drop(session);
+
+        // Clean up temp still preview file.
+        set(
+            &shared,
+            &tx,
+            NeuralRequest {
+                enabled: false,
+                ..NeuralRequest::default()
+            },
+        );
+    }
+
+    #[test]
+    fn edit_debounce_coalesces_rapid_refresh_burst_into_one_preview_call() {
+        let _guard = TEST_GEN_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let project = proxy_project();
+        let png_bytes = sample_png_bytes(&project, dir.path());
+
+        let srv = MockServer::start(png_bytes, 220.0, "vae");
+        srv.configure_generator(dir.path());
+
+        let shared = Arc::new(crate::tests_support::shared(dir.path()));
+        *shared.model.lock().unwrap() = Some(project);
+        let (tx, rx) = crate::wake::outbox(32);
+
+        // Configure Still mode active without firing an initial call yet, then send a burst
+        // of 4 rapid edit refreshes 45ms apart (each < 150ms EDIT_DEBOUNCE, but long enough
+        // that without debounce each would complete its HTTP call individually).
+        {
+            let mut cfg = shared.neural.config.lock().unwrap();
+            cfg.still = true;
+            cfg.decode = "vae".to_owned();
+        }
+        shared.neural.active.store(true, Ordering::SeqCst);
+
+        for _ in 0..4 {
+            refresh_if_active(&shared, &tx);
+            std::thread::sleep(Duration::from_millis(45));
+        }
+
+        // Wait for the coalesced render to finish.
+        let mut saw_ready = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(Event::NeuralPreview(n)) = rx.recv_timeout(Duration::from_millis(50))
+                && n.status == NeuralPreviewStatus::Ready
+            {
+                saw_ready = true;
+                break;
+            }
+        }
+        assert!(saw_ready, "debounced neural refresh must emit Ready");
+        // Give any stray worker a moment to show up if coalescing were broken.
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            srv.preview_calls.load(Ordering::SeqCst),
+            1,
+            "6 rapid edits within the 150ms debounce window must coalesce into exactly 1 /v1/preview call"
+        );
+
+        set(
+            &shared,
+            &tx,
+            NeuralRequest {
+                enabled: false,
+                ..NeuralRequest::default()
+            },
+        );
     }
 }

@@ -948,8 +948,15 @@ pub fn render_preview_when_up(cx: &mut App) {
 }
 
 /// Enables Live Neural Viewport preview on the first project open once kerfd
-/// has it (`--neural-preview`).
-pub fn neural_preview_when_up(decode: Option<String>, cx: &mut App) {
+/// has it (`--neural-preview`, with optional `--neural-decode`, `--neural-still`,
+/// `--neural-prompt`, and `--neural-ref`).
+pub fn neural_preview_when_up(
+    decode: Option<String>,
+    still: bool,
+    prompt: Option<String>,
+    reference: Option<String>,
+    cx: &mut App,
+) {
     let Some(session) = cx
         .try_global::<Opened>()
         .and_then(|opened| opened.0.first())
@@ -957,21 +964,42 @@ pub fn neural_preview_when_up(decode: Option<String>, cx: &mut App) {
     else {
         return;
     };
-    fn start(session: &Entity<Session>, decode: Option<&str>, cx: &mut App) {
+    fn start(
+        session: &Entity<Session>,
+        decode: Option<&str>,
+        still: bool,
+        prompt: Option<&str>,
+        reference: Option<&str>,
+        cx: &mut App,
+    ) {
         session.update(cx, |session, cx| {
-            session.set_neural_preview(true, decode);
+            session.set_neural_options(true, decode, Some(still), prompt, reference);
             cx.notify();
         });
     }
     if session.read(cx).state.opened_or_failed() {
-        start(&session, decode.as_deref(), cx);
+        start(
+            &session,
+            decode.as_deref(),
+            still,
+            prompt.as_deref(),
+            reference.as_deref(),
+            cx,
+        );
         return;
     }
     let mut waiting = true;
     cx.subscribe(&session, move |session, _: &Change, cx| {
         if waiting && session.read(cx).state.opened_or_failed() {
             waiting = false;
-            start(&session, decode.as_deref(), cx);
+            start(
+                &session,
+                decode.as_deref(),
+                still,
+                prompt.as_deref(),
+                reference.as_deref(),
+                cx,
+            );
         }
     })
     .detach();

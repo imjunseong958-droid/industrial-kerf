@@ -1256,21 +1256,58 @@ impl Session {
 
     /// Enables, disables, or reconfigures Live Neural Viewport preview on the stage.
     pub fn set_neural_preview(&mut self, enabled: bool, decode: Option<&str>) -> bool {
+        self.set_neural_options(enabled, decode, None, None, None)
+    }
+
+    /// Reconfigures Live Neural Viewport options (`decode`, `still`, live `prompt`, optional
+    /// `reference` image) and starts or updates the neural preview at the current playhead.
+    pub fn set_neural_options(
+        &mut self,
+        enabled: bool,
+        decode: Option<&str>,
+        still: Option<bool>,
+        prompt: Option<&str>,
+        reference: Option<&str>,
+    ) -> bool {
         let decode_str = decode
             .map(str::to_owned)
             .unwrap_or_else(|| self.state.neural.decode_mode.clone());
+        let still_val = still.unwrap_or(self.state.neural.still);
+        if let Some(p) = prompt {
+            let trimmed = p.trim();
+            self.state.neural.prompt = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if let Some(r) = reference {
+            let trimmed = r.trim();
+            self.state.neural.reference = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        self.state.neural.still = still_val;
+        self.state.neural.decode_mode = if decode_str.eq_ignore_ascii_case("surrogate")
+            || decode_str.eq_ignore_ascii_case("fast")
+        {
+            "surrogate".to_owned()
+        } else {
+            "vae".to_owned()
+        };
         let sent = self.send(Command::NeuralPreview {
             enabled,
             decode: Some(decode_str),
-            prompt: None,
+            still: Some(still_val),
+            prompt: prompt.map(str::to_owned),
+            reference: reference.map(str::to_owned),
             model: None,
             seconds: None,
+            playhead: Some(self.state.position),
         });
         if sent {
             self.activity.push(
                 "preview",
                 if enabled {
-                    "Live neural preview on"
+                    if still_val {
+                        "Live neural still lookdev on"
+                    } else {
+                        "Live neural preview on"
+                    }
                 } else {
                     "Live neural preview off"
                 },
@@ -1296,6 +1333,17 @@ impl Session {
             self.set_neural_preview(true, Some(next_mode))
         } else {
             self.state.neural.decode_mode = next_mode.to_owned();
+            true
+        }
+    }
+
+    /// Switches neural preview framing between 1-frame Still Lookdev and short preview Clip.
+    pub fn toggle_neural_still(&mut self) -> bool {
+        let next_still = !self.state.neural.still;
+        if self.state.neural.active {
+            self.set_neural_options(true, None, Some(next_still), None, None)
+        } else {
+            self.state.neural.still = next_still;
             true
         }
     }

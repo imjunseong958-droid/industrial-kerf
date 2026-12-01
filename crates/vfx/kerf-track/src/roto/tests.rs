@@ -1015,3 +1015,63 @@ fn a_frame_is_cut_as_it_was_before_less_of_it_was_worked_out() {
         }
     }
 }
+
+#[test]
+fn box_only_segments_multi_colored_subject_with_contrasting_center_badge() {
+    // Reproduces shadowed real-footage failure mode: a crimson vehicle on sunlit/shadowed
+    // asphalt with a bright yellow license plate directly at the center of the bounding box.
+    // Box-only GrabCut must capture the whole crimson body rather than collapsing onto the
+    // tiny center yellow badge.
+    let (w, h) = (240usize, 144usize);
+    let mut rgba = vec![0u8; w * h * 4];
+    let mut truth = vec![false; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            // Sky top + asphalt road + dark cast shadow beneath the car.
+            let mut rgb = if y < 56 {
+                [130u8, 175, 225]
+            } else if (68..178).contains(&x) && (106..122).contains(&y) {
+                [26, 28, 32]
+            } else {
+                [76, 78, 82]
+            };
+            // Crimson vehicle body + tinted rear glass + bright yellow center license plate.
+            let in_body = (72..168).contains(&x) && (70..112).contains(&y);
+            let in_cabin = (88..152).contains(&x) && (58..74).contains(&y);
+            if in_body || in_cabin {
+                truth[y * w + x] = true;
+                rgb = if (112..128).contains(&x) && (86..96).contains(&y) {
+                    [245, 220, 40] // Bright yellow license plate right at box center!
+                } else if in_cabin && (92..148).contains(&x) && (61..72).contains(&y) {
+                    [45, 52, 68] // Tinted rear glass
+                } else {
+                    [192, 34, 38] // Crimson body
+                };
+            }
+            let at = (y * w + x) * 4;
+            rgba[at..at + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+    }
+    let pic = Picture::of(w, h, &rgba);
+    let hints = Hints {
+        bbox: Some([
+            62.0 / w as f64,
+            52.0 / h as f64,
+            178.0 / w as f64,
+            120.0 / h as f64,
+        ]),
+        ..Hints::default()
+    };
+    let (matte, _, _) = first_matte(&pic, &hints).expect("box-only matte");
+    let (mut inter, mut uni) = (0usize, 0usize);
+    for (&m, &t) in matte.iter().zip(&truth) {
+        let fg = m != 0;
+        inter += usize::from(fg && t);
+        uni += usize::from(fg || t);
+    }
+    let iou = inter as f64 / uni.max(1) as f64;
+    assert!(
+        iou > 0.78,
+        "box-only GrabCut should segment full crimson car despite yellow center plate (IoU={iou:.3})"
+    );
+}

@@ -385,6 +385,35 @@ class ProxyVfxTest(unittest.TestCase):
             with Image.open(strip_path) as im:
                 self.assertEqual(im.size, (160 * 4, 96))
 
+        # 6. 1-frame still lookdev: `latent_phase_shift_2d` shifts slice 0 while locking refs,
+        #    and `read_frames` loads a still PNG guide directly without invoking ffmpeg.
+        still_prev_c = torch.from_numpy(rng.standard_normal((1, 16, 1, 24, 40)).astype(np.float32))
+        still_new_c = torch.roll(still_prev_c, shifts=(-1, 2), dims=(-2, -1))
+        still_x0 = torch.from_numpy(rng.standard_normal((1, 16, 2, 24, 40)).astype(np.float32))
+        still_warped, still_shifts = latent_phase_shift_2d(
+            still_prev_c, still_new_c, still_x0, num_refs=1, keep_first=False
+        )
+        self.assertEqual(still_shifts, [(-1, 2)])
+        # Reference slice 0 stays bit-identical; generated slice 1 is transported.
+        self.assertTrue(torch.allclose(still_warped[:, :, :1], still_x0[:, :, :1]))
+        self.assertFalse(torch.allclose(still_warped[:, :, 1:], still_x0[:, :, 1:]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Verify extensionless content-addressed PNG blobs (as stored by server.py) skip ffmpeg too.
+            guide_blob = os.path.join(tmp, "a1b2c3d4deadbeef")
+            Image.new("RGB", (64, 48), (180, 90, 40)).save(guide_blob, format="PNG")
+            old_ff = os.environ.get("KERF_GEN_FFMPEG")
+            os.environ["KERF_GEN_FFMPEG"] = "/nonexistent/ffmpeg"
+            try:
+                loaded = wan_vace.read_frames(guide_blob, 32, 24, 1)
+            finally:
+                if old_ff is None:
+                    os.environ.pop("KERF_GEN_FFMPEG", None)
+                else:
+                    os.environ["KERF_GEN_FFMPEG"] = old_ff
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0].size, (32, 24))
+
 
 if __name__ == "__main__":
     unittest.main()

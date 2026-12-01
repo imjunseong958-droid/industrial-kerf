@@ -181,6 +181,7 @@ impl KerfMcpRouter {
                 "clip": report.clip,
                 "kind": report.kind,
                 "trackedFrames": report.tracked_frames,
+                "recoveries": report.recoveries,
                 "lostAt": report.lost_at.map(|f| format!("{f}f")),
                 "horizon": horizon_json(&report.horizon),
                 "lift": {
