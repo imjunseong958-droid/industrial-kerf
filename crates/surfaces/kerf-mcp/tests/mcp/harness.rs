@@ -5932,3 +5932,110 @@ fn direct_camera_path_anchors_frame0_and_cbf_separates_crossing_actors() {
     assert_eq!(sep_edit["status"], "accepted", "{sep_edit}");
     assert_eq!(sep_edit["check"]["valid"], true, "{sep_edit}");
 }
+
+#[test]
+fn proxy_lift_and_fit_track_sketch_moving_car_and_room_in_3d() {
+    let dir = TempDir::new().unwrap();
+
+    // Render a moving ground-truth white `kind=car` matte video (`moving_matte.mp4`).
+    let truth_doc = "kerf 1\n\
+        project name=\"dyn_matte\"\n\
+        media m_matte path=\"moving_matte.mp4\" rate=16 dur=16f video=320x180\n  \
+          render s1 {out} size=320x180 rate=16\n\
+        sequence s1 rate=16 size=320x180 audio=48000\n  \
+          track V1 video\n    \
+            clip car gen=mesh@1 at=0f dur=16f\n      \
+              set kind=car width=0.75 height=0.40 length=1.2 color=#ffffff x={0f:-0.32 15f:0.32} y=0.08 z={0f:2.6 15f:2.0} scale=1.0 rotate_y={0f:55 15f:75}\n";
+    let truth_proj = kerf_lang::parse_document(truth_doc, kerf_model::Catalog::builtin())
+        .unwrap()
+        .project;
+    let empty_gen = kerf_generate::Generator::read(&dir.path().join("no_models.json")).unwrap();
+    let plan = kerf_engine::recipe::plan(&truth_proj, dir.path(), "m_matte", &empty_gen).unwrap();
+    let made = kerf_engine::recipe::make(
+        &truth_proj,
+        dir.path(),
+        &plan,
+        &empty_gen,
+        &kerf_engine::CancellationToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    std::fs::copy(
+        dir.path().join(&made.stored),
+        dir.path().join("moving_matte.mp4"),
+    )
+    .unwrap();
+
+    // Project with 1-line `kind=room` enclosure + coarsely static `kind=car`.
+    std::fs::write(
+        dir.path().join("project.kerf"),
+        "kerf 1\n\
+         project name=\"coarse_sketch\"\n\
+         sequence s1 rate=16 size=320x180 audio=48000\n  \
+           track V1 video\n    \
+             clip room gen=mesh@1 at=0f dur=16f\n      \
+               set kind=room width=6 height=3 length=6 color=#445060 z=3.0\n  \
+           track V2 video\n    \
+             clip car gen=mesh@1 at=0f dur=16f\n      \
+               set kind=car width=0.75 height=0.40 length=1.2 color=#cc3030 x=0.0 y=0.22 z=3.4 scale=0.78 rotate_y=40\n",
+    )
+    .unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+    router.set_permissions(Some(kerf_mcp::permissions::Permissions {
+        mode: kerf_mcp::permissions::Mode::Auto,
+        ..kerf_mcp::permissions::Permissions::default()
+    }));
+
+    // 1. 1-line `kind=room` maintains high novel-view 3D coverage across ±90° orbits.
+    let cov = ok(
+        &router,
+        "look",
+        json!({"proxy": {"coverage": true, "focusDepth": 2.5}}),
+    );
+    assert!(
+        cov["coverage"]["minCovered"].as_f64().unwrap() > 0.70,
+        "1-line kind=room should provide high multi-view coverage: {cov}"
+    );
+
+    // 2. Zero-model 2D->3D projective ray-ground lifting + apply script.
+    let lifted = ok(
+        &router,
+        "look",
+        json!({
+            "proxy": {
+                "lift": {
+                    "clip": "car",
+                    "groundY": 0.55,
+                    "smooth": 4.0,
+                    "points": [
+                        {"frame": 0, "u": 0.32, "v": 0.68, "heightShare": 0.14},
+                        {"frame": 5, "u": 0.44, "v": 0.70, "heightShare": 0.15},
+                        {"frame": 10, "u": 0.56, "v": 0.73, "heightShare": 0.17},
+                        {"frame": 15, "u": 0.68, "v": 0.76, "heightShare": 0.19}
+                    ]
+                }
+            }
+        }),
+    );
+    let lift_script = lifted["lift"]["script"].as_str().unwrap();
+    assert!(lift_script.starts_with("set car x={"), "{lifted}");
+    let lift_applied = ok(&router, "edit", json!({"script": lift_script}));
+    assert_eq!(lift_applied["status"], "accepted", "{lift_applied}");
+
+    // 3. Dynamic multi-knot Bilevel spline fitting refines moving car tightly to matte video.
+    let fit = ok(
+        &router,
+        "look",
+        json!({"proxy": {"fitTrack": "car", "matte": "moving_matte.mp4", "knots": 2, "frames": 4}}),
+    );
+    let after_iou = fit["fitTrack"]["after"]["meanIou"].as_f64().unwrap();
+    assert!(
+        after_iou > 0.75,
+        "dynamic fitTrack should align moving car tightly (>0.75 IoU): {fit}"
+    );
+    let fit_script = fit["fitTrack"]["script"].as_str().unwrap();
+    let fit_applied = ok(&router, "edit", json!({"script": fit_script}));
+    assert_eq!(fit_applied["status"], "accepted", "{fit_applied}");
+    assert_eq!(fit_applied["check"]["valid"], true, "{fit_applied}");
+}

@@ -22,7 +22,8 @@ use std::time::Instant;
 use crate::error::{EngineError, Result};
 use kerf_compose::{ComposeOptions, Compositor, Frame, Pass};
 use kerf_model::{
-    Catalog, Clip, Content, Id, Param, Project, Rate, Sequence, Time, Track, TrackKind, Value,
+    Catalog, Clip, Content, Id, Interp, Keyframe, Param, Project, Rate, Sequence, Time, Track,
+    TrackKind, Value,
 };
 
 /// Small-frame height used for fast silhouette & coverage analysis.
@@ -1496,6 +1497,926 @@ pub fn sequence_fps(rate: Rate) -> u32 {
     rate.fps().round().max(1.0) as u32
 }
 
+// ------------------------------------------------------------------ Projective 2D->3D Ground Lifting
+
+/// One tracked 2D screen observation of a ground-contacting subject.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrackObservation {
+    pub frame: i64,
+    /// Normalized screen X (`0..=1`, left to right) of the ground contact (feet/wheels).
+    pub u: f64,
+    /// Normalized screen Y (`0..=1`, top to bottom) of the ground contact (feet/wheels).
+    pub v: f64,
+    /// Optional subject pixel height as a fraction of frame height (`0..=1`), used to estimate 3D height.
+    pub height_share: Option<f64>,
+}
+
+/// One smoothed 3D ground trajectory sample in Kerf clip coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiftedPoint {
+    pub frame: i64,
+    /// Kerf clip `x` (in frame widths).
+    pub x: f64,
+    /// Kerf clip `y` center (in frame heights, `ground_y - 0.5 * height`).
+    pub y: f64,
+    /// Kerf clip `z` (in frame heights).
+    pub z: f64,
+    /// Travel heading `rotate_y` in degrees (aligned with `+Z` forward).
+    pub rotate_y: f64,
+    /// Projective Fisher weight applied to this frame (`(d_med / d)^4`).
+    pub fisher_weight: f64,
+}
+
+/// Result of zero-model projective ray-ground lifting with Fisher-information inverse-depth smoothing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiftResult {
+    pub clip: String,
+    pub ground_y: f64,
+    pub estimated_height: f64,
+    pub points: Vec<LiftedPoint>,
+    /// Root-mean-square 3D acceleration before vs after Fisher-weighted smoothing (frame heights / s²).
+    pub rms_accel_raw: f64,
+    pub rms_accel_smoothed: f64,
+    /// Mean 2D screen reprojection residual of the smoothed trajectory, in normalized frame heights.
+    pub mean_reproj_err: f64,
+    /// Ready-to-run Kerf edit line applying the lifted 3D trajectory.
+    pub script: String,
+}
+
+/// Exact $O(n b^2)$ banded symmetric positive-definite Cholesky solver ($A x = \text{rhs}$,
+/// half-bandwidth `bw`, storing lower triangle `lower[i * (bw + 1) + (i - j)]` for $0 \le i - j \le \text{bw}$).
+fn solve_banded_spd(n: usize, bw: usize, lower: &[f64], rhs: &[f64]) -> Vec<f64> {
+    let stride = bw + 1;
+    let mut l = vec![0.0; n * stride];
+    for i in 0..n {
+        let j_min = i.saturating_sub(bw);
+        for j in j_min..=i {
+            let mut sum = lower[i * stride + (i - j)];
+            let k_min = i.saturating_sub(bw);
+            for k in k_min..j {
+                sum -= l[i * stride + (i - k)] * l[j * stride + (j - k)];
+            }
+            if i == j {
+                l[i * stride] = sum.max(1e-12).sqrt();
+            } else {
+                l[i * stride + (i - j)] = sum / l[j * stride];
+            }
+        }
+    }
+    // Forward solve L z = rhs.
+    let mut z = vec![0.0; n];
+    for i in 0..n {
+        let mut sum = rhs[i];
+        let j_min = i.saturating_sub(bw);
+        for j in j_min..i {
+            sum -= l[i * stride + (i - j)] * z[j];
+        }
+        z[i] = sum / l[i * stride];
+    }
+    // Backward solve L^T x = z.
+    let mut x = vec![0.0; n];
+    for i in (0..n).rev() {
+        let mut sum = z[i];
+        let k_max = (i + bw).min(n - 1);
+        for k in (i + 1)..=k_max {
+            sum -= l[k * stride + (k - i)] * x[k];
+        }
+        x[i] = sum / l[i * stride];
+    }
+    x
+}
+
+/// Exact $O(n)$ pentadiagonal $LDL^\top$ Whittaker-Henderson / MAP smoother minimizing:
+/// $$\sum_{i=0}^{n-1} w_i (x_i - y_i)^2 + \lambda \sum_{i=0}^{n-3} (x_{i+2} - 2 x_{i+1} + x_i)^2.$$
+pub fn smooth_whittaker(y: &[f64], w: &[f64], lambda: f64) -> Vec<f64> {
+    let n = y.len();
+    if n <= 2 || lambda <= 0.0 {
+        return y.to_vec();
+    }
+    let bw = 2;
+    let stride = bw + 1;
+    let mut lower = vec![0.0; n * stride];
+    let mut rhs = vec![0.0; n];
+    for i in 0..n {
+        let wi = w.get(i).copied().unwrap_or(1.0).max(1e-6);
+        lower[i * stride] = wi;
+        rhs[i] = wi * y[i];
+    }
+    for r in 0..n - 2 {
+        lower[r * stride] += lambda;
+        lower[(r + 1) * stride] += 4.0 * lambda;
+        lower[(r + 2) * stride] += lambda;
+        lower[(r + 1) * stride + 1] -= 2.0 * lambda;
+        lower[(r + 2) * stride + 1] -= 2.0 * lambda;
+        lower[(r + 2) * stride + 2] += lambda;
+    }
+    solve_banded_spd(n, bw, &lower, &rhs)
+}
+
+fn camera_pose_at(seq: &Sequence, at: Time) -> ([f64; 3], [f64; 3], [f64; 3], [f64; 3], f64) {
+    let aspect = f64::from(seq.width.max(1)) / f64::from(seq.height.max(1));
+    let cam = seq
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .find(|c| matches!(&c.content, Content::Generator { fx, .. } if fx == "camera"));
+    let (bx, by, bz, bfov) = match cam {
+        Some(c) => {
+            let ct = c.time_at(at);
+            (
+                static_num(c, "x", ct, 0.0),
+                static_num(c, "y", ct, 0.0),
+                static_num(c, "z", ct, 0.0),
+                static_num(c, "fov", ct, 39.597_75).clamp(5.0, 170.0),
+            )
+        }
+        None => (0.0, 0.0, 0.0, 39.597_75),
+    };
+    let z_rest = 0.5 / (bfov.to_radians() / 2.0).tan();
+    let eye = [bx * aspect, by, bz - z_rest];
+    let (right, down, fwd) = camera_basis_at(seq, at);
+    (eye, right, down, fwd, z_rest)
+}
+
+fn rms_accel_2d(pts: &[[f64; 2]], dt: f64) -> f64 {
+    if pts.len() < 3 {
+        return 0.0;
+    }
+    let dt2 = (dt * dt).max(1e-9);
+    let mut sum = 0.0;
+    let count = pts.len() - 2;
+    for i in 1..pts.len() - 1 {
+        let ax = (pts[i + 1][0] - 2.0 * pts[i][0] + pts[i - 1][0]) / dt2;
+        let az = (pts[i + 1][1] - 2.0 * pts[i][1] + pts[i - 1][1]) / dt2;
+        sum += ax * ax + az * az;
+    }
+    (sum / count as f64).sqrt()
+}
+
+fn format_key_pairs(pairs: &[(i64, f64)]) -> String {
+    let body: Vec<String> = pairs
+        .iter()
+        .map(|(f, v)| format!("{f}f:{}", round4(*v)))
+        .collect();
+    format!("{{{}}}", body.join(" "))
+}
+
+/// Zero-model 2D-to-3D projective ray-ground trajectory lifting with exact $d^{-4}$ projective
+/// Fisher-information MAP smoothing (eliminating $O(d^2)$ monocular far-field depth jitter in
+/// $O(T)$ closed form).
+pub fn lift_ground_track(
+    project: &Project,
+    sequence: Option<&str>,
+    clip_id: &str,
+    observations: &[TrackObservation],
+    ground_y: f64,
+    smooth_lambda: f64,
+    default_height: f64,
+) -> Result<LiftResult> {
+    if observations.is_empty() {
+        return Err(EngineError::msg(
+            "lift_ground_track requires at least one observation",
+        ));
+    }
+    let seq = crate::program::program_sequence(project, sequence)?;
+    let aspect = f64::from(seq.width.max(1)) / f64::from(seq.height.max(1));
+
+    // Sort observations by frame strictly ascending and deduplicate by frame.
+    let mut obs: Vec<TrackObservation> = observations.to_vec();
+    obs.sort_by_key(|o| o.frame);
+    obs.dedup_by_key(|o| o.frame);
+
+    let mut raw_xz: Vec<[f64; 2]> = Vec::with_capacity(obs.len());
+    let mut raw_depths: Vec<f64> = Vec::with_capacity(obs.len());
+    let mut height_samples: Vec<f64> = Vec::new();
+    let mut cam_poses = Vec::with_capacity(obs.len());
+
+    for o in &obs {
+        let at = seq.rate.time_of(o.frame);
+        let (eye, right, down, fwd, z_rest) = camera_pose_at(seq, at);
+        cam_poses.push((eye, right, down, fwd, z_rest));
+        let sx = (o.u - 0.5) * aspect;
+        let sy = o.v - 0.5;
+        let dir = [
+            right[0] * sx + down[0] * sy + fwd[0] * z_rest,
+            right[1] * sx + down[1] * sy + fwd[1] * z_rest,
+            right[2] * sx + down[2] * sy + fwd[2] * z_rest,
+        ];
+        // Ray-plane intersection: eye_y + t * dir_y = ground_y.
+        let dy_plane = ground_y - eye[1];
+        let t = if dir[1].abs() > 1e-4 && (dy_plane / dir[1]) > 0.05 {
+            (dy_plane / dir[1]).clamp(0.1, 60.0)
+        } else {
+            // Near-horizon fallback: project at a safe distant horizon depth.
+            25.0 / z_rest.max(0.2)
+        };
+        let p = [eye[0] + t * dir[0], ground_y, eye[2] + t * dir[2]];
+        let d_fwd =
+            ((p[0] - eye[0]) * fwd[0] + (p[1] - eye[1]) * fwd[1] + (p[2] - eye[2]) * fwd[2])
+                .max(0.15);
+        raw_xz.push([p[0], p[2]]);
+        raw_depths.push(d_fwd);
+        if let Some(hs) = o.height_share
+            && hs > 0.01
+            && hs < 2.0
+        {
+            height_samples.push((hs * d_fwd / z_rest).clamp(0.05, 8.0));
+        }
+    }
+
+    // Median reference depth for normalized projective Fisher weights w_t = (d_med / d_t)^4.
+    let mut sorted_d = raw_depths.clone();
+    sorted_d.sort_by(f64::total_cmp);
+    let d_med = sorted_d[sorted_d.len() / 2].max(0.2);
+    let weights: Vec<f64> = raw_depths
+        .iter()
+        .map(|&d| (d_med / d.max(0.15)).powi(4).clamp(0.02, 25.0))
+        .collect();
+
+    let raw_x: Vec<f64> = raw_xz.iter().map(|p| p[0]).collect();
+    let raw_z: Vec<f64> = raw_xz.iter().map(|p| p[1]).collect();
+    let lam = smooth_lambda.max(0.0);
+    // Warm-start with $d^{-4}$ Fisher-weighted Whittaker smoother, then refine with 4 iterations of
+    // exact anisotropic projective Bundle-Adjustment Gauss-Newton directly in pixel reprojection
+    // space (eliminating Jensen's-inequality far-field depth bias and coupling exact radial $d^{-4}$
+    // vs tangential $d^{-2}$ Fisher information).
+    let mut sm_x = smooth_whittaker(&raw_x, &weights, lam);
+    let mut sm_z = smooth_whittaker(&raw_z, &weights, lam);
+    let n = obs.len();
+    if n >= 3 && lam > 0.0 {
+        // Scale smoothness weight into pixel-reprojection squared units (frame-height²).
+        let proj_lam = lam * 0.0025;
+        let dim = 2 * n;
+        let bw = 4; // Coupled (x_i, z_i) pairs across second differences span at most 4 indices.
+        let stride = bw + 1;
+        for _iter in 0..4 {
+            let mut lower = vec![0.0; dim * stride];
+            let mut rhs = vec![0.0; dim];
+            // Data term: exact 2x2 projective Jacobian J_i = d(u_h, v_h) / d(x_i, z_i).
+            for i in 0..n {
+                let (eye, right, down, fwd, z_rest) = cam_poses[i];
+                let rel = [sm_x[i] - eye[0], ground_y - eye[1], sm_z[i] - eye[2]];
+                let cx = rel[0] * right[0] + rel[1] * right[1] + rel[2] * right[2];
+                let cy = rel[0] * down[0] + rel[1] * down[1] + rel[2] * down[2];
+                let cz = (rel[0] * fwd[0] + rel[1] * fwd[1] + rel[2] * fwd[2]).max(0.15);
+                let inv_cz = 1.0 / cz;
+                let inv_cz2 = inv_cz * inv_cz;
+
+                let obs_uh = (obs[i].u - 0.5) * aspect;
+                let obs_vh = obs[i].v - 0.5;
+                let pred_uh = cx * z_rest * inv_cz;
+                let pred_vh = cy * z_rest * inv_cz;
+                let ru = obs_uh - pred_uh;
+                let rv = obs_vh - pred_vh;
+
+                let j_ux = z_rest * (right[0] * cz - cx * fwd[0]) * inv_cz2;
+                let j_uz = z_rest * (right[2] * cz - cx * fwd[2]) * inv_cz2;
+                let j_vx = z_rest * (down[0] * cz - cy * fwd[0]) * inv_cz2;
+                let j_vz = z_rest * (down[2] * cz - cy * fwd[2]) * inv_cz2;
+
+                let ix = 2 * i;
+                let iz = 2 * i + 1;
+                // Levenberg-Marquardt damping 1e-6 keeps step strictly SPD even near horizon.
+                lower[ix * stride] += j_ux * j_ux + j_vx * j_vx + 1e-6;
+                lower[iz * stride] += j_uz * j_uz + j_vz * j_vz + 1e-6;
+                lower[iz * stride + 1] += j_ux * j_uz + j_vx * j_vz;
+                rhs[ix] += j_ux * ru + j_vx * rv;
+                rhs[iz] += j_uz * ru + j_vz * rv;
+            }
+            // Smoothness term: proj_lam * ||D2 p||^2 applied to both x and z tracks.
+            for r in 0..n - 2 {
+                for off in 0..2 {
+                    let i0 = 2 * r + off;
+                    let i1 = 2 * (r + 1) + off;
+                    let i2 = 2 * (r + 2) + off;
+                    let p0 = if off == 0 { sm_x[r] } else { sm_z[r] };
+                    let p1 = if off == 0 { sm_x[r + 1] } else { sm_z[r + 1] };
+                    let p2 = if off == 0 { sm_x[r + 2] } else { sm_z[r + 2] };
+                    let d2 = p2 - 2.0 * p1 + p0;
+                    lower[i0 * stride] += proj_lam;
+                    lower[i1 * stride] += 4.0 * proj_lam;
+                    lower[i2 * stride] += proj_lam;
+                    lower[i1 * stride + 2] -= 2.0 * proj_lam;
+                    lower[i2 * stride + 2] -= 2.0 * proj_lam;
+                    lower[i2 * stride + 4] += proj_lam;
+                    rhs[i0] -= proj_lam * d2;
+                    rhs[i1] += 2.0 * proj_lam * d2;
+                    rhs[i2] -= proj_lam * d2;
+                }
+            }
+            let step = solve_banded_spd(dim, bw, &lower, &rhs);
+            let mut max_step = 0.0f64;
+            for i in 0..n {
+                let dx = step[2 * i].clamp(-1.5, 1.5);
+                let dz = step[2 * i + 1].clamp(-1.5, 1.5);
+                sm_x[i] += dx;
+                sm_z[i] = (sm_z[i] + dz).clamp(0.15, 60.0);
+                max_step = max_step.max(dx.hypot(dz));
+            }
+            if max_step < 1e-5 {
+                break;
+            }
+        }
+    }
+    let sm_xz: Vec<[f64; 2]> = sm_x.iter().zip(&sm_z).map(|(&x, &z)| [x, z]).collect();
+
+    let est_h = if height_samples.is_empty() {
+        default_height.clamp(0.05, 8.0)
+    } else {
+        height_samples.sort_by(f64::total_cmp);
+        height_samples[height_samples.len() / 2]
+    };
+    let y_center = ground_y - 0.5 * est_h;
+
+    // Estimate average dt between consecutive observations for RMS acceleration metrics.
+    let avg_df = if obs.len() >= 2 {
+        ((obs.last().unwrap().frame - obs[0].frame) as f64 / (obs.len() - 1) as f64).max(1.0)
+    } else {
+        1.0
+    };
+    let dt = avg_df / seq.rate.fps().max(1.0);
+    let rms_raw = rms_accel_2d(&raw_xz, dt);
+    let rms_sm = rms_accel_2d(&sm_xz, dt);
+
+    // Compute smooth unwrapped heading `rotate_y` along travel velocity + 2D reprojection residual.
+    let mut points = Vec::with_capacity(obs.len());
+    let mut reproj_sum = 0.0;
+    let mut prev_yaw: Option<f64> = None;
+
+    for i in 0..obs.len() {
+        let (vx, vz) = if obs.len() == 1 {
+            (0.0, 1.0)
+        } else if i == 0 {
+            (sm_x[1] - sm_x[0], sm_z[1] - sm_z[0])
+        } else if i + 1 == obs.len() {
+            (sm_x[i] - sm_x[i - 1], sm_z[i] - sm_z[i - 1])
+        } else {
+            (sm_x[i + 1] - sm_x[i - 1], sm_z[i + 1] - sm_z[i - 1])
+        };
+        let speed = vx.hypot(vz);
+        let raw_yaw = if speed > 1e-4 {
+            vx.atan2(vz).to_degrees()
+        } else {
+            prev_yaw.unwrap_or(0.0)
+        };
+        let yaw = match prev_yaw {
+            Some(prev) => {
+                let mut d = (raw_yaw - prev) % 360.0;
+                if d > 180.0 {
+                    d -= 360.0;
+                } else if d < -180.0 {
+                    d += 360.0;
+                }
+                prev + d
+            }
+            None => raw_yaw,
+        };
+        prev_yaw = Some(yaw);
+
+        // Reproject smoothed contact point back to normalized screen coordinates.
+        let (eye, right, down, fwd, z_rest) = cam_poses[i];
+        let rel = [sm_x[i] - eye[0], ground_y - eye[1], sm_z[i] - eye[2]];
+        let cz = (rel[0] * fwd[0] + rel[1] * fwd[1] + rel[2] * fwd[2]).max(1e-4);
+        let cx = rel[0] * right[0] + rel[1] * right[1] + rel[2] * right[2];
+        let cy = rel[0] * down[0] + rel[1] * down[1] + rel[2] * down[2];
+        let proj_u = 0.5 + (cx * z_rest / cz) / aspect;
+        let proj_v = 0.5 + (cy * z_rest / cz);
+        reproj_sum += ((proj_u - obs[i].u) * aspect).hypot(proj_v - obs[i].v);
+
+        points.push(LiftedPoint {
+            frame: obs[i].frame,
+            x: round4(sm_x[i] / aspect),
+            y: round4(y_center),
+            z: round4(sm_z[i]),
+            rotate_y: round4(yaw),
+            fisher_weight: round4(weights[i]),
+        });
+    }
+
+    let x_keys: Vec<(i64, f64)> = points.iter().map(|p| (p.frame, p.x)).collect();
+    let z_keys: Vec<(i64, f64)> = points.iter().map(|p| (p.frame, p.z)).collect();
+    let r_keys: Vec<(i64, f64)> = points.iter().map(|p| (p.frame, p.rotate_y)).collect();
+    let script = if points.len() == 1 {
+        format!(
+            "set {clip_id} x={} y={} z={} height={} rotate_y={}",
+            points[0].x,
+            round4(y_center),
+            points[0].z,
+            round4(est_h),
+            points[0].rotate_y
+        )
+    } else {
+        format!(
+            "set {clip_id} x={} y={} z={} height={} rotate_y={}",
+            format_key_pairs(&x_keys),
+            round4(y_center),
+            format_key_pairs(&z_keys),
+            round4(est_h),
+            format_key_pairs(&r_keys),
+        )
+    };
+
+    Ok(LiftResult {
+        clip: clip_id.to_owned(),
+        ground_y: round4(ground_y),
+        estimated_height: round4(est_h),
+        points,
+        rms_accel_raw: round4(rms_raw),
+        rms_accel_smoothed: round4(rms_sm),
+        mean_reproj_err: round4(reproj_sum / obs.len() as f64),
+        script,
+    })
+}
+
+// ------------------------------------------------------------------ Dynamic Bilevel Spline Fitting
+
+/// Result of multi-knot dynamic Bilevel trajectory fitting (`fit_proxy_track`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FitTrackResult {
+    pub clip: String,
+    pub knots: usize,
+    pub before: SilhouetteReport,
+    pub after: SilhouetteReport,
+    pub y: f64,
+    pub scale: f64,
+    /// Fitted `(frame, x, z, rotate_y)` control knots.
+    pub knot_poses: Vec<(i64, f64, f64, f64)>,
+    pub script: String,
+    pub evaluations: usize,
+    pub elapsed_ms: u64,
+}
+
+struct TrackKnots<'a> {
+    times: &'a [Time],
+    y: f64,
+    scale: f64,
+    xs: &'a [f64],
+    zs: &'a [f64],
+    rots: &'a [f64],
+}
+
+fn set_clip_track(
+    project: &mut Project,
+    seq_id: &str,
+    clip_id: &str,
+    knots: &TrackKnots<'_>,
+) -> bool {
+    let Some(seq) = project.sequences.iter_mut().find(|s| s.id == seq_id) else {
+        return false;
+    };
+    let make_keys = |clip: &Clip, vals: &[f64]| -> Param {
+        Param::Animated(
+            knots
+                .times
+                .iter()
+                .zip(vals)
+                .map(|(&t, &v)| Keyframe {
+                    at: clip.time_at(t),
+                    value: Value::Number(v),
+                    interp: Interp::Linear,
+                })
+                .collect(),
+        )
+    };
+    for track in &mut seq.tracks {
+        for clip in &mut track.clips {
+            if clip.id.as_str() == clip_id {
+                let x_param = make_keys(clip, knots.xs);
+                let z_param = make_keys(clip, knots.zs);
+                let r_param = make_keys(clip, knots.rots);
+                clip.props.insert("x".to_owned(), x_param);
+                clip.props
+                    .insert("y".to_owned(), Param::Static(Value::Number(knots.y)));
+                clip.props.insert("z".to_owned(), z_param);
+                clip.props.insert(
+                    "scale".to_owned(),
+                    Param::Static(Value::Number(knots.scale)),
+                );
+                clip.props.insert("rotate_y".to_owned(), r_param);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Bilevel dynamic trajectory solver: fits a moving 3D proxy clip's `(x(t), z(t), rotate_y(t))`
+/// control knots plus shared `(y, scale)` against multi-frame target silhouette masks via exact
+/// EDT Chamfer + IoU + centroid + knot acceleration regularization.
+pub fn fit_proxy_track_masks(
+    project: &Project,
+    sequence: Option<&str>,
+    clip_id: &str,
+    targets: &[(Time, BinaryMask)],
+    num_knots: usize,
+    fit_scale: f64,
+    max_evals: usize,
+) -> Result<FitTrackResult> {
+    if targets.len() < 2 {
+        return Err(EngineError::msg(
+            "fit_proxy_track requires at least 2 target frames",
+        ));
+    }
+    let started = Instant::now();
+    let seq = crate::program::program_sequence(project, sequence)?;
+    let seq_id = seq.id.as_str();
+    let clip = seq
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .find(|c| c.id.as_str() == clip_id)
+        .ok_or_else(|| {
+            EngineError::msg(format!("clip `{clip_id}` not found in sequence `{seq_id}`"))
+        })?;
+
+    let m = num_knots.clamp(2, 6).min(targets.len());
+    let knot_times: Vec<Time> = (0..m)
+        .map(|k| {
+            let idx = k * (targets.len() - 1) / (m - 1);
+            targets[idx].0
+        })
+        .collect();
+    let knot_frames: Vec<i64> = knot_times
+        .iter()
+        .map(|&t| seq.rate.frames_round(t))
+        .collect();
+
+    // Parameter vector layout: [y, scale, x_0..x_{m-1}, z_0..z_{m-1}, rot_0..rot_{m-1}].
+    let t0 = clip.time_at(knot_times[0]);
+    let mut init = Vec::with_capacity(2 + 3 * m);
+    init.push(static_num(clip, "y", t0, 0.0));
+    init.push(static_num(clip, "scale", t0, 1.0).max(0.05));
+    for &kt in &knot_times {
+        init.push(static_num(clip, "x", clip.time_at(kt), 0.0));
+    }
+    for &kt in &knot_times {
+        init.push(static_num(clip, "z", clip.time_at(kt), 2.0));
+    }
+    for &kt in &knot_times {
+        init.push(static_num(clip, "rotate_y", clip.time_at(kt), 0.0));
+    }
+
+    struct TargetEdt {
+        boundary: Vec<bool>,
+        dt: Vec<f64>,
+        centroid: Option<[f64; 2]>,
+        fg_count: usize,
+    }
+    let target_edts: Vec<TargetEdt> = targets
+        .iter()
+        .map(|(_, mask)| {
+            let fg_count = mask.fg.iter().filter(|&&b| b).count();
+            let boundary = mask.boundary();
+            let dt = if fg_count > 0 {
+                euclidean_dt(mask.width, mask.height, &boundary)
+            } else {
+                Vec::new()
+            };
+            TargetEdt {
+                boundary,
+                dt,
+                centroid: mask.centroid(),
+                fg_count,
+            }
+        })
+        .collect();
+
+    let clip_vec = vec![clip_id.to_owned()];
+    let evaluations = std::cell::Cell::new(0usize);
+
+    let eval_loss = |params: &[f64]| -> (f64, SilhouetteReport) {
+        evaluations.set(evaluations.get() + 1);
+        let y = params[0];
+        let sc_val = params[1];
+        let xs = &params[2..2 + m];
+        let zs = &params[2 + m..2 + 2 * m];
+        let rots = &params[2 + 2 * m..2 + 3 * m];
+
+        let mut proj = project.clone();
+        set_clip_track(
+            &mut proj,
+            seq_id,
+            clip_id,
+            &TrackKnots {
+                times: &knot_times,
+                y,
+                scale: sc_val,
+                xs,
+                zs,
+                rots,
+            },
+        );
+        let Ok(comp) = Compositor::new(
+            &proj,
+            Catalog::builtin(),
+            &ComposeOptions {
+                sequence: Some(seq_id.to_owned()),
+                pass: Pass::Ids,
+                hard_edges: true,
+                accel: kerf_compose::Accel::Never,
+                ..ComposeOptions::default()
+            },
+        ) else {
+            return (
+                1e6,
+                SilhouetteReport {
+                    frames: targets.len(),
+                    mean_iou: 0.0,
+                    min_iou: 0.0,
+                    worst_frame: 0,
+                    mean_precision: 0.0,
+                    mean_recall: 0.0,
+                    mean_chamfer: 1.0,
+                    mean_centroid_off: 1.0,
+                },
+            );
+        };
+        let colors = clip_colors(&comp, &clip_vec);
+        let mut total_loss = 0.0;
+        let (mut s_iou, mut s_p, mut s_r, mut s_ch, mut s_c) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        let mut min_iou = f64::INFINITY;
+        let mut worst = 0usize;
+
+        for (idx, ((at, target), tedt)) in targets.iter().zip(&target_edts).enumerate() {
+            let ids = comp.frame(*at, fit_scale);
+            let proxy = BinaryMask::from_ids(&ids, &colors);
+            let (w, h) = (proxy.width, proxy.height);
+            let diag = (w as f64).hypot(h as f64).max(1.0);
+            let (mut inter, mut p_cnt) = (0usize, 0usize);
+            for (&p, &t) in proxy.fg.iter().zip(&target.fg) {
+                if p {
+                    p_cnt += 1;
+                    if t {
+                        inter += 1;
+                    }
+                }
+            }
+            let union = p_cnt + tedt.fg_count - inter;
+            let iou = if union == 0 {
+                1.0
+            } else {
+                inter as f64 / union as f64
+            };
+            let prec = if p_cnt == 0 {
+                if tedt.fg_count == 0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else {
+                inter as f64 / p_cnt as f64
+            };
+            let rec = if tedt.fg_count == 0 {
+                if p_cnt == 0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else {
+                inter as f64 / tedt.fg_count as f64
+            };
+            let cent_off = match (proxy.centroid(), tedt.centroid) {
+                (Some(a), Some(b)) => (a[0] - b[0]).hypot(a[1] - b[1]),
+                (None, None) => 0.0,
+                _ => 1.0,
+            };
+            let chamfer = if p_cnt == 0 && tedt.fg_count == 0 {
+                0.0
+            } else if p_cnt == 0 || tedt.fg_count == 0 {
+                1.0
+            } else {
+                let p_edge = proxy.boundary();
+                let p_dt = euclidean_dt(w, h, &p_edge);
+                let dir = |edges: &[bool], dt: &[f64]| -> f64 {
+                    let (mut s, mut n) = (0.0, 0usize);
+                    for (&e, &d) in edges.iter().zip(dt) {
+                        if e {
+                            s += d.min(diag);
+                            n += 1;
+                        }
+                    }
+                    if n == 0 {
+                        0.0
+                    } else {
+                        s / (n as f64 * diag)
+                    }
+                };
+                0.5 * (dir(&p_edge, &tedt.dt) + dir(&tedt.boundary, &p_dt))
+            };
+            total_loss += (1.0 - iou) + 3.0 * chamfer + 0.6 * cent_off;
+            s_iou += iou;
+            s_p += prec;
+            s_r += rec;
+            s_ch += chamfer;
+            s_c += cent_off;
+            if iou < min_iou {
+                min_iou = iou;
+                worst = idx;
+            }
+        }
+        // Mild spline smoothness penalty on knot second differences.
+        let mut reg = 0.0;
+        if m >= 3 {
+            for k in 1..m - 1 {
+                let ddx = xs[k + 1] - 2.0 * xs[k] + xs[k - 1];
+                let ddz = zs[k + 1] - 2.0 * zs[k] + zs[k - 1];
+                reg += ddx * ddx + 0.25 * ddz * ddz;
+            }
+            reg *= 0.03 / (m - 2) as f64;
+        }
+        let n = targets.len().max(1) as f64;
+        (
+            total_loss / n + reg,
+            SilhouetteReport {
+                frames: targets.len(),
+                mean_iou: round4(s_iou / n),
+                min_iou: round4(if min_iou.is_finite() { min_iou } else { 0.0 }),
+                worst_frame: worst,
+                mean_precision: round4(s_p / n),
+                mean_recall: round4(s_r / n),
+                mean_chamfer: round4(s_ch / n),
+                mean_centroid_off: round4(s_c / n),
+            },
+        )
+    };
+
+    let (mut best_loss, before) = eval_loss(&init);
+    let mut best_p = init;
+    let mut best_report = before.clone();
+
+    let dim = best_p.len();
+    let mut steps = vec![0.0; dim];
+    let mut min_steps = vec![0.0; dim];
+    steps[0] = 0.16;
+    min_steps[0] = 0.004;
+    steps[1] = 0.24;
+    min_steps[1] = 0.008;
+    for k in 0..m {
+        steps[2 + k] = 0.22;
+        min_steps[2 + k] = 0.004;
+        steps[2 + m + k] = 0.45;
+        min_steps[2 + m + k] = 0.015;
+        steps[2 + 2 * m + k] = 16.0;
+        min_steps[2 + 2 * m + k] = 1.0;
+    }
+
+    let clamp_vec = |p: &mut [f64]| {
+        p[0] = p[0].clamp(-4.0, 4.0);
+        p[1] = p[1].clamp(0.05, 20.0);
+        for k in 0..m {
+            p[2 + k] = p[2 + k].clamp(-5.0, 5.0);
+            p[2 + m + k] = p[2 + m + k].clamp(0.2, 45.0);
+            p[2 + 2 * m + k] = p[2 + 2 * m + k].clamp(-360.0, 360.0);
+        }
+    };
+
+    let budget = max_evals.max(40);
+    while evaluations.get() < budget {
+        let prev = best_p.clone();
+        let mut improved = false;
+        for axis in 0..dim {
+            if evaluations.get() >= budget || steps[axis] < min_steps[axis] {
+                continue;
+            }
+            for dir in [1.0f64, -1.0f64] {
+                if evaluations.get() >= budget {
+                    break;
+                }
+                let mut cand = best_p.clone();
+                if axis == 1 {
+                    cand[1] *= (1.0 + dir * steps[1]).max(0.1);
+                } else {
+                    cand[axis] += dir * steps[axis];
+                }
+                clamp_vec(&mut cand);
+                let (loss, rep) = eval_loss(&cand);
+                if loss + 1e-6 < best_loss {
+                    best_loss = loss;
+                    best_p = cand;
+                    best_report = rep;
+                    improved = true;
+                    break;
+                }
+            }
+        }
+        if improved && evaluations.get() < budget {
+            let mut ext = best_p.clone();
+            for axis in 0..dim {
+                ext[axis] += 0.75 * (best_p[axis] - prev[axis]);
+            }
+            clamp_vec(&mut ext);
+            let (loss, rep) = eval_loss(&ext);
+            if loss + 1e-6 < best_loss {
+                best_loss = loss;
+                best_p = ext;
+                best_report = rep;
+            }
+        } else {
+            let mut any_active = false;
+            for axis in 0..dim {
+                steps[axis] *= 0.5;
+                if steps[axis] >= min_steps[axis] {
+                    any_active = true;
+                }
+            }
+            if !any_active || best_loss < 0.025 {
+                break;
+            }
+        }
+    }
+
+    let y = round4(best_p[0]);
+    let sc_val = round4(best_p[1]);
+    let mut knot_poses = Vec::with_capacity(m);
+    let mut x_keys = Vec::with_capacity(m);
+    let mut z_keys = Vec::with_capacity(m);
+    let mut r_keys = Vec::with_capacity(m);
+    for k in 0..m {
+        let f = knot_frames[k];
+        let kx = round4(best_p[2 + k]);
+        let kz = round4(best_p[2 + m + k]);
+        let kr = round4(best_p[2 + 2 * m + k]);
+        knot_poses.push((f, kx, kz, kr));
+        x_keys.push((f, kx));
+        z_keys.push((f, kz));
+        r_keys.push((f, kr));
+    }
+    let script = format!(
+        "set {clip_id} x={} y={y} z={} scale={sc_val} rotate_y={}",
+        format_key_pairs(&x_keys),
+        format_key_pairs(&z_keys),
+        format_key_pairs(&r_keys),
+    );
+    Ok(FitTrackResult {
+        clip: clip_id.to_owned(),
+        knots: m,
+        before,
+        after: best_report,
+        y,
+        scale: sc_val,
+        knot_poses,
+        script,
+        evaluations: evaluations.get(),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Dynamic Bilevel spline trajectory fitting reading target matte frames from `matte_path`.
+pub fn fit_proxy_track_video(
+    project: &Project,
+    sequence: Option<&str>,
+    clip_id: &str,
+    matte_path: &Path,
+    rate: u32,
+    num_knots: usize,
+    sample_frames: usize,
+) -> Result<FitTrackResult> {
+    let seq = crate::program::program_sequence(project, sequence)?;
+    let scale = (FIT_HEIGHT / f64::from(seq.height.max(1))).min(1.0);
+    let comp = Compositor::new(
+        project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            sequence: Some(seq.id.to_string()),
+            pass: Pass::Ids,
+            hard_edges: true,
+            accel: kerf_compose::Accel::Never,
+            ..ComposeOptions::default()
+        },
+    )?;
+    let probe = comp.frame(Time::ZERO, scale);
+    let size = (probe.width, probe.height);
+    let ends = seq.duration();
+    let mut all: Vec<(Time, BinaryMask)> = Vec::new();
+    crate::media::index::small_grey_frames(matte_path, rate.max(1), size, |seconds, grey| {
+        if let Some(at) = Time::from_seconds(seconds).filter(|at| *at < ends) {
+            all.push((
+                at,
+                BinaryMask::from_grey(size.0 as usize, size.1 as usize, grey, 128),
+            ));
+        }
+    })?;
+    if all.len() < 2 {
+        return Err(EngineError::msg(format!(
+            "`{}` has fewer than 2 frames within sequence `{}`",
+            matte_path.display(),
+            seq.id
+        )));
+    }
+    let take_k = sample_frames.clamp(2, all.len());
+    let chosen: Vec<(Time, BinaryMask)> = if take_k >= all.len() {
+        all
+    } else {
+        (0..take_k)
+            .map(|i| {
+                let idx = i * (all.len() - 1) / (take_k - 1);
+                all[idx].clone()
+            })
+            .collect()
+    };
+    fit_proxy_track_masks(project, sequence, clip_id, &chosen, num_knots, scale, 220)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1620,5 +2541,146 @@ mod tests {
             "flat card seen edge-on at 90° orbit must expose empty void: {r90:?}"
         );
         assert_eq!(cov.worst_view, "orbit_r90");
+    }
+
+    #[test]
+    fn fisher_inverse_depth_lift_recovers_moving_3d_track_and_suppresses_far_jitter() {
+        let doc = "kerf 1\n\
+            project name=\"lift\"\n\
+            sequence s1 rate=24 size=320x180 audio=48000\n  \
+              track V1 video\n    \
+                clip car gen=mesh@1 at=0f dur=25f\n      \
+                  set kind=car width=0.8 height=0.45 length=1.4 z=2.0\n";
+        let proj = parse_document(doc, Catalog::builtin()).unwrap().project;
+        let seq = proj.sequence("s1").unwrap();
+        let aspect = 320.0 / 180.0;
+        let (eye, right, down, fwd, z_rest) = camera_pose_at(seq, Time::ZERO);
+        let ground_y = 0.55;
+        let true_h = 0.45;
+
+        // Constant-velocity car driving diagonally away from z=2.0 to z=7.5 with deterministic pixel jitter!
+        let mut obs = Vec::new();
+        let mut truth_xz = Vec::new();
+        for f in 0..=24 {
+            let u_frac = f as f64 / 24.0;
+            let px = -0.5 + 1.4 * u_frac;
+            let pz = 2.0 + 5.5 * u_frac;
+            truth_xz.push([px, pz]);
+            let rel = [px - eye[0], ground_y - eye[1], pz - eye[2]];
+            let cz = rel[0] * fwd[0] + rel[1] * fwd[1] + rel[2] * fwd[2];
+            let cx = rel[0] * right[0] + rel[1] * right[1] + rel[2] * right[2];
+            let cy = rel[0] * down[0] + rel[1] * down[1] + rel[2] * down[2];
+            // Add alternating +/- 1.5px vertical & horizontal tracking jitter.
+            let jitter_sign = if f % 2 == 0 { 1.0 } else { -1.0 };
+            let jitter_v = jitter_sign * (1.5 / 180.0);
+            let jitter_u = -jitter_sign * (1.5 / 320.0);
+            obs.push(TrackObservation {
+                frame: f,
+                u: 0.5 + (cx * z_rest / cz) / aspect + jitter_u,
+                v: 0.5 + (cy * z_rest / cz) + jitter_v,
+                height_share: Some(true_h * z_rest / cz),
+            });
+        }
+
+        let lifted = lift_ground_track(&proj, Some("s1"), "car", &obs, ground_y, 6.0, 0.5).unwrap();
+        assert_eq!(lifted.points.len(), 25);
+        assert!(
+            (lifted.estimated_height - true_h).abs() < 0.04,
+            "height estimate drifted: {}",
+            lifted.estimated_height
+        );
+        // Far frames must receive much lower Fisher weights than near frames (d^-4).
+        assert!(
+            lifted.points.last().unwrap().fisher_weight < lifted.points[0].fisher_weight * 0.15,
+            "far-field Fisher weight should drop sharply as d^-4: first={} last={}",
+            lifted.points[0].fisher_weight,
+            lifted.points.last().unwrap().fisher_weight
+        );
+        // Smoothing must dramatically suppress O(d^2) depth acceleration jitter.
+        assert!(
+            lifted.rms_accel_smoothed < lifted.rms_accel_raw * 0.20,
+            "Fisher smoother should cut jitter >5x: raw={} sm={}",
+            lifted.rms_accel_raw,
+            lifted.rms_accel_smoothed
+        );
+        // Check 3D accuracy against ground truth.
+        let mut max_err = 0.0f64;
+        for (p, &[tx, tz]) in lifted.points.iter().zip(&truth_xz) {
+            let err = (p.x * aspect - tx).hypot(p.z - tz);
+            max_err = max_err.max(err);
+        }
+        assert!(
+            max_err < 0.35,
+            "lifted smoothed 3D trajectory drifted from ground truth: max_err={max_err:.4}"
+        );
+        assert!(
+            lifted.script.starts_with("set car x={"),
+            "{}",
+            lifted.script
+        );
+    }
+
+    #[test]
+    fn dynamic_bilevel_fit_recovers_moving_car_trajectory() {
+        let truth_doc = "kerf 1\n\
+            project name=\"dyn_truth\"\n\
+            sequence s1 rate=16 size=320x180 audio=48000\n  \
+              track V1 video\n    \
+                clip car gen=mesh@1 at=0f dur=16f\n      \
+                  set kind=car width=0.75 height=0.40 length=1.2 color=#cc3030 x={0f:-0.35 15f:0.35} y=0.08 z={0f:2.6 15f:2.0} scale=1.0 rotate_y={0f:55 15f:75}\n";
+        let coarse_doc = "kerf 1\n\
+            project name=\"dyn_coarse\"\n\
+            sequence s1 rate=16 size=320x180 audio=48000\n  \
+              track V1 video\n    \
+                clip car gen=mesh@1 at=0f dur=16f\n      \
+                  set kind=car width=0.75 height=0.40 length=1.2 color=#cc3030 x=0.0 y=0.22 z=3.5 scale=0.75 rotate_y=35\n";
+        let truth = parse_document(truth_doc, Catalog::builtin())
+            .unwrap()
+            .project;
+        let coarse = parse_document(coarse_doc, Catalog::builtin())
+            .unwrap()
+            .project;
+
+        let scale = (FIT_HEIGHT / 180.0_f64).min(1.0);
+        let comp = Compositor::new(
+            &truth,
+            Catalog::builtin(),
+            &ComposeOptions {
+                sequence: Some("s1".to_owned()),
+                pass: Pass::Ids,
+                hard_edges: true,
+                accel: kerf_compose::Accel::Never,
+                ..ComposeOptions::default()
+            },
+        )
+        .unwrap();
+        let rate = Rate::new(16, 1).unwrap();
+        let targets: Vec<(Time, BinaryMask)> = [0, 5, 10, 15]
+            .into_iter()
+            .map(|f| {
+                let t = rate.time_of(f);
+                (t, BinaryMask::from_ids(&comp.frame(t, scale), &[]))
+            })
+            .collect();
+
+        let fit =
+            fit_proxy_track_masks(&coarse, Some("s1"), "car", &targets, 2, scale, 180).unwrap();
+        assert!(
+            fit.before.mean_iou < 0.25,
+            "initial static coarse car should have poor dynamic IoU: {}",
+            fit.before.mean_iou
+        );
+        assert!(
+            fit.after.mean_iou > 0.78,
+            "dynamic bilevel spline fit should recover high multi-frame IoU (>0.78): before={} after={} script={}",
+            fit.before.mean_iou,
+            fit.after.mean_iou,
+            fit.script
+        );
+        assert!(
+            fit.script.contains("0f:") && fit.script.contains("15f:"),
+            "{}",
+            fit.script
+        );
     }
 }

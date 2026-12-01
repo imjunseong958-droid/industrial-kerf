@@ -348,7 +348,7 @@ pub(super) struct LookInput {
     pub(super) takes: Option<String>,
     /// Inverse physics director, camera path planner, and CBF multi-actor collision solver: pass `clip`, `target` (`[x, y, z]`, `x` in frame widths, `y` and `z` in frame heights), and `at` to solve exact XPBD launch velocity; or `follow` for an $SE(3)$ tracking camera; or `cameraPath` (`orbit`, `crane`, `whip` with optional `degrees`, `rise`, `focusDepth`, `camera`, `fov`, `every`) for a smooth Frame-0-anchored $SE(3)$ camera move; or `separate` (list of 2+ actor clip ids with optional `radius`, `margin`, `gamma`) for Control Barrier Function collision avoidance returning ready-to-run `set` scripts. Used alone, or with `sequence` or `proposal`.
     pub(super) direct: Option<DirectInput>,
-    /// 4D proxy-scene verification, Bilevel pose/scale fitting, submodular multi-view reference selection, and epistemic conditioning trust map: `matte` (media id or path) + optional `clips` scores silhouette IoU/Chamfer; `coverage: true` (optional `at`, `focusDepth`) probes 3D set coverage from novel viewpoints; `fit` (clip id) + `matte` optimizes `(x, y, z, scale, rotate_y)` numerically and returns a ready-to-run `set` script; `refs` (count K, optional `media`, `clips`) picks the K source frames anchored at Frame 0 maximizing 3D surface-normal visibility coverage and formats `first=...@0f ref=...@Nf`; `trustOut` (relative path) + `matte` writes a greyscale `guide_trust` conditioning map. Used alone, or with `sequence` or `proposal`.
+    /// 4D proxy-scene verification, zero-model 2D->3D lifting, static/dynamic Bilevel fitting, submodular multi-view reference selection, and epistemic conditioning trust map: `matte` + optional `clips` scores silhouette IoU/Chamfer; `coverage: true` probes 3D set coverage from novel viewpoints; `lift` projects tracked 2D foot/wheel contact points `(frame, u, v, heightShare)` onto a ground plane via anisotropic projective Gauss-Newton smoothing and returns a ready-to-run 3D trajectory `set` script; `fit` (static pose) or `fitTrack` (multi-knot moving spline, optional `knots`) + `matte` optimizes 3D pose against a matte video; `refs` (count K, optional `media`, `clips`) picks K frames anchored at Frame 0 maximizing 3D surface coverage; `trustOut` + `matte` writes `guide_trust`. Used alone, or with `sequence` or `proposal`.
     pub(super) proxy: Option<ProxyInput>,
     /// Differentiable auto-grade solver (`kerf_kernel::dual::Dual` forward-mode AD + Levenberg-Marquardt): pass `clip` (optional `at`, defaulting to the clip's midpoint) and a reference look via `targetAt` (program position) and/or `targetMedia` (media id) to solve optimal `color.asccdl` parameters (`slope`, `offset`, `power`, `saturation`) and return a ready-to-run `fx <clip> add color.asccdl …` script. Used alone, or with `sequence` or `proposal`.
     #[serde(rename = "matchGrade")]
@@ -550,6 +550,29 @@ pub(crate) struct DirectInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
+pub(crate) struct LiftObsInput {
+    pub(crate) frame: i64,
+    pub(crate) u: f64,
+    pub(crate) v: f64,
+    #[serde(rename = "heightShare")]
+    pub(crate) height_share: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = fields_unsaid)]
+pub(crate) struct LiftInput {
+    pub(crate) clip: String,
+    pub(crate) points: Vec<LiftObsInput>,
+    #[serde(rename = "groundY")]
+    pub(crate) ground_y: Option<f64>,
+    pub(crate) smooth: Option<f64>,
+    pub(crate) height: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = fields_unsaid)]
 pub(crate) struct ProxyInput {
     pub(crate) matte: Option<String>,
     #[serde(default)]
@@ -560,6 +583,11 @@ pub(crate) struct ProxyInput {
     #[serde(rename = "focusDepth")]
     pub(crate) focus_depth: Option<f64>,
     pub(crate) fit: Option<String>,
+    #[serde(rename = "fitTrack")]
+    pub(crate) fit_track: Option<String>,
+    #[schemars(range(min = 2, max = 6))]
+    pub(crate) knots: Option<usize>,
+    pub(crate) lift: Option<LiftInput>,
     #[schemars(range(min = 1, max = 24))]
     pub(crate) frames: Option<usize>,
     #[schemars(range(min = 1, max = 16))]

@@ -1559,7 +1559,10 @@ fn builtin_catalog() -> Catalog {
             "A solid thing for a guide, with every side it has: a box, a ball, a cylinder on its end, or a glTF `file`'s mesh. It is in depth without `three_d`, its middle at the clip's `x`, `y`, `z`; lights light it.",
         )
         .category("Generate")
-        .param(P::choice("kind", &["box", "ball", "cylinder"]))
+        .param(P::choice(
+            "kind",
+            &["box", "ball", "cylinder", "car", "human", "room"],
+        ))
         .param(
             P::number("width", 0.25)
                 .range(0.0, 100.0)

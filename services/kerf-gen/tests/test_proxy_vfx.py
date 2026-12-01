@@ -154,6 +154,112 @@ class ProxyVfxTest(unittest.TestCase):
             if old_ep is not None:
                 os.environ["KERF_GEN_SOLAR_ENDPOINT"] = old_ep
 
+    def test_latent_dit_precision_controller_locks_frame0_and_applies_spectral_gate(self):
+        try:
+            import numpy as np
+            import torch
+            from PIL import Image
+        except ImportError:
+            self.skipTest("torch/PIL/numpy not installed in this Python environment")
+
+        # Spectral gate monotonicity & boundary invariants.
+        self.assertAlmostEqual(wan_vace.spectral_gate(0.9, cutoff=0.45, tail=0.25), 1.0)
+        self.assertAlmostEqual(wan_vace.spectral_gate(0.45, cutoff=0.45, tail=0.25), 1.0)
+        self.assertAlmostEqual(wan_vace.spectral_gate(0.0, cutoff=0.45, tail=0.25), 0.25)
+        mid = wan_vace.spectral_gate(0.225, cutoff=0.45, tail=0.25)
+        self.assertAlmostEqual(mid, 0.625, places=5)
+
+        # Build 9 trust frames: left half = 255 (confirmed subject), right half = 0 (background).
+        arr = np.zeros((16, 32), dtype=np.uint8)
+        arr[:, :16] = 255
+        trust_frames = [Image.fromarray(arr, mode="L") for _ in range(9)]
+
+        # num_refs=2, num_frames=9 -> causal 3D VAE yields 1 + (9-1)//4 = 3 video slices,
+        # so total T_lat = 2 (refs) + 3 (video) = 5; patch_size=(1,2,2), H_lat=8, W_lat=16 -> (5, 4, 8).
+        ctrl = wan_vace.LatentPrecisionController(
+            num_layers=15,
+            patch_size=(1, 2, 2),
+            num_frames=9,
+            num_refs=2,
+            trust_frames=trust_frames,
+            keep_first=True,
+            base_strength=1.0,
+            trust_floor=0.4,
+            coarse_cutoff=0.5,
+            coarse_tail=0.2,
+        )
+        hidden = torch.zeros((1, 16, 5, 8, 16), dtype=torch.float32)
+
+        # Late detail step (sigma = 0.0 -> spectral gate = 0.2).
+        _, kw_late = ctrl.pre_hook(
+            None,
+            (),
+            {"hidden_states": hidden, "timestep": torch.tensor([0.0]), "control_hidden_states_scale": None},
+        )
+        scale = kw_late["control_hidden_states_scale"]
+        self.assertEqual(tuple(scale.shape), (15, 1, 5 * 4 * 8, 1))
+        grid = scale[0, 0, :, 0].reshape(5, 4, 8).numpy()
+        # Slices 0, 1 (refs) and 2 (Frame 0) MUST stay strictly locked at 1.0!
+        self.assertTrue(np.allclose(grid[:3], 1.0, atol=1e-6), f"boundary leaked: {grid[:3]}")
+        # Generated slices 3, 4: left confirmed subject = 1.0 * 0.2 = 0.2; right bg = 0.4 * 0.2 = 0.08.
+        self.assertTrue(np.allclose(grid[3:, :, :4], 0.2, atol=1e-5), grid[3:, :, :4])
+        self.assertTrue(np.allclose(grid[3:, :, 4:], 0.08, atol=1e-5), grid[3:, :, 4:])
+
+        # Early layout step (sigma = 0.8 >= 0.5 -> spectral gate = 1.0).
+        _, kw_early = ctrl.pre_hook(
+            None,
+            (),
+            {"hidden_states": hidden, "timestep": torch.tensor([800.0]), "control_hidden_states_scale": None},
+        )
+        grid_early = kw_early["control_hidden_states_scale"][0, 0, :, 0].reshape(5, 4, 8).numpy()
+        self.assertTrue(np.allclose(grid_early[3:, :, :4], 1.0, atol=1e-5))
+        self.assertTrue(np.allclose(grid_early[3:, :, 4:], 0.4, atol=1e-5))
+
+    def test_synchronous_preview_endpoint_returns_asset_and_timing(self):
+        import threading
+        import urllib.request
+
+        from kerf_gen import keys as keys_mod, models as models_mod, server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            token = keys_mod.add(tmp, "preview-test")
+            httpd = server.make_server(tmp, "127.0.0.1:0", {"proxy-vfx": models_mod.load("proxy-vfx")})
+            port = httpd.server_address[1]
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                body = json.dumps({
+                    "kerf-request": 1,
+                    "model": "proxy-vfx",
+                    "prompt": "preview cube",
+                    "seconds": 1.5,
+                    "seed": 5,
+                    "out": "preview.glb",
+                    "more": {"op": "squash", "start": 0.3, "duration": 0.8, "strength": 0.8},
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/preview",
+                    data=body,
+                    headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    self.assertEqual(resp.status, 200)
+                    answered = json.loads(resp.read().decode("utf-8"))
+                self.assertIn("out", answered)
+                self.assertGreaterEqual(answered["elapsed_ms"], 0.0)
+                get_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/files/{answered['out']}",
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                with urllib.request.urlopen(get_req, timeout=15) as resp:
+                    glb = resp.read()
+                self.assertEqual(glb[:4], b"glTF")
+            finally:
+                httpd.shutdown()
+                httpd.worker.stopping.set()
+                httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

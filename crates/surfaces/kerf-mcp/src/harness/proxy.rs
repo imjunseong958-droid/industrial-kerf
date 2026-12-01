@@ -6,8 +6,8 @@ use super::tools::ProxyInput;
 use super::{program, program_position, resolve_project_source_path};
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
 use kerf_engine::analysis::proxy::{
-    fit_proxy_video, novel_coverage, select_refs, sequence_fps, silhouette_iou,
-    write_epistemic_trust_video, SilhouetteReport,
+    fit_proxy_track_video, fit_proxy_video, lift_ground_track, novel_coverage, select_refs,
+    sequence_fps, silhouette_iou, write_epistemic_trust_video, SilhouetteReport, TrackObservation,
 };
 use kerf_model::{Project, Time};
 use serde_json::{json, Value};
@@ -68,12 +68,14 @@ impl KerfMcpRouter {
         if req.matte.is_none()
             && !req.coverage
             && req.fit.is_none()
+            && req.fit_track.is_none()
+            && req.lift.is_none()
             && req.refs.is_none()
             && req.trust_out.is_none()
         {
             return Err(McpError::new(
                 McpCode::InvalidArguments,
-                "`proxy` needs at least one of `matte`, `coverage`, `fit`, `refs`, or `trustOut`",
+                "`proxy` needs at least one of `matte`, `coverage`, `lift`, `fit`, `fitTrack`, `refs`, or `trustOut`",
             ));
         }
 
@@ -110,11 +112,88 @@ impl KerfMcpRouter {
 
         if let Some(matte) = &req.matte
             && req.fit.is_none()
+            && req.fit_track.is_none()
         {
             let matte_path = resolve_matte_path(project, &self.dir, matte)?;
             let sil = silhouette_iou(&resolved, Some(seq_id), &req.clips, &matte_path, fps)
                 .map_err(engine_error)?;
             out["silhouette"] = silhouette_json(&sil);
+        }
+
+        if let Some(lift_req) = &req.lift {
+            let obs: Vec<TrackObservation> = lift_req
+                .points
+                .iter()
+                .map(|p| TrackObservation {
+                    frame: p.frame,
+                    u: p.u,
+                    v: p.v,
+                    height_share: p.height_share,
+                })
+                .collect();
+            let lifted = lift_ground_track(
+                &resolved,
+                Some(seq_id),
+                &lift_req.clip,
+                &obs,
+                lift_req.ground_y.unwrap_or(0.55),
+                lift_req.smooth.unwrap_or(6.0),
+                lift_req.height.unwrap_or(0.5),
+            )
+            .map_err(engine_error)?;
+            out["lift"] = json!({
+                "clip": lifted.clip,
+                "groundY": lifted.ground_y,
+                "estimatedHeight": lifted.estimated_height,
+                "rmsAccelRaw": lifted.rms_accel_raw,
+                "rmsAccelSmoothed": lifted.rms_accel_smoothed,
+                "meanReprojErr": lifted.mean_reproj_err,
+                "points": lifted.points.iter().map(|p| json!({
+                    "frame": p.frame,
+                    "x": p.x,
+                    "y": p.y,
+                    "z": p.z,
+                    "rotateY": p.rotate_y,
+                    "fisherWeight": p.fisher_weight,
+                })).collect::<Vec<_>>(),
+                "script": lifted.script,
+            });
+        }
+
+        if let Some(clip_id) = &req.fit_track {
+            let Some(matte) = &req.matte else {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`proxy.fitTrack` requires `matte` (media id or project-relative matte video path)",
+                ));
+            };
+            let matte_path = resolve_matte_path(project, &self.dir, matte)?;
+            let knots = req.knots.unwrap_or(3).clamp(2, 6);
+            let frames = req.frames.unwrap_or(6).clamp(2, 24);
+            let fit = fit_proxy_track_video(
+                &resolved,
+                Some(seq_id),
+                clip_id,
+                &matte_path,
+                fps,
+                knots,
+                frames,
+            )
+            .map_err(engine_error)?;
+            out["fitTrack"] = json!({
+                "clip": fit.clip,
+                "knots": fit.knots,
+                "before": silhouette_json(&fit.before),
+                "after": silhouette_json(&fit.after),
+                "y": fit.y,
+                "scale": fit.scale,
+                "knotPoses": fit.knot_poses.iter().map(|&(f, x, z, r)| json!({
+                    "frame": f, "x": x, "z": z, "rotateY": r
+                })).collect::<Vec<_>>(),
+                "evaluations": fit.evaluations,
+                "elapsedMs": fit.elapsed_ms,
+                "script": fit.script,
+            });
         }
 
         if let Some(clip_id) = &req.fit {

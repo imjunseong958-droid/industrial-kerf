@@ -10,7 +10,9 @@ import re
 import shutil
 import sys
 import threading
+import time
 import traceback
+import uuid
 
 from . import jobs as jobs_module
 from .keys import Keys
@@ -124,11 +126,12 @@ def refuse_request(request, models, store):
 class Worker(threading.Thread):
     """Runs the requests one at a time, as they came."""
 
-    def __init__(self, jobs, models, store):
+    def __init__(self, jobs, models, store, gpu_lock):
         super().__init__(daemon=True, name="kerf-gen worker")
         self.jobs = jobs
         self.models = models
         self.store = store
+        self.gpu_lock = gpu_lock
         self.stopping = threading.Event()
 
     def run(self):
@@ -144,12 +147,13 @@ class Worker(threading.Thread):
         os.makedirs(folder, exist_ok=True)
         out = os.path.join(folder, request["out"])
         try:
-            model.generate(
-                with_paths(request, self.store),
-                out,
-                lambda progress=None, line=None: self.jobs.progress(job.id, progress, line),
-                job.stop.is_set,
-            )
+            with self.gpu_lock:
+                model.generate(
+                    with_paths(request, self.store),
+                    out,
+                    lambda progress=None, line=None: self.jobs.progress(job.id, progress, line),
+                    job.stop.is_set,
+                )
             if job.stop.is_set():
                 raise Stopped()
             if not os.path.isfile(out) or os.path.getsize(out) == 0:
@@ -173,6 +177,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     jobs = None
     models = None
     store = None
+    gpu_lock = None
 
     def log_message(self, form, *args):
         # To stderr, as the standard library's server logs: stdout says only where it listens.
@@ -277,6 +282,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if why:
                 return self.refuse(400, why)
             return self.answer(201, created(self.jobs.submit(request)))
+        if self.path == "/v1/preview":
+            try:
+                request = self.body_json()
+            except ValueError:
+                return self.refuse(400, "a request is JSON")
+            why = refuse_request(request, self.models, self.store)
+            if why:
+                return self.refuse(400, why)
+            return self.run_preview(request)
         found = CANCEL_PATH.match(self.path)
         if found:
             self.drain()
@@ -286,6 +300,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(200, state)
         self.drain()
         self.refuse(404, "no such path in the Kerf generation API, version 1")
+
+    def run_preview(self, request):
+        """Synchronous low-latency neural preview path bypassing batch job queue polling."""
+        req = dict(request)
+        more = dict(req.get("more") or {})
+        more.setdefault("preview", True)
+        req["more"] = more
+        model = self.models[req["model"]]
+        folder = os.path.join(self.store.work, f"preview-{uuid.uuid4().hex}")
+        os.makedirs(folder, exist_ok=True)
+        out = os.path.join(folder, req["out"])
+        started = time.perf_counter()
+        try:
+            with self.gpu_lock:
+                model.generate(
+                    with_paths(req, self.store),
+                    out,
+                    lambda progress=None, line=None: None,
+                    lambda: False,
+                )
+            if not os.path.isfile(out) or os.path.getsize(out) == 0:
+                return self.refuse(500, "the model ended and wrote nothing")
+            sha256 = self.store.keep(out)
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
+            return self.answer(200, {"out": sha256, "elapsed_ms": elapsed_ms})
+        except Exception as error:
+            traceback.print_exc()
+            return self.refuse(500, str(error))
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
 
     def send_file(self, sha256):
         if not SHA256.match(sha256) or not self.store.has(sha256):
@@ -316,11 +360,14 @@ def make_server(data, listen, models):
     keys = Keys(data)
     jobs = jobs_module.Jobs()
     store = Store(data)
+    gpu_lock = threading.Lock()
     handler = type(
-        "Bound", (Handler,), {"keys": keys, "jobs": jobs, "models": models, "store": store}
+        "Bound",
+        (Handler,),
+        {"keys": keys, "jobs": jobs, "models": models, "store": store, "gpu_lock": gpu_lock},
     )
     server = Server((host or "127.0.0.1", int(port)), handler)
-    worker = Worker(jobs, models, store)
+    worker = Worker(jobs, models, store, gpu_lock)
     worker.start()
     server.worker = worker
     return server
