@@ -2921,6 +2921,7 @@ pub struct AutoBlockReport {
     pub clip: String,
     pub kind: String,
     pub tracked_frames: usize,
+    pub recoveries: usize,
     pub lost_at: Option<i64>,
     pub horizon: HorizonEstimate,
     pub lift: LiftResult,
@@ -2929,6 +2930,358 @@ pub struct AutoBlockReport {
     pub elapsed_ms: u64,
     /// Ready-to-execute Kerf edit script creating the track, proxy clip, and 3D trajectory.
     pub script: String,
+}
+
+const REACQ_HIST_BINS: usize = 8;
+const REACQ_HIST_LEN: usize = REACQ_HIST_BINS * REACQ_HIST_BINS * REACQ_HIST_BINS;
+const MAX_TRACK_RECOVERIES: usize = 3;
+
+fn outline_bbox(poly: &[[f64; 2]]) -> Option<[f64; 4]> {
+    if poly.is_empty() {
+        return None;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (1.0f64, 1.0f64, 0.0f64, 0.0f64);
+    for &[x, y] in poly {
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    let x0 = x0.clamp(0.0, 1.0);
+    let y0 = y0.clamp(0.0, 1.0);
+    let x1 = x1.clamp(0.0, 1.0);
+    let y1 = y1.clamp(0.0, 1.0);
+    (x1 > x0 + 1e-4 && y1 > y0 + 1e-4).then_some([x0, y0, x1, y1])
+}
+
+fn point_in_poly(poly: &[[f64; 2]], px: f64, py: f64) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = (poly[i][0], poly[i][1]);
+        let (xj, yj) = (poly[j][0], poly[j][1]);
+        if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi + 1e-12) + xi) {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn rgb_histogram_in_poly(
+    w: usize,
+    h: usize,
+    rgba: &[u8],
+    poly: &[[f64; 2]],
+    bbox: [f64; 4],
+) -> [f64; REACQ_HIST_LEN] {
+    let mut hist = [0.0f64; REACQ_HIST_LEN];
+    let x0 = ((bbox[0] * w as f64).floor().max(0.0) as usize).min(w);
+    let y0 = ((bbox[1] * h as f64).floor().max(0.0) as usize).min(h);
+    let x1 = ((bbox[2] * w as f64).ceil().max(0.0) as usize).min(w);
+    let y1 = ((bbox[3] * h as f64).ceil().max(0.0) as usize).min(h);
+    let mut total = 0.0f64;
+    let step = ((x1.saturating_sub(x0)).max(y1.saturating_sub(y0)) / 48).max(1);
+    for y in (y0..y1).step_by(step) {
+        let ny = (y as f64 + 0.5) / h.max(1) as f64;
+        for x in (x0..x1).step_by(step) {
+            let nx = (x as f64 + 0.5) / w.max(1) as f64;
+            if !point_in_poly(poly, nx, ny) {
+                continue;
+            }
+            let at = (y * w + x) * 4;
+            if at + 3 >= rgba.len() {
+                continue;
+            }
+            let r = (rgba[at] as usize * REACQ_HIST_BINS) >> 8;
+            let g = (rgba[at + 1] as usize * REACQ_HIST_BINS) >> 8;
+            let b = (rgba[at + 2] as usize * REACQ_HIST_BINS) >> 8;
+            hist[(r * REACQ_HIST_BINS + g) * REACQ_HIST_BINS + b] += 1.0;
+            total += 1.0;
+        }
+    }
+    if total > 0.0 {
+        let inv = 1.0 / total;
+        for v in &mut hist {
+            *v *= inv;
+        }
+        hist
+    } else {
+        rgb_histogram_in_box(w, h, rgba, bbox)
+    }
+}
+
+fn rgb_histogram_in_box(w: usize, h: usize, rgba: &[u8], bbox: [f64; 4]) -> [f64; REACQ_HIST_LEN] {
+    let mut hist = [0.0f64; REACQ_HIST_LEN];
+    let x0 = ((bbox[0] * w as f64).floor().max(0.0) as usize).min(w);
+    let y0 = ((bbox[1] * h as f64).floor().max(0.0) as usize).min(h);
+    let x1 = ((bbox[2] * w as f64).ceil().max(0.0) as usize).min(w);
+    let y1 = ((bbox[3] * h as f64).ceil().max(0.0) as usize).min(h);
+    let mut total = 0.0f64;
+    let step = ((x1.saturating_sub(x0)).max(y1.saturating_sub(y0)) / 48).max(1);
+    for y in (y0..y1).step_by(step) {
+        for x in (x0..x1).step_by(step) {
+            let at = (y * w + x) * 4;
+            if at + 3 >= rgba.len() {
+                continue;
+            }
+            let r = (rgba[at] as usize * REACQ_HIST_BINS) >> 8;
+            let g = (rgba[at + 1] as usize * REACQ_HIST_BINS) >> 8;
+            let b = (rgba[at + 2] as usize * REACQ_HIST_BINS) >> 8;
+            hist[(r * REACQ_HIST_BINS + g) * REACQ_HIST_BINS + b] += 1.0;
+            total += 1.0;
+        }
+    }
+    if total > 0.0 {
+        let inv = 1.0 / total;
+        for v in &mut hist {
+            *v *= inv;
+        }
+    }
+    hist
+}
+
+fn bhattacharyya(p: &[f64; REACQ_HIST_LEN], q: &[f64; REACQ_HIST_LEN]) -> f64 {
+    p.iter().zip(q).map(|(&a, &b)| (a * b).sqrt()).sum()
+}
+
+fn interpolate_outline(a: &[[f64; 2]], b: &[[f64; 2]], t: f64) -> Vec<[f64; 2]> {
+    if a.len() == b.len() {
+        a.iter()
+            .zip(b)
+            .map(|(p, q)| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t])
+            .collect()
+    } else if t < 0.5 {
+        a.to_vec()
+    } else {
+        b.to_vec()
+    }
+}
+
+/// Track an object across `decoded` frames via zero-model GrabCut + SnapCut, automatically
+/// re-acquiring across temporary shadow/occlusion dropouts using constant-velocity prediction
+/// and Bhattacharyya color-histogram matching on the probability simplex.
+fn follow_with_recovery(
+    decoded: &[(usize, usize, Vec<u8>)],
+    hints: &kerf_track::Hints,
+) -> (kerf_track::FollowedObject, usize) {
+    let frame_count = decoded.len();
+    let mut followed =
+        kerf_track::follow_object(frame_count, hints, |idx| decoded.get(idx).cloned());
+    if followed.outlines.is_empty() || followed.outlines.len() >= frame_count {
+        return (followed, 0);
+    }
+
+    let Some(first_box) = outline_bbox(&followed.outlines[0]) else {
+        return (followed, 0);
+    };
+    let (aw, ah, anchor_rgba) = &decoded[0];
+    let mut anchor_hist =
+        rgb_histogram_in_poly(*aw, *ah, anchor_rgba, &followed.outlines[0], first_box);
+
+    let mut recoveries = 0usize;
+    while followed.outlines.len() < frame_count && recoveries < MAX_TRACK_RECOVERIES {
+        // Optical-flow trackers often emit 1-2 corrupted silhouettes on the first occluded frame(s)
+        // right before losing track. Rewind up to 2 tail frames whose appearance collapsed away
+        // from the verified subject anchor so we re-acquire using clean appearance + geometry.
+        let mut rewound = 0usize;
+        while followed.outlines.len() > 1 && rewound < 2 {
+            let idx = followed.outlines.len() - 1;
+            let Some(b) = outline_bbox(&followed.outlines[idx]) else {
+                followed.outlines.pop();
+                followed.soft.pop();
+                followed.areas.pop();
+                rewound += 1;
+                continue;
+            };
+            let (tw, th, trgba) = &decoded[idx];
+            let thist = rgb_histogram_in_poly(*tw, *th, trgba, &followed.outlines[idx], b);
+            if bhattacharyya(&anchor_hist, &thist) < 0.58 {
+                followed.outlines.pop();
+                followed.soft.pop();
+                followed.areas.pop();
+                rewound += 1;
+            } else {
+                break;
+            }
+        }
+        if rewound > 0 {
+            followed.lost_at = Some(followed.outlines.len());
+        }
+
+        let t_last = followed.outlines.len() - 1;
+        let Some(last_box) = outline_bbox(&followed.outlines[t_last]) else {
+            break;
+        };
+        let bw = (last_box[2] - last_box[0]).max(0.04);
+        let bh = (last_box[3] - last_box[1]).max(0.04);
+        let cx = 0.5 * (last_box[0] + last_box[2]);
+        let cy = 0.5 * (last_box[1] + last_box[3]);
+
+        // Linear velocity estimate from up to the last 4 valid frames.
+        let (vx, vy) = if t_last >= 1 {
+            let back = t_last.min(3);
+            if let Some(prev_box) = outline_bbox(&followed.outlines[t_last - back]) {
+                let pcx = 0.5 * (prev_box[0] + prev_box[2]);
+                let pcy = 0.5 * (prev_box[1] + prev_box[3]);
+                ((cx - pcx) / back as f64, (cy - pcy) / back as f64)
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
+
+        let (rw, rh, ref_rgba) = &decoded[t_last];
+        let ref_hist =
+            rgb_histogram_in_poly(*rw, *rh, ref_rgba, &followed.outlines[t_last], last_box);
+        // Estimate surrounding background ring histogram on `t_last` so empty occluded road
+        // patches cannot false-match via discriminative foreground-vs-background margin.
+        let ring_box = [
+            (last_box[0] - 0.35 * bw).clamp(0.0, 1.0),
+            (last_box[1] - 0.35 * bh).clamp(0.0, 1.0),
+            (last_box[2] + 0.35 * bw).clamp(0.0, 1.0),
+            (last_box[3] + 0.35 * bh).clamp(0.0, 1.0),
+        ];
+        let bg_hist = {
+            let mut h_bg = [0.0f64; REACQ_HIST_LEN];
+            let rx0 = ((ring_box[0] * *rw as f64).floor().max(0.0) as usize).min(*rw);
+            let ry0 = ((ring_box[1] * *rh as f64).floor().max(0.0) as usize).min(*rh);
+            let rx1 = ((ring_box[2] * *rw as f64).ceil().max(0.0) as usize).min(*rw);
+            let ry1 = ((ring_box[3] * *rh as f64).ceil().max(0.0) as usize).min(*rh);
+            let mut tot = 0.0f64;
+            let step = ((rx1.saturating_sub(rx0)).max(ry1.saturating_sub(ry0)) / 48).max(1);
+            for y in (ry0..ry1).step_by(step) {
+                let ny = (y as f64 + 0.5) / (*rh).max(1) as f64;
+                for x in (rx0..rx1).step_by(step) {
+                    let nx = (x as f64 + 0.5) / (*rw).max(1) as f64;
+                    if nx >= last_box[0]
+                        && nx <= last_box[2]
+                        && ny >= last_box[1]
+                        && ny <= last_box[3]
+                    {
+                        continue;
+                    }
+                    let at = (y * *rw + x) * 4;
+                    if at + 3 >= ref_rgba.len() {
+                        continue;
+                    }
+                    let r = (ref_rgba[at] as usize * REACQ_HIST_BINS) >> 8;
+                    let g = (ref_rgba[at + 1] as usize * REACQ_HIST_BINS) >> 8;
+                    let b = (ref_rgba[at + 2] as usize * REACQ_HIST_BINS) >> 8;
+                    h_bg[(r * REACQ_HIST_BINS + g) * REACQ_HIST_BINS + b] += 1.0;
+                    tot += 1.0;
+                }
+            }
+            if tot > 0.0 {
+                let inv = 1.0 / tot;
+                for v in &mut h_bg {
+                    *v *= inv;
+                }
+            }
+            h_bg
+        };
+
+        // Evaluate all candidate gaps (1..=3 frames) and pick the highest-margin re-acquisition
+        // so a fully occluded intermediate frame is cleanly stepped over.
+        let mut best_candidate: Option<(f64, usize, [f64; 4])> = None;
+        for gap in 1..=3usize {
+            let t_resume = t_last + gap;
+            if t_resume >= frame_count {
+                break;
+            }
+            let (fw, fh, cand_rgba) = &decoded[t_resume];
+            let pred_cx = (cx + vx * gap as f64).clamp(0.5 * bw, 1.0 - 0.5 * bw);
+            let pred_cy = (cy + vy * gap as f64).clamp(0.5 * bh, 1.0 - 0.5 * bh);
+            let step_x = (0.28 * bw).max(0.03);
+            let step_y = (0.28 * bh).max(0.03);
+
+            for gy in -2..=2isize {
+                for gx in -2..=2isize {
+                    let scx = (pred_cx + gx as f64 * step_x).clamp(0.5 * bw, 1.0 - 0.5 * bw);
+                    let scy = (pred_cy + gy as f64 * step_y).clamp(0.5 * bh, 1.0 - 0.5 * bh);
+                    let cand = [
+                        (scx - 0.5 * bw).clamp(0.0, 1.0),
+                        (scy - 0.5 * bh).clamp(0.0, 1.0),
+                        (scx + 0.5 * bw).clamp(0.0, 1.0),
+                        (scy + 0.5 * bh).clamp(0.0, 1.0),
+                    ];
+                    let chist = rgb_histogram_in_box(*fw, *fh, cand_rgba, cand);
+                    let rho_fg = bhattacharyya(&ref_hist, &chist);
+                    let rho_bg = bhattacharyya(&bg_hist, &chist);
+                    let score = rho_fg - 0.5 * rho_bg;
+                    if rho_fg >= 0.52
+                        && score >= 0.18
+                        && best_candidate
+                            .as_ref()
+                            .is_none_or(|&(best_s, _, _)| score > best_s)
+                    {
+                        best_candidate = Some((score, t_resume, cand));
+                    }
+                }
+            }
+        }
+
+        let Some((_, t_resume, best_box)) = best_candidate else {
+            break;
+        };
+        let pad_x = 0.14 * bw;
+        let pad_y = 0.14 * bh;
+        let reseed = kerf_track::Hints {
+            bbox: Some([
+                (best_box[0] - pad_x).clamp(0.0, 1.0),
+                (best_box[1] - pad_y).clamp(0.0, 1.0),
+                (best_box[2] + pad_x).clamp(0.0, 1.0),
+                (best_box[3] + pad_y).clamp(0.0, 1.0),
+            ]),
+            ..kerf_track::Hints::default()
+        };
+        let rem = frame_count - t_resume;
+        let seg = kerf_track::follow_object(rem, &reseed, |k| decoded.get(t_resume + k).cloned());
+        if seg.outlines.is_empty() {
+            break;
+        }
+        let recovered_seg = Some((t_resume, seg));
+
+        let Some((t_resume, seg)) = recovered_seg else {
+            break;
+        };
+        let bridge_gap = t_resume - t_last;
+        if bridge_gap > 1 {
+            let prev_outline = followed.outlines[t_last].clone();
+            let next_outline = &seg.outlines[0];
+            let prev_area = followed.areas.get(t_last).copied().unwrap_or(0.0);
+            let next_area = seg.areas.first().copied().unwrap_or(prev_area);
+            for k in 1..bridge_gap {
+                let alpha = k as f64 / bridge_gap as f64;
+                followed
+                    .outlines
+                    .push(interpolate_outline(&prev_outline, next_outline, alpha));
+                followed
+                    .areas
+                    .push(prev_area + (next_area - prev_area) * alpha);
+                if let Some(s) = followed.soft.last().cloned() {
+                    followed.soft.push(s);
+                }
+            }
+        }
+        followed.outlines.extend(seg.outlines);
+        followed.soft.extend(seg.soft);
+        followed.areas.extend(seg.areas);
+        followed.lost_at = seg.lost_at.map(|i| t_resume + i);
+        if let Some(new_box) = outline_bbox(&followed.outlines[t_resume]) {
+            let (nw, nh, nrgba) = &decoded[t_resume];
+            anchor_hist =
+                rgb_histogram_in_poly(*nw, *nh, nrgba, &followed.outlines[t_resume], new_box);
+        }
+        recoveries += 1;
+    }
+
+    (followed, recoveries)
 }
 
 fn proxy_kind_defaults(kind: &str) -> (&'static str, [f64; 3], &'static str, Option<&'static str>) {
@@ -2993,9 +3346,9 @@ pub fn auto_block_proxy(
     let horizon = estimate_horizon_from_rgba(*fw, *fh, first_rgba, fov);
     let ground_y = spec.ground_y.unwrap_or(horizon.suggested_ground_y);
 
-    // 3. Zero-model GraphCut + GrabCut + Video SnapCut object tracking across the decoded frames.
-    let followed =
-        kerf_track::follow_object(frame_count, &spec.hints, |idx| decoded.get(idx).cloned());
+    // 3. Zero-model GraphCut + GrabCut + Video SnapCut object tracking with Bhattacharyya
+    //    appearance + constant-velocity re-acquisition across temporary shadow/occlusion dropouts.
+    let (followed, recoveries) = follow_with_recovery(&decoded, &spec.hints);
     if followed.outlines.is_empty() {
         return Err(EngineError::msg(
             "auto_block_proxy could not segment the subject on the first frame; adjust `box` or `inside`/`outside`",
@@ -3269,6 +3622,7 @@ pub fn auto_block_proxy(
         clip: spec.clip_id.to_owned(),
         kind: canonical_kind.to_owned(),
         tracked_frames: followed.outlines.len(),
+        recoveries,
         lost_at: followed.lost_at.map(|i| first_f + i as i64),
         horizon,
         lift,
@@ -3696,5 +4050,63 @@ mod tests {
         assert!(report.script.contains("kind=room"));
         assert!(report.script.contains("kind=car"));
         assert!(report.script.contains("set hero_car x={"));
+    }
+
+    #[test]
+    fn follow_with_recovery_bridges_brief_full_occlusion() {
+        let (w, h, n) = (200usize, 120usize, 10usize);
+        let mut frames = Vec::with_capacity(n);
+        for f in 0..n {
+            let mut rgba = vec![0u8; w * h * 4];
+            let cx = 42isize + (f as isize) * 12;
+            let cy = 66isize;
+            for y in 0..h {
+                for x in 0..w {
+                    let mut rgb = if y < 40 {
+                        [135u8, 175, 220]
+                    } else {
+                        [74, 78, 84]
+                    };
+                    // Frame 4: moving car is completely hidden behind a dark foreground pillar!
+                    if f != 4 && (x as isize - cx).abs() <= 20 && (y as isize - cy).abs() <= 14 {
+                        rgb = if (x as isize - cx).abs() <= 4 && (y as isize - cy).abs() <= 3 {
+                            [245, 220, 45] // Contrasting badge at center
+                        } else {
+                            [195, 36, 36]
+                        };
+                    }
+                    let at = (y * w + x) * 4;
+                    rgba[at..at + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                }
+            }
+            frames.push((w, h, rgba));
+        }
+        let hints = kerf_track::Hints {
+            bbox: Some([
+                16.0 / w as f64,
+                46.0 / h as f64,
+                68.0 / w as f64,
+                86.0 / h as f64,
+            ]),
+            ..kerf_track::Hints::default()
+        };
+        let (followed, recoveries) = follow_with_recovery(&frames, &hints);
+        assert!(
+            recoveries >= 1,
+            "expected at least 1 Bhattacharyya recovery across frame-4 occlusion, got {recoveries}"
+        );
+        assert_eq!(
+            followed.outlines.len(),
+            n,
+            "should recover and track all {n} frames across brief occlusion (lost_at={:?})",
+            followed.lost_at
+        );
+        // Verify final tracked center lands on frame 9's actual vehicle position (~150/200 = 0.75).
+        let final_box = outline_bbox(followed.outlines.last().unwrap()).unwrap();
+        let final_cx = 0.5 * (final_box[0] + final_box[2]);
+        assert!(
+            (final_cx - 0.75).abs() < 0.08,
+            "final recovered center {final_cx:.3} should match true position 0.75"
+        );
     }
 }

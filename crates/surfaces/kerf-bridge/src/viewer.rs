@@ -372,6 +372,7 @@ impl Player {
                     PlaybackEvent::Clock(clock) => {
                         self.stats.clock(clock.dropped);
                         self.position = clock.position;
+                        shared.neural.set_playhead(clock.position);
                         // Replaceable: the next clock comes soon.
                         let _ = tx.try_send(Event::Clock {
                             position: clock.position,

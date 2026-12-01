@@ -30,14 +30,17 @@ pub(crate) fn is_eof(error: &ffmpeg::Error) -> bool {
 }
 
 /// Seek `input` to the last place it can start decoding from at or before `micros`
-/// microseconds, the timestamp of a frame.
-pub(crate) fn seek_to(input: &mut ffmpeg::format::context::Input, micros: i64) {
+/// microseconds, the timestamp of a frame. Returns `false` when the container
+/// cannot seek (such as single-frame still images).
+pub(crate) fn seek_to(input: &mut ffmpeg::format::context::Input, micros: i64) -> bool {
     if let Err(error) = input.seek(micros, ..micros) {
         log::warn!(
             "a seek to {} s failed, so reading goes on from where it was: {error}",
             micros as f64 / 1e6
         );
+        return false;
     }
+    true
 }
 
 pub(crate) fn seconds(ts: i64, time_base: ffmpeg::Rational) -> f64 {

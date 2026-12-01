@@ -21,9 +21,10 @@ use kerf_editor::stage::overlay::{
 };
 use kerf_editor::stage::{
     base64_decode, hud, kerf_cutting, neural_button_label, neural_button_tip, neural_decode_label,
-    placed_clips, poster_source, preview_chip_words, previewed_version, releases_cover,
-    shows_program, snap_bounds, transport_reasons, transport_tip, wide, zoom_words, zoomed, Heard,
-    Kept, TRANSPORT, WIDE_FROM, ZOOMS,
+    neural_frame_mode_label, neural_lookdev_button_label, placed_clips, poster_source,
+    preview_chip_words, previewed_version, releases_cover, shows_program, snap_bounds,
+    transport_reasons, transport_tip, wide, zoom_words, zoomed, Heard, Kept, TRANSPORT, WIDE_FROM,
+    ZOOMS,
 };
 use kerf_editor::store::{Change, EditorState, Making, Preview};
 use kerf_editor::workspace::render_stop_holds;
@@ -2373,43 +2374,61 @@ fn a_preview_to_render_says_why() {
 fn neural_preview_state_transitions_and_transport_labels() {
     let mut state = EditorState::default();
     assert!(!state.neural.active);
+    assert!(!state.neural.still);
     assert_eq!(neural_button_label(&state.neural), "Neural");
     assert_eq!(neural_decode_label(state.neural.fast()), "Crisp");
+    assert_eq!(neural_frame_mode_label(state.neural.still), "Clip");
+    assert_eq!(neural_lookdev_button_label(&state.neural), "Look");
     assert!(neural_button_tip(&state.neural).contains("click to enable"));
 
-    // Rendering in Fast (surrogate) mode.
+    // Rendering in Still + Fast (surrogate) mode with custom lookdev prompt & reference.
     let change = state.apply(&event(json!({
         "type": "neural_preview",
         "active": true,
         "status": "rendering",
+        "still": true,
+        "prompt": "cyberpunk neon Tokyo rain street",
+        "reference": "refs/mood.png",
         "decodeMode": "surrogate",
         "model": "wan-vace"
     })));
     assert_eq!(change, Change::Preview);
     assert!(state.neural.active);
+    assert!(state.neural.still);
     assert!(state.neural.rendering());
     assert!(state.neural.fast());
+    assert!(state.neural.has_custom_look());
     assert_eq!(neural_button_label(&state.neural), "Neural…");
     assert_eq!(neural_decode_label(state.neural.fast()), "Fast");
-    assert!(neural_button_tip(&state.neural).contains("Fast"));
+    assert_eq!(neural_frame_mode_label(state.neural.still), "Still");
+    assert_eq!(neural_lookdev_button_label(&state.neural), "Still •");
+    assert!(neural_button_tip(&state.neural).contains("Still, Fast"));
 
-    // Ready after warm sub-second MI250 render.
+    // Ready after warm sub-second MI250 still render.
     let change = state.apply(&event(json!({
         "type": "neural_preview",
         "active": true,
         "status": "ready",
-        "elapsedMs": 789.7,
+        "still": true,
+        "prompt": "cyberpunk neon Tokyo rain street",
+        "reference": "refs/mood.png",
+        "elapsedMs": 285.4,
         "warmStarted": true,
         "decodeMode": "surrogate",
         "model": "wan-vace"
     })));
     assert_eq!(change, Change::Preview);
     assert!(state.neural.active);
+    assert!(state.neural.still);
     assert!(!state.neural.rendering());
-    assert_eq!(neural_button_label(&state.neural), "Neural · 0.8s");
+    assert_eq!(neural_button_label(&state.neural), "Neural · 0.3s");
     let ready_tip = neural_button_tip(&state.neural);
     assert!(ready_tip.contains("wan-vace"), "{ready_tip}");
-    assert!(ready_tip.contains("warm, Fast"), "{ready_tip}");
+    assert!(ready_tip.contains("Still, warm, Fast"), "{ready_tip}");
+    assert!(
+        ready_tip.contains("cyberpunk neon Tokyo rain street"),
+        "{ready_tip}"
+    );
 
     // Disconnecting kerfd resets active neural preview cleanly.
     state.apply(&event(json!({

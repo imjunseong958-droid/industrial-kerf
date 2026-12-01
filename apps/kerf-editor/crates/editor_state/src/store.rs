@@ -474,6 +474,12 @@ pub struct NeuralPreview {
     pub warm_started: bool,
     /// `"vae"` (Crisp) or `"surrogate"` (Fast).
     pub decode_mode: String,
+    /// `true` for 1-frame playhead Still Lookdev, `false` for short preview Clip.
+    pub still: bool,
+    /// Optional live lookdev prompt override (overrides the shot/default prompt).
+    pub prompt: Option<String>,
+    /// Optional live lookdev reference image path.
+    pub reference: Option<String>,
     pub model: Option<String>,
     pub message: Option<String>,
 }
@@ -486,6 +492,9 @@ impl Default for NeuralPreview {
             elapsed_ms: None,
             warm_started: false,
             decode_mode: "vae".to_owned(),
+            still: false,
+            prompt: None,
+            reference: None,
             model: None,
             message: None,
         }
@@ -499,6 +508,14 @@ impl NeuralPreview {
 
     pub fn fast(&self) -> bool {
         self.decode_mode == "surrogate"
+    }
+
+    pub fn has_custom_look(&self) -> bool {
+        self.prompt.as_deref().is_some_and(|p| !p.trim().is_empty())
+            || self
+                .reference
+                .as_deref()
+                .is_some_and(|r| !r.trim().is_empty())
     }
 }
 
@@ -1170,6 +1187,9 @@ impl EditorState {
                     elapsed_ms: neural.elapsed_ms,
                     warm_started: neural.warm_started,
                     decode_mode,
+                    still: neural.still,
+                    prompt: neural.prompt.clone(),
+                    reference: neural.reference.clone(),
                     model: neural.model.clone().or_else(|| self.neural.model.clone()),
                     message: neural.message.clone(),
                 };

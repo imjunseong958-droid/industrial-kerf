@@ -224,11 +224,31 @@ def fit(image, width, height):
     return resized.crop((left, top, left + width, top + height))
 
 
+def _is_still_image(path):
+    """Detect PNG/JPEG/WebP either by extension or by magic bytes (for extensionless SHA-256 blobs)."""
+    if os.path.splitext(path)[1].lower() in STILLS:
+        return True
+    try:
+        with open(path, "rb") as f:
+            head = f.read(12)
+    except OSError:
+        return False
+    return (
+        head.startswith(b"\x89PNG\r\n\x1a\n")
+        or head.startswith(b"\xff\xd8\xff")
+        or (head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+    )
+
+
 def read_frames(path, width, height, count):
-    """The first `count` frames of the video at `path`, filling `width` x `height` at the
-    model's rate; the last is held where it is shorter."""
+    """The first `count` frames of the video (or still image) at `path`, filling `width` x `height`
+    at the model's rate; the last is held where it is shorter."""
     import numpy as np
     from PIL import Image
+
+    if _is_still_image(path):
+        img = fit(Image.open(path), width, height)
+        return [img] * max(1, int(count))
 
     picture = (
         f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},fps={RATE}"
@@ -601,10 +621,15 @@ def adaptive_homotopy_sigma(delta_c, min_sigma=0.82, max_sigma=0.94, max_delta=0
     return float(min_sigma) + (float(max_sigma) - float(min_sigma)) * frac
 
 
-def latent_phase_shift_2d(prev_cond, new_cond, prev_x0, num_refs):
+def latent_phase_shift_2d(prev_cond, new_cond, prev_x0, num_refs, keep_first=True):
     """Eulerian-Lagrangian predictor: estimate 2D spatial shift per temporal slice between previous
     and new reactive conditioning latents via CPU 2D FFT phase correlation (~0.05 ms, avoiding
-    GPU rocFFT cold-load latency) and transport `prev_x0` on GPU."""
+    GPU rocFFT cold-load latency) and transport `prev_x0` on GPU.
+
+    When `keep_first=True` (Frame-0 boundary anchored) and `t_vid > 1`, slice `0` is left locked
+    and only slices `1..t_vid` are transported; for 1-frame still lookdev or pure-3D guides
+    (`keep_first=False`), all generated video slices `0..t_vid` are transported while reference
+    slices `0..num_refs` remain untouched."""
     import numpy as np
     import torch
     import torch.nn.functional as F
@@ -614,7 +639,8 @@ def latent_phase_shift_2d(prev_cond, new_cond, prev_x0, num_refs):
     a_mean = prev_cond[0].float().mean(dim=0).detach().cpu().numpy()
     b_mean = new_cond[0].float().mean(dim=0).detach().cpu().numpy()
     shifts = []
-    for t in range(1, t_vid):
+    start_t = 1 if (keep_first and t_vid > 1) else 0
+    for t in range(start_t, t_vid):
         fa = np.fft.rfft2(a_mean[t] - a_mean[t].mean())
         fb = np.fft.rfft2(b_mean[t] - b_mean[t].mean())
         cross = fb * np.conj(fa)
@@ -804,15 +830,14 @@ def _run_vace_cached(
     m_bin = torch.where(m_t > 0.5, 1.0, 0.0).to(dtype=vae_dtype)
     v_vae = v_t.to(dtype=vae_dtype)
 
-    # 1. Inactive (Frame-0 boundary) VAE latent cache (exact bit-for-bit reuse when `first` is unchanged).
-    inact_key = (first_fp, width, height, count) if first_fp is not None else None
-    inact_lat = _inactive_cache.get(inact_key) if inact_key is not None else None
+    # 1. Inactive (Frame-0 boundary, or constant all-zero boundary for pure-3D/still) VAE latent cache.
+    inact_key = (first_fp or "__zero__", width, height, count)
+    inact_lat = _inactive_cache.get(inact_key)
     if inact_lat is not None and inact_lat.device == device and inact_lat.dtype == vae_dtype:
         stats["inact_cached"] = True
     else:
         inact_lat = _encode_vae_norm(pipe.vae, v_vae * (1.0 - m_bin), latents_mean, latents_std)
-        if inact_key is not None:
-            _lru_put(_inactive_cache, _INACTIVE_CACHE_MAX, inact_key, inact_lat)
+        _lru_put(_inactive_cache, _INACTIVE_CACHE_MAX, inact_key, inact_lat)
 
     # 2. Reactive (3D guide) VAE encode.
     react_lat = _encode_vae_norm(pipe.vae, v_vae * m_bin, latents_mean, latents_std)
@@ -875,7 +900,9 @@ def _run_vace_cached(
             raw_sigmas = np.linspace(raw_start, 1.0 / 1000.0, n_warm + 1)[:-1].astype(np.float32)
             pipe.scheduler.set_timesteps(sigmas=raw_sigmas, device=device)
             s0 = float(pipe.scheduler.sigmas[0].item())
-            warped_x0, _shifts = latent_phase_shift_2d(prev["react"], react_lat, prev["x0"], num_refs)
+            warped_x0, _shifts = latent_phase_shift_2d(
+                prev["react"], react_lat, prev["x0"], num_refs, keep_first=bool(first_fp)
+            )
             # Common Random Numbers bridge x_{s0} = (1 - s0) * x0_warped + s0 * eps
             base_eps = prev["eps"] if prev["eps"].shape == eps.shape else eps
             latents = (1.0 - s0) * warped_x0 + s0 * base_eps
@@ -1044,6 +1071,14 @@ def generate(request, out, report, stopped):
     mask = [Image.new("L", (width, height), 255) for _ in range(count)]
     guides = request.get("guides") or {}
     first_path = request.get("first")
+    ref_paths = list(request.get("references") or [])
+    if still and guide and first_path:
+        # In 1-frame still lookdev, overwriting video[0] with `first` (mask=0) would echo Frame 0
+        # unchanged and ignore the 3D guide at the current playhead. Promote `first` into cached
+        # reference images instead so appearance matches Frame 0 while geometry follows the guide.
+        if first_path not in ref_paths:
+            ref_paths.insert(0, first_path)
+        first_path = None
     has_first = bool(first_path)
     if has_first:
         video[0] = fit(Image.open(first_path), width, height)
@@ -1060,7 +1095,6 @@ def generate(request, out, report, stopped):
                 floor=trust_floor,
             )
 
-    ref_paths = list(request.get("references") or [])
     references = [fit(Image.open(path), width, height) for path in ref_paths]
     seed = request.get("seed")
     if seed is None:
@@ -1115,7 +1149,17 @@ def generate(request, out, report, stopped):
     ref_fps = [_file_fingerprint(p) for p in ref_paths]
     explicit_session = str(more.get("session") or "").strip()
     session_key = (
-        ("session", explicit_session, width, height, count)
+        (
+            "session",
+            explicit_session,
+            prompt_text,
+            first_fp,
+            tuple(ref_fps),
+            width,
+            height,
+            count,
+            int(seed),
+        )
         if explicit_session
         else (prompt_text, first_fp, tuple(ref_fps), width, height, count, int(seed))
     )

@@ -792,6 +792,8 @@ pub mod layout {
     pub const ASK_SCOPE_MENU_AT: (f32, f32) = (52.0, 68.0);
     /// How wide the Ask popover's Scope menu is.
     pub const ASK_SCOPE_MENU_WIDTH: f32 = 280.0;
+    /// How wide the stage transport's Live Lookdev popover is.
+    pub const LOOKDEV_WIDTH: f32 = 348.0;
     /// The widest the composer's folder chip grows before its name is cut.
     pub const COMPOSER_FOLDER_MOST: f32 = 160.0;
     /// Points the Before/After tags and the reel's strip keep in from the

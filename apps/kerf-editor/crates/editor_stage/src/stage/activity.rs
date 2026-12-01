@@ -131,10 +131,15 @@ impl StageView {
             return (Some(Hue::Computer), said);
         }
         if state.neural.rendering() {
+            let kind = if state.neural.still {
+                "Neural still"
+            } else {
+                "Neural preview"
+            };
             let mode = if state.neural.fast() { "Fast" } else { "Crisp" };
             return (
                 Some(Hue::Computer),
-                Some(Said::words(format!("Neural preview ({mode})…"))),
+                Some(Said::words(format!("{kind} ({mode})…"))),
             );
         }
         // A change reel's previews and a first cut's are the reel's and the

@@ -963,6 +963,13 @@ pub struct NeuralPreview {
     pub warm_started: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decode_mode: Option<String>,
+    /// True when previewing a single playhead still frame (`Still`), false for clip mode (`Clip`).
+    #[serde(default)]
+    pub still: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
