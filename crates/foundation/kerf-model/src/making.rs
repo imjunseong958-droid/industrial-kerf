@@ -71,6 +71,11 @@ pub enum Pass {
     /// is there. Where nothing is, it is black. A clip goes as its frame does, in depth or
     /// out of it: what moves within its own picture, footage or particles, is not told.
     Motion,
+    /// Untextured neutral grey studio-shaded proxy geometry (Workbench clay): every surface
+    /// in depth is stripped of color and texture and shaded smoothly by its camera-space
+    /// normal, for structure-conditioned video renderers. Flat clips out of depth draw as
+    /// neutral mid-dark grey.
+    Clay,
 }
 
 impl Pass {
@@ -83,6 +88,7 @@ impl Pass {
             "relative" => Some(Self::Relative),
             "normals" => Some(Self::Normals),
             "motion" => Some(Self::Motion),
+            "clay" => Some(Self::Clay),
             _ => None,
         }
     }
@@ -96,8 +102,74 @@ impl Pass {
             Self::Relative => "relative",
             Self::Normals => "normals",
             Self::Motion => "motion",
+            Self::Clay => "clay",
         }
     }
+}
+
+/// Which still frame to extract from a video source (`footage/car.mp4@0f`, `{a.mp4}@first`,
+/// `footage/car.mp4@1.5s`, or `footage/car.mp4@last`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FrameAnchor {
+    /// The first frame (`@first`).
+    First,
+    /// The last frame (`@last`).
+    Last,
+    /// A zero-based frame index (`@0f`, `@24f`).
+    Frame(u64),
+    /// A timestamp in seconds stored as exact flicks (`@1.5s`).
+    Time(crate::Time),
+}
+
+impl FrameAnchor {
+    /// Parse the anchor text after `@` (`first`, `last`, `<n>f`, or `<sec>s`).
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "first" => Some(Self::First),
+            "last" => Some(Self::Last),
+            _ => {
+                if let Some(frames) = text.strip_suffix('f')
+                    && !frames.is_empty()
+                    && frames.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return frames.parse::<u64>().ok().map(Self::Frame);
+                }
+                if let Some(secs) = text.strip_suffix('s')
+                    && !secs.is_empty()
+                    && let Ok(val) = secs.parse::<f64>()
+                    && val.is_finite()
+                    && val >= 0.0
+                {
+                    return crate::Time::from_seconds(val).map(Self::Time);
+                }
+                None
+            }
+        }
+    }
+
+    /// Canonical textual representation after `@` (`first`, `last`, `0f`, `1.5s`).
+    pub fn shown(self) -> String {
+        match self {
+            Self::First => "first".to_owned(),
+            Self::Last => "last".to_owned(),
+            Self::Frame(n) => format!("{n}f"),
+            Self::Time(t) => {
+                let s = format!("{:.6}", t.seconds());
+                let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+                format!("{trimmed}s")
+            }
+        }
+    }
+}
+
+/// Whether a path ends with a known video extension (so `@...` after it is parsed as a frame anchor).
+fn is_video_path(path: &str) -> bool {
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return false;
+    };
+    ["mp4", "mov", "mkv", "webm", "m4v"]
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
 }
 
 /// A file a model is handed.
@@ -107,6 +179,10 @@ pub enum Source {
     File(String),
     /// A file a step before made, by the name it has in braces.
     Made(String),
+    /// A single still frame extracted from a project video file (`footage/car.mp4@0f`).
+    FileFrame { file: String, at: FrameAnchor },
+    /// A single still frame extracted from a video made by an earlier step (`{take.mp4}@24f`).
+    MadeFrame { name: String, at: FrameAnchor },
 }
 
 impl Source {
@@ -115,6 +191,40 @@ impl Source {
         match self {
             Self::File(file) => file.clone(),
             Self::Made(name) => format!("{{{name}}}"),
+            Self::FileFrame { file, at } => format!("{file}@{}", at.shown()),
+            Self::MadeFrame { name, at } => format!("{{{name}}}@{}", at.shown()),
+        }
+    }
+
+    /// Underlying project file path, if this source reads a project file (with or without frame anchor).
+    pub fn file(&self) -> Option<&str> {
+        match self {
+            Self::File(file) | Self::FileFrame { file, .. } => Some(file.as_str()),
+            Self::Made(_) | Self::MadeFrame { .. } => None,
+        }
+    }
+
+    /// Mutable reference to the underlying project file path, if any.
+    pub fn file_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Self::File(file) | Self::FileFrame { file, .. } => Some(file),
+            Self::Made(_) | Self::MadeFrame { .. } => None,
+        }
+    }
+
+    /// Underlying intermediate step output name, if this source reads an earlier step's output.
+    pub fn made(&self) -> Option<&str> {
+        match self {
+            Self::Made(name) | Self::MadeFrame { name, .. } => Some(name.as_str()),
+            Self::File(_) | Self::FileFrame { .. } => None,
+        }
+    }
+
+    /// Explicit frame anchor (`@0f`, `@first`, `@1.5s`, `@last`), if specified.
+    pub fn anchor(&self) -> Option<FrameAnchor> {
+        match self {
+            Self::FileFrame { at, .. } | Self::MadeFrame { at, .. } => Some(*at),
+            Self::File(_) | Self::Made(_) => None,
         }
     }
 }
@@ -217,11 +327,43 @@ impl Ask {
             more: BTreeMap::new(),
             out: OUT.to_owned(),
         };
-        let source = |value: &str| match whole(value) {
-            Some(name) if made.contains(&name) => Ok(Source::Made(name)),
-            Some(name) => Err(format!("no step before this one makes `{{{name}}}`")),
-            None if value.is_empty() => Err("a file's name is empty".to_owned()),
-            None => Ok(Source::File(value.to_owned())),
+        let parse_source = |value: &str, allow_anchor: bool| -> Result<Source, String> {
+            let (base, anchor) = match value.rsplit_once('@') {
+                Some((head, tail))
+                    if !tail.is_empty()
+                        && !tail.contains('/')
+                        && !tail.contains('\\')
+                        && (whole(head).is_some()
+                            || is_video_path(head)
+                            || FrameAnchor::parse(tail).is_some()) =>
+                {
+                    let Some(parsed) = FrameAnchor::parse(tail) else {
+                        return Err(format!(
+                            "`@{tail}` is not a frame anchor: use `@first`, `@last`, `@<frame>f` (such as `@0f`), or `@<seconds>s`"
+                        ));
+                    };
+                    if !allow_anchor {
+                        return Err(format!(
+                            "`{value}` has a frame anchor `@{tail}`, which is only for still-frame inputs (`first=`, `last=`, `ref=`)"
+                        ));
+                    }
+                    (head, Some(parsed))
+                }
+                _ => (value, None),
+            };
+            match (whole(base), anchor) {
+                (Some(name), None) if made.contains(&name) => Ok(Source::Made(name)),
+                (Some(name), Some(at)) if made.contains(&name) => {
+                    Ok(Source::MadeFrame { name, at })
+                }
+                (Some(name), _) => Err(format!("no step before this one makes `{{{name}}}`")),
+                (None, _) if base.is_empty() => Err("a file's name is empty".to_owned()),
+                (None, None) => Ok(Source::File(base.to_owned())),
+                (None, Some(at)) => Ok(Source::FileFrame {
+                    file: base.to_owned(),
+                    at,
+                }),
+            }
         };
         // A name that holds one value, given twice, would keep the last and drop the first
         // unsaid: `out={lens.txt} out={out}` made no lens. Those that hold a list may repeat.
@@ -247,23 +389,23 @@ impl Ask {
             match key {
                 "model" => ask.model = value.to_owned(),
                 "prompt" => ask.prompt = value.to_owned(),
-                "guide" => ask.guide = Some(source(value)?),
+                "guide" => ask.guide = Some(parse_source(value, false)?),
                 named if named.strip_prefix("guide_").is_some_and(names_a_guide) => {
                     let name = named["guide_".len()..].to_owned();
                     if ask.guides.iter().any(|(given, _)| *given == name) {
                         return Err(format!("`{named}=` is given twice"));
                     }
-                    ask.guides.push((name, source(value)?));
+                    ask.guides.push((name, parse_source(value, false)?));
                 }
-                "first" => ask.first = Some(source(value)?),
-                "last" => ask.last = Some(source(value)?),
+                "first" => ask.first = Some(parse_source(value, true)?),
+                "last" => ask.last = Some(parse_source(value, true)?),
                 // A model is handed what Kerf renders, never a graph of its own to run.
                 "workflow" => {
                     return Err(
                         "`workflow=` is no longer read: a model takes what the steps render and what the line says, and how it runs is its own".to_owned(),
                     )
                 }
-                "ref" => ask.references.push(source(value)?),
+                "ref" => ask.references.push(parse_source(value, true)?),
                 "from" => {
                     ask.from = Some(
                         value
@@ -502,7 +644,7 @@ pub enum Named {
 pub const VERBS: [&str; 3] = ["render", "generate", "join"];
 
 /// How each kind of step is written, for an error that says so.
-pub const SHAPES: &str = "`render <sequence> {name} [size=WxH] [rate=<fps>] [pass=ids|depth|relative|normals|motion] [matte=<clip>] [only=filmed] [from=<seconds>] [seconds=<seconds>]`, `generate model=<name> prompt=\"…\" …`, or `join {part} {part} … {name} [lap=<frames>]`";
+pub const SHAPES: &str = "`render <sequence> {name} [size=WxH] [rate=<fps>] [pass=ids|depth|relative|normals|motion|clay] [matte=<clip>] [only=filmed] [from=<seconds>] [seconds=<seconds>]`, `generate model=<name> prompt=\"…\" …`, or `join {part} {part} … {name} [lap=<frames>]`";
 
 impl Step {
     /// Read a step from its words, the first of which says what it is: `render`,
@@ -626,10 +768,7 @@ impl Step {
             Self::Join { .. } => Vec::new(),
             Self::Generate(ask) => ask
                 .sources()
-                .filter_map(|source| match source {
-                    Source::File(file) => Some((Named::File, file.as_str())),
-                    Source::Made(_) => None,
-                })
+                .filter_map(|source| source.file().map(|file| (Named::File, file)))
                 .chain(
                     ask.signals
                         .iter()
@@ -676,7 +815,7 @@ impl Step {
                     .chain(last.iter_mut())
                     .chain(references.iter_mut());
                 for source in sources {
-                    if let Source::File(file) = source {
+                    if let Some(file) = source.file_mut() {
                         one(Named::File, file);
                     }
                 }
@@ -692,13 +831,7 @@ impl Step {
         match self {
             Self::Render { .. } => Vec::new(),
             Self::Join { parts, .. } => parts.iter().map(String::as_str).collect(),
-            Self::Generate(ask) => ask
-                .sources()
-                .filter_map(|source| match source {
-                    Source::Made(name) => Some(name.as_str()),
-                    Source::File(_) => None,
-                })
-                .collect(),
+            Self::Generate(ask) => ask.sources().filter_map(Source::made).collect(),
         }
     }
 }
@@ -832,7 +965,7 @@ fn drawn_at(words: &[String]) -> Result<Drawn, String> {
             Some(("pass", value)) => {
                 pass = Pass::parse(value).ok_or_else(|| {
                     format!(
-                        "`pass={value}` is not a pass Kerf draws: `ids`, which clip each pixel is of, `depth`, how near it is, `relative`, the same stretched to each frame's own nearest and farthest, `normals`, which way it faces, or `motion`, how far it goes by the next frame"
+                        "`pass={value}` is not a pass Kerf draws: `ids`, which clip each pixel is of, `depth`, how near it is, `relative`, the same stretched to each frame's own nearest and farthest, `normals`, which way it faces, `motion`, how far it goes by the next frame, or `clay`, untextured grey studio-shaded proxy geometry"
                     )
                 })?;
             }
@@ -847,7 +980,7 @@ fn drawn_at(words: &[String]) -> Result<Drawn, String> {
             Some(("seconds", value)) => seconds = Some(seconds_of("seconds", value, f64::MIN_POSITIVE)?),
             _ => {
                 return Err(format!(
-                    "`{word}` is not something `render` takes; after the file it makes come `size=WxH`, `rate=<fps>`, `pass=ids|depth|relative|normals|motion`, `matte=<clip>`, `only=filmed`, and the part of the sequence, `from=<seconds>` and `seconds=<seconds>`"
+                    "`{word}` is not something `render` takes; after the file it makes come `size=WxH`, `rate=<fps>`, `pass=ids|depth|relative|normals|motion|clay`, `matte=<clip>`, `only=filmed`, and the part of the sequence, `from=<seconds>` and `seconds=<seconds>`"
                 ))
             }
         }
@@ -1015,11 +1148,51 @@ mod tests {
             .collect();
         assert_eq!(only, [true, false]);
         // Every pass is read by its name and written by it.
-        for pass in ["ids", "depth", "relative", "normals", "motion"] {
+        for pass in ["ids", "depth", "relative", "normals", "motion", "clay"] {
             let named = format!("pass={pass}");
             let line = ["render", "s2", "{pass.mp4}", named.as_str()];
             assert_eq!(read(&[&line]).unwrap()[0].words(), words(&line));
         }
+        // Frame anchors round-trip cleanly on first=, last=, and ref=, and are rejected on guide=.
+        let anchored = read(&[
+            &["render", "s2", "{guide.mp4}", "pass=clay"],
+            &[
+                "generate",
+                "model=solar",
+                "prompt=a car",
+                "guide={guide.mp4}",
+                "first=footage/car.mp4@0f",
+                "last=footage/car.mp4@last",
+                "ref=footage/car.mp4@24f",
+                "ref=footage/car.mp4@1.5s",
+                "ref={guide.mp4}@first",
+            ],
+        ])
+        .unwrap();
+        assert_eq!(
+            anchored[1].words(),
+            words(&[
+                "generate",
+                "model=solar",
+                "prompt=a car",
+                "guide={guide.mp4}",
+                "first=footage/car.mp4@0f",
+                "last=footage/car.mp4@last",
+                "ref=footage/car.mp4@24f",
+                "ref=footage/car.mp4@1.5s",
+                "ref={guide.mp4}@first",
+            ])
+        );
+        assert_eq!(anchored[1].reads(), ["guide.mp4", "guide.mp4"]);
+        let bad_guide_anchor =
+            read(&[&["generate", "model=solar", "guide=footage/car.mp4@0f"]]).unwrap_err();
+        assert!(
+            bad_guide_anchor.contains("frame anchor"),
+            "{bad_guide_anchor}"
+        );
+        let bad_anchor =
+            read(&[&["generate", "model=solar", "first=footage/car.mp4@bogus"]]).unwrap_err();
+        assert!(bad_anchor.contains("@first"), "{bad_anchor}");
         let refused = read(&[&["render", "s2", "{guide.mp4}", "only=sign"]]).unwrap_err();
         assert!(refused.contains("`only=filmed`"), "{refused}");
     }

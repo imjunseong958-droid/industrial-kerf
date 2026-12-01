@@ -18,6 +18,7 @@ pub mod eye;
 pub mod follows;
 pub mod loudness;
 pub mod placed;
+pub mod proxy;
 pub mod qc;
 pub mod shows;
 pub mod stands;

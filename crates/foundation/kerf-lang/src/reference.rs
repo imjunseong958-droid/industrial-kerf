@@ -104,8 +104,8 @@ picture cut; a blade or roll where all it cuts are quiet.
 intersect, difference), with the shape's own numbers and `x`, `y`, `rotation`.
 
 A media Kerf or a model makes has its steps under its line, written by `step` lines after `media add`: `render <sequence> {name}
-[size=WxH] [rate=<fps>] [pass=ids|depth|relative|normals|motion] [matte=<clip>] [only=filmed]` (Kerf draws a sequence as a guide, no sound, at a model's
-size and rate; `pass=depth` is how near each pixel is, `pass=ids` each clip in a flat color), `generate model=<name> prompt="…" [guide=|guide_<name>=|first=|last=|ref=<file>]
+[size=WxH] [rate=<fps>] [pass=ids|depth|relative|normals|motion|clay] [matte=<clip>] [only=filmed]` (Kerf draws a guide, no sound, at a model's
+size and rate; `pass=depth`, `ids`, `clay`), `generate model=<name> prompt="…" [guide=|guide_<name>=|first=|last=|ref=<file>[@first|@last|@<n>f|@<s>s]]
 [signal=<clip>] [moves=<clip>] [cast=<name>] [style=<name>] [seconds=<n>] [size=WxH] [seed=<n>] [out={name}]`, or `join {part} … {name}`. `cast=`/`style=` name
 one of `look`'s `cast`/`styles`. A guide says where, the prompts what (a clip's too), and a signal when: a `gen=signal@1`
 clip whose `value={0f:0 12f:1}` the model is handed by frame; `moves=` hands it a clip's box a frame. `{out}` is the media's file, the last

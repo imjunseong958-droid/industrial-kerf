@@ -5741,3 +5741,194 @@ fn tools_tolerate_null_optional_fields_and_single_string_lists() {
     assert_eq!(edited["status"], "awaiting_review", "{edited}");
     assert!(edited["scopes"].is_array(), "{edited}");
 }
+
+#[test]
+fn proxy_look_measures_coverage_refs_fits_and_writes_trust_video() {
+    let dir = TempDir::new().unwrap();
+
+    // Render a ground-truth binary matte video (`matte.mp4`) from a white box at the target car
+    // pose via Kerf's own renderer so `proxy.fit` has to recover `(x, y, z, scale, rotate_y)`.
+    let truth_doc = "kerf 1\n\
+        project name=\"truth\"\n\
+        media m_matte path=\"matte.mp4\" rate=16 dur=16f video=320x180\n  \
+          render s1 {out} size=320x180 rate=16\n\
+        sequence s1 rate=16 size=320x180 audio=48000\n  \
+          track V1 video\n    \
+            clip car gen=mesh@1 at=0f dur=16f\n      \
+              set kind=box width=0.7 height=0.35 length=0.4 color=#ffffff x=0.14 y=-0.04 z=2.2 scale=1.12 rotate_y=18\n";
+    let truth_proj = kerf_lang::parse_document(truth_doc, kerf_model::Catalog::builtin())
+        .unwrap()
+        .project;
+    let empty_gen = kerf_generate::Generator::read(&dir.path().join("no_models.json")).unwrap();
+    let plan = kerf_engine::recipe::plan(&truth_proj, dir.path(), "m_matte", &empty_gen).unwrap();
+    let made = kerf_engine::recipe::make(
+        &truth_proj,
+        dir.path(),
+        &plan,
+        &empty_gen,
+        &kerf_engine::CancellationToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    std::fs::copy(dir.path().join(&made.stored), dir.path().join("matte.mp4")).unwrap();
+
+    // Project with coarsely misplaced car + orbiting camera so `refs` sees multiple viewpoints.
+    std::fs::write(
+        dir.path().join("project.kerf"),
+        "kerf 1\n\
+         project name=\"proxy-mcp\"\n\
+         sequence s1 rate=16 size=320x180 audio=48000\n  \
+           track V1 video\n    \
+             clip floor gen=solid@1 at=0f dur=16f\n      \
+               set color=#333333 three_d=true rotate_x=-86 y=0.65 z=3 scale=14\n  \
+           track V2 video\n    \
+             clip car gen=mesh@1 at=0f dur=16f\n      \
+               set kind=box width=0.7 height=0.35 length=0.4 color=#cc3030 x=-0.10 y=0.12 z=3.0 scale=0.80 rotate_y=0\n",
+    )
+    .unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+    router.set_permissions(Some(kerf_mcp::permissions::Permissions {
+        mode: kerf_mcp::permissions::Mode::Auto,
+        ..kerf_mcp::permissions::Permissions::default()
+    }));
+
+    // 1. Novel-view coverage probe.
+    let cov = ok(
+        &router,
+        "look",
+        json!({"proxy": {"coverage": true, "focusDepth": 2.2}}),
+    );
+    assert_eq!(
+        cov["coverage"]["views"].as_array().unwrap().len(),
+        5,
+        "{cov}"
+    );
+    assert!(
+        cov["coverage"]["minCovered"].as_f64().unwrap() > 0.1,
+        "{cov}"
+    );
+
+    // 2. Silhouette IoU before fitting.
+    let sil = ok(
+        &router,
+        "look",
+        json!({"proxy": {"matte": "matte.mp4", "clips": ["car"]}}),
+    );
+    let initial_iou = sil["silhouette"]["meanIou"].as_f64().unwrap();
+    assert!(initial_iou < 0.35, "expected poor initial IoU: {sil}");
+
+    // 3. Bilevel continuous pose/scale fit + apply emitted script.
+    let fit = ok(
+        &router,
+        "look",
+        json!({"proxy": {"fit": "car", "matte": "matte.mp4", "frames": 3}}),
+    );
+    let after_iou = fit["fit"]["after"]["meanIou"].as_f64().unwrap();
+    assert!(
+        after_iou > initial_iou + 0.45 && after_iou > 0.80,
+        "bilevel fit should recover tight IoU: {fit}"
+    );
+    let script = fit["fit"]["script"].as_str().unwrap();
+    let applied = ok(&router, "edit", json!({"script": script}));
+    assert_eq!(applied["status"], "accepted", "{applied}");
+
+    // 4. Submodular multi-view reference selection + recipeArgs formatting.
+    let refs = ok(
+        &router,
+        "look",
+        json!({"proxy": {"refs": 4, "clips": ["car"], "media": "footage/car.mp4"}}),
+    );
+    let frames = refs["refs"]["frames"].as_array().unwrap();
+    assert_eq!(frames[0].as_i64(), Some(0), "{refs}");
+    let recipe_args = refs["refs"]["recipeArgs"].as_str().unwrap();
+    assert!(
+        recipe_args.starts_with("first=footage/car.mp4@0f")
+            && recipe_args.contains("ref=footage/car.mp4@"),
+        "{recipe_args}"
+    );
+
+    // 5. Epistemic precision trust video generation.
+    let trust = ok(
+        &router,
+        "look",
+        json!({"proxy": {"matte": "matte.mp4", "clips": ["car"], "trustOut": "guides/trust.mp4"}}),
+    );
+    let trust_file = dir.path().join("guides/trust.mp4");
+    assert!(trust_file.is_file(), "trust video not written: {trust}");
+    assert!(
+        std::fs::metadata(&trust_file).unwrap().len() > 200,
+        "trust video unexpectedly tiny"
+    );
+    assert!(
+        trust["trust"]["confirmedShare"].as_f64().unwrap() > 0.01,
+        "{trust}"
+    );
+}
+
+#[test]
+fn direct_camera_path_anchors_frame0_and_cbf_separates_crossing_actors() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("project.kerf"),
+        "kerf 1\n\
+         project name=\"proxy-direct\"\n\
+         sequence s1 rate=24 size=320x180 audio=48000\n  \
+           track V1 video\n    \
+             clip a1 gen=mesh@1 at=0f dur=24f\n      \
+               set kind=cylinder width=0.3 height=0.8 length=0.3 x={0f:-0.5 24f:0.5} y=0 z=2.0\n  \
+           track V2 video\n    \
+             clip a2 gen=mesh@1 at=0f dur=24f\n      \
+               set kind=cylinder width=0.3 height=0.8 length=0.3 x={0f:0.5 24f:-0.5} y=0 z=2.0\n  \
+           track V3 video\n    \
+             clip cam gen=camera@1 at=0f dur=24f\n      \
+               set x=0.15 y=-0.1 z=0.4 pan=12 tilt=-5 roll=0 fov=42\n",
+    )
+    .unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+    router.set_permissions(Some(kerf_mcp::permissions::Permissions {
+        mode: kerf_mcp::permissions::Mode::Auto,
+        ..kerf_mcp::permissions::Permissions::default()
+    }));
+
+    // 1. Frame-0-anchored orbit camera path preserves exact Frame 0 pose.
+    let cam = ok(
+        &router,
+        "look",
+        json!({"direct": {"cameraPath": "orbit", "degrees": 60.0, "focusDepth": 2.0}}),
+    );
+    assert_eq!(cam["anchoredAtFrame0"], true, "{cam}");
+    assert_eq!(cam["frame0Pose"]["x"], 0.15, "{cam}");
+    assert_eq!(cam["frame0Pose"]["pan"], 12.0, "{cam}");
+    let cam_script = cam["script"].as_str().unwrap();
+    assert!(cam_script.contains("geodesic=true"), "{cam_script}");
+    assert!(cam_script.contains("0f:0.15"), "{cam_script}");
+    assert!(cam_script.contains("0f:12"), "{cam_script}");
+    let cam_edit = ok(&router, "edit", json!({"script": cam_script}));
+    assert_eq!(cam_edit["status"], "accepted", "{cam_edit}");
+    assert_eq!(cam_edit["check"]["valid"], true, "{cam_edit}");
+
+    // 2. CBF multi-actor collision avoidance eliminates crossing penetration while keeping Frame 0 locked.
+    let sep = ok(
+        &router,
+        "look",
+        json!({"direct": {"separate": ["a1", "a2"], "radius": 0.25, "margin": 0.05}}),
+    );
+    assert!(
+        sep["minClearanceBefore"].as_f64().unwrap() < -0.35,
+        "expected nominal crossing overlap: {sep}"
+    );
+    assert!(
+        sep["minClearanceAfter"].as_f64().unwrap() >= -1e-3,
+        "CBF must guarantee non-penetration: {sep}"
+    );
+    let sep_script = sep["script"].as_str().unwrap();
+    assert!(
+        sep_script.contains("0f:-0.5") && sep_script.contains("0f:0.5"),
+        "{sep_script}"
+    );
+    let sep_edit = ok(&router, "edit", json!({"script": sep_script}));
+    assert_eq!(sep_edit["status"], "accepted", "{sep_edit}");
+    assert_eq!(sep_edit["check"]["valid"], true, "{sep_edit}");
+}

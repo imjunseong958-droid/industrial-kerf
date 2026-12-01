@@ -1587,7 +1587,22 @@ fn builtin_catalog() -> Catalog {
             P::number("seconds", 0.0)
                 .doc("How far into it, in place of the clip's time."),
         )
-        .param(P::toggle("loop", true)),
+        .param(P::toggle("loop", true))
+        .param(
+            P::choice("past_end", &["default", "loop", "hold", "extrapolate", "rest"])
+                .doc("Past end: `extrapolate` continues velocity, `rest` decelerates."),
+        )
+        .param(
+            P::text("parts", "").doc(
+                "Per-part speeds (`arms=0.5 legs=1.5 turn=0`, groups or node names); foot-grounded SE(3) root.",
+            ),
+        )
+        .param(P::text("morphs", "").doc("Morph target weights (`name=1` or `0=0.8`), scaled by `morph_weight`."))
+        .param(
+            P::number("morph_weight", 1.0)
+                .range(-4.0, 4.0)
+                .doc("Animatable scale on `morphs`."),
+        ),
         FxDef::new(
             "null",
             FxKind::Generator,

@@ -1676,6 +1676,7 @@ fn textured_and_colored_gltfs_match_cpu_on_gpu_and_share_multi_aov_bins() {
         ("Depth", Pass::Depth),
         ("Normals", Pass::Normals),
         ("Motion", Pass::Motion),
+        ("Clay", Pass::Clay),
     ];
     let gpu_comps: Vec<Compositor> = passes
         .iter()
@@ -1702,4 +1703,193 @@ fn textured_and_colored_gltfs_match_cpu_on_gpu_and_share_multi_aov_bins() {
             over2 * 100.0
         );
     }
+}
+
+/// Build a minimal valid animated glTF (embedded base64 buffer) with:
+/// - `Root` node translating along +X (`0 -> 2.0` over `1.0s`) and turning +90° around Y
+/// - `Arm_L` child node (small box offset left) oscillating along +Y over `1.0s`
+/// - Named morph target `"squash"` that flattens Y by 50% and widens X by 40%
+fn write_rigged_test_gltf(path: &std::path::Path) {
+    // Unit cube vertices (8 corners) and 12 triangles (36 indices).
+    let positions: [[f32; 3]; 8] = [
+        [-0.2, -0.2, -0.2],
+        [0.2, -0.2, -0.2],
+        [0.2, 0.2, -0.2],
+        [-0.2, 0.2, -0.2],
+        [-0.2, -0.2, 0.2],
+        [0.2, -0.2, 0.2],
+        [0.2, 0.2, 0.2],
+        [-0.2, 0.2, 0.2],
+    ];
+    // Morph target "squash": flatten Y by 50%, widen X by 40%.
+    let squash: [[f32; 3]; 8] = positions.map(|[x, y, z]| [x * 0.4, -y * 0.5, z * 0.2]);
+    let indices: [u16; 36] = [
+        0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6, 0, 4, 5, 0, 5, 1, 2, 6, 7, 2, 7, 3, 0, 3, 7, 0, 7, 4,
+        1, 5, 6, 1, 6, 2,
+    ];
+    let times: [f32; 2] = [0.0, 1.0];
+    let root_trans: [[f32; 3]; 2] = [[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]];
+    // Root rotates 90 degrees around Y: q(0) = [0,0,0,1], q(1) = [0, sin(45°), 0, cos(45°)].
+    let s45 = std::f32::consts::FRAC_1_SQRT_2;
+    let root_rot: [[f32; 4]; 2] = [[0.0, 0.0, 0.0, 1.0], [0.0, s45, 0.0, s45]];
+    let arm_trans: [[f32; 3]; 2] = [[-0.45, 0.0, 0.0], [-0.45, 0.55, 0.0]];
+
+    let mut bin = Vec::new();
+    let push_f32 = |buf: &mut Vec<u8>, vals: &[f32]| -> (usize, usize) {
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+        let off = buf.len();
+        for v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        (off, buf.len() - off)
+    };
+    let push_u16 = |buf: &mut Vec<u8>, vals: &[u16]| -> (usize, usize) {
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+        let off = buf.len();
+        for v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        (off, buf.len() - off)
+    };
+    let pos_flat: Vec<f32> = positions.into_iter().flatten().collect();
+    let sq_flat: Vec<f32> = squash.into_iter().flatten().collect();
+    let rt_flat: Vec<f32> = root_trans.into_iter().flatten().collect();
+    let rr_flat: Vec<f32> = root_rot.into_iter().flatten().collect();
+    let at_flat: Vec<f32> = arm_trans.into_iter().flatten().collect();
+
+    let (pos_off, pos_len) = push_f32(&mut bin, &pos_flat);
+    let (sq_off, sq_len) = push_f32(&mut bin, &sq_flat);
+    let (idx_off, idx_len) = push_u16(&mut bin, &indices);
+    let (t_off, t_len) = push_f32(&mut bin, &times);
+    let (rt_off, rt_len) = push_f32(&mut bin, &rt_flat);
+    let (rr_off, rr_len) = push_f32(&mut bin, &rr_flat);
+    let (at_off, at_len) = push_f32(&mut bin, &at_flat);
+
+    let bin_path = path.with_extension("bin");
+    std::fs::write(&bin_path, &bin).unwrap();
+    let bin_name = bin_path.file_name().unwrap().to_string_lossy().into_owned();
+    let gltf = serde_json::json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [
+            {"name": "Root", "mesh": 0, "children": [1], "translation": [0.0, 0.0, 0.0]},
+            {"name": "Arm_L", "mesh": 0, "translation": [-0.45, 0.0, 0.0]}
+        ],
+        "meshes": [{
+            "extras": {"targetNames": ["squash"]},
+            "primitives": [{
+                "attributes": {"POSITION": 0},
+                "indices": 2,
+                "targets": [{"POSITION": 1}]
+            }]
+        }],
+        "animations": [{
+            "name": "Walk",
+            "samplers": [
+                {"input": 3, "output": 4, "interpolation": "LINEAR"},
+                {"input": 3, "output": 5, "interpolation": "LINEAR"},
+                {"input": 3, "output": 6, "interpolation": "LINEAR"}
+            ],
+            "channels": [
+                {"sampler": 0, "target": {"node": 0, "path": "translation"}},
+                {"sampler": 1, "target": {"node": 0, "path": "rotation"}},
+                {"sampler": 2, "target": {"node": 1, "path": "translation"}}
+            ]
+        }],
+        "buffers": [{"uri": bin_name, "byteLength": bin.len()}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": pos_off, "byteLength": pos_len},
+            {"buffer": 0, "byteOffset": sq_off, "byteLength": sq_len},
+            {"buffer": 0, "byteOffset": idx_off, "byteLength": idx_len},
+            {"buffer": 0, "byteOffset": t_off, "byteLength": t_len},
+            {"buffer": 0, "byteOffset": rt_off, "byteLength": rt_len},
+            {"buffer": 0, "byteOffset": rr_off, "byteLength": rr_len},
+            {"buffer": 0, "byteOffset": at_off, "byteLength": at_len}
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 8, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5126, "count": 8, "type": "VEC3"},
+            {"bufferView": 2, "componentType": 5123, "count": 36, "type": "SCALAR"},
+            {"bufferView": 3, "componentType": 5126, "count": 2, "type": "SCALAR"},
+            {"bufferView": 4, "componentType": 5126, "count": 2, "type": "VEC3"},
+            {"bufferView": 5, "componentType": 5126, "count": 2, "type": "VEC4"},
+            {"bufferView": 6, "componentType": 5126, "count": 2, "type": "VEC3"}
+        ]
+    });
+    std::fs::write(path, serde_json::to_vec(&gltf).unwrap()).unwrap();
+}
+
+#[test]
+fn mesh_4d_controls_retime_parts_extrapolate_morph_and_report_health() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rigged.gltf");
+    write_rigged_test_gltf(&path);
+    let file = path.display();
+
+    // 1. Inspect bones, morph targets, and motion health via Compositor::mesh_file.
+    let base_doc = format!(
+        "  track V1 video\n    clip actor gen=mesh@1 at=0f dur=72f\n      set file=\"{file}\" height=0.4 z=2.0 animation=\"Walk\"\n"
+    );
+    let comp = compositor(&base_doc, Pass::Picture);
+    let info = comp.mesh_file("actor").expect("mesh_file");
+    assert_eq!(info.bones, vec!["Root", "Arm_L"]);
+    assert_eq!(info.morph_targets, vec!["squash"]);
+    let health = info.motion_health.expect("motion_health");
+    assert!(health.bones_checked >= 1);
+
+    // 2. Per-part freeze (`arms=0`) keeps Arm_L lower than unedited Walk at t=0.75s (frame 18).
+    let frozen_arms_doc = format!(
+        "  track V1 video\n    clip actor gen=mesh@1 at=0f dur=72f\n      set file=\"{file}\" height=0.4 z=2.0 animation=\"Walk\" parts=\"arms=0\"\n"
+    );
+    let full_18 = frame_at(&base_doc, Pass::Picture, 18);
+    let frozen_18 = frame_at(&frozen_arms_doc, Pass::Picture, 18);
+    assert_ne!(
+        reach(&full_18),
+        reach(&frozen_18),
+        "freezing arms=0 must change silhouette compared to full animation"
+    );
+    // In glTF Y-up -> Kerf Y-down, moving Arm_L up (+Y) makes top edge smaller (higher on screen).
+    assert!(
+        reach(&full_18)[1] < reach(&frozen_18)[1],
+        "animated arm should reach higher on screen than frozen arm: full={:?} frozen={:?}",
+        reach(&full_18),
+        reach(&frozen_18)
+    );
+
+    // 3. `past_end=extrapolate` continues moving past t=1.0s (frame 36) whereas `past_end=hold` stops.
+    let hold_doc = format!(
+        "  track V1 video\n    clip actor gen=mesh@1 at=0f dur=72f\n      set file=\"{file}\" height=0.4 z=2.5 animation=\"Walk\" past_end=hold parts=\"turn=0\"\n"
+    );
+    let extrap_doc = format!(
+        "  track V1 video\n    clip actor gen=mesh@1 at=0f dur=72f\n      set file=\"{file}\" height=0.4 z=2.5 animation=\"Walk\" past_end=extrapolate parts=\"turn=0\"\n"
+    );
+    let hold_36 = reach(&frame_at(&hold_doc, Pass::Picture, 36));
+    let extrap_36 = reach(&frame_at(&extrap_doc, Pass::Picture, 36));
+    assert!(
+        extrap_36[2] > hold_36[2] + 5,
+        "extrapolate must continue advancing right past animation end: hold={hold_36:?} extrap={extrap_36:?}"
+    );
+
+    // 4. Keyframeable morph target override (`morphs="squash=1.0"` + `morph_weight=1.0` vs `0.0`).
+    let rest_morph_doc = format!(
+        "  track V1 video\n    clip actor gen=mesh@1 at=0f dur=24f\n      set file=\"{file}\" height=0.5 z=1.5 morphs=\"squash=1.0\" morph_weight=0\n"
+    );
+    let full_morph_doc = format!(
+        "  track V1 video\n    clip actor gen=mesh@1 at=0f dur=24f\n      set file=\"{file}\" height=0.5 z=1.5 morphs=\"squash=1.0\" morph_weight=1\n"
+    );
+    let rest_box = reach(&frame_at(&rest_morph_doc, Pass::Picture, 0));
+    let squash_box = reach(&frame_at(&full_morph_doc, Pass::Picture, 0));
+    let rest_w = rest_box[2] - rest_box[0];
+    let rest_h = rest_box[3] - rest_box[1];
+    let sq_w = squash_box[2] - squash_box[0];
+    let sq_h = squash_box[3] - squash_box[1];
+    assert!(
+        sq_w > rest_w && sq_h < rest_h,
+        "squash morph must widen and flatten the mesh: rest=({rest_w}x{rest_h}) squash=({sq_w}x{sq_h})"
+    );
 }

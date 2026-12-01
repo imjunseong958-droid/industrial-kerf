@@ -485,6 +485,8 @@ pub enum GuideMode {
         next_near: f32,
         most_motion: f32,
     },
+    /// Untextured neutral grey studio-shaded proxy clay pass (Workbench clay).
+    Clay,
 }
 
 /// One stackless BVH node in a GPU [`MeshCaster`], in eye-relative coordinates.
@@ -1595,6 +1597,7 @@ impl Frame<'_> {
                     most_motion,
                     false,
                 ),
+                GuideMode::Clay => (4u32, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, false),
             };
         let mut uniforms = Vec::with_capacity(112);
         push_whole(

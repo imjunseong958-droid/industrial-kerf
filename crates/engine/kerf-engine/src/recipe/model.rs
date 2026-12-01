@@ -185,8 +185,8 @@ pub(crate) fn request(
 ) -> Result<GenerateRequest> {
     let place = |source: &Source| -> Result<String> {
         Ok(match source {
-            Source::File(named) => file(named)?,
-            Source::Made(name) => made(name),
+            Source::File(named) | Source::FileFrame { file: named, .. } => file(named)?,
+            Source::Made(name) | Source::MadeFrame { name, .. } => made(name),
         }
         .to_string_lossy()
         .into_owned())

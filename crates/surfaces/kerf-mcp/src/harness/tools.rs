@@ -36,6 +36,8 @@ With `follows`, how a take's depth read back holds beside the guide a sequence d
 With `signal`, the keys of a signal clip from the onsets of a sound on the timeline, so that what a model is told happens on its beats. \
 With `shows` and `at`, what shows of each clip on those frames, read from the frame and not from the document: where each is, what hides it, and what has left the frame. Read it of a scene in depth before a making is asked for. \
 With `stands`, what each clip in depth stands on, measured in the scene and not on a frame: which floats over the floor and by how much, which is sunk in it, which goes through another, and the line that sets it down. Place a thing roughly, read this, and run the line. \
+With `proxy`, 4D proxy-scene tools: silhouette IoU & Chamfer against a source matte (`matte`), novel-view 3D set coverage (`coverage`), Bilevel continuous 3D pose/scale fitting (`fit` + `matte`), submodular multi-view reference selection (`refs` + `media` returning `first=...@0f ref=...@Nf`), and epistemic conditioning trust video (`trustOut`). \
+With `direct`, inverse physics launch velocity (`clip`+`target`+`at`), smooth $SE(3)$ tracking cameras (`follow`), Frame-0-anchored camera moves (`cameraPath`: `orbit`/`crane`/`whip`), and CBF multi-actor collision avoidance (`separate`). \
 With `graph`, a media its steps make as the graph the person sees of it in the editor: its steps and what each reads, wired, with what would refuse its making. With `takes`, each take of a shot held to its guide by where its subject is, to choose among them by. What they can see and set there you can: read the graph before you change a shot, and say what you changed by its nodes. \
 With `proposal` it shows what a pending proposal would make: its document, \
 what it would have made (`toMake`), its frames, and what it says.
@@ -344,8 +346,10 @@ pub(super) struct LookInput {
     pub(super) graph: Option<String>,
     /// A media its steps make: each of its `takes` held to its guide by where its subjects are, the clips its `generate` step names with `moves=`, with no model run. For each take, `overlap`, from 0 to 1, how much of where it has the subject and where the guide asked for it is the same over every frame the guide shows it on, and under `clips` the same for each subject with `off`, how far its middle is from where it was asked for in frame heights, `size`, how large beside what was asked, and `frames` of `shown`, how many of the frames the guide shows it on it was followed on: read `overlap` beside that, since a subject followed on few frames says little. `best` is the take that holds best, of more than one. The person sees the same numbers beside each take in the editor's graph. Used alone, or with `proposal`.
     pub(super) takes: Option<String>,
-    /// Inverse physics director for 3D `physics=dynamic|static` clips: pass `clip`, `target` (`[x, y, z]`, `x` in frame widths, `y` and `z` in frame heights), and `at` to solve the exact initial velocity so `clip` arrives at `target` under the sequence's XPBD simulation and return a ready-to-run `set` script; or pass `follow` (with optional `camera`, `offset`, `smoothing`, `fov`, `every`) to plan a smooth gimbal-lock-free $SE(3)$ tracking camera script following a simulated body. Used alone, or with `sequence` or `proposal`.
+    /// Inverse physics director, camera path planner, and CBF multi-actor collision solver: pass `clip`, `target` (`[x, y, z]`, `x` in frame widths, `y` and `z` in frame heights), and `at` to solve exact XPBD launch velocity; or `follow` for an $SE(3)$ tracking camera; or `cameraPath` (`orbit`, `crane`, `whip` with optional `degrees`, `rise`, `focusDepth`, `camera`, `fov`, `every`) for a smooth Frame-0-anchored $SE(3)$ camera move; or `separate` (list of 2+ actor clip ids with optional `radius`, `margin`, `gamma`) for Control Barrier Function collision avoidance returning ready-to-run `set` scripts. Used alone, or with `sequence` or `proposal`.
     pub(super) direct: Option<DirectInput>,
+    /// 4D proxy-scene verification, Bilevel pose/scale fitting, submodular multi-view reference selection, and epistemic conditioning trust map: `matte` (media id or path) + optional `clips` scores silhouette IoU/Chamfer; `coverage: true` (optional `at`, `focusDepth`) probes 3D set coverage from novel viewpoints; `fit` (clip id) + `matte` optimizes `(x, y, z, scale, rotate_y)` numerically and returns a ready-to-run `set` script; `refs` (count K, optional `media`, `clips`) picks the K source frames anchored at Frame 0 maximizing 3D surface-normal visibility coverage and formats `first=...@0f ref=...@Nf`; `trustOut` (relative path) + `matte` writes a greyscale `guide_trust` conditioning map. Used alone, or with `sequence` or `proposal`.
+    pub(super) proxy: Option<ProxyInput>,
     /// Differentiable auto-grade solver (`kerf_kernel::dual::Dual` forward-mode AD + Levenberg-Marquardt): pass `clip` (optional `at`, defaulting to the clip's midpoint) and a reference look via `targetAt` (program position) and/or `targetMedia` (media id) to solve optimal `color.asccdl` parameters (`slope`, `offset`, `power`, `saturation`) and return a ready-to-run `fx <clip> add color.asccdl …` script. Used alone, or with `sequence` or `proposal`.
     #[serde(rename = "matchGrade")]
     pub(super) match_grade: Option<MatchGradeInput>,
@@ -523,12 +527,46 @@ pub(crate) struct DirectInput {
     pub(crate) target: Option<[f64; 3]>,
     pub(crate) at: Option<String>,
     pub(crate) follow: Option<String>,
+    #[serde(rename = "cameraPath")]
+    #[schemars(extend("enum" = ["orbit", "crane", "whip"]))]
+    pub(crate) camera_path: Option<String>,
+    pub(crate) degrees: Option<f64>,
+    pub(crate) rise: Option<f64>,
+    #[serde(rename = "focusDepth")]
+    pub(crate) focus_depth: Option<f64>,
+    #[serde(default)]
+    pub(crate) separate: Vec<String>,
+    pub(crate) radius: Option<f64>,
+    pub(crate) margin: Option<f64>,
+    pub(crate) gamma: Option<f64>,
     pub(crate) camera: Option<String>,
     pub(crate) offset: Option<[f64; 3]>,
     pub(crate) smoothing: Option<f64>,
     pub(crate) fov: Option<f64>,
     #[schemars(range(min = 1))]
     pub(crate) every: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = fields_unsaid)]
+pub(crate) struct ProxyInput {
+    pub(crate) matte: Option<String>,
+    #[serde(default)]
+    pub(crate) clips: Vec<String>,
+    #[serde(default)]
+    pub(crate) coverage: bool,
+    pub(crate) at: Option<String>,
+    #[serde(rename = "focusDepth")]
+    pub(crate) focus_depth: Option<f64>,
+    pub(crate) fit: Option<String>,
+    #[schemars(range(min = 1, max = 24))]
+    pub(crate) frames: Option<usize>,
+    #[schemars(range(min = 1, max = 16))]
+    pub(crate) refs: Option<usize>,
+    pub(crate) media: Option<String>,
+    #[serde(rename = "trustOut")]
+    pub(crate) trust_out: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

@@ -659,6 +659,7 @@ impl Drawing {
             }
             Pass::Depth | Pass::Relative => three_d::mesh::Shade::Near,
             Pass::Normals => three_d::mesh::Shade::Facing,
+            Pass::Clay => three_d::mesh::Shade::Clay,
             Pass::Motion => {
                 next = (
                     three_d::Scene::ahead(sequence, at, self.step, size),

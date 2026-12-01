@@ -85,6 +85,8 @@ pub(in crate::draw) enum Shade<'a> {
     Near,
     /// Colored by the way each place faces, as a normals pass has it.
     Facing,
+    /// Untextured neutral grey studio-shaded clay pass.
+    Clay,
     /// Colored by how far each place goes on the screen in a frame, as a motion pass has it:
     /// to where the scene `0` sees it a frame on, the clip as `1` has it then, by a frame `2`
     /// tall, over `3` seconds (used for exact analytical `screen_velocity` on rigid-body meshes).
@@ -219,17 +221,16 @@ impl Mesh {
     }
 
     /// What was read of a file, about the middle of the box it fills at rest and `height` tall
-    /// there, with `color` where a part has no material: at rest, or as `pose` has it, an
-    /// animation of the file's and how many seconds into it.
+    /// there, with `color` where a part has no material: at rest, or posed under [`super::gltf::PoseControl`].
     fn fitted(
         read: &Arc<super::gltf::Read>,
         height: f64,
         color: [f32; 3],
-        pose: Option<(usize, f64)>,
+        ctrl: Option<&super::gltf::PoseControl>,
     ) -> Self {
         let (middle, _, tall) = fit(read);
-        let (points, normals) = match pose {
-            Some(pose) => read.posed(Some(pose)),
+        let (points, normals) = match ctrl {
+            Some(ctrl) => read.posed_controlled(ctrl),
             None => (read.points.clone(), read.normals.clone()),
         };
         Self {
@@ -278,7 +279,10 @@ impl Mesh {
         if let Some(path) = file_of(clip) {
             // A file that cannot be read was said when the sequence was planned.
             return match loaded(&path) {
-                Ok(read) => Self::fitted(&read, size[1], [r, g, b], pose_of(clip, &read, at)),
+                Ok(read) => {
+                    let ctrl = pose_control(clip, &read, at);
+                    Self::fitted(&read, size[1], [r, g, b], ctrl.as_ref())
+                }
                 Err(_) => Self::new(),
             };
         }
@@ -373,6 +377,7 @@ pub(in crate::draw) fn holds(clip: &Clip) -> std::result::Result<crate::MeshFile
     let path = file_of(clip).ok_or("it is of no file")?;
     let read = loaded(&path).map_err(|why| format!("`{path}` cannot be read: {why}"))?;
     let (_, size, tall) = fit(&read);
+    let playing = animation_of(clip, &read).and_then(|which| which.ok());
     Ok(crate::MeshFile {
         triangles: read.triangles.len(),
         size: size.map(|side| side / tall),
@@ -381,7 +386,7 @@ pub(in crate::draw) fn holds(clip: &Clip) -> std::result::Result<crate::MeshFile
             .iter()
             .map(|animation| (animation.name.clone(), animation.length))
             .collect(),
-        playing: animation_of(clip, &read).and_then(|which| which.ok()),
+        playing,
         cameras: read
             .cameras
             .iter()
@@ -391,6 +396,9 @@ pub(in crate::draw) fn holds(clip: &Clip) -> std::result::Result<crate::MeshFile
                 aspect: camera.aspect,
             })
             .collect(),
+        bones: read.bones(),
+        morph_targets: read.morph_targets(),
+        motion_health: read.motion_health(playing),
     })
 }
 
@@ -523,6 +531,70 @@ fn animation_of(
             _ => format!("has no animation `{name}`: it has {}", has.join(", ")),
         }
     }))
+}
+
+/// Parse space- or comma-separated `name=value` numeric pairs (`arms=0.5 legs=1.5 turn=0`).
+fn parse_kv_pairs(text: &str) -> Vec<(String, f64)> {
+    text.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .filter_map(|token| {
+            let (k, v) = token.split_once('=')?;
+            let k = k.trim();
+            let v: f64 = v.trim().parse().ok()?;
+            (!k.is_empty() && v.is_finite()).then(|| (k.to_owned(), v))
+        })
+        .collect()
+}
+
+/// Full 4D pose control for a `gen=mesh` clip at sequence time `at`: active animation with
+/// unclamped elapsed seconds, `past_end` policy, per-part clock multipliers, and scaled morph
+/// target weight overrides. Returns `None` when the clip plays no animation and overrides no morphs.
+fn pose_control(
+    clip: &Clip,
+    read: &super::gltf::Read,
+    at: Time,
+) -> Option<super::gltf::PoseControl> {
+    let def = Catalog::builtin().fx("mesh");
+    let which = animation_of(clip, read).and_then(std::result::Result::ok);
+    let parts = match generated(def, clip, "parts", at) {
+        Some(Value::Text(text)) if !text.trim().is_empty() => parse_kv_pairs(&text),
+        _ => Vec::new(),
+    };
+    let morph_weight = generated(def, clip, "morph_weight", at)
+        .and_then(|v| v.as_number())
+        .unwrap_or(1.0);
+    let morphs: Vec<(String, f64)> = match generated(def, clip, "morphs", at) {
+        Some(Value::Text(text)) if !text.trim().is_empty() => parse_kv_pairs(&text)
+            .into_iter()
+            .map(|(k, v)| (k, v * morph_weight))
+            .collect(),
+        _ => Vec::new(),
+    };
+    if which.is_none() && morphs.is_empty() {
+        return None;
+    }
+    let raw_seconds = match &clip.content {
+        Content::Generator { params, .. } => match params.get("seconds") {
+            Some(told) => told.value_at(clip.time_at(at)).as_number().unwrap_or(0.0),
+            None => clip.time_at(at).seconds(),
+        },
+        _ => clip.time_at(at).seconds(),
+    };
+    let past_end = match generated(def, clip, "past_end", at) {
+        Some(Value::Enum(mode)) if mode == "loop" => super::gltf::PastEndMode::Loop,
+        Some(Value::Enum(mode)) if mode == "hold" => super::gltf::PastEndMode::Hold,
+        Some(Value::Enum(mode)) if mode == "extrapolate" => super::gltf::PastEndMode::Extrapolate,
+        Some(Value::Enum(mode)) if mode == "rest" => super::gltf::PastEndMode::Rest,
+        _ => match generated(def, clip, "loop", at) {
+            Some(Value::Bool(false)) => super::gltf::PastEndMode::Hold,
+            _ => super::gltf::PastEndMode::Loop,
+        },
+    };
+    Some(super::gltf::PoseControl {
+        animation: which.map(|idx| (idx, raw_seconds)),
+        past_end,
+        parts,
+        morphs,
+    })
 }
 
 /// The animation of its file a `gen=mesh` clip plays, and how many seconds into it the clip is
@@ -1563,7 +1635,7 @@ pub(in crate::draw) fn draw(
                 motion_color(moved.unwrap_or((0.0, 0.0)), *height)
             }
             Shade::Near => [kerf_draw::color::to_linear(scene.nearness(f64::from(ahead))); 3],
-            Shade::Facing => {
+            Shade::Facing | Shade::Clay => {
                 let corners = mesh.triangles[triangle as usize];
                 let shares = [
                     f64::from(of[0]),
@@ -1577,7 +1649,11 @@ pub(in crate::draw) fn draw(
                     }
                     sum
                 };
-                scene.facing(mixed(&points), unit(mixed(&normals)))
+                if matches!(shade, Shade::Clay) {
+                    scene.clay(mixed(&points), unit(mixed(&normals)))
+                } else {
+                    scene.facing(mixed(&points), unit(mixed(&normals)))
+                }
             }
             Shade::Lit(receiver) => {
                 let corners = mesh.triangles[triangle as usize];
@@ -1644,7 +1720,7 @@ pub(in crate::draw) fn draw(
                     depth[x] = depth[x].min(ahead);
                     // Its own colors change within a pixel, and are read at each place.
                     let once = match shade {
-                        Shade::Near | Shade::Facing | Shade::Moving(..) => false,
+                        Shade::Near | Shade::Facing | Shade::Clay | Shade::Moving(..) => false,
                         Shade::Flat(_) => true,
                         Shade::Lit(_) => !mesh.part_of(triangle as usize).is_some_and(|p| p.own),
                     };

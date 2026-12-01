@@ -487,7 +487,7 @@ impl MeshClip<'_> {
 /// What `mesh` says of the file of `clip`: its triangles, its size at rest, its animations and
 /// the one the clip plays, and its cameras.
 fn file_said(revision: u64, clip: &str, file: &MeshFile) -> Value {
-    json!({
+    let mut out = json!({
         "revision": revision,
         "clip": clip,
         "triangles": file.triangles,
@@ -500,7 +500,22 @@ fn file_said(revision: u64, clip: &str, file: &MeshFile) -> Value {
             "number": number, "name": camera.name,
             "fov": camera.fov.map(rounded), "aspect": camera.aspect.map(rounded),
         })).collect::<Vec<_>>(),
-    })
+    });
+    if !file.bones.is_empty() {
+        out["bones"] = json!(file.bones);
+    }
+    if !file.morph_targets.is_empty() {
+        out["morphTargets"] = json!(file.morph_targets);
+    }
+    if let Some(health) = &file.motion_health {
+        out["motionHealth"] = json!({
+            "maxBoneLengthDriftPct": health.max_bone_length_drift_pct,
+            "rmsJointAccel": health.rms_joint_accel,
+            "maxJointAccel": health.max_joint_accel,
+            "bonesChecked": health.bones_checked,
+        });
+    }
+    out
 }
 
 /// The set's own lens, through which the set seen from the mesh's frame is the footage's `own`

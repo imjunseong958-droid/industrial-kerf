@@ -233,12 +233,24 @@ impl KerfMcpRouter {
             if input.media.is_some() || !input.at.is_empty() {
                 return Err(McpError::new(
                     McpCode::InvalidArguments,
-                    "`direct` solves physics trajectories or camera tracking, and is used alone or with `sequence` or `proposal`",
+                    "`direct` solves physics trajectories, camera paths, or actor avoidance, and is used alone or with `sequence` or `proposal`",
                 ));
             }
             let (revision, project) = self.project_at(input.proposal.as_deref())?;
             return self
                 .direct_scene(&project, input.sequence.as_deref(), revision, direct)
+                .map(Some);
+        }
+        if let Some(proxy) = &input.proxy {
+            if input.media.is_some() || !input.at.is_empty() {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`proxy` verifies, fits, or selects reference views of a 4D proxy scene, and is used alone or with `sequence` or `proposal`",
+                ));
+            }
+            let (revision, project) = self.project_at(input.proposal.as_deref())?;
+            return self
+                .look_proxy(&project, input.sequence.as_deref(), revision, proxy)
                 .map(Some);
         }
         if let Some(match_grade) = &input.match_grade {

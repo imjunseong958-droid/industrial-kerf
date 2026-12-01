@@ -443,6 +443,7 @@ fn render_title(pass: Pass, matte: Option<&str>) -> String {
         (Pass::Ids, None) => "Ids guide".to_owned(),
         (Pass::Normals, None) => "Normals guide".to_owned(),
         (Pass::Motion, None) => "Motion guide".to_owned(),
+        (Pass::Clay, None) => "Clay guide".to_owned(),
     }
 }
 
@@ -521,7 +522,15 @@ impl Building<'_> {
                     .unwrap_or_else(|| format!("made:{name}")),
                 self.made(name),
             ),
+            Source::MadeFrame { name, .. } => (
+                self.makers
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| format!("made:{name}")),
+                Gives::Image,
+            ),
             Source::File(file) => (self.file(file), Gives::of_file(file)),
+            Source::FileFrame { file, .. } => (self.file(file), Gives::Image),
         }
     }
 

@@ -2123,7 +2123,7 @@ impl Drawing {
                 self.gpu_ops(sequence, plan, time, at, scale, &shape)
                     .is_some()
             }
-            Pass::Ids | Pass::Depth | Pass::Relative | Pass::Normals => true,
+            Pass::Ids | Pass::Depth | Pass::Relative | Pass::Normals | Pass::Clay => true,
             Pass::Motion => sequence.physics.is_none(),
         }
     }
@@ -2274,6 +2274,13 @@ impl Drawing {
                 &binned,
                 &depth.scene.seen(),
                 kerf_gpu::depth::GuideMode::Normals,
+                &[],
+                depths,
+            )?,
+            Pass::Clay => frame.raster_guide(
+                &binned,
+                &depth.scene.seen(),
+                kerf_gpu::depth::GuideMode::Clay,
                 &[],
                 depths,
             )?,
@@ -3179,6 +3186,12 @@ impl Drawing {
                 frame.shade_flat(picture, color)
             }
             Pass::Normals => frame.shade_flat(picture, [0.0; 3]),
+            Pass::Clay if plan.three_d => {
+                let scene = three_d::Scene::at(sequence, at, size);
+                let color = scene.clay_for_gpu(plan, pic_size, placement);
+                frame.shade_flat(picture, color)
+            }
+            Pass::Clay => frame.shade_flat(picture, three_d::clay_backdrop_color()),
             Pass::Motion => {
                 let Some(moving) = sequence.moving(plan, at, scale) else {
                     return frame.shade_flat(picture, three_d::motion_color((0.0, 0.0), 1.0));
