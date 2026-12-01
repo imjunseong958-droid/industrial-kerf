@@ -1,4 +1,5 @@
-//! Inverse Director Solver and $SE(3)$ tracking-camera planner for `look` with `direct`.
+//! Inverse Director Solver, Frame-0-anchored $SE(3)$ camera-path planner, and CBF multi-actor
+//! collision avoidance for `look` with `direct`.
 //!
 //! Uses the exact [`kerf_compose::sequence_world_spec`] executed by the compositor so solved
 //! launch velocities and camera tracking trajectories match rendered frames identically.
@@ -7,12 +8,36 @@ use super::tools::DirectInput;
 use super::{program, program_position};
 use crate::{KerfMcpRouter, McpCode, McpError};
 use kerf_compose::sequence_world_spec;
-use kerf_model::{Catalog, Project, Sequence, Time, TrackKind};
-use kerf_sim::{plan_tracking_camera, solve_launch_velocity, TrajectoryGoal, WorldTimeline};
+use kerf_model::{Catalog, Clip, Content, Project, Sequence, Time, TrackKind};
+use kerf_sim::{
+    plan_tracking_camera, solve_cbf_avoidance, solve_launch_velocity, ActorTrack, CbfConfig,
+    TrajectoryGoal, WorldTimeline,
+};
 use serde_json::{json, Value};
 
 fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0 + 0.0
+}
+
+fn clip_num_at(clip: &Clip, key: &str, at: Time, default: f64) -> f64 {
+    if let Some(p) = clip.props.get(key)
+        && let Some(v) = p.value_at(at).as_number()
+    {
+        return v;
+    }
+    if let Content::Generator { params, .. } = &clip.content
+        && let Some(p) = params.get(key)
+        && let Some(v) = p.value_at(at).as_number()
+    {
+        return v;
+    }
+    default
+}
+
+/// Quintic $C^2$ smoothstep easing: $s(0)=0$, $s(1)=1$, $s'(0)=s'(1)=s''(0)=s''(1)=0$.
+fn quintic_ease(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
 }
 
 fn unwrap_deg(prev: f64, next: f64) -> f64 {
@@ -50,8 +75,9 @@ fn fresh_video_track(seq: &Sequence) -> String {
 }
 
 impl KerfMcpRouter {
-    /// Handle `look` with `direct`: either inverse trajectory velocity solving (`clip` + `target`
-    /// + `at`) or smooth $SE(3)$ tracking camera planning (`follow`).
+    /// Handle `look` with `direct`: Frame-0-anchored `cameraPath` (`orbit`/`crane`/`whip`),
+    /// CBF multi-actor collision avoidance (`separate`), inverse trajectory velocity solving
+    /// (`clip` + `target` + `at`), or smooth $SE(3)$ physics tracking camera planning (`follow`).
     pub(crate) fn direct_scene(
         &self,
         project: &Project,
@@ -60,6 +86,31 @@ impl KerfMcpRouter {
         req: &DirectInput,
     ) -> Result<Value, McpError> {
         let seq = program(project, sequence_id)?;
+
+        if let Some(kind) = &req.camera_path {
+            if req.clip.is_some()
+                || req.target.is_some()
+                || req.follow.is_some()
+                || !req.separate.is_empty()
+            {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "use `cameraPath` alone (with optional `degrees`, `rise`, `focusDepth`, `camera`, `fov`, `every`)",
+                ));
+            }
+            return plan_camera_path(seq, revision, kind, req);
+        }
+
+        if !req.separate.is_empty() {
+            if req.clip.is_some() || req.target.is_some() || req.follow.is_some() {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "use `separate` alone (with optional `radius`, `margin`, `gamma`, `every`)",
+                ));
+            }
+            return separate_actors(seq, revision, req);
+        }
+
         let Some(world) = sequence_world_spec(project, Catalog::builtin(), Some(seq.id.as_str()))
             .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?
         else {
@@ -82,7 +133,7 @@ impl KerfMcpRouter {
         let Some(clip_id) = &req.clip else {
             return Err(McpError::new(
                 McpCode::InvalidArguments,
-                "`direct` requires either `clip`+`target`+`at` or `follow`",
+                "`direct` requires one of `clip`+`target`+`at`, `follow`, `cameraPath`, or `separate`",
             ));
         };
         let Some(target) = req.target else {
@@ -259,5 +310,288 @@ fn plan_camera(
         "frames": frames.len(),
         "smoothing": smoothing,
         "script": script,
+    }))
+}
+
+/// Generate a smooth Frame-0-anchored $SE(3)$ camera trajectory (`orbit`, `crane`, or `whip`)
+/// whose Frame 0 pose matches the sequence's Frame-0 camera identically so appearance conditioning
+/// from `first=footage.mp4@0f` holds with zero first-frame jump.
+fn plan_camera_path(
+    seq: &Sequence,
+    revision: u64,
+    kind: &str,
+    req: &DirectInput,
+) -> Result<Value, McpError> {
+    if !matches!(kind, "orbit" | "crane" | "whip") {
+        return Err(McpError::new(
+            McpCode::InvalidArguments,
+            format!("unknown `cameraPath` `{kind}`: expected `orbit`, `crane`, or `whip`"),
+        ));
+    }
+
+    let aspect = f64::from(seq.width.max(1)) / f64::from(seq.height.max(1));
+    let existing_cam = seq
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .find(|c| matches!(&c.content, Content::Generator { fx, .. } if fx == "camera"));
+
+    let (bx, by, bz, bpan, btilt, broll, base_fov) = match existing_cam {
+        Some(cam) => {
+            let ct = cam.time_at(Time::ZERO);
+            (
+                clip_num_at(cam, "x", ct, 0.0),
+                clip_num_at(cam, "y", ct, 0.0),
+                clip_num_at(cam, "z", ct, 0.0),
+                clip_num_at(cam, "pan", ct, 0.0),
+                clip_num_at(cam, "tilt", ct, 0.0),
+                clip_num_at(cam, "roll", ct, 0.0),
+                clip_num_at(cam, "fov", ct, 39.597_75),
+            )
+        }
+        None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 39.597_75),
+    };
+    let fov = req.fov.unwrap_or(base_fov).clamp(5.0, 150.0);
+    let focus_depth = req.focus_depth.unwrap_or(2.0).clamp(0.3, 50.0);
+    let every = i64::from(req.every.unwrap_or(2).max(1));
+    let total_frames = ((seq.duration().seconds() * seq.rate.fps()).round() as i64).max(1);
+
+    let mut frames: Vec<i64> = (0..=total_frames).step_by(every as usize).collect();
+    if frames.last().copied() != Some(total_frames) {
+        frames.push(total_frames);
+    }
+
+    let z_rest = 0.5 / (fov.to_radians() / 2.0).tan();
+    let rad_pan = bpan.to_radians();
+    let rad_tilt = btilt.to_radians();
+    let fwd0 = [
+        rad_pan.sin() * rad_tilt.cos(),
+        -rad_tilt.sin(),
+        rad_pan.cos() * rad_tilt.cos(),
+    ];
+    let eye0 = [bx * aspect, by, bz - z_rest];
+    let radius = (focus_depth - eye0[2]).max(0.3);
+    let target = [
+        eye0[0] + fwd0[0] * radius,
+        eye0[1] + fwd0[1] * radius,
+        eye0[2] + fwd0[2] * radius,
+    ];
+    let rel0 = [
+        eye0[0] - target[0],
+        eye0[1] - target[1],
+        eye0[2] - target[2],
+    ];
+
+    let degrees = match kind {
+        "orbit" => req.degrees.unwrap_or(90.0),
+        "crane" => req.degrees.unwrap_or(0.0),
+        "whip" => req.degrees.unwrap_or(60.0),
+        _ => 0.0,
+    };
+    let rise = match kind {
+        "crane" => req.rise.unwrap_or(0.65),
+        _ => req.rise.unwrap_or(0.0),
+    };
+
+    let mut xs = Vec::with_capacity(frames.len());
+    let mut ys = Vec::with_capacity(frames.len());
+    let mut zs = Vec::with_capacity(frames.len());
+    let mut pans = Vec::with_capacity(frames.len());
+    let mut tilts = Vec::with_capacity(frames.len());
+    let mut rolls = Vec::with_capacity(frames.len());
+    let mut prev_angles: Option<(f64, f64, f64)> = None;
+
+    for (idx, &frame) in frames.iter().enumerate() {
+        let (x, y, z, pan, tilt, roll) = if idx == 0 {
+            // Exact Frame-0 anchor invariant: zero displacement from original Frame 0 pose.
+            (bx, by, bz, bpan, btilt, broll)
+        } else {
+            let u = (frame as f64 / total_frames as f64).clamp(0.0, 1.0);
+            let e = quintic_ease(u);
+            match kind {
+                "whip" => {
+                    // Whip-pan smoothly around the Frame-0 camera eye (pure rotation + optional subtle rise).
+                    let yaw = bpan + degrees * e;
+                    let dy = -rise * e;
+                    (bx, by + dy, bz, yaw, btilt, broll)
+                }
+                _ => {
+                    // Orbit / crane around the focus point at `focus_depth` along the Frame-0 gaze ray.
+                    let (s, c) = (degrees * e).to_radians().sin_cos();
+                    let eye = [
+                        target[0] + rel0[0] * c + rel0[2] * s,
+                        target[1] + rel0[1] - rise * e,
+                        target[2] - rel0[0] * s + rel0[2] * c,
+                    ];
+                    let look = [target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]];
+                    let horiz = look[0].hypot(look[2]).max(1e-9);
+                    let raw_pan = look[0].atan2(look[2]).to_degrees();
+                    let raw_tilt = (-look[1]).atan2(horiz).to_degrees();
+                    (
+                        eye[0] / aspect,
+                        eye[1],
+                        eye[2] + z_rest,
+                        raw_pan,
+                        raw_tilt,
+                        broll,
+                    )
+                }
+            }
+        };
+        let (pan, tilt, roll) = match prev_angles {
+            Some((pp, pt, pr)) => (
+                unwrap_deg(pp, pan),
+                unwrap_deg(pt, tilt),
+                unwrap_deg(pr, roll),
+            ),
+            None => (pan, tilt, roll),
+        };
+        prev_angles = Some((pan, tilt, roll));
+        xs.push((frame, x));
+        ys.push((frame, y));
+        zs.push((frame, z));
+        pans.push((frame, pan));
+        tilts.push((frame, tilt));
+        rolls.push((frame, roll));
+    }
+
+    let cam_id = req
+        .camera
+        .as_deref()
+        .or_else(|| existing_cam.map(|c| c.id.as_str()))
+        .unwrap_or("cam");
+    let has_cam = seq
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .any(|c| c.id.as_str() == cam_id);
+    let set_line = format!(
+        "set {cam_id} geodesic=true x={} y={} z={} pan={} tilt={} roll={} fov={}",
+        format_keys(&xs),
+        format_keys(&ys),
+        format_keys(&zs),
+        format_keys(&pans),
+        format_keys(&tilts),
+        format_keys(&rolls),
+        round4(fov),
+    );
+    let script = if has_cam {
+        set_line
+    } else {
+        let on = fresh_video_track(seq);
+        format!(
+            "track add {on} video\noverwrite gen=camera@1 at=0f dur={total_frames}f on={on} as={cam_id}\n{set_line}"
+        )
+    };
+
+    Ok(json!({
+        "sequence": seq.id.to_string(),
+        "revision": revision,
+        "cameraPath": kind,
+        "camera": cam_id,
+        "frames": frames.len(),
+        "fov": round4(fov),
+        "focusDepth": round4(focus_depth),
+        "anchoredAtFrame0": true,
+        "frame0Pose": {
+            "x": round4(bx),
+            "y": round4(by),
+            "z": round4(bz),
+            "pan": round4(bpan),
+            "tilt": round4(btilt),
+            "roll": round4(broll),
+        },
+        "script": script,
+    }))
+}
+
+/// Solve Control Barrier Function (CBF) multi-actor collision avoidance on the ground plane
+/// `(x, z)` across all frames of `seq`, preserving Frame 0 and emitting `set <clip> x={...} z={...}`.
+fn separate_actors(seq: &Sequence, revision: u64, req: &DirectInput) -> Result<Value, McpError> {
+    if req.separate.len() < 2 {
+        return Err(McpError::new(
+            McpCode::InvalidArguments,
+            "`direct.separate` requires at least 2 actor clip ids",
+        ));
+    }
+    let aspect = f64::from(seq.width.max(1)) / f64::from(seq.height.max(1));
+    let total_frames = ((seq.duration().seconds() * seq.rate.fps()).round() as i64).max(1);
+    let frame_count = (total_frames + 1) as usize;
+
+    let mut tracks = Vec::with_capacity(req.separate.len());
+    for id in &req.separate {
+        let Some(clip) = seq
+            .tracks
+            .iter()
+            .flat_map(|t| &t.clips)
+            .find(|c| c.id.as_str() == id.as_str())
+        else {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                format!("clip `{id}` not found in sequence `{}`", seq.id),
+            ));
+        };
+        let mut positions = Vec::with_capacity(frame_count);
+        for f in 0..=total_frames {
+            let ct = clip.time_at(seq.rate.time_of(f));
+            let x = clip_num_at(clip, "x", ct, 0.0) * aspect;
+            let z = clip_num_at(clip, "z", ct, 2.0);
+            positions.push([x, z]);
+        }
+        let est_radius = req.radius.unwrap_or_else(|| {
+            let ct = clip.time_at(Time::ZERO);
+            let scale = clip_num_at(clip, "scale", ct, 1.0).abs().max(0.1);
+            let w = clip_num_at(clip, "width", ct, 0.45);
+            let h = clip_num_at(clip, "height", ct, 0.5);
+            (0.5 * w.min(h) * scale).clamp(0.12, 0.8)
+        });
+        tracks.push(ActorTrack {
+            id: id.clone(),
+            positions,
+            radius: est_radius.max(0.02),
+            yield_weight: 1.0,
+        });
+    }
+
+    let cfg = CbfConfig {
+        dt: 1.0 / seq.rate.fps().max(1.0),
+        gamma: req.gamma.unwrap_or(3.5).clamp(0.2, 30.0),
+        margin: req.margin.unwrap_or(0.04).max(0.0),
+        ..CbfConfig::default()
+    };
+    let solved = solve_cbf_avoidance(&tracks, cfg);
+
+    let default_every = if total_frames <= 120 { 1 } else { 2 };
+    let every = i64::from(req.every.unwrap_or(default_every).max(1)) as usize;
+    let mut lines = Vec::new();
+    for (actor, traj) in tracks.iter().zip(&solved.trajectories) {
+        let mut xs = Vec::new();
+        let mut zs = Vec::new();
+        for (idx, pos) in traj.iter().enumerate() {
+            if idx == 0 || idx + 1 == traj.len() || idx % every == 0 {
+                xs.push((idx as i64, pos[0] / aspect));
+                zs.push((idx as i64, pos[1]));
+            }
+        }
+        lines.push(format!(
+            "set {} x={} z={}",
+            actor.id,
+            format_keys(&xs),
+            format_keys(&zs)
+        ));
+    }
+
+    Ok(json!({
+        "sequence": seq.id.to_string(),
+        "revision": revision,
+        "actors": req.separate,
+        "frames": frame_count,
+        "minClearanceBefore": round4(solved.min_clearance_before),
+        "minClearanceAfter": round4(solved.min_clearance_after),
+        "maxDisplacement": round4(solved.max_displacement),
+        "rmsAccelBefore": round4(solved.rms_accel_before),
+        "rmsAccelAfter": round4(solved.rms_accel_after),
+        "activeFrames": solved.active_frames,
+        "script": lines.join("\n"),
     }))
 }

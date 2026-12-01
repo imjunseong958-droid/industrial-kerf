@@ -23,6 +23,151 @@ use super::texture::{Texture, Wrap};
 
 type Vector = [f64; 3];
 
+/// How a glTF animation behaves once clip time passes its recorded length.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PastEndMode {
+    #[default]
+    Loop,
+    Hold,
+    /// Extrapolate root translation/yaw along final velocity/heading while cycling limbs.
+    Extrapolate,
+    /// Exponentially decelerate root motion to a smooth rest past the recorded end.
+    Rest,
+}
+
+/// 4D animation & deformation overrides evaluated on a glTF rig at one moment.
+#[derive(Clone, Debug, Default)]
+pub(super) struct PoseControl {
+    /// Active animation index and unclamped elapsed seconds.
+    pub animation: Option<(usize, f64)>,
+    pub past_end: PastEndMode,
+    /// Per-part / per-bone-group clock multipliers (`arms=0.5`, `legs=1.5`, `turn=0`, or node name).
+    pub parts: Vec<(String, f64)>,
+    /// Morph target weight overrides (`squash=0.8` or `0=0.5`), already scaled by `morph_weight`.
+    pub morphs: Vec<(String, f64)>,
+}
+
+/// Semantic skeleton group inferred from a glTF node's name (supports SMPL, CoMotion, Mixamo,
+/// and standard humanoid/rig naming conventions).
+fn bone_groups(name: &str) -> &'static [&'static str] {
+    let lower = name.to_ascii_lowercase();
+    let is_left = lower.contains("left")
+        || lower.starts_with("l_")
+        || lower.ends_with("_l")
+        || lower.ends_with(".l")
+        || lower.contains("_l_");
+    let is_right = lower.contains("right")
+        || lower.starts_with("r_")
+        || lower.ends_with("_r")
+        || lower.ends_with(".r")
+        || lower.contains("_r_");
+    if lower.contains("arm")
+        || lower.contains("shoulder")
+        || lower.contains("clavicle")
+        || lower.contains("elbow")
+        || lower.contains("wrist")
+        || lower.contains("hand")
+        || lower.contains("finger")
+        || lower.contains("collar")
+    {
+        if is_left {
+            return &["arm_l", "arms"];
+        }
+        if is_right {
+            return &["arm_r", "arms"];
+        }
+        return &["arms"];
+    }
+    if lower.contains("leg")
+        || lower.contains("thigh")
+        || lower.contains("knee")
+        || lower.contains("calf")
+        || lower.contains("shin")
+        || lower.contains("ankle")
+        || lower.contains("foot")
+        || lower.contains("toe")
+        || lower.contains("hip")
+        || lower.contains("pelvis")
+    {
+        return &["legs"];
+    }
+    if lower.contains("head") || lower.contains("neck") || lower.contains("jaw") {
+        return &["head"];
+    }
+    if lower.contains("spine")
+        || lower.contains("chest")
+        || lower.contains("torso")
+        || lower.contains("waist")
+    {
+        return &["torso"];
+    }
+    if lower.contains("root") {
+        return &["root"];
+    }
+    &[]
+}
+
+/// Decompose a unit quaternion `[x, y, z, w]` (glTF Y-up) into `(yaw_radians, tilt_quat)` where
+/// `q = q_yaw(yaw) * tilt_quat` (twist around Y followed by pitch/roll).
+fn decompose_yaw_y(q: [f64; 4]) -> (f64, [f64; 4]) {
+    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+        .sqrt()
+        .max(1e-300);
+    let [x, y, z, w] = q.map(|v| v / len);
+    // Twist around Y axis: project onto (0, y, 0, w).
+    let tw_len = y.hypot(w);
+    if tw_len < 1e-12 {
+        return (0.0, [x, y, z, w]);
+    }
+    let (ty, tw) = (y / tw_len, w / tw_len);
+    let yaw = 2.0 * ty.atan2(tw);
+    // q_yaw^{-1} = [0, -ty, 0, tw]; tilt = q_yaw^{-1} * q.
+    let tilt = quat_mul([0.0, -ty, 0.0, tw], [x, y, z, w]);
+    (yaw, tilt)
+}
+
+fn quat_from_yaw_y(yaw: f64) -> [f64; 4] {
+    let (s, c) = (yaw * 0.5).sin_cos();
+    [0.0, s, 0.0, c]
+}
+
+fn quat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+fn quat_rotate(q: [f64; 4], v: Vector) -> Vector {
+    let [qx, qy, qz, qw] = q;
+    let tx = 2.0 * (qy * v[2] - qz * v[1]);
+    let ty = 2.0 * (qz * v[0] - qx * v[2]);
+    let tz = 2.0 * (qx * v[1] - qy * v[0]);
+    [
+        v[0] + qw * tx + (qy * tz - qz * ty),
+        v[1] + qw * ty + (qz * tx - qx * tz),
+        v[2] + qw * tz + (qx * ty - qy * tx),
+    ]
+}
+
+fn quat_inv_rotate(q: [f64; 4], v: Vector) -> Vector {
+    quat_rotate([-q[0], -q[1], -q[2], q[3]], v)
+}
+
+fn wrap_time(seconds: f64, length: f64, mode: PastEndMode) -> f64 {
+    if length <= 0.0 {
+        return 0.0;
+    }
+    match mode {
+        PastEndMode::Loop | PastEndMode::Extrapolate => {
+            kerf_model::PastEnd::Again.within(seconds, length)
+        }
+        PastEndMode::Hold | PastEndMode::Rest => kerf_model::PastEnd::Held.within(seconds, length),
+    }
+}
+
 /// A file's triangles, in Kerf's axes and the file's own units.
 pub(super) struct Read {
     pub points: Vec<Vector>,
@@ -191,10 +336,23 @@ impl Read {
     /// Where every corner is and the way it faces, in Kerf's axes and the file's own units:
     /// at rest, or `seconds` into the animation numbered.
     pub(super) fn posed(&self, animation: Option<(usize, f64)>) -> (Vec<Vector>, Vec<Vector>) {
+        self.posed_controlled(&PoseControl {
+            animation,
+            past_end: PastEndMode::Hold,
+            parts: Vec::new(),
+            morphs: Vec::new(),
+        })
+    }
+
+    /// Evaluate the mesh under full 4D [`PoseControl`]: per-part animation clocks with $SE(3)$
+    /// mechanical-connection root lifting, kinematic extrapolation / rest deceleration past end,
+    /// and morph target weight overrides.
+    pub(super) fn posed_controlled(&self, ctrl: &PoseControl) -> (Vec<Vector>, Vec<Vector>) {
         let rig = &self.rig;
-        let animation =
-            animation.and_then(|(which, seconds)| Some((self.animations.get(which)?, seconds)));
-        let places = rig.places(animation);
+        let animation = ctrl
+            .animation
+            .and_then(|(which, seconds)| Some((self.animations.get(which)?, seconds)));
+        let places = rig.places_controlled(animation, ctrl.past_end, &ctrl.parts);
         let mut points = Vec::with_capacity(rig.points.len());
         let mut normals = Vec::with_capacity(rig.points.len());
         for run in &rig.runs {
@@ -211,13 +369,32 @@ impl Read {
                     })
                     .collect()
             });
-            // How much of each morph target it has: as the animation says, or at rest.
-            let weights = animation
+            // How much of each morph target it has: as the animation says, or at rest, then
+            // overridden by explicit `morphs=` weights (matched by name or numeric index).
+            let mut weights = animation
                 .and_then(|(animation, seconds)| {
+                    let t = wrap_time(seconds, animation.length, ctrl.past_end);
                     let told = animation.morphs.iter().find(|told| told.node == run.node)?;
-                    Some(told.at(seconds))
+                    Some(told.at(t))
                 })
                 .unwrap_or_else(|| run.weights.clone());
+            if weights.len() < run.morphs.len() {
+                weights.resize(run.morphs.len(), 0.0);
+            }
+            for (target_key, weight_val) in &ctrl.morphs {
+                if let Ok(idx) = target_key.parse::<usize>() {
+                    if idx < weights.len() {
+                        weights[idx] = *weight_val;
+                    }
+                } else {
+                    let needle = target_key.to_ascii_lowercase();
+                    for (idx, name) in run.target_names.iter().enumerate() {
+                        if idx < weights.len() && name.to_ascii_lowercase() == needle {
+                            weights[idx] = *weight_val;
+                        }
+                    }
+                }
+            }
             for corner in run.corners.0..run.corners.1 {
                 let placed = match &bones {
                     Some(bones) => {
@@ -278,6 +455,137 @@ impl Read {
             }
         }
         (points, normals)
+    }
+
+    /// Named skeleton joints (or animated nodes) exposed for `parts=` retiming and inspection.
+    pub(super) fn bones(&self) -> Vec<String> {
+        let mut indices: Vec<usize> = self
+            .rig
+            .skins
+            .iter()
+            .flat_map(|skin| skin.joints.iter().copied())
+            .collect();
+        if indices.is_empty() {
+            indices = self
+                .animations
+                .iter()
+                .flat_map(|anim| anim.channels.iter().map(|c| c.node))
+                .collect();
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+            .into_iter()
+            .filter_map(|idx| self.rig.nodes.get(idx))
+            .filter(|node| !node.name.is_empty())
+            .map(|node| node.name.clone())
+            .collect()
+    }
+
+    /// Morph target names (or numeric indices where unnamed) across all primitives.
+    pub(super) fn morph_targets(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for run in &self.rig.runs {
+            for idx in 0..run.morphs.len() {
+                let label = run
+                    .target_names
+                    .get(idx)
+                    .filter(|name| !name.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| idx.to_string());
+                if !names.contains(&label) {
+                    names.push(label);
+                }
+            }
+        }
+        names
+    }
+
+    /// Check skeletal animation health: bone-length constancy and joint acceleration smoothness
+    /// across `animation` (defaults to animation 0 if present).
+    pub(super) fn motion_health(&self, which: Option<usize>) -> Option<crate::MotionHealth> {
+        let anim_idx = which.or((!self.animations.is_empty()).then_some(0))?;
+        let anim = self.animations.get(anim_idx)?;
+        if anim.length <= 1e-6 || anim.channels.is_empty() {
+            return None;
+        }
+        // Collect bone edges (parent -> child) among skin joints or animated hierarchy.
+        let mut joints: Vec<usize> = self
+            .rig
+            .skins
+            .iter()
+            .flat_map(|skin| skin.joints.iter().copied())
+            .collect();
+        if joints.is_empty() {
+            joints = anim.channels.iter().map(|c| c.node).collect();
+        }
+        joints.sort_unstable();
+        joints.dedup();
+        let edges: Vec<(usize, usize)> = joints
+            .iter()
+            .filter_map(|&child| {
+                let parent = self.rig.nodes.get(child)?.parent?;
+                Some((parent, child))
+            })
+            .collect();
+        let samples = 25usize;
+        let dt = anim.length / (samples - 1) as f64;
+        let sampled_places: Vec<Vec<Affine3>> = (0..samples)
+            .map(|k| {
+                let t = anim.length * (k as f64) / (samples - 1) as f64;
+                self.rig.places(Some((anim, t)))
+            })
+            .collect();
+        // Bone-length constancy across all frames.
+        let mut max_drift_pct = 0.0f64;
+        let mut bones_checked = 0usize;
+        for &(parent, child) in &edges {
+            let mut min_len = f64::INFINITY;
+            let mut max_len = 0.0f64;
+            for frame in &sampled_places {
+                let a = frame[parent].t;
+                let b = frame[child].t;
+                let len =
+                    ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
+                min_len = min_len.min(len);
+                max_len = max_len.max(len);
+            }
+            if max_len > 1e-6 {
+                bones_checked += 1;
+                let drift = ((max_len - min_len) / max_len) * 100.0;
+                max_drift_pct = max_drift_pct.max(drift);
+            }
+        }
+        // Joint acceleration smoothness via second differences.
+        let inv_dt2 = 1.0 / (dt * dt).max(1e-12);
+        let mut sum_sq = 0.0f64;
+        let mut max_accel = 0.0f64;
+        let mut accel_count = 0usize;
+        for &node in &joints {
+            for k in 1..(samples - 1) {
+                let p0 = sampled_places[k - 1][node].t;
+                let p1 = sampled_places[k][node].t;
+                let p2 = sampled_places[k + 1][node].t;
+                let ax = (p2[0] - 2.0 * p1[0] + p0[0]) * inv_dt2;
+                let ay = (p2[1] - 2.0 * p1[1] + p0[1]) * inv_dt2;
+                let az = (p2[2] - 2.0 * p1[2] + p0[2]) * inv_dt2;
+                let norm = (ax * ax + ay * ay + az * az).sqrt();
+                sum_sq += norm * norm;
+                max_accel = max_accel.max(norm);
+                accel_count += 1;
+            }
+        }
+        let rms_accel = if accel_count > 0 {
+            (sum_sq / accel_count as f64).sqrt()
+        } else {
+            0.0
+        };
+        Some(crate::MotionHealth {
+            max_bone_length_drift_pct: (max_drift_pct * 1000.0).round() / 1000.0,
+            rms_joint_accel: (rms_accel * 1000.0).round() / 1000.0,
+            max_joint_accel: (max_accel * 1000.0).round() / 1000.0,
+            bones_checked,
+        })
     }
 }
 
@@ -486,6 +794,7 @@ impl Told {
 }
 
 struct Node {
+    name: String,
     /// The node it is under.
     parent: Option<usize>,
     /// Its place where the file gives it whole, which no animation moves.
@@ -511,6 +820,8 @@ struct Run {
     morphs: Vec<Vec<Vector>>,
     /// How much of each target it has at rest.
     weights: Vec<f64>,
+    /// Optional names for each morph target (from glTF `mesh.extras.targetNames`).
+    target_names: Vec<String>,
 }
 
 struct Skin {
@@ -536,17 +847,276 @@ struct Rig {
 impl Rig {
     /// Where each node is in the file's world: at rest, or with an animation some seconds in.
     fn places(&self, animation: Option<(&Animation, f64)>) -> Vec<Affine3> {
+        self.places_controlled(animation, PastEndMode::Hold, &[])
+    }
+
+    /// Evaluate all node world transforms under per-part time-warping, $SE(3)$ mechanical-
+    /// connection root lifting, and kinematic extrapolation / deceleration past animation end.
+    fn places_controlled(
+        &self,
+        animation: Option<(&Animation, f64)>,
+        past_end: PastEndMode,
+        parts: &[(String, f64)],
+    ) -> Vec<Affine3> {
         let mut told: Vec<Told> = self.nodes.iter().map(|node| node.told).collect();
         let mut moved = vec![false; told.len()];
-        if let Some((animation, seconds)) = animation {
+        if let Some((animation, raw_seconds)) = animation {
+            let len = animation.length;
+            let find_part = |key: &str| -> Option<f64> {
+                parts
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, s)| *s)
+            };
+            let speed_for_node = |node_idx: usize| -> f64 {
+                if parts.is_empty() {
+                    return 1.0;
+                }
+                let name = &self.nodes[node_idx].name;
+                let lower = name.to_ascii_lowercase();
+                // 1. Direct node-name match takes precedence.
+                if let Some((_, s)) = parts
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| !k.is_empty() && lower == k.to_ascii_lowercase())
+                {
+                    return *s;
+                }
+                // 2. Semantic skeleton group match (`arm_l`, `arm_r`, `arms`, `legs`, `torso`, `head`, `root`).
+                for &group in bone_groups(name) {
+                    if let Some(s) = find_part(group) {
+                        return s;
+                    }
+                }
+                // 3. Substring match for custom rigs (`wheel`, `wing`, `neck`, etc.).
+                for (k, s) in parts.iter().rev() {
+                    let kl = k.to_ascii_lowercase();
+                    if !matches!(
+                        kl.as_str(),
+                        "legs" | "arms" | "arm_l" | "arm_r" | "torso" | "head" | "turn" | "root"
+                    ) && !kl.is_empty()
+                        && lower.contains(&kl)
+                    {
+                        return *s;
+                    }
+                }
+                1.0
+            };
+
+            // Identify the primary root-translating node (pelvis/hips/root with a translation channel).
+            let root_node = animation
+                .channels
+                .iter()
+                .filter(|c| c.what == What::Moved)
+                .min_by_key(|c| {
+                    let name = self.nodes[c.node].name.to_ascii_lowercase();
+                    let priority =
+                        if name.contains("root") || name.contains("pelvis") || name.contains("hip")
+                        {
+                            0usize
+                        } else {
+                            1usize
+                        };
+                    // Prefer topmost node in hierarchy order.
+                    let depth = self
+                        .order
+                        .iter()
+                        .position(|&idx| idx == c.node)
+                        .unwrap_or(usize::MAX);
+                    (priority, depth)
+                })
+                .map(|c| c.node);
+
+            let leg_speed = find_part("legs")
+                .or_else(|| find_part("root"))
+                .unwrap_or(1.0);
+            let turn_speed = find_part("turn").unwrap_or(leg_speed);
+
+            // Sample every channel using its node's clock.
             for channel in &animation.channels {
-                let value = channel.at(seconds);
+                if Some(channel.node) == root_node
+                    && matches!(channel.what, What::Moved | What::Turned)
+                {
+                    // Handled below via SE(3) mechanical connection + extrapolation.
+                    continue;
+                }
+                let node_speed = speed_for_node(channel.node);
+                let t_node = wrap_time(raw_seconds * node_speed, len, past_end);
+                let value = channel.at(t_node);
                 let three = [value[0], value[1], value[2]];
                 moved[channel.node] = true;
                 match channel.what {
                     What::Moved => told[channel.node].moved = three,
                     What::Turned => told[channel.node].turned = value,
                     What::Sized => told[channel.node].sized = three,
+                }
+            }
+
+            // Principal Fiber Bundle Mechanical Connection on SE(3) for root translation & rotation.
+            if let Some(root) = root_node {
+                let pos_ch = animation
+                    .channels
+                    .iter()
+                    .find(|c| c.node == root && c.what == What::Moved);
+                let rot_ch = animation
+                    .channels
+                    .iter()
+                    .find(|c| c.node == root && c.what == What::Turned);
+                let base_rot = self.nodes[root].told.turned;
+                let base_pos = self.nodes[root].told.moved;
+                let sample_pos = |t: f64| -> Vector {
+                    pos_ch.map_or(base_pos, |c| {
+                        let v = c.at(t);
+                        [v[0], v[1], v[2]]
+                    })
+                };
+                let sample_rot = |t: f64| -> [f64; 4] { rot_ch.map_or(base_rot, |c| c.at(t)) };
+
+                // Map raw_seconds * leg_speed with exact past_end handling.
+                let u_raw = raw_seconds * leg_speed;
+                let w_raw = raw_seconds * turn_speed;
+                let (u_clamped, extra_dt) = if len > 0.0 && u_raw > len {
+                    match past_end {
+                        PastEndMode::Loop => (u_raw.rem_euclid(len), 0.0),
+                        PastEndMode::Hold => (len, 0.0),
+                        PastEndMode::Extrapolate | PastEndMode::Rest => (len, u_raw - len),
+                    }
+                } else {
+                    (u_raw.max(0.0), 0.0)
+                };
+                let w_clamped = if len > 0.0 && w_raw > len {
+                    match past_end {
+                        PastEndMode::Loop => w_raw.rem_euclid(len),
+                        PastEndMode::Hold | PastEndMode::Extrapolate | PastEndMode::Rest => len,
+                    }
+                } else {
+                    w_raw.max(0.0)
+                };
+
+                // Compute root pose up to `u_clamped` via mechanical connection integration when
+                // `turn_speed != leg_speed` (keeps body-frame foot push aligned with new heading!).
+                let (mut p_eff, mut q_eff) =
+                    if (turn_speed - leg_speed).abs() <= 1e-9 || rot_ch.is_none() {
+                        let p = sample_pos(u_clamped);
+                        let q = if let Some(rc) = rot_ch {
+                            let (yaw_w, _) = decompose_yaw_y(rc.at(w_clamped));
+                            let (_, tilt_u) = decompose_yaw_y(rc.at(u_clamped));
+                            quat_mul(quat_from_yaw_y(yaw_w), tilt_u)
+                        } else {
+                            base_rot
+                        };
+                        (p, q)
+                    } else {
+                        let steps = ((u_clamped.abs() * 60.0).ceil() as usize).clamp(16, 256);
+                        let mut acc = sample_pos(0.0);
+                        let mut p_prev = acc;
+                        for step in 1..=steps {
+                            let f0 = (step - 1) as f64 / steps as f64;
+                            let f1 = step as f64 / steps as f64;
+                            let f_mid = 0.5 * (f0 + f1);
+                            let p_next = sample_pos(u_clamped * f1);
+                            let dp_world = [
+                                p_next[0] - p_prev[0],
+                                p_next[1] - p_prev[1],
+                                p_next[2] - p_prev[2],
+                            ];
+                            let q_orig = sample_rot(u_clamped * f_mid);
+                            let dp_body = quat_inv_rotate(q_orig, dp_world);
+                            let (yaw_w, _) = decompose_yaw_y(sample_rot(w_clamped * f_mid));
+                            let (_, tilt_u) = decompose_yaw_y(q_orig);
+                            let q_mid_eff = quat_mul(quat_from_yaw_y(yaw_w), tilt_u);
+                            let dp_eff = quat_rotate(q_mid_eff, dp_body);
+                            acc = [acc[0] + dp_eff[0], acc[1] + dp_eff[1], acc[2] + dp_eff[2]];
+                            p_prev = p_next;
+                        }
+                        let (yaw_w, _) = decompose_yaw_y(sample_rot(w_clamped));
+                        let (_, tilt_u) = decompose_yaw_y(sample_rot(u_clamped));
+                        (acc, quat_mul(quat_from_yaw_y(yaw_w), tilt_u))
+                    };
+
+                // Kinematic extrapolation or exponential deceleration past `animation.length`.
+                if extra_dt > 0.0 && len > 1e-6 {
+                    let delta = (0.15f64).min(len * 0.25).max(1e-4);
+                    let p_a = sample_pos((len - delta).max(0.0));
+                    let p_b = sample_pos(len);
+                    let actual_dt = (len - (len - delta).max(0.0)).max(1e-6);
+                    let v_world_end = [
+                        (p_b[0] - p_a[0]) / actual_dt,
+                        (p_b[1] - p_a[1]) / actual_dt,
+                        (p_b[2] - p_a[2]) / actual_dt,
+                    ];
+                    let q_end_orig = sample_rot(len);
+                    let v_body_end = quat_inv_rotate(q_end_orig, v_world_end);
+                    let v_eff_start = quat_rotate(q_eff, v_body_end);
+
+                    // Trailing yaw rate (scaled by turn_speed / leg_speed ratio).
+                    let (yaw_a, _) = decompose_yaw_y(sample_rot((len - delta).max(0.0)));
+                    let (yaw_b, _) = decompose_yaw_y(q_end_orig);
+                    let mut dyaw = yaw_b - yaw_a;
+                    if dyaw > std::f64::consts::PI {
+                        dyaw -= std::f64::consts::TAU;
+                    } else if dyaw < -std::f64::consts::PI {
+                        dyaw += std::f64::consts::TAU;
+                    }
+                    let yaw_ratio = if leg_speed.abs() > 1e-9 {
+                        turn_speed / leg_speed
+                    } else {
+                        0.0
+                    };
+                    let omega_y = (dyaw / actual_dt) * yaw_ratio;
+
+                    match past_end {
+                        PastEndMode::Extrapolate => {
+                            // Exact SE(2) arc integration along constant body-frame velocity & yaw rate.
+                            let total_yaw = omega_y * extra_dt;
+                            if total_yaw.abs() < 1e-4 {
+                                p_eff = [
+                                    p_eff[0] + v_eff_start[0] * extra_dt,
+                                    p_eff[1] + v_eff_start[1] * extra_dt,
+                                    p_eff[2] + v_eff_start[2] * extra_dt,
+                                ];
+                            } else {
+                                // Integrate rotating horizontal velocity [vx, vz] by omega_y around +Y:
+                                // R_y(theta) * [vx, 0, vz] = [vx cos + vz sin, 0, -vx sin + vz cos]
+                                let s = total_yaw.sin();
+                                let c = total_yaw.cos();
+                                let vx = v_eff_start[0];
+                                let vz = v_eff_start[2];
+                                let dx = (vx * s + vz * (1.0 - c)) / omega_y;
+                                let dz = (-vx * (1.0 - c) + vz * s) / omega_y;
+                                p_eff = [
+                                    p_eff[0] + dx,
+                                    p_eff[1] + v_eff_start[1] * extra_dt,
+                                    p_eff[2] + dz,
+                                ];
+                                q_eff = quat_mul(quat_from_yaw_y(total_yaw), q_eff);
+                            }
+                        }
+                        PastEndMode::Rest => {
+                            // Smooth exponential deceleration (tau = 0.25 s) to a full stop.
+                            let tau = 0.25f64;
+                            let eff_time = tau * (1.0 - (-extra_dt / tau).exp());
+                            p_eff = [
+                                p_eff[0] + v_eff_start[0] * eff_time,
+                                p_eff[1] + v_eff_start[1] * eff_time,
+                                p_eff[2] + v_eff_start[2] * eff_time,
+                            ];
+                            if omega_y.abs() > 1e-5 {
+                                q_eff = quat_mul(quat_from_yaw_y(omega_y * eff_time), q_eff);
+                            }
+                        }
+                        PastEndMode::Loop | PastEndMode::Hold => {}
+                    }
+                }
+
+                if pos_ch.is_some() {
+                    told[root].moved = p_eff;
+                    moved[root] = true;
+                }
+                if rot_ch.is_some() {
+                    told[root].turned = q_eff;
+                    moved[root] = true;
                 }
             }
         }
@@ -951,6 +1521,7 @@ impl File<'_> {
         node: usize,
         skin: Option<usize>,
         weights: &[f64],
+        target_names: &[String],
         out: &mut Read,
     ) -> Result<(), String> {
         let mode = primitive.mode.unwrap_or(4);
@@ -1127,6 +1698,7 @@ impl File<'_> {
             weights: (0..morphs.len())
                 .map(|target| weights.get(target).copied().unwrap_or(0.0))
                 .collect(),
+            target_names: target_names.to_vec(),
             morphs,
         });
         let color = material.map(|material| {
@@ -1268,6 +1840,7 @@ pub(super) fn read(path: &Path) -> Result<Read, String> {
     let mut nodes: Vec<Node> = told
         .iter()
         .map(|node| Node {
+            name: node.name.clone().unwrap_or_default(),
             parent: None,
             matrix: node.matrix.as_ref().map(whole),
             told: Told::of(node),
@@ -1367,8 +1940,9 @@ pub(super) fn read(path: &Path) -> Result<Read, String> {
             .or(mesh.weights.as_ref())
             .cloned()
             .unwrap_or_default();
+        let target_names = mesh.extras.target_names.as_deref().unwrap_or(&[]);
         for primitive in &mesh.primitives {
-            file.primitive(primitive, index, skin, &weights, &mut out)?;
+            file.primitive(primitive, index, skin, &weights, target_names, &mut out)?;
         }
     }
     if out.triangles.is_empty() {
@@ -1477,6 +2051,16 @@ mod json {
         /// How much of each morph target it has at rest, where its node does not say.
         #[serde(deserialize_with = "as_said")]
         pub weights: Option<Vec<f64>>,
+        /// Optional mesh extras holding `targetNames` for named morph targets.
+        #[serde(deserialize_with = "object_said")]
+        pub extras: MeshExtras,
+    }
+
+    #[derive(Default, Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    pub(super) struct MeshExtras {
+        #[serde(deserialize_with = "as_said")]
+        pub target_names: Option<Vec<String>>,
     }
 
     #[derive(Default, Deserialize)]

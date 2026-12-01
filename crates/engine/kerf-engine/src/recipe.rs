@@ -191,7 +191,7 @@ fn steps_of_text(
                 .chain(&mut ask.last)
                 .chain(&mut ask.references);
             for source in sources {
-                if let Source::File(file) = source {
+                if let Some(file) = source.file_mut() {
                     *file = from_project(file)?;
                 }
             }
@@ -465,10 +465,7 @@ impl Recipe {
         let mut files: Vec<&str> = Vec::new();
         for step in &self.steps {
             if let Step::Generate(ask) = step {
-                files.extend(ask.sources().filter_map(|source| match source {
-                    Source::File(file) => Some(file.as_str()),
-                    Source::Made(_) => None,
-                }));
+                files.extend(ask.sources().filter_map(Source::file));
             }
         }
         files.sort_unstable();
@@ -854,7 +851,10 @@ fn notes(project: &kerf_model::Project, recipe: &Recipe, catalog: &model::Catalo
         else {
             continue;
         };
-        if !matches!(pass, Pass::Depth | Pass::Relative | Pass::Normals) {
+        if !matches!(
+            pass,
+            Pass::Depth | Pass::Relative | Pass::Normals | Pass::Clay
+        ) {
             continue;
         }
         let Some(drawn) = project.sequence(sequence) else {
@@ -913,8 +913,8 @@ fn notes(project: &kerf_model::Project, recipe: &Recipe, catalog: &model::Catalo
         };
         let model = &ask.model;
         // A guide Kerf draws, at another size or rate than the model reads it.
-        let guide = ask.guide.as_ref().and_then(|guide| match guide {
-            Source::Made(name) => recipe.steps.iter().find_map(|step| match step {
+        let guide = ask.guide.as_ref().and_then(|guide| match guide.made() {
+            Some(name) => recipe.steps.iter().find_map(|step| match step {
                 Step::Render {
                     sequence,
                     to,
@@ -926,7 +926,7 @@ fn notes(project: &kerf_model::Project, recipe: &Recipe, catalog: &model::Catalo
                 } if to == name => Some((sequence, to, size, rate, from, seconds)),
                 _ => None,
             }),
-            Source::File(_) => None,
+            None => None,
         });
         if let Some((sequence, to, size, rate, from, part)) = guide {
             // A guide longer than the model makes at once: what is past that is not read.
@@ -1380,30 +1380,79 @@ impl Making<'_> {
                         &moves,
                         regions,
                     )?;
-                    // A picture in motion given as the first frame is where it ended, and as
-                    // the last, where it began: a shot that goes on from another, or into one.
-                    for (said, end) in [(&mut asked.first, true), (&mut asked.last, false)] {
-                        let moving = said
-                            .as_deref()
-                            .map(PathBuf::from)
-                            .filter(|file| in_motion(file));
-                        if let Some(file) = moving {
-                            let still = self.place.working(self.take).join(format!(
-                                "{}.{}.png",
-                                file.file_stem().unwrap_or_default().to_string_lossy(),
-                                if end { "last" } else { "first" }
+                    // Extract still frames for video inputs:
+                    // - Explicit frame anchors (`@first`, `@0f`, `@1.5s`, `@last`) on `first`,
+                    //   `last`, or `ref` extract that exact frame.
+                    // - Without an anchor, a video given as `first=` takes its last frame (shot
+                    //   continuation) and as `last=` takes its first frame (leading into a shot).
+                    let working = self.place.working(self.take);
+                    let mut extract_frame = |slot: &mut Option<String>,
+                                             anchor: Option<kerf_model::making::FrameAnchor>,
+                                             default_last: bool|
+                     -> Result<()> {
+                        let Some(file) = slot.as_deref().map(PathBuf::from) else {
+                            return Ok(());
+                        };
+                        let resolved_anchor = match anchor {
+                            Some(explicit) => explicit,
+                            None if in_motion(&file) => {
+                                if default_last {
+                                    kerf_model::making::FrameAnchor::Last
+                                } else {
+                                    kerf_model::making::FrameAnchor::First
+                                }
+                            }
+                            None => return Ok(()),
+                        };
+                        let tag = resolved_anchor.shown().replace('.', "_");
+                        let still = working.join(format!(
+                            "{}.{tag}.png",
+                            file.file_stem().unwrap_or_default().to_string_lossy()
+                        ));
+                        on_line(&format!(
+                            "taking frame {} of {}",
+                            resolved_anchor.shown(),
+                            file.file_name().unwrap_or_default().to_string_lossy()
+                        ));
+                        self.supervised(
+                            still_command_at(&file, &still, resolved_anchor),
+                            "ffmpeg",
+                            &mut |_| {},
+                        )?;
+                        *slot = Some(still.to_string_lossy().into_owned());
+                        Ok(())
+                    };
+                    extract_frame(
+                        &mut asked.first,
+                        ask.first.as_ref().and_then(Source::anchor),
+                        true,
+                    )?;
+                    extract_frame(
+                        &mut asked.last,
+                        ask.last.as_ref().and_then(Source::anchor),
+                        false,
+                    )?;
+                    for (idx, (ref_path, ref_src)) in
+                        asked.references.iter_mut().zip(&ask.references).enumerate()
+                    {
+                        if let Some(anchor) = ref_src.anchor() {
+                            let file = PathBuf::from(&*ref_path);
+                            let tag = anchor.shown().replace('.', "_");
+                            let still = working.join(format!(
+                                "{}.ref{idx}.{tag}.png",
+                                file.file_stem().unwrap_or_default().to_string_lossy()
                             ));
                             on_line(&format!(
-                                "taking the {} frame of {}",
-                                if end { "last" } else { "first" },
+                                "taking reference frame {} of {}",
+                                anchor.shown(),
                                 file.file_name().unwrap_or_default().to_string_lossy()
                             ));
                             self.supervised(
-                                still_command(&file, &still, end),
+                                still_command_at(&file, &still, anchor),
                                 "ffmpeg",
                                 &mut |_| {},
                             )?;
-                            *said = Some(still.to_string_lossy().into_owned());
+                            *ref_path = still.to_string_lossy().into_owned();
                         }
                     }
                     std::fs::write(&request, asked.file()?)?;
@@ -1454,20 +1503,41 @@ pub(crate) fn in_motion(file: &Path) -> bool {
         })
 }
 
-/// The command that writes the last frame of `file`, or its first, to `still`.
-fn still_command(file: &Path, still: &Path, last: bool) -> Command {
+/// The command that writes a single anchored frame of `file` to `still`.
+fn still_command_at(file: &Path, still: &Path, anchor: kerf_model::making::FrameAnchor) -> Command {
+    use kerf_model::making::FrameAnchor;
     let mut command =
         crate::process::ffmpeg::hidden_command(crate::process::ffmpeg::resolve_ffmpeg_bin());
     command.args(["-hide_banner", "-loglevel", "error", "-y"]);
-    if last {
-        // The last second of it, each frame written over the one before: what is left is the last.
-        command
-            .args(["-sseof", "-1"])
-            .arg("-i")
-            .arg(file)
-            .args(["-update", "1"]);
-    } else {
-        command.arg("-i").arg(file).args(["-frames:v", "1"]);
+    match anchor {
+        FrameAnchor::First | FrameAnchor::Frame(0) => {
+            command.arg("-i").arg(file).args(["-frames:v", "1"]);
+        }
+        FrameAnchor::Last => {
+            // The last second of it, each frame written over the one before: what is left is the last.
+            command
+                .args(["-sseof", "-1"])
+                .arg("-i")
+                .arg(file)
+                .args(["-update", "1"]);
+        }
+        FrameAnchor::Frame(n) => {
+            command.arg("-i").arg(file).args([
+                "-vf",
+                &format!("select=eq(n\\,{n})"),
+                "-fps_mode",
+                "vfr",
+                "-frames:v",
+                "1",
+            ]);
+        }
+        FrameAnchor::Time(t) => {
+            command
+                .args(["-ss", &format!("{:.6}", t.seconds())])
+                .arg("-i")
+                .arg(file)
+                .args(["-frames:v", "1"]);
+        }
     }
     command.arg(still);
     command

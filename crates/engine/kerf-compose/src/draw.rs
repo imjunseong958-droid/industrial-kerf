@@ -315,6 +315,11 @@ impl Drawing {
                 three_d::shade_by_facing(&scene, plan, picture, placement);
             }
             Pass::Normals => flat(picture, [0.0; 3]),
+            Pass::Clay if plan.three_d => {
+                let scene = three_d::Scene::at(sequence, at, size);
+                three_d::shade_by_clay(&scene, plan, picture, placement);
+            }
+            Pass::Clay => flat(picture, three_d::clay_backdrop_color()),
         }
     }
 

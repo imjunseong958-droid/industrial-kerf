@@ -42,8 +42,14 @@ SPEC = {
     "size": [WIDTH, HEIGHT],
     "rate": RATE,
     "seconds": SECONDS,
-    "reads": ["guide", "first", "ref", "regions"],
-    "more": {"steps": STEPS, "guidance": GUIDANCE, "strength": 1.0, "negative": ""},
+    "reads": ["guide", "guide_trust", "first", "ref", "regions"],
+    "more": {
+        "steps": STEPS,
+        "guidance": GUIDANCE,
+        "strength": 1.0,
+        "trust_floor": 0.35,
+        "negative": "",
+    },
 }
 
 STILLS = (".png", ".jpg", ".jpeg", ".webp")
@@ -180,6 +186,34 @@ def number(more, name, default):
         raise RuntimeError(f"`{name}={more.get(name)}` is not a number")
 
 
+def apply_epistemic_trust(video, trust_frames, keep_first=False, floor=0.35):
+    """Spatially weight guide contrast toward neutral VACE grey (127) by per-pixel epistemic trust.
+
+    Pixels with trust=255 (confirmed proxy/source subject core or intentional VFX) retain 100% of
+    the structural guide; boundary mismatch bands (150) and rough backgrounds (96) are softly
+    attenuated toward neutral grey so the diffusion prior refines boundaries using Frame 0 instead
+    of copying coarse proxy silhouettes. Frame 0 is preserved untouched when `keep_first=True`.
+    """
+    import numpy as np
+    from PIL import Image
+
+    floor = max(0.0, min(1.0, float(floor)))
+    weighted = []
+    for idx, frame in enumerate(video):
+        if keep_first and idx == 0:
+            weighted.append(frame)
+            continue
+        trust = trust_frames[min(idx, len(trust_frames) - 1)].convert("L")
+        if trust.size != frame.size:
+            trust = trust.resize(frame.size, Image.BILINEAR)
+        t = np.asarray(trust, dtype=np.float32) / 255.0
+        w = (floor + (1.0 - floor) * t)[..., None]
+        g = np.asarray(frame.convert("RGB"), dtype=np.float32)
+        blended = np.clip(127.0 + w * (g - 127.0), 0.0, 255.0).round().astype(np.uint8)
+        weighted.append(Image.fromarray(blended, mode="RGB"))
+    return weighted
+
+
 def generate(request, out, report, stopped):
     """Make what `request` asks, every file in it a path here, at `out`."""
     import numpy as np
@@ -201,9 +235,19 @@ def generate(request, out, report, stopped):
         video = [Image.new("RGB", (width, height), (127, 127, 127)) for _ in range(count)]
     # White where it makes the picture; black where it keeps what it is handed.
     mask = [Image.new("L", (width, height), 255) for _ in range(count)]
-    if request.get("first"):
+    guides = request.get("guides") or {}
+    has_first = bool(request.get("first"))
+    if has_first:
         video[0] = fit(Image.open(request["first"]), width, height)
         mask[0] = Image.new("L", (width, height), 0)
+    if guide and guides.get("trust"):
+        trust_frames = read_frames(guides["trust"], width, height, count)
+        video = apply_epistemic_trust(
+            video,
+            trust_frames,
+            keep_first=has_first,
+            floor=number(more, "trust_floor", 0.35),
+        )
     references = [fit(Image.open(path), width, height) for path in request.get("references") or []]
     seed = request.get("seed")
     if seed is None:

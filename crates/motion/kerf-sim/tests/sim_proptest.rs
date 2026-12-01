@@ -10,8 +10,9 @@ use kerf_geom::place::Camera;
 use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::Time;
 use kerf_sim::{
-    interpolate_state, plan_tracking_camera, solve_launch_velocity, step_world, Constraint,
-    ParticleFieldSpec, RigidBody, TrajectoryGoal, WorldSpec, WorldTimeline, DEFAULT_STEP_FLICKS,
+    interpolate_state, plan_tracking_camera, solve_cbf_avoidance, solve_launch_velocity,
+    step_world, ActorTrack, CbfConfig, Constraint, ParticleFieldSpec, RigidBody, TrajectoryGoal,
+    WorldSpec, WorldTimeline, DEFAULT_STEP_FLICKS,
 };
 use proptest::prelude::*;
 
@@ -456,4 +457,61 @@ fn tracking_camera_keeps_dynamic_body_centered_through_kerf_camera() {
         step_motion(&smooth) < step_motion(&locked),
         "smoothed camera path should have lower total twist motion"
     );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// Invariants of CBF multi-actor collision avoidance:
+    /// 1. Frame 0 positions are locked to nominal (`p_i[0] == p_nom_i[0]`).
+    /// 2. Whenever Frame 0 is non-overlapping, no two actors ever interpenetrate on any frame.
+    /// 3. Output positions are finite across all frames and actors.
+    #[test]
+    fn cbf_avoidance_guarantees_non_penetration_and_frame0_lock(
+        n_actors in 2usize..=5,
+        starts in prop::collection::vec((-1.8f64..1.8, -1.8f64..1.8), 5),
+        ends in prop::collection::vec((-1.8f64..1.8, -1.8f64..1.8), 5),
+        radii in prop::collection::vec(0.12f64..0.28, 5),
+        gamma in 1.0f64..8.0,
+    ) {
+        let frames = 36usize;
+        // Arrange non-overlapping starts on a circle + jitter so Frame 0 starts safe.
+        let actors: Vec<ActorTrack> = (0..n_actors)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * (i as f64) / (n_actors as f64);
+                let p0 = [1.5 * angle.cos() + 0.1 * starts[i].0, 1.5 * angle.sin() + 0.1 * starts[i].1];
+                let p1 = [ends[i].0, ends[i].1];
+                let positions = (0..frames)
+                    .map(|k| {
+                        let t = k as f64 / (frames - 1) as f64;
+                        [p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t]
+                    })
+                    .collect();
+                ActorTrack {
+                    id: format!("p{i}"),
+                    positions,
+                    radius: radii[i],
+                    yield_weight: 1.0,
+                }
+            })
+            .collect();
+        let cfg = CbfConfig {
+            gamma,
+            ..CbfConfig::default()
+        };
+        let res = solve_cbf_avoidance(&actors, cfg);
+        prop_assert_eq!(res.trajectories.len(), n_actors);
+        for i in 0..n_actors {
+            prop_assert_eq!(res.trajectories[i][0], actors[i].positions[0]);
+            for p in &res.trajectories[i] {
+                prop_assert!(p[0].is_finite() && p[1].is_finite());
+            }
+        }
+        prop_assert!(
+            res.min_clearance_after >= -1e-5,
+            "CBF violated clearance: {} (before {})",
+            res.min_clearance_after,
+            res.min_clearance_before
+        );
+    }
 }

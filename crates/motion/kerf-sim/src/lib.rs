@@ -10,11 +10,13 @@
 //! - [`director`]: inverse goal-constraint shooting solver and smooth $SE(3)$ tracking-camera
 //!   planner for agent-directed scenes.
 
+pub mod avoid;
 pub mod cache;
 pub mod director;
 pub mod solver;
 pub mod world;
 
+pub use avoid::{solve_cbf_avoidance, ActorTrack, AvoidanceResult, CbfConfig};
 pub use cache::WorldTimeline;
 pub use director::{
     adjoint_gradients, plan_tracking_camera, solve_adjoint_control, solve_launch_velocity,

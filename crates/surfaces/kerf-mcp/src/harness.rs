@@ -16,6 +16,7 @@ mod look;
 mod mesh;
 mod preview;
 mod project;
+mod proxy;
 mod readings;
 mod render;
 mod shots;

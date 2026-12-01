@@ -195,6 +195,35 @@ fn a_normals_pass_says_which_way_each_pixel_faces() {
     assert!((one[0] > 128) != (other[0] > 128), "{one:?} {other:?}");
     assert!(one[1].abs_diff(128) <= 3 && one[2] > 200, "{one:?}");
     assert_eq!(Pass::parse("normals"), Some(Pass::Normals));
+    assert_eq!(Pass::parse("clay"), Some(Pass::Clay));
+    assert_eq!(Pass::Clay.name(), "clay");
+    // Clay strips clip color completely: a red ball and a blue ball produce identical grey shading,
+    // while different surface normals shade to distinct neutral-grey values.
+    let ball = |color: &str| {
+        format!(
+            "  track V1 video\n    clip b gen=mesh@1 at=0f dur=24f\n      set kind=ball width=0.8 height=0.8 length=0.8 z=1.5 color={color}\n"
+        )
+    };
+    let red_clay = self::frame(&ball("#ff1010"), Pass::Clay);
+    let blue_clay = self::frame(&ball("#1020ff"), Pass::Clay);
+    assert_eq!(
+        red_clay.rgba, blue_clay.rgba,
+        "clay must ignore surface color"
+    );
+    let center = pixel(&red_clay, 160, 90);
+    let upper_left = pixel(&red_clay, 146, 78);
+    let lower_right = pixel(&red_clay, 174, 102);
+    // Neutral grey everywhere (R == G == B within 1 LSB) and bright studio shading on ball.
+    for px in [center, upper_left, lower_right] {
+        assert!(
+            px[0].abs_diff(px[1]) <= 1 && px[1].abs_diff(px[2]) <= 1,
+            "clay pixel must be neutral grey: {px:?}"
+        );
+    }
+    assert!(
+        upper_left[0] > lower_right[0] + 10,
+        "studio key light from upper-left must shade upper-left brighter than lower-right: ul={upper_left:?} lr={lower_right:?}"
+    );
 }
 
 #[test]
@@ -1089,6 +1118,7 @@ fn guide_passes_on_gpu_hold_to_the_cpu() {
         ("relative", Pass::Relative, false, None),
         ("normals", Pass::Normals, false, None),
         ("motion", Pass::Motion, false, None),
+        ("clay", Pass::Clay, false, None),
     ];
     let at = Rate::FPS_24.time_of(11);
     for (name, pass, hard_edges, matte) in cases {
@@ -1145,7 +1175,7 @@ fn guide_passes_on_gpu_hold_to_the_cpu() {
         );
         // Normals and motion map zero to exact sRGB 0.5 (= 127.5/255), where CPU's 16-bit encode
         // table and GPU float sRGB conversion legitimately differ by 1/255 (127 vs 128).
-        let max_mean = if matches!(pass, Pass::Normals | Pass::Motion) {
+        let max_mean = if matches!(pass, Pass::Normals | Pass::Motion | Pass::Clay) {
             0.6
         } else {
             0.05

@@ -472,7 +472,9 @@ fn told(ask: &Ask, cast: &Cast, directory: &Path) -> Result<Ask> {
                 let same = |given: &Source| {
                     let inside = |source: &Source| match source {
                         Source::File(file) => within(folder, file, "picture").ok(),
-                        Source::Made(_) => None,
+                        Source::Made(_) | Source::FileFrame { .. } | Source::MadeFrame { .. } => {
+                            None
+                        }
                     };
                     inside(given).is_some() && inside(given) == inside(&source)
                 };

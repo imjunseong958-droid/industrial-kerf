@@ -849,6 +849,25 @@ impl Scene {
         .map(|side| kerf_draw::color::to_linear((0.5 + 0.5 * side.clamp(-1.0, 1.0)) as f32))
     }
 
+    /// Untextured neutral grey studio-shaded clay color for a surface at `at` with unit `normal`,
+    /// matching `MODE_CLAY` in `raster_guide.wgsl`.
+    pub(super) fn clay(&self, at: Vector, normal: Vector) -> [f32; 3] {
+        let seen = if dot(minus(self.camera.eye, at), normal) < 0.0 {
+            times(normal, -1.0)
+        } else {
+            normal
+        };
+        let sx = dot(seen, self.camera.right);
+        let sy = -dot(seen, self.camera.down);
+        let sz = -dot(seen, self.camera.forward);
+        // Studio key (-0.35, 0.55, sqrt(0.575)) + fill (0.60, 0.20, sqrt(0.60)).
+        let key = 0.5 + 0.5 * (sx * -0.35 + sy * 0.55 + sz * 0.758_287_5);
+        let fill = (sx * 0.60 + sy * 0.20 + sz * 0.774_596_7).max(0.0);
+        let g =
+            kerf_draw::color::to_linear((0.18 + 0.54 * key + 0.16 * fill).clamp(0.0, 1.0) as f32);
+        [g, g, g]
+    }
+
     /// How far away a clip is, along the camera's way, for drawing far to near: its middle, where
     /// its plane has it.
     pub fn depth(&self, plan: &ClipPlan, placement: &Placement) -> f64 {
@@ -1083,6 +1102,30 @@ pub(super) fn shade_by_facing(
     let (w, h) = (picture.w, picture.h);
     let plane = Plane::of(scene, plan, (w as f64, h as f64), placement);
     let color = scene.facing(plane.point(w as f64 / 2.0, h as f64 / 2.0), plane.normal);
+    picture.px.par_chunks_mut(4).for_each(|pixel| {
+        let alpha = pixel[3];
+        for (channel, color) in pixel[..3].iter_mut().zip(color) {
+            *channel = color * alpha;
+        }
+    });
+}
+
+/// Neutral flat mid-dark backdrop grey for out-of-depth 2D clips in `Pass::Clay`.
+pub(super) fn clay_backdrop_color() -> [f32; 3] {
+    let g = kerf_draw::color::to_linear(0.24);
+    [g, g, g]
+}
+
+/// A clip in depth shaded as untextured neutral studio clay (matching [`Scene::clay`]).
+pub(super) fn shade_by_clay(
+    scene: &Scene,
+    plan: &ClipPlan,
+    picture: &mut Image,
+    placement: &Placement,
+) {
+    let (w, h) = (picture.w, picture.h);
+    let plane = Plane::of(scene, plan, (w as f64, h as f64), placement);
+    let color = scene.clay(plane.point(w as f64 / 2.0, h as f64 / 2.0), plane.normal);
     picture.px.par_chunks_mut(4).for_each(|pixel| {
         let alpha = pixel[3];
         for (channel, color) in pixel[..3].iter_mut().zip(color) {
@@ -1445,6 +1488,17 @@ impl Scene {
     ) -> [f32; 3] {
         let plane = Plane::of(self, plan, size, placement);
         self.facing(plane.point(size.0 / 2.0, size.1 / 2.0), plane.normal)
+    }
+
+    /// Clay-pass flat color for a 3D clip plane on the GPU, matching [`shade_by_clay`].
+    pub(super) fn clay_for_gpu(
+        &self,
+        plan: &ClipPlan,
+        size: (f64, f64),
+        placement: &Placement,
+    ) -> [f32; 3] {
+        let plane = Plane::of(self, plan, size, placement);
+        self.clay(plane.point(size.0 / 2.0, size.1 / 2.0), plane.normal)
     }
 
     /// Projective camera-plane dot products in f64 for [`motion_for_gpu`].

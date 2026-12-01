@@ -29,6 +29,7 @@ const MODE_IDS: u32 = 0u;
 const MODE_DEPTH: u32 = 1u;
 const MODE_NORMALS: u32 = 2u;
 const MODE_MOTION: u32 = 3u;
+const MODE_CLAY: u32 = 4u;
 
 fn srgb_to_lin1(v: f32) -> f32 {
     let c = clamp(v, 0.0, 1.0);
@@ -241,7 +242,7 @@ fn raster_guide(@builtin(global_invocation_id) id: vec3<u32>) {
             let nearness = near_unit / (near_unit + max(ahead, 0.0));
             let g = srgb_to_lin1(nearness);
             col = vec3(g, g, g);
-        } else if pass_mode == MODE_NORMALS {
+        } else if pass_mode == MODE_NORMALS || pass_mode == MODE_CLAY {
             let n0 = vec3(tris[base + 9u], tris[base + 10u], tris[base + 11u]);
             let n1 = vec3(tris[base + 12u], tris[base + 13u], tris[base + 14u]);
             let n2 = vec3(tris[base + 15u], tris[base + 16u], tris[base + 17u]);
@@ -256,11 +257,19 @@ fn raster_guide(@builtin(global_invocation_id) id: vec3<u32>) {
             let sx = dot(n, u.cam_r.xyz);
             let sy = -dot(n, u.cam_d.xyz);
             let sz = -dot(n, u.cam_f.xyz);
-            col = vec3(
-                srgb_to_lin1(0.5 + 0.5 * clamp(sx, -1.0, 1.0)),
-                srgb_to_lin1(0.5 + 0.5 * clamp(sy, -1.0, 1.0)),
-                srgb_to_lin1(0.5 + 0.5 * clamp(sz, -1.0, 1.0)),
-            );
+            if pass_mode == MODE_NORMALS {
+                col = vec3(
+                    srgb_to_lin1(0.5 + 0.5 * clamp(sx, -1.0, 1.0)),
+                    srgb_to_lin1(0.5 + 0.5 * clamp(sy, -1.0, 1.0)),
+                    srgb_to_lin1(0.5 + 0.5 * clamp(sz, -1.0, 1.0)),
+                );
+            } else {
+                // Studio half-Lambert key + rim fill matching `three_d::Scene::clay`.
+                let key = 0.5 + 0.5 * (sx * -0.35 + sy * 0.55 + sz * 0.7582875);
+                let fill = max(0.0, sx * 0.60 + sy * 0.20 + sz * 0.7745967);
+                let g = srgb_to_lin1(clamp(0.18 + 0.54 * key + 0.16 * fill, 0.0, 1.0));
+                col = vec3(g, g, g);
+            }
         } else {
             // MODE_MOTION: perspective-correct next-frame camera-space interpolation.
             let l0 = vec3(tris[base + 24u], tris[base + 25u], tris[base + 26u]);

@@ -704,6 +704,7 @@ fn mesh_ai_guide_passes_hold_to_the_cpu() {
     holds_pass("mesh guide depth", scene, Pass::Depth);
     holds_pass("mesh guide relative", scene, Pass::Relative);
     holds_pass("mesh guide normals", scene, Pass::Normals);
+    holds_pass("mesh guide clay", scene, Pass::Clay);
     holds_pass("mesh guide motion", scene, Pass::Motion);
 }
 

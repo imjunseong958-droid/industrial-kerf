@@ -140,6 +140,20 @@ pub struct Compositor {
     drawing: draw::Drawing,
 }
 
+/// Skeletal animation health metrics for a reconstructed or rigged glTF file:
+/// constant bone-length verification and joint acceleration smoothness.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MotionHealth {
+    /// Maximum relative drift of any bone length across sampled frames, in percent (`0.0` = rigid).
+    pub max_bone_length_drift_pct: f64,
+    /// Root-mean-square joint second-difference acceleration (in file units / s²).
+    pub rms_joint_accel: f64,
+    /// Peak joint second-difference acceleration (in file units / s²).
+    pub max_joint_accel: f64,
+    /// Number of parent-child bone edges verified.
+    pub bones_checked: usize,
+}
+
 /// What the file of a `gen=mesh` clip holds besides its triangles.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshFile {
@@ -151,6 +165,12 @@ pub struct MeshFile {
     /// Which of them the clip plays.
     pub playing: Option<usize>,
     pub cameras: Vec<MeshCamera>,
+    /// Named skeleton joints / animated nodes available for `parts=` retiming.
+    pub bones: Vec<String>,
+    /// Named (or indexed) morph targets available for `morphs=` deformation.
+    pub morph_targets: Vec<String>,
+    /// Bone-length constancy and joint-motion smoothness for the active (or first) animation.
+    pub motion_health: Option<MotionHealth>,
 }
 
 /// A camera in a mesh's file.

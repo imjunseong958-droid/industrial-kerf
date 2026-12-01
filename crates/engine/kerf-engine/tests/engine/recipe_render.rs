@@ -151,3 +151,148 @@ fn a_guide_is_drawn_from_a_sequence_and_handed_to_a_model_by_steps_in_the_docume
         Some("sequence s2 changed after its file was made".to_owned())
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn clay_pass_and_frame_anchored_first_and_ref_extract_exact_frames() {
+    use std::cell::RefCell;
+
+    let folder = tempfile::tempdir().expect("tempdir");
+    let directory = folder.path();
+
+    // 1. Render a 12-frame 3-color source video `src.mp4`:
+    //    frames 0..4 RED, frames 4..8 GREEN, frames 8..12 BLUE.
+    let src_doc = "kerf 1\nproject name=\"src\"\n\
+         media m_src path=\"src.mp4\" rate=12 dur=12f video=160x90\n\
+         \x20 render s_src {out}\n\
+         sequence s_src rate=12 size=160x90 audio=48000\n\
+         \x20 track V1 video\n\
+         \x20   clip c0 gen=solid@1 at=0f dur=4f\n\
+         \x20     set color=#e02020\n\
+         \x20   clip c1 gen=solid@1 at=4f dur=4f\n\
+         \x20     set color=#20c020\n\
+         \x20   clip c2 gen=solid@1 at=8f dur=4f\n\
+         \x20     set color=#2040e0\n";
+    let src_proj = parse_document(src_doc, Catalog::builtin()).unwrap().project;
+    let src_plan = recipe::plan(&src_proj, directory, "m_src", &none()).unwrap();
+    let src_made = recipe::make(
+        &src_proj,
+        directory,
+        &src_plan,
+        &none(),
+        &CancellationToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    std::fs::copy(directory.join(&src_made.stored), directory.join("src.mp4")).unwrap();
+
+    // Helper: read center RGB pixel of an extracted still image via ffmpeg raw rgb24.
+    let center_rgb = |path: &std::path::Path| -> [u8; 3] {
+        let mut cmd =
+            std::process::Command::new(kerf_engine::process::ffmpeg::resolve_ffmpeg_bin());
+        cmd.args([
+            "-v",
+            "error",
+            "-i",
+            &path.to_string_lossy(),
+            "-vf",
+            "scale=8:8",
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ]);
+        let out = kerf_sidecar::output(&mut cmd).expect("ffmpeg read still");
+        assert!(
+            out.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let idx = (4 * 8 + 4) * 3;
+        [out.stdout[idx], out.stdout[idx + 1], out.stdout[idx + 2]]
+    };
+
+    // 2. Recipe with `pass=clay`, `first=src.mp4@0f` (Frame 0 -> RED), `ref=src.mp4@6f` (Frame 6 -> GREEN).
+    let captured_anchored: RefCell<Option<(String, String)>> = RefCell::new(None);
+    let gen_anchored = models(&[("shot", None)], |g| {
+        let first = g.request.first.clone().expect("first extracted");
+        let r0 = g
+            .request
+            .references
+            .first()
+            .cloned()
+            .expect("ref extracted");
+        *captured_anchored.borrow_mut() = Some((first, r0));
+        answers_with_its_guide(g)
+    });
+    let doc_anchored = "kerf 1\nproject name=\"proxy\"\n\
+         media shot path=\"shots/clay_shot.mp4\" rate=12 dur=12f video=160x90\n\
+         \x20 render s_proxy {clay.mp4} pass=clay size=160x90 rate=12\n\
+         \x20 generate model=shot prompt=\"clay test\" guide={clay.mp4} first=src.mp4@0f ref=src.mp4@6f seed=1\n\
+         sequence s_proxy rate=12 size=160x90 audio=48000\n\
+         \x20 track V1 video\n\
+         \x20   clip cube gen=mesh@1 at=0f dur=12f\n\
+         \x20     set kind=box width=0.6 height=0.6 length=0.6 z=2.0\n";
+    let proj_anchored = parse_document(doc_anchored, Catalog::builtin())
+        .unwrap()
+        .project;
+    let plan_anchored = recipe::plan(&proj_anchored, directory, "shot", &gen_anchored).unwrap();
+    assert!(
+        plan_anchored.steps[0].contains("clay"),
+        "expected clay pass in plan: {:?}",
+        plan_anchored.steps
+    );
+    let made = recipe::make(
+        &proj_anchored,
+        directory,
+        &plan_anchored,
+        &gen_anchored,
+        &CancellationToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    let info = kerf_engine::info(&directory.join(&made.stored).to_string_lossy()).unwrap();
+    assert_eq!((info.width, info.height), (Some(160), Some(90)));
+
+    let (first_path, ref_path) = captured_anchored.into_inner().expect("captured");
+    let first_rgb = center_rgb(std::path::Path::new(&first_path));
+    let ref_rgb = center_rgb(std::path::Path::new(&ref_path));
+    assert!(
+        first_rgb[0] > 180 && first_rgb[1] < 60 && first_rgb[2] < 60,
+        "first=src.mp4@0f must extract Frame 0 (RED), got {first_rgb:?}"
+    );
+    assert!(
+        ref_rgb[1] > 140 && ref_rgb[0] < 70 && ref_rgb[2] < 70,
+        "ref=src.mp4@6f must extract Frame 6 (GREEN), got {ref_rgb:?}"
+    );
+
+    // 3. Backwards compatibility: `first=src.mp4` without anchor extracts last frame (BLUE).
+    let captured_last: RefCell<Option<String>> = RefCell::new(None);
+    let gen_last = models(&[("shot", None)], |g| {
+        *captured_last.borrow_mut() = g.request.first.clone();
+        answers_with_its_guide(g)
+    });
+    let doc_last = doc_anchored.replace("first=src.mp4@0f ref=src.mp4@6f", "first=src.mp4");
+    let proj_last = parse_document(&doc_last, Catalog::builtin())
+        .unwrap()
+        .project;
+    let plan_last = recipe::plan(&proj_last, directory, "shot", &gen_last).unwrap();
+    recipe::make(
+        &proj_last,
+        directory,
+        &plan_last,
+        &gen_last,
+        &CancellationToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    let last_path = captured_last.into_inner().expect("captured last");
+    let last_rgb = center_rgb(std::path::Path::new(&last_path));
+    assert!(
+        last_rgb[2] > 180 && last_rgb[0] < 60 && last_rgb[1] < 90,
+        "unanchored first=src.mp4 must keep extracting last frame (BLUE), got {last_rgb:?}"
+    );
+}
