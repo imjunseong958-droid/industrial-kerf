@@ -7,21 +7,20 @@ description: Edit an existing video in 3D/4D by reconstructing a verified proxy 
 
 Use this workflow when an edit needs 3D consistency that 2D compositing or direct I2V cannot hold: novel camera moves (orbit, crane, whip), per-subject or per-limb retiming, multi-actor path edits, or 3D-interacting VFX. For color, cuts, or 2D inserts stay in normal editing or `footage-parts`; for small text-only surface changes use direct I2V.
 
-## 1. Reconstruct the 4D proxy
+## 1. Block a coarse 3D proxy directly from the footage (zero external 3D models required)
 
 - Inspect the source footage first (`look` with `media`, `sheet`, and `facts`).
-- Solve the original camera: `look` with `track: {"camera": true}` (or import a tracker's extrinsics via `look` with `mesh: {"clip": "<set>", "from": "<cam.json>", "fits": "<media>"}`).
-- Build the proxy sequence in the renderer model's shape (`size`) and length (`<= seconds`):
-  - Put reconstructed environment meshes (`gen=mesh@1`) in depth; leave no flat sky backdrop in depth when checking 3D coverage.
-  - Put animated subjects (`gen=mesh@1` with `file="subject.glb"` and `animation=...`) on their own tracks. Inspect rigs with `look` (`mesh: {"clip": "..."}`) to read `bones`, `morphTargets`, and `motionHealth` (check `maxBoneLengthDriftPct` and `maxJointAccel` before editing).
-  - Generate or track a subject matte (`matte.mp4`) if you need silhouette verification or Bilevel fitting.
+- Solve the original camera when it moves: `look` with `track: {"camera": true}` (or import external extrinsics via `look` with `mesh: {"clip": "<set>", "from": "<cam.json>", "fits": "<media>"}`).
+- Build a lightweight coarse 3D proxy in the renderer model's `size` and `<= seconds` — the neural renderer takes photorealistic texture and fine silhouette from `first=<src>@0f` and `ref=`, so coarse 3D layout + motion + occlusion order is enough:
+  - Use built-in 1-line 3D proxies on `gen=mesh@1`: `kind=room` (floor + ceiling + 3 walls for >90% novel-view coverage), `kind=car` (chassis + cabin + 4 wheels), `kind=human` (`animation="walk"|"run"` procedural bipedal puppet with `parts="arms=... legs=..."`), plus `box`/`ball`/`cylinder`, or a rigged `.glb` (`look` with `mesh` reports `bones`, `morphTargets`, and `motionHealth`: `maxBoneLengthDriftPct`, `maxJointAccel`).
+  - Lift moving 2D subjects to 3D ground trajectories with zero ML models: track the foot/wheel contact points via `look` (`track`), then call `look` with `proxy: {"lift": {"clip": "<id>", "points": [...], "groundY": 0.55}}` (anisotropic projective Gauss-Newton smoother) and apply the emitted `set` script.
 
 ## 2. Verify and numerically fit the proxy before editing
 
 Do not burn turns nudging 3D coordinates by eye. Place roughly, then verify and solve mechanically:
 
 - Grounding & contacts: `look` with `stands` and run its `script` to fix floating, sunk, or intersecting clips.
-- Silhouette alignment & Bilevel fit: `look` with `proxy: {"matte": "<matte>", "clips": ["<subject>"]}` to measure `meanIou` and `chamfer`. If `meanIou < 0.75`, run `look` with `proxy: {"fit": "<subject>", "matte": "<matte>"}` and apply the returned `set` script.
+- Silhouette alignment & Bilevel fit: `look` with `proxy: {"matte": "<matte>", "clips": ["<subject>"]}` to measure `meanIou` and `chamfer`. If `meanIou < 0.75`, run `look` with `proxy: {"fit": "<subject>", "matte": "<matte>"}` (static pose) or `proxy: {"fitTrack": "<subject>", "matte": "<matte>", "knots": 3}` (moving 3D spline) and apply the returned `set` script.
 - Novel-view 3D set coverage: before adding a camera orbit or crane, run `look` with `proxy: {"coverage": true, "focusDepth": <z>}`. If `minCovered < 0.75` on the direction you plan to move, add back/side geometry so the renderer does not see empty voids.
 
 ## 3. Edit cleanly in 4D
