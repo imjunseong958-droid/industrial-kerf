@@ -10,10 +10,9 @@ Use this workflow when an edit needs 3D consistency that 2D compositing or direc
 ## 1. Block a coarse 3D proxy directly from the footage (zero external 3D models required)
 
 - Inspect the source footage first (`look` with `media`, `sheet`, and `facts`).
-- Solve the original camera when it moves: `look` with `track: {"camera": true}` (or import external extrinsics via `look` with `mesh: {"clip": "<set>", "from": "<cam.json>", "fits": "<media>"}`).
-- Build a lightweight coarse 3D proxy in the renderer model's `size` and `<= seconds` — the neural renderer takes photorealistic texture and fine silhouette from `first=<src>@0f` and `ref=`, so coarse 3D layout + motion + occlusion order is enough:
-  - Use built-in 1-line 3D proxies on `gen=mesh@1`: `kind=room` (floor + ceiling + 3 walls for >90% novel-view coverage), `kind=car` (chassis + cabin + 4 wheels), `kind=human` (`animation="walk"|"run"` procedural bipedal puppet with `parts="arms=... legs=..."`), plus `box`/`ball`/`cylinder`, or a rigged `.glb` (`look` with `mesh` reports `bones`, `morphTargets`, and `motionHealth`: `maxBoneLengthDriftPct`, `maxJointAccel`).
-  - Lift moving 2D subjects to 3D ground trajectories with zero ML models: track the foot/wheel contact points via `look` (`track`), then call `look` with `proxy: {"lift": {"clip": "<id>", "points": [...], "groundY": 0.55}}` (anisotropic projective Gauss-Newton smoother) and apply the emitted `set` script.
+- **One-shot zero-model auto-block (preferred starting point)**: call `look` with `proxy: {"autoBlock": {"kind": "car"|"human"|"box", "clip": "<id>", "box": [x0, y0, x1, y1], "matteOut": "guides/matte.mp4", "trustOut": "guides/trust.mp4", "addRoom": true}}`. With zero external ML models, this estimates the projective horizon (`horizon`), tracks the moving silhouette via GraphCut/optical flow, writes `matte.mp4` and `trust.mp4`, lifts a smooth 3D trajectory via Anisotropic Projective Bundle Adjustment, refines the moving 3D spline via Bilevel silhouette fitting, and returns a ready-to-run edit script.
+- Solve the original camera when it moves: `look` with `track: {"camera": true}` (or estimate horizon/tilt on any frame via `look` with `proxy: {"horizon": true}`, or import external extrinsics via `look` with `mesh: {"clip": "<set>", "from": "<cam.json>", "fits": "<media>"}`).
+- Or block manually with built-in 1-line 3D proxies on `gen=mesh@1`: `kind=room` (floor + ceiling + 3 walls for >90% novel-view coverage), `kind=car` (chassis + cabin + 4 wheels), `kind=human` (`animation="walk"|"run"` procedural bipedal puppet with `parts="arms=... legs=..."`), plus `box`/`ball`/`cylinder`, or a rigged `.glb` (`look` with `mesh` reports `bones`, `morphTargets`, and `motionHealth`). For manual 2D→3D lifting, track foot/wheel points via `look` (`track`) and call `look` with `proxy: {"lift": {"clip": "<id>", "points": [...], "groundY": 0.55}}`.
 
 ## 2. Verify and numerically fit the proxy before editing
 
@@ -33,7 +32,8 @@ Do not burn turns nudging 3D coordinates by eye. Place roughly, then verify and 
 ## 4. Select multi-view references and render
 
 - Pick complementary appearance frames automatically: `look` with `proxy: {"refs": 4, "media": "<source-media>"}` runs submodular coverage selection anchored at Frame 0 and returns `recipeArgs` (`first=<src>@0f ref=<src>@...`).
-- Optional precision map: for coarse proxies, `look` with `proxy: {"matte": "<matte>", "clips": ["<subject>"], "trustOut": "guides/trust.mp4"}` writes a per-pixel `guide_trust` map (`255` confirmed subject, `150` boundary band, `96` rough background).
+- Optional precision map: `autoBlock` writes `guides/trust.mp4` directly (or generate it via `look` with `proxy: {"matte": "<matte>", "clips": ["<subject>"], "trustOut": "guides/trust.mp4"}`). On `wan-vace`, pass `trust_mode="spectral_rms"` (2D spatial LF/HF residual split + RMS energy conservation) or `"latent"` to preserve Frame 0 while sharpening photorealistic background & subject detail.
+- Fast interactive previews before final full-res render: `kerf-gen`'s `POST /v1/preview` caches unchanged prompt/Frame-0/reference VAE latents, warm-starts small proxy edits via Continuation Homotopy (`warm_start=true`), and supports zero-muxing `.jpg` contact strips and opt-in sub-second surrogate decoding (`decode="surrogate"`).
 - Wire the shot steps:
   1. `step <shot> add render <proxy-seq> {clay.mp4} size=<W>x<H> rate=<R> pass=clay` (add `pass=depth` / `pass=ids` / `pass=normals` if the renderer reads them).
   2. `step <shot> add generate model=<renderer> prompt="<appearance + edited action>" guide={clay.mp4} first=<src>@0f ref=<src>@<f1>f ... [guide_trust=guides/trust.mp4] seconds=<S> seed=<N>`

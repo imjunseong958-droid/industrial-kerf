@@ -6,8 +6,10 @@ use super::tools::ProxyInput;
 use super::{program, program_position, resolve_project_source_path};
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
 use kerf_engine::analysis::proxy::{
-    fit_proxy_track_video, fit_proxy_video, lift_ground_track, novel_coverage, select_refs,
-    sequence_fps, silhouette_iou, write_epistemic_trust_video, SilhouetteReport, TrackObservation,
+    auto_block_proxy, estimate_sequence_horizon, fit_proxy_track_video, fit_proxy_video,
+    lift_ground_track, novel_coverage, select_refs, sequence_fps, silhouette_iou,
+    write_epistemic_trust_video, AutoBlockSpec, HorizonEstimate, SilhouetteReport,
+    TrackObservation,
 };
 use kerf_model::{Project, Time};
 use serde_json::{json, Value};
@@ -41,7 +43,17 @@ fn resolve_matte_path(project: &Project, dir: &Path, matte: &str) -> Result<Path
     Ok(path)
 }
 
-fn safe_project_output(dir: &Path, rel: &str) -> Result<PathBuf, McpError> {
+fn horizon_json(h: &HorizonEstimate) -> Value {
+    json!({
+        "v": h.v,
+        "tiltDeg": h.tilt_deg,
+        "confidence": h.confidence,
+        "pairs": h.pairs,
+        "suggestedGroundY": h.suggested_ground_y,
+    })
+}
+
+fn safe_project_output(dir: &Path, field: &str, rel: &str) -> Result<PathBuf, McpError> {
     let path = Path::new(rel);
     if path.is_absolute()
         || path
@@ -50,7 +62,7 @@ fn safe_project_output(dir: &Path, rel: &str) -> Result<PathBuf, McpError> {
     {
         return Err(McpError::new(
             McpCode::InvalidArguments,
-            format!("`trustOut` must be a relative path inside the project folder: `{rel}`"),
+            format!("`{field}` must be a relative path inside the project folder: `{rel}`"),
         ));
     }
     Ok(dir.join(path))
@@ -67,15 +79,17 @@ impl KerfMcpRouter {
     ) -> Result<Value, McpError> {
         if req.matte.is_none()
             && !req.coverage
+            && !req.horizon
             && req.fit.is_none()
             && req.fit_track.is_none()
             && req.lift.is_none()
+            && req.auto_block.is_none()
             && req.refs.is_none()
             && req.trust_out.is_none()
         {
             return Err(McpError::new(
                 McpCode::InvalidArguments,
-                "`proxy` needs at least one of `matte`, `coverage`, `lift`, `fit`, `fitTrack`, `refs`, or `trustOut`",
+                "`proxy` needs at least one of `autoBlock`, `horizon`, `matte`, `coverage`, `lift`, `fit`, `fitTrack`, `refs`, or `trustOut`",
             ));
         }
 
@@ -89,6 +103,121 @@ impl KerfMcpRouter {
             "sequence": seq_id,
             "revision": revision,
         });
+
+        if req.horizon {
+            let at = match &req.at {
+                Some(text) => program_position(project, seq, text)?,
+                None => Time::ZERO,
+            };
+            let h = estimate_sequence_horizon(&resolved, Some(seq_id), at).map_err(engine_error)?;
+            out["horizon"] = horizon_json(&h);
+        }
+
+        if let Some(ab) = &req.auto_block {
+            if ab.inside.is_empty() && ab.bbox.is_none() {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`proxy.autoBlock` needs `box` or `inside` points in 0..=1 frame coordinates",
+                ));
+            }
+            let within = |v: &f64| (0.0..=1.0).contains(v);
+            if !ab
+                .inside
+                .iter()
+                .chain(&ab.outside)
+                .flatten()
+                .chain(ab.bbox.iter().flatten())
+                .all(within)
+            {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`autoBlock` coordinates (`box`, `inside`, `outside`) must lie in 0..=1",
+                ));
+            }
+            let from = match &ab.from {
+                Some(text) => program_position(project, seq, text)?,
+                None => Time::ZERO,
+            };
+            let to = match &ab.to {
+                Some(text) => program_position(project, seq, text)?,
+                None => seq.duration(),
+            };
+            if from.is_negative() || to <= from {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`autoBlock` requires `0 <= from < to`",
+                ));
+            }
+            let matte_path = match &ab.matte_out {
+                Some(rel) => Some(safe_project_output(&self.dir, "autoBlock.matteOut", rel)?),
+                None => None,
+            };
+            let trust_path = match &ab.trust_out {
+                Some(rel) => Some(safe_project_output(&self.dir, "autoBlock.trustOut", rel)?),
+                None => None,
+            };
+            let kind = ab.kind.as_deref().unwrap_or("box");
+            let clip_id = ab.clip.as_deref().unwrap_or("proxy1");
+            let spec = AutoBlockSpec {
+                kind,
+                clip_id,
+                hints: kerf_track::Hints {
+                    inside: ab.inside.clone(),
+                    outside: ab.outside.clone(),
+                    bbox: ab.bbox,
+                },
+                from,
+                to,
+                ground_y: ab.ground_y,
+                smooth: ab.smooth.unwrap_or(6.0),
+                knots: ab.knots.unwrap_or(3).clamp(2, 6),
+                refine: ab.refine.unwrap_or(true),
+                add_room: ab.add_room,
+                matte_out: matte_path.as_deref(),
+                trust_out: trust_path.as_deref(),
+            };
+            let report = auto_block_proxy(&resolved, Some(seq_id), &spec).map_err(engine_error)?;
+            let mut ab_json = json!({
+                "clip": report.clip,
+                "kind": report.kind,
+                "trackedFrames": report.tracked_frames,
+                "lostAt": report.lost_at.map(|f| format!("{f}f")),
+                "horizon": horizon_json(&report.horizon),
+                "lift": {
+                    "groundY": report.lift.ground_y,
+                    "estimatedHeight": report.lift.estimated_height,
+                    "rmsAccelRaw": report.lift.rms_accel_raw,
+                    "rmsAccelSmoothed": report.lift.rms_accel_smoothed,
+                    "meanReprojErr": report.lift.mean_reproj_err,
+                },
+                "elapsedMs": report.elapsed_ms,
+                "script": report.script,
+            });
+            if let Some(ref rel) = ab.matte_out {
+                ab_json["mattePath"] = json!(rel);
+            }
+            if let Some(ref f) = report.fit {
+                ab_json["fit"] = json!({
+                    "knots": f.knots,
+                    "before": silhouette_json(&f.before),
+                    "after": silhouette_json(&f.after),
+                    "y": f.y,
+                    "scale": f.scale,
+                    "evaluations": f.evaluations,
+                    "elapsedMs": f.elapsed_ms,
+                });
+            }
+            if let Some(ref tr) = report.trust {
+                ab_json["trust"] = json!({
+                    "path": ab.trust_out,
+                    "frames": tr.frames,
+                    "confirmedShare": tr.confirmed_share,
+                    "boundaryShare": tr.boundary_share,
+                    "bgShare": tr.bg_share,
+                });
+            }
+            out["autoBlock"] = ab_json;
+        }
 
         if req.coverage {
             let at = match &req.at {
@@ -256,7 +385,7 @@ impl KerfMcpRouter {
                 ));
             };
             let matte_path = resolve_matte_path(project, &self.dir, matte)?;
-            let out_path = safe_project_output(&self.dir, trust_rel)?;
+            let out_path = safe_project_output(&self.dir, "trustOut", trust_rel)?;
             let report = write_epistemic_trust_video(
                 &resolved,
                 Some(seq_id),

@@ -6039,3 +6039,108 @@ fn proxy_lift_and_fit_track_sketch_moving_car_and_room_in_3d() {
     assert_eq!(fit_applied["status"], "accepted", "{fit_applied}");
     assert_eq!(fit_applied["check"]["valid"], true, "{fit_applied}");
 }
+
+#[test]
+fn proxy_horizon_and_auto_block_sketch_from_footage_in_one_call() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+
+    // Render a real synthetic footage video (bright room + moving red car) as `footage.mp4`.
+    let footage_doc = "kerf 1\n\
+        project name=\"footage_src\"\n\
+        media m_src path=\"footage.mp4\" rate=16 dur=10f video=320x180\n  \
+          render s1 {out} size=320x180 rate=16\n\
+        sequence s1 rate=16 size=320x180 audio=48000\n  \
+          track V1 video\n    \
+            clip bg gen=solid@1 at=0f dur=10f\n      \
+              set color=#d8dee8\n  \
+          track V2 video\n    \
+            clip curb_l gen=mesh@1 at=0f dur=10f\n      \
+              set kind=box width=0.14 height=0.10 length=7.5 color=#26303d x=-0.95 y=0.52 z=4.0\n  \
+          track V3 video\n    \
+            clip curb_r gen=mesh@1 at=0f dur=10f\n      \
+              set kind=box width=0.14 height=0.10 length=7.5 color=#26303d x=0.95 y=0.52 z=4.0\n  \
+          track V4 video\n    \
+            clip car gen=mesh@1 at=0f dur=10f\n      \
+              set kind=car width=0.85 height=0.45 length=1.55 color=#d42420 x={0f:-0.28 9f:0.24} y=0.22 z={0f:2.5 9f:2.1} rotate_y={0f:65 9f:80}\n";
+    let src_proj = kerf_lang::parse_document(footage_doc, kerf_model::Catalog::builtin())
+        .unwrap()
+        .project;
+    let empty_gen = kerf_generate::Generator::read(&dir.path().join("no_models.json")).unwrap();
+    let plan = kerf_engine::recipe::plan(&src_proj, dir.path(), "m_src", &empty_gen).unwrap();
+    let made = kerf_engine::recipe::make(
+        &src_proj,
+        dir.path(),
+        &plan,
+        &empty_gen,
+        &kerf_engine::CancellationToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    std::fs::copy(
+        dir.path().join(&made.stored),
+        dir.path().join("footage.mp4"),
+    )
+    .unwrap();
+
+    // Fresh project containing ONLY the raw 2D footage (zero 3D proxy clips, zero matte files!).
+    std::fs::write(
+        dir.path().join("project.kerf"),
+        "kerf 1\n\
+         project name=\"raw_footage\"\n\
+         media m1 path=\"footage.mp4\" rate=16 dur=10f video=320x180\n\
+         sequence s1 rate=16 size=320x180 audio=48000\n  \
+           track V1 video\n    \
+             clip src media=m1 at=0f dur=10f\n",
+    )
+    .unwrap();
+
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+    router.set_permissions(Some(kerf_mcp::permissions::Permissions {
+        mode: kerf_mcp::permissions::Mode::Auto,
+        ..kerf_mcp::permissions::Permissions::default()
+    }));
+
+    // 1. Standalone projective horizon check on the raw 2D footage.
+    let hz = ok(&router, "look", json!({"proxy": {"horizon": true}}));
+    let hv = hz["horizon"]["v"].as_f64().unwrap();
+    assert!(
+        (hv - 0.50).abs() < 0.12,
+        "raw footage horizon should lie near center: {hz}"
+    );
+
+    // 2. One-shot zero-model autoBlock: tracks car, writes matte+trust, lifts+fits 3D proxy, returns script!
+    let ab = ok(
+        &router,
+        "look",
+        json!({
+            "proxy": {
+                "autoBlock": {
+                    "kind": "car",
+                    "clip": "hero_car",
+                    "box": [0.16, 0.42, 0.58, 0.78],
+                    "groundY": 0.45,
+                    "knots": 2,
+                    "addRoom": true,
+                    "matteOut": "guides/matte.mp4",
+                    "trustOut": "guides/trust.mp4"
+                }
+            }
+        }),
+    );
+    let block = &ab["autoBlock"];
+    assert_eq!(block["trackedFrames"], 10, "{ab}");
+    assert!(dir.path().join("guides/matte.mp4").is_file());
+    assert!(dir.path().join("guides/trust.mp4").is_file());
+    assert!(
+        block["fit"]["after"]["meanIou"].as_f64().unwrap() > 0.65,
+        "one-shot zero-model autoBlock should fit moving car cleanly: {ab}"
+    );
+    let script = block["script"].as_str().unwrap();
+    let applied = ok(&router, "edit", json!({"script": script}));
+    assert_eq!(applied["status"], "accepted", "{applied}");
+    assert_eq!(applied["check"]["valid"], true, "{applied}");
+}

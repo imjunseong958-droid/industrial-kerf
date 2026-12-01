@@ -324,7 +324,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.refuse(500, "the model ended and wrote nothing")
             sha256 = self.store.keep(out)
             elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
-            return self.answer(200, {"out": sha256, "elapsed_ms": elapsed_ms})
+            payload = {"out": sha256, "elapsed_ms": elapsed_ms}
+            if hasattr(model, "last_stats"):
+                stats = model.last_stats()
+                if stats:
+                    payload["stats"] = stats
+            return self.answer(200, payload)
         except Exception as error:
             traceback.print_exc()
             return self.refuse(500, str(error))

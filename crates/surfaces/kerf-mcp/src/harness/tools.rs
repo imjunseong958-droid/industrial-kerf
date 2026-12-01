@@ -36,7 +36,7 @@ With `follows`, how a take's depth read back holds beside the guide a sequence d
 With `signal`, the keys of a signal clip from the onsets of a sound on the timeline, so that what a model is told happens on its beats. \
 With `shows` and `at`, what shows of each clip on those frames, read from the frame and not from the document: where each is, what hides it, and what has left the frame. Read it of a scene in depth before a making is asked for. \
 With `stands`, what each clip in depth stands on, measured in the scene and not on a frame: which floats over the floor and by how much, which is sunk in it, which goes through another, and the line that sets it down. Place a thing roughly, read this, and run the line. \
-With `proxy`, 4D proxy-scene tools: silhouette IoU & Chamfer against a source matte (`matte`), novel-view 3D set coverage (`coverage`), Bilevel continuous 3D pose/scale fitting (`fit` + `matte`), submodular multi-view reference selection (`refs` + `media` returning `first=...@0f ref=...@Nf`), and epistemic conditioning trust video (`trustOut`). \
+With `proxy`, 4D proxy-scene tools: zero-model one-shot video-to-3D sketching (`autoBlock` — estimates horizon, tracks silhouette, emits `matteOut`/`trustOut`, lifts & fits a `kind=car|human|box` proxy in one call), projective horizon estimation (`horizon`), silhouette IoU & Chamfer (`matte`), novel-view 3D set coverage (`coverage`), 2D->3D ground trajectory lifting (`lift`), static/dynamic Bilevel 3D fitting (`fit` / `fitTrack` + `matte`), submodular multi-view reference selection (`refs` + `media`), and epistemic conditioning trust video (`trustOut`). \
 With `direct`, inverse physics launch velocity (`clip`+`target`+`at`), smooth $SE(3)$ tracking cameras (`follow`), Frame-0-anchored camera moves (`cameraPath`: `orbit`/`crane`/`whip`), and CBF multi-actor collision avoidance (`separate`). \
 With `graph`, a media its steps make as the graph the person sees of it in the editor: its steps and what each reads, wired, with what would refuse its making. With `takes`, each take of a shot held to its guide by where its subject is, to choose among them by. What they can see and set there you can: read the graph before you change a shot, and say what you changed by its nodes. \
 With `proposal` it shows what a pending proposal would make: its document, \
@@ -573,12 +573,47 @@ pub(crate) struct LiftInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
+pub(crate) struct AutoBlockInput {
+    #[schemars(extend("enum" = ["car", "human", "box", "room"]))]
+    pub(crate) kind: Option<String>,
+    pub(crate) clip: Option<String>,
+    #[serde(default)]
+    #[schemars(with = "Vec<Vec<f64>>")]
+    pub(crate) inside: Vec<[f64; 2]>,
+    #[serde(default)]
+    #[schemars(with = "Vec<Vec<f64>>")]
+    pub(crate) outside: Vec<[f64; 2]>,
+    #[serde(rename = "box")]
+    #[schemars(with = "Option<Vec<f64>>")]
+    pub(crate) bbox: Option<[f64; 4]>,
+    pub(crate) from: Option<String>,
+    pub(crate) to: Option<String>,
+    #[serde(rename = "groundY")]
+    pub(crate) ground_y: Option<f64>,
+    pub(crate) smooth: Option<f64>,
+    #[schemars(range(min = 2, max = 6))]
+    pub(crate) knots: Option<usize>,
+    pub(crate) refine: Option<bool>,
+    #[serde(rename = "addRoom")]
+    #[serde(default)]
+    pub(crate) add_room: bool,
+    #[serde(rename = "matteOut")]
+    pub(crate) matte_out: Option<String>,
+    #[serde(rename = "trustOut")]
+    pub(crate) trust_out: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = fields_unsaid)]
 pub(crate) struct ProxyInput {
     pub(crate) matte: Option<String>,
     #[serde(default)]
     pub(crate) clips: Vec<String>,
     #[serde(default)]
     pub(crate) coverage: bool,
+    #[serde(default)]
+    pub(crate) horizon: bool,
     pub(crate) at: Option<String>,
     #[serde(rename = "focusDepth")]
     pub(crate) focus_depth: Option<f64>,
@@ -588,6 +623,8 @@ pub(crate) struct ProxyInput {
     #[schemars(range(min = 2, max = 6))]
     pub(crate) knots: Option<usize>,
     pub(crate) lift: Option<LiftInput>,
+    #[serde(rename = "autoBlock")]
+    pub(crate) auto_block: Option<AutoBlockInput>,
     #[schemars(range(min = 1, max = 24))]
     pub(crate) frames: Option<usize>,
     #[schemars(range(min = 1, max = 16))]
