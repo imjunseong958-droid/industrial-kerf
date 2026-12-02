@@ -176,7 +176,7 @@ fn protocol_markdown(metadata: &Value, tools: &[ToolDefinition]) -> Result<Strin
     output.push_str("# Kerf agent protocol\n\n");
     write_metadata_markdown(&mut output, metadata);
     output.push_str(
-        "All project state is owned by `kerfd`. Agents read the annotated `.kerf` document with `look`, change it with `edit` scripts, render with `render`, and ask for media to be made from their recipes with `make`. Every edit is a proposal until a person accepts it, unless the person's own permissions accept an agent's edits. The resource `kerf://reference` holds the edit language and every property, effect, transition, and generator. Generated files are documentation only.\n\n",
+        "All project state is owned by `kerfd`. Agents read the annotated `.kerf` document with `look`, change it with `edit` scripts, synthesize procedural 3D/SDF/rigged `.glb` meshes and run Reynolds adjoint fitting with `synth`, render with `render`, and ask for media to be made from their recipes with `make`. Every edit is a proposal until a person accepts it, unless the person's own permissions accept an agent's edits. The resource `kerf://reference` holds the edit language and every property, effect, transition, and generator. Generated files are documentation only.\n\n",
     );
     output.push_str("## Proposals\n\n");
     output.push_str(

@@ -20,6 +20,7 @@ mod proxy;
 mod readings;
 mod render;
 mod shots;
+mod synth;
 mod tools;
 mod track;
 
@@ -46,7 +47,7 @@ static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
 const MAX_INLINE_ARTIFACT_BYTES: usize = 8 * 1024 * 1024;
 
 /// The tools every agent and MCP client uses.
-pub const TOOL_NAMES: &[&str] = &["look", "edit", "render", "make"];
+pub const TOOL_NAMES: &[&str] = &["look", "edit", "render", "make", "synth"];
 
 /// As many frames as one tool result carries to a model.
 const MAX_LOOK_FRAMES: usize = kerf_agent::MAX_TOOL_RESULT_IMAGES;

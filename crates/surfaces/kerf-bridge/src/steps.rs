@@ -50,6 +50,7 @@ pub(crate) fn running(name: &str, targets: &AgentTargetSummary) -> String {
         "edit" => said("Editing", &about, "Editing the cut"),
         "render" => "Rendering".to_owned(),
         "make" => "Preparing a making".to_owned(),
+        "synth" => said("Synthesizing 3D", &about, "Synthesizing 3D mesh"),
         "suggest" => "Suggesting next steps".to_owned(),
         "session.read" => "Reading earlier work".to_owned(),
         other => said(other, &about, other),
@@ -71,6 +72,7 @@ pub(crate) fn finished(
             "edit" => "The edit",
             "render" => "The render",
             "make" => "The making",
+            "synth" => "3D synthesis",
             other => other,
         };
         let reason = summary
@@ -120,6 +122,7 @@ pub(crate) fn finished(
             "stopped" => format!("Stopped making {media}"),
             _ => format!("Checked the making of {media}"),
         },
+        "synth" => said("Synthesized 3D", &about, "Synthesized 3D mesh"),
         "suggest" => "Suggested next steps".to_owned(),
         "session.read" => "Read earlier work".to_owned(),
         other => said(other, &about, other),

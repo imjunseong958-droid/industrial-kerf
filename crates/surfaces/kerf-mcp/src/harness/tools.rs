@@ -96,6 +96,15 @@ the conversation, and make it. Then look at the take, and change one thing for t
   sequence as a timeline file another editor opens instead, `otio` for DaVinci \
   Resolve and Premiere Pro or `fcpxml` for Final Cut Pro and DaVinci Resolve, \
   and answers with `notCarried`, what that file leaves out: say it to the person.
+- `synth` is Kerf's built-in zero-model 3D geometry & rig synthesis layer: pass `parts` \
+  (`box`/`bevel`, `sphere`, `cylinder`, `capsule`, `torus`, 2D polygon `extrude`, `lathe`, \
+  `loft`, non-flat `heightfield`/stairs/ramps, Smooth-CSG `sdf`, raw `mesh`, or 17-joint \
+  skinned `humanoid` rigs with pose presets, joint angles, and keyframed animations) with \
+  declarative gauge-invariant `contact` (`on`/`against`) and projective `place` (`box` + \
+  `groundY`) to compile a `.glb` inside the project and get a ready-to-run `edit` script. \
+  Pass `fit` for 7-DoF rigid Reynolds-Transport adjoint fitting (`x, y, z, scale, rotate_x, \
+  rotate_y, rotation`) or `fitPose` for 20-DoF articulated humanoid pose fitting directly \
+  from a matte.
 
 Reusable presets are portable .kerfpreset files. `look` with `presets: true` \
 lists project presets: the shared `presets/` library first, then \
@@ -197,6 +206,25 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
              an OpenTimelineIO `.otio` or a Final Cut Pro `.fcpxml`, at once and with no \
              Python, and lists what the file does not carry.",
             input_schema::<RenderInput>(),
+            ToolAnnotations {
+                read_only_hint: Some(false),
+                destructive_hint: Some(false),
+                idempotent_hint: Some(false),
+            },
+        ),
+        "synth" => (
+            "Zero-model built-in 3D geometry, Smooth-CSG SDF, and parametric 17-joint humanoid rig \
+             synthesis layer. Compiles declarative `parts` (box/bevel, sphere, cylinder, capsule, \
+             torus, 2D polygon `extrude`, `lathe`, `loft`, non-flat `heightfield`/stairs/ramps, \
+             watertight Marching-Tetrahedra Smooth-CSG `sdf`, raw `mesh`, and skinned `humanoid` \
+             rigs with pose presets, arbitrary joint angles, and keyframed animations) directly to \
+             a `.glb` inside the project with declarative gauge-invariant `contact` (`on`/`against`) \
+             and projective `place` (`box` + `groundY`), returning a ready-to-run `edit` script for \
+             Kerf's GPU multi-pass renderer (`clay`/`depth`/`normals`/`ids`/`motion`). Also runs \
+             Reynolds-Transport boundary-integral adjoint inverse fitting: `fit` (7-DoF rigid pose \
+             including pitch/roll) and `fitPose` (20-DoF articulated humanoid pose from a matte, \
+             exporting the fitted rigged `.glb`).",
+            input_schema::<SynthInput>(),
             ToolAnnotations {
                 read_only_hint: Some(false),
                 destructive_hint: Some(false),
@@ -739,6 +767,89 @@ pub(super) struct RenderInput {
     /// Write the sequence, whole, as a timeline file another editor opens, in place of rendering it: `otio`, OpenTimelineIO JSON, which DaVinci Resolve and Premiere Pro import, or `fcpxml`, Final Cut Pro XML 1.9, which Final Cut Pro and DaVinci Resolve import and Premiere Pro does not. It is written at once, to `output` in the project's `deliveries` folder, with the media named by where their files are. `notCarried` lists what the file leaves out, each with the `code` of its kind, `at` the clip, track, or transition it is, and what happened to it: clips that play no media file (titles, generators, nested sequences) arrive as gaps; captions, clip properties, masks and effects, links, and the mix are not written; a speed ramp is written as its speed overall and reverse as forward; a transition that is no dissolve arrives as one, and in an `fcpxml` one off the first video track as a cut; an `otio` has no frame size. `check` lists what arrives changed in form: an `fcpxml` has no tracks, so every track but the first video track arrives as connected clips. Tell the person what is in both. Use with `sequence` or `proposal` only.
     #[schemars(extend("enum" = kerf_interchange::Format::ALL.map(kerf_interchange::Format::name)))]
     pub(super) handoff: Option<String>,
+}
+
+/// Gauge-fixed projective placement from a 2D bounding box `[x0, y0, x1, y1]` (0..=1) on a ground plane.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = fields_unsaid)]
+pub(crate) struct SynthPlaceInput {
+    #[serde(rename = "box")]
+    #[schemars(with = "Vec<f64>")]
+    pub(crate) bbox: [f64; 4],
+    #[serde(rename = "groundY")]
+    pub(crate) ground_y: Option<f64>,
+    #[serde(rename = "rotateY")]
+    pub(crate) rotate_y: Option<f64>,
+}
+
+/// Reynolds-Transport 7-DoF rigid pose adjoint fit request (`x, y, z, scale, rotate_x, rotate_y, rotation`).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = fields_unsaid)]
+pub(crate) struct SynthFitInput {
+    pub(crate) clip: String,
+    pub(crate) matte: String,
+    pub(crate) at: Option<String>,
+    #[serde(rename = "allowTiltRoll")]
+    pub(crate) allow_tilt_roll: Option<bool>,
+    #[schemars(range(min = 5, max = 160))]
+    pub(crate) iterations: Option<usize>,
+}
+
+/// Reynolds-Transport 20-DoF articulated humanoid pose adjoint fit request.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = fields_unsaid)]
+pub(crate) struct SynthFitPoseInput {
+    pub(crate) matte: String,
+    pub(crate) out: Option<String>,
+    pub(crate) clip: Option<String>,
+    pub(crate) at: Option<String>,
+    #[serde(rename = "groundY")]
+    pub(crate) ground_y: Option<f64>,
+    pub(crate) preset: Option<String>,
+    #[serde(rename = "rotateY")]
+    pub(crate) rotate_y: Option<f64>,
+    #[schemars(range(min = 10, max = 140))]
+    pub(crate) iterations: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SynthInput {
+    /// Project-relative output `.glb` path (default `"assets/synth.glb"`).
+    pub(crate) out: Option<String>,
+    /// Declarative 3D parts to compile into one glTF 2.0 `.glb`. Each object has `name`, `shape` (`box`, `sphere`, `cylinder`, `capsule`, `torus`, `extrude`, `lathe`, `loft`, `heightfield`, `sdf`, `mesh`, or `humanoid`), shape fields, and optional `pos`, `rot`, `scale`, `color`, `parent`, and gauge-invariant `contact` (`{on, against, side, alignCenter}`).
+    #[serde(default)]
+    pub(crate) parts: Vec<Value>,
+    /// Shift lowest vertex of compiled assembly to `y = 0` (glTF floor). Default true.
+    #[serde(rename = "groundBase")]
+    pub(crate) ground_base: Option<bool>,
+    /// Center compiled assembly X and Z around 0. Default false.
+    #[serde(rename = "centerXz")]
+    pub(crate) center_xz: Option<bool>,
+    /// Clip id used in the returned `edit` script (default `"s3d1"`).
+    pub(crate) clip: Option<String>,
+    /// Track id used in the returned `edit` script (default `"V_3d"`).
+    pub(crate) track: Option<String>,
+    /// Clip `height` in frame heights for `gen=mesh@1` (default `0.55`).
+    pub(crate) height: Option<f64>,
+    /// Clip start position for the returned `edit` script (default `"0f"`).
+    pub(crate) at: Option<String>,
+    /// Clip duration for the returned `edit` script (default `"5s"`).
+    pub(crate) dur: Option<String>,
+    /// Gauge-fixed projective placement from a 2D frame box `[x0, y0, x1, y1]` onto `groundY` (or auto-estimated horizon).
+    pub(crate) place: Option<SynthPlaceInput>,
+    /// Run Reynolds-Transport 7-DoF rigid adjoint fitting (`x, y, z, scale, rotate_x, rotate_y, rotation`) of a `gen=mesh@1` clip against a matte.
+    pub(crate) fit: Option<SynthFitInput>,
+    /// Run Reynolds-Transport 20-DoF articulated humanoid pose adjoint fitting against a matte, exporting the fitted rigged `.glb`.
+    #[serde(rename = "fitPose")]
+    pub(crate) fit_pose: Option<SynthFitPoseInput>,
+    #[schemars(description = SEQUENCE)]
+    pub(crate) sequence: Option<String>,
+    #[schemars(description = PROPOSAL)]
+    pub(crate) proposal: Option<String>,
 }
 
 /// A list of strings, or a single string taken as a one-element list, or null as empty.

@@ -23,12 +23,28 @@ RATE = 24
 SECONDS = 5.0
 
 SPEC = {
-    "about": "SolarRenderer-compatible proxy-to-video renderer: clay guide + Frame-0 anchor + multi-view refs",
+    "about": "SolarRenderer-compatible multi-pass proxy-to-video renderer: clay + depth + normals + motion + ids + Frame-0 anchor + multi-view refs",
     "size": [WIDTH, HEIGHT],
     "rate": RATE,
     "seconds": SECONDS,
-    "reads": ["guide", "guide_depth", "guide_normals", "guide_trust", "first", "ref"],
-    "more": {"steps": 30, "guidance": 5.0, "strength": 1.0, "negative": ""},
+    "reads": [
+        "guide",
+        "guide_depth",
+        "guide_normals",
+        "guide_motion",
+        "guide_ids",
+        "guide_trust",
+        "first",
+        "ref",
+    ],
+    "more": {
+        "steps": 30,
+        "guidance": 5.0,
+        "strength": 1.0,
+        "session": "",
+        "streaming": False,
+        "negative": "",
+    },
 }
 
 
@@ -39,6 +55,11 @@ def build_payload(request, out):
     guides = dict(request.get("guides") or {})
     return {
         "guide_clay": request.get("guide"),
+        "guide_depth": guides.get("depth"),
+        "guide_normals": guides.get("normals"),
+        "guide_motion": guides.get("motion"),
+        "guide_ids": guides.get("ids"),
+        "guide_trust": guides.get("trust"),
         "guides": guides,
         "first_frame": request.get("first"),
         "reference_frames": list(request.get("references") or []),
@@ -51,6 +72,8 @@ def build_payload(request, out):
         "steps": int(float(more.get("steps", 30))),
         "guidance": float(more.get("guidance", 5.0)),
         "strength": float(more.get("strength", 1.0)),
+        "session": str(more.get("session") or ""),
+        "streaming": str(more.get("streaming") or "").lower() in ("1", "true", "yes", "on"),
         "out": out,
     }
 

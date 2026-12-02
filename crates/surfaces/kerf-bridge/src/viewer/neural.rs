@@ -624,7 +624,7 @@ fn run_once(
             references.insert(0, resolved_str);
         }
     }
-    let guides: Vec<(String, String)> = spec
+    let mut guides: Vec<(String, String)> = spec
         .guides
         .iter()
         .filter_map(|(name, s)| {
@@ -632,6 +632,73 @@ fn run_once(
                 .map(|p| (name.clone(), p))
         })
         .collect();
+
+    // Auto-render aligned auxiliary 3D dense passes (`depth`, `normals`, `ids`, and in clip mode
+    // `motion`) whenever the configured model declares reading them and they are not already wired.
+    let model_reads = generator.model_reads(&model);
+    let aux_passes: [(&str, &str, Pass, bool); 4] = [
+        ("guide_depth", "depth", Pass::Depth, true),
+        ("guide_normals", "normals", Pass::Normals, true),
+        ("guide_ids", "ids", Pass::Ids, true),
+        ("guide_motion", "motion", Pass::Motion, false),
+    ];
+    for (read_key, guide_name, aux_pass, allow_still) in aux_passes {
+        if !model_reads.iter().any(|r| r == read_key)
+            || guides.iter().any(|(existing, _)| existing == guide_name)
+            || aux_pass == spec.pass
+            || (cfg.still && !allow_still)
+        {
+            continue;
+        }
+        if cfg.still {
+            let aux_png = work_dir.join(format!("guide_{guide_name}.png"));
+            if let Ok(comp) = Compositor::new(
+                &project,
+                Catalog::builtin(),
+                &ComposeOptions {
+                    sequence: Some(seq_id.to_owned()),
+                    pass: aux_pass,
+                    hard_edges: aux_pass == Pass::Ids,
+                    captions: false,
+                    ..ComposeOptions::default()
+                },
+            ) {
+                let seq_dur = seq.duration().seconds().max(0.0);
+                let frame_step = (1.0 / seq.rate.fps().max(1.0)).min(seq_dur);
+                let max_at = (seq_dur - frame_step).max(0.0);
+                let at_secs = shared.neural.playhead().clamp(0.0, max_at);
+                let at = Time::from_seconds(at_secs).unwrap_or(Time::ZERO);
+                let scale = (f64::from(PREVIEW_WIDTH) / f64::from(seq.width.max(1)))
+                    .max(f64::from(PREVIEW_HEIGHT) / f64::from(seq.height.max(1)))
+                    .min(1.0);
+                let fr = comp.frame(at, scale);
+                if kerf_engine::render::still::write_png(&fr, &aux_png).is_ok() {
+                    guides.push((
+                        guide_name.to_owned(),
+                        aux_png.to_string_lossy().into_owned(),
+                    ));
+                }
+            }
+        } else {
+            let aux_mp4 = work_dir.join(format!("guide_{guide_name}.mp4"));
+            if kerf_engine::render::still::write_guide_mp4(
+                &project,
+                Some(seq_id),
+                aux_pass,
+                (PREVIEW_WIDTH, PREVIEW_HEIGHT),
+                PREVIEW_FPS,
+                frames,
+                &aux_mp4,
+            )
+            .is_ok()
+            {
+                guides.push((
+                    guide_name.to_owned(),
+                    aux_mp4.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+    }
 
     let session_tag = format!("{}:{seq_id}", shared.directory.display());
     let mut more = BTreeMap::new();
@@ -791,6 +858,20 @@ mod tests {
 
     impl MockServer {
         fn start(sample_bytes: Vec<u8>, elapsed_ms: f64, decode_mode: &str) -> Self {
+            Self::start_with_reads(
+                sample_bytes,
+                elapsed_ms,
+                decode_mode,
+                &["guide", "first", "ref"],
+            )
+        }
+
+        fn start_with_reads(
+            sample_bytes: Vec<u8>,
+            elapsed_ms: f64,
+            decode_mode: &str,
+            reads: &[&str],
+        ) -> Self {
             let sample_sha = {
                 use sha2::Digest as _;
                 hex::encode(sha2::Sha256::digest(&sample_bytes))
@@ -812,6 +893,7 @@ mod tests {
             let stop = Arc::new(AtomicBool::new(false));
             let stop_c = stop.clone();
             let decode_owned = decode_mode.to_owned();
+            let reads_owned: Vec<String> = reads.iter().map(|s| (*s).to_owned()).collect();
 
             let thread = std::thread::spawn(move || {
                 while !stop_c.load(Ordering::Relaxed) {
@@ -823,7 +905,7 @@ mod tests {
                                 let json = serde_json::json!({
                                     "models": [{
                                         "name": "wan-vace",
-                                        "reads": ["guide", "first", "ref"],
+                                        "reads": reads_owned,
                                         "size": [832, 480],
                                         "rate": 16,
                                         "seconds": 5.0
@@ -1273,6 +1355,99 @@ mod tests {
             1,
             "6 rapid edits within the 150ms debounce window must coalesce into exactly 1 /v1/preview call"
         );
+
+        set(
+            &shared,
+            &tx,
+            NeuralRequest {
+                enabled: false,
+                ..NeuralRequest::default()
+            },
+        );
+    }
+
+    #[test]
+    fn live_neural_viewport_auto_renders_multipass_bundle_when_model_reads_them() {
+        let _guard = TEST_GEN_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let project = proxy_project();
+        let png_bytes = sample_png_bytes(&project, dir.path());
+
+        let srv = MockServer::start_with_reads(
+            png_bytes,
+            180.0,
+            "vae",
+            &[
+                "guide",
+                "guide_depth",
+                "guide_normals",
+                "guide_ids",
+                "guide_motion",
+                "first",
+                "ref",
+            ],
+        );
+        srv.configure_generator(dir.path());
+
+        let shared = Arc::new(crate::tests_support::shared(dir.path()));
+        *shared.model.lock().unwrap() = Some(project);
+        let (tx, rx) = crate::wake::outbox(32);
+
+        set(
+            &shared,
+            &tx,
+            NeuralRequest {
+                enabled: true,
+                still: Some(true),
+                decode: Some("vae".to_owned()),
+                ..NeuralRequest::default()
+            },
+        );
+
+        let mut saw_ready = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(Event::NeuralPreview(n)) = rx.recv_timeout(Duration::from_millis(50))
+                && n.status == NeuralPreviewStatus::Ready
+            {
+                saw_ready = true;
+                break;
+            }
+        }
+        assert!(saw_ready, "multipass neural still preview must emit Ready");
+
+        let seen = srv.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let guides = seen[0]["guides"]
+            .as_object()
+            .expect("multipass guides object");
+        assert!(
+            guides.contains_key("depth"),
+            "missing auto-rendered depth pass: {guides:?}"
+        );
+        assert!(
+            guides.contains_key("normals"),
+            "missing auto-rendered normals pass: {guides:?}"
+        );
+        assert!(
+            guides.contains_key("ids"),
+            "missing auto-rendered ids pass: {guides:?}"
+        );
+        assert!(
+            !guides.contains_key("motion"),
+            "1-frame still mode should omit inter-frame motion pass: {guides:?}"
+        );
+
+        // Verify every uploaded auxiliary pass SHA is a valid PNG in the server store.
+        let uploaded = srv.uploaded.lock().unwrap();
+        for key in ["depth", "normals", "ids"] {
+            let sha = guides[key].as_str().unwrap();
+            let bytes = uploaded.get(sha).expect("auxiliary pass uploaded");
+            assert!(
+                bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "{key} pass must be PNG"
+            );
+        }
 
         set(
             &shared,
