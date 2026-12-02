@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Build the editor and its tools for Windows and pack them into a folder that runs
     on its own, as a zip: unpack it anywhere and run kerf-editor.exe. The same folder
@@ -9,13 +9,14 @@
     Needs, as a Windows build of the editor does: Rust, Visual Studio's C++ tools (the
     linker, the resource compiler that puts the icon in kerf-editor.exe, and the C++
     runtime to carry), a Windows 10 or 11 SDK (its fxc.exe compiles GPUI's
-    shaders; GPUI_FXC_PATH names another), a shared GPL build of FFmpeg in FFMPEG_DIR,
+    shaders; GPUI_FXC_PATH names another), a shared LGPL version 3 build of FFmpeg in FFMPEG_DIR,
     LIBCLANG_PATH for its bindings, and Inno Setup 6 for the installer (choco install
     innosetup). The editor is one Rust program drawn with GPUI (DirectX 11): it carries
     no toolkit.
 
-    The FFmpeg build makes the package GPL, so it may only be given to anyone with
-    its source: scripts/collect-kerf-windows-sources.sh makes that, of this commit.
+    FFmpeg is dynamically linked under LGPLv3 (no GPL); publish the package with
+    FFmpeg's corresponding source (scripts/collect-kerf-windows-sources.sh makes that,
+    of this commit).
 
     The package finds everything beside kerf-editor.exe. check-kerf-windows.ps1 runs it
     once with nothing else on PATH and lists what the editor loaded, so a library that
@@ -112,12 +113,15 @@ if (-not $FfmpegDir -or -not (Test-Path (Join-Path $FfmpegDir 'bin\ffmpeg.exe'))
 $ffmpegBuild = & (Join-Path $FfmpegDir 'bin\ffmpeg.exe') -hide_banner -buildconf
 if ($LASTEXITCODE -ne 0) { throw 'The FFmpeg build did not run' }
 if ($ffmpegBuild -match '--enable-nonfree') { throw 'This FFmpeg build is nonfree, and may not be given to anyone' }
-if (-not ($ffmpegBuild -match '--enable-gpl') -or -not ($ffmpegBuild -match '--enable-version3')) {
-    throw 'THIRD-PARTY.txt and SOURCE.txt describe a GPL version 3 build of FFmpeg, and this is not one'
+if ($ffmpegBuild -match '--enable-gpl') {
+    throw 'This FFmpeg build is GPL, which conflicts with PolyForm-Noncommercial-1.0.0; use a shared LGPLv3 build'
 }
-$gplText = Join-Path $FfmpegDir 'LICENSE.txt'
-if (-not (Test-Path $gplText) -or -not (Select-String -Path $gplText -Quiet -Pattern 'GNU GENERAL PUBLIC LICENSE')) {
-    throw "No GPL text at $gplText"
+if (-not ($ffmpegBuild -match '--enable-version3')) {
+    throw 'THIRD-PARTY.txt and SOURCE.txt describe an LGPL version 3 build of FFmpeg, and this is not one'
+}
+$lgplText = Join-Path $FfmpegDir 'LICENSE.txt'
+if (-not (Test-Path $lgplText) -or -not (Select-String -Path $lgplText -Quiet -Pattern 'GNU LESSER GENERAL PUBLIC LICENSE')) {
+    throw "No LGPL text at $lgplText"
 }
 if (& git -C $root status --porcelain --untracked-files=no) {
     throw 'Commit first: the package names the commit its source comes from'
@@ -162,17 +166,23 @@ try {
     Copy-Item licenses (Join-Path $stage 'licenses') -Recurse
     New-Item -ItemType Directory -Path (Join-Path $stage 'fonts') | Out-Null
     Copy-Item apps/kerf-editor/assets/fonts/*-LICENSE.txt (Join-Path $stage 'fonts')
-    Copy-Item $gplText (Join-Path $stage 'COPYING-GPLv3.txt')
+    Copy-Item $lgplText (Join-Path $stage 'COPYING-LGPLv3.txt')
+    # LGPLv3 is a supplement to GPLv3; LGPLv3 §4(b) requires distributing both license texts.
+    Copy-Item licenses\COPYING-GPLv3.txt (Join-Path $stage 'COPYING-GPLv3.txt')
     $ffmpegBuild | Set-Content -Path (Join-Path $stage 'FFmpeg-BUILD.txt') -Encoding utf8
     @"
 Industrial Kerf $version for Windows, from commit $commit.
 Its source: https://github.com/imjunseong958-droid/industrial-kerf
 
-This package is under the GNU General Public License version 3 (COPYING-GPLv3.txt),
-and you have the right to its complete source. That is $name-source.tar, published
-beside this package wherever you got it. It holds Kerf and its Rust crates (GPUI,
-which draws the editor, among them), FFmpeg, each library built into FFmpeg, and the
-scripts that built them.
+Industrial Kerf's own code is under the PolyForm Noncommercial License 1.0.0 (LICENSE.txt;
+noncommercial use only). This package dynamically links a GNU Lesser General Public License
+version 3 build of FFmpeg (COPYING-LGPLv3.txt, incorporating COPYING-GPLv3.txt by reference).
+You may replace the shared FFmpeg DLLs in this folder with compatible modified versions per
+LGPLv3 section 4(d)(1).
+
+The corresponding source is $name-source.tar, published beside this package wherever you got
+it. It holds Kerf and its Rust crates (GPUI, which draws the editor, among them), FFmpeg,
+each library built into FFmpeg, and the scripts that built them.
 
 Which licence covers which part is in THIRD-PARTY.txt.
 "@ | Set-Content -Path (Join-Path $stage 'SOURCE.txt') -Encoding utf8

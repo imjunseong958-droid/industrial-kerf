@@ -6,11 +6,11 @@ name: Package
 # the macOS app (package-kerf-macos.sh) and its source (collect-kerf-macos-sources.sh),
 # and the Linux tar.xz, .deb and .rpm (package-kerf-linux.sh, package-kerf-linux-deb.sh,
 # package-kerf-linux-rpm.sh) and
-# their source (collect-kerf-linux-sources.sh). All carry a GPL build of FFmpeg: publish
-# each with its source. By hand (Actions > Package > Run workflow), and when what makes them
-# changes, it publishes nothing. A v<version> tag publishes all four as a GitHub
-# release, with the notes GitHub generates from what was merged since the last one;
-# none is signed.
+# their source (collect-kerf-linux-sources.sh). All carry a dynamically linked LGPL version 3
+# build of FFmpeg: publish each with FFmpeg's corresponding source. By hand
+# (Actions > Package > Run workflow), and when what makes them changes, it publishes nothing.
+# A v<version> tag publishes all four as a GitHub release, with the notes GitHub generates
+# from what was merged since the last one; none is signed.
 # Then verify-release.yml downloads the release onto fresh runners and runs it.
 on:
   workflow_dispatch:
@@ -23,6 +23,7 @@ on:
     paths:
       - "scripts/package-kerf-windows.ps1"
       - "scripts/package-kerf-macos.sh"
+      - "scripts/build-ffmpeg-macos-lgpl.sh"
       - "scripts/collect-kerf-macos-sources.sh"
       - "scripts/collect-kerf-windows-sources.sh"
       - "scripts/check-kerf-windows.ps1"
@@ -51,6 +52,7 @@ on:
     paths:
       - "scripts/package-kerf-windows.ps1"
       - "scripts/package-kerf-macos.sh"
+      - "scripts/build-ffmpeg-macos-lgpl.sh"
       - "scripts/collect-kerf-macos-sources.sh"
       - "scripts/collect-kerf-windows-sources.sh"
       - "scripts/check-kerf-windows.ps1"
@@ -87,16 +89,16 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # The FFmpeg in the package. BtbN's builds, as they pin the commit of each library
-  # they build, which its source needs; see rust-runtime.yml.
+  # The FFmpeg in the package: BtbN's shared LGPL version 3 builds (dynamically linked, no GPL),
+  # which pin the commit of each library they build for the corresponding source archive.
   FFMPEG_BUILDS_TAG: autobuild-2026-09-30-13-08
   FFMPEG_BUILDS_COMMIT: 6c9aec5fc9a72ec3abedd1fa84db141fa18cf52b
-  FFMPEG_NAME: ffmpeg-n9.0.2-17-g2a571b6068-win64-gpl-shared-9.0
-  FFMPEG_SHA256: 3da6c7b60bb9ccd73ec5b5e815ba804a0879eb362ba0e3beebce50174c022696
+  FFMPEG_NAME: ffmpeg-n9.0.2-17-g2a571b6068-win64-lgpl-shared-9.0
+  FFMPEG_SHA256: 7157177b8a6cb2174c1650ba8c71b363f2c78cba5330f88c4c02cf5b2b880646
   FFMPEG_COMMIT: 2a571b606854520cf89804d8030c8b328e621689
-  # The same FFmpeg, built for Linux.
-  LINUX_FFMPEG_NAME: ffmpeg-n9.0.2-17-g2a571b6068-linux64-gpl-shared-9.0
-  LINUX_FFMPEG_SHA256: 01a9764d0b5364b66cfeb4617557c64321b0e232e172ec73f0a701c5f7694326
+  # The same LGPL FFmpeg, built for Linux.
+  LINUX_FFMPEG_NAME: ffmpeg-n9.0.2-17-g2a571b6068-linux64-lgpl-shared-9.0
+  LINUX_FFMPEG_SHA256: 7a1ba2af36e5beeb98151e766a903b1d115f2206a86571f17f873cd7292c424f
 
 jobs:
   package:
@@ -208,12 +210,22 @@ jobs:
       # The release rust-toolchain.toml names, with clippy and rustfmt.
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
-      - name: Install FFmpeg and the build tools
+      - name: Install non-GPL FFmpeg dependencies and build tools
+        run: brew install pkgconf dav1d kvazaar lame libvpx openh264 opus svt-av1
+      - uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/ffmpeg-macos-lgpl
+          key: ffmpeg-macos-lgpl-${{ runner.arch }}-${{ env.FFMPEG_COMMIT }}-${{ hashFiles('scripts/build-ffmpeg-macos-lgpl.sh') }}
+      - name: Build LGPLv3 FFmpeg
         run: |
-          brew install ffmpeg pkg-config
-          ffmpeg_prefix="$(brew --prefix ffmpeg)"
+          ffmpeg_prefix="$RUNNER_TEMP/ffmpeg-macos-lgpl"
+          scripts/build-ffmpeg-macos-lgpl.sh "$ffmpeg_prefix"
+          pkg_paths="$ffmpeg_prefix/lib/pkgconfig"
+          for formula in dav1d kvazaar lame libvpx openh264 opus svt-av1; do
+            pkg_paths="$pkg_paths:$(brew --prefix "$formula")/lib/pkgconfig"
+          done
           echo "FFMPEG_DIR=$ffmpeg_prefix" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_PATH=$ffmpeg_prefix/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$pkg_paths" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}

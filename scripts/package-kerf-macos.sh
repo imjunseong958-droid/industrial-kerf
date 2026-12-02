@@ -4,10 +4,11 @@
 # FFmpeg and every Homebrew library they need copied into the bundle, zipped as
 # target/package-macos/<name>.zip with its sha256.
 #
-# Runs on a Mac with the Command Line Tools, Rust, and Homebrew's ffmpeg and pkg-config,
-# as CI's macOS job installs them. Homebrew's FFmpeg is GPL, so the zip is too: it says so, and
-# target/package-macos/bundled-formulae.txt names each Homebrew formula whose files
-# went in, for scripts/collect-kerf-macos-sources.sh to fetch the source of.
+# Runs on a Mac with the Command Line Tools, Rust, and a shared LGPL version 3 build of
+# FFmpeg in FFMPEG_DIR (scripts/build-ffmpeg-macos-lgpl.sh), as CI's macOS job builds it.
+# FFmpeg is dynamically linked under LGPLv3 (no GPL): target/package-macos/bundled-formulae.txt
+# names each non-GPL Homebrew formula whose files went in, for scripts/collect-kerf-macos-sources.sh
+# to fetch the source of alongside FFmpeg itself.
 #
 # The app is signed ad hoc, not with a Developer ID: macOS asks before it first opens
 # (right-click > Open, or System Settings > Privacy & Security > Open Anyway).
@@ -20,6 +21,9 @@ skip_run=false
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
+: "${FFMPEG_DIR:?a shared LGPLv3 build of FFmpeg (scripts/build-ffmpeg-macos-lgpl.sh)}"
+ffmpeg_dir="$FFMPEG_DIR"
+ffmpeg_prefix="$(cd "$ffmpeg_dir" && pwd -P)"
 version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
 arch="$(uname -m)"
 name="Industrial-Kerf-$version-macos-$arch"
@@ -28,8 +32,22 @@ app="$out/Industrial Kerf.app"
 macos="$app/Contents/MacOS"
 frameworks="$app/Contents/Frameworks"
 brew_prefix="$(brew --prefix)"
-ffmpeg_prefix="$(brew --prefix ffmpeg)"
 commit="$(git rev-parse HEAD)"
+
+# What the app says about its licence and its source has to hold.
+buildconf="$("$ffmpeg_prefix/bin/ffmpeg" -hide_banner -buildconf)"
+if grep -q -- --enable-nonfree <<< "$buildconf"; then
+    echo "This FFmpeg build is nonfree, and may not be given to anyone" >&2
+    exit 1
+fi
+if grep -q -- --enable-gpl <<< "$buildconf"; then
+    echo "This FFmpeg build is GPL, which conflicts with PolyForm-Noncommercial-1.0.0; use scripts/build-ffmpeg-macos-lgpl.sh" >&2
+    exit 1
+fi
+if ! grep -q -- --enable-version3 <<< "$buildconf"; then
+    echo "THIRD-PARTY.txt and SOURCE.txt describe an LGPL version 3 build of FFmpeg, and this is not one" >&2
+    exit 1
+fi
 
 rm -rf "$out"
 mkdir -p "$out"
@@ -79,10 +97,10 @@ while [ "${#copies[@]}" -gt 0 ]; do
         source=""
         case "$ref" in
             /System/*|/usr/lib/*) continue ;;
-            "$brew_prefix"/*|/opt/homebrew/*|/usr/local/*) source="$ref" ;;
+            "$ffmpeg_dir"/*|"$ffmpeg_prefix"/*|"$brew_prefix"/*|/opt/homebrew/*|/usr/local/*) source="$ref" ;;
             @loader_path/*) source="$(dirname "$origin")/${ref#@loader_path/}" ;;
             @rpath/*)
-                for dir in "$(dirname "$origin")" "$brew_prefix/lib"; do
+                for dir in "$(dirname "$origin")" "$ffmpeg_prefix/lib" "$brew_prefix/lib"; do
                     if [ -e "$dir/${ref#@rpath/}" ]; then source="$dir/${ref#@rpath/}"; break; fi
                 done
                 ;;
@@ -130,7 +148,7 @@ while IFS= read -r -d '' file; do
         # A library's own id (otool -D) is not a reference to load.
         own="$(otool -D "$file" 2>/dev/null | tail -n +2)"
         refs="$(otool -L "$file" | tail -n +2 | awk '{print $1}' | grep -vxF "${own:-//}" |
-            grep -E "^($brew_prefix|/usr/local|/opt/homebrew)/" || true)"
+            grep -E "^($ffmpeg_dir|$ffmpeg_prefix|$brew_prefix|/usr/local|/opt/homebrew)/" || true)"
         [ -n "$refs" ] && outside+="$file:"$'\n'"$refs"$'\n'
     fi
 done < <(find "$app" -type f -print0)
@@ -153,7 +171,7 @@ while [ "${#queue[@]}" -gt 0 ]; do
     current="${queue[0]}"
     queue=("${queue[@]:1}")
     [ -e "$current" ] || continue
-    real="$(cd "$(dirname "$current")" && pwd -P)/$(basename "$current")"
+    real="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$current")"
     grep -qxF "$real" "$seen" && continue
     echo "$real" >> "$seen"
     case "$real" in
@@ -164,8 +182,8 @@ while [ "${#queue[@]}" -gt 0 ]; do
     while IFS= read -r ref; do
         case "$ref" in
             @rpath/*)
-                # Homebrew's own, beside the library or in its lib folder.
-                for dir in "$(dirname "$real")" "$brew_prefix/lib"; do
+                # FFmpeg's or Homebrew's own, beside the library or in its lib folder.
+                for dir in "$(dirname "$real")" "$ffmpeg_prefix/lib" "$brew_prefix/lib"; do
                     if [ -e "$dir/${ref#@rpath/}" ]; then
                         queue+=("$dir/${ref#@rpath/}")
                         break
@@ -173,15 +191,14 @@ while [ "${#queue[@]}" -gt 0 ]; do
                 done
                 ;;
             @loader_path/*) queue+=("$(dirname "$real")/${ref#@loader_path/}") ;;
-            "$brew_prefix"/*|/opt/homebrew/*|/usr/local/*) queue+=("$ref") ;;
+            "$ffmpeg_dir"/*|"$ffmpeg_prefix"/*|"$brew_prefix"/*|/opt/homebrew/*|/usr/local/*) queue+=("$ref") ;;
         esac
     done < <(otool -L "$real" 2>/dev/null | tail -n +2 | awk '{print $1}')
 done
 sort -u "$formulae.all" | tr '/' ' ' > "$formulae"
 rm -f "$formulae.all" "$seen"
-if ! grep -q '^ffmpeg ' "$formulae"; then
-    echo "bundled-formulae.txt names no ffmpeg formula:" >&2
-    cat "$formulae" >&2
+if [ -z "$(find "$frameworks" -maxdepth 1 -name 'libavutil.*.dylib' -print -quit)" ]; then
+    echo "No FFmpeg libavutil dylib was bundled into $frameworks" >&2
     exit 1
 fi
 
@@ -189,20 +206,39 @@ fi
 cp LICENSE "$app/Contents/Resources/LICENSE.txt"
 cp -R licenses "$app/Contents/Resources/licenses"
 # The fonts' licences are in Resources/fonts already (bundle-kerf-macos.sh).
-gpl="$(brew --prefix ffmpeg)/share/doc/ffmpeg/COPYING.GPLv3"
-[ -f "$gpl" ] || gpl="$(find "$(brew --cellar ffmpeg)" -name 'COPYING.GPLv3' | head -n 1)"
-if [ -f "$gpl" ]; then
-    cp "$gpl" "$app/Contents/Resources/COPYING-GPLv3.txt"
-else
-    curl -fsSL --retry 5 -o "$app/Contents/Resources/COPYING-GPLv3.txt" https://www.gnu.org/licenses/gpl-3.0.txt
+lgpl="$ffmpeg_prefix/LICENSE.txt"
+[ -f "$lgpl" ] || lgpl="$ffmpeg_prefix/share/doc/ffmpeg/COPYING.LGPLv3"
+if [ ! -f "$lgpl" ] || ! grep -q 'GNU LESSER GENERAL PUBLIC LICENSE' "$lgpl"; then
+    echo "No LGPL text at $lgpl" >&2
+    exit 1
 fi
-"$macos/ffmpeg" -hide_banner -buildconf > "$app/Contents/Resources/FFmpeg-BUILD.txt"
+cp "$lgpl" "$app/Contents/Resources/COPYING-LGPLv3.txt"
+# LGPLv3 is a supplement to GPLv3; LGPLv3 §4(b) requires distributing both license texts.
+cp licenses/COPYING-GPLv3.txt "$app/Contents/Resources/COPYING-GPLv3.txt"
+printf '%s\n' "$buildconf" > "$app/Contents/Resources/FFmpeg-BUILD.txt"
 {
     cat apps/kerf-editor/packaging/macos/THIRD-PARTY.txt
     echo
     echo "Every Homebrew formula with files in this app, its version, and its licence:"
     while read -r formula formula_version; do
-        license="$(brew info --json=v2 "$formula" | python3 -c 'import json,sys; f=json.load(sys.stdin)["formulae"][0]; print(f.get("license") or "see its source")')"
+        [ -n "$formula" ] || continue
+        license="$(brew info --json=v2 "$formula" | python3 -c '
+import json, re, sys
+f = json.load(sys.stdin)["formulae"][0]
+lic = f.get("license")
+def leaves(x):
+    if isinstance(x, str): return [x]
+    if isinstance(x, list): return [s for item in x for s in leaves(item)]
+    if isinstance(x, dict): return [s for v in x.values() for s in leaves(v)]
+    return []
+strs = leaves(lic)
+bad = [s for s in strs if re.search(r"(?<![A-Za-z])GPL", s, re.IGNORECASE)]
+if bad:
+    name = f["name"]
+    sys.stderr.write(f"Bundled Homebrew formula {name} carries GPL licence {bad!r}\n")
+    sys.exit(1)
+print(lic if isinstance(lic, str) else (json.dumps(lic) if lic else "see its source"))
+')"
         printf '  %s %s: %s\n' "$formula" "$formula_version" "$license"
     done < "$formulae"
 } > "$app/Contents/Resources/THIRD-PARTY.txt"
@@ -210,11 +246,16 @@ cat > "$app/Contents/Resources/SOURCE.txt" <<EOF
 Industrial Kerf $version for macOS ($arch), from commit $commit.
 Its source: https://github.com/imjunseong958-droid/industrial-kerf
 
-This app is under the GNU General Public License version 3 (COPYING-GPLv3.txt), and
-you have the right to its complete source. That is $name-source.tar, published beside
-this app wherever you got it. It holds Kerf and its Rust crates (GPUI, which draws
-the editor, among them), and the source of each Homebrew formula whose files are in
-the app, FFmpeg among them, as Homebrew builds them.
+Industrial Kerf's own code is under the PolyForm Noncommercial License 1.0.0 (LICENSE.txt;
+noncommercial use only). This app dynamically links a GNU Lesser General Public License
+version 3 build of FFmpeg (COPYING-LGPLv3.txt, incorporating COPYING-GPLv3.txt by reference).
+You may replace the shared FFmpeg libraries in Contents/Frameworks/ with compatible modified
+versions per LGPLv3 section 4(d)(1).
+
+The corresponding source is $name-source.tar, published beside this app wherever you got it.
+It holds Kerf and its Rust crates (GPUI, which draws the editor, among them), FFmpeg and
+the script that built it, and the source of each non-GPL Homebrew formula whose libraries
+are in Contents/Frameworks/.
 
 Which licence covers which part is in THIRD-PARTY.txt.
 EOF

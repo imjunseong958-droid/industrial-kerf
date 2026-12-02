@@ -1640,11 +1640,16 @@ fn join_command(
                 .args(&codec.video)
                 .args(["-pix_fmt", codec.pix_fmt, "-f", codec.format])
         }
-        None => command
-            .args([
-                "-c:v", "libx264", "-preset", "medium", "-crf", "14", "-pix_fmt", "yuv420p",
-            ])
-            .args(["-f", "mp4"]),
+        None => {
+            let video_args = crate::render::encoder::software_encode_args(
+                crate::render::resolved_software_encoder(crate::render::encoder::VideoCodec::H264),
+                14,
+                "medium",
+            );
+            command
+                .args(&video_args)
+                .args(["-pix_fmt", "yuv420p", "-f", "mp4"])
+        }
     };
     command.arg(to);
     command

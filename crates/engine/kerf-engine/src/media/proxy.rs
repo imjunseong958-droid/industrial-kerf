@@ -266,7 +266,27 @@ pub fn proxy_ffmpeg_args(
 
 fn proxy_video_codec_args(settings: &ProxySettings) -> Result<Vec<String>> {
     let budget = budget();
+    let crf = settings
+        .crf
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(0.0, 51.0) as u8)
+        .unwrap_or(budget.software_crf);
+    let preset = settings
+        .preset
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(budget.software_preset);
     if let Some(codec) = &settings.video_codec {
+        if matches!(
+            codec.as_str(),
+            crate::render::encoder::SOFTWARE_H264_FALLBACK
+                | crate::render::encoder::SOFTWARE_HEVC_FALLBACK
+                | crate::render::encoder::SOFTWARE_H264_LAST_RESORT
+        ) {
+            return Ok(crate::render::encoder::software_encode_args(
+                codec, crf, preset,
+            ));
+        }
         let mut args = vec!["-c:v".into(), codec.clone()];
         append_software_quality(&mut args, codec, settings, budget);
         return Ok(args);
@@ -278,24 +298,13 @@ fn proxy_video_codec_args(settings: &ProxySettings) -> Result<Vec<String>> {
             ..Default::default()
         };
         if let Ok(selection) = detect_and_select_encoder(&select) {
-            return Ok(encode_output_args(
-                &selection,
-                settings
-                    .crf
-                    .filter(|value| value.is_finite())
-                    .map(|value| value.clamp(0.0, 51.0) as u8)
-                    .unwrap_or(budget.software_crf),
-                settings
-                    .preset
-                    .as_deref()
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or(budget.software_preset),
-            ));
+            return Ok(encode_output_args(&selection, crf, preset));
         }
     }
-    let mut args = vec!["-c:v".into(), "libx264".into()];
-    append_software_quality(&mut args, "libx264", settings, budget);
-    Ok(args)
+    let codec = crate::render::resolved_software_encoder(VideoCodec::H264);
+    Ok(crate::render::encoder::software_encode_args(
+        codec, crf, preset,
+    ))
 }
 
 fn append_software_quality(
@@ -412,6 +421,11 @@ pub fn make_proxy(
         return Ok(Some(entry.path(PROXY_FILE)));
     }
     let partial = entry.path("proxy.partial.mp4");
+    let video_args = crate::render::encoder::software_encode_args(
+        crate::render::resolved_software_encoder(VideoCodec::H264),
+        23,
+        "veryfast",
+    );
     let mut command =
         crate::process::ffmpeg::hidden_command(crate::process::ffmpeg::resolve_ffmpeg_bin());
     command
@@ -420,15 +434,9 @@ pub fn make_proxy(
         .arg(src)
         .args(["-map", "0:v:0", "-map", "0:a:0?"])
         .args(["-vf", &format!("scale={PROXY_WIDTH}:-2")])
-        .args([
-            "-fps_mode",
-            "passthrough",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-        ])
-        .args(["-crf", "23", "-g", "30", "-pix_fmt", "yuv420p"])
+        .args(["-fps_mode", "passthrough"])
+        .args(&video_args)
+        .args(["-g", "30", "-pix_fmt", "yuv420p"])
         .args(["-c:a", "aac", "-b:a", "128k", "-f", "mp4"])
         .arg(&partial);
     let made = crate::process::sidecar::run(command, cancellation, |_| {}).and_then(|finished| {

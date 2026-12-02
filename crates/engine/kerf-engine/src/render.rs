@@ -43,21 +43,33 @@ use crate::process::resources::{budget, should_try_hardware_encode};
 use crate::process::sidecar::{self, CancellationToken};
 use crate::program::{compile_program, ProgramOptions};
 use crate::render::encoder::{
-    encode_output_args, keep_encoders_that_open, parse_encoder_capabilities, select_video_encoder,
-    EncoderSelection, HardwareEncoderFamily, SelectEncoderOptions, VideoCodec,
+    encode_output_args, keep_encoders_that_open, parse_encoder_capabilities,
+    select_software_encoder, select_video_encoder, software_encode_args,
+    with_available_software_encoder, EncoderSelection, HardwareEncoderFamily, SelectEncoderOptions,
+    VideoCodec, SOFTWARE_H264, SOFTWARE_H264_FALLBACK, SOFTWARE_HEVC,
 };
 use crate::render::sections::Kept;
 
 const CANCEL_FILE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+pub(crate) fn resolved_software_encoder(codec: VideoCodec) -> &'static str {
+    cached_encoder_listing()
+        .map(|listing| select_software_encoder(listing, codec))
+        .unwrap_or(match codec {
+            VideoCodec::H264 => SOFTWARE_H264,
+            VideoCodec::Hevc => SOFTWARE_HEVC,
+        })
+}
+
 pub fn detect_and_select_encoder(options: &SelectEncoderOptions) -> Result<EncoderSelection> {
     let ffmpeg = resolve_ffmpeg_bin();
     let listing = cached_encoder_listing()?;
+    let resolved = with_available_software_encoder(listing, options);
     let mut capabilities = parse_encoder_capabilities(listing, ffmpeg);
-    keep_encoders_that_open(&mut capabilities.encoders, options, |family| {
-        hardware_encoder_opens(family, options.codec)
+    keep_encoders_that_open(&mut capabilities.encoders, &resolved, |family| {
+        hardware_encoder_opens(family, resolved.codec)
     });
-    Ok(select_video_encoder(&capabilities.encoders, options))
+    Ok(select_video_encoder(&capabilities.encoders, &resolved))
 }
 
 /// Whether `family`'s encoder for `codec` encodes a frame with the
@@ -98,24 +110,16 @@ fn hardware_encoder_opens(family: HardwareEncoderFamily, codec: VideoCodec) -> b
 }
 
 fn draft_codec_args() -> Vec<String> {
-    vec![
-        "-crf".into(),
-        "35".into(),
-        "-preset".into(),
-        "ultrafast".into(),
-    ]
+    software_encode_args(resolved_software_encoder(VideoCodec::H264), 35, "ultrafast")
 }
 
-fn production_codec_args() -> Vec<String> {
+fn production_codec_args(codec: VideoCodec) -> Vec<String> {
     let budget = budget();
-    vec![
-        "-c:v".into(),
-        "libx264".into(),
-        "-crf".into(),
-        budget.software_crf.to_string(),
-        "-preset".into(),
-        budget.software_preset.to_string(),
-    ]
+    software_encode_args(
+        resolved_software_encoder(codec),
+        budget.software_crf,
+        budget.software_preset,
+    )
 }
 
 fn hardware_or_software_codec(
@@ -124,7 +128,7 @@ fn hardware_or_software_codec(
     codec: VideoCodec,
 ) -> Result<Vec<String>> {
     if !should_try_hardware_encode(prefer_hardware, force_software) {
-        return Ok(production_codec_args());
+        return Ok(production_codec_args(codec));
     }
     let select = SelectEncoderOptions {
         prefer_hardware: true,
@@ -532,18 +536,26 @@ pub(crate) fn pass_codec(file: &Path, greys: bool) -> Result<PassCodec> {
             .collect()
     };
     match extension.as_str() {
-        "mp4" | "mov" | "m4v" => Ok(PassCodec {
-            video: video(&[
-                "-c:v",
-                if greys { "libx264" } else { "libx264rgb" },
-                "-qp",
-                "0",
-                "-preset",
-                budget().software_preset,
-            ]),
-            pix_fmt: if greys { "gray10le" } else { "rgb24" },
-            format: if extension == "mov" { "mov" } else { "mp4" },
-        }),
+        "mp4" | "mov" | "m4v" => {
+            let encoder = if greys { "libx264" } else { "libx264rgb" };
+            if !encoder_available(encoder) {
+                return Err(EngineError::msg(format!(
+                    "lossless pass export to .{extension} needs {encoder}, which this FFmpeg build does not have; export to .mkv (FFV1 lossless) instead, or set KERF_FFMPEG to an FFmpeg with {encoder}"
+                )));
+            }
+            Ok(PassCodec {
+                video: video(&[
+                    "-c:v",
+                    encoder,
+                    "-qp",
+                    "0",
+                    "-preset",
+                    budget().software_preset,
+                ]),
+                pix_fmt: if greys { "gray10le" } else { "rgb24" },
+                format: if extension == "mov" { "mov" } else { "mp4" },
+            })
+        }
         "mkv" => Ok(PassCodec {
             video: video(&["-c:v", "ffv1", "-level", "3"]),
             pix_fmt: if greys { "gray16le" } else { "gbrp" },
@@ -685,7 +697,7 @@ fn encoding(opts: &RenderOptions, color: ColorSpace) -> Result<Encoding> {
 fn hevc_hdr_encoding(opts: &RenderOptions, color: ColorSpace) -> Result<Encoding> {
     if !encoder_available("libx265") {
         return Err(EngineError::msg(
-            "HEVC HDR needs an FFmpeg with libx265, which this one does not have",
+            "HEVC HDR needs an FFmpeg with libx265, which this one does not have (use ProRes 422 HQ for 10-bit HDR, or set KERF_FFMPEG to an FFmpeg with libx265)",
         ));
     }
     let (transfer, convert, hdr) = match color {
@@ -765,9 +777,18 @@ fn review_codec_args(prefer_hardware: bool, force_software: bool) -> Result<Vec<
             ..Default::default()
         })?
     } else {
-        select_video_encoder(&[], &SelectEncoderOptions::default())
+        select_video_encoder(
+            &[],
+            &SelectEncoderOptions {
+                software_encoder: resolved_software_encoder(VideoCodec::H264).to_owned(),
+                ..Default::default()
+            },
+        )
     };
     let mut args = crate::render::encoder::encoder_args(&selection);
+    if !selection.hardware && selection.encoder == SOFTWARE_H264_FALLBACK {
+        args.extend(["-coder".to_owned(), "cabac".to_owned()]);
+    }
     args.extend(
         [
             "-b:v",
@@ -779,7 +800,7 @@ fn review_codec_args(prefer_hardware: bool, force_software: bool) -> Result<Vec<
         ]
         .map(String::from),
     );
-    if !selection.hardware {
+    if !selection.hardware && matches!(selection.encoder.as_str(), SOFTWARE_H264 | SOFTWARE_HEVC) {
         args.extend(["-preset".to_owned(), budget.software_preset.to_owned()]);
     }
     Ok(args)

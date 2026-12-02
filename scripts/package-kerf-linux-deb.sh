@@ -87,12 +87,15 @@ cat > "$tree/usr/share/doc/industrial-kerf/copyright" <<EOF
 Industrial Kerf $version
 Source: https://github.com/imjunseong958-droid/industrial-kerf
 
-Industrial Kerf's own code is under the PolyForm Noncommercial License 1.0.0 ($prefix/LICENSE.txt). This package
-as a whole is under the GNU General Public License version 3 ($prefix/COPYING-GPLv3.txt;
-on Debian also /usr/share/common-licenses/GPL-3), as it joins that code with a GPL build
-of FFmpeg. Its programs are compiled with Rust crates under their own terms, among them
-GPUI (Apache-2.0), which draws the editor, and it may carry libraries from Ubuntu under
-their own terms.
+Industrial Kerf's own code is under the PolyForm Noncommercial License 1.0.0
+($prefix/LICENSE.txt; noncommercial use only). This package dynamically links a GNU
+Lesser General Public License version 3 build of FFmpeg ($prefix/COPYING-LGPLv3.txt,
+incorporating $prefix/COPYING-GPLv3.txt by reference; on Debian also
+/usr/share/common-licenses/LGPL-3 and /usr/share/common-licenses/GPL-3). You may replace
+the shared FFmpeg libraries in $prefix/lib with compatible modified versions per LGPLv3
+section 4(d)(1). Its programs are compiled with Rust crates under their own terms, among
+them GPUI (Apache-2.0), which draws the editor, and it may carry libraries from Ubuntu
+under their own terms.
 
 $prefix/THIRD-PARTY.txt says which licence covers which part, and
 $prefix/SOURCE.txt where the complete source is.
@@ -142,7 +145,7 @@ Description: Video editor, with an agent editing beside you
  agent edits it beside you, through proposals you take or refuse, and people
  share it through Git.
  .
- This package carries a GPL build of FFmpeg, in $prefix, and
+ This package carries a dynamically linked LGPL version 3 build of FFmpeg, in $prefix, and
  takes the C library, X11 or Wayland, xkbcommon, a Vulkan driver and ALSA from
  the system. It adds Kerf to the applications, opens kerf:// project links in
  it, and puts kerf-editor, kerf, kerfd and kerf-mcp on PATH.
