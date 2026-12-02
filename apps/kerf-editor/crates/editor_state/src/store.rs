@@ -1166,6 +1166,7 @@ impl EditorState {
                 }
                 Change::Preview
             }
+            Event::TrackCamera(_) => Change::Other,
             Event::Collab { status } => {
                 self.collab = Some(status.clone());
                 Change::Other
