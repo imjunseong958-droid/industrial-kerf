@@ -645,6 +645,162 @@ class ProxyVfxTest(unittest.TestCase):
         )
         self.assertGreater(int(r_arr[55, 80, 0]), 165)
 
+    def test_track6_zero_model_sh_lighting_shadow_apron_and_relit_guide(self):
+        """Verify Track 6 zero-model L=2 SH / hemisphere Lambertian probe, empty-plate sky gating,
+        directional cast-shadow Minkowski sweep, and scene-matched reactive guide relighting."""
+        try:
+            import math
+            import numpy as np
+            from PIL import Image
+        except ImportError:
+            self.skipTest("numpy/PIL not installed in this Python")
+
+        for key in ("auto_lighting", "window_frames", "window_overlap"):
+            self.assertIn(key, wan_vace.SPEC["more"])
+
+        w, h = 160, 120
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        cx, cy, rad = 80.0, 62.0, 28.0
+        nx = (xx - cx) / rad
+        ny = (cy - yy) / rad  # +Y UP (Kerf Pass::Normals convention)
+        r2 = nx * nx + ny * ny
+        occ = r2 < 0.96
+        nz = np.sqrt(np.clip(1.0 - r2, 0.0, 1.0))
+        n_rgb = np.zeros((h, w, 3), dtype=np.uint8)
+        n_rgb[occ, 0] = np.clip((nx[occ] * 0.5 + 0.5) * 255.0, 0, 255).astype(np.uint8)
+        n_rgb[occ, 1] = np.clip((ny[occ] * 0.5 + 0.5) * 255.0, 0, 255).astype(np.uint8)
+        n_rgb[occ, 2] = np.clip((nz[occ] * 0.5 + 0.5) * 255.0, 0, 255).astype(np.uint8)
+        norm_im = Image.fromarray(n_rgb, mode="RGB")
+
+        rng = np.random.default_rng(13)
+        albedo = np.clip(0.55 + 0.07 * rng.standard_normal((h, w, 3)), 0.25, 0.9).astype(np.float32)
+
+        def _render_sphere_bg(l_true, include_subject=True):
+            lv = np.asarray(l_true, dtype=np.float32)
+            lv /= np.linalg.norm(lv)
+            sky_x = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
+            sky_y = np.linspace(1.0, -1.0, h, dtype=np.float32)[:, None]
+            bg = np.clip(0.28 + 0.30 * np.clip(sky_y, 0.0, 1.0) + 0.16 * lv[0] * sky_x, 0.06, 0.92)
+            bg_lin = np.repeat(bg[..., None], 3, axis=-1).astype(np.float32)
+            if include_subject:
+                ndotl = np.clip(nx * lv[0] + ny * lv[1] + nz * lv[2], 0.0, 1.0)
+                shade = (0.12 + 0.78 * ndotl)[..., None] * albedo
+                bg_lin[occ] = np.clip(shade[occ], 0.0, 1.0)
+            srgb = np.power(np.clip(bg_lin, 0.0, 1.0), 1.0 / 2.2)
+            return Image.fromarray((srgb * 255.0).round().astype(np.uint8), mode="RGB"), lv
+
+        # 1) Front-left, overhead, and backlit key lights recovered accurately without ML models.
+        for l_vec, max_deg in (([-0.72, 0.52, 0.46], 2.5), ([0.0, 0.94, 0.34], 2.5), ([-0.45, 0.30, -0.84], 8.0)):
+            bg_im, lv = _render_sphere_bg(l_vec, include_subject=True)
+            est = wan_vace.estimate_scene_lighting_sh([bg_im], [norm_im], [occ], shadow_px=14.0)
+            solved = np.asarray(est["light_dir"], dtype=np.float32)
+            ang = math.degrees(math.acos(float(np.clip(np.dot(solved, lv), -1.0, 1.0))))
+            self.assertLess(ang, max_deg, f"lighting error {ang:.2f} deg for {l_vec}: {est}")
+
+        # 2) Empty-plate insertion (no original subject inside `occ`) falls cleanly to `env_sky`.
+        empty_bg, _ = _render_sphere_bg([-0.70, 0.60, 0.39], include_subject=False)
+        est_empty = wan_vace.estimate_scene_lighting_sh([empty_bg], [norm_im], [occ], shadow_px=14.0)
+        self.assertEqual(est_empty["source"], "env_sky")
+        self.assertLess(est_empty["light_dir"][0], -0.25)
+
+        # 3) Directional cast-shadow Minkowski apron sweeps opposite `light_dir[0]`.
+        ids_arr = np.zeros((h, w, 3), dtype=np.uint8)
+        ids_arr[occ] = [200, 80, 60]
+        ids_im = Image.fromarray(ids_arr, mode="RGB")
+        h_left, _, occ_list = wan_vace.build_3d_edit_masks(
+            [ids_im], 1, halo_px=4, shadow_down_px=14, light_dir=[-0.75, 0.50, 0.43]
+        )
+        h_right, _, _ = wan_vace.build_3d_edit_masks(
+            [ids_im], 1, halo_px=4, shadow_down_px=14, light_dir=[+0.75, 0.50, 0.43]
+        )
+        foot_l = np.asarray(h_left[0])[int(cy + 14) :, :] > 127
+        foot_r = np.asarray(h_right[0])[int(cy + 14) :, :] > 127
+        cx_l = float(np.where(foot_l)[1].mean())
+        cx_r = float(np.where(foot_r)[1].mean())
+        self.assertGreater(cx_l, cx + 2.5, f"left light should cast shadow right (+x), got cx={cx_l:.2f}")
+        self.assertLess(cx_r, cx - 2.5, f"right light should cast shadow left (-x), got cx={cx_r:.2f}")
+
+        # 4) Relit reactive guide brightens light-facing side and stays strictly neutral outside `occ`.
+        flat_clay = Image.fromarray(np.full((h, w, 3), 120, dtype=np.uint8), mode="RGB")
+        relit = wan_vace.build_neutral_reactive_guide(
+            [flat_clay],
+            None,
+            occ_list,
+            normal_frames=[norm_im],
+            lighting={"light_dir": [-0.85, 0.35, 0.39], "key_tint": [1.05, 1.0, 0.95], "amb_tint": [0.95, 0.98, 1.04]},
+        )
+        r_arr = np.asarray(relit[0], dtype=np.float32)
+        self.assertTrue(np.all(np.abs(r_arr[4, 4] - 127.5) <= 1.0))
+        left_hemi = occ & (nx < -0.35)
+        right_hemi = occ & (nx > 0.35)
+        self.assertGreater(float(r_arr[left_hemi].mean()), float(r_arr[right_hemi].mean()) + 20.0)
+
+    def test_track8_temporal_window_planner_hann_blend_and_noise_advection_invariants(self):
+        """Verify Track 8 long-video causal-VAE window partitioning, C1 Hann partition-of-unity
+        blending, and variance-preserving 3D-motion CRN noise advection."""
+        try:
+            import numpy as np
+            import torch
+            from PIL import Image
+        except ImportError:
+            self.skipTest("numpy/torch/PIL not installed in this Python")
+
+        # 1) Causal-VAE (`4m + 1`) temporal window planner invariants across short & long clips.
+        self.assertEqual(wan_vace.plan_temporal_windows(17, window_frames=21, overlap_frames=5), [(0, 17, 0)])
+        self.assertEqual(
+            wan_vace.plan_temporal_windows(33, window_frames=17, overlap_frames=5),
+            [(0, 17, 0), (12, 25, 5), (20, 33, 5)],
+        )
+        for w_len in (17, 21):
+            for total in (25, 29, 33, 41, 49, 81):
+                wins = wan_vace.plan_temporal_windows(total, window_frames=w_len, overlap_frames=5)
+                self.assertGreater(len(wins), 1)
+                self.assertEqual(wins[0][0], 0)
+                self.assertEqual(wins[-1][1], total)
+                prev_e = 0
+                for idx, (s, e, ov) in enumerate(wins):
+                    self.assertGreater(e, s)
+                    self.assertEqual((e - s - 1) % 4, 0, f"window {(s, e, ov)} not 4m+1 for total={total}")
+                    if idx == 0:
+                        self.assertEqual(ov, 0)
+                    else:
+                        self.assertEqual(ov, prev_e - s)
+                        self.assertGreaterEqual(ov, 5)
+                        self.assertEqual((ov - 1) % 4, 0, f"overlap {ov} not 4k+1")
+                        self.assertGreaterEqual(e - prev_e, 8, f"window {(s, e, ov)} left degenerate 1-slice stub")
+                    prev_e = e
+
+        # 2) C1 raised-cosine partition-of-unity blend: exact endpoints + constant-field invariance.
+        prev_tail = np.full((5, 8, 8, 3), 0.2, dtype=np.float32)
+        cur_head = np.full((5, 8, 8, 3), 0.8, dtype=np.float32)
+        blended = wan_vace.partition_of_unity_blend(prev_tail, cur_head)
+        self.assertAlmostEqual(float(blended[0].mean()), 0.2, places=5)
+        self.assertAlmostEqual(float(blended[-1].mean()), 0.8, places=5)
+        self.assertAlmostEqual(float(blended[2].mean()), 0.5, places=5)
+        const_out = wan_vace.partition_of_unity_blend(prev_tail, prev_tail)
+        self.assertTrue(np.allclose(const_out, prev_tail, atol=1e-6))
+
+        # 3) Unit-variance-preserving 3D-motion CRN noise advection.
+        rng = np.random.default_rng(99)
+        prev_eps_tail = torch.from_numpy(rng.standard_normal((1, 16, 2, 16, 24)).astype(np.float32))
+        m_arr = np.zeros((16, 24, 3), dtype=np.uint8)
+        m_arr[:, :, 0] = 210  # strong +X motion
+        m_arr[:, :, 1] = 128
+        m_arr[:, :, 2] = 255
+        motion_frames = [Image.fromarray(m_arr, mode="RGB") for _ in range(17)]
+        res = wan_vace.advect_latent_noise_tail(prev_eps_tail, motion_frames, t_vid_win=5, h_lat=16, w_lat=24)
+        self.assertIsInstance(res, tuple)
+        ov_out, adv_next, valid_mask = res
+        self.assertTrue(torch.allclose(ov_out, prev_eps_tail))
+        self.assertAlmostEqual(float(adv_next.float().std().item()), 1.0, delta=0.05)
+        self.assertAlmostEqual(float(adv_next.float().mean().item()), 0.0, delta=0.05)
+        self.assertGreater(float(valid_mask.mean().item()), 0.95)
+        # Spectral whiteness invariant: bijective torus transport preserves high-frequency spatial
+        # power (`E[(x[i+1]-x[i])^2] ~= 2.0`), whereas bilinear warping kills high frequencies.
+        hf_in = float((prev_eps_tail[:, :, -1, :, 1:] - prev_eps_tail[:, :, -1, :, :-1]).pow(2).mean().item())
+        hf_out = float((adv_next[:, :, :, 1:] - adv_next[:, :, :, :-1]).pow(2).mean().item())
+        self.assertGreater(hf_out, hf_in * 0.90, f"noise spectrum blurred: hf_out={hf_out:.3f} vs hf_in={hf_in:.3f}")
+
 
 if __name__ == "__main__":
     unittest.main()
