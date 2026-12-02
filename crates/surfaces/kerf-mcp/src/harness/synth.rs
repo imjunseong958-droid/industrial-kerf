@@ -6,10 +6,13 @@ use super::tools::{input, strip_top_level_nulls, SynthInput};
 use super::{program, program_position, resolve_project_source_path};
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
 use kerf_engine::analysis::adjoint_fit::{
-    fit_clip_rigid_4d, fit_humanoid_pose_4d, ClipRigid4dSpec, VideoPose4dSpec, VideoTargetSource,
+    fit_clip_rigid_4d, fit_humanoid_pose_4d, fit_skeleton_pose_4d, ClipRigid4dSpec,
+    VideoPose4dSpec, VideoSkeleton4dSpec, VideoTargetSource,
 };
 use kerf_engine::analysis::proxy::{estimate_sequence_horizon, MaskScore};
-use kerf_engine::analysis::synth::{gauge_place_from_bbox, write_synth_glb, SynthSceneSpec};
+use kerf_engine::analysis::synth::{
+    gauge_place_from_bbox, write_synth_glb, SkeletonBoneSpec, SynthSceneSpec,
+};
 use kerf_engine::render::still::{write_multipass_bundle, MultipassBundleSpec};
 use kerf_model::{Content, Project, Time};
 use serde_json::{json, Value};
@@ -346,23 +349,61 @@ impl KerfMcpRouter {
                     .map_or(0.45, |h| h.suggested_ground_y),
             };
             let clip_id = fp.clip.as_deref().unwrap_or("actor1");
-            let res = fit_humanoid_pose_4d(
-                &resolved,
-                Some(seq_id),
-                &VideoPose4dSpec {
-                    clip_id,
-                    source,
-                    from,
-                    to,
-                    keyframes,
-                    ground_y,
-                    init_preset: fp.preset.as_deref(),
-                    init_rotate_y: fp.rotate_y.unwrap_or(0.0),
-                    iterations: fp.iterations.unwrap_or(55),
-                    out_glb: (&out_path, out_rel),
-                },
-            )
-            .map_err(engine_error)?;
+            let use_skeleton = !fp.bones.is_empty()
+                || fp.template.as_deref().is_some_and(|t| {
+                    !t.trim().is_empty() && !t.trim().eq_ignore_ascii_case("humanoid")
+                });
+            let res = if use_skeleton {
+                let custom_bones: Vec<SkeletonBoneSpec> = if fp.bones.is_empty() {
+                    Vec::new()
+                } else {
+                    serde_json::from_value(Value::Array(fp.bones.clone())).map_err(|e| {
+                        McpError::new(
+                            McpCode::InvalidArguments,
+                            format!("invalid `synth.fitPose.bones` specification: {e}"),
+                        )
+                    })?
+                };
+                fit_skeleton_pose_4d(
+                    &resolved,
+                    Some(seq_id),
+                    &VideoSkeleton4dSpec {
+                        clip_id,
+                        template: fp.template.as_deref(),
+                        custom_bones: &custom_bones,
+                        size: fp.size.unwrap_or(1.0),
+                        build: fp.build.unwrap_or(1.0),
+                        source,
+                        from,
+                        to,
+                        keyframes,
+                        ground_y,
+                        init_preset: fp.preset.as_deref(),
+                        init_rotate_y: fp.rotate_y,
+                        iterations: fp.iterations.unwrap_or(55),
+                        out_glb: (&out_path, out_rel),
+                    },
+                )
+                .map_err(engine_error)?
+            } else {
+                fit_humanoid_pose_4d(
+                    &resolved,
+                    Some(seq_id),
+                    &VideoPose4dSpec {
+                        clip_id,
+                        source,
+                        from,
+                        to,
+                        keyframes,
+                        ground_y,
+                        init_preset: fp.preset.as_deref(),
+                        init_rotate_y: fp.rotate_y.unwrap_or(0.0),
+                        iterations: fp.iterations.unwrap_or(55),
+                        out_glb: (&out_path, out_rel),
+                    },
+                )
+                .map_err(engine_error)?
+            };
             let first_kf = &res.keyframes[0];
             let kfs_json: Vec<Value> = res
                 .keyframes
@@ -467,6 +508,7 @@ impl KerfMcpRouter {
                     fps: b.fps.unwrap_or(16),
                     frame_count: b.frames.unwrap_or(9),
                     still_at,
+                    include_clean_bg: b.include_bg.unwrap_or(false),
                 },
                 &out_path,
             )

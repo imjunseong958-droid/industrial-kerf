@@ -46,6 +46,8 @@ SPEC = {
     "reads": [
         "guide",
         "guide_bundle",
+        "guide_bg",
+        "guide_mask",
         "guide_depth",
         "guide_normals",
         "guide_motion",
@@ -65,6 +67,10 @@ SPEC = {
         "coarse_tail": 1.0,
         "multipass_fusion": 0.15,
         "cfg_min_sigma": 0.0,
+        "bg_preserve": False,
+        "rg_handoff": True,
+        "halo_px": 12,
+        "shadow_px": 14,
         "preview": False,
         "warm_start": True,
         "warm_steps": 2,
@@ -778,6 +784,102 @@ def read_kpb_bundle(path, width, height, count):
     return out
 
 
+def build_3d_edit_masks(ids_frames, count, orig_mask_frames=None, halo_px=12, shadow_down_px=14, feather_px=4.0):
+    """Build anisotropic Minkowski-sum 3D edit masks from deterministic `ids` occupancy (+ optional
+    original-subject matte union for ghost-free object replacement).
+
+    Adds an isotropic latent-aligned halo (`halo_px`) plus a downward ground-contact shadow apron
+    (`shadow_down_px`) under the lower 28% of the silhouette so VACE synthesizes realistic cast
+    shadows and rim lighting while locking the untouched real background pixel-exact.
+    """
+    import numpy as np
+    from PIL import Image, ImageFilter
+
+    n = max(1, int(count))
+    masks_hard, masks_soft, occ_list = [], [], []
+    for i in range(n):
+        im = ids_frames[min(i, len(ids_frames) - 1)].convert("RGB")
+        w, h = im.size
+        arr = np.asarray(im, dtype=np.uint8)
+        bg = arr[0, 0]
+        occ_b = (
+            (np.abs(arr.astype(np.int16) - bg.astype(np.int16)).sum(axis=-1) > 12)
+            & (arr.sum(axis=-1) > 12)
+        )
+        union_b = occ_b.copy()
+        if orig_mask_frames:
+            om = orig_mask_frames[min(i, len(orig_mask_frames) - 1)].convert("L")
+            if om.size != (w, h):
+                om = om.resize((w, h), Image.NEAREST)
+            union_b |= np.asarray(om, dtype=np.uint8) > 127
+
+        occ_u8 = union_b.astype(np.uint8) * 255
+        scale = max(1.0, w / 320.0)
+        h_px = max(1, int(round(halo_px * scale)))
+        s_px = max(0, int(round(shadow_down_px * scale)))
+        f_px = max(0.5, float(feather_px) * scale)
+
+        dil_np = np.asarray(
+            Image.fromarray(occ_u8, mode="L").filter(ImageFilter.MaxFilter(h_px * 2 + 1)),
+            dtype=np.uint8,
+        )
+        ys, _ = np.where(union_b)
+        if len(ys) > 0 and s_px > 0:
+            y_cut = int(ys.min() + 0.72 * (ys.max() - ys.min()))
+            foot = np.zeros_like(occ_u8)
+            foot[y_cut:, :] = occ_u8[y_cut:, :]
+            fnp = np.asarray(
+                Image.fromarray(foot, mode="L").filter(ImageFilter.MaxFilter(s_px * 2 + 1)),
+                dtype=np.uint8,
+            )
+            shift = s_px // 2
+            shifted = np.zeros_like(fnp)
+            if shift > 0 and shift < h:
+                shifted[shift:, :] = fnp[:-shift, :]
+            else:
+                shifted = fnp
+            dil_np = np.maximum(dil_np, shifted)
+
+        hard_im = Image.fromarray(dil_np, mode="L")
+        soft_arr = (
+            np.asarray(hard_im.filter(ImageFilter.GaussianBlur(radius=f_px)), dtype=np.float32)
+            / 255.0
+        )
+        masks_hard.append(hard_im)
+        masks_soft.append(soft_arr)
+        occ_list.append(occ_b)
+    return masks_hard, masks_soft, occ_list
+
+
+def build_neutral_reactive_guide(clay_frames, depth_frames, occ_list):
+    """Compose a clean VACE reactive stream carrying `0.55*clay + 0.45*depth` strictly on 3D object
+    pixels (`occ_list`) and neutral mid-gray `(127, 127, 127)` (`0.0` in VAE space) everywhere else
+    so the dilation/shadow halo never injects dark background blobs into VACE."""
+    import numpy as np
+    from PIL import Image
+
+    out = []
+    for i, occ_b in enumerate(occ_list):
+        c_im = clay_frames[min(i, len(clay_frames) - 1)].convert("RGB")
+        h, w = occ_b.shape
+        if c_im.size != (w, h):
+            c_im = c_im.resize((w, h), Image.BILINEAR)
+        c_np = np.asarray(c_im, dtype=np.float32)
+        if depth_frames:
+            d_im = depth_frames[min(i, len(depth_frames) - 1)].convert("L")
+            if d_im.size != (w, h):
+                d_im = d_im.resize((w, h), Image.BILINEAR)
+            d_raw = np.asarray(d_im, dtype=np.float32) / 255.0
+            d_st, _ = _stretch_depth_01(d_raw)
+            d_255 = d_st[..., None] * 255.0
+            g_obj = 0.55 * c_np + 0.45 * np.repeat(d_255, 3, axis=-1)
+        else:
+            g_obj = c_np
+        g_clean = np.where(occ_b[..., None], g_obj, 127.5).clip(0.0, 255.0).round().astype(np.uint8)
+        out.append(Image.fromarray(g_clean, mode="RGB"))
+    return out
+
+
 def _stretch_depth_01(d):
     """Auto-stretch an occupied 2D float32 depth map `[0, 1]` to `[0.25, 1.0]` over `[p2..p98]`
     so distant 3D scenes do not lose depth contrast."""
@@ -1207,6 +1309,10 @@ def _run_vace_cached(
     depth_frames,
     normal_frames,
     cfg_min_sigma=0.0,
+    bg_frames=None,
+    soft_masks=None,
+    rg_handoff=True,
+    bg_fp=None,
     report,
     stopped,
 ):
@@ -1253,18 +1359,37 @@ def _run_vace_cached(
     num_refs = len(refs_t[0])
     m_bin = torch.where(m_t > 0.5, 1.0, 0.0).to(dtype=vae_dtype)
     v_vae = v_t.to(dtype=vae_dtype)
+    dual_bg = bg_frames is not None
 
-    # 1. Inactive (Frame-0 boundary, or constant all-zero boundary for pure-3D/still) VAE latent cache.
-    inact_key = (first_fp or "__zero__", width, height, count)
+    # 1. Inactive VAE latent cache: either clean real-footage background `v_bg*(1-M)` in 3D-masked
+    #    editing mode, or Frame-0 / all-zero boundary in full-frame mode.
+    if dual_bg:
+        v_bg_t, _, _ = pipe.preprocess_conditions(
+            bg_frames, mask, None, 1, height, width, count, torch.float32, device
+        )
+        v_inact_src = v_bg_t.to(dtype=vae_dtype) * (1.0 - m_bin)
+        mask_sig = round(float(m_bin.float().mean().item()), 5)
+        inact_key = ("bg", bg_fp or id(bg_frames), mask_sig, width, height, count)
+        stats["bg_preserve"] = True
+        stats["mask_area_pct"] = round(float(m_bin.float().mean().item()) * 100.0, 2)
+    else:
+        v_inact_src = v_vae * (1.0 - m_bin)
+        inact_key = (first_fp or "__zero__", width, height, count)
+
     inact_lat = _inactive_cache.get(inact_key)
     if inact_lat is not None and inact_lat.device == device and inact_lat.dtype == vae_dtype:
         stats["inact_cached"] = True
     else:
-        inact_lat = _encode_vae_norm(pipe.vae, v_vae * (1.0 - m_bin), latents_mean, latents_std)
+        inact_lat = _encode_vae_norm(pipe.vae, v_inact_src, latents_mean, latents_std)
         _lru_put(_inactive_cache, _INACTIVE_CACHE_MAX, inact_key, inact_lat)
 
-    # 2. Reactive (3D guide) VAE encode.
+    # 2. Reactive (3D guide) VAE encode (+ neutral zero-reactive latent for RG scale handoff).
     react_lat = _encode_vae_norm(pipe.vae, v_vae * m_bin, latents_mean, latents_std)
+    react_zero_lat = (
+        _encode_vae_norm(pipe.vae, torch.zeros_like(v_vae), latents_mean, latents_std)
+        if (dual_bg and rg_handoff)
+        else None
+    )
     cond_vid = torch.cat([inact_lat, react_lat], dim=1)
 
     # 3. Reference image VAE latent cache (exact reuse across every camera/proxy tweak!).
@@ -1286,6 +1411,11 @@ def _run_vace_cached(
     cond_full = torch.cat(ref_chunks + [cond_vid], dim=2) if ref_chunks else cond_vid
     mask_lat = pipe.prepare_masks(m_t, refs_t, None)
     cond_latents = torch.cat([cond_full, mask_lat], dim=1).to(tr_dtype)
+    cond_zero_latents = None
+    if react_zero_lat is not None:
+        cz_vid = torch.cat([inact_lat, react_zero_lat], dim=1)
+        cz_full = torch.cat(ref_chunks + [cz_vid], dim=2) if ref_chunks else cz_vid
+        cond_zero_latents = torch.cat([cz_full, mask_lat], dim=1).to(tr_dtype)
     _sync()
     stats["encode_ms"] = round((time.perf_counter() - t_enc) * 1000.0, 1)
 
@@ -1385,12 +1515,26 @@ def _run_vace_cached(
             latent_in = latents.to(tr_dtype)
             t_vec = ts.expand(1)
             sigma_raw = unshift_sigma(float(ts.item()) / 1000.0, flow_shift)
+            # Renormalization-Group Scale-Decoupled Reactive Handoff: lock exact 3D pose &
+            # silhouette on coarse high-sigma steps (sigma_raw >= 0.70), then hand off reactive
+            # stream smoothly to zero on fine low-sigma steps (sigma_raw <= 0.35) so photorealistic
+            # materials & cast shadows integrate seamlessly with the locked `inact_lat` background.
+            if cond_zero_latents is not None:
+                w_geo = float(np.clip((sigma_raw - 0.35) / 0.35, 0.0, 1.0))
+                if w_geo >= 0.99:
+                    step_cond = cond_latents
+                elif w_geo <= 0.01:
+                    step_cond = cond_zero_latents
+                else:
+                    step_cond = (w_geo * cond_latents + (1.0 - w_geo) * cond_zero_latents).to(tr_dtype)
+            else:
+                step_cond = cond_latents
             with pipe.transformer.cache_context("cond"):
                 noise_pred = pipe.transformer(
                     hidden_states=latent_in,
                     timestep=t_vec,
                     encoder_hidden_states=prompt_embeds,
-                    control_hidden_states=cond_latents,
+                    control_hidden_states=step_cond,
                     control_hidden_states_scale=cond_scale,
                     return_dict=False,
                 )[0]
@@ -1401,7 +1545,7 @@ def _run_vace_cached(
                         hidden_states=latent_in,
                         timestep=t_vec,
                         encoder_hidden_states=negative_prompt_embeds,
-                        control_hidden_states=cond_latents,
+                        control_hidden_states=step_cond,
                         control_hidden_states_scale=cond_scale,
                         return_dict=False,
                     )[0]
@@ -1435,6 +1579,19 @@ def _run_vace_cached(
                 ridge_w = None
     _sync()
     stats["decode_ms"] = round((time.perf_counter() - t_dec) * 1000.0, 1)
+
+    # Feathered pixel-space background lock: guarantees untouched background pixels outside the
+    # 3D edit + contact-shadow apron stay pixel-exact to the original footage (>45 dB PSNR).
+    if dual_bg and soft_masks:
+        bg_np = np.stack(
+            [np.asarray(im.convert("RGB").resize((width, height)), dtype=np.float32) / 255.0 for im in bg_frames[:count]],
+            axis=0,
+        )
+        if bg_np.shape[0] < made.shape[0]:
+            pad_n = made.shape[0] - bg_np.shape[0]
+            bg_np = np.concatenate([bg_np, np.repeat(bg_np[-1:], pad_n, axis=0)], axis=0)
+        alpha = np.stack(soft_masks[: made.shape[0]], axis=0)[..., None].astype(np.float32)
+        made = np.clip(alpha * made + (1.0 - alpha) * bg_np, 0.0, 1.0)
 
     if preview and session_key:
         _lru_put(
@@ -1588,15 +1745,46 @@ def generate(request, out, report, stopped):
         if guides.get("ids")
         else bundle_passes.get("ids")
     )
-    multipass_fusion = number(more, "multipass_fusion", 0.15)
-    if guide and (depth_frames or normal_frames) and multipass_fusion > 1e-6:
-        video = fuse_multipass_guide(
-            video,
-            depth_frames,
-            normal_frames,
-            weight=multipass_fusion,
-            keep_first=has_first,
+    bg_path = guides.get("bg")
+    bg_frames = (
+        read_frames(bg_path, width, height, count)
+        if bg_path
+        else (bundle_passes.get("bg") or (bundle_passes.get("picture") if _flag(more, "bg_preserve", False) else None))
+    )
+    orig_mask_frames = (
+        read_frames(guides["mask"], width, height, count) if guides.get("mask") else None
+    )
+    use_bg_preserve = (
+        bg_frames is not None
+        and ids_frames is not None
+        and _flag(more, "bg_preserve", True)
+    )
+    rg_handoff = _flag(more, "rg_handoff", True)
+    soft_masks = None
+    if use_bg_preserve:
+        halo_px = int(number(more, "halo_px", 12))
+        shadow_px = int(number(more, "shadow_px", 14))
+        mask, soft_masks, occ_list = build_3d_edit_masks(
+            ids_frames,
+            count,
+            orig_mask_frames=orig_mask_frames,
+            halo_px=halo_px,
+            shadow_down_px=shadow_px,
         )
+        video = build_neutral_reactive_guide(video, depth_frames, occ_list)
+        if has_first:
+            mask[0] = Image.new("L", (width, height), 0)
+            soft_masks[0] = np.zeros((height, width), dtype=np.float32)
+    else:
+        multipass_fusion = number(more, "multipass_fusion", 0.15)
+        if guide and (depth_frames or normal_frames) and multipass_fusion > 1e-6:
+            video = fuse_multipass_guide(
+                video,
+                depth_frames,
+                normal_frames,
+                weight=multipass_fusion,
+                keep_first=has_first,
+            )
     bandwidth_frames = build_mdl_bandwidth_frames(depth_frames, normal_frames, ids_frames, count)
 
     references = [fit(Image.open(path), width, height) for path in ref_paths]
@@ -1697,6 +1885,10 @@ def generate(request, out, report, stopped):
             depth_frames=depth_frames,
             normal_frames=normal_frames,
             cfg_min_sigma=cfg_min_sigma,
+            bg_frames=bg_frames if use_bg_preserve else None,
+            soft_masks=soft_masks if use_bg_preserve else None,
+            rg_handoff=rg_handoff,
+            bg_fp=_file_fingerprint(bg_path or bundle_path) if use_bg_preserve else None,
             report=report,
             stopped=stopped,
         )

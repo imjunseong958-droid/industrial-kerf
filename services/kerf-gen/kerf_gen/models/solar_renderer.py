@@ -30,6 +30,8 @@ SPEC = {
     "reads": [
         "guide",
         "guide_bundle",
+        "guide_bg",
+        "guide_mask",
         "guide_depth",
         "guide_normals",
         "guide_motion",
@@ -57,6 +59,8 @@ def build_payload(request, out):
     return {
         "guide_clay": request.get("guide"),
         "guide_bundle": guides.get("bundle"),
+        "guide_bg": guides.get("bg"),
+        "guide_mask": guides.get("mask"),
         "guide_depth": guides.get("depth"),
         "guide_normals": guides.get("normals"),
         "guide_motion": guides.get("motion"),

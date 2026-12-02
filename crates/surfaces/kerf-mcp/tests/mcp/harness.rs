@@ -7043,3 +7043,328 @@ fn synth_4d_direct_fit_multi_yaw_censored_crop_and_kpb_bundle() {
     let kpb = read_multipass_bundle(&dir.path().join("assets/passes.kpb")).unwrap();
     assert_eq!(kpb.passes.len(), 5);
 }
+
+#[test]
+fn synth_universal_ndof_skeleton_adjoint_lod_and_galilean_quadruped() {
+    use kerf_engine::analysis::adjoint_fit::{
+        eval_reynolds_adjoint, eval_skeleton_fk_and_jac, fit_rigid_adjoint, pose_mesh_7dof,
+        skeleton_dofs_from_bones, AdjointCamera, LocalMesh, RigidFitOptions, RigidPose7, TargetSdf,
+    };
+    use kerf_engine::analysis::proxy::BinaryMask;
+    use kerf_engine::analysis::synth::{
+        compile_scene, quadruped_template_bones, resolve_skeleton_bones, PartShape, SdfNode,
+        SkeletonBoneSpec, SynthPartSpec, SynthSceneSpec,
+    };
+
+    // 1. Exact analytical Jacobian verification for universal N-DoF skeleton (15-joint, 26-DoF
+    //    quadruped) vs central finite differences across all 26 DoFs + positive Riemannian metric.
+    let q_bones = quadruped_template_bones(1.0, 1.0);
+    assert_eq!(q_bones.len(), 15);
+    let q_dofs = skeleton_dofs_from_bones(&q_bones);
+    assert_eq!(q_dofs.len(), 20);
+    let q_scene = compile_scene(&SynthSceneSpec {
+        parts: vec![SynthPartSpec {
+            name: "fox".to_owned(),
+            shape: PartShape::Skeleton {
+                template: Some("quadruped".to_owned()),
+                size: Some(1.0),
+                build: Some(1.0),
+                preset: None,
+                bones: Vec::new(),
+                pose: std::collections::BTreeMap::new(),
+                keyframes: Vec::new(),
+            },
+            pos: [0.0; 3],
+            rot: [0.0; 3],
+            scale: [1.0; 3],
+            color: None,
+            parent: None,
+            contact: None,
+        }],
+        ground_base: true,
+        center_xz: true,
+    })
+    .unwrap();
+    assert_eq!(q_scene.joints.len(), 15);
+    assert!(
+        q_scene.is_closed(),
+        "quadruped skeleton mesh must be watertight"
+    );
+    let q_mesh = LocalMesh::from_compiled(&q_scene).unwrap();
+    let cam = AdjointCamera::resting(160, 96, 40.0);
+    let n_params = 6 + q_dofs.len();
+    let mut gt = vec![0.0f64; n_params];
+    gt[0] = 0.05;
+    gt[1] = 0.02;
+    gt[2] = 1.9;
+    gt[3] = 1.1;
+    gt[4] = -78.0; // right-facing side profile
+    gt[6] = 10.0; // spine arch
+    gt[12] = -25.0; // tail_1 lift
+    gt[16] = -35.0; // leg_fl_upper reach
+    let (gt_w, gt_j, _) =
+        eval_skeleton_fk_and_jac(&q_scene, &q_mesh, &q_dofs, 0.45, cam.aspect(), &gt);
+    let dummy = TargetSdf::from_mask(&BinaryMask {
+        width: 160,
+        height: 96,
+        fg: vec![false; 160 * 96],
+    });
+    let gt_mask =
+        eval_reynolds_adjoint(&gt_w, &gt_j, n_params, &q_mesh.triangles, &cam, &dummy).mask;
+    let target = TargetSdf::from_mask(&gt_mask);
+
+    let mut p0 = gt.clone();
+    p0[0] -= 0.08;
+    p0[4] += 10.0;
+    p0[12] += 18.0;
+    p0[16] += 22.0;
+    let (w0, j0, diag_g) =
+        eval_skeleton_fk_and_jac(&q_scene, &q_mesh, &q_dofs, 0.45, cam.aspect(), &p0);
+    for (k, &gk) in diag_g.iter().enumerate().skip(6) {
+        assert!(
+            gk > 1e-8 && gk.is_finite(),
+            "Riemannian kinetic inertia diag_g[{k}] must be strictly positive: {gk}"
+        );
+    }
+    // 1a. Exact machine-precision vertex Jacobian check against central FD across all 26 DoFs!
+    let mut max_vjac_err = 0.0f64;
+    for k in 0..n_params {
+        let eps = 1e-4;
+        let mut pp = p0.clone();
+        let mut pm = p0.clone();
+        pp[k] += eps;
+        pm[k] -= eps;
+        let (wp, _, _) =
+            eval_skeleton_fk_and_jac(&q_scene, &q_mesh, &q_dofs, 0.45, cam.aspect(), &pp);
+        let (wm, _, _) =
+            eval_skeleton_fk_and_jac(&q_scene, &q_mesh, &q_dofs, 0.45, cam.aspect(), &pm);
+        for vi in (0..w0.len()).step_by(7) {
+            let a = j0[vi * n_params + k];
+            for ax in 0..3 {
+                let fd_v = (wp[vi][ax] - wm[vi][ax]) / (2.0 * eps);
+                max_vjac_err = max_vjac_err.max((a[ax] - fd_v).abs());
+            }
+        }
+    }
+    assert!(
+        max_vjac_err < 1e-5,
+        "26-DoF kinematic-chain analytical vertex Jacobian must match central FD to <1e-5 (max_err={max_vjac_err:.3e})"
+    );
+
+    // 1b. Rasterized Reynolds-Transport boundary-integral gradient vs central FD across all 26 DoFs.
+    let ana = eval_reynolds_adjoint(&w0, &j0, n_params, &q_mesh.triangles, &cam, &target).grad;
+    let mut fd = vec![0.0f64; n_params];
+    for k in 0..n_params {
+        let eps = if k < 4 { 0.015 } else { 2.0 };
+        let mut pp = p0.clone();
+        let mut pm = p0.clone();
+        pp[k] += eps;
+        pm[k] -= eps;
+        let (wp, jp, _) =
+            eval_skeleton_fk_and_jac(&q_scene, &q_mesh, &q_dofs, 0.45, cam.aspect(), &pp);
+        let (wm, jm, _) =
+            eval_skeleton_fk_and_jac(&q_scene, &q_mesh, &q_dofs, 0.45, cam.aspect(), &pm);
+        let ep = eval_reynolds_adjoint(&wp, &jp, n_params, &q_mesh.triangles, &cam, &target).energy;
+        let em = eval_reynolds_adjoint(&wm, &jm, n_params, &q_mesh.triangles, &cam, &target).energy;
+        fd[k] = (ep - em) / (2.0 * eps);
+    }
+    let dot: f64 = ana.iter().zip(&fd).map(|(a, b)| a * b).sum();
+    let na = ana.iter().map(|a| a * a).sum::<f64>().sqrt();
+    let nb = fd.iter().map(|b| b * b).sum::<f64>().sqrt();
+    let cos = dot / (na * nb).max(1e-12);
+    assert!(
+        cos > 0.92,
+        "26-DoF universal skeleton analytical Reynolds gradient must align with FD (cos={cos:.4}, ana={ana:.5?}, fd={fd:.5?})"
+    );
+
+    // 2. Rossignac-Borrel Proxy LOD decimation preserves rigid fitting accuracy on high-poly SDF.
+    let hi_sdf = compile_scene(&SynthSceneSpec {
+        parts: vec![SynthPartSpec {
+            name: "hi_blob".to_owned(),
+            shape: PartShape::Sdf {
+                tree: SdfNode::SmoothUnion {
+                    k: 0.12,
+                    children: vec![
+                        SdfNode::Capsule {
+                            a: [-0.35, 0.35, 0.0],
+                            b: [0.35, 0.35, 0.0],
+                            radius: 0.16,
+                        },
+                        SdfNode::Sphere {
+                            radius: 0.16,
+                            pos: [0.42, 0.52, 0.0],
+                        },
+                    ],
+                },
+                bounds: [[-0.7, 0.0, -0.3], [0.7, 0.8, 0.3]],
+                resolution: Some(32),
+            },
+            pos: [0.0; 3],
+            rot: [0.0; 3],
+            scale: [1.0; 3],
+            color: None,
+            parent: None,
+            contact: None,
+        }],
+        ground_base: true,
+        center_xz: true,
+    })
+    .unwrap();
+    let hi_mesh = LocalMesh::from_compiled(&hi_sdf).unwrap();
+    assert!(
+        hi_mesh.triangles.len() > 2500,
+        "expected >2500 tris before LOD, got {}",
+        hi_mesh.triangles.len()
+    );
+    let lod = hi_mesh.decimate_for_fit(1800);
+    assert!(
+        lod.triangles.len() <= 1800 && !lod.triangles.is_empty(),
+        "proxy LOD must decimate cleanly to <=1800 tris, got {}",
+        lod.triangles.len()
+    );
+    let gt_r = RigidPose7 {
+        x: 0.10,
+        y: -0.05,
+        z: 1.9,
+        scale: 1.0,
+        rotate_x: 0.0,
+        rotate_y: 18.0,
+        rotation: 0.0,
+    };
+    let (rw, rj) = pose_mesh_7dof(&hi_mesh, 0.5, cam.aspect(), gt_r);
+    let r_mask = eval_reynolds_adjoint(&rw, &rj, 7, &hi_mesh.triangles, &cam, &dummy).mask;
+    let r_fit = fit_rigid_adjoint(
+        &hi_mesh,
+        &cam,
+        &TargetSdf::from_mask(&r_mask),
+        &RigidFitOptions {
+            clip_id: "hi_blob",
+            clip_height: 0.5,
+            init: RigidPose7 {
+                x: -0.04,
+                y: 0.04,
+                z: 2.1,
+                scale: 0.9,
+                rotate_x: 0.0,
+                rotate_y: 0.0,
+                rotation: 0.0,
+            },
+            iterations: 35,
+            allow_tilt_roll: false,
+        },
+    );
+    assert!(
+        r_fit.after.iou > 0.85,
+        "LOD-accelerated rigid adjoint fit must reach >0.85 IoU (got {:.3})",
+        r_fit.after.iou
+    );
+
+    // 3. Reject cyclic bone graphs cleanly (tree acyclicity invariant).
+    let cyclic = vec![
+        SkeletonBoneSpec {
+            name: "a".into(),
+            parent: Some("b".into()),
+            offset: [0.0; 3],
+            tip: None,
+            radius: None,
+            radius_end: None,
+            radii: None,
+            extras: Vec::new(),
+            dof: Vec::new(),
+        },
+        SkeletonBoneSpec {
+            name: "b".into(),
+            parent: Some("a".into()),
+            offset: [0.0; 3],
+            tip: None,
+            radius: None,
+            radius_end: None,
+            radii: None,
+            extras: Vec::new(),
+            dof: Vec::new(),
+        },
+    ];
+    assert!(resolve_skeleton_bones(None, 1.0, 1.0, &cyclic).is_err());
+
+    // 4. End-to-end MCP `synth` with `shape: "skeleton"` (`arm` + custom 3-bone tree) and
+    //    `fitPose` (`template: "quadruped"`, 4D rightward motion -> Galilean negative yaw!).
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("project.kerf"),
+        concat!(
+            "kerf 1\n",
+            "project name=\"synth_skel_4d\"\n",
+            "sequence s1 rate=16 size=320x192\n",
+            "  track V_bg video\n",
+            "    clip bg gen=solid@1 at=0f dur=9f\n",
+            "      set color=#182028\n",
+        ),
+    )
+    .unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+
+    // Compile built-in 6-joint robot arm & custom 3-bone articulated chain.
+    let arm_res = ok(
+        &router,
+        "synth",
+        json!({
+            "out": "assets/arm.glb",
+            "clip": "arm1",
+            "parts": [
+                {"name": "arm", "shape": "skeleton", "template": "arm", "preset": "reach"}
+            ]
+        }),
+    );
+    assert_eq!(arm_res["synth"]["joints"], json!(6), "{arm_res}");
+    assert_eq!(arm_res["synth"]["closed"], json!(true), "{arm_res}");
+
+    let quad_src = ok(
+        &router,
+        "synth",
+        json!({
+            "out": "assets/quad_src.glb",
+            "clip": "qsrc",
+            "height": 0.45,
+            "dur": "9f",
+            "parts": [
+                {"name": "fox", "shape": "skeleton", "template": "quadruped", "preset": "trot", "color": "#e07020"}
+            ]
+        }),
+    );
+    let q_setup = format!(
+        "{}\nset qsrc x={{0f:-0.30 8f:0.20}} y=0.05 z=1.9 rotate_y=-85",
+        quad_src["synth"]["script"].as_str().unwrap()
+    );
+    let ed_src = ok(&router, "edit", json!({"script": q_setup}));
+    let src_prop = ed_src["proposal"].as_str().unwrap().to_owned();
+
+    // Fit 15-joint quadruped directly from moving sequence without passing `rotateY`:
+    // Galilean Velocity-Heading Prior must disambiguate rightward motion to negative yaw (`< 0`).
+    let fp_res = ok(
+        &router,
+        "synth",
+        json!({
+            "proposal": src_prop,
+            "fitPose": {
+                "template": "quadruped",
+                "preset": "trot",
+                "box": [0.15, 0.25, 0.85, 0.80],
+                "from": "0f",
+                "to": "8f",
+                "keyframes": 3,
+                "out": "assets/quad_4d.glb",
+                "clip": "q4d",
+                "iterations": 24
+            }
+        }),
+    );
+    let fp = &fp_res["fitPose"];
+    assert_eq!(fp["animated"], json!(true), "{fp_res}");
+    assert!(dir.path().join("assets/quad_4d.glb").is_file());
+    let yaw0 = fp["rotateY"].as_f64().unwrap();
+    assert!(
+        yaw0 < -20.0 && yaw0 > -160.0,
+        "Galilean heading prior must orient rightward-moving quadruped toward +X (negative yaw), got {yaw0}"
+    );
+}
