@@ -390,6 +390,14 @@ impl Drawing {
         three_d::mesh::view(&scene, plan, &sequence.placement(plan, at), view)
     }
 
+    /// See [`Compositor::camera_at`](crate::Compositor::camera_at).
+    pub fn camera_at(&self, at: Time) -> Option<crate::SceneCamera> {
+        let sequence = self.sequences.first()?;
+        let size = (sequence.width as usize, sequence.height as usize);
+        let scene = three_d::Scene::at(sequence, at, size);
+        Some(scene.camera_in_frame_heights())
+    }
+
     /// See [`Compositor::in_depth`](crate::Compositor::in_depth).
     pub fn in_depth(&self, at: Time) -> World {
         let mut world = World::default();
