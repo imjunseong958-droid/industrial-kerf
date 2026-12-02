@@ -120,6 +120,23 @@ impl Generator {
         &self.unreached
     }
 
+    /// Return the declared `reads` list for `model` (e.g. `["guide", "guide_depth", ...]`), or empty
+    /// when unknown.
+    pub fn model_reads(&self, model: &str) -> Vec<String> {
+        let found = if let Some((provider, name)) = model.split_once('/') {
+            self.catalog
+                .models
+                .iter()
+                .find(|m| m.provider == provider && m.name == name)
+        } else {
+            self.catalog.models.iter().find(|m| m.name == model)
+        };
+        found
+            .and_then(|m| m.spec.as_ref())
+            .and_then(|s| s.reads.clone())
+            .unwrap_or_default()
+    }
+
     /// Pick the first configured guide-following model suitable for live neural preview
     /// (preferring endpoint servers with `/v1/preview`), returning its callable name.
     pub fn neural_preview_model(&self) -> Option<String> {

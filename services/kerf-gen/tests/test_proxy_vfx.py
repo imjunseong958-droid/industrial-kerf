@@ -414,6 +414,111 @@ class ProxyVfxTest(unittest.TestCase):
             self.assertEqual(len(loaded), 1)
             self.assertEqual(loaded[0].size, (32, 24))
 
+    def test_lagrangian_3d_advection_disocclusion_bridge_and_mdl_multipass_bandwidth(self):
+        try:
+            import numpy as np
+            import torch
+            from PIL import Image
+        except ImportError:
+            self.skipTest("numpy/torch/PIL not installed in this Python")
+
+        from kerf_gen.models import solar_renderer, wan_vace
+
+        # 1. SolarRenderer & Wan-VACE declare full dense G-buffer reads (`depth`, `normals`, `motion`, `ids`).
+        for mod in (wan_vace, solar_renderer):
+            for key in ("guide", "guide_depth", "guide_normals", "guide_motion", "guide_ids", "guide_trust"):
+                self.assertIn(key, mod.SPEC["reads"])
+
+        payload = solar_renderer.build_payload(
+            {
+                "guide": "c.mp4",
+                "guides": {
+                    "depth": "d.mp4",
+                    "normals": "n.mp4",
+                    "motion": "m.mp4",
+                    "ids": "i.mp4",
+                    "trust": "t.mp4",
+                },
+                "prompt": "test",
+            },
+            "out.mp4",
+        )
+        self.assertEqual(payload["guide_motion"], "m.mp4")
+        self.assertEqual(payload["guide_ids"], "i.mp4")
+
+        # 2. 3D-guided Lagrangian advection uses Kerf's Pass::Motion field for spatially varying warp
+        #    while locking reference slices and Frame 0 bit-identical.
+        rng = np.random.default_rng(7)
+        prev_c = torch.from_numpy(rng.standard_normal((1, 16, 3, 16, 24)).astype(np.float32))
+        prev_x0 = torch.from_numpy(rng.standard_normal((1, 16, 4, 16, 24)).astype(np.float32))
+        # Build synthetic Pass::Motion frames: left half moving right (R=220), right half still (R=128), valid B=255.
+        m_arr = np.zeros((16, 24, 3), dtype=np.uint8)
+        m_arr[:, :, 0] = 128
+        m_arr[:, :, 1] = 128
+        m_arr[:, :, 2] = 255
+        m_arr[:, :12, 0] = 230
+        motion_frames = [Image.fromarray(m_arr, mode="RGB") for _ in range(9)]
+
+        warped, _, adv_mode, _ = wan_vace.latent_lagrangian_advect(
+            prev_c, prev_c.clone(), prev_x0, num_refs=1, keep_first=True, motion_frames=motion_frames
+        )
+        self.assertEqual(adv_mode, "lagrangian_3d")
+        # Ref slice (0) and Frame 0 slice (1) stay bit-identical.
+        self.assertTrue(torch.allclose(warped[:, :, :2], prev_x0[:, :, :2]))
+        # Left half moved under 3D flow; right half stayed unchanged.
+        left_delta = float((warped[:, :, 2:, :, :10] - prev_x0[:, :, 2:, :, :10]).abs().mean().item())
+        right_delta = float((warped[:, :, 2:, :, 14:] - prev_x0[:, :, 2:, :, 14:]).abs().mean().item())
+        self.assertGreater(left_delta, 0.1)
+        self.assertLess(right_delta, 1e-5)
+
+        # 3. Disocclusion field + spatially inhomogeneous homotopy bridge re-noises disoccluded
+        #    pixels toward `eps` while preserving intact advected pixels and locking Frame 0.
+        prev_d = torch.full((1, 1, 3, 16, 24), 0.25, dtype=torch.float32)
+        new_d = prev_d.clone()
+        new_d[:, :, 1:, 4:12, 4:12] = 0.90  # sharp depth disocclusion jump in center patch
+        disocc = wan_vace.compute_disocclusion_field(
+            prev_c, prev_c, prev_depth_lat=prev_d, new_depth_lat=new_d
+        )
+        self.assertGreater(float(disocc[:, :, 1:, 5:11, 5:11].mean().item()), 0.9)
+        self.assertLess(float(disocc[:, :, 1:, 0:3, 0:3].mean().item()), 0.05)
+
+        eps = torch.ones_like(prev_x0) * 5.0
+        zero_x0 = torch.zeros_like(prev_x0)
+        bridged = wan_vace.inhomogeneous_homotopy_bridge(
+            zero_x0, eps, s0=0.5, num_refs=1, disocc_field=disocc, keep_first=True
+        )
+        # Locked ref + Frame 0 use exact s0 = 0.5 -> 2.5.
+        self.assertAlmostEqual(float(bridged[:, :, :2].mean().item()), 2.5, places=4)
+        # Disoccluded center approaches eps=5.0 (>4.5); intact corner stays at 2.5.
+        self.assertGreater(float(bridged[:, :, 1 + 1, 6:10, 6:10].mean().item()), 4.5)
+        self.assertAlmostEqual(float(bridged[:, :, 1 + 1, 0:2, 0:2].mean().item()), 2.5, places=4)
+
+        # 4. MDL continuous-bandwidth map + multi-pass guide fusion preserve Frame 0 and boost
+        #    deterministic 3D geometry silhouette bandwidth over empty background voids.
+        d_img_arr = np.zeros((32, 48), dtype=np.uint8)
+        d_img_arr[8:24, 14:34] = 200
+        n_img_arr = np.zeros((32, 48, 3), dtype=np.uint8)
+        n_img_arr[8:24, 14:34] = [128, 128, 255]
+        clay_arr = np.full((32, 48, 3), 120, dtype=np.uint8)
+        clay_f0 = np.full((32, 48, 3), 77, dtype=np.uint8)
+        depth_frames = [Image.fromarray(d_img_arr, mode="L") for _ in range(5)]
+        normal_frames = [Image.fromarray(n_img_arr, mode="RGB") for _ in range(5)]
+        clay_frames = [Image.fromarray(clay_f0, mode="RGB")] + [
+            Image.fromarray(clay_arr, mode="RGB") for _ in range(4)
+        ]
+
+        bw_frames = wan_vace.build_mdl_bandwidth_frames(depth_frames, normal_frames, None, 5)
+        bw_arr = np.asarray(bw_frames[1], dtype=np.float32)
+        self.assertGreater(float(bw_arr[8:24, 14:34].mean()), float(bw_arr[0:6, 0:10].mean()) + 50.0)
+
+        fused = wan_vace.fuse_multipass_guide(
+            clay_frames, depth_frames, normal_frames, weight=0.2, keep_first=True
+        )
+        # Frame 0 must remain bit-identical when keep_first=True.
+        self.assertTrue(np.array_equal(np.asarray(fused[0]), clay_f0))
+        # Later frames incorporate normal/depth shading cues inside the 3D object silhouette.
+        self.assertFalse(np.array_equal(np.asarray(fused[1]), clay_arr))
+
 
 if __name__ == "__main__":
     unittest.main()

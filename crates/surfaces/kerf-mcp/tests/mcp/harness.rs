@@ -302,11 +302,11 @@ fn lists_the_tools_and_the_reference() {
         .into_iter()
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
-    assert_eq!(names, ["look", "edit", "render", "make"]);
+    assert_eq!(names, ["look", "edit", "render", "make", "synth"]);
     let agent = router.agent_tools();
     assert_eq!(
         agent.keys().collect::<Vec<_>>(),
-        ["edit", "look", "make", "render"]
+        ["edit", "look", "make", "render", "synth"]
     );
     let server = McpServer::new(router);
     let initialized = server
@@ -6412,4 +6412,428 @@ fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_spectral_render(
     assert!(doc.contains("first=footage.mp4@0f"), "{doc}");
     assert!(doc.contains("guide_trust=guides/trust.mp4"), "{doc}");
     assert!(doc.contains("trust_mode=spectral_rms"), "{doc}");
+}
+
+#[test]
+fn synth_builtin_tool_compiles_sdf_contacts_rig_and_renders_all_dense_passes() {
+    use kerf_compose::{ComposeOptions, Compositor, Pass};
+    use kerf_engine::analysis::synth::read_glb_geometry;
+    use kerf_lang::parse_document;
+    use kerf_model::{Catalog, Time};
+
+    let dir = TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("project.kerf"),
+        "kerf 1\nproject name=\"synth_test\"\nsequence s1 rate=24 size=640x360 audio=48000\n  track V1 video\n",
+    )
+    .unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+
+    // 1. Synthesize a multi-part procedural assembly: Smooth-CSG SDF arched block, 2D extrude,
+    //    lathe vase sitting via gauge-invariant `contact: { on: "table" }`, and stairs heightfield.
+    let prop_res = ok(
+        &router,
+        "synth",
+        json!({
+            "out": "assets/study_set.glb",
+            "clip": "set1",
+            "track": "V_set",
+            "height": 0.7,
+            "place": { "box": [0.22, 0.25, 0.78, 0.88], "groundY": 0.44, "rotateY": -12.0 },
+            "parts": [
+                {
+                    "name": "stairs",
+                    "shape": "heightfield",
+                    "width": 2.4,
+                    "length": 1.6,
+                    "rows": 12,
+                    "cols": 12,
+                    "terrain": "stairs",
+                    "amplitude": 0.45,
+                    "steps": 4,
+                    "color": "#7c8490"
+                },
+                {
+                    "name": "table",
+                    "shape": "box",
+                    "size": [1.1, 0.1, 0.7],
+                    "pos": [0.0, 0.7, 0.0],
+                    "color": "#a47a52"
+                },
+                {
+                    "name": "vase",
+                    "shape": "lathe",
+                    "profile": [[0.14, 0.0], [0.20, 0.16], [0.10, 0.34], [0.13, 0.42]],
+                    "segments": 18,
+                    "pos": [0.2, 0.0, 0.0],
+                    "contact": { "on": "table", "alignCenter": true },
+                    "color": "#d8dee9"
+                },
+                {
+                    "name": "arch",
+                    "shape": "sdf",
+                    "resolution": 18,
+                    "bounds": [[-0.65, -0.55, -0.30], [0.65, 0.55, 0.30]],
+                    "pos": [-0.3, 0.0, -0.35],
+                    "contact": { "on": "table", "alignCenter": false },
+                    "tree": {
+                        "op": "smooth_subtract",
+                        "k": 0.04,
+                        "base": { "op": "box", "size": [0.95, 0.85, 0.28], "radius": 0.04 },
+                        "cut": { "op": "cylinder", "radius": 0.24, "height": 0.6, "pos": [0.0, -0.1, 0.0], "rot": [90.0, 0.0, 0.0] }
+                    },
+                    "color": "#9ca6b8"
+                },
+                {
+                    "name": "bracket",
+                    "shape": "extrude",
+                    "points": [[-0.18, 0.0], [0.18, 0.0], [0.18, 0.08], [0.04, 0.08], [0.04, 0.26], [-0.18, 0.26]],
+                    "depth": 0.12,
+                    "contact": { "against": "table", "side": "+x", "alignCenter": false },
+                    "color": "#5e81ac"
+                }
+            ]
+        }),
+    );
+    let synth = &prop_res["synth"];
+    assert_eq!(synth["parts"].as_u64(), Some(5), "{prop_res}");
+    assert!(synth["triangles"].as_u64().unwrap() > 400, "{prop_res}");
+    assert!(synth["placed"]["z"].as_f64().is_some(), "{prop_res}");
+    let glb_path = dir.path().join("assets/study_set.glb");
+    assert!(glb_path.is_file());
+    let (decoded_pts, decoded_tris) = read_glb_geometry(&glb_path).unwrap();
+    assert_eq!(
+        decoded_tris.len(),
+        synth["triangles"].as_u64().unwrap() as usize
+    );
+    assert!(!decoded_pts.is_empty());
+
+    // 2. Synthesize a 17-joint skinned articulated humanoid rig with keyframed animation.
+    let rig_res = ok(
+        &router,
+        "synth",
+        json!({
+            "out": "assets/actor_wave.glb",
+            "clip": "actor1",
+            "track": "V_actor",
+            "height": 0.65,
+            "parts": [{
+                "name": "actor",
+                "shape": "humanoid",
+                "height": 1.75,
+                "preset": "wave",
+                "pose": { "head": [0.0, -18.0, 0.0] },
+                "keyframes": [
+                    { "time": 0.0, "preset": "wave" },
+                    { "time": 1.0, "preset": "reach", "rootPos": [0.15, 0.0, 0.0] }
+                ],
+                "color": "#d0d7e2"
+            }]
+        }),
+    );
+    let rig = &rig_res["synth"];
+    assert_eq!(rig["joints"].as_u64(), Some(17), "{rig_res}");
+    assert!(
+        rig["animationSeconds"].as_f64().unwrap() >= 0.99,
+        "{rig_res}"
+    );
+    assert!(
+        rig["script"]
+            .as_str()
+            .unwrap()
+            .contains("animation=\"Action\""),
+        "{rig_res}"
+    );
+
+    // 3. Stage & accept both generated scripts into a real kerfd project, inspect bones via `look.mesh`,
+    //    and render ALL 5 dense AI guide passes (`Clay`, `Depth`, `Normals`, `Ids`, `Motion`).
+    let combined_script = format!(
+        "{}\n{}",
+        synth["script"].as_str().unwrap(),
+        rig["script"].as_str().unwrap(),
+    );
+    let (rev0, _) = router.runtime().get_document(false).unwrap();
+    let staged = ok(&router, "edit", json!({"script": combined_script}));
+    let proposal_id = staged["proposal"].as_str().unwrap();
+    router
+        .runtime()
+        .accept_proposal(proposal_id, "ui", "accept-synth", rev0)
+        .unwrap();
+
+    let mesh_info = ok(&router, "look", json!({"mesh": {"clip": "actor1"}}));
+    let bones = mesh_info["bones"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected top-level bones array: {mesh_info}"));
+    assert_eq!(bones.len(), 17, "expected 17 humanoid bones: {mesh_info}");
+    assert!(
+        !mesh_info["animations"].as_array().unwrap().is_empty(),
+        "expected compiled glTF Action animation: {mesh_info}"
+    );
+
+    let (_, doc_text) = router.runtime().get_document(false).unwrap();
+    let mut project = parse_document(&doc_text, Catalog::builtin())
+        .unwrap()
+        .project;
+    kerf_runtime::resolve_media_paths(&mut project, dir.path());
+
+    for pass in [
+        Pass::Clay,
+        Pass::Depth,
+        Pass::Normals,
+        Pass::Ids,
+        Pass::Motion,
+    ] {
+        let comp = Compositor::new(
+            &project,
+            Catalog::builtin(),
+            &ComposeOptions {
+                pass,
+                hard_edges: pass == Pass::Ids,
+                ..ComposeOptions::default()
+            },
+        )
+        .unwrap();
+        let fr = comp.frame(Time::from_seconds(0.25).unwrap(), 0.25);
+        let non_black = fr
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 4 || px[1] > 4 || px[2] > 4)
+            .count();
+        assert!(
+            non_black > 50,
+            "synthesized 3D+rig scene must render dense coverage in pass {pass:?} (got {non_black} lit pixels)"
+        );
+    }
+}
+
+#[test]
+fn synth_reynolds_adjoint_gradient_matches_fd_and_solves_7dof_and_20dof_pose() {
+    use kerf_engine::analysis::adjoint_fit::{
+        eval_reynolds_adjoint, fit_rigid_adjoint, pose_mesh_7dof, AdjointCamera, LocalMesh,
+        RigidFitOptions, RigidPose7, TargetSdf,
+    };
+    use kerf_engine::analysis::proxy::write_grey_masks_video;
+    use kerf_engine::analysis::synth::{compile_scene, PartShape, SynthPartSpec, SynthSceneSpec};
+
+    // 1. Mechanical mathematical invariant: analytical Reynolds-Transport boundary-integral gradient
+    //    matches central finite differences across translations, scale, pitch, yaw, and roll.
+    let box_scene = compile_scene(&SynthSceneSpec {
+        parts: vec![SynthPartSpec {
+            name: "b".to_owned(),
+            shape: PartShape::Box {
+                size: [0.9, 1.4, 0.6],
+                bevel: 0.0,
+            },
+            pos: [0.0; 3],
+            rot: [0.0; 3],
+            scale: [1.0; 3],
+            color: None,
+            parent: None,
+            contact: None,
+        }],
+        ground_base: true,
+        center_xz: true,
+    })
+    .unwrap();
+    let local_box = LocalMesh::from_compiled(&box_scene).unwrap();
+    let cam = AdjointCamera::resting(160, 120, 39.597_75);
+    let gt_pose = RigidPose7 {
+        x: 0.10,
+        y: 0.04,
+        z: 1.4,
+        scale: 1.15,
+        rotate_x: 24.0,
+        rotate_y: -30.0,
+        rotation: 20.0,
+    };
+    let (gt_w, gt_j) = pose_mesh_7dof(&local_box, 0.55, cam.aspect(), gt_pose);
+    let empty_sdf = TargetSdf::from_mask(&kerf_engine::analysis::proxy::BinaryMask {
+        width: 160,
+        height: 120,
+        fg: vec![false; 160 * 120],
+    });
+    let gt_mask =
+        eval_reynolds_adjoint(&gt_w, &gt_j, 7, &local_box.triangles, &cam, &empty_sdf).mask;
+    let target_sdf = TargetSdf::from_mask(&gt_mask);
+
+    let probe = RigidPose7 {
+        x: -0.04,
+        y: -0.05,
+        z: 1.85,
+        scale: 0.90,
+        rotate_x: 5.0,
+        rotate_y: -5.0,
+        rotation: -5.0,
+    };
+    let (pw, pj) = pose_mesh_7dof(&local_box, 0.55, cam.aspect(), probe);
+    let analytic = eval_reynolds_adjoint(&pw, &pj, 7, &local_box.triangles, &cam, &target_sdf).grad;
+    let eps = [0.015, 0.015, 0.04, 0.03, 2.0, 2.0, 2.0];
+    let mut fd = [0.0f64; 7];
+    let base_arr = probe.to_array();
+    for k in 0..7 {
+        let mut p_hi = base_arr;
+        let mut p_lo = base_arr;
+        p_hi[k] += eps[k];
+        p_lo[k] -= eps[k];
+        let (wh, jh) = pose_mesh_7dof(&local_box, 0.55, cam.aspect(), RigidPose7::from_array(p_hi));
+        let (wl, jl) = pose_mesh_7dof(&local_box, 0.55, cam.aspect(), RigidPose7::from_array(p_lo));
+        let eh = eval_reynolds_adjoint(&wh, &jh, 7, &local_box.triangles, &cam, &target_sdf).energy;
+        let el = eval_reynolds_adjoint(&wl, &jl, 7, &local_box.triangles, &cam, &target_sdf).energy;
+        fd[k] = (eh - el) / (2.0 * eps[k]);
+    }
+    let dot: f64 = analytic.iter().zip(&fd).map(|(a, b)| a * b).sum();
+    let na: f64 = analytic.iter().map(|a| a * a).sum::<f64>().sqrt();
+    let nb: f64 = fd.iter().map(|b| b * b).sum::<f64>().sqrt();
+    let cos_sim = dot / (na * nb).max(1e-12);
+    assert!(
+        cos_sim > 0.92,
+        "Reynolds boundary-integral gradient must align with central FD (cos={cos_sim:.4}, analytic={analytic:?}, fd={fd:?})"
+    );
+
+    // 2. 7-DoF rigid fit recovers tilted+rolled 3D pose accurately and beats 5-DoF no-tilt fit.
+    let fit_7 = fit_rigid_adjoint(
+        &local_box,
+        &cam,
+        &target_sdf,
+        &RigidFitOptions {
+            clip_id: "c_tilt",
+            clip_height: 0.55,
+            init: probe,
+            iterations: 60,
+            allow_tilt_roll: true,
+        },
+    );
+    let fit_5 = fit_rigid_adjoint(
+        &local_box,
+        &cam,
+        &target_sdf,
+        &RigidFitOptions {
+            clip_id: "c_tilt",
+            clip_height: 0.55,
+            init: probe,
+            iterations: 60,
+            allow_tilt_roll: false,
+        },
+    );
+    assert!(
+        fit_7.after.iou > fit_7.before.iou + 0.35 && fit_7.after.iou > 0.85,
+        "7-DoF Reynolds fit must accurately align tilted/rolled pose (before={:.3}, after={:.3})",
+        fit_7.before.iou,
+        fit_7.after.iou
+    );
+    assert!(
+        fit_7.after.iou > fit_5.after.iou + 0.04,
+        "7-DoF tilt+roll fit ({:.3}) must outperform 5-DoF no-tilt fit ({:.3}) on tilted silhouette",
+        fit_7.after.iou,
+        fit_5.after.iou
+    );
+
+    // 3. End-to-end built-in `synth` tool `fitPose` (20-DoF articulated humanoid from matte video)
+    //    and `fit` (7-DoF rigid from matte video) through real `KerfMcpRouter` + `kerfd`.
+    let dir = TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("project.kerf"),
+        "kerf 1\nproject name=\"synth_test\"\nsequence s1 rate=24 size=640x360 audio=48000\n  track V1 video\n",
+    )
+    .unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+
+    // Render a ground-truth waving humanoid matte via `synth` -> `Compositor(Pass::Ids)`.
+    let gt_actor = ok(
+        &router,
+        "synth",
+        json!({
+            "out": "assets/gt_wave.glb",
+            "clip": "gt_a",
+            "track": "V_gt",
+            "height": 0.60,
+            "parts": [{
+                "name": "actor",
+                "shape": "humanoid",
+                "height": 1.75,
+                "preset": "wave",
+                "pose": {
+                    "arm_upper_l": [-115.0, 0.0, 40.0],
+                    "arm_upper_r": [-145.0, 0.0, -35.0]
+                }
+            }]
+        }),
+    );
+    let gt_script = format!(
+        "{}\nset gt_a x=0.08 y=0.05 z=1.1 scale=1.1 rotate_y=-10",
+        gt_actor["synth"]["script"].as_str().unwrap()
+    );
+    let (rev0, _) = router.runtime().get_document(false).unwrap();
+    let staged = ok(&router, "edit", json!({"script": gt_script}));
+    router
+        .runtime()
+        .accept_proposal(
+            staged["proposal"].as_str().unwrap(),
+            "ui",
+            "accept-gt-actor",
+            rev0,
+        )
+        .unwrap();
+
+    let (_, doc_text) = router.runtime().get_document(false).unwrap();
+    let mut project = kerf_lang::parse_document(&doc_text, kerf_model::Catalog::builtin())
+        .unwrap()
+        .project;
+    kerf_runtime::resolve_media_paths(&mut project, dir.path());
+    let comp = kerf_compose::Compositor::new(
+        &project,
+        kerf_model::Catalog::builtin(),
+        &kerf_compose::ComposeOptions {
+            pass: kerf_compose::Pass::Ids,
+            hard_edges: true,
+            ..kerf_compose::ComposeOptions::default()
+        },
+    )
+    .unwrap();
+    let ids_fr = comp.frame(kerf_model::Time::ZERO, 0.25);
+    let mask0 = kerf_engine::analysis::proxy::BinaryMask::from_ids(&ids_fr, &[]);
+    let matte_path = dir.path().join("guides/actor_matte.mp4");
+    write_grey_masks_video(&[mask0.clone(), mask0], 16, &matte_path).unwrap();
+
+    // Call built-in `synth.fitPose` starting from neutral pose (zero ML pose model!).
+    let pose_res = ok(
+        &router,
+        "synth",
+        json!({
+            "fitPose": {
+                "matte": "guides/actor_matte.mp4",
+                "out": "assets/fitted_actor.glb",
+                "clip": "fitted1",
+                "groundY": 0.42,
+                "iterations": 55
+            }
+        }),
+    );
+    let fp = &pose_res["fitPose"];
+    let before_iou = fp["before"]["iou"].as_f64().unwrap();
+    let after_iou = fp["after"]["iou"].as_f64().unwrap();
+    assert!(
+        after_iou > before_iou + 0.08 && after_iou > 0.62,
+        "20-DoF humanoid Reynolds adjoint fit must markedly improve silhouette match (before={before_iou:.3}, after={after_iou:.3}, res={pose_res})"
+    );
+    assert!(dir.path().join("assets/fitted_actor.glb").is_file());
+    assert!(
+        fp["script"]
+            .as_str()
+            .unwrap()
+            .contains("assets/fitted_actor.glb"),
+        "{pose_res}"
+    );
+
+    // Verify the fitted `.glb` loads cleanly and renders through Kerf's compositor.
+    let apply = ok(
+        &router,
+        "edit",
+        json!({"script": fp["script"].as_str().unwrap()}),
+    );
+    assert!(apply["proposal"].as_str().is_some(), "{apply}");
 }

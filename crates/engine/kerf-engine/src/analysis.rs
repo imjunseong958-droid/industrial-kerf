@@ -14,6 +14,7 @@
 //! - [`unheard`]: where a recording sounds like speech and its [`transcription`] has no words.
 //! - [`sync`]: where one recording's sound falls against another's, to line cameras up by it.
 
+pub mod adjoint_fit;
 pub mod eye;
 pub mod follows;
 pub mod loudness;
@@ -23,5 +24,6 @@ pub mod qc;
 pub mod shows;
 pub mod stands;
 pub mod sync;
+pub mod synth;
 pub mod transcription;
 pub mod unheard;

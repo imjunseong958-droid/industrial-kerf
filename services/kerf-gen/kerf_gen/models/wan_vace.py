@@ -39,11 +39,21 @@ NEGATIVE = (
 )
 
 SPEC = {
-    "about": "Wan 2.1 VACE 1.3B: a shot that follows its guide, from a first frame or like its references",
+    "about": "Wan 2.1 VACE 1.3B: multi-pass 3D guide (clay + depth + normals + motion + ids) with Lagrangian homotopy preview",
     "size": [WIDTH, HEIGHT],
     "rate": RATE,
     "seconds": SECONDS,
-    "reads": ["guide", "guide_trust", "first", "ref", "regions"],
+    "reads": [
+        "guide",
+        "guide_depth",
+        "guide_normals",
+        "guide_motion",
+        "guide_ids",
+        "guide_trust",
+        "first",
+        "ref",
+        "regions",
+    ],
     "more": {
         "steps": STEPS,
         "guidance": GUIDANCE,
@@ -52,6 +62,7 @@ SPEC = {
         "trust_mode": "latent",
         "coarse_cutoff": 0.0,
         "coarse_tail": 1.0,
+        "multipass_fusion": 0.15,
         "preview": False,
         "warm_start": True,
         "warm_steps": 2,
@@ -476,11 +487,13 @@ class SpectralSplitVACEController:
         coarse_tail=0.20,
         lf_floor=0.85,
         energy_match=False,
+        bandwidth_frames=None,
     ):
         self.patch_size = tuple(patch_size)
         self.num_frames = int(num_frames)
         self.num_refs = int(num_refs)
         self.trust_frames = trust_frames
+        self.bandwidth_frames = bandwidth_frames
         self.keep_first = bool(keep_first)
         self.trust_floor = float(trust_floor)
         self.coarse_cutoff = float(coarse_cutoff)
@@ -509,6 +522,20 @@ class SpectralSplitVACEController:
             keep_first=self.keep_first,
             floor=self.trust_floor,
         )
+        if self.bandwidth_frames:
+            # MDL continuous-bandwidth modulation: boost HF preservation where deterministic 3D
+            # depth/normal edges are sharp and attenuate HF where geometry is flat/uncertain.
+            bw_np, _ = build_latent_spatial_grid(
+                self.bandwidth_frames,
+                self.num_frames,
+                self.num_refs,
+                t_p,
+                h_p,
+                w_p,
+                keep_first=self.keep_first,
+                floor=max(0.20, self.trust_floor),
+            )
+            spatial_np = spatial_np * bw_np
         lf_np, _ = build_latent_spatial_grid(
             self.trust_frames,
             self.num_frames,
@@ -672,6 +699,302 @@ def latent_phase_shift_2d(prev_cond, new_cond, prev_x0, num_refs, keep_first=Tru
     return out, shifts
 
 
+def build_mdl_bandwidth_frames(depth_frames, normal_frames, ids_frames, count):
+    """Derive per-pixel MDL continuous-bandwidth maps `omega_c(x, y, t)` in `[0, 255]` from
+    Kerf's deterministic 3D G-buffer passes (`depth`, `normals`, `ids`).
+
+    High values (`~255`) mark deterministic 3D geometry silhouettes and high-curvature edges where
+    the 3D mesh should control high-frequency detail; mid-low values (`~96..160`) mark flat empty
+    background voids where the neural renderer owns high-frequency stochastic texture.
+    """
+    import numpy as np
+    from PIL import Image
+
+    if not depth_frames and not normal_frames and not ids_frames:
+        return None
+    out = []
+    for i in range(max(1, int(count))):
+        base_img = (
+            depth_frames[min(i, len(depth_frames) - 1)]
+            if depth_frames
+            else (
+                normal_frames[min(i, len(normal_frames) - 1)]
+                if normal_frames
+                else ids_frames[min(i, len(ids_frames) - 1)]
+            )
+        )
+        w, h = base_img.size
+        omega = np.full((h, w), 0.42, dtype=np.float32)
+
+        if ids_frames:
+            id_arr = np.asarray(
+                ids_frames[min(i, len(ids_frames) - 1)].convert("RGB").resize((w, h), Image.NEAREST),
+                dtype=np.float32,
+            )
+            occ = (id_arr.max(axis=-1) > 4.0).astype(np.float32)
+            omega = np.maximum(omega, 0.35 + 0.45 * occ)
+
+        if depth_frames:
+            d = (
+                np.asarray(
+                    depth_frames[min(i, len(depth_frames) - 1)].convert("L").resize((w, h), Image.BILINEAR),
+                    dtype=np.float32,
+                )
+                / 255.0
+            )
+            occ_d = (d > 0.02).astype(np.float32)
+            gx = np.abs(np.diff(d, axis=1, prepend=d[:, :1]))
+            gy = np.abs(np.diff(d, axis=0, prepend=d[:1, :]))
+            edge_d = np.clip((gx + gy) * 6.0, 0.0, 1.0)
+            omega = np.maximum(omega, 0.30 + 0.45 * occ_d + 0.25 * edge_d)
+
+        if normal_frames:
+            n = (
+                np.asarray(
+                    normal_frames[min(i, len(normal_frames) - 1)].convert("RGB").resize((w, h), Image.BILINEAR),
+                    dtype=np.float32,
+                )
+                / 255.0
+            )
+            occ_n = (n.max(axis=-1) > 0.03).astype(np.float32)
+            gnx = np.linalg.norm(np.diff(n, axis=1, prepend=n[:, :1, :]), axis=-1)
+            gny = np.linalg.norm(np.diff(n, axis=0, prepend=n[:1, :, :]), axis=-1)
+            curv = np.clip((gnx + gny) * 2.5, 0.0, 1.0)
+            omega = np.maximum(omega, 0.35 + 0.40 * occ_n + 0.25 * curv)
+
+        u8 = np.clip(omega * 255.0, 0.0, 255.0).round().astype(np.uint8)
+        out.append(Image.fromarray(u8, mode="L"))
+    return out
+
+
+def fuse_multipass_guide(video, depth_frames, normal_frames, weight=0.15, keep_first=False):
+    """Enrich a 3D clay guide with analytical camera-space normal key-fill shading and depth-contour
+    cues when auxiliary dense passes (`guide_depth`, `guide_normals`) are provided.
+
+    Preserves Frame 0 untouched when `keep_first=True` and leaves `video` unchanged when `weight <= 0`.
+    """
+    import numpy as np
+    from PIL import Image
+
+    w_blend = max(0.0, min(0.5, float(weight)))
+    if w_blend <= 1e-6 or (not depth_frames and not normal_frames):
+        return video
+    fused = []
+    light_dir = np.array([0.35, -0.55, 0.76], dtype=np.float32)
+    light_dir /= np.linalg.norm(light_dir)
+    for idx, frame in enumerate(video):
+        if keep_first and idx == 0:
+            fused.append(frame)
+            continue
+        base = np.asarray(frame.convert("RGB"), dtype=np.float32) / 255.0
+        h, w = base.shape[:2]
+        cue = base.copy()
+        if normal_frames:
+            n_img = normal_frames[min(idx, len(normal_frames) - 1)].convert("RGB")
+            if n_img.size != (w, h):
+                n_img = n_img.resize((w, h), Image.BILINEAR)
+            n_rgb = np.asarray(n_img, dtype=np.float32) / 255.0
+            occ = (n_rgb.max(axis=-1, keepdims=True) > 0.03).astype(np.float32)
+            n_vec = n_rgb * 2.0 - 1.0
+            n_norm = np.linalg.norm(n_vec, axis=-1, keepdims=True).clip(min=1e-4)
+            n_unit = n_vec / n_norm
+            ndotl = np.clip((n_unit * light_dir[None, None, :]).sum(axis=-1, keepdims=True), 0.0, 1.0)
+            shade = 0.22 + 0.78 * ndotl
+            cue = np.where(occ > 0.5, 0.65 * cue + 0.35 * shade, cue)
+        if depth_frames:
+            d_img = depth_frames[min(idx, len(depth_frames) - 1)].convert("L")
+            if d_img.size != (w, h):
+                d_img = d_img.resize((w, h), Image.BILINEAR)
+            d = np.asarray(d_img, dtype=np.float32) / 255.0
+            gx = np.abs(np.diff(d, axis=1, prepend=d[:, :1]))
+            gy = np.abs(np.diff(d, axis=0, prepend=d[:1, :]))
+            contour = np.clip((gx + gy) * 4.5, 0.0, 0.6)[..., None]
+            cue = np.clip(cue * (1.0 - 0.5 * contour), 0.0, 1.0)
+        mixed = np.clip((1.0 - w_blend) * base + w_blend * cue, 0.0, 1.0)
+        fused.append(Image.fromarray((mixed * 255.0).round().astype(np.uint8), mode="RGB"))
+    return fused
+
+
+def decode_kerf_motion_flow(motion_frames, t_vid, h_lat, w_lat):
+    """Decode Kerf's analytical `Pass::Motion` RGB frames onto the causal VAE latent grid
+    `(t_vid, 2, h_lat, w_lat)` in normalized `[-1, 1]` grid_sample displacement units.
+
+    Kerf encodes motion as `R = 0.5 + dx / (2 * most)`, `G = 0.5 + dy / (2 * most)`, `B = 1` where
+    `most = 0.125 * frame_height` (see `kerf_model::making::Pass::Motion`).
+    """
+    import numpy as np
+    from PIL import Image
+
+    if not motion_frames:
+        return None
+    n_m = len(motion_frames)
+    flow = np.zeros((t_vid, 2, h_lat, w_lat), dtype=np.float32)
+    valid = np.zeros((t_vid, 1, h_lat, w_lat), dtype=np.float32)
+    aspect = float(w_lat) / max(1.0, float(h_lat))
+    for t in range(t_vid):
+        fi = 0 if t == 0 else min(n_m - 1, 4 * (t - 1) + 2)
+        img = motion_frames[fi].convert("RGB").resize((w_lat, h_lat), Image.BOX)
+        arr = np.asarray(img, dtype=np.float32) / 255.0
+        v = (arr[..., 2] > 0.5).astype(np.float32)
+        # Displacements in shares of frame height (`most = 0.125`), mapped to grid_sample [-1, 1] span (2.0).
+        # Apply a 1-LSB deadzone around 0.5 (127..128 in 8-bit) so stationary pixels never micro-blur.
+        raw_dx = arr[..., 0] - 0.5
+        raw_dy = arr[..., 1] - 0.5
+        raw_dx = np.where(np.abs(raw_dx) <= (1.0 / 255.0), 0.0, raw_dx)
+        raw_dy = np.where(np.abs(raw_dy) <= (1.0 / 255.0), 0.0, raw_dy)
+        dx_h = raw_dx * 0.25 * v
+        dy_h = raw_dy * 0.25 * v
+        flow[t, 0] = np.clip(2.0 * dx_h / max(0.25, aspect), -0.5, 0.5)
+        flow[t, 1] = np.clip(2.0 * dy_h, -0.5, 0.5)
+        valid[t, 0] = v
+    return flow, valid
+
+
+def compute_disocclusion_field(
+    prev_react,
+    new_react,
+    prev_depth_lat=None,
+    new_depth_lat=None,
+    prev_norm_lat=None,
+    new_norm_lat=None,
+):
+    """Compute spatially varying 3D disocclusion & geometric-change mask `D(t, y, x) in [0, 1]`
+    on the video latent grid `(1, 1, t_vid, h, w)`.
+
+    Combines depth-jump discontinuities, surface-normal orientation deltas (3D rotation/relighting),
+    and reactive latent perturbations so the Continuation Homotopy bridge re-injects noise ONLY
+    where 3D visibility or surface orientation actually changed, preventing ghosting on disoccluded
+    regions while preserving cleanly advected surfaces.
+    """
+    import torch
+
+    diff_r = (new_react.float() - prev_react.float()).abs().mean(dim=1, keepdim=True)
+    scale_r = prev_react.float().abs().mean().clamp(min=0.15)
+    d_field = (diff_r / (scale_r * 1.35)).clamp(0.0, 1.0)
+
+    if prev_depth_lat is not None and new_depth_lat is not None and prev_depth_lat.shape == new_depth_lat.shape:
+        d_jump = (new_depth_lat.float() - prev_depth_lat.float()).abs()
+        # A sharp depth discontinuity (> 12% full-range jump) signals occlusion/disocclusion.
+        d_occ = (d_jump / 0.14).clamp(0.0, 1.0)
+        d_field = torch.maximum(d_field, d_occ)
+
+    if prev_norm_lat is not None and new_norm_lat is not None and prev_norm_lat.shape == new_norm_lat.shape:
+        # Cosine distance `(1 - dot(n0, n1)) / 2` detects 3D rotation & shading change.
+        n0 = prev_norm_lat.float() * 2.0 - 1.0
+        n1 = new_norm_lat.float() * 2.0 - 1.0
+        n0 = n0 / n0.norm(dim=1, keepdim=True).clamp(min=1e-4)
+        n1 = n1 / n1.norm(dim=1, keepdim=True).clamp(min=1e-4)
+        ang_delta = ((1.0 - (n0 * n1).sum(dim=1, keepdim=True)) * 0.5).clamp(0.0, 1.0)
+        d_field = torch.maximum(d_field, (ang_delta * 1.4).clamp(0.0, 1.0))
+
+    return d_field
+
+
+def latent_lagrangian_advect(
+    prev_cond,
+    new_cond,
+    prev_x0,
+    num_refs,
+    keep_first=True,
+    motion_frames=None,
+    disocc_field=None,
+):
+    """3D-guided Lagrangian latent advection: transports `prev_x0` along dense per-pixel 3D flow
+    when `guide_motion` is available (combining global phase-correlation edit alignment with local
+    3D parallax/rotation warp), returning `(warped_x0, mean_disocc, mode)`.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    # First apply global FFT phase alignment to compensate camera/edit shifts.
+    warped_x0, shifts = latent_phase_shift_2d(
+        prev_cond, new_cond, prev_x0, num_refs, keep_first=keep_first
+    )
+    _, _, t_vid, h, w = prev_cond.shape
+    mode = "phase_2d"
+
+    if motion_frames:
+        decoded = decode_kerf_motion_flow(motion_frames, t_vid, h, w)
+        if decoded is not None:
+            flow_np, valid_np = decoded
+            flow_t = torch.from_numpy(flow_np).to(device=prev_x0.device, dtype=torch.float32)
+            valid_t = torch.from_numpy(valid_np).to(device=prev_x0.device, dtype=torch.float32)
+            yy, xx = torch.meshgrid(
+                torch.linspace(-1.0, 1.0, h, device=prev_x0.device),
+                torch.linspace(-1.0, 1.0, w, device=prev_x0.device),
+                indexing="ij",
+            )
+            start_t = 1 if (keep_first and t_vid > 1) else 0
+            for t in range(start_t, t_vid):
+                if float(valid_t[t].max().item()) < 0.5:
+                    continue
+                # Backward Lagrangian advection: sample from `x - v(x)` where flow is valid.
+                gx = (xx - flow_t[t, 0]).clamp(-1.0, 1.0)
+                gy = (yy - flow_t[t, 1]).clamp(-1.0, 1.0)
+                grid = torch.stack([gx, gy], dim=-1).unsqueeze(0)
+                sl = warped_x0[:, :, num_refs + t, :, :].float()
+                adv = F.grid_sample(
+                    sl, grid, mode="bilinear", padding_mode="border", align_corners=True
+                )
+                v_mask = valid_t[t].unsqueeze(0)
+                blended = v_mask * adv + (1.0 - v_mask) * sl
+                warped_x0[:, :, num_refs + t, :, :] = blended.to(prev_x0.dtype)
+            mode = "lagrangian_3d"
+
+    mean_disocc = 0.0
+    if disocc_field is not None:
+        mean_disocc = float(disocc_field.mean().item())
+    return warped_x0, mean_disocc, mode, shifts
+
+
+def inhomogeneous_homotopy_bridge(warped_x0, base_eps, s0, num_refs, disocc_field=None, keep_first=True):
+    """Build spatially inhomogeneous Continuation Homotopy bridge:
+      x_{s(x,y,t)} = (1 - sigma_local) * warped_x0 + sigma_local * eps
+    where `sigma_local = s0 + (1 - s0) * disocc(x, y, t)` on generated slices, locking reference
+    slices and Frame 0 strictly to the uniform base schedule `s0`.
+    """
+    import torch
+
+    if disocc_field is None:
+        return (1.0 - s0) * warped_x0 + s0 * base_eps
+    sigma_map = torch.full(
+        (1, 1, warped_x0.shape[2], warped_x0.shape[3], warped_x0.shape[4]),
+        float(s0),
+        device=warped_x0.device,
+        dtype=warped_x0.dtype,
+    )
+    t_vid = disocc_field.shape[2]
+    local_s = (float(s0) + (1.0 - float(s0)) * disocc_field.to(device=warped_x0.device, dtype=warped_x0.dtype)).clamp(
+        float(s0), 0.995
+    )
+    start_t = 1 if (keep_first and t_vid > 1) else 0
+    if start_t < t_vid:
+        sigma_map[:, :, num_refs + start_t : num_refs + t_vid, :, :] = local_s[:, :, start_t:t_vid, :, :]
+    return (1.0 - sigma_map) * warped_x0 + sigma_map * base_eps
+
+
+def _frames_to_latent_grid(frames, t_vid, h_lat, w_lat, channels, device):
+    """Pool auxiliary dense guide frames (`depth` C=1 or `normals` C=3) onto `(1, C, t_vid, h_lat, w_lat)`."""
+    import numpy as np
+    import torch
+    from PIL import Image
+
+    if not frames:
+        return None
+    n = len(frames)
+    mode = "L" if channels == 1 else "RGB"
+    out = np.zeros((1, channels, t_vid, h_lat, w_lat), dtype=np.float32)
+    for t in range(t_vid):
+        fi = 0 if t == 0 else min(n - 1, 4 * (t - 1) + 2)
+        img = frames[fi].convert(mode).resize((w_lat, h_lat), Image.BOX)
+        arr = np.asarray(img, dtype=np.float32) / 255.0
+        if channels == 1:
+            out[0, 0, t] = arr
+        else:
+            out[0, :, t] = arr.transpose(2, 0, 1)
+    return torch.from_numpy(out).to(device=device, dtype=torch.float32)
+
+
 def _surrogate_frame_indices(num_frames, t_lat):
     """Map each causal VAE temporal slice `0..t_lat` to its representative RGB frame index."""
     if t_lat <= 1:
@@ -783,6 +1106,9 @@ def _run_vace_cached(
     warm_sigma_override,
     decode_mode,
     session_key,
+    motion_frames,
+    depth_frames,
+    normal_frames,
     report,
     stopped,
 ):
@@ -882,16 +1208,29 @@ def _run_vace_cached(
     prev = _homotopy_cache.get(session_key) if (preview and warm_start and session_key) else None
     latents = eps.clone()
     used_warm = False
+    _, _, t_vid_cur, h_lat_cur, w_lat_cur = react_lat.shape
+    depth_lat_cur = _frames_to_latent_grid(depth_frames, t_vid_cur, h_lat_cur, w_lat_cur, 1, device)
+    norm_lat_cur = _frames_to_latent_grid(normal_frames, t_vid_cur, h_lat_cur, w_lat_cur, 3, device)
     if prev is not None and prev["x0"].shape == eps.shape and prev["react"].shape == react_lat.shape:
         delta_c = float(
             (react_lat.float() - prev["react"].float()).norm()
             / (prev["react"].float().norm() + 1e-6)
         )
         stats["delta_c"] = round(delta_c, 4)
+        disocc = compute_disocclusion_field(
+            prev["react"],
+            react_lat,
+            prev_depth_lat=prev.get("depth_lat"),
+            new_depth_lat=depth_lat_cur,
+            prev_norm_lat=prev.get("norm_lat"),
+            new_norm_lat=norm_lat_cur,
+        )
+        mean_disocc = float(disocc.mean().item())
+        stats["mean_disocc"] = round(mean_disocc, 4)
         sigma_target = (
             float(warm_sigma_override)
             if warm_sigma_override is not None
-            else adaptive_homotopy_sigma(delta_c)
+            else adaptive_homotopy_sigma(max(delta_c, mean_disocc * 0.6))
         )
         if sigma_target is not None and 0.1 < sigma_target < 0.99:
             n_warm = max(1, min(steps, int(warm_steps)))
@@ -900,13 +1239,28 @@ def _run_vace_cached(
             raw_sigmas = np.linspace(raw_start, 1.0 / 1000.0, n_warm + 1)[:-1].astype(np.float32)
             pipe.scheduler.set_timesteps(sigmas=raw_sigmas, device=device)
             s0 = float(pipe.scheduler.sigmas[0].item())
-            warped_x0, _shifts = latent_phase_shift_2d(
-                prev["react"], react_lat, prev["x0"], num_refs, keep_first=bool(first_fp)
+            warped_x0, _, adv_mode, _shifts = latent_lagrangian_advect(
+                prev["react"],
+                react_lat,
+                prev["x0"],
+                num_refs,
+                keep_first=bool(first_fp),
+                motion_frames=motion_frames,
+                disocc_field=disocc,
             )
-            # Common Random Numbers bridge x_{s0} = (1 - s0) * x0_warped + s0 * eps
+            # Spatially inhomogeneous Common Random Numbers bridge: cleanly advected 3D surfaces
+            # preserve cached latents while disoccluded/rotated regions receive higher re-noising.
             base_eps = prev["eps"] if prev["eps"].shape == eps.shape else eps
-            latents = (1.0 - s0) * warped_x0 + s0 * base_eps
+            latents = inhomogeneous_homotopy_bridge(
+                warped_x0,
+                base_eps,
+                s0,
+                num_refs,
+                disocc_field=disocc,
+                keep_first=bool(first_fp),
+            )
             stats["warm_started"] = True
+            stats["advection_mode"] = adv_mode
             stats["sigma_start"] = round(s0, 4)
             stats["steps_run"] = n_warm
             used_warm = True
@@ -985,6 +1339,8 @@ def _run_vace_cached(
                 "x0": latents.detach().clone(),
                 "react": react_lat.detach().clone(),
                 "eps": eps.detach().clone(),
+                "depth_lat": depth_lat_cur.detach().clone() if depth_lat_cur is not None else None,
+                "norm_lat": norm_lat_cur.detach().clone() if norm_lat_cur is not None else None,
                 "ridge_w": ridge_w,
             },
         )
@@ -1095,6 +1451,21 @@ def generate(request, out, report, stopped):
                 floor=trust_floor,
             )
 
+    depth_frames = read_frames(guides["depth"], width, height, count) if guides.get("depth") else None
+    normal_frames = read_frames(guides["normals"], width, height, count) if guides.get("normals") else None
+    motion_frames = read_frames(guides["motion"], width, height, count) if guides.get("motion") else None
+    ids_frames = read_frames(guides["ids"], width, height, count) if guides.get("ids") else None
+    multipass_fusion = number(more, "multipass_fusion", 0.15)
+    if guide and (depth_frames or normal_frames) and multipass_fusion > 1e-6:
+        video = fuse_multipass_guide(
+            video,
+            depth_frames,
+            normal_frames,
+            weight=multipass_fusion,
+            keep_first=has_first,
+        )
+    bandwidth_frames = build_mdl_bandwidth_frames(depth_frames, normal_frames, ids_frames, count)
+
     references = [fit(Image.open(path), width, height) for path in ref_paths]
     seed = request.get("seed")
     if seed is None:
@@ -1103,6 +1474,7 @@ def generate(request, out, report, stopped):
     # Install latent DiT precision controller (scalar or spatial frequency-split) when active.
     use_ctrl = guide and (
         (trust_frames is not None and trust_mode != "pixel")
+        or (bandwidth_frames is not None and trust_mode in ("spectral", "spectral_rms"))
         or (coarse_cutoff > 1e-6 and coarse_tail < 1.0 - 1e-6)
     )
     hook_handle = None
@@ -1119,6 +1491,7 @@ def generate(request, out, report, stopped):
                 coarse_cutoff=coarse_cutoff,
                 coarse_tail=coarse_tail,
                 energy_match=(trust_mode == "spectral_rms"),
+                bandwidth_frames=bandwidth_frames,
             )
             spectral_ctrl.install(pipe.transformer)
         else:
@@ -1187,6 +1560,9 @@ def generate(request, out, report, stopped):
             warm_sigma_override=warm_sigma_override,
             decode_mode=decode_mode,
             session_key=session_key,
+            motion_frames=motion_frames,
+            depth_frames=depth_frames,
+            normal_frames=normal_frames,
             report=report,
             stopped=stopped,
         )
