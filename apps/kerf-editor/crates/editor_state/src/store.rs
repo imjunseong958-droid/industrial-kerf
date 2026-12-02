@@ -464,6 +464,16 @@ pub struct Preview {
     pub proposal: Option<String>,
 }
 
+/// Interactive zero-model drag-box 4D fit state (`fit_3d` events).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Fit3dState {
+    pub running: bool,
+    pub clip: Option<String>,
+    pub mesh_clip: Option<String>,
+    pub mean_iou: Option<f64>,
+    pub message: Option<String>,
+}
+
 /// Live Neural Viewport preview state (`neural_preview` events).
 #[derive(Clone, Debug, PartialEq)]
 pub struct NeuralPreview {
@@ -665,6 +675,8 @@ pub struct EditorState {
     pub neural: NeuralPreview,
     /// Active live stage G-buffer pass (`""` / `"picture"`, `"clay"`, `"depth"`, `"normals"`, `"ids"`, `"motion"`).
     pub viewer_pass: String,
+    /// Interactive zero-model drag-box 4D fit progress and latest result (`fit_3d` events).
+    pub fit_3d: Fit3dState,
     pub renders: Vec<RenderJob>,
     pub makings: BTreeMap<String, Making>,
     pub notices: Vec<Notice>,
@@ -1126,6 +1138,32 @@ impl EditorState {
             Event::ViewerReset => Change::ViewerReset,
             Event::ViewerPass { pass } => {
                 self.viewer_pass = pass.clone();
+                Change::Preview
+            }
+            Event::PickedClip { .. } => Change::Other,
+            Event::Fit3d(fit) => {
+                use kerf_bridge::event::Fit3dStatus;
+                self.fit_3d.running = fit.status == Fit3dStatus::Running;
+                self.fit_3d.clip = Some(fit.clip.clone());
+                self.fit_3d.mesh_clip = fit.mesh_clip.clone();
+                self.fit_3d.mean_iou = fit.mean_iou;
+                self.fit_3d.message = fit.message.clone();
+                match fit.status {
+                    Fit3dStatus::Ready => {
+                        let id = fit.mesh_clip.as_deref().unwrap_or(fit.clip.as_str());
+                        let said = match fit.mean_iou {
+                            Some(iou) => format!("Fitted 3D proxy {id} (IoU {iou:.2})"),
+                            None => format!("Fitted 3D proxy {id}"),
+                        };
+                        self.notify(&said, false);
+                    }
+                    Fit3dStatus::Error => {
+                        if let Some(msg) = fit.message.as_deref().filter(|m| !m.trim().is_empty()) {
+                            self.notify(&format!("Fit 3D failed: {msg}"), true);
+                        }
+                    }
+                    Fit3dStatus::Idle | Fit3dStatus::Running => {}
+                }
                 Change::Preview
             }
             Event::Collab { status } => {

@@ -115,6 +115,7 @@ mod tracks;
 mod updates;
 mod viewer;
 pub use viewer::parse_viewer_pass;
+pub use viewer::three_d::{pick_clip_at, plan_fit_3d, Fit3dPlan, Fit3dSpec};
 mod wake;
 mod workers;
 
@@ -492,6 +493,19 @@ impl Bridge {
             | Command::Volume { .. }
             | Command::Solo { .. }
             | Command::ViewerPass { .. } => self.media.try_send(command).is_ok(),
+            Command::PickClip { x, y, at } => {
+                if !x.is_finite() || !y.is_finite() || !at.is_finite() || at < 0.0 {
+                    return false;
+                }
+                viewer::three_d::spawn_pick_clip(
+                    self.shared.clone(),
+                    self.events_tx.clone(),
+                    x,
+                    y,
+                    at,
+                );
+                true
+            }
             Command::Abort => self.shared.agent.try_stop(),
             Command::EffectPreviews(request) => {
                 let generation = self.shared.effect_previews.fetch_add(1, Ordering::SeqCst) + 1;

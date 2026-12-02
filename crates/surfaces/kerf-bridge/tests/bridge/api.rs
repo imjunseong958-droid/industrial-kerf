@@ -618,3 +618,151 @@ fn mid_turn_steer_thinking_and_failed_tool_reason_flow_through_claude_code() {
     assert_eq!(items[2]["thinking"], "Checking timeline first.");
     assert_eq!(items[2]["failedSteps"], json!([0]));
 }
+
+#[test]
+fn pick_clip_ids_pass_z_occlusion_and_drag_box_fit_3d_round_trip() {
+    use kerf_bridge::event::{Fit3dEvent, Fit3dStatus};
+    use kerf_bridge::{pick_clip_at, plan_fit_3d, Command, Event, Fit3dSpec};
+
+    // 1. Wire JSON round-trip for PickClip & Fit3d commands and events.
+    let pick_cmd = Command::PickClip {
+        x: 0.42,
+        y: 0.58,
+        at: 1.25,
+    };
+    let pick_json = serde_json::to_value(&pick_cmd).unwrap();
+    assert_eq!(pick_json["type"], "pick_clip");
+    assert_eq!(
+        serde_json::from_value::<Command>(pick_json).unwrap(),
+        pick_cmd
+    );
+
+    let fit_cmd = Command::Fit3d {
+        clip: "v1".to_owned(),
+        bbox: [0.3, 0.25, 0.7, 0.75],
+        mesh: Some("box".to_owned()),
+        keyframes: Some(3),
+        from: Some(0.0),
+        to: Some(0.5),
+        revision: 4,
+    };
+    let fit_json = serde_json::to_value(&fit_cmd).unwrap();
+    assert_eq!(fit_json["type"], "fit_3d");
+    assert_eq!(fit_json["box"], json!([0.3, 0.25, 0.7, 0.75]));
+    assert_eq!(
+        serde_json::from_value::<Command>(fit_json).unwrap(),
+        fit_cmd
+    );
+
+    let ev_pick = Event::PickedClip {
+        clip: Some("box_l".to_owned()),
+        x: 0.3,
+        y: 0.5,
+        at: 0.2,
+    };
+    assert_eq!(
+        serde_json::from_value::<Event>(serde_json::to_value(&ev_pick).unwrap()).unwrap(),
+        ev_pick
+    );
+    let ev_fit = Event::Fit3d(Fit3dEvent {
+        status: Fit3dStatus::Ready,
+        clip: "v1".to_owned(),
+        mesh_clip: Some("m3d1".to_owned()),
+        mean_iou: Some(0.87),
+        homography_stabilized: false,
+        interior_flow_active: true,
+        elapsed_ms: Some(120.5),
+        message: None,
+    });
+    assert_eq!(
+        serde_json::from_value::<Event>(serde_json::to_value(&ev_fit).unwrap()).unwrap(),
+        ev_fit
+    );
+
+    // 2. O(1) `Pass::Ids` pixel picking: non-overlapping left/right meshes, empty corner, and
+    //    z-buffered depth occlusion (near mesh wins over far mesh even when declared on a lower track).
+    let doc = "\
+kerf 1
+
+sequence s1 size=320x180 rate=24
+  track V1 video
+    clip box_l gen=mesh@1 at=0f dur=2s
+      set kind=box width=0.55 height=0.55 length=0.55 x=-0.65 y=0 z=2.5
+  track V2 video
+    clip front_b gen=mesh@1 at=0f dur=2s
+      set kind=box width=0.40 height=0.40 length=0.40 x=0 y=0 z=1.6
+  track V3 video
+    clip box_r gen=mesh@1 at=0f dur=2s
+      set kind=box width=0.55 height=0.55 length=0.55 x=0.65 y=0 z=2.5
+  track V4 video
+    clip back_b gen=mesh@1 at=0f dur=2s
+      set kind=box width=0.90 height=0.90 length=0.90 x=0 y=0 z=4.2
+";
+    let catalog = kerf_model::Catalog::builtin();
+    let project = kerf_lang::parse_document(doc, catalog)
+        .expect("parse 3D pick project")
+        .project;
+    assert_eq!(
+        pick_clip_at(&project, 0.2, 0.27, 0.5).unwrap().as_deref(),
+        Some("box_l")
+    );
+    assert_eq!(
+        pick_clip_at(&project, 0.2, 0.73, 0.5).unwrap().as_deref(),
+        Some("box_r")
+    );
+    assert_eq!(
+        pick_clip_at(&project, 0.2, 0.5, 0.5).unwrap().as_deref(),
+        Some("front_b"),
+        "nearer 3D mesh must win z-buffered IDs picking over farther mesh on upper track"
+    );
+    assert_eq!(pick_clip_at(&project, 0.2, 0.02, 0.02).unwrap(), None);
+
+    // 3. Zero-model drag-box `plan_fit_3d`: spawns a new `gen=mesh@1` proxy on `V_3d` over a
+    //    bright moving subject against a dark background, fits its 4D pose, and produces a valid
+    //    edit script that applies cleanly to the project with zero diagnostics.
+    let fit_doc = "\
+kerf 1
+
+sequence s1 size=320x180 rate=24
+  track V1 video
+    clip bg gen=solid@1 at=0f dur=1s
+      set color=#101418
+  track V2 video
+    clip subj gen=shape@1 at=0f dur=1s
+      set kind=rect width=0.22 height=0.36 fill=#f2a63a x={0f:-0.08 12f:0.08} y=0.04
+";
+    let fit_proj = kerf_lang::parse_document(fit_doc, catalog)
+        .expect("parse fit_3d test project")
+        .project;
+    let tmp = tempfile::tempdir().unwrap();
+    let plan = plan_fit_3d(
+        &fit_proj,
+        tmp.path(),
+        &Fit3dSpec {
+            clip: "subj",
+            bbox: [0.30, 0.28, 0.56, 0.78],
+            mesh: Some("box"),
+            keyframes: Some(3),
+            from: Some(0.0),
+            to: Some(0.5),
+        },
+    )
+    .expect("plan_fit_3d succeeds");
+    assert_eq!(plan.mesh_clip, "m3d1");
+    assert!(
+        plan.mean_iou > 0.50,
+        "expected strong zero-model 4D fit IoU > 0.50, got {}",
+        plan.mean_iou
+    );
+    assert!(plan.full_script.contains("gen=mesh@1"));
+    let applied = kerf_lang::apply_script(&fit_proj, catalog, &plan.full_script)
+        .expect("generated Fit 3D script applies cleanly");
+    assert!(
+        applied.project.sequences[0]
+            .tracks
+            .iter()
+            .flat_map(|t| &t.clips)
+            .any(|c| c.id.as_str() == "m3d1"),
+        "applied script must add fitted mesh clip m3d1"
+    );
+}

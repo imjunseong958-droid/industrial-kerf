@@ -121,6 +121,39 @@ impl StageView {
         true
     }
 
+    /// Whether the drag-box zero-model `Fit 3D` tool is currently active.
+    pub fn fit_3d_active(&self) -> bool {
+        self.fit_3d_tool
+    }
+
+    /// Toggles the drag-box zero-model `Fit 3D` tool on the stage.
+    pub fn toggle_fit_3d(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.fit_3d_tool {
+            self.fit_3d_tool = false;
+            self.end_drawing();
+            cx.notify();
+            return true;
+        }
+        if !self.can_draw(cx) {
+            self.session.update(cx, |session, cx| {
+                session.state.notify(
+                    "Select a video or 3D clip on the timeline to fit 3D.",
+                    false,
+                );
+                cx.notify();
+            });
+            return false;
+        }
+        self.tool = None;
+        self.end_drawing();
+        self.fit_3d_tool = true;
+        ensure_keys(cx);
+        self.end_skim(cx);
+        window.focus(&self.focus_handle);
+        cx.notify();
+        true
+    }
+
     /// Takes out `tool` (None puts the one out down): what was being drawn
     /// is let go, and the picture takes the keys and holds still.
     pub fn set_tool(
@@ -136,6 +169,7 @@ impl StageView {
         self.end_drawing();
         self.tool = tool;
         if tool.is_some() {
+            self.fit_3d_tool = false;
             ensure_keys(cx);
             self.end_skim(cx);
             window.focus(&self.focus_handle);
@@ -143,22 +177,22 @@ impl StageView {
         cx.notify();
     }
 
-    /// Lets go of a rectangle or ellipse being dragged out and of the
+    /// Lets go of a rectangle, ellipse, or `Fit 3D` box being dragged out and of the
     /// pen's corners.
     pub(super) fn end_drawing(&mut self) {
-        if matches!(self.drag, Some(Drag::Draw { .. })) {
+        if matches!(self.drag, Some(Drag::Draw { .. } | Drag::FitBox { .. })) {
             self.drag = None;
         }
         self.pen.clear();
         self.pointer = None;
     }
 
-    /// Whether a mask is being drawn: dragged out, or the pen's corners.
+    /// Whether a mask or `Fit 3D` box is being drawn: dragged out, or the pen's corners.
     pub(super) fn drawing(&self) -> bool {
-        !self.pen.is_empty() || matches!(self.drag, Some(Drag::Draw { .. }))
+        !self.pen.is_empty() || matches!(self.drag, Some(Drag::Draw { .. } | Drag::FitBox { .. }))
     }
 
-    /// What a mask tool has drawn so far, as the picture shows it.
+    /// What a mask tool or `Fit 3D` box tool has drawn so far, as the picture shows it.
     pub(super) fn in_hand(&self) -> Drawn {
         Drawn {
             outline: match &self.drag {
@@ -169,6 +203,10 @@ impl StageView {
             },
             pen: self.pen.clone(),
             pointer: self.pointer,
+            fit_box: match &self.drag {
+                Some(Drag::FitBox { from, to, .. }) => Some((*from, *to)),
+                _ => None,
+            },
         }
     }
 
@@ -289,6 +327,9 @@ impl StageView {
     ) {
         if self.drawing() {
             self.end_drawing();
+            cx.notify();
+        } else if self.fit_3d_tool {
+            self.fit_3d_tool = false;
             cx.notify();
         } else if self.tool.is_some() {
             self.set_tool(None, window, cx);

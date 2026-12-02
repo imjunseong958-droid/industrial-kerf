@@ -4,6 +4,7 @@
 
 pub(crate) mod neural;
 pub(crate) mod preview;
+pub(crate) mod three_d;
 
 use crate::event::{Preview, PreviewStatus};
 use crate::wake::Outbox;

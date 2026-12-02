@@ -424,6 +424,25 @@ impl Worker {
             Command::SignalFromSound { clip, of } => {
                 self.signal_from_sound(active_client, operation, clip, of)?
             }
+            Command::Fit3d {
+                clip,
+                bbox,
+                mesh,
+                keyframes,
+                from,
+                to,
+                revision,
+            } => {
+                let spec = crate::viewer::three_d::Fit3dSpec {
+                    clip: &clip,
+                    bbox,
+                    mesh: mesh.as_deref(),
+                    keyframes,
+                    from,
+                    to,
+                };
+                return self.fit_3d(active_client, operation, &spec, revision);
+            }
             Command::MediaReplace { media, path } => active_client.get_state().and_then(|state| {
                 active_client.replace_media_request("ui", operation, &media, &path, state.revision)
             }),
@@ -588,6 +607,88 @@ impl Worker {
                 self.preset_inspect(path);
             }
             _ => {}
+        }
+    }
+
+    /// `fit_3d`: zero-model drag-box 4D rigid fit solved off-document and applied atomically to
+    /// kerfd, returning the updated state followed by `Event::Fit3d { status: Ready }`.
+    fn fit_3d(
+        &mut self,
+        active_client: &RuntimeClient,
+        operation: &str,
+        spec: &crate::viewer::three_d::Fit3dSpec<'_>,
+        expected_revision: u64,
+    ) -> Option<Answer> {
+        use crate::event::{Fit3dEvent, Fit3dStatus};
+
+        crate::viewer::three_d::emit_running(&self.tx, spec.clip);
+        let opened = active_client
+            .get_document(false)
+            .and_then(|(revision, text)| {
+                kerf_runtime::parse_document(&text).map(|project| (revision, project))
+            });
+        let (revision, project) = match opened {
+            Ok(opened) => opened,
+            Err(err) => {
+                emit(
+                    &self.tx,
+                    Event::Fit3d(Fit3dEvent {
+                        status: Fit3dStatus::Error,
+                        clip: spec.clip.to_owned(),
+                        message: Some(err.message.clone()),
+                        ..Fit3dEvent::default()
+                    }),
+                );
+                return Some(Answer {
+                    result: Err(err),
+                    then: None,
+                    refusal: Some(CommandName::Fit3d),
+                });
+            }
+        };
+        let target_rev = if expected_revision > 0 && expected_revision == revision {
+            expected_revision
+        } else {
+            revision
+        };
+        match crate::viewer::three_d::plan_fit_3d(&project, &self.directory, spec) {
+            Ok(plan) => {
+                let then = Event::Fit3d(Fit3dEvent {
+                    status: Fit3dStatus::Ready,
+                    clip: spec.clip.to_owned(),
+                    mesh_clip: Some(plan.mesh_clip),
+                    mean_iou: Some((plan.mean_iou * 10_000.0).round() / 10_000.0),
+                    homography_stabilized: plan.homography_stabilized,
+                    interior_flow_active: plan.interior_flow_active,
+                    elapsed_ms: Some((plan.elapsed_ms * 10.0).round() / 10.0),
+                    message: None,
+                });
+                let result = active_client.apply_script_request(
+                    "ui",
+                    operation,
+                    &plan.full_script,
+                    target_rev,
+                );
+                Some(Answer {
+                    result,
+                    then: Some(then),
+                    refusal: Some(CommandName::Fit3d),
+                })
+            }
+            Err(why) => {
+                emit(
+                    &self.tx,
+                    Event::Fit3d(Fit3dEvent {
+                        status: Fit3dStatus::Error,
+                        clip: spec.clip.to_owned(),
+                        message: Some(why.clone()),
+                        ..Fit3dEvent::default()
+                    }),
+                );
+                error(&self.tx, why);
+                self.publish_as_it_is(active_client);
+                None
+            }
         }
     }
 

@@ -20,11 +20,12 @@ use kerf_editor::stage::overlay::{
     Projective, Props, Pt, DRAW_LEAST, SAMPLED_STEPS,
 };
 use kerf_editor::stage::{
-    base64_decode, hud, kerf_cutting, neural_button_label, neural_button_tip, neural_decode_label,
-    neural_frame_mode_label, neural_lookdev_button_label, placed_clips, poster_source,
-    preview_chip_words, previewed_version, releases_cover, shows_program, snap_bounds,
-    transport_reasons, transport_tip, viewer_pass_button_label, viewer_pass_label, wide,
-    zoom_words, zoomed, Heard, Kept, TRANSPORT, WIDE_FROM, ZOOMS,
+    apply_gizmo_drag, base64_decode, fit_3d_button_label, gizmo_edit_op, gizmo_for_clip,
+    gizmo_readout, hit_gizmo, hud, kerf_cutting, neural_button_label, neural_button_tip,
+    neural_decode_label, neural_frame_mode_label, neural_lookdev_button_label, placed_clips,
+    poster_source, preview_chip_words, previewed_version, releases_cover, shows_program,
+    snap_bounds, transport_reasons, transport_tip, viewer_pass_button_label, viewer_pass_label,
+    wide, zoom_words, zoomed, GizmoHandle, Heard, Kept, TRANSPORT, WIDE_FROM, ZOOMS,
 };
 use kerf_editor::store::{Change, EditorState, Making, Preview};
 use kerf_editor::workspace::render_stop_holds;
@@ -2494,4 +2495,140 @@ fn viewer_pass_selector_state_and_labels() {
         "bgPreserve": false
     })));
     assert!(!state.neural.bg_preserve);
+}
+
+#[test]
+fn three_d_gizmo_projection_jacobian_drag_and_fit_3d_state() {
+    use kerf_editor::model::TimelineShow;
+
+    // 1. Build a timeline with a 3D `gen=mesh` clip seen through a panned & tilted 3D camera.
+    let timeline = Timeline::from_value(&json!({
+        "id": "s1",
+        "width": 1280,
+        "height": 720,
+        "fps": 24,
+        "tracks": [
+            {
+                "id": "V1",
+                "kind": "video",
+                "enabled": true,
+                "clips": [
+                    {
+                        "id": "cam1",
+                        "kind": "generator",
+                        "fx": "camera",
+                        "enabled": true,
+                        "timelineStart": 0.0,
+                        "duration": 5.0,
+                        "props": {
+                            "pan": 18.0,
+                            "tilt": -12.0,
+                            "fov": 42.0
+                        }
+                    },
+                    {
+                        "id": "m1",
+                        "kind": "generator",
+                        "fx": "mesh",
+                        "enabled": true,
+                        "timelineStart": 0.0,
+                        "duration": 5.0,
+                        "props": {
+                            "x": 0.12,
+                            "y": -0.05,
+                            "z": 2.4,
+                            "rotate_y": 15.0,
+                            "scale": 1.0
+                        }
+                    },
+                    {
+                        "id": "flat1",
+                        "kind": "generator",
+                        "fx": "solid",
+                        "enabled": true,
+                        "timelineStart": 0.0,
+                        "duration": 5.0,
+                        "props": {}
+                    }
+                ]
+            }
+        ]
+    }));
+
+    // Non-mesh clip produces no 3D gizmo; active `gen=mesh` clip projects cleanly.
+    assert!(gizmo_for_clip(&timeline, "flat1", 0.5, None).is_none());
+    let gizmo = gizmo_for_clip(&timeline, "m1", 0.5, None).expect("3D gizmo for mesh clip");
+    assert!(gizmo.yaw_ring.len() >= 16);
+
+    let picture = Bounds::new(point(px(100.0), px(50.0)), size(px(800.0), px(450.0)));
+    let to_win = |p: Pt| (100.0 + p.0 * 800.0, 50.0 + p.1 * 450.0);
+    let o = to_win(gizmo.origin);
+    let tx = to_win(gizmo.tip_x);
+    let ty = to_win(gizmo.tip_y);
+    let tz = to_win(gizmo.tip_z);
+
+    // Hit testing resolves every handle distinctly and ignores empty corner space.
+    assert_eq!(hit_gizmo(&gizmo, picture, o), Some(GizmoHandle::Center));
+    assert_eq!(hit_gizmo(&gizmo, picture, tx), Some(GizmoHandle::AxisX));
+    assert_eq!(hit_gizmo(&gizmo, picture, ty), Some(GizmoHandle::AxisY));
+    assert_eq!(hit_gizmo(&gizmo, picture, tz), Some(GizmoHandle::AxisZ));
+    assert_eq!(hit_gizmo(&gizmo, picture, (105.0, 55.0)), None);
+
+    // Exact Moore-Penrose perspective Jacobian invariant: dragging each axis handle from `origin`
+    // directly to its projected tip recovers the exact world parameter step (`step_x`, `-step_y`,
+    // `step_z`) even under a panned & tilted 3D camera!
+    let moved_x = apply_gizmo_drag(&gizmo, picture, GizmoHandle::AxisX, gizmo.pose, o, tx);
+    assert!(
+        (moved_x.x - (gizmo.pose.x + gizmo.step_x)).abs() < 1e-4,
+        "AxisX Jacobian mismatch: got {}, expected {}",
+        moved_x.x,
+        gizmo.pose.x + gizmo.step_x
+    );
+    let moved_y = apply_gizmo_drag(&gizmo, picture, GizmoHandle::AxisY, gizmo.pose, o, ty);
+    assert!(
+        (moved_y.y - (gizmo.pose.y - gizmo.step_y)).abs() < 1e-4,
+        "AxisY Jacobian mismatch: got {}, expected {}",
+        moved_y.y,
+        gizmo.pose.y - gizmo.step_y
+    );
+    let moved_z = apply_gizmo_drag(&gizmo, picture, GizmoHandle::AxisZ, gizmo.pose, o, tz);
+    assert!(
+        (moved_z.z - (gizmo.pose.z + gizmo.step_z)).abs() < 1e-4,
+        "AxisZ Jacobian mismatch: got {}, expected {}",
+        moved_z.z,
+        gizmo.pose.z + gizmo.step_z
+    );
+
+    // Minimal atomic edit op contains ONLY the dragged property, and HUD readout formats cleanly.
+    let op_x = gizmo_edit_op("m1", GizmoHandle::AxisX, gizmo.pose, moved_x).expect("edit op");
+    assert_eq!(op_x["op"], "set");
+    assert_eq!(op_x["clip"], "m1");
+    assert!(op_x["props"].get("x").is_some());
+    assert!(op_x["props"].get("y").is_none());
+    assert!(gizmo_readout(GizmoHandle::AxisX, moved_x).starts_with("X "));
+
+    // 2. Fit 3D button labels & EditorState transitions (`running` -> `ready` -> `error`).
+    let mut state = EditorState::default();
+    assert_eq!(fit_3d_button_label(state.fit_3d.running), "Fit 3D");
+    state.apply(&event(json!({
+        "type": "fit_3d",
+        "status": "running",
+        "clip": "v1"
+    })));
+    assert!(state.fit_3d.running);
+    assert_eq!(fit_3d_button_label(state.fit_3d.running), "Fit 3D…");
+
+    state.apply(&event(json!({
+        "type": "fit_3d",
+        "status": "ready",
+        "clip": "v1",
+        "meshClip": "m3d1",
+        "meanIou": 0.86
+    })));
+    assert!(!state.fit_3d.running);
+    assert_eq!(state.fit_3d.mesh_clip.as_deref(), Some("m3d1"));
+    assert!(state
+        .notices
+        .iter()
+        .any(|n| !n.error && n.text.contains("m3d1") && n.text.contains("0.86")));
 }

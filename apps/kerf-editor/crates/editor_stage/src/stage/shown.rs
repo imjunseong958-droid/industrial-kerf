@@ -4,6 +4,7 @@
 //! has drawn so far (`Drawn`); and whether the picture shows the program at
 //! all, so that they can be drawn on ([`shows_program`]).
 
+use super::gizmo::{self, Gizmo3d, GizmoHandle, GizmoPose};
 use super::overlay::{self, Affine, MotionPath, Outline, Projective, Pt};
 use super::picture::{apart, to_pt};
 use super::tools::MaskTool;
@@ -42,13 +43,17 @@ pub(super) struct Shown {
     /// A path in depth that no one map shows, sampled where the clip's
     /// anchor goes (`overlay::sampled`), its points where a drag has them.
     pub(super) sampled: Option<overlay::Sampled>,
+    /// Projected 3D transform gizmo when the selected clip is an active `gen=mesh` clip.
+    pub(super) gizmo: Option<Gizmo3d>,
+    /// Active 3D gizmo drag handle & live pose readout while dragging.
+    pub(super) gizmo_active: Option<(GizmoHandle, GizmoPose)>,
 }
 
 impl Shown {
     /// Whether the picture's clicks are its own: there is something to drag.
     /// A path is only here while some of it can be seen (`Stage::overlays`).
     pub(super) fn edits(&self) -> bool {
-        self.edits_masks() || self.path.is_some()
+        self.edits_masks() || self.path.is_some() || self.gizmo.is_some()
     }
 
     /// Whether its masks take the picture's clicks: it has some, and its
@@ -284,9 +289,20 @@ pub(super) enum Drag {
     },
     /// Not a drag: a mask just drawn, shown until kerfd's snapshot has it.
     Added { clip: String, mask: overlay::Mask },
+    /// Dragging a handle on the selected 3D mesh's transform gizmo.
+    Gizmo3d {
+        clip: String,
+        handle: GizmoHandle,
+        start: GizmoPose,
+        now: GizmoPose,
+        pressed: Pt,
+        moved: bool,
+    },
+    /// Dragging a normalized `[0..1]` canvas bounding box for zero-model `Fit 3D`.
+    FitBox { clip: String, from: Pt, to: Pt },
 }
 
-/// What a mask tool has drawn so far, as the picture shows it.
+/// What a mask tool or `Fit 3D` box tool has drawn so far, as the picture shows it.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Drawn {
     /// A rectangle or an ellipse being dragged out.
@@ -295,6 +311,8 @@ pub(super) struct Drawn {
     pub(super) pen: Vec<Pt>,
     /// Where the pointer is, in the window, for the pen's next side.
     pub(super) pointer: Option<Pt>,
+    /// A `Fit 3D` bounding box being dragged out, in normalized `[0..1]` canvas shares.
+    pub(super) fit_box: Option<(Pt, Pt)>,
 }
 
 impl StageView {
@@ -313,6 +331,31 @@ impl StageView {
         let clip = session.selection.first()?;
         let placement = overlay::placement(&self.program, clip, state.position)?;
         let (data, _) = overlay::clip_in(&self.program, clip)?;
+        let mut gizmo_override = None;
+        let mut gizmo_active = None;
+        for drag in [
+            self.held.as_ref().map(|(drag, _, _)| drag),
+            self.drag.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Drag::Gizmo3d {
+                clip: dclip,
+                handle,
+                now,
+                moved,
+                ..
+            } = drag
+                && dclip == clip
+            {
+                gizmo_override = Some(*now);
+                if *moved {
+                    gizmo_active = Some((*handle, *now));
+                }
+            }
+        }
+        let gizmo = gizmo::gizmo_for_clip(&self.program, clip, state.position, gizmo_override);
         let mut shown = Shown {
             clip: clip.clone(),
             placement,
@@ -321,6 +364,8 @@ impl StageView {
             along: overlay::property_at(&data.props, "along", placement.clip_time, 0.0),
             position: state.position,
             sampled: None,
+            gizmo,
+            gizmo_active,
         };
         for drag in [
             self.held.as_ref().map(|(drag, _, _)| drag),
@@ -367,9 +412,10 @@ impl StageView {
         }
         if !shown.is_some_and(|shown| shown.placement.masks_seen()) {
             self.tool = None;
+            self.fit_3d_tool = false;
             self.end_drawing();
         }
-        if self.tool.is_none() && shown.is_none_or(|shown| !shown.edits()) {
+        if self.tool.is_none() && !self.fit_3d_tool && shown.is_none_or(|shown| !shown.edits()) {
             self.cursor = None;
         }
     }

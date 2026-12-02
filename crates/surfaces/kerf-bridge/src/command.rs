@@ -137,6 +137,32 @@ pub enum Command {
     ViewerPass {
         pass: String,
     },
+    /// O(1) pixel picking in the stage viewport at normalized coordinates `(x, y)` (`0..1`) and
+    /// playhead `at` seconds via Kerf's hard-edged `Pass::Ids` pass: answers [`Event::PickedClip`].
+    PickClip {
+        x: f64,
+        y: f64,
+        at: f64,
+    },
+    /// Zero-model drag-box 4D rigid fit on `clip` over normalized bounding box `[x0, y0, x1, y1]`:
+    /// emits `fit_3d {status: running}`, solves the 4D trajectory via `fit_clip_rigid_4d` (either
+    /// refitting an existing `gen=mesh` clip or spawning a new `gen=mesh@1` proxy on `V_3d`),
+    /// applies the edit atomically on `kerfd`, and emits `state` followed by `fit_3d {status: ready}`.
+    #[serde(rename = "fit_3d")]
+    Fit3d {
+        clip: String,
+        #[serde(rename = "box")]
+        bbox: [f64; 4],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mesh: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keyframes: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<f64>,
+        revision: u64,
+    },
     /// Bring a file into the project. A project with a `media/` folder gets a copy there
     /// first (`<stem>-<8 hex of its SHA-256>.<ext>`, so every collaborator's copy of one file
     /// has one name), and the path is stored relative to the project. A file that does not
@@ -531,6 +557,8 @@ impl Command {
             Self::PreviewExit => &CommandName::PreviewExit,
             Self::NeuralPreview { .. } => &CommandName::NeuralPreview,
             Self::ViewerPass { .. } => &CommandName::ViewerPass,
+            Self::PickClip { .. } => &CommandName::PickClip,
+            Self::Fit3d { .. } => &CommandName::Fit3d,
             Self::Import { .. } => &CommandName::Import,
             Self::Edit { .. } => &CommandName::Edit,
             Self::Undo { .. } => &CommandName::Undo,
@@ -636,6 +664,8 @@ kerf_runtime::named! {
         PreviewExit = "preview_exit",
         NeuralPreview = "neural_preview",
         ViewerPass = "viewer_pass",
+        PickClip = "pick_clip",
+        Fit3d = "fit_3d",
         Import = "import",
         Edit = "edit",
         Undo = "undo",

@@ -4,13 +4,14 @@
 //! where the clip is now; the outline being dragged out or the pen's
 //! corners. Focus Region draws its box with the same stroke ([`stroke_over`]).
 
+use super::gizmo::{gizmo_readout, Gizmo3d, GizmoHandle, GizmoPose};
 use super::overlay::{MotionPath, Projective, Pt};
 use super::picture::to_point;
 use super::shown::{share_to_window, Drawn, Shown, REACH};
 use editor_ui::theme::{self, over_picture};
 use gpui::{
-    point, px, quad, size, App, BorderStyle, Bounds, Corners, FontWeight, PathBuilder, Pixels,
-    Point, SharedString, TextRun, Window,
+    point, px, quad, rgb, size, App, BorderStyle, Bounds, Corners, FontWeight, PathBuilder, Pixels,
+    Point, Rgba, SharedString, TextRun, Window,
 };
 
 /// Points of a handle's side.
@@ -68,6 +69,9 @@ pub(super) fn paint_overlays(
                 }
             }
         }
+    }
+    if let Some(gizmo) = &shown.gizmo {
+        paint_gizmo(window, cx, picture, gizmo, shown.gizmo_active);
     }
     let Some(points) = &shown.path else {
         return;
@@ -159,6 +163,19 @@ pub(super) fn paint_drawn(
     shown: &Shown,
     drawn: &Drawn,
 ) {
+    if let Some((from, to)) = drawn.fit_box {
+        let x0 = from.0.min(to.0).clamp(0.0, 1.0);
+        let y0 = from.1.min(to.1).clamp(0.0, 1.0);
+        let x1 = from.0.max(to.0).clamp(0.0, 1.0);
+        let y1 = from.1.max(to.1).clamp(0.0, 1.0);
+        let corners = [
+            to_point(share_to_window(picture, (x0, y0))),
+            to_point(share_to_window(picture, (x1, y0))),
+            to_point(share_to_window(picture, (x1, y1))),
+            to_point(share_to_window(picture, (x0, y1))),
+        ];
+        stroke_over(window, &corners, true, true, true);
+    }
     let Some(map) = shown.to_window(picture) else {
         return;
     };
@@ -316,4 +333,111 @@ fn paint_handle(window: &mut Window, center: Point<Pixels>, inverted: bool) {
         edge,
         BorderStyle::Solid,
     ));
+}
+
+/// Paints a colored stroke with a dark contrast halo for 3D gizmo axes and yaw ring.
+fn stroke_colored(
+    window: &mut Window,
+    line: &[Point<Pixels>],
+    closed: bool,
+    color: Rgba,
+    width: f32,
+) {
+    if line.len() < 2 {
+        return;
+    }
+    let build = |w: f32| {
+        let mut builder = PathBuilder::stroke(px(w));
+        builder.move_to(line[0]);
+        for at in &line[1..] {
+            builder.line_to(*at);
+        }
+        if closed {
+            builder.line_to(line[0]);
+        }
+        builder.build().ok()
+    };
+    if let Some(path) = build(width + 2.0) {
+        window.paint_path(path, over_picture::rule());
+    }
+    if let Some(path) = build(width) {
+        window.paint_path(path, color);
+    }
+}
+
+/// Paints the 3D transform gizmo (`X` red, `Y` green, `Z` blue, horizontal `Yaw` ring amber,
+/// center knob, and a live numeric pill while dragging).
+fn paint_gizmo(
+    window: &mut Window,
+    cx: &mut App,
+    picture: Bounds<Pixels>,
+    gizmo: &Gizmo3d,
+    active: Option<(GizmoHandle, GizmoPose)>,
+) {
+    let origin = to_point(share_to_window(picture, gizmo.origin));
+    let tip_x = to_point(share_to_window(picture, gizmo.tip_x));
+    let tip_y = to_point(share_to_window(picture, gizmo.tip_y));
+    let tip_z = to_point(share_to_window(picture, gizmo.tip_z));
+
+    let active_handle = active.map(|(h, _)| h);
+
+    // Horizontal 3D yaw ring (amber).
+    if gizmo.yaw_ring.len() >= 3 {
+        let ring: Vec<Point<Pixels>> = gizmo
+            .yaw_ring
+            .iter()
+            .map(|p| to_point(share_to_window(picture, *p)))
+            .collect();
+        let w = if active_handle == Some(GizmoHandle::RotateY) {
+            2.5
+        } else {
+            1.5
+        };
+        stroke_colored(window, &ring, true, rgb(0xf59e0b), w);
+    }
+
+    // World X (red), Y (green), Z (blue) axis shafts + circular tip knobs.
+    let axes = [
+        (GizmoHandle::AxisX, tip_x, rgb(0xef4444)),
+        (GizmoHandle::AxisY, tip_y, rgb(0x22c55e)),
+        (GizmoHandle::AxisZ, tip_z, rgb(0x3b82f6)),
+    ];
+    for (handle, tip, color) in axes {
+        let focused = active_handle == Some(handle);
+        let width = if focused { 3.0 } else { 2.0 };
+        stroke_colored(window, &[origin, tip], false, color, width);
+        let rad = px(if focused { 5.0 } else { 4.0 });
+        window.paint_quad(quad(
+            Bounds::new(point(tip.x - rad, tip.y - rad), size(rad * 2.0, rad * 2.0)),
+            Corners::all(rad),
+            color,
+            px(1.0),
+            over_picture::line(),
+            BorderStyle::Solid,
+        ));
+    }
+
+    // Center XY drag knob.
+    let c_rad = px(if active_handle == Some(GizmoHandle::Center) {
+        5.5
+    } else {
+        4.5
+    });
+    window.paint_quad(quad(
+        Bounds::new(
+            point(origin.x - c_rad, origin.y - c_rad),
+            size(c_rad * 2.0, c_rad * 2.0),
+        ),
+        Corners::all(c_rad),
+        over_picture::line(),
+        px(1.5),
+        theme::accent(),
+        BorderStyle::Solid,
+    ));
+
+    // Live numeric readout pill while dragging.
+    if let Some((handle, pose)) = active {
+        let readout = gizmo_readout(handle, pose);
+        paint_tag(window, cx, origin, &readout, true, picture);
+    }
 }

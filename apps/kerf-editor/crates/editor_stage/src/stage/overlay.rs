@@ -341,6 +341,43 @@ fn scene_of<'a>(timeline: &'a Timeline, id: &str, position: f64) -> Option<(&'a 
     ))
 }
 
+/// Active 3D world-space transform, world center (`[0.5, 0.5, 0.0]` on the lifted plane, matching
+/// `kerf-compose`'s `mesh::space_at`), active [`Camera`], and canvas dimensions for a `gen=mesh`
+/// clip (or any clip in depth) at `position` seconds. Returns `None` outside the clip or when the
+/// clip draws no picture.
+pub(super) fn world_frame_of(
+    timeline: &Timeline,
+    clip: &Clip,
+    position: f64,
+) -> Option<([f64; 3], Affine3, Camera, Pt)> {
+    const EPS: f64 = 1e-6;
+    if position + EPS < clip.timeline_start
+        || position - EPS > clip.timeline_start + clip.duration.max(0.0)
+    {
+        return None;
+    }
+    let (_, track) = clip_in(timeline, &clip.id)?;
+    let canvas = canvas_of(timeline);
+    let (picture, fit) = picture_of(timeline, clip, track, canvas)?;
+    let start = clip.timeline_start;
+    let clip_time = (position - start).clamp(0.0, clip.duration.max(0.0));
+    let taken = taken_by_parents(timeline, clip, canvas, start + clip_time);
+    let scene = Scene {
+        picture,
+        fit,
+        canvas,
+        clip_time,
+        parents: taken.moved,
+        carried: taken.carried(canvas, PER_PIXEL, canvas.1),
+        start,
+    };
+    let flat = flat_placement(clip, &scene);
+    let world = in_the_world(clip, &scene, &flat, scene.carried.as_ref());
+    let center = world.apply([0.5, 0.5, 0.0]);
+    let camera = camera_at(timeline, canvas, scene.at());
+    Some((center, world, camera, canvas))
+}
+
 /// Where the clip `id` of `timeline` is at `position` seconds into the
 /// program, flat or in depth as the camera sees it; none for a clip
 /// that draws no picture, and one of which nothing can be seen.
