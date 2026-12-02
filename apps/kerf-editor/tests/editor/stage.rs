@@ -20,12 +20,13 @@ use kerf_editor::stage::overlay::{
     Projective, Props, Pt, DRAW_LEAST, SAMPLED_STEPS,
 };
 use kerf_editor::stage::{
-    apply_gizmo_drag, base64_decode, fit_3d_button_label, gizmo_edit_op, gizmo_for_clip,
-    gizmo_readout, hit_gizmo, hud, kerf_cutting, neural_button_label, neural_button_tip,
-    neural_decode_label, neural_frame_mode_label, neural_lookdev_button_label, placed_clips,
-    poster_source, preview_chip_words, previewed_version, releases_cover, shows_program,
-    snap_bounds, transport_reasons, transport_tip, viewer_pass_button_label, viewer_pass_label,
-    wide, zoom_words, zoomed, GizmoHandle, Heard, Kept, TRANSPORT, WIDE_FROM, ZOOMS,
+    apply_gizmo_drag, base64_decode, fit_3d_button_label, fit_3d_shape_label, gizmo_edit_op,
+    gizmo_for_clip, gizmo_readout, hit_gizmo, hud, kerf_cutting, neural_button_label,
+    neural_button_tip, neural_decode_label, neural_frame_mode_label, neural_lookdev_button_label,
+    placed_clips, poster_source, preview_chip_words, previewed_version, releases_cover,
+    shows_program, snap_bounds, track_camera_button_label, transport_reasons, transport_tip,
+    viewer_pass_button_label, viewer_pass_label, wide, zoom_words, zoomed, GizmoHandle, Heard,
+    Kept, FIT_3D_SHAPES, TRANSPORT, WIDE_FROM, ZOOMS,
 };
 use kerf_editor::store::{Change, EditorState, Making, Preview};
 use kerf_editor::workspace::render_stop_holds;
@@ -2631,4 +2632,52 @@ fn three_d_gizmo_projection_jacobian_drag_and_fit_3d_state() {
         .notices
         .iter()
         .any(|n| !n.error && n.text.contains("m3d1") && n.text.contains("0.86")));
+
+    // 3. Fit 3D shape picker options & Track Cam state transitions (`running` -> `ready` -> `error`).
+    assert_eq!(FIT_3D_SHAPES.len(), 5);
+    assert_eq!(fit_3d_shape_label("box"), "Box");
+    assert_eq!(fit_3d_shape_label("human"), "Human");
+    assert_eq!(fit_3d_shape_label("car"), "Car");
+    assert_eq!(fit_3d_shape_label("unknown"), "Box");
+    assert_eq!(track_camera_button_label(false), "Track Cam");
+    assert_eq!(track_camera_button_label(true), "Track Cam…");
+
+    state.apply(&event(json!({
+        "type": "track_camera",
+        "status": "running"
+    })));
+    assert!(state.track_camera.running);
+    assert_eq!(
+        track_camera_button_label(state.track_camera.running),
+        "Track Cam…"
+    );
+
+    state.apply(&event(json!({
+        "type": "track_camera",
+        "status": "ready",
+        "cameraClip": "cam1",
+        "regime": "pure_rotation",
+        "fovDeg": 40.0,
+        "keyframes": 12,
+        "meanReprojPx": 0.24
+    })));
+    assert!(!state.track_camera.running);
+    assert_eq!(state.track_camera.camera_clip.as_deref(), Some("cam1"));
+    assert_eq!(state.track_camera.regime.as_deref(), Some("pure_rotation"));
+    assert_eq!(state.track_camera.mean_reproj_px, Some(0.24));
+    assert!(state
+        .notices
+        .iter()
+        .any(|n| !n.error && n.text.contains("cam1") && n.text.contains("0.24 px")));
+
+    state.apply(&event(json!({
+        "type": "track_camera",
+        "status": "error",
+        "message": "no corners"
+    })));
+    assert!(!state.track_camera.running);
+    assert!(state
+        .notices
+        .iter()
+        .any(|n| n.error && n.text.contains("no corners")));
 }

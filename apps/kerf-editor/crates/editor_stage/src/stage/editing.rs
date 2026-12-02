@@ -94,7 +94,10 @@ impl StageView {
         let (Some(picture), Some(canvas)) = (self.picture.get(), self.canvas.get()) else {
             return;
         };
-        if self.zoom_menu.take().is_some() || self.pass_menu.take().is_some() {
+        if self.zoom_menu.take().is_some()
+            || self.pass_menu.take().is_some()
+            || self.fit_3d_shape_menu.take().is_some()
+        {
             // A press on the picture closes the zoom or pass menu (as a press
             // outside it), and does nothing else: it would play. The keys
             // stay where they were.
@@ -473,8 +476,9 @@ impl StageView {
             if (x1 - x0) >= 0.015 && (y1 - y0) >= 0.015 {
                 self.fit_3d_tool = false;
                 let clip_id = clip.clone();
+                let shape = self.fit_3d_shape;
                 self.session.update(cx, |session, cx| {
-                    session.fit_3d(&clip_id, [x0, y0, x1, y1], None);
+                    session.fit_3d(&clip_id, [x0, y0, x1, y1], Some(shape));
                     cx.notify();
                 });
             }
