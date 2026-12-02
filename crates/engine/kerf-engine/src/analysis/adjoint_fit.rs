@@ -28,10 +28,12 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
-use crate::analysis::proxy::{euclidean_dt, score_masks, BinaryMask, MaskScore};
+use crate::analysis::proxy::{
+    euclidean_dt, follow_with_recovery, rasterize_outline_mask, score_masks, BinaryMask, MaskScore,
+};
 use crate::analysis::synth::{
-    compile_scene, euler_deg_to_quat, write_synth_glb, CompiledScene, PartShape, SynthPartSpec,
-    SynthSceneSpec, HUMANOID_JOINTS,
+    compile_scene, euler_deg_to_quat, write_synth_glb, CompiledScene, HumanoidKeyframeSpec,
+    PartShape, SynthPartSpec, SynthSceneSpec, HUMANOID_JOINTS,
 };
 use crate::error::{EngineError, Result};
 
@@ -112,7 +114,71 @@ impl AdjointCamera {
     }
 }
 
-/// Precomputed exact signed Euclidean Distance Field of a target binary silhouette.
+/// Image borders where the target subject silhouette is cropped/right-censored (e.g. a presenter
+/// behind a desk or a medium shot cropped at mid-thigh). Pixels extending past a censored border
+/// are unobserved rather than background.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BorderCensor {
+    pub bottom: bool,
+    pub top: bool,
+    pub left: bool,
+    pub right: bool,
+}
+
+impl BorderCensor {
+    pub fn from_mask(mask: &BinaryMask) -> Self {
+        let (w, h) = (mask.width, mask.height);
+        if w < 4 || h < 4 {
+            return Self::default();
+        }
+        let Some([x0, y0, x1, y1]) = mask_bbox_norm(mask) else {
+            return Self::default();
+        };
+        let bw_px = ((x1 - x0) * w as f64).max(1.0);
+        let bh_px = ((y1 - y0) * h as f64).max(1.0);
+        // Check a 4% border band (min 3 px) because polygon-rasterized tracker masks stop 2-4 px
+        // inside the exact frame edge on cropped medium/close-up shots.
+        let band_y = (h / 25).max(3).min(h);
+        let band_x = (w / 25).max(3).min(w);
+        let mut bot_cnt = 0usize;
+        let mut top_cnt = 0usize;
+        for x in 0..w {
+            if ((h - band_y)..h).any(|y| mask.fg[y * w + x]) {
+                bot_cnt += 1;
+            }
+            if (0..band_y).any(|y| mask.fg[y * w + x]) {
+                top_cnt += 1;
+            }
+        }
+        let mut left_cnt = 0usize;
+        let mut right_cnt = 0usize;
+        for y in 0..h {
+            if (0..band_x).any(|x| mask.fg[y * w + x]) {
+                left_cnt += 1;
+            }
+            if ((w - band_x)..w).any(|x| mask.fg[y * w + x]) {
+                right_cnt += 1;
+            }
+        }
+        Self {
+            bottom: bot_cnt as f64 >= 0.14 * bw_px && bot_cnt >= 4,
+            top: top_cnt as f64 >= 0.14 * bw_px && top_cnt >= 4,
+            left: left_cnt as f64 >= 0.14 * bh_px && left_cnt >= 4,
+            right: right_cnt as f64 >= 0.14 * bh_px && right_cnt >= 4,
+        }
+    }
+
+    #[inline]
+    pub fn is_censored_point(&self, u: f64, v: f64, w: usize, h: usize) -> bool {
+        (self.bottom && v >= h as f64 - 1.5)
+            || (self.top && v <= 1.5)
+            || (self.left && u <= 1.5)
+            || (self.right && u >= w as f64 - 1.5)
+    }
+}
+
+/// Precomputed exact signed Euclidean Distance Field of a target binary silhouette, optionally
+/// paired with an oriented Sobel image-edge distance field for zero-model live-action refinement.
 #[derive(Clone, Debug)]
 pub struct TargetSdf {
     pub width: usize,
@@ -120,12 +186,72 @@ pub struct TargetSdf {
     /// Clamped signed distance in pixels (`< 0` inside target, `> 0` outside target).
     pub phi: Vec<f64>,
     pub mask: BinaryMask,
+    /// Borders where the target silhouette is cropped/censored.
+    pub censor: BorderCensor,
+    /// Optional Euclidean distance to strong Sobel image gradients inside the dilated subject ROI.
+    pub edge_dt: Option<Vec<f64>>,
+    /// Weight of the boundary edge-distance alignment term (`0.0` when pure SDF).
+    pub edge_weight: f64,
 }
 
 impl TargetSdf {
     pub fn from_mask(mask: &BinaryMask) -> Self {
+        Self::from_mask_inner(mask, BorderCensor::from_mask(mask), None, 0.0)
+    }
+
+    /// Build a combined SDF + zero-model Sobel image-edge distance field from `mask` and an
+    /// aligned RGBA frame (`width * height * 4` bytes).
+    pub fn from_mask_and_rgba(mask: &BinaryMask, rgba: &[u8], edge_weight: f64) -> Self {
+        let censor = BorderCensor::from_mask(mask);
+        let edge_dt = if edge_weight > 1e-6 && rgba.len() >= mask.width * mask.height * 4 {
+            compute_roi_edge_dt(mask, rgba)
+        } else {
+            None
+        };
+        Self::from_mask_inner(mask, censor, edge_dt, edge_weight)
+    }
+
+    fn from_mask_inner(
+        mask: &BinaryMask,
+        censor: BorderCensor,
+        edge_dt: Option<Vec<f64>>,
+        edge_weight: f64,
+    ) -> Self {
         let (w, h) = (mask.width, mask.height);
-        let edges = mask.boundary();
+        // Compute true interior/background boundary while ignoring cropped image borders so a
+        // right-censored torso/leg does not hit a spurious distance wall at `y = h - 1`.
+        let mut edges = vec![false; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                if !mask.fg[idx] {
+                    continue;
+                }
+                let up = if y == 0 {
+                    censor.top
+                } else {
+                    mask.fg[(y - 1) * w + x]
+                };
+                let dn = if y + 1 >= h {
+                    censor.bottom
+                } else {
+                    mask.fg[(y + 1) * w + x]
+                };
+                let lt = if x == 0 {
+                    censor.left
+                } else {
+                    mask.fg[y * w + x - 1]
+                };
+                let rt = if x + 1 >= w {
+                    censor.right
+                } else {
+                    mask.fg[y * w + x + 1]
+                };
+                if !(up && dn && lt && rt) {
+                    edges[idx] = true;
+                }
+            }
+        }
         let any_edge = edges.iter().any(|&b| b);
         let diag = (w as f64).hypot(h as f64).max(1.0);
         let cap = 0.45 * diag;
@@ -146,28 +272,116 @@ impl TargetSdf {
             height: h,
             phi,
             mask: mask.clone(),
+            censor,
+            edge_dt,
+            edge_weight,
         }
     }
 
     /// Bilinearly sample the signed distance field at subpixel coordinates `(u, v)`.
     #[inline]
     pub fn sample(&self, u: f64, v: f64) -> f64 {
-        let x = (u - 0.5).clamp(0.0, (self.width.saturating_sub(1)) as f64);
-        let y = (v - 0.5).clamp(0.0, (self.height.saturating_sub(1)) as f64);
-        let x0 = x.floor() as usize;
-        let y0 = y.floor() as usize;
-        let x1 = (x0 + 1).min(self.width - 1);
-        let y1 = (y0 + 1).min(self.height - 1);
-        let tx = x - x0 as f64;
-        let ty = y - y0 as f64;
-        let p00 = self.phi[y0 * self.width + x0];
-        let p10 = self.phi[y0 * self.width + x1];
-        let p01 = self.phi[y1 * self.width + x0];
-        let p11 = self.phi[y1 * self.width + x1];
-        let top = p00 + tx * (p10 - p00);
-        let bot = p01 + tx * (p11 - p01);
-        top + ty * (bot - top)
+        sample_grid(&self.phi, self.width, self.height, u, v)
     }
+
+    /// Sample the optional Sobel edge distance field and its spatial gradient `(val, d/du, d/dv)`.
+    #[inline]
+    pub fn sample_edge_with_grad(&self, u: f64, v: f64) -> Option<(f64, f64, f64)> {
+        let grid = self.edge_dt.as_ref()?;
+        let val = sample_grid(grid, self.width, self.height, u, v);
+        let du = 0.5
+            * (sample_grid(grid, self.width, self.height, u + 1.0, v)
+                - sample_grid(grid, self.width, self.height, u - 1.0, v));
+        let dv = 0.5
+            * (sample_grid(grid, self.width, self.height, u, v + 1.0)
+                - sample_grid(grid, self.width, self.height, u, v - 1.0));
+        Some((val, du, dv))
+    }
+}
+
+#[inline]
+fn sample_grid(grid: &[f64], width: usize, height: usize, u: f64, v: f64) -> f64 {
+    let x = (u - 0.5).clamp(0.0, (width.saturating_sub(1)) as f64);
+    let y = (v - 0.5).clamp(0.0, (height.saturating_sub(1)) as f64);
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = (x0 + 1).min(width - 1);
+    let y1 = (y0 + 1).min(height - 1);
+    let tx = x - x0 as f64;
+    let ty = y - y0 as f64;
+    let p00 = grid[y0 * width + x0];
+    let p10 = grid[y0 * width + x1];
+    let p01 = grid[y1 * width + x0];
+    let p11 = grid[y1 * width + x1];
+    let top = p00 + tx * (p10 - p00);
+    let bot = p01 + tx * (p11 - p01);
+    top + ty * (bot - top)
+}
+
+/// Build an `O(WH)` Euclidean distance field to strong Sobel image gradients inside the dilated
+/// mask bounding box (zero external ML models).
+fn compute_roi_edge_dt(mask: &BinaryMask, rgba: &[u8]) -> Option<Vec<f64>> {
+    let (w, h) = (mask.width, mask.height);
+    if w < 6 || h < 6 || rgba.len() < w * h * 4 {
+        return None;
+    }
+    let bbox = mask_bbox_norm(mask)?;
+    let pad_x = (0.18 * (bbox[2] - bbox[0])).max(0.06);
+    let pad_y = (0.18 * (bbox[3] - bbox[1])).max(0.06);
+    let rx0 = (((bbox[0] - pad_x).clamp(0.0, 1.0)) * w as f64).floor() as usize;
+    let ry0 = (((bbox[1] - pad_y).clamp(0.0, 1.0)) * h as f64).floor() as usize;
+    let rx1 = ((((bbox[2] + pad_x).clamp(0.0, 1.0)) * w as f64).ceil() as usize).min(w);
+    let ry1 = ((((bbox[3] + pad_y).clamp(0.0, 1.0)) * h as f64).ceil() as usize).min(h);
+    if rx1 <= rx0 + 2 || ry1 <= ry0 + 2 {
+        return None;
+    }
+    let mut lum = vec![0.0f64; w * h];
+    for (slot, px) in lum.iter_mut().zip(rgba.as_chunks::<4>().0) {
+        *slot = 0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2]);
+    }
+    let mut mags = vec![0.0f64; w * h];
+    let mut roi_vals: Vec<f64> = Vec::with_capacity((rx1 - rx0) * (ry1 - ry0));
+    for y in ry0.max(1)..ry1.min(h - 1) {
+        for x in rx0.max(1)..rx1.min(w - 1) {
+            let gx = -lum[(y - 1) * w + x - 1] + lum[(y - 1) * w + x + 1]
+                - 2.0 * lum[y * w + x - 1]
+                + 2.0 * lum[y * w + x + 1]
+                - lum[(y + 1) * w + x - 1]
+                + lum[(y + 1) * w + x + 1];
+            let gy =
+                -lum[(y - 1) * w + x - 1] - 2.0 * lum[(y - 1) * w + x] - lum[(y - 1) * w + x + 1]
+                    + lum[(y + 1) * w + x - 1]
+                    + 2.0 * lum[(y + 1) * w + x]
+                    + lum[(y + 1) * w + x + 1];
+            let m = gx.hypot(gy);
+            mags[y * w + x] = m;
+            roi_vals.push(m);
+        }
+    }
+    if roi_vals.len() < 16 {
+        return None;
+    }
+    roi_vals.sort_by(|a, b| a.total_cmp(b));
+    let thresh = roi_vals[(roi_vals.len() * 82) / 100].max(28.0);
+    let mut feats = vec![false; w * h];
+    let mut count = 0usize;
+    for y in ry0.max(1)..ry1.min(h - 1) {
+        for x in rx0.max(1)..rx1.min(w - 1) {
+            if mags[y * w + x] >= thresh {
+                feats[y * w + x] = true;
+                count += 1;
+            }
+        }
+    }
+    if count < 8 {
+        return None;
+    }
+    let cap = 12.0;
+    let dt: Vec<f64> = euclidean_dt(w, h, &feats)
+        .into_iter()
+        .map(|d| d.min(cap))
+        .collect();
+    Some(dt)
 }
 
 /// Normalized local mesh ready for fast analytical transformation and Reynolds boundary integration.
@@ -436,6 +650,9 @@ pub fn eval_reynolds_adjoint(
                 if su < -1.0 || sv < -1.0 || su > w as f64 + 1.0 || sv > h as f64 + 1.0 {
                     continue;
                 }
+                if target.censor.is_censored_point(su, sv, w, h) {
+                    continue;
+                }
                 // True visible outer silhouette iff outward side is background and inward side
                 // belongs to this exact winning frontmost triangle (no internal edge or double count).
                 let out_bg = is_bg(su + 0.75 * nx, sv + 0.75 * ny);
@@ -447,7 +664,16 @@ pub fn eval_reynolds_adjoint(
                     continue;
                 }
                 let phi_s = target.sample(su, sv);
-                let coeff = norm * ds * phi_s;
+                let mut coeff = norm * ds * phi_s;
+                // Optional zero-model Sobel image-edge alignment force:
+                // E_edge = alpha * (1/WH) * oint psi_edge(p) ds
+                // dE_edge/dtheta ~ alpha * (1/WH) * oint (grad psi_edge . n) (dp/dtheta . n) ds
+                if target.edge_weight > 1e-6
+                    && let Some((_, dpsi_u, dpsi_v)) = target.sample_edge_with_grad(su, sv)
+                {
+                    let dpsi_n = dpsi_u * nx + dpsi_v * ny;
+                    coeff += norm * ds * target.edge_weight * dpsi_n;
+                }
                 let wa = 1.0 - s;
                 let wb = s;
                 // Chain rule: (dp/dtheta . n) = (nx * du/dX + ny * dv/dX) . dX/dtheta
@@ -611,13 +837,43 @@ pub struct RigidFitOptions<'a> {
     pub allow_tilt_roll: bool,
 }
 
+/// Optional 4D Discrete Euler-Lagrange temporal coupling neighbors for a rigid keyframe.
+#[derive(Clone, Copy, Debug, Default)]
+struct RigidTemporalAnchor {
+    prev: Option<[f64; 7]>,
+    next: Option<[f64; 7]>,
+    lambda_v: f64,
+    lambda_a: f64,
+    multi_yaw: bool,
+}
+
 /// Optimize a 7-DoF rigid pose (`x, y, z, scale, rotate_x, rotate_y, rotation`) of `mesh` against
-/// `target` via Reynolds-Transport analytical boundary-integral gradients + Adam.
+/// `target` via Reynolds-Transport analytical boundary-integral gradients + projective gauge-fixing
+/// regularization + Adam.
 pub fn fit_rigid_adjoint(
     mesh: &LocalMesh,
     cam: &AdjointCamera,
     target: &TargetSdf,
     opts: &RigidFitOptions<'_>,
+) -> AdjointRigidResult {
+    fit_rigid_adjoint_inner(
+        mesh,
+        cam,
+        target,
+        opts,
+        RigidTemporalAnchor {
+            multi_yaw: true,
+            ..RigidTemporalAnchor::default()
+        },
+    )
+}
+
+fn fit_rigid_adjoint_inner(
+    mesh: &LocalMesh,
+    cam: &AdjointCamera,
+    target: &TargetSdf,
+    opts: &RigidFitOptions<'_>,
+    anchor: RigidTemporalAnchor,
 ) -> AdjointRigidResult {
     let RigidFitOptions {
         clip_id,
@@ -635,30 +891,72 @@ pub fn fit_rigid_adjoint(
         eval_reynolds_adjoint(&w, &j, 7, &mesh.triangles, cam, target)
     };
 
-    let first = eval_at(init);
-    let before = first.score;
-    let before_energy = first.energy;
+    let orig_first = eval_at(init);
+    let before = orig_first.score;
+    let before_energy = orig_first.energy;
 
-    let mut cur = init.to_array();
+    // Multi-yaw basin screening (8 orientations around Y in ~4 ms total) prevents thin or
+    // directional meshes (e.g. a sailboat or quadruped) from trapping edge-on in a zero-area
+    // local minimum when initialized at an unfavorable yaw.
+    let mut start_pose = init;
+    let mut start_eval = orig_first;
+    if anchor.multi_yaw && anchor.prev.is_none() && anchor.next.is_none() {
+        let mut candidates: Vec<(f64, RigidPose7, ReynoldsEval)> = Vec::with_capacity(8);
+        let init_e = start_eval.energy;
+        candidates.push((init_e, start_pose, start_eval));
+        for step_deg in [45.0, 90.0, 135.0, 180.0, -135.0, -90.0, -45.0] {
+            let mut p = init;
+            p.rotate_y = wrap_deg(init.rotate_y + step_deg);
+            let ev = eval_at(p);
+            candidates.push((ev.energy, p, ev));
+        }
+        // Only switch away from `init` when the initial yaw is poorly aligned (e.g. an edge-on
+        // sailboat or thin directional prop) and another yaw basin gives a clear IoU jump.
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let best_cand = candidates.remove(0);
+        if before.iou < 0.22 && best_cand.2.score.iou > before.iou + 0.08 {
+            start_pose = best_cand.1;
+            start_eval = best_cand.2;
+        } else if let Some(orig) = candidates
+            .into_iter()
+            .find(|(_, p, _)| (p.rotate_y - init.rotate_y).abs() < 1e-6)
+        {
+            start_pose = orig.1;
+            start_eval = orig.2;
+        } else {
+            start_pose = init;
+            start_eval = eval_at(init);
+        }
+    }
+
+    let mut cur = start_pose.to_array();
     let mut best_pose = cur;
-    let mut best_energy = before_energy;
-    let mut best_score = before;
+    let mut best_energy = start_eval.energy;
+    let mut best_score = start_eval.score;
+    let s0 = init.scale.max(0.1);
+    let z0 = init.z.max(0.25);
+    let z_lo = (z0 * 0.35).max(0.15);
+    let z_hi = (z0 * 2.5).clamp(2.5, 16.0);
+    let s_lo = (s0 * 0.45).max(0.08);
+    let s_hi = (s0 * 2.2).clamp(1.2, 6.0);
 
     // Per-parameter Adam learning rates scaled to physical parameter magnitudes.
     let lrs = [
         0.025,                                   // x (frame widths)
         0.025,                                   // y (frame heights)
-        0.06,                                    // z (frame heights)
-        0.04,                                    // scale
-        if allow_tilt_roll { 3.5 } else { 0.0 }, // rotate_x (deg)
+        0.05,                                    // z (frame heights)
+        0.03,                                    // scale
+        if allow_tilt_roll { 3.0 } else { 0.0 }, // rotate_x (deg)
         4.5,                                     // rotate_y (deg)
-        if allow_tilt_roll { 3.5 } else { 0.0 }, // rotation (deg)
+        if allow_tilt_roll { 3.0 } else { 0.0 }, // rotation (deg)
     ];
+    // Metric weights for discrete Euler-Lagrange temporal coupling across [x,y,z,scale,rx,ry,rz].
+    let t_weights = [1.0, 1.0, 0.4, 0.8, 1.0 / 1600.0, 1.0 / 1600.0, 1.0 / 1600.0];
     let mut m = [0.0f64; 7];
     let mut v = [0.0f64; 7];
     let (beta1, beta2, eps) = (0.85f64, 0.99f64, 1e-8f64);
 
-    let mut last_eval = first;
+    let mut last_eval = start_eval;
     let mut ran = 0usize;
     for it in 1..=max_iter {
         ran = it;
@@ -666,12 +964,75 @@ pub fn fit_rigid_adjoint(
         let b1_corr = 1.0 - beta1.powi(it as i32);
         let b2_corr = 1.0 - beta2.powi(it as i32);
 
+        // Projective gauge-fiber quotient: (tx, ty, tz, s) -> lambda * (tx, ty, tz, s) leaves
+        // perspective projection invariant. Adding log-scale gauge fixing + projecting out
+        // gauge-parallel (z, scale) co-drift prevents runaway (scale -> 5.8, z -> 11.5).
+        let mut grad = [0.0f64; 7];
+        grad.copy_from_slice(&last_eval.grad[..7]);
+        // Gauge-parallel unit direction in (z, scale) subspace: [z, scale] / hypot(z, scale).
+        let gz_norm = cur[2].hypot(cur[3]).max(1e-6);
+        let uz = cur[2] / gz_norm;
+        let us = cur[3] / gz_norm;
+        let g_par = grad[2] * uz + grad[3] * us;
+        grad[2] -= 0.85 * g_par * uz;
+        grad[3] -= 0.85 * g_par * us;
+
+        // Smooth gauge-fixing restoring potential on log(scale / s0) + gentle upright prior
+        // scaled well below typical Reynolds SDF gradients (~1e-3/deg) so true 20-30 deg tilts
+        // converge accurately while projective nullspace drift is bounded.
+        grad[3] += 0.004 * (cur[3] / s0).ln() / cur[3].max(0.05);
+        if allow_tilt_roll {
+            grad[4] += 1.5e-5 * cur[4];
+            grad[6] += 1.5e-5 * cur[6];
+        }
+
+        // Optional 4D Discrete Euler-Lagrange velocity + acceleration coupling force.
+        if anchor.lambda_v > 0.0 {
+            if let Some(prev) = anchor.prev {
+                for k in 0..7 {
+                    let diff = if k >= 4 {
+                        wrap_deg(cur[k] - prev[k])
+                    } else {
+                        cur[k] - prev[k]
+                    };
+                    grad[k] += anchor.lambda_v * t_weights[k] * diff;
+                }
+            }
+            if let Some(next) = anchor.next {
+                for k in 0..7 {
+                    let diff = if k >= 4 {
+                        wrap_deg(cur[k] - next[k])
+                    } else {
+                        cur[k] - next[k]
+                    };
+                    grad[k] += anchor.lambda_v * t_weights[k] * diff;
+                }
+            }
+        }
+        if anchor.lambda_a > 0.0
+            && let (Some(prev), Some(next)) = (anchor.prev, anchor.next)
+        {
+            for k in 0..7 {
+                let mid = if k >= 4 {
+                    prev[k] + 0.5 * wrap_deg(next[k] - prev[k])
+                } else {
+                    0.5 * (prev[k] + next[k])
+                };
+                let accel = if k >= 4 {
+                    wrap_deg(cur[k] - mid)
+                } else {
+                    cur[k] - mid
+                };
+                grad[k] += 4.0 * anchor.lambda_a * t_weights[k] * accel;
+            }
+        }
+
         let mut step = [0.0f64; 7];
         for k in 0..7 {
             if lrs[k] == 0.0 {
                 continue;
             }
-            let g = last_eval.grad[k];
+            let g = grad[k];
             m[k] = beta1 * m[k] + (1.0 - beta1) * g;
             v[k] = beta2 * v[k] + (1.0 - beta2) * g * g;
             let m_hat = m[k] / b1_corr;
@@ -683,13 +1044,14 @@ pub fn fit_rigid_adjoint(
         for k in 0..7 {
             cand[k] -= step[k];
         }
-        // Keep physical parameter bounds sane.
+        // Keep physical & gauge-fixed parameter bounds sane.
         cand[0] = cand[0].clamp(-2.5, 2.5);
         cand[1] = cand[1].clamp(-2.0, 2.0);
-        cand[2] = cand[2].clamp(-0.6, 20.0);
-        cand[3] = cand[3].clamp(0.08, 12.0);
-        cand[4] = cand[4].clamp(-85.0, 85.0);
-        cand[6] = cand[6].clamp(-180.0, 180.0);
+        cand[2] = cand[2].clamp(z_lo, z_hi);
+        cand[3] = cand[3].clamp(s_lo, s_hi);
+        cand[4] = cand[4].clamp(-65.0, 65.0);
+        cand[5] = wrap_deg(cand[5]);
+        cand[6] = cand[6].clamp(-65.0, 65.0);
 
         let ev = eval_at(RigidPose7::from_array(cand));
         let improved = ev.energy < best_energy - 1e-6
@@ -741,6 +1103,17 @@ pub fn fit_rigid_adjoint(
         elapsed_ms: started.elapsed().as_millis() as u64,
         script,
     }
+}
+
+#[inline]
+fn wrap_deg(mut deg: f64) -> f64 {
+    while deg > 180.0 {
+        deg -= 360.0;
+    }
+    while deg < -180.0 {
+        deg += 360.0;
+    }
+    deg
 }
 
 // ---------------------------------------------------------------------------
@@ -997,29 +1370,219 @@ pub struct HumanoidFitSpec<'a> {
     pub out_glb: Option<(&'a Path, &'a str)>,
 }
 
-/// Optimize a 20-DoF articulated humanoid rig (6-DoF root placement + 14 joint angles) directly
-/// against `target` using Reynolds-Transport boundary-integral adjoints, optionally writing the
-/// resulting posed rigged `.glb` to `out_glb`.
-pub fn fit_humanoid_pose_adjoint(
-    cam: &AdjointCamera,
+/// Optional 4D Discrete Euler-Lagrange temporal coupling neighbors for a humanoid pose keyframe.
+#[derive(Clone, Copy, Debug, Default)]
+struct PoseTemporalAnchor {
+    prev: Option<[f64; POSE_N_PARAMS]>,
+    next: Option<[f64; POSE_N_PARAMS]>,
+    lambda_v: f64,
+    lambda_a: f64,
+}
+
+struct HumanoidSolveCtx<'a> {
+    base_scene: &'a CompiledScene,
+    local_mesh: &'a LocalMesh,
+    cam: &'a AdjointCamera,
+    clip_height: f64,
+}
+
+/// Core 20-DoF humanoid optimizer returning the raw parameter vector `[x, y, z, scale, rotY, rotX, 14 joints]`,
+/// before/after scores, and iteration count so both single-frame and 4D animated solvers share one engine.
+fn solve_humanoid_params(
+    ctx: &HumanoidSolveCtx<'_>,
     target: &TargetSdf,
-    spec: &HumanoidFitSpec<'_>,
-) -> Result<AdjointPoseResult> {
-    let clip_id = spec.clip_id;
-    let clip_height = spec.clip_height;
-    let init_place = (
-        spec.init_x,
-        spec.init_y,
-        spec.init_z,
-        spec.init_scale,
-        spec.init_rotate_y,
-    );
-    let init_preset = spec.init_preset;
-    let iterations = spec.iterations;
-    let out_glb = spec.out_glb;
-    let started = Instant::now();
+    init: [f64; POSE_N_PARAMS],
+    iterations: usize,
+    anchor: PoseTemporalAnchor,
+) -> ([f64; POSE_N_PARAMS], MaskScore, MaskScore, usize) {
+    let HumanoidSolveCtx {
+        base_scene,
+        local_mesh,
+        cam,
+        clip_height,
+    } = *ctx;
     let aspect = cam.aspect();
-    // Compile neutral T/bind humanoid skeleton once for fast in-memory FK skinning.
+    let eval_at = |p: &[f64; POSE_N_PARAMS]| -> ReynoldsEval {
+        let (w, j) = eval_humanoid_fk_and_jac(base_scene, local_mesh, clip_height, aspect, p);
+        eval_reynolds_adjoint(&w, &j, POSE_N_PARAMS, &local_mesh.triangles, cam, target)
+    };
+
+    let first = eval_at(&init);
+    let before = first.score;
+    let mut cur = init;
+    let mut best = cur;
+    let mut best_energy = first.energy;
+    let mut best_score = before;
+
+    let s0 = init[3].max(0.1);
+    let z0 = init[2].max(0.25);
+    let z_lo = (z0 * 0.45).max(0.15);
+    let z_hi = (z0 * 2.2).clamp(2.5, 14.0);
+    let s_lo = (s0 * 0.55).max(0.1);
+    let s_hi = (s0 * 1.9).clamp(1.2, 6.0);
+
+    let mut lrs = [0.0f64; POSE_N_PARAMS];
+    lrs[0] = 0.02;
+    lrs[1] = 0.02;
+    lrs[2] = 0.04;
+    lrs[3] = 0.025;
+    lrs[4] = 3.0;
+    lrs[5] = 1.5;
+    for slot in lrs.iter_mut().skip(6) {
+        *slot = 5.5;
+    }
+
+    let mut t_weights = [1.0 / 2500.0; POSE_N_PARAMS];
+    t_weights[0] = 1.0;
+    t_weights[1] = 1.0;
+    t_weights[2] = 0.4;
+    t_weights[3] = 0.8;
+    t_weights[4] = 1.0 / 1600.0;
+    t_weights[5] = 1.0 / 1600.0;
+
+    let mut m = [0.0f64; POSE_N_PARAMS];
+    let mut v = [0.0f64; POSE_N_PARAMS];
+    let (beta1, beta2, eps) = (0.85f64, 0.99f64, 1e-8f64);
+    let max_iter = iterations.clamp(8, 140);
+    let mut last = first;
+    let mut ran = 0usize;
+
+    for it in 1..=max_iter {
+        ran = it;
+        let decay = 1.0 / (1.0 + 0.025 * (it as f64));
+        let b1c = 1.0 - beta1.powi(it as i32);
+        let b2c = 1.0 - beta2.powi(it as i32);
+
+        let mut grad = [0.0f64; POSE_N_PARAMS];
+        grad.copy_from_slice(&last.grad[..POSE_N_PARAMS]);
+        // Gauge-parallel projection on (z, scale) + log-scale barrier.
+        let gz_norm = cur[2].hypot(cur[3]).max(1e-6);
+        let uz = cur[2] / gz_norm;
+        let us = cur[3] / gz_norm;
+        let g_par = grad[2] * uz + grad[3] * us;
+        grad[2] -= 0.85 * g_par * uz;
+        grad[3] -= 0.85 * g_par * us;
+        grad[3] += 0.025 * (cur[3] / s0).ln() / cur[3].max(0.05);
+        grad[5] += 0.00025 * cur[5];
+        for k in 6..POSE_N_PARAMS {
+            grad[k] += 1e-5 * cur[k];
+        }
+
+        // Optional 4D Discrete Euler-Lagrange velocity + acceleration coupling across keyframes.
+        if anchor.lambda_v > 0.0 {
+            if let Some(prev) = anchor.prev {
+                for k in 0..POSE_N_PARAMS {
+                    let diff = if k == 4 {
+                        wrap_deg(cur[k] - prev[k])
+                    } else {
+                        cur[k] - prev[k]
+                    };
+                    grad[k] += anchor.lambda_v * t_weights[k] * diff;
+                }
+            }
+            if let Some(next) = anchor.next {
+                for k in 0..POSE_N_PARAMS {
+                    let diff = if k == 4 {
+                        wrap_deg(cur[k] - next[k])
+                    } else {
+                        cur[k] - next[k]
+                    };
+                    grad[k] += anchor.lambda_v * t_weights[k] * diff;
+                }
+            }
+        }
+        if anchor.lambda_a > 0.0
+            && let (Some(prev), Some(next)) = (anchor.prev, anchor.next)
+        {
+            for k in 0..POSE_N_PARAMS {
+                let mid = if k == 4 {
+                    prev[k] + 0.5 * wrap_deg(next[k] - prev[k])
+                } else {
+                    0.5 * (prev[k] + next[k])
+                };
+                let accel = if k == 4 {
+                    wrap_deg(cur[k] - mid)
+                } else {
+                    cur[k] - mid
+                };
+                grad[k] += 4.0 * anchor.lambda_a * t_weights[k] * accel;
+            }
+        }
+
+        let mut cand = cur;
+        for k in 0..POSE_N_PARAMS {
+            let g = grad[k];
+            m[k] = beta1 * m[k] + (1.0 - beta1) * g;
+            v[k] = beta2 * v[k] + (1.0 - beta2) * g * g;
+            let step = lrs[k] * decay * (m[k] / b1c) / ((v[k] / b2c).sqrt() + eps);
+            cand[k] -= step;
+        }
+        cand[0] = cand[0].clamp(-2.0, 2.0);
+        cand[1] = cand[1].clamp(-1.5, 1.5);
+        cand[2] = cand[2].clamp(z_lo, z_hi);
+        cand[3] = cand[3].clamp(s_lo, s_hi);
+        cand[4] = wrap_deg(cand[4]);
+        cand[5] = cand[5].clamp(-25.0, 25.0);
+        for (di, &(_, _, lo_deg, hi_deg)) in POSE_DOFS.iter().enumerate() {
+            cand[6 + di] = cand[6 + di].clamp(lo_deg, hi_deg);
+        }
+
+        let ev = eval_at(&cand);
+        if ev.energy < best_energy - 1e-6
+            || (ev.energy <= best_energy + 1e-4 && ev.score.iou > best_score.iou + 1e-4)
+        {
+            best_energy = ev.energy;
+            best_score = ev.score;
+            best = cand;
+        }
+        cur = cand;
+        last = ev;
+        if best_score.iou > 0.95 && best_score.chamfer < 0.008 {
+            break;
+        }
+    }
+    (best, before, best_score, ran)
+}
+
+fn seed_humanoid_preset_angles(cur: &mut [f64; POSE_N_PARAMS], preset_name: Option<&str>) {
+    let Some(name) = preset_name else {
+        return;
+    };
+    match name.trim().to_ascii_lowercase().as_str() {
+        "sit" | "sitting" => {
+            cur[6 + 10] = -85.0;
+            cur[6 + 11] = 85.0;
+            cur[6 + 12] = -85.0;
+            cur[6 + 13] = 85.0;
+        }
+        "wave" | "gesture" | "talk" => {
+            cur[6 + 4] = -55.0;
+            cur[6 + 5] = 35.0;
+            cur[6 + 6] = -65.0;
+            cur[6 + 7] = -55.0;
+            cur[6 + 8] = -35.0;
+            cur[6 + 9] = -65.0;
+        }
+        "crouch" => {
+            cur[6] = 20.0;
+            cur[6 + 10] = -60.0;
+            cur[6 + 11] = 100.0;
+            cur[6 + 12] = -60.0;
+            cur[6 + 13] = 100.0;
+        }
+        "walk" => {
+            cur[6 + 4] = 20.0;
+            cur[6 + 7] = -20.0;
+            cur[6 + 10] = -18.0;
+            cur[6 + 11] = 15.0;
+            cur[6 + 12] = 18.0;
+            cur[6 + 13] = 10.0;
+        }
+        _ => {}
+    }
+}
+
+fn compile_neutral_humanoid() -> Result<(CompiledScene, LocalMesh)> {
     let base_spec = SynthSceneSpec {
         parts: vec![SynthPartSpec {
             name: "actor".to_owned(),
@@ -1042,135 +1605,125 @@ pub fn fit_humanoid_pose_adjoint(
     };
     let base_scene = compile_scene(&base_spec)?;
     let local_mesh = LocalMesh::from_compiled(&base_scene)?;
+    Ok((base_scene, local_mesh))
+}
+
+/// Gauge-initialize a 17-joint humanoid from a 2D silhouette mask, automatically accounting for
+/// right-censored bottom-cropped medium/close-up shots (e.g. waist-up desk presenter or thigh-up
+/// walker) via anthropometric width-to-height proportions so legs sit naturally off-screen instead
+/// of cramming a miniature full body into an upper-body crop.
+pub fn gauge_init_humanoid_from_mask(
+    mask: &BinaryMask,
+    cam: &AdjointCamera,
+    ground_y: f64,
+    clip_height: f64,
+) -> Result<(f64, f64, f64, f64)> {
+    let bbox = mask_bbox_norm(mask)
+        .ok_or_else(|| EngineError::msg("matte frame is empty (no foreground pixels)"))?;
+    let censor = BorderCensor::from_mask(mask);
+    let aspect = cam.aspect();
+    let fov = (0.5 * (cam.height as f64) / cam.focal_px)
+        .atan()
+        .to_degrees()
+        * 2.0;
+
+    if !censor.bottom {
+        return crate::analysis::synth::gauge_place_from_bbox(
+            bbox,
+            aspect,
+            fov,
+            ground_y,
+            clip_height,
+        );
+    }
+
+    // Bottom-cropped shot: measure torso/shoulder width in the upper 55% of the visible mask
+    // (avoiding spread hands at mid-torso) to estimate true full-body height in screen space.
+    let (w, h) = (mask.width, mask.height);
+    let vis_h = (bbox[3] - bbox[1]).max(0.08);
+    let vis_w_screen = (bbox[2] - bbox[0]) * aspect;
+    // Also estimate torso width around the upper-chest band (20%..45% down from top of head).
+    let y_chest_a = ((bbox[1] + 0.22 * vis_h) * h as f64).floor() as usize;
+    let y_chest_b = ((bbox[1] + 0.45 * vis_h) * h as f64).ceil() as usize;
+    let mut row_widths: Vec<f64> = Vec::new();
+    for y in y_chest_a.min(h)..y_chest_b.min(h) {
+        let mut rmin = usize::MAX;
+        let mut rmax = 0usize;
+        for x in 0..w {
+            if mask.fg[y * w + x] {
+                rmin = rmin.min(x);
+                rmax = rmax.max(x);
+            }
+        }
+        if rmin <= rmax {
+            row_widths.push(((rmax - rmin + 1) as f64 / w.max(1) as f64) * aspect);
+        }
+    }
+    let torso_w = if row_widths.is_empty() {
+        vis_w_screen
+    } else {
+        row_widths.sort_by(|a, b| a.total_cmp(b));
+        row_widths[row_widths.len() / 2]
+    };
+    // Standing humanoid shoulder/torso width is ~0.27 of full standing height (1.75m).
+    // Waist-up crop -> ratio ~1.9-2.2x vis_h; thigh-up crop -> ratio ~1.3-1.5x vis_h.
+    let est_full_h = (torso_w / 0.28).clamp(vis_h * 1.28, vis_h * 2.25);
+    let cx = 0.5 * (bbox[0] + bbox[2]);
+    let cy_full = bbox[1] + 0.5 * est_full_h;
+
+    let half_tan = (0.5 * fov.to_radians()).tan().max(1e-4);
+    let z = 1.65; // clean medium-shot camera depth in front of camera (+Z)
+    let world_full_h = est_full_h * (2.0 * z * half_tan);
+    let scale = (world_full_h / clip_height.max(1e-4)).clamp(0.15, 6.0);
+    // Kerf projection: u_norm = 0.5 + x_world / (2*z*tan*aspect) => x_clip = (cx - 0.5) * 2*z*tan
+    // y_world = (cy_full - 0.5) * 2*z*tan
+    let x_clip = (cx - 0.5) * (2.0 * z * half_tan);
+    let y_clip = (cy_full - 0.5) * (2.0 * z * half_tan);
+    Ok((x_clip, y_clip, z, scale))
+}
+
+/// Optimize a 20-DoF articulated humanoid rig (6-DoF root placement + 14 joint angles) directly
+/// against `target` using Reynolds-Transport boundary-integral adjoints, optionally writing the
+/// resulting posed rigged `.glb` to `out_glb`.
+pub fn fit_humanoid_pose_adjoint(
+    cam: &AdjointCamera,
+    target: &TargetSdf,
+    spec: &HumanoidFitSpec<'_>,
+) -> Result<AdjointPoseResult> {
+    let clip_id = spec.clip_id;
+    let clip_height = spec.clip_height;
+    let started = Instant::now();
+    let aspect = cam.aspect();
+    let (base_scene, local_mesh) = compile_neutral_humanoid()?;
 
     let mut cur = [0.0f64; POSE_N_PARAMS];
-    cur[0] = init_place.0;
-    cur[1] = init_place.1;
-    cur[2] = init_place.2;
-    cur[3] = init_place.3.max(0.1);
-    cur[4] = init_place.4;
+    cur[0] = spec.init_x;
+    cur[1] = spec.init_y;
+    cur[2] = spec.init_z;
+    cur[3] = spec.init_scale.max(0.1);
+    cur[4] = spec.init_rotate_y;
     cur[5] = 0.0;
+    seed_humanoid_preset_angles(&mut cur, spec.init_preset);
 
-    // Seed initial angles from optional preset if named.
-    if let Some(preset_name) = init_preset {
-        let seeded_spec = SynthSceneSpec {
-            parts: vec![SynthPartSpec {
-                name: "seed".to_owned(),
-                shape: PartShape::Humanoid {
-                    height: Some(1.75),
-                    build: Some(1.0),
-                    preset: Some(preset_name.to_owned()),
-                    pose: BTreeMap::new(),
-                    keyframes: Vec::new(),
-                },
-                pos: [0.0; 3],
-                rot: [0.0; 3],
-                scale: [1.0; 3],
-                color: None,
-                parent: None,
-                contact: None,
-            }],
-            ground_base: true,
-            center_xz: true,
-        };
-        let _ = seeded_spec; // preset hints can also be set via joint priors below
-        match preset_name.trim().to_ascii_lowercase().as_str() {
-            "sit" | "sitting" => {
-                cur[6 + 10] = -85.0;
-                cur[6 + 11] = 85.0;
-                cur[6 + 12] = -85.0;
-                cur[6 + 13] = 85.0;
-            }
-            "wave" => {
-                cur[6 + 7] = -135.0;
-                cur[6 + 8] = -25.0;
-                cur[6 + 9] = -30.0;
-            }
-            "crouch" => {
-                cur[6] = 20.0;
-                cur[6 + 10] = -60.0;
-                cur[6 + 11] = 100.0;
-                cur[6 + 12] = -60.0;
-                cur[6 + 13] = 100.0;
-            }
-            _ => {}
-        }
-    }
-
-    let eval_at = |p: &[f64; POSE_N_PARAMS]| -> ReynoldsEval {
-        let (w, j) = eval_humanoid_fk_and_jac(&base_scene, &local_mesh, clip_height, aspect, p);
-        eval_reynolds_adjoint(&w, &j, POSE_N_PARAMS, &local_mesh.triangles, cam, target)
+    let solve_ctx = HumanoidSolveCtx {
+        base_scene: &base_scene,
+        local_mesh: &local_mesh,
+        cam,
+        clip_height,
     };
-
-    let first = eval_at(&cur);
-    let before = first.score;
-    let mut best = cur;
-    let mut best_energy = first.energy;
-    let mut best_score = before;
-
-    let mut lrs = [0.0f64; POSE_N_PARAMS];
-    lrs[0] = 0.02;
-    lrs[1] = 0.02;
-    lrs[2] = 0.05;
-    lrs[3] = 0.03;
-    lrs[4] = 3.0;
-    lrs[5] = 1.5;
-    for slot in lrs.iter_mut().skip(6) {
-        *slot = 5.0;
-    }
-
-    let mut m = [0.0f64; POSE_N_PARAMS];
-    let mut v = [0.0f64; POSE_N_PARAMS];
-    let (beta1, beta2, eps) = (0.85f64, 0.99f64, 1e-8f64);
-    let max_iter = iterations.clamp(10, 140);
-    let mut last = first;
-    let mut ran = 0usize;
-
-    for it in 1..=max_iter {
-        ran = it;
-        let decay = 1.0 / (1.0 + 0.025 * (it as f64));
-        let b1c = 1.0 - beta1.powi(it as i32);
-        let b2c = 1.0 - beta2.powi(it as i32);
-
-        let mut cand = cur;
-        for k in 0..POSE_N_PARAMS {
-            // Mild L2 pose prior keeps unconstrained joints neutral.
-            let reg = if k >= 6 { 1e-5 * cur[k] } else { 0.0 };
-            let g = last.grad[k] + reg;
-            m[k] = beta1 * m[k] + (1.0 - beta1) * g;
-            v[k] = beta2 * v[k] + (1.0 - beta2) * g * g;
-            let step = lrs[k] * decay * (m[k] / b1c) / ((v[k] / b2c).sqrt() + eps);
-            cand[k] -= step;
-        }
-        cand[0] = cand[0].clamp(-2.0, 2.0);
-        cand[1] = cand[1].clamp(-1.5, 1.5);
-        cand[2] = cand[2].clamp(-0.5, 18.0);
-        cand[3] = cand[3].clamp(0.1, 10.0);
-        cand[5] = cand[5].clamp(-35.0, 35.0);
-        for (di, &(_, _, lo_deg, hi_deg)) in POSE_DOFS.iter().enumerate() {
-            cand[6 + di] = cand[6 + di].clamp(lo_deg, hi_deg);
-        }
-
-        let ev = eval_at(&cand);
-        if ev.energy < best_energy - 1e-6
-            || (ev.energy <= best_energy + 1e-4 && ev.score.iou > best_score.iou + 1e-4)
-        {
-            best_energy = ev.energy;
-            best_score = ev.score;
-            best = cand;
-        }
-        cur = cand;
-        last = ev;
-        if best_score.iou > 0.95 && best_score.chamfer < 0.008 {
-            break;
-        }
-    }
+    let (best, before, best_score, ran) = solve_humanoid_params(
+        &solve_ctx,
+        target,
+        cur,
+        spec.iterations,
+        PoseTemporalAnchor::default(),
+    );
 
     let pose = pose_map_from_params(&best);
     // Compute exact posed rest bounding box to compensate `kerf-compose`'s `mesh::fit`
     // recentering/height-normalization so the exported `.glb` lands pixel-exact on `after`.
     let (mut exp_x, mut exp_y, mut exp_z, mut exp_scale) = (best[0], best[1], best[2], best[3]);
-    let written_rel = if let Some((out_path, rel_label)) = out_glb {
+    let written_rel = if let Some((out_path, rel_label)) = spec.out_glb {
         let final_spec = SynthSceneSpec {
             parts: vec![SynthPartSpec {
                 name: clip_id.to_owned(),
@@ -1192,10 +1745,8 @@ pub fn fit_humanoid_pose_adjoint(
             center_xz: false,
         };
         let (final_scene, _) = write_synth_glb(&final_spec, out_path, rel_label)?;
-        // Evaluate actual skinned rest vertices to find the posed bounding box `kerf-compose` sees.
         let (posed_world, _) =
             eval_humanoid_fk_and_jac(&base_scene, &local_mesh, clip_height, aspect, &best);
-        let base_tall = (base_scene.bounds_max[1] - base_scene.bounds_min[1]).max(1e-6);
         let (mut plo, mut phi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         for p in &posed_world {
             for ax in 0..3 {
@@ -1204,13 +1755,11 @@ pub fn fit_humanoid_pose_adjoint(
             }
         }
         let _ = final_scene;
-        // World bbox center & height of the fitted humanoid in Kerf world coordinates.
         let world_h = (phi[1] - plo[1]).max(1e-4);
         exp_x = 0.5 * (plo[0] + phi[0]) / aspect.max(1e-6);
         exp_y = 0.5 * (plo[1] + phi[1]);
         exp_z = 0.5 * (plo[2] + phi[2]);
         exp_scale = (world_h / clip_height.max(1e-4)).clamp(0.05, 12.0);
-        let _ = base_tall;
         Some(rel_label.to_owned())
     } else {
         None
@@ -1551,8 +2100,9 @@ pub struct VideoPoseFitSpec<'a> {
     pub out_glb: Option<(&'a Path, &'a str)>,
 }
 
-/// Gauge-initialize from the matte's 2D silhouette box and solve a 20-DoF articulated humanoid
-/// pose via Reynolds-Transport adjoint gradients, writing the fitted rigged `.glb`.
+/// Gauge-initialize from the matte's 2D silhouette box (accounting for right-censored medium/close-up
+/// crops) and solve a 20-DoF articulated humanoid pose via Reynolds-Transport adjoint gradients,
+/// writing the fitted rigged `.glb`.
 pub fn fit_humanoid_pose_adjoint_video(
     project: &kerf_model::Project,
     sequence: Option<&str>,
@@ -1560,17 +2110,9 @@ pub fn fit_humanoid_pose_adjoint_video(
 ) -> Result<AdjointPoseResult> {
     let (cam, fw, fh, fps) = sequence_camera_and_size(project, sequence, spec.at)?;
     let mask = load_matte_mask_at(spec.matte_path, fw, fh, fps, spec.at.seconds())?;
-    let bbox = mask_bbox_norm(&mask)
-        .ok_or_else(|| EngineError::msg("matte frame is empty (no foreground pixels)"))?;
     let clip_height = 0.55;
-    let fov = (0.5 * (fh as f64) / cam.focal_px).atan().to_degrees() * 2.0;
-    let (ix, iy, iz, iscale) = crate::analysis::synth::gauge_place_from_bbox(
-        bbox,
-        cam.aspect(),
-        fov,
-        spec.ground_y,
-        clip_height,
-    )?;
+    let (ix, iy, iz, iscale) =
+        gauge_init_humanoid_from_mask(&mask, &cam, spec.ground_y, clip_height)?;
     let target = TargetSdf::from_mask(&mask);
     fit_humanoid_pose_adjoint(
         &cam,
@@ -1588,4 +2130,1123 @@ pub fn fit_humanoid_pose_adjoint_video(
             out_glb: spec.out_glb,
         },
     )
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Model Direct Video Extraction (Temporal-Median Motion Carving + Edge-DT)
+// & 4D Discrete Euler-Lagrange Multi-Keyframe Adjoint Solvers
+// ---------------------------------------------------------------------------
+
+/// Source of 2D observations for 4D zero-model video fitting: either a pre-rendered matte file OR
+/// direct zero-model tracking on the raw sequence video using VLM `box`/`inside`/`outside` hints.
+#[derive(Clone, Debug)]
+pub enum VideoTargetSource<'a> {
+    Matte(&'a Path),
+    DirectBox {
+        bbox: [f64; 4],
+        inside: &'a [[f64; 2]],
+        outside: &'a [[f64; 2]],
+    },
+}
+
+/// Extracted per-keyframe target field + diagnostics from zero-model video observation.
+struct KeyframeObservation {
+    at: kerf_model::Time,
+    target: TargetSdf,
+}
+
+fn downsample_rgba_nearest(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    let mut out = vec![0u8; dw * dh * 4];
+    for y in 0..dh {
+        let sy = ((y * sh) / dh.max(1)).min(sh.saturating_sub(1));
+        for x in 0..dw {
+            let sx = ((x * sw) / dw.max(1)).min(sw.saturating_sub(1));
+            let s = (sy * sw + sx) * 4;
+            let d = (y * dw + x) * 4;
+            if s + 3 < src.len() {
+                out[d..d + 4].copy_from_slice(&src[s..s + 4]);
+            }
+        }
+    }
+    out
+}
+
+/// Detect whether the sequence camera is stationary (`border_mad < 5.5`) and, when interior
+/// subject motion is present (e.g. a live-action presenter waving hands against a dark studio),
+/// compute per-pixel temporal median background and clip-max motion envelope (zero ML).
+fn compute_static_motion_envelope(
+    decoded: &[(usize, usize, Vec<u8>)],
+    bbox: [f64; 4],
+) -> Option<(f64, Vec<f64>, Vec<Vec<f64>>)> {
+    if decoded.len() < 4 {
+        return None;
+    }
+    let (w, h, _) = &decoded[0];
+    let (w, h) = (*w, *h);
+    let n = decoded.len();
+    let sample_step = (n / 12).max(1);
+    let sample_ids: Vec<usize> = (0..n).step_by(sample_step).collect();
+    let sn = sample_ids.len();
+    if sn < 3 {
+        return None;
+    }
+
+    // Per-pixel temporal median over sampled frames.
+    let mut med = vec![0u8; w * h * 3];
+    let mut vals_r = Vec::with_capacity(sn);
+    let mut vals_g = Vec::with_capacity(sn);
+    let mut vals_b = Vec::with_capacity(sn);
+    for i in 0..(w * h) {
+        vals_r.clear();
+        vals_g.clear();
+        vals_b.clear();
+        let off = i * 4;
+        for &si in &sample_ids {
+            let rgba = &decoded[si].2;
+            vals_r.push(rgba[off]);
+            vals_g.push(rgba[off + 1]);
+            vals_b.push(rgba[off + 2]);
+        }
+        vals_r.sort_unstable();
+        vals_g.sort_unstable();
+        vals_b.sort_unstable();
+        let m = sn / 2;
+        med[i * 3] = vals_r[m];
+        med[i * 3 + 1] = vals_g[m];
+        med[i * 3 + 2] = vals_b[m];
+    }
+
+    // Measure camera stationarity on outer 8% border pixels strictly OUTSIDE `bbox`.
+    let bx0 = (bbox[0] * w as f64).floor() as usize;
+    let by0 = (bbox[1] * h as f64).floor() as usize;
+    let bx1 = (bbox[2] * w as f64).ceil() as usize;
+    let by1 = (bbox[3] * h as f64).ceil() as usize;
+    let margin_x = (w / 12).max(4);
+    let margin_y = (h / 12).max(4);
+    let mut border_sum = 0.0f64;
+    let mut border_cnt = 0usize;
+    for y in (0..h).step_by(2) {
+        for x in (0..w).step_by(2) {
+            let on_border = x < margin_x || x + margin_x >= w || y < margin_y || y + margin_y >= h;
+            let in_box = x >= bx0 && x <= bx1 && y >= by0 && y <= by1;
+            if !on_border || in_box {
+                continue;
+            }
+            let p = y * w + x;
+            let mr = f64::from(med[p * 3]);
+            let mg = f64::from(med[p * 3 + 1]);
+            let mb = f64::from(med[p * 3 + 2]);
+            for &si in &sample_ids {
+                let rgba = &decoded[si].2;
+                let off = p * 4;
+                let d = ((f64::from(rgba[off]) - mr).abs()
+                    + (f64::from(rgba[off + 1]) - mg).abs()
+                    + (f64::from(rgba[off + 2]) - mb).abs())
+                    / 3.0;
+                border_sum += d;
+                border_cnt += 1;
+            }
+        }
+    }
+    if border_cnt < 32 {
+        return None;
+    }
+    let border_mad = border_sum / border_cnt as f64;
+    if border_mad >= 5.5 {
+        return None;
+    }
+
+    // Compute per-frame motion map and clip-max motion envelope.
+    let mut env = vec![0.0f64; w * h];
+    let mut per_frame = Vec::with_capacity(n);
+    for (_, _, rgba) in decoded {
+        let mut dm = vec![0.0f64; w * h];
+        for i in 0..(w * h) {
+            let off = i * 4;
+            let d = ((f64::from(rgba[off]) - f64::from(med[i * 3])).abs()
+                + (f64::from(rgba[off + 1]) - f64::from(med[i * 3 + 1])).abs()
+                + (f64::from(rgba[off + 2]) - f64::from(med[i * 3 + 2])).abs())
+                / 3.0;
+            dm[i] = d;
+            if d > env[i] {
+                env[i] = d;
+            }
+        }
+        per_frame.push(dm);
+    }
+
+    // Check if the interior of `bbox` actually moved meaningfully (otherwise static scene).
+    let mut roi_vals: Vec<f64> = Vec::new();
+    for y in by0.min(h)..by1.min(h) {
+        for x in bx0.min(w)..bx1.min(w) {
+            roi_vals.push(env[y * w + x]);
+        }
+    }
+    if roi_vals.len() < 16 {
+        return None;
+    }
+    roi_vals.sort_by(|a, b| a.total_cmp(b));
+    let p95 = roi_vals[(roi_vals.len() * 95) / 100];
+    if p95 < 14.0 {
+        return None;
+    }
+    Some((border_mad, env, per_frame))
+}
+
+/// Carve out static background pockets that GrabCut swallowed inside `mask` on a static-camera
+/// shot by flood-filling from the outer boundary of `bbox` through low-motion pixels (`env < 8.5`).
+fn carve_static_background_pockets(
+    mask: &mut BinaryMask,
+    env: &[f64],
+    env_w: usize,
+    env_h: usize,
+    bbox: [f64; 4],
+) {
+    let (w, h) = (mask.width, mask.height);
+    if w == 0 || h == 0 || env.len() < env_w * env_h {
+        return;
+    }
+    // Sample `env` at `(x, y)` in mask space (3x3 max filter to avoid punching holes inside skin).
+    let mut low_motion = vec![false; w * h];
+    for y in 0..h {
+        let ey = ((y * env_h) / h).min(env_h - 1);
+        for x in 0..w {
+            let ex = ((x * env_w) / w).min(env_w - 1);
+            let mut m = 0.0f64;
+            for dy in -1isize..=1 {
+                let yy = (ey as isize + dy).clamp(0, env_h as isize - 1) as usize;
+                for dx in -1isize..=1 {
+                    let xx = (ex as isize + dx).clamp(0, env_w as isize - 1) as usize;
+                    m = m.max(env[yy * env_w + xx]);
+                }
+            }
+            low_motion[y * w + x] = m < 6.0;
+        }
+    }
+    let bx0 = ((bbox[0] * w as f64).floor() as usize).min(w.saturating_sub(1));
+    let by0 = ((bbox[1] * h as f64).floor() as usize).min(h.saturating_sub(1));
+    let bx1 = ((bbox[2] * w as f64).ceil() as usize).min(w.saturating_sub(1));
+    let by1 = ((bbox[3] * h as f64).ceil() as usize).min(h.saturating_sub(1));
+
+    // Seed flood-fill from pixels outside `mask` or on the top/left/right edges of `bbox`
+    // (NOT the bottom edge if bottom-cropped, so stationary dark suit torso is preserved!).
+    let mut visited = vec![false; w * h];
+    let mut queue = std::collections::VecDeque::new();
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            let on_top_sides = (y == by0 && x >= bx0 && x <= bx1)
+                || ((x == bx0 || x == bx1) && y >= by0 && y <= by1);
+            if !mask.fg[idx] || (on_top_sides && low_motion[idx]) {
+                visited[idx] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+    while let Some((x, y)) = queue.pop_front() {
+        for (nx, ny) in [
+            (x.wrapping_sub(1), y),
+            (x + 1, y),
+            (x, y.wrapping_sub(1)),
+            (x, y + 1),
+        ] {
+            if nx >= w || ny >= h {
+                continue;
+            }
+            let nidx = ny * w + nx;
+            if visited[nidx] {
+                continue;
+            }
+            // Only carve into mask pixels that sit in static low-motion zones (leaving moving
+            // arms, head, and the central torso core intact).
+            if mask.fg[nidx] && low_motion[nidx] {
+                visited[nidx] = true;
+                queue.push_back((nx, ny));
+            }
+        }
+    }
+    let before_fg = mask.fg.iter().filter(|&&b| b).count();
+    let mut candidate = mask.fg.clone();
+    for i in 0..(w * h) {
+        if visited[i] {
+            candidate[i] = false;
+        }
+    }
+    let after_fg = candidate.iter().filter(|&&b| b).count();
+    // Safety guard: never wipe out more than 65% of the foreground (keeps stationary lower torso).
+    if after_fg * 100 >= before_fg * 35 && after_fg >= 32 {
+        mask.fg = candidate;
+    }
+}
+
+struct ExtractTargetsSpec<'a> {
+    sequence: Option<&'a str>,
+    source: &'a VideoTargetSource<'a>,
+    from: kerf_model::Time,
+    to: kerf_model::Time,
+    keyframe_count: usize,
+    fit_size: (u32, u32),
+}
+
+/// Extract aligned multi-keyframe `(Time, TargetSdf)` observations directly from raw sequence
+/// video (zero ML models) or from a pre-rendered matte file.
+fn extract_zero_model_targets(
+    project: &kerf_model::Project,
+    spec: &ExtractTargetsSpec<'_>,
+) -> Result<(Vec<KeyframeObservation>, bool, usize)> {
+    let ExtractTargetsSpec {
+        sequence,
+        source,
+        from,
+        to,
+        keyframe_count,
+        fit_size: (fit_w, fit_h),
+    } = *spec;
+    let seq = crate::program::program_sequence(project, sequence)?;
+    let fps = crate::analysis::proxy::sequence_fps(seq.rate);
+    let dur = seq.duration();
+    let frame_dur = seq.rate.frame_duration();
+    // Clamp to the last valid frame (`dur - frame_dur`) so `to="24f"` on a 24-frame sequence
+    // samples frame 23 instead of a black past-the-end frame.
+    let last_valid = if dur > frame_dur {
+        kerf_model::Time::from_flicks(dur.flicks() - frame_dur.flicks())
+    } else {
+        kerf_model::Time::ZERO
+    };
+    let t_start = from.max(kerf_model::Time::ZERO).min(last_valid);
+    let t_end = to.max(t_start).min(last_valid);
+    let k_count = if (t_end.seconds() - t_start.seconds()).abs() < 1e-4 {
+        1
+    } else {
+        keyframe_count.clamp(1, 16)
+    };
+    let mut kf_times = Vec::with_capacity(k_count);
+    for i in 0..k_count {
+        let frac = if k_count == 1 {
+            0.0
+        } else {
+            i as f64 / (k_count - 1) as f64
+        };
+        let secs = t_start.seconds() + frac * (t_end.seconds() - t_start.seconds());
+        kf_times.push(kerf_model::Time::from_seconds(secs).unwrap_or(t_start));
+    }
+
+    match source {
+        VideoTargetSource::Matte(matte_path) => {
+            let drawer = crate::render::still::drawer(project, Some(seq.id.as_str())).ok();
+            let scale = (f64::from(fit_w) / f64::from(seq.width.max(1))).min(1.0);
+            let mut obs = Vec::with_capacity(k_count);
+            for &at in &kf_times {
+                let mask = load_matte_mask_at(matte_path, fit_w, fit_h, fps, at.seconds())?;
+                let target = if let Some(ref d) = drawer {
+                    let fr = d.frame(at, scale);
+                    let rgb = downsample_rgba_nearest(
+                        &fr.rgba,
+                        fr.width as usize,
+                        fr.height as usize,
+                        fit_w as usize,
+                        fit_h as usize,
+                    );
+                    TargetSdf::from_mask_and_rgba(&mask, &rgb, 0.25)
+                } else {
+                    TargetSdf::from_mask(&mask)
+                };
+                obs.push(KeyframeObservation { at, target });
+            }
+            Ok((obs, false, 0))
+        }
+        VideoTargetSource::DirectBox {
+            bbox,
+            inside,
+            outside,
+        } => {
+            // Decode frames ONCE at fast 320px analysis width (~8x faster than full-HD autoBlock).
+            let rate = seq.rate;
+            let frame_ticks = rate.frame_duration().flicks().max(1);
+            let f0 = t_start.flicks().div_euclid(frame_ticks).max(0);
+            let f1 = t_end.flicks().div_euclid(frame_ticks).max(f0);
+            let total_span = (f1 - f0 + 1).clamp(1, 64) as usize;
+            let stride = ((total_span as f64) / 20.0).ceil().max(1.0) as usize;
+            let scale = (320.0 / f64::from(seq.width.max(1))).min(1.0);
+            let drawer = crate::render::still::drawer(project, Some(seq.id.as_str()))?;
+
+            let mut frame_times = Vec::new();
+            let mut decoded: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+            let mut idx = 0usize;
+            while idx < total_span {
+                let at = rate.time_of(f0 + idx as i64).min(last_valid);
+                let fr = drawer.frame(at, scale);
+                frame_times.push(at);
+                decoded.push((fr.width as usize, fr.height as usize, fr.rgba));
+                idx += stride;
+            }
+            if frame_times.last().is_some_and(|&lt| lt < t_end) && total_span > 1 {
+                let fr = drawer.frame(t_end, scale);
+                frame_times.push(t_end);
+                decoded.push((fr.width as usize, fr.height as usize, fr.rgba));
+            }
+
+            // Detect stationary camera + temporal-median motion envelope (zero ML!).
+            let motion_env = compute_static_motion_envelope(&decoded, *bbox);
+            let mut hints = kerf_track::Hints {
+                bbox: Some(*bbox),
+                inside: inside.to_vec(),
+                outside: outside.to_vec(),
+            };
+            let used_motion_carving = if let Some((_, ref env, _)) = motion_env {
+                let (dw, dh, _) = &decoded[0];
+                let (dw, dh) = (*dw, *dh);
+                // Seed up to 4 high-motion inside points & 4 static upper-corner outside points
+                // when the user did not supply manual strokes.
+                if hints.inside.is_empty() {
+                    let bx0 = (bbox[0] * dw as f64).floor() as usize;
+                    let by0 = (bbox[1] * dh as f64).floor() as usize;
+                    let bx1 = (bbox[2] * dw as f64).ceil() as usize;
+                    let by1 = (bbox[3] * dh as f64).ceil() as usize;
+                    for band in 0..4usize {
+                        let y_a = by0 + (by1.saturating_sub(by0)) * band / 4;
+                        let y_b = by0 + (by1.saturating_sub(by0)) * (band + 1) / 4;
+                        let mut best = (0.0f64, 0usize, 0usize);
+                        for y in y_a.min(dh)..y_b.min(dh) {
+                            for x in bx0.min(dw)..bx1.min(dw) {
+                                let v = env[y * dw + x];
+                                if v > best.0 {
+                                    best = (v, x, y);
+                                }
+                            }
+                        }
+                        if best.0 > 24.0 {
+                            hints.inside.push([
+                                (best.1 as f64 + 0.5) / dw as f64,
+                                (best.2 as f64 + 0.5) / dh as f64,
+                            ]);
+                        }
+                    }
+                }
+                if hints.outside.is_empty() {
+                    let bx0 = (bbox[0] * dw as f64).floor() as usize;
+                    let by0 = (bbox[1] * dh as f64).floor() as usize;
+                    let bx1 = (bbox[2] * dw as f64).ceil() as usize;
+                    let by_mid = by0 + ((bbox[3] - bbox[1]) * 0.45 * dh as f64) as usize;
+                    for (cx0, cx1) in [
+                        (bx0, bx0 + ((bx1 - bx0) / 4).max(2)),
+                        (bx1.saturating_sub(((bx1 - bx0) / 4).max(2)), bx1),
+                    ] {
+                        let mut quiet = (f64::INFINITY, 0usize, 0usize);
+                        for y in by0.min(dh)..by_mid.min(dh) {
+                            for x in cx0.min(dw)..cx1.min(dw) {
+                                let v = env[y * dw + x];
+                                if v < quiet.0 {
+                                    quiet = (v, x, y);
+                                }
+                            }
+                        }
+                        if quiet.0 < 6.0 {
+                            hints.outside.push([
+                                (quiet.1 as f64 + 0.5) / dw as f64,
+                                (quiet.2 as f64 + 0.5) / dh as f64,
+                            ]);
+                        }
+                    }
+                }
+                true
+            } else {
+                false
+            };
+
+            let (followed, recoveries) = follow_with_recovery(&decoded, &hints);
+            if followed.outlines.is_empty() {
+                return Err(EngineError::msg(
+                    "zero-model direct tracker could not segment subject in `box`; adjust `box` or add `inside`/`outside` points",
+                ));
+            }
+
+            let mut obs = Vec::with_capacity(k_count);
+            for &at in &kf_times {
+                // Find nearest decoded sample index to `at`.
+                let mut best_i = 0usize;
+                let mut best_dt = f64::INFINITY;
+                for (i, &ft) in frame_times.iter().enumerate() {
+                    let dt = (ft.seconds() - at.seconds()).abs();
+                    if dt < best_dt {
+                        best_dt = dt;
+                        best_i = i;
+                    }
+                }
+                let oi = best_i.min(followed.outlines.len() - 1);
+                let mut mask =
+                    rasterize_outline_mask(fit_w as usize, fit_h as usize, &followed.outlines[oi]);
+                if let Some((_, ref env, _)) = motion_env {
+                    let (dw, dh, _) = &decoded[0];
+                    carve_static_background_pockets(&mut mask, env, *dw, *dh, *bbox);
+                }
+                let (dw, dh, ref rgba) = decoded[best_i];
+                let fit_rgba =
+                    downsample_rgba_nearest(rgba, dw, dh, fit_w as usize, fit_h as usize);
+                let target = TargetSdf::from_mask_and_rgba(&mask, &fit_rgba, 0.25);
+                obs.push(KeyframeObservation { at, target });
+            }
+            Ok((obs, used_motion_carving, recoveries))
+        }
+    }
+}
+
+/// Parameters for 4D Discrete Euler-Lagrange rigid video fitting (supports single-frame or
+/// multi-keyframe trajectories, from either a `matte` or direct raw-video `box`).
+pub struct ClipRigid4dSpec<'a> {
+    pub clip_id: &'a str,
+    pub source: VideoTargetSource<'a>,
+    pub from: kerf_model::Time,
+    pub to: kerf_model::Time,
+    pub keyframes: usize,
+    pub allow_tilt_roll: bool,
+    pub iterations: usize,
+}
+
+/// One solved rigid pose keyframe in a 4D trajectory.
+#[derive(Clone, Debug)]
+pub struct RigidKeyframeResult {
+    pub at_secs: f64,
+    pub pose: RigidPose7,
+    pub before: MaskScore,
+    pub after: MaskScore,
+}
+
+/// Result of 4D Discrete Euler-Lagrange rigid trajectory fitting.
+#[derive(Clone, Debug)]
+pub struct AdjointRigid4dResult {
+    pub keyframes: Vec<RigidKeyframeResult>,
+    pub mean_before_iou: f64,
+    pub mean_after_iou: f64,
+    pub mean_after_chamfer: f64,
+    pub motion_carved: bool,
+    pub recoveries: usize,
+    pub elapsed_ms: u64,
+    pub script: String,
+}
+
+/// Fit an existing `gen=mesh@1` clip across 1..=16 keyframes using zero-model direct tracking (or
+/// matte) + Reynolds-Transport 7-DoF adjoints coupled by 4D Discrete Euler-Lagrange action
+/// regularization (`velocity` + `acceleration`). Emits a ready-to-run keyframed Kerf edit script.
+pub fn fit_clip_rigid_4d(
+    project: &kerf_model::Project,
+    sequence: Option<&str>,
+    spec: &ClipRigid4dSpec<'_>,
+) -> Result<AdjointRigid4dResult> {
+    let started = Instant::now();
+    let seq = crate::program::program_sequence(project, sequence)?;
+    let clip = seq
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .find(|c| c.id.as_str() == spec.clip_id)
+        .ok_or_else(|| {
+            EngineError::msg(format!(
+                "clip `{}` not found in sequence `{}`",
+                spec.clip_id, seq.id
+            ))
+        })?;
+    let (cam, fw, fh, _fps) = sequence_camera_and_size(project, sequence, spec.from)?;
+    let (obs, motion_carved, recoveries) = extract_zero_model_targets(
+        project,
+        &ExtractTargetsSpec {
+            sequence,
+            source: &spec.source,
+            from: spec.from,
+            to: spec.to,
+            keyframe_count: spec.keyframes,
+            fit_size: (fw, fh),
+        },
+    )?;
+
+    let t = clip.time_at(spec.from);
+    let prop_num = |name: &str, default: f64| {
+        clip.props
+            .get(name)
+            .and_then(|p| p.value_at(t).as_number())
+            .unwrap_or(default)
+    };
+    let (clip_height, local_mesh) = match &clip.content {
+        kerf_model::Content::Generator { fx, params, .. } if fx == "mesh" => {
+            let h = params
+                .get("height")
+                .and_then(|p| p.value_at(t).as_number())
+                .unwrap_or(0.5)
+                .max(0.05);
+            let val_text = |v: kerf_model::Value| match v {
+                kerf_model::Value::Text(s) | kerf_model::Value::Enum(s) => Some(s),
+                _ => None,
+            };
+            let file_path = params
+                .get("file")
+                .and_then(|p| val_text(p.value_at(t)))
+                .filter(|s| !s.is_empty());
+            let mesh = if let Some(fp) = file_path {
+                let (pts, idx) = crate::analysis::synth::read_glb_geometry(Path::new(&fp))?;
+                local_mesh_from_gltf_tris(&pts, &idx)?
+            } else {
+                let w = params
+                    .get("width")
+                    .and_then(|p| p.value_at(t).as_number())
+                    .unwrap_or(h)
+                    .max(0.05);
+                let l = params
+                    .get("length")
+                    .and_then(|p| p.value_at(t).as_number())
+                    .unwrap_or(h)
+                    .max(0.05);
+                let kind = params
+                    .get("kind")
+                    .and_then(|p| val_text(p.value_at(t)))
+                    .unwrap_or_else(|| "box".to_owned());
+                let shape = match kind.as_str() {
+                    "ball" => PartShape::Sphere {
+                        radius: None,
+                        size: Some([w, h, l]),
+                        segments: Some(16),
+                    },
+                    "cylinder" => PartShape::Cylinder {
+                        radius: Some(0.5 * w),
+                        radius_top: None,
+                        radius_bottom: None,
+                        height: h,
+                        segments: Some(16),
+                    },
+                    "human" => PartShape::Humanoid {
+                        height: Some(h),
+                        build: Some(1.0),
+                        preset: Some("stand".to_owned()),
+                        pose: BTreeMap::new(),
+                        keyframes: Vec::new(),
+                    },
+                    _ => PartShape::Box {
+                        size: [w, h, l],
+                        bevel: 0.0,
+                    },
+                };
+                let sc = compile_scene(&SynthSceneSpec {
+                    parts: vec![SynthPartSpec {
+                        name: "proxy".to_owned(),
+                        shape,
+                        pos: [0.0; 3],
+                        rot: [0.0; 3],
+                        scale: [1.0; 3],
+                        color: None,
+                        parent: None,
+                        contact: None,
+                    }],
+                    ground_base: true,
+                    center_xz: true,
+                })?;
+                LocalMesh::from_compiled(&sc)?
+            };
+            (h, mesh)
+        }
+        _ => {
+            return Err(EngineError::msg(format!(
+                "clip `{}` is not a `gen=mesh@1` clip",
+                spec.clip_id
+            )));
+        }
+    };
+
+    let init0 = RigidPose7 {
+        x: prop_num("x", 0.0),
+        y: prop_num("y", 0.0),
+        z: prop_num("z", 1.8).max(0.25),
+        scale: prop_num("scale", 1.0).max(0.05),
+        rotate_x: prop_num("rotate_x", 0.0),
+        rotate_y: prop_num("rotate_y", 0.0),
+        rotation: prop_num("rotation", 0.0),
+    };
+
+    let k_n = obs.len();
+    let mut poses: Vec<RigidPose7> = Vec::with_capacity(k_n);
+    let mut befores: Vec<MaskScore> = Vec::with_capacity(k_n);
+    let mut afters: Vec<MaskScore> = Vec::with_capacity(k_n);
+
+    // 1. Warm-continuation forward sweep: frame 0 uses full multi-yaw basin search; subsequent
+    //    frames warm-start from `poses[k-1]` with velocity coupling so yaw/depth never flip.
+    for (k, ob) in obs.iter().enumerate() {
+        let seed = if k == 0 { init0 } else { poses[k - 1] };
+        let iters = if k == 0 {
+            spec.iterations
+        } else {
+            (spec.iterations * 2 / 3).max(18)
+        };
+        let anchor = if k == 0 {
+            RigidTemporalAnchor {
+                multi_yaw: true,
+                ..RigidTemporalAnchor::default()
+            }
+        } else {
+            RigidTemporalAnchor {
+                prev: Some(poses[k - 1].to_array()),
+                next: None,
+                lambda_v: 0.06,
+                lambda_a: 0.0,
+                multi_yaw: false,
+            }
+        };
+        let res = fit_rigid_adjoint_inner(
+            &local_mesh,
+            &cam,
+            &ob.target,
+            &RigidFitOptions {
+                clip_id: spec.clip_id,
+                clip_height,
+                init: seed,
+                iterations: iters,
+                allow_tilt_roll: spec.allow_tilt_roll,
+            },
+            anchor,
+        );
+        poses.push(res.pose);
+        befores.push(res.before);
+        afters.push(res.after);
+    }
+
+    // 2. Coupled 4D Discrete Euler-Lagrange refinement pass across interior & boundary frames.
+    if k_n >= 3 {
+        let refine_iters = (spec.iterations / 3).clamp(10, 22);
+        for k in 0..k_n {
+            let prev = k.checked_sub(1).map(|i| poses[i].to_array());
+            let next = (k + 1 < k_n).then(|| poses[k + 1].to_array());
+            let res = fit_rigid_adjoint_inner(
+                &local_mesh,
+                &cam,
+                &obs[k].target,
+                &RigidFitOptions {
+                    clip_id: spec.clip_id,
+                    clip_height,
+                    init: poses[k],
+                    iterations: refine_iters,
+                    allow_tilt_roll: spec.allow_tilt_roll,
+                },
+                RigidTemporalAnchor {
+                    prev,
+                    next,
+                    lambda_v: 0.05,
+                    lambda_a: 0.03,
+                    multi_yaw: false,
+                },
+            );
+            poses[k] = res.pose;
+            afters[k] = res.after;
+        }
+    }
+
+    let r4 = |x: f64| (x * 10_000.0).round() / 10_000.0 + 0.0;
+    let r2 = |x: f64| (x * 100.0).round() / 100.0 + 0.0;
+    let frame_ticks = seq.rate.frame_duration().flicks().max(1);
+    let rel_frames: Vec<i64> = obs
+        .iter()
+        .map(|ob| {
+            (ob.at.flicks() - clip.start.flicks())
+                .max(0)
+                .div_euclid(frame_ticks)
+        })
+        .collect();
+    let fmt_curve = |vals: Vec<f64>| -> String {
+        let mut parts = Vec::with_capacity(vals.len());
+        let mut last_f = i64::MIN;
+        for (&f, v) in rel_frames.iter().zip(vals) {
+            let ff = if f <= last_f { last_f + 1 } else { f };
+            last_f = ff;
+            parts.push(format!("{ff}f:{v}"));
+        }
+        format!("{{{}}}", parts.join(" "))
+    };
+    let cid = spec.clip_id;
+    let script = if k_n == 1 {
+        let p = poses[0];
+        if spec.allow_tilt_roll {
+            format!(
+                "set {cid} x={} y={} z={} scale={} rotate_x={} rotate_y={} rotation={}",
+                r4(p.x),
+                r4(p.y),
+                r4(p.z),
+                r4(p.scale),
+                r2(p.rotate_x),
+                r2(p.rotate_y),
+                r2(p.rotation),
+            )
+        } else {
+            format!(
+                "set {cid} x={} y={} z={} scale={} rotate_y={}",
+                r4(p.x),
+                r4(p.y),
+                r4(p.z),
+                r4(p.scale),
+                r2(p.rotate_y),
+            )
+        }
+    } else {
+        let cx = fmt_curve(poses.iter().map(|p| r4(p.x)).collect());
+        let cy = fmt_curve(poses.iter().map(|p| r4(p.y)).collect());
+        let cz = fmt_curve(poses.iter().map(|p| r4(p.z)).collect());
+        let cs = fmt_curve(poses.iter().map(|p| r4(p.scale)).collect());
+        let cry = fmt_curve(poses.iter().map(|p| r2(p.rotate_y)).collect());
+        if spec.allow_tilt_roll {
+            let crx = fmt_curve(poses.iter().map(|p| r2(p.rotate_x)).collect());
+            let crz = fmt_curve(poses.iter().map(|p| r2(p.rotation)).collect());
+            format!(
+                "set {cid} x={cx} y={cy} z={cz} scale={cs} rotate_x={crx} rotate_y={cry} rotation={crz}"
+            )
+        } else {
+            format!("set {cid} x={cx} y={cy} z={cz} scale={cs} rotate_y={cry}")
+        }
+    };
+
+    let mean_before_iou = befores.iter().map(|s| s.iou).sum::<f64>() / k_n.max(1) as f64;
+    let mean_after_iou = afters.iter().map(|s| s.iou).sum::<f64>() / k_n.max(1) as f64;
+    let mean_after_chamfer = afters.iter().map(|s| s.chamfer).sum::<f64>() / k_n.max(1) as f64;
+    let keyframes = (0..k_n)
+        .map(|k| RigidKeyframeResult {
+            at_secs: obs[k].at.seconds(),
+            pose: poses[k],
+            before: befores[k],
+            after: afters[k],
+        })
+        .collect();
+
+    Ok(AdjointRigid4dResult {
+        keyframes,
+        mean_before_iou,
+        mean_after_iou,
+        mean_after_chamfer,
+        motion_carved,
+        recoveries,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        script,
+    })
+}
+
+/// Parameters for 4D Discrete Euler-Lagrange articulated humanoid pose fitting (supports single
+/// frame or animated multi-keyframe `.glb` export from either a `matte` or direct raw-video `box`).
+pub struct VideoPose4dSpec<'a> {
+    pub clip_id: &'a str,
+    pub source: VideoTargetSource<'a>,
+    pub from: kerf_model::Time,
+    pub to: kerf_model::Time,
+    pub keyframes: usize,
+    pub ground_y: f64,
+    pub init_preset: Option<&'a str>,
+    pub init_rotate_y: f64,
+    pub iterations: usize,
+    pub out_glb: (&'a Path, &'a str),
+}
+
+/// One solved articulated humanoid pose keyframe in a 4D animation.
+#[derive(Clone, Debug)]
+pub struct PoseKeyframeResult {
+    pub at_secs: f64,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub scale: f64,
+    pub rotate_y: f64,
+    pub pose: BTreeMap<String, [f64; 3]>,
+    pub before: MaskScore,
+    pub after: MaskScore,
+}
+
+/// Result of 4D Discrete Euler-Lagrange articulated humanoid fitting -> animated `.glb`.
+#[derive(Clone, Debug)]
+pub struct AdjointPose4dResult {
+    pub path: String,
+    pub animated: bool,
+    pub bottom_cropped: bool,
+    pub motion_carved: bool,
+    pub recoveries: usize,
+    pub keyframes: Vec<PoseKeyframeResult>,
+    pub mean_before_iou: f64,
+    pub mean_after_iou: f64,
+    pub mean_after_chamfer: f64,
+    pub elapsed_ms: u64,
+    pub script: String,
+}
+
+/// Solve 1..=16 coupled 20-DoF articulated humanoid poses across a video clip using zero-model
+/// extraction (with temporal-median motion carving + right-censored medium-shot detection) and
+/// 4D Discrete Euler-Lagrange coupling. Exports a single glTF 2.0 rigged `.glb` (with `"Action"`
+/// skeletal animation when `keyframes >= 2`) and a ready-to-run keyframed Kerf edit script.
+pub fn fit_humanoid_pose_4d(
+    project: &kerf_model::Project,
+    sequence: Option<&str>,
+    spec: &VideoPose4dSpec<'_>,
+) -> Result<AdjointPose4dResult> {
+    let started = Instant::now();
+    let seq = crate::program::program_sequence(project, sequence)?;
+    let (cam, fw, fh, _fps) = sequence_camera_and_size(project, sequence, spec.from)?;
+    let (obs, motion_carved, recoveries) = extract_zero_model_targets(
+        project,
+        &ExtractTargetsSpec {
+            sequence,
+            source: &spec.source,
+            from: spec.from,
+            to: spec.to,
+            keyframe_count: spec.keyframes,
+            fit_size: (fw, fh),
+        },
+    )?;
+
+    let clip_height = 0.55;
+    let first_mask = &obs[0].target.mask;
+    let bottom_cropped = obs[0].target.censor.bottom;
+    let (ix, iy, iz, iscale) =
+        gauge_init_humanoid_from_mask(first_mask, &cam, spec.ground_y, clip_height)?;
+    let (base_scene, local_mesh) = compile_neutral_humanoid()?;
+    let solve_ctx = HumanoidSolveCtx {
+        base_scene: &base_scene,
+        local_mesh: &local_mesh,
+        cam: &cam,
+        clip_height,
+    };
+
+    let mut init0 = [0.0f64; POSE_N_PARAMS];
+    init0[0] = ix;
+    init0[1] = iy;
+    init0[2] = iz;
+    init0[3] = iscale;
+    init0[4] = spec.init_rotate_y;
+    seed_humanoid_preset_angles(&mut init0, spec.init_preset);
+
+    let k_n = obs.len();
+    let mut solved: Vec<[f64; POSE_N_PARAMS]> = Vec::with_capacity(k_n);
+    let mut befores: Vec<MaskScore> = Vec::with_capacity(k_n);
+    let mut afters: Vec<MaskScore> = Vec::with_capacity(k_n);
+
+    // 1. Warm-continuation forward sweep across all keyframes.
+    for (k, ob) in obs.iter().enumerate() {
+        let seed = if k == 0 { init0 } else { solved[k - 1] };
+        let iters = if k == 0 {
+            spec.iterations
+        } else {
+            (spec.iterations * 2 / 3).max(20)
+        };
+        let anchor = if k == 0 {
+            PoseTemporalAnchor::default()
+        } else {
+            PoseTemporalAnchor {
+                prev: Some(solved[k - 1]),
+                next: None,
+                lambda_v: 0.08,
+                lambda_a: 0.0,
+            }
+        };
+        let (p, b, a, _) = solve_humanoid_params(&solve_ctx, &ob.target, seed, iters, anchor);
+        solved.push(p);
+        befores.push(b);
+        afters.push(a);
+    }
+
+    // 2. Coupled 4D Euler-Lagrange refinement pass across keyframes.
+    if k_n >= 3 {
+        let refine_iters = (spec.iterations / 3).clamp(10, 22);
+        for k in 0..k_n {
+            let prev = k.checked_sub(1).map(|i| solved[i]);
+            let next = (k + 1 < k_n).then(|| solved[k + 1]);
+            let (p, _, a, _) = solve_humanoid_params(
+                &solve_ctx,
+                &obs[k].target,
+                solved[k],
+                refine_iters,
+                PoseTemporalAnchor {
+                    prev,
+                    next,
+                    lambda_v: 0.06,
+                    lambda_a: 0.04,
+                },
+            );
+            solved[k] = p;
+            afters[k] = a;
+        }
+    }
+
+    let (out_path, rel_label) = spec.out_glb;
+    let cid = spec.clip_id;
+    let t0_secs = obs[0].at.seconds();
+    let r4 = |x: f64| (x * 10_000.0).round() / 10_000.0 + 0.0;
+    let r2 = |x: f64| (x * 100.0).round() / 100.0 + 0.0;
+
+    let animated = k_n >= 2;
+    let mut kf_results: Vec<PoseKeyframeResult> = Vec::with_capacity(k_n);
+    let script = if animated {
+        // Animated glTF 2.0 `.glb` (`animations[0] = "Action"`): mesh vertices stay in neutral
+        // bind pose (`base_scene`), which matches `local_mesh` normalization 1-to-1, so root
+        // parameters `solved[k][0..5]` map directly onto `gen=mesh@1` without bbox drift.
+        let gltf_kfs: Vec<HumanoidKeyframeSpec> = obs
+            .iter()
+            .zip(&solved)
+            .map(|(ob, p)| HumanoidKeyframeSpec {
+                time: (ob.at.seconds() - t0_secs).max(0.0),
+                root_pos: None,
+                preset: None,
+                pose: pose_map_from_params(p),
+            })
+            .collect();
+        let anim_spec = SynthSceneSpec {
+            parts: vec![SynthPartSpec {
+                name: cid.to_owned(),
+                shape: PartShape::Humanoid {
+                    height: Some(1.75),
+                    build: Some(1.0),
+                    preset: None,
+                    pose: BTreeMap::new(),
+                    keyframes: gltf_kfs,
+                },
+                pos: [0.0; 3],
+                rot: [0.0; 3],
+                scale: [1.0; 3],
+                color: Some("#cfd4dc".to_owned()),
+                parent: None,
+                contact: None,
+            }],
+            ground_base: true,
+            center_xz: true,
+        };
+        write_synth_glb(&anim_spec, out_path, rel_label)?;
+
+        let frame_ticks = seq.rate.frame_duration().flicks().max(1);
+        let at_f = obs[0].at.flicks().div_euclid(frame_ticks).max(0);
+        let dur_f = seq.duration().flicks().div_euclid(frame_ticks).max(1);
+        let rel_frames: Vec<i64> = obs
+            .iter()
+            .map(|ob| {
+                (ob.at.flicks() - obs[0].at.flicks())
+                    .max(0)
+                    .div_euclid(frame_ticks)
+            })
+            .collect();
+        let fmt_curve = |vals: Vec<f64>| -> String {
+            let mut parts = Vec::with_capacity(vals.len());
+            let mut last_f = i64::MIN;
+            for (&f, v) in rel_frames.iter().zip(vals) {
+                let ff = if f <= last_f { last_f + 1 } else { f };
+                last_f = ff;
+                parts.push(format!("{ff}f:{v}"));
+            }
+            format!("{{{}}}", parts.join(" "))
+        };
+
+        let mut lines = Vec::new();
+        if !seq.tracks.iter().any(|t| t.id.as_str() == "V_actor") {
+            lines.push("track add V_actor video".to_owned());
+        }
+        lines.push(format!(
+            "overwrite gen=mesh@1 at={at_f}f dur={dur_f}f on=V_actor as={cid}"
+        ));
+        let cx = fmt_curve(solved.iter().map(|p| r4(p[0])).collect());
+        let cy = fmt_curve(solved.iter().map(|p| r4(p[1])).collect());
+        let cz = fmt_curve(solved.iter().map(|p| r4(p[2])).collect());
+        let cs = fmt_curve(solved.iter().map(|p| r4(p[3])).collect());
+        let cry = fmt_curve(solved.iter().map(|p| r2(p[4])).collect());
+        lines.push(format!(
+            "set {cid} file=\"{rel_label}\" height={} animation=\"Action\" x={cx} y={cy} z={cz} scale={cs} rotate_y={cry}",
+            r4(clip_height)
+        ));
+        for (k, ob) in obs.iter().enumerate() {
+            let p = solved[k];
+            kf_results.push(PoseKeyframeResult {
+                at_secs: ob.at.seconds(),
+                x: p[0],
+                y: p[1],
+                z: p[2],
+                scale: p[3],
+                rotate_y: p[4],
+                pose: pose_map_from_params(&p),
+                before: befores[k],
+                after: afters[k],
+            });
+        }
+        lines.join("\n")
+    } else {
+        let best = solved[0];
+        let pose = pose_map_from_params(&best);
+        let static_spec = SynthSceneSpec {
+            parts: vec![SynthPartSpec {
+                name: cid.to_owned(),
+                shape: PartShape::Humanoid {
+                    height: Some(1.75),
+                    build: Some(1.0),
+                    preset: None,
+                    pose: pose.clone(),
+                    keyframes: Vec::new(),
+                },
+                pos: [0.0; 3],
+                rot: [0.0; 3],
+                scale: [1.0; 3],
+                color: Some("#cfd4dc".to_owned()),
+                parent: None,
+                contact: None,
+            }],
+            ground_base: false,
+            center_xz: false,
+        };
+        write_synth_glb(&static_spec, out_path, rel_label)?;
+        let aspect = cam.aspect();
+        let (posed_world, _) =
+            eval_humanoid_fk_and_jac(&base_scene, &local_mesh, clip_height, aspect, &best);
+        let (mut plo, mut phi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for p in &posed_world {
+            for ax in 0..3 {
+                plo[ax] = plo[ax].min(p[ax]);
+                phi[ax] = phi[ax].max(p[ax]);
+            }
+        }
+        let world_h = (phi[1] - plo[1]).max(1e-4);
+        let exp_x = 0.5 * (plo[0] + phi[0]) / aspect.max(1e-6);
+        let exp_y = 0.5 * (plo[1] + phi[1]);
+        let exp_z = 0.5 * (plo[2] + phi[2]);
+        let exp_scale = (world_h / clip_height.max(1e-4)).clamp(0.05, 12.0);
+        kf_results.push(PoseKeyframeResult {
+            at_secs: obs[0].at.seconds(),
+            x: exp_x,
+            y: exp_y,
+            z: exp_z,
+            scale: exp_scale,
+            rotate_y: best[4],
+            pose,
+            before: befores[0],
+            after: afters[0],
+        });
+        let frame_ticks = seq.rate.frame_duration().flicks().max(1);
+        let dur_f = seq.duration().flicks().div_euclid(frame_ticks).max(1);
+        let mut lines = Vec::new();
+        if !seq.tracks.iter().any(|t| t.id.as_str() == "V_actor") {
+            lines.push("track add V_actor video".to_owned());
+        }
+        lines.push(format!(
+            "overwrite gen=mesh@1 at=0f dur={dur_f}f on=V_actor as={cid}"
+        ));
+        lines.push(format!(
+            "set {cid} file=\"{rel_label}\" height={} x={} y={} z={} scale={} rotate_y={}",
+            r4(clip_height),
+            r4(exp_x),
+            r4(exp_y),
+            r4(exp_z),
+            r4(exp_scale),
+            r2(best[4]),
+        ));
+        lines.join("\n")
+    };
+
+    let mean_before_iou = befores.iter().map(|s| s.iou).sum::<f64>() / k_n.max(1) as f64;
+    let mean_after_iou = afters.iter().map(|s| s.iou).sum::<f64>() / k_n.max(1) as f64;
+    let mean_after_chamfer = afters.iter().map(|s| s.chamfer).sum::<f64>() / k_n.max(1) as f64;
+
+    Ok(AdjointPose4dResult {
+        path: rel_label.to_owned(),
+        animated,
+        bottom_cropped,
+        motion_carved,
+        recoveries,
+        keyframes: kf_results,
+        mean_before_iou,
+        mean_after_iou,
+        mean_after_chamfer,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        script,
+    })
 }

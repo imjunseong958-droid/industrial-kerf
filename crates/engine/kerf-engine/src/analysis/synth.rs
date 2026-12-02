@@ -97,20 +97,33 @@ impl CompiledScene {
 
     /// Check whether every mesh edge is shared by exactly two triangles (watertight closed surface).
     pub fn is_closed(&self) -> bool {
-        let mut edges: Vec<([i64; 3], [i64; 3])> = Vec::new();
-        let size = self.size();
-        let scale = size[0].max(size[1]).max(size[2]);
-        if !(scale > 1e-12 && scale.is_finite()) {
+        if self.parts.is_empty() {
             return false;
         }
-        let q = |p: [f32; 3]| -> [i64; 3] {
-            [
-                ((f64::from(p[0]) - self.bounds_min[0]) / scale * 1e5).round() as i64,
-                ((f64::from(p[1]) - self.bounds_min[1]) / scale * 1e5).round() as i64,
-                ((f64::from(p[2]) - self.bounds_min[2]) / scale * 1e5).round() as i64,
-            ]
-        };
-        for part in &self.parts {
+        // Check manifold closure per part independently using each part's own scale so a small
+        // detailed SDF resting on a large terrain/courtyard does not suffer quantization collapse,
+        // and two watertight parts touching flush via `contact` do not appear as 4-incident edges.
+        self.parts.iter().all(|part| {
+            let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            for p in &part.positions {
+                for ax in 0..3 {
+                    let v = f64::from(p[ax]);
+                    lo[ax] = lo[ax].min(v);
+                    hi[ax] = hi[ax].max(v);
+                }
+            }
+            let scale = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]);
+            if !(scale > 1e-12 && scale.is_finite()) {
+                return false;
+            }
+            let q = |p: [f32; 3]| -> [i64; 3] {
+                [
+                    ((f64::from(p[0]) - lo[0]) / scale * 1e5).round() as i64,
+                    ((f64::from(p[1]) - lo[1]) / scale * 1e5).round() as i64,
+                    ((f64::from(p[2]) - lo[2]) / scale * 1e5).round() as i64,
+                ]
+            };
+            let mut edges: Vec<([i64; 3], [i64; 3])> = Vec::with_capacity(part.indices.len() * 3);
             for tri in &part.indices {
                 for s in 0..3 {
                     let a = q(part.positions[tri[s] as usize]);
@@ -120,9 +133,9 @@ impl CompiledScene {
                     }
                 }
             }
-        }
-        edges.sort_unstable();
-        !edges.is_empty() && edges.chunk_by(|a, b| a == b).all(|g| g.len() == 2)
+            edges.sort_unstable();
+            !edges.is_empty() && edges.chunk_by(|a, b| a == b).all(|g| g.len() == 2)
+        })
     }
 }
 

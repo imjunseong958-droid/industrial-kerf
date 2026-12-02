@@ -20,7 +20,7 @@ Use this workflow when an edit needs 3D consistency that 2D compositing or direc
 Do not burn turns nudging 3D coordinates by eye. Place roughly, then solve mechanically:
 
 - Grounding & contacts: `look` with `stands` and run its `script`.
-- Silhouette & adjoint fit: `look` with `proxy: {"matte": "<matte>", "clips": ["<subject>"]}` to check `meanIou` and `chamfer`. If `meanIou < 0.75`, refine via `look` (`proxy: {"fit"|"fitTrack": "<subject>", "matte": "<matte>"}`), or call `synth` with `fit: {"clip": "<subject>", "matte": "<matte>", "allowTiltRoll": true}` (fast 7-DoF Reynolds-Transport adjoint fit with pitch/roll) or `fitPose: {"matte": "<matte>", "out": "assets/actor_posed.glb"}` (20-DoF humanoid pose fit directly from a matte).
+- Silhouette & 4D adjoint fit: call `synth` with `fit: {"clip": "<id>", "box": [x0,y0,x1,y1], "from": "0f", "to": "24f", "keyframes": 5}` (or `"matte": "<matte>"`) for gauge-fixed 7-DoF 4D Euler-Lagrange trajectory fitting, or `fitPose: {"box": [x0,y0,x1,y1], "from": "0f", "to": "24f", "keyframes": 5, "out": "assets/actor.glb"}` for 20-DoF articulated humanoid fitting (auto-handles bottom-cropped medium shots, static-camera motion carving, and exports animated `"Action"` `.glb`). Note: Kerf's camera sits at `z=0` looking toward `+Z`.
 - Novel-view coverage: before an orbit/crane, run `look` (`proxy: {"coverage": true, "focusDepth": <z>}`); if `minCovered < 0.75`, add back/side geometry.
 
 ## 3. Edit cleanly in 4D
@@ -33,7 +33,7 @@ Do not burn turns nudging 3D coordinates by eye. Place roughly, then solve mecha
 ## 4. Select multi-view references and render
 
 - Pick complementary appearance frames: `look` (`proxy: {"refs": 4, "media": "<src>"}`) returns Frame-0-anchored `recipeArgs`.
-- Precision & multi-pass conditioning: pass `guide_trust=guides/trust.mp4` with `trust_mode="spectral_rms"` (LF/HF split + RMS conservation) and auxiliary passes (`guide_depth`, `guide_normals`, `guide_ids`, `guide_motion`) when supported.
+- Precision & multi-pass conditioning: pass `guide_trust=guides/trust.mp4` with `trust_mode="spectral_rms"` (LF/HF split + RMS conservation) and either individual dense passes (`guide_depth`, `guide_normals`, `guide_ids`, `guide_motion`) or a single-batch lossless `.kpb` bundle (`synth` with `bundle: {"out": "assets/passes.kpb"}`, carrying 16-bit depth with zero FFmpeg).
 - Fast previews: `kerf-gen` `POST /v1/preview` caches prompt/Frame-0/ref VAE latents and warm-starts small edits via 3D-Lagrangian Continuation Homotopy (`warm_start=true`, optional `decode="surrogate"`).
 - Wire steps:
   1. `step <shot> add render <proxy-seq> {clay.mp4} size=<W>x<H> rate=<R> pass=clay` (plus `depth`/`normals`/`ids`/`motion` if read).

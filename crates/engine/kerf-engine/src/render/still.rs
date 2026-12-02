@@ -301,6 +301,375 @@ pub fn draw_signal(
     Ok(drawer(project, sequence)?.frame16(at, scale))
 }
 
+/// Magic header for lossless Kerf Pass Bundle v1 (`.kpb`) files carrying aligned multi-pass 3D
+/// G-buffers (RGB8 `clay`/`normals`/`ids`/`motion` + full 16-bit little-endian `depth`) in one
+/// zero-FFmpeg binary payload.
+pub const KPB_MAGIC: &[u8; 4] = b"KPB1";
+
+/// One pass inside a decoded [`KpbBundle`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KpbPass {
+    pub name: String,
+    pub channels: u8,
+    pub bytes_per_channel: u8,
+    /// Contiguous row-major frame buffer: `frames * height * width * channels * bytes_per_channel`.
+    pub data: Vec<u8>,
+}
+
+/// Decoded lossless multi-pass Kerf Pass Bundle (`.kpb`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KpbBundle {
+    pub width: u32,
+    pub height: u32,
+    pub frames: u32,
+    pub fps: u32,
+    pub passes: Vec<KpbPass>,
+}
+
+/// Summary returned by [`write_multipass_bundle`].
+#[derive(Clone, Debug)]
+pub struct KpbReport {
+    pub width: u32,
+    pub height: u32,
+    pub frames: u32,
+    pub fps: u32,
+    pub passes: Vec<String>,
+    pub bytes: u64,
+    pub elapsed_ms: u64,
+}
+
+/// Specification for single-batch multi-pass G-buffer rendering to a lossless `.kpb` bundle.
+pub struct MultipassBundleSpec<'a> {
+    pub sequence: Option<&'a str>,
+    pub passes: &'a [(&'a str, kerf_compose::Pass)],
+    pub size: (u32, u32),
+    pub fps: u32,
+    pub frame_count: usize,
+    /// When `Some(at)`, renders a 1-frame still bundle at `at`; otherwise renders `frame_count`
+    /// frames starting at `Time::ZERO` spaced by `1 / fps`.
+    pub still_at: Option<Time>,
+}
+
+fn resample_cover_rgb8(
+    rgba: &[u8],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    nearest: bool,
+    out: &mut Vec<u8>,
+) {
+    let scale = (dw as f64 / sw.max(1) as f64).max(dh as f64 / sh.max(1) as f64);
+    let scaled_w = sw as f64 * scale;
+    let scaled_h = sh as f64 * scale;
+    let ox = (scaled_w - dw as f64) * 0.5;
+    let oy = (scaled_h - dh as f64) * 0.5;
+    let inv = 1.0 / scale.max(1e-9);
+    let max_x = sw.saturating_sub(1);
+    let max_y = sh.saturating_sub(1);
+    for dy in 0..dh {
+        let sy = ((dy as f64 + 0.5 + oy) * inv - 0.5).clamp(0.0, max_y as f64);
+        if nearest {
+            let iy = sy.round() as usize;
+            for dx in 0..dw {
+                let sx = ((dx as f64 + 0.5 + ox) * inv - 0.5).clamp(0.0, max_x as f64);
+                let ix = sx.round() as usize;
+                let base = (iy * sw + ix) * 4;
+                if base + 2 < rgba.len() {
+                    out.push(rgba[base]);
+                    out.push(rgba[base + 1]);
+                    out.push(rgba[base + 2]);
+                } else {
+                    out.extend_from_slice(&[0, 0, 0]);
+                }
+            }
+        } else {
+            let y0 = (sy.floor() as usize).min(max_y);
+            let y1 = (y0 + 1).min(max_y);
+            let fy = sy - y0 as f64;
+            for dx in 0..dw {
+                let sx = ((dx as f64 + 0.5 + ox) * inv - 0.5).clamp(0.0, max_x as f64);
+                let x0 = (sx.floor() as usize).min(max_x);
+                let x1 = (x0 + 1).min(max_x);
+                let fx = sx - x0 as f64;
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+                let i00 = (y0 * sw + x0) * 4;
+                let i10 = (y0 * sw + x1) * 4;
+                let i01 = (y1 * sw + x0) * 4;
+                let i11 = (y1 * sw + x1) * 4;
+                for c in 0..3 {
+                    let v = w00 * f64::from(rgba[i00 + c])
+                        + w10 * f64::from(rgba[i10 + c])
+                        + w01 * f64::from(rgba[i01 + c])
+                        + w11 * f64::from(rgba[i11 + c]);
+                    out.push(v.round().clamp(0.0, 255.0) as u8);
+                }
+            }
+        }
+    }
+}
+
+fn resample_cover_grey16(
+    grey16_le: &[u8],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    out: &mut Vec<u8>,
+) {
+    let scale = (dw as f64 / sw.max(1) as f64).max(dh as f64 / sh.max(1) as f64);
+    let scaled_w = sw as f64 * scale;
+    let scaled_h = sh as f64 * scale;
+    let ox = (scaled_w - dw as f64) * 0.5;
+    let oy = (scaled_h - dh as f64) * 0.5;
+    let inv = 1.0 / scale.max(1e-9);
+    let max_x = sw.saturating_sub(1);
+    let max_y = sh.saturating_sub(1);
+    let sample = |x: usize, y: usize| -> f64 {
+        let idx = (y * sw + x) * 2;
+        if idx + 1 < grey16_le.len() {
+            f64::from(u16::from_le_bytes([grey16_le[idx], grey16_le[idx + 1]]))
+        } else {
+            0.0
+        }
+    };
+    for dy in 0..dh {
+        let sy = ((dy as f64 + 0.5 + oy) * inv - 0.5).clamp(0.0, max_y as f64);
+        let y0 = (sy.floor() as usize).min(max_y);
+        let y1 = (y0 + 1).min(max_y);
+        let fy = sy - y0 as f64;
+        for dx in 0..dw {
+            let sx = ((dx as f64 + 0.5 + ox) * inv - 0.5).clamp(0.0, max_x as f64);
+            let x0 = (sx.floor() as usize).min(max_x);
+            let x1 = (x0 + 1).min(max_x);
+            let fx = sx - x0 as f64;
+            let v = (1.0 - fx) * (1.0 - fy) * sample(x0, y0)
+                + fx * (1.0 - fy) * sample(x1, y0)
+                + (1.0 - fx) * fy * sample(x0, y1)
+                + fx * fy * sample(x1, y1);
+            let u = v.round().clamp(0.0, 65535.0) as u16;
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+}
+
+/// Render all requested passes (`clay`, `depth`, `normals`, `ids`, `motion`, ...) in ONE shared
+/// multi-pass GPU batch (`Compositor::passes` + `Compositor::draw_passes_as`) and write a lossless
+/// zero-FFmpeg Kerf Pass Bundle (`.kpb`) with full 16-bit depth and exact nearest-neighbor IDs.
+pub fn write_multipass_bundle(
+    project: &Project,
+    spec: &MultipassBundleSpec<'_>,
+    out_path: &Path,
+) -> Result<KpbReport> {
+    use kerf_compose::{Pass, PassOutput};
+    use std::io::BufWriter;
+    use std::time::Instant;
+
+    if spec.passes.is_empty() {
+        return Err(EngineError::msg(
+            "write_multipass_bundle requires at least one pass",
+        ));
+    }
+    let started = Instant::now();
+    let seq = crate::program::program_sequence(project, spec.sequence)?;
+    let target_w = spec.size.0.max(16) & !1;
+    let target_h = spec.size.1.max(16) & !1;
+    let fps = spec.fps.max(1);
+    let count = if spec.still_at.is_some() {
+        1
+    } else {
+        spec.frame_count.max(1)
+    };
+    let scale = (f64::from(target_w) / f64::from(seq.width.max(1)))
+        .max(f64::from(target_h) / f64::from(seq.height.max(1)))
+        .min(1.0);
+
+    let options: Vec<ComposeOptions> = spec
+        .passes
+        .iter()
+        .map(|&(_, pass)| ComposeOptions {
+            sequence: Some(seq.id.to_string()),
+            pass,
+            hard_edges: pass == Pass::Ids,
+            captions: false,
+            ..ComposeOptions::default()
+        })
+        .collect();
+    let outputs: Vec<PassOutput> = spec
+        .passes
+        .iter()
+        .map(|&(_, pass)| match pass {
+            Pass::Depth | Pass::Relative => PassOutput::Grey16,
+            _ => PassOutput::Rgba8,
+        })
+        .collect();
+    let compositors = Compositor::passes(project, Catalog::builtin(), &options)?;
+    let comp_refs: Vec<&Compositor> = compositors.iter().collect();
+
+    let dw = target_w as usize;
+    let dh = target_h as usize;
+    let mut buffers: Vec<Vec<u8>> = spec
+        .passes
+        .iter()
+        .zip(&outputs)
+        .map(|(_, out_fmt)| {
+            let bpp = match out_fmt {
+                PassOutput::Grey16 => 2usize,
+                _ => 3usize,
+            };
+            Vec::with_capacity(count * dw * dh * bpp)
+        })
+        .collect();
+
+    let dur_secs = seq.duration().seconds().max(0.0);
+    let step_secs = 1.0 / f64::from(fps);
+    for idx in 0..count {
+        let at = match spec.still_at {
+            Some(t) => t,
+            None => {
+                Time::from_seconds((idx as f64 * step_secs).min(dur_secs)).unwrap_or(Time::ZERO)
+            }
+        };
+        let frames = Compositor::draw_passes_as(&comp_refs, &outputs, at, scale);
+        for ((fr, &(_, pass)), (out_fmt, dst)) in frames
+            .iter()
+            .zip(spec.passes.iter())
+            .zip(outputs.iter().zip(buffers.iter_mut()))
+        {
+            let sw = fr.width.max(1) as usize;
+            let sh = fr.height.max(1) as usize;
+            match out_fmt {
+                PassOutput::Grey16 => resample_cover_grey16(&fr.rgba, sw, sh, dw, dh, dst),
+                _ => resample_cover_rgb8(&fr.rgba, sw, sh, dw, dh, pass == Pass::Ids, dst),
+            }
+        }
+    }
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::File::create(out_path)?;
+    let mut w = BufWriter::new(file);
+    w.write_all(KPB_MAGIC)?;
+    w.write_all(&target_w.to_le_bytes())?;
+    w.write_all(&target_h.to_le_bytes())?;
+    w.write_all(&(count as u32).to_le_bytes())?;
+    w.write_all(&fps.to_le_bytes())?;
+    w.write_all(&(spec.passes.len() as u32).to_le_bytes())?;
+    for ((&(name, _), out_fmt), buf) in spec.passes.iter().zip(&outputs).zip(&buffers) {
+        let nb = name.as_bytes();
+        let nlen = nb.len().min(255) as u8;
+        let (channels, bpc): (u8, u8) = match out_fmt {
+            PassOutput::Grey16 => (1, 2),
+            _ => (3, 1),
+        };
+        w.write_all(&[nlen])?;
+        w.write_all(&nb[..nlen as usize])?;
+        w.write_all(&[channels, bpc])?;
+        w.write_all(&(buf.len() as u64).to_le_bytes())?;
+    }
+    for buf in &buffers {
+        w.write_all(buf)?;
+    }
+    w.flush()?;
+    let bytes = std::fs::metadata(out_path).map_or(0, |m| m.len());
+    Ok(KpbReport {
+        width: target_w,
+        height: target_h,
+        frames: count as u32,
+        fps,
+        passes: spec.passes.iter().map(|&(n, _)| n.to_owned()).collect(),
+        bytes,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Read back a lossless Kerf Pass Bundle (`.kpb`) written by [`write_multipass_bundle`].
+pub fn read_multipass_bundle(path: &Path) -> Result<KpbBundle> {
+    let raw = std::fs::read(path)?;
+    if raw.len() < 24 || &raw[..4] != KPB_MAGIC {
+        return Err(EngineError::msg("invalid KPB1 header"));
+    }
+    let u32_at = |off: usize| -> Result<u32> {
+        let b: [u8; 4] = raw
+            .get(off..off + 4)
+            .ok_or_else(|| EngineError::msg("truncated KPB1 header"))?
+            .try_into()
+            .map_err(|_| EngineError::msg("truncated KPB1 u32"))?;
+        Ok(u32::from_le_bytes(b))
+    };
+    let width = u32_at(4)?;
+    let height = u32_at(8)?;
+    let frames = u32_at(12)?;
+    let fps = u32_at(16)?;
+    let num_passes = u32_at(20)? as usize;
+
+    let mut pos = 24usize;
+    let mut meta: Vec<(String, u8, u8, usize)> = Vec::with_capacity(num_passes);
+    for _ in 0..num_passes {
+        let nlen =
+            *raw.get(pos)
+                .ok_or_else(|| EngineError::msg("truncated KPB1 pass entry"))? as usize;
+        pos += 1;
+        let name_bytes = raw
+            .get(pos..pos + nlen)
+            .ok_or_else(|| EngineError::msg("truncated KPB1 pass name"))?;
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        pos += nlen;
+        let channels = *raw
+            .get(pos)
+            .ok_or_else(|| EngineError::msg("truncated KPB1 channels"))?;
+        let bpc = *raw
+            .get(pos + 1)
+            .ok_or_else(|| EngineError::msg("truncated KPB1 bpc"))?;
+        pos += 2;
+        let len_bytes: [u8; 8] = raw
+            .get(pos..pos + 8)
+            .ok_or_else(|| EngineError::msg("truncated KPB1 byte_len"))?
+            .try_into()
+            .map_err(|_| EngineError::msg("truncated KPB1 u64"))?;
+        let byte_len = u64::from_le_bytes(len_bytes) as usize;
+        pos += 8;
+        let expected = (frames as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(width as usize)
+            .saturating_mul(channels as usize)
+            .saturating_mul(bpc as usize);
+        if byte_len != expected {
+            return Err(EngineError::msg(format!(
+                "KPB1 pass `{name}` byte_len {byte_len} != expected {expected}"
+            )));
+        }
+        meta.push((name, channels, bpc, byte_len));
+    }
+
+    let mut passes = Vec::with_capacity(num_passes);
+    for (name, channels, bpc, byte_len) in meta {
+        let slice = raw
+            .get(pos..pos + byte_len)
+            .ok_or_else(|| EngineError::msg(format!("truncated KPB1 payload for `{name}`")))?;
+        pos += byte_len;
+        passes.push(KpbPass {
+            name,
+            channels,
+            bytes_per_channel: bpc,
+            data: slice.to_vec(),
+        });
+    }
+    Ok(KpbBundle {
+        width,
+        height,
+        frames,
+        fps,
+        passes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,6 +722,71 @@ mod tests {
         assert!(
             err.is_err(),
             "mismatched frame dimensions must return an error"
+        );
+    }
+
+    #[test]
+    fn multipass_bundle_kpb1_round_trips_16bit_depth_and_nearest_ids() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc = concat!(
+            "kerf 1\n",
+            "project name=\"kpb_test\"\n",
+            "sequence s1 rate=16 size=320x192\n",
+            "  track V1 video\n",
+            "    clip c1 gen=mesh@1 at=0f dur=8f\n",
+            "      set kind=box height=0.6 x={0f:-0.15 7f:0.15} y=0 z=2.0 rotate_y=25\n",
+        );
+        let project = kerf_lang::parse_document(doc, Catalog::builtin())
+            .expect("valid kerf doc")
+            .project;
+        let out_kpb = dir.path().join("passes.kpb");
+        let rep = write_multipass_bundle(
+            &project,
+            &MultipassBundleSpec {
+                sequence: Some("s1"),
+                passes: &[
+                    ("clay", kerf_compose::Pass::Clay),
+                    ("depth", kerf_compose::Pass::Depth),
+                    ("normals", kerf_compose::Pass::Normals),
+                    ("ids", kerf_compose::Pass::Ids),
+                    ("motion", kerf_compose::Pass::Motion),
+                ],
+                size: (160, 96),
+                fps: 16,
+                frame_count: 5,
+                still_at: None,
+            },
+            &out_kpb,
+        )
+        .expect("write_multipass_bundle succeeds");
+        assert_eq!((rep.width, rep.height, rep.frames), (160, 96, 5));
+        assert_eq!(
+            rep.passes,
+            vec!["clay", "depth", "normals", "ids", "motion"]
+        );
+
+        let decoded = read_multipass_bundle(&out_kpb).expect("read_multipass_bundle round-trips");
+        assert_eq!(
+            (decoded.width, decoded.height, decoded.frames, decoded.fps),
+            (160, 96, 5, 16)
+        );
+        assert_eq!(decoded.passes.len(), 5);
+        let depth = decoded.passes.iter().find(|p| p.name == "depth").unwrap();
+        assert_eq!((depth.channels, depth.bytes_per_channel), (1, 2));
+        assert_eq!(depth.data.len(), 5 * 160 * 96 * 2);
+        // Verify full 16-bit depth carries non-trivial geometry values (non-zero & varying).
+        let u16s: Vec<u16> = depth
+            .data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        let max_d = *u16s.iter().max().unwrap_or(&0);
+        let min_nonzero = u16s.iter().copied().filter(|&v| v > 0).min().unwrap_or(0);
+        assert!(
+            max_d > min_nonzero && max_d > 500,
+            "16-bit depth must carry real varying 3D geometry depth (min_nz={min_nonzero}, max={max_d})"
         );
     }
 }

@@ -499,9 +499,79 @@ fn run_once(
     );
     let work_dir = std::env::temp_dir().join(&stamp);
     std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
-    let (guide_path, out_path, req_seconds, preview_dur) = if cfg.still {
-        // 1-frame Still Lookdev: draw only the current playhead frame directly to PNG (~2 ms,
-        // zero FFmpeg) and ask the server for a single lossless `.png` frame (`count = 1`, `T_lat = 1`).
+    let model_reads = generator.model_reads(&model);
+    let use_bundle = model_reads.iter().any(|r| r == "guide_bundle");
+
+    let mut guides: Vec<(String, String)> = spec
+        .guides
+        .iter()
+        .filter_map(|(name, s)| {
+            resolve_source_file(&shared.directory, s, &work_dir, &format!("guide_{name}"))
+                .map(|p| (name.clone(), p))
+        })
+        .collect();
+
+    let (guide_path, out_path, req_seconds, preview_dur) = if use_bundle {
+        // Single-batch multi-pass lossless `.kpb` G-buffer bundle: shares ONE GPU scene/mesh grid
+        // and source video decode across all passes, skips FFmpeg libx264 entirely, and keeps full
+        // 16-bit depth + exact nearest-neighbor IDs.
+        let bundle_path = work_dir.join("bundle.kpb");
+        let seq_dur = seq.duration().seconds().max(0.0);
+        let frame_step = (1.0 / seq.rate.fps().max(1.0)).min(seq_dur);
+        let max_at = (seq_dur - frame_step).max(0.0);
+        let still_at = cfg.still.then(|| {
+            let at_secs = shared.neural.playhead().clamp(0.0, max_at);
+            Time::from_seconds(at_secs).unwrap_or(Time::ZERO)
+        });
+        let mut pass_list: Vec<(&str, Pass)> = vec![("clay", spec.pass)];
+        let aux_candidates: [(&str, &str, Pass, bool); 4] = [
+            ("guide_depth", "depth", Pass::Depth, true),
+            ("guide_normals", "normals", Pass::Normals, true),
+            ("guide_ids", "ids", Pass::Ids, true),
+            ("guide_motion", "motion", Pass::Motion, false),
+        ];
+        for (read_key, guide_name, aux_pass, allow_still) in aux_candidates {
+            if model_reads.iter().any(|r| r == read_key)
+                && !guides.iter().any(|(existing, _)| existing == guide_name)
+                && aux_pass != spec.pass
+                && (!cfg.still || allow_still)
+            {
+                pass_list.push((guide_name, aux_pass));
+            }
+        }
+        kerf_engine::render::still::write_multipass_bundle(
+            &project,
+            &kerf_engine::render::still::MultipassBundleSpec {
+                sequence: Some(seq_id),
+                passes: &pass_list,
+                size: (PREVIEW_WIDTH, PREVIEW_HEIGHT),
+                fps: PREVIEW_FPS,
+                frame_count: frames,
+                still_at,
+            },
+            &bundle_path,
+        )
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&work_dir);
+            e.to_string()
+        })?;
+        guides.push((
+            "bundle".to_owned(),
+            bundle_path.to_string_lossy().into_owned(),
+        ));
+        if cfg.still {
+            let out_png = std::env::temp_dir().join(format!("{stamp}-out.png"));
+            let hold_dur = seq
+                .duration()
+                .max(Time::from_seconds(DEFAULT_SECONDS).unwrap_or(Time::ZERO));
+            (bundle_path, out_png, None, hold_dur)
+        } else {
+            let out_mp4 = std::env::temp_dir().join(format!("{stamp}-out.mp4"));
+            let clip_dur = Time::from_seconds(seconds).unwrap_or(seq.duration());
+            (bundle_path, out_mp4, Some(seconds), clip_dur)
+        }
+    } else if cfg.still {
+        // Legacy 1-frame Still Lookdev PNG path for models without `guide_bundle` support.
         let guide_png = work_dir.join("guide.png");
         let out_png = std::env::temp_dir().join(format!("{stamp}-out.png"));
         let comp = Compositor::new(
@@ -536,7 +606,7 @@ fn run_once(
             .max(Time::from_seconds(DEFAULT_SECONDS).unwrap_or(Time::ZERO));
         (guide_png, out_png, None, hold_dur)
     } else {
-        // Short clip mode: render lightweight 320×192 3D clay/guide clip (~25 ms).
+        // Legacy short clip MP4 path for models without `guide_bundle` support.
         let guide_mp4 = work_dir.join("guide.mp4");
         let out_mp4 = std::env::temp_dir().join(format!("{stamp}-out.mp4"));
         kerf_engine::render::still::write_guide_mp4(
@@ -624,18 +694,7 @@ fn run_once(
             references.insert(0, resolved_str);
         }
     }
-    let mut guides: Vec<(String, String)> = spec
-        .guides
-        .iter()
-        .filter_map(|(name, s)| {
-            resolve_source_file(&shared.directory, s, &work_dir, &format!("guide_{name}"))
-                .map(|p| (name.clone(), p))
-        })
-        .collect();
-
-    // Auto-render aligned auxiliary 3D dense passes (`depth`, `normals`, `ids`, and in clip mode
-    // `motion`) whenever the configured model declares reading them and they are not already wired.
-    let model_reads = generator.model_reads(&model);
+    // Legacy per-pass auxiliary rendering when model does not advertise `guide_bundle`.
     let aux_passes: [(&str, &str, Pass, bool); 4] = [
         ("guide_depth", "depth", Pass::Depth, true),
         ("guide_normals", "normals", Pass::Normals, true),
@@ -643,7 +702,8 @@ fn run_once(
         ("guide_motion", "motion", Pass::Motion, false),
     ];
     for (read_key, guide_name, aux_pass, allow_still) in aux_passes {
-        if !model_reads.iter().any(|r| r == read_key)
+        if use_bundle
+            || !model_reads.iter().any(|r| r == read_key)
             || guides.iter().any(|(existing, _)| existing == guide_name)
             || aux_pass == spec.pass
             || (cfg.still && !allow_still)
@@ -1448,6 +1508,85 @@ mod tests {
                 "{key} pass must be PNG"
             );
         }
+
+        set(
+            &shared,
+            &tx,
+            NeuralRequest {
+                enabled: false,
+                ..NeuralRequest::default()
+            },
+        );
+    }
+
+    #[test]
+    fn live_neural_viewport_uses_single_lossless_kpb_bundle_when_model_reads_it() {
+        let _guard = TEST_GEN_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let project = proxy_project();
+        let png_bytes = sample_png_bytes(&project, dir.path());
+
+        let srv = MockServer::start_with_reads(
+            png_bytes,
+            150.0,
+            "vae",
+            &[
+                "guide",
+                "guide_bundle",
+                "guide_depth",
+                "guide_normals",
+                "guide_ids",
+                "guide_motion",
+                "first",
+                "ref",
+            ],
+        );
+        srv.configure_generator(dir.path());
+
+        let shared = Arc::new(crate::tests_support::shared(dir.path()));
+        *shared.model.lock().unwrap() = Some(project);
+        let (tx, rx) = crate::wake::outbox(32);
+
+        set(
+            &shared,
+            &tx,
+            NeuralRequest {
+                enabled: true,
+                still: Some(true),
+                decode: Some("vae".to_owned()),
+                ..NeuralRequest::default()
+            },
+        );
+
+        let mut saw_ready = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(Event::NeuralPreview(n)) = rx.recv_timeout(Duration::from_millis(50))
+                && n.status == NeuralPreviewStatus::Ready
+            {
+                saw_ready = true;
+                break;
+            }
+        }
+        assert!(saw_ready, "KPB1 bundle neural preview must emit Ready");
+
+        let seen = srv.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let guides = seen[0]["guides"].as_object().expect("guides object");
+        let bundle_sha = guides
+            .get("bundle")
+            .and_then(|v| v.as_str())
+            .expect("must upload single KPB1 bundle when model reads guide_bundle");
+        assert!(
+            !guides.contains_key("depth") && !guides.contains_key("normals"),
+            "should not duplicate individual auxiliary passes when KPB1 bundle is active: {guides:?}"
+        );
+        let uploaded = srv.uploaded.lock().unwrap();
+        let bytes = uploaded.get(bundle_sha).expect("bundle bytes uploaded");
+        assert!(
+            bytes.starts_with(kerf_engine::render::still::KPB_MAGIC),
+            "uploaded bundle must start with KPB1 magic"
+        );
 
         set(
             &shared,
