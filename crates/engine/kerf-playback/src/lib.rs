@@ -380,10 +380,11 @@ impl PlaybackSession {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .epoch,
         );
-        let drawn = if config.composited {
+        let drawn = if config.composited || config.pass != kerf_model::Pass::Picture {
             Some(Drawn::open(
                 &project,
                 config.frame_size(),
+                config.pass,
                 Arc::clone(&epoch),
                 &config.drawers,
             )?)
@@ -539,6 +540,9 @@ pub struct PlaybackConfig {
     pub audio_enabled: bool,
     /// The compositor draws the picture instead of the native decoders.
     pub composited: bool,
+    /// Which compositor pass to draw live (`Picture` by default; `Clay`, `Relative`/`Depth`,
+    /// `Normals`, `Ids`, `Motion` automatically render via the compositor).
+    pub pass: kerf_model::Pass,
     /// What lets the compositor's frames begin, for whoever opened the session to close
     /// before the process exits. Its own unless one is given.
     pub drawers: Drawers,
@@ -553,6 +557,7 @@ impl Default for PlaybackConfig {
             frame_height: None,
             audio_enabled: true,
             composited: false,
+            pass: kerf_model::Pass::Picture,
             drawers: Drawers::default(),
         }
     }
@@ -580,6 +585,15 @@ impl PlaybackConfig {
     /// says plays composited.
     pub fn with_composited(mut self, composited: bool) -> Self {
         self.composited = composited;
+        self
+    }
+
+    /// Select which compositor pass to draw live (any non-`Picture` pass enables composited drawing).
+    pub fn with_pass(mut self, pass: kerf_model::Pass) -> Self {
+        self.pass = pass;
+        if pass != kerf_model::Pass::Picture {
+            self.composited = true;
+        }
         self
     }
 
@@ -759,7 +773,8 @@ impl Worker {
                         self.drawn = None;
                         let size = self.config.frame_size();
                         let drawers = &self.config.drawers;
-                        match Drawn::open(&project, size, Arc::clone(&self.epoch), drawers) {
+                        let pass = self.config.pass;
+                        match Drawn::open(&project, size, pass, Arc::clone(&self.epoch), drawers) {
                             Ok(drawn) => self.drawn = Some(drawn),
                             Err(error) => self.emit(PlaybackEvent::Error(error)),
                         }

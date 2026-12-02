@@ -53,6 +53,7 @@ struct Arguments {
     neural_still: bool,
     neural_prompt: Option<String>,
     neural_ref: Option<String>,
+    viewer_pass: Option<String>,
     /// `--graph` and `--graph-node`: the shot's graph to open.
     graph: Option<kerf_editor::making::GraphStart>,
 }
@@ -72,7 +73,7 @@ impl Arguments {
     }
 }
 
-const USAGE: &str = "usage: kerf-editor [project | kerf://link…] [kerfd] [--quit-after-ms MS] [--settings-dir DIR] [--window-size WxH] [--render-preview] [--neural-preview [--neural-decode fast|crisp] [--neural-still] [--neural-prompt TEXT] [--neural-ref PATH]] [--screenshot FILE] [--graph MEDIA [--graph-node ID]]\n       kerf-editor --serve-mcp --dir PROJECT";
+const USAGE: &str = "usage: kerf-editor [project | kerf://link…] [kerfd] [--quit-after-ms MS] [--settings-dir DIR] [--window-size WxH] [--pass picture|clay|depth|normals|ids|motion] [--render-preview] [--neural-preview [--neural-decode fast|crisp] [--neural-still] [--neural-prompt TEXT] [--neural-ref PATH]] [--screenshot FILE] [--graph MEDIA [--graph-node ID]]\n       kerf-editor --serve-mcp --dir PROJECT";
 
 fn arguments(raw: &[String]) -> Result<Arguments, String> {
     let mut raw = raw.to_vec();
@@ -89,6 +90,7 @@ fn arguments(raw: &[String]) -> Result<Arguments, String> {
     let mut neural_still = false;
     let mut neural_prompt = None;
     let mut neural_ref = None;
+    let mut viewer_pass = None;
     let mut iter = raw.iter();
     while let Some(argument) = iter.next() {
         // `--option=value` as well as `--option value`.
@@ -127,6 +129,9 @@ fn arguments(raw: &[String]) -> Result<Arguments, String> {
             "--neural-still" => neural_still = true,
             "--neural-prompt" => neural_prompt = Some(value("a lookdev prompt")?),
             "--neural-ref" => neural_ref = Some(value("a reference image path")?),
+            "--pass" => {
+                viewer_pass = Some(value("a pass (picture|clay|depth|normals|ids|motion)")?)
+            }
             "--help" | "-h" => return Err(USAGE.into()),
             other if other.starts_with("--") => return Err(format!("unknown option {other}")),
             other if links::is_link(other) => links.push(other.to_owned()),
@@ -160,6 +165,7 @@ fn arguments(raw: &[String]) -> Result<Arguments, String> {
         neural_still,
         neural_prompt,
         neural_ref,
+        viewer_pass,
         graph,
     })
 }
@@ -270,6 +276,7 @@ fn main() {
     let neural_still = arguments.neural_still;
     let neural_prompt = arguments.neural_prompt;
     let neural_ref = arguments.neural_ref;
+    let viewer_pass = arguments.viewer_pass.filter(|_| project.is_some());
     let graph = arguments
         .graph
         .filter(|_| project.is_some() || link.is_some());
@@ -333,6 +340,9 @@ fn main() {
         }
         if render_preview {
             app::render_preview_when_up(cx);
+        }
+        if let Some(pass) = viewer_pass {
+            app::viewer_pass_when_up(pass, cx);
         }
         if neural_preview {
             app::neural_preview_when_up(neural_decode, neural_still, neural_prompt, neural_ref, cx);

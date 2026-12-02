@@ -23,8 +23,8 @@ use kerf_editor::stage::{
     base64_decode, hud, kerf_cutting, neural_button_label, neural_button_tip, neural_decode_label,
     neural_frame_mode_label, neural_lookdev_button_label, placed_clips, poster_source,
     preview_chip_words, previewed_version, releases_cover, shows_program, snap_bounds,
-    transport_reasons, transport_tip, wide, zoom_words, zoomed, Heard, Kept, TRANSPORT, WIDE_FROM,
-    ZOOMS,
+    transport_reasons, transport_tip, viewer_pass_button_label, viewer_pass_label, wide,
+    zoom_words, zoomed, Heard, Kept, TRANSPORT, WIDE_FROM, ZOOMS,
 };
 use kerf_editor::store::{Change, EditorState, Making, Preview};
 use kerf_editor::workspace::render_stop_holds;
@@ -2452,4 +2452,46 @@ fn neural_preview_state_transitions_and_transport_labels() {
         .notices
         .iter()
         .any(|notice| notice.error && notice.text.contains("no generation endpoint")));
+}
+
+#[test]
+fn viewer_pass_selector_state_and_labels() {
+    let mut state = EditorState::default();
+    assert!(state.neural.bg_preserve);
+    assert_eq!(viewer_pass_button_label(&state.viewer_pass), "Pass");
+    assert_eq!(viewer_pass_label(&state.viewer_pass), "Picture");
+
+    for (wire, expected_label) in [
+        ("clay", "Clay"),
+        ("depth", "Depth"),
+        ("normals", "Normals"),
+        ("ids", "IDs"),
+        ("motion", "Motion"),
+    ] {
+        let change = state.apply(&event(json!({
+            "type": "viewer_pass",
+            "pass": wire
+        })));
+        assert_eq!(change, Change::Preview);
+        assert_eq!(state.viewer_pass, wire);
+        assert_eq!(viewer_pass_label(&state.viewer_pass), expected_label);
+        assert_eq!(viewer_pass_button_label(&state.viewer_pass), expected_label);
+    }
+
+    // Returning to `picture` collapses the transport chip back to compact "Pass".
+    state.apply(&event(json!({
+        "type": "viewer_pass",
+        "pass": "picture"
+    })));
+    assert_eq!(viewer_pass_button_label(&state.viewer_pass), "Pass");
+
+    // `bgPreserve: false` propagates from wire event into `state.neural.bg_preserve`.
+    state.apply(&event(json!({
+        "type": "neural_preview",
+        "active": true,
+        "status": "ready",
+        "still": true,
+        "bgPreserve": false
+    })));
+    assert!(!state.neural.bg_preserve);
 }

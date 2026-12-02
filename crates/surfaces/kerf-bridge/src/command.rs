@@ -121,6 +121,21 @@ pub enum Command {
         /// Optional playhead position in seconds for 1-frame still lookdev.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         playhead: Option<f64>,
+        /// When `true` (default), preserve untouched real footage background via 3D-masked
+        /// dual-stream VACE (`guide_bg` + shadow apron + RG handoff); when `false`, regenerate
+        /// full frame from 3D proxy.
+        #[serde(
+            default,
+            rename = "bgPreserve",
+            skip_serializing_if = "Option::is_none"
+        )]
+        bg_preserve: Option<bool>,
+    },
+    /// Select which live compositor G-buffer pass the stage viewer draws (`picture`, `clay`,
+    /// `depth`, `normals`, `ids`, `motion`). Non-`picture` passes render live through the
+    /// compositor without modifying the project document.
+    ViewerPass {
+        pass: String,
     },
     /// Bring a file into the project. A project with a `media/` folder gets a copy there
     /// first (`<stem>-<8 hex of its SHA-256>.<ext>`, so every collaborator's copy of one file
@@ -515,6 +530,7 @@ impl Command {
             Self::PreviewStop => &CommandName::PreviewStop,
             Self::PreviewExit => &CommandName::PreviewExit,
             Self::NeuralPreview { .. } => &CommandName::NeuralPreview,
+            Self::ViewerPass { .. } => &CommandName::ViewerPass,
             Self::Import { .. } => &CommandName::Import,
             Self::Edit { .. } => &CommandName::Edit,
             Self::Undo { .. } => &CommandName::Undo,
@@ -619,6 +635,7 @@ kerf_runtime::named! {
         PreviewStop = "preview_stop",
         PreviewExit = "preview_exit",
         NeuralPreview = "neural_preview",
+        ViewerPass = "viewer_pass",
         Import = "import",
         Edit = "edit",
         Undo = "undo",

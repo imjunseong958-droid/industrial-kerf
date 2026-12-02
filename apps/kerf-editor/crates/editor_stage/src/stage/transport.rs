@@ -36,6 +36,37 @@ pub const TRANSPORT: [(&str, &str, Icon); 5] = [
 /// viewer's zoom.
 const TRANSPORT_MORE: [&str; 2] = ["playback.loop", "viewer.zoom"];
 
+/// The live compositor G-buffer passes available in the stage viewport inspector.
+pub const VIEWER_PASSES: [(&str, &str); 6] = [
+    ("picture", "Picture"),
+    ("clay", "Clay"),
+    ("depth", "Depth"),
+    ("normals", "Normals"),
+    ("ids", "IDs"),
+    ("motion", "Motion"),
+];
+
+/// Display name for a live compositor G-buffer pass (`"picture"` → `"Picture"`, etc.).
+pub fn viewer_pass_label(pass: &str) -> &'static str {
+    let (canon, _) = kerf_bridge::parse_viewer_pass(pass);
+    VIEWER_PASSES
+        .iter()
+        .find_map(|&(id, label)| (id == canon).then_some(label))
+        .unwrap_or("Picture")
+}
+
+/// Compact transport button label for the live G-buffer pass selector:
+/// `"Pass"` when showing normal `Picture`, or the active G-buffer name (`"Clay"`, `"Depth"`,
+/// `"Normals"`, `"IDs"`, `"Motion"`) when inspecting a 3D pass.
+pub fn viewer_pass_button_label(pass: &str) -> &'static str {
+    let (canon, _) = kerf_bridge::parse_viewer_pass(pass);
+    if canon == "picture" {
+        "Pass"
+    } else {
+        viewer_pass_label(canon)
+    }
+}
+
 /// What a transport control's tip says: its name while it can be pressed;
 /// greyed, its name and why not.
 pub fn transport_tip(name: &str, reason: Option<&str>) -> String {
@@ -250,6 +281,7 @@ impl StageView {
             )
             .child(loop_button(looping, marked, &keys, cx))
             .child(self.zoom_button(&keys, cx))
+            .child(self.pass_button(cx))
             .child(ui::hairline(false).h(px(16.0)).mx(px(theme::space::S4)))
             .children(self.tool_buttons(drawable, cx))
             .children(self.tool.map(|tool| {
@@ -409,6 +441,120 @@ impl StageView {
                 }),
             ))
             .children(self.zoom_menu())
+    }
+
+    /// Live multi-pass G-buffer selector ("Pass" / "Clay" / "Depth" / "Normals" / "IDs" / "Motion"),
+    /// opening its menu right over the transport.
+    fn pass_button(&self, cx: &Context<Self>) -> Div {
+        let session = self.session.read(cx);
+        let connected = session.state.connection == Connection::Connected;
+        let current = session.state.viewer_pass.clone();
+        let (canon, _) = kerf_bridge::parse_viewer_pass(&current);
+        let inspecting = canon != "picture";
+        let open = self.pass_menu.is_some();
+        let label = viewer_pass_button_label(canon);
+        let tip = (!open).then(|| {
+            if inspecting {
+                ui::Tip::new(format!(
+                    "G-buffer pass: {} · click to switch",
+                    viewer_pass_label(canon)
+                ))
+            } else {
+                ui::Tip::new("Inspect 3D G-buffer pass (Clay, Depth, Normals, IDs, Motion)")
+            }
+        });
+        div()
+            .relative()
+            .pl(px(theme::space::S2))
+            .child(ui::tip_on(
+                theme::type_style(
+                    ui::capture_trigger("viewer-pass", {
+                        let this = cx.entity().downgrade();
+                        move |_, window, cx| {
+                            this.update(cx, |this, cx| {
+                                if this.session.read(cx).state.connection == Connection::Connected {
+                                    this.toggle_pass_menu(window, cx);
+                                }
+                            })
+                            .ok();
+                        }
+                    }),
+                    text::CONTROL,
+                )
+                .flex()
+                .items_center()
+                .h(px(22.0))
+                .px(px(7.0))
+                .rounded(px(theme::radius::CONTROL))
+                .when(connected, |el| el.cursor_pointer())
+                .text_color(if !connected {
+                    theme::ink3()
+                } else if inspecting {
+                    theme::accent()
+                } else if open {
+                    theme::ink()
+                } else {
+                    theme::ink3()
+                })
+                .when(open || inspecting, |button| button.bg(theme::on()))
+                .when(connected && !open, |button| {
+                    button.hover(|style| style.bg(theme::raised()).text_color(theme::ink()))
+                })
+                .child(label),
+                tip,
+            ))
+            .children(self.pass_menu())
+    }
+
+    /// Switches the live stage viewport G-buffer pass and closes the pass menu.
+    pub fn set_viewer_pass(&mut self, pass: &str, cx: &mut Context<Self>) {
+        self.pass_menu = None;
+        self.session.update(cx, |session, cx| {
+            session.set_viewer_pass(pass);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// Opens or closes the live G-buffer pass selector menu over the transport.
+    pub fn toggle_pass_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pass_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
+        self.zoom_menu = None;
+        let current = self.session.read(cx).state.viewer_pass.clone();
+        let (canon, _) = kerf_bridge::parse_viewer_pass(&current);
+        let this = cx.entity().downgrade();
+        let items = VIEWER_PASSES
+            .map(|(id, label)| {
+                let this = this.clone();
+                ui::MenuItem::new(label)
+                    .checked(id == canon)
+                    .on_choose(move |_, cx| {
+                        let _ = this.update(cx, |stage, cx| stage.set_viewer_pass(id, cx));
+                    })
+            })
+            .to_vec();
+        let menu = cx.new(|cx| ui::Menu::new(items, window, cx).width(148.0).from_keys());
+        let dismissed = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
+            this.pass_menu = None;
+            cx.notify();
+        });
+        self.pass_menu = Some((menu, dismissed));
+        cx.notify();
+    }
+
+    /// The G-buffer pass menu, anchored over the transport's pass button.
+    fn pass_menu(&self) -> Option<impl IntoElement + use<>> {
+        let (menu, _) = self.pass_menu.as_ref()?;
+        Some(
+            div()
+                .absolute()
+                .bottom(px(layout::TRANSPORT - 4.0))
+                .left(px(0.0))
+                .child(menu.clone()),
+        )
     }
 
     /// The mask tools, the one out held down; greyed while there is no

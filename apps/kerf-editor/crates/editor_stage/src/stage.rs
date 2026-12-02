@@ -49,7 +49,8 @@ pub use stand_in::{placed_clips, poster_source, releases_cover};
 pub use tools::{mask_tool_id, MaskTool};
 pub use transport::{
     neural_button_label, neural_button_tip, neural_decode_label, neural_frame_mode_label,
-    neural_lookdev_button_label, transport_reasons, transport_tip, TRANSPORT,
+    neural_lookdev_button_label, transport_reasons, transport_tip, viewer_pass_button_label,
+    viewer_pass_label, TRANSPORT, VIEWER_PASSES,
 };
 
 use activity::{Hue, Said};
@@ -213,6 +214,8 @@ pub struct StageView {
     /// The zoom's menu while it is open (the kit's: its keys, Esc and a
     /// press outside close it), and what drops it as it closes.
     zoom_menu: Option<(Entity<ui::Menu>, Subscription)>,
+    /// The live G-buffer pass selector menu (`Picture`, `Clay`, `Depth`, `Normals`, `IDs`, `Motion`).
+    pass_menu: Option<(Entity<ui::Menu>, Subscription)>,
     /// The Live Lookdev prompt/reference popover anchored above the Neural controls.
     lookdev_menu: Option<(Entity<lookdev::LookdevView>, Subscription)>,
     hue: Option<Hue>,
@@ -349,6 +352,7 @@ impl StageView {
             canvas: Rc::new(Cell::new(None)),
             zoom: 0.0,
             zoom_menu: None,
+            pass_menu: None,
             lookdev_menu: None,
             hue: None,
             last_hue: Hue::Kerf,

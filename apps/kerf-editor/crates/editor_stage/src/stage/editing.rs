@@ -90,8 +90,8 @@ impl StageView {
         let (Some(picture), Some(canvas)) = (self.picture.get(), self.canvas.get()) else {
             return;
         };
-        if self.zoom_menu.take().is_some() {
-            // A press on the picture closes the zoom's menu (as a press
+        if self.zoom_menu.take().is_some() || self.pass_menu.take().is_some() {
+            // A press on the picture closes the zoom or pass menu (as a press
             // outside it), and does nothing else: it would play. The keys
             // stay where they were.
             window.prevent_default();

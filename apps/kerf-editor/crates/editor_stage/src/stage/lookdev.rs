@@ -19,6 +19,7 @@ pub(super) struct LookdevView {
     reference: Entity<TextInput>,
     still: bool,
     fast: bool,
+    bg_preserve: bool,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -86,6 +87,7 @@ impl LookdevView {
             reference,
             still: neural.still,
             fast: neural.fast(),
+            bg_preserve: neural.bg_preserve,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
@@ -100,11 +102,13 @@ impl LookdevView {
         let reference = self.reference.read(cx).text().trim().to_owned();
         let decode = if self.fast { "surrogate" } else { "vae" };
         let still = self.still;
+        let bg_preserve = self.bg_preserve;
         self.session.update(cx, |session, cx| {
             session.set_neural_options(
                 true,
                 Some(decode),
                 Some(still),
+                Some(bg_preserve),
                 Some(&prompt),
                 Some(&reference),
             );
@@ -117,14 +121,23 @@ impl LookdevView {
         self.prompt.update(cx, |input, cx| input.set_text("", cx));
         self.reference
             .update(cx, |input, cx| input.set_text("", cx));
+        self.bg_preserve = true;
         let decode = if self.fast { "surrogate" } else { "vae" };
         let still = self.still;
         self.session.update(cx, |session, cx| {
             if session.state.neural.active {
-                session.set_neural_options(true, Some(decode), Some(still), Some(""), Some(""));
+                session.set_neural_options(
+                    true,
+                    Some(decode),
+                    Some(still),
+                    Some(true),
+                    Some(""),
+                    Some(""),
+                );
             } else {
                 session.state.neural.prompt = None;
                 session.state.neural.reference = None;
+                session.state.neural.bg_preserve = true;
             }
             cx.notify();
         });
@@ -270,7 +283,24 @@ impl Render for LookdevView {
                                 cx.notify();
                             })),
                     )
-                    .child(div().flex_1())
+                    .child(ui::hairline(false).h(px(14.0)).mx(px(theme::space::S2)))
+                    .child(
+                        mode_chip("lookdev-bg-preserve", "Keep BG", self.bg_preserve)
+                            .tooltip(
+                                "Preserve untouched real background via 3D-masked dual-stream VACE",
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.bg_preserve = !this.bg_preserve;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(theme::space::S6))
                     .child(
                         ui::button("lookdev-clear", "Reset")
                             .small()

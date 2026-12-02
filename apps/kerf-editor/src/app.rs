@@ -947,6 +947,36 @@ pub fn render_preview_when_up(cx: &mut App) {
     .detach();
 }
 
+/// Selects a live compositor G-buffer pass on the first project open once kerfd has it
+/// (`--pass picture|clay|depth|normals|ids|motion`).
+pub fn viewer_pass_when_up(pass: String, cx: &mut App) {
+    let Some(session) = cx
+        .try_global::<Opened>()
+        .and_then(|opened| opened.0.first())
+        .and_then(|open| open.session.upgrade())
+    else {
+        return;
+    };
+    fn apply(session: &Entity<Session>, pass: &str, cx: &mut App) {
+        session.update(cx, |session, cx| {
+            session.set_viewer_pass(pass);
+            cx.notify();
+        });
+    }
+    if session.read(cx).state.opened_or_failed() {
+        apply(&session, &pass, cx);
+        return;
+    }
+    let mut waiting = true;
+    cx.subscribe(&session, move |session, _: &Change, cx| {
+        if waiting && session.read(cx).state.opened_or_failed() {
+            waiting = false;
+            apply(&session, &pass, cx);
+        }
+    })
+    .detach();
+}
+
 /// Enables Live Neural Viewport preview on the first project open once kerfd
 /// has it (`--neural-preview`, with optional `--neural-decode`, `--neural-still`,
 /// `--neural-prompt`, and `--neural-ref`).
@@ -973,7 +1003,7 @@ pub fn neural_preview_when_up(
         cx: &mut App,
     ) {
         session.update(cx, |session, cx| {
-            session.set_neural_options(true, decode, Some(still), prompt, reference);
+            session.set_neural_options(true, decode, Some(still), None, prompt, reference);
             cx.notify();
         });
     }

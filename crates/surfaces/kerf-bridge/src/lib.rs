@@ -114,6 +114,7 @@ mod tools;
 mod tracks;
 mod updates;
 mod viewer;
+pub use viewer::parse_viewer_pass;
 mod wake;
 mod workers;
 
@@ -486,9 +487,11 @@ impl Bridge {
                     _ => false,
                 }
             }
-            Command::Play | Command::Pause | Command::Volume { .. } | Command::Solo { .. } => {
-                self.media.try_send(command).is_ok()
-            }
+            Command::Play
+            | Command::Pause
+            | Command::Volume { .. }
+            | Command::Solo { .. }
+            | Command::ViewerPass { .. } => self.media.try_send(command).is_ok(),
             Command::Abort => self.shared.agent.try_stop(),
             Command::EffectPreviews(request) => {
                 let generation = self.shared.effect_previews.fetch_add(1, Ordering::SeqCst) + 1;
@@ -573,6 +576,7 @@ impl Bridge {
                 model,
                 seconds,
                 playhead,
+                bg_preserve,
             } => {
                 viewer::neural::set(
                     &self.shared,
@@ -586,6 +590,7 @@ impl Bridge {
                         model,
                         seconds,
                         playhead,
+                        bg_preserve,
                     },
                 );
                 true
