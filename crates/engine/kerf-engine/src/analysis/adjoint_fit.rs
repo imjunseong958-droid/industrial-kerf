@@ -28,6 +28,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
+use crate::analysis::homography_motion::{compute_motion_envelope, MotionBackgroundMode};
+use crate::analysis::interior_flow::{
+    eval_interior_motion_adjoint_scaled, rgba_to_luma_01, InteriorMotionPair, InteriorPrevState,
+};
 use crate::analysis::proxy::{
     euclidean_dt, follow_with_recovery, rasterize_outline_mask, score_masks, BinaryMask, MaskScore,
 };
@@ -68,8 +72,148 @@ impl AdjointCamera {
         }
     }
 
+    /// Construct an `AdjointCamera` matching `kerf_compose::SceneCamera` pixel-for-pixel at
+    /// canvas `(width, height)` (supports arbitrary animated `gen=camera` transforms,
+    /// `geodesic=true` $SE(3)$ trajectories, and parent rigs).
+    pub fn from_scene_camera(sc: kerf_compose::SceneCamera, width: usize, height: usize) -> Self {
+        let h = height.max(1) as f64;
+        Self {
+            width: width.max(1),
+            height: height.max(1),
+            eye: sc.eye,
+            right: sc.right,
+            down: sc.down,
+            forward: sc.forward,
+            focal_px: (sc.focal_norm * h).max(1.0),
+        }
+    }
+
     pub fn aspect(&self) -> f64 {
         self.width as f64 / self.height.max(1) as f64
+    }
+
+    pub fn fov_deg(&self) -> f64 {
+        (0.5 * (self.height as f64) / self.focal_px.max(1e-6))
+            .atan()
+            .to_degrees()
+            * 2.0
+    }
+
+    /// General-camera gauge-invariant placement `(x, y, z, scale)` from a normalized 2D bbox
+    /// `[x0, y0, x1, y1]` onto the horizontal ground plane `y_world = ground_y`.
+    /// Reduces identically to `synth::gauge_place_from_bbox` for a resting camera while placing
+    /// subjects cleanly inside the frustum of any panned, tilted, or translated 3D camera.
+    pub fn gauge_place_from_bbox(
+        &self,
+        bbox: [f64; 4],
+        ground_y: f64,
+        clip_height: f64,
+    ) -> Result<(f64, f64, f64, f64)> {
+        let [x0, y0, x1, y1] = bbox;
+        if !(x1 > x0 && y1 > y0 && (0.0..=1.0).contains(&x0) && (0.0..=1.0).contains(&y1)) {
+            return Err(EngineError::msg(
+                "gauge placement `box` must be [x0, y0, x1, y1] with 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1",
+            ));
+        }
+        let aspect = self.aspect();
+        let f_norm = self.focal_px / self.height.max(1) as f64;
+        let ray_dir = |u_norm: f64, v_norm: f64| -> [f64; 3] {
+            let rx = (u_norm - 0.5) * self.width as f64 / self.focal_px;
+            let ry = (v_norm - 0.5) * self.height as f64 / self.focal_px;
+            [
+                self.forward[0] + rx * self.right[0] + ry * self.down[0],
+                self.forward[1] + rx * self.right[1] + ry * self.down[1],
+                self.forward[2] + rx * self.right[2] + ry * self.down[2],
+            ]
+        };
+        let u_mid = 0.5 * (x0 + x1);
+        let dir_bot = ray_dir(u_mid, y1);
+        let dir_top = ray_dir(u_mid, y0);
+        let dy_world = ground_y - self.eye[1];
+        let dist = if dir_bot[1] > 0.02 && dy_world > 0.02 {
+            (dy_world / dir_bot[1]).clamp(0.35 * f_norm, 25.0 * f_norm)
+        } else {
+            // Fallback when looking upward or ground plane is parallel to bottom ray.
+            let dy_bot = (y1 - 0.5).max(0.02);
+            (ground_y.max(0.05) * f_norm / dy_bot).clamp(0.35 * f_norm, 25.0 * f_norm)
+        };
+        let p_bot = [
+            self.eye[0] + dist * dir_bot[0],
+            self.eye[1] + dist * dir_bot[1],
+            self.eye[2] + dist * dir_bot[2],
+        ];
+        let p_top = [
+            self.eye[0] + dist * dir_top[0],
+            self.eye[1] + dist * dir_top[1],
+            self.eye[2] + dist * dir_top[2],
+        ];
+        let world_h = (p_bot[1] - p_top[1]).abs().clamp(0.05, 20.0);
+        let center_y = p_bot[1] - 0.5 * world_h;
+        let x = p_bot[0] / aspect.max(1e-6);
+        let y = center_y;
+        let z = p_bot[2];
+        let scale = (world_h / clip_height.max(0.05)).clamp(0.05, 20.0);
+        Ok((x, y, z, scale))
+    }
+
+    /// Project out the $\mathrm{Sim}(3)$ projective viewing-ray scale-depth nullspace generator
+    /// `[r_x / aspect, r_y, r_z, scale]` (where `r = p - eye`) from `grad[0..4]` so scale and
+    /// depth along the camera ray cannot co-drift under ANY camera orientation or position.
+    #[inline]
+    fn project_gauge_orthogonal(
+        &self,
+        cur_x: f64,
+        cur_y: f64,
+        cur_z: f64,
+        cur_s: f64,
+        grad: &mut [f64],
+    ) {
+        let aspect = self.aspect().max(1e-6);
+        let rx = (cur_x * aspect - self.eye[0]) / aspect;
+        let ry = cur_y - self.eye[1];
+        let rz = cur_z - self.eye[2];
+        let norm = (rx * rx + ry * ry + rz * rz + cur_s * cur_s)
+            .sqrt()
+            .max(1e-6);
+        let u = [rx / norm, ry / norm, rz / norm, cur_s / norm];
+        let g_par = grad[0] * u[0] + grad[1] * u[1] + grad[2] * u[2] + grad[3] * u[3];
+        for (k, &uk) in u.iter().enumerate() {
+            grad[k] -= 0.85 * g_par * uk;
+        }
+    }
+
+    /// Keep world center `(x * aspect, y, z)` strictly in front of the camera (`cz in [cz_lo, cz_hi]`)
+    /// by shifting along `self.forward` if needed (handles rotated/translated cameras cleanly).
+    #[inline]
+    fn clamp_forward_depth(&self, cand: &mut [f64], cz_lo: f64, cz_hi: f64) {
+        let aspect = self.aspect().max(1e-6);
+        let rel = [
+            cand[0] * aspect - self.eye[0],
+            cand[1] - self.eye[1],
+            cand[2] - self.eye[2],
+        ];
+        let cz = dot3(rel, self.forward);
+        if cz < cz_lo {
+            let shift = cz_lo - cz;
+            cand[0] += (shift * self.forward[0]) / aspect;
+            cand[1] += shift * self.forward[1];
+            cand[2] += shift * self.forward[2];
+        } else if cz > cz_hi {
+            let shift = cz_hi - cz;
+            cand[0] += (shift * self.forward[0]) / aspect;
+            cand[1] += shift * self.forward[1];
+            cand[2] += shift * self.forward[2];
+        }
+    }
+
+    #[inline]
+    fn forward_depth_of(&self, x_clip: f64, y_clip: f64, z_clip: f64) -> f64 {
+        let rel = [
+            x_clip * self.aspect() - self.eye[0],
+            y_clip - self.eye[1],
+            z_clip - self.eye[2],
+        ];
+        dot3(rel, self.forward)
     }
 
     /// Project a world point `p` (in Kerf frame-height units) to `(u, v, z_cam)` in pixels.
@@ -588,6 +732,79 @@ pub struct ReynoldsEval {
     pub grad: Vec<f64>,
     pub mask: BinaryMask,
     pub score: MaskScore,
+    /// Per-pixel camera-space depth buffer (`f64::INFINITY` on background), reused directly by
+    /// visible-surface interior optical-flow & photometric pullback adjoints at zero extra cost.
+    pub zbuf: Vec<f64>,
+}
+
+/// Fast depth-only software rasterization returning the per-pixel camera-space depth buffer
+/// `zbuf` (`w * h`), used to establish frame `k - 1` surface visibility for interior pullback.
+pub fn rasterize_zbuf(
+    world_verts: &[[f64; 3]],
+    triangles: &[[u32; 3]],
+    cam: &AdjointCamera,
+) -> Vec<f64> {
+    let (w, h) = (cam.width, cam.height);
+    let wh = (w * h).max(1);
+    let proj: Vec<Option<[f64; 3]>> = world_verts.iter().map(|&p| cam.project(p)).collect();
+    let mut zbuf = vec![f64::INFINITY; wh];
+    for &[ia, ib, ic] in triangles {
+        let (Some(a), Some(b), Some(c)) = (proj[ia as usize], proj[ib as usize], proj[ic as usize])
+        else {
+            continue;
+        };
+        let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        if area.abs() < 1e-6 {
+            continue;
+        }
+        let inv_area = 1.0 / area;
+        let max_x_f = a[0].max(b[0]).max(c[0]);
+        let min_x_f = a[0].min(b[0]).min(c[0]);
+        let max_y_f = a[1].max(b[1]).max(c[1]);
+        let min_y_f = a[1].min(b[1]).min(c[1]);
+        if max_x_f < 0.0 || min_x_f >= w as f64 || max_y_f < 0.0 || min_y_f >= h as f64 {
+            continue;
+        }
+        let min_x = min_x_f.floor().max(0.0) as usize;
+        let max_x = max_x_f.ceil().min((w - 1) as f64) as usize;
+        let min_y = min_y_f.floor().max(0.0) as usize;
+        let max_y = max_y_f.ceil().min((h - 1) as f64) as usize;
+        if min_x > max_x || min_y > max_y {
+            continue;
+        }
+        let (iz0, iz1, iz2) = (1.0 / a[2], 1.0 / b[2], 1.0 / c[2]);
+        let dw0_dx = -(c[1] - b[1]) * inv_area;
+        let dw0_dy = (c[0] - b[0]) * inv_area;
+        let dw1_dx = -(a[1] - c[1]) * inv_area;
+        let dw1_dy = (a[0] - c[0]) * inv_area;
+        let sx0 = min_x as f64 + 0.5;
+        let sy0 = min_y as f64 + 0.5;
+        let mut w0_row = ((c[0] - b[0]) * (sy0 - b[1]) - (c[1] - b[1]) * (sx0 - b[0])) * inv_area;
+        let mut w1_row = ((a[0] - c[0]) * (sy0 - c[1]) - (a[1] - c[1]) * (sx0 - c[0])) * inv_area;
+        for py in min_y..=max_y {
+            let row = py * w;
+            let mut w0 = w0_row;
+            let mut w1 = w1_row;
+            for px in min_x..=max_x {
+                let w2 = 1.0 - w0 - w1;
+                if w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6 {
+                    let iz = w0 * iz0 + w1 * iz1 + w2 * iz2;
+                    if iz > 1e-9 {
+                        let z = 1.0 / iz;
+                        let idx = row + px;
+                        if z < zbuf[idx] {
+                            zbuf[idx] = z;
+                        }
+                    }
+                }
+                w0 += dw0_dx;
+                w1 += dw1_dx;
+            }
+            w0_row += dw0_dy;
+            w1_row += dw1_dy;
+        }
+    }
+    zbuf
 }
 
 /// Rasterize `world_verts`/`triangles` through `cam`, evaluate the exact SDF area energy
@@ -820,6 +1037,7 @@ pub fn eval_reynolds_adjoint(
         grad,
         mask,
         score,
+        zbuf,
     }
 }
 
@@ -955,14 +1173,16 @@ pub struct RigidFitOptions<'a> {
     pub allow_tilt_roll: bool,
 }
 
-/// Optional 4D Discrete Euler-Lagrange temporal coupling neighbors for a rigid keyframe.
-#[derive(Clone, Copy, Debug, Default)]
-struct RigidTemporalAnchor {
+/// Optional 4D Discrete Euler-Lagrange temporal coupling neighbors + interior flow/photometric
+/// pullback state for a rigid keyframe.
+#[derive(Clone, Copy, Default)]
+struct RigidTemporalAnchor<'a> {
     prev: Option<[f64; 7]>,
     next: Option<[f64; 7]>,
     lambda_v: f64,
     lambda_a: f64,
     multi_yaw: bool,
+    interior: Option<&'a InteriorPrevState<'a>>,
 }
 
 /// Optimize a 7-DoF rigid pose (`x, y, z, scale, rotate_x, rotate_y, rotation`) of `mesh` against
@@ -986,12 +1206,34 @@ pub fn fit_rigid_adjoint(
     )
 }
 
+/// Optimize a 7-DoF rigid pose combining Reynolds-Transport exterior boundary adjoints with
+/// Track 7 visible-surface pullback optical-flow & photometric brightness-constancy adjoints.
+pub fn fit_rigid_adjoint_with_interior(
+    mesh: &LocalMesh,
+    cam: &AdjointCamera,
+    target: &TargetSdf,
+    opts: &RigidFitOptions<'_>,
+    interior: Option<&InteriorPrevState<'_>>,
+) -> AdjointRigidResult {
+    fit_rigid_adjoint_inner(
+        mesh,
+        cam,
+        target,
+        opts,
+        RigidTemporalAnchor {
+            multi_yaw: interior.is_none(),
+            interior,
+            ..RigidTemporalAnchor::default()
+        },
+    )
+}
+
 fn fit_rigid_adjoint_inner(
     mesh: &LocalMesh,
     cam: &AdjointCamera,
     target: &TargetSdf,
     opts: &RigidFitOptions<'_>,
-    anchor: RigidTemporalAnchor,
+    anchor: RigidTemporalAnchor<'_>,
 ) -> AdjointRigidResult {
     let RigidFitOptions {
         clip_id,
@@ -1008,15 +1250,28 @@ fn fit_rigid_adjoint_inner(
 
     // Build silhouette-preserving spatial-clustered proxy LOD (<= 1,800 tris) once so high-poly
     // Smooth-CSG SDF meshes (8k-38k tris) fit 5x-20x faster with <0.003 IoU difference.
-    let lod_holder = (mesh.triangles.len() > 1_800).then(|| mesh.decimate_for_fit(1_800));
+    // Skip decimation if an interior anchor already references `mesh`'s vertex indices.
+    let lod_holder = (mesh.triangles.len() > 1_800 && anchor.interior.is_none())
+        .then(|| mesh.decimate_for_fit(1_800));
     let fit_mesh = lod_holder.as_ref().unwrap_or(mesh);
 
-    let eval_at = |pose: RigidPose7| -> ReynoldsEval {
+    let eval_at = |pose: RigidPose7, stage_w: [f64; 2]| -> ReynoldsEval {
         let (w, j) = pose_mesh_7dof(fit_mesh, clip_height, aspect, pose);
-        eval_reynolds_adjoint(&w, &j, 7, &fit_mesh.triangles, cam, target)
+        let mut ev = eval_reynolds_adjoint(&w, &j, 7, &fit_mesh.triangles, cam, target);
+        if let Some(int_prev) = anchor.interior {
+            let iev =
+                eval_interior_motion_adjoint_scaled(int_prev, &w, &j, 7, cam, &ev.zbuf, stage_w);
+            ev.energy += iev.energy;
+            for k in 0..7 {
+                ev.grad[k] += iev.grad[k];
+            }
+        }
+        ev
     };
 
-    let orig_first = eval_at(init);
+    let stage1_w = [1.0, 1.0];
+    let stage2_w = [0.15, 1.60];
+    let orig_first = eval_at(init, stage1_w);
     let before = orig_first.score;
     let before_energy = orig_first.energy;
 
@@ -1032,7 +1287,7 @@ fn fit_rigid_adjoint_inner(
             .map(|&step_deg| {
                 let mut p = init;
                 p.rotate_y = wrap_deg(init.rotate_y + step_deg);
-                let ev = eval_at(p);
+                let ev = eval_at(p, stage1_w);
                 (ev.energy, p, ev)
             })
             .collect();
@@ -1052,7 +1307,7 @@ fn fit_rigid_adjoint_inner(
             start_eval = orig.2;
         } else {
             start_pose = init;
-            start_eval = eval_at(init);
+            start_eval = eval_at(init, stage1_w);
         }
     }
 
@@ -1061,9 +1316,13 @@ fn fit_rigid_adjoint_inner(
     let mut best_energy = start_eval.energy;
     let mut best_score = start_eval.score;
     let s0 = init.scale.max(0.1);
-    let z0 = init.z.max(0.25);
-    let z_lo = (z0 * 0.35).max(0.15);
-    let z_hi = (z0 * 2.5).clamp(2.5, 16.0);
+    let cz0 = cam.forward_depth_of(init.x, init.y, init.z).max(0.25);
+    let cz_lo = (cz0 * 0.35).max(0.20);
+    let cz_hi = (cz0 * 2.5).clamp(2.5, 18.0);
+    let x_lo = init.x - 2.5;
+    let x_hi = init.x + 2.5;
+    let y_lo = init.y - 2.0;
+    let y_hi = init.y + 2.0;
     let s_lo = (s0 * 0.45).max(0.08);
     let s_hi = (s0 * 2.2).clamp(1.2, 6.0);
 
@@ -1083,26 +1342,34 @@ fn fit_rigid_adjoint_inner(
     let mut v = [0.0f64; 7];
     let (beta1, beta2, eps) = (0.85f64, 0.99f64, 1e-8f64);
 
+    let stage2_it = if anchor.interior.is_some() && max_iter >= 16 {
+        (max_iter * 55) / 100
+    } else {
+        usize::MAX
+    };
+    let mut cur_stage_w = stage1_w;
     let mut last_eval = start_eval;
     let mut ran = 0usize;
     for it in 1..=max_iter {
+        if it == stage2_it {
+            // Homotopy transition: carry Stage 1 winner into Stage 2 zero-bias direct photometry.
+            cur_stage_w = stage2_w;
+            cur = best_pose;
+            last_eval = eval_at(RigidPose7::from_array(cur), cur_stage_w);
+            best_energy = last_eval.energy;
+            best_score = last_eval.score;
+            m = [0.0f64; 7];
+        }
         ran = it;
         let decay = 1.0 / (1.0 + 0.03 * (it as f64));
         let b1_corr = 1.0 - beta1.powi(it as i32);
         let b2_corr = 1.0 - beta2.powi(it as i32);
 
-        // Projective gauge-fiber quotient: (tx, ty, tz, s) -> lambda * (tx, ty, tz, s) leaves
-        // perspective projection invariant. Adding log-scale gauge fixing + projecting out
-        // gauge-parallel (z, scale) co-drift prevents runaway (scale -> 5.8, z -> 11.5).
+        // Projective gauge-fiber quotient: (p - eye, s) -> lambda * (p - eye, s) leaves
+        // perspective projection invariant under ANY 3D camera.
         let mut grad = [0.0f64; 7];
         grad.copy_from_slice(&last_eval.grad[..7]);
-        // Gauge-parallel unit direction in (z, scale) subspace: [z, scale] / hypot(z, scale).
-        let gz_norm = cur[2].hypot(cur[3]).max(1e-6);
-        let uz = cur[2] / gz_norm;
-        let us = cur[3] / gz_norm;
-        let g_par = grad[2] * uz + grad[3] * us;
-        grad[2] -= 0.85 * g_par * uz;
-        grad[3] -= 0.85 * g_par * us;
+        cam.project_gauge_orthogonal(cur[0], cur[1], cur[2], cur[3], &mut grad);
 
         // Smooth gauge-fixing restoring potential on log(scale / s0) + gentle upright prior
         // scaled well below typical Reynolds SDF gradients (~1e-3/deg) so true 20-30 deg tilts
@@ -1171,18 +1438,20 @@ fn fit_rigid_adjoint_inner(
         for k in 0..7 {
             cand[k] -= step[k];
         }
-        // Keep physical & gauge-fixed parameter bounds sane.
-        cand[0] = cand[0].clamp(-2.5, 2.5);
-        cand[1] = cand[1].clamp(-2.0, 2.0);
-        cand[2] = cand[2].clamp(z_lo, z_hi);
+        // Keep physical & gauge-fixed parameter bounds sane relative to the active 3D camera.
+        cand[0] = cand[0].clamp(x_lo, x_hi);
+        cand[1] = cand[1].clamp(y_lo, y_hi);
+        cam.clamp_forward_depth(&mut cand, cz_lo, cz_hi);
         cand[3] = cand[3].clamp(s_lo, s_hi);
         cand[4] = cand[4].clamp(-65.0, 65.0);
         cand[5] = wrap_deg(cand[5]);
         cand[6] = cand[6].clamp(-65.0, 65.0);
 
-        let ev = eval_at(RigidPose7::from_array(cand));
+        let ev = eval_at(RigidPose7::from_array(cand), cur_stage_w);
         let improved = ev.energy < best_energy - 1e-6
-            || (ev.energy <= best_energy + 1e-4 && ev.score.iou > best_score.iou + 1e-4);
+            || (anchor.interior.is_none()
+                && ev.energy <= best_energy + 1e-4
+                && ev.score.iou > best_score.iou + 1e-4);
         if improved {
             best_energy = ev.energy;
             best_score = ev.score;
@@ -1190,7 +1459,7 @@ fn fit_rigid_adjoint_inner(
         }
         cur = cand;
         last_eval = ev;
-        if best_score.iou > 0.965 && best_score.chamfer < 0.006 {
+        if anchor.interior.is_none() && best_score.iou > 0.965 && best_score.chamfer < 0.006 {
             break;
         }
     }
@@ -1497,13 +1766,15 @@ pub struct HumanoidFitSpec<'a> {
     pub out_glb: Option<(&'a Path, &'a str)>,
 }
 
-/// Optional 4D Discrete Euler-Lagrange temporal coupling neighbors for a humanoid pose keyframe.
-#[derive(Clone, Copy, Debug, Default)]
-struct PoseTemporalAnchor {
+/// Optional 4D Discrete Euler-Lagrange temporal coupling neighbors + interior flow/photometric
+/// pullback state for a humanoid pose keyframe.
+#[derive(Clone, Copy, Default)]
+struct PoseTemporalAnchor<'a> {
     prev: Option<[f64; POSE_N_PARAMS]>,
     next: Option<[f64; POSE_N_PARAMS]>,
     lambda_v: f64,
     lambda_a: f64,
+    interior: Option<&'a InteriorPrevState<'a>>,
 }
 
 struct HumanoidSolveCtx<'a> {
@@ -1520,7 +1791,7 @@ fn solve_humanoid_params(
     target: &TargetSdf,
     init: [f64; POSE_N_PARAMS],
     iterations: usize,
-    anchor: PoseTemporalAnchor,
+    anchor: PoseTemporalAnchor<'_>,
 ) -> ([f64; POSE_N_PARAMS], MaskScore, MaskScore, usize) {
     let HumanoidSolveCtx {
         base_scene,
@@ -1529,12 +1800,31 @@ fn solve_humanoid_params(
         clip_height,
     } = *ctx;
     let aspect = cam.aspect();
-    let eval_at = |p: &[f64; POSE_N_PARAMS]| -> ReynoldsEval {
+    let eval_at = |p: &[f64; POSE_N_PARAMS], stage_w: [f64; 2]| -> ReynoldsEval {
         let (w, j) = eval_humanoid_fk_and_jac(base_scene, local_mesh, clip_height, aspect, p);
-        eval_reynolds_adjoint(&w, &j, POSE_N_PARAMS, &local_mesh.triangles, cam, target)
+        let mut ev =
+            eval_reynolds_adjoint(&w, &j, POSE_N_PARAMS, &local_mesh.triangles, cam, target);
+        if let Some(int_prev) = anchor.interior {
+            let iev = eval_interior_motion_adjoint_scaled(
+                int_prev,
+                &w,
+                &j,
+                POSE_N_PARAMS,
+                cam,
+                &ev.zbuf,
+                stage_w,
+            );
+            ev.energy += iev.energy;
+            for k in 0..POSE_N_PARAMS {
+                ev.grad[k] += iev.grad[k];
+            }
+        }
+        ev
     };
 
-    let first = eval_at(&init);
+    let stage1_w = [1.0, 1.0];
+    let stage2_w = [0.15, 1.60];
+    let first = eval_at(&init, stage1_w);
     let before = first.score;
     let mut cur = init;
     let mut best = cur;
@@ -1542,9 +1832,13 @@ fn solve_humanoid_params(
     let mut best_score = before;
 
     let s0 = init[3].max(0.1);
-    let z0 = init[2].max(0.25);
-    let z_lo = (z0 * 0.45).max(0.15);
-    let z_hi = (z0 * 2.2).clamp(2.5, 14.0);
+    let cz0 = cam.forward_depth_of(init[0], init[1], init[2]).max(0.25);
+    let cz_lo = (cz0 * 0.45).max(0.20);
+    let cz_hi = (cz0 * 2.2).clamp(2.5, 16.0);
+    let x_lo = init[0] - 2.0;
+    let x_hi = init[0] + 2.0;
+    let y_lo = init[1] - 1.5;
+    let y_hi = init[1] + 1.5;
     let s_lo = (s0 * 0.55).max(0.1);
     let s_hi = (s0 * 1.9).clamp(1.2, 6.0);
 
@@ -1571,10 +1865,24 @@ fn solve_humanoid_params(
     let mut v = [0.0f64; POSE_N_PARAMS];
     let (beta1, beta2, eps) = (0.85f64, 0.99f64, 1e-8f64);
     let max_iter = iterations.clamp(8, 140);
+    let stage2_it = if anchor.interior.is_some() && max_iter >= 16 {
+        (max_iter * 55) / 100
+    } else {
+        usize::MAX
+    };
+    let mut cur_stage_w = stage1_w;
     let mut last = first;
     let mut ran = 0usize;
 
     for it in 1..=max_iter {
+        if it == stage2_it {
+            cur_stage_w = stage2_w;
+            cur = best;
+            last = eval_at(&cur, cur_stage_w);
+            best_energy = last.energy;
+            best_score = last.score;
+            m = [0.0f64; POSE_N_PARAMS];
+        }
         ran = it;
         let decay = 1.0 / (1.0 + 0.025 * (it as f64));
         let b1c = 1.0 - beta1.powi(it as i32);
@@ -1582,13 +1890,8 @@ fn solve_humanoid_params(
 
         let mut grad = [0.0f64; POSE_N_PARAMS];
         grad.copy_from_slice(&last.grad[..POSE_N_PARAMS]);
-        // Gauge-parallel projection on (z, scale) + log-scale barrier.
-        let gz_norm = cur[2].hypot(cur[3]).max(1e-6);
-        let uz = cur[2] / gz_norm;
-        let us = cur[3] / gz_norm;
-        let g_par = grad[2] * uz + grad[3] * us;
-        grad[2] -= 0.85 * g_par * uz;
-        grad[3] -= 0.85 * g_par * us;
+        // Camera-ray Sim(3) gauge-parallel projection + log-scale barrier.
+        cam.project_gauge_orthogonal(cur[0], cur[1], cur[2], cur[3], &mut grad);
         grad[3] += 0.025 * (cur[3] / s0).ln() / cur[3].max(0.05);
         grad[5] += 0.00025 * cur[5];
         for k in 6..POSE_N_PARAMS {
@@ -1644,9 +1947,9 @@ fn solve_humanoid_params(
             let step = lrs[k] * decay * (m[k] / b1c) / ((v[k] / b2c).sqrt() + eps);
             cand[k] -= step;
         }
-        cand[0] = cand[0].clamp(-2.0, 2.0);
-        cand[1] = cand[1].clamp(-1.5, 1.5);
-        cand[2] = cand[2].clamp(z_lo, z_hi);
+        cand[0] = cand[0].clamp(x_lo, x_hi);
+        cand[1] = cand[1].clamp(y_lo, y_hi);
+        cam.clamp_forward_depth(&mut cand, cz_lo, cz_hi);
         cand[3] = cand[3].clamp(s_lo, s_hi);
         cand[4] = wrap_deg(cand[4]);
         cand[5] = cand[5].clamp(-25.0, 25.0);
@@ -1654,9 +1957,11 @@ fn solve_humanoid_params(
             cand[6 + di] = cand[6 + di].clamp(lo_deg, hi_deg);
         }
 
-        let ev = eval_at(&cand);
+        let ev = eval_at(&cand, cur_stage_w);
         if ev.energy < best_energy - 1e-6
-            || (ev.energy <= best_energy + 1e-4 && ev.score.iou > best_score.iou + 1e-4)
+            || (anchor.interior.is_none()
+                && ev.energy <= best_energy + 1e-4
+                && ev.score.iou > best_score.iou + 1e-4)
         {
             best_energy = ev.energy;
             best_score = ev.score;
@@ -1664,7 +1969,7 @@ fn solve_humanoid_params(
         }
         cur = cand;
         last = ev;
-        if best_score.iou > 0.95 && best_score.chamfer < 0.008 {
+        if anchor.interior.is_none() && best_score.iou > 0.95 && best_score.chamfer < 0.008 {
             break;
         }
     }
@@ -1755,13 +2060,7 @@ pub fn gauge_init_humanoid_from_mask(
         * 2.0;
 
     if !censor.bottom {
-        return crate::analysis::synth::gauge_place_from_bbox(
-            bbox,
-            aspect,
-            fov,
-            ground_y,
-            clip_height,
-        );
+        return cam.gauge_place_from_bbox(bbox, ground_y, clip_height);
     }
 
     // Bottom-cropped shot: measure torso/shoulder width in the upper 55% of the visible mask
@@ -1799,14 +2098,20 @@ pub fn gauge_init_humanoid_from_mask(
     let cy_full = bbox[1] + 0.5 * est_full_h;
 
     let half_tan = (0.5 * fov.to_radians()).tan().max(1e-4);
-    let z = 1.65; // clean medium-shot camera depth in front of camera (+Z)
-    let world_full_h = est_full_h * (2.0 * z * half_tan);
+    let dist = 1.65 + 0.5 / half_tan; // medium-shot camera depth along `cam.forward`
+    let world_full_h = est_full_h * (2.0 * dist * half_tan);
     let scale = (world_full_h / clip_height.max(1e-4)).clamp(0.15, 6.0);
-    // Kerf projection: u_norm = 0.5 + x_world / (2*z*tan*aspect) => x_clip = (cx - 0.5) * 2*z*tan
-    // y_world = (cy_full - 0.5) * 2*z*tan
-    let x_clip = (cx - 0.5) * (2.0 * z * half_tan);
-    let y_clip = (cy_full - 0.5) * (2.0 * z * half_tan);
-    Ok((x_clip, y_clip, z, scale))
+    let rx = (cx - 0.5) * cam.width as f64 / cam.focal_px;
+    let ry = (cy_full - 0.5) * cam.height as f64 / cam.focal_px;
+    let p_world = [
+        cam.eye[0] + dist * (cam.forward[0] + rx * cam.right[0] + ry * cam.down[0]),
+        cam.eye[1] + dist * (cam.forward[1] + rx * cam.right[1] + ry * cam.down[1]),
+        cam.eye[2] + dist * (cam.forward[2] + rx * cam.right[2] + ry * cam.down[2]),
+    ];
+    let x_clip = p_world[0] / aspect.max(1e-6);
+    let y_clip = p_world[1];
+    let z_clip = p_world[2];
+    Ok((x_clip, y_clip, z_clip, scale))
 }
 
 /// Optimize a 20-DoF articulated humanoid rig (6-DoF root placement + 14 joint angles) directly
@@ -2048,6 +2353,16 @@ fn sequence_camera_and_size(
 ) -> Result<(AdjointCamera, u32, u32, u32)> {
     let seq = crate::program::program_sequence(project, sequence)?;
     let fps = crate::analysis::proxy::sequence_fps(seq.rate);
+    let fit_h = 120u32;
+    let fit_w = ((f64::from(seq.width.max(1)) * f64::from(fit_h) / f64::from(seq.height.max(1)))
+        .round() as u32)
+        .clamp(32, 320);
+    if let Ok(drawer) = crate::render::still::drawer(project, Some(seq.id.as_str()))
+        && let Some(sc) = drawer.camera_at(at)
+    {
+        let cam = AdjointCamera::from_scene_camera(sc, fit_w as usize, fit_h as usize);
+        return Ok((cam, fit_w, fit_h, fps));
+    }
     let fov = seq
         .tracks
         .iter()
@@ -2060,11 +2375,7 @@ fn sequence_camera_and_size(
                 None
             }
         })
-        .unwrap_or(39.597_75);
-    let fit_h = 120u32;
-    let fit_w = ((f64::from(seq.width.max(1)) * f64::from(fit_h) / f64::from(seq.height.max(1)))
-        .round() as u32)
-        .clamp(32, 320);
+        .unwrap_or(40.0);
     let cam = AdjointCamera::resting(fit_w as usize, fit_h as usize, fov);
     Ok((cam, fit_w, fit_h, fps))
 }
@@ -2276,10 +2587,36 @@ pub enum VideoTargetSource<'a> {
     },
 }
 
-/// Extracted per-keyframe target field + diagnostics from zero-model video observation.
+/// Extracted per-keyframe target field + exact active 3D camera + fit-resolution luma from
+/// zero-model video observation.
 struct KeyframeObservation {
     at: kerf_model::Time,
+    cam: AdjointCamera,
     target: TargetSdf,
+    luma: Vec<f32>,
+}
+
+fn build_interior_pairs(obs: &[KeyframeObservation]) -> Vec<Option<InteriorMotionPair>> {
+    use rayon::prelude::*;
+    if obs.len() < 2 {
+        return vec![None; obs.len()];
+    }
+    let mut pairs: Vec<Option<InteriorMotionPair>> = Vec::with_capacity(obs.len());
+    pairs.push(None);
+    let rest: Vec<Option<InteriorMotionPair>> = (1..obs.len())
+        .into_par_iter()
+        .map(|k| {
+            let prev = &obs[k - 1];
+            let cur = &obs[k];
+            let (w, h) = (cur.cam.width, cur.cam.height);
+            if prev.luma.len() != w * h || cur.luma.len() != w * h {
+                return None;
+            }
+            InteriorMotionPair::build(&prev.luma, &cur.luma, prev.target.mask.fg.clone(), w, h)
+        })
+        .collect();
+    pairs.extend(rest);
+    pairs
 }
 
 fn downsample_rgba_nearest(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
@@ -2298,133 +2635,9 @@ fn downsample_rgba_nearest(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usiz
     out
 }
 
-/// Detect whether the sequence camera is stationary (`border_mad < 5.5`) and, when interior
-/// subject motion is present (e.g. a live-action presenter waving hands against a dark studio),
-/// compute per-pixel temporal median background and clip-max motion envelope (zero ML).
-fn compute_static_motion_envelope(
-    decoded: &[(usize, usize, Vec<u8>)],
-    bbox: [f64; 4],
-) -> Option<(f64, Vec<f64>, Vec<Vec<f64>>)> {
-    if decoded.len() < 4 {
-        return None;
-    }
-    let (w, h, _) = &decoded[0];
-    let (w, h) = (*w, *h);
-    let n = decoded.len();
-    let sample_step = (n / 12).max(1);
-    let sample_ids: Vec<usize> = (0..n).step_by(sample_step).collect();
-    let sn = sample_ids.len();
-    if sn < 3 {
-        return None;
-    }
-
-    // Parallel per-pixel temporal median over sampled frames across CPU cores.
-    use rayon::prelude::*;
-    let mut med = vec![0u8; w * h * 3];
-    med.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
-        let mut vals_r = Vec::with_capacity(sn);
-        let mut vals_g = Vec::with_capacity(sn);
-        let mut vals_b = Vec::with_capacity(sn);
-        let m = sn / 2;
-        for (x, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-            vals_r.clear();
-            vals_g.clear();
-            vals_b.clear();
-            let off = (y * w + x) * 4;
-            for &si in &sample_ids {
-                let rgba = &decoded[si].2;
-                vals_r.push(rgba[off]);
-                vals_g.push(rgba[off + 1]);
-                vals_b.push(rgba[off + 2]);
-            }
-            vals_r.sort_unstable();
-            vals_g.sort_unstable();
-            vals_b.sort_unstable();
-            px[0] = vals_r[m];
-            px[1] = vals_g[m];
-            px[2] = vals_b[m];
-        }
-    });
-
-    // Measure camera stationarity on outer 8% border pixels strictly OUTSIDE `bbox`.
-    let bx0 = (bbox[0] * w as f64).floor() as usize;
-    let by0 = (bbox[1] * h as f64).floor() as usize;
-    let bx1 = (bbox[2] * w as f64).ceil() as usize;
-    let by1 = (bbox[3] * h as f64).ceil() as usize;
-    let margin_x = (w / 12).max(4);
-    let margin_y = (h / 12).max(4);
-    let mut border_sum = 0.0f64;
-    let mut border_cnt = 0usize;
-    for y in (0..h).step_by(2) {
-        for x in (0..w).step_by(2) {
-            let on_border = x < margin_x || x + margin_x >= w || y < margin_y || y + margin_y >= h;
-            let in_box = x >= bx0 && x <= bx1 && y >= by0 && y <= by1;
-            if !on_border || in_box {
-                continue;
-            }
-            let p = y * w + x;
-            let mr = f64::from(med[p * 3]);
-            let mg = f64::from(med[p * 3 + 1]);
-            let mb = f64::from(med[p * 3 + 2]);
-            for &si in &sample_ids {
-                let rgba = &decoded[si].2;
-                let off = p * 4;
-                let d = ((f64::from(rgba[off]) - mr).abs()
-                    + (f64::from(rgba[off + 1]) - mg).abs()
-                    + (f64::from(rgba[off + 2]) - mb).abs())
-                    / 3.0;
-                border_sum += d;
-                border_cnt += 1;
-            }
-        }
-    }
-    if border_cnt < 32 {
-        return None;
-    }
-    let border_mad = border_sum / border_cnt as f64;
-    if border_mad >= 5.5 {
-        return None;
-    }
-
-    // Compute per-frame motion map and clip-max motion envelope.
-    let mut env = vec![0.0f64; w * h];
-    let mut per_frame = Vec::with_capacity(n);
-    for (_, _, rgba) in decoded {
-        let mut dm = vec![0.0f64; w * h];
-        for i in 0..(w * h) {
-            let off = i * 4;
-            let d = ((f64::from(rgba[off]) - f64::from(med[i * 3])).abs()
-                + (f64::from(rgba[off + 1]) - f64::from(med[i * 3 + 1])).abs()
-                + (f64::from(rgba[off + 2]) - f64::from(med[i * 3 + 2])).abs())
-                / 3.0;
-            dm[i] = d;
-            if d > env[i] {
-                env[i] = d;
-            }
-        }
-        per_frame.push(dm);
-    }
-
-    // Check if the interior of `bbox` actually moved meaningfully (otherwise static scene).
-    let mut roi_vals: Vec<f64> = Vec::new();
-    for y in by0.min(h)..by1.min(h) {
-        for x in bx0.min(w)..bx1.min(w) {
-            roi_vals.push(env[y * w + x]);
-        }
-    }
-    if roi_vals.len() < 16 {
-        return None;
-    }
-    roi_vals.sort_by(|a, b| a.total_cmp(b));
-    let p95 = roi_vals[(roi_vals.len() * 95) / 100];
-    if p95 < 14.0 {
-        return None;
-    }
-    Some((border_mad, env, per_frame))
-}
-
-/// Carve out static background pockets that GrabCut swallowed inside `mask` on a static-camera
-/// shot by flood-filling from the outer boundary of `bbox` through low-motion pixels (`env < 8.5`).
+/// Carve out static background pockets that GrabCut swallowed inside `mask` on a static or
+/// $\mathrm{PGL}(3)$ homography-stabilized shot by flood-filling from the outer boundary of `bbox`
+/// through low-motion pixels (`env < 6.0`).
 fn carve_static_background_pockets(
     mask: &mut BinaryMask,
     env: &[f64],
@@ -2518,12 +2731,20 @@ struct ExtractTargetsSpec<'a> {
     fit_size: (u32, u32),
 }
 
-/// Extract aligned multi-keyframe `(Time, TargetSdf)` observations directly from raw sequence
-/// video (zero ML models) or from a pre-rendered matte file.
+struct ExtractedTargets {
+    obs: Vec<KeyframeObservation>,
+    motion_carved: bool,
+    homography_stabilized: bool,
+    recoveries: usize,
+}
+
+/// Extract aligned multi-keyframe `(Time, AdjointCamera, TargetSdf, luma)` observations directly
+/// from raw sequence video (zero ML models, with static or $\mathrm{PGL}(3)$ homography-stabilized
+/// background separation) or from a pre-rendered matte file.
 fn extract_zero_model_targets(
     project: &kerf_model::Project,
     spec: &ExtractTargetsSpec<'_>,
-) -> Result<(Vec<KeyframeObservation>, bool, usize)> {
+) -> Result<ExtractedTargets> {
     let ExtractTargetsSpec {
         sequence,
         source,
@@ -2561,6 +2782,15 @@ fn extract_zero_model_targets(
         kf_times.push(kerf_model::Time::from_seconds(secs).unwrap_or(t_start));
     }
 
+    let cam_from_drawer = |drawer: Option<&kerf_compose::Compositor>, at: kerf_model::Time| {
+        if let Some(d) = drawer
+            && let Some(sc) = d.camera_at(at)
+        {
+            return AdjointCamera::from_scene_camera(sc, fit_w as usize, fit_h as usize);
+        }
+        AdjointCamera::resting(fit_w as usize, fit_h as usize, 40.0)
+    };
+
     match source {
         VideoTargetSource::Matte(matte_path) => {
             let drawer = crate::render::still::drawer(project, Some(seq.id.as_str())).ok();
@@ -2568,7 +2798,8 @@ fn extract_zero_model_targets(
             let mut obs = Vec::with_capacity(k_count);
             for &at in &kf_times {
                 let mask = load_matte_mask_at(matte_path, fit_w, fit_h, fps, at.seconds())?;
-                let target = if let Some(ref d) = drawer {
+                let cam = cam_from_drawer(drawer.as_ref(), at);
+                let (target, luma) = if let Some(ref d) = drawer {
                     let fr = d.frame(at, scale);
                     let rgb = downsample_rgba_nearest(
                         &fr.rgba,
@@ -2577,13 +2808,24 @@ fn extract_zero_model_targets(
                         fit_w as usize,
                         fit_h as usize,
                     );
-                    TargetSdf::from_mask_and_rgba(&mask, &rgb, 0.25)
+                    let luma = rgba_to_luma_01(&rgb);
+                    (TargetSdf::from_mask_and_rgba(&mask, &rgb, 0.25), luma)
                 } else {
-                    TargetSdf::from_mask(&mask)
+                    (TargetSdf::from_mask(&mask), Vec::new())
                 };
-                obs.push(KeyframeObservation { at, target });
+                obs.push(KeyframeObservation {
+                    at,
+                    cam,
+                    target,
+                    luma,
+                });
             }
-            Ok((obs, false, 0))
+            Ok(ExtractedTargets {
+                obs,
+                motion_carved: false,
+                homography_stabilized: false,
+                recoveries: 0,
+            })
         }
         VideoTargetSource::DirectBox {
             bbox,
@@ -2616,17 +2858,21 @@ fn extract_zero_model_targets(
                 decoded.push((fr.width as usize, fr.height as usize, fr.rgba));
             }
 
-            // Detect stationary camera + temporal-median motion envelope (zero ML!).
-            let motion_env = compute_static_motion_envelope(&decoded, *bbox);
+            // Detect static camera OR moving-camera PGL(3) homography-stabilized background (zero ML!).
+            let motion_env = compute_motion_envelope(&decoded, *bbox);
+            let homography_stabilized = motion_env
+                .as_ref()
+                .is_some_and(|me| me.mode == MotionBackgroundMode::HomographyCompensated);
             let mut hints = kerf_track::Hints {
                 bbox: Some(*bbox),
                 inside: inside.to_vec(),
                 outside: outside.to_vec(),
             };
-            let used_motion_carving = if let Some((_, ref env, _)) = motion_env {
+            let used_motion_carving = if let Some(ref me) = motion_env {
+                let env = &me.env;
                 let (dw, dh, _) = &decoded[0];
                 let (dw, dh) = (*dw, *dh);
-                // Seed up to 4 high-motion inside points & 4 static upper-corner outside points
+                // Seed up to 4 high-motion inside points & 2 static upper-corner outside points
                 // when the user did not supply manual strokes.
                 if hints.inside.is_empty() {
                     let bx0 = (bbox[0] * dw as f64).floor() as usize;
@@ -2706,17 +2952,38 @@ fn extract_zero_model_targets(
                 let oi = best_i.min(followed.outlines.len() - 1);
                 let mut mask =
                     rasterize_outline_mask(fit_w as usize, fit_h as usize, &followed.outlines[oi]);
-                if let Some((_, ref env, _)) = motion_env {
+                if let Some(ref me) = motion_env {
                     let (dw, dh, _) = &decoded[0];
-                    carve_static_background_pockets(&mut mask, env, *dw, *dh, *bbox);
+                    // On moving cameras, carve using frame `best_i`'s own homography-compensated
+                    // motion map around the current frame's tracked mask bbox.
+                    let frame_env = match me.mode {
+                        MotionBackgroundMode::Static => &me.env,
+                        MotionBackgroundMode::HomographyCompensated => {
+                            &me.per_frame[best_i.min(me.per_frame.len() - 1)]
+                        }
+                    };
+                    let frame_box = mask_bbox_norm(&mask).unwrap_or(*bbox);
+                    carve_static_background_pockets(&mut mask, frame_env, *dw, *dh, frame_box);
                 }
                 let (dw, dh, ref rgba) = decoded[best_i];
                 let fit_rgba =
                     downsample_rgba_nearest(rgba, dw, dh, fit_w as usize, fit_h as usize);
+                let luma = rgba_to_luma_01(&fit_rgba);
                 let target = TargetSdf::from_mask_and_rgba(&mask, &fit_rgba, 0.25);
-                obs.push(KeyframeObservation { at, target });
+                let cam = cam_from_drawer(Some(&drawer), at);
+                obs.push(KeyframeObservation {
+                    at,
+                    cam,
+                    target,
+                    luma,
+                });
             }
-            Ok((obs, used_motion_carving, recoveries))
+            Ok(ExtractedTargets {
+                obs,
+                motion_carved: used_motion_carving,
+                homography_stabilized,
+                recoveries,
+            })
         }
     }
 }
@@ -2750,14 +3017,16 @@ pub struct AdjointRigid4dResult {
     pub mean_after_iou: f64,
     pub mean_after_chamfer: f64,
     pub motion_carved: bool,
+    pub homography_stabilized: bool,
+    pub interior_flow_active: bool,
     pub recoveries: usize,
     pub elapsed_ms: u64,
     pub script: String,
 }
 
 /// Fit an existing `gen=mesh@1` clip across 1..=16 keyframes using zero-model direct tracking (or
-/// matte) + Reynolds-Transport 7-DoF adjoints coupled by 4D Discrete Euler-Lagrange action
-/// regularization (`velocity` + `acceleration`). Emits a ready-to-run keyframed Kerf edit script.
+/// matte) + per-keyframe 3D cameras + Reynolds-Transport 7-DoF adjoints + visible-surface interior
+/// flow/photometric pullback coupled by 4D Discrete Euler-Lagrange action regularization.
 pub fn fit_clip_rigid_4d(
     project: &kerf_model::Project,
     sequence: Option<&str>,
@@ -2776,8 +3045,13 @@ pub fn fit_clip_rigid_4d(
                 spec.clip_id, seq.id
             ))
         })?;
-    let (cam, fw, fh, _fps) = sequence_camera_and_size(project, sequence, spec.from)?;
-    let (obs, motion_carved, recoveries) = extract_zero_model_targets(
+    let (_, fw, fh, _fps) = sequence_camera_and_size(project, sequence, spec.from)?;
+    let ExtractedTargets {
+        obs,
+        motion_carved,
+        homography_stabilized,
+        recoveries,
+    } = extract_zero_model_targets(
         project,
         &ExtractTargetsSpec {
             sequence,
@@ -2890,19 +3164,41 @@ pub fn fit_clip_rigid_4d(
         rotation: prop_num("rotation", 0.0),
     };
 
+    let lod_holder =
+        (local_mesh.triangles.len() > 1_800).then(|| local_mesh.decimate_for_fit(1_800));
+    let fit_mesh = lod_holder.as_ref().unwrap_or(&local_mesh);
+    let interior_pairs = build_interior_pairs(&obs);
+    let interior_flow_active = interior_pairs.iter().any(Option::is_some);
+
     let k_n = obs.len();
     let mut poses: Vec<RigidPose7> = Vec::with_capacity(k_n);
     let mut befores: Vec<MaskScore> = Vec::with_capacity(k_n);
     let mut afters: Vec<MaskScore> = Vec::with_capacity(k_n);
 
     // 1. Warm-continuation forward sweep: frame 0 uses full multi-yaw basin search; subsequent
-    //    frames warm-start from `poses[k-1]` with velocity coupling so yaw/depth never flip.
+    //    frames warm-start from `poses[k-1]` with velocity coupling + Track 7 interior flow/photo.
     for (k, ob) in obs.iter().enumerate() {
         let seed = if k == 0 { init0 } else { poses[k - 1] };
         let iters = if k == 0 {
             spec.iterations
         } else {
             (spec.iterations * 2 / 3).max(18)
+        };
+        let int_state = if k > 0
+            && let Some(ref pair) = interior_pairs[k]
+        {
+            let (pw, _) =
+                pose_mesh_7dof(fit_mesh, clip_height, obs[k - 1].cam.aspect(), poses[k - 1]);
+            Some(InteriorPrevState::build(
+                &pw,
+                &fit_mesh.triangles,
+                &obs[k - 1].cam,
+                pair,
+                0.20,
+                0.04,
+            ))
+        } else {
+            None
         };
         let anchor = if k == 0 {
             RigidTemporalAnchor {
@@ -2916,11 +3212,12 @@ pub fn fit_clip_rigid_4d(
                 lambda_v: 0.06,
                 lambda_a: 0.0,
                 multi_yaw: false,
+                interior: int_state.as_ref(),
             }
         };
         let res = fit_rigid_adjoint_inner(
-            &local_mesh,
-            &cam,
+            fit_mesh,
+            &ob.cam,
             &ob.target,
             &RigidFitOptions {
                 clip_id: spec.clip_id,
@@ -2942,9 +3239,25 @@ pub fn fit_clip_rigid_4d(
         for k in 0..k_n {
             let prev = k.checked_sub(1).map(|i| poses[i].to_array());
             let next = (k + 1 < k_n).then(|| poses[k + 1].to_array());
+            let int_state = if k > 0
+                && let Some(ref pair) = interior_pairs[k]
+            {
+                let (pw, _) =
+                    pose_mesh_7dof(fit_mesh, clip_height, obs[k - 1].cam.aspect(), poses[k - 1]);
+                Some(InteriorPrevState::build(
+                    &pw,
+                    &fit_mesh.triangles,
+                    &obs[k - 1].cam,
+                    pair,
+                    0.16,
+                    0.03,
+                ))
+            } else {
+                None
+            };
             let res = fit_rigid_adjoint_inner(
-                &local_mesh,
-                &cam,
+                fit_mesh,
+                &obs[k].cam,
                 &obs[k].target,
                 &RigidFitOptions {
                     clip_id: spec.clip_id,
@@ -2959,6 +3272,7 @@ pub fn fit_clip_rigid_4d(
                     lambda_v: 0.05,
                     lambda_a: 0.03,
                     multi_yaw: false,
+                    interior: int_state.as_ref(),
                 },
             );
             poses[k] = res.pose;
@@ -3046,6 +3360,8 @@ pub fn fit_clip_rigid_4d(
         mean_after_iou,
         mean_after_chamfer,
         motion_carved,
+        homography_stabilized,
+        interior_flow_active,
         recoveries,
         elapsed_ms: started.elapsed().as_millis() as u64,
         script,
@@ -3088,6 +3404,8 @@ pub struct AdjointPose4dResult {
     pub animated: bool,
     pub bottom_cropped: bool,
     pub motion_carved: bool,
+    pub homography_stabilized: bool,
+    pub interior_flow_active: bool,
     pub recoveries: usize,
     pub keyframes: Vec<PoseKeyframeResult>,
     pub mean_before_iou: f64,
@@ -3098,9 +3416,9 @@ pub struct AdjointPose4dResult {
 }
 
 /// Solve 1..=16 coupled 20-DoF articulated humanoid poses across a video clip using zero-model
-/// extraction (with temporal-median motion carving + right-censored medium-shot detection) and
-/// 4D Discrete Euler-Lagrange coupling. Exports a single glTF 2.0 rigged `.glb` (with `"Action"`
-/// skeletal animation when `keyframes >= 2`) and a ready-to-run keyframed Kerf edit script.
+/// extraction (with static or $\mathrm{PGL}(3)$ homography motion carving + right-censored
+/// medium-shot detection), per-keyframe 3D cameras, visible-surface interior flow/photometric
+/// pullback, and 4D Discrete Euler-Lagrange coupling.
 pub fn fit_humanoid_pose_4d(
     project: &kerf_model::Project,
     sequence: Option<&str>,
@@ -3108,8 +3426,13 @@ pub fn fit_humanoid_pose_4d(
 ) -> Result<AdjointPose4dResult> {
     let started = Instant::now();
     let seq = crate::program::program_sequence(project, sequence)?;
-    let (cam, fw, fh, _fps) = sequence_camera_and_size(project, sequence, spec.from)?;
-    let (obs, motion_carved, recoveries) = extract_zero_model_targets(
+    let (_, fw, fh, _fps) = sequence_camera_and_size(project, sequence, spec.from)?;
+    let ExtractedTargets {
+        obs,
+        motion_carved,
+        homography_stabilized,
+        recoveries,
+    } = extract_zero_model_targets(
         project,
         &ExtractTargetsSpec {
             sequence,
@@ -3125,14 +3448,10 @@ pub fn fit_humanoid_pose_4d(
     let first_mask = &obs[0].target.mask;
     let bottom_cropped = obs[0].target.censor.bottom;
     let (ix, iy, iz, iscale) =
-        gauge_init_humanoid_from_mask(first_mask, &cam, spec.ground_y, clip_height)?;
+        gauge_init_humanoid_from_mask(first_mask, &obs[0].cam, spec.ground_y, clip_height)?;
     let (base_scene, local_mesh) = compile_neutral_humanoid()?;
-    let solve_ctx = HumanoidSolveCtx {
-        base_scene: &base_scene,
-        local_mesh: &local_mesh,
-        cam: &cam,
-        clip_height,
-    };
+    let interior_pairs = build_interior_pairs(&obs);
+    let interior_flow_active = interior_pairs.iter().any(Option::is_some);
 
     let mut init0 = [0.0f64; POSE_N_PARAMS];
     init0[0] = ix;
@@ -3147,13 +3466,34 @@ pub fn fit_humanoid_pose_4d(
     let mut befores: Vec<MaskScore> = Vec::with_capacity(k_n);
     let mut afters: Vec<MaskScore> = Vec::with_capacity(k_n);
 
-    // 1. Warm-continuation forward sweep across all keyframes.
+    // 1. Warm-continuation forward sweep across all keyframes (per-keyframe cam + interior flow).
     for (k, ob) in obs.iter().enumerate() {
         let seed = if k == 0 { init0 } else { solved[k - 1] };
         let iters = if k == 0 {
             spec.iterations
         } else {
             (spec.iterations * 2 / 3).max(20)
+        };
+        let int_state = if k > 0
+            && let Some(ref pair) = interior_pairs[k]
+        {
+            let (pw, _) = eval_humanoid_fk_and_jac(
+                &base_scene,
+                &local_mesh,
+                clip_height,
+                obs[k - 1].cam.aspect(),
+                &solved[k - 1],
+            );
+            Some(InteriorPrevState::build(
+                &pw,
+                &local_mesh.triangles,
+                &obs[k - 1].cam,
+                pair,
+                0.18,
+                0.04,
+            ))
+        } else {
+            None
         };
         let anchor = if k == 0 {
             PoseTemporalAnchor::default()
@@ -3163,7 +3503,14 @@ pub fn fit_humanoid_pose_4d(
                 next: None,
                 lambda_v: 0.08,
                 lambda_a: 0.0,
+                interior: int_state.as_ref(),
             }
+        };
+        let solve_ctx = HumanoidSolveCtx {
+            base_scene: &base_scene,
+            local_mesh: &local_mesh,
+            cam: &ob.cam,
+            clip_height,
         };
         let (p, b, a, _) = solve_humanoid_params(&solve_ctx, &ob.target, seed, iters, anchor);
         solved.push(p);
@@ -3177,6 +3524,33 @@ pub fn fit_humanoid_pose_4d(
         for k in 0..k_n {
             let prev = k.checked_sub(1).map(|i| solved[i]);
             let next = (k + 1 < k_n).then(|| solved[k + 1]);
+            let int_state = if k > 0
+                && let Some(ref pair) = interior_pairs[k]
+            {
+                let (pw, _) = eval_humanoid_fk_and_jac(
+                    &base_scene,
+                    &local_mesh,
+                    clip_height,
+                    obs[k - 1].cam.aspect(),
+                    &solved[k - 1],
+                );
+                Some(InteriorPrevState::build(
+                    &pw,
+                    &local_mesh.triangles,
+                    &obs[k - 1].cam,
+                    pair,
+                    0.15,
+                    0.03,
+                ))
+            } else {
+                None
+            };
+            let solve_ctx = HumanoidSolveCtx {
+                base_scene: &base_scene,
+                local_mesh: &local_mesh,
+                cam: &obs[k].cam,
+                clip_height,
+            };
             let (p, _, a, _) = solve_humanoid_params(
                 &solve_ctx,
                 &obs[k].target,
@@ -3187,6 +3561,7 @@ pub fn fit_humanoid_pose_4d(
                     next,
                     lambda_v: 0.06,
                     lambda_a: 0.04,
+                    interior: int_state.as_ref(),
                 },
             );
             solved[k] = p;
@@ -3315,7 +3690,7 @@ pub fn fit_humanoid_pose_4d(
             center_xz: false,
         };
         write_synth_glb(&static_spec, out_path, rel_label)?;
-        let aspect = cam.aspect();
+        let aspect = obs[0].cam.aspect();
         let (posed_world, _) =
             eval_humanoid_fk_and_jac(&base_scene, &local_mesh, clip_height, aspect, &best);
         let (mut plo, mut phi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
@@ -3371,6 +3746,8 @@ pub fn fit_humanoid_pose_4d(
         animated,
         bottom_cropped,
         motion_carved,
+        homography_stabilized,
+        interior_flow_active,
         recoveries,
         keyframes: kf_results,
         mean_before_iou,
@@ -3669,12 +4046,8 @@ pub fn gauge_init_skeleton_from_mask(
     let bbox = mask_bbox_norm(mask)
         .ok_or_else(|| EngineError::msg("target frame mask is empty (no foreground pixels)"))?;
     let aspect = cam.aspect();
-    let fov = (0.5 * (cam.height as f64) / cam.focal_px)
-        .atan()
-        .to_degrees()
-        * 2.0;
-    let (ix, iy, iz, mut iscale) =
-        crate::analysis::synth::gauge_place_from_bbox(bbox, aspect, fov, ground_y, clip_height)?;
+    let fov = cam.fov_deg();
+    let (ix, iy, iz, mut iscale) = cam.gauge_place_from_bbox(bbox, ground_y, clip_height)?;
 
     // For elongated horizontal creatures (e.g. quadrupeds where depth/height ~ 1.8x), scale by the
     // geometric mean of vertical height fit and horizontal span fit so neither axis clips wildly.
@@ -3684,7 +4057,8 @@ pub fn gauge_init_skeleton_from_mask(
     let rest_aspect = rest_horiz / rest_h;
     if rest_aspect > 1.25 {
         let half_tan = (0.5 * fov.to_radians()).tan().max(1e-4);
-        let world_bbox_w = (bbox[2] - bbox[0]).max(0.05) * (2.0 * iz * half_tan * aspect);
+        let cam_dist = cam.forward_depth_of(ix, iy, iz).max(0.25);
+        let world_bbox_w = (bbox[2] - bbox[0]).max(0.05) * (2.0 * cam_dist * half_tan * aspect);
         let world_h_from_w = world_bbox_w / rest_aspect;
         let scale_from_w = (world_h_from_w / clip_height.max(1e-4)).clamp(0.1, 6.0);
         iscale = (iscale * scale_from_w).sqrt().clamp(0.1, 6.0);
@@ -3702,6 +4076,7 @@ struct SkeletonTemporalAnchor<'a> {
     /// used as a Galilean velocity-heading prior during Multi-Yaw screening to break 180° profile
     /// silhouette symmetry on moving creatures/vehicles.
     heading_dir_x: f64,
+    interior: Option<&'a InteriorPrevState<'a>>,
 }
 
 impl Default for SkeletonTemporalAnchor<'_> {
@@ -3713,6 +4088,7 @@ impl Default for SkeletonTemporalAnchor<'_> {
             lambda_a: 0.0,
             multi_yaw: false,
             heading_dir_x: 0.0,
+            interior: None,
         }
     }
 }
@@ -3748,14 +4124,25 @@ fn solve_skeleton_params(
     let aspect = cam.aspect();
     let n_params = 6 + dofs.len();
 
-    let eval_at = |p: &[f64]| -> (ReynoldsEval, Vec<f64>) {
+    let eval_at = |p: &[f64], stage_w: [f64; 2]| -> (ReynoldsEval, Vec<f64>) {
         let (w, j, diag_g) =
             eval_skeleton_fk_and_jac(base_scene, local_mesh, dofs, clip_height, aspect, p);
-        let ev = eval_reynolds_adjoint(&w, &j, n_params, &local_mesh.triangles, cam, target);
+        let mut ev = eval_reynolds_adjoint(&w, &j, n_params, &local_mesh.triangles, cam, target);
+        if let Some(int_prev) = anchor.interior {
+            let iev = eval_interior_motion_adjoint_scaled(
+                int_prev, &w, &j, n_params, cam, &ev.zbuf, stage_w,
+            );
+            ev.energy += iev.energy;
+            for k in 0..n_params {
+                ev.grad[k] += iev.grad[k];
+            }
+        }
         (ev, diag_g)
     };
 
-    let (mut first, mut diag_g) = eval_at(&init);
+    let stage1_w = [1.0, 1.0];
+    let stage2_w = [0.15, 1.60];
+    let (mut first, mut diag_g) = eval_at(&init, stage1_w);
     let before = first.score;
     let mut cur = init.clone();
 
@@ -3788,7 +4175,7 @@ fn solve_skeleton_params(
             .map(|&y| {
                 let mut cand = init.clone();
                 cand[4] = y;
-                let (ev, dg) = eval_at(&cand);
+                let (ev, dg) = eval_at(&cand, stage1_w);
                 let sc = yaw_score(ev.energy, y);
                 (cand, ev, dg, sc)
             })
@@ -3807,9 +4194,13 @@ fn solve_skeleton_params(
     let mut best_score = first.score;
 
     let s0 = init[3].max(0.1);
-    let z0 = init[2].max(0.25);
-    let z_lo = (z0 * 0.45).max(0.15);
-    let z_hi = (z0 * 2.2).clamp(2.5, 14.0);
+    let cz0 = cam.forward_depth_of(init[0], init[1], init[2]).max(0.25);
+    let cz_lo = (cz0 * 0.45).max(0.20);
+    let cz_hi = (cz0 * 2.2).clamp(2.5, 16.0);
+    let x_lo = init[0] - 2.0;
+    let x_hi = init[0] + 2.0;
+    let y_lo = init[1] - 1.5;
+    let y_hi = init[1] + 1.5;
     let s_lo = (s0 * 0.50).max(0.1);
     let s_hi = (s0 * 2.1).clamp(1.2, 6.0);
 
@@ -3850,23 +4241,33 @@ fn solve_skeleton_params(
     let mut v = vec![0.0f64; n_params];
     let (beta1, beta2, eps) = (0.85f64, 0.99f64, 1e-8f64);
     let max_iter = iterations.clamp(8, 140);
+    let stage2_it = if anchor.interior.is_some() && max_iter >= 16 {
+        (max_iter * 55) / 100
+    } else {
+        usize::MAX
+    };
+    let mut cur_stage_w = stage1_w;
     let mut last = first;
     let mut ran = 0usize;
 
     for it in 1..=max_iter {
+        if it == stage2_it {
+            cur_stage_w = stage2_w;
+            cur = best.clone();
+            let (ev2, _) = eval_at(&cur, cur_stage_w);
+            last = ev2;
+            best_energy = last.energy;
+            best_score = last.score;
+            m.fill(0.0);
+        }
         ran = it;
         let decay = 1.0 / (1.0 + 0.025 * (it as f64));
         let b1c = 1.0 - beta1.powi(it as i32);
         let b2c = 1.0 - beta2.powi(it as i32);
 
         let mut grad = last.grad[..n_params].to_vec();
-        // Gauge-orthogonal projection on (z, scale) + log-scale barrier.
-        let gz_norm = cur[2].hypot(cur[3]).max(1e-6);
-        let uz = cur[2] / gz_norm;
-        let us = cur[3] / gz_norm;
-        let g_par = grad[2] * uz + grad[3] * us;
-        grad[2] -= 0.85 * g_par * uz;
-        grad[3] -= 0.85 * g_par * us;
+        // Camera-ray Sim(3) gauge-orthogonal projection + log-scale barrier.
+        cam.project_gauge_orthogonal(cur[0], cur[1], cur[2], cur[3], &mut grad);
         grad[3] += 0.025 * (cur[3] / s0).ln() / cur[3].max(0.05);
         grad[5] += 0.00025 * cur[5];
         for k in 6..n_params {
@@ -3922,9 +4323,9 @@ fn solve_skeleton_params(
             let step = lrs[k] * decay * (m[k] / b1c) / ((v[k] / b2c).sqrt() + eps);
             cand[k] -= step;
         }
-        cand[0] = cand[0].clamp(-2.0, 2.0);
-        cand[1] = cand[1].clamp(-1.5, 1.5);
-        cand[2] = cand[2].clamp(z_lo, z_hi);
+        cand[0] = cand[0].clamp(x_lo, x_hi);
+        cand[1] = cand[1].clamp(y_lo, y_hi);
+        cam.clamp_forward_depth(&mut cand, cz_lo, cz_hi);
         cand[3] = cand[3].clamp(s_lo, s_hi);
         cand[4] = wrap_deg(cand[4]);
         cand[5] = cand[5].clamp(-28.0, 28.0);
@@ -3932,14 +4333,16 @@ fn solve_skeleton_params(
             cand[6 + di] = cand[6 + di].clamp(dof.min_deg, dof.max_deg);
         }
 
-        let (ev, new_dg) = eval_at(&cand);
+        let (ev, new_dg) = eval_at(&cand, cur_stage_w);
         if it % 12 == 0 {
             let (nlrs, ntw) = compute_riemannian_scales(&new_dg);
             lrs = nlrs;
             t_weights = ntw;
         }
         if ev.energy < best_energy - 1e-6
-            || (ev.energy <= best_energy + 1e-4 && ev.score.iou > best_score.iou + 1e-4)
+            || (anchor.interior.is_none()
+                && ev.energy <= best_energy + 1e-4
+                && ev.score.iou > best_score.iou + 1e-4)
         {
             best_energy = ev.energy;
             best_score = ev.score;
@@ -3947,11 +4350,50 @@ fn solve_skeleton_params(
         }
         cur = cand;
         last = ev;
-        if best_score.iou > 0.95 && best_score.chamfer < 0.008 {
+        if anchor.interior.is_none() && best_score.iou > 0.95 && best_score.chamfer < 0.008 {
             break;
         }
     }
     (best, before, best_score, ran)
+}
+
+/// Parameters for single-frame N-DoF articulated skeleton fitting with optional Track 7
+/// visible-surface optical-flow & photometric pullback anchor.
+pub struct SkeletonInteriorFitSpec<'a> {
+    pub base_scene: &'a CompiledScene,
+    pub local_mesh: &'a LocalMesh,
+    pub dofs: &'a [SkeletonDof],
+    pub cam: &'a AdjointCamera,
+    pub clip_height: f64,
+    pub target: &'a TargetSdf,
+    pub iterations: usize,
+    pub interior: Option<&'a InteriorPrevState<'a>>,
+}
+
+/// Optimize an arbitrary N-DoF articulated skeleton pose combining Reynolds-Transport exterior
+/// boundary adjoints with optional Track 7 visible-surface interior optical-flow & photometric
+/// pullback adjoints.
+pub fn fit_skeleton_adjoint_with_interior(
+    spec: &SkeletonInteriorFitSpec<'_>,
+    init: Vec<f64>,
+) -> (Vec<f64>, MaskScore, MaskScore, usize) {
+    let ctx = SkeletonSolveCtx {
+        base_scene: spec.base_scene,
+        local_mesh: spec.local_mesh,
+        dofs: spec.dofs,
+        cam: spec.cam,
+        clip_height: spec.clip_height,
+    };
+    solve_skeleton_params(
+        &ctx,
+        spec.target,
+        init,
+        spec.iterations,
+        SkeletonTemporalAnchor {
+            interior: spec.interior,
+            ..SkeletonTemporalAnchor::default()
+        },
+    )
 }
 
 /// Parameters for universal N-DoF 4D articulated skeleton pose fitting (`quadruped`, `arm`, or
@@ -3985,8 +4427,13 @@ pub fn fit_skeleton_pose_4d(
 ) -> Result<AdjointPose4dResult> {
     let started = Instant::now();
     let seq = crate::program::program_sequence(project, sequence)?;
-    let (cam, fw, fh, _fps) = sequence_camera_and_size(project, sequence, spec.from)?;
-    let (obs, motion_carved, recoveries) = extract_zero_model_targets(
+    let (_, fw, fh, _fps) = sequence_camera_and_size(project, sequence, spec.from)?;
+    let ExtractedTargets {
+        obs,
+        motion_carved,
+        homography_stabilized,
+        recoveries,
+    } = extract_zero_model_targets(
         project,
         &ExtractTargetsSpec {
             sequence,
@@ -4026,19 +4473,19 @@ pub fn fit_skeleton_pose_4d(
     };
     let base_scene = compile_scene(&base_spec)?;
     let local_mesh = LocalMesh::from_compiled(&base_scene)?;
+    let interior_pairs = build_interior_pairs(&obs);
+    let interior_flow_active = interior_pairs.iter().any(Option::is_some);
 
     let clip_height = 0.45;
     let first_mask = &obs[0].target.mask;
     let bottom_cropped = obs[0].target.censor.bottom;
-    let (ix, iy, iz, iscale) =
-        gauge_init_skeleton_from_mask(first_mask, &cam, spec.ground_y, clip_height, &base_scene)?;
-    let solve_ctx = SkeletonSolveCtx {
-        base_scene: &base_scene,
-        local_mesh: &local_mesh,
-        dofs: &dofs,
-        cam: &cam,
+    let (ix, iy, iz, iscale) = gauge_init_skeleton_from_mask(
+        first_mask,
+        &obs[0].cam,
+        spec.ground_y,
         clip_height,
-    };
+        &base_scene,
+    )?;
 
     let mut init0 = vec![0.0f64; n_params];
     init0[0] = ix;
@@ -4049,16 +4496,38 @@ pub fn fit_skeleton_pose_4d(
     seed_skeleton_preset_angles(&mut init0, &bones, &dofs, spec.template, spec.init_preset);
 
     let k_n = obs.len();
-    // Estimate horizontal 4D center-of-mass motion across the clip for Galilean heading disambiguation.
+    // Estimate horizontal 4D world-space motion across the clip for Galilean heading
+    // disambiguation (casts each frame's center ray onto `ground_y` through `obs[k].cam`, so even
+    // panning tracking shots preserve true world velocity direction).
     let heading_dir_x = if k_n >= 2 {
         match (
             mask_bbox_norm(&obs[0].target.mask),
             mask_bbox_norm(&obs[k_n - 1].target.mask),
         ) {
             (Some(b0), Some(b1)) => {
-                let dx = 0.5 * (b1[0] + b1[2]) - 0.5 * (b0[0] + b0[2]);
-                if dx.abs() > 0.04 {
-                    dx.signum()
+                let p0 = obs[0]
+                    .cam
+                    .gauge_place_from_bbox(b0, spec.ground_y, clip_height)
+                    .ok();
+                let p1 = obs[k_n - 1]
+                    .cam
+                    .gauge_place_from_bbox(b1, spec.ground_y, clip_height)
+                    .ok();
+                if let (Some((x0, y0, z0, _)), Some((x1, y1, z1, _))) = (p0, p1) {
+                    let a0 = obs[0].cam.aspect();
+                    let a1 = obs[k_n - 1].cam.aspect();
+                    let dp = [x1 * a1 - x0 * a0, y1 - y0, z1 - z0];
+                    let world_dx = dot3(dp, obs[0].cam.right);
+                    if world_dx.abs() > 0.08 {
+                        world_dx.signum()
+                    } else {
+                        let screen_dx = 0.5 * (b1[0] + b1[2]) - 0.5 * (b0[0] + b0[2]);
+                        if screen_dx.abs() > 0.04 {
+                            screen_dx.signum()
+                        } else {
+                            0.0
+                        }
+                    }
                 } else {
                     0.0
                 }
@@ -4072,8 +4541,7 @@ pub fn fit_skeleton_pose_4d(
     let mut befores: Vec<MaskScore> = Vec::with_capacity(k_n);
     let mut afters: Vec<MaskScore> = Vec::with_capacity(k_n);
 
-    // 1. Warm-continuation forward sweep (frame 0 uses parallel 8-way Multi-Yaw screening unless
-    //    caller explicitly locked `init_rotate_y`).
+    // 1. Warm-continuation forward sweep (per-keyframe cam + interior optical-flow/photo pullback).
     for (k, ob) in obs.iter().enumerate() {
         let seed = if k == 0 {
             init0.clone()
@@ -4084,6 +4552,28 @@ pub fn fit_skeleton_pose_4d(
             spec.iterations
         } else {
             (spec.iterations * 2 / 3).max(20)
+        };
+        let int_state = if k > 0
+            && let Some(ref pair) = interior_pairs[k]
+        {
+            let (pw, _, _) = eval_skeleton_fk_and_jac(
+                &base_scene,
+                &local_mesh,
+                &dofs,
+                clip_height,
+                obs[k - 1].cam.aspect(),
+                &solved[k - 1],
+            );
+            Some(InteriorPrevState::build(
+                &pw,
+                &local_mesh.triangles,
+                &obs[k - 1].cam,
+                pair,
+                0.18,
+                0.04,
+            ))
+        } else {
+            None
         };
         let anchor = if k == 0 {
             SkeletonTemporalAnchor {
@@ -4099,7 +4589,15 @@ pub fn fit_skeleton_pose_4d(
                 lambda_a: 0.0,
                 multi_yaw: false,
                 heading_dir_x: 0.0,
+                interior: int_state.as_ref(),
             }
+        };
+        let solve_ctx = SkeletonSolveCtx {
+            base_scene: &base_scene,
+            local_mesh: &local_mesh,
+            dofs: &dofs,
+            cam: &ob.cam,
+            clip_height,
         };
         let (p, b, a, _) = solve_skeleton_params(&solve_ctx, &ob.target, seed, iters, anchor);
         solved.push(p);
@@ -4113,6 +4611,35 @@ pub fn fit_skeleton_pose_4d(
         for k in 0..k_n {
             let prev = k.checked_sub(1).map(|i| solved[i].clone());
             let next = (k + 1 < k_n).then(|| solved[k + 1].clone());
+            let int_state = if k > 0
+                && let Some(ref pair) = interior_pairs[k]
+            {
+                let (pw, _, _) = eval_skeleton_fk_and_jac(
+                    &base_scene,
+                    &local_mesh,
+                    &dofs,
+                    clip_height,
+                    obs[k - 1].cam.aspect(),
+                    &solved[k - 1],
+                );
+                Some(InteriorPrevState::build(
+                    &pw,
+                    &local_mesh.triangles,
+                    &obs[k - 1].cam,
+                    pair,
+                    0.14,
+                    0.03,
+                ))
+            } else {
+                None
+            };
+            let solve_ctx = SkeletonSolveCtx {
+                base_scene: &base_scene,
+                local_mesh: &local_mesh,
+                dofs: &dofs,
+                cam: &obs[k].cam,
+                clip_height,
+            };
             let (p, _, a, _) = solve_skeleton_params(
                 &solve_ctx,
                 &obs[k].target,
@@ -4125,6 +4652,7 @@ pub fn fit_skeleton_pose_4d(
                     lambda_a: 0.035,
                     multi_yaw: false,
                     heading_dir_x: 0.0,
+                    interior: int_state.as_ref(),
                 },
             );
             solved[k] = p;
@@ -4255,7 +4783,7 @@ pub fn fit_skeleton_pose_4d(
             center_xz: false,
         };
         write_synth_glb(&static_spec, out_path, rel_label)?;
-        let aspect = cam.aspect();
+        let aspect = obs[0].cam.aspect();
         let (posed_world, _, _) =
             eval_skeleton_fk_and_jac(&base_scene, &local_mesh, &dofs, clip_height, aspect, best);
         let (mut plo, mut phi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
@@ -4312,6 +4840,8 @@ pub fn fit_skeleton_pose_4d(
         animated,
         bottom_cropped,
         motion_carved,
+        homography_stabilized,
+        interior_flow_active,
         recoveries,
         keyframes: kf_results,
         mean_before_iou,

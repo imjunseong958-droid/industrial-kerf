@@ -575,6 +575,23 @@ impl Scene {
         self.camera.eye
     }
 
+    /// Active 3D pinhole camera expressed in frame-height world coordinates (`eye / height`,
+    /// orthonormal `(right, down, forward)`, and `focal / height`), matching `in_depth`.
+    pub(super) fn camera_in_frame_heights(&self) -> crate::SceneCamera {
+        let h = self.camera.height.max(1.0);
+        crate::SceneCamera {
+            eye: [
+                self.camera.eye[0] / h,
+                self.camera.eye[1] / h,
+                self.camera.eye[2] / h,
+            ],
+            right: self.camera.right,
+            down: self.camera.down,
+            forward: self.camera.forward,
+            focal_norm: self.camera.focal / h,
+        }
+    }
+
     /// Spatial camera twist $\xi \in \mathfrak{se}(3)$ over `dt` seconds satisfying
     /// $T_{\text{next}} = \exp(\xi \cdot \Delta t)\,T_{\text{now}}$, in pixel-world coordinates.
     pub(super) fn camera_twist(&self, next: &Scene, dt: f64) -> kerf_geom::lie::Twist {

@@ -247,6 +247,18 @@ impl Landing {
     }
 }
 
+/// The sequence's active 3D pinhole camera at a moment, expressed in frame-height world units
+/// (`+X` right, `+Y` down, `+Z` forward; matches [`Compositor::in_depth`] world coordinates).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneCamera {
+    pub eye: [f64; 3],
+    pub right: [f64; 3],
+    pub down: [f64; 3],
+    pub forward: [f64; 3],
+    /// Focal length divided by frame height (`0.5 / tan(fov / 2)`).
+    pub focal_norm: f64,
+}
+
 impl Compositor {
     pub fn new(
         project: &Project,
@@ -326,6 +338,13 @@ impl Compositor {
     /// is none, a lens being no part of where a camera is.
     pub fn mesh_view(&self, clip: &str, view: &FileView, at: Time) -> Option<CameraPlace> {
         self.drawing.mesh_view(clip, view, at)
+    }
+
+    /// The active 3D pinhole camera of the program at sequence time `at` (including keyframed
+    /// `gen=camera` transforms, `geodesic=true` $SE(3)$ geodesics, and parent rigs), in
+    /// frame-height world coordinates matching [`Self::in_depth`].
+    pub fn camera_at(&self, at: Time) -> Option<SceneCamera> {
+        self.drawing.camera_at(at)
     }
 
     /// What the program has in depth at sequence time `at`, in the world its frame is drawn

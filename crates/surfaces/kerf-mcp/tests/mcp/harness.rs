@@ -7367,4 +7367,454 @@ fn synth_universal_ndof_skeleton_adjoint_lod_and_galilean_quadruped() {
         yaw0 < -20.0 && yaw0 > -160.0,
         "Galilean heading prior must orient rightward-moving quadruped toward +X (negative yaw), got {yaw0}"
     );
+    assert_eq!(fp["interiorFlowActive"], json!(true), "{fp_res}");
+}
+
+#[test]
+fn synth_moving_camera_pgl3_homography_and_interior_flow_adjoint() {
+    use kerf_engine::analysis::adjoint_fit::{
+        eval_skeleton_fk_and_jac, fit_rigid_adjoint_with_interior,
+        fit_skeleton_adjoint_with_interior, pose_mesh_7dof, rasterize_zbuf,
+        skeleton_dofs_from_bones, AdjointCamera, LocalMesh, RigidFitOptions, RigidPose7,
+        SkeletonInteriorFitSpec, TargetSdf,
+    };
+    use kerf_engine::analysis::homography_motion::{compute_motion_envelope, MotionBackgroundMode};
+    use kerf_engine::analysis::interior_flow::{
+        eval_interior_motion_adjoint, InteriorMotionPair, InteriorPrevState,
+    };
+    use kerf_engine::analysis::proxy::BinaryMask;
+    use kerf_engine::analysis::synth::{
+        compile_scene, BoneDofSpec, PartShape, SkeletonBoneSpec, SynthPartSpec, SynthSceneSpec,
+    };
+    use std::collections::BTreeMap;
+
+    // 1. Track 5A: PGL(3) homography stabilization collapses moving-camera border MAD while
+    //    preserving the moving foreground subject (zero ML).
+    let (w, h) = (160usize, 100usize);
+    let mut frames = Vec::with_capacity(9);
+    for f in 0..9usize {
+        let pan_x = (f as f64 - 4.0) * 3.5;
+        let pan_y = (f as f64 - 4.0) * 1.2;
+        let subj_cx = 65.0 + (f as f64) * 4.5;
+        let mut rgba = vec![255u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let wx = x as f64 + pan_x;
+                let wy = y as f64 + pan_y;
+                let off = (y * w + x) * 4;
+                if (x as f64 - subj_cx).abs() < 12.0 && (y as f64 - 52.0).abs() < 16.0 {
+                    rgba[off] = 240;
+                    rgba[off + 1] = 60;
+                    rgba[off + 2] = 40;
+                } else {
+                    rgba[off] = (110.0
+                        + 60.0 * (wx * 0.21).sin() * (wy * 0.19).cos()
+                        + 35.0 * (wx * 0.08 + wy * 0.13).sin())
+                    .clamp(20.0, 235.0) as u8;
+                    rgba[off + 1] =
+                        (115.0 + 55.0 * (wx * 0.17 - wy * 0.23).cos() + 30.0 * (wx * 0.11).sin())
+                            .clamp(20.0, 235.0) as u8;
+                    rgba[off + 2] =
+                        (120.0 + 50.0 * (wx * 0.25 + wy * 0.15).sin()).clamp(20.0, 235.0) as u8;
+                }
+            }
+        }
+        frames.push((w, h, rgba));
+    }
+    let me = compute_motion_envelope(&frames, [0.30, 0.30, 0.72, 0.75])
+        .expect("panning camera should stabilize via PGL(3) homography");
+    assert_eq!(me.mode, MotionBackgroundMode::HomographyCompensated);
+    assert!(me.raw_border_mad > 12.0);
+    assert!(
+        me.comp_border_mad < 4.5,
+        "homography must quiet border MAD, got {:.2}",
+        me.comp_border_mad
+    );
+
+    // Helper: render local-space non-periodic textured 3D mesh + binary mask.
+    let render_textured = |local_mesh: &LocalMesh,
+                           world_verts: &[[f64; 3]],
+                           cam: &AdjointCamera|
+     -> (Vec<f32>, BinaryMask) {
+        let (cw, ch) = (cam.width, cam.height);
+        let proj: Vec<Option<[f64; 3]>> = world_verts.iter().map(|&p| cam.project(p)).collect();
+        let mut zbuf = vec![f64::INFINITY; cw * ch];
+        let mut luma = vec![0.12f32; cw * ch];
+        let mut fg = vec![false; cw * ch];
+        let local_albedo = |p: [f64; 3]| -> f32 {
+            let ramp = 0.50 + 0.22 * (p[0] * 3.2 + 0.4).sin() + 0.14 * (p[1] * 2.7 - 0.3).cos();
+            let spot1 = (-((p[0] - 0.14).powi(2) + (p[1] - 0.16).powi(2) + (p[2] + 0.22).powi(2))
+                / (0.14 * 0.14))
+                .exp();
+            let spot2 = (-((p[0] + 0.16).powi(2) + (p[1] + 0.18).powi(2) + (p[2] + 0.20).powi(2))
+                / (0.15 * 0.15))
+                .exp();
+            let band = (-((p[1] - 0.02 + 0.25 * p[0]).powi(2)) / (0.09 * 0.09)).exp();
+            (ramp + 0.34 * spot1 - 0.32 * spot2 + 0.18 * band).clamp(0.12, 0.94) as f32
+        };
+        for &[ia, ib, ic] in &local_mesh.triangles {
+            let (va, vb, vc) = (ia as usize, ib as usize, ic as usize);
+            let (Some(a), Some(b), Some(c)) = (proj[va], proj[vb], proj[vc]) else {
+                continue;
+            };
+            let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            if area.abs() < 1e-6 {
+                continue;
+            }
+            let inv_area = 1.0 / area;
+            let min_x = a[0].min(b[0]).min(c[0]).floor().max(0.0) as usize;
+            let max_x = a[0].max(b[0]).max(c[0]).ceil().min((cw - 1) as f64) as usize;
+            let min_y = a[1].min(b[1]).min(c[1]).floor().max(0.0) as usize;
+            let max_y = a[1].max(b[1]).max(c[1]).ceil().min((ch - 1) as f64) as usize;
+            if min_x > max_x || min_y > max_y {
+                continue;
+            }
+            let (iz0, iz1, iz2) = (1.0 / a[2], 1.0 / b[2], 1.0 / c[2]);
+            for py in min_y..=max_y {
+                for px in min_x..=max_x {
+                    let (sx, sy) = (px as f64 + 0.5, py as f64 + 0.5);
+                    let w0 = ((c[0] - b[0]) * (sy - b[1]) - (c[1] - b[1]) * (sx - b[0])) * inv_area;
+                    let w1 = ((a[0] - c[0]) * (sy - c[1]) - (a[1] - c[1]) * (sx - c[0])) * inv_area;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6 {
+                        let iz = w0 * iz0 + w1 * iz1 + w2 * iz2;
+                        if iz > 1e-9 {
+                            let z = 1.0 / iz;
+                            let idx = py * cw + px;
+                            if z < zbuf[idx] {
+                                zbuf[idx] = z;
+                                fg[idx] = true;
+                                let (pw0, pw1, pw2) = (w0 * iz0 / iz, w1 * iz1 / iz, w2 * iz2 / iz);
+                                let lp = [
+                                    pw0 * local_mesh.points[va][0]
+                                        + pw1 * local_mesh.points[vb][0]
+                                        + pw2 * local_mesh.points[vc][0],
+                                    pw0 * local_mesh.points[va][1]
+                                        + pw1 * local_mesh.points[vb][1]
+                                        + pw2 * local_mesh.points[vc][1],
+                                    pw0 * local_mesh.points[va][2]
+                                        + pw1 * local_mesh.points[vb][2]
+                                        + pw2 * local_mesh.points[vc][2],
+                                ];
+                                let mut alb = local_albedo(lp);
+                                if local_mesh.vertex_joint[va] > 0 {
+                                    alb = (0.86 - 0.55 * alb).clamp(0.15, 0.96);
+                                }
+                                luma[idx] = alb;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (
+            luma,
+            BinaryMask {
+                width: cw,
+                height: ch,
+                fg,
+            },
+        )
+    };
+
+    // 2. Track 5B: Moving `gen=camera@1` evaluated via `Compositor::camera_at(at)` locks a
+    //    world-stationary 3D object's true world X across pan + dolly.
+    let doc = "kerf 1\n\
+        project name=\"cam4d\"\n\
+        sequence s1 rate=24 size=320x180 audio=48000\n  \
+          track V_cam video\n    \
+            clip cam1 gen=camera@1 at=0f dur=12f\n      \
+              set fov=40.0 pan={0f:0.0 11f:12.0} x={0f:0.0 11f:-0.10}\n";
+    let proj = kerf_lang::parse_document(doc, kerf_model::Catalog::builtin())
+        .unwrap()
+        .project;
+    let drawer = kerf_engine::render::still::drawer(&proj, None).unwrap();
+    let cam0 = AdjointCamera::from_scene_camera(
+        drawer.camera_at(kerf_model::Time::ZERO).unwrap(),
+        160,
+        90,
+    );
+    let cam1 = AdjointCamera::from_scene_camera(
+        drawer
+            .camera_at(proj.sequences[0].rate.time_of(11))
+            .unwrap(),
+        160,
+        90,
+    );
+    let box_scene = compile_scene(&SynthSceneSpec {
+        parts: vec![SynthPartSpec {
+            name: "cube".to_owned(),
+            shape: PartShape::Box {
+                size: [0.6, 0.8, 0.5],
+                bevel: 0.04,
+            },
+            pos: [0.0; 3],
+            rot: [0.0; 3],
+            scale: [1.0; 3],
+            color: None,
+            parent: None,
+            contact: None,
+        }],
+        ground_base: true,
+        center_xz: true,
+    })
+    .unwrap();
+    let box_mesh = LocalMesh::from_compiled(&box_scene).unwrap();
+    let gt_box = RigidPose7 {
+        x: 0.06,
+        y: 0.02,
+        z: 1.50,
+        scale: 1.0,
+        rotate_x: 0.0,
+        rotate_y: 22.0,
+        rotation: 0.0,
+    };
+    let (wb0, _) = pose_mesh_7dof(&box_mesh, 0.55, cam0.aspect(), gt_box);
+    let (_, mb1) = render_textured(&box_mesh, &wb0, &cam1);
+    let tb1 = TargetSdf::from_mask(&mb1);
+    let wrong_static = fit_rigid_adjoint_with_interior(
+        &box_mesh,
+        &cam0,
+        &tb1,
+        &RigidFitOptions {
+            clip_id: "b",
+            clip_height: 0.55,
+            init: gt_box,
+            iterations: 45,
+            allow_tilt_roll: false,
+        },
+        None,
+    );
+    let exact_moving = fit_rigid_adjoint_with_interior(
+        &box_mesh,
+        &cam1,
+        &tb1,
+        &RigidFitOptions {
+            clip_id: "b",
+            clip_height: 0.55,
+            init: RigidPose7 { x: -0.05, ..gt_box },
+            iterations: 50,
+            allow_tilt_roll: false,
+        },
+        None,
+    );
+    assert!((wrong_static.pose.x - gt_box.x).abs() > 0.15);
+    assert!(
+        (exact_moving.pose.x - gt_box.x).abs() < 0.04,
+        "moving camera must recover world X, got {:.3}",
+        exact_moving.pose.x
+    );
+
+    // 3. Track 7: Visible-surface material-point pullback adjoint FD exactness (`cos > 0.995`),
+    //    +28 deg silhouette-invariant textured cylinder spin (`err < 4 deg`), and `mask_iou=1.0`
+    //    self-occluding interior arm swing recovery.
+    let cam = AdjointCamera::resting(140, 100, 40.0);
+    let cyl_scene = compile_scene(&SynthSceneSpec {
+        parts: vec![SynthPartSpec {
+            name: "cyl".to_owned(),
+            shape: PartShape::Cylinder {
+                radius: Some(0.35),
+                radius_top: None,
+                radius_bottom: None,
+                height: 0.85,
+                segments: Some(24),
+            },
+            pos: [0.0; 3],
+            rot: [0.0; 3],
+            scale: [1.0; 3],
+            color: None,
+            parent: None,
+            contact: None,
+        }],
+        ground_base: true,
+        center_xz: true,
+    })
+    .unwrap();
+    let cyl_mesh = LocalMesh::from_compiled(&cyl_scene).unwrap();
+    let p0 = RigidPose7 {
+        x: 0.0,
+        y: 0.0,
+        z: 1.4,
+        scale: 1.0,
+        rotate_x: 0.0,
+        rotate_y: 0.0,
+        rotation: 0.0,
+    };
+    let p1_gt = RigidPose7 {
+        rotate_y: 28.0,
+        ..p0
+    };
+    let (wc0, _) = pose_mesh_7dof(&cyl_mesh, 0.55, cam.aspect(), p0);
+    let (wc1, _) = pose_mesh_7dof(&cyl_mesh, 0.55, cam.aspect(), p1_gt);
+    let (lc0, mc0) = render_textured(&cyl_mesh, &wc0, &cam);
+    let (lc1, mc1) = render_textured(&cyl_mesh, &wc1, &cam);
+    let tc1 = TargetSdf::from_mask(&mc1);
+    let cyl_pair = InteriorMotionPair::build(&lc0, &lc1, mc0.fg.clone(), 140, 100).unwrap();
+    let cyl_int = InteriorPrevState::build(&wc0, &cyl_mesh.triangles, &cam, &cyl_pair, 0.25, 0.06);
+
+    // 3A. Exact analytical vs central FD cosine check across all 7 DoFs.
+    let test_p = RigidPose7 {
+        rotate_y: 12.0,
+        ..p0
+    };
+    let (wt, jt) = pose_mesh_7dof(&cyl_mesh, 0.55, cam.aspect(), test_p);
+    let zt = rasterize_zbuf(&wt, &cyl_mesh.triangles, &cam);
+    let ana = eval_interior_motion_adjoint(&cyl_int, &wt, &jt, 7, &cam, &zt);
+    let eps = [1e-4, 1e-4, 1e-4, 1e-4, 1e-2, 1e-2, 1e-2];
+    let base_arr = test_p.to_array();
+    let mut fd = [0.0f64; 7];
+    for k in 0..7 {
+        let (mut pa, mut pb) = (base_arr, base_arr);
+        pa[k] += eps[k];
+        pb[k] -= eps[k];
+        let (wa, ja) = pose_mesh_7dof(&cyl_mesh, 0.55, cam.aspect(), RigidPose7::from_array(pa));
+        let (wb, jb) = pose_mesh_7dof(&cyl_mesh, 0.55, cam.aspect(), RigidPose7::from_array(pb));
+        let ea = eval_interior_motion_adjoint(&cyl_int, &wa, &ja, 7, &cam, &zt).energy;
+        let eb = eval_interior_motion_adjoint(&cyl_int, &wb, &jb, 7, &cam, &zt).energy;
+        fd[k] = (ea - eb) / (2.0 * eps[k]);
+    }
+    let dot: f64 = (0..7).map(|k| ana.grad[k] * fd[k]).sum();
+    let na = (0..7).map(|k| ana.grad[k].powi(2)).sum::<f64>().sqrt();
+    let nf = (0..7).map(|k| fd[k].powi(2)).sum::<f64>().sqrt();
+    let cos = dot / (na * nf).max(1e-12);
+    assert!(
+        cos > 0.995,
+        "interior adjoint FD cosine must exceed 0.995, got {cos}"
+    );
+
+    // 3B. Silhouette-invariant +28 deg spin recovery.
+    let sil_only = fit_rigid_adjoint_with_interior(
+        &cyl_mesh,
+        &cam,
+        &tc1,
+        &RigidFitOptions {
+            clip_id: "cyl",
+            clip_height: 0.55,
+            init: p0,
+            iterations: 60,
+            allow_tilt_roll: false,
+        },
+        None,
+    );
+    let with_int = fit_rigid_adjoint_with_interior(
+        &cyl_mesh,
+        &cam,
+        &tc1,
+        &RigidFitOptions {
+            clip_id: "cyl",
+            clip_height: 0.55,
+            init: p0,
+            iterations: 60,
+            allow_tilt_roll: false,
+        },
+        Some(&cyl_int),
+    );
+    assert!((sil_only.pose.rotate_y - 28.0).abs() > 20.0);
+    assert!(
+        (with_int.pose.rotate_y - 28.0).abs() < 4.0,
+        "Track 7 must recover +28 deg spin, got {:.2}",
+        with_int.pose.rotate_y
+    );
+
+    // 3C. Self-occluding interior arm swing (`mask_iou == 1.0000`) recovery.
+    let bones = vec![
+        SkeletonBoneSpec {
+            name: "torso".to_owned(),
+            parent: None,
+            offset: [0.0, 0.50, 0.0],
+            tip: None,
+            radius: None,
+            radius_end: None,
+            radii: Some([0.48, 0.50, 0.20]),
+            extras: Vec::new(),
+            dof: Vec::new(),
+        },
+        SkeletonBoneSpec {
+            name: "arm_front".to_owned(),
+            parent: Some("torso".to_owned()),
+            offset: [0.0, -0.22, 0.24],
+            tip: Some([0.0, 0.46, 0.0]),
+            radius: Some(0.085),
+            radius_end: Some(0.075),
+            radii: None,
+            extras: Vec::new(),
+            dof: vec![BoneDofSpec {
+                axis: "z".to_owned(),
+                min: -60.0,
+                max: 60.0,
+            }],
+        },
+    ];
+    let dofs = skeleton_dofs_from_bones(&bones);
+    let rig_scene = compile_scene(&SynthSceneSpec {
+        parts: vec![SynthPartSpec {
+            name: "rig".to_owned(),
+            shape: PartShape::Skeleton {
+                template: None,
+                size: Some(1.0),
+                build: Some(1.0),
+                preset: None,
+                bones,
+                pose: BTreeMap::new(),
+                keyframes: Vec::new(),
+            },
+            pos: [0.0; 3],
+            rot: [0.0; 3],
+            scale: [1.0; 3],
+            color: None,
+            parent: None,
+            contact: None,
+        }],
+        ground_base: true,
+        center_xz: true,
+    })
+    .unwrap();
+    let rig_mesh = LocalMesh::from_compiled(&rig_scene).unwrap();
+    let sp0 = vec![0.0, 0.0, 1.4, 1.0, 0.0, 0.0, -10.0];
+    let sp1_gt = vec![0.0, 0.0, 1.4, 1.0, 0.0, 0.0, 16.0];
+    let (rw0, _, _) =
+        eval_skeleton_fk_and_jac(&rig_scene, &rig_mesh, &dofs, 0.55, cam.aspect(), &sp0);
+    let (rw1, _, _) =
+        eval_skeleton_fk_and_jac(&rig_scene, &rig_mesh, &dofs, 0.55, cam.aspect(), &sp1_gt);
+    let (rl0, rm0) = render_textured(&rig_mesh, &rw0, &cam);
+    let (rl1, rm1) = render_textured(&rig_mesh, &rw1, &cam);
+    assert!(kerf_engine::analysis::proxy::score_masks(&rm0, &rm1).iou > 0.99);
+    let rt1 = TargetSdf::from_mask(&rm1);
+    let r_pair = InteriorMotionPair::build(&rl0, &rl1, rm0.fg.clone(), 140, 100).unwrap();
+    let r_int = InteriorPrevState::build(&rw0, &rig_mesh.triangles, &cam, &r_pair, 0.18, 0.14);
+    let (sol_sil, _, _, _) = fit_skeleton_adjoint_with_interior(
+        &SkeletonInteriorFitSpec {
+            base_scene: &rig_scene,
+            local_mesh: &rig_mesh,
+            dofs: &dofs,
+            cam: &cam,
+            clip_height: 0.55,
+            target: &rt1,
+            iterations: 60,
+            interior: None,
+        },
+        sp0.clone(),
+    );
+    let (sol_int, _, _, _) = fit_skeleton_adjoint_with_interior(
+        &SkeletonInteriorFitSpec {
+            base_scene: &rig_scene,
+            local_mesh: &rig_mesh,
+            dofs: &dofs,
+            cam: &cam,
+            clip_height: 0.55,
+            target: &rt1,
+            iterations: 60,
+            interior: Some(&r_int),
+        },
+        sp0,
+    );
+    assert!(
+        sol_sil[6] < -9.0,
+        "silhouette-only cannot observe occluded limb"
+    );
+    assert!(
+        sol_int[6] > 3.0,
+        "Track 7 interior pullback must swing occluded limb past +3 deg toward +16 deg, got {:.2}",
+        sol_int[6]
+    );
 }

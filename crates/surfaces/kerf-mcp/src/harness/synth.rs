@@ -286,6 +286,8 @@ impl KerfMcpRouter {
                 "meanAfterIou": round4(res.mean_after_iou),
                 "meanAfterChamfer": round4(res.mean_after_chamfer),
                 "motionCarved": res.motion_carved,
+                "homographyStabilized": res.homography_stabilized,
+                "interiorFlowActive": res.interior_flow_active,
                 "recoveries": res.recoveries,
                 "pose": {
                     "x": round4(first_kf.pose.x),
@@ -428,6 +430,8 @@ impl KerfMcpRouter {
                 "animated": res.animated,
                 "bottomCropped": res.bottom_cropped,
                 "motionCarved": res.motion_carved,
+                "homographyStabilized": res.homography_stabilized,
+                "interiorFlowActive": res.interior_flow_active,
                 "recoveries": res.recoveries,
                 "before": mask_score_json(&first_kf.before),
                 "after": mask_score_json(&first_kf.after),

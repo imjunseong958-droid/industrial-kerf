@@ -17,6 +17,8 @@
 pub mod adjoint_fit;
 pub mod eye;
 pub mod follows;
+pub mod homography_motion;
+pub mod interior_flow;
 pub mod loudness;
 pub mod placed;
 pub mod proxy;
