@@ -21,8 +21,9 @@ unmaintained = "workspace"
 unsound = "workspace"
 
 [licenses]
-# Every license a dependency is under today. Kerf is MIT; these are the
-# permissive licenses, and one that asks more of whoever passes the code on:
+# Every license an external dependency is under today. Kerf's own unpublished
+# workspace crates are under PolyForm-Noncommercial-1.0.0 (skipped below via
+# `[licenses.private]`), while dependencies stay on permissive licenses plus
 # MPL-2.0 (a changed file of the crate stays under it).
 allow = [
     "MIT",
@@ -43,6 +44,10 @@ confidence-threshold = 0.9
 # One file for two workspaces: the repository's own meets fewer of these than the
 # editor's, so a license neither meets any more stays here unsaid until it is taken out.
 unused-allowed-license = "allow"
+
+[licenses.private]
+# Kerf's own `publish = false` workspace crates use PolyForm-Noncommercial-1.0.0.
+ignore = true
 
 [bans]
 # Two versions of one crate build twice and no more: said, not refused.

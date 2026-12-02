@@ -87,7 +87,7 @@ cat > "$tree/usr/share/doc/industrial-kerf/copyright" <<EOF
 Industrial Kerf $version
 Source: https://github.com/imjunseong958-droid/industrial-kerf
 
-Industrial Kerf's own code is under the MIT licence ($prefix/LICENSE.txt). This package
+Industrial Kerf's own code is under the PolyForm Noncommercial License 1.0.0 ($prefix/LICENSE.txt). This package
 as a whole is under the GNU General Public License version 3 ($prefix/COPYING-GPLv3.txt;
 on Debian also /usr/share/common-licenses/GPL-3), as it joins that code with a GPL build
 of FFmpeg. Its programs are compiled with Rust crates under their own terms, among them

@@ -581,7 +581,17 @@ accept or reject an agent proposal.
 
 ## Licenses
 
-Kerf is MIT licensed ([LICENSE](LICENSE)). The code it carries from
-EffectCraft and FilmCraft is MIT OR Apache-2.0, and its text engine bundles
-fonts under the SIL OFL 1.1; [licenses/README.md](licenses/README.md) lists
-where each part lives and holds the license texts and notices.
+Kerf is licensed under the **PolyForm Noncommercial License 1.0.0**
+([LICENSE](LICENSE)) — source-available for noncommercial use only (personal,
+hobby, educational, research, and noncommercial organizations). Commercial use
+is not permitted without a separate commercial license from the copyright
+holder.
+
+```text
+Required Notice: Copyright (c) 2026 LIM JUN SEONG (https://github.com/imjunseong958-droid/industrial-kerf)
+```
+
+The code Kerf carries from EffectCraft and FilmCraft remains MIT OR Apache-2.0,
+and its text engine bundles fonts under the SIL OFL 1.1;
+[licenses/README.md](licenses/README.md) lists where each part lives and holds
+the license texts and notices.

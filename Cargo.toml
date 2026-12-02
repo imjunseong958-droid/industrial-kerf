@@ -59,7 +59,7 @@ resolver = "2"
 [workspace.package]
 version = "0.1.7"
 edition = "2024"
-license = "MIT"
+license = "PolyForm-Noncommercial-1.0.0"
 # Nothing here goes to crates.io: every crate takes `publish.workspace = true`.
 publish = false
 
