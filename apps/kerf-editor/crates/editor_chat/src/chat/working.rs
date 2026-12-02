@@ -75,6 +75,8 @@ pub(super) fn step_icon(line: &str) -> Icon {
         || trimmed.starts_with("Preparing a making")
         || trimmed.starts_with("Checked the making")
         || trimmed.starts_with("Stopped making")
+        || trimmed.starts_with("Synthesized")
+        || trimmed.starts_with("Synthesizing")
         || trimmed.starts_with("Suggested")
         || trimmed.starts_with("Suggesting")
     {

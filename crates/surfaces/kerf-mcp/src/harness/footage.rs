@@ -344,6 +344,7 @@ impl KerfMcpRouter {
         revision: u64,
         input: &LookInput,
         width: u32,
+        pass: kerf_compose::Pass,
     ) -> Result<Value, McpError> {
         let sequence = program(project, input.sequence.as_deref())?;
         let clock = Clock::of_sequence(sequence);
@@ -377,12 +378,13 @@ impl KerfMcpRouter {
         times.dedup();
         let mut resolved = project.clone();
         kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
-        let capture = self.capture_frames(
+        let capture = self.capture_frames_pass(
             &resolved,
             sequence.id.as_str(),
             &times,
             width,
             Some(SHEET_COLUMNS.min(times.len())),
+            pass,
         )?;
         let mut result = json!({
             "sequence": sequence.id.to_string(),
@@ -390,6 +392,9 @@ impl KerfMcpRouter {
             "frames": times.iter().map(|time| clock.print_position(*time)).collect::<Vec<_>>(),
             "path": capture.sheet,
         });
+        if pass != kerf_compose::Pass::Picture {
+            result["pass"] = json!(pass.name());
+        }
         inline_image(&mut result)?;
         Ok(result)
     }
@@ -721,6 +726,7 @@ impl KerfMcpRouter {
         revision: u64,
         at: &[String],
         width: u32,
+        pass: kerf_compose::Pass,
     ) -> Result<Value, McpError> {
         let sequence = program(project, sequence)?;
         let duration = sequence.duration();
@@ -743,14 +749,20 @@ impl KerfMcpRouter {
             .collect::<Result<Vec<_>, _>>()?;
         let mut resolved = project.clone();
         kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
-        let capture = self.capture_frames(&resolved, sequence.id.as_str(), &times, width, None)?;
+        let capture =
+            self.capture_frames_pass(&resolved, sequence.id.as_str(), &times, width, None, pass)?;
         let mut frames = Vec::new();
         for (text, path) in at.iter().zip(capture.frames) {
             let mut value = json!({"at": text, "path": path});
             inline_image(&mut value)?;
             frames.push(value);
         }
-        Ok(json!({"sequence": sequence.id.to_string(), "revision": revision, "frames": frames}))
+        let mut result =
+            json!({"sequence": sequence.id.to_string(), "revision": revision, "frames": frames});
+        if pass != kerf_compose::Pass::Picture {
+            result["pass"] = json!(pass.name());
+        }
+        Ok(result)
     }
 
     /// Render the program at each of `times` at full size and quality and
@@ -765,16 +777,36 @@ impl KerfMcpRouter {
         width: u32,
         columns: Option<usize>,
     ) -> Result<Capture, McpError> {
-        let entry = self.program_entry(
+        self.capture_frames_pass(
             project,
             sequence,
-            "program-frames",
-            &json!({
-                "times": times.iter().map(|time| time.flicks()).collect::<Vec<_>>(),
-                "maxWidth": width,
-                "columns": columns,
-            }),
-        )?;
+            times,
+            width,
+            columns,
+            kerf_compose::Pass::Picture,
+        )
+    }
+
+    /// Same as [`Self::capture_frames`] for any render [`kerf_compose::Pass`]
+    /// (`picture`, `clay`, `depth`, `relative`, `normals`, `motion`, or `ids`).
+    pub(super) fn capture_frames_pass(
+        &self,
+        project: &Project,
+        sequence: &str,
+        times: &[Time],
+        width: u32,
+        columns: Option<usize>,
+        pass: kerf_compose::Pass,
+    ) -> Result<Capture, McpError> {
+        let mut options = json!({
+            "times": times.iter().map(|time| time.flicks()).collect::<Vec<_>>(),
+            "maxWidth": width,
+            "columns": columns,
+        });
+        if pass != kerf_compose::Pass::Picture {
+            options["pass"] = json!(pass.name());
+        }
+        let entry = self.program_entry(project, sequence, "program-frames", &options)?;
         let sequence = program(project, Some(sequence))?;
         let names: Vec<String> = (0..times.len())
             .map(kerf_engine::media::probe::frame_file_name)
@@ -788,8 +820,25 @@ impl KerfMcpRouter {
             // (preserving open decoders, 3D caches, and GPU texture pools across the whole
             // batch) and stream raw RGBA into one FFmpeg JPEG scaler/encoder — zero MP4
             // round-trips, zero audio graph compiles, zero subprocesses per frame.
-            let compositor =
-                still::drawer_settled(project, Some(sequence.id.as_str())).map_err(engine_error)?;
+            let compositor = if pass == kerf_compose::Pass::Picture {
+                still::drawer_settled(project, Some(sequence.id.as_str())).map_err(engine_error)?
+            } else {
+                kerf_compose::Compositor::new(
+                    project,
+                    catalog(),
+                    &kerf_compose::ComposeOptions {
+                        sequence: Some(sequence.id.to_string()),
+                        pass,
+                        captions: false,
+                        hard_edges: true,
+                        keep_frames: true,
+                        frame_folder: kerf_compose::default_frame_folder(),
+                        accel: kerf_compose::Accel::Settled,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?
+            };
             let size = compositor.size();
             let out_dir = entry.path(&names[0]);
             let out_dir = out_dir.parent().unwrap_or_else(|| Path::new("."));

@@ -1616,7 +1616,10 @@ fn look_says_how_loud_the_sequence_plays() {
     assert!((-24.0..-18.0).contains(&integrated), "{heard}");
     assert_eq!(loudness["target"], -23.0);
     let peak = loudness["truePeak"].as_f64().unwrap();
-    assert!((-20.0..-17.0).contains(&peak), "{heard}");
+    // Mono 0.125 (-18.06 dBFS) panned center in stereo (-3.01 dB equal-power pan law) has a
+    // theoretical true peak of -21.07 dBTP (~-20.8 dBTP with FFmpeg 9.1's `nmr` AAC coder,
+    // up to ~-19.1 dBTP with FFmpeg 9.0's `twoloop` coder ringing at the 3 s cut).
+    assert!((-21.5..-17.0).contains(&peak), "{heard}");
     assert_eq!(loudness["limit"], -1.0);
     assert!(loudness["momentaryMax"]["lufs"].is_number(), "{heard}");
     assert!(loudness["momentaryMax"]["ends"].is_string(), "{heard}");
@@ -8043,4 +8046,577 @@ fn synth_bundle_clean_plate_and_camera_tracker_zero_model() {
         tc_par["meanReprojPx"].as_f64().unwrap() < 0.8,
         "expected sub-pixel SE(3) reprojection: {tc_par}"
     );
+    assert_eq!(tc_rot["backgroundOnly"], false);
+    assert_eq!(tc_par["backgroundOnly"], false);
+}
+
+fn open_test_doc(doc: &str) -> (TempDir, KerfMcpRouter) {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("project.kerf"), doc).unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+    (dir, router)
+}
+
+#[test]
+fn tool_schemas_are_openai_compatible_and_advertise_3d_4d_features() {
+    let (_dir, router) = open_test_doc(
+        "kerf 1\nproject name=\"Schema\"\nsequence s1 rate=24 size=320x180\n  track V1 video\n    clip bg gen=solid@1 at=0f dur=24f\n",
+    );
+    let tools = router.list_tools();
+    assert!(!tools.is_empty());
+
+    fn assert_no_boolean_items(value: &Value, path: &str) {
+        match value {
+            Value::Object(map) => {
+                if let Some(items) = map.get("items") {
+                    assert!(
+                        items.is_object(),
+                        "OpenAI rejects non-object JSON Schema `items` at {path}.items: {items}"
+                    );
+                }
+                for (k, v) in map {
+                    assert_no_boolean_items(v, &format!("{path}.{k}"));
+                }
+            }
+            Value::Array(arr) => {
+                for (i, v) in arr.iter().enumerate() {
+                    assert_no_boolean_items(v, &format!("{path}[{i}]"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for tool in &tools {
+        assert_no_boolean_items(&tool.input_schema, &tool.name);
+        let normalized = kerf_agent::NormalizedTool {
+            name: tool.name.clone(),
+            description: tool.description.clone(),
+            input_schema: tool.input_schema.clone(),
+        };
+        let chat_schema = kerf_agent::to_openai_tool(&normalized);
+        let resp_schema = kerf_agent::to_openai_responses_tool(&normalized);
+        assert_no_boolean_items(&chat_schema, &format!("openai_chat.{}", tool.name));
+        assert_no_boolean_items(&resp_schema, &format!("openai_responses.{}", tool.name));
+    }
+
+    let look = tools.iter().find(|t| t.name == "look").unwrap();
+    let pass_enum = look.input_schema["properties"]["pass"]["enum"]
+        .as_array()
+        .expect("look.pass enum");
+    for expected in [
+        "picture", "clay", "depth", "relative", "normals", "motion", "ids",
+    ] {
+        assert!(
+            pass_enum.iter().any(|v| v == expected),
+            "look.pass missing `{expected}`: {pass_enum:?}"
+        );
+    }
+
+    let synth = tools.iter().find(|t| t.name == "synth").unwrap();
+    let props = &synth.input_schema["properties"];
+    assert_eq!(props["parts"]["type"], "array");
+    assert_eq!(props["parts"]["items"]["type"], "object");
+    assert_eq!(
+        props["fitPose"]["properties"]["bones"]["items"]["type"],
+        "object"
+    );
+    assert!(props["bundle"]["properties"]["cleanPlate"].is_object());
+    assert!(props["trackCamera"]["properties"]["backgroundOnly"].is_object());
+    assert!(props["preview"]["properties"]["still"].is_object());
+    assert!(props["preview"]["properties"]["bgPreserve"].is_object());
+    assert!(props["preview"]["properties"]["cleanPlate"].is_object());
+    assert!(props["preview"]["properties"]["decode"].is_object());
+    assert!(
+        !props["parts"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty(),
+        "synth.parts must carry a non-empty schema description"
+    );
+}
+
+#[test]
+fn look_pass_renders_gbuffer_frames_and_sheets_and_validates_combinations() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg is not installed");
+        return;
+    }
+    let doc = "kerf 1\nproject name=\"PassInspect\"\nsequence s1 rate=24 size=320x180\n  track V_bg video\n    clip bg gen=solid@1 at=0f dur=24f\n      set color=#224488\n  track V_3d video\n    clip box1 gen=mesh@1 at=0f dur=24f\n      set kind=box width=0.5 height=0.5 length=0.5 x=0 y=0 z=2.2 color=#ff2211 rotate_y=28\n";
+    let (_dir, router) = open_test_doc(doc);
+
+    let pic = ok(&router, "look", json!({"at": ["0f"], "width": 160}));
+    assert!(pic.get("pass").is_none());
+    let pic_b64 = pic["frames"][0]["imageBase64"].as_str().unwrap().to_owned();
+    assert!(!pic_b64.is_empty());
+
+    for pass_name in ["clay", "depth", "normals", "ids"] {
+        let got = ok(
+            &router,
+            "look",
+            json!({"at": ["0f"], "width": 160, "pass": pass_name}),
+        );
+        assert_eq!(got["pass"], pass_name, "{got}");
+        let b64 = got["frames"][0]["imageBase64"].as_str().unwrap();
+        assert!(!b64.is_empty());
+        assert_ne!(
+            b64, pic_b64,
+            "look pass `{pass_name}` must render distinct G-buffer pixels from picture"
+        );
+    }
+
+    let sheet = ok(
+        &router,
+        "look",
+        json!({"sheet": 2, "width": 160, "pass": "clay"}),
+    );
+    assert_eq!(sheet["pass"], "clay", "{sheet}");
+    assert!(!sheet["imageBase64"].as_str().unwrap().is_empty());
+
+    // Invalid pass names and incompatible combinations fail cleanly.
+    for bad in [
+        json!({"at": ["0f"], "pass": "albedo"}),
+        json!({"pass": "clay"}),
+        json!({"at": ["0f"], "scopes": true, "pass": "clay"}),
+        json!({"at": ["0f"], "shows": true, "pass": "clay"}),
+    ] {
+        let resp = router.call("look", bad.clone());
+        assert_eq!(resp["ok"], false, "expected refusal for {bad}: {resp}");
+        assert_eq!(resp["error"]["code"], "INVALID_ARGUMENTS", "{resp}");
+    }
+}
+
+#[test]
+fn synth_track_camera_strips_3d_overlays_by_default_on_real_footage() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg is not installed");
+        return;
+    }
+    // Render a real moving-camera footage clip (pure pan 0->12 deg across textured 3D landmarks).
+    let mut bg_scene = String::from(
+        "kerf 1\nproject name=\"PanSource\"\nsequence s1 rate=24 size=320x180 audio=48000\n  track V_bg video\n    clip bg gen=solid@1 at=0f dur=20f\n      set color=#1d293a\n",
+    );
+    let props: [(&str, f64, f64, f64, &str); 10] = [
+        ("p1", -0.80, -0.35, 2.2, "#e05544"),
+        ("p2", -0.20, -0.30, 2.5, "#44cc77"),
+        ("p3", 0.45, -0.35, 2.1, "#eeaa33"),
+        ("p4", 0.90, -0.25, 2.6, "#5588ee"),
+        ("p5", -0.75, 0.25, 2.4, "#dd55bb"),
+        ("p6", -0.15, 0.30, 2.0, "#44ddee"),
+        ("p7", 0.50, 0.28, 2.7, "#bbdd44"),
+        ("p8", 0.95, 0.20, 2.3, "#ff7744"),
+        ("p9", -0.45, 0.0, 2.9, "#8866ee"),
+        ("p10", 0.25, 0.02, 2.2, "#ee6688"),
+    ];
+    for (i, (id, x, y, z, col)) in props.iter().enumerate() {
+        bg_scene.push_str(&format!(
+            "  track V{i} video\n    clip {id} gen=mesh@1 at=0f dur=20f\n      set kind=box width=0.20 height=0.20 length=0.20 x={x} y={y} z={z} color={col} rotate_y={}\n",
+            (i as i32 * 31) % 90
+        ));
+    }
+    bg_scene.push_str(
+        "  track V_cam video\n    clip c_gt gen=camera@1 at=0f dur=20f\n      set fov=40 x=0 y=0 z=0 pan={0f:0 19f:12} tilt=0 roll=0\n",
+    );
+
+    let dir = TempDir::new().unwrap();
+    let parsed = kerf_lang::parse_document(&bg_scene, kerf_model::Catalog::builtin())
+        .unwrap()
+        .project;
+    let footage_mp4 = dir.path().join("plate.mp4");
+    kerf_engine::render::still::write_guide_mp4(
+        &parsed,
+        Some("s1"),
+        kerf_compose::Pass::Picture,
+        (320, 180),
+        24,
+        20,
+        &footage_mp4,
+    )
+    .expect("render background footage mp4");
+
+    // Sequence with real media plate PLUS a huge static foreground 3D mesh blocking the center
+    // and an unrelated static `gen=camera@1` clip.
+    let proj_doc = "kerf 1\nproject name=\"OverlayTrack\"\nmedia m_plate path=\"plate.mp4\" rate=24 dur=20f video=320x180\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip plate media=m_plate src=0f at=0f dur=20f\n  track V_3d video\n    clip blocker gen=mesh@1 at=0f dur=20f\n      set kind=box width=1.8 height=1.8 length=0.3 x=0 y=0 z=1.1 color=#666666\n  track V_cam video\n    clip old_cam gen=camera@1 at=0f dur=20f\n      set fov=40 x=0 y=0 z=0 pan=0 tilt=0 roll=0\n";
+    std::fs::write(dir.path().join("project.kerf"), proj_doc).unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+
+    // Default `backgroundOnly` strips `gen=mesh` and `gen=camera` on real-footage sequences,
+    // recovering the ~12 deg pan cleanly from `plate.mp4`.
+    let stripped = ok(
+        &router,
+        "synth",
+        json!({"trackCamera": {"maxFrames": 8, "fov": 40.0}}),
+    );
+    let tc = &stripped["trackCamera"];
+    assert_eq!(tc["backgroundOnly"], true, "{tc}");
+    let last_pan = tc["keyframes"].as_array().unwrap().last().unwrap()["pan"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (last_pan - 12.0).abs() < 2.0,
+        "expected ~12 deg pan from stripped background footage, got {last_pan} ({tc})"
+    );
+}
+
+#[test]
+fn synth_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
+    if !crate::alone(
+        "harness::synth_preview_gates_permissions_uploads_kpb_and_returns_inline_images",
+    ) {
+        return;
+    }
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg is not installed");
+        return;
+    }
+
+    use kerf_mcp::permissions::{Mode, Permissions};
+    use std::collections::HashMap;
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let dir = TempDir::new().unwrap();
+    // Create a 10-frame real background footage clip (moving bright patch on textured bg so
+    // cleanPlate has real frames to process).
+    let bg_src_doc = "kerf 1\nproject name=\"BgPlate\"\nsequence s1 rate=16 size=160x96\n  track V1 video\n    clip bg gen=solid@1 at=0f dur=10f\n      set color=#284a68\n  track V2 video\n    clip mover gen=solid@1 at=0f dur=10f\n      set color=#e66028 scale=0.22 x={0f:-0.3 9f:0.3} y=0\n";
+    let bg_proj = kerf_lang::parse_document(bg_src_doc, kerf_model::Catalog::builtin())
+        .unwrap()
+        .project;
+    let plate_mp4 = dir.path().join("plate.mp4");
+    kerf_engine::render::still::write_guide_mp4(
+        &bg_proj,
+        Some("s1"),
+        kerf_compose::Pass::Picture,
+        (160, 96),
+        16,
+        10,
+        &plate_mp4,
+    )
+    .expect("render plate.mp4");
+
+    // Pre-build a real 1-frame PNG and real short MP4 that our mock `/v1/preview` serves back.
+    let sample_png_path = dir.path().join("_mock_sample.png");
+    let sample_frame = kerf_compose::Compositor::new(
+        &bg_proj,
+        kerf_model::Catalog::builtin(),
+        &kerf_compose::ComposeOptions::default(),
+    )
+    .unwrap()
+    .frame(kerf_model::Time::ZERO, 1.0);
+    kerf_engine::render::still::write_png(&sample_frame, &sample_png_path).unwrap();
+    let sample_png_bytes = std::fs::read(&sample_png_path).unwrap();
+    let sample_mp4_bytes = std::fs::read(&plate_mp4).unwrap();
+    let _ = std::fs::remove_file(&sample_png_path);
+
+    let sha_hex = |data: &[u8]| -> String {
+        use sha2::Digest as _;
+        hex::encode(sha2::Sha256::digest(data))
+    };
+    let png_sha = sha_hex(&sample_png_bytes);
+    let mp4_sha = sha_hex(&sample_mp4_bytes);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let seen_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let uploaded: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::from([
+        (png_sha.clone(), sample_png_bytes),
+        (mp4_sha.clone(), sample_mp4_bytes),
+    ])));
+    let preview_hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let seen_c = seen_requests.clone();
+    let uploaded_c = uploaded.clone();
+    let hits_c = preview_hits.clone();
+    let stop_c = stop.clone();
+    let png_sha_c = png_sha.clone();
+    let mp4_sha_c = mp4_sha.clone();
+
+    let server_thread = std::thread::spawn(move || {
+        fn read_req(stream: &mut std::net::TcpStream) -> (String, String, Vec<u8>) {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let head = String::from_utf8_lossy(&buf[..pos]);
+                    for line in head.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_len
+                {
+                    break;
+                }
+            }
+            let end = header_end.unwrap_or(buf.len());
+            let head = String::from_utf8_lossy(&buf[..end]);
+            let first = head.lines().next().unwrap_or_default();
+            let mut parts = first.split_whitespace();
+            (
+                parts.next().unwrap_or_default().to_owned(),
+                parts.next().unwrap_or_default().to_owned(),
+                buf[end..].to_vec(),
+            )
+        }
+        fn reply(stream: &mut std::net::TcpStream, status: &str, ct: &str, body: &[u8]) {
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+        }
+        while !stop_c.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let (method, path, body) = read_req(&mut stream);
+                    if method == "GET" && path == "/v1/models" {
+                        let body = json!({
+                            "models": [{
+                                "name": "wan-vace",
+                                "reads": [
+                                    "guide", "guide_bundle", "guide_depth",
+                                    "guide_normals", "guide_ids", "guide_motion",
+                                    "guide_bg", "first", "ref"
+                                ],
+                                "size": [320, 192],
+                                "rate": 16,
+                                "seconds": 5.0
+                            }]
+                        })
+                        .to_string();
+                        reply(&mut stream, "200 OK", "application/json", body.as_bytes());
+                    } else if let Some(sha) = path.strip_prefix("/v1/files/") {
+                        match method.as_str() {
+                            "HEAD" => {
+                                if uploaded_c.lock().unwrap().contains_key(sha) {
+                                    reply(&mut stream, "200 OK", "application/octet-stream", b"");
+                                } else {
+                                    reply(&mut stream, "404 Not Found", "application/json", b"{}");
+                                }
+                            }
+                            "PUT" => {
+                                uploaded_c.lock().unwrap().insert(sha.to_owned(), body);
+                                let resp = json!({"sha256": sha}).to_string();
+                                reply(
+                                    &mut stream,
+                                    "201 Created",
+                                    "application/json",
+                                    resp.as_bytes(),
+                                );
+                            }
+                            "GET" => {
+                                if let Some(bytes) = uploaded_c.lock().unwrap().get(sha).cloned() {
+                                    reply(
+                                        &mut stream,
+                                        "200 OK",
+                                        "application/octet-stream",
+                                        &bytes,
+                                    );
+                                } else {
+                                    reply(&mut stream, "404 Not Found", "application/json", b"{}");
+                                }
+                            }
+                            _ => reply(&mut stream, "405 Method Not Allowed", "text/plain", b""),
+                        }
+                    } else if method == "POST" && path == "/v1/preview" {
+                        let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+                        let out_name = req["out"].as_str().unwrap_or_default().to_owned();
+                        let decode = req["more"]["decode"].as_str().unwrap_or("vae").to_owned();
+                        seen_c.lock().unwrap().push(req);
+                        hits_c.fetch_add(1, Ordering::SeqCst);
+                        let out_sha = if out_name.ends_with(".mp4") {
+                            mp4_sha_c.clone()
+                        } else {
+                            png_sha_c.clone()
+                        };
+                        let resp = json!({
+                            "out": out_sha,
+                            "elapsed_ms": 142.5,
+                            "stats": {
+                                "warm_started": true,
+                                "decode_mode": decode
+                            }
+                        })
+                        .to_string();
+                        reply(&mut stream, "200 OK", "application/json", resp.as_bytes());
+                    } else {
+                        reply(&mut stream, "404 Not Found", "application/json", b"{}");
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let gen_file = dir.path().join("generation.json");
+    std::fs::write(
+        &gen_file,
+        json!({"providers": {"mock": {"url": format!("http://{addr}")}}}).to_string(),
+    )
+    .unwrap();
+    kerf_generate::give_key("mock", Some("test-key"));
+    kerf_generate::Generator::use_file(&gen_file);
+
+    let proj_doc = "kerf 1\nproject name=\"NeuralPreviewMcp\"\nmedia plate path=\"plate.mp4\" rate=16 dur=10f video=160x96\nsequence s1 rate=16 size=160x96\n  track V1 video\n    clip bg media=plate src=0f at=0f dur=10f\n  track V_3d video\n    clip cube gen=mesh@1 at=0f dur=10f\n      set kind=box width=0.4 height=0.4 length=0.4 x=0 y=0 z=2.4 color=#cc5544\n";
+    std::fs::write(dir.path().join("project.kerf"), proj_doc).unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = KerfMcpRouter::new(dir.path(), Some(&kerfd)).unwrap();
+
+    // Invariant 1: Ask and AcceptEdits modes MUST refuse `synth.preview` before contacting the server.
+    for blocked_mode in [Mode::Ask, Mode::AcceptEdits] {
+        router.set_permissions(Some(Permissions {
+            mode: blocked_mode,
+            makes: 4,
+            ..Permissions::default()
+        }));
+        let resp = router.call(
+            "synth",
+            json!({"preview": {"prompt": "cinematic steel box"}}),
+        );
+        assert_eq!(
+            resp["ok"], false,
+            "expected refusal in {blocked_mode:?}: {resp}"
+        );
+        assert_eq!(resp["error"]["code"], "PERMISSIONS", "{resp}");
+    }
+    assert_eq!(preview_hits.load(Ordering::SeqCst), 0);
+
+    // Invariant 2: Auto mode with `makes: 1` runs 1 still preview, uploads a real KPB1 bundle,
+    // returns an inline PNG image, saves to `out`, and blocks the 2nd call when quota is reached.
+    router.set_permissions(Some(Permissions {
+        mode: Mode::Auto,
+        makes: 1,
+        ..Permissions::default()
+    }));
+    let still_res = ok(
+        &router,
+        "synth",
+        json!({
+            "preview": {
+                "prompt": "brushed titanium cube in studio light",
+                "still": true,
+                "at": "0f",
+                "bgPreserve": true,
+                "out": "assets/lookdev.png"
+            }
+        }),
+    );
+    let pv = &still_res["preview"];
+    assert_eq!(pv["model"], "wan-vace", "{pv}");
+    assert_eq!(pv["still"], true);
+    assert_eq!(pv["warmStarted"], true);
+    assert_eq!(pv["savedTo"], "assets/lookdev.png");
+    assert_eq!(pv["mediaType"], "image/png");
+    assert!(!pv["imageBase64"].as_str().unwrap().is_empty());
+    assert!(dir.path().join("assets/lookdev.png").is_file());
+
+    // Confirm `kerf_agent::take_inline_images` extracts the preview image for multimodal LLMs.
+    let mut for_agent = still_res.clone();
+    let extracted = kerf_agent::take_inline_images(&mut for_agent, "imageIndex");
+    assert_eq!(extracted.len(), 1);
+    assert_eq!(extracted[0].media_type, "image/png");
+
+    // Verify the uploaded KPB1 bundle actually contained clay + depth + normals + ids + bg.
+    let req0 = seen_requests.lock().unwrap()[0].clone();
+    assert_eq!(req0["more"]["preview"], "true");
+    assert_eq!(req0["more"]["bg_preserve"], "true");
+    let kpb_sha = req0["guide"].as_str().unwrap();
+    assert_eq!(req0["guides"]["bundle"].as_str(), Some(kpb_sha));
+    let kpb_bytes = uploaded.lock().unwrap().get(kpb_sha).unwrap().clone();
+    assert_eq!(&kpb_bytes[..4], b"KPB1");
+    let kpb_tmp = dir.path().join("_verify_still.kpb");
+    std::fs::write(&kpb_tmp, &kpb_bytes).unwrap();
+    let decoded = kerf_engine::render::still::read_multipass_bundle(&kpb_tmp).unwrap();
+    let pass_names: Vec<&str> = decoded.passes.iter().map(|p| p.name.as_str()).collect();
+    for expected in ["clay", "depth", "normals", "ids", "bg"] {
+        assert!(
+            pass_names.contains(&expected),
+            "still preview KPB1 missing `{expected}`: {pass_names:?}"
+        );
+    }
+
+    // Quota exhaustion: 2nd preview with `makes: 1` MUST be refused without hitting `/v1/preview`.
+    let quota_resp = router.call("synth", json!({"preview": {"prompt": "second"}}));
+    assert_eq!(quota_resp["ok"], false, "{quota_resp}");
+    assert_eq!(quota_resp["error"]["code"], "PERMISSIONS", "{quota_resp}");
+    assert_eq!(preview_hits.load(Ordering::SeqCst), 1);
+
+    // Invariant 3: Short clip preview (`still: false`, `cleanPlate: true`) uploads a multi-frame
+    // KPB1 bundle with clean-plate `bg` + `mask` and returns extracted inline PNG frames.
+    router.set_permissions(Some(Permissions {
+        mode: Mode::Auto,
+        makes: 3,
+        ..Permissions::default()
+    }));
+    let clip_res = ok(
+        &router,
+        "synth",
+        json!({
+            "preview": {
+                "prompt": "moving titanium cube",
+                "still": false,
+                "seconds": 0.5,
+                "decode": "surrogate",
+                "bgPreserve": true,
+                "cleanPlate": true,
+                "out": "assets/lookdev.mp4"
+            }
+        }),
+    );
+    let pv_clip = &clip_res["preview"];
+    assert_eq!(pv_clip["still"], false);
+    assert_eq!(pv_clip["decode"], "surrogate");
+    assert_eq!(pv_clip["cleanPlate"], true);
+    assert_eq!(pv_clip["savedTo"], "assets/lookdev.mp4");
+    assert!(dir.path().join("assets/lookdev.mp4").is_file());
+    let frames = pv_clip["frames"]
+        .as_array()
+        .expect("extracted video frames");
+    assert!(!frames.is_empty());
+    assert_eq!(frames[0]["mediaType"], "image/png");
+    assert!(!frames[0]["imageBase64"].as_str().unwrap().is_empty());
+
+    let req1 = seen_requests.lock().unwrap()[1].clone();
+    let kpb1_sha = req1["guide"].as_str().unwrap();
+    let kpb1_bytes = uploaded.lock().unwrap().get(kpb1_sha).unwrap().clone();
+    let kpb1_tmp = dir.path().join("_verify_clip.kpb");
+    std::fs::write(&kpb1_tmp, &kpb1_bytes).unwrap();
+    let decoded1 = kerf_engine::render::still::read_multipass_bundle(&kpb1_tmp).unwrap();
+    let pass_names1: Vec<&str> = decoded1.passes.iter().map(|p| p.name.as_str()).collect();
+    for expected in ["clay", "depth", "normals", "ids", "motion", "bg", "mask"] {
+        assert!(
+            pass_names1.contains(&expected),
+            "clip cleanPlate preview KPB1 missing `{expected}`: {pass_names1:?}"
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server_thread.join();
 }

@@ -41,6 +41,13 @@ impl KerfMcpRouter {
                 "`sequence` chooses program frames or what a sequence says; not with `media`",
             ));
         }
+        let pass = parse_pass(input.pass.as_deref())?;
+        if input.pass.is_some() && has_named_reading(&input) {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                "`pass` draws program frames or a contact sheet (`at` or `sheet`), not with named analysis queries",
+            ));
+        }
         if let Some(read) = self.look_named(&input, beside_eye)? {
             return Ok(read);
         }
@@ -53,12 +60,13 @@ impl KerfMcpRouter {
             && matches!(input.cuts, None | Some(Toggle::Off))
             && input.track.is_none()
             && input.sheet.is_none()
+            && input.pass.is_none()
             && input.sequence.is_none()
             && input.proposal.is_none()
         {
             return self.overview();
         }
-        self.look_at_project(&input)
+        self.look_at_project(&input, pass)
     }
 
     /// `look` at what is read beside the project, each alone: a font, effects found by what
@@ -335,7 +343,11 @@ impl KerfMcpRouter {
 
     /// `look` at the sequence or a media of the project, or of what a pending proposal would
     /// make of it.
-    fn look_at_project(&self, input: &LookInput) -> Result<Value, McpError> {
+    fn look_at_project(
+        &self,
+        input: &LookInput,
+        pass: kerf_model::Pass,
+    ) -> Result<Value, McpError> {
         let (revision, project) = self.project_at(input.proposal.as_deref())?;
         let default_width = if input.sheet.is_some() {
             DEFAULT_SHEET_TILE_WIDTH
@@ -355,7 +367,7 @@ impl KerfMcpRouter {
             None if input.track.is_some() => self.program_track(&project, revision, input)?,
             None if input.transcript => self.program_transcript(&project, revision, input)?,
             None if input.sheet.is_some() => {
-                self.program_sheet(&project, revision, input, width)?
+                self.program_sheet(&project, revision, input, width, pass)?
             }
             None if input.at.is_empty() => {
                 self.document_shown(&project, revision, input.proposal.is_some())
@@ -367,6 +379,7 @@ impl KerfMcpRouter {
                 revision,
                 &input.at,
                 width,
+                pass,
             )?,
             Some(media_id) => self.look_at_media(&project, media_id, input, width)?,
         };
@@ -441,9 +454,58 @@ impl KerfMcpRouter {
     }
 }
 
+/// Parse an optional G-buffer render pass for `look` program frame / contact sheet capture.
+fn parse_pass(given: Option<&str>) -> Result<kerf_model::Pass, McpError> {
+    match given {
+        None => Ok(kerf_model::Pass::Picture),
+        Some(name) => kerf_model::Pass::parse(name.trim()).ok_or_else(|| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                format!(
+                    "unknown pass `{name}`: picture, clay, depth, relative, normals, motion, or ids"
+                ),
+            )
+        }),
+    }
+}
+
+/// Whether `input` asks for one of the named analysis queries handled by [`KerfMcpRouter::look_named`].
+fn has_named_reading(input: &LookInput) -> bool {
+    !matches!(input.eye, None | Some(Toggle::Off))
+        || input.cost
+        || input.signal.is_some()
+        || input.follows.is_some()
+        || input.held.is_some()
+        || input.placed.is_some()
+        || input.graph.is_some()
+        || input.takes.is_some()
+        || input.mesh.is_some()
+        || input.shows
+        || input.stands
+        || input.direct.is_some()
+        || input.proxy.is_some()
+        || input.match_grade.is_some()
+        || !input.sync.is_empty()
+}
+
 /// Refuses a `look` at the sequence or a media whose arguments do not go together, before
 /// anything is read.
 fn asked_together(input: &LookInput) -> Result<(), McpError> {
+    if input.pass.is_some()
+        && (input.media.is_some()
+            || input.scopes
+            || input.transcript
+            || input.contrast
+            || input.loudness
+            || input.track.is_some()
+            || cuts_asked(input.cuts.as_ref())?.is_some()
+            || (input.at.is_empty() && input.sheet.is_none()))
+    {
+        return Err(McpError::new(
+            McpCode::InvalidArguments,
+            "`pass` draws program frames (`at`) or a contact sheet (`sheet`), not with `media`, `scopes`, `transcript`, `contrast`, `loudness`, `cuts`, or `track`",
+        ));
+    }
     if input.track.is_some() && (input.media.is_some() || !input.at.is_empty()) {
         return Err(McpError::new(
             McpCode::InvalidArguments,

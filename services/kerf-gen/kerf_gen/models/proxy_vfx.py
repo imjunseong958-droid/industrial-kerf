@@ -1028,6 +1028,20 @@ def run_operator(name, query, params, base_prompt=""):
     return OPERATORS[name](query, params, base_prompt=base_prompt)
 
 
+def _is_glb_file(path):
+    """Detect a glTF 2.0 binary (`.glb`) by extension or `glTF` magic bytes
+    (required for extensionless SHA-256 blobs stored by `kerf_gen.server`)."""
+    if not path or not os.path.isfile(path):
+        return False
+    if str(path).lower().endswith(".glb"):
+        return True
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"glTF"
+    except OSError:
+        return False
+
+
 def generate(request, out, report, stopped):
     """Kerf generation API entrypoint: reads input `.glb` (or default box), runs VFX op, writes `.glb`."""
     more = request.get("more") or {}
@@ -1036,7 +1050,7 @@ def generate(request, out, report, stopped):
         raise RuntimeError(f"unknown proxy-vfx op `{op_name}`: expected {', '.join(sorted(OPERATORS))}")
     report(0.1, f"loading scene for {op_name}")
     guide = request.get("guide")
-    if guide and os.path.isfile(guide) and guide.lower().endswith(".glb"):
+    if _is_glb_file(guide):
         mesh = read_glb_mesh(guide)
     else:
         mesh = make_box_mesh()

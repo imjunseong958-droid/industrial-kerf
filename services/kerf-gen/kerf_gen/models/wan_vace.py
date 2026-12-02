@@ -264,6 +264,20 @@ def _is_still_image(path):
     )
 
 
+def _is_kpb_bundle(path):
+    """Detect a lossless Kerf Pass Bundle (`.kpb`) by extension or `KPB1` magic bytes
+    (required for extensionless SHA-256 blobs stored by `kerf_gen.server`)."""
+    if not path:
+        return False
+    if str(path).lower().endswith(".kpb"):
+        return True
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"KPB1"
+    except OSError:
+        return False
+
+
 def read_frames(path, width, height, count):
     """The first `count` frames of the video (or still image) at `path`, filling `width` x `height`
     at the model's rate; the last is held where it is shorter."""
@@ -2532,14 +2546,16 @@ def generate(request, out, report, stopped):
     guides = request.get("guides") or {}
     report(0.0, "reading what it is handed")
 
+    guide_is_kpb = bool(guide) and _is_kpb_bundle(guide)
     bundle_path = guides.get("bundle")
-    if not bundle_path and guide and str(guide).lower().endswith(".kpb"):
+    if not bundle_path and guide_is_kpb:
         bundle_path = guide
     bundle_passes = read_kpb_bundle(bundle_path, width, height, count) if bundle_path else {}
+    has_guide = bool(guide) or bool(bundle_passes)
 
-    if "clay" in bundle_passes and (not guide or str(guide).lower().endswith(".kpb")):
+    if "clay" in bundle_passes and (not guide or guide_is_kpb):
         video = bundle_passes["clay"]
-    elif guide and not str(guide).lower().endswith(".kpb"):
+    elif guide and not guide_is_kpb:
         video = read_frames(guide, width, height, count)
     elif bundle_passes:
         video = next(iter(bundle_passes.values()))
@@ -2550,7 +2566,7 @@ def generate(request, out, report, stopped):
     mask = [Image.new("L", (width, height), 255) for _ in range(count)]
     first_path = request.get("first")
     ref_paths = list(request.get("references") or [])
-    if still and guide and first_path:
+    if still and has_guide and first_path:
         # In 1-frame still lookdev, overwriting video[0] with `first` (mask=0) would echo Frame 0
         # unchanged and ignore the 3D guide at the current playhead. Promote `first` into cached
         # reference images instead so appearance matches Frame 0 while geometry follows the guide.
@@ -2563,7 +2579,7 @@ def generate(request, out, report, stopped):
         mask[0] = Image.new("L", (width, height), 0)
 
     trust_frames = None
-    if guide and guides.get("trust"):
+    if has_guide and guides.get("trust"):
         trust_frames = read_frames(guides["trust"], width, height, count)
         if trust_mode == "pixel":
             video = apply_epistemic_trust(
@@ -2658,7 +2674,7 @@ def generate(request, out, report, stopped):
             soft_masks[0] = np.zeros((height, width), dtype=np.float32)
     else:
         multipass_fusion = number(more, "multipass_fusion", 0.15)
-        if guide and (depth_frames or normal_frames) and multipass_fusion > 1e-6:
+        if has_guide and (depth_frames or normal_frames) and multipass_fusion > 1e-6:
             video = fuse_multipass_guide(
                 video,
                 depth_frames,
@@ -2674,7 +2690,7 @@ def generate(request, out, report, stopped):
     if seed is None:
         seed = random.randrange(2**32)
 
-    use_ctrl = guide and (
+    use_ctrl = has_guide and (
         (trust_frames is not None and trust_mode != "pixel")
         or (bandwidth_frames is not None and trust_mode in ("spectral", "spectral_rms"))
         or (coarse_cutoff > 1e-6 and coarse_tail < 1.0 - 1e-6)
