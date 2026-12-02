@@ -801,6 +801,125 @@ class ProxyVfxTest(unittest.TestCase):
         hf_out = float((adv_next[:, :, :, 1:] - adv_next[:, :, :, :-1]).pow(2).mean().item())
         self.assertGreater(hf_out, hf_in * 0.90, f"noise spectrum blurred: hf_out={hf_out:.3f} vs hf_in={hf_in:.3f}")
 
+    def test_track12_optimal_transport_color_lock_and_kpb_mask_invariants(self):
+        """Verify Track 12A Monge-Kantorovich Gaussian W2 Optimal-Transport color lock in Oklab
+        space (invertibility, identity invariance, drift reduction, bit-exact exterior, seam ramp,
+        ambient luminance gating) and crisp nearest-neighbor `.kpb` `mask` pass loading."""
+        try:
+            import struct
+            import numpy as np
+            from PIL import Image
+        except ImportError:
+            self.skipTest("numpy/PIL not installed in this Python")
+
+        # 1) Oklab exact invertibility across the sRGB cube.
+        rng = np.random.default_rng(42)
+        rgb_test = rng.uniform(0.0, 1.0, size=(128, 3)).astype(np.float32)
+        roundtrip = wan_vace._oklab_to_srgb(wan_vace._srgb_to_oklab(rgb_test))
+        self.assertLess(float(np.max(np.abs(roundtrip - rgb_test))), 2e-5)
+
+        # 2) Build synthetic foreground (inside center disc) & untouched exterior background.
+        t_n, h, w = 9, 48, 64
+        yy, xx = np.mgrid[0:h, 0:w]
+        occ2d = ((xx - 32.0) ** 2 + (yy - 24.0) ** 2) <= (12.0 ** 2)
+        occ = np.repeat(occ2d[None, :, :], t_n, axis=0)
+        bg = np.stack(
+            [
+                np.full((h, w), 0.25, dtype=np.float32),
+                np.full((h, w), 0.45, dtype=np.float32),
+                np.full((h, w), 0.72, dtype=np.float32),
+            ],
+            axis=-1,
+        )
+        fg_pat = np.clip(
+            np.stack(
+                [
+                    0.55 + 0.18 * np.sin(xx * 0.35),
+                    0.42 + 0.14 * np.cos(yy * 0.30),
+                    0.35 + 0.12 * np.sin((xx + yy) * 0.25),
+                ],
+                axis=-1,
+            ),
+            0.05,
+            0.95,
+        ).astype(np.float32)
+        ref = np.repeat(np.where(occ2d[..., None], fg_pat, bg)[None, ...], 5, axis=0)
+
+        # Identity invariance: src == ref produces zero shift.
+        same_out, same_m = wan_vace.optimal_transport_color_match(
+            ref, ref, src_occ=occ[:5], ref_occ=occ[:5], strength=1.0
+        )
+        self.assertTrue(same_m["applied"])
+        self.assertLess(same_m["w2_before"], 1e-4)
+        self.assertLess(float(np.max(np.abs(same_out - ref))), 2e-5)
+
+        # Drifted foreground: warm red shift + contrast compression inside occ, exterior identical.
+        drifted_fg = np.clip(
+            np.stack(
+                [
+                    fg_pat[..., 0] * 0.78 + 0.22,
+                    fg_pat[..., 1] * 0.75 + 0.08,
+                    fg_pat[..., 2] * 0.72 - 0.05,
+                ],
+                axis=-1,
+            ),
+            0.02,
+            0.98,
+        ).astype(np.float32)
+        src = np.repeat(np.where(occ2d[..., None], drifted_fg, bg)[None, ...], t_n, axis=0)
+        out, m = wan_vace.optimal_transport_color_match(
+            src, ref, src_occ=occ, ref_occ=occ[:5], strength=0.80, ramp_frames=5
+        )
+        self.assertTrue(m["applied"])
+        self.assertGreater(m["w2_before"], 0.05)
+        self.assertLess(m["w2_after"], m["w2_before"] * 0.30)
+        # Exterior pixels strictly bit-exact; frame 0 of ramp_frames=5 strictly untouched.
+        self.assertEqual(float(np.max(np.abs(out[:, ~occ2d] - src[:, ~occ2d]))), 0.0)
+        self.assertEqual(float(np.max(np.abs(out[0] - src[0]))), 0.0)
+
+        # Ambient luminance gating: positive `bg_luma_delta` lifts target foreground luminance.
+        out_bright, _ = wan_vace.optimal_transport_color_match(
+            src, ref, src_occ=occ, ref_occ=occ[:5], strength=0.80, ramp_frames=0, bg_luma_delta=0.10
+        )
+        out_flat, _ = wan_vace.optimal_transport_color_match(
+            src, ref, src_occ=occ, ref_occ=occ[:5], strength=0.80, ramp_frames=0, bg_luma_delta=0.0
+        )
+        l_bright = float(wan_vace._srgb_to_oklab(out_bright)[..., 0][occ].mean())
+        l_flat = float(wan_vace._srgb_to_oklab(out_flat)[..., 0][occ].mean())
+        self.assertGreater(l_bright, l_flat + 0.05)
+
+        # 3) KPB1 `mask` pass loads cleanly with NEAREST resampling and integrates into edit masks.
+        with tempfile.TemporaryDirectory() as tmp:
+            kpb_path = os.path.join(tmp, "cp.kpb")
+            bw, bh, bf = 32, 24, 3
+            ids_buf = np.zeros((bf, bh, bw, 3), dtype=np.uint8)
+            ids_buf[:, :, :] = [10, 20, 30]
+            ids_buf[:, 8:16, 12:20] = [220, 80, 40]
+            mask_buf = np.zeros((bf, bh, bw, 1), dtype=np.uint8)
+            mask_buf[:, 6:18, 4:10, 0] = 255  # stray erased tail left of new 3D proxy
+            entries = [
+                (b"ids", 3, 1, ids_buf.tobytes()),
+                (b"mask", 1, 1, mask_buf.tobytes()),
+            ]
+            with open(kpb_path, "wb") as f:
+                f.write(b"KPB1")
+                f.write(struct.pack("<IIIII", bw, bh, bf, 16, len(entries)))
+                for name_b, ch, bpc, data_b in entries:
+                    f.write(bytes([len(name_b)]) + name_b + bytes([ch, bpc]))
+                    f.write(struct.pack("<Q", len(data_b)))
+                for _, _, _, data_b in entries:
+                    f.write(data_b)
+            loaded = wan_vace.read_kpb_bundle(kpb_path, 64, 48, bf)
+            self.assertIn("mask", loaded)
+            m0 = np.asarray(loaded["mask"][0], dtype=np.uint8)
+            self.assertEqual(set(np.unique(m0).tolist()), {0, 255})
+            hard_masks, _, _ = wan_vace.build_3d_edit_masks(
+                loaded["ids"], bf, orig_mask_frames=loaded["mask"], halo_px=2, shadow_down_px=0
+            )
+            hm0 = np.asarray(hard_masks[0], dtype=np.uint8)
+            # Stray tail region (scaled 2x -> y=12..36, x=8..20) must be opened in hard edit mask!
+            self.assertGreater(float(hm0[16:32, 10:18].mean()), 240.0)
+
 
 if __name__ == "__main__":
     unittest.main()

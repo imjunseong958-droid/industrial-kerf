@@ -474,6 +474,18 @@ pub struct Fit3dState {
     pub message: Option<String>,
 }
 
+/// Interactive zero-model visual odometry camera tracking state (`track_camera` events).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TrackCameraState {
+    pub running: bool,
+    pub camera_clip: Option<String>,
+    pub regime: Option<String>,
+    pub fov_deg: Option<f64>,
+    pub keyframes: Option<usize>,
+    pub mean_reproj_px: Option<f64>,
+    pub message: Option<String>,
+}
+
 /// Live Neural Viewport preview state (`neural_preview` events).
 #[derive(Clone, Debug, PartialEq)]
 pub struct NeuralPreview {
@@ -677,6 +689,8 @@ pub struct EditorState {
     pub viewer_pass: String,
     /// Interactive zero-model drag-box 4D fit progress and latest result (`fit_3d` events).
     pub fit_3d: Fit3dState,
+    /// Interactive zero-model visual odometry camera tracking state (`track_camera` events).
+    pub track_camera: TrackCameraState,
     pub renders: Vec<RenderJob>,
     pub makings: BTreeMap<String, Making>,
     pub notices: Vec<Notice>,
@@ -1166,7 +1180,44 @@ impl EditorState {
                 }
                 Change::Preview
             }
-            Event::TrackCamera(_) => Change::Other,
+            Event::TrackCamera(tc) => {
+                use kerf_bridge::event::TrackCameraStatus;
+                self.track_camera.running = tc.status == TrackCameraStatus::Running;
+                if tc.camera_clip.is_some() {
+                    self.track_camera.camera_clip = tc.camera_clip.clone();
+                }
+                if tc.regime.is_some() {
+                    self.track_camera.regime = tc.regime.clone();
+                }
+                if tc.fov_deg.is_some() {
+                    self.track_camera.fov_deg = tc.fov_deg;
+                }
+                if tc.keyframes.is_some() {
+                    self.track_camera.keyframes = tc.keyframes;
+                }
+                if tc.mean_reproj_px.is_some() {
+                    self.track_camera.mean_reproj_px = tc.mean_reproj_px;
+                }
+                self.track_camera.message = tc.message.clone();
+                match tc.status {
+                    TrackCameraStatus::Ready => {
+                        let id = tc.camera_clip.as_deref().unwrap_or("cam1");
+                        let regime = tc.regime.as_deref().unwrap_or("tracked");
+                        let said = match tc.mean_reproj_px {
+                            Some(px) => format!("Tracked camera {id} ({regime} · {px:.2} px)"),
+                            None => format!("Tracked camera {id} ({regime})"),
+                        };
+                        self.notify(&said, false);
+                    }
+                    TrackCameraStatus::Error => {
+                        if let Some(msg) = tc.message.as_deref().filter(|m| !m.trim().is_empty()) {
+                            self.notify(&format!("Track Cam failed: {msg}"), true);
+                        }
+                    }
+                    TrackCameraStatus::Idle | TrackCameraStatus::Running => {}
+                }
+                Change::Preview
+            }
             Event::Collab { status } => {
                 self.collab = Some(status.clone());
                 Change::Other

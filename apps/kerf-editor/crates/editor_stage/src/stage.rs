@@ -53,9 +53,10 @@ pub use skim::{skim, Heard, Kept};
 pub use stand_in::{placed_clips, poster_source, releases_cover};
 pub use tools::{mask_tool_id, MaskTool};
 pub use transport::{
-    fit_3d_button_label, neural_button_label, neural_button_tip, neural_decode_label,
-    neural_frame_mode_label, neural_lookdev_button_label, transport_reasons, transport_tip,
-    viewer_pass_button_label, viewer_pass_label, TRANSPORT, VIEWER_PASSES,
+    fit_3d_button_label, fit_3d_shape_label, neural_button_label, neural_button_tip,
+    neural_decode_label, neural_frame_mode_label, neural_lookdev_button_label,
+    track_camera_button_label, transport_reasons, transport_tip, viewer_pass_button_label,
+    viewer_pass_label, FIT_3D_SHAPES, TRANSPORT, VIEWER_PASSES,
 };
 
 use activity::{Hue, Said};
@@ -246,6 +247,9 @@ pub struct StageView {
     tool: Option<MaskTool>,
     /// Drag-box Zero-Model Fit 3D tool toggle.
     fit_3d_tool: bool,
+    /// Selected 3D mesh/rig kind for `Fit 3D` (`box`, `ball`, `cylinder`, `human`, `car`).
+    fit_3d_shape: &'static str,
+    fit_3d_shape_menu: Option<(Entity<ui::Menu>, Subscription)>,
     /// The pen's corners so far, in fractions of the clip's picture.
     pen: Vec<Pt>,
     /// Where the pointer is over the stage, in the window, while the pen draws.
@@ -373,6 +377,8 @@ impl StageView {
             chosen_point: None,
             tool: None,
             fit_3d_tool: false,
+            fit_3d_shape: "box",
+            fit_3d_shape_menu: None,
             pen: Vec::new(),
             pointer: None,
             said: None,

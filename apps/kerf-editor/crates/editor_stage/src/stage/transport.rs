@@ -67,12 +67,39 @@ pub fn viewer_pass_button_label(pass: &str) -> &'static str {
     }
 }
 
+/// Available 3D proxy shape/rig kinds for drag-box `Fit 3D`, in menu order.
+pub const FIT_3D_SHAPES: [(&str, &str); 5] = [
+    ("box", "Box"),
+    ("ball", "Ball"),
+    ("cylinder", "Cylinder"),
+    ("human", "Human"),
+    ("car", "Car"),
+];
+
+/// Display label for a `Fit 3D` mesh/rig kind (`"box"` -> `"Box"`, etc.).
+pub fn fit_3d_shape_label(id: &str) -> &'static str {
+    FIT_3D_SHAPES
+        .iter()
+        .find(|(k, _)| *k == id)
+        .map(|(_, label)| *label)
+        .unwrap_or("Box")
+}
+
 /// Compact transport button label for the zero-model drag-box `Fit 3D` tool.
 pub fn fit_3d_button_label(running: bool) -> &'static str {
     if running {
         "Fit 3D…"
     } else {
         "Fit 3D"
+    }
+}
+
+/// Compact transport button label for 1-click zero-model visual odometry camera tracking.
+pub fn track_camera_button_label(running: bool) -> &'static str {
+    if running {
+        "Track Cam…"
+    } else {
+        "Track Cam"
     }
 }
 
@@ -294,6 +321,8 @@ impl StageView {
             .child(ui::hairline(false).h(px(16.0)).mx(px(theme::space::S4)))
             .children(self.tool_buttons(drawable, cx))
             .child(self.fit_3d_button(drawable, cx))
+            .child(self.fit_3d_shape_button(drawable, cx))
+            .child(self.track_camera_button(cx))
             .children(
                 self.tool
                     .map(MaskTool::hint)
@@ -541,6 +570,7 @@ impl StageView {
             return;
         }
         self.zoom_menu = None;
+        self.fit_3d_shape_menu = None;
         let current = self.session.read(cx).state.viewer_pass.clone();
         let (canon, _) = kerf_bridge::parse_viewer_pass(&current);
         let this = cx.entity().downgrade();
@@ -624,6 +654,148 @@ impl StageView {
         button
     }
 
+    /// Compact `Fit 3D` mesh/rig shape selector (`Box`, `Ball`, `Cylinder`, `Human`, `Car`)
+    /// opening a Kit menu right over the transport.
+    fn fit_3d_shape_button(&self, drawable: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let session = self.session.read(cx);
+        let connected = session.state.connection == Connection::Connected;
+        let running = session.state.fit_3d.running;
+        let enabled = connected && drawable && !running;
+        let open = self.fit_3d_shape_menu.is_some();
+        let label = format!("{} ▾", fit_3d_shape_label(self.fit_3d_shape));
+        let tip = (!open).then(|| {
+            ui::Tip::new(format!(
+                "Fit 3D proxy shape: {} · click to choose Box, Ball, Cylinder, Human, or Car",
+                fit_3d_shape_label(self.fit_3d_shape)
+            ))
+        });
+        div()
+            .relative()
+            .child(ui::tip_on(
+                theme::type_style(
+                    ui::capture_trigger("fit-3d-shape", {
+                        let this = cx.entity().downgrade();
+                        move |_, window, cx| {
+                            this.update(cx, |this, cx| {
+                                let st = &this.session.read(cx).state;
+                                if st.connection == Connection::Connected && !st.fit_3d.running {
+                                    this.toggle_fit_3d_shape_menu(window, cx);
+                                }
+                            })
+                            .ok();
+                        }
+                    }),
+                    text::CONTROL,
+                )
+                .flex()
+                .items_center()
+                .h(px(22.0))
+                .px(px(6.0))
+                .rounded(px(theme::radius::CONTROL))
+                .when(enabled, |el| el.cursor_pointer())
+                .text_color(if !enabled {
+                    theme::ink3()
+                } else if open || self.fit_3d_tool {
+                    theme::ink()
+                } else {
+                    theme::ink2()
+                })
+                .when(open, |button| button.bg(theme::on()))
+                .when(enabled && !open, |button| {
+                    button.hover(|style| style.bg(theme::raised()).text_color(theme::ink()))
+                })
+                .child(label),
+                tip,
+            ))
+            .children(self.fit_3d_shape_menu())
+    }
+
+    /// Selects the active `Fit 3D` mesh/rig shape and closes the shape menu.
+    pub fn set_fit_3d_shape(&mut self, shape: &'static str, cx: &mut Context<Self>) {
+        self.fit_3d_shape = shape;
+        self.fit_3d_shape_menu = None;
+        cx.notify();
+    }
+
+    /// Opens or closes the `Fit 3D` shape picker menu over the transport.
+    pub fn toggle_fit_3d_shape_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fit_3d_shape_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
+        self.zoom_menu = None;
+        self.pass_menu = None;
+        let current = self.fit_3d_shape;
+        let this = cx.entity().downgrade();
+        let items = FIT_3D_SHAPES
+            .map(|(id, label)| {
+                let this = this.clone();
+                ui::MenuItem::new(label)
+                    .checked(id == current)
+                    .on_choose(move |_, cx| {
+                        let _ = this.update(cx, |stage, cx| stage.set_fit_3d_shape(id, cx));
+                    })
+            })
+            .to_vec();
+        let menu = cx.new(|cx| ui::Menu::new(items, window, cx).width(128.0).from_keys());
+        let dismissed = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
+            this.fit_3d_shape_menu = None;
+            cx.notify();
+        });
+        self.fit_3d_shape_menu = Some((menu, dismissed));
+        cx.notify();
+    }
+
+    fn fit_3d_shape_menu(&self) -> Option<impl IntoElement + use<>> {
+        let (menu, _) = self.fit_3d_shape_menu.as_ref()?;
+        Some(
+            div()
+                .absolute()
+                .bottom(px(layout::TRANSPORT - 4.0))
+                .left(px(0.0))
+                .child(menu.clone()),
+        )
+    }
+
+    /// 1-click zero-model visual odometry `Track Cam` button beside `Fit 3D`.
+    fn track_camera_button(&self, cx: &Context<Self>) -> ui::Button {
+        let session = self.session.read(cx);
+        let connected = session.state.connection == Connection::Connected;
+        let running = session.state.track_camera.running;
+        let has_program = session.state.program_length() > 0.0;
+        let mut button = ui::button("stage-track-cam", track_camera_button_label(running))
+            .small()
+            .disabled(!connected || !has_program || running)
+            .tooltip(if running {
+                "Tracking 3D camera motion (SO(3)/SE(3) visual odometry)…".to_owned()
+            } else if let Some(ref regime) = session.state.track_camera.regime {
+                match session.state.track_camera.mean_reproj_px {
+                    Some(px) => format!(
+                        "Track camera motion · last: {regime} ({px:.2} px) · click to re-track"
+                    ),
+                    None => format!("Track camera motion · last: {regime} · click to re-track"),
+                }
+            } else {
+                "Track moving camera into a gen=camera@1 clip (zero-model visual odometry)"
+                    .to_owned()
+            })
+            .reason(if !connected {
+                "Connect to kerfd to track camera motion"
+            } else {
+                "Add a clip to the timeline to track camera motion"
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.session.update(cx, |session, cx| {
+                    session.track_camera();
+                    cx.notify();
+                });
+            }));
+        if running {
+            button = button.primary();
+        }
+        button
+    }
+
     /// The viewer's zoom: 0 is Fit.
     pub fn zoom(&self) -> f32 {
         self.zoom
@@ -634,6 +806,7 @@ impl StageView {
     pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
         self.zoom = zoom.max(0.0);
         self.zoom_menu = None;
+        self.fit_3d_shape_menu = None;
         cx.notify();
     }
 
@@ -645,6 +818,8 @@ impl StageView {
             cx.notify();
             return;
         }
+        self.pass_menu = None;
+        self.fit_3d_shape_menu = None;
         let this = cx.entity().downgrade();
         let items = ZOOMS
             .map(|zoom| {

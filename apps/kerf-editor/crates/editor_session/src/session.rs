@@ -706,6 +706,15 @@ impl Session {
                 self.chosen_mask = None;
                 changed = true;
             }
+            if let Event::TrackCamera(tc) = &*event
+                && tc.status == kerf_bridge::event::TrackCameraStatus::Ready
+                && let Some(cam_clip) = tc.camera_clip.as_deref()
+                && self.timeline().clip(cam_clip).is_some()
+            {
+                self.selection = vec![cam_clip.to_owned()];
+                self.chosen_mask = None;
+                changed = true;
+            }
             match &change {
                 Change::Snapshot => {
                     self.follow_link();
@@ -1330,6 +1339,26 @@ impl Session {
             self.activity.push("edit", &format!("Fit 3D on {clip}"));
         } else {
             self.state.fit_3d.running = false;
+        }
+        sent
+    }
+
+    /// Launches zero-model visual odometry camera tracking across the active sequence,
+    /// adding or updating a keyframed `gen=camera@1` clip on `V_cam`.
+    pub fn track_camera(&mut self) -> bool {
+        self.state.track_camera.running = true;
+        let sent = self.send(Command::TrackCamera {
+            from: None,
+            to: None,
+            max_frames: Some(20),
+            fov: None,
+            exclude_bbox: None,
+            revision: self.revision(),
+        });
+        if sent {
+            self.activity.push("edit", "Track Camera");
+        } else {
+            self.state.track_camera.running = false;
         }
         sent
     }

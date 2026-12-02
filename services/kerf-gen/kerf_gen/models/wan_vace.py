@@ -74,6 +74,8 @@ SPEC = {
         "shadow_px": 14,
         "window_frames": 21,
         "window_overlap": 5,
+        "color_lock": True,
+        "color_lock_strength": 0.60,
         "preview": False,
         "warm_start": True,
         "warm_steps": 2,
@@ -770,7 +772,7 @@ def read_kpb_bundle(path, width, height, count):
             out[name] = frames
         else:
             arr8 = np.frombuffer(buf, dtype=np.uint8).reshape(t_avail, bh, bw, channels)
-            resample = Image.NEAREST if name == "ids" else Image.BILINEAR
+            resample = Image.NEAREST if name in ("ids", "mask") else Image.BILINEAR
             frames = []
             for i in range(want):
                 sl = arr8[min(i, t_avail - 1)]
@@ -1226,14 +1228,14 @@ def build_3d_edit_masks(
             (np.abs(arr.astype(np.int16) - bg.astype(np.int16)).sum(axis=-1) > 12)
             & (arr.sum(axis=-1) > 12)
         )
-        union_b = occ_b.copy()
+        orig_b = None
         if orig_mask_frames:
             om = orig_mask_frames[min(i, len(orig_mask_frames) - 1)].convert("L")
             if om.size != (w, h):
                 om = om.resize((w, h), Image.NEAREST)
-            union_b |= np.asarray(om, dtype=np.uint8) > 127
+            orig_b = np.asarray(om, dtype=np.uint8) > 127
 
-        occ_u8 = union_b.astype(np.uint8) * 255
+        occ_u8 = occ_b.astype(np.uint8) * 255
         scale = max(1.0, w / 320.0)
         h_px = max(1, int(round(halo_px * scale)))
         s_px = max(0, int(round(shadow_down_px * scale)))
@@ -1244,7 +1246,17 @@ def build_3d_edit_masks(
             dtype=np.uint8,
             copy=True,
         )
-        ys, _ = np.where(union_b)
+        if orig_b is not None and orig_b.any():
+            # Union original-subject erasure mask with a compact feather margin (keeps background
+            # PSNR high outside the erased footprint while letting VACE refine harmonic fill).
+            orig_r = max(2, int(round(max(2.0, halo_px * 0.35) * scale)))
+            orig_u8 = orig_b.astype(np.uint8) * 255
+            orig_dil = np.asarray(
+                Image.fromarray(orig_u8, mode="L").filter(ImageFilter.MaxFilter(orig_r * 2 + 1)),
+                dtype=np.uint8,
+            )
+            dil_np = np.maximum(dil_np, orig_dil)
+        ys, _ = np.where(occ_b)
         if len(ys) > 0 and s_px > 0:
             y_cut = int(ys.min() + (0.65 if light_dir is not None else 0.72) * (ys.max() - ys.min()))
             foot = np.zeros_like(occ_u8)
@@ -1861,6 +1873,184 @@ def partition_of_unity_blend(prev_tail, cur_head):
     return np.clip((1.0 - w) * prev_tail[:ov] + w * cur_head[:ov], 0.0, 1.0)
 
 
+def _srgb_to_oklab(rgb):
+    """Exact Björn Ottosson Oklab forward transform (`rgb` in `[0, 1]` float32/float64 -> `(..., 3)`)."""
+    import numpy as np
+
+    c = np.clip(rgb.astype(np.float64), 0.0, 1.0)
+    lin = np.where(c <= 0.04045, c / 12.92, np.power((c + 0.055) / 1.055, 2.4))
+    r, g, b = lin[..., 0], lin[..., 1], lin[..., 2]
+    l = np.maximum(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b, 0.0)
+    m = np.maximum(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b, 0.0)
+    s = np.maximum(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b, 0.0)
+    l_ = np.cbrt(l)
+    m_ = np.cbrt(m)
+    s_ = np.cbrt(s)
+    L = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+    a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+    b_ = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    return np.stack([L, a, b_], axis=-1)
+
+
+def _oklab_to_srgb(lab):
+    """Exact inverse Oklab transform (`(..., 3)` -> sRGB float32 clipped to `[0, 1]`)."""
+    import numpy as np
+
+    L, a, b_ = lab[..., 0], lab[..., 1], lab[..., 2]
+    l_ = L + 0.3963377774 * a + 0.2158037573 * b_
+    m_ = L - 0.1055613458 * a - 0.0638541728 * b_
+    s_ = L - 0.0894841775 * a - 1.2914855480 * b_
+    l = l_ * l_ * l_
+    m = m_ * m_ * m_
+    s = s_ * s_ * s_
+    r_lin = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+    g_lin = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+    b_lin = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+    lin = np.clip(np.stack([r_lin, g_lin, b_lin], axis=-1), 0.0, 1.0)
+    srgb = np.where(lin <= 0.0031308, 12.92 * lin, 1.055 * np.power(lin, 1.0 / 2.4) - 0.055)
+    return np.clip(srgb, 0.0, 1.0).astype(np.float32)
+
+
+def optimal_transport_color_match(
+    src_frames,
+    ref_frames,
+    src_occ=None,
+    ref_occ=None,
+    blend_masks=None,
+    strength=0.60,
+    ramp_frames=0,
+    bg_luma_delta=0.0,
+):
+    """Closed-loop Monge-Kantorovich Gaussian $W_2$ Optimal-Transport color-drift lock in
+    perceptual Oklab space across multi-window VACE renders.
+
+    Computes the unique symmetric positive-definite Brenier optimal transport map
+    $T(x) = \\mu_r + A (x - \\mu_s)$ with
+    $A = \\Sigma_s^{-1/2} (\\Sigma_s^{1/2} \\Sigma_r \\Sigma_s^{1/2})^{1/2} \\Sigma_s^{-1/2}$
+    (eigenvalue-clamped to `[0.72, 1.38]`) strictly inside the foreground occupancy mask, while
+    allowing genuine exterior background illumination changes (`bg_luma_delta`) to pass through
+    the luminance channel and keeping untouched background pixels strictly bit-exact.
+    """
+    import numpy as np
+
+    alpha = float(np.clip(strength, 0.0, 1.0))
+    src = np.asarray(src_frames, dtype=np.float32)
+    ref = np.asarray(ref_frames, dtype=np.float32)
+    if alpha <= 1e-6 or src.ndim != 4 or ref.ndim != 4 or src.shape[0] == 0 or ref.shape[0] == 0:
+        return src, {"applied": False, "w2_before": 0.0, "w2_after": 0.0, "mean_shift": 0.0}
+
+    t_s, h_s, w_s, _ = src.shape
+    t_r, h_r, w_r, _ = ref.shape
+
+    src_lab = _srgb_to_oklab(src)
+    ref_lab = _srgb_to_oklab(ref)
+
+    if src_occ is not None:
+        s_mask = np.asarray(src_occ, dtype=np.float32) > 0.5
+        if s_mask.shape != (t_s, h_s, w_s):
+            s_mask = np.broadcast_to(s_mask[:1], (t_s, h_s, w_s))
+    else:
+        s_mask = np.ones((t_s, h_s, w_s), dtype=bool)
+
+    if ref_occ is not None:
+        r_mask = np.asarray(ref_occ, dtype=np.float32) > 0.5
+        if r_mask.shape != (t_r, h_r, w_r):
+            r_mask = np.broadcast_to(r_mask[:1], (t_r, h_r, w_r))
+    else:
+        r_mask = np.ones((t_r, h_r, w_r), dtype=bool)
+
+    # Measure source distribution from post-overlap frames when available so the transport targets
+    # the newly generated tail without being diluted by the already-locked overlap prefix.
+    stat_start = min(max(0, int(ramp_frames)), max(0, t_s - 1))
+    xs = src_lab[stat_start:][s_mask[stat_start:]]
+    if xs.shape[0] < 32:
+        xs = src_lab[s_mask]
+    yr = ref_lab[r_mask]
+    if xs.shape[0] < 32 or yr.shape[0] < 32:
+        return src, {"applied": False, "w2_before": 0.0, "w2_after": 0.0, "mean_shift": 0.0}
+
+    eps = 2e-4
+    mu_s = xs.mean(axis=0)
+    mu_r = yr.mean(axis=0).copy()
+    # Allow real scene exposure/lighting shifts from exterior background to pass through L channel.
+    mu_r[0] = float(np.clip(mu_r[0] + float(np.clip(bg_luma_delta, -0.15, 0.15)), 0.05, 0.96))
+
+    xc = xs - mu_s
+    yc = yr - yr.mean(axis=0)
+    cov_s = (xc.T @ xc) / max(1, xs.shape[0] - 1) + eps * np.eye(3, dtype=np.float64)
+    cov_r = (yc.T @ yc) / max(1, yr.shape[0] - 1) + eps * np.eye(3, dtype=np.float64)
+    cov_s = 0.5 * (cov_s + cov_s.T)
+    cov_r = 0.5 * (cov_r + cov_r.T)
+
+    # Exact symmetric matrix square root & inverse square root via eigendecomposition.
+    ev_s, q_s = np.linalg.eigh(cov_s)
+    ev_s = np.maximum(ev_s, eps)
+    s_half = (q_s * np.sqrt(ev_s)) @ q_s.T
+    s_inv_half = (q_s / np.sqrt(ev_s)) @ q_s.T
+
+    m_mat = s_half @ cov_r @ s_half
+    m_mat = 0.5 * (m_mat + m_mat.T)
+    ev_m, q_m = np.linalg.eigh(m_mat)
+    ev_m = np.maximum(ev_m, 1e-10)
+    m_half = (q_m * np.sqrt(ev_m)) @ q_m.T
+
+    # Analytical Gaussian 2-Wasserstein distance before transport.
+    bures2 = max(0.0, float(np.trace(cov_s + cov_r - 2.0 * m_half)))
+    w2_before = math.sqrt(float(np.sum((mu_s - mu_r) ** 2)) + bures2)
+
+    # Symmetric positive-definite Monge map A with bounded eigenvalues [0.72, 1.38].
+    a_raw = s_inv_half @ m_half @ s_inv_half
+    a_raw = 0.5 * (a_raw + a_raw.T)
+    ev_a, q_a = np.linalg.eigh(a_raw)
+    ev_a_clamped = np.clip(ev_a, 0.72, 1.38)
+    a_mat = (q_a * ev_a_clamped) @ q_a.T
+
+    # Temporal ramp: smoothly ramp 0 -> alpha over `ramp_frames` to prevent any seam discontinuity.
+    t_weights = np.full((t_s,), alpha, dtype=np.float64)
+    rf = min(max(0, int(ramp_frames)), t_s)
+    if rf > 0:
+        t_weights[:rf] = alpha * 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, rf, dtype=np.float64)))
+
+    if blend_masks is not None:
+        sp_mask = np.clip(np.asarray(blend_masks, dtype=np.float64), 0.0, 1.0)
+        if sp_mask.shape != (t_s, h_s, w_s):
+            sp_mask = np.broadcast_to(sp_mask[:1], (t_s, h_s, w_s))
+    else:
+        sp_mask = s_mask.astype(np.float64)
+
+    # Apply transport strictly where `sp_mask > 0`; untouched exterior stays bit-exact verbatim!
+    mapped_lab = np.einsum("ij,...j->...i", a_mat, src_lab - mu_s) + mu_r
+    eff_w = (t_weights[:, None, None] * sp_mask)[..., None]
+    out_lab = src_lab + eff_w * (mapped_lab - src_lab)
+    out_rgb_all = _oklab_to_srgb(out_lab)
+    out_rgb = np.where(eff_w > 1e-6, out_rgb_all, src).astype(np.float32)
+
+    # Measure post-transport W2 distance on post-overlap foreground samples.
+    out_lab_chk = _srgb_to_oklab(out_rgb[stat_start:])
+    xo = out_lab_chk[s_mask[stat_start:]]
+    if xo.shape[0] >= 32:
+        mu_o = xo.mean(axis=0)
+        xoc = xo - mu_o
+        cov_o = (xoc.T @ xoc) / max(1, xo.shape[0] - 1) + eps * np.eye(3, dtype=np.float64)
+        cov_o = 0.5 * (cov_o + cov_o.T)
+        ev_o, q_o = np.linalg.eigh(cov_o)
+        o_half = (q_o * np.sqrt(np.maximum(ev_o, eps))) @ q_o.T
+        mo = 0.5 * (o_half @ cov_r @ o_half + (o_half @ cov_r @ o_half).T)
+        ev_mo = np.maximum(np.linalg.eigvalsh(mo), 1e-10)
+        bures2_after = max(0.0, float(np.trace(cov_o + cov_r) - 2.0 * np.sum(np.sqrt(ev_mo))))
+        w2_after = math.sqrt(float(np.sum((mu_o - mu_r) ** 2)) + bures2_after)
+    else:
+        w2_after = w2_before
+
+    mean_shift = float(np.mean(np.abs(out_rgb[s_mask] - src[s_mask])))
+    return out_rgb, {
+        "applied": True,
+        "w2_before": round(w2_before, 5),
+        "w2_after": round(w2_after, 5),
+        "mean_shift": round(mean_shift, 5),
+    }
+
+
 def advect_latent_noise_tail(prev_eps_tail, motion_frames, t_vid_win, h_lat, w_lat):
     """Measure-preserving Common Random Numbers (CRN) noise transport across temporal windows.
 
@@ -2410,7 +2600,9 @@ def generate(request, out, report, stopped):
         else (bundle_passes.get("bg") or (bundle_passes.get("picture") if _flag(more, "bg_preserve", False) else None))
     )
     orig_mask_frames = (
-        read_frames(guides["mask"], width, height, count) if guides.get("mask") else None
+        read_frames(guides["mask"], width, height, count)
+        if guides.get("mask")
+        else bundle_passes.get("mask")
     )
     use_bg_preserve = (
         bg_frames is not None
@@ -2444,6 +2636,7 @@ def generate(request, out, report, stopped):
         )
 
     soft_masks = None
+    occ_list = None
     if use_bg_preserve:
         mask, soft_masks, occ_list = build_3d_edit_masks(
             ids_frames,
@@ -2548,6 +2741,8 @@ def generate(request, out, report, stopped):
     # Track 8: Causal-VAE-aligned overlapping sliding-window stitching for long videos.
     window_frames = int(number(more, "window_frames", 21))
     window_overlap = int(number(more, "window_overlap", 5))
+    color_lock = _flag(more, "color_lock", True)
+    color_lock_strength = float(np.clip(number(more, "color_lock_strength", 0.60), 0.0, 1.0))
     windows = (
         [(0, count, 0)]
         if still or preview or count <= window_frames
@@ -2603,6 +2798,10 @@ def generate(request, out, report, stopped):
     else:
         stitched = np.zeros((count, height, width, 3), dtype=np.float32)
         hero_ref = None
+        ot_ref_frames = None
+        ot_ref_occ = None
+        ot_ref_bg_luma = None
+        ot_metrics = []
         prev_eps_vid = None
         seam_metrics = []
         win_stats_list = []
@@ -2716,6 +2915,8 @@ def generate(request, out, report, stopped):
 
             # Re-apply exact real-plate background lock so untouched background stays >45 dB PSNR
             # across every window (using true original `bg_frames[s_i:e_i]`, not overwritten prefix).
+            orig_bg_np = None
+            alpha_w = None
             if use_bg_preserve and w_soft is not None:
                 orig_bg_np = np.stack(
                     [
@@ -2725,11 +2926,28 @@ def generate(request, out, report, stopped):
                     ],
                     axis=0,
                 )
-                alpha_w = np.stack(w_soft[: made_w.shape[0]], axis=0)[..., None].astype(np.float32)
-                made_w = np.clip(alpha_w * made_w + (1.0 - alpha_w) * orig_bg_np[: made_w.shape[0]], 0.0, 1.0)
+                alpha_w = np.stack(w_soft[: made_w.shape[0]], axis=0).astype(np.float32)
+                made_w = np.clip(alpha_w[..., None] * made_w + (1.0 - alpha_w[..., None]) * orig_bg_np[: made_w.shape[0]], 0.0, 1.0)
+
+            w_occ_arr = None
+            if use_bg_preserve and occ_list:
+                w_occ_arr = np.stack(
+                    [occ_list[min(k, len(occ_list) - 1)] for k in range(s_i, s_i + made_w.shape[0])],
+                    axis=0,
+                )
 
             if w_idx == 0:
                 stitched[s_i:e_i] = made_w[:w_cnt]
+                # Capture Window 0's global Oklab color-manifold anchor for Track 12A OT color lock.
+                if color_lock and color_lock_strength > 1e-6:
+                    a0 = min(made_w.shape[0] - 1, max(1, made_w.shape[0] // 4))
+                    a1 = max(a0 + 1, min(made_w.shape[0], (3 * made_w.shape[0]) // 4 + 1))
+                    ot_ref_frames = made_w[a0:a1].copy()
+                    ot_ref_occ = w_occ_arr[a0:a1].copy() if w_occ_arr is not None else None
+                    if orig_bg_np is not None and alpha_w is not None:
+                        ext0 = alpha_w[a0:a1] < 0.05
+                        if ext0.any():
+                            ot_ref_bg_luma = float(_srgb_to_oklab(orig_bg_np[a0:a1])[..., 0][ext0].mean())
                 hero_idx = min(w_cnt - 1, w_cnt // 2)
                 hero_np = np.clip(made_w[hero_idx], 0.0, 1.0)
                 if use_bg_preserve and w_soft is not None:
@@ -2739,6 +2957,49 @@ def generate(request, out, report, stopped):
                     hero_np = hm * hero_np + (1.0 - hm) * 1.0
                 hero_ref = Image.fromarray((hero_np * 255.0).round().astype(np.uint8), mode="RGB")
             else:
+                # Track 12A closed-loop Monge-Kantorovich W2 Optimal-Transport color-drift lock:
+                # gently pulls Window w's foreground Oklab distribution back toward Window 0 BEFORE
+                # saving `stitched[s_i:e_i]`, keeping color drift O(1) bounded across 5+ windows.
+                if color_lock and color_lock_strength > 1e-6 and ot_ref_frames is not None:
+                    bg_dl = 0.0
+                    if ot_ref_bg_luma is not None and orig_bg_np is not None and alpha_w is not None:
+                        ext_w = alpha_w < 0.05
+                        if ext_w.any():
+                            cur_bg_luma = float(_srgb_to_oklab(orig_bg_np[: made_w.shape[0]])[..., 0][ext_w].mean())
+                            bg_dl = cur_bg_luma - ot_ref_bg_luma
+                    # Feather strictly around the 3D subject occupancy (`w_occ_arr`, radius 2 px)
+                    # rather than the full shadow/halo apron (`alpha_w`) so foreground color
+                    # transport never tints surrounding snow/ground inside the shadow halo.
+                    ot_blend = None
+                    if use_bg_preserve and w_occ_arr is not None:
+                        from PIL import ImageFilter
+                        ot_blend = np.stack(
+                            [
+                                np.asarray(
+                                    Image.fromarray((m.astype(np.uint8) * 255), mode="L").filter(
+                                        ImageFilter.GaussianBlur(radius=2.0)
+                                    ),
+                                    dtype=np.float32,
+                                )
+                                / 255.0
+                                for m in w_occ_arr
+                            ],
+                            axis=0,
+                        )
+                        if alpha_w is not None:
+                            ot_blend = np.minimum(ot_blend, alpha_w)
+                    made_w, ot_m = optimal_transport_color_match(
+                        made_w,
+                        ot_ref_frames,
+                        src_occ=w_occ_arr,
+                        ref_occ=ot_ref_occ,
+                        blend_masks=ot_blend,
+                        strength=color_lock_strength,
+                        ramp_frames=ov,
+                        bg_luma_delta=bg_dl,
+                    )
+                    ot_m["window"] = w_idx
+                    ot_metrics.append(ot_m)
                 if ov > 0:
                     prev_tail = stitched[s_i : s_i + ov]
                     cur_head = made_w[:ov]
@@ -2760,6 +3021,7 @@ def generate(request, out, report, stopped):
                 "num_windows": len(windows),
                 "windows": windows,
                 "seams": seam_metrics,
+                "color_lock": ot_metrics,
                 "dit_ms_total": round(sum(float(s.get("dit_ms", 0.0)) for s in win_stats_list), 1),
                 "encode_ms_total": round(sum(float(s.get("encode_ms", 0.0)) for s in win_stats_list), 1),
                 "decode_ms_total": round(sum(float(s.get("decode_ms", 0.0)) for s in win_stats_list), 1),
