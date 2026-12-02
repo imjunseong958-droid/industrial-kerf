@@ -48,21 +48,18 @@ pub fn write_guide_mp4(
     let filter = format!(
         "scale={target_w}:{target_h}:force_original_aspect_ratio=increase,crop={target_w}:{target_h}"
     );
+    let video_args = crate::render::encoder::software_encode_args(
+        crate::render::resolved_software_encoder(crate::render::encoder::VideoCodec::H264),
+        20,
+        "ultrafast",
+    );
     let mut cmd = crate::process::ffmpeg::hidden_command(resolve_ffmpeg_bin());
     cmd.args(["-hide_banner", "-loglevel", "error", "-y"])
         .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-s"])
         .arg(format!("{fw}x{fh}"))
         .args(["-r", &fps.max(1).to_string(), "-i", "-", "-vf", &filter])
-        .args([
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "20",
-            "-pix_fmt",
-            "yuv420p",
-        ])
+        .args(&video_args)
+        .args(["-pix_fmt", "yuv420p"])
         .arg(out_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

@@ -2,13 +2,15 @@ What this app carries, and on what terms. SOURCE.txt says where the source of al
 it is.
 
 Industrial Kerf's own code
-  MIT (LICENSE.txt). The app as a whole is under the GNU GPL version 3, as it joins
-  that code with Homebrew's GPL build of FFmpeg below (COPYING-GPLv3.txt).
+  PolyForm Noncommercial License 1.0.0 (LICENSE.txt; noncommercial use only).
+  Required Notice: Copyright (c) 2026 LIM JUN SEONG (https://github.com/imjunseong958-droid/industrial-kerf)
 
-FFmpeg (Contents/MacOS/ffmpeg and ffprobe, and the libav*, libsw* dylibs in
-Contents/Frameworks)
-  Homebrew's build, GPL version 3 with libx264 and the other libraries it is built
-  with. FFmpeg-BUILD.txt lists how it was configured.
+FFmpeg (Contents/MacOS/ffmpeg and ffprobe, and the dynamically linked libav* and libsw*
+dylibs in Contents/Frameworks)
+  GNU Lesser General Public License version 3 (COPYING-LGPLv3.txt, incorporating
+  COPYING-GPLv3.txt by reference). Dynamically linked so you may replace the shared
+  FFmpeg dylibs in Contents/Frameworks with compatible modified versions per LGPLv3
+  section 4(d)(1). FFmpeg-BUILD.txt lists how it was configured.
 
 Rust crates (compiled into Contents/MacOS/kerf-editor, kerfd, kerf and kerf-mcp)
   The programs are written in Rust and statically link the crates their Cargo.lock

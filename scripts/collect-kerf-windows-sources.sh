@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# The complete source of what scripts/package-kerf-windows.ps1 packs, as one tar to
-# publish beside the package: the package carries a GPL build of FFmpeg, so it has to
-# be offered with the source of all of it. Kerf at this commit with its Rust crates
-# (GPUI, which draws the editor, among them), FFmpeg and each library built into it, and
-# the scripts that built those.
+# The corresponding source of what scripts/package-kerf-windows.ps1 packs, as one tar to
+# publish beside the package: the package dynamically links an LGPL version 3 build of
+# FFmpeg, so FFmpeg and each library built into it are offered with their complete source.
+# Also holds Kerf at this commit with its Rust crates (GPUI, which draws the editor, among
+# them), and the scripts that built FFmpeg.
 #
 # Runs on Linux with git, cargo, curl and docker. What to collect is pinned in
 # .github/workflows/package.yml, with the build the package is made from.
@@ -63,17 +63,17 @@ if [ -n "${KERF_EXTRA_SOURCES:-}" ]; then
 fi
 
 cat > "$stage/README.txt" <<TEXT
-The complete source of Industrial Kerf $version for $system.
+The corresponding source of Industrial Kerf $version for $system.
 
-kerf/               Kerf at commit $(git -C "$root" rev-parse HEAD), with the crates of
-                    its Cargo.lock and of the editor's (apps/kerf-editor/Cargo.lock) in
-                    vendor/. To build from them, add the contents of
-                    cargo-vendor-config.toml to .cargo/config.toml.
+kerf/               Kerf at commit $(git -C "$root" rev-parse HEAD) (PolyForm-Noncommercial-1.0.0),
+                    with the crates of its Cargo.lock and of the editor's
+                    (apps/kerf-editor/Cargo.lock) in vendor/. To build from them, add the
+                    contents of cargo-vendor-config.toml to .cargo/config.toml.
                     scripts/$packer builds the package.
 ffmpeg-$FFMPEG_COMMIT.tar.gz
-                    FFmpeg, as built into the package.
+                    FFmpeg (LGPL-3.0-or-later), as built into the package.
 FFmpeg-Builds/      The scripts that built it ($FFMPEG_BUILDS_TAG of
-                    https://github.com/BtbN/FFmpeg-Builds), for $variant-gpl-shared-9.0.
+                    https://github.com/BtbN/FFmpeg-Builds), for $variant-lgpl-shared-9.0.
 ffmpeg-libraries/   Each library those scripts build, at the commit they pin.
 $extra
 TEXT

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# The complete source of what scripts/package-kerf-macos.sh packs, as one tar to
-# publish beside the app: the app carries Homebrew's GPL build of FFmpeg, so it has
-# to be offered with the source of all of it. Kerf at this commit with its Rust
-# crates, and the source of each Homebrew formula the app has files of
+# The corresponding source of what scripts/package-kerf-macos.sh packs, as one tar to
+# publish beside the app: the app dynamically links an LGPL version 3 build of FFmpeg,
+# so FFmpeg and its libraries are offered with their complete source. Kerf at this commit
+# with its Rust crates, FFmpeg at FFMPEG_COMMIT (built by scripts/build-ffmpeg-macos-lgpl.sh),
+# and the source of each non-GPL Homebrew formula the app has files of
 # (target/package-macos/bundled-formulae.txt), as Homebrew fetches it to build that
 # formula, with the formula itself, which says how it was built.
 #
@@ -10,13 +11,14 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
+commit_ffmpeg="${FFMPEG_COMMIT:-2a571b606854520cf89804d8030c8b328e621689}"
 version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$root/Cargo.toml")"
 arch="$(uname -m)"
 name="Industrial-Kerf-$version-macos-$arch-source"
 formulae="$root/target/package-macos/bundled-formulae.txt"
 out="$root/target/package-macos-source"
 stage="$out/$name"
-[ -s "$formulae" ] || { echo "no $formulae: run scripts/package-kerf-macos.sh first" >&2; exit 1; }
+[ -f "$formulae" ] || { echo "no $formulae: run scripts/package-kerf-macos.sh first" >&2; exit 1; }
 rm -rf "$out"
 mkdir -p "$stage/homebrew"
 
@@ -26,9 +28,14 @@ mkdir -p "$stage/homebrew"
 git -C "$root" archive --format=tar --prefix=kerf/ HEAD | tar -x -C "$stage"
 (cd "$stage/kerf" && cargo vendor --locked --versioned-dirs --sync apps/kerf-editor/Cargo.toml vendor > cargo-vendor-config.toml)
 
+# FFmpeg itself (built as LGPLv3 shared by kerf/scripts/build-ffmpeg-macos-lgpl.sh).
+curl -fsSL --retry 8 --retry-all-errors --retry-delay 15 -o "$stage/ffmpeg-$commit_ffmpeg.tar.gz" \
+    "https://github.com/FFmpeg/FFmpeg/archive/$commit_ffmpeg.tar.gz"
+
 # Each formula's source as Homebrew fetches it, and the formula, which is how it was
 # built. A formula's installed version is the one the app carries.
 while read -r formula formula_version; do
+    [ -n "$formula" ] || continue
     installed="$(brew list --versions "$formula" | awk '{print $2}')"
     if [ "${installed%_*}" != "${formula_version%_*}" ]; then
         echo "$formula is installed at $installed, but the app carries $formula_version" >&2
@@ -62,13 +69,15 @@ done < "$formulae"
 cp "$formulae" "$stage/homebrew/bundled-formulae.txt"
 
 cat > "$stage/README.txt" <<NOTE
-The complete source of Industrial Kerf $version for macOS ($arch).
+The corresponding source of Industrial Kerf $version for macOS ($arch).
 
-kerf/      Kerf at commit $(git -C "$root" rev-parse HEAD), with its Rust crates in
-           kerf/vendor (cargo build --offline after merging cargo-vendor-config.toml
-           into .cargo/config.toml).
-homebrew/  For each Homebrew formula the app has files of: its source archive, as
-           Homebrew fetches it to build it, and the formula (.rb) that builds it.
+kerf/      Kerf at commit $(git -C "$root" rev-parse HEAD) (PolyForm-Noncommercial-1.0.0),
+           with its Rust crates in kerf/vendor (cargo build --offline after merging
+           cargo-vendor-config.toml into .cargo/config.toml).
+ffmpeg-$commit_ffmpeg.tar.gz
+           FFmpeg (LGPL-3.0-or-later), built by kerf/scripts/build-ffmpeg-macos-lgpl.sh.
+homebrew/  For each non-GPL Homebrew formula the app has files of: its source archive,
+           as Homebrew fetches it to build it, and the formula (.rb) that builds it.
 NOTE
 
 tar -C "$out" -cf "$out/$name.tar" "$name"

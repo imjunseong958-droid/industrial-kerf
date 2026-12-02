@@ -99,7 +99,7 @@ Name: industrial-kerf
 Version: ${version//-/\~}
 Release: 1
 Summary: Video editor, with an agent editing beside you
-License: PolyForm-Noncommercial-1.0.0 AND MIT AND Apache-2.0
+License: PolyForm-Noncommercial-1.0.0 AND LGPL-3.0-or-later AND MIT AND Apache-2.0
 URL: https://github.com/imjunseong958-droid/industrial-kerf
 BuildArch: x86_64
 AutoReqProv: no
@@ -118,7 +118,7 @@ Industrial Kerf is a native video editor whose project is a text document. An
 agent edits it beside you, through proposals you take or refuse, and people
 share it through Git.
 
-This package carries a GPL build of FFmpeg, in $prefix, and
+This package carries a dynamically linked LGPL version 3 build of FFmpeg, in $prefix, and
 takes the C library, X11 or Wayland, xkbcommon, a Vulkan driver and ALSA from
 the system. It adds Kerf to the applications, opens kerf:// project links in
 it, and puts kerf-editor, kerf, kerfd and kerf-mcp on PATH.

@@ -88,3 +88,13 @@ the ignored tests named `real_footage_*`.
 The frames are scaled to 2048 × 1080 beside their 4K originals and otherwise
 unchanged. Attribution: *Chimera*, © Netflix, Inc., licensed under the
 Creative Commons Attribution 4.0 International License.
+
+## Packaged FFmpeg (LGPLv3)
+
+Packaged desktop releases (built by `.github/workflows/package.yml`) dynamically link a
+GNU LGPL version 3 build of FFmpeg (with no `--enable-gpl` or `--enable-nonfree` components)
+so users may replace the shared FFmpeg libraries with compatible modified versions per
+LGPLv3 §4(d)(1). Because LGPLv3 is a supplement to GPLv3 and §4(b) requires distributing
+both license texts alongside a Combined Work, `COPYING-GPLv3.txt` is kept here for the
+packaging scripts to copy beside FFmpeg's `COPYING-LGPLv3.txt`. Industrial Kerf's own code
+remains under the PolyForm Noncommercial License 1.0.0 (`LICENSE`).

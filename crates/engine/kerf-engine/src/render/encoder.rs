@@ -6,6 +6,10 @@
 use serde::{Deserialize, Serialize};
 
 pub const SOFTWARE_H264: &str = "libx264";
+pub const SOFTWARE_H264_FALLBACK: &str = "libopenh264";
+pub const SOFTWARE_H264_LAST_RESORT: &str = "mpeg4";
+pub const SOFTWARE_HEVC: &str = "libx265";
+pub const SOFTWARE_HEVC_FALLBACK: &str = "libkvazaar";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -117,10 +121,97 @@ pub fn parse_encoder_capabilities(output: &str, ffmpeg_bin: &str) -> EncoderCapa
     }
 }
 
-fn encoder_listed(output: &str, name: &str) -> bool {
+pub(crate) fn encoder_listed(output: &str, name: &str) -> bool {
     output
         .lines()
         .any(|line| line.split_whitespace().any(|token| token == name))
+}
+
+/// Choose the best software encoder present in an `ffmpeg -encoders` listing for `codec`.
+///
+/// Prefers `libx264` / `libx265` when installed, and falls back to LGPL/BSD encoders
+/// (`libopenh264`, `libkvazaar`, `mpeg4`) when running against an LGPL FFmpeg build.
+pub fn select_software_encoder(listing: &str, codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::H264 => {
+            if encoder_listed(listing, SOFTWARE_H264) {
+                SOFTWARE_H264
+            } else if encoder_listed(listing, SOFTWARE_H264_FALLBACK) {
+                SOFTWARE_H264_FALLBACK
+            } else {
+                SOFTWARE_H264_LAST_RESORT
+            }
+        }
+        VideoCodec::Hevc => {
+            if encoder_listed(listing, SOFTWARE_HEVC) {
+                SOFTWARE_HEVC
+            } else if encoder_listed(listing, SOFTWARE_HEVC_FALLBACK) {
+                SOFTWARE_HEVC_FALLBACK
+            } else if encoder_listed(listing, SOFTWARE_H264_FALLBACK) {
+                SOFTWARE_H264_FALLBACK
+            } else {
+                SOFTWARE_H264_LAST_RESORT
+            }
+        }
+    }
+}
+
+/// Replace `options.software_encoder` with the best available software encoder for
+/// `options.codec` when `options.software_encoder` is absent from `listing`.
+pub fn with_available_software_encoder(
+    listing: &str,
+    options: &SelectEncoderOptions,
+) -> SelectEncoderOptions {
+    if encoder_listed(listing, &options.software_encoder) {
+        return options.clone();
+    }
+    let mut resolved = options.clone();
+    resolved.software_encoder = select_software_encoder(listing, options.codec).to_string();
+    resolved
+}
+
+/// Software encode arguments for `encoder` at quality `crf` (0..=51) and speed `preset`.
+pub fn software_encode_args(encoder: &str, crf: u8, preset: &str) -> Vec<String> {
+    match encoder {
+        SOFTWARE_H264_FALLBACK => {
+            let qp = crf.clamp(1, 51).to_string();
+            vec![
+                "-c:v".into(),
+                encoder.into(),
+                "-coder".into(),
+                "cabac".into(),
+                "-rc_mode".into(),
+                "quality".into(),
+                "-qmin".into(),
+                qp.clone(),
+                "-qmax".into(),
+                qp,
+            ]
+        }
+        SOFTWARE_HEVC_FALLBACK => vec![
+            "-c:v".into(),
+            encoder.into(),
+            "-kvazaar-params".into(),
+            format!("qp={}", crf.clamp(1, 51)),
+        ],
+        SOFTWARE_H264_LAST_RESORT => {
+            let qscale = ((u16::from(crf.clamp(1, 51)) * 30 / 51) + 1).clamp(1, 31);
+            vec![
+                "-c:v".into(),
+                encoder.into(),
+                "-q:v".into(),
+                qscale.to_string(),
+            ]
+        }
+        _ => vec![
+            "-c:v".into(),
+            encoder.into(),
+            "-crf".into(),
+            crf.to_string(),
+            "-preset".into(),
+            preset.into(),
+        ],
+    }
 }
 
 pub fn select_video_encoder(
@@ -196,8 +287,8 @@ pub fn encode_output_args(
     software_crf: u8,
     software_preset: &str,
 ) -> Vec<String> {
-    let mut args = encoder_args(selection);
     if selection.hardware {
+        let mut args = encoder_args(selection);
         match selection.family {
             Some(HardwareEncoderFamily::Videotoolbox) => {
                 args.extend(["-q:v".into(), "65".into()]);
@@ -236,13 +327,7 @@ pub fn encode_output_args(
         }
         return args;
     }
-    args.extend([
-        "-crf".into(),
-        software_crf.to_string(),
-        "-preset".into(),
-        software_preset.to_string(),
-    ]);
-    args
+    software_encode_args(&selection.encoder, software_crf, software_preset)
 }
 
 #[cfg(test)]
@@ -282,5 +367,88 @@ mod tests {
         let selection = select_video_encoder(&capabilities, &options);
         assert_eq!(selection.encoder, "libx264");
         assert!(!selection.hardware);
+    }
+
+    #[test]
+    fn lgpl_listing_falls_back_to_non_gpl_software_encoders_and_flags() {
+        let lgpl_listing = [
+            " V....D h264_nvenc NVIDIA NVENC H.264 encoder",
+            " V....D libopenh264 OpenH264 H.264 / AVC encoder",
+            " V....D libkvazaar libkvazaar H.265 / HEVC",
+            " V.S..D mpeg4 MPEG-4 part 2",
+        ]
+        .join("\n");
+
+        assert_eq!(
+            select_software_encoder(&lgpl_listing, VideoCodec::H264),
+            "libopenh264"
+        );
+        assert_eq!(
+            select_software_encoder(&lgpl_listing, VideoCodec::Hevc),
+            "libkvazaar"
+        );
+
+        let options = SelectEncoderOptions {
+            prefer_hardware: true,
+            ..Default::default()
+        };
+        let resolved = with_available_software_encoder(&lgpl_listing, &options);
+        let mut capabilities = parse_encoder_capabilities(&lgpl_listing, "ffmpeg").encoders;
+        keep_encoders_that_open(&mut capabilities, &resolved, |_| false);
+        let selection = select_video_encoder(&capabilities, &resolved);
+        assert_eq!(selection.encoder, "libopenh264");
+        assert!(!selection.hardware);
+
+        let args = encode_output_args(&selection, 20, "medium");
+        assert_eq!(
+            args,
+            [
+                "-c:v",
+                "libopenh264",
+                "-coder",
+                "cabac",
+                "-rc_mode",
+                "quality",
+                "-qmin",
+                "20",
+                "-qmax",
+                "20",
+            ]
+        );
+        assert!(!args.iter().any(|arg| arg == "-crf" || arg == "-preset"));
+
+        let hevc_args = software_encode_args("libkvazaar", 22, "medium");
+        assert_eq!(
+            hevc_args,
+            ["-c:v", "libkvazaar", "-kvazaar-params", "qp=22"]
+        );
+
+        let minimal_listing = " V.S..D mpeg4 MPEG-4 part 2\n";
+        assert_eq!(
+            select_software_encoder(minimal_listing, VideoCodec::H264),
+            "mpeg4"
+        );
+        let mpeg4_args = software_encode_args("mpeg4", 20, "medium");
+        assert_eq!(mpeg4_args[0..3], ["-c:v", "mpeg4", "-q:v"]);
+        assert!(!mpeg4_args
+            .iter()
+            .any(|arg| arg == "-crf" || arg == "-preset"));
+
+        let gpl_listing = [
+            " V....D libx264 libx264 H.264",
+            " V....D libx265 libx265 H.265",
+            " V....D libopenh264 OpenH264",
+        ]
+        .join("\n");
+        assert_eq!(
+            select_software_encoder(&gpl_listing, VideoCodec::H264),
+            "libx264"
+        );
+        assert_eq!(
+            select_software_encoder(&gpl_listing, VideoCodec::Hevc),
+            "libx265"
+        );
+        let gpl_resolved = with_available_software_encoder(&gpl_listing, &options);
+        assert_eq!(gpl_resolved.software_encoder, "libx264");
     }
 }

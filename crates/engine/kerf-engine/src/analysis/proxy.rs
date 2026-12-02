@@ -1390,6 +1390,11 @@ pub fn write_epistemic_trust_from_masks(
     {
         std::fs::create_dir_all(parent)?;
     }
+    let video_args = crate::render::encoder::software_encode_args(
+        crate::render::resolved_software_encoder(crate::render::encoder::VideoCodec::H264),
+        18,
+        "veryfast",
+    );
     let mut cmd =
         crate::process::ffmpeg::hidden_command(crate::process::ffmpeg::resolve_ffmpeg_bin());
     cmd.args([
@@ -1406,13 +1411,9 @@ pub fn write_epistemic_trust_from_masks(
         &fps.to_string(),
         "-i",
         "-",
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-crf",
-        "18",
     ])
+    .args(&video_args)
+    .args(["-pix_fmt", "yuv420p"])
     .arg(out_path)
     .stdin(Stdio::piped())
     .stdout(Stdio::null())
@@ -2828,6 +2829,11 @@ pub fn write_grey_masks_video(masks: &[BinaryMask], fps: u32, out_path: &Path) -
     {
         std::fs::create_dir_all(parent)?;
     }
+    let video_args = crate::render::encoder::software_encode_args(
+        crate::render::resolved_software_encoder(crate::render::encoder::VideoCodec::H264),
+        18,
+        "veryfast",
+    );
     let mut cmd =
         crate::process::ffmpeg::hidden_command(crate::process::ffmpeg::resolve_ffmpeg_bin());
     cmd.args([
@@ -2844,13 +2850,9 @@ pub fn write_grey_masks_video(masks: &[BinaryMask], fps: u32, out_path: &Path) -
         &fps.max(1).to_string(),
         "-i",
         "-",
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-crf",
-        "18",
     ])
+    .args(&video_args)
+    .args(["-pix_fmt", "yuv420p"])
     .arg(out_path)
     .stdin(Stdio::piped())
     .stdout(Stdio::null())

@@ -12,10 +12,10 @@
 # Runs on Ubuntu with Rust, patchelf, dpkg-dev, Xvfb with a Vulkan driver (Mesa's lavapipe,
 # mesa-vulkan-drivers), GPUI's build dependencies (libxkbcommon-dev, libxkbcommon-x11-dev,
 # libwayland-dev, libxcb1-dev, libx11-xcb-dev, libfontconfig-dev, libfreetype-dev, libvulkan1),
-# and a shared GPL build of FFmpeg in FFMPEG_DIR (BtbN's, pinned in package.yml). Built on
-# Ubuntu 24.04, it needs a glibc at least that new.
-# The FFmpeg makes the package GPL: target/package-linux/bundled-packages.txt names each
-# Ubuntu package it carries a library of, for scripts/collect-kerf-linux-sources.sh.
+# and a shared LGPL version 3 build of FFmpeg in FFMPEG_DIR (BtbN's, pinned in package.yml).
+# Built on Ubuntu 24.04, it needs a glibc at least that new.
+# FFmpeg is dynamically linked under LGPLv3: target/package-linux/bundled-packages.txt names
+# each Ubuntu package it carries a library of, for scripts/collect-kerf-linux-sources.sh.
 #
 #   scripts/package-kerf-linux.sh [--skip-run]
 set -euo pipefail
@@ -25,7 +25,7 @@ skip_run=false
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
-: "${FFMPEG_DIR:?a shared GPL build of FFmpeg, with bin/ffmpeg and lib/}"
+: "${FFMPEG_DIR:?a shared LGPLv3 build of FFmpeg, with bin/ffmpeg and lib/}"
 ffmpeg="$FFMPEG_DIR"
 version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
 name="Industrial-Kerf-$version-linux-x64"
@@ -47,8 +47,12 @@ if grep -q -- --enable-nonfree <<< "$buildconf"; then
     echo "This FFmpeg build is nonfree, and may not be given to anyone" >&2
     exit 1
 fi
-if ! grep -q -- --enable-gpl <<< "$buildconf" || ! grep -q -- --enable-version3 <<< "$buildconf"; then
-    echo "THIRD-PARTY.txt and SOURCE.txt describe a GPL version 3 build of FFmpeg, and this is not one" >&2
+if grep -q -- --enable-gpl <<< "$buildconf"; then
+    echo "This FFmpeg build is GPL, which conflicts with PolyForm-Noncommercial-1.0.0; use a shared LGPLv3 build" >&2
+    exit 1
+fi
+if ! grep -q -- --enable-version3 <<< "$buildconf"; then
+    echo "THIRD-PARTY.txt and SOURCE.txt describe an LGPL version 3 build of FFmpeg, and this is not one" >&2
     exit 1
 fi
 
@@ -140,8 +144,10 @@ cp LICENSE "$stage/LICENSE.txt"
 cp -R licenses "$stage/licenses"
 mkdir -p "$stage/fonts"
 cp apps/kerf-editor/assets/fonts/*-LICENSE.txt "$stage/fonts/"
-cp "$ffmpeg/LICENSE.txt" "$stage/COPYING-GPLv3.txt"
-grep -q 'GNU GENERAL PUBLIC LICENSE' "$stage/COPYING-GPLv3.txt" || { echo "No GPL text in $ffmpeg/LICENSE.txt" >&2; exit 1; }
+cp "$ffmpeg/LICENSE.txt" "$stage/COPYING-LGPLv3.txt"
+grep -q 'GNU LESSER GENERAL PUBLIC LICENSE' "$stage/COPYING-LGPLv3.txt" || { echo "No LGPL text in $ffmpeg/LICENSE.txt" >&2; exit 1; }
+# LGPLv3 is a supplement to GPLv3; LGPLv3 §4(b) requires distributing both license texts.
+cp licenses/COPYING-GPLv3.txt "$stage/COPYING-GPLv3.txt"
 printf '%s\n' "$buildconf" > "$stage/FFmpeg-BUILD.txt"
 {
     cat apps/kerf-editor/packaging/linux/THIRD-PARTY.txt
@@ -161,11 +167,16 @@ cat > "$stage/SOURCE.txt" <<EOF
 Industrial Kerf $version for Linux (x86-64), from commit $commit.
 Its source: https://github.com/imjunseong958-droid/industrial-kerf
 
-This package is under the GNU General Public License version 3 (COPYING-GPLv3.txt), and
-you have the right to its complete source. That is $name-source.tar, published beside this
-package wherever you got it. It holds Kerf and its Rust crates (GPUI, which draws the
-editor, among them), FFmpeg, each library built into FFmpeg, the scripts that built them,
-and the source of each Ubuntu package a library in lib/ comes from, if any.
+Industrial Kerf's own code is under the PolyForm Noncommercial License 1.0.0 (LICENSE.txt;
+noncommercial use only). This package dynamically links a GNU Lesser General Public License
+version 3 build of FFmpeg (COPYING-LGPLv3.txt, incorporating COPYING-GPLv3.txt by reference).
+You may replace the shared FFmpeg libraries in lib/ with compatible modified versions per
+LGPLv3 section 4(d)(1).
+
+The corresponding source is $name-source.tar, published beside this package wherever you got
+it. It holds Kerf and its Rust crates (GPUI, which draws the editor, among them), FFmpeg,
+each library built into FFmpeg, the scripts that built them, and the source of each Ubuntu
+package a library in lib/ comes from, if any.
 
 Which licence covers which part is in THIRD-PARTY.txt.
 EOF
