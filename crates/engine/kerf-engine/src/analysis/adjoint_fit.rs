@@ -2729,6 +2729,9 @@ struct ExtractTargetsSpec<'a> {
     to: kerf_model::Time,
     keyframe_count: usize,
     fit_size: (u32, u32),
+    /// Optional 3D mesh clip currently being fitted: hidden while rendering raw `DirectBox` video
+    /// frames so the proxy mesh never occludes the real subject it is trying to track.
+    exclude_clip: Option<&'a str>,
 }
 
 struct ExtractedTargets {
@@ -2752,6 +2755,7 @@ fn extract_zero_model_targets(
         to,
         keyframe_count,
         fit_size: (fit_w, fit_h),
+        exclude_clip,
     } = *spec;
     let seq = crate::program::program_sequence(project, sequence)?;
     let fps = crate::analysis::proxy::sequence_fps(seq.rate);
@@ -2840,7 +2844,21 @@ fn extract_zero_model_targets(
             let total_span = (f1 - f0 + 1).clamp(1, 64) as usize;
             let stride = ((total_span as f64) / 20.0).ceil().max(1.0) as usize;
             let scale = (320.0 / f64::from(seq.width.max(1))).min(1.0);
-            let drawer = crate::render::still::drawer(project, Some(seq.id.as_str()))?;
+            let clean_proj = exclude_clip.map(|skip_id| {
+                let mut cloned = project.clone();
+                for s in &mut cloned.sequences {
+                    for t in &mut s.tracks {
+                        for c in &mut t.clips {
+                            if c.id.as_str() == skip_id {
+                                c.enabled = false;
+                            }
+                        }
+                    }
+                }
+                cloned
+            });
+            let video_proj = clean_proj.as_ref().unwrap_or(project);
+            let drawer = crate::render::still::drawer(video_proj, Some(seq.id.as_str()))?;
 
             let mut frame_times = Vec::new();
             let mut decoded: Vec<(usize, usize, Vec<u8>)> = Vec::new();
@@ -3060,6 +3078,7 @@ pub fn fit_clip_rigid_4d(
             to: spec.to,
             keyframe_count: spec.keyframes,
             fit_size: (fw, fh),
+            exclude_clip: Some(spec.clip_id),
         },
     )?;
 
@@ -3441,6 +3460,7 @@ pub fn fit_humanoid_pose_4d(
             to: spec.to,
             keyframe_count: spec.keyframes,
             fit_size: (fw, fh),
+            exclude_clip: Some(spec.clip_id),
         },
     )?;
 
@@ -4442,6 +4462,7 @@ pub fn fit_skeleton_pose_4d(
             to: spec.to,
             keyframe_count: spec.keyframes,
             fit_size: (fw, fh),
+            exclude_clip: Some(spec.clip_id),
         },
     )?;
 

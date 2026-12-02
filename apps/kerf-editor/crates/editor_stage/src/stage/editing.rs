@@ -5,6 +5,7 @@
 //! adds a point; Delete takes what is chosen; Start Motion Path gives a
 //! clip its first path.
 
+use super::gizmo;
 use super::overlay::{self, Pt};
 use super::picture::{apart, to_pt};
 use super::shown::{window_to_share, Drag, Shown};
@@ -35,8 +36,10 @@ impl StageView {
     /// The cursor while a drag holds the pointer.
     pub(super) fn drag_cursor(&self) -> Option<CursorStyle> {
         match &self.drag {
-            Some(Drag::Mask { handle: None, .. }) => Some(CursorStyle::ClosedHand),
-            Some(Drag::Draw { .. }) => Some(CursorStyle::Crosshair),
+            Some(Drag::Mask { handle: None, .. } | Drag::Gizmo3d { .. }) => {
+                Some(CursorStyle::ClosedHand)
+            }
+            Some(Drag::Draw { .. } | Drag::FitBox { .. }) => Some(CursorStyle::Crosshair),
             Some(Drag::Mask { .. } | Drag::Point { .. }) => Some(CursorStyle::PointingHand),
             Some(Drag::Added { .. }) | None => None,
         }
@@ -72,6 +75,7 @@ impl StageView {
         self.end_drawing();
         if self.chosen_clip.is_none() {
             self.tool = None;
+            self.fit_3d_tool = false;
         }
         if session.read(cx).chosen_mask.is_some() {
             // Read in this same frame by the inspector: no notice needed.
@@ -99,6 +103,21 @@ impl StageView {
             return;
         }
         let drawn_on = self.shown().filter(|shown| shown.placement.masks_seen());
+        if self.fit_3d_tool
+            && let Some(shown) = drawn_on.as_ref()
+            && picture.contains(&event.position)
+        {
+            window.focus(&self.focus_handle);
+            let share = window_to_share(canvas, to_pt(event.position));
+            let clamped = (share.0.clamp(0.0, 1.0), share.1.clamp(0.0, 1.0));
+            self.drag = Some(Drag::FitBox {
+                clip: shown.clip.clone(),
+                from: clamped,
+                to: clamped,
+            });
+            cx.notify();
+            return;
+        }
         if let (Some(tool), Some(shown)) = (self.tool, drawn_on) {
             // A mask tool out has the picture's presses.
             window.focus(&self.focus_handle);
@@ -122,6 +141,23 @@ impl StageView {
         // above when a tool or what is chosen on it needs them.
         window.prevent_default();
         if !picture.contains(&event.position) {
+            return;
+        }
+        // O(1) `Pass::Ids` 3D viewport clip picking: active on any non-Picture G-buffer pass
+        // (`Clay`, `Depth`, `Normals`, `IDs`, `Motion`) or with Alt+Click in `Picture` pass.
+        let pass_3d = {
+            let (canon, _) =
+                kerf_bridge::parse_viewer_pass(&self.session.read(cx).state.viewer_pass);
+            canon != "picture"
+        };
+        if event.modifiers.alt || pass_3d {
+            self.end_skim(cx);
+            let (nx, ny) = window_to_share(canvas, to_pt(event.position));
+            self.session.update(cx, |session, cx| {
+                session.pick_clip(nx, ny);
+                cx.notify();
+            });
+            cx.notify();
             return;
         }
         // From the playhead, never from where the pointer skimmed.
@@ -149,6 +185,21 @@ impl StageView {
             self.chosen_point = None;
         }
         let chosen = self.chosen_mask(cx);
+        if let Some(gizmo) = &shown.gizmo
+            && let Some(handle) = gizmo::hit_gizmo(gizmo, picture, at)
+        {
+            self.choose_mask(None, cx);
+            self.chosen_point = None;
+            self.drag = Some(Drag::Gizmo3d {
+                clip,
+                handle,
+                start: gizmo.pose,
+                now: gizmo.pose,
+                pressed: at,
+                moved: false,
+            });
+            return true;
+        }
         if let Some(points) = &shown.path {
             if let Some((index, (x, y))) = shown
                 .point_at(picture, at)
@@ -237,12 +288,12 @@ impl StageView {
             return;
         };
         let at = to_pt(event.position);
-        if self.tool.is_some()
+        if (self.tool.is_some() || self.fit_3d_tool)
             && self
                 .shown()
                 .is_some_and(|shown| shown.placement.masks_seen())
         {
-            // A mask tool out: the picture holds still, and the pen's next
+            // A mask or Fit 3D tool out: the picture holds still, and the pen's next
             // side follows the pointer.
             self.set_cursor(Some(CursorStyle::Crosshair), cx);
             self.end_skim(cx);
@@ -253,10 +304,16 @@ impl StageView {
             return;
         }
         if let Some(shown) = self.shown().filter(|shown| shown.edits()) {
-            // The picture holds still while its masks or its path can be dragged.
+            // The picture holds still while its masks, 3D gizmo, or path can be dragged.
             let chosen = self.chosen_mask(cx);
             let chosen = chosen.as_deref();
-            let cursor = if shown.point_at(canvas, at).is_some()
+            let cursor = if shown
+                .gizmo
+                .as_ref()
+                .is_some_and(|g| gizmo::hit_gizmo(g, canvas, at).is_some())
+            {
+                Some(CursorStyle::OpenHand)
+            } else if shown.point_at(canvas, at).is_some()
                 || shown.handle_at(canvas, chosen, at).is_some()
             {
                 Some(CursorStyle::PointingHand)
@@ -348,6 +405,26 @@ impl StageView {
                     *to = at;
                 }
             }
+            Some(Drag::FitBox { to, .. }) => {
+                let share = window_to_share(picture, at);
+                *to = (share.0.clamp(0.0, 1.0), share.1.clamp(0.0, 1.0));
+            }
+            Some(Drag::Gizmo3d {
+                handle,
+                start,
+                now,
+                pressed,
+                moved,
+                ..
+            }) => {
+                if !*moved && apart(at, *pressed) < DRAG_START {
+                    return;
+                }
+                *moved = true;
+                if let Some(gizmo) = &shown.gizmo {
+                    *now = gizmo::apply_gizmo_drag(gizmo, picture, *handle, *start, *pressed, at);
+                }
+            }
             Some(Drag::Added { .. }) | None => return,
         }
         cx.notify();
@@ -388,6 +465,21 @@ impl StageView {
             }
             return;
         }
+        if let Drag::FitBox { clip, from, to } = &drag {
+            let x0 = from.0.min(to.0).clamp(0.0, 1.0);
+            let y0 = from.1.min(to.1).clamp(0.0, 1.0);
+            let x1 = from.0.max(to.0).clamp(0.0, 1.0);
+            let y1 = from.1.max(to.1).clamp(0.0, 1.0);
+            if (x1 - x0) >= 0.015 && (y1 - y0) >= 0.015 {
+                self.fit_3d_tool = false;
+                let clip_id = clip.clone();
+                self.session.update(cx, |session, cx| {
+                    session.fit_3d(&clip_id, [x0, y0, x1, y1], None);
+                    cx.notify();
+                });
+            }
+            return;
+        }
         let op = match &drag {
             Drag::Point {
                 clip,
@@ -406,6 +498,17 @@ impl StageView {
                 moved: true,
                 ..
             } if now != original => overlay::mask_set(clip, name, now),
+            Drag::Gizmo3d {
+                clip,
+                handle,
+                start,
+                now,
+                moved: true,
+                ..
+            } => match gizmo::gizmo_edit_op(clip, *handle, *start, *now) {
+                Some(op) => op,
+                None => return,
+            },
             _ => return,
         };
         self.send_held(drag, op, cx);

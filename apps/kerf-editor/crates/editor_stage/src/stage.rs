@@ -23,6 +23,7 @@
 mod activity;
 mod caption;
 mod editing;
+pub mod gizmo;
 pub mod hud;
 mod lookdev;
 pub mod overlay;
@@ -38,6 +39,10 @@ mod tools;
 mod transport;
 
 pub use activity::{kerf_cutting, pulse_level};
+pub use gizmo::{
+    apply_gizmo_drag, gizmo_edit_op, gizmo_for_clip, gizmo_readout, hit_gizmo, Gizmo3d,
+    GizmoHandle, GizmoPose,
+};
 pub use hud::{render_card_shows, render_stop_holds, RenderCard};
 pub use paint::stroke_over;
 pub use picture::{shown_aspect, snap_bounds, wide, zoom_words, zoomed, WIDE_FROM, ZOOMS};
@@ -48,9 +53,9 @@ pub use skim::{skim, Heard, Kept};
 pub use stand_in::{placed_clips, poster_source, releases_cover};
 pub use tools::{mask_tool_id, MaskTool};
 pub use transport::{
-    neural_button_label, neural_button_tip, neural_decode_label, neural_frame_mode_label,
-    neural_lookdev_button_label, transport_reasons, transport_tip, viewer_pass_button_label,
-    viewer_pass_label, TRANSPORT, VIEWER_PASSES,
+    fit_3d_button_label, neural_button_label, neural_button_tip, neural_decode_label,
+    neural_frame_mode_label, neural_lookdev_button_label, transport_reasons, transport_tip,
+    viewer_pass_button_label, viewer_pass_label, TRANSPORT, VIEWER_PASSES,
 };
 
 use activity::{Hue, Said};
@@ -239,6 +244,8 @@ pub struct StageView {
     chosen_point: Option<usize>,
     /// The mask tool out, if one is.
     tool: Option<MaskTool>,
+    /// Drag-box Zero-Model Fit 3D tool toggle.
+    fit_3d_tool: bool,
     /// The pen's corners so far, in fractions of the clip's picture.
     pen: Vec<Pt>,
     /// Where the pointer is over the stage, in the window, while the pen draws.
@@ -365,6 +372,7 @@ impl StageView {
             chosen_clip: None,
             chosen_point: None,
             tool: None,
+            fit_3d_tool: false,
             pen: Vec::new(),
             pointer: None,
             said: None,
@@ -549,7 +557,7 @@ impl StageView {
         if self.takes_delete(shown, cx) {
             context.add(DELETES);
         }
-        if self.tool.is_some() || self.drawing() {
+        if self.tool.is_some() || self.fit_3d_tool || self.drawing() {
             context.add(DRAWS);
         }
         if self.pen.len() >= 2 {

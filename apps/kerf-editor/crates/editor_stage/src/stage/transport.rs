@@ -67,6 +67,15 @@ pub fn viewer_pass_button_label(pass: &str) -> &'static str {
     }
 }
 
+/// Compact transport button label for the zero-model drag-box `Fit 3D` tool.
+pub fn fit_3d_button_label(running: bool) -> &'static str {
+    if running {
+        "Fit 3D…"
+    } else {
+        "Fit 3D"
+    }
+}
+
 /// What a transport control's tip says: its name while it can be pressed;
 /// greyed, its name and why not.
 pub fn transport_tip(name: &str, reason: Option<&str>) -> String {
@@ -284,12 +293,21 @@ impl StageView {
             .child(self.pass_button(cx))
             .child(ui::hairline(false).h(px(16.0)).mx(px(theme::space::S4)))
             .children(self.tool_buttons(drawable, cx))
-            .children(self.tool.map(|tool| {
-                ui::line(tool.hint(), text::CONTROL, theme::ink3())
-                    .pl(px(theme::space::S6))
-                    .min_w_0()
-                    .flex_shrink()
-            }))
+            .child(self.fit_3d_button(drawable, cx))
+            .children(
+                self.tool
+                    .map(MaskTool::hint)
+                    .or_else(|| {
+                        self.fit_3d_tool
+                            .then_some("Drag a box over the subject to fit 3D (Esc to cancel)")
+                    })
+                    .map(|hint| {
+                        ui::line(hint, text::CONTROL, theme::ink3())
+                            .pl(px(theme::space::S6))
+                            .min_w_0()
+                            .flex_shrink()
+                    }),
+            )
             .child(div().flex_1())
             .children(preview_control)
             .child(neural_controls)
@@ -574,6 +592,36 @@ impl StageView {
                     this.toggle_tool(tool, window, cx);
                 }))
         })
+    }
+
+    /// Drag-box zero-model `Fit 3D` toggle button right beside the mask tools.
+    fn fit_3d_button(&self, drawable: bool, cx: &Context<Self>) -> ui::Button {
+        let session = self.session.read(cx);
+        let connected = session.state.connection == Connection::Connected;
+        let running = session.state.fit_3d.running;
+        let active = self.fit_3d_tool;
+        let mut button = ui::button("stage-fit-3d", fit_3d_button_label(running))
+            .small()
+            .disabled(!connected || !drawable || running)
+            .tooltip(if running {
+                "Solving 4D world-space 3D proxy fit…"
+            } else if active {
+                "Drag a box on the picture over a subject · click or press Esc to cancel"
+            } else {
+                "Drag a box over a subject to fit a 3D proxy (zero-model 4D solver)"
+            })
+            .reason(if !connected {
+                "Connect to kerfd to fit 3D proxies"
+            } else {
+                "Choose a video or 3D clip to fit 3D"
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_fit_3d(window, cx);
+            }));
+        if active || running {
+            button = button.primary();
+        }
+        button
     }
 
     /// The viewer's zoom: 0 is Fit.

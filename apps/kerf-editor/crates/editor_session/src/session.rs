@@ -687,6 +687,25 @@ impl Session {
             if let Event::Preview(preview) = &*event {
                 self.reel_follow_preview(preview.status, preview.proposal_id.as_deref());
             }
+            if let Event::PickedClip {
+                clip: Some(clip_id),
+                ..
+            } = &*event
+                && self.timeline().clip(clip_id).is_some()
+            {
+                self.selection = vec![clip_id.clone()];
+                self.chosen_mask = None;
+                changed = true;
+            }
+            if let Event::Fit3d(fit) = &*event
+                && fit.status == kerf_bridge::event::Fit3dStatus::Ready
+                && let Some(mesh_clip) = fit.mesh_clip.as_deref()
+                && self.timeline().clip(mesh_clip).is_some()
+            {
+                self.selection = vec![mesh_clip.to_owned()];
+                self.chosen_mask = None;
+                changed = true;
+            }
             match &change {
                 Change::Snapshot => {
                     self.follow_link();
@@ -1273,6 +1292,44 @@ impl Session {
             };
             self.activity
                 .push("preview", &format!("Viewer pass: {label}"));
+        }
+        sent
+    }
+
+    /// O(1) `Pass::Ids` pixel pick at normalized stage coordinates `(x, y)` (`0..1`) at the
+    /// current playhead. When a clip is hit, `Event::PickedClip` selects it automatically.
+    pub fn pick_clip(&mut self, x: f64, y: f64) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        self.send(Command::PickClip {
+            x: x.clamp(0.0, 1.0),
+            y: y.clamp(0.0, 1.0),
+            at: self.state.position.max(0.0),
+        })
+    }
+
+    /// Launches a zero-model drag-box 4D rigid fit on `clip` over normalized `[x0, y0, x1, y1]`,
+    /// solving on the bridge runtime worker and applying the 4D trajectory edit atomically.
+    pub fn fit_3d(&mut self, clip: &str, bbox: [f64; 4], mesh: Option<&str>) -> bool {
+        if clip.is_empty() || bbox.iter().any(|v| !v.is_finite()) {
+            return false;
+        }
+        self.state.fit_3d.running = true;
+        self.state.fit_3d.clip = Some(clip.to_owned());
+        let sent = self.send(Command::Fit3d {
+            clip: clip.to_owned(),
+            bbox,
+            mesh: mesh.map(str::to_owned),
+            keyframes: None,
+            from: Some(self.state.position.max(0.0)),
+            to: None,
+            revision: self.revision(),
+        });
+        if sent {
+            self.activity.push("edit", &format!("Fit 3D on {clip}"));
+        } else {
+            self.state.fit_3d.running = false;
         }
         sent
     }

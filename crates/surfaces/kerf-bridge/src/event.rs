@@ -204,6 +204,21 @@ pub enum Event {
         #[serde(default)]
         pass: String,
     },
+    /// Answer to [`Command::PickClip`](crate::Command::PickClip): the clip under `(x, y)` in
+    /// `Pass::Ids` at `at` seconds, or `None` when empty background was clicked.
+    PickedClip {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clip: Option<String>,
+        #[serde(default)]
+        x: f64,
+        #[serde(default)]
+        y: f64,
+        #[serde(default)]
+        at: f64,
+    },
+    /// Status and telemetry for an interactive zero-model drag-box 4D fit (`Command::Fit3d`).
+    #[serde(rename = "fit_3d")]
+    Fit3d(Fit3dEvent),
     /// How the viewer's picture stands, and a viewer preview's render.
     Preview(Preview),
     /// Live neural viewport preview status, latency, and warm-start telemetry.
@@ -985,6 +1000,37 @@ pub struct NeuralPreview {
     pub reference: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Lifecycle state of an interactive zero-model drag-box 4D fit (`Command::Fit3d`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fit3dStatus {
+    #[default]
+    Idle,
+    Running,
+    Ready,
+    Error,
+}
+
+/// Status & telemetry for `Command::Fit3d`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Fit3dEvent {
+    pub status: Fit3dStatus,
+    pub clip: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh_clip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean_iou: Option<f64>,
+    #[serde(default)]
+    pub homography_stabilized: bool,
+    #[serde(default)]
+    pub interior_flow_active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
