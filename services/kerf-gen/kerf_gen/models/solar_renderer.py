@@ -29,6 +29,7 @@ SPEC = {
     "seconds": SECONDS,
     "reads": [
         "guide",
+        "guide_bundle",
         "guide_depth",
         "guide_normals",
         "guide_motion",
@@ -55,6 +56,7 @@ def build_payload(request, out):
     guides = dict(request.get("guides") or {})
     return {
         "guide_clay": request.get("guide"),
+        "guide_bundle": guides.get("bundle"),
         "guide_depth": guides.get("depth"),
         "guide_normals": guides.get("normals"),
         "guide_motion": guides.get("motion"),

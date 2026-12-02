@@ -519,6 +519,65 @@ class ProxyVfxTest(unittest.TestCase):
         # Later frames incorporate normal/depth shading cues inside the 3D object silhouette.
         self.assertFalse(np.array_equal(np.asarray(fused[1]), clay_arr))
 
+    def test_kpb1_lossless_bundle_16bit_depth_stretch_and_limited_interval_cfg(self):
+        """Verify Python KPB1 lossless bundle reader preserves 16-bit far-depth contrast via
+        [p2..p98] auto-stretching, preserves exact nearest-neighbor IDs, and unshifts sigma for
+        Limited-Interval CFG."""
+        import struct
+        import tempfile
+        import numpy as np
+        from kerf_gen.models import solar_renderer, wan_vace
+
+        self.assertIn("guide_bundle", wan_vace.SPEC["reads"])
+        self.assertIn("guide_bundle", solar_renderer.SPEC["reads"])
+
+        # Construct a valid KPB1 binary with subtle distant 16-bit depth (raw 1800..3000 / 65535,
+        # which would collapse to 7..11 in 8-bit) + crisp RGB8 clay & IDs.
+        w, h, t, fps = 32, 24, 3, 16
+        clay = np.full((t, h, w, 3), 90, dtype=np.uint8)
+        ids = np.zeros((t, h, w, 3), dtype=np.uint8)
+        ids[:, 6:18, 8:24] = [220, 40, 60]
+        depth16 = np.zeros((t, h, w), dtype="<u2")
+        ramp = np.linspace(1800, 3000, 16, dtype=np.uint16)[None, None, :]
+        depth16[:, 6:18, 8:24] = ramp
+
+        entries = [
+            ("clay", 3, 1, clay.tobytes()),
+            ("depth", 1, 2, depth16.tobytes()),
+            ("ids", 3, 1, ids.tobytes()),
+        ]
+        buf = bytearray(b"KPB1")
+        buf += struct.pack("<IIIII", w, h, t, fps, len(entries))
+        for name, ch, bpc, data in entries:
+            nb = name.encode("utf-8")
+            buf += struct.pack("<B", len(nb)) + nb + struct.pack("<BBQ", ch, bpc, len(data))
+        for _, _, _, data in entries:
+            buf += data
+
+        with tempfile.NamedTemporaryFile(suffix=".kpb", delete=False) as tf:
+            tf.write(buf)
+            kpb_path = tf.name
+        try:
+            decoded = wan_vace.read_kpb_bundle(kpb_path, w, h, t)
+        finally:
+            os.remove(kpb_path)
+
+        self.assertEqual(set(decoded.keys()), {"clay", "depth", "ids"})
+        d_arr = np.asarray(decoded["depth"][0], dtype=np.float32)
+        # Background remains 0 while subtle distant 16-bit ramp stretches across [64..255]!
+        self.assertEqual(float(d_arr[0, 0]), 0.0)
+        fg_depth = d_arr[6:18, 8:24]
+        self.assertGreater(float(fg_depth.max() - fg_depth.min()), 140.0)
+
+        # Nearest-neighbor IDs remain bit-exact.
+        id_arr = np.asarray(decoded["ids"][0], dtype=np.uint8)
+        self.assertTrue(np.array_equal(id_arr[10, 12], np.array([220, 40, 60], dtype=np.uint8)))
+        self.assertTrue(np.array_equal(id_arr[0, 0], np.array([0, 0, 0], dtype=np.uint8)))
+
+        # Unshifted sigma for Limited-Interval CFG: raw 0.25 with shift=3.0 shifts to 0.50;
+        # `unshift_sigma(0.50, 3.0)` must recover 0.25 (< preview cfg_min_sigma 0.38).
+        self.assertAlmostEqual(wan_vace.unshift_sigma(0.50, 3.0), 0.25, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

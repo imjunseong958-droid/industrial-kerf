@@ -45,6 +45,7 @@ SPEC = {
     "seconds": SECONDS,
     "reads": [
         "guide",
+        "guide_bundle",
         "guide_depth",
         "guide_normals",
         "guide_motion",
@@ -63,6 +64,7 @@ SPEC = {
         "coarse_cutoff": 0.0,
         "coarse_tail": 1.0,
         "multipass_fusion": 0.15,
+        "cfg_min_sigma": 0.0,
         "preview": False,
         "warm_start": True,
         "warm_steps": 2,
@@ -699,6 +701,100 @@ def latent_phase_shift_2d(prev_cond, new_cond, prev_x0, num_refs, keep_first=Tru
     return out, shifts
 
 
+def read_kpb_bundle(path, width, height, count):
+    """Read a lossless Kerf Pass Bundle v1 (`.kpb`, magic `KPB1`) in pure NumPy with zero FFmpeg.
+
+    Returns a dict mapping pass names (`"clay"`, `"depth"`, `"normals"`, `"ids"`, `"motion"`, ...)
+    to lists of `count` PIL Images resized to `(width, height)`. Full 16-bit little-endian depth
+    buffers are auto-stretched over occupied pixels `[p2..p98]` so distant 3D scenes (`z = 4..15`)
+    preserve crisp depth gradients instead of collapsing into dark 8-bit levels.
+    """
+    import struct
+    import numpy as np
+    from PIL import Image
+
+    with open(path, "rb") as f:
+        raw = f.read()
+    if len(raw) < 24 or raw[:4] != b"KPB1":
+        raise ValueError(f"not a valid KPB1 bundle: {path}")
+    bw, bh, bframes, _bfps, num_passes = struct.unpack_from("<IIIII", raw, 4)
+    pos = 24
+    entries = []
+    for _ in range(num_passes):
+        nlen = raw[pos]
+        pos += 1
+        name = raw[pos : pos + nlen].decode("utf-8", errors="replace")
+        pos += nlen
+        channels, bpc = raw[pos], raw[pos + 1]
+        pos += 2
+        byte_len = struct.unpack_from("<Q", raw, pos)[0]
+        pos += 8
+        entries.append((name, channels, bpc, byte_len))
+
+    want = max(1, int(count))
+    t_avail = max(1, int(bframes))
+    out = {}
+    for name, channels, bpc, byte_len in entries:
+        buf = memoryview(raw)[pos : pos + byte_len]
+        pos += byte_len
+        if bpc == 2 and channels == 1:
+            arr16 = np.frombuffer(buf, dtype="<u2").reshape(t_avail, bh, bw).astype(np.float32) / 65535.0
+            # Auto-stretch across occupied depth pixels [p2..p98] across the whole clip so depth
+            # stays temporally consistent while utilizing full 8-bit dynamic range [0.25..1.0].
+            occ = arr16 > 1e-4
+            if occ.any():
+                vals = arr16[occ]
+                lo = float(np.percentile(vals, 2))
+                hi = float(np.percentile(vals, 98))
+                span = max(hi - lo, 1e-3)
+                stretched = np.where(occ, 0.25 + 0.75 * np.clip((arr16 - lo) / span, 0.0, 1.0), 0.0)
+            else:
+                stretched = arr16
+            frames = []
+            for i in range(want):
+                sl = stretched[min(i, t_avail - 1)]
+                u8 = np.clip(sl * 255.0, 0.0, 255.0).round().astype(np.uint8)
+                im = Image.fromarray(u8, mode="L")
+                if im.size != (width, height):
+                    im = im.resize((width, height), Image.BILINEAR)
+                frames.append(im)
+            out[name] = frames
+        else:
+            arr8 = np.frombuffer(buf, dtype=np.uint8).reshape(t_avail, bh, bw, channels)
+            resample = Image.NEAREST if name == "ids" else Image.BILINEAR
+            frames = []
+            for i in range(want):
+                sl = arr8[min(i, t_avail - 1)]
+                if channels == 3:
+                    im = Image.fromarray(sl, mode="RGB")
+                elif channels == 4:
+                    im = Image.fromarray(sl[:, :, :3], mode="RGB")
+                else:
+                    im = Image.fromarray(sl[:, :, 0], mode="L")
+                if im.size != (width, height):
+                    im = im.resize((width, height), resample)
+                frames.append(im)
+            out[name] = frames
+    return out
+
+
+def _stretch_depth_01(d):
+    """Auto-stretch an occupied 2D float32 depth map `[0, 1]` to `[0.25, 1.0]` over `[p2..p98]`
+    so distant 3D scenes do not lose depth contrast."""
+    import numpy as np
+
+    occ = d > 0.015
+    if not occ.any():
+        return d, occ.astype(np.float32)
+    vals = d[occ]
+    lo = float(np.percentile(vals, 2))
+    hi = float(np.percentile(vals, 98))
+    if hi - lo < 0.01:
+        return np.where(occ, 0.65, 0.0).astype(np.float32), occ.astype(np.float32)
+    stretched = np.where(occ, 0.25 + 0.75 * np.clip((d - lo) / (hi - lo), 0.0, 1.0), 0.0)
+    return stretched.astype(np.float32), occ.astype(np.float32)
+
+
 def build_mdl_bandwidth_frames(depth_frames, normal_frames, ids_frames, count):
     """Derive per-pixel MDL continuous-bandwidth maps `omega_c(x, y, t)` in `[0, 255]` from
     Kerf's deterministic 3D G-buffer passes (`depth`, `normals`, `ids`).
@@ -735,14 +831,14 @@ def build_mdl_bandwidth_frames(depth_frames, normal_frames, ids_frames, count):
             omega = np.maximum(omega, 0.35 + 0.45 * occ)
 
         if depth_frames:
-            d = (
+            d_raw = (
                 np.asarray(
                     depth_frames[min(i, len(depth_frames) - 1)].convert("L").resize((w, h), Image.BILINEAR),
                     dtype=np.float32,
                 )
                 / 255.0
             )
-            occ_d = (d > 0.02).astype(np.float32)
+            d, occ_d = _stretch_depth_01(d_raw)
             gx = np.abs(np.diff(d, axis=1, prepend=d[:, :1]))
             gy = np.abs(np.diff(d, axis=0, prepend=d[:1, :]))
             edge_d = np.clip((gx + gy) * 6.0, 0.0, 1.0)
@@ -805,7 +901,8 @@ def fuse_multipass_guide(video, depth_frames, normal_frames, weight=0.15, keep_f
             d_img = depth_frames[min(idx, len(depth_frames) - 1)].convert("L")
             if d_img.size != (w, h):
                 d_img = d_img.resize((w, h), Image.BILINEAR)
-            d = np.asarray(d_img, dtype=np.float32) / 255.0
+            d_raw = np.asarray(d_img, dtype=np.float32) / 255.0
+            d, _ = _stretch_depth_01(d_raw)
             gx = np.abs(np.diff(d, axis=1, prepend=d[:, :1]))
             gy = np.abs(np.diff(d, axis=0, prepend=d[:1, :]))
             contour = np.clip((gx + gy) * 4.5, 0.0, 0.6)[..., None]
@@ -1109,6 +1206,7 @@ def _run_vace_cached(
     motion_frames,
     depth_frames,
     normal_frames,
+    cfg_min_sigma=0.0,
     report,
     stopped,
 ):
@@ -1273,14 +1371,20 @@ def _run_vace_cached(
     timesteps = pipe.scheduler.timesteps
     n_run = len(timesteps)
 
-    # 5. Denoising loop.
+    # 5. Denoising loop with Limited-Interval CFG (Kynkaanniemi et al., NeurIPS 2024):
+    #    Apply full CFG on structural/semantic high-sigma steps (`sigma > cfg_min_sigma`) and
+    #    skip the redundant `uncond` DiT pass on the final detail step (`sigma <= cfg_min_sigma`),
+    #    avoiding low-noise oversaturation while saving ~25-33% DiT compute in preview mode.
     t_dit = time.perf_counter()
+    cfg_steps_run = 0
+    flow_shift = float(getattr(pipe.scheduler.config, "flow_shift", 3.0))
     with torch.no_grad():
         for i, ts in enumerate(timesteps):
             if stopped():
                 raise Stopped()
             latent_in = latents.to(tr_dtype)
             t_vec = ts.expand(1)
+            sigma_raw = unshift_sigma(float(ts.item()) / 1000.0, flow_shift)
             with pipe.transformer.cache_context("cond"):
                 noise_pred = pipe.transformer(
                     hidden_states=latent_in,
@@ -1290,7 +1394,8 @@ def _run_vace_cached(
                     control_hidden_states_scale=cond_scale,
                     return_dict=False,
                 )[0]
-            if use_cfg:
+            if use_cfg and (cfg_min_sigma <= 0.0 or sigma_raw > cfg_min_sigma or i == 0):
+                cfg_steps_run += 1
                 with pipe.transformer.cache_context("uncond"):
                     noise_uncond = pipe.transformer(
                         hidden_states=latent_in,
@@ -1305,6 +1410,7 @@ def _run_vace_cached(
             report((i + 1) / max(1, n_run), f"step {i + 1} of {n_run}")
     _sync()
     stats["dit_ms"] = round((time.perf_counter() - t_dit) * 1000.0, 1)
+    stats["cfg_steps"] = cfg_steps_run
 
     if stopped():
         raise Stopped()
@@ -1322,7 +1428,7 @@ def _run_vace_cached(
             dec = pipe.vae.decode(z_dec, return_dict=False)[0]
             made = np.clip(pipe.video_processor.postprocess_video(dec, output_type="np")[0], 0.0, 1.0)
         ridge_w = None
-        if preview and warm_start and session_key:
+        if preview and session_key:
             try:
                 ridge_w, _ = fit_ridge_surrogate_decoder(vid_latents, made, lam=1.0)
             except Exception:
@@ -1330,7 +1436,7 @@ def _run_vace_cached(
     _sync()
     stats["decode_ms"] = round((time.perf_counter() - t_dec) * 1000.0, 1)
 
-    if preview and warm_start and session_key:
+    if preview and session_key:
         _lru_put(
             _homotopy_cache,
             _HOMOTOPY_CACHE_MAX,
@@ -1401,14 +1507,15 @@ def generate(request, out, report, stopped):
         width, height = size_of(request)
     count = 1 if still else frames_for(request.get("seconds"))
     default_steps = 4 if preview else STEPS
-    default_guidance = 1.0 if preview else GUIDANCE
+    default_guidance = 4.0 if preview else GUIDANCE
     steps = max(1, int(number(more, "steps", default_steps)))
     guidance = number(more, "guidance", default_guidance)
+    cfg_min_sigma = number(more, "cfg_min_sigma", 0.38 if preview else 0.0)
     strength = number(more, "strength", 1.0)
     trust_floor = number(more, "trust_floor", 0.35)
     trust_mode = str(more.get("trust_mode") or "latent").strip().lower()
-    coarse_cutoff = number(more, "coarse_cutoff", 0.45 if preview else 0.0)
-    coarse_tail = number(more, "coarse_tail", 0.30 if preview else 1.0)
+    coarse_cutoff = number(more, "coarse_cutoff", 0.25 if preview else 0.0)
+    coarse_tail = number(more, "coarse_tail", 0.35 if preview else 1.0)
     warm_start = _flag(more, "warm_start", preview)
     warm_steps = max(1, int(number(more, "warm_steps", 2)))
     warm_sigma_override = (
@@ -1417,15 +1524,25 @@ def generate(request, out, report, stopped):
     decode_mode = str(more.get("decode") or "vae").strip().lower()
 
     guide = request.get("guide")
+    guides = request.get("guides") or {}
     report(0.0, "reading what it is handed")
-    if guide:
+
+    bundle_path = guides.get("bundle")
+    if not bundle_path and guide and str(guide).lower().endswith(".kpb"):
+        bundle_path = guide
+    bundle_passes = read_kpb_bundle(bundle_path, width, height, count) if bundle_path else {}
+
+    if "clay" in bundle_passes and (not guide or str(guide).lower().endswith(".kpb")):
+        video = bundle_passes["clay"]
+    elif guide and not str(guide).lower().endswith(".kpb"):
         video = read_frames(guide, width, height, count)
+    elif bundle_passes:
+        video = next(iter(bundle_passes.values()))
     else:
         # Grey, the colour VACE reads as no guide.
         video = [Image.new("RGB", (width, height), (127, 127, 127)) for _ in range(count)]
     # White where it makes the picture; black where it keeps what it is handed.
     mask = [Image.new("L", (width, height), 255) for _ in range(count)]
-    guides = request.get("guides") or {}
     first_path = request.get("first")
     ref_paths = list(request.get("references") or [])
     if still and guide and first_path:
@@ -1451,10 +1568,26 @@ def generate(request, out, report, stopped):
                 floor=trust_floor,
             )
 
-    depth_frames = read_frames(guides["depth"], width, height, count) if guides.get("depth") else None
-    normal_frames = read_frames(guides["normals"], width, height, count) if guides.get("normals") else None
-    motion_frames = read_frames(guides["motion"], width, height, count) if guides.get("motion") else None
-    ids_frames = read_frames(guides["ids"], width, height, count) if guides.get("ids") else None
+    depth_frames = (
+        read_frames(guides["depth"], width, height, count)
+        if guides.get("depth")
+        else bundle_passes.get("depth")
+    )
+    normal_frames = (
+        read_frames(guides["normals"], width, height, count)
+        if guides.get("normals")
+        else bundle_passes.get("normals")
+    )
+    motion_frames = (
+        read_frames(guides["motion"], width, height, count)
+        if guides.get("motion")
+        else bundle_passes.get("motion")
+    )
+    ids_frames = (
+        read_frames(guides["ids"], width, height, count)
+        if guides.get("ids")
+        else bundle_passes.get("ids")
+    )
     multipass_fusion = number(more, "multipass_fusion", 0.15)
     if guide and (depth_frames or normal_frames) and multipass_fusion > 1e-6:
         video = fuse_multipass_guide(
@@ -1563,6 +1696,7 @@ def generate(request, out, report, stopped):
             motion_frames=motion_frames,
             depth_frames=depth_frames,
             normal_frames=normal_frames,
+            cfg_min_sigma=cfg_min_sigma,
             report=report,
             stopped=stopped,
         )

@@ -784,13 +784,28 @@ pub(crate) struct SynthPlaceInput {
 }
 
 /// Reynolds-Transport 7-DoF rigid pose adjoint fit request (`x, y, z, scale, rotate_x, rotate_y, rotation`).
+/// Accepts either a pre-rendered `matte` or direct raw-video `box` (+ optional `inside`/`outside`),
+/// and supports single-frame (`at`) or 4D Discrete Euler-Lagrange multi-keyframe trajectories (`from`/`to`/`keyframes`).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(crate) struct SynthFitInput {
     pub(crate) clip: String,
-    pub(crate) matte: String,
+    pub(crate) matte: Option<String>,
+    #[serde(rename = "box")]
+    #[schemars(with = "Option<Vec<f64>>")]
+    pub(crate) bbox: Option<[f64; 4]>,
+    #[serde(default)]
+    #[schemars(with = "Vec<Vec<f64>>")]
+    pub(crate) inside: Vec<[f64; 2]>,
+    #[serde(default)]
+    #[schemars(with = "Vec<Vec<f64>>")]
+    pub(crate) outside: Vec<[f64; 2]>,
     pub(crate) at: Option<String>,
+    pub(crate) from: Option<String>,
+    pub(crate) to: Option<String>,
+    #[schemars(range(min = 1, max = 16))]
+    pub(crate) keyframes: Option<usize>,
     #[serde(rename = "allowTiltRoll")]
     pub(crate) allow_tilt_roll: Option<bool>,
     #[schemars(range(min = 5, max = 160))]
@@ -798,14 +813,29 @@ pub(crate) struct SynthFitInput {
 }
 
 /// Reynolds-Transport 20-DoF articulated humanoid pose adjoint fit request.
+/// Accepts either a pre-rendered `matte` or direct raw-video `box` (+ optional `inside`/`outside`),
+/// and exports a static or 4D animated glTF 2.0 `.glb` (`Action` when `keyframes >= 2`).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(crate) struct SynthFitPoseInput {
-    pub(crate) matte: String,
+    pub(crate) matte: Option<String>,
+    #[serde(rename = "box")]
+    #[schemars(with = "Option<Vec<f64>>")]
+    pub(crate) bbox: Option<[f64; 4]>,
+    #[serde(default)]
+    #[schemars(with = "Vec<Vec<f64>>")]
+    pub(crate) inside: Vec<[f64; 2]>,
+    #[serde(default)]
+    #[schemars(with = "Vec<Vec<f64>>")]
+    pub(crate) outside: Vec<[f64; 2]>,
     pub(crate) out: Option<String>,
     pub(crate) clip: Option<String>,
     pub(crate) at: Option<String>,
+    pub(crate) from: Option<String>,
+    pub(crate) to: Option<String>,
+    #[schemars(range(min = 1, max = 16))]
+    pub(crate) keyframes: Option<usize>,
     #[serde(rename = "groundY")]
     pub(crate) ground_y: Option<f64>,
     pub(crate) preset: Option<String>,
@@ -815,12 +845,27 @@ pub(crate) struct SynthFitPoseInput {
     pub(crate) iterations: Option<usize>,
 }
 
+/// Single-batch multi-pass lossless G-buffer bundle export (`.kpb`: zero FFmpeg, full 16-bit depth).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = fields_unsaid)]
+pub(crate) struct SynthBundleInput {
+    pub(crate) out: String,
+    #[serde(default)]
+    pub(crate) passes: Vec<String>,
+    pub(crate) width: Option<u32>,
+    pub(crate) height: Option<u32>,
+    pub(crate) fps: Option<u32>,
+    pub(crate) frames: Option<usize>,
+    pub(crate) at: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SynthInput {
     /// Project-relative output `.glb` path (default `"assets/synth.glb"`).
     pub(crate) out: Option<String>,
-    /// Declarative 3D parts to compile into one glTF 2.0 `.glb`. Each object has `name`, `shape` (`box`, `sphere`, `cylinder`, `capsule`, `torus`, `extrude`, `lathe`, `loft`, `heightfield`, `sdf`, `mesh`, or `humanoid`), shape fields, and optional `pos`, `rot`, `scale`, `color`, `parent`, and gauge-invariant `contact` (`{on, against, side, alignCenter}`).
+    /// Declarative 3D parts to compile into one glTF 2.0 `.glb`. Each object has `name`, `shape` (`box`, `sphere`, `cylinder`, `capsule`, `torus`, `extrude`, `lathe`, `loft`, `heightfield`, `sdf`, `mesh`, or `humanoid`), shape fields, and optional `pos`, `rot`, `scale`, `color`, `parent`, and gauge-invariant `contact` (`{on, against, side, alignCenter}`). Note: Kerf's camera sits at `z=0` looking toward `+Z`.
     #[serde(default)]
     pub(crate) parts: Vec<Value>,
     /// Shift lowest vertex of compiled assembly to `y = 0` (glTF floor). Default true.
@@ -841,11 +886,13 @@ pub(crate) struct SynthInput {
     pub(crate) dur: Option<String>,
     /// Gauge-fixed projective placement from a 2D frame box `[x0, y0, x1, y1]` onto `groundY` (or auto-estimated horizon).
     pub(crate) place: Option<SynthPlaceInput>,
-    /// Run Reynolds-Transport 7-DoF rigid adjoint fitting (`x, y, z, scale, rotate_x, rotate_y, rotation`) of a `gen=mesh@1` clip against a matte.
+    /// Run Reynolds-Transport 7-DoF rigid adjoint fitting (`x, y, z, scale, rotate_x, rotate_y, rotation`) of a `gen=mesh@1` clip against a matte or direct raw-video `box` (supports single-frame or 4D keyframed trajectories).
     pub(crate) fit: Option<SynthFitInput>,
-    /// Run Reynolds-Transport 20-DoF articulated humanoid pose adjoint fitting against a matte, exporting the fitted rigged `.glb`.
+    /// Run Reynolds-Transport 20-DoF articulated humanoid pose adjoint fitting against a matte or direct raw-video `box`, exporting a static or 4D animated rigged `.glb`.
     #[serde(rename = "fitPose")]
     pub(crate) fit_pose: Option<SynthFitPoseInput>,
+    /// Render aligned multi-pass dense G-buffers (`clay`, `depth` 16-bit, `normals`, `ids`, `motion`) in ONE shared GPU batch to a lossless zero-FFmpeg `.kpb` bundle.
+    pub(crate) bundle: Option<SynthBundleInput>,
     #[schemars(description = SEQUENCE)]
     pub(crate) sequence: Option<String>,
     #[schemars(description = PROPOSAL)]

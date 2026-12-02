@@ -6837,3 +6837,209 @@ fn synth_reynolds_adjoint_gradient_matches_fd_and_solves_7dof_and_20dof_pose() {
     );
     assert!(apply["proposal"].as_str().is_some(), "{apply}");
 }
+
+#[test]
+fn synth_4d_direct_fit_multi_yaw_censored_crop_and_kpb_bundle() {
+    use kerf_engine::analysis::adjoint_fit::{
+        fit_rigid_adjoint, gauge_init_humanoid_from_mask, pose_mesh_7dof, AdjointCamera,
+        BorderCensor, LocalMesh, RigidFitOptions, RigidPose7, TargetSdf,
+    };
+    use kerf_engine::analysis::proxy::BinaryMask;
+    use kerf_engine::analysis::synth::{compile_scene, PartShape, SynthPartSpec, SynthSceneSpec};
+    use kerf_engine::render::still::read_multipass_bundle;
+
+    // 1. Multi-yaw basin rescue + projective gauge fixing on a thin extruded sail initialized
+    //    edge-on (90 deg off). Without 8-way yaw screening, edge-on local minima trap IoU < 0.2.
+    let sail_scene = compile_scene(&SynthSceneSpec {
+        parts: vec![SynthPartSpec {
+            name: "sail".to_owned(),
+            shape: PartShape::Extrude {
+                points: vec![[0.0, 0.0], [0.0, 1.0], [0.55, 0.05]],
+                depth: 0.04,
+            },
+            pos: [0.0; 3],
+            rot: [0.0, 90.0, 0.0],
+            scale: [1.0; 3],
+            color: None,
+            parent: None,
+            contact: None,
+        }],
+        ground_base: true,
+        center_xz: true,
+    })
+    .unwrap();
+    let mesh = LocalMesh::from_compiled(&sail_scene).unwrap();
+    let cam = AdjointCamera::resting(160, 96, 40.0);
+    let gt = RigidPose7 {
+        x: 0.08,
+        y: -0.04,
+        z: 2.1,
+        scale: 1.05,
+        rotate_x: 0.0,
+        rotate_y: 82.0,
+        rotation: 0.0,
+    };
+    let (gt_w, gt_j) = pose_mesh_7dof(&mesh, 0.55, cam.aspect(), gt);
+    let dummy = TargetSdf::from_mask(&BinaryMask {
+        width: 160,
+        height: 96,
+        fg: vec![false; 160 * 96],
+    });
+    let gt_mask = kerf_engine::analysis::adjoint_fit::eval_reynolds_adjoint(
+        &gt_w,
+        &gt_j,
+        7,
+        &mesh.triangles,
+        &cam,
+        &dummy,
+    )
+    .mask;
+    let target = TargetSdf::from_mask(&gt_mask);
+    let edge_on_init = RigidPose7 {
+        x: 0.05,
+        y: -0.02,
+        z: 2.0,
+        scale: 1.0,
+        rotate_x: 0.0,
+        rotate_y: 0.0, // edge-on!
+        rotation: 0.0,
+    };
+    let res = fit_rigid_adjoint(
+        &mesh,
+        &cam,
+        &target,
+        &RigidFitOptions {
+            clip_id: "sail1",
+            clip_height: 0.55,
+            init: edge_on_init,
+            iterations: 40,
+            allow_tilt_roll: true,
+        },
+    );
+    assert!(
+        res.after.iou > 0.72 && res.after.iou > res.before.iou + 0.35,
+        "8-way multi-yaw basin search must rescue edge-on sail (before={:.3}, after={:.3}, pose={:?})",
+        res.before.iou,
+        res.after.iou,
+        res.pose
+    );
+    assert!(
+        res.pose.scale < 2.2 && res.pose.z < 5.0,
+        "gauge fixing must prevent (z, scale) runaway: {:?}",
+        res.pose
+    );
+
+    // 2. Right-censored bottom-cropped medium shot detection & anthropometric upper-body init.
+    let mut cropped = BinaryMask {
+        width: 160,
+        height: 96,
+        fg: vec![false; 160 * 96],
+    };
+    for y in 16..96 {
+        for x in 60..104 {
+            cropped.fg[y * 160 + x] = true;
+        }
+    }
+    let censor = BorderCensor::from_mask(&cropped);
+    assert!(
+        censor.bottom && !censor.top,
+        "expected bottom crop: {censor:?}"
+    );
+    let (_, cy_crop, _, scale_crop) =
+        gauge_init_humanoid_from_mask(&cropped, &cam, 0.5, 0.55).unwrap();
+    // Cropped waist-up shot pushes full humanoid center downward (y > 0) and scales up for off-screen legs.
+    assert!(
+        cy_crop > 0.15 && scale_crop > 1.2,
+        "bottom-cropped humanoid must place legs off-screen below frame (cy={cy_crop}, scale={scale_crop})"
+    );
+
+    // 3. Built-in `synth` end-to-end: default +Z placement, per-part closed check, direct 4D
+    //    animated `fitPose` from raw video `box` (NO matte!), and single-batch `.kpb` bundle.
+    let dir = TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("project.kerf"),
+        concat!(
+            "kerf 1\n",
+            "project name=\"synth_4d\"\n",
+            "sequence s1 rate=16 size=320x192\n",
+            "  track V_bg video\n",
+            "    clip bg gen=solid@1 at=0f dur=9f\n",
+            "      set color=#182028\n",
+            "  track V_src video\n",
+            "    clip actor_src gen=mesh@1 at=0f dur=9f\n",
+            "      set kind=human height=0.65 color=#e08030 x={0f:-0.12 8f:0.12} y=0.05 z=1.9\n",
+        ),
+    )
+    .unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+
+    // Check default +Z placement and watertight per-part `closed=true` on contacting parts.
+    let build_res = ok(
+        &router,
+        "synth",
+        json!({
+            "out": "assets/col.glb",
+            "clip": "col1",
+            "parts": [
+                {"name": "base", "shape": "box", "size": [1.0, 0.2, 1.0]},
+                {"name": "shaft", "shape": "lathe", "profile": [[0.2, 0.0], [0.16, 1.2], [0.22, 1.3]], "contact": {"on": "base"}}
+            ]
+        }),
+    );
+    assert_eq!(build_res["synth"]["closed"], json!(true), "{build_res}");
+    assert!(
+        build_res["synth"]["script"]
+            .as_str()
+            .unwrap()
+            .contains("z=2.5"),
+        "default synth script without `place` must set positive +Z: {build_res}"
+    );
+
+    // Direct zero-model 4D `fitPose` from raw sequence `box` (NO matte file!).
+    let fp_res = ok(
+        &router,
+        "synth",
+        json!({
+            "fitPose": {
+                "box": [0.25, 0.15, 0.65, 0.88],
+                "from": "0f",
+                "to": "8f",
+                "keyframes": 3,
+                "out": "assets/actor_4d.glb",
+                "clip": "actor4d",
+                "iterations": 25
+            }
+        }),
+    );
+    let fp = &fp_res["fitPose"];
+    assert_eq!(fp["animated"], json!(true), "{fp_res}");
+    assert_eq!(fp["keyframes"].as_array().unwrap().len(), 3, "{fp_res}");
+    assert!(dir.path().join("assets/actor_4d.glb").is_file());
+    let script = fp["script"].as_str().unwrap();
+    assert!(
+        script.contains("animation=\"Action\"") && script.contains("x={"),
+        "4D fitPose must emit animated Action glb + keyframed curve script: {script}"
+    );
+    let edit_res = ok(&router, "edit", json!({"script": script}));
+    let prop_id = edit_res["proposal"].as_str().unwrap().to_owned();
+
+    // Single-pass lossless KPB1 G-buffer bundle on the proposed 4D scene.
+    let bun_res = ok(
+        &router,
+        "synth",
+        json!({
+            "proposal": prop_id,
+            "bundle": {
+                "out": "assets/passes.kpb",
+                "width": 160,
+                "height": 96,
+                "fps": 16,
+                "frames": 5
+            }
+        }),
+    );
+    assert_eq!(bun_res["bundle"]["frames"], json!(5), "{bun_res}");
+    let kpb = read_multipass_bundle(&dir.path().join("assets/passes.kpb")).unwrap();
+    assert_eq!(kpb.passes.len(), 5);
+}

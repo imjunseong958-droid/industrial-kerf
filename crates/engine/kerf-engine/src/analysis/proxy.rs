@@ -3065,7 +3065,7 @@ fn interpolate_outline(a: &[[f64; 2]], b: &[[f64; 2]], t: f64) -> Vec<[f64; 2]> 
 /// Track an object across `decoded` frames via zero-model GrabCut + SnapCut, automatically
 /// re-acquiring across temporary shadow/occlusion dropouts using constant-velocity prediction
 /// and Bhattacharyya color-histogram matching on the probability simplex.
-fn follow_with_recovery(
+pub(crate) fn follow_with_recovery(
     decoded: &[(usize, usize, Vec<u8>)],
     hints: &kerf_track::Hints,
 ) -> (kerf_track::FollowedObject, usize) {
