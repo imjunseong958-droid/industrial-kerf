@@ -548,6 +548,7 @@ fn run_once(
                 fps: PREVIEW_FPS,
                 frame_count: frames,
                 still_at,
+                include_clean_bg: model_reads.iter().any(|r| r == "guide_bg"),
             },
             &bundle_path,
         )

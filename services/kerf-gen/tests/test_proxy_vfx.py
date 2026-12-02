@@ -578,6 +578,73 @@ class ProxyVfxTest(unittest.TestCase):
         # `unshift_sigma(0.50, 3.0)` must recover 0.25 (< preview cfg_min_sigma 0.38).
         self.assertAlmostEqual(wan_vace.unshift_sigma(0.50, 3.0), 0.25, places=4)
 
+    def test_background_preserving_3d_masks_and_neutral_reactive_guide(self):
+        """Verify Track 1 Background-Preserving 3D-Masked VACE primitives:
+        1) `guide_bg` & `guide_mask` advertised in wan_vace/solar_renderer specs,
+        2) `build_3d_edit_masks` produces an anisotropic downward ground-contact shadow apron
+           extending further below the silhouette than above, plus unions `orig_mask_frames`,
+        3) `build_neutral_reactive_guide` fills strictly neutral gray (127) outside 3D pixels so
+           dilation/shadow halos never inject dark `-0.47` background blobs into VACE."""
+        import numpy as np
+        from PIL import Image
+        from kerf_gen.models import solar_renderer, wan_vace
+
+        for mod in (wan_vace, solar_renderer):
+            self.assertIn("guide_bg", mod.SPEC["reads"])
+            self.assertIn("guide_mask", mod.SPEC["reads"])
+        self.assertIn("bg_preserve", wan_vace.SPEC["more"])
+        self.assertIn("rg_handoff", wan_vace.SPEC["more"])
+
+        w, h = 160, 120
+        ids_arr = np.zeros((h, w, 3), dtype=np.uint8)
+        ids_arr[40:70, 60:100] = [210, 60, 40]
+        ids_frames = [Image.fromarray(ids_arr, mode="RGB")]
+
+        orig_arr = np.zeros((h, w), dtype=np.uint8)
+        orig_arr[45:65, 110:125] = 255
+        orig_frames = [Image.fromarray(orig_arr, mode="L")]
+
+        hard_m, soft_m, occ_list = wan_vace.build_3d_edit_masks(
+            ids_frames,
+            1,
+            orig_mask_frames=orig_frames,
+            halo_px=6,
+            shadow_down_px=14,
+            feather_px=2.0,
+        )
+        h_arr = np.asarray(hard_m[0], dtype=np.uint8)
+        ys_mask, _ = np.where(h_arr > 127)
+        top_margin = 40 - int(ys_mask.min())
+        bot_margin = int(ys_mask.max()) - 69
+        self.assertGreater(
+            bot_margin,
+            top_margin + 4,
+            f"shadow apron must extend further below silhouette ({bot_margin}px) than above ({top_margin}px)",
+        )
+        # Original-subject mask union covers ghost region at x=115, y=55.
+        self.assertGreater(int(h_arr[55, 115]), 200)
+        # Far untouched background remains strictly 0 in both hard and soft masks.
+        self.assertEqual(int(h_arr[4, 4]), 0)
+        self.assertLess(float(soft_m[0][4, 4]), 1e-4)
+
+        # Neutral-gray reactive guide: dark clay background (68,68,68) outside 3D occupancy must
+        # become neutral gray (127,127,127), while 3D pixels retain fused clay+depth shading.
+        clay_arr = np.full((h, w, 3), 68, dtype=np.uint8)
+        clay_arr[40:70, 60:100] = [180, 170, 160]
+        depth_arr = np.zeros((h, w), dtype=np.uint8)
+        depth_arr[40:70, 60:100] = 200
+        reactive = wan_vace.build_neutral_reactive_guide(
+            [Image.fromarray(clay_arr, mode="RGB")],
+            [Image.fromarray(depth_arr, mode="L")],
+            occ_list,
+        )
+        r_arr = np.asarray(reactive[0], dtype=np.uint8)
+        self.assertTrue(
+            np.all(np.abs(r_arr[10, 10].astype(np.float32) - 127.5) <= 1.0),
+            f"outside 3D occupancy must be neutral mid-gray (~127.5), got {r_arr[10, 10]}",
+        )
+        self.assertGreater(int(r_arr[55, 80, 0]), 165)
+
 
 if __name__ == "__main__":
     unittest.main()

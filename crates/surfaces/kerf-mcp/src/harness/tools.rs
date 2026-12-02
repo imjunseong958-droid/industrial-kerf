@@ -812,7 +812,8 @@ pub(crate) struct SynthFitInput {
     pub(crate) iterations: Option<usize>,
 }
 
-/// Reynolds-Transport 20-DoF articulated humanoid pose adjoint fit request.
+/// Reynolds-Transport N-DoF articulated pose adjoint fit request (`humanoid` default, `quadruped`,
+/// `arm`, or custom hierarchical `bones` tree).
 /// Accepts either a pre-rendered `matte` or direct raw-video `box` (+ optional `inside`/`outside`),
 /// and exports a static or 4D animated glTF 2.0 `.glb` (`Action` when `keyframes >= 2`).
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -829,6 +830,13 @@ pub(crate) struct SynthFitPoseInput {
     #[serde(default)]
     #[schemars(with = "Vec<Vec<f64>>")]
     pub(crate) outside: Vec<[f64; 2]>,
+    /// Rig template: `"humanoid"` (default), `"quadruped"` (15-joint mammal), or `"arm"` (6-DoF robot arm).
+    pub(crate) template: Option<String>,
+    /// Optional custom hierarchical bone tree (overrides `template` when non-empty).
+    #[serde(default)]
+    pub(crate) bones: Vec<Value>,
+    pub(crate) size: Option<f64>,
+    pub(crate) build: Option<f64>,
     pub(crate) out: Option<String>,
     pub(crate) clip: Option<String>,
     pub(crate) at: Option<String>,
@@ -858,6 +866,8 @@ pub(crate) struct SynthBundleInput {
     pub(crate) fps: Option<u32>,
     pub(crate) frames: Option<usize>,
     pub(crate) at: Option<String>,
+    #[serde(rename = "includeBg")]
+    pub(crate) include_bg: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -865,7 +875,7 @@ pub(crate) struct SynthBundleInput {
 pub(crate) struct SynthInput {
     /// Project-relative output `.glb` path (default `"assets/synth.glb"`).
     pub(crate) out: Option<String>,
-    /// Declarative 3D parts to compile into one glTF 2.0 `.glb`. Each object has `name`, `shape` (`box`, `sphere`, `cylinder`, `capsule`, `torus`, `extrude`, `lathe`, `loft`, `heightfield`, `sdf`, `mesh`, or `humanoid`), shape fields, and optional `pos`, `rot`, `scale`, `color`, `parent`, and gauge-invariant `contact` (`{on, against, side, alignCenter}`). Note: Kerf's camera sits at `z=0` looking toward `+Z`.
+    /// Declarative 3D parts to compile into one glTF 2.0 `.glb`. Each object has `name`, `shape` (`box`, `sphere`, `cylinder`, `capsule`, `torus`, `extrude`, `lathe`, `loft`, `heightfield`, `sdf`, `mesh`, `humanoid`, or `skeleton`), shape fields, and optional `pos`, `rot`, `scale`, `color`, `parent`, and gauge-invariant `contact` (`{on, against, side, alignCenter}`). Note: Kerf's camera sits at `z=0` looking toward `+Z`.
     #[serde(default)]
     pub(crate) parts: Vec<Value>,
     /// Shift lowest vertex of compiled assembly to `y = 0` (glTF floor). Default true.

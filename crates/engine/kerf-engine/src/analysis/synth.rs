@@ -246,21 +246,88 @@ pub struct LoftSection {
     pub points: Vec<[f64; 2]>,
 }
 
-/// One keyframe for a synthesized articulated humanoid rig.
+/// One keyframe for a synthesized articulated humanoid or universal skeleton rig.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HumanoidKeyframeSpec {
     pub time: f64,
-    /// Optional root (pelvis) translation offset `[x, y, z]`.
+    /// Optional root translation offset `[x, y, z]`.
     #[serde(default)]
     pub root_pos: Option<[f64; 3]>,
-    /// Optional named pose preset (`stand`, `sit`, `crouch`, `walk`, `run`, `wave`, `reach`, `point`, `tpose`).
+    /// Optional named pose preset (`stand`, `sit`, `crouch`, `walk`, `run`, `trot`, `gallop`, `wave`, `reach`, `fold`, ...).
     #[serde(default)]
     pub preset: Option<String>,
-    /// Per-joint Euler XYZ rotation overrides in degrees (`pelvis`, `spine`, `chest`, `neck`, `head`,
-    /// `arm_upper_l/r`, `arm_lower_l/r`, `hand_l/r`, `leg_upper_l/r`, `leg_lower_l/r`, `foot_l/r`).
+    /// Per-joint Euler XYZ rotation overrides in degrees.
     #[serde(default)]
     pub pose: BTreeMap<String, [f64; 3]>,
+}
+
+fn default_dof_min() -> f64 {
+    -90.0
+}
+
+fn default_dof_max() -> f64 {
+    90.0
+}
+
+/// One rotation degree-of-freedom on a skeleton joint (for N-DoF Reynolds adjoint fitting).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoneDofSpec {
+    /// Rotation axis: `"x"`, `"y"`, or `"z"`.
+    pub axis: String,
+    #[serde(default = "default_dof_min")]
+    pub min: f64,
+    #[serde(default = "default_dof_max")]
+    pub max: f64,
+}
+
+/// Extra anatomical/mechanical sub-volume rigidly skinned to its owning bone.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoneExtraSpec {
+    /// `"capsule"` (from `a` to `b`) or `"ellipsoid"` (centered at `a` with `radii`).
+    pub kind: String,
+    pub a: [f64; 3],
+    #[serde(default)]
+    pub b: Option<[f64; 3]>,
+    #[serde(default)]
+    pub radius: Option<f64>,
+    #[serde(rename = "radiusEnd", default)]
+    pub radius_end: Option<f64>,
+    #[serde(default)]
+    pub radii: Option<[f64; 3]>,
+}
+
+/// One bone/joint in a universal hierarchical articulated skeleton (`PartShape::Skeleton`).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkeletonBoneSpec {
+    pub name: String,
+    /// Optional parent bone name (`None` for the single root joint).
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// Rest offset `[x, y, z]` relative to parent joint (glTF Y-up).
+    #[serde(default)]
+    pub offset: [f64; 3],
+    /// Local bone segment end vector `[dx, dy, dz]` from this joint's origin to its distal tip.
+    #[serde(default)]
+    pub tip: Option<[f64; 3]>,
+    /// Start radius for a tapered capsule limb (used with `tip`).
+    #[serde(default)]
+    pub radius: Option<f64>,
+    /// Distal radius for a tapered capsule limb (defaults to `0.8 * radius`).
+    #[serde(rename = "radiusEnd", default)]
+    pub radius_end: Option<f64>,
+    /// Ellipsoid half-extents `[rx, ry, rz]` centered at the joint origin (e.g. head, chest, pelvis).
+    #[serde(default)]
+    pub radii: Option<[f64; 3]>,
+    /// Optional secondary sub-volumes skinned rigidly to this joint (snout, ears, paws, grippers).
+    #[serde(default)]
+    pub extras: Vec<BoneExtraSpec>,
+    /// Optimizable rotation degrees of freedom on this joint for universal N-DoF adjoint fitting.
+    #[serde(default)]
+    pub dof: Vec<BoneDofSpec>,
 }
 
 /// Geometry definition for one procedural part.
@@ -366,6 +433,30 @@ pub enum PartShape {
         #[serde(default)]
         preset: Option<String>,
         /// Per-joint Euler XYZ rotation overrides in degrees.
+        #[serde(default)]
+        pose: BTreeMap<String, [f64; 3]>,
+        /// Optional keyframed animation exported as glTF `animations[0]` (`"Action"`).
+        #[serde(default)]
+        keyframes: Vec<HumanoidKeyframeSpec>,
+    },
+    /// Universal hierarchical articulated skeleton (`quadruped`, `arm`, or custom `bones` tree).
+    Skeleton {
+        /// Built-in rig template (`"quadruped"`, `"arm"`). Ignored when `bones` is non-empty.
+        #[serde(default)]
+        template: Option<String>,
+        /// Overall scale factor (default `1.0`).
+        #[serde(default)]
+        size: Option<f64>,
+        /// Build proportion/thickness factor (default `1.0`).
+        #[serde(default)]
+        build: Option<f64>,
+        /// Optional named pose preset (`stand`, `trot`, `gallop`, `sit`, `ready`, `reach`, `fold`).
+        #[serde(default)]
+        preset: Option<String>,
+        /// Custom hierarchical bone tree (overrides `template` when non-empty).
+        #[serde(default)]
+        bones: Vec<SkeletonBoneSpec>,
+        /// Per-bone Euler XYZ rotation overrides in degrees.
         #[serde(default)]
         pose: BTreeMap<String, [f64; 3]>,
         /// Optional keyframed animation exported as glTF `animations[0]` (`"Action"`).
@@ -2183,6 +2274,717 @@ fn build_humanoid_rig(
 }
 
 // ---------------------------------------------------------------------------
+// Universal Hierarchical Articulated Skeletons (`quadruped`, `arm`, custom)
+// ---------------------------------------------------------------------------
+
+fn bone_dof(axis: &str, min: f64, max: f64) -> BoneDofSpec {
+    BoneDofSpec {
+        axis: axis.to_owned(),
+        min,
+        max,
+    }
+}
+
+/// Built-in 15-joint articulated quadruped skeleton (fox/wolf/dog/cat/horse/deer) facing `+Z`,
+/// paws resting on `y = 0` in glTF Y-up space, with 20 optimizable joint DoFs.
+pub fn quadruped_template_bones(size: f64, build: f64) -> Vec<SkeletonBoneSpec> {
+    let s = size.clamp(0.2, 10.0);
+    let b = build.clamp(0.6, 1.8);
+    let sc = |v: [f64; 3]| [v[0] * s, v[1] * s, v[2] * s];
+    let sb = |v: [f64; 3]| [v[0] * s * b, v[1] * s * b, v[2] * s * b];
+    let r = |x: f64| x * s * b;
+
+    let mut bones = vec![
+        SkeletonBoneSpec {
+            name: "pelvis".into(),
+            parent: None,
+            offset: sc([0.0, 0.42, -0.22]),
+            tip: None,
+            radius: None,
+            radius_end: None,
+            radii: Some(sb([0.105, 0.098, 0.125])),
+            extras: Vec::new(),
+            dof: Vec::new(),
+        },
+        SkeletonBoneSpec {
+            name: "spine".into(),
+            parent: Some("pelvis".into()),
+            offset: sc([0.0, 0.01, 0.14]),
+            tip: Some(sc([0.0, 0.01, 0.22])),
+            radius: Some(r(0.102)),
+            radius_end: Some(r(0.112)),
+            radii: None,
+            extras: Vec::new(),
+            dof: vec![bone_dof("x", -32.0, 32.0), bone_dof("y", -35.0, 35.0)],
+        },
+        SkeletonBoneSpec {
+            name: "chest".into(),
+            parent: Some("spine".into()),
+            offset: sc([0.0, 0.01, 0.22]),
+            tip: None,
+            radius: None,
+            radius_end: None,
+            radii: Some(sb([0.112, 0.112, 0.135])),
+            extras: Vec::new(),
+            dof: vec![bone_dof("x", -25.0, 25.0), bone_dof("y", -30.0, 30.0)],
+        },
+        SkeletonBoneSpec {
+            name: "neck".into(),
+            parent: Some("chest".into()),
+            offset: sc([0.0, 0.05, 0.11]),
+            tip: Some(sc([0.0, 0.09, 0.12])),
+            radius: Some(r(0.072)),
+            radius_end: Some(r(0.056)),
+            radii: None,
+            extras: Vec::new(),
+            dof: vec![bone_dof("x", -45.0, 45.0), bone_dof("y", -50.0, 50.0)],
+        },
+        SkeletonBoneSpec {
+            name: "head".into(),
+            parent: Some("neck".into()),
+            offset: sc([0.0, 0.09, 0.12]),
+            tip: None,
+            radius: None,
+            radius_end: None,
+            radii: Some(sb([0.074, 0.068, 0.088])),
+            extras: vec![
+                // Tapered canid/fox snout pointing +Z
+                BoneExtraSpec {
+                    kind: "capsule".into(),
+                    a: sc([0.0, -0.012, 0.045]),
+                    b: Some(sc([0.0, -0.028, 0.195])),
+                    radius: Some(r(0.044)),
+                    radius_end: Some(r(0.020)),
+                    radii: None,
+                },
+                // Left pointed ear
+                BoneExtraSpec {
+                    kind: "capsule".into(),
+                    a: sc([-0.046, 0.044, -0.010]),
+                    b: Some(sc([-0.058, 0.138, -0.018])),
+                    radius: Some(r(0.026)),
+                    radius_end: Some(r(0.008)),
+                    radii: None,
+                },
+                // Right pointed ear
+                BoneExtraSpec {
+                    kind: "capsule".into(),
+                    a: sc([0.046, 0.044, -0.010]),
+                    b: Some(sc([0.058, 0.138, -0.018])),
+                    radius: Some(r(0.026)),
+                    radius_end: Some(r(0.008)),
+                    radii: None,
+                },
+            ],
+            dof: vec![bone_dof("x", -40.0, 40.0), bone_dof("y", -55.0, 55.0)],
+        },
+        SkeletonBoneSpec {
+            name: "tail_1".into(),
+            parent: Some("pelvis".into()),
+            offset: sc([0.0, 0.02, -0.10]),
+            tip: Some(sc([0.0, 0.03, -0.25])),
+            radius: Some(r(0.042)),
+            radius_end: Some(r(0.074)),
+            radii: None,
+            extras: Vec::new(),
+            dof: vec![bone_dof("x", -55.0, 55.0), bone_dof("y", -55.0, 55.0)],
+        },
+        SkeletonBoneSpec {
+            name: "tail_2".into(),
+            parent: Some("tail_1".into()),
+            offset: sc([0.0, 0.03, -0.25]),
+            tip: Some(sc([0.0, 0.01, -0.24])),
+            radius: Some(r(0.074)),
+            radius_end: Some(r(0.026)),
+            radii: None,
+            extras: Vec::new(),
+            dof: vec![bone_dof("x", -50.0, 50.0), bone_dof("y", -50.0, 50.0)],
+        },
+    ];
+
+    // Front legs (left / right)
+    for (tag, sx) in [("fl", -1.0f64), ("fr", 1.0f64)] {
+        let upper = format!("leg_{tag}_upper");
+        let lower = format!("leg_{tag}_lower");
+        bones.push(SkeletonBoneSpec {
+            name: upper.clone(),
+            parent: Some("chest".into()),
+            offset: sc([sx * 0.075 * b, -0.04, 0.04]),
+            tip: Some(sc([0.0, -0.20, -0.02])),
+            radius: Some(r(0.044)),
+            radius_end: Some(r(0.031)),
+            radii: None,
+            extras: Vec::new(),
+            dof: vec![bone_dof("x", -78.0, 78.0)],
+        });
+        bones.push(SkeletonBoneSpec {
+            name: lower,
+            parent: Some(upper),
+            offset: sc([0.0, -0.20, -0.02]),
+            tip: Some(sc([0.0, -0.19, 0.03])),
+            radius: Some(r(0.030)),
+            radius_end: Some(r(0.023)),
+            radii: None,
+            extras: vec![BoneExtraSpec {
+                kind: "ellipsoid".into(),
+                a: sc([0.0, -0.19, 0.052]),
+                b: None,
+                radius: None,
+                radius_end: None,
+                radii: Some(sb([0.028, 0.018, 0.042])),
+            }],
+            dof: vec![bone_dof("x", -85.0, 75.0)],
+        });
+    }
+
+    // Hind legs (left / right)
+    for (tag, sx) in [("bl", -1.0f64), ("br", 1.0f64)] {
+        let upper = format!("leg_{tag}_upper");
+        let lower = format!("leg_{tag}_lower");
+        bones.push(SkeletonBoneSpec {
+            name: upper.clone(),
+            parent: Some("pelvis".into()),
+            offset: sc([sx * 0.078 * b, -0.03, -0.02]),
+            tip: Some(sc([0.0, -0.20, -0.05])),
+            radius: Some(r(0.054)),
+            radius_end: Some(r(0.034)),
+            radii: None,
+            extras: Vec::new(),
+            dof: vec![bone_dof("x", -78.0, 78.0)],
+        });
+        bones.push(SkeletonBoneSpec {
+            name: lower,
+            parent: Some(upper),
+            offset: sc([0.0, -0.20, -0.05]),
+            tip: Some(sc([0.0, -0.19, 0.05])),
+            radius: Some(r(0.032)),
+            radius_end: Some(r(0.023)),
+            radii: None,
+            extras: vec![BoneExtraSpec {
+                kind: "ellipsoid".into(),
+                a: sc([0.0, -0.19, 0.072]),
+                b: None,
+                radius: None,
+                radius_end: None,
+                radii: Some(sb([0.028, 0.018, 0.042])),
+            }],
+            dof: vec![bone_dof("x", -80.0, 85.0)],
+        });
+    }
+
+    bones
+}
+
+/// Built-in 6-joint articulated robotic arm skeleton (base -> turret -> upper_arm -> forearm -> wrist -> gripper).
+pub fn robot_arm_template_bones(size: f64, build: f64) -> Vec<SkeletonBoneSpec> {
+    let s = size.clamp(0.2, 10.0);
+    let b = build.clamp(0.6, 1.8);
+    let sc = |v: [f64; 3]| [v[0] * s, v[1] * s, v[2] * s];
+    let sb = |v: [f64; 3]| [v[0] * s * b, v[1] * s * b, v[2] * s * b];
+    let r = |x: f64| x * s * b;
+
+    vec![
+        SkeletonBoneSpec {
+            name: "base".into(),
+            parent: None,
+            offset: sc([0.0, 0.08, 0.0]),
+            tip: None,
+            radius: None,
+            radius_end: None,
+            radii: Some(sb([0.22, 0.08, 0.22])),
+            extras: Vec::new(),
+            dof: Vec::new(),
+        },
+        SkeletonBoneSpec {
+            name: "turret".into(),
+            parent: Some("base".into()),
+            offset: sc([0.0, 0.08, 0.0]),
+            tip: Some(sc([0.0, 0.22, 0.0])),
+            radius: Some(r(0.14)),
+            radius_end: Some(r(0.11)),
+            radii: None,
+            extras: Vec::new(),
+            dof: vec![bone_dof("y", -160.0, 160.0)],
+        },
+        SkeletonBoneSpec {
+            name: "upper_arm".into(),
+            parent: Some("turret".into()),
+            offset: sc([0.0, 0.22, 0.0]),
+            tip: Some(sc([0.0, 0.48, 0.04])),
+            radius: Some(r(0.082)),
+            radius_end: Some(r(0.068)),
+            radii: None,
+            extras: Vec::new(),
+            dof: vec![bone_dof("x", -110.0, 110.0)],
+        },
+        SkeletonBoneSpec {
+            name: "forearm".into(),
+            parent: Some("upper_arm".into()),
+            offset: sc([0.0, 0.48, 0.04]),
+            tip: Some(sc([0.0, 0.14, 0.42])),
+            radius: Some(r(0.066)),
+            radius_end: Some(r(0.050)),
+            radii: None,
+            extras: Vec::new(),
+            dof: vec![bone_dof("x", -130.0, 130.0)],
+        },
+        SkeletonBoneSpec {
+            name: "wrist".into(),
+            parent: Some("forearm".into()),
+            offset: sc([0.0, 0.14, 0.42]),
+            tip: Some(sc([0.0, 0.0, 0.12])),
+            radius: Some(r(0.048)),
+            radius_end: Some(r(0.042)),
+            radii: None,
+            extras: Vec::new(),
+            dof: vec![bone_dof("x", -90.0, 90.0), bone_dof("z", -120.0, 120.0)],
+        },
+        SkeletonBoneSpec {
+            name: "gripper".into(),
+            parent: Some("wrist".into()),
+            offset: sc([0.0, 0.0, 0.12]),
+            tip: None,
+            radius: None,
+            radius_end: None,
+            radii: Some(sb([0.055, 0.036, 0.040])),
+            extras: vec![
+                BoneExtraSpec {
+                    kind: "capsule".into(),
+                    a: sc([-0.045, 0.0, 0.02]),
+                    b: Some(sc([-0.035, 0.0, 0.14])),
+                    radius: Some(r(0.016)),
+                    radius_end: Some(r(0.011)),
+                    radii: None,
+                },
+                BoneExtraSpec {
+                    kind: "capsule".into(),
+                    a: sc([0.045, 0.0, 0.02]),
+                    b: Some(sc([0.035, 0.0, 0.14])),
+                    radius: Some(r(0.016)),
+                    radius_end: Some(r(0.011)),
+                    radii: None,
+                },
+            ],
+            dof: vec![bone_dof("y", -60.0, 60.0)],
+        },
+    ]
+}
+
+/// Named pose presets for built-in universal skeleton templates (`quadruped`, `arm`).
+pub fn skeleton_preset_pose(template: Option<&str>, preset: &str) -> BTreeMap<String, [f64; 3]> {
+    let mut p = BTreeMap::new();
+    let tpl = template.unwrap_or("quadruped").trim().to_ascii_lowercase();
+    let name = preset.trim().to_ascii_lowercase();
+    if tpl == "arm" {
+        match name.as_str() {
+            "reach" => {
+                p.insert("upper_arm".into(), [35.0, 0.0, 0.0]);
+                p.insert("forearm".into(), [25.0, 0.0, 0.0]);
+                p.insert("wrist".into(), [-15.0, 0.0, 0.0]);
+            }
+            "fold" => {
+                p.insert("upper_arm".into(), [-40.0, 0.0, 0.0]);
+                p.insert("forearm".into(), [105.0, 0.0, 0.0]);
+                p.insert("wrist".into(), [-60.0, 0.0, 0.0]);
+            }
+            _ => {
+                p.insert("upper_arm".into(), [12.0, 0.0, 0.0]);
+                p.insert("forearm".into(), [18.0, 0.0, 0.0]);
+            }
+        }
+        return p;
+    }
+    match name.as_str() {
+        "trot" | "walk" => {
+            p.insert("leg_fl_upper".into(), [-28.0, 0.0, 0.0]);
+            p.insert("leg_fl_lower".into(), [22.0, 0.0, 0.0]);
+            p.insert("leg_fr_upper".into(), [24.0, 0.0, 0.0]);
+            p.insert("leg_fr_lower".into(), [16.0, 0.0, 0.0]);
+            p.insert("leg_bl_upper".into(), [24.0, 0.0, 0.0]);
+            p.insert("leg_bl_lower".into(), [-18.0, 0.0, 0.0]);
+            p.insert("leg_br_upper".into(), [-26.0, 0.0, 0.0]);
+            p.insert("leg_br_lower".into(), [22.0, 0.0, 0.0]);
+            p.insert("tail_1".into(), [-12.0, 0.0, 0.0]);
+        }
+        "gallop" | "run" => {
+            p.insert("spine".into(), [10.0, 0.0, 0.0]);
+            p.insert("neck".into(), [14.0, 0.0, 0.0]);
+            p.insert("leg_fl_upper".into(), [-52.0, 0.0, 0.0]);
+            p.insert("leg_fl_lower".into(), [32.0, 0.0, 0.0]);
+            p.insert("leg_fr_upper".into(), [-36.0, 0.0, 0.0]);
+            p.insert("leg_fr_lower".into(), [48.0, 0.0, 0.0]);
+            p.insert("leg_bl_upper".into(), [46.0, 0.0, 0.0]);
+            p.insert("leg_bl_lower".into(), [-30.0, 0.0, 0.0]);
+            p.insert("leg_br_upper".into(), [32.0, 0.0, 0.0]);
+            p.insert("leg_br_lower".into(), [-24.0, 0.0, 0.0]);
+            p.insert("tail_1".into(), [-18.0, 0.0, 0.0]);
+            p.insert("tail_2".into(), [-8.0, 0.0, 0.0]);
+        }
+        "sit" => {
+            p.insert("spine".into(), [-26.0, 0.0, 0.0]);
+            p.insert("neck".into(), [18.0, 0.0, 0.0]);
+            p.insert("leg_bl_upper".into(), [-68.0, 0.0, 0.0]);
+            p.insert("leg_bl_lower".into(), [78.0, 0.0, 0.0]);
+            p.insert("leg_br_upper".into(), [-68.0, 0.0, 0.0]);
+            p.insert("leg_br_lower".into(), [78.0, 0.0, 0.0]);
+            p.insert("tail_1".into(), [28.0, 0.0, 0.0]);
+        }
+        _ => {}
+    }
+    p
+}
+
+/// Resolve either explicit custom `bones` or a built-in template (`quadruped`, `arm`) into a
+/// validated, topologically sorted bone list with `bones[0]` as the unique root (`parent == None`).
+pub fn resolve_skeleton_bones(
+    template: Option<&str>,
+    size: f64,
+    build: f64,
+    custom_bones: &[SkeletonBoneSpec],
+) -> Result<Vec<SkeletonBoneSpec>> {
+    let raw = if !custom_bones.is_empty() {
+        custom_bones.to_vec()
+    } else {
+        match template
+            .unwrap_or("quadruped")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "quadruped" | "animal" | "fox" | "dog" | "wolf" | "cat" | "horse" => {
+                quadruped_template_bones(size, build)
+            }
+            "arm" | "robot_arm" | "manipulator" => robot_arm_template_bones(size, build),
+            other => {
+                return Err(EngineError::msg(format!(
+                    "unknown skeleton template `{other}`; expected `quadruped`, `arm`, or explicit `bones`"
+                )));
+            }
+        }
+    };
+    if raw.is_empty() || raw.len() > 64 {
+        return Err(EngineError::msg("skeleton requires between 1 and 64 bones"));
+    }
+
+    let mut name_to_raw: HashMap<String, usize> = HashMap::with_capacity(raw.len());
+    let mut root_count = 0usize;
+    for (i, b) in raw.iter().enumerate() {
+        let key = b.name.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Err(EngineError::msg(
+                "every skeleton bone requires a non-empty `name`",
+            ));
+        }
+        if name_to_raw.insert(key, i).is_some() {
+            return Err(EngineError::msg(format!(
+                "duplicate skeleton bone name `{}`",
+                b.name
+            )));
+        }
+        if b.parent.is_none() {
+            root_count += 1;
+        }
+    }
+    if root_count != 1 {
+        return Err(EngineError::msg(format!(
+            "skeleton must have exactly one root bone (`parent: null`), found {root_count}"
+        )));
+    }
+
+    // Topological sort so root is index 0 and every child appears after its parent.
+    let n = raw.len();
+    let mut parent_raw: Vec<Option<usize>> = Vec::with_capacity(n);
+    for b in &raw {
+        match &b.parent {
+            None => parent_raw.push(None),
+            Some(pname) => {
+                let key = pname.trim().to_ascii_lowercase();
+                let &pi = name_to_raw.get(&key).ok_or_else(|| {
+                    EngineError::msg(format!("unknown parent bone `{pname}` on `{}`", b.name))
+                })?;
+                parent_raw.push(Some(pi));
+            }
+        }
+    }
+    let mut state = vec![0u8; n];
+    let mut order = Vec::with_capacity(n);
+    fn visit(
+        i: usize,
+        parent_raw: &[Option<usize>],
+        state: &mut [u8],
+        order: &mut Vec<usize>,
+    ) -> Result<()> {
+        if state[i] == 2 {
+            return Ok(());
+        }
+        if state[i] == 1 {
+            return Err(EngineError::msg(
+                "cyclic parent dependency in skeleton bones",
+            ));
+        }
+        state[i] = 1;
+        if let Some(p) = parent_raw[i] {
+            visit(p, parent_raw, state, order)?;
+        }
+        state[i] = 2;
+        order.push(i);
+        Ok(())
+    }
+    for i in 0..n {
+        visit(i, &parent_raw, &mut state, &mut order)?;
+    }
+    Ok(order.into_iter().map(|i| raw[i].clone()).collect())
+}
+
+struct SkeletonRigArgs<'a> {
+    template: Option<&'a str>,
+    size: f64,
+    build: f64,
+    preset: Option<&'a str>,
+    custom_bones: &'a [SkeletonBoneSpec],
+    pose_overrides: &'a BTreeMap<String, [f64; 3]>,
+    keyframes_spec: &'a [HumanoidKeyframeSpec],
+    transform: &'a Trs,
+}
+
+/// Build an arbitrary hierarchical skinned articulated skeleton (`PartShape::Skeleton`) with rest
+/// pose + optional keyframed `"Action"` animation for glTF 2.0 export.
+fn build_skeleton_rig(
+    args: &SkeletonRigArgs<'_>,
+) -> Result<(MeshBuf, Vec<RigJoint>, Vec<RigKeyframe>)> {
+    let SkeletonRigArgs {
+        template,
+        size,
+        build,
+        preset,
+        custom_bones,
+        pose_overrides,
+        keyframes_spec,
+        transform,
+    } = *args;
+    let bones = resolve_skeleton_bones(template, size, build, custom_bones)?;
+    let n = bones.len();
+    let mut name_to_idx: HashMap<String, usize> = HashMap::with_capacity(n);
+    for (i, b) in bones.iter().enumerate() {
+        name_to_idx.insert(b.name.trim().to_ascii_lowercase(), i);
+    }
+
+    let mut parent_idx: Vec<Option<usize>> = Vec::with_capacity(n);
+    let mut bind_world: Vec<Vec3> = Vec::with_capacity(n);
+    for (i, b) in bones.iter().enumerate() {
+        let pi = b
+            .parent
+            .as_deref()
+            .and_then(|p| name_to_idx.get(&p.trim().to_ascii_lowercase()).copied());
+        let wp = match pi {
+            None => b.offset,
+            Some(p) => v_add(bind_world[p], b.offset),
+        };
+        parent_idx.push(pi);
+        bind_world.push(wp);
+        let _ = i;
+    }
+
+    let mut rest_pose = preset
+        .map(|pr| skeleton_preset_pose(template, pr))
+        .unwrap_or_default();
+    for (k, v) in pose_overrides {
+        rest_pose.insert(k.trim().to_ascii_lowercase(), *v);
+    }
+
+    let mut joints: Vec<RigJoint> = Vec::with_capacity(n);
+    for (idx, b) in bones.iter().enumerate() {
+        let pi = parent_idx[idx];
+        let local_t = match pi {
+            None => transform.point(bind_world[idx]),
+            Some(_) => [
+                b.offset[0] * transform.s[0],
+                b.offset[1] * transform.s[1],
+                b.offset[2] * transform.s[2],
+            ],
+        };
+        let key = b.name.trim().to_ascii_lowercase();
+        let pose_q = rest_pose
+            .get(&key)
+            .map_or([0.0, 0.0, 0.0, 1.0], |&deg| euler_deg_to_quat(deg));
+        let final_q = if idx == 0 {
+            quat_mul(transform.q, pose_q)
+        } else {
+            pose_q
+        };
+        let wb = transform.point(bind_world[idx]);
+        joints.push(RigJoint {
+            name: b.name.clone(),
+            parent: pi,
+            translation: [local_t[0] as f32, local_t[1] as f32, local_t[2] as f32],
+            rotation: [
+                final_q[0] as f32,
+                final_q[1] as f32,
+                final_q[2] as f32,
+                final_q[3] as f32,
+            ],
+            world_bind_pos: [wb[0] as f32, wb[1] as f32, wb[2] as f32],
+        });
+    }
+
+    // Build watertight skinned limb/body geometry in bind space.
+    let mut m = MeshBuf::new(true);
+    let segs = 12usize;
+    let s_avg = (transform.s[0].abs() + transform.s[1].abs() + transform.s[2].abs()) / 3.0;
+    for (idx, b) in bones.iter().enumerate() {
+        let j_u16 = idx as u16;
+        let origin = bind_world[idx];
+        let mut drew = false;
+        if let Some(rad3) = b.radii {
+            append_skinned_ellipsoid(
+                &mut m,
+                transform.point(origin),
+                [
+                    (rad3[0].abs() * transform.s[0].abs()).max(1e-4),
+                    (rad3[1].abs() * transform.s[1].abs()).max(1e-4),
+                    (rad3[2].abs() * transform.s[2].abs()).max(1e-4),
+                ],
+                j_u16,
+                segs,
+            );
+            drew = true;
+        }
+        if let Some(tip) = b.tip {
+            let r0 = (b.radius.unwrap_or(0.045) * s_avg).max(1e-4);
+            let r1 = (b.radius_end.unwrap_or(b.radius.unwrap_or(0.045) * 0.8) * s_avg).max(1e-4);
+            append_skinned_limb(
+                &mut m,
+                transform.point(origin),
+                transform.point(v_add(origin, tip)),
+                r0,
+                r1,
+                j_u16,
+                segs,
+            );
+            drew = true;
+        }
+        for ex in &b.extras {
+            match ex.kind.trim().to_ascii_lowercase().as_str() {
+                "ellipsoid" | "sphere" => {
+                    let rad3 = ex.radii.unwrap_or_else(|| {
+                        let rr = ex.radius.unwrap_or(0.03);
+                        [rr, rr, rr]
+                    });
+                    append_skinned_ellipsoid(
+                        &mut m,
+                        transform.point(v_add(origin, ex.a)),
+                        [
+                            (rad3[0].abs() * transform.s[0].abs()).max(1e-4),
+                            (rad3[1].abs() * transform.s[1].abs()).max(1e-4),
+                            (rad3[2].abs() * transform.s[2].abs()).max(1e-4),
+                        ],
+                        j_u16,
+                        segs,
+                    );
+                    drew = true;
+                }
+                _ => {
+                    if let Some(eb) = ex.b {
+                        let r0 = (ex.radius.unwrap_or(0.03) * s_avg).max(1e-4);
+                        let r1 = (ex.radius_end.unwrap_or(ex.radius.unwrap_or(0.03) * 0.7) * s_avg)
+                            .max(1e-4);
+                        append_skinned_limb(
+                            &mut m,
+                            transform.point(v_add(origin, ex.a)),
+                            transform.point(v_add(origin, eb)),
+                            r0,
+                            r1,
+                            j_u16,
+                            segs,
+                        );
+                        drew = true;
+                    }
+                }
+            }
+        }
+        if !drew {
+            // Minimal custom bone without `tip`/`radii`: connect to first child or place joint sphere.
+            let first_child = parent_idx
+                .iter()
+                .enumerate()
+                .find_map(|(ci, &p)| (p == Some(idx)).then_some(ci));
+            let r0 = (b.radius.unwrap_or(0.045) * s_avg).max(1e-4);
+            if let Some(ci) = first_child
+                && v_len(v_sub(bind_world[ci], origin)) > 1e-4
+            {
+                let r1 =
+                    (b.radius_end.unwrap_or(b.radius.unwrap_or(0.045) * 0.85) * s_avg).max(1e-4);
+                append_skinned_limb(
+                    &mut m,
+                    transform.point(origin),
+                    transform.point(bind_world[ci]),
+                    r0,
+                    r1,
+                    j_u16,
+                    segs,
+                );
+            } else {
+                append_skinned_ellipsoid(
+                    &mut m,
+                    transform.point(origin),
+                    [r0, r0, r0],
+                    j_u16,
+                    segs,
+                );
+            }
+        }
+    }
+
+    let mut keyframes = Vec::new();
+    if !keyframes_spec.is_empty() {
+        let mut sorted: Vec<&HumanoidKeyframeSpec> = keyframes_spec.iter().collect();
+        sorted.sort_by(|a, b| a.time.total_cmp(&b.time));
+        for kf in sorted {
+            let mut kpose = kf
+                .preset
+                .as_deref()
+                .map(|pr| skeleton_preset_pose(template, pr))
+                .unwrap_or_default();
+            for (k, v) in &kf.pose {
+                kpose.insert(k.trim().to_ascii_lowercase(), *v);
+            }
+            let mut rotations = BTreeMap::new();
+            for (idx, b) in bones.iter().enumerate() {
+                let key = b.name.trim().to_ascii_lowercase();
+                let q = kpose
+                    .get(&key)
+                    .or_else(|| rest_pose.get(&key))
+                    .map_or([0.0, 0.0, 0.0, 1.0], |&deg| euler_deg_to_quat(deg));
+                let fq = if idx == 0 {
+                    quat_mul(transform.q, q)
+                } else {
+                    q
+                };
+                rotations.insert(
+                    idx,
+                    [fq[0] as f32, fq[1] as f32, fq[2] as f32, fq[3] as f32],
+                );
+            }
+            let root_translation = kf.root_pos.map(|rp| {
+                let base = joints[0].translation;
+                [
+                    base[0] + rp[0] as f32,
+                    base[1] + rp[1] as f32,
+                    base[2] + rp[2] as f32,
+                ]
+            });
+            keyframes.push(RigKeyframe {
+                time: kf.time.max(0.0) as f32,
+                root_translation,
+                rotations,
+            });
+        }
+    }
+
+    Ok((m, joints, keyframes))
+}
+
+// ---------------------------------------------------------------------------
 // Scene compilation with topological Gauge-Invariant Contact-Graph placement
 // ---------------------------------------------------------------------------
 
@@ -2387,7 +3189,7 @@ pub fn compile_scene(spec: &SynthSceneSpec) -> Result<CompiledScene> {
             } => {
                 if !rig_joints.is_empty() {
                     return Err(EngineError::msg(
-                        "a single synth `.glb` supports at most one articulated `humanoid` rig; synthesize multiple actors as separate `.glb` files",
+                        "a single synth `.glb` supports at most one articulated rig; synthesize multiple actors as separate `.glb` files",
                     ));
                 }
                 let (hbuf, joints, kfs) = build_humanoid_rig(
@@ -2402,10 +3204,41 @@ pub fn compile_scene(spec: &SynthSceneSpec) -> Result<CompiledScene> {
                 rig_keyframes = kfs;
                 hbuf
             }
+            PartShape::Skeleton {
+                template,
+                size,
+                build,
+                preset,
+                bones,
+                pose,
+                keyframes,
+            } => {
+                if !rig_joints.is_empty() {
+                    return Err(EngineError::msg(
+                        "a single synth `.glb` supports at most one articulated rig; synthesize multiple actors as separate `.glb` files",
+                    ));
+                }
+                let (sbuf, joints, kfs) = build_skeleton_rig(&SkeletonRigArgs {
+                    template: template.as_deref(),
+                    size: size.unwrap_or(1.0),
+                    build: build.unwrap_or(1.0),
+                    preset: preset.as_deref(),
+                    custom_bones: bones,
+                    pose_overrides: pose,
+                    keyframes_spec: keyframes,
+                    transform: &trs,
+                })?;
+                rig_joints = joints;
+                rig_keyframes = kfs;
+                sbuf
+            }
         };
 
-        let is_humanoid = matches!(pspec.shape, PartShape::Humanoid { .. });
-        if !is_humanoid {
+        let is_rigged = matches!(
+            pspec.shape,
+            PartShape::Humanoid { .. } | PartShape::Skeleton { .. }
+        );
+        if !is_rigged {
             transform_mesh_in_place(&mut buf, &trs);
         }
 
@@ -2457,7 +3290,7 @@ pub fn compile_scene(spec: &SynthSceneSpec) -> Result<CompiledScene> {
                     p[1] += shift[1] as f32;
                     p[2] += shift[2] as f32;
                 }
-                if is_humanoid {
+                if is_rigged {
                     if let Some(root) = rig_joints.first_mut() {
                         root.translation[0] += shift[0] as f32;
                         root.translation[1] += shift[1] as f32;

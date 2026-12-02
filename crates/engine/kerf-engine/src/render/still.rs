@@ -348,6 +348,10 @@ pub struct MultipassBundleSpec<'a> {
     /// When `Some(at)`, renders a 1-frame still bundle at `at`; otherwise renders `frame_count`
     /// frames starting at `Time::ZERO` spaced by `1 / fps`.
     pub still_at: Option<Time>,
+    /// When `true` and the sequence contains 2D/media footage alongside 3D `gen=mesh` clips,
+    /// also packs a `"bg"` pass rendered with `gen=mesh` clips stripped so `wan-vace` can run
+    /// RG-decoupled 3D-masked background-preserving editing directly from one `.kpb` bundle.
+    pub include_clean_bg: bool,
 }
 
 fn resample_cover_rgb8(
@@ -359,6 +363,31 @@ fn resample_cover_rgb8(
     nearest: bool,
     out: &mut Vec<u8>,
 ) {
+    use rayon::prelude::*;
+
+    let dst_len = dw * dh * 3;
+    let base_off = out.len();
+    out.resize(base_off + dst_len, 0);
+    let dst = &mut out[base_off..base_off + dst_len];
+
+    // Exact-size fast path: drop alpha directly with zero resampling math.
+    if sw == dw && sh == dh && rgba.len() >= sw * sh * 4 {
+        dst.par_chunks_mut(dw * 3).enumerate().for_each(|(y, row)| {
+            let src_row = &rgba[y * sw * 4..(y + 1) * sw * 4];
+            for (d_px, s_px) in row
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(src_row.as_chunks::<4>().0.iter())
+            {
+                d_px[0] = s_px[0];
+                d_px[1] = s_px[1];
+                d_px[2] = s_px[2];
+            }
+        });
+        return;
+    }
+
     let scale = (dw as f64 / sw.max(1) as f64).max(dh as f64 / sh.max(1) as f64);
     let scaled_w = sw as f64 * scale;
     let scaled_h = sh as f64 * scale;
@@ -367,49 +396,50 @@ fn resample_cover_rgb8(
     let inv = 1.0 / scale.max(1e-9);
     let max_x = sw.saturating_sub(1);
     let max_y = sh.saturating_sub(1);
-    for dy in 0..dh {
-        let sy = ((dy as f64 + 0.5 + oy) * inv - 0.5).clamp(0.0, max_y as f64);
-        if nearest {
-            let iy = sy.round() as usize;
-            for dx in 0..dw {
-                let sx = ((dx as f64 + 0.5 + ox) * inv - 0.5).clamp(0.0, max_x as f64);
-                let ix = sx.round() as usize;
-                let base = (iy * sw + ix) * 4;
-                if base + 2 < rgba.len() {
-                    out.push(rgba[base]);
-                    out.push(rgba[base + 1]);
-                    out.push(rgba[base + 2]);
-                } else {
-                    out.extend_from_slice(&[0, 0, 0]);
+
+    dst.par_chunks_mut(dw * 3)
+        .enumerate()
+        .for_each(|(dy, row)| {
+            let sy = ((dy as f64 + 0.5 + oy) * inv - 0.5).clamp(0.0, max_y as f64);
+            if nearest {
+                let iy = sy.round() as usize;
+                for (dx, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    let sx = ((dx as f64 + 0.5 + ox) * inv - 0.5).clamp(0.0, max_x as f64);
+                    let ix = sx.round() as usize;
+                    let base = (iy * sw + ix) * 4;
+                    if base + 2 < rgba.len() {
+                        px[0] = rgba[base];
+                        px[1] = rgba[base + 1];
+                        px[2] = rgba[base + 2];
+                    }
+                }
+            } else {
+                let y0 = (sy.floor() as usize).min(max_y);
+                let y1 = (y0 + 1).min(max_y);
+                let fy = sy - y0 as f64;
+                for (dx, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    let sx = ((dx as f64 + 0.5 + ox) * inv - 0.5).clamp(0.0, max_x as f64);
+                    let x0 = (sx.floor() as usize).min(max_x);
+                    let x1 = (x0 + 1).min(max_x);
+                    let fx = sx - x0 as f64;
+                    let w00 = (1.0 - fx) * (1.0 - fy);
+                    let w10 = fx * (1.0 - fy);
+                    let w01 = (1.0 - fx) * fy;
+                    let w11 = fx * fy;
+                    let i00 = (y0 * sw + x0) * 4;
+                    let i10 = (y0 * sw + x1) * 4;
+                    let i01 = (y1 * sw + x0) * 4;
+                    let i11 = (y1 * sw + x1) * 4;
+                    for c in 0..3 {
+                        let v = w00 * f64::from(rgba[i00 + c])
+                            + w10 * f64::from(rgba[i10 + c])
+                            + w01 * f64::from(rgba[i01 + c])
+                            + w11 * f64::from(rgba[i11 + c]);
+                        px[c] = v.round().clamp(0.0, 255.0) as u8;
+                    }
                 }
             }
-        } else {
-            let y0 = (sy.floor() as usize).min(max_y);
-            let y1 = (y0 + 1).min(max_y);
-            let fy = sy - y0 as f64;
-            for dx in 0..dw {
-                let sx = ((dx as f64 + 0.5 + ox) * inv - 0.5).clamp(0.0, max_x as f64);
-                let x0 = (sx.floor() as usize).min(max_x);
-                let x1 = (x0 + 1).min(max_x);
-                let fx = sx - x0 as f64;
-                let w00 = (1.0 - fx) * (1.0 - fy);
-                let w10 = fx * (1.0 - fy);
-                let w01 = (1.0 - fx) * fy;
-                let w11 = fx * fy;
-                let i00 = (y0 * sw + x0) * 4;
-                let i10 = (y0 * sw + x1) * 4;
-                let i01 = (y1 * sw + x0) * 4;
-                let i11 = (y1 * sw + x1) * 4;
-                for c in 0..3 {
-                    let v = w00 * f64::from(rgba[i00 + c])
-                        + w10 * f64::from(rgba[i10 + c])
-                        + w01 * f64::from(rgba[i01 + c])
-                        + w11 * f64::from(rgba[i11 + c]);
-                    out.push(v.round().clamp(0.0, 255.0) as u8);
-                }
-            }
-        }
-    }
+        });
 }
 
 fn resample_cover_grey16(
@@ -420,6 +450,19 @@ fn resample_cover_grey16(
     dh: usize,
     out: &mut Vec<u8>,
 ) {
+    use rayon::prelude::*;
+
+    let dst_len = dw * dh * 2;
+    let base_off = out.len();
+    out.resize(base_off + dst_len, 0);
+    let dst = &mut out[base_off..base_off + dst_len];
+
+    // Exact-size fast path: direct memcpy of 16-bit LE depth frame.
+    if sw == dw && sh == dh && grey16_le.len() >= dst_len {
+        dst.copy_from_slice(&grey16_le[..dst_len]);
+        return;
+    }
+
     let scale = (dw as f64 / sw.max(1) as f64).max(dh as f64 / sh.max(1) as f64);
     let scaled_w = sw as f64 * scale;
     let scaled_h = sh as f64 * scale;
@@ -436,24 +479,78 @@ fn resample_cover_grey16(
             0.0
         }
     };
-    for dy in 0..dh {
-        let sy = ((dy as f64 + 0.5 + oy) * inv - 0.5).clamp(0.0, max_y as f64);
-        let y0 = (sy.floor() as usize).min(max_y);
-        let y1 = (y0 + 1).min(max_y);
-        let fy = sy - y0 as f64;
-        for dx in 0..dw {
-            let sx = ((dx as f64 + 0.5 + ox) * inv - 0.5).clamp(0.0, max_x as f64);
-            let x0 = (sx.floor() as usize).min(max_x);
-            let x1 = (x0 + 1).min(max_x);
-            let fx = sx - x0 as f64;
-            let v = (1.0 - fx) * (1.0 - fy) * sample(x0, y0)
-                + fx * (1.0 - fy) * sample(x1, y0)
-                + (1.0 - fx) * fy * sample(x0, y1)
-                + fx * fy * sample(x1, y1);
-            let u = v.round().clamp(0.0, 65535.0) as u16;
-            out.extend_from_slice(&u.to_le_bytes());
+    dst.par_chunks_mut(dw * 2)
+        .enumerate()
+        .for_each(|(dy, row)| {
+            let sy = ((dy as f64 + 0.5 + oy) * inv - 0.5).clamp(0.0, max_y as f64);
+            let y0 = (sy.floor() as usize).min(max_y);
+            let y1 = (y0 + 1).min(max_y);
+            let fy = sy - y0 as f64;
+            for (dx, slot) in row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let sx = ((dx as f64 + 0.5 + ox) * inv - 0.5).clamp(0.0, max_x as f64);
+                let x0 = (sx.floor() as usize).min(max_x);
+                let x1 = (x0 + 1).min(max_x);
+                let fx = sx - x0 as f64;
+                let v = (1.0 - fx) * (1.0 - fy) * sample(x0, y0)
+                    + fx * (1.0 - fy) * sample(x1, y0)
+                    + (1.0 - fx) * fy * sample(x0, y1)
+                    + fx * fy * sample(x1, y1);
+                let u = v.round().clamp(0.0, 65535.0) as u16;
+                slot.copy_from_slice(&u.to_le_bytes());
+            }
+        });
+}
+
+/// Build a lightweight 3D-only projection of `project` for sequence `seq_id` by replacing
+/// `Content::Media` clips with a zero-decode neutral solid clip of identical span. This avoids
+/// opening & decoding 1080p/4K H.264 background video when rendering pure-3D passes (`clay`,
+/// `depth`, `normals`, `ids`, `motion`) while keeping `Pass::Clay` gray backing identical.
+fn project_zero_decode_for_3d(project: &Project, seq_id: &str) -> Project {
+    let mut clone = project.clone();
+    if let Some(seq) = clone.sequences.iter_mut().find(|s| s.id.as_str() == seq_id) {
+        for track in &mut seq.tracks {
+            for clip in &mut track.clips {
+                if matches!(clip.content, kerf_model::Content::Media { .. }) {
+                    let mut params = std::collections::BTreeMap::new();
+                    params.insert(
+                        "color".to_owned(),
+                        kerf_model::Param::Static(kerf_model::Value::Color(kerf_model::Rgba::rgb(
+                            68, 68, 68,
+                        ))),
+                    );
+                    clip.content = kerf_model::Content::Generator {
+                        fx: kerf_model::Id::new("solid").expect("valid solid id"),
+                        version: 1,
+                        params,
+                    };
+                }
+            }
         }
     }
+    clone
+}
+
+/// Build a clean-background projection of `project` by stripping `gen=mesh` clips on `seq_id`
+/// so `"bg"` (`Pass::Picture`) renders untouched original footage without 3D proxies drawn on top.
+fn project_clean_bg_without_3d(project: &Project, seq_id: &str) -> Option<Project> {
+    let seq = project.sequences.iter().find(|s| s.id.as_str() == seq_id)?;
+    let has_media = seq.tracks.iter().any(|t| {
+        t.clips
+            .iter()
+            .any(|c| matches!(c.content, kerf_model::Content::Media { .. }))
+    });
+    if !has_media {
+        return None;
+    }
+    let mut clone = project.clone();
+    if let Some(s) = clone.sequences.iter_mut().find(|s| s.id.as_str() == seq_id) {
+        for track in &mut s.tracks {
+            track.clips.retain(|c| {
+                !matches!(&c.content, kerf_model::Content::Generator { fx, .. } if fx == "mesh")
+            });
+        }
+    }
+    Some(clone)
 }
 
 /// Render all requested passes (`clay`, `depth`, `normals`, `ids`, `motion`, ...) in ONE shared
@@ -475,6 +572,7 @@ pub fn write_multipass_bundle(
     }
     let started = Instant::now();
     let seq = crate::program::program_sequence(project, spec.sequence)?;
+    let seq_id = seq.id.as_str();
     let target_w = spec.size.0.max(16) & !1;
     let target_h = spec.size.1.max(16) & !1;
     let fps = spec.fps.max(1);
@@ -487,11 +585,15 @@ pub fn write_multipass_bundle(
         .max(f64::from(target_h) / f64::from(seq.height.max(1)))
         .min(1.0);
 
+    let wants_picture = spec.passes.iter().any(|&(_, p)| p == Pass::Picture);
+    let zero_decode_proj = (!wants_picture).then(|| project_zero_decode_for_3d(project, seq_id));
+    let render_proj = zero_decode_proj.as_ref().unwrap_or(project);
+
     let options: Vec<ComposeOptions> = spec
         .passes
         .iter()
         .map(|&(_, pass)| ComposeOptions {
-            sequence: Some(seq.id.to_string()),
+            sequence: Some(seq_id.to_owned()),
             pass,
             hard_edges: pass == Pass::Ids,
             captions: false,
@@ -506,7 +608,7 @@ pub fn write_multipass_bundle(
             _ => PassOutput::Rgba8,
         })
         .collect();
-    let compositors = Compositor::passes(project, Catalog::builtin(), &options)?;
+    let compositors = Compositor::passes(render_proj, Catalog::builtin(), &options)?;
     let comp_refs: Vec<&Compositor> = compositors.iter().collect();
 
     let dw = target_w as usize;
@@ -523,6 +625,28 @@ pub fn write_multipass_bundle(
             Vec::with_capacity(count * dw * dh * bpp)
         })
         .collect();
+
+    let bg_comp = if spec.include_clean_bg
+        && !spec.passes.iter().any(|&(name, _)| name == "bg")
+        && let Some(bg_proj) = project_clean_bg_without_3d(project, seq_id)
+    {
+        Compositor::new(
+            &bg_proj,
+            Catalog::builtin(),
+            &ComposeOptions {
+                sequence: Some(seq_id.to_owned()),
+                pass: Pass::Picture,
+                captions: false,
+                ..ComposeOptions::default()
+            },
+        )
+        .ok()
+    } else {
+        None
+    };
+    let mut bg_buf: Option<Vec<u8>> = bg_comp
+        .as_ref()
+        .map(|_| Vec::with_capacity(count * dw * dh * 3));
 
     let dur_secs = seq.duration().seconds().max(0.0);
     let step_secs = 1.0 / f64::from(fps);
@@ -546,6 +670,31 @@ pub fn write_multipass_bundle(
                 _ => resample_cover_rgb8(&fr.rgba, sw, sh, dw, dh, pass == Pass::Ids, dst),
             }
         }
+        if let (Some(bgc), Some(dst)) = (&bg_comp, &mut bg_buf) {
+            let fr = bgc.frame(at, scale);
+            resample_cover_rgb8(
+                &fr.rgba,
+                fr.width.max(1) as usize,
+                fr.height.max(1) as usize,
+                dw,
+                dh,
+                false,
+                dst,
+            );
+        }
+    }
+
+    let mut final_entries: Vec<(String, u8, u8, Vec<u8>)> =
+        Vec::with_capacity(spec.passes.len() + 1);
+    for ((&(name, _), out_fmt), buf) in spec.passes.iter().zip(&outputs).zip(buffers) {
+        let (channels, bpc): (u8, u8) = match out_fmt {
+            PassOutput::Grey16 => (1, 2),
+            _ => (3, 1),
+        };
+        final_entries.push((name.to_owned(), channels, bpc, buf));
+    }
+    if let Some(bg) = bg_buf {
+        final_entries.push(("bg".to_owned(), 3, 1, bg));
     }
 
     if let Some(parent) = out_path.parent()
@@ -560,20 +709,16 @@ pub fn write_multipass_bundle(
     w.write_all(&target_h.to_le_bytes())?;
     w.write_all(&(count as u32).to_le_bytes())?;
     w.write_all(&fps.to_le_bytes())?;
-    w.write_all(&(spec.passes.len() as u32).to_le_bytes())?;
-    for ((&(name, _), out_fmt), buf) in spec.passes.iter().zip(&outputs).zip(&buffers) {
+    w.write_all(&(final_entries.len() as u32).to_le_bytes())?;
+    for (name, channels, bpc, buf) in &final_entries {
         let nb = name.as_bytes();
         let nlen = nb.len().min(255) as u8;
-        let (channels, bpc): (u8, u8) = match out_fmt {
-            PassOutput::Grey16 => (1, 2),
-            _ => (3, 1),
-        };
         w.write_all(&[nlen])?;
         w.write_all(&nb[..nlen as usize])?;
-        w.write_all(&[channels, bpc])?;
+        w.write_all(&[*channels, *bpc])?;
         w.write_all(&(buf.len() as u64).to_le_bytes())?;
     }
-    for buf in &buffers {
+    for (_, _, _, buf) in &final_entries {
         w.write_all(buf)?;
     }
     w.flush()?;
@@ -583,7 +728,7 @@ pub fn write_multipass_bundle(
         height: target_h,
         frames: count as u32,
         fps,
-        passes: spec.passes.iter().map(|&(n, _)| n.to_owned()).collect(),
+        passes: final_entries.into_iter().map(|(n, _, _, _)| n).collect(),
         bytes,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
@@ -755,6 +900,7 @@ mod tests {
                 fps: 16,
                 frame_count: 5,
                 still_at: None,
+                include_clean_bg: false,
             },
             &out_kpb,
         )
@@ -788,5 +934,40 @@ mod tests {
             max_d > min_nonzero && max_d > 500,
             "16-bit depth must carry real varying 3D geometry depth (min_nz={min_nonzero}, max={max_d})"
         );
+
+        // Verify zero-decode 3D projection replaces `Content::Media` with neutral solid without
+        // touching `gen=mesh@1`, while `project_clean_bg_without_3d` strips `gen=mesh@1` clips.
+        let doc_with_media = concat!(
+            "kerf 1\n",
+            "project name=\"kpb_bg_proj\"\n",
+            "media m1 path=\"clip.mp4\" rate=16 dur=8f video=320x192\n",
+            "sequence s1 rate=16 size=320x192\n",
+            "  track V1 video\n",
+            "    clip bg media=m1 src=0f at=0f dur=8f\n",
+            "  track V2 video\n",
+            "    clip c1 gen=mesh@1 at=0f dur=8f\n",
+            "      set kind=box height=0.6 z=2.0\n",
+        );
+        let proj_m = kerf_lang::parse_document(doc_with_media, Catalog::builtin())
+            .expect("valid media+mesh doc")
+            .project;
+        let zero_dec = project_zero_decode_for_3d(&proj_m, "s1");
+        assert!(
+            zero_dec.sequences[0].tracks[0]
+                .clips
+                .iter()
+                .all(|c| !matches!(c.content, kerf_model::Content::Media { .. })),
+            "zero-decode 3D projection must replace Media clips with zero-decode solids"
+        );
+        assert_eq!(zero_dec.sequences[0].tracks[1].clips.len(), 1);
+
+        let clean_bg = project_clean_bg_without_3d(&proj_m, "s1").expect("has media");
+        assert_eq!(clean_bg.sequences[0].tracks[0].clips.len(), 1);
+        assert!(
+            clean_bg.sequences[0].tracks[1].clips.is_empty(),
+            "clean BG projection must strip gen=mesh clips so untouched background renders cleanly"
+        );
+        // Synthetic mesh-only project without media yields None for clean BG projection.
+        assert!(project_clean_bg_without_3d(&project, "s1").is_none());
     }
 }
