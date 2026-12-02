@@ -96,15 +96,20 @@ the conversation, and make it. Then look at the take, and change one thing for t
   sequence as a timeline file another editor opens instead, `otio` for DaVinci \
   Resolve and Premiere Pro or `fcpxml` for Final Cut Pro and DaVinci Resolve, \
   and answers with `notCarried`, what that file leaves out: say it to the person.
-- `synth` is Kerf's built-in zero-model 3D geometry & rig synthesis layer: pass `parts` \
-  (`box`/`bevel`, `sphere`, `cylinder`, `capsule`, `torus`, 2D polygon `extrude`, `lathe`, \
-  `loft`, non-flat `heightfield`/stairs/ramps, Smooth-CSG `sdf`, raw `mesh`, or 17-joint \
-  skinned `humanoid` rigs with pose presets, joint angles, and keyframed animations) with \
-  declarative gauge-invariant `contact` (`on`/`against`) and projective `place` (`box` + \
-  `groundY`) to compile a `.glb` inside the project and get a ready-to-run `edit` script. \
-  Pass `fit` for 7-DoF rigid Reynolds-Transport adjoint fitting (`x, y, z, scale, rotate_x, \
-  rotate_y, rotation`) or `fitPose` for 20-DoF articulated humanoid pose fitting directly \
-  from a matte.
+- `synth` is Kerf's built-in zero-model 3D/4D geometry, fitting, tracking, pass-bundle, and \
+  neural-preview tool: pass `parts` (`box`/`bevel`, `sphere`, `cylinder`, `capsule`, `torus`, \
+  2D polygon `extrude`, `lathe`, `loft`, non-flat `heightfield`/stairs/ramps, Smooth-CSG `sdf`, \
+  raw `mesh`, 17-joint `humanoid` rigs, or universal `skeleton` rigs — `quadruped`, `arm`, or \
+  custom `bones` trees) with gauge-invariant `contact` (`on`/`against`) and projective `place` \
+  (`box` + `groundY`) to compile a `.glb` inside the project and get a ready-to-run `edit` \
+  script. Pass `fit` for 7-DoF rigid or 4D Euler-Lagrange trajectory adjoint fitting (moving-camera \
+  homography separation + interior flow automatic), `fitPose` for universal N-DoF articulated \
+  fitting (`humanoid`/`quadruped`/`arm`/custom `bones`, static or 4D animated `.glb`), `bundle` \
+  to render a single-batch lossless `.kpb` G-buffer bundle (16-bit depth + optional untouched \
+  `includeBg` + PGL(3) `cleanPlate` erasure mask, zero FFmpeg), `trackCamera` for zero-model \
+  GRIC-selected SO(3)/SE(3) moving-camera tracking (`gen=camera@1` keyframes), or `preview` (in \
+  `auto` mode) for sub-second `POST /v1/preview` neural lookdev (1-frame still or short clip \
+  with Keep BG / Clean Plate / cached homotopy warm-start, returned inline).
 
 Reusable presets are portable .kerfpreset files. `look` with `presets: true` \
 lists project presets: the shared `presets/` library first, then \
@@ -167,12 +172,13 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
              pauses, loudest moments, sound onsets, tempo, and with `transcript` what \
              is said (`words` times each word), and with `facts` what the camera does in \
              each shot and how loud it is. `contrast`: titles and captions too faint to read. \
-             `sheet`: a contact sheet of a range. `loudness`: how loud the sequence \
-             plays, by R128. `cuts`: whether each cut of its sound is in a pause or \
-             goes through a word or a sound, and the pauses and repeated words it \
-             still plays. \
+             `sheet`: a contact sheet of a range (with optional `pass` on a sequence). \
+             `loudness`: how loud the sequence plays, by R128. `cuts`: whether each cut \
+             of its sound is in a pause or goes through a word or a sound, and the pauses \
+             and repeated words it still plays. \
              `at`: frames, as source frames of `media` or program frames of the \
-             sequence. `transcript` without `media`: what the sequence says. \
+             sequence (with optional `pass`: `clay`/`depth`/`relative`/`normals`/`motion`/`ids` \
+             to inspect 3D G-buffers directly). `transcript` without `media`: what the sequence says. \
              `track`: where a point, a surface, an object, or the camera goes, as keyframes. \
              `proposal`: the same, as a pending proposal would make the project.",
             input_schema::<LookInput>(),
@@ -213,17 +219,17 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
             },
         ),
         "synth" => (
-            "Zero-model built-in 3D geometry, Smooth-CSG SDF, and parametric 17-joint humanoid rig \
-             synthesis layer. Compiles declarative `parts` (box/bevel, sphere, cylinder, capsule, \
-             torus, 2D polygon `extrude`, `lathe`, `loft`, non-flat `heightfield`/stairs/ramps, \
-             watertight Marching-Tetrahedra Smooth-CSG `sdf`, raw `mesh`, and skinned `humanoid` \
-             rigs with pose presets, arbitrary joint angles, and keyframed animations) directly to \
-             a `.glb` inside the project with declarative gauge-invariant `contact` (`on`/`against`) \
-             and projective `place` (`box` + `groundY`), returning a ready-to-run `edit` script for \
-             Kerf's GPU multi-pass renderer (`clay`/`depth`/`normals`/`ids`/`motion`). Also runs \
-             Reynolds-Transport boundary-integral adjoint inverse fitting: `fit` (7-DoF rigid pose \
-             including pitch/roll) and `fitPose` (20-DoF articulated humanoid pose from a matte, \
-             exporting the fitted rigged `.glb`).",
+            "Zero-model built-in 3D/4D geometry, Smooth-CSG SDF, universal articulated rig, \
+             Reynolds adjoint fitting, GRIC camera tracking, lossless `.kpb` pass-bundle, and \
+             fast neural preview tool. Compiles declarative `parts` (box/bevel, sphere, cylinder, \
+             capsule, torus, `extrude`, `lathe`, `loft`, `heightfield`/stairs/ramps, Smooth-CSG \
+             `sdf`, raw `mesh`, 17-joint `humanoid`, or universal `skeleton`: `quadruped`/`arm`/custom \
+             `bones`) to a `.glb` with `contact` (`on`/`against`) and projective `place` (`box` + \
+             `groundY`). Runs 7-DoF/4D rigid `fit`, universal N-DoF articulated `fitPose` (static \
+             or animated `.glb`), zero-model GRIC SO(3)/SE(3) `trackCamera` (`gen=camera@1` \
+             keyframes), single-batch lossless `.kpb` `bundle` (16-bit depth + `includeBg` + \
+             PGL(3) `cleanPlate` erasure mask), and (in `auto` mode) sub-second `preview` via \
+             `POST /v1/preview` returning inline frame(s) and telemetry.",
             input_schema::<SynthInput>(),
             ToolAnnotations {
                 read_only_hint: Some(false),
@@ -275,6 +281,12 @@ fn as_written(schema: &mut Schema) {
 /// field's description; the schema does not list it.
 fn true_or_object(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": ["boolean", "object"]})
+}
+
+/// OpenAI-compatible array-of-objects schema for polymorphic JSON lists (`parts`, `bones`),
+/// avoiding `schemars`'s boolean `"items": true` subschema for `Vec<serde_json::Value>`.
+fn object_array(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "array", "items": {"type": "object"}})
 }
 
 // On a type that derives `JsonSchema`, a doc comment is what an agent is shown: on a field,
@@ -345,6 +357,9 @@ pub(super) struct LookInput {
     /// Frame width in pixels (default 960; 320 for each frame of a sheet).
     #[schemars(range(min = 64, max = 1920))]
     pub(super) width: Option<u32>,
+    /// With `at` or `sheet` on a sequence (not with `media` or `scopes`): draw this compositor pass instead of `picture` — `clay` (studio-shaded 3D geometry), `depth`, `relative`, `normals`, `motion`, or `ids`.
+    #[schemars(extend("enum" = ["picture", "clay", "depth", "relative", "normals", "motion", "ids"]))]
+    pub(super) pass: Option<String>,
     #[schemars(description = SEQUENCE)]
     pub(super) sequence: Option<String>,
     #[schemars(description = PROPOSAL)]
@@ -774,11 +789,14 @@ pub(super) struct RenderInput {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(crate) struct SynthPlaceInput {
+    /// 2D bounding box `[x0, y0, x1, y1]` in normalized `0..=1` frame coordinates.
     #[serde(rename = "box")]
     #[schemars(with = "Vec<f64>")]
     pub(crate) bbox: [f64; 4],
+    /// Ground-plane Y coordinate in frame heights (auto-estimated from horizon when omitted).
     #[serde(rename = "groundY")]
     pub(crate) ground_y: Option<f64>,
+    /// Initial yaw rotation in degrees around +Y (default `0`).
     #[serde(rename = "rotateY")]
     pub(crate) rotate_y: Option<f64>,
 }
@@ -790,24 +808,35 @@ pub(crate) struct SynthPlaceInput {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(crate) struct SynthFitInput {
+    /// `gen=mesh@1` clip id in the sequence to fit.
     pub(crate) clip: String,
+    /// Optional matte media id or project-relative matte video path (alternative to `box`).
     pub(crate) matte: Option<String>,
+    /// Direct raw-video bounding box `[x0, y0, x1, y1]` in normalized `0..=1` coordinates (zero-model GrabCut + motion carving).
     #[serde(rename = "box")]
     #[schemars(with = "Option<Vec<f64>>")]
     pub(crate) bbox: Option<[f64; 4]>,
+    /// Optional `[x, y]` foreground seed points (`0..=1`) refining `box`.
     #[serde(default)]
     #[schemars(with = "Vec<Vec<f64>>")]
     pub(crate) inside: Vec<[f64; 2]>,
+    /// Optional `[x, y]` background exclusion points (`0..=1`) refining `box`.
     #[serde(default)]
     #[schemars(with = "Vec<Vec<f64>>")]
     pub(crate) outside: Vec<[f64; 2]>,
+    /// Single-frame position to fit (`0f`, `1.2s`, timecode, or anchor).
     pub(crate) at: Option<String>,
+    /// Range start for 4D keyframed trajectory fitting.
     pub(crate) from: Option<String>,
+    /// Range end for 4D keyframed trajectory fitting.
     pub(crate) to: Option<String>,
+    /// Number of 4D trajectory keyframes across `from`–`to` (`1..=16`; defaults to `5` for ranges, `1` for stills).
     #[schemars(range(min = 1, max = 16))]
     pub(crate) keyframes: Option<usize>,
+    /// Allow pitch/roll (`rotate_x`, `rotation`) in addition to translation/scale/yaw (default `true`).
     #[serde(rename = "allowTiltRoll")]
     pub(crate) allow_tilt_roll: Option<bool>,
+    /// Maximum adjoint solver iterations (`5..=160`, default `45`).
     #[schemars(range(min = 5, max = 160))]
     pub(crate) iterations: Option<usize>,
 }
@@ -820,35 +849,52 @@ pub(crate) struct SynthFitInput {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(crate) struct SynthFitPoseInput {
+    /// Optional matte media id or project-relative matte video path (alternative to `box`).
     pub(crate) matte: Option<String>,
+    /// Direct raw-video bounding box `[x0, y0, x1, y1]` in normalized `0..=1` coordinates.
     #[serde(rename = "box")]
     #[schemars(with = "Option<Vec<f64>>")]
     pub(crate) bbox: Option<[f64; 4]>,
+    /// Optional `[x, y]` foreground seed points (`0..=1`).
     #[serde(default)]
     #[schemars(with = "Vec<Vec<f64>>")]
     pub(crate) inside: Vec<[f64; 2]>,
+    /// Optional `[x, y]` background exclusion points (`0..=1`).
     #[serde(default)]
     #[schemars(with = "Vec<Vec<f64>>")]
     pub(crate) outside: Vec<[f64; 2]>,
     /// Rig template: `"humanoid"` (default), `"quadruped"` (15-joint mammal), or `"arm"` (6-DoF robot arm).
     pub(crate) template: Option<String>,
-    /// Optional custom hierarchical bone tree (overrides `template` when non-empty).
+    /// Optional custom hierarchical bone tree (overrides `template` when non-empty). Each object: `{name, parent?, offset:[x,y,z], tip?:[dx,dy,dz], radius?, radiusEnd?, radii?:[rx,ry,rz], extras?:[{kind:"capsule"|"ellipsoid", a:[x,y,z], b?, radius?, radiusEnd?, radii?}], dof?:[{axis:"x"|"y"|"z", min?, max?}]}`.
     #[serde(default)]
+    #[schemars(schema_with = "object_array")]
     pub(crate) bones: Vec<Value>,
+    /// Overall rig scale factor (default `1.0`).
     pub(crate) size: Option<f64>,
+    /// Body proportion/thickness factor (default `1.0`).
     pub(crate) build: Option<f64>,
+    /// Project-relative output `.glb` path (default `"assets/actor_posed.glb"`).
     pub(crate) out: Option<String>,
+    /// Clip id used in the returned `edit` script (default `"actor1"`).
     pub(crate) clip: Option<String>,
+    /// Single-frame position to fit.
     pub(crate) at: Option<String>,
+    /// Range start for 4D animated pose fitting.
     pub(crate) from: Option<String>,
+    /// Range end for 4D animated pose fitting.
     pub(crate) to: Option<String>,
+    /// Number of 4D pose keyframes across `from`–`to` (`1..=16`; `>= 2` exports animated `"Action"` `.glb`).
     #[schemars(range(min = 1, max = 16))]
     pub(crate) keyframes: Option<usize>,
+    /// Ground-plane Y coordinate (auto-estimated from horizon when omitted).
     #[serde(rename = "groundY")]
     pub(crate) ground_y: Option<f64>,
+    /// Initial pose preset (`stand`, `sit`, `crouch`, `walk`, `run`, `trot`, `gallop`, `wave`, `reach`, `fold`).
     pub(crate) preset: Option<String>,
+    /// Initial yaw rotation in degrees around +Y.
     #[serde(rename = "rotateY")]
     pub(crate) rotate_y: Option<f64>,
+    /// Maximum adjoint solver iterations (`10..=140`, default `55`).
     #[schemars(range(min = 10, max = 140))]
     pub(crate) iterations: Option<usize>,
 }
@@ -858,16 +904,25 @@ pub(crate) struct SynthFitPoseInput {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(crate) struct SynthBundleInput {
+    /// Project-relative output `.kpb` path (e.g. `"assets/passes.kpb"`). Pass as `guide=assets/passes.kpb` (or `guide_bundle=assets/passes.kpb`) in `generate` steps.
     pub(crate) out: String,
+    /// Passes to render (`clay`, `picture`, `depth`, `relative`, `normals`, `ids`, `motion`). Defaults to `["clay","depth","normals","ids","motion"]` (or without `motion` when `at` is set).
     #[serde(default)]
     pub(crate) passes: Vec<String>,
+    /// Output frame width in pixels (default `320`).
     pub(crate) width: Option<u32>,
+    /// Output frame height in pixels (default `192`).
     pub(crate) height: Option<u32>,
+    /// Frame rate in fps (default `16`).
     pub(crate) fps: Option<u32>,
+    /// Frame count to render starting at `0f` (default `9`; ignored when `at` is set).
     pub(crate) frames: Option<usize>,
+    /// Optional single-frame still position (`0f`, `1.2s`, etc.) instead of a multi-frame clip.
     pub(crate) at: Option<String>,
+    /// Pack an untouched `"bg"` pass (sequence picture with `gen=mesh` stripped) for Background-Preserving 3D-Masked VACE (`bg_preserve=true`). Default `false`.
     #[serde(rename = "includeBg")]
     pub(crate) include_bg: Option<bool>,
+    /// Run zero-model PGL(3) clean-plate reconstruction + anisotropic harmonic PDE fill (`frames >= 3`), packing ghost-free `"bg"` and original-subject erasure `"mask"` into the `.kpb` bundle. Default `false`.
     #[serde(rename = "cleanPlate")]
     pub(crate) clean_plate: Option<bool>,
 }
@@ -877,19 +932,68 @@ pub(crate) struct SynthBundleInput {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(crate) struct SynthTrackCameraInput {
+    /// Range start in sequence time (default `0f`).
     pub(crate) from: Option<String>,
+    /// Range end in sequence time (default sequence duration).
     pub(crate) to: Option<String>,
+    /// Number of sampled frames across `from`–`to` (`3..=64`, default `16`).
     #[serde(rename = "maxFrames")]
     #[schemars(range(min = 3, max = 64))]
     pub(crate) max_frames: Option<usize>,
+    /// Known vertical field-of-view in degrees (auto-estimated when omitted).
     pub(crate) fov: Option<f64>,
+    /// Optional `[x0, y0, x1, y1]` (`0..=1`) foreground box to ignore during background corner tracking.
     #[serde(rename = "excludeBox")]
     pub(crate) exclude_box: Option<[f64; 4]>,
+    /// Target track id for the emitted `gen=camera@1` edit script (default `"V_cam"`).
     pub(crate) track: Option<String>,
+    /// Target clip id for the emitted `gen=camera@1` edit script (default `"cam1"`).
     pub(crate) clip: Option<String>,
+    /// Internal tracking analysis width in pixels (`160..=640`, default `320`).
     #[serde(rename = "workWidth")]
     #[schemars(range(min = 160, max = 640))]
     pub(crate) work_width: Option<u32>,
+    /// Strip existing `gen=mesh` and `gen=camera` overlays before tracking so background footage is tracked cleanly. Defaults to `true` when the sequence contains media footage, and `false` on pure-3D synthetic sequences.
+    #[serde(rename = "backgroundOnly")]
+    pub(crate) background_only: Option<bool>,
+}
+
+/// Synchronous low-latency neural preview (`POST /v1/preview`): renders a single-batch lossless
+/// `.kpb` G-buffer bundle (with optional untouched `"bg"` + PGL(3) clean-plate `"mask"`), submits
+/// it to the configured `kerf-gen` model with cached homotopy warm-start, and returns the preview
+/// image(s) inline with telemetry. Requires `auto` permissions.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = fields_unsaid)]
+pub(crate) struct SynthPreviewInput {
+    /// Lookdev prompt (defaults to the project's first `generate` step prompt, or a photorealistic default).
+    pub(crate) prompt: Option<String>,
+    /// Model name from `look`'s `models` (defaults to the project's shot model or first guide-following model).
+    pub(crate) model: Option<String>,
+    /// When `true` (default), render a single playhead still PNG (`count = 1`, zero FFmpeg) for fast lookdev; when `false`, render a short preview clip (`seconds`).
+    pub(crate) still: Option<bool>,
+    /// Playhead position for 1-frame still lookdev (`0f`, `1.2s`, timecode, or anchor; default `"0f"`).
+    pub(crate) at: Option<String>,
+    /// Preview clip duration in seconds when `still: false` (`0.25..=2.0`, default `0.5`).
+    pub(crate) seconds: Option<f64>,
+    /// Decode mode: `"vae"` (crisp, default) or `"surrogate"` (fast).
+    #[schemars(extend("enum" = ["vae", "surrogate"]))]
+    pub(crate) decode: Option<String>,
+    /// Preserve untouched real footage background via 3D-masked dual-stream VACE (`guide_bg` + shadow apron + RG handoff). Default `true`.
+    #[serde(rename = "bgPreserve")]
+    pub(crate) bg_preserve: Option<bool>,
+    /// Run zero-model PGL(3) clean-plate reconstruction + erasure `"mask"` pass into the `.kpb` bundle (when `still: false` and `frames >= 3`). Default `false`.
+    #[serde(rename = "cleanPlate")]
+    pub(crate) clean_plate: Option<bool>,
+    /// Optional Frame-0 appearance anchor image/video path (project-relative; supports `@0f`, `@first`, `@last`, `@1.5s`).
+    pub(crate) first: Option<String>,
+    /// Optional appearance reference image/video paths (project-relative; supports `@0f`, `@first`, `@last`, `@1.5s`).
+    #[serde(default, deserialize_with = "one_or_many_strings")]
+    pub(crate) refs: Vec<String>,
+    /// Optional deterministic seed (defaults to project shot seed or `7`).
+    pub(crate) seed: Option<u64>,
+    /// Optional project-relative output path (`.png` when `still: true`, `.mp4` when `still: false`) to keep the preview file inside the project.
+    pub(crate) out: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -897,8 +1001,9 @@ pub(crate) struct SynthTrackCameraInput {
 pub(crate) struct SynthInput {
     /// Project-relative output `.glb` path (default `"assets/synth.glb"`).
     pub(crate) out: Option<String>,
-    /// Declarative 3D parts to compile into one glTF 2.0 `.glb`. Each object has `name`, `shape` (`box`, `sphere`, `cylinder`, `capsule`, `torus`, `extrude`, `lathe`, `loft`, `heightfield`, `sdf`, `mesh`, `humanoid`, or `skeleton`), shape fields, and optional `pos`, `rot`, `scale`, `color`, `parent`, and gauge-invariant `contact` (`{on, against, side, alignCenter}`). Note: Kerf's camera sits at `z=0` looking toward `+Z`.
+    /// Declarative 3D parts to compile into one glTF 2.0 `.glb`. Common fields: `name`, `shape`, `pos:[x,y,z]`, `rot:[rx,ry,rz]` (deg), `scale:[sx,sy,sz]`, `color:"#rrggbb"`, `parent`, `contact:{on? | against?, side?:"+x"|"-x"|"+y"|"-y"|"+z"|"-z", alignCenter?}`. Shapes: `box` (`size:[w,h,d]`, `bevel?`), `sphere` (`radius?` or `size:[w,h,d]`, `segments?`), `cylinder` (`radius?` or `radiusTop`/`radiusBottom`, `height`), `capsule` (`radius`, `height`), `torus` (`majorRadius`, `minorRadius`), `extrude` (`points:[[x,y],...]`, `depth`), `lathe` (`profile:[[r,y],...]`, `segments?`), `loft` (`sections:[{pos:[x,y,z], radius?:[rx,rz], points?:[[x,z],...]}]`, `capped?`), `heightfield` (`width`, `length`, `terrain?:"hills"|"ramp"|"stairs"|"valley"`, `amplitude?`, `steps?`, `heights?`), `sdf` (`tree:{op:"box"|"sphere"|"cylinder"|"capsule"|"torus"|"cone"|"union"|"smooth_union"|"subtract"|"smooth_subtract"|"intersect"|"smooth_intersect", ...}`, `bounds:[[x0,y0,z0],[x1,y1,z1]]`, `resolution?`), `mesh` (`vertices:[[x,y,z],...]`, `indices:[[i0,i1,i2],...]`), `humanoid` (`height?`, `build?`, `preset?`, `pose?:{joint:[rx,ry,rz]}`, `keyframes?:[{time, preset?, pose?, rootPos?}]`), `skeleton` (`template?:"quadruped"|"arm"`, `bones?:[{name, parent?, offset, tip?, radius?, radiusEnd?, radii?, dof?}]`, `size?`, `build?`, `preset?`, `pose?`, `keyframes?`). Note: Kerf's camera sits at `z=0` looking toward `+Z`.
     #[serde(default)]
+    #[schemars(schema_with = "object_array")]
     pub(crate) parts: Vec<Value>,
     /// Shift lowest vertex of compiled assembly to `y = 0` (glTF floor). Default true.
     #[serde(rename = "groundBase")]
@@ -920,14 +1025,16 @@ pub(crate) struct SynthInput {
     pub(crate) place: Option<SynthPlaceInput>,
     /// Run Reynolds-Transport 7-DoF rigid adjoint fitting (`x, y, z, scale, rotate_x, rotate_y, rotation`) of a `gen=mesh@1` clip against a matte or direct raw-video `box` (supports single-frame or 4D keyframed trajectories).
     pub(crate) fit: Option<SynthFitInput>,
-    /// Run Reynolds-Transport 20-DoF articulated humanoid pose adjoint fitting against a matte or direct raw-video `box`, exporting a static or 4D animated rigged `.glb`.
+    /// Run Reynolds-Transport universal N-DoF articulated pose adjoint fitting (`humanoid`, `quadruped`, `arm`, or custom `bones`) against a matte or direct raw-video `box`, exporting a static or 4D animated rigged `.glb`.
     #[serde(rename = "fitPose")]
     pub(crate) fit_pose: Option<SynthFitPoseInput>,
-    /// Render aligned multi-pass dense G-buffers (`clay`, `depth` 16-bit, `normals`, `ids`, `motion`) in ONE shared GPU batch to a lossless zero-FFmpeg `.kpb` bundle.
+    /// Render aligned multi-pass dense G-buffers (`clay`, `depth` 16-bit, `normals`, `ids`, `motion`, plus optional untouched `includeBg` and PGL(3) `cleanPlate` erasure mask) in ONE shared GPU batch to a lossless zero-FFmpeg `.kpb` bundle.
     pub(crate) bundle: Option<SynthBundleInput>,
     /// Recover Kerf `gen=camera@1` keyframes (`x`, `y`, `z`, `pan`, `tilt`, `roll`, `fov`) directly from moving-camera footage via zero-model GRIC-selected SO(3)/SE(3) visual odometry.
     #[serde(rename = "trackCamera")]
     pub(crate) track_camera: Option<SynthTrackCameraInput>,
+    /// Run a synchronous low-latency neural preview (`POST /v1/preview`, 1-frame Still Lookdev or short clip) using single-batch `.kpb` G-buffers and cached homotopy warm-start, returning inline preview frame(s) and telemetry. Requires `auto` permissions.
+    pub(crate) preview: Option<SynthPreviewInput>,
     #[schemars(description = SEQUENCE)]
     pub(crate) sequence: Option<String>,
     #[schemars(description = PROPOSAL)]

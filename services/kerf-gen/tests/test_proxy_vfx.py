@@ -920,6 +920,185 @@ class ProxyVfxTest(unittest.TestCase):
             # Stray tail region (scaled 2x -> y=12..36, x=8..20) must be opened in hard edit mask!
             self.assertGreater(float(hm0[16:32, 10:18].mean()), 240.0)
 
+    def test_extensionless_sha256_kpb_and_bundle_only_activation(self):
+        """HTTP uploads arrive at `kerf-gen` under extensionless SHA-256 paths; `wan_vace` must
+        detect `KPB1` magic bytes in `guide` and activate `still` first->ref promotion, multipass
+        fusion, and controllers even when only `guides["bundle"]` is passed."""
+        try:
+            import struct
+            import numpy as np
+            from PIL import Image
+        except ImportError:
+            self.skipTest("numpy/PIL not installed in this Python")
+
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Build a real 1-frame KPB1 bundle saved under an extensionless SHA-256 filename.
+            sha_kpb = os.path.join(tmp, "a" * 64)
+            bw, bh, bf = 32, 16, 1
+            clay_buf = np.full((bf, bh, bw, 3), 180, dtype=np.uint8)
+            depth_buf = np.full((bf, bh, bw), 42000, dtype=np.uint16)
+            normals_buf = np.full((bf, bh, bw, 3), [128, 128, 255], dtype=np.uint8)
+            ids_buf = np.zeros((bf, bh, bw, 3), dtype=np.uint8)
+            ids_buf[:, :, :] = [15, 25, 35]
+            ids_buf[:, 4:12, 10:22] = [220, 80, 40]
+            bg_buf = np.full((bf, bh, bw, 3), [30, 90, 150], dtype=np.uint8)
+            entries = [
+                (b"clay", 3, 1, clay_buf.tobytes()),
+                (b"depth", 1, 2, depth_buf.tobytes()),
+                (b"normals", 3, 1, normals_buf.tobytes()),
+                (b"ids", 3, 1, ids_buf.tobytes()),
+                (b"bg", 3, 1, bg_buf.tobytes()),
+            ]
+            with open(sha_kpb, "wb") as f:
+                f.write(b"KPB1")
+                f.write(struct.pack("<IIIII", bw, bh, bf, 16, len(entries)))
+                for name_b, ch, bpc, data_b in entries:
+                    f.write(bytes([len(name_b)]) + name_b + bytes([ch, bpc]))
+                    f.write(struct.pack("<Q", len(data_b)))
+                for _, _, _, data_b in entries:
+                    f.write(data_b)
+
+            first_png = os.path.join(tmp, "b" * 64)
+            Image.new("RGB", (bw, bh), (200, 120, 40)).save(first_png, format="PNG")
+
+            self.assertTrue(wan_vace._is_kpb_bundle(sha_kpb))
+            self.assertFalse(wan_vace._is_kpb_bundle(first_png))
+
+            class DummyHandle:
+                def __init__(self, log):
+                    self.log = log
+
+                def remove(self):
+                    self.log.append("removed")
+
+            class DummyTransformer:
+                def __init__(self):
+                    self.config = type(
+                        "Cfg", (), {"patch_size": (1, 2, 2), "vace_layers": [0, 1]}
+                    )()
+                    self.vace_blocks = []
+                    self.pre_hooks = []
+
+                def register_forward_pre_hook(self, fn, with_kwargs=True):
+                    self.pre_hooks.append(fn)
+                    return DummyHandle(self.pre_hooks)
+
+            class DummyPipe:
+                def __init__(self):
+                    self.transformer = DummyTransformer()
+
+            captured = []
+
+            def fake_run_vace_cached(pipe, **kwargs):
+                captured.append(kwargs)
+                return np.full((kwargs["count"], kwargs["height"], kwargs["width"], 3), 0.5, dtype=np.float32), {
+                    "warm_started": False,
+                    "decode_mode": kwargs["decode_mode"],
+                }
+
+            spectral_installed = []
+
+            def fake_spectral_install(self_ctrl, transformer):
+                spectral_installed.append((self_ctrl.num_frames, self_ctrl.num_refs, self_ctrl.energy_match))
+
+            def fake_spectral_remove(self_ctrl):
+                pass
+
+            pipe = DummyPipe()
+            with (
+                mock.patch.object(wan_vace, "prepare", return_value=pipe),
+                mock.patch.object(wan_vace, "_encode_prompt_cached", return_value=("pe", "npe")),
+                mock.patch.object(wan_vace, "_run_vace_cached", side_effect=fake_run_vace_cached),
+                mock.patch.object(wan_vace.SpectralSplitVACEController, "install", fake_spectral_install),
+                mock.patch.object(wan_vace.SpectralSplitVACEController, "remove", fake_spectral_remove),
+            ):
+                # Case A: extensionless SHA-256 KPB1 passed in `guide` (no `.kpb` extension).
+                out_a = os.path.join(tmp, "out_a.png")
+                wan_vace.generate(
+                    {
+                        "prompt": "test",
+                        "guide": sha_kpb,
+                        "first": first_png,
+                        "size": [32, 16],
+                        "seed": 7,
+                        "more": {"preview": "true", "bg_preserve": "true"},
+                    },
+                    out_a,
+                    lambda *_: None,
+                    lambda: False,
+                )
+                self.assertTrue(os.path.isfile(out_a))
+                call_a = captured[-1]
+                self.assertIsNotNone(call_a["bg_frames"])
+                self.assertIsNotNone(call_a["soft_masks"])
+                self.assertEqual(len(call_a["references"]), 1)
+                self.assertIsNone(call_a["first_fp"])
+                self.assertTrue(len(pipe.transformer.pre_hooks) >= 1)
+
+                # Case B: `guides["bundle"]` ONLY (no `guide` field) must still promote `first`,
+                # fuse depth/normals, and activate `SpectralSplitVACEController`.
+                out_b = os.path.join(tmp, "out_b.png")
+                wan_vace.generate(
+                    {
+                        "prompt": "test",
+                        "guides": {"bundle": sha_kpb},
+                        "first": first_png,
+                        "size": [32, 16],
+                        "seed": 7,
+                        "more": {
+                            "preview": "true",
+                            "bg_preserve": "false",
+                            "trust_mode": "spectral_rms",
+                        },
+                    },
+                    out_b,
+                    lambda *_: None,
+                    lambda: False,
+                )
+                self.assertTrue(os.path.isfile(out_b))
+                call_b = captured[-1]
+                self.assertEqual(len(call_b["references"]), 1)
+                self.assertIsNone(call_b["first_fp"])
+                self.assertEqual(len(spectral_installed), 1)
+                self.assertTrue(spectral_installed[0][2])  # energy_match=True for spectral_rms
+
+    def test_proxy_vfx_detects_extensionless_sha256_glb_by_magic(self):
+        """HTTP uploads strip `.glb` extensions to content-addressed SHA-256 paths; `proxy_vfx`
+        must detect `glTF` magic bytes instead of silently falling back to a unit cube."""
+        with tempfile.TemporaryDirectory() as tmp:
+            # Build a wide flat slab (sx=4.0 vs default unit box sx=1.0).
+            slab = proxy_vfx.make_box_mesh(sx=4.0, sy=0.25, sz=0.5)
+            q = proxy_vfx.SceneQuery(slab, fps=24.0, total_duration=1.0)
+            base_out = proxy_vfx.op_squash(q, proxy_vfx.VfxParams(start=0.5, duration=0.4, strength=0.0, total_duration=1.0))
+            sha_glb = os.path.join(tmp, "c" * 64)
+            with open(sha_glb, "wb") as f:
+                f.write(base_out.glb_bytes)
+
+            self.assertTrue(proxy_vfx._is_glb_file(sha_glb))
+            not_glb = os.path.join(tmp, "d" * 64)
+            with open(not_glb, "wb") as f:
+                f.write(b"NOT_A_GLB")
+            self.assertFalse(proxy_vfx._is_glb_file(not_glb))
+
+            out_glb = os.path.join(tmp, "vfx_out.glb")
+            proxy_vfx.generate(
+                {
+                    "guide": sha_glb,
+                    "seconds": 1.0,
+                    "seed": 7,
+                    "more": {"op": "squash", "start": 0.5, "duration": 0.4, "strength": 0.0},
+                },
+                out_glb,
+                lambda *_: None,
+                lambda: False,
+            )
+            reloaded = proxy_vfx.read_glb_mesh(out_glb)
+            xs = [p[0] for p in reloaded.positions]
+            x_span = max(xs) - min(xs)
+            self.assertGreater(x_span, 3.5, f"expected wide slab x_span ~4.0 from extensionless glTF, got {x_span}")
+
 
 if __name__ == "__main__":
     unittest.main()

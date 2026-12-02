@@ -723,6 +723,37 @@ impl KerfMcpRouter {
             .watcher = Some(watcher);
     }
 
+    /// Check whether this session's permissions allow running a generation call (such as
+    /// `synth.preview`) without asking. When `reserve` is true, consumes one slot of the
+    /// session's `makes` allowance.
+    pub(crate) fn authorize_preview(&self, reserve: bool) -> Result<(), McpError> {
+        let permissions = self.permissions().map_err(|error| {
+            McpError::new(
+                McpCode::Permissions,
+                format!("{error}; the person mends their own permissions file"),
+            )
+        })?;
+        let mut makings = self.makings.lock().unwrap_or_else(PoisonError::into_inner);
+        if !permissions.runs_makings(makings.started) {
+            let message = if permissions.mode == crate::permissions::Mode::Auto {
+                format!(
+                    "this session has already run the {} generations its person lets an agent run on its own",
+                    permissions.makes
+                )
+            } else {
+                "neural preview invokes the configured generation model and requires `auto` \
+                 permissions (switch to Auto beside the composer, or toggle Live Neural Preview \
+                 in the editor toolbar)"
+                    .to_owned()
+            };
+            return Err(McpError::new(McpCode::Permissions, message));
+        }
+        if reserve {
+            makings.started += 1;
+        }
+        Ok(())
+    }
+
     /// How many makings this session is running.
     pub fn running_makings(&self) -> usize {
         self.makings
