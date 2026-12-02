@@ -99,7 +99,7 @@ Name: industrial-kerf
 Version: ${version//-/\~}
 Release: 1
 Summary: Video editor, with an agent editing beside you
-License: GPL-3.0-only AND MIT AND Apache-2.0
+License: PolyForm-Noncommercial-1.0.0 AND MIT AND Apache-2.0
 URL: https://github.com/imjunseong958-droid/industrial-kerf
 BuildArch: x86_64
 AutoReqProv: no

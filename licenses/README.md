@@ -1,9 +1,13 @@
 # Licenses
 
-Kerf is MIT licensed (`LICENSE` at the root). This folder holds
-the licenses and notices of what Kerf carries from elsewhere: code from
-ArtCraft's EffectCraft and FilmCraft, and the fonts its text engine bundles.
-`NOTICE` gathers their notices.
+Kerf is licensed under the PolyForm Noncommercial License 1.0.0 (`LICENSE` at
+the root; noncommercial use only).
+
+Required Notice: Copyright (c) 2026 LIM JUN SEONG (https://github.com/imjunseong958-droid/industrial-kerf)
+
+This folder holds the licenses and notices of what Kerf carries from elsewhere:
+code from ArtCraft's EffectCraft and FilmCraft, and the fonts its text engine
+bundles. `NOTICE` gathers their notices.
 
 ## EffectCraft and FilmCraft
 
