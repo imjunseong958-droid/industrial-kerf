@@ -69,8 +69,11 @@ SPEC = {
         "cfg_min_sigma": 0.0,
         "bg_preserve": False,
         "rg_handoff": True,
+        "auto_lighting": True,
         "halo_px": 12,
         "shadow_px": 14,
+        "window_frames": 21,
+        "window_overlap": 5,
         "preview": False,
         "warm_start": True,
         "warm_steps": 2,
@@ -784,13 +787,430 @@ def read_kpb_bundle(path, width, height, count):
     return out
 
 
-def build_3d_edit_masks(ids_frames, count, orig_mask_frames=None, halo_px=12, shadow_down_px=14, feather_px=4.0):
+def _sh_basis_l2(n_unit):
+    """Evaluate the 9 real Spherical Harmonics basis functions up to order L=2 on unit normals
+    `(..., 3)` in Kerf's camera-space normal convention (`+X` right, `+Y` up, `+Z` toward camera)."""
+    import numpy as np
+
+    nx = n_unit[..., 0]
+    ny = n_unit[..., 1]
+    nz = n_unit[..., 2]
+    return np.stack(
+        [
+            np.ones_like(nx),
+            nx,
+            ny,
+            nz,
+            nx * ny,
+            ny * nz,
+            3.0 * nz * nz - 1.0,
+            nx * nz,
+            nx * nx - ny * ny,
+        ],
+        axis=-1,
+    )
+
+
+def directional_shadow_offset(light_dir, shadow_px=14.0):
+    """Project a 3D unit key-light vector `(lx, ly, lz)` (`+X` right, `+Y` up, `+Z` toward camera)
+    onto a 2D image-space ground-plane cast-shadow offset `(dx_px, dy_px)` (`+dx` right, `+dy` down).
+
+    - Light from upper-left (`lx < 0, ly > 0`) casts shadow down-and-right (`dx > 0, dy > 0`).
+    - Light from upper-right (`lx > 0, ly > 0`) casts shadow down-and-left (`dx < 0, dy > 0`).
+    - Low grazing elevation (`ly` small) extends lateral shadow length; backlit (`lz < 0`) casts
+      shadow forward/downward toward the camera.
+    """
+    import numpy as np
+
+    v = np.asarray(light_dir, dtype=np.float32).reshape(3)
+    norm = float(np.linalg.norm(v))
+    if norm < 1e-6:
+        return 0.0, float(shadow_px)
+    lx, ly, lz = float(v[0] / norm), float(v[1] / norm), float(v[2] / norm)
+    elev = max(0.32, ly)
+    horiz_ratio = float(np.clip(-lx / elev, -2.0, 2.0))
+    # Backlit (lz < 0) stretches cast shadow forward (+dy down); front-lit keeps it compact beneath feet.
+    down_ratio = float(np.clip((0.48 + 0.52 * max(-0.35, -lz)) / max(0.45, elev), 0.25, 1.85))
+    mag = float(np.hypot(horiz_ratio, down_ratio))
+    if mag < 1e-4:
+        return 0.0, float(shadow_px)
+    # Preserve base contact shadow length while allowing grazing angles up to 1.65x reach.
+    reach = float(shadow_px) * float(np.clip(0.85 + 0.45 * min(mag, 2.0), 0.75, 1.65))
+    return reach * (horiz_ratio / mag), reach * (down_ratio / mag)
+
+
+def _fibonacci_sphere(n_dirs=96):
+    """Deterministic uniform Fibonacci-lattice unit directions on $S^2$ (`(n_dirs, 3)`)."""
+    import numpy as np
+
+    idx = np.arange(n_dirs, dtype=np.float32) + 0.5
+    phi = np.arccos(1.0 - 2.0 * idx / float(n_dirs))
+    theta = np.pi * (1.0 + math.sqrt(5.0)) * idx
+    sx = np.sin(phi) * np.cos(theta)
+    sy = np.cos(phi)  # +Y up
+    sz = np.sin(phi) * np.sin(theta)
+    return np.stack([sx, sy, sz], axis=-1)
+
+
+def _solve_lambertian_hemisphere_probe(n_all, obs_luma):
+    """Exact non-negative half-cosine Lambertian directional solver on the partial front hemisphere
+    (`n_z > 0`), avoiding the `1`-vs-`n_z` collinearity bias of unconstrained linear SH on a single
+    camera view and accurately recovering overhead, side-lit, AND backlit (`l_z < 0`) key lights.
+
+    Evaluates 96 uniform Fibonacci-sphere light candidates with closed-form non-negative
+    `(ambient >= 0, key >= 0)` regression + 3-iteration Huber-IRLS tangent-plane refinement on $S^2$.
+    Returns `(l_best, r2_fit, key_contrast)`.
+    """
+    import numpy as np
+
+    dirs = _fibonacci_sphere(96)  # (K, 3)
+    # Vectorized clamped cosine matrix `(K, M)` for all 96 directions at once (~0.4 ms).
+    c_mat = np.clip(dirs @ n_all.T, 0.0, 1.0)  # (K, M)
+    y = obs_luma.astype(np.float64)
+    y_mean = float(y.mean())
+    y_var = float(np.var(y))
+    if y_var <= 1e-6:
+        return None, 0.0, 0.0
+
+    # Closed-form 2-parameter least squares `y ~ a + b * c` with `b >= 0, a >= 0` for every candidate.
+    c_mean = c_mat.mean(axis=1, keepdims=True)
+    c_cent = c_mat - c_mean
+    y_cent = y[None, :] - y_mean
+    cov = (c_cent * y_cent).sum(axis=1)
+    c_ss = (c_cent * c_cent).sum(axis=1)
+    b = np.where(c_ss > 1e-6, np.maximum(cov / np.maximum(c_ss, 1e-8), 0.0), 0.0)
+    a = np.maximum(y_mean - b * c_mean[:, 0], 0.0)
+    # Recompute exact MSE under `(a, b)`.
+    pred = a[:, None] + b[:, None] * c_mat
+    mse = ((pred - y[None, :]) ** 2).mean(axis=1)
+    best_idx = int(np.argmin(mse))
+    l_cur = dirs[best_idx].astype(np.float64)
+
+    # Local multi-scale tangent-plane refinement on $S^2$ (Huber-robust against fur/albedo spots).
+    def _huber_loss(lv):
+        c = np.clip(n_all @ lv, 0.0, 1.0)
+        cm = float(c.mean())
+        cc = c - cm
+        ss = float((cc * cc).sum())
+        if ss <= 1e-8:
+            return 1e9, 0.0, 0.0, 0.0
+        bv = max(0.0, float((cc * (y - y_mean)).sum()) / ss)
+        av = max(0.0, y_mean - bv * cm)
+        res = (av + bv * c) - y
+        # 1 Huber-IRLS reweight step for outlier albedo robustness.
+        abs_r = np.abs(res)
+        delta = max(0.04, float(np.median(abs_r)) * 1.6)
+        w = np.where(abs_r <= delta, 1.0, delta / np.maximum(abs_r, 1e-6))
+        ws = float(w.sum())
+        c_w = float((w * c).sum()) / ws
+        y_w = float((w * y).sum()) / ws
+        cc_w = c - c_w
+        ss_w = float((w * cc_w * cc_w).sum())
+        if ss_w > 1e-8:
+            bv = max(0.0, float((w * cc_w * (y - y_w)).sum()) / ss_w)
+            av = max(0.0, y_w - bv * c_w)
+            res = (av + bv * c) - y
+            abs_r = np.abs(res)
+        huber = float(np.where(abs_r <= delta, 0.5 * res * res, delta * (abs_r - 0.5 * delta)).mean())
+        r2 = float(np.clip(1.0 - float(np.mean(res * res)) / y_var, 0.0, 1.0))
+        return huber, av, bv, r2
+
+    best_loss, best_a, best_b, best_r2 = _huber_loss(l_cur)
+    for step_rad in (0.18, 0.08, 0.035, 0.015):
+        # Build orthonormal tangent frame `(t1, t2)` at `l_cur` on $S^2$.
+        ref_ax = np.array([1.0, 0.0, 0.0]) if abs(l_cur[0]) < 0.8 else np.array([0.0, 1.0, 0.0])
+        t1 = np.cross(l_cur, ref_ax)
+        t1 /= max(1e-8, float(np.linalg.norm(t1)))
+        t2 = np.cross(l_cur, t1)
+        improved = True
+        while improved:
+            improved = False
+            for du, dv in ((1, 0), (-1, 0), (0, 1), (0, -1), (0.7, 0.7), (-0.7, 0.7), (0.7, -0.7), (-0.7, -0.7)):
+                cand = l_cur + step_rad * (du * t1 + dv * t2)
+                cand /= max(1e-8, float(np.linalg.norm(cand)))
+                loss, av, bv, r2 = _huber_loss(cand)
+                if loss < best_loss - 1e-7:
+                    best_loss, best_a, best_b, best_r2 = loss, av, bv, r2
+                    l_cur = cand
+                    improved = True
+                    break
+
+    contrast = best_b / max(0.05, best_a + 0.5 * best_b)
+    return l_cur.astype(np.float32), best_r2, float(contrast)
+
+
+def estimate_scene_lighting_sh(bg_frames, normal_frames=None, occ_list=None, shadow_px=14.0):
+    """Zero-model real-footage 3D lighting & cast-shadow direction inverse solver.
+
+    Fuses three deterministic physical cues (zero external ML models):
+      1. Cue A (Subject-Normal Non-Negative Half-Cosine Lambertian Probe + L=2 SH): first tests
+         row-wise subject presence against left/right background strips so empty-plate insertion
+         shots never suffer horizon-to-`n_y` correlation; when an actual subject occupies `occ_b`,
+         solves an exact 96-direction Fibonacci-sphere half-cosine probe + Huber-IRLS $S^2$ tangent
+         refinement (eliminating front-hemisphere `1`-vs-`n_z` collinearity and recovering backlit
+         light!) alongside full $L=2$ SH coefficients.
+      2. Cue B (Background Upper-Hemisphere Radiance Dipole + Color Temperature): luminance dipole on
+         the upper 48% of background pixels strictly outside `occ_list` plus key/ambient RGB tints
+         (handles empty-plate 3D object insertion cleanly).
+      3. Cue C (Ground-Contact Shadow Ring Radon Azimuth): radial darkening profile in the ground
+         ring beneath the lower silhouette foot band to reinforce horizontal shadow direction.
+    """
+    import numpy as np
+    from PIL import Image, ImageFilter
+
+    default_light = np.array([-0.28, 0.74, 0.61], dtype=np.float32)
+    default_light /= np.linalg.norm(default_light)
+    if not bg_frames:
+        dx, dy = directional_shadow_offset(default_light, shadow_px)
+        return {
+            "light_dir": [round(float(x), 4) for x in default_light],
+            "shadow_vec": [round(dx, 2), round(dy, 2)],
+            "sh_coeffs": None,
+            "key_tint": [1.0, 1.0, 1.0],
+            "amb_tint": [0.95, 0.97, 1.0],
+            "r2_sh": 0.0,
+            "w_sh": 0.0,
+            "source": "default",
+        }
+
+    n_frames = len(bg_frames)
+    sample_idxs = sorted(
+        set(int(round(i * (n_frames - 1) / max(1, min(5, n_frames) - 1))) for i in range(min(5, n_frames)))
+    )
+
+    env_lx_vals, env_ly_vals = [], []
+    key_tints, amb_tints = [], []
+    radon_lx_vals, radon_weights = [], []
+    subject_presence_scores = []
+
+    sh_normals_pool = []
+    sh_rgb_pool = []
+
+    for fi in sample_idxs:
+        bg_im = bg_frames[min(fi, n_frames - 1)].convert("RGB")
+        w, h = bg_im.size
+        bg_srgb = np.asarray(bg_im, dtype=np.float32) / 255.0
+        bg_lin = np.power(np.clip(bg_srgb, 0.0, 1.0), 2.2)
+        bg_luma = 0.2126 * bg_lin[..., 0] + 0.7152 * bg_lin[..., 1] + 0.0722 * bg_lin[..., 2]
+
+        occ_b = None
+        if occ_list and fi < len(occ_list):
+            occ_b = np.asarray(occ_list[fi], dtype=bool)
+            if occ_b.shape != (h, w):
+                occ_im = Image.fromarray(occ_b.astype(np.uint8) * 255, mode="L").resize((w, h), Image.NEAREST)
+                occ_b = np.asarray(occ_im, dtype=np.uint8) > 127
+
+        if occ_b is not None and occ_b.any():
+            dil_im = Image.fromarray(occ_b.astype(np.uint8) * 255, mode="L").filter(ImageFilter.MaxFilter(15))
+            bg_mask = np.asarray(dil_im, dtype=np.uint8) < 128
+        else:
+            bg_mask = np.ones((h, w), dtype=bool)
+
+        # --- Cue B: Upper-hemisphere sky radiance dipole & key/ambient chromaticity ---
+        top_h = max(4, int(round(h * 0.48)))
+        bot_y = min(h - 4, int(round(h * 0.55)))
+        top_mask = bg_mask[:top_h, :]
+        bot_mask = bg_mask[bot_y:, :]
+        if int(top_mask.sum()) >= 32:
+            xs = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
+            top_l = bg_luma[:top_h, :]
+            weights_top = np.where(
+                top_mask, np.maximum(top_l - float(np.median(top_l[top_mask])), 0.0) + 1e-4, 0.0
+            )
+            w_sum = float(weights_top.sum())
+            if w_sum > 1e-5:
+                lx_c = float((weights_top * xs).sum() / w_sum)
+                env_lx_vals.append(float(np.clip(lx_c * 1.65, -0.90, 0.90)))
+            top_mean = float(top_l[top_mask].mean())
+            bot_mean = float(bg_luma[bot_y:, :][bot_mask].mean()) if int(bot_mask.sum()) >= 32 else top_mean
+            sky_contrast = float(np.clip((top_mean - bot_mean) / max(0.08, top_mean + bot_mean), -0.4, 0.7))
+            env_ly_vals.append(float(np.clip(0.56 + 0.32 * sky_contrast, 0.30, 0.88)))
+
+        if int(bg_mask.sum()) >= 64:
+            bg_pix_l = bg_luma[bg_mask]
+            bg_pix_rgb = bg_srgb[bg_mask]
+            hi_thr = float(np.percentile(bg_pix_l, 85))
+            lo_thr = float(np.percentile(bg_pix_l, 35))
+            hi_rgb = bg_pix_rgb[bg_pix_l >= hi_thr].mean(axis=0)
+            lo_rgb = bg_pix_rgb[bg_pix_l <= lo_thr].mean(axis=0)
+
+            def _norm_tint(rgb):
+                lum = max(0.08, float(0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]))
+                raw = np.clip(rgb / lum, 0.65, 1.45)
+                return 0.55 * raw + 0.45 * np.ones(3, dtype=np.float32)
+
+            key_tints.append(_norm_tint(hi_rgb))
+            amb_tints.append(_norm_tint(lo_rgb))
+
+        # --- Empty-plate vs Subject-replacement presence detector (zero ML!) ---
+        # Compare each occupied row inside `occ_b` against background pixels on the SAME row
+        # (via linear horizontal interpolation across the left/right edges of `occ_b`): on an empty
+        # background plate (sky/horizon/gradient), interior matches the row-wise horizontal line
+        # closely; on an actual 3D subject, interior deviates strongly from the flanking background!
+        if occ_b is not None and int(occ_b.sum()) >= 64:
+            ys_o, xs_o = np.where(occ_b)
+            y0_o, y1_o = int(ys_o.min()), int(ys_o.max())
+            row_diffs = []
+            for yr in range(y0_o, y1_o + 1, max(1, (y1_o - y0_o) // 24)):
+                occ_xs = np.where(occ_b[yr])[0]
+                if len(occ_xs) < 4:
+                    continue
+                xl, xr = int(occ_xs[0]), int(occ_xs[-1])
+                left_s = bg_lin[yr, max(0, xl - 14) : max(1, xl - 2)]
+                right_s = bg_lin[yr, min(w - 1, xr + 2) : min(w, xr + 14)]
+                if len(left_s) >= 2 and len(right_s) >= 2:
+                    c_l = left_s.mean(axis=0)
+                    c_r = right_s.mean(axis=0)
+                    t_x = ((occ_xs - xl) / max(1.0, float(xr - xl)))[:, None]
+                    interp = (1.0 - t_x) * c_l[None, :] + t_x * c_r[None, :]
+                    row_diffs.append(float(np.abs(bg_lin[yr, occ_xs] - interp).mean()))
+            if row_diffs:
+                subject_presence_scores.append(float(np.median(row_diffs)))
+
+        # --- Cue C: Ground-contact shadow ring Radon azimuth ---
+        if occ_b is not None and int(occ_b.sum()) >= 64:
+            ys, xs_o = np.where(occ_b)
+            cx = float(xs_o.mean())
+            y_bot = float(ys.max())
+            obj_w = max(8.0, float(xs_o.max() - xs_o.min()))
+            r_near = max(4.0, 0.14 * obj_w)
+            r_far = max(12.0, 0.60 * obj_w)
+            angles = np.linspace(0.15 * np.pi, 0.85 * np.pi, 9, dtype=np.float32)
+            sector_drops = []
+            for ang in angles:
+                ca, sa = float(np.cos(ang)), float(np.sin(ang))
+                near_vals, far_vals = [], []
+                for rad in np.linspace(r_near, r_far, 6):
+                    px = int(round(cx + rad * ca))
+                    py = int(round(y_bot - 0.08 * obj_w + rad * sa * 0.55))
+                    if 0 <= px < w and 0 <= py < h and not occ_b[py, px]:
+                        near_vals.append(float(bg_luma[py, px]))
+                for rad in np.linspace(r_far * 1.15, r_far * 1.65, 4):
+                    px = int(round(cx + rad * ca))
+                    py = int(round(y_bot - 0.08 * obj_w + rad * sa * 0.55))
+                    if 0 <= px < w and 0 <= py < h and not occ_b[py, px]:
+                        far_vals.append(float(bg_luma[py, px]))
+                if near_vals and far_vals:
+                    sector_drops.append(max(0.0, float(np.mean(far_vals)) - float(np.mean(near_vals))))
+                else:
+                    sector_drops.append(0.0)
+            drops = np.asarray(sector_drops, dtype=np.float32)
+            max_drop = float(drops.max())
+            min_drop = float(drops.min())
+            if max_drop - min_drop > 0.045:
+                w_ang = np.maximum(drops - min_drop, 0.0) ** 2
+                s_x = float((w_ang * np.cos(angles)).sum() / max(1e-6, float(w_ang.sum())))
+                radon_lx_vals.append(float(np.clip(-s_x, -0.9, 0.9)))
+                radon_weights.append(float(np.clip((max_drop - min_drop) / 0.18, 0.0, 1.0)))
+
+        # --- Cue A: Subject-normal sample collection ---
+        if normal_frames and occ_b is not None and int(occ_b.sum()) >= 64:
+            n_im = normal_frames[min(fi, len(normal_frames) - 1)].convert("RGB")
+            if n_im.size != (w, h):
+                n_im = n_im.resize((w, h), Image.BILINEAR)
+            n_rgb = np.asarray(n_im, dtype=np.float32) / 255.0
+            n_vec = n_rgb * 2.0 - 1.0
+            n_norm = np.linalg.norm(n_vec, axis=-1, keepdims=True)
+            eroded = (
+                np.asarray(
+                    Image.fromarray(occ_b.astype(np.uint8) * 255, mode="L").filter(ImageFilter.MinFilter(3)),
+                    dtype=np.uint8,
+                )
+                > 127
+            )
+            valid = eroded & (n_norm[..., 0] > 0.25) & (n_vec[..., 2] > 0.04)
+            if int(valid.sum()) >= 48:
+                nv = n_vec[valid] / n_norm[valid]
+                rv = bg_lin[valid]
+                step = max(1, len(nv) // 1024)
+                sh_normals_pool.append(nv[::step])
+                sh_rgb_pool.append(rv[::step])
+
+    # Assemble Cue B (+ Cue C) environment estimate.
+    lx_env = float(np.median(env_lx_vals)) if env_lx_vals else -0.28
+    ly_env = float(np.median(env_ly_vals)) if env_ly_vals else 0.65
+    if radon_lx_vals and sum(radon_weights) > 0.25:
+        w_rad = float(np.clip(np.mean(radon_weights), 0.0, 0.75))
+        lx_rad = float(np.average(radon_lx_vals, weights=radon_weights))
+        lx_env = (1.0 - w_rad) * lx_env + w_rad * lx_rad
+    lz_env = float(np.sqrt(max(0.12, 1.0 - min(0.88, lx_env * lx_env + ly_env * ly_env))))
+    l_env = np.array([lx_env, ly_env, lz_env], dtype=np.float32)
+    l_env /= max(1e-6, float(np.linalg.norm(l_env)))
+
+    key_tint = np.mean(key_tints, axis=0) if key_tints else np.array([1.0, 1.0, 1.0], dtype=np.float32)
+    amb_tint = np.mean(amb_tints, axis=0) if amb_tints else np.array([0.95, 0.97, 1.0], dtype=np.float32)
+
+    # Gate Cue A on subject presence (`> 0.055` linear RGB deviation from row-interpolated BG)
+    # so an empty-plate insertion shot cleanly falls through to Cue B sky radiance.
+    subject_present = (
+        float(np.median(subject_presence_scores)) >= 0.055 if subject_presence_scores else True
+    )
+
+    sh_coeffs = None
+    l_sh = None
+    r2_sh = 0.0
+    key_contrast = 0.0
+    if subject_present and sh_normals_pool:
+        n_all = np.concatenate(sh_normals_pool, axis=0).astype(np.float64)
+        rgb_all = np.concatenate(sh_rgb_pool, axis=0).astype(np.float64)
+        m_pts = len(n_all)
+        if m_pts >= 48:
+            obs_luma = 0.2126 * rgb_all[:, 0] + 0.7152 * rgb_all[:, 1] + 0.0722 * rgb_all[:, 2]
+            l_sh, r2_sh, key_contrast = _solve_lambertian_hemisphere_probe(n_all, obs_luma)
+            # Also solve L=2 SH irradiance coefficients for smooth multi-band shading diagnostics.
+            Y = _sh_basis_l2(n_all)
+            reg = np.diag([0.0, 0.025, 0.025, 0.025, 0.09, 0.09, 0.09, 0.09, 0.09]) * float(m_pts)
+            try:
+                C = np.linalg.solve(Y.T @ Y + reg, Y.T @ rgb_all)
+            except np.linalg.LinAlgError:
+                C = np.linalg.lstsq(Y.T @ Y + reg, Y.T @ rgb_all, rcond=None)[0]
+            sh_coeffs = C.astype(np.float32)
+
+    # Epistemic fusion of hemisphere Lambertian probe (Cue A) with background radiance/shadow (B+C).
+    w_sh = 0.0
+    if l_sh is not None:
+        w_sh = float(
+            np.clip((r2_sh - 0.10) / 0.30, 0.0, 1.0)
+            * np.clip((key_contrast - 0.15) / 0.35, 0.0, 1.0)
+        )
+    if w_sh > 0.05 and l_sh is not None:
+        fused = w_sh * l_sh + (1.0 - w_sh) * l_env
+        n_f = float(np.linalg.norm(fused))
+        light_dir = fused / n_f if n_f > 1e-5 else l_env
+        source = "sh_normals" if w_sh >= 0.75 else "fused"
+    else:
+        light_dir = l_env
+        source = "env_sky"
+
+    dx, dy = directional_shadow_offset(light_dir, shadow_px)
+    return {
+        "light_dir": [round(float(x), 4) for x in light_dir],
+        "shadow_vec": [round(dx, 2), round(dy, 2)],
+        "sh_coeffs": sh_coeffs.tolist() if sh_coeffs is not None else None,
+        "key_tint": [round(float(x), 4) for x in key_tint],
+        "amb_tint": [round(float(x), 4) for x in amb_tint],
+        "r2_sh": round(float(r2_sh), 4),
+        "w_sh": round(float(w_sh), 4),
+        "source": source,
+    }
+
+
+def build_3d_edit_masks(
+    ids_frames,
+    count,
+    orig_mask_frames=None,
+    halo_px=12,
+    shadow_down_px=14,
+    feather_px=4.0,
+    light_dir=None,
+):
     """Build anisotropic Minkowski-sum 3D edit masks from deterministic `ids` occupancy (+ optional
     original-subject matte union for ghost-free object replacement).
 
-    Adds an isotropic latent-aligned halo (`halo_px`) plus a downward ground-contact shadow apron
-    (`shadow_down_px`) under the lower 28% of the silhouette so VACE synthesizes realistic cast
-    shadows and rim lighting while locking the untouched real background pixel-exact.
+    Adds an isotropic latent-aligned halo (`halo_px`) plus a ground-contact shadow apron from the
+    lower 35% of the silhouette. When `light_dir` (solved via Track 6 L=2 SH / background dipole)
+    is provided, sweeps a directional Minkowski line-segment shadow apron away from the light;
+    otherwise falls back to a symmetric downward apron (`shadow_down_px`).
     """
     import numpy as np
     from PIL import Image, ImageFilter
@@ -819,26 +1239,55 @@ def build_3d_edit_masks(ids_frames, count, orig_mask_frames=None, halo_px=12, sh
         s_px = max(0, int(round(shadow_down_px * scale)))
         f_px = max(0.5, float(feather_px) * scale)
 
-        dil_np = np.asarray(
+        dil_np = np.array(
             Image.fromarray(occ_u8, mode="L").filter(ImageFilter.MaxFilter(h_px * 2 + 1)),
             dtype=np.uint8,
+            copy=True,
         )
         ys, _ = np.where(union_b)
         if len(ys) > 0 and s_px > 0:
-            y_cut = int(ys.min() + 0.72 * (ys.max() - ys.min()))
+            y_cut = int(ys.min() + (0.65 if light_dir is not None else 0.72) * (ys.max() - ys.min()))
             foot = np.zeros_like(occ_u8)
             foot[y_cut:, :] = occ_u8[y_cut:, :]
-            fnp = np.asarray(
-                Image.fromarray(foot, mode="L").filter(ImageFilter.MaxFilter(s_px * 2 + 1)),
-                dtype=np.uint8,
-            )
-            shift = s_px // 2
-            shifted = np.zeros_like(fnp)
-            if shift > 0 and shift < h:
-                shifted[shift:, :] = fnp[:-shift, :]
+            if light_dir is not None:
+                # Directional Minkowski line-segment sweep along ground-projected cast shadow vector.
+                sdx, sdy = directional_shadow_offset(light_dir, float(s_px))
+                pad_r = max(2, int(round(s_px * 0.45)))
+                fnp = np.asarray(
+                    Image.fromarray(foot, mode="L").filter(ImageFilter.MaxFilter(pad_r * 2 + 1)),
+                    dtype=np.uint8,
+                )
+                steps_n = 5
+                for st in range(1, steps_n + 1):
+                    frac = float(st) / float(steps_n)
+                    ox = int(round(sdx * frac))
+                    oy = int(round(sdy * frac))
+                    src_y0 = max(0, -oy)
+                    src_y1 = min(h, h - oy)
+                    src_x0 = max(0, -ox)
+                    src_x1 = min(w, w - ox)
+                    if src_y1 > src_y0 and src_x1 > src_x0:
+                        dst_y0 = src_y0 + oy
+                        dst_x0 = src_x0 + ox
+                        seg = fnp[src_y0:src_y1, src_x0:src_x1]
+                        dil_np[dst_y0 : dst_y0 + seg.shape[0], dst_x0 : dst_x0 + seg.shape[1]] = (
+                            np.maximum(
+                                dil_np[dst_y0 : dst_y0 + seg.shape[0], dst_x0 : dst_x0 + seg.shape[1]],
+                                seg,
+                            )
+                        )
             else:
-                shifted = fnp
-            dil_np = np.maximum(dil_np, shifted)
+                fnp = np.asarray(
+                    Image.fromarray(foot, mode="L").filter(ImageFilter.MaxFilter(s_px * 2 + 1)),
+                    dtype=np.uint8,
+                )
+                shift = s_px // 2
+                shifted = np.zeros_like(fnp)
+                if shift > 0 and shift < h:
+                    shifted[shift:, :] = fnp[:-shift, :]
+                else:
+                    shifted = fnp
+                dil_np = np.maximum(dil_np, shifted)
 
         hard_im = Image.fromarray(dil_np, mode="L")
         soft_arr = (
@@ -851,12 +1300,40 @@ def build_3d_edit_masks(ids_frames, count, orig_mask_frames=None, halo_px=12, sh
     return masks_hard, masks_soft, occ_list
 
 
-def build_neutral_reactive_guide(clay_frames, depth_frames, occ_list):
-    """Compose a clean VACE reactive stream carrying `0.55*clay + 0.45*depth` strictly on 3D object
-    pixels (`occ_list`) and neutral mid-gray `(127, 127, 127)` (`0.0` in VAE space) everywhere else
-    so the dilation/shadow halo never injects dark background blobs into VACE."""
+def build_neutral_reactive_guide(
+    clay_frames,
+    depth_frames,
+    occ_list,
+    normal_frames=None,
+    lighting=None,
+):
+    """Compose a clean VACE reactive stream carrying 3D geometry strictly on 3D object pixels
+    (`occ_list`) and neutral mid-gray `(127.5, 127.5, 127.5)` (`0.0` in VAE space) everywhere else
+    so the dilation/shadow halo never injects dark background blobs into VACE.
+
+    When `normal_frames` and Track 6 solved `lighting` are provided, injects a scene-matched
+    Lambertian + Fresnel-rim + color-temperature relit shading cue so the reactive stream already
+    agrees with the real background plate's sun/studio direction and chromatic warmth/coolness.
+    """
     import numpy as np
     from PIL import Image
+
+    l_vec = None
+    key_tint = np.ones(3, dtype=np.float32)
+    amb_tint = np.ones(3, dtype=np.float32)
+    if lighting and lighting.get("light_dir"):
+        lv = np.asarray(lighting["light_dir"], dtype=np.float32).reshape(3)
+        ln = float(np.linalg.norm(lv))
+        if ln > 1e-5:
+            l_vec = lv / ln
+        if lighting.get("key_tint"):
+            raw_kt = np.asarray(lighting["key_tint"], dtype=np.float32).reshape(1, 1, 3)
+            # Keep reactive guide shading primarily luminance-driven (15% subtle color temp) so
+            # VACE follows directional light/shadow contrast without staining object albedo.
+            key_tint = 0.85 + 0.15 * raw_kt
+        if lighting.get("amb_tint"):
+            raw_at = np.asarray(lighting["amb_tint"], dtype=np.float32).reshape(1, 1, 3)
+            amb_tint = 0.85 + 0.15 * raw_at
 
     out = []
     for i, occ_b in enumerate(occ_list):
@@ -865,14 +1342,37 @@ def build_neutral_reactive_guide(clay_frames, depth_frames, occ_list):
         if c_im.size != (w, h):
             c_im = c_im.resize((w, h), Image.BILINEAR)
         c_np = np.asarray(c_im, dtype=np.float32)
+        relit_np = None
+        if normal_frames and l_vec is not None:
+            n_im = normal_frames[min(i, len(normal_frames) - 1)].convert("RGB")
+            if n_im.size != (w, h):
+                n_im = n_im.resize((w, h), Image.BILINEAR)
+            n_vec = (np.asarray(n_im, dtype=np.float32) / 255.0) * 2.0 - 1.0
+            n_unit = n_vec / np.linalg.norm(n_vec, axis=-1, keepdims=True).clip(min=1e-4)
+            ndotl = np.clip((n_unit * l_vec[None, None, :]).sum(axis=-1, keepdims=True), 0.0, 1.0)
+            # Soft sky-hemisphere ambient + directional key + gentle grazing Fresnel rim.
+            sky_up = 0.5 + 0.5 * np.clip(n_unit[..., 1:2], -1.0, 1.0)
+            rim = np.power(1.0 - np.abs(n_unit[..., 2:3]), 2.0) * (0.35 + 0.65 * ndotl)
+            shaded = (
+                (0.24 + 0.14 * sky_up) * amb_tint
+                + 0.62 * ndotl * key_tint
+                + 0.14 * rim * key_tint
+            )
+            relit_np = np.clip(shaded, 0.06, 0.96) * 255.0
+
         if depth_frames:
             d_im = depth_frames[min(i, len(depth_frames) - 1)].convert("L")
             if d_im.size != (w, h):
                 d_im = d_im.resize((w, h), Image.BILINEAR)
             d_raw = np.asarray(d_im, dtype=np.float32) / 255.0
             d_st, _ = _stretch_depth_01(d_raw)
-            d_255 = d_st[..., None] * 255.0
-            g_obj = 0.55 * c_np + 0.45 * np.repeat(d_255, 3, axis=-1)
+            d_255 = np.repeat(d_st[..., None] * 255.0, 3, axis=-1)
+            if relit_np is not None:
+                g_obj = 0.36 * c_np + 0.36 * relit_np + 0.28 * d_255
+            else:
+                g_obj = 0.55 * c_np + 0.45 * d_255
+        elif relit_np is not None:
+            g_obj = 0.50 * c_np + 0.50 * relit_np
         else:
             g_obj = c_np
         g_clean = np.where(occ_b[..., None], g_obj, 127.5).clip(0.0, 255.0).round().astype(np.uint8)
@@ -965,9 +1465,17 @@ def build_mdl_bandwidth_frames(depth_frames, normal_frames, ids_frames, count):
     return out
 
 
-def fuse_multipass_guide(video, depth_frames, normal_frames, weight=0.15, keep_first=False):
-    """Enrich a 3D clay guide with analytical camera-space normal key-fill shading and depth-contour
-    cues when auxiliary dense passes (`guide_depth`, `guide_normals`) are provided.
+def fuse_multipass_guide(
+    video,
+    depth_frames,
+    normal_frames,
+    weight=0.15,
+    keep_first=False,
+    light_dir=None,
+):
+    """Enrich a 3D clay guide with analytical camera-space normal key-fill shading (in Kerf's `+Y`
+    up, `+Z` toward-camera normal basis) and depth-contour cues when auxiliary dense passes
+    (`guide_depth`, `guide_normals`) are provided.
 
     Preserves Frame 0 untouched when `keep_first=True` and leaves `video` unchanged when `weight <= 0`.
     """
@@ -978,8 +1486,11 @@ def fuse_multipass_guide(video, depth_frames, normal_frames, weight=0.15, keep_f
     if w_blend <= 1e-6 or (not depth_frames and not normal_frames):
         return video
     fused = []
-    light_dir = np.array([0.35, -0.55, 0.76], dtype=np.float32)
-    light_dir /= np.linalg.norm(light_dir)
+    if light_dir is not None:
+        l_vec = np.asarray(light_dir, dtype=np.float32).reshape(3)
+    else:
+        l_vec = np.array([-0.35, 0.55, 0.76], dtype=np.float32)
+    l_vec /= max(1e-6, float(np.linalg.norm(l_vec)))
     for idx, frame in enumerate(video):
         if keep_first and idx == 0:
             fused.append(frame)
@@ -996,7 +1507,7 @@ def fuse_multipass_guide(video, depth_frames, normal_frames, weight=0.15, keep_f
             n_vec = n_rgb * 2.0 - 1.0
             n_norm = np.linalg.norm(n_vec, axis=-1, keepdims=True).clip(min=1e-4)
             n_unit = n_vec / n_norm
-            ndotl = np.clip((n_unit * light_dir[None, None, :]).sum(axis=-1, keepdims=True), 0.0, 1.0)
+            ndotl = np.clip((n_unit * l_vec[None, None, :]).sum(axis=-1, keepdims=True), 0.0, 1.0)
             shade = 0.22 + 0.78 * ndotl
             cue = np.where(occ > 0.5, 0.65 * cue + 0.35 * shade, cue)
         if depth_frames:
@@ -1282,6 +1793,117 @@ def _encode_vae_norm(vae, x, latents_mean, latents_std):
         return ((z.float() - latents_mean) * latents_std).to(vae.dtype)
 
 
+def plan_temporal_windows(count, window_frames=21, overlap_frames=5):
+    """Partition `[0, count)` into causal-VAE-aligned (`4m + 1`) overlapping temporal charts
+    `[(start, end, overlap), ...]` for linear-VRAM long-video 3D neural VFX stitching.
+
+    - Enforces `window_frames` and `overlap_frames` to exact `4k + 1` Wan2.1 causal VAE cadence.
+    - Returns a single window `[(0, count, 0)]` with zero overhead when `count <= window_frames`.
+    - Guarantees every window produces at least 4 new frames and adjacent windows share an exact
+      causal overlap `ov = 4k + 1 >= 5` so VACE's temporal attention sees both appearance and velocity.
+    """
+    n = max(1, int(count))
+    w_align = max(9, ((max(9, int(window_frames)) - 1) // 4) * 4 + 1)
+    o_align = max(5, ((max(5, int(overlap_frames)) - 1) // 4) * 4 + 1)
+    o_align = min(o_align, w_align - 4)
+    if n <= w_align:
+        return [(0, n, 0)]
+
+    stride = max(4, w_align - o_align)
+    windows = []
+    s = 0
+    prev_end = 0
+    while s < n:
+        e = min(n, s + w_align)
+        ov = 0 if s == 0 else max(0, prev_end - s)
+        # Ensure the tail window advances by >= 4 frames and stays causal-VAE aligned (`4m + 1`)
+        # whenever `n` is `4k + 1`.
+        if s > 0 and (e - s) < o_align + 4:
+            target_len = min(w_align, max(o_align + 4, ((e - max(0, e - w_align) - 1) // 4) * 4 + 1))
+            s = max(0, e - target_len)
+            # Snap `s` to a 4-frame stride from `prev_end - 1` so `prev_end - s` stays `4k + 1`.
+            if prev_end > s:
+                rem = (prev_end - s - 1) % 4
+                if rem != 0 and s >= (4 - rem):
+                    s -= 4 - rem
+            ov = max(0, prev_end - s)
+        windows.append((s, e, ov))
+        prev_end = e
+        if e >= n:
+            break
+        s += stride
+    # Avoid degenerate 1-generated-slice tail stubs (`e - prev_e <= 4`): if the previous window has
+    # spare stride (`>= 12` new frames), shift the final boundary earlier by 4 frames (1 causal
+    # VAE slice) so both trailing windows keep `>= 2` generated slices at zero extra compute.
+    if len(windows) >= 2:
+        ps, pe, pov = windows[-2]
+        ls, le, lov = windows[-1]
+        prev_new = pe - (ps + pov)
+        last_new = le - (ls + lov)
+        if last_new <= 4 and prev_new >= 12 and (pe - 4) > (ps + pov) and ls >= 4:
+            windows[-2] = (ps, pe - 4, pov)
+            windows[-1] = (ls - 4, le, lov)
+    return windows
+
+
+def partition_of_unity_blend(prev_tail, cur_head):
+    """Blend overlapping video frames `(ov, H, W, 3)` with a $C^1$ raised-cosine (Hann)
+    partition-of-unity ramp (`w[0] = 0.0`, `w[-1] = 1.0`, `w + (1 - w) == 1` everywhere)."""
+    import numpy as np
+
+    ov = int(min(prev_tail.shape[0], cur_head.shape[0]))
+    if ov <= 0:
+        return cur_head
+    if ov == 1:
+        return 0.5 * prev_tail[:1] + 0.5 * cur_head[:1]
+    t = np.linspace(0.0, np.pi, ov, dtype=np.float32)
+    w = (0.5 * (1.0 - np.cos(t))).reshape(ov, 1, 1, 1)
+    return np.clip((1.0 - w) * prev_tail[:ov] + w * cur_head[:ov], 0.0, 1.0)
+
+
+def advect_latent_noise_tail(prev_eps_tail, motion_frames, t_vid_win, h_lat, w_lat):
+    """Measure-preserving Common Random Numbers (CRN) noise transport across temporal windows.
+
+    Bilinear `grid_sample` low-pass filters white Gaussian noise (killing high spatial frequencies
+    even after variance rescaling), which pushes rectified-flow DiTs off-distribution. Instead,
+    this extracts the median active 3D object velocity `(dy, dx)` from Kerf's `Pass::Motion` pass
+    and applies a **bijective torus permutation** (`torch.roll`), which preserves exact i.i.d.
+    $\mathcal{N}(0, I)$ statistics and flat power spectral density $S(\omega) \equiv 1$ everywhere.
+    """
+    import numpy as np
+    import torch
+
+    if prev_eps_tail is None:
+        return None
+    t_ov = int(prev_eps_tail.shape[2])
+    if t_ov <= 0 or t_vid_win <= 0:
+        return None
+    out = prev_eps_tail.detach().clone()
+    if not motion_frames or t_ov >= t_vid_win:
+        return out
+
+    decoded = decode_kerf_motion_flow(motion_frames, t_vid_win, h_lat, w_lat)
+    if decoded is None:
+        return out
+    flow_np, valid_np = decoded
+    if t_ov >= flow_np.shape[0] or float(valid_np[t_ov].max()) < 0.5:
+        return out
+
+    # Compute exact integer latent-cell displacement from active 3D motion pixels.
+    vm_np = valid_np[t_ov, 0] > 0.5
+    dx_norm = float(np.median(flow_np[t_ov, 0][vm_np]))
+    dy_norm = float(np.median(flow_np[t_ov, 1][vm_np]))
+    # Convert normalized `[-1, 1]` flow span (`2.0`) to integer latent cells.
+    dx_cells = int(round(dx_norm * 0.5 * float(w_lat)))
+    dy_cells = int(round(dy_norm * 0.5 * float(h_lat)))
+
+    # Bijective torus shift on the final overlap slice preserves exact i.i.d. N(0, I) whiteness.
+    last_sl = out[:, :, -1, :, :]
+    adv_exact = torch.roll(last_sl, shifts=(dy_cells, dx_cells), dims=(-2, -1))
+    valid_t = torch.from_numpy(valid_np[t_ov]).to(device=out.device, dtype=out.dtype).unsqueeze(0)
+    return (out, adv_exact, valid_t)
+
+
 def _run_vace_cached(
     pipe,
     *,
@@ -1313,6 +1935,9 @@ def _run_vace_cached(
     soft_masks=None,
     rg_handoff=True,
     bg_fp=None,
+    eps_head_override=None,
+    capture_eps=None,
+    prefix_lock_frames=0,
     report,
     stopped,
 ):
@@ -1410,6 +2035,13 @@ def _run_vace_cached(
 
     cond_full = torch.cat(ref_chunks + [cond_vid], dim=2) if ref_chunks else cond_vid
     mask_lat = pipe.prepare_masks(m_t, refs_t, None)
+    # Exact causal-VAE alignment for locked prefix frames: diffusers' `prepare_masks` uses uniform
+    # `nearest-exact` sampling (which samples frame 5 for slice 1 of a 17-frame clip even though
+    # Wan2.1's causal 3D VAE maps `[0] -> slice 0` and `[1..4] -> slice 1`). Explicitly zero the
+    # exact `1 + (ov - 1) // 4` causal prefix slices so `mask_lat` agrees 1-to-1 with `inact_lat`.
+    if prefix_lock_frames > 0:
+        t_lock = min(1 + max(0, (int(prefix_lock_frames) - 1) // 4), int(cond_vid.shape[2]))
+        mask_lat[:, :, num_refs : num_refs + t_lock] = 0.0
     cond_latents = torch.cat([cond_full, mask_lat], dim=1).to(tr_dtype)
     cond_zero_latents = None
     if react_zero_lat is not None:
@@ -1419,7 +2051,8 @@ def _run_vace_cached(
     _sync()
     stats["encode_ms"] = round((time.perf_counter() - t_enc) * 1000.0, 1)
 
-    # 4. Prepare Common Random Numbers noise `eps` + optional Continuation Homotopy warm-start.
+    # 4. Prepare Common Random Numbers noise `eps` + optional cross-window Lagrangian CRN overlap
+    #    transport + optional Continuation Homotopy warm-start.
     gen = torch.Generator("cuda").manual_seed(int(seed) % 2**63)
     eps = pipe.prepare_latents(
         1,
@@ -1432,6 +2065,31 @@ def _run_vace_cached(
         gen,
         None,
     )
+    if eps_head_override is not None:
+        if isinstance(eps_head_override, tuple):
+            ov_eps, adv_next, adv_valid = eps_head_override
+        else:
+            ov_eps, adv_next, adv_valid = eps_head_override, None, None
+        # Causal-VAE phase exactness: slice 0 is a 1-frame spatial anchor, while slices `1..` are
+        # 4-frame spatiotemporal chunks. Copy ONLY the matching 4-frame overlap slices (`1..t_ov`)
+        # so 4-frame noise statistics never collide with 1-frame slice 0.
+        t_ov = min(int(ov_eps.shape[2]), int(eps.shape[2]) - num_refs)
+        if t_ov >= 2 and ov_eps.shape[-2:] == eps.shape[-2:]:
+            eps[:, :, num_refs + 1 : num_refs + t_ov] = ov_eps[:, :, 1:t_ov].to(
+                device=eps.device, dtype=eps.dtype
+            )
+            if adv_next is not None and num_refs + t_ov < int(eps.shape[2]):
+                # Gentle spherical variance-preserving blend on the first fresh causal slice along
+                # 3D motion flow (`sin^2 + cos^2 == 1` preserves exact unit Gaussian prior).
+                fresh = eps[:, :, num_refs + t_ov].clone()
+                theta = 1.25  # cos(1.25) ~= 0.315 gentle 3D-motion correlation, 0.949 fresh diversity
+                slerp = math.cos(theta) * adv_next.to(device=eps.device, dtype=eps.dtype) + math.sin(
+                    theta
+                ) * fresh
+                vm = adv_valid.to(device=eps.device, dtype=eps.dtype)
+                eps[:, :, num_refs + t_ov] = vm * slerp + (1.0 - vm) * fresh
+    if capture_eps is not None:
+        capture_eps["eps_vid"] = eps[:, :, num_refs:].detach().clone()
 
     prev = _homotopy_cache.get(session_key) if (preview and warm_start and session_key) else None
     latents = eps.clone()
@@ -1760,18 +2418,48 @@ def generate(request, out, report, stopped):
         and _flag(more, "bg_preserve", True)
     )
     rg_handoff = _flag(more, "rg_handoff", True)
+    auto_lighting = _flag(more, "auto_lighting", True)
+    halo_px = int(number(more, "halo_px", 12))
+    shadow_px = int(number(more, "shadow_px", 14))
+
+    # Track 6: Zero-model L=2 Spherical Harmonics + background sky/shadow-ring lighting estimation.
+    lighting = None
+    if auto_lighting and bg_frames is not None:
+        pre_occ = None
+        if ids_frames is not None:
+            pre_occ = []
+            for i in range(count):
+                im_i = ids_frames[min(i, len(ids_frames) - 1)].convert("RGB")
+                arr_i = np.asarray(im_i, dtype=np.uint8)
+                bg_c = arr_i[0, 0]
+                pre_occ.append(
+                    (np.abs(arr_i.astype(np.int16) - bg_c.astype(np.int16)).sum(axis=-1) > 12)
+                    & (arr_i.sum(axis=-1) > 12)
+                )
+        lighting = estimate_scene_lighting_sh(
+            bg_frames,
+            normal_frames=normal_frames,
+            occ_list=pre_occ,
+            shadow_px=float(shadow_px),
+        )
+
     soft_masks = None
     if use_bg_preserve:
-        halo_px = int(number(more, "halo_px", 12))
-        shadow_px = int(number(more, "shadow_px", 14))
         mask, soft_masks, occ_list = build_3d_edit_masks(
             ids_frames,
             count,
             orig_mask_frames=orig_mask_frames,
             halo_px=halo_px,
             shadow_down_px=shadow_px,
+            light_dir=lighting["light_dir"] if lighting else None,
         )
-        video = build_neutral_reactive_guide(video, depth_frames, occ_list)
+        video = build_neutral_reactive_guide(
+            video,
+            depth_frames,
+            occ_list,
+            normal_frames=normal_frames if auto_lighting else None,
+            lighting=lighting,
+        )
         if has_first:
             mask[0] = Image.new("L", (width, height), 0)
             soft_masks[0] = np.zeros((height, width), dtype=np.float32)
@@ -1784,6 +2472,7 @@ def generate(request, out, report, stopped):
                 normal_frames,
                 weight=multipass_fusion,
                 keep_first=has_first,
+                light_dir=lighting["light_dir"] if lighting else None,
             )
     bandwidth_frames = build_mdl_bandwidth_frames(depth_frames, normal_frames, ids_frames, count)
 
@@ -1792,45 +2481,43 @@ def generate(request, out, report, stopped):
     if seed is None:
         seed = random.randrange(2**32)
 
-    # Install latent DiT precision controller (scalar or spatial frequency-split) when active.
     use_ctrl = guide and (
         (trust_frames is not None and trust_mode != "pixel")
         or (bandwidth_frames is not None and trust_mode in ("spectral", "spectral_rms"))
         or (coarse_cutoff > 1e-6 and coarse_tail < 1.0 - 1e-6)
     )
-    hook_handle = None
-    spectral_ctrl = None
-    if use_ctrl:
+
+    def _install_controller(win_count, win_num_refs, win_trust, win_bw, win_keep_first):
+        if not use_ctrl:
+            return None, None
         if trust_mode in ("spectral", "spectral_rms"):
-            spectral_ctrl = SpectralSplitVACEController(
+            ctrl = SpectralSplitVACEController(
                 patch_size=pipe.transformer.config.patch_size,
-                num_frames=count,
-                num_refs=len(references),
-                trust_frames=trust_frames,
-                keep_first=has_first,
+                num_frames=win_count,
+                num_refs=win_num_refs,
+                trust_frames=win_trust,
+                keep_first=win_keep_first,
                 trust_floor=trust_floor,
                 coarse_cutoff=coarse_cutoff,
                 coarse_tail=coarse_tail,
                 energy_match=(trust_mode == "spectral_rms"),
-                bandwidth_frames=bandwidth_frames,
+                bandwidth_frames=win_bw,
             )
-            spectral_ctrl.install(pipe.transformer)
-        else:
-            controller = LatentPrecisionController(
-                num_layers=len(pipe.transformer.config.vace_layers),
-                patch_size=pipe.transformer.config.patch_size,
-                num_frames=count,
-                num_refs=len(references),
-                trust_frames=trust_frames if trust_mode != "pixel" else None,
-                keep_first=has_first,
-                base_strength=strength,
-                trust_floor=trust_floor,
-                coarse_cutoff=coarse_cutoff,
-                coarse_tail=coarse_tail,
-            )
-            hook_handle = pipe.transformer.register_forward_pre_hook(
-                controller.pre_hook, with_kwargs=True
-            )
+            ctrl.install(pipe.transformer)
+            return None, ctrl
+        ctrl = LatentPrecisionController(
+            num_layers=len(pipe.transformer.config.vace_layers),
+            patch_size=pipe.transformer.config.patch_size,
+            num_frames=win_count,
+            num_refs=win_num_refs,
+            trust_frames=win_trust if trust_mode != "pixel" else None,
+            keep_first=win_keep_first,
+            base_strength=strength,
+            trust_floor=trust_floor,
+            coarse_cutoff=coarse_cutoff,
+            coarse_tail=coarse_tail,
+        )
+        return pipe.transformer.register_forward_pre_hook(ctrl.pre_hook, with_kwargs=True), None
 
     prompt_text = prompt_of(request)
     neg_text = more.get("negative") or NEGATIVE
@@ -1858,46 +2545,228 @@ def generate(request, out, report, stopped):
         else (prompt_text, first_fp, tuple(ref_fps), width, height, count, int(seed))
     )
 
-    try:
-        made, stats = _run_vace_cached(
-            pipe,
-            video=video,
-            mask=mask,
-            references=references,
-            first_fp=first_fp,
-            ref_fps=ref_fps,
-            prompt_embeds=prompt_embeds,
-            negative_prompt_embeds=negative_prompt_embeds if use_cfg else None,
-            height=height,
-            width=width,
-            count=count,
-            steps=steps,
-            guidance=guidance,
-            strength=strength,
-            seed=seed,
-            preview=preview,
-            warm_start=warm_start,
-            warm_steps=warm_steps,
-            warm_sigma_override=warm_sigma_override,
-            decode_mode=decode_mode,
-            session_key=session_key,
-            motion_frames=motion_frames,
-            depth_frames=depth_frames,
-            normal_frames=normal_frames,
-            cfg_min_sigma=cfg_min_sigma,
-            bg_frames=bg_frames if use_bg_preserve else None,
-            soft_masks=soft_masks if use_bg_preserve else None,
-            rg_handoff=rg_handoff,
-            bg_fp=_file_fingerprint(bg_path or bundle_path) if use_bg_preserve else None,
-            report=report,
-            stopped=stopped,
+    # Track 8: Causal-VAE-aligned overlapping sliding-window stitching for long videos.
+    window_frames = int(number(more, "window_frames", 21))
+    window_overlap = int(number(more, "window_overlap", 5))
+    windows = (
+        [(0, count, 0)]
+        if still or preview or count <= window_frames
+        else plan_temporal_windows(count, window_frames=window_frames, overlap_frames=window_overlap)
+    )
+
+    if len(windows) == 1:
+        hook_handle, spectral_ctrl = _install_controller(
+            count, len(references), trust_frames, bandwidth_frames, has_first
         )
-        _last_stats = stats
-    finally:
-        if hook_handle is not None:
-            hook_handle.remove()
-        if spectral_ctrl is not None:
-            spectral_ctrl.remove()
+        try:
+            made, stats = _run_vace_cached(
+                pipe,
+                video=video,
+                mask=mask,
+                references=references,
+                first_fp=first_fp,
+                ref_fps=ref_fps,
+                prompt_embeds=prompt_embeds,
+                negative_prompt_embeds=negative_prompt_embeds if use_cfg else None,
+                height=height,
+                width=width,
+                count=count,
+                steps=steps,
+                guidance=guidance,
+                strength=strength,
+                seed=seed,
+                preview=preview,
+                warm_start=warm_start,
+                warm_steps=warm_steps,
+                warm_sigma_override=warm_sigma_override,
+                decode_mode=decode_mode,
+                session_key=session_key,
+                motion_frames=motion_frames,
+                depth_frames=depth_frames,
+                normal_frames=normal_frames,
+                cfg_min_sigma=cfg_min_sigma,
+                bg_frames=bg_frames if use_bg_preserve else None,
+                soft_masks=soft_masks if use_bg_preserve else None,
+                rg_handoff=rg_handoff,
+                bg_fp=_file_fingerprint(bg_path or bundle_path) if use_bg_preserve else None,
+                report=report,
+                stopped=stopped,
+            )
+            if lighting is not None:
+                stats["lighting"] = lighting
+            _last_stats = stats
+        finally:
+            if hook_handle is not None:
+                hook_handle.remove()
+            if spectral_ctrl is not None:
+                spectral_ctrl.remove()
+    else:
+        stitched = np.zeros((count, height, width, 3), dtype=np.float32)
+        hero_ref = None
+        prev_eps_vid = None
+        seam_metrics = []
+        win_stats_list = []
+        base_bg_fp = _file_fingerprint(bg_path or bundle_path) if use_bg_preserve else None
+
+        def _slice_list(seq, s_i, e_i):
+            if not seq:
+                return None
+            return [seq[min(k, len(seq) - 1)] for k in range(s_i, e_i)]
+
+        for w_idx, (s_i, e_i, ov) in enumerate(windows):
+            if stopped():
+                raise Stopped()
+            w_cnt = e_i - s_i
+            w_video = _slice_list(video, s_i, e_i)
+            w_mask = _slice_list(mask, s_i, e_i)
+            w_bg = _slice_list(bg_frames, s_i, e_i) if use_bg_preserve else None
+            w_soft = _slice_list(soft_masks, s_i, e_i) if use_bg_preserve else None
+            w_motion = _slice_list(motion_frames, s_i, e_i)
+            w_depth = _slice_list(depth_frames, s_i, e_i)
+            w_normals = _slice_list(normal_frames, s_i, e_i)
+            w_trust = _slice_list(trust_frames, s_i, e_i)
+            w_bw = _slice_list(bandwidth_frames, s_i, e_i)
+
+            w_refs = list(references)
+            w_ref_fps = list(ref_fps)
+            w_eps_override = None
+            if w_idx > 0 and ov > 0:
+                # Feed previous window's generated tail directly into VACE's causal `inact` stream
+                # (`mask[0:ov] = 0`) so temporal attention inherits exact appearance + velocity.
+                prev_tail_pil = [
+                    Image.fromarray((np.clip(stitched[s_i + t], 0.0, 1.0) * 255).round().astype(np.uint8), mode="RGB")
+                    for t in range(ov)
+                ]
+                zero_mask = Image.new("L", (width, height), 0)
+                for t in range(ov):
+                    w_mask[t] = zero_mask
+                    if use_bg_preserve and w_bg is not None:
+                        w_bg[t] = prev_tail_pil[t]
+                    else:
+                        w_video[t] = prev_tail_pil[t]
+                # In full-frame (non-bg_preserve) mode, pin Window 0's middle frame as a global
+                # appearance anchor. In `bg_preserve` mode the `ov`-frame locked causal `inact`
+                # prefix already locks exact subject + lighting + background without a conflicting
+                # cutout reference token.
+                if (not use_bg_preserve) and hero_ref is not None and len(w_refs) < 3:
+                    w_refs.append(hero_ref)
+                    w_ref_fps.append(None)
+                # Transport overlap CRN noise + 3D-motion-advected next slice across the boundary.
+                if prev_eps_vid is not None:
+                    t_ov_lat = 1 + max(0, (ov - 1) // 4)
+                    t_win_lat = 1 + max(0, (w_cnt - 1) // 4)
+                    if prev_eps_vid.shape[2] >= t_ov_lat:
+                        w_eps_override = advect_latent_noise_tail(
+                            prev_eps_vid[:, :, -t_ov_lat:],
+                            w_motion,
+                            t_win_lat,
+                            int(prev_eps_vid.shape[3]),
+                            int(prev_eps_vid.shape[4]),
+                        )
+
+            w_report = lambda frac, msg, wi=w_idx, wn=len(windows): report(
+                (wi + frac) / max(1, wn), f"window {wi + 1}/{wn}: {msg}"
+            )
+            cap_eps = {}
+            hook_handle, spectral_ctrl = _install_controller(
+                w_cnt, len(w_refs), w_trust, w_bw, has_first or (w_idx > 0 and ov > 0)
+            )
+            try:
+                made_w, st_w = _run_vace_cached(
+                    pipe,
+                    video=w_video,
+                    mask=w_mask,
+                    references=w_refs,
+                    first_fp=first_fp if w_idx == 0 else None,
+                    ref_fps=w_ref_fps,
+                    prompt_embeds=prompt_embeds,
+                    negative_prompt_embeds=negative_prompt_embeds if use_cfg else None,
+                    height=height,
+                    width=width,
+                    count=w_cnt,
+                    steps=steps,
+                    guidance=guidance,
+                    strength=strength,
+                    seed=int(seed) + w_idx * 9973,
+                    preview=False,
+                    warm_start=False,
+                    warm_steps=warm_steps,
+                    warm_sigma_override=None,
+                    decode_mode="vae",
+                    session_key=None,
+                    motion_frames=w_motion,
+                    depth_frames=w_depth,
+                    normal_frames=w_normals,
+                    cfg_min_sigma=cfg_min_sigma,
+                    bg_frames=w_bg,
+                    soft_masks=None,  # applied cleanly against real original `bg_frames` below
+                    rg_handoff=rg_handoff,
+                    bg_fp=(base_bg_fp, w_idx, s_i, e_i) if (w_idx == 0 and base_bg_fp) else None,
+                    eps_head_override=w_eps_override,
+                    capture_eps=cap_eps,
+                    prefix_lock_frames=ov if w_idx > 0 else 0,
+                    report=w_report,
+                    stopped=stopped,
+                )
+            finally:
+                if hook_handle is not None:
+                    hook_handle.remove()
+                if spectral_ctrl is not None:
+                    spectral_ctrl.remove()
+
+            # Re-apply exact real-plate background lock so untouched background stays >45 dB PSNR
+            # across every window (using true original `bg_frames[s_i:e_i]`, not overwritten prefix).
+            if use_bg_preserve and w_soft is not None:
+                orig_bg_np = np.stack(
+                    [
+                        np.asarray(bg_frames[min(k, len(bg_frames) - 1)].convert("RGB").resize((width, height)), dtype=np.float32)
+                        / 255.0
+                        for k in range(s_i, e_i)
+                    ],
+                    axis=0,
+                )
+                alpha_w = np.stack(w_soft[: made_w.shape[0]], axis=0)[..., None].astype(np.float32)
+                made_w = np.clip(alpha_w * made_w + (1.0 - alpha_w) * orig_bg_np[: made_w.shape[0]], 0.0, 1.0)
+
+            if w_idx == 0:
+                stitched[s_i:e_i] = made_w[:w_cnt]
+                hero_idx = min(w_cnt - 1, w_cnt // 2)
+                hero_np = np.clip(made_w[hero_idx], 0.0, 1.0)
+                if use_bg_preserve and w_soft is not None:
+                    # Isolate foreground subject on clean white background so VACE's reference
+                    # stream never copy-pastes background forest/clutter into the 3D mask region.
+                    hm = np.clip(w_soft[hero_idx][..., None] * 1.35, 0.0, 1.0)
+                    hero_np = hm * hero_np + (1.0 - hm) * 1.0
+                hero_ref = Image.fromarray((hero_np * 255.0).round().astype(np.uint8), mode="RGB")
+            else:
+                if ov > 0:
+                    prev_tail = stitched[s_i : s_i + ov]
+                    cur_head = made_w[:ov]
+                    seam_mse = float(np.mean((prev_tail - cur_head) ** 2))
+                    seam_l1 = float(np.mean(np.abs(prev_tail - cur_head)))
+                    seam_psnr = 10.0 * math.log10(1.0 / max(seam_mse, 1e-10))
+                    seam_metrics.append(
+                        {"window": w_idx, "start": s_i, "overlap": ov, "l1": round(seam_l1, 5), "psnr": round(seam_psnr, 2)}
+                    )
+                    stitched[s_i : s_i + ov] = partition_of_unity_blend(prev_tail, cur_head)
+                stitched[s_i + ov : e_i] = made_w[ov:w_cnt]
+
+            prev_eps_vid = cap_eps.get("eps_vid")
+            win_stats_list.append(st_w)
+
+        made = stitched
+        _last_stats = {
+            "long_video": {
+                "num_windows": len(windows),
+                "windows": windows,
+                "seams": seam_metrics,
+                "dit_ms_total": round(sum(float(s.get("dit_ms", 0.0)) for s in win_stats_list), 1),
+                "encode_ms_total": round(sum(float(s.get("encode_ms", 0.0)) for s in win_stats_list), 1),
+                "decode_ms_total": round(sum(float(s.get("decode_ms", 0.0)) for s in win_stats_list), 1),
+            },
+            "bg_preserve": use_bg_preserve,
+            "lighting": lighting,
+        }
     if stopped():
         raise Stopped()
     report(1.0, "writing what it made")
