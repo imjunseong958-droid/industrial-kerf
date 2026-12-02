@@ -560,6 +560,7 @@ fn run_once(
                 frame_count: frames,
                 still_at,
                 include_clean_bg: cfg.bg_preserve && model_reads.iter().any(|r| r == "guide_bg"),
+                clean_plate: false,
             },
             &bundle_path,
         )

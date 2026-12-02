@@ -443,6 +443,23 @@ impl Worker {
                 };
                 return self.fit_3d(active_client, operation, &spec, revision);
             }
+            Command::TrackCamera {
+                from,
+                to,
+                max_frames,
+                fov,
+                exclude_bbox,
+                revision,
+            } => {
+                let req = crate::viewer::three_d::TrackCameraRequest {
+                    from,
+                    to,
+                    max_frames,
+                    fov,
+                    exclude_bbox,
+                };
+                return self.track_camera(active_client, operation, &req, revision);
+            }
             Command::MediaReplace { media, path } => active_client.get_state().and_then(|state| {
                 active_client.replace_media_request("ui", operation, &media, &path, state.revision)
             }),
@@ -683,6 +700,92 @@ impl Worker {
                         clip: spec.clip.to_owned(),
                         message: Some(why.clone()),
                         ..Fit3dEvent::default()
+                    }),
+                );
+                error(&self.tx, why);
+                self.publish_as_it_is(active_client);
+                None
+            }
+        }
+    }
+
+    /// `track_camera`: zero-model visual odometry camera tracker solved off-document and applied
+    /// atomically to kerfd, returning the updated state followed by `Event::TrackCamera { status: Ready }`.
+    fn track_camera(
+        &mut self,
+        active_client: &RuntimeClient,
+        operation: &str,
+        req: &crate::viewer::three_d::TrackCameraRequest,
+        expected_revision: u64,
+    ) -> Option<Answer> {
+        use crate::event::{TrackCameraEvent, TrackCameraStatus};
+        use kerf_engine::analysis::camera_track::CameraTrackRegime;
+
+        crate::viewer::three_d::emit_track_camera_running(&self.tx);
+        let opened = active_client
+            .get_document(false)
+            .and_then(|(revision, text)| {
+                kerf_runtime::parse_document(&text).map(|project| (revision, project))
+            });
+        let (revision, project) = match opened {
+            Ok(opened) => opened,
+            Err(err) => {
+                emit(
+                    &self.tx,
+                    Event::TrackCamera(TrackCameraEvent {
+                        status: TrackCameraStatus::Error,
+                        message: Some(err.message.clone()),
+                        ..TrackCameraEvent::default()
+                    }),
+                );
+                return Some(Answer {
+                    result: Err(err),
+                    then: None,
+                    refusal: Some(CommandName::TrackCamera),
+                });
+            }
+        };
+        let target_rev = if expected_revision > 0 && expected_revision == revision {
+            expected_revision
+        } else {
+            revision
+        };
+        match crate::viewer::three_d::plan_track_camera(&project, &self.directory, req) {
+            Ok(plan) => {
+                let regime_str = match plan.regime {
+                    CameraTrackRegime::Static => "static",
+                    CameraTrackRegime::PureRotation => "pure_rotation",
+                    CameraTrackRegime::ParallaxSe3 => "parallax_se3",
+                };
+                let then = Event::TrackCamera(TrackCameraEvent {
+                    status: TrackCameraStatus::Ready,
+                    camera_clip: Some(plan.camera_clip),
+                    regime: Some(regime_str.to_owned()),
+                    fov_deg: Some((plan.fov_deg * 100.0).round() / 100.0),
+                    keyframes: Some(plan.keyframes),
+                    mean_reproj_px: Some((plan.mean_reproj_px * 1000.0).round() / 1000.0),
+                    elapsed_ms: Some((plan.elapsed_ms * 10.0).round() / 10.0),
+                    message: None,
+                });
+                let result = active_client.apply_script_request(
+                    "ui",
+                    operation,
+                    &plan.full_script,
+                    target_rev,
+                );
+                Some(Answer {
+                    result,
+                    then: Some(then),
+                    refusal: Some(CommandName::TrackCamera),
+                })
+            }
+            Err(why) => {
+                emit(
+                    &self.tx,
+                    Event::TrackCamera(TrackCameraEvent {
+                        status: TrackCameraStatus::Error,
+                        message: Some(why.clone()),
+                        ..TrackCameraEvent::default()
                     }),
                 );
                 error(&self.tx, why);

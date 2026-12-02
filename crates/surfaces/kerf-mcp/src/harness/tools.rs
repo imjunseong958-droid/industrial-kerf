@@ -868,6 +868,28 @@ pub(crate) struct SynthBundleInput {
     pub(crate) at: Option<String>,
     #[serde(rename = "includeBg")]
     pub(crate) include_bg: Option<bool>,
+    #[serde(rename = "cleanPlate")]
+    pub(crate) clean_plate: Option<bool>,
+}
+
+/// Zero-model camera visual odometry & epipolar SO(3)/SE(3) tracking -> `gen=camera@1` keyframes.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = fields_unsaid)]
+pub(crate) struct SynthTrackCameraInput {
+    pub(crate) from: Option<String>,
+    pub(crate) to: Option<String>,
+    #[serde(rename = "maxFrames")]
+    #[schemars(range(min = 3, max = 64))]
+    pub(crate) max_frames: Option<usize>,
+    pub(crate) fov: Option<f64>,
+    #[serde(rename = "excludeBox")]
+    pub(crate) exclude_box: Option<[f64; 4]>,
+    pub(crate) track: Option<String>,
+    pub(crate) clip: Option<String>,
+    #[serde(rename = "workWidth")]
+    #[schemars(range(min = 160, max = 640))]
+    pub(crate) work_width: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -903,6 +925,9 @@ pub(crate) struct SynthInput {
     pub(crate) fit_pose: Option<SynthFitPoseInput>,
     /// Render aligned multi-pass dense G-buffers (`clay`, `depth` 16-bit, `normals`, `ids`, `motion`) in ONE shared GPU batch to a lossless zero-FFmpeg `.kpb` bundle.
     pub(crate) bundle: Option<SynthBundleInput>,
+    /// Recover Kerf `gen=camera@1` keyframes (`x`, `y`, `z`, `pan`, `tilt`, `roll`, `fov`) directly from moving-camera footage via zero-model GRIC-selected SO(3)/SE(3) visual odometry.
+    #[serde(rename = "trackCamera")]
+    pub(crate) track_camera: Option<SynthTrackCameraInput>,
     #[schemars(description = SEQUENCE)]
     pub(crate) sequence: Option<String>,
     #[schemars(description = PROPOSAL)]

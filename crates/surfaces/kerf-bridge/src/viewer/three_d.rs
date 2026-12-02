@@ -6,11 +6,14 @@
 //!   bounding box `[x0, y0, x1, y1]`, either refitting an existing `gen=mesh` clip or spawning a
 //!   fitted `gen=mesh@1` proxy clip on `V_3d` over a video clip.
 
-use crate::event::{Event, Fit3dEvent, Fit3dStatus};
+use crate::event::{Event, Fit3dEvent, Fit3dStatus, TrackCameraEvent, TrackCameraStatus};
 use crate::wake::Outbox;
 use crate::{emit, Shared};
 use kerf_compose::{Accel, ComposeOptions, Compositor, Pass};
 use kerf_engine::analysis::adjoint_fit::{fit_clip_rigid_4d, ClipRigid4dSpec, VideoTargetSource};
+use kerf_engine::analysis::camera_track::{
+    track_sequence_camera, CameraTrackRegime, CameraTrackSpec,
+};
 use kerf_model::{Catalog, Content, Project, Time, TrackKind};
 use std::path::Path;
 use std::sync::Arc;
@@ -307,6 +310,124 @@ pub(crate) fn emit_running(tx: &Outbox, clip: &str) {
             status: Fit3dStatus::Running,
             clip: clip.to_owned(),
             ..Fit3dEvent::default()
+        }),
+    );
+}
+
+/// Request parameters for [`plan_track_camera`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TrackCameraRequest {
+    pub from: Option<f64>,
+    pub to: Option<f64>,
+    pub max_frames: Option<usize>,
+    pub fov: Option<f64>,
+    pub exclude_bbox: Option<[f64; 4]>,
+}
+
+/// Result of planning a zero-model camera track before applying its edit script to `kerfd`.
+#[derive(Clone, Debug)]
+pub struct TrackCameraPlan {
+    pub camera_clip: String,
+    pub full_script: String,
+    pub regime: CameraTrackRegime,
+    pub fov_deg: f64,
+    pub keyframes: usize,
+    pub mean_reproj_px: f64,
+    pub elapsed_ms: f64,
+}
+
+fn next_camera_clip_id(project: &Project) -> String {
+    let mut n = 1usize;
+    loop {
+        let cand = format!("cam{n}");
+        let used = project
+            .sequences
+            .iter()
+            .flat_map(|s| &s.tracks)
+            .flat_map(|t| &t.clips)
+            .any(|c| c.id.as_str() == cand);
+        if !used {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+/// Plan a zero-model visual odometry camera track on the active sequence, producing an atomic
+/// `.kerf` edit script adding a keyframed `gen=camera@1` clip on `V_cam`.
+pub fn plan_track_camera(
+    project: &Project,
+    dir: &Path,
+    req: &TrackCameraRequest,
+) -> Result<TrackCameraPlan, String> {
+    let mut resolved = project.clone();
+    kerf_runtime::resolve_media_paths(&mut resolved, dir);
+    let seq = resolved
+        .sequences
+        .first()
+        .ok_or_else(|| "project has no sequence".to_owned())?;
+    let seq_id = seq.id.as_str().to_owned();
+
+    // Reuse an existing camera clip on `V_cam` if present, otherwise pick a fresh `cam{n}` id.
+    let existing_cam = seq
+        .tracks
+        .iter()
+        .flat_map(|t| t.clips.iter().map(move |c| (t.id.as_str(), c)))
+        .find(
+            |(_, c)| matches!(&c.content, Content::Generator { fx, .. } if fx.as_str() == "camera"),
+        );
+    let (track_id, clip_id) = match existing_cam {
+        Some((tid, clip)) => (tid.to_owned(), clip.id.as_str().to_owned()),
+        None => ("V_cam".to_owned(), next_camera_clip_id(&resolved)),
+    };
+
+    let mut spec = CameraTrackSpec {
+        from: req
+            .from
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .and_then(Time::from_seconds),
+        to: req
+            .to
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .and_then(Time::from_seconds),
+        fov: req.fov.filter(|v| v.is_finite()),
+        exclude_bbox: req.exclude_bbox,
+        track_id,
+        clip_id: clip_id.clone(),
+        ..CameraTrackSpec::default()
+    };
+    if let Some(m) = req.max_frames {
+        spec.max_frames = m.clamp(3, 64);
+    }
+
+    // Track the raw background footage without existing 3D mesh/camera clips overriding the view.
+    let mut bg_only = resolved.clone();
+    if let Some(s) = bg_only.sequences.first_mut() {
+        for track in &mut s.tracks {
+            track.clips.retain(|c| {
+                !matches!(&c.content, Content::Generator { fx, .. } if fx == "mesh" || fx == "camera")
+            });
+        }
+    }
+    let res = track_sequence_camera(&bg_only, Some(&seq_id), &spec).map_err(|e| e.to_string())?;
+    Ok(TrackCameraPlan {
+        camera_clip: clip_id,
+        full_script: res.script,
+        regime: res.regime,
+        fov_deg: res.fov_deg,
+        keyframes: res.keyframes.len(),
+        mean_reproj_px: res.mean_reproj_px,
+        elapsed_ms: res.elapsed_ms as f64,
+    })
+}
+
+/// Emit a [`TrackCameraStatus::Running`] notification before starting camera tracking.
+pub(crate) fn emit_track_camera_running(tx: &Outbox) {
+    emit(
+        tx,
+        Event::TrackCamera(TrackCameraEvent {
+            status: TrackCameraStatus::Running,
+            ..TrackCameraEvent::default()
         }),
     );
 }

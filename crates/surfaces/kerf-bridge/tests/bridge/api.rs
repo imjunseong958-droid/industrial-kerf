@@ -766,3 +766,108 @@ sequence s1 size=320x180 rate=24
         "applied script must add fitted mesh clip m3d1"
     );
 }
+
+#[test]
+fn track_camera_bridge_wire_round_trip_and_plan() {
+    use kerf_bridge::event::{TrackCameraEvent, TrackCameraStatus};
+    use kerf_bridge::{plan_track_camera, Command, Event, TrackCameraRequest};
+    use kerf_engine::analysis::camera_track::CameraTrackRegime;
+
+    // 1. Wire JSON round-trip for Command::TrackCamera and Event::TrackCamera.
+    let cmd = Command::TrackCamera {
+        from: Some(0.0),
+        to: Some(1.0),
+        max_frames: Some(12),
+        fov: Some(40.0),
+        exclude_bbox: Some([0.2, 0.2, 0.6, 0.8]),
+        revision: 3,
+    };
+    let wire = serde_json::to_value(&cmd).unwrap();
+    assert_eq!(wire["type"], "track_camera");
+    assert_eq!(cmd.kind(), "track_camera");
+    let decoded: Command = serde_json::from_value(wire).unwrap();
+    assert_eq!(decoded.kind(), "track_camera");
+
+    let ev = Event::TrackCamera(TrackCameraEvent {
+        status: TrackCameraStatus::Ready,
+        camera_clip: Some("cam1".to_owned()),
+        regime: Some("pure_rotation".to_owned()),
+        fov_deg: Some(40.0),
+        keyframes: Some(10),
+        mean_reproj_px: Some(0.21),
+        elapsed_ms: Some(180.0),
+        message: None,
+    });
+    let ev_wire = serde_json::to_value(&ev).unwrap();
+    assert_eq!(ev_wire["type"], "track_camera");
+    assert_eq!(ev_wire["status"], "ready");
+    let ev_back: Event = serde_json::from_value(ev_wire).unwrap();
+    assert_eq!(ev_back, ev);
+
+    // 2. End-to-end `plan_track_camera` on a panning 2D scene (grid of shapes panning left-to-right
+    //    via horizontal slide simulates pure-rotation camera pan cleanly without mesh stripping).
+    let mut doc = String::from(
+        "kerf 1\nsequence s1 size=320x180 rate=24\n  track V_bg video\n    clip bg gen=solid@1 at=0f dur=1s\n      set color=#182430\n",
+    );
+    let cols = [
+        "#e05544", "#44cc77", "#eeaa33", "#5588ee", "#dd55bb", "#44ddee",
+    ];
+    for idx in 0..12usize {
+        let gx = (idx % 4) as f64;
+        let gy = (idx / 4) as f64;
+        let x0 = -0.34 + gx * 0.22;
+        let x1 = x0 - 0.06;
+        let y0 = -0.28 + gy * 0.28;
+        let col = cols[idx % cols.len()];
+        doc.push_str(&format!(
+            "  track V{idx} video\n    clip sh{idx} gen=shape@1 at=0f dur=1s\n      set kind=rect width=0.08 height=0.10 fill={col} x={{0f:{x0:.3} 23f:{x1:.3}}} y={y0:.3}\n"
+        ));
+    }
+    let catalog = kerf_model::Catalog::builtin();
+    let project = kerf_lang::parse_document(&doc, catalog)
+        .expect("parse track_camera bridge test project")
+        .project;
+    let tmp = tempfile::tempdir().unwrap();
+    let plan = plan_track_camera(
+        &project,
+        tmp.path(),
+        &TrackCameraRequest {
+            from: Some(0.0),
+            to: Some(0.95),
+            max_frames: Some(10),
+            fov: Some(40.0),
+            exclude_bbox: None,
+        },
+    )
+    .expect("plan_track_camera succeeds");
+    assert_eq!(plan.camera_clip, "cam1");
+    assert_eq!(plan.regime, CameraTrackRegime::PureRotation);
+    assert!(
+        plan.mean_reproj_px < 1.0,
+        "expected sub-pixel reprojection, got {}",
+        plan.mean_reproj_px
+    );
+    assert!(plan.full_script.contains("gen=camera@1"));
+    let applied = kerf_lang::apply_script(&project, catalog, &plan.full_script)
+        .expect("generated Track Camera script applies cleanly");
+    let cam_clip = applied.project.sequences[0]
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .find(|c| c.id.as_str() == "cam1")
+        .expect("applied script must add tracked camera clip cam1");
+    let pan_end = match &cam_clip.content {
+        kerf_model::Content::Generator { params, .. } => params
+            .get("pan")
+            .and_then(|p| {
+                p.value_at(kerf_model::Time::from_seconds(0.9).unwrap())
+                    .as_number()
+            })
+            .unwrap_or(0.0),
+        _ => 0.0,
+    };
+    assert!(
+        pan_end > 1.5,
+        "shapes sliding left must yield positive camera pan (> +1.5 deg), got {pan_end}"
+    );
+}

@@ -163,6 +163,28 @@ pub enum Command {
         to: Option<f64>,
         revision: u64,
     },
+    /// Zero-model visual odometry camera tracking across the active sequence: emits
+    /// `track_camera {status: running}`, solves camera keyframes (`gen=camera@1`) via GRIC-selected
+    /// $\mathrm{SO}(3)/\mathrm{SE}(3)$ visual odometry, applies the edit atomically on `kerfd`,
+    /// and emits `state` followed by `track_camera {status: ready}`.
+    #[serde(rename = "track_camera")]
+    TrackCamera {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_frames: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fov: Option<f64>,
+        #[serde(
+            default,
+            rename = "excludeBox",
+            skip_serializing_if = "Option::is_none"
+        )]
+        exclude_bbox: Option<[f64; 4]>,
+        revision: u64,
+    },
     /// Bring a file into the project. A project with a `media/` folder gets a copy there
     /// first (`<stem>-<8 hex of its SHA-256>.<ext>`, so every collaborator's copy of one file
     /// has one name), and the path is stored relative to the project. A file that does not
@@ -559,6 +581,7 @@ impl Command {
             Self::ViewerPass { .. } => &CommandName::ViewerPass,
             Self::PickClip { .. } => &CommandName::PickClip,
             Self::Fit3d { .. } => &CommandName::Fit3d,
+            Self::TrackCamera { .. } => &CommandName::TrackCamera,
             Self::Import { .. } => &CommandName::Import,
             Self::Edit { .. } => &CommandName::Edit,
             Self::Undo { .. } => &CommandName::Undo,
@@ -666,6 +689,7 @@ kerf_runtime::named! {
         ViewerPass = "viewer_pass",
         PickClip = "pick_clip",
         Fit3d = "fit_3d",
+        TrackCamera = "track_camera",
         Import = "import",
         Edit = "edit",
         Undo = "undo",

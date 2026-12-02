@@ -219,6 +219,9 @@ pub enum Event {
     /// Status and telemetry for an interactive zero-model drag-box 4D fit (`Command::Fit3d`).
     #[serde(rename = "fit_3d")]
     Fit3d(Fit3dEvent),
+    /// Status and telemetry for zero-model visual odometry camera tracking (`Command::TrackCamera`).
+    #[serde(rename = "track_camera")]
+    TrackCamera(TrackCameraEvent),
     /// How the viewer's picture stands, and a viewer preview's render.
     Preview(Preview),
     /// Live neural viewport preview status, latency, and warm-start telemetry.
@@ -1029,6 +1032,38 @@ pub struct Fit3dEvent {
     pub homography_stabilized: bool,
     #[serde(default)]
     pub interior_flow_active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Lifecycle state of zero-model camera tracking (`Command::TrackCamera`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackCameraStatus {
+    #[default]
+    Idle,
+    Running,
+    Ready,
+    Error,
+}
+
+/// Status & telemetry for `Command::TrackCamera`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TrackCameraEvent {
+    pub status: TrackCameraStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_clip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub regime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fov_deg: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keyframes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean_reproj_px: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]

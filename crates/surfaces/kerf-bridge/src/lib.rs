@@ -115,7 +115,10 @@ mod tracks;
 mod updates;
 mod viewer;
 pub use viewer::parse_viewer_pass;
-pub use viewer::three_d::{pick_clip_at, plan_fit_3d, Fit3dPlan, Fit3dSpec};
+pub use viewer::three_d::{
+    pick_clip_at, plan_fit_3d, plan_track_camera, Fit3dPlan, Fit3dSpec, TrackCameraPlan,
+    TrackCameraRequest,
+};
 mod wake;
 mod workers;
 

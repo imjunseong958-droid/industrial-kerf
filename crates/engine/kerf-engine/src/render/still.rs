@@ -336,6 +336,8 @@ pub struct KpbReport {
     pub passes: Vec<String>,
     pub bytes: u64,
     pub elapsed_ms: u64,
+    pub clean_plate_ghost_reduction: Option<f64>,
+    pub clean_plate_inpainted_fraction: Option<f64>,
 }
 
 /// Specification for single-batch multi-pass G-buffer rendering to a lossless `.kpb` bundle.
@@ -352,6 +354,11 @@ pub struct MultipassBundleSpec<'a> {
     /// also packs a `"bg"` pass rendered with `gen=mesh` clips stripped so `wan-vace` can run
     /// RG-decoupled 3D-masked background-preserving editing directly from one `.kpb` bundle.
     pub include_clean_bg: bool,
+    /// When `true` and `frame_count >= 3`, runs zero-model $\mathrm{PGL}(3)$ clean-plate
+    /// reconstruction + anisotropic harmonic PDE fill on the background frames (guided by the
+    /// rendered `ids` pass if present), packing the ghost-free clean plate as `"bg"` and the
+    /// per-frame original-subject erasure mask (`0`/`255`) as `"mask"`.
+    pub clean_plate: bool,
 }
 
 fn resample_cover_rgb8(
@@ -534,12 +541,14 @@ fn project_zero_decode_for_3d(project: &Project, seq_id: &str) -> Project {
 /// so `"bg"` (`Pass::Picture`) renders untouched original footage without 3D proxies drawn on top.
 fn project_clean_bg_without_3d(project: &Project, seq_id: &str) -> Option<Project> {
     let seq = project.sequences.iter().find(|s| s.id.as_str() == seq_id)?;
-    let has_media = seq.tracks.iter().any(|t| {
-        t.clips
-            .iter()
-            .any(|c| matches!(c.content, kerf_model::Content::Media { .. }))
+    let has_bg_layer = seq.tracks.iter().any(|t| {
+        t.clips.iter().any(|c| match &c.content {
+            kerf_model::Content::Media { .. } => true,
+            kerf_model::Content::Generator { fx, .. } => fx != "mesh" && fx != "camera",
+            _ => false,
+        })
     });
-    if !has_media {
+    if !has_bg_layer {
         return None;
     }
     let mut clone = project.clone();
@@ -626,7 +635,8 @@ pub fn write_multipass_bundle(
         })
         .collect();
 
-    let bg_comp = if spec.include_clean_bg
+    let want_bg = spec.include_clean_bg || spec.clean_plate;
+    let bg_comp = if want_bg
         && !spec.passes.iter().any(|&(name, _)| name == "bg")
         && let Some(bg_proj) = project_clean_bg_without_3d(project, seq_id)
     {
@@ -684,8 +694,92 @@ pub fn write_multipass_bundle(
         }
     }
 
+    let mut clean_plate_ghost_reduction = None;
+    let mut clean_plate_inpainted_fraction = None;
+    let mut mask_buf: Option<Vec<u8>> = None;
+    if spec.clean_plate
+        && count >= 3
+        && let Some(raw_bg) = bg_buf.as_mut()
+    {
+        let frame_bytes = dw * dh * 3;
+        if raw_bg.len() == count * frame_bytes {
+            let bg_frames: Vec<Vec<u8>> = raw_bg
+                .chunks_exact(frame_bytes)
+                .map(|c| c.to_vec())
+                .collect();
+            let occ_hints: Option<Vec<Vec<bool>>> = spec
+                .passes
+                .iter()
+                .position(|&(_, pass)| pass == Pass::Ids)
+                .and_then(|ids_idx| {
+                    let ids_buf = &buffers[ids_idx];
+                    if ids_buf.len() != count * frame_bytes {
+                        return None;
+                    }
+                    let mesh_ids: std::collections::HashSet<&str> = seq
+                        .tracks
+                        .iter()
+                        .flat_map(|t| &t.clips)
+                        .filter(|c| {
+                            matches!(
+                                &c.content,
+                                kerf_model::Content::Generator { fx, .. } if fx == "mesh"
+                            )
+                        })
+                        .map(|c| c.id.as_str())
+                        .collect();
+                    let mesh_rgbs: Vec<[u8; 3]> = compositors[ids_idx]
+                        .ids()
+                        .into_iter()
+                        .filter(|(id, _)| mesh_ids.contains(id.as_str()))
+                        .map(|(_, rgb)| rgb)
+                        .collect();
+                    if mesh_rgbs.is_empty() {
+                        return None;
+                    }
+                    Some(
+                        ids_buf
+                            .chunks_exact(frame_bytes)
+                            .map(|fr| {
+                                fr.as_chunks::<3>()
+                                    .0
+                                    .iter()
+                                    .map(|px| {
+                                        mesh_rgbs.iter().any(|c| {
+                                            (i32::from(px[0]) - i32::from(c[0])).abs()
+                                                + (i32::from(px[1]) - i32::from(c[1])).abs()
+                                                + (i32::from(px[2]) - i32::from(c[2])).abs()
+                                                <= 6
+                                        })
+                                    })
+                                    .collect()
+                            })
+                            .collect(),
+                    )
+                });
+            if let Some(cp) = crate::analysis::homography_motion::reconstruct_clean_plate_rgb(
+                &bg_frames,
+                dw,
+                dh,
+                occ_hints.as_deref(),
+            ) {
+                raw_bg.clear();
+                for f in cp.clean_frames {
+                    raw_bg.extend_from_slice(&f);
+                }
+                let mut mflat = Vec::with_capacity(count * dw * dh);
+                for m in cp.orig_masks {
+                    mflat.extend_from_slice(&m);
+                }
+                mask_buf = Some(mflat);
+                clean_plate_ghost_reduction = Some(cp.ghost_reduction_ratio);
+                clean_plate_inpainted_fraction = Some(cp.inpainted_fraction);
+            }
+        }
+    }
+
     let mut final_entries: Vec<(String, u8, u8, Vec<u8>)> =
-        Vec::with_capacity(spec.passes.len() + 1);
+        Vec::with_capacity(spec.passes.len() + 2);
     for ((&(name, _), out_fmt), buf) in spec.passes.iter().zip(&outputs).zip(buffers) {
         let (channels, bpc): (u8, u8) = match out_fmt {
             PassOutput::Grey16 => (1, 2),
@@ -695,6 +789,11 @@ pub fn write_multipass_bundle(
     }
     if let Some(bg) = bg_buf {
         final_entries.push(("bg".to_owned(), 3, 1, bg));
+    }
+    if let Some(mask) = mask_buf
+        && !final_entries.iter().any(|(n, _, _, _)| n == "mask")
+    {
+        final_entries.push(("mask".to_owned(), 1, 1, mask));
     }
 
     if let Some(parent) = out_path.parent()
@@ -731,6 +830,8 @@ pub fn write_multipass_bundle(
         passes: final_entries.into_iter().map(|(n, _, _, _)| n).collect(),
         bytes,
         elapsed_ms: started.elapsed().as_millis() as u64,
+        clean_plate_ghost_reduction,
+        clean_plate_inpainted_fraction,
     })
 }
 
@@ -901,6 +1002,7 @@ mod tests {
                 frame_count: 5,
                 still_at: None,
                 include_clean_bg: false,
+                clean_plate: false,
             },
             &out_kpb,
         )

@@ -7818,3 +7818,229 @@ fn synth_moving_camera_pgl3_homography_and_interior_flow_adjoint() {
         sol_int[6]
     );
 }
+
+#[test]
+fn synth_bundle_clean_plate_and_camera_tracker_zero_model() {
+    use kerf_engine::render::still::read_multipass_bundle;
+
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../../target/debug/kerfd{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let open_doc = |doc: &str| -> (TempDir, KerfMcpRouter) {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("project.kerf"), doc).unwrap();
+        let router = router_on(dir.path(), Some(&kerfd));
+        (dir, router)
+    };
+
+    // 1. Track 10: `synth.bundle` with `cleanPlate: true` erases a moving subject from `"bg"`
+    //    and appends a 1-channel `"mask"` pass while keeping untouched exterior pixels bit-exact.
+    let cp_doc = concat!(
+        "kerf 1\n",
+        "project name=\"clean_plate_mcp\"\n",
+        "sequence s1 rate=24 size=240x144 audio=48000\n",
+        "  track V_bg video\n",
+        "    clip bg gen=solid@1 at=0f dur=16f\n",
+        "      set color=#3a5572\n",
+        "  track V_subj video\n",
+        "    clip subj gen=shape@1 at=0f dur=16f\n",
+        "      set kind=ellipse width=0.18 height=0.30 fill=#e64422 x={0f:-0.16 15f:0.16} y=0.05\n",
+        "  track V_3d video\n",
+        "    clip m1 gen=mesh@1 at=0f dur=16f\n",
+        "      set kind=box width=0.22 height=0.28 length=0.22 x={0f:-0.16 15f:0.16} y=0.05 z=2.2\n",
+    );
+    let (dir_cp, router_cp) = open_doc(cp_doc);
+    let raw_out = ok(
+        &router_cp,
+        "synth",
+        json!({
+            "bundle": {
+                "out": "passes/raw.kpb",
+                "passes": ["clay", "ids"],
+                "width": 160,
+                "height": 96,
+                "fps": 16,
+                "frames": 7,
+                "includeBg": true,
+                "cleanPlate": false
+            }
+        }),
+    );
+    assert_eq!(raw_out["bundle"]["passes"], json!(["clay", "ids", "bg"]));
+    let cp_out = ok(
+        &router_cp,
+        "synth",
+        json!({
+            "bundle": {
+                "out": "passes/clean.kpb",
+                "passes": ["clay", "ids"],
+                "width": 160,
+                "height": 96,
+                "fps": 16,
+                "frames": 7,
+                "cleanPlate": true
+            }
+        }),
+    );
+    assert_eq!(
+        cp_out["bundle"]["passes"],
+        json!(["clay", "ids", "bg", "mask"]),
+        "cleanPlate=true must emit both bg and mask passes: {cp_out}"
+    );
+    let ghost_red = cp_out["bundle"]["cleanPlateGhostReduction"]
+        .as_f64()
+        .expect("cleanPlateGhostReduction present");
+    assert!(
+        ghost_red > 0.85,
+        "expected ghost_reduction_ratio > 0.85, got {ghost_red}"
+    );
+
+    let raw_kpb = read_multipass_bundle(&dir_cp.path().join("passes/raw.kpb")).unwrap();
+    let cln_kpb = read_multipass_bundle(&dir_cp.path().join("passes/clean.kpb")).unwrap();
+    let raw_bg = raw_kpb.passes.iter().find(|p| p.name == "bg").unwrap();
+    let cln_bg = cln_kpb.passes.iter().find(|p| p.name == "bg").unwrap();
+    let cln_mask = cln_kpb.passes.iter().find(|p| p.name == "mask").unwrap();
+    assert_eq!((cln_mask.channels, cln_mask.bytes_per_channel), (1, 1));
+    let masked_px = cln_mask.data.iter().filter(|&&v| v > 0).count();
+    assert!(masked_px > 400, "mask must capture moving subject pixels");
+
+    // Bright red subject pixels (`R - B > 80`) present in raw `bg` must vanish in clean `bg`.
+    let count_red = |rgb: &[u8]| -> usize {
+        rgb.as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|px| i32::from(px[0]) - i32::from(px[2]) > 80)
+            .count()
+    };
+    let raw_red = count_red(&raw_bg.data);
+    let cln_red = count_red(&cln_bg.data);
+    assert!(
+        raw_red > 1_000,
+        "sanity: raw bg has red subject ({raw_red})"
+    );
+    assert!(
+        cln_red < raw_red / 20,
+        "clean plate must erase red subject ghosts: raw={raw_red}, clean={cln_red}"
+    );
+    // Top-left untouched background corner must remain bit-exact verbatim.
+    assert_eq!(&raw_bg.data[0..30], &cln_bg.data[0..30]);
+
+    // 2. Track 11: `synth.trackCamera` recovers both PureRotation and ParallaxSe3 trajectories
+    //    via GRIC model selection and emits a valid `.kerf` edit script.
+    let make_scene = |cam_set: &str| -> String {
+        let mut s = String::from(
+            "kerf 1\nproject name=\"cam_mcp\"\nsequence s1 rate=24 size=480x270 audio=48000\n  track V_bg video\n    clip bg gen=solid@1 at=0f dur=24f\n      set color=#223344\n",
+        );
+        let props: [(&str, &str, f64, f64, f64, f64, &str); 12] = [
+            ("b1", "box", -0.75, -0.45, 2.0, 0.22, "#e05544"),
+            ("b2", "cylinder", 0.05, -0.42, 2.4, 0.24, "#44cc77"),
+            ("b3", "box", 0.72, -0.38, 1.9, 0.22, "#eeaa33"),
+            ("b4", "box", -0.82, 0.32, 2.8, 0.26, "#5588ee"),
+            ("b5", "cylinder", -0.25, 0.38, 1.7, 0.20, "#dd55bb"),
+            ("b6", "box", 0.35, 0.34, 3.1, 0.28, "#44ddee"),
+            ("b7", "box", 0.85, 0.30, 2.2, 0.22, "#bbdd44"),
+            ("b8", "cylinder", -0.48, -0.05, 3.6, 0.30, "#ff7744"),
+            ("b9", "box", 0.48, -0.08, 1.8, 0.18, "#8866ee"),
+            ("b10", "box", -0.10, 0.08, 3.9, 0.32, "#ee6688"),
+            ("b11", "box", -1.10, -0.10, 2.5, 0.26, "#77dd99"),
+            ("b12", "cylinder", 1.10, -0.12, 2.6, 0.26, "#ffbb66"),
+        ];
+        for (i, (id, kind, x, y, z, h, col)) in props.iter().enumerate() {
+            s.push_str(&format!(
+                "  track V{i} video\n    clip {id} gen=mesh@1 at=0f dur=24f\n      set kind={kind} width={h} height={h} length={h} x={x} y={y} z={z} color={col} rotate_y={}\n",
+                (i as i32 * 29) % 90
+            ));
+        }
+        s.push_str(&format!(
+            "  track V_cam_gt video\n    clip cam_gt gen=camera@1 at=0f dur=24f\n      set {cam_set}\n"
+        ));
+        s
+    };
+
+    // 2a. Pure rotation (pan 0->14, tilt 0->-6)
+    let rot_doc = make_scene("fov=40 x=0 y=0 z=0 pan={0f:0 23f:14} tilt={0f:0 23f:-6} roll=0");
+    let (_dir_rot, router_rot) = open_doc(&rot_doc);
+    let rot_res = ok(
+        &router_rot,
+        "synth",
+        json!({
+            "trackCamera": {
+                "maxFrames": 10,
+                "fov": 40.0,
+                "track": "V_cam_est",
+                "clip": "cam_est"
+            }
+        }),
+    );
+    let tc_rot = &rot_res["trackCamera"];
+    assert_eq!(tc_rot["regime"], "pure_rotation", "{tc_rot}");
+    let kfs_rot = tc_rot["keyframes"].as_array().unwrap();
+    let last_rot = kfs_rot.last().unwrap();
+    let pan_rot = last_rot["pan"].as_f64().unwrap();
+    let tilt_rot = last_rot["tilt"].as_f64().unwrap();
+    assert!(
+        (pan_rot - 14.0).abs() < 1.5,
+        "expected pure-rotation pan near 14 deg, got {pan_rot}"
+    );
+    assert!(
+        (tilt_rot + 6.0).abs() < 1.2,
+        "expected pure-rotation tilt near -6 deg, got {tilt_rot}"
+    );
+    assert!(
+        tc_rot["meanReprojPx"].as_f64().unwrap() < 0.8,
+        "expected tight sub-pixel reprojection: {tc_rot}"
+    );
+    let rot_script = tc_rot["script"].as_str().unwrap();
+    assert!(rot_script.contains("gen=camera@1") && rot_script.contains("geodesic=true"));
+    let applied_rot = ok(&router_rot, "edit", json!({"script": rot_script}));
+    assert_eq!(applied_rot["check"]["valid"], true, "{applied_rot}");
+
+    // 2b. Parallax SE(3) dolly + truck + orbit (x: 0->0.35, z: 0->0.22, pan: 0->-10)
+    let par_doc = make_scene(
+        "fov=40 x={0f:0 23f:0.35} y=0 z={0f:0 23f:0.22} pan={0f:0 23f:-10} tilt=0 roll=0",
+    );
+    let (_dir_par, router_par) = open_doc(&par_doc);
+    let par_res = ok(
+        &router_par,
+        "synth",
+        json!({
+            "trackCamera": {
+                "maxFrames": 10,
+                "fov": 40.0,
+                "track": "V_cam_est",
+                "clip": "cam_est"
+            }
+        }),
+    );
+    let tc_par = &par_res["trackCamera"];
+    assert_eq!(tc_par["regime"], "parallax_se3", "{tc_par}");
+    assert!(
+        tc_par["gricEssential"].as_f64().unwrap() < tc_par["gricHomography"].as_f64().unwrap(),
+        "GRIC must prefer Essential over Homography under 3D parallax: {tc_par}"
+    );
+    let last_par = tc_par["keyframes"].as_array().unwrap().last().unwrap();
+    let pan_par = last_par["pan"].as_f64().unwrap();
+    let est_dir = [
+        last_par["x"].as_f64().unwrap() * 480.0,
+        last_par["y"].as_f64().unwrap() * 270.0,
+        last_par["z"].as_f64().unwrap() * 270.0,
+    ];
+    let gt_dir: [f64; 3] = [0.35 * 480.0, 0.0, 0.22 * 270.0];
+    let est_n =
+        (est_dir[0] * est_dir[0] + est_dir[1] * est_dir[1] + est_dir[2] * est_dir[2]).sqrt();
+    let gt_n = (gt_dir[0] * gt_dir[0] + gt_dir[2] * gt_dir[2]).sqrt();
+    let cos_sim = (est_dir[0] * gt_dir[0] + est_dir[2] * gt_dir[2]) / (est_n * gt_n).max(1e-9);
+    assert!(
+        (pan_par + 10.0).abs() < 1.5,
+        "expected parallax pan near -10 deg, got {pan_par}"
+    );
+    assert!(
+        cos_sim > 0.96,
+        "expected 6-DoF SE(3) translation direction cosine > 0.96, got {cos_sim:.4} ({last_par})"
+    );
+    assert!(
+        tc_par["meanReprojPx"].as_f64().unwrap() < 0.8,
+        "expected sub-pixel SE(3) reprojection: {tc_par}"
+    );
+}

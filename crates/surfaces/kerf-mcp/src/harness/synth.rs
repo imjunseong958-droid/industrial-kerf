@@ -9,6 +9,7 @@ use kerf_engine::analysis::adjoint_fit::{
     fit_clip_rigid_4d, fit_humanoid_pose_4d, fit_skeleton_pose_4d, ClipRigid4dSpec,
     VideoPose4dSpec, VideoSkeleton4dSpec, VideoTargetSource,
 };
+use kerf_engine::analysis::camera_track::{track_sequence_camera, CameraTrackSpec};
 use kerf_engine::analysis::proxy::{estimate_sequence_horizon, MaskScore};
 use kerf_engine::analysis::synth::{
     gauge_place_from_bbox, write_synth_glb, SkeletonBoneSpec, SynthSceneSpec,
@@ -74,10 +75,11 @@ impl KerfMcpRouter {
         let has_fit = req.fit.is_some();
         let has_fit_pose = req.fit_pose.is_some();
         let has_bundle = req.bundle.is_some();
-        if !has_build && !has_fit && !has_fit_pose && !has_bundle {
+        let has_track_camera = req.track_camera.is_some();
+        if !has_build && !has_fit && !has_fit_pose && !has_bundle && !has_track_camera {
             return Err(McpError::new(
                 McpCode::InvalidArguments,
-                "`synth` needs `parts` (with `out`), `fit` (7-DoF rigid / 4D adjoint), `fitPose` (20-DoF humanoid / 4D animated adjoint), or `bundle` (single-pass lossless `.kpb` G-buffers)",
+                "`synth` needs `parts` (with `out`), `fit` (7-DoF rigid / 4D adjoint), `fitPose` (20-DoF humanoid / 4D animated adjoint), `bundle` (single-pass lossless `.kpb` G-buffers), or `trackCamera` (zero-model camera visual odometry)",
             ));
         }
 
@@ -513,11 +515,12 @@ impl KerfMcpRouter {
                     frame_count: b.frames.unwrap_or(9),
                     still_at,
                     include_clean_bg: b.include_bg.unwrap_or(false),
+                    clean_plate: b.clean_plate.unwrap_or(false),
                 },
                 &out_path,
             )
             .map_err(engine_error)?;
-            out["bundle"] = json!({
+            let mut bundle_json = json!({
                 "path": rel,
                 "width": rep.width,
                 "height": rep.height,
@@ -526,6 +529,76 @@ impl KerfMcpRouter {
                 "passes": rep.passes,
                 "bytes": rep.bytes,
                 "elapsedMs": rep.elapsed_ms,
+            });
+            if let Some(gr) = rep.clean_plate_ghost_reduction {
+                bundle_json["cleanPlateGhostReduction"] = json!(gr);
+            }
+            if let Some(ip) = rep.clean_plate_inpainted_fraction {
+                bundle_json["cleanPlateInpaintedFraction"] = json!(ip);
+            }
+            out["bundle"] = bundle_json;
+        }
+
+        // 5. Zero-model Camera Visual Odometry & Epipolar SO(3)/SE(3) Camera Tracking.
+        if let Some(ref tc) = req.track_camera {
+            let from = tc
+                .from
+                .as_deref()
+                .map(|raw| program_position(&resolved, seq, raw))
+                .transpose()?;
+            let to = tc
+                .to
+                .as_deref()
+                .map(|raw| program_position(&resolved, seq, raw))
+                .transpose()?;
+            let mut spec = CameraTrackSpec {
+                from,
+                to,
+                fov: tc.fov,
+                exclude_bbox: tc.exclude_box,
+                ..CameraTrackSpec::default()
+            };
+            if let Some(m) = tc.max_frames {
+                spec.max_frames = m;
+            }
+            if let Some(ref tr) = tc.track {
+                spec.track_id = tr.clone();
+            }
+            if let Some(ref cl) = tc.clip {
+                spec.clip_id = cl.clone();
+            }
+            if let Some(ww) = tc.work_width {
+                spec.work_width = ww;
+            }
+            let res =
+                track_sequence_camera(&resolved, Some(seq_id), &spec).map_err(engine_error)?;
+            let kfs: Vec<Value> = res
+                .keyframes
+                .iter()
+                .map(|k| {
+                    json!({
+                        "atSecs": round4(k.at_secs),
+                        "x": round4(k.x),
+                        "y": round4(k.y),
+                        "z": round4(k.z),
+                        "pan": round2(k.pan),
+                        "tilt": round2(k.tilt),
+                        "roll": round2(k.roll),
+                        "fov": round2(k.fov),
+                    })
+                })
+                .collect();
+            out["trackCamera"] = json!({
+                "regime": res.regime,
+                "fovDeg": round2(res.fov_deg),
+                "keyframes": kfs,
+                "trackedPoints": res.tracked_points,
+                "inlierPoints": res.inlier_points,
+                "meanReprojPx": round4(res.mean_reproj_px),
+                "gricHomography": round2(res.gric_homography),
+                "gricEssential": round2(res.gric_essential),
+                "elapsedMs": res.elapsed_ms,
+                "script": res.script,
             });
         }
 
