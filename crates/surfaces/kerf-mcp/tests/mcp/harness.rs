@@ -1616,7 +1616,10 @@ fn look_says_how_loud_the_sequence_plays() {
     assert!((-24.0..-18.0).contains(&integrated), "{heard}");
     assert_eq!(loudness["target"], -23.0);
     let peak = loudness["truePeak"].as_f64().unwrap();
-    assert!((-20.0..-17.0).contains(&peak), "{heard}");
+    // Mono 0.125 (-18.06 dBFS) panned center in stereo (-3.01 dB equal-power pan law) has a
+    // theoretical true peak of -21.07 dBTP (~-20.8 dBTP with FFmpeg 9.1's `nmr` AAC coder,
+    // up to ~-19.1 dBTP with FFmpeg 9.0's `twoloop` coder ringing at the 3 s cut).
+    assert!((-21.5..-17.0).contains(&peak), "{heard}");
     assert_eq!(loudness["limit"], -1.0);
     assert!(loudness["momentaryMax"]["lufs"].is_number(), "{heard}");
     assert!(loudness["momentaryMax"]["ends"].is_string(), "{heard}");

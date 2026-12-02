@@ -596,9 +596,10 @@ pub(crate) fn yuv_of(frame: &frame::Video) -> Option<kerf_gpu::Yuv<'_>> {
         bits,
         matrix,
         full_range: jpeg || frame.color_range() == Levels::JPEG,
-        // libswscale repeats 4:2:0's chroma going to 8-bit RGBA, and filters it down going to 16-bit.
-        // Across, it repeats it either way.
-        chroma_smooth: bits > 8 && down > 0,
+        // Pin 10/12-bit CPU `Convert::new` to `scale=flags=neighbor` so both CPU and GPU repeat
+        // chroma consistently across FFmpeg 9.0 and 9.1+ (where libswscale changed default 10-bit
+        // horizontal chroma upsampling).
+        chroma_smooth: false,
     })
 }
 
@@ -900,7 +901,11 @@ impl Convert {
         );
         let out = if deep { "rgba64le" } else { "rgba" };
         let spec = if (width, height) == size {
-            format!("format={out}")
+            if deep {
+                format!("scale=flags=neighbor,format={out}")
+            } else {
+                format!("format={out}")
+            }
         } else {
             format!("scale=w={}:h={}:flags=bicubic,format={out}", size.0, size.1)
         };
