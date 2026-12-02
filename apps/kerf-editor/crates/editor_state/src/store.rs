@@ -476,6 +476,8 @@ pub struct NeuralPreview {
     pub decode_mode: String,
     /// `true` for 1-frame playhead Still Lookdev, `false` for short preview Clip.
     pub still: bool,
+    /// `true` to preserve untouched real footage background via 3D-masked dual-stream VACE.
+    pub bg_preserve: bool,
     /// Optional live lookdev prompt override (overrides the shot/default prompt).
     pub prompt: Option<String>,
     /// Optional live lookdev reference image path.
@@ -493,6 +495,7 @@ impl Default for NeuralPreview {
             warm_started: false,
             decode_mode: "vae".to_owned(),
             still: false,
+            bg_preserve: true,
             prompt: None,
             reference: None,
             model: None,
@@ -660,6 +663,8 @@ pub struct EditorState {
     pub playing: bool,
     pub preview: Preview,
     pub neural: NeuralPreview,
+    /// Active live stage G-buffer pass (`""` / `"picture"`, `"clay"`, `"depth"`, `"normals"`, `"ids"`, `"motion"`).
+    pub viewer_pass: String,
     pub renders: Vec<RenderJob>,
     pub makings: BTreeMap<String, Making>,
     pub notices: Vec<Notice>,
@@ -1119,6 +1124,10 @@ impl EditorState {
                 Change::Other
             }
             Event::ViewerReset => Change::ViewerReset,
+            Event::ViewerPass { pass } => {
+                self.viewer_pass = pass.clone();
+                Change::Preview
+            }
             Event::Collab { status } => {
                 self.collab = Some(status.clone());
                 Change::Other
@@ -1188,6 +1197,7 @@ impl EditorState {
                     warm_started: neural.warm_started,
                     decode_mode,
                     still: neural.still,
+                    bg_preserve: neural.bg_preserve,
                     prompt: neural.prompt.clone(),
                     reference: neural.reference.clone(),
                     model: neural.model.clone().or_else(|| self.neural.model.clone()),

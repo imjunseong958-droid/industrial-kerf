@@ -1254,18 +1254,42 @@ impl Session {
         self.send(command)
     }
 
-    /// Enables, disables, or reconfigures Live Neural Viewport preview on the stage.
-    pub fn set_neural_preview(&mut self, enabled: bool, decode: Option<&str>) -> bool {
-        self.set_neural_options(enabled, decode, None, None, None)
+    /// Switches which live compositor G-buffer pass the stage viewer draws
+    /// (`picture`, `clay`, `depth`, `normals`, `ids`, `motion`).
+    pub fn set_viewer_pass(&mut self, pass: &str) -> bool {
+        let (canon, _) = kerf_bridge::parse_viewer_pass(pass);
+        self.state.viewer_pass = canon.to_owned();
+        let sent = self.send(Command::ViewerPass {
+            pass: canon.to_owned(),
+        });
+        if sent {
+            let label = match canon {
+                "clay" => "Clay",
+                "depth" => "Depth",
+                "normals" => "Normals",
+                "ids" => "IDs",
+                "motion" => "Motion",
+                _ => "Picture",
+            };
+            self.activity
+                .push("preview", &format!("Viewer pass: {label}"));
+        }
+        sent
     }
 
-    /// Reconfigures Live Neural Viewport options (`decode`, `still`, live `prompt`, optional
-    /// `reference` image) and starts or updates the neural preview at the current playhead.
+    /// Enables, disables, or reconfigures Live Neural Viewport preview on the stage.
+    pub fn set_neural_preview(&mut self, enabled: bool, decode: Option<&str>) -> bool {
+        self.set_neural_options(enabled, decode, None, None, None, None)
+    }
+
+    /// Reconfigures Live Neural Viewport options (`decode`, `still`, `bg_preserve`, live `prompt`,
+    /// optional `reference` image) and starts or updates the neural preview at the current playhead.
     pub fn set_neural_options(
         &mut self,
         enabled: bool,
         decode: Option<&str>,
         still: Option<bool>,
+        bg_preserve: Option<bool>,
         prompt: Option<&str>,
         reference: Option<&str>,
     ) -> bool {
@@ -1273,6 +1297,7 @@ impl Session {
             .map(str::to_owned)
             .unwrap_or_else(|| self.state.neural.decode_mode.clone());
         let still_val = still.unwrap_or(self.state.neural.still);
+        let bg_preserve_val = bg_preserve.unwrap_or(self.state.neural.bg_preserve);
         if let Some(p) = prompt {
             let trimmed = p.trim();
             self.state.neural.prompt = (!trimmed.is_empty()).then(|| trimmed.to_owned());
@@ -1282,6 +1307,7 @@ impl Session {
             self.state.neural.reference = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         }
         self.state.neural.still = still_val;
+        self.state.neural.bg_preserve = bg_preserve_val;
         self.state.neural.decode_mode = if decode_str.eq_ignore_ascii_case("surrogate")
             || decode_str.eq_ignore_ascii_case("fast")
         {
@@ -1298,6 +1324,7 @@ impl Session {
             model: None,
             seconds: None,
             playhead: Some(self.state.position),
+            bg_preserve: Some(bg_preserve_val),
         });
         if sent {
             self.activity.push(
@@ -1341,7 +1368,7 @@ impl Session {
     pub fn toggle_neural_still(&mut self) -> bool {
         let next_still = !self.state.neural.still;
         if self.state.neural.active {
-            self.set_neural_options(true, None, Some(next_still), None, None)
+            self.set_neural_options(true, None, Some(next_still), None, None, None)
         } else {
             self.state.neural.still = next_still;
             true

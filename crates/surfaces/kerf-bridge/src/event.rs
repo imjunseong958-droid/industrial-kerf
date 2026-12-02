@@ -198,6 +198,12 @@ pub enum Event {
     Meter(MeterReading),
     /// The viewer's picture is of another program or preview now: drop the frame shown.
     ViewerReset,
+    /// Which live compositor G-buffer pass the stage viewer is drawing (`picture`, `clay`,
+    /// `depth`, `normals`, `ids`, `motion`).
+    ViewerPass {
+        #[serde(default)]
+        pass: String,
+    },
     /// How the viewer's picture stands, and a viewer preview's render.
     Preview(Preview),
     /// Live neural viewport preview status, latency, and warm-start telemetry.
@@ -951,6 +957,10 @@ impl NeuralPreviewStatus {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Live neural viewport preview state & server telemetry.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -966,6 +976,9 @@ pub struct NeuralPreview {
     /// True when previewing a single playhead still frame (`Still`), false for clip mode (`Clip`).
     #[serde(default)]
     pub still: bool,
+    /// True when Background-Preserving 3D-Masked VACE is enabled (default `true`).
+    #[serde(default = "default_true")]
+    pub bg_preserve: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

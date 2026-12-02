@@ -220,10 +220,13 @@ impl Drawn {
     pub fn open(
         project: &Project,
         frame_size: Option<(u32, u32)>,
+        pass: kerf_model::Pass,
         epoch: Arc<AtomicU64>,
         drawers: &Drawers,
     ) -> Result<Self, PlaybackError> {
         let options = ComposeOptions {
+            pass,
+            hard_edges: pass == kerf_model::Pass::Ids,
             keep_frames: true,
             frame_folder: kerf_compose::default_frame_folder(),
             ..ComposeOptions::default()
@@ -462,7 +465,8 @@ mod tests {
         .project;
         let drawers = Drawers::default();
         let epoch = Arc::new(AtomicU64::new(0));
-        let mut drawn = Drawn::open(&project, None, epoch, &drawers).expect("open");
+        let mut drawn =
+            Drawn::open(&project, None, kerf_model::Pass::Picture, epoch, &drawers).expect("open");
 
         // Open, they draw the frame asked for.
         assert!(drawn.request(0, drawn.still(), 0));
@@ -515,5 +519,49 @@ mod tests {
             .unwrap()
             .iter()
             .any(|closed| Arc::ptr_eq(&closed.0, &idle.0)));
+    }
+
+    #[test]
+    fn drawn_renders_distinct_live_gbuffer_passes_for_3d_mesh_scene() {
+        let project = kerf_lang::parse_document(
+            "kerf 1\n\
+             project name=\"Gbuffer\"\n\
+             sequence s1 rate=24 size=160x96\n\
+             \x20 track V1 video\n\
+             \x20   clip cube gen=mesh@1 at=0f dur=10f\n\
+             \x20     set kind=box height=0.6 z=2.0 rotate_y=28 rotate_x=-18 color=#e08030\n",
+            Catalog::builtin(),
+        )
+        .unwrap_or_else(|errors| panic!("{errors:?}"))
+        .project;
+        let render_pass = |pass: kerf_model::Pass| -> Vec<u8> {
+            let drawers = Drawers::default();
+            let epoch = Arc::new(AtomicU64::new(0));
+            let mut drawn =
+                Drawn::open(&project, Some((160, 96)), pass, epoch, &drawers).expect("open");
+            assert!(drawn.request(0, drawn.still(), 0));
+            loop {
+                if let Some(drawing) = drawn.take(false).pop() {
+                    return drawing.frame.expect("frame").rgba;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let clay = render_pass(kerf_model::Pass::Clay);
+        let normals = render_pass(kerf_model::Pass::Normals);
+        let depth = render_pass(kerf_model::Pass::Relative);
+        assert_eq!(clay.len(), 160 * 96 * 4);
+        assert_ne!(
+            clay, normals,
+            "Clay and Normals G-buffer passes must differ"
+        );
+        assert_ne!(
+            clay, depth,
+            "Clay and Relative Depth G-buffer passes must differ"
+        );
+        assert_ne!(
+            normals, depth,
+            "Normals and Relative Depth G-buffer passes must differ"
+        );
     }
 }

@@ -33,6 +33,7 @@ const DEFAULT_PROMPT: &str =
 struct NeuralConfig {
     decode: String,
     still: bool,
+    bg_preserve: bool,
     prompt: Option<String>,
     reference: Option<String>,
     model: Option<String>,
@@ -44,6 +45,7 @@ impl Default for NeuralConfig {
         Self {
             decode: "vae".to_owned(),
             still: false,
+            bg_preserve: true,
             prompt: None,
             reference: None,
             model: None,
@@ -110,6 +112,7 @@ pub(crate) fn deactivate(shared: &Shared, tx: &Outbox) {
             warm_started: false,
             decode_mode: Some(cfg.decode),
             still: cfg.still,
+            bg_preserve: cfg.bg_preserve,
             prompt: cfg.prompt,
             reference: cfg.reference,
             model: None,
@@ -129,6 +132,7 @@ pub(crate) struct NeuralRequest {
     pub(crate) model: Option<String>,
     pub(crate) seconds: Option<f64>,
     pub(crate) playhead: Option<f64>,
+    pub(crate) bg_preserve: Option<bool>,
 }
 
 /// Enable, disable, or reconfigure Live Neural Preview.
@@ -147,6 +151,9 @@ pub(crate) fn set(shared: &Arc<Shared>, tx: &Outbox, req: NeuralRequest) {
         }
         if let Some(still) = req.still {
             cfg.still = still;
+        }
+        if let Some(bg_preserve) = req.bg_preserve {
+            cfg.bg_preserve = bg_preserve;
         }
         if req.prompt.is_some() {
             cfg.prompt = req
@@ -188,6 +195,7 @@ pub(crate) fn set(shared: &Arc<Shared>, tx: &Outbox, req: NeuralRequest) {
                 warm_started: false,
                 decode_mode: Some(cfg.decode),
                 still: cfg.still,
+                bg_preserve: cfg.bg_preserve,
                 prompt: cfg.prompt,
                 reference: cfg.reference,
                 model: None,
@@ -246,6 +254,7 @@ fn emit_rendering(tx: &Outbox, cfg: &NeuralConfig) {
             warm_started: false,
             decode_mode: Some(cfg.decode.clone()),
             still: cfg.still,
+            bg_preserve: cfg.bg_preserve,
             prompt: cfg.prompt.clone(),
             reference: cfg.reference.clone(),
             model: cfg.model.clone(),
@@ -321,6 +330,7 @@ fn trigger(shared: &Arc<Shared>, tx: &Outbox, delay: Option<Duration>) {
                         warm_started: done.warm_started,
                         decode_mode: Some(done.decode_mode),
                         still: cfg.still,
+                        bg_preserve: cfg.bg_preserve,
                         prompt: cfg.prompt,
                         reference: cfg.reference,
                         model: Some(done.model),
@@ -348,6 +358,7 @@ fn trigger(shared: &Arc<Shared>, tx: &Outbox, delay: Option<Duration>) {
                         warm_started: false,
                         decode_mode: Some(cfg.decode),
                         still: cfg.still,
+                        bg_preserve: cfg.bg_preserve,
                         prompt: cfg.prompt,
                         reference: cfg.reference,
                         model: cfg.model,
@@ -548,7 +559,7 @@ fn run_once(
                 fps: PREVIEW_FPS,
                 frame_count: frames,
                 still_at,
-                include_clean_bg: model_reads.iter().any(|r| r == "guide_bg"),
+                include_clean_bg: cfg.bg_preserve && model_reads.iter().any(|r| r == "guide_bg"),
             },
             &bundle_path,
         )
@@ -768,6 +779,7 @@ fn run_once(
     more.insert("steps".to_owned(), "4".to_owned());
     more.insert("warm_steps".to_owned(), "2".to_owned());
     more.insert("decode".to_owned(), cfg.decode.clone());
+    more.insert("bg_preserve".to_owned(), cfg.bg_preserve.to_string());
     more.insert("session".to_owned(), session_tag);
     if let Some(tm) = spec.trust_mode {
         more.insert("trust_mode".to_owned(), tm);
@@ -1167,6 +1179,7 @@ mod tests {
                 model: None,
                 seconds: Some(0.5),
                 playhead: None,
+                bg_preserve: None,
             },
         );
 
@@ -1262,6 +1275,7 @@ mod tests {
                 model: None,
                 seconds: None,
                 playhead: Some(0.5),
+                bg_preserve: Some(false),
             },
         );
 
@@ -1597,5 +1611,94 @@ mod tests {
                 ..NeuralRequest::default()
             },
         );
+    }
+
+    #[test]
+    fn viewer_pass_command_switches_live_gbuffer_frames_in_media_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = proxy_project();
+        let shared = Arc::new(crate::tests_support::shared(dir.path()));
+        let (tx, rx) = crate::wake::outbox(64);
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+
+        let worker_shared = Arc::clone(&shared);
+        let worker_tx = tx.clone();
+        let handle = std::thread::spawn(move || {
+            crate::viewer::media_worker(cmd_rx, worker_tx, worker_shared);
+        });
+
+        *shared.viewer.project.lock().unwrap() = Some(MediaProject::Native(project));
+
+        let wait_frame = |shared: &Shared| -> Vec<u8> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if let Ok(mut slot) = shared.viewer.frame.lock()
+                    && let Some(frame) = slot.take()
+                {
+                    return frame.pixels.to_vec();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for live viewer frame");
+        };
+
+        let pic_px = wait_frame(&shared);
+        assert!(!pic_px.is_empty());
+
+        // Switch live viewport to Clay, then Normals, then Depth: each must emit Event::ViewerPass
+        // and produce distinct live RGBA frame pixels without touching the project document.
+        let switch_and_capture = |pass: &str| -> Vec<u8> {
+            // Clear stale frame before sending pass command.
+            let _ = shared.viewer.frame.lock().map(|mut f| f.take());
+            cmd_tx
+                .send(crate::Command::ViewerPass {
+                    pass: pass.to_owned(),
+                })
+                .unwrap();
+            let mut saw_event = false;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Ok(Event::ViewerPass { pass: got }) =
+                    rx.recv_timeout(Duration::from_millis(20))
+                    && got == pass
+                {
+                    saw_event = true;
+                    break;
+                }
+            }
+            assert!(saw_event, "expected Event::ViewerPass for `{pass}`");
+            // Wait for ViewerReset to clear any pre-switch frame, then grab the new pass frame.
+            let mut saw_reset = false;
+            let reset_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < reset_deadline {
+                match rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(Event::ViewerReset) => {
+                        saw_reset = true;
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+            assert!(saw_reset, "switching pass `{pass}` must emit ViewerReset");
+            wait_frame(&shared)
+        };
+
+        let clay_px = switch_and_capture("clay");
+        let normals_px = switch_and_capture("normals");
+        let depth_px = switch_and_capture("depth");
+        assert_ne!(
+            clay_px, normals_px,
+            "Clay and Normals live frames must differ"
+        );
+        assert_ne!(clay_px, depth_px, "Clay and Depth live frames must differ");
+        assert_ne!(
+            normals_px, depth_px,
+            "Normals and Depth live frames must differ"
+        );
+
+        shared.closed.store(true, Ordering::Relaxed);
+        drop(cmd_tx);
+        handle.join().unwrap();
     }
 }

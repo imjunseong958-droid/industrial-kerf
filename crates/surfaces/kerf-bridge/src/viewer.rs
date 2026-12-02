@@ -91,6 +91,20 @@ impl PlaybackStats {
     }
 }
 
+/// Canonical wire name and compositor [`kerf_model::Pass`] for a live viewer G-buffer pass.
+/// Maps `"depth"` to [`kerf_model::Pass::Relative`] so the 8-bit live viewport auto-stretches
+/// depth across `[0..255]` instead of appearing nearly black at realistic camera distances.
+pub fn parse_viewer_pass(name: &str) -> (&'static str, kerf_model::Pass) {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "clay" => ("clay", kerf_model::Pass::Clay),
+        "depth" | "relative" => ("depth", kerf_model::Pass::Relative),
+        "normals" => ("normals", kerf_model::Pass::Normals),
+        "ids" => ("ids", kerf_model::Pass::Ids),
+        "motion" => ("motion", kerf_model::Pass::Motion),
+        _ => ("picture", kerf_model::Pass::Picture),
+    }
+}
+
 /// Play what the viewer shows until the bridge closes: the program, or a rendered preview in
 /// its place, each as it is put in the media slot.
 pub(crate) fn media_worker(rx: Receiver<Command>, tx: Outbox, shared: Arc<Shared>) {
@@ -102,12 +116,14 @@ pub(crate) fn media_worker(rx: Receiver<Command>, tx: Outbox, shared: Arc<Shared
         volume: 1.0,
         solo: Vec::new(),
         native: false,
+        pass: kerf_model::Pass::Picture,
+        current_project: None,
     };
     let mut swept = Instant::now();
     let mut meter = meter::Meter::default();
     while !shared.closed.load(Ordering::Relaxed) {
         for command in rx.try_iter() {
-            player.command(command, &tx);
+            player.command(command, &tx, &shared);
         }
         // What waits in the slot becomes what is shown with the slot held,
         // so `preview_exit` finds a preview in one place or the other.
@@ -159,6 +175,10 @@ struct Player {
     solo: Vec<Id>,
     /// What plays is the program itself, not a rendered preview of it.
     native: bool,
+    /// Active live G-buffer pass when showing the native program (`Picture` by default).
+    pass: kerf_model::Pass,
+    /// Most recent native program project so changing `pass` reopens it cleanly in place.
+    current_project: Option<Project>,
 }
 
 /// Take what waits in the media slot and make it what is shown, with the slot held: the
@@ -183,9 +203,27 @@ fn take_waiting(shared: &Shared) -> Option<(Project, bool, Option<String>, Optio
 }
 
 impl Player {
-    /// Carry out `solo`, `play`, `pause` or `volume` on the session playing; what it sets
-    /// carries over to the next session.
-    fn command(&mut self, command: Command, tx: &Outbox) {
+    /// Carry out `solo`, `play`, `pause`, `volume` or `viewer_pass` on the session playing; what
+    /// it sets carries over to the next session.
+    fn command(&mut self, command: Command, tx: &Outbox, shared: &Shared) {
+        if let Command::ViewerPass { pass } = command {
+            let (canon, parsed) = parse_viewer_pass(&pass);
+            emit(
+                tx,
+                Event::ViewerPass {
+                    pass: canon.to_owned(),
+                },
+            );
+            if parsed != self.pass {
+                self.pass = parsed;
+                if self.native
+                    && let Some(project) = self.current_project.clone()
+                {
+                    self.show(project, false, None, None, tx, shared);
+                }
+            }
+            return;
+        }
         let handle = self.session.as_ref().map(PlaybackSession::handle);
         let result = match command {
             Command::Solo { tracks } => {
@@ -229,6 +267,9 @@ impl Player {
         shared: &Shared,
     ) -> bool {
         self.native = !rendered;
+        if !rendered {
+            self.current_project = Some(project.clone());
+        }
         // Close the old session before the preview it played goes.
         drop(self.session.take());
         if let Some(old) = old {
@@ -251,7 +292,12 @@ impl Player {
             .map(|reason| reason.message.as_str())
             .collect::<Vec<_>>()
             .join("; ");
-        let composited = !rendered && plan.composited();
+        let pass = if rendered {
+            kerf_model::Pass::Picture
+        } else {
+            self.pass
+        };
+        let composited = !rendered && (plan.composited() || pass != kerf_model::Pass::Picture);
         if !rendered && !plan.native_exact() && !composited {
             self.session = None;
             self.playing = false;
@@ -293,13 +339,20 @@ impl Player {
                 }
             }),
         );
-        self.open(project, composited, tx, shared);
+        self.open(project, composited, pass, tx, shared);
         true
     }
 
     /// Open a playback session of `project` where the last one was, at its volume, with the
     /// tracks heard alone, and playing if it played.
-    fn open(&mut self, project: Project, composited: bool, tx: &Outbox, shared: &Shared) {
+    fn open(
+        &mut self,
+        project: Project,
+        composited: bool,
+        pass: kerf_model::Pass,
+        tx: &Outbox,
+        shared: &Shared,
+    ) {
         let size = preview_frame_size(&project);
         // A new worker prevents old-project frames from resurfacing after an edit.
         self.session = match PlaybackSession::open(
@@ -307,6 +360,7 @@ impl Player {
             PlaybackConfig::default()
                 .with_frame_size(size.0, size.1)
                 .with_composited(composited)
+                .with_pass(pass)
                 .with_drawers(shared.drawers.clone()),
         ) {
             Ok(session) => {
