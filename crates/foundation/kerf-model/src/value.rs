@@ -291,6 +291,30 @@ impl Param {
         }
     }
 
+    /// Whether this parameter is an expression that reads an audio-reactive signal.
+    pub fn reads_audio(&self) -> bool {
+        matches!(self, Self::Expr(expression) if expression.reads_audio())
+    }
+
+    /// Append every sound track id referenced by audio-reactive expressions in this parameter.
+    pub fn audio_tracks(&self, out: &mut Vec<String>) {
+        if let Self::Expr(expression) = self {
+            expression.audio_tracks(out);
+        }
+    }
+
+    /// Bind a precomputed sequence audio table onto this parameter if it is an audio-reactive
+    /// expression.
+    pub fn bind_audio(
+        &mut self,
+        table: &std::sync::Arc<crate::expr::AudioTable>,
+        clip_start: Time,
+    ) {
+        if let Self::Expr(expression) = self {
+            expression.bind_audio(table.clone(), clip_start);
+        }
+    }
+
     /// The value at `at`, clip-relative. Before the first keyframe and after
     /// the last, the nearest keyframe's value holds.
     pub fn value_at(&self, at: Time) -> Value {

@@ -838,7 +838,7 @@ fn push_gain_filter(
             let ff = expr.to_ffmpeg(local).ok_or_else(|| {
                 ProgramError::unsupported(
                     owner,
-                    "`gain` expression using `noise`: sound expressions do not support `noise`",
+                    "`gain` expression: sound expressions do not support `noise` or audio-reactive functions",
                 )
             })?;
             filters.push(format!("volume='pow(10,({ff})/20)':eval=frame"));
@@ -866,7 +866,7 @@ fn push_pan_filter(owner: &Id, pan: &Param, local: &str, filters: &mut Vec<Strin
             let ff = expr.to_ffmpeg(local).ok_or_else(|| {
                 ProgramError::unsupported(
                     owner,
-                    "`pan` expression using `noise`: sound expressions do not support `noise`",
+                    "`pan` expression: sound expressions do not support `noise` or audio-reactive functions",
                 )
             })?;
             let p = format!("clip(({ff}),-1,1)");

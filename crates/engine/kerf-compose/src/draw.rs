@@ -44,6 +44,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+mod audio_signals;
 mod bevel;
 mod builder;
 mod dod;
@@ -195,11 +196,15 @@ impl Drawing {
         if options.only_filmed {
             only_filmed(&mut sequences[0], &top.id)?;
         }
+        let sounds = crate::sound::Sounds::default();
+        for plan in &mut sequences {
+            audio_signals::bind_sequence_audio(plan, &sounds);
+        }
         Ok(Self {
             hdr: HdrOutput::new(top.color),
             sequences,
             pictures: Pictures::new(builder.clips),
-            sounds: crate::sound::Sounds::default(),
+            sounds,
             captions: options.captions,
             accel: options.accel,
             keep_frames: options.keep_frames,
