@@ -139,6 +139,120 @@ pub fn extract_anchor_frame(
     Ok(())
 }
 
+/// Parse a render pass name (`picture`, `ids`, `depth`, `relative`, `normals`, `motion`, `clay`).
+pub fn parse_pass(name: &str) -> Result<kerf_model::Pass> {
+    kerf_model::Pass::parse(&name.trim().to_ascii_lowercase()).ok_or_else(|| {
+        EngineError::msg(format!(
+            "unknown pass `{name}`: expected picture, clay, depth, relative, normals, ids, or motion"
+        ))
+    })
+}
+
+/// Parse a `.kerf` document from disk, install its project-local looks, and resolve relative media
+/// and effect file paths against the document's folder. Returns the project and any warnings.
+pub fn load_project_document(path: &Path) -> Result<(Project, Vec<kerf_model::Diagnostic>)> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| EngineError::msg(format!("reading {}: {error}", path.display())))?;
+    let folder = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    kerf_model::look::install_project_looks(folder).map_err(EngineError::msg)?;
+    let mut document = kerf_lang::parse_document(&text, Catalog::builtin()).map_err(|errors| {
+        let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        EngineError::msg(format!("{}: {}", path.display(), lines.join("; ")))
+    })?;
+    document.project.resolve_paths(Catalog::builtin(), folder);
+    Ok((document.project, document.warnings))
+}
+
+/// Options for drawing one or more composited frames of a `.kerf` document and saving the last as PNG.
+#[derive(Clone, Debug)]
+pub struct FrameOptions {
+    pub sequence: Option<String>,
+    pub at: String,
+    pub scale: f64,
+    pub captions: bool,
+    pub frames: u32,
+    pub pass: kerf_model::Pass,
+    pub matte: Vec<String>,
+    pub gpu: bool,
+    pub out: std::path::PathBuf,
+}
+
+/// Draw `options.frames` frames starting at `options.at` (seconds or `<n>f`), write the final PNG
+/// to `options.out`, and return timing and diagnostic metrics as JSON.
+pub fn render_frame_png(project: &Project, options: &FrameOptions) -> Result<serde_json::Value> {
+    let catalog = Catalog::builtin();
+    let hard_edges = options.pass == kerf_model::Pass::Ids || !options.matte.is_empty();
+    let compositor = Compositor::new(
+        project,
+        catalog,
+        &ComposeOptions {
+            sequence: options.sequence.clone(),
+            captions: options.captions
+                && options.pass == kerf_model::Pass::Picture
+                && options.matte.is_empty(),
+            pass: options.pass,
+            matte: options.matte.clone(),
+            hard_edges,
+            accel: if options.gpu || options.frames > 1 {
+                kerf_compose::Accel::Auto
+            } else {
+                kerf_compose::Accel::Never
+            },
+            ..Default::default()
+        },
+    )?;
+    let rate = compositor.rate();
+    let at = options.at.as_str();
+    let time = match at.strip_suffix('f') {
+        Some(frames) => {
+            let n: i64 = frames
+                .trim()
+                .parse()
+                .map_err(|_| EngineError::msg(format!("invalid --at frames `{at}`")))?;
+            rate.time_of(n)
+        }
+        None => {
+            let seconds: f64 = at.trim().parse().map_err(|_| {
+                EngineError::msg(format!("--at must be seconds or `<n>f`, got `{at}`"))
+            })?;
+            let time = Time::from_seconds(seconds)
+                .ok_or_else(|| EngineError::msg(format!("--at `{at}` is out of range")))?;
+            rate.time_of(rate.frames_floor(time))
+        }
+    };
+    let first = rate.frames_floor(time);
+    let mut times = Vec::new();
+    let mut frame = None;
+    for index in first..first + i64::from(options.frames.max(1)) {
+        let started = std::time::Instant::now();
+        frame = Some(compositor.frame(rate.time_of(index), options.scale));
+        times.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    let frame = frame.expect("the loop draws `options.frames.max(1)` frames, so at least one");
+    if let Some(parent) = options.out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    write_png(&frame, &options.out)?;
+    let ms = |value: f64| (value * 10.0).round() / 10.0;
+    let steady = &times[1.min(times.len() - 1)..];
+    Ok(serde_json::json!({
+        "out": options.out,
+        "pass": options.pass.name(),
+        "frame": first + times.len() as i64 - 1,
+        "width": frame.width,
+        "height": frame.height,
+        "ms": ms(times[0]),
+        "steady_ms": ms(steady.iter().sum::<f64>() / steady.len() as f64),
+        "slowest_ms": ms(steady.iter().copied().fold(0.0, f64::max)),
+        "problems": compositor.problems(),
+    }))
+}
+
 /// Write `frame` to `path` as a PNG.
 pub fn write_png(frame: &Frame, path: &Path) -> Result<()> {
     #[expect(

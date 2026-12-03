@@ -101,6 +101,15 @@ enum Commands {
         /// ProRes 422 HQ master in QuickTime with 24-bit PCM).
         #[arg(long, default_value = "standard")]
         preset: String,
+        /// Render pass: `picture`, `clay`, `depth`, `relative`, `normals`, `ids`, or `motion`.
+        #[arg(long, default_value = "picture")]
+        pass: String,
+        /// Render only these clip ids as a white-on-black matte.
+        #[arg(long)]
+        matte: Vec<String>,
+        /// Omit audio from the rendered output.
+        #[arg(long)]
+        no_sound: bool,
         #[arg(long)]
         out: PathBuf,
     },
@@ -131,6 +140,12 @@ struct FrameArgs {
     at: String,
     #[arg(long)]
     sequence: Option<String>,
+    /// Render pass: `picture`, `clay`, `depth`, `relative`, `normals`, `ids`, or `motion`.
+    #[arg(long, default_value = "picture")]
+    pass: String,
+    /// Render only these clip ids as a white-on-black matte.
+    #[arg(long)]
+    matte: Vec<String>,
     /// The size drawn, as a fraction of the canvas.
     #[arg(long, default_value_t = 1.0)]
     scale: f64,
@@ -141,6 +156,9 @@ struct FrameArgs {
     /// them; the last is written.
     #[arg(long, default_value_t = 1)]
     frames: u32,
+    /// Enable GPU acceleration even when drawing a single frame.
+    #[arg(long)]
+    gpu: bool,
     #[arg(long)]
     out: PathBuf,
 }
@@ -489,13 +507,18 @@ fn run(cli: Cli) -> Result<()> {
             sequence,
             draft,
             preset,
+            pass,
+            matte,
+            no_sound,
             out,
         } => {
             let Some(preset) = kerf_engine::render::RenderPreset::parse(&preset) else {
                 bail!("unknown preset `{preset}`: use standard, review, prores_hq or hevc_hdr");
             };
+            let pass = kerf_engine::render::still::parse_pass(&pass)?;
             let document = read_project(&project)?;
             let started = std::time::Instant::now();
+            let sound = !no_sound && pass == kerf_model::Pass::Picture && matte.is_empty();
             kerf_engine::render::render_program::<fn(f64)>(
                 &document,
                 sequence.as_deref(),
@@ -504,6 +527,9 @@ fn run(cli: Cli) -> Result<()> {
                     output: out.to_string_lossy().into_owned(),
                     draft,
                     preset,
+                    pass,
+                    matte,
+                    sound,
                     project_dir: project.parent().map(std::path::Path::to_path_buf),
                     ..kerf_engine::render::RenderOptions::default()
                 },
@@ -511,6 +537,7 @@ fn run(cli: Cli) -> Result<()> {
             )?;
             print_json(&json!({
                 "out": out,
+                "pass": pass.name(),
                 "seconds": (started.elapsed().as_secs_f64() * 100.0).round() / 100.0,
             }))?;
         }
@@ -634,80 +661,28 @@ fn project_dir(document: &std::path::Path) -> &std::path::Path {
 }
 
 fn read_project(path: &std::path::Path) -> Result<kerf_model::Project> {
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    // The project's own looks are in its folder.
-    let folder = path.parent().unwrap_or(std::path::Path::new("."));
-    kerf_model::look::install_project_looks(folder).map_err(anyhow::Error::msg)?;
-    let mut project = kerf_lang::parse_document(&text, kerf_model::Catalog::builtin())
-        .map_err(|errors| {
-            let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
-            anyhow::anyhow!("{}: {}", path.display(), lines.join("; "))
-        })?
-        .project;
-    // Documents keep media and effect file paths relative to themselves.
-    let directory = path.parent().unwrap_or(std::path::Path::new("."));
-    project.resolve_paths(kerf_model::Catalog::builtin(), directory);
-    Ok(project)
+    Ok(kerf_engine::render::still::load_project_document(path)?.0)
 }
 
 /// Draw frames of a project with the compositor and write the last.
 fn draw_frame(args: &FrameArgs) -> Result<Value> {
-    let catalog = kerf_model::Catalog::builtin();
+    let pass = kerf_engine::render::still::parse_pass(&args.pass)?;
     let project = read_project(&args.project)?;
-    let compositor = kerf_compose::Compositor::new(
+    let value = kerf_engine::render::still::render_frame_png(
         &project,
-        catalog,
-        &kerf_compose::ComposeOptions {
+        &kerf_engine::render::still::FrameOptions {
             sequence: args.sequence.clone(),
+            at: args.at.clone(),
+            scale: args.scale,
             captions: args.captions,
-            // The first frame a process draws is the CPU's, the GPU not being up yet. Where it
-            // is the only one, asking for the GPU would bring it up for nothing, and the process
-            // would wait for that before it ends.
-            accel: if args.frames > 1 {
-                kerf_compose::Accel::Auto
-            } else {
-                kerf_compose::Accel::Never
-            },
-            ..Default::default()
+            frames: args.frames,
+            pass,
+            matte: args.matte.clone(),
+            gpu: args.gpu,
+            out: args.out.clone(),
         },
     )?;
-    let rate = compositor.rate();
-    let at = args.at.as_str();
-    let time = match at.strip_suffix('f') {
-        Some(frames) => rate.time_of(frames.trim().parse().context("--at frames")?),
-        None => {
-            let seconds: f64 = at
-                .trim()
-                .parse()
-                .context("--at must be seconds or `<n>f`")?;
-            let time = kerf_model::Time::from_seconds(seconds).context("--at is out of range")?;
-            rate.time_of(rate.frames_floor(time))
-        }
-    };
-    let first = rate.frames_floor(time);
-    let mut times = Vec::new();
-    let mut frame = None;
-    for index in first..first + i64::from(args.frames.max(1)) {
-        let started = std::time::Instant::now();
-        frame = Some(compositor.frame(rate.time_of(index), args.scale));
-        times.push(started.elapsed().as_secs_f64() * 1000.0);
-    }
-    let frame = frame.expect("the loop draws `args.frames.max(1)` frames, so at least one");
-    kerf_engine::render::still::write_png(&frame, &args.out)?;
-    let ms = |value: f64| (value * 10.0).round() / 10.0;
-    // The first frame opens and seeks the media; the rest read on.
-    let steady = &times[1.min(times.len() - 1)..];
-    Ok(json!({
-        "out": args.out,
-        "frame": first + times.len() as i64 - 1,
-        "width": frame.width,
-        "height": frame.height,
-        "ms": ms(times[0]),
-        "steady_ms": ms(steady.iter().sum::<f64>() / steady.len() as f64),
-        "slowest_ms": ms(steady.iter().copied().fold(0.0, f64::max)),
-        "problems": compositor.problems(),
-    }))
+    Ok(value)
 }
 
 fn read_stdin() -> Result<String> {
