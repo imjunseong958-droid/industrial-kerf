@@ -1,19 +1,125 @@
 //! A number worked out from the time: what a parameter is when a document
 //! writes it as `(…)`, as in `rotation=(t*90)`, `x=(sin(t*6.28)*0.1)`,
-//! `scale=(1+pulse(t,128,12)*0.22)`, or `y=(-0.15*spring(beat(t,128)/(128/60),5,0.35))`.
+//! `scale=(1+pulse(t,128,12)*0.22)`, `scale=(1+onset(A1)*0.25)`, or
+//! `y=(-0.15*spring(beat(t,128)/(128/60),5,0.35))`.
 //!
 //! `t` is seconds from the clip's first frame. There are numbers, `+ - * /`,
-//! parentheses, `pi`, and deterministic pure functions: `sin`, `cos`, `abs`,
-//! `floor`, `min`, `max`, `noise`, `exp`, `pow`, `sqrt`, `clamp`, `fract`,
-//! `mod`, `sign`, `step`, `smoothstep`, `lerp`, `spring`, `beat`, and `pulse`.
-//! Nothing else is read, so an expression can do nothing but give a number.
+//! parentheses, `pi`, pure math functions (`sin`, `cos`, `abs`, `floor`,
+//! `min`, `max`, `noise`, `exp`, `pow`, `sqrt`, `clamp`, `fract`, `mod`,
+//! `sign`, `step`, `smoothstep`, `lerp`, `spring`, `beat`, `pulse`), and
+//! sequence audio-reactive envelopes (`audio`, `bass`, `mid`, `high`, `onset`)
+//! reading a sound track by id with an optional time shift in seconds.
 
 use crate::value::{Interp, Keyframe};
 use crate::Time;
+use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
+
+/// Which precomputed audio-reactive signal curve an expression reads from a sound track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AudioBand {
+    /// Full-band perceptual loudness envelope in `[0, 1]` (critically damped).
+    Audio,
+    /// Low-frequency energy (`20–250 Hz`) in `[0, 1]` (critically damped).
+    Bass,
+    /// Mid-frequency energy (`250–2500 Hz`) in `[0, 1]` (critically damped).
+    Mid,
+    /// High-frequency energy (`2500–16000 Hz`) in `[0, 1]` (critically damped).
+    High,
+    /// Vibrato-resistant SuperFlux percussive onset response in `[0, 1]`.
+    Onset,
+}
+
+impl AudioBand {
+    pub const ALL: [Self; 5] = [Self::Audio, Self::Bass, Self::Mid, Self::High, Self::Onset];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Audio => 0,
+            Self::Bass => 1,
+            Self::Mid => 2,
+            Self::High => 3,
+            Self::Onset => 4,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Audio => "audio",
+            Self::Bass => "bass",
+            Self::Mid => "mid",
+            Self::High => "high",
+            Self::Onset => "onset",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|band| band.name() == name)
+    }
+}
+
+/// Precomputed `[0, 1]` audio-reactive signal curves for one sound track of a sequence,
+/// sampled uniformly at `rate_hz` from sequence time `0`.
+#[derive(Clone, Debug)]
+pub struct AudioTrackCurve {
+    pub rate_hz: f64,
+    pub channels: [Arc<[f32]>; 5],
+}
+
+impl AudioTrackCurve {
+    /// Sample `band` at sequence time `seconds` with linear interpolation; returns `0.0` outside
+    /// the analyzed range.
+    pub fn sample(&self, band: AudioBand, seconds: f64) -> f64 {
+        if !seconds.is_finite() || seconds < 0.0 || !self.rate_hz.is_finite() || self.rate_hz <= 0.0
+        {
+            return 0.0;
+        }
+        let samples = &self.channels[band.index()];
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let pos = seconds * self.rate_hz;
+        let idx = pos.floor() as usize;
+        if idx >= samples.len() {
+            return 0.0;
+        }
+        let frac = pos - idx as f64;
+        let a = f64::from(samples[idx]);
+        let b = samples.get(idx + 1).map_or(0.0, |v| f64::from(*v));
+        a + (b - a) * frac
+    }
+}
+
+/// Precomputed audio-reactive feature table for all referenced sound tracks of a sequence.
+#[derive(Clone, Debug, Default)]
+pub struct AudioTable {
+    tracks: BTreeMap<String, Arc<AudioTrackCurve>>,
+    digest: u64,
+}
+
+impl AudioTable {
+    pub fn new(tracks: BTreeMap<String, Arc<AudioTrackCurve>>, digest: u64) -> Self {
+        Self { tracks, digest }
+    }
+
+    pub fn sample(&self, track: &str, band: AudioBand, seconds: f64) -> f64 {
+        self.tracks
+            .get(track)
+            .map_or(0.0, |curve| curve.sample(band, seconds))
+    }
+
+    pub fn digest(&self) -> u64 {
+        self.digest
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
+    }
+}
 
 /// An expression as it was written, and what it means.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Expression {
     node: Node,
     /// Seconds added to the clip time before `t` is read: what a clip's cut
@@ -21,6 +127,15 @@ pub struct Expression {
     offset: f64,
     /// The least and the most it may give, as its parameter allows.
     range: (Option<f64>, Option<f64>),
+    /// Runtime-bound sequence audio curves and the clip's sequence start time in seconds.
+    /// Ignored by equality and serialization so documents stay pure.
+    audio: Option<(Arc<AudioTable>, f64)>,
+}
+
+impl PartialEq for Expression {
+    fn eq(&self, other: &Self) -> bool {
+        self.node == other.node && self.offset == other.offset && self.range == other.range
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -30,6 +145,8 @@ enum Node {
     Neg(Box<Node>),
     Op(char, Box<Node>, Box<Node>),
     Call(Function, Vec<Node>),
+    /// Audio-reactive envelope reading a sound track id at sequence time `clip_start + t_clip + shift`.
+    Audio(AudioBand, String, Option<Box<Node>>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +229,7 @@ impl Expression {
             node,
             offset: 0.0,
             range: (None, None),
+            audio: None,
         })
     }
 
@@ -121,10 +239,57 @@ impl Expression {
         self
     }
 
+    /// Whether any node reads an audio-reactive signal (`audio`, `bass`, `mid`, `high`, `onset`).
+    pub fn reads_audio(&self) -> bool {
+        reads_audio(&self.node)
+    }
+
+    /// Append every sound track id referenced by audio-reactive functions in this expression.
+    pub fn audio_tracks(&self, out: &mut Vec<String>) {
+        collect_audio_tracks(&self.node, out);
+    }
+
+    /// Attach a precomputed sequence audio table and this clip's sequence start time so subsequent
+    /// [`Self::value_at`] calls sample real audio envelopes in O(1).
+    pub fn bind_audio(&mut self, table: Arc<AudioTable>, clip_start: Time) {
+        if self.reads_audio() {
+            self.audio = Some((table, clip_start.seconds()));
+        }
+    }
+
     /// Its number at clip time `at`. What is not a number (a division by
     /// zero) is 0.
     pub fn value_at(&self, at: Time) -> f64 {
-        let value = eval(&self.node, at.seconds() + self.offset);
+        let clip_t = at.seconds();
+        let t = clip_t + self.offset;
+        let value = match &self.audio {
+            Some((table, clip_start)) => eval(
+                &self.node,
+                t,
+                *clip_start + clip_t,
+                &|band, track, seq_t| table.sample(track, band, seq_t),
+            ),
+            None => eval(&self.node, t, clip_t, &|_, _, _| 0.0),
+        };
+        self.clamp_finite(value)
+    }
+
+    /// Evaluate at clip time `at` with an explicit audio signal lookup callback (stateless).
+    pub fn value_at_with<F>(&self, at: Time, clip_start: Time, lookup: F) -> f64
+    where
+        F: Fn(AudioBand, &str, f64) -> f64,
+    {
+        let clip_t = at.seconds();
+        let value = eval(
+            &self.node,
+            clip_t + self.offset,
+            clip_start.seconds() + clip_t,
+            &lookup,
+        );
+        self.clamp_finite(value)
+    }
+
+    fn clamp_finite(&self, value: f64) -> f64 {
         let value = if value.is_finite() { value } else { 0.0 };
         let value = self.range.0.map_or(value, |min| value.max(min));
         self.range.1.map_or(value, |max| value.min(max))
@@ -172,6 +337,7 @@ impl Expression {
                 self.range.0.or(other.range.0),
                 self.range.1.or(other.range.1),
             ),
+            audio: self.audio.clone().or_else(|| other.audio.clone()),
         }
     }
 
@@ -188,6 +354,7 @@ impl Expression {
                 node: Node::Number(first_val),
                 offset: 0.0,
                 range: (None, None),
+                audio: None,
             });
         }
         let mut acc = Node::Number(first_val);
@@ -298,11 +465,12 @@ impl Expression {
             node: acc,
             offset: 0.0,
             range: (None, None),
+            audio: None,
         })
     }
 
     /// Lower to an FFmpeg `eval` expression string of clip time `tau`, or `None` if it calls
-    /// `noise(...)` (which depends on 64-bit integer hashing that FFmpeg's float evaluator lacks).
+    /// `noise(...)` or an audio-reactive function (`audio`/`bass`/`mid`/`high`/`onset`).
     pub fn to_ffmpeg(&self, tau: &str) -> Option<String> {
         let shifted = if self.offset == 0.0 {
             self.node.clone()
@@ -321,7 +489,7 @@ impl Expression {
 
     /// Whether it gives the same number at every time.
     pub fn is_constant(&self) -> bool {
-        !reads_time(&self.node)
+        !reads_time(&self.node) && !reads_audio(&self.node)
     }
 }
 
@@ -338,6 +506,7 @@ fn node_to_ffmpeg(node: &Node, tau: &str) -> Option<String> {
         Node::Number(n) if *n == std::f64::consts::PI => "PI".to_owned(),
         Node::Number(n) => ff_num(*n),
         Node::Time => format!("({tau})"),
+        Node::Audio(..) => return None,
         Node::Neg(inner) => format!("(-({}))", node_to_ffmpeg(inner, tau)?),
         Node::Op(op, l, r) => format!(
             "({}{op}{})",
@@ -428,19 +597,65 @@ fn reads_time(node: &Node) -> bool {
     match node {
         Node::Number(_) => false,
         Node::Time => true,
+        Node::Audio(_, _, shift) => shift.as_deref().is_some_and(reads_time),
         Node::Neg(inner) => reads_time(inner),
         Node::Op(_, left, right) => reads_time(left) || reads_time(right),
         Node::Call(_, arguments) => arguments.iter().any(reads_time),
     }
 }
 
-fn eval(node: &Node, t: f64) -> f64 {
+fn reads_audio(node: &Node) -> bool {
+    match node {
+        Node::Number(_) | Node::Time => false,
+        Node::Audio(..) => true,
+        Node::Neg(inner) => reads_audio(inner),
+        Node::Op(_, left, right) => reads_audio(left) || reads_audio(right),
+        Node::Call(_, arguments) => arguments.iter().any(reads_audio),
+    }
+}
+
+fn collect_audio_tracks(node: &Node, out: &mut Vec<String>) {
+    match node {
+        Node::Number(_) | Node::Time => {}
+        Node::Audio(_, track, shift) => {
+            if !out.iter().any(|existing| existing == track) {
+                out.push(track.clone());
+            }
+            if let Some(shift) = shift {
+                collect_audio_tracks(shift, out);
+            }
+        }
+        Node::Neg(inner) => collect_audio_tracks(inner, out),
+        Node::Op(_, left, right) => {
+            collect_audio_tracks(left, out);
+            collect_audio_tracks(right, out);
+        }
+        Node::Call(_, arguments) => {
+            for arg in arguments {
+                collect_audio_tracks(arg, out);
+            }
+        }
+    }
+}
+
+fn eval(node: &Node, t: f64, seq_t: f64, audio: &dyn Fn(AudioBand, &str, f64) -> f64) -> f64 {
     match node {
         Node::Number(number) => *number,
         Node::Time => t,
-        Node::Neg(inner) => -eval(inner, t),
+        Node::Audio(band, track, shift) => {
+            let delta = shift
+                .as_deref()
+                .map_or(0.0, |expr| eval(expr, t, seq_t, audio));
+            let at = if delta.is_finite() {
+                seq_t + delta
+            } else {
+                seq_t
+            };
+            audio(*band, track, at)
+        }
+        Node::Neg(inner) => -eval(inner, t, seq_t, audio),
         Node::Op(op, left, right) => {
-            let (left, right) = (eval(left, t), eval(right, t));
+            let (left, right) = (eval(left, t, seq_t, audio), eval(right, t, seq_t, audio));
             match op {
                 '+' => left + right,
                 '-' => left - right,
@@ -449,7 +664,11 @@ fn eval(node: &Node, t: f64) -> f64 {
             }
         }
         Node::Call(function, arguments) => {
-            let argument = |index: usize| arguments.get(index).map_or(0.0, |node| eval(node, t));
+            let argument = |index: usize| {
+                arguments
+                    .get(index)
+                    .map_or(0.0, |node| eval(node, t, seq_t, audio))
+            };
             match function {
                 Function::Sin => argument(0).sin(),
                 Function::Cos => argument(0).cos(),
@@ -678,10 +897,48 @@ impl Reader<'_> {
                     "pi" => return Ok(Node::Number(std::f64::consts::PI)),
                     _ => {}
                 }
+                if let Some(band) = AudioBand::parse(name) {
+                    if !self.take(b'(') {
+                        return Err(format!(
+                            "`{name}` takes a sound track id in parentheses, e.g. `{name}(A1)`"
+                        ));
+                    }
+                    self.spaces();
+                    let id_start = self.at;
+                    while self
+                        .text
+                        .get(self.at)
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+                    {
+                        self.at += 1;
+                    }
+                    let track = std::str::from_utf8(&self.text[id_start..self.at]).unwrap_or("");
+                    if track.is_empty()
+                        || !track
+                            .as_bytes()
+                            .first()
+                            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                    {
+                        return Err(format!(
+                            "`{name}` expects a sound track id first, e.g. `{name}(A1)`"
+                        ));
+                    }
+                    let shift = if self.take(b',') {
+                        Some(Box::new(self.sum()?))
+                    } else {
+                        None
+                    };
+                    if !self.take(b')') {
+                        return Err(format!("`{name}(` is not closed"));
+                    }
+                    return Ok(Node::Audio(band, track.to_owned(), shift));
+                }
                 let Some((_, function, count)) =
                     Function::ALL.iter().find(|(known, ..)| *known == name)
                 else {
-                    let known: Vec<&str> = Function::ALL.iter().map(|(name, ..)| *name).collect();
+                    let mut known: Vec<&str> =
+                        Function::ALL.iter().map(|(name, ..)| *name).collect();
+                    known.extend(AudioBand::ALL.iter().map(|band| band.name()));
                     return Err(format!(
                         "`{name}` is not known in an expression: there are `t`, `pi`, and {}",
                         known.join(", ")
@@ -739,6 +996,14 @@ fn write_node(node: &Node, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         Node::Number(number) if *number == std::f64::consts::PI => write!(out, "pi"),
         Node::Number(number) => write!(out, "{number}"),
         Node::Time => write!(out, "t"),
+        Node::Audio(band, track, shift) => {
+            write!(out, "{}({track}", band.name())?;
+            if let Some(shift) = shift {
+                write!(out, ",")?;
+                write_node(shift, out)?;
+            }
+            write!(out, ")")
+        }
         Node::Neg(inner) => {
             write!(out, "-")?;
             child(inner, 3, out)
@@ -781,6 +1046,13 @@ fn substitute(node: &Node, offset: f64) -> Node {
     match node {
         Node::Time => Node::Op('+', Box::new(Node::Time), Box::new(Node::Number(offset))),
         Node::Number(_) => node.clone(),
+        Node::Audio(band, track, shift) => Node::Audio(
+            *band,
+            track.clone(),
+            shift
+                .as_deref()
+                .map(|inner| Box::new(substitute(inner, offset))),
+        ),
         Node::Neg(inner) => Node::Neg(again(inner)),
         Node::Op(op, left, right) => Node::Op(*op, again(left), again(right)),
         Node::Call(function, arguments) => Node::Call(
@@ -897,5 +1169,67 @@ mod tests {
             .unwrap()
             .to_ffmpeg("t")
             .is_none());
+    }
+
+    #[test]
+    fn audio_reactive_expressions_parse_print_bind_and_split_cleanly() {
+        for (written, printed) in [
+            ("onset(A1)", "onset(A1)"),
+            ("1 + bass(A1) * 0.25", "1+bass(A1)*0.25"),
+            (
+                "audio(bgm_main, -0.04) + high(drums-1, 0.02)",
+                "audio(bgm_main,-0.04)+high(drums-1,0.02)",
+            ),
+            ("mid(A2, sin(t)*0.05)", "mid(A2,sin(t)*0.05)"),
+        ] {
+            let expr = Expression::parse(written).expect(written);
+            assert_eq!(expr.to_string(), printed);
+            assert_eq!(Expression::parse(printed).unwrap(), expr);
+            assert!(expr.reads_audio());
+            assert!(!expr.is_constant());
+            assert!(expr.to_ffmpeg("t").is_none());
+        }
+
+        // Invalid track id or syntax is rejected.
+        for bad in ["onset()", "onset(123)", "bass(A1", "audio"] {
+            assert!(Expression::parse(bad).is_err(), "{bad} should fail");
+        }
+
+        // Binding & split invariance: a clip at start=2.0s split at 1.0s samples identical sequence time.
+        let mut channels = std::array::from_fn(|_| Arc::<[f32]>::from(vec![0.0; 100]));
+        let mut onset = vec![0.0_f32; 100];
+        onset[30] = 1.0; // t = 3.0s at 10 Hz
+        onset[31] = 0.5; // t = 3.1s at 10 Hz
+        channels[AudioBand::Onset.index()] = Arc::from(onset);
+        let curve = Arc::new(AudioTrackCurve {
+            rate_hz: 10.0,
+            channels,
+        });
+        let mut tracks = BTreeMap::new();
+        tracks.insert("A1".to_owned(), curve);
+        let table = Arc::new(AudioTable::new(tracks, 42));
+
+        let mut before = Expression::parse("1 + onset(A1, -0.05) * 0.4").unwrap();
+        let mut after_split = before.starting(Time::from_seconds(1.0).unwrap());
+        before.bind_audio(table.clone(), Time::from_seconds(2.0).unwrap());
+        after_split.bind_audio(table.clone(), Time::from_seconds(3.0).unwrap());
+
+        // Sequence time 3.1s -> sampled at 3.05s -> midpoint between 1.0 and 0.5 = 0.75 -> 1 + 0.3 = 1.3.
+        let v_before = before.value_at(Time::from_seconds(1.1).unwrap());
+        let v_after = after_split.value_at(Time::from_seconds(0.1).unwrap());
+        assert!((v_before - 1.3).abs() < 1e-6, "got {v_before}");
+        assert!(
+            (v_after - v_before).abs() < 1e-6,
+            "split drift: {v_before} vs {v_after}"
+        );
+
+        // Reloading serialized split expression on c2 (start=3.0, offset=0) produces the exact same value.
+        let mut reloaded = Expression::parse(&after_split.to_string()).unwrap();
+        reloaded.bind_audio(table, Time::from_seconds(3.0).unwrap());
+        let v_reloaded = reloaded.value_at(Time::from_seconds(0.1).unwrap());
+        assert!(
+            (v_reloaded - v_before).abs() < 1e-6,
+            "reload drift: {v_before} vs {v_reloaded}"
+        );
     }
 }

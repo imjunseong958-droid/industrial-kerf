@@ -27,9 +27,8 @@ line, in order, all or none.
   closed"`): an in point where it starts, an out point where it ends.
 - Durations: `00:00:02:12`, `60f`, or `2.5s`. Amounts: `+12f`, `-6f`, `-0.5s`.
   Seconds round to a frame.
-- Keyframes, clip time: `opacity={0f:0 12f:1:ease}`; linear, hold, ease-in,
-  ease-out, ease, or an overshooting curve: `{0f:1 12f:1.2:0.2,0.8,0.4,1}`.
-  Or `(t*90)`, `t` seconds: `pi sin cos abs floor min max noise exp pow sqrt clamp fract mod sign step smoothstep lerp spring beat pulse`
+- Keyframes (clip time): `opacity={0f:0 12f:1:ease}` (linear, hold, ease-in,
+  ease-out, ease, or `0.2,0.8,0.4,1`). Expr `(t*90)`: `pi sin cos abs floor min max noise exp pow sqrt clamp fract mod sign step smoothstep lerp spring beat pulse` + `audio/bass/mid/high/onset(A1[,dt])`.
 - `set c2 parent=c1` moves `c2` with `c1`, which `gen=null@1` is for. Only `set` writes it.
   Its `z`, `rotate_x`, and `rotate_y` take children in depth, a camera, and a light with it, round its middle; a flat child stays flat.
 - `retime=flow` on footage draws new frames between its own for slow motion; `retime=blend` fades.

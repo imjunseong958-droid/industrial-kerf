@@ -27,6 +27,8 @@ pub(super) struct SequencePlan {
     /// Deterministic 3D rigid-body world for sequences with `physics=dynamic|static` clips.
     pub(super) physics: Option<std::sync::Mutex<three_d::physics::PhysicsWorld>>,
     pub(super) physics_digest: Option<u64>,
+    /// Content digest of precomputed audio-reactive feature curves referenced by expressions.
+    pub(super) audio_digest: Option<u64>,
 }
 
 pub(super) struct SoundPlan {
