@@ -11,6 +11,7 @@
 //! timeline file another editor opens, and says what the file leaves out.
 
 mod agent;
+mod direct;
 mod editor;
 mod files;
 mod llm;
@@ -205,6 +206,33 @@ enum Command {
         #[arg(long)]
         sequence: Option<String>,
     },
+    /// Draw a single frame (or G-buffer pass: clay, depth, normals, ids, motion) directly to PNG. No daemon needed.
+    Frame(direct::FrameArgs),
+    /// Render a sequence (or G-buffer pass) directly to a video file. No daemon needed.
+    Render(direct::RenderArgs),
+    /// Parse and validate a `.kerf` document without starting kerfd, printing structured JSON.
+    Check {
+        /// `.kerf` document or project directory (defaults to `--dir` or `.`).
+        project: Option<PathBuf>,
+    },
+    /// Measure a sequence's EBU R128 loudness directly without starting kerfd.
+    Loudness {
+        /// `.kerf` document or project directory (defaults to `--dir` or `.`).
+        project: Option<PathBuf>,
+        /// Sequence id to measure; the first sequence when omitted.
+        #[arg(long)]
+        sequence: Option<String>,
+    },
+    /// Run broadcast Picture QC (gamut, luma levels, flashing, black frames) without starting kerfd.
+    Qc {
+        /// `.kerf` document or project directory (defaults to `--dir` or `.`).
+        project: Option<PathBuf>,
+        /// Sequence id to check; the first sequence when omitted.
+        #[arg(long)]
+        sequence: Option<String>,
+    },
+    /// Search or inspect built-in effects, transitions, generators, and clip properties.
+    Catalog(direct::CatalogArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -387,6 +415,26 @@ fn run() -> Result<()> {
                 sequence.as_deref(),
             );
         }
+        Some(Command::Frame(frame)) => return direct::run_frame(frame, requested.as_deref()),
+        Some(Command::Render(render)) => return direct::run_render(render, requested.as_deref()),
+        Some(Command::Check { project }) => {
+            return direct::run_check(project.as_deref(), requested.as_deref());
+        }
+        Some(Command::Loudness { project, sequence }) => {
+            return direct::run_loudness(
+                project.as_deref(),
+                sequence.as_deref(),
+                requested.as_deref(),
+            );
+        }
+        Some(Command::Qc { project, sequence }) => {
+            return direct::run_qc(
+                project.as_deref(),
+                sequence.as_deref(),
+                requested.as_deref(),
+            );
+        }
+        Some(Command::Catalog(catalog)) => return direct::run_catalog(catalog),
         None => {}
     }
 

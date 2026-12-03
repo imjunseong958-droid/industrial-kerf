@@ -825,3 +825,152 @@ fn a_terminated_kerf_ends_the_mcp_servers_it_runs() {
     );
     assert!(closed.is_ok(), "kerf's stderr stayed open after it ended");
 }
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test invokes the built kerf binary directly and waits on it"
+)]
+fn kerf_direct(words: &[&str]) -> (String, String, bool) {
+    let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
+        .args(words)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("kerf runs");
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        output.status.success(),
+    )
+}
+
+#[test]
+fn direct_check_and_catalog_work_without_kerfd() {
+    let dir = tempfile::tempdir().unwrap();
+    let valid = dir.path().join("project.kerf");
+    std::fs::write(&valid, DOCUMENT).unwrap();
+
+    // Pass directory directly: should resolve `project.kerf` without kerfd.
+    let (stdout, stderr, ok) = kerf_direct(&["check", dir.path().to_str().unwrap()]);
+    assert!(ok, "kerf check failed: stderr={stderr} stdout={stdout}");
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["sequences"][0]["clips"], 1);
+
+    // Invalid document: structured JSON error report and non-zero exit.
+    let invalid = dir.path().join("broken.kerf");
+    std::fs::write(
+        &invalid,
+        "kerf 1\nproject name=\"bad\"\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip c1 gen=solid@1 at=0f dur=24f\n      fx does.not.exist@1\n",
+    )
+    .unwrap();
+    let (stdout, _stderr, ok) = kerf_direct(&["check", invalid.to_str().unwrap()]);
+    assert!(!ok, "broken document must fail kerf check");
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(report["ok"], false);
+    assert!(
+        !report["errors"].as_array().unwrap().is_empty(),
+        "expected structured errors: {report}"
+    );
+
+    // Catalog lookup by exact id and by property kind.
+    let (stdout, stderr, ok) = kerf_direct(&["catalog", "color.basic", "--json"]);
+    assert!(ok, "kerf catalog color.basic failed: {stderr}");
+    let fx: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(fx["id"], "color.basic");
+    assert!(
+        fx["params"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "exposure"),
+        "expected exposure param in color.basic: {fx}"
+    );
+
+    let (stdout, stderr, ok) = kerf_direct(&["catalog", "--kind", "prop", "--json"]);
+    assert!(ok, "kerf catalog --kind prop failed: {stderr}");
+    let props: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        props
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "scale"),
+        "expected scale property in catalog"
+    );
+}
+
+#[test]
+fn direct_frame_and_render_multipass_work_without_kerfd() {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("scene.kerf");
+    std::fs::write(
+        &doc,
+        "kerf 1\nproject name=\"passes\"\nsequence s1 rate=24 size=160x90 audio=48000\n  track V1 video\n    clip c1 gen=solid@1 at=0f dur=6f\n      set color=#33aaee three_d=true rotate_y=28 depth=24 scale=0.5\n",
+    )
+    .unwrap();
+
+    let mut bytes_by_pass = std::collections::HashMap::new();
+    for pass in ["picture", "clay", "depth", "normals"] {
+        let out = dir.path().join(format!("{pass}.png"));
+        let (stdout, stderr, ok) = kerf_direct(&[
+            "frame",
+            doc.to_str().unwrap(),
+            "--at",
+            "0f",
+            "--pass",
+            pass,
+            "--out",
+            out.to_str().unwrap(),
+        ]);
+        assert!(ok, "kerf frame --pass {pass} failed: stderr={stderr}");
+        let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert_eq!(report["pass"], pass);
+        let data = std::fs::read(&out).unwrap();
+        assert!(
+            data.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "{pass} is not a PNG"
+        );
+        bytes_by_pass.insert(pass, data);
+    }
+    assert_ne!(
+        bytes_by_pass["picture"], bytes_by_pass["normals"],
+        "normals pass must differ from picture pass"
+    );
+    assert_ne!(
+        bytes_by_pass["depth"], bytes_by_pass["normals"],
+        "depth pass must differ from normals pass"
+    );
+
+    // Matte extraction works directly.
+    let matte_out = dir.path().join("matte.png");
+    let (_stdout, stderr, ok) = kerf_direct(&[
+        "frame",
+        doc.to_str().unwrap(),
+        "--at",
+        "0f",
+        "--matte",
+        "c1",
+        "--out",
+        matte_out.to_str().unwrap(),
+    ]);
+    assert!(ok, "kerf frame --matte failed: {stderr}");
+    assert!(std::fs::read(&matte_out)
+        .unwrap()
+        .starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // Multi-pass direct video render without kerfd (passes are lossless, so not --draft).
+    let mov = dir.path().join("depth.mov");
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "render",
+        doc.to_str().unwrap(),
+        "--pass",
+        "depth",
+        "--no-sound",
+        "--out",
+        mov.to_str().unwrap(),
+    ]);
+    assert!(ok, "kerf render --pass depth failed: stderr={stderr}");
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(report["pass"], "depth");
+    assert!(std::fs::metadata(&mov).unwrap().len() > 200);
+}

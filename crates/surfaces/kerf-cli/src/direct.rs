@@ -1,0 +1,467 @@
+//! Direct, zero-daemon project commands on the `kerf` CLI: `frame`, `render`, `check`,
+//! `loudness`, `qc`, and `catalog`.
+//!
+//! Each command works on either a `.kerf` file directly or a project folder containing
+//! `project.kerf` (defaulting to `--dir`, `KERF_PROJECT_DIR`, or the current directory) without
+//! starting `kerfd`, making scripting and agent iteration single-binary and self-contained.
+
+use anyhow::{anyhow, bail, Result};
+use kerf_engine::render::still::{
+    load_project_document, parse_pass, render_frame_png, FrameOptions,
+};
+use kerf_engine::CancellationToken;
+use kerf_model::{Catalog, Domain, FxDef, FxKind, ParamDef, ParamType};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct FrameArgs {
+    /// `.kerf` document or project directory (defaults to `--dir` or `.`).
+    pub(crate) project: Option<PathBuf>,
+    /// Where in the sequence: seconds, or frames with `f` (`48f`).
+    #[arg(long, default_value = "0f")]
+    pub(crate) at: String,
+    /// Sequence id to draw; the first sequence when omitted.
+    #[arg(long)]
+    pub(crate) sequence: Option<String>,
+    /// Render pass: `picture`, `clay`, `depth`, `relative`, `normals`, `ids`, or `motion`.
+    #[arg(long, default_value = "picture")]
+    pub(crate) pass: String,
+    /// Render only these clip ids as a white-on-black matte.
+    #[arg(long)]
+    pub(crate) matte: Vec<String>,
+    /// Output scale as a fraction of the canvas (`1.0` is full size).
+    #[arg(long, default_value_t = 1.0)]
+    pub(crate) scale: f64,
+    /// Burn captions into the picture.
+    #[arg(long)]
+    pub(crate) captions: bool,
+    /// Draw this many frames on from `--at` and time them; the last is written.
+    #[arg(long, default_value_t = 1)]
+    pub(crate) frames: u32,
+    /// Enable GPU acceleration even when drawing a single frame.
+    #[arg(long)]
+    pub(crate) gpu: bool,
+    /// Output PNG path.
+    #[arg(long)]
+    pub(crate) out: PathBuf,
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct RenderArgs {
+    /// `.kerf` document or project directory (defaults to `--dir` or `.`).
+    pub(crate) project: Option<PathBuf>,
+    /// Sequence id to render; the first sequence when omitted.
+    #[arg(long)]
+    pub(crate) sequence: Option<String>,
+    /// 360p at 15 fps, encoded fast.
+    #[arg(long)]
+    pub(crate) draft: bool,
+    /// `standard`, `review`, `prores_hq`, or `hevc_hdr`.
+    #[arg(long, default_value = "standard")]
+    pub(crate) preset: String,
+    /// Render pass: `picture`, `clay`, `depth`, `relative`, `normals`, `ids`, or `motion`.
+    #[arg(long, default_value = "picture")]
+    pub(crate) pass: String,
+    /// Render only these clip ids as a white-on-black matte.
+    #[arg(long)]
+    pub(crate) matte: Vec<String>,
+    /// Omit audio from the rendered output.
+    #[arg(long)]
+    pub(crate) no_sound: bool,
+    /// Output video file path.
+    #[arg(long)]
+    pub(crate) out: PathBuf,
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct CatalogArgs {
+    /// Exact catalog id (e.g. `color.lumetri`, `particles`, `neon-wipe`) or search keyword.
+    pub(crate) query: Option<String>,
+    /// Filter by kind: `effect`, `transition`, `generator`, or `prop`.
+    #[arg(long)]
+    pub(crate) kind: Option<String>,
+    /// Print structured JSON instead of a readable summary.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+pub(crate) fn resolve_document(
+    project: Option<&Path>,
+    requested_dir: Option<&Path>,
+) -> Result<PathBuf> {
+    let candidate = project
+        .map(Path::to_path_buf)
+        .or_else(|| requested_dir.map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let path = if candidate.is_dir() {
+        candidate.join("project.kerf")
+    } else {
+        candidate
+    };
+    if !path.is_file() {
+        bail!("no .kerf document at {}", path.display());
+    }
+    Ok(path)
+}
+
+fn project_folder(document: &Path) -> &Path {
+    document
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+pub(crate) fn run_frame(args: &FrameArgs, requested_dir: Option<&Path>) -> Result<()> {
+    let path = resolve_document(args.project.as_deref(), requested_dir)?;
+    let pass = parse_pass(&args.pass)?;
+    let (project, _) = load_project_document(&path)?;
+    let report = render_frame_png(
+        &project,
+        &FrameOptions {
+            sequence: args.sequence.clone(),
+            at: args.at.clone(),
+            scale: args.scale,
+            captions: args.captions,
+            frames: args.frames,
+            pass,
+            matte: args.matte.clone(),
+            gpu: args.gpu,
+            out: args.out.clone(),
+        },
+    )?;
+    println!("{}", serde_json::to_string(&report)?);
+    Ok(())
+}
+
+pub(crate) fn run_render(args: &RenderArgs, requested_dir: Option<&Path>) -> Result<()> {
+    let Some(preset) = kerf_engine::render::RenderPreset::parse(&args.preset) else {
+        bail!(
+            "unknown preset `{}`: use standard, review, prores_hq or hevc_hdr",
+            args.preset
+        );
+    };
+    let path = resolve_document(args.project.as_deref(), requested_dir)?;
+    let pass = parse_pass(&args.pass)?;
+    let (document, _) = load_project_document(&path)?;
+    if let Some(parent) = args.out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let started = std::time::Instant::now();
+    let sound = !args.no_sound && pass == kerf_model::Pass::Picture && args.matte.is_empty();
+    kerf_engine::render::render_program::<fn(f64)>(
+        &document,
+        args.sequence.as_deref(),
+        None,
+        &kerf_engine::render::RenderOptions {
+            output: args.out.to_string_lossy().into_owned(),
+            draft: args.draft,
+            preset,
+            pass,
+            matte: args.matte.clone(),
+            sound,
+            project_dir: Some(project_folder(&path).to_path_buf()),
+            ..kerf_engine::render::RenderOptions::default()
+        },
+        None,
+    )?;
+    println!(
+        "{}",
+        serde_json::to_string(&json!({
+            "out": args.out,
+            "pass": pass.name(),
+            "seconds": (started.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+        }))?
+    );
+    Ok(())
+}
+
+pub(crate) fn run_check(project: Option<&Path>, requested_dir: Option<&Path>) -> Result<()> {
+    let path = resolve_document(project, requested_dir)?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|error| anyhow!("reading {}: {error}", path.display()))?;
+    let folder = project_folder(&path);
+    kerf_model::look::install_project_looks(folder).map_err(anyhow::Error::msg)?;
+    match kerf_lang::parse_document(&text, Catalog::builtin()) {
+        Ok(mut parsed) => {
+            parsed.project.resolve_paths(Catalog::builtin(), folder);
+            let missing_media: Vec<Value> = parsed
+                .project
+                .media
+                .iter()
+                .filter(|media| media.steps.is_empty() && !Path::new(&media.path).is_file())
+                .map(|media| json!({ "id": media.id.as_str(), "path": media.path }))
+                .collect();
+            let sequences: Vec<Value> = parsed
+                .project
+                .sequences
+                .iter()
+                .map(|seq| {
+                    let clips: usize = seq.tracks.iter().map(|t| t.clips.len()).sum();
+                    json!({
+                        "id": seq.id.as_str(),
+                        "name": seq.name,
+                        "size": format!("{}x{}", seq.width, seq.height),
+                        "rate": seq.rate.fps(),
+                        "duration_s": (seq.duration().seconds() * 1000.0).round() / 1000.0,
+                        "tracks": seq.tracks.len(),
+                        "clips": clips,
+                        "markers": seq.markers.len(),
+                    })
+                })
+                .collect();
+            let warnings: Vec<String> = parsed.warnings.iter().map(ToString::to_string).collect();
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "ok": true,
+                    "path": path,
+                    "project": parsed.project.name,
+                    "media": parsed.project.media.len(),
+                    "missing_media": missing_media,
+                    "sequences": sequences,
+                    "warnings": warnings,
+                }))?
+            );
+            Ok(())
+        }
+        Err(errors) => {
+            let formatted: Vec<Value> = errors
+                .iter()
+                .map(|diag| {
+                    json!({
+                        "code": diag.code,
+                        "entity": diag.entity.as_ref().map(kerf_model::Id::as_str),
+                        "line": diag.span.map(|span| span.line),
+                        "column": diag.span.map(|span| span.column),
+                        "message": diag.message,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "ok": false,
+                    "path": path,
+                    "errors": formatted,
+                }))?
+            );
+            bail!("{} validation error(s) in {}", errors.len(), path.display());
+        }
+    }
+}
+
+pub(crate) fn run_loudness(
+    project: Option<&Path>,
+    sequence: Option<&str>,
+    requested_dir: Option<&Path>,
+) -> Result<()> {
+    let path = resolve_document(project, requested_dir)?;
+    let (document, _) = load_project_document(&path)?;
+    let loudness = kerf_engine::analysis::loudness::measure_program(
+        &document,
+        sequence,
+        project_folder(&path),
+        &CancellationToken::new(),
+    )?;
+    println!("{}", serde_json::to_string(&loudness.to_json())?);
+    Ok(())
+}
+
+pub(crate) fn run_qc(
+    project: Option<&Path>,
+    sequence: Option<&str>,
+    requested_dir: Option<&Path>,
+) -> Result<()> {
+    let path = resolve_document(project, requested_dir)?;
+    let (document, _) = load_project_document(&path)?;
+    let qc = kerf_engine::analysis::qc::picture_qc(
+        &document,
+        sequence,
+        project_folder(&path),
+        &CancellationToken::new(),
+    )?;
+    println!("{}", serde_json::to_string(&qc)?);
+    Ok(())
+}
+
+pub(crate) fn run_catalog(args: &CatalogArgs) -> Result<()> {
+    let catalog = Catalog::builtin();
+    let kind_filter = match args.kind.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        None => None,
+        Some("effect") => Some("effect"),
+        Some("transition") => Some("transition"),
+        Some("generator") => Some("generator"),
+        Some("prop" | "property") => Some("prop"),
+        Some(other) => {
+            bail!("unknown --kind `{other}`: expected effect, transition, generator, or prop")
+        }
+    };
+    let needle = args.query.as_deref().map(str::to_ascii_lowercase);
+
+    if kind_filter == Some("prop") {
+        let props: Vec<(&str, &ParamDef)> = catalog
+            .props(Domain::Video)
+            .iter()
+            .map(|p| ("video", p))
+            .chain(catalog.props(Domain::Audio).iter().map(|p| ("audio", p)))
+            .filter(|(_, p)| {
+                needle.as_ref().is_none_or(|q| {
+                    p.name.to_ascii_lowercase().contains(q)
+                        || p.doc.to_ascii_lowercase().contains(q)
+                })
+            })
+            .collect();
+        if args.json {
+            let entries: Vec<Value> = props
+                .iter()
+                .map(|(domain, p)| param_json(p, Some(domain)))
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&entries)?);
+        } else {
+            for (domain, p) in props {
+                println!("{domain:5} {:18} {}", p.name, describe_param(p));
+            }
+        }
+        return Ok(());
+    }
+
+    let exact_id = args
+        .query
+        .as_deref()
+        .map(|q| q.split('@').next().unwrap_or(q));
+    if let Some(id) = exact_id
+        && let Some(def) = catalog.fx(id)
+        && kind_filter.is_none_or(|k| k == def.kind.name())
+    {
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&fx_json(def, true))?);
+        } else {
+            print_fx_detail(def);
+        }
+        return Ok(());
+    }
+
+    let matches: Vec<&FxDef> = catalog
+        .all()
+        .filter(|fx| kind_filter.is_none_or(|k| k == fx.kind.name()))
+        .filter(|fx| {
+            needle.as_ref().is_none_or(|q| {
+                fx.id.as_str().to_ascii_lowercase().contains(q)
+                    || fx.category.to_ascii_lowercase().contains(q)
+                    || fx.doc.to_ascii_lowercase().contains(q)
+            })
+        })
+        .collect();
+
+    if args.json {
+        let detailed = matches.len() <= 8;
+        let entries: Vec<Value> = matches.iter().map(|fx| fx_json(fx, detailed)).collect();
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+    } else if matches.len() == 1 {
+        print_fx_detail(matches[0]);
+    } else {
+        for fx in &matches {
+            println!(
+                "{:10} {:30} {:18} {}",
+                fx.kind.name(),
+                format!("{}@{}", fx.id, fx.version),
+                fx.category,
+                fx.doc
+            );
+        }
+        if matches.is_empty() {
+            println!("no catalog entries matched");
+        }
+    }
+    Ok(())
+}
+
+fn fx_json(def: &FxDef, include_params: bool) -> Value {
+    let mut obj = json!({
+        "id": def.id.as_str(),
+        "ref": format!("{}@{}", def.id, def.version),
+        "kind": def.kind.name(),
+        "domain": def.domain.name(),
+        "category": def.category,
+        "doc": def.doc,
+    });
+    if include_params {
+        obj["params"] = Value::Array(def.params.iter().map(|p| param_json(p, None)).collect());
+    }
+    obj
+}
+
+fn format_value(value: &kerf_model::Value) -> String {
+    match value {
+        kerf_model::Value::Number(v) => {
+            if v.fract() == 0.0 && v.abs() < 1e12 {
+                format!("{v:.0}")
+            } else {
+                format!("{v}")
+            }
+        }
+        kerf_model::Value::Bool(v) => v.to_string(),
+        kerf_model::Value::Text(v) | kerf_model::Value::Enum(v) => v.clone(),
+        kerf_model::Value::Color(c) => c.to_string(),
+    }
+}
+
+fn param_json(p: &ParamDef, domain: Option<&str>) -> Value {
+    let mut obj = json!({
+        "name": p.name,
+        "type": p.ty.name(),
+        "default": format_value(&p.default),
+        "animatable": p.animatable,
+        "doc": p.doc,
+    });
+    if let Some(domain) = domain {
+        obj["domain"] = json!(domain);
+    }
+    if let Some(min) = p.min {
+        obj["min"] = json!(min);
+    }
+    if let Some(max) = p.max {
+        obj["max"] = json!(max);
+    }
+    if let Some(unit) = &p.unit {
+        obj["unit"] = json!(unit);
+    }
+    if let ParamType::Enum(options) = &p.ty {
+        obj["options"] = json!(options);
+    }
+    obj
+}
+
+fn describe_param(p: &ParamDef) -> String {
+    let mut parts = vec![format!("{}={}", p.ty.name(), format_value(&p.default))];
+    if let (Some(min), Some(max)) = (p.min, p.max) {
+        parts.push(format!("{min}..{max}"));
+    } else if let ParamType::Enum(options) = &p.ty {
+        parts.push(options.join("|"));
+    }
+    if let Some(unit) = &p.unit {
+        parts.push(format!("({unit})"));
+    }
+    if !p.doc.is_empty() {
+        parts.push(format!("— {}", p.doc));
+    }
+    parts.join(" ")
+}
+
+fn print_fx_detail(def: &FxDef) {
+    let kind_word = match def.kind {
+        FxKind::Effect => "effect",
+        FxKind::Transition => "transition",
+        FxKind::Generator => "generator",
+    };
+    println!("{}@{} ({kind_word}, {})", def.id, def.version, def.category);
+    if !def.doc.is_empty() {
+        println!("  {}", def.doc);
+    }
+    for p in &def.params {
+        println!("  {:24} {}", p.name, describe_param(p));
+    }
+}
