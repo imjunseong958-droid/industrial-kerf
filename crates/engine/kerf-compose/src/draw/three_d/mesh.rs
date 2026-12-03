@@ -1988,10 +1988,7 @@ pub(in crate::draw) fn draw(
                     normal = times(normal, -1.0);
                 }
                 let color = part.color;
-                match scene.lit_outside(receiver, at, normal) {
-                    Some(light) => [0, 1, 2].map(|channel| color[channel] * light[channel]),
-                    None => color,
-                }
+                scene.shade(receiver, color, at, normal, true)
             }
         }
     };

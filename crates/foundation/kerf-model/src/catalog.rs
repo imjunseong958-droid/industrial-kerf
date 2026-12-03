@@ -963,8 +963,19 @@ fn builtin_catalog() -> Catalog {
         P::number("border", 0.0)
             .range(0.0, 1.0)
             .unit("clip heights")
-            .doc("A card of `border_color` behind it, this far past its crop on each side."),
+            .doc("A border of `border_color` around the clip, this far past its edge."),
         P::color("border_color", Rgba::WHITE).doc("Its `border`'s color."),
+        P::choice("border_mode", &["frame", "outline"])
+            .doc("`frame` puts a rectangular card behind the crop; `outline` wraps the clip's mask or alpha contour via a signed distance field."),
+        P::number("roughness", 1.0)
+            .range(0.0, 1.0)
+            .doc("With `three_d`, microfacet surface roughness: 0 is mirror-smooth, 1 is matte diffuse."),
+        P::number("metallic", 0.0)
+            .range(0.0, 1.0)
+            .doc("With `three_d`, conductor factor: 0 is dielectric, 1 is metal reflecting its own color."),
+        P::number("emissive", 0.0)
+            .range(0.0, 20.0)
+            .doc("With `three_d`, linear HDR self-emission multiplier added after lighting."),
         P::number("opacity", 1.0)
             .range(0.0, 1.0)
             .doc("Layer opacity."),
@@ -1031,6 +1042,49 @@ fn builtin_catalog() -> Catalog {
         )
         .category("Blur & Sharpen")
         .param(P::number("radius", 4.0).range(0.0, 500.0).unit("px")),
+        {
+            let mut bloom = FxDef::new(
+                "stylize.bloom",
+                FxKind::Effect,
+                Domain::Video,
+                "Physically-based multiscale HDR optical bloom with veiling glare, Karis firefly suppression, and optional anamorphic lens streak.",
+            )
+            .category("Stylize")
+            .param(
+                P::number("threshold", 0.85)
+                    .range(0.0, 10.0)
+                    .doc("Linear HDR luminance threshold above which highlights bloom."),
+            )
+            .param(
+                P::number("knee", 0.5)
+                    .range(0.0, 1.0)
+                    .doc("Soft-knee transition width around `threshold`."),
+            )
+            .param(
+                P::number("intensity", 0.8)
+                    .range(0.0, 5.0)
+                    .doc("Additive bloom gain."),
+            )
+            .param(
+                P::number("radius", 24.0)
+                    .range(0.0, 200.0)
+                    .unit("px")
+                    .doc("Base optical halo spread in pixels."),
+            )
+            .param(
+                P::number("scatter", 0.65)
+                    .range(0.0, 0.95)
+                    .doc("Veiling-glare multi-octave decay controlling core-to-skirt ratio."),
+            )
+            .param(
+                P::number("anamorphic", 0.0)
+                    .range(0.0, 1.0)
+                    .doc("Horizontal cinema lens streak stretch (0 = circular, 1 = wide streak)."),
+            )
+            .param(P::color("tint", Rgba::WHITE).doc("Optical bloom chromatic tint."));
+            bloom.engine = Engine::Kerf;
+            bloom
+        },
         FxDef::new(
             "audio.eq3",
             FxKind::Effect,

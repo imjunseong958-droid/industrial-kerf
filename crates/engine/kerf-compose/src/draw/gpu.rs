@@ -181,6 +181,8 @@ enum Op {
         at: Time,
         per_source: f64,
     },
+    /// Physically-based multiscale anamorphic HDR optical bloom (`stylize.bloom@1`).
+    Bloom(kerf_gpu::pyramid::BloomSpec),
     /// GPU Clone Stroke (`image.clone`): tight-bbox bilinear stamp without CPU round-trip.
     ImageClone {
         effect: kerf_model::Effect,
@@ -1109,7 +1111,7 @@ impl Drawing {
         let shape = self.gpu_shape(sequence, plan, at, scale, reach);
         let past = shape.past.as_ref().map(frame_in);
         let tall = past.map_or(f64::from(plan.size.1) * shape.source_per, |past| past.h);
-        let pad = border(plan, time, tall).map_or(0, |(width, _)| 2 * width.ceil() as usize);
+        let pad = border(plan, time, tall).map_or(0, |(width, _, _)| 2 * width.ceil() as usize);
         gpu.fits(shape.source.0 + pad, shape.source.1 + pad)
     }
 
@@ -1228,7 +1230,7 @@ impl Drawing {
         // A card behind it makes its picture larger.
         let past = shape.past.as_ref().map(frame_in);
         let tall = past.map_or(f64::from(plan.size.1) * shape.source_per, |past| past.h);
-        let pad = border(plan, time, tall).map_or(0, |(width, _)| 2 * width.ceil() as usize);
+        let pad = border(plan, time, tall).map_or(0, |(width, _, _)| 2 * width.ceil() as usize);
         gpu.fits(shape.source.0 + pad, shape.source.1 + pad)
             && self
                 .gpu_ops(sequence, plan, time, at, scale, &shape)
@@ -1479,6 +1481,7 @@ impl Drawing {
                     at: time,
                     per_source: shape.per_source,
                 }),
+                kerf_fx::picture::OnGpu::Bloom(spec) => ops.push(Op::Bloom(spec)),
             }
             if ops.len() > before {
                 match (way, ops.pop()) {
@@ -1985,7 +1988,12 @@ impl Drawing {
                 b
             }
         } else {
-            frame.depth_scene(&scene.seen(), &standing, &environments, &mesh_casters)?
+            frame.depth_scene(
+                &scene.seen_with_materials(&depth_numbers),
+                &standing,
+                &environments,
+                &mesh_casters,
+            )?
         };
         drop(standing);
         drop(environments);
@@ -3094,7 +3102,7 @@ impl Drawing {
         picture = self.run_gpu_ops_ctx(frame, picture, ops_tail, &run_ctx)?;
         let mut to_output = to_output;
         let mut past = past_rect;
-        if let Some((width, color)) = bordered {
+        if let Some((width, color, mode)) = bordered {
             let whole = Rect::new(0.0, 0.0, f64::from(picture.w), f64::from(picture.h));
             let kept = crop.unwrap_or(whole);
             let pad = width.ceil();
@@ -3105,13 +3113,35 @@ impl Drawing {
                 kept.h + 2.0 * width,
             );
             let (fw, fh) = (picture.w + 2 * pad as u32, picture.h + 2 * pad as u32);
-            let solid = frame.filled(fw, fh, color);
-            let framed = frame.clear(fw, fh);
-            let framed =
-                frame.composite(framed, &solid, &Affine::IDENTITY, card, 1.0, Blend::Normal);
-            frame.release(solid);
             let moved = Affine::translate(pad, pad);
-            let framed = frame.composite(framed, &picture, &moved, kept, 1.0, Blend::Normal);
+            let framed = match mode {
+                BorderMode::Frame => {
+                    let solid = frame.filled(fw, fh, color);
+                    let framed = frame.clear(fw, fh);
+                    let framed = frame.composite(
+                        framed,
+                        &solid,
+                        &Affine::IDENTITY,
+                        card,
+                        1.0,
+                        Blend::Normal,
+                    );
+                    frame.release(solid);
+                    frame.composite(framed, &picture, &moved, kept, 1.0, Blend::Normal)
+                }
+                BorderMode::Outline => {
+                    let padded = frame.clear(fw, fh);
+                    let padded =
+                        frame.composite(padded, &picture, &moved, kept, 1.0, Blend::Normal);
+                    let first = bevel::first_jump(width);
+                    let jumps = bevel::jumps(first);
+                    let far = bevel::reach(first);
+                    let dist = frame.distance(&padded, edges(card), &jumps, far, 1.0)?;
+                    let outlined = frame.outline_border(&padded, &dist, width as f32, color)?;
+                    frame.release(padded);
+                    outlined
+                }
+            };
             frame.release(picture);
             picture = framed;
             to_output = to_output.then_apply(&Affine::translate(-pad, -pad));
@@ -3586,6 +3616,7 @@ impl Drawing {
                 | Op::Overlay { .. }
                 | Op::MeshWarp { .. }
                 | Op::TemporalWarp { .. }
+                | Op::Bloom(_)
                 | Op::ImageClone { .. }
                 | Op::ImageHeal { .. }
                 | Op::ImageFill { .. } => dod::DomainOp::FullFrame,
@@ -4051,6 +4082,7 @@ impl Drawing {
                         None => picture,
                     }
                 }
+                Op::Bloom(spec) => frame.anamorphic_bloom(picture, *spec)?,
                 Op::TemporalWarp {
                     instance,
                     at,

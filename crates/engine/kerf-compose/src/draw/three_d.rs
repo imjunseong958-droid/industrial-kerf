@@ -380,6 +380,33 @@ fn square_to(way: Vector) -> (Vector, Vector) {
     ([1.0 + x * x * by, both, -x], [both, 1.0 + y * y * by, -y])
 }
 
+/// Per-clip PBR surface material parameters read from clip properties (`roughness`, `metallic`,
+/// `emissive`). Default `(1.0, 0.0, 0.0)` runs the exact legacy Lambertian lighting path.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Material {
+    pub(super) roughness: f32,
+    pub(super) metallic: f32,
+    pub(super) emissive: f32,
+}
+
+impl Material {
+    pub(super) const DEFAULT: Self = Self {
+        roughness: 1.0,
+        metallic: 0.0,
+        emissive: 0.0,
+    };
+
+    #[inline]
+    pub(super) fn is_legacy(self) -> bool {
+        self.roughness >= 0.9999 && self.metallic <= 0.0001 && self.emissive <= 0.0001
+    }
+
+    #[inline]
+    pub(super) fn to_vec4(self) -> [f32; 4] {
+        [self.roughness, self.metallic, self.emissive, 0.0]
+    }
+}
+
 /// How a scene is seen and lit at a moment, in output pixels.
 pub(super) struct Scene {
     /// What it is seen by, onto the output picture.
@@ -399,6 +426,8 @@ pub(super) struct Scene {
     carried: HashMap<Id, Affine3>,
     /// Deterministic `kerf-sim` poses and twists (in frame heights) for `physics=dynamic` clips.
     pub(super) simulated: HashMap<Id, (kerf_geom::lie::Se3, kerf_geom::lie::Twist)>,
+    /// Per-clip PBR surface materials for 3D clips with non-default roughness/metallic/emissive.
+    materials: HashMap<Id, Material>,
 }
 
 impl Scene {
@@ -535,12 +564,27 @@ impl Scene {
         // hidden one. What is on one parent goes where it takes all of it, worked out once.
         let mut taken: HashMap<&Id, Option<Affine3>> = HashMap::new();
         let mut carried = HashMap::new();
+        let mut materials = HashMap::new();
         for shown in sequence.tracks.iter().flat_map(|track| &track.shown) {
             let clip = &shown.plan.clip;
+            if !shown.plan.three_d || !shown.shows(showing) {
+                continue;
+            }
+            let t_clip = clip.time_at(at);
+            let mat = Material {
+                roughness: (number(&param(clip, "roughness").value_at(t_clip)) as f32)
+                    .clamp(0.0, 1.0),
+                metallic: (number(&param(clip, "metallic").value_at(t_clip)) as f32)
+                    .clamp(0.0, 1.0),
+                emissive: (number(&param(clip, "emissive").value_at(t_clip)) as f32).max(0.0),
+            };
+            if !mat.is_legacy() {
+                materials.insert(clip.id.clone(), mat);
+            }
             let Some(parent) = clip.parent.as_ref() else {
                 continue;
             };
-            if !shown.plan.three_d || !shown.shows(showing) || simulated.contains_key(&clip.id) {
+            if simulated.contains_key(&clip.id) {
                 continue;
             }
             let by = *taken
@@ -567,6 +611,7 @@ impl Scene {
             aperture: read("aperture", 0.0) * height,
             carried,
             simulated,
+            materials,
         }
     }
 
@@ -640,6 +685,7 @@ impl Scene {
         self.casters.clear();
         self.standing = mesh::InTheWay::default();
         self.aperture = 0.0;
+        self.materials.clear();
         self
     }
 
@@ -656,6 +702,7 @@ impl Scene {
             aperture: 0.0,
             carried: self.carried.clone(),
             simulated: self.simulated.clone(),
+            materials: HashMap::new(),
         }
     }
 
@@ -904,14 +951,139 @@ impl Scene {
         (across.abs() <= 1e-9 * down.abs() && back.abs() <= 1e-9 * down.abs()).then_some(down)
     }
 
-    /// How much light `at` on a flat clip gets, whichever way it is turned to it.
-    fn lit(&self, receiver: &Id, at: Vector, normal: Vector) -> Option<[f32; 3]> {
-        self.lit_by(receiver, at, normal, false)
+    /// The PBR material of clip `id` (defaults to legacy matte).
+    pub(super) fn material(&self, id: &Id) -> Material {
+        self.materials.get(id).copied().unwrap_or(Material::DEFAULT)
     }
 
-    /// How much light `at` on a solid's surface gets: only what falls on the way it faces.
-    fn lit_outside(&self, receiver: &Id, at: Vector, outward: Vector) -> Option<[f32; 3]> {
-        self.lit_by(receiver, at, outward, true)
+    /// Energy-conserving Cook–Torrance GGX PBR + Turquin (2019) multi-scattering compensation +
+    /// HDR emissive, matching `kerf-gpu/src/depth.wgsl::shade`. Runs the exact legacy Lambertian
+    /// path when `roughness == 1, metallic == 0, emissive == 0`.
+    pub(super) fn shade(
+        &self,
+        receiver: &Id,
+        albedo: [f32; 3],
+        at: Vector,
+        normal: Vector,
+        outside: bool,
+    ) -> [f32; 3] {
+        let mat = self.material(receiver);
+        if mat.is_legacy() {
+            return match self.lit_by(receiver, at, normal, outside) {
+                Some(light) => [0, 1, 2].map(|c| albedo[c] * light[c]),
+                None => albedo,
+            };
+        }
+        let emissive = mat.emissive.max(0.0);
+        if self.lights.is_empty() {
+            let gain = 1.0 + emissive;
+            return [albedo[0] * gain, albedo[1] * gain, albedo[2] * gain];
+        }
+        let roughness = mat.roughness.clamp(0.045, 1.0);
+        let metallic = mat.metallic.clamp(0.0, 1.0);
+        let v = unit(minus(self.camera.eye, at));
+        let n = if outside || dot(v, normal) >= 0.0 {
+            normal
+        } else {
+            times(normal, -1.0)
+        };
+        let n_dot_v = (dot(n, v) as f32).max(1e-4);
+        let alpha = roughness * roughness;
+        let f0 = [0, 1, 2].map(|c| 0.04 + (albedo[c] - 0.04) * metallic);
+        let diffuse_albedo = [0, 1, 2].map(|c| albedo[c] * (1.0 - metallic));
+        let [ab_x, ab_y] = env_brdf_approx(roughness, n_dot_v);
+        let e_ss = (ab_x + ab_y).clamp(0.05, 1.0);
+        let ms_ratio = (1.0 - e_ss) / e_ss;
+        let f_ms = [0, 1, 2].map(|c| 1.0 + f0[c] * ms_ratio);
+        let r_spec_ibl = [0, 1, 2].map(|c| (f0[c] * ab_x + ab_y) * f_ms[c]);
+        let k_d_ibl = [0, 1, 2].map(|c| diffuse_albedo[c] * (1.0 - r_spec_ibl[c]).clamp(0.0, 1.0));
+
+        let mut sum = [0.0f32; 3];
+        for light in &self.lights {
+            match light {
+                Light::Ambient(color) => {
+                    for c in 0..3 {
+                        sum[c] += (k_d_ibl[c] + r_spec_ibl[c]) * color[c];
+                    }
+                }
+                Light::Environment(color, _, table) => {
+                    let Some(table) = table else {
+                        continue;
+                    };
+                    let diff_env = table.toward(n);
+                    let vn = dot(v, n);
+                    let refl_dir = minus(times(n, 2.0 * vn), v);
+                    let blended = unit([
+                        refl_dir[0] + (n[0] - refl_dir[0]) * f64::from(alpha),
+                        refl_dir[1] + (n[1] - refl_dir[1]) * f64::from(alpha),
+                        refl_dir[2] + (n[2] - refl_dir[2]) * f64::from(alpha),
+                    ]);
+                    let spec_env = table.toward(blended);
+                    for c in 0..3 {
+                        sum[c] +=
+                            (k_d_ibl[c] * diff_env[c] + r_spec_ibl[c] * spec_env[c]) * color[c];
+                    }
+                }
+                Light::Point(place, color, shadow, radius) => {
+                    let to = minus(*place, at);
+                    let way = unit(to);
+                    let raw_ndl = dot(way, n);
+                    if raw_ndl <= 0.0 {
+                        continue;
+                    }
+                    let reach = dot(to, to).sqrt();
+                    let (through, alpha_eff) = if *radius > 0.0 {
+                        let ray = |off| {
+                            let to = add(to, off);
+                            let reach = dot(to, to).sqrt();
+                            (times(to, 1.0 / reach.max(1e-12)), reach)
+                        };
+                        let wide = (*radius, *radius / reach.max(1e-12));
+                        let t = self.gets_through_across(receiver, (at, way), wide, *shadow, ray);
+                        let ae =
+                            (alpha + (*radius as f32) / (2.0 * (reach as f32).max(1e-3))).min(1.0);
+                        (t, ae)
+                    } else {
+                        (
+                            self.gets_through(receiver, at, (way, reach), *shadow),
+                            alpha,
+                        )
+                    };
+                    add_direct_pbr(
+                        &mut sum,
+                        (v, n, way, n_dot_v),
+                        (alpha, alpha_eff, f0, diffuse_albedo, f_ms),
+                        (*color, through),
+                    );
+                }
+                Light::Directional(dir, color, shadow, spread) => {
+                    let back = times(*dir, -1.0);
+                    let raw_ndl = dot(back, n);
+                    if raw_ndl <= 0.0 {
+                        continue;
+                    }
+                    let (through, alpha_eff) = if *spread > 0.0 {
+                        let ray = |off| (unit(add(back, off)), f64::INFINITY);
+                        let wide = (*spread, *spread);
+                        let t = self.gets_through_across(receiver, (at, back), wide, *shadow, ray);
+                        let ae = (alpha + (*spread as f32) * 0.5).min(1.0);
+                        (t, ae)
+                    } else {
+                        (
+                            self.gets_through(receiver, at, (back, f64::INFINITY), *shadow),
+                            alpha,
+                        )
+                    };
+                    add_direct_pbr(
+                        &mut sum,
+                        (v, n, back, n_dot_v),
+                        (alpha, alpha_eff, f0, diffuse_albedo, f_ms),
+                        (*color, through),
+                    );
+                }
+            }
+        }
+        [0, 1, 2].map(|c| sum[c] + albedo[c] * emissive)
     }
 
     fn lit_by(&self, receiver: &Id, at: Vector, normal: Vector, outside: bool) -> Option<[f32; 3]> {
@@ -1380,6 +1552,19 @@ impl Scene {
             .collect()
     }
 
+    /// How this scene is seen and lit, for the GPU: its world from the eye, in 32 bits, including
+    /// per-clip PBR material parameters indexed by `numbers`.
+    pub(super) fn seen_with_materials(&self, numbers: &[Id]) -> kerf_gpu::depth::Seen {
+        let mut seen = self.seen();
+        if !self.materials.is_empty() {
+            seen.materials = numbers
+                .iter()
+                .map(|id| self.material(id).to_vec4())
+                .collect();
+        }
+        seen
+    }
+
     /// How this scene is seen and lit, for the GPU: its world from the eye, in 32 bits.
     pub(super) fn seen(&self) -> kerf_gpu::depth::Seen {
         use kerf_gpu::depth::{Light as GpuLight, LightKind};
@@ -1430,6 +1615,7 @@ impl Scene {
                 .map(|(a, b)| [*a as f32, *b as f32])
                 .collect(),
             share: share() as f32,
+            materials: Vec::new(),
         }
     }
 
@@ -2055,7 +2241,9 @@ impl Looked<'_> {
         let draw = |y: usize, row: &mut [f32], depth: Option<&mut [f32]>| {
             self.walk_flat_row(y, w, depth, |x, (u, v), hit| {
                 let pixel = self.source.sample_bilinear(u, v);
-                lay_flat(row, x, pixel, || self.scene.lit(id, hit, self.plane.normal));
+                lay_flat_shaded(row, x, pixel, |albedo| {
+                    self.scene.shade(id, albedo, hit, self.plane.normal, false)
+                });
             });
         };
         if deep {
@@ -2124,33 +2312,73 @@ impl Looked<'_> {
     }
 }
 
-/// Lay `pixel`, read from a flat clip's picture, at `x` of `row`, lit as `light` says: nothing where
-/// it is clear.
+/// Analytical Karis/Lazarov split-sum directional albedo `(scale, bias)` for GGX microfacets.
 #[inline]
-fn lay_flat(
+fn env_brdf_approx(roughness: f32, n_dot_v: f32) -> [f32; 2] {
+    let r0 = -roughness + 1.0;
+    let r1 = -0.0275 * roughness + 0.0425;
+    let r2 = -0.572 * roughness + 1.04;
+    let r3 = 0.022 * roughness - 0.04;
+    let a004 = (r0 * r0).min((-9.28 * n_dot_v).exp2()) * r0 + r1;
+    [
+        (-1.04 * a004 + r2).clamp(0.0, 1.0),
+        (1.04 * a004 + r3).clamp(0.0, 1.0),
+    ]
+}
+
+/// Evaluate one direct point/directional light's Cook–Torrance GGX + Turquin multi-scattering
+/// contribution and add it to `sum` (exact CPU mirror of `kerf-gpu/src/depth.wgsl::shade`).
+#[inline]
+fn add_direct_pbr(
+    sum: &mut [f32; 3],
+    (v, n, way, n_dot_v): (Vector, Vector, Vector, f32),
+    (alpha, alpha_eff, f0, diffuse_albedo, f_ms): (f32, f32, [f32; 3], [f32; 3], [f32; 3]),
+    (color, through): ([f32; 3], f32),
+) {
+    let n_dot_l = (dot(n, way) as f32).max(1e-4);
+    let h = unit(add(v, way));
+    let n_dot_h = (dot(n, h) as f32).max(0.0);
+    let v_dot_h = (dot(v, h) as f32).max(0.0);
+    let a2 = alpha_eff * alpha_eff;
+    let ratio = alpha / alpha_eff;
+    let norm_area = ratio * ratio;
+    let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    let d_pi = a2 / (denom * denom).max(1e-7);
+    let ggx_v = n_dot_l * (n_dot_v * n_dot_v * (1.0 - a2) + a2).sqrt();
+    let ggx_l = n_dot_v * (n_dot_l * n_dot_l * (1.0 - a2) + a2).sqrt();
+    let vis = 0.5 / (ggx_v + ggx_l).max(1e-5);
+    let om = 1.0 - v_dot_h;
+    let om2 = om * om;
+    let f_pow = om2 * om2 * om;
+    let scale = n_dot_l * through;
+    let spec_factor = d_pi * vis * norm_area;
+    for c in 0..3 {
+        let fresnel = f0[c] + (1.0 - f0[c]) * f_pow;
+        let spec = spec_factor * fresnel * f_ms[c];
+        let diff = diffuse_albedo[c] * (1.0 - fresnel);
+        sum[c] += (diff + spec) * color[c] * scale;
+    }
+}
+
+/// Lay `pixel` (premultiplied linear RGBA) at `x` of `row`, shaded with `shade(straight_albedo)`:
+/// nothing where it is clear.
+#[inline]
+fn lay_flat_shaded(
     row: &mut [f32],
     x: usize,
-    mut pixel: [f32; 4],
-    light: impl FnOnce() -> Option<[f32; 3]>,
+    pixel: [f32; 4],
+    shade: impl FnOnce([f32; 3]) -> [f32; 3],
 ) {
     if pixel[3] <= 0.0 {
         return;
     }
-    if let Some(light) = light() {
-        for (value, light) in pixel.iter_mut().zip(light) {
-            *value *= light;
-        }
-    }
-    row[x * 4..x * 4 + 4].copy_from_slice(&pixel);
-}
-
-/// Add to `sum` the color of `pixel`, read from a solid's picture, as much as `more` of a pixel,
-/// lit as `light` says.
-#[inline]
-fn add_color(sum: &mut [f32; 3], pixel: &[f32; 4], light: [f32; 3], more: f32) {
-    for ((sum, color), light) in sum.iter_mut().zip(&pixel[..3]).zip(light) {
-        *sum += color / pixel[3] * light * more;
-    }
+    let a = pixel[3];
+    let straight = [pixel[0] / a, pixel[1] / a, pixel[2] / a];
+    let shaded = shade(straight);
+    row[x * 4] = shaded[0] * a;
+    row[x * 4 + 1] = shaded[1] * a;
+    row[x * 4 + 2] = shaded[2] * a;
+    row[x * 4 + 3] = a;
 }
 
 /// What a ray through a solid takes of its picture at a step: where in the picture it reads, as
@@ -2184,11 +2412,17 @@ struct Laid<'a> {
 impl Reading for Laid<'_> {
     #[inline]
     fn step(&mut self, _: usize, step: &Step, pixel: &[f32; 4]) {
-        let light = self
+        let straight = [
+            pixel[0] / pixel[3],
+            pixel[1] / pixel[3],
+            pixel[2] / pixel[3],
+        ];
+        let shaded = self
             .scene
-            .lit_outside(self.id, step.hit, step.facing)
-            .unwrap_or([1.0; 3]);
-        add_color(&mut self.sum, pixel, light, step.more);
+            .shade(self.id, straight, step.hit, step.facing, true);
+        for (sum, val) in self.sum.iter_mut().zip(shaded) {
+            *sum += val * step.more;
+        }
     }
 
     #[inline]

@@ -112,14 +112,16 @@ impl Seen {
                 for &(x, u, v) in seen {
                     let x = x as usize;
                     let pixel = source.sample_bilinear(u, v);
-                    lay_flat(row, x, pixel, || {
-                        if scene.lights.is_empty() {
-                            return None;
+                    lay_flat_shaded(row, x, pixel, |albedo| {
+                        if scene.lights.is_empty() && scene.material(id).is_legacy() {
+                            return albedo;
                         }
                         // Where the ray meets the plane, found again as it was found.
                         scene
                             .meets(plane, (x as f64 + 0.5, y as f64 + 0.5))
-                            .and_then(|(hit, _)| scene.lit(id, hit, plane.normal))
+                            .map_or(albedo, |(hit, _)| {
+                                scene.shade(id, albedo, hit, plane.normal, false)
+                            })
                     });
                 }
             }),

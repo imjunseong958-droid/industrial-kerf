@@ -98,6 +98,7 @@ pub struct Kernels {
     jump: wgpu::ComputePipeline,
     signed_distance: wgpu::ComputePipeline,
     eroded: wgpu::ComputePipeline,
+    outline_border: wgpu::ComputePipeline,
     /// What a kernel writes depth to when nobody wants it.
     no_depth: wgpu::TextureView,
     /// What a kernel reads and writes in place of a texture it does not use.
@@ -355,6 +356,7 @@ impl Kernels {
             jump: pipeline(&distance, "jump"),
             signed_distance: pipeline(&distance, "signed_distance"),
             eroded: pipeline(&distance, "eroded"),
+            outline_border: pipeline(&distance, "outline_border"),
             distance_layout,
             no_depth,
             no_distance,
@@ -418,6 +420,8 @@ pub struct Seen {
     pub spiral: Vec<[f32; 2]>,
     /// How far across each ray's share of a light of radius 1 is.
     pub share: f32,
+    /// Per-clip PBR material parameters indexed by `clip_id`: `[roughness, metallic, emissive, 0.0]`.
+    pub materials: Vec<[f32; 4]>,
 }
 
 /// A plane in the world, measured from the eye.
@@ -944,6 +948,10 @@ impl Frame<'_> {
             table_at = cur_t;
         }
 
+        let mat_float_start = float_at;
+        let mat_count = seen.materials.len() as u32;
+        float_at += u64::from(mat_count) * 4;
+
         let most = gpu.device.limits().max_storage_buffer_binding_size;
         if float_at * 4 > most || table_at * 4 > most {
             return None;
@@ -953,6 +961,13 @@ impl Frame<'_> {
         if !mesh_floats.is_empty() {
             gpu.queue
                 .write_buffer(&floats, mesh_float_start * 4, &mesh_floats);
+        }
+        if !seen.materials.is_empty() {
+            gpu.queue.write_buffer(
+                &floats,
+                mat_float_start * 4,
+                bytemuck::cast_slice(&seen.materials),
+            );
         }
         if !mesh_tables.is_empty() {
             gpu.queue
@@ -1019,7 +1034,10 @@ impl Frame<'_> {
                 mesh_table_start as u32,
             ],
         );
-        push_whole(&mut scene, &[tlas_start, tlas_count, 0, 0]);
+        push_whole(
+            &mut scene,
+            &[tlas_start, tlas_count, mat_float_start as u32, mat_count],
+        );
         push(&mut scene, &[seen.near, seen.share, 0.0, 0.0]);
         for on in &seen.spiral {
             push(&mut scene, on);
@@ -1856,6 +1874,27 @@ impl Frame<'_> {
             &kernels.eroded,
             (picture, 0),
             ([0.0; 4], [0.0, inset, 1.0, 1.0]),
+            Some(&distance.view),
+            DistanceOut::Picture(&out.view),
+        );
+        Some(out)
+    }
+
+    /// `picture` composited over an anti-aliased outer contour of `width` pixels in premultiplied
+    /// linear `color`, driven by the signed Euclidean distance field `distance`.
+    pub fn outline_border(
+        &mut self,
+        picture: &Picture,
+        distance: &Distance,
+        width: f32,
+        color: [f32; 4],
+    ) -> Option<Picture> {
+        let kernels = self.gpu.depth_kernels()?;
+        let out = self.take(picture.w, picture.h);
+        self.distance_pass(
+            &kernels.outline_border,
+            (picture, 0),
+            (color, [0.0, width, 1.0, 1.0]),
             Some(&distance.view),
             DistanceOut::Picture(&out.view),
         );

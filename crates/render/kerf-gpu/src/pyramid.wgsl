@@ -9,16 +9,19 @@
 //   premultiplied fields `(c * a, a)` are preserved identically with zero color fringes.
 
 struct PyramidU {
-    // a.x: repeat_edge (1 = clamp to border, 0 = transparent outside)
-    // a.y: kernel_len (for PSF 1D passes)
+    // a.x: repeat_edge (1 = clamp to border, 0 = transparent outside); for glow_combine: 1 = apply q.xyz tint
+    // a.y: kernel_len (for PSF 1D passes); for kawase_down: 1 = Karis inverse-luminance firefly weighting
     // a.z: radius (for PSF 1D passes)
-    // a.w: accum_aux (1 = add to `aux`, 0 = overwrite, for `psf_conv_v_accum`)
+    // a.w: accum_aux (1 = add to `aux` for psf_conv_v_accum; 1 = scatter-blend onto `aux` for kawase_up)
     a: vec4<u32>,
-    // p.x: Kawase offset `delta` (down/up), `threshold` (glow_extract), `intensity` (glow_combine),
+    // p.x: Kawase offset `delta_x` (down/up), `threshold` (glow_extract), `intensity` (glow_combine),
     //      or singular value `sigma` (psf_conv_v_accum)
-    // p.y: soft knee (glow_extract)
+    // p.y: Kawase offset `delta_y` (0 => isotropic = p.x) or soft knee (glow_extract)
     // p.z, p.w: source-to-destination coordinate scale `(src_w / dst_w, src_h / dst_h)`
     p: vec4<f32>,
+    // q.x: progressive veiling-glare `scatter` weight (kawase_up when a.w != 0)
+    // q.xyz: linear RGB bloom tint (glow_combine when a.x != 0)
+    q: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: PyramidU;
@@ -72,7 +75,14 @@ fn kawase_bilinear(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(dst, vec2<i32>(id.xy), sample_src(uv.x, uv.y, src_size, repeat_edge));
 }
 
+fn karis_weight(c: vec4<f32>) -> f32 {
+    let luma = max(0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b, 0.0);
+    return 1.0 / (1.0 + luma);
+}
+
 // 5-tap energy-preserving Dual Kawase downsample (weights: 0.5 center + 4 * 0.125 diagonals = 1.0).
+// Supports anisotropic `(delta_x, delta_y)` anamorphic stretch and optional Karis (2014) inverse-luminance
+// weighting (`u.a.y != 0`) to suppress single-pixel HDR specular fireflies on mip 0.
 @compute @workgroup_size(16, 16)
 fn kawase_down(@builtin(global_invocation_id) id: vec3<u32>) {
     let dst_size = textureDimensions(dst);
@@ -81,17 +91,31 @@ fn kawase_down(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let src_size = vec2<i32>(textureDimensions(src));
     let repeat_edge = u.a.x != 0u;
-    let delta = u.p.x;
+    let dx = u.p.x;
+    let dy = select(u.p.x, u.p.y, u.p.y > 0.0);
     let uv = (vec2<f32>(id.xy) + 0.5) * u.p.zw;
-    var acc = sample_src(uv.x, uv.y, src_size, repeat_edge) * 0.5;
-    acc += sample_src(uv.x - delta, uv.y - delta, src_size, repeat_edge) * 0.125;
-    acc += sample_src(uv.x + delta, uv.y - delta, src_size, repeat_edge) * 0.125;
-    acc += sample_src(uv.x - delta, uv.y + delta, src_size, repeat_edge) * 0.125;
-    acc += sample_src(uv.x + delta, uv.y + delta, src_size, repeat_edge) * 0.125;
-    textureStore(dst, vec2<i32>(id.xy), acc);
+    let s0 = sample_src(uv.x, uv.y, src_size, repeat_edge);
+    let s1 = sample_src(uv.x - dx, uv.y - dy, src_size, repeat_edge);
+    let s2 = sample_src(uv.x + dx, uv.y - dy, src_size, repeat_edge);
+    let s3 = sample_src(uv.x - dx, uv.y + dy, src_size, repeat_edge);
+    let s4 = sample_src(uv.x + dx, uv.y + dy, src_size, repeat_edge);
+    if u.a.y != 0u {
+        let w0 = 0.5 * karis_weight(s0);
+        let w1 = 0.125 * karis_weight(s1);
+        let w2 = 0.125 * karis_weight(s2);
+        let w3 = 0.125 * karis_weight(s3);
+        let w4 = 0.125 * karis_weight(s4);
+        let wsum = max(w0 + w1 + w2 + w3 + w4, 1e-6);
+        textureStore(dst, vec2<i32>(id.xy), (s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4) / wsum);
+    } else {
+        let acc = s0 * 0.5 + (s1 + s2 + s3 + s4) * 0.125;
+        textureStore(dst, vec2<i32>(id.xy), acc);
+    }
 }
 
 // 8-tap energy-preserving Dual Kawase tent upsample (weights: 4 * 1/12 axial + 4 * 1/6 diag = 1.0).
+// Supports anisotropic `(delta_x, delta_y)` and progressive veiling-glare accumulation onto `aux`
+// when `u.a.w != 0`: `(aux + scatter * up) / (1 + scatter)` (exact DC preservation).
 @compute @workgroup_size(16, 16)
 fn kawase_up(@builtin(global_invocation_id) id: vec3<u32>) {
     let dst_size = textureDimensions(dst);
@@ -100,18 +124,24 @@ fn kawase_up(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let src_size = vec2<i32>(textureDimensions(src));
     let repeat_edge = u.a.x != 0u;
-    let delta = u.p.x;
+    let dx = u.p.x;
+    let dy = select(u.p.x, u.p.y, u.p.y > 0.0);
     let uv = (vec2<f32>(id.xy) + 0.5) * u.p.zw;
     let w_axial = 1.0 / 12.0;
     let w_diag = 1.0 / 6.0;
-    var acc = sample_src(uv.x - 2.0 * delta, uv.y, src_size, repeat_edge) * w_axial;
-    acc += sample_src(uv.x + 2.0 * delta, uv.y, src_size, repeat_edge) * w_axial;
-    acc += sample_src(uv.x, uv.y - 2.0 * delta, src_size, repeat_edge) * w_axial;
-    acc += sample_src(uv.x, uv.y + 2.0 * delta, src_size, repeat_edge) * w_axial;
-    acc += sample_src(uv.x - delta, uv.y - delta, src_size, repeat_edge) * w_diag;
-    acc += sample_src(uv.x + delta, uv.y - delta, src_size, repeat_edge) * w_diag;
-    acc += sample_src(uv.x - delta, uv.y + delta, src_size, repeat_edge) * w_diag;
-    acc += sample_src(uv.x + delta, uv.y + delta, src_size, repeat_edge) * w_diag;
+    var acc = sample_src(uv.x - 2.0 * dx, uv.y, src_size, repeat_edge) * w_axial;
+    acc += sample_src(uv.x + 2.0 * dx, uv.y, src_size, repeat_edge) * w_axial;
+    acc += sample_src(uv.x, uv.y - 2.0 * dy, src_size, repeat_edge) * w_axial;
+    acc += sample_src(uv.x, uv.y + 2.0 * dy, src_size, repeat_edge) * w_axial;
+    acc += sample_src(uv.x - dx, uv.y - dy, src_size, repeat_edge) * w_diag;
+    acc += sample_src(uv.x + dx, uv.y - dy, src_size, repeat_edge) * w_diag;
+    acc += sample_src(uv.x - dx, uv.y + dy, src_size, repeat_edge) * w_diag;
+    acc += sample_src(uv.x + dx, uv.y + dy, src_size, repeat_edge) * w_diag;
+    if u.a.w != 0u {
+        let s = max(u.q.x, 0.0);
+        let prev = textureLoad(aux, vec2<i32>(id.xy), 0);
+        acc = (prev + acc * s) / (1.0 + s);
+    }
     textureStore(dst, vec2<i32>(id.xy), acc);
 }
 
@@ -129,7 +159,7 @@ fn kawase_glow_extract(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let straight = px.rgb / px.a;
-    let luma = 0.2126 * straight.r + 0.7152 * straight.g + 0.0722 * straight.b;
+    let luma = max(0.2126 * straight.r + 0.7152 * straight.g + 0.0722 * straight.b, 0.0);
     let threshold = u.p.x;
     let knee = max(u.p.y, 1e-4);
     let soft = clamp(luma - threshold + knee, 0.0, 2.0 * knee);
@@ -138,7 +168,7 @@ fn kawase_glow_extract(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(dst, p, vec4<f32>(px.rgb * scale, px.a * min(scale, 1.0)));
 }
 
-// Additive linear bloom combine: `src` + `aux * intensity`.
+// Additive linear bloom combine: `src + aux * intensity * tint`.
 @compute @workgroup_size(16, 16)
 fn kawase_glow_combine(@builtin(global_invocation_id) id: vec3<u32>) {
     let dst_size = textureDimensions(dst);
@@ -149,8 +179,10 @@ fn kawase_glow_combine(@builtin(global_invocation_id) id: vec3<u32>) {
     let base = textureLoad(src, p, 0);
     let glow = textureLoad(aux, p, 0);
     let intensity = u.p.x;
-    let a = clamp(base.a + glow.a * intensity * (1.0 - base.a), 0.0, 1.0);
-    textureStore(dst, p, vec4<f32>(base.rgb + glow.rgb * intensity, a));
+    let tint = select(vec3<f32>(1.0), u.q.xyz, u.a.x != 0u);
+    let peak_tint = max(tint.r, max(tint.g, tint.b));
+    let a = clamp(base.a + glow.a * intensity * peak_tint * (1.0 - base.a), 0.0, 1.0);
+    textureStore(dst, p, vec4<f32>(base.rgb + glow.rgb * intensity * tint, a));
 }
 
 // 1D horizontal separable PSF convolution: `dst[x, y] = Σ_{k=0..len} weights[k] * src[x + k - r, y]`.
