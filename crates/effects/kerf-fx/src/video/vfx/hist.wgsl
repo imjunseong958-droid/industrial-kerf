@@ -1,8 +1,8 @@
 // GPU atomic histogram and reduction kernels for automatic color grading and spill detection:
 // `color.autolevels`, `color.autocontrast`, `color.autocolor`, `color.shadowhighlight`, and
 // `key.advancedspill` (Standard auto-key method) — 100% GPU-resident with zero CPU readback.
-// Uses disjoint RW/RO storage groups and no workgroup shared memory so every kernel translates
-// cleanly through `kerf-gpu-cl` (OpenCL) as well as Vulkan/Metal/DX12/llvmpipe.
+// Uses disjoint RW/RO storage groups and workgroup-local atomic privatization (12 KiB LDS) to
+// eliminate global atomic contention across both `kerf-gpu-cl` (OpenCL) and Vulkan/Metal/DX12.
 
 struct HistU {
     // x: width or clear_len, y: height, z: mode / kind, w: flags
@@ -130,39 +130,57 @@ fn hist_clear(@builtin(global_invocation_id) id: vec3<u32>) {
     atomicStore(&rw_buf[id.x], 0u);
 }
 
+// Workgroup-local privatized histogram (3 * 1024 * 4 = 12 KiB, well under the 16 KiB WebGPU minimum).
+var<workgroup> local_hist: array<atomic<u32>, 3072>;
+
 // 2. Accumulate alpha-weighted statistics from encoded kept picture `tex0` into `rw_buf`.
 //    u.a.z == 0u: 3x1024 R/G/B histograms (`auto_levels`, `auto_contrast`, `auto_color`).
 //    u.a.z == 1u: 1024-bin luminance histogram at offset 0 (`shadow_highlight`).
 //    u.a.z == 2u: 3-slot channel excess sum at offset 0..3 (`advanced_spill` Standard).
 @compute @workgroup_size(16, 16)
-fn hist_accum(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= u.a.x || id.y >= u.a.y {
-        return;
-    }
-    let px = textureLoad(tex0, vec2<i32>(id.xy), 0);
-    if px.a <= 1e-4 {
-        return;
-    }
-    let c = px.rgb / px.a;
+fn hist_accum(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
     let mode = u.a.z;
-    if mode == 0u {
-        let w = max(1u, u32(round(clamp(px.a, 0.0, 1.0) * ALPHA_SCALE)));
-        atomicAdd(&rw_buf[bin_of(c.r)], w);
-        atomicAdd(&rw_buf[BINS + bin_of(c.g)], w);
-        atomicAdd(&rw_buf[2u * BINS + bin_of(c.b)], w);
-    } else if mode == 1u {
-        let w = max(1u, u32(round(clamp(px.a, 0.0, 1.0) * ALPHA_SCALE)));
-        atomicAdd(&rw_buf[bin_of(luma709(c))], w);
-    } else {
-        let ex_r = max(c.r - max(c.g, c.b), 0.0) * clamp(px.a, 0.0, 1.0);
-        let ex_g = max(c.g - max(c.r, c.b), 0.0) * clamp(px.a, 0.0, 1.0);
-        let ex_b = max(c.b - max(c.r, c.g), 0.0) * clamp(px.a, 0.0, 1.0);
-        let ir = u32(round(clamp(ex_r, 0.0, 1.0) * EXCESS_SCALE));
-        let ig = u32(round(clamp(ex_g, 0.0, 1.0) * EXCESS_SCALE));
-        let ib = u32(round(clamp(ex_b, 0.0, 1.0) * EXCESS_SCALE));
-        if ir > 0u { atomicAdd(&rw_buf[0u], ir); }
-        if ig > 0u { atomicAdd(&rw_buf[1u], ig); }
-        if ib > 0u { atomicAdd(&rw_buf[2u], ib); }
+    let bin_count = select(select(3u, BINS, mode == 1u), 3u * BINS, mode == 0u);
+    for (var i = lid; i < bin_count; i += 256u) {
+        atomicStore(&local_hist[i], 0u);
+    }
+    workgroupBarrier();
+
+    if id.x < u.a.x && id.y < u.a.y {
+        let px = textureLoad(tex0, vec2<i32>(id.xy), 0);
+        if px.a > 1e-4 {
+            let c = px.rgb / px.a;
+            if mode == 0u {
+                let w = max(1u, u32(round(clamp(px.a, 0.0, 1.0) * ALPHA_SCALE)));
+                atomicAdd(&local_hist[bin_of(c.r)], w);
+                atomicAdd(&local_hist[BINS + bin_of(c.g)], w);
+                atomicAdd(&local_hist[2u * BINS + bin_of(c.b)], w);
+            } else if mode == 1u {
+                let w = max(1u, u32(round(clamp(px.a, 0.0, 1.0) * ALPHA_SCALE)));
+                atomicAdd(&local_hist[bin_of(luma709(c))], w);
+            } else {
+                let ex_r = max(c.r - max(c.g, c.b), 0.0) * clamp(px.a, 0.0, 1.0);
+                let ex_g = max(c.g - max(c.r, c.b), 0.0) * clamp(px.a, 0.0, 1.0);
+                let ex_b = max(c.b - max(c.r, c.g), 0.0) * clamp(px.a, 0.0, 1.0);
+                let ir = u32(round(clamp(ex_r, 0.0, 1.0) * EXCESS_SCALE));
+                let ig = u32(round(clamp(ex_g, 0.0, 1.0) * EXCESS_SCALE));
+                let ib = u32(round(clamp(ex_b, 0.0, 1.0) * EXCESS_SCALE));
+                if ir > 0u { atomicAdd(&local_hist[0u], ir); }
+                if ig > 0u { atomicAdd(&local_hist[1u], ig); }
+                if ib > 0u { atomicAdd(&local_hist[2u], ib); }
+            }
+        }
+    }
+    workgroupBarrier();
+
+    for (var i = lid; i < bin_count; i += 256u) {
+        let v = atomicLoad(&local_hist[i]);
+        if v > 0u {
+            atomicAdd(&rw_buf[i], v);
+        }
     }
 }
 
@@ -202,29 +220,43 @@ fn hist_solve_auto(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 // 4. Accumulate alpha-weighted stretched channel means for `auto_color` with `snapNeutralMidtones`.
-//    Reads `tex0` + `ro_buf` (params_buf with lo/hi), writes into `rw_buf[0..4]`.
+//    Reads `tex0` + `ro_buf` (params_buf with lo/hi), privatizes in `local_hist[0..4]`, flushes to `rw_buf[0..4]`.
 @compute @workgroup_size(16, 16)
-fn auto_midtone_accum(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= u.a.x || id.y >= u.a.y {
-        return;
+fn auto_midtone_accum(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    if lid < 4u {
+        atomicStore(&local_hist[lid], 0u);
     }
-    let px = textureLoad(tex0, vec2<i32>(id.xy), 0);
-    if px.a <= 1e-4 {
-        return;
+    workgroupBarrier();
+
+    if id.x < u.a.x && id.y < u.a.y {
+        let px = textureLoad(tex0, vec2<i32>(id.xy), 0);
+        if px.a > 1e-4 {
+            let c = px.rgb / px.a;
+            let a = clamp(px.a, 0.0, 1.0);
+            let sr = stretch(c.r, bitcast<f32>(ro_buf[0u]), bitcast<f32>(ro_buf[1u]));
+            let sg = stretch(c.g, bitcast<f32>(ro_buf[2u]), bitcast<f32>(ro_buf[3u]));
+            let sb = stretch(c.b, bitcast<f32>(ro_buf[4u]), bitcast<f32>(ro_buf[5u]));
+            let wr = u32(round(sr * a * ALPHA_SCALE));
+            let wg = u32(round(sg * a * ALPHA_SCALE));
+            let wb = u32(round(sb * a * ALPHA_SCALE));
+            let wa = max(1u, u32(round(a * ALPHA_SCALE)));
+            if wr > 0u { atomicAdd(&local_hist[0u], wr); }
+            if wg > 0u { atomicAdd(&local_hist[1u], wg); }
+            if wb > 0u { atomicAdd(&local_hist[2u], wb); }
+            atomicAdd(&local_hist[3u], wa);
+        }
     }
-    let c = px.rgb / px.a;
-    let a = clamp(px.a, 0.0, 1.0);
-    let sr = stretch(c.r, bitcast<f32>(ro_buf[0u]), bitcast<f32>(ro_buf[1u]));
-    let sg = stretch(c.g, bitcast<f32>(ro_buf[2u]), bitcast<f32>(ro_buf[3u]));
-    let sb = stretch(c.b, bitcast<f32>(ro_buf[4u]), bitcast<f32>(ro_buf[5u]));
-    let wr = u32(round(sr * a * ALPHA_SCALE));
-    let wg = u32(round(sg * a * ALPHA_SCALE));
-    let wb = u32(round(sb * a * ALPHA_SCALE));
-    let wa = max(1u, u32(round(a * ALPHA_SCALE)));
-    if wr > 0u { atomicAdd(&rw_buf[0u], wr); }
-    if wg > 0u { atomicAdd(&rw_buf[1u], wg); }
-    if wb > 0u { atomicAdd(&rw_buf[2u], wb); }
-    atomicAdd(&rw_buf[3u], wa);
+    workgroupBarrier();
+
+    if lid < 4u {
+        let v = atomicLoad(&local_hist[lid]);
+        if v > 0u {
+            atomicAdd(&rw_buf[lid], v);
+        }
+    }
 }
 
 // 5. Single-thread neutral-midtone gamma solver: reads `ro_buf[0..4]`, writes `gam[0..3]` to `rw_buf[6..9]`.

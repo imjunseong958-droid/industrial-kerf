@@ -84,7 +84,7 @@ impl DiskFormat {
 struct Job {
     key: u128,
     format: DiskFormat,
-    frame: Frame,
+    frame: Arc<Frame>,
 }
 
 pub(crate) struct DiskFrames {
@@ -290,11 +290,16 @@ impl DiskFrames {
 
     /// Keep `frame` under `key`, soon, or not at all if writing has fallen behind.
     pub fn put(&self, key: u128, deep: bool, frame: Frame) {
-        self.put_as(key, DiskFormat::from_deep(deep), frame);
+        self.put_as_shared(key, DiskFormat::from_deep(deep), Arc::new(frame));
     }
 
     /// Keep `frame` under `key` with encoded `format`.
     pub fn put_as(&self, key: u128, format: DiskFormat, frame: Frame) {
+        self.put_as_shared(key, format, Arc::new(frame));
+    }
+
+    /// Keep a shared `frame` under `key` with encoded `format` without re-cloning pixel bytes.
+    pub fn put_as_shared(&self, key: u128, format: DiskFormat, frame: Arc<Frame>) {
         self.pending.fetch_add(1, Ordering::SeqCst);
         if let Err(error) = self.queue.try_send(Job { key, format, frame }) {
             self.pending.fetch_sub(1, Ordering::SeqCst);

@@ -121,11 +121,19 @@ impl Shared {
     fn new(cl: Cl) -> Self {
         // The widest working picture a buffer holds, 16 bytes a texel.
         let widest = ((cl.most_bytes / 16) as f64).sqrt() as u32;
-        let limits = wgpu::Limits {
+        let mut limits = wgpu::Limits {
             max_texture_dimension_2d: widest.min(16384),
             max_buffer_size: cl.most_bytes,
             ..wgpu::Limits::default()
         };
+        if cl.local_mem_size > 0 {
+            limits.max_compute_workgroup_storage_size =
+                cl.local_mem_size.min(u64::from(u32::MAX)) as u32;
+        }
+        if cl.most_in_group > 0 {
+            limits.max_compute_invocations_per_workgroup =
+                cl.most_in_group.min(u32::MAX as usize) as u32;
+        }
         let info = wgpu::AdapterInfo {
             name: cl.name.clone(),
             vendor: 0,
@@ -418,6 +426,14 @@ impl DeviceInterface for Device {
             let mut cl = lock(&self.shared.cl);
             let translated = translate::translate(module, info, &entry, cl.exact)
                 .map_err(|error| format!("`{entry}`: {error}"))?;
+            if translated.workgroup_bytes > 0
+                && u64::from(translated.workgroup_bytes) > cl.local_mem_size
+            {
+                return Err(format!(
+                    "`{entry}` needs {} bytes of workgroup storage, device has {}",
+                    translated.workgroup_bytes, cl.local_mem_size
+                ));
+            }
             let kernel = cl
                 .kernel(&translated.source, &translated.kernel)
                 .map_err(|why| format!("`{entry}` does not build as OpenCL C: {why}"))?;
@@ -1386,6 +1402,11 @@ impl Command {
                     .collect();
                 if group.iter().product::<usize>() <= cl.most_in_group {
                     run.set_local_work_sizes(&group);
+                } else if translated.needs_workgroup {
+                    return Err(format!(
+                        "workgroup {:?} exceeds OpenCL device max work-group size {}",
+                        translated.workgroup, cl.most_in_group
+                    ));
                 }
                 #[expect(
                     unsafe_code,

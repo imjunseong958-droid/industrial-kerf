@@ -353,6 +353,42 @@ pub fn composite_placed(
         });
 }
 
+/// `src` placed through `m` using mip-assisted anisotropic Heckbert EWA (`G = J^T J`), matching
+/// `kerf_gpu::Frame::composite_ewa` bit-for-bit at unit/magnifying scale and eliminating moiré
+/// under anisotropic or multi-level minification.
+pub fn composite_placed_ewa(
+    dst: &mut Image,
+    src: &Image,
+    m: &Affine,
+    rect: Rect,
+    opacity: f32,
+    mode: Blend,
+) {
+    let (w, h) = (dst.w, dst.h);
+    let Some(placement) = src.placement_ewa(w, h, m, rect) else {
+        return;
+    };
+    let ewa = placement.ewa_params();
+    dst.px
+        .par_chunks_mut(w * 4)
+        .enumerate()
+        .skip(placement.at.rows.start)
+        .take(placement.at.rows.len())
+        .for_each(|(y, row)| {
+            for x in placement.at.columns.clone() {
+                if let Some(sample) = placement.sample_ewa(x, y, &ewa) {
+                    mix(
+                        &mut row[x * 4..x * 4 + 4],
+                        sample.map(|value| value * opacity),
+                        x,
+                        y,
+                        mode,
+                    );
+                }
+            }
+        });
+}
+
 /// `src` placed through each of `places`, cropped to `rect` of it, and the pictures that makes
 /// averaged, as a picture moving while a shutter is open is seen, composited over `dst` with
 /// `opacity` and `mode`.
@@ -475,5 +511,80 @@ mod tests {
                 assert!(v.is_finite() && *v >= -1e-5 && *v <= 1.0001, "{m:?} {v}");
             }
         }
+    }
+
+    #[test]
+    fn placed_ewa_matches_unit_scale_and_suppresses_anisotropic_moire() {
+        // 1. At unit/magnifying scale, `composite_placed_ewa` matches `composite_placed` bit-identically.
+        let mut src = Image::new(24, 16);
+        for y in 0..src.h {
+            for x in 0..src.w {
+                let r = x as f32 / src.w as f32;
+                let g = y as f32 / src.h as f32;
+                let i = (y * src.w + x) * 4;
+                src.px[i..i + 4].copy_from_slice(&[r * 0.8, g * 0.8, 0.25, 0.8]);
+            }
+        }
+        let rect = Rect::new(0.0, 0.0, src.w as f64, src.h as f64);
+        let m_unit = Affine::motion(
+            kerf_geom::Vec2::new(12.5, 9.25),
+            kerf_geom::Vec2::new(1.0, 1.0),
+            20.0,
+            kerf_geom::Vec2::new(0.0, 0.0),
+        );
+        let mut a = Image::filled(40, 30, [0.1, 0.2, 0.3, 1.0]);
+        let mut b = a.clone();
+        composite_placed(&mut a, &src, &m_unit, rect, 0.75, Blend::Normal);
+        composite_placed_ewa(&mut b, &src, &m_unit, rect, 0.75, Blend::Normal);
+        assert_eq!(a.px, b.px, "unit-scale EWA must match composite_placed");
+
+        // 2. Under 4.37x horizontal minification (scale_x = 1/4.37, scale_y = 1.0):
+        //    (a) Vertical 1-px stripes (aliased axis) are filtered cleanly to DC 0.5 with tiny variance.
+        //    (b) Horizontal 1-px stripes (unscaled Y axis) stay razor-sharp under EWA (contrast > 0.95),
+        //        whereas isotropic mipmapping in `composite_placed` blurs them out (contrast < 0.1).
+        let (sw, sh) = (128, 32);
+        let mut v_stripes = Image::new(sw, sh);
+        let mut h_stripes = Image::new(sw, sh);
+        for y in 0..sh {
+            for x in 0..sw {
+                let i = (y * sw + x) * 4;
+                let vv = if x % 2 == 0 { 1.0 } else { 0.0 };
+                let hv = if y % 2 == 0 { 1.0 } else { 0.0 };
+                v_stripes.px[i..i + 4].copy_from_slice(&[vv, vv, vv, 1.0]);
+                h_stripes.px[i..i + 4].copy_from_slice(&[hv, hv, hv, 1.0]);
+            }
+        }
+        let m_min = Affine::scale(1.0 / 4.37, 1.0);
+        let full = Rect::new(0.0, 0.0, sw as f64, sh as f64);
+        let mut ewa_v = Image::new(32, sh);
+        composite_placed_ewa(&mut ewa_v, &v_stripes, &m_min, full, 1.0, Blend::Normal);
+        let mut vals = Vec::new();
+        for y in 4..(sh - 4) {
+            for x in 3..24 {
+                vals.push(ewa_v.px[(y * ewa_v.w + x) * 4]);
+            }
+        }
+        let ewa_mean = vals.iter().sum::<f32>() / vals.len() as f32;
+        let ewa_var = vals.iter().map(|v| (v - ewa_mean).powi(2)).sum::<f32>() / vals.len() as f32;
+        assert!(
+            (ewa_mean - 0.5).abs() < 0.03 && ewa_var < 2e-3,
+            "EWA failed to suppress horizontal moiré: mean={ewa_mean} var={ewa_var:.5}"
+        );
+
+        let mut iso_h = Image::new(32, sh);
+        let mut ewa_h = Image::new(32, sh);
+        composite_placed(&mut iso_h, &h_stripes, &m_min, full, 1.0, Blend::Normal);
+        composite_placed_ewa(&mut ewa_h, &h_stripes, &m_min, full, 1.0, Blend::Normal);
+        let y_contrast = |img: &Image| {
+            let even = img.px[(8 * img.w + 10) * 4];
+            let odd = img.px[(9 * img.w + 10) * 4];
+            (even - odd).abs()
+        };
+        assert!(
+            y_contrast(&ewa_h) > 0.95 && y_contrast(&iso_h) < 0.1,
+            "expected EWA to preserve unscaled Y sharpness vs isotropic mip blur: ewa={} iso={}",
+            y_contrast(&ewa_h),
+            y_contrast(&iso_h)
+        );
     }
 }

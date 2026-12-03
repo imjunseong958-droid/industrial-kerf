@@ -28,6 +28,32 @@ pub const LUMETRI_WHEELS: u8 = 1 << 7;
 
 const LUMETRI_CORE_MASK: u8 = LUMETRI_CONTRAST | LUMETRI_FADED | LUMETRI_SAT;
 
+/// Bitmask flags specializing [`OpKind::ColorBasic`] so inactive stages emit zero GPU instructions
+/// and omit unused uniform slots.
+pub const BASIC_EXPOSURE: u8 = 1 << 0;
+pub const BASIC_EQ_Y_AFFINE: u8 = 1 << 1;
+pub const BASIC_EQ_Y_GAMMA: u8 = 1 << 2;
+pub const BASIC_EQ_CHROMA_AFFINE: u8 = 1 << 3;
+pub const BASIC_EQ_CHROMA_GAMMA: u8 = 1 << 4;
+pub const BASIC_BALANCE: u8 = 1 << 5;
+pub const BASIC_VIBRANCE: u8 = 1 << 6;
+
+const BASIC_CORE_MASK: u8 = BASIC_EXPOSURE | BASIC_VIBRANCE;
+const BASIC_EQ_Y_MASK: u8 = BASIC_EQ_Y_AFFINE | BASIC_EQ_Y_GAMMA;
+const BASIC_EQ_CHROMA_MASK: u8 = BASIC_EQ_CHROMA_AFFINE | BASIC_EQ_CHROMA_GAMMA;
+const BASIC_EQ_MASK: u8 = BASIC_EQ_Y_MASK | BASIC_EQ_CHROMA_MASK;
+
+/// Precompute FFmpeg `eq` affine plane `(slope, offset)` (`code * slope + offset`) matching
+/// `kerf_draw::correct::plane` when `gamma == 1.0 && contrast.abs() < 7.9`.
+#[inline]
+pub fn color_basic_eq_affine(contrast: f32, brightness: f32) -> (f32, f32) {
+    let c_t = (contrast * 4096.0).trunc();
+    let b_t = (((100.0 * brightness + 100.0).trunc() * 511.0) / 200.0).trunc()
+        - 128.0
+        - (c_t / 32.0).trunc();
+    (c_t / 4096.0, b_t)
+}
+
 /// Pixel coordinate and canvas size context supplied to coordinate-dependent fused ops
 /// (e.g. `Vignette` and `Lumetri` vignette).
 #[derive(Clone, Copy, Debug)]
@@ -71,6 +97,11 @@ pub enum OpKind {
     /// 1024-interval 1D per-channel sRGB tone LUT stored in `aux` texture row `row`.
     ToneLut1D {
         row: u16,
+    },
+    /// Bitmask-specialized `color.basic` (exposure, BT.601 YCbCr eq, lightness-preserving balance,
+    /// BT.709 vibrance) fused directly into the Fiber-Bundle E-Graph pipeline.
+    ColorBasic {
+        flags: u8,
     },
 }
 
@@ -120,6 +151,22 @@ impl OpKind {
             Self::Cineon(_) => 2,
             Self::ColorMatrix { .. } => 3,
             Self::ToneLut1D { .. } => 0,
+            Self::ColorBasic { flags } => {
+                let mut n = 0usize;
+                if (flags & BASIC_CORE_MASK) != 0 {
+                    n += 1;
+                }
+                if (flags & BASIC_EQ_Y_MASK) != 0 {
+                    n += 1;
+                }
+                if (flags & BASIC_EQ_CHROMA_MASK) != 0 {
+                    n += 1;
+                }
+                if (flags & BASIC_BALANCE) != 0 {
+                    n += 1;
+                }
+                n
+            }
         }
     }
 
@@ -244,6 +291,18 @@ pub enum PixelOp {
     ToneLut1D {
         lut: Arc<ToneLut1D>,
     },
+    /// `color.basic` (`kerf_draw::correct::Correction`) with `mix` already folded into fields.
+    ColorBasic {
+        exposure: f32,
+        gain: f32,
+        contrast: f32,
+        brightness: f32,
+        saturation: f32,
+        gamma: f32,
+        shadows: [f32; 3],
+        highlights: f32,
+        vibrance: f32,
+    },
 }
 
 impl PixelOp {
@@ -355,6 +414,43 @@ impl PixelOp {
                 clamp_out: *clamp_out,
             },
             Self::ToneLut1D { .. } => OpKind::ToneLut1D { row: lut_row },
+            Self::ColorBasic {
+                exposure,
+                contrast,
+                brightness,
+                saturation,
+                gamma,
+                shadows,
+                highlights,
+                vibrance,
+                ..
+            } => {
+                let mut flags = 0u8;
+                if *exposure != 0.0 {
+                    flags |= BASIC_EXPOSURE;
+                }
+                if *contrast != 1.0 || *brightness != 0.0 || *gamma != 1.0 {
+                    if *gamma == 1.0 && contrast.abs() < 7.9 {
+                        flags |= BASIC_EQ_Y_AFFINE;
+                    } else {
+                        flags |= BASIC_EQ_Y_GAMMA;
+                    }
+                }
+                if *saturation != 1.0 {
+                    if saturation.abs() < 7.9 {
+                        flags |= BASIC_EQ_CHROMA_AFFINE;
+                    } else {
+                        flags |= BASIC_EQ_CHROMA_GAMMA;
+                    }
+                }
+                if shadows.iter().any(|s| *s != 0.0) || *highlights != 0.0 {
+                    flags |= BASIC_BALANCE;
+                }
+                if *vibrance != 0.0 {
+                    flags |= BASIC_VIBRANCE;
+                }
+                OpKind::ColorBasic { flags }
+            }
         }
     }
 
@@ -494,6 +590,40 @@ impl PixelOp {
                 out.push([told.gamma, told.rolloff, told.offset, 0.0]);
             }
             Self::ToneLut1D { .. } => {}
+            Self::ColorBasic {
+                gain,
+                contrast,
+                brightness,
+                saturation,
+                gamma,
+                shadows,
+                highlights,
+                vibrance,
+                ..
+            } => {
+                let OpKind::ColorBasic { flags } = self.kind() else {
+                    unreachable!();
+                };
+                if (flags & BASIC_CORE_MASK) != 0 {
+                    let vib_sign = if *vibrance > 0.0 { 1.0 } else { -1.0 };
+                    out.push([*gain, *vibrance, vib_sign, 0.0]);
+                }
+                if (flags & BASIC_EQ_Y_AFFINE) != 0 {
+                    let (m, b) = color_basic_eq_affine(*contrast, *brightness);
+                    out.push([m, b, 0.0, 0.0]);
+                } else if (flags & BASIC_EQ_Y_GAMMA) != 0 {
+                    out.push([*contrast, *brightness, 1.0 / *gamma, 0.0]);
+                }
+                if (flags & BASIC_EQ_CHROMA_AFFINE) != 0 {
+                    let (m, b) = color_basic_eq_affine(*saturation, 0.0);
+                    out.push([m, b, 0.0, 0.0]);
+                } else if (flags & BASIC_EQ_CHROMA_GAMMA) != 0 {
+                    out.push([*saturation, 0.0, 1.0, 0.0]);
+                }
+                if (flags & BASIC_BALANCE) != 0 {
+                    out.push([shadows[0], shadows[1], shadows[2], *highlights]);
+                }
+            }
         }
     }
 }
@@ -1015,6 +1145,144 @@ pub(crate) fn apply_rgb_op<N: Num>(
             let e = enc3(c);
             let lut = luts.get(row as usize).map(Arc::as_ref);
             dec3([0, 1, 2].map(|k| e[k].sample_lut1d(lut, k, row)))
+        }
+        OpKind::ColorBasic { flags } => {
+            let core = if (flags & BASIC_CORE_MASK) != 0 {
+                Some(next())
+            } else {
+                None
+            };
+            let eq_y = if (flags & BASIC_EQ_Y_MASK) != 0 {
+                Some(next())
+            } else {
+                None
+            };
+            let eq_c = if (flags & BASIC_EQ_CHROMA_MASK) != 0 {
+                Some(next())
+            } else {
+                None
+            };
+            let bal = if (flags & BASIC_BALANCE) != 0 {
+                Some(next())
+            } else {
+                None
+            };
+            let mut e = enc3(c);
+            if (flags & BASIC_EXPOSURE) != 0
+                && let Some(p) = core
+            {
+                let gain = p[0];
+                e = [0, 1, 2].map(|i| (e[i] * gain).clamp(zero, one));
+            }
+            if (flags & BASIC_EQ_MASK) != 0 {
+                let c255 = N::lit(255.0);
+                let c256 = N::lit(256.0);
+                let y0 = N::lit(16.0)
+                    + N::lit(219.0)
+                        * (N::lit(0.299) * e[0] + N::lit(0.587) * e[1] + N::lit(0.114) * e[2]);
+                let cb0 = N::lit(128.0)
+                    + N::lit(224.0)
+                        * (N::lit(-0.168_736) * e[0] - N::lit(0.331_264) * e[1] + half * e[2]);
+                let cr0 = N::lit(128.0)
+                    + N::lit(224.0)
+                        * (half * e[0] - N::lit(0.418_688) * e[1] - N::lit(0.081_312) * e[2]);
+                let y_code = if (flags & BASIC_EQ_Y_AFFINE) != 0
+                    && let Some(p) = eq_y
+                {
+                    (y0 * p[0] + p[1]).clamp(zero, c255)
+                } else if (flags & BASIC_EQ_Y_GAMMA) != 0
+                    && let Some(p) = eq_y
+                {
+                    let v = p[0] * (y0 / c255 - half) + half + p[1];
+                    let [out] = v.if_at_most(
+                        zero,
+                        || [zero],
+                        || [(v.max(N::lit(1e-12)).powf(p[2]) * c256).min(c255)],
+                    );
+                    out.clamp(zero, c255)
+                } else {
+                    y0
+                };
+                let (cb_code, cr_code) = if (flags & BASIC_EQ_CHROMA_AFFINE) != 0
+                    && let Some(p) = eq_c
+                {
+                    (
+                        (cb0 * p[0] + p[1]).clamp(zero, c255),
+                        (cr0 * p[0] + p[1]).clamp(zero, c255),
+                    )
+                } else if (flags & BASIC_EQ_CHROMA_GAMMA) != 0
+                    && let Some(p) = eq_c
+                {
+                    let apply_g = |code: N| {
+                        let v = p[0] * (code / c255 - half) + half;
+                        let [out] = v.if_at_most(
+                            zero,
+                            || [zero],
+                            || [(v.max(N::lit(1e-12)) * c256).min(c255)],
+                        );
+                        out.clamp(zero, c255)
+                    };
+                    (apply_g(cb0), apply_g(cr0))
+                } else {
+                    (cb0, cr0)
+                };
+                let y = (y_code - N::lit(16.0)) / N::lit(219.0);
+                let cb = (cb_code - N::lit(128.0)) / N::lit(224.0);
+                let cr = (cr_code - N::lit(128.0)) / N::lit(224.0);
+                e = [
+                    (y + N::lit(1.402) * cr).clamp(zero, one),
+                    (y - N::lit(0.344_136) * cb - N::lit(0.714_136) * cr).clamp(zero, one),
+                    (y + N::lit(1.772) * cb).clamp(zero, one),
+                ];
+            }
+            if (flags & BASIC_BALANCE) != 0
+                && let Some(p) = bal
+            {
+                let l = e[0].max(e[1]).max(e[2]) + e[0].min(e[1]).min(e[2]);
+                let ws = ((N::lit(0.333) - l) * N::lit(4.0) + half).clamp(zero, one) * N::lit(0.7);
+                let wh =
+                    ((l + N::lit(0.333) - one) * N::lit(4.0) + half).clamp(zero, one) * N::lit(0.7);
+                let hl = p[3];
+                let r1 = (e[0] + p[0] * ws + hl * wh).clamp(zero, one);
+                let g1 = (e[1] + p[1] * ws + hl * wh).clamp(zero, one);
+                let b1 = (e[2] + p[2] * ws + hl * wh).clamp(zero, one);
+                // Preserve lightness matching `kerf_draw::correct::preserve_lightness`, avoiding
+                // `0/0` in eager `select` via `sat * min(l_half, 1 - l_half) = 0.5 * (mx - mn)`.
+                let mx = r1.max(g1).max(b1);
+                let mn = r1.min(g1).min(b1);
+                let d = mx - mn;
+                let safe_d = d.max(N::lit(1e-6));
+                let h_r = N::lit(60.0) * ((g1 - b1) / safe_d);
+                let h_g = N::lit(60.0) * (N::lit(2.0) + (b1 - r1) / safe_d);
+                let h_b = N::lit(60.0) * (N::lit(4.0) + (r1 - g1) / safe_d);
+                let [h_gb] = mx.if_at_most(g1, || [h_g], || [h_b]);
+                let [h_rgb] = mx.if_at_most(r1, || [h_r], || [h_gb]);
+                let [h_raw] = d.if_at_most(zero, || [zero], || [h_rgb]);
+                let [hue] = zero.if_at_most(h_raw, || [h_raw], || [h_raw + N::lit(360.0)]);
+                let l_half = l * half;
+                let min_l = l_half.min(one - l_half);
+                let [a_l] = min_l.if_at_most(N::lit(1e-7), || [zero], || [half * d]);
+                let [a_mn] = mn.if_at_most(zero, || [zero], || [a_l]);
+                let [a] = one.if_at_most(mx, || [zero], || [a_mn]);
+                let ch = |n: f32| {
+                    let k = (N::lit(n) + hue / N::lit(30.0)).rem_euclid(N::lit(12.0));
+                    let f = (k - N::lit(3.0)).min(N::lit(9.0) - k).clamp(-one, one);
+                    (l_half - a * f).clamp(zero, one)
+                };
+                e = [ch(0.0), ch(8.0), ch(4.0)];
+            }
+            if (flags & BASIC_VIBRANCE) != 0
+                && let Some(p) = core
+            {
+                let vib = p[1];
+                let vib_sign = p[2];
+                let sat = e[0].max(e[1]).max(e[2]) - e[0].min(e[1]).min(e[2]);
+                let luma =
+                    N::lit(0.212_656) * e[0] + N::lit(0.715_158) * e[1] + N::lit(0.072_186) * e[2];
+                let scale = one + vib * (one + vib_sign * sat);
+                e = [0, 1, 2].map(|i| (luma + (e[i] - luma) * scale).clamp(zero, one));
+            }
+            dec3(e)
         }
         OpKind::AlphaAdjust | OpKind::Unmult => c,
     }

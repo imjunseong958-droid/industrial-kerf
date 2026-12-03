@@ -753,15 +753,28 @@ fn fx_px(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(dst, p, pixel(u.i0.x, p));
 }
 
-// Transpose (u.i0.y x u.i0.z) -> (u.i0.z x u.i0.y) so horizontal box passes run coalesced along
-// contiguous memory rows as vertical passes.
+// Shared 16x17 (+1 padded to avoid 32-bank LDS conflicts) tile for coalesced matrix transpose.
+var<workgroup> transpose_tile: array<array<vec4<f32>, 17>, 16>;
+
+// Transpose (u.i0.y x u.i0.z) -> (u.i0.z x u.i0.y) using a bank-conflict-free workgroup tile so
+// both global loads and global stores are 100% coalesced across adjacent lanes.
 @compute @workgroup_size(16, 16)
-fn fx_transpose(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= u.i0.y || id.y >= u.i0.z {
-        return;
+fn fx_transpose(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let w = u.i0.y;
+    let h = u.i0.z;
+    if id.x < w && id.y < h {
+        transpose_tile[lid.y][lid.x] = textureLoad(src, vec2<i32>(id.xy), 0);
     }
-    let p = vec2<i32>(id.xy);
-    textureStore(dst, vec2<i32>(p.y, p.x), textureLoad(src, p, 0));
+    workgroupBarrier();
+    let dst_x = wid.y * 16u + lid.x;
+    let dst_y = wid.x * 16u + lid.y;
+    if dst_x < h && dst_y < w {
+        textureStore(dst, vec2<i32>(i32(dst_x), i32(dst_y)), transpose_tile[lid.x][lid.y]);
+    }
 }
 
 // Strip-parallel O(1)-per-pixel vertical running-sum box blur: adjacent lanes in a 64-wide

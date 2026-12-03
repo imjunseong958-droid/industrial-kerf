@@ -34,6 +34,8 @@ pub(crate) struct Cl {
     pub most_bytes: u64,
     /// The most a kernel's work group holds.
     pub most_in_group: usize,
+    /// Bytes of workgroup-local (`__local`) memory per compute unit.
+    pub local_mem_size: u64,
     /// Device + driver + precision fingerprint keying the on-disk compiled binary cache.
     cache_tag: String,
     /// Optional on-disk directory caching compiled OpenCL program binaries (`CL_PROGRAM_BINARIES`).
@@ -86,6 +88,7 @@ impl Cl {
             exact,
             most_bytes: device.max_mem_alloc_size().unwrap_or(0),
             most_in_group: device.max_work_group_size().unwrap_or(1),
+            local_mem_size: device.local_mem_size().unwrap_or(0),
             context,
             queue,
             cache_tag,

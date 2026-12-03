@@ -19,8 +19,8 @@ use crate::video::effects::{
 };
 use kerf_draw::Image;
 
-/// A bilinear resample of the working image through an affine map (`Image::transformed` at a
-/// magnification or mild minification: no mip pre-filter).
+/// A resample of the working image through an affine map (standard bilinear at magnification/mild
+/// minification, or Riemannian pullback-metric EWA when `ewa` is set for 2×..8× minification).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resample {
     /// Destination pixel → source pixel (None: singular map, the result is transparent).
@@ -29,6 +29,8 @@ pub struct Resample {
     pub rect: [u32; 4],
     /// Alpha scale applied afterwards (Transform's Opacity; 1 = none).
     pub opacity: f32,
+    /// Use Jacobian pullback-metric EWA anti-aliasing instead of single-tap bilinear.
+    pub ewa: bool,
 }
 
 /// One evaluated effect.
@@ -197,6 +199,7 @@ fn resample(w: usize, h: usize, m: &Affine, opacity: f32) -> Resample {
             inv: None,
             rect: [0; 4],
             opacity,
+            ewa: false,
         };
     };
     let b = m.bounds(&kerf_geom::Rect::new(0.0, 0.0, w as f64, h as f64));
@@ -208,14 +211,20 @@ fn resample(w: usize, h: usize, m: &Affine, opacity: f32) -> Resample {
         inv: Some(inv),
         rect: [x0 as u32, x1 as u32, y0.min(y1) as u32, y1 as u32],
         opacity,
+        ewa: false,
     }
+}
+
+/// Minification factor `1 / min(sx, sy)` of `m`.
+fn minify_factor(m: &Affine) -> f64 {
+    let sx = (m.a * m.a + m.b * m.b).sqrt();
+    let sy = (m.c * m.c + m.d * m.d).sqrt();
+    1.0 / sx.min(sy).max(1e-6)
 }
 
 /// Whether `Image::transformed` would take its mip (downsample) path for `m` on a `w`×`h` image.
 fn minifies(m: &Affine, w: usize, h: usize) -> bool {
-    let sx = (m.a * m.a + m.b * m.b).sqrt();
-    let sy = (m.c * m.c + m.d * m.d).sqrt();
-    let minify = 1.0 / sx.min(sy).max(1e-6);
+    let minify = minify_factor(m);
     // (a non-finite factor: keep such maps off the GPU; `apply` still hands them to the CPU's
     // `Image::transformed`, which decides as before)
     !minify.is_finite() || minify >= 2.0 && w >= 4 && h >= 4
@@ -737,11 +746,18 @@ fn eval_crop(e: &EffectInstance, cx: &FxCtx, w: usize, h: usize) -> FxOp {
         let m = Affine::scale(1.0 / (1.0 - (l + r) as f64), 1.0 / (1.0 - (t + bt) as f64))
             .then_apply(&Affine::translate(-(l as f64) * fw, -(t as f64) * fh));
         if minifies(&m, w, h) {
-            // negative crops zoom out: the CPU's mip path (see `transform`)
+            let mf = minify_factor(&m);
+            if mf.is_finite() && mf <= 8.0 && m.inverse().is_some() {
+                let mut res = resample(w, h, &m, 1.0);
+                res.ewa = true;
+                return FxOp::Resample(res);
+            }
+            // Extreme minification (>8x) exceeds EWA's 8-tap cap: keep CPU mip path.
             return FxOp::Resample(Resample {
                 inv: Some(m),
                 rect: [u32::MAX; 4],
                 opacity: 1.0,
+                ewa: false,
             });
         }
         FxOp::Resample(resample(w, h, &m, 1.0))
@@ -1154,10 +1170,39 @@ fn apply_invert(img: &mut Image, ch: u32, blend: f32) {
 }
 
 fn apply_resample(img: &mut Image, r: &Resample) {
-    let out = match (&r.inv, r.rect[0]) {
-        (Some(m), u32::MAX) => img.transformed(img.w, img.h, m), // mip path (CPU only)
-        (Some(inv), _) => resample_cpu(img, inv, r.rect),
-        (None, _) => Image::new(img.w, img.h),
+    let out = match (&r.inv, r.rect[0], r.ewa) {
+        (Some(m), u32::MAX, _) => img.transformed(img.w, img.h, m), // mip path (CPU only)
+        (Some(inv), _, true) => {
+            let inv_f = [
+                inv.a as f32,
+                inv.b as f32,
+                inv.c as f32,
+                inv.d as f32,
+                inv.e as f32,
+                inv.f as f32,
+            ];
+            let sp = kerf_kernel::spatial::SpatialOp::HomographyEwa {
+                h: kerf_kernel::egraph::Homography3::from_affine(inv_f),
+                rect: r.rect,
+                opacity: r.opacity,
+                valid: true,
+                full_rect: r.rect == [0, img.w as u32, 0, img.h as u32],
+            };
+            let src_px: &[[f32; 4]] = img.px.as_chunks::<4>().0;
+            let dst_px = kerf_kernel::spatial::eval_spatial_fused(src_px, img.w, img.h, &sp, &[]);
+            let mut px = Vec::with_capacity(dst_px.len() * 4);
+            for p in dst_px {
+                px.extend_from_slice(&p);
+            }
+            *img = Image {
+                w: img.w,
+                h: img.h,
+                px,
+            };
+            return;
+        }
+        (Some(inv), _, false) => resample_cpu(img, inv, r.rect),
+        (None, _, _) => Image::new(img.w, img.h),
     };
     *img = out;
     img.scale_alpha(r.opacity);

@@ -528,3 +528,142 @@ fn compiled_opencl_binary_persists_to_disk_cache_and_reloads_on_next_open() {
         let _ = std::fs::remove_file(path);
     }
 }
+
+#[test]
+fn workgroup_shared_memory_barriers_atomics_and_private_globals_run_on_opencl() {
+    let wgsl = "
+        @group(0) @binding(0) var<storage, read> input: array<u32>;
+        @group(0) @binding(1) var<storage, read_write> output: array<u32>;
+
+        var<workgroup> tile: array<u32, 64>;
+        var<workgroup> wg_sum: atomic<u32>;
+        var<workgroup> wg_cas_wins: atomic<u32>;
+        var<workgroup> wg_broadcast: u32;
+        var<private> priv_bias: u32 = 7u;
+
+        fn bump_private(v: u32) -> u32 {
+            priv_bias += v;
+            return priv_bias;
+        }
+
+        @compute @workgroup_size(8, 8)
+        fn reduce(
+            @builtin(global_invocation_id) gid: vec3<u32>,
+            @builtin(local_invocation_index) lid: u32,
+            @builtin(workgroup_id) wid: vec3<u32>,
+        ) {
+            let idx = wid.x * 64u + lid;
+            let val = input[idx];
+            // Reverse index inside shared workgroup tile + accumulate via workgroup atomics.
+            tile[63u - lid] = val;
+            atomicAdd(&wg_sum, val);
+            let res = atomicCompareExchangeWeak(&wg_cas_wins, 0u, 1u);
+            if res.exchanged {
+                wg_broadcast = 1000u + wid.x;
+            }
+            let b = workgroupUniformLoad(&wg_broadcast);
+            workgroupBarrier();
+            let rev = tile[lid];
+            let sum = atomicLoad(&wg_sum);
+            let extra = bump_private(lid);
+            output[idx] = rev + sum * 10u + b + extra;
+        }
+    ";
+    // Verify OpenCL C translation succeeds without a device (also runs on CPU-only CI).
+    assert_eq!(kerf_gpu_cl::write_out_all(wgsl).expect("translate"), 1);
+
+    let Some((device, queue)) = kerf_gpu_cl::open(false) else {
+        eprintln!("no OpenCL device: skipping live workgroup execution");
+        return;
+    };
+    let groups = 3u32;
+    let total = (groups * 64) as usize;
+    let inputs: Vec<u32> = (0..total).map(|i| (i as u32 % 17) + 1).collect();
+
+    use wgpu::util::DeviceExt as _;
+    let in_bytes: Vec<u8> = inputs.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let in_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: &in_bytes,
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (total * 4) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let read_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (total * 4) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: Some("reduce"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: in_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: out_buf.as_entire_binding(),
+            },
+        ],
+    });
+    let mut enc = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(groups, 1, 1);
+    }
+    enc.copy_buffer_to_buffer(&out_buf, 0, &read_buf, 0, Some((total * 4) as u64));
+    queue.submit([enc.finish()]);
+
+    let slice = read_buf.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    rx.recv().unwrap().unwrap();
+    let err = now(scope.pop());
+    assert!(err.is_none(), "unexpected validation error: {err:?}");
+
+    let raw = slice.get_mapped_range().unwrap();
+    let got: Vec<u32> = raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| u32::from_le_bytes(b))
+        .collect();
+    for g in 0..groups as usize {
+        let base = g * 64;
+        let wg_sum: u32 = inputs[base..base + 64].iter().sum();
+        for lid in 0..64usize {
+            let expected =
+                inputs[base + (63 - lid)] + wg_sum * 10 + (1000 + g as u32) + (7 + lid as u32);
+            assert_eq!(
+                got[base + lid],
+                expected,
+                "mismatch at group {g}, lid {lid}"
+            );
+        }
+    }
+}

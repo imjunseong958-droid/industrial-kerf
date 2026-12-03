@@ -2184,22 +2184,42 @@ impl<'a> Frame<'a> {
     }
 
     /// A picture the CPU drew, such as a title.
+    ///
+    /// Allocates a fresh pooled `WORKING_USAGE` texture (bypassing `self.working`, so no earlier
+    /// command in `self.encoder` has touched it) and uploads directly via `queue.write_texture`,
+    /// avoiding a staging texture and full-frame VRAM-to-VRAM copy.
     pub fn image(&mut self, image: &Image) -> Picture {
         let (w, h) = (image.w as u32, image.h as u32);
-        let bytes: &[u8] = bytemuck::cast_slice(&image.px);
-        let source = self.upload(WORKING_FORMAT, (w, h), bytes, w * 16);
-        // Into a working picture, which later commands may write.
-        let out = self.take(w, h);
-        self.encoder.copy_texture_to_texture(
-            source.as_image_copy(),
-            out.texture.as_image_copy(),
+        let key = (w, h, WORKING_FORMAT, WORKING_USAGE);
+        let texture = self.gpu.texture(key);
+        self.gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&image.px),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 16),
+                rows_per_image: Some(h),
+            },
             wgpu::Extent3d {
                 width: w,
                 height: h,
                 depth_or_array_layers: 1,
             },
         );
-        out
+        self.used.push((key, texture.clone()));
+        let view = texture.create_view(&Default::default());
+        Picture {
+            w,
+            h,
+            texture,
+            view,
+            kept: None,
+        }
     }
 
     /// The picture `make` draws, and that `key` says all that goes into. From the second frame to ask
@@ -2321,9 +2341,9 @@ impl<'a> Frame<'a> {
     pub fn multiply(&mut self, picture: Picture, coverage: &[f32]) -> Picture {
         let gpu = self.gpu;
         let (w, h) = (picture.w, picture.h);
-        let bytes: Vec<u8> = coverage.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bytes: &[u8] = bytemuck::cast_slice(coverage);
         let view = self
-            .upload(wgpu::TextureFormat::R32Float, (w, h), &bytes, w * 4)
+            .upload(wgpu::TextureFormat::R32Float, (w, h), bytes, w * 4)
             .create_view(&Default::default());
         let out = self.kernel(
             &gpu.multiply,

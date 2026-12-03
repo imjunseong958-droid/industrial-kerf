@@ -647,7 +647,11 @@ impl Drawing {
             }
             crop => {
                 let crop = crop.unwrap_or(whole);
-                composite_placed(canvas, &picture, &to_output, crop, opacity, blend);
+                if self.pass == Pass::Picture {
+                    composite_placed_ewa(canvas, &picture, &to_output, crop, opacity, blend);
+                } else {
+                    composite_placed(canvas, &picture, &to_output, crop, opacity, blend);
+                }
             }
         }
         if from_spare(&plan.source) {

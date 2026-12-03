@@ -64,21 +64,6 @@ pub(crate) fn input_transform(space: ColorSpace, hdr: bool) -> &'static InputTra
     })
 }
 
-/// A picture as the flow reads it.
-fn raster(picture: &Picture) -> kerf_raster::Image {
-    kerf_raster::Image {
-        width: picture.w as u32,
-        height: picture.h as u32,
-        data: picture
-            .px
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]])
-            .collect(),
-    }
-}
-
 /// What a media clip shows: its media's frames, where its time map says.
 #[derive(Clone, Debug)]
 pub(crate) struct ClipSource {
@@ -383,14 +368,19 @@ impl Pictures {
                 &from_pic, &to_pic, along,
             )),
             _ => {
-                let from = raster(&from_pic);
-                let to = raster(&to_pic);
-                let made = kerf_raster::flow::mix(&from, &to, along);
-                let mut picture = Picture::new(made.width as usize, made.height as usize);
-                for (pixel, value) in picture.px.as_chunks_mut::<4>().0.iter_mut().zip(&made.data) {
-                    pixel.copy_from_slice(value);
+                if from_pic.w != to_pic.w || from_pic.h != to_pic.h {
+                    if along < 0.5 {
+                        from_pic.clone()
+                    } else {
+                        to_pic.clone()
+                    }
+                } else {
+                    Arc::new(Picture {
+                        w: from_pic.w,
+                        h: from_pic.h,
+                        px: kerf_raster::flow::mix_rgba_slices(&from_pic.px, &to_pic.px, along),
+                    })
                 }
-                Arc::new(picture)
             }
         };
         lock(&self.cache).insert(key, picture.clone());
