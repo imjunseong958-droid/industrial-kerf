@@ -519,6 +519,7 @@ fn separate_actors(seq: &Sequence, revision: u64, req: &DirectInput) -> Result<V
     let frame_count = (total_frames + 1) as usize;
 
     let mut tracks = Vec::with_capacity(req.separate.len());
+    let mut clip_ranges = Vec::with_capacity(req.separate.len());
     for id in &req.separate {
         let Some(clip) = seq
             .tracks
@@ -531,6 +532,9 @@ fn separate_actors(seq: &Sequence, revision: u64, req: &DirectInput) -> Result<V
                 format!("clip `{id}` not found in sequence `{}`", seq.id),
             ));
         };
+        let start_frame = seq.rate.frames_round(clip.start).max(0);
+        let end_frame = seq.rate.frames_round(clip.end()).max(start_frame);
+        clip_ranges.push((start_frame, end_frame));
         let mut positions = Vec::with_capacity(frame_count);
         for f in 0..=total_frames {
             let ct = clip.time_at(seq.rate.time_of(f));
@@ -539,7 +543,7 @@ fn separate_actors(seq: &Sequence, revision: u64, req: &DirectInput) -> Result<V
             positions.push([x, z]);
         }
         let est_radius = req.radius.unwrap_or_else(|| {
-            let ct = clip.time_at(Time::ZERO);
+            let ct = clip.time_at(clip.start);
             let scale = clip_num_at(clip, "scale", ct, 1.0).abs().max(0.1);
             let w = clip_num_at(clip, "width", ct, 0.45);
             let h = clip_num_at(clip, "height", ct, 0.5);
@@ -564,13 +568,18 @@ fn separate_actors(seq: &Sequence, revision: u64, req: &DirectInput) -> Result<V
     let default_every = if total_frames <= 120 { 1 } else { 2 };
     let every = i64::from(req.every.unwrap_or(default_every).max(1)) as usize;
     let mut lines = Vec::new();
-    for (actor, traj) in tracks.iter().zip(&solved.trajectories) {
+    for ((actor, traj), &(start_f, end_f)) in
+        tracks.iter().zip(&solved.trajectories).zip(&clip_ranges)
+    {
         let mut xs = Vec::new();
         let mut zs = Vec::new();
-        for (idx, pos) in traj.iter().enumerate() {
-            if idx == 0 || idx + 1 == traj.len() || idx % every == 0 {
-                xs.push((idx as i64, pos[0] / aspect));
-                zs.push((idx as i64, pos[1]));
+        let lo = (start_f as usize).min(traj.len().saturating_sub(1));
+        let hi = (end_f as usize).min(traj.len().saturating_sub(1));
+        let last_local = hi - lo;
+        for (local, &pos) in traj[lo..=hi].iter().enumerate() {
+            if local == 0 || local == last_local || local % every == 0 {
+                xs.push((local as i64, pos[0] / aspect));
+                zs.push((local as i64, pos[1]));
             }
         }
         lines.push(format!(
@@ -594,4 +603,43 @@ fn separate_actors(seq: &Sequence, revision: u64, req: &DirectInput) -> Result<V
         "activeFrames": solved.active_frames,
         "script": lines.join("\n"),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kerf_lang::parse_document;
+
+    #[test]
+    fn separate_actors_emits_clip_local_keyframes_for_nonzero_start_clips() {
+        let doc = r#"kerf 1
+project name="t"
+sequence s1 rate=24 size=1280x720 audio=48000
+  track V1 video
+    clip a gen=mesh@1 at=24f dur=24f
+      set kind=box three_d=true x={0f:-0.4 24f:0.4} z=2.0
+  track V2 video
+    clip b gen=mesh@1 at=24f dur=24f
+      set kind=box three_d=true x={0f:0.4 24f:-0.4} z=2.0
+"#;
+        let project = parse_document(doc, Catalog::builtin())
+            .expect("parses")
+            .project;
+        let seq = &project.sequences[0];
+        let req: DirectInput = serde_json::from_value(json!({
+            "separate": ["a", "b"],
+            "every": 12,
+        }))
+        .expect("DirectInput deserializes");
+        let out = separate_actors(seq, 1, &req).expect("separates actors");
+        let script = out["script"].as_str().expect("script string");
+        assert!(
+            script.contains("set a x={0f:") && script.contains("24f:"),
+            "expected clip-local 0f..=24f keys, got: {script}"
+        );
+        assert!(
+            !script.contains("48f:"),
+            "must not leak sequence-global 48f keyframe into 24f-long clip: {script}"
+        );
+    }
 }

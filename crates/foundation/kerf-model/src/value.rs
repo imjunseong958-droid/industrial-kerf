@@ -157,7 +157,7 @@ impl Bezier {
 
     /// The curve split where it is `t` across, as two curves that together draw it, or `None` when
     /// a part neither rises nor falls and so has no curve of its own.
-    fn split(self, t: f64) -> Option<(Self, Self)> {
+    pub(crate) fn split(self, t: f64) -> Option<(Self, Self)> {
         let [x1, y1, x2, y2] = self.points();
         let s = self.along(t);
         // De Casteljau on (0,0), (x1,y1), (x2,y2), (1,1).
@@ -240,7 +240,7 @@ impl Interp {
 
     /// It as a curve, for those that are one. The named easings are cubics in `t`, which a curve
     /// with its control points a third of the way across each draws exactly.
-    fn as_curve(self) -> Option<Bezier> {
+    pub(crate) fn as_curve(self) -> Option<Bezier> {
         let (y1, y2) = match self {
             Self::Linear | Self::Hold => return None,
             Self::Bezier(curve) => return Some(curve),

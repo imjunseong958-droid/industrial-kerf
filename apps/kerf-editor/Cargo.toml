@@ -192,3 +192,6 @@ opt-level = 2
 
 [profile.dev.package.kerf-compose]
 opt-level = 2
+
+[profile.dev.package.kerf-kernel]
+opt-level = 2

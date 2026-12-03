@@ -195,6 +195,33 @@ fn read_value(chars: &[char], i: &mut usize, number: usize) -> Result<Atom, Diag
                 }
             }
         }
+        Some('(') => {
+            let start = *i;
+            let open = *i + 1;
+            let mut depth = 0usize;
+            while let Some(&c) = chars.get(*i) {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        *i += 1;
+                        if depth == 0 {
+                            return Ok(Atom::Word(chars[start..*i].iter().collect()));
+                        }
+                        continue;
+                    }
+                    '"' | '{' | '}' | '=' => {
+                        return Err(fail(
+                            *i + 1,
+                            "unexpected character inside expression `(...)`",
+                        ));
+                    }
+                    _ => {}
+                }
+                *i += 1;
+            }
+            Err(fail(open, "unterminated `(`"))
+        }
         _ => {
             let start = *i;
             while chars
@@ -217,5 +244,26 @@ mod tests {
         let errors = lex("clip c1 name=\"open\n\tclip\n   odd\nkey= value").unwrap_err();
         let spans: Vec<_> = errors.iter().map(|e| e.span.unwrap().line).collect();
         assert_eq!(spans, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn lexes_spaced_nested_expressions_as_one_value() {
+        let lines =
+            lex("set c1 scale=(0.36 + pulse(t, 128, 12) * 0.18) y=(-0.2 * spring(t, 5, 0.3))\n")
+                .expect("valid spaced expressions");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].args.len(), 4);
+        assert_eq!(lines[0].args[2].key.as_deref(), Some("scale"));
+        assert_eq!(
+            lines[0].args[2].value,
+            Atom::Word("(0.36 + pulse(t, 128, 12) * 0.18)".into())
+        );
+        assert_eq!(lines[0].args[3].key.as_deref(), Some("y"));
+        assert_eq!(
+            lines[0].args[3].value,
+            Atom::Word("(-0.2 * spring(t, 5, 0.3))".into())
+        );
+        let err = lex("set c1 scale=(0.36 + pulse(t, 128, 12)\n").unwrap_err();
+        assert!(err[0].message.contains("unterminated"));
     }
 }

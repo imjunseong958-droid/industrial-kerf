@@ -127,6 +127,8 @@ pub struct Breaks {
     pub pauses: Vec<(f64, f64)>,
     pub gaps: Vec<(f64, f64)>,
     pub cuts: Vec<f64>,
+    pub onsets: Vec<f64>,
+    pub beats: Vec<f64>,
 }
 
 /// What an edge snaps to.
@@ -136,6 +138,10 @@ pub enum Snap {
     Pause,
     /// Onto a cut of the picture.
     Cut,
+    /// Onto a tracked musical beat (falling back to sound onsets when no steady tempo exists).
+    Beat,
+    /// Onto a sound onset (drum hit, transient, or attack).
+    Onset,
 }
 
 /// A place an edge may snap to, in seconds: `at`, the nearest that would do
@@ -245,25 +251,35 @@ impl Breaks {
     pub fn snaps(&self, snap: Snap, at: f64, within: f64, speech: &Speech) -> Snaps {
         match snap {
             Snap::Pause => self.quiets(at, within, speech),
-            Snap::Cut => {
-                let mut places: Vec<Place> = self
-                    .cuts
-                    .iter()
-                    .filter(|cut| (*cut - at).abs() <= within)
-                    .map(|&cut| Place {
-                        at: cut,
-                        room: (cut, cut),
-                        quiet: (cut, cut),
-                        gap: false,
-                        on_cut: true,
-                    })
-                    .collect();
-                places.sort_by(|a, b| (a.at - at).abs().total_cmp(&(b.at - at).abs()));
-                Snaps {
-                    places,
-                    barred: Vec::new(),
-                }
+            Snap::Cut => Self::point_snaps(&self.cuts, at, within, true),
+            Snap::Beat => {
+                let points = if !self.beats.is_empty() {
+                    &self.beats
+                } else {
+                    &self.onsets
+                };
+                Self::point_snaps(points, at, within, false)
             }
+            Snap::Onset => Self::point_snaps(&self.onsets, at, within, false),
+        }
+    }
+
+    fn point_snaps(points: &[f64], at: f64, within: f64, on_cut: bool) -> Snaps {
+        let mut places: Vec<Place> = points
+            .iter()
+            .filter(|pt| (*pt - at).abs() <= within)
+            .map(|&pt| Place {
+                at: pt,
+                room: (pt, pt),
+                quiet: (pt, pt),
+                gap: false,
+                on_cut,
+            })
+            .collect();
+        places.sort_by(|a, b| (a.at - at).abs().total_cmp(&(b.at - at).abs()));
+        Snaps {
+            places,
+            barred: Vec::new(),
         }
     }
 
@@ -420,6 +436,8 @@ mod tests {
             pauses: vec![(0.0, 1.0), (1.8, 2.3), (3.0, 3.6), (4.4, 5.0)],
             gaps: vec![(1.3, 1.42), (2.6, 2.72)],
             cuts: Vec::new(),
+            onsets: Vec::new(),
+            beats: Vec::new(),
         };
         let speech = Speech {
             words: vec![

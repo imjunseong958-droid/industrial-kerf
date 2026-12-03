@@ -174,24 +174,62 @@ impl Drawing {
     ) -> Vec<three_d::Caster> {
         tracks
             .iter()
-            .flat_map(|track| &track.shown)
-            .filter(|shown| {
-                shown.shows(at)
-                    && shown.plan.three_d
-                    && !matches!(
-                        shown.plan.source,
-                        Source::Nothing | Source::Adjustment | Source::Mesh
-                    )
+            .flat_map(|track| {
+                // If a FilmCraft transition pair is active on this track at `at`, weight the
+                // outgoing caster by `(1 - p)` and the incoming caster by `p` so shadows fade
+                // smoothly across cuts instead of casting dual full-opacity phantom shadows.
+                let active_pair = track
+                    .pairs
+                    .iter()
+                    .find(|pair| at >= pair.start && at < pair.end);
+                track
+                    .shown
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(idx, shown)| {
+                        if !shown.shows(at)
+                            || !shown.plan.three_d
+                            || matches!(
+                                shown.plan.source,
+                                Source::Nothing | Source::Adjustment | Source::Mesh
+                            )
+                        {
+                            return None;
+                        }
+                        let weight = if let Some(pair) = active_pair {
+                            let p = progress(at, pair.start, pair.end) as f32;
+                            if pair.from == pair.to {
+                                if pair.from_nothing {
+                                    p
+                                } else {
+                                    1.0 - p
+                                }
+                            } else if idx == pair.from {
+                                1.0 - p
+                            } else if idx == pair.to {
+                                p
+                            } else {
+                                1.0
+                            }
+                        } else {
+                            1.0
+                        };
+                        (weight > 1e-3).then_some((shown, weight))
+                    })
             })
-            .filter_map(|shown| {
+            .filter_map(|(shown, weight)| {
                 let ready = self.ready(plan, shown, at, scale, size, Some(scene))?;
+                let opacity = ready.opacity * weight;
+                if opacity <= 1e-3 {
+                    return None;
+                }
                 let time = ready.placement.time();
                 let caster = three_d::Caster::new(
                     scene,
                     &shown.plan,
                     ready.picture,
                     (&ready.placement, ready.crop),
-                    ready.opacity,
+                    opacity,
                 );
                 let height = size.1 as f64;
                 let depth = three_d::depth_of(&shown.plan, time, height);

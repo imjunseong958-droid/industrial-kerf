@@ -213,6 +213,26 @@ impl KerfMcpRouter {
                 } else {
                     result["onsets"] = json!(onsets);
                 }
+                for (field, times) in [
+                    ("beats", &index.beats),
+                    ("kicks", &index.kicks),
+                    ("snares", &index.snares),
+                ] {
+                    if !times.is_empty() {
+                        let filtered: Vec<String> = times
+                            .iter()
+                            .filter(|t| (from..to).contains(*t))
+                            .map(|t| at(*t))
+                            .collect();
+                        if !filtered.is_empty() {
+                            if !ranged && filtered.len() > MAX_INDEX_ONSETS {
+                                result[field] = json!(filtered[..MAX_INDEX_ONSETS]);
+                            } else {
+                                result[field] = json!(filtered);
+                            }
+                        }
+                    }
+                }
             }
             // A media its steps make has no file until it is made, which is no fault of its line.
             Err(_) if (!media.steps.is_empty() || media.recipe.is_some()) && !path.is_file() => {

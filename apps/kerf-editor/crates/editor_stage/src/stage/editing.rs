@@ -509,10 +509,24 @@ impl StageView {
                 now,
                 moved: true,
                 ..
-            } => match gizmo::gizmo_edit_op(clip, *handle, *start, *now) {
-                Some(op) => op,
-                None => return,
-            },
+            } => {
+                let pos = self.session.read(cx).state.position;
+                let maybe_op = overlay::clip_in(&self.program, clip)
+                    .and_then(|(found, _)| {
+                        let fps = if self.program.fps > 0.0 {
+                            self.program.fps
+                        } else {
+                            24.0
+                        };
+                        let clip_frame = ((pos - found.timeline_start) * fps).round() as i64;
+                        gizmo::gizmo_edit_op_for_clip(found, clip_frame, *handle, *start, *now)
+                    })
+                    .or_else(|| gizmo::gizmo_edit_op(clip, *handle, *start, *now));
+                match maybe_op {
+                    Some(op) => op,
+                    None => return,
+                }
+            }
             _ => return,
         };
         self.send_held(drag, op, cx);

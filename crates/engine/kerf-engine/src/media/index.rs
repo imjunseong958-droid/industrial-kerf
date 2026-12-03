@@ -21,7 +21,10 @@ use std::fs;
 use std::path::Path;
 
 const SCENES: &str = "scenes.txt";
-const ENVELOPE: &str = "envelope.txt";
+/// Raw 16 kHz mono 32-bit float PCM written in the same FFmpeg pass as scene detection and
+/// deleted immediately after computing the loudness envelope, multi-band spectral flux,
+/// drum transients, tempo, and DP beat grid.
+const AUDIO_PCM: &str = "audio.f32";
 /// The envelope as it is kept: a byte for each hop, the level in half
 /// decibels under full scale.
 const LEVELS: &str = "levels.u8";
@@ -79,6 +82,16 @@ pub struct MediaIndex {
     pub peaks: Vec<Peak>,
     pub onsets: Vec<f64>,
     pub tempo: Option<Tempo>,
+    /// Beat grid tracked via Bellman-Viterbi dynamic programming over the multi-band SuperFlux
+    /// novelty curve (non-drifting on fractional-hop tempos such as 128 BPM).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beats: Vec<f64>,
+    /// Low-band (30–160 Hz) kick/bass drum transient times in seconds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kicks: Vec<f64>,
+    /// Mid-band (180–2500 Hz) snare/clap percussive transient times in seconds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snares: Vec<f64>,
 }
 
 fn index_entry(
@@ -89,7 +102,7 @@ fn index_entry(
         src,
         "media-index",
         &json!({
-            "version": 3,
+            "version": 4,
             "sceneThreshold": SCENE_THRESHOLD,
             "sceneWidth": SCENE_WIDTH,
             "pauseSeconds": PAUSE_SECONDS,
@@ -150,16 +163,16 @@ pub fn media_index(
     cache: &DerivativeCache,
     cancellation: &CancellationToken,
 ) -> Result<MediaIndex> {
-    let entry = index_entry(src, cache)?;
-    if entry.is_complete(&["index.json"]) {
-        return entry.read_json("index.json");
+    if let Some(cached) = cached_media_index(src, cache) {
+        return Ok(cached);
     }
+    let entry = index_entry(src, cache)?;
     let source = src.to_string_lossy();
     let probe = info(&source)?;
     let has_video = probe.width.is_some();
     let has_audio = probe.has_audio == Some(true);
     let scenes = entry.path(SCENES);
-    let envelope = entry.path(ENVELOPE);
+    let audio_pcm = entry.path(AUDIO_PCM);
     let mut graph = Vec::new();
     let mut outputs = Vec::new();
     if has_video {
@@ -171,17 +184,14 @@ pub fn media_index(
         outputs.extend(["-map", "[v]", "-f", "null", "-"]);
     }
     if has_audio {
-        let hop = (f64::from(SAMPLE_RATE) * HOP_SECONDS).round() as u32;
         graph.push(format!(
-            "[0:a:0]aresample={SAMPLE_RATE},aformat=sample_fmts=flt:channel_layouts=mono,\
-             asetnsamples=n={hop}:p=0,astats=metadata=1:reset=1,\
-             ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:file={ENVELOPE}[a]"
+            "[0:a:0]aresample={SAMPLE_RATE},aformat=sample_fmts=flt:channel_layouts=mono[a]"
         ));
-        outputs.extend(["-map", "[a]", "-f", "null", "-"]);
+        outputs.extend(["-map", "[a]", "-f", "f32le", "-c:a", "pcm_f32le", AUDIO_PCM]);
     }
     let mut index = MediaIndex::default();
     if !graph.is_empty() {
-        // FFmpeg writes the metadata files into the entry, named plainly so
+        // FFmpeg writes the scratch files into the entry, named plainly so
         // no path needs escaping inside the filter graph.
         let mut command = crate::process::ffmpeg::hidden_command(resolve_ffmpeg_bin());
         command
@@ -206,19 +216,29 @@ pub fn media_index(
                 .collect();
         }
         if has_audio {
-            let levels = parse_envelope(&fs::read_to_string(&envelope)?);
+            let raw = fs::read(&audio_pcm)?;
+            let samples: Vec<f32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            let analysis = analyze_pcm(&samples, SAMPLE_RATE);
             // Pauses are read from the levels as they are kept, so that
             // whoever reads them later finds the same ones.
-            let stored: Vec<u8> = levels.iter().copied().map(kept).collect();
+            let stored: Vec<u8> = analysis.levels.iter().copied().map(kept).collect();
             index.pauses = sound(&stored).quiet(PAUSE_SECONDS);
             fs::write(entry.path(LEVELS), &stored)?;
-            index.peaks = peaks(&levels);
-            index.onsets = onsets(&levels);
-            index.tempo = tempo(&levels, index.onsets.len());
+            index.peaks = peaks(&analysis.levels);
+            index.onsets = analysis.onsets;
+            index.tempo = analysis.tempo;
+            index.beats = analysis.beats;
+            index.kicks = analysis.kicks;
+            index.snares = analysis.snares;
         }
         // FFmpeg's scratch, read above: one left only takes room in the entry.
         let _ = fs::remove_file(&scenes);
-        let _ = fs::remove_file(&envelope);
+        let _ = fs::remove_file(&audio_pcm);
     }
     entry.write_json("index.json", &index)?;
     entry.mark_complete(&["index.json"])?;
@@ -331,18 +351,384 @@ fn frames_with(
     Ok(())
 }
 
-/// One loudness per hop, in dBFS, from `ametadata` print output.
-fn parse_envelope(text: &str) -> Vec<f64> {
-    text.lines()
-        .filter_map(|line| line.strip_prefix("lavfi.astats.Overall.RMS_level="))
-        .map(|value| {
-            value
-                .trim()
-                .parse::<f64>()
-                .unwrap_or(FLOOR_DB)
-                .max(FLOOR_DB)
+/// Spectral + broadband audio rhythm analysis extracted from mono PCM.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PcmAnalysis {
+    pub levels: Vec<f64>,
+    pub onsets: Vec<f64>,
+    pub beats: Vec<f64>,
+    pub kicks: Vec<f64>,
+    pub snares: Vec<f64>,
+    pub tempo: Option<Tempo>,
+}
+
+/// Analyze mono PCM at `sample_rate` Hz (typically 16 kHz) in one pass:
+/// 1. Exact 10ms RMS loudness envelope (for speech pauses & peaks).
+/// 2. 512-point Hann STFT with log-magnitude compression `ln(1 + gamma * |X|)` (invariant to
+///    broadband mastering compression/limiting) and Böck & Widmer SuperFlux maximum-filtered
+///    spectral novelty split across 3 drum bands: kick (31–156 Hz), snare (187–2500 Hz), and
+///    hi-hat (3500–8000 Hz).
+/// 3. Continuous-period tempogram with octave prior + Ellis (2007) Bellman-Viterbi DP beat tracker
+///    (eliminating integer-hop comb phase drift on fractional-hop BPMs such as 128 BPM).
+pub(crate) fn analyze_pcm(samples: &[f32], sample_rate: u32) -> PcmAnalysis {
+    let hop = ((f64::from(sample_rate) * HOP_SECONDS).round() as usize).max(1);
+    let n_hops = samples.len() / hop;
+    if n_hops == 0 {
+        return PcmAnalysis::default();
+    }
+
+    // 1) Exact 10ms RMS envelope in dBFS.
+    let mut levels = Vec::with_capacity(n_hops);
+    for h in 0..n_hops {
+        let slice = &samples[h * hop..(h + 1) * hop];
+        let sq: f64 = slice
+            .iter()
+            .map(|&s| {
+                let v = f64::from(s);
+                v * v
+            })
+            .sum();
+        let rms = (sq / slice.len() as f64).sqrt();
+        let db = if rms > 1e-10 {
+            (20.0 * rms.log10()).max(FLOOR_DB)
+        } else {
+            FLOOR_DB
+        };
+        levels.push(db);
+    }
+
+    // 2) 512-pt Hann STFT -> log-compressed magnitude -> 3-band SuperFlux.
+    const FFT_N: usize = 512;
+    const BINS: usize = FFT_N / 2 + 1;
+    const LOG_GAMMA: f64 = 100.0;
+    let hann: [f64; FFT_N] = std::array::from_fn(|i| {
+        0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / (FFT_N - 1) as f64).cos())
+    });
+    let mut prev2 = vec![0.0f64; BINS];
+    let mut prev1 = vec![0.0f64; BINS];
+    let mut cur_mag = vec![0.0f64; BINS];
+    let mut re = [0.0f64; FFT_N];
+    let mut im = [0.0f64; FFT_N];
+
+    let bin_hz = f64::from(sample_rate) / FFT_N as f64;
+    let bin_of = |hz: f64| ((hz / bin_hz).round() as usize).clamp(1, BINS - 1);
+    let (kick_lo, kick_hi) = (bin_of(30.0), bin_of(160.0));
+    let (snare_lo, snare_hi) = (bin_of(180.0), bin_of(2500.0));
+    let (hat_lo, hat_hi) = (bin_of(3500.0), bin_of(7900.0));
+
+    let mut kick_flux = vec![0.0f64; n_hops];
+    let mut snare_flux = vec![0.0f64; n_hops];
+    let mut hat_flux = vec![0.0f64; n_hops];
+    let mut combined_flux = vec![0.0f64; n_hops];
+    let mut beat_osf = vec![0.0f64; n_hops];
+
+    for h in 0..n_hops {
+        let center = h * hop + hop / 2;
+        let half = FFT_N / 2;
+        for i in 0..FFT_N {
+            let s = if center + i >= half && center + i - half < samples.len() {
+                f64::from(samples[center + i - half])
+            } else {
+                0.0
+            };
+            re[i] = s * hann[i];
+            im[i] = 0.0;
+        }
+        fft_radix2(&mut re, &mut im);
+        for k in 0..BINS {
+            let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() / (FFT_N as f64 * 0.5);
+            cur_mag[k] = (1.0 + LOG_GAMMA * mag).ln();
+        }
+        // SuperFlux lag mu = 2 hops (20 ms) with 3-bin spectral max filter (vibrato immune).
+        // At h < 2, compare against silence (0.0) so an immediate beat at t = 0 registers cleanly.
+        let mut kf = 0.0;
+        let mut sf = 0.0;
+        let mut hf = 0.0;
+        for k in 1..BINS {
+            let ref_max = if h < 2 {
+                0.0
+            } else {
+                let km = k.saturating_sub(1);
+                let kp = (k + 1).min(BINS - 1);
+                prev2[km].max(prev2[k]).max(prev2[kp])
+            };
+            let diff = (cur_mag[k] - ref_max).max(0.0);
+            if (kick_lo..=kick_hi).contains(&k) {
+                kf += diff;
+            } else if (snare_lo..=snare_hi).contains(&k) {
+                sf += diff;
+            } else if (hat_lo..=hat_hi).contains(&k) {
+                hf += diff;
+            }
+        }
+        let kf_n = kf / (kick_hi - kick_lo + 1) as f64;
+        let sf_n = sf / (snare_hi - snare_lo + 1) as f64;
+        let hf_n = hf / (hat_hi - hat_lo + 1) as f64;
+        kick_flux[h] = kf_n;
+        snare_flux[h] = sf_n;
+        hat_flux[h] = hf_n;
+        combined_flux[h] = 1.6 * kf_n + 1.0 * sf_n + 0.5 * hf_n;
+        beat_osf[h] = 1.9 * kf_n + 1.0 * sf_n + 0.25 * hf_n;
+
+        std::mem::swap(&mut prev2, &mut prev1);
+        prev1.copy_from_slice(&cur_mag);
+    }
+
+    let kicks = pick_flux_peaks(&kick_flux, &levels, 0.18, 0.12, 1.35);
+    let snares = pick_flux_peaks(&snare_flux, &levels, 0.18, 0.08, 1.40);
+    let mut spectral_onsets =
+        pick_flux_peaks(&combined_flux, &levels, ONSET_SPACING_SECONDS, 0.12, 1.30);
+
+    // Merge broadband RMS onsets when spectral flux is sparse (e.g. pure DC/click test signals).
+    if spectral_onsets.len() < 2 {
+        let rms_onsets = onsets(&levels);
+        if rms_onsets.len() > spectral_onsets.len() {
+            spectral_onsets = rms_onsets;
+        }
+    }
+
+    // 3) Continuous-period tempogram + Ellis Bellman-Viterbi DP beat tracking, with broadband
+    //    envelope fallback for simple impulsive click tracks.
+    let (mut tempo_est, beats) = track_beats_dp(&beat_osf, spectral_onsets.len());
+    if tempo_est.is_none() {
+        tempo_est = tempo(&levels, spectral_onsets.len());
+    }
+
+    PcmAnalysis {
+        levels,
+        onsets: spectral_onsets,
+        beats,
+        kicks,
+        snares,
+        tempo: tempo_est,
+    }
+}
+
+/// In-place iterative radix-2 Cooley-Tukey FFT (`N` must be a power of two).
+fn fft_radix2<const N: usize>(re: &mut [f64; N], im: &mut [f64; N]) {
+    let mut j = 0usize;
+    for i in 1..N {
+        let mut bit = N >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    while len <= N {
+        let ang = -2.0 * std::f64::consts::PI / len as f64;
+        let (wlen_im, wlen_re) = ang.sin_cos();
+        let half = len / 2;
+        for start in (0..N).step_by(len) {
+            let (mut wr, mut wi) = (1.0f64, 0.0f64);
+            for k in 0..half {
+                let u = start + k;
+                let v = u + half;
+                let tr = re[v] * wr - im[v] * wi;
+                let ti = re[v] * wi + im[v] * wr;
+                re[v] = re[u] - tr;
+                im[v] = im[u] - ti;
+                re[u] += tr;
+                im[u] += ti;
+                let next_wr = wr * wlen_re - wi * wlen_im;
+                wi = wr * wlen_im + wi * wlen_re;
+                wr = next_wr;
+            }
+        }
+        len <<= 1;
+    }
+}
+
+/// Adaptive local-mean + median peak picker on a spectral flux curve.
+fn pick_flux_peaks(
+    flux: &[f64],
+    levels: &[f64],
+    min_spacing_s: f64,
+    abs_floor: f64,
+    local_ratio: f64,
+) -> Vec<f64> {
+    if flux.is_empty() {
+        return Vec::new();
+    }
+    let spacing = hops(min_spacing_s);
+    let win = hops(0.25).max(5);
+    let mut out: Vec<usize> = Vec::new();
+    let mut window = Vec::with_capacity(2 * win + 1);
+    for i in 0..flux.len() {
+        let v = flux[i];
+        if v < abs_floor || levels[i] < ONSET_FLOOR_DB {
+            continue;
+        }
+        let local_max = flux[i.saturating_sub(2)..(i + 3).min(flux.len())]
+            .iter()
+            .all(|&x| x <= v);
+        if !local_max {
+            continue;
+        }
+        let lo = i.saturating_sub(win);
+        let hi = (i + win + 1).min(flux.len());
+        window.clear();
+        window.extend_from_slice(&flux[lo..hi]);
+        window.sort_by(f64::total_cmp);
+        let median = window[window.len() / 2];
+        let mean = window.iter().sum::<f64>() / window.len() as f64;
+        let thresh = (median * local_ratio + abs_floor * 0.5).max(mean * 1.15);
+        if v >= thresh && out.last().is_none_or(|&last| i - last >= spacing) {
+            out.push(i);
+        }
+    }
+    out.into_iter().map(at).collect()
+}
+
+/// Estimate continuous beat period (60..=200 BPM) via weighted autocorrelation with perceptual
+/// octave prior, then recover exact non-drifting beat times using Ellis (2007) Bellman-Viterbi DP.
+fn track_beats_dp(osf: &[f64], onset_count: usize) -> (Option<Tempo>, Vec<f64>) {
+    let (shortest, longest) = (hops(60.0 / MAX_BPM), hops(60.0 / MIN_BPM));
+    if onset_count < MIN_TEMPO_ONSETS || osf.len() <= longest + 2 {
+        return (None, Vec::new());
+    }
+    let mean = osf.iter().sum::<f64>() / osf.len() as f64;
+    let centered: Vec<f64> = osf.iter().map(|&v| v - mean).collect();
+    let corr = |lag: usize| -> f64 {
+        if lag >= centered.len() {
+            return 0.0;
+        }
+        let n = (centered.len() - lag) as f64;
+        centered
+            .iter()
+            .zip(&centered[lag..])
+            .map(|(a, b)| a * b)
+            .sum::<f64>()
+            / n
+    };
+    let energy = corr(0);
+    if energy <= 1e-12 {
+        return (None, Vec::new());
+    }
+
+    // Raw autocorrelation and octave-disambiguated comb score (gentle perceptual prior at 120 BPM).
+    let raw: Vec<f64> = (shortest - 1..=longest + 1)
+        .map(|l| corr(l) / energy)
+        .collect();
+    let comb: Vec<f64> = (shortest - 1..=longest + 1)
+        .enumerate()
+        .map(|(idx, lag)| {
+            let bpm = 60.0 / (lag as f64 * HOP_SECONDS);
+            let prior = (-0.5 * ((bpm / 120.0).log2() / 0.75).powi(2)).exp();
+            let r1 = raw[idx].max(0.0);
+            let r2 = (corr(lag * 2) / energy).max(0.0);
+            (r1 + 0.45 * r2) * (0.75 + 0.25 * prior)
         })
-        .collect()
+        .collect();
+
+    let Some(best) = (1..comb.len() - 1).max_by(|a, b| comb[*a].total_cmp(&comb[*b])) else {
+        return (None, Vec::new());
+    };
+    let confidence = raw[best].clamp(0.0, 1.0);
+    if confidence < MIN_TEMPO_CONFIDENCE {
+        return (None, Vec::new());
+    }
+
+    // Sub-hop parabolic refinement on raw autocorrelation around `best`.
+    let (before, here, after) = (raw[best - 1], raw[best], raw[best + 1]);
+    let curvature = before - 2.0 * here + after;
+    let shift = if curvature < -1e-12 {
+        (0.5 * (before - after) / curvature).clamp(-0.5, 0.5)
+    } else {
+        0.0
+    };
+    let period = (best + shortest - 1) as f64 + shift;
+    let bpm = (60.0 / (period * HOP_SECONDS) * 10.0).round() / 10.0;
+
+    // Normalize OSF to [0, ~1] for Ellis DP transition penalty balance.
+    let max_osf = osf.iter().copied().fold(0.0f64, f64::max).max(1e-9);
+    let norm_osf: Vec<f64> = osf.iter().map(|&v| v / max_osf).collect();
+
+    // Bellman-Viterbi DP beat tracking:
+    //   C*(t) = norm_osf[t] + max_{tau in [0.5*T, 2.0*T]} [ C*(t - tau) - lambda * (ln(tau / T))^2 ]
+    let n = norm_osf.len();
+    let tau_min = (period * 0.5).floor().max(1.0) as usize;
+    let tau_max = (period * 2.0).ceil().min((n - 1) as f64) as usize;
+    let lambda = 6.0;
+    let mut score = vec![0.0f64; n];
+    let mut prev = vec![usize::MAX; n];
+
+    for t in 0..n {
+        let mut best_prev_score = 0.0f64;
+        let mut best_prev = usize::MAX;
+        if t >= tau_min {
+            let max_tau = tau_max.min(t);
+            for tau in tau_min..=max_tau {
+                let ratio = (tau as f64 / period).ln();
+                let cand = score[t - tau] - lambda * ratio * ratio;
+                if best_prev == usize::MAX || cand > best_prev_score {
+                    best_prev_score = cand;
+                    best_prev = t - tau;
+                }
+            }
+        }
+        score[t] = norm_osf[t] + best_prev_score.max(0.0);
+        if best_prev_score > 0.0 {
+            prev[t] = best_prev;
+        }
+    }
+
+    // Backtrack from best beat within the last `1.5 * period` hops.
+    let tail_start = n.saturating_sub((period * 1.5).ceil() as usize);
+    let mut cur = (tail_start..n)
+        .max_by(|a, b| score[*a].total_cmp(&score[*b]))
+        .unwrap_or(n - 1);
+    let mut beat_hops = Vec::new();
+    while cur != usize::MAX {
+        beat_hops.push(cur);
+        cur = prev[cur];
+    }
+    beat_hops.reverse();
+    let beats: Vec<f64> = beat_hops.into_iter().map(at).collect();
+    let first = beats
+        .first()
+        .copied()
+        .unwrap_or_else(|| continuous_phase_first(osf, period));
+
+    (
+        Some(Tempo {
+            bpm,
+            first,
+            confidence: (confidence * 100.0).round() / 100.0,
+        }),
+        beats,
+    )
+}
+
+/// Exact continuous-phase first beat (summing `curve[round(phi + k * period)]` so non-integer-hop
+/// tempos like 128 BPM = 46.875 hops never drift out of phase).
+fn continuous_phase_first(curve: &[f64], period: f64) -> f64 {
+    let steps = (period.ceil() as usize).max(1);
+    let mut best_phi = 0.0;
+    let mut best_sum = -1.0;
+    for s in 0..steps {
+        let phi = s as f64;
+        let mut sum = 0.0;
+        let mut k = 0usize;
+        loop {
+            let idx = (phi + k as f64 * period).round() as usize;
+            if idx >= curve.len() {
+                break;
+            }
+            sum += curve[idx];
+            k += 1;
+        }
+        if sum > best_sum {
+            best_sum = sum;
+            best_phi = phi;
+        }
+    }
+    (best_phi * HOP_SECONDS * 1000.0).round() / 1000.0
 }
 
 fn hops(seconds: f64) -> usize {
@@ -468,16 +854,10 @@ fn tempo(levels: &[f64], onsets: usize) -> Option<Tempo> {
         0.0
     };
     let period = (best + shortest - 1) as f64 + shift;
-    let lag = period.round() as usize;
-    let first = (0..lag)
-        .max_by(|a, b| {
-            let strength = |offset: usize| rise.iter().skip(offset).step_by(lag).sum::<f64>();
-            strength(*a).total_cmp(&strength(*b))
-        })
-        .unwrap_or(0);
+    let first = continuous_phase_first(&rise, period);
     Some(Tempo {
         bpm: (60.0 / (period * HOP_SECONDS) * 10.0).round() / 10.0,
-        first: at(first),
+        first,
         confidence: (confidence * 100.0).round() / 100.0,
     })
 }
@@ -541,5 +921,91 @@ mod tests {
         let tempo = tempo(&levels, found.len()).unwrap();
         assert!((tempo.bpm - 120.0).abs() < 1.0, "{tempo:?}");
         assert!(tempo.first < 0.02, "{tempo:?}");
+    }
+
+    #[test]
+    fn spectral_flux_and_dp_tracker_detect_128bpm_beats_under_loud_compression() {
+        // Synthesize 4 seconds of 16 kHz loudly compressed EDM: constant loud synth chord bed
+        // (zero quiet pauses, broadband RMS variance < 2 dB) + 128 BPM kick/snare/hi-hat + tanh limiter.
+        let sr_u32 = 16_000u32;
+        let sr = sr_u32 as f64;
+        let duration = 4.0f64;
+        let n = (sr * duration) as usize;
+        let beat_period = 60.0 / 128.0;
+        let mut samples = Vec::with_capacity(n);
+        let mut lcg = 0x1234_5678_9abc_def0u64;
+        for i in 0..n {
+            let t = i as f64 / sr;
+            // Constant loud supersaw-like chord bed (220, 277.18, 329.63, 440 Hz).
+            let pad = 0.24 * (std::f64::consts::TAU * 220.0 * t).sin()
+                + 0.22 * (std::f64::consts::TAU * 277.18 * t).sin()
+                + 0.20 * (std::f64::consts::TAU * 329.63 * t).sin()
+                + 0.16 * (std::f64::consts::TAU * 440.0 * t).sin();
+
+            // Kick on every beat (pitch-swept 130 Hz -> 48 Hz sine burst).
+            let bt = t % beat_period;
+            let kick = if bt < 0.14 {
+                let env = (-bt * 24.0).exp();
+                let phase = std::f64::consts::TAU
+                    * (48.0 * bt + (82.0 / 35.0) * (1.0 - (-35.0 * bt).exp()));
+                1.1 * env * phase.sin()
+            } else {
+                0.0
+            };
+
+            // Snare on beats 2 & 4 (band-limited deterministic noise + 220 Hz body).
+            let beat_idx = (t / beat_period).floor() as usize;
+            let snare = if beat_idx % 2 == 1 && bt < 0.10 {
+                lcg = lcg
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let white = ((lcg >> 33) as f64 / (1u64 << 31) as f64) * 2.0 - 1.0;
+                0.85 * (-bt * 32.0).exp() * white
+            } else {
+                0.0
+            };
+
+            // Soft-clip / brickwall limiter mimicking mastered TikTok/EDM loudness.
+            let mixed = ((pad + kick + snare) * 2.4).tanh();
+            samples.push(mixed as f32);
+        }
+
+        let res = analyze_pcm(&samples, sr_u32);
+        // Old RMS-only detector fails completely here (finds <= 1 onset and tempo == None).
+        assert!(
+            onsets(&res.levels).len() <= 2,
+            "fixture must defeat legacy RMS-only onset detector, got {:?}",
+            onsets(&res.levels)
+        );
+        let tempo = res
+            .tempo
+            .expect("spectral flux + DP must lock 128 BPM under compression");
+        assert!(
+            (tempo.bpm - 128.0).abs() <= 1.5,
+            "expected ~128 BPM, got {tempo:?}"
+        );
+        assert!(
+            res.beats.len() >= 7 && res.beats.len() <= 10,
+            "expected ~8-9 beats in 4s at 128 BPM, got {:?}",
+            res.beats
+        );
+        assert!(
+            res.kicks.len() >= 7,
+            "expected low-band kicks detected, got {:?}",
+            res.kicks
+        );
+        assert!(
+            res.snares.len() >= 3,
+            "expected mid-band snares detected, got {:?}",
+            res.snares
+        );
+        // Verify beat phase does not drift cumulatively over the 4s window.
+        for &b in &res.beats {
+            let nearest = (b / beat_period).round() * beat_period;
+            assert!(
+                (b - nearest).abs() <= 0.04,
+                "beat {b:.3}s drifted from 128 BPM grid (nearest {nearest:.3}s)"
+            );
+        }
     }
 }

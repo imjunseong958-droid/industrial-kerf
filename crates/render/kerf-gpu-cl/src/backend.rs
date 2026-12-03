@@ -193,13 +193,28 @@ impl std::fmt::Debug for Held {
 
 impl Held {
     fn new(shared: &Shared, bytes: usize) -> Option<Arc<Self>> {
-        match lock(&shared.cl).memory(bytes) {
+        Self::alloc(shared, bytes, true)
+    }
+
+    fn new_uninitialized(shared: &Shared, bytes: usize) -> Option<Arc<Self>> {
+        Self::alloc(shared, bytes, false)
+    }
+
+    fn alloc(shared: &Shared, bytes: usize, zero_fill: bool) -> Option<Arc<Self>> {
+        let cl = lock(&shared.cl);
+        let res = if zero_fill {
+            cl.memory(bytes)
+        } else {
+            cl.memory_uninitialized(bytes)
+        };
+        match res {
             Ok(memory) => Some(Arc::new(Self {
                 memory: Mutex::new(memory),
                 bytes,
                 last_write_submission: AtomicU64::new(0),
             })),
             Err(why) => {
+                drop(cl);
                 shared.report(format!("no memory for {bytes} bytes: {why}"));
                 None
             }
@@ -428,8 +443,13 @@ impl DeviceInterface for Device {
     }
 
     fn create_buffer(&self, desc: &wgpu::BufferDescriptor<'_>) -> DispatchBuffer {
+        let held = if desc.mapped_at_creation {
+            Held::new_uninitialized(&self.shared, desc.size as usize)
+        } else {
+            Held::new(&self.shared, desc.size as usize)
+        };
         DispatchBuffer::custom(Buffer(Arc::new(BufferInner {
-            held: Held::new(&self.shared, desc.size as usize),
+            held,
             shared: self.shared.clone(),
             mapped: Mutex::new(desc.mapped_at_creation.then_some(Mapped::ToWrite)),
             read_scratch: Mutex::new(None),

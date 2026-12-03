@@ -2001,17 +2001,26 @@ fn apply(clip: &mut Clip, parts: Parts, at: usize, catalog: &Catalog) -> Result<
     Ok(())
 }
 
-/// The clip's own value and a look's, added or multiplied; `None` where one is an expression and
-/// the other keyframes, which no parameter can hold together.
+/// The clip's own value and a look's, added or multiplied; composes expressions with
+/// keyframes by lowering the keyframe curve into an exact expression AST.
 fn mix(own: &Param, look: &Param, multiply: bool) -> Option<Param> {
+    let op_char = if multiply { '*' } else { '+' };
     let op = |a: f64, b: f64| if multiply { a * b } else { a + b };
     let number = |v: &Value| v.as_number().unwrap_or(0.0);
     Some(match (own, look) {
         (Param::Expr(expression), Param::Static(by))
         | (Param::Static(by), Param::Expr(expression)) => {
-            Param::Expr(expression.with(if multiply { '*' } else { '+' }, number(by)))
+            Param::Expr(expression.with(op_char, number(by)))
         }
-        (Param::Expr(_), _) | (_, Param::Expr(_)) => return None,
+        (Param::Expr(expression), Param::Animated(keys)) => {
+            let curve = crate::expr::Expression::from_keyframes(keys)?;
+            Param::Expr(expression.combine(op_char, &curve))
+        }
+        (Param::Animated(keys), Param::Expr(expression)) => {
+            let curve = crate::expr::Expression::from_keyframes(keys)?;
+            Param::Expr(curve.combine(op_char, expression))
+        }
+        (Param::Expr(a), Param::Expr(b)) => Param::Expr(a.combine(op_char, b)),
         (Param::Static(a), Param::Static(b)) => {
             Param::Static(Value::Number(op(number(a), number(b))))
         }
@@ -2711,6 +2720,68 @@ mod tests {
         ] {
             let message = look(line).map(|_| ()).unwrap_err().message;
             assert_eq!(message, error, "{line}");
+        }
+    }
+
+    #[test]
+    fn clip_look_composes_over_expression_driven_properties() {
+        use crate::expr::Expression;
+        let catalog = Catalog::bundled();
+        let rate = Rate::FPS_24;
+        let base_x = Expression::parse("sin(t*4)*0.2").unwrap();
+        let solid = Content::Generator {
+            fx: Id::new("solid").unwrap(),
+            version: 1,
+            params: Params::new(),
+        };
+        let mut clip = Clip::new(Id::new("c1").unwrap(), solid, Time::ZERO, rate.time_of(48));
+        clip.props.insert("x".into(), Param::Expr(base_x.clone()));
+        clip.effects.push(Effect {
+            fx: Id::new("look.shake").unwrap(),
+            version: 1,
+            enabled: true,
+            params: [
+                ("intensity".into(), Param::Static(Value::Number(0.5))),
+                ("hit".into(), Param::Static(Value::Number(0.5))),
+            ]
+            .into(),
+        });
+        let mut track = crate::Track::new(Id::new("V1").unwrap(), crate::TrackKind::Video);
+        track.clips.push(clip.clone());
+        let mut project = Project::new("p");
+        project.sequences.push(crate::Sequence {
+            buses: Vec::new(),
+            id: Id::new("s1").unwrap(),
+            name: "s1".into(),
+            rate,
+            drop_frame: false,
+            width: 320,
+            height: 180,
+            sample_rate: 48_000,
+            color: Default::default(),
+            start: Time::ZERO,
+            tracks: vec![track],
+            markers: Vec::new(),
+        });
+
+        // Reference: same look applied over static x=0 gives pure shake offset.
+        let mut ref_project = project.clone();
+        ref_project.sequences[0].tracks[0].clips[0]
+            .props
+            .remove("x");
+        let ref_expanded = expand(&ref_project, catalog).unwrap();
+        let expanded = expand(&project, catalog).expect("look composes over Expr");
+        let got_x = &expanded.sequences[0].tracks[0].clips[0].props["x"];
+        let shake_x = &ref_expanded.sequences[0].tracks[0].clips[0].props["x"];
+        assert!(matches!(got_x, Param::Expr(_)), "expected composed Expr");
+        for f in [0, 6, 12, 14, 18, 30] {
+            let t = rate.time_of(f);
+            let actual = got_x.value_at(t).as_number().unwrap();
+            let expected = base_x.value_at(t) + shake_x.value_at(t).as_number().unwrap();
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "frame {f}: actual={actual} expected={expected}"
+            );
         }
     }
 }

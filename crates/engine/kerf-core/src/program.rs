@@ -724,28 +724,31 @@ pub fn sound_filters(
     // that could not be keeps the length it should have, at its speed as one number.
     filters.extend(atempo_filters(speed.average(clip.duration)));
     let local = clip_time("t", portion.offset(clip));
-    no_expressions(clip, "sound plays")?;
-    match param(catalog, clip, Domain::Audio, "gain") {
-        Param::Static(Value::Number(gain)) if gain != 0.0 => {
-            filters.push(format!("volume={}dB", fmt(gain)));
-        }
-        gain @ Param::Animated(_) => filters.push(format!(
-            "volume='pow(10,({})/20)':eval=frame",
-            expression(&gain, &local)
-        )),
-        _ => {}
+    // Audio effects are still static-only, while clip `gain` and `pan` accept expressions too.
+    if let Some((name, _)) = clip
+        .props
+        .iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "gain" | "pan"))
+        .chain(clip.effects.iter().flat_map(|effect| effect.params.iter()))
+        .find(|(_, param)| matches!(param, Param::Expr(_)))
+    {
+        return Err(ProgramError::unsupported(
+            &clip.id,
+            format!("`{name}` as an expression: sound plays numbers and keyframes"),
+        ));
     }
-    match param(catalog, clip, Domain::Audio, "pan") {
-        Param::Static(Value::Number(pan)) if pan != 0.0 => filters.push(format!(
-            "pan=stereo|c0={}*c0|c1={}*c1",
-            fmt((1.0 - pan).min(1.0)),
-            fmt((1.0 + pan).min(1.0))
-        )),
-        Param::Animated(_) => {
-            return Err(ProgramError::unsupported(&clip.id, "animated pan"));
-        }
-        _ => {}
-    }
+    push_gain_filter(
+        &clip.id,
+        &param(catalog, clip, Domain::Audio, "gain"),
+        &local,
+        &mut filters,
+    )?;
+    push_pan_filter(
+        &clip.id,
+        &param(catalog, clip, Domain::Audio, "pan"),
+        &local,
+        &mut filters,
+    )?;
     filters.extend(audio_effects(catalog, clip)?);
     for (direction, fade) in [("in", fade_in), ("out", fade_out)] {
         let Some(Crossfade {
@@ -812,37 +815,68 @@ pub fn bus_filters(catalog: &Catalog, bus: &kerf_model::Bus, from: Time) -> Resu
             )
         })
     };
-    if let Some(name) = ["gain", "pan"]
-        .into_iter()
-        .find(|name| matches!(number(name), Param::Expr(_)))
-    {
-        return Err(ProgramError::unsupported(
-            &bus.id,
-            format!("`{name}` as an expression: sound plays numbers and, on gain, keyframes"),
-        ));
-    }
-    match number("gain") {
-        Param::Static(Value::Number(gain)) if gain != 0.0 => {
-            filters.push(format!("volume={}dB", fmt(gain)));
+    push_gain_filter(&bus.id, &number("gain"), &local, &mut filters)?;
+    push_pan_filter(&bus.id, &number("pan"), &local, &mut filters)?;
+    Ok(filters.join(","))
+}
+
+fn push_gain_filter(
+    owner: &Id,
+    gain: &Param,
+    local: &str,
+    filters: &mut Vec<String>,
+) -> Result<()> {
+    match gain {
+        Param::Static(Value::Number(db)) if *db != 0.0 => {
+            filters.push(format!("volume={}dB", fmt(*db)));
         }
-        gain @ Param::Animated(_) => filters.push(format!(
+        Param::Animated(_) => filters.push(format!(
             "volume='pow(10,({})/20)':eval=frame",
-            expression(&gain, &local)
+            expression(gain, local)
         )),
+        Param::Expr(expr) => {
+            let ff = expr.to_ffmpeg(local).ok_or_else(|| {
+                ProgramError::unsupported(
+                    owner,
+                    "`gain` expression using `noise`: sound expressions do not support `noise`",
+                )
+            })?;
+            filters.push(format!("volume='pow(10,({ff})/20)':eval=frame"));
+        }
         _ => {}
     }
-    match number("pan") {
-        Param::Static(Value::Number(pan)) if pan != 0.0 => filters.push(format!(
+    Ok(())
+}
+
+fn push_pan_filter(owner: &Id, pan: &Param, local: &str, filters: &mut Vec<String>) -> Result<()> {
+    match pan {
+        Param::Static(Value::Number(p)) if *p != 0.0 => filters.push(format!(
             "pan=stereo|c0={}*c0|c1={}*c1",
-            fmt((1.0 - pan).min(1.0)),
-            fmt((1.0 + pan).min(1.0))
+            fmt((1.0 - p).min(1.0)),
+            fmt((1.0 + p).min(1.0))
         )),
         Param::Animated(_) => {
-            return Err(ProgramError::unsupported(&bus.id, "animated pan"));
+            // Constant-power stereo pan law: L = cos((p+1)*pi/4), R = sin((p+1)*pi/4), p in [-1, 1].
+            let p = format!("clip(({}),-1,1)", expression(pan, local));
+            filters.push(format!(
+                "aeval='val(0)*cos(({p}+1)*PI/4)|val(1)*sin(({p}+1)*PI/4)':c=stereo"
+            ));
+        }
+        Param::Expr(expr) => {
+            let ff = expr.to_ffmpeg(local).ok_or_else(|| {
+                ProgramError::unsupported(
+                    owner,
+                    "`pan` expression using `noise`: sound expressions do not support `noise`",
+                )
+            })?;
+            let p = format!("clip(({ff}),-1,1)");
+            filters.push(format!(
+                "aeval='val(0)*cos(({p}+1)*PI/4)|val(1)*sin(({p}+1)*PI/4)':c=stereo"
+            ));
         }
         _ => {}
     }
-    Ok(filters.join(","))
+    Ok(())
 }
 
 fn audio_effects(catalog: &Catalog, clip: &Clip) -> Result<Vec<String>> {
@@ -1045,23 +1079,6 @@ fn curve_expression(curve: Bezier, u: &str) -> String {
     format!("({expr})")
 }
 
-/// Refuse `clip` when any of its properties or effect parameters is an expression, which only
-/// Kerf's compositor works out: `what` says who cannot.
-fn no_expressions(clip: &Clip, what: &str) -> Result<()> {
-    let named = clip
-        .props
-        .iter()
-        .chain(clip.effects.iter().flat_map(|effect| effect.params.iter()))
-        .find(|(_, param)| matches!(param, Param::Expr(_)));
-    match named {
-        Some((name, _)) => Err(ProgramError::unsupported(
-            &clip.id,
-            format!("`{name}` as an expression: {what} numbers and keyframes"),
-        )),
-        None => Ok(()),
-    }
-}
-
 /// A numeric parameter as an FFmpeg expression of clip time `tau`, with
 /// the same interpolation curves as `Param::value_at`.
 fn expression(param: &Param, tau: &str) -> String {
@@ -1151,5 +1168,67 @@ mod sound_effect_tests {
             "ffmpeg refused `{chain}`: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "verifies lowered audio expression gain and constant-power animated pan with real FFmpeg"
+    )]
+    fn audio_gain_expr_and_animated_constant_power_pan_lower_and_run_in_ffmpeg() {
+        let clip = clip_with(
+            "      set gain=(-4 + pulse(t, 128, 12) * (-6)) pan={0f:-0.8 12f:0.8:ease 24f:0:ease}\n",
+        );
+        let mut filters = Vec::new();
+        push_gain_filter(&clip.id, &clip.props["gain"], "t", &mut filters)
+            .expect("gain expr lowers");
+        push_pan_filter(&clip.id, &clip.props["pan"], "t", &mut filters)
+            .expect("animated pan lowers");
+        assert!(filters[0].contains("volume=") && filters[0].contains("eval=frame"));
+        assert!(filters[1].contains("aeval=") && filters[1].contains("cos("));
+
+        let chain = filters.join(",");
+        let run = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-nostdin", "-f", "lavfi", "-i"])
+            .arg("sine=frequency=440:sample_rate=48000:duration=0.3")
+            .args([
+                "-af",
+                &format!("aformat=channel_layouts=stereo,{chain}"),
+                "-f",
+                "null",
+                "-",
+            ])
+            .output();
+        let Ok(output) = run else {
+            eprintln!("skipped: ffmpeg is not on PATH");
+            return;
+        };
+        assert!(
+            output.status.success(),
+            "ffmpeg refused `{chain}`: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        // Expression pan also lowers, while unsupported `noise(...)` fails cleanly.
+        let expr_clip = clip_with("      set pan=(sin(t*pi)*0.5)\n");
+        let mut expr_filters = Vec::new();
+        push_pan_filter(
+            &expr_clip.id,
+            &expr_clip.props["pan"],
+            "t",
+            &mut expr_filters,
+        )
+        .expect("expr pan lowers");
+        assert!(expr_filters[0].contains("aeval="));
+
+        let noise_clip = clip_with("      set gain=(noise(t)*3)\n");
+        let mut noise_filters = Vec::new();
+        assert!(push_gain_filter(
+            &noise_clip.id,
+            &noise_clip.props["gain"],
+            "t",
+            &mut noise_filters
+        )
+        .is_err());
     }
 }

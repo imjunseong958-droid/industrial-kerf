@@ -270,6 +270,8 @@ impl Facts for Heard {
                 .map(|pair| (pair[0].end, pair[1].start))
                 .collect(),
             cuts: (1..100).map(|n| f64::from(n) * 3.1).collect(),
+            onsets: Vec::new(),
+            beats: Vec::new(),
         })
     }
 }

@@ -699,6 +699,16 @@ impl Clip {
                     tail_fx.params.insert(name.clone(), right);
                 }
             }
+            for (head_mask, tail_mask) in head.masks.iter_mut().zip(tail.masks.iter_mut()) {
+                let (left_shape, right_shape) = head_mask.shape.split(offset);
+                head_mask.shape = left_shape;
+                tail_mask.shape = right_shape;
+                for (name, param) in head_mask.params.iter_mut() {
+                    let (left, right) = param.split(offset);
+                    *param = left;
+                    tail_mask.params.insert(name.clone(), right);
+                }
+            }
             if let (
                 Content::Generator { params: head, .. },
                 Content::Generator { params: tail, .. },
@@ -840,6 +850,42 @@ impl MaskShape {
             }
             (None, None) => Cow::Owned(Self::Rect([0.0; 4])),
         }
+    }
+
+    /// Split a moving mask outline at clip-relative `at`, inserting the evaluated outline at the
+    /// cut on both sides (splitting cubic/named easings via De Casteljau just as `Param::split`).
+    pub fn split(&self, at: Time) -> (Self, Self) {
+        let Self::Moving(keys) = self else {
+            return (self.clone(), self.clone());
+        };
+        let value = self.at(at).into_owned();
+        let before = keys.iter().rev().find(|key| key.at <= at);
+        let after = keys.iter().find(|key| key.at > at);
+        let interp = before.map_or(Interp::Linear, |key| key.interp);
+        let cut = match (before, after, interp.as_curve()) {
+            (Some(left), Some(right), Some(curve)) if left.at < at => {
+                let span = (right.at - left.at).flicks() as f64;
+                curve.split((at - left.at).flicks() as f64 / span)
+            }
+            _ => None,
+        };
+        let boundary = |at, interp| OutlineKey {
+            at,
+            shape: value.clone(),
+            interp,
+        };
+        let mut left: Vec<_> = keys.iter().filter(|key| key.at < at).cloned().collect();
+        if let (Some((head, _)), Some(last)) = (cut, left.last_mut()) {
+            last.interp = Interp::Bezier(head);
+        }
+        left.push(boundary(at, interp));
+        let interp = cut.map_or(interp, |(_, tail)| Interp::Bezier(tail));
+        let mut right = vec![boundary(Time::ZERO, interp)];
+        right.extend(keys.iter().filter(|key| key.at > at).map(|key| OutlineKey {
+            at: key.at - at,
+            ..key.clone()
+        }));
+        (Self::Moving(left), Self::Moving(right))
     }
 
     /// Whether it encloses something: an open outline only gives effects a path.
@@ -1399,6 +1445,74 @@ mod tests {
         assert_eq!(
             reverse_tail.source_range(),
             Some((frames(100), frames(136)))
+        );
+    }
+
+    #[test]
+    fn split_preserves_animated_mask_shape_and_params_across_cut() {
+        let mut head = media_clip("1");
+        let mut mask_params = Params::new();
+        mask_params.insert(
+            "feather".into(),
+            Param::Animated(vec![
+                Keyframe {
+                    at: frames(0),
+                    value: Value::Number(0.0),
+                    interp: Interp::Linear,
+                },
+                Keyframe {
+                    at: frames(48),
+                    value: Value::Number(24.0),
+                    interp: Interp::Linear,
+                },
+            ]),
+        );
+        head.masks.push(Mask {
+            name: Id::new("m1").unwrap(),
+            shape: MaskShape::Moving(vec![
+                OutlineKey {
+                    at: frames(0),
+                    shape: MaskShape::Rect([0.0, 0.0, 0.5, 0.5]),
+                    interp: Interp::Linear,
+                },
+                OutlineKey {
+                    at: frames(48),
+                    shape: MaskShape::Rect([0.5, 0.5, 1.0, 1.0]),
+                    interp: Interp::Linear,
+                },
+            ]),
+            mode: MaskMode::Add,
+            inverted: false,
+            params: mask_params,
+        });
+
+        let original_shape_mid = head.masks[0].shape.at(frames(12)).into_owned();
+        let original_shape_late = head.masks[0].shape.at(frames(36)).into_owned();
+        let tail = head.split_off(frames(12), Id::new("c2").unwrap());
+
+        assert_eq!(
+            head.masks[0].shape.at(frames(12)).as_ref(),
+            &original_shape_mid
+        );
+        assert_eq!(
+            tail.masks[0].shape.at(frames(0)).as_ref(),
+            &original_shape_mid
+        );
+        assert_eq!(
+            tail.masks[0].shape.at(frames(24)).as_ref(),
+            &original_shape_late
+        );
+        assert_eq!(
+            head.masks[0].params["feather"].value_at(frames(12)),
+            Value::Number(6.0)
+        );
+        assert_eq!(
+            tail.masks[0].params["feather"].value_at(frames(0)),
+            Value::Number(6.0)
+        );
+        assert_eq!(
+            tail.masks[0].params["feather"].value_at(frames(24)),
+            Value::Number(18.0)
         );
     }
 }

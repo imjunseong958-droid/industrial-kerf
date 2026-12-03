@@ -283,19 +283,118 @@ fn test_pair(bodies: &[RigidBody], i: usize, j: usize) -> Option<Contact> {
                 });
             }
         }
+        (Collider::Box { half_extents: ha }, Collider::Box { half_extents: hb }) => {
+            if let Some((normal, penetration, point)) = box_vs_box_sat(a, ha, b, hb) {
+                return Some(Contact {
+                    a: i,
+                    b: j,
+                    normal,
+                    penetration,
+                    point,
+                });
+            }
+        }
         _ => {}
     }
     None
 }
 
+/// Exact 15-axis Separating Axis Theorem (SAT) collision test between two oriented boxes `a` and `b`.
+/// Returns `(normal_from_b_to_a, penetration_depth, world_contact_point)` when overlapping.
+fn box_vs_box_sat(
+    a: &RigidBody,
+    ha: [f64; 3],
+    b: &RigidBody,
+    hb: [f64; 3],
+) -> Option<([f64; 3], f64, [f64; 3])> {
+    let axes_a = a.pose.rot.to_basis();
+    let axes_b = b.pose.rot.to_basis();
+    let d = sub(a.pose.trans, b.pose.trans); // points from b to a
+
+    let mut min_pen = f64::INFINITY;
+    let mut best_axis = [0.0, -1.0, 0.0];
+
+    let mut test_axis = |raw_axis: [f64; 3]| -> bool {
+        let len = norm(raw_axis);
+        if len < 1e-9 {
+            return true;
+        }
+        let mut n = scale(raw_axis, 1.0 / len);
+        // Orient normal from b toward a.
+        if dot(d, n) < 0.0 {
+            n = scale(n, -1.0);
+        }
+        let ra = ha[0] * dot(axes_a[0], n).abs()
+            + ha[1] * dot(axes_a[1], n).abs()
+            + ha[2] * dot(axes_a[2], n).abs();
+        let rb = hb[0] * dot(axes_b[0], n).abs()
+            + hb[1] * dot(axes_b[1], n).abs()
+            + hb[2] * dot(axes_b[2], n).abs();
+        let dist = dot(d, n).abs();
+        let pen = (ra + rb) - dist;
+        if pen <= 0.0 {
+            return false;
+        }
+        if pen < min_pen {
+            min_pen = pen;
+            best_axis = n;
+        }
+        true
+    };
+
+    for ax in axes_a {
+        if !test_axis(ax) {
+            return None;
+        }
+    }
+    for ax in axes_b {
+        if !test_axis(ax) {
+            return None;
+        }
+    }
+    for ax_a in axes_a {
+        for ax_b in axes_b {
+            if !test_axis(cross(ax_a, ax_b)) {
+                return None;
+            }
+        }
+    }
+
+    // Estimate contact point as midpoint of the two deepest support points along `best_axis`.
+    let support = |body: &RigidBody, axes: [[f64; 3]; 3], h: [f64; 3], dir: [f64; 3]| -> [f64; 3] {
+        let mut p = body.pose.trans;
+        for k in 0..3 {
+            let s = if dot(axes[k], dir) >= 0.0 {
+                h[k]
+            } else {
+                -h[k]
+            };
+            p = add(p, scale(axes[k], s));
+        }
+        p
+    };
+    let pa = support(a, axes_a, ha, scale(best_axis, -1.0));
+    let pb = support(b, axes_b, hb, best_axis);
+    let point = scale(add(pa, pb), 0.5);
+    Some((best_axis, min_pen, point))
+}
+
 /// Detect all rigid-body contacts using an exact 3D AABB **Sweep-and-Prune (SAP)** broadphase
 /// along the maximum-variance axis, with canonical `(min(a,b), max(a,b))` ordering so output is
 /// bit-for-bit identical to naive $O(N^2)$ all-pairs checking while scaling to $O(N \log N + k)$.
+#[cfg(test)]
 fn detect_contacts(bodies: &[RigidBody]) -> Vec<Contact> {
+    detect_contacts_at(bodies, i64::MAX)
+}
+
+fn detect_contacts_at(bodies: &[RigidBody], time_flicks: i64) -> Vec<Contact> {
     let mut contacts = Vec::new();
     let mut planes = Vec::new();
     let mut finites = Vec::with_capacity(bodies.len());
     for (idx, body) in bodies.iter().enumerate() {
+        if !body.is_active_at(time_flicks) {
+            continue;
+        }
         if let Some(aabb) = finite_aabb(idx, body) {
             finites.push(aabb);
         } else {
@@ -410,7 +509,12 @@ fn apply_angular_impulse(body: &mut RigidBody, r: Vec3, impulse: Vec3) {
     body.twist.omega = add(body.twist.omega, world_dw);
 }
 
-fn project_constraints(constraints: &[Constraint], bodies: &mut [RigidBody], h: f64) {
+fn project_constraints_at(
+    constraints: &[Constraint],
+    bodies: &mut [RigidBody],
+    h: f64,
+    time_flicks: i64,
+) {
     let inv_h2 = 1.0 / (h * h).max(1e-18);
     for constraint in constraints {
         match *constraint {
@@ -420,7 +524,12 @@ fn project_constraints(constraints: &[Constraint], bodies: &mut [RigidBody], h: 
                 rest_length,
                 compliance,
             } => {
-                if a >= bodies.len() || b >= bodies.len() || a == b {
+                if a >= bodies.len()
+                    || b >= bodies.len()
+                    || a == b
+                    || !bodies[a].is_active_at(time_flicks)
+                    || !bodies[b].is_active_at(time_flicks)
+                {
                     continue;
                 }
                 let wa = bodies[a].inv_mass;
@@ -448,7 +557,7 @@ fn project_constraints(constraints: &[Constraint], bodies: &mut [RigidBody], h: 
                 bilateral,
                 compliance,
             } => {
-                if body >= bodies.len() {
+                if body >= bodies.len() || !bodies[body].is_active_at(time_flicks) {
                     continue;
                 }
                 let w = bodies[body].inv_mass;
@@ -514,7 +623,39 @@ fn collide_particle(
                     }
                 }
             }
-            Collider::Box { .. } => {}
+            Collider::Box { half_extents } => {
+                let local = body.pose.inverse().apply_point(p.pos);
+                let inside = local[0].abs() < half_extents[0]
+                    && local[1].abs() < half_extents[1]
+                    && local[2].abs() < half_extents[2];
+                if inside {
+                    // Push out along the nearest box face in local coordinates.
+                    let dx = half_extents[0] - local[0].abs();
+                    let dy = half_extents[1] - local[1].abs();
+                    let dz = half_extents[2] - local[2].abs();
+                    let mut out_local = local;
+                    let mut n_local = [0.0; 3];
+                    if dx <= dy && dx <= dz {
+                        let s = if local[0] >= 0.0 { 1.0 } else { -1.0 };
+                        out_local[0] = s * half_extents[0];
+                        n_local[0] = s;
+                    } else if dy <= dz {
+                        let s = if local[1] >= 0.0 { 1.0 } else { -1.0 };
+                        out_local[1] = s * half_extents[1];
+                        n_local[1] = s;
+                    } else {
+                        let s = if local[2] >= 0.0 { 1.0 } else { -1.0 };
+                        out_local[2] = s * half_extents[2];
+                        n_local[2] = s;
+                    }
+                    p.pos = body.pose.apply_point(out_local);
+                    let normal = body.pose.rot.rotate_vec(n_local);
+                    let vn = dot(p.vel, normal);
+                    if vn < 0.0 {
+                        p.vel = sub(p.vel, scale(normal, (1.0 + bounce) * vn));
+                    }
+                }
+            }
         }
     }
 }
@@ -632,19 +773,36 @@ pub fn step_world(spec: &WorldSpec, state: &mut WorldState) {
     for sub_idx in 0..substeps {
         let t_sub_prev = t_start + f64::from(sub_idx) * h;
         let t_sub_now = t_start + f64::from(sub_idx + 1) * h;
+        let t_sub_flicks =
+            state.time.flicks() + ((i64::from(sub_idx) * spec.step_flicks) / i64::from(substeps));
 
         let prev_poses: Vec<Se3> = state.bodies.iter().map(|b| b.pose).collect();
         let prev_vel: Vec<Twist> = state.bodies.iter().map(|b| b.twist).collect();
 
-        // 1. Semi-implicit symplectic prediction on SE(3).
+        // 1. Semi-implicit symplectic prediction on SE(3) with Euler gyroscopic torque
+        //    `d(omega_b)/dt = -I^{-1} (omega_b x (I omega_b))` for asymmetric rigid bodies.
         for body in &mut state.bodies {
-            if !body.is_dynamic() {
+            if !body.is_dynamic() || !body.is_active_at(t_sub_flicks) {
                 continue;
             }
             let lin_damp = (-body.linear_damping.max(0.0) * h).exp();
             let ang_damp = (-body.angular_damping.max(0.0) * h).exp();
             body.twist.v = scale(add(body.twist.v, scale(spec.gravity, h)), lin_damp);
-            body.twist.omega = scale(body.twist.omega, ang_damp);
+
+            let inv_i = body.inv_inertia;
+            if inv_i[0] > 0.0 && inv_i[1] > 0.0 && inv_i[2] > 0.0 {
+                let w_b = body.pose.rot.inverse().rotate_vec(body.twist.omega);
+                let l_b = [w_b[0] / inv_i[0], w_b[1] / inv_i[1], w_b[2] / inv_i[2]];
+                let gyro = cross(w_b, l_b);
+                let w_b_next = [
+                    w_b[0] - h * inv_i[0] * gyro[0],
+                    w_b[1] - h * inv_i[1] * gyro[1],
+                    w_b[2] - h * inv_i[2] * gyro[2],
+                ];
+                body.twist.omega = scale(body.pose.rot.rotate_vec(w_b_next), ang_damp);
+            } else {
+                body.twist.omega = scale(body.twist.omega, ang_damp);
+            }
             body.pose.trans = add(body.pose.trans, scale(body.twist.v, h));
             let dq = Quat::exp(scale(body.twist.omega, h));
             body.pose.rot = (dq * body.pose.rot).normalized();
@@ -655,14 +813,14 @@ pub fn step_world(spec: &WorldSpec, state: &mut WorldState) {
         // contacts so stacked bodies can never be pushed through a static plane.
         let mut active_contacts: Vec<Contact> = Vec::new();
         for pass in 0..2 {
-            project_constraints(&spec.constraints, &mut state.bodies, h);
-            let dyn_contacts = detect_contacts(&state.bodies);
+            project_constraints_at(&spec.constraints, &mut state.bodies, h, t_sub_flicks);
+            let dyn_contacts = detect_contacts_at(&state.bodies, t_sub_flicks);
             for contact in &dyn_contacts {
                 if state.bodies[contact.a].is_dynamic() && state.bodies[contact.b].is_dynamic() {
                     apply_contact_projection(&mut state.bodies, contact);
                 }
             }
-            let static_contacts = detect_contacts(&state.bodies);
+            let static_contacts = detect_contacts_at(&state.bodies, t_sub_flicks);
             for contact in &static_contacts {
                 if !state.bodies[contact.a].is_dynamic() || !state.bodies[contact.b].is_dynamic() {
                     apply_contact_projection(&mut state.bodies, contact);
@@ -686,7 +844,7 @@ pub fn step_world(spec: &WorldSpec, state: &mut WorldState) {
         // 4. XPBD velocity recovery from pose deltas.
         let inv_h = 1.0 / h;
         for (idx, body) in state.bodies.iter_mut().enumerate() {
-            if !body.is_dynamic() {
+            if !body.is_dynamic() || !body.is_active_at(t_sub_flicks) {
                 continue;
             }
             body.twist.v = scale(sub(body.pose.trans, prev_poses[idx].trans), inv_h);
@@ -798,23 +956,26 @@ pub fn interpolate_state(a: &WorldState, b: &WorldState, alpha: f64) -> WorldSta
             ..*ba
         })
         .collect();
-    let particles = a
-        .particles
-        .iter()
-        .map(|pa| {
-            if let Some(pb) = b.particles.iter().find(|pb| pb.id == pa.id) {
-                SimParticle {
-                    id: pa.id,
-                    pos: add(pa.pos, scale(sub(pb.pos, pa.pos), alpha)),
-                    vel: add(pa.vel, scale(sub(pb.vel, pa.vel), alpha)),
-                    age: pa.age + (pb.age - pa.age) * alpha,
-                    life: pa.life,
-                }
-            } else {
-                *pa
-            }
-        })
-        .collect();
+    // Particle IDs are monotonically non-decreasing in both states; merge in O(N_a + N_b)
+    // instead of O(N^2) linear scans (critical for 25/50 fps PAL interpolation at 10k particles).
+    let mut particles = Vec::with_capacity(a.particles.len());
+    let mut ib = 0usize;
+    for pa in &a.particles {
+        while ib < b.particles.len() && b.particles[ib].id < pa.id {
+            ib += 1;
+        }
+        if let Some(pb) = b.particles.get(ib).filter(|pb| pb.id == pa.id) {
+            particles.push(SimParticle {
+                id: pa.id,
+                pos: add(pa.pos, scale(sub(pb.pos, pa.pos), alpha)),
+                vel: add(pa.vel, scale(sub(pb.vel, pa.vel), alpha)),
+                age: pa.age + (pb.age - pa.age) * alpha,
+                life: pa.life,
+            });
+        } else {
+            particles.push(*pa);
+        }
+    }
     let flicks =
         a.time.flicks() + ((b.time.flicks() - a.time.flicks()) as f64 * alpha).round() as i64;
     WorldState {
@@ -903,5 +1064,170 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn late_spawn_box_sat_particle_box_gyro_and_interpolate_behave_physically() {
+        // 1. Late-spawn dormancy: a body with spawn_flicks at 1.0s must not move before 1.0s
+        //    and must fall after 1.0s.
+        let one_sec = Time::from_seconds(1.0).unwrap().flicks();
+        let mut late = RigidBody::dynamic_sphere([0.0, 0.0, 0.0], [0.0; 3], 0.1, 1.0);
+        late.spawn_flicks = one_sec;
+        let spec = WorldSpec {
+            gravity: [0.0, 9.81, 0.0],
+            substeps: 4,
+            step_flicks: Time::from_seconds(1.0 / 60.0).unwrap().flicks(),
+            bodies: vec![late],
+            constraints: Vec::new(),
+            particles: None,
+        };
+        let mut state = spec.initial_state();
+        for _ in 0..60 {
+            step_world(&spec, &mut state);
+        }
+        assert!(
+            state.bodies[0].pose.trans[1].abs() < 1e-12,
+            "dormant body moved before spawn_flicks: {:?}",
+            state.bodies[0].pose.trans
+        );
+        for _ in 0..30 {
+            step_world(&spec, &mut state);
+        }
+        assert!(
+            state.bodies[0].pose.trans[1] > 0.5,
+            "body did not fall after spawn_flicks: {:?}",
+            state.bodies[0].pose.trans
+        );
+
+        // 2. 15-axis OBB Box-vs-Box SAT detects rotated overlap and separates cleanly.
+        let mut box_a = RigidBody::dynamic_box([0.0, 0.0, 0.0], [0.0; 3], [0.5, 0.5, 0.5], 1.0);
+        let mut box_b = RigidBody::dynamic_box([0.85, 0.0, 0.0], [0.0; 3], [0.5, 0.5, 0.5], 1.0);
+        box_a.pose.rot = Quat::exp([0.0, 0.35, 0.0]);
+        box_b.pose.rot = Quat::exp([0.1, -0.25, 0.2]);
+        let sat_contacts = detect_contacts(&[box_a, box_b]);
+        assert_eq!(
+            sat_contacts.len(),
+            1,
+            "rotated overlapping OBBs must collide"
+        );
+        assert!(sat_contacts[0].penetration > 0.0);
+
+        // 3. Particle-vs-Box OBB collision bounces particle outside static box.
+        let mut wall_box = RigidBody::dynamic_box([0.0, 0.0, 0.0], [0.0; 3], [0.5, 0.5, 0.5], 1.0);
+        wall_box.inv_mass = 0.0;
+        wall_box.inv_inertia = [0.0; 3];
+        let pf = ParticleFieldSpec {
+            rate: 0.0,
+            life: 5.0,
+            velocity: 0.0,
+            vary: 0.0,
+            direction_deg: 90.0,
+            spread_deg: 0.0,
+            gravity: 0.0,
+            drag: 0.0,
+            bounce: 0.8,
+            floor_y: None,
+            turbulence: 0.0,
+            turbulence_scale: 1.0,
+            origin: [0.0, -2.0],
+            area: [0.0, 0.0],
+            seed: 1,
+        };
+        let mut particles = vec![SimParticle {
+            id: 0,
+            pos: [0.0, -0.45, 0.0],
+            vel: [0.0, 2.0, 0.0],
+            age: 0.0,
+            life: 5.0,
+        }];
+        let mut next_id = 1;
+        step_particles(
+            &pf,
+            &[wall_box],
+            &mut particles,
+            &mut next_id,
+            0.0,
+            0.01,
+            0.01,
+        );
+        assert!(
+            particles[0].pos[1] <= -0.5 + 1e-6 && particles[0].vel[1] < 0.0,
+            "particle should bounce off OBB top face, got {:?}",
+            particles[0]
+        );
+
+        // 4. Euler gyroscopic torque couples spin axes on an asymmetric rigid box.
+        let mut asym = RigidBody::dynamic_box([0.0; 3], [0.0; 3], [0.2, 0.6, 1.2], 2.0);
+        asym.twist.omega = [1.5, 3.0, 0.8];
+        let gyro_spec = WorldSpec {
+            gravity: [0.0; 3],
+            substeps: 4,
+            step_flicks: Time::from_seconds(1.0 / 60.0).unwrap().flicks(),
+            bodies: vec![asym],
+            constraints: Vec::new(),
+            particles: None,
+        };
+        let mut gyro_state = gyro_spec.initial_state();
+        let omega0 = gyro_state.bodies[0].twist.omega;
+        for _ in 0..10 {
+            step_world(&gyro_spec, &mut gyro_state);
+        }
+        let omega1 = gyro_state.bodies[0].twist.omega;
+        let delta = norm(sub(omega1, omega0));
+        assert!(
+            delta > 1e-2,
+            "asymmetric torque-free body should precess (Euler gyro term), delta={delta}"
+        );
+
+        // 5. O(N) two-pointer particle interpolation matches alive IDs cleanly when early IDs expire.
+        let state_a = WorldState {
+            step: 0,
+            time: Time::ZERO,
+            bodies: Vec::new(),
+            particles: vec![
+                SimParticle {
+                    id: 1,
+                    pos: [0.0; 3],
+                    vel: [0.0; 3],
+                    age: 0.9,
+                    life: 1.0,
+                },
+                SimParticle {
+                    id: 5,
+                    pos: [0.0, 0.0, 0.0],
+                    vel: [1.0, 0.0, 0.0],
+                    age: 0.1,
+                    life: 1.0,
+                },
+            ],
+            next_particle_id: 6,
+        };
+        let state_b = WorldState {
+            step: 1,
+            time: Time::from_seconds(0.1).unwrap(),
+            bodies: Vec::new(),
+            particles: vec![
+                SimParticle {
+                    id: 5,
+                    pos: [2.0, 0.0, 0.0],
+                    vel: [1.0, 0.0, 0.0],
+                    age: 0.2,
+                    life: 1.0,
+                },
+                SimParticle {
+                    id: 7,
+                    pos: [9.0, 0.0, 0.0],
+                    vel: [0.0; 3],
+                    age: 0.0,
+                    life: 1.0,
+                },
+            ],
+            next_particle_id: 8,
+        };
+        let mid = interpolate_state(&state_a, &state_b, 0.5);
+        assert_eq!(mid.particles.len(), 2);
+        assert_eq!(mid.particles[0].id, 1);
+        assert_eq!(mid.particles[1].id, 5);
+        assert!((mid.particles[1].pos[0] - 1.0).abs() < 1e-9);
     }
 }
