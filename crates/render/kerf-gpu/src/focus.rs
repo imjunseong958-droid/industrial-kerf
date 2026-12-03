@@ -20,6 +20,9 @@ pub struct Focus {
     pub focus: f32,
     pub aperture: f32,
     pub most: f32,
+    /// Radius for pixels with no surface depth (`NO_DEPTH`): `most` for planes past the horizon,
+    /// `0.0` for meshes whose empty background pixels must not blur into a rectangular halo.
+    pub no_depth_radius: f32,
     /// How far a blur reaches past what it has: this much of its radius, and this much more.
     pub margin: (f32, f32),
 }
@@ -236,7 +239,12 @@ impl Frame<'_> {
         ];
         uniforms.extend(whole(size));
         uniforms.extend(whole(numbers.area));
-        uniforms.extend(float([focus.focus, focus.aperture, focus.most, 0.0]));
+        uniforms.extend(float([
+            focus.focus,
+            focus.aperture,
+            focus.most,
+            focus.no_depth_radius,
+        ]));
         uniforms.extend(float([focus.margin.0, focus.margin.1, 0.0, 0.0]));
         uniforms.extend(float(numbers.gather));
         for level in numbers.levels {

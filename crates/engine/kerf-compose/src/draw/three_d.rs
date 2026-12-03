@@ -1355,12 +1355,15 @@ impl Scene {
         self.aperture > 0.0
     }
 
-    /// What goes into [`Self::blur_radii`], for the GPU.
-    pub(super) fn focus_for_gpu(&self) -> kerf_gpu::focus::Focus {
+    /// What goes into [`Self::blur_radii`], for the GPU. When `zero_no_depth` is set (for meshes,
+    /// matching `mesh::draw`), pixels without surface depth keep radius `0` instead of `most`.
+    pub(super) fn focus_for_gpu(&self, zero_no_depth: bool) -> kerf_gpu::focus::Focus {
+        let most = (self.camera.height * MOST_BLUR) as f32;
         kerf_gpu::focus::Focus {
             focus: self.focus as f32,
             aperture: self.aperture as f32,
-            most: (self.camera.height * MOST_BLUR) as f32,
+            most,
+            no_depth_radius: if zero_no_depth { 0.0 } else { most },
             margin: super::focus::MARGIN,
         }
     }

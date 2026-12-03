@@ -126,6 +126,9 @@ pub(crate) fn media_worker(rx: Receiver<Command>, tx: Outbox, shared: Arc<Shared
     let mut swept = Instant::now();
     let mut meter = meter::Meter::default();
     while !shared.closed.load(Ordering::Relaxed) {
+        // Apply any queued seek before `play`/`pause`/`show` so `seek` followed immediately by
+        // `play` never starts from the stale playhead and flushes the audio buffer mid-stream.
+        player.apply_seek(&tx, &shared);
         for command in rx.try_iter() {
             player.command(command, &tx, &shared);
         }
@@ -403,34 +406,42 @@ impl Player {
         };
     }
 
+    /// Carry out any pending seek, updating `self.position` even before a session opens.
+    fn apply_seek(&mut self, tx: &Outbox, shared: &Shared) {
+        let seek = shared
+            .viewer
+            .seek
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some(seek) = seek else {
+            return;
+        };
+        // Where the viewer was asked to be, before the session says
+        // so itself: an edit that replaces this session first opens
+        // the next one here, not where the last frame was.
+        self.position = seek.position;
+        if let Some(session) = &self.session {
+            let handle = session.handle();
+            // Keep the picture that is already on screen. The UI drops a
+            // frame only when a newer one is closer to the pointer, so
+            // clearing this slot just freezes the viewer during a scrub.
+            let result = if seek.exact {
+                handle.seek(seek.position)
+            } else {
+                handle.scrub(seek.position)
+            };
+            if let Err(err) = result {
+                error(tx, err);
+            }
+        }
+    }
+
     /// Carry out the seek asked for, and pass on what the session playing says: its frames
     /// to the frame slot, and its clock, its state and its errors as events.
     fn follow(&mut self, tx: &Outbox, shared: &Shared) {
+        self.apply_seek(tx, shared);
         if let Some(session) = &self.session {
-            let handle = session.handle();
-            let seek = shared
-                .viewer
-                .seek
-                .lock()
-                .ok()
-                .and_then(|mut slot| slot.take());
-            if let Some(seek) = seek {
-                // Where the viewer was asked to be, before the session says
-                // so itself: an edit that replaces this session first opens
-                // the next one here, not where the last frame was.
-                self.position = seek.position;
-                // Keep the picture that is already on screen. The UI drops a
-                // frame only when a newer one is closer to the pointer, so
-                // clearing this slot just freezes the viewer during a scrub.
-                let result = if seek.exact {
-                    handle.seek(seek.position)
-                } else {
-                    handle.scrub(seek.position)
-                };
-                if let Err(err) = result {
-                    error(tx, err);
-                }
-            }
             for event in session.drain_events() {
                 match event {
                     PlaybackEvent::Frame(frame) => {
