@@ -593,6 +593,13 @@ fn a_cameras_blur_through_more_holds_to_the_cpu() {
         "focus in a sequence in depth",
         "  track V1 video\n    clip n seq=inner src=0f at=0f dur=24f\n      set three_d=true rotate_y=25 scale=0.8\nsequence inner rate=24 size=960x540 audio=48000\n  track V1 video\n    clip a gen=solid@1 at=0f dur=24f\n      set color=#40c040 three_d=true scale=0.5 z=0.5\n  track V2 video\n    clip cam gen=camera@1 at=0f dur=24f\n      set aperture=0.05\n",
     );
+    holds(
+        "focus on a 3d mesh over empty sky",
+        &focused(
+            "aperture=0.04 focus=0.0",
+            "  track V1 video\n    clip bg gen=solid@1 at=0f dur=24f\n      set color=#101828\n  track V2 video\n    clip b gen=mesh@1 at=0f dur=24f\n      set kind=ball width=0.25 height=0.25 length=0.25 color=#ff2e88 x=-0.25 y=-0.15 z=-0.12\n  track V3 video\n    clip c gen=mesh@1 at=0f dur=24f\n      set kind=cylinder width=0.18 height=0.35 length=0.18 color=#ffb838 x=0.25 y=0.1 z=0.25\n  track V4 video\n    clip l gen=light@1 at=0f dur=24f\n      set kind=directional x=-0.4 y=-0.5 z=1\n",
+        ),
+    );
 }
 
 #[test]

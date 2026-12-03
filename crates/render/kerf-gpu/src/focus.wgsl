@@ -15,7 +15,7 @@ struct Span {
 struct U {
     size: vec4<i32>,     // w, h of what is read; how many sums each row has either side; depth's first row
     area: vec4<i32>,     // left, top, right, bottom it is needed in, of this picture, all included
-    focus: vec4<f32>,    // focus, aperture, most
+    focus: vec4<f32>,    // focus, aperture, most, no_depth_radius
     margin: vec4<f32>,   // a blur's reach past what it has: by the radius, and more
     gather: vec4<f32>,   // the disc's area, the least and most radius that read this level, how many spans
     levels: array<vec4<f32>, 7>, // radius, how much smaller it is gathered, w, h
@@ -49,10 +49,13 @@ const TILE: i32 = 16;
 // `INFINITY` on the CPU, as `depth.wgsl` writes it.
 const NOT_THERE: f32 = 1e29;
 
-// `focus::radius_at`.
+// `focus::radius_at`, using `u.focus.w` (`no_depth_radius`) where `depths` holds `NO_DEPTH`.
 fn radius_at(x: i32, y: i32) -> f32 {
     let depth = textureLoad(depths, vec2(x, y + u.size.w), 0).r;
-    if depth >= NOT_THERE || depth <= 0.0 {
+    if depth >= NOT_THERE {
+        return u.focus.w;
+    }
+    if depth <= 0.0 {
         return u.focus.z;
     }
     return min(u.focus.y * abs(depth - u.focus.x) / depth, u.focus.z);

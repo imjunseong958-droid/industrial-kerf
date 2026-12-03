@@ -2094,7 +2094,7 @@ impl Drawing {
         }
         match (drawn, depths) {
             (Some(drawn), Some(depths)) if scene.has_aperture() => {
-                gpu_out_of_focus(frame, scene, drawn, &depths)
+                gpu_out_of_focus(frame, scene, drawn, &depths, false)
             }
             (drawn, _) => drawn,
         }
@@ -2397,7 +2397,7 @@ impl Drawing {
         };
         let mut drawn = match (drawn, depths) {
             (Some(drawn), Some(depths)) if depth.scene.has_aperture() => {
-                gpu_out_of_focus(frame, &depth.scene, drawn, &depths)
+                gpu_out_of_focus(frame, &depth.scene, drawn, &depths, true)
             }
             (drawn, _) => drawn,
         }?;
@@ -4933,8 +4933,9 @@ fn gpu_out_of_focus(
     scene: &three_d::Scene,
     drawn: GpuPicture,
     depths: &kerf_gpu::depth::Depths,
+    zero_no_depth: bool,
 ) -> Option<GpuPicture> {
-    let focus = scene.focus_for_gpu();
+    let focus = scene.focus_for_gpu(zero_no_depth);
     let found = frame.focus_found(&drawn, depths, &focus)?;
     let (w, h) = (drawn.w as usize, drawn.h as usize);
     // With no alpha there is nothing to spread, and with no radius nowhere to spread it.
