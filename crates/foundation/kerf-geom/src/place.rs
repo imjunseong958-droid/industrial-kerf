@@ -499,6 +499,50 @@ impl Camera {
         }
     }
 
+    /// Aim this camera from its current `eye` at `target`, then apply `pan`, `tilt`, and `roll`
+    /// (in degrees) as framing offsets around that aimed line of sight. When `target` coincides
+    /// with `eye`, the camera is returned unchanged.
+    pub fn aimed(self, target: Vector, pan: f64, tilt: f64, roll: f64) -> Self {
+        let dir = minus(target, self.eye);
+        let dist = dot(dir, dir).sqrt();
+        if dist < 1e-12 {
+            return self;
+        }
+        let base_forward = times(dir, 1.0 / dist);
+        // World down is +Y (`[0, 1, 0]`). `cross(world_down, base_forward)` points +right.
+        let right_raw = cross([0.0, 1.0, 0.0], base_forward);
+        let right_len = dot(right_raw, right_raw).sqrt();
+        let base_right = if right_len > 1e-9 {
+            times(right_raw, 1.0 / right_len)
+        } else {
+            let alt = cross([0.0, 0.0, 1.0], base_forward);
+            let alt_len = dot(alt, alt).sqrt().max(1e-12);
+            times(alt, 1.0 / alt_len)
+        };
+        let base_down = cross(base_forward, base_right);
+
+        let (pitch, yaw, roll_rad) = (tilt.to_radians(), pan.to_radians(), roll.to_radians());
+        let local_forward = turned([0.0, 0.0, 1.0], pitch, yaw);
+        let local_level_right = turned([1.0, 0.0, 0.0], pitch, yaw);
+        let local_level_down = cross(local_forward, local_level_right);
+        let (s, c) = roll_rad.sin_cos();
+        let local_right = add(times(local_level_right, c), times(local_level_down, s));
+        let local_down = add(times(local_level_down, c), times(local_level_right, -s));
+
+        let to_world = |v: Vector| {
+            add(
+                add(times(base_right, v[0]), times(base_down, v[1])),
+                times(base_forward, v[2]),
+            )
+        };
+        Self {
+            right: to_world(local_right),
+            down: to_world(local_down),
+            forward: to_world(local_forward),
+            ..self
+        }
+    }
+
     /// Where the ray through the place `(x, y)` of its picture meets the plane through
     /// `origin` that `normal` is square to, and how far along the camera's way that is:
     /// nowhere if it runs along the plane, or meets it no nearer than the camera sees or
@@ -662,6 +706,33 @@ mod tests {
             let (hit, along) = camera.meets(place.t, normal, seen).expect("the ray meets it");
             prop_assert!((0..3).all(|k| near(hit[k], point[k])), "{hit:?} and {point:?}");
             prop_assert!(near(along, ahead), "{along} and {ahead}");
+        }
+    }
+
+    #[test]
+    fn aimed_camera_centers_target_across_vertical_and_landscape_aspects() {
+        for (w, h) in [(1080.0, 1920.0), (1920.0, 1080.0)] {
+            let lens = Lens {
+                at: [0.45, -0.08, 0.35],
+                tilt: 0.0,
+                pan: 0.0,
+                roll: 0.0,
+                fov: 42.0,
+            };
+            let target = [-0.15 * w, 0.05 * h, 2.4 * h];
+            let cam = Camera::of(&lens, (w, h), None).aimed(target, 0.0, 0.0, 0.0);
+            let (sx, sy) = cam.on_screen(target).expect("target ahead of aimed camera");
+            assert!(
+                (sx - w / 2.0).abs() < 1e-6 && (sy - h / 2.0).abs() < 1e-6,
+                "target must land on screen center for {w}x{h}, got ({sx}, {sy})"
+            );
+            // Positive pan shifts the view right, moving the target to the left of center.
+            let panned = Camera::of(&lens, (w, h), None).aimed(target, 10.0, 0.0, 0.0);
+            let (px, _) = panned.on_screen(target).expect("target ahead");
+            assert!(
+                px < w / 2.0 - 20.0,
+                "positive pan should shift target left: {px}"
+            );
         }
     }
 }

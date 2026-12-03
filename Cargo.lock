@@ -1847,6 +1847,7 @@ dependencies = [
  "kerf-paths",
  "kerf-raster",
  "kerf-sidecar",
+ "kerf-text",
  "kerf-track",
  "log",
  "mimalloc",
@@ -1920,6 +1921,7 @@ dependencies = [
  "kerf-draw",
  "kerf-gpu-cl",
  "pollster",
+ "rayon",
  "wgpu",
 ]
 

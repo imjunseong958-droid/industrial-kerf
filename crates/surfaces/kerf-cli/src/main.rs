@@ -195,7 +195,7 @@ enum Command {
     },
     /// Write a sequence as a timeline file another editor opens, and list what the file
     /// does not carry: .otio for DaVinci Resolve and Premiere Pro, .fcpxml for Final Cut
-    /// Pro and DaVinci Resolve. No Python needed.
+    /// Pro and DaVinci Resolve. No Python or daemon needed.
     Export {
         /// The file to write. Its extension says the format: .otio or .fcpxml.
         file: PathBuf,
@@ -205,6 +205,9 @@ enum Command {
         /// The sequence to write, by its id; the first when absent.
         #[arg(long)]
         sequence: Option<String>,
+        /// Read `project.kerf` directly from disk instead of querying `kerfd` (default when `--kerfd` is omitted).
+        #[arg(long)]
+        direct: bool,
     },
     /// Draw a single frame (or G-buffer pass: clay, depth, normals, ids, motion) directly to PNG. No daemon needed.
     Frame(direct::FrameArgs),
@@ -233,6 +236,8 @@ enum Command {
     },
     /// Search or inspect built-in effects, transitions, generators, and clip properties.
     Catalog(direct::CatalogArgs),
+    /// Compile a procedural 3D / Smooth-CSG SDF / rigged humanoid JSON spec directly to `.glb`. No daemon needed.
+    Synth(direct::SynthArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -403,13 +408,14 @@ fn run() -> Result<()> {
             file,
             format,
             sequence,
+            direct,
         }) => {
-            // Refused before kerfd is started for it.
             let format = export_format(file, format.as_deref())?;
             let directory = resolve_directory(&requested.unwrap_or_else(current))?;
             return run_export(
                 &directory,
                 args.kerfd.as_deref(),
+                *direct,
                 file,
                 format,
                 sequence.as_deref(),
@@ -435,6 +441,7 @@ fn run() -> Result<()> {
             );
         }
         Some(Command::Catalog(catalog)) => return direct::run_catalog(catalog),
+        Some(Command::Synth(synth)) => return direct::run_synth(synth, requested.as_deref()),
         None => {}
     }
 

@@ -149,6 +149,9 @@ pub(crate) struct Drawing {
     /// Clear pictures the size of a frame, to draw a clip alone on and lay it down hard, kept to
     /// be drawn on again: a picture that size made anew for each clip took more than drawing it.
     clear: std::sync::Mutex<Vec<Image>>,
+    /// Bounded cross-frame LRU cache for CPU title rasters keyed by [`title_key`], matching GPU's
+    /// `image_kept` cache so static titles and completed reveals are rasterized once per compositor.
+    titles: std::sync::Mutex<Vec<(String, Arc<Image>)>>,
     /// The work it shares with drawings of other passes of the sequence ([`crate::Compositor::passes`]).
     sharing: Option<Sharing>,
 }
@@ -221,6 +224,7 @@ impl Drawing {
                 (frame * f64::from(tall.max(1)) / f64::from(wide.max(1))).min(1.0)
             }),
             clear: std::sync::Mutex::default(),
+            titles: std::sync::Mutex::default(),
             sharing: None,
         })
     }
@@ -255,6 +259,46 @@ impl Drawing {
         if kept.len() < 16 {
             kept.push(picture);
         }
+    }
+
+    /// Rasterize `title` on `run`, reusing the cached `Arc<Image>` when `title_key` matches.
+    fn title_cached(&self, title: &TitlePlan, run: &SourceRun) -> Arc<Image> {
+        const MAX_ENTRIES: usize = 16;
+        const MAX_BYTES: usize = 128 * 1024 * 1024;
+        let key = title_key(title, run);
+        {
+            let mut cache = self
+                .titles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pos) = cache.iter().position(|(k, _)| k == &key) {
+                let entry = cache.remove(pos);
+                let hit = entry.1.clone();
+                cache.push(entry);
+                return hit;
+            }
+        }
+        let drawn = Arc::new(title_on(title, run));
+        let entry_bytes = drawn.px.len() * std::mem::size_of::<f32>();
+        if entry_bytes <= MAX_BYTES {
+            let mut cache = self
+                .titles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !cache.iter().any(|(k, _)| k == &key) {
+                cache.push((key, drawn.clone()));
+                let mut total_bytes: usize = cache
+                    .iter()
+                    .map(|(_, img)| img.px.len() * std::mem::size_of::<f32>())
+                    .sum();
+                while cache.len() > MAX_ENTRIES || (total_bytes > MAX_BYTES && cache.len() > 1) {
+                    let evicted = cache.remove(0);
+                    total_bytes =
+                        total_bytes.saturating_sub(evicted.1.px.len() * std::mem::size_of::<f32>());
+                }
+            }
+        }
+        drawn
     }
 
     /// A clip's blend, which a pass does not have: it is laid over what is behind it.

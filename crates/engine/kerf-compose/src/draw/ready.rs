@@ -354,7 +354,7 @@ impl Drawing {
                 Arc::new(spare::filled(cw, ch, premultiplied(*color))),
                 scale,
             ),
-            Source::Title(title) => (Arc::new(title_on(title, &run)), per),
+            Source::Title(title) => (self.title_cached(title, &run), per),
             Source::Sound(show) => (Arc::new(self.sound_on(sequence, plan, show, &run)), per),
             Source::Drawn(source) => (Arc::new(source.draw(&plan.clip, &run)), per),
             Source::Adjustment | Source::Nothing | Source::Mesh => return None,

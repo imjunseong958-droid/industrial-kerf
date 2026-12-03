@@ -383,6 +383,7 @@ impl Bridge {
         // The project's own looks, for its previews; kerfd reports any that do
         // not read.
         let _ = kerf_model::look::install_project_looks(&directory);
+        kerf_engine::render::still::install_project_fonts(&directory);
         let (commands, rx) = mpsc::sync_channel(32);
         let (media, media_rx) = mpsc::sync_channel(32);
         let (prompts, prompt_rx) = mpsc::sync_channel(1);

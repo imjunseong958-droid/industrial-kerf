@@ -148,8 +148,74 @@ pub fn parse_pass(name: &str) -> Result<kerf_model::Pass> {
     })
 }
 
-/// Parse a `.kerf` document from disk, install its project-local looks, and resolve relative media
-/// and effect file paths against the document's folder. Returns the project and any warnings.
+/// Register project-local fonts from `<directory>/.kerf/fonts` and `<directory>/fonts`.
+pub fn install_project_fonts(directory: &Path) -> usize {
+    kerf_text::fonts::register_project_fonts(directory)
+}
+
+/// Inspect static title and caption clips in `project` for characters that no bundled,
+/// project-local, or installed font covers (which would otherwise render as tofu boxes).
+pub fn missing_glyph_warnings(project: &Project) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for seq in &project.sequences {
+        for track in &seq.tracks {
+            for clip in &track.clips {
+                let (kind, text, font, style) = match &clip.content {
+                    kerf_model::Content::Generator { fx, params, .. } if fx == "title" => {
+                        let read_text = |key: &str| -> String {
+                            match params.get(key).map(|p| p.value_at(Time::ZERO)) {
+                                Some(kerf_model::Value::Text(s) | kerf_model::Value::Enum(s)) => s,
+                                _ => String::new(),
+                            }
+                        };
+                        (
+                            "title",
+                            read_text("text"),
+                            read_text("font"),
+                            read_text("style"),
+                        )
+                    }
+                    kerf_model::Content::Caption { text } => {
+                        ("caption", text.clone(), String::new(), String::new())
+                    }
+                    _ => continue,
+                };
+                if text.is_empty() {
+                    continue;
+                }
+                let missing = kerf_text::fonts::missing_glyphs(&text, &font, &style);
+                if !missing.is_empty() {
+                    let preview: Vec<String> = missing
+                        .iter()
+                        .take(8)
+                        .map(|c| format!("'{c}' (U+{:04X})", *c as u32))
+                        .collect();
+                    let extra = if missing.len() > 8 {
+                        format!(" (+{} more)", missing.len() - 8)
+                    } else {
+                        String::new()
+                    };
+                    let font_note = if font.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" for font `{font}`")
+                    };
+                    warnings.push(format!(
+                        "clip `{}` ({kind} in `{}`): missing glyphs {}{extra}{font_note} — no bundled, project, or system font covers them; place a matching .ttf/.otf in `.kerf/fonts/` or `fonts/`",
+                        clip.id,
+                        seq.id,
+                        preview.join(", ")
+                    ));
+                }
+            }
+        }
+    }
+    warnings
+}
+
+/// Parse a `.kerf` document from disk, install its project-local looks and fonts, and resolve
+/// relative media and effect file paths against the document's folder. Returns the project and
+/// any warnings.
 pub fn load_project_document(path: &Path) -> Result<(Project, Vec<kerf_model::Diagnostic>)> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| EngineError::msg(format!("reading {}: {error}", path.display())))?;
@@ -158,6 +224,7 @@ pub fn load_project_document(path: &Path) -> Result<(Project, Vec<kerf_model::Di
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     kerf_model::look::install_project_looks(folder).map_err(EngineError::msg)?;
+    install_project_fonts(folder);
     let mut document = kerf_lang::parse_document(&text, Catalog::builtin()).map_err(|errors| {
         let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
         EngineError::msg(format!("{}: {}", path.display(), lines.join("; ")))

@@ -126,21 +126,37 @@ pub(crate) fn export_format(file: &Path, format: Option<&str>) -> Result<kerf_in
 
 /// Write a sequence of the project as a timeline file another editor opens, then say what
 /// the file does not carry. The project is not changed.
+///
+/// Reads `project.kerf` directly from disk unless `--kerfd` was explicitly requested (and
+/// `--direct` was not set), matching `kerf check`, `kerf frame`, and `kerf render`.
 pub(crate) fn run_export(
     directory: &Path,
     kerfd: Option<&Path>,
+    direct: bool,
     file: &Path,
     format: kerf_interchange::Format,
     sequence: Option<&str>,
 ) -> Result<()> {
-    let runtime = runtime_for(directory, kerfd)?;
-    let state = runtime.get_state().map_err(runtime_error)?;
-    in_step(&state)?;
-    let mut project = kerf_runtime::parse_document(&state.document).map_err(runtime_error)?;
-    // Another editor finds a file by where it is, not by where the project is.
-    kerf_runtime::resolve_media_paths(&mut project, runtime.directory());
+    let project = if !direct && kerfd.is_some() {
+        let runtime = runtime_for(directory, kerfd)?;
+        let state = runtime.get_state().map_err(runtime_error)?;
+        in_step(&state)?;
+        let mut project = kerf_runtime::parse_document(&state.document).map_err(runtime_error)?;
+        // Another editor finds a file by where it is, not by where the project is.
+        kerf_runtime::resolve_media_paths(&mut project, runtime.directory());
+        project
+    } else {
+        let doc_path = crate::direct::resolve_document(None, Some(directory))?;
+        let (project, _) = kerf_engine::render::still::load_project_document(&doc_path)?;
+        project
+    };
     let output =
         std::path::absolute(file).with_context(|| format!("resolve {}", file.display()))?;
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
     let written = kerf_interchange::export(&project, sequence, &output, format)
         .map_err(|error| anyhow!(error))?;
     print!("{}", export_report(&written));

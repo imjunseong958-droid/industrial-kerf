@@ -583,6 +583,7 @@ fn start_from_preset(
     // Judge which looks Kerf lacks against this project's own, not those of
     // a project this process opened before.
     kerf_model::look::install_project_looks(directory)?;
+    kerf_engine::render::still::install_project_fonts(directory);
     kerf_mcp::keep_looks(directory, &prepared.preset.looks)?;
     progress("Applying the preset…");
     let (revision, text) = client.get_document(false).map_err(message)?;

@@ -1584,6 +1584,11 @@ fn builtin_catalog() -> Catalog {
             P::toggle("geodesic", false).doc(
                 "Interpolate camera pose between keyframes along shortest SE(3) geodesics instead of per-axis Euler angles.",
             ),
+        )
+        .param(
+            P::text("look_at", "").doc(
+                "Clip id in depth to aim the camera at; `pan`, `tilt`, and `roll` offset from that line of sight.",
+            ),
         ),
         FxDef::new(
             "light",

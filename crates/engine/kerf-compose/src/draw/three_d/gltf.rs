@@ -16,6 +16,7 @@
 use std::path::Path;
 
 use kerf_draw::Affine3;
+use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::Value as Json;
 
@@ -204,6 +205,11 @@ pub(in crate::draw) struct GpuTextureAtlas {
 
 static NEXT_ATLAS_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Allocate a globally unique non-zero GPU texture atlas cache key.
+pub(super) fn next_atlas_cache_key() -> u64 {
+    NEXT_ATLAS_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Read {
     /// Lazily build and cache this glTF file's packed GPU mipmap atlas.
     pub(super) fn gpu_textures(&self) -> &std::sync::Arc<GpuTextureAtlas> {
@@ -358,14 +364,17 @@ impl Read {
         for run in &rig.runs {
             let whole = Placed::by(places[run.node]);
             // A bone moves a corner from where the bone was when the mesh was bound to it.
-            let bones: Option<Vec<Affine3>> = run.skin.map(|skin| {
+            let bones: Option<Vec<(Affine3, Placed)>> = run.skin.map(|skin| {
                 let skin = &rig.skins[skin];
                 skin.joints
                     .iter()
                     .zip(&skin.inverse)
-                    .map(|(joint, inverse)| match places.get(*joint) {
-                        Some(place) => then(place, inverse),
-                        None => Affine3::IDENTITY,
+                    .map(|(joint, inverse)| {
+                        let affine = match places.get(*joint) {
+                            Some(place) => then(place, inverse),
+                            None => Affine3::IDENTITY,
+                        };
+                        (affine, Placed::by(affine))
                     })
                     .collect()
             });
@@ -395,42 +404,78 @@ impl Read {
                     }
                 }
             }
-            for corner in run.corners.0..run.corners.1 {
+            let active_morphs: Vec<(&[Vector], f64)> = run
+                .morphs
+                .iter()
+                .zip(&weights)
+                .filter_map(|(m, &w)| (w != 0.0).then_some((m.as_slice(), w)))
+                .collect();
+            let eval_corner = |corner: usize| -> (Vector, Vector) {
                 let placed = match &bones {
                     Some(bones) => {
-                        let (joints, weights) = rig.bones[corner];
-                        let mut sum = [[0.0; 3]; 4];
-                        let mut all = 0.0;
-                        for (joint, weight) in joints.iter().zip(weights) {
-                            let Some(bone) = bones.get(*joint as usize) else {
-                                continue;
-                            };
-                            let weight = f64::from(weight);
-                            all += weight;
-                            let bone = [bone.x, bone.y, bone.z, bone.t];
-                            for (sum, bone) in sum.iter_mut().flatten().zip(bone.iter().flatten()) {
-                                *sum += bone * weight;
-                            }
-                        }
-                        let [x, y, z, t] = sum;
-                        let sum = Affine3 { x, y, z, t };
-                        if all > 1e-9 {
-                            Placed::by(sum)
+                        let (joints, bw) = rig.bones[corner];
+                        // Fast path: normalized single-bone vertex reuses the precomputed joint
+                        // cofactor matrix instead of inverting a 3x3 per vertex.
+                        if bw[1] == 0.0
+                            && bw[2] == 0.0
+                            && bw[3] == 0.0
+                            && (bw[0] - 1.0).abs() <= 1e-6
+                            && let Some(&(_, bone_placed)) = bones.get(joints[0] as usize)
+                        {
+                            bone_placed
                         } else {
-                            whole
+                            let mut sum = [[0.0; 3]; 4];
+                            let mut all = 0.0;
+                            for (joint, weight) in joints.iter().zip(bw) {
+                                if weight == 0.0 {
+                                    continue;
+                                }
+                                let Some(&(bone, _)) = bones.get(*joint as usize) else {
+                                    continue;
+                                };
+                                let weight = f64::from(weight);
+                                all += weight;
+                                let bone = [bone.x, bone.y, bone.z, bone.t];
+                                for (s, b) in sum.iter_mut().flatten().zip(bone.iter().flatten()) {
+                                    *s += b * weight;
+                                }
+                            }
+                            let [x, y, z, t] = sum;
+                            if all > 1e-9 {
+                                Placed::by(Affine3 { x, y, z, t })
+                            } else {
+                                whole
+                            }
                         }
                     }
                     None => whole,
                 };
                 let mut at = rig.points[corner];
-                for (morph, weight) in run.morphs.iter().zip(&weights) {
-                    if *weight != 0.0 {
-                        let by = morph[corner - run.corners.0];
-                        at = [0, 1, 2].map(|axis| at[axis] + by[axis] * weight);
-                    }
+                for &(morph, weight) in &active_morphs {
+                    let by = morph[corner - run.corners.0];
+                    at = [0, 1, 2].map(|axis| at[axis] + by[axis] * weight);
                 }
-                points.push(placed.point(at));
-                normals.push(placed.facing(rig.normals[corner]));
+                (placed.point(at), placed.facing(rig.normals[corner]))
+            };
+            let count = run.corners.1.saturating_sub(run.corners.0);
+            // `pack_gpu_tris` already parallelizes across meshes (`specs.par_iter()`), so only
+            // fan out per-vertex skinning on genuinely large meshes (`>= 32k` vertices) to avoid
+            // nested Rayon synchronization overhead on typical character rigs.
+            if count >= 32_768 {
+                let out: Vec<(Vector, Vector)> = (run.corners.0..run.corners.1)
+                    .into_par_iter()
+                    .map(eval_corner)
+                    .collect();
+                for (pt, nrm) in out {
+                    points.push(pt);
+                    normals.push(nrm);
+                }
+            } else {
+                for corner in run.corners.0..run.corners.1 {
+                    let (pt, nrm) = eval_corner(corner);
+                    points.push(pt);
+                    normals.push(nrm);
+                }
             }
             if run.flat {
                 for three in &self.triangles[run.triangles.0..run.triangles.1] {

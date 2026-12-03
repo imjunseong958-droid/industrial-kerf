@@ -974,3 +974,79 @@ fn direct_frame_and_render_multipass_work_without_kerfd() {
     assert_eq!(report["pass"], "depth");
     assert!(std::fs::metadata(&mov).unwrap().len() > 200);
 }
+
+#[test]
+fn direct_synth_export_and_missing_glyph_check_work_without_kerfd() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. `kerf synth` compiles a rigged multi-color bone-attached GLB directly without kerfd.
+    let spec_path = dir.path().join("actor.json");
+    let glb_path = dir.path().join("assets/actor.glb");
+    std::fs::write(
+        &spec_path,
+        serde_json::json!({
+            "parts": [
+                {
+                    "name": "actor",
+                    "shape": "humanoid",
+                    "height": 1.6,
+                    "colors": { "head": "#ffe0c8", "torso": "#4455aa" },
+                    "keyframes": [
+                        { "time": 0.0, "pose": { "head": [0.0, 0.0, 0.0] } },
+                        { "time": 0.5, "pose": { "head": [0.0, 45.0, 0.0] } }
+                    ]
+                },
+                {
+                    "name": "ribbon",
+                    "shape": "box",
+                    "size": [0.15, 0.08, 0.08],
+                    "bone": "head",
+                    "pos": [0.0, 0.14, 0.0],
+                    "color": "#ff3366"
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "synth",
+        spec_path.to_str().unwrap(),
+        "--out",
+        glb_path.to_str().unwrap(),
+    ]);
+    assert!(ok, "kerf synth failed: stderr={stderr}");
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(report["animations"], serde_json::json!(["Action"]));
+    assert!(std::fs::read(&glb_path).unwrap().starts_with(b"glTF"));
+
+    // 2. `kerf check` warns on uncovered glyphs in static titles.
+    let doc = dir.path().join("project.kerf");
+    std::fs::write(
+        &doc,
+        "kerf 1\nproject name=\"direct_suite\"\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip t1 gen=title@1 at=0f dur=24f\n      set text=\"Hello \u{0378}\" size=0.1\n",
+    )
+    .unwrap();
+    let (stdout, stderr, ok) = kerf_direct(&["check", dir.path().to_str().unwrap()]);
+    assert!(ok, "kerf check failed: stderr={stderr}");
+    let check: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let warnings = check["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("missing glyphs"))),
+        "expected missing-glyph warning in check output: {check}"
+    );
+
+    // 3. `kerf export` writes OTIO directly from `project.kerf` without starting `kerfd`.
+    let otio_path = dir.path().join("out/timeline.otio");
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "--dir",
+        dir.path().to_str().unwrap(),
+        "export",
+        otio_path.to_str().unwrap(),
+    ]);
+    assert!(ok, "kerf export failed without kerfd: stderr={stderr}");
+    assert!(stdout.contains("wrote"), "{stdout}");
+    assert!(otio_path.is_file());
+}
