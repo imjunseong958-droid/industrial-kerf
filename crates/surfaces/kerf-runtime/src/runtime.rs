@@ -219,17 +219,27 @@ fn refresh_looks(directory: &Path) {
 // `RuntimeHandle`.
 impl Runtime {
     pub fn snapshot(&self) -> StateSnapshot {
-        self.snapshot_of(&self.state)
+        self.snapshot_of_sequence(&self.state, None)
     }
 
-    /// What clients see of `state`.
+    /// What clients see of `state` for `sequence` (or the first sequence when `None`).
     fn snapshot_of(&self, state: &DurableState) -> StateSnapshot {
+        self.snapshot_of_sequence(state, None)
+    }
+
+    fn snapshot_of_sequence(&self, state: &DurableState, sequence: Option<&str>) -> StateSnapshot {
+        let duration = sequence
+            .and_then(|id| state.project.sequence(id))
+            .or_else(|| state.project.sequences.first())
+            .map_or(kerf_model::Time::ZERO, kerf_model::Sequence::duration)
+            .seconds();
         StateSnapshot {
-            duration: kernel::program_duration(&state.project).seconds(),
+            duration,
             document: kernel::print(&state.project),
-            timeline: timeline::to_json(&timeline::timeline_with_takes(
+            timeline: timeline::to_json(&timeline::timeline_with_takes_for(
                 &state.project,
                 self.project_path.parent().unwrap_or(Path::new("")),
+                sequence,
             )),
             revision: state.revision,
             review_revision: 0,
@@ -459,7 +469,19 @@ impl Runtime {
             refresh_looks(directory);
         }
         match request {
-            RuntimeRequest::GetState => Ok(RuntimeResponse::State(self.snapshot())),
+            RuntimeRequest::GetState { sequence } => {
+                if let Some(id) = sequence.as_deref()
+                    && self.state.project.sequence(id).is_none()
+                {
+                    return Err(RuntimeError::new(
+                        ErrorCode::UnknownSequence,
+                        format!("no sequence `{id}`"),
+                    ));
+                }
+                Ok(RuntimeResponse::State(
+                    self.snapshot_of_sequence(&self.state, sequence.as_deref()),
+                ))
+            }
             RuntimeRequest::GetDocument { annotated } => Ok(RuntimeResponse::Document {
                 revision: self.state.revision,
                 document: self.document(annotated),

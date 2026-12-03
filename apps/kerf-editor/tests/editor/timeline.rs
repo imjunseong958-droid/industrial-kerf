@@ -973,4 +973,52 @@ proptest! {
     }
 }
 
+#[test]
+fn beat_grid_projects_source_beats_through_source_in_and_speed() {
+    use kerf_editor::timeline::{active_sequence_label, collect_beat_grid};
+    use std::collections::BTreeMap;
+
+    let timeline = Timeline::from_value(&json!({
+        "fps": 24.0,
+        "sequence": "s2",
+        "sequences": [
+            {"id": "s1", "name": "Main", "width": 1920, "height": 1080, "fps": 24.0},
+            {"id": "s2", "name": "Teaser", "width": 1080, "height": 1920, "fps": 24.0}
+        ],
+        "tracks": [{
+            "id": "A1",
+            "type": "audio",
+            "enabled": true,
+            "clips": [{
+                "id": "a1",
+                "timelineStart": 10.0,
+                "duration": 4.0,
+                "startFrame": 240,
+                "durationFrames": 96,
+                "enabled": true,
+                "sourceId": "music",
+                "in": 2.0,
+                "out": 10.0,
+                "speed": 2.0
+            }]
+        }]
+    }));
+    assert_eq!(active_sequence_label(&timeline), "Teaser");
+
+    let indexes = BTreeMap::from([(
+        "music".to_owned(),
+        json!({
+            // 1.0 is before source_in (ignored); 2.0 -> 10.0s, 4.0 -> 11.0s, 12.0 -> past out (ignored).
+            "beats": [1.0, 2.0, 4.0, 12.0],
+            "kicks": [2.0, 6.0],
+            "snares": [4.0, 8.0]
+        }),
+    )]);
+    let grid = collect_beat_grid(&timeline, &indexes);
+    assert_eq!(grid.beats, vec![10.0, 11.0]);
+    assert_eq!(grid.kicks, vec![10.0, 12.0]);
+    assert_eq!(grid.snares, vec![11.0, 13.0]);
+    assert_eq!(grid.all_targets(), vec![10.0, 11.0, 12.0, 13.0]);
+}
+
 // ------------------------------------------------------------- track heights

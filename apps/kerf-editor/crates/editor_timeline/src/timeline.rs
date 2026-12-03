@@ -56,6 +56,7 @@
 //! "Offline". The view asks for frames only while stripes show.
 
 mod activity;
+mod beats;
 mod canvas;
 mod clip;
 mod drag;
@@ -76,6 +77,7 @@ mod viewport;
 mod watch;
 
 pub use activity::activity_label;
+pub use beats::{collect_beat_grid, BeatGrid};
 pub use drag::drawn_along;
 pub use editor_state::track_heights::{
     default_height, stepped_height, TRACK_LEAST, TRACK_MOST, TRACK_STEPS,
@@ -87,7 +89,7 @@ pub use gain::{add_gain_key, band_line, gain_at, gain_y, GAIN_CEILING, GAIN_FLOO
 pub use lanes::shown_version;
 pub use pointer::extend;
 pub use signal::{signal_at, signal_points};
-pub use strip::{strip_has_transport, StripFit};
+pub use strip::{active_sequence_label, strip_has_transport, StripFit};
 pub use tools::Tool;
 pub use viewport::{edge_pan_velocity, page_left, zoom_of_share, zoom_share};
 pub use watch::{watch_look, watched_clips, ClipWatch, WatchLook};
@@ -150,6 +152,8 @@ pub struct TimelineView {
     left: f64,
     scroll_y: f32,
     snap: bool,
+    /// Show beat/kick/snare grid lines on the ruler & lanes and include them as snap targets.
+    beat_grid: bool,
     tool: Tool,
     /// The lanes as last laid out: what a press hits, and what draws.
     view: Viewport,
@@ -245,6 +249,7 @@ impl TimelineView {
             left: 0.0,
             scroll_y: 0.0,
             snap: true,
+            beat_grid: false,
             tool: Tool::Selection,
             view: Viewport::default(),
             bounds: Rc::new(Cell::new(Bounds::default())),
@@ -324,6 +329,45 @@ impl TimelineView {
             self.snap = on;
             cx.notify();
         }
+    }
+
+    /// Whether the musical beat grid (beats/kicks/snares) and beat snapping are active.
+    pub fn beat_grid(&self) -> bool {
+        self.beat_grid
+    }
+
+    /// Toggles the musical beat grid and beat snapping, requesting `Command::MediaIndex` for
+    /// any unindexed media clips on the active timeline when turned on.
+    pub fn toggle_beat_grid(&mut self, cx: &mut Context<Self>) {
+        self.beat_grid = !self.beat_grid;
+        if self.beat_grid {
+            let unindexed: Vec<String> = {
+                let session = self.session.read(cx);
+                let mut ids = Vec::new();
+                for track in &session.timeline().tracks {
+                    for clip in &track.clips {
+                        if let Some(src) = clip.source_id.as_deref().filter(|s| !s.is_empty())
+                            && !session.state.media_indexes.contains_key(src)
+                            && !session.state.index_asked.contains(src)
+                            && !ids.iter().any(|existing| existing == src)
+                        {
+                            ids.push(src.to_owned());
+                        }
+                    }
+                }
+                ids
+            };
+            if !unindexed.is_empty() {
+                self.session.update(cx, |session, _| {
+                    for media in unindexed {
+                        session.state.index_asked.insert(media.clone());
+                        session.send(kerf_bridge::Command::MediaIndex { media });
+                    }
+                });
+            }
+            self.rebuild(cx);
+        }
+        cx.notify();
     }
 
     /// The tracks a source's picture and sound go on, as the person

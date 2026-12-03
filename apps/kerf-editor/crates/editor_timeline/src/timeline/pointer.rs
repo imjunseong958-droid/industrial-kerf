@@ -14,7 +14,7 @@ use editor_session::commands::RunCommand;
 use editor_state::model::ClipShow;
 use editor_ui::theme::layout;
 use gpui::{App, Context, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Window};
-use serde_json::json;
+use kerf_bridge::EditOp;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -131,7 +131,11 @@ impl TimelineView {
             );
             if !lane.locked && clip.duration_frames > 1 {
                 self.session.update(cx, |session, cx| {
-                    session.edit(vec![json!({"op": "split", "clip": id, "at": at})]);
+                    session.edit_ops(vec![EditOp::Split {
+                        clip: id,
+                        at,
+                        tail: None,
+                    }]);
                     cx.notify();
                 });
             }
@@ -192,8 +196,17 @@ impl TimelineView {
         if can {
             let playhead = self.last_position;
             let lane_y = y - layout::RULER + self.view.scroll_y;
-            let mut drag =
-                ClipDrag::new(&lanes, row, index, zone, self.tool, time, lane_y, playhead);
+            let mut drag = ClipDrag::new(
+                &lanes,
+                row,
+                index,
+                zone,
+                self.tool,
+                time,
+                lane_y,
+                playhead,
+                self.beat_grid,
+            );
             drag.press_window = f32::from(event.position.y);
             self.gesture = Some(Gesture::Clip(drag));
             self.drag_pointer = Some((x, f32::from(event.position.y)));
@@ -349,7 +362,7 @@ impl TimelineView {
         };
         let revision = self.session.read(cx).revision();
         let sent = self.session.update(cx, |session, cx| {
-            let sent = session.edit(vec![op]);
+            let sent = session.edit_ops(vec![op]);
             cx.notify();
             sent
         });

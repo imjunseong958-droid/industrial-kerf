@@ -39,6 +39,104 @@ impl TimelineView {
         self.add_track_menu(at, true, window, cx);
     }
 
+    /// Multi-Sequence Picker menu opened from the timeline strip: lists every sequence in the
+    /// project (calling `Command::SelectSequence`) plus "New Sequence" (`EditOp::AddSequence`).
+    pub(super) fn sequence_menu(
+        &mut self,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.offline(cx) {
+            return;
+        }
+        let timeline = self.session.read(cx).timeline().clone();
+        let active_id = timeline
+            .sequence
+            .clone()
+            .or_else(|| timeline.sequences.first().map(|s| s.id.clone()));
+        let this = cx.weak_entity();
+        let mut items: Vec<ui::MenuItem> = timeline
+            .sequences
+            .iter()
+            .map(|seq| {
+                let id = seq.id.clone();
+                let is_active = active_id.as_deref() == Some(id.as_str());
+                let name = if seq.name.trim().is_empty() {
+                    id.clone()
+                } else {
+                    seq.name.clone()
+                };
+                let label = format!("{name}  ·  {}×{}", seq.width, seq.height);
+                let this = this.clone();
+                ui::MenuItem::new(label)
+                    .checked(is_active)
+                    .on_choose(move |_, cx| {
+                        let _ = this.update(cx, |view, cx| {
+                            view.session.update(cx, |session, cx| {
+                                session.select_sequence(Some(id.clone()));
+                                cx.notify();
+                            });
+                        });
+                    })
+            })
+            .collect();
+
+        let existing_ids: Vec<String> = timeline.sequences.iter().map(|s| s.id.clone()).collect();
+        let next_num = (2usize..)
+            .find(|n| !existing_ids.iter().any(|id| id == &format!("s{n}")))
+            .unwrap_or(existing_ids.len() + 1);
+        let new_id = format!("s{next_num}");
+        let new_name = format!("Sequence {next_num}");
+        let width = timeline.width.unwrap_or(1920).max(2);
+        let height = timeline.height.unwrap_or(1080).max(2);
+        let rate_spec = match timeline.rate.as_deref().filter(|r| !r.is_empty()) {
+            Some(r) => kerf_bridge::RateSpec::Text(r.to_owned()),
+            None => kerf_bridge::RateSpec::Fps(timeline.rate()),
+        };
+        let sample_rate = timeline.sample_rate;
+        let this_new = this.clone();
+        let add_item = ui::MenuItem::new("New Sequence")
+            .icon(Icon::Plus)
+            .separated()
+            .on_choose(move |_, cx| {
+                let _ = this_new.update(cx, |view, cx| {
+                    let ops = vec![
+                        kerf_bridge::EditOp::AddSequence {
+                            id: Some(new_id.clone()),
+                            name: new_name.clone(),
+                            width,
+                            height,
+                            rate: rate_spec.clone(),
+                            sample_rate,
+                            color: None,
+                            start: None,
+                        },
+                        kerf_bridge::EditOp::AddTrack {
+                            kind: "video".to_owned(),
+                            id: Some("v1".to_owned()),
+                            name: Some("V1".to_owned()),
+                            sequence: Some(new_id.clone()),
+                        },
+                        kerf_bridge::EditOp::AddTrack {
+                            kind: "audio".to_owned(),
+                            id: Some("a1".to_owned()),
+                            name: Some("A1".to_owned()),
+                            sequence: Some(new_id.clone()),
+                        },
+                    ];
+                    view.session.update(cx, |session, cx| {
+                        if session.edit_ops(ops) {
+                            session.select_sequence(Some(new_id.clone()));
+                        }
+                        cx.notify();
+                    });
+                });
+            });
+        items.push(add_item);
+        self.open_menu(items, at, 224.0, false, window, cx);
+    }
+
     /// Each command's keys in the keymap in use, read again as the session
     /// says the keymap has changed.
     pub(super) fn follow_keymap(&mut self, cx: &App) {

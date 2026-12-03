@@ -111,9 +111,56 @@ pub(super) fn paint_ruler(
     masked(window, ruler, |window| {
         paint_bands(frame, pen, width, window);
         paint_ticks(frame, (major, minor), pen, width, fonts, window, cx);
+        if frame.beat_grid && !lanes.beats.is_empty() {
+            paint_beat_ticks(frame, pen, width, window);
+        }
         paint_pins(frame, pen, width, window);
         paint_marks(view, frame.marks, lanes.end, pen, width, window);
     });
+}
+
+/// Compact rhythmic ticks along the bottom of the ruler for beats, snares, and kicks.
+fn paint_beat_ticks(frame: &Frame, pen: Pen, width: f32, window: &mut Window) {
+    let view = &frame.view;
+    let grid = &frame.lanes.beats;
+    let draw = |times: &[f64], tall: f32, color: gpui::Rgba, window: &mut Window| {
+        let mut last_x = f32::NEG_INFINITY;
+        for &t in times {
+            let x = view.x(t).floor();
+            if x < -1.0 {
+                continue;
+            }
+            if x > width + 1.0 {
+                break;
+            }
+            if (x - last_x).abs() < 2.0 {
+                continue;
+            }
+            last_x = x;
+            window.paint_quad(fill(
+                pen.rect(x, layout::RULER - 1.0 - tall, 1.0, tall),
+                color,
+            ));
+        }
+    };
+    draw(
+        &grid.beats,
+        4.0,
+        theme::with_alpha(theme::ink2(), 0.55),
+        window,
+    );
+    draw(
+        &grid.snares,
+        6.0,
+        theme::with_alpha(theme::pos(), 0.85),
+        window,
+    );
+    draw(
+        &grid.kicks,
+        8.0,
+        theme::with_alpha(theme::warn(), 0.95),
+        window,
+    );
 }
 
 /// Each open proposal's band, under everything on the ruler.

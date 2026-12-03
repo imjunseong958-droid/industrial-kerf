@@ -16,7 +16,10 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum RuntimeRequest {
-    GetState,
+    GetState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<String>,
+    },
     /// The canonical `.kerf` document, optionally annotated with end times
     /// and source outs.
     GetDocument {

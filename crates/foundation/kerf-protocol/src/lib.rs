@@ -23,7 +23,9 @@ mod status;
 mod view;
 
 pub use author::{Author, AuthorKind};
-pub use edit::{EditKey, EditOp, EditParam, GeneratorSpec, MaskOutline, RateSpec, TrimSide};
+pub use edit::{
+    EditKey, EditOp, EditParam, GeneratorSpec, MaskOutline, RateSpec, SpeedKeySpec, TrimSide,
+};
 pub use error::{ErrorCode, RuntimeError};
 /// A keyframe's ease ([`ViewKey::interp`], [`EditKey::interp`]), the model's own.
 pub use kerf_model::Interp;

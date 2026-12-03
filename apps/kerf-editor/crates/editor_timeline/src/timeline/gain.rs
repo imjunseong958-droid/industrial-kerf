@@ -346,9 +346,17 @@ impl TimelineView {
         let gain = band.gain();
         let revision = self.session.read(cx).revision();
         let sent = self.session.update(cx, |session, cx| {
-            let sent = session.edit(vec![
-                json!({"op": "set", "clip": band.clip, "props": {"gain": gain}}),
-            ]);
+            let op = kerf_bridge::EditOp::Set {
+                clip: band.clip.clone(),
+                props: std::collections::BTreeMap::from([("gain".into(), gain)]),
+                name: None,
+                enabled: None,
+                parent: None,
+                retime: None,
+                angle: None,
+                caption: None,
+            };
+            let sent = session.edit_ops(vec![op]);
             cx.notify();
             sent
         });

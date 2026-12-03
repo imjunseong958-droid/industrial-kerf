@@ -126,6 +126,11 @@ pub struct Session {
     pub state: EditorState,
     pub prefs: Prefs,
     pub picture: Option<Picture>,
+    /// Latest 16-bit HDR scope signal frame taken from [`kerf_bridge::Bridge::signal`].
+    pub signal: Option<kerf_bridge::Signal>,
+    /// Current playback monitor volume (`0.0..=1.0`) and mute switch.
+    pub volume: f32,
+    pub muted: bool,
     /// Target device pixels the stage last drew the picture into, so new
     /// playback frames downsample straight to 1:1 display pixels before
     /// uploading to GPUI's atlas.
@@ -505,6 +510,9 @@ impl Session {
                 state: EditorState::default(),
                 prefs,
                 picture: None,
+                signal: None,
+                volume: 1.0,
+                muted: false,
                 picture_target: Cell::new(None),
                 picture_id: 0,
                 playhead: cx.new(|_| Playhead),
@@ -656,6 +664,7 @@ impl Session {
             more = events.len() >= DRAIN_MOST;
         }
         let frame = bridge.frame();
+        let scope_signal = bridge.signal();
         // What any view may draw changed; only the playhead, the picture or
         // the caption did.
         let mut changed = false;
@@ -741,6 +750,7 @@ impl Session {
                     // The jobs kerfd has, this window's or another's, finished
                     // ones among them (Finish's Deliver page, the toolbar).
                     self.send(Command::RenderQueue);
+                    self.send(Command::PresetLibrary);
                     // Live Sync as it was left for this project.
                     if self
                         .project
@@ -781,10 +791,13 @@ impl Session {
             if same {
                 continue;
             }
+            if matches!(*event, Event::LookSaved { .. }) {
+                self.send(Command::PresetLibrary);
+            }
             match change {
                 Change::Clock => ticked = true,
-                // No view draws the meter.
-                _ if matches!(*event, Event::Meter(_)) => {}
+                // Live stereo VU meter redraws through Playhead without re-laying out the window.
+                _ if matches!(*event, Event::Meter(_)) => ticked = true,
                 // Playing, or not, as it was (each seek while paused says
                 // so): heard, and nothing drawn again.
                 Change::Playback if self.state.playing == was_playing => {}
@@ -809,6 +822,10 @@ impl Session {
         {
             cx.emit(Change::Clock);
             ticked = true;
+        }
+        if let Some(sig) = scope_signal {
+            self.signal = Some(sig);
+            changed = true;
         }
         if self
             .state
@@ -1114,6 +1131,12 @@ impl Session {
             .unwrap_or_else(|| "Industrial Kerf".into())
     }
 
+    /// Typed edits, in frames of the sequence.
+    pub fn edit_ops(&mut self, ops: Vec<kerf_bridge::EditOp>) -> bool {
+        let revision = self.revision();
+        self.send(Command::Edit { ops, revision })
+    }
+
     /// Typed edits, in frames of the sequence, each written as JSON (an
     /// [`kerf_bridge::EditOp`]): refused, as the bridge refused them, when
     /// one does not read as an op.
@@ -1125,6 +1148,56 @@ impl Session {
             Ok(ops) => self.send(Command::Edit { ops, revision }),
             Err(_) => self.may_send(&CommandName::Edit) && self.refused(),
         }
+    }
+
+    /// Set playback monitor volume (`0.0..=1.0`) and unmute when positive.
+    pub fn set_volume(&mut self, volume: f32) -> bool {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.volume = clamped;
+        self.muted = clamped <= 0.0;
+        self.send(Command::Volume { value: clamped })
+    }
+
+    /// Toggle playback monitor mute while preserving the previous non-zero volume.
+    pub fn toggle_mute(&mut self) -> bool {
+        self.muted = !self.muted;
+        if !self.muted && self.volume <= 0.0 {
+            self.volume = 1.0;
+        }
+        let effective = if self.muted { 0.0 } else { self.volume };
+        self.send(Command::Volume { value: effective })
+    }
+
+    /// Switch the active sequence shown in the timeline and playback viewer.
+    pub fn select_sequence(&mut self, sequence: Option<String>) -> bool {
+        self.selection.clear();
+        self.chosen_mask = None;
+        self.send(Command::SelectSequence { sequence })
+    }
+
+    /// Request a 16-bit HDR scope signal frame at the current playhead for Finish ▸ Scopes.
+    pub fn request_scope_signal(&mut self) -> bool {
+        let time = self.state.position.max(0.0);
+        let sequence = self.state.snapshot.timeline.sequence.clone();
+        self.send(Command::ScopeSignal { time, sequence })
+    }
+
+    /// Save a clip's enabled picture effects as a reusable look in `presets/looks/`.
+    pub fn save_look(&mut self, clip: String, name: String, replace: bool) -> bool {
+        self.send(Command::LookSave {
+            clip,
+            name,
+            replace,
+        })
+    }
+
+    /// Apply a saved look file from `presets/looks/` onto `clip`.
+    pub fn apply_look(&mut self, clip: String, path: String) -> bool {
+        self.send(Command::LookApply { clip, path })
     }
 
     pub fn undo(&mut self) {
@@ -2236,6 +2309,7 @@ impl Session {
             "previewRequired": self.state.play_waits(),
             "projectionStatus": self.state.snapshot.projection_status,
             "previewRenderable": self.state.preview_renderable(),
+            "sequence": self.state.snapshot.timeline.sequence,
         });
         if let Some((track, clip)) = self.selection.first().and_then(|id| timeline.clip(id)) {
             let kind = match track.kind {

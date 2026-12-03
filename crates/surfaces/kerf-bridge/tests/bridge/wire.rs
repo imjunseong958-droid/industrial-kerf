@@ -948,7 +948,11 @@ fn edit_op() -> impl Strategy<Value = EditOp> {
                 frames,
                 ripple,
             }),
-        (text(), any::<i64>()).prop_map(|(clip, frames)| EditOp::Roll { clip, frames }),
+        (text(), any::<i64>(), any::<bool>()).prop_map(|(clip, frames, alone)| EditOp::Roll {
+            clip,
+            frames,
+            alone,
+        }),
         (text(), any::<i64>()).prop_map(|(clip, frames)| EditOp::Slip { clip, frames }),
         (text(), any::<i64>()).prop_map(|(clip, frames)| EditOp::Slide { clip, frames }),
         (text(), any::<i64>(), some_text()).prop_map(|(clip, frames, track)| EditOp::Move {
@@ -968,7 +972,12 @@ fn edit_op() -> impl Strategy<Value = EditOp> {
         (text(), edit_params(), some_text()).prop_map(|(clip, props, name)| EditOp::Set {
             clip,
             props,
-            name
+            name,
+            enabled: None,
+            parent: None,
+            retime: None,
+            angle: None,
+            caption: None,
         }),
         (
             text(),
@@ -1095,4 +1104,45 @@ fn param_json() -> impl Strategy<Value = Json> {
         (keys, any_json.clone()).prop_map(|(keys, beside)| json!({ "keys": keys, "loop": beside })),
         any_json,
     ]
+}
+
+#[test]
+fn select_sequence_and_media_index_drum_fields_round_trip() {
+    let cmd = Command::SelectSequence {
+        sequence: Some("s2".into()),
+    };
+    let wire = serde_json::to_value(&cmd).unwrap();
+    assert_eq!(wire["type"], "select_sequence");
+    assert_eq!(wire["sequence"], "s2");
+    assert_eq!(serde_json::from_value::<Command>(wire).unwrap(), cmd);
+
+    let event = Event::MediaIndex(kerf_bridge::event::MediaIndexEvent {
+        media: "m1".into(),
+        duration: 8.0,
+        beats: vec![0.5, 1.0, 1.5],
+        kicks: vec![0.5, 1.5],
+        snares: vec![1.0],
+        ..kerf_bridge::event::MediaIndexEvent::default()
+    });
+    let encoded = serde_json::to_value(&event).unwrap();
+    assert_eq!(encoded["beats"], json!([0.5, 1.0, 1.5]));
+    assert_eq!(encoded["kicks"], json!([0.5, 1.5]));
+    assert_eq!(encoded["snares"], json!([1.0]));
+    assert_eq!(serde_json::from_value::<Event>(encoded).unwrap(), event);
+
+    // Backward compatibility: older index JSON without beats/kicks/snares still deserializes cleanly.
+    let legacy: Event = serde_json::from_value(json!({
+        "type": "media_index",
+        "media": "m1",
+        "duration": 4.0,
+        "onsets": [0.25, 0.75]
+    }))
+    .unwrap();
+    match legacy {
+        Event::MediaIndex(idx) => {
+            assert!(idx.beats.is_empty() && idx.kicks.is_empty() && idx.snares.is_empty());
+            assert_eq!(idx.onsets, vec![0.25, 0.75]);
+        }
+        other => panic!("expected MediaIndex, got {other:?}"),
+    }
 }

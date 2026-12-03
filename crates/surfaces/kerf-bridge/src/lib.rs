@@ -132,7 +132,7 @@ pub use kerf_collab::scaffold::Created as CreatedProject;
 pub use kerf_collab::scaffold::GitHubRepository;
 pub use kerf_playback::drawing_settled;
 pub use kerf_runtime::{
-    EditKey, EditOp, EditParam, GeneratorSpec, MaskOutline, RateSpec, TrimSide,
+    EditKey, EditOp, EditParam, GeneratorSpec, MaskOutline, RateSpec, SpeedKeySpec, TrimSide,
 };
 pub use media::CastEntry;
 pub use paperwork::CaptionsRequest;
@@ -188,6 +188,8 @@ struct Shared {
     directory: PathBuf,
     /// The project as edited, its media paths resolved.
     model: Mutex<Option<Project>>,
+    /// The sequence selected in the editor (`None` means the project's first sequence).
+    selected_sequence: Mutex<Option<String>>,
     /// Kerf's agent: whether a turn runs, and what stops it.
     agent: agent::Turns,
     /// What the viewer plays, shows and was asked to seek to.
@@ -218,6 +220,15 @@ struct Shared {
     /// agent ([`tools`]). Closed with the bridge, so that [`drawing_settled`] can wait for
     /// the ones under way before the process exits.
     drawers: kerf_playback::Drawers,
+}
+
+impl Shared {
+    pub(crate) fn active_sequence(&self) -> Option<String> {
+        self.selected_sequence
+            .lock()
+            .ok()
+            .and_then(|seq| seq.clone())
+    }
 }
 
 /// One project open in the editor: commands in through [`Bridge::send`], events out through
@@ -383,6 +394,7 @@ impl Bridge {
             revision: AtomicU64::new(0),
             directory: directory.clone(),
             model: Mutex::new(None),
+            selected_sequence: Mutex::new(None),
             agent: Default::default(),
             viewer: Default::default(),
             preview: Default::default(),
@@ -522,7 +534,8 @@ impl Bridge {
                 true
             }
             Command::Check { sequence } => {
-                qc::spawn(self.shared.clone(), self.events_tx.clone(), sequence);
+                let seq = sequence.or_else(|| self.shared.active_sequence());
+                qc::spawn(self.shared.clone(), self.events_tx.clone(), seq);
                 true
             }
             // Not queued behind the runtime worker: a making is stopped when it is asked.
@@ -544,11 +557,13 @@ impl Bridge {
                 true
             }
             Command::Loudness { sequence } => {
-                analysis::loudness(self.shared.clone(), self.events_tx.clone(), sequence);
+                let seq = sequence.or_else(|| self.shared.active_sequence());
+                analysis::loudness(self.shared.clone(), self.events_tx.clone(), seq);
                 true
             }
             Command::ScopeSignal { time, sequence } => {
-                analysis::scope_signal(self.shared.clone(), self.events_tx.clone(), time, sequence);
+                let seq = sequence.or_else(|| self.shared.active_sequence());
+                analysis::scope_signal(self.shared.clone(), self.events_tx.clone(), time, seq);
                 true
             }
             Command::MediaInfo { media } => {

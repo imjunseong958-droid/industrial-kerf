@@ -1308,6 +1308,12 @@ pub struct MediaIndexEvent {
     pub peaks: Vec<Peak>,
     pub onsets: Vec<f64>,
     pub tempo: Option<Tempo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beats: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kicks: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snares: Vec<f64>,
 }
 
 /// A shot the cuts of a media make, in seconds.

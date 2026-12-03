@@ -25,10 +25,13 @@ fn dimension(value: f64) -> u32 {
 
 /// The viewer frame: the sequence canvas, with its longest edge at most
 /// 1920 pixels.
-fn preview_frame_size(project: &Project) -> (u32, u32) {
-    let (width, height) = project.sequences.first().map_or((1920, 1080), |sequence| {
-        (sequence.width.max(2), sequence.height.max(2))
-    });
+fn preview_frame_size(project: &Project, sequence: Option<&str>) -> (u32, u32) {
+    let (width, height) = sequence
+        .and_then(|id| project.sequence(id))
+        .or_else(|| project.sequences.first())
+        .map_or((1920, 1080), |sequence| {
+            (sequence.width.max(2), sequence.height.max(2))
+        });
     let scale = (1920.0 / f64::from(width.max(height))).min(1.0);
     (
         dimension(f64::from(width) * scale),
@@ -286,7 +289,12 @@ impl Player {
                 text: String::new(),
             },
         );
-        let plan = kerf_playback::preview_plan(&project);
+        let active_seq = if rendered {
+            None
+        } else {
+            shared.active_sequence()
+        };
+        let plan = kerf_playback::preview_plan_for(&project, active_seq.as_deref());
         let message = plan
             .reasons
             .iter()
@@ -354,7 +362,12 @@ impl Player {
         tx: &Outbox,
         shared: &Shared,
     ) {
-        let size = preview_frame_size(&project);
+        let active_seq = if self.native {
+            shared.active_sequence()
+        } else {
+            None
+        };
+        let size = preview_frame_size(&project, active_seq.as_deref());
         // A new worker prevents old-project frames from resurfacing after an edit.
         self.session = match PlaybackSession::open(
             project,
@@ -362,6 +375,7 @@ impl Player {
                 .with_frame_size(size.0, size.1)
                 .with_composited(composited)
                 .with_pass(pass)
+                .with_sequence(active_seq)
                 .with_drawers(shared.drawers.clone()),
         ) {
             Ok(session) => {

@@ -94,6 +94,8 @@ pub struct Context {
     /// Diverged when project.kerf changed outside Kerf since the editor
     /// last wrote it.
     pub projection_status: Option<ProjectionStatus>,
+    /// Active sequence id (first sequence when absent).
+    pub sequence: Option<String>,
     /// Where the project stands against its Git repository; absent until
     /// the first status arrives.
     pub collab: Option<CollabState>,
@@ -1410,7 +1412,7 @@ pub fn run(id: &str, context: &Context, params: &Value) -> Result<Request, Strin
             kind: kind.into(),
             id: None,
             name: Some(name),
-            sequence: None,
+            sequence: context.sequence.clone(),
         })
     };
     Ok(match id {
@@ -1478,7 +1480,7 @@ pub fn run(id: &str, context: &Context, params: &Value) -> Result<Request, Strin
             name: params.string("name"),
             color: None,
             note: None,
-            sequence: None,
+            sequence: context.sequence.clone(),
         }),
         "sequence.renderPreview" => Request::Preview,
         "sequence.addVideoTrack" => track("video", "Video", context.video_tracks),
@@ -1488,8 +1490,10 @@ pub fn run(id: &str, context: &Context, params: &Value) -> Result<Request, Strin
             height: Some(params.require_size("height")?),
             name: None,
             rate: None,
+            sample_rate: None,
+            color: None,
             start: None,
-            sequence: None,
+            sequence: context.sequence.clone(),
         }),
         "clip.move" => edit(EditOp::Move {
             clip: params.require_string("clip")?,
@@ -1509,6 +1513,7 @@ pub fn run(id: &str, context: &Context, params: &Value) -> Result<Request, Strin
         "clip.roll" => edit(EditOp::Roll {
             clip: params.require_string("clip")?,
             frames: params.require_int("frames")?,
+            alone: params.bool("alone")?.unwrap_or(false),
         }),
         "clip.slip" => edit(EditOp::Slip {
             clip: params.require_string("clip")?,
@@ -1520,7 +1525,9 @@ pub fn run(id: &str, context: &Context, params: &Value) -> Result<Request, Strin
         }),
         "track.set" => edit(EditOp::SetTrack {
             track: params.require_string("track")?,
-            sequence: None,
+            sequence: context.sequence.clone(),
+            name: params.string("name"),
+            bus: params.string("bus"),
             enabled: params.bool("enabled")?,
             locked: params.bool("locked")?,
             muted: params.bool("muted")?,
@@ -1532,7 +1539,9 @@ pub fn run(id: &str, context: &Context, params: &Value) -> Result<Request, Strin
             quality: RenderQuality::Master,
         },
         "qc.run" => Request::Check {
-            sequence: params.trimmed("sequence"),
+            sequence: params
+                .trimmed("sequence")
+                .or_else(|| context.sequence.clone()),
         },
         "proposal.accept" | "proposal.reject" | "proposal.forward" => {
             let proposal_id = match params.string("proposal") {
@@ -1643,8 +1652,13 @@ pub fn run(id: &str, context: &Context, params: &Value) -> Result<Request, Strin
             if media.is_empty() || frames <= 0 || tracks.is_empty() {
                 return Err("a source edit needs media, a length, and tracks".into());
             }
-            let (media, generator, ids, sequence, mode) =
-                (Some(media), None, Vec::new(), None, None);
+            let (media, generator, ids, sequence, mode) = (
+                Some(media),
+                None,
+                Vec::new(),
+                context.sequence.clone(),
+                None,
+            );
             edit(if id == "source.insert" {
                 EditOp::Insert {
                     media,

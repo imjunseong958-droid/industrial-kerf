@@ -53,10 +53,11 @@ pub use skim::{skim, Heard, Kept};
 pub use stand_in::{placed_clips, poster_source, releases_cover};
 pub use tools::{mask_tool_id, MaskTool};
 pub use transport::{
-    fit_3d_button_label, fit_3d_shape_label, neural_button_label, neural_button_tip,
-    neural_decode_label, neural_frame_mode_label, neural_lookdev_button_label,
-    track_camera_button_label, transport_reasons, transport_tip, viewer_pass_button_label,
-    viewer_pass_label, FIT_3D_SHAPES, TRANSPORT, VIEWER_PASSES,
+    fit_3d_button_label, fit_3d_shape_label, meter_bar_fill, neural_button_label,
+    neural_button_tip, neural_decode_label, neural_frame_mode_label, neural_lookdev_button_label,
+    next_volume_step, track_camera_button_label, transport_reasons, transport_tip,
+    viewer_pass_button_label, viewer_pass_label, volume_button_label, FIT_3D_SHAPES, TRANSPORT,
+    VIEWER_PASSES,
 };
 
 use activity::{Hue, Said};

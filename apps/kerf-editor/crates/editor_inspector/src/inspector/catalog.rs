@@ -28,6 +28,7 @@ pub(super) struct Param {
     pub(super) max: Option<f64>,
     pub(super) unit: Option<String>,
     pub(super) options: Vec<String>,
+    pub(super) animatable: bool,
     pub(super) doc: String,
 }
 
@@ -49,6 +50,7 @@ impl Param {
             max: def.max.filter(|max| max.is_finite()),
             unit: def.unit,
             options: def.options.unwrap_or_default(),
+            animatable: def.animatable,
             doc: def.doc,
         }
     }
@@ -153,5 +155,48 @@ pub(super) fn catalog() -> &'static Catalog {
             kerf_bridge::clip_properties(),
             kerf_bridge::fx_catalog_all(),
         )
+    })
+}
+
+/// Mask parameters matching `kerf_model::Catalog::mask_props()`.
+pub(super) fn mask_params() -> &'static [Param] {
+    static PARAMS: OnceLock<Vec<Param>> = OnceLock::new();
+    PARAMS.get_or_init(|| {
+        vec![
+            Param {
+                name: "feather".to_owned(),
+                kind: Kind::Number,
+                default: serde_json::json!(0.0),
+                min: Some(0.0),
+                max: Some(500.0),
+                unit: Some("px".to_owned()),
+                options: Vec::new(),
+                animatable: true,
+                doc: "Softness of the mask edge in pixels.".to_owned(),
+            },
+            Param {
+                name: "opacity".to_owned(),
+                kind: Kind::Number,
+                default: serde_json::json!(1.0),
+                min: Some(0.0),
+                max: Some(1.0),
+                unit: None,
+                options: Vec::new(),
+                animatable: true,
+                doc: "Strength of the mask (0 transparent to 1 opaque).".to_owned(),
+            },
+            Param {
+                name: "expansion".to_owned(),
+                kind: Kind::Number,
+                default: serde_json::json!(0.0),
+                min: Some(-100.0),
+                max: Some(100.0),
+                unit: Some("px".to_owned()),
+                options: Vec::new(),
+                animatable: true,
+                doc: "Grows (positive) or shrinks (negative) the mask boundary in pixels."
+                    .to_owned(),
+            },
+        ]
     })
 }

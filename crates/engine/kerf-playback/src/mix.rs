@@ -203,8 +203,21 @@ impl Mixer {
 /// sequences and all, and the project itself never changes. A track muted
 /// in the project stays muted. `None` when no id in `solo` names an audio
 /// track of the program sequence, and the whole mix plays.
-pub(crate) fn soloed_sounds(project: &Project, solo: &[Id]) -> Option<Vec<ProgramSound>> {
-    let sequence = project.sequences.first()?;
+pub(crate) fn soloed_sounds(
+    project: &Project,
+    sequence_id: Option<&str>,
+    solo: &[Id],
+) -> Option<Vec<ProgramSound>> {
+    let seq_idx = match sequence_id {
+        Some(id) => project.sequences.iter().position(|s| s.id == id)?,
+        None => {
+            if project.sequences.is_empty() {
+                return None;
+            }
+            0
+        }
+    };
+    let sequence = &project.sequences[seq_idx];
     let heard = |kind: TrackKind, id: &Id| kind == TrackKind::Audio && solo.contains(id);
     if !sequence
         .tracks
@@ -214,13 +227,13 @@ pub(crate) fn soloed_sounds(project: &Project, solo: &[Id]) -> Option<Vec<Progra
         return None;
     }
     let mut soloed = project.clone();
-    for track in &mut soloed.sequences[0].tracks {
+    for track in &mut soloed.sequences[seq_idx].tracks {
         if track.kind == TrackKind::Audio && !heard(track.kind, &track.id) {
             track.muted = true;
         }
     }
     // A program a render cannot mix plays no sound, as it does unsoloed.
-    Some(program_sound(&soloed, Catalog::builtin(), None).unwrap_or_default())
+    Some(program_sound(&soloed, Catalog::builtin(), sequence_id).unwrap_or_default())
 }
 
 /// One clip's sound, decoded and run through its filters.

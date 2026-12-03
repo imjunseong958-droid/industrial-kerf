@@ -14,6 +14,7 @@ pub(crate) fn shared(directory: &Path) -> Shared {
         revision: AtomicU64::new(0),
         directory: directory.to_owned(),
         model: Mutex::new(None),
+        selected_sequence: Mutex::new(None),
         agent: Default::default(),
         viewer: Default::default(),
         preview: Default::default(),

@@ -103,6 +103,39 @@ pub fn track_camera_button_label(running: bool) -> &'static str {
     }
 }
 
+/// Converts a peak meter reading in dBFS (`-60..=0`) to a normalized `0.0..=1.0` bar fill.
+pub fn meter_bar_fill(db: f64) -> f32 {
+    if !db.is_finite() || db <= -60.0 {
+        0.0
+    } else if db >= 0.0 {
+        1.0
+    } else {
+        ((db + 60.0) / 60.0) as f32
+    }
+}
+
+/// Compact transport label for the playback monitor volume / mute state.
+pub fn volume_button_label(volume: f32, muted: bool) -> String {
+    if muted || !volume.is_finite() || volume <= 0.005 {
+        "Muted".to_owned()
+    } else {
+        format!("{:.0}%", (volume.clamp(0.0, 1.0) * 100.0).round())
+    }
+}
+
+/// Steps the monitor volume through standard attenuation presets (`100% → 75% → 50% → 25% → 100%`).
+pub fn next_volume_step(volume: f32) -> f32 {
+    if !volume.is_finite() || volume > 0.875 {
+        0.75
+    } else if volume > 0.625 {
+        0.5
+    } else if volume > 0.375 {
+        0.25
+    } else {
+        1.0
+    }
+}
+
 /// What a transport control's tip says: its name while it can be pressed;
 /// greyed, its name and why not.
 pub fn transport_tip(name: &str, reason: Option<&str>) -> String {
@@ -299,8 +332,8 @@ impl StageView {
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(theme::space::S4))
-            .px(px(theme::space::S8))
+            .gap(px(theme::space::S2))
+            .px(px(theme::space::S6))
             // Go to start, Previous frame, Play, Next frame, Go to end: each
             // its command, its key in its tip, greyed with why while it
             // cannot run.
@@ -309,8 +342,8 @@ impl StageView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(theme::space::S4))
-                    .pl(px(theme::space::S4))
+                    .gap(px(theme::space::S2))
+                    .pl(px(theme::space::S2))
                     .child(ui::label(position, text::TIMECODE_STRONG, theme::ink()))
                     .child(ui::label("/", text::TIMECODE, theme::ink3()))
                     .child(ui::label(length, text::TIMECODE, theme::ink3())),
@@ -318,7 +351,7 @@ impl StageView {
             .child(loop_button(looping, marked, &keys, cx))
             .child(self.zoom_button(&keys, cx))
             .child(self.pass_button(cx))
-            .child(ui::hairline(false).h(px(16.0)).mx(px(theme::space::S4)))
+            .child(ui::hairline(false).h(px(16.0)).mx(px(theme::space::S2)))
             .children(self.tool_buttons(drawable, cx))
             .child(self.fit_3d_button(drawable, cx))
             .child(self.fit_3d_shape_button(drawable, cx))
@@ -332,14 +365,142 @@ impl StageView {
                     })
                     .map(|hint| {
                         ui::line(hint, text::CONTROL, theme::ink3())
-                            .pl(px(theme::space::S6))
+                            .pl(px(theme::space::S4))
                             .min_w_0()
                             .flex_shrink()
                     }),
             )
             .child(div().flex_1())
+            .child(self.audio_controls(cx))
             .children(preview_control)
             .child(neural_controls)
+    }
+
+    /// Live stereo VU meter (`Event::Meter`) + monitor mute/volume controls (`Command::Volume`).
+    fn audio_controls(&self, cx: &Context<Self>) -> Div {
+        let session = self.session.read(cx);
+        let connected = session.state.connection == Connection::Connected;
+        let volume = session.volume;
+        let muted = session.muted;
+        let meter = session.state.meter;
+        let silent = muted || volume <= 0.005;
+        let (left_db, right_db) = meter
+            .map(|[l, r]| (l, r))
+            .unwrap_or((f64::NEG_INFINITY, f64::NEG_INFINITY));
+        let left_fill = if silent { 0.0 } else { meter_bar_fill(left_db) };
+        let right_fill = if silent {
+            0.0
+        } else {
+            meter_bar_fill(right_db)
+        };
+        let bar_color = |db: f64| {
+            if db >= -1.0 {
+                theme::neg()
+            } else if db >= -6.0 {
+                theme::warn()
+            } else {
+                theme::pos()
+            }
+        };
+        let meter_tip = match meter {
+            Some([l, r]) if l.is_finite() || r.is_finite() => {
+                let fmt = |v: f64| {
+                    if v.is_finite() && v > -120.0 {
+                        format!("{v:.1}")
+                    } else {
+                        "−∞".to_owned()
+                    }
+                };
+                format!("Stereo peak: L {} · R {} dBFS", fmt(l), fmt(r))
+            }
+            _ => "Stereo peak meter (dBFS)".to_owned(),
+        };
+        let mute_btn = icon_button(
+            "transport-mute",
+            if silent { Icon::Mute } else { Icon::Audio },
+        )
+        .on(muted)
+        .disabled(!connected)
+        .tooltip(if muted {
+            "Unmute monitor"
+        } else {
+            "Mute monitor"
+        })
+        .reason("Connect to kerfd to control monitor volume")
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.session.update(cx, |session, cx| {
+                session.toggle_mute();
+                cx.notify();
+            });
+        }));
+        let vol_label = volume_button_label(volume, muted);
+        let bar_w = 28.0_f32;
+        let vu_meter = ui::tip_on(
+            div()
+                .id("transport-vu-meter")
+                .w(px(bar_w))
+                .h(px(22.0))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(2.0))
+                .px(px(2.0))
+                .rounded(px(theme::radius::CONTROL))
+                .when(connected, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(theme::raised()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.session.update(cx, |session, cx| {
+                                let target = if session.muted {
+                                    session.volume.max(0.25)
+                                } else {
+                                    next_volume_step(session.volume)
+                                };
+                                session.set_volume(target);
+                                cx.notify();
+                            });
+                        }))
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(3.0))
+                        .rounded(px(1.5))
+                        .bg(theme::raised())
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(px(((bar_w - 4.0) * left_fill).round()))
+                                .bg(bar_color(left_db)),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(3.0))
+                        .rounded(px(1.5))
+                        .bg(theme::raised())
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(px(((bar_w - 4.0) * right_fill).round()))
+                                .bg(bar_color(right_db)),
+                        ),
+                ),
+            Some(ui::Tip::new(format!(
+                "{meter_tip} · Monitor {vol_label} (click to step)"
+            ))),
+        );
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(theme::space::S2))
+            .pr(px(theme::space::S2))
+            .child(mute_btn)
+            .child(vu_meter)
     }
 
     /// Live Neural Viewport controls: a single compact Lookdev/mode trigger ("Look",
@@ -456,7 +617,7 @@ impl StageView {
     fn zoom_button(&self, keys: &HashMap<String, String>, cx: &Context<Self>) -> Div {
         div()
             .relative()
-            .pl(px(theme::space::S4))
+            .pl(px(theme::space::S2))
             .child(ui::tip_on(
                 theme::type_style(
                     ui::capture_trigger("viewer-zoom", {
@@ -904,7 +1065,7 @@ fn loop_button(
     keys: &HashMap<String, String>,
     cx: &Context<StageView>,
 ) -> Div {
-    div().pl(px(theme::space::S8)).child(
+    div().pl(px(theme::space::S2)).child(
         icon_button("loop-playback", Icon::Loop)
             .on(looping)
             .tooltip(if looping && marked {

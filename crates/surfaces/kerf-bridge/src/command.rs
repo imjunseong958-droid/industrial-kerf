@@ -67,6 +67,12 @@ fn default_versions() -> usize {
 pub enum Command {
     /// Ask kerfd for the project and send its `state` even when nothing changed.
     Refresh,
+    /// Switch the active sequence shown by the editor and playback (`None` selects the first
+    /// sequence): publishes `state` for that sequence and reopens playback on it.
+    SelectSequence {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<String>,
+    },
     /// Reach kerfd again, starting it when none runs for the project: `connection`, then
     /// `state`.
     Reconnect,
@@ -643,6 +649,7 @@ impl Command {
             Self::CloudSignIn { .. } => &CommandName::CloudSignIn,
             Self::CloudSignOut => &CommandName::CloudSignOut,
             Self::CloudRefresh => &CommandName::CloudRefresh,
+            Self::SelectSequence { .. } => &CommandName::SelectSequence,
         }
     }
 
@@ -751,6 +758,7 @@ kerf_runtime::named! {
         CloudSignIn = "cloud_sign_in",
         CloudSignOut = "cloud_sign_out",
         CloudRefresh = "cloud_refresh",
+        SelectSequence = "select_sequence",
 
         // What an error is about, where no one command is.
         /// Changing a conversation: renaming, archiving, deleting or opening it.

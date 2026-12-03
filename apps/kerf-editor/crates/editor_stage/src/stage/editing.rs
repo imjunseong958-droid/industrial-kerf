@@ -17,7 +17,9 @@ use gpui::{
     App, Bounds, Context, CursorStyle, DispatchPhase, Entity, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, WeakEntity, Window,
 };
-use serde_json::{json, Value};
+use kerf_bridge::{EditOp, EditParam};
+use serde_json::json;
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 /// Points a press moves before it drags.
@@ -491,9 +493,19 @@ impl StageView {
                 now,
                 moved: true,
                 ..
-            } if now != before => {
-                json!({"op": "set", "clip": clip, "props": {"path": overlay::path_text(now)}})
-            }
+            } if now != before => EditOp::Set {
+                clip: clip.clone(),
+                props: BTreeMap::from([(
+                    "path".into(),
+                    EditParam::Value(json!(overlay::path_text(now))),
+                )]),
+                name: None,
+                enabled: None,
+                parent: None,
+                retime: None,
+                angle: None,
+                caption: None,
+            },
             Drag::Mask {
                 clip,
                 name,
@@ -501,7 +513,7 @@ impl StageView {
                 now,
                 moved: true,
                 ..
-            } if now != original => overlay::mask_set(clip, name, now),
+            } if now != original => overlay::mask_set_op(clip, name, now),
             Drag::Gizmo3d {
                 clip,
                 handle,
@@ -519,9 +531,11 @@ impl StageView {
                             24.0
                         };
                         let clip_frame = ((pos - found.timeline_start) * fps).round() as i64;
-                        gizmo::gizmo_edit_op_for_clip(found, clip_frame, *handle, *start, *now)
+                        gizmo::gizmo_edit_typed_op_for_clip(
+                            found, clip_frame, *handle, *start, *now,
+                        )
                     })
-                    .or_else(|| gizmo::gizmo_edit_op(clip, *handle, *start, *now));
+                    .or_else(|| gizmo::gizmo_edit_typed_op(clip, *handle, *start, *now));
                 match maybe_op {
                     Some(op) => op,
                     None => return,
@@ -534,7 +548,19 @@ impl StageView {
 
     /// Writes `points` as the path of `clip`, which was `before`.
     fn write_path(&mut self, clip: &str, before: Vec<Pt>, points: Vec<Pt>, cx: &mut Context<Self>) {
-        let op = json!({"op": "set", "clip": clip, "props": {"path": overlay::path_text(&points)}});
+        let op = EditOp::Set {
+            clip: clip.to_owned(),
+            props: BTreeMap::from([(
+                "path".into(),
+                EditParam::Value(json!(overlay::path_text(&points))),
+            )]),
+            name: None,
+            enabled: None,
+            parent: None,
+            retime: None,
+            angle: None,
+            caption: None,
+        };
         let drag = Drag::Point {
             clip: clip.to_owned(),
             index: 0,
@@ -549,10 +575,10 @@ impl StageView {
 
     /// Sends `op` to kerfd, drawing what `drag` let go where it was dropped
     /// until kerfd's snapshot says where it is, or it has waited `HOLD`.
-    pub(super) fn send_held(&mut self, drag: Drag, op: Value, cx: &mut Context<Self>) {
+    pub(super) fn send_held(&mut self, drag: Drag, op: EditOp, cx: &mut Context<Self>) {
         let revision = self.session.read(cx).revision();
         let sent = self.session.update(cx, |session, cx| {
-            let sent = session.edit(vec![op]);
+            let sent = session.edit_ops(vec![op]);
             cx.notify();
             sent
         });
@@ -677,9 +703,12 @@ impl StageView {
         }
         if let Some(name) = self.chosen_mask(cx) {
             self.choose_mask(None, cx);
-            let op = json!({"op": "mask-remove", "clip": shown.clip, "name": name});
+            let op = EditOp::MaskRemove {
+                clip: shown.clip.clone(),
+                name,
+            };
             self.session.update(cx, |session, cx| {
-                session.edit(vec![op]);
+                session.edit_ops(vec![op]);
                 cx.notify();
             });
             cx.notify();
@@ -696,12 +725,12 @@ impl StageView {
         let op = session
             .selection
             .first()
-            .and_then(|clip| overlay::start_path(&self.program, clip, session.state.position));
+            .and_then(|clip| overlay::start_path_op(&self.program, clip, session.state.position));
         let Some(op) = op else {
             return false;
         };
         self.session.update(cx, |session, cx| {
-            let sent = session.edit(vec![op]);
+            let sent = session.edit_ops(vec![op]);
             cx.notify();
             sent
         })

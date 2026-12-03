@@ -2743,3 +2743,63 @@ fn three_d_gizmo_edit_op_preserves_existing_keyframes_on_drag() {
         .expect("scalar edit op");
     assert_eq!(op_y["props"]["y"], -0.15);
 }
+
+#[test]
+fn transport_vu_meter_and_volume_step_helpers_behave_accurately() {
+    use kerf_editor::stage::{meter_bar_fill, next_volume_step, volume_button_label};
+
+    assert_eq!(meter_bar_fill(-60.0), 0.0);
+    assert_eq!(meter_bar_fill(-90.0), 0.0);
+    assert_eq!(meter_bar_fill(f64::NEG_INFINITY), 0.0);
+    assert!((meter_bar_fill(-30.0) - 0.5).abs() < 1e-4);
+    assert_eq!(meter_bar_fill(0.0), 1.0);
+    assert_eq!(meter_bar_fill(3.0), 1.0);
+
+    assert_eq!(volume_button_label(1.0, false), "100%");
+    assert_eq!(volume_button_label(0.5, false), "50%");
+    assert_eq!(volume_button_label(0.75, true), "Muted");
+    assert_eq!(volume_button_label(0.0, false), "Muted");
+
+    assert_eq!(next_volume_step(1.0), 0.75);
+    assert_eq!(next_volume_step(0.75), 0.5);
+    assert_eq!(next_volume_step(0.5), 0.25);
+    assert_eq!(next_volume_step(0.25), 1.0);
+}
+
+#[test]
+fn finish_scopes_bin_sdr_and_16bit_hdr_pq_signals() {
+    use editor_finish::finish::{compute_scope_traces, SCOPE_BINS, SCOPE_COLS, VECTORSCOPE_DIM};
+
+    // 8-bit SDR solid pure red (255, 0, 0, 255) -> BT.709 Y = 0.2126, positive Cr, negative Cb.
+    let mut sdr = Vec::with_capacity(8 * 4 * 4);
+    for _ in 0..(8 * 4) {
+        sdr.extend_from_slice(&[255, 0, 0, 255]);
+    }
+    let sdr_traces = compute_scope_traces(&sdr, 8, 4, false, None);
+    assert_eq!(sdr_traces.samples, 32);
+    assert!((sdr_traces.mean_luma - 0.2126).abs() < 0.01);
+    assert_eq!(sdr_traces.peak_nits, None);
+    assert_eq!(sdr_traces.luma.len(), SCOPE_COLS * SCOPE_BINS);
+    assert_eq!(
+        sdr_traces.vectorscope.len(),
+        VECTORSCOPE_DIM * VECTORSCOPE_DIM
+    );
+    // Red parade hits top bin (SCOPE_BINS - 1) while green & blue sit at bin 0.
+    assert!(sdr_traces.parade[0][(SCOPE_BINS - 1) * SCOPE_COLS] > 0.9);
+    assert!(sdr_traces.parade[1][0] > 0.9);
+    assert!(sdr_traces.parade[2][0] > 0.9);
+
+    // 16-bit LE HDR PQ signal at ~0.7518 code value (~1000 nits greyscale).
+    let code = (0.7518_f32 * 65535.0).round() as u16;
+    let le = code.to_le_bytes();
+    let mut hdr = Vec::with_capacity(4 * 4 * 8);
+    for _ in 0..(4 * 4) {
+        hdr.extend_from_slice(&[le[0], le[1], le[0], le[1], le[0], le[1], 0xFF, 0xFF]);
+    }
+    let hdr_traces = compute_scope_traces(&hdr, 4, 4, true, Some(1));
+    let nits = hdr_traces.peak_nits.expect("PQ curve computes peak nits");
+    assert!(
+        (nits - 1000.0).abs() < 25.0,
+        "expected ~1000 nit peak for PQ 0.7518, got {nits}"
+    );
+}

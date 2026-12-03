@@ -373,6 +373,56 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0 + 0.0
 }
 
+/// Build the minimal typed `EditOp::Set` for a finished 3D gizmo drag, returning `None`
+/// when no property actually changed.
+pub fn gizmo_edit_typed_op(
+    clip: &str,
+    handle: GizmoHandle,
+    start: GizmoPose,
+    now: GizmoPose,
+) -> Option<kerf_bridge::EditOp> {
+    let mut props = std::collections::BTreeMap::new();
+    match handle {
+        GizmoHandle::AxisX if (now.x - start.x).abs() > 1e-5 => {
+            props.insert("x".into(), EditParam::Value(json!(round4(now.x))));
+        }
+        GizmoHandle::AxisY if (now.y - start.y).abs() > 1e-5 => {
+            props.insert("y".into(), EditParam::Value(json!(round4(now.y))));
+        }
+        GizmoHandle::AxisZ if (now.z - start.z).abs() > 1e-5 => {
+            props.insert("z".into(), EditParam::Value(json!(round4(now.z))));
+        }
+        GizmoHandle::Center => {
+            if (now.x - start.x).abs() > 1e-5 {
+                props.insert("x".into(), EditParam::Value(json!(round4(now.x))));
+            }
+            if (now.y - start.y).abs() > 1e-5 {
+                props.insert("y".into(), EditParam::Value(json!(round4(now.y))));
+            }
+        }
+        GizmoHandle::RotateY if (now.rotate_y - start.rotate_y).abs() > 1e-3 => {
+            props.insert(
+                "rotate_y".into(),
+                EditParam::Value(json!(round2(now.rotate_y))),
+            );
+        }
+        _ => {}
+    }
+    if props.is_empty() {
+        return None;
+    }
+    Some(kerf_bridge::EditOp::Set {
+        clip: clip.to_owned(),
+        props,
+        name: None,
+        enabled: None,
+        parent: None,
+        retime: None,
+        angle: None,
+        caption: None,
+    })
+}
+
 /// Build the minimal atomic `set` edit operation for a finished 3D gizmo drag, returning `None`
 /// when no property actually changed.
 pub fn gizmo_edit_op(
@@ -381,51 +431,21 @@ pub fn gizmo_edit_op(
     start: GizmoPose,
     now: GizmoPose,
 ) -> Option<Value> {
-    let mut props = serde_json::Map::new();
-    match handle {
-        GizmoHandle::AxisX if (now.x - start.x).abs() > 1e-5 => {
-            props.insert("x".into(), json!(round4(now.x)));
-        }
-        GizmoHandle::AxisY if (now.y - start.y).abs() > 1e-5 => {
-            props.insert("y".into(), json!(round4(now.y)));
-        }
-        GizmoHandle::AxisZ if (now.z - start.z).abs() > 1e-5 => {
-            props.insert("z".into(), json!(round4(now.z)));
-        }
-        GizmoHandle::Center => {
-            if (now.x - start.x).abs() > 1e-5 {
-                props.insert("x".into(), json!(round4(now.x)));
-            }
-            if (now.y - start.y).abs() > 1e-5 {
-                props.insert("y".into(), json!(round4(now.y)));
-            }
-        }
-        GizmoHandle::RotateY if (now.rotate_y - start.rotate_y).abs() > 1e-3 => {
-            props.insert("rotate_y".into(), json!(round2(now.rotate_y)));
-        }
-        _ => {}
-    }
-    if props.is_empty() {
-        return None;
-    }
-    Some(json!({
-        "op": "set",
-        "clip": clip,
-        "props": props,
-    }))
+    let op = gizmo_edit_typed_op(clip, handle, start, now)?;
+    serde_json::to_value(op).ok()
 }
 
-/// Build an atomic `set` edit operation for a finished 3D gizmo drag that preserves existing
+/// Build a typed `EditOp::Set` for a finished 3D gizmo drag that preserves existing
 /// keyframe animations on `clip`: if a dragged property (`x`, `y`, `z`, `rotate_y`) is already
 /// keyframed, upserts a keyframe at the current clip-local frame instead of overwriting the
 /// entire 4D trajectory with a static value.
-pub fn gizmo_edit_op_for_clip(
+pub fn gizmo_edit_typed_op_for_clip(
     clip: &Clip,
     clip_frame: i64,
     handle: GizmoHandle,
     start: GizmoPose,
     now: GizmoPose,
-) -> Option<Value> {
+) -> Option<kerf_bridge::EditOp> {
     let mut updates: Vec<(&str, f64)> = Vec::new();
     match handle {
         GizmoHandle::AxisX if (now.x - start.x).abs() > 1e-5 => {
@@ -454,11 +474,11 @@ pub fn gizmo_edit_op_for_clip(
         return None;
     }
     let frame = clip_frame.max(0);
-    let mut props = serde_json::Map::new();
+    let mut props = std::collections::BTreeMap::new();
     for (name, value) in updates {
         let existing_keys = clip.props.get(name).map(ViewParam::keys).unwrap_or(&[]);
         if existing_keys.is_empty() {
-            props.insert(name.into(), json!(value));
+            props.insert(name.into(), EditParam::Value(json!(value)));
         } else {
             let mut keys: Vec<EditKey> = existing_keys
                 .iter()
@@ -486,19 +506,35 @@ pub fn gizmo_edit_op_for_clip(
                     },
                 );
             }
-            if let Ok(param_val) = serde_json::to_value(EditParam::Keyed(keys)) {
-                props.insert(name.into(), param_val);
-            }
+            props.insert(name.into(), EditParam::Keyed(keys));
         }
     }
     if props.is_empty() {
         return None;
     }
-    Some(json!({
-        "op": "set",
-        "clip": clip.id,
-        "props": props,
-    }))
+    Some(kerf_bridge::EditOp::Set {
+        clip: clip.id.clone(),
+        props,
+        name: None,
+        enabled: None,
+        parent: None,
+        retime: None,
+        angle: None,
+        caption: None,
+    })
+}
+
+/// Build an atomic `set` edit operation for a finished 3D gizmo drag that preserves existing
+/// keyframe animations on `clip`.
+pub fn gizmo_edit_op_for_clip(
+    clip: &Clip,
+    clip_frame: i64,
+    handle: GizmoHandle,
+    start: GizmoPose,
+    now: GizmoPose,
+) -> Option<Value> {
+    let op = gizmo_edit_typed_op_for_clip(clip, clip_frame, handle, start, now)?;
+    serde_json::to_value(op).ok()
 }
 
 /// Concise numeric HUD pill shown while dragging a 3D gizmo handle.

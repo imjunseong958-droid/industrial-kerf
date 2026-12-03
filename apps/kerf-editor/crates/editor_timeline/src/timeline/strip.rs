@@ -43,6 +43,28 @@ pub fn strip_has_transport(picture_open: Option<bool>) -> bool {
     picture_open == Some(false)
 }
 
+/// Display label for the active sequence shown in the timeline strip's Multi-Sequence Picker.
+pub fn active_sequence_label(timeline: &model::Timeline) -> String {
+    let active_id = timeline.sequence.as_deref();
+    if let Some(id) = active_id
+        && let Some(seq) = timeline.sequences.iter().find(|s| s.id == id)
+    {
+        return if seq.name.trim().is_empty() {
+            seq.id.clone()
+        } else {
+            seq.name.clone()
+        };
+    }
+    if let Some(first) = timeline.sequences.first() {
+        return if first.name.trim().is_empty() {
+            first.id.clone()
+        } else {
+            first.name.clone()
+        };
+    }
+    "Main".to_owned()
+}
+
 /// What the timeline's strip shows of what it can let go. Too narrow for
 /// all of it (a narrow window, the transport in it), it lets go first of
 /// the zoom slider (− and + stay), then of the transport's Go to start and
@@ -397,6 +419,50 @@ impl TimelineView {
         .focusable(false);
         let other_tool = !matches!(self.tool, Tool::Selection | Tool::Razor);
         let tool_key = self.keys_of(self.tool.command(), cx);
+        let seq_picker = {
+            let session = self.session.read(cx);
+            (session.has_project() && session.state.has_snapshot).then(|| {
+                let timeline = session.timeline();
+                let label = format!("{} ▾", active_sequence_label(timeline));
+                let seq_count = timeline.sequences.len();
+                let tip = if seq_count > 1 {
+                    format!("Active sequence ({seq_count} in project) · click to switch or create")
+                } else {
+                    "Active sequence · click to switch or create a new sequence".to_owned()
+                };
+                let connected = session.connected();
+                ui::tipped(
+                    "timeline-sequence-tip",
+                    ui::Tip::new(tip),
+                    theme::type_style(div(), text::CONTROL_STRONG)
+                        .id("timeline-sequence")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .h(px(22.0))
+                        .px(px(7.0))
+                        .rounded(px(radius::CONTROL))
+                        .bg(theme::raised())
+                        .text_color(if connected {
+                            theme::ink()
+                        } else {
+                            theme::ink3()
+                        })
+                        .when(connected, |btn| {
+                            btn.cursor_pointer()
+                                .hover(|style| style.bg(theme::on()))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                        this.sequence_menu(event.position, window, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                        })
+                        .child(label),
+                )
+            })
+        };
         div()
             .relative()
             .flex()
@@ -405,6 +471,7 @@ impl TimelineView {
             .gap(px(STRIP_GAP))
             .child(width_canvas(widths.left.clone(), None))
             .children(transport)
+            .children(seq_picker)
             .child(ui::label(
                 model::timecode(shown, lanes.fps),
                 text::TIMECODE_STRONG,
@@ -463,6 +530,19 @@ impl TimelineView {
                     |this, _, _, cx| {
                         this.snap = !this.snap;
                         cx.notify();
+                    },
+                )),
+            ))
+            .child(ui::tipped(
+                "timeline-beats-tip",
+                ui::Tip::new(if self.beat_grid {
+                    "Beat grid & beat snapping ON (beats, kicks, snares)"
+                } else {
+                    "Show beat grid & snap clips to beats, kicks, and snares"
+                }),
+                strip_button("timeline-beats", "Beats", self.beat_grid).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.toggle_beat_grid(cx);
                     },
                 )),
             ))

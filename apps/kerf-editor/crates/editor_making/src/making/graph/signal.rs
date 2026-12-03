@@ -17,7 +17,7 @@ use gpui::{
     MouseDownEvent, Pixels, Point, Window,
 };
 use kerf_bridge::event::graph::What;
-use kerf_bridge::Command;
+use kerf_bridge::{Command, EditOp};
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -190,10 +190,18 @@ impl ShotGraph {
             return;
         }
         let keys = signal_keys(&drawing.drawn, CURVE_WITHIN);
-        let op =
-            json!({"op": "set", "clip": drawing.clip, "props": {"value": EditParam::Keyed(keys)}});
+        let op = EditOp::Set {
+            clip: drawing.clip.clone(),
+            props: BTreeMap::from([("value".into(), EditParam::Keyed(keys))]),
+            name: None,
+            enabled: None,
+            parent: None,
+            retime: None,
+            angle: None,
+            caption: None,
+        };
         self.session.update(cx, |session, cx| {
-            session.edit(vec![op]);
+            session.edit_ops(vec![op]);
             cx.notify();
         });
     }

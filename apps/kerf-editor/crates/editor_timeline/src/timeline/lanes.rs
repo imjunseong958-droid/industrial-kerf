@@ -4,6 +4,7 @@
 //! the snapshot (and the version of each proposal shown) only when that
 //! changes; laid out again when the heights do.
 
+use super::beats::{collect_beat_grid, BeatGrid};
 use super::TimelineView;
 use editor_state::model::{
     self, Clip, ClipShow, ProposalBand, ProposalShow, Timeline, TimelineShow, Track, TrackKind,
@@ -12,7 +13,8 @@ use editor_state::model::{
 use editor_state::prefs::TrackHeights;
 use editor_ui::theme;
 use gpui::{App, Context, Rgba, SharedString};
-use std::collections::HashSet;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 /// Points between a lane's edge and its clips.
@@ -40,6 +42,8 @@ pub(super) struct Lanes {
     pub(super) proposed: bool,
     pub(super) rows: Vec<Row>,
     pub(super) markers: Vec<Mark>,
+    /// Musical beat, kick, and snare timestamps in sequence seconds from `state.media_indexes`.
+    pub(super) beats: BeatGrid,
     /// Each open proposal over the program.
     pub(super) bands: Vec<ProposalBand>,
     /// Points the lanes take, top to bottom, without the add-track row.
@@ -191,6 +195,7 @@ pub(super) struct Build<'a> {
     pub(super) preview: Option<(&'a str, &'a Timeline)>,
     pub(super) heights: &'a TrackHeights,
     pub(super) qc: &'a HashSet<String>,
+    pub(super) media_indexes: &'a BTreeMap<String, Value>,
 }
 
 impl Lanes {
@@ -315,12 +320,14 @@ impl Lanes {
         if !has_clips {
             end = end.max(EMPTY_SECONDS);
         }
+        let beats = collect_beat_grid(shown, input.media_indexes);
         Self {
             fps: shown.rate(),
             end,
             proposed: input.first_cut.is_some(),
             rows,
             markers,
+            beats,
             bands,
             height: top,
         }
@@ -529,6 +536,7 @@ impl TimelineView {
             preview,
             heights: &self.heights,
             qc: &self.qc,
+            media_indexes: &session.state.media_indexes,
         });
         self.lanes = Rc::new(lanes);
         self.building = building;

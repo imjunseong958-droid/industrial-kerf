@@ -838,6 +838,30 @@ impl Outline {
         }
     }
 
+    /// Converts this outline to the typed protocol [`kerf_bridge::MaskOutline`], rounding fractions to four places.
+    pub fn to_mask_outline(&self) -> kerf_bridge::MaskOutline {
+        match self {
+            Self::Rect(rect) => kerf_bridge::MaskOutline {
+                rect: Some(rect.map(fraction)),
+                ..Default::default()
+            },
+            Self::Ellipse(ellipse) => kerf_bridge::MaskOutline {
+                ellipse: Some(ellipse.map(fraction)),
+                ..Default::default()
+            },
+            Self::Points { points, closed } => kerf_bridge::MaskOutline {
+                points: Some(
+                    points
+                        .iter()
+                        .map(|(x, y)| [fraction(*x), fraction(*y)])
+                        .collect(),
+                ),
+                closed: Some(*closed),
+                ..Default::default()
+            },
+        }
+    }
+
     /// What an operation carries of it, each fraction to four places.
     pub fn fields(&self) -> Map<String, Value> {
         let mut fields = Map::new();
@@ -898,13 +922,21 @@ fn named(clip: &Clip) -> impl Iterator<Item = &ViewMask> {
     clip.masks.iter().filter(|mask| !mask.name.is_empty())
 }
 
+/// Typed [`kerf_bridge::EditOp::MaskSet`] for `clip`'s mask `name`.
+pub fn mask_set_op(clip: &str, name: &str, outline: &Outline) -> kerf_bridge::EditOp {
+    kerf_bridge::EditOp::MaskSet {
+        clip: clip.to_owned(),
+        name: name.to_owned(),
+        outline: outline.to_mask_outline(),
+        mode: None,
+        inverted: None,
+        params: std::collections::BTreeMap::new(),
+    }
+}
+
 /// The edit that gives the mask `name` of `clip` the outline `outline`.
 pub fn mask_set(clip: &str, name: &str, outline: &Outline) -> Value {
-    let mut op = outline.fields();
-    op.insert("op".into(), json!("mask-set"));
-    op.insert("clip".into(), json!(clip));
-    op.insert("name".into(), json!(name));
-    Value::Object(op)
+    serde_json::to_value(mask_set_op(clip, name, outline)).unwrap_or(Value::Null)
 }
 
 /// The names of a clip's masks, whatever their outlines.
@@ -920,14 +952,23 @@ pub fn new_mask_name(taken: &[String]) -> String {
         .unwrap_or_default()
 }
 
+/// Typed [`kerf_bridge::EditOp::MaskAdd`] adding mask `name` to `clip`.
+pub fn mask_add_op(clip: &str, name: &str, outline: &Outline) -> kerf_bridge::EditOp {
+    kerf_bridge::EditOp::MaskAdd {
+        clip: clip.to_owned(),
+        name: Some(name.to_owned()),
+        outline: outline.to_mask_outline(),
+        mode: None,
+        inverted: None,
+        params: std::collections::BTreeMap::new(),
+        index: None,
+    }
+}
+
 /// The edit that adds the mask `name` with the outline `outline` to
 /// `clip`, after its others.
 pub fn mask_add(clip: &str, name: &str, outline: &Outline) -> Value {
-    let mut op = outline.fields();
-    op.insert("op".into(), json!("mask-add"));
-    op.insert("clip".into(), json!(clip));
-    op.insert("name".into(), json!(name));
-    Value::Object(op)
+    serde_json::to_value(mask_add_op(clip, name, outline)).unwrap_or(Value::Null)
 }
 
 /// A rectangle, or the ellipse inside it, dragged out from `from` to
@@ -1130,12 +1171,8 @@ pub fn follow_point(before: &[Pt], index: usize, after: &[Pt]) -> Option<usize> 
         .position(|(across, down)| (across - x).hypot(down - y) < PATH_SAME)
 }
 
-/// The edit that starts a motion path on the clip `id` at `position`
-/// seconds into the program: from where the clip is, a quarter of the
-/// canvas towards its middle, with `along` keyed from 0 to 1 over the
-/// clip unless it says already how far along it is. None for a clip
-/// that draws no picture, or has a path already.
-pub fn start_path(timeline: &Timeline, id: &str, position: f64) -> Option<Value> {
+/// Typed [`kerf_bridge::EditOp::Set`] that starts a motion path on `id`.
+pub fn start_path_op(timeline: &Timeline, id: &str, position: f64) -> Option<kerf_bridge::EditOp> {
     let placement = placement(timeline, id, position)?;
     let (clip, _) = clip_in(timeline, id)?;
     let props = &clip.props;
@@ -1144,10 +1181,10 @@ pub fn start_path(timeline: &Timeline, id: &str, position: f64) -> Option<Value>
     }
     let (from, _) = placement.path.apply((0.0, 0.0));
     let toward = if from > 0.5 { -0.25 } else { 0.25 };
-    let mut set = Map::new();
+    let mut set = std::collections::BTreeMap::new();
     set.insert(
         "path".into(),
-        json!(path_text(&[(0.0, 0.0), (toward, 0.0)])),
+        EditParam::Value(json!(path_text(&[(0.0, 0.0), (toward, 0.0)]))),
     );
     if props
         .get("along")
@@ -1161,10 +1198,29 @@ pub fn start_path(timeline: &Timeline, id: &str, position: f64) -> Option<Value>
         };
         set.insert(
             "along".into(),
-            json!(EditParam::Keyed(vec![key(0, 0.0), key(last, 1.0)])),
+            EditParam::Keyed(vec![key(0, 0.0), key(last, 1.0)]),
         );
     }
-    Some(json!({"op": "set", "clip": id, "props": set}))
+    Some(kerf_bridge::EditOp::Set {
+        clip: id.to_owned(),
+        props: set,
+        name: None,
+        enabled: None,
+        parent: None,
+        retime: None,
+        angle: None,
+        caption: None,
+    })
+}
+
+/// The edit that starts a motion path on the clip `id` at `position`
+/// seconds into the program: from where the clip is, a quarter of the
+/// canvas towards its middle, with `along` keyed from 0 to 1 over the
+/// clip unless it says already how far along it is. None for a clip
+/// that draws no picture, or has a path already.
+pub fn start_path(timeline: &Timeline, id: &str, position: f64) -> Option<Value> {
+    let op = start_path_op(timeline, id, position)?;
+    serde_json::to_value(op).ok()
 }
 
 /// `points` with one more, on their curve `u` spans along.

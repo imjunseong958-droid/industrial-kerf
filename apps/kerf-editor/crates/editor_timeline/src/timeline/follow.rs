@@ -240,6 +240,10 @@ impl TimelineView {
                     cx.notify();
                 }
             }
+            Event::MediaIndex(_) => {
+                self.rebuild(cx);
+                cx.notify();
+            }
             _ => {}
         }
     }

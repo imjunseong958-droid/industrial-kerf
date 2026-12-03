@@ -161,6 +161,8 @@ pub struct PlaybackTimeline {
     sounds: Arc<[ProgramSound]>,
     /// The project as it plays (looks expanded), for a solo to remix.
     program: Arc<Project>,
+    /// The sequence id played (or `None` for the first sequence).
+    sequence_id: Option<String>,
 }
 
 impl PlaybackTimeline {
@@ -205,17 +207,28 @@ impl PlaybackTimeline {
         if solo.is_empty() {
             return self.sounds();
         }
-        crate::mix::soloed_sounds(&self.program, solo).map_or_else(|| self.sounds(), Into::into)
+        crate::mix::soloed_sounds(&self.program, self.sequence_id.as_deref(), solo)
+            .map_or_else(|| self.sounds(), Into::into)
     }
 
     /// Build a playback plan from the first sequence of a validated project.
     /// A project without a sequence plays nothing.
     pub fn from_project(project: &Project) -> Result<Self, PlaybackError> {
+        Self::from_project_sequence(project, None)
+    }
+
+    /// Build a playback plan from `sequence_id` (or the first sequence when `None`).
+    pub fn from_project_sequence(
+        project: &Project,
+        sequence_id: Option<&str>,
+    ) -> Result<Self, PlaybackError> {
         // Looks play as the built-ins they stand for.
         let expanded = kerf_model::look::expand(project, Catalog::builtin())
             .map_err(PlaybackError::InvalidProject)?;
         let project = &expanded;
-        let sequence = project.sequences.first();
+        let sequence = sequence_id
+            .and_then(|id| project.sequence(id))
+            .or_else(|| project.sequences.first());
         let sources: Vec<PlaybackSource> = project
             .media
             .iter()
@@ -283,7 +296,8 @@ impl PlaybackTimeline {
         // says why.
         // A clip that ramps plays sound made for it.
         let heard = kerf_compose::ramps::with_sound(project, |_, _, _| None);
-        let sounds = program_sound(&heard, Catalog::builtin(), None).unwrap_or_default();
+        let selected_id = sequence.map(|s| s.id.as_str());
+        let sounds = program_sound(&heard, Catalog::builtin(), selected_id).unwrap_or_default();
         let program = heard.into_owned();
         let rate = sequence.map_or(Rate::FPS_30, |sequence| sequence.rate);
         Ok(Self {
@@ -302,6 +316,7 @@ impl PlaybackTimeline {
             clip_prefix_max_end,
             sounds: sounds.into(),
             program: Arc::new(program),
+            sequence_id: selected_id.map(str::to_owned),
         })
     }
 
@@ -531,6 +546,11 @@ impl Flattener<'_> {
 /// mix. Nothing plays when the compositor cannot draw the program, which no
 /// render can then either.
 pub fn preview_plan(project: &Project) -> PreviewPlan {
+    preview_plan_for(project, None)
+}
+
+/// How the viewer plays `sequence_id` (or the first sequence when `None`).
+pub fn preview_plan_for(project: &Project, sequence_id: Option<&str>) -> PreviewPlan {
     let expanded = match kerf_model::look::expand(project, Catalog::builtin()) {
         Ok(expanded) => expanded,
         Err(message) => {
@@ -547,7 +567,7 @@ pub fn preview_plan(project: &Project) -> PreviewPlan {
         }
     };
     let project = &expanded;
-    let sequence = match program_sequence(project, None) {
+    let sequence = match program_sequence(project, sequence_id) {
         Ok(sequence) => sequence,
         Err(ProgramError::Invalid(message) | ProgramError::Unsupported { what: message, .. }) => {
             return plan(
@@ -567,10 +587,12 @@ pub fn preview_plan(project: &Project) -> PreviewPlan {
     }
     // A render mixes the sound with the graph and draws the picture with
     // the compositor.
+    let seq_opt = Some(sequence.id.as_str().to_owned());
     let unmixed = compile_program(
         project,
         Catalog::builtin(),
         &ProgramOptions {
+            sequence: seq_opt.clone(),
             ..ProgramOptions::default()
         },
     )
@@ -584,7 +606,14 @@ pub fn preview_plan(project: &Project) -> PreviewPlan {
             FindingSeverity::Error,
         )
     });
-    let drawn = Compositor::new(project, Catalog::builtin(), &ComposeOptions::default());
+    let drawn = Compositor::new(
+        project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            sequence: seq_opt,
+            ..ComposeOptions::default()
+        },
+    );
     let mut check = NativeCheck {
         project,
         picture: Vec::new(),

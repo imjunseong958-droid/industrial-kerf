@@ -214,17 +214,19 @@ pub(crate) struct Drawing {
 }
 
 impl Drawn {
-    /// The first sequence of `project`, drawn at most `frame_size`. `epoch`
+    /// The named `sequence` (or first sequence) of `project`, drawn at most `frame_size`. `epoch`
     /// is the playback's seek counter: work asked for before the latest
     /// seek is skipped. A frame is drawn only while `drawers` lets it begin.
     pub fn open(
         project: &Project,
+        sequence: Option<&str>,
         frame_size: Option<(u32, u32)>,
         pass: kerf_model::Pass,
         epoch: Arc<AtomicU64>,
         drawers: &Drawers,
     ) -> Result<Self, PlaybackError> {
         let options = ComposeOptions {
+            sequence: sequence.map(str::to_owned),
             pass,
             hard_edges: pass == kerf_model::Pass::Ids,
             keep_frames: true,
@@ -465,8 +467,15 @@ mod tests {
         .project;
         let drawers = Drawers::default();
         let epoch = Arc::new(AtomicU64::new(0));
-        let mut drawn =
-            Drawn::open(&project, None, kerf_model::Pass::Picture, epoch, &drawers).expect("open");
+        let mut drawn = Drawn::open(
+            &project,
+            None,
+            None,
+            kerf_model::Pass::Picture,
+            epoch,
+            &drawers,
+        )
+        .expect("open");
 
         // Open, they draw the frame asked for.
         assert!(drawn.request(0, drawn.still(), 0));
@@ -538,7 +547,7 @@ mod tests {
             let drawers = Drawers::default();
             let epoch = Arc::new(AtomicU64::new(0));
             let mut drawn =
-                Drawn::open(&project, Some((160, 96)), pass, epoch, &drawers).expect("open");
+                Drawn::open(&project, None, Some((160, 96)), pass, epoch, &drawers).expect("open");
             assert!(drawn.request(0, drawn.still(), 0));
             loop {
                 if let Some(drawing) = drawn.take(false).pop() {
