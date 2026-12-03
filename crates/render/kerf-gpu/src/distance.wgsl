@@ -111,3 +111,21 @@ fn eroded(@builtin(global_invocation_id) id: vec3<u32>) {
     let left = clamp(textureLoad(read_in, vec2(x, y), 0).r - u.far.y + 0.5, 0.0, 1.0);
     textureStore(taken_in, vec2(x, y), textureLoad(picture, vec2(x, y), 0) * left);
 }
+
+// Mask-aware EDF contour border (`ready::bordered_outline`): wraps `picture`'s alpha outline
+// with an anti-aliased outer contour of width `u.far.y` and premultiplied linear color `u.crop`.
+@compute @workgroup_size(16, 16)
+fn outline_border(@builtin(global_invocation_id) id: vec3<u32>) {
+    let x = i32(id.x);
+    let y = i32(id.y);
+    if x >= u.size.x || y >= u.size.y {
+        return;
+    }
+    let p = vec2(x, y);
+    let pic = textureLoad(picture, p, 0);
+    let d = textureLoad(read_in, p, 0).r;
+    let cov = clamp(u.far.y + d + 0.5, 0.0, 1.0);
+    let bg = u.crop * cov;
+    let inv_a = max(1.0 - pic.a, 0.0);
+    textureStore(taken_in, p, pic + bg * inv_a);
+}

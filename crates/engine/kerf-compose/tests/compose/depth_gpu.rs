@@ -947,3 +947,220 @@ fn tlas_multi_mesh_hard_and_soft_shadows_hold_to_the_cpu() {
     );
     holds("tlas 16-mesh soft point shadows", &soft_point_scene);
 }
+
+#[test]
+fn pbr_metallic_roughness_emissive_holds_to_the_cpu_and_conserves_white_furnace_energy() {
+    // 1. White-furnace energy conservation: pure white conductor (`metallic=1`, `albedo=#ffffff`)
+    //    inside a unit ambient dome must retain >=95% energy across all roughness levels via
+    //    Turquin (2019) multi-scattering compensation (single-scattering GGX loses ~32% at r=0.9).
+    let at = Rate::FPS_24.time_of(0);
+    for roughness in [0.1_f64, 0.35, 0.65, 0.9] {
+        let doc = format!(
+            concat!(
+                "kerf 1\nproject name=\"furnace\"\n",
+                "sequence s1 rate=24 size=160x90 audio=48000\n",
+                "  track V1 video\n",
+                "    clip ball gen=mesh@1 at=0f dur=24f\n",
+                "      set kind=ball width=0.6 height=0.6 length=0.6 color=#ffffff metallic=1 roughness={roughness} z=0.2\n",
+                "  track V2 video\n",
+                "    clip dome gen=light@1 at=0f dur=24f\n",
+                "      set kind=ambient intensity=1.0\n",
+            ),
+            roughness = roughness
+        );
+        let project = parse_document(&doc, Catalog::builtin()).unwrap().project;
+        let cpu = Compositor::new(
+            &project,
+            Catalog::builtin(),
+            &ComposeOptions {
+                accel: Accel::Never,
+                keep_frames: false,
+                frame_folder: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let frame = cpu.frame(at, 1.0);
+        let center = (45 * 160 + 80) * 4;
+        let r = frame.rgba[center];
+        let g = frame.rgba[center + 1];
+        let b = frame.rgba[center + 2];
+        assert!(
+            r >= 245 && g >= 245 && b >= 245,
+            "white furnace energy loss at roughness={roughness}: rgb=({r},{g},{b})"
+        );
+    }
+
+    // 2. Full PBR scene: metallic chrome extruded 3D title + glossy dielectric sphere + brushed
+    //    gold box + HDR emissive neon ring under directional, point, and ambient lights.
+    let pbr_scene = concat!(
+        "  track V1 video\n",
+        "    clip floor gen=solid@1 at=0f dur=24f\n",
+        "      set color=#283040 three_d=true rotate_x=-90 y=0.38 z=1.6 scale=6 roughness=0.45 metallic=0.2\n",
+        "  track V2 video\n",
+        "    clip title gen=title@1 at=0f dur=24f\n",
+        "      set text=\"PBR\" size=0.28 color=#d8e4f4 three_d=true depth=0.12 bevel=0.025 bevel_profile=round rotate_y=22 z=0.2 metallic=0.92 roughness=0.18\n",
+        "  track V3 video\n",
+        "    clip orb gen=mesh@1 at=0f dur=24f\n",
+        "      set kind=ball width=0.28 height=0.28 length=0.28 color=#ff3060 x=-0.34 y=0.18 z=0.4 roughness=0.15 metallic=0.0\n",
+        "  track V4 video\n",
+        "    clip gold gen=mesh@1 at=0f dur=24f\n",
+        "      set kind=box width=0.26 height=0.26 length=0.26 color=#f5c451 x=0.34 y=0.18 z=0.45 rotate_y=-28 roughness=0.32 metallic=0.95\n",
+        "  track V5 video\n",
+        "    clip neon gen=shape@1 at=0f dur=24f\n",
+        "      set kind=ellipse width=0.55 height=0.55 fill=#00000000 stroke=#00f0ff stroke_width=0.025 three_d=true z=0.65 emissive=2.8 roughness=0.5\n",
+        "  track V6 video\n",
+        "    clip key gen=light@1 at=0f dur=24f\n",
+        "      set kind=directional x=0.45 y=-0.6 z=0.8 intensity=1.6 shadow=0.8\n",
+        "  track V7 video\n",
+        "    clip rim gen=light@1 at=0f dur=24f\n",
+        "      set kind=point x=-0.5 y=-0.3 z=-0.2 color=#88ccff intensity=1.4 size=0.08\n",
+        "  track V8 video\n",
+        "    clip amb gen=light@1 at=0f dur=24f\n",
+        "      set kind=ambient intensity=0.22\n",
+    );
+    holds("pbr chrome, glossy dielectric, gold & emissive", pbr_scene);
+
+    // 3. Unlit scene with emissive > 0 still boosts radiance identically on CPU and GPU.
+    let emissive_unlit = concat!(
+        "  track V1 video\n",
+        "    clip glow gen=solid@1 at=0f dur=24f\n",
+        "      set color=#206080 three_d=true scale=0.5 emissive=2.5\n",
+    );
+    holds("unlit emissive 3d plane", emissive_unlit);
+}
+
+#[test]
+fn multiscale_anamorphic_hdr_bloom_and_edf_outline_border_hold_to_the_cpu() {
+    // 1. HDR emissive 3D scene -> adjustment layer `stylize.bloom@1` (circular & anamorphic streak).
+    let bloom_base = concat!(
+        "  track V1 video\n",
+        "    clip bg gen=solid@1 at=0f dur=24f\n",
+        "      set color=#0a0e18\n",
+        "  track V2 video\n",
+        "    clip neon gen=shape@1 at=0f dur=24f\n",
+        "      set kind=ellipse width=0.22 height=0.22 fill=#ff2e88 three_d=true z=0.1 emissive=4.5\n",
+        "  track V3 video\n",
+        "    clip adj gen=adjustment@1 at=0f dur=24f\n",
+    );
+    holds(
+        "stylize.bloom circular veiling glare",
+        &format!(
+            "{bloom_base}      fx stylize.bloom@1 threshold=0.8 knee=0.4 intensity=1.1 radius=28 scatter=0.7 anamorphic=0.0\n"
+        ),
+    );
+    holds(
+        "stylize.bloom anamorphic tinted streak",
+        &format!(
+            "{bloom_base}      fx stylize.bloom@1 threshold=0.75 knee=0.45 intensity=1.2 radius=32 scatter=0.65 anamorphic=0.85 tint=#66e0ff\n"
+        ),
+    );
+
+    // 2. Mask-aware EDF outline border (`border_mode=outline`) vs legacy backing card (`frame`).
+    let outline_scene = concat!(
+        "  track V1 video\n",
+        "    clip bg gen=solid@1 at=0f dur=24f\n",
+        "      set color=#101624\n",
+        "  track V2 video\n",
+        "    clip card gen=solid@1 at=0f dur=24f\n",
+        "      set color=#ee5533 scale=0.65 border=0.045 border_color=#00f0ff border_mode=outline\n",
+        "      mask m ellipse=0.5,0.5,0.34,0.34 feather=3\n",
+    );
+    holds("edf mask-aware outline border", outline_scene);
+
+    // Verify `border_mode=outline` leaves ellipse exterior corners un-bordered (unlike `frame`)
+    // while drawing a crisp cyan outline just outside the masked ellipse boundary.
+    let make_border_doc = |mode: &str| {
+        format!(
+            concat!(
+                "kerf 1\nproject name=\"border\"\n",
+                "sequence s1 rate=24 size=320x180 audio=48000\n",
+                "  track V1 video\n",
+                "    clip card gen=solid@1 at=0f dur=24f\n",
+                "      set color=#ee5533 scale=0.8 border=0.05 border_color=#00f0ff border_mode={mode}\n",
+                "      mask m ellipse=0.5,0.5,0.35,0.35\n",
+            ),
+            mode = mode
+        )
+    };
+    let at = Rate::FPS_24.time_of(0);
+    let draw_cpu = |mode: &str| {
+        let p = parse_document(&make_border_doc(mode), Catalog::builtin())
+            .unwrap()
+            .project;
+        Compositor::new(
+            &p,
+            Catalog::builtin(),
+            &ComposeOptions {
+                accel: Accel::Never,
+                keep_frames: false,
+                frame_folder: None,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .frame(at, 1.0)
+    };
+    let outline_frame = draw_cpu("outline");
+    let frame_mode = draw_cpu("frame");
+    // Top-left corner inside the clip's bounding box (x=65, y=35) is outside the ellipse:
+    // `frame` fills it with cyan backing card; `outline` keeps it completely transparent/black!
+    let corner_px = (35 * 320 + 65) * 4;
+    assert!(
+        frame_mode.rgba[corner_px + 2] > 200,
+        "legacy frame mode should paint backing card at corner"
+    );
+    assert!(
+        outline_frame.rgba[corner_px + 2] < 5,
+        "outline mode must hug the ellipse rather than filling corner: {:?}",
+        &outline_frame.rgba[corner_px..corner_px + 4]
+    );
+    // Right outside the horizontal ellipse edge (center x=160, radius≈0.8*0.35*320=89.6px -> x=254, y=90):
+    // `outline` must glow bright cyan!
+    let halo_px = (90 * 320 + 254) * 4;
+    assert!(
+        outline_frame.rgba[halo_px + 1] > 180 && outline_frame.rgba[halo_px + 2] > 200,
+        "outline mode must draw cyan contour right outside ellipse edge: {:?}",
+        &outline_frame.rgba[halo_px..halo_px + 4]
+    );
+
+    // 3. Benchmark 1080p multiscale anamorphic HDR bloom on GPU & check zero-NaN Karis firefly stability.
+    let firefly_doc = concat!(
+        "kerf 1\nproject name=\"bloom-bench\"\n",
+        "sequence s1 rate=24 size=1920x1080 audio=48000\n",
+        "  track V1 video\n",
+        "    clip bg gen=solid@1 at=0f dur=24f\n",
+        "      set color=#0a0e18\n",
+        "  track V2 video\n",
+        "    clip glint gen=shape@1 at=0f dur=24f\n",
+        "      set kind=ellipse width=0.004 height=0.004 fill=#ffffff three_d=true z=0.1 emissive=15.0\n",
+        "  track V3 video\n",
+        "    clip adj gen=adjustment@1 at=0f dur=24f\n",
+        "      fx stylize.bloom@1 threshold=0.8 knee=0.5 intensity=1.0 radius=32 scatter=0.68 anamorphic=0.75 tint=#66e0ff\n",
+    );
+    let project = parse_document(firefly_doc, Catalog::builtin())
+        .unwrap()
+        .project;
+    let gpu = Compositor::new(
+        &project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            accel: Accel::Always,
+            keep_frames: false,
+            frame_folder: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _warm = gpu.frame(at, 1.0);
+    let t0 = std::time::Instant::now();
+    let out = gpu.frame(at, 1.0);
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let center = (540 * 1920 + 960) * 4;
+    let streak = (540 * 1920 + 1010) * 4;
+    assert!(
+        out.rgba[center] > 200 && out.rgba[streak + 2] > out.rgba[streak],
+        "expected bright core and cyan horizontal anamorphic streak"
+    );
+    eprintln!("[bench] 1080p HDR emissive=15 + anamorphic stylize.bloom@1 GPU frame = {ms:.1} ms");
+}

@@ -77,6 +77,8 @@ pub enum OnGpu {
     /// L1-optimal temporal camera warp (`transform.autoreframe`, `distort.warpstabilizer`),
     /// whose trajectory is solved via cached analysis and executed natively on the GPU texture.
     TemporalWarp(Box<EffectInstance>),
+    /// Physically-based multiscale anamorphic HDR optical bloom (`stylize.bloom@1`).
+    Bloom(kerf_gpu::pyramid::BloomSpec),
 }
 
 /// An effect of this crate as the GPU runs it, beside how the CPU does: the same effect,
@@ -100,7 +102,7 @@ type Boxed = Box<dyn KernelEffect + Send>;
 fn all() -> &'static HashMap<&'static str, Boxed> {
     static ALL: OnceLock<HashMap<&'static str, Boxed>> = OnceLock::new();
     ALL.get_or_init(|| {
-        let basics: [Boxed; 2] = [Box::new(Correct), Box::new(Gaussian)];
+        let basics: [Boxed; 3] = [Box::new(Correct), Box::new(Gaussian), Box::new(Bloom)];
         let kept = kept::KEPT.iter().map(|id| Box::new(Kept(id)) as Boxed);
         let carried = CARRIED
             .iter()
@@ -179,6 +181,66 @@ impl KernelEffect for Gaussian {
                 repeat: true,
             },
         )))
+    }
+}
+
+/// A color parameter of `effect` at `at`, or the catalog's default when unset.
+fn color(effect: &Effect, name: &str, at: Time) -> kerf_model::Rgba {
+    match effect.params.get(name) {
+        Some(param) => match param.value_at(at) {
+            kerf_model::Value::Color(c) => c,
+            _ => kerf_model::Rgba::WHITE,
+        },
+        None => kerf_model::Catalog::builtin()
+            .fx(effect.fx.as_str())
+            .and_then(|def| def.find(name))
+            .and_then(|def| match def.default {
+                kerf_model::Value::Color(c) => Some(c),
+                _ => None,
+            })
+            .unwrap_or(kerf_model::Rgba::WHITE),
+    }
+}
+
+fn bloom_spec(effect: &Effect, at: Time, per_canvas: f64) -> kerf_gpu::pyramid::BloomSpec {
+    let tint = color(effect, "tint", at);
+    let lin = kerf_draw::source::premultiplied(kerf_model::Rgba::rgb(tint.r, tint.g, tint.b));
+    kerf_gpu::pyramid::BloomSpec {
+        threshold: number(effect, "threshold", at) as f32,
+        knee: number(effect, "knee", at) as f32,
+        intensity: number(effect, "intensity", at) as f32,
+        radius: (number(effect, "radius", at) * per_canvas) as f32,
+        scatter: number(effect, "scatter", at) as f32,
+        anamorphic: number(effect, "anamorphic", at) as f32,
+        tint: [lin[0], lin[1], lin[2]],
+    }
+}
+
+/// `stylize.bloom`: physically-based multiscale anamorphic HDR optical bloom.
+struct Bloom;
+
+impl PictureEffect for Bloom {
+    fn id(&self) -> &'static str {
+        "stylize.bloom"
+    }
+
+    fn apply(&self, picture: &mut Image, effect: &Effect, run: &EffectRun) {
+        let spec = bloom_spec(effect, run.at, run.per_canvas);
+        if spec.intensity <= 0.0 || spec.radius <= 0.25 {
+            return;
+        }
+        *picture = kerf_gpu::pyramid::anamorphic_bloom_cpu(picture, spec);
+    }
+}
+
+impl KernelEffect for Bloom {
+    fn on_gpu(&self, effect: &Effect, run: &KernelRun) -> Option<OnGpu> {
+        let spec = bloom_spec(effect, run.at, run.per_canvas);
+        Some(if spec.intensity <= 0.0 || spec.radius <= 0.25 {
+            OnGpu::Nothing
+        } else {
+            OnGpu::Bloom(spec)
+        })
     }
 }
 

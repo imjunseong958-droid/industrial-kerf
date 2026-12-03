@@ -145,7 +145,7 @@ pub fn reference(catalog: &Catalog) -> String {
         if omitted > 0 {
             writeln!(
                 out,
-                "- {omitted} more physics properties (`vel_x`/`vel_y`/`vel_z`, `mass`, `restitution`, `friction`, `world_gravity`, `linear_drag`, `pin_distance`): `look` with `effect`"
+                "- {omitted} more physics/PBR/border props (`vel_x..z`, `mass`, `restitution`, `friction`, `world_gravity`, `linear_drag`, `pin_distance`, `roughness`, `metallic`, `emissive`, `border_mode`): `look`"
             )
             .expect("writing to a String cannot fail");
         }
@@ -239,16 +239,10 @@ so order matters, and each with its own `amount`, which animates
 (`amount={0f:0 24f:1:ease}`). At 0 a grade is not there, to the byte.";
 
 const RASTER: &str = "## Effects kept from EffectCraft
-What FilmCraft has nothing like:
-restoration (grain, dust, rolling shutter, lens, upscaling), key and matte
-clean-up, curves and finer color, and a few blurs and distortions. They run
-in stack order beside FilmCraft's effects. `look` with
-`effects: \"<words>\"` finds entries by the look or moment you want, and with
-`effect: \"<id>\"` lists one's parameters. An id EffectCraft had that Kerf no longer does is an error
-that names what to use instead.";
+Restoration (grain, dust, rolling shutter, lens, upscaling), key/matte clean-up, curves, and blurs/distortions. Run in stack order beside FilmCraft's effects; use `look` (`effects:` / `effect:`) to search or inspect parameters.";
 
-/// Secondary 3D physics clip properties summarized on one line in [`reference`] (full descriptions
-/// remain available via `look` with `effect: "<name>"`).
+/// Secondary 3D physics, PBR material, and outline-border properties summarized on one line in
+/// [`reference`] (full descriptions remain available via `look` / `kerf catalog --kind prop`).
 const BRIEF_PHYSICS_PROPS: &[&str] = &[
     "mass",
     "restitution",
@@ -259,6 +253,10 @@ const BRIEF_PHYSICS_PROPS: &[&str] = &[
     "vel_z",
     "linear_drag",
     "pin_distance",
+    "roughness",
+    "metallic",
+    "emissive",
+    "border_mode",
 ];
 
 /// The generators with the most parameters, each with the ones the reference keeps: those a

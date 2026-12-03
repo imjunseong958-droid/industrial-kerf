@@ -11,6 +11,45 @@ use super::*;
 struct PyramidUniforms {
     a: [u32; 4],
     p: [f32; 4],
+    q: [f32; 4],
+}
+
+/// Parameters for physically-based multiscale anamorphic HDR optical bloom (`stylize.bloom@1`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BloomSpec {
+    /// Linear Rec.709 luminance threshold above which highlights emit bloom.
+    pub threshold: f32,
+    /// Soft-knee transition half-width around `threshold`.
+    pub knee: f32,
+    /// Additive bloom gain.
+    pub intensity: f32,
+    /// Base optical spread in working pixels.
+    pub radius: f32,
+    /// Multi-octave fractional-diffusion veiling-glare decay (`0..0.95`).
+    pub scatter: f32,
+    /// Horizontal anamorphic cinema lens streak factor (`0..1`).
+    pub anamorphic: f32,
+    /// Linear RGB chromatic bloom tint.
+    pub tint: [f32; 3],
+}
+
+/// Shared octave count and anisotropic `(dx, dy)` Dual-Kawase offsets for [`BloomSpec`] on `w × h`.
+/// Keeps per-level tap spacing near the Nyquist overlap limit (`delta <= 1.1`) so isolated HDR
+/// specular glints bloom into smooth continuous halos without separated diamond-lattice artifacts.
+pub fn bloom_schedule(radius: f32, anamorphic: f32, w: u32, h: u32) -> (usize, f32, f32) {
+    if !radius.is_finite() || radius <= 0.25 || w < 2 || h < 2 {
+        return (0, 0.0, 0.0);
+    }
+    let min_dim = w.min(h);
+    let max_levels = (31 - min_dim.leading_zeros()).clamp(1, 7) as usize;
+    let ideal = (radius.max(1.0).log2() + 0.5).round().max(1.0) as usize;
+    let levels = ideal.clamp(2.min(max_levels), max_levels);
+    let base_span = (1u32 << levels) as f32;
+    let delta = (radius / base_span * 1.1).clamp(0.5, 1.1);
+    let anam = anamorphic.clamp(0.0, 1.0);
+    let dx = delta * (1.0 + 1.4 * anam);
+    let dy = (delta * (1.0 - 0.55 * anam)).max(0.35);
+    (levels, dx, dy)
 }
 
 /// Lazy-compiled GPU pipelines for `pyramid.wgsl`.
@@ -538,6 +577,7 @@ impl Frame<'_> {
             let uniforms = PyramidUniforms {
                 a: [u32::from(repeat_edge), 0, 0, 0],
                 p: [delta, 0.0, sw as f32 / dw as f32, sh as f32 / dh as f32],
+                q: [0.0; 4],
             };
             // For multi-level pyramids (`levels >= 2`), level 0 uses the 4-fetch bilinear pass to
             // avoid 20–32 fetches/px at full 4K while inner levels perform full 5/8-tap Kawase.
@@ -557,6 +597,7 @@ impl Frame<'_> {
             let uniforms = PyramidUniforms {
                 a: [u32::from(repeat_edge), 0, 0, 0],
                 p: [delta, 0.0, sw as f32 / dw as f32, sh as f32 / dh as f32],
+                q: [0.0; 4],
             };
             let pipe = if levels >= 2 && level == 0 {
                 &bilinear_pipe
@@ -591,6 +632,7 @@ impl Frame<'_> {
         let u_ext = PyramidUniforms {
             a: [0; 4],
             p: [threshold, knee.max(1e-4), 0.0, 0.0],
+            q: [0.0; 4],
         };
         self.dispatch_pyramid(&extract_pipe, &u_ext, &picture.view, &extracted, None, None)?;
         let blurred = self.dual_kawase_blur(extracted, sigma, false)?;
@@ -598,6 +640,7 @@ impl Frame<'_> {
         let u_comb = PyramidUniforms {
             a: [0; 4],
             p: [intensity, 0.0, 0.0, 0.0],
+            q: [0.0; 4],
         };
         self.dispatch_pyramid(
             &combine_pipe,
@@ -608,6 +651,113 @@ impl Frame<'_> {
             None,
         )?;
         self.release(blurred);
+        self.release(picture);
+        Some(out)
+    }
+
+    /// Physically-based multiscale anamorphic HDR optical bloom (`stylize.bloom@1`):
+    /// soft-knee linear HDR extraction -> Karis (2014) firefly-suppressed mip-0 downsample ->
+    /// anisotropic 5-tap Dual-Kawase mip pyramid -> progressive `scatter`-weighted veiling-glare
+    /// upsample (dyadic power-law PSF approximation with exact DC preservation) -> tinted additive
+    /// combine in premultiplied linear RGBA32F.
+    pub fn anamorphic_bloom(&mut self, picture: Picture, spec: BloomSpec) -> Option<Picture> {
+        let (levels, dx, dy) = bloom_schedule(spec.radius, spec.anamorphic, picture.w, picture.h);
+        if spec.intensity <= 0.0 || levels == 0 {
+            return Some(picture);
+        }
+        let kernels = self.gpu.pyramid_kernels()?;
+        let extract_pipe = kernels.glow_extract.clone();
+        let down_pipe = kernels.kawase_down.clone();
+        let up_pipe = kernels.kawase_up.clone();
+        let combine_pipe = kernels.glow_combine.clone();
+        let full = (picture.w, picture.h);
+
+        let extracted = self.take(full.0, full.1);
+        let u_ext = PyramidUniforms {
+            a: [0; 4],
+            p: [spec.threshold.max(0.0), spec.knee.max(1e-4), 0.0, 0.0],
+            q: [0.0; 4],
+        };
+        self.dispatch_pyramid(&extract_pipe, &u_ext, &picture.view, &extracted, None, None)?;
+
+        let mut mips: Vec<Picture> = Vec::with_capacity(levels);
+        let mut prev_w = full.0;
+        let mut prev_h = full.1;
+        for level in 0..levels {
+            let (dw, dh) = ((prev_w / 2).max(1), (prev_h / 2).max(1));
+            let next = self.take(dw, dh);
+            let src_view = if level == 0 {
+                &extracted.view
+            } else {
+                &mips[level - 1].view
+            };
+            let uniforms = PyramidUniforms {
+                // Karis inverse-luminance firefly weighting on mip 0.
+                a: [0, u32::from(level == 0), 0, 0],
+                p: [dx, dy, prev_w as f32 / dw as f32, prev_h as f32 / dh as f32],
+                q: [0.0; 4],
+            };
+            self.dispatch_pyramid(&down_pipe, &uniforms, src_view, &next, None, None)?;
+            mips.push(next);
+            prev_w = dw;
+            prev_h = dh;
+        }
+        self.release(extracted);
+
+        let scatter = spec.scatter.clamp(0.0, 0.95);
+        let mut cur = mips.pop().expect("levels >= 1");
+        while let Some(down_lvl) = mips.pop() {
+            let (sw, sh) = (cur.w, cur.h);
+            let (dw, dh) = (down_lvl.w, down_lvl.h);
+            let blended = self.take(dw, dh);
+            let uniforms = PyramidUniforms {
+                a: [0, 0, 0, 1],
+                p: [dx, dy, sw as f32 / dw as f32, sh as f32 / dh as f32],
+                q: [scatter, 0.0, 0.0, 0.0],
+            };
+            self.dispatch_pyramid(
+                &up_pipe,
+                &uniforms,
+                &cur.view,
+                &blended,
+                Some(&down_lvl.view),
+                None,
+            )?;
+            self.release(cur);
+            self.release(down_lvl);
+            cur = blended;
+        }
+
+        // Upsample mip 0 back to full resolution.
+        let glow_full = self.take(full.0, full.1);
+        let u_final_up = PyramidUniforms {
+            a: [0, 0, 0, 0],
+            p: [
+                dx,
+                dy,
+                cur.w as f32 / full.0 as f32,
+                cur.h as f32 / full.1 as f32,
+            ],
+            q: [0.0; 4],
+        };
+        self.dispatch_pyramid(&up_pipe, &u_final_up, &cur.view, &glow_full, None, None)?;
+        self.release(cur);
+
+        let out = self.take(full.0, full.1);
+        let u_comb = PyramidUniforms {
+            a: [1, 0, 0, 0],
+            p: [spec.intensity, 0.0, 0.0, 0.0],
+            q: [spec.tint[0], spec.tint[1], spec.tint[2], 1.0],
+        };
+        self.dispatch_pyramid(
+            &combine_pipe,
+            &u_comb,
+            &picture.view,
+            &out,
+            Some(&glow_full.view),
+            None,
+        )?;
+        self.release(glow_full);
         self.release(picture);
         Some(out)
     }
@@ -652,6 +802,7 @@ impl Frame<'_> {
             let uh = PyramidUniforms {
                 a: [u32::from(repeat_edge), v_vec.len() as u32, rx, 0],
                 p: [1.0, 0.0, 0.0, 0.0],
+                q: [0.0; 4],
             };
             self.dispatch_pyramid(&h_pipe, &uh, &picture.view, &horiz, None, Some(&v_buf))?;
 
@@ -664,6 +815,7 @@ impl Frame<'_> {
                     u32::from(idx > 0),
                 ],
                 p: [*sigma, 0.0, 0.0, 0.0],
+                q: [0.0; 4],
             };
             let prev_view = accum.as_ref().map(|p| p.view.clone());
             self.dispatch_pyramid(
@@ -873,6 +1025,149 @@ pub fn convolve_2d_psf_cpu(
             let at = (y * w + x) * 4;
             out.px[at..at + 4].copy_from_slice(&acc);
         }
+    }
+    out
+}
+
+/// CPU reference matching [`Frame::anamorphic_bloom`] tap-for-tap.
+pub fn anamorphic_bloom_cpu(img: &Image, spec: BloomSpec) -> Image {
+    let (levels, dx, dy) = bloom_schedule(spec.radius, spec.anamorphic, img.w as u32, img.h as u32);
+    if spec.intensity <= 0.0 || levels == 0 {
+        return img.clone();
+    }
+    let (w, h) = (img.w, img.h);
+    let threshold = spec.threshold.max(0.0);
+    let knee = spec.knee.max(1e-4);
+
+    // Stage 1: soft-knee linear HDR luminance extraction.
+    let mut extracted = Image::new(w, h);
+    for (src_px, dst_px) in img
+        .px
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(extracted.px.as_chunks_mut::<4>().0.iter_mut())
+    {
+        if src_px[3] <= 1e-6 {
+            continue;
+        }
+        let inv_a = 1.0 / src_px[3];
+        let luma =
+            (0.2126 * src_px[0] * inv_a + 0.7152 * src_px[1] * inv_a + 0.0722 * src_px[2] * inv_a)
+                .max(0.0);
+        let soft = (luma - threshold + knee).clamp(0.0, 2.0 * knee);
+        let contrib = (luma - threshold).max(0.0) + (soft * soft) / (4.0 * knee);
+        let scale = if luma > 1e-6 { contrib / luma } else { 0.0 };
+        dst_px[0] = src_px[0] * scale;
+        dst_px[1] = src_px[1] * scale;
+        dst_px[2] = src_px[2] * scale;
+        dst_px[3] = src_px[3] * scale.min(1.0);
+    }
+
+    let karis_w = |c: [f32; 4]| -> f32 {
+        let luma = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]).max(0.0);
+        1.0 / (1.0 + luma)
+    };
+
+    // Stage 2 & 3: anisotropic Dual-Kawase downsample chain with Karis weighting on mip 0.
+    let mut mips: Vec<Image> = Vec::with_capacity(levels);
+    for level in 0..levels {
+        let src = if level == 0 {
+            &extracted
+        } else {
+            &mips[level - 1]
+        };
+        let (sw, sh) = (src.w, src.h);
+        let (dw, dh) = ((sw / 2).max(1), (sh / 2).max(1));
+        let (sx, sy) = (sw as f32 / dw as f32, sh as f32 / dh as f32);
+        let mut next = Image::new(dw, dh);
+        let use_karis = level == 0;
+        for y in 0..dh {
+            for x in 0..dw {
+                let u = (x as f32 + 0.5) * sx;
+                let v = (y as f32 + 0.5) * sy;
+                let s0 = sample_cpu(src, u, v, false);
+                let s1 = sample_cpu(src, u - dx, v - dy, false);
+                let s2 = sample_cpu(src, u + dx, v - dy, false);
+                let s3 = sample_cpu(src, u - dx, v + dy, false);
+                let s4 = sample_cpu(src, u + dx, v + dy, false);
+                let at = (y * dw + x) * 4;
+                if use_karis {
+                    let w0 = 0.5 * karis_w(s0);
+                    let w1 = 0.125 * karis_w(s1);
+                    let w2 = 0.125 * karis_w(s2);
+                    let w3 = 0.125 * karis_w(s3);
+                    let w4 = 0.125 * karis_w(s4);
+                    let inv = 1.0 / (w0 + w1 + w2 + w3 + w4).max(1e-6);
+                    for k in 0..4 {
+                        next.px[at + k] =
+                            (s0[k] * w0 + s1[k] * w1 + s2[k] * w2 + s3[k] * w3 + s4[k] * w4) * inv;
+                    }
+                } else {
+                    for k in 0..4 {
+                        next.px[at + k] = s0[k] * 0.5 + (s1[k] + s2[k] + s3[k] + s4[k]) * 0.125;
+                    }
+                }
+            }
+        }
+        mips.push(next);
+    }
+
+    let kawase_up_aniso =
+        |src: &Image, dw: usize, dh: usize, aux: Option<(&Image, f32)>| -> Image {
+            let (sx, sy) = (src.w as f32 / dw as f32, src.h as f32 / dh as f32);
+            let mut next = Image::new(dw, dh);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let u = (x as f32 + 0.5) * sx;
+                    let v = (y as f32 + 0.5) * sy;
+                    let a0 = sample_cpu(src, u - 2.0 * dx, v, false);
+                    let a1 = sample_cpu(src, u + 2.0 * dx, v, false);
+                    let a2 = sample_cpu(src, u, v - 2.0 * dy, false);
+                    let a3 = sample_cpu(src, u, v + 2.0 * dy, false);
+                    let d0 = sample_cpu(src, u - dx, v - dy, false);
+                    let d1 = sample_cpu(src, u + dx, v - dy, false);
+                    let d2 = sample_cpu(src, u - dx, v + dy, false);
+                    let d3 = sample_cpu(src, u + dx, v + dy, false);
+                    let at = (y * dw + x) * 4;
+                    for k in 0..4 {
+                        let mut acc = (a0[k] + a1[k] + a2[k] + a3[k]) * (1.0 / 12.0)
+                            + (d0[k] + d1[k] + d2[k] + d3[k]) * (1.0 / 6.0);
+                        if let Some((prev, s)) = aux {
+                            acc = (prev.px[at + k] + acc * s) / (1.0 + s);
+                        }
+                        next.px[at + k] = acc;
+                    }
+                }
+            }
+            next
+        };
+
+    // Stage 4: progressive scatter-blended fractional-diffusion upsample chain.
+    let scatter = spec.scatter.clamp(0.0, 0.95);
+    let mut cur = mips.pop().expect("levels >= 1");
+    while let Some(down_lvl) = mips.pop() {
+        cur = kawase_up_aniso(&cur, down_lvl.w, down_lvl.h, Some((&down_lvl, scatter)));
+    }
+    let glow_full = kawase_up_aniso(&cur, w, h, None);
+
+    // Stage 5: tinted additive linear HDR combine.
+    let mut out = Image::new(w, h);
+    let intensity = spec.intensity;
+    let tint = spec.tint;
+    let peak_tint = tint[0].max(tint[1]).max(tint[2]);
+    for ((base, glow), dst) in img
+        .px
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(glow_full.px.as_chunks::<4>().0.iter())
+        .zip(out.px.as_chunks_mut::<4>().0.iter_mut())
+    {
+        dst[0] = base[0] + glow[0] * intensity * tint[0];
+        dst[1] = base[1] + glow[1] * intensity * tint[1];
+        dst[2] = base[2] + glow[2] * intensity * tint[2];
+        dst[3] = (base[3] + glow[3] * intensity * peak_tint * (1.0 - base[3])).clamp(0.0, 1.0);
     }
     out
 }

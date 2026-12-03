@@ -206,8 +206,11 @@ impl Drawing {
             );
         }
         let tall = frame.map_or(f64::from(plan.size.1) * per_source, |frame| frame.h);
-        if let Some((width, color)) = border(plan, time, tall) {
-            let (framed, pad, card) = bordered(&picture, crop, width, color);
+        if let Some((width, color, mode)) = border(plan, time, tall) {
+            let (framed, pad, card) = match mode {
+                BorderMode::Frame => bordered(&picture, crop, width, color),
+                BorderMode::Outline => bordered_outline(&picture, crop, width, color),
+            };
             picture = Arc::new(framed);
             to_output = to_output.then_apply(&Affine::translate(-pad, -pad));
             crop = Some(card);
@@ -359,11 +362,23 @@ impl Drawing {
     }
 }
 
-/// How far past what its crop leaves on each side, in its picture's pixels, and of what color,
-/// linear and premultiplied, the card behind a clip's picture is at clip time `time`, for a
+/// How `border` wraps a clip: a rectangular backing card (`Frame`) or an anti-aliased signed
+/// Euclidean distance-field contour hugging the clip's mask/alpha outline (`Outline`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BorderMode {
+    Frame,
+    Outline,
+}
+
+/// How far past what its crop leaves on each side, in its picture's pixels, of what color (linear
+/// and premultiplied), and in which mode a clip's border is drawn at clip time `time`, for a
 /// picture whose frame is `tall` of its pixels: none without a `border`, or letterboxed, where its
 /// picture is the canvas.
-pub(super) fn border(plan: &ClipPlan, time: Time, tall: f64) -> Option<(f64, [f32; 4])> {
+pub(super) fn border(
+    plan: &ClipPlan,
+    time: Time,
+    tall: f64,
+) -> Option<(f64, [f32; 4], BorderMode)> {
     if plan.letterboxed {
         return None;
     }
@@ -375,7 +390,11 @@ pub(super) fn border(plan: &ClipPlan, time: Time, tall: f64) -> Option<(f64, [f3
         Value::Color(color) => color,
         _ => Rgba::WHITE,
     };
-    Some((width, kerf_draw::source::premultiplied(color)))
+    let mode = match param(&plan.clip, "border_mode").value_at(time) {
+        Value::Enum(word) if word == "outline" => BorderMode::Outline,
+        _ => BorderMode::Frame,
+    };
+    Some((width, kerf_draw::source::premultiplied(color), mode))
 }
 
 /// `picture` on a card of `color` `width` of its pixels past what `crop` leaves of it on each
@@ -408,5 +427,41 @@ fn bordered(
     );
     let moved = Affine::translate(pad, pad);
     composite_placed(&mut framed, picture, &moved, kept, 1.0, Blend::Normal);
+    (framed, pad, card)
+}
+
+/// `picture` wrapped in a mask/alpha-aware EDF contour of `color` extending `width` pixels outside
+/// its alpha boundary (CPU reference matching `kerf-gpu/src/distance.wgsl::outline_border`).
+fn bordered_outline(
+    picture: &Image,
+    crop: Option<Rect>,
+    width: f64,
+    color: [f32; 4],
+) -> (Image, f64, Rect) {
+    let whole = Rect::new(0.0, 0.0, picture.w as f64, picture.h as f64);
+    let kept = crop.unwrap_or(whole);
+    let pad = width.ceil();
+    let card = Rect::new(
+        kept.x + pad - width,
+        kept.y + pad - width,
+        kept.w + 2.0 * width,
+        kept.h + 2.0 * width,
+    );
+    let mut framed = Image::new(picture.w + 2 * pad as usize, picture.h + 2 * pad as usize);
+    let moved = Affine::translate(pad, pad);
+    composite_placed(&mut framed, picture, &moved, kept, 1.0, Blend::Normal);
+    let field = bevel::kept_distance_field(&framed, card, width, 1.0);
+    let w_f32 = width as f32;
+    framed
+        .px
+        .par_chunks_mut(4)
+        .zip(field.par_iter())
+        .for_each(|(pixel, &d)| {
+            let cov = (w_f32 + d + 0.5).clamp(0.0, 1.0);
+            let inv_a = (1.0 - pixel[3]).max(0.0);
+            for (ch, &bc) in pixel.iter_mut().zip(&color) {
+                *ch += bc * cov * inv_a;
+            }
+        });
     (framed, pad, card)
 }

@@ -742,6 +742,137 @@ fn table_toward(start: u32, normal: vec3<f32>) -> vec3<f32> {
     return mix(top, bottom, lower_part);
 }
 
+// Per-clip PBR material `[roughness, metallic, emissive, 0.0]`, defaulting to legacy matte.
+fn clip_material(clip_id: u32) -> vec4<f32> {
+    if clip_id < scene.tlas.w {
+        let base = scene.tlas.z + clip_id * 4u;
+        return vec4(
+            floats[base],
+            floats[base + 1u],
+            floats[base + 2u],
+            floats[base + 3u],
+        );
+    }
+    return vec4(1.0, 0.0, 0.0, 0.0);
+}
+
+fn is_legacy_material(mat: vec4<f32>) -> bool {
+    return mat.x >= 0.9999 && mat.y <= 0.0001 && mat.z <= 0.0001;
+}
+
+// Analytical Karis/Lazarov directional-albedo split-sum approximation `(scale, bias)` for GGX.
+fn env_brdf_approx(roughness: f32, n_dot_v: f32) -> vec2<f32> {
+    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r = roughness * c0 + c1;
+    let a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
+    return clamp(vec2<f32>(-1.04, 1.04) * a004 + r.zw, vec2<f32>(0.0), vec2<f32>(1.0));
+}
+
+// Energy-conserving Cook-Torrance GGX PBR + Turquin (2019) multi-scattering compensation + HDR
+// emissive, matching `kerf-compose/src/draw/three_d.rs::Scene::shade`. Takes the exact legacy
+// Lambertian fast path when `roughness == 1, metallic == 0, emissive == 0`.
+fn shade(albedo: vec3<f32>, at: vec3<f32>, normal: vec3<f32>, outside: bool, clip_id: u32) -> vec3<f32> {
+    let mat = clip_material(clip_id);
+    if is_legacy_material(mat) {
+        if scene.counts.x == 0u {
+            return albedo;
+        }
+        return albedo * lit(at, normal, outside, clip_id);
+    }
+    let emissive = max(mat.z, 0.0);
+    if scene.counts.x == 0u {
+        return albedo * (1.0 + emissive);
+    }
+    let roughness = clamp(mat.x, 0.045, 1.0);
+    let metallic = clamp(mat.y, 0.0, 1.0);
+    let v = unit(-at);
+    let n = select(select(-normal, normal, dot(v, normal) >= 0.0), normal, outside);
+    let n_dot_v = max(dot(n, v), 1e-4);
+    let alpha = roughness * roughness;
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    let diffuse_albedo = albedo * (1.0 - metallic);
+    let ab = env_brdf_approx(roughness, n_dot_v);
+    let e_ss = clamp(ab.x + ab.y, 0.05, 1.0);
+    // Turquin (2019) multi-scattering compensation restoring white-furnace energy conservation.
+    let f_ms = vec3<f32>(1.0) + f0 * ((1.0 - e_ss) / e_ss);
+    let r_spec_ibl = (f0 * ab.x + vec3<f32>(ab.y)) * f_ms;
+    let k_d_ibl = diffuse_albedo * clamp(vec3<f32>(1.0) - r_spec_ibl, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    var sum = vec3<f32>(0.0);
+    for (var index = 0u; index < scene.counts.x; index++) {
+        let kind = scene.lights[index].what.x;
+        let color = scene.lights[index].color.xyz;
+        if kind == AMBIENT {
+            sum += (k_d_ibl + r_spec_ibl) * color;
+        } else if kind == POINT || kind == DIRECTIONAL {
+            var way: vec3<f32>;
+            var through: f32;
+            var alpha_eff = alpha;
+            if kind == POINT {
+                let place = scene.lights[index].place.xyz;
+                let shadow = scene.lights[index].place.w;
+                let radius = scene.lights[index].color.w;
+                let to = place - at;
+                way = unit(to);
+                let n_dot_l = dot(way, n);
+                if n_dot_l <= 0.0 {
+                    continue;
+                }
+                let reach = sqrt(dot(to, to));
+                if radius > 0.0 {
+                    through = gets_through_across(at, way, radius, radius / max(reach, 1e-12), shadow, true, to, clip_id);
+                    alpha_eff = min(1.0, alpha + radius / (2.0 * max(reach, 1e-3)));
+                } else {
+                    through = gets_through(at, way, reach, shadow, clip_id);
+                }
+            } else {
+                let back = scene.lights[index].place.xyz;
+                let shadow = scene.lights[index].place.w;
+                let spread = scene.lights[index].color.w;
+                way = back;
+                let n_dot_l = dot(way, n);
+                if n_dot_l <= 0.0 {
+                    continue;
+                }
+                if spread > 0.0 {
+                    through = gets_through_across(at, back, spread, spread, shadow, false, back, clip_id);
+                    alpha_eff = min(1.0, alpha + spread * 0.5);
+                } else {
+                    through = gets_through(at, back, FAR, shadow, clip_id);
+                }
+            }
+            let n_dot_l = max(dot(n, way), 1e-4);
+            let h = unit(v + way);
+            let n_dot_h = max(dot(n, h), 0.0);
+            let v_dot_h = max(dot(v, h), 0.0);
+            let a2 = alpha_eff * alpha_eff;
+            let norm_area = (alpha / alpha_eff) * (alpha / alpha_eff);
+            // π-scaled GGX NDF (matching Kerf's π-normalized light irradiance units).
+            let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+            let d_pi = a2 / max(denom * denom, 1e-7);
+            // Smith height-correlated masking-shadowing visibility term V = G2 / (4 * n_dot_v * n_dot_l).
+            let ggx_v = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2);
+            let ggx_l = n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2);
+            let vis = 0.5 / max(ggx_v + ggx_l, 1e-5);
+            let om = 1.0 - v_dot_h;
+            let om2 = om * om;
+            let fresnel = f0 + (vec3<f32>(1.0) - f0) * (om2 * om2 * om);
+            let spec = (d_pi * vis * norm_area) * fresnel * f_ms;
+            let diff = diffuse_albedo * (vec3<f32>(1.0) - fresnel);
+            sum += (diff + spec) * color * n_dot_l * through;
+        } else if scene.lights[index].what.z != 0u {
+            let table_idx = scene.lights[index].what.y;
+            let diff_env = table_toward(table_idx, n) * color;
+            let refl_dir = 2.0 * dot(v, n) * n - v;
+            let refl = unit(mix(refl_dir, n, alpha));
+            let spec_env = table_toward(table_idx, refl) * color;
+            sum += k_d_ibl * diff_env + r_spec_ibl * spec_env;
+        }
+    }
+    return sum + albedo * emissive;
+}
+
 // `Scene::lit_by`, with what comes of no lights at all left to whoever asks.
 fn lit(at: vec3<f32>, normal: vec3<f32>, outside: bool, clip_id: u32) -> vec3<f32> {
     var sum = vec3(0.0);
@@ -824,10 +955,9 @@ fn flat(@builtin(global_invocation_id) id: vec3<u32>) {
         put(id.xy, vec4(0.0), met.ahead);
         return;
     }
-    if scene.counts.x > 0u {
-        let light = lit(met.hit, u.normal.xyz, false, u.what.x);
-        color = vec4(color.rgb * light, color.a);
-    }
+    let straight = color.rgb / color.a;
+    let shaded = shade(straight, met.hit, u.normal.xyz, false, u.what.x);
+    color = vec4(shaded * color.a, color.a);
     put(id.xy, color, met.ahead);
 }
 
@@ -1005,11 +1135,8 @@ fn solid(@builtin(global_invocation_id) id: vec3<u32>) {
                 facing = side;
             }
         }
-        var light = vec3(1.0);
-        if scene.counts.x > 0u {
-            light = lit(hit, facing, true, u.what.x);
-        }
-        sum += color.rgb / color.a * light * more;
+        let straight = color.rgb / color.a;
+        sum += shade(straight, hit, facing, true, u.what.x) * more;
         covered = reached;
         if first < 0.0 && covered >= 0.5 {
             first = near.ahead + (far.ahead - near.ahead) * along;
@@ -1062,15 +1189,15 @@ fn gbuffer(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     var rgb = color.rgb;
-    if scene.counts.x > 0u && g.w > 0.0 {
+    if g.w > 0.0 && (scene.counts.x > 0u || !is_legacy_material(clip_material(clip_id))) {
         let place = vec2<f32>(id.xy) + 0.5;
         let ray = scene.right.xyz * (place.x - scene.down.w)
             + scene.down.xyz * (place.y - scene.forward.w)
             + scene.forward.xyz * scene.right.w;
         let hit = ray * (ahead / max(scene.right.w, 1e-12));
         let normal = unit(g.xyz);
-        let light = lit(hit, normal, true, clip_id);
-        rgb = rgb * light;
+        let straight = rgb / max(alpha, 1e-6);
+        rgb = shade(straight, hit, normal, true, clip_id) * alpha;
     }
     put(id.xy, vec4(rgb, alpha), ahead);
 }
@@ -1340,7 +1467,7 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
                 raster_tris[base + 19u],
                 raster_tris[base + 20u],
             );
-            if scene.counts.x > 0u && !is_own {
+            if !is_own && (scene.counts.x > 0u || !is_legacy_material(clip_material(clip_id))) {
                 let b0 = best_b0[s];
                 let b1 = best_b1[s];
                 let b2 = 1.0 - b0 - b1;
@@ -1355,7 +1482,7 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
                 if dot(-hit_s, n) < 0.0 {
                     n = -n;
                 }
-                col = col * lit(hit_s, n, true, clip_id);
+                col = shade(col, hit_s, n, true, clip_id);
             }
         }
         shaded[s] = col;
