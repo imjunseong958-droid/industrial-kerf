@@ -131,7 +131,7 @@ fn essential_of(a: &[[f64; 2]], b: &[[f64; 2]]) -> Option<Matrix> {
 }
 
 /// How far a pair is from `b E a = 0`, squared (Sampson's distance).
-fn off_essential(e: &Matrix, a: [f64; 2], b: [f64; 2]) -> f64 {
+pub(super) fn off_essential(e: &Matrix, a: [f64; 2], b: [f64; 2]) -> f64 {
     let (p, q) = ([a[0], a[1], 1.0], [b[0], b[1], 1.0]);
     let (ep, etq) = (apply(e, p), apply_back(e, q));
     let on = dot(q, ep);

@@ -41,9 +41,28 @@ const SHORTEST: usize = 3;
 /// How far from the frame's edge a new point starts, in pixels.
 const MARGIN: f64 = 8.0;
 
+/// Options for [`follow_with`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FollowOptions {
+    /// Normalized `[x0, y0, x1, y1]` subject box excluded from corner seeding.
+    pub exclude_bbox: Option<[f64; 4]>,
+    /// Relax LK window (`9x9`), forward-backward tolerance (`1.5 px`), and disable cut abort for
+    /// coarsely-sampled single-clip visual odometry where inter-frame jumps are 10–25 px.
+    pub wide_baseline: bool,
+}
+
 /// Follow what can be followed through the `count` frames `frame` gives as `(width, height, rgba)`.
 pub fn follow(
     count: usize,
+    frame: impl FnMut(usize) -> Option<(usize, usize, Vec<u8>)>,
+) -> Followed {
+    follow_with(count, FollowOptions::default(), frame)
+}
+
+/// Follow what can be followed through `count` frames with optional exclusion box and baseline mode.
+pub fn follow_with(
+    count: usize,
+    opts: FollowOptions,
     mut frame: impl FnMut(usize) -> Option<(usize, usize, Vec<u8>)>,
 ) -> Followed {
     let mut followed = Followed::default();
@@ -58,16 +77,26 @@ pub fn follow(
     followed.width = width as f64;
     followed.height = height as f64;
     followed.frames = 1;
-    let options = LkOpts {
-        radius: 6,
-        iterations: 30,
-        epsilon: 0.005,
-        fb_max: 0.5,
-        ..LkOpts::default()
+    let options = if opts.wide_baseline {
+        LkOpts {
+            radius: 4,
+            iterations: 20,
+            epsilon: 0.005,
+            min_eigen: 1e-4,
+            fb_max: 1.5,
+        }
+    } else {
+        LkOpts {
+            radius: 6,
+            iterations: 30,
+            epsilon: 0.005,
+            fb_max: 0.5,
+            ..LkOpts::default()
+        }
     };
     let mut live: Vec<Live> = Vec::new();
     let mut previous = pyramid(width, height, &rgba);
-    look_again(&previous, &mut live, &mut followed, 0);
+    look_again(&previous, &mut live, &mut followed, 0, opts.exclude_bbox);
     for index in 1..count {
         let next = match frame(index) {
             Some((w, h, rgba)) if (w, h) == (width, height) => pyramid(width, height, &rgba),
@@ -80,7 +109,10 @@ pub fn follow(
         let moved: Vec<[f64; 2]> = live.iter().map(|point| point.2).collect();
         let found = track(&previous, &next, &at, Some(&moved), &options);
         let kept = found.iter().flatten().count();
-        if live.len() >= CUT_FROM && (kept as f64) < live.len() as f64 * CUT_BELOW {
+        if !opts.wide_baseline
+            && live.len() >= CUT_FROM
+            && (kept as f64) < live.len() as f64 * CUT_BELOW
+        {
             followed.ended_at = Some(index);
             break;
         }
@@ -94,7 +126,7 @@ pub fn follow(
         }
         live = survivors;
         followed.frames = index + 1;
-        look_again(&next, &mut live, &mut followed, index);
+        look_again(&next, &mut live, &mut followed, index, opts.exclude_bbox);
         previous = next;
     }
     followed.paths.retain(|path| path.at.len() >= SHORTEST);
@@ -144,8 +176,15 @@ impl Taken {
     }
 }
 
-/// New points away from those still followed, when too few are left.
-fn look_again(pictures: &GrayPyramid, live: &mut Vec<Live>, followed: &mut Followed, frame: usize) {
+/// New points away from those still followed (and outside any excluded subject box), when too few
+/// are left.
+fn look_again(
+    pictures: &GrayPyramid,
+    live: &mut Vec<Live>,
+    followed: &mut Followed,
+    frame: usize,
+    exclude_bbox: Option<[f64; 4]>,
+) {
     if (live.len() as f64) >= WANTED as f64 * LOOK_AGAIN_BELOW {
         return;
     }
@@ -153,6 +192,15 @@ fn look_again(pictures: &GrayPyramid, live: &mut Vec<Live>, followed: &mut Follo
         return;
     };
     let (w, h) = (followed.width, followed.height);
+    let excl = exclude_bbox.map(|bb| {
+        let pad = 0.03;
+        [
+            (bb[0] - pad).clamp(0.0, 1.0) * w,
+            (bb[1] - pad).clamp(0.0, 1.0) * h,
+            (bb[2] + pad).clamp(0.0, 1.0) * w,
+            (bb[3] + pad).clamp(0.0, 1.0) * h,
+        ]
+    });
     let apart = (w.max(h) / (WANTED as f64).sqrt() * 0.6).clamp(5.0, 40.0);
     let mut taken = Taken::new(w, h, apart);
     for point in live.iter() {
@@ -167,6 +215,14 @@ fn look_again(pictures: &GrayPyramid, live: &mut Vec<Live>, followed: &mut Follo
     for at in corners_inside(plane, &whole, WANTED) {
         if live.len() >= WANTED {
             break;
+        }
+        if let Some([x0, y0, x1, y1]) = excl
+            && at[0] >= x0
+            && at[0] <= x1
+            && at[1] >= y0
+            && at[1] <= y1
+        {
+            continue;
         }
         if !taken.is_free(at) {
             continue;

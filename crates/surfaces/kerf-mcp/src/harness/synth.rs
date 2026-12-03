@@ -309,7 +309,7 @@ impl KerfMcpRouter {
                             None
                         }
                     })
-                    .unwrap_or(39.597_75);
+                    .unwrap_or(kerf_geom::place::Camera::RESTING_FOV);
                 let ground_y = match place.ground_y {
                     Some(gy) => gy,
                     None => estimate_sequence_horizon(&resolved, Some(seq_id), Time::ZERO)

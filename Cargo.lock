@@ -1841,9 +1841,11 @@ dependencies = [
  "kerf-compose",
  "kerf-core",
  "kerf-generate-api",
+ "kerf-geom",
  "kerf-lang",
  "kerf-model",
  "kerf-paths",
+ "kerf-raster",
  "kerf-sidecar",
  "kerf-track",
  "log",
@@ -2180,6 +2182,7 @@ name = "kerf-track"
 version = "0.1.7"
 dependencies = [
  "kerf-draw",
+ "kerf-geom",
  "kerf-raster",
  "rayon",
 ]

@@ -516,10 +516,18 @@ fn project_with_perturbed_camera(
                 static_num(cam, "pan", ct, 0.0),
                 static_num(cam, "tilt", ct, 0.0),
                 static_num(cam, "roll", ct, 0.0),
-                static_num(cam, "fov", ct, 39.597_75),
+                static_num(cam, "fov", ct, kerf_geom::place::Camera::RESTING_FOV),
             )
         }
-        None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 39.597_75),
+        None => (
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            kerf_geom::place::Camera::RESTING_FOV,
+        ),
     };
 
     // In Kerf world coordinates (frame heights), a camera at `z = 0` sits at `z_world = -z_rest`
@@ -1658,10 +1666,10 @@ fn camera_pose_at(seq: &Sequence, at: Time) -> ([f64; 3], [f64; 3], [f64; 3], [f
                 static_num(c, "x", ct, 0.0),
                 static_num(c, "y", ct, 0.0),
                 static_num(c, "z", ct, 0.0),
-                static_num(c, "fov", ct, 39.597_75).clamp(5.0, 170.0),
+                static_num(c, "fov", ct, kerf_geom::place::Camera::RESTING_FOV).clamp(5.0, 170.0),
             )
         }
-        None => (0.0, 0.0, 0.0, 39.597_75),
+        None => (0.0, 0.0, 0.0, kerf_geom::place::Camera::RESTING_FOV),
     };
     let z_rest = 0.5 / (bfov.to_radians() / 2.0).tan();
     let eye = [bx * aspect, by, bz - z_rest];
@@ -2716,8 +2724,13 @@ pub fn estimate_sequence_horizon(
         .iter()
         .flat_map(|t| &t.clips)
         .find(|c| matches!(&c.content, Content::Generator { fx, .. } if fx == "camera"))
-        .map_or(39.597_75, |c| {
-            static_num(c, "fov", c.time_at(at), 39.597_75)
+        .map_or(kerf_geom::place::Camera::RESTING_FOV, |c| {
+            static_num(
+                c,
+                "fov",
+                c.time_at(at),
+                kerf_geom::place::Camera::RESTING_FOV,
+            )
         });
     Ok(estimate_horizon_from_rgba(
         frame.width as usize,
@@ -3342,8 +3355,13 @@ pub fn auto_block_proxy(
         .iter()
         .flat_map(|t| &t.clips)
         .find(|c| matches!(&c.content, Content::Generator { fx, .. } if fx == "camera"))
-        .map_or(39.597_75, |c| {
-            static_num(c, "fov", c.time_at(spec.from), 39.597_75)
+        .map_or(kerf_geom::place::Camera::RESTING_FOV, |c| {
+            static_num(
+                c,
+                "fov",
+                c.time_at(spec.from),
+                kerf_geom::place::Camera::RESTING_FOV,
+            )
         });
     let horizon = estimate_horizon_from_rgba(*fw, *fh, first_rgba, fov);
     let ground_y = spec.ground_y.unwrap_or(horizon.suggested_ground_y);

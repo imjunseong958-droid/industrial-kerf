@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Following what moves in a picture"
 
 [dependencies]
+kerf-geom = { path = "../../foundation/kerf-geom" }
 kerf-raster = { path = "../../render/kerf-raster" }
 rayon.workspace = true
 

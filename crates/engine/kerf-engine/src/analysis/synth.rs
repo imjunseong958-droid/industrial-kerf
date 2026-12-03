@@ -3792,28 +3792,12 @@ pub fn gauge_place_from_bbox(
     ground_y: f64,
     clip_height: f64,
 ) -> Result<(f64, f64, f64, f64)> {
-    let [x0, y0, x1, y1] = bbox;
-    if !(x1 > x0 && y1 > y0 && (0.0..=1.0).contains(&x0) && (0.0..=1.0).contains(&y1)) {
-        return Err(EngineError::msg(
-            "gauge placement `box` must be [x0, y0, x1, y1] with 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1",
-        ));
-    }
-    let f = 0.5 / (fov_deg.clamp(5.0, 175.0).to_radians() * 0.5).tan();
-    // Default Kerf camera stands at eye = (0, 0, -f) looking along +Z (so z = 0 plane has distance f).
-    let u_mid = 0.5 * (x0 + x1);
-    let v_bot = y1;
-    let v_top = y0;
-    let dy_bot = (v_bot - 0.5).max(0.02);
-    // Ray from eye=(0,0,-f): y(d) = d * (dy_bot / f) = ground_y => d = ground_y * f / dy_bot.
-    let dist = (ground_y.max(0.05) * f / dy_bot).clamp(0.35 * f, 25.0 * f);
-    let z = dist - f;
-    let x_world_h = (u_mid - 0.5) * aspect * (dist / f);
-    let x = x_world_h / aspect.max(1e-6); // Kerf clip `x` is in frame widths
-    let top_y = (v_top - 0.5) * (dist / f);
-    let world_h = (ground_y - top_y).clamp(0.05, 20.0);
-    let y = ground_y - 0.5 * world_h;
-    let scale = (world_h / clip_height.max(0.05)).clamp(0.05, 20.0);
-    Ok((x, y, z, scale))
+    let w = (aspect.max(1e-3) * 10_000.0).round().max(1.0) as usize;
+    super::adjoint_fit::AdjointCamera::resting(w, 10_000, fov_deg).gauge_place_from_bbox(
+        bbox,
+        ground_y,
+        clip_height,
+    )
 }
 
 /// Decoded raw vertices and triangle indices from a binary glTF 2.0 (`.glb`) file.

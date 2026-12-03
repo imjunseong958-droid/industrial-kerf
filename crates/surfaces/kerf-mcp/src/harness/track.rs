@@ -329,7 +329,7 @@ fn solved_camera(
         fov.to_string()
     };
     let params = format!(
-        "x={} y={} z={} pan={} tilt={} roll={} fov={lens}",
+        "x={} y={} z={} pan={} tilt={} roll={} fov={lens} geodesic=true",
         keys(&|camera| camera.x, 5),
         keys(&|camera| camera.y, 5),
         keys(&|camera| camera.z, 5),

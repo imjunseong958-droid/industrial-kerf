@@ -1574,7 +1574,19 @@ fn quat_rot3(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-fn pose_map_from_params(params: &[f64; POSE_N_PARAMS]) -> BTreeMap<String, [f64; 3]> {
+fn humanoid_skeleton_dofs() -> Vec<SkeletonDof> {
+    POSE_DOFS
+        .iter()
+        .map(|&(joint_idx, axis, min_deg, max_deg)| SkeletonDof {
+            joint_idx,
+            axis,
+            min_deg,
+            max_deg,
+        })
+        .collect()
+}
+
+fn pose_map_from_params(params: &[f64]) -> BTreeMap<String, [f64; 3]> {
     let mut map: BTreeMap<String, [f64; 3]> = BTreeMap::new();
     for (di, &(j_idx, axis, _, _)) in POSE_DOFS.iter().enumerate() {
         let entry = map
@@ -1583,173 +1595,6 @@ fn pose_map_from_params(params: &[f64; POSE_N_PARAMS]) -> BTreeMap<String, [f64;
         entry[axis] = (params[6 + di] * 100.0).round() / 100.0;
     }
     map
-}
-
-/// Forward kinematics + exact analytical kinematic-chain Jacobians for the 20-DoF humanoid rig.
-///
-/// For any vertex `v` skinned to joint `j` and any ancestor joint `k` rotating around world axis
-/// `a_k` through world pivot `o_k`, the exact derivative is `dv / dalpha_k = a_k × (v - o_k)`.
-fn eval_humanoid_fk_and_jac(
-    base_scene: &CompiledScene,
-    local_mesh: &LocalMesh,
-    clip_height: f64,
-    aspect: f64,
-    params: &[f64; POSE_N_PARAMS],
-) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
-    let n_joints = base_scene.joints.len();
-    let mut local_euler = vec![[0.0f64; 3]; n_joints];
-    for (di, &(j_idx, axis, _, _)) in POSE_DOFS.iter().enumerate() {
-        if j_idx < n_joints {
-            local_euler[j_idx][axis] = params[6 + di];
-        }
-    }
-
-    // 1. Forward kinematics in glTF Y-up space.
-    let mut world_q = vec![[0.0, 0.0, 0.0, 1.0f64]; n_joints];
-    let mut world_p = vec![[0.0f64; 3]; n_joints];
-    let mut parent_q = vec![[0.0, 0.0, 0.0, 1.0f64]; n_joints];
-    for i in 0..n_joints {
-        let j = &base_scene.joints[i];
-        let lq = euler_deg_to_quat(local_euler[i]);
-        let lt = [
-            f64::from(j.translation[0]),
-            f64::from(j.translation[1]),
-            f64::from(j.translation[2]),
-        ];
-        match j.parent {
-            None => {
-                parent_q[i] = [0.0, 0.0, 0.0, 1.0];
-                world_q[i] = lq;
-                world_p[i] = lt;
-            }
-            Some(p) => {
-                parent_q[i] = world_q[p];
-                world_q[i] = quat_mul4(world_q[p], lq);
-                world_p[i] = add3(world_p[p], quat_rot3(world_q[p], lt));
-            }
-        }
-    }
-
-    // 2. Compute normalization matching `LocalMesh::from_compiled` (rest height & midpoint).
-    let (lo, hi) = (base_scene.bounds_min, base_scene.bounds_max);
-    let gltf_mid = [
-        0.5 * (lo[0] + hi[0]),
-        0.5 * (lo[1] + hi[1]),
-        0.5 * (lo[2] + hi[2]),
-    ];
-    let tall = (hi[1] - lo[1]).max(1e-6);
-
-    // Map any glTF Y-up point to Kerf normalized clip-local space `[x, -y, -z]` centered & scaled.
-    let to_kerf_local = |g: [f64; 3]| -> [f64; 3] {
-        [
-            (g[0] - gltf_mid[0]) / tall,
-            -(g[1] - gltf_mid[1]) / tall,
-            -(g[2] - gltf_mid[2]) / tall,
-        ]
-    };
-
-    // Global placement params: [x, y, z, scale, root_yaw_deg, root_pitch_deg]
-    let (px, py, pz, scale, yaw_deg, pitch_deg) = (
-        params[0], params[1], params[2], params[3], params[4], params[5],
-    );
-    let s = (clip_height * scale).max(1e-4);
-    let rx = pitch_deg.to_radians();
-    let ry = yaw_deg.to_radians();
-    let (sy, cy) = ry.sin_cos();
-    let tx = px * aspect;
-    let d2r = std::f64::consts::PI / 180.0;
-    let axis_ry = [0.0, 1.0, 0.0];
-    let axis_rx = [cy, 0.0, -sy];
-
-    // Precompute joint pivots & rotation axes in final Kerf world space for each of the 14 DoFs.
-    let mut dof_pivot_world = [[0.0f64; 3]; 14];
-    let mut dof_axis_world = [[0.0f64; 3]; 14];
-    for (di, &(j_idx, axis, _, _)) in POSE_DOFS.iter().enumerate() {
-        let piv_local = to_kerf_local(world_p[j_idx]);
-        let piv_rot = kerf_rotate(piv_local, rx, ry, 0.0);
-        dof_pivot_world[di] = [
-            piv_rot[0] * s + tx,
-            piv_rot[1] * s + py,
-            piv_rot[2] * s + pz,
-        ];
-        // Local rotation axis in glTF space for intrinsic/extrinsic Euler q = qz * qy * qx:
-        //   Z (axis 2): e_z in parent frame
-        //   Y (axis 1): qz * e_y in parent frame
-        //   X (axis 0): qz * qy * e_x in parent frame
-        let le = local_euler[j_idx];
-        let qz = euler_deg_to_quat([0.0, 0.0, le[2]]);
-        let qy = euler_deg_to_quat([0.0, le[1], 0.0]);
-        let e_parent = match axis {
-            2 => [0.0, 0.0, 1.0],
-            1 => quat_rot3(qz, [0.0, 1.0, 0.0]),
-            _ => quat_rot3(quat_mul4(qz, qy), [1.0, 0.0, 0.0]),
-        };
-        let a_gltf = quat_rot3(parent_q[j_idx], e_parent);
-        // Flip glTF->Kerf ([+x, -y, -z], a proper 180° rotation about X, det = +1, so axes map directly!).
-        let a_kerf = [a_gltf[0], -a_gltf[1], -a_gltf[2]];
-        dof_axis_world[di] = kerf_rotate(a_kerf, rx, ry, 0.0);
-    }
-
-    // Ancestor bitmask per joint so checking `is_ancestor(dof_joint, vert_joint)` is O(1).
-    let mut anc_mask = vec![0u32; n_joints];
-    for (i, slot) in anc_mask.iter_mut().enumerate().take(n_joints) {
-        let mut cur = Some(i);
-        while let Some(u) = cur {
-            *slot |= 1u32 << u;
-            cur = base_scene.joints[u].parent;
-        }
-    }
-
-    // 3. Skin every vertex and emit exact analytical 20-DoF world Jacobians.
-    let raw_positions = &base_scene.parts[0].positions;
-    let n_verts = local_mesh.points.len();
-    let mut world = Vec::with_capacity(n_verts);
-    let mut jac = vec![[0.0f64; 3]; n_verts * POSE_N_PARAMS];
-
-    for vi in 0..n_verts {
-        let j_idx = (local_mesh.vertex_joint[vi] as usize).min(n_joints - 1);
-        let bind_g = [
-            f64::from(raw_positions[vi][0]),
-            f64::from(raw_positions[vi][1]),
-            f64::from(raw_positions[vi][2]),
-        ];
-        let j_bind = [
-            f64::from(base_scene.joints[j_idx].world_bind_pos[0]),
-            f64::from(base_scene.joints[j_idx].world_bind_pos[1]),
-            f64::from(base_scene.joints[j_idx].world_bind_pos[2]),
-        ];
-        let rel_bind = sub3(bind_g, j_bind);
-        let posed_g = add3(world_p[j_idx], quat_rot3(world_q[j_idx], rel_bind));
-        let k_local = to_kerf_local(posed_g);
-        let r0 = kerf_rotate(k_local, rx, ry, 0.0);
-        let scaled_r = [r0[0] * s, r0[1] * s, r0[2] * s];
-        let wpos = [scaled_r[0] + tx, scaled_r[1] + py, scaled_r[2] + pz];
-        world.push(wpos);
-
-        let base = vi * POSE_N_PARAMS;
-        jac[base] = [aspect, 0.0, 0.0];
-        jac[base + 1] = [0.0, 1.0, 0.0];
-        jac[base + 2] = [0.0, 0.0, 1.0];
-        jac[base + 3] = [
-            r0[0] * clip_height,
-            r0[1] * clip_height,
-            r0[2] * clip_height,
-        ];
-        let dry = cross3(axis_ry, scaled_r);
-        let drx = cross3(axis_rx, scaled_r);
-        jac[base + 4] = [dry[0] * d2r, dry[1] * d2r, dry[2] * d2r];
-        jac[base + 5] = [drx[0] * d2r, drx[1] * d2r, drx[2] * d2r];
-
-        let mask = anc_mask[j_idx];
-        for (di, &(dof_j, _, _, _)) in POSE_DOFS.iter().enumerate() {
-            if (mask & (1u32 << dof_j)) != 0 {
-                let dv = cross3(dof_axis_world[di], sub3(wpos, dof_pivot_world[di]));
-                jac[base + 6 + di] = [dv[0] * d2r, dv[1] * d2r, dv[2] * d2r];
-            }
-        }
-    }
-
-    (world, jac)
 }
 
 /// Parameters for 20-DoF articulated humanoid pose + placement adjoint fitting.
@@ -1766,217 +1611,7 @@ pub struct HumanoidFitSpec<'a> {
     pub out_glb: Option<(&'a Path, &'a str)>,
 }
 
-/// Optional 4D Discrete Euler-Lagrange temporal coupling neighbors + interior flow/photometric
-/// pullback state for a humanoid pose keyframe.
-#[derive(Clone, Copy, Default)]
-struct PoseTemporalAnchor<'a> {
-    prev: Option<[f64; POSE_N_PARAMS]>,
-    next: Option<[f64; POSE_N_PARAMS]>,
-    lambda_v: f64,
-    lambda_a: f64,
-    interior: Option<&'a InteriorPrevState<'a>>,
-}
-
-struct HumanoidSolveCtx<'a> {
-    base_scene: &'a CompiledScene,
-    local_mesh: &'a LocalMesh,
-    cam: &'a AdjointCamera,
-    clip_height: f64,
-}
-
-/// Core 20-DoF humanoid optimizer returning the raw parameter vector `[x, y, z, scale, rotY, rotX, 14 joints]`,
-/// before/after scores, and iteration count so both single-frame and 4D animated solvers share one engine.
-fn solve_humanoid_params(
-    ctx: &HumanoidSolveCtx<'_>,
-    target: &TargetSdf,
-    init: [f64; POSE_N_PARAMS],
-    iterations: usize,
-    anchor: PoseTemporalAnchor<'_>,
-) -> ([f64; POSE_N_PARAMS], MaskScore, MaskScore, usize) {
-    let HumanoidSolveCtx {
-        base_scene,
-        local_mesh,
-        cam,
-        clip_height,
-    } = *ctx;
-    let aspect = cam.aspect();
-    let eval_at = |p: &[f64; POSE_N_PARAMS], stage_w: [f64; 2]| -> ReynoldsEval {
-        let (w, j) = eval_humanoid_fk_and_jac(base_scene, local_mesh, clip_height, aspect, p);
-        let mut ev =
-            eval_reynolds_adjoint(&w, &j, POSE_N_PARAMS, &local_mesh.triangles, cam, target);
-        if let Some(int_prev) = anchor.interior {
-            let iev = eval_interior_motion_adjoint_scaled(
-                int_prev,
-                &w,
-                &j,
-                POSE_N_PARAMS,
-                cam,
-                &ev.zbuf,
-                stage_w,
-            );
-            ev.energy += iev.energy;
-            for k in 0..POSE_N_PARAMS {
-                ev.grad[k] += iev.grad[k];
-            }
-        }
-        ev
-    };
-
-    let stage1_w = [1.0, 1.0];
-    let stage2_w = [0.15, 1.60];
-    let first = eval_at(&init, stage1_w);
-    let before = first.score;
-    let mut cur = init;
-    let mut best = cur;
-    let mut best_energy = first.energy;
-    let mut best_score = before;
-
-    let s0 = init[3].max(0.1);
-    let cz0 = cam.forward_depth_of(init[0], init[1], init[2]).max(0.25);
-    let cz_lo = (cz0 * 0.45).max(0.20);
-    let cz_hi = (cz0 * 2.2).clamp(2.5, 16.0);
-    let x_lo = init[0] - 2.0;
-    let x_hi = init[0] + 2.0;
-    let y_lo = init[1] - 1.5;
-    let y_hi = init[1] + 1.5;
-    let s_lo = (s0 * 0.55).max(0.1);
-    let s_hi = (s0 * 1.9).clamp(1.2, 6.0);
-
-    let mut lrs = [0.0f64; POSE_N_PARAMS];
-    lrs[0] = 0.02;
-    lrs[1] = 0.02;
-    lrs[2] = 0.04;
-    lrs[3] = 0.025;
-    lrs[4] = 3.0;
-    lrs[5] = 1.5;
-    for slot in lrs.iter_mut().skip(6) {
-        *slot = 5.5;
-    }
-
-    let mut t_weights = [1.0 / 2500.0; POSE_N_PARAMS];
-    t_weights[0] = 1.0;
-    t_weights[1] = 1.0;
-    t_weights[2] = 0.4;
-    t_weights[3] = 0.8;
-    t_weights[4] = 1.0 / 1600.0;
-    t_weights[5] = 1.0 / 1600.0;
-
-    let mut m = [0.0f64; POSE_N_PARAMS];
-    let mut v = [0.0f64; POSE_N_PARAMS];
-    let (beta1, beta2, eps) = (0.85f64, 0.99f64, 1e-8f64);
-    let max_iter = iterations.clamp(8, 140);
-    let stage2_it = if anchor.interior.is_some() && max_iter >= 16 {
-        (max_iter * 55) / 100
-    } else {
-        usize::MAX
-    };
-    let mut cur_stage_w = stage1_w;
-    let mut last = first;
-    let mut ran = 0usize;
-
-    for it in 1..=max_iter {
-        if it == stage2_it {
-            cur_stage_w = stage2_w;
-            cur = best;
-            last = eval_at(&cur, cur_stage_w);
-            best_energy = last.energy;
-            best_score = last.score;
-            m = [0.0f64; POSE_N_PARAMS];
-        }
-        ran = it;
-        let decay = 1.0 / (1.0 + 0.025 * (it as f64));
-        let b1c = 1.0 - beta1.powi(it as i32);
-        let b2c = 1.0 - beta2.powi(it as i32);
-
-        let mut grad = [0.0f64; POSE_N_PARAMS];
-        grad.copy_from_slice(&last.grad[..POSE_N_PARAMS]);
-        // Camera-ray Sim(3) gauge-parallel projection + log-scale barrier.
-        cam.project_gauge_orthogonal(cur[0], cur[1], cur[2], cur[3], &mut grad);
-        grad[3] += 0.025 * (cur[3] / s0).ln() / cur[3].max(0.05);
-        grad[5] += 0.00025 * cur[5];
-        for k in 6..POSE_N_PARAMS {
-            grad[k] += 1e-5 * cur[k];
-        }
-
-        // Optional 4D Discrete Euler-Lagrange velocity + acceleration coupling across keyframes.
-        if anchor.lambda_v > 0.0 {
-            if let Some(prev) = anchor.prev {
-                for k in 0..POSE_N_PARAMS {
-                    let diff = if k == 4 {
-                        wrap_deg(cur[k] - prev[k])
-                    } else {
-                        cur[k] - prev[k]
-                    };
-                    grad[k] += anchor.lambda_v * t_weights[k] * diff;
-                }
-            }
-            if let Some(next) = anchor.next {
-                for k in 0..POSE_N_PARAMS {
-                    let diff = if k == 4 {
-                        wrap_deg(cur[k] - next[k])
-                    } else {
-                        cur[k] - next[k]
-                    };
-                    grad[k] += anchor.lambda_v * t_weights[k] * diff;
-                }
-            }
-        }
-        if anchor.lambda_a > 0.0
-            && let (Some(prev), Some(next)) = (anchor.prev, anchor.next)
-        {
-            for k in 0..POSE_N_PARAMS {
-                let mid = if k == 4 {
-                    prev[k] + 0.5 * wrap_deg(next[k] - prev[k])
-                } else {
-                    0.5 * (prev[k] + next[k])
-                };
-                let accel = if k == 4 {
-                    wrap_deg(cur[k] - mid)
-                } else {
-                    cur[k] - mid
-                };
-                grad[k] += 4.0 * anchor.lambda_a * t_weights[k] * accel;
-            }
-        }
-
-        let mut cand = cur;
-        for k in 0..POSE_N_PARAMS {
-            let g = grad[k];
-            m[k] = beta1 * m[k] + (1.0 - beta1) * g;
-            v[k] = beta2 * v[k] + (1.0 - beta2) * g * g;
-            let step = lrs[k] * decay * (m[k] / b1c) / ((v[k] / b2c).sqrt() + eps);
-            cand[k] -= step;
-        }
-        cand[0] = cand[0].clamp(x_lo, x_hi);
-        cand[1] = cand[1].clamp(y_lo, y_hi);
-        cam.clamp_forward_depth(&mut cand, cz_lo, cz_hi);
-        cand[3] = cand[3].clamp(s_lo, s_hi);
-        cand[4] = wrap_deg(cand[4]);
-        cand[5] = cand[5].clamp(-25.0, 25.0);
-        for (di, &(_, _, lo_deg, hi_deg)) in POSE_DOFS.iter().enumerate() {
-            cand[6 + di] = cand[6 + di].clamp(lo_deg, hi_deg);
-        }
-
-        let ev = eval_at(&cand, cur_stage_w);
-        if ev.energy < best_energy - 1e-6
-            || (anchor.interior.is_none()
-                && ev.energy <= best_energy + 1e-4
-                && ev.score.iou > best_score.iou + 1e-4)
-        {
-            best_energy = ev.energy;
-            best_score = ev.score;
-            best = cand;
-        }
-        cur = cand;
-        last = ev;
-        if anchor.interior.is_none() && best_score.iou > 0.95 && best_score.chamfer < 0.008 {
-            break;
-        }
-    }
-    (best, before, best_score, ran)
-}
-
-fn seed_humanoid_preset_angles(cur: &mut [f64; POSE_N_PARAMS], preset_name: Option<&str>) {
+fn seed_humanoid_preset_angles(cur: &mut [f64], preset_name: Option<&str>) {
     let Some(name) = preset_name else {
         return;
     };
@@ -2127,8 +1762,9 @@ pub fn fit_humanoid_pose_adjoint(
     let started = Instant::now();
     let aspect = cam.aspect();
     let (base_scene, local_mesh) = compile_neutral_humanoid()?;
+    let dofs = humanoid_skeleton_dofs();
 
-    let mut cur = [0.0f64; POSE_N_PARAMS];
+    let mut cur = vec![0.0f64; POSE_N_PARAMS];
     cur[0] = spec.init_x;
     cur[1] = spec.init_y;
     cur[2] = spec.init_z;
@@ -2137,18 +1773,19 @@ pub fn fit_humanoid_pose_adjoint(
     cur[5] = 0.0;
     seed_humanoid_preset_angles(&mut cur, spec.init_preset);
 
-    let solve_ctx = HumanoidSolveCtx {
+    let solve_ctx = SkeletonSolveCtx {
         base_scene: &base_scene,
         local_mesh: &local_mesh,
+        dofs: &dofs,
         cam,
         clip_height,
     };
-    let (best, before, best_score, ran) = solve_humanoid_params(
+    let (best, before, best_score, ran) = solve_skeleton_params(
         &solve_ctx,
         target,
         cur,
         spec.iterations,
-        PoseTemporalAnchor::default(),
+        SkeletonTemporalAnchor::default(),
     );
 
     let pose = pose_map_from_params(&best);
@@ -2177,8 +1814,8 @@ pub fn fit_humanoid_pose_adjoint(
             center_xz: false,
         };
         let (final_scene, _) = write_synth_glb(&final_spec, out_path, rel_label)?;
-        let (posed_world, _) =
-            eval_humanoid_fk_and_jac(&base_scene, &local_mesh, clip_height, aspect, &best);
+        let (posed_world, _, _) =
+            eval_skeleton_fk_and_jac(&base_scene, &local_mesh, &dofs, clip_height, aspect, &best);
         let (mut plo, mut phi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         for p in &posed_world {
             for ax in 0..3 {
@@ -3499,10 +3136,11 @@ pub fn fit_humanoid_pose_4d(
     let (ix, iy, iz, iscale) =
         gauge_init_humanoid_from_mask(first_mask, &obs[0].cam, spec.ground_y, clip_height)?;
     let (base_scene, local_mesh) = compile_neutral_humanoid()?;
+    let dofs = humanoid_skeleton_dofs();
     let interior_pairs = build_interior_pairs(&obs);
     let interior_flow_active = interior_pairs.iter().any(Option::is_some);
 
-    let mut init0 = [0.0f64; POSE_N_PARAMS];
+    let mut init0 = vec![0.0f64; POSE_N_PARAMS];
     init0[0] = ix;
     init0[1] = iy;
     init0[2] = iz;
@@ -3511,126 +3149,24 @@ pub fn fit_humanoid_pose_4d(
     seed_humanoid_preset_angles(&mut init0, spec.init_preset);
 
     let k_n = obs.len();
-    let mut solved: Vec<[f64; POSE_N_PARAMS]> = Vec::with_capacity(k_n);
-    let mut befores: Vec<MaskScore> = Vec::with_capacity(k_n);
-    let mut afters: Vec<MaskScore> = Vec::with_capacity(k_n);
-
-    // 1. Warm-continuation forward sweep across all keyframes (coarse continuation when `k_n >= 3`,
-    //    delegating full-precision bidirectional coupling to the Rayon-parallel Pass 2 below).
-    let pass1_tail_iters = if k_n >= 3 {
-        (spec.iterations / 3).clamp(10, 18)
-    } else {
-        (spec.iterations * 2 / 3).max(20)
-    };
-    for (k, ob) in obs.iter().enumerate() {
-        let seed = if k == 0 { init0 } else { solved[k - 1] };
-        let iters = if k == 0 {
-            spec.iterations
-        } else {
-            pass1_tail_iters
-        };
-        let int_state = if k > 0
-            && let Some(ref pair) = interior_pairs[k]
-        {
-            let (pw, _) = eval_humanoid_fk_and_jac(
-                &base_scene,
-                &local_mesh,
-                clip_height,
-                obs[k - 1].cam.aspect(),
-                &solved[k - 1],
-            );
-            Some(InteriorPrevState::build(
-                &pw,
-                &local_mesh.triangles,
-                &obs[k - 1].cam,
-                pair,
-                0.18,
-                0.04,
-            ))
-        } else {
-            None
-        };
-        let anchor = if k == 0 {
-            PoseTemporalAnchor::default()
-        } else {
-            PoseTemporalAnchor {
-                prev: Some(solved[k - 1]),
-                next: None,
-                lambda_v: 0.08,
-                lambda_a: 0.0,
-                interior: int_state.as_ref(),
-            }
-        };
-        let solve_ctx = HumanoidSolveCtx {
+    let (solved, befores, afters) = solve_articulated_4d_trajectory(
+        &Articulated4dRun {
             base_scene: &base_scene,
             local_mesh: &local_mesh,
-            cam: &ob.cam,
+            dofs: &dofs,
+            obs: &obs,
+            interior_pairs: &interior_pairs,
             clip_height,
-        };
-        let (p, b, a, _) = solve_humanoid_params(&solve_ctx, &ob.target, seed, iters, anchor);
-        solved.push(p);
-        befores.push(b);
-        afters.push(a);
-    }
-
-    // 2. Coupled 4D Euler-Lagrange refinement pass in parallel across all keyframes.
-    if k_n >= 3 {
-        use rayon::prelude::*;
-        let refine_iters = (spec.iterations * 2 / 3).clamp(18, 40);
-        let snap = solved.clone();
-        let refined: Vec<([f64; POSE_N_PARAMS], MaskScore)> = (0..k_n)
-            .into_par_iter()
-            .map(|k| {
-                let prev = k.checked_sub(1).map(|i| snap[i]);
-                let next = (k + 1 < k_n).then(|| snap[k + 1]);
-                let int_state = if k > 0
-                    && let Some(ref pair) = interior_pairs[k]
-                {
-                    let (pw, _) = eval_humanoid_fk_and_jac(
-                        &base_scene,
-                        &local_mesh,
-                        clip_height,
-                        obs[k - 1].cam.aspect(),
-                        &snap[k - 1],
-                    );
-                    Some(InteriorPrevState::build(
-                        &pw,
-                        &local_mesh.triangles,
-                        &obs[k - 1].cam,
-                        pair,
-                        0.15,
-                        0.03,
-                    ))
-                } else {
-                    None
-                };
-                let solve_ctx = HumanoidSolveCtx {
-                    base_scene: &base_scene,
-                    local_mesh: &local_mesh,
-                    cam: &obs[k].cam,
-                    clip_height,
-                };
-                let (p, _, a, _) = solve_humanoid_params(
-                    &solve_ctx,
-                    &obs[k].target,
-                    snap[k],
-                    refine_iters,
-                    PoseTemporalAnchor {
-                        prev,
-                        next,
-                        lambda_v: 0.06,
-                        lambda_a: 0.04,
-                        interior: int_state.as_ref(),
-                    },
-                );
-                (p, a)
-            })
-            .collect();
-        for (k, (p, a)) in refined.into_iter().enumerate() {
-            solved[k] = p;
-            afters[k] = a;
-        }
-    }
+            iterations: spec.iterations,
+            multi_yaw: false,
+            heading_dir_x: 0.0,
+            pass1_lv: 0.08,
+            pass2_lv: 0.06,
+            pass2_la: 0.04,
+            pass2_flow_w: 0.15,
+        },
+        init0,
+    );
 
     let (out_path, rel_label) = spec.out_glb;
     let cid = spec.clip_id;
@@ -3715,7 +3251,7 @@ pub fn fit_humanoid_pose_4d(
             r4(clip_height)
         ));
         for (k, ob) in obs.iter().enumerate() {
-            let p = solved[k];
+            let p = &solved[k];
             kf_results.push(PoseKeyframeResult {
                 at_secs: ob.at.seconds(),
                 x: p[0],
@@ -3723,15 +3259,15 @@ pub fn fit_humanoid_pose_4d(
                 z: p[2],
                 scale: p[3],
                 rotate_y: p[4],
-                pose: pose_map_from_params(&p),
+                pose: pose_map_from_params(p),
                 before: befores[k],
                 after: afters[k],
             });
         }
         lines.join("\n")
     } else {
-        let best = solved[0];
-        let pose = pose_map_from_params(&best);
+        let best = &solved[0];
+        let pose = pose_map_from_params(best);
         let static_spec = SynthSceneSpec {
             parts: vec![SynthPartSpec {
                 name: cid.to_owned(),
@@ -3754,8 +3290,8 @@ pub fn fit_humanoid_pose_4d(
         };
         write_synth_glb(&static_spec, out_path, rel_label)?;
         let aspect = obs[0].cam.aspect();
-        let (posed_world, _) =
-            eval_humanoid_fk_and_jac(&base_scene, &local_mesh, clip_height, aspect, &best);
+        let (posed_world, _, _) =
+            eval_skeleton_fk_and_jac(&base_scene, &local_mesh, &dofs, clip_height, aspect, best);
         let (mut plo, mut phi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         for p in &posed_world {
             for ax in 0..3 {
@@ -4459,6 +3995,169 @@ pub fn fit_skeleton_adjoint_with_interior(
     )
 }
 
+/// Inputs to the shared 4D warm-continuation + coupled Discrete Euler-Lagrange trajectory solver.
+struct Articulated4dRun<'a> {
+    base_scene: &'a CompiledScene,
+    local_mesh: &'a LocalMesh,
+    dofs: &'a [SkeletonDof],
+    obs: &'a [KeyframeObservation],
+    interior_pairs: &'a [Option<InteriorMotionPair>],
+    clip_height: f64,
+    iterations: usize,
+    multi_yaw: bool,
+    heading_dir_x: f64,
+    pass1_lv: f64,
+    pass2_lv: f64,
+    pass2_la: f64,
+    pass2_flow_w: f64,
+}
+
+/// Shared 4D warm-continuation forward sweep + Rayon-parallel coupled Discrete Euler-Lagrange
+/// refinement across keyframes for both Humanoid (20-DoF) and Universal SkeletonRig solvers.
+fn solve_articulated_4d_trajectory(
+    run: &Articulated4dRun<'_>,
+    init0: Vec<f64>,
+) -> (Vec<Vec<f64>>, Vec<MaskScore>, Vec<MaskScore>) {
+    let k_n = run.obs.len();
+    let mut solved: Vec<Vec<f64>> = Vec::with_capacity(k_n);
+    let mut befores: Vec<MaskScore> = Vec::with_capacity(k_n);
+    let mut afters: Vec<MaskScore> = Vec::with_capacity(k_n);
+
+    // 1. Warm-continuation forward sweep (coarse continuation when `k_n >= 3`, delegating
+    //    full-precision bidirectional coupling to the Rayon-parallel Pass 2 below).
+    let pass1_tail_iters = if k_n >= 3 {
+        (run.iterations / 3).clamp(10, 18)
+    } else {
+        (run.iterations * 2 / 3).max(20)
+    };
+    for (k, ob) in run.obs.iter().enumerate() {
+        let seed = if k == 0 {
+            init0.clone()
+        } else {
+            solved[k - 1].clone()
+        };
+        let iters = if k == 0 {
+            run.iterations
+        } else {
+            pass1_tail_iters
+        };
+        let int_state = if k > 0
+            && let Some(ref pair) = run.interior_pairs[k]
+        {
+            let (pw, _, _) = eval_skeleton_fk_and_jac(
+                run.base_scene,
+                run.local_mesh,
+                run.dofs,
+                run.clip_height,
+                run.obs[k - 1].cam.aspect(),
+                &solved[k - 1],
+            );
+            Some(InteriorPrevState::build(
+                &pw,
+                &run.local_mesh.triangles,
+                &run.obs[k - 1].cam,
+                pair,
+                0.18,
+                0.04,
+            ))
+        } else {
+            None
+        };
+        let anchor = if k == 0 {
+            SkeletonTemporalAnchor {
+                multi_yaw: run.multi_yaw,
+                heading_dir_x: run.heading_dir_x,
+                ..SkeletonTemporalAnchor::default()
+            }
+        } else {
+            SkeletonTemporalAnchor {
+                prev: Some(&solved[k - 1]),
+                next: None,
+                lambda_v: run.pass1_lv,
+                lambda_a: 0.0,
+                multi_yaw: false,
+                heading_dir_x: 0.0,
+                interior: int_state.as_ref(),
+            }
+        };
+        let solve_ctx = SkeletonSolveCtx {
+            base_scene: run.base_scene,
+            local_mesh: run.local_mesh,
+            dofs: run.dofs,
+            cam: &ob.cam,
+            clip_height: run.clip_height,
+        };
+        let (p, b, a, _) = solve_skeleton_params(&solve_ctx, &ob.target, seed, iters, anchor);
+        solved.push(p);
+        befores.push(b);
+        afters.push(a);
+    }
+
+    // 2. Coupled 4D Euler-Lagrange refinement pass in parallel across all keyframes.
+    if k_n >= 3 {
+        use rayon::prelude::*;
+        let refine_iters = (run.iterations * 2 / 3).clamp(18, 40);
+        let snap = solved.clone();
+        let refined: Vec<(Vec<f64>, MaskScore)> = (0..k_n)
+            .into_par_iter()
+            .map(|k| {
+                let prev = k.checked_sub(1).map(|i| snap[i].as_slice());
+                let next = (k + 1 < k_n).then(|| snap[k + 1].as_slice());
+                let int_state = if k > 0
+                    && let Some(ref pair) = run.interior_pairs[k]
+                {
+                    let (pw, _, _) = eval_skeleton_fk_and_jac(
+                        run.base_scene,
+                        run.local_mesh,
+                        run.dofs,
+                        run.clip_height,
+                        run.obs[k - 1].cam.aspect(),
+                        &snap[k - 1],
+                    );
+                    Some(InteriorPrevState::build(
+                        &pw,
+                        &run.local_mesh.triangles,
+                        &run.obs[k - 1].cam,
+                        pair,
+                        run.pass2_flow_w,
+                        0.03,
+                    ))
+                } else {
+                    None
+                };
+                let solve_ctx = SkeletonSolveCtx {
+                    base_scene: run.base_scene,
+                    local_mesh: run.local_mesh,
+                    dofs: run.dofs,
+                    cam: &run.obs[k].cam,
+                    clip_height: run.clip_height,
+                };
+                let (p, _, a, _) = solve_skeleton_params(
+                    &solve_ctx,
+                    &run.obs[k].target,
+                    snap[k].clone(),
+                    refine_iters,
+                    SkeletonTemporalAnchor {
+                        prev,
+                        next,
+                        lambda_v: run.pass2_lv,
+                        lambda_a: run.pass2_la,
+                        multi_yaw: false,
+                        heading_dir_x: 0.0,
+                        interior: int_state.as_ref(),
+                    },
+                );
+                (p, a)
+            })
+            .collect();
+        for (k, (p, a)) in refined.into_iter().enumerate() {
+            solved[k] = p;
+            afters[k] = a;
+        }
+    }
+    (solved, befores, afters)
+}
+
 /// Parameters for universal N-DoF 4D articulated skeleton pose fitting (`quadruped`, `arm`, or
 /// custom `bones`) directly from raw video `box` or `matte`, exporting a glTF 2.0 `.glb`.
 pub struct VideoSkeleton4dSpec<'a> {
@@ -4601,142 +4300,24 @@ pub fn fit_skeleton_pose_4d(
     } else {
         0.0
     };
-    let mut solved: Vec<Vec<f64>> = Vec::with_capacity(k_n);
-    let mut befores: Vec<MaskScore> = Vec::with_capacity(k_n);
-    let mut afters: Vec<MaskScore> = Vec::with_capacity(k_n);
-
-    // 1. Warm-continuation forward sweep (coarse continuation when `k_n >= 3`, delegating
-    //    full-precision bidirectional coupling to the Rayon-parallel Pass 2 below).
-    let pass1_tail_iters = if k_n >= 3 {
-        (spec.iterations / 3).clamp(10, 18)
-    } else {
-        (spec.iterations * 2 / 3).max(20)
-    };
-    for (k, ob) in obs.iter().enumerate() {
-        let seed = if k == 0 {
-            init0.clone()
-        } else {
-            solved[k - 1].clone()
-        };
-        let iters = if k == 0 {
-            spec.iterations
-        } else {
-            pass1_tail_iters
-        };
-        let int_state = if k > 0
-            && let Some(ref pair) = interior_pairs[k]
-        {
-            let (pw, _, _) = eval_skeleton_fk_and_jac(
-                &base_scene,
-                &local_mesh,
-                &dofs,
-                clip_height,
-                obs[k - 1].cam.aspect(),
-                &solved[k - 1],
-            );
-            Some(InteriorPrevState::build(
-                &pw,
-                &local_mesh.triangles,
-                &obs[k - 1].cam,
-                pair,
-                0.18,
-                0.04,
-            ))
-        } else {
-            None
-        };
-        let anchor = if k == 0 {
-            SkeletonTemporalAnchor {
-                multi_yaw: spec.init_rotate_y.is_none(),
-                heading_dir_x,
-                ..SkeletonTemporalAnchor::default()
-            }
-        } else {
-            SkeletonTemporalAnchor {
-                prev: Some(&solved[k - 1]),
-                next: None,
-                lambda_v: 0.07,
-                lambda_a: 0.0,
-                multi_yaw: false,
-                heading_dir_x: 0.0,
-                interior: int_state.as_ref(),
-            }
-        };
-        let solve_ctx = SkeletonSolveCtx {
+    let (solved, befores, afters) = solve_articulated_4d_trajectory(
+        &Articulated4dRun {
             base_scene: &base_scene,
             local_mesh: &local_mesh,
             dofs: &dofs,
-            cam: &ob.cam,
+            obs: &obs,
+            interior_pairs: &interior_pairs,
             clip_height,
-        };
-        let (p, b, a, _) = solve_skeleton_params(&solve_ctx, &ob.target, seed, iters, anchor);
-        solved.push(p);
-        befores.push(b);
-        afters.push(a);
-    }
-
-    // 2. Coupled 4D Euler-Lagrange refinement pass in parallel across all keyframes.
-    if k_n >= 3 {
-        use rayon::prelude::*;
-        let refine_iters = (spec.iterations * 2 / 3).clamp(18, 40);
-        let snap = solved.clone();
-        let refined: Vec<(Vec<f64>, MaskScore)> = (0..k_n)
-            .into_par_iter()
-            .map(|k| {
-                let prev = k.checked_sub(1).map(|i| snap[i].as_slice());
-                let next = (k + 1 < k_n).then(|| snap[k + 1].as_slice());
-                let int_state = if k > 0
-                    && let Some(ref pair) = interior_pairs[k]
-                {
-                    let (pw, _, _) = eval_skeleton_fk_and_jac(
-                        &base_scene,
-                        &local_mesh,
-                        &dofs,
-                        clip_height,
-                        obs[k - 1].cam.aspect(),
-                        &snap[k - 1],
-                    );
-                    Some(InteriorPrevState::build(
-                        &pw,
-                        &local_mesh.triangles,
-                        &obs[k - 1].cam,
-                        pair,
-                        0.14,
-                        0.03,
-                    ))
-                } else {
-                    None
-                };
-                let solve_ctx = SkeletonSolveCtx {
-                    base_scene: &base_scene,
-                    local_mesh: &local_mesh,
-                    dofs: &dofs,
-                    cam: &obs[k].cam,
-                    clip_height,
-                };
-                let (p, _, a, _) = solve_skeleton_params(
-                    &solve_ctx,
-                    &obs[k].target,
-                    snap[k].clone(),
-                    refine_iters,
-                    SkeletonTemporalAnchor {
-                        prev,
-                        next,
-                        lambda_v: 0.05,
-                        lambda_a: 0.035,
-                        multi_yaw: false,
-                        heading_dir_x: 0.0,
-                        interior: int_state.as_ref(),
-                    },
-                );
-                (p, a)
-            })
-            .collect();
-        for (k, (p, a)) in refined.into_iter().enumerate() {
-            solved[k] = p;
-            afters[k] = a;
-        }
-    }
+            iterations: spec.iterations,
+            multi_yaw: spec.init_rotate_y.is_none(),
+            heading_dir_x,
+            pass1_lv: 0.14,
+            pass2_lv: 0.10,
+            pass2_la: 0.08,
+            pass2_flow_w: 0.16,
+        },
+        init0,
+    );
 
     let (out_path, rel_label) = spec.out_glb;
     let cid = spec.clip_id;
