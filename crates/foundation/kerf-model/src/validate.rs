@@ -440,17 +440,47 @@ impl Validator<'_> {
         // (reading track, read track, clip or transition)
         let mut reads: Vec<(&str, &str, &Id)> = Vec::new();
         for track in &sequence.tracks {
+            // Validate sound tracks referenced by audio-reactive expressions (`audio(A1)`, `onset(A1)`…).
+            let mut expr_tracks = Vec::new();
+            let mut check_expr_params = |this: &mut Self, owner: &Id, params: &Params| {
+                for (name, param) in params {
+                    expr_tracks.clear();
+                    param.audio_tracks(&mut expr_tracks);
+                    for read in &expr_tracks {
+                        if !sound(read) {
+                            this.error(
+                                "track.read",
+                                owner,
+                                format!(
+                                    "`{owner}`: `{name}` expression reads `{read}`, which is not a sound track of this sequence"
+                                ),
+                            );
+                        }
+                    }
+                }
+            };
             // (owner, effect or transition, its parameters)
             let mut uses: Vec<(&Id, &Id, &Params)> = Vec::new();
             for clip in &track.clips {
+                check_expr_params(self, &clip.id, &clip.props);
+                for effect in &clip.effects {
+                    check_expr_params(self, &clip.id, &effect.params);
+                }
+                for mask in &clip.masks {
+                    check_expr_params(self, &clip.id, &mask.params);
+                }
+                if let Content::Generator { fx, params, .. } = &clip.content {
+                    check_expr_params(self, &clip.id, params);
+                    uses.push((&clip.id, fx, params));
+                }
                 uses.extend(
                     clip.effects
                         .iter()
                         .map(|effect| (&clip.id, &effect.fx, &effect.params)),
                 );
-                if let Content::Generator { fx, params, .. } = &clip.content {
-                    uses.push((&clip.id, fx, params));
-                }
+            }
+            for transition in &track.transitions {
+                check_expr_params(self, &transition.id, &transition.params);
             }
             uses.extend(track.transitions.iter().map(|t| (&t.id, &t.fx, &t.params)));
             for (id, fx, params) in uses {

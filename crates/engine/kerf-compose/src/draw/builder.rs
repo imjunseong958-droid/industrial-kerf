@@ -81,6 +81,7 @@ impl<'a> Builder<'a> {
             rigs,
             physics,
             physics_digest,
+            audio_digest: None,
             name: sequence.name.clone(),
             width,
             height,

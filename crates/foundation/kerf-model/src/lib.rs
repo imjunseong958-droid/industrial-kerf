@@ -22,6 +22,7 @@ pub mod value;
 
 pub use catalog::{Area, Catalog, Domain, Engine, FxDef, FxKind, ParamDef, ParamType};
 pub use diag::{Diagnostic, Missing, MissingKind, Severity, Span};
+pub use expr::{AudioBand, AudioTable, AudioTrackCurve};
 pub use features::parse_features;
 pub use id::{Id, IdGen, InvalidId};
 pub use kerf_color::ColorSpace;
