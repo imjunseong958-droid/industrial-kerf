@@ -346,10 +346,18 @@ fn plan_camera_path(
                 clip_num_at(cam, "pan", ct, 0.0),
                 clip_num_at(cam, "tilt", ct, 0.0),
                 clip_num_at(cam, "roll", ct, 0.0),
-                clip_num_at(cam, "fov", ct, 39.597_75),
+                clip_num_at(cam, "fov", ct, kerf_geom::place::Camera::RESTING_FOV),
             )
         }
-        None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 39.597_75),
+        None => (
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            kerf_geom::place::Camera::RESTING_FOV,
+        ),
     };
     let fov = req.fov.unwrap_or(base_fov).clamp(5.0, 150.0);
     let focus_depth = req.focus_depth.unwrap_or(2.0).clamp(0.3, 50.0);

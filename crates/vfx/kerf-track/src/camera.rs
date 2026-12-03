@@ -22,6 +22,7 @@
 
 mod adjust;
 mod follow;
+mod gric;
 mod math;
 mod reconstruct;
 #[doc(hidden)]
@@ -31,6 +32,7 @@ mod tests;
 mod views;
 
 pub use adjust::{adjust_with_loss, se3_left_update, so3_left_jacobian, RobustLoss};
+pub use gric::{solve_with, CameraRegime, RegimeSolve, SolveOptions};
 
 use math::{transposed, Matrix};
 use std::collections::BTreeMap;
@@ -39,7 +41,7 @@ use follow::Followed;
 
 /// The field of view a camera at rest stands back for, in degrees: `gen=camera@1`'s default. A camera
 /// is that far behind z = 0 before its own `z`.
-pub const REST_FOV: f64 = 40.0;
+pub const REST_FOV: f64 = kerf_geom::place::Camera::RESTING_FOV;
 
 /// How far a clip or a camera can be from the middle of the frame, in `x` and `y`, by the catalog.
 const MOST_FROM_MIDDLE: f64 = 10.0;

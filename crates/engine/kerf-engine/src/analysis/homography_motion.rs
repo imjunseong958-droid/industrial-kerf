@@ -10,7 +10,9 @@
 //! drift, build a parallel temporal-median background mosaic, and gate activation on a strict
 //! post-compensation border-MAD drop so high-parallax shots are never falsely carved.
 
-use kerf_track::planar::{fit_robustly, Homography};
+use kerf_raster::klt::{track as klt_track, GrayPyramid, LkOpts};
+use kerf_raster::plane::Plane;
+use kerf_track::planar::{corners_inside, fit_robustly, Homography};
 use rayon::prelude::*;
 
 /// Whether motion-background separation ran directly on a stationary camera or after
@@ -120,44 +122,16 @@ pub(crate) fn rgba_to_luma_f32(rgba: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-fn downsample_luma_2x(src: &[f32], w: usize, h: usize) -> (Vec<f32>, usize, usize) {
-    let nw = (w / 2).max(1);
-    let nh = (h / 2).max(1);
-    let mut out = vec![0.0f32; nw * nh];
-    for y in 0..nh {
-        let sy0 = (y * 2).min(h - 1);
-        let sy1 = (sy0 + 1).min(h - 1);
-        for x in 0..nw {
-            let sx0 = (x * 2).min(w - 1);
-            let sx1 = (sx0 + 1).min(w - 1);
-            out[y * nw + x] = 0.25
-                * (src[sy0 * w + sx0]
-                    + src[sy0 * w + sx1]
-                    + src[sy1 * w + sx0]
-                    + src[sy1 * w + sx1]);
-        }
-    }
-    (out, nw, nh)
-}
-
-#[inline]
-fn sample_luma_bilinear(img: &[f32], w: usize, h: usize, x: f64, y: f64) -> Option<f64> {
-    if x < 0.0 || y < 0.0 || x >= (w - 1) as f64 || y >= (h - 1) as f64 {
-        return None;
-    }
-    let x0 = x.floor() as usize;
-    let y0 = y.floor() as usize;
-    let fx = x - x0 as f64;
-    let fy = y - y0 as f64;
-    let r0 = y0 * w + x0;
-    let r1 = r0 + w;
-    let v00 = f64::from(img[r0]);
-    let v10 = f64::from(img[r0 + 1]);
-    let v01 = f64::from(img[r1]);
-    let v11 = f64::from(img[r1 + 1]);
-    let top = v00 + (v10 - v00) * fx;
-    let bot = v01 + (v11 - v01) * fx;
-    Some(top + (bot - top) * fy)
+fn luma_pyramid(luma: Vec<f32>, w: usize, h: usize) -> GrayPyramid {
+    GrayPyramid::from_plane(
+        Plane {
+            w,
+            h,
+            ch: 1,
+            data: luma,
+        },
+        2,
+    )
 }
 
 #[inline]
@@ -186,211 +160,61 @@ fn sample_rgba_bilinear(rgba: &[u8], w: usize, h: usize, x: f64, y: f64) -> Opti
     Some(rgb)
 }
 
-/// Extract well-distributed Shi-Tomasi background corners strictly outside the dilated `bbox`.
-pub(crate) fn detect_background_corners(
-    luma: &[f32],
-    w: usize,
-    h: usize,
-    bbox: [f64; 4],
-) -> Vec<[f64; 2]> {
+/// Extract well-distributed Shi-Tomasi background corners strictly outside the dilated `bbox`
+/// via `kerf_track::planar::corners_inside`.
+fn detect_background_corners(plane: &Plane, bbox: [f64; 4]) -> Vec<[f64; 2]> {
+    let (w, h) = (plane.w, plane.h);
     if w < 16 || h < 16 {
         return Vec::new();
     }
-    // Dilate subject bbox slightly so foreground boundary edges don't seed background tracks.
     let pad = 0.04;
-    let bx0 = ((bbox[0] - pad).clamp(0.0, 1.0) * w as f64).floor() as usize;
-    let by0 = ((bbox[1] - pad).clamp(0.0, 1.0) * h as f64).floor() as usize;
-    let bx1 = ((bbox[2] + pad).clamp(0.0, 1.0) * w as f64).ceil() as usize;
-    let by1 = ((bbox[3] + pad).clamp(0.0, 1.0) * h as f64).ceil() as usize;
-
-    let mut ix = vec![0.0f32; w * h];
-    let mut iy = vec![0.0f32; w * h];
-    for y in 1..(h - 1) {
-        let row = y * w;
-        for x in 1..(w - 1) {
-            ix[row + x] = 0.5 * (luma[row + x + 1] - luma[row + x - 1]);
-            iy[row + x] = 0.5 * (luma[row + w + x] - luma[row - w + x]);
-        }
-    }
-
-    // Divide image into a 10x8 spatial grid and take the strongest Shi-Tomasi corner per cell
-    // outside `bbox` so homography correspondences cover all four borders evenly.
-    let gx_n = 10usize;
-    let gy_n = 8usize;
-    let mut pts = Vec::with_capacity(gx_n * gy_n);
-    for gy in 0..gy_n {
-        let y0 = (gy * h / gy_n).max(4);
-        let y1 = (((gy + 1) * h) / gy_n).min(h - 4);
-        for gx in 0..gx_n {
-            let x0 = (gx * w / gx_n).max(4);
-            let x1 = (((gx + 1) * w) / gx_n).min(w - 4);
-            let mut best = (0.0f64, 0usize, 0usize);
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    if x >= bx0 && x <= bx1 && y >= by0 && y <= by1 {
-                        continue;
-                    }
-                    let mut sxx = 0.0f64;
-                    let mut syy = 0.0f64;
-                    let mut sxy = 0.0f64;
-                    for dy in -2isize..=2 {
-                        let rr = (y as isize + dy) as usize * w;
-                        for dx in -2isize..=2 {
-                            let idx = rr + (x as isize + dx) as usize;
-                            let gx_v = f64::from(ix[idx]);
-                            let gy_v = f64::from(iy[idx]);
-                            sxx += gx_v * gx_v;
-                            syy += gy_v * gy_v;
-                            sxy += gx_v * gy_v;
-                        }
-                    }
-                    let tr = sxx + syy;
-                    let disc = ((sxx - syy) * (sxx - syy) + 4.0 * sxy * sxy).sqrt();
-                    let lam_min = 0.5 * (tr - disc);
-                    if lam_min > best.0 {
-                        best = (lam_min, x, y);
-                    }
-                }
-            }
-            if best.0 > 1.5e-3 {
-                pts.push([best.1 as f64, best.2 as f64]);
-            }
-        }
-    }
-    pts
-}
-
-pub(crate) struct LumaPyramid {
-    pub(crate) levels: Vec<(Vec<f32>, usize, usize)>,
-}
-
-impl LumaPyramid {
-    pub(crate) fn build(luma: Vec<f32>, w: usize, h: usize) -> Self {
-        let mut levels = Vec::with_capacity(3);
-        levels.push((luma, w, h));
-        for _ in 1..3 {
-            let (ref prev, pw, ph) = levels[levels.len() - 1];
-            if pw < 24 || ph < 24 {
-                break;
-            }
-            levels.push(downsample_luma_2x(prev, pw, ph));
-        }
-        Self { levels }
-    }
-}
-
-/// Track a single point from pyramid `a` to pyramid `b` using 3-level pyramidal inverse-
-/// compositional Lucas-Kanade (`7x7` window, 7 iterations/level).
-pub(crate) fn lk_track_point(a: &LumaPyramid, b: &LumaPyramid, pt: [f64; 2]) -> Option<[f64; 2]> {
-    let n_lvl = a.levels.len().min(b.levels.len());
-    let scale_top = (1usize << (n_lvl - 1)) as f64;
-    let mut px = pt[0] / scale_top;
-    let mut py = pt[1] / scale_top;
-    let mut ux = 0.0f64;
-    let mut uy = 0.0f64;
-    const RAD: isize = 3;
-
-    for lvl in (0..n_lvl).rev() {
-        let (ref img_a, w, h) = a.levels[lvl];
-        let (ref img_b, bw, bh) = b.levels[lvl];
-        if bw != w || bh != h || w < 12 || h < 12 {
-            return None;
-        }
-        if lvl + 1 < n_lvl {
-            px = pt[0] / (1usize << lvl) as f64;
-            py = pt[1] / (1usize << lvl) as f64;
-            ux *= 2.0;
-            uy *= 2.0;
-        }
-        // Precompute template patch values and spatial gradients in `img_a` around `(px, py)`.
-        let mut patch = [0.0f64; 49];
-        let mut gx = [0.0f64; 49];
-        let mut gy = [0.0f64; 49];
-        let mut h00 = 0.0f64;
-        let mut h01 = 0.0f64;
-        let mut h11 = 0.0f64;
-        let mut k = 0usize;
-        for dy in -RAD..=RAD {
-            for dx in -RAD..=RAD {
-                let sx = px + dx as f64;
-                let sy = py + dy as f64;
-                let c = sample_luma_bilinear(img_a, w, h, sx, sy)?;
-                let xp = sample_luma_bilinear(img_a, w, h, sx + 1.0, sy)?;
-                let xm = sample_luma_bilinear(img_a, w, h, sx - 1.0, sy)?;
-                let yp = sample_luma_bilinear(img_a, w, h, sx, sy + 1.0)?;
-                let ym = sample_luma_bilinear(img_a, w, h, sx, sy - 1.0)?;
-                let dx_v = 0.5 * (xp - xm);
-                let dy_v = 0.5 * (yp - ym);
-                patch[k] = c;
-                gx[k] = dx_v;
-                gy[k] = dy_v;
-                h00 += dx_v * dx_v;
-                h01 += dx_v * dy_v;
-                h11 += dy_v * dy_v;
-                k += 1;
-            }
-        }
-        let det = h00 * h11 - h01 * h01;
-        if det <= 1e-7 {
-            return None;
-        }
-        let inv_det = 1.0 / det;
-
-        for _ in 0..7 {
-            let mut b0 = 0.0f64;
-            let mut b1 = 0.0f64;
-            let mut idx = 0usize;
-            for dy in -RAD..=RAD {
-                for dx in -RAD..=RAD {
-                    let qx = px + ux + dx as f64;
-                    let qy = py + uy + dy as f64;
-                    let bv = sample_luma_bilinear(img_b, w, h, qx, qy)?;
-                    let diff = bv - patch[idx];
-                    b0 += gx[idx] * diff;
-                    b1 += gy[idx] * diff;
-                    idx += 1;
-                }
-            }
-            let du = -(h11 * b0 - h01 * b1) * inv_det;
-            let dv = -(-h01 * b0 + h00 * b1) * inv_det;
-            ux += du;
-            uy += dv;
-            if du * du + dv * dv < 1e-4 {
-                break;
-            }
-        }
-    }
-    Some([pt[0] + ux, pt[1] + uy])
+    let bx0 = (bbox[0] - pad).clamp(0.0, 1.0) * w as f64;
+    let by0 = (bbox[1] - pad).clamp(0.0, 1.0) * h as f64;
+    let bx1 = (bbox[2] + pad).clamp(0.0, 1.0) * w as f64;
+    let by1 = (bbox[3] + pad).clamp(0.0, 1.0) * h as f64;
+    let m = 4.0;
+    let whole = [
+        [m, m],
+        [w as f64 - m, m],
+        [w as f64 - m, h as f64 - m],
+        [m, h as f64 - m],
+    ];
+    corners_inside(plane, &whole, 200)
+        .into_iter()
+        .filter(|p| !(p[0] >= bx0 && p[0] <= bx1 && p[1] >= by0 && p[1] <= by1))
+        .take(120)
+        .collect()
 }
 
 /// Estimate consecutive background homography $\Delta H_{a \to b} \in \mathrm{PGL}(3)$ using
-/// background corners outside `bbox` + forward-backward LK + deterministic RANSAC (`fit_robustly`).
-pub(crate) fn estimate_pair_homography(
-    pyr_a: &LumaPyramid,
-    pyr_b: &LumaPyramid,
+/// shared `kerf_raster::klt` pyramidal forward-backward LK + deterministic RANSAC (`fit_robustly`).
+fn estimate_pair_homography(
+    pyr_a: &GrayPyramid,
+    pyr_b: &GrayPyramid,
     w: usize,
     h: usize,
     bbox: [f64; 4],
 ) -> Option<Homography> {
-    let corners = detect_background_corners(&pyr_a.levels[0].0, w, h, bbox);
+    let plane_a = pyr_a.levels.first()?;
+    let corners = detect_background_corners(plane_a, bbox);
     if corners.len() < 10 {
         return None;
     }
+    let opts = LkOpts {
+        radius: 4,
+        iterations: 12,
+        epsilon: 0.01,
+        min_eigen: 1e-4,
+        fb_max: 1.5,
+    };
+    let tracked = klt_track(pyr_a, pyr_b, &corners, None, &opts);
     let mut from = Vec::with_capacity(corners.len());
     let mut to = Vec::with_capacity(corners.len());
-    for &p in &corners {
-        let Some(q) = lk_track_point(pyr_a, pyr_b, p) else {
-            continue;
-        };
-        // Forward-backward consistency filter rejects occluded / foreground-drifting corners.
-        let Some(p_back) = lk_track_point(pyr_b, pyr_a, q) else {
-            continue;
-        };
-        if (p_back[0] - p[0]).hypot(p_back[1] - p[1]) > 1.5 {
-            continue;
+    for (&p, found) in corners.iter().zip(tracked) {
+        if let Some(q) = found {
+            from.push(p);
+            to.push(q);
         }
-        from.push(p);
-        to.push(q);
     }
     if from.len() < 10 {
         return None;
@@ -538,9 +362,9 @@ pub fn compute_motion_envelope(
     }
 
     // 2. Moving / panning / handheld camera: PGL(3) homography-stabilized background mosaic.
-    let pyramids: Vec<LumaPyramid> = decoded
+    let pyramids: Vec<GrayPyramid> = decoded
         .par_iter()
-        .map(|(_, _, rgba)| LumaPyramid::build(rgba_to_luma_f32(rgba), w, h))
+        .map(|(_, _, rgba)| luma_pyramid(rgba_to_luma_f32(rgba), w, h))
         .collect();
 
     // Estimate consecutive pairwise homographies ΔH_{i -> i+1} in parallel across CPU cores.
@@ -1355,9 +1179,9 @@ pub fn reconstruct_clean_plate_rgb(
     let mut h_from_ref = vec![IDENTITY_H; n];
 
     if raw_border_mad >= 5.5 {
-        let pyramids: Vec<LumaPyramid> = frames_rgb
+        let pyramids: Vec<GrayPyramid> = frames_rgb
             .par_iter()
-            .map(|rgb| LumaPyramid::build(rgb_to_luma_f32(rgb), width, height))
+            .map(|rgb| luma_pyramid(rgb_to_luma_f32(rgb), width, height))
             .collect();
         let pair_homs: Vec<Option<Homography>> = (0..(n - 1))
             .into_par_iter()

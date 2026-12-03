@@ -22,9 +22,11 @@ kerf-compose = { path = "../../engine/kerf-compose" }
 # What a model is asked, as the Kerf generation API says it.
 kerf-generate-api = { path = "../../foundation/kerf-generate-api" }
 kerf-core = { path = "../../engine/kerf-core" }
+kerf-geom = { path = "../../foundation/kerf-geom" }
 kerf-lang = { path = "../../foundation/kerf-lang" }
 kerf-model = { path = "../../foundation/kerf-model" }
 kerf-paths = { path = "../../foundation/kerf-paths" }
+kerf-raster = { path = "../../render/kerf-raster" }
 kerf-sidecar = { path = "../../foundation/kerf-sidecar" }
 kerf-track = { path = "../../vfx/kerf-track" }
 hex.workspace = true

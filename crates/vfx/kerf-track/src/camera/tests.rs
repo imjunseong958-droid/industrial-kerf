@@ -306,3 +306,183 @@ fn a_cut_ends_the_shot_where_it_falls() {
     assert_eq!(shot.ended_at, Some(24));
     assert_eq!(shot.cameras.len(), 24);
 }
+
+fn pan_shot(yaw_deg: f64, focal: f64) -> Shot {
+    let rad = yaw_deg.to_radians();
+    let target = [rad.sin() * 10.0, 0.0, rad.cos() * 10.0];
+    Shot::looking([0.0, 0.0, 0.0], target, 0.0, focal)
+}
+
+#[test]
+fn pure_rotation_non_resting_fov_aligns_kerf_camera_origin() {
+    let (width, height) = (320usize, 180usize);
+    let (wf, hf) = (width as f64, height as f64);
+    let true_fov = 65.0;
+    let focal = focal_of_fov(hf, true_fov);
+    let room = scene::room();
+    let frames = 14usize;
+    let shots: Vec<Shot> = (0..frames)
+        .map(|i| pan_shot(18.0 * i as f64 / (frames - 1) as f64, focal))
+        .collect();
+
+    let solved = solve_with(
+        frames,
+        SolveOptions {
+            fov: Some(true_fov),
+            exclude_bbox: None,
+            allow_degenerate: true,
+        },
+        |f| {
+            Some((
+                width,
+                height,
+                scene::picture(&room, &shots[f], width, height),
+            ))
+        },
+    )
+    .expect("pure rotation solves");
+
+    assert_eq!(solved.regime, CameraRegime::PureRotation);
+    assert_eq!(solved.shot.cameras.len(), frames);
+    assert!(
+        solved.shot.error < 0.8,
+        "reproj error={}",
+        solved.shot.error
+    );
+
+    let first = solved.shot.cameras[0];
+    let rest = focal_of_fov(hf, REST_FOV);
+    let expected_z = (rest - focal) / hf;
+    assert!(
+        expected_z.abs() > 0.5,
+        "65 deg must differ from 40 deg rest"
+    );
+    assert!(
+        (first.z - expected_z).abs() < 1e-9,
+        "z={} expected {expected_z}",
+        first.z
+    );
+    let cam = kerf_geom::place::Camera::of(
+        &kerf_geom::place::Lens {
+            at: [first.x, first.y, first.z],
+            tilt: first.tilt,
+            pan: first.pan,
+            roll: first.roll,
+            fov: first.fov,
+        },
+        (wf, hf),
+        None,
+    );
+    assert!(
+        (cam.eye[2] + cam.focal).abs() < 1e-6,
+        "eye[2]={} must equal -focal={}",
+        cam.eye[2],
+        -cam.focal
+    );
+    let last_pan = solved.shot.cameras.last().unwrap().pan.abs();
+    assert!(
+        (last_pan - 18.0).abs() < 1.5,
+        "recovered pan={last_pan} expected ~18 deg"
+    );
+}
+
+#[test]
+fn pure_rotation_unwraps_pan_smoothly_across_180_degrees() {
+    let (width, height) = (320usize, 180usize);
+    let hf = height as f64;
+    let true_fov = 55.0;
+    let focal = focal_of_fov(hf, true_fov);
+    let mut room = scene::room();
+    // Enclose the back wall so a full 215-degree nodal pan sees textured geometry all around.
+    room.push(scene::Surface {
+        origin: [0.0, 0.0, -14.0],
+        axis_u: [1.0, 0.0, 0.0],
+        axis_v: [0.0, 1.0, 0.0],
+        reach: [100.0, 100.0],
+        seed: 9.0,
+    });
+    let frames = 44usize;
+    let shots: Vec<Shot> = (0..frames)
+        .map(|i| pan_shot(215.0 * i as f64 / (frames - 1) as f64, focal))
+        .collect();
+
+    let solved = solve_with(
+        frames,
+        SolveOptions {
+            fov: Some(true_fov),
+            exclude_bbox: None,
+            allow_degenerate: true,
+        },
+        |f| {
+            Some((
+                width,
+                height,
+                scene::picture(&room, &shots[f], width, height),
+            ))
+        },
+    )
+    .expect("215-deg pure rotation solves");
+
+    assert_eq!(solved.regime, CameraRegime::PureRotation);
+    assert_eq!(solved.shot.cameras.len(), frames);
+    for pair in solved.shot.cameras.windows(2) {
+        let step = (pair[1].pan - pair[0].pan).abs();
+        assert!(
+            step < 12.0,
+            "pan jumped across +/-180 wrap: {} -> {} (delta={step})",
+            pair[0].pan,
+            pair[1].pan
+        );
+    }
+    let end_pan = solved.shot.cameras.last().unwrap().pan.abs();
+    assert!(
+        end_pan > 195.0 && end_pan < 235.0,
+        "unwrapped end pan={end_pan} expected ~215 deg"
+    );
+}
+
+#[test]
+fn exclude_bbox_ignores_moving_foreground_distractor() {
+    let (width, height) = (320usize, 180usize);
+    let focal = focal_of_fov(height as f64, REST_FOV);
+    let room = scene::room();
+    let base = scene::picture(&room, &pan_shot(0.0, focal), width, height);
+    let frames = 10usize;
+    let make_frame = |f: usize| {
+        let mut img = base.clone();
+        // Smooth, high-contrast moving plaid covering the central ~70% of the frame so KLT tracks
+        // it cleanly unless excluded by `exclude_bbox`.
+        let shift = (f as f64) * 2.5;
+        let x0 = (width * 10) / 100;
+        let x1 = (width * 90) / 100;
+        let y0 = (height * 10) / 100;
+        let y1 = (height * 90) / 100;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let u = (x as f64 - shift) * 0.45;
+                let v = (y as f64 - shift * 0.4) * 0.45;
+                let lum = (128.0 + 115.0 * (u.sin() * v.sin())).clamp(0.0, 255.0) as u8;
+                let idx = (y * width + x) * 4;
+                img[idx] = lum;
+                img[idx + 1] = lum;
+                img[idx + 2] = lum;
+                img[idx + 3] = 255;
+            }
+        }
+        Some((width, height, img))
+    };
+
+    let solved = solve_with(
+        frames,
+        SolveOptions {
+            fov: Some(REST_FOV),
+            exclude_bbox: Some([0.08, 0.08, 0.92, 0.92]),
+            allow_degenerate: true,
+        },
+        make_frame,
+    )
+    .expect("static background solves with exclude_bbox");
+
+    assert_eq!(solved.regime, CameraRegime::Static);
+    assert!(solved.shot.error < 0.2, "error={}", solved.shot.error);
+}
