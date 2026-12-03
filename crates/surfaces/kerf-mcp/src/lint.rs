@@ -2039,6 +2039,8 @@ sequence s1 rate=24 size=1920x1080
                 pauses: Vec::new(),
                 gaps: Vec::new(),
                 cuts: self.cuts.clone(),
+                onsets: Vec::new(),
+                beats: Vec::new(),
             })
         }
 

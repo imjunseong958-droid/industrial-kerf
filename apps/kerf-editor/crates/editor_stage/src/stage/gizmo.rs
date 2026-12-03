@@ -8,7 +8,7 @@
 use super::overlay::{self, Pt};
 use super::picture::apart;
 use super::shown::share_to_window;
-use editor_state::model::{Clip, Timeline};
+use editor_state::model::{Clip, EditKey, EditParam, Interp, Timeline, ViewParam};
 use gpui::{Bounds, Pixels};
 use serde_json::{json, Value};
 
@@ -411,6 +411,92 @@ pub fn gizmo_edit_op(
     Some(json!({
         "op": "set",
         "clip": clip,
+        "props": props,
+    }))
+}
+
+/// Build an atomic `set` edit operation for a finished 3D gizmo drag that preserves existing
+/// keyframe animations on `clip`: if a dragged property (`x`, `y`, `z`, `rotate_y`) is already
+/// keyframed, upserts a keyframe at the current clip-local frame instead of overwriting the
+/// entire 4D trajectory with a static value.
+pub fn gizmo_edit_op_for_clip(
+    clip: &Clip,
+    clip_frame: i64,
+    handle: GizmoHandle,
+    start: GizmoPose,
+    now: GizmoPose,
+) -> Option<Value> {
+    let mut updates: Vec<(&str, f64)> = Vec::new();
+    match handle {
+        GizmoHandle::AxisX if (now.x - start.x).abs() > 1e-5 => {
+            updates.push(("x", round4(now.x)));
+        }
+        GizmoHandle::AxisY if (now.y - start.y).abs() > 1e-5 => {
+            updates.push(("y", round4(now.y)));
+        }
+        GizmoHandle::AxisZ if (now.z - start.z).abs() > 1e-5 => {
+            updates.push(("z", round4(now.z)));
+        }
+        GizmoHandle::Center => {
+            if (now.x - start.x).abs() > 1e-5 {
+                updates.push(("x", round4(now.x)));
+            }
+            if (now.y - start.y).abs() > 1e-5 {
+                updates.push(("y", round4(now.y)));
+            }
+        }
+        GizmoHandle::RotateY if (now.rotate_y - start.rotate_y).abs() > 1e-3 => {
+            updates.push(("rotate_y", round2(now.rotate_y)));
+        }
+        _ => {}
+    }
+    if updates.is_empty() {
+        return None;
+    }
+    let frame = clip_frame.max(0);
+    let mut props = serde_json::Map::new();
+    for (name, value) in updates {
+        let existing_keys = clip.props.get(name).map(ViewParam::keys).unwrap_or(&[]);
+        if existing_keys.is_empty() {
+            props.insert(name.into(), json!(value));
+        } else {
+            let mut keys: Vec<EditKey> = existing_keys
+                .iter()
+                .map(|k| EditKey {
+                    at: k.frame,
+                    value: k.value.clone(),
+                    interp: k.interp,
+                })
+                .collect();
+            keys.sort_by_key(|k| k.at);
+            if let Some(existing) = keys.iter_mut().find(|k| k.at == frame) {
+                existing.value = json!(value);
+            } else {
+                let idx = keys.partition_point(|k| k.at < frame);
+                let interp = idx
+                    .checked_sub(1)
+                    .and_then(|i| keys.get(i))
+                    .map_or(Interp::Linear, |k| k.interp);
+                keys.insert(
+                    idx,
+                    EditKey {
+                        at: frame,
+                        value: json!(value),
+                        interp,
+                    },
+                );
+            }
+            if let Ok(param_val) = serde_json::to_value(EditParam::Keyed(keys)) {
+                props.insert(name.into(), param_val);
+            }
+        }
+    }
+    if props.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "op": "set",
+        "clip": clip.id,
         "props": props,
     }))
 }

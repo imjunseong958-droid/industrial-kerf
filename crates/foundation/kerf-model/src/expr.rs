@@ -1,12 +1,14 @@
 //! A number worked out from the time: what a parameter is when a document
-//! writes it as `(…)`, as in `rotation=(t*90)` or `x=(sin(t*6.28)*0.1)`.
+//! writes it as `(…)`, as in `rotation=(t*90)`, `x=(sin(t*6.28)*0.1)`,
+//! `scale=(1+pulse(t,128,12)*0.22)`, or `y=(-0.15*spring(beat(t,128)/(128/60),5,0.35))`.
 //!
 //! `t` is seconds from the clip's first frame. There are numbers, `+ - * /`,
-//! parentheses, `pi`, and a few functions: `sin`, `cos`, `abs`, `floor`,
-//! `min`, `max`, and `noise`, a smooth wander between -1 and 1 that is the
-//! same at the same number on every machine. Nothing else is read, so an
-//! expression can do nothing but give a number.
+//! parentheses, `pi`, and deterministic pure functions: `sin`, `cos`, `abs`,
+//! `floor`, `min`, `max`, `noise`, `exp`, `pow`, `sqrt`, `clamp`, `fract`,
+//! `mod`, `sign`, `step`, `smoothstep`, `lerp`, `spring`, `beat`, and `pulse`.
+//! Nothing else is read, so an expression can do nothing but give a number.
 
+use crate::value::{Interp, Keyframe};
 use crate::Time;
 use std::fmt;
 
@@ -39,10 +41,23 @@ enum Function {
     Min,
     Max,
     Noise,
+    Exp,
+    Pow,
+    Sqrt,
+    Clamp,
+    Fract,
+    Mod,
+    Sign,
+    Step,
+    Smoothstep,
+    Lerp,
+    Spring,
+    Beat,
+    Pulse,
 }
 
 impl Function {
-    const ALL: [(&'static str, Self, usize); 7] = [
+    const ALL: [(&'static str, Self, usize); 20] = [
         ("sin", Self::Sin, 1),
         ("cos", Self::Cos, 1),
         ("abs", Self::Abs, 1),
@@ -50,6 +65,19 @@ impl Function {
         ("min", Self::Min, 2),
         ("max", Self::Max, 2),
         ("noise", Self::Noise, 1),
+        ("exp", Self::Exp, 1),
+        ("pow", Self::Pow, 2),
+        ("sqrt", Self::Sqrt, 1),
+        ("clamp", Self::Clamp, 3),
+        ("fract", Self::Fract, 1),
+        ("mod", Self::Mod, 2),
+        ("sign", Self::Sign, 1),
+        ("step", Self::Step, 2),
+        ("smoothstep", Self::Smoothstep, 3),
+        ("lerp", Self::Lerp, 3),
+        ("spring", Self::Spring, 3),
+        ("beat", Self::Beat, 2),
+        ("pulse", Self::Pulse, 3),
     ];
 
     fn name(self) -> &'static str {
@@ -61,7 +89,7 @@ impl Function {
 }
 
 /// The deepest an expression may nest, so reading one cannot run away.
-const MAX_DEPTH: usize = 32;
+const MAX_DEPTH: usize = 64;
 
 impl Expression {
     /// Read what is between the parentheses of `(…)`; spaces are passed
@@ -124,10 +152,276 @@ impl Expression {
         }
     }
 
+    /// Combine two expressions algebraically (`+`, `-`, `*`, `/`), rebasing
+    /// any stored offsets so both read the same clip-local `t`.
+    pub fn combine(&self, op: char, other: &Self) -> Self {
+        let left = if self.offset == 0.0 {
+            self.node.clone()
+        } else {
+            substitute(&self.node, self.offset)
+        };
+        let right = if other.offset == 0.0 {
+            other.node.clone()
+        } else {
+            substitute(&other.node, other.offset)
+        };
+        Self {
+            node: Node::Op(op, Box::new(left), Box::new(right)),
+            offset: 0.0,
+            range: (
+                self.range.0.or(other.range.0),
+                self.range.1.or(other.range.1),
+            ),
+        }
+    }
+
+    /// Lower numeric keyframes into an exact pure `Expression` so animated looks
+    /// compose cleanly on top of procedural expressions without rejecting them.
+    pub fn from_keyframes(keys: &[Keyframe]) -> Option<Self> {
+        if keys.is_empty() {
+            return None;
+        }
+        let val = |k: &Keyframe| k.value.as_number();
+        let first_val = val(&keys[0])?;
+        if keys.len() == 1 {
+            return Some(Self {
+                node: Node::Number(first_val),
+                offset: 0.0,
+                range: (None, None),
+            });
+        }
+        let mut acc = Node::Number(first_val);
+        for pair in keys.windows(2) {
+            let (left, right) = (&pair[0], &pair[1]);
+            let (v0, v1) = (val(left)?, val(right)?);
+            let dv = v1 - v0;
+            if dv == 0.0 {
+                continue;
+            }
+            let t0 = left.at.seconds();
+            let t1 = right.at.seconds();
+            let dt = t1 - t0;
+            let delta = if dt <= 0.0 {
+                Node::Op(
+                    '*',
+                    Box::new(Node::Number(dv)),
+                    Box::new(Node::Call(
+                        Function::Step,
+                        vec![Node::Number(t0), Node::Time],
+                    )),
+                )
+            } else {
+                let u = Node::Call(
+                    Function::Clamp,
+                    vec![
+                        Node::Op(
+                            '/',
+                            Box::new(Node::Op(
+                                '-',
+                                Box::new(Node::Time),
+                                Box::new(Node::Number(t0)),
+                            )),
+                            Box::new(Node::Number(dt)),
+                        ),
+                        Node::Number(0.0),
+                        Node::Number(1.0),
+                    ],
+                );
+                let curve = match left.interp {
+                    Interp::Hold => Node::Call(Function::Step, vec![Node::Number(t1), Node::Time]),
+                    Interp::Linear => u,
+                    Interp::EaseIn => Node::Op('*', Box::new(u.clone()), Box::new(u)),
+                    Interp::EaseOut => {
+                        let one_minus_u = Node::Op('-', Box::new(Node::Number(1.0)), Box::new(u));
+                        Node::Op(
+                            '-',
+                            Box::new(Node::Number(1.0)),
+                            Box::new(Node::Op(
+                                '*',
+                                Box::new(one_minus_u.clone()),
+                                Box::new(one_minus_u),
+                            )),
+                        )
+                    }
+                    Interp::Ease => Node::Call(
+                        Function::Smoothstep,
+                        vec![Node::Number(t0), Node::Number(t1), Node::Time],
+                    ),
+                    Interp::Bezier(bezier) => {
+                        // Piecewise-linear 16-panel representation of arbitrary cubic Bezier
+                        // (including overshooting spring/bounce curves).
+                        const PIECES: usize = 16;
+                        let mut sum = Node::Number(0.0);
+                        let mut prev_y = bezier.at(0.0);
+                        for p in 1..=PIECES {
+                            let s0 = (p - 1) as f64 / PIECES as f64;
+                            let s1 = p as f64 / PIECES as f64;
+                            let cur_y = bezier.at(s1);
+                            let dy = cur_y - prev_y;
+                            prev_y = cur_y;
+                            if dy.abs() < 1e-12 {
+                                continue;
+                            }
+                            let seg_t0 = t0 + dt * s0;
+                            let seg_dt = dt * (s1 - s0);
+                            let seg_u = Node::Call(
+                                Function::Clamp,
+                                vec![
+                                    Node::Op(
+                                        '/',
+                                        Box::new(Node::Op(
+                                            '-',
+                                            Box::new(Node::Time),
+                                            Box::new(Node::Number(seg_t0)),
+                                        )),
+                                        Box::new(Node::Number(seg_dt)),
+                                    ),
+                                    Node::Number(0.0),
+                                    Node::Number(1.0),
+                                ],
+                            );
+                            let term = Node::Op('*', Box::new(Node::Number(dy)), Box::new(seg_u));
+                            sum = if matches!(sum, Node::Number(0.0)) {
+                                term
+                            } else {
+                                Node::Op('+', Box::new(sum), Box::new(term))
+                            };
+                        }
+                        sum
+                    }
+                };
+                Node::Op('*', Box::new(Node::Number(dv)), Box::new(curve))
+            };
+            acc = Node::Op('+', Box::new(acc), Box::new(delta));
+        }
+        Some(Self {
+            node: acc,
+            offset: 0.0,
+            range: (None, None),
+        })
+    }
+
+    /// Lower to an FFmpeg `eval` expression string of clip time `tau`, or `None` if it calls
+    /// `noise(...)` (which depends on 64-bit integer hashing that FFmpeg's float evaluator lacks).
+    pub fn to_ffmpeg(&self, tau: &str) -> Option<String> {
+        let shifted = if self.offset == 0.0 {
+            self.node.clone()
+        } else {
+            substitute(&self.node, self.offset)
+        };
+        let mut expr = node_to_ffmpeg(&shifted, tau)?;
+        if let Some(min) = self.range.0 {
+            expr = format!("max({},{expr})", ff_num(min));
+        }
+        if let Some(max) = self.range.1 {
+            expr = format!("min({},{expr})", ff_num(max));
+        }
+        Some(expr)
+    }
+
     /// Whether it gives the same number at every time.
     pub fn is_constant(&self) -> bool {
         !reads_time(&self.node)
     }
+}
+
+fn ff_num(v: f64) -> String {
+    let v = if v == 0.0 { 0.0 } else { v };
+    format!("{v:.6}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
+}
+
+fn node_to_ffmpeg(node: &Node, tau: &str) -> Option<String> {
+    Some(match node {
+        Node::Number(n) if *n == std::f64::consts::PI => "PI".to_owned(),
+        Node::Number(n) => ff_num(*n),
+        Node::Time => format!("({tau})"),
+        Node::Neg(inner) => format!("(-({}))", node_to_ffmpeg(inner, tau)?),
+        Node::Op(op, l, r) => format!(
+            "({}{op}{})",
+            node_to_ffmpeg(l, tau)?,
+            node_to_ffmpeg(r, tau)?
+        ),
+        Node::Call(func, args) => {
+            let a = |i: usize| node_to_ffmpeg(&args[i], tau);
+            match func {
+                Function::Sin => format!("sin({})", a(0)?),
+                Function::Cos => format!("cos({})", a(0)?),
+                Function::Abs => format!("abs({})", a(0)?),
+                Function::Floor => format!("floor({})", a(0)?),
+                Function::Min => format!("min({},{})", a(0)?, a(1)?),
+                Function::Max => format!("max({},{})", a(0)?, a(1)?),
+                Function::Noise => return None,
+                Function::Exp => format!("exp(clip({},-50,50))", a(0)?),
+                Function::Pow => format!("pow({},{})", a(0)?, a(1)?),
+                Function::Sqrt => format!("sqrt(max({},0))", a(0)?),
+                Function::Clamp => {
+                    let (x, lo, hi) = (a(0)?, a(1)?, a(2)?);
+                    format!("clip({x},min({lo},{hi}),max({lo},{hi}))")
+                }
+                Function::Fract => {
+                    let x = a(0)?;
+                    format!("(({x})-floor({x}))")
+                }
+                Function::Mod => {
+                    let (x, y) = (a(0)?, a(1)?);
+                    format!("if(gt(abs({y}),1e-12),(({x})-({y})*floor(({x})/({y}))),0)")
+                }
+                Function::Sign => {
+                    let x = a(0)?;
+                    format!("(gt({x},0)-lt({x},0))")
+                }
+                Function::Step => {
+                    let (e, x) = (a(0)?, a(1)?);
+                    format!("gte({x},{e})")
+                }
+                Function::Smoothstep => {
+                    let (e0, e1, x) = (a(0)?, a(1)?, a(2)?);
+                    let u = format!("clip((({x})-({e0}))/(({e1})-({e0})),0,1)");
+                    format!("if(gt(abs(({e1})-({e0})),1e-12),({u}*{u}*(3-2*{u})),gte({x},{e0}))")
+                }
+                Function::Lerp => {
+                    let (x0, x1, u) = (a(0)?, a(1)?, a(2)?);
+                    format!("(({x0})+(({x1})-({x0}))*({u}))")
+                }
+                Function::Beat => {
+                    let (t_expr, bpm) = (a(0)?, a(1)?);
+                    let q = format!("(({t_expr})*({bpm})/60)");
+                    format!("if(gt({bpm},0),(({q})-floor({q})),0)")
+                }
+                Function::Pulse => {
+                    let (t_expr, bpm, decay) = (a(0)?, a(1)?, a(2)?);
+                    let period = format!("(60/({bpm}))");
+                    let u = format!("(({t_expr})-({period})*floor(({t_expr})/({period})))");
+                    format!("if(gte({t_expr},0)*gt({bpm},0),exp(-max({decay},0)*({u})),0)")
+                }
+                Function::Spring => {
+                    let (dt, freq, damp) = (a(0)?, a(1)?, a(2)?);
+                    let w0 = format!("(2*PI*max({freq},0.01))");
+                    let z = format!("max({damp},0)");
+                    let under = {
+                        let s = format!("sqrt(max(1-{z}*{z},1e-12))");
+                        let wd = format!("({w0}*{s})");
+                        format!(
+                            "(exp(-{z}*{w0}*({dt}))*(cos({wd}*({dt}))+({z}/{s})*sin({wd}*({dt}))))"
+                        )
+                    };
+                    let crit = format!("(exp(-{w0}*({dt}))*(1+{w0}*({dt})))");
+                    let over = {
+                        let s = format!("sqrt(max({z}*{z}-1,1e-12))");
+                        format!(
+                            "(0.5*((1+{z}/{s})*exp(-({z}-{s})*{w0}*({dt}))+(1-{z}/{s})*exp(-({z}+{s})*{w0}*({dt}))))"
+                        )
+                    };
+                    format!(
+                        "if(lt({dt},0),0,if(lt({z},0.999999),{under},if(lte({z},1.000001),{crit},{over})))"
+                    )
+                }
+            }
+        }
+    })
 }
 
 fn reads_time(node: &Node) -> bool {
@@ -164,8 +458,108 @@ fn eval(node: &Node, t: f64) -> f64 {
                 Function::Min => argument(0).min(argument(1)),
                 Function::Max => argument(0).max(argument(1)),
                 Function::Noise => noise(argument(0)),
+                Function::Exp => argument(0).clamp(-50.0, 50.0).exp(),
+                Function::Pow => argument(0).powf(argument(1)),
+                Function::Sqrt => argument(0).max(0.0).sqrt(),
+                Function::Clamp => {
+                    let (x, lo, hi) = (argument(0), argument(1), argument(2));
+                    let (a, b) = (lo.min(hi), lo.max(hi));
+                    x.clamp(a, b)
+                }
+                Function::Fract => {
+                    let x = argument(0);
+                    x - x.floor()
+                }
+                Function::Mod => {
+                    let (a, b) = (argument(0), argument(1));
+                    if b.abs() > 1e-12 {
+                        a - b * (a / b).floor()
+                    } else {
+                        0.0
+                    }
+                }
+                Function::Sign => {
+                    let x = argument(0);
+                    if x > 0.0 {
+                        1.0
+                    } else if x < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    }
+                }
+                Function::Step => {
+                    if argument(1) < argument(0) {
+                        0.0
+                    } else {
+                        1.0
+                    }
+                }
+                Function::Smoothstep => {
+                    let (e0, e1, x) = (argument(0), argument(1), argument(2));
+                    let span = e1 - e0;
+                    if span.abs() <= 1e-12 {
+                        if x < e0 {
+                            0.0
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        let u = ((x - e0) / span).clamp(0.0, 1.0);
+                        u * u * (3.0 - 2.0 * u)
+                    }
+                }
+                Function::Lerp => {
+                    let (a, b, u) = (argument(0), argument(1), argument(2));
+                    a + (b - a) * u
+                }
+                Function::Spring => spring(argument(0), argument(1), argument(2)),
+                Function::Beat => {
+                    let (time, bpm) = (argument(0), argument(1));
+                    if bpm > 0.0 {
+                        let q = time * bpm / 60.0;
+                        q - q.floor()
+                    } else {
+                        0.0
+                    }
+                }
+                Function::Pulse => {
+                    let (time, bpm, decay) = (argument(0), argument(1), argument(2));
+                    if time < 0.0 || bpm <= 0.0 {
+                        0.0
+                    } else {
+                        let period = 60.0 / bpm;
+                        let u = time - period * (time / period).floor();
+                        (-decay.max(0.0) * u).clamp(-50.0, 0.0).exp()
+                    }
+                }
             }
         }
+    }
+}
+
+/// Causal damped harmonic oscillator envelope starting at 1 with zero initial velocity (`dt >= 0`,
+/// `0` for `dt < 0`), parameterized by natural frequency `freq` (Hz) and damping ratio `damp`
+/// (`< 1` underdamped overshoot, `= 1` critically damped, `> 1` overdamped).
+fn spring(dt: f64, freq: f64, damp: f64) -> f64 {
+    if !dt.is_finite() || dt < 0.0 {
+        return 0.0;
+    }
+    let w0 = 2.0 * std::f64::consts::PI * freq.max(0.01);
+    let z = damp.max(0.0);
+    if z < 1.0 - 1e-6 {
+        let s = (1.0 - z * z).sqrt();
+        let wd = w0 * s;
+        let decay = (-z * w0 * dt).clamp(-50.0, 0.0).exp();
+        decay * ((wd * dt).cos() + (z / s) * (wd * dt).sin())
+    } else if z <= 1.0 + 1e-6 {
+        let decay = (-w0 * dt).clamp(-50.0, 0.0).exp();
+        decay * (1.0 + w0 * dt)
+    } else {
+        let s = (z * z - 1.0).sqrt();
+        let r1 = (-(z - s) * w0 * dt).clamp(-50.0, 0.0).exp();
+        let r2 = (-(z + s) * w0 * dt).clamp(-50.0, 0.0).exp();
+        0.5 * ((1.0 + z / s) * r1 + (1.0 - z / s) * r2)
     }
 }
 
@@ -424,5 +818,84 @@ mod tests {
                 assert_eq!(expression.value_at(time), again.value_at(time), "{written}");
             }
         }
+    }
+
+    #[test]
+    fn kinetic_functions_keyframe_lowering_and_ffmpeg_emit_match_reference() {
+        use crate::{Param, Value};
+        // Causal damped harmonic oscillator: 0 before trigger, 1 at dt=0, underdamped overshoot.
+        let sp = Expression::parse("spring(t - 0.5, 4, 0.25)").unwrap();
+        assert_eq!(sp.value_at(Time::from_seconds(0.25).unwrap()), 0.0);
+        assert!((sp.value_at(Time::from_seconds(0.5).unwrap()) - 1.0).abs() < 1e-9);
+        assert!(
+            sp.value_at(Time::from_seconds(0.625).unwrap()) < 0.0,
+            "underdamped spring should overshoot below 0 at half-period"
+        );
+        // Critically damped & overdamped stay non-negative and decay smoothly.
+        let crit = Expression::parse("spring(t, 3, 1.0)").unwrap();
+        let over = Expression::parse("spring(t, 3, 1.6)").unwrap();
+        for s in [0.0, 0.05, 0.15, 0.4] {
+            let t = Time::from_seconds(s).unwrap();
+            assert!(crit.value_at(t) >= 0.0 && over.value_at(t) >= 0.0);
+        }
+
+        // Beat sawtooth & causal exponential pulse at 120 BPM (period = 0.5s).
+        let bt = Expression::parse("beat(t, 120)").unwrap();
+        assert!((bt.value_at(Time::from_seconds(0.25).unwrap()) - 0.5).abs() < 1e-9);
+        let pl = Expression::parse("pulse(t, 120, 10)").unwrap();
+        assert!((pl.value_at(Time::from_seconds(0.0).unwrap()) - 1.0).abs() < 1e-9);
+        assert!((pl.value_at(Time::from_seconds(0.5).unwrap()) - 1.0).abs() < 1e-9);
+        assert!((pl.value_at(Time::from_seconds(0.1).unwrap()) - (-1.0f64).exp()).abs() < 1e-9);
+
+        // Shaping utilities.
+        let shape = Expression::parse(
+            "lerp(clamp(smoothstep(0, 1, fract(t)), 0, 1), step(0.5, mod(t, 1)) * sign(t - 0.25), 0.5) + sqrt(pow(exp(0), 2))",
+        )
+        .unwrap();
+        let v = shape.value_at(Time::from_seconds(0.5).unwrap());
+        assert!(v.is_finite() && (v - 1.75).abs() < 1e-6, "got {v}");
+
+        // Keyframe lowering + expression combination round-trips through text & matches direct eval.
+        let keys = vec![
+            Keyframe {
+                at: Time::from_seconds(0.0).unwrap(),
+                value: Value::Number(0.0),
+                interp: Interp::Ease,
+            },
+            Keyframe {
+                at: Time::from_seconds(1.0).unwrap(),
+                value: Value::Number(2.0),
+                interp: Interp::Hold,
+            },
+            Keyframe {
+                at: Time::from_seconds(2.0).unwrap(),
+                value: Value::Number(1.0),
+                interp: Interp::Linear,
+            },
+        ];
+        let base = Expression::parse("sin(t * pi) * 0.25").unwrap();
+        let lowered = Expression::from_keyframes(&keys).expect("lowers numeric keyframes");
+        let combined = base.combine('+', &lowered);
+        let reparsed = Expression::parse(&combined.to_string()).expect("round-trips");
+        let param = Param::Animated(keys);
+        for step in 0..=20 {
+            let t = Time::from_seconds(f64::from(step) * 0.1).unwrap();
+            let expected = base.value_at(t) + param.value_at(t).as_number().unwrap();
+            let actual = reparsed.value_at(t);
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "at {step}: actual={actual} expected={expected}"
+            );
+        }
+
+        // FFmpeg lowering supports pulse/beat/spring/clamp and rejects noise.
+        assert!(pl.to_ffmpeg("t").is_some_and(|s| s.contains("exp(")));
+        assert!(sp
+            .to_ffmpeg("t")
+            .is_some_and(|s| s.contains("exp(") && s.contains("cos(")));
+        assert!(Expression::parse("noise(t)")
+            .unwrap()
+            .to_ffmpeg("t")
+            .is_none());
     }
 }

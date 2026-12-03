@@ -199,6 +199,8 @@ impl Facts for CachedFacts {
                 pauses: sound.as_ref().map(Sound::pauses).unwrap_or_default(),
                 gaps: sound.as_ref().map(Sound::gaps).unwrap_or_default(),
                 cuts: index.cuts,
+                onsets: index.onsets,
+                beats: index.beats,
             }
         });
         self.memo()

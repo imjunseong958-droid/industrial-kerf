@@ -10,6 +10,7 @@ tokenizer beside them in `diffusers/`, from `Wan-AI/Wan2.1-VACE-1.3B-diffusers`.
 A line can set `steps` (30), `guidance` (5), `strength`, how closely the guide is followed (1),
 and `negative`, what the picture should not have.
 """
+import hashlib
 import math
 import os
 import random
@@ -1237,11 +1238,18 @@ def build_3d_edit_masks(
         im = ids_frames[min(i, len(ids_frames) - 1)].convert("RGB")
         w, h = im.size
         arr = np.asarray(im, dtype=np.uint8)
-        bg = arr[0, 0]
-        occ_b = (
-            (np.abs(arr.astype(np.int16) - bg.astype(np.int16)).sum(axis=-1) > 12)
-            & (arr.sum(axis=-1) > 12)
-        )
+        # Kerf's Pass::Ids background is black (0, 0, 0). Only subtract a non-black corner color if
+        # all four corners agree on a uniform synthetic background (never misclassify a 3D mesh that
+        # covers top-left pixel (0, 0) as background!).
+        corners = (arr[0, 0], arr[0, -1], arr[-1, 0], arr[-1, -1])
+        if any(int(c.sum()) <= 12 for c in corners):
+            occ_b = arr.sum(axis=-1) > 12
+        else:
+            bg = arr[0, 0]
+            occ_b = (
+                (np.abs(arr.astype(np.int16) - bg.astype(np.int16)).sum(axis=-1) > 12)
+                & (arr.sum(axis=-1) > 12)
+            )
         orig_b = None
         if orig_mask_frames:
             om = orig_mask_frames[min(i, len(orig_mask_frames) - 1)].convert("L")
@@ -2191,19 +2199,27 @@ def _run_vace_cached(
     dual_bg = bg_frames is not None
 
     # 1. Inactive VAE latent cache: either clean real-footage background `v_bg*(1-M)` in 3D-masked
-    #    editing mode, or Frame-0 / all-zero boundary in full-frame mode.
+    #    editing mode, or Frame-0 / all-zero boundary in full-frame mode. Always fingerprint actual
+    #    tensor bytes when no file fingerprint is given (prevents multi-window `"__zero__"` collisions
+    #    and CPython `id(...)` address reuse aliasing).
+    def _tensor_digest(t_cpu) -> str:
+        arr_bytes = np.ascontiguousarray(t_cpu.detach().float().cpu().numpy()).tobytes()
+        return hashlib.sha256(arr_bytes).hexdigest()[:24]
+
     if dual_bg:
         v_bg_t, _, _ = pipe.preprocess_conditions(
             bg_frames, mask, None, 1, height, width, count, torch.float32, device
         )
         v_inact_src = v_bg_t.to(dtype=vae_dtype) * (1.0 - m_bin)
         mask_sig = round(float(m_bin.float().mean().item()), 5)
-        inact_key = ("bg", bg_fp or id(bg_frames), mask_sig, width, height, count)
+        bg_tag = bg_fp if bg_fp is not None else _tensor_digest(v_inact_src)
+        inact_key = ("bg", bg_tag, mask_sig, width, height, count)
         stats["bg_preserve"] = True
         stats["mask_area_pct"] = round(float(m_bin.float().mean().item()) * 100.0, 2)
     else:
         v_inact_src = v_vae * (1.0 - m_bin)
-        inact_key = (first_fp or "__zero__", width, height, count)
+        inact_tag = first_fp if (first_fp is not None and float(m_bin[:, :, 1:].min().item()) > 0.5) else _tensor_digest(v_inact_src)
+        inact_key = ("std", inact_tag, width, height, count)
 
     inact_lat = _inactive_cache.get(inact_key)
     if inact_lat is not None and inact_lat.device == device and inact_lat.dtype == vae_dtype:
@@ -2639,11 +2655,15 @@ def generate(request, out, report, stopped):
             for i in range(count):
                 im_i = ids_frames[min(i, len(ids_frames) - 1)].convert("RGB")
                 arr_i = np.asarray(im_i, dtype=np.uint8)
-                bg_c = arr_i[0, 0]
-                pre_occ.append(
-                    (np.abs(arr_i.astype(np.int16) - bg_c.astype(np.int16)).sum(axis=-1) > 12)
-                    & (arr_i.sum(axis=-1) > 12)
-                )
+                corners_i = (arr_i[0, 0], arr_i[0, -1], arr_i[-1, 0], arr_i[-1, -1])
+                if any(int(c.sum()) <= 12 for c in corners_i):
+                    pre_occ.append(arr_i.sum(axis=-1) > 12)
+                else:
+                    bg_c = arr_i[0, 0]
+                    pre_occ.append(
+                        (np.abs(arr_i.astype(np.int16) - bg_c.astype(np.int16)).sum(axis=-1) > 12)
+                        & (arr_i.sum(axis=-1) > 12)
+                    )
         lighting = estimate_scene_lighting_sh(
             bg_frames,
             normal_frames=normal_frames,

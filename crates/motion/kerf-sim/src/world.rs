@@ -44,6 +44,10 @@ pub struct RigidBody {
     pub friction: f64,
     pub linear_damping: f64,
     pub angular_damping: f64,
+    /// Earliest sequence time (in flicks) when this body becomes active in the simulation.
+    /// Before `spawn_flicks`, dynamic bodies stay frozen at their initial pose and participate
+    /// in neither integration nor collisions.
+    pub spawn_flicks: i64,
 }
 
 impl RigidBody {
@@ -62,6 +66,7 @@ impl RigidBody {
             friction: 0.3,
             linear_damping: 0.0,
             angular_damping: 0.0,
+            spawn_flicks: 0,
         }
     }
 
@@ -82,6 +87,7 @@ impl RigidBody {
             friction: 0.4,
             linear_damping: 0.0,
             angular_damping: 0.0,
+            spawn_flicks: 0,
         }
     }
 
@@ -107,12 +113,18 @@ impl RigidBody {
             friction: 0.35,
             linear_damping: 0.0,
             angular_damping: 0.0,
+            spawn_flicks: 0,
         }
     }
 
     #[inline]
     pub fn is_dynamic(&self) -> bool {
         self.inv_mass > 0.0
+    }
+
+    #[inline]
+    pub fn is_active_at(&self, time_flicks: i64) -> bool {
+        time_flicks >= self.spawn_flicks
     }
 }
 

@@ -1925,8 +1925,11 @@ dependencies = [
 name = "kerf-gpu-cl"
 version = "0.1.7"
 dependencies = [
+ "hex",
+ "kerf-paths",
  "naga",
  "opencl3",
+ "sha2",
  "wgpu",
 ]
 

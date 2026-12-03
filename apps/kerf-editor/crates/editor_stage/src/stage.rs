@@ -40,8 +40,8 @@ mod transport;
 
 pub use activity::{kerf_cutting, pulse_level};
 pub use gizmo::{
-    apply_gizmo_drag, gizmo_edit_op, gizmo_for_clip, gizmo_readout, hit_gizmo, Gizmo3d,
-    GizmoHandle, GizmoPose,
+    apply_gizmo_drag, gizmo_edit_op, gizmo_edit_op_for_clip, gizmo_for_clip, gizmo_readout,
+    hit_gizmo, Gizmo3d, GizmoHandle, GizmoPose,
 };
 pub use hud::{render_card_shows, render_stop_holds, RenderCard};
 pub use paint::stroke_over;

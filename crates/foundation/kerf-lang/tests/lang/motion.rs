@@ -294,3 +294,63 @@ fn a_sound_clip_round_trips_and_one_that_names_no_sound_track_is_refused() {
         );
     }
 }
+
+#[test]
+fn beat_and_onset_snapping_aligns_video_cuts_to_audio_track_rhythm() {
+    use kerf_lang::{apply_script_with, Breaks, Facts, Speech};
+    use kerf_model::{Media, Rate};
+
+    struct BeatFacts;
+    impl Facts for BeatFacts {
+        fn speech(&self, _: &Media) -> Speech {
+            Speech::default()
+        }
+
+        fn breaks(&self, media: &Media) -> Option<Breaks> {
+            if media.id.as_str() == "mu" {
+                Some(Breaks {
+                    pauses: Vec::new(),
+                    gaps: Vec::new(),
+                    cuts: Vec::new(),
+                    beats: vec![0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0],
+                    onsets: vec![0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5],
+                })
+            } else {
+                Some(Breaks::default())
+            }
+        }
+    }
+
+    let doc = r#"kerf 1
+project name="t"
+media vid path="v.mp4" rate=24 dur=96f video=1280x720
+media mu path="beat.wav" rate=24 dur=96f audio=2ch@48000
+sequence s1 rate=24 size=1280x720 audio=48000
+  track V1 video
+    clip v1 media=vid src=0f at=0f dur=96f
+      set scale=(0.5 + pulse(t, 120, 10) * 0.25)
+  track A1 audio
+    clip a1 media=mu src=0f at=0f dur=96f
+      set gain=(-3 + pulse(t, 120, 8) * (-4)) pan={0f:-0.5 48f:0.5:ease}
+"#;
+    let parsed = parse_document(doc, Catalog::builtin()).expect("parses spaced kinetic expr");
+    // Ask to split silent video clip `v1` at 27f (1.125s) with snap=beat -> must snap cross-track
+    // to A1's beat at 1.0s (24f), and blade V1 at 44f (1.833s) with snap=onset -> 2.0s (48f).
+    let applied = apply_script_with(
+        &parsed.project,
+        Catalog::builtin(),
+        &BeatFacts,
+        "split v1 at=27f snap=beat within=0.5s as=v1b\nblade at=44f tracks=V1 snap=onset within=0.5s\n",
+    )
+    .expect("cross-track beat/onset snap succeeds");
+    let v1 = &applied.project.sequences[0].tracks[0].clips;
+    assert_eq!(v1.len(), 3);
+    assert_eq!(Rate::FPS_24.frames_exact(v1[0].duration), Some(24));
+    assert_eq!(Rate::FPS_24.frames_exact(v1[1].start), Some(24));
+    assert_eq!(Rate::FPS_24.frames_exact(v1[2].start), Some(48));
+    assert!(
+        applied.snapped.iter().any(|s| s.contains("beat")),
+        "expected beat snap report, got {:?}",
+        applied.snapped
+    );
+}

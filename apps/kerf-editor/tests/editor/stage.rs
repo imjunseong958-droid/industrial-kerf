@@ -21,12 +21,12 @@ use kerf_editor::stage::overlay::{
 };
 use kerf_editor::stage::{
     apply_gizmo_drag, base64_decode, fit_3d_button_label, fit_3d_shape_label, gizmo_edit_op,
-    gizmo_for_clip, gizmo_readout, hit_gizmo, hud, kerf_cutting, neural_button_label,
-    neural_button_tip, neural_decode_label, neural_frame_mode_label, neural_lookdev_button_label,
-    placed_clips, poster_source, preview_chip_words, previewed_version, releases_cover,
-    shows_program, snap_bounds, track_camera_button_label, transport_reasons, transport_tip,
-    viewer_pass_button_label, viewer_pass_label, wide, zoom_words, zoomed, GizmoHandle, Heard,
-    Kept, FIT_3D_SHAPES, TRANSPORT, WIDE_FROM, ZOOMS,
+    gizmo_edit_op_for_clip, gizmo_for_clip, gizmo_readout, hit_gizmo, hud, kerf_cutting,
+    neural_button_label, neural_button_tip, neural_decode_label, neural_frame_mode_label,
+    neural_lookdev_button_label, placed_clips, poster_source, preview_chip_words,
+    previewed_version, releases_cover, shows_program, snap_bounds, track_camera_button_label,
+    transport_reasons, transport_tip, viewer_pass_button_label, viewer_pass_label, wide,
+    zoom_words, zoomed, GizmoHandle, Heard, Kept, FIT_3D_SHAPES, TRANSPORT, WIDE_FROM, ZOOMS,
 };
 use kerf_editor::store::{Change, EditorState, Making, Preview};
 use kerf_editor::workspace::render_stop_holds;
@@ -2680,4 +2680,66 @@ fn three_d_gizmo_projection_jacobian_drag_and_fit_3d_state() {
         .notices
         .iter()
         .any(|n| n.error && n.text.contains("no corners")));
+}
+
+#[test]
+fn three_d_gizmo_edit_op_preserves_existing_keyframes_on_drag() {
+    use kerf_editor::model::TimelineShow;
+
+    let timeline = Timeline::from_value(&json!({
+        "id": "s1",
+        "width": 1280,
+        "height": 720,
+        "fps": 24,
+        "tracks": [
+            {
+                "id": "V1",
+                "kind": "video",
+                "enabled": true,
+                "clips": [
+                    {
+                        "id": "m1",
+                        "kind": "generator",
+                        "fx": "mesh",
+                        "enabled": true,
+                        "timelineStart": 0.0,
+                        "duration": 2.0,
+                        "props": {
+                            "x": [
+                                {"frame": 0, "at": 0.0, "value": -0.2, "interp": "linear"},
+                                {"frame": 48, "at": 2.0, "value": 0.4, "interp": "ease"}
+                            ],
+                            "y": 0.1,
+                            "z": 2.0
+                        }
+                    }
+                ]
+            }
+        ]
+    }));
+    let clip = &timeline.tracks[0].clips[0];
+    let gizmo = gizmo_for_clip(&timeline, "m1", 0.5, None).expect("gizmo");
+    let moved = kerf_editor::stage::GizmoPose {
+        x: 0.25,
+        ..gizmo.pose
+    };
+    let op = gizmo_edit_op_for_clip(clip, 12, GizmoHandle::AxisX, gizmo.pose, moved)
+        .expect("keyed edit op");
+    let keys = op["props"]["x"]["keys"]
+        .as_array()
+        .expect("drag on animated x preserves keyframes array");
+    assert_eq!(keys.len(), 3);
+    assert_eq!(keys[0]["at"], 0);
+    assert_eq!(keys[1]["at"], 12);
+    assert_eq!(keys[1]["value"], 0.25);
+    assert_eq!(keys[2]["at"], 48);
+
+    // Dragging an unkeyed property (`y`) still emits a compact scalar.
+    let moved_y = kerf_editor::stage::GizmoPose {
+        y: -0.15,
+        ..gizmo.pose
+    };
+    let op_y = gizmo_edit_op_for_clip(clip, 12, GizmoHandle::AxisY, gizmo.pose, moved_y)
+        .expect("scalar edit op");
+    assert_eq!(op_y["props"]["y"], -0.15);
 }

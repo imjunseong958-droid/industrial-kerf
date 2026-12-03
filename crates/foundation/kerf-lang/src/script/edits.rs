@@ -549,14 +549,16 @@ impl Script<'_> {
     }
 }
 
-/// `snap=pause|cut` and `within=<amount>`, half a second unless given: what
+/// `snap=pause|cut|beat|onset` and `within=<amount>`, half a second unless given: what
 /// an edge snaps to and how far it may move.
 fn take_snap(fields: &mut Fields<'_>, clock: &Clock) -> Parsed<Option<(Snap, Time)>> {
     let line = fields.line();
     let snap = fields.take_with("snap", |text| match text {
         "pause" => Ok(Snap::Pause),
         "cut" => Ok(Snap::Cut),
-        other => Err(format!("snap={other}? use pause or cut")),
+        "beat" => Ok(Snap::Beat),
+        "onset" => Ok(Snap::Onset),
+        other => Err(format!("snap={other}? use pause, cut, beat, or onset")),
     })?;
     let within = fields.take_with("within", |text| clock.duration(text))?;
     match (snap, within) {

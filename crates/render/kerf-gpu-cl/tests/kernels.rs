@@ -426,3 +426,105 @@ fn a_submission_runs_with_none_of_another_between_its_commands() {
         }
     });
 }
+
+#[test]
+fn compiled_opencl_binary_persists_to_disk_cache_and_reloads_on_next_open() {
+    let Some(cache_root) = kerf_paths::cache_dir().map(|d| d.join("opencl-programs")) else {
+        return;
+    };
+    let unique_kernel = format!(
+        "
+        @group(0) @binding(0) var<storage, read_write> out: array<u32>;
+        @compute @workgroup_size(1)
+        fn run(@builtin(global_invocation_id) id: vec3<u32>) {{
+            out[id.x] = {}u;
+        }}
+        ",
+        0xCAFE_0000u32 ^ (std::process::id() & 0xFFFF)
+    );
+    let expected = 0xCAFE_0000u32 ^ (std::process::id() & 0xFFFF);
+    let list_bins = || -> std::collections::HashSet<std::path::PathBuf> {
+        std::fs::read_dir(&cache_root)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bin"))
+            .collect()
+    };
+    let before = list_bins();
+
+    let run_once = || -> Option<u32> {
+        let (device, queue) = kerf_gpu_cl::open(false)?;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(unique_kernel.as_str().into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &module,
+            entry_point: Some("run"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let out = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let back = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: out.as_entire_binding(),
+            }],
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        enc.copy_buffer_to_buffer(&out, 0, &back, 0, Some(4));
+        queue.submit([enc.finish()]);
+        let slice = back.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        Some(u32::from_le_bytes(data[..4].try_into().unwrap()))
+    };
+
+    let Some(first) = run_once() else {
+        eprintln!("no OpenCL device: nothing to run");
+        return;
+    };
+    assert_eq!(first, expected);
+    let after = list_bins();
+    let created: Vec<_> = after.difference(&before).cloned().collect();
+    assert!(
+        !created.is_empty(),
+        "expected OpenCL binary cache file written under {}",
+        cache_root.display()
+    );
+    // Second fresh open loads from cached binary and yields exact same result.
+    let second = run_once().expect("second open");
+    assert_eq!(second, expected);
+    for path in created {
+        let _ = std::fs::remove_file(path);
+    }
+}

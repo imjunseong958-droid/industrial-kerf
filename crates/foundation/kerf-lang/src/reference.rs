@@ -29,7 +29,7 @@ line, in order, all or none.
   Seconds round to a frame.
 - Keyframes, clip time: `opacity={0f:0 12f:1:ease}`; linear, hold, ease-in,
   ease-out, ease, or an overshooting curve: `{0f:1 12f:1.2:0.2,0.8,0.4,1}`.
-  Or `(t*90)`, `t` seconds: `pi sin cos abs floor min max noise`
+  Or `(t*90)`, `t` seconds: `pi sin cos abs floor min max noise exp pow sqrt clamp fract mod sign step smoothstep lerp spring beat pulse`
 - `set c2 parent=c1` moves `c2` with `c1`, which `gen=null@1` is for. Only `set` writes it.
   Its `z`, `rotate_x`, and `rotate_y` take children in depth, a camera, and a light with it, round its middle; a flat child stays flat.
 - `retime=flow` on footage draws new frames between its own for slow motion; `retime=blend` fades.
@@ -96,9 +96,8 @@ media sync m2 with=m1@1.5s  m2 recorded what m1 did, 1.5s into it
 sequence add <id> rate=<fps> size=WxH [name="…"] [start=<tc>] [color=rec2100-pq|rec2100-hlg]  ·  sequence set|remove <id> …
 ```
 
-`snap=pause|cut [within=<amount>]` (0.5s) on trim, roll, split, blade, insert, overwrite, and
-lift|extract <clip> puts the edge in the pause by it, past no word, or on a
-picture cut; a blade or roll where all it cuts are quiet.
+`snap=pause|cut|beat|onset [within=<amount>]` (0.5s) on trim, roll, split, blade, insert, overwrite, and
+lift|extract <clip> snaps to a pause, cut, musical beat, or sound onset.
 
 `shape.outline@1` adds an outline to a `gen=shape` clip, in order, by `mode` (add, subtract,
 intersect, difference), with the shape's own numbers and `x`, `y`, `rotation`.

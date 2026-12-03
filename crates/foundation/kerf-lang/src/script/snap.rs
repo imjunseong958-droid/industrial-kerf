@@ -26,17 +26,50 @@ impl Script<'_> {
         keeps: impl Fn(Time) -> bool,
         what: &str,
     ) -> Result<Time, String> {
+        let seq_idx = self
+            .project
+            .locate(clip.id.as_str())
+            .expect("callers pass a clip Script::clip found in this project")
+            .sequence;
+        let sequence = &self.project.sequences[seq_idx];
+        let clock = Clock::of_sequence(sequence);
+
+        // For beat/onset snapping, if `clip` has no audio beats/onsets of its own (e.g. a silent
+        // video clip or generator), snap against the sequence's audio track playing at `edge`.
+        let guide_clip = match snap {
+            Snap::Beat | Snap::Onset => {
+                let own_has_rhythm = self.media_of(clip).is_some_and(|m| m.audio.is_some());
+                if own_has_rhythm {
+                    clip
+                } else {
+                    sequence
+                        .tracks
+                        .iter()
+                        .filter(|t| t.kind == TrackKind::Audio && t.enabled && !t.muted)
+                        .flat_map(|t| &t.clips)
+                        .find(|c| {
+                            c.enabled
+                                && c.start <= edge
+                                && edge <= c.end()
+                                && self.media_of(c).is_some_and(|m| m.audio.is_some())
+                        })
+                        .unwrap_or(clip)
+                }
+            }
+            _ => clip,
+        };
         let media = self
-            .media_of(clip)
+            .media_of(guide_clip)
             .ok_or_else(|| format!("clip `{}` plays no media to snap to", clip.id))?;
-        let source = clip
+        let source = guide_clip
             .source_at(edge)
             .expect("media_of found media for it, so it plays a source");
-        let speed = clip.speed();
-        let offset = edge - clip.start;
+        let speed = guide_clip.speed();
+        let offset = edge - guide_clip.start;
         let reach = speed.played(offset + within) - speed.played(offset);
         let played = |seconds: f64| {
-            clip.played_at(media_time(seconds))
+            guide_clip
+                .played_at(media_time(seconds))
                 .expect("media_of found media for it, so it plays a source")
         };
         let (found, speech) = self.snaps(media, source, snap, reach)?;
@@ -47,9 +80,11 @@ impl Script<'_> {
                 let at = match snap {
                     // An index's times are rounded to microseconds.
                     Snap::Cut => rate.round(
-                        clip.played_at(media.rate.round(media_time(place.at)))
+                        guide_clip
+                            .played_at(media.rate.round(media_time(place.at)))
                             .expect("media_of found media for it, so it plays a source"),
                     ),
+                    Snap::Beat | Snap::Onset => rate.round(played(place.at)),
                     Snap::Pause => {
                         // A clip in reverse plays the end of a pause first.
                         let (from, to) = (played(place.room.0), played(place.room.1));
@@ -59,13 +94,6 @@ impl Script<'_> {
                 keeps(at).then_some((at, place))
             })
             .ok_or_else(|| nothing_near(media, source, snap, reach, &found.barred))?;
-        let clock = Clock::of_sequence(
-            &self.project.sequences[self
-                .project
-                .locate(clip.id.as_str())
-                .expect("callers pass a clip Script::clip found in this project")
-                .sequence],
-        );
         self.say_snapped(what, &clock, (edge, at), media, (snap, place), &speech);
         Ok(at)
     }
@@ -88,7 +116,7 @@ impl Script<'_> {
             .iter()
             .find_map(|place| {
                 let to = match snap {
-                    Snap::Cut => media.rate.round(media_time(place.at)),
+                    Snap::Cut | Snap::Beat | Snap::Onset => media.rate.round(media_time(place.at)),
                     Snap::Pause => frame_within(
                         media.rate,
                         media_time(place.at),
@@ -128,8 +156,8 @@ impl Script<'_> {
             })?;
         let speech = match snap {
             Snap::Pause => self.heard(media),
-            // A cut of the picture is where it is, whatever is said.
-            Snap::Cut => Rc::default(),
+            // Cuts, beats, and onsets are where they are, whatever is said.
+            Snap::Cut | Snap::Beat | Snap::Onset => Rc::default(),
         };
         let found = breaks.snaps(snap, at.seconds(), reach.seconds(), &speech);
         Ok((found, speech))
@@ -150,7 +178,7 @@ impl Script<'_> {
         speech: &Speech,
     ) {
         let onto = match snap {
-            Snap::Cut => "onto",
+            Snap::Cut | Snap::Beat | Snap::Onset => "onto",
             Snap::Pause => "into",
         };
         let place = place_said(media, (snap, place), speech);
@@ -240,13 +268,13 @@ impl Script<'_> {
                 }
             }
         }
-        let bladed = self.goes_by(&cut, at, (snap, within))?;
+        let bladed = self.goes_by(sequence, &cut, at, (snap, within))?;
         let Some((low, high)) = low.zip(high).filter(|_| !bladed.is_empty()) else {
             return Err(format!(
                 "nothing the blade cuts at {} has {} to snap to",
                 clock.print_position(at),
                 match snap {
-                    Snap::Pause => "a sound",
+                    Snap::Pause | Snap::Beat | Snap::Onset => "a sound",
                     Snap::Cut => "a picture",
                 }
             ));
@@ -330,13 +358,13 @@ impl Script<'_> {
             .iter()
             .flat_map(|(track, on, from)| [(*track, on), (*track, from)])
             .collect();
-        let rolled = self.goes_by(&cut_clips, at, (snap, within))?;
+        let rolled = self.goes_by(sequence, &cut_clips, at, (snap, within))?;
         if rolled.is_empty() {
             return Err(format!(
                 "nothing the roll cuts at {} has {} to snap to",
                 clock.print_position(at),
                 match snap {
-                    Snap::Pause => "a sound",
+                    Snap::Pause | Snap::Beat | Snap::Onset => "a sound",
                     Snap::Cut => "a picture",
                 }
             ));
@@ -384,6 +412,7 @@ impl Script<'_> {
     /// play one media together, as a picture and its sound do, are one.
     fn goes_by<'c>(
         &'c self,
+        sequence: &'c kerf_model::Sequence,
         cut: &[(&Track, &'c Clip)],
         at: Time,
         (snap, within): (Snap, Time),
@@ -410,6 +439,35 @@ impl Script<'_> {
                         )
                     })?;
                     sounds.push((*clip, media));
+                }
+                if sounds.is_empty() {
+                    sounds = with(|media| media.audio.is_some());
+                }
+                sounds
+            }
+            Snap::Beat | Snap::Onset => {
+                let mut sounds: Vec<(&Clip, &Media)> = cut
+                    .iter()
+                    .filter(|(track, _)| track.kind == TrackKind::Audio)
+                    .filter_map(|(_, clip)| {
+                        let m = self.media_of(clip).filter(|m| m.audio.is_some())?;
+                        Some((*clip, m))
+                    })
+                    .collect();
+                if sounds.is_empty() {
+                    // Cross-track rhythm snapping: when blading video tracks only (e.g.
+                    // `blade at=1.4s tracks=V1 snap=beat`), snap to the sequence's active music.
+                    sounds = sequence
+                        .tracks
+                        .iter()
+                        .filter(|t| t.kind == TrackKind::Audio && t.enabled && !t.muted)
+                        .flat_map(|t| &t.clips)
+                        .filter(|c| c.enabled && c.start <= at && at <= c.end())
+                        .filter_map(|c| {
+                            let m = self.media_of(c).filter(|m| m.audio.is_some())?;
+                            Some((c, m))
+                        })
+                        .collect();
                 }
                 if sounds.is_empty() {
                     sounds = with(|media| media.audio.is_some());
@@ -460,17 +518,20 @@ impl Script<'_> {
         let (rate, at) = (clock.rate, span.at);
         Ok(match snap {
             Snap::Pause => quiet_together(bladed, span, clock, within)?,
-            Snap::Cut => {
-                let cuts = bladed.iter().flat_map(|one| {
+            Snap::Cut | Snap::Beat | Snap::Onset => {
+                let points = bladed.iter().flat_map(|one| {
                     one.found.places.iter().map(move |place| {
-                        // An index's times are rounded to microseconds.
-                        let cut = one.media.rate.round(media_time(place.at));
-                        let to = one.clip.played_at(cut);
+                        let source_t = if snap == Snap::Cut {
+                            one.media.rate.round(media_time(place.at))
+                        } else {
+                            media_time(place.at)
+                        };
+                        let to = one.clip.played_at(source_t);
                         let to = rate.round(to.expect("goes_by keeps only clips that play media"));
                         (to, one, place)
                     })
                 });
-                let (to, one, place) = cuts
+                let (to, one, place) = points
                     .filter(|(to, ..)| span.holds(*to))
                     .min_by_key(|(to, ..)| (*to - at).abs())
                     .ok_or_else(|| {
@@ -729,6 +790,8 @@ fn place_said(media: &Media, (snap, place): (Snap, &Place), speech: &Speech) -> 
     let (start, end) = place.quiet;
     match snap {
         Snap::Cut => format!("the cut of `{}` at {}", media.id, position(start)),
+        Snap::Beat => format!("the beat of `{}` at {}", media.id, position(start)),
+        Snap::Onset => format!("the onset of `{}` at {}", media.id, position(start)),
         Snap::Pause => {
             // The words either side of where it is now, where a
             // transcript heard them near.
@@ -776,6 +839,8 @@ pub(super) fn nothing_near(
     let what = match snap {
         Snap::Pause => "pause",
         Snap::Cut => "cut",
+        Snap::Beat => "beat",
+        Snap::Onset => "onset",
     };
     let clock = Clock::of_media(media);
     let position = |seconds: f64| clock.print_position(media.rate.round(media_time(seconds)));

@@ -10,6 +10,7 @@ use kerf_kernel::egraph::{self, EGraphLimits, Homography3, PipelineStage};
 use kerf_kernel::fusion::{self, OpKind, PixelOp};
 use kerf_kernel::spatial::{self, SpatialOp, SpatialSignature};
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Box radii up to this many pixels are summed per output pixel; larger ones as a running sum,
@@ -400,13 +401,13 @@ fn source() -> String {
     )
 }
 
-struct LruPipelines<K> {
+struct LruCache<K, V> {
     tick: u64,
     cap: usize,
-    entries: HashMap<K, (u64, Arc<wgpu::ComputePipeline>)>,
+    entries: HashMap<K, (u64, Arc<V>)>,
 }
 
-impl<K: Clone + Eq + std::hash::Hash> LruPipelines<K> {
+impl<K: Clone + Eq + std::hash::Hash, V> LruCache<K, V> {
     fn new(cap: usize) -> Self {
         Self {
             tick: 0,
@@ -415,7 +416,7 @@ impl<K: Clone + Eq + std::hash::Hash> LruPipelines<K> {
         }
     }
 
-    fn get<Q>(&mut self, key: &Q) -> Option<Arc<wgpu::ComputePipeline>>
+    fn get<Q>(&mut self, key: &Q) -> Option<Arc<V>>
     where
         K: std::borrow::Borrow<Q>,
         Q: Eq + std::hash::Hash + ?Sized,
@@ -427,7 +428,7 @@ impl<K: Clone + Eq + std::hash::Hash> LruPipelines<K> {
         Some(Arc::clone(&entry.1))
     }
 
-    fn insert(&mut self, key: K, pipeline: Arc<wgpu::ComputePipeline>) {
+    fn insert(&mut self, key: K, value: Arc<V>) {
         self.tick = self.tick.wrapping_add(1);
         let now = self.tick;
         if !self.entries.contains_key(&key)
@@ -440,7 +441,7 @@ impl<K: Clone + Eq + std::hash::Hash> LruPipelines<K> {
         {
             self.entries.remove(&oldest_key);
         }
-        self.entries.insert(key, (now, pipeline));
+        self.entries.insert(key, (now, value));
     }
 
     #[cfg(test)]
@@ -449,13 +450,16 @@ impl<K: Clone + Eq + std::hash::Hash> LruPipelines<K> {
     }
 }
 
+type LruPipelines<K> = LruCache<K, wgpu::ComputePipeline>;
+
 struct Stage {
-    px: wgpu::ComputePipeline,
-    box_strip: wgpu::ComputePipeline,
-    transpose: wgpu::ComputePipeline,
+    px: OnceLock<Option<wgpu::ComputePipeline>>,
+    box_strip: OnceLock<Option<wgpu::ComputePipeline>>,
+    transpose: OnceLock<Option<wgpu::ComputePipeline>>,
     layout: wgpu::BindGroupLayout,
     fused_cache: Mutex<LruPipelines<Vec<OpKind>>>,
     spatial_cache: Mutex<LruPipelines<SpatialSignature>>,
+    schedule_cache: Mutex<LruCache<Vec<u32>, Vec<PipelineStage>>>,
 }
 
 /// Cap cached fused pipelines so dynamic AI-agent op permutations evict only the least-recently-used
@@ -465,43 +469,83 @@ const MAX_CACHED_FUSED: usize = 256;
 impl Stage {
     fn new(gpu: &Gpu) -> Option<Self> {
         let built = gpu.build(|device| {
+            let layout = kerf_gpu::kernel_layout(device);
+            Self {
+                px: OnceLock::new(),
+                box_strip: OnceLock::new(),
+                transpose: OnceLock::new(),
+                layout,
+                fused_cache: Mutex::new(LruPipelines::new(MAX_CACHED_FUSED)),
+                spatial_cache: Mutex::new(LruPipelines::new(MAX_CACHED_FUSED)),
+                schedule_cache: Mutex::new(LruCache::new(MAX_CACHED_FUSED)),
+            }
+        });
+        built
+            .map_err(|error| eprintln!("kerf-fx: effect layout did not build: {error}"))
+            .ok()
+    }
+
+    fn build_static_kernel(&self, gpu: &Gpu, entry: &'static str) -> Option<wgpu::ComputePipeline> {
+        gpu.build(|device| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("kerf-fx"),
                 source: wgpu::ShaderSource::Wgsl(source().into()),
             });
-            let layout = kerf_gpu::kernel_layout(device);
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("kerf-fx"),
-                bind_group_layouts: &[Some(&layout)],
+                bind_group_layouts: &[Some(&self.layout)],
                 immediate_size: 0,
             });
-            let kernel = |entry: &str| {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(entry),
-                    layout: Some(&pipeline_layout),
-                    module: &module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    cache: None,
-                })
-            };
-            let (px, box_strip, transpose) = (
-                kernel("fx_px"),
-                kernel("fx_box_strip"),
-                kernel("fx_transpose"),
-            );
-            Self {
-                px,
-                box_strip,
-                transpose,
-                layout,
-                fused_cache: Mutex::new(LruPipelines::new(MAX_CACHED_FUSED)),
-                spatial_cache: Mutex::new(LruPipelines::new(MAX_CACHED_FUSED)),
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        })
+        .map_err(|error| eprintln!("kerf-fx: `{entry}` kernel did not build: {error}"))
+        .ok()
+    }
+
+    fn px(&self, gpu: &Gpu) -> Option<&wgpu::ComputePipeline> {
+        self.px
+            .get_or_init(|| self.build_static_kernel(gpu, "fx_px"))
+            .as_ref()
+    }
+
+    fn box_strip(&self, gpu: &Gpu) -> Option<&wgpu::ComputePipeline> {
+        self.box_strip
+            .get_or_init(|| self.build_static_kernel(gpu, "fx_box_strip"))
+            .as_ref()
+    }
+
+    fn transpose(&self, gpu: &Gpu) -> Option<&wgpu::ComputePipeline> {
+        self.transpose
+            .get_or_init(|| self.build_static_kernel(gpu, "fx_transpose"))
+            .as_ref()
+    }
+
+    fn optimize_cached(&self, stages: &[PipelineStage]) -> Arc<Vec<PipelineStage>> {
+        let key = stages_fingerprint(stages);
+        {
+            let mut cache = self
+                .schedule_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(opt) = cache.get(&key) {
+                return opt;
             }
-        });
-        built
-            .map_err(|error| eprintln!("kerf-fx: effect kernels did not build: {error}"))
-            .ok()
+        }
+        let (opt, _) = egraph::optimize_pipeline(stages, EGraphLimits::default());
+        let opt = Arc::new(opt);
+        let mut cache = self
+            .schedule_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.insert(key, Arc::clone(&opt));
+        opt
     }
 
     fn fused_pipeline(&self, gpu: &Gpu, kinds: &[OpKind]) -> Option<Arc<wgpu::ComputePipeline>> {
@@ -830,8 +874,7 @@ pub fn run_spatial_fused(
             bytes.extend_from_slice(&value.to_le_bytes());
         }
     }
-    let lut_pic =
-        fusion::pack_luts(fused_tail).map(|(w, h, px)| frame.image(&kerf_draw::Image { w, h, px }));
+    let lut_pic = kept_lut_picture(frame, fused_tail);
     let (w, h) = (picture.w, picture.h);
     let out = frame.take(w, h);
     frame.dispatch(
@@ -885,8 +928,7 @@ pub fn run_fused(
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
         }
-        let lut_pic =
-            fusion::pack_luts(chunk).map(|(w, h, px)| frame.image(&kerf_draw::Image { w, h, px }));
+        let lut_pic = kept_lut_picture(frame, chunk);
         let (w, h) = (picture.w, picture.h);
         let out = frame.take(w, h);
         frame.dispatch(
@@ -918,7 +960,8 @@ pub fn run_pipeline(
     if stages.is_empty() {
         return Some(picture);
     }
-    let (opt, _) = egraph::optimize_pipeline(stages, EGraphLimits::default());
+    let st = stage(frame.gpu())?;
+    let opt = st.optimize_cached(stages);
     let mut k = 0;
     while k < opt.len() {
         match &opt[k] {
@@ -1060,18 +1103,82 @@ fn pack_step_uniforms(code: u32, w: u32, h: u32, i1: [u32; 4], p: &[f32; 24]) ->
     bytes
 }
 
-fn transpose_picture(frame: &mut Frame<'static>, stage: &Stage, picture: &Picture) -> Picture {
+/// Upload packed 1D tone LUTs through `frame.image_kept` so static grading chains keep their
+/// 1025-sample LUT texture resident in GPU VRAM instead of re-uploading every frame.
+fn kept_lut_picture(frame: &mut Frame<'static>, ops: &[PixelOp]) -> Option<Picture> {
+    let (w, h, px) = fusion::pack_luts(ops)?;
+    let mut hasher = DefaultHasher::new();
+    w.hash(&mut hasher);
+    h.hash(&mut hasher);
+    for &v in &px {
+        v.to_bits().hash(&mut hasher);
+    }
+    let key = format!("kerf-fx:lut1d:{w}x{h}:{:016x}", hasher.finish());
+    Some(frame.image_kept(&key, || kerf_draw::Image { w, h, px }))
+}
+
+/// Bit-exact structural + parameter fingerprint of a `PipelineStage` list used as a collision-free
+/// LRU cache key for `egraph::optimize_pipeline`.
+fn stages_fingerprint(stages: &[PipelineStage]) -> Vec<u32> {
+    let mut words = Vec::with_capacity(stages.len() * 16);
+    words.push(stages.len() as u32);
+    for st in stages {
+        match st {
+            PipelineStage::Spatial(sp) => {
+                words.push(1);
+                let mut h = DefaultHasher::new();
+                sp.entry().hash(&mut h);
+                let eh = h.finish();
+                words.push(eh as u32);
+                words.push((eh >> 32) as u32);
+                for row in spatial::pack_spatial_params(sp, &[]) {
+                    for v in row {
+                        words.push(v.to_bits());
+                    }
+                }
+            }
+            PipelineStage::Pixel(op) => {
+                words.push(2);
+                let mut h = DefaultHasher::new();
+                op.kind().hash(&mut h);
+                let kh = h.finish();
+                words.push(kh as u32);
+                words.push((kh >> 32) as u32);
+                for row in fusion::pack_params(std::slice::from_ref(op)) {
+                    for v in row {
+                        words.push(v.to_bits());
+                    }
+                }
+                if let PixelOp::ToneLut1D { lut } = op {
+                    for rgb in lut.samples.iter() {
+                        for &v in rgb {
+                            words.push(v.to_bits());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    words
+}
+
+fn transpose_picture(
+    frame: &mut Frame<'static>,
+    stage: &Stage,
+    picture: &Picture,
+) -> Option<Picture> {
+    let transpose = stage.transpose(frame.gpu())?;
     let (w, h) = (picture.w, picture.h);
     let out = frame.take(h, w);
     let bytes = pack_step_uniforms(0, w, h, [0; 4], &[0.0; 24]);
     frame.dispatch(
-        &stage.transpose,
+        transpose,
         &stage.layout,
         &bytes,
         (&picture.view, &out.view, None),
         (w.div_ceil(16), h.div_ceil(16)),
     );
-    out
+    Some(out)
 }
 
 fn run_steps(
@@ -1104,12 +1211,12 @@ fn run_steps(
         let horizontal_strip = step.run && step.code == OP_BOX && step.i1[2] == 0;
         if horizontal_strip && !transposed {
             let previous = current;
-            current = transpose_picture(frame, stage, &previous);
+            current = transpose_picture(frame, stage, &previous)?;
             release_if_not_original(frame, &original, previous);
             transposed = true;
         } else if !horizontal_strip && transposed {
             let previous = current;
-            current = transpose_picture(frame, stage, &previous);
+            current = transpose_picture(frame, stage, &previous)?;
             release_if_not_original(frame, &original, previous);
             transposed = false;
         }
@@ -1118,12 +1225,16 @@ fn run_steps(
         let (pipeline, i1, groups) = if step.run && step.code == OP_BOX {
             let strip = box_strip_len(step.i1[0], ch);
             (
-                &stage.box_strip,
+                stage.box_strip(frame.gpu())?,
                 [step.i1[0], step.i1[1], strip, 0],
                 (cw.div_ceil(64), ch.div_ceil(strip)),
             )
         } else {
-            (&stage.px, step.i1, (cw.div_ceil(16), ch.div_ceil(16)))
+            (
+                stage.px(frame.gpu())?,
+                step.i1,
+                (cw.div_ceil(16), ch.div_ceil(16)),
+            )
         };
         let bytes = pack_step_uniforms(step.code, cw, ch, i1, &step.p);
         let aux = original
@@ -1148,7 +1259,7 @@ fn run_steps(
     }
     if transposed {
         let previous = current;
-        current = transpose_picture(frame, stage, &previous);
+        current = transpose_picture(frame, stage, &previous)?;
         release_if_not_original(frame, &original, previous);
     }
     Some(current)

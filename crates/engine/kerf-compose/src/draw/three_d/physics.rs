@@ -224,10 +224,14 @@ pub(in crate::draw) fn build_sequence_world(
             body.restitution = restitution;
             body.friction = friction;
             body.linear_damping = linear_drag;
+            // Respect the clip's timeline start so late-starting dynamic clips spawn at their
+            // authored pose when they enter the sequence instead of falling from t=0.
+            body.spawn_flicks = clip.start.flicks().max(0);
 
             let idx = bodies.len();
             bodies.push(body);
             body_by_clip.insert(clip.id.clone(), idx);
+            let mut pin_hash: Option<([f64; 3], f64)> = None;
             if mode == PhysicsMode::Dynamic {
                 dynamic_clips.push((clip.id.clone(), idx));
                 let pin_dist = read("pin_distance");
@@ -238,6 +242,7 @@ pub(in crate::draw) fn build_sequence_world(
                         .and_then(|pid| rigs.get(pid))
                         .map(|rig| rig_anchor_in_frame_heights(rig, canvas_f))
                         .unwrap_or([pose.trans[0], pose.trans[1] - pin_dist, pose.trans[2]]);
+                    pin_hash = Some((anchor, pin_dist));
                     constraints.push(Constraint::Pin {
                         body: idx,
                         anchor,
@@ -248,9 +253,39 @@ pub(in crate::draw) fn build_sequence_world(
                 }
             }
 
-            // Hash every deterministic body property into the sequence physics digest.
+            // Hash every deterministic body property (including spawn time, collider geometry, and
+            // pin anchor/distance) into the sequence physics digest.
             clip.id.hash(&mut hasher);
             (mode as u8).hash(&mut hasher);
+            body.spawn_flicks.hash(&mut hasher);
+            match body.collider {
+                kerf_sim::Collider::Sphere { radius } => {
+                    1u8.hash(&mut hasher);
+                    radius.to_bits().hash(&mut hasher);
+                }
+                kerf_sim::Collider::Box { half_extents } => {
+                    2u8.hash(&mut hasher);
+                    for e in half_extents {
+                        e.to_bits().hash(&mut hasher);
+                    }
+                }
+                kerf_sim::Collider::Plane { normal, offset } => {
+                    3u8.hash(&mut hasher);
+                    for n in normal {
+                        n.to_bits().hash(&mut hasher);
+                    }
+                    offset.to_bits().hash(&mut hasher);
+                }
+            }
+            if let Some((anchor, dist)) = pin_hash {
+                1u8.hash(&mut hasher);
+                for a in anchor {
+                    a.to_bits().hash(&mut hasher);
+                }
+                dist.to_bits().hash(&mut hasher);
+            } else {
+                0u8.hash(&mut hasher);
+            }
             for v in [
                 body.pose.trans[0],
                 body.pose.trans[1],
