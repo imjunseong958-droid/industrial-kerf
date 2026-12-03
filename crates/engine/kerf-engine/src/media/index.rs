@@ -564,6 +564,22 @@ fn pick_flux_peaks(
         if v < abs_floor || levels[i] < ONSET_FLOOR_DB {
             continue;
         }
+        // Reject sharp note/tone offsets (e.g. a steady tone cutting off into silence):
+        // rectangular truncation creates spectral splatter in quiet bands even though the
+        // broadband level did not rise and is dropping sharply right after `i`.
+        if i >= 1 && i + 1 < levels.len() {
+            let pre_rms = levels[i.saturating_sub(3)..i]
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            let post_rms = levels[i + 1..(i + 4).min(levels.len())]
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            if levels[i] <= pre_rms + 1.0 && post_rms <= pre_rms - 6.0 {
+                continue;
+            }
+        }
         let local_max = flux[i.saturating_sub(2)..(i + 3).min(flux.len())]
             .iter()
             .all(|&x| x <= v);
@@ -1007,5 +1023,33 @@ mod tests {
                 "beat {b:.3}s drifted from 128 BPM grid (nearest {nearest:.3}s)"
             );
         }
+    }
+
+    #[test]
+    fn abrupt_tone_offset_into_silence_is_not_flagged_as_an_onset() {
+        let sr = 16_000u32;
+        let n = (sr * 4) as usize;
+        let cut = (sr * 3) as usize;
+        // Abrupt rectangular shutoff of a 440 Hz tone at t = 3.0s into silence.
+        let samples: Vec<f32> = (0..n)
+            .map(|i| {
+                if i < cut {
+                    (0.5 * (std::f64::consts::TAU * 440.0 * i as f64 / sr as f64).sin()) as f32
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let res = analyze_pcm(&samples, sr);
+        assert!(
+            res.onsets.iter().all(|&t| t < 0.2),
+            "tone shutoff at 3.0s produced spurious onset: {:?}",
+            res.onsets
+        );
+        assert!(
+            res.kicks.iter().all(|&t| t < 0.2),
+            "tone shutoff at 3.0s produced spurious kick: {:?}",
+            res.kicks
+        );
     }
 }
