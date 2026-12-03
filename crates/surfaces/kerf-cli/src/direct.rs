@@ -86,6 +86,15 @@ pub(crate) struct CatalogArgs {
     pub(crate) json: bool,
 }
 
+#[derive(Debug, clap::Args)]
+pub(crate) struct SynthArgs {
+    /// JSON spec file describing `parts` (or `-` to read from stdin). Accepts the same schema as MCP `synth`.
+    pub(crate) spec: PathBuf,
+    /// Output `.glb` path (overrides any `"out"` field inside the JSON spec).
+    #[arg(long)]
+    pub(crate) out: Option<PathBuf>,
+}
+
 pub(crate) fn resolve_document(
     project: Option<&Path>,
     requested_dir: Option<&Path>,
@@ -184,6 +193,7 @@ pub(crate) fn run_check(project: Option<&Path>, requested_dir: Option<&Path>) ->
         .map_err(|error| anyhow!("reading {}: {error}", path.display()))?;
     let folder = project_folder(&path);
     kerf_model::look::install_project_looks(folder).map_err(anyhow::Error::msg)?;
+    kerf_engine::render::still::install_project_fonts(folder);
     match kerf_lang::parse_document(&text, Catalog::builtin()) {
         Ok(mut parsed) => {
             parsed.project.resolve_paths(Catalog::builtin(), folder);
@@ -212,7 +222,11 @@ pub(crate) fn run_check(project: Option<&Path>, requested_dir: Option<&Path>) ->
                     })
                 })
                 .collect();
-            let warnings: Vec<String> = parsed.warnings.iter().map(ToString::to_string).collect();
+            let mut warnings: Vec<String> =
+                parsed.warnings.iter().map(ToString::to_string).collect();
+            warnings.extend(kerf_engine::render::still::missing_glyph_warnings(
+                &parsed.project,
+            ));
             println!(
                 "{}",
                 serde_json::to_string(&json!({
@@ -284,6 +298,41 @@ pub(crate) fn run_qc(
         &CancellationToken::new(),
     )?;
     println!("{}", serde_json::to_string(&qc)?);
+    Ok(())
+}
+
+pub(crate) fn run_synth(args: &SynthArgs, requested_dir: Option<&Path>) -> Result<()> {
+    let raw = if args.spec.as_os_str() == "-" {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        buf
+    } else {
+        std::fs::read_to_string(&args.spec)
+            .map_err(|error| anyhow!("reading {}: {error}", args.spec.display()))?
+    };
+    let doc: Value =
+        serde_json::from_str(&raw).map_err(|error| anyhow!("parsing synth spec JSON: {error}"))?;
+    let spec: kerf_engine::analysis::synth::SynthSceneSpec = serde_json::from_value(doc.clone())
+        .map_err(|error| anyhow!("invalid synth spec: {error}"))?;
+
+    let out_path = if let Some(out) = &args.out {
+        out.clone()
+    } else if let Some(rel) = doc.get("out").and_then(Value::as_str) {
+        let p = PathBuf::from(rel);
+        if p.is_absolute() {
+            p
+        } else if let Some(dir) = requested_dir {
+            dir.join(p)
+        } else {
+            p
+        }
+    } else {
+        bail!("missing output path: pass `--out <file.glb>` or set `\"out\"` in the spec JSON");
+    };
+    let label = out_path.to_string_lossy().into_owned();
+    let (_scene, report) = kerf_engine::analysis::synth::write_synth_glb(&spec, &out_path, &label)?;
+    println!("{}", serde_json::to_string(&report)?);
     Ok(())
 }
 

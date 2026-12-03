@@ -299,6 +299,28 @@ impl FontSource for DirectorySource {
     }
 }
 
+struct ProjectDirectorySource {
+    dir: PathBuf,
+}
+
+impl FontSource for ProjectDirectorySource {
+    fn faces(&self) -> Vec<FaceInfo> {
+        let mut files = Vec::new();
+        walk(&self.dir, 0, &mut files);
+        files.sort();
+        let mut out = Vec::new();
+        for f in files {
+            let Ok(mut file) = std::fs::File::open(&f) else {
+                continue;
+            };
+            for n in read_faces(&mut file) {
+                out.push(info_from(n, FaceData::File(f.clone()), "project"));
+            }
+        }
+        out
+    }
+}
+
 fn info_from(n: FaceNames, data: FaceData, origin: &'static str) -> FaceInfo {
     FaceInfo {
         family: n.family,
@@ -601,6 +623,63 @@ pub fn add_source(src: &dyn FontSource) -> usize {
         }
     }
     n
+}
+
+/// Register fonts from a directory (`.ttf`, `.otf`, `.ttc`, `.otc`) as project-local faces.
+/// Deduplicates unchanged directories by canonical path and directory mtime so repeated loads
+/// remain free while picking up newly added font files. Returns how many new faces were added.
+pub fn register_directory(dir: &std::path::Path) -> usize {
+    if cfg!(target_arch = "wasm32") || !dir.is_dir() {
+        return 0;
+    }
+    let canonical = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mtime = std::fs::metadata(&canonical)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    static REGISTERED: OnceLock<Mutex<HashMap<PathBuf, Option<std::time::SystemTime>>>> =
+        OnceLock::new();
+    let seen = REGISTERED.get_or_init(Default::default);
+    {
+        let guard = seen.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.get(&canonical) == Some(&mtime) {
+            return 0;
+        }
+    }
+    let added = add_source(&ProjectDirectorySource {
+        dir: canonical.clone(),
+    });
+    seen.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(canonical, mtime);
+    added
+}
+
+/// Register project-local fonts from `<project_dir>/.kerf/fonts` and `<project_dir>/fonts`.
+/// Project fonts participate in both explicit `font=` resolution and missing-glyph fallback
+/// ahead of OS system fonts.
+pub fn register_project_fonts(project_dir: &std::path::Path) -> usize {
+    register_directory(&project_dir.join(".kerf").join("fonts"))
+        + register_directory(&project_dir.join("fonts"))
+}
+
+/// Characters in `text` that neither the resolved `(family, style)` face nor any bundled,
+/// project-local, or installed fallback font can draw (in order of first appearance, deduplicated).
+/// Whitespace, control characters, and Unicode joiners/variation selectors are skipped.
+pub fn missing_glyphs(text: &str, family: &str, style: &str) -> Vec<char> {
+    let resolved = resolve(family, style);
+    let want = style_wants(style);
+    let mut seen = std::collections::HashSet::new();
+    let mut missing = Vec::new();
+    for c in text.chars() {
+        if c.is_whitespace() || is_joiner(c) || !seen.insert(c) {
+            continue;
+        }
+        let chosen = face_for_cluster(&[c], resolved.face, want);
+        if !face(chosen).covers(c) {
+            missing.push(c);
+        }
+    }
+    missing
 }
 
 /// Scan the system font folders once (native only; a no-op on wasm). Returns the number of faces
@@ -1231,13 +1310,17 @@ fn fallback_families(serif: bool) -> Arc<Vec<Vec<FaceId>>> {
     {
         return order.clone();
     }
-    let mut families: std::collections::BTreeMap<(usize, String), Vec<FaceId>> = Default::default();
+    let mut families: std::collections::BTreeMap<(u8, usize, String), Vec<FaceId>> =
+        Default::default();
     for f in faces.iter().filter(|f| {
         f.info.origin != "bundled"
             && f.info.origin != CRAFT_ORIGIN
             && !is_placeholder(&f.info.family)
     }) {
+        // Project-local fonts (`.kerf/fonts/`, `fonts/`) rank ahead of OS system fallbacks.
+        let tier = u8::from(f.info.origin != "project");
         let key = (
+            tier,
             fallback_rank(&f.info.family, f.info.color, serif),
             f.info.family.to_ascii_lowercase(),
         );
@@ -1395,5 +1478,27 @@ mod tests {
         let r = resolve("No Such Font Family 123", "Regular");
         assert_eq!(face(r.face).info.family, "Inter");
         assert!(r.missing);
+    }
+
+    #[test]
+    fn missing_glyphs_reports_uncovered_codepoints_and_passes_latin() {
+        assert!(missing_glyphs("Hello, Kerf! 123\n\t", "Inter", "Regular").is_empty());
+        // Permanently unassigned Unicode codepoint U+0378 is never mapped by any font cmap.
+        let uncovered = missing_glyphs("OK \u{0378} \u{0378}", "Inter", "Regular");
+        assert_eq!(uncovered, vec!['\u{0378}']);
+    }
+
+    #[test]
+    fn register_project_fonts_scans_project_folders_and_ignores_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        // Missing `.kerf/fonts` and `fonts` folders safely return 0.
+        assert_eq!(register_project_fonts(dir.path()), 0);
+        // Copy a bundled font under `fonts/` and verify registration walks cleanly without error.
+        let fonts_dir = dir.path().join("fonts");
+        std::fs::create_dir_all(&fonts_dir).unwrap();
+        std::fs::write(fonts_dir.join("test_inter.ttf"), INTER_REGULAR).unwrap();
+        // Repeated call on unchanged directory is deduplicated.
+        let _first = register_project_fonts(dir.path());
+        assert_eq!(register_project_fonts(dir.path()), 0);
     }
 }

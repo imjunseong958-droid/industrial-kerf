@@ -838,6 +838,7 @@ impl Frame<'_> {
 
 // ------------------------------------------------------------------------- CPU references
 
+#[inline(always)]
 fn load_cpu(img: &Image, x: i32, y: i32, repeat_edge: bool) -> [f32; 4] {
     let (w, h) = (img.w as i32, img.h as i32);
     let (ix, iy) = if repeat_edge {
@@ -851,6 +852,7 @@ fn load_cpu(img: &Image, x: i32, y: i32, repeat_edge: bool) -> [f32; 4] {
     [img.px[at], img.px[at + 1], img.px[at + 2], img.px[at + 3]]
 }
 
+#[inline(always)]
 fn sample_cpu(img: &Image, x: f32, y: f32, repeat_edge: bool) -> [f32; 4] {
     let mut fx = x - 0.5;
     let mut fy = y - 0.5;
@@ -863,6 +865,24 @@ fn sample_cpu(img: &Image, x: f32, y: f32, repeat_edge: bool) -> [f32; 4] {
     let tx = fx - x0;
     let ty = fy - y0;
     let (ix, iy) = (x0 as i32, y0 as i32);
+    let (w, h) = (img.w as i32, img.h as i32);
+    if ix >= 0 && iy >= 0 && ix + 1 < w && iy + 1 < h {
+        let px = &img.px;
+        let stride = img.w * 4;
+        let i00 = iy as usize * stride + ix as usize * 4;
+        let i01 = i00 + 4;
+        let i10 = i00 + stride;
+        let i11 = i10 + 4;
+        return std::array::from_fn(|k| {
+            let a = px[i00 + k];
+            let b = px[i01 + k];
+            let c = px[i10 + k];
+            let d = px[i11 + k];
+            let top = a + (b - a) * tx;
+            let bot = c + (d - c) * tx;
+            top + (bot - top) * ty
+        });
+    }
     let a = load_cpu(img, ix, iy, repeat_edge);
     let b = load_cpu(img, ix + 1, iy, repeat_edge);
     let c = load_cpu(img, ix, iy + 1, repeat_edge);
@@ -872,6 +892,37 @@ fn sample_cpu(img: &Image, x: f32, y: f32, repeat_edge: bool) -> [f32; 4] {
         let bot = c[k] + (d[k] - c[k]) * tx;
         top + (bot - top) * ty
     })
+}
+
+/// Minimum pixel count before fanning a pyramid pass out across Rayon threads, avoiding
+/// cross-core synchronization overhead on small mip levels.
+const PYRAMID_PAR_MIN_PIXELS: usize = 32_768;
+
+/// Process `px` (`dw × dh` RGBA f32) row-by-row, parallelizing coarse row bands only when the
+/// buffer is large enough to amortize Rayon synchronization.
+fn for_each_row_band<F>(px: &mut [f32], dw: usize, dh: usize, f: F)
+where
+    F: Fn(usize, &mut [f32]) + Sync + Send,
+{
+    use rayon::prelude::*;
+
+    let row_stride = dw * 4;
+    if dw * dh < PYRAMID_PAR_MIN_PIXELS {
+        for (y, row) in px.chunks_exact_mut(row_stride).enumerate() {
+            f(y, row);
+        }
+    } else {
+        let rows_per_band = (dh / 64).clamp(4, 32);
+        let band_stride = row_stride * rows_per_band;
+        px.par_chunks_mut(band_stride)
+            .enumerate()
+            .for_each(|(band_idx, band)| {
+                let y0 = band_idx * rows_per_band;
+                for (dy, row) in band.chunks_exact_mut(row_stride).enumerate() {
+                    f(y0 + dy, row);
+                }
+            });
+    }
 }
 
 /// CPU reference matching [`Frame::dual_kawase_blur`] tap-for-tap.
@@ -890,14 +941,14 @@ pub fn dual_kawase_blur_cpu(img: &Image, sigma: f32, repeat_edge: bool) -> Image
         let (sx, sy) = (sw as f32 / dw as f32, sh as f32 / dh as f32);
         let mut next = Image::new(dw, dh);
         let fast_bilinear = levels >= 2 && level == 0;
-        for y in 0..dh {
+        for_each_row_band(&mut next.px, dw, dh, |y, row| {
+            let v = (y as f32 + 0.5) * sy;
             for x in 0..dw {
                 let u = (x as f32 + 0.5) * sx;
-                let v = (y as f32 + 0.5) * sy;
-                let at = (y * dw + x) * 4;
+                let at = x * 4;
                 if fast_bilinear {
                     let s = sample_cpu(&cur, u, v, repeat_edge);
-                    next.px[at..at + 4].copy_from_slice(&s);
+                    row[at..at + 4].copy_from_slice(&s);
                 } else {
                     let c = sample_cpu(&cur, u, v, repeat_edge);
                     let d0 = sample_cpu(&cur, u - delta, v - delta, repeat_edge);
@@ -905,11 +956,11 @@ pub fn dual_kawase_blur_cpu(img: &Image, sigma: f32, repeat_edge: bool) -> Image
                     let d2 = sample_cpu(&cur, u - delta, v + delta, repeat_edge);
                     let d3 = sample_cpu(&cur, u + delta, v + delta, repeat_edge);
                     for k in 0..4 {
-                        next.px[at + k] = c[k] * 0.5 + (d0[k] + d1[k] + d2[k] + d3[k]) * 0.125;
+                        row[at + k] = c[k] * 0.5 + (d0[k] + d1[k] + d2[k] + d3[k]) * 0.125;
                     }
                 }
             }
-        }
+        });
         cur = next;
     }
     for level in (0..levels).rev() {
@@ -918,14 +969,14 @@ pub fn dual_kawase_blur_cpu(img: &Image, sigma: f32, repeat_edge: bool) -> Image
         let (sx, sy) = (sw as f32 / dw as f32, sh as f32 / dh as f32);
         let mut next = Image::new(dw, dh);
         let fast_bilinear = levels >= 2 && level == 0;
-        for y in 0..dh {
+        for_each_row_band(&mut next.px, dw, dh, |y, row| {
+            let v = (y as f32 + 0.5) * sy;
             for x in 0..dw {
                 let u = (x as f32 + 0.5) * sx;
-                let v = (y as f32 + 0.5) * sy;
-                let at = (y * dw + x) * 4;
+                let at = x * 4;
                 if fast_bilinear {
                     let s = sample_cpu(&cur, u, v, repeat_edge);
-                    next.px[at..at + 4].copy_from_slice(&s);
+                    row[at..at + 4].copy_from_slice(&s);
                 } else {
                     let a0 = sample_cpu(&cur, u - 2.0 * delta, v, repeat_edge);
                     let a1 = sample_cpu(&cur, u + 2.0 * delta, v, repeat_edge);
@@ -936,12 +987,12 @@ pub fn dual_kawase_blur_cpu(img: &Image, sigma: f32, repeat_edge: bool) -> Image
                     let d2 = sample_cpu(&cur, u - delta, v + delta, repeat_edge);
                     let d3 = sample_cpu(&cur, u + delta, v + delta, repeat_edge);
                     for k in 0..4 {
-                        next.px[at + k] = (a0[k] + a1[k] + a2[k] + a3[k]) * (1.0 / 12.0)
+                        row[at + k] = (a0[k] + a1[k] + a2[k] + a3[k]) * (1.0 / 12.0)
                             + (d0[k] + d1[k] + d2[k] + d3[k]) * (1.0 / 6.0);
                     }
                 }
             }
-        }
+        });
         cur = next;
     }
     cur
@@ -955,7 +1006,7 @@ pub fn convolve_low_rank_psf_cpu(img: &Image, psf: &LowRankPsf, repeat_edge: boo
     let ry = (psf.height / 2) as i32;
     let mut horiz = Image::new(w, h);
     for (sigma, u_vec, v_vec) in &psf.components {
-        for y in 0..h {
+        for_each_row_band(&mut horiz.px, w, h, |y, row| {
             for x in 0..w {
                 let mut acc = [0.0f32; 4];
                 for (k, &wt) in v_vec.iter().enumerate() {
@@ -966,11 +1017,11 @@ pub fn convolve_low_rank_psf_cpu(img: &Image, psf: &LowRankPsf, repeat_edge: boo
                         }
                     }
                 }
-                let at = (y * w + x) * 4;
-                horiz.px[at..at + 4].copy_from_slice(&acc);
+                let at = x * 4;
+                row[at..at + 4].copy_from_slice(&acc);
             }
-        }
-        for y in 0..h {
+        });
+        for_each_row_band(&mut out.px, w, h, |y, row| {
             for x in 0..w {
                 let mut acc = [0.0f32; 4];
                 for (k, &wt) in u_vec.iter().enumerate() {
@@ -981,12 +1032,12 @@ pub fn convolve_low_rank_psf_cpu(img: &Image, psf: &LowRankPsf, repeat_edge: boo
                         }
                     }
                 }
-                let at = (y * w + x) * 4;
+                let at = x * 4;
                 for c in 0..4 {
-                    out.px[at + c] += acc[c] * sigma;
+                    row[at + c] += acc[c] * sigma;
                 }
             }
-        }
+        });
     }
     out
 }
@@ -1041,28 +1092,32 @@ pub fn anamorphic_bloom_cpu(img: &Image, spec: BloomSpec) -> Image {
 
     // Stage 1: soft-knee linear HDR luminance extraction.
     let mut extracted = Image::new(w, h);
-    for (src_px, dst_px) in img
-        .px
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(extracted.px.as_chunks_mut::<4>().0.iter_mut())
-    {
-        if src_px[3] <= 1e-6 {
-            continue;
-        }
-        let inv_a = 1.0 / src_px[3];
-        let luma =
-            (0.2126 * src_px[0] * inv_a + 0.7152 * src_px[1] * inv_a + 0.0722 * src_px[2] * inv_a)
+    let full_row = w * 4;
+    for_each_row_band(&mut extracted.px, w, h, |y, dst_row| {
+        let src_row = &img.px[y * full_row..(y + 1) * full_row];
+        for (src_px, dst_px) in src_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+        {
+            if src_px[3] <= 1e-6 {
+                continue;
+            }
+            let inv_a = 1.0 / src_px[3];
+            let luma = (0.2126 * src_px[0] * inv_a
+                + 0.7152 * src_px[1] * inv_a
+                + 0.0722 * src_px[2] * inv_a)
                 .max(0.0);
-        let soft = (luma - threshold + knee).clamp(0.0, 2.0 * knee);
-        let contrib = (luma - threshold).max(0.0) + (soft * soft) / (4.0 * knee);
-        let scale = if luma > 1e-6 { contrib / luma } else { 0.0 };
-        dst_px[0] = src_px[0] * scale;
-        dst_px[1] = src_px[1] * scale;
-        dst_px[2] = src_px[2] * scale;
-        dst_px[3] = src_px[3] * scale.min(1.0);
-    }
+            let soft = (luma - threshold + knee).clamp(0.0, 2.0 * knee);
+            let contrib = (luma - threshold).max(0.0) + (soft * soft) / (4.0 * knee);
+            let scale = if luma > 1e-6 { contrib / luma } else { 0.0 };
+            dst_px[0] = src_px[0] * scale;
+            dst_px[1] = src_px[1] * scale;
+            dst_px[2] = src_px[2] * scale;
+            dst_px[3] = src_px[3] * scale.min(1.0);
+        }
+    });
 
     let karis_w = |c: [f32; 4]| -> f32 {
         let luma = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]).max(0.0);
@@ -1082,16 +1137,16 @@ pub fn anamorphic_bloom_cpu(img: &Image, spec: BloomSpec) -> Image {
         let (sx, sy) = (sw as f32 / dw as f32, sh as f32 / dh as f32);
         let mut next = Image::new(dw, dh);
         let use_karis = level == 0;
-        for y in 0..dh {
+        for_each_row_band(&mut next.px, dw, dh, |y, row| {
+            let v = (y as f32 + 0.5) * sy;
             for x in 0..dw {
                 let u = (x as f32 + 0.5) * sx;
-                let v = (y as f32 + 0.5) * sy;
                 let s0 = sample_cpu(src, u, v, false);
                 let s1 = sample_cpu(src, u - dx, v - dy, false);
                 let s2 = sample_cpu(src, u + dx, v - dy, false);
                 let s3 = sample_cpu(src, u - dx, v + dy, false);
                 let s4 = sample_cpu(src, u + dx, v + dy, false);
-                let at = (y * dw + x) * 4;
+                let at = x * 4;
                 if use_karis {
                     let w0 = 0.5 * karis_w(s0);
                     let w1 = 0.125 * karis_w(s1);
@@ -1100,27 +1155,30 @@ pub fn anamorphic_bloom_cpu(img: &Image, spec: BloomSpec) -> Image {
                     let w4 = 0.125 * karis_w(s4);
                     let inv = 1.0 / (w0 + w1 + w2 + w3 + w4).max(1e-6);
                     for k in 0..4 {
-                        next.px[at + k] =
+                        row[at + k] =
                             (s0[k] * w0 + s1[k] * w1 + s2[k] * w2 + s3[k] * w3 + s4[k] * w4) * inv;
                     }
                 } else {
                     for k in 0..4 {
-                        next.px[at + k] = s0[k] * 0.5 + (s1[k] + s2[k] + s3[k] + s4[k]) * 0.125;
+                        row[at + k] = s0[k] * 0.5 + (s1[k] + s2[k] + s3[k] + s4[k]) * 0.125;
                     }
                 }
             }
-        }
+        });
         mips.push(next);
     }
 
     let kawase_up_aniso =
-        |src: &Image, dw: usize, dh: usize, aux: Option<(&Image, f32)>| -> Image {
+        |src: &Image, dw: usize, dh: usize, prev: &Image, scatter: f32| -> Image {
             let (sx, sy) = (src.w as f32 / dw as f32, src.h as f32 / dh as f32);
             let mut next = Image::new(dw, dh);
-            for y in 0..dh {
+            let row_stride = dw * 4;
+            let inv_scale = 1.0 / (1.0 + scatter);
+            for_each_row_band(&mut next.px, dw, dh, |y, row| {
+                let v = (y as f32 + 0.5) * sy;
+                let prev_row = &prev.px[y * row_stride..(y + 1) * row_stride];
                 for x in 0..dw {
                     let u = (x as f32 + 0.5) * sx;
-                    let v = (y as f32 + 0.5) * sy;
                     let a0 = sample_cpu(src, u - 2.0 * dx, v, false);
                     let a1 = sample_cpu(src, u + 2.0 * dx, v, false);
                     let a2 = sample_cpu(src, u, v - 2.0 * dy, false);
@@ -1129,17 +1187,14 @@ pub fn anamorphic_bloom_cpu(img: &Image, spec: BloomSpec) -> Image {
                     let d1 = sample_cpu(src, u + dx, v - dy, false);
                     let d2 = sample_cpu(src, u - dx, v + dy, false);
                     let d3 = sample_cpu(src, u + dx, v + dy, false);
-                    let at = (y * dw + x) * 4;
+                    let at = x * 4;
                     for k in 0..4 {
-                        let mut acc = (a0[k] + a1[k] + a2[k] + a3[k]) * (1.0 / 12.0)
+                        let acc = (a0[k] + a1[k] + a2[k] + a3[k]) * (1.0 / 12.0)
                             + (d0[k] + d1[k] + d2[k] + d3[k]) * (1.0 / 6.0);
-                        if let Some((prev, s)) = aux {
-                            acc = (prev.px[at + k] + acc * s) / (1.0 + s);
-                        }
-                        next.px[at + k] = acc;
+                        row[at + k] = (prev_row[at + k] + acc * scatter) * inv_scale;
                     }
                 }
-            }
+            });
             next
         };
 
@@ -1147,27 +1202,51 @@ pub fn anamorphic_bloom_cpu(img: &Image, spec: BloomSpec) -> Image {
     let scatter = spec.scatter.clamp(0.0, 0.95);
     let mut cur = mips.pop().expect("levels >= 1");
     while let Some(down_lvl) = mips.pop() {
-        cur = kawase_up_aniso(&cur, down_lvl.w, down_lvl.h, Some((&down_lvl, scatter)));
+        cur = kawase_up_aniso(&cur, down_lvl.w, down_lvl.h, &down_lvl, scatter);
     }
-    let glow_full = kawase_up_aniso(&cur, w, h, None);
 
-    // Stage 5: tinted additive linear HDR combine.
-    let mut out = Image::new(w, h);
+    // Stage 5 (fused with final upsample to full resolution): avoids allocating a full-res
+    // intermediate `glow_full` buffer and eliminates an extra full-frame memory pass.
+    // Reuse `extracted`'s already-faulted full-resolution allocation for `out`!
+    let mut out = extracted;
+    let (sx, sy) = (cur.w as f32 / w as f32, cur.h as f32 / h as f32);
     let intensity = spec.intensity;
     let tint = spec.tint;
     let peak_tint = tint[0].max(tint[1]).max(tint[2]);
-    for ((base, glow), dst) in img
-        .px
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(glow_full.px.as_chunks::<4>().0.iter())
-        .zip(out.px.as_chunks_mut::<4>().0.iter_mut())
-    {
-        dst[0] = base[0] + glow[0] * intensity * tint[0];
-        dst[1] = base[1] + glow[1] * intensity * tint[1];
-        dst[2] = base[2] + glow[2] * intensity * tint[2];
-        dst[3] = (base[3] + glow[3] * intensity * peak_tint * (1.0 - base[3])).clamp(0.0, 1.0);
-    }
+    let gain = [
+        intensity * tint[0],
+        intensity * tint[1],
+        intensity * tint[2],
+        intensity * peak_tint,
+    ];
+    for_each_row_band(&mut out.px, w, h, |y, dst_row| {
+        let v = (y as f32 + 0.5) * sy;
+        let base_row = &img.px[y * full_row..(y + 1) * full_row];
+        for x in 0..w {
+            let u = (x as f32 + 0.5) * sx;
+            let a0 = sample_cpu(&cur, u - 2.0 * dx, v, false);
+            let a1 = sample_cpu(&cur, u + 2.0 * dx, v, false);
+            let a2 = sample_cpu(&cur, u, v - 2.0 * dy, false);
+            let a3 = sample_cpu(&cur, u, v + 2.0 * dy, false);
+            let d0 = sample_cpu(&cur, u - dx, v - dy, false);
+            let d1 = sample_cpu(&cur, u + dx, v - dy, false);
+            let d2 = sample_cpu(&cur, u - dx, v + dy, false);
+            let d3 = sample_cpu(&cur, u + dx, v + dy, false);
+            let at = x * 4;
+            let g0 = (a0[0] + a1[0] + a2[0] + a3[0]) * (1.0 / 12.0)
+                + (d0[0] + d1[0] + d2[0] + d3[0]) * (1.0 / 6.0);
+            let g1 = (a0[1] + a1[1] + a2[1] + a3[1]) * (1.0 / 12.0)
+                + (d0[1] + d1[1] + d2[1] + d3[1]) * (1.0 / 6.0);
+            let g2 = (a0[2] + a1[2] + a2[2] + a3[2]) * (1.0 / 12.0)
+                + (d0[2] + d1[2] + d2[2] + d3[2]) * (1.0 / 6.0);
+            let g3 = (a0[3] + a1[3] + a2[3] + a3[3]) * (1.0 / 12.0)
+                + (d0[3] + d1[3] + d2[3] + d3[3]) * (1.0 / 6.0);
+            dst_row[at] = base_row[at] + g0 * gain[0];
+            dst_row[at + 1] = base_row[at + 1] + g1 * gain[1];
+            dst_row[at + 2] = base_row[at + 2] + g2 * gain[2];
+            dst_row[at + 3] =
+                (base_row[at + 3] + g3 * gain[3] * (1.0 - base_row[at + 3])).clamp(0.0, 1.0);
+        }
+    });
     out
 }

@@ -37,6 +37,7 @@ impl Runtime {
         if let Err(error) = kerf_model::look::install_project_looks(directory) {
             notes.push(format!("the project's looks are not loaded: {error}"));
         }
+        kerf_engine::render::still::install_project_fonts(directory);
         let checkpoint = match load_checkpoint(directory)? {
             Loaded::Current(checkpoint) => Some(checkpoint),
             Loaded::Previous => {

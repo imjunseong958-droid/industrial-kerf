@@ -2692,27 +2692,94 @@ pub(in crate::draw) fn draw_gbuffer_bins(
 }
 
 /// Packed mipmapped RGB8 texture atlas attached to [`PackedMeshTris`] when any batched glTF mesh
-/// carries albedo textures. Single-glTF scenes share the cached `Arc<GpuTextureAtlas>` directly
-/// with zero CPU copy and GPU buffer reuse across frames.
-pub(in crate::draw) enum PackedRasterTextures {
-    Single(Arc<super::gltf::GpuTextureAtlas>),
-    Merged(Vec<u32>),
-}
+/// Packed mipmapped glTF albedo textures for a GPU mesh raster batch.
+///
+/// Both single-glTF scenes and multi-glTF scenes share a cached `Arc<GpuTextureAtlas>` with a
+/// stable non-zero `cache_key` for zero CPU copy and GPU buffer reuse across frames.
+pub(in crate::draw) struct PackedRasterTextures(Arc<super::gltf::GpuTextureAtlas>);
 
 impl PackedRasterTextures {
     pub fn words(&self) -> &[u32] {
-        match self {
-            Self::Single(atlas) => &atlas.words,
-            Self::Merged(words) => words,
-        }
+        &self.0.words
     }
 
     pub fn cache_key(&self) -> u64 {
-        match self {
-            Self::Single(atlas) => atlas.cache_key,
-            Self::Merged(_) => 0,
+        self.0.cache_key
+    }
+}
+
+type MergedAtlasEntry = (Vec<u64>, Arc<super::gltf::GpuTextureAtlas>, Vec<u32>);
+
+fn merged_gpu_atlas(
+    unique_atlases: &[Arc<super::gltf::GpuTextureAtlas>],
+) -> (Arc<super::gltf::GpuTextureAtlas>, Vec<u32>) {
+    const MAX_MERGED: usize = 16;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<MergedAtlasEntry>>> =
+        std::sync::OnceLock::new();
+
+    let all_keyed = unique_atlases.iter().all(|a| a.cache_key != 0);
+    let keys: Vec<u64> = unique_atlases.iter().map(|a| a.cache_key).collect();
+    if all_keyed {
+        let mut cache = CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = cache.iter().position(|(k, _, _)| k == &keys) {
+            let entry = cache.remove(pos);
+            let res = (entry.1.clone(), entry.2.clone());
+            cache.push(entry);
+            return res;
         }
     }
+
+    let total_meta_words: usize = unique_atlases.iter().map(|a| a.meta_words).sum();
+    let total_texel_words: usize = unique_atlases
+        .iter()
+        .map(|a| a.words.len() - a.meta_words)
+        .sum();
+    let mut merged = Vec::with_capacity(total_meta_words + total_texel_words);
+    let mut atlas_level_base = Vec::with_capacity(unique_atlases.len());
+    let mut running_meta = 0u32;
+    let mut running_texel = total_meta_words as u32;
+    for atlas in unique_atlases {
+        atlas_level_base.push(running_meta / 4);
+        let old_meta = atlas.meta_words as u32;
+        for entry in atlas.words[..atlas.meta_words].as_chunks::<4>().0 {
+            merged.push((entry[0] - old_meta) + running_texel);
+            merged.push(entry[1]);
+            merged.push(entry[2]);
+            merged.push(entry[3]);
+        }
+        running_meta += old_meta;
+        running_texel += (atlas.words.len() - atlas.meta_words) as u32;
+    }
+    for atlas in unique_atlases {
+        merged.extend_from_slice(&atlas.words[atlas.meta_words..]);
+    }
+    let cache_key = if all_keyed {
+        super::gltf::next_atlas_cache_key()
+    } else {
+        0
+    };
+    let atlas = Arc::new(super::gltf::GpuTextureAtlas {
+        first_levels: Vec::new(),
+        meta_words: total_meta_words,
+        words: merged,
+        cache_key,
+    });
+    if all_keyed {
+        let mut cache = CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !cache.iter().any(|(k, _, _)| k == &keys) {
+            cache.push((keys, atlas.clone(), atlas_level_base.clone()));
+            if cache.len() > MAX_MERGED {
+                cache.remove(0);
+            }
+        }
+    }
+    (atlas, atlas_level_base)
 }
 
 /// Projected 3D triangles packed for lock-free GPU 16×16 tile binning (`kerf_gpu::depth::bin_meshes`).
@@ -2822,38 +2889,15 @@ pub(in crate::draw) fn pack_gpu_tris(
             spec_atlas_idx[i] = Some(pos);
         }
     }
-    let mut atlas_level_base: Vec<u32> = Vec::with_capacity(unique_atlases.len());
-    let textures = match unique_atlases.len() {
-        0 => None,
-        1 => {
-            atlas_level_base.push(0);
-            Some(PackedRasterTextures::Single(unique_atlases[0].clone()))
-        }
+    let (textures, atlas_level_base) = match unique_atlases.len() {
+        0 => (None, Vec::new()),
+        1 => (
+            Some(PackedRasterTextures(unique_atlases[0].clone())),
+            vec![0],
+        ),
         _ => {
-            let total_meta_words: usize = unique_atlases.iter().map(|a| a.meta_words).sum();
-            let total_texel_words: usize = unique_atlases
-                .iter()
-                .map(|a| a.words.len() - a.meta_words)
-                .sum();
-            let mut merged = Vec::with_capacity(total_meta_words + total_texel_words);
-            let mut running_meta = 0u32;
-            let mut running_texel = total_meta_words as u32;
-            for atlas in &unique_atlases {
-                atlas_level_base.push(running_meta / 4);
-                let old_meta = atlas.meta_words as u32;
-                for entry in atlas.words[..atlas.meta_words].as_chunks::<4>().0 {
-                    merged.push((entry[0] - old_meta) + running_texel);
-                    merged.push(entry[1]);
-                    merged.push(entry[2]);
-                    merged.push(entry[3]);
-                }
-                running_meta += old_meta;
-                running_texel += (atlas.words.len() - atlas.meta_words) as u32;
-            }
-            for atlas in &unique_atlases {
-                merged.extend_from_slice(&atlas.words[atlas.meta_words..]);
-            }
-            Some(PackedRasterTextures::Merged(merged))
+            let (merged, bases) = merged_gpu_atlas(&unique_atlases);
+            (Some(PackedRasterTextures(merged)), bases)
         }
     };
 

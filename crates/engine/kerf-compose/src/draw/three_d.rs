@@ -547,19 +547,61 @@ impl Scene {
             fov: read("fov", DEFAULT_FOV),
         };
         let cam_rig = camera.and_then(rigged);
-        // A camera with `geodesic=true` interpolates its 6-DOF pose along shortest SE(3) geodesics
-        // between keyframe timestamps, eliminating Euler gimbal wobble; default stays Euler.
-        let seen_by = camera
-            .and_then(|clip| {
-                geodesic_camera(clip, def, at, (width, height), lens.fov, cam_rig.as_ref())
-            })
-            .unwrap_or_else(|| Camera::of(&lens, (width, height), cam_rig.as_ref()));
-        let (eye, forward) = (seen_by.eye, seen_by.forward);
         let simulated = sequence
             .physics
             .as_ref()
             .and_then(|world| world.lock().ok().map(|mut w| w.sample(at)))
             .unwrap_or_default();
+        let look_at = camera
+            .and_then(|clip| generated(def, clip, "look_at", at))
+            .and_then(|value| match value {
+                Value::Text(id) if !id.trim().is_empty() => Some(id.trim().to_owned()),
+                _ => None,
+            });
+        // A camera with `geodesic=true` interpolates its 6-DOF pose along shortest SE(3) geodesics
+        // between keyframe timestamps, eliminating Euler gimbal wobble; default stays Euler.
+        let mut seen_by = camera
+            .and_then(|clip| {
+                geodesic_camera(clip, def, at, (width, height), lens.fov, cam_rig.as_ref())
+            })
+            .unwrap_or_else(|| Camera::of(&lens, (width, height), cam_rig.as_ref()));
+        if let Some(target_id) = look_at {
+            // Prefer the target clip currently showing at `showing`, falling back to any clip
+            // with that id in the sequence so `look_at` keeps tracking across clip boundaries.
+            let target_clip = sequence
+                .tracks
+                .iter()
+                .flat_map(|track| &track.shown)
+                .find(|shown| shown.shows(showing) && shown.plan.clip.id.as_str() == target_id)
+                .or_else(|| {
+                    sequence
+                        .tracks
+                        .iter()
+                        .flat_map(|track| &track.shown)
+                        .find(|shown| shown.plan.clip.id.as_str() == target_id)
+                })
+                .map(|shown| &shown.plan.clip);
+            if let Some(target_clip) = target_clip {
+                let target_world = if let Some(&(pose, _)) = simulated.get(&target_clip.id) {
+                    times(pose.trans, height)
+                } else {
+                    let target_own = |name: &str| {
+                        number(&param(target_clip, name).value_at(target_clip.time_at(at)))
+                    };
+                    let local = [
+                        target_own("x") * width,
+                        target_own("y") * height,
+                        target_own("z") * height,
+                    ];
+                    match rigged(target_clip) {
+                        Some(r) => r.point(local),
+                        None => local,
+                    }
+                };
+                seen_by = seen_by.aimed(target_world, lens.pan, lens.tilt, lens.roll);
+            }
+        }
+        let (eye, forward) = (seen_by.eye, seen_by.forward);
         // Every clip in depth that shows, on a track that shows or not: an effect may read a
         // hidden one. What is on one parent goes where it takes all of it, worked out once.
         let mut taken: HashMap<&Id, Option<Affine3>> = HashMap::new();

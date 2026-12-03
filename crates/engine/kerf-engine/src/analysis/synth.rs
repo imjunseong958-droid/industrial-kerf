@@ -40,6 +40,10 @@ pub struct TriPart {
     /// Optional skinning attributes (`joints`, `weights`) matching `positions.len()`.
     pub joints: Option<Vec<[u16; 4]>>,
     pub weights: Option<Vec<[f32; 4]>>,
+    /// Optional skeleton joint index this rigid part is attached under as a child node.
+    pub attached_joint: Option<usize>,
+    /// Whether this part starts hidden (`scale = [0, 0, 0]`) until revealed by animation `visible`.
+    pub hidden: bool,
 }
 
 /// One node in an exported glTF skeleton hierarchy.
@@ -62,6 +66,10 @@ pub struct RigKeyframe {
     pub root_translation: Option<[f32; 3]>,
     /// Map from joint index to local quaternion `[x, y, z, w]`.
     pub rotations: BTreeMap<usize, [f32; 4]>,
+    /// Optional per-part visibility toggles (`true` => scale `[1,1,1]`, `false` => `[0,0,0]`).
+    pub visible: BTreeMap<String, bool>,
+    /// Use `STEP` interpolation instead of `LINEAR` for crisp beat-locked pose snaps.
+    pub step: bool,
 }
 
 /// Complete compiled procedural scene ready for GLB serialization or in-memory adjoint fitting.
@@ -70,6 +78,8 @@ pub struct CompiledScene {
     pub parts: Vec<TriPart>,
     pub joints: Vec<RigJoint>,
     pub keyframes: Vec<RigKeyframe>,
+    /// Additional named glTF animations (`"Solo"`, `"Finale"`, ...) beyond `"Action"`.
+    pub animations: BTreeMap<String, Vec<RigKeyframe>>,
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
 }
@@ -92,7 +102,26 @@ impl CompiledScene {
     }
 
     pub fn animation_seconds(&self) -> f64 {
-        self.keyframes.last().map_or(0.0, |k| f64::from(k.time))
+        let main = self.keyframes.last().map_or(0.0, |k| f64::from(k.time));
+        let extra = self
+            .animations
+            .values()
+            .filter_map(|kfs| kfs.last().map(|k| f64::from(k.time)))
+            .fold(0.0_f64, f64::max);
+        main.max(extra)
+    }
+
+    pub fn animation_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if self.keyframes.len() >= 2 {
+            names.push("Action".to_owned());
+        }
+        for (name, kfs) in &self.animations {
+            if kfs.len() >= 2 {
+                names.push(name.clone());
+            }
+        }
+        names
     }
 
     /// Check whether every mesh edge is shared by exactly two triangles (watertight closed surface).
@@ -247,7 +276,7 @@ pub struct LoftSection {
 }
 
 /// One keyframe for a synthesized articulated humanoid or universal skeleton rig.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HumanoidKeyframeSpec {
     pub time: f64,
@@ -260,6 +289,13 @@ pub struct HumanoidKeyframeSpec {
     /// Per-joint Euler XYZ rotation overrides in degrees.
     #[serde(default)]
     pub pose: BTreeMap<String, [f64; 3]>,
+    /// Optional glTF sampler interpolation: `"linear"` (default) or `"step"` (instant beat snaps).
+    #[serde(default)]
+    pub interpolation: Option<String>,
+    /// Optional per-part visibility toggles (`{"face_shocked": true, "face_smile": false}`)
+    /// compiled as `STEP` `scale` channels on each named part's mesh node.
+    #[serde(default)]
+    pub visible: BTreeMap<String, bool>,
 }
 
 fn default_dof_min() -> f64 {
@@ -438,6 +474,13 @@ pub enum PartShape {
         /// Optional keyframed animation exported as glTF `animations[0]` (`"Action"`).
         #[serde(default)]
         keyframes: Vec<HumanoidKeyframeSpec>,
+        /// Optional per-region or per-joint hex colors (`head`, `skin`, `torso`, `arms`, `legs`,
+        /// `hands`, `feet`, or any joint name) splitting the rig into multi-material skinned parts.
+        #[serde(default)]
+        colors: BTreeMap<String, String>,
+        /// Optional additional named animations (`"Solo"`, `"Finale"`, ...).
+        #[serde(default)]
+        animations: BTreeMap<String, Vec<HumanoidKeyframeSpec>>,
     },
     /// Universal hierarchical articulated skeleton (`quadruped`, `arm`, or custom `bones` tree).
     Skeleton {
@@ -462,6 +505,9 @@ pub enum PartShape {
         /// Optional keyframed animation exported as glTF `animations[0]` (`"Action"`).
         #[serde(default)]
         keyframes: Vec<HumanoidKeyframeSpec>,
+        /// Optional additional named animations (`"Solo"`, `"Finale"`, ...).
+        #[serde(default)]
+        animations: BTreeMap<String, Vec<HumanoidKeyframeSpec>>,
     },
 }
 
@@ -488,6 +534,14 @@ pub struct SynthPartSpec {
     /// Optional gauge-invariant contact placement (`on` / `against`).
     #[serde(default)]
     pub contact: Option<ContactConstraint>,
+    /// Optional skeleton joint name (`"head"`, `"pelvis"`, `"hand_r"`, ...) attaching this rigid
+    /// part as a child node of that animated bone so hair, clothing, and props move with the rig.
+    /// When `parent` and `contact` are absent, `pos` is interpreted relative to the bone's origin.
+    #[serde(default)]
+    pub bone: Option<String>,
+    /// Whether this part starts hidden (`scale = [0, 0, 0]`) for expression/prop `visible` swaps.
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 fn default_one3() -> [f64; 3] {
@@ -519,6 +573,7 @@ pub struct SynthReport {
     pub closed: bool,
     pub size: [f64; 3],
     pub animation_seconds: f64,
+    pub animations: Vec<String>,
     pub bytes: usize,
 }
 
@@ -754,6 +809,8 @@ impl MeshBuf {
             indices: self.indices,
             joints: skinned.then_some(self.joints),
             weights: skinned.then_some(self.weights),
+            attached_joint: None,
+            hidden: false,
         }
     }
 }
@@ -2049,6 +2106,153 @@ fn append_skinned_ellipsoid(
     }
 }
 
+fn compile_humanoid_keyframes(
+    keyframes_spec: &[HumanoidKeyframeSpec],
+    rest_pose: &BTreeMap<String, [f64; 3]>,
+    base_root_t: [f32; 3],
+    transform: &Trs,
+) -> Vec<RigKeyframe> {
+    let mut keyframes = Vec::new();
+    if keyframes_spec.is_empty() {
+        return keyframes;
+    }
+    let mut sorted: Vec<&HumanoidKeyframeSpec> = keyframes_spec.iter().collect();
+    sorted.sort_by(|a, b| a.time.total_cmp(&b.time));
+    for kf in sorted {
+        let mut kpose = kf
+            .preset
+            .as_deref()
+            .map(humanoid_preset_pose)
+            .unwrap_or_default();
+        for (k, v) in &kf.pose {
+            kpose.insert(k.to_ascii_lowercase(), *v);
+        }
+        let mut rotations = BTreeMap::new();
+        for (idx, &name) in HUMANOID_JOINTS.iter().enumerate() {
+            let q = kpose
+                .get(name)
+                .or_else(|| rest_pose.get(name))
+                .map_or([0.0, 0.0, 0.0, 1.0], |&deg| euler_deg_to_quat(deg));
+            let fq = if idx == 0 {
+                quat_mul(transform.q, q)
+            } else {
+                q
+            };
+            rotations.insert(
+                idx,
+                [fq[0] as f32, fq[1] as f32, fq[2] as f32, fq[3] as f32],
+            );
+        }
+        let root_translation = kf.root_pos.map(|rp| {
+            [
+                base_root_t[0] + rp[0] as f32,
+                base_root_t[1] + rp[1] as f32,
+                base_root_t[2] + rp[2] as f32,
+            ]
+        });
+        let step = kf
+            .interpolation
+            .as_deref()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("step"));
+        keyframes.push(RigKeyframe {
+            time: kf.time.max(0.0) as f32,
+            root_translation,
+            rotations,
+            visible: kf.visible.clone(),
+            step,
+        });
+    }
+    keyframes
+}
+
+/// Resolve a humanoid joint's semantic color from `colors` (checking joint name, then region
+/// aliases `"head"`/`"skin"`, `"torso"`, `"arms"`, `"hands"`, `"legs"`, `"feet"`, then fallback).
+fn humanoid_joint_color(
+    joint_idx: u16,
+    colors: &BTreeMap<String, String>,
+    fallback: [f32; 3],
+) -> (&'static str, [f32; 3]) {
+    let name = HUMANOID_JOINTS
+        .get(joint_idx as usize)
+        .copied()
+        .unwrap_or("body");
+    let region: &[&str] = match joint_idx {
+        0..=2 => &["torso", "body"],
+        3 | 4 => &["head", "skin"],
+        5 | 6 | 8 | 9 => &["arms", "sleeves", "torso"],
+        7 | 10 => &["hands", "skin"],
+        11 | 12 | 14 | 15 => &["legs"],
+        13 | 16 => &["feet", "shoes"],
+        _ => &["body"],
+    };
+    let lookup = |key: &str| {
+        colors
+            .iter()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+            .map(|(_, v)| parse_hex_color(Some(v.as_str())))
+    };
+    if let Some(c) = lookup(name) {
+        return (name, c);
+    }
+    for &alias in region {
+        if let Some(c) = lookup(alias) {
+            return (alias, c);
+        }
+    }
+    ("body", fallback)
+}
+
+/// Split a skinned humanoid [`MeshBuf`] into multi-material skinned [`TriPart`]s by region color.
+fn split_humanoid_by_region_colors(
+    base_name: &str,
+    buf: MeshBuf,
+    colors: &BTreeMap<String, String>,
+    fallback: [f32; 3],
+) -> Vec<TriPart> {
+    if colors.is_empty() || !buf.skinned || buf.joints.len() != buf.positions.len() {
+        return vec![buf.into_part(base_name.to_owned(), fallback)];
+    }
+    let mut groups: BTreeMap<&'static str, ([f32; 3], Vec<[u32; 3]>)> = BTreeMap::new();
+    for &tri in &buf.indices {
+        let j0 = buf.joints[tri[0] as usize][0];
+        let (tag, col) = humanoid_joint_color(j0, colors, fallback);
+        groups
+            .entry(tag)
+            .or_insert_with(|| (col, Vec::new()))
+            .1
+            .push(tri);
+    }
+    let mut parts = Vec::with_capacity(groups.len());
+    for (tag, (col, tris)) in groups {
+        let mut remap: HashMap<u32, u32> = HashMap::new();
+        let mut sub = MeshBuf::new(true);
+        for tri in tris {
+            let mut mapped = [0u32; 3];
+            for (k, v_idx) in tri.into_iter().enumerate() {
+                let new_i = *remap.entry(v_idx).or_insert_with(|| {
+                    let i = sub.positions.len() as u32;
+                    sub.positions.push(buf.positions[v_idx as usize]);
+                    sub.normals.push(buf.normals[v_idx as usize]);
+                    sub.joints.push(buf.joints[v_idx as usize]);
+                    sub.weights.push(buf.weights[v_idx as usize]);
+                    i
+                });
+                mapped[k] = new_i;
+            }
+            sub.indices.push(mapped);
+        }
+        parts.push(sub.into_part(format!("{base_name}_{tag}"), col));
+    }
+    parts
+}
+
+type RigBuildOutput = (
+    MeshBuf,
+    Vec<RigJoint>,
+    Vec<RigKeyframe>,
+    BTreeMap<String, Vec<RigKeyframe>>,
+);
+
 /// Build a full 17-joint skinned articulated humanoid rig with rest pose + optional keyframed animation.
 fn build_humanoid_rig(
     height: f64,
@@ -2056,8 +2260,9 @@ fn build_humanoid_rig(
     preset: Option<&str>,
     pose_overrides: &BTreeMap<String, [f64; 3]>,
     keyframes_spec: &[HumanoidKeyframeSpec],
+    animations_spec: &BTreeMap<String, Vec<HumanoidKeyframeSpec>>,
     transform: &Trs,
-) -> (MeshBuf, Vec<RigJoint>, Vec<RigKeyframe>) {
+) -> RigBuildOutput {
     let h = height.clamp(0.2, 10.0);
     let b = build.clamp(0.6, 1.8);
 
@@ -2225,52 +2430,17 @@ fn build_humanoid_rig(
     }
 
     // Compile keyframed animations if provided.
-    let mut keyframes = Vec::new();
-    if !keyframes_spec.is_empty() {
-        let mut sorted: Vec<&HumanoidKeyframeSpec> = keyframes_spec.iter().collect();
-        sorted.sort_by(|a, b| a.time.total_cmp(&b.time));
-        for kf in sorted {
-            let mut kpose = kf
-                .preset
-                .as_deref()
-                .map(humanoid_preset_pose)
-                .unwrap_or_default();
-            for (k, v) in &kf.pose {
-                kpose.insert(k.to_ascii_lowercase(), *v);
-            }
-            let mut rotations = BTreeMap::new();
-            for (idx, &name) in HUMANOID_JOINTS.iter().enumerate() {
-                let q = kpose
-                    .get(name)
-                    .or_else(|| rest_pose.get(name))
-                    .map_or([0.0, 0.0, 0.0, 1.0], |&deg| euler_deg_to_quat(deg));
-                let fq = if idx == 0 {
-                    quat_mul(transform.q, q)
-                } else {
-                    q
-                };
-                rotations.insert(
-                    idx,
-                    [fq[0] as f32, fq[1] as f32, fq[2] as f32, fq[3] as f32],
-                );
-            }
-            let root_translation = kf.root_pos.map(|rp| {
-                let base = joints[0].translation;
-                [
-                    base[0] + rp[0] as f32,
-                    base[1] + rp[1] as f32,
-                    base[2] + rp[2] as f32,
-                ]
-            });
-            keyframes.push(RigKeyframe {
-                time: kf.time.max(0.0) as f32,
-                root_translation,
-                rotations,
-            });
+    let base_root_t = joints[0].translation;
+    let keyframes = compile_humanoid_keyframes(keyframes_spec, &rest_pose, base_root_t, transform);
+    let mut animations = BTreeMap::new();
+    for (anim_name, kfs) in animations_spec {
+        let compiled = compile_humanoid_keyframes(kfs, &rest_pose, base_root_t, transform);
+        if compiled.len() >= 2 {
+            animations.insert(anim_name.clone(), compiled);
         }
     }
 
-    (m, joints, keyframes)
+    (m, joints, keyframes, animations)
 }
 
 // ---------------------------------------------------------------------------
@@ -2744,14 +2914,75 @@ struct SkeletonRigArgs<'a> {
     custom_bones: &'a [SkeletonBoneSpec],
     pose_overrides: &'a BTreeMap<String, [f64; 3]>,
     keyframes_spec: &'a [HumanoidKeyframeSpec],
+    animations_spec: &'a BTreeMap<String, Vec<HumanoidKeyframeSpec>>,
     transform: &'a Trs,
+}
+
+fn compile_skeleton_keyframes(
+    keyframes_spec: &[HumanoidKeyframeSpec],
+    template: Option<&str>,
+    bones: &[SkeletonBoneSpec],
+    rest_pose: &BTreeMap<String, [f64; 3]>,
+    base_root_t: [f32; 3],
+    transform: &Trs,
+) -> Vec<RigKeyframe> {
+    let mut keyframes = Vec::new();
+    if keyframes_spec.is_empty() {
+        return keyframes;
+    }
+    let mut sorted: Vec<&HumanoidKeyframeSpec> = keyframes_spec.iter().collect();
+    sorted.sort_by(|a, b| a.time.total_cmp(&b.time));
+    for kf in sorted {
+        let mut kpose = kf
+            .preset
+            .as_deref()
+            .map(|pr| skeleton_preset_pose(template, pr))
+            .unwrap_or_default();
+        for (k, v) in &kf.pose {
+            kpose.insert(k.trim().to_ascii_lowercase(), *v);
+        }
+        let mut rotations = BTreeMap::new();
+        for (idx, b) in bones.iter().enumerate() {
+            let key = b.name.trim().to_ascii_lowercase();
+            let q = kpose
+                .get(&key)
+                .or_else(|| rest_pose.get(&key))
+                .map_or([0.0, 0.0, 0.0, 1.0], |&deg| euler_deg_to_quat(deg));
+            let fq = if idx == 0 {
+                quat_mul(transform.q, q)
+            } else {
+                q
+            };
+            rotations.insert(
+                idx,
+                [fq[0] as f32, fq[1] as f32, fq[2] as f32, fq[3] as f32],
+            );
+        }
+        let root_translation = kf.root_pos.map(|rp| {
+            [
+                base_root_t[0] + rp[0] as f32,
+                base_root_t[1] + rp[1] as f32,
+                base_root_t[2] + rp[2] as f32,
+            ]
+        });
+        let step = kf
+            .interpolation
+            .as_deref()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("step"));
+        keyframes.push(RigKeyframe {
+            time: kf.time.max(0.0) as f32,
+            root_translation,
+            rotations,
+            visible: kf.visible.clone(),
+            step,
+        });
+    }
+    keyframes
 }
 
 /// Build an arbitrary hierarchical skinned articulated skeleton (`PartShape::Skeleton`) with rest
 /// pose + optional keyframed `"Action"` animation for glTF 2.0 export.
-fn build_skeleton_rig(
-    args: &SkeletonRigArgs<'_>,
-) -> Result<(MeshBuf, Vec<RigJoint>, Vec<RigKeyframe>)> {
+fn build_skeleton_rig(args: &SkeletonRigArgs<'_>) -> Result<RigBuildOutput> {
     let SkeletonRigArgs {
         template,
         size,
@@ -2760,6 +2991,7 @@ fn build_skeleton_rig(
         custom_bones,
         pose_overrides,
         keyframes_spec,
+        animations_spec: _,
         transform,
     } = *args;
     let bones = resolve_skeleton_bones(template, size, build, custom_bones)?;
@@ -2935,53 +3167,25 @@ fn build_skeleton_rig(
         }
     }
 
-    let mut keyframes = Vec::new();
-    if !keyframes_spec.is_empty() {
-        let mut sorted: Vec<&HumanoidKeyframeSpec> = keyframes_spec.iter().collect();
-        sorted.sort_by(|a, b| a.time.total_cmp(&b.time));
-        for kf in sorted {
-            let mut kpose = kf
-                .preset
-                .as_deref()
-                .map(|pr| skeleton_preset_pose(template, pr))
-                .unwrap_or_default();
-            for (k, v) in &kf.pose {
-                kpose.insert(k.trim().to_ascii_lowercase(), *v);
-            }
-            let mut rotations = BTreeMap::new();
-            for (idx, b) in bones.iter().enumerate() {
-                let key = b.name.trim().to_ascii_lowercase();
-                let q = kpose
-                    .get(&key)
-                    .or_else(|| rest_pose.get(&key))
-                    .map_or([0.0, 0.0, 0.0, 1.0], |&deg| euler_deg_to_quat(deg));
-                let fq = if idx == 0 {
-                    quat_mul(transform.q, q)
-                } else {
-                    q
-                };
-                rotations.insert(
-                    idx,
-                    [fq[0] as f32, fq[1] as f32, fq[2] as f32, fq[3] as f32],
-                );
-            }
-            let root_translation = kf.root_pos.map(|rp| {
-                let base = joints[0].translation;
-                [
-                    base[0] + rp[0] as f32,
-                    base[1] + rp[1] as f32,
-                    base[2] + rp[2] as f32,
-                ]
-            });
-            keyframes.push(RigKeyframe {
-                time: kf.time.max(0.0) as f32,
-                root_translation,
-                rotations,
-            });
+    let base_root_t = joints[0].translation;
+    let keyframes = compile_skeleton_keyframes(
+        keyframes_spec,
+        template,
+        &bones,
+        &rest_pose,
+        base_root_t,
+        transform,
+    );
+    let mut animations = BTreeMap::new();
+    for (anim_name, kfs) in args.animations_spec {
+        let compiled =
+            compile_skeleton_keyframes(kfs, template, &bones, &rest_pose, base_root_t, transform);
+        if compiled.len() >= 2 {
+            animations.insert(anim_name.clone(), compiled);
         }
     }
 
-    Ok((m, joints, keyframes))
+    Ok((m, joints, keyframes, animations))
 }
 
 // ---------------------------------------------------------------------------
@@ -3038,10 +3242,27 @@ pub fn compile_scene(spec: &SynthSceneSpec) -> Result<CompiledScene> {
         }
     }
 
-    // Topological sort respecting `parent` and `contact.on` / `contact.against`.
+    // Topological sort respecting `parent`, `contact.on` / `contact.against`, and `bone` (rig first).
+    let rig_part_idx = spec.parts.iter().position(|p| {
+        matches!(
+            p.shape,
+            PartShape::Humanoid { .. } | PartShape::Skeleton { .. }
+        )
+    });
     let n = spec.parts.len();
     let mut deps: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (i, part) in spec.parts.iter().enumerate() {
+        if part.bone.is_some() {
+            let Some(ri) = rig_part_idx else {
+                return Err(EngineError::msg(format!(
+                    "part `{}` specifies `bone`, but the scene has no `humanoid` or `skeleton` rig",
+                    part.name
+                )));
+            };
+            if ri != i {
+                deps[i].push(ri);
+            }
+        }
         if let Some(ref p) = part.parent {
             let &pi = by_name
                 .get(p.as_str())
@@ -3091,16 +3312,52 @@ pub fn compile_scene(spec: &SynthSceneSpec) -> Result<CompiledScene> {
     let mut compiled_parts: Vec<TriPart> = Vec::with_capacity(n);
     let mut rig_joints: Vec<RigJoint> = Vec::new();
     let mut rig_keyframes: Vec<RigKeyframe> = Vec::new();
+    let mut rig_animations: BTreeMap<String, Vec<RigKeyframe>> = BTreeMap::new();
     let mut total_tris = 0usize;
 
     for idx in order {
         let pspec = &spec.parts[idx];
+        let attached_joint = match pspec.bone.as_deref() {
+            Some(bone_name) => {
+                let needle = bone_name.trim().to_ascii_lowercase();
+                let found = rig_joints
+                    .iter()
+                    .position(|j| j.name.trim().to_ascii_lowercase() == needle);
+                let Some(j_idx) = found else {
+                    let valid: Vec<&str> = rig_joints.iter().map(|j| j.name.as_str()).collect();
+                    return Err(EngineError::msg(format!(
+                        "part `{}` references unknown bone `{bone_name}` (valid bones: {})",
+                        pspec.name,
+                        valid.join(", ")
+                    )));
+                };
+                Some(j_idx)
+            }
+            None => None,
+        };
         let local_trs = Trs::from_spec(pspec.pos, pspec.rot, pspec.scale);
         let mut trs = match pspec.parent.as_deref().and_then(|p| by_name.get(p)) {
             Some(&pi) => world_trs[pi].unwrap().compose(&local_trs),
-            None => local_trs,
+            None => {
+                if let Some(j_idx) = attached_joint
+                    && pspec.contact.is_none()
+                {
+                    let bp = rig_joints[j_idx].world_bind_pos;
+                    Trs {
+                        t: v_add(
+                            [f64::from(bp[0]), f64::from(bp[1]), f64::from(bp[2])],
+                            local_trs.t,
+                        ),
+                        q: local_trs.q,
+                        s: local_trs.s,
+                    }
+                } else {
+                    local_trs
+                }
+            }
         };
         let color = parse_hex_color(pspec.color.as_deref());
+        let mut humanoid_colors: Option<&BTreeMap<String, String>> = None;
 
         let mut buf = match &pspec.shape {
             PartShape::Box { size, bevel } => gen_box(*size, *bevel)?,
@@ -3186,22 +3443,29 @@ pub fn compile_scene(spec: &SynthSceneSpec) -> Result<CompiledScene> {
                 preset,
                 pose,
                 keyframes,
+                colors,
+                animations,
             } => {
                 if !rig_joints.is_empty() {
                     return Err(EngineError::msg(
                         "a single synth `.glb` supports at most one articulated rig; synthesize multiple actors as separate `.glb` files",
                     ));
                 }
-                let (hbuf, joints, kfs) = build_humanoid_rig(
+                let (hbuf, joints, kfs, anims) = build_humanoid_rig(
                     height.unwrap_or(1.75),
                     build.unwrap_or(1.0),
                     preset.as_deref(),
                     pose,
                     keyframes,
+                    animations,
                     &trs,
                 );
                 rig_joints = joints;
                 rig_keyframes = kfs;
+                rig_animations = anims;
+                if !colors.is_empty() {
+                    humanoid_colors = Some(colors);
+                }
                 hbuf
             }
             PartShape::Skeleton {
@@ -3212,13 +3476,14 @@ pub fn compile_scene(spec: &SynthSceneSpec) -> Result<CompiledScene> {
                 bones,
                 pose,
                 keyframes,
+                animations,
             } => {
                 if !rig_joints.is_empty() {
                     return Err(EngineError::msg(
                         "a single synth `.glb` supports at most one articulated rig; synthesize multiple actors as separate `.glb` files",
                     ));
                 }
-                let (sbuf, joints, kfs) = build_skeleton_rig(&SkeletonRigArgs {
+                let (sbuf, joints, kfs, anims) = build_skeleton_rig(&SkeletonRigArgs {
                     template: template.as_deref(),
                     size: size.unwrap_or(1.0),
                     build: build.unwrap_or(1.0),
@@ -3226,10 +3491,12 @@ pub fn compile_scene(spec: &SynthSceneSpec) -> Result<CompiledScene> {
                     custom_bones: bones,
                     pose_overrides: pose,
                     keyframes_spec: keyframes,
+                    animations_spec: animations,
                     transform: &trs,
                 })?;
                 rig_joints = joints;
                 rig_keyframes = kfs;
+                rig_animations = anims;
                 sbuf
             }
         };
@@ -3301,7 +3568,10 @@ pub fn compile_scene(spec: &SynthSceneSpec) -> Result<CompiledScene> {
                         j.world_bind_pos[1] += shift[1] as f32;
                         j.world_bind_pos[2] += shift[2] as f32;
                     }
-                    for kf in &mut rig_keyframes {
+                    for kf in rig_keyframes
+                        .iter_mut()
+                        .chain(rig_animations.values_mut().flatten())
+                    {
                         if let Some(rt) = &mut kf.root_translation {
                             rt[0] += shift[0] as f32;
                             rt[1] += shift[1] as f32;
@@ -3323,7 +3593,17 @@ pub fn compile_scene(spec: &SynthSceneSpec) -> Result<CompiledScene> {
         let bnd = part_bounds(&buf.positions);
         world_trs[idx] = Some(trs);
         world_bounds[idx] = Some(bnd);
-        compiled_parts.push(buf.into_part(pspec.name.clone(), color));
+        if let Some(colors) = humanoid_colors {
+            for mut sub in split_humanoid_by_region_colors(&pspec.name, buf, colors, color) {
+                sub.hidden = pspec.hidden;
+                compiled_parts.push(sub);
+            }
+        } else {
+            let mut part = buf.into_part(pspec.name.clone(), color);
+            part.attached_joint = attached_joint;
+            part.hidden = pspec.hidden;
+            compiled_parts.push(part);
+        }
     }
 
     // Compute overall bounds and optionally ground base to y = 0 / center XZ.
@@ -3361,7 +3641,10 @@ pub fn compile_scene(spec: &SynthSceneSpec) -> Result<CompiledScene> {
             j.world_bind_pos[1] += global_shift[1] as f32;
             j.world_bind_pos[2] += global_shift[2] as f32;
         }
-        for kf in &mut rig_keyframes {
+        for kf in rig_keyframes
+            .iter_mut()
+            .chain(rig_animations.values_mut().flatten())
+        {
             if let Some(rt) = &mut kf.root_translation {
                 rt[0] += global_shift[0] as f32;
                 rt[1] += global_shift[1] as f32;
@@ -3376,6 +3659,7 @@ pub fn compile_scene(spec: &SynthSceneSpec) -> Result<CompiledScene> {
         parts: compiled_parts,
         joints: rig_joints,
         keyframes: rig_keyframes,
+        animations: rig_animations,
         bounds_min: lo,
         bounds_max: hi,
     })
@@ -3604,6 +3888,8 @@ pub fn encode_glb(scene: &CompiledScene) -> Result<Vec<u8>> {
     }
 
     // Mesh nodes (one mesh per part for clean per-part material coloring and structure).
+    // Track part name -> node index so keyframed `visible` toggles can target any part node.
+    let mut part_nodes: HashMap<String, (usize, bool)> = HashMap::new();
     for part in &scene.parts {
         if part.positions.is_empty() || part.indices.is_empty() {
             continue;
@@ -3617,14 +3903,31 @@ pub fn encode_glb(scene: &CompiledScene) -> Result<Vec<u8>> {
                 "roughnessFactor": 0.85,
             }
         }));
-        let pos_acc = bin.push_vec3_f32(&part.positions, true);
+        let local_positions: Vec<[f32; 3]>;
+        let pos_slice: &[[f32; 3]] = if let Some(j_idx) = part.attached_joint
+            && let Some(j) = scene.joints.get(j_idx)
+        {
+            let bp = j.world_bind_pos;
+            local_positions = part
+                .positions
+                .iter()
+                .map(|p| [p[0] - bp[0], p[1] - bp[1], p[2] - bp[2]])
+                .collect();
+            &local_positions
+        } else {
+            &part.positions
+        };
+        let pos_acc = bin.push_vec3_f32(pos_slice, true);
         let nrm_acc = bin.push_vec3_f32(&part.normals, false);
         let idx_acc = bin.push_indices_u32(&part.indices);
         let mut attrs = json!({
             "POSITION": pos_acc,
             "NORMAL": nrm_acc,
         });
-        let part_skinned = has_skin && part.joints.is_some() && part.weights.is_some();
+        let part_skinned = has_skin
+            && part.attached_joint.is_none()
+            && part.joints.is_some()
+            && part.weights.is_some();
         if let (Some(j), Some(w)) = (&part.joints, &part.weights)
             && part_skinned
         {
@@ -3649,64 +3952,137 @@ pub fn encode_glb(scene: &CompiledScene) -> Result<Vec<u8>> {
         if part_skinned {
             node["skin"] = json!(0);
         }
+        if part.hidden {
+            node["scale"] = json!([0.0f32, 0.0f32, 0.0f32]);
+        }
         nodes.push(node);
-        scene_roots.push(node_idx);
+        part_nodes.insert(part.name.clone(), (node_idx, !part.hidden));
+        if let Some(j_idx) = part.attached_joint
+            && j_idx < scene.joints.len()
+        {
+            joint_children[j_idx].push(node_idx);
+            nodes[j_idx]["children"] = json!(joint_children[j_idx]);
+        } else {
+            scene_roots.push(node_idx);
+        }
     }
 
-    // Optional keyframed rig animation ("Action").
-    if has_skin && scene.keyframes.len() >= 2 {
-        let times: Vec<f32> = scene.keyframes.iter().map(|k| k.time).collect();
-        let time_acc = bin.push_scalar_f32(&times, true);
-        let mut samplers: Vec<Value> = Vec::new();
-        let mut channels: Vec<Value> = Vec::new();
+    // Keyframed rig animations: primary `"Action"` (from `scene.keyframes`) plus any named clips.
+    let mut anim_list: Vec<(&str, &[RigKeyframe])> = Vec::new();
+    if scene.keyframes.len() >= 2 {
+        anim_list.push(("Action", &scene.keyframes));
+    }
+    for (name, kfs) in &scene.animations {
+        if kfs.len() >= 2 {
+            anim_list.push((name.as_str(), kfs.as_slice()));
+        }
+    }
+    if has_skin {
+        for (anim_name, kfs) in anim_list {
+            let times: Vec<f32> = kfs.iter().map(|k| k.time).collect();
+            let time_acc = bin.push_scalar_f32(&times, true);
+            let interp = if kfs.iter().any(|k| k.step) {
+                "STEP"
+            } else {
+                "LINEAR"
+            };
+            let mut samplers: Vec<Value> = Vec::new();
+            let mut channels: Vec<Value> = Vec::new();
 
-        // Root translation channel if any keyframe moves root.
-        if scene.keyframes.iter().any(|k| k.root_translation.is_some()) {
-            let base_t = scene.joints[0].translation;
-            let vals: Vec<[f32; 3]> = scene
-                .keyframes
-                .iter()
-                .map(|k| k.root_translation.unwrap_or(base_t))
-                .collect();
-            let out_acc = bin.push_vec3_f32(&vals, false);
-            let s_idx = samplers.len();
-            samplers.push(json!({
-                "input": time_acc,
-                "output": out_acc,
-                "interpolation": "LINEAR",
-            }));
-            channels.push(json!({
-                "sampler": s_idx,
-                "target": { "node": 0, "path": "translation" },
+            // Root translation channel if any keyframe moves root.
+            if kfs.iter().any(|k| k.root_translation.is_some()) {
+                let base_t = scene.joints[0].translation;
+                let vals: Vec<[f32; 3]> = kfs
+                    .iter()
+                    .map(|k| k.root_translation.unwrap_or(base_t))
+                    .collect();
+                let out_acc = bin.push_vec3_f32(&vals, false);
+                let s_idx = samplers.len();
+                samplers.push(json!({
+                    "input": time_acc,
+                    "output": out_acc,
+                    "interpolation": interp,
+                }));
+                channels.push(json!({
+                    "sampler": s_idx,
+                    "target": { "node": 0, "path": "translation" },
+                }));
+            }
+
+            // Joint rotation channels (with shortest-path quaternion hemisphere continuity).
+            for (j_idx, joint) in scene.joints.iter().enumerate() {
+                let base_q = joint.rotation;
+                let mut vals: Vec<[f32; 4]> = kfs
+                    .iter()
+                    .map(|k| k.rotations.get(&j_idx).copied().unwrap_or(base_q))
+                    .collect();
+                for qi in 1..vals.len() {
+                    let prev = vals[qi - 1];
+                    let cur = vals[qi];
+                    let dot =
+                        prev[0] * cur[0] + prev[1] * cur[1] + prev[2] * cur[2] + prev[3] * cur[3];
+                    if dot < 0.0 {
+                        vals[qi] = [-cur[0], -cur[1], -cur[2], -cur[3]];
+                    }
+                }
+                let out_acc = bin.push_vec4_f32(&vals);
+                let s_idx = samplers.len();
+                samplers.push(json!({
+                    "input": time_acc,
+                    "output": out_acc,
+                    "interpolation": interp,
+                }));
+                channels.push(json!({
+                    "sampler": s_idx,
+                    "target": { "node": j_idx, "path": "rotation" },
+                }));
+            }
+
+            // STEP `scale` visibility channels for any part toggled in `visible`.
+            let mut toggled_parts: std::collections::BTreeSet<&str> =
+                std::collections::BTreeSet::new();
+            for kf in kfs {
+                for name in kf.visible.keys() {
+                    toggled_parts.insert(name.as_str());
+                }
+            }
+            for part_name in toggled_parts {
+                let Some(&(node_idx, default_vis)) = part_nodes.get(part_name) else {
+                    continue;
+                };
+                let mut cur_vis = default_vis;
+                let vals: Vec<[f32; 3]> = kfs
+                    .iter()
+                    .map(|kf| {
+                        if let Some(&v) = kf.visible.get(part_name) {
+                            cur_vis = v;
+                        }
+                        if cur_vis {
+                            [1.0, 1.0, 1.0]
+                        } else {
+                            [0.0, 0.0, 0.0]
+                        }
+                    })
+                    .collect();
+                let out_acc = bin.push_vec3_f32(&vals, false);
+                let s_idx = samplers.len();
+                samplers.push(json!({
+                    "input": time_acc,
+                    "output": out_acc,
+                    "interpolation": "STEP",
+                }));
+                channels.push(json!({
+                    "sampler": s_idx,
+                    "target": { "node": node_idx, "path": "scale" },
+                }));
+            }
+
+            animations.push(json!({
+                "name": anim_name,
+                "samplers": samplers,
+                "channels": channels,
             }));
         }
-
-        // Joint rotation channels.
-        for j_idx in 0..scene.joints.len() {
-            let base_q = scene.joints[j_idx].rotation;
-            let vals: Vec<[f32; 4]> = scene
-                .keyframes
-                .iter()
-                .map(|k| k.rotations.get(&j_idx).copied().unwrap_or(base_q))
-                .collect();
-            let out_acc = bin.push_vec4_f32(&vals);
-            let s_idx = samplers.len();
-            samplers.push(json!({
-                "input": time_acc,
-                "output": out_acc,
-                "interpolation": "LINEAR",
-            }));
-            channels.push(json!({
-                "sampler": s_idx,
-                "target": { "node": j_idx, "path": "rotation" },
-            }));
-        }
-
-        animations.push(json!({
-            "name": "Action",
-            "samplers": samplers,
-            "channels": channels,
-        }));
     }
 
     let mut gltf = json!({
@@ -3773,6 +4149,7 @@ pub fn write_synth_glb(
         closed: scene.is_closed(),
         size: scene.size(),
         animation_seconds: scene.animation_seconds(),
+        animations: scene.animation_names(),
         bytes: bytes.len(),
     };
     Ok((scene, report))
@@ -3935,4 +4312,199 @@ pub fn read_glb_geometry(path: &Path) -> Result<GlbGeometry> {
         ));
     }
     Ok((positions, indices))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_glb_json(glb: &[u8]) -> Value {
+        let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+        serde_json::from_slice(&glb[20..20 + json_len]).unwrap()
+    }
+
+    #[test]
+    fn bone_attached_part_follows_joint_rotation_in_compositor() {
+        let spec: SynthSceneSpec = serde_json::from_value(json!({
+            "parts": [
+                {
+                    "name": "actor",
+                    "shape": "humanoid",
+                    "height": 1.6,
+                    "color": "#556677",
+                    "keyframes": [
+                        { "time": 0.0, "pose": { "head": [0.0, 0.0, 0.0] } },
+                        { "time": 1.0, "pose": { "head": [0.0, 85.0, 0.0] } }
+                    ]
+                },
+                {
+                    "name": "beak",
+                    "shape": "box",
+                    "size": [0.16, 0.16, 0.45],
+                    "bone": "head",
+                    "pos": [0.0, 0.04, 0.36],
+                    "color": "#ff1010"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let glb_path = dir.path().join("actor.glb");
+        let (scene, report) = write_synth_glb(&spec, &glb_path, "actor.glb").unwrap();
+        assert_eq!(report.animations, vec!["Action"]);
+        let beak_part = scene.parts.iter().find(|p| p.name == "beak").unwrap();
+        assert_eq!(beak_part.attached_joint, Some(4)); // `head`
+
+        // Check GLB node hierarchy: `beak` node must be a child of joint 4 (`head`), not a scene root.
+        let glb = std::fs::read(&glb_path).unwrap();
+        let root = decode_glb_json(&glb);
+        let nodes = root["nodes"].as_array().unwrap();
+        let beak_idx = nodes
+            .iter()
+            .position(|n| n["name"].as_str() == Some("beak"))
+            .unwrap();
+        let head_children: Vec<usize> = nodes[4]["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as usize)
+            .collect();
+        assert!(head_children.contains(&beak_idx));
+        let scene_roots: Vec<usize> = root["scenes"][0]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as usize)
+            .collect();
+        assert!(!scene_roots.contains(&beak_idx));
+
+        // Render via real Compositor at t=0s and t=1s and verify the red `beak` swings horizontally.
+        let doc = format!(
+            "kerf 1\nproject name=\"bone_attach\"\nsequence s1 rate=30 size=160x160 audio=48000\n  track V1 video\n    clip m1 gen=mesh@1 at=0f dur=60f\n      set file=\"{}\" height=0.7 z=1.6 animation=\"Action\"\n",
+            glb_path.display()
+        );
+        let project = kerf_lang::parse_document(&doc, kerf_model::Catalog::builtin())
+            .unwrap()
+            .project;
+        let comp = kerf_compose::Compositor::new(
+            &project,
+            kerf_model::Catalog::builtin(),
+            &kerf_compose::ComposeOptions::default(),
+        )
+        .unwrap();
+
+        let red_centroid_x = |at: kerf_model::Time| -> f64 {
+            let fr = comp.frame(at, 1.0);
+            let (mut sum_x, mut count) = (0.0, 0usize);
+            for y in 0..fr.height as usize {
+                for x in 0..fr.width as usize {
+                    let i = (y * fr.width as usize + x) * 4;
+                    let (r, g, b) = (fr.rgba[i], fr.rgba[i + 1], fr.rgba[i + 2]);
+                    if r > 140 && r > g.saturating_add(60) && r > b.saturating_add(60) {
+                        sum_x += x as f64;
+                        count += 1;
+                    }
+                }
+            }
+            assert!(count > 10, "expected visible red bone-attached part");
+            sum_x / count as f64
+        };
+
+        let x0 = red_centroid_x(kerf_model::Time::ZERO);
+        let x1 = red_centroid_x(kerf_model::Time::from_seconds(1.0).unwrap());
+        assert!(
+            (x1 - x0).abs() > 8.0,
+            "bone-attached part must move with rotated head joint (x0={x0:.1}, x1={x1:.1})"
+        );
+    }
+
+    #[test]
+    fn humanoid_colors_visibility_step_and_named_animations() {
+        let spec: SynthSceneSpec = serde_json::from_value(json!({
+            "parts": [
+                {
+                    "name": "hero",
+                    "shape": "humanoid",
+                    "height": 1.65,
+                    "color": "#cccccc",
+                    "colors": {
+                        "head": "#ffe0c8",
+                        "torso": "#4455aa",
+                        "legs": "#222233",
+                        "hands": "#ffe0c8",
+                        "feet": "#331111"
+                    },
+                    "keyframes": [
+                        {
+                            "time": 0.0,
+                            "pose": { "pelvis": [0.0, 170.0, 0.0] },
+                            "visible": { "prop_sword": false }
+                        },
+                        {
+                            "time": 0.5,
+                            "pose": { "pelvis": [0.0, -170.0, 0.0] },
+                            "visible": { "prop_sword": true }
+                        }
+                    ],
+                    "animations": {
+                        "snap_pose": [
+                            { "time": 0.0, "interpolation": "STEP", "preset": "stand" },
+                            { "time": 0.4, "interpolation": "STEP", "preset": "wave" }
+                        ]
+                    }
+                },
+                {
+                    "name": "prop_sword",
+                    "shape": "box",
+                    "size": [0.05, 0.6, 0.05],
+                    "bone": "hand_r",
+                    "hidden": true,
+                    "color": "#ffd700"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let scene = compile_scene(&spec).unwrap();
+        assert!(
+            scene.parts.len() >= 5,
+            "expected humanoid split into colored regions + bone prop, got {}",
+            scene.parts.len()
+        );
+        let glb = encode_glb(&scene).unwrap();
+        let root = decode_glb_json(&glb);
+
+        // Named animations exported alongside primary "Action".
+        let anims = root["animations"].as_array().unwrap();
+        let anim_names: Vec<&str> = anims.iter().map(|a| a["name"].as_str().unwrap()).collect();
+        assert_eq!(anim_names, vec!["Action", "snap_pose"]);
+
+        // `prop_sword` node starts hidden (`scale: [0,0,0]`) and gets a STEP `scale` channel.
+        let nodes = root["nodes"].as_array().unwrap();
+        let sword_idx = nodes
+            .iter()
+            .position(|n| n["name"].as_str() == Some("prop_sword"))
+            .unwrap();
+        assert_eq!(nodes[sword_idx]["scale"], json!([0.0, 0.0, 0.0]));
+
+        let action = &anims[0];
+        let scale_ch = action["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| {
+                c["target"]["node"].as_u64() == Some(sword_idx as u64)
+                    && c["target"]["path"].as_str() == Some("scale")
+            })
+            .expect("expected scale visibility channel for prop_sword");
+        let sampler = &action["samplers"][scale_ch["sampler"].as_u64().unwrap() as usize];
+        assert_eq!(sampler["interpolation"].as_str(), Some("STEP"));
+
+        // `snap_pose` animation uses STEP interpolation for joints.
+        let snap_samplers = anims[1]["samplers"].as_array().unwrap();
+        assert!(snap_samplers
+            .iter()
+            .all(|s| s["interpolation"].as_str() == Some("STEP")));
+    }
 }

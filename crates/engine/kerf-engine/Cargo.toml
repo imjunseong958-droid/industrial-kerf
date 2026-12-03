@@ -28,6 +28,7 @@ kerf-model = { path = "../../foundation/kerf-model" }
 kerf-paths = { path = "../../foundation/kerf-paths" }
 kerf-raster = { path = "../../render/kerf-raster" }
 kerf-sidecar = { path = "../../foundation/kerf-sidecar" }
+kerf-text = { path = "../../foundation/kerf-text" }
 kerf-track = { path = "../../vfx/kerf-track" }
 hex.workspace = true
 log.workspace = true

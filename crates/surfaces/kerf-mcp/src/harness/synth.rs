@@ -278,11 +278,11 @@ impl KerfMcpRouter {
             let clip_height = req.height.unwrap_or(0.55).clamp(0.05, 20.0);
             let at_str = req.at.as_deref().unwrap_or("0f");
             let dur_str = req.dur.as_deref().unwrap_or("5s");
-            let anim_part = if report.animation_seconds > 0.0 {
-                " animation=\"Action\""
-            } else {
-                ""
-            };
+            let anim_part = report
+                .animations
+                .first()
+                .map(|name| format!(" animation=\"{name}\""))
+                .unwrap_or_default();
             let mut script_lines = Vec::new();
             if !seq.tracks.iter().any(|t| t.id.as_str() == track_id) {
                 script_lines.push(format!("track add {track_id} video"));
@@ -351,6 +351,7 @@ impl KerfMcpRouter {
                 "closed": report.closed,
                 "size": report.size.map(round4),
                 "animationSeconds": round4(report.animation_seconds),
+                "animations": report.animations,
                 "bytes": report.bytes,
                 "clip": clip_id,
                 "script": script_lines.join("\n"),

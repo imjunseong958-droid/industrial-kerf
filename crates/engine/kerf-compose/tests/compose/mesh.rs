@@ -1977,3 +1977,47 @@ fn builtin_coarse_3d_proxy_kinds_car_human_room_render_and_animate_with_gpu_pari
         "procedural human walk cycle should animate limbs between f0 and f6 (moved_px={moved_px})"
     );
 }
+
+#[test]
+fn camera_look_at_tracks_3d_subject_in_vertical_orbit() {
+    let doc = concat!(
+        "kerf 1\n",
+        "project name=\"look_at_orbit\"\n",
+        "sequence s1 rate=24 size=180x320 audio=48000\n",
+        "  track V1 video\n",
+        "    clip hero gen=mesh@1 at=0f dur=24f\n",
+        "      set kind=ball width=0.25 height=0.25 length=0.25 color=#ff2020 x=-0.12 y=0.06 z=2.2\n",
+        "  track V2 video\n",
+        "    clip cam gen=camera@1 at=0f dur=24f\n",
+        "      set x={0f:-0.65 12f:0.65} y=-0.12 z=0.4 look_at=\"hero\" fov=42\n",
+    );
+    let project = kerf_lang::parse_document(doc, Catalog::builtin())
+        .unwrap()
+        .project;
+    let comp = Compositor::new(&project, Catalog::builtin(), &ComposeOptions::default()).unwrap();
+
+    for frame_idx in [0, 6, 12] {
+        let fr = comp.frame(Rate::FPS_24.time_of(frame_idx), 1.0);
+        let (mut sx, mut sy, mut n) = (0.0, 0.0, 0usize);
+        for y in 0..fr.height as usize {
+            for x in 0..fr.width as usize {
+                let i = (y * fr.width as usize + x) * 4;
+                if fr.rgba[i] > 120 && fr.rgba[i + 1] < 60 && fr.rgba[i + 2] < 60 {
+                    sx += x as f64;
+                    sy += y as f64;
+                    n += 1;
+                }
+            }
+        }
+        assert!(
+            n > 40,
+            "hero must stay visible at frame {frame_idx} (n={n})"
+        );
+        let cx = sx / n as f64;
+        let cy = sy / n as f64;
+        assert!(
+            (cx - 90.0).abs() < 3.0 && (cy - 160.0).abs() < 3.0,
+            "look_at camera must keep target centered on 9:16 frame {frame_idx}: got ({cx:.1}, {cy:.1})"
+        );
+    }
+}
