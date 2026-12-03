@@ -14,8 +14,8 @@ use crate::format::Texel;
 use naga::proc::{Layouter, TypeResolution};
 use naga::valid::{FunctionInfo, ModuleInfo};
 use naga::{
-    AddressSpace, ArraySize, AtomicFunction, BinaryOperator, Binding, Block, BuiltIn, Expression,
-    Function, GlobalVariable, Handle, ImageClass, ImageDimension, ImageQuery, Literal,
+    AddressSpace, ArraySize, AtomicFunction, Barrier, BinaryOperator, Binding, Block, BuiltIn,
+    Expression, Function, GlobalVariable, Handle, ImageClass, ImageDimension, ImageQuery, Literal,
     MathFunction, Module, RelationalFunction, Scalar, ScalarKind, Statement, StorageFormat,
     SwitchValue, Type, TypeInner, UnaryOperator, VectorSize,
 };
@@ -68,6 +68,11 @@ pub struct Translated {
     /// The bindings the kernel uses. Two arguments each: a buffer's bytes and their count, or a
     /// texture's texels and its `(width, height, texel, 0)`.
     pub resources: Vec<Resource>,
+    /// Total aligned bytes of workgroup-local (`__local`) storage declared by this kernel.
+    pub workgroup_bytes: u32,
+    /// True when the kernel depends on the exact `@workgroup_size` (uses `var<workgroup>`,
+    /// barriers, or workgroup/local built-in IDs), so OpenCL must never omit `local_work_size`.
+    pub needs_workgroup: bool,
 }
 
 /// `entry` of `module` as OpenCL C. With `exact`, quotients, roots and powers go through doubles.
@@ -99,14 +104,14 @@ pub fn translate(
         out: String::new(),
         gates: 0,
     };
-    let resources = writer.resources(info.get_entry_point(index))?;
+    let globals = writer.globals(info.get_entry_point(index))?;
     let mut source = String::new();
     if exact {
         source.push_str("#define KERF_EXACT 1\n");
     }
     source.push_str(include_str!("prelude.cl"));
     writer.types()?;
-    writer.context(&resources);
+    writer.context(&globals)?;
     let reached = reached(module, &point.function);
     for &handle in &reached {
         let function = &module.functions[handle];
@@ -116,14 +121,73 @@ pub fn translate(
     for &handle in &reached {
         writer.function(handle)?;
     }
-    writer.entry(index, &resources)?;
+    writer.entry(index, &globals)?;
     source.push_str(&writer.out);
+    let workgroup_bytes: u32 = globals
+        .workgroups
+        .iter()
+        .map(|handle| {
+            let size = writer.layouter[module.global_variables[*handle].ty].size;
+            size.next_multiple_of(16)
+        })
+        .fold(0u32, u32::saturating_add);
+    let needs_workgroup = !globals.workgroups.is_empty()
+        || point.function.arguments.iter().any(|arg| {
+            matches!(
+                arg.binding,
+                Some(Binding::BuiltIn(
+                    BuiltIn::LocalInvocationId
+                        | BuiltIn::LocalInvocationIndex
+                        | BuiltIn::WorkGroupId
+                ))
+            )
+        })
+        || has_barrier(&point.function.body)
+        || reached
+            .iter()
+            .any(|handle| has_barrier(&module.functions[*handle].body));
     Ok(Translated {
         source,
         kernel: "kerf_kernel".to_owned(),
         workgroup: point.workgroup_size,
-        resources: resources.iter().map(|(_, resource)| *resource).collect(),
+        resources: globals
+            .resources
+            .iter()
+            .map(|(_, resource)| *resource)
+            .collect(),
+        workgroup_bytes,
+        needs_workgroup,
     })
+}
+
+/// Whether `block` contains any workgroup/memory barrier or workgroup uniform load.
+fn has_barrier(block: &Block) -> bool {
+    for statement in block.iter() {
+        match statement {
+            Statement::ControlBarrier(_)
+            | Statement::MemoryBarrier(_)
+            | Statement::WorkGroupUniformLoad { .. } => return true,
+            Statement::Block(inner) if has_barrier(inner) => return true,
+            Statement::If { accept, reject, .. } if has_barrier(accept) || has_barrier(reject) => {
+                return true;
+            }
+            Statement::Switch { cases, .. } if cases.iter().any(|case| has_barrier(&case.body)) => {
+                return true;
+            }
+            Statement::Loop {
+                body, continuing, ..
+            } if has_barrier(body) || has_barrier(continuing) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// All module globals reached by one entry point.
+struct EntryGlobals {
+    resources: Vec<(Handle<GlobalVariable>, Resource)>,
+    workgroups: Vec<Handle<GlobalVariable>>,
+    privates: Vec<Handle<GlobalVariable>>,
 }
 
 /// The functions `from` calls, and those they call, each after what it calls.
@@ -174,8 +238,10 @@ fn reached(module: &Module, from: &Function) -> Vec<Handle<Function>> {
 
 /// Where a pointer points.
 enum Place {
-    /// A variable of the function, or a part of one: what C calls it.
+    /// A variable of the function or module-private storage, or a part of one: what C calls it.
     Variable(String),
+    /// Workgroup-shared (`__local`) storage, or a part of one: what C calls it as an lvalue.
+    Local(String),
     /// Bytes of a buffer: the buffer, how many bytes it holds, and how far in, as C.
     Bytes {
         buffer: String,
@@ -315,7 +381,9 @@ impl<'a> Writer<'a> {
     /// What C calls a value's type.
     fn c_type(&self, shape: &Shape<'a>) -> Result<String> {
         match (&*self.inner(shape), shape) {
-            (TypeInner::Scalar(scalar), _) => Ok(scalar_name(*scalar)?.to_owned()),
+            (TypeInner::Scalar(scalar) | TypeInner::Atomic(scalar), _) => {
+                Ok(scalar_name(*scalar)?.to_owned())
+            }
             (TypeInner::Vector { size, scalar }, _) => vector_name(*size, *scalar),
             (TypeInner::Struct { .. }, Shape::Of(handle)) if self.has_value(*handle) => {
                 Ok(format!("struct kerf_s{}", handle.index()))
@@ -336,11 +404,11 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// Whether a type is one a C variable can be of: numbers, and structs and arrays of a known
-    /// length made of them.
+    /// Whether a type is one a C variable can be of: numbers, atomics, and structs and arrays of a
+    /// known length made of them.
     fn has_value(&self, handle: Handle<Type>) -> bool {
         match &self.module.types[handle].inner {
-            TypeInner::Scalar(scalar) => scalar_name(*scalar).is_ok(),
+            TypeInner::Scalar(scalar) | TypeInner::Atomic(scalar) => scalar_name(*scalar).is_ok(),
             TypeInner::Vector { scalar, .. } => scalar_name(*scalar).is_ok(),
             TypeInner::Matrix { scalar, .. } => *scalar == Scalar::F32,
             TypeInner::Struct { members, .. } => {
@@ -355,22 +423,39 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// The bindings a kernel uses, itself or through what it calls, by group and binding, each
-    /// with the global it is. One its module declares for another kernel is none of its own: its
-    /// bind group need not hold it.
-    fn resources(&self, kernel: &FunctionInfo) -> Result<Vec<(Handle<GlobalVariable>, Resource)>> {
-        let mut found = Vec::new();
+    /// The bindings and unbound (`WorkGroup`/`Private`) module globals a kernel uses, itself or
+    /// through what it calls.
+    fn globals(&self, kernel: &FunctionInfo) -> Result<EntryGlobals> {
+        let mut resources = Vec::new();
+        let mut workgroups = Vec::new();
+        let mut privates = Vec::new();
         for (handle, global) in self.module.global_variables.iter() {
             if kernel[handle].is_empty() {
                 continue;
             }
             let Some(binding) = &global.binding else {
                 match global.space {
-                    AddressSpace::Private | AddressSpace::WorkGroup => {
-                        return unsupported("a variable of the module's own");
+                    AddressSpace::WorkGroup => {
+                        if !self.has_value(global.ty) {
+                            return unsupported(format!(
+                                "a workgroup variable of type {:?}",
+                                self.module.types[global.ty].inner
+                            ));
+                        }
+                        workgroups.push(handle);
+                    }
+                    AddressSpace::Private => {
+                        if !self.has_value(global.ty) {
+                            return unsupported(format!(
+                                "a private variable of type {:?}",
+                                self.module.types[global.ty].inner
+                            ));
+                        }
+                        privates.push(handle);
                     }
                     _ => continue,
                 }
+                continue;
             };
             let bound = match (&global.space, &self.module.types[global.ty].inner) {
                 (AddressSpace::Uniform | AddressSpace::Storage { .. }, _) => Bound::Buffer {
@@ -397,7 +482,7 @@ impl<'a> Writer<'a> {
                     return unsupported(format!("a binding in {space:?} of type {inner:?}"));
                 }
             };
-            found.push((
+            resources.push((
                 handle,
                 Resource {
                     group: binding.group,
@@ -406,8 +491,12 @@ impl<'a> Writer<'a> {
                 },
             ));
         }
-        found.sort_by_key(|(_, resource)| (resource.group, resource.binding));
-        Ok(found)
+        resources.sort_by_key(|(_, resource)| (resource.group, resource.binding));
+        Ok(EntryGlobals {
+            resources,
+            workgroups,
+            privates,
+        })
     }
 
     /// The module's structs and arrays that a value can be of, each as a C struct.
@@ -563,10 +652,11 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// What every function is handed: the kernel's bindings.
-    fn context(&mut self, resources: &[(Handle<GlobalVariable>, Resource)]) {
+    /// What every function is handed: the kernel's bindings plus pointers to any workgroup-shared
+    /// (`__local`) or thread-private (`__private`) module variables.
+    fn context(&mut self, globals: &EntryGlobals) -> Result<()> {
         self.out.push_str("typedef struct {\n");
-        for (handle, resource) in resources {
+        for (handle, resource) in &globals.resources {
             let index = handle.index();
             match resource.bound {
                 Bound::Buffer { .. } => {
@@ -580,8 +670,17 @@ impl<'a> Writer<'a> {
                 }
             }
         }
+        for &handle in &globals.workgroups {
+            let of = self.c_type(&Shape::Of(self.module.global_variables[handle].ty))?;
+            let _ = writeln!(self.out, "    __local {of}* wg{};", handle.index());
+        }
+        for &handle in &globals.privates {
+            let of = self.c_type(&Shape::Of(self.module.global_variables[handle].ty))?;
+            let _ = writeln!(self.out, "    __private {of}* pv{};", handle.index());
+        }
         // C has no struct of nothing.
         self.out.push_str("    int none;\n} kerf_ctx;\n");
+        Ok(())
     }
 
     fn head(&self, handle: Handle<Function>, function: &Function) -> Result<String> {
@@ -623,16 +722,12 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn entry(
-        &mut self,
-        index: usize,
-        resources: &[(Handle<GlobalVariable>, Resource)],
-    ) -> Result<()> {
+    fn entry(&mut self, index: usize, globals: &EntryGlobals) -> Result<()> {
         let point = &self.module.entry_points[index];
         let function = &point.function;
         self.out.push_str("__kernel void kerf_kernel(");
         let mut arguments = Vec::new();
-        for (handle, resource) in resources {
+        for (handle, resource) in &globals.resources {
             let index = handle.index();
             arguments.push(match resource.bound {
                 Bound::Buffer { .. } => format!("__global uchar* g{index}, uint g{index}_len"),
@@ -645,7 +740,7 @@ impl<'a> Writer<'a> {
         self.out.push_str(&arguments.join(", "));
         self.out
             .push_str(") {\n    kerf_ctx context;\n    context.none = 0;\n");
-        for (handle, resource) in resources {
+        for (handle, resource) in &globals.resources {
             let index = handle.index();
             match resource.bound {
                 Bound::Buffer { .. } => {
@@ -662,24 +757,73 @@ impl<'a> Writer<'a> {
                 }
             }
         }
+        for &handle in &globals.workgroups {
+            let global = &self.module.global_variables[handle];
+            let of = self.c_type(&Shape::Of(global.ty))?;
+            let i = handle.index();
+            let _ = writeln!(
+                self.out,
+                "    __local {of} kerf_wg{i};\n    context.wg{i} = &kerf_wg{i};"
+            );
+        }
+        if !globals.workgroups.is_empty() {
+            // OpenCL C forbids initializers on `__local` declarations; WGSL specifies zero-init
+            // for `var<workgroup>`, so cooperatively zero every workgroup variable before entry.
+            self.out.push_str(
+                "    const uint _kerf_lid = (uint)get_local_id(0) \
+                 + (uint)get_local_id(1) * (uint)get_local_size(0) \
+                 + (uint)get_local_id(2) * (uint)get_local_size(0) * (uint)get_local_size(1);\n\
+                 \x20   const uint _kerf_lsize = (uint)get_local_size(0) * (uint)get_local_size(1) * (uint)get_local_size(2);\n",
+            );
+            for &handle in &globals.workgroups {
+                let i = handle.index();
+                let _ = writeln!(
+                    self.out,
+                    "    for (uint _i = _kerf_lid; _i < (uint)(sizeof(kerf_wg{i}) / sizeof(uint)); _i += _kerf_lsize) ((__local uint*)&kerf_wg{i})[_i] = 0u;"
+                );
+            }
+            self.out.push_str("    barrier(CLK_LOCAL_MEM_FENCE);\n");
+        }
+        for &handle in &globals.privates {
+            let global = &self.module.global_variables[handle];
+            let shape = Shape::Of(global.ty);
+            let of = self.c_type(&shape)?;
+            let init = match global.init {
+                Some(init) => self.constant(init)?,
+                None => self.zero(&shape)?,
+            };
+            let i = handle.index();
+            let _ = writeln!(
+                self.out,
+                "    {of} kerf_pv{i} = {init};\n    context.pv{i} = &kerf_pv{i};"
+            );
+        }
         self.out.push_str("    const kerf_ctx* ctx = &context;\n");
         for (index, argument) in function.arguments.iter().enumerate() {
-            let value = match argument.binding {
-                Some(Binding::BuiltIn(BuiltIn::GlobalInvocationId)) => {
-                    "(uint3)((uint)get_global_id(0), (uint)get_global_id(1), (uint)get_global_id(2))"
-                }
-                Some(Binding::BuiltIn(BuiltIn::LocalInvocationId)) => {
-                    "(uint3)((uint)get_local_id(0), (uint)get_local_id(1), (uint)get_local_id(2))"
-                }
-                Some(Binding::BuiltIn(BuiltIn::WorkGroupId)) => {
-                    "(uint3)((uint)get_group_id(0), (uint)get_group_id(1), (uint)get_group_id(2))"
-                }
-                Some(Binding::BuiltIn(BuiltIn::NumWorkGroups)) => {
-                    "(uint3)((uint)get_num_groups(0), (uint)get_num_groups(1), (uint)get_num_groups(2))"
-                }
+            let (ty, value) = match argument.binding {
+                Some(Binding::BuiltIn(BuiltIn::GlobalInvocationId)) => (
+                    "uint3",
+                    "(uint3)((uint)get_global_id(0), (uint)get_global_id(1), (uint)get_global_id(2))",
+                ),
+                Some(Binding::BuiltIn(BuiltIn::LocalInvocationId)) => (
+                    "uint3",
+                    "(uint3)((uint)get_local_id(0), (uint)get_local_id(1), (uint)get_local_id(2))",
+                ),
+                Some(Binding::BuiltIn(BuiltIn::LocalInvocationIndex)) => (
+                    "uint",
+                    "((uint)get_local_id(0) + (uint)get_local_id(1) * (uint)get_local_size(0) + (uint)get_local_id(2) * (uint)get_local_size(0) * (uint)get_local_size(1))",
+                ),
+                Some(Binding::BuiltIn(BuiltIn::WorkGroupId)) => (
+                    "uint3",
+                    "(uint3)((uint)get_group_id(0), (uint)get_group_id(1), (uint)get_group_id(2))",
+                ),
+                Some(Binding::BuiltIn(BuiltIn::NumWorkGroups)) => (
+                    "uint3",
+                    "(uint3)((uint)get_num_groups(0), (uint)get_num_groups(1), (uint)get_num_groups(2))",
+                ),
                 ref other => return unsupported(format!("a kernel handed {other:?}")),
             };
-            let _ = writeln!(self.out, "    const uint3 a{index} = {value};");
+            let _ = writeln!(self.out, "    const {ty} a{index} = {value};");
         }
         let mut scope = Scope {
             function,
@@ -707,7 +851,7 @@ impl<'a> Writer<'a> {
 
     fn zero(&self, shape: &Shape<'a>) -> Result<String> {
         Ok(match &*self.inner(shape) {
-            TypeInner::Scalar(scalar) => match scalar.kind {
+            TypeInner::Scalar(scalar) | TypeInner::Atomic(scalar) => match scalar.kind {
                 ScalarKind::Float => "0.0f".to_owned(),
                 ScalarKind::Uint => "0u".to_owned(),
                 ScalarKind::Bool => "false".to_owned(),
@@ -870,10 +1014,44 @@ impl<'a> Writer<'a> {
                 self.indent(depth);
                 let _ = writeln!(self.out, "return{value};");
             }
+            Statement::ControlBarrier(barrier) => {
+                let flags = barrier_flags(*barrier)?;
+                self.indent(depth);
+                let _ = writeln!(self.out, "barrier({flags});");
+            }
+            Statement::MemoryBarrier(barrier) => {
+                let flags = barrier_flags(*barrier)?;
+                self.indent(depth);
+                let _ = writeln!(self.out, "mem_fence({flags});");
+            }
+            Statement::WorkGroupUniformLoad { pointer, result } => {
+                let pointee = self.pointee(scope, *pointer)?;
+                let of = self.c_type(&pointee)?;
+                let loaded = self.load_place(scope, *pointer, &pointee)?;
+                self.indent(depth);
+                self.out.push_str("barrier(CLK_LOCAL_MEM_FENCE);\n");
+                self.indent(depth);
+                let _ = writeln!(self.out, "const {of} _e{} = {loaded};", result.index());
+                self.indent(depth);
+                self.out.push_str("barrier(CLK_LOCAL_MEM_FENCE);\n");
+                scope.baked[result.index()] = true;
+            }
             Statement::Store { pointer, value } => {
                 let value = self.value(scope, *value)?;
                 let line = match self.place(scope, *pointer)? {
                     Place::Variable(name) => format!("{name} = {value}"),
+                    Place::Local(name) => {
+                        let pointee = self.pointee(scope, *pointer)?;
+                        match &*self.inner(&pointee) {
+                            TypeInner::Atomic(scalar) => {
+                                let of = atomic_scalar_name(*scalar)?;
+                                format!(
+                                    "(void)atomic_xchg((volatile __local {of}*)&({name}), {value})"
+                                )
+                            }
+                            _ => format!("{name} = {value}"),
+                        }
+                    }
                     Place::Bytes {
                         buffer,
                         offset,
@@ -944,43 +1122,74 @@ impl<'a> Writer<'a> {
                 else {
                     return unsupported("a change in step of what is no atomic");
                 };
-                let of = match scalar.kind {
-                    ScalarKind::Sint => "int",
-                    ScalarKind::Uint => "uint",
-                    other => return unsupported(format!("an atomic of {other:?}")),
-                };
-                let name = match fun {
-                    AtomicFunction::Add => "atomic_add",
-                    AtomicFunction::Subtract => "atomic_sub",
-                    AtomicFunction::And => "atomic_and",
-                    AtomicFunction::ExclusiveOr => "atomic_xor",
-                    AtomicFunction::InclusiveOr => "atomic_or",
-                    AtomicFunction::Min => "atomic_min",
-                    AtomicFunction::Max => "atomic_max",
-                    AtomicFunction::Exchange { compare: None } => "atomic_xchg",
-                    AtomicFunction::Exchange { compare: Some(_) } => {
-                        return unsupported("an exchange that compares first");
+                let of = atomic_scalar_name(*scalar)?;
+                let ptr_expr = match self.place(scope, *pointer)? {
+                    Place::Bytes {
+                        buffer,
+                        offset,
+                        writable: true,
+                    } => format!("(volatile __global {of}*)({buffer} + {offset})"),
+                    Place::Local(name) => format!("(volatile __local {of}*)&({name})"),
+                    _ => {
+                        return unsupported(
+                            "a change in step of what is neither a writable buffer nor workgroup storage",
+                        );
                     }
-                };
-                let Place::Bytes {
-                    buffer,
-                    offset,
-                    writable: true,
-                } = self.place(scope, *pointer)?
-                else {
-                    return unsupported("a change in step of what is not a buffer's to write");
                 };
                 let value = self.value(scope, *value)?;
-                let call =
-                    format!("{name}((volatile __global {of}*)({buffer} + {offset}), {value})");
-                self.indent(depth);
-                match result {
-                    Some(result) => {
-                        let _ = writeln!(self.out, "const {of} _e{} = {call};", result.index());
-                        scope.baked[result.index()] = true;
+                if let AtomicFunction::Exchange {
+                    compare: Some(compare),
+                } = fun
+                {
+                    let cmp = self.value(scope, *compare)?;
+                    match result {
+                        Some(result) => {
+                            let r = result.index();
+                            let res_ty = self.c_type(&self.shape(scope, *result))?;
+                            self.indent(depth);
+                            let _ = writeln!(self.out, "const {of} _kerf_cmp{r} = {cmp};");
+                            self.indent(depth);
+                            let _ = writeln!(
+                                self.out,
+                                "const {of} _kerf_old{r} = atomic_cmpxchg({ptr_expr}, _kerf_cmp{r}, {value});"
+                            );
+                            self.indent(depth);
+                            let _ = writeln!(
+                                self.out,
+                                "const {res_ty} _e{r} = (({res_ty}){{ _kerf_old{r}, _kerf_old{r} == _kerf_cmp{r} }});"
+                            );
+                            scope.baked[r] = true;
+                        }
+                        None => {
+                            self.indent(depth);
+                            let _ = writeln!(
+                                self.out,
+                                "(void)atomic_cmpxchg({ptr_expr}, {cmp}, {value});"
+                            );
+                        }
                     }
-                    None => {
-                        let _ = writeln!(self.out, "{call};");
+                } else {
+                    let name = match fun {
+                        AtomicFunction::Add => "atomic_add",
+                        AtomicFunction::Subtract => "atomic_sub",
+                        AtomicFunction::And => "atomic_and",
+                        AtomicFunction::ExclusiveOr => "atomic_xor",
+                        AtomicFunction::InclusiveOr => "atomic_or",
+                        AtomicFunction::Min => "atomic_min",
+                        AtomicFunction::Max => "atomic_max",
+                        AtomicFunction::Exchange { compare: None } => "atomic_xchg",
+                        AtomicFunction::Exchange { compare: Some(_) } => unreachable!(),
+                    };
+                    let call = format!("{name}({ptr_expr}, {value})");
+                    self.indent(depth);
+                    match result {
+                        Some(result) => {
+                            let _ = writeln!(self.out, "const {of} _e{} = {call};", result.index());
+                            scope.baked[result.index()] = true;
+                        }
+                        None => {
+                            let _ = writeln!(self.out, "{call};");
+                        }
                     }
                 }
             }
@@ -1053,6 +1262,33 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// Read a pointer expression as C, handling `__local` atomics cleanly.
+    fn load_place(
+        &mut self,
+        scope: &Scope<'a>,
+        pointer: Handle<Expression>,
+        pointee: &Shape<'a>,
+    ) -> Result<String> {
+        match self.place(scope, pointer)? {
+            Place::Variable(name) => Ok(name),
+            Place::Local(name) => match &*self.inner(pointee) {
+                TypeInner::Atomic(scalar) => {
+                    let of = atomic_scalar_name(*scalar)?;
+                    Ok(format!(
+                        "atomic_add((volatile __local {of}*)&({name}), ({of})0)"
+                    ))
+                }
+                _ => Ok(name),
+            },
+            Place::Bytes { buffer, offset, .. } => self.read(pointee, &buffer, &offset),
+            Place::Told {
+                vector,
+                index,
+                kind,
+            } => Ok(format!("kerf_part_{kind}({vector}, {index})")),
+        }
+    }
+
     /// Where a pointer points, as C.
     fn place(&mut self, scope: &Scope<'a>, handle: Handle<Expression>) -> Result<Place> {
         match &scope.function.expressions[handle] {
@@ -1070,6 +1306,12 @@ impl<'a> Writer<'a> {
                         offset: "0u".to_owned(),
                         writable: access.contains(naga::StorageAccess::STORE),
                     }),
+                    AddressSpace::WorkGroup => {
+                        Ok(Place::Local(format!("(*ctx->wg{})", global.index())))
+                    }
+                    AddressSpace::Private => {
+                        Ok(Place::Variable(format!("(*ctx->pv{})", global.index())))
+                    }
                     other => unsupported(format!("a pointer into {other:?}")),
                 }
             }
@@ -1091,31 +1333,36 @@ impl<'a> Writer<'a> {
     /// A part of what `place` holds, which is of `within`.
     fn part(&self, place: Place, within: &Shape<'a>, index: Index) -> Result<Place> {
         let inner = self.inner(within);
-        match place {
-            Place::Variable(name) => Ok(Place::Variable(match (&*inner, &index) {
-                (TypeInner::Struct { .. }, Index::Known(index)) => format!("{name}.m{index}"),
+        let lvalue_part = |name: String, wrap: fn(String) -> Place| -> Result<Place> {
+            match (&*inner, &index) {
+                (TypeInner::Struct { .. }, Index::Known(index)) => {
+                    Ok(wrap(format!("{name}.m{index}")))
+                }
                 (TypeInner::Vector { .. }, Index::Known(index)) => {
-                    format!("{name}.{}", PARTS[*index as usize])
+                    Ok(wrap(format!("{name}.{}", PARTS[*index as usize])))
                 }
-                (TypeInner::Matrix { columns, .. }, index) => {
-                    format!("{name}.c[{}]", index.held(size_of(*columns) as u32))
-                }
-                (TypeInner::Vector { size, scalar }, Index::Told(index)) => {
-                    return Ok(Place::Told {
-                        vector: name,
-                        index: index.clone(),
-                        kind: format!("{}{}", kind_letter(*scalar)?, size_of(*size)),
-                    });
-                }
+                (TypeInner::Matrix { columns, .. }, index) => Ok(wrap(format!(
+                    "{name}.c[{}]",
+                    index.held(size_of(*columns) as u32)
+                ))),
+                (TypeInner::Vector { size, scalar }, Index::Told(index)) => Ok(Place::Told {
+                    vector: name,
+                    index: index.clone(),
+                    kind: format!("{}{}", kind_letter(*scalar)?, size_of(*size)),
+                }),
                 (
                     TypeInner::Array {
                         size: ArraySize::Constant(count),
                         ..
                     },
                     index,
-                ) => format!("{name}.a[{}]", index.held(count.get())),
-                (other, _) => return unsupported(format!("a part of a variable of {other:?}")),
-            })),
+                ) => Ok(wrap(format!("{name}.a[{}]", index.held(count.get())))),
+                (other, _) => unsupported(format!("a part of a variable of {other:?}")),
+            }
+        };
+        match place {
+            Place::Variable(name) => lvalue_part(name, Place::Variable),
+            Place::Local(name) => lvalue_part(name, Place::Local),
             Place::Told { .. } => unsupported("a part of one number"),
             Place::Bytes {
                 buffer,
@@ -1218,18 +1465,10 @@ impl<'a> Writer<'a> {
                     other => return unsupported(format!("a global in {other:?} taken as a value")),
                 }
             }
-            Expression::Load { pointer } => match self.place(scope, *pointer)? {
-                Place::Variable(name) => name,
-                Place::Bytes { buffer, offset, .. } => {
-                    let pointee = self.pointee(scope, *pointer)?;
-                    self.read(&pointee, &buffer, &offset)?
-                }
-                Place::Told {
-                    vector,
-                    index,
-                    kind,
-                } => format!("kerf_part_{kind}({vector}, {index})"),
-            },
+            Expression::Load { pointer } => {
+                let pointee = self.pointee(scope, *pointer)?;
+                self.load_place(scope, *pointer, &pointee)?
+            }
             Expression::AccessIndex { base, index } => {
                 let value = self.value(scope, *base)?;
                 match self.type_of(scope, *base) {
@@ -1678,4 +1917,25 @@ fn ends(block: &Block) -> bool {
         block.last(),
         Some(Statement::Break | Statement::Continue | Statement::Return { .. })
     )
+}
+
+fn barrier_flags(barrier: Barrier) -> Result<&'static str> {
+    if barrier.contains(Barrier::SUB_GROUP) {
+        return unsupported("a subgroup barrier");
+    }
+    let local = barrier.contains(Barrier::WORK_GROUP);
+    let global = barrier.contains(Barrier::STORAGE) || barrier.contains(Barrier::TEXTURE);
+    Ok(match (local, global) {
+        (true, true) => "CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE",
+        (false, true) => "CLK_GLOBAL_MEM_FENCE",
+        (true, false) | (false, false) => "CLK_LOCAL_MEM_FENCE",
+    })
+}
+
+fn atomic_scalar_name(scalar: Scalar) -> Result<&'static str> {
+    match (scalar.kind, scalar.width) {
+        (ScalarKind::Sint, 4) => Ok("int"),
+        (ScalarKind::Uint, 4) => Ok("uint"),
+        (kind, width) => unsupported(format!("an atomic of {kind:?}, {width} bytes wide")),
+    }
 }

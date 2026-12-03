@@ -47,6 +47,25 @@ impl Drop for DoneWith<'_> {
     }
 }
 
+/// Store `frame` into whichever of the in-memory and on-disk caches are active, cloning pixel
+/// bytes at most once and sharing the `Arc<Frame>` across both when both are active.
+fn cache_frame(
+    kept: Option<u64>,
+    disk: Option<(&Arc<disk::DiskFrames>, u128, disk::DiskFormat)>,
+    frame: &Frame,
+) {
+    if kept.is_none() && disk.is_none() {
+        return;
+    }
+    let shared = Arc::new(frame.clone());
+    if let Some(key) = kept {
+        frames::put_shared(key, shared.clone());
+    }
+    if let Some((disk, dkey, fmt)) = disk {
+        disk.put_as_shared(dkey, fmt, shared);
+    }
+}
+
 impl Drawing {
     /// The picture at sequence time `at` over black, at `scale` of the
     /// canvas (1 is full size).
@@ -69,12 +88,14 @@ impl Drawing {
             return frame;
         }
         let frame = self.draw_frame(at, scale);
-        if let Some(kept) = kept {
-            frames::put(kept, frame.clone());
-        }
-        if let Some((disk, key)) = self.disk.as_ref().zip(on_disk) {
-            disk.put(key, false, frame.clone());
-        }
+        cache_frame(
+            kept,
+            self.disk
+                .as_ref()
+                .zip(on_disk)
+                .map(|(d, k)| (d, k, disk::DiskFormat::Rgba8)),
+            &frame,
+        );
         frame
     }
 
@@ -252,12 +273,14 @@ impl Drawing {
                 }
                 None => self.draw_cpu_as(meta.at, clamped, meta.output),
             };
-            if let Some(kept) = meta.kept {
-                frames::put(kept, frame.clone());
-            }
-            if let (Some(disk), Some((dkey, fmt))) = (self.disk.as_ref(), meta.on_disk) {
-                disk.put_as(dkey, fmt, frame.clone());
-            }
+            cache_frame(
+                meta.kept,
+                self.disk
+                    .as_ref()
+                    .zip(meta.on_disk)
+                    .map(|(disk, (dkey, fmt))| (disk, dkey, fmt)),
+                &frame,
+            );
             emit(frame)
         };
 
@@ -321,14 +344,14 @@ impl Drawing {
                     finish_slot(bytes, meta, &mut emit)?;
                 }
                 let frame = self.draw_cpu_as(at, clamped, output);
-                if let Some(kept) = kept {
-                    frames::put(kept, frame.clone());
-                }
-                if let (Some(disk), Some(dkey), Some(fmt)) =
-                    (self.disk.as_ref(), on_disk, disk_format)
-                {
-                    disk.put_as(dkey, fmt, frame.clone());
-                }
+                cache_frame(
+                    kept,
+                    self.disk
+                        .as_ref()
+                        .zip(on_disk.zip(disk_format))
+                        .map(|(disk, (dkey, fmt))| (disk, dkey, fmt)),
+                    &frame,
+                );
                 emit(frame)?;
             }
         }
@@ -481,9 +504,6 @@ impl Drawing {
                 if let Some(frame) = drawn {
                     let fmt = outputs[*slot];
                     let (kept, on_disk) = keys[*slot];
-                    if let Some(kept) = kept {
-                        frames::put(kept, frame.clone());
-                    }
                     let put_fmt = match fmt {
                         PassOutput::Rgba8 => Some(disk::DiskFormat::Rgba8),
                         PassOutput::Rgba16 => Some(disk::DiskFormat::Rgba16),
@@ -491,11 +511,13 @@ impl Drawing {
                         PassOutput::Yuv420p10 => Some(disk::DiskFormat::Yuv420p10),
                         PassOutput::Grey16 | PassOutput::Grey10 => None,
                     };
-                    if let (Some(disk_fmt), Some((disk, dkey))) =
-                        (put_fmt, drawings[*slot].disk.as_ref().zip(on_disk))
-                    {
-                        disk.put_as(dkey, disk_fmt, frame.clone());
-                    }
+                    cache_frame(
+                        kept,
+                        put_fmt
+                            .zip(drawings[*slot].disk.as_ref().zip(on_disk))
+                            .map(|(disk_fmt, (disk, dkey))| (disk, dkey, disk_fmt)),
+                        &frame,
+                    );
                     out[*slot] = Some(frame);
                 }
             }
@@ -532,9 +554,6 @@ impl Drawing {
                             .unwrap_or_else(|| drawings[i].draw_cpu_yuv420p10(at, clamped)),
                     };
                     let (kept, on_disk) = keys[i];
-                    if let Some(kept) = kept {
-                        frames::put(kept, frame.clone());
-                    }
                     let put_fmt = match fmt {
                         PassOutput::Rgba8 => Some(disk::DiskFormat::Rgba8),
                         PassOutput::Rgba16 => Some(disk::DiskFormat::Rgba16),
@@ -542,11 +561,13 @@ impl Drawing {
                         PassOutput::Yuv420p10 => Some(disk::DiskFormat::Yuv420p10),
                         PassOutput::Grey16 | PassOutput::Grey10 => None,
                     };
-                    if let (Some(disk_fmt), Some((disk, dkey))) =
-                        (put_fmt, drawings[i].disk.as_ref().zip(on_disk))
-                    {
-                        disk.put_as(dkey, disk_fmt, frame.clone());
-                    }
+                    cache_frame(
+                        kept,
+                        put_fmt
+                            .zip(drawings[i].disk.as_ref().zip(on_disk))
+                            .map(|(disk_fmt, (disk, dkey))| (disk, dkey, disk_fmt)),
+                        &frame,
+                    );
                     frame
                 }
             })

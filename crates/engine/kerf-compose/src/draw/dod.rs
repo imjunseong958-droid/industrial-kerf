@@ -546,15 +546,65 @@ fn halving_steps(mut size: (usize, usize), to_output: &Affine) -> u32 {
     steps
 }
 
+/// Compute EWA mip halving steps and source-space pullback pad radius matching
+/// `kerf_gpu::Frame::composite_ewa` / `kerf_draw::Image::placement_ewa`.
+fn ewa_steps_and_pad(size: (usize, usize), to_output: &Affine) -> (u32, i32) {
+    let Some(inv) = to_output.inverse() else {
+        return (0, 1);
+    };
+    let (ux, uy, vx, vy) = (inv.a, inv.c, inv.b, inv.d);
+    let ga = ux * ux + vx * vx;
+    let gb = ux * uy + vx * vy;
+    let gc = uy * uy + vy * vy;
+    let half_tr = 0.5 * (ga + gc);
+    let diff = 0.5 * (ga - gc);
+    let disc = (diff * diff + gb * gb).sqrt();
+    let lambda_max = (half_tr + disc).max(0.0);
+    let lambda_min = (half_tr - disc).max(0.0);
+    if lambda_max <= 1.0 + 1e-4 {
+        return (0, 1);
+    }
+    let mip_target = (0.5 * lambda_min.max(1.0).log2()).floor().clamp(0.0, 6.0) as u32;
+    let mut sw = size.0;
+    let mut sh = size.1;
+    let mut steps = 0u32;
+    for _ in 0..mip_target {
+        if sw < 4 || sh < 4 {
+            break;
+        }
+        sw = (sw / 2).max(1);
+        sh = (sh / 2).max(1);
+        steps += 1;
+    }
+    // Tap radius in full-res source pixels is at most `0.5 * sqrt(lambda_max)` (+1 px bilinear).
+    let pad = (0.5 * lambda_max.sqrt()).ceil().clamp(1.0, 64.0) as i32 + 1;
+    (steps, pad)
+}
+
 /// Solve forward DoD and backward pull RoI propagation for a single clip chain:
 /// `source_dod -> ops[0] -> ... -> ops[k-1] -> crop -> to_output -> canvas`.
-pub(super) fn solve_clip_domain(
+#[cfg(test)]
+fn solve_clip_domain(
     frame: PixelBox,
     source_dod: PixelBox,
     ops: &[DomainOp],
     crop: Option<Rect>,
     to_output: &Affine,
     canvas: PixelBox,
+) -> ClipDomainPlan {
+    solve_clip_domain_with(frame, source_dod, ops, crop, to_output, canvas, false)
+}
+
+/// Solve forward DoD and backward pull RoI propagation, optionally accounting for EWA's
+/// `lambda_min` mip count and `0.5 * sqrt(lambda_max)` tap halo when `ewa` is enabled.
+pub(super) fn solve_clip_domain_with(
+    frame: PixelBox,
+    source_dod: PixelBox,
+    ops: &[DomainOp],
+    crop: Option<Rect>,
+    to_output: &Affine,
+    canvas: PixelBox,
+    ewa: bool,
 ) -> ClipDomainPlan {
     let k = ops.len();
     let mut dods = Vec::with_capacity(k + 1);
@@ -596,10 +646,17 @@ pub(super) fn solve_clip_domain(
         };
     }
 
-    // Backward pull RoI: pull canvas demand back through `to_output` (+1 px bilinear/AA pad),
-    // intersect with `final_dod`, then propagate backward through each op.
+    // Backward pull RoI: pull canvas demand back through `to_output` (+1 px bilinear/AA pad,
+    // expanded to the EWA filter halo when `ewa` is enabled), intersect with `final_dod`, then
+    // propagate backward through each op.
+    let full_size = (frame.width() as usize, frame.height() as usize);
+    let (h_steps, pull_pad) = if ewa {
+        ewa_steps_and_pad(full_size, to_output)
+    } else {
+        (halving_steps(full_size, to_output), 1)
+    };
     let mut rois = vec![PixelBox::EMPTY; k + 1];
-    let pulled_out = affine_backward_box(to_output, canvas_dod, frame, 1)
+    let pulled_out = affine_backward_box(to_output, canvas_dod, frame, pull_pad)
         .intersect(final_dod)
         .clamp_to(frame);
     rois[k] = pulled_out;
@@ -623,23 +680,27 @@ pub(super) fn solve_clip_domain(
     }
 
     let tight_work_box = if can_tight && !work.is_empty() {
-        // Add 1-px transparent guard ring around `work` (clamped to `frame`) so edge-clamped
-        // filters and bilinear `Landing` edge sampling see `(0, 0, 0, 0)` on interior cuts and
-        // exact frame edges wherever `work` touches `frame`.
-        let mut boxed = work.dilate(1, 1).clamp_to(frame);
-        let full_size = (frame.width() as usize, frame.height() as usize);
-        let h_steps = halving_steps(full_size, to_output);
+        // Add a transparent guard ring around `work` (clamped to `frame`) so edge-clamped
+        // filters and bilinear/EWA sampling see `(0, 0, 0, 0)` on interior cuts and exact frame
+        // edges wherever `work` touches `frame`.
+        let guard = pull_pad.max(1);
+        let mut boxed = work.dilate(guard, guard).clamp_to(frame);
         if h_steps > 0 {
             let align = 1i32 << h_steps.min(6);
             boxed = boxed.align_to_grid(align, frame);
             let tight_size = (boxed.width() as usize, boxed.height() as usize);
+            let tight_steps = if ewa {
+                ewa_steps_and_pad(tight_size, to_output).0
+            } else {
+                halving_steps(tight_size, to_output)
+            };
             // Only keep tight allocation under mip halving if the aligned box preserves the exact
             // halving count and 2^k grid alignment with the full frame.
             let aligned_ok = boxed.x0 % align == 0
                 && boxed.y0 % align == 0
                 && (boxed.x1 % align == 0 || boxed.x1 == frame.x1)
                 && (boxed.y1 % align == 0 || boxed.y1 == frame.y1)
-                && halving_steps(tight_size, to_output) == h_steps;
+                && tight_steps == h_steps;
             if !aligned_ok {
                 boxed = frame;
             }

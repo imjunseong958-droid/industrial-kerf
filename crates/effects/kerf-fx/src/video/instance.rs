@@ -134,6 +134,7 @@ pub use super::vfx::gpu::OpDomain;
 pub enum GpuEffect {
     Op(super::gpufx::FxOp),
     Kernel(super::vfx::gpu::Kernel),
+    Correct(kerf_draw::correct::Correction),
 }
 
 impl GpuEffect {
@@ -181,6 +182,17 @@ impl GpuEffect {
                 _ => None,
             },
             Self::Kernel(_) => None,
+            Self::Correct(c) => Some(kerf_kernel::fusion::PixelOp::ColorBasic {
+                exposure: c.exposure,
+                gain: c.gain,
+                contrast: c.contrast,
+                brightness: c.brightness,
+                saturation: c.saturation,
+                gamma: c.gamma,
+                shadows: c.shadows,
+                highlights: c.highlights,
+                vibrance: c.vibrance,
+            }),
         }
     }
 
@@ -189,7 +201,7 @@ impl GpuEffect {
     pub fn as_spatial_op(&self) -> Option<kerf_kernel::spatial::SpatialOp> {
         match self {
             Self::Op(op) => super::gpu::as_spatial_op(op),
-            Self::Kernel(_) => None,
+            Self::Kernel(_) | Self::Correct(_) => None,
         }
     }
 
@@ -198,7 +210,7 @@ impl GpuEffect {
     pub fn as_spatial_op_sized(&self, size: (u32, u32)) -> Option<kerf_kernel::spatial::SpatialOp> {
         match self {
             Self::Op(op) => super::gpu::as_spatial_op_sized(op, size),
-            Self::Kernel(_) => None,
+            Self::Kernel(_) | Self::Correct(_) => None,
         }
     }
 
@@ -217,6 +229,12 @@ impl GpuEffect {
 
     /// Whether this single effect prefers execution through the fused E-Graph path even alone.
     pub fn prefers_fused(&self) -> bool {
+        if matches!(
+            self,
+            Self::Op(super::gpufx::FxOp::Resample(r)) if r.ewa
+        ) {
+            return true;
+        }
         self.as_pixel_op()
             .is_some_and(|op| op.kind().prefers_fused())
     }
@@ -280,6 +298,7 @@ impl GpuEffect {
         match self {
             Self::Op(op) => super::gpu::run(frame, picture, std::slice::from_ref(op)),
             Self::Kernel(kernel) => kernel.run(frame, picture),
+            Self::Correct(correction) => Some(frame.correct(picture, correction)),
         }
     }
 
@@ -289,6 +308,16 @@ impl GpuEffect {
         use super::gpufx::FxOp;
         match self {
             Self::Kernel(kernel) => kernel.domain_semantics(),
+            Self::Correct(c) => {
+                let zero_offset = c.brightness.abs() <= 1e-6
+                    && (c.contrast - 1.0).abs() <= 1e-6
+                    && c.shadows.iter().all(|v| v.abs() <= 1e-6);
+                if zero_offset {
+                    OpDomain::Pointwise
+                } else {
+                    OpDomain::FullFrame
+                }
+            }
             Self::Op(op) => match op {
                 FxOp::BlackWhite
                 | FxOp::LeaveColor { .. }

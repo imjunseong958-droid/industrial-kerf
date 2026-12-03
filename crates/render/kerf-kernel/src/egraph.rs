@@ -608,6 +608,13 @@ impl ToneLut1D {
                         if flags != 0 && (flags & !(LUMETRI_CONTRAST | LUMETRI_FADED)) == 0
                 )
             }
+            PixelOp::ColorBasic { gain, .. } => {
+                gain.is_finite()
+                    && matches!(
+                        op.kind(),
+                        OpKind::ColorBasic { flags } if flags == crate::fusion::BASIC_EXPOSURE
+                    )
+            }
             _ => false,
         }
     }
@@ -662,6 +669,7 @@ impl ToneLut1D {
                 }
                 v.clamp(0.0, 1.0)
             }
+            PixelOp::ColorBasic { gain, .. } => (x * *gain).clamp(0.0, 1.0),
             _ => x,
         }
     }
@@ -850,6 +858,101 @@ fn pixel_as_color_matrix(op: &PixelOp) -> Option<(bool, ColorMatrix4, bool)> {
                 None
             }
         }
+        PixelOp::ColorBasic {
+            gain,
+            contrast,
+            brightness,
+            saturation,
+            ..
+        } => {
+            use crate::fusion::{
+                color_basic_eq_affine, BASIC_EQ_CHROMA_AFFINE, BASIC_EQ_Y_AFFINE, BASIC_EXPOSURE,
+            };
+            let OpKind::ColorBasic { flags } = op.kind() else {
+                return None;
+            };
+            if flags == 0 {
+                return Some((false, ColorMatrix4::identity(), true));
+            }
+            if flags == BASIC_EXPOSURE {
+                let mat = ColorMatrix4::diag(*gain, *gain, *gain);
+                return mat.is_finite().then_some((false, mat, true));
+            }
+            let affine_mask = BASIC_EXPOSURE | BASIC_EQ_Y_AFFINE | BASIC_EQ_CHROMA_AFFINE;
+            if (flags & !affine_mask) != 0 {
+                return None;
+            }
+            // Exposure + affine YCbCr eq folds into one exact sRGB affine matrix ONLY when every
+            // intermediate clamp is provably inactive on `[0, 1]^3`:
+            // - exposure clamp inactive iff `gain <= 1.0`
+            // - Y code clamp inactive iff `y_aff([16, 235]) ⊆ [0, 255]`
+            // - Cb/Cr code clamp inactive iff `c_aff([16, 240]) ⊆ [0, 255]`
+            if (flags & BASIC_EXPOSURE) != 0 && (*gain < 0.0 || *gain > 1.0) {
+                return None;
+            }
+            let (my, by) = if (flags & BASIC_EQ_Y_AFFINE) != 0 {
+                let (m, b) = color_basic_eq_affine(*contrast, *brightness);
+                let lo = (16.0 * m + b).min(235.0 * m + b);
+                let hi = (16.0 * m + b).max(235.0 * m + b);
+                if lo < 0.0 || hi > 255.0 {
+                    return None;
+                }
+                (m, b)
+            } else {
+                (1.0, 0.0)
+            };
+            let (mc, bc) = if (flags & BASIC_EQ_CHROMA_AFFINE) != 0 {
+                let (m, b) = color_basic_eq_affine(*saturation, 0.0);
+                let lo = (16.0 * m + b).min(240.0 * m + b);
+                let hi = (16.0 * m + b).max(240.0 * m + b);
+                if lo < 0.0 || hi > 255.0 {
+                    return None;
+                }
+                (m, b)
+            } else {
+                (1.0, 0.0)
+            };
+            // Compose: exposure -> BT.601 studio RGB->YCbCr -> affine Y/Cb/Cr -> studio YCbCr->RGB.
+            let exp_m = if (flags & BASIC_EXPOSURE) != 0 {
+                ColorMatrix4::diag(*gain, *gain, *gain)
+            } else {
+                ColorMatrix4::identity()
+            };
+            let to_ycc = ColorMatrix4 {
+                m: [
+                    [219.0 * 0.299, 219.0 * 0.587, 219.0 * 0.114, 16.0],
+                    [224.0 * -0.168_736, 224.0 * -0.331_264, 224.0 * 0.5, 128.0],
+                    [224.0 * 0.5, 224.0 * -0.418_688, 224.0 * -0.081_312, 128.0],
+                ],
+            };
+            let eq_m = ColorMatrix4 {
+                m: [[my, 0.0, 0.0, by], [0.0, mc, 0.0, bc], [0.0, 0.0, mc, bc]],
+            };
+            let from_ycc = ColorMatrix4 {
+                m: [
+                    [
+                        1.0 / 219.0,
+                        0.0,
+                        1.402 / 224.0,
+                        -16.0 / 219.0 - 1.402 * 128.0 / 224.0,
+                    ],
+                    [
+                        1.0 / 219.0,
+                        -0.344_136 / 224.0,
+                        -0.714_136 / 224.0,
+                        -16.0 / 219.0 + (0.344_136 + 0.714_136) * 128.0 / 224.0,
+                    ],
+                    [
+                        1.0 / 219.0,
+                        1.772 / 224.0,
+                        0.0,
+                        -16.0 / 219.0 - 1.772 * 128.0 / 224.0,
+                    ],
+                ],
+            };
+            let mat = exp_m.compose(&to_ycc).compose(&eq_m).compose(&from_ycc);
+            mat.is_finite().then_some((false, mat, true))
+        }
         _ => None,
     }
 }
@@ -875,6 +978,7 @@ struct HomographyPayload {
     opacity: f32,
     valid: bool,
     full_rect: bool,
+    ewa: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1021,6 +1125,7 @@ impl StageArena {
                 opacity: 0.0,
                 valid: false,
                 full_rect: true,
+                ewa: inner.ewa || outer.ewa,
             });
             self.composed_h.insert((inner_id, outer_id), id);
             return Some(id);
@@ -1028,22 +1133,35 @@ impl StageArena {
         if !inner.full_rect {
             return None;
         }
+        let ewa_margin = if outer.ewa { 4.0f32 } else { 0.0f32 };
         // Verify exact finite-canvas boundary equivalence so folding `phi_2* o phi_1*` never
         // resurrects pixels that `inner` (`phi_1*`) clipped outside `inner.rect`:
         // 1. If `outer` maps all 4 pixel-center corners of `outer.rect` strictly inside `inner`'s
-        //    interior bilinear support `[x0+0.5, x1-0.5] x [y0+0.5, y1-0.5]` with `w > 0`, then by
-        //    projective convexity EVERY output pixel stays inside `inner.rect`.
+        //    interior support (padded by EWA footprint radius when `outer.ewa`) with `w > 0`, then
+        //    by projective convexity EVERY output pixel stays inside `inner.rect`.
         // 2. Else if `outer` is an exact integer pixel translation, intersecting `outer.rect` with
         //    the preimage of `inner.rect` is bit-exact at every pixel including all 4 borders.
         let (ix0, ix1, iy0, iy1) = (
-            inner.rect[0] as f32 + 0.5,
-            inner.rect[1] as f32 - 0.5,
-            inner.rect[2] as f32 + 0.5,
-            inner.rect[3] as f32 - 0.5,
+            inner.rect[0] as f32 + 0.5 + ewa_margin,
+            inner.rect[1] as f32 - 0.5 - ewa_margin,
+            inner.rect[2] as f32 + 0.5 + ewa_margin,
+            inner.rect[3] as f32 - 0.5 - ewa_margin,
         );
         let (ox0, ox1, oy0, oy1) = (outer.rect[0], outer.rect[1], outer.rect[2], outer.rect[3]);
         let new_rect = if ox0 >= ox1 || oy0 >= oy1 || ix0 > ix1 || iy0 > iy1 {
-            [0; 4]
+            if outer.h.is_integer_translation() {
+                let [_, _, _, _, dx, dy] = outer.h.as_affine()?;
+                let (kx, ky) = (dx.round() as i64, dy.round() as i64);
+                let nx0 = (ox0 as i64).max(inner.rect[0] as i64 - kx).max(0) as u32;
+                let nx1 = (ox1 as i64).min(inner.rect[1] as i64 - kx).max(0) as u32;
+                let ny0 = (oy0 as i64).max(inner.rect[2] as i64 - ky).max(0) as u32;
+                let ny1 = (oy1 as i64).min(inner.rect[3] as i64 - ky).max(0) as u32;
+                [nx0, nx1.max(nx0), ny0, ny1.max(ny0)]
+            } else if ox0 >= ox1 || oy0 >= oy1 {
+                [0; 4]
+            } else {
+                return None;
+            }
         } else {
             let corners = [
                 (ox0 as f32 + 0.5, oy0 as f32 + 0.5),
@@ -1084,6 +1202,7 @@ impl StageArena {
             opacity: inner.opacity * outer.opacity,
             valid: true,
             full_rect: outer.full_rect && new_rect == outer.rect,
+            ewa: inner.ewa || outer.ewa,
         });
         self.composed_h.insert((inner_id, outer_id), id);
         Some(id)
@@ -1171,6 +1290,7 @@ pub fn optimize_pipeline(
                         opacity,
                         valid,
                         full_rect: false,
+                        ewa: false,
                     });
                     if let Some(next) = eg.add(StageNode::Homography(id, cur)) {
                         cur = next;
@@ -1189,6 +1309,26 @@ pub fn optimize_pipeline(
                         opacity,
                         valid,
                         full_rect,
+                        ewa: false,
+                    });
+                    if let Some(next) = eg.add(StageNode::Homography(id, cur)) {
+                        cur = next;
+                    }
+                }
+                SpatialOp::HomographyEwa {
+                    h,
+                    rect,
+                    opacity,
+                    valid,
+                    full_rect,
+                } => {
+                    let id = arena.add_homography(HomographyPayload {
+                        h,
+                        rect,
+                        opacity,
+                        valid,
+                        full_rect,
+                        ewa: true,
                     });
                     if let Some(next) = eg.add(StageNode::Homography(id, cur)) {
                         cur = next;
@@ -1200,7 +1340,7 @@ pub fn optimize_pipeline(
                         cur = next;
                     }
                 }
-                SpatialOp::BoxStencil { .. } | SpatialOp::HomographyEwa { .. } => {
+                SpatialOp::BoxStencil { .. } => {
                     let id = arena.add_stencil(*sp);
                     if let Some(next) = eg.add(StageNode::BoxStencil(id, cur)) {
                         cur = next;
@@ -1647,7 +1787,15 @@ pub fn optimize_pipeline(
             StageNode::Input => break,
             StageNode::Homography(id, c) => {
                 let h = &arena.homographies[id as usize];
-                let sp = if let Some(inv) = h.h.as_affine()
+                let sp = if h.ewa {
+                    SpatialOp::HomographyEwa {
+                        h: h.h,
+                        rect: h.rect,
+                        opacity: h.opacity,
+                        valid: h.valid,
+                        full_rect: h.full_rect,
+                    }
+                } else if let Some(inv) = h.h.as_affine()
                     && !h.full_rect
                 {
                     SpatialOp::Pullback {

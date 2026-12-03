@@ -264,6 +264,17 @@ pub fn mix(a: &Image, b: &Image, w: f32) -> Image {
     out
 }
 
+/// Zero-copy cross-fade of two flat RGBA `f32` buffers: `a·(1 − w) + b·w`.
+pub fn mix_rgba_slices(a: &[f32], b: &[f32], w: f32) -> Vec<f32> {
+    if a.len() != b.len() {
+        return if w < 0.5 { a.to_vec() } else { b.to_vec() };
+    }
+    a.par_iter()
+        .zip(b.par_iter())
+        .map(|(&p, &q)| p + (q - p) * w)
+        .collect()
+}
+
 /// The frame a fraction `w` of the way from `a` to `b`, each moved along the motion between them
 /// before they are cross-faded.
 pub fn interpolate(a: &Image, b: &Image, w: f32) -> Image {

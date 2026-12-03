@@ -799,7 +799,15 @@ pub fn as_spatial_op_sized(op: &FxOp, size: (u32, u32)) -> Option<SpatialOp> {
                     let inv = [
                         m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32,
                     ];
-                    if full_rect {
+                    if r.ewa {
+                        SpatialOp::HomographyEwa {
+                            h: Homography3::from_affine(inv),
+                            rect: r.rect,
+                            opacity,
+                            valid: true,
+                            full_rect,
+                        }
+                    } else if full_rect {
                         SpatialOp::Homography {
                             h: Homography3::from_affine(inv),
                             rect: r.rect,
@@ -1076,7 +1084,11 @@ pub fn run(frame: &mut Frame<'static>, picture: Picture, ops: &[FxOp]) -> Option
             }
         }
         let single_prefers = stages.len() == 1
-            && matches!(&stages[0], PipelineStage::Pixel(op) if op.kind().prefers_fused());
+            && match &stages[0] {
+                PipelineStage::Pixel(op) => op.kind().prefers_fused(),
+                PipelineStage::Spatial(SpatialOp::HomographyEwa { .. }) => true,
+                _ => false,
+            };
         if stages.len() >= 2 || single_prefers {
             current = run_pipeline(frame, current, &stages)?;
             i = j;

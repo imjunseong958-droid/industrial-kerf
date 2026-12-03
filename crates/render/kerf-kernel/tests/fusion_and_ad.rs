@@ -1229,3 +1229,137 @@ fn pullback_metric_ewa_matches_dual_ad_unit_scale_and_suppresses_aliasing() {
     assert!(shader.wgsl.contains("fn sample_ewa("));
     assert!(shader.wgsl.contains("fn fused("));
 }
+
+#[test]
+fn color_basic_fuses_in_egraph_and_ewa_homography_composes_in_pgl3() {
+    use kerf_kernel::egraph::{optimize_pipeline, EGraphLimits, Homography3, PipelineStage};
+    use kerf_kernel::spatial::SpatialOp;
+
+    // 1. Full `PixelOp::ColorBasic` (exposure + eq + balance + vibrance) fuses with adjacent
+    //    sRGB grade ops, cancels internal color-gauge round-trips, and matches sequential eval.
+    let chain = vec![
+        PixelOp::BrightnessContrast { br: 0.08, co: 1.15 },
+        PixelOp::ColorBasic {
+            exposure: 0.35,
+            gain: 0.35_f32.exp2(),
+            contrast: 1.12,
+            brightness: -0.04,
+            saturation: 0.85,
+            gamma: 1.05,
+            shadows: [0.08, -0.03, -0.05],
+            highlights: 0.06,
+            vibrance: 0.25,
+        },
+        PixelOp::Levels {
+            ib: 0.02,
+            iw: 0.96,
+            ob: 0.01,
+            ow: 0.99,
+            g: 0.92,
+        },
+    ];
+    let kinds: Vec<OpKind> = chain.iter().map(PixelOp::kind).collect();
+    let compiled = compile_fused(&kinds);
+    assert!(
+        compiled.stats.gauge_cancellations >= 6,
+        "expected >= 6 gauge cancellations across ColorBasic chain, got {:?}",
+        compiled.stats
+    );
+    let sample = [0.24_f32, 0.41, 0.19, 0.85];
+    let fused_px = eval_fused(sample, &chain);
+    let mut seq_px = sample;
+    for op in &chain {
+        seq_px = eval_fused(seq_px, std::slice::from_ref(op));
+    }
+    for c in 0..4 {
+        assert!(
+            (fused_px[c] - seq_px[c]).abs() < 1e-5,
+            "ColorBasic fused mismatch ch {c}: fused={} seq={}",
+            fused_px[c],
+            seq_px[c]
+        );
+    }
+
+    // 2. Non-clipping affine EQ ColorBasic folds into a single sRGB ColorMatrix4 inside E-Graph.
+    let affine_basic = PipelineStage::Pixel(PixelOp::ColorBasic {
+        exposure: 0.0,
+        gain: 1.0,
+        contrast: 0.9,
+        brightness: 0.0,
+        saturation: 0.8,
+        gamma: 1.0,
+        shadows: [0.0; 3],
+        highlights: 0.0,
+        vibrance: 0.0,
+    });
+    let (_, mat_stats) = optimize_pipeline(
+        &[
+            affine_basic,
+            PipelineStage::Pixel(PixelOp::BrightnessContrast { br: 0.02, co: 1.05 }),
+        ],
+        EGraphLimits::default(),
+    );
+    assert!(
+        mat_stats.matrices_folded >= 1,
+        "expected affine ColorBasic + BrightnessContrast to fold in E-Graph: {mat_stats:?}"
+    );
+
+    // 3. Adjacent `HomographyEwa` stages compose into a single `HomographyEwa` via PGL(3) when
+    //    the outer mapping stays strictly inside the inner rect (+ 4 px EWA margin), and stay
+    //    separate when the outer mapping reaches past the inner clipping boundary.
+    let h1 = Homography3::from_affine([2.0, 0.0, 0.0, 1.5, 4.0, 2.0]);
+    let h2_interior = Homography3::from_affine([0.5, 0.04, -0.04, 0.5, 16.0, 16.0]);
+    let (ewa_stages, _) = optimize_pipeline(
+        &[
+            PipelineStage::Spatial(SpatialOp::HomographyEwa {
+                h: h1,
+                rect: [0, 64, 0, 64],
+                opacity: 1.0,
+                valid: true,
+                full_rect: true,
+            }),
+            PipelineStage::Spatial(SpatialOp::HomographyEwa {
+                h: h2_interior,
+                rect: [0, 64, 0, 64],
+                opacity: 0.8,
+                valid: true,
+                full_rect: true,
+            }),
+        ],
+        EGraphLimits::default(),
+    );
+    assert_eq!(ewa_stages.len(), 1, "expected PGL(3) EWA composition");
+    assert!(
+        matches!(
+            ewa_stages[0],
+            PipelineStage::Spatial(SpatialOp::HomographyEwa { .. })
+        ),
+        "composed stage must retain HomographyEwa: {:?}",
+        ewa_stages[0]
+    );
+    let h2_outside = Homography3::from_affine([1.5, 0.25, -0.1, 2.0, -3.0, 5.0]);
+    let (guarded_stages, _) = optimize_pipeline(
+        &[
+            PipelineStage::Spatial(SpatialOp::HomographyEwa {
+                h: h1,
+                rect: [0, 64, 0, 64],
+                opacity: 1.0,
+                valid: true,
+                full_rect: true,
+            }),
+            PipelineStage::Spatial(SpatialOp::HomographyEwa {
+                h: h2_outside,
+                rect: [0, 64, 0, 64],
+                opacity: 0.8,
+                valid: true,
+                full_rect: true,
+            }),
+        ],
+        EGraphLimits::default(),
+    );
+    assert_eq!(
+        guarded_stages.len(),
+        2,
+        "boundary-crossing EWA homographies must not compose"
+    );
+}

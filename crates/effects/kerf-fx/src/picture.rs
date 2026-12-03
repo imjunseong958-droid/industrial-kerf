@@ -55,7 +55,6 @@ pub enum OnGpu {
     /// It changes nothing as it is set, and there is nothing to run.
     Nothing,
     Effect(instance::GpuEffect),
-    Correct(Correction),
     /// Track Matte Key (`key.trackmatte`): multiplies the layer by 0-based video track `track`.
     TrackMatte {
         track: usize,
@@ -136,7 +135,7 @@ impl KernelEffect for Correct {
         Some(if correction.is_identity() {
             OnGpu::Nothing
         } else {
-            OnGpu::Correct(correction)
+            OnGpu::Effect(instance::GpuEffect::Correct(correction))
         })
     }
 }

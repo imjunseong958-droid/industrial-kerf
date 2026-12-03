@@ -1257,6 +1257,7 @@ fn spatial_fused_chains_translate_to_opencl_and_match_cpu_on_gpu() {
             inv: Some(rot_inv),
             rect: [4, (w - 4) as u32, 3, (h - 3) as u32],
             opacity: 0.85,
+            ewa: false,
         }),
         FxOp::AscCdl {
             slope: [1.14, 0.96, 0.88],
@@ -1980,5 +1981,89 @@ fn wave5_l1_camera_path_crop_invariant_cache_and_gpu_temporal_warp_match_cpu() {
     assert!(
         min_alpha_rf >= 0.999,
         "auto_reframe exposed border pixel: min_alpha={min_alpha_rf}"
+    );
+}
+
+#[test]
+fn color_basic_fuses_into_grade_chains_and_crop_minification_uses_gpu_ewa() {
+    use crate::video::instance::GpuEffect;
+    use kerf_draw::correct::Correction;
+    use kerf_geom::Affine;
+
+    // 1. `GpuEffect::Correct` exposes `PixelOp::ColorBasic`, so `color.basic` inside a grade
+    //    chain fuses into a single GPU pass and matches CPU `Correction::apply` on GPU.
+    let corr = Correction {
+        exposure: 0.4,
+        gain: 0.4_f32.exp2(),
+        contrast: 1.18,
+        brightness: -0.03,
+        saturation: 0.75,
+        gamma: 1.08,
+        shadows: [0.1, -0.04, -0.06],
+        highlights: 0.05,
+        vibrance: 0.3,
+    };
+    let basic_op = GpuEffect::Correct(corr);
+    let basic_pixel = basic_op
+        .as_pixel_op()
+        .expect("GpuEffect::Correct must fuse as PixelOp::ColorBasic");
+
+    // 2. Minified `Resample { ewa: true }` lowers to `SpatialOp::HomographyEwa` and matches CPU.
+    let (w, h) = (96usize, 64usize);
+    let minify_op = FxOp::Resample(crate::video::gpufx::Resample {
+        inv: Some(Affine::scale(3.2, 2.5)),
+        rect: [0, w as u32, 0, h as u32],
+        opacity: 1.0,
+        ewa: true,
+    });
+    assert!(
+        matches!(
+            GpuEffect::Op(minify_op.clone()).as_spatial_op_sized((w as u32, h as u32)),
+            Some(kerf_kernel::spatial::SpatialOp::HomographyEwa { .. })
+        ),
+        "minified Resample must lower to HomographyEwa"
+    );
+
+    let Some(gpu) = kerf_gpu::shared() else {
+        eprintln!("no GPU; skipping GPU parity check");
+        return;
+    };
+    let image = Image {
+        w,
+        h,
+        px: picture(w as u32, h as u32),
+    };
+    let mut cpu_basic = image.clone();
+    cpu_basic.map_encoded(|rgb| corr.apply(rgb));
+    let cx0 = cx(Tick::ZERO, 1.0);
+    let bc = FxOp::eval(
+        &effect(
+            "brightness_contrast",
+            &[("brightness", fl(10.0)), ("contrast", fl(15.0))],
+        ),
+        &cx0,
+        w,
+        h,
+    )
+    .expect("bc");
+    bc.apply(&mut cpu_basic);
+    let bc_pixel = GpuEffect::Op(bc).as_pixel_op().expect("bc pixel op");
+    let mut frame = gpu.frame();
+    let pic = frame.image(&image);
+    let out = super::run_fused(&mut frame, pic, &[basic_pixel, bc_pixel]).expect("fused run");
+    let gpu_px = frame.read_floats(&out).expect("read back");
+    let (worst, flips) = compare(&cpu_basic.px, &gpu_px);
+    assert!(
+        worst <= EXACT * 4.0 && flips <= FLIPS,
+        "ColorBasic fused chain drifted from CPU: worst={worst:.2e}, flips={flips:.4}"
+    );
+
+    let mut cpu_ewa = image.clone();
+    minify_op.apply(&mut cpu_ewa);
+    let gpu_ewa = on_gpu(gpu, &image, &[minify_op]);
+    let (worst_e, flips_e) = compare(&cpu_ewa.px, &gpu_ewa);
+    assert!(
+        worst_e <= 1e-3 && flips_e == 0.0,
+        "Resample EWA GPU drifted from CPU: worst={worst_e:.2e}, flips={flips_e:.4}"
     );
 }

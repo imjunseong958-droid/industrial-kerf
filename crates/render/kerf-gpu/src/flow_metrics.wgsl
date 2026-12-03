@@ -85,28 +85,45 @@ fn luma_of(c: vec4<f32>) -> f32 {
     return 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
 }
 
+// 18x18 (16x16 + 1 px halo) luma tile in workgroup LDS (1,296 bytes): cuts global loads 6.3x.
+var<workgroup> sobel_tile: array<f32, 324>;
+
 // Sobel edge extraction + JFA Euclidean seed initialization on `tex_a`.
 // Outputs `vec4(seed_x, seed_y, is_edge, mag)`.
 @compute @workgroup_size(16, 16)
-fn sobel_edges(@builtin(global_invocation_id) id: vec3<u32>) {
+fn sobel_edges(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
     let size = textureDimensions(dst);
+    let s = vec2<i32>(size);
+    let origin = vec2<i32>(i32(wid.x * 16u) - 1, i32(wid.y * 16u) - 1);
+    for (var i = lidx; i < 324u; i += 256u) {
+        let tx = i32(i % 18u);
+        let ty = i32(i / 18u);
+        let sp = clamp(origin + vec2<i32>(tx, ty), vec2<i32>(0), s - vec2<i32>(1));
+        sobel_tile[i] = luma_of(textureLoad(tex_a, sp, 0));
+    }
+    workgroupBarrier();
     if id.x >= size.x || id.y >= size.y {
         return;
     }
-    let s = vec2<i32>(size);
     let p = vec2<i32>(id.xy);
-    let xm = max(p.x - 1, 0);
-    let xp = min(p.x + 1, s.x - 1);
-    let ym = max(p.y - 1, 0);
-    let yp = min(p.y + 1, s.y - 1);
-    let tl = luma_of(textureLoad(tex_a, vec2<i32>(xm, ym), 0));
-    let tc = luma_of(textureLoad(tex_a, vec2<i32>(p.x, ym), 0));
-    let tr = luma_of(textureLoad(tex_a, vec2<i32>(xp, ym), 0));
-    let ml = luma_of(textureLoad(tex_a, vec2<i32>(xm, p.y), 0));
-    let mr = luma_of(textureLoad(tex_a, vec2<i32>(xp, p.y), 0));
-    let bl = luma_of(textureLoad(tex_a, vec2<i32>(xm, yp), 0));
-    let bc = luma_of(textureLoad(tex_a, vec2<i32>(p.x, yp), 0));
-    let br = luma_of(textureLoad(tex_a, vec2<i32>(xp, yp), 0));
+    let cx = lid.x + 1u;
+    let cy = lid.y + 1u;
+    let r0 = (cy - 1u) * 18u;
+    let r1 = cy * 18u;
+    let r2 = (cy + 1u) * 18u;
+    let tl = sobel_tile[r0 + cx - 1u];
+    let tc = sobel_tile[r0 + cx];
+    let tr = sobel_tile[r0 + cx + 1u];
+    let ml = sobel_tile[r1 + cx - 1u];
+    let mr = sobel_tile[r1 + cx + 1u];
+    let bl = sobel_tile[r2 + cx - 1u];
+    let bc = sobel_tile[r2 + cx];
+    let br = sobel_tile[r2 + cx + 1u];
     let gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
     let gy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr);
     let mag = length(vec2<f32>(gx, gy)) * 0.25;

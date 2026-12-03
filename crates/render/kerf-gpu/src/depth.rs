@@ -1955,14 +1955,14 @@ impl Frame<'_> {
     /// `depths` row by row, as wide as the canvas and as tall, in place of what
     /// [`Frame::project`] would write. A mesh is drawn so.
     pub fn lay_depths(&mut self, layers: &Layers, depths: &[f32], w: u32) {
-        let bytes: Vec<u8> = depths.iter().flat_map(|far| far.to_le_bytes()).collect();
         let h = layers
             .h
             .min((depths.len() as u32).checked_div(w).unwrap_or(0));
         if w == 0 || h == 0 {
             return;
         }
-        let drawn = self.upload(wgpu::TextureFormat::R32Float, (w, h), &bytes, w * 4);
+        let bytes: &[u8] = bytemuck::cast_slice(&depths[..(w as usize) * (h as usize)]);
+        let drawn = self.upload(wgpu::TextureFormat::R32Float, (w, h), bytes, w * 4);
         let (x, y) = layers.tile_origin(layers.laid.len() as u32);
         self.encoder.copy_texture_to_texture(
             drawn.as_image_copy(),

@@ -435,6 +435,66 @@ impl Image {
         })
     }
 
+    /// How this picture lands in a `w` × `h` one through `m` using mip-assisted anisotropic EWA
+    /// matching `kerf_gpu::Frame::composite_ewa`: halves `floor(0.5 * log2(max(lambda_min, 1)))`
+    /// times (clamped to `0..=6`, stopping at `< 4` px), falling back identically to
+    /// [`Self::placement`] when `lambda_max <= 1.0001`.
+    pub(crate) fn placement_ewa(
+        &self,
+        w: usize,
+        h: usize,
+        m: &Affine,
+        rect: Rect,
+    ) -> Option<Placement<'_>> {
+        let inv = m.inverse()?;
+        if rect.w <= 0.0 || rect.h <= 0.0 || self.w == 0 || self.h == 0 {
+            return None;
+        }
+        let (ux, uy, vx, vy) = (inv.a, inv.c, inv.b, inv.d);
+        let ga = ux * ux + vx * vx;
+        let gb = ux * uy + vx * vy;
+        let gc = uy * uy + vy * vy;
+        let half_tr = 0.5 * (ga + gc);
+        let diff = 0.5 * (ga - gc);
+        let disc = (diff * diff + gb * gb).sqrt();
+        let lambda_max = (half_tr + disc).max(0.0);
+        let lambda_min = (half_tr - disc).max(0.0);
+        if lambda_max <= 1.0 + 1e-4 {
+            return Some(Placement {
+                image: std::borrow::Cow::Borrowed(self),
+                at: Landing::new((self.w, self.h), (w, h), m, rect)?,
+            });
+        }
+        let mip_target = (0.5 * lambda_min.max(1.0).log2()).floor().clamp(0.0, 6.0) as u32;
+        let mut cur_m = *m;
+        let mut cur_rect = rect;
+        let mut mip_img: Option<Image> = None;
+        for _ in 0..mip_target {
+            let (sw, sh) = mip_img.as_ref().map_or((self.w, self.h), |p| (p.w, p.h));
+            if sw < 4 || sh < 4 {
+                break;
+            }
+            let next = mip_img.as_ref().unwrap_or(self).downsample2();
+            mip_img = Some(next);
+            cur_m = cur_m.then_apply(&Affine::scale(2.0, 2.0));
+            cur_rect = Rect::new(
+                cur_rect.x / 2.0,
+                cur_rect.y / 2.0,
+                cur_rect.w / 2.0,
+                cur_rect.h / 2.0,
+            );
+        }
+        let (sw, sh) = mip_img.as_ref().map_or((self.w, self.h), |p| (p.w, p.h));
+        let at = Landing::new((sw, sh), (w, h), &cur_m, cur_rect)?;
+        Some(Placement {
+            image: match mip_img {
+                Some(img) => std::borrow::Cow::Owned(img),
+                None => std::borrow::Cow::Borrowed(self),
+            },
+            at,
+        })
+    }
+
     /// The picture at half its size, each pixel the mean of four.
     pub fn downsample2(&self) -> Image {
         let (w, h) = ((self.w / 2).max(1), (self.h / 2).max(1));
@@ -668,6 +728,116 @@ impl Placement<'_> {
         let covered = covered as f32;
         Some(sample.map(|value| value * covered))
     }
+
+    /// Precompute per-placement EWA filter axes and tap counts matching
+    /// `kerf-gpu/src/picture.wgsl::composite_ewa`.
+    pub(crate) fn ewa_params(&self) -> EwaParams {
+        let m = &self.at.inverse;
+        let (ux, uy, vx, vy) = (m.a as f32, m.c as f32, m.b as f32, m.d as f32);
+        let ga = ux * ux + vx * vx;
+        let gb = ux * uy + vx * vy;
+        let gc = uy * uy + vy * vy;
+        let half_tr = 0.5 * (ga + gc);
+        let diff = 0.5 * (ga - gc);
+        let disc = (diff * diff + gb * gb).sqrt();
+        let lambda_max = (half_tr + disc).max(0.0);
+        let lambda_min = (half_tr - disc).max(0.0);
+        if lambda_max <= 1.0001 {
+            return EwaParams {
+                active: false,
+                major_uv: [0.0; 2],
+                minor_uv: [0.0; 2],
+                n_maj: 1,
+                n_min: 1,
+            };
+        }
+        let vmax = if gb.abs() > 1e-10 * (ga + gc).max(1.0) {
+            let e1 = [lambda_max - gc, gb];
+            let e2 = [gb, lambda_max - ga];
+            let d1 = e1[0] * e1[0] + e1[1] * e1[1];
+            let d2 = e2[0] * e2[0] + e2[1] * e2[1];
+            let chosen = if d1 >= d2 { e1 } else { e2 };
+            let inv_len = 1.0
+                / (chosen[0] * chosen[0] + chosen[1] * chosen[1])
+                    .max(1e-20)
+                    .sqrt();
+            [chosen[0] * inv_len, chosen[1] * inv_len]
+        } else if gc > ga {
+            [0.0, 1.0]
+        } else {
+            [1.0, 0.0]
+        };
+        let vmin = [-vmax[1], vmax[0]];
+        EwaParams {
+            active: true,
+            major_uv: [ux * vmax[0] + uy * vmax[1], vx * vmax[0] + vy * vmax[1]],
+            minor_uv: [ux * vmin[0] + uy * vmin[1], vx * vmin[0] + vy * vmin[1]],
+            n_maj: lambda_max.sqrt().ceil().clamp(1.0, 8.0) as usize,
+            n_min: lambda_min.sqrt().ceil().clamp(1.0, 2.0) as usize,
+        }
+    }
+
+    /// Sample using anisotropic Heckbert EWA matching `kerf-gpu/src/picture.wgsl::composite_ewa`.
+    #[inline]
+    pub fn sample_ewa(&self, x: usize, y: usize, ewa: &EwaParams) -> Option<[f32; 4]> {
+        if !ewa.active {
+            return self.sample(x, y);
+        }
+        let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+        let at = &self.at;
+        let m = &at.inverse;
+        let (u, v) = (m.a * px + m.c * py + m.e, m.b * px + m.d * py + m.f);
+        let rect = &at.rect;
+        let edge = |inside: f64, scale: f64| (inside / scale + 0.5).clamp(0.0, 1.0);
+        let covered = edge(u - rect.x, at.across)
+            * edge(rect.right() - u, at.across)
+            * edge(v - rect.y, at.down)
+            * edge(rect.bottom() - v, at.down);
+        if covered <= 0.0 {
+            return None;
+        }
+        let x_lo = (at.lo[0] + 0.5) as f32;
+        let x_hi = ((at.hi[0] - 0.5) as f32).max(x_lo);
+        let y_lo = (at.lo[1] + 0.5) as f32;
+        let y_hi = ((at.hi[1] - 0.5) as f32).max(y_lo);
+        let (uf, vf) = (u as f32, v as f32);
+        let mut acc = [0.0f32; 4];
+        let mut wsum = 0.0f32;
+        for j in 0..ewa.n_min {
+            let tj = if ewa.n_min > 1 {
+                (j as f32 + 0.5) / ewa.n_min as f32 - 0.5
+            } else {
+                0.0
+            };
+            for i in 0..ewa.n_maj {
+                let ti = if ewa.n_maj > 1 {
+                    (i as f32 + 0.5) / ewa.n_maj as f32 - 0.5
+                } else {
+                    0.0
+                };
+                let w = (-2.0 * (ti * ti + tj * tj)).exp();
+                let sx = (uf + ewa.major_uv[0] * ti + ewa.minor_uv[0] * tj).clamp(x_lo, x_hi);
+                let sy = (vf + ewa.major_uv[1] * ti + ewa.minor_uv[1] * tj).clamp(y_lo, y_hi);
+                let s = self.image.sample_bilinear_clamped(sx, sy);
+                for k in 0..4 {
+                    acc[k] += s[k] * w;
+                }
+                wsum += w;
+            }
+        }
+        let inv_w = covered as f32 / wsum.max(1e-8);
+        Some(acc.map(|value| value * inv_w))
+    }
+}
+
+/// Precomputed anisotropic EWA filter parameters for an affine [`Placement`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EwaParams {
+    active: bool,
+    major_uv: [f32; 2],
+    minor_uv: [f32; 2],
+    n_maj: usize,
+    n_min: usize,
 }
 
 #[cfg(test)]

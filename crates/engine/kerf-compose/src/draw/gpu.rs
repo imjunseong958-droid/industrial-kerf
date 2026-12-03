@@ -150,9 +150,6 @@ enum Op {
     Held(GpuEffect),
     /// An effect that keeps what is over 1 and not what is below 0.
     Gamut(GpuEffect),
-    Correct(Correction),
-    /// [`Op::Correct`], written for 0 to 1, on a picture holding values over 1.
-    HeldCorrect(Correction),
     /// Track Matte Key (`key.trackmatte`): multiplies the layer by 0-based video track `track`.
     TrackMatte {
         track: usize,
@@ -1458,7 +1455,6 @@ impl Drawing {
             match kerf_fx::picture::kernel(effect.fx.as_str())?.on_gpu(effect, &run)? {
                 kerf_fx::picture::OnGpu::Nothing => {}
                 kerf_fx::picture::OnGpu::Effect(op) => ops.push(Op::Effect(op)),
-                kerf_fx::picture::OnGpu::Correct(correction) => ops.push(Op::Correct(correction)),
                 kerf_fx::picture::OnGpu::TrackMatte {
                     track,
                     use_luma,
@@ -1487,9 +1483,6 @@ impl Drawing {
             if ops.len() > before {
                 match (way, ops.pop()) {
                     (Headroom::PerPixel, Some(Op::Effect(op))) => ops.push(Op::Held(op)),
-                    (Headroom::PerPixel, Some(Op::Correct(correction))) => {
-                        ops.push(Op::HeldCorrect(correction));
-                    }
                     (Headroom::Gamut, Some(Op::Effect(op))) => ops.push(Op::Gamut(op)),
                     (_, other) => ops.extend(other),
                 }
@@ -1785,6 +1778,14 @@ impl Drawing {
             Some(places) => {
                 frame.smeared(canvas, &ready.picture, &places, kept, ready.opacity, blend)
             }
+            None if self.pass == Pass::Picture => frame.composite_ewa(
+                canvas,
+                &ready.picture,
+                &ready.placement.to_output,
+                kept,
+                ready.opacity,
+                blend,
+            ),
             None => frame.composite(
                 canvas,
                 &ready.picture,
@@ -2989,13 +2990,14 @@ impl Drawing {
                     shape.size,
                 ),
             };
-            let dom_plan = dod::solve_clip_domain(
+            let dom_plan = dod::solve_clip_domain_with(
                 frame_box,
                 masked_dod,
                 &dom_ops,
                 pre_crop,
                 &shape.to_output,
                 canvas_box,
+                self.pass == Pass::Picture,
             );
             if dom_plan.culled {
                 return Some(None);
@@ -3016,7 +3018,6 @@ impl Drawing {
                             break;
                         }
                     }
-                    Op::Correct(c) => shifted.push(Op::Correct(*c)),
                     Op::TrackMatte {
                         track,
                         use_luma,
@@ -3558,16 +3559,6 @@ impl Drawing {
                     OpDomain::Affine { inv, rect } => dod::DomainOp::from_inverse_affine(inv, rect),
                     OpDomain::FullFrame => dod::DomainOp::FullFrame,
                 },
-                Op::Correct(c) => {
-                    let zero_offset = c.brightness.abs() <= 1e-6
-                        && (c.contrast - 1.0).abs() <= 1e-6
-                        && c.shadows.iter().all(|v| v.abs() <= 1e-6);
-                    if zero_offset {
-                        dod::DomainOp::Pointwise
-                    } else {
-                        dod::DomainOp::FullFrame
-                    }
-                }
                 Op::TrackMatte { track, reverse, .. } => {
                     if *reverse || *track >= sequence.tracks.len() {
                         dod::DomainOp::TrackMatte {
@@ -3591,7 +3582,6 @@ impl Drawing {
                 }
                 Op::Held(_)
                 | Op::Gamut(_)
-                | Op::HeldCorrect(_)
                 | Op::PosterizeTime { .. }
                 | Op::Overlay { .. }
                 | Op::MeshWarp { .. }
@@ -3667,13 +3657,14 @@ impl Drawing {
             shape.source_per,
             shape.size,
         );
-        let dom_plan = dod::solve_clip_domain(
+        let dom_plan = dod::solve_clip_domain_with(
             frame_box,
             masked_dod,
             &dom_ops,
             pre_crop,
             &shape.to_output,
             canvas_box,
+            self.pass == Pass::Picture,
         );
         dom_plan.canvas_dod
     }
@@ -3984,12 +3975,6 @@ impl Drawing {
                 Op::Effect(op) => op.run(frame, picture)?,
                 Op::Held(op) => op.run_held(frame, picture)?,
                 Op::Gamut(op) => op.run_in_gamut(frame, picture)?,
-                Op::Correct(correction) => frame.correct(picture, correction),
-                Op::HeldCorrect(correction) => {
-                    video::vfx::gpu::Kernel::held(frame, picture, |frame, unit| {
-                        Some(frame.correct(unit, correction))
-                    })?
-                }
                 Op::TrackMatte {
                     track,
                     use_luma,
