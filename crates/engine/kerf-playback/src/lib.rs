@@ -27,8 +27,8 @@ pub use drawn::{drawing_settled, Drawers, OnFrame};
 pub use loudness::LEVEL_FLOOR_DB;
 
 pub use timeline::{
-    preview_plan, CaptionCue, ClipKind, PlaybackClip, PlaybackSource, PlaybackTimeline,
-    ResolvedClip,
+    preview_plan, preview_plan_for, CaptionCue, ClipKind, PlaybackClip, PlaybackSource,
+    PlaybackTimeline, ResolvedClip,
 };
 
 use audio::{AudioRuntime, LevelTap};
@@ -369,7 +369,8 @@ impl PlaybackSession {
         project: kerf_model::Project,
         config: PlaybackConfig,
     ) -> Result<Self, PlaybackError> {
-        let timeline = PlaybackTimeline::from_project(&project)?;
+        let timeline =
+            PlaybackTimeline::from_project_sequence(&project, config.sequence.as_deref())?;
         let (command_tx, command_rx) = mpsc::sync_channel(COMMAND_QUEUE_CAPACITY);
         let event_queue_capacity = config.event_queue_capacity.max(8);
         let (event_tx, event_rx) = mpsc::sync_channel::<QueuedEvent>(event_queue_capacity);
@@ -383,6 +384,7 @@ impl PlaybackSession {
         let drawn = if config.composited || config.pass != kerf_model::Pass::Picture {
             Some(Drawn::open(
                 &project,
+                config.sequence.as_deref(),
                 config.frame_size(),
                 config.pass,
                 Arc::clone(&epoch),
@@ -543,6 +545,8 @@ pub struct PlaybackConfig {
     /// Which compositor pass to draw live (`Picture` by default; `Clay`, `Relative`/`Depth`,
     /// `Normals`, `Ids`, `Motion` automatically render via the compositor).
     pub pass: kerf_model::Pass,
+    /// Active sequence id to play (first sequence when `None`).
+    pub sequence: Option<String>,
     /// What lets the compositor's frames begin, for whoever opened the session to close
     /// before the process exits. Its own unless one is given.
     pub drawers: Drawers,
@@ -558,6 +562,7 @@ impl Default for PlaybackConfig {
             audio_enabled: true,
             composited: false,
             pass: kerf_model::Pass::Picture,
+            sequence: None,
             drawers: Drawers::default(),
         }
     }
@@ -594,6 +599,12 @@ impl PlaybackConfig {
         if pass != kerf_model::Pass::Picture {
             self.composited = true;
         }
+        self
+    }
+
+    /// Select which sequence of the project to play (defaults to the first sequence when `None`).
+    pub fn with_sequence(mut self, sequence: Option<String>) -> Self {
+        self.sequence = sequence;
         self
     }
 
@@ -765,7 +776,10 @@ impl Worker {
             WorkerCommand::Open {
                 project,
                 request_id,
-            } => match PlaybackTimeline::from_project(&project) {
+            } => match PlaybackTimeline::from_project_sequence(
+                &project,
+                self.config.sequence.as_deref(),
+            ) {
                 Ok(timeline) => {
                     self.accept_open(request_id);
                     self.stop_decoder();
@@ -774,7 +788,15 @@ impl Worker {
                         let size = self.config.frame_size();
                         let drawers = &self.config.drawers;
                         let pass = self.config.pass;
-                        match Drawn::open(&project, size, pass, Arc::clone(&self.epoch), drawers) {
+                        let seq = self.config.sequence.as_deref();
+                        match Drawn::open(
+                            &project,
+                            seq,
+                            size,
+                            pass,
+                            Arc::clone(&self.epoch),
+                            drawers,
+                        ) {
                             Ok(drawn) => self.drawn = Some(drawn),
                             Err(error) => self.emit(PlaybackEvent::Error(error)),
                         }

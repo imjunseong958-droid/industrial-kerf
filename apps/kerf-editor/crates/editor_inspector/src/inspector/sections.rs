@@ -3,9 +3,10 @@
 //! their groups, the caption and the masks; and a parameter's row, its
 //! label with its doc, and its value as its kind edits it.
 
-use super::catalog::{catalog, Kind, Param};
+use super::catalog::{catalog, mask_params, Kind, Param};
 use super::clip::{held, name_id, Field, Held, Inspected, Target};
 use super::fields::SWATCH;
+use super::keyframes::{clip_frame_of, key_at_frame, next_key_frame, prev_key_frame};
 use super::values::{humanize, swatch_color, value_words};
 use super::{field_frame, InspectorView};
 use editor_state::model::{EditParam, ViewParam};
@@ -16,6 +17,7 @@ use gpui::{
     div, prelude::*, px, AnyElement, ClickEvent, Context, ElementId, Focusable, MouseButton,
     MouseDownEvent, Window,
 };
+use kerf_bridge::{EditOp, MaskOutline};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -334,8 +336,7 @@ impl InspectorView {
             .into_any_element()
     }
 
-    /// A parameter's row: its label, and its value as its kind edits it;
-    /// keyframed, only said.
+    /// A parameter's row: its label, optional `< ◆/◇ >` keyframe strip, and live control.
     pub(super) fn param_row(
         &self,
         clip: &Inspected,
@@ -348,18 +349,20 @@ impl InspectorView {
         let held = held(param, set, clip.at);
         let clip_level = field.target == Target::Clip;
         let label = self.row_label(clip, field, param, &held, cx);
+        let kf_controls = param
+            .animatable
+            .then(|| self.keyframe_controls(clip, field, set, held.keyed, cx));
         let row = div()
             .flex()
             .items_center()
-            .gap(px(space::S8))
+            .gap(px(space::S6))
             .min_h(px(height::H28))
             .px(px(space::S12))
-            .child(label);
-        if held.keyed {
+            .child(label)
+            .children(kf_controls);
+        if held.keyed && param.kind == Kind::Choice {
             let words = value_words(param, &held.value, clip_level);
-            return row
-                .child(keyed(words, param.kind == Kind::Color))
-                .into_any_element();
+            return row.child(keyed(words, false)).into_any_element();
         }
         match param.kind {
             Kind::Number => match held.value.as_f64() {
@@ -425,6 +428,120 @@ impl InspectorView {
         }
     }
 
+    /// Compact `< ◆/◇ >` keyframe toggle and navigation strip beside an animatable parameter's label.
+    fn keyframe_controls(
+        &self,
+        clip: &Inspected,
+        field: &Field,
+        set: Option<&ViewParam>,
+        is_keyed: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let frame = clip_frame_of(clip.at, clip.fps);
+        let at_key = key_at_frame(set, frame);
+        let prev = is_keyed.then(|| prev_key_frame(set, frame)).flatten();
+        let next = is_keyed.then(|| next_key_frame(set, frame)).flatten();
+        let (clip_id, toggle_field) = (clip.id.clone(), field.clone());
+        let diamond_glyph = if at_key { "◆" } else { "◇" };
+        let diamond_color = if at_key {
+            theme::accent()
+        } else if is_keyed {
+            theme::accent_ink()
+        } else {
+            theme::ink3()
+        };
+        let diamond_tip = if at_key {
+            format!("Remove keyframe at frame {frame}")
+        } else if is_keyed {
+            format!("Add keyframe at frame {frame}")
+        } else {
+            format!("Animate from frame {frame}")
+        };
+
+        let mut strip = div().flex_none().flex().items_center().gap(px(1.0));
+        if is_keyed {
+            let prev_clip_start = clip.start_frame;
+            let prev_fps = clip.fps;
+            let prev_btn = ui::tip_on(
+                div()
+                    .id(field.id("kf-prev"))
+                    .w(px(12.0))
+                    .h(px(16.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(radius::SMALL))
+                    .text_color(if prev.is_some() {
+                        theme::ink2()
+                    } else {
+                        theme::dis()
+                    })
+                    .when_some(prev, |el, target| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(theme::raised()).text_color(theme::ink()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.seek_clip_frame(prev_clip_start, target, prev_fps, cx);
+                            }))
+                    })
+                    .child(theme::type_style(div(), text::META).child("‹")),
+                prev.map(|f| ui::Tip::new(format!("Previous keyframe (frame {f})"))),
+            );
+            strip = strip.child(prev_btn);
+        }
+
+        let diamond = ui::tip_on(
+            div()
+                .id(field.id("kf-toggle"))
+                .w(px(14.0))
+                .h(px(16.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(radius::SMALL))
+                .cursor_pointer()
+                .text_color(diamond_color)
+                .hover(|s| s.bg(theme::raised()).text_color(theme::accent()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_keyframe_at_playhead(&clip_id, &toggle_field, cx);
+                }))
+                .child(theme::type_style(div(), text::META).child(diamond_glyph)),
+            Some(ui::Tip::new(diamond_tip)),
+        );
+        strip = strip.child(diamond);
+
+        if is_keyed {
+            let next_clip_start = clip.start_frame;
+            let next_fps = clip.fps;
+            let next_btn = ui::tip_on(
+                div()
+                    .id(field.id("kf-next"))
+                    .w(px(12.0))
+                    .h(px(16.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(radius::SMALL))
+                    .text_color(if next.is_some() {
+                        theme::ink2()
+                    } else {
+                        theme::dis()
+                    })
+                    .when_some(next, |el, target| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(theme::raised()).text_color(theme::ink()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.seek_clip_frame(next_clip_start, target, next_fps, cx);
+                            }))
+                    })
+                    .child(theme::type_style(div(), text::META).child("›")),
+                next.map(|f| ui::Tip::new(format!("Next keyframe (frame {f})"))),
+            );
+            strip = strip.child(next_btn);
+        }
+
+        strip.into_any_element()
+    }
+
     /// A row's label: its doc on rest, and a double press gives back its
     /// default when it is set.
     fn row_label(
@@ -435,13 +552,17 @@ impl InspectorView {
         held: &Held,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let resettable = held.changed && !held.keyed;
+        let resettable = held.changed;
         let mut tip = param.doc.trim().to_owned();
         if resettable {
             if !tip.is_empty() {
                 tip.push('\n');
             }
-            tip.push_str("Double-click to reset.");
+            if held.keyed {
+                tip.push_str("Double-click to reset (clears keyframes).");
+            } else {
+                tip.push_str("Double-click to reset.");
+            }
         }
         let (clip_id, key) = (clip.id.clone(), field.clone());
         let label = div()
@@ -452,7 +573,11 @@ impl InspectorView {
             .child(ui::line(
                 humanize(&param.name),
                 text::CONTROL,
-                theme::ink2(),
+                if held.keyed {
+                    theme::accent_ink()
+                } else {
+                    theme::ink2()
+                },
             ))
             .when(resettable, |label| {
                 label.on_mouse_down(
@@ -467,27 +592,29 @@ impl InspectorView {
         ui::tip_on(label, (!tip.is_empty()).then(|| ui::Tip::new(tip))).into_any_element()
     }
 
-    /// The clip's masks, a row each; a press chooses one, here and on the
-    /// picture (`Session::chosen_mask`), and the one chosen there is
-    /// chosen here.
+    /// The clip's masks, a row each; selecting a mask opens editable controls for its mode,
+    /// inversion, feather, opacity, and expansion, plus removal.
     pub(super) fn masks_section(
         &self,
         clip: &Inspected,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if clip.masks.is_empty() {
             return None;
         }
         let chosen = self.session.read(cx).chosen_mask.clone();
-        let rows = clip.masks.iter().enumerate().map(|(index, mask)| {
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (index, mask) in clip.masks.iter().enumerate() {
             let name = mask.name.clone();
             let is_chosen = chosen.as_deref() == Some(name.as_str());
             let choose = name.clone();
-            let mode = humanize(if mask.mode.is_empty() {
+            let current_mode = if mask.mode.is_empty() {
                 "add"
             } else {
                 mask.mode.as_str()
-            });
+            };
+            let mode = humanize(current_mode);
             let outline = &mask.outline;
             let shape = if outline.rect.is_some() {
                 "Rectangle"
@@ -498,7 +625,9 @@ impl InspectorView {
             } else {
                 "Shape"
             };
-            div()
+            let delete_clip = clip.id.clone();
+            let delete_name = name.clone();
+            let header = div()
                 .id(ElementId::NamedInteger(
                     "inspector-mask".into(),
                     index as u64,
@@ -523,7 +652,7 @@ impl InspectorView {
                     });
                 }))
                 .child(
-                    ui::line(name, text::TIMECODE, theme::ink())
+                    ui::line(name.clone(), text::TIMECODE, theme::ink())
                         .w(px(LABEL))
                         .flex_none(),
                 )
@@ -535,7 +664,152 @@ impl InspectorView {
                 .when(mask.inverted, |row| {
                     row.child(ui::chip("Inverted", theme::ink2()))
                 })
-        });
+                .child(
+                    ui::icon_button(
+                        ElementId::NamedInteger("inspector-mask-del".into(), index as u64),
+                        Icon::Trash,
+                    )
+                    .size(height::H20)
+                    .tooltip("Remove mask")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.session.update(cx, |session, cx| {
+                            if session.chosen_mask.as_deref() == Some(delete_name.as_str()) {
+                                session.chosen_mask = None;
+                            }
+                            session.edit_ops(vec![EditOp::MaskRemove {
+                                clip: delete_clip.clone(),
+                                name: delete_name.clone(),
+                            }]);
+                            cx.notify();
+                        });
+                    })),
+                )
+                .into_any_element();
+            rows.push(header);
+
+            if is_chosen {
+                let modes = [
+                    ("add", "Add"),
+                    ("subtract", "Sub"),
+                    ("intersect", "Int"),
+                    ("none", "None"),
+                ];
+                let mode_bar = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S6))
+                    .h(px(height::H28))
+                    .px(px(space::S12))
+                    .child(
+                        ui::line("Mode", text::CONTROL, theme::ink2())
+                            .w(px(LABEL))
+                            .flex_none(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S2))
+                            .children(modes.into_iter().map(|(mode_id, mode_label)| {
+                                let active = current_mode == mode_id;
+                                let clip_id = clip.id.clone();
+                                let mask_name = name.clone();
+                                theme::type_style(div(), text::META)
+                                    .id(name_id(format!("mask-mode-{name}-{mode_id}")))
+                                    .flex_1()
+                                    .h(px(height::H20))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(radius::SMALL))
+                                    .cursor_pointer()
+                                    .when(active, |el| el.bg(theme::on()).text_color(theme::ink()))
+                                    .when(!active, |el| {
+                                        el.bg(theme::well()).text_color(theme::ink2()).hover(|s| {
+                                            s.bg(theme::raised()).text_color(theme::ink())
+                                        })
+                                    })
+                                    .child(mode_label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !active {
+                                            this.edit_ops(
+                                                vec![EditOp::MaskSet {
+                                                    clip: clip_id.clone(),
+                                                    name: mask_name.clone(),
+                                                    outline: MaskOutline::default(),
+                                                    mode: Some(mode_id.to_owned()),
+                                                    inverted: None,
+                                                    params: BTreeMap::new(),
+                                                }],
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                            })),
+                    );
+
+                let this = cx.entity().downgrade();
+                let inv_clip = clip.id.clone();
+                let inv_mask = name.clone();
+                let invert_row = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S6))
+                    .h(px(height::H28))
+                    .px(px(space::S12))
+                    .child(
+                        ui::line("Inverted", text::CONTROL, theme::ink2())
+                            .w(px(LABEL))
+                            .flex_none(),
+                    )
+                    .child(div().flex_1())
+                    .child(ui::switch(
+                        format!("mask-invert-{}-{name}", clip.id),
+                        mask.inverted,
+                        move |on, _, cx| {
+                            let _ = this.update(cx, |view, cx| {
+                                view.edit_ops(
+                                    vec![EditOp::MaskSet {
+                                        clip: inv_clip.clone(),
+                                        name: inv_mask.clone(),
+                                        outline: MaskOutline::default(),
+                                        mode: None,
+                                        inverted: Some(on),
+                                        params: BTreeMap::new(),
+                                    }],
+                                    cx,
+                                );
+                            });
+                        },
+                    ));
+
+                let mut detail = div()
+                    .mx(px(space::S8))
+                    .mb(px(space::S6))
+                    .py(px(space::S4))
+                    .flex()
+                    .flex_col()
+                    .rounded(px(radius::CARD))
+                    .bg(theme::card())
+                    .border_1()
+                    .border_color(theme::line())
+                    .child(mode_bar)
+                    .child(invert_row);
+                for param in mask_params() {
+                    let field = Field::new(Target::Mask(name.clone()), &param.name);
+                    detail = detail.child(self.param_row(
+                        clip,
+                        &field,
+                        param,
+                        mask.params.get(&param.name),
+                        window,
+                        cx,
+                    ));
+                }
+                rows.push(detail.into_any_element());
+            }
+        }
         Some(
             div()
                 .flex()

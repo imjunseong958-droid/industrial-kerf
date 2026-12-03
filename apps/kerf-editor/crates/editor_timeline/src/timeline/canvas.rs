@@ -56,6 +56,8 @@ pub(super) struct Frame {
     pub(super) tool: Tool,
     /// Zoomed in: a bar under the lanes shows where the view is.
     pub(super) zoomed: bool,
+    /// Show beat, kick, and snare grid lines across the ruler and lanes.
+    pub(super) beat_grid: bool,
     /// A drag's readout: the edge's time, how far it moved, its row.
     pub(super) readout: Option<(f64, f64, usize)>,
     /// A rubber band as dragged, or as just let go: its keys and values.
@@ -209,6 +211,7 @@ impl TimelineView {
             cursor: self.drag_cursor(),
             tool: self.tool,
             zoomed: self.zoom.is_some(),
+            beat_grid: self.beat_grid,
             readout,
             gain: self.gain_over(),
             signal: self.signal_shown(),
@@ -352,6 +355,37 @@ fn listen(frame: &Frame, window: &mut Window) {
     });
 }
 
+/// Vertical beat, kick, and snare grid lines drawn behind the clips when Beat Grid is active.
+fn paint_beat_grid(frame: &Frame, pen: Pen, width: f32, height: f32, window: &mut Window) {
+    let view = &frame.view;
+    let grid = &frame.lanes.beats;
+    let top = layout::RULER;
+    let tall = (height - top).max(0.0);
+    if tall <= 0.0 {
+        return;
+    }
+    let draw_times = |times: &[f64], color: Rgba, window: &mut Window| {
+        let mut last_x = f32::NEG_INFINITY;
+        for &t in times {
+            let x = view.x(t).floor();
+            if x < -1.0 {
+                continue;
+            }
+            if x > width + 1.0 {
+                break;
+            }
+            if (x - last_x).abs() < 2.0 {
+                continue;
+            }
+            last_x = x;
+            window.paint_quad(fill(pen.rect(x, top, 1.0, tall), color));
+        }
+    };
+    draw_times(&grid.beats, theme::with_alpha(theme::ink(), 0.08), window);
+    draw_times(&grid.snares, theme::with_alpha(theme::pos(), 0.20), window);
+    draw_times(&grid.kicks, theme::with_alpha(theme::warn(), 0.26), window);
+}
+
 /// Whether `row` shows on a canvas `height` tall, under the ruler.
 fn visible(view: &Viewport, height: f32, row: &Row) -> bool {
     let y = view.row_y(row);
@@ -370,6 +404,9 @@ fn paint_lanes(
     let view = &frame.view;
     let lanes = &*frame.lanes;
     paint_grounds(frame, pen, width, height, window);
+    if frame.beat_grid && !lanes.beats.is_empty() {
+        paint_beat_grid(frame, pen, width, height, window);
+    }
     paint_rows(frame, pen, width, height, fonts, window, cx);
     paint_moved(frame, pen, width, fonts, window, cx);
     paint_tethers(frame, pen, width, height, window);

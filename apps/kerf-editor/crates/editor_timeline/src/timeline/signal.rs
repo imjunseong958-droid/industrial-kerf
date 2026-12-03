@@ -10,7 +10,7 @@ use super::TimelineView;
 use editor_state::model::{self, EditParam};
 use editor_ui::theme;
 use gpui::{fill, px, Context, PathBuilder, Window};
-use serde_json::json;
+use kerf_bridge::EditOp;
 use std::collections::BTreeMap;
 
 /// How far a hand-drawn signal may stray from the line between two keys.
@@ -232,9 +232,17 @@ impl TimelineView {
         let keys = model::signal_keys(&draw.drawn, SIGNAL_WITHIN);
         let revision = self.session.read(cx).revision();
         let sent = self.session.update(cx, |session, cx| {
-            let op =
-                json!({"op": "set", "clip": draw.clip, "props": {"value": EditParam::Keyed(keys)}});
-            let sent = session.edit(vec![op]);
+            let op = EditOp::Set {
+                clip: draw.clip.clone(),
+                props: BTreeMap::from([("value".into(), EditParam::Keyed(keys))]),
+                name: None,
+                enabled: None,
+                parent: None,
+                retime: None,
+                angle: None,
+                caption: None,
+            };
+            let sent = session.edit_ops(vec![op]);
             cx.notify();
             sent
         });

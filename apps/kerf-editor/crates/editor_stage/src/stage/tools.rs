@@ -297,7 +297,7 @@ impl StageView {
             taken.push(mask.name.clone());
         }
         let name = overlay::new_mask_name(&taken);
-        let op = overlay::mask_add(clip, &name, &outline);
+        let op = overlay::mask_add_op(clip, &name, &outline);
         self.tool = None;
         self.chosen_point = None;
         self.choose_mask(Some(name.clone()), cx);

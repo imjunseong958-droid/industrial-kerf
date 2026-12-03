@@ -476,6 +476,9 @@ pub(crate) fn index_event(media: &str, duration: f64, index: &MediaIndex) -> Eve
         peaks: index.peaks.clone(),
         onsets: index.onsets.clone(),
         tempo: index.tempo.clone(),
+        beats: index.beats.clone(),
+        kicks: index.kicks.clone(),
+        snares: index.snares.clone(),
     })
 }
 

@@ -15,6 +15,7 @@ mod clip;
 mod effects;
 mod fields;
 mod format_bank;
+mod keyframes;
 mod number;
 mod sections;
 mod values;
@@ -24,11 +25,14 @@ pub use choice::{
     choice_sends, scroll_to_show,
 };
 pub use format_bank::{format_beside, format_index, FormatBank};
+pub use keyframes::{
+    clip_frame_of, key_at_frame, next_key_frame, prev_key_frame, toggle_keyframe, upsert_keyframe,
+};
 
 use choice::ChoiceMenu;
 use clip::{Field, Inspected};
 use editor_session::session::{BridgeEvent, Session};
-use editor_state::model::{EditParam, Timeline};
+use editor_state::model::{EditParam, Timeline, ViewParam};
 use editor_ui::input::{InputEvent, TextInput};
 use editor_ui::theme::{self, radius, space, text};
 use editor_ui::ui;
@@ -36,14 +40,14 @@ use effects::Adding;
 use fields::{TextField, TypedIn};
 use gpui::{
     div, prelude::*, px, AnyElement, Bounds, Context, Entity, FocusHandle, Focusable, MouseButton,
-    Pixels, ScrollHandle, Subscription, Window,
+    Pixels, RenderImage, ScrollHandle, Subscription, Window,
 };
-use kerf_bridge::{Command, Event};
+use kerf_bridge::{Command, EditOp, Event};
 use number::{Drag, Pending, Typing};
-use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// The chosen clip's inspector, beside the picture.
 pub struct InspectorView {
@@ -83,6 +87,14 @@ pub struct InspectorView {
     choice_armed: Option<Field>,
     adding: Option<Adding>,
     addings_opened: u64,
+    /// Inline "Save Look" name input while saving the clip's effects stack as a reusable look.
+    saving_look: Option<(Entity<TextInput>, Subscription)>,
+    /// Open "Apply Look" menu listing saved looks from `presets/looks/`.
+    look_menu: Option<(Entity<ui::Menu>, Subscription)>,
+    /// Batch key of the active `Command::EffectPreviews` request for `Add Effect…`.
+    fx_preview_key: Option<String>,
+    /// Decoded live effect preview thumbnails keyed by effect id (`color.basic`, `blur`, etc.).
+    fx_thumbs: HashMap<String, Arc<RenderImage>>,
     /// The body's scroll, back at the top for each clip chosen.
     scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
@@ -154,6 +166,10 @@ impl InspectorView {
             choice_armed: None,
             adding: None,
             addings_opened: 0,
+            saving_look: None,
+            look_menu: None,
+            fx_preview_key: None,
+            fx_thumbs: HashMap::new(),
             scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         }
@@ -195,6 +211,9 @@ impl InspectorView {
                 self.forget_sent();
                 cx.notify();
             }
+            Event::EffectPreview(preview) => {
+                self.hear_fx_preview(preview, cx);
+            }
             _ => {}
         }
     }
@@ -217,15 +236,59 @@ impl InspectorView {
         )
     }
 
-    fn edit(&mut self, ops: Vec<Value>, cx: &mut Context<Self>) {
+    fn edit_ops(&mut self, ops: Vec<EditOp>, cx: &mut Context<Self>) {
         self.session.update(cx, |session, cx| {
-            session.edit(ops);
+            session.edit_ops(ops);
             cx.notify();
         });
     }
 
     fn set_param(&mut self, clip: &str, field: &Field, value: EditParam, cx: &mut Context<Self>) {
-        self.edit(vec![field.op(clip, value)], cx);
+        // When the target field is already keyframed and the user edits its value live at the
+        // playhead, upsert a keyframe at the current clip-local frame instead of discarding the
+        // existing animation curve.
+        let param = match value {
+            EditParam::Value(v) => {
+                let keyed = self.inspected(cx).filter(|c| c.id == clip).and_then(|c| {
+                    let (_, set) = c.lookup(field)?;
+                    matches!(set, Some(ViewParam::Keyed(_))).then(|| {
+                        let frame = keyframes::clip_frame_of(c.at, c.fps);
+                        keyframes::upsert_keyframe(set.as_ref(), frame, v.clone())
+                    })
+                });
+                keyed.unwrap_or(EditParam::Value(v))
+            }
+            other => other,
+        };
+        self.edit_ops(vec![field.op(clip, param)], cx);
+    }
+
+    /// Seeks playback to `start_frame + frame` at `fps`.
+    fn seek_clip_frame(&mut self, start_frame: i64, frame: i64, fps: f64, cx: &mut Context<Self>) {
+        let target_sec = ((start_frame + frame).max(0) as f64 / fps.max(1.0)).max(0.0);
+        self.session.update(cx, |session, cx| {
+            session.seek(target_sec, false);
+            cx.notify();
+        });
+    }
+
+    /// Toggles a keyframe for `field` at the current clip-local playhead frame.
+    fn toggle_keyframe_at_playhead(
+        &mut self,
+        clip_id: &str,
+        field: &Field,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(clip) = self.inspected(cx).filter(|c| c.id == clip_id) else {
+            return;
+        };
+        let Some((param, set)) = clip.lookup(field) else {
+            return;
+        };
+        let current = clip::held(param, set.as_ref(), clip.at).value;
+        let frame = keyframes::clip_frame_of(clip.at, clip.fps);
+        let next = keyframes::toggle_keyframe(set.as_ref(), frame, current);
+        self.edit_ops(vec![field.op(clip_id, next)], cx);
     }
 
     /// Another clip is chosen: what was typed for the last one goes to it
@@ -256,6 +319,10 @@ impl InspectorView {
         self.close_choice(window, cx);
         self.choice_bounds.borrow_mut().clear();
         self.adding = None;
+        self.saving_look = None;
+        self.look_menu = None;
+        self.fx_preview_key = None;
+        self.fx_thumbs.clear();
         self.folded.clear();
         self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
         self.name_sent = None;
@@ -305,7 +372,7 @@ impl Render for InspectorView {
             self.caption_section(&clip),
             self.clip_section(&clip, window, cx),
             self.effects_section(&clip, window, cx),
-            self.masks_section(&clip, cx),
+            self.masks_section(&clip, window, cx),
         ]
         .into_iter()
         .flatten()
@@ -404,6 +471,104 @@ mod tests {
                     prop_assert!(drag.value >= -1.0 && drag.value <= 1.0);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn keyframe_helpers_upsert_navigate_and_toggle_cleanly() {
+        use super::keyframes::{
+            clip_frame_of, key_at_frame, next_key_frame, prev_key_frame, toggle_keyframe,
+            upsert_keyframe,
+        };
+        use editor_state::model::{EditParam, Interp, ViewKey, ViewParam};
+        use serde_json::json;
+
+        assert_eq!(clip_frame_of(1.5, 24.0), 36);
+        let keyed = ViewParam::Keyed(vec![
+            ViewKey {
+                frame: 0,
+                at: 0.0,
+                value: json!(0.2),
+                interp: Interp::Ease,
+            },
+            ViewKey {
+                frame: 48,
+                at: 2.0,
+                value: json!(1.0),
+                interp: Interp::Linear,
+            },
+        ]);
+        assert!(key_at_frame(Some(&keyed), 0));
+        assert!(!key_at_frame(Some(&keyed), 24));
+        assert_eq!(prev_key_frame(Some(&keyed), 24), Some(0));
+        assert_eq!(next_key_frame(Some(&keyed), 24), Some(48));
+        assert_eq!(prev_key_frame(Some(&keyed), 0), None);
+        assert_eq!(next_key_frame(Some(&keyed), 48), None);
+
+        // Upserting at frame 24 inherits preceding key's Ease interpolation and stays sorted.
+        let inserted = upsert_keyframe(Some(&keyed), 24, json!(0.6));
+        let EditParam::Keyed(keys) = inserted else {
+            panic!("expected keyed param");
+        };
+        assert_eq!(keys.len(), 3);
+        assert_eq!(
+            (keys[1].at, &keys[1].value, keys[1].interp),
+            (24, &json!(0.6), Interp::Ease)
+        );
+
+        // Upserting on an existing frame replaces value in place.
+        let replaced = upsert_keyframe(Some(&keyed), 48, json!(0.8));
+        let EditParam::Keyed(keys) = replaced else {
+            panic!("expected keyed param");
+        };
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[1].value, json!(0.8));
+
+        // Toggling off the only remaining keyframe demotes cleanly back to a static value.
+        let single = ViewParam::Keyed(vec![ViewKey {
+            frame: 12,
+            at: 0.5,
+            value: json!(0.5),
+            interp: Interp::Linear,
+        }]);
+        assert_eq!(
+            toggle_keyframe(Some(&single), 12, json!(0.5)),
+            EditParam::Value(json!(0.5))
+        );
+        // Toggling on an unkeyed param creates a keyframe at the playhead frame.
+        let newly_keyed = toggle_keyframe(None, 12, json!(0.75));
+        let EditParam::Keyed(keys) = newly_keyed else {
+            panic!("expected newly keyed param");
+        };
+        assert_eq!(keys.len(), 1);
+        assert_eq!((keys[0].at, &keys[0].value), (12, &json!(0.75)));
+    }
+
+    #[test]
+    fn mask_target_field_emits_typed_mask_set_op() {
+        use editor_state::model::EditParam;
+        use kerf_bridge::{EditOp, MaskOutline};
+        use serde_json::json;
+
+        let field = Field::new(Target::Mask("k1".into()), "feather");
+        let op = field.op("c1", EditParam::Value(json!(18.0)));
+        match op {
+            EditOp::MaskSet {
+                clip,
+                name,
+                outline,
+                mode,
+                inverted,
+                params,
+            } => {
+                assert_eq!(clip, "c1");
+                assert_eq!(name, "k1");
+                assert_eq!(outline, MaskOutline::default());
+                assert_eq!(mode, None);
+                assert_eq!(inverted, None);
+                assert_eq!(params.get("feather"), Some(&EditParam::Value(json!(18.0))));
+            }
+            other => panic!("expected MaskSet, got {other:?}"),
         }
     }
 }

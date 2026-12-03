@@ -8,7 +8,7 @@ use super::clip::{held, same_value, Field, Inspected};
 use super::sections::LABEL;
 use super::values::{humanize, parse_hex, swatch_color};
 use super::{field_frame, InspectorView};
-use editor_state::model::{EditParam, ViewParam};
+use editor_state::model::EditParam;
 use editor_ui::input::{InputEvent, TextInput};
 use editor_ui::theme::{self, height, radius, space, text};
 use editor_ui::ui;
@@ -91,9 +91,7 @@ impl InspectorView {
         self.sync_choices(clip, window, cx);
         let mut wanted = HashSet::new();
         for (field, param, set) in clip.fields() {
-            if !matches!(param.kind, Kind::Text | Kind::Color)
-                || matches!(set, Some(ViewParam::Keyed(_)))
-            {
+            if !matches!(param.kind, Kind::Text | Kind::Color) {
                 continue;
             }
             let current = held(param, set.as_ref(), clip.at)
@@ -177,8 +175,17 @@ impl InspectorView {
         }
         self.name_sent = Some(typed.clone());
         // An empty name gives the clip back the name of what it shows.
-        self.edit(
-            vec![json!({"op": "set", "clip": clip.id, "name": typed})],
+        self.edit_ops(
+            vec![kerf_bridge::EditOp::Set {
+                clip: clip.id,
+                props: std::collections::BTreeMap::new(),
+                name: Some(typed),
+                enabled: None,
+                parent: None,
+                retime: None,
+                angle: None,
+                caption: None,
+            }],
             cx,
         );
     }

@@ -16,8 +16,7 @@ use gpui::{
     div, point, prelude::*, px, App, Context, CursorStyle, ElementId, MouseButton, MouseDownEvent,
     Rgba, SharedString,
 };
-use kerf_bridge::Command;
-use serde_json::json;
+use kerf_bridge::{Command, EditOp};
 
 /// Points either side of the line under a head that take a resize.
 const GRIP: f32 = 3.0;
@@ -412,10 +411,20 @@ impl TimelineView {
         if self.lanes.proposed || self.offline(cx) {
             return;
         }
-        let mut op = json!({"op": "set-track", "track": track});
-        op[switch] = json!(value);
+        let sequence = self.session.read(cx).timeline().sequence.clone();
+        let op = EditOp::SetTrack {
+            track: track.to_owned(),
+            sequence,
+            name: None,
+            bus: None,
+            enabled: (switch == "enabled").then_some(value),
+            locked: (switch == "locked").then_some(value),
+            muted: (switch == "muted").then_some(value),
+            role: None,
+            sync_locked: (switch == "syncLocked").then_some(value),
+        };
         self.session.update(cx, |session, cx| {
-            session.edit(vec![op]);
+            session.edit_ops(vec![op]);
             cx.notify();
         });
     }

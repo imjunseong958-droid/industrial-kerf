@@ -1,6 +1,6 @@
 //! The clip's effects: a card each, folded to its head or open on its
-//! parameters, switched off or removed; and Add Effect…, the list of the
-//! effects the clip takes, by category, to search and add one from.
+//! parameters, switched off or removed; Look save/apply from `presets/looks/`;
+//! and Add Effect…, the list of effects with live `EffectPreviews` thumbnails.
 
 use super::catalog::catalog;
 use super::clip::{name_id, Field, Inspected, Target};
@@ -13,17 +13,56 @@ use editor_ui::motion;
 use editor_ui::theme::{self, height, radius, space, text};
 use editor_ui::ui;
 use gpui::{
-    div, prelude::*, px, AnimationExt, AnyElement, ClickEvent, Context, Div, Entity, Focusable,
-    Stateful, Subscription, Window,
+    div, img, prelude::*, px, AnimationExt, AnyElement, ClickEvent, Context, DismissEvent, Div,
+    Entity, Focusable, ImageSource, ObjectFit, Stateful, Subscription, Window,
 };
-use kerf_bridge::event::ViewEffect;
-use serde_json::json;
+use kerf_bridge::event::{EffectPreview, ViewEffect};
+use kerf_bridge::{Command, EditOp, EffectPreviewsRequest, PreviewEffect};
+use std::collections::BTreeMap;
+
+/// Maximum video effects pre-rendered with thumbnails when opening `Add Effect…`.
+const PREVIEW_BATCH_LIMIT: usize = 24;
+const THUMB_W: f32 = 44.0;
+const THUMB_H: f32 = 25.0;
 
 /// The list Add Effect… opens.
 pub(super) struct Adding {
     search: Entity<TextInput>,
     opened: u64,
     _subscription: Subscription,
+}
+
+/// Decodes standard RFC 4648 base64 (`Event::EffectPreview.rgba`) into raw RGBA bytes.
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !clean.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.as_chunks::<4>().0 {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
 }
 
 impl InspectorView {
@@ -53,27 +92,187 @@ impl InspectorView {
         );
         search.read(cx).focus(window);
         self.addings_opened += 1;
+        self.look_menu = None;
         self.adding = Some(Adding {
             search,
             opened: self.addings_opened,
             _subscription: subscription,
         });
+        self.request_fx_previews(cx);
         cx.notify();
+    }
+
+    /// Requests live preview thumbnails from `kerf-bridge` for video effects on the chosen clip.
+    fn request_fx_previews(&mut self, cx: &mut Context<Self>) {
+        let Some(clip) = self.inspected(cx) else {
+            return;
+        };
+        if clip.domain.as_deref() != Some("video") {
+            return;
+        }
+        let effects: Vec<PreviewEffect> = catalog()
+            .effects("video", "")
+            .into_iter()
+            .take(PREVIEW_BATCH_LIMIT)
+            .map(|entry| PreviewEffect::Id(entry.id.clone()))
+            .collect();
+        if effects.is_empty() {
+            return;
+        }
+        let key = format!("inspector-fx-{}", self.addings_opened);
+        self.fx_preview_key = Some(key.clone());
+        self.fx_thumbs.clear();
+        let at = self
+            .session
+            .read(cx)
+            .state
+            .position
+            .clamp(clip.start, (clip.start + clip.duration).max(clip.start));
+        let req = EffectPreviewsRequest {
+            clip: clip.id,
+            at,
+            effects,
+            width: 88,
+            key: Some(key),
+        };
+        self.session.update(cx, |session, _| {
+            session.send(Command::EffectPreviews(req));
+        });
+    }
+
+    /// Stores a decoded `Event::EffectPreview` thumbnail for the open `Add Effect…` browser.
+    pub(super) fn hear_fx_preview(&mut self, preview: &EffectPreview, cx: &mut Context<Self>) {
+        let Some(expected) = self.fx_preview_key.as_deref() else {
+            return;
+        };
+        if preview.key.as_deref() != Some(expected) {
+            return;
+        }
+        let Some(rgba) = decode_base64(&preview.rgba) else {
+            return;
+        };
+        if let Some((image, _)) = editor_session::session::render_image_scaled(
+            &rgba,
+            preview.width,
+            preview.height,
+            Some((88, 50)),
+        ) {
+            self.fx_thumbs.insert(preview.fx.clone(), image);
+            cx.notify();
+        }
     }
 
     fn close_adding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.adding.take().is_some() {
             window.blur();
         }
+        self.fx_preview_key = None;
         cx.notify();
     }
 
     fn add_effect(&mut self, clip: &str, fx: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(vec![json!({"op": "fx-add", "clip": clip, "fx": fx})], cx);
+        self.edit_ops(
+            vec![EditOp::FxAdd {
+                clip: clip.to_owned(),
+                fx: fx.to_owned(),
+                params: BTreeMap::new(),
+                index: None,
+            }],
+            cx,
+        );
         self.close_adding(window, cx);
     }
 
-    /// The section: Add Effect…, and a card for each effect in the stack.
+    /// Opens the inline Look name input to save the current clip's effect stack (`Command::LookSave`).
+    fn open_save_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving_look.is_some() {
+            self.saving_look = None;
+            cx.notify();
+            return;
+        }
+        self.look_menu = None;
+        let input =
+            cx.new(|cx| TextInput::new(cx, "Look name (Enter to save)").with_style(text::CONTROL));
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Submit => {
+                    let name = input.read(cx).text().trim().to_owned();
+                    let clip_id = this.clip.clone();
+                    this.saving_look = None;
+                    window.blur();
+                    if !name.is_empty()
+                        && let Some(clip_id) = clip_id
+                    {
+                        this.session.update(cx, |session, cx| {
+                            session.save_look(clip_id, name, false);
+                            cx.notify();
+                        });
+                    }
+                    cx.notify();
+                }
+                InputEvent::Cancel => {
+                    this.saving_look = None;
+                    window.blur();
+                    cx.notify();
+                }
+                InputEvent::Changed => {}
+            },
+        );
+        input.read(cx).focus(window);
+        self.saving_look = Some((input, sub));
+        cx.notify();
+    }
+
+    /// Opens or closes the saved Looks picker menu (`Command::LookApply`).
+    fn toggle_look_menu(&mut self, clip_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.look_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
+        self.saving_look = None;
+        let looks = self.session.read(cx).state.looks.clone();
+        if looks.is_empty() {
+            return;
+        }
+        let this = cx.entity().downgrade();
+        let items: Vec<ui::MenuItem> = looks
+            .into_iter()
+            .filter(|look| look.error.is_none())
+            .map(|look| {
+                let this = this.clone();
+                let clip_id = clip_id.clone();
+                let path = look.path.clone();
+                let label = match look.effects {
+                    Some(count) if count > 0 => format!("{} ({count})", look.name),
+                    _ => look.name,
+                };
+                ui::MenuItem::new(label).on_choose(move |_, cx| {
+                    let _ = this.update(cx, |view, cx| {
+                        view.look_menu = None;
+                        view.session.update(cx, |session, cx| {
+                            session.apply_look(clip_id.clone(), path.clone());
+                            cx.notify();
+                        });
+                        cx.notify();
+                    });
+                })
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        let menu = cx.new(|cx| ui::Menu::new(items, window, cx).width(180.0).from_keys());
+        let sub = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
+            this.look_menu = None;
+            cx.notify();
+        });
+        self.look_menu = Some((menu, sub));
+        cx.notify();
+    }
+
+    /// The section: Add Effect…, Save/Apply Look, and a card for each effect in the stack.
     pub(super) fn effects_section(
         &self,
         clip: &Inspected,
@@ -81,17 +280,77 @@ impl InspectorView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         clip.domain.as_deref()?;
-        let add = ui::button("add-effect", "Add Effect…")
-            .small()
-            .ghost()
-            .icon(Icon::Plus)
-            .on_click(cx.listener(|this, _, window, cx| this.open_adding(window, cx)))
-            .into_any_element();
+        let has_looks = !self.session.read(cx).state.looks.is_empty();
+        let can_save = !clip.effects.is_empty();
+        let clip_for_menu = clip.id.clone();
+
+        let mut actions = div().relative().flex().items_center().gap(px(space::S2));
+        if has_looks {
+            actions = actions.child(
+                ui::button("apply-look", "Looks ▾")
+                    .small()
+                    .ghost()
+                    .tooltip("Apply a saved Look preset to this clip")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_look_menu(clip_for_menu.clone(), window, cx)
+                    })),
+            );
+        }
+        if can_save {
+            actions = actions.child(
+                ui::button("save-look", "Save Look")
+                    .small()
+                    .ghost()
+                    .tooltip("Save this clip's effects stack to presets/looks/")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_save_look(window, cx))),
+            );
+        }
+        actions = actions.child(
+            ui::button("add-effect", "Add Effect…")
+                .small()
+                .ghost()
+                .icon(Icon::Plus)
+                .on_click(cx.listener(|this, _, window, cx| this.open_adding(window, cx))),
+        );
+        if let Some((menu, _)) = &self.look_menu {
+            actions = actions.child(
+                div()
+                    .absolute()
+                    .top(px(height::H28))
+                    .right_0()
+                    .child(menu.clone()),
+            );
+        }
+
         let mut section = div().flex().flex_col().child(section_head(
             "Effects".to_owned(),
             Some(clip.effects.len()),
-            Some(add),
+            Some(actions.into_any_element()),
         ));
+
+        if let Some((input, _)) = &self.saving_look {
+            let focused = input.focus_handle(cx).is_focused(window);
+            section = section.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S6))
+                    .px(px(space::S12))
+                    .pb(px(space::S6))
+                    .child(field_frame(input, focused, height::H24).flex_1())
+                    .child(
+                        ui::icon_button("cancel-save-look", Icon::Close)
+                            .size(height::H20)
+                            .tooltip("Cancel")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.saving_look = None;
+                                window.blur();
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
         if clip.effects.is_empty() {
             section = section.child(note("None yet.".to_owned()));
         }
@@ -166,8 +425,13 @@ impl InspectorView {
         let this = cx.entity().downgrade();
         let clip_id = clip.id.clone();
         let toggle = move |on: bool, _: &mut Window, cx: &mut gpui::App| {
-            let op = json!({"op": "fx-set", "clip": clip_id, "index": index, "enabled": on});
-            this.update(cx, |view, cx| view.edit(vec![op], cx)).ok();
+            let op = EditOp::FxSet {
+                clip: clip_id.clone(),
+                index,
+                enabled: Some(on),
+                params: BTreeMap::new(),
+            };
+            this.update(cx, |view, cx| view.edit_ops(vec![op], cx)).ok();
         };
         let clip_id = clip.id.clone();
         div()
@@ -215,8 +479,11 @@ impl InspectorView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         // The cards after it move up a place.
                         this.folded.clear();
-                        this.edit(
-                            vec![json!({"op": "fx-remove", "clip": clip_id, "index": index})],
+                        this.edit_ops(
+                            vec![EditOp::FxRemove {
+                                clip: clip_id.clone(),
+                                index,
+                            }],
                             cx,
                         );
                     })),
@@ -274,7 +541,8 @@ impl InspectorView {
     }
 
     /// The effects of `domain` whose name, id or category has `query` in
-    /// it, under their categories, each added when pressed.
+    /// it, under their categories, each with its live preview thumbnail (when video)
+    /// and added when pressed.
     fn effect_entries(
         &self,
         clip: &Inspected,
@@ -283,6 +551,7 @@ impl InspectorView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let found = catalog().effects(domain, query);
+        let show_thumbs = domain == "video";
         let mut list = div()
             .id("effect-list")
             .flex_1()
@@ -312,19 +581,46 @@ impl InspectorView {
             }
             let (clip_id, fx) = (clip.id.clone(), entry.id.clone());
             let blurb = entry.blurb();
+            let thumb = show_thumbs.then(|| {
+                let mut box_el = div()
+                    .w(px(THUMB_W))
+                    .h(px(THUMB_H))
+                    .flex_none()
+                    .rounded(px(radius::SMALL))
+                    .overflow_hidden()
+                    .bg(theme::well())
+                    .border_1()
+                    .border_color(theme::line());
+                if let Some(image) = self.fx_thumbs.get(&entry.id) {
+                    box_el = box_el.child(
+                        img(ImageSource::Render(image.clone()))
+                            .size_full()
+                            .object_fit(ObjectFit::Cover),
+                    );
+                }
+                box_el
+            });
+            let text_col = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(ui::line(entry.name.clone(), text::CONTROL, theme::ink()))
+                .when(!same_words(blurb, &entry.name), |col| {
+                    col.child(ui::line(blurb.to_owned(), text::META, theme::ink3()))
+                });
             list = list.child(
                 div()
                     .id(("effect-entry", index))
                     .px(px(space::S12))
                     .py(px(space::S4))
                     .flex()
-                    .flex_col()
+                    .items_center()
+                    .gap(px(space::S8))
                     .cursor_pointer()
                     .hover(|style| style.bg(theme::raised()))
-                    .child(ui::line(entry.name.clone(), text::CONTROL, theme::ink()))
-                    .when(!same_words(blurb, &entry.name), |row| {
-                        row.child(ui::line(blurb.to_owned(), text::META, theme::ink3()))
-                    })
+                    .children(thumb)
+                    .child(text_col)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.add_effect(&clip_id, &fx, window, cx)
                     })),

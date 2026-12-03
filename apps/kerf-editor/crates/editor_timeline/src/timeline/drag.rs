@@ -16,8 +16,8 @@ use editor_state::model::Timeline;
 use editor_state::prefs::TrackHeights;
 use editor_ui::theme::layout;
 use gpui::CursorStyle;
-use serde_json::{json, Value};
-use std::collections::HashSet;
+use kerf_bridge::{EditOp, TrimSide};
+use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// Points inside a clip's edge that take a trim.
@@ -107,6 +107,7 @@ impl ClipDrag {
         press_time: f64,
         press_y: f32,
         playhead: f64,
+        snap_beats: bool,
     ) -> Self {
         let clip = &lanes.rows[row].clips[index];
         let edit = match zone {
@@ -127,6 +128,9 @@ impl ClipDrag {
             if mark.duration > 0.0 {
                 targets.push(mark.time + mark.duration);
             }
+        }
+        if snap_beats {
+            targets.extend(lanes.beats.all_targets());
         }
         // Never before the sequence, never to no frames, never past its media.
         let (least, most) = match edit {
@@ -281,48 +285,56 @@ impl ClipDrag {
         (edge, delta)
     }
 
-    /// The edit it makes, as kerfd takes it; None when it moved nothing.
+    /// The typed edit it makes, as kerfd takes it; None when it moved nothing.
     /// A roll's leading edge is the cut after the clip before it, found
     /// in `lanes`; with none there it says why.
-    pub(super) fn op(&self, lanes: &Lanes) -> Result<Option<Value>, &'static str> {
+    pub(super) fn op(&self, lanes: &Lanes) -> Result<Option<EditOp>, &'static str> {
         let other_track = self.edit == Edit::Move && self.target != self.row;
         if !self.moved || (self.frames == 0 && !other_track) {
             return Ok(None);
         }
-        let id = &self.id;
+        let id = self.id.clone();
         let frames = self.frames;
         let edge = if self.edit == Edit::TrimIn {
-            "in"
+            TrimSide::In
         } else {
-            "out"
+            TrimSide::Out
         };
         Ok(Some(match (self.tool, self.edit) {
-            (Tool::Slip, Edit::Move) => json!({"op": "slip", "clip": id, "frames": -frames}),
-            (Tool::Slide, Edit::Move) => json!({"op": "slide", "clip": id, "frames": frames}),
-            (_, Edit::Move) => {
-                let mut op = json!({"op": "move", "clip": id, "frames": frames});
-                if other_track {
-                    op["track"] = json!(lanes.rows[self.target].id);
-                }
-                op
-            }
-            (Tool::Roll, Edit::TrimOut) => json!({"op": "roll", "clip": id, "frames": frames}),
+            (Tool::Slip, Edit::Move) => EditOp::Slip {
+                clip: id,
+                frames: -frames,
+            },
+            (Tool::Slide, Edit::Move) => EditOp::Slide { clip: id, frames },
+            (_, Edit::Move) => EditOp::Move {
+                clip: id,
+                frames,
+                track: other_track.then(|| lanes.rows[self.target].id.clone()),
+            },
+            (Tool::Roll, Edit::TrimOut) => EditOp::Roll {
+                clip: id,
+                frames,
+                alone: false,
+            },
             (Tool::Roll, Edit::TrimIn) => {
                 let before = lanes.rows[self.row]
                     .clips
                     .iter()
                     .find(|clip| clip.start_frame + clip.duration_frames == self.start_frame)
                     .ok_or("A roll needs a clip on the other side of the cut")?;
-                json!({"op": "roll", "clip": before.id, "frames": frames})
+                EditOp::Roll {
+                    clip: before.id.clone(),
+                    frames,
+                    alone: false,
+                }
             }
             // A positive amount moves the edge later: the in point shortens, the out point lengthens.
-            (tool, _) => json!({
-                "op": "trim",
-                "clip": id,
-                "edge": edge,
-                "frames": frames,
-                "ripple": tool == Tool::Ripple,
-            }),
+            (tool, _) => EditOp::Trim {
+                clip: id,
+                edge,
+                frames,
+                ripple: tool == Tool::Ripple,
+            },
         }))
     }
 }
@@ -425,12 +437,13 @@ pub fn drawn_along(timeline: &Timeline, clip: &str, tool: Tool, frames: i64) -> 
         preview: None,
         heights: &TrackHeights::default(),
         qc: &HashSet::new(),
+        media_indexes: &BTreeMap::new(),
     });
     let Some((row, index)) = lanes.find(clip) else {
         return Vec::new();
     };
     let (start, top) = (lanes.rows[row].clips[index].start, lanes.rows[row].top);
-    let mut drag = ClipDrag::new(&lanes, row, index, Zone::Body, tool, start, top, 0.0);
+    let mut drag = ClipDrag::new(&lanes, row, index, Zone::Body, tool, start, top, 0.0, false);
     drag.moved = true;
     drag.frames = frames.clamp(drag.least, drag.most);
     drag.ghost(&lanes)
@@ -551,7 +564,8 @@ mod tests {
     use crate::timeline::lanes::Build;
     use editor_state::model::{ProposalBand, Timeline, TimelineShow};
     use editor_state::prefs::TrackHeights;
-    use std::collections::HashSet;
+    use serde_json::json;
+    use std::collections::{BTreeMap, HashSet};
 
     fn timeline(value: serde_json::Value) -> Timeline {
         Timeline::from_value(&value)
@@ -569,6 +583,7 @@ mod tests {
             preview: None,
             heights: &TrackHeights::default(),
             qc: &HashSet::new(),
+            media_indexes: &BTreeMap::new(),
         })
     }
 
@@ -585,7 +600,7 @@ mod tests {
         let lanes = lanes_of(&current, None, Vec::new());
         let clip = &lanes.rows[0].clips[0];
         assert_eq!((clip.head, clip.tail), (Some(24), Some(120)));
-        let drag = |zone, tool, at| ClipDrag::new(&lanes, 0, 0, zone, tool, at, 30.0, 0.0);
+        let drag = |zone, tool, at| ClipDrag::new(&lanes, 0, 0, zone, tool, at, 30.0, 0.0, false);
         let trim_in = drag(Zone::In, Tool::Selection, 2.0);
         assert_eq!((trim_in.least, trim_in.most), (-24, 95));
         let trim_out = drag(Zone::Out, Tool::Selection, 6.0);
@@ -595,5 +610,84 @@ mod tests {
         // A slip reaches as far as the media goes either way.
         let slip = drag(Zone::Body, Tool::Slip, 3.0);
         assert_eq!((slip.least, slip.most), (-120, 24));
+    }
+
+    #[test]
+    fn beat_snapping_attracts_clip_drag_when_enabled() {
+        let current = timeline(json!({
+            "fps": 24.0,
+            "sources": [
+                {"id": "m", "path": "m.mp4", "duration": 10.0},
+                {"id": "aud", "path": "drums.wav", "duration": 10.0}
+            ],
+            "tracks": [
+                {"id": "V1", "type": "video", "enabled": true, "clips": [
+                    {"id": "v1", "timelineStart": 0.0, "duration": 2.0, "startFrame": 0, "durationFrames": 48,
+                     "enabled": true, "sourceId": "m", "in": 0.0, "out": 2.0}
+                ]},
+                {"id": "A1", "type": "audio", "enabled": true, "clips": [
+                    {"id": "a1", "timelineStart": 0.0, "duration": 6.0, "startFrame": 0, "durationFrames": 144,
+                     "enabled": true, "sourceId": "aud", "in": 0.0, "out": 6.0}
+                ]}
+            ]
+        }));
+        let indexes = BTreeMap::from([(
+            "aud".to_owned(),
+            json!({"beats": [1.0, 2.0, 3.0], "kicks": [1.5], "snares": [2.5]}),
+        )]);
+        let lanes = Lanes::build(Build {
+            current: &current,
+            first_cut: None,
+            bands: Vec::new(),
+            preview: None,
+            heights: &TrackHeights::default(),
+            qc: &HashSet::new(),
+            media_indexes: &indexes,
+        });
+        let view = Viewport {
+            left: 0.0,
+            pps: 100.0,
+            width: 800.0,
+            height: 300.0,
+            scroll_y: 0.0,
+        };
+        // Dragging v1 by ~1.47s (3 px shy of kick at 1.50s) snaps to 1.50s when snap_beats=true.
+        let mut snapped = ClipDrag::new(
+            &lanes,
+            0,
+            0,
+            Zone::Body,
+            Tool::Selection,
+            0.0,
+            20.0,
+            0.0,
+            true,
+        );
+        snapped.follow(&lanes, &view, view.x(1.47), 0.0, true);
+        assert_eq!(snapped.snapped, Some(1.5));
+        assert_eq!(snapped.frames, 36);
+        assert_eq!(
+            snapped.op(&lanes).unwrap(),
+            Some(EditOp::Move {
+                clip: "v1".into(),
+                frames: 36,
+                track: None,
+            })
+        );
+
+        // With snap_beats=false, 1.47s does NOT snap to the kick at 1.50s.
+        let mut unsnapped = ClipDrag::new(
+            &lanes,
+            0,
+            0,
+            Zone::Body,
+            Tool::Selection,
+            0.0,
+            20.0,
+            0.0,
+            false,
+        );
+        unsnapped.follow(&lanes, &view, view.x(1.47), 0.0, true);
+        assert_eq!(unsnapped.snapped, None);
     }
 }

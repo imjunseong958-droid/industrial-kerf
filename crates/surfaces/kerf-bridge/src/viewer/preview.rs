@@ -90,7 +90,7 @@ pub(crate) fn start(
             preview: true,
             proposal: proposal_id,
             range,
-            sequence: None,
+            sequence: shared.active_sequence(),
         },
         turn,
         client,
@@ -142,7 +142,12 @@ fn spawn_render(
         let result = export(&client, &request, turn, &tx, &shared);
         let rendered = result.as_ref().ok().and_then(|(output, document)| {
             let program = kerf_runtime::parse_document(document).ok()?;
-            let project = rendered_preview(&program, output, request.range.as_ref())?;
+            let project = rendered_preview(
+                &program,
+                request.sequence.as_deref(),
+                output,
+                request.range.as_ref(),
+            )?;
             Some((project, PathBuf::from(output)))
         });
         // Whether it stopped is settled with the viewer's slot held, which
@@ -499,10 +504,13 @@ pub(crate) fn rendered_video_only_preview(
 /// of it, or the `range` rendered, at its own place on the program.
 fn rendered_preview(
     program: &Project,
+    sequence_id: Option<&str>,
     output: &str,
     range: Option<&kerf_runtime::RenderRange>,
 ) -> Option<Project> {
-    let sequence = program.sequences.first()?;
+    let sequence = sequence_id
+        .and_then(|id| program.sequence(id))
+        .or_else(|| program.sequences.first())?;
     let (start, duration) = match range {
         Some(range) => (
             Time::from_seconds(range.start)?,
@@ -590,7 +598,7 @@ mod tests {
              \x20   clip c1 media=m1 src=0f at=0f dur=60f\n",
         )
         .unwrap();
-        let project = rendered_preview(&program, file.to_str().unwrap(), None).unwrap();
+        let project = rendered_preview(&program, None, file.to_str().unwrap(), None).unwrap();
         MediaProject::Rendered(project, file.to_owned(), None)
     }
 

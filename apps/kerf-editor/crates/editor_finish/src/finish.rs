@@ -18,6 +18,7 @@ mod finishing;
 mod loudness;
 mod preflight;
 mod qc;
+mod scopes;
 
 pub use collab::{
     other_branches, publish_command, publish_name, pull_request_command, pull_request_said,
@@ -29,6 +30,7 @@ pub use preflight::{
     ask_text, can_ask, preflight, preflight_hidden, preflight_rows, AskKerf, Preflight,
     PreflightRow, PREFLIGHT_LEAST, PREFLIGHT_MOST,
 };
+pub use scopes::{compute_scope_traces, ScopeTraces, SCOPE_BINS, SCOPE_COLS, VECTORSCOPE_DIM};
 
 use editor_session::commands::RunCommand;
 use editor_session::session::Session;
@@ -77,16 +79,23 @@ pub struct OpenFinish {
 enum Section {
     Qc,
     Loudness,
+    Scopes,
     Deliver,
 }
 
 impl Section {
-    const ALL: [Section; 3] = [Section::Qc, Section::Loudness, Section::Deliver];
+    const ALL: [Section; 4] = [
+        Section::Qc,
+        Section::Loudness,
+        Section::Scopes,
+        Section::Deliver,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Section::Qc => "QC",
             Section::Loudness => "Loudness",
+            Section::Scopes => "Scopes",
             Section::Deliver => "Deliver",
         }
     }
@@ -102,6 +111,7 @@ impl Section {
         match self {
             Section::Qc => Icon::Check.view(16.0, color).into_any_element(),
             Section::Loudness => meter_glyph(color).into_any_element(),
+            Section::Scopes => Icon::Eye.view(16.0, color).into_any_element(),
             Section::Deliver => Icon::Export.view(16.0, color).into_any_element(),
         }
     }
@@ -129,13 +139,20 @@ impl FinishView {
     ) -> Self {
         bind_close(cx);
         let finishing = finishing(&session, cx);
+        let playhead = session.read(cx).playhead.clone();
         let subscriptions = vec![
             cx.observe(&finishing, |_, _, cx| cx.notify()),
-            cx.subscribe(&session, |_, _, change: &Change, cx| {
+            cx.observe(&playhead, |this, _, cx| {
+                if this.section == Section::Scopes {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&session, |this, _, change: &Change, cx| {
                 if matches!(
                     change,
                     Change::Renders | Change::Snapshot | Change::Connection
-                ) {
+                ) || (this.section == Section::Scopes && matches!(change, Change::Other))
+                {
                     cx.notify();
                 }
             }),
@@ -176,6 +193,9 @@ impl FinishView {
         if self.section != section {
             self.section = section;
             self.hover = None;
+            if section == Section::Scopes {
+                self.request_scope_signal(cx);
+            }
             cx.notify();
         }
     }
@@ -250,6 +270,21 @@ impl FinishView {
                 };
                 Some((number(integrated, 1).into(), color))
             }
+            Section::Scopes => {
+                let session = self.session.read(cx);
+                match session.state.scope_status {
+                    Some(kerf_bridge::event::SignalStatus::Hdr) => {
+                        Some(("HDR".into(), theme::activity::gpu()))
+                    }
+                    Some(kerf_bridge::event::SignalStatus::Sdr) => {
+                        Some(("SDR".into(), theme::pos()))
+                    }
+                    None if session.signal.is_some() => {
+                        Some(("HDR".into(), theme::activity::gpu()))
+                    }
+                    None => None,
+                }
+            }
             Section::Deliver => {
                 let active = self
                     .session
@@ -319,6 +354,7 @@ impl FinishView {
         let content = match section {
             Section::Qc => self.qc(can_ask, cx),
             Section::Loudness => self.loudness(cx),
+            Section::Scopes => self.scopes(cx),
             Section::Deliver => self.deliver_page(cx),
         };
         div()

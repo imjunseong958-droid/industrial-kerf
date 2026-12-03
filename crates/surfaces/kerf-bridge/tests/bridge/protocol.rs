@@ -953,3 +953,50 @@ fn an_effects_preview_is_of_the_frame_of_the_media_the_program_shows() {
         );
     }
 }
+
+#[test]
+fn select_sequence_switches_active_timeline_over_kerfd() {
+    let project = Project::new("multiseq");
+    fs::write(
+        project.0.join("project.kerf"),
+        "kerf 1\nproject name=\"MultiSeq\"\n\
+         sequence s1 name=\"Main\" rate=24 size=1920x1080 audio=48000\n\
+         \x20 track V1 video\n\
+         \x20   clip c1 gen=solid@1 at=0f dur=48f\n\
+         sequence s2 name=\"Vertical\" rate=30 size=1080x1920 audio=48000\n\
+         \x20 track V1 video\n\
+         \x20   clip c2 gen=solid@1 at=0f dur=90f\n",
+    )
+    .unwrap();
+    let mut editor = Editor::open(&project.0);
+    ready(&mut editor);
+    let initial = editor.state("first sequence s1", |snapshot| {
+        snapshot["timeline"]["sequence"] == "s1"
+    });
+    assert_eq!(initial["timeline"]["width"], 1920);
+    assert_eq!(
+        initial["timeline"]["sequences"].as_array().unwrap().len(),
+        2
+    );
+
+    // Switch active sequence to s2 over live kerfd.
+    editor.send(json!({"type": "select_sequence", "sequence": "s2"}));
+    let s2 = editor.state("second sequence s2", |snapshot| {
+        snapshot["timeline"]["sequence"] == "s2"
+    });
+    assert_eq!(s2["timeline"]["width"], 1080);
+    assert_eq!(s2["timeline"]["height"], 1920);
+    assert_eq!(s2["timeline"]["tracks"][0]["clips"][0]["id"], "c2");
+
+    // Subsequent edits while s2 is active stay projected on s2.
+    editor.send(json!({
+        "type": "edit",
+        "ops": [{"op": "set", "clip": "c2", "name": "Reel Intro"}],
+        "revision": s2["revision"]
+    }));
+    let edited = editor.state("edited clip stays on s2", |snapshot| {
+        snapshot["timeline"]["sequence"] == "s2"
+            && snapshot["timeline"]["tracks"][0]["clips"][0]["name"] == "Reel Intro"
+    });
+    assert_eq!(edited["timeline"]["width"], 1080);
+}

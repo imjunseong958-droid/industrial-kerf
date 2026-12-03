@@ -147,16 +147,34 @@ pub fn crop_box(props: &Value) -> Option<Region> {
     })
 }
 
-/// The edit that focuses clip `clip` (its frames `clip_frames`, first and
-/// past its last) on `region` over the frames `range`: the clip split
-/// where the range starts (a new part, `<clip>-focus-<suffix>`) unless it
-/// starts with the clip, that part cropped to the box; each step
-/// of a followed subject (`tracked`, its frame and box, the first being the
-/// start) split off in turn (`<clip>-track-<n>-<suffix>`) with its own box;
-/// and the clip split where the range ends unless it ends with the clip,
-/// the part after (`<clip>-after-<suffix>`) keeping `old_crop`. Its ops,
-/// and the part last focused, which is chosen after.
-pub fn focus_ops(
+fn crop_edit_params(
+    region: Option<Region>,
+) -> std::collections::BTreeMap<String, kerf_bridge::EditParam> {
+    use kerf_bridge::EditParam;
+    match region {
+        None => std::collections::BTreeMap::from([
+            ("crop_l".into(), EditParam::Default),
+            ("crop_t".into(), EditParam::Default),
+            ("crop_r".into(), EditParam::Default),
+            ("crop_b".into(), EditParam::Default),
+        ]),
+        Some(region) => std::collections::BTreeMap::from([
+            ("crop_l".into(), EditParam::Value(json!(region.x))),
+            ("crop_t".into(), EditParam::Value(json!(region.y))),
+            (
+                "crop_r".into(),
+                EditParam::Value(json!((1.0 - region.x - region.width).max(0.0))),
+            ),
+            (
+                "crop_b".into(),
+                EditParam::Value(json!((1.0 - region.y - region.height).max(0.0))),
+            ),
+        ]),
+    }
+}
+
+/// Typed [`kerf_bridge::EditOp`] sequence that focuses `clip` on `region` over `range`.
+pub fn focus_edit_ops(
     clip: &str,
     clip_frames: (i64, i64),
     range: (i64, i64),
@@ -164,13 +182,26 @@ pub fn focus_ops(
     tracked: &[(i64, Region)],
     old_crop: Option<Region>,
     suffix: &str,
-) -> (Vec<Value>, String) {
+) -> (Vec<kerf_bridge::EditOp>, String) {
     let mut ops = Vec::new();
-    let split = |ops: &mut Vec<Value>, id: &str, at: i64, tail: &str| {
-        ops.push(json!({"op": "split", "clip": id, "at": at, "tail": tail}));
+    let split = |ops: &mut Vec<kerf_bridge::EditOp>, id: &str, at: i64, tail: &str| {
+        ops.push(kerf_bridge::EditOp::Split {
+            clip: id.to_owned(),
+            at,
+            tail: Some(tail.to_owned()),
+        });
     };
-    let crop = |ops: &mut Vec<Value>, id: &str, region: Option<Region>| {
-        ops.push(json!({"op": "set", "clip": id, "props": crop_props(region)}));
+    let crop = |ops: &mut Vec<kerf_bridge::EditOp>, id: &str, region: Option<Region>| {
+        ops.push(kerf_bridge::EditOp::Set {
+            clip: id.to_owned(),
+            props: crop_edit_params(region),
+            name: None,
+            enabled: None,
+            parent: None,
+            retime: None,
+            angle: None,
+            caption: None,
+        });
     };
     let mut focused = clip.to_owned();
     if range.0 > clip_frames.0 {
@@ -193,6 +224,33 @@ pub fn focus_ops(
         crop(&mut ops, &after, old_crop);
     }
     (ops, focused)
+}
+
+/// The edit that focuses clip `clip` (its frames `clip_frames`, first and
+/// past its last) on `region` over the frames `range`: the clip split
+/// where the range starts (a new part, `<clip>-focus-<suffix>`) unless it
+/// starts with the clip, that part cropped to the box; each step
+/// of a followed subject (`tracked`, its frame and box, the first being the
+/// start) split off in turn (`<clip>-track-<n>-<suffix>`) with its own box;
+/// and the clip split where the range ends unless it ends with the clip,
+/// the part after (`<clip>-after-<suffix>`) keeping `old_crop`. Its ops,
+/// and the part last focused, which is chosen after.
+pub fn focus_ops(
+    clip: &str,
+    clip_frames: (i64, i64),
+    range: (i64, i64),
+    region: Region,
+    tracked: &[(i64, Region)],
+    old_crop: Option<Region>,
+    suffix: &str,
+) -> (Vec<Value>, String) {
+    let (ops, focused) =
+        focus_edit_ops(clip, clip_frames, range, region, tracked, old_crop, suffix);
+    let values = ops
+        .into_iter()
+        .filter_map(|op| serde_json::to_value(op).ok())
+        .collect();
+    (values, focused)
 }
 
 /// Where in the program second `source` of `clip`'s media plays; None
@@ -821,7 +879,7 @@ impl FocusRegion {
             .map(|since| since.as_millis())
             .unwrap_or_default()
             .to_string();
-        let (ops, focused) = focus_ops(
+        let (ops, focused) = focus_edit_ops(
             &clip.id,
             (frame_of(clip.timeline_start), frame_of(clip.end())),
             range,
@@ -831,7 +889,7 @@ impl FocusRegion {
             &suffix,
         );
         let sent = self.session.update(cx, |session, cx| {
-            let sent = session.edit(ops);
+            let sent = session.edit_ops(ops);
             if sent {
                 session.selection = vec![focused];
                 for words in &said {

@@ -38,7 +38,7 @@ pub use kerf_protocol::{
     validate_actor, Author, AuthorKind, EditKey, EditOp, EditParam, ErrorCode, GeneratorSpec,
     Interp, MaskOutline, PendingProposal, ProjectionStatus, ProposalEntry, ProposalFreshness,
     ProposalStatus, ProposalVersion, RateSpec, RenderCodec, RenderJob, RenderQuality, RenderRange,
-    RenderStatus, RequestEnvelope, RuntimeError, RuntimeRequest, RuntimeResponse,
+    RenderStatus, RequestEnvelope, RuntimeError, RuntimeRequest, RuntimeResponse, SpeedKeySpec,
     StartRenderOptions, StateSnapshot, TimelineView, TrimSide, ViewClip, ViewEffect, ViewFxDef,
     ViewKey, ViewMarker, ViewMask, ViewOutline, ViewOutlineKey, ViewParam, ViewParamDef,
     ViewSequence, ViewSource, ViewSpeedKey, ViewTake, ViewTrack, ViewTrackKind, ViewTransition,
@@ -46,7 +46,7 @@ pub use kerf_protocol::{
 };
 pub use kernel::{resolve_media_paths, use_proxies, CachedFacts, RATE_NEEDS_EMPTY};
 pub use render::{render_cancel_path, run_render_job};
-pub use timeline::{clip_properties, fx_catalog_all};
+pub use timeline::{clip_properties, fx_catalog_all, timeline_view_for};
 
 use kerf_model::Project;
 use runtime::runtime_actor;
@@ -135,12 +135,21 @@ pub fn parse_document(text: &str) -> Result<Project, RuntimeError> {
 /// so an editor can show a proposal in place before it is accepted. It has
 /// no takes and no cast or styles shown.
 pub fn proposal_timeline_view(document: &str, script: &str) -> Result<TimelineView, RuntimeError> {
+    proposal_timeline_view_for(document, script, None)
+}
+
+/// [`proposal_timeline_view`] for a specific `sequence` (or the first sequence when `None`).
+pub fn proposal_timeline_view_for(
+    document: &str,
+    script: &str,
+    sequence: Option<&str>,
+) -> Result<TimelineView, RuntimeError> {
     let project = kernel::parse(document)?;
     let edited = kernel::Edit::Script {
         script: script.to_string(),
     }
     .run(&project, &kerf_lang::NoFacts)?;
-    Ok(timeline::timeline_view(&edited.project))
+    Ok(timeline::timeline_view_for(&edited.project, sequence))
 }
 
 /// [`proposal_timeline_view`] as JSON, in the same shape as a snapshot's

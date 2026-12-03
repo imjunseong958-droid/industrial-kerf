@@ -32,6 +32,25 @@ fn publish_force(
     publish_snapshot(state, shared, tx, previous, true);
 }
 
+/// Fetch authoritative state for the bridge's currently selected sequence, falling back to the
+/// first sequence if the previously selected sequence was removed.
+fn state_for_active(
+    client: &RuntimeClient,
+    shared: &Shared,
+) -> Result<StateSnapshot, kerf_runtime::RuntimeError> {
+    let active = shared.active_sequence();
+    match client.get_state_for(active.as_deref()) {
+        Ok(state) => Ok(state),
+        Err(err) if active.is_some() && err.code == kerf_runtime::ErrorCode::UnknownSequence => {
+            if let Ok(mut slot) = shared.selected_sequence.lock() {
+                *slot = None;
+            }
+            client.get_state()
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn publish_snapshot(
     state: StateSnapshot,
     shared: &Arc<Shared>,
@@ -44,12 +63,25 @@ fn publish_snapshot(
         return;
     }
 
-    // Proposal-only refreshes must not reopen decoders or interrupt playback.
-    let project_changed = previous
+    let active_seq = state
+        .timeline
+        .get("sequence")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| shared.active_sequence());
+    // Proposal-only refreshes must not reopen decoders or interrupt playback,
+    // while document edits OR switching active sequences must reopen playback.
+    let prev_doc = previous
         .as_ref()
         .and_then(|snapshot| snapshot.get("document"))
-        .and_then(Value::as_str)
-        != Some(state.document.as_str());
+        .and_then(Value::as_str);
+    let prev_seq = previous
+        .as_ref()
+        .and_then(|snapshot| snapshot.get("timeline"))
+        .and_then(|tl| tl.get("sequence"))
+        .and_then(Value::as_str);
+    let project_changed =
+        prev_doc != Some(state.document.as_str()) || prev_seq != active_seq.as_deref();
     if project_changed {
         // The document may use looks another process added to the project. One that does not
         // read leaves the catalog as it was, and kerfd reports it.
@@ -76,7 +108,7 @@ fn publish_snapshot(
     emit(
         tx,
         Event::State {
-            snapshot: Box::new(snapshot_of(&state)),
+            snapshot: Box::new(snapshot_of(&state, active_seq.as_deref())),
         },
     );
 }
@@ -86,10 +118,10 @@ fn publish_snapshot(
 /// accepted: `proposalTimelines` by proposal id (an open proposal's earlier versions too,
 /// while they were made on this revision), and `proposalTimeline` for the pending
 /// proposal. The lists a state leaves out while empty are always there.
-fn snapshot_of(state: &StateSnapshot) -> Snapshot {
+fn snapshot_of(state: &StateSnapshot, sequence: Option<&str>) -> Snapshot {
     let proposal_timeline = match &state.pending_proposal {
         Some(kerf_runtime::PendingProposal::Pending { script, .. }) => {
-            kerf_runtime::proposal_timeline_view(&state.document, script).ok()
+            kerf_runtime::proposal_timeline_view_for(&state.document, script, sequence).ok()
         }
         _ => None,
     };
@@ -101,7 +133,9 @@ fn snapshot_of(state: &StateSnapshot) -> Snapshot {
         let scripts = std::iter::once((&entry.proposal_id, &entry.script))
             .chain(earlier.map(|version| (&version.proposal_id, &version.script)));
         for (id, script) in scripts {
-            if let Ok(timeline) = kerf_runtime::proposal_timeline_view(&state.document, script) {
+            if let Ok(timeline) =
+                kerf_runtime::proposal_timeline_view_for(&state.document, script, sequence)
+            {
                 proposal_timelines.insert(id.clone(), timeline);
             }
         }
@@ -151,7 +185,7 @@ fn connect_runtime(
             return None;
         }
     };
-    let state = match bootstrap.get_state() {
+    let state = match state_for_active(&bootstrap, shared) {
         Ok(state) => state,
         Err(error) => {
             connection_event(tx, ConnectionStatus::Disconnected, Some(&error.message));
@@ -265,7 +299,7 @@ impl Worker {
     /// kerfd said to be gone.
     fn poll(&mut self) {
         if let Some(active_client) = self.client.as_ref() {
-            match active_client.get_state() {
+            match state_for_active(active_client, &self.shared) {
                 Ok(state) => publish(state, &self.shared, &self.tx, &mut self.previous),
                 Err(error) if error.is_transport() => self.disconnect(&error.message),
                 Err(_) => {}
@@ -315,7 +349,7 @@ impl Worker {
             return;
         };
         let operation = key();
-        let force_refresh = matches!(&command, Command::Refresh);
+        let force_refresh = matches!(&command, Command::Refresh | Command::SelectSequence { .. });
         // Render queue, paperwork files and saved looks answer with their
         // own events, never a state.
         let Some(command) = self.side(command, &active_client) else {
@@ -333,7 +367,10 @@ impl Worker {
         // A refusal names the command it refused.
         let refused = command.name();
         let result = match command {
-            Command::Export(request) => {
+            Command::Export(mut request) => {
+                if request.sequence.is_none() {
+                    request.sequence = self.shared.active_sequence();
+                }
                 let renders: Arc<dyn queue::Renders> = Arc::new(active_client.clone());
                 queue::submit(&self.shared, renders, &request, &self.tx)
             }
@@ -380,10 +417,30 @@ impl Worker {
         // The command a refusal names.
         let mut refusal: Option<CommandName> = None;
         let result = match command {
-            Command::Refresh => active_client.get_state(),
+            Command::Refresh => state_for_active(active_client, &self.shared),
+            Command::SelectSequence { sequence } => {
+                let normalized = sequence
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                match active_client.get_state_for(normalized.as_deref()) {
+                    Ok(state) => {
+                        if let Ok(mut slot) = self.shared.selected_sequence.lock() {
+                            *slot = normalized;
+                        }
+                        self.previous = None;
+                        Ok(state)
+                    }
+                    Err(err) => {
+                        refusal = Some(CommandName::SelectSequence);
+                        Err(err)
+                    }
+                }
+            }
             Command::Reload => {
                 self.previous = None;
-                active_client.get_state()
+                state_for_active(active_client, &self.shared)
             }
             // A shared project copies the file into media/ on another
             // thread, then imports the copy.
@@ -928,7 +985,17 @@ impl Worker {
             refusal,
         } = answer;
         match result {
-            Ok(state) => {
+            Ok(mut state) => {
+                // Mutations (`ApplyOps`, `Undo`, `Redo`, `AcceptProposal`, etc.) return kerfd's
+                // default first-sequence snapshot; when another sequence is selected, project
+                // that sequence so the editor stays on the selected sequence across edits.
+                if let Some(active) = self.shared.active_sequence()
+                    && state.timeline.get("sequence").and_then(Value::as_str)
+                        != Some(active.as_str())
+                    && let Ok(projected) = state_for_active(active_client, &self.shared)
+                {
+                    state = projected;
+                }
                 if force_refresh {
                     publish_force(state, &self.shared, &self.tx, &mut self.previous);
                 } else {
@@ -953,7 +1020,7 @@ impl Worker {
 
     /// Publish the state as it is, after a command that left none; or say kerfd is gone.
     fn publish_as_it_is(&mut self, active_client: &RuntimeClient) {
-        if let Ok(state) = active_client.get_state() {
+        if let Ok(state) = state_for_active(active_client, &self.shared) {
             publish_force(state, &self.shared, &self.tx, &mut self.previous);
         } else {
             self.disconnect("runtime became unavailable");

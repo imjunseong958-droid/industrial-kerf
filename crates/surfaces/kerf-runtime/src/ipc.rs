@@ -364,7 +364,7 @@ impl RuntimeClient {
                 // was lost.  Re-read authoritative state before retrying so
                 // the caller observes a current revision and the retry can
                 // safely resolve through the durable receipt.
-                self.request_once(&RuntimeRequest::GetState)
+                self.request_once(&RuntimeRequest::GetState { sequence: None })
                     .map_err(|_| error.clone())?;
                 self.request_once(&request)
             }
@@ -384,7 +384,15 @@ impl RuntimeClient {
     }
 
     pub fn get_state(&self) -> Result<StateSnapshot, RuntimeError> {
-        expect_state(self.request(RuntimeRequest::GetState)?)
+        self.get_state_for(None)
+    }
+
+    /// Authoritative project state with `timeline` and `duration` projected for `sequence`
+    /// (or the first sequence when `None`).
+    pub fn get_state_for(&self, sequence: Option<&str>) -> Result<StateSnapshot, RuntimeError> {
+        expect_state(self.request(RuntimeRequest::GetState {
+            sequence: sequence.map(str::to_owned),
+        })?)
     }
 
     /// The canonical `.kerf` document and the revision it describes.
@@ -1155,7 +1163,7 @@ impl Failed {
 fn request_is_read_only(request: &RuntimeRequest) -> bool {
     matches!(
         request,
-        RuntimeRequest::GetState
+        RuntimeRequest::GetState { .. }
             | RuntimeRequest::GetDocument { .. }
             | RuntimeRequest::GetProposalDocuments { .. }
             | RuntimeRequest::GetRender { .. }
@@ -1205,7 +1213,7 @@ fn request_has_stable_idempotency_key(request: &RuntimeRequest) -> bool {
             idempotency_key: Some(idempotency_key),
             ..
         } => !idempotency_key.trim().is_empty(),
-        RuntimeRequest::GetState
+        RuntimeRequest::GetState { .. }
         | RuntimeRequest::GetDocument { .. }
         | RuntimeRequest::GetProposalDocuments { .. }
         | RuntimeRequest::StartRender { .. }

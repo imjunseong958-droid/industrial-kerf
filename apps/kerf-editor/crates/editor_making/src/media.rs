@@ -54,7 +54,7 @@ use gpui::{
     PathBuilder, PathPromptOptions, Pixels, Point, SharedString, Subscription, TextRun, Window,
 };
 use kerf_bridge::Command;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -380,19 +380,62 @@ pub fn badge_runs(badges: &[String]) -> String {
     runs.join(" ")
 }
 
-/// The edit turning each of `tracks` on or off.
-pub fn enable_ops(tracks: &[String], enabled: bool) -> Vec<Value> {
+/// Typed `EditOp::SetTrack` operations turning each of `tracks` on or off.
+pub fn enable_edit_ops(
+    tracks: &[String],
+    enabled: bool,
+    sequence: Option<String>,
+) -> Vec<kerf_bridge::EditOp> {
     tracks
         .iter()
-        .map(|track| json!({"op": "set-track", "track": track, "enabled": enabled}))
+        .map(|track| kerf_bridge::EditOp::SetTrack {
+            track: track.clone(),
+            sequence: sequence.clone(),
+            name: None,
+            bus: None,
+            enabled: Some(enabled),
+            locked: None,
+            muted: None,
+            role: None,
+            sync_locked: None,
+        })
+        .collect()
+}
+
+/// The edit turning each of `tracks` on or off.
+pub fn enable_ops(tracks: &[String], enabled: bool) -> Vec<Value> {
+    enable_edit_ops(tracks, enabled, None)
+        .into_iter()
+        .filter_map(|op| serde_json::to_value(op).ok())
+        .collect()
+}
+
+/// Typed `EditOp::SetTrack` operations giving each track its role (`""` gives back its kind's).
+pub fn role_edit_ops(
+    changes: &[(String, String)],
+    sequence: Option<String>,
+) -> Vec<kerf_bridge::EditOp> {
+    changes
+        .iter()
+        .map(|(track, role)| kerf_bridge::EditOp::SetTrack {
+            track: track.clone(),
+            sequence: sequence.clone(),
+            name: None,
+            bus: None,
+            enabled: None,
+            locked: None,
+            muted: None,
+            role: Some(role.clone()),
+            sync_locked: None,
+        })
         .collect()
 }
 
 /// The edit giving each track its role (`""` gives back its kind's).
 pub fn role_ops(changes: &[(String, String)]) -> Vec<Value> {
-    changes
-        .iter()
-        .map(|(track, role)| json!({"op": "set-track", "track": track, "role": role}))
+    role_edit_ops(changes, None)
+        .into_iter()
+        .filter_map(|op| serde_json::to_value(op).ok())
         .collect()
 }
 
@@ -2022,9 +2065,10 @@ impl MediaBand {
                             .cursor_pointer()
                             .child(checkbox(on))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let ops = enable_ops(&tracks, !on);
                                 this.session.update(cx, |session, cx| {
-                                    session.edit(ops);
+                                    let seq = session.timeline().sequence.clone();
+                                    let ops = enable_edit_ops(&tracks, !on, seq);
+                                    session.edit_ops(ops);
                                     cx.notify();
                                 });
                             })),
@@ -2435,9 +2479,10 @@ impl RolesView {
             })
             .collect();
         if !changes.is_empty() {
-            let ops = role_ops(&changes);
             self.session.update(cx, |session, cx| {
-                session.edit(ops);
+                let seq = session.timeline().sequence.clone();
+                let ops = role_edit_ops(&changes, seq);
+                session.edit_ops(ops);
                 cx.notify();
             });
         }

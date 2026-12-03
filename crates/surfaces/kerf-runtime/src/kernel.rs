@@ -5,7 +5,8 @@
 //! journaled as the script of the operations it ran.
 
 use crate::{
-    EditOp, EditParam, ErrorCode, GeneratorSpec, MaskOutline, RateSpec, RuntimeError, TrimSide,
+    EditOp, EditParam, ErrorCode, GeneratorSpec, MaskOutline, RateSpec, RuntimeError, SpeedKeySpec,
+    TrimSide,
 };
 use kerf_engine::ProbeInfo;
 use kerf_lang::{
@@ -13,10 +14,11 @@ use kerf_lang::{
     NoFacts, PrintOptions, Sound, Speech,
 };
 use kerf_model::{
-    apply, track_role, AudioInfo, Catalog, ClipChange, Content, Diagnostic, Domain, Edge, Effect,
-    FxDef, FxKind, Id, Interp, Keyframe, MarkerChange, MarkerColor, Mask, MaskMode, MaskShape,
-    Media, NewClip, Op, Param, ParamDef, ParamType, Project, Rate, Ratio, Rejected, Sequence,
-    SequenceChange, Time, TrackChange, TrackKind, TrackRoleChange, Value,
+    apply, track_role, Align, AudioInfo, Bus, BusChange, BusFx, Catalog, ClipChange, ColorSpace,
+    Content, Diagnostic, Domain, Edge, Effect, FxDef, FxKind, Id, Interp, Keyframe, MarkerChange,
+    MarkerColor, Mask, MaskMode, MaskShape, Media, NewClip, Op, Param, ParamDef, ParamType,
+    Project, RampKey, Rate, Ratio, Rejected, Retime, Sequence, SequenceChange, Speed, Time,
+    TrackChange, TrackKind, TrackRoleChange, Value,
 };
 use serde::Serialize;
 use serde_json::Value as Json;
@@ -1042,10 +1044,14 @@ fn lower(project: &Project, op: &EditOp) -> Result<Vec<Op>, RuntimeError> {
             delta: clip_rate(project, clip)?.time_of(*frames),
             ripple: *ripple,
         },
-        EditOp::Roll { clip, frames } => Op::Roll {
+        EditOp::Roll {
+            clip,
+            frames,
+            alone,
+        } => Op::Roll {
             clip: edit_id(clip)?,
             delta: clip_rate(project, clip)?.time_of(*frames),
-            alone: false,
+            alone: *alone,
         },
         EditOp::Slip { clip, frames } => Op::Slip {
             clip: edit_id(clip)?,
@@ -1081,13 +1087,22 @@ fn lower(project: &Project, op: &EditOp) -> Result<Vec<Op>, RuntimeError> {
             clips: edit_ids(clips)?,
         },
         EditOp::Extract { clips } => lower_extract(project, clips)?,
-        EditOp::Set { clip, props, name } => lower_set(project, clip, props, name)?,
-        EditOp::Speed { clip, speed } => Op::Speed {
-            clip: edit_id(clip)?,
-            speed: Ratio::parse(speed)
-                .map_err(|error| invalid(error.to_string()))?
-                .into(),
-        },
+        EditOp::Lift {
+            from,
+            to,
+            tracks,
+            sequence: id,
+        } => {
+            let seq = sequence_or_first(project, id)?;
+            Op::Lift {
+                sequence: seq.id.clone(),
+                from: seq.rate.time_of(*from),
+                to: seq.rate.time_of(*to),
+                tracks: tracks.as_deref().map(edit_ids).transpose()?,
+            }
+        }
+        EditOp::Set { .. } => lower_set(project, op)?,
+        EditOp::Speed { clip, speed, ramp } => lower_speed(project, clip, speed, ramp)?,
         EditOp::FxAdd {
             clip,
             fx,
@@ -1103,6 +1118,84 @@ fn lower(project: &Project, op: &EditOp) -> Result<Vec<Op>, RuntimeError> {
         EditOp::FxRemove { clip, index } => Op::FxRemove {
             clip: edit_id(clip)?,
             index: *index,
+        },
+        EditOp::FxMove { clip, index, to } => Op::FxMove {
+            clip: edit_id(clip)?,
+            index: *index,
+            to: *to,
+        },
+        EditOp::FxFlatten { clip, index } => Op::FxFlatten {
+            clip: edit_id(clip)?,
+            index: *index,
+        },
+        EditOp::TransitionAdd { .. } => lower_transition_add(project, op)?,
+        EditOp::TransitionSet {
+            id,
+            frames,
+            align,
+            params,
+        } => lower_transition_set(project, id, *frames, align, params)?,
+        EditOp::TransitionRemove { id } => Op::RemoveTransition { id: edit_id(id)? },
+        EditOp::BusAdd {
+            id,
+            name,
+            to,
+            sequence: seq_id,
+        } => {
+            let seq = sequence_or_first(project, seq_id)?;
+            let mut bus = Bus::new(edit_id(id)?);
+            bus.name = name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            bus.to = to
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(edit_id)
+                .transpose()?;
+            Op::AddBus {
+                sequence: seq.id.clone(),
+                bus,
+            }
+        }
+        EditOp::BusSet { .. } => lower_bus_set(project, op)?,
+        EditOp::BusRemove {
+            bus,
+            sequence: seq_id,
+        } => Op::RemoveBus {
+            sequence: sequence_or_first(project, seq_id)?.id.clone(),
+            bus: edit_id(bus)?,
+        },
+        EditOp::BusFxAdd {
+            bus,
+            fx,
+            params,
+            index,
+            sequence: seq_id,
+        } => lower_bus_fx_add(sequence_or_first(project, seq_id)?, bus, fx, params, *index)?,
+        EditOp::BusFxSet {
+            bus,
+            index,
+            enabled,
+            params,
+            sequence: seq_id,
+        } => lower_bus_fx_set(
+            sequence_or_first(project, seq_id)?,
+            bus,
+            *index,
+            *enabled,
+            params,
+        )?,
+        EditOp::BusFxRemove {
+            bus,
+            index,
+            sequence: seq_id,
+        } => Op::BusFx {
+            sequence: sequence_or_first(project, seq_id)?.id.clone(),
+            bus: edit_id(bus)?,
+            change: BusFx::Remove { index: *index },
         },
         // Outlines and values are checked with the rest of the project.
         EditOp::MaskAdd {
@@ -1216,46 +1309,25 @@ fn lower(project: &Project, op: &EditOp) -> Result<Vec<Op>, RuntimeError> {
         EditOp::Detach { clips } => Op::Detach {
             clips: edit_ids(clips)?,
         },
-        EditOp::SetTrack {
-            track,
-            sequence: id,
-            enabled,
-            locked,
-            muted,
-            role,
-            sync_locked,
-        } => {
-            return lower_set_track(
-                sequence_or_first(project, id)?,
-                track,
-                *enabled,
-                *locked,
-                *muted,
-                role,
-                *sync_locked,
-            )
-        }
+        EditOp::SetTrack { .. } => return lower_set_track(project, op),
         EditOp::AddTrack {
             kind,
             id,
             name,
             sequence: sequence_id,
         } => return lower_add_track(sequence_or_first(project, sequence_id)?, kind, id, name),
-        EditOp::SetSequence {
-            width,
-            height,
-            name,
-            rate,
-            start,
-            sequence: id,
-        } => lower_set_sequence(
-            sequence_or_first(project, id)?,
-            *width,
-            *height,
-            name,
-            rate,
-            start,
-        )?,
+        EditOp::RemoveTrack {
+            track,
+            sequence: seq_id,
+        } => Op::RemoveTrack {
+            sequence: sequence_or_first(project, seq_id)?.id.clone(),
+            track: edit_id(track)?,
+        },
+        EditOp::AddSequence { .. } => lower_add_sequence(project, op)?,
+        EditOp::SetSequence { .. } => lower_set_sequence(project, op)?,
+        EditOp::RemoveSequence { sequence } => Op::RemoveSequence {
+            sequence: edit_id(sequence)?,
+        },
     }])
 }
 
@@ -1328,13 +1400,21 @@ fn lower_extract(project: &Project, clips: &[String]) -> Result<Op, RuntimeError
 }
 
 /// Lower `EditOp::Set`: each of `props` is a property of the clip's track
-/// kind or a parameter of its generator.
-fn lower_set(
-    project: &Project,
-    clip: &str,
-    props: &BTreeMap<String, EditParam>,
-    name: &Option<String>,
-) -> Result<Op, RuntimeError> {
+/// kind or a parameter of its generator, alongside optional clip flags.
+fn lower_set(project: &Project, op: &EditOp) -> Result<Op, RuntimeError> {
+    let EditOp::Set {
+        clip,
+        props,
+        name,
+        enabled,
+        parent,
+        retime,
+        angle,
+        caption,
+    } = op
+    else {
+        return Err(invalid("expected Set"));
+    };
     let at = project
         .locate(clip)
         .ok_or_else(|| invalid(format!("no clip `{clip}`")))?;
@@ -1366,9 +1446,237 @@ fn lower_set(
             (!name.is_empty()).then(|| name.to_owned()),
         ));
     }
+    if let Some(enabled) = *enabled {
+        changes.push(ClipChange::Enabled(enabled));
+    }
+    if let Some(parent) = parent {
+        let parent = parent.trim();
+        let id = (!parent.is_empty()).then(|| edit_id(parent)).transpose()?;
+        changes.push(ClipChange::Parent(id));
+    }
+    if let Some(retime) = retime {
+        let parsed = Retime::from_id(retime.trim())
+            .ok_or_else(|| invalid(format!("`{retime}` is not a retime mode")))?;
+        changes.push(ClipChange::Retime(parsed));
+    }
+    if let Some(angle) = angle {
+        let angle = angle.trim();
+        let id = (!angle.is_empty()).then(|| edit_id(angle)).transpose()?;
+        changes.push(ClipChange::Angle(id));
+    }
+    if let Some(caption) = caption {
+        changes.push(ClipChange::Caption(caption.clone()));
+    }
     Ok(Op::Set {
         clip: edit_id(clip)?,
         changes,
+    })
+}
+
+/// Lower `EditOp::Speed`: either a constant ratio string or a keyframed speed ramp.
+fn lower_speed(
+    project: &Project,
+    clip: &str,
+    speed: &str,
+    ramp: &Option<Vec<SpeedKeySpec>>,
+) -> Result<Op, RuntimeError> {
+    let parsed = if let Some(keys) = ramp {
+        let rate = clip_rate(project, clip)?;
+        let ramp_keys: Vec<RampKey> = keys
+            .iter()
+            .map(|k| {
+                let ratio = Ratio::parse(&k.speed).map_err(|e| invalid(e.to_string()))?;
+                let interp = match k.interp.as_deref() {
+                    None => Interp::Linear,
+                    Some(name) => Interp::parse(name)
+                        .ok_or_else(|| invalid(format!("`{name}` is not an interpolation")))?,
+                };
+                Ok(RampKey {
+                    at: rate.time_of(k.at),
+                    speed: ratio,
+                    interp,
+                })
+            })
+            .collect::<Result<Vec<_>, RuntimeError>>()?;
+        Speed::ramp(ramp_keys).map_err(invalid)?
+    } else {
+        Ratio::parse(speed)
+            .map_err(|error| invalid(error.to_string()))?
+            .into()
+    };
+    Ok(Op::Speed {
+        clip: edit_id(clip)?,
+        speed: parsed,
+    })
+}
+
+fn lower_transition_add(project: &Project, op: &EditOp) -> Result<Op, RuntimeError> {
+    let EditOp::TransitionAdd {
+        id,
+        from,
+        to,
+        fx,
+        frames,
+        align,
+        params,
+    } = op
+    else {
+        return Err(invalid("expected TransitionAdd"));
+    };
+    let rate = clip_rate(project, from)?;
+    let def = catalog()
+        .fx(fx)
+        .filter(|def| def.kind == FxKind::Transition)
+        .ok_or_else(|| invalid(format!("no transition `{fx}`")))?;
+    let align = match align.as_deref().map(str::trim) {
+        None | Some("") => Align::Center,
+        Some(text) => Align::parse(text)
+            .ok_or_else(|| invalid(format!("`{text}` is not a transition alignment")))?,
+    };
+    let params = fx_params(def, params, Some(rate))?
+        .into_iter()
+        .filter_map(|(name, param)| param.map(|param| (name, param)))
+        .collect();
+    Ok(Op::AddTransition {
+        id: id.as_deref().map(edit_id).transpose()?,
+        from: edit_id(from)?,
+        to: edit_id(to)?,
+        fx: def.id.clone(),
+        version: def.version,
+        duration: rate.time_of(*frames),
+        align,
+        params,
+    })
+}
+
+fn lower_transition_set(
+    project: &Project,
+    id: &str,
+    frames: Option<i64>,
+    align: &Option<String>,
+    params: &BTreeMap<String, EditParam>,
+) -> Result<Op, RuntimeError> {
+    let (sequence, transition) = project
+        .sequences
+        .iter()
+        .find_map(|seq| {
+            seq.tracks
+                .iter()
+                .find_map(|track| track.transitions.iter().find(|tr| tr.id == id))
+                .map(|tr| (seq, tr))
+        })
+        .ok_or_else(|| invalid(format!("no transition `{id}`")))?;
+    let def = catalog()
+        .fx(transition.fx.as_str())
+        .ok_or_else(|| invalid(format!("no transition `{}`", transition.fx)))?;
+    let align = align
+        .as_deref()
+        .map(|text| {
+            Align::parse(text.trim())
+                .ok_or_else(|| invalid(format!("`{text}` is not a transition alignment")))
+        })
+        .transpose()?;
+    Ok(Op::SetTransition {
+        id: edit_id(id)?,
+        duration: frames.map(|f| sequence.rate.time_of(f)),
+        align,
+        params: fx_params(def, params, Some(sequence.rate))?,
+    })
+}
+
+fn lower_bus_set(project: &Project, op: &EditOp) -> Result<Op, RuntimeError> {
+    let EditOp::BusSet {
+        bus,
+        sequence: seq_id,
+        name,
+        to,
+        params,
+    } = op
+    else {
+        return Err(invalid("expected BusSet"));
+    };
+    let sequence = sequence_or_first(project, seq_id)?;
+    let mut parsed_params = Vec::new();
+    for (key, value) in params {
+        let def = catalog()
+            .prop(Domain::Audio, key)
+            .ok_or_else(|| invalid(format!("audio bus `{bus}` has no property `{key}`")))?;
+        let param = param_value(key, def, value, Some(sequence.rate))?;
+        sound_keyframes(None, key, param.as_ref())?;
+        parsed_params.push((key.clone(), param));
+    }
+    let name = name
+        .as_deref()
+        .map(|s| (!s.trim().is_empty()).then(|| s.trim().to_owned()));
+    let to = to
+        .as_deref()
+        .map(|s| {
+            let s = s.trim();
+            (!s.is_empty()).then(|| edit_id(s)).transpose()
+        })
+        .transpose()?;
+    Ok(Op::SetBus {
+        sequence: sequence.id.clone(),
+        bus: edit_id(bus)?,
+        change: BusChange {
+            name,
+            to,
+            params: parsed_params,
+        },
+    })
+}
+
+fn lower_bus_fx_add(
+    sequence: &Sequence,
+    bus: &str,
+    fx: &str,
+    params: &BTreeMap<String, EditParam>,
+    index: Option<usize>,
+) -> Result<Op, RuntimeError> {
+    let def = catalog()
+        .fx(fx)
+        .ok_or_else(|| invalid(format!("no effect `{fx}`")))?;
+    let params = fx_params(def, params, Some(sequence.rate))?
+        .into_iter()
+        .filter_map(|(name, param)| param.map(|param| (name, param)))
+        .collect();
+    Ok(Op::BusFx {
+        sequence: sequence.id.clone(),
+        bus: edit_id(bus)?,
+        change: BusFx::Add {
+            effect: Effect {
+                fx: def.id.clone(),
+                version: def.version,
+                enabled: true,
+                params,
+            },
+            index,
+        },
+    })
+}
+
+fn lower_bus_fx_set(
+    sequence: &Sequence,
+    bus: &str,
+    index: usize,
+    enabled: Option<bool>,
+    params: &BTreeMap<String, EditParam>,
+) -> Result<Op, RuntimeError> {
+    let effect = sequence
+        .bus(bus)
+        .and_then(|found| found.effects.get(index))
+        .ok_or_else(|| invalid(format!("bus `{bus}` has no effect {index}")))?;
+    let def = catalog()
+        .fx(effect.fx.as_str())
+        .ok_or_else(|| invalid(format!("no effect `{}`", effect.fx)))?;
+    Ok(Op::BusFx {
+        sequence: sequence.id.clone(),
+        bus: edit_id(bus)?,
+        change: BusFx::Set {
+            index,
+            enabled,
+            params: fx_params(def, params, Some(sequence.rate))?,
+        },
     })
 }
 
@@ -1598,31 +1906,48 @@ fn lower_set_marker(
     })
 }
 
-/// Lower `EditOp::SetTrack` on `track` of `sequence`: its switches, and its
-/// role and sync lock, are kernel operations of their own.
-fn lower_set_track(
-    sequence: &Sequence,
-    track: &str,
-    enabled: Option<bool>,
-    locked: Option<bool>,
-    muted: Option<bool>,
-    role: &Option<String>,
-    sync_locked: Option<bool>,
-) -> Result<Vec<Op>, RuntimeError> {
-    let (sequence, track) = (sequence.id.clone(), edit_id(track)?);
-    let switches = TrackChange {
-        bus: None,
-        name: None,
+/// Lower `EditOp::SetTrack` on `track` of `sequence`: its switches, name, bus,
+/// and its role and sync lock, are kernel operations of their own.
+fn lower_set_track(project: &Project, op: &EditOp) -> Result<Vec<Op>, RuntimeError> {
+    let EditOp::SetTrack {
+        track,
+        sequence: id,
+        name,
+        bus,
         enabled,
         locked,
         muted,
+        role,
+        sync_locked,
+    } = op
+    else {
+        return Err(invalid("expected SetTrack"));
+    };
+    let sequence = sequence_or_first(project, id)?;
+    let (sequence, track) = (sequence.id.clone(), edit_id(track)?);
+    let parsed_name = name
+        .as_deref()
+        .map(|s| (!s.trim().is_empty()).then(|| s.trim().to_owned()));
+    let parsed_bus = bus
+        .as_deref()
+        .map(|s| {
+            let s = s.trim();
+            (!s.is_empty()).then(|| edit_id(s)).transpose()
+        })
+        .transpose()?;
+    let switches = TrackChange {
+        bus: parsed_bus,
+        name: parsed_name,
+        enabled: *enabled,
+        locked: *locked,
+        muted: *muted,
     };
     let roles = TrackRoleChange {
         role: role
             .as_deref()
             .map(|role| track_role(role).map_err(invalid))
             .transpose()?,
-        sync_locked,
+        sync_locked: *sync_locked,
     };
     let mut ops = Vec::new();
     // An op that names nothing to change still names the track,
@@ -1676,17 +2001,75 @@ fn lower_add_track(
     Ok(ops)
 }
 
+/// Lower `EditOp::AddSequence`.
+fn lower_add_sequence(project: &Project, op: &EditOp) -> Result<Op, RuntimeError> {
+    let EditOp::AddSequence {
+        id,
+        name,
+        width,
+        height,
+        rate,
+        sample_rate,
+        color,
+        start,
+    } = op
+    else {
+        return Err(invalid("expected AddSequence"));
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(invalid("a sequence needs a name"));
+    }
+    let id = match id {
+        Some(id) => edit_id(id)?,
+        None => project.id_gen().next("s"),
+    };
+    let rate = spec_rate(rate)?;
+    let (start_time, drop_frame) = match start.as_deref() {
+        Some(text) => kerf_model::time::parse_timecode(text.trim(), rate)
+            .map_err(|error| invalid(format!("start timecode: {error}")))?,
+        None => (Time::ZERO, false),
+    };
+    let color = match color.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(c) => {
+            ColorSpace::from_id(c).ok_or_else(|| invalid(format!("`{c}` is not a color space")))?
+        }
+        None => ColorSpace::default(),
+    };
+    Ok(Op::AddSequence(Sequence {
+        id,
+        name: name.to_owned(),
+        rate,
+        drop_frame,
+        width: *width,
+        height: *height,
+        sample_rate: sample_rate.unwrap_or(48_000),
+        color,
+        start: start_time,
+        buses: Vec::new(),
+        tracks: Vec::new(),
+        markers: Vec::new(),
+    }))
+}
+
 /// Lower `EditOp::SetSequence` on `target`. Its frame rate changes only
 /// while it is empty.
-fn lower_set_sequence(
-    target: &Sequence,
-    width: Option<u32>,
-    height: Option<u32>,
-    name: &Option<String>,
-    rate: &Option<RateSpec>,
-    start: &Option<String>,
-) -> Result<Op, RuntimeError> {
-    let size = match (width, height) {
+fn lower_set_sequence(project: &Project, op: &EditOp) -> Result<Op, RuntimeError> {
+    let EditOp::SetSequence {
+        width,
+        height,
+        name,
+        rate,
+        sample_rate,
+        color,
+        start,
+        sequence: id,
+    } = op
+    else {
+        return Err(invalid("expected SetSequence"));
+    };
+    let target = sequence_or_first(project, id)?;
+    let size = match (*width, *height) {
         (Some(width), Some(height)) => Some((width, height)),
         (None, None) => None,
         _ => return Err(invalid("give the width and the height together")),
@@ -1708,6 +2091,13 @@ fn lower_set_sequence(
             name => Ok(name.to_owned()),
         })
         .transpose()?;
+    let color = color
+        .as_deref()
+        .map(|c| {
+            ColorSpace::from_id(c.trim())
+                .ok_or_else(|| invalid(format!("`{c}` is not a color space")))
+        })
+        .transpose()?;
     let start = start
         .as_deref()
         .map(|text| {
@@ -1721,8 +2111,8 @@ fn lower_set_sequence(
             name,
             rate,
             size,
-            sample_rate: None,
-            color: None,
+            sample_rate: *sample_rate,
+            color,
             start,
         },
     })

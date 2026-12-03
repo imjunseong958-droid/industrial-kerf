@@ -32,6 +32,8 @@ fn resize(runtime: &mut Runtime, width: u32) -> StateSnapshot {
         height: Some(1080),
         name: None,
         rate: None,
+        sample_rate: None,
+        color: None,
         start: None,
         sequence: None,
     }];
@@ -492,7 +494,12 @@ fn mailbox_serializes_two_clients_against_one_revision() {
         second.unwrap_err()
     };
     assert_eq!(error.code.as_str(), "REVISION_CONFLICT");
-    let state = expect_state(handle.request(RuntimeRequest::GetState).unwrap()).unwrap();
+    let state = expect_state(
+        handle
+            .request(RuntimeRequest::GetState { sequence: None })
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(state.revision, 1);
     drop(handle);
     let _ = fs::remove_dir_all(directory);
@@ -1315,4 +1322,123 @@ fn a_job_update_kerfd_cannot_take_is_refused_by_its_own_code() {
     assert_eq!((kept.status.as_str(), kept.error), ("completed", None));
     drop(runtime);
     let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn extended_typed_ops_execute_and_get_state_selects_each_sequence() {
+    let (mut runtime, directory) = kernel_runtime("extended-ops-multiseq");
+    // Wire backward compatibility: legacy `{"operation":"get_state"}` without `sequence`.
+    let legacy: RuntimeRequest = serde_json::from_value(json!({"operation": "get_state"})).unwrap();
+    assert!(matches!(
+        legacy,
+        RuntimeRequest::GetState { sequence: None }
+    ));
+    let named: RuntimeRequest =
+        serde_json::from_value(json!({"operation": "get_state", "sequence": "s2"})).unwrap();
+    assert!(matches!(
+        named,
+        RuntimeRequest::GetState {
+            sequence: Some(ref seq)
+        } if seq == "s2"
+    ));
+
+    // 1. Add a second sequence (`s2`) with tracks and a clip, plus extended ops on `s1`.
+    let ops: Vec<EditOp> = serde_json::from_value(json!([
+        {
+            "op": "add-sequence",
+            "id": "s2",
+            "name": "Social Vertical",
+            "width": 1080,
+            "height": 1920,
+            "rate": "30",
+            "sampleRate": 48000
+        },
+        {"op": "add-track", "kind": "video", "id": "V1", "sequence": "s2"},
+        {"op": "add-track", "kind": "audio", "id": "A1", "sequence": "s2"},
+        {"op": "set-sequence", "sequence": "s2", "color": "rec709", "sampleRate": 48000},
+        {"op": "bus-add", "id": "music", "name": "Music", "sequence": "s1"},
+        {"op": "bus-set", "bus": "music", "sequence": "s1", "params": {"gain": -3.0}},
+        {"op": "bus-fx-add", "bus": "music", "sequence": "s1", "fx": "audio.eq"},
+        {"op": "bus-fx-set", "bus": "music", "sequence": "s1", "index": 0, "enabled": false},
+        {"op": "set-track", "track": "A1", "sequence": "s1", "name": "Dialogue", "bus": "music"},
+        {"op": "fx-add", "clip": "c1", "fx": "color.basic"},
+        {"op": "fx-add", "clip": "c1", "fx": "blur.gaussian"},
+        {"op": "fx-move", "clip": "c1", "index": 1, "to": 0},
+        {"op": "set", "clip": "c1", "enabled": false, "retime": "blend"},
+        {"op": "split", "clip": "c1", "at": 48, "tail": "c2"},
+        {"op": "roll", "clip": "c1", "frames": 6, "alone": true},
+        {"op": "transition-add", "id": "t1", "from": "c1", "to": "c2", "fx": "dissolve", "frames": 12},
+        {"op": "transition-set", "id": "t1", "frames": 16},
+        {"op": "speed", "clip": "c2", "ramp": [
+            {"at": 0, "speed": "1", "interp": "linear"},
+            {"at": 24, "speed": "2", "interp": "ease"}
+        ]}
+    ]))
+    .unwrap();
+    let state = runtime
+        .apply_ops_request("ui", "ext-1", ops, 0)
+        .expect("extended ops apply cleanly");
+    assert_eq!(state.revision, 1);
+
+    // Multi-sequence snapshot inspection via public RuntimeRequest::GetState.
+    let RuntimeResponse::State(s1) = runtime
+        .execute(RuntimeRequest::GetState {
+            sequence: Some("s1".into()),
+        })
+        .unwrap()
+    else {
+        panic!("expected State for s1");
+    };
+    let RuntimeResponse::State(s2) = runtime
+        .execute(RuntimeRequest::GetState {
+            sequence: Some("s2".into()),
+        })
+        .unwrap()
+    else {
+        panic!("expected State for s2");
+    };
+    assert_eq!(s1.timeline["sequence"], "s1");
+    assert_eq!(s1.timeline["width"], 1920);
+    assert_eq!(
+        s1.timeline["tracks"][0]["clips"][0]["effects"][0]["fx"],
+        "blur.gaussian"
+    );
+    assert_eq!(s1.timeline["tracks"][0]["clips"][0]["enabled"], false);
+    assert_eq!(
+        s1.timeline["tracks"][0]["transitions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(s2.timeline["sequence"], "s2");
+    assert_eq!(s2.timeline["width"], 1080);
+    assert_eq!(s2.timeline["height"], 1920);
+    assert_eq!(s2.timeline["tracks"].as_array().unwrap().len(), 2);
+
+    let err = runtime
+        .execute(RuntimeRequest::GetState {
+            sequence: Some("nonexistent".into()),
+        })
+        .unwrap_err();
+    assert_eq!(err.code.as_str(), "UNKNOWN_SEQUENCE");
+
+    // 2. Lift, cleanup transitions/buses/tracks/sequence.
+    let cleanup: Vec<EditOp> = serde_json::from_value(json!([
+        {"op": "transition-remove", "id": "t1"},
+        {"op": "lift", "from": 10, "to": 20, "tracks": ["V1"], "sequence": "s1"},
+        {"op": "bus-fx-remove", "bus": "music", "sequence": "s1", "index": 0},
+        {"op": "set-track", "track": "A1", "sequence": "s1", "bus": ""},
+        {"op": "bus-remove", "bus": "music", "sequence": "s1"},
+        {"op": "remove-track", "track": "A1", "sequence": "s2"},
+        {"op": "remove-sequence", "sequence": "s2"}
+    ]))
+    .unwrap();
+    let after = runtime
+        .apply_ops_request("ui", "ext-2", cleanup, 1)
+        .expect("cleanup ops apply cleanly");
+    assert_eq!(after.timeline["sequences"].as_array().unwrap().len(), 1);
+
+    drop(runtime);
+    let _ = fs::remove_dir_all(directory);
 }

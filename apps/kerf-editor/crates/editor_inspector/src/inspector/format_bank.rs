@@ -6,7 +6,7 @@ use editor_session::session::Session;
 use editor_ui::theme::{self, height, radius, space, text};
 use editor_ui::ui;
 use gpui::{canvas, div, prelude::*, px, ClickEvent, Context, Entity, SharedString, Window};
-use serde_json::json;
+use kerf_bridge::EditOp;
 
 /// The shapes a sequence is offered in: what it is called, its ratio, and its size.
 const FORMATS: [(&str, &str, u32, u32); 4] = [
@@ -82,11 +82,17 @@ impl FormatBank {
             if timeline.width.unwrap_or(0) == width && timeline.height.unwrap_or(0) == height {
                 return;
             }
-            let mut op = json!({"op": "set-sequence", "width": width, "height": height});
-            if let Some(sequence) = timeline.sequence.clone() {
-                op["sequence"] = json!(sequence);
-            }
-            session.edit(vec![op]);
+            let op = EditOp::SetSequence {
+                sequence: timeline.sequence.clone(),
+                name: None,
+                width: Some(width),
+                height: Some(height),
+                rate: None,
+                sample_rate: None,
+                color: None,
+                start: None,
+            };
+            session.edit_ops(vec![op]);
             cx.notify();
         });
     }

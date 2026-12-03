@@ -2,20 +2,22 @@
 //! parameters and the edits that set them, and what a parameter holds at
 //! the playhead, its keyframes worked out as kerf-model works them out.
 
-use super::catalog::{catalog, Param};
+use super::catalog::{catalog, mask_params, Param};
 use super::values::humanize;
 use editor_state::model::{EditParam, Timeline, TrackKind, ViewParam};
 use gpui::ElementId;
 use kerf_bridge::event::{ViewEffect, ViewMask};
-use serde_json::{json, Value};
+use kerf_bridge::{EditOp, MaskOutline};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// Whose parameter a field sets: the clip's own (its properties, and a
-/// generator's parameters, which share them), or an effect's in its stack.
+/// generator's parameters, which share them), an effect's in its stack, or a mask's.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Target {
     Clip,
     Effect(usize),
+    Mask(String),
 }
 
 /// One parameter of the chosen clip.
@@ -35,20 +37,41 @@ impl Field {
 
     /// An element id for `what` of this field.
     pub(super) fn id(&self, what: &str) -> ElementId {
-        match self.target {
+        match &self.target {
             Target::Clip => name_id(format!("{what}-p-{}", self.name)),
             Target::Effect(index) => name_id(format!("{what}-fx{index}-{}", self.name)),
+            Target::Mask(mask) => name_id(format!("{what}-mask-{mask}-{}", self.name)),
         }
     }
 
-    /// The edit that gives it `value`.
-    pub(super) fn op(&self, clip: &str, value: EditParam) -> Value {
+    /// The typed edit operation that gives this field `value`.
+    pub(super) fn op(&self, clip: &str, value: EditParam) -> EditOp {
         let values = BTreeMap::from([(self.name.clone(), value)]);
-        match self.target {
-            Target::Clip => json!({"op": "set", "clip": clip, "props": values}),
-            Target::Effect(index) => {
-                json!({"op": "fx-set", "clip": clip, "index": index, "params": values})
-            }
+        match &self.target {
+            Target::Clip => EditOp::Set {
+                clip: clip.to_owned(),
+                props: values,
+                name: None,
+                enabled: None,
+                parent: None,
+                retime: None,
+                angle: None,
+                caption: None,
+            },
+            Target::Effect(index) => EditOp::FxSet {
+                clip: clip.to_owned(),
+                index: *index,
+                enabled: None,
+                params: values,
+            },
+            Target::Mask(mask) => EditOp::MaskSet {
+                clip: clip.to_owned(),
+                name: mask.clone(),
+                outline: MaskOutline::default(),
+                mode: None,
+                inverted: None,
+                params: values,
+            },
         }
     }
 }
@@ -66,6 +89,7 @@ pub(super) struct Inspected {
     pub(super) track: String,
     pub(super) locked: bool,
     pub(super) fps: f64,
+    pub(super) start_frame: i64,
     pub(super) start: f64,
     pub(super) duration: f64,
     /// The playhead, from the clip's first frame, within it.
@@ -136,6 +160,7 @@ impl Inspected {
             track: track.name.as_deref().unwrap_or(&track.id).to_owned(),
             locked: track.locked,
             fps,
+            start_frame: clip.start_frame,
             start,
             duration,
             at: clip_time(position, fps, clip.start_frame, duration),
@@ -183,6 +208,16 @@ impl Inspected {
             for param in &entry.params {
                 let set = effect.params.get(&param.name).cloned();
                 fields.push((Field::new(Target::Effect(index), &param.name), param, set));
+            }
+        }
+        for mask in &self.masks {
+            for param in mask_params() {
+                let set = mask.params.get(&param.name).cloned();
+                fields.push((
+                    Field::new(Target::Mask(mask.name.clone()), &param.name),
+                    param,
+                    set,
+                ));
             }
         }
         fields

@@ -19,9 +19,13 @@ pub(crate) fn to_json(view: &TimelineView) -> Json {
     serde_json::to_value(view).unwrap_or_default()
 }
 
-/// [`timeline_view`] with each source's takes and the cast and styles it shows.
-pub(crate) fn timeline_with_takes(project: &Project, directory: &std::path::Path) -> TimelineView {
-    let mut view = timeline_view(project);
+/// [`timeline_view_for`] with each source's takes and the cast and styles it shows.
+pub(crate) fn timeline_with_takes_for(
+    project: &Project,
+    directory: &std::path::Path,
+    sequence: Option<&str>,
+) -> TimelineView {
+    let mut view = timeline_view_for(project, sequence);
     for (source, media) in view.sources.iter_mut().zip(&project.media) {
         source.takes = kerf_engine::recipe::takes::listed(directory, media)
             .into_iter()
@@ -40,8 +44,8 @@ pub(crate) fn timeline_with_takes(project: &Project, directory: &std::path::Path
 /// The most points a signal's curve is sent as: a long clip is read every few frames.
 const SIGNAL_POINTS: usize = 512;
 
-/// The timeline view of `project`, without takes.
-pub(crate) fn timeline_view(project: &Project) -> TimelineView {
+/// The timeline view of `project`'s `sequence` (or its first sequence when `None`), without takes.
+pub fn timeline_view_for(project: &Project, sequence: Option<&str>) -> TimelineView {
     let mut view = TimelineView {
         name: project.name.clone(),
         sources: project.media.iter().map(source_view).collect(),
@@ -64,7 +68,10 @@ pub(crate) fn timeline_view(project: &Project) -> TimelineView {
         fps: 30.0,
         ..TimelineView::default()
     };
-    let Some(sequence) = project.sequences.first() else {
+    let Some(sequence) = sequence
+        .and_then(|id| project.sequence(id))
+        .or_else(|| project.sequences.first())
+    else {
         return view;
     };
     let rate = sequence.rate;

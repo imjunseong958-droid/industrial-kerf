@@ -34,10 +34,24 @@ pub fn pick_clip_at(
     x_norm: f64,
     y_norm: f64,
 ) -> Result<Option<String>, String> {
+    pick_clip_at_sequence(project, None, at, x_norm, y_norm)
+}
+
+/// [`pick_clip_at`] targeting a specific `sequence` (or the first sequence when `None`).
+pub fn pick_clip_at_sequence(
+    project: &Project,
+    sequence: Option<&str>,
+    at: f64,
+    x_norm: f64,
+    y_norm: f64,
+) -> Result<Option<String>, String> {
     if !at.is_finite() || at < 0.0 || !x_norm.is_finite() || !y_norm.is_finite() {
         return Err("pick coordinates and time must be finite (at >= 0)".to_owned());
     }
-    let Some(seq) = project.sequences.first() else {
+    let Some(seq) = sequence
+        .and_then(|id| project.sequence(id))
+        .or_else(|| project.sequences.first())
+    else {
         return Ok(None);
     };
     let options = ComposeOptions {
@@ -113,9 +127,12 @@ pub fn pick_clip_at(
 pub(crate) fn spawn_pick_clip(shared: Arc<Shared>, tx: Outbox, x: f64, y: f64, at: f64) {
     shared.workers.clone().spawn("bridge:pick3d", move || {
         let project = shared.model.lock().ok().and_then(|m| m.clone());
-        let clip = project
-            .as_ref()
-            .and_then(|proj| pick_clip_at(proj, at, x, y).ok().flatten());
+        let seq = shared.active_sequence();
+        let clip = project.as_ref().and_then(|proj| {
+            pick_clip_at_sequence(proj, seq.as_deref(), at, x, y)
+                .ok()
+                .flatten()
+        });
         emit(&tx, Event::PickedClip { clip, x, y, at });
     });
 }
