@@ -215,7 +215,9 @@ impl PinnedUploadRing {
                 reason = "unmaps the persistently mapped upload ring pointer after clFinish during teardown"
             )]
             unsafe {
-                let _ = cl.queue.enqueue_unmap_mem_object(mem.get(), self.ptr.cast(), &[]);
+                let _ = cl
+                    .queue
+                    .enqueue_unmap_mem_object(mem.get(), self.ptr.cast(), &[]);
             }
             let _ = cl.queue.finish();
             drop(mem);
@@ -1027,14 +1029,11 @@ impl Queue {
         while off < data.len() {
             let len = (data.len() - off).min(chunk_cap);
             let src = &data[off..off + len];
-            if let Err(why) = ring.write_chunk(
-                &self.shared,
-                held,
-                at + off,
-                len,
-                multi_chunk,
-                |dst| dst.copy_from_slice(src),
-            ) {
+            if let Err(why) =
+                ring.write_chunk(&self.shared, held, at + off, len, multi_chunk, |dst| {
+                    dst.copy_from_slice(src)
+                })
+            {
                 drop(state);
                 self.shared.report(why);
                 return;
@@ -1064,7 +1063,11 @@ impl Queue {
         if row_bytes > ring.cap {
             drop(state);
             for span in spans {
-                self.write(held, span.texture, &data[span.other..span.other + span.bytes]);
+                self.write(
+                    held,
+                    span.texture,
+                    &data[span.other..span.other + span.bytes],
+                );
             }
             return;
         }
@@ -1401,8 +1404,13 @@ impl BufferInterface for Buffer {
                     reason = "non-blocking read within buffer bounds into a PinnedReadBuf kept immobile and unaliased in pending_reads until its event completes"
                 )]
                 let read = unsafe {
-                    cl.queue
-                        .enqueue_read_buffer(&memory, CL_NON_BLOCKING, from, &mut buf.bytes, &[])
+                    cl.queue.enqueue_read_buffer(
+                        &memory,
+                        CL_NON_BLOCKING,
+                        from,
+                        &mut buf.bytes,
+                        &[],
+                    )
                 };
                 drop(memory);
                 match read {

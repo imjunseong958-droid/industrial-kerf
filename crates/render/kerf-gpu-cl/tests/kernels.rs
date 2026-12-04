@@ -767,7 +767,11 @@ fn pinned_upload_ring_wraparound_strided_textures_and_pooled_readback_preserve_b
             let row = &data[y * tight_row..(y + 1) * tight_row];
             assert_eq!(row[0], round, "round {round} row {y} head");
             assert_eq!(row[tight_row / 2], marker, "round {round} row {y} mid");
-            assert_eq!(row[tight_row - 1], marker ^ 0xA5, "round {round} row {y} tail");
+            assert_eq!(
+                row[tight_row - 1],
+                marker ^ 0xA5,
+                "round {round} row {y} tail"
+            );
         }
         drop(data);
         back.unmap();

@@ -241,7 +241,11 @@ impl Cl {
         unsafe_code,
         reason = "registers a pinned host slice with OpenCL via CL_MEM_USE_HOST_PTR; caller upholds lifetime and immobility"
     )]
-    pub unsafe fn register_host_buffer(&self, ptr: *mut u8, bytes: usize) -> Result<Memory, String> {
+    pub unsafe fn register_host_buffer(
+        &self,
+        ptr: *mut u8,
+        bytes: usize,
+    ) -> Result<Memory, String> {
         // SAFETY: Caller guarantees `ptr` points to at least `bytes` valid, immobile bytes that
         // outlive the returned `Buffer<u8>`.
         unsafe {

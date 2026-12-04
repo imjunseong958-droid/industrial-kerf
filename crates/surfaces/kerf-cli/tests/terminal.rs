@@ -1786,7 +1786,10 @@ fn kerf_frame_gpu_flag_settles_gpu_on_single_frame() {
     ]);
     assert!(ok, "kerf frame failed: stderr={stderr}");
     let cpu_report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert_eq!(cpu_report["gpu"], false, "single frame without --gpu stays on CPU");
+    assert_eq!(
+        cpu_report["gpu"], false,
+        "single frame without --gpu stays on CPU"
+    );
 
     let gpu_out = dir.path().join("gpu.png");
     let (stdout, stderr, ok) = kerf_direct(&[
