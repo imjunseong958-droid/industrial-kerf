@@ -24,13 +24,31 @@ from .vision import (
     extract_instance_crop,
     mold_frame_to_glb,
 )
+from .world import (
+    SE3,
+    CageHandleInfo,
+    CameraKey,
+    HandleRef,
+    World,
+    WorldCamera,
+    WorldLight,
+    WorldObject,
+)
 
 __all__ = [
+    "CageHandleInfo",
+    "CameraKey",
     "ClipRef",
+    "HandleRef",
     "Material",
     "Project",
+    "SE3",
     "Scene3D",
     "Sequence",
+    "World",
+    "WorldCamera",
+    "WorldLight",
+    "WorldObject",
     "analyze_video_beats_and_cuts",
     "extract_foreground_mask",
     "extract_instance_crop",

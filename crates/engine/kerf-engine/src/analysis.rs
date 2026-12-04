@@ -31,3 +31,4 @@ pub mod synth;
 pub mod synth_presets;
 pub mod transcription;
 pub mod unheard;
+pub mod world_atlas;
