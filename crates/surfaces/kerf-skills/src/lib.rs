@@ -38,7 +38,7 @@ pub fn bundled_skills() -> Vec<Skill> {
             .expect("parsing a skill's text has no error to give: only reading its file has")
             .expect(
                 "each bundled SKILL.md opens with frontmatter that names it, as \
-                 `every_bundled_skill_is_in_the_prompt_whole` checks",
+                 `every_bundled_skill_is_indexed_for_progressive_disclosure` checks",
             )
     })
     .collect()
@@ -135,28 +135,52 @@ pub fn find_skill<'a>(skills: &'a [Skill], name: &str) -> Option<&'a Skill> {
     skills.iter().find(|skill| skill.name == name)
 }
 
-/// The longest skill body carried in a system prompt.
+/// The longest skill body carried when loaded into context.
 const MAX_PROMPT_SKILL_BYTES: usize = 6 * 1024;
-/// How many skills a system prompt carries.
+/// How many skills a system prompt indexes.
 const PROMPT_SKILLS: usize = 16;
 
-/// Compose a prompt that carries each skill's editorial guidance in full.
-/// Skills hold judgment, and for work done in steps the order to take them
-/// in, in short items, so they are short enough to keep in context; an
-/// overlong body is cut at a line boundary.
+/// Compose a Turn-0 system prompt using progressive disclosure: list each
+/// skill's name and one-line trigger description so the fixed prefix stays
+/// small and cache-friendly, while full playbooks load on demand via `look`
+/// (`skill: "<name>"`) or MCP resource `kerf://skill/<name>`.
 pub fn compose_system_prompt(base: &str, skills: &[Skill]) -> String {
+    if skills.is_empty() {
+        return base.to_owned();
+    }
+    let mut prompt = format!(
+        "{base}\n\n# Editorial playbooks (load on demand)\n\n\
+         Read the matching playbook before starting with `look` (`skill: \"<name>\"`) or resource `kerf://skill/<name>`:"
+    );
+    for skill in skills.iter().take(PROMPT_SKILLS) {
+        prompt.push_str(&format!("\n- `{}`: {}", skill.name, skill.description));
+    }
+    prompt
+}
+
+/// Format one skill's full editorial guidance, cut at a line boundary when
+/// past [`MAX_PROMPT_SKILL_BYTES`], for on-demand loading (`look(skill=...)`
+/// or `kerf://skill/<name>`).
+pub fn format_skill(skill: &Skill) -> String {
+    format!(
+        "## {}\n\n{}\n\n{}",
+        skill.name,
+        skill.description,
+        bounded_body(&skill.body)
+    )
+}
+
+/// Compose a prompt carrying every skill's full body inline (used only when a
+/// caller explicitly opts out of progressive disclosure).
+pub fn compose_system_prompt_full(base: &str, skills: &[Skill]) -> String {
     if skills.is_empty() {
         return base.to_owned();
     }
     let mut prompt =
         format!("{base}\n\n# Editorial guidance\n\nApply the guidance that fits the request.");
     for skill in skills.iter().take(PROMPT_SKILLS) {
-        prompt.push_str(&format!(
-            "\n\n## {}\n\n{}\n\n{}",
-            skill.name,
-            skill.description,
-            bounded_body(&skill.body)
-        ));
+        prompt.push_str("\n\n");
+        prompt.push_str(&format_skill(skill));
     }
     prompt
 }
@@ -217,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn every_bundled_skill_is_in_the_prompt_whole() {
+    fn every_bundled_skill_is_indexed_for_progressive_disclosure() {
         let skills = bundled_skills();
         let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
         assert_eq!(
@@ -235,9 +259,16 @@ mod tests {
                 "wait-speedup",
             ]
         );
-        // A prompt carries sixteen at most, and cuts a body off past its bound.
+        // A prompt indexes sixteen at most, and cuts an on-demand body off past its bound.
         assert!(skills.len() <= PROMPT_SKILLS);
         let prompt = compose_system_prompt("base", &skills);
+        // Progressive disclosure keeps the Turn-0 skill index compact (< 4 KiB).
+        assert!(
+            prompt.len() < 4 * 1024,
+            "Turn-0 skill index unexpectedly large: {} bytes",
+            prompt.len()
+        );
+        let full = compose_system_prompt_full("base", &skills);
         for skill in &skills {
             assert!(!skill.description.is_empty(), "{}", skill.name);
             assert!(
@@ -246,8 +277,19 @@ mod tests {
                 skill.name,
                 skill.body.len()
             );
-            assert!(prompt.contains(&format!("## {}\n\n{}", skill.name, skill.description)));
-            assert!(prompt.contains(&skill.body), "{}", skill.name);
+            assert!(
+                prompt.contains(&format!("- `{}`: {}", skill.name, skill.description)),
+                "{}",
+                skill.name
+            );
+            assert!(
+                !prompt.contains(&skill.body),
+                "body of `{}` should load on demand, not in Turn-0 prompt",
+                skill.name
+            );
+            let rendered = format_skill(skill);
+            assert!(rendered.contains(&skill.body), "{}", skill.name);
+            assert!(full.contains(&skill.body), "{}", skill.name);
         }
     }
 }

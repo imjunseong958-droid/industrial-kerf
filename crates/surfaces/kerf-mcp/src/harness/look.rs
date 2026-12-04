@@ -87,6 +87,18 @@ impl KerfMcpRouter {
             })?),
             None => None,
         };
+        if let Some(name) = &input.skill {
+            if !preset_only {
+                return Err(McpError::new(McpCode::InvalidArguments, "use skill alone"));
+            }
+            return self.look_skill(name).map(Some);
+        }
+        if let Some(topic) = &input.help {
+            if !preset_only {
+                return Err(McpError::new(McpCode::InvalidArguments, "use help alone"));
+            }
+            return look_help(topic).map(Some);
+        }
         if let Some(font) = &input.font {
             if !preset_only {
                 return Err(McpError::new(McpCode::InvalidArguments, "use font alone"));
@@ -405,6 +417,41 @@ impl KerfMcpRouter {
         shown
     }
 
+    /// Load a bundled or project playbook on demand, or list all skills when `name` is empty.
+    fn look_skill(&self, name: &str) -> Result<Value, McpError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            let skills: Vec<Value> = self
+                .skills
+                .iter()
+                .map(|skill| json!({"name": skill.name, "description": skill.description}))
+                .collect();
+            return Ok(json!({
+                "skills": skills,
+                "hint": "Call `look` with `skill: \"<name>\"` (or read `kerf://skill/<name>`) for the full playbook.",
+            }));
+        }
+        let skill = kerf_skills::find_skill(&self.skills, trimmed).ok_or_else(|| {
+            let names: Vec<&str> = self.skills.iter().map(|s| s.name.as_str()).collect();
+            McpError::new(
+                McpCode::InvalidArguments,
+                format!(
+                    "unknown skill `{trimmed}`; available: {}",
+                    if names.is_empty() {
+                        "(none)".to_owned()
+                    } else {
+                        names.join(", ")
+                    }
+                ),
+            )
+        })?;
+        Ok(json!({
+            "skill": skill.name,
+            "description": skill.description,
+            "body": kerf_skills::format_skill(skill),
+        }))
+    }
+
     /// `look` with `scopes`: what they read at `at`, of a proposal beside what the project
     /// reads there.
     fn scopes_beside(
@@ -452,6 +499,28 @@ impl KerfMcpRouter {
             self.source_frames(media, &input.at, width)
         }
     }
+}
+
+/// Load an on-demand tool/workflow manual by topic name, or list topics when empty.
+fn look_help(topic: &str) -> Result<Value, McpError> {
+    let trimmed = topic.trim();
+    if trimmed.is_empty() {
+        return Ok(super::manual::list_topics());
+    }
+    let (summary, body) = super::manual::lookup(trimmed).ok_or_else(|| {
+        McpError::new(
+            McpCode::InvalidArguments,
+            format!(
+                "unknown help topic `{trimmed}`; available: {}",
+                super::manual::topic_names()
+            ),
+        )
+    })?;
+    Ok(json!({
+        "topic": trimmed,
+        "summary": summary,
+        "body": body,
+    }))
 }
 
 /// Parse an optional G-buffer render pass for `look` program frame / contact sheet capture.

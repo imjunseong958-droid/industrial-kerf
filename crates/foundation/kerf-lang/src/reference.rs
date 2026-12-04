@@ -126,6 +126,109 @@ to leave it out. An edit that would cut through another track's clip is
 refused, naming it.
 "#;
 
+/// Compact Turn-0 language reference for agents: keeps the complete edit script
+/// grammar, core clip properties, and graph generators/effects inline while
+/// summarizing the large FilmCraft, Look, and Raster catalogs by category so
+/// agents query exact effects on demand via `look` (`effects:` / `effect:`) or
+/// read the full catalog from `kerf://reference` / `look(help="reference")`.
+pub fn reference_compact(catalog: &Catalog) -> String {
+    let mut out = String::from(GRAMMAR);
+    let colors: Vec<&str> = MarkerColor::ALL.iter().map(|c| c.name()).collect();
+    writeln!(out, "\nMarker colors: {}.", colors.join(", "))
+        .expect("writing to a String cannot fail");
+
+    for domain in [Domain::Video, Domain::Audio] {
+        let mut names = Vec::new();
+        for param in catalog.props(domain) {
+            if domain == Domain::Video && BRIEF_PHYSICS_PROPS.contains(&param.name.as_str()) {
+                continue;
+            }
+            names.push(format!("`{}={}`", param.name, print_value(&param.default)));
+        }
+        writeln!(
+            out,
+            "\n## {} clip properties\n{}\n- Physics/PBR/cel/ink/border props (`vel_x..z`, `mass`, `restitution`, `friction`, `world_gravity`, `linear_drag`, `pin_distance`, `roughness`, `metallic`, `emissive`, `cel_bands`, `ink`, `ink_color`, `border_mode`) and full docs: `look(effect=\"<prop>\")`.",
+            capitalized(domain.name()),
+            names.join(", ")
+        )
+        .expect("writing to a String cannot fail");
+    }
+
+    for (kind, title) in [
+        (FxKind::Effect, "Core effects"),
+        (FxKind::Transition, "Core transitions"),
+        (FxKind::Generator, "Generators"),
+    ] {
+        writeln!(out, "\n## {title}").expect("writing to a String cannot fail");
+        for fx in catalog.all().filter(|fx| {
+            fx.kind == kind && fx.engine == Engine::Graph && fx.id != kerf_model::SHAPE_OUTLINE
+        }) {
+            let kept = BRIEF
+                .iter()
+                .find(|(id, _)| *id == fx.id.as_str())
+                .map(|(_, list)| *list);
+            let params: Vec<String> = fx
+                .params
+                .iter()
+                .filter(|p| kept.is_none_or(|list| list.contains(&p.name.as_str())))
+                .map(|p| format!("{}={}", p.name, print_value(&p.default)))
+                .collect();
+            let more = fx.params.len().saturating_sub(params.len());
+            if more > 0 {
+                writeln!(
+                    out,
+                    "- `{}@{}`: {} (+{more} via `look(effect=\"{}\")`)",
+                    fx.id,
+                    fx.version,
+                    params.join(", "),
+                    fx.id
+                )
+                .expect("writing to a String cannot fail");
+            } else if params.is_empty() {
+                writeln!(out, "- `{}@{}`", fx.id, fx.version)
+                    .expect("writing to a String cannot fail");
+            } else {
+                writeln!(out, "- `{}@{}`: {}", fx.id, fx.version, params.join(", "))
+                    .expect("writing to a String cannot fail");
+            }
+        }
+    }
+
+    writeln!(
+        out,
+        "\n## Extended catalog (search on demand)\n\
+         Search by look or intent with `look(effects=\"<words>\"[, area=\"edit|color|motion|vfx|image\"])`, inspect all parameters with `look(effect=\"<id>\")`, or read `kerf://reference` / `look(help=\"reference\")`."
+    )
+    .expect("writing to a String cannot fail");
+    for (label, engine, kind_filter) in [
+        (
+            "FilmCraft transitions",
+            Engine::Kerf,
+            Some(FxKind::Transition),
+        ),
+        ("FilmCraft effects", Engine::Kerf, Some(FxKind::Effect)),
+        ("Looks (`look.*` & `look.grade.*`)", Engine::Look, None),
+        ("EffectCraft raster effects", Engine::Raster, None),
+    ] {
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut total = 0usize;
+        for fx in catalog
+            .all()
+            .filter(|fx| fx.engine == engine && kind_filter.is_none_or(|kind| fx.kind == kind))
+        {
+            *counts.entry(fx.category.as_str()).or_default() += 1;
+            total += 1;
+        }
+        let summary: Vec<String> = counts
+            .into_iter()
+            .map(|(cat, n)| format!("{cat} ({n})"))
+            .collect();
+        writeln!(out, "- {label} [{total}]: {}", summary.join(", "))
+            .expect("writing to a String cannot fail");
+    }
+    out
+}
+
 pub fn reference(catalog: &Catalog) -> String {
     let mut out = String::from(GRAMMAR);
     let colors: Vec<&str> = MarkerColor::ALL.iter().map(|c| c.name()).collect();
@@ -431,5 +534,23 @@ mod tests {
         assert!(text.contains("- Blur & Sharpen: `blur.bilateral`"));
         assert!(!text.contains("Blend With Original"));
         assert!(text.len() < 24 * 1024, "{}", text.len());
+    }
+
+    #[test]
+    fn compact_reference_keeps_grammar_and_shrinks_catalog() {
+        let catalog = Catalog::builtin();
+        let full = reference(catalog);
+        let compact = reference_compact(catalog);
+        assert!(compact.contains("# Kerf edit script"));
+        assert!(compact.contains("`color.basic@1`"));
+        assert!(compact.contains("`title@1`"));
+        assert!(compact.contains("`mesh@1`"));
+        assert!(compact.contains("kerf://reference"));
+        assert!(
+            compact.len() * 2 < full.len(),
+            "compact ({}) should be less than half of full ({})",
+            compact.len(),
+            full.len()
+        );
     }
 }

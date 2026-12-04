@@ -602,6 +602,86 @@ class Sequence:
         return lines
 
 
+def _parse_time_frames(tok: str, rate: float) -> int | None:
+    """Convert a Kerf time token (`48f`, `2s`, `00:00:02:00`) to integer frames at `rate`."""
+    t = tok.strip()
+    if not t:
+        return None
+    if t.endswith("f"):
+        try:
+            return int(round(float(t[:-1])))
+        except ValueError:
+            return None
+    if t.endswith("s"):
+        try:
+            return int(round(float(t[:-1]) * rate))
+        except ValueError:
+            return None
+    tc = t.replace(";", ":").split(":")
+    if len(tc) == 4 and all(p.isdigit() for p in tc):
+        h, m, s, f = (int(p) for p in tc)
+        return int(round((h * 3600 + m * 60 + s) * rate)) + f
+    return None
+
+
+def _scan_kerf_ids(doc_text: str) -> dict[str, Any]:
+    """Extract existing media, sequence, track, clip (with placement & fx stack), and transition IDs."""
+    media: dict[str, str] = {}
+    sequences: set[str] = set()
+    tracks: dict[str, set[str]] = {}
+    clips: dict[str, dict[str, dict[str, Any]]] = {}
+    transitions: dict[str, set[str]] = {}
+    cur_seq: str | None = None
+    cur_track: str | None = None
+    cur_clip: str | None = None
+    for raw in doc_text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        code = stripped.split(" #", 1)[0].strip()
+        parts = code.split()
+        if not parts:
+            continue
+        head = parts[0]
+        if head == "media" and len(parts) >= 2:
+            media[parts[1]] = code
+            cur_clip = None
+        elif head == "sequence" and len(parts) >= 2:
+            cur_seq = parts[1]
+            cur_track = None
+            cur_clip = None
+            sequences.add(cur_seq)
+            tracks.setdefault(cur_seq, set())
+            clips.setdefault(cur_seq, {})
+            transitions.setdefault(cur_seq, set())
+        elif head == "track" and len(parts) >= 2 and cur_seq is not None:
+            cur_track = parts[1]
+            cur_clip = None
+            tracks[cur_seq].add(cur_track)
+        elif head == "clip" and len(parts) >= 2 and cur_seq is not None:
+            cur_clip = parts[1]
+            at_tok = next((p[3:] for p in parts[2:] if p.startswith("at=")), "")
+            dur_tok = next((p[4:] for p in parts[2:] if p.startswith("dur=")), "")
+            clips[cur_seq][cur_clip] = {
+                "track": cur_track or "",
+                "at": at_tok,
+                "dur": dur_tok,
+                "fx_ids": [],
+            }
+        elif head == "fx" and len(parts) >= 2 and cur_seq is not None and cur_clip is not None:
+            clips[cur_seq][cur_clip]["fx_ids"].append(parts[1])
+        elif head == "transition" and len(parts) >= 2 and cur_seq is not None:
+            cur_clip = None
+            transitions[cur_seq].add(parts[1])
+    return {
+        "media": media,
+        "sequences": sequences,
+        "tracks": tracks,
+        "clips": clips,
+        "transitions": transitions,
+    }
+
+
 class Project:
     """Top-level Kerf project compiling Python code into canonical `.kerf` IR."""
 
@@ -621,6 +701,7 @@ class Project:
         self.size = size
         self.audio_hz = audio_hz
         self._media: list[str] = []
+        self._media_specs: list[tuple[str, str]] = []
         self._sequences: dict[str, Sequence] = {}
         self._seq_order: list[str] = []
 
@@ -636,12 +717,13 @@ class Project:
     ) -> str:
         """Declare a media asset line in the project."""
         r = self.rate if rate is None else rate
-        line = f"media {id} path={_quote(str(path))} rate={_fmt_num(r)} dur={_fmt_time(dur, float(r))}"
+        tail = f"path={_quote(str(path))} rate={_fmt_num(r)} dur={_fmt_time(dur, float(r))}"
         if video is not None:
-            line += f" video={video[0]}x{video[1]}"
+            tail += f" video={video[0]}x{video[1]}"
         if audio is not None:
-            line += f" audio={audio}"
-        self._media.append(line)
+            tail += f" audio={audio}"
+        self._media.append(f"media {id} {tail}")
+        self._media_specs.append((id, tail))
         return id
 
     def sequence(
@@ -676,6 +758,160 @@ class Project:
             lines.extend(self._sequences[sid]._emit_lines())
         return "\n".join(lines) + "\n"
 
+    def to_edit_script(
+        self,
+        existing_doc: str | Path | None = None,
+        *,
+        replace_clips: bool = True,
+    ) -> str:
+        """Compile this project into a non-destructive `.kerf` edit script.
+
+        When `existing_doc` is supplied (as document text or a `.kerf` file path),
+        already-present media, sequences, and tracks are preserved without interfering
+        with untouched tracks/clips, and matching clip IDs are replaced cleanly when
+        `replace_clips=True`.
+        """
+        if isinstance(existing_doc, Path):
+            doc_text = existing_doc.read_text(encoding="utf-8") if existing_doc.is_file() else ""
+        elif isinstance(existing_doc, str):
+            doc_text = existing_doc
+        else:
+            doc_text = ""
+        existing = _scan_kerf_ids(doc_text)
+        lines: list[str] = []
+
+        for mid, tail in self._media_specs:
+            path_tok = tail.split(" ", 1)[0]
+            if mid in existing["media"]:
+                if path_tok not in existing["media"][mid]:
+                    lines.append(f"media replace {mid} {tail}")
+            else:
+                lines.append(f"media add {mid} {tail}")
+
+        for sid in self._seq_order:
+            seq = self._sequences[sid]
+            w, h = seq.size
+            if sid not in existing["sequences"]:
+                shdr = f"sequence add {sid}"
+                if seq.name:
+                    shdr += f" name={_quote(seq.name)}"
+                shdr += f" rate={_fmt_num(seq.rate)} size={w}x{h} audio={seq.audio_hz}"
+                lines.append(shdr)
+            lines.append(f"use {sid}")
+
+            known_tracks: set[str] = existing["tracks"].get(sid, set())
+            known_clips: dict[str, dict[str, Any]] = existing["clips"].get(sid, {})
+            known_transitions: set[str] = existing["transitions"].get(sid, set())
+
+            for tid in seq._track_order:
+                tr = seq._tracks[tid]
+                if tid not in known_tracks:
+                    tl = f"track add {tr.id} {tr.kind}"
+                    if tr.name:
+                        tl += f" name={_quote(tr.name)}"
+                    lines.append(tl)
+
+            parent_links: list[tuple[str, str]] = []
+            rate_f = float(seq.rate)
+            for tid in seq._track_order:
+                for clip in seq._tracks[tid].clips:
+                    live = known_clips.get(clip.id) if replace_clips else None
+                    if live is not None:
+                        # In-place Lens reconciliation: Kerf permanently retires deleted IDs,
+                        # so live clips update via `move`/`trim`/`set`/`fx set|add` without reuse.
+                        cur_at = _parse_time_frames(live["at"], rate_f)
+                        cur_dur = _parse_time_frames(live["dur"], rate_f)
+                        tgt_at = _parse_time_frames(clip.at, rate_f)
+                        tgt_dur = _parse_time_frames(clip.dur, rate_f)
+                        if live["track"] != clip.track or (
+                            cur_at is not None and tgt_at is not None and cur_at != tgt_at
+                        ):
+                            lines.append(f"move {clip.id} on={clip.track} at={clip.at}")
+                        if (
+                            cur_dur is not None
+                            and tgt_dur is not None
+                            and tgt_at is not None
+                            and cur_dur != tgt_dur
+                        ):
+                            lines.append(f"trim {clip.id} out to={tgt_at + tgt_dur}f")
+                        set_parts: list[str] = []
+                        if clip.name:
+                            set_parts.append(f"name={_quote(clip.name)}")
+                        for k, v in clip.props.items():
+                            if v is not None:
+                                set_parts.append(f"{k}={_fmt_value(v, rate_f)}")
+                        if set_parts:
+                            lines.append(f"set {clip.id} " + " ".join(set_parts))
+                        live_fx: list[str] = list(live["fx_ids"])
+                        used_slots: set[int] = set()
+                        for fx_id, fx_params in clip.effects:
+                            fx_base = fx_id.split("@", 1)[0]
+                            matched_idx: int | None = None
+                            for idx, existing_fx in enumerate(live_fx, start=1):
+                                if idx in used_slots:
+                                    continue
+                                if existing_fx == fx_id or existing_fx.split("@", 1)[0] == fx_base:
+                                    matched_idx = idx
+                                    used_slots.add(idx)
+                                    break
+                            fkv = " ".join(
+                                f"{k}={_fmt_value(v, rate_f)}"
+                                for k, v in fx_params.items()
+                                if v is not None
+                            )
+                            if matched_idx is not None:
+                                if fkv:
+                                    lines.append(f"fx {clip.id} set {matched_idx} {fkv}")
+                            elif fkv:
+                                lines.append(f"fx {clip.id} add {fx_id} {fkv}")
+                            else:
+                                lines.append(f"fx {clip.id} add {fx_id}")
+                    else:
+                        cl = (
+                            f"overwrite {clip.content} at={clip.at} dur={clip.dur} "
+                            f"on={clip.track} as={clip.id}"
+                        )
+                        if clip.name:
+                            cl += f" name={_quote(clip.name)}"
+                        lines.append(cl)
+                        if clip.props:
+                            kv = " ".join(
+                                f"{k}={_fmt_value(v, rate_f)}"
+                                for k, v in clip.props.items()
+                                if v is not None
+                            )
+                            if kv:
+                                lines.append(f"set {clip.id} {kv}")
+                        for fx_id, fx_params in clip.effects:
+                            if fx_params:
+                                fkv = " ".join(
+                                    f"{k}={_fmt_value(v, rate_f)}"
+                                    for k, v in fx_params.items()
+                                    if v is not None
+                                )
+                                lines.append(f"fx {clip.id} add {fx_id} {fkv}")
+                            else:
+                                lines.append(f"fx {clip.id} add {fx_id}")
+                    if clip.parent:
+                        parent_links.append((clip.id, clip.parent))
+
+            for cid, parent_id in parent_links:
+                lines.append(f"set {cid} parent={parent_id}")
+
+            for tr_id, _owner, a, b, fx, dur, align, params in seq._transitions:
+                pkv = " ".join(
+                    f"{k}={_fmt_value(v, rate_f)}" for k, v in params.items() if v is not None
+                )
+                if replace_clips and tr_id in known_transitions:
+                    tl = f"transition set {tr_id} dur={dur} align={align}"
+                else:
+                    tl = f"transition add from={a} to={b} fx={fx} dur={dur} align={align} as={tr_id}"
+                if pkv:
+                    tl += " " + pkv
+                lines.append(tl)
+
+        return "\n".join(lines) + ("\n" if lines else "")
+
     def save(self, path: str | Path | None = None) -> Path:
         """Write `project.kerf` to disk."""
         target = Path(path) if path is not None else (self.dir / "project.kerf")
@@ -683,15 +919,69 @@ class Project:
         target.write_text(self.to_kerf(), encoding="utf-8")
         return target
 
-    def _run_kerf(self, args: list[str]) -> subprocess.CompletedProcess[str]:
+    def _run_kerf(
+        self, args: list[str], *, input_text: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
         kerf = _find_kerf_bin()
-        proc = subprocess.run([kerf, *args], capture_output=True, text=True)
+        proc = subprocess.run(
+            [kerf, *args], input=input_text, capture_output=True, text=True
+        )
         if proc.returncode != 0:
             detail = "\n".join(s for s in (proc.stderr.strip(), proc.stdout.strip()) if s)
             raise RuntimeError(
                 f"`kerf {' '.join(args)}` failed (code {proc.returncode}):\n{detail}"
             )
         return proc
+
+    def stage_proposal(
+        self,
+        path: str | Path | None = None,
+        *,
+        author: str = "python-sdk",
+        revise: str | None = None,
+        dry_run: bool = False,
+        replace_clips: bool = True,
+        fallback_direct: bool = False,
+        kerfd: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Stage Python-authored edits as a reviewable `kerfd` proposal without clobbering untouched tracks.
+
+        Compiles this `Project` into canonical `.kerf` edit operations relative to the existing
+        `project.kerf` and pipes them to `kerf edit --script - --propose`. If `fallback_direct=True`
+        and `kerfd` cannot be reached, applies the same non-destructive edit script directly.
+        """
+        target = Path(path) if path is not None else (self.dir / "project.kerf")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.is_file():
+            target.write_text(
+                f"kerf 1\nproject name={_quote(self.name)}\n", encoding="utf-8"
+            )
+        existing_doc = target.read_text(encoding="utf-8")
+        script = self.to_edit_script(existing_doc=existing_doc, replace_clips=replace_clips)
+        if not script.strip():
+            return {"ok": True, "mode": "noop", "ops": 0, "diff": ""}
+
+        cmd: list[str] = []
+        kerfd_bin = str(kerfd) if kerfd is not None else os.environ.get("KERFD_BIN")
+        if kerfd_bin:
+            cmd.extend(["--kerfd", kerfd_bin])
+        cmd.extend(["edit", str(target), "--script", "-", "--propose", "--author", author])
+        if revise:
+            cmd.extend(["--revise", revise])
+        if dry_run:
+            cmd.append("--dry-run")
+
+        try:
+            res = self._run_kerf(cmd, input_text=script)
+            return json.loads(res.stdout)
+        except RuntimeError:
+            if not fallback_direct:
+                raise
+            direct_cmd = ["edit", str(target), "--script", "-"]
+            if dry_run:
+                direct_cmd.append("--dry-run")
+            res = self._run_kerf(direct_cmd, input_text=script)
+            return json.loads(res.stdout)
 
     def check(self, path: str | Path | None = None, *, fix: bool = False) -> dict[str, Any]:
         doc = self.save(path)

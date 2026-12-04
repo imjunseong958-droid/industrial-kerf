@@ -466,7 +466,7 @@ fn run() -> Result<()> {
             return direct::run_inspect(inspect, requested.as_deref());
         }
         Some(Command::Edit(edit)) => {
-            return direct::run_edit(edit, requested.as_deref());
+            return direct::run_edit(edit, requested.as_deref(), args.kerfd.as_deref());
         }
         Some(Command::Loudness { project, sequence }) => {
             return direct::run_loudness(
@@ -485,7 +485,9 @@ fn run() -> Result<()> {
         Some(Command::Catalog(catalog)) => return direct::run_catalog(catalog),
         Some(Command::Synth(synth)) => return direct::run_synth(synth, requested.as_deref()),
         Some(Command::World(world)) => return direct::run_world(world, requested.as_deref()),
-        Some(Command::Run(run_args)) => return direct::run_python(run_args, requested.as_deref()),
+        Some(Command::Run(run_args)) => {
+            return direct::run_python(run_args, requested.as_deref(), args.kerfd.as_deref())
+        }
         Some(Command::Cache {
             action: CacheAction::Clean,
         }) => return direct::run_cache_clean(),

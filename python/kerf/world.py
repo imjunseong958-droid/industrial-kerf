@@ -1882,12 +1882,18 @@ class World:
             }
         return sheet
 
-    def to_project(self, name: str = "Sovereign4DWorld") -> Project:
+    def to_project(
+        self,
+        name: str = "Sovereign4DWorld",
+        *,
+        sequence: str = "main",
+        track_prefix: str = "V",
+    ) -> Project:
         """Compile the entire Sovereign 4D World into a canonical `.kerf` `Project`."""
         assets_dir = self.out_dir / "assets"
         assets_dir.mkdir(parents=True, exist_ok=True)
         proj = Project(name, dir=self.out_dir, rate=self.fps, size=self.size)
-        seq = proj.sequence("main", rate=self.fps, size=self.size)
+        seq = proj.sequence(sequence, rate=self.fps, size=self.size)
         # Kerf clip intervals are half-open `[at, at + dur)`; pad by 1 frame so `at=duration_s`
         # renders the final keyframe cleanly instead of landing past clip end.
         dur = self.duration_s + (1.0 / max(self.fps, 1.0))
@@ -1958,7 +1964,7 @@ class World:
         for idx, obj in enumerate(self.objects):
             if not obj.visible:
                 continue
-            track_name = f"V{idx + 1}"
+            track_name = f"{track_prefix}{idx + 1}"
             eff_parent = obj.parent_id if (obj.parent_id in visible_ids) else None
             # Map retimed source timestamps back to world timeline time `t_w = (t_src - offset) / scale`.
             base_world_times = {
@@ -2167,6 +2173,50 @@ class World:
         out_json = root / "world.json"
         out_json.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         return out_json
+
+    def to_edit_script(
+        self,
+        existing_doc: str | Path | None = None,
+        *,
+        sequence: str = "main",
+        name: str = "sovereign_world",
+        track_prefix: str = "W",
+        replace_clips: bool = True,
+    ) -> str:
+        """Compile this 4D World into a non-destructive `.kerf` edit script."""
+        self.save()
+        return self.to_project(
+            name=name, sequence=sequence, track_prefix=track_prefix
+        ).to_edit_script(existing_doc=existing_doc, replace_clips=replace_clips)
+
+    def stage_proposal(
+        self,
+        directory: str | Path | None = None,
+        *,
+        sequence: str = "main",
+        name: str = "sovereign_world",
+        track_prefix: str = "W",
+        author: str = "python-world",
+        revise: str | None = None,
+        dry_run: bool = False,
+        replace_clips: bool = True,
+        fallback_direct: bool = False,
+        kerfd: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Persist `.glb`/world assets and stage timeline changes as a reviewable `kerfd` proposal."""
+        root = Path(directory).resolve() if directory is not None else self.out_dir
+        self.save(root)
+        proj = self.to_project(name=name, sequence=sequence, track_prefix=track_prefix)
+        proj.dir = root
+        return proj.stage_proposal(
+            root / "project.kerf",
+            author=author,
+            revise=revise,
+            dry_run=dry_run,
+            replace_clips=replace_clips,
+            fallback_direct=fallback_direct,
+            kerfd=kerfd,
+        )
 
     @classmethod
     def load(cls, path: str | Path) -> World:

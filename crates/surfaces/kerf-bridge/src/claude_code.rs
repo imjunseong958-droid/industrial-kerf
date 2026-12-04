@@ -122,8 +122,8 @@ impl ClaudeCodeSession {
                 self.model.as_deref(),
                 self.session.as_deref(),
             ))
-            // Keep Kerf's 4 MCP tools eagerly loaded even when their combined
-            // schemas exceed Claude Code's tool-search threshold, since built-in
+            // Keep Kerf's 5 MCP tools eagerly loaded even when external MCP servers
+            // push past Claude Code's tool-search threshold, since built-in
             // ToolSearch is disabled by `--tools ""`.
             .env("ENABLE_TOOL_SEARCH", "false")
             // The account Claude Code is signed in to pays for the turn, not

@@ -274,32 +274,26 @@ impl JobState {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct MakeInput {
-    /// The media to make.
+    /// Media id whose steps to run.
     media: Option<String>,
-    /// What this making is for, said to the person with the plan: what changed since the last take, and what to look for.
+    /// Short note for the user explaining what changed and what to check.
     why: Option<String>,
-    /// A making this session started: what it has said, and how it ended.
+    /// Running making job id to poll or cancel.
     job: Option<String>,
-    /// Answer once the making has ended, up to twenty minutes, rather than at once.
+    /// Block until the making job finishes (up to 20 min).
     #[serde(default)]
     wait: bool,
-    /// With `job`: stop it. Its step is asked to end, so a model's program can take back what it asked a server for.
+    /// With `job`: stop the running job.
     #[serde(default)]
     cancel: bool,
-    /// With `media`: make this many takes, one after another, each with its steps' seeds one on from the last, to choose among. Each is a making the person pays for and their limit counts: ask for more than one only when they asked for takes to choose from.
+    /// With `media`: sequential takes (1–8, incrementing seeds). Only when asked for options.
     #[schemars(range(min = 1, max = 8))]
     rolls: Option<u32>,
 }
 
 pub(super) fn metadata() -> (&'static str, Value, super::ToolAnnotations) {
     (
-        "Make a media from the steps under its line in the document. Returns the plan: each step as it would run and the take it \
-         would write. The person's own permissions say what happens next: where they let an agent \
-         make on its own it runs (`making`), as a `job` to read with `job`, `wait` for, or stop \
-         with `cancel`, and the media becomes the new take when it is made; else they are asked \
-         (`asked`), in the conversation, and make it themselves. Call it right after the edit \
-         that wrote the steps, once that is accepted. Mend what `look`'s `toMake` says would \
-         refuse it first.",
+        "Run a media's generation steps (or poll/cancel a `job`). In `ask` mode asks the user (`asked`); in `auto` mode runs (`making`). Fix `look`'s `toMake.cannot` first; see `look(help=\"steps\")`.",
         super::harness::input_schema::<MakeInput>(),
         super::ToolAnnotations {
             read_only_hint: Some(false),
