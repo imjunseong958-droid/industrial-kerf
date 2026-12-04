@@ -71,8 +71,8 @@ impl Editor<'_> {
                     Edge::Out => (found.end(), found.end() + delta),
                     Edge::In => (found.start + delta, found.start),
                 };
-                let track = &self.project.sequences[s].tracks[member.track];
-                if from < to && !track.is_free(from, to, &[id]) {
+                if from < to && !self.is_track_free(s, member.track, from, to, &[id]) {
+                    let track = &self.project.sequences[s].tracks[member.track];
                     return Err(fail(
                         "trim.collision",
                         format!(
@@ -100,6 +100,7 @@ impl Editor<'_> {
             }
             self.check_source(member)?;
         }
+        self.step_layout_changed = true;
         if ripple && edge == Edge::In {
             // What the clip shows from the cut on came `delta` earlier, and what follows it
             // there with it; what stood over the head that was cut stays.
@@ -171,6 +172,7 @@ impl Editor<'_> {
             found.move_head(delta);
             keep_looks(found, delta, rate, catalog);
             self.check_source(b)?;
+            self.step_layout_changed = true;
         }
         Ok(())
     }
@@ -229,7 +231,14 @@ impl Editor<'_> {
                             format!("sliding `{id}` that far would consume `{}`", next.id),
                         ))
                     }
-                    None if !track.is_free(current.end(), current.end() + delta, &[id]) => {
+                    None if !self.is_track_free(
+                        s,
+                        member.track,
+                        current.end(),
+                        current.end() + delta,
+                        &[id],
+                    ) =>
+                    {
                         return Err(fail(
                             "slide.too_far",
                             format!("sliding `{id}` would overlap a clip on track {}", track.id),
@@ -251,7 +260,14 @@ impl Editor<'_> {
                             format!("sliding `{id}` that far would consume `{}`", previous.id),
                         ))
                     }
-                    None if !track.is_free(new_start, current.start, &[id]) => {
+                    None if !self.is_track_free(
+                        s,
+                        member.track,
+                        new_start,
+                        current.start,
+                        &[id],
+                    ) =>
+                    {
                         return Err(fail(
                             "slide.too_far",
                             format!("sliding `{id}` would overlap a clip on track {}", track.id),
@@ -279,6 +295,7 @@ impl Editor<'_> {
             let member = self.find(id);
             self.project.clip_at_mut(member).start += delta;
         }
+        self.step_layout_changed = true;
         self.carry(s, members.into_iter().collect(), delta)
     }
 
@@ -314,8 +331,8 @@ impl Editor<'_> {
                 frames -= 1;
             }
             let duration = rate.time_of(frames);
-            let track = &self.project.sequences[s].tracks[member.track];
-            if !track.is_free(found.start, found.start + duration, &[id]) {
+            if !self.is_track_free(s, member.track, found.start, found.start + duration, &[id]) {
+                let track = &self.project.sequences[s].tracks[member.track];
                 let how = match speed.constant() {
                     Some(_) => format!("at speed {speed}"),
                     None => "with that ramp".to_owned(),
@@ -350,6 +367,7 @@ impl Editor<'_> {
                 *current = speed;
             }
             self.check_source(member)?;
+            self.step_layout_changed = true;
         }
         Ok(())
     }

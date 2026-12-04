@@ -79,6 +79,7 @@ impl Editor<'_> {
             ));
         }
         self.project.media.remove(index);
+        self.step_removed_ids.push(media.clone());
         // What was lined up with it is lined up with nothing, as a child of a deleted clip is let
         // go.
         for other in &mut self.project.media {

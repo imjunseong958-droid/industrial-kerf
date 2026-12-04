@@ -1,5 +1,6 @@
-use std::io::{self, Read};
+use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -15,7 +16,7 @@ use kerf_engine::media::proxy::{
     create_proxy_cache_key, proxy_ffmpeg_args, proxy_run, proxy_settings_from_value, ProxySettings,
     ProxySourceStat,
 };
-use kerf_engine::process::ffmpeg::{resolve_ffmpeg_bin, run_allow_failure};
+use kerf_engine::process::ffmpeg::{probe_timeout, resolve_ffmpeg_bin, run_allow_failure_timeout};
 use kerf_engine::process::resources::budget;
 use kerf_engine::render::encoder::{
     encoder_args, parse_encoder_capabilities, select_video_encoder, SelectEncoderOptions,
@@ -45,6 +46,12 @@ enum Commands {
         text: Option<String>,
         #[arg(long)]
         detect: bool,
+        /// Probe each listed hardware encoder with a bounded timeout to check whether it opens on this machine.
+        #[arg(long)]
+        probe: bool,
+        /// Timeout in milliseconds for FFmpeg capability listing and hardware probes (defaults to KERF_PROBE_TIMEOUT_MS or 5000).
+        #[arg(long)]
+        timeout_ms: Option<u64>,
     },
     Resources,
     SelectEncoder {
@@ -387,18 +394,47 @@ fn run(cli: Cli) -> Result<()> {
                 print_json(&run_transcription(&options, true)?)?;
             }
         },
-        Commands::Encoders { text, detect } => {
+        Commands::Encoders {
+            text,
+            detect,
+            probe,
+            timeout_ms,
+        } => {
+            let timeout = timeout_ms
+                .map(|ms| Duration::from_millis(ms.clamp(50, 60_000)))
+                .unwrap_or_else(probe_timeout);
+            let detect_listing = || -> Result<String> {
+                let ffmpeg = resolve_ffmpeg_bin();
+                let Some(output) = run_allow_failure_timeout(
+                    ffmpeg,
+                    &["-nostdin".into(), "-hide_banner".into(), "-encoders".into()],
+                    timeout,
+                )?
+                else {
+                    bail!(
+                        "{ffmpeg} -encoders timed out after {} ms",
+                        timeout.as_millis()
+                    );
+                };
+                Ok(format!("{}\n{}", output.stdout, output.stderr))
+            };
             let listing = if let Some(text) = text {
                 text
-            } else if detect {
-                let ffmpeg = resolve_ffmpeg_bin();
-                let output =
-                    run_allow_failure(ffmpeg, &["-hide_banner".into(), "-encoders".into()])?;
-                format!("{}\n{}", output.stdout, output.stderr)
+            } else if detect || probe || io::stdin().is_terminal() {
+                detect_listing()?
             } else {
-                read_stdin()?
+                let stdin = read_stdin()?;
+                if stdin.trim().is_empty() {
+                    detect_listing()?
+                } else {
+                    stdin
+                }
             };
-            print_json(&parse_encoder_capabilities(&listing, resolve_ffmpeg_bin()))?;
+            let mut capabilities = parse_encoder_capabilities(&listing, resolve_ffmpeg_bin());
+            if probe {
+                kerf_engine::render::probe_listed_encoders(&mut capabilities, timeout);
+            }
+            print_json(&capabilities)?;
         }
         Commands::Resources => {
             let budget = budget();

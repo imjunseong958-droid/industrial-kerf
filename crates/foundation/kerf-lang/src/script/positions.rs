@@ -3,7 +3,7 @@
 //! start or end, a marker, or where a clip plays a position of its media.
 
 use crate::text::{Clock, Unread};
-use kerf_model::{Clip, Content, MissingKind, Project, Sequence, Time};
+use kerf_model::{Clip, Content, MissingKind, Project, Sequence, Steps, Time};
 
 /// Positions on one sequence. Besides timecode, frames, and seconds, a
 /// position may be `end`, the end of the sequence; `<clip>.start` or
@@ -15,16 +15,27 @@ pub(super) struct Positions<'a> {
     pub(super) clock: Clock,
     project: &'a Project,
     sequence: &'a Sequence,
+    steps: Option<(&'a Steps<'a>, usize)>,
 }
 
 impl<'a> Positions<'a> {
-    pub(super) fn of(project: &'a Project, sequence: usize) -> Self {
-        let sequence = &project.sequences[sequence];
+    pub(super) fn of_steps(steps: &'a Steps<'a>, sequence_index: usize) -> Self {
+        let project = steps.project();
+        let sequence = &project.sequences[sequence_index];
         Self {
             clock: Clock::of_sequence(sequence),
             project,
             sequence,
+            steps: Some((steps, sequence_index)),
         }
+    }
+
+    fn find_clip(&self, id: &str) -> Option<&'a Clip> {
+        if let Some((steps, sequence_index)) = self.steps {
+            let at = steps.locate(id)?;
+            return (at.sequence == sequence_index).then(|| self.project.clip_at(at));
+        }
+        self.sequence.tracks.iter().find_map(|track| track.clip(id))
     }
 
     pub(super) fn position(&self, text: &str) -> Result<Time, Unread> {
@@ -83,7 +94,7 @@ impl<'a> Positions<'a> {
 
     /// The start or end of a clip or marker of this sequence.
     fn edge(&self, id: &str, end: bool) -> Result<Time, Unread> {
-        if let Some(clip) = self.sequence.tracks.iter().find_map(|track| track.clip(id)) {
+        if let Some(clip) = self.find_clip(id) {
             return Ok(if end { clip.end() } else { clip.start });
         }
         let marker = self.sequence.marker(id).ok_or_else(|| {
@@ -106,18 +117,13 @@ impl<'a> Positions<'a> {
     /// Where the clip `id` of this sequence plays `source`, a position on
     /// its media or nested sequence, on the nearest frame.
     fn played(&self, id: &str, source: &str) -> Result<Time, Unread> {
-        let clip = self
-            .sequence
-            .tracks
-            .iter()
-            .find_map(|track| track.clip(id))
-            .ok_or_else(|| {
-                Unread::missing(
-                    format!("no clip `{id}` in sequence `{}`", self.sequence.id),
-                    MissingKind::Clip,
-                    id,
-                )
-            })?;
+        let clip = self.find_clip(id).ok_or_else(|| {
+            Unread::missing(
+                format!("no clip `{id}` in sequence `{}`", self.sequence.id),
+                MissingKind::Clip,
+                id,
+            )
+        })?;
         let (clock, (low, high)) = source_clock(self.project, clip)?
             .zip(clip.source_range())
             .ok_or_else(|| format!("clip `{id}` plays no media; use {id}.start or {id}.end"))?;
@@ -150,6 +156,7 @@ pub fn sequence_position(
         clock: Clock::of_sequence(sequence),
         project,
         sequence,
+        steps: None,
     }
     .position(text)
     .map_err(|unread| unread.message)

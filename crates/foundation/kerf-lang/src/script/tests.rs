@@ -175,3 +175,49 @@ end
     .project;
     assert!(p5.clip("sub_g2_0_txt").is_some());
 }
+
+#[test]
+fn batched_multi_line_script_matches_line_by_line_and_attributes_validation_errors() {
+    let project = base();
+    let script_lines = [
+        "track add V2 video name=\"Overlay\"",
+        "overwrite gen=shape@1 at=0f dur=24f on=V2 as=g0 fill=#336699",
+        "overwrite gen=shape@1 at=g0.end dur=24f on=V2 as=g1 fill=#4477aa",
+        "overwrite gen=shape@1 at=g1.end dur=24f on=V2 as=g2 fill=#5588bb",
+        "set g0 opacity=0.8",
+        "set g1 opacity=0.7 parent=g0",
+        "fx g2 add color.basic exposure=0.25",
+        "transition add from=g0 to=g1 fx=dissolve dur=6f",
+        "marker add at=g1.start as=mk1 name=\"cut\"",
+        "delete g2",
+        "set g0 scale=1.1",
+    ];
+    let script = script_lines.join("\n");
+
+    // Batched multi-line execution.
+    let batched = run(&project, &script);
+
+    // Reference: apply one line at a time.
+    let mut stepped = project.clone();
+    for line in &script_lines {
+        stepped = run(&stepped, line).project;
+    }
+    assert_eq!(batched.project, stepped);
+
+    // `print_ops` batched replay produces the exact same project.
+    let printed = print_ops(&project, Catalog::builtin(), &batched.ops);
+    let replayed = run(&project, &printed);
+    assert_eq!(replayed.project, batched.project, "{printed}");
+
+    // A validation-only error (`mask.shape` is checked by `validate`, not `Editor::mask_add`)
+    // on line 2 of a 4-line script must still report `line == 2` and leave nothing changed.
+    let bad_script = concat!(
+        "set c1 opacity=0.9\n",
+        "mask c1 add bad rect=0,0,0,0\n",
+        "set c1 scale=1.1\n",
+        "set c2 opacity=0.8\n",
+    );
+    let err = fails(&project, bad_script);
+    assert_eq!(err.code, "mask.shape");
+    assert_eq!(err.span.expect("span attributed to failing line").line, 2);
+}

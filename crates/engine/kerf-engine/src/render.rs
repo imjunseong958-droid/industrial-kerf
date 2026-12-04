@@ -37,16 +37,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineError, Result};
 use crate::process::ffmpeg::{
-    cached_encoder_listing, parse_time_seconds, resolve_ffmpeg_bin, run_allow_failure, tail,
+    cached_encoder_listing, parse_time_seconds, probe_timeout, resolve_ffmpeg_bin,
+    run_allow_failure, run_allow_failure_timeout, tail,
 };
 use crate::process::resources::{budget, should_try_hardware_encode};
 use crate::process::sidecar::{self, CancellationToken};
 use crate::program::{compile_program, ProgramOptions};
 use crate::render::encoder::{
-    encode_output_args, keep_encoders_that_open, parse_encoder_capabilities,
+    encode_output_args, keep_encoders_that_open_with_outcome, parse_encoder_capabilities,
     select_software_encoder, select_video_encoder, software_encode_args,
-    with_available_software_encoder, EncoderSelection, HardwareEncoderFamily, SelectEncoderOptions,
-    VideoCodec, SOFTWARE_H264, SOFTWARE_H264_FALLBACK, SOFTWARE_HEVC,
+    with_available_software_encoder, EncoderCapabilities, EncoderProbeOutcome, EncoderSelection,
+    HardwareEncoderFamily, SelectEncoderOptions, VideoCodec, SOFTWARE_H264, SOFTWARE_H264_FALLBACK,
+    SOFTWARE_HEVC,
 };
 use crate::render::sections::Kept;
 
@@ -66,47 +68,138 @@ pub fn detect_and_select_encoder(options: &SelectEncoderOptions) -> Result<Encod
     let listing = cached_encoder_listing()?;
     let resolved = with_available_software_encoder(listing, options);
     let mut capabilities = parse_encoder_capabilities(listing, ffmpeg);
-    keep_encoders_that_open(&mut capabilities.encoders, &resolved, |family| {
-        hardware_encoder_opens(family, resolved.codec)
+    keep_encoders_that_open_with_outcome(&mut capabilities.encoders, &resolved, |family| {
+        hardware_encoder_probe(family, resolved.codec)
     });
     Ok(select_video_encoder(&capabilities.encoders, &resolved))
 }
 
-/// Whether `family`'s encoder for `codec` encodes a frame with the
-/// arguments and pixel format a render gives it. Tried once per process.
-fn hardware_encoder_opens(family: HardwareEncoderFamily, codec: VideoCodec) -> bool {
-    static OPENS: Mutex<BTreeMap<&'static str, bool>> = Mutex::new(BTreeMap::new());
+/// Try encoding a single black frame with `family`'s encoder for `codec`, bounded by `timeout`.
+/// Kills the FFmpeg process group and returns [`EncoderProbeOutcome::TimedOut`] if driver or
+/// VAAPI/DRM/X11 initialization hangs.
+pub fn probe_hardware_encoder(
+    ffmpeg_bin: &str,
+    family: HardwareEncoderFamily,
+    codec: VideoCodec,
+    timeout: Duration,
+) -> EncoderProbeOutcome {
     let encoder = family.encoder_name(codec);
-    let mut opens = OPENS.lock().unwrap_or_else(PoisonError::into_inner);
-    *opens.entry(encoder).or_insert_with(|| {
-        let selection = EncoderSelection {
-            encoder: encoder.to_owned(),
-            hardware: true,
-            family: Some(family),
-            reason: String::new(),
+    let selection = EncoderSelection {
+        encoder: encoder.to_owned(),
+        hardware: true,
+        family: Some(family),
+        reason: String::new(),
+    };
+    let budget = budget();
+    let mut args: Vec<String> = [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=black:s=256x256:r=30",
+        "-frames:v",
+        "1",
+    ]
+    .map(String::from)
+    .into();
+    args.extend(encode_output_args(
+        &selection,
+        budget.software_crf,
+        budget.software_preset,
+    ));
+    args.extend(["-pix_fmt", "yuv420p", "-f", "null", "-"].map(String::from));
+    match run_allow_failure_timeout(ffmpeg_bin, &args, timeout) {
+        Ok(Some(output)) if output.code == 0 => EncoderProbeOutcome::Opens,
+        Ok(Some(_)) | Err(_) => EncoderProbeOutcome::Failed,
+        Ok(None) => {
+            log::warn!(
+                "hardware encoder probe `{encoder}` timed out after {} ms; falling back",
+                timeout.as_millis()
+            );
+            EncoderProbeOutcome::TimedOut
+        }
+    }
+}
+
+/// Probe every listed hardware encoder in `capabilities` in parallel, each bounded by `timeout`,
+/// marking entries that fail to open or time out as unavailable with an explicit reason.
+pub fn probe_listed_encoders(capabilities: &mut EncoderCapabilities, timeout: Duration) {
+    let ffmpeg_bin = capabilities.ffmpeg_bin.clone();
+    let targets: Vec<(usize, HardwareEncoderFamily, VideoCodec)> = capabilities
+        .encoders
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.available)
+        .filter_map(|(idx, entry)| {
+            let codec = if entry.encoder == entry.family.encoder_name(VideoCodec::H264) {
+                VideoCodec::H264
+            } else if entry.encoder == entry.family.encoder_name(VideoCodec::Hevc) {
+                VideoCodec::Hevc
+            } else {
+                return None;
+            };
+            Some((idx, entry.family, codec))
+        })
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    let outcomes: Vec<(usize, EncoderProbeOutcome)> = thread::scope(|scope| {
+        let handles: Vec<_> = targets
+            .into_iter()
+            .map(|(idx, family, codec)| {
+                let ffmpeg = ffmpeg_bin.as_str();
+                scope.spawn(move || (idx, probe_hardware_encoder(ffmpeg, family, codec, timeout)))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or((usize::MAX, EncoderProbeOutcome::Failed))
+            })
+            .collect()
+    });
+    for (idx, outcome) in outcomes {
+        let Some(entry) = capabilities.encoders.get_mut(idx) else {
+            continue;
         };
-        let budget = budget();
-        let mut args: Vec<String> = [
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=black:s=256x256:r=30",
-            "-frames:v",
-            "1",
-        ]
-        .map(String::from)
-        .into();
-        args.extend(encode_output_args(
-            &selection,
-            budget.software_crf,
-            budget.software_preset,
-        ));
-        args.extend(["-pix_fmt", "yuv420p", "-f", "null", "-"].map(String::from));
-        run_allow_failure(resolve_ffmpeg_bin(), &args).is_ok_and(|output| output.code == 0)
-    })
+        match outcome {
+            EncoderProbeOutcome::Opens => {}
+            EncoderProbeOutcome::Failed => {
+                entry.available = false;
+                entry.reason = Some("Encoder is listed but does not open on this machine".into());
+            }
+            EncoderProbeOutcome::TimedOut => {
+                entry.available = false;
+                entry.reason = Some(format!(
+                    "Encoder probe timed out after {} ms",
+                    timeout.as_millis()
+                ));
+            }
+        }
+    }
+}
+
+/// Whether `family`'s encoder for `codec` encodes a frame with the
+/// arguments and pixel format a render gives it. Tried once per process
+/// (negative-cached latch on failure or timeout).
+fn hardware_encoder_probe(family: HardwareEncoderFamily, codec: VideoCodec) -> EncoderProbeOutcome {
+    static OPENS: Mutex<BTreeMap<&'static str, EncoderProbeOutcome>> = Mutex::new(BTreeMap::new());
+    let encoder = family.encoder_name(codec);
+    {
+        let opens = OPENS.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&outcome) = opens.get(encoder) {
+            return outcome;
+        }
+    }
+    let outcome = probe_hardware_encoder(resolve_ffmpeg_bin(), family, codec, probe_timeout());
+    let mut opens = OPENS.lock().unwrap_or_else(PoisonError::into_inner);
+    *opens.entry(encoder).or_insert(outcome)
 }
 
 fn draft_codec_args() -> Vec<String> {
@@ -841,10 +934,12 @@ fn prores_videotoolbox_opens() -> bool {
                     .any(|token| token == "prores_videotoolbox")
             })
         });
+        let timeout = probe_timeout();
         listed
-            && run_allow_failure(
+            && match run_allow_failure_timeout(
                 resolve_ffmpeg_bin(),
                 &[
+                    "-nostdin",
                     "-hide_banner",
                     "-loglevel",
                     "error",
@@ -865,8 +960,18 @@ fn prores_videotoolbox_opens() -> bool {
                     "-",
                 ]
                 .map(String::from),
-            )
-            .is_ok_and(|output| output.code == 0)
+                timeout,
+            ) {
+                Ok(Some(output)) => output.code == 0,
+                Ok(None) => {
+                    log::warn!(
+                        "prores_videotoolbox probe timed out after {} ms; falling back to prores_ks",
+                        timeout.as_millis()
+                    );
+                    false
+                }
+                Err(_) => false,
+            }
     })
 }
 
@@ -2430,9 +2535,15 @@ fn picture_frames(path: &str) -> Option<usize> {
 pub(crate) fn ffmpeg_version() -> &'static str {
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     VERSION.get_or_init(|| {
-        run_allow_failure(resolve_ffmpeg_bin(), &["-version".to_owned()])
-            .map(|output| output.stdout.lines().next().unwrap_or_default().to_owned())
-            .unwrap_or_default()
+        run_allow_failure_timeout(
+            resolve_ffmpeg_bin(),
+            &["-version".to_owned()],
+            probe_timeout(),
+        )
+        .ok()
+        .flatten()
+        .map(|output| output.stdout.lines().next().unwrap_or_default().to_owned())
+        .unwrap_or_default()
     })
 }
 

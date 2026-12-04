@@ -98,6 +98,10 @@ impl Editor<'_> {
             ));
         }
         self.project.sequences.remove(s);
+        self.rebuild_clip_index();
+        self.step_clips_removed = true;
+        self.step_layout_changed = true;
+        self.step_links_changed = true;
         Ok(())
     }
 
@@ -217,8 +221,12 @@ impl Editor<'_> {
             ));
         }
         let tracks = &mut self.project.sequences[s].tracks;
-        let index = index.unwrap_or(tracks.len()).min(tracks.len());
+        let len_before = tracks.len();
+        let index = index.unwrap_or(len_before).min(len_before);
         tracks.insert(index, Track::new(id.clone(), kind));
+        if index < len_before {
+            self.rebuild_clip_index();
+        }
         Ok(())
     }
 
@@ -252,6 +260,9 @@ impl Editor<'_> {
             ));
         }
         self.project.sequences[s].tracks.remove(t);
+        if t < self.project.sequences[s].tracks.len() {
+            self.rebuild_clip_index();
+        }
         Ok(())
     }
 
@@ -335,6 +346,7 @@ impl Editor<'_> {
     pub(super) fn remove_marker(&mut self, id: &Id) -> Outcome {
         let (s, index) = self.marker(id)?;
         self.project.sequences[s].markers.remove(index);
+        self.step_removed_ids.push(id.clone());
         Ok(())
     }
 }

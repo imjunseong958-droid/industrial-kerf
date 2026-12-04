@@ -2,7 +2,7 @@
 //! ranges out (`lift`, `extract`), trimming, rolling, slipping, sliding,
 //! splitting, blading, moving, and changing a clip's speed.
 
-use super::positions::{source_clock, Positions};
+use super::positions::source_clock;
 use super::speech::Said;
 use super::{required, Parsed, Script};
 use crate::doc::content;
@@ -12,13 +12,14 @@ use crate::text::{parse_param, parse_speed, Clock, Fields};
 use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::{Clip, Content, Domain, Edge, NewClip, Op, Params, Rate, Time};
 
-impl Script<'_> {
+impl Script<'_, '_> {
     pub(super) fn place(&mut self, mut fields: Fields<'_>, ripple: bool) -> Parsed {
         let line = fields.line();
         let s = self.current(line)?;
-        let sequence = &self.project.sequences[s];
+        let project = self.project();
+        let sequence = &project.sequences[s];
         let clock = Clock::of_sequence(sequence);
-        let (mut content, source) = content(&mut fields, &self.project, self.catalog, clock.rate)?;
+        let (mut content, source) = content(&mut fields, project, self.catalog, clock.rate)?;
         let snap = take_snap(&mut fields, &clock)?;
         let wrote = |key: &str| line.args.iter().any(|arg| arg.key.as_deref() == Some(key));
         let media = match (&content, snap) {
@@ -26,7 +27,7 @@ impl Script<'_> {
             (Content::Media { .. }, Some(_)) if !wrote("src") && !wrote("out") => {
                 return Err(line.error(1, "snap= moves src= and out=; give one"))
             }
-            (Content::Media { media, .. }, Some(_)) => self.project.media(media.as_str()),
+            (Content::Media { media, .. }, Some(_)) => project.media(media.as_str()),
             (_, Some(_)) => return Err(line.error(1, "snap= needs media=")),
         };
         if let (
@@ -42,7 +43,7 @@ impl Script<'_> {
                 .snap_source(media, *source_in, to, speed.played(within), "src=")
                 .map_err(|m| line.error(1, m))?;
         }
-        let positions = Positions::of(&self.project, s);
+        let positions = self.positions(s);
         let at = required(&mut fields, "at", |t| positions.position(t))?;
         let duration = match (
             fields.take_with("dur", |t| clock.duration(t))?,
@@ -284,7 +285,7 @@ impl Script<'_> {
     /// the nearest frame: where a trim to that source position puts the
     /// edge.
     fn source_edge(&self, clip: &Clip, rate: Rate, text: &str) -> Result<Time, String> {
-        let source = source_clock(&self.project, clip)?
+        let source = source_clock(self.project(), clip)?
             .ok_or_else(|| format!("clip `{}` has no source; use to=", clip.id))?;
         if clip.speed().is_reverse() {
             return Err(format!("clip `{}` plays in reverse; use to=", clip.id));
@@ -371,7 +372,7 @@ impl Script<'_> {
                         "with a clip, give said=\"…\", pause=\"…\", or from= and to= with snap=",
                     )),
                 };
-            let at = self.project.locate(clip.as_str());
+            let at = self.locate(clip.as_str());
             (
                 at.expect("Script::clip found it above, and nothing since changed the project")
                     .sequence,
@@ -391,14 +392,14 @@ impl Script<'_> {
                 }
             }
             let s = self.current(line)?;
-            let clock = Positions::of(&self.project, s);
+            let clock = self.positions(s);
             let from = required(&mut fields, "from", |t| clock.position(t))?;
             let to = required(&mut fields, "to", |t| clock.position(t))?;
             (s, from, to)
         };
         let tracks = fields.take_ids("tracks")?;
         fields.finish(if named { 2 } else { 1 })?;
-        let sequence = self.project.sequences[s].id.clone();
+        let sequence = self.project().sequences[s].id.clone();
         Ok(vec![if close {
             Op::Extract {
                 sequence,
@@ -462,7 +463,6 @@ impl Script<'_> {
         let delta = match snap {
             Some(snap) => {
                 let s = self
-                    .project
                     .locate(clip.as_str())
                     .expect("Script::clip found it above, and nothing since changed the project")
                     .sequence;
@@ -509,7 +509,7 @@ impl Script<'_> {
     pub(super) fn blade(&mut self, mut fields: Fields<'_>) -> Parsed {
         let line = fields.line();
         let s = self.current(line)?;
-        let clock = Positions::of(&self.project, s);
+        let clock = self.positions(s);
         let mut at = required(&mut fields, "at", |t| clock.position(t))?;
         let tracks = fields.take_ids("tracks")?;
         if let Some(snap) = take_snap(&mut fields, &clock)? {
@@ -519,7 +519,7 @@ impl Script<'_> {
         }
         fields.finish(1)?;
         Ok(vec![Op::Blade {
-            sequence: self.project.sequences[s].id.clone(),
+            sequence: self.project().sequences[s].id.clone(),
             at,
             tracks,
         }])
@@ -553,10 +553,9 @@ impl Script<'_> {
         let arg = fields.positional().get(2).copied().ok_or_else(|| {
             line.error(1, "expected a speed such as 2, 0.5, -1, or {0f:1 12f:1/2}")
         })?;
-        let rate = self
-            .project
-            .locate(clip.as_str())
-            .map_or(Rate::FPS_24, |at| self.project.sequences[at.sequence].rate);
+        let rate = self.locate(clip.as_str()).map_or(Rate::FPS_24, |at| {
+            self.project().sequences[at.sequence].rate
+        });
         let speed = parse_speed(&arg.value, rate).map_err(|m| fields.error(arg, m))?;
         fields.finish(3)?;
         Ok(vec![Op::Speed { clip, speed }])

@@ -31,11 +31,12 @@ use crate::facts::{Breaks, Facts, NoFacts, Speech};
 use crate::lex::{lex, Arg, Atom, Line};
 use crate::text::{Fields, Unread};
 use kerf_model::{
-    apply, Catalog, Clip, Content, Diagnostic, Id, Media, MissingKind, Op, Project, Report,
+    apply, Catalog, Clip, ClipAt, Content, Diagnostic, Id, Media, MissingKind, Op, Project, Report,
+    Steps,
 };
 use positions::Positions;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// The result of a script: the new project, the operations it ran (ready to
@@ -78,10 +79,13 @@ pub fn apply_script_expanded_with(
     facts: &dyn Facts,
     expanded: &str,
 ) -> Result<Applied, Vec<Diagnostic>> {
-    let Lines { lines, snapped } = lines_expanded(project, catalog, facts, expanded)?;
+    let Executed {
+        project,
+        report,
+        lines,
+        snapped,
+    } = execute_expanded(project, catalog, facts, expanded)?;
     let ops: Vec<Op> = lines.into_iter().flat_map(|(_, ops)| ops).collect();
-    let (project, report) =
-        apply(project, catalog, &ops).map_err(|rejected| rejected.diagnostics)?;
     Ok(Applied {
         project,
         ops,
@@ -97,29 +101,25 @@ pub fn apply_script_with(
     facts: &dyn Facts,
     script: &str,
 ) -> Result<Applied, Vec<Diagnostic>> {
-    let Lines { lines, snapped } = lines_with(project, catalog, facts, script)?;
-    let ops: Vec<Op> = lines.into_iter().flat_map(|(_, ops)| ops).collect();
-    let (project, report) =
-        apply(project, catalog, &ops).map_err(|rejected| rejected.diagnostics)?;
-    Ok(Applied {
-        project,
-        ops,
-        report,
-        snapped,
-    })
+    let expanded = macros::expand_script_for(Some(project), script)?;
+    apply_script_expanded_with(project, catalog, facts, &expanded)
 }
 
 /// A script as its lines ran.
 pub(crate) struct Lines {
     /// Each line that ran operations: its number, and them.
     pub lines: Vec<(usize, Vec<Op>)>,
-    /// See [`Applied::snapped`].
-    pub snapped: Vec<String>,
 }
 
-/// The operations each line of `script` runs as on `project`. Each line has
-/// been applied to the project the lines before it leave; the whole has not
-/// been applied as one.
+struct Executed {
+    project: Project,
+    report: Report,
+    lines: Vec<(usize, Vec<Op>)>,
+    snapped: Vec<String>,
+}
+
+/// The operations each line of `script` runs as on `project`. Each line is
+/// stepped through a single [`Steps`] batch and validated once at the end.
 pub(crate) fn lines_with(
     project: &Project,
     catalog: &Catalog,
@@ -127,18 +127,78 @@ pub(crate) fn lines_with(
     script: &str,
 ) -> Result<Lines, Vec<Diagnostic>> {
     let expanded = macros::expand_script_for(Some(project), script)?;
-    lines_expanded(project, catalog, facts, &expanded)
+    let Executed { lines, .. } = execute_expanded(project, catalog, facts, &expanded)?;
+    Ok(Lines { lines })
 }
 
-fn lines_expanded(
+fn attach_line(diagnostics: Vec<Diagnostic>, line: usize) -> Vec<Diagnostic> {
+    diagnostics
+        .into_iter()
+        .map(|d| if d.span.is_some() { d } else { d.at(line, 1) })
+        .collect()
+}
+
+/// Attribute final whole-project validation errors to the earliest script line
+/// that introduced each error, using binary search only on the failure path.
+fn attribute_validation_errors(
+    project: &Project,
+    catalog: &Catalog,
+    lines: &[(usize, Vec<Op>)],
+    diagnostics: Vec<Diagnostic>,
+) -> Vec<Diagnostic> {
+    if lines.is_empty() {
+        return diagnostics;
+    }
+    if lines.len() == 1 {
+        return attach_line(diagnostics, lines[0].0);
+    }
+    let mut cache: HashMap<usize, HashSet<(&'static str, Option<Id>)>> = HashMap::new();
+    let mut prefix_has = |count: usize, code: &'static str, entity: &Option<Id>| -> bool {
+        let entry = cache.entry(count).or_insert_with(|| {
+            let prefix_ops: Vec<Op> = lines[..count]
+                .iter()
+                .flat_map(|(_, ops)| ops.iter().cloned())
+                .collect();
+            match apply(project, catalog, &prefix_ops) {
+                Ok(_) => HashSet::new(),
+                Err(rejected) => rejected
+                    .diagnostics
+                    .into_iter()
+                    .map(|d| (d.code, d.entity))
+                    .collect(),
+            }
+        });
+        entry.contains(&(code, entity.clone()))
+    };
+    diagnostics
+        .into_iter()
+        .map(|d| {
+            if d.span.is_some() {
+                return d;
+            }
+            let (mut lo, mut hi) = (1usize, lines.len());
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if prefix_has(mid, d.code, &d.entity) {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            d.at(lines[lo - 1].0, 1)
+        })
+        .collect()
+}
+
+fn execute_expanded(
     project: &Project,
     catalog: &Catalog,
     facts: &dyn Facts,
     expanded: &str,
-) -> Result<Lines, Vec<Diagnostic>> {
-    let lines = lex(expanded)?;
+) -> Result<Executed, Vec<Diagnostic>> {
+    let lexed = lex(expanded)?;
     let mut state = Script {
-        project: project.clone(),
+        steps: Steps::new(project, catalog),
         catalog,
         facts,
         sequence: None,
@@ -146,40 +206,43 @@ fn lines_expanded(
         speech: RefCell::default(),
         snapped: RefCell::default(),
     };
-    let mut ops = Vec::new();
-    for line in &lines {
+    let mut ops = Vec::with_capacity(lexed.len());
+    for line in &lexed {
         let line_ops = state.parse(line).map_err(|error| vec![error])?;
         if line_ops.is_empty() {
             continue;
         }
-        match apply(&state.project, catalog, &line_ops) {
-            Ok((next, _)) => state.project = next,
-            Err(rejected) => {
-                return Err(rejected
-                    .diagnostics
-                    .into_iter()
-                    .map(|d| {
-                        if d.span.is_some() {
-                            d
-                        } else {
-                            d.at(line.number, 1)
-                        }
-                    })
-                    .collect())
+        for op in &line_ops {
+            if let Err(rejected) = state.steps.step(op) {
+                return Err(attach_line(rejected.diagnostics, line.number));
             }
         }
         ops.push((line.number, line_ops));
     }
-    Ok(Lines {
+    let Script { steps, snapped, .. } = state;
+    let (project, report) = match steps.finish() {
+        Ok(done) => done,
+        Err(rejected) => {
+            return Err(attribute_validation_errors(
+                project,
+                catalog,
+                &ops,
+                rejected.diagnostics,
+            ));
+        }
+    };
+    Ok(Executed {
+        project,
+        report,
         lines: ops,
-        snapped: state.snapped.into_inner(),
+        snapped: snapped.into_inner(),
     })
 }
 
 const COMMANDS: &str = "use, media, step, sequence, track, bus, insert, overwrite, delete, ripple-delete, lift, extract, trim, roll, slip, slide, split, blade, move, set, speed, mask, fx, transition, marker, captions, link, unlink";
 
-struct Script<'c> {
-    project: Project,
+struct Script<'a, 'c> {
+    steps: Steps<'a>,
     catalog: &'c Catalog,
     facts: &'c dyn Facts,
     sequence: Option<Id>,
@@ -193,7 +256,19 @@ struct Script<'c> {
 
 type Parsed<T = Vec<Op>> = Result<T, Diagnostic>;
 
-impl Script<'_> {
+impl Script<'_, '_> {
+    pub(super) fn project(&self) -> &Project {
+        self.steps.project()
+    }
+
+    pub(super) fn locate(&self, id: &str) -> Option<ClipAt> {
+        self.steps.locate(id)
+    }
+
+    pub(super) fn positions(&self, sequence: usize) -> Positions<'_> {
+        Positions::of_steps(&self.steps, sequence)
+    }
+
     fn parse(&mut self, line: &Line) -> Parsed {
         // A step's words are a making's own, a name given as often as it needs: they are
         // not read as a command's fields are.
@@ -208,7 +283,7 @@ impl Script<'_> {
         match command {
             "use" => {
                 let id = fields.id(1, "a sequence id")?;
-                if self.project.sequence(id.as_str()).is_none() {
+                if self.project().sequence(id.as_str()).is_none() {
                     return Err(
                         line.missing(fields.positional()[1].column, format!("no sequence `{id}`"))
                     );
@@ -280,12 +355,12 @@ impl Script<'_> {
 
     /// The sequence that `use` selected, or the only one.
     fn current(&self, line: &Line) -> Parsed<usize> {
+        let project = self.project();
         match &self.sequence {
-            Some(id) => self
-                .project
+            Some(id) => project
                 .sequence_index(id.as_str())
                 .ok_or_else(|| line.error(1, format!("sequence `{id}` no longer exists"))),
-            None => match self.project.sequences.len() {
+            None => match project.sequences.len() {
                 1 => Ok(0),
                 0 => Err(line.error(1, "there is no sequence yet; add one with `sequence add`")),
                 _ => Err(line.error(
@@ -296,20 +371,23 @@ impl Script<'_> {
         }
     }
 
-    fn clip(&self, id: &Id, line: &Line) -> Parsed<(&Clip, Positions<'_>)> {
-        let at = self.project.locate(id.as_str()).ok_or_else(|| {
-            line.missing(1, self.project.no_clip(id.as_str()))
+    fn clip_at(&self, id: &Id, line: &Line) -> Parsed<(ClipAt, &Clip, Positions<'_>)> {
+        let project = self.project();
+        let at = self.locate(id.as_str()).ok_or_else(|| {
+            line.missing(1, project.no_clip(id.as_str()))
                 .missing(MissingKind::Clip, id.as_str())
         })?;
-        Ok((
-            self.project.clip_at(at),
-            Positions::of(&self.project, at.sequence),
-        ))
+        Ok((at, project.clip_at(at), self.positions(at.sequence)))
+    }
+
+    fn clip(&self, id: &Id, line: &Line) -> Parsed<(&Clip, Positions<'_>)> {
+        let (_, clip, positions) = self.clip_at(id, line)?;
+        Ok((clip, positions))
     }
 
     fn media_of(&self, clip: &Clip) -> Option<&Media> {
         match &clip.content {
-            Content::Media { media, .. } => self.project.media(media.as_str()),
+            Content::Media { media, .. } => self.project().media(media.as_str()),
             _ => None,
         }
     }

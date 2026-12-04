@@ -11,7 +11,7 @@ use kerf_model::{Clip, Id, Media, Rate, Time, Track, TrackKind};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
-impl Script<'_> {
+impl Script<'_, '_> {
     /// `edge`, a time on the sequence where `clip` plays, moved to the
     /// nearest place `snap` allows in the clip's media that `keeps`, on a
     /// frame of the sequence: the frame nearest a cut, or the frame nearest
@@ -27,11 +27,10 @@ impl Script<'_> {
         what: &str,
     ) -> Result<Time, String> {
         let seq_idx = self
-            .project
             .locate(clip.id.as_str())
             .expect("callers pass a clip Script::clip found in this project")
             .sequence;
-        let sequence = &self.project.sequences[seq_idx];
+        let sequence = &self.project().sequences[seq_idx];
         let clock = Clock::of_sequence(sequence);
 
         // For beat/onset snapping, if `clip` has no audio beats/onsets of its own (e.g. a silent
@@ -220,7 +219,7 @@ impl Script<'_> {
         tracks: Option<&[Id]>,
         (snap, within): (Snap, Time),
     ) -> Result<Time, String> {
-        let sequence = &self.project.sequences[s];
+        let sequence = &self.project().sequences[s];
         let clock = Clock::of_sequence(sequence);
         let rate = sequence.rate;
         // The tracks it cuts, as the kernel takes them: one that is missing
@@ -317,7 +316,7 @@ impl Script<'_> {
         alone: bool,
         (snap, within): (Snap, Time),
     ) -> Result<Time, String> {
-        let sequence = &self.project.sequences[s];
+        let sequence = &self.project().sequences[s];
         let clock = Clock::of_sequence(sequence);
         let frame = sequence.rate.frame_duration();
         let cut = clip.end();

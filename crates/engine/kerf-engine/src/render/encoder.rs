@@ -249,6 +249,14 @@ pub fn select_video_encoder(
     }
 }
 
+/// Result of trying to open a listed hardware encoder on this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncoderProbeOutcome {
+    Opens,
+    Failed,
+    TimedOut,
+}
+
 /// Mark the listed hardware encoders that do not open as unavailable, in
 /// the order `options` prefers them, stopping at the first that opens:
 /// FFmpeg builds list NVENC, QSV, and AMF whether or not the machine has
@@ -257,6 +265,21 @@ pub fn keep_encoders_that_open(
     capabilities: &mut [EncoderCapability],
     options: &SelectEncoderOptions,
     mut opens: impl FnMut(HardwareEncoderFamily) -> bool,
+) {
+    keep_encoders_that_open_with_outcome(capabilities, options, |family| {
+        if opens(family) {
+            EncoderProbeOutcome::Opens
+        } else {
+            EncoderProbeOutcome::Failed
+        }
+    });
+}
+
+/// Like [`keep_encoders_that_open`], distinguishing a probe that timed out from one that failed.
+pub fn keep_encoders_that_open_with_outcome(
+    capabilities: &mut [EncoderCapability],
+    options: &SelectEncoderOptions,
+    mut probe: impl FnMut(HardwareEncoderFamily) -> EncoderProbeOutcome,
 ) {
     if !options.prefer_hardware {
         return;
@@ -269,11 +292,18 @@ pub fn keep_encoders_that_open(
         else {
             continue;
         };
-        if opens(*family) {
-            return;
+        match probe(*family) {
+            EncoderProbeOutcome::Opens => return,
+            EncoderProbeOutcome::Failed => {
+                capability.available = false;
+                capability.reason =
+                    Some("Encoder is listed but does not open on this machine".into());
+            }
+            EncoderProbeOutcome::TimedOut => {
+                capability.available = false;
+                capability.reason = Some("Encoder probe timed out on this machine".into());
+            }
         }
-        capability.available = false;
-        capability.reason = Some("Encoder is listed but does not open on this machine".into());
     }
 }
 
@@ -450,5 +480,44 @@ mod tests {
         );
         let gpl_resolved = with_available_software_encoder(&gpl_listing, &options);
         assert_eq!(gpl_resolved.software_encoder, "libx264");
+    }
+
+    #[test]
+    fn timed_out_hardware_encoder_probes_record_reason_and_fall_through() {
+        let listing = [
+            " V....D h264_nvenc NVIDIA NVENC H.264 encoder",
+            " V....D h264_qsv H.264 (Intel Quick Sync Video acceleration)",
+            " V....D h264_amf AMD AMF H.264 Encoder",
+        ]
+        .join("\n");
+        let options = SelectEncoderOptions {
+            prefer_hardware: true,
+            ..Default::default()
+        };
+
+        let mut capabilities = parse_encoder_capabilities(&listing, "ffmpeg").encoders;
+        keep_encoders_that_open_with_outcome(&mut capabilities, &options, |family| match family {
+            HardwareEncoderFamily::Nvenc => EncoderProbeOutcome::Failed,
+            HardwareEncoderFamily::Qsv => EncoderProbeOutcome::TimedOut,
+            HardwareEncoderFamily::Amf => EncoderProbeOutcome::TimedOut,
+            HardwareEncoderFamily::Videotoolbox => EncoderProbeOutcome::Failed,
+        });
+
+        let qsv = capabilities
+            .iter()
+            .find(|c| c.encoder == "h264_qsv")
+            .unwrap();
+        assert!(!qsv.available);
+        assert!(
+            qsv.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("timed out")),
+            "{:?}",
+            qsv.reason
+        );
+
+        let selection = select_video_encoder(&capabilities, &options);
+        assert_eq!(selection.encoder, "libx264");
+        assert!(!selection.hardware);
     }
 }
