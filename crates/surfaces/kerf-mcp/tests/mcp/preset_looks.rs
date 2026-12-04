@@ -93,6 +93,9 @@ fn kept(directory: &Path) -> PathBuf {
 
 #[test]
 fn a_preset_brings_its_looks_and_lands_its_markers_on_new_beats() {
+    if !crate::alone("preset_looks::a_preset_brings_its_looks_and_lands_its_markers_on_new_beats") {
+        return;
+    }
     let Some((source_directory, source)) = router() else {
         return;
     };

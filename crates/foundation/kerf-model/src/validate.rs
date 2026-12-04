@@ -372,7 +372,7 @@ impl Validator<'_> {
                     ),
                     Some(def) => {
                         if let Err(message) = def.check(param) {
-                            self.error("param.value", &bus.id, message);
+                            self.error("param.invalid", &bus.id, message);
                         }
                     }
                 }
@@ -573,6 +573,63 @@ impl Validator<'_> {
                 }
             }
         }
+        // Validate audio-reactive expressions & Sound/Track params on audio buses too.
+        let mut bus_expr_tracks = Vec::new();
+        for bus in &sequence.buses {
+            for (name, param) in &bus.params {
+                bus_expr_tracks.clear();
+                param.audio_tracks(&mut bus_expr_tracks);
+                for read in &bus_expr_tracks {
+                    if !sound(read) {
+                        self.error(
+                            "track.read",
+                            &bus.id,
+                            format!(
+                                "`{}`: `{name}` expression reads `{read}`, which is not a sound track of this sequence",
+                                bus.id
+                            ),
+                        );
+                    }
+                }
+            }
+            for effect in &bus.effects {
+                for (name, param) in &effect.params {
+                    bus_expr_tracks.clear();
+                    param.audio_tracks(&mut bus_expr_tracks);
+                    for read in &bus_expr_tracks {
+                        if !sound(read) {
+                            self.error(
+                                "track.read",
+                                &bus.id,
+                                format!(
+                                    "`{}`: `{name}` expression reads `{read}`, which is not a sound track of this sequence",
+                                    bus.id
+                                ),
+                            );
+                        }
+                    }
+                }
+                if let Some(def) = self.catalog.fx(effect.fx.as_str()) {
+                    for (name, param) in &effect.params {
+                        if let (Some(param_def), Param::Static(Value::Text(read))) =
+                            (def.find(name), param)
+                            && param_def.ty == ParamType::Sound
+                            && !read.is_empty()
+                            && !sound(read.as_str())
+                        {
+                            self.error(
+                                "track.read",
+                                &bus.id,
+                                format!(
+                                    "`{}` {}: `{name}` names `{read}`, which is not a sound track of this sequence",
+                                    bus.id, effect.fx
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         let reaches = |from: &str, to: &str| {
             let mut stack = vec![from];
             let mut seen = HashSet::new();
@@ -615,11 +672,15 @@ impl Validator<'_> {
                     .iter()
                     .map(move |effect| (&clip.id, &effect.fx, &effect.params, false))
             });
+            let generators = track.clips.iter().filter_map(|clip| match &clip.content {
+                Content::Generator { fx, params, .. } => Some((&clip.id, fx, params, false)),
+                _ => None,
+            });
             let transitions = track
                 .transitions
                 .iter()
                 .map(|t| (&t.id, &t.fx, &t.params, true));
-            for (owner, fx, params, transition) in effects.chain(transitions) {
+            for (owner, fx, params, transition) in effects.chain(generators).chain(transitions) {
                 let Some(def) = self.catalog.fx(fx.as_str()) else {
                     continue;
                 };
@@ -643,6 +704,29 @@ impl Validator<'_> {
                             "marker.read",
                             owner,
                             format!("`{owner}` {fx}: `{name}` names `{marker}`, which is not a marker of sequence `{}`", sequence.id),
+                        );
+                    }
+                }
+            }
+        }
+        for bus in &sequence.buses {
+            for effect in &bus.effects {
+                let Some(def) = self.catalog.fx(effect.fx.as_str()) else {
+                    continue;
+                };
+                for (name, param) in &effect.params {
+                    if let (Some(param_def), Param::Static(Value::Text(marker))) =
+                        (def.find(name), param)
+                        && param_def.ty == ParamType::Time
+                        && !markers.contains(marker.as_str())
+                    {
+                        self.error(
+                            "marker.read",
+                            &bus.id,
+                            format!(
+                                "`{}` {}: `{name}` names `{marker}`, which is not a marker of sequence `{}`",
+                                bus.id, effect.fx, sequence.id
+                            ),
                         );
                     }
                 }
@@ -1448,23 +1532,35 @@ impl Validator<'_> {
                 (sequence.id.as_str(), nested)
             })
             .collect();
-        fn visits_cycle<'a>(
+        // O(V + E) memoized reachability: report only sequences that actually reach themselves.
+        fn can_reach<'a>(
             node: &'a str,
+            target: &'a str,
             children: &HashMap<&'a str, Vec<&'a str>>,
-            path: &mut Vec<&'a str>,
+            visited: &mut HashSet<&'a str>,
         ) -> bool {
-            if path.contains(&node) {
-                return true;
+            let Some(next) = children.get(node) else {
+                return false;
+            };
+            for &child in next {
+                if child == target {
+                    return true;
+                }
+                if visited.insert(child) && can_reach(child, target, children, visited) {
+                    return true;
+                }
             }
-            path.push(node);
-            let found = children
-                .get(node)
-                .is_some_and(|next| next.iter().any(|child| visits_cycle(child, children, path)));
-            path.pop();
-            found
+            false
         }
+        let mut visited = HashSet::new();
         for sequence in &project.sequences {
-            if visits_cycle(sequence.id.as_str(), &children, &mut Vec::new()) {
+            visited.clear();
+            if can_reach(
+                sequence.id.as_str(),
+                sequence.id.as_str(),
+                &children,
+                &mut visited,
+            ) {
                 self.error(
                     "sequence.cycle",
                     &sequence.id,

@@ -469,16 +469,18 @@ fn q_log_vjp(q_in: [f64; 4], g_out: [f64; 3]) -> [f64; 4] {
 #[derive(Clone)]
 enum ProjEvent {
     Distance {
+        ci: usize,
         a: usize,
         b: usize,
-        rest_length: f64,
         compliance: f64,
+        dlambda: f64,
         delta_before: [f64; 3],
     },
     Pin {
+        ci: usize,
         body: usize,
-        distance: f64,
         compliance: f64,
+        dlambda: f64,
         delta_before: [f64; 3],
     },
     PlaneContact {
@@ -564,10 +566,11 @@ pub fn adjoint_gradients(
         }
 
         // XPBD constraint + static sphere-plane contact projections (2 passes matching `step_world`).
+        let mut constraint_lambdas = vec![0.0f64; local_spec.constraints.len()];
         let mut events = Vec::new();
         let mut first_plane_contacts: Vec<(usize, [f64; 3], f64)> = Vec::new();
         for pass in 0..2 {
-            for constraint in &local_spec.constraints {
+            for (ci, constraint) in local_spec.constraints.iter().enumerate() {
                 match *constraint {
                     Constraint::Distance {
                         a,
@@ -589,17 +592,20 @@ pub fn adjoint_gradients(
                         if dist <= 1e-12 {
                             continue;
                         }
-                        events.push(ProjEvent::Distance {
-                            a,
-                            b,
-                            rest_length,
-                            compliance,
-                            delta_before: delta,
-                        });
                         let c = dist - rest_length;
                         let alpha_tilde = compliance.max(0.0) * inv_h2;
-                        let lambda = -c / (w_sum + alpha_tilde);
-                        let corr = v_scale(delta, lambda / dist);
+                        let dlambda =
+                            (-c - alpha_tilde * constraint_lambdas[ci]) / (w_sum + alpha_tilde);
+                        constraint_lambdas[ci] += dlambda;
+                        events.push(ProjEvent::Distance {
+                            ci,
+                            a,
+                            b,
+                            compliance,
+                            dlambda,
+                            delta_before: delta,
+                        });
+                        let corr = v_scale(delta, dlambda / dist);
                         state.bodies[a].pose.trans =
                             v_sub(state.bodies[a].pose.trans, v_scale(corr, wa));
                         state.bodies[b].pose.trans =
@@ -624,16 +630,19 @@ pub fn adjoint_gradients(
                         if (!bilateral && dist <= distance) || dist <= 1e-12 {
                             continue;
                         }
-                        events.push(ProjEvent::Pin {
-                            body,
-                            distance,
-                            compliance,
-                            delta_before: delta,
-                        });
                         let c = dist - distance;
                         let alpha_tilde = compliance.max(0.0) * inv_h2;
-                        let lambda = -c / (w + alpha_tilde);
-                        let corr = v_scale(delta, lambda * w / dist);
+                        let dlambda =
+                            (-c - alpha_tilde * constraint_lambdas[ci]) / (w + alpha_tilde);
+                        constraint_lambdas[ci] += dlambda;
+                        events.push(ProjEvent::Pin {
+                            ci,
+                            body,
+                            compliance,
+                            dlambda,
+                            delta_before: delta,
+                        });
+                        let corr = v_scale(delta, dlambda * w / dist);
                         state.bodies[body].pose.trans = v_add(state.bodies[body].pose.trans, corr);
                     }
                 }
@@ -786,6 +795,7 @@ pub fn adjoint_gradients(
         }
 
         // Reverse Steps 2 & 3: XPBD constraints & contact projections in exact reverse order.
+        let mut lam_c = vec![0.0f64; local_spec.constraints.len()];
         for ev in step.events.iter().rev() {
             match *ev {
                 ProjEvent::PlaneContact { body, normal } => {
@@ -793,42 +803,49 @@ pub fn adjoint_gradients(
                     lam_p[body] = v_sub(lam_p[body], v_scale(normal, gn));
                 }
                 ProjEvent::Pin {
+                    ci,
                     body,
-                    distance,
                     compliance,
+                    dlambda,
                     delta_before,
                 } => {
                     let w = local_spec.bodies[body].inv_mass;
-                    let k = w / (w + compliance.max(0.0) * inv_h2);
+                    let s = compliance.max(0.0) * inv_h2;
+                    let k = 1.0 / (w + s);
                     let dist2 = v_dot(delta_before, delta_before);
                     let dist = dist2.sqrt();
-                    let g = lam_p[body];
-                    let kd_over_r = k * distance / dist;
-                    let scale_i = 1.0 - k + kd_over_r;
-                    let proj = v_dot(g, delta_before) * (kd_over_r / dist2);
-                    lam_p[body] = v_sub(v_scale(g, scale_i), v_scale(delta_before, proj));
+                    let u = v_scale(lam_p[body], w);
+                    let phi = dlambda / dist;
+                    let g_phi = v_dot(u, delta_before);
+                    let g_dlambda = lam_c[ci] + g_phi / dist;
+                    let g_r = -g_phi * dlambda / dist2 - k * g_dlambda;
+                    let g_delta = v_add(v_scale(u, phi), v_scale(delta_before, g_r / dist));
+                    lam_p[body] = v_add(lam_p[body], g_delta);
+                    lam_c[ci] -= k * s * g_dlambda;
                 }
                 ProjEvent::Distance {
+                    ci,
                     a,
                     b,
-                    rest_length,
                     compliance,
+                    dlambda,
                     delta_before,
                 } => {
                     let wa = local_spec.bodies[a].inv_mass;
                     let wb = local_spec.bodies[b].inv_mass;
-                    let k = 1.0 / (wa + wb + compliance.max(0.0) * inv_h2);
+                    let s = compliance.max(0.0) * inv_h2;
+                    let k = 1.0 / (wa + wb + s);
                     let dist2 = v_dot(delta_before, delta_before);
                     let dist = dist2.sqrt();
                     let u = v_sub(v_scale(lam_p[b], wb), v_scale(lam_p[a], wa));
-                    let c1 = -k * (1.0 - rest_length / dist);
-                    let c2 = -k * rest_length / (dist * dist2);
-                    let g_delta = v_add(
-                        v_scale(u, c1),
-                        v_scale(delta_before, c2 * v_dot(u, delta_before)),
-                    );
+                    let phi = dlambda / dist;
+                    let g_phi = v_dot(u, delta_before);
+                    let g_dlambda = lam_c[ci] + g_phi / dist;
+                    let g_r = -g_phi * dlambda / dist2 - k * g_dlambda;
+                    let g_delta = v_add(v_scale(u, phi), v_scale(delta_before, g_r / dist));
                     lam_p[a] = v_sub(lam_p[a], g_delta);
                     lam_p[b] = v_add(lam_p[b], g_delta);
+                    lam_c[ci] -= k * s * g_dlambda;
                 }
             }
         }

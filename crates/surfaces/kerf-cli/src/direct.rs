@@ -309,6 +309,20 @@ fn extract_suggested_scripts(diags: &[kerf_model::Diagnostic]) -> Vec<Value> {
                     "script": scripts.join("\n"),
                 }));
             }
+        } else if diag.code == "shape.pillarbox"
+            && let (Some(clip), Some((_, rest))) = (entity, diag.message.split_once("set `"))
+            && let Some(cmd) = rest.split('`').next()
+        {
+            let script = if cmd.starts_with(clip) {
+                format!("set {cmd}")
+            } else {
+                format!("set {clip} {cmd}")
+            };
+            fixes.push(json!({
+                "code": diag.code,
+                "entity": clip,
+                "script": script,
+            }));
         }
     }
     fixes
@@ -325,32 +339,54 @@ pub(crate) fn run_check(
     let folder = project_folder(&path);
     kerf_model::look::install_project_looks(folder).map_err(anyhow::Error::msg)?;
     kerf_engine::render::still::install_project_fonts(folder);
-    match kerf_lang::parse_document(&text, Catalog::builtin()) {
-        Ok(mut parsed) => {
-            let mut applied_scripts: Vec<String> = Vec::new();
-            let mut fixes = extract_suggested_scripts(&parsed.warnings);
-            if apply_fixes && !fixes.is_empty() {
-                let combined: Vec<String> = fixes
-                    .iter()
-                    .filter_map(|f| f.get("script").and_then(Value::as_str).map(str::to_owned))
-                    .collect();
-                let script_text = combined.join("\n");
-                if let Ok(applied) =
-                    kerf_lang::apply_script(&parsed.project, Catalog::builtin(), &script_text)
-                {
-                    let updated = kerf_lang::print_document(
-                        &applied.project,
-                        Catalog::builtin(),
-                        kerf_lang::PrintOptions::default(),
-                    );
-                    std::fs::write(&path, &updated)?;
-                    applied_scripts = combined;
-                    if let Ok(reparsed) = kerf_lang::parse_document(&updated, Catalog::builtin()) {
-                        parsed = reparsed;
-                        fixes = extract_suggested_scripts(&parsed.warnings);
+
+    let mut applied_scripts: Vec<String> = Vec::new();
+    let mut failed_fixes: Vec<Value> = Vec::new();
+    let mut current_text = text;
+
+    if apply_fixes
+        && let Ok((proj, errors, warnings)) =
+            kerf_lang::parse_document_relaxed(&current_text, Catalog::builtin())
+    {
+        let mut all_diags = errors;
+        all_diags.extend(warnings);
+        let fixes = extract_suggested_scripts(&all_diags);
+        if !fixes.is_empty() {
+            let mut working = proj;
+            let mut changed = false;
+            for fix in &fixes {
+                let Some(script) = fix.get("script").and_then(Value::as_str) else {
+                    continue;
+                };
+                match kerf_lang::apply_script(&working, Catalog::builtin(), script) {
+                    Ok(applied) => {
+                        working = applied.project;
+                        applied_scripts.push(script.to_owned());
+                        changed = true;
+                    }
+                    Err(diags) => {
+                        failed_fixes.push(json!({
+                            "script": script,
+                            "errors": diags.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                        }));
                     }
                 }
             }
+            if changed {
+                let updated = kerf_lang::print_document(
+                    &working,
+                    Catalog::builtin(),
+                    kerf_lang::PrintOptions::default(),
+                );
+                std::fs::write(&path, &updated)?;
+                current_text = updated;
+            }
+        }
+    }
+
+    match kerf_lang::parse_document(&current_text, Catalog::builtin()) {
+        Ok(mut parsed) => {
+            let fixes = extract_suggested_scripts(&parsed.warnings);
             parsed.project.resolve_paths(Catalog::builtin(), folder);
             let missing_media: Vec<Value> = parsed
                 .project
@@ -382,20 +418,21 @@ pub(crate) fn run_check(
             warnings.extend(kerf_engine::render::still::missing_glyph_warnings(
                 &parsed.project,
             ));
-            println!(
-                "{}",
-                serde_json::to_string(&json!({
-                    "ok": true,
-                    "path": path,
-                    "project": parsed.project.name,
-                    "media": parsed.project.media.len(),
-                    "missing_media": missing_media,
-                    "sequences": sequences,
-                    "warnings": warnings,
-                    "fixes": fixes,
-                    "applied_fixes": applied_scripts,
-                }))?
-            );
+            let mut out = json!({
+                "ok": true,
+                "path": path,
+                "project": parsed.project.name,
+                "media": parsed.project.media.len(),
+                "missing_media": missing_media,
+                "sequences": sequences,
+                "warnings": warnings,
+                "fixes": fixes,
+                "applied_fixes": applied_scripts,
+            });
+            if !failed_fixes.is_empty() {
+                out["failed_fixes"] = json!(failed_fixes);
+            }
+            println!("{}", serde_json::to_string(&out)?);
             Ok(())
         }
         Err(errors) => {
@@ -412,15 +449,17 @@ pub(crate) fn run_check(
                     })
                 })
                 .collect();
-            println!(
-                "{}",
-                serde_json::to_string(&json!({
-                    "ok": false,
-                    "path": path,
-                    "errors": formatted,
-                    "fixes": fixes,
-                }))?
-            );
+            let mut out = json!({
+                "ok": false,
+                "path": path,
+                "errors": formatted,
+                "fixes": fixes,
+                "applied_fixes": applied_scripts,
+            });
+            if !failed_fixes.is_empty() {
+                out["failed_fixes"] = json!(failed_fixes);
+            }
+            println!("{}", serde_json::to_string(&out)?);
             bail!("{} validation error(s) in {}", errors.len(), path.display());
         }
     }
@@ -484,12 +523,15 @@ pub(crate) fn run_inspect(args: &InspectArgs, requested_dir: Option<&Path>) -> R
     }
     let mut frames = Vec::with_capacity(tokens.len());
     for tok in tokens {
-        let frame_idx = kerf_engine::render::still::parse_at_token(tok, rate)?;
-        let report = kerf_engine::analysis::shows::inspect_frame(
-            &document,
-            Some(seq.id.as_str()),
-            rate.time_of(frame_idx),
-        )?;
+        let time = match kerf_lang::sequence_position(&document, seq, tok) {
+            Ok(pos) => pos,
+            Err(_) => {
+                let frame_idx = kerf_engine::render::still::parse_at_token(tok, rate)?;
+                rate.time_of(frame_idx)
+            }
+        };
+        let report =
+            kerf_engine::analysis::shows::inspect_frame(&document, Some(seq.id.as_str()), time)?;
         frames.push(report);
     }
     if frames.len() == 1 {
@@ -525,7 +567,17 @@ pub(crate) fn run_edit(
     kerf_model::look::install_project_looks(folder).map_err(anyhow::Error::msg)?;
 
     let (runtime, base_revision, before_text) = if args.propose {
+        let canonical_doc = folder.join("project.kerf");
+        if path != canonical_doc {
+            bail!(
+                "`--propose` stages edits against the project's `project.kerf` ({}), not `{}`",
+                canonical_doc.display(),
+                path.display()
+            );
+        }
         let runtime = crate::runtime_for(folder, kerfd)?;
+        let state = runtime.get_state().map_err(crate::runtime_error)?;
+        crate::in_step(&state)?;
         let (revision, document) = runtime.get_document(false).map_err(crate::runtime_error)?;
         (Some(runtime), Some(revision), document)
     } else {
@@ -1238,14 +1290,16 @@ pub(crate) fn run_cache_clean() -> Result<()> {
             continue;
         }
         let mut stack = vec![dir.clone()];
+        let mut dirs_post = Vec::new();
         while let Some(cur) = stack.pop() {
+            dirs_post.push(cur.clone());
             if let Ok(rd) = std::fs::read_dir(&cur) {
                 for entry in rd.flatten() {
                     let path = entry.path();
                     if let Ok(meta) = entry.metadata() {
                         if meta.is_dir() {
                             stack.push(path);
-                        } else {
+                        } else if std::fs::remove_file(&path).is_ok() {
                             removed_files += 1;
                             removed_bytes += meta.len();
                         }
@@ -1253,7 +1307,11 @@ pub(crate) fn run_cache_clean() -> Result<()> {
                 }
             }
         }
-        std::fs::remove_dir_all(&dir)?;
+        // Best-effort prune empty directories bottom-up so concurrent renderers writing new
+        // cache entries never fail `kerf cache clean` with `Directory not empty`.
+        for d in dirs_post.into_iter().rev() {
+            let _ = std::fs::remove_dir(&d);
+        }
     }
     println!(
         "{}",

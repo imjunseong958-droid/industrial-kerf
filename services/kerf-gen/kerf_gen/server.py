@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.parse
 import uuid
 
 from . import jobs as jobs_module
@@ -27,6 +28,8 @@ CHECKPOINT_PATH = re.compile(r"^/v1/checkpoints(?:/([^/]+))?$")
 MEMORY_PATH = re.compile(r"^/v1/memory(?:/([A-Za-z0-9][A-Za-z0-9._-]{0,63}))?$")
 # Cap JSON request bodies (including base64 DriveBlox memory crops) to prevent OOM DoS.
 MAX_JSON_BYTES = 16 * 1024 * 1024
+# Cap PUT file uploads to prevent disk exhaustion on malformed/abusive Content-Length headers.
+MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024
 
 
 class _PayloadTooLarge(ValueError):
@@ -249,7 +252,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(200, listing(self.models))
         found = CHECKPOINT_PATH.match(self.path)
         if found:
-            branch = found.group(1)
+            raw_branch = found.group(1)
+            branch = urllib.parse.unquote(raw_branch) if raw_branch is not None else None
             merged = {}
             for name, model in sorted(self.models.items()):
                 if hasattr(model, "list_checkpoints"):
@@ -301,24 +305,40 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.drain()
             return self.refuse(404, "a file is sent to /v1/files/<its SHA-256>")
         sha256 = found.group(1)
-        length = int(self.headers.get("Content-Length") or -1)
-        if length < 0:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
             return self.refuse(411, "a file is sent with its Content-Length")
-        receiving = os.path.join(self.store.work, f"receiving-{threading.get_ident()}")
+        try:
+            length = int(raw_len)
+        except ValueError:
+            return self.refuse(400, "invalid Content-Length")
+        if length < 0:
+            return self.refuse(400, "negative Content-Length")
+        if length > MAX_FILE_BYTES:
+            return self.refuse(413, f"file upload exceeds {MAX_FILE_BYTES} bytes")
+        receiving = os.path.join(self.store.work, f"receiving-{uuid.uuid4().hex}")
         digest = hashlib.sha256()
-        with open(receiving, "wb") as file:
-            left = length
-            while left > 0:
-                block = self.rfile.read(min(left, 1 << 16))
-                if not block:
-                    break
-                digest.update(block)
-                file.write(block)
-                left -= len(block)
-        if digest.hexdigest() != sha256:
-            os.remove(receiving)
-            return self.refuse(400, "the file sent is not the one its SHA-256 names")
-        os.replace(receiving, self.store.path(sha256))
+        moved = False
+        try:
+            with open(receiving, "wb") as file:
+                left = length
+                while left > 0:
+                    block = self.rfile.read(min(left, 1 << 16))
+                    if not block:
+                        break
+                    digest.update(block)
+                    file.write(block)
+                    left -= len(block)
+            if digest.hexdigest() != sha256:
+                return self.refuse(400, "the file sent is not the one its SHA-256 names")
+            os.replace(receiving, self.store.path(sha256))
+            moved = True
+        finally:
+            if not moved and os.path.exists(receiving):
+                try:
+                    os.remove(receiving)
+                except OSError:
+                    pass
         self.answer(201, {"sha256": sha256})
 
     def do_POST(self):
@@ -411,6 +431,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         out = os.path.join(folder, req["out"])
         started = time.perf_counter()
         try:
+            stats = None
             with self.gpu_lock:
                 model.generate(
                     with_paths(req, self.store),
@@ -418,15 +439,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     lambda progress=None, line=None: None,
                     lambda: False,
                 )
+                if hasattr(model, "last_stats"):
+                    stats = model.last_stats()
             if not os.path.isfile(out) or os.path.getsize(out) == 0:
                 return self.refuse(500, "the model ended and wrote nothing")
             sha256 = self.store.keep(out)
             elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
             payload = {"out": sha256, "elapsed_ms": elapsed_ms}
-            if hasattr(model, "last_stats"):
-                stats = model.last_stats()
-                if stats:
-                    payload["stats"] = stats
+            if stats:
+                payload["stats"] = stats
             return self.answer(200, payload)
         except Exception as error:
             traceback.print_exc()

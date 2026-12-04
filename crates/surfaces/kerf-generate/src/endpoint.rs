@@ -118,6 +118,58 @@ pub fn models(url: &str, key: Option<&str>) -> std::result::Result<Vec<NamedMode
         .map_err(|error| format!("{url} said its models in a way Kerf does not read: {error}"))
 }
 
+/// Inspect recorded 4D trajectory checkpoints on the server at `url` (all branches, or one branch).
+pub fn checkpoints(
+    url: &str,
+    key: Option<&str>,
+    branch: Option<&str>,
+) -> std::result::Result<serde_json::Value, String> {
+    let target = match branch.filter(|b| !b.is_empty()) {
+        Some(b) => format!("{}{}", url.trim_end_matches('/'), path::checkpoint(b)),
+        None => format!("{}{}", url.trim_end_matches('/'), path::CHECKPOINTS),
+    };
+    let mut asked = agent(Some(LISTING)).get(target);
+    if let Some(key) = key {
+        asked = asked.header(AUTHORIZATION, format!("Bearer {key}"));
+    }
+    let mut response = asked
+        .call()
+        .map_err(|error| format!("cannot reach {url}: {error}"))?;
+    if !response.status().is_success() {
+        return Err(refused(url, &mut response));
+    }
+    response
+        .body_mut()
+        .read_json::<serde_json::Value>()
+        .map_err(|error| format!("{url} returned unreadable checkpoints JSON: {error}"))
+}
+
+/// Inspect DriveBlox instance memory banks on the server at `url` (all banks, or one bank).
+pub fn memory_banks(
+    url: &str,
+    key: Option<&str>,
+    bank: Option<&str>,
+) -> std::result::Result<serde_json::Value, String> {
+    let target = match bank.filter(|b| !b.is_empty()) {
+        Some(b) => format!("{}{}", url.trim_end_matches('/'), path::memory_bank(b)),
+        None => format!("{}{}", url.trim_end_matches('/'), path::MEMORY),
+    };
+    let mut asked = agent(Some(LISTING)).get(target);
+    if let Some(key) = key {
+        asked = asked.header(AUTHORIZATION, format!("Bearer {key}"));
+    }
+    let mut response = asked
+        .call()
+        .map_err(|error| format!("cannot reach {url}: {error}"))?;
+    if !response.status().is_success() {
+        return Err(refused(url, &mut response));
+    }
+    response
+        .body_mut()
+        .read_json::<serde_json::Value>()
+        .map_err(|error| format!("{url} returned unreadable memory JSON: {error}"))
+}
+
 /// The folder a server's models are kept in once asked: `generation` in Kerf's cache folder
 /// ([`kerf_paths::cache_dir`]), or `KERF_GENERATION_CACHE`, which `off` turns into none.
 fn cache_folder() -> Option<PathBuf> {

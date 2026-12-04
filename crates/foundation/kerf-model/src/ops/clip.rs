@@ -107,12 +107,21 @@ impl Editor<'_> {
     /// Whether `clip`, at `at`, can move with `parent`: a clip of its sequence that does not
     /// already move with it.
     fn check_parent(&self, at: ClipAt, clip: &Id, parent: &Id) -> Result<(), Diagnostic> {
+        let mut seen = std::collections::HashSet::new();
         let mut ancestor = Some(parent);
         while let Some(id) = ancestor {
             if id == clip {
                 return Err(fail(
                     "clip.parent",
                     format!("`{clip}` cannot move with `{parent}`, which moves with it"),
+                ));
+            }
+            if !seen.insert(id.as_str()) {
+                return Err(fail(
+                    "clip.parent",
+                    format!(
+                        "`{clip}` cannot move with `{parent}`, whose parent chain loops at `{id}`"
+                    ),
                 ));
             }
             let found = self

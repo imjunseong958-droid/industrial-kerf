@@ -222,6 +222,54 @@ def _resample_f32_bilinear(arr: np.ndarray, out_h: int, out_w: int) -> np.ndarra
     return (top * (1.0 - wy) + bot * wy).astype(np.float32)
 
 
+def estimate_depth_proxy(
+    frame: str | Path | object,
+    *,
+    mask: Any | None = None,
+) -> np.ndarray:
+    """Fast pure-CPU normalized `[0, 1]` closeness proxy (`1.0` = closest foreground, `0.0` = far sky).
+
+    Fuses a vertical ground-plane perspective prior with local focus-energy sharpness and (when
+    `mask` is supplied) exact Euclidean Distance Transform foreground inflation so foreground
+    subjects cleanly separate in front of the background in 3D space without external ML weights.
+    """
+    _require_vision_deps()
+    rgb = _load_rgb(frame).astype(np.float32) / 255.0
+    h, w, _ = rgb.shape
+    luma = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
+
+    # 1. Vertical perspective prior (top sky far = 0, bottom ground near = 1).
+    y_grad = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+    bg_depth = np.broadcast_to(y_grad, (h, w)).copy()
+
+    # 2. Local focus/sharpness cue (high-frequency Laplacian energy blurred via small downsample).
+    pad = np.pad(luma, 1, mode="edge")
+    lap = np.abs(
+        4.0 * luma - pad[:-2, 1:-1] - pad[2:, 1:-1] - pad[1:-1, :-2] - pad[1:-1, 2:]
+    )
+    sw, sh = max(4, w // 12), max(4, h // 12)
+    sharp_coarse = np.asarray(
+        Image.fromarray(np.clip(lap * 4.0 * 255.0, 0, 255).astype(np.uint8), mode="L")
+        .resize((sw, sh), Image.BILINEAR)
+        .resize((w, h), Image.BILINEAR),
+        dtype=np.float32,
+    ) / 255.0
+    proxy = np.clip(0.70 * bg_depth + 0.30 * sharp_coarse, 0.0, 1.0)
+
+    if mask is not None:
+        m = np.asarray(mask) > 0
+        if m.shape != (h, w):
+            m = _resample_f32_bilinear(m.astype(np.float32), h, w) >= 0.35
+        if np.any(m):
+            edt = euclidean_distance_transform(m).astype(np.float32)
+            emax = float(edt.max())
+            fg_relief = np.sqrt(np.maximum(edt, 0.0) / max(emax, 1e-6)) if emax > 1e-6 else m.astype(np.float32)
+            # Keep background strictly behind foreground ([0.0..0.48]) and foreground in [0.55..1.0].
+            proxy = np.where(m, 0.55 + 0.45 * fg_relief, 0.48 * proxy)
+
+    return np.clip(proxy, 0.0, 1.0).astype(np.float32)
+
+
 def mold_frame_to_glb(
     frame: str | Path | Image.Image | np.ndarray,
     out_glb: str | Path,
@@ -278,8 +326,19 @@ def mold_frame_to_glb(
     if depth_map is not None:
         d_arr = np.asarray(depth_map, dtype=np.float32)
         finite = np.isfinite(d_arr)
-        if np.any(finite):
-            d_min, d_max = float(np.min(d_arr[finite])), float(np.max(d_arr[finite]))
+        if m_full is not None:
+            m_for_d = (
+                m_full
+                if m_full.shape == d_arr.shape
+                else (_resample_f32_bilinear(m_full.astype(np.float32), d_arr.shape[0], d_arr.shape[1]) >= 0.35)
+            )
+            stats_mask = finite & m_for_d
+            if not np.any(stats_mask):
+                stats_mask = finite
+        else:
+            stats_mask = finite
+        if np.any(stats_mask):
+            d_min, d_max = float(np.min(d_arr[stats_mask])), float(np.max(d_arr[stats_mask]))
             d_clean = np.where(finite, d_arr, d_min).astype(np.float32)
             d_norm = np.clip((d_clean - d_min) / max(d_max - d_min, 1e-6), 0.0, 1.0)
         else:
@@ -440,8 +499,19 @@ def extract_instance_crop(
     else:
         crop = rgb
     im = Image.fromarray(crop, mode="RGB")
-    im.thumbnail((size, size), Image.LANCZOS)
-    canvas = Image.new("RGB", (size, size), (0, 0, 0))
+    # Scale proportionally so the longest side fills `size` (upscaling small crops cleanly too).
+    scale = float(size) / max(1, max(im.width, im.height))
+    nw = max(1, min(size, int(round(im.width * scale))))
+    nh = max(1, min(size, int(round(im.height * scale))))
+    if (nw, nh) != im.size:
+        im = im.resize((nw, nh), Image.LANCZOS)
+    # Pad with border-median color rather than harsh black so VAE attention stays clean.
+    c_arr = np.asarray(im, dtype=np.uint8)
+    border_px = np.concatenate(
+        [c_arr[0, :, :], c_arr[-1, :, :], c_arr[:, 0, :], c_arr[:, -1, :]], axis=0
+    )
+    pad_rgb = tuple(int(round(v)) for v in np.median(border_px, axis=0))
+    canvas = Image.new("RGB", (size, size), pad_rgb)
     canvas.paste(im, ((size - im.width) // 2, (size - im.height) // 2))
     return canvas
 

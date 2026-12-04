@@ -203,12 +203,35 @@ impl<'a> MacroCtx<'a> {
     }
 }
 
+/// Returns true if `line` contains `${` outside double-quoted string literals and `#` comments.
+fn has_unquoted_interp(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_quotes = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_quotes => {
+                i += 2;
+                continue;
+            }
+            b'"' => in_quotes = !in_quotes,
+            b'#' if !in_quotes => break,
+            b'$' if !in_quotes && bytes.get(i + 1) == Some(&b'{') => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Project-aware pure script macro expansion with idempotent Lens reconciliation on live clips.
 pub fn expand_script_for(
     project: Option<&Project>,
     script: &str,
 ) -> Result<String, Vec<Diagnostic>> {
     // Fast-path: scripts without macro syntax pass through verbatim with exact line numbers.
+    // Ignore `${` inside quoted string literals or `#` comments so literal text like `text="Cost ${10}"`
+    // is never mangled or rejected as a macro expression.
     let has_macro = script.lines().any(|l| {
         let t = l.trim();
         t.starts_with("let ")
@@ -217,7 +240,7 @@ pub fn expand_script_for(
             || t == "pills"
             || t.starts_with("pills ")
             || t == "end"
-            || t.contains("${")
+            || has_unquoted_interp(t)
     });
     if !has_macro {
         return Ok(script.to_owned());
@@ -451,10 +474,24 @@ fn parse_for_header(
         let b_str = b.strip_prefix('=').unwrap_or(b).trim();
         let start: i64 = eval_int_expr(a.trim(), env, line_no)?;
         let end: i64 = eval_int_expr(b_str, env, line_no)?;
-        let stop = if inclusive { end + 1 } else { end };
-        let items = (start..stop)
-            .map(|n| MacroVal::Text(n.to_string()))
-            .collect();
+        let count: i128 = if inclusive {
+            i128::from(end) - i128::from(start) + 1
+        } else {
+            i128::from(end) - i128::from(start)
+        };
+        if count > MAX_ITERS as i128 {
+            return Err(macro_err(
+                line_no,
+                format!("`for` loop has {count} iterations (maximum is {MAX_ITERS})"),
+            ));
+        }
+        let items = if count <= 0 {
+            Vec::new()
+        } else {
+            (0..count as usize)
+                .map(|k| MacroVal::Text((start + k as i64).to_string()))
+                .collect()
+        };
         return Ok((vars, items));
     }
     Err(macro_err(
@@ -637,11 +674,23 @@ fn format_num_unit(v: f64, unit: Option<char>) -> String {
 
 /// Tiny recursive-descent arithmetic evaluator (`+`, `-`, `*`, `/`, unary `-`, parens, vars, `f`/`s` suffixes).
 fn eval_arith(input: &str, env: &HashMap<String, String>) -> Option<(f64, Option<char>)> {
+    eval_arith_depth(input, env, 0)
+}
+
+fn eval_arith_depth(
+    input: &str,
+    env: &HashMap<String, String>,
+    depth: usize,
+) -> Option<(f64, Option<char>)> {
+    if depth > 32 {
+        return None;
+    }
     struct Parser<'a> {
         bytes: &'a [u8],
         pos: usize,
         env: &'a HashMap<String, String>,
         unit: Option<char>,
+        depth: usize,
     }
     impl<'a> Parser<'a> {
         fn skip_ws(&mut self) {
@@ -746,7 +795,7 @@ fn eval_arith(input: &str, env: &HashMap<String, String>) -> Option<(f64, Option
                 }
                 let ident = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
                 let raw = self.env.get(ident)?;
-                let (v, u) = eval_arith(raw, self.env)?;
+                let (v, u) = eval_arith_depth(raw, self.env, self.depth + 1)?;
                 if let Some(ch) = u {
                     self.unit.get_or_insert(ch);
                 }
@@ -760,6 +809,7 @@ fn eval_arith(input: &str, env: &HashMap<String, String>) -> Option<(f64, Option
         pos: 0,
         env,
         unit: None,
+        depth,
     };
     let val = p.parse_expr()?;
     p.skip_ws();
@@ -787,7 +837,7 @@ fn parse_kv_tokens(line: &str) -> HashMap<String, String> {
                 break;
             }
         }
-        if chars.peek().is_none() {
+        if chars.peek().is_none() || chars.peek() == Some(&'#') {
             break;
         }
         let mut key = String::new();
@@ -1110,4 +1160,51 @@ fn expand_pills(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kerf_model::{Catalog, Project};
+
+    fn empty_project() -> Project {
+        kerf_lang_doc(concat!(
+            "kerf 1\n",
+            "project name=\"macro_test\"\n",
+            "sequence s1 rate=24 size=320x180 audio=48000\n",
+            "  track V1 video\n",
+            "    clip t1 gen=title@1 at=0f dur=24f\n",
+            "      set text=\"init\"\n",
+        ))
+    }
+
+    fn kerf_lang_doc(src: &str) -> Project {
+        crate::parse_document(src, Catalog::builtin())
+            .expect("valid test doc")
+            .project
+    }
+
+    #[test]
+    fn quoted_dollar_braces_are_literal_and_not_macro_expanded() {
+        let proj = empty_project();
+        let script = "set t1 text=\"Cost ${foo} and ${10}\"\n";
+        let expanded = expand_script_for(Some(&proj), script).expect("literal text ok");
+        assert_eq!(expanded, script);
+    }
+
+    #[test]
+    fn mutual_macro_arithmetic_recursion_fails_cleanly_without_overflow() {
+        let proj = empty_project();
+        let script = "let a = b + 1\nlet b = a + 1\nset t1 x=${a + 1}\n";
+        let errs = expand_script_for(Some(&proj), script).unwrap_err();
+        assert_eq!(errs[0].code, "script.macro");
+    }
+
+    #[test]
+    fn huge_for_range_is_rejected_before_allocating() {
+        let proj = empty_project();
+        let script = "for i in 0..999999999 step 1\n  set t1 x=${i}\nend\n";
+        let errs = expand_script_for(Some(&proj), script).unwrap_err();
+        assert_eq!(errs[0].code, "script.macro");
+    }
 }

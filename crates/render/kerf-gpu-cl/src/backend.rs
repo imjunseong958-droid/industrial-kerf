@@ -356,9 +356,12 @@ impl Shared {
     fn new(cl: Cl) -> Self {
         // The widest working picture a buffer holds, 16 bytes a texel.
         let widest = ((cl.most_bytes / 16) as f64).sqrt() as u32;
+        let max_buf = cl.most_bytes.min(u64::from(u32::MAX));
+        let max_storage = cl.most_bytes.min(1024 * 1024 * 1024);
         let mut limits = wgpu::Limits {
             max_texture_dimension_2d: widest.min(16384),
-            max_buffer_size: cl.most_bytes,
+            max_buffer_size: max_buf,
+            max_storage_buffer_binding_size: max_storage.max(128 * 1024 * 1024),
             ..wgpu::Limits::default()
         };
         if cl.local_mem_size > 0 {
@@ -1562,7 +1565,17 @@ impl Drop for MappedRange {
             if let MappedStorage::Pinned(buf) = taken
                 && !buf.is_empty()
             {
-                *lock(&buffer.read_scratch) = Some(buf);
+                let mut mapped = lock(&buffer.mapped);
+                if let Some(Mapped::Read { buf: slot, .. }) = mapped.as_mut()
+                    && slot.is_empty()
+                {
+                    // Buffer is still mapped: restore the pinned buffer so a second
+                    // `get_mapped_range` before `unmap()` reads valid data instead of empty bytes.
+                    *slot = buf;
+                } else {
+                    drop(mapped);
+                    *lock(&buffer.read_scratch) = Some(buf);
+                }
             }
         }
     }

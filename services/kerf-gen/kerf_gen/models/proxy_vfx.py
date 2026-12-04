@@ -261,13 +261,14 @@ def _compute_vertex_normals(positions, triangles):
 
 
 def _quat_from_euler_xyz(rx, ry, rz):
+    """Euler XYZ radians -> unit quaternion `(x, y, z, w)` matching `q = qz * qy * qx` (`kerf.glb`)."""
     cx, sx = math.cos(rx * 0.5), math.sin(rx * 0.5)
     cy, sy = math.cos(ry * 0.5), math.sin(ry * 0.5)
     cz, sz = math.cos(rz * 0.5), math.sin(rz * 0.5)
-    qx = sx * cy * cz + cx * sy * sz
-    qy = cx * sy * cz - sx * cy * sz
-    qz = cx * cy * sz + sx * sy * cz
-    qw = cx * cy * cz - sx * sy * sz
+    qx = sx * cy * cz - cx * sy * sz
+    qy = cx * sy * cz + sx * cy * sz
+    qz = cx * cy * sz - sx * sy * cz
+    qw = cx * cy * cz + sx * sy * sz
     norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw) or 1.0
     return (qx / norm, qy / norm, qz / norm, qw / norm)
 
@@ -330,31 +331,112 @@ def read_glb_mesh(source):
             out.append(vals[0] if comps == 1 else vals)
         return out
 
+    def _mat4_mul(a, b):
+        # Column-major 4x4 matrix multiply: out[col*4 + row] = sum_k a[k*4 + row] * b[col*4 + k]
+        out = [0.0] * 16
+        for col in range(4):
+            for row in range(4):
+                out[col * 4 + row] = (
+                    a[row] * b[col * 4]
+                    + a[4 + row] * b[col * 4 + 1]
+                    + a[8 + row] * b[col * 4 + 2]
+                    + a[12 + row] * b[col * 4 + 3]
+                )
+        return out
+
+    def _node_local_mat4(node):
+        if "matrix" in node and len(node["matrix"]) == 16:
+            return [float(v) for v in node["matrix"]]
+        tx, ty, tz = [float(v) for v in node.get("translation", (0.0, 0.0, 0.0))]
+        qx, qy, qz, qw = [float(v) for v in node.get("rotation", (0.0, 0.0, 0.0, 1.0))]
+        sx, sy, sz = [float(v) for v in node.get("scale", (1.0, 1.0, 1.0))]
+        n = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw) or 1.0
+        qx, qy, qz, qw = qx / n, qy / n, qz / n, qw / n
+        xx, yy, zz = qx * qx, qy * qy, qz * qz
+        xy, xz, yz = qx * qy, qx * qz, qy * qz
+        wx, wy, wz = qw * qx, qw * qy, qw * qz
+        return [
+            (1.0 - 2.0 * (yy + zz)) * sx, (2.0 * (xy + wz)) * sx, (2.0 * (xz - wy)) * sx, 0.0,
+            (2.0 * (xy - wz)) * sy, (1.0 - 2.0 * (xx + zz)) * sy, (2.0 * (yz + wx)) * sy, 0.0,
+            (2.0 * (xz + wy)) * sz, (2.0 * (yz - wx)) * sz, (1.0 - 2.0 * (xx + yy)) * sz, 0.0,
+            tx, ty, tz, 1.0,
+        ]
+
+    def _apply_mat4(m, p):
+        x, y, z = p
+        return (
+            m[0] * x + m[4] * y + m[8] * z + m[12],
+            m[1] * x + m[5] * y + m[9] * z + m[13],
+            m[2] * x + m[6] * y + m[10] * z + m[14],
+        )
+
+    def _mat3_det(m):
+        return (
+            m[0] * (m[5] * m[10] - m[9] * m[6])
+            - m[4] * (m[1] * m[10] - m[9] * m[2])
+            + m[8] * (m[1] * m[6] - m[5] * m[2])
+        )
+
     all_pos = []
     all_tris = []
     color = (0.78, 0.28, 0.24, 1.0)
     materials = gltf.get("materials") or []
-    for mesh in gltf.get("meshes") or []:
-        for prim in mesh.get("primitives") or []:
+    meshes = gltf.get("meshes") or []
+    nodes = gltf.get("nodes") or []
+
+    def _append_mesh(mesh_idx, world_m):
+        nonlocal color
+        if mesh_idx < 0 or mesh_idx >= len(meshes):
+            return
+        flip = _mat3_det(world_m) < 0.0
+        for prim in meshes[mesh_idx].get("primitives") or []:
             pos_idx = prim.get("attributes", {}).get("POSITION")
             if pos_idx is None:
                 continue
             base = len(all_pos)
-            pos = read_accessor(pos_idx)
+            pos = [_apply_mat4(world_m, p) for p in read_accessor(pos_idx)]
             all_pos.extend(pos)
             if "indices" in prim:
                 indices = read_accessor(prim["indices"])
                 for k in range(0, len(indices) - 2, 3):
-                    all_tris.append((base + indices[k], base + indices[k + 1], base + indices[k + 2]))
+                    a, b, c = base + indices[k], base + indices[k + 1], base + indices[k + 2]
+                    all_tris.append((a, c, b) if flip else (a, b, c))
             else:
                 for k in range(0, len(pos) - 2, 3):
-                    all_tris.append((base + k, base + k + 1, base + k + 2))
+                    a, b, c = base + k, base + k + 1, base + k + 2
+                    all_tris.append((a, c, b) if flip else (a, b, c))
             mat_i = prim.get("material")
             if mat_i is not None and mat_i < len(materials):
                 pbr = materials[mat_i].get("pbrMetallicRoughness") or {}
                 bcf = pbr.get("baseColorFactor")
                 if bcf and len(bcf) == 4:
                     color = tuple(float(c) for c in bcf)
+
+    ident = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    if nodes:
+        scenes = gltf.get("scenes") or []
+        scene_idx = int(gltf.get("scene", 0) or 0)
+        if scenes and 0 <= scene_idx < len(scenes) and scenes[scene_idx].get("nodes"):
+            roots = list(scenes[scene_idx]["nodes"])
+        else:
+            child_set = {c for nd in nodes for c in (nd.get("children") or [])}
+            roots = [i for i in range(len(nodes)) if i not in child_set]
+        stack = [(ri, ident) for ri in reversed(roots)]
+        visited = set()
+        while stack:
+            ni, parent_m = stack.pop()
+            if ni in visited or ni < 0 or ni >= len(nodes):
+                continue
+            visited.add(ni)
+            nd = nodes[ni]
+            world_m = _mat4_mul(parent_m, _node_local_mat4(nd))
+            if "mesh" in nd:
+                _append_mesh(nd["mesh"], world_m)
+            for ci in reversed(nd.get("children") or []):
+                stack.append((ci, world_m))
+    if not all_pos:
+        for mi in range(len(meshes)):
+            _append_mesh(mi, ident)
     if not all_pos or not all_tris:
         raise ValueError(".glb contains no triangle geometry")
     return SceneMesh(tuple(all_pos), tuple(all_tris), color)
@@ -984,7 +1066,9 @@ def op_abduct(query, params, base_prompt=""):
             beam_t.append((depart_x, depart_y, cz))
             beam_s.append((0.0, 0.0, 0.0))
             if full_abduct:
-                subj_t.append((depart_x - cx, depart_y - cy, 0.0))
+                peak_lift = (hover_y - cy) * min(1.1, 0.85 + 0.15 * strength)
+                subj_y_depart = peak_lift + ((sky_y - cy) - peak_lift) * e
+                subj_t.append((depart_x - cx, subj_y_depart, 0.0))
                 subj_r.append(_quat_from_euler_xyz(0.0, 1.6 * math.pi, 0.0))
             else:
                 subj_t.append((0.0, 0.0, 0.0))

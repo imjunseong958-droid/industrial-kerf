@@ -290,9 +290,11 @@ pub(super) enum Drag {
     /// Not a drag: a mask just drawn, shown until kerfd's snapshot has it.
     Added { clip: String, mask: overlay::Mask },
     /// Dragging a handle on the selected 3D mesh's transform gizmo.
+    /// Freezes `start_gizmo` at pointer press to prevent perspective-Jacobian oscillation on `AxisZ`.
     Gizmo3d {
         clip: String,
         handle: GizmoHandle,
+        start_gizmo: Box<Gizmo3d>,
         start: GizmoPose,
         now: GizmoPose,
         pressed: Pt,

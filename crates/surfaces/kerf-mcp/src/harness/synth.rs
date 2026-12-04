@@ -271,6 +271,13 @@ impl KerfMcpRouter {
                 .map(|name| format!(" animation=\"{name}\""))
                 .unwrap_or_default();
             let mut script_lines = Vec::new();
+            if resolved
+                .sequences
+                .first()
+                .is_some_and(|first| first.id.as_str() != seq_id)
+            {
+                script_lines.push(format!("use {seq_id}"));
+            }
             if !seq.tracks.iter().any(|t| t.id.as_str() == track_id) {
                 script_lines.push(format!("track add {track_id} video"));
             }

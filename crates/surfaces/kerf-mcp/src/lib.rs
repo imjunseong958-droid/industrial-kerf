@@ -533,6 +533,7 @@ impl KerfMcpRouter {
                     definition.description,
                     definition.input_schema,
                     move |input| {
+                        let _ = kerf_model::look::refresh_project_looks(&router.dir);
                         router
                             .call_base(name, input)
                             .map_err(|error| error.to_string())
@@ -795,6 +796,7 @@ impl McpServer {
                         }
                     }
                 } else if uri == REFERENCE_URI {
+                    let _ = kerf_model::look::refresh_project_looks(&self.router.dir);
                     kerf_lang::reference(kerf_model::Catalog::builtin())
                 } else if let Some(name) = uri.strip_prefix(SKILL_URI_PREFIX) {
                     let Some(skill) = kerf_skills::find_skill(self.router.skills(), name) else {

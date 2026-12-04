@@ -198,6 +198,7 @@ impl StageView {
             self.drag = Some(Drag::Gizmo3d {
                 clip,
                 handle,
+                start_gizmo: Box::new(gizmo.clone()),
                 start: gizmo.pose,
                 now: gizmo.pose,
                 pressed: at,
@@ -416,6 +417,7 @@ impl StageView {
             }
             Some(Drag::Gizmo3d {
                 handle,
+                start_gizmo,
                 start,
                 now,
                 pressed,
@@ -426,9 +428,7 @@ impl StageView {
                     return;
                 }
                 *moved = true;
-                if let Some(gizmo) = &shown.gizmo {
-                    *now = gizmo::apply_gizmo_drag(gizmo, picture, *handle, *start, *pressed, at);
-                }
+                *now = gizmo::apply_gizmo_drag(start_gizmo, picture, *handle, *start, *pressed, at);
             }
             Some(Drag::Added { .. }) | None => return,
         }

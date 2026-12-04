@@ -1870,26 +1870,31 @@ pub(in crate::draw) fn draw(
     (w, h): (usize, usize),
     shade: Shade,
 ) -> (Image, Vec<f32>, Within) {
-    let (out, depth, within, _) = draw_inner(scene, plan, placement, (w, h), shade, false);
+    let (out, depth, within, _) = draw_inner(scene, plan, placement, (w, h), shade, false, None);
     (out, depth, within)
 }
 
-/// Fused single-pass CPU mesh rasterization outputting BOTH lit picture AND camera-space normals
-/// in one skinning/projection/2×2-MSAA pass (used when a 3D clip enables `ink > 0`).
-pub(in crate::draw) fn draw_with_normals(
+/// Fused single-pass CPU mesh rasterization applying 3D cel/ink contour *before* camera DOF
+/// (matching the GPU pipeline and physical optics so ink lines blur with out-of-focus meshes).
+pub(in crate::draw) fn draw_with_ink(
     scene: &Scene,
     plan: &ClipPlan,
     placement: &Placement,
     (w, h): (usize, usize),
     shade: Shade,
-) -> (Image, Vec<f32>, Within, Image) {
-    let (out, depth, within, normals) = draw_inner(scene, plan, placement, (w, h), shade, true);
-    (
-        out,
-        depth,
-        within,
-        normals.expect("want_normals=true always populates normals image"),
-    )
+    ink_px: f32,
+    ink_color: [f32; 4],
+) -> (Image, Vec<f32>, Within) {
+    let (out, depth, within, _) = draw_inner(
+        scene,
+        plan,
+        placement,
+        (w, h),
+        shade,
+        true,
+        Some((ink_px, ink_color)),
+    );
+    (out, depth, within)
 }
 
 fn draw_inner(
@@ -1899,10 +1904,12 @@ fn draw_inner(
     (w, h): (usize, usize),
     shade: Shade,
     want_normals: bool,
+    ink: Option<(f32, [f32; 4])>,
 ) -> (Image, Vec<f32>, Within, Option<Image>) {
     let (mesh, space, points) = at_moment(scene, plan, placement);
     // The ways are square to each other, so a side faces along each by its length less.
     let ways = [space.x, space.y, space.z];
+    let space_flipped = dot(cross(space.x, space.y), space.z) < 0.0;
     let normals: Vec<Vector> = mesh
         .normals
         .iter()
@@ -1959,7 +1966,8 @@ fn draw_inner(
             let tri_screen = [onto(cut[0]), onto(cut[last - 1]), onto(cut[last])];
             if cull_back {
                 let [(ax, ay, _), (bx, by, _), (cx, cy, _)] = tri_screen;
-                if (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) > 0.0 {
+                let signed = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+                if (!space_flipped && signed > 0.0) || (space_flipped && signed < 0.0) {
                     continue;
                 }
             }
@@ -2248,6 +2256,21 @@ fn draw_inner(
                 }
             });
     }
+    let mut within = Within { columns, rows };
+    if let Some((ink_px, ink_color)) = ink {
+        apply_ink_contour(
+            &mut out,
+            normals_img.as_ref(),
+            &mut depth,
+            &within,
+            ink_px,
+            ink_color,
+        );
+        let pad = ink_px.ceil() as usize + 1;
+        within.columns =
+            within.columns.start.saturating_sub(pad)..(within.columns.end + pad).min(w);
+        within.rows = within.rows.start.saturating_sub(pad)..(within.rows.end + pad).min(h);
+    }
     if scene.aperture > 0.0 {
         let mut radii = scene.blur_radii(&depth);
         for (radius, depth) in radii.iter_mut().zip(&depth) {
@@ -2259,7 +2282,7 @@ fn draw_inner(
         // Blurred, it reaches past where its triangles do.
         return (out, depth, Within::all((w, h)), normals_img);
     }
-    (out, depth, Within { columns, rows }, normals_img)
+    (out, depth, within, normals_img)
 }
 
 /// Tight screen-space cropped G-buffer (Domain of Definition) for deferred GPU mesh shading.
@@ -2283,6 +2306,7 @@ pub(in crate::draw) fn draw_gbuffer(
 ) -> Option<CroppedGbuffer> {
     let (mesh, space, points) = at_moment(scene, plan, placement);
     let ways = [space.x, space.y, space.z];
+    let space_flipped = dot(cross(space.x, space.y), space.z) < 0.0;
     let normals: Vec<Vector> = mesh
         .normals
         .iter()
@@ -2333,7 +2357,8 @@ pub(in crate::draw) fn draw_gbuffer(
             let tri_screen = [onto(cut[0]), onto(cut[last - 1]), onto(cut[last])];
             if cull_back {
                 let [(ax, ay, _), (bx, by, _), (cx, cy, _)] = tri_screen;
-                if (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) > 0.0 {
+                let signed = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+                if (!space_flipped && signed > 0.0) || (space_flipped && signed < 0.0) {
                     continue;
                 }
             }
@@ -2583,6 +2608,7 @@ pub(in crate::draw) fn draw_gbuffer_bins(
         .filter_map(|(plan, placement, clip_id)| {
             let (mesh, space, points) = at_moment(scene, plan, placement);
             let ways = [space.x, space.y, space.z];
+            let space_flipped = dot(cross(space.x, space.y), space.z) < 0.0;
             let normals: Vec<Vector> = mesh
                 .normals
                 .iter()
@@ -2632,7 +2658,8 @@ pub(in crate::draw) fn draw_gbuffer_bins(
                     let tri_screen = [onto(cut[0]), onto(cut[last - 1]), onto(cut[last])];
                     if cull_back {
                         let [(ax, ay, _), (bx, by, _), (cx, cy, _)] = tri_screen;
-                        if (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) > 0.0 {
+                        let signed = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+                        if (!space_flipped && signed > 0.0) || (space_flipped && signed < 0.0) {
                             continue;
                         }
                     }
@@ -3205,6 +3232,7 @@ pub(in crate::draw) fn pack_gpu_tris(
                 let mesh_tris = mesh.tris();
                 let par_inner = specs.len() == 1 && mesh_tris.len() >= 1_024;
                 let ways = [space.x, space.y, space.z];
+                let space_flipped = dot(cross(space.x, space.y), space.z) < 0.0;
                 let xform_normal = |normal: &Vector| -> Vector {
                     let along = |axis: usize| {
                         times(
@@ -3392,7 +3420,9 @@ pub(in crate::draw) fn pack_gpu_tris(
                             if area.abs() <= 1e-12 {
                                 continue;
                             }
-                            if cull_back && area > 0.0 {
+                            if cull_back
+                                && ((!space_flipped && area > 0.0) || (space_flipped && area < 0.0))
+                            {
                                 continue;
                             }
                             if area < 0.0 {

@@ -446,12 +446,13 @@ class ProxyVfxTest(unittest.TestCase):
         self.assertEqual(payload["guide_motion"], "m.mp4")
         self.assertEqual(payload["guide_ids"], "i.mp4")
 
-        # 2. 3D-guided Lagrangian advection uses Kerf's Pass::Motion field for spatially varying warp
-        #    while locking reference slices and Frame 0 bit-identical.
+        # 2. 3D-guided Lagrangian advection enforces strict zero-edit identity when `prev_c == new_c`
+        #    (never drifting moving objects along inter-frame optical flow), and uses Kerf's
+        #    Pass::Motion field for spatially varying warp on edited regions while locking refs + Frame 0.
         rng = np.random.default_rng(7)
         prev_c = torch.from_numpy(rng.standard_normal((1, 16, 3, 16, 24)).astype(np.float32))
         prev_x0 = torch.from_numpy(rng.standard_normal((1, 16, 4, 16, 24)).astype(np.float32))
-        # Build synthetic Pass::Motion frames: left half moving right (R=220), right half still (R=128), valid B=255.
+        # Build synthetic Pass::Motion frames: left half moving right (R=230), right half still (R=128), valid B=255.
         m_arr = np.zeros((16, 24, 3), dtype=np.uint8)
         m_arr[:, :, 0] = 128
         m_arr[:, :, 1] = 128
@@ -459,13 +460,21 @@ class ProxyVfxTest(unittest.TestCase):
         m_arr[:, :12, 0] = 230
         motion_frames = [Image.fromarray(m_arr, mode="RGB") for _ in range(9)]
 
-        warped, _, adv_mode, _ = wan_vace.latent_lagrangian_advect(
+        warped_id, _, mode_id, _ = wan_vace.latent_lagrangian_advect(
             prev_c, prev_c.clone(), prev_x0, num_refs=1, keep_first=True, motion_frames=motion_frames
+        )
+        self.assertEqual(mode_id, "identity")
+        self.assertEqual(float((warped_id - prev_x0).abs().max().item()), 0.0)
+
+        new_c = prev_c.clone()
+        new_c[:, :, 1:, :, :12] += 0.35  # edit left half only
+        warped, _, adv_mode, _ = wan_vace.latent_lagrangian_advect(
+            prev_c, new_c, prev_x0, num_refs=1, keep_first=True, motion_frames=motion_frames
         )
         self.assertEqual(adv_mode, "lagrangian_3d")
         # Ref slice (0) and Frame 0 slice (1) stay bit-identical.
         self.assertTrue(torch.allclose(warped[:, :, :2], prev_x0[:, :, :2]))
-        # Left half moved under 3D flow; right half stayed unchanged.
+        # Edited left half moved under 3D flow; unedited right half stayed unchanged.
         left_delta = float((warped[:, :, 2:, :, :10] - prev_x0[:, :, 2:, :, :10]).abs().mean().item())
         right_delta = float((warped[:, :, 2:, :, 14:] - prev_x0[:, :, 2:, :, 14:]).abs().mean().item())
         self.assertGreater(left_delta, 0.1)
@@ -1497,6 +1506,244 @@ class ProxyVfxTest(unittest.TestCase):
         # Left half blended with edited (1-0.5)*8 = 4.0, right half preserves base (1-0.5)*2 = 1.0.
         self.assertAlmostEqual(float(latents[..., 0].mean()), 4.0, places=5)
         self.assertAlmostEqual(float(latents[..., 3].mean()), 1.0, places=5)
+
+    def test_long_video_frames_for_kpb_validation_abduct_continuity_and_server_hardening(self):
+        """Regression tests for long-video windowing (>5s), KPB validation + aspect cover-crop,
+        abduct C0 departure continuity, read_glb_mesh node transforms, solar_renderer forwarding,
+        URL-unquoted checkpoint branches, and malformed PUT Content-Length rejection."""
+        import http.client
+        import struct
+        import threading
+        import urllib.parse
+        import urllib.request
+        import numpy as np
+        from PIL import Image
+        from kerf_gen import keys as keys_mod, server
+
+        # 1. Long videos (>5s) are NOT truncated to 81 frames so multi-window stitching activates.
+        self.assertEqual(wan_vace.frames_for(12.0), 193)
+        self.assertEqual(wan_vace.frames_for(12.0, max_frames=wan_vace.FRAMES), 81)
+        self.assertGreater(len(wan_vace.plan_temporal_windows(wan_vace.frames_for(12.0), 21, 5)), 1)
+
+        # 2. read_kpb_bundle rejects truncated/corrupt byte_len cleanly and cover-crops without stretch.
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_kpb = os.path.join(tmp, "bad.kpb")
+            with open(bad_kpb, "wb") as f:
+                f.write(b"KPB1" + struct.pack("<IIIII", 16, 16, 2, 16, 1))
+                f.write(bytes([4]) + b"clay" + bytes([3, 1]) + struct.pack("<Q", 10))
+                f.write(b"\x00" * 10)
+            with self.assertRaises(ValueError):
+                wan_vace.read_kpb_bundle(bad_kpb, 16, 16, 2)
+
+            # Square 32x32 bundle with centered 16x16 white box read into 64x32 target must stay square (32x32 or 16px aspect)!
+            sq_kpb = os.path.join(tmp, "sq.kpb")
+            arr = np.zeros((1, 32, 32, 3), dtype=np.uint8)
+            arr[0, 12:20, 12:20] = 255
+            raw = arr.tobytes()
+            with open(sq_kpb, "wb") as f:
+                f.write(b"KPB1" + struct.pack("<IIIII", 32, 32, 1, 16, 1))
+                f.write(bytes([4]) + b"clay" + bytes([3, 1]) + struct.pack("<Q", len(raw)))
+                f.write(raw)
+            cropped = wan_vace.read_kpb_bundle(sq_kpb, 64, 32, 1)["clay"][0]
+            self.assertEqual(cropped.size, (64, 32))
+            c_arr = np.asarray(cropped, dtype=np.uint8)[..., 0] > 127
+            ys, xs = np.nonzero(c_arr)
+            # Aspect-preserving cover-crop scales 32x32 -> 64x64 then crops center 64x32, so 8x8 -> 16x16!
+            self.assertAlmostEqual((xs.max() - xs.min() + 1) / max(1, (ys.max() - ys.min() + 1)), 1.0, delta=0.15)
+
+        # 3. op_abduct has no discontinuous jump at u = 0.75 even when strength != 1.0.
+        mesh = proxy_vfx.make_box_mesh()
+        q = proxy_vfx.SceneQuery(mesh, fps=24.0, total_duration=3.0)
+        ab = proxy_vfx.op_abduct(q, proxy_vfx.VfxParams(start=0.5, duration=1.5, strength=1.4))
+        v_before = proxy_vfx.sample_glb_vertices(ab.glb_bytes, 0.5 + 1.5 * 0.749)[: len(mesh.positions)]
+        v_after = proxy_vfx.sample_glb_vertices(ab.glb_bytes, 0.5 + 1.5 * 0.751)[: len(mesh.positions)]
+        max_jump = max(abs(a[1] - b[1]) for a, b in zip(v_before, v_after))
+        self.assertLess(max_jump, 0.08, f"abduct jumped discontinuously at u=0.75: {max_jump}")
+
+        # 4. read_glb_mesh applies node translation/scale transforms (not raw local vertices).
+        import sys
+        py_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "python"))
+        if py_root not in sys.path:
+            sys.path.insert(0, py_root)
+        from kerf.glb import Scene3D
+        sc = Scene3D()
+        sc.box((1.0, 1.0, 1.0), pos=(5.0, 2.0, -3.0), scale=(2.0, 1.0, 1.0))
+        loaded_m = proxy_vfx.read_glb_mesh(sc.to_glb_bytes())
+        xs = [p[0] for p in loaded_m.positions]
+        self.assertAlmostEqual(min(xs), 4.0, places=4)
+        self.assertAlmostEqual(max(xs), 6.0, places=4)
+
+        # 5. solar_renderer forwards Wave 4/6/8/12 controls cleanly.
+        sp = solar_renderer.build_payload(
+            {
+                "prompt": "p",
+                "more": {
+                    "memory_bank": "hero_bank",
+                    "memory_strength": 0.45,
+                    "bg_preserve": "true",
+                    "auto_lighting": "false",
+                    "color_lock": "true",
+                    "window_frames": 25,
+                },
+            },
+            "/tmp/out.mp4",
+        )
+        self.assertEqual(sp["memory_bank"], "hero_bank")
+        self.assertAlmostEqual(sp["memory_strength"], 0.45)
+        self.assertTrue(sp["bg_preserve"])
+        self.assertFalse(sp["auto_lighting"])
+        self.assertTrue(sp["color_lock"])
+        self.assertEqual(sp["window_frames"], 25)
+
+        # 6. Server URL-unquotes checkpoint branches and rejects malformed PUT Content-Length with 400.
+        branch_name = "shot 1/v2"
+        wan_vace._trajectory_tree.record(branch_name, step_idx=6, sigma=0.4, x_t=np.zeros((1, 2, 2, 2), dtype=np.float32))
+        with tempfile.TemporaryDirectory() as tmp:
+            token = keys_mod.add(tmp, "hardening-test")
+            httpd = server.make_server(tmp, "127.0.0.1:0", {"wan-vace": wan_vace})
+            port = httpd.server_address[1]
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                enc_branch = urllib.parse.quote(branch_name, safe="")
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/checkpoints/{enc_branch}",
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                with opener.open(req, timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+                    body = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(body["branch"], branch_name)
+                self.assertIn(6, body["models"]["wan-vace"]["steps"])
+
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn.request(
+                    "PUT",
+                    f"/v1/files/{'a' * 64}",
+                    headers={"Authorization": f"Bearer {token}", "Content-Length": "not-an-int"},
+                )
+                r_bad = conn.getresponse()
+                r_bad.read()
+                self.assertEqual(r_bad.status, 400)
+                conn.close()
+            finally:
+                httpd.shutdown()
+                httpd.worker.stopping.set()
+                httpd.server_close()
+
+    def test_python_sdk_world_project_glb_and_vision_regressions(self):
+        """Regression tests for kerf.world, kerf.project, kerf.glb, and kerf.vision fixes."""
+        import sys
+        import numpy as np
+        from PIL import Image
+
+        py_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "python"))
+        if py_root not in sys.path:
+            sys.path.insert(0, py_root)
+        from kerf import Material, Project, Scene3D, World, estimate_depth_proxy, extract_instance_crop, mold_frame_to_glb
+        from kerf.world import SE3, _build_depth_sheet_mesh, CameraKey
+
+        # 1. project.py quotes literal parenthesized titles & generates unique IDs across sequences.
+        p = Project("multi_seq_test")
+        s1 = p.sequence("s1")
+        s1.camera()
+        s1.mesh()
+        s1.title("(hello)", id="t_paren")
+        s1.title("(a+b)", id="t_math")
+        s2 = p.sequence("s2")
+        c2 = s2.camera()
+        m2 = s2.mesh()
+        self.assertNotEqual(c2.id, "cam")
+        self.assertNotEqual(m2.id, "mesh_1")
+        ir = p.to_kerf()
+        self.assertIn('text="(hello)"', ir)
+        self.assertIn('text="(a+b)"', ir)
+        # Retired IDs in existing document raise cleanly instead of producing failing scripts.
+        with self.assertRaises(ValueError):
+            p.to_edit_script(existing_doc="kerf 1\nproject name=\"x\"\nretired t_paren\n")
+
+        # 2. glb.py descending-Y lathe emits outward normals & Material supports alphaMode BLEND.
+        sc = Scene3D()
+        sc.lathe([(0.4, 1.0), (0.4, 0.0)], segments=12, mat=Material(color="#4080ff", alpha=0.5, alpha_mode="BLEND"))
+        glb_bytes = sc.to_glb_bytes()
+        import struct as _st
+        jlen = _st.unpack_from("<I", glb_bytes, 12)[0]
+        gltf = json.loads(glb_bytes[20 : 20 + jlen].decode("utf-8"))
+        self.assertEqual(gltf["materials"][0]["alphaMode"], "BLEND")
+        self.assertAlmostEqual(gltf["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"][3], 0.5, places=4)
+        # Verify radial outward normals (dot(pos_xz, normal_xz) > 0) for descending-Y lathe profile.
+        bin_chunk = glb_bytes[20 + jlen + 8 :]
+        prim = gltf["meshes"][0]["primitives"][0]
+        p_acc = gltf["accessors"][prim["attributes"]["POSITION"]]
+        n_acc = gltf["accessors"][prim["attributes"]["NORMAL"]]
+        p_bv = gltf["bufferViews"][p_acc["bufferView"]]
+        n_bv = gltf["bufferViews"][n_acc["bufferView"]]
+        pts = np.frombuffer(bin_chunk, dtype=np.float32, count=p_acc["count"] * 3, offset=p_bv["byteOffset"]).reshape(-1, 3)
+        nrm = np.frombuffer(bin_chunk, dtype=np.float32, count=n_acc["count"] * 3, offset=n_bv["byteOffset"]).reshape(-1, 3)
+        radial_dot = (pts[:, 0] * nrm[:, 0] + pts[:, 2] * nrm[:, 2]).mean()
+        self.assertGreater(float(radial_dot), 0.35, f"descending-Y lathe normals flipped inward: {radial_dot}")
+
+        # 3. vision.py: estimate_depth_proxy separates foreground mask; extract_instance_crop upscales small crops.
+        rgb = np.full((64, 96, 3), (40, 80, 140), dtype=np.uint8)
+        fg_m = np.zeros((64, 96), dtype=bool)
+        fg_m[20:44, 36:60] = True
+        rgb[fg_m] = (210, 60, 40)
+        d_proxy = estimate_depth_proxy(rgb, mask=fg_m)
+        self.assertEqual(d_proxy.shape, (64, 96))
+        self.assertGreater(float(d_proxy[fg_m].mean()), float(d_proxy[~fg_m].mean()) + 0.35)
+        crop = extract_instance_crop(rgb, fg_m, size=128)
+        self.assertEqual(crop.size, (128, 128))
+        # Center must be red subject (upscaled, not tiny 24px surrounded by black!), border neutral non-black.
+        c_arr = np.asarray(crop)
+        self.assertGreater(int(c_arr[64, 64, 0]), 150)
+        self.assertGreater(int(c_arr[0, 0].sum()), 20)
+
+        # Masked depth_map normalization in mold_frame_to_glb ignores huge background outlier depth.
+        with tempfile.TemporaryDirectory() as tmp:
+            d_out = np.full((64, 96), 1000.0, dtype=np.float32)
+            d_out[20:44, 36:60] = np.linspace(1.0, 2.0, 24, dtype=np.float32)[None, :]
+            out_glb = os.path.join(tmp, "molded.glb")
+            mold_frame_to_glb(rgb, out_glb, mask=fg_m, depth_map=d_out, relief=0.2, grid_w=24, grid_h=16)
+            molded = proxy_vfx.read_glb_mesh(out_glb)
+            z_span = max(v[2] for v in molded.positions) - min(v[2] for v in molded.positions)
+            self.assertGreater(z_span, 0.15, f"background depth outlier crushed foreground relief: {z_span}")
+
+        # 4. world.py: disjoint 2-chart UV packing, parent-child relative transform, dry_run no disk mutation, Toric framing.
+        depth_uni = np.full((64, 96), 2.0, dtype=np.float32)
+        pos_w, uvs_w, _ = _build_depth_sheet_mesh(
+            depth_uni, CameraKey(), 96 / 64, grid_w=16, grid_h=12, mask=fg_m, solid_back=True
+        )
+        n_half = len(uvs_w) // 2
+        self.assertLessEqual(float(uvs_w[:n_half, 0].max()), 0.49)
+        self.assertGreaterEqual(float(uvs_w[n_half:, 0].min()), 0.51)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=tmp)
+            s_box = Scene3D()
+            s_box.box((0.5, 0.5, 0.5))
+            parent_o = w.add_scene3d("p_box", s_box, pos=(0.5, 0.0, 2.0))
+            child_o = w.add_scene3d("c_box", s_box, pos=(0.8, 0.0, 2.0), parent=parent_o)
+            w.frame_object(child_o, framing="medium", headroom=0.12)
+            proj_w = w.to_project()
+            kerf_w = proj_w.to_kerf()
+            self.assertIn("look_at=c_box", kerf_w)
+            self.assertIn("framing=medium", kerf_w)
+            self.assertIn("frame_x=0", kerf_w)
+            self.assertNotIn("screen_x=", kerf_w)
+            # Child relative X offset = (0.8 - 0.5) / (320/180) = 0.16875, Z offset = 0 (NOT z=2!).
+            c_line = [ln for ln in kerf_w.splitlines() if "c_box" in ln or "z=" in ln]
+            c_block = kerf_w.split("clip c_box")[1].split("clip ")[0]
+            self.assertIn("parent=p_box", c_block)
+            self.assertIn("z=0", c_block)
+            # dry_run=True must NOT write world.json to disk.
+            world_json = os.path.join(tmp, "world.json")
+            self.assertFalse(os.path.exists(world_json))
+            try:
+                w.stage_proposal(dry_run=True)
+            except Exception:
+                pass
+            self.assertFalse(os.path.exists(world_json), "stage_proposal(dry_run=True) must not mutate world.json")
 
 
 if __name__ == "__main__":

@@ -17,7 +17,8 @@ fn track_role(role: Option<&str>) -> Outcome<Option<String>> {
 
 impl Editor<'_> {
     pub(super) fn add_sequence(&mut self, sequence: &Sequence) -> Outcome {
-        if !sequence.tracks.is_empty() || !sequence.markers.is_empty() {
+        if !sequence.tracks.is_empty() || !sequence.markers.is_empty() || !sequence.buses.is_empty()
+        {
             return Err(fail(
                 "sequence.not_empty",
                 "add the sequence empty, then add tracks",
@@ -94,6 +95,26 @@ impl Editor<'_> {
                 format!(
                     "sequence `{sequence}` is nested in {}",
                     nested_in.join(", ")
+                ),
+            ));
+        }
+        let rendered_by: Vec<String> = self
+            .project
+            .media
+            .iter()
+            .filter(|m| {
+                m.steps.iter().any(|step| {
+                    matches!(step, crate::making::Step::Render { sequence: seq, .. } if seq == sequence.as_str())
+                })
+            })
+            .map(|m| m.id.to_string())
+            .collect();
+        if !rendered_by.is_empty() {
+            return Err(fail(
+                "sequence.in_use",
+                format!(
+                    "sequence `{sequence}` is rendered by media {}",
+                    rendered_by.join(", ")
                 ),
             ));
         }

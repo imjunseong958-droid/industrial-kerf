@@ -2511,3 +2511,69 @@ fn intra_glb_self_shadow_roughness_one_continuity_and_mirrored_cull_cpu_gpu() {
         );
     }
 }
+
+#[test]
+fn three_d_ink_with_camera_dof_matches_cpu_and_gpu_and_negative_clip_scale_stays_visible() {
+    use kerf_compose::Accel;
+
+    let doc = concat!(
+        "kerf 1\n",
+        "project name=\"ink_dof_neg_scale\"\n",
+        "sequence s1 rate=24 size=240x160 audio=48000\n",
+        "  track V1 video\n",
+        "    clip box1 gen=mesh@1 at=0f dur=12f\n",
+        "      set kind=box height=0.55 x=-0.12 z=1.2 color=#d05040 ink=0.015 scale_x=-1\n",
+        "  track V2 video\n",
+        "    clip cam gen=camera@1 at=0f dur=12f\n",
+        "      set focus=2.5 aperture=0.06\n",
+    );
+    let project = kerf_lang::parse_document(doc, Catalog::builtin())
+        .unwrap()
+        .project;
+    let cpu = Compositor::new(
+        &project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            accel: Accel::Never,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap()
+    .frame(Rate::FPS_24.time_of(0), 1.0);
+    // Negative scale_x=-1 mirrored mesh must not be back-face culled to empty!
+    let visible_px = cpu
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 80)
+        .count();
+    assert!(
+        visible_px > 400,
+        "negative scale_x=-1 mesh must remain visible (not back-face culled), got {visible_px} px"
+    );
+
+    let gpu_comp = Compositor::new(
+        &project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            accel: Accel::Settled,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap();
+    if gpu_comp.draws_on_gpu(Rate::FPS_24.time_of(0), 1.0) {
+        let gpu = gpu_comp.frame(Rate::FPS_24.time_of(0), 1.0);
+        let max_diff = cpu
+            .rgba
+            .iter()
+            .zip(&gpu.rgba)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 6,
+            "CPU vs GPU ink+DOF parity max diff {max_diff} > 6 (ink must run before camera DOF)"
+        );
+    }
+}

@@ -436,11 +436,9 @@ fn color_balance(c: vec3<f32>) -> vec3<f32> {
         }
     }
     if hue < 0.0 { hue += 360.0; }
-    var saturation = 0.0;
-    if !(mx == 1.0 || mn == 0.0) {
-        saturation = (mx - mn) / (1.0 - abs(2.0 * l - 1.0));
-    }
-    let a = saturation * min(l, 1.0 - l);
+    // Algebraic chroma `a = 0.5 * (mx - mn)` matches the fused E-Graph ColorBasic path and avoids
+    // 0/0 NaN when l == 0 or l == 1 on pure black/white pixels with non-zero shadows/highlights.
+    let a = select(0.5 * (mx - mn), 0.0, mx == 1.0 || mn == 0.0);
     return vec3(
         lightness_channel(0.0, hue, a, l),
         lightness_channel(8.0, hue, a, l),

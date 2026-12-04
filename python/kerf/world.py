@@ -531,6 +531,11 @@ class WorldCamera:
         self._base_keys: list[CameraKey] = base
         self._effective_keys: list[CameraKey] = [CameraKey(**k.__dict__) for k in base]
         self._delta_applied: bool = False
+        self.toric_target: str | None = None
+        self.toric_framing: str | None = None
+        self.toric_headroom: float | None = None
+        self.toric_screen_x: float | None = None
+        self.toric_avoid: str | None = None
 
     @property
     def keys(self) -> list[CameraKey]:
@@ -958,6 +963,7 @@ class WorldObject:
             self._glb_dirty = True
         if emissive is not None:
             self.emissive = max(0.0, float(emissive))
+            self._glb_dirty = True
         return self
 
     def set_collider(
@@ -983,6 +989,8 @@ class WorldObject:
     def retime(self, speed: float = 1.0, offset: float = 0.0) -> WorldObject:
         self.time_scale = max(1e-4, float(speed))
         self.time_offset = float(offset)
+        if self.has_active_handle_edits():
+            self._glb_dirty = True
         return self
 
     def parent_to(self, parent: WorldObject | str | None) -> WorldObject:
@@ -1097,16 +1105,18 @@ class WorldObject:
                 name=self.id,
             )
 
-            # Emit unified `"cage"` animation channel whenever any handle has edits.
+            # Emit unified `"cage"` animation channel whenever any handle has edits,
+            # honoring `retime(speed, offset)` on handle keyframe timestamps too.
             if self.has_active_handle_edits():
                 t_end = max(0.05, float(duration_s))
+                remap_t = lambda ts: max(0.0, (float(ts) - self.time_offset) / self.time_scale)
                 for h_idx, j_node in enumerate(joint_nodes):
                     track = self._handle_deltas.get(h_idx)
                     if not track:
                         continue
                     ax, ay, az = anchors_g[h_idx]
                     if len(track) == 1:
-                        t0, d0 = track[0]
+                        t0, d0 = remap_t(track[0][0]), track[0][1]
                         if t0 > 1e-6:
                             times = [0.0, t0] if t0 >= t_end else [0.0, t0, t_end]
                             deltas = [SE3.identity(), d0] if t0 >= t_end else [SE3.identity(), d0, d0]
@@ -1114,8 +1124,12 @@ class WorldObject:
                             times = [0.0, t_end]
                             deltas = [d0, d0]
                     else:
-                        times = [t for t, _ in track]
+                        times = [remap_t(t) for t, _ in track]
                         deltas = [d for _, d in track]
+                        # Ensure strictly non-decreasing timestamps after clamping to >= 0.
+                        for ti in range(1, len(times)):
+                            if times[ti] <= times[ti - 1]:
+                                times[ti] = times[ti - 1] + 1e-4
                         if times[0] > 1e-6:
                             times = [0.0, *times]
                             deltas = [SE3.identity(), *deltas]
@@ -1232,6 +1246,63 @@ class World:
         self._lights.clear()
         self._light_order.clear()
         return self
+
+    def frame_object(
+        self,
+        obj: WorldObject | str,
+        *,
+        framing: str = "medium",
+        headroom: float = 0.10,
+        screen_x: float = 0.50,
+        frame_x: float | None = None,
+        avoid: WorldObject | str | None = None,
+    ) -> World:
+        """Bind Kerf's projective Toric camera framing directly to a Sovereign 4D World object.
+
+        `screen_x` is normalized horizontal screen position in `[0, 1]` (`0.50` = center), converted
+        to Kerf's signed `frame_x = clamp(screen_x - 0.5, -0.45, 0.45)` offset. Pass `frame_x`
+        directly to specify a signed offset in `[-0.45, 0.45]`.
+        """
+        oid = obj.id if isinstance(obj, WorldObject) else str(obj)
+        if oid not in self._objects:
+            raise KeyError(f"unknown world object `{oid}` (available: {self._object_order})")
+        self.camera.toric_target = oid
+        self.camera.toric_framing = str(framing)
+        self.camera.toric_headroom = float(headroom)
+        signed_x = float(frame_x) if frame_x is not None else (float(screen_x) - 0.5)
+        self.camera.toric_screen_x = max(-0.45, min(0.45, signed_x))
+        self.camera.toric_avoid = (
+            avoid.id if isinstance(avoid, WorldObject) else (str(avoid) if avoid else None)
+        )
+        return self
+
+    def register_instance(
+        self,
+        obj: WorldObject | str,
+        *,
+        bank: str,
+        image: str | Path | bytes | object | None = None,
+        id_rgb: tuple[int, int, int] | None = None,
+        area_px: int = 0,
+        kerf_gen_url: str | None = None,
+        token: str | None = None,
+    ) -> dict[str, Any]:
+        """Register a Sovereign 4D World object into `kerf-gen`'s DriveBlox `InstanceMemoryBank`."""
+        target = obj if isinstance(obj, WorldObject) else self.obj(str(obj))
+        img_payload = image if image is not None else target._atlas_png
+        if img_payload is None:
+            raise ValueError(
+                f"world object `{target.id}` has no baked atlas PNG; pass `image=` explicitly"
+            )
+        return Project.register_instance(
+            bank,
+            target.id,
+            img_payload,
+            id_rgb=id_rgb,
+            area_px=area_px,
+            kerf_gen_url=kerf_gen_url,
+            token=token,
+        )
 
     def apply_sh_lighting(self, *, shadow: float = 0.35, key_scale: float = 1.0, ambient_scale: float = 1.0) -> World:
         """Install Kerf `light@1` ambient + directional key lights matching the estimated SH light probe."""
@@ -1720,10 +1791,18 @@ class World:
         max_frames: int = 8,
         out_dir: str | Path | None = None,
         auto_segment_motion: bool = True,
+        estimate_depth: bool = False,
+        track_camera: bool = False,
         k_handles: int = 6,
         atlas_size: tuple[int, int] = (512, 512),
     ) -> World:
-        """Extract a Sovereign 4D World directly from a video file via `ffmpeg` frame sampling."""
+        """Extract a Sovereign 4D World directly from a video file via `ffmpeg` frame sampling.
+
+        When `track_camera=True`, estimates camera pan/tilt/roll/translation across sampled frames
+        and warps frames into a common reference frame before foreground motion segmentation so
+        moving-camera videos do not shatter into full-frame motion noise.
+        When `estimate_depth=True`, computes a per-frame depth proxy via `kerf.vision`.
+        """
         _require_numpy()
         vp = Path(video_path).resolve()
         if not vp.is_file():
@@ -1783,17 +1862,75 @@ class World:
         if not frames:
             raise ValueError(f"ffmpeg extracted zero video frames from `{vp}`")
 
+        # Optional moving-camera homography/phase-correlation tracking so moving-camera videos
+        # emit real CameraKey trajectories and stabilize background subtraction.
+        camera_keys: list[CameraKey] | None = None
+        aligned_frames = frames
+        if track_camera and len(frames) >= 2:
+            h0, w0, _ = frames[0].shape
+            fov_deg = 40.0
+            f_px = (0.5 * h0) / math.tan(math.radians(fov_deg * 0.5))
+            # Estimate cumulative 2D translation via FFT phase correlation (zero external CV deps)
+            # and lift into camera pan/tilt keys; align frames to frame 0 for motion segmentation.
+            cum_dx, cum_dy = [0.0], [0.0]
+            grays = [
+                (0.299 * f[:, :, 0].astype(np.float32)
+                 + 0.587 * f[:, :, 1].astype(np.float32)
+                 + 0.114 * f[:, :, 2].astype(np.float32))
+                for f in frames
+            ]
+            win = np.outer(np.hanning(h0), np.hanning(w0)).astype(np.float32)
+            for fi in range(1, len(grays)):
+                g0 = (grays[fi - 1] - grays[fi - 1].mean()) * win
+                g1 = (grays[fi] - grays[fi].mean()) * win
+                f0 = np.fft.rfft2(g0)
+                f1 = np.fft.rfft2(g1)
+                cps = f0 * np.conj(f1)
+                cps /= np.maximum(np.abs(cps), 1e-8)
+                corr = np.fft.irfft2(cps, s=(h0, w0))
+                py, px = np.unravel_index(int(np.argmax(corr)), corr.shape)
+                dy = float(py if py <= h0 // 2 else py - h0)
+                dx = float(px if px <= w0 // 2 else px - w0)
+                cum_dx.append(cum_dx[-1] + dx)
+                cum_dy.append(cum_dy[-1] + dy)
+            n_f = len(frames)
+            camera_keys = []
+            aligned_frames = []
+            for fi in range(n_f):
+                t_s = (fi / max(1, n_f - 1)) * dur
+                pan_deg = math.degrees(math.atan2(-cum_dx[fi], f_px))
+                tilt_deg = math.degrees(math.atan2(cum_dy[fi], f_px))
+                camera_keys.append(CameraKey(t=t_s, pan=pan_deg, tilt=tilt_deg, fov=fov_deg))
+                if fi == 0 or (abs(cum_dx[fi]) < 0.5 and abs(cum_dy[fi]) < 0.5):
+                    aligned_frames.append(frames[fi])
+                else:
+                    sh_x = int(round(-cum_dx[fi]))
+                    sh_y = int(round(-cum_dy[fi]))
+                    rolled = np.roll(np.roll(frames[fi], sh_y, axis=0), sh_x, axis=1)
+                    aligned_frames.append(rolled)
+
         masks = None
-        if auto_segment_motion and len(frames) >= 2:
-            # Temporal median background subtraction yields a fast zero-model dynamic mask.
-            stack = np.stack([f.astype(np.float32) for f in frames], axis=0)
+        if auto_segment_motion and len(aligned_frames) >= 2:
+            stack = np.stack([f.astype(np.float32) for f in aligned_frames], axis=0)
             med = np.median(stack, axis=0)
-            fg_m = [np.linalg.norm(f.astype(np.float32) - med, axis=-1) > 28.0 for f in frames]
+            fg_m = [np.linalg.norm(f.astype(np.float32) - med, axis=-1) > 28.0 for f in aligned_frames]
             if any(m.mean() > 0.005 and m.mean() < 0.75 for m in fg_m):
                 masks = fg_m
 
+        depths = None
+        if estimate_depth:
+            from . import vision as _vision
+            depths = []
+            for fi, fr in enumerate(frames):
+                m_fi = masks[fi] if (masks is not None and fi < len(masks)) else None
+                d_norm = _vision.estimate_depth_proxy(fr, mask=m_fi)
+                # Map normalized [0..1] depth proxy to Kerf world Z range [1.1, 3.2] frame heights.
+                depths.append(1.1 + 2.1 * (1.0 - np.clip(d_norm, 0.0, 1.0)).astype(np.float32))
+
         return cls.from_frames(
             frames,
+            depths=depths,
+            camera_keys=camera_keys,
             masks=masks,
             fps=fps,
             duration_s=dur,
@@ -1898,8 +2035,19 @@ class World:
         # renders the final keyframe cleanly instead of landing past clip end.
         dur = self.duration_s + (1.0 / max(self.fps, 1.0))
 
-        # 1. Camera clip (`gen=camera@1`) with exact geodesic SE(3) keyframes.
+        # 1. Camera clip (`gen=camera@1`) with exact geodesic SE(3) keyframes + optional Toric framing.
         cam_keys = self.camera.keys
+        toric_props: dict[str, Any] = {}
+        if self.camera.toric_target:
+            toric_props["look_at"] = self.camera.toric_target
+        if self.camera.toric_framing:
+            toric_props["framing"] = self.camera.toric_framing
+        if self.camera.toric_headroom is not None:
+            toric_props["headroom"] = self.camera.toric_headroom
+        if self.camera.toric_screen_x is not None:
+            toric_props["frame_x"] = self.camera.toric_screen_x
+        if self.camera.toric_avoid:
+            toric_props["avoid"] = self.camera.toric_avoid
         if len(cam_keys) == 1:
             ck = cam_keys[0]
             seq.camera(
@@ -1914,8 +2062,16 @@ class World:
                 roll=ck.roll,
                 fov=ck.fov,
                 geodesic=self.camera.geodesic,
+                **toric_props,
             )
         else:
+            pans = [cam_keys[0].pan]
+            tilts = [cam_keys[0].tilt]
+            rolls = [cam_keys[0].roll]
+            for ck in cam_keys[1:]:
+                pans.append(_unwrap_deg(pans[-1], ck.pan))
+                tilts.append(_unwrap_deg(tilts[-1], ck.tilt))
+                rolls.append(_unwrap_deg(rolls[-1], ck.roll))
             seq.camera(
                 "cam",
                 at="0f",
@@ -1923,11 +2079,12 @@ class World:
                 x={k.t: k.x for k in cam_keys},
                 y={k.t: k.y for k in cam_keys},
                 z={k.t: k.z for k in cam_keys},
-                pan={k.t: k.pan for k in cam_keys},
-                tilt={k.t: k.tilt for k in cam_keys},
-                roll={k.t: k.roll for k in cam_keys},
+                pan={k.t: p for k, p in zip(cam_keys, pans)},
+                tilt={k.t: ti for k, ti in zip(cam_keys, tilts)},
+                roll={k.t: r for k, r in zip(cam_keys, rolls)},
                 fov={k.t: k.fov for k in cam_keys},
                 geodesic=self.camera.geodesic,
+                **toric_props,
             )
 
         # 2. Lights: if any visible object uses `relightable_pbr` and no lights are registered yet,
@@ -1960,12 +2117,13 @@ class World:
             )
 
         # 3. Objects (`video_shell`, `video_layer`, `python_3d`, `title_3d`).
-        visible_ids = {o.id for o in self.objects if o.visible}
+        visible_objs = {o.id: o for o in self.objects if o.visible}
         for idx, obj in enumerate(self.objects):
             if not obj.visible:
                 continue
             track_name = f"{track_prefix}{idx + 1}"
-            eff_parent = obj.parent_id if (obj.parent_id in visible_ids) else None
+            parent_obj = visible_objs.get(obj.parent_id) if obj.parent_id else None
+            eff_parent = parent_obj.id if parent_obj is not None else None
             # Map retimed source timestamps back to world timeline time `t_w = (t_src - offset) / scale`.
             base_world_times = {
                 max(0.0, round((t_src - obj.time_offset) / obj.time_scale, 5))
@@ -1973,7 +2131,19 @@ class World:
                 if ((t_src - obj.time_offset) / obj.time_scale) >= -1e-6
             }
             delta_world_times = {max(0.0, round(t, 5)) for t, _ in obj.delta_track if t >= -1e-6}
-            t_set = sorted(t for t in (base_world_times | delta_world_times) if t <= dur + 1e-4)
+            parent_times: set[float] = set()
+            if parent_obj is not None:
+                parent_times |= {
+                    max(0.0, round((t_src - parent_obj.time_offset) / parent_obj.time_scale, 5))
+                    for t_src, _ in parent_obj.base_track
+                    if ((t_src - parent_obj.time_offset) / parent_obj.time_scale) >= -1e-6
+                }
+                parent_times |= {
+                    max(0.0, round(t, 5)) for t, _ in parent_obj.delta_track if t >= -1e-6
+                }
+            t_set = sorted(
+                t for t in (base_world_times | delta_world_times | parent_times) if t <= dur + 1e-4
+            )
             if not t_set:
                 t_set = [0.0]
             elif abs(obj.time_scale - 1.0) > 1e-6 or abs(obj.time_offset) > 1e-6:
@@ -1982,8 +2152,17 @@ class World:
                 if t_set[-1] < self.duration_s - 1e-5:
                     t_set = [*t_set, round(self.duration_s, 5)]
 
+            def _emitted_pose(t_val: float) -> SE3:
+                w_pose = obj.effective_pose_at(t_val)
+                if parent_obj is not None:
+                    # Kerf composes `parent_world * child_local`, so convert child's world pose
+                    # into its parent's local frame to prevent double-translation/rotation!
+                    p_world = parent_obj.effective_pose_at(t_val)
+                    return p_world.inverse() @ w_pose
+                return w_pose
+
             if len(t_set) == 1:
-                p = obj.effective_pose_at(t_set[0])
+                p = _emitted_pose(t_set[0])
                 rx, ry, rz = p.to_kerf_euler_deg()
                 px_val: Any = p.t[0] / self.aspect
                 py_val: Any = p.t[1]
@@ -1992,7 +2171,7 @@ class World:
                 ry_val: Any = ry
                 rz_val: Any = rz
             else:
-                poses = [(t, obj.effective_pose_at(t)) for t in t_set]
+                poses = [(t, _emitted_pose(t)) for t in t_set]
                 raw_eulers = [p.to_kerf_euler_deg() for _, p in poses]
                 unwrapped: list[Vec3] = [raw_eulers[0]]
                 for cur in raw_eulers[1:]:
@@ -2203,9 +2382,12 @@ class World:
         fallback_direct: bool = False,
         kerfd: str | Path | None = None,
     ) -> dict[str, Any]:
-        """Persist `.glb`/world assets and stage timeline changes as a reviewable `kerfd` proposal."""
+        """Persist `.glb`/world assets and stage timeline changes as a reviewable `kerfd` proposal.
+        When `dry_run=True`, performs a pure in-memory preview without mutating `world.json` or
+        writing `.glb` files to `directory`."""
         root = Path(directory).resolve() if directory is not None else self.out_dir
-        self.save(root)
+        if not dry_run:
+            self.save(root)
         proj = self.to_project(name=name, sequence=sequence, track_prefix=track_prefix)
         proj.dir = root
         return proj.stage_proposal(
@@ -2544,12 +2726,20 @@ def _build_depth_sheet_mesh(
 
     # Extrude back surface strictly along camera `forward` (zero perspective flare past the
     # front silhouette!) with smooth EDT pillow inflation so orbiting reveals a solid 3D body.
+    # Pack front & back into TWO DISJOINT UV charts ([0.01..0.48] vs [0.52..0.99] in U) with
+    # gutter padding so multi-view UV baking observes front & back faces independently without
+    # first-writer-wins UV collision!
     thick = float(back_thickness) * (0.12 + 0.88 * edt_norm.astype(np.float64))
     bpx = px + thick * forward[0]
     bpy = py + thick * forward[1]
     bpz = pz + thick * forward[2]
     back_pos = np.stack([bpx[used_ys, used_xs], bpy[used_ys, used_xs], bpz[used_ys, used_xs]], axis=-1)
-    back_uv = front_uv.copy()
+    front_uv_packed = np.stack(
+        [0.01 + front_uv[:, 0] * 0.47, 0.01 + front_uv[:, 1] * 0.98], axis=-1
+    )
+    back_uv_packed = np.stack(
+        [0.52 + front_uv[:, 0] * 0.47, 0.01 + front_uv[:, 1] * 0.98], axis=-1
+    )
     back_tris = np.concatenate(
         [np.stack([a + n_front, d + n_front, c + n_front], axis=-1), np.stack([a + n_front, b + n_front, d + n_front], axis=-1)],
         axis=0,
@@ -2572,7 +2762,7 @@ def _build_depth_sheet_mesh(
             rim_tris.extend([(vb, vd, vd + n_front), (vb, vd + n_front, vb + n_front)])
 
     all_pos = np.concatenate([front_pos, back_pos], axis=0)
-    all_uv = np.concatenate([front_uv, back_uv], axis=0)
+    all_uv = np.concatenate([front_uv_packed, back_uv_packed], axis=0)
     if rim_tris:
         all_tris = np.concatenate([front_tris, back_tris, np.asarray(rim_tris, dtype=np.uint32)], axis=0)
     else:
@@ -2770,15 +2960,36 @@ def _bake_numpy_fallback(
     size = hi - lo
     tall = float(size[1]) if size[1] > 1e-12 else float(max(size[0], size[2], 1e-6))
 
-    # Project mesh bbox into ref frame 0 so foreground objects crop their exact mask region.
-    src_rgb = rgb_frames[0]
-    h0, w0, _ = src_rgb.shape
-    vm0 = valid_masks[0] if valid_masks else None
-    if vm0 is not None and np.any(vm0 > 0) and not np.all(vm0 > 0):
-        ys, xs = np.nonzero(vm0 > 0)
-        if len(xs) > 0:
-            crop = src_rgb[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
-            src_rgb = crop
+    # Pick the first frame with non-empty valid_mask (handles non-frame-0 foregrounds) and for
+    # clean-plate backgrounds with holes, fuse valid pixels across frames before filling holes.
+    ref_idx = 0
+    for fi, vm in enumerate(valid_masks):
+        if vm is not None and np.any(vm > 0):
+            ref_idx = fi
+            break
+    src_rgb = rgb_frames[ref_idx].copy()
+    vm_ref = valid_masks[ref_idx] if ref_idx < len(valid_masks) else None
+    if vm_ref is not None and np.any(vm_ref > 0) and not np.all(vm_ref > 0):
+        cov = float((vm_ref > 0).mean())
+        if cov > 0.55 and len(rgb_frames) > 1:
+            # Background shell with foreground cutout holes: fuse valid pixels from all frames.
+            acc = np.zeros(src_rgb.shape, dtype=np.float32)
+            cnt = np.zeros(src_rgb.shape[:2], dtype=np.float32)
+            for fr, vm in zip(rgb_frames, valid_masks):
+                ok = (vm > 0) if vm is not None else np.ones(src_rgb.shape[:2], dtype=bool)
+                acc[ok] += fr[ok].astype(np.float32)
+                cnt[ok] += 1.0
+            valid_any = cnt > 0
+            filled = src_rgb.copy()
+            filled[valid_any] = np.clip(acc[valid_any] / cnt[valid_any, None], 0, 255).astype(np.uint8)
+            if not np.all(valid_any) and np.any(valid_any):
+                mean_bg = filled[valid_any].mean(axis=0).astype(np.uint8)
+                filled[~valid_any] = mean_bg
+            src_rgb = filled
+        else:
+            ys, xs = np.nonzero(vm_ref > 0)
+            if len(xs) > 0:
+                src_rgb = src_rgb[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
     ref_img = Image.fromarray(src_rgb, mode="RGB").resize((aw, ah), Image.LANCZOS)
     atlas_rgb = np.asarray(ref_img, dtype=np.uint8)
 

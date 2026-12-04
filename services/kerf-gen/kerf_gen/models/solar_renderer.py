@@ -52,9 +52,25 @@ SPEC = {
         "fork_branch": "",
         "reentry_step": 0,
         "code_only": False,
+        "bg_preserve": False,
+        "auto_lighting": True,
+        "window_frames": 21,
+        "window_overlap": 5,
+        "color_lock": True,
+        "color_lock_strength": 0.60,
+        "memory_bank": "",
+        "memory_write": True,
+        "memory_strength": 0.35,
         "negative": "",
     },
 }
+
+
+def _bool_opt(more, key, default=False):
+    val = more.get(key, default)
+    if isinstance(val, bool):
+        return val
+    return str(val or "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def build_payload(request, out):
@@ -85,13 +101,22 @@ def build_payload(request, out):
         "guidance": float(more.get("guidance", 5.0)),
         "strength": float(more.get("strength", 1.0)),
         "session": str(more.get("session") or ""),
-        "streaming": str(more.get("streaming") or "").lower() in ("1", "true", "yes", "on"),
+        "streaming": _bool_opt(more, "streaming", False),
         "edit_lambda": float(more.get("edit_lambda", 0.0)),
         "region_lambdas": str(more.get("region_lambdas") or ""),
         "checkpoint_steps": str(more.get("checkpoint_steps") or ""),
         "fork_branch": str(more.get("fork_branch") or ""),
         "reentry_step": int(float(more.get("reentry_step", 0))),
-        "code_only": str(more.get("code_only") or "").lower() in ("1", "true", "yes", "on"),
+        "code_only": _bool_opt(more, "code_only", False),
+        "bg_preserve": _bool_opt(more, "bg_preserve", False),
+        "auto_lighting": _bool_opt(more, "auto_lighting", True),
+        "window_frames": int(float(more.get("window_frames", 21))),
+        "window_overlap": int(float(more.get("window_overlap", 5))),
+        "color_lock": _bool_opt(more, "color_lock", True),
+        "color_lock_strength": float(more.get("color_lock_strength", 0.60)),
+        "memory_bank": str(more.get("memory_bank") or ""),
+        "memory_write": _bool_opt(more, "memory_write", True),
+        "memory_strength": float(more.get("memory_strength", 0.35)),
         "out": out,
     }
 

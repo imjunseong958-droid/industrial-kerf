@@ -63,8 +63,14 @@ pub struct PrintOptions {
     pub annotate: bool,
 }
 
-/// Parse and validate a document. Errors carry line and column.
-pub fn parse_document(text: &str, catalog: &Catalog) -> Result<Document, Vec<Diagnostic>> {
+/// Parse a document and run validation, returning the parsed [`Project`] alongside validation
+/// errors and warnings (only syntax/lex errors return `Err`). Useful for `--fix` tooling that
+/// needs to apply deterministic fixes (such as `transition.handles`) to a syntactically valid
+/// project that failed validation.
+pub fn parse_document_relaxed(
+    text: &str,
+    catalog: &Catalog,
+) -> Result<(Project, Vec<Diagnostic>, Vec<Diagnostic>), Vec<Diagnostic>> {
     let lines = lex(text)?;
     let mut parser = Parser {
         catalog,
@@ -96,11 +102,14 @@ pub fn parse_document(text: &str, catalog: &Catalog) -> Result<Document, Vec<Dia
             }
         })
         .partition(Diagnostic::is_error);
+    Ok((parser.project, errors, warnings))
+}
+
+/// Parse and validate a document. Errors carry line and column.
+pub fn parse_document(text: &str, catalog: &Catalog) -> Result<Document, Vec<Diagnostic>> {
+    let (project, errors, warnings) = parse_document_relaxed(text, catalog)?;
     if errors.is_empty() {
-        Ok(Document {
-            project: parser.project,
-            warnings,
-        })
+        Ok(Document { project, warnings })
     } else {
         Err(errors)
     }

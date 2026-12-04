@@ -20,6 +20,7 @@ from .glb import (
 from .project import ClipRef, Project, Sequence
 from .vision import (
     analyze_video_beats_and_cuts,
+    estimate_depth_proxy,
     extract_foreground_mask,
     extract_instance_crop,
     mold_frame_to_glb,
@@ -50,6 +51,7 @@ __all__ = [
     "WorldLight",
     "WorldObject",
     "analyze_video_beats_and_cuts",
+    "estimate_depth_proxy",
     "extract_foreground_mask",
     "extract_instance_crop",
     "mold_frame_to_glb",

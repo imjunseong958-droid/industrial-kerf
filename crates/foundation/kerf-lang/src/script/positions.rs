@@ -51,10 +51,15 @@ impl<'a> Positions<'a> {
             found
         } else if let Some((id, end, rest)) = [(".start", false), (".end", true)]
             .into_iter()
-            .find_map(|(suffix, end)| {
-                let at = text.find(suffix)?;
-                Some((&text[..at], end, &text[at + suffix.len()..]))
+            .filter_map(|(suffix, end)| {
+                let (at, _) = text.rmatch_indices(suffix).find(|&(at, _)| {
+                    let after = &text[at + suffix.len()..];
+                    after.is_empty() || after.starts_with(['+', '-'])
+                })?;
+                Some((at, &text[..at], end, &text[at + suffix.len()..]))
             })
+            .max_by_key(|(at, ..)| *at)
+            .map(|(_, id, end, rest)| (id, end, rest))
         {
             (self.edge(id, end)?, rest)
         } else if let Some(rest) = text

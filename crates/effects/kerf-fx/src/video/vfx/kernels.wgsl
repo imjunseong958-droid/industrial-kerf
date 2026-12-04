@@ -1647,19 +1647,23 @@ fn bilateral(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // Exact adaptive 4-pass 16-bin radix order-statistic median for arbitrary float channel `ch`.
 fn vfx_median_chan(p: vec2<i32>, size: vec2<i32>, r: i32, ch: i32) -> f32 {
-    let side = 2 * r + 1;
-    let mid_rank = u32((side * side) / 2);
+    var valid_count = 0u;
     var vmin = 1e30;
     var vmax = -1e30;
     for (var dy = -r; dy <= r; dy++) {
         for (var dx = -r; dx <= r; dx++) {
             let v = vfx_load_clamped(p.x + dx, p.y + dy, size)[ch];
             if v == v {
+                valid_count += 1u;
                 vmin = min(vmin, v);
                 vmax = max(vmax, v);
             }
         }
     }
+    if valid_count == 0u {
+        return 0.0;
+    }
+    let mid_rank = valid_count / 2u;
     if !(vmax > vmin) || (vmax - vmin) <= 1e-6 * max(1.0, abs(vmin)) {
         return vmin;
     }

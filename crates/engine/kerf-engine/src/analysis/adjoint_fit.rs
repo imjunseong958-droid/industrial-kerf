@@ -51,13 +51,16 @@ pub struct AdjointCamera {
 
 impl AdjointCamera {
     /// Default resting Kerf camera for a canvas `(width, height)` and vertical `fov_deg`.
+    /// Matches `kerf_geom::place::Camera::of`: the eye ALWAYS rests at `-distance(RESTING_FOV)`
+    /// (`-1.3737...` frame heights) while `focal_px` reflects `fov_deg`.
     pub fn resting(width: usize, height: usize, fov_deg: f64) -> Self {
         let h = height.max(1) as f64;
+        let rest_z = 0.5 / (kerf_geom::place::Camera::RESTING_FOV.to_radians() * 0.5).tan();
         let f_norm = 0.5 / (fov_deg.clamp(5.0, 175.0).to_radians() * 0.5).tan();
         Self {
             width: width.max(1),
             height: height.max(1),
-            eye: [0.0, 0.0, -f_norm],
+            eye: [0.0, 0.0, -rest_z],
             right: [1.0, 0.0, 0.0],
             down: [0.0, 1.0, 0.0],
             forward: [0.0, 0.0, 1.0],
@@ -1773,35 +1776,59 @@ pub fn fit_clip_rigid_adjoint_video(
                     .get("kind")
                     .and_then(|p| val_text(p.value_at(t)))
                     .unwrap_or_else(|| "box".to_owned());
-                let shape = match kind.as_str() {
-                    "ball" => PartShape::Sphere {
-                        radius: None,
-                        size: Some([w, h, l]),
-                        segments: Some(16),
-                    },
-                    "cylinder" => PartShape::Cylinder {
-                        radius: Some(0.5 * w),
-                        radius_top: None,
-                        radius_bottom: None,
-                        height: h,
-                        segments: Some(16),
-                    },
-                    "human" => PartShape::Humanoid {
-                        height: Some(h),
-                        build: Some(1.0),
-                        preset: Some("stand".to_owned()),
-                        pose: BTreeMap::new(),
-                        colors: BTreeMap::new(),
-                        keyframes: Vec::new(),
-                        animations: BTreeMap::new(),
-                    },
-                    _ => PartShape::Box {
-                        size: [w, h, l],
-                        bevel: 0.0,
-                    },
-                };
-                let sc = compile_scene(&SynthSceneSpec {
-                    parts: vec![SynthPartSpec {
+                let parts = if kind.as_str() == "car" {
+                    let mk = |name: &str, size: [f64; 3], pos: [f64; 3]| SynthPartSpec {
+                        name: name.to_owned(),
+                        shape: PartShape::Box { size, bevel: 0.0 },
+                        pos,
+                        rot: [0.0; 3],
+                        scale: [1.0; 3],
+                        color: None,
+                        parent: None,
+                        bone: None,
+                        hidden: false,
+                        contact: None,
+                        roughness: None,
+                        metallic: None,
+                        emissive: None,
+                    };
+                    vec![
+                        mk("chassis", [w, h * 0.52, l], [0.0, -h * 0.24, 0.0]),
+                        mk(
+                            "cabin",
+                            [w * 0.86, h * 0.48, l * 0.54],
+                            [0.0, h * 0.26, -l * 0.04],
+                        ),
+                    ]
+                } else {
+                    let shape = match kind.as_str() {
+                        "ball" => PartShape::Sphere {
+                            radius: None,
+                            size: Some([w, h, l]),
+                            segments: Some(16),
+                        },
+                        "cylinder" => PartShape::Cylinder {
+                            radius: Some(0.5 * w),
+                            radius_top: None,
+                            radius_bottom: None,
+                            height: h,
+                            segments: Some(16),
+                        },
+                        "human" => PartShape::Humanoid {
+                            height: Some(h),
+                            build: Some(1.0),
+                            preset: Some("stand".to_owned()),
+                            pose: BTreeMap::new(),
+                            colors: BTreeMap::new(),
+                            keyframes: Vec::new(),
+                            animations: BTreeMap::new(),
+                        },
+                        _ => PartShape::Box {
+                            size: [w, h, l],
+                            bevel: 0.0,
+                        },
+                    };
+                    vec![SynthPartSpec {
                         name: "proxy".to_owned(),
                         shape,
                         pos: [0.0; 3],
@@ -1815,7 +1842,10 @@ pub fn fit_clip_rigid_adjoint_video(
                         roughness: None,
                         metallic: None,
                         emissive: None,
-                    }],
+                    }]
+                };
+                let sc = compile_scene(&SynthSceneSpec {
+                    parts,
                     ground_base: true,
                     center_xz: true,
                 })?;
@@ -2520,35 +2550,59 @@ pub fn fit_clip_rigid_4d(
                     .get("kind")
                     .and_then(|p| val_text(p.value_at(t)))
                     .unwrap_or_else(|| "box".to_owned());
-                let shape = match kind.as_str() {
-                    "ball" => PartShape::Sphere {
-                        radius: None,
-                        size: Some([w, h, l]),
-                        segments: Some(16),
-                    },
-                    "cylinder" => PartShape::Cylinder {
-                        radius: Some(0.5 * w),
-                        radius_top: None,
-                        radius_bottom: None,
-                        height: h,
-                        segments: Some(16),
-                    },
-                    "human" => PartShape::Humanoid {
-                        height: Some(h),
-                        build: Some(1.0),
-                        preset: Some("stand".to_owned()),
-                        pose: BTreeMap::new(),
-                        colors: BTreeMap::new(),
-                        keyframes: Vec::new(),
-                        animations: BTreeMap::new(),
-                    },
-                    _ => PartShape::Box {
-                        size: [w, h, l],
-                        bevel: 0.0,
-                    },
-                };
-                let sc = compile_scene(&SynthSceneSpec {
-                    parts: vec![SynthPartSpec {
+                let parts = if kind.as_str() == "car" {
+                    let mk = |name: &str, size: [f64; 3], pos: [f64; 3]| SynthPartSpec {
+                        name: name.to_owned(),
+                        shape: PartShape::Box { size, bevel: 0.0 },
+                        pos,
+                        rot: [0.0; 3],
+                        scale: [1.0; 3],
+                        color: None,
+                        parent: None,
+                        bone: None,
+                        hidden: false,
+                        contact: None,
+                        roughness: None,
+                        metallic: None,
+                        emissive: None,
+                    };
+                    vec![
+                        mk("chassis", [w, h * 0.52, l], [0.0, -h * 0.24, 0.0]),
+                        mk(
+                            "cabin",
+                            [w * 0.86, h * 0.48, l * 0.54],
+                            [0.0, h * 0.26, -l * 0.04],
+                        ),
+                    ]
+                } else {
+                    let shape = match kind.as_str() {
+                        "ball" => PartShape::Sphere {
+                            radius: None,
+                            size: Some([w, h, l]),
+                            segments: Some(16),
+                        },
+                        "cylinder" => PartShape::Cylinder {
+                            radius: Some(0.5 * w),
+                            radius_top: None,
+                            radius_bottom: None,
+                            height: h,
+                            segments: Some(16),
+                        },
+                        "human" => PartShape::Humanoid {
+                            height: Some(h),
+                            build: Some(1.0),
+                            preset: Some("stand".to_owned()),
+                            pose: BTreeMap::new(),
+                            colors: BTreeMap::new(),
+                            keyframes: Vec::new(),
+                            animations: BTreeMap::new(),
+                        },
+                        _ => PartShape::Box {
+                            size: [w, h, l],
+                            bevel: 0.0,
+                        },
+                    };
+                    vec![SynthPartSpec {
                         name: "proxy".to_owned(),
                         shape,
                         pos: [0.0; 3],
@@ -2562,7 +2616,10 @@ pub fn fit_clip_rigid_4d(
                         roughness: None,
                         metallic: None,
                         emissive: None,
-                    }],
+                    }]
+                };
+                let sc = compile_scene(&SynthSceneSpec {
+                    parts,
                     ground_base: true,
                     center_xz: true,
                 })?;
@@ -2725,9 +2782,8 @@ pub fn fit_clip_rigid_4d(
     let rel_frames: Vec<i64> = obs
         .iter()
         .map(|ob| {
-            (ob.at.flicks() - clip.start.flicks())
-                .max(0)
-                .div_euclid(frame_ticks)
+            let dt = (ob.at.flicks() - clip.start.flicks()).max(0);
+            (dt as f64 / frame_ticks as f64).round() as i64
         })
         .collect();
     let fmt_curve = |vals: Vec<f64>| -> String {

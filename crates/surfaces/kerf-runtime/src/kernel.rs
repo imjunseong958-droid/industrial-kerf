@@ -538,6 +538,18 @@ impl Edit {
         serde_json::to_string(self).unwrap_or_default()
     }
 
+    /// Run a canonical (already macro-expanded / `print_ops`-serialized) script on `project`
+    /// without re-running macro expansion, so literal `${...}` or `let ...` in strings never fail
+    /// journal replay or proposal acceptance.
+    pub fn run_canonical_script(project: &Project, script: &str) -> Result<Edited, RuntimeError> {
+        let applied = kerf_lang::apply_script_expanded_with(project, catalog(), &NoFacts, script)
+            .map_err(|errors| diagnostics_error(ErrorCode::EditRejected, &errors))?;
+        Ok(Edited {
+            script: print_ops(project, catalog(), &applied.ops),
+            project: applied.project,
+        })
+    }
+
     /// Run the edit on `project`; script lines that read analysis read it
     /// from `facts`.
     pub fn run(&self, project: &Project, facts: &dyn Facts) -> Result<Edited, RuntimeError> {

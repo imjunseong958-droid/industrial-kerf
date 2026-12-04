@@ -230,7 +230,11 @@ impl DualQuat {
     /// without any 3×3 matrix inversion.
     #[inline]
     fn apply_blended(r: [f64; 4], d: [f64; 4], p: Vector, n: Vector) -> (Vector, Vector) {
-        let inv_len = 1.0 / dot4(r, r).sqrt().max(1e-300);
+        let len_sq = dot4(r, r);
+        if len_sq <= 1e-12 {
+            return ([p[0], -p[1], -p[2]], [n[0], -n[1], -n[2]]);
+        }
+        let inv_len = 1.0 / len_sq.sqrt();
         let nr = r.map(|v| v * inv_len);
         let nd_raw = d.map(|v| v * inv_len);
         let ortho = dot4(nr, nd_raw);

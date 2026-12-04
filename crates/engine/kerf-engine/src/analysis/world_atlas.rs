@@ -663,8 +663,7 @@ pub fn bake_multiframe_uv_atlas(
                 b0 * nrms[i0 as usize][a] + b1 * nrms[i1 as usize][a] + b2 * nrms[i2 as usize][a]
             }));
 
-            let mut acc_rgb = [0.0f64; 3];
-            let mut acc_w = 0.0f64;
+            let mut samples: Vec<([f64; 3], f64)> = Vec::with_capacity(prepared.len().min(32));
 
             for prep in &prepared {
                 let p_w = prep.pose.transform_point(p_can);
@@ -675,6 +674,17 @@ pub fn bake_multiframe_uv_atlas(
                 if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
                     continue;
                 }
+                let view_dir = unit3(sub3(prep.cam.eye, p_w));
+                let raw_cos = dot3(n_w, view_dir);
+                let facing = if config.double_sided {
+                    raw_cos.abs()
+                } else {
+                    raw_cos
+                };
+                if facing < min_view_cos {
+                    continue;
+                }
+
                 let ow = prep.obs.width as usize;
                 let oh = prep.obs.height as usize;
                 let fx = u * ow as f64 - 0.5;
@@ -682,12 +692,12 @@ pub fn bake_multiframe_uv_atlas(
                 let ix = fx.round().clamp(0.0, (ow - 1) as f64) as usize;
                 let iy = fy.round().clamp(0.0, (oh - 1) as f64) as usize;
 
-                // Self-occlusion Z-buffer check using the most permissive finite depth in the 3x3
-                // raster neighborhood so visible steeply sloped surfaces are never falsely rejected
-                // by a nearer neighbor texel, while genuinely occluded rear surfaces stay blocked.
-                let z_ref = zbuf_max_finite_3x3(&prep.zbuf, ow, oh, ix, iy);
-                if z_ref.is_finite()
-                    && ahead > f64::from(z_ref) * (1.0 + depth_tol_rel) + depth_tol_abs
+                // Exact center-pixel Z-buffer self-occlusion test with grazing-angle slope bias:
+                // blocks occluded rear surfaces near silhouettes (unlike 3x3 max depth, which
+                // leaked background Z into occluded front pixels).
+                let z_ref = prep.zbuf[iy * ow + ix];
+                let slope_tol = depth_tol_rel + 0.02 * (1.0 - facing.clamp(0.0, 1.0));
+                if z_ref.is_finite() && ahead > f64::from(z_ref) * (1.0 + slope_tol) + depth_tol_abs
                 {
                     continue;
                 }
@@ -703,17 +713,6 @@ pub fn bake_multiframe_uv_atlas(
                         || mask[y1 * ow + x0] == 0
                         || mask[y1 * ow + x1] == 0)
                 {
-                    continue;
-                }
-
-                let view_dir = unit3(sub3(prep.cam.eye, p_w));
-                let raw_cos = dot3(n_w, view_dir);
-                let facing = if config.double_sided {
-                    raw_cos.abs()
-                } else {
-                    raw_cos
-                };
-                if facing < min_view_cos {
                     continue;
                 }
 
@@ -735,25 +734,23 @@ pub fn bake_multiframe_uv_atlas(
                 let border_w = 0.25 + 0.75 * border_u.min(border_v);
                 let w = (facing * facing * border_w) / (ahead * ahead + 0.05);
                 if w > 0.0 && w.is_finite() {
-                    acc_rgb[0] += rgb[0] * w;
-                    acc_rgb[1] += rgb[1] * w;
-                    acc_rgb[2] += rgb[2] * w;
-                    acc_w += w;
+                    samples.push((rgb, w));
                 }
             }
 
-            if acc_w > 1e-12 {
-                (
-                    true,
-                    [
-                        (acc_rgb[0] / acc_w) as f32,
-                        (acc_rgb[1] / acc_w) as f32,
-                        (acc_rgb[2] / acc_w) as f32,
-                    ],
-                    acc_w as f32,
-                )
-            } else {
+            if samples.is_empty() {
                 (true, [0.0; 3], 0.0)
+            } else {
+                let (fused, total_w) = fuse_multiview_huber(&samples);
+                if total_w > 1e-12 {
+                    (
+                        true,
+                        [fused[0] as f32, fused[1] as f32, fused[2] as f32],
+                        total_w as f32,
+                    )
+                } else {
+                    (true, [0.0; 3], 0.0)
+                }
             }
         })
         .collect();
@@ -1922,27 +1919,71 @@ fn edge2d(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
     (px - ax) * (by - ay) - (py - ay) * (bx - ax)
 }
 
-#[inline]
-fn zbuf_max_finite_3x3(zbuf: &[f32], w: usize, h: usize, cx: usize, cy: usize) -> f32 {
-    let x0 = cx.saturating_sub(1);
-    let x1 = (cx + 1).min(w - 1);
-    let y0 = cy.saturating_sub(1);
-    let y1 = (cy + 1).min(h - 1);
-    let mut best = f32::NEG_INFINITY;
-    for y in y0..=y1 {
-        let row = y * w;
-        for x in x0..=x1 {
-            let z = zbuf[row + x];
-            if z.is_finite() && z > best {
-                best = z;
+/// Robust multi-view RGB fusion: weighted coordinate median initialization (50% breakdown point)
+/// followed by 2 Huber IRLS steps (`delta = 0.06` linear RGB) so a single ghosted/mis-tracked
+/// frame cannot corrupt the baked UV texel.
+fn fuse_multiview_huber(samples: &[([f64; 3], f64)]) -> ([f64; 3], f64) {
+    if samples.len() == 1 {
+        return samples[0];
+    }
+    let total_w: f64 = samples.iter().map(|(_, w)| *w).sum();
+    if total_w <= 1e-12 {
+        return ([0.0; 3], 0.0);
+    }
+    if samples.len() == 2 {
+        let rgb = [0, 1, 2]
+            .map(|c| (samples[0].0[c] * samples[0].1 + samples[1].0[c] * samples[1].1) / total_w);
+        return (rgb, total_w);
+    }
+    // Weighted coordinate median initializer.
+    let mut est = [0.0f64; 3];
+    let mut vals: Vec<(f64, f64)> = Vec::with_capacity(samples.len());
+    for c in 0..3 {
+        vals.clear();
+        for &(rgb, w) in samples {
+            vals.push((rgb[c], w));
+        }
+        vals.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let half = 0.5 * total_w;
+        let mut cum = 0.0;
+        let mut med = vals[vals.len() / 2].0;
+        for &(v, w) in &vals {
+            cum += w;
+            if cum >= half {
+                med = v;
+                break;
             }
         }
+        est[c] = med;
     }
-    if best.is_finite() {
-        best
-    } else {
-        f32::INFINITY
+    // 2 Huber IRLS refinement passes with isotropic RGB L2 residual.
+    const HUBER_DELTA: f64 = 0.06;
+    let mut eff_total = total_w;
+    for _ in 0..2 {
+        let mut num = [0.0f64; 3];
+        let mut den = 0.0f64;
+        for &(rgb, w) in samples {
+            let dr = rgb[0] - est[0];
+            let dg = rgb[1] - est[1];
+            let db = rgb[2] - est[2];
+            let r = (dr * dr + dg * dg + db * db).sqrt();
+            let huber = if r > HUBER_DELTA {
+                HUBER_DELTA / r
+            } else {
+                1.0
+            };
+            let ww = w * huber;
+            num[0] += rgb[0] * ww;
+            num[1] += rgb[1] * ww;
+            num[2] += rgb[2] * ww;
+            den += ww;
+        }
+        if den > 1e-12 {
+            est = [num[0] / den, num[1] / den, num[2] / den];
+            eff_total = den;
+        }
     }
+    (est, eff_total)
 }
 
 fn srgb_to_linear_lut() -> [f32; 256] {
@@ -2293,6 +2334,23 @@ mod tests {
             deg_err < 3.0,
             "SH key light direction error {deg_err:.2}° (got {:?}, expected {true_dir:?})",
             probe.key_to_light_dir
+        );
+    }
+
+    #[test]
+    fn huber_multiview_fusion_rejects_outlier_frame_contamination() {
+        // 4 clean views observe dark teal [0.10, 0.50, 0.60], 1 ghosted outlier observes bright red [0.95, 0.05, 0.05].
+        let samples = vec![
+            ([0.10, 0.50, 0.60], 1.0),
+            ([0.11, 0.49, 0.59], 1.0),
+            ([0.09, 0.51, 0.61], 1.0),
+            ([0.10, 0.50, 0.60], 1.0),
+            ([0.95, 0.05, 0.05], 1.0),
+        ];
+        let (fused, _) = fuse_multiview_huber(&samples);
+        assert!(
+            (fused[0] - 0.10).abs() < 0.03 && (fused[1] - 0.50).abs() < 0.03,
+            "Huber IRLS must reject single outlier frame (got {fused:?}, plain mean would give R=0.27)"
         );
     }
 }
