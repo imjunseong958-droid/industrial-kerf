@@ -99,8 +99,23 @@ impl Editor<'_> {
                 }
             }
             self.check_source(member)?;
+            if ripple && self.sorted_non_overlapping {
+                let clips = &self.project.sequences[s].tracks[member.track].clips;
+                let cur = &clips[member.clip];
+                let bad_prev = member
+                    .clip
+                    .checked_sub(1)
+                    .is_some_and(|prev| clips[prev].end() > cur.start);
+                let bad_next = clips
+                    .get(member.clip + 1)
+                    .is_some_and(|next| cur.end() > next.start);
+                if bad_prev || bad_next {
+                    self.sorted_non_overlapping = false;
+                    self.step_full_transition_check = true;
+                }
+            }
+            self.mark_clip_layout_changed(id);
         }
-        self.step_layout_changed = true;
         if ripple && edge == Edge::In {
             // What the clip shows from the cut on came `delta` earlier, and what follows it
             // there with it; what stood over the head that was cut stays.
@@ -145,16 +160,23 @@ impl Editor<'_> {
         }
         for (t, outgoing, incoming) in &pairs {
             self.unlocked(s, *t)?;
-            let track = &self.project.sequences[s].tracks[*t];
             // `pairs` was read from this track, which nothing has changed since.
-            let (a, b) = (
-                track
-                    .clip(outgoing.as_str())
-                    .expect("the outgoing clip was read from it"),
-                track
-                    .clip(incoming.as_str())
-                    .expect("the incoming clip was read from it"),
-            );
+            let (a, b) = if self.unique_ids {
+                (
+                    self.clip(self.find(outgoing)),
+                    self.clip(self.find(incoming)),
+                )
+            } else {
+                let track = &self.project.sequences[s].tracks[*t];
+                (
+                    track
+                        .clip(outgoing.as_str())
+                        .expect("the outgoing clip was read from it"),
+                    track
+                        .clip(incoming.as_str())
+                        .expect("the incoming clip was read from it"),
+                )
+            };
             if !(a.duration + delta).is_positive() || !(b.duration - delta).is_positive() {
                 return Err(fail(
                     "roll.too_far",
@@ -172,7 +194,8 @@ impl Editor<'_> {
             found.move_head(delta);
             keep_looks(found, delta, rate, catalog);
             self.check_source(b)?;
-            self.step_layout_changed = true;
+            self.mark_clip_layout_changed(&outgoing);
+            self.mark_clip_layout_changed(&incoming);
         }
         Ok(())
     }
@@ -291,11 +314,12 @@ impl Editor<'_> {
                     Edge::Out => found.move_tail(delta),
                 }
                 self.check_source(n)?;
+                self.mark_clip_layout_changed(&neighbor);
             }
             let member = self.find(id);
             self.project.clip_at_mut(member).start += delta;
+            self.mark_clip_layout_changed(id);
         }
-        self.step_layout_changed = true;
         self.carry(s, members.into_iter().collect(), delta)
     }
 
@@ -367,7 +391,7 @@ impl Editor<'_> {
                 *current = speed;
             }
             self.check_source(member)?;
-            self.step_layout_changed = true;
+            self.mark_clip_layout_changed(id);
         }
         Ok(())
     }
