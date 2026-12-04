@@ -1615,7 +1615,8 @@ fn builtin_catalog() -> Catalog {
             &["none", "ecu", "closeup", "mcu", "medium", "full", "wide"],
         ))
         .param(P::number("headroom", 0.10).range(0.0, 0.45))
-        .param(P::number("frame_x", 0.0).range(-0.45, 0.45)),
+        .param(P::number("frame_x", 0.0).range(-0.45, 0.45))
+        .param(P::text("avoid", "")),
         FxDef::new(
             "light",
             FxKind::Generator,

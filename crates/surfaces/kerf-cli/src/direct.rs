@@ -84,7 +84,7 @@ pub(crate) struct RenderArgs {
 pub(crate) struct CatalogArgs {
     /// Exact catalog id (e.g. `color.lumetri`, `particles`, `neon-wipe`) or search keyword.
     pub(crate) query: Option<String>,
-    /// Filter by kind: `effect`, `transition`, `generator`, or `prop`.
+    /// Filter by kind: `effect`, `transition`, `generator`, `prop`, `pose`, or `macro`.
     #[arg(long)]
     pub(crate) kind: Option<String>,
     /// Print structured JSON instead of a readable summary.
@@ -484,15 +484,16 @@ pub(crate) fn run_edit(args: &EditArgs, requested_dir: Option<&Path>) -> Result<
                 .join("; ")
         )
     })?;
-    let expanded = kerf_lang::expand_script(&script_raw).map_err(|errs| {
-        anyhow!(
-            "macro expansion failed: {}",
-            errs.iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; ")
-        )
-    })?;
+    let expanded =
+        kerf_lang::expand_script_for(Some(&parsed.project), &script_raw).map_err(|errs| {
+            anyhow!(
+                "macro expansion failed: {}",
+                errs.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        })?;
     let applied = kerf_lang::apply_script(&parsed.project, Catalog::builtin(), &script_raw)
         .map_err(|errs| {
             anyhow!(
@@ -577,11 +578,121 @@ pub(crate) fn run_catalog(args: &CatalogArgs) -> Result<()> {
         Some("transition") => Some("transition"),
         Some("generator") => Some("generator"),
         Some("prop" | "property") => Some("prop"),
+        Some("pose" | "poses") => Some("pose"),
+        Some("macro" | "macros") => Some("macro"),
         Some(other) => {
-            bail!("unknown --kind `{other}`: expected effect, transition, generator, or prop")
+            bail!("unknown --kind `{other}`: expected effect, transition, generator, prop, pose, or macro")
         }
     };
     let needle = args.query.as_deref().map(str::to_ascii_lowercase);
+
+    if kind_filter == Some("pose") {
+        const EGO_MODS: &[(&str, &str)] = &[
+            ("arm_l_raise", "Raise left arm forward/upward (deg; + = up)"),
+            (
+                "arm_r_raise",
+                "Raise right arm forward/upward (deg; + = up)",
+            ),
+            (
+                "arm_l_out",
+                "Abduct left arm outward away from torso (deg; + = out, sign-aware overhead)",
+            ),
+            (
+                "arm_r_out",
+                "Abduct right arm outward away from torso (deg; + = out, sign-aware overhead)",
+            ),
+            (
+                "arm_l_in",
+                "Adduct left arm inward across chest (deg; + = in)",
+            ),
+            (
+                "arm_r_in",
+                "Adduct right arm inward across chest (deg; + = in)",
+            ),
+            ("elbow_l_bend", "Flex left elbow (deg; + = bend)"),
+            ("elbow_r_bend", "Flex right elbow (deg; + = bend)"),
+            ("leg_l_raise", "Raise left thigh forward (deg; + = up)"),
+            ("leg_r_raise", "Raise right thigh forward (deg; + = up)"),
+            ("knee_l_bend", "Flex left knee backward (deg; + = bend)"),
+            ("knee_r_bend", "Flex right knee backward (deg; + = bend)"),
+            ("head_turn", "Yaw head (+ = right, - = left, deg)"),
+            ("head_nod", "Pitch head (+ = nod down, - = look up, deg)"),
+            ("head_tilt", "Roll head (+ = tilt right, deg)"),
+            ("lean_fwd", "Lean spine forward (deg)"),
+            ("lean_side", "Lean spine sideways (deg)"),
+            ("torso_twist", "Twist spine horizontally (deg)"),
+        ];
+        let poses: Vec<&str> = kerf_engine::analysis::synth::KNOWN_HUMANOID_POSES
+            .iter()
+            .copied()
+            .filter(|p| needle.as_ref().is_none_or(|q| p.contains(q.as_str())))
+            .collect();
+        let mods: Vec<(&str, &str)> = EGO_MODS
+            .iter()
+            .copied()
+            .filter(|(k, d)| {
+                needle
+                    .as_ref()
+                    .is_none_or(|q| k.contains(q.as_str()) || d.to_ascii_lowercase().contains(q))
+            })
+            .collect();
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "poses": poses,
+                    "blend_syntax": "pose=peace+bow:0.3 (Lie-algebra so(3) weighted blend)",
+                    "egocentric_modifiers": mods.iter().map(|(k, d)| json!({"name": k, "doc": d})).collect::<Vec<_>>(),
+                }))?
+            );
+        } else {
+            println!("Semantic poses ({}): {}", poses.len(), poses.join(", "));
+            println!("Lie-algebra blend syntax: pose=peace+bow:0.3");
+            println!("Egocentric modifiers (auto L/R mirror-symmetric):");
+            for (k, d) in mods {
+                println!("  {k:16} {d}");
+            }
+        }
+        return Ok(());
+    }
+
+    if kind_filter == Some("macro") {
+        let macros = [
+            ("let", "let <var> = <expr>", "Pure immutable scalar/time binding (`let step = 24f`)."),
+            ("for", "for <var> in <start>..<end> | [...] ... end", "Total bounded loop (<=256 iters) with `${expr}` interpolation and tuple destructuring."),
+            ("grid", "grid rows=<R> cols=<C> at=<t> dur=<d> on=V1,... items=seq:s1,... [gap=0.02] [prefix=quad]", "Idempotent N-way split-screen layout with deterministic provenance IDs."),
+            ("pills", "pills on=V2,V3 prefix=sub y=0.38 bg=#161624 color=#fff size=0.05 [prune=true] ... end", "Idempotent Lens-reconciled subtitle pill + title pairs (`0f..48f \"Text\"`)."),
+            ("lighting", "lighting at=0f dur=48f preset=studio|dramatic|sunset|neon|soft [prefix=lgt] [on=L1,L2,L3]", "Idempotent 3-point 3D light rig (auto-creates missing light tracks)."),
+            ("scene", "scene id=<s> dur=48f bg_kind=dots bg=#... bg2=#... mesh=\"...\" framing=closeup [avoid=bottom] [lighting=studio]", "Single-line complete 3D character scene sequence (background + mesh + Toric camera + lighting)."),
+        ];
+        let matched: Vec<_> = macros
+            .iter()
+            .copied()
+            .filter(|(n, s, d)| {
+                needle.as_ref().is_none_or(|q| {
+                    n.contains(q.as_str())
+                        || s.to_ascii_lowercase().contains(q)
+                        || d.to_ascii_lowercase().contains(q)
+                })
+            })
+            .collect();
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &matched
+                        .iter()
+                        .map(|(n, s, d)| json!({"name": n, "syntax": s, "doc": d}))
+                        .collect::<Vec<_>>()
+                )?
+            );
+        } else {
+            for (n, s, d) in matched {
+                println!("{n:10} {s}\n           {d}");
+            }
+        }
+        return Ok(());
+    }
 
     if kind_filter == Some("prop") {
         let props: Vec<(&str, &ParamDef)> = catalog

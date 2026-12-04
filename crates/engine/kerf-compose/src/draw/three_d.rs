@@ -634,10 +634,79 @@ impl Scene {
                     let sc = number(&param(target_clip, "scale").value_at(t_clip)).abs();
                     let sc_y = number(&param(target_clip, "scale_y").value_at(t_clip)).abs();
                     let world_h = (raw_h * sc * sc_y * height).max(1.0);
-                    let headroom = read("headroom", 0.10).clamp(0.0, 0.45);
-                    let frame_x = read("frame_x", 0.0).clamp(-0.45, 0.45);
-                    let f_fill = if sub_frac >= 0.99 {
-                        desired_fill.min((0.96 - headroom).max(0.20))
+                    let mut headroom = read("headroom", 0.10).clamp(0.0, 0.45);
+                    let mut frame_x = read("frame_x", 0.0).clamp(-0.45, 0.45);
+                    let mut bottom_safe = 0.04_f64;
+
+                    // Optional safe-zone / overlay collision avoidance (`avoid="bottom"` or clip id).
+                    if let Some(Value::Text(avoid_raw)) =
+                        camera.and_then(|clip| generated(def, clip, "avoid", at))
+                    {
+                        let shape_def = Catalog::builtin().fx("shape");
+                        let title_def = Catalog::builtin().fx("title");
+                        for tok in avoid_raw
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            match tok.to_ascii_lowercase().as_str() {
+                                "bottom" => bottom_safe = bottom_safe.max(0.24),
+                                "top" => headroom = headroom.max(0.22),
+                                "left" if frame_x.abs() < 1e-4 => frame_x = 0.16,
+                                "right" if frame_x.abs() < 1e-4 => frame_x = -0.16,
+                                clip_id => {
+                                    let ov = sequence
+                                        .tracks
+                                        .iter()
+                                        .flat_map(|track| &track.shown)
+                                        .find(|s| {
+                                            s.shows(showing) && s.plan.clip.id.as_str() == clip_id
+                                        })
+                                        .or_else(|| {
+                                            sequence
+                                                .tracks
+                                                .iter()
+                                                .flat_map(|track| &track.shown)
+                                                .find(|s| s.plan.clip.id.as_str() == clip_id)
+                                        })
+                                        .map(|s| &s.plan.clip);
+                                    if let Some(ov_clip) = ov {
+                                        let ov_t = ov_clip.time_at(at);
+                                        let ov_y = number(&param(ov_clip, "y").value_at(ov_t));
+                                        let ov_x = number(&param(ov_clip, "x").value_at(ov_t));
+                                        let ov_h = if is_generator(ov_clip, "shape") {
+                                            generated(shape_def, ov_clip, "height", at)
+                                                .and_then(|v| v.as_number())
+                                                .unwrap_or(0.14)
+                                        } else if is_generator(ov_clip, "title") {
+                                            generated(title_def, ov_clip, "size", at)
+                                                .and_then(|v| v.as_number())
+                                                .unwrap_or(0.06)
+                                                * 1.6
+                                        } else {
+                                            0.16
+                                        };
+                                        let cy = (0.5 + ov_y).clamp(0.0, 1.0);
+                                        let ov_top = (cy - ov_h * 0.5).clamp(0.0, 1.0);
+                                        let ov_bot = (cy + ov_h * 0.5).clamp(0.0, 1.0);
+                                        if cy >= 0.55 {
+                                            bottom_safe = bottom_safe
+                                                .max((1.0 - ov_top + 0.03).clamp(0.04, 0.45));
+                                        } else if cy <= 0.45 {
+                                            headroom =
+                                                headroom.max((ov_bot + 0.03).clamp(0.04, 0.45));
+                                        } else if frame_x.abs() < 1e-4 {
+                                            frame_x = if ov_x <= 0.0 { 0.20 } else { -0.20 };
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let avail_h = (1.0 - headroom - bottom_safe).max(0.22);
+                    let f_fill = if sub_frac >= 0.99 || bottom_safe > 0.05 {
+                        desired_fill.min(avail_h)
                     } else {
                         desired_fill
                     };

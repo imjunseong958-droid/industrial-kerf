@@ -4311,6 +4311,14 @@ fn look_says_what_shows_of_each_clip_and_what_hides_it() {
     assert!(car["hidden"].as_f64().unwrap() > 0.5, "{car}");
     assert_eq!(car["by"][0]["clip"], "floor", "{car}");
     assert_eq!(car["box"].as_array().map(Vec::len), Some(4), "{car}");
+    assert!(
+        frame["issues"].as_array().is_some_and(|issues| {
+            issues
+                .iter()
+                .any(|i| i["kind"] == "heavily_occluded" && i["clips"] == json!(["car", "floor"]))
+        }),
+        "expected heavily_occluded framing issue in `look(shows)`: {frame}"
+    );
     assert_eq!(clips[0]["edges"], json!(["left", "top", "right", "bottom"]));
     assert!(
         car.get("opacity").is_none() && car.get("edges").is_none(),
@@ -8623,6 +8631,12 @@ fn synth_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
                 "decode": "surrogate",
                 "bgPreserve": true,
                 "cleanPlate": true,
+                "editLambda": 0.45,
+                "regionLambdas": "2:0.85,5:0.15",
+                "checkpointSteps": "4,8",
+                "forkBranch": "lighting_v2",
+                "reentryStep": 4,
+                "codeOnly": true,
                 "out": "assets/lookdev.mp4"
             }
         }),
@@ -8641,6 +8655,18 @@ fn synth_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     assert!(!frames[0]["imageBase64"].as_str().unwrap().is_empty());
 
     let req1 = seen_requests.lock().unwrap()[1].clone();
+    assert_eq!(req1["more"]["edit_lambda"], "0.4500", "{req1}");
+    assert_eq!(req1["more"]["region_lambdas"], "2:0.85,5:0.15", "{req1}");
+    assert_eq!(req1["more"]["checkpoint_steps"], "4,8", "{req1}");
+    assert_eq!(req1["more"]["fork_branch"], "lighting_v2", "{req1}");
+    assert_eq!(req1["more"]["reentry_step"], "4", "{req1}");
+    assert_eq!(req1["more"]["code_only"], "true", "{req1}");
+    let bad_lam = error(
+        &router,
+        "synth",
+        json!({"preview": {"prompt": "bad", "editLambda": 1.5}}),
+    );
+    assert_eq!(bad_lam["code"], "INVALID_ARGUMENTS", "{bad_lam}");
     let kpb1_sha = req1["guide"].as_str().unwrap();
     let kpb1_bytes = uploaded.lock().unwrap().get(kpb1_sha).unwrap().clone();
     let kpb1_tmp = dir.path().join("_verify_clip.kpb");

@@ -23,6 +23,7 @@ SHA256 = re.compile(r"^[0-9a-f]{64}$")
 FILE_PATH = re.compile(r"^/v1/files/([^/]+)$")
 GENERATION_PATH = re.compile(r"^/v1/generations/([0-9a-f]+)$")
 CANCEL_PATH = re.compile(r"^/v1/generations/([0-9a-f]+)/cancel$")
+CHECKPOINT_PATH = re.compile(r"^/v1/checkpoints(?:/([^/]+))?$")
 # What a request's `out` may be called: a name, whose extension says what file is wanted.
 OUT_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -223,6 +224,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if self.path == "/v1/models":
             return self.answer(200, listing(self.models))
+        found = CHECKPOINT_PATH.match(self.path)
+        if found:
+            branch = found.group(1)
+            merged = {}
+            for name, model in sorted(self.models.items()):
+                if hasattr(model, "list_checkpoints"):
+                    merged[name] = model.list_checkpoints(branch)
+            return self.answer(200, {"branch": branch, "models": merged})
         found = FILE_PATH.match(self.path)
         if found:
             return self.send_file(found.group(1))

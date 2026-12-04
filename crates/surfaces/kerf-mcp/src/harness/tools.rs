@@ -992,6 +992,24 @@ pub(crate) struct SynthPreviewInput {
     pub(crate) refs: Vec<String>,
     /// Optional deterministic seed (defaults to project shot seed or `7`).
     pub(crate) seed: Option<u64>,
+    /// Unified SDEdit (0.0 = redraw) ↔ FlowEdit (1.0 = preserve source) edit strength knob.
+    #[serde(rename = "editLambda")]
+    pub(crate) edit_lambda: Option<f64>,
+    /// Per-object ID color preservation map (`"#e04040=0.92,#40a0e0=0.10"`) driven by Kerf's `ids` pass.
+    #[serde(rename = "regionLambdas")]
+    pub(crate) region_lambdas: Option<String>,
+    /// Comma-separated denoising steps to record into the mid-trajectory checkpoint tree (e.g. `"8,16,24"`).
+    #[serde(rename = "checkpointSteps")]
+    pub(crate) checkpoint_steps: Option<String>,
+    /// Existing trajectory branch id to fork from (paired with `reentryStep`).
+    #[serde(rename = "forkBranch")]
+    pub(crate) fork_branch: Option<String>,
+    /// Denoising step at which to re-enter when forking from `forkBranch` (saves `reentryStep / steps` NFE).
+    #[serde(rename = "reentryStep")]
+    pub(crate) reentry_step: Option<u32>,
+    /// 0-NFE lossless exact pixel bypass (skips DiT + VAE blur for crisp typography/graphics).
+    #[serde(rename = "codeOnly")]
+    pub(crate) code_only: Option<bool>,
     /// Optional project-relative output path (`.png` when `still: true`, `.mp4` when `still: false`) to keep the preview file inside the project.
     pub(crate) out: Option<String>,
 }
