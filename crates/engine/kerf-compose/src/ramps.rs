@@ -18,6 +18,7 @@ use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Samples in a grain: about 43 ms at 48 kHz.
@@ -120,7 +121,9 @@ fn sound_of(
         }
         Content::Generator { .. } | Content::Caption { .. } => return None,
     }
-    let folder = std::env::temp_dir().join("kerf-ramped-sound");
+    let folder = kerf_paths::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("ramped-sound");
     std::fs::create_dir_all(&folder).ok()?;
     let path = folder.join(format!("{:016x}.wav", hash.finish()));
     if !path.is_file() {
@@ -264,12 +267,15 @@ fn line_up(mono: &[f32], natural: i64, wanted: i64) -> i64 {
     finest.0.clamp(wanted - SEARCH, wanted + SEARCH)
 }
 
-/// A stereo WAV of 32-bit floats, written whole under a name no reader looks for yet.
+/// A stereo WAV of 32-bit floats, written whole under a unique temp name before atomic rename.
 fn write_wav(path: &std::path::Path, samples: &[f32]) -> Option<()> {
-    let bytes = (samples.len() * 4) as u32;
-    let mut out = Vec::with_capacity(samples.len() * 4 + 44);
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let data_bytes = samples.len().checked_mul(4)?;
+    let bytes = u32::try_from(data_bytes).ok()?;
+    let riff_size = bytes.checked_add(36)?;
+    let mut out = Vec::with_capacity(data_bytes.checked_add(44)?);
     out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + bytes).to_le_bytes());
+    out.extend_from_slice(&riff_size.to_le_bytes());
     out.extend_from_slice(b"WAVEfmt ");
     out.extend_from_slice(&16u32.to_le_bytes());
     out.extend_from_slice(&3u16.to_le_bytes());
@@ -283,9 +289,19 @@ fn write_wav(path: &std::path::Path, samples: &[f32]) -> Option<()> {
     for sample in samples {
         out.extend_from_slice(&sample.to_le_bytes());
     }
-    let partial: PathBuf = path.with_extension("partial");
-    std::fs::write(&partial, out).ok()?;
-    std::fs::rename(&partial, path).ok()
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let stem = path.file_stem()?.to_string_lossy();
+    let partial: PathBuf =
+        path.with_file_name(format!("{stem}.{}.{seq}.partial", std::process::id()));
+    if std::fs::write(&partial, out).is_err() {
+        let _ = std::fs::remove_file(&partial);
+        return None;
+    }
+    if std::fs::rename(&partial, path).is_err() {
+        let _ = std::fs::remove_file(&partial);
+        return None;
+    }
+    Some(())
 }
 
 /// Delete the oldest files of `folder` past `budget`.

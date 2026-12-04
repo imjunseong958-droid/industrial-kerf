@@ -876,7 +876,7 @@ def op_burst(query, params, base_prompt=""):
                 drag = 1.0 / (1.0 + 0.35 * tau)
                 x_cur = px + vx * tau * drag
                 z_cur = pz + vz * tau * drag
-                spin_scale = 1.0
+                eff_tau = tau
                 if y_cur < floor_y:
                     # First bounce approximation damped cleanly to ground rest.
                     t_hit = (vy + math.sqrt(max(0.0, vy * vy + 2.0 * gravity * max(0.0, py - floor_y)))) / gravity
@@ -884,9 +884,11 @@ def op_burst(query, params, base_prompt=""):
                     v_bounce = 0.32 * abs(vy - gravity * t_hit)
                     y_bounce = floor_y + v_bounce * post - 0.5 * gravity * post * post
                     y_cur = max(floor_y, y_bounce)
-                    spin_scale = math.exp(-1.5 * post)
+                    # Analytical integral of exponentially damped spin omega(t) = omega_0 * exp(-1.5*(t-t_hit))
+                    # so fragment rotation monotonically decelerates to rest without spinning backwards.
+                    eff_tau = t_hit + (1.0 - math.exp(-1.5 * post)) / 1.5
                 translations.append((x_cur, y_cur, z_cur))
-                rotations.append(_quat_from_euler_xyz(wx * tau * spin_scale, wy * tau * spin_scale, wz * tau * spin_scale))
+                rotations.append(_quat_from_euler_xyz(wx * eff_tau, wy * eff_tau, wz * eff_tau))
         parts.append({
             "name": f"piece_{gi}",
             "mesh": frag_mesh,

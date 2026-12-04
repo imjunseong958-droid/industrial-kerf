@@ -849,17 +849,22 @@ fn push_gain_filter(
 }
 
 fn push_pan_filter(owner: &Id, pan: &Param, local: &str, filters: &mut Vec<String>) -> Result<()> {
+    // 0 dB center-normalized cosine stereo balance law:
+    //   L(p) = min(1, sqrt(2) * cos((p+1)*pi/4)), R(p) = min(1, sqrt(2) * sin((p+1)*pi/4)), p in [-1, 1].
+    // Guarantees exact 0.000 dB unity gain at center (p = 0) across static, animated, and expression pan,
+    // eliminating the -3.01 dB jump when animating or keying pan through center.
     match pan {
-        Param::Static(Value::Number(p)) if *p != 0.0 => filters.push(format!(
-            "pan=stereo|c0={}*c0|c1={}*c1",
-            fmt((1.0 - p).min(1.0)),
-            fmt((1.0 + p).min(1.0))
-        )),
+        Param::Static(Value::Number(p)) if *p != 0.0 => {
+            let clamped = p.clamp(-1.0, 1.0);
+            let angle = (clamped + 1.0) * std::f64::consts::FRAC_PI_4;
+            let l = (std::f64::consts::SQRT_2 * angle.cos()).min(1.0);
+            let r = (std::f64::consts::SQRT_2 * angle.sin()).min(1.0);
+            filters.push(format!("pan=stereo|c0={}*c0|c1={}*c1", fmt(l), fmt(r)));
+        }
         Param::Animated(_) => {
-            // Constant-power stereo pan law: L = cos((p+1)*pi/4), R = sin((p+1)*pi/4), p in [-1, 1].
             let p = format!("clip(({}),-1,1)", expression(pan, local));
             filters.push(format!(
-                "aeval='val(0)*cos(({p}+1)*PI/4)|val(1)*sin(({p}+1)*PI/4)':c=stereo"
+                "aeval='val(0)*min(1,sqrt(2)*cos(({p}+1)*PI/4))|val(1)*min(1,sqrt(2)*sin(({p}+1)*PI/4))':c=stereo"
             ));
         }
         Param::Expr(expr) => {
@@ -871,7 +876,7 @@ fn push_pan_filter(owner: &Id, pan: &Param, local: &str, filters: &mut Vec<Strin
             })?;
             let p = format!("clip(({ff}),-1,1)");
             filters.push(format!(
-                "aeval='val(0)*cos(({p}+1)*PI/4)|val(1)*sin(({p}+1)*PI/4)':c=stereo"
+                "aeval='val(0)*min(1,sqrt(2)*cos(({p}+1)*PI/4))|val(1)*min(1,sqrt(2)*sin(({p}+1)*PI/4))':c=stereo"
             ));
         }
         _ => {}
@@ -1230,5 +1235,65 @@ mod sound_effect_tests {
             &mut noise_filters
         )
         .is_err());
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "measures real FFmpeg RMS loudness to verify unity-center pan continuity"
+    )]
+    fn static_and_animated_pan_match_unity_center_and_balance_law() {
+        let rms_db = |set_line: &str| -> Option<(f64, f64)> {
+            let clip = clip_with(set_line);
+            let mut filters = Vec::new();
+            push_pan_filter(&clip.id, &clip.props["pan"], "t", &mut filters).expect("pan lowers");
+            let af = if filters.is_empty() {
+                "aformat=channel_layouts=stereo,astats=metadata=0:reset=0".to_owned()
+            } else {
+                format!(
+                    "aformat=channel_layouts=stereo,{},astats=metadata=0:reset=0",
+                    filters.join(",")
+                )
+            };
+            let run = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-nostdin", "-f", "lavfi", "-i"])
+                .arg("sine=frequency=440:sample_rate=48000:duration=0.3")
+                .args(["-af", &af, "-f", "null", "-"])
+                .output()
+                .ok()?;
+            assert!(
+                run.status.success(),
+                "ffmpeg failed on `{af}`: {}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            let mut rms = Vec::new();
+            for line in stderr.lines() {
+                if let Some(rest) = line.split("RMS level dB:").nth(1)
+                    && let Ok(val) = rest.trim().parse::<f64>()
+                {
+                    rms.push(val);
+                }
+            }
+            // Channel 1, Channel 2, Overall -> return (L, R)
+            (rms.len() >= 2).then(|| (rms[0], rms[1]))
+        };
+
+        let Some((s0_l, s0_r)) = rms_db("      set pan=0\n") else {
+            eprintln!("skipped: ffmpeg is not on PATH");
+            return;
+        };
+        let (a0_l, a0_r) = rms_db("      set pan={0f:0 24f:0}\n").unwrap();
+        assert!(
+            (s0_l - a0_l).abs() < 0.05 && (s0_r - a0_r).abs() < 0.05,
+            "animated pan=0 must match static pan=0 unity gain: static=({s0_l:.3},{s0_r:.3}) vs anim=({a0_l:.3},{a0_r:.3})"
+        );
+
+        let (s5_l, s5_r) = rms_db("      set pan=0.5\n").unwrap();
+        let (a5_l, a5_r) = rms_db("      set pan={0f:0.5 24f:0.5}\n").unwrap();
+        assert!(
+            (s5_l - a5_l).abs() < 0.05 && (s5_r - a5_r).abs() < 0.05,
+            "animated pan=0.5 must match static pan=0.5 balance law: static=({s5_l:.3},{s5_r:.3}) vs anim=({a5_l:.3},{a5_r:.3})"
+        );
     }
 }

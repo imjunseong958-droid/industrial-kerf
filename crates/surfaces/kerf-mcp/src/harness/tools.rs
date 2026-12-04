@@ -103,8 +103,7 @@ the conversation, and make it. Then look at the take, and change one thing for t
   custom `bones` trees) with gauge-invariant `contact` (`on`/`against`) and projective `place` \
   (`box` + `groundY`) to compile a `.glb` inside the project and get a ready-to-run `edit` \
   script. Pass `fit` for 7-DoF rigid or 4D Euler-Lagrange trajectory adjoint fitting (moving-camera \
-  homography separation + interior flow automatic), `fitPose` for universal N-DoF articulated \
-  fitting (`humanoid`/`quadruped`/`arm`/custom `bones`, static or 4D animated `.glb`), `bundle` \
+  homography separation + interior flow automatic), `bundle` \
   to render a single-batch lossless `.kpb` G-buffer bundle (16-bit depth + optional untouched \
   `includeBg` + PGL(3) `cleanPlate` erasure mask, zero FFmpeg), `trackCamera` for zero-model \
   GRIC-selected SO(3)/SE(3) moving-camera tracking (`gen=camera@1` keyframes), or `preview` (in \
@@ -225,8 +224,7 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
              capsule, torus, `extrude`, `lathe`, `loft`, `heightfield`/stairs/ramps, Smooth-CSG \
              `sdf`, raw `mesh`, 17-joint `humanoid`, or universal `skeleton`: `quadruped`/`arm`/custom \
              `bones`) to a `.glb` with `contact` (`on`/`against`) and projective `place` (`box` + \
-             `groundY`). Runs 7-DoF/4D rigid `fit`, universal N-DoF articulated `fitPose` (static \
-             or animated `.glb`), zero-model GRIC SO(3)/SE(3) `trackCamera` (`gen=camera@1` \
+             `groundY`). Runs 7-DoF/4D rigid `fit`, zero-model GRIC SO(3)/SE(3) `trackCamera` (`gen=camera@1` \
              keyframes), single-batch lossless `.kpb` `bundle` (16-bit depth + `includeBg` + \
              PGL(3) `cleanPlate` erasure mask), and (in `auto` mode) sub-second `preview` via \
              `POST /v1/preview` returning inline frame(s) and telemetry.",
@@ -841,64 +839,6 @@ pub(crate) struct SynthFitInput {
     pub(crate) iterations: Option<usize>,
 }
 
-/// Reynolds-Transport N-DoF articulated pose adjoint fit request (`humanoid` default, `quadruped`,
-/// `arm`, or custom hierarchical `bones` tree).
-/// Accepts either a pre-rendered `matte` or direct raw-video `box` (+ optional `inside`/`outside`),
-/// and exports a static or 4D animated glTF 2.0 `.glb` (`Action` when `keyframes >= 2`).
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(transform = fields_unsaid)]
-pub(crate) struct SynthFitPoseInput {
-    /// Optional matte media id or project-relative matte video path (alternative to `box`).
-    pub(crate) matte: Option<String>,
-    /// Direct raw-video bounding box `[x0, y0, x1, y1]` in normalized `0..=1` coordinates.
-    #[serde(rename = "box")]
-    #[schemars(with = "Option<Vec<f64>>")]
-    pub(crate) bbox: Option<[f64; 4]>,
-    /// Optional `[x, y]` foreground seed points (`0..=1`).
-    #[serde(default)]
-    #[schemars(with = "Vec<Vec<f64>>")]
-    pub(crate) inside: Vec<[f64; 2]>,
-    /// Optional `[x, y]` background exclusion points (`0..=1`).
-    #[serde(default)]
-    #[schemars(with = "Vec<Vec<f64>>")]
-    pub(crate) outside: Vec<[f64; 2]>,
-    /// Rig template: `"humanoid"` (default), `"quadruped"` (15-joint mammal), or `"arm"` (6-DoF robot arm).
-    pub(crate) template: Option<String>,
-    /// Optional custom hierarchical bone tree (overrides `template` when non-empty). Each object: `{name, parent?, offset:[x,y,z], tip?:[dx,dy,dz], radius?, radiusEnd?, radii?:[rx,ry,rz], extras?:[{kind:"capsule"|"ellipsoid", a:[x,y,z], b?, radius?, radiusEnd?, radii?}], dof?:[{axis:"x"|"y"|"z", min?, max?}]}`.
-    #[serde(default)]
-    #[schemars(schema_with = "object_array")]
-    pub(crate) bones: Vec<Value>,
-    /// Overall rig scale factor (default `1.0`).
-    pub(crate) size: Option<f64>,
-    /// Body proportion/thickness factor (default `1.0`).
-    pub(crate) build: Option<f64>,
-    /// Project-relative output `.glb` path (default `"assets/actor_posed.glb"`).
-    pub(crate) out: Option<String>,
-    /// Clip id used in the returned `edit` script (default `"actor1"`).
-    pub(crate) clip: Option<String>,
-    /// Single-frame position to fit.
-    pub(crate) at: Option<String>,
-    /// Range start for 4D animated pose fitting.
-    pub(crate) from: Option<String>,
-    /// Range end for 4D animated pose fitting.
-    pub(crate) to: Option<String>,
-    /// Number of 4D pose keyframes across `from`–`to` (`1..=64`; `>= 2` exports animated `"Action"` `.glb`).
-    #[schemars(range(min = 1, max = 64))]
-    pub(crate) keyframes: Option<usize>,
-    /// Ground-plane Y coordinate (auto-estimated from horizon when omitted).
-    #[serde(rename = "groundY")]
-    pub(crate) ground_y: Option<f64>,
-    /// Initial pose preset (`stand`, `sit`, `crouch`, `walk`, `run`, `trot`, `gallop`, `wave`, `reach`, `fold`).
-    pub(crate) preset: Option<String>,
-    /// Initial yaw rotation in degrees around +Y.
-    #[serde(rename = "rotateY")]
-    pub(crate) rotate_y: Option<f64>,
-    /// Maximum adjoint solver iterations (`10..=140`, default `55`).
-    #[schemars(range(min = 10, max = 140))]
-    pub(crate) iterations: Option<usize>,
-}
-
 /// Single-batch multi-pass lossless G-buffer bundle export (`.kpb`: zero FFmpeg, full 16-bit depth).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1052,9 +992,6 @@ pub(crate) struct SynthInput {
     pub(crate) place: Option<SynthPlaceInput>,
     /// Run Reynolds-Transport 7-DoF rigid adjoint fitting (`x, y, z, scale, rotate_x, rotate_y, rotation`) of a `gen=mesh@1` clip against a matte or direct raw-video `box` (supports single-frame or 4D keyframed trajectories).
     pub(crate) fit: Option<SynthFitInput>,
-    /// Run Reynolds-Transport universal N-DoF articulated pose adjoint fitting (`humanoid`, `quadruped`, `arm`, or custom `bones`) against a matte or direct raw-video `box`, exporting a static or 4D animated rigged `.glb`.
-    #[serde(rename = "fitPose")]
-    pub(crate) fit_pose: Option<SynthFitPoseInput>,
     /// Render aligned multi-pass dense G-buffers (`clay`, `depth` 16-bit, `normals`, `ids`, `motion`, plus optional untouched `includeBg` and PGL(3) `cleanPlate` erasure mask) in ONE shared GPU batch to a lossless zero-FFmpeg `.kpb` bundle.
     pub(crate) bundle: Option<SynthBundleInput>,
     /// Recover Kerf `gen=camera@1` keyframes (`x`, `y`, `z`, `pan`, `tilt`, `roll`, `fov`) directly from moving-camera footage via zero-model GRIC-selected SO(3)/SE(3) visual odometry.

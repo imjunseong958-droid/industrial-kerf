@@ -232,16 +232,16 @@ impl Quat {
         let (m02, m12, m22) = (z[0], z[1], z[2]);
         let trace = m00 + m11 + m22;
         let q = if trace > 0.0 {
-            let s = (trace + 1.0).sqrt() * 2.0;
+            let s = (trace + 1.0).max(1e-18).sqrt() * 2.0;
             Self::new(0.25 * s, (m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s)
         } else if m00 > m11 && m00 > m22 {
-            let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+            let s = (1.0 + m00 - m11 - m22).max(1e-18).sqrt() * 2.0;
             Self::new((m21 - m12) / s, 0.25 * s, (m01 + m10) / s, (m02 + m20) / s)
         } else if m11 > m22 {
-            let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+            let s = (1.0 + m11 - m00 - m22).max(1e-18).sqrt() * 2.0;
             Self::new((m02 - m20) / s, (m01 + m10) / s, 0.25 * s, (m12 + m21) / s)
         } else {
-            let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+            let s = (1.0 + m22 - m00 - m11).max(1e-18).sqrt() * 2.0;
             Self::new((m10 - m01) / s, (m02 + m20) / s, (m12 + m21) / s, 0.25 * s)
         };
         q.normalized()

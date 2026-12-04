@@ -60,6 +60,8 @@ pub struct RigJoint {
     pub rotation: [f32; 4],
     /// Rest world position used to construct exact `inverseBindMatrices`.
     pub world_bind_pos: [f32; 3],
+    /// Rest world rotation quaternion `[x, y, z, w]` baked into bind-pose vertices.
+    pub world_bind_rot: [f32; 4],
 }
 
 /// One keyframe of an articulated rig animation.
@@ -1716,99 +1718,287 @@ fn smax(a: f64, b: f64, k: f64) -> f64 {
     -smin(-a, -b, k)
 }
 
-fn eval_sdf(node: &SdfNode, p: Vec3) -> f64 {
-    match node {
-        SdfNode::Box {
-            size,
-            radius,
-            pos,
-            rot,
-        } => {
-            let local = quat_inv_rot(euler_deg_to_quat(*rot), v_sub(p, *pos));
-            let q = [
-                local[0].abs() - size[0] * 0.5,
-                local[1].abs() - size[1] * 0.5,
-                local[2].abs() - size[2] * 0.5,
-            ];
-            let outside = v_len([q[0].max(0.0), q[1].max(0.0), q[2].max(0.0)]);
-            let inside = q[0].max(q[1].max(q[2])).min(0.0);
-            outside + inside - *radius
-        }
-        SdfNode::Sphere { radius, pos } => v_len(v_sub(p, *pos)) - *radius,
-        SdfNode::Cylinder {
-            radius,
-            height,
-            pos,
-            rot,
-        } => {
-            let local = quat_inv_rot(euler_deg_to_quat(*rot), v_sub(p, *pos));
-            let d = [
-                local[0].hypot(local[2]) - *radius,
-                local[1].abs() - height * 0.5,
-            ];
-            d[0].max(d[1]).min(0.0) + d[0].max(0.0).hypot(d[1].max(0.0))
-        }
-        SdfNode::Capsule { a, b, radius } => {
-            let pa = v_sub(p, *a);
-            let ba = v_sub(*b, *a);
-            let denom = v_dot(ba, ba).max(1e-12);
-            let h = (v_dot(pa, ba) / denom).clamp(0.0, 1.0);
-            v_len(v_sub(pa, v_mul(ba, h))) - *radius
-        }
-        SdfNode::Torus {
-            major_radius,
-            minor_radius,
-            pos,
-            rot,
-        } => {
-            let local = quat_inv_rot(euler_deg_to_quat(*rot), v_sub(p, *pos));
-            let q = [local[0].hypot(local[2]) - *major_radius, local[1]];
-            q[0].hypot(q[1]) - *minor_radius
-        }
-        SdfNode::Cone {
-            radius,
-            height,
-            pos,
-            rot,
-        } => {
-            let local = quat_inv_rot(euler_deg_to_quat(*rot), v_sub(p, *pos));
-            let hy = height * 0.5;
-            // Apex at +hy, circular base of `radius` at -hy
-            let q = [local[0].hypot(local[2]), local[1] - hy];
-            let tip = [*radius, -*height];
-            let t =
-                (q[0] * tip[0] + q[1] * tip[1]) / (tip[0] * tip[0] + tip[1] * tip[1]).max(1e-12);
-            let tc = t.clamp(0.0, 1.0);
-            let a = [q[0] - tip[0] * tc, q[1] - tip[1] * tc];
-            let b = [
-                q[0] - tip[0] * (q[0] / tip[0].max(1e-12)).clamp(0.0, 1.0),
-                q[1] - tip[1],
-            ];
-            let k = tip[1].signum();
-            let d = (a[0] * a[0] + a[1] * a[1]).min(b[0] * b[0] + b[1] * b[1]);
-            let s = (k * (q[0] * tip[1] - q[1] * tip[0])).max(k * (q[1] - tip[1]));
-            d.sqrt() * s.signum()
-        }
-        SdfNode::Union { children } => children
-            .iter()
-            .map(|c| eval_sdf(c, p))
-            .fold(f64::INFINITY, f64::min),
-        SdfNode::SmoothUnion { k, children } => children
-            .iter()
-            .map(|c| eval_sdf(c, p))
-            .fold(f64::INFINITY, |a, b| smin(a, b, *k)),
-        SdfNode::Subtract { base, cut } => eval_sdf(base, p).max(-eval_sdf(cut, p)),
-        SdfNode::SmoothSubtract { k, base, cut } => smax(eval_sdf(base, p), -eval_sdf(cut, p), *k),
-        SdfNode::Intersect { a, b } => eval_sdf(a, p).max(eval_sdf(b, p)),
-        SdfNode::SmoothIntersect { k, a, b } => smax(eval_sdf(a, p), eval_sdf(b, p), *k),
-    }
+enum CompiledSdf {
+    Box {
+        half_inner: Vec3,
+        radius: f64,
+        pos: Vec3,
+        q: [f64; 4],
+    },
+    Sphere {
+        radius: f64,
+        pos: Vec3,
+    },
+    Cylinder {
+        radius: f64,
+        half_h: f64,
+        pos: Vec3,
+        q: [f64; 4],
+    },
+    Capsule {
+        a: Vec3,
+        ba: Vec3,
+        inv_ba2: f64,
+        radius: f64,
+    },
+    Torus {
+        major_radius: f64,
+        minor_radius: f64,
+        pos: Vec3,
+        q: [f64; 4],
+    },
+    Cone {
+        radius: f64,
+        height: f64,
+        pos: Vec3,
+        q: [f64; 4],
+    },
+    Union(Vec<CompiledSdf>),
+    SmoothUnion {
+        k: f64,
+        children: Vec<CompiledSdf>,
+    },
+    Subtract {
+        base: Box<CompiledSdf>,
+        cut: Box<CompiledSdf>,
+    },
+    SmoothSubtract {
+        k: f64,
+        base: Box<CompiledSdf>,
+        cut: Box<CompiledSdf>,
+    },
+    Intersect {
+        a: Box<CompiledSdf>,
+        b: Box<CompiledSdf>,
+    },
+    SmoothIntersect {
+        k: f64,
+        a: Box<CompiledSdf>,
+        b: Box<CompiledSdf>,
+    },
 }
 
-fn sdf_normal(node: &SdfNode, p: Vec3, eps: f64) -> Vec3 {
-    let gx = eval_sdf(node, [p[0] + eps, p[1], p[2]]) - eval_sdf(node, [p[0] - eps, p[1], p[2]]);
-    let gy = eval_sdf(node, [p[0], p[1] + eps, p[2]]) - eval_sdf(node, [p[0], p[1] - eps, p[2]]);
-    let gz = eval_sdf(node, [p[0], p[1], p[2] + eps]) - eval_sdf(node, [p[0], p[1], p[2] - eps]);
-    v_norm([gx, gy, gz])
+impl CompiledSdf {
+    fn compile(node: &SdfNode) -> Self {
+        match node {
+            SdfNode::Box {
+                size,
+                radius,
+                pos,
+                rot,
+            } => {
+                // Clamp rounding radius to the thinnest half-extent so `size` stays the exact outer extent.
+                let min_half = 0.5 * size[0].min(size[1]).min(size[2]).max(0.0);
+                let r = (*radius).clamp(0.0, min_half);
+                let half_inner = [
+                    (size[0] * 0.5 - r).max(0.0),
+                    (size[1] * 0.5 - r).max(0.0),
+                    (size[2] * 0.5 - r).max(0.0),
+                ];
+                Self::Box {
+                    half_inner,
+                    radius: r,
+                    pos: *pos,
+                    q: euler_deg_to_quat(*rot),
+                }
+            }
+            SdfNode::Sphere { radius, pos } => Self::Sphere {
+                radius: *radius,
+                pos: *pos,
+            },
+            SdfNode::Cylinder {
+                radius,
+                height,
+                pos,
+                rot,
+            } => Self::Cylinder {
+                radius: *radius,
+                half_h: height * 0.5,
+                pos: *pos,
+                q: euler_deg_to_quat(*rot),
+            },
+            SdfNode::Capsule { a, b, radius } => {
+                let ba = v_sub(*b, *a);
+                Self::Capsule {
+                    a: *a,
+                    ba,
+                    inv_ba2: 1.0 / v_dot(ba, ba).max(1e-12),
+                    radius: *radius,
+                }
+            }
+            SdfNode::Torus {
+                major_radius,
+                minor_radius,
+                pos,
+                rot,
+            } => Self::Torus {
+                major_radius: *major_radius,
+                minor_radius: *minor_radius,
+                pos: *pos,
+                q: euler_deg_to_quat(*rot),
+            },
+            SdfNode::Cone {
+                radius,
+                height,
+                pos,
+                rot,
+            } => Self::Cone {
+                radius: *radius,
+                height: *height,
+                pos: *pos,
+                q: euler_deg_to_quat(*rot),
+            },
+            SdfNode::Union { children } => {
+                Self::Union(children.iter().map(Self::compile).collect())
+            }
+            SdfNode::SmoothUnion { k, children } => Self::SmoothUnion {
+                k: *k,
+                children: children.iter().map(Self::compile).collect(),
+            },
+            SdfNode::Subtract { base, cut } => Self::Subtract {
+                base: Box::new(Self::compile(base)),
+                cut: Box::new(Self::compile(cut)),
+            },
+            SdfNode::SmoothSubtract { k, base, cut } => Self::SmoothSubtract {
+                k: *k,
+                base: Box::new(Self::compile(base)),
+                cut: Box::new(Self::compile(cut)),
+            },
+            SdfNode::Intersect { a, b } => Self::Intersect {
+                a: Box::new(Self::compile(a)),
+                b: Box::new(Self::compile(b)),
+            },
+            SdfNode::SmoothIntersect { k, a, b } => Self::SmoothIntersect {
+                k: *k,
+                a: Box::new(Self::compile(a)),
+                b: Box::new(Self::compile(b)),
+            },
+        }
+    }
+
+    fn eval(&self, p: Vec3) -> f64 {
+        match self {
+            Self::Box {
+                half_inner,
+                radius,
+                pos,
+                q,
+            } => {
+                let local = quat_inv_rot(*q, v_sub(p, *pos));
+                let qq = [
+                    local[0].abs() - half_inner[0],
+                    local[1].abs() - half_inner[1],
+                    local[2].abs() - half_inner[2],
+                ];
+                let outside = v_len([qq[0].max(0.0), qq[1].max(0.0), qq[2].max(0.0)]);
+                let inside = qq[0].max(qq[1].max(qq[2])).min(0.0);
+                outside + inside - *radius
+            }
+            Self::Sphere { radius, pos } => v_len(v_sub(p, *pos)) - *radius,
+            Self::Cylinder {
+                radius,
+                half_h,
+                pos,
+                q,
+            } => {
+                let local = quat_inv_rot(*q, v_sub(p, *pos));
+                let d = [local[0].hypot(local[2]) - *radius, local[1].abs() - *half_h];
+                d[0].max(d[1]).min(0.0) + d[0].max(0.0).hypot(d[1].max(0.0))
+            }
+            Self::Capsule {
+                a,
+                ba,
+                inv_ba2,
+                radius,
+            } => {
+                let pa = v_sub(p, *a);
+                let h = (v_dot(pa, *ba) * *inv_ba2).clamp(0.0, 1.0);
+                v_len(v_sub(pa, v_mul(*ba, h))) - *radius
+            }
+            Self::Torus {
+                major_radius,
+                minor_radius,
+                pos,
+                q,
+            } => {
+                let local = quat_inv_rot(*q, v_sub(p, *pos));
+                let qq = [local[0].hypot(local[2]) - *major_radius, local[1]];
+                qq[0].hypot(qq[1]) - *minor_radius
+            }
+            Self::Cone {
+                radius,
+                height,
+                pos,
+                q,
+            } => {
+                let local = quat_inv_rot(*q, v_sub(p, *pos));
+                let hy = height * 0.5;
+                let qq = [local[0].hypot(local[2]), local[1] - hy];
+                let tip = [*radius, -*height];
+                let t = (qq[0] * tip[0] + qq[1] * tip[1])
+                    / (tip[0] * tip[0] + tip[1] * tip[1]).max(1e-12);
+                let tc = t.clamp(0.0, 1.0);
+                let a = [qq[0] - tip[0] * tc, qq[1] - tip[1] * tc];
+                let b = [
+                    qq[0] - tip[0] * (qq[0] / tip[0].max(1e-12)).clamp(0.0, 1.0),
+                    qq[1] - tip[1],
+                ];
+                let k = tip[1].signum();
+                let d = (a[0] * a[0] + a[1] * a[1]).min(b[0] * b[0] + b[1] * b[1]);
+                let s = (k * (qq[0] * tip[1] - qq[1] * tip[0])).max(k * (qq[1] - tip[1]));
+                d.sqrt() * s.signum()
+            }
+            Self::Union(children) => children
+                .iter()
+                .map(|c| c.eval(p))
+                .fold(f64::INFINITY, f64::min),
+            Self::SmoothUnion { k, children } => {
+                if children.is_empty() {
+                    return f64::INFINITY;
+                }
+                if *k <= 1e-9 || children.len() == 1 {
+                    return children
+                        .iter()
+                        .map(|c| c.eval(p))
+                        .fold(f64::INFINITY, f64::min);
+                }
+                if children.len() == 2 {
+                    return smin(children[0].eval(p), children[1].eval(p), *k);
+                }
+                // Strictly associative, order-independent C^inf Log-Sum-Exp smooth min with
+                // alpha = 4*ln(2)/k matching binary quadratic `smin` blend depth `k/4`.
+                let alpha = (4.0 * std::f64::consts::LN_2) / *k;
+                let mut vals = Vec::with_capacity(children.len());
+                let mut m = f64::INFINITY;
+                for c in children {
+                    let v = c.eval(p);
+                    if v < m {
+                        m = v;
+                    }
+                    vals.push(v);
+                }
+                if !m.is_finite() {
+                    return m;
+                }
+                let mut sum = 0.0;
+                for v in vals {
+                    sum += (-alpha * (v - m)).exp();
+                }
+                m - sum.ln() / alpha
+            }
+            Self::Subtract { base, cut } => base.eval(p).max(-cut.eval(p)),
+            Self::SmoothSubtract { k, base, cut } => smax(base.eval(p), -cut.eval(p), *k),
+            Self::Intersect { a, b } => a.eval(p).max(b.eval(p)),
+            Self::SmoothIntersect { k, a, b } => smax(a.eval(p), b.eval(p), *k),
+        }
+    }
+
+    fn normal(&self, p: Vec3, eps: f64) -> Vec3 {
+        let gx = self.eval([p[0] + eps, p[1], p[2]]) - self.eval([p[0] - eps, p[1], p[2]]);
+        let gy = self.eval([p[0], p[1] + eps, p[2]]) - self.eval([p[0], p[1] - eps, p[2]]);
+        let gz = self.eval([p[0], p[1], p[2] + eps]) - self.eval([p[0], p[1], p[2] - eps]);
+        v_norm([gx, gy, gz])
+    }
 }
 
 /// Kuhn 6-tetrahedra decomposition of the unit cube (consistent across shared cube faces,
@@ -1833,6 +2023,7 @@ fn gen_sdf(node: &SdfNode, bounds: [[f64; 3]; 2], resolution: usize) -> Result<M
             ));
         }
     }
+    let compiled = CompiledSdf::compile(node);
     let res = resolution.clamp(8, MAX_SDF_RES);
     let n = res + 1;
     let dx = (bmax[0] - bmin[0]) / res as f64;
@@ -1842,17 +2033,24 @@ fn gen_sdf(node: &SdfNode, bounds: [[f64; 3]; 2], resolution: usize) -> Result<M
 
     let mut field = vec![0.0f64; n * n * n];
     let idx3 = |ix: usize, iy: usize, iz: usize| (iz * n + iy) * n + ix;
-    for iz in 0..n {
-        let z = bmin[2] + iz as f64 * dz;
-        for iy in 0..n {
-            let y = bmin[1] + iy as f64 * dy;
-            for ix in 0..n {
-                let x = bmin[0] + ix as f64 * dx;
-                // Slightly perturb exact zero so vertices never sit identically on the iso-level.
-                let v = eval_sdf(node, [x, y, z]);
-                field[idx3(ix, iy, iz)] = if v.abs() < 1e-11 { 1e-11 } else { v };
-            }
-        }
+    {
+        use rayon::prelude::*;
+        field
+            .par_chunks_mut(n * n)
+            .enumerate()
+            .for_each(|(iz, slice)| {
+                let z = bmin[2] + iz as f64 * dz;
+                for iy in 0..n {
+                    let y = bmin[1] + iy as f64 * dy;
+                    let row = iy * n;
+                    for ix in 0..n {
+                        let x = bmin[0] + ix as f64 * dx;
+                        // Slightly perturb exact zero so vertices never sit identically on the iso-level.
+                        let v = compiled.eval([x, y, z]);
+                        slice[row + ix] = if v.abs() < 1e-11 { 1e-11 } else { v };
+                    }
+                }
+            });
     }
 
     let mut m = MeshBuf::new(false);
@@ -1877,15 +2075,44 @@ fn gen_sdf(node: &SdfNode, bounds: [[f64; 3]; 2], resolution: usize) -> Result<M
         }
         let va = field[ga];
         let vb = field[gb];
-        let t = (va / (va - vb)).clamp(0.0, 1.0);
+        let mut t = (va / (va - vb)).clamp(0.0, 1.0);
         let pa = pos_of(ga);
         let pb = pos_of(gb);
+        // 2-step secant/bisection root polish along the grid edge for sub-voxel iso-surface accuracy.
+        let mut t_lo = 0.0;
+        let mut t_hi = 1.0;
+        let mut f_lo = va;
+        let mut f_hi = vb;
+        for _ in 0..2 {
+            let p_mid = [
+                pa[0] + t * (pb[0] - pa[0]),
+                pa[1] + t * (pb[1] - pa[1]),
+                pa[2] + t * (pb[2] - pa[2]),
+            ];
+            let fm = compiled.eval(p_mid);
+            if fm.abs() < 1e-9 {
+                break;
+            }
+            if (fm > 0.0) == (f_lo > 0.0) {
+                t_lo = t;
+                f_lo = fm;
+            } else {
+                t_hi = t;
+                f_hi = fm;
+            }
+            let denom = f_lo - f_hi;
+            t = if denom.abs() > 1e-12 {
+                (t_lo + (t_hi - t_lo) * (f_lo / denom)).clamp(t_lo, t_hi)
+            } else {
+                0.5 * (t_lo + t_hi)
+            };
+        }
         let p = [
             pa[0] + t * (pb[0] - pa[0]),
             pa[1] + t * (pb[1] - pa[1]),
             pa[2] + t * (pb[2] - pa[2]),
         ];
-        let nrm = sdf_normal(node, p, eps);
+        let nrm = compiled.normal(p, eps);
         let id = m.push_v(p, nrm);
         edge_cache.insert(key, id);
         id
@@ -2689,6 +2916,12 @@ fn build_humanoid_rig(
                 world_bind[1] as f32,
                 world_bind[2] as f32,
             ],
+            world_bind_rot: [
+                transform.q[0] as f32,
+                transform.q[1] as f32,
+                transform.q[2] as f32,
+                transform.q[3] as f32,
+            ],
         });
     }
 
@@ -3403,6 +3636,12 @@ fn build_skeleton_rig(args: &SkeletonRigArgs<'_>) -> Result<RigBuildOutput> {
                 final_q[3] as f32,
             ],
             world_bind_pos: [wb[0] as f32, wb[1] as f32, wb[2] as f32],
+            world_bind_rot: [
+                transform.q[0] as f32,
+                transform.q[1] as f32,
+                transform.q[2] as f32,
+                transform.q[3] as f32,
+            ],
         });
     }
 
@@ -3897,6 +4136,22 @@ pub fn compile_scene(spec: &SynthSceneSpec) -> Result<CompiledScene> {
                         )));
                     }
                 }
+                if c.align_center {
+                    let (cur_lo_a, cur_hi_a) = (v_add(cur_lo, shift), v_add(cur_hi, shift));
+                    let axis = match side.as_str() {
+                        "+x" | "-x" => 0,
+                        "+y" | "-y" => 1,
+                        _ => 2,
+                    };
+                    for ax in 0..3 {
+                        if ax == axis || (ax == 1 && c.on.is_some()) {
+                            continue;
+                        }
+                        let tc = 0.5 * (t_lo[ax] + t_hi[ax]);
+                        let cc = 0.5 * (cur_lo_a[ax] + cur_hi_a[ax]);
+                        shift[ax] += tc - cc + pspec.pos[ax];
+                    }
+                }
             }
             if shift.iter().any(|&v| v.abs() > 1e-12) {
                 for p in &mut buf.positions {
@@ -4228,17 +4483,42 @@ pub fn encode_glb_with_hash(scene: &CompiledScene, synth_hash: Option<&str>) -> 
 
     if has_skin {
         let joint_indices: Vec<usize> = (0..scene.joints.len()).collect();
-        // Column-major inverse bind matrices translating world bind positions back to each joint origin.
+        // Column-major inverse bind matrices `IBM = R(world_bind_rot)^(-1) * T(-world_bind_pos)`
+        // so `M_joint * IBM == I` at bind pose even when the rig has non-identity `rot` (eliminates
+        // double-rotation of pre-transformed bind vertices).
         let ibm: Vec<[f32; 16]> = scene
             .joints
             .iter()
             .map(|j| {
                 let [x, y, z] = j.world_bind_pos;
+                let q = [
+                    f64::from(j.world_bind_rot[0]),
+                    f64::from(j.world_bind_rot[1]),
+                    f64::from(j.world_bind_rot[2]),
+                    f64::from(j.world_bind_rot[3]),
+                ];
+                // Columns of R_inv = R^T are the images of the canonical basis under `quat_inv_rot(q, ·)`.
+                let c0 = quat_inv_rot(q, [1.0, 0.0, 0.0]);
+                let c1 = quat_inv_rot(q, [0.0, 1.0, 0.0]);
+                let c2 = quat_inv_rot(q, [0.0, 0.0, 1.0]);
+                let t = quat_inv_rot(q, [-f64::from(x), -f64::from(y), -f64::from(z)]);
                 [
-                    1.0, 0.0, 0.0, 0.0, // col 0
-                    0.0, 1.0, 0.0, 0.0, // col 1
-                    0.0, 0.0, 1.0, 0.0, // col 2
-                    -x, -y, -z, 1.0, // col 3
+                    c0[0] as f32,
+                    c0[1] as f32,
+                    c0[2] as f32,
+                    0.0, // col 0
+                    c1[0] as f32,
+                    c1[1] as f32,
+                    c1[2] as f32,
+                    0.0, // col 1
+                    c2[0] as f32,
+                    c2[1] as f32,
+                    c2[2] as f32,
+                    0.0, // col 2
+                    t[0] as f32,
+                    t[1] as f32,
+                    t[2] as f32,
+                    1.0, // col 3
                 ]
             })
             .collect();
@@ -5252,6 +5532,81 @@ mod tests {
         assert_ne!(
             h1, h2,
             "changing synth parameter must produce a new content hash"
+        );
+    }
+
+    #[test]
+    fn rotated_humanoid_ibm_and_associative_smooth_union() {
+        // 1. 3-child SmoothUnion must be strictly permutation-invariant (associative Log-Sum-Exp).
+        let s_a = SdfNode::Sphere {
+            radius: 0.35,
+            pos: [-0.25, 0.0, 0.0],
+        };
+        let s_b = SdfNode::Sphere {
+            radius: 0.30,
+            pos: [0.22, 0.12, 0.0],
+        };
+        let s_c = SdfNode::Sphere {
+            radius: 0.28,
+            pos: [0.0, -0.22, 0.10],
+        };
+        let u1 = CompiledSdf::compile(&SdfNode::SmoothUnion {
+            k: 0.18,
+            children: vec![s_a.clone(), s_b.clone(), s_c.clone()],
+        });
+        let u2 = CompiledSdf::compile(&SdfNode::SmoothUnion {
+            k: 0.18,
+            children: vec![s_c, s_a, s_b],
+        });
+        for p in [
+            [0.0, 0.0, 0.0],
+            [0.15, -0.1, 0.05],
+            [-0.4, 0.3, -0.2],
+            [0.35, 0.25, 0.15],
+        ] {
+            let d1 = u1.eval(p);
+            let d2 = u2.eval(p);
+            assert!(
+                (d1 - d2).abs() < 1e-12,
+                "SmoothUnion must be associative at {p:?}: {d1} vs {d2}"
+            );
+        }
+
+        // 2. Rotated humanoid rig must produce exact inverseBindMatrices = (R_bind)^-1 * T(-p_bind)
+        //    so M_world_bind * IBM == I (no double-rotation distortion of limbs).
+        let spec: SynthSceneSpec = serde_json::from_value(json!({
+            "parts": [{
+                "name": "hero",
+                "shape": "humanoid",
+                "height": 1.75,
+                "pos": [1.2, 0.0, -0.5],
+                "rot": [0.0, 90.0, 0.0]
+            }]
+        }))
+        .expect("parse rotated humanoid spec");
+        let compiled = compile_scene(&spec).expect("compile rotated humanoid");
+        let bytes = encode_glb(&compiled).expect("encode glb");
+        let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let gltf: Value = serde_json::from_slice(&bytes[20..20 + json_len]).unwrap();
+        let bin_off = 20 + json_len + 8;
+        let bin = &bytes[bin_off..];
+        let skin = &gltf["skins"][0];
+        let ibm_acc = &gltf["accessors"][skin["inverseBindMatrices"].as_u64().unwrap() as usize];
+        let bv = &gltf["bufferViews"][ibm_acc["bufferView"].as_u64().unwrap() as usize];
+        let start = bv["byteOffset"].as_u64().unwrap_or(0) as usize
+            + ibm_acc["byteOffset"].as_u64().unwrap_or(0) as usize;
+        // Read first joint (pelvis) 4x4 column-major IBM.
+        let mut m = [0.0f32; 16];
+        for (i, slot) in m.iter_mut().enumerate() {
+            let off = start + i * 4;
+            *slot = f32::from_le_bytes(bin[off..off + 4].try_into().unwrap());
+        }
+        // Pelvis world bind rotation is Ry(+90 deg) => IBM upper-left 3x3 must be Ry(-90 deg):
+        // col 0 = (0, 0, 1), col 1 = (0, 1, 0), col 2 = (-1, 0, 0) (not identity!).
+        assert!(
+            m[0].abs() < 1e-4 && (m[2] - 1.0).abs() < 1e-4 && (m[8] + 1.0).abs() < 1e-4,
+            "rotated humanoid IBM upper-3x3 must equal R_bind^-1 = Ry(-90), got col0=({},{},{}), col2=({},{},{})",
+            m[0], m[1], m[2], m[8], m[9], m[10]
         );
     }
 }

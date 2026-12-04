@@ -1186,7 +1186,7 @@ pub fn reconstruct_clean_plate_rgb(
         let pair_homs: Vec<Option<Homography>> = (0..(n - 1))
             .into_par_iter()
             .map(|i| {
-                let bbox = if occ_hints.is_some() {
+                let bbox = if valid_occ_hints.is_some() {
                     mask_normalized_bbox(&seed_exclude[i], width, height)
                 } else {
                     static_bbox
@@ -1343,7 +1343,7 @@ pub fn reconstruct_clean_plate_rgb(
     // Build per-frame motion-residual foreground mask to capture stray appendages (tails, paws,
     // shadows) outside the 3D proxy OR moving objects when `occ_hints` is `None`.
     let r_search = (width.min(height) / 7).clamp(24, 56);
-    let search_rois: Option<Vec<Vec<bool>>> = occ_hints.map(|hints| {
+    let search_rois: Option<Vec<Vec<bool>>> = valid_occ_hints.map(|hints| {
         hints
             .par_iter()
             .map(|m| dilate_mask(m, width, height, r_search))
@@ -1362,7 +1362,7 @@ pub fn reconstruct_clean_plate_rgb(
             // When 3D `occ_hints` are present, estimate local subject RGB mean vs surrounding clean
             // background-ring RGB mean so trailing appendages (e.g. tail/paws entering pixels
             // previously covered by the torso) cannot pollute low-observation mosaic cells.
-            let fg_bg_means: Option<([f64; 3], [f64; 3])> = occ_hints.and_then(|hints| {
+            let fg_bg_means: Option<([f64; 3], [f64; 3])> = valid_occ_hints.and_then(|hints| {
                 let mut fg_s = [0.0f64; 3];
                 let mut fg_c = 0usize;
                 let mut bg_s = [0.0f64; 3];
@@ -1647,16 +1647,17 @@ pub fn reconstruct_clean_plate_rgb(
             let row = y * width;
             for x in (0..width).step_by(2) {
                 let p = row + x;
-                if !refined_fg[t][p] && !refined_fg[t + 1][p] {
-                    continue;
-                }
                 let q = h_t_to_next.apply([x as f64, y as f64]);
                 let qx = q[0].round() as isize;
                 let qy = q[1].round() as isize;
                 if qx < 0 || qy < 0 || (qx as usize) >= width || (qy as usize) >= height {
                     continue;
                 }
-                let q_off = (qy as usize * width + qx as usize) * 3;
+                let q_idx = qy as usize * width + qx as usize;
+                if !refined_fg[t][p] && !refined_fg[t + 1][q_idx] {
+                    continue;
+                }
+                let q_off = q_idx * 3;
                 let p_off = p * 3;
                 let dr = ((f64::from(frames_rgb[t][p_off]) - f64::from(frames_rgb[t + 1][q_off]))
                     .abs()

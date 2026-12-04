@@ -160,7 +160,7 @@ impl<'a> MacroCtx<'a> {
                 && existing.duration != t_dur
                 && let Some(seq) = self.current_seq()
             {
-                let end_frames = seq.rate.frames_round(t_at + t_dur - seq.start);
+                let end_frames = seq.rate.frames_round(t_at + t_dur);
                 out.push(format!("trim {clip_id} out to={end_frames}f"));
             }
             if !props.trim().is_empty() {

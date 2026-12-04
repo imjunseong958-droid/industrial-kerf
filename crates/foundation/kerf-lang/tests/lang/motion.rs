@@ -354,3 +354,42 @@ sequence s1 rate=24 size=1280x720 audio=48000
         applied.snapped
     );
 }
+
+#[test]
+fn lens_upsert_trims_correctly_on_nonzero_sequence_start() {
+    use kerf_lang::{apply_script, expand_script_for};
+    use kerf_model::Rate;
+
+    let doc = r#"kerf 1
+project name="tc_start"
+sequence s1 rate=24 start=01:00:00:00 size=1920x1080 audio=48000
+  track V1 video
+"#;
+    let base = parse_document(doc, Catalog::builtin())
+        .expect("parses")
+        .project;
+    let first = apply_script(
+        &base,
+        Catalog::builtin(),
+        "pills on=V1,V2 prefix=tc\n  24f..48f \"Hello\"\nend\n",
+    )
+    .expect("first upsert succeeds");
+
+    // Re-run with a longer duration (48f -> ends at 72f) on the same non-zero start timecode sequence:
+    // the emitted `trim ... out to=` must use 0-based sequence frames (72f), not subtract `seq.start` twice.
+    let second_script = "pills on=V1,V2 prefix=tc\n  24f..72f \"Hello\"\nend\n";
+    let expanded = expand_script_for(Some(&first.project), second_script).expect("expands");
+    assert!(
+        expanded.contains("to=72f") && !expanded.contains("to=-"),
+        "expected positive 72f trim target on non-zero seq.start, got:\n{expanded}"
+    );
+    let updated = apply_script(&first.project, Catalog::builtin(), second_script)
+        .expect("second Lens upsert applies cleanly");
+    let clip = updated.project.sequences[0]
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .find(|c| c.id.as_str() == "tc_0_txt")
+        .expect("upserted clip exists");
+    assert_eq!(Rate::FPS_24.frames_exact(clip.duration), Some(48));
+}

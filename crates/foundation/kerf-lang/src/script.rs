@@ -68,7 +68,17 @@ pub fn apply_script_expanded(
     catalog: &Catalog,
     expanded: &str,
 ) -> Result<Applied, Vec<Diagnostic>> {
-    let Lines { lines, snapped } = lines_expanded(project, catalog, &NoFacts, expanded)?;
+    apply_script_expanded_with(project, catalog, &NoFacts, expanded)
+}
+
+/// Run an already macro-expanded script, reading what analysis knows from `facts`.
+pub fn apply_script_expanded_with(
+    project: &Project,
+    catalog: &Catalog,
+    facts: &dyn Facts,
+    expanded: &str,
+) -> Result<Applied, Vec<Diagnostic>> {
+    let Lines { lines, snapped } = lines_expanded(project, catalog, facts, expanded)?;
     let ops: Vec<Op> = lines.into_iter().flat_map(|(_, ops)| ops).collect();
     let (project, report) =
         apply(project, catalog, &ops).map_err(|rejected| rejected.diagnostics)?;

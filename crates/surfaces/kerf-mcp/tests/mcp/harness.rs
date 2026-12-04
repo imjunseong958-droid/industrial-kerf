@@ -6626,7 +6626,6 @@ fn synth_reynolds_adjoint_gradient_matches_fd_and_solves_7dof_and_20dof_pose() {
         eval_reynolds_adjoint, fit_rigid_adjoint, pose_mesh_7dof, AdjointCamera, LocalMesh,
         RigidFitOptions, RigidPose7, TargetSdf,
     };
-    use kerf_engine::analysis::proxy::write_grey_masks_video;
     use kerf_engine::analysis::synth::{compile_scene, PartShape, SynthPartSpec, SynthSceneSpec};
 
     // 1. Mechanical mathematical invariant: analytical Reynolds-Transport boundary-integral gradient
@@ -6746,119 +6745,13 @@ fn synth_reynolds_adjoint_gradient_matches_fd_and_solves_7dof_and_20dof_pose() {
         fit_7.after.iou,
         fit_5.after.iou
     );
-
-    // 3. End-to-end built-in `synth` tool `fitPose` (20-DoF articulated humanoid from matte video)
-    //    and `fit` (7-DoF rigid from matte video) through real `KerfMcpRouter` + `kerfd`.
-    let dir = TempDir::new().unwrap();
-    std::fs::write(
-        dir.path().join("project.kerf"),
-        "kerf 1\nproject name=\"synth_test\"\nsequence s1 rate=24 size=640x360 audio=48000\n  track V1 video\n",
-    )
-    .unwrap();
-    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
-    let router = router_on(dir.path(), Some(&kerfd));
-
-    // Render a ground-truth waving humanoid matte via `synth` -> `Compositor(Pass::Ids)`.
-    let gt_actor = ok(
-        &router,
-        "synth",
-        json!({
-            "out": "assets/gt_wave.glb",
-            "clip": "gt_a",
-            "track": "V_gt",
-            "height": 0.60,
-            "parts": [{
-                "name": "actor",
-                "shape": "humanoid",
-                "height": 1.75,
-                "preset": "wave",
-                "pose": {
-                    "arm_upper_l": [-115.0, 0.0, 40.0],
-                    "arm_upper_r": [-145.0, 0.0, -35.0]
-                }
-            }]
-        }),
-    );
-    let gt_script = format!(
-        "{}\nset gt_a x=0.08 y=0.05 z=1.1 scale=1.1 rotate_y=-10",
-        gt_actor["synth"]["script"].as_str().unwrap()
-    );
-    let (rev0, _) = router.runtime().get_document(false).unwrap();
-    let staged = ok(&router, "edit", json!({"script": gt_script}));
-    router
-        .runtime()
-        .accept_proposal(
-            staged["proposal"].as_str().unwrap(),
-            "ui",
-            "accept-gt-actor",
-            rev0,
-        )
-        .unwrap();
-
-    let (_, doc_text) = router.runtime().get_document(false).unwrap();
-    let mut project = kerf_lang::parse_document(&doc_text, kerf_model::Catalog::builtin())
-        .unwrap()
-        .project;
-    kerf_runtime::resolve_media_paths(&mut project, dir.path());
-    let comp = kerf_compose::Compositor::new(
-        &project,
-        kerf_model::Catalog::builtin(),
-        &kerf_compose::ComposeOptions {
-            pass: kerf_compose::Pass::Ids,
-            hard_edges: true,
-            ..kerf_compose::ComposeOptions::default()
-        },
-    )
-    .unwrap();
-    let ids_fr = comp.frame(kerf_model::Time::ZERO, 0.25);
-    let mask0 = kerf_engine::analysis::proxy::BinaryMask::from_ids(&ids_fr, &[]);
-    let matte_path = dir.path().join("guides/actor_matte.mp4");
-    write_grey_masks_video(&[mask0.clone(), mask0], 16, &matte_path).unwrap();
-
-    // Call built-in `synth.fitPose` starting from neutral pose (zero ML pose model!).
-    let pose_res = ok(
-        &router,
-        "synth",
-        json!({
-            "fitPose": {
-                "matte": "guides/actor_matte.mp4",
-                "out": "assets/fitted_actor.glb",
-                "clip": "fitted1",
-                "groundY": 0.42,
-                "iterations": 55
-            }
-        }),
-    );
-    let fp = &pose_res["fitPose"];
-    let before_iou = fp["before"]["iou"].as_f64().unwrap();
-    let after_iou = fp["after"]["iou"].as_f64().unwrap();
-    assert!(
-        after_iou > before_iou + 0.08 && after_iou > 0.62,
-        "20-DoF humanoid Reynolds adjoint fit must markedly improve silhouette match (before={before_iou:.3}, after={after_iou:.3}, res={pose_res})"
-    );
-    assert!(dir.path().join("assets/fitted_actor.glb").is_file());
-    assert!(
-        fp["script"]
-            .as_str()
-            .unwrap()
-            .contains("assets/fitted_actor.glb"),
-        "{pose_res}"
-    );
-
-    // Verify the fitted `.glb` loads cleanly and renders through Kerf's compositor.
-    let apply = ok(
-        &router,
-        "edit",
-        json!({"script": fp["script"].as_str().unwrap()}),
-    );
-    assert!(apply["proposal"].as_str().is_some(), "{apply}");
 }
 
 #[test]
 fn synth_4d_direct_fit_multi_yaw_censored_crop_and_kpb_bundle() {
     use kerf_engine::analysis::adjoint_fit::{
-        fit_rigid_adjoint, gauge_init_humanoid_from_mask, pose_mesh_7dof, AdjointCamera,
-        BorderCensor, LocalMesh, RigidFitOptions, RigidPose7, TargetSdf,
+        fit_rigid_adjoint, pose_mesh_7dof, AdjointCamera, BorderCensor, LocalMesh, RigidFitOptions,
+        RigidPose7, TargetSdf,
     };
     use kerf_engine::analysis::proxy::BinaryMask;
     use kerf_engine::analysis::synth::{compile_scene, PartShape, SynthPartSpec, SynthSceneSpec};
@@ -6966,16 +6859,9 @@ fn synth_4d_direct_fit_multi_yaw_censored_crop_and_kpb_bundle() {
         censor.bottom && !censor.top,
         "expected bottom crop: {censor:?}"
     );
-    let (_, cy_crop, _, scale_crop) =
-        gauge_init_humanoid_from_mask(&cropped, &cam, 0.5, 0.55).unwrap();
-    // Cropped waist-up shot pushes full humanoid center downward (y > 0) and scales up for off-screen legs.
-    assert!(
-        cy_crop > 0.15 && scale_crop > 1.2,
-        "bottom-cropped humanoid must place legs off-screen below frame (cy={cy_crop}, scale={scale_crop})"
-    );
 
-    // 3. Built-in `synth` end-to-end: default +Z placement, per-part closed check, direct 4D
-    //    animated `fitPose` from raw video `box` (NO matte!), and single-batch `.kpb` bundle.
+    // 3. Built-in `synth` end-to-end: default +Z placement, per-part closed check, and
+    //    single-batch `.kpb` bundle.
     let dir = TempDir::new().unwrap();
     std::fs::write(
         dir.path().join("project.kerf"),
@@ -6988,7 +6874,7 @@ fn synth_4d_direct_fit_multi_yaw_censored_crop_and_kpb_bundle() {
             "      set color=#182028\n",
             "  track V_src video\n",
             "    clip actor_src gen=mesh@1 at=0f dur=9f\n",
-            "      set kind=human height=0.65 color=#e08030 x={0f:-0.12 8f:0.12} y=0.05 z=1.9\n",
+            "      set kind=box height=0.65 color=#e08030 x={0f:-0.12 8f:0.12} y=0.05 z=1.9\n",
         ),
     )
     .unwrap();
@@ -7017,32 +6903,11 @@ fn synth_4d_direct_fit_multi_yaw_censored_crop_and_kpb_bundle() {
         "default synth script without `place` must set positive +Z: {build_res}"
     );
 
-    // Direct zero-model 4D `fitPose` from raw sequence `box` (NO matte file!).
-    let fp_res = ok(
+    let edit_res = ok(
         &router,
-        "synth",
-        json!({
-            "fitPose": {
-                "box": [0.25, 0.15, 0.65, 0.88],
-                "from": "0f",
-                "to": "8f",
-                "keyframes": 3,
-                "out": "assets/actor_4d.glb",
-                "clip": "actor4d",
-                "iterations": 25
-            }
-        }),
+        "edit",
+        json!({"script": build_res["synth"]["script"].as_str().unwrap()}),
     );
-    let fp = &fp_res["fitPose"];
-    assert_eq!(fp["animated"], json!(true), "{fp_res}");
-    assert_eq!(fp["keyframes"].as_array().unwrap().len(), 3, "{fp_res}");
-    assert!(dir.path().join("assets/actor_4d.glb").is_file());
-    let script = fp["script"].as_str().unwrap();
-    assert!(
-        script.contains("animation=\"Action\"") && script.contains("x={"),
-        "4D fitPose must emit animated Action glb + keyframed curve script: {script}"
-    );
-    let edit_res = ok(&router, "edit", json!({"script": script}));
     let prop_id = edit_res["proposal"].as_str().unwrap().to_owned();
 
     // Single-pass lossless KPB1 G-buffer bundle on the proposed 4D scene.
@@ -7066,145 +6931,25 @@ fn synth_4d_direct_fit_multi_yaw_censored_crop_and_kpb_bundle() {
 }
 
 #[test]
-fn synth_universal_ndof_skeleton_adjoint_lod_and_galilean_quadruped() {
+fn synth_proxy_lod_and_skeleton_synthesis() {
     use kerf_engine::analysis::adjoint_fit::{
-        eval_reynolds_adjoint, eval_skeleton_fk_and_jac, fit_rigid_adjoint, pose_mesh_7dof,
-        skeleton_dofs_from_bones, AdjointCamera, LocalMesh, RigidFitOptions, RigidPose7, TargetSdf,
+        eval_reynolds_adjoint, fit_rigid_adjoint, pose_mesh_7dof, AdjointCamera, LocalMesh,
+        RigidFitOptions, RigidPose7, TargetSdf,
     };
     use kerf_engine::analysis::proxy::BinaryMask;
     use kerf_engine::analysis::synth::{
-        compile_scene, quadruped_template_bones, resolve_skeleton_bones, PartShape, SdfNode,
-        SkeletonBoneSpec, SynthPartSpec, SynthSceneSpec,
+        compile_scene, resolve_skeleton_bones, PartShape, SdfNode, SkeletonBoneSpec, SynthPartSpec,
+        SynthSceneSpec,
     };
 
-    // 1. Exact analytical Jacobian verification for universal N-DoF skeleton (15-joint, 26-DoF
-    //    quadruped) vs central finite differences across all 26 DoFs + positive Riemannian metric.
-    let q_bones = quadruped_template_bones(1.0, 1.0);
-    assert_eq!(q_bones.len(), 15);
-    let q_dofs = skeleton_dofs_from_bones(&q_bones);
-    assert_eq!(q_dofs.len(), 20);
-    let q_scene = compile_scene(&SynthSceneSpec {
-        parts: vec![SynthPartSpec {
-            name: "fox".to_owned(),
-            shape: PartShape::Skeleton {
-                template: Some("quadruped".to_owned()),
-                size: Some(1.0),
-                build: Some(1.0),
-                preset: None,
-                bones: Vec::new(),
-                pose: std::collections::BTreeMap::new(),
-                keyframes: Vec::new(),
-                animations: std::collections::BTreeMap::new(),
-            },
-            pos: [0.0; 3],
-            rot: [0.0; 3],
-            scale: [1.0; 3],
-            color: None,
-            parent: None,
-            bone: None,
-            hidden: false,
-            contact: None,
-            roughness: None,
-            metallic: None,
-            emissive: None,
-        }],
-        ground_base: true,
-        center_xz: true,
-    })
-    .unwrap();
-    assert_eq!(q_scene.joints.len(), 15);
-    assert!(
-        q_scene.is_closed(),
-        "quadruped skeleton mesh must be watertight"
-    );
-    let q_mesh = LocalMesh::from_compiled(&q_scene).unwrap();
     let cam = AdjointCamera::resting(160, 96, 40.0);
-    let n_params = 6 + q_dofs.len();
-    let mut gt = vec![0.0f64; n_params];
-    gt[0] = 0.05;
-    gt[1] = 0.02;
-    gt[2] = 1.9;
-    gt[3] = 1.1;
-    gt[4] = -78.0; // right-facing side profile
-    gt[6] = 10.0; // spine arch
-    gt[12] = -25.0; // tail_1 lift
-    gt[16] = -35.0; // leg_fl_upper reach
-    let (gt_w, gt_j, _) =
-        eval_skeleton_fk_and_jac(&q_scene, &q_mesh, &q_dofs, 0.45, cam.aspect(), &gt);
     let dummy = TargetSdf::from_mask(&BinaryMask {
         width: 160,
         height: 96,
         fg: vec![false; 160 * 96],
     });
-    let gt_mask =
-        eval_reynolds_adjoint(&gt_w, &gt_j, n_params, &q_mesh.triangles, &cam, &dummy).mask;
-    let target = TargetSdf::from_mask(&gt_mask);
 
-    let mut p0 = gt.clone();
-    p0[0] -= 0.08;
-    p0[4] += 10.0;
-    p0[12] += 18.0;
-    p0[16] += 22.0;
-    let (w0, j0, diag_g) =
-        eval_skeleton_fk_and_jac(&q_scene, &q_mesh, &q_dofs, 0.45, cam.aspect(), &p0);
-    for (k, &gk) in diag_g.iter().enumerate().skip(6) {
-        assert!(
-            gk > 1e-8 && gk.is_finite(),
-            "Riemannian kinetic inertia diag_g[{k}] must be strictly positive: {gk}"
-        );
-    }
-    // 1a. Exact machine-precision vertex Jacobian check against central FD across all 26 DoFs!
-    let mut max_vjac_err = 0.0f64;
-    for k in 0..n_params {
-        let eps = 1e-4;
-        let mut pp = p0.clone();
-        let mut pm = p0.clone();
-        pp[k] += eps;
-        pm[k] -= eps;
-        let (wp, _, _) =
-            eval_skeleton_fk_and_jac(&q_scene, &q_mesh, &q_dofs, 0.45, cam.aspect(), &pp);
-        let (wm, _, _) =
-            eval_skeleton_fk_and_jac(&q_scene, &q_mesh, &q_dofs, 0.45, cam.aspect(), &pm);
-        for vi in (0..w0.len()).step_by(7) {
-            let a = j0[vi * n_params + k];
-            for ax in 0..3 {
-                let fd_v = (wp[vi][ax] - wm[vi][ax]) / (2.0 * eps);
-                max_vjac_err = max_vjac_err.max((a[ax] - fd_v).abs());
-            }
-        }
-    }
-    assert!(
-        max_vjac_err < 1e-5,
-        "26-DoF kinematic-chain analytical vertex Jacobian must match central FD to <1e-5 (max_err={max_vjac_err:.3e})"
-    );
-
-    // 1b. Rasterized Reynolds-Transport boundary-integral gradient vs central FD across all 26 DoFs.
-    let ana = eval_reynolds_adjoint(&w0, &j0, n_params, &q_mesh.triangles, &cam, &target).grad;
-    let mut fd = vec![0.0f64; n_params];
-    for k in 0..n_params {
-        let eps = if k < 4 { 0.015 } else { 2.0 };
-        let mut pp = p0.clone();
-        let mut pm = p0.clone();
-        pp[k] += eps;
-        pm[k] -= eps;
-        let (wp, jp, _) =
-            eval_skeleton_fk_and_jac(&q_scene, &q_mesh, &q_dofs, 0.45, cam.aspect(), &pp);
-        let (wm, jm, _) =
-            eval_skeleton_fk_and_jac(&q_scene, &q_mesh, &q_dofs, 0.45, cam.aspect(), &pm);
-        let ep = eval_reynolds_adjoint(&wp, &jp, n_params, &q_mesh.triangles, &cam, &target).energy;
-        let em = eval_reynolds_adjoint(&wm, &jm, n_params, &q_mesh.triangles, &cam, &target).energy;
-        fd[k] = (ep - em) / (2.0 * eps);
-    }
-    let dot: f64 = ana.iter().zip(&fd).map(|(a, b)| a * b).sum();
-    let na = ana.iter().map(|a| a * a).sum::<f64>().sqrt();
-    let nb = fd.iter().map(|b| b * b).sum::<f64>().sqrt();
-    let cos = dot / (na * nb).max(1e-12);
-    assert!(
-        cos > 0.92,
-        "26-DoF universal skeleton analytical Reynolds gradient must align with FD (cos={cos:.4}, ana={ana:.5?}, fd={fd:.5?})"
-    );
-
-    // 2. Rossignac-Borrel Proxy LOD decimation preserves rigid fitting accuracy on high-poly SDF.
+    // 1. Rossignac-Borrel Proxy LOD decimation preserves rigid fitting accuracy on high-poly SDF.
     let hi_sdf = compile_scene(&SynthSceneSpec {
         parts: vec![SynthPartSpec {
             name: "hi_blob".to_owned(),
@@ -7318,8 +7063,7 @@ fn synth_universal_ndof_skeleton_adjoint_lod_and_galilean_quadruped() {
     ];
     assert!(resolve_skeleton_bones(None, 1.0, 1.0, &cyclic).is_err());
 
-    // 4. End-to-end MCP `synth` with `shape: "skeleton"` (`arm` + custom 3-bone tree) and
-    //    `fitPose` (`template: "quadruped"`, 4D rightward motion -> Galilean negative yaw!).
+    // 3. End-to-end MCP `synth` with `shape: "skeleton"` (`arm`).
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("project.kerf"),
@@ -7336,7 +7080,7 @@ fn synth_universal_ndof_skeleton_adjoint_lod_and_galilean_quadruped() {
     let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
     let router = router_on(dir.path(), Some(&kerfd));
 
-    // Compile built-in 6-joint robot arm & custom 3-bone articulated chain.
+    // Compile built-in 6-joint robot arm articulated chain.
     let arm_res = ok(
         &router,
         "synth",
@@ -7350,75 +7094,20 @@ fn synth_universal_ndof_skeleton_adjoint_lod_and_galilean_quadruped() {
     );
     assert_eq!(arm_res["synth"]["joints"], json!(6), "{arm_res}");
     assert_eq!(arm_res["synth"]["closed"], json!(true), "{arm_res}");
-
-    let quad_src = ok(
-        &router,
-        "synth",
-        json!({
-            "out": "assets/quad_src.glb",
-            "clip": "qsrc",
-            "height": 0.45,
-            "dur": "9f",
-            "parts": [
-                {"name": "fox", "shape": "skeleton", "template": "quadruped", "preset": "trot", "color": "#e07020"}
-            ]
-        }),
-    );
-    let q_setup = format!(
-        "{}\nset qsrc x={{0f:-0.30 8f:0.20}} y=0.05 z=1.9 rotate_y=-85",
-        quad_src["synth"]["script"].as_str().unwrap()
-    );
-    let ed_src = ok(&router, "edit", json!({"script": q_setup}));
-    let src_prop = ed_src["proposal"].as_str().unwrap().to_owned();
-
-    // Fit 15-joint quadruped directly from moving sequence without passing `rotateY`:
-    // Galilean Velocity-Heading Prior must disambiguate rightward motion to negative yaw (`< 0`).
-    let fp_res = ok(
-        &router,
-        "synth",
-        json!({
-            "proposal": src_prop,
-            "fitPose": {
-                "template": "quadruped",
-                "preset": "trot",
-                "box": [0.15, 0.25, 0.85, 0.80],
-                "from": "0f",
-                "to": "8f",
-                "keyframes": 3,
-                "out": "assets/quad_4d.glb",
-                "clip": "q4d",
-                "iterations": 24
-            }
-        }),
-    );
-    let fp = &fp_res["fitPose"];
-    assert_eq!(fp["animated"], json!(true), "{fp_res}");
-    assert!(dir.path().join("assets/quad_4d.glb").is_file());
-    let yaw0 = fp["rotateY"].as_f64().unwrap();
-    assert!(
-        yaw0 < -20.0 && yaw0 > -160.0,
-        "Galilean heading prior must orient rightward-moving quadruped toward +X (negative yaw), got {yaw0}"
-    );
-    assert_eq!(fp["interiorFlowActive"], json!(true), "{fp_res}");
 }
 
 #[test]
 fn synth_moving_camera_pgl3_homography_and_interior_flow_adjoint() {
     use kerf_engine::analysis::adjoint_fit::{
-        eval_skeleton_fk_and_jac, fit_rigid_adjoint_with_interior,
-        fit_skeleton_adjoint_with_interior, pose_mesh_7dof, rasterize_zbuf,
-        skeleton_dofs_from_bones, AdjointCamera, LocalMesh, RigidFitOptions, RigidPose7,
-        SkeletonInteriorFitSpec, TargetSdf,
+        fit_rigid_adjoint_with_interior, pose_mesh_7dof, rasterize_zbuf, AdjointCamera, LocalMesh,
+        RigidFitOptions, RigidPose7, TargetSdf,
     };
     use kerf_engine::analysis::homography_motion::{compute_motion_envelope, MotionBackgroundMode};
     use kerf_engine::analysis::interior_flow::{
         eval_interior_motion_adjoint, InteriorMotionPair, InteriorPrevState,
     };
     use kerf_engine::analysis::proxy::BinaryMask;
-    use kerf_engine::analysis::synth::{
-        compile_scene, BoneDofSpec, PartShape, SkeletonBoneSpec, SynthPartSpec, SynthSceneSpec,
-    };
-    use std::collections::BTreeMap;
+    use kerf_engine::analysis::synth::{compile_scene, PartShape, SynthPartSpec, SynthSceneSpec};
 
     // 1. Track 5A: PGL(3) homography stabilization collapses moving-camera border MAD while
     //    preserving the moving foreground subject (zero ML).
@@ -7757,114 +7446,6 @@ fn synth_moving_camera_pgl3_homography_and_interior_flow_adjoint() {
         "Track 7 must recover +28 deg spin, got {:.2}",
         with_int.pose.rotate_y
     );
-
-    // 3C. Self-occluding interior arm swing (`mask_iou == 1.0000`) recovery.
-    let bones = vec![
-        SkeletonBoneSpec {
-            name: "torso".to_owned(),
-            parent: None,
-            offset: [0.0, 0.50, 0.0],
-            tip: None,
-            radius: None,
-            radius_end: None,
-            radii: Some([0.48, 0.50, 0.20]),
-            extras: Vec::new(),
-            dof: Vec::new(),
-        },
-        SkeletonBoneSpec {
-            name: "arm_front".to_owned(),
-            parent: Some("torso".to_owned()),
-            offset: [0.0, -0.22, 0.24],
-            tip: Some([0.0, 0.46, 0.0]),
-            radius: Some(0.085),
-            radius_end: Some(0.075),
-            radii: None,
-            extras: Vec::new(),
-            dof: vec![BoneDofSpec {
-                axis: "z".to_owned(),
-                min: -60.0,
-                max: 60.0,
-            }],
-        },
-    ];
-    let dofs = skeleton_dofs_from_bones(&bones);
-    let rig_scene = compile_scene(&SynthSceneSpec {
-        parts: vec![SynthPartSpec {
-            name: "rig".to_owned(),
-            shape: PartShape::Skeleton {
-                template: None,
-                size: Some(1.0),
-                build: Some(1.0),
-                preset: None,
-                bones,
-                pose: BTreeMap::new(),
-                keyframes: Vec::new(),
-                animations: BTreeMap::new(),
-            },
-            pos: [0.0; 3],
-            rot: [0.0; 3],
-            scale: [1.0; 3],
-            color: None,
-            parent: None,
-            bone: None,
-            hidden: false,
-            contact: None,
-            roughness: None,
-            metallic: None,
-            emissive: None,
-        }],
-        ground_base: true,
-        center_xz: true,
-    })
-    .unwrap();
-    let rig_mesh = LocalMesh::from_compiled(&rig_scene).unwrap();
-    let sp0 = vec![0.0, 0.0, 1.4, 1.0, 0.0, 0.0, -10.0];
-    let sp1_gt = vec![0.0, 0.0, 1.4, 1.0, 0.0, 0.0, 16.0];
-    let (rw0, _, _) =
-        eval_skeleton_fk_and_jac(&rig_scene, &rig_mesh, &dofs, 0.55, cam.aspect(), &sp0);
-    let (rw1, _, _) =
-        eval_skeleton_fk_and_jac(&rig_scene, &rig_mesh, &dofs, 0.55, cam.aspect(), &sp1_gt);
-    let (rl0, rm0) = render_textured(&rig_mesh, &rw0, &cam);
-    let (rl1, rm1) = render_textured(&rig_mesh, &rw1, &cam);
-    assert!(kerf_engine::analysis::proxy::score_masks(&rm0, &rm1).iou > 0.99);
-    let rt1 = TargetSdf::from_mask(&rm1);
-    let r_pair = InteriorMotionPair::build(&rl0, &rl1, rm0.fg.clone(), 140, 100).unwrap();
-    let r_int = InteriorPrevState::build(&rw0, &rig_mesh.triangles, &cam, &r_pair, 0.18, 0.14);
-    let (sol_sil, _, _, _) = fit_skeleton_adjoint_with_interior(
-        &SkeletonInteriorFitSpec {
-            base_scene: &rig_scene,
-            local_mesh: &rig_mesh,
-            dofs: &dofs,
-            cam: &cam,
-            clip_height: 0.55,
-            target: &rt1,
-            iterations: 60,
-            interior: None,
-        },
-        sp0.clone(),
-    );
-    let (sol_int, _, _, _) = fit_skeleton_adjoint_with_interior(
-        &SkeletonInteriorFitSpec {
-            base_scene: &rig_scene,
-            local_mesh: &rig_mesh,
-            dofs: &dofs,
-            cam: &cam,
-            clip_height: 0.55,
-            target: &rt1,
-            iterations: 60,
-            interior: Some(&r_int),
-        },
-        sp0,
-    );
-    assert!(
-        sol_sil[6] < -9.0,
-        "silhouette-only cannot observe occluded limb"
-    );
-    assert!(
-        sol_int[6] > 3.0,
-        "Track 7 interior pullback must swing occluded limb past +3 deg toward +16 deg, got {:.2}",
-        sol_int[6]
-    );
 }
 
 #[test]
@@ -8163,10 +7744,7 @@ fn tool_schemas_are_openai_compatible_and_advertise_3d_4d_features() {
     let props = &synth.input_schema["properties"];
     assert_eq!(props["parts"]["type"], "array");
     assert_eq!(props["parts"]["items"]["type"], "object");
-    assert_eq!(
-        props["fitPose"]["properties"]["bones"]["items"]["type"],
-        "object"
-    );
+    assert!(props.get("fitPose").is_none());
     assert!(props["bundle"]["properties"]["cleanPlate"].is_object());
     assert!(props["trackCamera"]["properties"]["backgroundOnly"].is_object());
     assert!(props["preview"]["properties"]["still"].is_object());

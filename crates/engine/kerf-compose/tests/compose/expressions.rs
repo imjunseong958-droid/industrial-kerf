@@ -70,3 +70,65 @@ fn an_expression_stays_inside_what_its_parameter_allows() {
     let full = project("opacity=1");
     assert_eq!(frame(&over, 24).rgba, frame(&full, 24).rgba);
 }
+
+#[test]
+fn muted_audio_track_silences_audio_reactive_expression() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wav_path = dir.path().join("tone.wav");
+    // Write 1.0 s of loud 440 Hz stereo 16-bit PCM WAV at 48 kHz.
+    let rate = 48_000u32;
+    let frames_n = rate as usize;
+    let data_bytes = (frames_n * 4) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&(rate * 4).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..frames_n {
+        let s = (2.0 * std::f64::consts::PI * 440.0 * (i as f64) / f64::from(rate)).sin();
+        let pcm = (s * 28_000.0) as i16;
+        wav.extend_from_slice(&pcm.to_le_bytes());
+        wav.extend_from_slice(&pcm.to_le_bytes());
+    }
+    std::fs::write(&wav_path, wav).expect("write wav");
+
+    let build = |muted: bool| {
+        let flag = if muted { " muted=true" } else { "" };
+        let doc = format!(
+            "kerf 1\nproject name=\"mute_rx\"\n\
+             media a path=\"{}\" rate=24 dur=24f audio=2ch@48000\n\
+             sequence s1 rate=24 size=64x64 audio=48000\n\
+             \x20 track V1 video\n\
+             \x20   clip bg gen=solid@1 at=0f dur=24f\n\
+             \x20     set color=#000000\n\
+             \x20 track V2 video\n\
+             \x20   clip fg gen=solid@1 at=0f dur=24f\n\
+             \x20     set color=#ffffff opacity=(audio(A1))\n\
+             \x20 track A1 audio{flag}\n\
+             \x20   clip ac media=a src=0f at=0f dur=24f\n",
+            wav_path.display()
+        );
+        parse_document(&doc, Catalog::builtin())
+            .unwrap_or_else(|e| panic!("{e:?}"))
+            .project
+    };
+
+    let active_px = frame(&build(false), 12).rgba[0];
+    let muted_px = frame(&build(true), 12).rgba[0];
+    assert!(
+        active_px > 100,
+        "unmuted audio track must drive audio(A1) opacity, got luma={active_px}"
+    );
+    assert_eq!(
+        muted_px, 0,
+        "muted audio track must produce zero audio(A1) amplitude, got luma={muted_px}"
+    );
+}

@@ -237,38 +237,44 @@ fn fallback_dense_2d_zoom_pan(
         fov: base_fov,
     });
 
-    for k in 1..n {
-        let flow = crate::analysis::interior_flow::compute_dense_flow_pyr(
-            &lumas[k - 1],
-            &lumas[k],
-            dw,
-            dh,
-        );
-        let mut samples: Vec<(f64, f64, f64, f64)> = Vec::new();
-        for y in (4..dh.saturating_sub(4)).step_by(3) {
-            let yn = y as f64 / dh as f64;
-            for x in (4..dw.saturating_sub(4)).step_by(3) {
-                let xn = x as f64 / dw as f64;
-                if let Some([bx0, by0, bx1, by1]) = exclude_bbox
-                    && xn >= bx0
-                    && xn <= bx1
-                    && yn >= by0
-                    && yn <= by1
-                {
-                    continue;
-                }
-                let idx = y * dw + x;
-                if flow.conf[idx] < 0.12 {
-                    continue;
-                }
-                let ux = f64::from(flow.u[idx]);
-                let vy = f64::from(flow.v[idx]);
-                if ux.is_finite() && vy.is_finite() && ux.hypot(vy) < (dw as f64) * 0.25 {
-                    samples.push((x as f64 - cx, y as f64 - cy, ux, vy));
+    // Compute per-pair pyramidal dense optical flow + Huber-IRLS 2D similarity in parallel.
+    use rayon::prelude::*;
+    let deltas: Vec<(f64, f64, f64)> = (1..n)
+        .into_par_iter()
+        .map(|k| {
+            let flow = crate::analysis::interior_flow::compute_dense_flow_pyr(
+                &lumas[k - 1],
+                &lumas[k],
+                dw,
+                dh,
+            );
+            let mut samples: Vec<(f64, f64, f64, f64)> = Vec::new();
+            for y in (4..dh.saturating_sub(4)).step_by(3) {
+                let yn = y as f64 / dh as f64;
+                for x in (4..dw.saturating_sub(4)).step_by(3) {
+                    let xn = x as f64 / dw as f64;
+                    if let Some([bx0, by0, bx1, by1]) = exclude_bbox
+                        && xn >= bx0
+                        && xn <= bx1
+                        && yn >= by0
+                        && yn <= by1
+                    {
+                        continue;
+                    }
+                    let idx = y * dw + x;
+                    if flow.conf[idx] < 0.12 {
+                        continue;
+                    }
+                    let ux = f64::from(flow.u[idx]);
+                    let vy = f64::from(flow.v[idx]);
+                    if ux.is_finite() && vy.is_finite() && ux.hypot(vy) < (dw as f64) * 0.25 {
+                        samples.push((x as f64 - cx, y as f64 - cy, ux, vy));
+                    }
                 }
             }
-        }
-        if samples.len() >= 24 {
+            if samples.len() < 24 {
+                return (0.0, 0.0, 0.0);
+            }
             // 4-step Huber IRLS solving `u ≈ tx + alpha * rx`, `v ≈ ty + alpha * ry`.
             let (mut tx, mut ty, mut alpha) = (0.0f64, 0.0f64, 0.0f64);
             for _ in 0..4 {
@@ -301,12 +307,19 @@ fn fallback_dense_2d_zoom_pan(
                     ty = (b1 - a12 * alpha) / a00;
                 }
             }
-            // Background image shifting right (+tx) means camera panned left (-pan);
-            // background expanding outward (+alpha) means camera zoomed in (smaller fov).
-            cum_log_scale = (cum_log_scale + (1.0 + alpha).clamp(0.75, 1.35).ln()).clamp(-1.2, 1.2);
-            cum_pan_deg = (cum_pan_deg - (tx / f_px).atan().to_degrees()).clamp(-75.0, 75.0);
-            cum_tilt_deg = (cum_tilt_deg + (ty / f_px).atan().to_degrees()).clamp(-45.0, 45.0);
-        }
+            (tx, ty, alpha)
+        })
+        .collect();
+
+    for (idx, &(tx, ty, alpha)) in deltas.iter().enumerate() {
+        let k = idx + 1;
+        // Background image shifting right (+tx) means camera panned left (-pan);
+        // background expanding outward (+alpha) means camera zoomed in (smaller fov).
+        // Use current instantaneous focal length `f_px * scale` so zoom does not bias pan/tilt.
+        let f_cur = (f_px * cum_log_scale.exp()).max(1e-3);
+        cum_pan_deg = (cum_pan_deg - (tx / f_cur).atan().to_degrees()).clamp(-75.0, 75.0);
+        cum_tilt_deg = (cum_tilt_deg + (ty / f_cur).atan().to_degrees()).clamp(-45.0, 45.0);
+        cum_log_scale = (cum_log_scale + (1.0 + alpha).clamp(0.75, 1.35).ln()).clamp(-1.2, 1.2);
         let scale = cum_log_scale.exp();
         let fov = (2.0 * (half_tan0 / scale).atan().to_degrees()).clamp(12.0, 95.0);
         kfs.push(CameraKeyframe {

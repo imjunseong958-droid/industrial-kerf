@@ -25,7 +25,32 @@ from typing import Any
 
 _HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 _SAFE_BANK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_SAFE_EXPR_RE = re.compile(r"^\([0-9A-Za-z_+\-*/.,% \t]+(?:\([0-9A-Za-z_+\-*/.,% \t]*\)[0-9A-Za-z_+\-*/.,% \t]*)*\)$")
+_EXPR_CHARS_RE = re.compile(r"^[0-9A-Za-z_+\-*/.,%() \t]+$")
+_EXPR_ADJ_WORDS_RE = re.compile(r"[0-9A-Za-z_%]\s+[0-9A-Za-z_]")
+_EXPR_OP_OR_CALL_RE = re.compile(r"[+\-*/]|[A-Za-z_][A-Za-z0-9_]*\(")
+
+
+def _is_kerf_expr(s: str) -> bool:
+    """Return True iff `s` is a balanced Kerf math/reactive expression like `(sin(t * 3) + 1)`."""
+    if len(s) < 3 or not (s.startswith("(") and s.endswith(")")):
+        return False
+    if not _EXPR_CHARS_RE.match(s):
+        return False
+    # Verify outer parens enclose the entire string (rejects `"(a) (b)"`).
+    depth = 0
+    for idx, ch in enumerate(s):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0 or (depth == 0 and idx != len(s) - 1):
+                return False
+    if depth != 0:
+        return False
+    inner = s[1:-1].strip()
+    if not inner or _EXPR_ADJ_WORDS_RE.search(inner):
+        return False
+    return bool(_EXPR_OP_OR_CALL_RE.search(inner)) or inner.isidentifier()
 
 
 def _quote(s: str) -> str:
@@ -97,9 +122,10 @@ def _fmt_value(v: Any, rate: float = 30.0) -> str:
     s = str(v)
     if _HEX_COLOR_RE.match(s):
         return s
-    # Keep bare Kerf math expressions like `(sin(t*3)*0.2)`, but quote ordinary text with parens/quotes.
-    if s.startswith("(") and s.endswith(")") and _SAFE_EXPR_RE.match(s) and " " not in s:
-        return s
+    # Keep bare Kerf math expressions like `(sin(t*3)*0.2)` (compacting optional whitespace so
+    # `(sin(t * 3) * 0.2)` remains a single valid Kerf token without misclassifying `(hello world)`).
+    if _is_kerf_expr(s):
+        return re.sub(r"\s+", "", s)
     if (
         s
         and not s.startswith("#")
@@ -200,7 +226,7 @@ class Sequence:
         self.name = name
         self._tracks: dict[str, _Track] = {}
         self._track_order: list[str] = []
-        self._transitions: list[tuple[str, str, str, str, str, dict[str, Any]]] = []
+        self._transitions: list[tuple[str, str, str, str, str, str, str, dict[str, Any]]] = []
         self._auto_idx = 0
 
     def _next_id(self, prefix: str) -> str:
