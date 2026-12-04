@@ -1099,6 +1099,103 @@ class ProxyVfxTest(unittest.TestCase):
             x_span = max(xs) - min(xs)
             self.assertGreater(x_span, 3.5, f"expected wide slab x_span ~4.0 from extensionless glTF, got {x_span}")
 
+    def test_4d_scene_graph_as_pixels_lambda_bypass_and_checkpoint_tree(self):
+        """Verify 4D Code-as-Pixels primitives:
+        1) Unified λ velocity matches exact SDEdit at λ=0 and zero-drift FlowEdit at λ=1.
+        2) Kerf `ids` pass synthesizes per-object spatiotemporal λ(t, h, w) fields.
+        3) 0-NFE `code_only` bypass preserves crisp graphic pixels bit-identically.
+        4) TrajectoryCheckpointTree records x0_hat and forks from reentry_step saving NFE.
+        """
+        try:
+            import numpy as np
+            from PIL import Image
+        except ImportError:
+            self.skipTest("numpy/PIL not installed in this Python")
+
+        # 1) Exact SDEdit ↔ FlowEdit boundary invariants.
+        rng = np.random.default_rng(123)
+        z_src = rng.standard_normal((1, 4, 2, 8, 8)).astype(np.float32)
+        eps = rng.standard_normal((1, 4, 2, 8, 8)).astype(np.float32)
+        v_src = rng.standard_normal((1, 4, 2, 8, 8)).astype(np.float32)
+        v_tar = rng.standard_normal((1, 4, 2, 8, 8)).astype(np.float32)
+
+        v0 = wan_vace.compute_unified_lambda_velocity(v_tar, v_src, z_src, eps, 0.0)
+        self.assertLess(float(np.max(np.abs(v0 - v_tar))), 1e-6)
+
+        # At λ=1 with v_tar == v_src (identical source/target), velocity collapses identically to eps - z_src.
+        v1_id = wan_vace.compute_unified_lambda_velocity(v_src, v_src, z_src, eps, 1.0)
+        self.assertLess(float(np.max(np.abs(v1_id - (eps - z_src)))), 1e-6)
+
+        # 2) Per-ID spatiotemporal λ(t, h, w) field from Kerf `guide_ids`.
+        id_arr = np.zeros((16, 16, 3), dtype=np.uint8)
+        id_arr[:, :8] = [224, 64, 64]   # #e04040 character (preserve=0.92)
+        id_arr[:, 8:] = [64, 160, 224]  # #40a0e0 edited prop (redraw=0.10)
+        ids_frames = [Image.fromarray(id_arr, mode="RGB") for _ in range(4)]
+        lam_field = wan_vace.build_id_lambda_field(
+            ids_frames,
+            "#e04040=0.92,#40a0e0=0.10",
+            default_lambda=0.5,
+            t_lat=2,
+            h_lat=8,
+            w_lat=8,
+        )
+        self.assertEqual(lam_field.shape, (1, 1, 2, 8, 8))
+        self.assertAlmostEqual(float(lam_field[0, 0, 0, 4, 1]), 0.92, places=4)
+        self.assertAlmostEqual(float(lam_field[0, 0, 0, 4, 6]), 0.10, places=4)
+
+        v_spatial = wan_vace.compute_unified_lambda_velocity(v_tar, v_src, z_src, eps, lam_field)
+        # Left half stays near FlowEdit; right half stays near SDEdit.
+        v_fe = v_tar - v_src + (eps - z_src)
+        err_left_fe = float(np.mean(np.abs(v_spatial[:, :, :, :, :4] - v_fe[:, :, :, :, :4])))
+        err_left_sd = float(np.mean(np.abs(v_spatial[:, :, :, :, :4] - v_tar[:, :, :, :, :4])))
+        self.assertLess(err_left_fe, err_left_sd * 0.25)
+        err_right_sd = float(np.mean(np.abs(v_spatial[:, :, :, :, 4:] - v_tar[:, :, :, :, 4:])))
+        err_right_fe = float(np.mean(np.abs(v_spatial[:, :, :, :, 4:] - v_fe[:, :, :, :, 4:])))
+        self.assertLess(err_right_sd, err_right_fe * 0.25)
+
+        # 3) 0-NFE exact pixel bypass.
+        neural = np.full((2, 16, 16, 3), 0.2, dtype=np.float32)
+        draft = np.full((2, 16, 16, 3), 0.9, dtype=np.float32)
+        mask = np.zeros((2, 16, 16), dtype=np.float32)
+        mask[:, 4:12, 4:12] = 1.0
+        comp = wan_vace.apply_code_only_bypass(neural, draft, mask)
+        self.assertAlmostEqual(float(comp[0, 8, 8, 0]), 0.9, places=5)
+        self.assertAlmostEqual(float(comp[0, 0, 0, 0]), 0.2, places=5)
+        pure = wan_vace.apply_code_only_bypass(neural, draft, None)
+        self.assertLess(float(np.max(np.abs(pure - draft))), 1e-6)
+
+        # 4) TrajectoryCheckpointTree recording and masked latent fork.
+        tree = wan_vace.TrajectoryCheckpointTree(max_branches=4, max_steps_per_branch=4)
+        x_t = (1.0 - 0.5) * z_src + 0.5 * eps
+        v_true = eps - z_src
+        tree.record("shot_a", step_idx=12, sigma=0.5, x_t=x_t, v_t=v_true)
+        self.assertEqual(tree.list_steps("shot_a"), [12])
+        ckpt = tree.get("shot_a", 15)  # falls back to nearest <= 15 (step 12)
+        self.assertIsNotNone(ckpt)
+        self.assertLess(float(np.max(np.abs(ckpt["x0_hat"] - z_src))), 1e-5)
+
+        edited = z_src + 2.0
+        edit_mask = np.zeros((1, 1, 2, 8, 8), dtype=np.float32)
+        edit_mask[:, :, :, :, 4:] = 1.0
+        forked_lat, sigma_re, saved = tree.fork_latent("shot_a", 12, edited, eps, mask_lat=edit_mask)
+        self.assertEqual(saved, 12)
+        self.assertAlmostEqual(sigma_re, 0.5, places=5)
+        # Untouched left half equals exact original x_t; edited right half shifted by (1 - sigma) * 2.0 = +1.0.
+        self.assertLess(float(np.max(np.abs(forked_lat[:, :, :, :, :4] - x_t[:, :, :, :, :4]))), 1e-5)
+        self.assertAlmostEqual(float(np.mean(forked_lat[:, :, :, :, 4:] - x_t[:, :, :, :, 4:])), 1.0, places=5)
+
+        # 5) SPEC & solar_renderer payload wiring.
+        for key in ("edit_lambda", "region_lambdas", "checkpoint_steps", "fork_branch", "reentry_step", "code_only"):
+            self.assertIn(key, wan_vace.SPEC["more"])
+            self.assertIn(key, solar_renderer.SPEC["more"])
+        payload = solar_renderer.build_payload(
+            {"prompt": "test", "more": {"edit_lambda": 0.75, "region_lambdas": "#e04040=0.9", "code_only": "true"}},
+            "/tmp/out.mp4",
+        )
+        self.assertAlmostEqual(payload["edit_lambda"], 0.75)
+        self.assertEqual(payload["region_lambdas"], "#e04040=0.9")
+        self.assertTrue(payload["code_only"])
+
 
 if __name__ == "__main__":
     unittest.main()

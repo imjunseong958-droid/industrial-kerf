@@ -650,6 +650,41 @@ pub fn euler_deg_to_quat(deg: [f64; 3]) -> [f64; 4] {
     }
 }
 
+/// Exact inverse of [`euler_deg_to_quat`] (extrinsic XYZ / intrinsic ZYX) in degrees.
+pub(crate) fn quat_to_euler_deg(q: [f64; 4]) -> [f64; 3] {
+    let [x, y, z, w] = q;
+    let rx = (2.0 * (w * x + y * z)).atan2(1.0 - 2.0 * (x * x + y * y));
+    let ry = (2.0 * (w * y - z * x)).clamp(-1.0, 1.0).asin();
+    let rz = (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z));
+    [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()]
+}
+
+/// Principal Lie-algebra logarithm $\log: SO(3) \to \mathfrak{so}(3)$ (axis-angle vector in radians).
+fn quat_log_so3(q: [f64; 4]) -> [f64; 3] {
+    let sign = if q[3] < 0.0 { -1.0 } else { 1.0 };
+    let (x, y, z, w) = (
+        q[0] * sign,
+        q[1] * sign,
+        q[2] * sign,
+        (q[3] * sign).clamp(0.0, 1.0),
+    );
+    let v_norm = (x * x + y * y + z * z).sqrt();
+    if v_norm < 1e-9 {
+        return [2.0 * x, 2.0 * y, 2.0 * z];
+    }
+    let scale = 2.0 * v_norm.atan2(w) / v_norm;
+    [x * scale, y * scale, z * scale]
+}
+
+/// Lie-algebra exponential map $\exp: \mathfrak{so}(3) \to SO(3)$ returning a unit quaternion.
+fn quat_exp_so3(omega: [f64; 3]) -> [f64; 4] {
+    let theta = (omega[0] * omega[0] + omega[1] * omega[1] + omega[2] * omega[2]).sqrt();
+    let half = 0.5 * theta;
+    let (s, c) = half.sin_cos();
+    let k = if theta > 1e-9 { s / theta } else { 0.5 };
+    [omega[0] * k, omega[1] * k, omega[2] * k, c]
+}
+
 fn quat_rot(q: [f64; 4], v: Vec3) -> Vec3 {
     let [qx, qy, qz, qw] = q;
     let tx = 2.0 * (qy * v[2] - qz * v[1]);
@@ -1972,7 +2007,97 @@ pub const HUMANOID_JOINTS: [&str; 17] = [
     "foot_r",
 ];
 
-fn humanoid_preset_pose(name: &str) -> BTreeMap<String, [f64; 3]> {
+/// Every semantic humanoid pose supported by `pose=` / `preset=` in `Step::Synth`.
+pub(crate) const KNOWN_HUMANOID_POSES: &[&str] = &[
+    "stand",
+    "relaxed",
+    "peace",
+    "hands_on_hips",
+    "sit_chair",
+    "cheer",
+    "arms_crossed",
+    "shy",
+    "fidget",
+    "think",
+    "present",
+    "welcome",
+    "bow",
+    "salute",
+    "victory",
+    "jump",
+    "sit",
+    "sitting",
+    "crouch",
+    "squat",
+    "wave",
+    "reach",
+    "point",
+    "walk",
+    "run",
+    "tpose",
+];
+
+/// Validate a semantic pose name or Lie-algebra blend expression (`peace+bow:0.3`),
+/// returning a `did you mean` suggestion on unknown pose identifiers.
+pub(crate) fn validate_humanoid_pose_expr(expr: &str) -> std::result::Result<(), String> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Err("empty pose name".to_owned());
+    }
+    for term in trimmed.split('+') {
+        let term = term.trim();
+        if term.is_empty() {
+            continue;
+        }
+        let (name, weight_opt) = match term.split_once(':') {
+            Some((n, w)) => (n.trim(), Some(w.trim())),
+            None => (term, None),
+        };
+        if let Some(w_str) = weight_opt {
+            let w: f64 = w_str
+                .parse()
+                .map_err(|_| format!("invalid pose blend weight `{w_str}` in `{expr}`"))?;
+            if !w.is_finite() || !(0.0..=2.0).contains(&w) {
+                return Err(format!(
+                    "pose blend weight `{w}` out of range 0..2 in `{expr}`"
+                ));
+            }
+        }
+        let low = name.to_ascii_lowercase();
+        if !KNOWN_HUMANOID_POSES.contains(&low.as_str()) {
+            let hint =
+                kerf_model::catalog::suggest_param(&low, KNOWN_HUMANOID_POSES.iter().copied())
+                    .map(|s| format!("; did you mean `{s}`?"))
+                    .unwrap_or_default();
+            return Err(format!(
+                "unknown humanoid pose `{name}`{hint} (known: {})",
+                KNOWN_HUMANOID_POSES.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Optional default root offset for grounded semantic poses such as `sit_chair`.
+pub(crate) fn humanoid_preset_root_offset(expr: &str) -> Option<[f64; 3]> {
+    let primary = expr
+        .split('+')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match primary.as_str() {
+        "sit_chair" => Some([0.0, -0.22, 0.0]),
+        "crouch" | "squat" => Some([0.0, -0.28, 0.0]),
+        "jump" => Some([0.0, 0.24, 0.0]),
+        _ => None,
+    }
+}
+
+fn single_humanoid_preset_pose(name: &str) -> BTreeMap<String, [f64; 3]> {
     let mut p = BTreeMap::new();
     match name.trim().to_ascii_lowercase().as_str() {
         "sit" | "sitting" => {
@@ -1984,6 +2109,115 @@ fn humanoid_preset_pose(name: &str) -> BTreeMap<String, [f64; 3]> {
             p.insert("arm_upper_r".into(), [-25.0, 0.0, -12.0]);
             p.insert("arm_lower_l".into(), [-55.0, 0.0, 0.0]);
             p.insert("arm_lower_r".into(), [-55.0, 0.0, 0.0]);
+        }
+        "sit_chair" => {
+            p.insert("spine".into(), [4.0, 0.0, 0.0]);
+            p.insert("leg_upper_l".into(), [-86.0, 0.0, 3.0]);
+            p.insert("leg_upper_r".into(), [-86.0, 0.0, -3.0]);
+            p.insert("leg_lower_l".into(), [86.0, 0.0, 0.0]);
+            p.insert("leg_lower_r".into(), [86.0, 0.0, 0.0]);
+            p.insert("arm_upper_l".into(), [-22.0, 0.0, 10.0]);
+            p.insert("arm_upper_r".into(), [-22.0, 0.0, -10.0]);
+            p.insert("arm_lower_l".into(), [-48.0, 0.0, -10.0]);
+            p.insert("arm_lower_r".into(), [-48.0, 0.0, 10.0]);
+        }
+        "peace" => {
+            p.insert("spine".into(), [0.0, -6.0, 3.0]);
+            p.insert("head".into(), [-4.0, 8.0, -8.0]);
+            // Right arm raised up & slightly out (`rx < -90` flips Z sign), forearm angled gracefully.
+            p.insert("arm_upper_r".into(), [-122.0, 0.0, -24.0]);
+            p.insert("arm_lower_r".into(), [-46.0, 0.0, 18.0]);
+            // Left arm relaxed slightly out to hip (`-Z` abducts hanging left arm outward).
+            p.insert("arm_upper_l".into(), [6.0, 0.0, -22.0]);
+            p.insert("arm_lower_l".into(), [-30.0, 0.0, 26.0]);
+        }
+        "hands_on_hips" => {
+            p.insert("chest".into(), [-4.0, 0.0, 0.0]);
+            p.insert("head".into(), [-3.0, 0.0, 4.0]);
+            // Hanging arms: `-Z` abducts left upper arm outward, `+Z` bends left forearm back to hip;
+            // mirrored symmetrically (`+Z` out, `-Z` in) on the right arm.
+            p.insert("arm_upper_l".into(), [8.0, 0.0, -44.0]);
+            p.insert("arm_lower_l".into(), [-24.0, 0.0, 68.0]);
+            p.insert("arm_upper_r".into(), [8.0, 0.0, 44.0]);
+            p.insert("arm_lower_r".into(), [-24.0, 0.0, -68.0]);
+            p.insert("leg_upper_l".into(), [0.0, 0.0, -5.0]);
+            p.insert("leg_upper_r".into(), [0.0, 0.0, 5.0]);
+        }
+        "cheer" => {
+            p.insert("spine".into(), [-8.0, 0.0, 0.0]);
+            p.insert("head".into(), [-8.0, 0.0, 0.0]);
+            p.insert("arm_upper_l".into(), [-148.0, 0.0, 28.0]);
+            p.insert("arm_lower_l".into(), [-24.0, 0.0, -10.0]);
+            p.insert("arm_upper_r".into(), [-148.0, 0.0, -28.0]);
+            p.insert("arm_lower_r".into(), [-24.0, 0.0, 10.0]);
+        }
+        "arms_crossed" => {
+            p.insert("spine".into(), [2.0, 6.0, 0.0]);
+            p.insert("head".into(), [0.0, -6.0, 3.0]);
+            p.insert("arm_upper_l".into(), [-36.0, 0.0, -14.0]);
+            p.insert("arm_lower_l".into(), [-64.0, 0.0, 62.0]);
+            p.insert("arm_upper_r".into(), [-32.0, 0.0, 14.0]);
+            p.insert("arm_lower_r".into(), [-68.0, 0.0, -62.0]);
+        }
+        "shy" | "fidget" => {
+            p.insert("spine".into(), [6.0, 0.0, -3.0]);
+            p.insert("head".into(), [8.0, -10.0, 10.0]);
+            p.insert("arm_upper_l".into(), [-32.0, 0.0, -8.0]);
+            p.insert("arm_lower_l".into(), [-64.0, 0.0, 38.0]);
+            p.insert("arm_upper_r".into(), [-32.0, 0.0, 8.0]);
+            p.insert("arm_lower_r".into(), [-64.0, 0.0, -38.0]);
+            p.insert("leg_upper_l".into(), [0.0, 6.0, 2.0]);
+            p.insert("leg_upper_r".into(), [0.0, -6.0, -2.0]);
+        }
+        "think" => {
+            p.insert("head".into(), [6.0, -8.0, 8.0]);
+            p.insert("arm_upper_l".into(), [-30.0, 0.0, -12.0]);
+            p.insert("arm_lower_l".into(), [-60.0, 0.0, 56.0]);
+            p.insert("arm_upper_r".into(), [-58.0, 0.0, 12.0]);
+            p.insert("arm_lower_r".into(), [-96.0, 0.0, -28.0]);
+        }
+        "present" | "welcome" => {
+            p.insert("spine".into(), [-4.0, 0.0, 0.0]);
+            p.insert("head".into(), [-3.0, 0.0, 3.0]);
+            p.insert("arm_upper_l".into(), [-42.0, 0.0, -36.0]);
+            p.insert("arm_lower_l".into(), [-28.0, 0.0, -10.0]);
+            p.insert("arm_upper_r".into(), [-42.0, 0.0, 36.0]);
+            p.insert("arm_lower_r".into(), [-28.0, 0.0, 10.0]);
+        }
+        "bow" => {
+            p.insert("spine".into(), [32.0, 0.0, 0.0]);
+            p.insert("chest".into(), [16.0, 0.0, 0.0]);
+            p.insert("head".into(), [14.0, 0.0, 0.0]);
+            p.insert("arm_upper_l".into(), [16.0, 0.0, 6.0]);
+            p.insert("arm_upper_r".into(), [16.0, 0.0, -6.0]);
+            p.insert("arm_lower_l".into(), [-10.0, 0.0, 0.0]);
+            p.insert("arm_lower_r".into(), [-10.0, 0.0, 0.0]);
+        }
+        "salute" => {
+            p.insert("chest".into(), [-4.0, 0.0, 0.0]);
+            p.insert("arm_upper_r".into(), [-92.0, 0.0, -48.0]);
+            p.insert("arm_lower_r".into(), [-108.0, 0.0, 34.0]);
+            p.insert("arm_upper_l".into(), [4.0, 0.0, 6.0]);
+            p.insert("arm_lower_l".into(), [-10.0, 0.0, 0.0]);
+        }
+        "victory" => {
+            p.insert("spine".into(), [-6.0, -8.0, 4.0]);
+            p.insert("head".into(), [-6.0, 6.0, -6.0]);
+            p.insert("arm_upper_r".into(), [-156.0, 0.0, -18.0]);
+            p.insert("arm_lower_r".into(), [-16.0, 0.0, 0.0]);
+            p.insert("arm_upper_l".into(), [12.0, 0.0, 44.0]);
+            p.insert("arm_lower_l".into(), [-52.0, 0.0, -54.0]);
+        }
+        "jump" => {
+            p.insert("spine".into(), [-8.0, 0.0, 0.0]);
+            p.insert("arm_upper_l".into(), [-128.0, 0.0, 42.0]);
+            p.insert("arm_lower_l".into(), [-32.0, 0.0, 0.0]);
+            p.insert("arm_upper_r".into(), [-128.0, 0.0, -42.0]);
+            p.insert("arm_lower_r".into(), [-32.0, 0.0, 0.0]);
+            p.insert("leg_upper_l".into(), [-54.0, 0.0, 10.0]);
+            p.insert("leg_lower_l".into(), [76.0, 0.0, 0.0]);
+            p.insert("leg_upper_r".into(), [-34.0, 0.0, -10.0]);
+            p.insert("leg_lower_r".into(), [58.0, 0.0, 0.0]);
         }
         "crouch" | "squat" => {
             p.insert("spine".into(), [20.0, 0.0, 0.0]);
@@ -2044,6 +2278,55 @@ fn humanoid_preset_pose(name: &str) -> BTreeMap<String, [f64; 3]> {
         }
     }
     p
+}
+
+/// Resolve a semantic pose name or Lie-algebra tangent blend expression (`peace+bow:0.3`,
+/// `cheer:0.6+hands_on_hips:0.4`) into per-joint Euler angles in degrees.
+pub(crate) fn humanoid_preset_pose(spec: &str) -> BTreeMap<String, [f64; 3]> {
+    if !spec.contains('+') && !spec.contains(':') {
+        return single_humanoid_preset_pose(spec);
+    }
+    let mut terms: Vec<(BTreeMap<String, [f64; 3]>, f64)> = Vec::new();
+    for raw in spec.split('+') {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let (name, weight) = match raw.split_once(':') {
+            Some((n, w)) => (
+                n.trim(),
+                w.trim().parse::<f64>().unwrap_or(1.0).clamp(0.0, 2.0),
+            ),
+            None => (raw, 1.0),
+        };
+        terms.push((single_humanoid_preset_pose(name), weight));
+    }
+    if terms.is_empty() {
+        return single_humanoid_preset_pose("stand");
+    }
+    // Blend in the Lie algebra $\mathfrak{so}(3)$ so arbitrary pose combinations stay gimbal-free.
+    let mut out = BTreeMap::new();
+    for joint in HUMANOID_JOINTS {
+        let mut omega = [0.0_f64; 3];
+        let mut touched = false;
+        let mut w_sum = 0.0_f64;
+        for (pose, w) in &terms {
+            if let Some(&deg) = pose.get(joint) {
+                let log_q = quat_log_so3(euler_deg_to_quat(deg));
+                omega[0] += w * log_q[0];
+                omega[1] += w * log_q[1];
+                omega[2] += w * log_q[2];
+                w_sum += *w;
+                touched = true;
+            }
+        }
+        if touched {
+            let norm = if w_sum > 1.0 { 1.0 / w_sum } else { 1.0 };
+            let q = quat_exp_so3([omega[0] * norm, omega[1] * norm, omega[2] * norm]);
+            out.insert(joint.to_owned(), quat_to_euler_deg(q));
+        }
+    }
+    out
 }
 
 /// Append a smooth tapered capsule segment between `p0` and `p1` skinned rigidly to `joint_idx`.

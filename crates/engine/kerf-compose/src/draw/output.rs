@@ -903,7 +903,7 @@ impl Drawing {
         } = &clip.source
         {
             let inner = &self.sequences[*nested];
-            let shown = map.nested(time, inner.rate);
+            let shown = map.nested_clamped(time, inner.rate, inner.duration);
             self.hash_sequence_of(hash, *nested, shown, angle.as_ref())?;
         }
         Some(())

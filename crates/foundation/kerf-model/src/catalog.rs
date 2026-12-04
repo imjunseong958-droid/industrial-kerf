@@ -1609,7 +1609,13 @@ fn builtin_catalog() -> Catalog {
             P::text("look_at", "").doc(
                 "Clip id in depth to aim the camera at; `pan`, `tilt`, and `roll` offset from that line of sight.",
             ),
-        ),
+        )
+        .param(P::choice(
+            "framing",
+            &["none", "ecu", "closeup", "mcu", "medium", "full", "wide"],
+        ))
+        .param(P::number("headroom", 0.10).range(0.0, 0.45))
+        .param(P::number("frame_x", 0.0).range(-0.45, 0.45)),
         FxDef::new(
             "light",
             FxKind::Generator,
@@ -1764,6 +1770,104 @@ pub fn nearest<'a>(wanted: &str, names: impl IntoIterator<Item = &'a str>) -> Op
         .filter(|(edits, _)| *edits <= most)
         .min()
         .map(|(_, name)| name)
+}
+
+/// Suggest the closest parameter/property/keyword name from `names` for a hallucinated or
+/// misspelled `wanted` identifier.
+///
+/// Combines Levenshtein edit distance with `snake_case` token-prefix overlap and common domain
+/// synonyms (`fill_to` -> `fill_2`, `fill_gap` -> `fill_cell`, `dot_radius` -> `fill_line`).
+pub fn suggest_param<'a>(
+    wanted: &str,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let candidates: Vec<&'a str> = names.into_iter().collect();
+    if candidates.is_empty() || wanted.trim().is_empty() {
+        return None;
+    }
+    let w_low = wanted.trim().to_ascii_lowercase();
+    if let Some(&exact) = candidates.iter().find(|n| n.eq_ignore_ascii_case(&w_low)) {
+        return Some(exact);
+    }
+    let w_tokens: Vec<&str> = w_low
+        .split(['_', '-', '.'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let synonym_match = |a: &str, b: &str| -> bool {
+        const GROUPS: &[&[&str]] = &[
+            &["to", "2", "end", "second", "alt", "b"],
+            &["from", "1", "start", "first", "a"],
+            &["gap", "cell", "spacing", "step", "pitch", "grid", "tile"],
+            &["line", "radius", "dot", "stroke", "thickness", "motif", "r"],
+            &["fill", "bg", "background", "color"],
+            &["rot", "rotation", "angle"],
+            &["pos", "position", "offset"],
+            &["dur", "duration", "len", "length"],
+            &["alpha", "opacity"],
+            &["size", "scale", "height", "width"],
+            &["target", "look", "aim", "focus"],
+            &["pose", "preset", "stance", "posture"],
+            &["frame", "framing", "shot"],
+        ];
+        GROUPS
+            .iter()
+            .any(|group| group.contains(&a) && group.contains(&b))
+    };
+
+    let mut best: Option<(i32, usize, &'a str)> = None;
+    for &cand in &candidates {
+        let c_low = cand.to_ascii_lowercase();
+        let edits = edits_between(&w_low, &c_low);
+        let max_edits = (w_low.chars().count().max(c_low.chars().count()) / 2).clamp(2, 4);
+        let c_tokens: Vec<&str> = c_low
+            .split(['_', '-', '.'])
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        // Higher score = better match.
+        let mut score: i32 = 0;
+        if edits <= (w_low.chars().count() / 3).clamp(1, 3) {
+            score += 40 - (edits as i32) * 10;
+        } else if edits <= max_edits {
+            score += 20 - (edits as i32) * 4;
+        }
+        // Shared leading token (e.g. `fill_` in `fill_gap` vs `fill_cell`).
+        if !w_tokens.is_empty() && !c_tokens.is_empty() && w_tokens[0] == c_tokens[0] {
+            score += 22;
+        }
+        // Exact token overlaps and domain synonym overlaps across tokens.
+        let mut matched_tokens = 0usize;
+        for wt in &w_tokens {
+            if c_tokens.contains(wt) {
+                score += 14;
+                matched_tokens += 1;
+            } else if c_tokens.iter().any(|ct| synonym_match(wt, ct)) {
+                score += 24;
+                matched_tokens += 1;
+            } else if c_tokens
+                .iter()
+                .any(|ct| edits_between(wt, ct) <= 1 && wt.len().min(ct.len()) >= 2)
+            {
+                score += 12;
+                matched_tokens += 1;
+            }
+        }
+        if matched_tokens == w_tokens.len() && w_tokens.len() == c_tokens.len() {
+            score += 20;
+        }
+        // Substring bonus for abbreviations like `opac` -> `opacity` (user typed a prefix of candidate).
+        if w_low.len() >= 3 && c_low.starts_with(&w_low) {
+            score += 18;
+        }
+        // Minimum threshold prevents unrelated suggestions.
+        if score >= 24 {
+            let key = (score, usize::MAX - edits, cand);
+            if best.is_none_or(|b| key.0 > b.0 || (key.0 == b.0 && key.1 > b.1)) {
+                best = Some(key);
+            }
+        }
+    }
+    best.map(|(_, _, cand)| cand)
 }
 
 /// How many letters to change, add, or take away to make one word the other, whatever their case.

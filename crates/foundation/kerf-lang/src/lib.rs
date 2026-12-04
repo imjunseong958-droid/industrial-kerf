@@ -30,7 +30,7 @@ pub use forward::{bring_forward, Forwarded};
 pub use making::print_step;
 pub use reference::{fx_reference, property_reference, reference};
 pub use script::{
-    apply_script, apply_script_with, print_op, print_ops, sequence_position, Applied,
+    apply_script, apply_script_with, expand_script, print_op, print_ops, sequence_position, Applied,
 };
 pub use sound::{EdgeSound, Heard, Sound};
 pub use text::{parse_fx_ref, Clock};

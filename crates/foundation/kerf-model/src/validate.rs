@@ -798,11 +798,22 @@ impl Validator<'_> {
                 }
                 for (name, param) in &clip.props {
                     match self.catalog.prop(domain, name) {
-                        None => self.error(
-                            "param.unknown",
-                            id,
-                            format!("clip `{id}` has no {} property `{name}`", domain.name()),
-                        ),
+                        None => {
+                            let hint = crate::catalog::suggest_param(
+                                name,
+                                self.catalog.props(domain).iter().map(|d| d.name.as_str()),
+                            )
+                            .map(|s| format!("; did you mean `{s}`?"))
+                            .unwrap_or_default();
+                            self.error(
+                                "param.unknown",
+                                id,
+                                format!(
+                                    "clip `{id}` has no {} property `{name}`{hint}",
+                                    domain.name()
+                                ),
+                            );
+                        }
                         Some(def) => {
                             if let Err(message) = def.check(param) {
                                 self.error("param.invalid", id, format!("clip `{id}`: {message}"));
@@ -810,6 +821,7 @@ impl Validator<'_> {
                         }
                     }
                 }
+                self.semantic_clip_warnings(clip);
                 for effect in &clip.effects {
                     self.fx_params(
                         id,
@@ -931,17 +943,147 @@ impl Validator<'_> {
         }
         for (name, param) in params {
             match def.find(name) {
-                None => self.error(
-                    "param.unknown",
-                    owner,
-                    format!("`{fx}` has no parameter `{name}`"),
-                ),
+                None => {
+                    let hint = crate::catalog::suggest_param(
+                        name,
+                        def.params.iter().map(|p| p.name.as_str()),
+                    )
+                    .map(|s| format!("; did you mean `{s}`?"))
+                    .unwrap_or_default();
+                    self.error(
+                        "param.unknown",
+                        owner,
+                        format!("`{fx}` has no parameter `{name}`{hint}"),
+                    );
+                }
                 Some(param_def) => {
                     if let Err(message) = param_def.check(param) {
                         self.error("param.invalid", owner, format!("`{owner}` {fx}: {message}"));
                     }
                 }
             }
+        }
+    }
+
+    /// Dimensional (Buckingham Π-group) and unit-consistency semantic warnings for a clip.
+    ///
+    /// Catches parameter combinations that parse cleanly but degenerate visually (e.g., dot radius
+    /// exceeding cell spacing and collapsing a `dots` pattern into a solid fill, or overly thick
+    /// 3D silhouette ink).
+    fn semantic_clip_warnings(&mut self, clip: &Clip) {
+        let id = &clip.id;
+        if let Content::Generator { fx, params, .. } = &clip.content
+            && fx == "shape"
+        {
+            let def = self.catalog.fx("shape");
+            let static_num = |name: &str| -> Option<f64> {
+                match params.get(name) {
+                    Some(Param::Static(Value::Number(n))) => Some(*n),
+                    Some(_) => None,
+                    None => def
+                        .and_then(|d| d.find(name))
+                        .and_then(|p| p.default.as_number()),
+                }
+            };
+            let fill_kind = match params.get("fill_kind") {
+                Some(Param::Static(Value::Enum(k))) => k.as_str(),
+                _ => "solid",
+            };
+            if matches!(fill_kind, "dots" | "grid" | "triangles" | "checker") {
+                let c1 = params.get("fill").and_then(|p| match p {
+                    Param::Static(Value::Color(c)) => Some(*c),
+                    _ => None,
+                });
+                let c2 = params.get("fill_2").and_then(|p| match p {
+                    Param::Static(Value::Color(c)) => Some(*c),
+                    _ => None,
+                });
+                if let (Some(a), Some(b)) = (c1, c2)
+                    && a == b
+                {
+                    self.warning(
+                        "pattern.same_color",
+                        id,
+                        format!(
+                            "clip `{id}` has `fill_kind={fill_kind}` with identical `fill` and `fill_2`, so the pattern is invisible"
+                        ),
+                    );
+                }
+            }
+            if let (Some(cell), Some(line)) = (static_num("fill_cell"), static_num("fill_line"))
+                && cell > 0.0
+                && line > 0.0
+            {
+                let suggested = ((cell * 0.28) * 1000.0).round() / 1000.0;
+                match fill_kind {
+                    "dots" => {
+                        let pi_diam = (2.0 * line) / cell;
+                        if pi_diam >= std::f64::consts::SQRT_2 {
+                            self.warning(
+                                "pattern.occluded",
+                                id,
+                                format!(
+                                    "clip `{id}`: `fill_line={line}` (frame-height radius) >= 0.707*`fill_cell` ({cell}); dots completely cover the background into a solid color (try `fill_line={suggested}` or `fill_line=0.28cell`)"
+                                ),
+                            );
+                        } else if pi_diam >= 1.0 {
+                            self.warning(
+                                "pattern.overlap",
+                                id,
+                                format!(
+                                    "clip `{id}`: dot diameter `2*fill_line` ({:.4}) >= `fill_cell` ({cell}); adjacent dots touch/overlap (try `fill_line={suggested}` or `fill_line=0.28cell`)",
+                                    2.0 * line
+                                ),
+                            );
+                        }
+                    }
+                    "grid" => {
+                        if line >= cell {
+                            let grid_sugg = ((cell * 0.12) * 1000.0).round() / 1000.0;
+                            self.warning(
+                                "pattern.occluded",
+                                id,
+                                format!(
+                                    "clip `{id}`: `fill_line={line}` >= `fill_cell={cell}`; grid lines fill every cell into a solid color (try `fill_line={grid_sugg}` or `fill_line=0.12cell`)"
+                                ),
+                            );
+                        }
+                    }
+                    "triangles" => {
+                        let pi_diam = (2.0 * line) / cell;
+                        if pi_diam >= 1.5 {
+                            self.warning(
+                                "pattern.occluded",
+                                id,
+                                format!(
+                                    "clip `{id}`: `fill_line={line}` is too large for `fill_cell={cell}`; triangles overwhelm the background (try `fill_line={suggested}` or `fill_line=0.28cell`)"
+                                ),
+                            );
+                        } else if pi_diam >= 1.0 {
+                            self.warning(
+                                "pattern.overlap",
+                                id,
+                                format!(
+                                    "clip `{id}`: triangle motif `2*fill_line` ({:.4}) >= `fill_cell` ({cell}); motifs overlap (try `fill_line={suggested}` or `fill_line=0.28cell`)",
+                                    2.0 * line
+                                ),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(Param::Static(Value::Number(ink))) = clip.props.get("ink")
+            && *ink >= 0.08
+        {
+            self.warning(
+                "ink.too_thick",
+                id,
+                format!(
+                    "clip `{id}`: `ink={ink}` (in frame heights) is very thick and will swamp the 3D silhouette (typical cel ink is 0.003–0.015)"
+                ),
+            );
         }
     }
 
@@ -1124,6 +1266,7 @@ impl Validator<'_> {
             Content::Sequence { sequence, .. } => self
                 .project
                 .sequence(sequence.as_str())
+                .filter(|seq| !seq.is_procedural(self.project))
                 .map(Sequence::duration),
             Content::Generator { .. } | Content::Caption { .. } => None,
         }
@@ -1132,9 +1275,10 @@ impl Validator<'_> {
     /// Unused source available before the clip's first frame, in timeline
     /// time. `None` means unlimited.
     fn head_handle(&self, clip: &Clip) -> Option<Time> {
+        let length = self.source_length(clip)?;
         let (source_in, source_out) = clip.source_range()?;
         let handle = if clip.speed().is_reverse() {
-            self.source_length(clip)? - source_out
+            length - source_out
         } else {
             source_in
         };
@@ -1142,11 +1286,12 @@ impl Validator<'_> {
     }
 
     fn tail_handle(&self, clip: &Clip) -> Option<Time> {
+        let length = self.source_length(clip)?;
         let (source_in, source_out) = clip.source_range()?;
         let handle = if clip.speed().is_reverse() {
             source_in
         } else {
-            self.source_length(clip)? - source_out
+            length - source_out
         };
         Some(clip.time_after(handle))
     }

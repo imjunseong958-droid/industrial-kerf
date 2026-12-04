@@ -552,3 +552,292 @@ pub fn showing(project: &Project, sequence: Option<&str>, at: Time) -> Result<Sh
         unread: unread.iter().map(|clip| clip.id.to_string()).collect(),
     })
 }
+
+/// Semantic framing & collision report for one frame, solving LLM "blind framing".
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct FrameInspection {
+    pub sequence: String,
+    pub frame: i64,
+    pub seconds: f64,
+    pub empty: f64,
+    pub clips: Vec<InspectedClip>,
+    pub issues: Vec<FramingIssue>,
+}
+
+/// Per-clip screen-space telemetry returned by [`inspect_frame`].
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct InspectedClip {
+    pub clip: String,
+    pub role: &'static str,
+    /// `[left, top, right, bottom]` in normalized `[0, 1]` frame coordinates, or `None` if off-frame.
+    pub bbox: Option<[f64; 4]>,
+    /// Estimated head/face region `[left, top, right, bottom]` for 3D character/mesh clips.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_bbox: Option<[f64; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headroom: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_fill_h: Option<f64>,
+    pub area: f64,
+    pub shows: f64,
+    pub hidden: f64,
+    pub clipped_edges: Vec<&'static str>,
+    pub off_frame: bool,
+    pub occluded_by: Vec<(String, f64)>,
+}
+
+/// Actionable spatial/framing issue detected on a frame without neural rendering.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct FramingIssue {
+    pub kind: &'static str,
+    pub severity: &'static str,
+    pub clips: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlap: Option<f64>,
+    pub message: String,
+    pub suggestion: String,
+}
+
+fn rect_intersection_area(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let w = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
+    let h = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
+    w * h
+}
+
+fn rect_area(r: [f64; 4]) -> f64 {
+    ((r[2] - r[0]).max(0.0)) * ((r[3] - r[1]).max(0.0))
+}
+
+fn clip_role(clip: &kerf_model::Clip) -> &'static str {
+    match &clip.content {
+        kerf_model::Content::Generator { fx, .. } => match fx.as_str() {
+            "mesh" => "mesh",
+            "title" => "title",
+            "shape" => "shape",
+            "particles" => "particles",
+            _ => "generator",
+        },
+        kerf_model::Content::Caption { .. } => "caption",
+        kerf_model::Content::Media { .. } => "media",
+        kerf_model::Content::Sequence { .. } => "sequence",
+    }
+}
+
+/// Inspect a frame's screen-space layout, off-frame clipping, headroom, and text/subtitle-vs-face
+/// collisions in JSON-ready structured form.
+pub fn inspect_frame(
+    project: &Project,
+    sequence: Option<&str>,
+    at: Time,
+) -> Result<FrameInspection> {
+    let seq = match sequence {
+        Some(id) => project
+            .sequence(id)
+            .ok_or_else(|| crate::error::EngineError::msg(format!("sequence `{id}` not found")))?,
+        None => project
+            .sequences
+            .first()
+            .ok_or_else(|| crate::error::EngineError::msg("project has no sequences"))?,
+    };
+    let shown = showing(project, Some(seq.id.as_str()), at)?;
+    let frame = seq.rate.frames_round(at);
+    let seconds = (at.seconds() * 1000.0).round() / 1000.0;
+
+    let mut inspected = Vec::with_capacity(shown.clips.len());
+    let mut issues = Vec::new();
+
+    for entry in shown.clips {
+        let role = seq
+            .tracks
+            .iter()
+            .flat_map(|t| &t.clips)
+            .find(|c| c.id.as_str() == entry.clip)
+            .map(clip_role)
+            .unwrap_or("clip");
+        let off_frame = entry.at.is_none() || entry.area <= 0.0;
+        let (head_bbox, headroom, frame_fill_h) = if role == "mesh" {
+            if let Some([l, t, r, b]) = entry.at {
+                let w = (r - l).max(0.0);
+                let h = (b - t).max(0.0);
+                let hb = [
+                    rounded(l + 0.225 * w),
+                    rounded(t),
+                    rounded(r - 0.225 * w),
+                    rounded(t + 0.28 * h),
+                ];
+                (Some(hb), Some(rounded(t)), Some(rounded(h)))
+            } else {
+                (None, None, None)
+            }
+        } else {
+            (None, None, None)
+        };
+
+        if off_frame {
+            issues.push(FramingIssue {
+                kind: "off_frame",
+                severity: "warning",
+                clips: vec![entry.clip.clone()],
+                overlap: None,
+                message: format!("clip `{}` ({role}) is completely outside the frame", entry.clip),
+                suggestion: if role == "mesh" {
+                    format!(
+                        "aim camera with `look_at={} framing=medium headroom=0.10` or check clip `x`/`y`/`z`",
+                        entry.clip
+                    )
+                } else {
+                    format!("check `x`/`y`/`scale` on `{}` so it sits within the frame", entry.clip)
+                },
+            });
+        } else if role == "mesh" && entry.edges.contains(&"top") {
+            issues.push(FramingIssue {
+                kind: "head_clipped",
+                severity: "warning",
+                clips: vec![entry.clip.clone()],
+                overlap: None,
+                message: format!(
+                    "3D subject `{}` touches the top frame edge (headroom={:.3}); face/head may be clipped",
+                    entry.clip,
+                    headroom.unwrap_or(0.0)
+                ),
+                suggestion: format!(
+                    "set `look_at={} framing=closeup headroom=0.10` (or `medium`/`full`) on the camera clip",
+                    entry.clip
+                ),
+            });
+        } else if entry.area < 0.85 && entry.hidden >= 0.70 {
+            let blocker = entry
+                .by
+                .first()
+                .map(|(id, _)| id.as_str())
+                .unwrap_or("another clip");
+            issues.push(FramingIssue {
+                kind: "heavily_occluded",
+                severity: "warning",
+                clips: vec![entry.clip.clone(), blocker.to_owned()],
+                overlap: Some(entry.hidden),
+                message: format!(
+                    "clip `{}` ({role}) is {:.0}% hidden by `{blocker}`",
+                    entry.clip,
+                    entry.hidden * 100.0
+                ),
+                suggestion: format!(
+                    "adjust track order, `z` depth, or position of `{}` / `{blocker}`",
+                    entry.clip
+                ),
+            });
+        }
+
+        inspected.push(InspectedClip {
+            clip: entry.clip,
+            role,
+            bbox: entry.at,
+            head_bbox,
+            headroom,
+            frame_fill_h,
+            area: entry.area,
+            shows: entry.shows,
+            hidden: entry.hidden,
+            clipped_edges: entry.edges,
+            off_frame,
+            occluded_by: entry.by,
+        });
+    }
+
+    // Active subtitle-track captions (drawn in standard lower-third band `[0.10, 0.78, 0.90, 0.94]`).
+    for track in &seq.tracks {
+        if track.kind != kerf_model::TrackKind::Subtitle || !track.enabled {
+            continue;
+        }
+        for clip in &track.clips {
+            if !clip.enabled || at < clip.start || at >= clip.end() {
+                continue;
+            }
+            inspected.push(InspectedClip {
+                clip: clip.id.to_string(),
+                role: "caption",
+                bbox: Some([0.10, 0.78, 0.90, 0.94]),
+                head_bbox: None,
+                headroom: None,
+                frame_fill_h: None,
+                area: 0.128,
+                shows: 0.128,
+                hidden: 0.0,
+                clipped_edges: Vec::new(),
+                off_frame: false,
+                occluded_by: Vec::new(),
+            });
+        }
+    }
+
+    // Pairwise semantic overlap checks: text/captions vs 3D character faces & subjects.
+    for text_clip in inspected
+        .iter()
+        .filter(|c| matches!(c.role, "title" | "caption"))
+    {
+        let Some(tb) = text_clip.bbox else { continue };
+        let t_area = rect_area(tb);
+        if t_area <= 1e-6 {
+            continue;
+        }
+        for subject in inspected.iter().filter(|c| c.role == "mesh") {
+            if let Some(hb) = subject.head_bbox {
+                let h_area = rect_area(hb);
+                let inter = rect_intersection_area(tb, hb);
+                if h_area > 1e-6 && inter / h_area > 0.03 {
+                    let frac = rounded(inter / h_area);
+                    issues.push(FramingIssue {
+                        kind: "text_overlaps_face",
+                        severity: "warning",
+                        clips: vec![text_clip.clip.clone(), subject.clip.clone()],
+                        overlap: Some(frac),
+                        message: format!(
+                            "{} `{}` overlaps {:.0}% of `{}`'s head/face region",
+                            text_clip.role,
+                            text_clip.clip,
+                            frac * 100.0,
+                            subject.clip
+                        ),
+                        suggestion: format!(
+                            "shift `{}` vertically away from [{:.2}, {:.2}] or adjust camera `headroom`/`frame_x`",
+                            text_clip.clip, hb[1], hb[3]
+                        ),
+                    });
+                    continue;
+                }
+            }
+            if let Some(sb) = subject.bbox {
+                let inter = rect_intersection_area(tb, sb);
+                let frac = rounded(inter / t_area);
+                if frac > 0.25 {
+                    issues.push(FramingIssue {
+                        kind: "text_overlaps_subject",
+                        severity: "info",
+                        clips: vec![text_clip.clip.clone(), subject.clip.clone()],
+                        overlap: Some(frac),
+                        message: format!(
+                            "{} `{}` covers {:.0}% over subject `{}`",
+                            text_clip.role,
+                            text_clip.clip,
+                            frac * 100.0,
+                            subject.clip
+                        ),
+                        suggestion: format!(
+                            "consider moving `{}` to a clear band or shifting subject with camera `frame_x`",
+                            text_clip.clip
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(FrameInspection {
+        sequence: seq.id.to_string(),
+        frame,
+        seconds,
+        empty: shown.empty,
+        clips: inspected,
+        issues,
+    })
+}

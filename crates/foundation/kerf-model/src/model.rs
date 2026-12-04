@@ -162,6 +162,49 @@ impl Bus {
 }
 
 impl Sequence {
+    /// Whether every clip in this sequence is purely procedural (generators, captions,
+    /// single-frame stills, or recursively procedural nested sequences), so transition handles
+    /// can safely hold boundary frames without running out of finite media footage.
+    pub fn is_procedural(&self, project: &Project) -> bool {
+        fn check(seq: &Sequence, project: &Project, seen: &mut Vec<Id>) -> bool {
+            if seen.contains(&seq.id) {
+                return false;
+            }
+            seen.push(seq.id.clone());
+            let mut has_any = false;
+            for track in &seq.tracks {
+                for clip in &track.clips {
+                    has_any = true;
+                    match &clip.content {
+                        Content::Generator { .. } | Content::Caption { .. } => {}
+                        Content::Media { media, .. } => {
+                            let is_still = project.media(media.as_str()).is_some_and(|m| {
+                                m.audio.is_none() && m.duration <= m.rate.time_of(1)
+                            });
+                            if !is_still {
+                                seen.pop();
+                                return false;
+                            }
+                        }
+                        Content::Sequence { sequence, .. } => {
+                            let Some(inner) = project.sequence(sequence.as_str()) else {
+                                seen.pop();
+                                return false;
+                            };
+                            if !check(inner, project, seen) {
+                                seen.pop();
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            seen.pop();
+            has_any
+        }
+        check(self, project, &mut Vec::new())
+    }
+
     /// The clips a guide of only what a model films leaves out (`only=filmed`): those of its
     /// picture tracks that show which draw and which no model films. A clip on a hidden
     /// track draws nothing itself, and stays for the light or the effect that reads it.

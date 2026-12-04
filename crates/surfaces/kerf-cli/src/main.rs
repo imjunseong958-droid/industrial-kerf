@@ -220,7 +220,14 @@ enum Command {
     Check {
         /// `.kerf` document or project directory (defaults to `--dir` or `.`).
         project: Option<PathBuf>,
+        /// Automatically apply safe deterministic fixes (e.g., degenerate pattern units) and re-check.
+        #[arg(long)]
+        fix: bool,
     },
+    /// Inspect screen-space bounding boxes, off-frame clipping, headroom, and text-face collisions at `--at` (JSON, no daemon needed).
+    Inspect(direct::InspectArgs),
+    /// Apply an edit script (supporting `let`, `for`, `grid`, `pills` macros) directly to a `.kerf` document. No daemon needed.
+    Edit(direct::EditArgs),
     /// Measure a sequence's EBU R128 loudness directly without starting kerfd.
     Loudness {
         /// `.kerf` document or project directory (defaults to `--dir` or `.`).
@@ -448,8 +455,14 @@ fn run() -> Result<()> {
         }
         Some(Command::Frame(frame)) => return direct::run_frame(frame, requested.as_deref()),
         Some(Command::Render(render)) => return direct::run_render(render, requested.as_deref()),
-        Some(Command::Check { project }) => {
-            return direct::run_check(project.as_deref(), requested.as_deref());
+        Some(Command::Check { project, fix }) => {
+            return direct::run_check(project.as_deref(), requested.as_deref(), *fix);
+        }
+        Some(Command::Inspect(inspect)) => {
+            return direct::run_inspect(inspect, requested.as_deref());
+        }
+        Some(Command::Edit(edit)) => {
+            return direct::run_edit(edit, requested.as_deref());
         }
         Some(Command::Loudness { project, sequence }) => {
             return direct::run_loudness(

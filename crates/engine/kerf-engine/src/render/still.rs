@@ -252,7 +252,7 @@ pub struct FrameOptions {
     pub out: std::path::PathBuf,
 }
 
-fn parse_at_token(token: &str, rate: kerf_model::Rate) -> Result<i64> {
+pub fn parse_at_token(token: &str, rate: kerf_model::Rate) -> Result<i64> {
     let trimmed = token.trim();
     match trimmed.strip_suffix('f') {
         Some(frames) => frames

@@ -499,22 +499,81 @@ impl Script<'_> {
         if let Some(retime) = fields.take_with("retime", parse_retime)? {
             changes.push(ClipChange::Retime(retime));
         }
+        let known_names = || -> Vec<&str> {
+            let mut names: Vec<&str> = domain
+                .map(|d| {
+                    self.catalog
+                        .props(d)
+                        .iter()
+                        .map(|p| p.name.as_str())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(fx) = generator {
+                names.extend(fx.params.iter().map(|d| d.name.as_str()));
+            }
+            names.extend([
+                "name", "enabled", "caption", "parent", "retime", "angle", "reset",
+            ]);
+            names
+        };
         if let Some(reset) = fields.take("reset") {
             for name in fields.text(reset)?.split(',') {
                 if lookup(name).is_none() {
-                    return Err(
-                        fields.error(reset, format!("no property `{name}` (has: {})", known()))
-                    );
+                    let hint = kerf_model::catalog::suggest_param(name, known_names())
+                        .map(|s| format!("; did you mean `{s}`?"))
+                        .unwrap_or_default();
+                    return Err(fields.error(
+                        reset,
+                        format!("no property `{name}`{hint} (has: {})", known()),
+                    ));
                 }
                 changes.push(ClipChange::Param(name.to_owned(), None));
             }
         }
-        for (key, arg) in fields.rest() {
+        let rest = fields.rest();
+        let existing_cell = self
+            .project
+            .clip(clip.as_str())
+            .and_then(|c| match &c.content {
+                Content::Generator { params, .. } => {
+                    params.get("fill_cell").and_then(|p| match p {
+                        kerf_model::Param::Static(kerf_model::Value::Number(n)) => Some(*n),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            });
+        let line_cell = rest
+            .iter()
+            .find(|(k, _)| *k == "fill_cell")
+            .and_then(|(_, a)| match &a.value {
+                crate::lex::Atom::Word(w) | crate::lex::Atom::Str(w) => w.parse::<f64>().ok(),
+                _ => None,
+            })
+            .or(existing_cell)
+            .unwrap_or(0.1);
+        for (key, arg) in rest {
             let def = lookup(key).ok_or_else(|| {
-                fields.error(arg, format!("no property `{key}` (has: {})", known()))
+                let hint = kerf_model::catalog::suggest_param(key, known_names())
+                    .map(|s| format!("; did you mean `{s}`?"))
+                    .unwrap_or_default();
+                fields.error(arg, format!("no property `{key}`{hint} (has: {})", known()))
             })?;
-            let param =
-                parse_param(&arg.value, def, clock.rate).map_err(|m| fields.error(arg, m))?;
+            let param = if key == "fill_line" {
+                crate::doc::parse_cell_relative_param(&arg.value, line_cell)
+                    .transpose()
+                    .map_err(|m| fields.error(arg, m))?
+                    .map_or_else(
+                        || {
+                            parse_param(&arg.value, def, clock.rate)
+                                .map_err(|m| fields.error(arg, m))
+                        },
+                        Ok,
+                    )?
+            } else {
+                parse_param(&arg.value, def, clock.rate).map_err(|m| fields.error(arg, m))?
+            };
             changes.push(ClipChange::Param(key.to_owned(), Some(param)));
         }
         fields.finish(2)?;
@@ -860,10 +919,13 @@ fn params(fields: &mut Fields<'_>, defs: &[ParamDef], fx: &Id, rate: Rate) -> Pa
     for (key, arg) in fields.rest() {
         let def = defs.iter().find(|d| d.name == key).ok_or_else(|| {
             let known: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+            let hint = kerf_model::catalog::suggest_param(key, known.iter().copied())
+                .map(|s| format!("; did you mean `{s}`?"))
+                .unwrap_or_default();
             fields.error(
                 arg,
                 format!(
-                    "`{fx}` has no parameter `{key}` (has: {})",
+                    "`{fx}` has no parameter `{key}`{hint} (has: {})",
                     known.join(", ")
                 ),
             )

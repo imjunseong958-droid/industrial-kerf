@@ -1172,7 +1172,7 @@ impl Drawing {
             return false;
         };
         let inner = &self.sequences[*sequence];
-        let shown = map.nested(time, inner.rate);
+        let shown = map.nested_clamped(time, inner.rate, inner.duration);
         inner
             .tracks
             .iter()
@@ -1218,7 +1218,7 @@ impl Drawing {
         } = &plan.source
         {
             let inner = &self.sequences[*nested];
-            let shown = map.nested(time, inner.rate);
+            let shown = map.nested_clamped(time, inner.rate, inner.duration);
             if self.nests_filmed(plan, time)
                 || !self.gpu_can_draw_of(gpu, *nested, shown, scale, angle.as_ref())
             {
@@ -2918,7 +2918,7 @@ impl Drawing {
                 angle,
             } => {
                 let inner = &self.sequences[*nested];
-                let inner_at = map.nested(time, inner.rate);
+                let inner_at = map.nested_clamped(time, inner.rate, inner.duration);
                 !self.gpu_can_draw_of(frame.gpu(), *nested, inner_at, scale, angle.as_ref())
             }
             _ => false,
@@ -3429,7 +3429,7 @@ impl Drawing {
                 angle,
             } => {
                 let inner = &self.sequences[*nested];
-                let shown = map.nested(time, inner.rate);
+                let shown = map.nested_clamped(time, inner.rate, inner.duration);
                 let memo_key = format!(
                     "nested:{}:{:?}:{}:{}:{}:{}",
                     self as *const Drawing as usize,

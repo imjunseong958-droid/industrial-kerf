@@ -46,6 +46,12 @@ SPEC = {
         "strength": 1.0,
         "session": "",
         "streaming": False,
+        "edit_lambda": 0.0,
+        "region_lambdas": "",
+        "checkpoint_steps": "",
+        "fork_branch": "",
+        "reentry_step": 0,
+        "code_only": False,
         "negative": "",
     },
 }
@@ -80,6 +86,12 @@ def build_payload(request, out):
         "strength": float(more.get("strength", 1.0)),
         "session": str(more.get("session") or ""),
         "streaming": str(more.get("streaming") or "").lower() in ("1", "true", "yes", "on"),
+        "edit_lambda": float(more.get("edit_lambda", 0.0)),
+        "region_lambdas": str(more.get("region_lambdas") or ""),
+        "checkpoint_steps": str(more.get("checkpoint_steps") or ""),
+        "fork_branch": str(more.get("fork_branch") or ""),
+        "reentry_step": int(float(more.get("reentry_step", 0))),
+        "code_only": str(more.get("code_only") or "").lower() in ("1", "true", "yes", "on"),
         "out": out,
     }
 
