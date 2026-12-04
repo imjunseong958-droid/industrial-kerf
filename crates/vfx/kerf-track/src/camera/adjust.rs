@@ -818,7 +818,7 @@ mod tests {
         // 1. Compare Schur Complement SE(3) LM vs Dense full-Hessian SE(3) LM.
         let mut schur_cams = init_cams.clone();
         let mut schur_pts = init_pts.clone();
-        let t_schur = std::time::Instant::now();
+        let _ = take_cholesky_work();
         let schur_cost = adjust_with_loss(
             &mut schur_cams,
             &mut schur_pts,
@@ -826,11 +826,11 @@ mod tests {
             &opts,
             RobustLoss::Huber(2.0),
         );
-        let schur_dt = t_schur.elapsed();
+        let schur_work = take_cholesky_work();
 
         let mut dense_cams = init_cams.clone();
         let mut dense_pts = init_pts.clone();
-        let t_dense = std::time::Instant::now();
+        let _ = take_cholesky_work();
         let dense_cost = adjust_dense_reference(
             &mut dense_cams,
             &mut dense_pts,
@@ -838,7 +838,7 @@ mod tests {
             &opts,
             RobustLoss::Huber(2.0),
         );
-        let dense_dt = t_dense.elapsed();
+        let dense_work = take_cholesky_work();
 
         let schur_rmse = (schur_cost / sightings.len() as f64).sqrt();
         let dense_rmse = (dense_cost / sightings.len() as f64).sqrt();
@@ -847,8 +847,8 @@ mod tests {
             "Schur RMSE ({schur_rmse:.3e}) worse than dense ({dense_rmse:.3e})"
         );
         assert!(
-            schur_dt < dense_dt,
-            "Schur LM ({schur_dt:?}) should be faster than dense LM ({dense_dt:?})"
+            schur_work > 0 && schur_work * 100 < dense_work,
+            "Schur LM Cholesky work ({schur_work}) should be >100x smaller than dense LM ({dense_work})"
         );
         // Verify exact SO(3) orthogonality `R^T R = I` for every camera.
         for cam in &schur_cams {

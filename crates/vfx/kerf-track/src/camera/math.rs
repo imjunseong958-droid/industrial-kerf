@@ -358,9 +358,26 @@ fn lanes_dot(a: &[f64], b: &[f64]) -> f64 {
     sum
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static CHOLESKY_WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Return and reset the approximate Cholesky factorization work (`n^3 / 3`)
+/// accumulated by [`solve_positive`] on the current thread.
+#[cfg(test)]
+pub(crate) fn take_cholesky_work() -> u64 {
+    CHOLESKY_WORK.with(|cell| cell.replace(0))
+}
+
 /// Solve `A x = b` in place for a symmetric positive definite `n` by `n` matrix in rows (Cholesky).
 /// False when it is not positive definite.
 pub fn solve_positive(a: &mut [f64], n: usize, b: &mut [f64]) -> bool {
+    #[cfg(test)]
+    CHOLESKY_WORK.with(|cell| {
+        let dim = n as u64;
+        cell.set(cell.get().saturating_add(dim * dim * dim / 3));
+    });
     for j in 0..n {
         let mut d = a[j * n + j];
         for k in 0..j {
