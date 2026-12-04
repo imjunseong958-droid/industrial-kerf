@@ -593,7 +593,27 @@ impl Parser<'_> {
         let mut fields = Fields::new(line)?;
         let catalog = self.catalog;
         let clip = &mut self.project.sequences[s].tracks[t].clips[c];
-        for (name, arg) in fields.rest() {
+        let rest = fields.rest();
+        // Pre-scan `fill_cell` on this line (or already on the clip, else catalog default 0.1) so
+        // explicit cell-relative units like `fill_line=0.28cell` resolve regardless of order.
+        let line_cell = rest
+            .iter()
+            .find(|(k, _)| *k == "fill_cell")
+            .and_then(|(_, a)| match &a.value {
+                crate::lex::Atom::Word(w) | crate::lex::Atom::Str(w) => w.parse::<f64>().ok(),
+                _ => None,
+            })
+            .or_else(|| match &clip.content {
+                Content::Generator { params, .. } => {
+                    params.get("fill_cell").and_then(|p| match p {
+                        Param::Static(Value::Number(n)) => Some(*n),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .unwrap_or(0.1);
+        for (name, arg) in rest {
             let domain = domain.ok_or_else(|| fields.error(arg, "captions carry no properties"))?;
             let (def, target) = match catalog.prop(domain, name) {
                 Some(def) => (def, &mut clip.props),
@@ -624,8 +644,20 @@ impl Parser<'_> {
                     }
                 },
             };
-            let param = crate::text::parse_param(&arg.value, def, rate)
-                .map_err(|m| fields.error(arg, m))?;
+            let param = if name == "fill_line" {
+                parse_cell_relative_param(&arg.value, line_cell)
+                    .transpose()
+                    .map_err(|m| fields.error(arg, m))?
+                    .map_or_else(
+                        || {
+                            crate::text::parse_param(&arg.value, def, rate)
+                                .map_err(|m| fields.error(arg, m))
+                        },
+                        Ok,
+                    )?
+            } else {
+                crate::text::parse_param(&arg.value, def, rate).map_err(|m| fields.error(arg, m))?
+            };
             target.insert(name.to_owned(), param);
         }
         fields.finish(1)
@@ -819,13 +851,16 @@ fn parse_params(
     for (name, arg) in fields.rest() {
         let def = defs.iter().find(|d| d.name == name).ok_or_else(|| {
             let known: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+            let hint = kerf_model::catalog::suggest_param(name, known.iter().copied())
+                .map(|s| format!("; did you mean `{s}`?"))
+                .unwrap_or_default();
             fields.error(
                 arg,
                 if known.is_empty() {
                     format!("`{fx}` takes no parameters")
                 } else {
                     format!(
-                        "`{fx}` has no parameter `{name}` (has: {})",
+                        "`{fx}` has no parameter `{name}`{hint} (has: {})",
                         known.join(", ")
                     )
                 },
@@ -836,6 +871,33 @@ fn parse_params(
         params.insert(name.to_owned(), param);
     }
     Ok(params)
+}
+
+/// Parse an explicit cell-relative unit value such as `0.28cell` or `28%cell` into frame-height
+/// units using `cell` (`fill_cell`). Returns `None` if `atom` is not cell-unit suffixed.
+pub(crate) fn parse_cell_relative_param(
+    atom: &crate::lex::Atom,
+    cell: f64,
+) -> Option<Result<Param, String>> {
+    let raw = match atom {
+        crate::lex::Atom::Word(w) | crate::lex::Atom::Str(w) => w.trim(),
+        _ => return None,
+    };
+    let lower = raw.to_ascii_lowercase();
+    let (scale, num_str) = if let Some(s) = lower.strip_suffix("%cell") {
+        (0.01, s)
+    } else {
+        let s = lower.strip_suffix("cell")?;
+        (1.0, s)
+    };
+    match num_str.trim().parse::<f64>() {
+        Ok(v) if v.is_finite() && v >= 0.0 => Some(Ok(Param::Static(Value::Number(
+            ((v * scale * cell) * 1_000_000.0).round() / 1_000_000.0,
+        )))),
+        _ => Some(Err(format!(
+            "`{raw}` is not a valid cell-relative number (example: `0.28cell` or `28%cell`)"
+        ))),
+    }
 }
 
 fn unknown_param(
@@ -859,9 +921,15 @@ fn unknown_param(
         .chain(generator.into_iter().flatten())
         .map(|d| d.name.as_str())
         .collect();
+    let hint = kerf_model::catalog::suggest_param(name, known.iter().copied())
+        .map(|s| format!("; did you mean `{s}`?"))
+        .unwrap_or_default();
     fields.error(
         arg,
-        format!("no property `{name}` here (has: {})", known.join(", ")),
+        format!(
+            "no property `{name}` here{hint} (has: {})",
+            known.join(", ")
+        ),
     )
 }
 
@@ -1862,5 +1930,73 @@ sequence s1 name="Main Edit" rate=23.976 size=1920x1080 audio=48000 start=01:00:
         assert!(parse_document(&unknown, Catalog::builtin()).unwrap_err()[0]
             .message
             .contains("color.fancy"));
+    }
+
+    #[test]
+    fn fuzzy_param_suggestions_and_pattern_semantic_lint() {
+        let doc_typo = "\
+kerf 1
+project name=\"typo\"
+sequence s1 rate=24 size=1280x720
+  track V1 video
+    clip bg gen=shape@1 at=0f dur=24f
+      set kind=rect fill=#ffd4e8 fill_to=#ff5ca8 fill_kind=dots fill_gap=0.16
+";
+        let errs = parse_document(doc_typo, Catalog::builtin()).unwrap_err();
+        assert!(
+            errs[0].message.contains("did you mean `fill_2`?"),
+            "expected fill_2 suggestion, got: {}",
+            errs[0].message
+        );
+
+        let doc_gap = doc_typo.replace("fill_to=", "fill_2=");
+        let errs2 = parse_document(&doc_gap, Catalog::builtin()).unwrap_err();
+        assert!(
+            errs2[0].message.contains("did you mean `fill_cell`?"),
+            "expected fill_cell suggestion, got: {}",
+            errs2[0].message
+        );
+
+        let doc_occluded = "\
+kerf 1
+project name=\"dots\"
+sequence s1 rate=24 size=1280x720
+  track V1 video
+    clip bg gen=shape@1 at=0f dur=24f
+      set kind=rect fill=#ffd4e8 fill_2=#ff5ca8 fill_kind=dots fill_cell=0.16 fill_line=0.15
+";
+        let parsed = parse_document(doc_occluded, Catalog::builtin()).unwrap();
+        assert!(
+            parsed.warnings.iter().any(|w| w.code == "pattern.occluded"),
+            "expected pattern.occluded warning, got: {:?}",
+            parsed.warnings
+        );
+
+        // Explicit cell-relative unit resolves cleanly regardless of arg order and avoids occlusion.
+        let doc_cell = "\
+kerf 1
+project name=\"dots_cell\"
+sequence s1 rate=24 size=1280x720
+  track V1 video
+    clip bg gen=shape@1 at=0f dur=24f
+      set kind=rect fill=#ffd4e8 fill_2=#ff5ca8 fill_kind=dots fill_line=0.28cell fill_cell=0.16
+";
+        let parsed_cell = parse_document(doc_cell, Catalog::builtin()).unwrap();
+        assert!(
+            parsed_cell.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            parsed_cell.warnings
+        );
+        let clip = parsed_cell.project.clip("bg").unwrap();
+        let Content::Generator { params, .. } = &clip.content else {
+            panic!("expected generator");
+        };
+        let Some(Param::Static(Value::Number(n))) = params.get("fill_line") else {
+            panic!("expected numeric fill_line");
+        };
+        assert!(
+            (n - 0.0448).abs() < 1e-6,
+            "expected 0.28*0.16=0.0448, got {n}"
+        );
     }
 }

@@ -16,12 +16,14 @@
 //! script runs with.
 
 mod edits;
+pub mod macros;
 mod parts;
 mod positions;
 mod print;
 mod snap;
 mod speech;
 
+pub use macros::expand_script;
 pub use positions::sequence_position;
 pub use print::{print_op, print_ops};
 
@@ -96,7 +98,8 @@ pub(crate) fn lines_with(
     facts: &dyn Facts,
     script: &str,
 ) -> Result<Lines, Vec<Diagnostic>> {
-    let lines = lex(script)?;
+    let expanded = macros::expand_script(script)?;
+    let lines = lex(&expanded)?;
     let mut state = Script {
         project: project.clone(),
         catalog,

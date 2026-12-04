@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
 use crate::analysis::synth::{
+    humanoid_preset_pose, humanoid_preset_root_offset, validate_humanoid_pose_expr,
     HumanoidKeyframeSpec, LoftSection, PartShape, SynthPartSpec, SynthSceneSpec,
 };
 use crate::error::{EngineError, Result};
@@ -166,13 +167,186 @@ fn expr_visible(expr: &str, mouth: &str, blush: bool) -> BTreeMap<String, bool> 
     vis
 }
 
+/// Egocentric anatomical pose modifier applied additively on top of a semantic base pose,
+/// using the L/R reflection involution $\sigma_x: (r_x, r_y, r_z) \mapsto (r_x, -r_y, -r_z)$
+/// so `+` always means the same anatomical direction on both left and right limbs.
+fn apply_egocentric_modifier(pose: &mut BTreeMap<String, [f64; 3]>, key: &str, deg: f64) -> bool {
+    let add = |pose: &mut BTreeMap<String, [f64; 3]>,
+               joint: &str,
+               axis: usize,
+               delta: f64,
+               lo: f64,
+               hi: f64| {
+        let entry = pose.entry(joint.to_owned()).or_insert([0.0; 3]);
+        entry[axis] = (entry[axis] + delta).clamp(lo, hi);
+    };
+    // Because `q = qz * qy * qx` applies X first and Z last on a downward-hanging (-Y) limb,
+    // outward abduction is `-Z` on left / `+Z` on right when below shoulder height (`rx > -90°`),
+    // and flips sign when raised overhead (`rx <= -90°`).
+    let arm_out_sign = |pose: &BTreeMap<String, [f64; 3]>, joint: &str, is_left: bool| -> f64 {
+        let rx = pose.get(joint).map_or(0.0, |v| v[0]);
+        let base = if is_left { -1.0 } else { 1.0 };
+        if rx <= -90.0 {
+            -base
+        } else {
+            base
+        }
+    };
+    match key {
+        "arm_l_raise" => add(pose, "arm_upper_l", 0, -deg, -175.0, 75.0),
+        "arm_r_raise" => add(pose, "arm_upper_r", 0, -deg, -175.0, 75.0),
+        "arm_l_out" => {
+            let s = arm_out_sign(pose, "arm_upper_l", true);
+            add(pose, "arm_upper_l", 2, s * deg, -140.0, 140.0);
+        }
+        "arm_r_out" => {
+            let s = arm_out_sign(pose, "arm_upper_r", false);
+            add(pose, "arm_upper_r", 2, s * deg, -140.0, 140.0);
+        }
+        "arm_l_in" => {
+            let s = arm_out_sign(pose, "arm_upper_l", true);
+            add(pose, "arm_upper_l", 2, -s * deg, -140.0, 140.0);
+        }
+        "arm_r_in" => {
+            let s = arm_out_sign(pose, "arm_upper_r", false);
+            add(pose, "arm_upper_r", 2, -s * deg, -140.0, 140.0);
+        }
+        "elbow_l_bend" => add(pose, "arm_lower_l", 0, -deg, -145.0, 5.0),
+        "elbow_r_bend" => add(pose, "arm_lower_r", 0, -deg, -145.0, 5.0),
+        "leg_l_raise" => add(pose, "leg_upper_l", 0, -deg, -125.0, 60.0),
+        "leg_r_raise" => add(pose, "leg_upper_r", 0, -deg, -125.0, 60.0),
+        "knee_l_bend" => add(pose, "leg_lower_l", 0, deg, -5.0, 145.0),
+        "knee_r_bend" => add(pose, "leg_lower_r", 0, deg, -5.0, 145.0),
+        "head_turn" => add(pose, "head", 1, -deg, -75.0, 75.0),
+        "head_nod" => add(pose, "head", 0, deg, -45.0, 55.0),
+        "head_tilt" => add(pose, "head", 2, deg, -40.0, 40.0),
+        "lean_fwd" | "lean_forward" => add(pose, "spine", 0, deg, -35.0, 75.0),
+        "lean_side" => add(pose, "spine", 2, deg, -35.0, 35.0),
+        "torso_twist" => add(pose, "spine", 1, -deg, -60.0, 60.0),
+        _ => return false,
+    }
+    true
+}
+
+const KNOWN_ANIM_KEYS: &[&str] = &[
+    "t",
+    "time",
+    "expr",
+    "mouth",
+    "blush",
+    "interp",
+    "pose",
+    "preset",
+    "root",
+    "pelvis",
+    "spine",
+    "chest",
+    "neck",
+    "head",
+    "arm_ul",
+    "arm_ll",
+    "arm_ur",
+    "arm_lr",
+    "leg_ul",
+    "leg_ll",
+    "leg_ur",
+    "leg_lr",
+    "arm_upper_l",
+    "arm_lower_l",
+    "hand_l",
+    "arm_upper_r",
+    "arm_lower_r",
+    "hand_r",
+    "leg_upper_l",
+    "leg_lower_l",
+    "foot_l",
+    "leg_upper_r",
+    "leg_lower_r",
+    "foot_r",
+    "arm_l_raise",
+    "arm_r_raise",
+    "arm_l_out",
+    "arm_r_out",
+    "arm_l_in",
+    "arm_r_in",
+    "elbow_l_bend",
+    "elbow_r_bend",
+    "leg_l_raise",
+    "leg_r_raise",
+    "knee_l_bend",
+    "knee_r_bend",
+    "head_turn",
+    "head_nod",
+    "head_tilt",
+    "lean_fwd",
+    "lean_forward",
+    "lean_side",
+    "torso_twist",
+];
+
+/// Extract top-level egocentric pose overrides (`arm_l_raise=...`, `head_turn=...`) from a `synth`
+/// parameter map on top of the resolved `base_pose`.
+fn collect_top_level_pose_overrides(
+    params: &BTreeMap<String, String>,
+    base_pose_name: Option<&str>,
+) -> Result<BTreeMap<String, [f64; 3]>> {
+    let mut egocentric: Vec<(&str, f64)> = Vec::new();
+    let mut raw_joints: Vec<(String, [f64; 3])> = Vec::new();
+    for (k, v) in params {
+        let low = k.to_ascii_lowercase();
+        let mut probe = BTreeMap::new();
+        if apply_egocentric_modifier(&mut probe, &low, 0.0) {
+            let deg = v.trim().parse::<f64>().map_err(|_| {
+                EngineError::msg(format!("invalid angle `{v}` for pose modifier `{k}`"))
+            })?;
+            egocentric.push((k.as_str(), deg));
+        } else if is_known_joint_name(expand_joint_alias(&low)) {
+            raw_joints.push((expand_joint_alias(&low).to_owned(), parse_vec3_csv(v)?));
+        }
+    }
+    if egocentric.is_empty() && raw_joints.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut out = base_pose_name.map(humanoid_preset_pose).unwrap_or_default();
+    for (k, deg) in egocentric {
+        apply_egocentric_modifier(&mut out, &k.to_ascii_lowercase(), deg);
+    }
+    for (joint, deg) in raw_joints {
+        out.insert(joint, deg);
+    }
+    Ok(out)
+}
+
+fn is_known_joint_name(name: &str) -> bool {
+    matches!(
+        name,
+        "pelvis"
+            | "spine"
+            | "chest"
+            | "neck"
+            | "head"
+            | "arm_upper_l"
+            | "arm_lower_l"
+            | "hand_l"
+            | "arm_upper_r"
+            | "arm_lower_r"
+            | "hand_r"
+            | "leg_upper_l"
+            | "leg_lower_l"
+            | "foot_l"
+            | "leg_upper_r"
+            | "leg_lower_r"
+            | "foot_r"
+    )
+}
+
 /// Parse compact keyframe DSL written directly on a `synth` line:
-/// `time[+step]:expr:mouth[:blush][:root=x,y,z][:joint=rx,ry,rz;...] | ...`
-///
-/// Joint aliases: `pelvis`, `spine`, `chest`, `neck`, `head`, `arm_ul`/`arm_upper_l`,
-/// `arm_ll`/`arm_lower_l`, `arm_ur`/`arm_upper_r`, `arm_lr`/`arm_lower_r`,
-/// `leg_ul`/`leg_upper_l`, `leg_ll`/`leg_lower_l`, `leg_ur`/`leg_upper_r`, `leg_lr`/`leg_lower_r`.
-fn parse_anim_dsl(dsl: &str, with_expressions: bool) -> Result<Vec<HumanoidKeyframeSpec>> {
+/// `time[!];pose=peace;arm_l_raise=20;expr=open;mouth=smile[;root=x,y,z][;arm_ul=rx,ry,rz] | ...`
+fn parse_anim_dsl(
+    dsl: &str,
+    with_expressions: bool,
+    default_pose: Option<&str>,
+) -> Result<Vec<HumanoidKeyframeSpec>> {
     let mut kfs = Vec::new();
     for raw_kf in dsl.split('|') {
         let seg = raw_kf.trim();
@@ -183,6 +357,8 @@ fn parse_anim_dsl(dsl: &str, with_expressions: bool) -> Result<Vec<HumanoidKeyfr
         let mut expr = "open";
         let mut mouth = "smile";
         let mut blush = false;
+        let mut ego_mods: Vec<(String, f64)> = Vec::new();
+        let mut raw_joints: Vec<(String, [f64; 3])> = Vec::new();
         for (idx, tok) in seg
             .split(';')
             .map(str::trim)
@@ -216,13 +392,37 @@ fn parse_anim_dsl(dsl: &str, with_expressions: bool) -> Result<Vec<HumanoidKeyfr
                     "mouth" => mouth = val,
                     "blush" => blush = matches!(val, "1" | "true" | "yes"),
                     "interp" => kf.interpolation = Some(val.to_owned()),
-                    "preset" => kf.preset = Some(val.to_owned()),
+                    "preset" | "pose" => {
+                        validate_humanoid_pose_expr(val).map_err(EngineError::msg)?;
+                        kf.preset = Some(val.to_owned());
+                    }
                     "root" => {
                         kf.root_pos = Some(parse_vec3_csv(val)?);
                     }
-                    joint_alias => {
-                        let joint = expand_joint_alias(joint_alias);
-                        kf.pose.insert(joint.to_owned(), parse_vec3_csv(val)?);
+                    other => {
+                        let mut probe = BTreeMap::new();
+                        if apply_egocentric_modifier(&mut probe, other, 0.0) {
+                            let deg = val.parse::<f64>().map_err(|_| {
+                                EngineError::msg(format!(
+                                    "invalid angle `{val}` for pose modifier `{other}`"
+                                ))
+                            })?;
+                            ego_mods.push((other.to_owned(), deg));
+                        } else {
+                            let joint = expand_joint_alias(other);
+                            if !is_known_joint_name(joint) {
+                                let hint = kerf_model::catalog::suggest_param(
+                                    other,
+                                    KNOWN_ANIM_KEYS.iter().copied(),
+                                )
+                                .map(|s| format!("; did you mean `{s}`?"))
+                                .unwrap_or_default();
+                                return Err(EngineError::msg(format!(
+                                    "unknown synth anim key `{other}`{hint}"
+                                )));
+                            }
+                            raw_joints.push((joint.to_owned(), parse_vec3_csv(val)?));
+                        }
                     }
                 }
             } else {
@@ -232,9 +432,31 @@ fn parse_anim_dsl(dsl: &str, with_expressions: bool) -> Result<Vec<HumanoidKeyfr
                     "mouth_open" | "grin" => mouth = "open",
                     "blush" => blush = true,
                     "step" => kf.interpolation = Some("step".to_owned()),
-                    _ => {}
+                    other => {
+                        // Allow bare semantic pose names in anim keyframes (e.g. `0;peace;happy;smile`).
+                        if validate_humanoid_pose_expr(other).is_ok() {
+                            kf.preset = Some(other.to_owned());
+                        }
+                    }
                 }
             }
+        }
+        // Apply egocentric deltas additively on top of the active semantic pose, then raw overrides.
+        if !ego_mods.is_empty() {
+            let base_name = kf.preset.as_deref().or(default_pose);
+            let mut merged = base_name.map(humanoid_preset_pose).unwrap_or_default();
+            for (k, deg) in ego_mods {
+                apply_egocentric_modifier(&mut merged, &k, deg);
+            }
+            kf.pose.extend(merged);
+        }
+        for (joint, deg) in raw_joints {
+            kf.pose.insert(joint, deg);
+        }
+        if kf.root_pos.is_none()
+            && let Some(preset_name) = kf.preset.as_deref()
+        {
+            kf.root_pos = humanoid_preset_root_offset(preset_name);
         }
         if with_expressions {
             kf.visible = expr_visible(expr, mouth, blush);
@@ -347,8 +569,13 @@ fn build_basic_humanoid(params: &BTreeMap<String, String>) -> Result<SynthSceneS
     let h = param_f64(params, "height", 1.72);
     let b = param_f64(params, "build", 1.0);
     let color = param_str(params, "color", "#c0c4cc");
+    let base_pose = params.get("pose").or_else(|| params.get("preset")).cloned();
+    if let Some(p) = base_pose.as_deref() {
+        validate_humanoid_pose_expr(p).map_err(EngineError::msg)?;
+    }
+    let pose_overrides = collect_top_level_pose_overrides(params, base_pose.as_deref())?;
     let keyframes = match params.get("anim") {
-        Some(dsl) => parse_anim_dsl(dsl, false)?,
+        Some(dsl) => parse_anim_dsl(dsl, false, base_pose.as_deref())?,
         None => Vec::new(),
     };
     let mut animations = BTreeMap::new();
@@ -356,7 +583,10 @@ fn build_basic_humanoid(params: &BTreeMap<String, String>) -> Result<SynthSceneS
         if let Some(name) = k.strip_prefix("anim_")
             && !name.is_empty()
         {
-            animations.insert(name.to_owned(), parse_anim_dsl(v, false)?);
+            animations.insert(
+                name.to_owned(),
+                parse_anim_dsl(v, false, base_pose.as_deref())?,
+            );
         }
     }
     Ok(SynthSceneSpec {
@@ -365,8 +595,8 @@ fn build_basic_humanoid(params: &BTreeMap<String, String>) -> Result<SynthSceneS
             PartShape::Humanoid {
                 height: Some(h),
                 build: Some(b),
-                preset: params.get("preset").cloned(),
-                pose: BTreeMap::new(),
+                preset: base_pose,
+                pose: pose_overrides,
                 keyframes,
                 colors: BTreeMap::new(),
                 animations,
@@ -400,9 +630,16 @@ fn build_stylized_character(params: &BTreeMap<String, String>) -> Result<SynthSc
     let prop = param_str(params, "prop", "none");
     let prop_col = param_str(params, "prop_color", "#2a2438");
     let default_expr = param_str(params, "expr", "open");
+    let base_pose = params
+        .get("pose")
+        .or_else(|| params.get("preset"))
+        .map(String::as_str)
+        .unwrap_or("stand");
+    validate_humanoid_pose_expr(base_pose).map_err(EngineError::msg)?;
+    let pose_overrides = collect_top_level_pose_overrides(params, Some(base_pose))?;
 
     let mut keyframes = match params.get("anim") {
-        Some(dsl) => parse_anim_dsl(dsl, true)?,
+        Some(dsl) => parse_anim_dsl(dsl, true, Some(base_pose))?,
         None => Vec::new(),
     };
     let mut animations = BTreeMap::new();
@@ -410,7 +647,7 @@ fn build_stylized_character(params: &BTreeMap<String, String>) -> Result<SynthSc
         if let Some(name) = k.strip_prefix("anim_")
             && !name.is_empty()
         {
-            animations.insert(name.to_owned(), parse_anim_dsl(v, true)?);
+            animations.insert(name.to_owned(), parse_anim_dsl(v, true, Some(base_pose))?);
         }
     }
     if keyframes.is_empty() && !animations.is_empty() {
@@ -453,8 +690,8 @@ fn build_stylized_character(params: &BTreeMap<String, String>) -> Result<SynthSc
         PartShape::Humanoid {
             height: Some(h),
             build: Some(b),
-            preset: Some(param_str(params, "preset", "stand").to_owned()),
-            pose: BTreeMap::new(),
+            preset: Some(base_pose.to_owned()),
+            pose: pose_overrides,
             keyframes,
             colors,
             animations,

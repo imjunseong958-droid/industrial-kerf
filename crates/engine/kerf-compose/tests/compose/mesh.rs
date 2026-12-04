@@ -2021,3 +2021,56 @@ fn camera_look_at_tracks_3d_subject_in_vertical_orbit() {
         );
     }
 }
+
+#[test]
+fn camera_toric_framing_holds_headroom_and_horizontal_offset() {
+    // Subject placed at awkward height/y/z (`height=1.62 y=0.44 z=0.35`): without `framing`,
+    // blind coordinates clip off-screen; with `framing=full headroom=0.12 frame_x=-0.15`,
+    // Toric projective framing must land top near y=0.12 and center x near 0.35.
+    let doc = concat!(
+        "kerf 1\n",
+        "project name=\"toric_framing\"\n",
+        "sequence s1 rate=24 size=320x180 audio=48000\n",
+        "  track V1 video\n",
+        "    clip hero gen=mesh@1 at=0f dur=12f\n",
+        "      set kind=box width=0.35 height=1.62 length=0.25 color=#30d060 y=0.44 z=0.35\n",
+        "  track V2 video\n",
+        "    clip cam gen=camera@1 at=0f dur=12f\n",
+        "      set look_at=\"hero\" framing=full headroom=0.12 frame_x=-0.15 fov=39\n",
+    );
+    let project = kerf_lang::parse_document(doc, Catalog::builtin())
+        .unwrap()
+        .project;
+    let comp = Compositor::new(&project, Catalog::builtin(), &ComposeOptions::default()).unwrap();
+    let fr = comp.frame(Rate::FPS_24.time_of(0), 1.0);
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (fr.width, 0u32, fr.height, 0u32);
+    let mut n = 0usize;
+    for y in 0..fr.height {
+        for x in 0..fr.width {
+            let i = ((y * fr.width + x) * 4) as usize;
+            if fr.rgba[i + 1] > 100 && fr.rgba[i] < 80 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+                n += 1;
+            }
+        }
+    }
+    assert!(n > 200, "hero must be clearly framed (n={n})");
+    let top_frac = min_y as f64 / fr.height as f64;
+    let bot_frac = (max_y + 1) as f64 / fr.height as f64;
+    let cx_frac = ((min_x + max_x) as f64 * 0.5) / fr.width as f64;
+    assert!(
+        (top_frac - 0.12).abs() < 0.05,
+        "expected headroom ~0.12, got top={top_frac:.3} (bot={bot_frac:.3})"
+    );
+    assert!(
+        bot_frac < 0.98,
+        "full framing must not clip bottom edge (bot={bot_frac:.3})"
+    );
+    assert!(
+        (cx_frac - 0.35).abs() < 0.05,
+        "expected frame_x=-0.15 -> screen cx ~0.35, got {cx_frac:.3}"
+    );
+}

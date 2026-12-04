@@ -65,3 +65,50 @@ overwrite gen=title text="Day One" dur=48f at=01:00:00:00 on=V2 y=0.3
     assert_eq!(replayed.project, applied.project, "{printed}");
     assert!(!printed.contains("use "), "{printed}");
 }
+
+#[test]
+fn macros_lower_loops_grid_and_pills_into_canonical_ops() {
+    let doc = r#"kerf 1
+project name="macros"
+sequence s1 name="Main" rate=24 size=1280x720 audio=48000
+  track V1 video
+  track V2 video
+  track V3 video
+  track V4 video
+"#;
+    let project = parse_document(doc, Catalog::builtin()).unwrap().project;
+    let script = r#"
+let step = 24f
+grid rows=2 cols=2 at=0f dur=96f on=V1,V2,V3,V4 gap=0.02 prefix=quad gen=shape@1
+for (i, col) in [#ff5080, #50a0ff, #60d080, #f0c040]
+  set quad_${i} fill=${col}
+end
+track add V5 video name="PillBG"
+track add V6 video name="PillTxt"
+pills on=V5,V6 prefix=sub y=0.38 bg=#161624 color=#ffffff size=0.042
+  0f..24f "First caption"
+  24f..48f "Second caption"
+  48f..72f "Third caption"
+end
+"#;
+    let applied = run(&project, script);
+    // 4 grid clips + 4 color sets + 2 named tracks (AddTrack+SetTrack each) + 3*2 pill clips = 18 ops.
+    assert_eq!(applied.ops.len(), 18);
+    for i in 0..4 {
+        assert!(applied.project.clip(&format!("quad_{i}")).is_some());
+    }
+    for i in 0..3 {
+        assert!(applied.project.clip(&format!("sub_{i}_bg")).is_some());
+        assert!(applied.project.clip(&format!("sub_{i}_txt")).is_some());
+    }
+    // Canonical printed document is pure flat `.kerf` that round-trips cleanly.
+    let printed = crate::doc::print_document(
+        &applied.project,
+        Catalog::builtin(),
+        crate::doc::PrintOptions::default(),
+    );
+    let reparsed = parse_document(&printed, Catalog::builtin())
+        .unwrap()
+        .project;
+    assert_eq!(reparsed, applied.project);
+}

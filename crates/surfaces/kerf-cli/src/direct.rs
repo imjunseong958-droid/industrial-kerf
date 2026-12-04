@@ -93,6 +93,33 @@ pub(crate) struct CatalogArgs {
 }
 
 #[derive(Debug, clap::Args)]
+pub(crate) struct InspectArgs {
+    /// `.kerf` document or project directory (defaults to `--dir` or `.`).
+    pub(crate) project: Option<PathBuf>,
+    /// Sequence timestamp(s) to inspect: e.g. `18f`, `1.5s`, or comma-separated `18f,70f,112f`.
+    #[arg(long, default_value = "0f")]
+    pub(crate) at: String,
+    /// Sequence id to inspect; the first sequence when omitted.
+    #[arg(long)]
+    pub(crate) sequence: Option<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct EditArgs {
+    /// `.kerf` document or project directory (defaults to `--dir` or `.`).
+    pub(crate) project: Option<PathBuf>,
+    /// Edit script file (supports `let`, `for`, `grid`, `pills` macros), or `-` to read stdin.
+    #[arg(long)]
+    pub(crate) script: PathBuf,
+    /// Validate and print diff without writing `project.kerf`.
+    #[arg(long)]
+    pub(crate) dry_run: bool,
+    /// Include the macro-expanded canonical script in the JSON output.
+    #[arg(long)]
+    pub(crate) show_expanded: bool,
+}
+
+#[derive(Debug, clap::Args)]
 pub(crate) struct SynthArgs {
     /// JSON spec file describing `parts` (or `-` to read from stdin). Accepts the same schema as MCP `synth`.
     pub(crate) spec: PathBuf,
@@ -204,7 +231,50 @@ pub(crate) fn run_render(args: &RenderArgs, requested_dir: Option<&Path>) -> Res
     Ok(())
 }
 
-pub(crate) fn run_check(project: Option<&Path>, requested_dir: Option<&Path>) -> Result<()> {
+fn extract_suggested_scripts(diags: &[kerf_model::Diagnostic]) -> Vec<Value> {
+    let mut fixes = Vec::new();
+    for diag in diags {
+        let entity = diag.entity.as_ref().map(kerf_model::Id::as_str);
+        if diag.code == "pattern.occluded" || diag.code == "pattern.overlap" {
+            if let (Some(clip), Some(rest)) = (entity, diag.message.split("try `fill_line=").nth(1))
+                && let Some(val) = rest.split('`').next()
+            {
+                fixes.push(json!({
+                    "code": diag.code,
+                    "entity": clip,
+                    "script": format!("set {clip} fill_line={val}"),
+                }));
+            }
+        } else if diag.code == "transition.handles" {
+            // Collect backticked `slip ...` suggestions directly from the validator message.
+            let mut rest = diag.message.as_str();
+            let mut scripts = Vec::new();
+            while let Some(idx) = rest.find("`slip ") {
+                let after = &rest[idx + 1..];
+                if let Some(end) = after.find('`') {
+                    scripts.push(after[..end].to_owned());
+                    rest = &after[end + 1..];
+                } else {
+                    break;
+                }
+            }
+            if !scripts.is_empty() {
+                fixes.push(json!({
+                    "code": diag.code,
+                    "entity": entity,
+                    "script": scripts.join("\n"),
+                }));
+            }
+        }
+    }
+    fixes
+}
+
+pub(crate) fn run_check(
+    project: Option<&Path>,
+    requested_dir: Option<&Path>,
+    apply_fixes: bool,
+) -> Result<()> {
     let path = resolve_document(project, requested_dir)?;
     let text = std::fs::read_to_string(&path)
         .map_err(|error| anyhow!("reading {}: {error}", path.display()))?;
@@ -213,6 +283,30 @@ pub(crate) fn run_check(project: Option<&Path>, requested_dir: Option<&Path>) ->
     kerf_engine::render::still::install_project_fonts(folder);
     match kerf_lang::parse_document(&text, Catalog::builtin()) {
         Ok(mut parsed) => {
+            let mut applied_scripts: Vec<String> = Vec::new();
+            let mut fixes = extract_suggested_scripts(&parsed.warnings);
+            if apply_fixes && !fixes.is_empty() {
+                let combined: Vec<String> = fixes
+                    .iter()
+                    .filter_map(|f| f.get("script").and_then(Value::as_str).map(str::to_owned))
+                    .collect();
+                let script_text = combined.join("\n");
+                if let Ok(applied) =
+                    kerf_lang::apply_script(&parsed.project, Catalog::builtin(), &script_text)
+                {
+                    let updated = kerf_lang::print_document(
+                        &applied.project,
+                        Catalog::builtin(),
+                        kerf_lang::PrintOptions::default(),
+                    );
+                    std::fs::write(&path, &updated)?;
+                    applied_scripts = combined;
+                    if let Ok(reparsed) = kerf_lang::parse_document(&updated, Catalog::builtin()) {
+                        parsed = reparsed;
+                        fixes = extract_suggested_scripts(&parsed.warnings);
+                    }
+                }
+            }
             parsed.project.resolve_paths(Catalog::builtin(), folder);
             let missing_media: Vec<Value> = parsed
                 .project
@@ -254,11 +348,14 @@ pub(crate) fn run_check(project: Option<&Path>, requested_dir: Option<&Path>) ->
                     "missing_media": missing_media,
                     "sequences": sequences,
                     "warnings": warnings,
+                    "fixes": fixes,
+                    "applied_fixes": applied_scripts,
                 }))?
             );
             Ok(())
         }
         Err(errors) => {
+            let fixes = extract_suggested_scripts(&errors);
             let formatted: Vec<Value> = errors
                 .iter()
                 .map(|diag| {
@@ -277,6 +374,7 @@ pub(crate) fn run_check(project: Option<&Path>, requested_dir: Option<&Path>) ->
                     "ok": false,
                     "path": path,
                     "errors": formatted,
+                    "fixes": fixes,
                 }))?
             );
             bail!("{} validation error(s) in {}", errors.len(), path.display());
@@ -315,6 +413,124 @@ pub(crate) fn run_qc(
         &CancellationToken::new(),
     )?;
     println!("{}", serde_json::to_string(&qc)?);
+    Ok(())
+}
+
+pub(crate) fn run_inspect(args: &InspectArgs, requested_dir: Option<&Path>) -> Result<()> {
+    let path = resolve_document(args.project.as_deref(), requested_dir)?;
+    let (document, _) = load_project_document(&path)?;
+    let seq = match args.sequence.as_deref() {
+        Some(id) => document
+            .sequence(id)
+            .ok_or_else(|| anyhow!("sequence `{id}` not found"))?,
+        None => document
+            .sequences
+            .first()
+            .ok_or_else(|| anyhow!("project has no sequences"))?,
+    };
+    let rate = seq.rate;
+    let tokens: Vec<&str> = args
+        .at
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        bail!("--at cannot be empty");
+    }
+    let mut frames = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        let frame_idx = kerf_engine::render::still::parse_at_token(tok, rate)?;
+        let report = kerf_engine::analysis::shows::inspect_frame(
+            &document,
+            Some(seq.id.as_str()),
+            rate.time_of(frame_idx),
+        )?;
+        frames.push(report);
+    }
+    if frames.len() == 1 {
+        println!("{}", serde_json::to_string_pretty(&frames[0])?);
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "frames": frames }))?
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn run_edit(args: &EditArgs, requested_dir: Option<&Path>) -> Result<()> {
+    let path = resolve_document(args.project.as_deref(), requested_dir)?;
+    let before_text = std::fs::read_to_string(&path)
+        .map_err(|error| anyhow!("reading {}: {error}", path.display()))?;
+    let script_raw = if args.script.as_os_str() == "-" {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        buf
+    } else {
+        std::fs::read_to_string(&args.script)
+            .map_err(|error| anyhow!("reading {}: {error}", args.script.display()))?
+    };
+    let folder = project_folder(&path);
+    kerf_model::look::install_project_looks(folder).map_err(anyhow::Error::msg)?;
+    let parsed = kerf_lang::parse_document(&before_text, Catalog::builtin()).map_err(|errs| {
+        anyhow!(
+            "parsing {}: {}",
+            path.display(),
+            errs.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+    })?;
+    let expanded = kerf_lang::expand_script(&script_raw).map_err(|errs| {
+        anyhow!(
+            "macro expansion failed: {}",
+            errs.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+    })?;
+    let applied = kerf_lang::apply_script(&parsed.project, Catalog::builtin(), &script_raw)
+        .map_err(|errs| {
+            anyhow!(
+                "edit script failed: {}",
+                errs.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        })?;
+    let after_text = kerf_lang::print_document(
+        &applied.project,
+        Catalog::builtin(),
+        kerf_lang::PrintOptions::default(),
+    );
+    if !args.dry_run {
+        std::fs::write(&path, &after_text)?;
+    }
+    let post_warnings: Vec<String> = kerf_model::validate(&applied.project, Catalog::builtin())
+        .into_iter()
+        .filter(|d| d.severity == kerf_model::Severity::Warning)
+        .map(|d| d.to_string())
+        .collect();
+    let diff = kerf_lang::diff_text(&before_text, &after_text);
+    let mut payload = json!({
+        "ok": true,
+        "path": path,
+        "dry_run": args.dry_run,
+        "ops": applied.ops.len(),
+        "input_lines": script_raw.lines().filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#')).count(),
+        "expanded_lines": expanded.lines().filter(|l| !l.trim().is_empty()).count(),
+        "warnings": post_warnings,
+        "diff": diff,
+    });
+    if args.show_expanded {
+        payload["expanded"] = json!(expanded);
+    }
+    println!("{}", serde_json::to_string_pretty(&payload)?);
     Ok(())
 }
 

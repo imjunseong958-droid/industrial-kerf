@@ -604,7 +604,72 @@ impl Scene {
                         None => local,
                     }
                 };
-                seen_by = seen_by.aimed(target_world, lens.pan, lens.tilt, lens.roll);
+                let framing = camera
+                    .and_then(|clip| generated(def, clip, "framing", at))
+                    .and_then(|value| match value {
+                        Value::Enum(s) => Some(s),
+                        _ => None,
+                    });
+                if let Some((sub_frac, desired_fill)) = framing.as_deref().and_then(|f| match f {
+                    "ecu" => Some((0.22_f64, 0.72_f64)),
+                    "closeup" => Some((0.34_f64, 0.68_f64)),
+                    "mcu" => Some((0.50_f64, 0.76_f64)),
+                    "medium" => Some((0.65_f64, 0.80_f64)),
+                    "full" => Some((1.00_f64, 0.80_f64)),
+                    "wide" => Some((1.00_f64, 0.55_f64)),
+                    _ => None,
+                }) {
+                    // Projective / Toric camera framing: solve exact distance and screen-plane aim
+                    // from the target's actual 3D vertical extent so headroom and shot scale hold
+                    // across any character height, y-offset, z-depth, or FOV.
+                    let mesh_def = Catalog::builtin().fx("mesh");
+                    let raw_h = if is_generator(target_clip, "mesh") {
+                        generated(mesh_def, target_clip, "height", at)
+                            .and_then(|v| v.as_number())
+                            .unwrap_or(1.0)
+                    } else {
+                        1.0
+                    };
+                    let t_clip = target_clip.time_at(at);
+                    let sc = number(&param(target_clip, "scale").value_at(t_clip)).abs();
+                    let sc_y = number(&param(target_clip, "scale_y").value_at(t_clip)).abs();
+                    let world_h = (raw_h * sc * sc_y * height).max(1.0);
+                    let headroom = read("headroom", 0.10).clamp(0.0, 0.45);
+                    let frame_x = read("frame_x", 0.0).clamp(-0.45, 0.45);
+                    let f_fill = if sub_frac >= 0.99 {
+                        desired_fill.min((0.96 - headroom).max(0.20))
+                    } else {
+                        desired_fill
+                    };
+                    let h_sub = sub_frac * world_h;
+                    let dist = (seen_by.focal * h_sub / (height * f_fill)).max(height * 0.08);
+                    // World +Y is down: top of subject (head crown) sits at `target_world[1] - 0.5 * world_h`.
+                    let y_top = target_world[1] - 0.5 * world_h;
+                    let world_frame_h = h_sub / f_fill;
+                    let y_aim = y_top + (0.5 - headroom) * world_frame_h;
+                    let aim_center = [target_world[0], y_aim, target_world[2]];
+                    // Preserve the horizontal azimuth vector from the camera's placed eye to the
+                    // target (defaulting to straight front `-Z` if coincident).
+                    let dx = seen_by.eye[0] - target_world[0];
+                    let dz = seen_by.eye[2] - target_world[2];
+                    let horiz_len = (dx * dx + dz * dz).sqrt();
+                    let to_eye = if horiz_len > 1e-6 {
+                        [dx / horiz_len, 0.0, dz / horiz_len]
+                    } else {
+                        [0.0, 0.0, -1.0]
+                    };
+                    let base_forward = times(to_eye, -1.0);
+                    let right_raw = cross([0.0, 1.0, 0.0], base_forward);
+                    let right_len = dot(right_raw, right_raw).sqrt().max(1e-9);
+                    let cam_right = times(right_raw, 1.0 / right_len);
+                    let world_frame_w = world_frame_h * (width / height);
+                    // Shift aim laterally opposite `frame_x` so the subject lands at `0.5 + frame_x`.
+                    let shifted_aim = minus(aim_center, times(cam_right, frame_x * world_frame_w));
+                    seen_by.eye = add(shifted_aim, times(to_eye, dist));
+                    seen_by = seen_by.aimed(shifted_aim, lens.pan, lens.tilt, lens.roll);
+                } else {
+                    seen_by = seen_by.aimed(target_world, lens.pan, lens.tilt, lens.roll);
+                }
             }
         }
         let (eye, forward) = (seen_by.eye, seen_by.forward);

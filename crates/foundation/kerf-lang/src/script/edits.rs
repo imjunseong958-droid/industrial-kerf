@@ -99,14 +99,34 @@ impl Script<'_> {
             .map(|track| sequence.track(track.as_str()).and_then(|t| t.kind.domain()))
             .collect();
         let mut props: Vec<Params> = vec![Params::new(); tracks.len()];
-        for (key, arg) in fields.rest() {
+        let rest = fields.rest();
+        let line_cell = rest
+            .iter()
+            .find(|(k, _)| *k == "fill_cell")
+            .and_then(|(_, a)| match &a.value {
+                crate::lex::Atom::Word(w) | crate::lex::Atom::Str(w) => w.parse::<f64>().ok(),
+                _ => None,
+            })
+            .unwrap_or(0.1);
+        for (key, arg) in rest {
             if let Content::Generator { fx, params, .. } = &mut content
                 && let Some(def) = self.catalog.fx(fx.as_str()).and_then(|d| d.find(key))
             {
-                params.insert(
-                    key.to_owned(),
-                    parse_param(&arg.value, def, clock.rate).map_err(|m| fields.error(arg, m))?,
-                );
+                let param = if key == "fill_line" {
+                    crate::doc::parse_cell_relative_param(&arg.value, line_cell)
+                        .transpose()
+                        .map_err(|m| fields.error(arg, m))?
+                        .map_or_else(
+                            || {
+                                parse_param(&arg.value, def, clock.rate)
+                                    .map_err(|m| fields.error(arg, m))
+                            },
+                            Ok,
+                        )?
+                } else {
+                    parse_param(&arg.value, def, clock.rate).map_err(|m| fields.error(arg, m))?
+                };
+                params.insert(key.to_owned(), param);
                 continue;
             }
             let mut accepted = false;
@@ -145,7 +165,19 @@ impl Script<'_> {
                     ),
                 ));
             }
-            return Err(fields.error(arg, format!("no target track takes `{key}`")));
+            let mut known: Vec<&str> = Vec::new();
+            for domain in domains.iter().flatten() {
+                known.extend(self.catalog.props(*domain).iter().map(|d| d.name.as_str()));
+            }
+            if let Content::Generator { fx, .. } = &content
+                && let Some(def) = self.catalog.fx(fx.as_str())
+            {
+                known.extend(def.params.iter().map(|d| d.name.as_str()));
+            }
+            let hint = kerf_model::catalog::suggest_param(key, known)
+                .map(|s| format!("; did you mean `{s}`?"))
+                .unwrap_or_default();
+            return Err(fields.error(arg, format!("no target track takes `{key}`{hint}")));
         }
         fields.finish(1)?;
         let targets = tracks

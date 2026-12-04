@@ -174,6 +174,19 @@ impl<'a> TimeMap<'a> {
         rate.time_of(index.max(0))
     }
 
+    /// Like [`Self::nested`], clamping past the nested sequence's `duration` to its last frame so
+    /// auto-expanded transition handles hold boundary frames cleanly without black flashes.
+    pub fn nested_clamped(&self, at: Time, rate: Rate, duration: Time) -> Time {
+        let raw = self.nested(at, rate);
+        let last = (rate.frames_floor(duration) - 1).max(0);
+        let limit = rate.time_of(last);
+        if raw > limit {
+            limit
+        } else {
+            raw
+        }
+    }
+
     /// [`Self::source`] in seconds, from seconds of the clip's own time, for what asks at every
     /// sample or between two frames: as near as an `f64` comes.
     pub fn source_seconds(&self, time: f64) -> f64 {

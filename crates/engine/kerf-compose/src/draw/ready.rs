@@ -345,7 +345,7 @@ impl Drawing {
                 angle,
             } => {
                 let inner = &self.sequences[*nested];
-                let shown = map.nested(time, inner.rate);
+                let shown = map.nested_clamped(time, inner.rate, inner.duration);
                 let image = self.draw_nested_cached(*nested, shown, scale, angle.as_ref());
                 let per_source = image.w as f64 / f64::from(inner.width);
                 (image, per_source)

@@ -82,6 +82,12 @@ SPEC = {
         "warm_steps": 2,
         "decode": "vae",
         "session": "",
+        "edit_lambda": 0.0,
+        "region_lambdas": "",
+        "checkpoint_steps": "",
+        "fork_branch": "",
+        "reentry_step": 0,
+        "code_only": False,
         "negative": "",
     },
 }
@@ -2116,6 +2122,186 @@ def advect_latent_noise_tail(prev_eps_tail, motion_frames, t_vid_win, h_lat, w_l
     return (out, adv_exact, valid_t)
 
 
+# ---------------------------------------------------------------------------
+# 4D Scene-Graph-as-Pixels Control (Unified λ-field + 0-NFE Bypass + Checkpoint Tree)
+# ---------------------------------------------------------------------------
+
+
+def parse_region_lambdas(spec) -> dict:
+    """Parse per-ID λ preservation map from either a dict or compact `#rrggbb=0.9,...` string."""
+    if not spec:
+        return {}
+    if isinstance(spec, dict):
+        items = spec.items()
+    else:
+        items = []
+        for tok in str(spec).split(","):
+            tok = tok.strip()
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                items.append((k.strip(), v.strip()))
+    out = {}
+    for k, v in items:
+        ks = str(k).strip().lstrip("#")
+        if len(ks) != 6:
+            continue
+        try:
+            rgb = (int(ks[0:2], 16), int(ks[2:4], 16), int(ks[4:6], 16))
+            lam = max(0.0, min(1.0, float(v)))
+        except ValueError:
+            continue
+        out[rgb] = lam
+    return out
+
+
+def build_id_lambda_field(
+    ids_frames,
+    region_lambdas,
+    default_lambda: float = 0.0,
+    t_lat: int = 1,
+    h_lat: int = 1,
+    w_lat: int = 1,
+    tolerance: int = 14,
+):
+    """Map Kerf's deterministic `guide_ids` pass into a spatiotemporal λ(t, h, w) ∈ [0, 1] field.
+
+    Each pixel matching an ID color in `region_lambdas` receives that object's exact FlowEdit/SDEdit
+    preservation weight (0 = full SDEdit redraw, 1 = strict FlowEdit source lock), pooled into
+    the latent grid `(1, 1, t_lat, h_lat, w_lat)` as float32 numpy array.
+    """
+    import numpy as np
+
+    lam_default = float(np.clip(default_lambda, 0.0, 1.0))
+    parsed = parse_region_lambdas(region_lambdas)
+    if not ids_frames or not parsed:
+        return np.full((1, 1, max(1, t_lat), max(1, h_lat), max(1, w_lat)), lam_default, dtype=np.float32)
+
+    n_vid = len(ids_frames)
+    t_out = max(1, int(t_lat))
+    h_out = max(1, int(h_lat))
+    w_out = max(1, int(w_lat))
+    field = np.full((t_out, h_out, w_out), lam_default, dtype=np.float32)
+
+    for ti in range(t_out):
+        fi = min(n_vid - 1, round(ti * max(0, n_vid - 1) / max(1, t_out - 1))) if t_out > 1 else 0
+        im = ids_frames[fi].convert("RGB").resize((w_out, h_out))
+        arr = np.asarray(im, dtype=np.int16)
+        grid = np.full((h_out, w_out), lam_default, dtype=np.float32)
+        for (r, g, b), lam in parsed.items():
+            dist = np.abs(arr[..., 0] - r) + np.abs(arr[..., 1] - g) + np.abs(arr[..., 2] - b)
+            grid[dist <= tolerance * 3] = lam
+        field[ti] = grid
+    return field[None, None, ...]
+
+
+def compute_unified_lambda_velocity(v_tar, v_src, z_src, eps, lam):
+    """Unified Flow Matching velocity interpolating SDEdit (λ=0) and FlowEdit (λ=1):
+
+        v = (1 - λ) * v_tar + λ * (v_tar - v_src + (eps - z_src))
+
+    Accepts either scalar `lam` ∈ [0, 1] or a broadcastable spatiotemporal field `lam(B,1,T,H,W)`,
+    operating identically on numpy arrays and PyTorch tensors.
+    """
+    v_lin = eps - z_src
+    v_flowedit = v_tar - v_src + v_lin
+    return (1.0 - lam) * v_tar + lam * v_flowedit
+
+
+def apply_code_only_bypass(neural_frames, draft_frames, bypass_mask=None):
+    """Lossless 0-NFE exact pixel bypass for crisp typography, vector graphics, and UI overlays.
+
+    When `bypass_mask` is `None`, returns `draft_frames` directly (pure `code_only` mode, 0 VAE blur).
+    Otherwise composites exact `draft_frames` pixels where `bypass_mask > 0` onto `neural_frames`.
+    """
+    import numpy as np
+
+    draft = np.asarray(draft_frames, dtype=np.float32)
+    if draft.max() > 1.5:
+        draft = draft / 255.0
+    if bypass_mask is None:
+        return np.clip(draft, 0.0, 1.0)
+    neural = np.asarray(neural_frames, dtype=np.float32)
+    if neural.max() > 1.5:
+        neural = neural / 255.0
+    m = np.asarray(bypass_mask, dtype=np.float32)
+    if m.ndim == 3:
+        m = m[..., None]
+    m = np.clip(m, 0.0, 1.0)
+    return np.clip(m * draft + (1.0 - m) * neural, 0.0, 1.0)
+
+
+class TrajectoryCheckpointTree:
+    """In-memory bounded cache of mid-trajectory flow checkpoints for closed-loop branching.
+
+    Records `(step_idx, sigma, x_t, x0_hat)` snapshots along a denoising pass so a subsequent
+    `.kerf` scene-graph edit can fork from `reentry_step` via masked advection + λ-field
+    interpolation instead of re-denoising from pure noise (t=1).
+    """
+
+    def __init__(self, max_branches: int = 16, max_steps_per_branch: int = 8):
+        self._max_branches = max(1, int(max_branches))
+        self._max_steps = max(1, int(max_steps_per_branch))
+        self._branches: dict = {}
+        self._order: list = []
+
+    def record(self, branch_id: str, step_idx: int, sigma: float, x_t, v_t=None, cond_digest: str = ""):
+        x0_hat = (x_t - sigma * v_t) if v_t is not None else x_t
+        if branch_id not in self._branches:
+            self._branches[branch_id] = {}
+            self._order.append(branch_id)
+            while len(self._order) > self._max_branches:
+                evict = self._order.pop(0)
+                self._branches.pop(evict, None)
+        slot = self._branches[branch_id]
+        clone = lambda t: t.detach().clone() if hasattr(t, "detach") else t.copy()
+        slot[int(step_idx)] = {
+            "step": int(step_idx),
+            "sigma": float(sigma),
+            "x_t": clone(x_t),
+            "x0_hat": clone(x0_hat),
+            "cond_digest": str(cond_digest),
+        }
+        while len(slot) > self._max_steps:
+            oldest_step = min(slot.keys())
+            slot.pop(oldest_step, None)
+
+    def get(self, branch_id: str, step_idx: int):
+        slot = self._branches.get(branch_id)
+        if not slot:
+            return None
+        if int(step_idx) in slot:
+            return slot[int(step_idx)]
+        # Nearest recorded step at or before requested `step_idx`.
+        candidates = [s for s in slot.keys() if s <= int(step_idx)]
+        if not candidates:
+            return None
+        return slot[max(candidates)]
+
+    def fork_latent(self, branch_id: str, reentry_step: int, edited_x0, eps, mask_lat=None):
+        """Fork from `branch_id` at `reentry_step`, re-noising only the edited masked region.
+
+        Returns `(latents, sigma_reentry, steps_saved)` or `None` if no checkpoint exists.
+        """
+        ckpt = self.get(branch_id, reentry_step)
+        if ckpt is None:
+            return None
+        sigma = ckpt["sigma"]
+        base_x0 = ckpt["x0_hat"]
+        if mask_lat is not None:
+            blended_x0 = mask_lat * edited_x0 + (1.0 - mask_lat) * base_x0
+        else:
+            blended_x0 = edited_x0
+        x_reentry = (1.0 - sigma) * blended_x0 + sigma * eps
+        return x_reentry, sigma, ckpt["step"]
+
+    def list_steps(self, branch_id: str) -> list:
+        slot = self._branches.get(branch_id)
+        return sorted(slot.keys()) if slot else []
+
+
+_trajectory_tree = TrajectoryCheckpointTree()
+
+
 def _run_vace_cached(
     pipe,
     *,
@@ -2150,6 +2336,12 @@ def _run_vace_cached(
     eps_head_override=None,
     capture_eps=None,
     prefix_lock_frames=0,
+    edit_lambda=0.0,
+    region_lambdas=None,
+    ids_frames=None,
+    checkpoint_steps=None,
+    fork_branch="",
+    reentry_step=0,
     report,
     stopped,
 ):
@@ -2371,8 +2563,44 @@ def _run_vace_cached(
             stats["steps_run"] = n_warm
             used_warm = True
 
+    if not used_warm and fork_branch and int(reentry_step) > 0:
+        fork_src = prev["x0"] if (prev is not None and prev["x0"].shape == latents.shape) else latents
+        forked = _trajectory_tree.fork_latent(
+            str(fork_branch), int(reentry_step), fork_src, eps
+        )
+        if forked is not None:
+            fork_lat, fork_sigma, saved_step = forked
+            pipe.scheduler.set_timesteps(steps, device=device)
+            all_ts = pipe.scheduler.timesteps
+            if 0 < saved_step < len(all_ts):
+                pipe.scheduler.timesteps = all_ts[saved_step:]
+                latents = fork_lat
+                stats["forked_from"] = str(fork_branch)
+                stats["sigma_start"] = round(float(fork_sigma), 4)
+                stats["steps_saved"] = int(saved_step)
+                stats["steps_run"] = int(len(pipe.scheduler.timesteps))
+                used_warm = True
+
     if not used_warm:
         pipe.scheduler.set_timesteps(steps, device=device)
+
+    # Precompute spatiotemporal λ(t, h, w) field from Kerf's deterministic `ids` pass when
+    # unified SDEdit ↔ FlowEdit control is active.
+    lam_tensor = None
+    src_anchor_x0 = None
+    src_anchor_eps = None
+    if (float(edit_lambda) > 0.0 or region_lambdas) and prev is not None and prev["x0"].shape == latents.shape:
+        lam_np = build_id_lambda_field(
+            ids_frames,
+            region_lambdas,
+            default_lambda=float(edit_lambda),
+            t_lat=latents.shape[2],
+            h_lat=latents.shape[3],
+            w_lat=latents.shape[4],
+        )
+        lam_tensor = torch.from_numpy(lam_np).to(device=device, dtype=torch.float32)
+        src_anchor_x0 = prev["x0"].float()
+        src_anchor_eps = prev["eps"].float() if prev["eps"].shape == eps.shape else eps.float()
 
     vace_layers = pipe.transformer.config.vace_layers
     cond_scale = torch.full((len(vace_layers),), float(strength), device=device, dtype=tr_dtype)
@@ -2428,11 +2656,48 @@ def _run_vace_cached(
                         return_dict=False,
                     )[0]
                     noise_pred = noise_uncond + guidance * (noise_pred - noise_uncond)
+            if lam_tensor is not None and src_anchor_x0 is not None:
+                # Unified λ-field FlowEdit ↔ SDEdit velocity interpolation driven by Kerf `ids`:
+                # v = (1 - λ) * v_tar + λ * (v_tar - v_src + (eps - z_src)).
+                # Evaluate true contrastive source velocity v_src = v_θ(x_src_t, prev_cond).
+                x_src_t = ((1.0 - sigma_raw) * src_anchor_x0 + sigma_raw * src_anchor_eps).to(tr_dtype)
+                src_cond = prev.get("cond_latents")
+                if src_cond is None or src_cond.shape != step_cond.shape:
+                    src_cond = step_cond
+                with pipe.transformer.cache_context("src"):
+                    v_src = pipe.transformer(
+                        hidden_states=x_src_t,
+                        timestep=t_vec,
+                        encoder_hidden_states=prompt_embeds,
+                        control_hidden_states=src_cond.to(tr_dtype),
+                        control_hidden_states_scale=cond_scale,
+                        return_dict=False,
+                    )[0].float()
+                noise_pred = compute_unified_lambda_velocity(
+                    noise_pred.float(),
+                    v_src,
+                    src_anchor_x0,
+                    src_anchor_eps,
+                    lam_tensor,
+                ).to(noise_pred.dtype)
             latents = pipe.scheduler.step(noise_pred, ts, latents, return_dict=False)[0]
+            if checkpoint_steps and session_key and (i + 1) in checkpoint_steps:
+                _trajectory_tree.record(
+                    str(session_key),
+                    i + 1,
+                    sigma_raw,
+                    latents,
+                    v_t=noise_pred,
+                    cond_digest=str(stats.get("sigma_start", "")),
+                )
             report((i + 1) / max(1, n_run), f"step {i + 1} of {n_run}")
     _sync()
     stats["dit_ms"] = round((time.perf_counter() - t_dit) * 1000.0, 1)
     stats["cfg_steps"] = cfg_steps_run
+    if edit_lambda > 0.0 or region_lambdas:
+        stats["edit_lambda"] = float(edit_lambda)
+    if checkpoint_steps and session_key:
+        stats["checkpoints"] = _trajectory_tree.list_steps(str(session_key))
 
     if stopped():
         raise Stopped()
@@ -2479,6 +2744,7 @@ def _run_vace_cached(
             {
                 "x0": latents.detach().clone(),
                 "react": react_lat.detach().clone(),
+                "cond_latents": cond_latents.detach().clone(),
                 "eps": eps.detach().clone(),
                 "depth_lat": depth_lat_cur.detach().clone() if depth_lat_cur is not None else None,
                 "norm_lat": norm_lat_cur.detach().clone() if norm_lat_cur is not None else None,
@@ -2785,6 +3051,31 @@ def generate(request, out, report, stopped):
         else plan_temporal_windows(count, window_frames=window_frames, overlap_frames=window_overlap)
     )
 
+    edit_lambda = float(np.clip(number(more, "edit_lambda", 0.0), 0.0, 1.0))
+    region_lambdas = more.get("region_lambdas") or ""
+    fork_branch = str(more.get("fork_branch") or "").strip()
+    reentry_step = max(0, int(number(more, "reentry_step", 0)))
+    code_only = _flag(more, "code_only", False)
+    ckpt_raw = str(more.get("checkpoint_steps") or "").strip()
+    checkpoint_steps = {
+        int(tok.strip())
+        for tok in ckpt_raw.split(",")
+        if tok.strip().isdigit() and int(tok.strip()) > 0
+    }
+
+    if code_only and video:
+        # 0-NFE exact pixel bypass (no DiT steps, no VAE blur): lossless typography / vector graphics.
+        draft_np = np.stack(
+            [np.asarray(im.convert("RGB").resize((width, height)), dtype=np.float32) / 255.0 for im in video[:count]],
+            axis=0,
+        )
+        bypassed = apply_code_only_bypass(None, draft_np)
+        frames_u8 = (np.clip(bypassed, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+        _write_output(frames_u8, out, width, height, still, preview)
+        _last_stats = {"code_only": True, "steps_run": 0, "dit_ms": 0.0, "decode_ms": 0.0}
+        report(1.0, "code_only bypass")
+        return
+
     if len(windows) == 1:
         hook_handle, spectral_ctrl = _install_controller(
             count, len(references), trust_frames, bandwidth_frames, has_first
@@ -2820,6 +3111,12 @@ def generate(request, out, report, stopped):
                 soft_masks=soft_masks if use_bg_preserve else None,
                 rg_handoff=rg_handoff,
                 bg_fp=_file_fingerprint(bg_path or bundle_path) if use_bg_preserve else None,
+                edit_lambda=edit_lambda,
+                region_lambdas=region_lambdas,
+                ids_frames=ids_frames,
+                checkpoint_steps=checkpoint_steps,
+                fork_branch=fork_branch,
+                reentry_step=reentry_step,
                 report=report,
                 stopped=stopped,
             )

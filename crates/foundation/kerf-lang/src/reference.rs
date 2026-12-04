@@ -36,8 +36,9 @@ line, in order, all or none.
   `points={0f:0,0;0.5,0;0.5,0.5 24f:0.1,0;0.6,0;0.6,0.5}`, corners one for one. A third number on a corner, `0.5,0,12`, softens its edge by that many pixels.
 - `angle=V2` on a clip of a nested sequence shows or plays that track alone; `angle=""` undoes it. With none every
   track shows, the highest on top: each part of a multicam wants its own.
-- `gen=shape@1 align=left scale_x={0f:0 9f:1}` grows from its left edge at `x`, as a title; `gen=particles@1 rate=200 life=2 gravity=0.5` emits from the clip's center; a `title`'s `weight=900` picks its face, and `reveal={0f:0 24f:1} reveal_by=word` brings it in piece by piece.
+- `gen=shape@1 align=left scale_x={0f:0 9f:1}` grows from `x` (`fill_line=0.28cell`); `gen=particles@1 rate=200 life=2 gravity=0.5` emits from center; `title` `weight=900` picks face, `reveal={0f:0 24f:1} reveal_by=word` reveals piece by piece.
 - `three_d=true z=0.5 rotate_y=30` places a clip in depth, under `gen=camera@1` and `gen=light@1`. Adjacent 3D tracks draw far to near, cut where they cross.
+- Macros: `let`, `for i in 0..4 ... end` (`${i*24f}`), `grid`, `pills ... end`.
 
 ## Versions
 Effects, transitions, and generators are listed below as `id@version`.
@@ -101,7 +102,7 @@ lift|extract <clip> snaps to a pause, cut, musical beat, or sound onset.
 `shape.outline@1` adds an outline to a `gen=shape` clip, in order, by `mode` (add, subtract,
 intersect, difference), with the shape's own numbers and `x`, `y`, `rotation`.
 
-A media Kerf or a model makes has its steps under its line, written by `step` lines after `media add`: `synth {name} [spec=<file>] [kind=character|chair|humanoid ...]`, `render <sequence> {name}
+A media Kerf or a model makes has its steps under its line, written by `step` lines after `media add`: `synth {name} [spec=<file>] [kind=character|chair|humanoid pose=...]`, `render <sequence> {name}
 [size=WxH] [rate=<fps>] [pass=ids|depth|relative|normals|motion|clay] [matte=<clip>] [only=filmed]` (Kerf draws a guide, no sound, at a model's
 size and rate; `pass=depth`, `ids`, `clay`), `generate model=<name> prompt="…" [guide=|guide_<name>=|first=|last=|ref=<file>[@first|@last|@<n>f|@<s>s]]
 [signal=<clip>] [moves=<clip>] [cast=<name>] [style=<name>] [seconds=<n>] [size=WxH] [seed=<n>] [out={name}]`, or `join {part} … {name}`. `cast=`/`style=` name

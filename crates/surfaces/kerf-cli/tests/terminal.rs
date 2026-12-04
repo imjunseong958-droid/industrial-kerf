@@ -1164,3 +1164,129 @@ fn direct_synth_export_and_missing_glyph_check_work_without_kerfd() {
     let cache_json: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert!(cache_json["removed_files"].is_number(), "{cache_json}");
 }
+
+#[test]
+fn agentic_dsl_inspect_framing_poses_auto_handles_and_edit_macros() {
+    let dir = tempfile::tempdir().unwrap();
+    let doc_path = dir.path().join("project.kerf");
+
+    // 1. Semantic pattern lint + `kerf check --fix` automatically resolves occluded dots.
+    let doc_v1 = concat!(
+        "kerf 1\nproject name=\"agent_e2e\"\n",
+        "media monika path=\"media/monika.glb\" rate=24 dur=1f\n",
+        "  synth {out} kind=character height=1.62 pose=peace arm_l_out=15 head_tilt=8\n",
+        "sequence s_char rate=24 size=320x180 audio=48000\n",
+        "  track V1 video\n",
+        "    clip bg gen=shape@1 at=0f dur=24f\n",
+        "      set kind=rect width=2 height=1 fill=#ffd4e8 fill_2=#ff5ca8 fill_kind=dots fill_cell=0.16 fill_line=0.15\n",
+        "  track V2 video\n",
+        "    clip actor gen=mesh@1 at=0f dur=24f\n",
+        "      set file=\"media/monika.glb\" height=1.62 y=0.44 z=0.35 three_d=true cel_bands=3 ink=0.008\n",
+        "  track V3 video\n",
+        "    clip cam gen=camera@1 at=0f dur=24f\n",
+        "      set fov=39\n",
+        "  track V4 video\n",
+        "    clip sub gen=title@1 at=0f dur=24f\n",
+        "      set text=\"Hello!\" y=0.0 size=0.12 color=#ffffff\n",
+        "sequence s_next rate=24 size=320x180 audio=48000\n",
+        "  track V1 video\n",
+        "    clip bg2 gen=shape@1 at=0f dur=24f\n",
+        "      set kind=rect width=2 height=1 fill=#203050\n",
+        "sequence main rate=24 size=320x180 audio=48000\n",
+        "  track V1 video\n",
+        "    clip sc1 seq=s_char src=0f at=0f dur=24f\n",
+        "    clip sc2 seq=s_next src=0f at=24f dur=24f\n",
+        "    transition t1 from=sc1 to=sc2 fx=dissolve@1 dur=6f align=center\n",
+    );
+    std::fs::write(&doc_path, doc_v1).unwrap();
+
+    // Procedural nested sequences allow `transition dur=6f align=center` with `src=0f` (zero handle math!),
+    // while `kerf check --fix` catches and auto-fixes `pattern.occluded` on `bg`.
+    let (stdout, stderr, ok) = kerf_direct(&["check", doc_path.to_str().unwrap(), "--fix"]);
+    assert!(
+        ok,
+        "kerf check --fix failed: stdout={stdout} stderr={stderr}"
+    );
+    let chk: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(chk["ok"], true);
+    assert_eq!(chk["applied_fixes"].as_array().unwrap().len(), 1, "{chk}");
+
+    // 2. `kerf inspect --at 12f` catches blind-framing overlap/clipping on `s_char` BEFORE Toric framing.
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "inspect",
+        doc_path.to_str().unwrap(),
+        "--sequence",
+        "s_char",
+        "--at",
+        "12f",
+    ]);
+    assert!(ok, "kerf inspect failed: stderr={stderr}");
+    let insp_before: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert!(
+        !insp_before["issues"].as_array().unwrap().is_empty(),
+        "blind framing should flag clipping or overlap: {insp_before}"
+    );
+
+    // 3. Apply `kerf edit` with Toric `framing=full headroom=0.10` + `pills` macro + `for` loop.
+    let script_path = dir.path().join("fix.kerfscript");
+    std::fs::write(
+        &script_path,
+        concat!(
+            "use s_char\n",
+            "set cam look_at=\"actor\" framing=full headroom=0.10 frame_x=-0.12\n",
+            "delete sub\n",
+            "track add V5 video name=\"PillTxt\"\n",
+            "pills on=V4,V5 prefix=cap y=0.38 bg=#181828 color=#ffffff size=0.048\n",
+            "  0f..12f \"Line one\"\n",
+            "  12f..24f \"Line two\"\n",
+            "end\n",
+        ),
+    )
+    .unwrap();
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "edit",
+        doc_path.to_str().unwrap(),
+        "--script",
+        script_path.to_str().unwrap(),
+    ]);
+    assert!(ok, "kerf edit failed: stdout={stdout} stderr={stderr}");
+    let edit_res: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(edit_res["ok"], true);
+
+    // Re-inspect after Toric framing + pills: head clipping and face collision must be gone!
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "inspect",
+        doc_path.to_str().unwrap(),
+        "--sequence",
+        "s_char",
+        "--at",
+        "6f",
+    ]);
+    assert!(ok, "kerf inspect after edit failed: stderr={stderr}");
+    let insp_after: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let bad: Vec<&serde_json::Value> = insp_after["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "head_clipped" || i["kind"] == "text_overlaps_face")
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "expected clean framing after Toric framing + pills, got: {insp_after}"
+    );
+
+    // Render transition midpoint (`24f` on `main`) to verify procedural sequence auto-handles draw cleanly.
+    let trans_png = dir.path().join("out/transition_mid.png");
+    let (_, stderr, ok) = kerf_direct(&[
+        "frame",
+        doc_path.to_str().unwrap(),
+        "--sequence",
+        "main",
+        "--at",
+        "24f",
+        "--out",
+        trans_png.to_str().unwrap(),
+    ]);
+    assert!(ok, "transition render failed: stderr={stderr}");
+    assert!(trans_png.is_file());
+}
