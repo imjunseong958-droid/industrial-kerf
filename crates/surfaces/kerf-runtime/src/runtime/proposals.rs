@@ -71,7 +71,6 @@ impl Runtime {
             ));
         }
         author.validate()?;
-        self.check_revision(Some(base_revision))?;
         let edit = Edit::Script {
             script: script.to_owned(),
         };
@@ -97,6 +96,7 @@ impl Runtime {
             }
             return Ok(self.snapshot());
         }
+        self.check_revision(Some(base_revision))?;
         let revised = match revises {
             Some(id) => {
                 let index = find_proposal(&self.state.proposals, id)
@@ -235,7 +235,6 @@ impl Runtime {
                 "requestKey and proposalId are required",
             ));
         }
-        self.check_revision(Some(base_revision))?;
         let fingerprint = format!("{base_revision}:forward:{proposal_id}");
         if let Some(existing) = self
             .state
@@ -251,6 +250,7 @@ impl Runtime {
             }
             return Ok(self.snapshot());
         }
+        self.check_revision(Some(base_revision))?;
         let index = find_proposal(&self.state.proposals, proposal_id)
             .ok_or_else(|| proposal_not_found(proposal_id))?;
         let record = &self.state.proposals[index];

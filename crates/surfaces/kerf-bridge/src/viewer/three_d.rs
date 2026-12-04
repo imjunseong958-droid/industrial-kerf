@@ -160,11 +160,9 @@ fn sanitize_mesh_kind(mesh: Option<&str>) -> &'static str {
 
 fn next_mesh_clip_id(project: &Project) -> String {
     let existing: std::collections::HashSet<&str> = project
-        .sequences
-        .iter()
-        .flat_map(|s| &s.tracks)
-        .flat_map(|t| &t.clips)
-        .map(|c| c.id.as_str())
+        .ids()
+        .map(|id| id.as_str())
+        .chain(project.retired.iter().map(|id| id.as_str()))
         .collect();
     for i in 1..10_000 {
         let candidate = format!("m3d{i}");
@@ -195,6 +193,16 @@ pub fn plan_fit_3d(
     dir: &Path,
     spec: &Fit3dSpec<'_>,
 ) -> Result<Fit3dPlan, String> {
+    plan_fit_3d_in_sequence(project, dir, None, spec)
+}
+
+/// Multi-sequence variant of [`plan_fit_3d`] targeting `sequence` (or the first sequence when `None`).
+pub fn plan_fit_3d_in_sequence(
+    project: &Project,
+    dir: &Path,
+    sequence: Option<&str>,
+    spec: &Fit3dSpec<'_>,
+) -> Result<Fit3dPlan, String> {
     let Fit3dSpec {
         clip,
         bbox,
@@ -217,11 +225,15 @@ pub fn plan_fit_3d(
 
     let mut resolved = project.clone();
     kerf_runtime::resolve_media_paths(&mut resolved, dir);
-    let seq = resolved
-        .sequences
-        .first()
+    let seq = sequence
+        .and_then(|sid| resolved.sequences.iter().find(|s| s.id.as_str() == sid))
+        .or_else(|| resolved.sequences.first())
         .ok_or_else(|| "project has no sequence".to_owned())?;
     let seq_id = seq.id.as_str().to_owned();
+    let is_non_first_seq = resolved
+        .sequences
+        .first()
+        .is_some_and(|first| first.id.as_str() != seq_id);
 
     let found_clip = seq
         .tracks
@@ -254,12 +266,20 @@ pub fn plan_fit_3d(
         matches!(&found_clip.content, Content::Generator { fx, .. } if fx.as_str() == "mesh");
 
     let (mesh_clip_id, prepend_script, working_project) = if is_mesh {
-        (clip.to_owned(), String::new(), resolved)
+        let prefix = if is_non_first_seq {
+            format!("use {seq_id}")
+        } else {
+            String::new()
+        };
+        (clip.to_owned(), prefix, resolved)
     } else {
         let new_id = next_mesh_clip_id(&resolved);
         let track_id = "V_3d";
         let kind = sanitize_mesh_kind(mesh);
         let mut lines = Vec::new();
+        if is_non_first_seq {
+            lines.push(format!("use {seq_id}"));
+        }
         if !seq.tracks.iter().any(|t| t.id.as_str() == track_id) {
             lines.push(format!("track add {track_id} video"));
         }
@@ -354,38 +374,49 @@ pub struct TrackCameraPlan {
 }
 
 fn next_camera_clip_id(project: &Project) -> String {
+    let taken: std::collections::HashSet<&str> = project
+        .ids()
+        .map(|id| id.as_str())
+        .chain(project.retired.iter().map(|id| id.as_str()))
+        .collect();
     let mut n = 1usize;
     loop {
         let cand = format!("cam{n}");
-        let used = project
-            .sequences
-            .iter()
-            .flat_map(|s| &s.tracks)
-            .flat_map(|t| &t.clips)
-            .any(|c| c.id.as_str() == cand);
-        if !used {
+        if !taken.contains(cand.as_str()) {
             return cand;
         }
         n += 1;
     }
 }
 
-/// Plan a zero-model visual odometry camera track on the active sequence, producing an atomic
+/// Plan a zero-model visual odometry camera track on the first sequence, producing an atomic
 /// `.kerf` edit script adding a keyframed `gen=camera@1` clip on `V_cam`.
 pub fn plan_track_camera(
     project: &Project,
     dir: &Path,
     req: &TrackCameraRequest,
 ) -> Result<TrackCameraPlan, String> {
+    plan_track_camera_in_sequence(project, dir, None, req)
+}
+
+/// Multi-sequence variant of [`plan_track_camera`] targeting `sequence` (or first when `None`).
+pub fn plan_track_camera_in_sequence(
+    project: &Project,
+    dir: &Path,
+    sequence: Option<&str>,
+    req: &TrackCameraRequest,
+) -> Result<TrackCameraPlan, String> {
     let mut resolved = project.clone();
     kerf_runtime::resolve_media_paths(&mut resolved, dir);
-    let seq = resolved
-        .sequences
-        .first()
+    let seq = sequence
+        .and_then(|sid| resolved.sequences.iter().find(|s| s.id.as_str() == sid))
+        .or_else(|| resolved.sequences.first())
         .ok_or_else(|| "project has no sequence".to_owned())?;
     let seq_id = seq.id.as_str().to_owned();
 
-    // Reuse an existing camera clip on `V_cam` if present, otherwise pick a fresh `cam{n}` id.
+    // Reuse an existing camera track if present, but ALWAYS allocate a fresh non-retired clip id
+    // so `overwrite gen=camera@1 ... as=<id>` cleanly replaces any prior camera clip without
+    // colliding on `id.taken` / `id.retired` on re-track.
     let existing_cam = seq
         .tracks
         .iter()
@@ -393,10 +424,10 @@ pub fn plan_track_camera(
         .find(
             |(_, c)| matches!(&c.content, Content::Generator { fx, .. } if fx.as_str() == "camera"),
         );
-    let (track_id, clip_id) = match existing_cam {
-        Some((tid, clip)) => (tid.to_owned(), clip.id.as_str().to_owned()),
-        None => ("V_cam".to_owned(), next_camera_clip_id(&resolved)),
-    };
+    let track_id = existing_cam
+        .map(|(tid, _)| tid.to_owned())
+        .unwrap_or_else(|| "V_cam".to_owned());
+    let clip_id = next_camera_clip_id(&resolved);
 
     let mut spec = CameraTrackSpec {
         from: req
@@ -414,15 +445,26 @@ pub fn plan_track_camera(
         ..CameraTrackSpec::default()
     };
     if let Some(m) = req.max_frames {
-        spec.max_frames = m.clamp(3, 64);
+        spec.max_frames = m.clamp(3, 240);
     }
 
-    // Track the raw background footage without existing 3D mesh/camera clips overriding the view.
+    // Track the raw background footage without existing 3D mesh/camera overlays, except on pure-3D
+    // scenes (no video media/shape/solid background) where only `camera` is stripped.
+    let has_non_mesh_visual = seq.tracks.iter().any(|t| {
+        t.kind == TrackKind::Video
+            && t.clips.iter().any(|c| {
+                !matches!(&c.content, Content::Generator { fx, .. } if fx == "mesh" || fx == "camera" || fx == "light")
+            })
+    });
     let mut bg_only = resolved.clone();
-    if let Some(s) = bg_only.sequences.first_mut() {
+    if let Some(s) = bg_only
+        .sequences
+        .iter_mut()
+        .find(|s| s.id.as_str() == seq_id)
+    {
         for track in &mut s.tracks {
             track.clips.retain(|c| {
-                !matches!(&c.content, Content::Generator { fx, .. } if fx == "mesh" || fx == "camera")
+                !matches!(&c.content, Content::Generator { fx, .. } if fx == "camera" || (has_non_mesh_visual && fx == "mesh"))
             });
         }
     }
@@ -447,4 +489,70 @@ pub(crate) fn emit_track_camera_running(tx: &Outbox) {
             ..TrackCameraEvent::default()
         }),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kerf_model::Catalog;
+
+    #[test]
+    fn track_camera_rerun_and_multi_sequence_target_never_collide_on_retired_ids() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc = concat!(
+            "kerf 1\n",
+            "project name=\"cam_rerun\"\n",
+            "sequence s1 rate=24 size=320x180 audio=48000\n",
+            "  track V1 video\n",
+            "    clip c1 gen=title@1 at=0f dur=12f\n",
+            "      set text=\"SEQ ONE 12345\\nGRID CORNER ABCD\" size=0.14 x={0f:-0.04 11f:0.04} color=#f0e0c0\n",
+            "sequence s2 rate=24 size=320x180 audio=48000\n",
+            "  track V2 video\n",
+            "    clip c2 gen=title@1 at=0f dur=12f\n",
+            "      set text=\"SEQ TWO 67890\\nFEATURE POINTS XYZ\\nTRACK CAMERA OK\" size=0.12 x={0f:0.04 11f:-0.04} color=#e0f0ff\n",
+        );
+        let project = kerf_lang::parse_document(doc, Catalog::builtin())
+            .expect("valid doc")
+            .project;
+
+        // First Track Cam on secondary sequence `s2` must prepend `use s2` and apply cleanly.
+        let req = TrackCameraRequest {
+            max_frames: Some(5),
+            ..TrackCameraRequest::default()
+        };
+        let plan1 = plan_track_camera_in_sequence(&project, dir.path(), Some("s2"), &req)
+            .expect("first Track Cam plan");
+        assert!(
+            plan1.full_script.starts_with("use s2\n"),
+            "non-first sequence must prepend `use s2`, got: {}",
+            plan1.full_script
+        );
+        let after1 = kerf_lang::apply_script(&project, Catalog::builtin(), &plan1.full_script)
+            .expect("first Track Cam script applies")
+            .project;
+
+        // Second Track Cam re-run on `s2` must allocate a fresh non-retired clip ID and apply cleanly!
+        let plan2 = plan_track_camera_in_sequence(&after1, dir.path(), Some("s2"), &req)
+            .expect("second Track Cam plan");
+        assert_ne!(
+            plan1.camera_clip, plan2.camera_clip,
+            "re-running Track Cam must allocate a fresh non-retired clip ID"
+        );
+        let after2 = kerf_lang::apply_script(&after1, Catalog::builtin(), &plan2.full_script)
+            .expect("second Track Cam script applies without id.taken/id.retired");
+        let s2 = after2
+            .project
+            .sequences
+            .iter()
+            .find(|s| s.id.as_str() == "s2")
+            .unwrap();
+        assert!(
+            s2.tracks
+                .iter()
+                .flat_map(|t| &t.clips)
+                .any(|c| c.id.as_str() == plan2.camera_clip),
+            "new camera clip `{}` must exist on `s2`",
+            plan2.camera_clip
+        );
+    }
 }

@@ -223,6 +223,9 @@ impl Editor<'_> {
             .into_iter()
             .map(|m| self.clip(m).id.clone())
             .collect();
+        let member_refs: Vec<&Id> = members.iter().collect();
+        let member_set: HashSet<&Id> = members.iter().collect();
+        let mut moves: Vec<(Id, Edge)> = Vec::new();
         for id in &members {
             let member = self.find(id);
             self.unlocked(s, member.track)?;
@@ -232,11 +235,11 @@ impl Editor<'_> {
                 .clip
                 .checked_sub(1)
                 .map(|i| &track.clips[i])
-                .filter(|p| p.end() == current.start);
+                .filter(|p| p.end() == current.start && !member_set.contains(&p.id));
             let next = track
                 .clips
                 .get(member.clip + 1)
-                .filter(|n| n.start == current.end());
+                .filter(|n| n.start == current.end() && !member_set.contains(&n.id));
             let new_start = current.start + delta;
             if new_start.is_negative() {
                 return Err(fail(
@@ -244,7 +247,6 @@ impl Editor<'_> {
                     format!("`{id}` would start before the sequence"),
                 ));
             }
-            let mut moves: Vec<(Id, Edge)> = Vec::new();
             if delta.is_positive() {
                 match next {
                     Some(next) if next.duration > delta => moves.push((next.id.clone(), Edge::In)),
@@ -259,7 +261,7 @@ impl Editor<'_> {
                         member.track,
                         current.end(),
                         current.end() + delta,
-                        &[id],
+                        &member_refs,
                     ) =>
                     {
                         return Err(fail(
@@ -288,7 +290,7 @@ impl Editor<'_> {
                         member.track,
                         new_start,
                         current.start,
-                        &[id],
+                        &member_refs,
                     ) =>
                     {
                         return Err(fail(
@@ -302,20 +304,26 @@ impl Editor<'_> {
                     moves.push((next.id.clone(), Edge::In));
                 }
             }
-            for (neighbor, edge) in moves {
-                let n = self.find(&neighbor);
-                let (rate, catalog) = (self.project.sequences[n.sequence].rate, self.catalog);
-                let found = self.project.clip_at_mut(n);
-                match edge {
-                    Edge::In => {
-                        found.move_head(delta);
-                        keep_looks(found, delta, rate, catalog);
-                    }
-                    Edge::Out => found.move_tail(delta),
-                }
-                self.check_source(n)?;
-                self.mark_clip_layout_changed(&neighbor);
+        }
+        let mut applied_moves: HashSet<(Id, bool)> = HashSet::new();
+        for (neighbor, edge) in moves {
+            if !applied_moves.insert((neighbor.clone(), matches!(edge, Edge::In))) {
+                continue;
             }
+            let n = self.find(&neighbor);
+            let (rate, catalog) = (self.project.sequences[n.sequence].rate, self.catalog);
+            let found = self.project.clip_at_mut(n);
+            match edge {
+                Edge::In => {
+                    found.move_head(delta);
+                    keep_looks(found, delta, rate, catalog);
+                }
+                Edge::Out => found.move_tail(delta),
+            }
+            self.check_source(n)?;
+            self.mark_clip_layout_changed(&neighbor);
+        }
+        for id in &members {
             let member = self.find(id);
             self.project.clip_at_mut(member).start += delta;
             self.mark_clip_layout_changed(id);

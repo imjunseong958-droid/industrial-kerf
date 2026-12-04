@@ -210,7 +210,7 @@ static void kerf_store_rgba8unorm(kerf_tex t, int2 c, float4 v) {
 }
 
 static void kerf_store_rgba16uint(kerf_tex t, int2 c, uint4 v) {
-    if (kerf_holds(t, c, KERF_RGBA16U)) vstore4(convert_ushort4(v), (size_t)c.y * (size_t)t.w + (size_t)c.x, (__global ushort*)t.p);
+    if (kerf_holds(t, c, KERF_RGBA16U)) vstore4(convert_ushort4_sat(v), (size_t)c.y * (size_t)t.w + (size_t)c.x, (__global ushort*)t.p);
 }
 
 // Numbers in a buffer's bytes, `o` bytes in.

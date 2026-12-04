@@ -2306,22 +2306,33 @@ pub(crate) fn validate_humanoid_pose_expr(expr: &str) -> std::result::Result<(),
 }
 
 /// Optional default root offset for grounded semantic poses such as `sit_chair`.
+/// Accumulates weighted offsets across additive blends (`peace+sit_chair:0.5`).
 pub(crate) fn humanoid_preset_root_offset(expr: &str) -> Option<[f64; 3]> {
-    let primary = expr
-        .split('+')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    match primary.as_str() {
-        "sit_chair" => Some([0.0, -0.22, 0.0]),
-        "crouch" | "squat" => Some([0.0, -0.28, 0.0]),
-        "jump" => Some([0.0, 0.24, 0.0]),
-        _ => None,
+    let mut sum = [0.0f64; 3];
+    let mut any = false;
+    for term in expr.split('+') {
+        let term = term.trim();
+        if term.is_empty() {
+            continue;
+        }
+        let (name_raw, weight) = match term.split_once(':') {
+            Some((n, w)) => (n.trim(), w.trim().parse::<f64>().unwrap_or(1.0)),
+            None => (term, 1.0),
+        };
+        let off = match name_raw.to_ascii_lowercase().as_str() {
+            "sit_chair" => Some([0.0, -0.22, 0.0]),
+            "crouch" | "squat" => Some([0.0, -0.28, 0.0]),
+            "jump" => Some([0.0, 0.24, 0.0]),
+            _ => None,
+        };
+        if let Some(o) = off {
+            sum[0] += o[0] * weight;
+            sum[1] += o[1] * weight;
+            sum[2] += o[2] * weight;
+            any = true;
+        }
     }
+    any.then_some(sum)
 }
 
 fn single_humanoid_preset_pose(name: &str) -> BTreeMap<String, [f64; 3]> {
@@ -4600,6 +4611,7 @@ pub fn encode_glb_with_hash(scene: &CompiledScene, synth_hash: Option<&str>) -> 
     // Mesh nodes (one mesh per part for clean per-part material coloring and structure).
     // Track part name -> node index so keyframed `visible` toggles can target any part node.
     let mut part_nodes: HashMap<String, (usize, bool)> = HashMap::new();
+    let mut uses_emissive_strength = false;
     for part in &merged_parts {
         if part.positions.is_empty() || part.indices.is_empty() {
             continue;
@@ -4614,7 +4626,22 @@ pub fn encode_glb_with_hash(scene: &CompiledScene, synth_hash: Option<&str>) -> 
             }
         });
         if part.emissive.iter().any(|&v| v > 0.0) {
-            mat["emissiveFactor"] = json!(part.emissive);
+            let max_e = part.emissive.iter().copied().fold(0.0f32, f32::max);
+            if max_e > 1.0 {
+                uses_emissive_strength = true;
+                mat["emissiveFactor"] = json!([
+                    part.emissive[0] / max_e,
+                    part.emissive[1] / max_e,
+                    part.emissive[2] / max_e,
+                ]);
+                mat["extensions"] = json!({
+                    "KHR_materials_emissive_strength": {
+                        "emissiveStrength": max_e,
+                    }
+                });
+            } else {
+                mat["emissiveFactor"] = json!(part.emissive);
+            }
         }
         materials.push(mat);
         let local_positions: Vec<[f32; 3]>;
@@ -4842,6 +4869,9 @@ pub fn encode_glb_with_hash(scene: &CompiledScene, synth_hash: Option<&str>) -> 
     }
     if !animations.is_empty() {
         gltf["animations"] = json!(animations);
+    }
+    if uses_emissive_strength {
+        gltf["extensionsUsed"] = json!(["KHR_materials_emissive_strength"]);
     }
 
     let mut json_bytes = serde_json::to_vec(&gltf)
@@ -5087,7 +5117,7 @@ pub fn read_glb_geometry(path: &Path) -> Result<GlbGeometry> {
         .as_array()
         .ok_or_else(|| EngineError::msg("GLB missing meshes"))?;
 
-    let slice_of = |acc_idx: usize| -> Result<(&[u8], usize, u64)> {
+    let slice_of = |acc_idx: usize| -> Result<(&[u8], usize, u64, usize)> {
         let acc = accessors
             .get(acc_idx)
             .ok_or_else(|| EngineError::msg("GLB accessor index out of bounds"))?;
@@ -5098,48 +5128,207 @@ pub fn read_glb_geometry(path: &Path) -> Result<GlbGeometry> {
         let bv = views
             .get(bv_idx)
             .ok_or_else(|| EngineError::msg("GLB bufferView index out of bounds"))?;
-        let offset = bv["byteOffset"].as_u64().unwrap_or(0) as usize
-            + acc["byteOffset"].as_u64().unwrap_or(0) as usize;
-        let len = bv["byteLength"].as_u64().unwrap_or(0) as usize;
+        let bv_off = bv["byteOffset"].as_u64().unwrap_or(0) as usize;
+        let bv_len = bv["byteLength"].as_u64().unwrap_or(0) as usize;
+        let acc_off = acc["byteOffset"].as_u64().unwrap_or(0) as usize;
+        let start = bv_off
+            .checked_add(acc_off)
+            .ok_or_else(|| EngineError::msg("GLB accessor offset overflow"))?;
+        let bv_end = bv_off
+            .checked_add(bv_len)
+            .ok_or_else(|| EngineError::msg("GLB bufferView length overflow"))?;
+        if start > bv_end {
+            return Err(EngineError::msg("GLB accessor offset past bufferView end"));
+        }
         let count = acc["count"].as_u64().unwrap_or(0) as usize;
         let comp = acc["componentType"].as_u64().unwrap_or(0);
+        let stride = bv["byteStride"].as_u64().unwrap_or(0) as usize;
         let data = bin
-            .get(offset..offset + len)
+            .get(start..bv_end)
             .ok_or_else(|| EngineError::msg("GLB bufferView out of bounds"))?;
-        Ok((data, count, comp))
+        Ok((data, count, comp, stride))
     };
+
+    // Compute world 4x4 column-major transforms for every glTF node (supporting TRS and matrix
+    // hierarchies) so external Blender/Mixamo `.glb` files preserve cm-to-m scale & orientation.
+    let nodes = root["nodes"].as_array();
+    let mut node_worlds: Vec<[f64; 16]> = Vec::new();
+    let mut mesh_instances: Vec<(usize, [f64; 16])> = Vec::new();
+    let mul_mat4 = |a: [f64; 16], b: [f64; 16]| -> [f64; 16] {
+        let mut out = [0.0f64; 16];
+        for col in 0..4 {
+            for row in 0..4 {
+                out[col * 4 + row] = (0..4).map(|k| a[k * 4 + row] * b[col * 4 + k]).sum::<f64>();
+            }
+        }
+        out
+    };
+    let ident4 = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let local_mat4 = |node: &Value| -> [f64; 16] {
+        if let Some(m) = node["matrix"].as_array()
+            && m.len() == 16
+        {
+            let mut out = ident4;
+            for (i, v) in m.iter().enumerate() {
+                out[i] = v.as_f64().unwrap_or(ident4[i]);
+            }
+            return out;
+        }
+        let t = node["translation"].as_array().map_or([0.0; 3], |a| {
+            [
+                a.first().and_then(Value::as_f64).unwrap_or(0.0),
+                a.get(1).and_then(Value::as_f64).unwrap_or(0.0),
+                a.get(2).and_then(Value::as_f64).unwrap_or(0.0),
+            ]
+        });
+        let r = node["rotation"]
+            .as_array()
+            .map_or([0.0, 0.0, 0.0, 1.0], |a| {
+                [
+                    a.first().and_then(Value::as_f64).unwrap_or(0.0),
+                    a.get(1).and_then(Value::as_f64).unwrap_or(0.0),
+                    a.get(2).and_then(Value::as_f64).unwrap_or(0.0),
+                    a.get(3).and_then(Value::as_f64).unwrap_or(1.0),
+                ]
+            });
+        let s = node["scale"].as_array().map_or([1.0; 3], |a| {
+            [
+                a.first().and_then(Value::as_f64).unwrap_or(1.0),
+                a.get(1).and_then(Value::as_f64).unwrap_or(1.0),
+                a.get(2).and_then(Value::as_f64).unwrap_or(1.0),
+            ]
+        });
+        let (x, y, z, w) = (r[0], r[1], r[2], r[3]);
+        let r00 = 1.0 - 2.0 * (y * y + z * z);
+        let r01 = 2.0 * (x * y - z * w);
+        let r02 = 2.0 * (x * z + y * w);
+        let r10 = 2.0 * (x * y + z * w);
+        let r11 = 1.0 - 2.0 * (x * x + z * z);
+        let r12 = 2.0 * (y * z - x * w);
+        let r20 = 2.0 * (x * z - y * w);
+        let r21 = 2.0 * (y * z + x * w);
+        let r22 = 1.0 - 2.0 * (x * x + y * y);
+        [
+            r00 * s[0],
+            r10 * s[0],
+            r20 * s[0],
+            0.0,
+            r01 * s[1],
+            r11 * s[1],
+            r21 * s[1],
+            0.0,
+            r02 * s[2],
+            r12 * s[2],
+            r22 * s[2],
+            0.0,
+            t[0],
+            t[1],
+            t[2],
+            1.0,
+        ]
+    };
+    if let Some(nodes) = nodes
+        && !nodes.is_empty()
+    {
+        let mut parent_of = vec![None::<usize>; nodes.len()];
+        for (pi, node) in nodes.iter().enumerate() {
+            if let Some(children) = node["children"].as_array() {
+                for ch in children {
+                    if let Some(ci) = ch.as_u64().map(|v| v as usize)
+                        && ci < nodes.len()
+                    {
+                        parent_of[ci] = Some(pi);
+                    }
+                }
+            }
+        }
+        node_worlds.resize(nodes.len(), ident4);
+        let mut computed = vec![false; nodes.len()];
+        for ni in 0..nodes.len() {
+            // Walk parent chain iteratively (guarded against cycles).
+            let mut chain = Vec::new();
+            let mut cur = Some(ni);
+            let mut steps = 0;
+            while let Some(k) = cur {
+                if computed[k] || steps > nodes.len() {
+                    break;
+                }
+                chain.push(k);
+                cur = parent_of[k];
+                steps += 1;
+            }
+            for &k in chain.iter().rev() {
+                let loc = local_mat4(&nodes[k]);
+                node_worlds[k] = match parent_of[k] {
+                    Some(p) => mul_mat4(node_worlds[p], loc),
+                    None => loc,
+                };
+                computed[k] = true;
+            }
+            if let Some(mi) = nodes[ni]["mesh"].as_u64().map(|v| v as usize)
+                && mi < meshes.len()
+            {
+                mesh_instances.push((mi, node_worlds[ni]));
+            }
+        }
+    }
+    if mesh_instances.is_empty() {
+        for mi in 0..meshes.len() {
+            mesh_instances.push((mi, ident4));
+        }
+    }
 
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut indices: Vec<[u32; 3]> = Vec::new();
-    for mesh in meshes {
-        let Some(prims) = mesh["primitives"].as_array() else {
+    for (mesh_idx, world_m) in mesh_instances {
+        let Some(prims) = meshes[mesh_idx]["primitives"].as_array() else {
             continue;
         };
         for prim in prims {
             let Some(pos_idx) = prim["attributes"]["POSITION"].as_u64() else {
                 continue;
             };
-            let (pdata, pcount, pcomp) = slice_of(pos_idx as usize)?;
-            if pcomp != 5126 || pdata.len() < pcount * 12 {
+            let (pdata, pcount, pcomp, pstride_raw) = slice_of(pos_idx as usize)?;
+            let pstride = pstride_raw.max(12);
+            if pcomp != 5126 || (pcount > 0 && (pcount - 1) * pstride + 12 > pdata.len()) {
                 continue;
             }
             let base = positions.len() as u32;
             for i in 0..pcount {
-                let o = i * 12;
-                let x = f32::from_le_bytes([pdata[o], pdata[o + 1], pdata[o + 2], pdata[o + 3]]);
-                let y =
-                    f32::from_le_bytes([pdata[o + 4], pdata[o + 5], pdata[o + 6], pdata[o + 7]]);
-                let z =
-                    f32::from_le_bytes([pdata[o + 8], pdata[o + 9], pdata[o + 10], pdata[o + 11]]);
-                positions.push([x, y, z]);
+                let o = i * pstride;
+                let x = f64::from(f32::from_le_bytes([
+                    pdata[o],
+                    pdata[o + 1],
+                    pdata[o + 2],
+                    pdata[o + 3],
+                ]));
+                let y = f64::from(f32::from_le_bytes([
+                    pdata[o + 4],
+                    pdata[o + 5],
+                    pdata[o + 6],
+                    pdata[o + 7],
+                ]));
+                let z = f64::from(f32::from_le_bytes([
+                    pdata[o + 8],
+                    pdata[o + 9],
+                    pdata[o + 10],
+                    pdata[o + 11],
+                ]));
+                let wx = world_m[0] * x + world_m[4] * y + world_m[8] * z + world_m[12];
+                let wy = world_m[1] * x + world_m[5] * y + world_m[9] * z + world_m[13];
+                let wz = world_m[2] * x + world_m[6] * y + world_m[10] * z + world_m[14];
+                positions.push([wx as f32, wy as f32, wz as f32]);
             }
             if let Some(ind_idx) = prim["indices"].as_u64() {
-                let (idata, icount, icomp) = slice_of(ind_idx as usize)?;
+                let (idata, icount, icomp, istride_raw) = slice_of(ind_idx as usize)?;
                 let mut flat: Vec<u32> = Vec::with_capacity(icount);
                 match icomp {
                     5125 => {
+                        let s = istride_raw.max(4);
                         for i in 0..icount {
-                            let o = i * 4;
+                            let o = i * s;
                             if o + 4 <= idata.len() {
                                 flat.push(u32::from_le_bytes([
                                     idata[o],
@@ -5151,10 +5340,20 @@ pub fn read_glb_geometry(path: &Path) -> Result<GlbGeometry> {
                         }
                     }
                     5123 => {
+                        let s = istride_raw.max(2);
                         for i in 0..icount {
-                            let o = i * 2;
+                            let o = i * s;
                             if o + 2 <= idata.len() {
                                 flat.push(u32::from(u16::from_le_bytes([idata[o], idata[o + 1]])));
+                            }
+                        }
+                    }
+                    5121 => {
+                        let s = istride_raw.max(1);
+                        for i in 0..icount {
+                            let o = i * s;
+                            if o < idata.len() {
+                                flat.push(u32::from(idata[o]));
                             }
                         }
                     }

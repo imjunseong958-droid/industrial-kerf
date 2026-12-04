@@ -720,12 +720,18 @@ impl Worker {
                 });
             }
         };
-        let target_rev = if expected_revision > 0 && expected_revision == revision {
+        let target_rev = if expected_revision > 0 {
             expected_revision
         } else {
             revision
         };
-        match crate::viewer::three_d::plan_fit_3d(&project, &self.directory, spec) {
+        let active_seq = self.shared.active_sequence();
+        match crate::viewer::three_d::plan_fit_3d_in_sequence(
+            &project,
+            &self.directory,
+            active_seq.as_deref(),
+            spec,
+        ) {
             Ok(plan) => {
                 let then = Event::Fit3d(Fit3dEvent {
                     status: Fit3dStatus::Ready,
@@ -743,6 +749,17 @@ impl Worker {
                     &plan.full_script,
                     target_rev,
                 );
+                if let Err(ref err) = result {
+                    emit(
+                        &self.tx,
+                        Event::Fit3d(Fit3dEvent {
+                            status: Fit3dStatus::Error,
+                            clip: spec.clip.to_owned(),
+                            message: Some(err.message.clone()),
+                            ..Fit3dEvent::default()
+                        }),
+                    );
+                }
                 Some(Answer {
                     result,
                     then: Some(then),
@@ -802,12 +819,18 @@ impl Worker {
                 });
             }
         };
-        let target_rev = if expected_revision > 0 && expected_revision == revision {
+        let target_rev = if expected_revision > 0 {
             expected_revision
         } else {
             revision
         };
-        match crate::viewer::three_d::plan_track_camera(&project, &self.directory, req) {
+        let active_seq = self.shared.active_sequence();
+        match crate::viewer::three_d::plan_track_camera_in_sequence(
+            &project,
+            &self.directory,
+            active_seq.as_deref(),
+            req,
+        ) {
             Ok(plan) => {
                 let regime_str = match plan.regime {
                     CameraTrackRegime::Static => "static",
@@ -830,6 +853,16 @@ impl Worker {
                     &plan.full_script,
                     target_rev,
                 );
+                if let Err(ref err) = result {
+                    emit(
+                        &self.tx,
+                        Event::TrackCamera(TrackCameraEvent {
+                            status: TrackCameraStatus::Error,
+                            message: Some(err.message.clone()),
+                            ..TrackCameraEvent::default()
+                        }),
+                    );
+                }
                 Some(Answer {
                     result,
                     then: Some(then),

@@ -796,21 +796,7 @@ impl Drawing {
             .then(|| three_d::mesh::clip_ink(plan, time, size.1 as f64))
             .flatten();
         let (mut picture, depth, mut within) = if let Some((ink_px, ink_color)) = ink_opt {
-            let (mut pic, mut d, mut w_box, normals) =
-                three_d::mesh::draw_with_normals(scene, plan, &placement, size, shade);
-            three_d::mesh::apply_ink_contour(
-                &mut pic,
-                Some(&normals),
-                &mut d,
-                &w_box,
-                ink_px,
-                ink_color,
-            );
-            let pad = ink_px.ceil() as usize + 1;
-            w_box.columns =
-                w_box.columns.start.saturating_sub(pad)..(w_box.columns.end + pad).min(size.0);
-            w_box.rows = w_box.rows.start.saturating_sub(pad)..(w_box.rows.end + pad).min(size.1);
-            (pic, d, w_box)
+            three_d::mesh::draw_with_ink(scene, plan, &placement, size, shade, ink_px, ink_color)
         } else {
             three_d::mesh::draw(scene, plan, &placement, size, shade)
         };

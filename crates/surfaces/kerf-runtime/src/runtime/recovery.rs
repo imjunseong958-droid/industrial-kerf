@@ -18,7 +18,6 @@ use crate::store::{
     PROJECT_FILE,
 };
 use crate::{io_error, ErrorCode, ProjectionStatus, RuntimeError};
-use kerf_lang::NoFacts;
 use kerf_model::Project;
 use std::collections::HashMap;
 use std::fs;
@@ -241,9 +240,9 @@ impl Runtime {
             JournalAction::Apply => {
                 let change = record.change.as_ref().ok_or_else(|| missing("apply"))?;
                 let script = change.script.clone().ok_or_else(|| missing("apply"))?;
-                // Journaled scripts are the operations that ran, which
-                // read no analysis, so replay reads none either.
-                let edited = Edit::Script { script }.run(&self.state.project, &NoFacts)?;
+                // Journaled scripts are canonical `print_ops` output: replay them without macro
+                // expansion and without analysis so literal `${...}` in strings never fails recovery.
+                let edited = Edit::run_canonical_script(&self.state.project, &script)?;
                 verify_change(change, &edited.project, record.sequence)?;
                 let before = std::mem::replace(&mut self.state.project, edited.project);
                 self.state.past.push(HistoryEntry {

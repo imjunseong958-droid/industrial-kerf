@@ -82,8 +82,9 @@ impl PhysicsWorld {
     }
 }
 
-/// Initial world-space placement of a clip at `Time::ZERO` in frame heights (`x` right, `y` down,
-/// `z` away from camera, centered at the frame middle).
+/// Initial world-space placement of a clip at its start time (`Time::ZERO` in clip-local time,
+/// which maps to `clip.start` on the sequence) in frame heights (`x` right, `y` down, `z` away
+/// from camera, centered at the frame middle).
 fn initial_pose_and_extents(
     clip: &Clip,
     size: (u32, u32),
@@ -208,7 +209,15 @@ pub(in crate::draw) fn build_sequence_world(
                         (ext_y * 0.5).max(1e-3),
                         (depth * 0.5).max(0.02),
                     ];
-                    let mut b = RigidBody::dynamic_box(pose.trans, vel, half, mass);
+                    // Extruded 3D solids extend from `front.middle` along `+normal` by `depth`,
+                    // so the box collider's center sits `depth / 2` behind the front face.
+                    let [_, _, normal] = pose.rot.to_basis();
+                    let center = [
+                        pose.trans[0] + normal[0] * (depth * 0.5),
+                        pose.trans[1] + normal[1] * (depth * 0.5),
+                        pose.trans[2] + normal[2] * (depth * 0.5),
+                    ];
+                    let mut b = RigidBody::dynamic_box(center, vel, half, mass);
                     if mode == PhysicsMode::Static {
                         b.inv_mass = 0.0;
                         b.inv_inertia = [0.0; 3];
@@ -219,7 +228,11 @@ pub(in crate::draw) fn build_sequence_world(
             };
 
             if !matches!(body.collider, kerf_sim::Collider::Plane { .. }) {
-                body.pose = pose;
+                if is_mesh {
+                    body.pose = pose;
+                } else {
+                    body.pose.rot = pose.rot;
+                }
             }
             body.restitution = restitution;
             body.friction = friction;

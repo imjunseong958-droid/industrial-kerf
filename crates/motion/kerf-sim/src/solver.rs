@@ -105,21 +105,46 @@ fn box_support_depth(
     plane_offset: f64,
 ) -> (f64, Vec3) {
     let [ax, ay, az] = body.pose.rot.to_basis();
-    let axes = [ax, ay, az];
-    let mut deepest = body.pose.trans;
-    for k in 0..3 {
-        let proj = dot(axes[k], plane_normal);
-        let sign = if proj > 1e-6 {
-            -1.0
-        } else if proj < -1e-6 {
-            1.0
-        } else {
-            0.0
-        };
-        deepest = add(deepest, scale(axes[k], sign * half[k]));
+    let mut best_dist = f64::INFINITY;
+    let mut corners = [[0.0f64; 3]; 8];
+    let mut dists = [0.0f64; 8];
+    let mut idx = 0usize;
+    for sx in [-1.0, 1.0] {
+        for sy in [-1.0, 1.0] {
+            for sz in [-1.0, 1.0] {
+                let p = add(
+                    add(body.pose.trans, scale(ax, sx * half[0])),
+                    add(scale(ay, sy * half[1]), scale(az, sz * half[2])),
+                );
+                let d = dot(p, plane_normal) - plane_offset;
+                corners[idx] = p;
+                dists[idx] = d;
+                if d < best_dist {
+                    best_dist = d;
+                }
+                idx += 1;
+            }
+        }
     }
-    let dist = dot(deepest, plane_normal) - plane_offset;
-    (-dist, deepest)
+    // Average all box corners within a tight band of the deepest penetration so face-on-plane
+    // and edge-on-plane contacts place the reaction at the support centroid instead of jumping
+    // discontinuously to a single corner.
+    let min_half = half[0].min(half[1]).min(half[2]).max(1e-6);
+    let band = (1e-3 * min_half).max(1e-5);
+    let mut sum = [0.0; 3];
+    let mut count = 0.0;
+    for k in 0..8 {
+        if dists[k] <= best_dist + band {
+            sum = add(sum, corners[k]);
+            count += 1.0;
+        }
+    }
+    let point = if count > 0.0 {
+        scale(sum, 1.0 / count)
+    } else {
+        body.pose.trans
+    };
+    (-best_dist, point)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -243,12 +268,32 @@ fn test_pair(bodies: &[RigidBody], i: usize, j: usize) -> Option<Contact> {
             let world_closest = b.pose.apply_point(clamped);
             let delta = sub(a.pose.trans, world_closest);
             let dist = norm(delta);
+            if dist <= 1e-12 {
+                // Sphere center lies inside the box: eject along the nearest box face.
+                let mut best_axis = 0usize;
+                let mut best_margin = f64::INFINITY;
+                for k in 0..3 {
+                    let margin = half_extents[k] - local[k].abs();
+                    if margin < best_margin {
+                        best_margin = margin;
+                        best_axis = k;
+                    }
+                }
+                let sign = if local[best_axis] >= 0.0 { 1.0 } else { -1.0 };
+                let mut local_n = [0.0; 3];
+                local_n[best_axis] = sign;
+                let mut local_face = local;
+                local_face[best_axis] = sign * half_extents[best_axis];
+                return Some(Contact {
+                    a: i,
+                    b: j,
+                    normal: b.pose.rot.rotate_vec(local_n),
+                    penetration: best_margin.max(0.0) + radius,
+                    point: b.pose.apply_point(local_face),
+                });
+            }
             if dist < radius {
-                let normal = if dist > 1e-12 {
-                    scale(delta, 1.0 / dist)
-                } else {
-                    [0.0, -1.0, 0.0]
-                };
+                let normal = scale(delta, 1.0 / dist);
                 return Some(Contact {
                     a: i,
                     b: j,
@@ -268,12 +313,32 @@ fn test_pair(bodies: &[RigidBody], i: usize, j: usize) -> Option<Contact> {
             let world_closest = a.pose.apply_point(clamped);
             let delta = sub(b.pose.trans, world_closest);
             let dist = norm(delta);
+            if dist <= 1e-12 {
+                // Sphere center lies inside the box: eject along the nearest box face.
+                let mut best_axis = 0usize;
+                let mut best_margin = f64::INFINITY;
+                for k in 0..3 {
+                    let margin = half_extents[k] - local[k].abs();
+                    if margin < best_margin {
+                        best_margin = margin;
+                        best_axis = k;
+                    }
+                }
+                let sign = if local[best_axis] >= 0.0 { 1.0 } else { -1.0 };
+                let mut local_n = [0.0; 3];
+                local_n[best_axis] = sign;
+                let mut local_face = local;
+                local_face[best_axis] = sign * half_extents[best_axis];
+                return Some(Contact {
+                    a: j,
+                    b: i,
+                    normal: a.pose.rot.rotate_vec(local_n),
+                    penetration: best_margin.max(0.0) + radius,
+                    point: a.pose.apply_point(local_face),
+                });
+            }
             if dist < radius {
-                let normal = if dist > 1e-12 {
-                    scale(delta, 1.0 / dist)
-                } else {
-                    [0.0, -1.0, 0.0]
-                };
+                let normal = scale(delta, 1.0 / dist);
                 return Some(Contact {
                     a: j,
                     b: i,
@@ -360,21 +425,49 @@ fn box_vs_box_sat(
         }
     }
 
-    // Estimate contact point as midpoint of the two deepest support points along `best_axis`.
-    let support = |body: &RigidBody, axes: [[f64; 3]; 3], h: [f64; 3], dir: [f64; 3]| -> [f64; 3] {
-        let mut p = body.pose.trans;
-        for k in 0..3 {
-            let s = if dot(axes[k], dir) >= 0.0 {
-                h[k]
+    // Estimate contact point as midpoint of the averaged support centroids along `best_axis`,
+    // avoiding off-center single-corner torque that topples stacked face-on-face boxes.
+    let support_centroid =
+        |body: &RigidBody, axes: [[f64; 3]; 3], h: [f64; 3], dir: [f64; 3]| -> [f64; 3] {
+            let mut best = f64::NEG_INFINITY;
+            let mut corners = [[0.0f64; 3]; 8];
+            let mut projs = [0.0f64; 8];
+            let mut idx = 0usize;
+            for sx in [-1.0, 1.0] {
+                for sy in [-1.0, 1.0] {
+                    for sz in [-1.0, 1.0] {
+                        let p = add(
+                            add(body.pose.trans, scale(axes[0], sx * h[0])),
+                            add(scale(axes[1], sy * h[1]), scale(axes[2], sz * h[2])),
+                        );
+                        let pr = dot(p, dir);
+                        corners[idx] = p;
+                        projs[idx] = pr;
+                        if pr > best {
+                            best = pr;
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+            let min_h = h[0].min(h[1]).min(h[2]).max(1e-6);
+            let band = (1e-3 * min_h).max(1e-5);
+            let mut sum = [0.0; 3];
+            let mut count = 0.0;
+            for k in 0..8 {
+                if projs[k] >= best - band {
+                    sum = add(sum, corners[k]);
+                    count += 1.0;
+                }
+            }
+            if count > 0.0 {
+                scale(sum, 1.0 / count)
             } else {
-                -h[k]
-            };
-            p = add(p, scale(axes[k], s));
-        }
-        p
-    };
-    let pa = support(a, axes_a, ha, scale(best_axis, -1.0));
-    let pb = support(b, axes_b, hb, best_axis);
+                body.pose.trans
+            }
+        };
+    let pa = support_centroid(a, axes_a, ha, scale(best_axis, -1.0));
+    let pb = support_centroid(b, axes_b, hb, best_axis);
     let point = scale(add(pa, pb), 0.5);
     Some((best_axis, min_pen, point))
 }
@@ -512,11 +605,12 @@ fn apply_angular_impulse(body: &mut RigidBody, r: Vec3, impulse: Vec3) {
 fn project_constraints_at(
     constraints: &[Constraint],
     bodies: &mut [RigidBody],
+    lambdas: &mut [f64],
     h: f64,
     time_flicks: i64,
 ) {
     let inv_h2 = 1.0 / (h * h).max(1e-18);
-    for constraint in constraints {
+    for (ci, constraint) in constraints.iter().enumerate() {
         match *constraint {
             Constraint::Distance {
                 a,
@@ -545,8 +639,9 @@ fn project_constraints_at(
                 }
                 let c = dist - rest_length;
                 let alpha_tilde = compliance.max(0.0) * inv_h2;
-                let lambda = -c / (w_sum + alpha_tilde);
-                let corr = scale(delta, lambda / dist);
+                let dlambda = (-c - alpha_tilde * lambdas[ci]) / (w_sum + alpha_tilde);
+                lambdas[ci] += dlambda;
+                let corr = scale(delta, dlambda / dist);
                 bodies[a].pose.trans = sub(bodies[a].pose.trans, scale(corr, wa));
                 bodies[b].pose.trans = add(bodies[b].pose.trans, scale(corr, wb));
             }
@@ -574,8 +669,9 @@ fn project_constraints_at(
                 }
                 let c = dist - distance;
                 let alpha_tilde = compliance.max(0.0) * inv_h2;
-                let lambda = -c / (w + alpha_tilde);
-                let corr = scale(delta, lambda * w / dist);
+                let dlambda = (-c - alpha_tilde * lambdas[ci]) / (w + alpha_tilde);
+                lambdas[ci] += dlambda;
+                let corr = scale(delta, dlambda * w / dist);
                 bodies[body].pose.trans = add(bodies[body].pose.trans, corr);
             }
         }
@@ -587,6 +683,7 @@ fn collide_particle(
     pf: &ParticleFieldSpec,
     bodies: &[RigidBody],
     bounce: f64,
+    time_flicks: i64,
 ) {
     // Floor collision (Kerf +y is downward).
     if let Some(floor_y) = pf.floor_y
@@ -598,8 +695,11 @@ fn collide_particle(
             p.vel[0] *= 1.0 - 0.15 * (1.0 - bounce);
         }
     }
-    // World rigid-body sphere/plane collisions.
+    // World rigid-body sphere/plane/box collisions (skipping dormant late-spawn bodies).
     for body in bodies {
+        if !body.is_active_at(time_flicks) {
+            continue;
+        }
         match body.collider {
             Collider::Plane { normal, offset } => {
                 let dist = dot(p.pos, normal) - offset;
@@ -660,15 +760,27 @@ fn collide_particle(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ParticleSubstep {
+    t_prev: f64,
+    t_now: f64,
+    h: f64,
+    time_flicks: i64,
+}
+
 fn step_particles(
     pf: &ParticleFieldSpec,
     bodies: &[RigidBody],
     particles: &mut Vec<SimParticle>,
     next_id: &mut u64,
-    t_prev: f64,
-    t_now: f64,
-    h: f64,
+    step: ParticleSubstep,
 ) {
+    let ParticleSubstep {
+        t_prev,
+        t_now,
+        h,
+        time_flicks,
+    } = step;
     let drag_factor = (-pf.drag.max(0.0) * h).exp();
     let bounce = pf.bounce.clamp(0.0, 1.0);
 
@@ -692,7 +804,7 @@ fn step_particles(
         p.pos[0] += p.vel[0] * h;
         p.pos[1] += p.vel[1] * h;
         p.pos[2] += p.vel[2] * h;
-        collide_particle(&mut p, pf, bodies, bounce);
+        collide_particle(&mut p, pf, bodies, bounce, time_flicks);
         particles[write] = p;
         write += 1;
     }
@@ -744,10 +856,54 @@ fn step_particles(
                 age,
                 life: pf.life,
             };
-            collide_particle(&mut p, pf, bodies, bounce);
+            collide_particle(&mut p, pf, bodies, bounce, time_flicks);
             particles.push(p);
         }
     }
+}
+
+/// 1-step implicit Newton update for body-frame Euler gyroscopic equation
+/// `f(w) = I (w - w0) + h (w x (I w)) = 0` with diagonal inertia `I = diag(1/inv_i)`.
+/// Unconditionally energy-dissipative (never blows up spinning asymmetric rigid bodies).
+fn implicit_gyro_body(w0: Vec3, inv_i: Vec3, h: f64) -> Vec3 {
+    let i0 = 1.0 / inv_i[0];
+    let i1 = 1.0 / inv_i[1];
+    let i2 = 1.0 / inv_i[2];
+    let l0 = [i0 * w0[0], i1 * w0[1], i2 * w0[2]];
+    let f = scale(cross(w0, l0), h);
+    // Exact Jacobian J = I + h * ([w0]_x I - [I w0]_x):
+    // Row 0: [i0, h*(l0[2] - w0[2]*i1), h*(w0[1]*i2 - l0[1])]
+    // Row 1: [h*(w0[2]*i0 - l0[2]), i1, h*(l0[0] - w0[0]*i2)]
+    // Row 2: [h*(l0[1] - w0[1]*i0), h*(w0[0]*i1 - l0[0]), i2]
+    let a00 = i0;
+    let a01 = h * (l0[2] - w0[2] * i1);
+    let a02 = h * (w0[1] * i2 - l0[1]);
+    let a10 = h * (w0[2] * i0 - l0[2]);
+    let a11 = i1;
+    let a12 = h * (l0[0] - w0[0] * i2);
+    let a20 = h * (l0[1] - w0[1] * i0);
+    let a21 = h * (w0[0] * i1 - l0[0]);
+    let a22 = i2;
+    let c00 = a11 * a22 - a12 * a21;
+    let c01 = -(a10 * a22 - a12 * a20);
+    let c02 = a10 * a21 - a11 * a20;
+    let det = a00 * c00 + a01 * c01 + a02 * c02;
+    if det.abs() <= 1e-24 {
+        return w0;
+    }
+    let inv_det = 1.0 / det;
+    let c10 = -(a01 * a22 - a02 * a21);
+    let c11 = a00 * a22 - a02 * a20;
+    let c12 = -(a00 * a21 - a01 * a20);
+    let c20 = a01 * a12 - a02 * a11;
+    let c21 = -(a00 * a12 - a02 * a10);
+    let c22 = a00 * a11 - a01 * a10;
+    let dw = [
+        -(c00 * f[0] + c10 * f[1] + c20 * f[2]) * inv_det,
+        -(c01 * f[0] + c11 * f[1] + c21 * f[2]) * inv_det,
+        -(c02 * f[0] + c12 * f[1] + c22 * f[2]) * inv_det,
+    ];
+    add(w0, dw)
 }
 
 fn apply_angular_displacement(body: &mut RigidBody, r: Vec3, impulse: Vec3) {
@@ -769,27 +925,32 @@ fn apply_angular_displacement(body: &mut RigidBody, r: Vec3, impulse: Vec3) {
 
 /// Pure translational non-penetration polish used as a final static-boundary safeguard
 /// after $T^*SE(3)$ rotational XPBD projection passes, eliminating $O(\|\Delta\theta\|^2)$
-/// finite-rotation or multi-corner seesaw residuals.
-fn apply_translational_projection(bodies: &mut [RigidBody], contact: &Contact) {
+/// finite-rotation or multi-corner seesaw residuals. Returns the positional normal Lagrange
+/// multiplier $\lambda_n = p / (w_a + w_b)$.
+fn apply_translational_projection(bodies: &mut [RigidBody], contact: &Contact) -> f64 {
     if contact.penetration <= 0.0 {
-        return;
+        return 0.0;
     }
     let wa = bodies[contact.a].inv_mass;
     let wb = bodies[contact.b].inv_mass;
     let w_sum = wa + wb;
     if w_sum <= 1e-12 {
-        return;
+        return 0.0;
     }
-    let corr = scale(contact.normal, contact.penetration / w_sum);
+    let lambda_n = contact.penetration / w_sum;
+    let corr = scale(contact.normal, lambda_n);
     bodies[contact.a].pose.trans = add(bodies[contact.a].pose.trans, scale(corr, wa));
     bodies[contact.b].pose.trans = sub(bodies[contact.b].pose.trans, scale(corr, wb));
+    lambda_n
 }
 
 /// Full T*SE(3) XPBD rigid-body positional contact projection with Delassus
 /// rotational compliance: `w_eff = w_a + w_b + (r_a x n)^T I_a^-1 (r_a x n) + (r_b x n)^T I_b^-1 (r_b x n)`.
-fn apply_contact_projection(bodies: &mut [RigidBody], contact: &Contact) {
+/// Returns the positional normal Lagrange multiplier $\lambda_n = p / w_{\text{eff}}$ for
+/// Moreau-XPBD Coulomb friction cone projection.
+fn apply_contact_projection(bodies: &mut [RigidBody], contact: &Contact) -> f64 {
     if contact.penetration <= 0.0 {
-        return;
+        return 0.0;
     }
     let wa = bodies[contact.a].inv_mass;
     let wb = bodies[contact.b].inv_mass;
@@ -799,13 +960,15 @@ fn apply_contact_projection(bodies: &mut [RigidBody], contact: &Contact) {
     let rot_b = rotational_term(&bodies[contact.b], rb, contact.normal);
     let w_sum = wa + wb + rot_a + rot_b;
     if w_sum <= 1e-12 {
-        return;
+        return 0.0;
     }
-    let impulse = scale(contact.normal, contact.penetration / w_sum);
+    let lambda_n = contact.penetration / w_sum;
+    let impulse = scale(contact.normal, lambda_n);
     bodies[contact.a].pose.trans = add(bodies[contact.a].pose.trans, scale(impulse, wa));
     bodies[contact.b].pose.trans = sub(bodies[contact.b].pose.trans, scale(impulse, wb));
     apply_angular_displacement(&mut bodies[contact.a], ra, impulse);
     apply_angular_displacement(&mut bodies[contact.b], rb, scale(impulse, -1.0));
+    lambda_n
 }
 
 /// Advance `state` by exactly ONE fixed tick (`spec.step_flicks`) using deterministic Symplectic
@@ -838,13 +1001,7 @@ pub fn step_world(spec: &WorldSpec, state: &mut WorldState) {
             let inv_i = body.inv_inertia;
             if inv_i[0] > 0.0 && inv_i[1] > 0.0 && inv_i[2] > 0.0 {
                 let w_b = body.pose.rot.inverse().rotate_vec(body.twist.omega);
-                let l_b = [w_b[0] / inv_i[0], w_b[1] / inv_i[1], w_b[2] / inv_i[2]];
-                let gyro = cross(w_b, l_b);
-                let w_b_next = [
-                    w_b[0] - h * inv_i[0] * gyro[0],
-                    w_b[1] - h * inv_i[1] * gyro[1],
-                    w_b[2] - h * inv_i[2] * gyro[2],
-                ];
+                let w_b_next = implicit_gyro_body(w_b, inv_i, h);
                 body.twist.omega = scale(body.pose.rot.rotate_vec(w_b_next), ang_damp);
             } else {
                 body.twist.omega = scale(body.twist.omega, ang_damp);
@@ -855,33 +1012,39 @@ pub fn step_world(spec: &WorldSpec, state: &mut WorldState) {
         }
 
         // 2 & 3. XPBD constraint and multi-contact non-penetration positional projection.
-        // Resolve dynamic-dynamic contacts first, then re-detect and enforce static boundary
-        // contacts so stacked bodies can never be pushed through a static plane.
-        let mut active_contacts: Vec<Contact> = Vec::new();
-        for pass in 0..2 {
-            project_constraints_at(&spec.constraints, &mut state.bodies, h, t_sub_flicks);
+        // Accumulate normal Lagrange multipliers `lambda_n` per contact pair so Step 5's
+        // Moreau-XPBD Coulomb friction cone has the true normal reaction impulse `lambda_n / h`
+        // for resting, sliding, and rolling contacts.
+        let mut constraint_lambdas = vec![0.0f64; spec.constraints.len()];
+        let mut active_contacts: Vec<(Contact, f64)> = Vec::new();
+        let record_contact = |list: &mut Vec<(Contact, f64)>, c: Contact, lambda_n: f64| {
+            if let Some(existing) = list.iter_mut().find(|(ec, _)| ec.a == c.a && ec.b == c.b) {
+                existing.0 = c;
+                existing.1 += lambda_n;
+            } else {
+                list.push((c, lambda_n));
+            }
+        };
+        for _pass in 0..2 {
+            project_constraints_at(
+                &spec.constraints,
+                &mut state.bodies,
+                &mut constraint_lambdas,
+                h,
+                t_sub_flicks,
+            );
             let dyn_contacts = detect_contacts_at(&state.bodies, t_sub_flicks);
-            for contact in &dyn_contacts {
+            for contact in dyn_contacts {
                 if state.bodies[contact.a].is_dynamic() && state.bodies[contact.b].is_dynamic() {
-                    apply_contact_projection(&mut state.bodies, contact);
+                    let ln = apply_contact_projection(&mut state.bodies, &contact);
+                    record_contact(&mut active_contacts, contact, ln);
                 }
             }
             let static_contacts = detect_contacts_at(&state.bodies, t_sub_flicks);
-            for contact in &static_contacts {
+            for contact in static_contacts {
                 if !state.bodies[contact.a].is_dynamic() || !state.bodies[contact.b].is_dynamic() {
-                    apply_contact_projection(&mut state.bodies, contact);
-                }
-            }
-            if pass == 0 {
-                for c in dyn_contacts {
-                    if state.bodies[c.a].is_dynamic() && state.bodies[c.b].is_dynamic() {
-                        active_contacts.push(c);
-                    }
-                }
-                for sc in static_contacts {
-                    if !state.bodies[sc.a].is_dynamic() || !state.bodies[sc.b].is_dynamic() {
-                        active_contacts.push(sc);
-                    }
+                    let ln = apply_contact_projection(&mut state.bodies, &contact);
+                    record_contact(&mut active_contacts, contact, ln);
                 }
             }
         }
@@ -889,7 +1052,8 @@ pub fn step_world(spec: &WorldSpec, state: &mut WorldState) {
         // curvature or alternating box corners can never leave residual floor penetration.
         for sc in detect_contacts_at(&state.bodies, t_sub_flicks) {
             if !state.bodies[sc.a].is_dynamic() || !state.bodies[sc.b].is_dynamic() {
-                apply_translational_projection(&mut state.bodies, &sc);
+                let ln = apply_translational_projection(&mut state.bodies, &sc);
+                record_contact(&mut active_contacts, sc, ln);
             }
         }
         let contacts = active_contacts;
@@ -905,8 +1069,8 @@ pub fn step_world(spec: &WorldSpec, state: &mut WorldState) {
             body.twist.omega = scale(dq.log(), inv_h);
         }
 
-        // 5. Restitution and Coulomb friction velocity impulses at active contacts.
-        for contact in &contacts {
+        // 5. Restitution and Moreau-XPBD Coulomb friction cone impulses at active contacts.
+        for (contact, lambda_n) in &contacts {
             let (ia, ib) = (contact.a, contact.b);
             let ra = sub(contact.point, state.bodies[ia].pose.trans);
             let rb = sub(contact.point, state.bodies[ib].pose.trans);
@@ -938,8 +1102,8 @@ pub fn step_world(spec: &WorldSpec, state: &mut WorldState) {
             if denom <= 1e-12 {
                 continue;
             }
-            let jn = ((target_vn - vn) / denom).max(0.0);
-            let imp_n = scale(contact.normal, jn);
+            let jn_rest = ((target_vn - vn) / denom).max(0.0);
+            let imp_n = scale(contact.normal, jn_rest);
             let wa = state.bodies[ia].inv_mass;
             let wb = state.bodies[ib].inv_mass;
             state.bodies[ia].twist.v = add(state.bodies[ia].twist.v, scale(imp_n, wa));
@@ -947,17 +1111,19 @@ pub fn step_world(spec: &WorldSpec, state: &mut WorldState) {
             apply_angular_impulse(&mut state.bodies[ia], ra, imp_n);
             apply_angular_impulse(&mut state.bodies[ib], rb, scale(imp_n, -1.0));
 
-            // Tangential Coulomb friction.
+            // Total normal impulse supporting the Coulomb friction cone: positional XPBD
+            // normal impulse `lambda_n / h` plus any dynamic restitution impulse `jn_rest`.
+            let jn_cone = jn_rest + lambda_n * inv_h;
             let vt_vec = sub(v_rel, scale(contact.normal, vn));
             let vt_len = norm(vt_vec);
-            if vt_len > 1e-9 && jn > 0.0 {
+            if vt_len > 1e-9 && jn_cone > 0.0 {
                 let t_dir = scale(vt_vec, 1.0 / vt_len);
                 let mu = (state.bodies[ia].friction * state.bodies[ib].friction).sqrt();
                 let denom_t = wa
                     + wb
                     + rotational_term(&state.bodies[ia], ra, t_dir)
                     + rotational_term(&state.bodies[ib], rb, t_dir);
-                let jt = (-vt_len / denom_t.max(1e-12)).clamp(-mu * jn, mu * jn);
+                let jt = (-vt_len / denom_t.max(1e-12)).clamp(-mu * jn_cone, mu * jn_cone);
                 let imp_t = scale(t_dir, jt);
                 state.bodies[ia].twist.v = add(state.bodies[ia].twist.v, scale(imp_t, wa));
                 state.bodies[ib].twist.v = sub(state.bodies[ib].twist.v, scale(imp_t, wb));
@@ -973,9 +1139,12 @@ pub fn step_world(spec: &WorldSpec, state: &mut WorldState) {
                 &state.bodies,
                 &mut state.particles,
                 &mut state.next_particle_id,
-                t_sub_prev,
-                t_sub_now,
-                h,
+                ParticleSubstep {
+                    t_prev: t_sub_prev,
+                    t_now: t_sub_now,
+                    h,
+                    time_flicks: t_sub_flicks,
+                },
             );
         }
     }
@@ -1199,9 +1368,12 @@ mod tests {
             &[wall_box],
             &mut particles,
             &mut next_id,
-            0.0,
-            0.01,
-            0.01,
+            ParticleSubstep {
+                t_prev: 0.0,
+                t_now: 0.01,
+                h: 0.01,
+                time_flicks: 0,
+            },
         );
         assert!(
             particles[0].pos[1] <= -0.5 + 1e-6 && particles[0].vel[1] < 0.0,
@@ -1282,5 +1454,97 @@ mod tests {
         assert_eq!(mid.particles[0].id, 1);
         assert_eq!(mid.particles[1].id, 5);
         assert!((mid.particles[1].pos[0] - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn moreau_xpbd_coulomb_friction_decelerates_sliding_box_on_floor() {
+        let mut floor = RigidBody::static_plane([0.0, -1.0, 0.0], 0.0);
+        floor.restitution = 0.0;
+        floor.friction = 0.9;
+        let mut slider = RigidBody::dynamic_box([0.0, -0.1, 0.0], [1.5, 0.0, 0.0], [0.1; 3], 1.0);
+        slider.restitution = 0.0;
+        slider.friction = 0.9;
+        let spec = WorldSpec {
+            gravity: [0.0, 9.81, 0.0],
+            substeps: 8,
+            step_flicks: Time::from_seconds(1.0 / 60.0).unwrap().flicks(),
+            bodies: vec![floor, slider],
+            constraints: Vec::new(),
+            particles: None,
+        };
+        let mut state = spec.initial_state();
+        for _ in 0..18 {
+            step_world(&spec, &mut state);
+        }
+        let vx_mid = state.bodies[1].twist.v[0];
+        for _ in 0..30 {
+            step_world(&spec, &mut state);
+        }
+        let vx_end = state.bodies[1].twist.v[0];
+        assert!(
+            vx_mid < 0.8 && vx_end.abs() < 0.05,
+            "Coulomb friction must decelerate sliding box to rest (vx_mid={vx_mid:.3}, vx_end={vx_end:.3})"
+        );
+    }
+
+    #[test]
+    fn sphere_fully_inside_box_is_ejected_along_nearest_face() {
+        let mut wall = RigidBody::dynamic_box([0.0, 0.0, 0.0], [0.0; 3], [0.5, 0.5, 0.5], 1.0);
+        wall.inv_mass = 0.0;
+        wall.inv_inertia = [0.0; 3];
+        let ball = RigidBody::dynamic_sphere([0.35, 0.0, 0.0], [0.0; 3], 0.15, 1.0);
+        let spec = WorldSpec {
+            gravity: [0.0, 0.0, 0.0],
+            substeps: 4,
+            step_flicks: Time::from_seconds(1.0 / 60.0).unwrap().flicks(),
+            bodies: vec![wall, ball],
+            constraints: Vec::new(),
+            particles: None,
+        };
+        let mut state = spec.initial_state();
+        for _ in 0..6 {
+            step_world(&spec, &mut state);
+        }
+        assert!(
+            state.bodies[1].pose.trans[0] >= 0.60,
+            "sphere inside static box must be ejected past +X face (0.5+0.15=0.65), got x={}",
+            state.bodies[1].pose.trans[0]
+        );
+    }
+
+    #[test]
+    fn implicit_gyroscopic_step_conserves_rotational_kinetic_energy() {
+        let mut top = RigidBody::dynamic_box([0.0; 3], [0.0; 3], [0.05, 0.25, 0.60], 1.0);
+        top.twist.omega = [1.0, 18.0, 0.5];
+        top.angular_damping = 0.0;
+        top.linear_damping = 0.0;
+        let spec = WorldSpec {
+            gravity: [0.0, 0.0, 0.0],
+            substeps: 4,
+            step_flicks: Time::from_seconds(1.0 / 60.0).unwrap().flicks(),
+            bodies: vec![top],
+            constraints: Vec::new(),
+            particles: None,
+        };
+        let mut state = spec.initial_state();
+        let w0_sq = state.bodies[0]
+            .twist
+            .omega
+            .iter()
+            .map(|v| v * v)
+            .sum::<f64>();
+        for _ in 0..120 {
+            step_world(&spec, &mut state);
+        }
+        let w1_sq = state.bodies[0]
+            .twist
+            .omega
+            .iter()
+            .map(|v| v * v)
+            .sum::<f64>();
+        assert!(
+            w1_sq.is_finite() && w1_sq < w0_sq * 2.5,
+            "implicit gyroscopic integration must stay energy-bounded (w0_sq={w0_sq:.2}, w1_sq={w1_sq:.2})"
+        );
     }
 }

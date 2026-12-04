@@ -670,6 +670,17 @@ impl AgentSession {
                     "The model declined this request.",
                 )));
             }
+            if stop_reason == "error" {
+                let err_msg = text_from_blocks(&content);
+                return Err(AgentError::Provider(ProviderError::new(
+                    "PROVIDER_STREAM_ERROR",
+                    if err_msg.is_empty() {
+                        "The provider stream ended with an error.".to_owned()
+                    } else {
+                        err_msg
+                    },
+                )));
+            }
             emit(AgentEvent::TurnStarted {
                 stop_reason: bounded_text(&stop_reason, MAX_AGENT_SUMMARY_TEXT_BYTES),
             });

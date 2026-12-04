@@ -71,10 +71,12 @@ pub fn write_guide_mp4(
         .take()
         .ok_or_else(|| EngineError::msg("ffmpeg stdin unavailable for guide preview"))?;
     let dur_secs = seq.duration().seconds().max(0.0);
+    let seq_frame = 1.0 / seq.rate.fps().max(1.0);
+    let max_at = (dur_secs - seq_frame).max(0.0);
     let step_secs = 1.0 / f64::from(fps.max(1));
     stdin.write_all(&first_frame.rgba)?;
     for idx in 1..count {
-        let t_secs = (idx as f64 * step_secs).min(dur_secs);
+        let t_secs = (idx as f64 * step_secs).min(max_at);
         let at = Time::from_seconds(t_secs).unwrap_or(Time::ZERO);
         let fr = comp.frame(at, scale);
         stdin.write_all(&fr.rgba)?;
@@ -973,14 +975,39 @@ pub fn write_multipass_bundle(
         .as_ref()
         .map(|_| Vec::with_capacity(count * dw * dh * 3));
 
+    // When `clean_plate` is active without an explicit `Pass::Ids` in `spec.passes`, render an
+    // internal IDs pass so `reconstruct_clean_plate_rgb` still gets foreground occupancy hints.
+    let need_internal_ids = spec.clean_plate
+        && count >= 3
+        && bg_comp.is_some()
+        && !spec.passes.iter().any(|&(_, pass)| pass == Pass::Ids);
+    let internal_ids_comp = if need_internal_ids {
+        Compositor::new(
+            zero_decode_proj.as_ref().unwrap_or(project),
+            Catalog::builtin(),
+            &ComposeOptions {
+                sequence: Some(seq_id.to_owned()),
+                pass: Pass::Ids,
+                captions: false,
+                ..ComposeOptions::default()
+            },
+        )
+        .ok()
+    } else {
+        None
+    };
+    let mut internal_ids_buf: Option<Vec<u8>> = internal_ids_comp
+        .as_ref()
+        .map(|_| Vec::with_capacity(count * dw * dh * 3));
+
     let dur_secs = seq.duration().seconds().max(0.0);
+    let seq_frame = 1.0 / seq.rate.fps().max(1.0);
+    let max_at = (dur_secs - seq_frame).max(0.0);
     let step_secs = 1.0 / f64::from(fps);
     for idx in 0..count {
         let at = match spec.still_at {
             Some(t) => t,
-            None => {
-                Time::from_seconds((idx as f64 * step_secs).min(dur_secs)).unwrap_or(Time::ZERO)
-            }
+            None => Time::from_seconds((idx as f64 * step_secs).min(max_at)).unwrap_or(Time::ZERO),
         };
         let frames = Compositor::draw_passes_as(&comp_refs, &outputs, at, scale);
         for ((fr, &(_, pass)), (out_fmt, dst)) in frames
@@ -1007,6 +1034,18 @@ pub fn write_multipass_bundle(
                 dst,
             );
         }
+        if let (Some(idc), Some(dst)) = (&internal_ids_comp, &mut internal_ids_buf) {
+            let fr = idc.frame(at, scale);
+            resample_cover_rgb8(
+                &fr.rgba,
+                fr.width.max(1) as usize,
+                fr.height.max(1) as usize,
+                dw,
+                dh,
+                true,
+                dst,
+            );
+        }
     }
 
     let mut clean_plate_ghost_reduction = None;
@@ -1022,56 +1061,65 @@ pub fn write_multipass_bundle(
                 .chunks_exact(frame_bytes)
                 .map(|c| c.to_vec())
                 .collect();
-            let occ_hints: Option<Vec<Vec<bool>>> = spec
+            let ids_source: Option<(&[u8], &Compositor)> = spec
                 .passes
                 .iter()
                 .position(|&(_, pass)| pass == Pass::Ids)
-                .and_then(|ids_idx| {
-                    let ids_buf = &buffers[ids_idx];
-                    if ids_buf.len() != count * frame_bytes {
-                        return None;
-                    }
-                    let mesh_ids: std::collections::HashSet<&str> = seq
-                        .tracks
-                        .iter()
-                        .flat_map(|t| &t.clips)
-                        .filter(|c| {
-                            matches!(
-                                &c.content,
-                                kerf_model::Content::Generator { fx, .. } if fx == "mesh"
-                            )
-                        })
-                        .map(|c| c.id.as_str())
-                        .collect();
-                    let mesh_rgbs: Vec<[u8; 3]> = compositors[ids_idx]
-                        .ids()
-                        .into_iter()
-                        .filter(|(id, _)| mesh_ids.contains(id.as_str()))
-                        .map(|(_, rgb)| rgb)
-                        .collect();
-                    if mesh_rgbs.is_empty() {
-                        return None;
-                    }
-                    Some(
-                        ids_buf
-                            .chunks_exact(frame_bytes)
-                            .map(|fr| {
-                                fr.as_chunks::<3>()
-                                    .0
-                                    .iter()
-                                    .map(|px| {
-                                        mesh_rgbs.iter().any(|c| {
-                                            (i32::from(px[0]) - i32::from(c[0])).abs()
-                                                + (i32::from(px[1]) - i32::from(c[1])).abs()
-                                                + (i32::from(px[2]) - i32::from(c[2])).abs()
-                                                <= 6
-                                        })
+                .map(|idx| (buffers[idx].as_slice(), &compositors[idx]))
+                .or_else(|| internal_ids_buf.as_deref().zip(internal_ids_comp.as_ref()));
+            let occ_hints: Option<Vec<Vec<bool>>> = ids_source.and_then(|(ids_buf, ids_comp)| {
+                if ids_buf.len() != count * frame_bytes {
+                    return None;
+                }
+                let mesh_ids: std::collections::HashSet<&str> = seq
+                    .tracks
+                    .iter()
+                    .flat_map(|t| &t.clips)
+                    .filter(|c| {
+                        matches!(
+                            &c.content,
+                            kerf_model::Content::Generator { fx, params, .. }
+                                if fx == "mesh"
+                                    && !matches!(
+                                        params.get("kind").map(|p| p.value_at(Time::ZERO)),
+                                        Some(kerf_model::Value::Enum(k)) | Some(kerf_model::Value::Text(k))
+                                            if k == "room"
+                                    )
+                                    && c.id.as_str() != "bg_shell"
+                                    && c.id.as_str() != "room"
+                        )
+                    })
+                    .map(|c| c.id.as_str())
+                    .collect();
+                let mesh_rgbs: Vec<[u8; 3]> = ids_comp
+                    .ids()
+                    .into_iter()
+                    .filter(|(id, _)| mesh_ids.contains(id.as_str()))
+                    .map(|(_, rgb)| rgb)
+                    .collect();
+                if mesh_rgbs.is_empty() {
+                    return None;
+                }
+                Some(
+                    ids_buf
+                        .chunks_exact(frame_bytes)
+                        .map(|fr| {
+                            fr.as_chunks::<3>()
+                                .0
+                                .iter()
+                                .map(|px| {
+                                    mesh_rgbs.iter().any(|c| {
+                                        (i32::from(px[0]) - i32::from(c[0])).abs()
+                                            + (i32::from(px[1]) - i32::from(c[1])).abs()
+                                            + (i32::from(px[2]) - i32::from(c[2])).abs()
+                                            <= 6
                                     })
-                                    .collect()
-                            })
-                            .collect(),
-                    )
-                });
+                                })
+                                .collect()
+                        })
+                        .collect(),
+                )
+            });
             if let Some(cp) = crate::analysis::homography_motion::reconstruct_clean_plate_rgb(
                 &bg_frames,
                 dw,

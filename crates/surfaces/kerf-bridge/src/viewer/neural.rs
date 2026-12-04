@@ -488,10 +488,16 @@ fn run_once(
                 .to_owned()
         })?;
 
-    let seq = project
-        .sequences
-        .iter()
-        .find(|s| spec.sequence.as_deref() == Some(s.id.as_str()))
+    let active_seq = shared.active_sequence();
+    let seq = active_seq
+        .as_deref()
+        .and_then(|sid| project.sequences.iter().find(|s| s.id.as_str() == sid))
+        .or_else(|| {
+            project
+                .sequences
+                .iter()
+                .find(|s| spec.sequence.as_deref() == Some(s.id.as_str()))
+        })
         .or_else(|| project.sequences.first())
         .ok_or_else(|| "project has no sequence to preview".to_owned())?;
     let seq_id = seq.id.as_str();
@@ -560,7 +566,10 @@ fn run_once(
                 frame_count: frames,
                 still_at,
                 include_clean_bg: cfg.bg_preserve && model_reads.iter().any(|r| r == "guide_bg"),
-                clean_plate: false,
+                clean_plate: cfg.bg_preserve
+                    && !cfg.still
+                    && frames >= 3
+                    && model_reads.iter().any(|r| r == "guide_bg"),
             },
             &bundle_path,
         )

@@ -679,7 +679,7 @@ fn runtime_for(directory: &Path, kerfd: Option<&Path>) -> Result<RuntimeClient> 
 /// Refuse to go on while `project.kerf` is not what Kerf has: Kerf reads its own state, not
 /// the file, and writes nothing to the document until one of the two is chosen. Said before
 /// anything runs, so a making is not paid for and then lost.
-fn in_step(state: &kerf_runtime::StateSnapshot) -> Result<()> {
+pub(crate) fn in_step(state: &kerf_runtime::StateSnapshot) -> Result<()> {
     if state.projection_status == ProjectionStatus::Diverged {
         bail!(
             "project.kerf was changed outside Kerf, so the project Kerf has is not the one the file says; `kerf load` takes the file as the project (the editor's Load from Disk), and Keep Editor Version there puts back what Kerf has"

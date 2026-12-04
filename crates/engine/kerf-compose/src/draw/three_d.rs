@@ -214,12 +214,20 @@ fn geodesic_camera(
                     .unwrap_or(0.0),
             }
         };
+        let fov_at = {
+            let v = gen_num("fov");
+            if v > 0.0 {
+                v
+            } else {
+                Camera::RESTING_FOV
+            }
+        };
         Lens {
             at: [own("x"), own("y"), own("z")],
             tilt: gen_num("tilt"),
             pan: gen_num("pan"),
             roll: gen_num("roll"),
-            fov,
+            fov: fov_at,
         }
     };
     let p0 = kerf_geom::lie::Se3::from_lens(&lens_at(t0), (width, height));

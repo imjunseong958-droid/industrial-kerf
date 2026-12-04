@@ -42,22 +42,37 @@ def _srgb_to_linear(c: float) -> float:
     return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
 
 
-def _parse_color_linear(color: str | Sequence[float]) -> tuple[float, float, float]:
-    """Convert `#rrggbb` or sRGB `(r, g, b)` (in `[0, 1]` or `[0, 255]`) to linear RGB."""
+def _parse_color_linear_rgba(color: str | Sequence[float]) -> tuple[float, float, float, float]:
+    """Convert `#rrggbb[aa]` or sRGB `(r, g, b[, a])` to linear RGBA."""
     if isinstance(color, str):
         s = color.strip().lstrip("#")
         if len(s) == 3:
+            s = "".join(ch * 2 for ch in s) + "ff"
+        elif len(s) == 4:
             s = "".join(ch * 2 for ch in s)
-        if len(s) < 6:
+        elif len(s) == 6:
+            s = s + "ff"
+        if len(s) < 8:
             raise ValueError(f"invalid hex color `{color}`")
         r = int(s[0:2], 16) / 255.0
         g = int(s[2:4], 16) / 255.0
         b = int(s[4:6], 16) / 255.0
-        return (_srgb_to_linear(r), _srgb_to_linear(g), _srgb_to_linear(b))
-    vals = [float(x) for x in color[:3]]
-    if any(v > 1.0 for v in vals):
-        vals = [v / 255.0 for v in vals]
-    return (_srgb_to_linear(vals[0]), _srgb_to_linear(vals[1]), _srgb_to_linear(vals[2]))
+        a = int(s[6:8], 16) / 255.0
+        return (_srgb_to_linear(r), _srgb_to_linear(g), _srgb_to_linear(b), max(0.0, min(1.0, a)))
+    vals = [float(x) for x in color[:4]]
+    rgb = vals[:3]
+    if any(v > 1.0 for v in rgb):
+        rgb = [v / 255.0 for v in rgb]
+    a = 1.0
+    if len(vals) >= 4:
+        a = vals[3] / 255.0 if vals[3] > 1.0 else vals[3]
+    return (_srgb_to_linear(rgb[0]), _srgb_to_linear(rgb[1]), _srgb_to_linear(rgb[2]), max(0.0, min(1.0, a)))
+
+
+def _parse_color_linear(color: str | Sequence[float]) -> tuple[float, float, float]:
+    """Convert `#rrggbb` or sRGB `(r, g, b)` (in `[0, 1]` or `[0, 255]`) to linear RGB."""
+    r, g, b, _ = _parse_color_linear_rgba(color)
+    return (r, g, b)
 
 
 def _parse_rgb_u8(color: str | Sequence[float]) -> tuple[int, int, int]:
@@ -277,7 +292,7 @@ def tex_gradient(
 class Material:
     """glTF 2.0 PBR surface material."""
 
-    color: str | tuple[float, float, float] = "#d8dce6"
+    color: str | tuple[float, float, float] | tuple[float, float, float, float] = "#d8dce6"
     roughness: float = 0.55
     metallic: float = 0.0
     emissive: str | tuple[float, float, float] | None = None
@@ -285,11 +300,22 @@ class Material:
     texture: bytes | None = None
     double_sided: bool = False
     unlit: bool = False
+    alpha: float | None = None
+    alpha_mode: str | None = None
+    alpha_cutoff: float | None = None
+
+    def _effective_rgba(self) -> tuple[float, float, float, float]:
+        r, g, b, a = _parse_color_linear_rgba(self.color)
+        if self.alpha is not None:
+            a = max(0.0, min(1.0, float(self.alpha)))
+        return (r, g, b, a)
 
     def _key(self) -> tuple:
-        c = _parse_color_linear(self.color)
+        c = self._effective_rgba()
         em = _parse_color_linear(self.emissive) if self.emissive is not None else None
         tex_h = hashlib.sha256(self.texture).digest() if self.texture is not None else None
+        am = self.alpha_mode.upper() if self.alpha_mode else ("BLEND" if c[3] < 0.999 else "OPAQUE")
+        ac = round(float(self.alpha_cutoff), 4) if self.alpha_cutoff is not None else None
         return (
             tuple(round(v, 5) for v in c),
             round(max(0.045, min(1.0, float(self.roughness))), 4),
@@ -299,6 +325,8 @@ class Material:
             tex_h,
             bool(self.double_sided),
             bool(self.unlit),
+            am,
+            ac,
         )
 
 
@@ -485,7 +513,7 @@ class _BinBuilder:
 
 
 def _coerce_material(
-    mat: Material | str | tuple[float, float, float] | None,
+    mat: Material | str | tuple[float, float, float] | tuple[float, float, float, float] | None,
     double_sided: bool | None = None,
 ) -> Material:
     if mat is None:
@@ -501,6 +529,9 @@ def _coerce_material(
                 texture=mat.texture,
                 double_sided=double_sided,
                 unlit=mat.unlit,
+                alpha=mat.alpha,
+                alpha_mode=mat.alpha_mode,
+                alpha_cutoff=mat.alpha_cutoff,
             )
         return mat
     return Material(color=mat, double_sided=bool(double_sided) if double_sided is not None else False)
@@ -552,9 +583,9 @@ class Scene3D:
         key = mat._key()
         if key in self._material_cache:
             return self._material_cache[key]
-        r, g, b = _parse_color_linear(mat.color)
+        r, g, b, a = mat._effective_rgba()
         pbr: dict = {
-            "baseColorFactor": [r, g, b, 1.0],
+            "baseColorFactor": [r, g, b, a],
             "metallicFactor": max(0.0, min(1.0, float(mat.metallic))),
             "roughnessFactor": max(0.045, min(1.0, float(mat.roughness))),
         }
@@ -565,6 +596,11 @@ class Scene3D:
             "pbrMetallicRoughness": pbr,
             "doubleSided": bool(mat.double_sided),
         }
+        eff_alpha_mode = mat.alpha_mode.upper() if mat.alpha_mode else ("BLEND" if a < 0.999 else None)
+        if eff_alpha_mode and eff_alpha_mode != "OPAQUE":
+            entry["alphaMode"] = eff_alpha_mode
+            if eff_alpha_mode == "MASK" and mat.alpha_cutoff is not None:
+                entry["alphaCutoff"] = max(0.0, min(1.0, float(mat.alpha_cutoff)))
         exts: dict = {}
         if mat.emissive is not None:
             er, eg, eb = _parse_color_linear(mat.emissive)
@@ -1228,6 +1264,10 @@ class Scene3D:
         indices: list[int] = []
         n_p = len(profile_ry)
         prof = [(max(1e-5, float(r)), float(y)) for r, y in profile_ry]
+        # Normalize descending-Y profiles to ascending bottom-to-top so outward normals and CCW
+        # winding are always outward-facing regardless of input profile order.
+        if prof[-1][1] < prof[0][1]:
+            prof.reverse()
         # Analytical smooth outward normals welded seamlessly across the u=0/u=1 UV seam.
         ring_slopes: list[tuple[float, float]] = []
         for j in range(n_p):

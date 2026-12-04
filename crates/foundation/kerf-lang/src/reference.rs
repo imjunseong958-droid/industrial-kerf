@@ -145,9 +145,14 @@ pub fn reference_compact(catalog: &Catalog) -> String {
             }
             names.push(format!("`{}={}`", param.name, print_value(&param.default)));
         }
+        let extra = if domain == Domain::Video {
+            "\n- Physics/PBR/cel/ink/border props (`vel_x..z`, `mass`, `restitution`, `friction`, `world_gravity`, `linear_drag`, `pin_distance`, `roughness`, `metallic`, `emissive`, `cel_bands`, `ink`, `ink_color`, `border_mode`) and full docs: `look(effect=\"<prop>\")`."
+        } else {
+            ""
+        };
         writeln!(
             out,
-            "\n## {} clip properties\n{}\n- Physics/PBR/cel/ink/border props (`vel_x..z`, `mass`, `restitution`, `friction`, `world_gravity`, `linear_drag`, `pin_distance`, `roughness`, `metallic`, `emissive`, `cel_bands`, `ink`, `ink_color`, `border_mode`) and full docs: `look(effect=\"<prop>\")`.",
+            "\n## {} clip properties\n{}{extra}",
             capitalized(domain.name()),
             names.join(", ")
         )

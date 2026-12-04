@@ -221,12 +221,20 @@ def prepare():
         return _pipe
 
 
-def frames_for(seconds):
-    """How many frames a shot of `seconds` is: Wan makes 4k + 1, up to 81."""
+MAX_LONG_FRAMES = 481  # 30s at 16 fps (Wan causal-VAE 4k + 1)
+
+
+def frames_for(seconds, max_frames=None):
+    """How many frames a shot of `seconds` is: Wan makes 4k + 1.
+
+    Supports multi-window long videos up to `MAX_LONG_FRAMES` (30s at 16 fps); callers requesting
+    a single-window clip can pass `max_frames=FRAMES` (81).
+    """
     if not seconds:
         return FRAMES
     wanted = round(float(seconds) * RATE / 4) * 4 + 1
-    return max(5, min(FRAMES, wanted))
+    cap = int(max_frames) if max_frames is not None else MAX_LONG_FRAMES
+    return max(5, min(cap, wanted))
 
 
 def size_of(request):
@@ -741,13 +749,27 @@ def latent_phase_shift_2d(prev_cond, new_cond, prev_x0, num_refs, keep_first=Tru
     return out, shifts
 
 
+def _fit_pass(image, width, height, resample):
+    """Aspect-preserving cover-crop to `(width, height)` preserving image mode and resampling filter."""
+    if image.size == (width, height):
+        return image
+    scale = max(width / max(1, image.width), height / max(1, image.height))
+    rw = max(width, round(image.width * scale))
+    rh = max(height, round(image.height * scale))
+    resized = image.resize((rw, rh), resample)
+    left = (resized.width - width) // 2
+    top = (resized.height - height) // 2
+    return resized.crop((left, top, left + width, top + height))
+
+
 def read_kpb_bundle(path, width, height, count):
     """Read a lossless Kerf Pass Bundle v1 (`.kpb`, magic `KPB1`) in pure NumPy with zero FFmpeg.
 
     Returns a dict mapping pass names (`"clay"`, `"depth"`, `"normals"`, `"ids"`, `"motion"`, ...)
-    to lists of `count` PIL Images resized to `(width, height)`. Full 16-bit little-endian depth
-    buffers are auto-stretched over occupied pixels `[p2..p98]` so distant 3D scenes (`z = 4..15`)
-    preserve crisp depth gradients instead of collapsing into dark 8-bit levels.
+    to lists of `count` PIL Images cover-cropped to `(width, height)` preserving aspect ratio.
+    Full 16-bit little-endian depth buffers are auto-stretched over occupied pixels `[p2..p98]` so
+    distant 3D scenes (`z = 4..15`) preserve crisp depth gradients instead of collapsing into dark
+    8-bit levels.
     """
     import struct
     import numpy as np
@@ -758,23 +780,36 @@ def read_kpb_bundle(path, width, height, count):
     if len(raw) < 24 or raw[:4] != b"KPB1":
         raise ValueError(f"not a valid KPB1 bundle: {path}")
     bw, bh, bframes, _bfps, num_passes = struct.unpack_from("<IIIII", raw, 4)
+    if bw == 0 or bh == 0 or bframes == 0:
+        raise ValueError(f"invalid KPB1 dimensions ({bw}x{bh}x{bframes}): {path}")
     pos = 24
     entries = []
     for _ in range(num_passes):
+        if pos >= len(raw):
+            raise ValueError(f"truncated KPB1 pass header: {path}")
         nlen = raw[pos]
         pos += 1
+        if pos + nlen + 10 > len(raw):
+            raise ValueError(f"truncated KPB1 pass entry: {path}")
         name = raw[pos : pos + nlen].decode("utf-8", errors="replace")
         pos += nlen
         channels, bpc = raw[pos], raw[pos + 1]
         pos += 2
         byte_len = struct.unpack_from("<Q", raw, pos)[0]
         pos += 8
+        expected = int(bframes) * int(bh) * int(bw) * int(channels) * int(bpc)
+        if channels not in (1, 3, 4) or bpc not in (1, 2) or byte_len != expected:
+            raise ValueError(
+                f"KPB1 pass `{name}` byte_len {byte_len} != expected {expected} (ch={channels}, bpc={bpc})"
+            )
         entries.append((name, channels, bpc, byte_len))
 
     want = max(1, int(count))
-    t_avail = max(1, int(bframes))
+    t_avail = int(bframes)
     out = {}
     for name, channels, bpc, byte_len in entries:
+        if pos + byte_len > len(raw):
+            raise ValueError(f"truncated KPB1 payload for pass `{name}`: {path}")
         buf = memoryview(raw)[pos : pos + byte_len]
         pos += byte_len
         if bpc == 2 and channels == 1:
@@ -796,7 +831,7 @@ def read_kpb_bundle(path, width, height, count):
                 u8 = np.clip(sl * 255.0, 0.0, 255.0).round().astype(np.uint8)
                 im = Image.fromarray(u8, mode="L")
                 if im.size != (width, height):
-                    im = im.resize((width, height), Image.BILINEAR)
+                    im = _fit_pass(im, width, height, Image.BILINEAR)
                 frames.append(im)
             out[name] = frames
         else:
@@ -812,7 +847,7 @@ def read_kpb_bundle(path, width, height, count):
                 else:
                     im = Image.fromarray(sl[:, :, 0], mode="L")
                 if im.size != (width, height):
-                    im = im.resize((width, height), resample)
+                    im = _fit_pass(im, width, height, resample)
                 frames.append(im)
             out[name] = frames
     return out
@@ -1573,6 +1608,17 @@ def fuse_multipass_guide(
     return fused
 
 
+def _causal_vae_frame_index(vid_slice: int, n_vid: int) -> int:
+    """Map Wan2.1 causal 3D VAE video slice `k` to its representative source frame index.
+
+    Slice 0 encodes frame 0 alone; slice `k >= 1` encodes frames `4*(k-1)+1 .. 4*k`
+    (midpoint `4*k - 2`, clamped to `n_vid - 1`).
+    """
+    if n_vid <= 1 or vid_slice <= 0:
+        return 0
+    return min(n_vid - 1, 4 * vid_slice - 2)
+
+
 def decode_kerf_motion_flow(motion_frames, t_vid, h_lat, w_lat):
     """Decode Kerf's analytical `Pass::Motion` RGB frames onto the causal VAE latent grid
     `(t_vid, 2, h_lat, w_lat)` in normalized `[-1, 1]` grid_sample displacement units.
@@ -1590,7 +1636,7 @@ def decode_kerf_motion_flow(motion_frames, t_vid, h_lat, w_lat):
     valid = np.zeros((t_vid, 1, h_lat, w_lat), dtype=np.float32)
     aspect = float(w_lat) / max(1.0, float(h_lat))
     for t in range(t_vid):
-        fi = 0 if t == 0 else min(n_m - 1, 4 * (t - 1) + 2)
+        fi = _causal_vae_frame_index(t, n_m)
         img = motion_frames[fi].convert("RGB").resize((w_lat, h_lat), Image.BOX)
         arr = np.asarray(img, dtype=np.float32) / 255.0
         v = (arr[..., 2] > 0.5).astype(np.float32)
@@ -1656,25 +1702,46 @@ def latent_lagrangian_advect(
     keep_first=True,
     motion_frames=None,
     disocc_field=None,
+    prev_motion_frames=None,
 ):
-    """3D-guided Lagrangian latent advection: transports `prev_x0` along dense per-pixel 3D flow
-    when `guide_motion` is available (combining global phase-correlation edit alignment with local
-    3D parallax/rotation warp), returning `(warped_x0, mean_disocc, mode)`.
+    """3D-guided Lagrangian latent advection along the edit homotopy `prev_cond -> new_cond`.
+
+    Strictly enforces the zero-edit identity invariant: when `prev_cond == new_cond` (identical
+    conditioning rerun), returns `prev_x0` unchanged (`0.0` drift) rather than spuriously warping
+    moving objects along inter-frame temporal optical flow. When conditioning actually changed,
+    applies global FFT phase alignment plus local 3D flow transport gated to edited regions (or
+    differential edit-homotopy flow `flow_new - flow_prev` when `prev_motion_frames` is given).
     """
     import torch
     import torch.nn.functional as F
+
+    _, _, t_vid, h, w = prev_cond.shape
+    start_t = 1 if (keep_first and t_vid > 1) else 0
+    mean_disocc = float(disocc_field.mean().item()) if disocc_field is not None else 0.0
+
+    cond_delta = (new_cond.float() - prev_cond.float()).abs().mean(dim=1, keepdim=True)
+    rel_edit = float(
+        (new_cond.float() - prev_cond.float()).norm().item()
+        / (float(prev_cond.float().norm().item()) + 1e-6)
+    )
+    if rel_edit <= 1e-6:
+        zero_shifts = [(0, 0) for _ in range(start_t, t_vid)]
+        return prev_x0.clone(), mean_disocc, "identity", zero_shifts
 
     # First apply global FFT phase alignment to compensate camera/edit shifts.
     warped_x0, shifts = latent_phase_shift_2d(
         prev_cond, new_cond, prev_x0, num_refs, keep_first=keep_first
     )
-    _, _, t_vid, h, w = prev_cond.shape
     mode = "phase_2d"
 
     if motion_frames:
         decoded = decode_kerf_motion_flow(motion_frames, t_vid, h, w)
         if decoded is not None:
             flow_np, valid_np = decoded
+            if prev_motion_frames:
+                prev_dec = decode_kerf_motion_flow(prev_motion_frames, t_vid, h, w)
+                if prev_dec is not None:
+                    flow_np = flow_np - prev_dec[0]
             flow_t = torch.from_numpy(flow_np).to(device=prev_x0.device, dtype=torch.float32)
             valid_t = torch.from_numpy(valid_np).to(device=prev_x0.device, dtype=torch.float32)
             yy, xx = torch.meshgrid(
@@ -1682,11 +1749,15 @@ def latent_lagrangian_advect(
                 torch.linspace(-1.0, 1.0, w, device=prev_x0.device),
                 indexing="ij",
             )
-            start_t = 1 if (keep_first and t_vid > 1) else 0
+            edit_scale = float(prev_cond.float().abs().mean().item())
+            edit_thr = max(1e-5, edit_scale * 1e-3)
             for t in range(start_t, t_vid):
                 if float(valid_t[t].max().item()) < 0.5:
                     continue
-                # Backward Lagrangian advection: sample from `x - v(x)` where flow is valid.
+                edit_mask = (cond_delta[0, 0, t] > edit_thr).to(dtype=torch.float32)
+                if float(edit_mask.max().item()) < 0.5:
+                    continue
+                # Backward Lagrangian advection gated strictly to valid edited regions.
                 gx = (xx - flow_t[t, 0]).clamp(-1.0, 1.0)
                 gy = (yy - flow_t[t, 1]).clamp(-1.0, 1.0)
                 grid = torch.stack([gx, gy], dim=-1).unsqueeze(0)
@@ -1694,14 +1765,11 @@ def latent_lagrangian_advect(
                 adv = F.grid_sample(
                     sl, grid, mode="bilinear", padding_mode="border", align_corners=True
                 )
-                v_mask = valid_t[t].unsqueeze(0)
+                v_mask = (valid_t[t] * edit_mask.unsqueeze(0)).unsqueeze(0)
                 blended = v_mask * adv + (1.0 - v_mask) * sl
                 warped_x0[:, :, num_refs + t, :, :] = blended.to(prev_x0.dtype)
             mode = "lagrangian_3d"
 
-    mean_disocc = 0.0
-    if disocc_field is not None:
-        mean_disocc = float(disocc_field.mean().item())
     return warped_x0, mean_disocc, mode, shifts
 
 
@@ -1743,7 +1811,7 @@ def _frames_to_latent_grid(frames, t_vid, h_lat, w_lat, channels, device):
     mode = "L" if channels == 1 else "RGB"
     out = np.zeros((1, channels, t_vid, h_lat, w_lat), dtype=np.float32)
     for t in range(t_vid):
-        fi = 0 if t == 0 else min(n - 1, 4 * (t - 1) + 2)
+        fi = _causal_vae_frame_index(t, n)
         img = frames[fi].convert(mode).resize((w_lat, h_lat), Image.BOX)
         arr = np.asarray(img, dtype=np.float32) / 255.0
         if channels == 1:
@@ -2163,17 +2231,6 @@ def parse_region_lambdas(spec) -> dict:
             continue
         out[rgb] = lam
     return out
-
-
-def _causal_vae_frame_index(vid_slice: int, n_vid: int) -> int:
-    """Map Wan2.1 causal 3D VAE video slice `k` to its representative source frame index.
-
-    Slice 0 encodes frame 0 alone; slice `k >= 1` encodes frames `4*(k-1)+1 .. 4*k`
-    (midpoint `4*k - 2`, clamped to `n_vid - 1`).
-    """
-    if n_vid <= 1 or vid_slice <= 0:
-        return 0
-    return min(n_vid - 1, 4 * vid_slice - 2)
 
 
 def build_id_lambda_field(
@@ -2949,7 +3006,8 @@ def register_memory_instance(bank: str, payload: dict):
 
 
 def _augment_refs_with_memory(memory_bank, ids_frames, references, ref_fps, max_total: int = 3):
-    """Append visible DriveBlox best-view instance crops BEFORE installing VACE controllers."""
+    """Append visible DriveBlox best-view instance crops BEFORE installing VACE controllers,
+    tagging each crop with its SHA-256 content fingerprint so `_ref_cache` reuses VAE latents."""
     eff_refs = list(references) if references else []
     eff_fps = list(ref_fps) if ref_fps else []
     if memory_bank and ids_frames and len(eff_refs) < max_total:
@@ -2957,8 +3015,9 @@ def _augment_refs_with_memory(memory_bank, ids_frames, references, ref_fps, max_
             str(memory_bank), ids_frames, max_refs=max_total - len(eff_refs)
         )
         for im_ref in bank_refs:
+            digest = hashlib.sha256(im_ref.tobytes()).hexdigest()[:24]
             eff_refs.append(im_ref)
-            eff_fps.append(None)
+            eff_fps.append(("mem_ref", digest, im_ref.size))
     return eff_refs, eff_fps
 
 
@@ -3004,11 +3063,13 @@ def _run_vace_cached(
     region_lambdas=None,
     ids_frames=None,
     checkpoint_steps=None,
+    checkpoint_branch="",
     fork_branch="",
     reentry_step=0,
     memory_bank="",
     memory_write=True,
     memory_strength=0.35,
+    keep_homotopy=False,
     report,
     stopped,
 ):
@@ -3072,7 +3133,9 @@ def _run_vace_cached(
             bg_frames, mask, None, 1, height, width, count, torch.float32, device
         )
         v_inact_src = v_bg_t.to(dtype=vae_dtype) * (1.0 - m_bin)
-        mask_sig = round(float(m_bin.float().mean().item()), 5)
+        # Hash exact binary mask tensor bytes (not just scalar mean!) so translated masks of equal
+        # area never collide in `_inactive_cache`.
+        mask_sig = _tensor_digest(m_bin)
         bg_tag = bg_fp if bg_fp is not None else _tensor_digest(v_inact_src)
         inact_key = ("bg", bg_tag, mask_sig, width, height, count)
         stats["bg_preserve"] = True
@@ -3172,13 +3235,30 @@ def _run_vace_cached(
     if capture_eps is not None:
         capture_eps["eps_vid"] = eps[:, :, num_refs:].detach().clone()
 
-    prev = _homotopy_cache.get(session_key) if (preview and warm_start and session_key) else None
+    use_homotopy_state = bool(
+        session_key
+        and (
+            preview
+            or keep_homotopy
+            or float(edit_lambda) > 0.0
+            or bool(region_lambdas)
+            or bool(fork_branch)
+            or bool(checkpoint_steps)
+        )
+    )
+    prev = _homotopy_cache.get(session_key) if use_homotopy_state else None
     latents = eps.clone()
     used_warm = False
     _, _, t_vid_cur, h_lat_cur, w_lat_cur = react_lat.shape
     depth_lat_cur = _frames_to_latent_grid(depth_frames, t_vid_cur, h_lat_cur, w_lat_cur, 1, device)
     norm_lat_cur = _frames_to_latent_grid(normal_frames, t_vid_cur, h_lat_cur, w_lat_cur, 3, device)
-    if prev is not None and prev["x0"].shape == eps.shape and prev["react"].shape == react_lat.shape:
+    if (
+        preview
+        and warm_start
+        and prev is not None
+        and prev["x0"].shape == eps.shape
+        and prev["react"].shape == react_lat.shape
+    ):
         delta_c = float(
             (react_lat.float() - prev["react"].float()).norm()
             / (prev["react"].float().norm() + 1e-6)
@@ -3390,14 +3470,33 @@ def _run_vace_cached(
                     else float(ts.item()) / 1000.0
                 )
                 x_src_t = ((1.0 - sigma_t) * src_anchor_x0 + sigma_t * src_anchor_eps).to(tr_dtype)
-                src_cond = prev.get("cond_latents")
-                if src_cond is None or src_cond.shape != step_cond.shape:
+                src_cond_base = prev.get("cond_latents")
+                src_cond_zero = prev.get("cond_zero_latents")
+                if src_cond_base is None or src_cond_base.shape != step_cond.shape:
                     src_cond = step_cond
+                elif src_cond_zero is not None and src_cond_zero.shape == src_cond_base.shape:
+                    # Apply the exact same RG scale handoff schedule to `v_src` so `tar == src`
+                    # satisfies bit-exact FlowEdit fixed-point identity even with `rg_handoff=True`.
+                    w_geo_src = float(np.clip((sigma_raw - 0.35) / 0.35, 0.0, 1.0))
+                    if w_geo_src >= 0.99:
+                        src_cond = src_cond_base
+                    elif w_geo_src <= 0.01:
+                        src_cond = src_cond_zero
+                    else:
+                        src_cond = (w_geo_src * src_cond_base + (1.0 - w_geo_src) * src_cond_zero).to(tr_dtype)
+                else:
+                    src_cond = src_cond_base
+                src_pe = prev.get("prompt_embeds")
+                if src_pe is None:
+                    src_pe = prompt_embeds
+                src_npe = prev.get("negative_prompt_embeds")
+                if src_npe is None:
+                    src_npe = negative_prompt_embeds
                 with pipe.transformer.cache_context("src"):
                     v_src = pipe.transformer(
                         hidden_states=x_src_t,
                         timestep=t_vec,
-                        encoder_hidden_states=prompt_embeds,
+                        encoder_hidden_states=src_pe,
                         control_hidden_states=src_cond.to(tr_dtype),
                         control_hidden_states_scale=cond_scale,
                         return_dict=False,
@@ -3407,7 +3506,7 @@ def _run_vace_cached(
                         v_src_uncond = pipe.transformer(
                             hidden_states=x_src_t,
                             timestep=t_vec,
-                            encoder_hidden_states=negative_prompt_embeds,
+                            encoder_hidden_states=src_npe,
                             control_hidden_states=src_cond.to(tr_dtype),
                             control_hidden_states_scale=cond_scale,
                             return_dict=False,
@@ -3432,9 +3531,10 @@ def _run_vace_cached(
                 w_step = mem_mask_t * (mem_strength * 0.18 * sigma_next)
                 mem_at_t = (1.0 - sigma_next) * mem_lat_t + sigma_next * eps.float()
                 latents = (latents.float() * (1.0 - w_step) + mem_at_t * w_step).to(latents.dtype)
-            if checkpoint_steps and session_key and (i + 1) in checkpoint_steps:
+            ckpt_branch_id = str(checkpoint_branch or "").strip() or (str(session_key) if session_key else "")
+            if checkpoint_steps and ckpt_branch_id and (i + 1) in checkpoint_steps:
                 _trajectory_tree.record(
-                    str(session_key),
+                    ckpt_branch_id,
                     i + 1,
                     sigma_next,
                     latents,
@@ -3447,8 +3547,10 @@ def _run_vace_cached(
     stats["cfg_steps"] = cfg_steps_run
     if edit_lambda > 0.0 or region_lambdas:
         stats["edit_lambda"] = float(edit_lambda)
-    if checkpoint_steps and session_key:
-        stats["checkpoints"] = _trajectory_tree.list_steps(str(session_key))
+    ckpt_branch_id = str(checkpoint_branch or "").strip() or (str(session_key) if session_key else "")
+    if checkpoint_steps and ckpt_branch_id:
+        stats["checkpoint_branch"] = ckpt_branch_id
+        stats["checkpoints"] = _trajectory_tree.list_steps(ckpt_branch_id)
 
     if stopped():
         raise Stopped()
@@ -3497,7 +3599,7 @@ def _run_vace_cached(
         )
         stats.setdefault("instance_memory", {})["harvest"] = harvest
 
-    if preview and session_key:
+    if use_homotopy_state:
         _lru_put(
             _homotopy_cache,
             _HOMOTOPY_CACHE_MAX,
@@ -3506,6 +3608,13 @@ def _run_vace_cached(
                 "x0": latents.detach().clone(),
                 "react": react_lat.detach().clone(),
                 "cond_latents": cond_latents.detach().clone(),
+                "cond_zero_latents": cond_zero_latents.detach().clone() if cond_zero_latents is not None else None,
+                "prompt_embeds": prompt_embeds.detach().clone() if hasattr(prompt_embeds, "detach") else prompt_embeds,
+                "negative_prompt_embeds": (
+                    negative_prompt_embeds.detach().clone()
+                    if hasattr(negative_prompt_embeds, "detach")
+                    else negative_prompt_embeds
+                ),
                 "eps": eps.detach().clone(),
                 "depth_lat": depth_lat_cur.detach().clone() if depth_lat_cur is not None else None,
                 "norm_lat": norm_lat_cur.detach().clone() if norm_lat_cur is not None else None,
@@ -3567,7 +3676,7 @@ def generate(request, out, report, stopped):
         width, height = 320, 192
     else:
         width, height = size_of(request)
-    count = 1 if still else frames_for(request.get("seconds"))
+    count = 1 if still else frames_for(request.get("seconds"), max_frames=FRAMES if preview else None)
     default_steps = 4 if preview else STEPS
     default_guidance = 4.0 if preview else GUIDANCE
     steps = max(1, int(number(more, "steps", default_steps)))
@@ -3785,18 +3894,12 @@ def generate(request, out, report, stopped):
     first_fp = _file_fingerprint(first_path)
     ref_fps = [_file_fingerprint(p) for p in ref_paths]
     explicit_session = str(more.get("session") or "").strip()
+    checkpoint_branch = explicit_session or "default"
+    # When an explicit `session` is given, decouple the homotopy key from prompt & reference file
+    # paths so FlowEdit (`edit_lambda` / `region_lambdas`) finds the prior session across prompt
+    # or reference edits instead of always missing the cache.
     session_key = (
-        (
-            "session",
-            explicit_session,
-            prompt_text,
-            first_fp,
-            tuple(ref_fps),
-            width,
-            height,
-            count,
-            int(seed),
-        )
+        ("session", explicit_session, width, height, count, int(seed))
         if explicit_session
         else (prompt_text, first_fp, tuple(ref_fps), width, height, count, int(seed))
     )
@@ -3847,6 +3950,7 @@ def generate(request, out, report, stopped):
             memory_bank, ids_frames, references, ref_fps, max_total=3
         )
         eff_session_key = (*session_key, memory_bank, len(eff_references))
+        keep_homotopy = bool(explicit_session or edit_lambda > 0.0 or region_lambdas or checkpoint_steps or fork_branch)
         hook_handle, spectral_ctrl = _install_controller(
             count, len(eff_references), trust_frames, bandwidth_frames, has_first
         )
@@ -3885,11 +3989,13 @@ def generate(request, out, report, stopped):
                 region_lambdas=region_lambdas,
                 ids_frames=ids_frames,
                 checkpoint_steps=checkpoint_steps,
+                checkpoint_branch=checkpoint_branch,
                 fork_branch=fork_branch,
                 reentry_step=reentry_step,
                 memory_bank=memory_bank,
                 memory_write=memory_write,
                 memory_strength=memory_strength,
+                keep_homotopy=keep_homotopy,
                 report=report,
                 stopped=stopped,
             )
@@ -3980,6 +4086,18 @@ def generate(request, out, report, stopped):
             hook_handle, spectral_ctrl = _install_controller(
                 w_cnt, len(w_eff_refs), w_trust, w_bw, has_first or (w_idx > 0 and ov > 0)
             )
+            keep_win_homotopy = bool(
+                explicit_session or edit_lambda > 0.0 or region_lambdas or checkpoint_steps or fork_branch
+            )
+            win_session_key = (
+                (*session_key, memory_bank, len(w_eff_refs), "w", w_idx)
+                if keep_win_homotopy
+                else None
+            )
+            win_ckpt_branch = checkpoint_branch if w_idx == 0 else f"{checkpoint_branch}:w{w_idx}"
+            win_fork_branch = (
+                (fork_branch if w_idx == 0 else f"{fork_branch}:w{w_idx}") if fork_branch else ""
+            )
             try:
                 made_w, st_w = _run_vace_cached(
                     pipe,
@@ -4002,7 +4120,7 @@ def generate(request, out, report, stopped):
                     warm_steps=warm_steps,
                     warm_sigma_override=None,
                     decode_mode="vae",
-                    session_key=None,
+                    session_key=win_session_key,
                     motion_frames=w_motion,
                     depth_frames=w_depth,
                     normal_frames=w_normals,
@@ -4014,10 +4132,17 @@ def generate(request, out, report, stopped):
                     eps_head_override=w_eps_override,
                     capture_eps=cap_eps,
                     prefix_lock_frames=ov if w_idx > 0 else 0,
+                    edit_lambda=edit_lambda,
+                    region_lambdas=region_lambdas,
                     ids_frames=w_ids,
+                    checkpoint_steps=checkpoint_steps,
+                    checkpoint_branch=win_ckpt_branch,
+                    fork_branch=win_fork_branch,
+                    reentry_step=reentry_step,
                     memory_bank=memory_bank,
                     memory_write=memory_write,
                     memory_strength=memory_strength,
+                    keep_homotopy=keep_win_homotopy,
                     report=w_report,
                     stopped=stopped,
                 )

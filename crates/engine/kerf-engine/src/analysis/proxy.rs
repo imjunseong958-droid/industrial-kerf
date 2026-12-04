@@ -530,10 +530,9 @@ fn project_with_perturbed_camera(
         ),
     };
 
-    // In Kerf world coordinates (frame heights), a camera at `z = 0` sits at `z_world = -z_rest`
-    // where `z_rest = 0.5 / tan(fov / 2)` (~1.3737 at default FOV), so a subject at clip depth
-    // `focus_z` is `radius = z_rest + (focus_z - bz)` ahead of the eye along the view axis.
-    let z_rest = 0.5 / (bfov.clamp(5.0, 170.0).to_radians() / 2.0).tan();
+    // In Kerf world coordinates (frame heights), a camera at `z = 0` ALWAYS rests at
+    // `z_world = -z_rest` anchored to `RESTING_FOV = 40°` (~1.3737), independent of `bfov`.
+    let z_rest = 0.5 / (kerf_geom::place::Camera::RESTING_FOV.to_radians() / 2.0).tan();
     let rad_pan = bpan.to_radians();
     let rad_tilt = btilt.to_radians();
     let fwd = [
@@ -1671,10 +1670,11 @@ fn camera_pose_at(seq: &Sequence, at: Time) -> ([f64; 3], [f64; 3], [f64; 3], [f
         }
         None => (0.0, 0.0, 0.0, kerf_geom::place::Camera::RESTING_FOV),
     };
-    let z_rest = 0.5 / (bfov.to_radians() / 2.0).tan();
+    let z_rest = 0.5 / (kerf_geom::place::Camera::RESTING_FOV.to_radians() / 2.0).tan();
+    let focal_norm = 0.5 / (bfov.to_radians() / 2.0).tan();
     let eye = [bx * aspect, by, bz - z_rest];
     let (right, down, fwd) = camera_basis_at(seq, at);
-    (eye, right, down, fwd, z_rest)
+    (eye, right, down, fwd, focal_norm)
 }
 
 fn rms_accel_2d(pts: &[[f64; 2]], dt: f64) -> f64 {

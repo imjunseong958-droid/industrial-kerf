@@ -548,7 +548,7 @@ pub fn track_sequence_camera(
         ));
     }
 
-    let max_frames = spec.max_frames.clamp(3, 64);
+    let max_frames = spec.max_frames.clamp(3, 240);
     let total_seq_frames = ((span * fps).round() as usize + 1).max(3);
     let sample_count = total_seq_frames.min(max_frames).max(3);
     let work_w = spec.work_width.clamp(160, 640);
@@ -567,9 +567,10 @@ pub fn track_sequence_camera(
 
     let mut frames = Vec::with_capacity(sample_count);
     let mut timestamps = Vec::with_capacity(sample_count);
+    let max_at = (seq_dur - 1.0 / fps).max(0.0);
     for i in 0..sample_count {
         let frac = i as f64 / (sample_count - 1) as f64;
-        let ts = from_s + span * frac;
+        let ts = (from_s + span * frac).min(max_at);
         let at = Time::from_seconds(ts).unwrap_or(Time::ZERO);
         let fr = comp.frame(at, scale);
         frames.push((fr.width as usize, fr.height as usize, fr.rgba));
@@ -577,5 +578,13 @@ pub fn track_sequence_camera(
     }
 
     let add_track = !seq.tracks.iter().any(|t| t.id.as_str() == spec.track_id);
-    track_camera_frames(&frames, &timestamps, fps, spec, add_track)
+    let mut res = track_camera_frames(&frames, &timestamps, fps, spec, add_track)?;
+    if project
+        .sequences
+        .first()
+        .is_some_and(|first| first.id.as_str() != seq_id)
+    {
+        res.script = format!("use {seq_id}\n{}", res.script);
+    }
+    Ok(res)
 }

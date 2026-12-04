@@ -362,9 +362,9 @@ fn streamed(said: Vec<Said>) -> Vec<ProviderChunk> {
     if !text.is_empty() {
         content.push(Block::text(text));
     }
-    for (_, (id, name, arguments)) in calls {
+    for (call_idx, (id, name, arguments)) in calls {
         let id = if id.is_empty() {
-            format!("call_{name}")
+            format!("call_{call_idx}_{name}")
         } else {
             id
         };

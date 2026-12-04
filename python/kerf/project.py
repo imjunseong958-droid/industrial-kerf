@@ -28,6 +28,17 @@ _SAFE_BANK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _EXPR_CHARS_RE = re.compile(r"^[0-9A-Za-z_+\-*/.,%() \t]+$")
 _EXPR_ADJ_WORDS_RE = re.compile(r"[0-9A-Za-z_%]\s+[0-9A-Za-z_]")
 _EXPR_OP_OR_CALL_RE = re.compile(r"[+\-*/]|[A-Za-z_][A-Za-z0-9_]*\(")
+# Free-text / path parameters that must ALWAYS be quoted so strings like `(hello)` or `(a+b)`
+# are never misclassified as bare Kerf math expressions.
+_QUOTED_PROPS = frozenset({
+    "text", "name", "font", "caption", "note", "file", "path", "prompt", "negative", "avoid",
+})
+# Non-numeric string/enum/id parameters that should never be treated as math expressions.
+_LITERAL_PROPS = _QUOTED_PROPS | frozenset({
+    "style", "id", "color", "fill", "stroke", "align", "kind", "mat", "animation", "past_end",
+    "physics", "framing", "look_at", "parent", "image", "preset", "region_lambdas", "session",
+    "fork_branch", "memory_bank", "checkpoint_steps", "pose",
+})
 
 
 def _is_kerf_expr(s: str) -> bool:
@@ -100,7 +111,7 @@ def _fmt_scalar_kf(v: Any) -> str:
     return _quote(s)
 
 
-def _fmt_value(v: Any, rate: float = 30.0) -> str:
+def _fmt_value(v: Any, rate: float = 30.0, *, key: str | None = None) -> str:
     if isinstance(v, bool):
         return "true" if v else "false"
     if isinstance(v, (int, float)):
@@ -120,11 +131,13 @@ def _fmt_value(v: Any, rate: float = 30.0) -> str:
                 parts.append(f"{tk}:{_fmt_scalar_kf(val)}")
         return "{" + " ".join(parts) + "}"
     s = str(v)
+    if key in _QUOTED_PROPS:
+        return _quote(s)
     if _HEX_COLOR_RE.match(s):
         return s
-    # Keep bare Kerf math expressions like `(sin(t*3)*0.2)` (compacting optional whitespace so
-    # `(sin(t * 3) * 0.2)` remains a single valid Kerf token without misclassifying `(hello world)`).
-    if _is_kerf_expr(s):
+    # Keep bare Kerf math expressions like `(sin(t*3)*0.2)` ONLY on numeric/non-literal parameters
+    # (compacting optional whitespace so `(sin(t * 3) * 0.2)` stays a single valid Kerf token).
+    if key not in _LITERAL_PROPS and _is_kerf_expr(s):
         return re.sub(r"\s+", "", s)
     if (
         s
@@ -230,8 +243,7 @@ class Sequence:
         self._auto_idx = 0
 
     def _next_id(self, prefix: str) -> str:
-        self._auto_idx += 1
-        return f"{prefix}_{self._auto_idx}"
+        return self._project._next_id(prefix)
 
     def track(self, id: str, kind: str = "video", name: str | None = None) -> _Track:
         if id not in self._tracks:
@@ -257,7 +269,7 @@ class Sequence:
         props: dict[str, Any] | None = None,
     ) -> ClipRef:
         tr = self.track(track, kind=kind, name=track_name)
-        cid = id or self._next_id("c")
+        cid = self._project._claim_id(id) if id else self._next_id("c")
         node = _ClipNode(
             id=cid,
             content=content,
@@ -413,7 +425,7 @@ class Sequence:
 
     def camera(
         self,
-        id: str = "cam",
+        id: str | None = None,
         *,
         at: str | int | float = "0f",
         dur: str | int | float = "48f",
@@ -425,8 +437,9 @@ class Sequence:
         p = dict(props)
         if look_at is not None:
             p["look_at"] = look_at.id if isinstance(look_at, ClipRef) else str(look_at)
+        cam_id = id if id is not None else ("cam" if "cam" not in self._project._used_ids else self._next_id("cam"))
         return self._place(
-            id, "gen=camera@1", at, dur, track, track_name="Camera", parent=parent, props=p
+            cam_id, "gen=camera@1", at, dur, track, track_name="Camera", parent=parent, props=p
         )
 
     def light(
@@ -450,11 +463,13 @@ class Sequence:
             "kind": kind,
             "color": color,
             "intensity": intensity,
-            "x": x,
-            "y": y,
-            "z": z,
-            "shadow": shadow,
         }
+        if kind != "ambient":
+            p["x"] = x
+            p["y"] = y
+            p["z"] = z
+            if shadow != 0.0:
+                p["shadow"] = shadow
         if size is not None:
             p["size"] = size
         if image is not None:
@@ -469,7 +484,7 @@ class Sequence:
         dur: str | int | float = "48f",
         intensity: float = 1.0,
         shadow: float = 0.35,
-        prefix: str = "lgt",
+        prefix: str | None = None,
         tracks: tuple[str, str, str] = ("L1", "L2", "L3"),
     ) -> list[ClipRef]:
         """Place a clean 3-point PBR light rig (`studio`, `dramatic`, `sunset`, `neon`, `daylight`)."""
@@ -496,18 +511,25 @@ class Sequence:
             ],
             "neon": [
                 ("key", "point", "#30f0ff", 1.35, -0.70, -0.35, -0.55, shadow, 0.12),
-                ("fill", "point", "#ff30b8", 1.00, 0.75, -0.25, -0.45, 0.0, 0.12),
+                ("fill", "point", "#ff30b8", 1.00, 0.75, -0.25, -0.45, 0.0, None),
                 ("amb", "ambient", "#3a2860", 0.35, 0.0, 0.0, 0.0, 0.0, None),
             ],
         }
         key = preset.lower()
         if key not in presets:
             raise ValueError(f"unknown light_rig preset `{preset}` (expected {sorted(presets)})")
+        if prefix is None:
+            default_taken = any(
+                f"lgt_{suffix}" in self._project._used_ids for suffix, *_ in presets[key]
+            )
+            eff_prefix = self._next_id("lgt") if default_taken else "lgt"
+        else:
+            eff_prefix = prefix
         out: list[ClipRef] = []
         for (suffix, kind, col, base_i, x, y, z, sh, sz), tr in zip(presets[key], tracks):
             out.append(
                 self.light(
-                    id=f"{prefix}_{suffix}",
+                    id=f"{eff_prefix}_{suffix}",
                     kind=kind,
                     at=at,
                     dur=dur,
@@ -578,14 +600,14 @@ class Sequence:
                 lines.append(cl)
                 if clip.props:
                     kv = " ".join(
-                        f"{k}={_fmt_value(v, float(self.rate))}" for k, v in clip.props.items() if v is not None
+                        f"{k}={_fmt_value(v, float(self.rate), key=k)}" for k, v in clip.props.items() if v is not None
                     )
                     if kv:
                         lines.append(f"      set {kv}")
                 for fx_id, fx_params in clip.effects:
                     if fx_params:
                         fkv = " ".join(
-                            f"{k}={_fmt_value(v, float(self.rate))}" for k, v in fx_params.items() if v is not None
+                            f"{k}={_fmt_value(v, float(self.rate), key=k)}" for k, v in fx_params.items() if v is not None
                         )
                         lines.append(f"      fx {fx_id} {fkv}")
                     else:
@@ -596,10 +618,60 @@ class Sequence:
                 tl = f"    transition {tr_id} from={a} to={b} fx={fx} dur={dur} align={align}"
                 if params:
                     tl += " " + " ".join(
-                        f"{k}={_fmt_value(v, float(self.rate))}" for k, v in params.items() if v is not None
+                        f"{k}={_fmt_value(v, float(self.rate), key=k)}" for k, v in params.items() if v is not None
                     )
                 lines.append(tl)
         return lines
+
+
+def _strip_comment_quote_aware(line: str) -> str:
+    """Strip a trailing `#` comment from a `.kerf` line without truncating `#` inside `"..."` quotes."""
+    in_quote = False
+    esc = False
+    for idx, ch in enumerate(line):
+        if in_quote:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_quote = False
+            continue
+        if ch == '"':
+            in_quote = True
+        elif ch == "#" and (idx == 0 or line[idx - 1].isspace()):
+            return line[:idx].rstrip()
+    return line.rstrip()
+
+
+def _split_kerf_tokens(line: str) -> list[str]:
+    """Split a `.kerf` line into whitespace-delimited tokens while keeping quoted substrings intact."""
+    tokens: list[str] = []
+    cur: list[str] = []
+    in_quote = False
+    esc = False
+    for ch in line:
+        if in_quote:
+            cur.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_quote = False
+            continue
+        if ch == '"':
+            in_quote = True
+            cur.append(ch)
+        elif ch.isspace():
+            if cur:
+                tokens.append("".join(cur))
+                cur.clear()
+        else:
+            cur.append(ch)
+    if cur:
+        tokens.append("".join(cur))
+    return tokens
 
 
 def _parse_time_frames(tok: str, rate: float) -> int | None:
@@ -625,12 +697,14 @@ def _parse_time_frames(tok: str, rate: float) -> int | None:
 
 
 def _scan_kerf_ids(doc_text: str) -> dict[str, Any]:
-    """Extract existing media, sequence, track, clip (with placement & fx stack), and transition IDs."""
+    """Extract existing media, sequence, track, clip (with placement & fx stack), transition, and retired IDs."""
     media: dict[str, str] = {}
+    media_paths: dict[str, str] = {}
     sequences: set[str] = set()
     tracks: dict[str, set[str]] = {}
     clips: dict[str, dict[str, dict[str, Any]]] = {}
     transitions: dict[str, set[str]] = {}
+    retired: set[str] = set()
     cur_seq: str | None = None
     cur_track: str | None = None
     cur_clip: str | None = None
@@ -638,13 +712,18 @@ def _scan_kerf_ids(doc_text: str) -> dict[str, Any]:
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        code = stripped.split(" #", 1)[0].strip()
-        parts = code.split()
+        code = _strip_comment_quote_aware(stripped)
+        parts = _split_kerf_tokens(code)
         if not parts:
             continue
         head = parts[0]
         if head == "media" and len(parts) >= 2:
             media[parts[1]] = code
+            path_tok = next((p for p in parts[2:] if p.startswith("path=")), "")
+            media_paths[parts[1]] = path_tok
+            cur_clip = None
+        elif head == "retired":
+            retired.update(parts[1:])
             cur_clip = None
         elif head == "sequence" and len(parts) >= 2:
             cur_seq = parts[1]
@@ -675,10 +754,12 @@ def _scan_kerf_ids(doc_text: str) -> dict[str, Any]:
             transitions[cur_seq].add(parts[1])
     return {
         "media": media,
+        "media_paths": media_paths,
         "sequences": sequences,
         "tracks": tracks,
         "clips": clips,
         "transitions": transitions,
+        "retired": retired,
     }
 
 
@@ -704,6 +785,20 @@ class Project:
         self._media_specs: list[tuple[str, str]] = []
         self._sequences: dict[str, Sequence] = {}
         self._seq_order: list[str] = []
+        self._auto_idx: int = 0
+        self._used_ids: set[str] = set()
+
+    def _claim_id(self, cid: str) -> str:
+        self._used_ids.add(cid)
+        return cid
+
+    def _next_id(self, prefix: str) -> str:
+        while True:
+            self._auto_idx += 1
+            cand = f"{prefix}_{self._auto_idx}"
+            if cand not in self._used_ids:
+                self._used_ids.add(cand)
+                return cand
 
     def media(
         self,
@@ -778,20 +873,25 @@ class Project:
         else:
             doc_text = ""
         existing = _scan_kerf_ids(doc_text)
+        retired_ids: set[str] = existing["retired"]
         lines: list[str] = []
 
         for mid, tail in self._media_specs:
-            path_tok = tail.split(" ", 1)[0]
+            path_tok = next((tok for tok in _split_kerf_tokens(tail) if tok.startswith("path=")), "")
             if mid in existing["media"]:
-                if path_tok not in existing["media"][mid]:
+                if existing["media_paths"].get(mid, "") != path_tok:
                     lines.append(f"media replace {mid} {tail}")
             else:
+                if mid in retired_ids:
+                    raise ValueError(f"media id `{mid}` is permanently retired in existing project.kerf")
                 lines.append(f"media add {mid} {tail}")
 
         for sid in self._seq_order:
             seq = self._sequences[sid]
             w, h = seq.size
             if sid not in existing["sequences"]:
+                if sid in retired_ids:
+                    raise ValueError(f"sequence id `{sid}` is permanently retired in existing project.kerf")
                 shdr = f"sequence add {sid}"
                 if seq.name:
                     shdr += f" name={_quote(seq.name)}"
@@ -806,6 +906,8 @@ class Project:
             for tid in seq._track_order:
                 tr = seq._tracks[tid]
                 if tid not in known_tracks:
+                    if tid in retired_ids:
+                        raise ValueError(f"track id `{tid}` is permanently retired in existing project.kerf")
                     tl = f"track add {tr.id} {tr.kind}"
                     if tr.name:
                         tl += f" name={_quote(tr.name)}"
@@ -839,7 +941,7 @@ class Project:
                             set_parts.append(f"name={_quote(clip.name)}")
                         for k, v in clip.props.items():
                             if v is not None:
-                                set_parts.append(f"{k}={_fmt_value(v, rate_f)}")
+                                set_parts.append(f"{k}={_fmt_value(v, rate_f, key=k)}")
                         if set_parts:
                             lines.append(f"set {clip.id} " + " ".join(set_parts))
                         live_fx: list[str] = list(live["fx_ids"])
@@ -855,7 +957,7 @@ class Project:
                                     used_slots.add(idx)
                                     break
                             fkv = " ".join(
-                                f"{k}={_fmt_value(v, rate_f)}"
+                                f"{k}={_fmt_value(v, rate_f, key=k)}"
                                 for k, v in fx_params.items()
                                 if v is not None
                             )
@@ -867,6 +969,10 @@ class Project:
                             else:
                                 lines.append(f"fx {clip.id} add {fx_id}")
                     else:
+                        if clip.id in retired_ids:
+                            raise ValueError(
+                                f"clip id `{clip.id}` is permanently retired in existing project.kerf; pick a fresh id"
+                            )
                         cl = (
                             f"overwrite {clip.content} at={clip.at} dur={clip.dur} "
                             f"on={clip.track} as={clip.id}"
@@ -876,7 +982,7 @@ class Project:
                         lines.append(cl)
                         if clip.props:
                             kv = " ".join(
-                                f"{k}={_fmt_value(v, rate_f)}"
+                                f"{k}={_fmt_value(v, rate_f, key=k)}"
                                 for k, v in clip.props.items()
                                 if v is not None
                             )
@@ -885,7 +991,7 @@ class Project:
                         for fx_id, fx_params in clip.effects:
                             if fx_params:
                                 fkv = " ".join(
-                                    f"{k}={_fmt_value(v, rate_f)}"
+                                    f"{k}={_fmt_value(v, rate_f, key=k)}"
                                     for k, v in fx_params.items()
                                     if v is not None
                                 )
@@ -900,11 +1006,15 @@ class Project:
 
             for tr_id, _owner, a, b, fx, dur, align, params in seq._transitions:
                 pkv = " ".join(
-                    f"{k}={_fmt_value(v, rate_f)}" for k, v in params.items() if v is not None
+                    f"{k}={_fmt_value(v, rate_f, key=k)}" for k, v in params.items() if v is not None
                 )
                 if replace_clips and tr_id in known_transitions:
                     tl = f"transition set {tr_id} dur={dur} align={align}"
                 else:
+                    if tr_id in retired_ids:
+                        raise ValueError(
+                            f"transition id `{tr_id}` is permanently retired in existing project.kerf; pick a fresh id"
+                        )
                     tl = f"transition add from={a} to={b} fx={fx} dur={dur} align={align} as={tr_id}"
                 if pkv:
                     tl += " " + pkv
@@ -974,8 +1084,17 @@ class Project:
         try:
             res = self._run_kerf(cmd, input_text=script)
             return json.loads(res.stdout)
-        except RuntimeError:
+        except RuntimeError as err:
             if not fallback_direct:
+                raise
+            # Only fall back to direct edit when `kerfd` itself is unavailable/unreachable;
+            # never silently bypass script validation, retired-ID, or revision divergence errors.
+            msg = str(err).lower()
+            is_daemon_unavailable = (
+                any(k in msg for k in ("kerfd", "connect", "refused", "socket", "daemon", "timed out", "no such file"))
+                and not any(k in msg for k in ("diverged", "script.", "id.", "param.", "unknown ", "revision"))
+            )
+            if not is_daemon_unavailable:
                 raise
             direct_cmd = ["edit", str(target), "--script", "-"]
             if dry_run:
@@ -1076,10 +1195,12 @@ class Project:
         *,
         id_rgb: tuple[int, int, int] | None = None,
         area_px: int = 0,
-        kerf_gen_url: str = "http://127.0.0.1:8787",
+        kerf_gen_url: str | None = None,
         token: str | None = None,
     ) -> dict[str, Any]:
         """Register an instance visual crop into `kerf-gen`'s DriveBlox `InstanceMemoryBank`."""
+        if kerf_gen_url is None:
+            kerf_gen_url = os.environ.get("KERF_GEN_URL", "http://127.0.0.1:8190")
         bank_clean = str(bank).strip()
         if not _SAFE_BANK_RE.match(bank_clean) or bank_clean in (".", ".."):
             raise ValueError(

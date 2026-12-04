@@ -234,13 +234,21 @@ fn op_line(project: &Project, steps: Option<&Steps<'_>>, catalog: &Catalog, op: 
             index,
             enabled,
             params,
-        } => fx_set_line(
-            clip_clock(project, steps, clip),
-            clip,
-            index,
-            enabled,
-            params,
-        ),
+        } => {
+            let fx_defs = located_clip(project, steps, clip)
+                .and_then(|c| c.effects.get(*index))
+                .and_then(|e| catalog.fx(e.fx.as_str()))
+                .map(|d| d.params.as_slice())
+                .unwrap_or_default();
+            fx_set_line(
+                clip_clock(project, steps, clip),
+                clip,
+                index,
+                enabled,
+                params,
+                fx_defs,
+            )
+        }
         Op::MaskAdd { clip, mask, index } => {
             mask_add_line(clip_clock(project, steps, clip), catalog, clip, mask, index)
         }
@@ -287,13 +295,20 @@ fn op_line(project: &Project, steps: Option<&Steps<'_>>, catalog: &Catalog, op: 
             duration,
             align,
             params,
-        } => set_transition_line(
-            transition_clock(project, steps, id),
-            id,
-            duration,
-            align,
-            params,
-        ),
+        } => {
+            let fx_defs = located_transition(project, steps, id)
+                .and_then(|t| catalog.fx(t.fx.as_str()))
+                .map(|d| d.params.as_slice())
+                .unwrap_or_default();
+            set_transition_line(
+                transition_clock(project, steps, id),
+                id,
+                duration,
+                align,
+                params,
+                fx_defs,
+            )
+        }
         Op::RemoveTransition { id } => format!("transition remove {id}"),
         Op::AddMarker {
             sequence,
@@ -671,7 +686,7 @@ fn set_line(clock: Clock, clip: &Id, changes: &[ClipChange]) -> String {
             ClipChange::Param(name, value) => params.push((name.clone(), value.clone())),
         }
     }
-    text.push_str(&changes_text(&params, clock.rate));
+    text.push_str(&changes_text(&params, &[], clock.rate));
     text
 }
 
@@ -705,12 +720,13 @@ fn fx_set_line(
     index: &usize,
     enabled: &Option<bool>,
     params: &[(String, Option<Param>)],
+    defs: &[kerf_model::ParamDef],
 ) -> String {
     let mut text = format!("fx {clip} set {}", index + 1);
     if let Some(enabled) = enabled {
         write!(text, " enabled={enabled}").expect("writing to a String cannot fail");
     }
-    text.push_str(&changes_text(params, clock.rate));
+    text.push_str(&changes_text(params, defs, clock.rate));
     text
 }
 
@@ -750,7 +766,7 @@ fn mask_set_line(
     if let Some(inverted) = inverted {
         write!(text, " inverted={inverted}").expect("writing to a String cannot fail");
     }
-    text.push_str(&changes_text(params, clock.rate));
+    text.push_str(&changes_text(params, &[], clock.rate));
     text
 }
 
@@ -793,6 +809,7 @@ fn set_transition_line(
     duration: &Option<Time>,
     align: &Option<Align>,
     params: &[(String, Option<Param>)],
+    defs: &[kerf_model::ParamDef],
 ) -> String {
     let mut text = format!("transition set {id}");
     if let Some(duration) = duration {
@@ -802,7 +819,7 @@ fn set_transition_line(
     if let Some(align) = align {
         write!(text, " align={}", align.name()).expect("writing to a String cannot fail");
     }
-    text.push_str(&changes_text(params, clock.rate));
+    text.push_str(&changes_text(params, defs, clock.rate));
     text
 }
 
@@ -882,6 +899,35 @@ fn sequence_clock(project: &Project, id: &Id) -> Option<Clock> {
     project.sequence(id.as_str()).map(Clock::of_sequence)
 }
 
+fn located_clip<'a>(
+    project: &'a Project,
+    steps: Option<&Steps<'_>>,
+    id: &Id,
+) -> Option<&'a kerf_model::Clip> {
+    let located = match steps {
+        Some(steps) => steps.locate(id.as_str()),
+        None => project.locate(id.as_str()),
+    };
+    located.map(|at| project.clip_at(at))
+}
+
+fn located_transition<'a>(
+    project: &'a Project,
+    steps: Option<&Steps<'_>>,
+    id: &Id,
+) -> Option<&'a kerf_model::Transition> {
+    if let Some(steps) = steps {
+        return steps
+            .locate_transition(id.as_str())
+            .and_then(|(s, t, ti)| project.sequences.get(s)?.tracks.get(t)?.transitions.get(ti));
+    }
+    project
+        .sequences
+        .iter()
+        .flat_map(|s| &s.tracks)
+        .find_map(|t| t.transition(id.as_str()))
+}
+
 /// The clock of the sequence the clip `id` of `project` is on.
 fn clip_clock(project: &Project, steps: Option<&Steps<'_>>, id: &Id) -> Clock {
     let located = match steps {
@@ -928,7 +974,11 @@ fn id_list(ids: &[Id]) -> String {
 
 /// Changes of parameters as fields: `reset=` with those that go back to
 /// their defaults, then those that are set.
-fn changes_text(changes: &[(String, Option<Param>)], rate: Rate) -> String {
+fn changes_text(
+    changes: &[(String, Option<Param>)],
+    defs: &[kerf_model::ParamDef],
+    rate: Rate,
+) -> String {
     let set: Params = changes
         .iter()
         .filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
@@ -942,6 +992,6 @@ fn changes_text(changes: &[(String, Option<Param>)], rate: Rate) -> String {
     if !reset.is_empty() {
         write!(text, " reset={}", reset.join(",")).expect("writing to a String cannot fail");
     }
-    text.push_str(&params_text(&set, &[], rate));
+    text.push_str(&params_text(&set, defs, rate));
     text
 }

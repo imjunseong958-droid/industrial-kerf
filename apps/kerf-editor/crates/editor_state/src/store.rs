@@ -899,11 +899,19 @@ impl EditorState {
                     self.caption.clear();
                     self.neural.active = false;
                     self.neural.status = "off".to_owned();
+                    self.fit_3d.running = false;
+                    self.track_camera.running = false;
                 }
                 Change::Connection
             }
             Event::Error(error) => {
                 let command = error.command.as_ref();
+                if command == Some(&CommandName::Fit3d) {
+                    self.fit_3d.running = false;
+                }
+                if command == Some(&CommandName::TrackCamera) {
+                    self.track_camera.running = false;
+                }
                 // A making that failed is over: its stripes and its Stop go.
                 if command == Some(&CommandName::MediaMake)
                     && let Some(media) = &error.media

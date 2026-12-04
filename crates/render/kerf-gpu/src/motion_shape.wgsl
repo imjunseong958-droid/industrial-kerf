@@ -109,7 +109,7 @@ fn decode_premul_srgb(c: vec4<f32>) -> vec4<f32> {
 
 fn rem_euclid_pos(a: f32, b: f32) -> f32 {
     let r = a - floor(a / b) * b;
-    return select(r, 0.0, r >= b);
+    return select(max(r, 0.0), 0.0, r >= b);
 }
 
 fn eval_paint(x: f32, y: f32, kind: u32) -> vec4<f32> {

@@ -998,6 +998,11 @@ fn synthesized(words: &[String]) -> Result<Step, String> {
             return Err(format!("`{word}` is missing a parameter name before `=`"));
         }
         if key == "out" {
+            if has_to {
+                return Err(format!(
+                    "`synth` takes at most one output name, not `out={value}` too"
+                ));
+            }
             let Some(name) = whole(value) else {
                 return Err(format!(
                     "`out={value}` must name a file in braces, such as `out={{out}}`"
@@ -1006,10 +1011,15 @@ fn synthesized(words: &[String]) -> Result<Step, String> {
             to = name;
             has_to = true;
         } else if key == "spec" {
+            if spec.is_some() {
+                return Err("`synth` takes `spec=` at most once".to_owned());
+            }
             if value.is_empty() {
                 return Err("`spec=` needs a JSON file path".to_owned());
             }
             spec = Some(value.to_owned());
+        } else if params.contains_key(key) {
+            return Err(format!("`synth` takes `{key}=` at most once"));
         } else {
             params.insert(key.to_owned(), value.to_owned());
         }

@@ -165,7 +165,7 @@ pub fn solve_cbf_avoidance(actors: &[ActorTrack], cfg: CbfConfig) -> AvoidanceRe
     // Quick-exit check: if every pair satisfies the CBF safety inequality along the nominal path
     // with margin, return nominal trajectories untouched (zero-perturbation invariant).
     let mut needs_avoidance = false;
-    'check: for k in 0..(frames - 1) {
+    'check: for k in 0..frames {
         for i in 0..n {
             for j in (i + 1)..n {
                 let d_safe = actors[i].radius + actors[j].radius + margin;
@@ -173,18 +173,24 @@ pub fn solve_cbf_avoidance(actors: &[ActorTrack], cfg: CbfConfig) -> AvoidanceRe
                 let p_j = nominal[j][k];
                 let r = [p_i[0] - p_j[0], p_i[1] - p_j[1]];
                 let h = r[0] * r[0] + r[1] * r[1] - d_safe * d_safe;
-                let u_i = [
-                    (nominal[i][k + 1][0] - p_i[0]) / dt,
-                    (nominal[i][k + 1][1] - p_i[1]) / dt,
-                ];
-                let u_j = [
-                    (nominal[j][k + 1][0] - p_j[0]) / dt,
-                    (nominal[j][k + 1][1] - p_j[1]) / dt,
-                ];
-                let h_dot = 2.0 * (r[0] * (u_i[0] - u_j[0]) + r[1] * (u_i[1] - u_j[1]));
-                if h < 0.0 || h_dot + gamma * h < 0.0 {
+                if h < 0.0 {
                     needs_avoidance = true;
                     break 'check;
+                }
+                if k + 1 < frames {
+                    let u_i = [
+                        (nominal[i][k + 1][0] - p_i[0]) / dt,
+                        (nominal[i][k + 1][1] - p_i[1]) / dt,
+                    ];
+                    let u_j = [
+                        (nominal[j][k + 1][0] - p_j[0]) / dt,
+                        (nominal[j][k + 1][1] - p_j[1]) / dt,
+                    ];
+                    let h_dot = 2.0 * (r[0] * (u_i[0] - u_j[0]) + r[1] * (u_i[1] - u_j[1]));
+                    if h_dot + gamma * h < 0.0 {
+                        needs_avoidance = true;
+                        break 'check;
+                    }
                 }
             }
         }

@@ -733,6 +733,7 @@ impl Editor<'_> {
             moving.push((target, self.clip(*member).id.clone()));
         }
         let ids: Vec<&Id> = moving.iter().map(|(_, id)| id).collect();
+        let mut planned_ranges: Vec<(usize, &Id, Time, Time)> = Vec::with_capacity(moving.len());
         let mut lifted = Vec::new();
         for (target, id) in &moving {
             let found = self.clip(self.find(id));
@@ -741,6 +742,20 @@ impl Editor<'_> {
                 return Err(fail(
                     "move.too_far",
                     format!("`{id}` would start before the sequence"),
+                ));
+            }
+            if let Some((_, other_id, _, _)) = planned_ranges
+                .iter()
+                .find(|(t, _, s0, e0)| *t == *target && *s0 < end && *e0 > start)
+            {
+                let track = &self.project.sequences[s].tracks[*target];
+                return Err(fail(
+                    "move.collision",
+                    format!(
+                        "moving `{id}` to {} on track {} would overlap `{other_id}`; overwrite or make room first",
+                        self.tc(s, start),
+                        track.id
+                    ),
                 ));
             }
             if !self.is_track_free(s, *target, start, end, &ids) {
@@ -759,6 +774,7 @@ impl Editor<'_> {
                     ),
                 ));
             }
+            planned_ranges.push((*target, id, start, end));
         }
         let mut moved = HashSet::with_capacity(moving.len());
         let can_update_in_place = self.sorted_non_overlapping

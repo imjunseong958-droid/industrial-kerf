@@ -609,8 +609,13 @@ impl<'a> Writer<'a> {
     /// A value of `shape` read from `buffer`, `offset` bytes in.
     fn read(&self, shape: &Shape<'a>, buffer: &str, offset: &str) -> Result<String> {
         match (&*self.inner(shape), shape) {
-            // A number others may be changing is read as it is then.
-            (TypeInner::Scalar(scalar) | TypeInner::Atomic(scalar), _) => Ok(format!(
+            (TypeInner::Atomic(scalar), _) => {
+                let of = atomic_scalar_name(*scalar)?;
+                Ok(format!(
+                    "atomic_add((volatile __global {of}*)(({buffer}) + ({offset})), ({of})0)"
+                ))
+            }
+            (TypeInner::Scalar(scalar), _) => Ok(format!(
                 "kerf_rd_{}1({buffer}, {offset})",
                 kind_letter(*scalar)?
             )),
@@ -631,7 +636,13 @@ impl<'a> Writer<'a> {
     /// `value` of `shape` written into `buffer`, `offset` bytes in.
     fn write(&self, shape: &Shape<'a>, buffer: &str, offset: &str, value: &str) -> Result<String> {
         match (&*self.inner(shape), shape) {
-            (TypeInner::Scalar(scalar) | TypeInner::Atomic(scalar), _) => Ok(format!(
+            (TypeInner::Atomic(scalar), _) => {
+                let of = atomic_scalar_name(*scalar)?;
+                Ok(format!(
+                    "(void)atomic_xchg((volatile __global {of}*)(({buffer}) + ({offset})), {value})"
+                ))
+            }
+            (TypeInner::Scalar(scalar), _) => Ok(format!(
                 "kerf_wr_{}1({buffer}, {offset}, {value})",
                 kind_letter(*scalar)?
             )),
@@ -779,7 +790,7 @@ impl<'a> Writer<'a> {
                 let i = handle.index();
                 let _ = writeln!(
                     self.out,
-                    "    for (uint _i = _kerf_lid; _i < (uint)(sizeof(kerf_wg{i}) / sizeof(uint)); _i += _kerf_lsize) ((__local uint*)&kerf_wg{i})[_i] = 0u;"
+                    "    for (uint _i = _kerf_lid; _i < (uint)(sizeof(kerf_wg{i}) / sizeof(uint)); _i += _kerf_lsize) ((__local uint*)&kerf_wg{i})[_i] = 0u;\n    for (uint _b = (uint)(sizeof(kerf_wg{i}) & ~(size_t)3u) + _kerf_lid; _b < (uint)sizeof(kerf_wg{i}); _b += _kerf_lsize) ((__local uchar*)&kerf_wg{i})[_b] = (uchar)0;"
                 );
             }
             self.out.push_str("    barrier(CLK_LOCAL_MEM_FENCE);\n");
@@ -1403,7 +1414,7 @@ impl<'a> Writer<'a> {
                             Index::Told(index) => format!("(uint)({index})"),
                         };
                         format!(
-                            "min({index}, max(({buffer}_len - {offset}) / {stride}u, 1u) - 1u) * {stride}u"
+                            "min({index}, max((({buffer}_len > ({offset})) ? (({buffer}_len - ({offset})) / {stride}u) : 0u), 1u) - 1u) * {stride}u"
                         )
                     }
                     (other, _) => return unsupported(format!("a part of a buffer's {other:?}")),
@@ -1530,7 +1541,9 @@ impl<'a> Writer<'a> {
                 };
                 match self.place(scope, *array)? {
                     Place::Bytes { buffer, offset, .. } => {
-                        format!("(({buffer}_len - {offset}) / {stride}u)")
+                        format!(
+                            "(({buffer}_len > ({offset})) ? (({buffer}_len - ({offset})) / {stride}u) : 0u)"
+                        )
                     }
                     _ => return unsupported("the length of an array that is in no buffer"),
                 }

@@ -2175,3 +2175,99 @@ fn incremental_indexes_handle_remove_sequence_ripple_followed_links_overlaps_and
     .unwrap();
     assert!(after_tr_rm.retired.contains(&id("tr_ghost")));
 }
+
+#[test]
+fn audit_regressions_parent_cycle_linked_move_slide_and_replace_media_sync() {
+    let catalog = Catalog::builtin();
+
+    // 1. Pre-existing parent cycle in a corrupted document must not hang check_parent().
+    let mut cyc = scene();
+    cyc.sequences[0].tracks[0].clips[0].parent = Some(id("c2"));
+    cyc.sequences[0].tracks[0].clips[1].parent = Some(id("c1"));
+    let mut extra = Clip::new(
+        id("c3"),
+        Content::Generator {
+            fx: id("solid"),
+            version: 1,
+            params: Params::new(),
+        },
+        f(96),
+        f(24),
+    );
+    extra.parent = None;
+    cyc.sequences[0].tracks[0].clips.push(extra);
+    assert_eq!(
+        rejects(
+            &cyc,
+            vec![Op::Set {
+                clip: id("c3"),
+                changes: vec![ClipChange::Parent(Some(id("c1")))],
+            }]
+        ),
+        "clip.parent"
+    );
+
+    // 2. Linked clips moved onto the same target track must reject pairwise overlap.
+    let mut linked_mv = scene();
+    let mut v2 = Track::new(id("V2"), TrackKind::Video);
+    let mut c_other = Clip::new(
+        id("c_v2"),
+        Content::Generator {
+            fx: id("solid"),
+            version: 1,
+            params: Params::new(),
+        },
+        f(0),
+        f(48),
+    );
+    c_other.link = Some(id("L1"));
+    v2.clips.push(c_other);
+    linked_mv.sequences[0].tracks.push(v2);
+    assert_eq!(
+        rejects(
+            &linked_mv,
+            vec![Op::Move {
+                clip: id("c_v2"),
+                track: Some(id("V1")),
+                delta: f(0),
+            }]
+        ),
+        "move.collision"
+    );
+
+    // 3. Op::Slide on two adjacent linked clips on the same track must succeed without self-collision.
+    let mut slide_proj = scene();
+    slide_proj.sequences[0].tracks[0].clips = vec![
+        media_clip("c0", "m1", 100, 0, 48, None),
+        media_clip("c1", "m1", 200, 48, 24, Some("LS")),
+        media_clip("c2", "m1", 300, 72, 24, Some("LS")),
+        media_clip("c3", "m1", 400, 96, 48, None),
+    ];
+    slide_proj.sequences[0].tracks[1].clips.clear();
+    let (slid, _) = apply(
+        &slide_proj,
+        catalog,
+        &[Op::Slide {
+            clip: id("c1"),
+            delta: f(12),
+        }],
+    )
+    .expect("adjacent linked clips on same track must slide together");
+    let v1 = &slid.sequences[0].tracks[0].clips;
+    assert_eq!(v1[0].duration, f(60));
+    assert_eq!(v1[1].start, f(60));
+    assert_eq!(v1[2].start, f(84));
+    assert_eq!(v1[3].start, f(108));
+
+    // 4. Op::ReplaceMedia preserves existing sync metadata when replacement leaves sync=None.
+    let mut sync_proj = scene();
+    sync_proj.media[0].sync = Some(kerf_model::Synced {
+        with: id("m1"),
+        at: f(4),
+    });
+    let mut repl = camera_take(2400, true, true);
+    assert!(repl.sync.is_none());
+    repl.path = "updated.mov".to_owned();
+    let (replaced, _) = apply(&sync_proj, catalog, &[Op::ReplaceMedia(repl)]).unwrap();
+    assert_eq!(replaced.media[0].sync, sync_proj.media[0].sync);
+}

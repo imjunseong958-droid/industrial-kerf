@@ -445,14 +445,17 @@ fn camera_at(timeline: &Timeline, canvas: Pt, at: f64) -> Camera {
         return Camera::of(&Lens::RESTING, canvas, None);
     };
     let clip_time = at - clip.timeline_start;
-    let read = |name: &str, unsaid: f64| property_at(&clip.props, name, clip_time, unsaid);
-    let lens = Lens {
-        at: [read("x", 0.0), read("y", 0.0), read("z", 0.0)],
-        tilt: read("tilt", 0.0),
-        pan: read("pan", 0.0),
-        roll: read("roll", 0.0),
-        fov: read("fov", Camera::RESTING_FOV),
+    let lens_at = |t_clip: f64| -> Lens {
+        let read = |name: &str, unsaid: f64| property_at(&clip.props, name, t_clip, unsaid);
+        Lens {
+            at: [read("x", 0.0), read("y", 0.0), read("z", 0.0)],
+            tilt: read("tilt", 0.0),
+            pan: read("pan", 0.0),
+            roll: read("roll", 0.0),
+            fov: read("fov", Camera::RESTING_FOV),
+        }
     };
+    let lens = lens_at(clip_time);
     // A camera with a parent is where the parent takes it, looking as
     // the parent turns it.
     let rigged = clip
@@ -460,6 +463,48 @@ fn camera_at(timeline: &Timeline, canvas: Pt, at: f64) -> Camera {
         .as_deref()
         .is_some_and(|id| !id.is_empty())
         .then(|| taken_by_parents(timeline, clip, canvas, at).rigged(canvas, PER_PIXEL, canvas.1));
+    // Honor `geodesic=true` shortest-path SE(3) interpolation between pose keyframes so 3D gizmos
+    // stay pixel-locked to the compositor's rendered frame.
+    if is_on(&clip.props, "geodesic") {
+        let mut key_times: Vec<f64> = Vec::new();
+        for name in ["x", "y", "z", "pan", "tilt", "roll"] {
+            if let Some(p) = clip.props.get(name) {
+                for k in p.keys() {
+                    key_times.push(k.at);
+                }
+            }
+        }
+        key_times.sort_by(|a, b| a.total_cmp(b));
+        key_times.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        if key_times.len() >= 2 {
+            let next_idx = key_times.partition_point(|&t| t <= clip_time);
+            if let (Some(left_idx), Some(&t1)) = (next_idx.checked_sub(1), key_times.get(next_idx))
+            {
+                let t0 = key_times[left_idx];
+                let span = t1 - t0;
+                if span > 1e-9 {
+                    let raw_t = ((clip_time - t0) / span).clamp(0.0, 1.0);
+                    let mut interp = Interp::Linear;
+                    for name in ["pan", "tilt", "roll", "x", "y", "z"] {
+                        if let Some(k) = clip
+                            .props
+                            .get(name)
+                            .and_then(|p| p.keys().iter().find(|k| (k.at - t0).abs() < 1e-9))
+                        {
+                            interp = k.interp;
+                            break;
+                        }
+                    }
+                    let alpha = interp.curve(raw_t);
+                    let p0 = kerf_geom::lie::Se3::from_lens(&lens_at(t0), canvas);
+                    let p1 = kerf_geom::lie::Se3::from_lens(&lens_at(t1), canvas);
+                    let pose = p0.interpolate(&p1, alpha);
+                    let geo_lens = pose.to_lens(canvas, lens.fov);
+                    return Camera::of(&geo_lens, canvas, rigged.as_ref());
+                }
+            }
+        }
+    }
     Camera::of(&lens, canvas, rigged.as_ref())
 }
 

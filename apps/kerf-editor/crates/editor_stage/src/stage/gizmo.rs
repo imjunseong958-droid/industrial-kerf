@@ -334,11 +334,30 @@ pub fn apply_gizmo_drag(
             z: (start.z + project_axis(gizmo.tip_z, gizmo.step_z)).clamp(-50.0, 200.0),
             ..start
         },
-        GizmoHandle::Center => GizmoPose {
-            x: start.x + project_axis(gizmo.tip_x, gizmo.step_x),
-            y: start.y - project_axis(gizmo.tip_y, gizmo.step_y),
-            ..start
-        },
+        GizmoHandle::Center => {
+            // Exact 2x2 screen-space Jacobian inverse `[J_x, J_y]^{-1} du` so XY plane drags
+            // remain 1:1 and unskewed even under arbitrary camera pan, tilt, and roll.
+            let tx = share_to_window(picture, gizmo.tip_x);
+            let ty = share_to_window(picture, gizmo.tip_y);
+            let ax = (tx.0 - o.0, tx.1 - o.1);
+            let ay = (ty.0 - o.0, ty.1 - o.1);
+            let det = ax.0 * ay.1 - ax.1 * ay.0;
+            if det.abs() > 9.0 {
+                let u_x = (du.0 * ay.1 - du.1 * ay.0) / det;
+                let u_y = (ax.0 * du.1 - ax.1 * du.0) / det;
+                GizmoPose {
+                    x: start.x + u_x * gizmo.step_x,
+                    y: start.y - u_y * gizmo.step_y,
+                    ..start
+                }
+            } else {
+                GizmoPose {
+                    x: start.x + project_axis(gizmo.tip_x, gizmo.step_x),
+                    y: start.y - project_axis(gizmo.tip_y, gizmo.step_y),
+                    ..start
+                }
+            }
+        }
         GizmoHandle::RotateY => {
             // Horizontal pointer drag or angular sweep around the gizmo center rotates `rotate_y`.
             let a0 = (pressed.1 - o.1).atan2(pressed.0 - o.0);

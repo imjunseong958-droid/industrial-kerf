@@ -22,7 +22,9 @@ pub use captions::{
     READING_SPEED, SHORT_CAPTION_SIXTHS,
 };
 pub use diff::diff_text;
-pub use doc::{parse_document, print_document, Document, PrintOptions, VERSION};
+pub use doc::{
+    parse_document, parse_document_relaxed, print_document, Document, PrintOptions, VERSION,
+};
 pub use facts::{
     airs, Barred, Breaks, Facts, NoFacts, Place, Snap, Snaps, Speech, BEAT, WORD_SLACK,
 };

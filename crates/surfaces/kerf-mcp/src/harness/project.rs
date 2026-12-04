@@ -282,15 +282,38 @@ impl KerfMcpRouter {
         }))
     }
 
-    /// What a media line says of the file `file` of the project after its id: its path, rate,
-    /// length in whole frames, and streams, as an import reads a file.
-    fn media_fields(&self, file: &str) -> Result<String, McpError> {
-        let path = self.dir.join(file);
-        let info = kerf_engine::info(&path.to_string_lossy())
-            .map_err(|error| McpError::new(McpCode::UnreadableFile, format!("{file}: {error}")))?;
+    /// Resolve a project-relative path inside `self.dir`, rejecting absolute paths and `..`
+    /// escapes so external MCP clients cannot read or enumerate arbitrary host directories.
+    fn safe_project_path(&self, file: &str) -> Result<PathBuf, McpError> {
+        let rel = std::path::Path::new(file);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(McpError::new(
+                McpCode::UnknownFile,
+                format!("`{file}` must stay inside the project folder"),
+            ));
+        }
+        let joined = self.dir.join(rel);
+        if let (Ok(root_canon), Ok(path_canon)) = (
+            kerf_paths::canonicalize(&self.dir),
+            kerf_paths::canonicalize(&joined),
+        ) && !path_canon.starts_with(&root_canon)
+        {
+            return Err(McpError::new(
+                McpCode::UnknownFile,
+                format!("`{file}` resolves outside the project folder"),
+            ));
+        }
+        Ok(joined)
+    }
+
+    /// Format the `media add` fields after the id from an already-probed [`kerf_engine::ProbeInfo`].
+    fn media_fields_of(file: &str, info: &kerf_engine::ProbeInfo) -> String {
         let fps = info.fps.unwrap_or(30.0);
         let seconds = info.duration.unwrap_or(0.0);
-        // Whole frames and stereo at 48 kHz, as an import reads a file.
         let mut fields = format!(
             "path={file:?} rate={} dur={}f",
             fps_text(fps),
@@ -302,13 +325,23 @@ impl KerfMcpRouter {
         if info.has_audio == Some(true) {
             fields.push_str(" audio=2ch@48000");
         }
-        Ok(fields)
+        fields
+    }
+
+    /// What a media line says of the file `file` of the project after its id: its path, rate,
+    /// length in whole frames, and streams, as an import reads a file.
+    fn media_fields(&self, file: &str) -> Result<String, McpError> {
+        let path = self.safe_project_path(file)?;
+        let info = kerf_engine::info(&path.to_string_lossy())
+            .map_err(|error| McpError::new(McpCode::UnreadableFile, format!("{file}: {error}")))?;
+        Ok(Self::media_fields_of(file, &info))
     }
 
     /// What each footage file of a folder holds, as `look_at_file` says it of one, and in
     /// `script` the lines that add those not yet in the document: a folder of twenty files is
     /// one look and one edit, not twenty of each. A file the document has names its media.
     fn look_at_folder(&self, folder: &str) -> Result<Value, McpError> {
+        let folder_path = self.safe_project_path(folder)?;
         let project = self.project_at(None).ok().map(|(_, project)| project);
         let mut placed: Vec<(PathBuf, String)> = Vec::new();
         let mut taken: Vec<String> = Vec::new();
@@ -323,7 +356,7 @@ impl KerfMcpRouter {
             taken = project.ids().map(ToString::to_string).collect();
         }
         let inside = folder.trim_end_matches('/');
-        let mut names: Vec<String> = std::fs::read_dir(self.dir.join(inside))
+        let mut names: Vec<String> = std::fs::read_dir(&folder_path)
             .into_iter()
             .flatten()
             .flatten()
@@ -366,7 +399,7 @@ impl KerfMcpRouter {
 
     /// What a file holds, and the `media add` line that puts it in the document.
     pub(super) fn look_at_file(&self, file: &str) -> Result<Value, McpError> {
-        let path = self.dir.join(file);
+        let path = self.safe_project_path(file)?;
         if path.is_dir() {
             return self.look_at_folder(file);
         }
@@ -386,25 +419,36 @@ impl KerfMcpRouter {
     /// What the file `file` of the project holds, with the line that adds it under an id
     /// made of its name that none of `taken` has, and that id.
     fn file_facts(&self, file: &str, taken: &[String]) -> Result<(String, Value), McpError> {
-        let path = self.dir.join(file);
-        let fields = self.media_fields(file)?;
+        let path = self.safe_project_path(file)?;
         let info = kerf_engine::info(&path.to_string_lossy())
             .map_err(|error| McpError::new(McpCode::UnreadableFile, format!("{file}: {error}")))?;
+        let fields = Self::media_fields_of(file, &info);
         let fps = info.fps.unwrap_or(30.0);
         let stem = path
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or("media");
-        let named: String = stem
+        let mut named: String = stem
             .chars()
             .map(|c| {
-                if c.is_alphanumeric() || c == '_' {
+                if c.is_ascii_alphanumeric() || c == '_' {
                     c
                 } else {
                     '_'
                 }
             })
             .collect();
+        if named.is_empty()
+            || !named
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        {
+            named.insert_str(0, "m_");
+        }
+        if named.len() > 56 {
+            named.truncate(56);
+        }
         // `shot`, or `shot_2` where the document or the folder has a `shot` already.
         let id = std::iter::once(named.clone())
             .chain((2..).map(|count| format!("{named}_{count}")))

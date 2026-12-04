@@ -175,7 +175,7 @@ Physics & cinematography solvers returning ready-to-run `edit` scripts:
 Kerf's built-in Rust 3D/4D geometry, adjoint fitting, tracking, `.kpb` G-buffer, and neural preview tool:
 - **`parts` → `.glb` + `edit` script**: each part supports `name`, `shape`, `pos:[x,y,z]`, `rot:[rx,ry,rz]` (deg), `scale:[sx,sy,sz]`, `color:\"#rrggbb\"`, `parent`, `contact:{on|against, side:\"+x\"|\"-x\"|\"+y\"|\"-y\"|\"+z\"|\"-z\", alignCenter?}`.
   - Shapes: `box` (`size:[w,h,d]`, `bevel?`), `sphere` (`radius?` or `size`, `segments?`), `cylinder` (`radius?` or `radiusTop`/`radiusBottom`, `height`), `capsule` (`radius`, `height`), `torus` (`majorRadius`, `minorRadius`), `extrude` (`points:[[x,y],...]`, `depth`), `lathe` (`profile:[[r,y],...]`, `segments?`), `loft` (`sections:[{pos, radius?, points?}]`, `capped?`), `heightfield` (`width`, `length`, `terrain:\"hills\"|\"ramp\"|\"stairs\"|\"valley\"`, `amplitude?`, `steps?`, `heights?`), `sdf` (`tree:{op:\"box|sphere|cylinder|capsule|torus|cone|union|smooth_union|subtract|smooth_subtract|intersect|smooth_intersect\", ...}`, `bounds`, `resolution?`), `mesh` (`vertices`, `indices`), `humanoid` (`height?`, `build?`, `preset?`, `pose?`, `keyframes?`), `skeleton` (`template:\"quadruped\"|\"arm\"`, `bones?`, `size?`, `build?`, `preset?`, `pose?`, `keyframes?`).
-  - Camera sits at `z=0` looking toward `+Z`; `groundBase` shifts lowest vertex to `y=0`.
+  - Camera rests at `z=-1.3737` (`RESTING_FOV=40°`) looking toward `+Z` (`z=0` is the reference frame plane); `groundBase` shifts lowest vertex to `y=0`.
   - `place`: `{box:[x0,y0,x1,y1], groundY?, rotateY?}` places the compiled mesh onto the ground plane projectively.
   - Note: for complex procedural scenes with loops/math/PBR textures or 4D Worlds, prefer `python/kerf` SDK (`look(help=\"python\")`) when Python is available.
 - **`fit`**: Reynolds-Transport 7-DoF rigid or 4D Euler-Lagrange trajectory adjoint fit (`clip`, `matte` or `box`+`inside`/`outside`, `at` or `from`/`to`/`keyframes:1..16`, `allowTiltRoll`, `iterations:5..160`).
@@ -243,7 +243,7 @@ from kerf import Project, Scene3D, Material, World
 
 # 1. Procedural 3D asset (.glb) + timeline edits
 scene = Scene3D()
-scene.box(size=(1.0, 0.5, 1.0), material=Material(color=\"#d08040\", roughness=0.4))
+scene.box(size=(1.0, 0.5, 1.0), mat=Material(color=\"#d08040\", roughness=0.4))
 scene.save(\"assets/prop.glb\")
 
 proj = Project(\"demo\", dir=\".\")

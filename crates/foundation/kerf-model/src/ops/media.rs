@@ -41,10 +41,15 @@ impl Editor<'_> {
     pub(super) fn replace_media(&mut self, media: &Media) -> Outcome {
         let found = self.project.media.iter_mut().find(|m| m.id == media.id);
         let found = found.ok_or_else(|| fail("ref.missing", format!("no media `{}`", media.id)))?;
-        // Which file it is changes; how it is made does not.
+        // Which file it is changes; how it is made and its sync alignment do not (unless overwritten).
         let steps = std::mem::take(&mut found.steps);
+        let sync = media
+            .sync
+            .clone()
+            .or_else(|| std::mem::take(&mut found.sync));
         if media.recipe.is_some() && !steps.is_empty() {
             found.steps = steps;
+            found.sync = sync;
             return Err(fail(
                 "step.recipe",
                 format!(
@@ -55,6 +60,7 @@ impl Editor<'_> {
         }
         *found = Media {
             steps,
+            sync,
             ..media.clone()
         };
         Ok(())

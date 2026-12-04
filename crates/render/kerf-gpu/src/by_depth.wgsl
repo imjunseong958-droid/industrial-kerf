@@ -30,28 +30,38 @@ fn depth_of(layer: u32, x: i32, y: i32, size: vec2<i32>, cols: u32) -> f32 {
 
 // `cover`: how much of a pixel the nearer of two planes covers in front of the farther.
 fn cover(far: u32, near: u32, x: i32, y: i32, size: vec2<i32>, cols: u32) -> f32 {
-    let here = depth_of(far, x, y, size, cols) - depth_of(near, x, y, size, cols);
+    let df_here = depth_of(far, x, y, size, cols);
+    let dn_here = depth_of(near, x, y, size, cols);
+    let here = df_here - dn_here;
     let w = size.x;
     let h = size.y;
-    var across = here;
+    var change_across = 0.0;
     if x + 1 < w {
-        across = depth_of(far, x + 1, y, size, cols) - depth_of(near, x + 1, y, size, cols);
+        let df_a = depth_of(far, x + 1, y, size, cols);
+        let dn_a = depth_of(near, x + 1, y, size, cols);
+        if df_a < NOT_THERE && dn_a < NOT_THERE {
+            change_across = abs((df_a - dn_a) - here);
+        }
     } else if x > 0 {
-        across = depth_of(far, x - 1, y, size, cols) - depth_of(near, x - 1, y, size, cols);
+        let df_a = depth_of(far, x - 1, y, size, cols);
+        let dn_a = depth_of(near, x - 1, y, size, cols);
+        if df_a < NOT_THERE && dn_a < NOT_THERE {
+            change_across = abs((df_a - dn_a) - here);
+        }
     }
-    var down = here;
+    var change_down = 0.0;
     if y + 1 < h {
-        down = depth_of(far, x, y + 1, size, cols) - depth_of(near, x, y + 1, size, cols);
+        let df_d = depth_of(far, x, y + 1, size, cols);
+        let dn_d = depth_of(near, x, y + 1, size, cols);
+        if df_d < NOT_THERE && dn_d < NOT_THERE {
+            change_down = abs((df_d - dn_d) - here);
+        }
     } else if y > 0 {
-        down = depth_of(far, x, y - 1, size, cols) - depth_of(near, x, y - 1, size, cols);
-    }
-    var change_across = abs(across - here);
-    if change_across > NOT_THERE {
-        change_across = 0.0;
-    }
-    var change_down = abs(down - here);
-    if change_down > NOT_THERE {
-        change_down = 0.0;
+        let df_d = depth_of(far, x, y - 1, size, cols);
+        let dn_d = depth_of(near, x, y - 1, size, cols);
+        if df_d < NOT_THERE && dn_d < NOT_THERE {
+            change_down = abs((df_d - dn_d) - here);
+        }
     }
     let change = change_across + change_down;
     if change < 1e-3 {
