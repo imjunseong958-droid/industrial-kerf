@@ -328,6 +328,90 @@ fn lists_the_tools_and_the_reference() {
         .contains("`color.basic@1`"));
 }
 
+#[test]
+fn turn0_uses_progressive_disclosure_and_serves_skills_and_manuals_on_demand() {
+    let directory = TempDir::new().unwrap();
+    let router = router_on(directory.path(), None);
+
+    // On-demand skill listing & lookup via `look`.
+    let listed_skills = ok(&router, "look", json!({"skill": ""}));
+    let skill_entries = listed_skills["skills"].as_array().unwrap();
+    assert!(skill_entries.len() >= 10);
+    let loaded_skill = ok(&router, "look", json!({"skill": "proxy-scene"}));
+    assert_eq!(loaded_skill["skill"], "proxy-scene");
+    assert!(loaded_skill["body"].as_str().unwrap().len() > 1000);
+    let bad_skill = error(&router, "look", json!({"skill": "no-such-skill"}));
+    assert_eq!(bad_skill["code"], "INVALID_ARGUMENTS");
+
+    // On-demand help topic listing & lookup via `look`.
+    let listed_help = ok(&router, "look", json!({"help": ""}));
+    let topics = listed_help["topics"].as_array().unwrap();
+    assert!(topics.iter().any(|t| t["topic"] == "cuts"));
+    assert!(topics.iter().any(|t| t["topic"] == "python"));
+    assert!(topics.iter().any(|t| t["topic"] == "reference"));
+    let cuts_doc = ok(&router, "look", json!({"help": "cuts"}));
+    assert!(cuts_doc["body"].as_str().unwrap().contains("fadesInSound"));
+    let full_ref = ok(&router, "look", json!({"help": "reference"}));
+    assert!(full_ref["body"]
+        .as_str()
+        .unwrap()
+        .contains("`blur.bilateral`"));
+    let bad_help = error(&router, "look", json!({"help": "no-such-topic"}));
+    assert_eq!(bad_help["code"], "INVALID_ARGUMENTS");
+
+    // MCP initialize + tools/list Turn-0 payload stays well below 48 KiB (< 25% of 192 KiB).
+    let server = McpServer::new(router);
+    let initialized = server
+        .handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
+        .unwrap();
+    let instructions = initialized["result"]["instructions"].as_str().unwrap();
+    let tools = server
+        .handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}))
+        .unwrap();
+    let tools_json = serde_json::to_string(&tools["result"]["tools"]).unwrap();
+    let total_turn0 = instructions.len() + tools_json.len();
+    assert!(
+        total_turn0 < 48 * 1024,
+        "Turn-0 payload ({total_turn0} B = {} B instructions + {} B tools) regressed past 48 KiB",
+        instructions.len(),
+        tools_json.len()
+    );
+    // MCP resources expose skills and manuals on demand.
+    let resources = server
+        .handle(&json!({"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}}))
+        .unwrap();
+    let uris: Vec<&str> = resources["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["uri"].as_str())
+        .collect();
+    assert!(uris.contains(&"kerf://skill/proxy-scene"));
+    assert!(uris.contains(&"kerf://manual/cuts"));
+    assert!(uris.contains(&"kerf://manual/python"));
+
+    let read_skill = server
+        .handle(&json!({
+            "jsonrpc": "2.0", "id": 4, "method": "resources/read",
+            "params": {"uri": "kerf://skill/speech-cleanup"}
+        }))
+        .unwrap();
+    assert!(read_skill["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Tidying speech"));
+    let read_manual = server
+        .handle(&json!({
+            "jsonrpc": "2.0", "id": 5, "method": "resources/read",
+            "params": {"uri": "kerf://manual/python"}
+        }))
+        .unwrap();
+    assert!(read_manual["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("stage_proposal"));
+}
+
 struct TestFont;
 
 impl kerf_text::fonts::FontSource for TestFont {

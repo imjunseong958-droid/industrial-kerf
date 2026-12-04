@@ -25,7 +25,6 @@ impl Editor<'_> {
         if members.is_empty() {
             return Vec::new();
         }
-        self.step_layout_changed = true;
         let mut tails_by_group: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
         let mut tails = Vec::with_capacity(members.len());
         let (rate, catalog) = (self.project.sequences[s].rate, self.catalog);
@@ -53,17 +52,14 @@ impl Editor<'_> {
                     .or_default()
                     .push(tail_id.clone());
             }
-            for transition in &mut track.transitions {
-                if transition.from == *id {
-                    transition.from = tail_id.clone();
-                }
-            }
+            self.retarget_transitions_from(s, *t, id, &tail_id);
+            self.mark_clip_layout_changed(id);
             self.insert_clip_at(s, *t, c + 1, tail);
             tails.push(tail_id);
         }
         // Once every one is cut, so that the tail of a follower cut with the clip it follows
         // is there to follow that clip's tail.
-        if self.has_followers {
+        if self.has_followers() {
             for ((_, head), tail) in members.iter().zip(&tails) {
                 self.follow_tail(s, head, tail, at);
             }
@@ -73,22 +69,34 @@ impl Editor<'_> {
             self.step_links_changed = true;
             // The heads start before the cut, so what else of the group starts from it on
             // was not cut.
-            after.extend(
-                self.project.sequences[s]
-                    .tracks
-                    .iter()
-                    .flat_map(|track| &track.clips)
-                    .filter(|clip| clip.link.as_ref() == Some(&group) && clip.start >= at)
-                    .map(|clip| clip.id.clone()),
-            );
+            if self.unique_ids {
+                if let Some(group_clips) = self.link_members.get(&group) {
+                    for id in group_clips {
+                        if let Some(pos) = self.locate_clip(id.as_str())
+                            && pos.sequence == s
+                            && self.clip(pos).start >= at
+                        {
+                            after.push(id.clone());
+                        }
+                    }
+                }
+            } else {
+                after.extend(
+                    self.project.sequences[s]
+                        .tracks
+                        .iter()
+                        .flat_map(|track| &track.clips)
+                        .filter(|clip| clip.link.as_ref() == Some(&group) && clip.start >= at)
+                        .map(|clip| clip.id.clone()),
+                );
+            }
             if after.len() < 2 {
                 continue;
             }
             let link = self.ids.next("L");
-            self.has_links = true;
             for clip in after {
                 let at = self.find(&clip);
-                self.project.clip_at_mut(at).link = Some(link.clone());
+                self.set_clip_link(at, Some(link.clone()));
             }
         }
         tails
@@ -136,6 +144,8 @@ impl Editor<'_> {
             self.split_all(s, &spanning, at, None);
         }
         let mut moved = HashSet::new();
+        let mut dirty_tracks = Vec::new();
+        let track_transitions = !self.transitions_by_clip.is_empty();
         for t in tracks {
             let clips = &mut self.project.sequences[s].tracks[t].clips;
             let start_idx = if self.sorted_non_overlapping {
@@ -143,16 +153,26 @@ impl Editor<'_> {
             } else {
                 0
             };
+            let mut saw_moved = false;
+            let mut saw_skipped = false;
             for clip in &mut clips[start_idx..] {
                 if !exclude.contains(&clip.id) && clip.follows.is_none() && clip.start >= at {
                     clip.start += amount;
+                    if track_transitions && let Some(trs) = self.transitions_by_clip.get(&clip.id) {
+                        self.step_dirty_transitions.extend(trs.iter().cloned());
+                    }
                     moved.insert(clip.id.clone());
+                    saw_moved = true;
+                } else {
+                    saw_skipped = true;
                 }
+            }
+            if saw_moved && saw_skipped {
+                dirty_tracks.push(t);
             }
         }
         if !moved.is_empty() {
-            self.step_layout_changed = true;
-            self.carry(s, moved, amount)?;
+            self.carry_with_dirty(s, moved, amount, &dirty_tracks)?;
         } else if !self.sorted_non_overlapping {
             self.in_start_order(s);
         }
@@ -202,6 +222,8 @@ impl Editor<'_> {
             }
         }
         let mut moved = HashSet::new();
+        let mut dirty_tracks = Vec::new();
+        let track_transitions = !self.transitions_by_clip.is_empty();
         for t in tracks {
             let clips = &mut self.project.sequences[s].tracks[t].clips;
             let start_idx = if self.sorted_non_overlapping {
@@ -209,16 +231,31 @@ impl Editor<'_> {
             } else {
                 0
             };
+            let mut saw_moved = false;
+            let mut saw_skipped = false;
             for clip in &mut clips[start_idx..] {
                 if !exclude.contains(&clip.id) && clip.follows.is_none() && clip.start >= to {
                     clip.start -= to - from;
+                    if track_transitions && let Some(trs) = self.transitions_by_clip.get(&clip.id) {
+                        self.step_dirty_transitions.extend(trs.iter().cloned());
+                    }
                     moved.insert(clip.id.clone());
+                    saw_moved = true;
+                } else {
+                    saw_skipped = true;
                 }
+            }
+            if saw_moved
+                && (saw_skipped
+                    || (start_idx > 0
+                        && start_idx < clips.len()
+                        && clips[start_idx - 1].end() > clips[start_idx].start))
+            {
+                dirty_tracks.push(t);
             }
         }
         if !moved.is_empty() {
-            self.step_layout_changed = true;
-            self.carry(s, moved, from - to)?;
+            self.carry_with_dirty(s, moved, from - to, &dirty_tracks)?;
         } else if !self.sorted_non_overlapping {
             self.in_start_order(s);
         }
@@ -288,12 +325,12 @@ impl Editor<'_> {
                 } else if clip_start < from {
                     let clip = &mut self.project.sequences[s].tracks[t].clips[c];
                     clip.move_tail(from - clip_end);
-                    self.step_layout_changed = true;
+                    self.mark_clip_layout_changed(&id);
                 } else {
                     let clip = &mut self.project.sequences[s].tracks[t].clips[c];
                     clip.move_head(to - clip_start);
                     keep_looks(clip, to - clip_start, rate, catalog);
-                    self.step_layout_changed = true;
+                    self.mark_clip_layout_changed(&id);
                 }
             }
         }
@@ -348,9 +385,6 @@ impl Editor<'_> {
             self.clear_tracks(s, &edited, at, at + duration);
         }
         let link = (placed.len() > 1).then(|| self.ids.next("L"));
-        if link.is_some() {
-            self.has_links = true;
-        }
         for ((t, id), (_, spec)) in placed.into_iter().zip(targets) {
             let mut clip = Clip::new(id, spec.content.clone(), at, duration);
             clip.name.clone_from(&spec.name);
@@ -418,26 +452,70 @@ impl Editor<'_> {
         // What follows one of them and is wholly over it goes with it: a title over a shot
         // that is cut out has nothing left to be over. What runs on past it stays, as music
         // under the next shots does.
-        let riders: Vec<(Id, Id)> = self.project.sequences[s]
-            .tracks
-            .iter()
-            .filter(|track| !track.locked)
-            .flat_map(|track| &track.clips)
-            .filter(|clip| !ids.contains(&clip.id))
-            .filter_map(|clip| {
-                let followed = rippling()
-                    .map(|at| self.clip(*at))
-                    .find(|followed| clip.follows.as_ref() == Some(&followed.id))?;
-                (clip.start >= followed.start && clip.end() <= followed.end())
-                    .then(|| (clip.id.clone(), followed.id.clone()))
-            })
-            .collect();
+        let riders: Vec<(Id, Id)> = if self.unique_ids {
+            let mut found: Vec<(ClipAt, Id, Id)> = Vec::new();
+            for followed_at in rippling() {
+                let followed = self.clip(*followed_at);
+                let (followed_id, f_start, f_end) =
+                    (followed.id.clone(), followed.start, followed.end());
+                let Some(followers) = self.followers_of.get(&followed_id) else {
+                    continue;
+                };
+                for follower_id in followers {
+                    if ids.contains(follower_id) {
+                        continue;
+                    }
+                    let Some(at) = self.locate_clip(follower_id.as_str()) else {
+                        continue;
+                    };
+                    if at.sequence != s || self.project.sequences[s].tracks[at.track].locked {
+                        continue;
+                    }
+                    let rider = self.clip(at);
+                    if rider.start >= f_start && rider.end() <= f_end {
+                        found.push((at, follower_id.clone(), followed_id.clone()));
+                    }
+                }
+            }
+            found.sort_by_key(|(at, _, _)| (at.track, at.clip));
+            found
+                .into_iter()
+                .map(|(_, rider, followed)| (rider, followed))
+                .collect()
+        } else {
+            self.project.sequences[s]
+                .tracks
+                .iter()
+                .filter(|track| !track.locked)
+                .flat_map(|track| &track.clips)
+                .filter(|clip| !ids.contains(&clip.id))
+                .filter_map(|clip| {
+                    let followed = rippling()
+                        .map(|at| self.clip(*at))
+                        .find(|followed| clip.follows.as_ref() == Some(&followed.id))?;
+                    (clip.start >= followed.start && clip.end() <= followed.end())
+                        .then(|| (clip.id.clone(), followed.id.clone()))
+                })
+                .collect()
+        };
         let edited: Vec<usize> = rippling().map(|at| at.track).collect();
         for (rider, followed) in riders {
             self.notes.push(format!(
                 "took `{rider}` out with `{followed}`, which it followed and was wholly over"
             ));
             ids.insert(rider);
+        }
+        // Snapshot pre-op `(track_id, start)` for any deleted clip that another clip follows
+        // before `close_time` / `carry` can shift followers that are also being removed.
+        if self.unique_ids && !self.followers_of.is_empty() {
+            for id in &ids {
+                if self.followers_of.contains_key(id) {
+                    let at = self.find(id);
+                    let track_id = self.project.sequences[s].tracks[at.track].id.clone();
+                    let start = self.clip(at).start;
+                    self.followed.entry(id.clone()).or_insert((track_id, start));
+                }
+            }
         }
         for &(from, to) in merged.iter().rev() {
             let here: HashSet<Id> = ids
@@ -480,50 +558,95 @@ impl Editor<'_> {
             ));
         }
         let tracks = self.track_set(s, tracks)?;
+        if !close {
+            self.clear_tracks(s, &tracks, from, to);
+            return Ok(());
+        }
         // The clips the end of the range is inside. Of those, the ones whose head is in the
         // range too: what each shows from the range's end on comes earlier when it closes,
         // and what it showed before that is gone.
-        let across = |clip: &&Clip| clip.start < to && clip.end() > to;
-        let clips = || {
-            tracks
-                .iter()
-                .flat_map(|t| &self.project.sequences[s].tracks[*t].clips)
-        };
-        let cut_through: HashSet<Id> = clips().filter(across).map(|c| c.id.clone()).collect();
-        let headless: HashSet<Id> = clips()
-            .filter(across)
-            .filter(|clip| clip.start >= from)
-            .map(|clip| clip.id.clone())
-            .collect();
-        let was_there: HashSet<Id> = clips().map(|clip| clip.id.clone()).collect();
-        self.clear_tracks(s, &tracks, from, to);
-        if close {
-            // The range is cut out of every clip in it, followers too, and the part of each
-            // after it closes up to the part before. What follows another and was whole
-            // after the range goes as far as the one it follows.
-            let (mut whole, mut cut) = (HashSet::new(), HashSet::new());
-            for t in tracks {
-                for clip in &mut self.project.sequences[s].tracks[t].clips {
-                    let part_after = clip.start == to
-                        && (cut_through.contains(&clip.id) || !was_there.contains(&clip.id));
-                    if clip.start >= to && (clip.follows.is_none() || part_after) {
-                        clip.start -= to - from;
-                        if headless.contains(&clip.id) {
-                            cut.insert(clip.id.clone());
-                        } else {
-                            whole.insert(clip.id.clone());
-                        }
+        let mut cut_through = HashSet::new();
+        let mut headless = HashSet::new();
+        let mut was_at_to = HashSet::new();
+        if self.sorted_non_overlapping {
+            for &t in &tracks {
+                let clips = &self.project.sequences[s].tracks[t].clips;
+                let idx = clips.partition_point(|c| c.start < to);
+                if let Some(clip) = idx.checked_sub(1).and_then(|i| clips.get(i))
+                    && clip.start < to
+                    && clip.end() > to
+                {
+                    cut_through.insert(clip.id.clone());
+                    if clip.start >= from {
+                        headless.insert(clip.id.clone());
                     }
                 }
+                if let Some(clip) = clips.get(idx)
+                    && clip.start == to
+                {
+                    was_at_to.insert(clip.id.clone());
+                }
             }
-            let moved: HashSet<Id> = whole.union(&cut).cloned().collect();
-            if !moved.is_empty() {
-                self.step_layout_changed = true;
+        } else {
+            for &t in &tracks {
+                for clip in &self.project.sequences[s].tracks[t].clips {
+                    if clip.start < to && clip.end() > to {
+                        cut_through.insert(clip.id.clone());
+                        if clip.start >= from {
+                            headless.insert(clip.id.clone());
+                        }
+                    }
+                    was_at_to.insert(clip.id.clone());
+                }
             }
-            self.carry_past(s, whole, moved.clone(), from - to, None)?;
-            // A follower that stood over a head that went stays where it is.
-            self.carry_past(s, cut, moved, from - to, Some(to))?;
         }
+        self.clear_tracks(s, &tracks, from, to);
+        // The range is cut out of every clip in it, followers too, and the part of each
+        // after it closes up to the part before. What follows another and was whole
+        // after the range goes as far as the one it follows.
+        let (mut whole, mut cut) = (HashSet::new(), HashSet::new());
+        let mut dirty_tracks = Vec::new();
+        let track_transitions = !self.transitions_by_clip.is_empty();
+        for t in tracks {
+            let clips = &mut self.project.sequences[s].tracks[t].clips;
+            let start_idx = if self.sorted_non_overlapping {
+                clips.partition_point(|c| c.start < to)
+            } else {
+                0
+            };
+            let mut saw_moved = false;
+            let mut saw_skipped = false;
+            for clip in &mut clips[start_idx..] {
+                let part_after = clip.start == to
+                    && (cut_through.contains(&clip.id) || !was_at_to.contains(&clip.id));
+                if clip.start >= to && (clip.follows.is_none() || part_after) {
+                    clip.start -= to - from;
+                    if track_transitions && let Some(trs) = self.transitions_by_clip.get(&clip.id) {
+                        self.step_dirty_transitions.extend(trs.iter().cloned());
+                    }
+                    if headless.contains(&clip.id) {
+                        cut.insert(clip.id.clone());
+                    } else {
+                        whole.insert(clip.id.clone());
+                    }
+                    saw_moved = true;
+                } else {
+                    saw_skipped = true;
+                }
+            }
+            if saw_moved
+                && (saw_skipped
+                    || (start_idx > 0
+                        && start_idx < clips.len()
+                        && clips[start_idx - 1].end() > clips[start_idx].start))
+            {
+                dirty_tracks.push(t);
+            }
+        }
+        let moved: HashSet<Id> = whole.union(&cut).cloned().collect();
+        self.carry_past_with_dirty(s, whole, moved.clone(), from - to, None, &dirty_tracks)?;
+        // A follower that stood over a head that went stays where it is.
+        self.carry_past_with_dirty(s, cut, moved, from - to, Some(to), &[])?;
         Ok(())
     }
 
@@ -564,9 +687,20 @@ impl Editor<'_> {
         self.aligned(s, at, "blade point")?;
         let mut members = Vec::new();
         for t in self.track_set(s, tracks)? {
-            for clip in &self.project.sequences[s].tracks[t].clips {
-                if clip.start < at && clip.end() > at {
+            let clips = &self.project.sequences[s].tracks[t].clips;
+            if self.sorted_non_overlapping {
+                let idx = clips.partition_point(|c| c.start < at);
+                if let Some(clip) = idx.checked_sub(1).and_then(|i| clips.get(i))
+                    && clip.start < at
+                    && clip.end() > at
+                {
                     members.push((t, clip.id.clone()));
+                }
+            } else {
+                for clip in clips {
+                    if clip.start < at && clip.end() > at {
+                        members.push((t, clip.id.clone()));
+                    }
                 }
             }
         }
@@ -626,18 +760,45 @@ impl Editor<'_> {
                 ));
             }
         }
+        let mut moved = HashSet::with_capacity(moving.len());
+        let can_update_in_place = self.sorted_non_overlapping
+            && self.unique_ids
+            && moving.iter().all(|(target, id)| {
+                let at = self.find(id);
+                if *target != at.track {
+                    return false;
+                }
+                let clips = &self.project.sequences[s].tracks[at.track].clips;
+                let cur = &clips[at.clip];
+                let (new_start, new_end) = (cur.start + delta, cur.end() + delta);
+                let ok_prev = at.clip.checked_sub(1).is_none_or(|prev_idx| {
+                    let prev = &clips[prev_idx];
+                    ids.contains(&&prev.id) || prev.end() <= new_start
+                });
+                let ok_next = clips
+                    .get(at.clip + 1)
+                    .is_none_or(|next| ids.contains(&&next.id) || new_end <= next.start);
+                ok_prev && ok_next
+            });
+        if can_update_in_place {
+            for (_, id) in moving {
+                let found = self.find(&id);
+                self.project.clip_at_mut(found).start += delta;
+                self.mark_clip_layout_changed(&id);
+                moved.insert(id);
+            }
+            return self.carry(s, moved, delta);
+        }
         for (target, id) in moving {
             let found = self.find(&id);
             let mut clip = self.remove_clip_at(s, found.track, found.clip, false);
             clip.start += delta;
             lifted.push((target, clip));
         }
-        let mut moved = HashSet::new();
         for (target, clip) in lifted {
             moved.insert(clip.id.clone());
             self.insert_clip(s, target, clip);
         }
-        self.step_layout_changed = true;
         self.carry(s, moved, delta)
     }
 
@@ -655,14 +816,16 @@ impl Editor<'_> {
         }
         let group = match group {
             Some(group) => {
-                let in_use_as_group = self.has_links
-                    && self
-                        .project
+                let in_use_as_group = if self.unique_ids {
+                    self.link_members.contains_key(group)
+                } else {
+                    self.project
                         .sequences
                         .iter()
                         .flat_map(|s| &s.tracks)
                         .flat_map(|t| &t.clips)
-                        .any(|c| c.link.as_ref() == Some(group));
+                        .any(|c| c.link.as_ref() == Some(group))
+                };
                 if !in_use_as_group {
                     self.claim(group)?;
                 }
@@ -670,27 +833,19 @@ impl Editor<'_> {
             }
             None => self.ids.next("L"),
         };
-        self.has_links = true;
         for id in clips {
             let at = self.find(id);
-            let slot = &mut self.project.clip_at_mut(at).link;
-            if let Some(old) = slot.replace(group.clone())
-                && old != group
-            {
-                self.step_touched_links.push(old);
-                self.step_links_changed = true;
-            }
+            self.set_clip_link(at, Some(group.clone()));
         }
+        self.step_touched_links.push(group);
+        self.step_links_changed = true;
         Ok(())
     }
 
     pub(super) fn unlink(&mut self, clips: &[Id]) -> Outcome {
         for id in clips {
             let at = self.locate(id)?;
-            if let Some(old) = self.project.clip_at_mut(at).link.take() {
-                self.step_touched_links.push(old);
-                self.step_links_changed = true;
-            }
+            self.set_clip_link(at, None);
         }
         Ok(())
     }

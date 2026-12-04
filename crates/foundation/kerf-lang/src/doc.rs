@@ -44,7 +44,7 @@ use kerf_model::{
     ParamDef, ParamType, Params, Project, Rate, Sequence, Speed, Synced, Time, Track, TrackKind,
     Transition, Value, VideoInfo,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 pub const VERSION: u32 = 1;
@@ -510,78 +510,138 @@ impl Parser<'_> {
     /// themselves followed first, and each put on its track where it then starts. One that
     /// follows no clip of its sequence, or itself through others, is an error at its `at=`.
     fn follow(&mut self) {
-        let mut waiting = std::mem::take(&mut self.following);
-        let followers: Vec<Id> = waiting.iter().map(|one| one.clip.clone()).collect();
-        while !waiting.is_empty() {
-            let unplaced: Vec<Id> = waiting.iter().map(|one| one.clip.clone()).collect();
-            let (mut placed, mut rest) = (false, Vec::new());
-            for one in waiting {
-                let tracks = &mut self.project.sequences[one.sequence].tracks;
-                let followed = tracks
-                    .iter()
-                    .find_map(|track| track.clip(one.followed.as_str()))
-                    .map(|clip| clip.start);
-                let Some(followed) = followed else {
-                    self.errors.push(
-                        Diagnostic::error(
-                            "clip.follows",
-                            format!(
-                                "`{}` follows `{}`, not a clip of its sequence",
-                                one.clip, one.followed
-                            ),
-                        )
-                        .entity(&one.clip)
-                        .at(one.line, one.column),
-                    );
-                    // Read, though placed nowhere: what follows it is not told it follows itself.
-                    placed = true;
-                    continue;
-                };
-                if unplaced.contains(&one.followed) {
-                    rest.push(one);
-                    continue;
+        let waiting = std::mem::take(&mut self.following);
+        if waiting.is_empty() {
+            return;
+        }
+        // Index `(sequence, clip_id) -> (track_idx, clip_idx)` once in O(N).
+        let mut clip_loc: HashMap<(usize, Id), (usize, usize)> = HashMap::new();
+        for (s, sequence) in self.project.sequences.iter().enumerate() {
+            for (t, track) in sequence.tracks.iter().enumerate() {
+                for (c, clip) in track.clips.iter().enumerate() {
+                    clip_loc.entry((s, clip.id.clone())).or_insert((t, c));
                 }
-                let clip = tracks.iter_mut().find_map(|track| {
-                    let index = track.clip_index(one.clip.as_str())?;
-                    Some(&mut track.clips[index])
-                });
-                if let Some(clip) = clip {
-                    clip.start = followed + one.after;
-                }
-                placed = true;
             }
-            if !placed {
-                // Each of the rest waits for another of them.
-                for one in &rest {
-                    self.errors.push(
-                        Diagnostic::error(
-                            "clip.follows",
-                            format!("`{}` follows itself through `{}`", one.clip, one.followed),
-                        )
-                        .entity(&one.clip)
-                        .at(one.line, one.column),
-                    );
-                }
-                return;
+        }
+        let follower_set: HashSet<Id> = waiting.iter().map(|one| one.clip.clone()).collect();
+        let mut resolved = vec![false; waiting.len()];
+        let mut unplaced_count: HashMap<Id, usize> = HashMap::with_capacity(waiting.len());
+        for (idx, one) in waiting.iter().enumerate() {
+            if !clip_loc.contains_key(&(one.sequence, one.followed.clone())) {
+                self.errors.push(
+                    Diagnostic::error(
+                        "clip.follows",
+                        format!(
+                            "`{}` follows `{}`, not a clip of its sequence",
+                            one.clip, one.followed
+                        ),
+                    )
+                    .entity(&one.clip)
+                    .at(one.line, one.column),
+                );
+                // Read, though placed nowhere: what follows it is not told it follows itself.
+                resolved[idx] = true;
+            } else {
+                *unplaced_count.entry(one.clip.clone()).or_default() += 1;
             }
-            waiting = rest;
+        }
+        let mut dependents: HashMap<Id, Vec<usize>> = HashMap::new();
+        let mut ready: VecDeque<usize> = VecDeque::new();
+        for (idx, one) in waiting.iter().enumerate() {
+            if resolved[idx] {
+                continue;
+            }
+            if unplaced_count.get(&one.followed).copied().unwrap_or(0) == 0 {
+                ready.push_back(idx);
+            } else {
+                dependents
+                    .entry(one.followed.clone())
+                    .or_default()
+                    .push(idx);
+            }
+        }
+        while let Some(idx) = ready.pop_front() {
+            if resolved[idx] {
+                continue;
+            }
+            resolved[idx] = true;
+            let one = &waiting[idx];
+            if let Some(&(ft, fc)) = clip_loc.get(&(one.sequence, one.followed.clone())) {
+                let followed_start =
+                    self.project.sequences[one.sequence].tracks[ft].clips[fc].start;
+                if let Some(&(ct, cc)) = clip_loc.get(&(one.sequence, one.clip.clone())) {
+                    self.project.sequences[one.sequence].tracks[ct].clips[cc].start =
+                        followed_start + one.after;
+                }
+            }
+            if let Some(count) = unplaced_count.get_mut(&one.clip) {
+                *count -= 1;
+                if *count == 0 {
+                    unplaced_count.remove(&one.clip);
+                    if let Some(deps) = dependents.remove(&one.clip) {
+                        ready.extend(deps);
+                    }
+                }
+            }
+        }
+        let mut any_cycle = false;
+        for (idx, one) in waiting.iter().enumerate() {
+            if !resolved[idx] {
+                any_cycle = true;
+                self.errors.push(
+                    Diagnostic::error(
+                        "clip.follows",
+                        format!("`{}` follows itself through `{}`", one.clip, one.followed),
+                    )
+                    .entity(&one.clip)
+                    .at(one.line, one.column),
+                );
+            }
+        }
+        if any_cycle {
+            return;
         }
         // Each onto its track where it starts, among the clips whose lines say where they
         // are, which stay in the order the document has them: every follower of a track
         // taken off it first, so that each goes in among clips that are in order.
         for sequence in &mut self.project.sequences {
             for track in &mut sequence.tracks {
-                let (following, placed): (Vec<Clip>, Vec<Clip>) = std::mem::take(&mut track.clips)
-                    .into_iter()
-                    .partition(|clip| followers.contains(&clip.id));
-                track.clips = placed;
-                for clip in following {
-                    let before = track
-                        .clips
-                        .iter()
-                        .position(|other| other.start > clip.start)
-                        .unwrap_or(track.clips.len());
-                    track.clips.insert(before, clip);
+                if !track
+                    .clips
+                    .iter()
+                    .any(|clip| follower_set.contains(&clip.id))
+                {
+                    continue;
+                }
+                let (mut following, placed): (Vec<Clip>, Vec<Clip>) =
+                    std::mem::take(&mut track.clips)
+                        .into_iter()
+                        .partition(|clip| follower_set.contains(&clip.id));
+                if placed.is_sorted_by_key(|clip| clip.start) {
+                    following.sort_by_key(|clip| clip.start);
+                    let mut merged = Vec::with_capacity(placed.len() + following.len());
+                    let mut pi = placed.into_iter().peekable();
+                    let mut fi = following.into_iter().peekable();
+                    while let (Some(p), Some(f)) = (pi.peek(), fi.peek()) {
+                        if p.start <= f.start {
+                            merged.push(pi.next().expect("peeked"));
+                        } else {
+                            merged.push(fi.next().expect("peeked"));
+                        }
+                    }
+                    merged.extend(pi);
+                    merged.extend(fi);
+                    track.clips = merged;
+                } else {
+                    track.clips = placed;
+                    for clip in following {
+                        let before = track
+                            .clips
+                            .iter()
+                            .position(|other| other.start > clip.start)
+                            .unwrap_or(track.clips.len());
+                        track.clips.insert(before, clip);
+                    }
                 }
             }
         }
@@ -1412,9 +1472,33 @@ pub fn print_document(project: &Project, catalog: &Catalog, options: PrintOption
             }
         }
     }
+    let any_follows = project
+        .sequences
+        .iter()
+        .flat_map(|s| &s.tracks)
+        .flat_map(|t| &t.clips)
+        .any(|c| c.follows.is_some());
+    let clip_starts: Option<HashMap<&str, Time>> = any_follows.then(|| {
+        let mut map = HashMap::new();
+        for sequence in &project.sequences {
+            for track in &sequence.tracks {
+                for clip in &track.clips {
+                    map.entry(clip.id.as_str()).or_insert(clip.start);
+                }
+            }
+        }
+        map
+    });
     for sequence in &project.sequences {
         out.push('\n');
-        print_sequence(&mut out, project, sequence, catalog, options);
+        print_sequence(
+            &mut out,
+            project,
+            sequence,
+            catalog,
+            options,
+            clip_starts.as_ref(),
+        );
     }
     out
 }
@@ -1487,6 +1571,7 @@ fn print_sequence(
     sequence: &Sequence,
     catalog: &Catalog,
     options: PrintOptions,
+    clip_starts: Option<&HashMap<&str, Time>>,
 ) {
     let clock = Clock::of_sequence(sequence);
     out.push_str(&sequence_line(sequence));
@@ -1556,31 +1641,46 @@ fn print_sequence(
         out.push('\n');
         let domain = track.kind.domain();
         for clip in &track.clips {
-            print_clip(out, project, &clock, clip, domain, catalog, options);
-        }
-        let mut transitions: Vec<&Transition> = track.transitions.iter().collect();
-        transitions.sort_by_key(|t| track.clip_index(t.from.as_str()));
-        for transition in transitions {
-            write!(
+            print_clip(
                 out,
-                "    transition {} from={} to={} fx={} dur={}",
-                transition.id,
-                transition.from,
-                transition.to,
-                print_fx_ref(&transition.fx, transition.version),
-                clock.print_duration(transition.duration)
-            )
-            .expect("writing to a String cannot fail");
-            if transition.align != Align::Center {
-                write!(out, " align={}", transition.align.name())
-                    .expect("writing to a String cannot fail");
+                project,
+                &clock,
+                clip,
+                domain,
+                catalog,
+                options,
+                clip_starts,
+            );
+        }
+        if !track.transitions.is_empty() {
+            let mut clip_index: HashMap<&str, usize> = HashMap::with_capacity(track.clips.len());
+            for (i, c) in track.clips.iter().enumerate() {
+                clip_index.entry(c.id.as_str()).or_insert(i);
             }
-            let defs = catalog
-                .fx(transition.fx.as_str())
-                .map(|d| d.params.as_slice())
-                .unwrap_or_default();
-            out.push_str(&params_text(&transition.params, defs, clock.rate));
-            out.push('\n');
+            let mut transitions: Vec<&Transition> = track.transitions.iter().collect();
+            transitions.sort_by_key(|t| clip_index.get(t.from.as_str()).copied());
+            for transition in transitions {
+                write!(
+                    out,
+                    "    transition {} from={} to={} fx={} dur={}",
+                    transition.id,
+                    transition.from,
+                    transition.to,
+                    print_fx_ref(&transition.fx, transition.version),
+                    clock.print_duration(transition.duration)
+                )
+                .expect("writing to a String cannot fail");
+                if transition.align != Align::Center {
+                    write!(out, " align={}", transition.align.name())
+                        .expect("writing to a String cannot fail");
+                }
+                let defs = catalog
+                    .fx(transition.fx.as_str())
+                    .map(|d| d.params.as_slice())
+                    .unwrap_or_default();
+                out.push_str(&params_text(&transition.params, defs, clock.rate));
+                out.push('\n');
+            }
         }
     }
     for marker in &sequence.markers {
@@ -1648,6 +1748,10 @@ pub(crate) fn content_text(project: &Project, content: &Content) -> String {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "print_clip threads output, project lookup indexes, and formatting options"
+)]
 fn print_clip(
     out: &mut String,
     project: &Project,
@@ -1656,10 +1760,14 @@ fn print_clip(
     domain: Option<Domain>,
     catalog: &Catalog,
     options: PrintOptions,
+    clip_starts: Option<&HashMap<&str, Time>>,
 ) {
     // Where it is by the clip it follows, when it follows one.
     let followed = clip.follows.as_ref().and_then(|followed| {
-        let start = project.clip(followed.as_str())?.start;
+        let start = match clip_starts {
+            Some(map) => map.get(followed.as_str()).copied(),
+            None => project.clip(followed.as_str()).map(|c| c.start),
+        }?;
         Some((followed, clip.start - start))
     });
     let at = match followed {

@@ -1715,3 +1715,463 @@ fn incremental_steps_matches_single_op_reference_on_random_sequences() {
         );
     }
 }
+
+#[test]
+fn relational_indexes_handle_dense_graphs_track_shifts_and_initial_broken_invariants() {
+    use kerf_model::Transition;
+    let catalog = Catalog::builtin();
+
+    // 1. Pre-existing malformed project: singleton link, dangling parent, broken transition,
+    //    and orphaned follower must be swept on step 1 identically to single-op `apply`.
+    let mut malformed = scene();
+    malformed.sequences[0].tracks[0].clips[0].link = Some(id("L_lone"));
+    malformed.sequences[0].tracks[0].clips[0].parent = Some(id("ghost_parent"));
+    malformed.sequences[0].tracks[0].clips[1].follows = Some(id("ghost_leader"));
+    malformed.sequences[0].tracks[0]
+        .transitions
+        .push(Transition {
+            id: id("t_broken"),
+            from: id("c1"),
+            to: id("ghost_clip"),
+            fx: id("dissolve"),
+            version: 1,
+            duration: f(6),
+            align: Align::Center,
+            params: Params::new(),
+        });
+    let cleanup_ops = vec![
+        Op::Set {
+            clip: id("c1"),
+            changes: vec![ClipChange::Name(Some("touched".into()))],
+        },
+        Op::AddTrack {
+            sequence: id("s1"),
+            id: id("V0"),
+            kind: TrackKind::Video,
+            index: Some(0),
+        },
+        Op::RemoveTrack {
+            sequence: id("s1"),
+            track: id("V0"),
+        },
+    ];
+    let mut reference = malformed.clone();
+    let mut ref_notes = Vec::new();
+    for op in &cleanup_ops {
+        let (next, rep) = apply(&reference, catalog, std::slice::from_ref(op)).unwrap();
+        reference = next;
+        ref_notes.extend(rep.notes);
+    }
+    let (batched, batch_report) = apply(&malformed, catalog, &cleanup_ops).unwrap();
+    assert_eq!(batched, reference);
+    assert_eq!(batch_report.notes, ref_notes);
+    assert!(batched.sequences[0].tracks[0].transitions.is_empty());
+    assert!(batched.sequences[0].tracks[0].clips[0].link.is_none());
+    assert!(batched.sequences[0].tracks[0].clips[0].parent.is_none());
+    assert!(batched.sequences[0].tracks[0].clips[1].follows.is_none());
+
+    // 2. Dense relational graph: linked V1/A1 pairs, multi-hop followers & parents,
+    //    adjacent transitions, track-index shift (AddTrack at 0), split retargeting,
+    //    ripple_delete riders, refollow, and transition removal.
+    let mut start = scene();
+    start.sequences[0]
+        .tracks
+        .push(Track::new(id("V2"), TrackKind::Video));
+    start.sequences[0]
+        .tracks
+        .push(Track::new(id("V3"), TrackKind::Video));
+    let mut dense_ops = Vec::new();
+    for i in 0..8 {
+        let at = f(240 + i * 24);
+        let new_media = |clip_id: &str| {
+            let mut nc = NewClip::new(Content::Media {
+                media: id("m1"),
+                source_in: f(240 + i * 24),
+                speed: Ratio::ONE.into(),
+            });
+            nc.id = Some(id(clip_id));
+            nc
+        };
+        let new_shape = |clip_id: &str| {
+            let mut nc = NewClip::new(Content::Generator {
+                fx: id("shape"),
+                version: 1,
+                params: Params::new(),
+            });
+            nc.id = Some(id(clip_id));
+            nc
+        };
+        dense_ops.push(Op::Overwrite {
+            sequence: id("s1"),
+            at,
+            duration: f(24),
+            targets: vec![
+                (id("V1"), new_media(&format!("va{i}"))),
+                (id("A1"), new_media(&format!("aa{i}"))),
+            ],
+        });
+        dense_ops.push(Op::Overwrite {
+            sequence: id("s1"),
+            at,
+            duration: f(24),
+            targets: vec![(id("V2"), new_shape(&format!("f{i}")))],
+        });
+        dense_ops.push(Op::Attach {
+            clips: vec![id(&format!("f{i}"))],
+            to: id(&format!("va{i}")),
+        });
+        // Multi-hop parent chain: va{i} <- f{i}
+        dense_ops.push(Op::Set {
+            clip: id(&format!("f{i}")),
+            changes: vec![ClipChange::Parent(Some(id(&format!("va{i}"))))],
+        });
+        if i % 2 == 0 {
+            dense_ops.push(Op::Overwrite {
+                sequence: id("s1"),
+                at,
+                duration: f(12),
+                targets: vec![(id("V3"), new_shape(&format!("g{i}")))],
+            });
+            // Multi-hop follower + parent chain: g{i} -> f{i} -> va{i}
+            dense_ops.push(Op::Attach {
+                clips: vec![id(&format!("g{i}"))],
+                to: id(&format!("f{i}")),
+            });
+            dense_ops.push(Op::Set {
+                clip: id(&format!("g{i}")),
+                changes: vec![ClipChange::Parent(Some(id(&format!("f{i}"))))],
+            });
+        }
+        if i > 0 {
+            dense_ops.push(Op::AddTransition {
+                id: Some(id(&format!("tr{i}"))),
+                from: id(&format!("va{}", i - 1)),
+                to: id(&format!("va{i}")),
+                fx: id("dissolve"),
+                version: 1,
+                duration: f(6),
+                align: Align::Center,
+                params: Params::new(),
+            });
+        }
+    }
+    // Shift track indices, split a clip with an outgoing transition & linked partner,
+    // ripple-delete with riders, delete a followed+parented clip, move with followers,
+    // and unlink/relink groups.
+    dense_ops.extend([
+        Op::AddTrack {
+            sequence: id("s1"),
+            id: id("V_pre"),
+            kind: TrackKind::Video,
+            index: Some(0),
+        },
+        Op::Split {
+            clip: id("va1"),
+            at: f(240 + 36),
+            tail: Some(id("va1_tail")),
+        },
+        Op::SetTransition {
+            id: id("tr2"),
+            duration: Some(f(8)),
+            align: None,
+            params: vec![],
+        },
+        Op::RippleDelete {
+            clips: vec![id("va3")],
+        },
+        Op::Delete {
+            clips: vec![id("va5")],
+        },
+        Op::Move {
+            clip: id("va7"),
+            track: None,
+            delta: f(24),
+        },
+        Op::Unlink {
+            clips: vec![id("va6")],
+        },
+        Op::RemoveTrack {
+            sequence: id("s1"),
+            track: id("V_pre"),
+        },
+    ]);
+
+    let mut reference = start.clone();
+    let mut ref_notes = Vec::new();
+    for (idx, op) in dense_ops.iter().enumerate() {
+        let (next, rep) = apply(&reference, catalog, std::slice::from_ref(op))
+            .unwrap_or_else(|e| panic!("ref step {idx} ({op:?}) failed: {e:?}"));
+        reference = next;
+        ref_notes.extend(rep.notes);
+    }
+    let (batched, batch_report) = apply(&start, catalog, &dense_ops).unwrap();
+    assert_eq!(batched, reference);
+    assert_eq!(batch_report.notes, ref_notes);
+}
+
+#[test]
+fn incremental_indexes_handle_remove_sequence_ripple_followed_links_overlaps_and_duplicates() {
+    use kerf_model::Transition;
+    let catalog = Catalog::builtin();
+    let make_seq = |seq_id: &str, name: &str| Sequence {
+        buses: Vec::new(),
+        id: id(seq_id),
+        name: name.into(),
+        rate: Rate::FPS_24,
+        drop_frame: false,
+        width: 1920,
+        height: 1080,
+        sample_rate: 48_000,
+        color: Default::default(),
+        start: Time::ZERO,
+        tracks: Vec::new(),
+        markers: Vec::new(),
+    };
+
+    // 1. RemoveSequence on empty s2 must not emit spurious refollow notes for live followers in s1.
+    let mut two_seq = scene();
+    two_seq.sequences[0]
+        .tracks
+        .push(Track::new(id("V2"), TrackKind::Video));
+    let mut follower = Clip::new(
+        id("fol1"),
+        Content::Generator {
+            fx: id("shape"),
+            version: 1,
+            params: Params::new(),
+        },
+        f(0),
+        f(24),
+    );
+    follower.follows = Some(id("c1"));
+    two_seq.sequences[0].tracks[3].clips.push(follower);
+    let empty_s2 = make_seq("s2", "Empty");
+    two_seq.sequences.push(empty_s2);
+    let (after_rm_seq, rep_rm_seq) = apply(
+        &two_seq,
+        catalog,
+        &[Op::RemoveSequence { sequence: id("s2") }],
+    )
+    .unwrap();
+    assert!(
+        rep_rm_seq.notes.is_empty(),
+        "unexpected notes: {:?}",
+        rep_rm_seq.notes
+    );
+    assert_eq!(after_rm_seq.clip("fol1").unwrap().follows, Some(id("c1")));
+
+    // 2. RippleDelete removing both a leader (A) and a follower (F) whose leader (C) shifts:
+    //    G (following F) must pick stand-in from F's pre-op start (X2), not post-shift start (X1).
+    let mut rd_proj = Project::new("rd");
+    rd_proj.media = scene().media;
+    let mut s1 = make_seq("s1", "Main");
+    let v1 = track(
+        "V1",
+        TrackKind::Video,
+        vec![
+            media_clip("A", "m1", 0, 0, 24, None),
+            media_clip("C", "m1", 24, 24, 24, None),
+        ],
+    );
+    let mut v2 = track(
+        "V2",
+        TrackKind::Video,
+        vec![
+            media_clip("X1", "m1", 0, 0, 24, None),
+            media_clip("F", "m1", 24, 24, 24, None),
+            media_clip("X2", "m1", 48, 48, 24, None),
+        ],
+    );
+    v2.sync_locked = false;
+    v2.clips[1].follows = Some(id("C"));
+    let mut v3 = track(
+        "V3",
+        TrackKind::Video,
+        vec![media_clip("G", "m1", 24, 24, 24, None)],
+    );
+    v3.sync_locked = false;
+    v3.clips[0].follows = Some(id("F"));
+    s1.tracks = vec![v1, v2, v3];
+    rd_proj.sequences.push(s1);
+    let (after_rd, _) = apply(
+        &rd_proj,
+        catalog,
+        &[Op::RippleDelete {
+            clips: vec![id("A"), id("F")],
+        }],
+    )
+    .unwrap();
+    assert_eq!(after_rd.clip("G").unwrap().follows, Some(id("X2")));
+
+    // 3A. Op::Link with duplicate clip IDs must clear the singleton group and retire its ID.
+    let s = scene();
+    let (after_dup_link, _) = apply(
+        &s,
+        catalog,
+        &[Op::Link {
+            clips: vec![id("c1"), id("c1")],
+            group: Some(id("L_dup")),
+        }],
+    )
+    .unwrap();
+    assert!(after_dup_link.clip("c1").unwrap().link.is_none());
+    assert!(after_dup_link.retired.contains(&id("L_dup")));
+
+    // 3B. Cross-sequence link group cleared per sequence when unlinking one partner in s2.
+    let mut xseq = scene();
+    let mut s2 = make_seq("s2", "Second");
+    s2.tracks.push(track(
+        "V1",
+        TrackKind::Video,
+        vec![
+            media_clip("b1", "m1", 0, 0, 24, None),
+            media_clip("b2", "m1", 24, 24, 24, None),
+        ],
+    ));
+    xseq.sequences.push(s2);
+    let (after_xseq, _) = apply(
+        &xseq,
+        catalog,
+        &[
+            Op::Link {
+                clips: vec![id("b1"), id("b2")],
+                group: Some(id("L1")),
+            },
+            Op::Unlink {
+                clips: vec![id("b1")],
+            },
+        ],
+    )
+    .unwrap();
+    assert!(after_xseq.clip("b2").unwrap().link.is_none());
+    assert_eq!(after_xseq.clip("c1").unwrap().link, Some(id("L1")));
+
+    // 4. Insert overlapping two adjacent followers on V1 breaks their transition immediately
+    //    and drops `sorted_non_overlapping` before the overlap is later deleted.
+    let mut ov = Project::new("ov");
+    ov.media = scene().media;
+    let mut ov_seq = make_seq("s1", "Main");
+    let mut ov_v1 = track(
+        "V1",
+        TrackKind::Video,
+        vec![
+            media_clip("F1", "m1", 24, 24, 24, None),
+            media_clip("F2", "m1", 48, 48, 24, None),
+        ],
+    );
+    ov_v1.clips[0].follows = Some(id("M"));
+    ov_v1.clips[1].follows = Some(id("M"));
+    ov_v1.transitions.push(Transition {
+        id: id("tr_f"),
+        from: id("F1"),
+        to: id("F2"),
+        fx: id("dissolve"),
+        version: 1,
+        duration: f(6),
+        align: Align::Center,
+        params: Params::new(),
+    });
+    let mut ov_v2 = track(
+        "V2",
+        TrackKind::Video,
+        vec![media_clip("M", "m1", 0, 0, 12, None)],
+    );
+    ov_v2.sync_locked = false;
+    ov_seq.tracks = vec![ov_v1, ov_v2];
+    ov.sequences.push(ov_seq);
+    let mut nc = NewClip::new(Content::Media {
+        media: id("m1"),
+        source_in: f(0),
+        speed: Ratio::ONE.into(),
+    });
+    nc.id = Some(id("N"));
+    let (after_ov, rep_ov) = apply(
+        &ov,
+        catalog,
+        &[
+            Op::Insert {
+                sequence: id("s1"),
+                at: f(36),
+                duration: f(24),
+                targets: vec![(id("V1"), nc)],
+            },
+            Op::Delete {
+                clips: vec![id("N")],
+            },
+        ],
+    )
+    .unwrap();
+    assert!(after_ov.sequences[0].tracks[0].transitions.is_empty());
+    assert!(
+        rep_ov
+            .notes
+            .iter()
+            .any(|n| n.contains("removed transition `tr_f`")),
+        "expected transition removal note, got {:?}",
+        rep_ov.notes
+    );
+
+    // 5. Duplicate-ID followers under `!unique_ids`: detaching the first `"F"` must not
+    //    prevent the second `"F"` from being carried when `"A"` moves.
+    let mut dup = Project::new("dup");
+    dup.media = scene().media;
+    let mut dup_seq = make_seq("s1", "Main");
+    let dup_v1 = track(
+        "V1",
+        TrackKind::Video,
+        vec![media_clip("A", "m1", 0, 0, 24, None)],
+    );
+    let mut dup_v2 = track(
+        "V2",
+        TrackKind::Video,
+        vec![
+            media_clip("F", "m1", 0, 0, 24, None),
+            media_clip("F", "m1", 24, 24, 24, None),
+        ],
+    );
+    dup_v2.clips[0].follows = Some(id("A"));
+    dup_v2.clips[1].follows = Some(id("A"));
+    dup_seq.tracks = vec![dup_v1, dup_v2];
+    dup.sequences.push(dup_seq);
+    let (after_dup, _) = apply(
+        &dup,
+        catalog,
+        &[
+            Op::Detach {
+                clips: vec![id("F")],
+            },
+            Op::Move {
+                clip: id("A"),
+                track: None,
+                delta: f(48),
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(after_dup.sequences[0].tracks[1].clips[1].start, f(72));
+
+    // 6. RemoveTrack on an empty track holding a dangling transition must retire its ID.
+    let mut tr_rm = scene();
+    let mut empty_tr = Track::new(id("V_empty"), TrackKind::Video);
+    empty_tr.transitions.push(Transition {
+        id: id("tr_ghost"),
+        from: id("c1"),
+        to: id("c2"),
+        fx: id("dissolve"),
+        version: 1,
+        duration: f(6),
+        align: Align::Center,
+        params: Params::new(),
+    });
+    tr_rm.sequences[0].tracks.push(empty_tr);
+    let (after_tr_rm, _) = apply(
+        &tr_rm,
+        catalog,
+        &[Op::RemoveTrack {
+            sequence: id("s1"),
+            track: id("V_empty"),
+        }],
+    )
+    .unwrap();
+    assert!(after_tr_rm.retired.contains(&id("tr_ghost")));
+}

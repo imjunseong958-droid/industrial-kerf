@@ -62,8 +62,10 @@ impl Validator<'_> {
                 .flat_map(|track| &track.clips)
                 .map(|clip| (&clip.id, clip.parent.as_ref()))
                 .collect();
+            let mut acyclic: HashSet<&Id> = HashSet::new();
             for (clip, parent) in &parents {
                 let Some(parent) = parent else {
+                    acyclic.insert(clip);
                     continue;
                 };
                 if !parents.contains_key(parent) {
@@ -76,17 +78,28 @@ impl Validator<'_> {
                 }
                 let mut seen = 0;
                 let mut at = Some(*parent);
+                let mut path = vec![*clip];
+                let mut is_cycle = false;
                 while let Some(id) = at {
-                    if id == *clip || seen > parents.len() {
-                        self.error(
-                            "clip.parent",
-                            clip,
-                            format!("`{clip}` moves with itself through `{parent}`"),
-                        );
+                    if acyclic.contains(id) {
                         break;
                     }
+                    if id == *clip || seen > parents.len() {
+                        is_cycle = true;
+                        break;
+                    }
+                    path.push(id);
                     seen += 1;
                     at = parents.get(id).copied().flatten();
+                }
+                if is_cycle {
+                    self.error(
+                        "clip.parent",
+                        clip,
+                        format!("`{clip}` moves with itself through `{parent}`"),
+                    );
+                } else {
+                    acyclic.extend(path);
                 }
             }
         }
@@ -110,8 +123,10 @@ impl Validator<'_> {
                 .flat_map(|track| &track.clips)
                 .map(|clip| (&clip.id, clip.follows.as_ref()))
                 .collect();
+            let mut acyclic: HashSet<&Id> = HashSet::new();
             for (clip, followed) in &follows {
                 let Some(followed) = followed else {
+                    acyclic.insert(clip);
                     continue;
                 };
                 if !follows.contains_key(followed) {
@@ -124,17 +139,28 @@ impl Validator<'_> {
                 }
                 let mut seen = 0;
                 let mut at = Some(*followed);
+                let mut path = vec![*clip];
+                let mut is_cycle = false;
                 while let Some(id) = at {
-                    if id == *clip || seen > follows.len() {
-                        self.error(
-                            "clip.follows",
-                            clip,
-                            format!("`{clip}` follows itself through `{followed}`"),
-                        );
+                    if acyclic.contains(id) {
                         break;
                     }
+                    if id == *clip || seen > follows.len() {
+                        is_cycle = true;
+                        break;
+                    }
+                    path.push(id);
                     seen += 1;
                     at = follows.get(id).copied().flatten();
+                }
+                if is_cycle {
+                    self.error(
+                        "clip.follows",
+                        clip,
+                        format!("`{clip}` follows itself through `{followed}`"),
+                    );
+                } else {
+                    acyclic.extend(path);
                 }
             }
         }

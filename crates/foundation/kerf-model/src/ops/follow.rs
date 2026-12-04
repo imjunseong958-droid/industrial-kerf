@@ -52,7 +52,17 @@ impl Editor<'_> {
     /// locked track, which nothing moves. Every track is left in start order. Refused where
     /// one would start before the sequence does.
     pub(super) fn carry(&mut self, s: usize, moved: HashSet<Id>, delta: Time) -> Outcome {
-        self.carry_from(s, moved, delta, None)
+        self.carry_with_dirty(s, moved, delta, &[])
+    }
+
+    pub(super) fn carry_with_dirty(
+        &mut self,
+        s: usize,
+        moved: HashSet<Id>,
+        delta: Time,
+        extra_dirty_tracks: &[usize],
+    ) -> Outcome {
+        self.carry_past_with_dirty(s, moved.clone(), moved, delta, None, extra_dirty_tracks)
     }
 
     /// [`Self::carry`], of what follows the clips of `moved` only those that start at or
@@ -65,71 +75,150 @@ impl Editor<'_> {
         delta: Time,
         from: Option<Time>,
     ) -> Outcome {
-        self.carry_past(s, moved.clone(), moved, delta, from)
+        self.carry_past_with_dirty(s, moved.clone(), moved, delta, from, &[])
     }
 
     /// [`Self::carry_from`], of what follows the clips of `ahead`, where `done` holds every
     /// clip that has moved already, those of `ahead` among them: none of `done` is moved.
-    pub(super) fn carry_past(
+    pub(super) fn carry_past_with_dirty(
         &mut self,
         s: usize,
         ahead: HashSet<Id>,
         mut done: HashSet<Id>,
         delta: Time,
         from: Option<Time>,
+        extra_dirty_tracks: &[usize],
     ) -> Outcome {
         let had_work = delta != Time::ZERO && !ahead.is_empty();
-        let mut any_carried = false;
-        if self.has_followers && had_work {
+        let mut dirty_tracks: Vec<usize> = extra_dirty_tracks.to_vec();
+        let mut carried_slots: Vec<(usize, usize)> = Vec::new();
+        if self.has_followers() && had_work {
             // Of what has moved, the ones whose followers have yet to.
             let (mut ahead, mut from) = (ahead, from);
-            loop {
-                let mut carried = HashSet::new();
-                for track in &mut self.project.sequences[s].tracks {
-                    if track.locked {
-                        continue;
-                    }
-                    for clip in &mut track.clips {
-                        let Some(followed) = clip.follows.as_ref() else {
+            if self.unique_ids {
+                loop {
+                    let mut wave: Vec<(crate::model::ClipAt, Id, Id)> = Vec::new();
+                    for leader in &ahead {
+                        let Some(followers) = self.followers_of.get(leader) else {
                             continue;
                         };
-                        if ahead.contains(followed)
-                            && !done.contains(&clip.id)
-                            && from.is_none_or(|from| clip.start >= from)
-                        {
-                            clip.start += delta;
-                            if clip.start.is_negative() {
-                                return Err(fail(
-                                    "follow.too_far",
-                                    format!(
-                                        "`{}`, which follows `{followed}`, would start before the sequence; move or detach it first",
-                                        clip.id
-                                    ),
-                                ));
+                        for follower_id in followers {
+                            if done.contains(follower_id) {
+                                continue;
                             }
-                            carried.insert(clip.id.clone());
+                            let Some(at) = self.locate_clip(follower_id.as_str()) else {
+                                continue;
+                            };
+                            if at.sequence != s {
+                                continue;
+                            }
+                            let track = &self.project.sequences[s].tracks[at.track];
+                            if track.locked {
+                                continue;
+                            }
+                            let clip = &track.clips[at.clip];
+                            if from.is_none_or(|f| clip.start >= f) {
+                                wave.push((at, follower_id.clone(), leader.clone()));
+                            }
                         }
                     }
+                    if wave.is_empty() {
+                        break;
+                    }
+                    wave.sort_by_key(|(at, _, _)| (at.track, at.clip));
+                    let mut carried = HashSet::with_capacity(wave.len());
+                    for (at, follower_id, followed) in wave {
+                        let clip = self.project.clip_at_mut(at);
+                        clip.start += delta;
+                        if clip.start.is_negative() {
+                            return Err(fail(
+                                "follow.too_far",
+                                format!(
+                                    "`{follower_id}`, which follows `{followed}`, would start before the sequence; move or detach it first",
+                                ),
+                            ));
+                        }
+                        self.mark_clip_layout_changed(&follower_id);
+                        carried_slots.push((at.track, at.clip));
+                        carried.insert(follower_id);
+                    }
+                    done.extend(carried.iter().cloned());
+                    // What follows a follower goes wherever it does.
+                    (ahead, from) = (carried, None);
                 }
-                if carried.is_empty() {
-                    break;
+            } else {
+                loop {
+                    let mut carried = HashSet::new();
+                    for (t, track) in self.project.sequences[s].tracks.iter_mut().enumerate() {
+                        if track.locked {
+                            continue;
+                        }
+                        for clip in &mut track.clips {
+                            let Some(followed) = clip.follows.as_ref() else {
+                                continue;
+                            };
+                            if ahead.contains(followed)
+                                && !done.contains(&clip.id)
+                                && from.is_none_or(|from| clip.start >= from)
+                            {
+                                clip.start += delta;
+                                if clip.start.is_negative() {
+                                    return Err(fail(
+                                        "follow.too_far",
+                                        format!(
+                                            "`{}`, which follows `{followed}`, would start before the sequence; move or detach it first",
+                                            clip.id
+                                        ),
+                                    ));
+                                }
+                                if !dirty_tracks.contains(&t) {
+                                    dirty_tracks.push(t);
+                                }
+                                carried.insert(clip.id.clone());
+                            }
+                        }
+                    }
+                    if carried.is_empty() {
+                        break;
+                    }
+                    self.step_full_transition_check = true;
+                    done.extend(carried.iter().cloned());
+                    (ahead, from) = (carried, None);
                 }
-                any_carried = true;
-                done.extend(carried.iter().cloned());
-                // What follows a follower goes wherever it does.
-                (ahead, from) = (carried, None);
             }
         }
-        if had_work || !self.sorted_non_overlapping {
-            self.in_start_order(s);
+        if self.sorted_non_overlapping && !carried_slots.is_empty() {
+            // O(1) neighbor check per carried clip: only escalate a track to full sort/overlap
+            // rescan when a carried clip actually crossed or touched a neighbor.
+            for (t, c) in carried_slots {
+                if dirty_tracks.contains(&t) {
+                    continue;
+                }
+                let clips = &self.project.sequences[s].tracks[t].clips;
+                let cur = &clips[c];
+                let bad_prev = c
+                    .checked_sub(1)
+                    .is_some_and(|prev| clips[prev].end() > cur.start);
+                let bad_next = clips.get(c + 1).is_some_and(|next| cur.end() > next.start);
+                if bad_prev || bad_next {
+                    dirty_tracks.push(t);
+                }
+            }
         }
-        if any_carried && self.sorted_non_overlapping {
-            self.sorted_non_overlapping = self.project.sequences[s].tracks.iter().all(|track| {
-                track
-                    .clips
-                    .windows(2)
-                    .all(|pair| pair[0].end() <= pair[1].start)
-            });
+        if !self.sorted_non_overlapping {
+            self.in_start_order(s);
+        } else if !dirty_tracks.is_empty() {
+            dirty_tracks.sort_unstable();
+            dirty_tracks.dedup();
+            self.in_start_order_tracks(s, &dirty_tracks);
+            for &t in &dirty_tracks {
+                let clips = &self.project.sequences[s].tracks[t].clips;
+                if clips.windows(2).any(|pair| pair[0].end() > pair[1].start) {
+                    self.sorted_non_overlapping = false;
+                    self.step_full_transition_check = true;
+                    break;
+                }
+            }
         }
         Ok(())
     }
@@ -149,9 +238,35 @@ impl Editor<'_> {
         }
     }
 
+    /// Put the clips of `tracks` in sequence `s` in start order again.
+    pub(super) fn in_start_order_tracks(&mut self, s: usize, tracks: &[usize]) {
+        for &t in tracks {
+            let track = &mut self.project.sequences[s].tracks[t];
+            if !track.clips.is_sorted_by_key(|clip| clip.start) {
+                track.clips.sort_by_key(|clip| clip.start);
+                self.reindex_track(s, t, 0);
+            }
+        }
+    }
+
     /// After the clip `head` of sequence `s` was cut at `at` and `tail` is the part after:
     /// what followed it and starts at or after the cut follows the tail.
     pub(super) fn follow_tail(&mut self, s: usize, head: &Id, tail: &Id, at: Time) {
+        if self.unique_ids {
+            let Some(followers) = self.followers_of.get(head) else {
+                return;
+            };
+            let to_retarget: Vec<crate::model::ClipAt> = followers
+                .iter()
+                .filter(|id| *id != tail)
+                .filter_map(|id| self.locate_clip(id.as_str()))
+                .filter(|pos| pos.sequence == s && self.clip(*pos).start >= at)
+                .collect();
+            for pos in to_retarget {
+                self.set_clip_follows(pos, Some(tail.clone()));
+            }
+            return;
+        }
         for clip in self.project.sequences[s]
             .tracks
             .iter_mut()
@@ -214,11 +329,8 @@ impl Editor<'_> {
                 .filter(|_| steps <= clips_there)
                 .and_then(|at| self.clip(at).follows.clone());
         }
-        if !selection.is_empty() {
-            self.has_followers = true;
-        }
         for at in selection {
-            self.project.clip_at_mut(at).follows = Some(to.clone());
+            self.set_clip_follows(at, Some(to.clone()));
         }
         Ok(())
     }
@@ -230,9 +342,86 @@ impl Editor<'_> {
             self.unlocked(at.sequence, at.track)?;
         }
         for at in selection {
-            self.project.clip_at_mut(at).follows = None;
+            self.set_clip_follows(at, None);
         }
         Ok(())
+    }
+
+    /// Incremental [`Self::refollow`] when `unique_ids` holds: visits only followers of the
+    /// clips recorded in `before` rather than scanning every clip in every sequence.
+    pub(super) fn refollow_incremental(&mut self, before: &Followed) {
+        let mut orphans: Vec<(usize, Id, Id)> = Vec::new();
+        for gone in before.keys() {
+            let Some(followers) = self.followers_of.get(gone) else {
+                continue;
+            };
+            let live_seq = self.locate_clip(gone.as_str()).map(|at| at.sequence);
+            for clip_id in followers {
+                if let Some(at) = self.locate_clip(clip_id.as_str())
+                    && live_seq != Some(at.sequence)
+                {
+                    orphans.push((at.sequence, clip_id.clone(), gone.clone()));
+                }
+            }
+        }
+        if orphans.is_empty() {
+            return;
+        }
+        orphans.sort();
+        let max_steps = self.clip_index.len();
+        let mut current_seq: Option<usize> = None;
+        let mut overrides: HashMap<Id, Option<Id>> = HashMap::new();
+        let mut changes: Vec<(Id, Id, Option<Id>)> = Vec::with_capacity(orphans.len());
+        for (s, clip, gone) in orphans {
+            if current_seq != Some(s) {
+                current_seq = Some(s);
+                overrides.clear();
+            }
+            let sequence = &self.project.sequences[s];
+            let stand_in = before.get(&gone).and_then(|(track_id, start)| {
+                let track = sequence.tracks.iter().find(|t| t.id == *track_id)?;
+                let candidate = if self.sorted_non_overlapping {
+                    let idx = track.clips.partition_point(|other| other.end() <= *start);
+                    track.clips[idx..].iter().find(|other| other.id != clip)
+                } else {
+                    track
+                        .clips
+                        .iter()
+                        .find(|other| other.id != clip && other.end() > *start)
+                };
+                candidate
+                    .or_else(|| track.clips.iter().rev().find(|other| other.id != clip))
+                    .map(|other| other.id.clone())
+            });
+            let stand_in = stand_in.filter(|candidate| {
+                let mut ahead = Some(candidate.clone());
+                let mut steps = 0;
+                while let Some(id) = ahead {
+                    if id == clip || steps > max_steps {
+                        return false;
+                    }
+                    steps += 1;
+                    ahead = if let Some(overridden) = overrides.get(&id) {
+                        overridden.clone()
+                    } else {
+                        self.locate_clip(id.as_str())
+                            .filter(|at| at.sequence == s)
+                            .and_then(|at| self.clip(at).follows.clone())
+                    };
+                }
+                true
+            });
+            overrides.insert(clip.clone(), stand_in.clone());
+            changes.push((clip, gone, stand_in));
+        }
+        for (clip, gone, stand_in) in changes {
+            self.notes.push(match &stand_in {
+                Some(other) => format!("`{clip}` follows `{other}` now: `{gone}` is gone"),
+                None => format!("`{clip}` follows nothing now: `{gone}` is gone"),
+            });
+            let at = self.find(&clip);
+            self.set_clip_follows(at, stand_in);
+        }
     }
 
     /// Give each clip whose followed clip is gone another to follow: the clip of the track
@@ -290,7 +479,7 @@ impl Editor<'_> {
                     None => format!("`{clip}` follows nothing now: `{gone}` is gone"),
                 });
                 let at = self.find(&clip);
-                self.project.clip_at_mut(at).follows = stand_in;
+                self.set_clip_follows(at, stand_in);
             }
         }
     }

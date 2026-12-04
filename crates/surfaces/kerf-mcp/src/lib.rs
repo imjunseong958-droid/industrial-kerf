@@ -622,6 +622,8 @@ impl KerfMcpRouter {
 
 const DOCUMENT_URI: &str = "kerf://document";
 const REFERENCE_URI: &str = "kerf://reference";
+const SKILL_URI_PREFIX: &str = "kerf://skill/";
+const MANUAL_URI_PREFIX: &str = "kerf://manual/";
 
 /// Serve the project in `directory` to the MCP client on this process's stdin and stdout,
 /// until it closes stdin. It is what the `kerf-mcp` program does, and what the editor does
@@ -750,23 +752,39 @@ impl McpServer {
                     }),
                 ))
             }
-            "resources/list" => Some(json_rpc_result(
-                id,
-                json!({"resources": [
-                    {"uri": DOCUMENT_URI, "name": "project.kerf", "mimeType": "text/plain",
-                     "description": "The current project document, annotated with each clip's end and source out."},
-                    {"uri": REFERENCE_URI, "name": "Kerf language reference", "mimeType": "text/markdown",
-                     "description": "Edit script grammar and every property, effect, transition, and generator."},
-                ]}),
-            )),
+            "resources/list" => {
+                let mut resources = vec![
+                    json!({"uri": DOCUMENT_URI, "name": "project.kerf", "mimeType": "text/plain",
+                     "description": "The current project document, annotated with each clip's end and source out."}),
+                    json!({"uri": REFERENCE_URI, "name": "Kerf language reference", "mimeType": "text/markdown",
+                     "description": "Complete edit script grammar and every property, effect, transition, and generator."}),
+                ];
+                for skill in self.router.skills() {
+                    resources.push(json!({
+                        "uri": format!("{SKILL_URI_PREFIX}{}", skill.name),
+                        "name": format!("Playbook: {}", skill.name),
+                        "mimeType": "text/markdown",
+                        "description": skill.description,
+                    }));
+                }
+                for topic in harness::manual::TOPICS {
+                    resources.push(json!({
+                        "uri": format!("{MANUAL_URI_PREFIX}{}", topic.name),
+                        "name": format!("Manual: {}", topic.name),
+                        "mimeType": "text/markdown",
+                        "description": topic.summary,
+                    }));
+                }
+                Some(json_rpc_result(id, json!({"resources": resources})))
+            }
             "resources/read" => {
                 let uri = request
                     .get("params")
                     .and_then(|params| params.get("uri"))
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let text = match uri {
-                    DOCUMENT_URI => match self.router.runtime().get_document(true) {
+                let text = if uri == DOCUMENT_URI {
+                    match self.router.runtime().get_document(true) {
                         Ok((_, document)) => document,
                         Err(error) => {
                             return Some(json_rpc_error(
@@ -775,15 +793,33 @@ impl McpServer {
                                 format!("{}: {}", error.code, error.message),
                             ))
                         }
-                    },
-                    REFERENCE_URI => kerf_lang::reference(kerf_model::Catalog::builtin()),
-                    _ => {
+                    }
+                } else if uri == REFERENCE_URI {
+                    kerf_lang::reference(kerf_model::Catalog::builtin())
+                } else if let Some(name) = uri.strip_prefix(SKILL_URI_PREFIX) {
+                    let Some(skill) = kerf_skills::find_skill(self.router.skills(), name) else {
                         return Some(json_rpc_error(
                             id,
                             -32002,
-                            format!("unknown resource {uri}"),
-                        ))
-                    }
+                            format!("unknown skill resource {uri}"),
+                        ));
+                    };
+                    kerf_skills::format_skill(skill)
+                } else if let Some(topic) = uri.strip_prefix(MANUAL_URI_PREFIX) {
+                    let Some((_, body)) = harness::manual::lookup(topic) else {
+                        return Some(json_rpc_error(
+                            id,
+                            -32002,
+                            format!("unknown manual resource {uri}"),
+                        ));
+                    };
+                    body
+                } else {
+                    return Some(json_rpc_error(
+                        id,
+                        -32002,
+                        format!("unknown resource {uri}"),
+                    ));
                 };
                 let mime = if uri == DOCUMENT_URI {
                     "text/plain"

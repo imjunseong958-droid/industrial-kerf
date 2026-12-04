@@ -1811,3 +1811,115 @@ fn kerf_frame_gpu_flag_settles_gpu_on_single_frame() {
         "fresh `kerf frame --gpu` subprocess must settle GPU on frame 0 (report={gpu_report})"
     );
 }
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "end-to-end CLI test runs `kerf run` and `kerf accept` and waits for completion"
+)]
+fn python_sdk_stages_non_destructive_proposals_and_reconciles_live_clips_in_place() {
+    let Some(kerfd) = kerfd() else {
+        eprintln!("skipping: kerfd is not built");
+        return;
+    };
+    let dir = tempfile::TempDir::new().unwrap();
+    let project_kerf = dir.path().join("project.kerf");
+    std::fs::write(
+        &project_kerf,
+        "kerf 1\nproject name=\"UserEdit\"\nsequence s1 rate=24 size=320x180\n  track V1 video\n    clip user_bg gen=solid@1 at=0f dur=48f\n      set color=#112233\n      fx color.basic@1 exposure=0.25\n  track V_title video\n    clip user_title gen=title@1 at=0f dur=24f\n      set text=\"Keep Me\"\n",
+    )
+    .unwrap();
+
+    let script = dir.path().join("stage_e2e.py");
+    std::fs::write(
+        &script,
+        r##"
+import json, os, sys
+from pathlib import Path
+import kerf
+
+proj_dir = Path(sys.argv[1])
+assert os.environ.get("KERFD_BIN"), "kerf run --kerfd must forward KERFD_BIN"
+
+scene = kerf.Scene3D("cube")
+scene.box(size=(0.6, 0.6, 0.6), mat=kerf.Material(color="#e05030"))
+glb_path = proj_dir / "assets" / "cube.glb"
+scene.save(glb_path)
+
+proj = kerf.Project("UserEdit", dir=proj_dir, rate=24, size=(320, 180))
+seq = proj.sequence("s1", rate=24, size=(320, 180))
+cube = seq.mesh("cube1", file="assets/cube.glb", track="V_3d", at="0f", dur="48f", y=0.1, z=2.0)
+cube.fx("color.basic@1", saturation=1.1)
+seq.camera("cam1", at="0f", dur="48f", track="CAM", look_at=cube)
+
+# 1. Dry-run stages nothing.
+dry = proj.stage_proposal(dry_run=True)
+assert dry["ok"] is True and dry["mode"] == "proposal_dry_run"
+
+# 2. Stage v1 proposal.
+p1 = proj.stage_proposal(author="python-sdk")
+assert p1["ok"] is True and p1["mode"] == "proposal"
+assert p1["status"] == "awaiting_review" and p1["author"] == "python-sdk"
+assert p1["version"] == 1 and p1["proposalId"]
+
+# 3. Accept v1 via kerf CLI and confirm untouched user clips survive.
+proj._run_kerf(["--dir", str(proj_dir), "--kerfd", os.environ["KERFD_BIN"], "accept", "--yes"])
+doc_after_v1 = (proj_dir / "project.kerf").read_text(encoding="utf-8")
+assert "clip user_bg" in doc_after_v1 and "exposure=0.25" in doc_after_v1
+assert "clip user_title" in doc_after_v1 and "Keep Me" in doc_after_v1
+assert "clip cube1" in doc_after_v1 and "clip cam1" in doc_after_v1
+
+# 4. Mutate ALREADY-ACCEPTED clip and re-stage -> must reconcile in-place without id.retired or dup fx!
+cube.set(y=0.35)
+cube._node.effects[0] = ("color.basic@1", {"saturation": 1.35})
+p2 = proj.stage_proposal(author="python-sdk")
+assert p2["ok"] is True and p2["version"] == 1
+
+# 5. Revise pending p2 to v2, then accept and validate.
+cube.set(y=0.15)
+p2_v2 = proj.stage_proposal(author="python-sdk", revise=p2["proposalId"])
+assert p2_v2["ok"] is True and p2_v2["version"] == 2 and p2_v2["supersedes"] == p2["proposalId"]
+proj._run_kerf(["--dir", str(proj_dir), "--kerfd", os.environ["KERFD_BIN"], "accept", "--yes"])
+doc_after_v2 = (proj_dir / "project.kerf").read_text(encoding="utf-8")
+assert doc_after_v2.count("clip cube1 ") == 1
+assert doc_after_v2.count("saturation=1.35") == 1
+assert "y=0.15" in doc_after_v2
+assert "clip user_bg" in doc_after_v2 and "Keep Me" in doc_after_v2
+
+# 6. 4D World.stage_proposal() onto existing sequence preserves user V1 via W* tracks.
+world = kerf.World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=proj_dir)
+world.add_scene3d("wprop", scene, pos=(0.2, 0.0, 2.2), height=0.4)
+pw = world.stage_proposal(proj_dir, sequence="s1", author="python-world")
+assert pw["ok"] is True and pw["author"] == "python-world"
+proj._run_kerf(["--dir", str(proj_dir), "--kerfd", os.environ["KERFD_BIN"], "accept", "--yes"])
+final_doc = (proj_dir / "project.kerf").read_text(encoding="utf-8")
+assert "clip user_bg" in final_doc and "clip wprop" in final_doc
+chk = json.loads(proj._run_kerf(["check", str(proj_dir)]).stdout)
+assert chk["ok"] is True, chk
+print(json.dumps({"ok": True, "p1": p1["proposalId"], "p2_v2": p2_v2["proposalId"], "pw": pw["proposalId"]}))
+"##,
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
+        .arg("--dir")
+        .arg(dir.path())
+        .arg("--kerfd")
+        .arg(&kerfd)
+        .args([
+            "run",
+            script.to_str().unwrap(),
+            "--",
+            dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .expect("kerf run executes");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "python proposal bridge E2E failed:\nstdout={stdout}\nstderr={stderr}"
+    );
+    let res: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(res["ok"], true, "res={res}");
+}

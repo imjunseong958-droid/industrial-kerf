@@ -23,7 +23,11 @@ fn no_step(steps: usize, index: usize) -> String {
 impl Editor<'_> {
     pub(super) fn add_media(&mut self, media: &Media) -> Outcome {
         self.claim(&media.id)?;
+        let idx = self.project.media.len();
         self.project.media.push(media.clone());
+        if self.unique_ids {
+            self.media_index.insert(media.id.clone(), idx);
+        }
         Ok(())
     }
 
@@ -79,6 +83,12 @@ impl Editor<'_> {
             ));
         }
         self.project.media.remove(index);
+        if self.unique_ids {
+            self.media_index.remove(media);
+            for (i, other) in self.project.media.iter().enumerate().skip(index) {
+                self.media_index.insert(other.id.clone(), i);
+            }
+        }
         self.step_removed_ids.push(media.clone());
         // What was lined up with it is lined up with nothing, as a child of a deleted clip is let
         // go.
