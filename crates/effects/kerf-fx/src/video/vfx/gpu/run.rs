@@ -692,7 +692,7 @@ fn auto_correct(
         (w.div_ceil(16), h.div_ceil(16), 1),
     );
 
-    // 3. Single-thread CDF percentile clip into `params_buf[0..9]`.
+    // 3. Wave64-parallel CDF percentile clip into `params_buf[0..9]`.
     let g0_solve = stage.hist_g0(
         frame,
         &hist_u_bytes(

@@ -667,3 +667,109 @@ fn workgroup_shared_memory_barriers_atomics_and_private_globals_run_on_opencl() 
         }
     }
 }
+
+#[test]
+fn pinned_upload_ring_wraparound_strided_textures_and_pooled_readback_preserve_bytes() {
+    let Some((device, queue)) = kerf_gpu_cl::open(false) else {
+        eprintln!("no OpenCL device: skipping pinned ring DMA test");
+        return;
+    };
+    use wgpu::BufferUsages as Buf;
+    use wgpu::TextureUsages as Tex;
+
+    // Upload > 64 MiB (9 * 9 MiB = 81 MiB) of strided textures so the pinned upload ring wraps
+    // multiple times across multi-chunk non-blocking DMA transfers, while exercising pooled
+    // write-back `CL_MEM_USE_HOST_PTR` readbacks across both reused and freshly-created buffers.
+    let (w, h) = (1536u32, 1536u32); // 1536 * 4 = 6144 bytes/row (256-byte aligned), 9 MiB tight
+    let tight_row = (w * 4) as usize;
+    let src_stride = tight_row + 128; // strided host rows (like FFmpeg AVFrame)
+    let tight_bytes = tight_row * h as usize;
+
+    let mut host = vec![0u8; src_stride * h as usize];
+    for round in 0..9u8 {
+        let tag = round.wrapping_mul(37).wrapping_add(11);
+        for y in 0..h as usize {
+            let row = &mut host[y * src_stride..y * src_stride + tight_row];
+            let marker = tag.wrapping_add((y & 0xFF) as u8);
+            row.fill(marker);
+            row[0] = round;
+            row[tight_row - 1] = marker ^ 0xA5;
+        }
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: Tex::COPY_DST | Tex::COPY_SRC,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            tex.as_image_copy(),
+            &host,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(src_stride as u32),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        // Fresh staging buffer each round exercises `ReadPool` recycling across `Buffer` drops.
+        let back = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: tight_bytes as u64,
+            usage: Buf::COPY_DST | Buf::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &back,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(tight_row as u32),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let sub = queue.submit([enc.finish()]);
+        let slice = back.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(sub),
+                timeout: None,
+            })
+            .expect("poll");
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        assert_eq!(data.len(), tight_bytes);
+        for y in [0usize, 1, 767, h as usize - 1] {
+            let marker = tag.wrapping_add((y & 0xFF) as u8);
+            let row = &data[y * tight_row..(y + 1) * tight_row];
+            assert_eq!(row[0], round, "round {round} row {y} head");
+            assert_eq!(row[tight_row / 2], marker, "round {round} row {y} mid");
+            assert_eq!(row[tight_row - 1], marker ^ 0xA5, "round {round} row {y} tail");
+        }
+        drop(data);
+        back.unmap();
+    }
+}

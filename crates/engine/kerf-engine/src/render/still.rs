@@ -313,6 +313,19 @@ fn tile_contact_sheet(tiles: &[Frame]) -> (Frame, u32, u32) {
     )
 }
 
+fn frame_accel(options: &FrameOptions, multi_sheet: bool) -> kerf_compose::Accel {
+    if options.gpu {
+        // Explicit `--gpu` settles GPU initialization synchronously so a single-frame invocation
+        // actually draws on the GPU rather than falling back to the CPU during `Accel::Auto`
+        // background warmup.
+        kerf_compose::Accel::Settled
+    } else if options.frames > 1 || multi_sheet {
+        kerf_compose::Accel::Auto
+    } else {
+        kerf_compose::Accel::Never
+    }
+}
+
 /// Draw `options.frames` frames starting at `options.at` (seconds or `<n>f`), or tile multiple
 /// frames into a contact sheet when `--at` is comma-separated or `options.sheet` is set, write
 /// the output PNG to `options.out`, and return timing and diagnostic metrics as JSON.
@@ -340,16 +353,13 @@ pub fn render_frame_png(project: &Project, options: &FrameOptions) -> Result<ser
             pass: options.pass,
             matte: options.matte.clone(),
             hard_edges,
-            accel: if options.gpu || options.frames > 1 || multi_sheet {
-                kerf_compose::Accel::Auto
-            } else {
-                kerf_compose::Accel::Never
-            },
+            accel: frame_accel(options, multi_sheet),
             ..Default::default()
         },
     )?;
     let rate = compositor.rate();
     let ms = |value: f64| (value * 10.0).round() / 10.0;
+    const GPU_MIN_PIXELS: u64 = 640 * 360;
 
     if multi_sheet {
         let sample_frames: Vec<i64> = if tokens.len() > 1 {
@@ -371,11 +381,19 @@ pub fn render_frame_png(project: &Project, options: &FrameOptions) -> Result<ser
         let started_all = std::time::Instant::now();
         let mut tiles = Vec::with_capacity(sample_frames.len());
         let mut times = Vec::with_capacity(sample_frames.len());
+        let mut any_on_gpu = false;
         for &idx in &sample_frames {
+            let at = rate.time_of(idx);
+            let on_gpu = compositor.draws_on_gpu(at, options.scale);
             let started = std::time::Instant::now();
-            tiles.push(compositor.frame(rate.time_of(idx), options.scale));
+            let tile = compositor.frame(at, options.scale);
             times.push(started.elapsed().as_secs_f64() * 1000.0);
+            if on_gpu && u64::from(tile.width) * u64::from(tile.height) >= GPU_MIN_PIXELS {
+                any_on_gpu = true;
+            }
+            tiles.push(tile);
         }
+        let used_gpu = any_on_gpu;
         let (sheet, cols, rows) = tile_contact_sheet(&tiles);
         if let Some(parent) = options.out.parent()
             && !parent.as_os_str().is_empty()
@@ -387,6 +405,7 @@ pub fn render_frame_png(project: &Project, options: &FrameOptions) -> Result<ser
         return Ok(serde_json::json!({
             "out": options.out,
             "pass": options.pass.name(),
+            "gpu": used_gpu,
             "sheet_count": sample_frames.len(),
             "frames": sample_frames,
             "cols": cols,
@@ -403,12 +422,20 @@ pub fn render_frame_png(project: &Project, options: &FrameOptions) -> Result<ser
     let first = parse_at_token(tokens[0], rate)?;
     let mut times = Vec::new();
     let mut frame = None;
+    let mut any_on_gpu = false;
     for index in first..first + i64::from(options.frames.max(1)) {
+        let at = rate.time_of(index);
+        let on_gpu = compositor.draws_on_gpu(at, options.scale);
         let started = std::time::Instant::now();
-        frame = Some(compositor.frame(rate.time_of(index), options.scale));
+        let drawn = compositor.frame(at, options.scale);
         times.push(started.elapsed().as_secs_f64() * 1000.0);
+        if on_gpu && u64::from(drawn.width) * u64::from(drawn.height) >= GPU_MIN_PIXELS {
+            any_on_gpu = true;
+        }
+        frame = Some(drawn);
     }
     let frame = frame.expect("the loop draws `options.frames.max(1)` frames, so at least one");
+    let used_gpu = any_on_gpu;
     if let Some(parent) = options.out.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -419,6 +446,7 @@ pub fn render_frame_png(project: &Project, options: &FrameOptions) -> Result<ser
     Ok(serde_json::json!({
         "out": options.out,
         "pass": options.pass.name(),
+        "gpu": used_gpu,
         "frame": first + times.len() as i64 - 1,
         "width": frame.width,
         "height": frame.height,
@@ -1358,5 +1386,96 @@ mod tests {
         );
         // Synthetic mesh-only project without media yields None for clean BG projection.
         assert!(project_clean_bg_without_3d(&project, "s1").is_none());
+    }
+
+    #[test]
+    fn frame_accel_selects_settled_for_explicit_gpu_across_all_modes() {
+        for gpu in [false, true] {
+            for frames in [1u32, 4] {
+                for multi_sheet in [false, true] {
+                    let opts = FrameOptions {
+                        sequence: None,
+                        at: "0f".to_owned(),
+                        scale: 1.0,
+                        captions: false,
+                        frames,
+                        sheet: multi_sheet.then_some(4),
+                        pass: kerf_model::Pass::Picture,
+                        matte: Vec::new(),
+                        gpu,
+                        out: std::path::PathBuf::from("out.png"),
+                    };
+                    let expected = if gpu {
+                        kerf_compose::Accel::Settled
+                    } else if frames > 1 || multi_sheet {
+                        kerf_compose::Accel::Auto
+                    } else {
+                        kerf_compose::Accel::Never
+                    };
+                    assert_eq!(
+                        frame_accel(&opts, multi_sheet),
+                        expected,
+                        "gpu={gpu} frames={frames} multi_sheet={multi_sheet}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn render_frame_png_explicit_gpu_settles_first_frame_on_gpu() {
+        let doc = concat!(
+            "kerf 1\n",
+            "project name=\"frame_gpu\"\n",
+            "sequence s1 rate=24 size=640x360 audio=48000\n",
+            "  track V1 video\n",
+            "    clip c1 gen=solid@1 at=0f dur=24f\n",
+            "      set color=#336699\n",
+        );
+        let project = kerf_lang::parse_document(doc, Catalog::builtin())
+            .expect("valid doc")
+            .project;
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let cpu_report = render_frame_png(
+            &project,
+            &FrameOptions {
+                sequence: None,
+                at: "0f".to_owned(),
+                scale: 1.0,
+                captions: false,
+                frames: 1,
+                sheet: None,
+                pass: kerf_model::Pass::Picture,
+                matte: Vec::new(),
+                gpu: false,
+                out: dir.path().join("cpu.png"),
+            },
+        )
+        .expect("cpu frame");
+        assert_eq!(cpu_report["gpu"], false);
+
+        let gpu_report = render_frame_png(
+            &project,
+            &FrameOptions {
+                sequence: None,
+                at: "0f".to_owned(),
+                scale: 1.0,
+                captions: false,
+                frames: 1,
+                sheet: None,
+                pass: kerf_model::Pass::Picture,
+                matte: Vec::new(),
+                gpu: true,
+                out: dir.path().join("gpu.png"),
+            },
+        )
+        .expect("gpu frame");
+        let settled = drawer_settled(&project, None).expect("settled");
+        let has_gpu = settled.draws_on_gpu(settled.rate().time_of(0), 1.0);
+        assert_eq!(
+            gpu_report["gpu"], has_gpu,
+            "explicit --gpu single frame must run on GPU when a GPU is available"
+        );
     }
 }
