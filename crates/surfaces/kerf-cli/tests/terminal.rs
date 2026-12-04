@@ -1408,49 +1408,59 @@ fn kerf_run_executes_python_sdk_pbr_scene_and_video_relief_mold() {
     let mold_glb = dir.path().join("mold.glb");
     std::fs::write(
         &script,
-        format!(
-            r##"import json, sys
-import numpy as np
+        r##"import json, os, sys
 import kerf
 
 out_png = sys.argv[1]
 mold_glb = sys.argv[2]
+proj_dir = sys.argv[3]
 
-# 1. Build procedural PBR .glb with wood plank texture, chrome sphere, and emissive neon strip.
+try:
+    import numpy as np
+    from PIL import Image  # noqa: F401
+    has_vision_deps = True
+except ImportError:
+    has_vision_deps = False
+
+# 1. Build procedural PBR .glb (pure Python stdlib + optional procedural wood texture).
 scene = kerf.Scene3D("demo")
-wood = kerf.Material(color="#ffffff", roughness=0.32, metallic=0.0, texture=kerf.tex_wood(128, 128, planks=6))
+floor_tex = kerf.tex_wood(128, 128, planks=6) if has_vision_deps else None
+floor_mat = kerf.Material(color="#c99254" if floor_tex is None else "#ffffff", roughness=0.32, metallic=0.0, texture=floor_tex)
 chrome = kerf.Material(color="#d8e4f0", roughness=0.12, metallic=0.95)
 neon = kerf.Material(color="#101018", roughness=0.5, emissive="#00f0ff", emissive_strength=2.0)
-scene.plane(width=3.0, depth=3.0, pos=(0.0, -0.5, 0.0), mat=wood, name="floor")
+scene.plane(width=3.0, depth=3.0, pos=(0.0, -0.5, 0.0), mat=floor_mat, name="floor")
 scene.sphere(radius=0.35, pos=(0.0, -0.15, 0.0), mat=chrome, name="ball")
-scene.box(size=(1.6, 0.08, 0.08), pos=(0.0, 0.55, -0.4), mat=neon, name="bar")
-glb_path = scene.save("{}/scene.glb")
+scene.beveled_box(size=(1.6, 0.08, 0.08), bevel=0.015, pos=(0.0, 0.55, -0.4), mat=neon, name="bar")
+glb_path = scene.save(os.path.join(proj_dir, "scene.glb"))
 
-# 2. Build a 1:1 textured 3D relief mold from a synthetic frame + circular mask.
-h, w = 64, 64
-frame = np.zeros((h, w, 3), dtype=np.uint8)
-yy, xx = np.ogrid[:h, :w]
-mask = (xx - 32) ** 2 + (yy - 32) ** 2 <= 22 ** 2
-frame[mask] = [230, 80, 120]
-mold_info = kerf.mold_frame_to_glb(frame, mold_glb, mask=mask, grid_w=16, grid_h=16, unlit=True)
-assert mold_info["triangles"] > 20
+# 2. When numpy+PIL are available, also test 1:1 textured 3D relief molding via exact EDT.
+mold_tris = 0
+if has_vision_deps:
+    h, w = 64, 64
+    frame = np.zeros((h, w, 3), dtype=np.uint8)
+    yy, xx = np.ogrid[:h, :w]
+    mask = (xx - 32) ** 2 + (yy - 32) ** 2 <= 22 ** 2
+    frame[mask] = [230, 80, 120]
+    mold_info = kerf.mold_frame_to_glb(frame, mold_glb, mask=mask, grid_w=16, grid_h=16, unlit=True)
+    mold_tris = mold_info["triangles"]
+    assert mold_tris > 20
 
-# 3. Compile canonical .kerf project, check, and render a frame via kerf CLI.
-proj = kerf.Project("PySdkTest", dir="{}", rate=24, size=(320, 180))
+# 3. Compile canonical .kerf project (including transition & light rig), check, and render.
+proj = kerf.Project("PySdkTest", dir=proj_dir, rate=24, size=(320, 180))
 seq = proj.sequence("main")
-seq.shape("bg", width=2.2, height=1.1, fill="#161b2a", track="V1", dur="24f")
+bg1 = seq.shape("bg1", width=2.2, height=1.1, fill="#161b2a", track="V1", at="0f", dur="12f")
+bg2 = seq.shape("bg2", width=2.2, height=1.1, fill="#1e2438", track="V1", at="12f", dur="12f")
+seq.transition(bg1, bg2, fx="dissolve@1", dur="6f")
 hero = seq.mesh("hero", file=glb_path, height=1.2, z=1.4, track="V2", dur="24f")
-seq.mesh("mold", file=mold_glb, height=0.5, x=0.35, z=1.0, track="V3", dur="24f")
+if has_vision_deps:
+    seq.mesh("mold", file=mold_glb, height=0.5, x=0.35, z=1.0, track="V3", dur="24f")
 seq.camera("cam", look_at=hero, framing="full", headroom=0.10, fov=40, dur="24f")
 seq.light_rig("studio", dur="24f")
 chk = proj.check()
 assert chk["ok"] is True, chk
 proj.frame(out_png, at="0f")
-print(json.dumps({{"ok": True, "mold_tris": mold_info["triangles"]}}))
+print(json.dumps({"ok": True, "has_vision_deps": has_vision_deps, "mold_tris": mold_tris}))
 "##,
-            dir.path().display(),
-            dir.path().display()
-        ),
     )
     .unwrap();
 
@@ -1460,10 +1470,13 @@ print(json.dumps({{"ok": True, "mold_tris": mold_info["triangles"]}}))
         "--",
         out_png.to_str().unwrap(),
         mold_glb.to_str().unwrap(),
+        dir.path().to_str().unwrap(),
     ]);
     assert!(ok, "kerf run failed: stdout={stdout} stderr={stderr}");
     assert!(out_png.is_file(), "expected rendered PNG at {out_png:?}");
-    assert!(mold_glb.is_file(), "expected mold GLB at {mold_glb:?}");
     let res: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(res["ok"], true);
+    if res["has_vision_deps"] == true {
+        assert!(mold_glb.is_file(), "expected mold GLB at {mold_glb:?}");
+    }
 }
