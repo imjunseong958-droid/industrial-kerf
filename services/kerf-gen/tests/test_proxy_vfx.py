@@ -1223,6 +1223,206 @@ class ProxyVfxTest(unittest.TestCase):
                 httpd.worker.stopping.set()
                 httpd.server_close()
 
+    def test_driveblox_instance_memory_causal_id_routing_and_http_crud(self):
+        try:
+            import numpy as np
+            from PIL import Image
+        except ImportError:
+            self.skipTest("numpy/PIL not installed in this Python")
+
+        import base64
+        import io
+        import threading
+        import urllib.error
+        import urllib.request
+        from kerf_gen import keys as keys_mod, server
+        from kerf_gen.models import wan_vace
+
+        # 1) Nearest-neighbor ID purity + Wan2.1 causal-VAE alignment + reference-slice lock.
+        #    Frame 0 has red on left half; frames 1..4 have blue on left half (hard cut at frame 1).
+        f0 = np.zeros((32, 64, 3), dtype=np.uint8)
+        f0[:, :32] = (224, 64, 64)   # #e04040
+        f0[:, 32:] = (64, 224, 64)   # #40e040
+        f1 = np.zeros((32, 64, 3), dtype=np.uint8)
+        f1[:, :32] = (64, 64, 224)   # #4040e0
+        f1[:, 32:] = (64, 224, 64)
+        ids_9 = [Image.fromarray(f0, mode="RGB")] + [Image.fromarray(f1, mode="RGB")] * 8
+        lam_field = wan_vace.build_id_lambda_field(
+            ids_9,
+            "#e04040=0.90,#4040e0=0.25,#904090=0.55",
+            default_lambda=0.0,
+            t_lat=4,       # 1 ref + 3 video slices (frames 0, 1..4, 5..8)
+            h_lat=8,
+            w_lat=16,
+            num_refs=1,
+        )
+        # Ref slice 0 is strictly locked at 1.0.
+        self.assertTrue(np.allclose(lam_field[0, 0, 0], 1.0))
+        # Video slice 0 (index 1) maps to frame 0 (#e04040 -> 0.90 on left half, 0.0 on right half).
+        self.assertTrue(np.allclose(lam_field[0, 0, 1, :, :8], 0.90))
+        self.assertTrue(np.allclose(lam_field[0, 0, 1, :, 8:], 0.0))
+        # Video slice 1 (index 2) maps to frames 1..4 (#4040e0 -> 0.25 on left half) with ZERO edge bleed to #904090!
+        self.assertTrue(np.allclose(lam_field[0, 0, 2, :, :8], 0.25))
+        self.assertFalse(np.any(np.isclose(lam_field, 0.55)))
+
+        # 2) DriveBlox InstanceMemoryBank: best-view retention + white-flash immunity.
+        bank = wan_vace.InstanceMemoryBank(max_banks=4, max_instances_per_bank=8, grid_k=4)
+        hero_im = Image.new("RGB", (64, 64), (180, 60, 90))
+        small_im = Image.new("RGB", (32, 32), (30, 180, 60))
+        flash_im = Image.new("RGB", (96, 96), (252, 252, 252))
+        r1 = bank.register("jjk", "yuji", id_rgb=(220, 60, 80), image=hero_im, area_px=1200)
+        self.assertTrue(r1["updated"])
+        r_small = bank.register("jjk", "yuji", id_rgb=(220, 60, 80), image=small_im, area_px=400)
+        self.assertFalse(r_small["updated"])
+        r_flash = bank.register("jjk", "yuji", id_rgb=(220, 60, 80), image=flash_im, area_px=9000)
+        self.assertFalse(r_flash["updated"])
+        self.assertEqual(r_flash.get("rejected"), "flash")
+        r_better = bank.register("jjk", "yuji", id_rgb=(220, 60, 80), image=small_im, area_px=2400)
+        self.assertTrue(r_better["updated"])
+
+        # 3) Harvest across shot with white flash + route spatially across a hard cut with high compression.
+        bank.clear()
+        rng = np.random.default_rng(42)
+        c_dim, t_vid, h_lat, w_lat = 16, 3, 24, 40
+        lat_shot1 = np.zeros((1, c_dim, 1 + t_vid, h_lat, w_lat), dtype=np.float32)
+        proto_a = rng.normal(1.5, 0.2, size=(c_dim, 1, 1, 1)).astype(np.float32)
+        proto_b = rng.normal(-1.5, 0.2, size=(c_dim, 1, 1, 1)).astype(np.float32)
+        lat_shot1[:, :, 1:, 4:20, 4:18] = proto_a
+        lat_shot1[:, :, 1:, 4:20, 22:36] = proto_b
+
+        ids_shot1 = []
+        rgb_shot1 = []
+        for fi in range(9):
+            id_a = np.zeros((96, 160, 3), dtype=np.uint8)
+            id_a[16:80, 16:72] = (220, 60, 80)   # Instance A on left
+            id_a[16:80, 88:144] = (50, 180, 230) # Instance B on right
+            ids_shot1.append(Image.fromarray(id_a, mode="RGB"))
+            if fi == 4:
+                # White flash frame in the middle of the shot (must be skipped!)
+                rgb_shot1.append(np.full((96, 160, 3), 252, dtype=np.uint8))
+            else:
+                rgb = np.zeros((96, 160, 3), dtype=np.uint8)
+                rgb[16:80, 16:72] = (200, 90, 110)
+                rgb[16:80, 88:144] = (60, 150, 210)
+                rgb_shot1.append(rgb)
+
+        hv = bank.harvest_from_frames("cut_bank", ids_shot1, rgb_shot1, latents=lat_shot1, num_refs=1)
+        self.assertEqual(hv["harvested"], 2)
+        self.assertEqual(hv["skipped_flashes"], 1)
+
+        # Shot 2 after a hard cut: Instance A jumps to right side, Instance B disappears!
+        ids_shot2 = []
+        for _ in range(17):
+            id_b = np.zeros((96, 160, 3), dtype=np.uint8)
+            id_b[24:72, 100:148] = (220, 60, 80)  # Instance A moved to right!
+            ids_shot2.append(Image.fromarray(id_b, mode="RGB"))
+        mem_lat, mem_mask, mstats = bank.route_memory_field(
+            "cut_bank", ids_shot2, target_shape=(1, c_dim, 6, h_lat, w_lat), num_refs=1
+        )
+        self.assertEqual(len(mstats["matched_instances"]), 1)
+        # Ref slice untouched; routed right-side region matches stored Instance A prototype!
+        self.assertEqual(float(mem_mask[:, :, 0].sum()), 0.0)
+        self.assertGreater(float(mem_mask[:, :, 1:, 6:18, 25:37].mean()), 0.95)
+        self.assertEqual(float(mem_mask[:, :, 1:, :, :20].sum()), 0.0)
+        routed_mean = mem_lat[0, :, 1, 10, 30]
+        self.assertLess(float(np.max(np.abs(routed_mean - proto_a[:, 0, 0, 0]))), 1e-4)
+        # Compact instance bank (32 tokens) vs 5 * 24 * 40 = 4800 frame KV tokens => 150x compression!
+        self.assertGreater(mstats["compression_ratio"], 100.0)
+
+        # 4) Authenticated HTTP CRUD: POST /v1/memory/<bank>, GET, 401 guard, DELETE.
+        wan_vace._instance_memory.clear()
+        buf = io.BytesIO()
+        hero_im.save(buf, format="PNG")
+        b64_png = base64.b64encode(buf.getvalue()).decode("ascii")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with tempfile.TemporaryDirectory() as tmp:
+            token = keys_mod.add(tmp, "mem-test")
+            httpd = server.make_server(tmp, "127.0.0.1:0", {"wan-vace": wan_vace})
+            port = httpd.server_address[1]
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base_url = f"http://127.0.0.1:{port}"
+                # Unauthenticated DELETE must be refused (401).
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    opener.open(urllib.request.Request(f"{base_url}/v1/memory/jjk", method="DELETE"), timeout=10)
+                self.assertEqual(ctx.exception.code, 401)
+
+                # POST registers instance.
+                post_req = urllib.request.Request(
+                    f"{base_url}/v1/memory/jjk",
+                    data=json.dumps(
+                        {"clip_id": "sukuna", "id_rgb": [210, 50, 70], "image_b64": b64_png, "area_px": 1800}
+                    ).encode("utf-8"),
+                    headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(post_req, timeout=10) as resp:
+                    self.assertEqual(resp.status, 201)
+                    created = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(created["instance"]["clip_id"], "sukuna")
+
+                # GET lists bank.
+                get_req = urllib.request.Request(
+                    f"{base_url}/v1/memory/jjk", headers={"Authorization": f"Bearer {token}"}
+                )
+                with opener.open(get_req, timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+                    listed = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(listed["count"], 1)
+
+                # POST with malformed latent_proto (scalar / NaN) must be refused (400).
+                for bad_proto in (1.0, [1.0, 2.0], [[[float("nan")]]]):
+                    bad_req = urllib.request.Request(
+                        f"{base_url}/v1/memory/jjk",
+                        data=json.dumps(
+                            {"clip_id": "bad", "id_rgb": [50, 90, 200], "latent_proto": bad_proto}
+                        ).encode("utf-8"),
+                        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as bad_ctx:
+                        opener.open(bad_req, timeout=10)
+                    self.assertEqual(bad_ctx.exception.code, 400)
+
+                # Fail-closed white-flash rejection even on brand-new instance, and H.264 RGB jitter clustering.
+                bank_local = wan_vace.InstanceMemoryBank()
+                white_crop = Image.new("RGB", (32, 32), (254, 254, 254))
+                rej = bank_local.register("flash_bank", "new_hero", id_rgb=(200, 60, 80), image=white_crop)
+                self.assertEqual(rej.get("rejected"), "flash")
+                self.assertIsNone(bank_local.get_bank("flash_bank"))
+
+                clean_rgb = np.full((32, 32, 3), 120, dtype=np.uint8)
+                jitter_ids = np.zeros((32, 32, 3), dtype=np.uint8)
+                jitter_ids[4:20, 4:16] = [200, 60, 80]
+                jitter_ids[4:20, 16:28] = [203, 58, 82]  # H.264 YUV jitter (L_inf = 3 <= 6)
+                bank_local.register("jitter_bank", "yuji", id_rgb=(200, 60, 80), image=Image.fromarray(clean_rgb), area_px=100)
+                bank_local.harvest_from_frames(
+                    "jitter_bank",
+                    ids_frames=[Image.fromarray(jitter_ids, mode="RGB")],
+                    rgb_frames=[clean_rgb],
+                )
+                jinfo = bank_local.get_bank("jitter_bank")
+                self.assertEqual(jinfo["count"], 1, "H.264 RGB jitter must cluster into existing instance")
+                self.assertEqual(jinfo["instances"][0]["clip_id"], "yuji", "harvest must preserve custom clip_id")
+
+                # DELETE removes bank; subsequent GET returns 404.
+                del_req = urllib.request.Request(
+                    f"{base_url}/v1/memory/jjk",
+                    headers={"Authorization": f"Bearer {token}"},
+                    method="DELETE",
+                )
+                with opener.open(del_req, timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+                with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                    opener.open(get_req, timeout=10)
+                self.assertEqual(ctx2.exception.code, 404)
+            finally:
+                httpd.shutdown()
+                httpd.worker.stopping.set()
+                httpd.server_close()
+                wan_vace._instance_memory.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

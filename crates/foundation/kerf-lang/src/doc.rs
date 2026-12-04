@@ -594,25 +594,8 @@ impl Parser<'_> {
         let catalog = self.catalog;
         let clip = &mut self.project.sequences[s].tracks[t].clips[c];
         let rest = fields.rest();
-        // Pre-scan `fill_cell` on this line (or already on the clip, else catalog default 0.1) so
-        // explicit cell-relative units like `fill_line=0.28cell` resolve regardless of order.
-        let line_cell = rest
-            .iter()
-            .find(|(k, _)| *k == "fill_cell")
-            .and_then(|(_, a)| match &a.value {
-                crate::lex::Atom::Word(w) | crate::lex::Atom::Str(w) => w.parse::<f64>().ok(),
-                _ => None,
-            })
-            .or_else(|| match &clip.content {
-                Content::Generator { params, .. } => {
-                    params.get("fill_cell").and_then(|p| match p {
-                        Param::Static(Value::Number(n)) => Some(*n),
-                        _ => None,
-                    })
-                }
-                _ => None,
-            })
-            .unwrap_or(0.1);
+        let existing_cell = existing_clip_fill_cell(clip);
+        let line_cell = resolve_line_cell(&rest, existing_cell);
         for (name, arg) in rest {
             let domain = domain.ok_or_else(|| fields.error(arg, "captions carry no properties"))?;
             let (def, target) = match catalog.prop(domain, name) {
@@ -644,20 +627,8 @@ impl Parser<'_> {
                     }
                 },
             };
-            let param = if name == "fill_line" {
-                parse_cell_relative_param(&arg.value, line_cell)
-                    .transpose()
-                    .map_err(|m| fields.error(arg, m))?
-                    .map_or_else(
-                        || {
-                            crate::text::parse_param(&arg.value, def, rate)
-                                .map_err(|m| fields.error(arg, m))
-                        },
-                        Ok,
-                    )?
-            } else {
-                crate::text::parse_param(&arg.value, def, rate).map_err(|m| fields.error(arg, m))?
-            };
+            let param = parse_param_with_cell(name, &arg.value, def, rate, line_cell)
+                .map_err(|m| fields.error(arg, m))?;
             target.insert(name.to_owned(), param);
         }
         fields.finish(1)
@@ -873,12 +844,48 @@ fn parse_params(
     Ok(params)
 }
 
+pub(crate) fn existing_clip_fill_cell(clip: &Clip) -> Option<f64> {
+    match &clip.content {
+        Content::Generator { params, .. } => params.get("fill_cell").and_then(|p| match p {
+            Param::Static(Value::Number(n)) => Some(*n),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
+/// Resolve the active `fill_cell` for a line: explicit `fill_cell=` on the same line wins,
+/// falling back to `existing` on the clip and then the catalog default (`0.1`).
+pub(crate) fn resolve_line_cell(rest: &[(&str, &crate::lex::Arg)], existing: Option<f64>) -> f64 {
+    rest.iter()
+        .find(|(k, _)| *k == "fill_cell")
+        .and_then(|(_, a)| match &a.value {
+            crate::lex::Atom::Word(w) | crate::lex::Atom::Str(w) => w.parse::<f64>().ok(),
+            _ => None,
+        })
+        .or(existing)
+        .unwrap_or(0.1)
+}
+
+/// Parse a clip/generator property value, supporting `0.28cell`/`28%cell` on `fill_line`.
+pub(crate) fn parse_param_with_cell(
+    name: &str,
+    atom: &crate::lex::Atom,
+    def: &ParamDef,
+    rate: Rate,
+    line_cell: f64,
+) -> Result<Param, String> {
+    if name == "fill_line"
+        && let Some(res) = parse_cell_relative_param(atom, line_cell)
+    {
+        return res;
+    }
+    crate::text::parse_param(atom, def, rate)
+}
+
 /// Parse an explicit cell-relative unit value such as `0.28cell` or `28%cell` into frame-height
 /// units using `cell` (`fill_cell`). Returns `None` if `atom` is not cell-unit suffixed.
-pub(crate) fn parse_cell_relative_param(
-    atom: &crate::lex::Atom,
-    cell: f64,
-) -> Option<Result<Param, String>> {
+fn parse_cell_relative_param(atom: &crate::lex::Atom, cell: f64) -> Option<Result<Param, String>> {
     let raw = match atom {
         crate::lex::Atom::Word(w) | crate::lex::Atom::Str(w) => w.trim(),
         _ => return None,

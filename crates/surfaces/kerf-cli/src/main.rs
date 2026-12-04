@@ -248,6 +248,8 @@ enum Command {
     Catalog(direct::CatalogArgs),
     /// Compile a procedural 3D / Smooth-CSG SDF / rigged humanoid JSON spec directly to `.glb`. No daemon needed.
     Synth(direct::SynthArgs),
+    /// Execute a standard Python authoring script with the `kerf` SDK (`python/kerf`) on `PYTHONPATH`.
+    Run(direct::RunArgs),
     /// Inspect or clear Kerf's disk frame and section render caches.
     Cache {
         #[command(subcommand)]
@@ -480,6 +482,7 @@ fn run() -> Result<()> {
         }
         Some(Command::Catalog(catalog)) => return direct::run_catalog(catalog),
         Some(Command::Synth(synth)) => return direct::run_synth(synth, requested.as_deref()),
+        Some(Command::Run(run_args)) => return direct::run_python(run_args, requested.as_deref()),
         Some(Command::Cache {
             action: CacheAction::Clean,
         }) => return direct::run_cache_clean(),

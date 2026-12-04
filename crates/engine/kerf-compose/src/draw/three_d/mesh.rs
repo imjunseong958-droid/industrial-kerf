@@ -71,8 +71,58 @@ struct Part {
     color: [f32; 3],
     /// The picture laid over it: which of its file's, and what it does past its edges.
     texture: Option<(usize, [Wrap; 2])>,
-    /// Whether it is drawn in its own colors, with no light.
-    own: bool,
+    /// Whether it carries per-vertex colors and/or a baseColor texture.
+    has_albedo: bool,
+    /// Explicit glTF `metallicFactor`, if authored.
+    metallic: Option<f32>,
+    /// Explicit glTF `roughnessFactor`, if authored.
+    roughness: Option<f32>,
+    /// Explicit glTF `emissiveFactor` RGB in linear light, if non-zero.
+    emissive: Option<[f32; 3]>,
+    /// Explicit glTF `doubleSided` (`Some(false)` enables back-face culling).
+    double_sided: Option<bool>,
+    /// `true` when glTF `KHR_materials_unlit` is present.
+    unlit_ext: bool,
+}
+
+impl Part {
+    #[inline]
+    fn has_part_override(&self) -> bool {
+        self.metallic.is_some() || self.roughness.is_some() || self.emissive.is_some()
+    }
+
+    /// Backward-compatible unlit rule:
+    /// - `KHR_materials_unlit` is always unlit (1:1 video relief molds / baked scans).
+    /// - Legacy textured/vertex-colored glTFs with NO explicit PBR factors on a legacy clip remain
+    ///   unlit (preserving baked scans and existing tests).
+    /// - Any glTF authoring `metallicFactor`/`roughnessFactor`/`emissiveFactor` or any clip with
+    ///   explicit PBR/cel props shades through Cook–Torrance GGX PBR.
+    #[inline]
+    fn is_unlit(&self, clip_mat: Material) -> bool {
+        self.unlit_ext || (self.has_albedo && !self.has_part_override() && clip_mat.is_legacy())
+    }
+
+    /// Resolve final per-part PBR material combining glTF factors with clip-level overrides.
+    #[inline]
+    fn resolved_material(&self, clip_mat: Material) -> PartMaterial {
+        let roughness = if clip_mat.roughness < 0.9999 {
+            clip_mat.roughness
+        } else {
+            self.roughness.unwrap_or(1.0)
+        };
+        let metallic = if clip_mat.metallic > 0.0001 {
+            clip_mat.metallic
+        } else {
+            self.metallic.unwrap_or(0.0)
+        };
+        PartMaterial {
+            roughness,
+            metallic,
+            clip_emissive: clip_mat.emissive,
+            cel_bands: clip_mat.cel_bands,
+            emissive_rgb: self.emissive.unwrap_or([0.0; 3]),
+        }
+    }
 }
 
 /// What a mesh is drawn as.
@@ -122,7 +172,12 @@ impl Mesh {
             end: self.triangles.len(),
             color,
             texture: None,
-            own: false,
+            has_albedo: false,
+            metallic: None,
+            roughness: None,
+            emissive: None,
+            double_sided: None,
+            unlit_ext: false,
         });
         self
     }
@@ -514,7 +569,12 @@ impl Mesh {
                             color
                         }),
                     texture: part.texture,
-                    own: part.texture.is_some() || part.colored,
+                    has_albedo: part.texture.is_some() || part.colored,
+                    metallic: part.metallic,
+                    roughness: part.roughness,
+                    emissive: part.emissive,
+                    double_sided: part.double_sided,
+                    unlit_ext: part.unlit,
                 })
                 .collect(),
             file: Some(read.clone()),
@@ -581,9 +641,13 @@ impl Mesh {
             .map_or(self.triangles.as_slice(), |file| file.triangles.as_slice())
     }
 
-    fn part_of(&self, triangle: usize) -> Option<&Part> {
+    fn part_index_of(&self, triangle: usize) -> Option<usize> {
         let part = self.parts.partition_point(|part| part.end <= triangle);
-        self.parts.get(part)
+        (part < self.parts.len()).then_some(part)
+    }
+
+    fn part_of(&self, triangle: usize) -> Option<&Part> {
+        self.part_index_of(triangle).map(|i| &self.parts[i])
     }
 
     /// The color of `part` where its `triangle` is `shares` of each of its corners: its picture
@@ -1874,11 +1938,18 @@ fn draw_inner(
             of: [0, 1, 2].map(|other| if other == corner { 1.0 } else { 0.0 }),
         });
         let cut = cut_near(&corners, near);
+        let cull_back = mesh
+            .part_of(index)
+            .is_some_and(|p| p.double_sided == Some(false));
         for last in 2..cut.len() {
-            on_screen.push((
-                index as u32,
-                [onto(cut[0]), onto(cut[last - 1]), onto(cut[last])],
-            ));
+            let tri_screen = [onto(cut[0]), onto(cut[last - 1]), onto(cut[last])];
+            if cull_back {
+                let [(ax, ay, _), (bx, by, _), (cx, cy, _)] = tri_screen;
+                if (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) > 0.0 {
+                    continue;
+                }
+            }
+            on_screen.push((index as u32, tri_screen));
         }
         let texture = mesh
             .part_of(index)
@@ -1998,8 +2069,14 @@ fn draw_inner(
                 let Some(part) = mesh.part_of(triangle as usize) else {
                     return [1.0; 3];
                 };
-                if part.own {
-                    return mesh.own_color(part, triangle as usize, shares, &sizes);
+                let clip_mat = scene.material(receiver);
+                let base_color = if part.has_albedo {
+                    mesh.own_color(part, triangle as usize, shares, &sizes)
+                } else {
+                    part.color
+                };
+                if part.is_unlit(clip_mat) {
+                    return base_color;
                 }
                 let mixed = |all: &[Vector]| {
                     let mut sum = [0.0; 3];
@@ -2014,8 +2091,8 @@ fn draw_inner(
                 if dot(minus(scene.camera.eye, at), normal) < 0.0 {
                     normal = times(normal, -1.0);
                 }
-                let color = part.color;
-                scene.shade(receiver, color, at, normal, true)
+                let mat = part.resolved_material(clip_mat);
+                scene.shade_with_material(receiver, mat, base_color, at, normal, true)
             }
         }
     };
@@ -2070,9 +2147,9 @@ fn draw_inner(
                         let once = match shade {
                             Shade::Near | Shade::Facing | Shade::Clay | Shade::Moving(..) => false,
                             Shade::Flat(_) => true,
-                            Shade::Lit(_) => {
-                                !mesh.part_of(triangle as usize).is_some_and(|p| p.own)
-                            }
+                            Shade::Lit(_) => !mesh
+                                .part_of(triangle as usize)
+                                .is_some_and(|p| p.has_albedo),
                         };
                         let color = match last {
                             Some((lit, color)) if lit == triangle && once => color,
@@ -2126,9 +2203,9 @@ fn draw_inner(
                         let once = match shade {
                             Shade::Near | Shade::Facing | Shade::Clay | Shade::Moving(..) => false,
                             Shade::Flat(_) => true,
-                            Shade::Lit(_) => {
-                                !mesh.part_of(triangle as usize).is_some_and(|p| p.own)
-                            }
+                            Shade::Lit(_) => !mesh
+                                .part_of(triangle as usize)
+                                .is_some_and(|p| p.has_albedo),
                         };
                         let color = match last {
                             Some((lit, color)) if lit == triangle && once => color,
@@ -2232,11 +2309,18 @@ pub(in crate::draw) fn draw_gbuffer(
             of: [0, 1, 2].map(|other| if other == corner { 1.0 } else { 0.0 }),
         });
         let cut = cut_near(&corners, near);
+        let cull_back = mesh
+            .part_of(index)
+            .is_some_and(|p| p.double_sided == Some(false));
         for last in 2..cut.len() {
-            on_screen.push((
-                index as u32,
-                [onto(cut[0]), onto(cut[last - 1]), onto(cut[last])],
-            ));
+            let tri_screen = [onto(cut[0]), onto(cut[last - 1]), onto(cut[last])];
+            if cull_back {
+                let [(ax, ay, _), (bx, by, _), (cx, cy, _)] = tri_screen;
+                if (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) > 0.0 {
+                    continue;
+                }
+            }
+            on_screen.push((index as u32, tri_screen));
         }
         let texture = mesh
             .part_of(index)
@@ -2327,9 +2411,16 @@ pub(in crate::draw) fn draw_gbuffer(
                         col_sum[3] += share;
                         continue;
                     };
-                    let color = if part.own {
+                    let clip_mat = scene.material(&plan.clip.id);
+                    let base_color = if part.has_albedo {
                         mesh.own_color(part, triangle as usize, shares, &sizes)
-                    } else if let Some((prev_tri, prev_n, prev_col)) = last_lit
+                    } else {
+                        part.color
+                    };
+                    let color = if part.is_unlit(clip_mat) {
+                        base_color
+                    } else if !part.has_albedo
+                        && let Some((prev_tri, prev_n, prev_col)) = last_lit
                         && prev_tri == triangle
                     {
                         n_sum = add(n_sum, prev_n);
@@ -2354,8 +2445,10 @@ pub(in crate::draw) fn draw_gbuffer(
                         }
                         n_sum = add(n_sum, n);
                         lit_hits += 1;
-                        last_lit = Some((triangle, n, part.color));
-                        part.color
+                        if !part.has_albedo {
+                            last_lit = Some((triangle, n, base_color));
+                        }
+                        base_color
                     };
                     for (slot, c) in col_sum[..3].iter_mut().zip(color) {
                         *slot += c * share;
@@ -2513,11 +2606,18 @@ pub(in crate::draw) fn draw_gbuffer_bins(
                     of: [0, 1, 2].map(|other| if other == corner { 1.0 } else { 0.0 }),
                 });
                 let cut = cut_near(&corners, near);
+                let cull_back = mesh
+                    .part_of(index)
+                    .is_some_and(|p| p.double_sided == Some(false));
                 for last in 2..cut.len() {
-                    on_screen.push((
-                        index as u32,
-                        [onto(cut[0]), onto(cut[last - 1]), onto(cut[last])],
-                    ));
+                    let tri_screen = [onto(cut[0]), onto(cut[last - 1]), onto(cut[last])];
+                    if cull_back {
+                        let [(ax, ay, _), (bx, by, _), (cx, cy, _)] = tri_screen;
+                        if (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) > 0.0 {
+                            continue;
+                        }
+                    }
+                    on_screen.push((index as u32, tri_screen));
                 }
                 let texture = mesh
                     .part_of(index)
@@ -2596,9 +2696,16 @@ pub(in crate::draw) fn draw_gbuffer_bins(
                             col_sum[3] += share;
                             continue;
                         };
-                        let color = if part.own {
+                        let clip_mat = scene.material(&plan.clip.id);
+                        let base_color = if part.has_albedo {
                             mesh.own_color(part, triangle as usize, shares, &sizes)
-                        } else if let Some((prev_tri, prev_n, prev_col)) = last_lit
+                        } else {
+                            part.color
+                        };
+                        let color = if part.is_unlit(clip_mat) {
+                            base_color
+                        } else if !part.has_albedo
+                            && let Some((prev_tri, prev_n, prev_col)) = last_lit
                             && prev_tri == triangle
                         {
                             n_sum = add(n_sum, prev_n);
@@ -2623,8 +2730,10 @@ pub(in crate::draw) fn draw_gbuffer_bins(
                             }
                             n_sum = add(n_sum, n);
                             lit_hits += 1;
-                            last_lit = Some((triangle, n, part.color));
-                            part.color
+                            if !part.has_albedo {
+                                last_lit = Some((triangle, n, base_color));
+                            }
+                            base_color
                         };
                         for (slot, c) in col_sum[..3].iter_mut().zip(color) {
                             *slot += c * share;
@@ -2899,6 +3008,24 @@ pub(in crate::draw) struct PackedMeshTris {
     pub max_nodes: u32,
     /// Optional packed mipmapped albedo textures for textured glTF parts in this batch.
     pub textures: Option<PackedRasterTextures>,
+    /// Per-part PBR material table (`[roughness, metallic, clip_emissive, cel_bands, er, eg, eb, 0]`)
+    /// referenced via 1-based `mat_slot = owns >> 4` in `raster_lit`.
+    pub part_materials: Vec<[f32; 8]>,
+}
+
+/// True when `plan`'s mesh can be shaded faithfully through the CPU-G-buffer -> GPU `shade_gbuffer`
+/// fallback path (which carries a single clip-level material per clip). Meshes carrying per-part
+/// glTF PBR overrides (`metallicFactor`/`roughnessFactor`/`emissiveFactor`) or mixing lit and
+/// unlit parts fall back to full CPU `draw_inner` when GPU texture storage is exceeded.
+pub(in crate::draw) fn can_gpu_gbuffer(scene: &Scene, plan: &ClipPlan, at: Time) -> bool {
+    let mesh = Mesh::of(&plan.clip, at);
+    if mesh.parts.iter().any(Part::has_part_override) {
+        return false;
+    }
+    let clip_mat = scene.material(&plan.clip.id);
+    let any_lit = mesh.parts.iter().any(|p| !p.is_unlit(clip_mat));
+    let any_unlit = mesh.parts.iter().any(|p| p.is_unlit(clip_mat));
+    !(any_lit && any_unlit)
 }
 
 /// True when `plan`'s mesh can be rasterized directly on the GPU compute rasterizer.
@@ -2950,6 +3077,7 @@ pub(in crate::draw) fn pack_gpu_tris(
             stride,
             max_nodes: 0,
             textures: None,
+            part_materials: Vec::new(),
         };
     }
 
@@ -2957,21 +3085,49 @@ pub(in crate::draw) fn pack_gpu_tris(
         .par_iter()
         .map(|(plan, placement, _)| at_moment(scene, plan, placement))
         .collect();
-    let has_own = moments
+    let has_albedo = moments
         .iter()
-        .any(|(mesh, _, _)| mesh.parts.iter().any(|part| part.own));
-    let stride = match (has_own, has_motion) {
+        .any(|(mesh, _, _)| mesh.parts.iter().any(|part| part.has_albedo));
+    let stride = match (has_albedo, has_motion) {
         (false, false) => kerf_gpu::depth::RASTER_STRIDE,
         (false, true) => kerf_gpu::depth::RASTER_MOTION_STRIDE,
         (true, false) => kerf_gpu::depth::RASTER_ALBEDO_STRIDE,
         (true, true) => kerf_gpu::depth::RASTER_ALBEDO_MOTION_STRIDE,
     };
 
+    // Build compact deduplicated per-part PBR material slots (1-based; 0 = inherit clip material).
+    let mut part_materials: Vec<[f32; 8]> = Vec::new();
+    let mut spec_part_slots: Vec<Vec<(u32, bool)>> = Vec::with_capacity(moments.len());
+    for ((plan, _, _), (mesh, _, _)) in specs.iter().zip(&moments) {
+        let clip_mat = scene.material(&plan.clip.id);
+        let mut slots = Vec::with_capacity(mesh.parts.len());
+        for part in &mesh.parts {
+            let unlit = part.is_unlit(clip_mat);
+            let slot = if !unlit && part.has_part_override() {
+                let entry = part.resolved_material(clip_mat).to_gpu_slot();
+                if let Some(pos) = part_materials.iter().position(|m| {
+                    m.iter()
+                        .zip(&entry)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                }) {
+                    (pos + 1) as u32
+                } else {
+                    part_materials.push(entry);
+                    part_materials.len() as u32
+                }
+            } else {
+                0
+            };
+            slots.push((slot, unlit));
+        }
+        spec_part_slots.push(slots);
+    }
+
     // Collect distinct textured glTF atlases across the batch. Single-glTF scenes share the cached
     // `Arc<GpuTextureAtlas>` directly with zero CPU copy; multi-glTF batches merge cleanly.
     let mut unique_atlases: Vec<Arc<super::gltf::GpuTextureAtlas>> = Vec::new();
     let mut spec_atlas_idx: Vec<Option<usize>> = vec![None; moments.len()];
-    if has_own {
+    if has_albedo {
         for (i, (mesh, _, _)) in moments.iter().enumerate() {
             if !mesh.parts.iter().any(|part| part.texture.is_some()) {
                 continue;
@@ -3081,6 +3237,7 @@ pub(in crate::draw) fn pack_gpu_tris(
                 };
                 let spec_atlas =
                     spec_atlas_idx[spec_i].map(|idx| (&unique_atlases[idx], atlas_level_base[idx]));
+                let part_slots = &spec_part_slots[spec_i];
 
                 let pack_range = |start: usize, tris_slice: &[[u32; 3]]| -> (Vec<f32>, u64) {
                     let mut out = Vec::with_capacity(tris_slice.len() * stride as usize);
@@ -3095,10 +3252,15 @@ pub(in crate::draw) fn pack_gpu_tris(
                         if cut.len() < 3 {
                             continue;
                         }
-                        let part = mesh.part_of(tri_i);
+                        let part_idx = mesh.part_index_of(tri_i);
+                        let part = part_idx.map(|pi| &mesh.parts[pi]);
                         let color = part.map_or([1.0; 3], |p| p.color);
-                        let is_own = part.is_some_and(|p| p.own);
-                        let tag_f32 = ((*clip_id << 1) | u32::from(is_own)) as f32;
+                        let part_has_albedo = part.is_some_and(|p| p.has_albedo);
+                        let (mat_slot, part_unlit) = part_idx
+                            .and_then(|pi| part_slots.get(pi).copied())
+                            .unwrap_or((0, false));
+                        let cull_back = part.is_some_and(|p| p.double_sided == Some(false));
+                        let tag_f32 = ((*clip_id << 1) | u32::from(part_has_albedo)) as f32;
                         let tri_n = [
                             normals[tri[0] as usize],
                             normals[tri[1] as usize],
@@ -3118,74 +3280,82 @@ pub(in crate::draw) fn pack_gpu_tris(
                             )
                         };
 
-                        // Pre-compute per-triangle own albedo metadata (vertex colors, UVs, mipmap
-                        // LOD, texture level index, wrap bits) when `is_own && has_own`.
-                        let (base_c0, base_c1, base_c2, tri_vc, tri_uv, tri_lod) = if is_own
-                            && has_own
-                        {
-                            let vc = [0, 1, 2].map(|corner| {
-                                let raw = mesh
-                                    .file
-                                    .as_ref()
-                                    .map_or([1.0; 3], |file| file.colors[tri[corner] as usize]);
-                                [
-                                    f64::from(color[0] * raw[0]),
-                                    f64::from(color[1] * raw[1]),
-                                    f64::from(color[2] * raw[2]),
-                                ]
-                            });
-                            let places = mesh.places(tri_i);
-                            let (tex_plus_1, wrap_bits, lod) =
-                                match (part.and_then(|p| p.texture), spec_atlas) {
-                                    (Some((tex_idx, wrap)), Some((atlas, level_base))) => {
-                                        let lod = mesh
-                                            .file
-                                            .as_ref()
-                                            .and_then(|file| file.textures.get(tex_idx))
-                                            .map_or(0.0f32, |tex| {
-                                                let on = [cut[0], cut[1], cut[2]].map(|c| {
-                                                    let (x, y, _) = onto(c);
-                                                    let place = [0, 1].map(|axis| {
-                                                        (0..3)
-                                                            .map(|corner| {
-                                                                c.of[corner] * places[corner][axis]
-                                                            })
-                                                            .sum::<f64>()
+                        // Pre-compute per-triangle albedo metadata (vertex colors, UVs, mipmap
+                        // LOD, texture level index, wrap bits) when `part_has_albedo && has_albedo`.
+                        let (base_c0, base_c1, base_c2, tri_vc, tri_uv, tri_lod) =
+                            if part_has_albedo && has_albedo {
+                                let vc = [0, 1, 2].map(|corner| {
+                                    let raw = mesh
+                                        .file
+                                        .as_ref()
+                                        .map_or([1.0; 3], |file| file.colors[tri[corner] as usize]);
+                                    [
+                                        f64::from(color[0] * raw[0]),
+                                        f64::from(color[1] * raw[1]),
+                                        f64::from(color[2] * raw[2]),
+                                    ]
+                                });
+                                let places = mesh.places(tri_i);
+                                let (tex_plus_1, wrap_bits, lod) =
+                                    match (part.and_then(|p| p.texture), spec_atlas) {
+                                        (Some((tex_idx, wrap)), Some((atlas, level_base))) => {
+                                            let lod = mesh
+                                                .file
+                                                .as_ref()
+                                                .and_then(|file| file.textures.get(tex_idx))
+                                                .map_or(0.0f32, |tex| {
+                                                    let on = [cut[0], cut[1], cut[2]].map(|c| {
+                                                        let (x, y, _) = onto(c);
+                                                        let place = [0, 1].map(|axis| {
+                                                            (0..3)
+                                                                .map(|corner| {
+                                                                    c.of[corner]
+                                                                        * places[corner][axis]
+                                                                })
+                                                                .sum::<f64>()
+                                                        });
+                                                        ((x, y), place)
                                                     });
-                                                    ((x, y), place)
+                                                    let tri_area = |[a, b, c]: [(f64, f64); 3]| {
+                                                        ((b.0 - a.0) * (c.1 - a.1)
+                                                            - (b.1 - a.1) * (c.0 - a.0))
+                                                            .abs()
+                                                    };
+                                                    let (wide, tall) = tex.size();
+                                                    let texels =
+                                                        tri_area(on.map(|(_, place)| {
+                                                            (place[0], place[1])
+                                                        })) * (wide * tall) as f64;
+                                                    let read =
+                                                        tri_area(on.map(|(screen, _)| screen));
+                                                    if texels > 0.0 && read > 0.0 {
+                                                        (0.5 * (texels / read).log2()).max(0.0)
+                                                            as f32
+                                                    } else {
+                                                        0.0
+                                                    }
                                                 });
-                                                let tri_area = |[a, b, c]: [(f64, f64); 3]| {
-                                                    ((b.0 - a.0) * (c.1 - a.1)
-                                                        - (b.1 - a.1) * (c.0 - a.0))
-                                                        .abs()
-                                                };
-                                                let (wide, tall) = tex.size();
-                                                let texels = tri_area(
-                                                    on.map(|(_, place)| (place[0], place[1])),
-                                                ) * (wide * tall) as f64;
-                                                let read = tri_area(on.map(|(screen, _)| screen));
-                                                if texels > 0.0 && read > 0.0 {
-                                                    (0.5 * (texels / read).log2()).max(0.0) as f32
-                                                } else {
-                                                    0.0
-                                                }
-                                            });
-                                        let entry = level_base + atlas.first_levels[tex_idx] + 1;
-                                        (entry as f32, super::texture::wrap_bits(wrap) as f32, lod)
-                                    }
-                                    _ => (0.0, 0.0, 0.0),
-                                };
-                            (tex_plus_1, wrap_bits, 0.0, vc, places, lod)
-                        } else {
-                            (
-                                color[0],
-                                color[1],
-                                color[2],
-                                [[0.0; 3]; 3],
-                                [[0.0; 2]; 3],
-                                0.0,
-                            )
-                        };
+                                            let entry =
+                                                level_base + atlas.first_levels[tex_idx] + 1;
+                                            (
+                                                entry as f32,
+                                                super::texture::wrap_bits(wrap) as f32,
+                                                lod,
+                                            )
+                                        }
+                                        _ => (0.0, 0.0, 0.0),
+                                    };
+                                (tex_plus_1, wrap_bits, 0.0, vc, places, lod)
+                            } else {
+                                (
+                                    color[0],
+                                    color[1],
+                                    color[2],
+                                    [[0.0; 3]; 3],
+                                    [[0.0; 2]; 3],
+                                    0.0,
+                                )
+                            };
 
                         let v0 = onto(cut[0]);
                         for last in 2..cut.len() {
@@ -3199,6 +3369,9 @@ pub(in crate::draw) fn pack_gpu_tris(
                             let (mut cx, mut cy) = (f64::from(v2.0 as f32), f64::from(v2.1 as f32));
                             let mut area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
                             if area.abs() <= 1e-12 {
+                                continue;
+                            }
+                            if cull_back && area > 0.0 {
                                 continue;
                             }
                             if area < 0.0 {
@@ -3230,9 +3403,12 @@ pub(in crate::draw) fn pack_gpu_tris(
                             let own0 = own_edge((bx, by), (cx, cy));
                             let own1 = own_edge((cx, cy), (ax, ay));
                             let own2 = own_edge((ax, ay), (bx, by));
-                            let owns_f32 =
-                                (u32::from(own0) | (u32::from(own1) << 1) | (u32::from(own2) << 2))
-                                    as f32;
+                            let owns_f32 = (u32::from(own0)
+                                | (u32::from(own1) << 1)
+                                | (u32::from(own2) << 2)
+                                | (u32::from(part_unlit) << 3)
+                                | (mat_slot << 4))
+                                as f32;
 
                             let n0 = unit(mix3(&tri_n, v0.2.of));
                             let n1 = unit(mix3(&tri_n, v1.2.of));
@@ -3287,8 +3463,8 @@ pub(in crate::draw) fn pack_gpu_tris(
                                     out.extend_from_slice(&[0.0; 12]);
                                 }
                             }
-                            if has_own {
-                                if is_own {
+                            if has_albedo {
+                                if part_has_albedo {
                                     let c0 = mix3(&tri_vc, v0.2.of);
                                     let c1 = mix3(&tri_vc, v1.2.of);
                                     let c2 = mix3(&tri_vc, v2.2.of);
@@ -3366,6 +3542,7 @@ pub(in crate::draw) fn pack_gpu_tris(
         stride,
         max_nodes: u32::try_from(total_nodes).unwrap_or(u32::MAX),
         textures,
+        part_materials,
     }
 }
 

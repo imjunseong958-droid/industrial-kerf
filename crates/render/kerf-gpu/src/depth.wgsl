@@ -15,13 +15,13 @@ struct U {
     to_u: vec4<f32>,
     to_v: vec4<f32>,
     bevel: vec4<f32>,  // how wide its bevel is and how deep the solid, in the pixels the picture is read at; 1 if round; `Plane::stretch`
-    depth_at: vec4<u32>, // depth tile x origin (`first_col`), unused, unused, unused
+    depth_at: vec4<u32>, // depth tile x origin (`first_col`), `part_mat_off`, `part_mat_count`, unused
 };
 
 struct Light {
     place: vec4<f32>, // a point's place or the way back along a directional's light; w: shadow
     color: vec4<f32>, // w: a point's radius or a directional's spread
-    what: vec4<u32>,  // kind, where its table is in `floats`, it has one
+    what: vec4<u32>,  // kind, irradiance offset in `floats`, has table, unconvolved radiance offset
 };
 
 struct Scene {
@@ -786,11 +786,24 @@ fn env_brdf_approx(roughness: f32, n_dot_v: f32) -> vec2<f32> {
 // with ONE `gets_through` / `gets_through_across` call site to minimize shader compilation time
 // and register pressure across Vulkan, Metal, DX12, and software lavapipe/OpenCL drivers.
 fn shade(albedo: vec3<f32>, at: vec3<f32>, normal: vec3<f32>, outside: bool, clip_id: u32) -> vec3<f32> {
-    let mat = clip_material(clip_id);
-    let legacy = is_legacy_material(mat);
+    return shade_with(albedo, at, normal, outside, clip_id, clip_material(clip_id), vec3<f32>(0.0));
+}
+
+fn shade_with(
+    albedo: vec3<f32>,
+    at: vec3<f32>,
+    normal: vec3<f32>,
+    outside: bool,
+    clip_id: u32,
+    mat: vec4<f32>,
+    emissive_in: vec3<f32>,
+) -> vec3<f32> {
+    let emissive_rgb = max(emissive_in, vec3<f32>(0.0));
+    let has_emissive_rgb = emissive_rgb.x > 0.0001 || emissive_rgb.y > 0.0001 || emissive_rgb.z > 0.0001;
+    let legacy = is_legacy_material(mat) && !has_emissive_rgb;
     let emissive = select(max(mat.z, 0.0), 0.0, legacy);
     if scene.counts.x == 0u {
-        return albedo * (1.0 + emissive);
+        return albedo * (1.0 + emissive) + emissive_rgb;
     }
     let v = unit(-at);
     let seen = outside || dot(-at, normal) >= 0.0;
@@ -804,6 +817,7 @@ fn shade(albedo: vec3<f32>, at: vec3<f32>, normal: vec3<f32>, outside: bool, cli
     var f_ms = vec3<f32>(1.0);
     var r_spec_ibl = vec3<f32>(0.0);
     var k_d_ibl = albedo;
+    var refl = n;
     if !legacy {
         roughness = clamp(mat.x, 0.045, 1.0);
         let metallic = clamp(mat.y, 0.0, 1.0);
@@ -817,6 +831,8 @@ fn shade(albedo: vec3<f32>, at: vec3<f32>, normal: vec3<f32>, outside: bool, cli
         f_ms = vec3<f32>(1.0) + f0 * ((1.0 - e_ss) / e_ss);
         r_spec_ibl = (f0 * ab.x + vec3<f32>(ab.y)) * f_ms;
         k_d_ibl = diffuse_albedo * clamp(vec3<f32>(1.0) - r_spec_ibl, vec3<f32>(0.0), vec3<f32>(1.0));
+        let refl_dir = 2.0 * dot(v, n) * n - v;
+        refl = unit(mix(refl_dir, n, alpha));
     }
 
     var sum = vec3<f32>(0.0);
@@ -824,7 +840,7 @@ fn shade(albedo: vec3<f32>, at: vec3<f32>, normal: vec3<f32>, outside: bool, cli
         let kind = scene.lights[index].what.x;
         let color = scene.lights[index].color.xyz;
         if kind == AMBIENT {
-            sum += select((k_d_ibl + r_spec_ibl) * color, albedo * color, legacy);
+            sum += select(k_d_ibl + r_spec_ibl, albedo, legacy) * color;
         } else if kind == POINT || kind == DIRECTIONAL {
             let is_point = kind == POINT;
             let place = scene.lights[index].place.xyz;
@@ -885,14 +901,15 @@ fn shade(albedo: vec3<f32>, at: vec3<f32>, normal: vec3<f32>, outside: bool, cli
             if legacy {
                 sum += albedo * diff_env;
             } else {
-                let refl_dir = 2.0 * dot(v, n) * n - v;
-                let refl = unit(mix(refl_dir, n, alpha));
-                let spec_env = table_toward(table_idx, refl) * color;
+                let rad_idx = scene.lights[index].what.w;
+                let spec_sharp = table_toward(rad_idx, refl);
+                let spec_diff = table_toward(table_idx, refl);
+                let spec_env = mix(spec_sharp, spec_diff, alpha) * color;
                 sum += k_d_ibl * diff_env + r_spec_ibl * spec_env;
             }
         }
     }
-    return sum + albedo * emissive;
+    return sum + albedo * emissive + emissive_rgb;
 }
 
 fn put(id: vec2<u32>, color: vec4<f32>, depth: f32) {
@@ -1374,14 +1391,14 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
     let inv_focal = 1.0 / max(scene.right.w, 1e-12);
     let has_albedo = stride == 40u || stride == 52u;
     let albedo_off = select(24u, 36u, stride == 52u);
-    let first_own = (u32(raster_tris[first_tri * stride + 21u] + 0.5) & 1u) != 0u;
-    let shade_once = same_tri && !(first_own && has_albedo);
+    let first_has_albedo = (u32(raster_tris[first_tri * stride + 21u] + 0.5) & 1u) != 0u;
+    let shade_once = same_tri && !(first_has_albedo && has_albedo);
 
-    // Unified shading loop with ONE single `lit()` call site and dynamic iteration bound
+    // Unified shading loop with ONE single `shade_with()` call site and dynamic iteration bound
     // (`1` when all hit subsamples share one flat-albedo triangle — >95% of lit pixels — and `4`
     // for triangle creases, multi-mesh silhouettes, and textured/vertex-colored glTF surfaces
-    // whose own albedo varies across subsamples). Matches CPU `mesh::draw` subsample shading
-    // exactly while keeping shader IR compact so software Vulkan (llvmpipe) JITs cleanly.
+    // whose albedo varies across subsamples). Supports both unlit glTF surfaces (`is_unlit`) and
+    // full per-part Cook-Torrance PBR textured/metallic/emissive glTF parts.
     var rgb = vec3(0.0);
     var shaded = array<vec3<f32>, 4>(vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
     let shade_iters = select(4u, 1u, shade_once);
@@ -1395,9 +1412,12 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
         let base = ti * stride;
         let tag = u32(raster_tris[base + 21u] + 0.5);
         let clip_id = tag >> 1u;
-        let is_own = (tag & 1u) != 0u;
+        let tri_has_albedo = (tag & 1u) != 0u;
+        let owns_packed = u32(raster_tris[base + 23u] + 0.5);
+        let is_unlit = (owns_packed & 8u) != 0u;
+        let mat_slot = owns_packed >> 4u;
         var reused = false;
-        if !shade_once && !(is_own && has_albedo) {
+        if !shade_once && !(tri_has_albedo && has_albedo) {
             for (var prev = 0u; prev < s; prev++) {
                 if best_tri[prev] == ti {
                     shaded[s] = shaded[prev];
@@ -1410,11 +1430,11 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
             rgb += shaded[s] * weight;
             continue;
         }
+        let b0 = best_b0[s];
+        let b1 = best_b1[s];
+        let b2 = 1.0 - b0 - b1;
         var col: vec3<f32>;
-        if is_own && has_albedo {
-            let b0 = best_b0[s];
-            let b1 = best_b1[s];
-            let b2 = 1.0 - b0 - b1;
+        if tri_has_albedo && has_albedo {
             let ab = base + albedo_off;
             let vc0 = vec3(raster_tris[ab], raster_tris[ab + 1u], raster_tris[ab + 2u]);
             let vc1 = vec3(raster_tris[ab + 3u], raster_tris[ab + 4u], raster_tris[ab + 5u]);
@@ -1436,10 +1456,26 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
                 raster_tris[base + 19u],
                 raster_tris[base + 20u],
             );
-            if !is_own && (scene.counts.x > 0u || !is_legacy_material(clip_material(clip_id))) {
-                let b0 = best_b0[s];
-                let b1 = best_b1[s];
-                let b2 = 1.0 - b0 - b1;
+        }
+        if !is_unlit {
+            var mat = clip_material(clip_id);
+            var emissive_rgb = vec3<f32>(0.0);
+            if mat_slot > 0u && mat_slot <= u.depth_at.z {
+                let mo = u.depth_at.y + (mat_slot - 1u) * 8u;
+                mat = vec4(
+                    raster_tris[mo],
+                    raster_tris[mo + 1u],
+                    raster_tris[mo + 2u],
+                    raster_tris[mo + 3u],
+                );
+                emissive_rgb = vec3(
+                    raster_tris[mo + 4u],
+                    raster_tris[mo + 5u],
+                    raster_tris[mo + 6u],
+                );
+            }
+            let has_emissive_rgb = emissive_rgb.x > 0.0001 || emissive_rgb.y > 0.0001 || emissive_rgb.z > 0.0001;
+            if scene.counts.x > 0u || !is_legacy_material(mat) || has_emissive_rgb {
                 let n0 = vec3(raster_tris[base + 9u], raster_tris[base + 10u], raster_tris[base + 11u]);
                 let n1 = vec3(raster_tris[base + 12u], raster_tris[base + 13u], raster_tris[base + 14u]);
                 let n2 = vec3(raster_tris[base + 15u], raster_tris[base + 16u], raster_tris[base + 17u]);
@@ -1451,7 +1487,7 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
                 if dot(-hit_s, n) < 0.0 {
                     n = -n;
                 }
-                col = shade(col, hit_s, n, true, clip_id);
+                col = shade_with(col, hit_s, n, true, clip_id, mat, emissive_rgb);
             }
         }
         shaded[s] = col;

@@ -24,6 +24,15 @@ FILE_PATH = re.compile(r"^/v1/files/([^/]+)$")
 GENERATION_PATH = re.compile(r"^/v1/generations/([0-9a-f]+)$")
 CANCEL_PATH = re.compile(r"^/v1/generations/([0-9a-f]+)/cancel$")
 CHECKPOINT_PATH = re.compile(r"^/v1/checkpoints(?:/([^/]+))?$")
+MEMORY_PATH = re.compile(r"^/v1/memory(?:/([A-Za-z0-9][A-Za-z0-9._-]{0,63}))?$")
+# Cap JSON request bodies (including base64 DriveBlox memory crops) to prevent OOM DoS.
+MAX_JSON_BYTES = 16 * 1024 * 1024
+
+
+class _PayloadTooLarge(ValueError):
+    """Raised when an HTTP JSON body exceeds `MAX_JSON_BYTES`."""
+
+
 # What a request's `out` may be called: a name, whose extension says what file is wanted.
 OUT_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -208,7 +217,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return False
 
     def drain(self):
-        left = int(self.headers.get("Content-Length") or 0)
+        raw = self.headers.get("Content-Length")
+        try:
+            left = int(raw or 0)
+        except ValueError:
+            return
+        left = max(0, min(left, MAX_JSON_BYTES))
         while left > 0:
             block = self.rfile.read(min(left, 1 << 16))
             if not block:
@@ -216,7 +230,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             left -= len(block)
 
     def body_json(self):
-        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.headers.get("Content-Length")
+        try:
+            length = int(raw or 0)
+        except ValueError:
+            raise ValueError("invalid Content-Length")
+        if length < 0:
+            raise ValueError("negative Content-Length")
+        if length > MAX_JSON_BYTES:
+            self.drain()
+            raise _PayloadTooLarge(f"request body exceeds {MAX_JSON_BYTES} bytes")
         return json.loads(self.rfile.read(length) or b"null")
 
     def do_GET(self):
@@ -232,6 +255,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if hasattr(model, "list_checkpoints"):
                     merged[name] = model.list_checkpoints(branch)
             return self.answer(200, {"branch": branch, "models": merged})
+        found = MEMORY_PATH.match(self.path)
+        if found:
+            bank = found.group(1)
+            if bank in (".", ".."):
+                return self.refuse(400, "invalid memory bank name")
+            mem_model = next(
+                (m for m in self.models.values() if hasattr(m, "list_memory_banks")),
+                None,
+            )
+            if mem_model is None:
+                if bank:
+                    return self.refuse(404, f"no memory bank `{bank}`")
+                return self.answer(200, {"banks": {}})
+            if bank:
+                info = mem_model.get_memory_bank(bank)
+                if info is None:
+                    return self.refuse(404, f"no memory bank `{bank}`")
+                return self.answer(200, info)
+            return self.answer(200, mem_model.list_memory_banks())
         found = FILE_PATH.match(self.path)
         if found:
             return self.send_file(found.group(1))
@@ -285,6 +327,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/v1/generations":
             try:
                 request = self.body_json()
+            except _PayloadTooLarge as err:
+                return self.refuse(413, str(err))
             except ValueError:
                 return self.refuse(400, "a request is JSON")
             why = refuse_request(request, self.models, self.store)
@@ -294,12 +338,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/v1/preview":
             try:
                 request = self.body_json()
+            except _PayloadTooLarge as err:
+                return self.refuse(413, str(err))
             except ValueError:
                 return self.refuse(400, "a request is JSON")
             why = refuse_request(request, self.models, self.store)
             if why:
                 return self.refuse(400, why)
             return self.run_preview(request)
+        found = MEMORY_PATH.match(self.path)
+        if found and found.group(1):
+            bank = found.group(1)
+            if bank in (".", ".."):
+                self.drain()
+                return self.refuse(400, "invalid memory bank name")
+            try:
+                payload = self.body_json()
+            except _PayloadTooLarge as err:
+                return self.refuse(413, str(err))
+            except ValueError:
+                return self.refuse(400, "a memory registration is JSON")
+            if not isinstance(payload, dict):
+                return self.refuse(400, "a memory registration is a JSON object")
+            mem_model = next(
+                (m for m in self.models.values() if hasattr(m, "register_memory_instance")),
+                None,
+            )
+            if mem_model is None:
+                return self.refuse(501, "no loaded model supports instance memory")
+            try:
+                entry = mem_model.register_memory_instance(bank, payload)
+            except Exception as err:
+                return self.refuse(400, str(err))
+            return self.answer(201, {"bank": bank, "instance": entry})
         found = CANCEL_PATH.match(self.path)
         if found:
             self.drain()
@@ -308,6 +379,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.refuse(404, "no such request")
             return self.answer(200, state)
         self.drain()
+        self.refuse(404, "no such path in the Kerf generation API, version 1")
+
+    def do_DELETE(self):
+        if not self.allowed():
+            return
+        self.drain()
+        found = MEMORY_PATH.match(self.path)
+        if found and found.group(1):
+            bank = found.group(1)
+            if bank in (".", ".."):
+                return self.refuse(400, "invalid memory bank name")
+            mem_model = next(
+                (m for m in self.models.values() if hasattr(m, "delete_memory_bank")),
+                None,
+            )
+            if mem_model is None or not mem_model.delete_memory_bank(bank):
+                return self.refuse(404, f"no memory bank `{bank}`")
+            return self.answer(200, {"deleted": bank})
         self.refuse(404, "no such path in the Kerf generation API, version 1")
 
     def run_preview(self, request):

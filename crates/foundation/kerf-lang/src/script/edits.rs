@@ -100,32 +100,14 @@ impl Script<'_> {
             .collect();
         let mut props: Vec<Params> = vec![Params::new(); tracks.len()];
         let rest = fields.rest();
-        let line_cell = rest
-            .iter()
-            .find(|(k, _)| *k == "fill_cell")
-            .and_then(|(_, a)| match &a.value {
-                crate::lex::Atom::Word(w) | crate::lex::Atom::Str(w) => w.parse::<f64>().ok(),
-                _ => None,
-            })
-            .unwrap_or(0.1);
+        let line_cell = crate::doc::resolve_line_cell(&rest, None);
         for (key, arg) in rest {
             if let Content::Generator { fx, params, .. } = &mut content
                 && let Some(def) = self.catalog.fx(fx.as_str()).and_then(|d| d.find(key))
             {
-                let param = if key == "fill_line" {
-                    crate::doc::parse_cell_relative_param(&arg.value, line_cell)
-                        .transpose()
-                        .map_err(|m| fields.error(arg, m))?
-                        .map_or_else(
-                            || {
-                                parse_param(&arg.value, def, clock.rate)
-                                    .map_err(|m| fields.error(arg, m))
-                            },
-                            Ok,
-                        )?
-                } else {
-                    parse_param(&arg.value, def, clock.rate).map_err(|m| fields.error(arg, m))?
-                };
+                let param =
+                    crate::doc::parse_param_with_cell(key, &arg.value, def, clock.rate, line_cell)
+                        .map_err(|m| fields.error(arg, m))?;
                 params.insert(key.to_owned(), param);
                 continue;
             }

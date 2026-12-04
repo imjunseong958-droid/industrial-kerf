@@ -8637,6 +8637,9 @@ fn synth_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
                 "forkBranch": "lighting_v2",
                 "reentryStep": 4,
                 "codeOnly": true,
+                "memoryBank": "jjk_cast",
+                "memoryWrite": false,
+                "memoryStrength": 0.42,
                 "out": "assets/lookdev.mp4"
             }
         }),
@@ -8661,6 +8664,9 @@ fn synth_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     assert_eq!(req1["more"]["fork_branch"], "lighting_v2", "{req1}");
     assert_eq!(req1["more"]["reentry_step"], "4", "{req1}");
     assert_eq!(req1["more"]["code_only"], "true", "{req1}");
+    assert_eq!(req1["more"]["memory_bank"], "jjk_cast", "{req1}");
+    assert_eq!(req1["more"]["memory_write"], "false", "{req1}");
+    assert_eq!(req1["more"]["memory_strength"], "0.4200", "{req1}");
     let bad_lam = error(
         &router,
         "synth",

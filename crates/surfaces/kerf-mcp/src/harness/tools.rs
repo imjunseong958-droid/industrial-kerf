@@ -1010,6 +1010,15 @@ pub(crate) struct SynthPreviewInput {
     /// 0-NFE lossless exact pixel bypass (skips DiT + VAE blur for crisp typography/graphics).
     #[serde(rename = "codeOnly")]
     pub(crate) code_only: Option<bool>,
+    /// DriveBlox instance-level memory bank name for persistent per-ID appearance across cuts & flashes.
+    #[serde(rename = "memoryBank")]
+    pub(crate) memory_bank: Option<String>,
+    /// Whether to harvest newly generated instance crops & latent prototypes back into `memoryBank` (default `true`).
+    #[serde(rename = "memoryWrite")]
+    pub(crate) memory_write: Option<bool>,
+    /// Spatial DriveBlox instance-memory anchoring weight in `[0.0, 1.0]` (default `0.35`).
+    #[serde(rename = "memoryStrength")]
+    pub(crate) memory_strength: Option<f64>,
     /// Optional project-relative output path (`.png` when `still: true`, `.mp4` when `still: false`) to keep the preview file inside the project.
     pub(crate) out: Option<String>,
 }

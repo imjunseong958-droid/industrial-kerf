@@ -1303,7 +1303,7 @@ fn agentic_dsl_inspect_framing_poses_auto_handles_and_edit_macros() {
     let (stdout, stderr, ok) = kerf_direct(&["catalog", "--kind", "macro", "--json"]);
     assert!(ok, "kerf catalog --kind macro failed: stderr={stderr}");
     let macro_cat: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert_eq!(macro_cat.as_array().unwrap().len(), 6);
+    assert_eq!(macro_cat.as_array().unwrap().len(), 4);
 
     // 5. Idempotent Lens re-execution of `pills` with the SAME prefix (`cap`) succeeds cleanly!
     std::fs::write(
@@ -1398,4 +1398,72 @@ fn agentic_dsl_inspect_framing_poses_auto_handles_and_edit_macros() {
     ]);
     assert!(ok, "wave3 frame --at 0.5s failed: stderr={stderr}");
     assert!(w3_png.is_file());
+}
+
+#[test]
+fn kerf_run_executes_python_sdk_pbr_scene_and_video_relief_mold() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("build_scene.py");
+    let out_png = dir.path().join("rendered.png");
+    let mold_glb = dir.path().join("mold.glb");
+    std::fs::write(
+        &script,
+        format!(
+            r##"import json, sys
+import numpy as np
+import kerf
+
+out_png = sys.argv[1]
+mold_glb = sys.argv[2]
+
+# 1. Build procedural PBR .glb with wood plank texture, chrome sphere, and emissive neon strip.
+scene = kerf.Scene3D("demo")
+wood = kerf.Material(color="#ffffff", roughness=0.32, metallic=0.0, texture=kerf.tex_wood(128, 128, planks=6))
+chrome = kerf.Material(color="#d8e4f0", roughness=0.12, metallic=0.95)
+neon = kerf.Material(color="#101018", roughness=0.5, emissive="#00f0ff", emissive_strength=2.0)
+scene.plane(width=3.0, depth=3.0, pos=(0.0, -0.5, 0.0), mat=wood, name="floor")
+scene.sphere(radius=0.35, pos=(0.0, -0.15, 0.0), mat=chrome, name="ball")
+scene.box(size=(1.6, 0.08, 0.08), pos=(0.0, 0.55, -0.4), mat=neon, name="bar")
+glb_path = scene.save("{}/scene.glb")
+
+# 2. Build a 1:1 textured 3D relief mold from a synthetic frame + circular mask.
+h, w = 64, 64
+frame = np.zeros((h, w, 3), dtype=np.uint8)
+yy, xx = np.ogrid[:h, :w]
+mask = (xx - 32) ** 2 + (yy - 32) ** 2 <= 22 ** 2
+frame[mask] = [230, 80, 120]
+mold_info = kerf.mold_frame_to_glb(frame, mold_glb, mask=mask, grid_w=16, grid_h=16, unlit=True)
+assert mold_info["triangles"] > 20
+
+# 3. Compile canonical .kerf project, check, and render a frame via kerf CLI.
+proj = kerf.Project("PySdkTest", dir="{}", rate=24, size=(320, 180))
+seq = proj.sequence("main")
+seq.shape("bg", width=2.2, height=1.1, fill="#161b2a", track="V1", dur="24f")
+hero = seq.mesh("hero", file=glb_path, height=1.2, z=1.4, track="V2", dur="24f")
+seq.mesh("mold", file=mold_glb, height=0.5, x=0.35, z=1.0, track="V3", dur="24f")
+seq.camera("cam", look_at=hero, framing="full", headroom=0.10, fov=40, dur="24f")
+seq.light_rig("studio", dur="24f")
+chk = proj.check()
+assert chk["ok"] is True, chk
+proj.frame(out_png, at="0f")
+print(json.dumps({{"ok": True, "mold_tris": mold_info["triangles"]}}))
+"##,
+            dir.path().display(),
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "run",
+        script.to_str().unwrap(),
+        "--",
+        out_png.to_str().unwrap(),
+        mold_glb.to_str().unwrap(),
+    ]);
+    assert!(ok, "kerf run failed: stdout={stdout} stderr={stderr}");
+    assert!(out_png.is_file(), "expected rendered PNG at {out_png:?}");
+    assert!(mold_glb.is_file(), "expected mold GLB at {mold_glb:?}");
+    let res: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(res["ok"], true);
 }

@@ -128,6 +128,18 @@ pub(crate) struct SynthArgs {
     pub(crate) out: Option<PathBuf>,
 }
 
+#[derive(Debug, clap::Args)]
+pub(crate) struct RunArgs {
+    /// Python authoring script to execute with the `kerf` SDK on `PYTHONPATH`.
+    pub(crate) script: PathBuf,
+    /// Explicit Python interpreter override (defaults to `KERF_PYTHON`, workspace venv, then `python3`).
+    #[arg(long)]
+    pub(crate) python: Option<PathBuf>,
+    /// Extra arguments forwarded verbatim to the Python script.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub(crate) args: Vec<String>,
+}
+
 pub(crate) fn resolve_document(
     project: Option<&Path>,
     requested_dir: Option<&Path>,
@@ -494,7 +506,7 @@ pub(crate) fn run_edit(args: &EditArgs, requested_dir: Option<&Path>) -> Result<
                     .join("; ")
             )
         })?;
-    let applied = kerf_lang::apply_script(&parsed.project, Catalog::builtin(), &script_raw)
+    let applied = kerf_lang::apply_script_expanded(&parsed.project, Catalog::builtin(), &expanded)
         .map_err(|errs| {
             anyhow!(
                 "edit script failed: {}",
@@ -570,6 +582,121 @@ pub(crate) fn run_synth(args: &SynthArgs, requested_dir: Option<&Path>) -> Resul
     Ok(())
 }
 
+fn find_python_sdk_dir() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("KERF_PYTHON_SDK") {
+        let p = PathBuf::from(explicit);
+        if p.join("kerf").is_dir() {
+            return Some(kerf_paths::canonicalize(&p).unwrap_or(p));
+        }
+    }
+    if let Some(root) = crate::checkout() {
+        let p = root.join("python");
+        if p.join("kerf").is_dir() {
+            return Some(kerf_paths::canonicalize(&p).unwrap_or(p));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().skip(1).take(4) {
+            let p = anc.join("python");
+            if p.join("kerf").is_dir() {
+                return Some(kerf_paths::canonicalize(&p).unwrap_or(p));
+            }
+        }
+    }
+    let cwd = PathBuf::from("python");
+    cwd.join("kerf")
+        .is_dir()
+        .then(|| kerf_paths::canonicalize(&cwd).unwrap_or(cwd))
+}
+
+fn venv_python(venv_root: &Path) -> Option<PathBuf> {
+    for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
+        let cand = venv_root.join(rel);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn find_python_exe(override_bin: Option<&Path>) -> PathBuf {
+    if let Some(p) = override_bin {
+        return p.to_path_buf();
+    }
+    if let Ok(p) = std::env::var("KERF_PYTHON")
+        && !p.trim().is_empty()
+    {
+        return PathBuf::from(p);
+    }
+    if let Ok(venv) = std::env::var("VIRTUAL_ENV")
+        && !venv.trim().is_empty()
+        && let Some(py) = venv_python(Path::new(&venv))
+    {
+        return py;
+    }
+    if let Some(root) = crate::checkout() {
+        for dir in [
+            root.join("venv"),
+            root.join(".venv"),
+            root.parent().map(|p| p.join("venv")).unwrap_or_default(),
+        ] {
+            if !dir.as_os_str().is_empty()
+                && let Some(py) = venv_python(&dir)
+            {
+                return py;
+            }
+        }
+    }
+    if cfg!(windows) {
+        PathBuf::from("python")
+    } else {
+        PathBuf::from("python3")
+    }
+}
+
+pub(crate) fn run_python(args: &RunArgs, requested_dir: Option<&Path>) -> Result<()> {
+    if !args.script.is_file() {
+        bail!("python script not found: {}", args.script.display());
+    }
+    let python = find_python_exe(args.python.as_deref());
+    // Guard relative script names starting with `-` so Python cannot parse them as interpreter flags.
+    let script_arg =
+        if args.script.is_relative() && args.script.to_str().is_some_and(|s| s.starts_with('-')) {
+            Path::new(".").join(&args.script)
+        } else {
+            args.script.clone()
+        };
+    let mut cmd = std::process::Command::new(&python);
+    cmd.arg(&script_arg).args(&args.args);
+
+    if let Some(sdk_dir) = find_python_sdk_dir() {
+        let mut paths = vec![sdk_dir];
+        if let Some(existing) = std::env::var_os("PYTHONPATH") {
+            paths.extend(std::env::split_paths(&existing).filter(|p| !p.as_os_str().is_empty()));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PYTHONPATH", joined);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        cmd.env("KERF_BIN", exe);
+    }
+    if let Some(dir) = requested_dir {
+        cmd.env("KERF_PROJECT_DIR", dir);
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`kerf run` executes the user's Python authoring script directly in the foreground terminal with inherited stdio and Ctrl-C"
+    )]
+    let status = cmd
+        .status()
+        .map_err(|e| anyhow!("launching `{}`: {e}", python.display()))?;
+    if !status.success() {
+        bail!("script `{}` exited with {status}", args.script.display());
+    }
+    Ok(())
+}
+
 pub(crate) fn run_catalog(args: &CatalogArgs) -> Result<()> {
     let catalog = Catalog::builtin();
     let kind_filter = match args.kind.as_deref().map(str::to_ascii_lowercase).as_deref() {
@@ -587,55 +714,21 @@ pub(crate) fn run_catalog(args: &CatalogArgs) -> Result<()> {
     let needle = args.query.as_deref().map(str::to_ascii_lowercase);
 
     if kind_filter == Some("pose") {
-        const EGO_MODS: &[(&str, &str)] = &[
-            ("arm_l_raise", "Raise left arm forward/upward (deg; + = up)"),
-            (
-                "arm_r_raise",
-                "Raise right arm forward/upward (deg; + = up)",
-            ),
-            (
-                "arm_l_out",
-                "Abduct left arm outward away from torso (deg; + = out, sign-aware overhead)",
-            ),
-            (
-                "arm_r_out",
-                "Abduct right arm outward away from torso (deg; + = out, sign-aware overhead)",
-            ),
-            (
-                "arm_l_in",
-                "Adduct left arm inward across chest (deg; + = in)",
-            ),
-            (
-                "arm_r_in",
-                "Adduct right arm inward across chest (deg; + = in)",
-            ),
-            ("elbow_l_bend", "Flex left elbow (deg; + = bend)"),
-            ("elbow_r_bend", "Flex right elbow (deg; + = bend)"),
-            ("leg_l_raise", "Raise left thigh forward (deg; + = up)"),
-            ("leg_r_raise", "Raise right thigh forward (deg; + = up)"),
-            ("knee_l_bend", "Flex left knee backward (deg; + = bend)"),
-            ("knee_r_bend", "Flex right knee backward (deg; + = bend)"),
-            ("head_turn", "Yaw head (+ = right, - = left, deg)"),
-            ("head_nod", "Pitch head (+ = nod down, - = look up, deg)"),
-            ("head_tilt", "Roll head (+ = tilt right, deg)"),
-            ("lean_fwd", "Lean spine forward (deg)"),
-            ("lean_side", "Lean spine sideways (deg)"),
-            ("torso_twist", "Twist spine horizontally (deg)"),
-        ];
         let poses: Vec<&str> = kerf_engine::analysis::synth::KNOWN_HUMANOID_POSES
             .iter()
             .copied()
             .filter(|p| needle.as_ref().is_none_or(|q| p.contains(q.as_str())))
             .collect();
-        let mods: Vec<(&str, &str)> = EGO_MODS
-            .iter()
-            .copied()
-            .filter(|(k, d)| {
-                needle
-                    .as_ref()
-                    .is_none_or(|q| k.contains(q.as_str()) || d.to_ascii_lowercase().contains(q))
-            })
-            .collect();
+        let mods: Vec<(&str, &str)> =
+            kerf_engine::analysis::synth_presets::EGOCENTRIC_MODIFIER_DOCS
+                .iter()
+                .copied()
+                .filter(|(k, d)| {
+                    needle.as_ref().is_none_or(|q| {
+                        k.contains(q.as_str()) || d.to_ascii_lowercase().contains(q)
+                    })
+                })
+                .collect();
         if args.json {
             println!(
                 "{}",
@@ -662,8 +755,6 @@ pub(crate) fn run_catalog(args: &CatalogArgs) -> Result<()> {
             ("for", "for <var> in <start>..<end> | [...] ... end", "Total bounded loop (<=256 iters) with `${expr}` interpolation and tuple destructuring."),
             ("grid", "grid rows=<R> cols=<C> at=<t> dur=<d> on=V1,... items=seq:s1,... [gap=0.02] [prefix=quad]", "Idempotent N-way split-screen layout with deterministic provenance IDs."),
             ("pills", "pills on=V2,V3 prefix=sub y=0.38 bg=#161624 color=#fff size=0.05 [prune=true] ... end", "Idempotent Lens-reconciled subtitle pill + title pairs (`0f..48f \"Text\"`)."),
-            ("lighting", "lighting at=0f dur=48f preset=studio|dramatic|sunset|neon|soft [prefix=lgt] [on=L1,L2,L3]", "Idempotent 3-point 3D light rig (auto-creates missing light tracks)."),
-            ("scene", "scene id=<s> dur=48f bg_kind=dots bg=#... bg2=#... mesh=\"...\" framing=closeup [avoid=bottom] [lighting=studio]", "Single-line complete 3D character scene sequence (background + mesh + Toric camera + lighting)."),
         ];
         let matched: Vec<_> = macros
             .iter()
