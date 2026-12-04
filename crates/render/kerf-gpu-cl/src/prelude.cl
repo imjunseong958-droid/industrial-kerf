@@ -1,7 +1,6 @@
 // What every kernel written out by `translate.rs` starts with: a picture as a buffer of its
 // texels, numbers read from and written to a buffer's bytes, and the arithmetic WGSL defines
 // where OpenCL C leaves it open.
-#pragma OPENCL FP_CONTRACT OFF
 
 #define KERF_RGBA32F 0
 #define KERF_R32F 1
@@ -11,9 +10,12 @@
 #define KERF_R8U 5
 #define KERF_R16U 6
 
-// OpenCL lets a float's quotient, root and power be a few last bits off. Through doubles the
-// quotient and the root are rounded right, and the power is right far past a float's last bit.
+// By default kernels run native FP32 arithmetic with IEEE-754 FMA contraction enabled so
+// compute accelerators keep full FP32 throughput and VGPR occupancy. When `KERF_EXACT` is
+// explicitly requested (via `KERF_OPENCL_EXACT=1` on `cl_khr_fp64` devices), quotients,
+// roots, and powers promote through doubles and FMA contraction is disabled.
 #ifdef KERF_EXACT
+#pragma OPENCL FP_CONTRACT OFF
 #pragma OPENCL EXTENSION cl_khr_fp64 : enable
 static float kerf_div1(float a, float b) { return (float)((double)a / (double)b); }
 static float2 kerf_div2(float2 a, float2 b) { return convert_float2(convert_double2(a) / convert_double2(b)); }
@@ -23,23 +25,63 @@ static float kerf_sqrt1(float a) { return (float)sqrt((double)a); }
 static float2 kerf_sqrt2(float2 a) { return convert_float2(sqrt(convert_double2(a))); }
 static float3 kerf_sqrt3(float3 a) { return convert_float3(sqrt(convert_double3(a))); }
 static float4 kerf_sqrt4(float4 a) { return convert_float4(sqrt(convert_double4(a))); }
+static float kerf_rsqrt1(float a) { return kerf_div1(1.0f, kerf_sqrt1(a)); }
+static float2 kerf_rsqrt2(float2 a) { return kerf_div2((float2)(1.0f), kerf_sqrt2(a)); }
+static float3 kerf_rsqrt3(float3 a) { return kerf_div3((float3)(1.0f), kerf_sqrt3(a)); }
+static float4 kerf_rsqrt4(float4 a) { return kerf_div4((float4)(1.0f), kerf_sqrt4(a)); }
 static float kerf_pow1(float a, float b) { return (float)pow((double)a, (double)b); }
 static float2 kerf_pow2(float2 a, float2 b) { return convert_float2(pow(convert_double2(a), convert_double2(b))); }
 static float3 kerf_pow3(float3 a, float3 b) { return convert_float3(pow(convert_double3(a), convert_double3(b))); }
 static float4 kerf_pow4(float4 a, float4 b) { return convert_float4(pow(convert_double4(a), convert_double4(b))); }
+static float kerf_fma1(float a, float b, float c) { return a * b + c; }
+static float2 kerf_fma2(float2 a, float2 b, float2 c) { return a * b + c; }
+static float3 kerf_fma3(float3 a, float3 b, float3 c) { return a * b + c; }
+static float4 kerf_fma4(float4 a, float4 b, float4 c) { return a * b + c; }
 #else
-static float kerf_div1(float a, float b) { return a / b; }
-static float2 kerf_div2(float2 a, float2 b) { return a / b; }
-static float3 kerf_div3(float3 a, float3 b) { return a / b; }
-static float4 kerf_div4(float4 a, float4 b) { return a / b; }
+#pragma OPENCL FP_CONTRACT ON
+// Pure-FP32 Markstein 1-FMA residual refinement: preserves IEEE-754 exact quotients (e.g.
+// `3.0f / 3.0f == 1.0f` for integer grid/cell floor boundaries) without FP64 promotion or VGPR
+// doubling. Guarded on `isfinite(r) & isfinite(rb)` so subnormal/zero/Inf edge cases never NaN.
+static float kerf_div1(float a, float b) {
+    const float q = a / b;
+    const float r = fma(-q, b, a);
+    const float rb = native_recip(b);
+    return (isfinite(r) && isfinite(rb)) ? fma(r, rb, q) : q;
+}
+static float2 kerf_div2(float2 a, float2 b) {
+    const float2 q = a / b;
+    const float2 r = fma(-q, b, a);
+    const float2 rb = native_recip(b);
+    return select(q, fma(r, rb, q), isfinite(r) & isfinite(rb));
+}
+static float3 kerf_div3(float3 a, float3 b) {
+    const float3 q = a / b;
+    const float3 r = fma(-q, b, a);
+    const float3 rb = native_recip(b);
+    return select(q, fma(r, rb, q), isfinite(r) & isfinite(rb));
+}
+static float4 kerf_div4(float4 a, float4 b) {
+    const float4 q = a / b;
+    const float4 r = fma(-q, b, a);
+    const float4 rb = native_recip(b);
+    return select(q, fma(r, rb, q), isfinite(r) & isfinite(rb));
+}
 static float kerf_sqrt1(float a) { return sqrt(a); }
 static float2 kerf_sqrt2(float2 a) { return sqrt(a); }
 static float3 kerf_sqrt3(float3 a) { return sqrt(a); }
 static float4 kerf_sqrt4(float4 a) { return sqrt(a); }
+static float kerf_rsqrt1(float a) { return rsqrt(a); }
+static float2 kerf_rsqrt2(float2 a) { return rsqrt(a); }
+static float3 kerf_rsqrt3(float3 a) { return rsqrt(a); }
+static float4 kerf_rsqrt4(float4 a) { return rsqrt(a); }
 static float kerf_pow1(float a, float b) { return pow(a, b); }
 static float2 kerf_pow2(float2 a, float2 b) { return pow(a, b); }
 static float3 kerf_pow3(float3 a, float3 b) { return pow(a, b); }
 static float4 kerf_pow4(float4 a, float4 b) { return pow(a, b); }
+static float kerf_fma1(float a, float b, float c) { return fma(a, b, c); }
+static float2 kerf_fma2(float2 a, float2 b, float2 c) { return fma(a, b, c); }
+static float3 kerf_fma3(float3 a, float3 b, float3 c) { return fma(a, b, c); }
+static float4 kerf_fma4(float4 a, float4 b, float4 c) { return fma(a, b, c); }
 #endif
 
 // A whole number divided by none is itself, and what is left of it is nothing.

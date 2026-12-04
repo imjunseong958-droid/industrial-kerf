@@ -834,41 +834,85 @@ mod tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
     };
 
-    /// Start PowerShell as a sidecar, which starts `ping` waiting half a
+    const PINGER_ENV: &str = "KERF_SIDECAR_TEST_PINGER";
+    const PINGER_PREFIX: &str = "kerf-pinger ";
+
+    /// Start this test binary as a sidecar, which starts `ping` waiting half a
     /// minute, reports its own process id and ping's on stderr, and waits.
     /// Returns the sidecar and the two ids once reported.
+    ///
+    /// Self-re-exec avoids cold-starting Windows PowerShell 5.1 (.NET Framework)
+    /// under CI load, and closing stdin after `Sidecar::start` ensures the child
+    /// is assigned to its job object before spawning `ping`.
     fn start_pinger() -> (Sidecar, u32, u32) {
         let mut sidecar = Sidecar::start(
-            Command::new("powershell")
+            Command::new(std::env::current_exe().expect("test binary path"))
                 .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "$p = Start-Process ping -ArgumentList '-n','30','127.0.0.1' -NoNewWindow -PassThru; \
-                     [Console]::Error.WriteLine(\"$PID $($p.Id)\"); $p.WaitForExit()",
+                    "windows_tests::stopping_ends_what_the_sidecar_started",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
                 ])
-                .stdin(Stdio::null())
+                .env(PINGER_ENV, "1")
+                .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped()),
         )
-        .expect("PowerShell starts");
+        .expect("sidecar helper starts");
+        drop(sidecar.stdin.take());
+        let mut reader = BufReader::new(sidecar.stderr.take().expect("stderr is piped"));
         let mut line = String::new();
-        BufReader::new(sidecar.stderr.take().expect("stderr is piped"))
-            .read_line(&mut line)
-            .expect("PowerShell reports its process ids");
-        let (shell, pinger) = line.trim().split_once(' ').expect("two process ids");
+        let ids = loop {
+            line.clear();
+            let read = reader
+                .read_line(&mut line)
+                .expect("sidecar helper reports its process ids");
+            assert!(
+                read > 0,
+                "sidecar helper exited without reporting process ids"
+            );
+            if let Some(rest) = line.trim().strip_prefix(PINGER_PREFIX) {
+                break rest.to_owned();
+            }
+        };
+        let (shell, pinger) = ids.split_once(' ').expect("two process ids");
         (
             sidecar,
             shell.parse().expect("shell id"),
             pinger.parse().expect("ping id"),
         )
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test's sidecar child spawns the grandchild process whose job cleanup is checked"
+    )]
+    fn run_pinger_child() -> ! {
+        // Wait until the parent drops stdin after assigning this process to its job.
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        let mut ping = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("ping starts");
+        writeln!(
+            std::io::stderr(),
+            "{PINGER_PREFIX}{} {}",
+            std::process::id(),
+            ping.id()
+        )
+        .expect("report process ids");
+        let _ = ping.wait();
+        std::process::exit(0);
     }
 
     /// Whether process `pid` ends within `limit`.
@@ -891,6 +935,9 @@ mod windows_tests {
 
     #[test]
     fn stopping_ends_what_the_sidecar_started() {
+        if std::env::var_os(PINGER_ENV).is_some() {
+            run_pinger_child();
+        }
         let (mut sidecar, shell, pinger) = start_pinger();
         assert!(jobs().iter().any(|(listed, _)| listed.id == shell));
         let start = Instant::now();

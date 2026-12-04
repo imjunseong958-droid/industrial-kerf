@@ -1791,14 +1791,7 @@ impl<'a> Writer<'a> {
             MathFunction::Round => simple("rint"),
             MathFunction::Fract => format!("(({a}) - floor({a}))"),
             MathFunction::Sqrt => format!("kerf_sqrt{count}({a})"),
-            MathFunction::InverseSqrt => {
-                let one = if count == 1 {
-                    "1.0f".to_owned()
-                } else {
-                    format!("(({of})(1.0f))")
-                };
-                format!("kerf_div{count}({one}, kerf_sqrt{count}({a}))")
-            }
+            MathFunction::InverseSqrt => format!("kerf_rsqrt{count}({a})"),
             MathFunction::Pow => {
                 format!("kerf_pow{count}({a}, {})", beside(scope, self, arg1, &b))
             }
@@ -1826,7 +1819,7 @@ impl<'a> Writer<'a> {
             MathFunction::Mix => format!("mix({a}, {b}, {c})"),
             MathFunction::Step => format!("step({a}, {b})"),
             MathFunction::SmoothStep if float => format!("kerf_smooth{count}({a}, {b}, {c})"),
-            MathFunction::Fma => format!("((({a}) * ({b})) + ({c}))"),
+            MathFunction::Fma => format!("kerf_fma{count}({a}, {b}, {c})"),
             MathFunction::CountOneBits => simple("popcount"),
             other => return unsupported(format!("the function {other:?}")),
         })

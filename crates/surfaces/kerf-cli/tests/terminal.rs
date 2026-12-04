@@ -1759,6 +1759,60 @@ print(json.dumps(metrics))
 }
 
 #[test]
+fn kerf_frame_gpu_flag_settles_gpu_on_single_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("project.kerf");
+    std::fs::write(
+        &doc,
+        concat!(
+            "kerf 1\n",
+            "project name=\"frame_gpu_cli\"\n",
+            "sequence s1 rate=24 size=640x360 audio=48000\n",
+            "  track V1 video\n",
+            "    clip c1 gen=solid@1 at=0f dur=24f\n",
+            "      set color=#336699\n",
+        ),
+    )
+    .unwrap();
+
+    let cpu_out = dir.path().join("cpu.png");
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "frame",
+        doc.to_str().unwrap(),
+        "--at",
+        "0f",
+        "--out",
+        cpu_out.to_str().unwrap(),
+    ]);
+    assert!(ok, "kerf frame failed: stderr={stderr}");
+    let cpu_report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(
+        cpu_report["gpu"], false,
+        "single frame without --gpu stays on CPU"
+    );
+
+    let gpu_out = dir.path().join("gpu.png");
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "frame",
+        doc.to_str().unwrap(),
+        "--at",
+        "0f",
+        "--gpu",
+        "--out",
+        gpu_out.to_str().unwrap(),
+    ]);
+    assert!(ok, "kerf frame --gpu failed: stderr={stderr}");
+    let gpu_report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let (project, _) = kerf_engine::render::still::load_project_document(&doc).unwrap();
+    let settled = kerf_engine::render::still::drawer_settled(&project, None).unwrap();
+    let has_gpu = settled.draws_on_gpu(settled.rate().time_of(0), 1.0);
+    assert_eq!(
+        gpu_report["gpu"], has_gpu,
+        "fresh `kerf frame --gpu` subprocess must settle GPU on frame 0 (report={gpu_report})"
+    );
+}
+
+#[test]
 #[expect(
     clippy::disallowed_methods,
     reason = "end-to-end CLI test runs `kerf run` and `kerf accept` and waits for completion"

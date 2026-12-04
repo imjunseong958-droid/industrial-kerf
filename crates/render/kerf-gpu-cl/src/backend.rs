@@ -9,10 +9,11 @@
 use crate::cl::{Cl, Memory};
 use crate::format::Texel;
 use crate::translate::{self, Bound, Translated};
-use opencl3::event::Event;
+use opencl3::event::{Event, CL_COMPLETE};
 use opencl3::kernel::{ExecuteKernel, Kernel};
 use opencl3::memory::ClMem;
 use opencl3::types::{cl_int, cl_uint, CL_BLOCKING, CL_NON_BLOCKING};
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -66,23 +67,248 @@ struct Errors {
     handler: Option<Arc<dyn wgpu::UncapturedErrorHandler>>,
 }
 
-/// Maximum byte size copied into the async write staging queue for borrowed `Queue::write` calls.
-const ASYNC_WRITE_COPY_MAX: usize = 64 * 1024;
-/// Upper bound on total host bytes pinned by in-flight non-blocking writes before flushing.
-const PENDING_WRITES_CAP: usize = 16 * 1024 * 1024;
+/// Size of the persistently mapped page-locked H2D upload ring on discrete GPUs (fits two 4K RGBA8
+/// frames or five 4K YUV420p frames in flight concurrently without stalling on `clFinish`).
+const UPLOAD_RING_BYTES_GPU: usize = 64 * 1024 * 1024;
+/// Smaller upload ring when running on CPU OpenCL (used only in tests).
+const UPLOAD_RING_BYTES_CPU: usize = 4 * 1024 * 1024;
+/// Chunk granularity for pipelining CPU `memcpy`/row-pack concurrently with PCIe SDMA.
+const UPLOAD_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+/// Alignment of every ring slice so SDMA transfers start on 256-byte PCIe TLP boundaries.
+const UPLOAD_RING_ALIGN: usize = 256;
+/// Minimum readback size registered with `CL_MEM_USE_HOST_PTR` to eliminate first-transfer KFD
+/// page-pinning stalls while preserving full write-back CPU read bandwidth.
+const PIN_READ_MIN_BYTES: usize = 64 * 1024;
+/// Upper bound on pooled write-back pinned readback buffers retained across `Buffer` drops.
+const READ_POOL_CAP: usize = 192 * 1024 * 1024;
+
+/// One in-flight non-blocking H2D slice inside [`PinnedUploadRing`].
+struct RingTicket {
+    start: usize,
+    end: usize,
+    event: Event,
+    /// Keeps the destination OpenCL buffer alive until the async DMA write completes.
+    _held: Arc<Held>,
+}
+
+/// Persistently mapped `CL_MEM_ALLOC_HOST_PTR | CL_MEM_HOST_WRITE_ONLY` circular staging buffer for
+/// non-blocking H2D ring DMA with per-slice `cl_event` reclamation.
+struct PinnedUploadRing {
+    ptr: *mut u8,
+    cap: usize,
+    mem: Option<Memory>,
+    head: usize,
+    unflushed: bool,
+    in_flight: VecDeque<RingTicket>,
+}
+
+#[expect(
+    unsafe_code,
+    reason = "PinnedUploadRing owns a mapped OpenCL host pointer accessed strictly under its Mutex"
+)]
+// SAFETY: The mapped OpenCL pinned host allocation is process-wide valid across host threads and
+// every access to `ptr` is serialized by `Shared::upload_ring`.
+unsafe impl Send for PinnedUploadRing {}
+
+impl PinnedUploadRing {
+    /// Drop tickets at the front of the FIFO whose OpenCL events have already completed.
+    fn reap_completed(&mut self) {
+        while let Some(front) = self.in_flight.front() {
+            match front.event.command_execution_status() {
+                Ok(status) if status.0 <= CL_COMPLETE => {
+                    self.in_flight.pop_front();
+                }
+                _ => break,
+            }
+        }
+    }
+
+    /// Reserve a contiguous slice of `len` bytes in `[0, cap)`, fill it via `fill`, and enqueue a
+    /// non-blocking DMA write into `held` at `device_at`. Never holds `shared.cl` across
+    /// `event.wait()`, so waiting for a wrapped slot cannot deadlock with `submit` or `poll`.
+    fn write_chunk(
+        &mut self,
+        shared: &Shared,
+        held: &Arc<Held>,
+        device_at: usize,
+        len: usize,
+        flush_now: bool,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<(), String> {
+        debug_assert!(len > 0 && len <= self.cap);
+        let aligned = len.next_multiple_of(UPLOAD_RING_ALIGN).min(self.cap);
+        if self.head + aligned > self.cap {
+            self.head = 0;
+        }
+        let start = self.head;
+        let end = start + aligned;
+
+        self.reap_completed();
+        if let Some(last_overlap) = self
+            .in_flight
+            .iter()
+            .rposition(|t| t.start < end && start < t.end)
+        {
+            if self.unflushed {
+                let cl = lock(&shared.cl);
+                let _ = cl.queue.flush();
+                drop(cl);
+                self.unflushed = false;
+            }
+            let wait_err = self.in_flight[last_overlap].event.wait().err();
+            // The OpenCL command queue is in-order: waiting on `last_overlap` guarantees every
+            // earlier ticket `0..=last_overlap` has also completed.
+            self.in_flight.drain(..=last_overlap);
+            if let Some(err) = wait_err {
+                return Err(format!("an upload ring event did not finish: {err}"));
+            }
+        }
+
+        #[expect(
+            unsafe_code,
+            reason = "start + len <= self.cap and all overlapping in-flight DMA events have completed above"
+        )]
+        let slice = unsafe { std::slice::from_raw_parts_mut(self.ptr.add(start), len) };
+        fill(slice);
+
+        let event = {
+            let cl = lock(&shared.cl);
+            let mut memory = lock(&held.memory);
+            #[expect(
+                unsafe_code,
+                reason = "non-blocking H2D write from pinned ring slice kept unoverwritten until the returned event completes, into bounds-checked device memory kept alive by RingTicket"
+            )]
+            let wrote = unsafe {
+                cl.queue
+                    .enqueue_write_buffer(&mut memory, CL_NON_BLOCKING, device_at, slice, &[])
+            };
+            drop(memory);
+            match wrote {
+                Ok(event) => {
+                    if flush_now {
+                        let _ = cl.queue.flush();
+                        self.unflushed = false;
+                    } else {
+                        self.unflushed = true;
+                    }
+                    event
+                }
+                Err(error) => return Err(format!("a write did not go up: {error}")),
+            }
+        };
+
+        self.head = if end >= self.cap { 0 } else { end };
+        self.in_flight.push_back(RingTicket {
+            start,
+            end,
+            event,
+            _held: Arc::clone(held),
+        });
+        Ok(())
+    }
+
+    fn release(&mut self, cl: &Cl) {
+        self.in_flight.clear();
+        if let Some(mem) = self.mem.take() {
+            #[expect(
+                unsafe_code,
+                reason = "unmaps the persistently mapped upload ring pointer after clFinish during teardown"
+            )]
+            unsafe {
+                let _ = cl
+                    .queue
+                    .enqueue_unmap_mem_object(mem.get(), self.ptr.cast(), &[]);
+            }
+            let _ = cl.queue.finish();
+            drop(mem);
+        }
+        self.ptr = std::ptr::null_mut();
+        self.cap = 0;
+    }
+}
+
+enum UploadRingState {
+    Uninit,
+    Ready(PinnedUploadRing),
+    Unavailable,
+}
+
+/// Cacheable write-back host buffer for non-blocking D2H readback.
+///
+/// Field declaration order is safety-critical: `_pin` (the `CL_MEM_USE_HOST_PTR` OpenCL handle
+/// referencing `bytes`) MUST drop before `bytes` is freed.
+struct PinnedReadBuf {
+    _pin: Option<Memory>,
+    bytes: Box<[u8]>,
+}
+
+impl PinnedReadBuf {
+    fn empty() -> Self {
+        Self {
+            _pin: None,
+            bytes: Box::new([]),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+}
 
 #[derive(Default)]
-struct PendingWrites {
-    /// Holds `(next_submission_seq, device_memory, pinned_host_slice)` until that submission finishes.
-    items: Vec<(u64, Arc<Held>, Box<[u8]>)>,
+struct ReadPool {
+    by_len: HashMap<usize, Vec<PinnedReadBuf>>,
     bytes: usize,
+}
+
+impl ReadPool {
+    fn take(&mut self, len: usize) -> Option<PinnedReadBuf> {
+        let bucket = self.by_len.get_mut(&len)?;
+        let buf = bucket.pop()?;
+        if bucket.is_empty() {
+            self.by_len.remove(&len);
+        }
+        self.bytes = self.bytes.saturating_sub(buf.len());
+        Some(buf)
+    }
+
+    fn put(&mut self, buf: PinnedReadBuf) {
+        let len = buf.len();
+        if !(PIN_READ_MIN_BYTES..=READ_POOL_CAP).contains(&len) {
+            return;
+        }
+        while self.bytes + len > READ_POOL_CAP {
+            let Some(&evict_key) = self.by_len.keys().next() else {
+                break;
+            };
+            if let Some(bucket) = self.by_len.get_mut(&evict_key) {
+                if let Some(old) = bucket.pop() {
+                    self.bytes = self.bytes.saturating_sub(old.len());
+                }
+                if bucket.is_empty() {
+                    self.by_len.remove(&evict_key);
+                }
+            }
+        }
+        self.bytes += len;
+        self.by_len.entry(len).or_default().push(buf);
+    }
+
+    fn clear(&mut self) {
+        self.by_len.clear();
+        self.bytes = 0;
+    }
 }
 
 struct PendingRead {
     buffer: Arc<BufferInner>,
     /// Keeps the device memory alive until the async DMA read event completes.
     _held: Arc<Held>,
-    bytes: Box<[u8]>,
+    buf: PinnedReadBuf,
     from: u64,
     submission: u64,
     event: Event,
@@ -95,9 +321,11 @@ pub(crate) struct Shared {
     errors: Mutex<Errors>,
     /// What to tell once the queue has run what it was handed.
     waiting: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
-    /// In-flight non-blocking host->device writes kept alive until `clFinish`.
-    pending_writes: Mutex<PendingWrites>,
-    /// In-flight non-blocking device->host reads completed in batch on `Device::poll`.
+    /// Persistently mapped pinned H2D staging ring (lock order: strictly before `cl`).
+    upload_ring: Mutex<UploadRingState>,
+    /// Pooled write-back pinned readback buffers reused across staging `Buffer` lifetimes.
+    read_pool: Mutex<ReadPool>,
+    /// In-flight non-blocking device->host reads completed via event waits inside `Device::poll`.
     pending_reads: Mutex<Vec<PendingRead>>,
     submitted: AtomicU64,
     limits: wgpu::Limits,
@@ -106,8 +334,15 @@ pub(crate) struct Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        // Ensure all in-flight non-blocking DMA transfers complete before pinned host buffers drop.
-        let _ = lock(&self.cl).queue.finish();
+        // Ensure all in-flight non-blocking DMA transfers complete and all OpenCL buffers/mappings
+        // are released cleanly before `self.cl` (`CommandQueue` and `Context`) drops.
+        let cl = lock(&self.cl);
+        let _ = cl.queue.finish();
+        lock(&self.pending_reads).clear();
+        if let UploadRingState::Ready(ring) = &mut *lock(&self.upload_ring) {
+            ring.release(&cl);
+        }
+        lock(&self.read_pool).clear();
     }
 }
 
@@ -156,11 +391,24 @@ impl Shared {
             cl: Mutex::new(cl),
             errors: Mutex::default(),
             waiting: Mutex::default(),
-            pending_writes: Mutex::default(),
+            upload_ring: Mutex::new(UploadRingState::Uninit),
+            read_pool: Mutex::default(),
             pending_reads: Mutex::default(),
             submitted: AtomicU64::new(0),
             limits,
             info,
+        }
+    }
+
+    fn reap_upload_ring(&self) {
+        if let UploadRingState::Ready(ring) = &mut *lock(&self.upload_ring) {
+            ring.reap_completed();
+        }
+    }
+
+    fn recycle_read_buf(&self, buf: PinnedReadBuf) {
+        if buf.len() >= PIN_READ_MIN_BYTES {
+            lock(&self.read_pool).put(buf);
         }
     }
 
@@ -593,37 +841,41 @@ impl DeviceInterface for Device {
                     *all = later;
                     more
                 };
-                if has_later && !ready.is_empty() {
-                    // Wait ONLY on the OpenCL read events up to `target` without holding `self.shared.cl`
-                    // or calling `clFinish`, so newer frame submissions keep executing on the GPU.
+                let covers_target = ready.iter().any(|read| read.submission >= target);
+                if !ready.is_empty() && covers_target {
+                    // Wait ONLY on the OpenCL read events up to `target` without holding
+                    // `self.shared.cl` or calling `clFinish`, so newer frame submissions and
+                    // concurrent threads keep executing on the GPU without mutex contention.
                     let mut wait_err = None;
                     for read in &ready {
                         if let Err(err) = read.event.wait() {
                             wait_err.get_or_insert(err);
                         }
                     }
-                    {
-                        let mut writes = lock(&self.shared.pending_writes);
-                        writes.items.retain(|(seq, _, _)| *seq > target);
-                        writes.bytes = writes.items.iter().map(|(_, _, b)| b.len()).sum();
-                    }
+                    self.shared.reap_upload_ring();
                     if let Some(error) = wait_err {
                         self.shared
                             .report(format!("the readback event did not finish: {error}"));
                         for read in ready {
-                            *lock(&read.buffer.read_scratch) = Some(read.bytes);
+                            *lock(&read.buffer.read_scratch) = Some(read.buf);
                             (read.callback)(Err(wgpu::BufferAsyncError));
                         }
                     } else {
                         for read in ready {
                             *lock(&read.buffer.mapped) = Some(Mapped::Read {
-                                bytes: read.bytes,
+                                buf: read.buf,
                                 from: read.from,
                             });
                             (read.callback)(Ok(()));
                         }
                     }
-                    return Ok(wgpu::PollStatus::WaitSucceeded);
+                    let queue_empty =
+                        !has_later && self.shared.submitted.load(Ordering::Acquire) <= target;
+                    return Ok(if queue_empty {
+                        wgpu::PollStatus::QueueEmpty
+                    } else {
+                        wgpu::PollStatus::WaitSucceeded
+                    });
                 }
                 if !ready.is_empty() {
                     // Put `ready` back and fall through to full queue finish below.
@@ -634,23 +886,19 @@ impl DeviceInterface for Device {
             }
         }
         let finish_err = lock(&self.shared.cl).queue.finish().err();
-        {
-            let mut writes = lock(&self.shared.pending_writes);
-            writes.items.clear();
-            writes.bytes = 0;
-        }
+        self.shared.reap_upload_ring();
         let reads = std::mem::take(&mut *lock(&self.shared.pending_reads));
         if let Some(error) = finish_err {
             self.shared
                 .report(format!("the queue did not finish: {error}"));
             for read in reads {
-                *lock(&read.buffer.read_scratch) = Some(read.bytes);
+                *lock(&read.buffer.read_scratch) = Some(read.buf);
                 (read.callback)(Err(wgpu::BufferAsyncError));
             }
         } else {
             for read in reads {
                 *lock(&read.buffer.mapped) = Some(Mapped::Read {
-                    bytes: read.bytes,
+                    buf: read.buf,
                     from: read.from,
                 });
                 (read.callback)(Ok(()));
@@ -680,55 +928,47 @@ struct Queue {
 }
 
 impl Queue {
-    /// Enqueue a non-blocking write from an owned pinned host slice, keeping both the device
-    /// handle and host slice alive in `pending_writes` until `clFinish` completes.
-    fn write_owned(&self, held: &Arc<Held>, at: usize, owned: Box<[u8]>) {
-        if owned.is_empty() {
-            return;
-        }
-        if at
-            .checked_add(owned.len())
-            .is_none_or(|end| end > held.bytes)
-        {
-            self.shared
-                .report("a write past the end of what it writes into");
-            return;
-        }
-        if owned.len() > PENDING_WRITES_CAP {
-            self.write_blocking(held, at, &owned);
-            return;
-        }
-        let cl = lock(&self.shared.cl);
-        {
-            let mut writes = lock(&self.shared.pending_writes);
-            if writes.bytes + owned.len() > PENDING_WRITES_CAP {
-                let _ = cl.queue.finish();
-                writes.items.clear();
-                writes.bytes = 0;
+    /// Lazily initialize the persistently mapped pinned upload ring (strict lock order:
+    /// `upload_ring -> cl`).
+    fn ensure_upload_ring<'a>(
+        &self,
+        state: &'a mut UploadRingState,
+    ) -> Option<&'a mut PinnedUploadRing> {
+        if matches!(state, UploadRingState::Uninit) {
+            let cl = lock(&self.shared.cl);
+            let preferred = if cl.on_cpu {
+                UPLOAD_RING_BYTES_CPU
+            } else {
+                UPLOAD_RING_BYTES_GPU
+            };
+            let candidates = [preferred, UPLOAD_CHUNK_BYTES];
+            let mut created = None;
+            for cap in candidates {
+                let cap = cap.min(cl.most_bytes as usize);
+                if cap < UPLOAD_RING_ALIGN {
+                    continue;
+                }
+                if let Ok((mem, ptr)) = cl.pinned_upload_buffer(cap) {
+                    created = Some(PinnedUploadRing {
+                        ptr,
+                        cap,
+                        mem: Some(mem),
+                        head: 0,
+                        unflushed: false,
+                        in_flight: VecDeque::new(),
+                    });
+                    break;
+                }
             }
+            drop(cl);
+            *state = match created {
+                Some(ring) => UploadRingState::Ready(ring),
+                None => UploadRingState::Unavailable,
+            };
         }
-        let mut memory = lock(&held.memory);
-        #[expect(
-            unsafe_code,
-            reason = "non-blocking write within buffer bounds; owned Box<[u8]> and Arc<Held> remain pinned in pending_writes until clFinish"
-        )]
-        let wrote = unsafe {
-            cl.queue
-                .enqueue_write_buffer(&mut memory, CL_NON_BLOCKING, at, &owned, &[])
-        };
-        drop(memory);
-        match wrote {
-            Ok(_) => {
-                let seq = self.shared.submitted.load(Ordering::Relaxed) + 1;
-                let mut writes = lock(&self.shared.pending_writes);
-                writes.bytes += owned.len();
-                writes.items.push((seq, Arc::clone(held), owned));
-            }
-            Err(error) => {
-                drop(cl);
-                self.shared
-                    .report(format!("a write did not go up: {error}"));
-            }
+        match state {
+            UploadRingState::Ready(ring) => Some(ring),
+            UploadRingState::Uninit | UploadRingState::Unavailable => None,
         }
     }
 
@@ -762,15 +1002,111 @@ impl Queue {
         }
     }
 
-    /// `data` into `held`, `at` bytes in (async for small writes, blocking for large borrowed buffers).
+    /// Stream `data` into `held` at `at` through the persistently mapped pinned upload ring using
+    /// non-blocking 8 MiB ring-DMA chunks (pipelining CPU writes with PCIe SDMA and avoiding
+    /// `CL_BLOCKING` stalls or per-frame pageable KFD pinning).
     fn write(&self, held: &Arc<Held>, at: usize, data: &[u8]) {
         if data.is_empty() {
             return;
         }
-        if data.len() <= ASYNC_WRITE_COPY_MAX {
-            self.write_owned(held, at, data.to_vec().into_boxed_slice());
-        } else {
+        if at
+            .checked_add(data.len())
+            .is_none_or(|end| end > held.bytes)
+        {
+            self.shared
+                .report("a write past the end of what it writes into");
+            return;
+        }
+        let mut state = lock(&self.shared.upload_ring);
+        let Some(ring) = self.ensure_upload_ring(&mut state) else {
+            drop(state);
             self.write_blocking(held, at, data);
+            return;
+        };
+        let chunk_cap = UPLOAD_CHUNK_BYTES.min(ring.cap);
+        let multi_chunk = data.len() > chunk_cap;
+        let mut off = 0usize;
+        while off < data.len() {
+            let len = (data.len() - off).min(chunk_cap);
+            let src = &data[off..off + len];
+            if let Err(why) =
+                ring.write_chunk(&self.shared, held, at + off, len, multi_chunk, |dst| {
+                    dst.copy_from_slice(src)
+                })
+            {
+                drop(state);
+                self.shared.report(why);
+                return;
+            }
+            off += len;
+        }
+    }
+
+    /// Pack strided texture rows directly from `data` into the pinned upload ring in contiguous
+    /// row batches, eliminating intermediate heap `Vec` allocation and page faults.
+    fn write_strided(&self, held: &Arc<Held>, data: &[u8], spans: &[Span], row_bytes: usize) {
+        if spans.is_empty() || row_bytes == 0 {
+            return;
+        }
+        let mut state = lock(&self.shared.upload_ring);
+        let Some(ring) = self.ensure_upload_ring(&mut state) else {
+            drop(state);
+            for span in spans {
+                self.write_blocking(
+                    held,
+                    span.texture,
+                    &data[span.other..span.other + span.bytes],
+                );
+            }
+            return;
+        };
+        if row_bytes > ring.cap {
+            drop(state);
+            for span in spans {
+                self.write(
+                    held,
+                    span.texture,
+                    &data[span.other..span.other + span.bytes],
+                );
+            }
+            return;
+        }
+        let chunk_cap = UPLOAD_CHUNK_BYTES.min(ring.cap);
+        let rows_per_chunk = (chunk_cap / row_bytes).max(1);
+        let multi_chunk = spans.len() > rows_per_chunk;
+        let mut row_idx = 0usize;
+        while row_idx < spans.len() {
+            let batch_end = (row_idx + rows_per_chunk).min(spans.len());
+            let batch = &spans[row_idx..batch_end];
+            let chunk_bytes = batch.len() * row_bytes;
+            let dst_at = batch[0].texture;
+            if dst_at
+                .checked_add(chunk_bytes)
+                .is_none_or(|end| end > held.bytes)
+            {
+                drop(state);
+                self.shared
+                    .report("a write past the end of what it writes into");
+                return;
+            }
+            if let Err(why) = ring.write_chunk(
+                &self.shared,
+                held,
+                dst_at,
+                chunk_bytes,
+                multi_chunk,
+                |dst| {
+                    for (r, span) in batch.iter().enumerate() {
+                        let out = &mut dst[r * row_bytes..(r + 1) * row_bytes];
+                        out.copy_from_slice(&data[span.other..span.other + row_bytes]);
+                    }
+                },
+            ) {
+                drop(state);
+                self.shared.report(why);
+                return;
+            }
+            row_idx = batch_end;
         }
     }
 }
@@ -832,13 +1168,9 @@ impl QueueInterface for Queue {
         };
         let spans = rows.spans();
         if spans.len() > 1 && rows.texture_step == rows.bytes {
-            // Pack strided host rows into one contiguous buffer so PCIe upload is a single
-            // write instead of up to thousands of per-row blocking round-trips.
-            let mut packed = Vec::with_capacity(rows.bytes * rows.count);
-            for span in &spans {
-                packed.extend_from_slice(&data[span.other..span.other + span.bytes]);
-            }
-            self.write_owned(&inner.held, rows.texture, packed.into_boxed_slice());
+            // Pack strided host rows directly into the pinned upload ring in row batches so PCIe
+            // upload avoids per-row round-trips and per-frame multi-megabyte heap allocations.
+            self.write_strided(&inner.held, data, &spans, rows.bytes);
         } else {
             for span in spans {
                 self.write(
@@ -967,7 +1299,7 @@ enum Mapped {
     /// Nothing yet: what is written through it goes up as each view of it is let go.
     ToWrite,
     /// What was read back, from `from` bytes in.
-    Read { bytes: Box<[u8]>, from: u64 },
+    Read { buf: PinnedReadBuf, from: u64 },
 }
 
 struct BufferInner {
@@ -975,9 +1307,20 @@ struct BufferInner {
     /// None where the device had no memory for it.
     held: Option<Arc<Held>>,
     mapped: Mutex<Option<Mapped>>,
-    /// Reusable fixed-address host readback buffer kept across pooled staging frames to avoid
-    /// repeated multi-megabyte mmap/page-fault/munmap cycles on 4K readback.
-    read_scratch: Mutex<Option<Box<[u8]>>>,
+    /// Reusable fixed-address write-back pinned host readback buffer kept across pooled staging
+    /// frames to avoid repeated multi-megabyte mmap/page-fault/KFD-pin cycles on 4K readback.
+    read_scratch: Mutex<Option<PinnedReadBuf>>,
+}
+
+impl Drop for BufferInner {
+    fn drop(&mut self) {
+        if let Some(buf) = lock(&self.read_scratch).take() {
+            self.shared.recycle_read_buf(buf);
+        }
+        if let Some(Mapped::Read { buf, .. }) = lock(&self.mapped).take() {
+            self.shared.recycle_read_buf(buf);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1013,27 +1356,61 @@ impl BufferInterface for Buffer {
                 let len = to - from;
                 if len == 0 {
                     *lock(&inner.mapped) = Some(Mapped::Read {
-                        bytes: Box::new([]),
+                        buf: PinnedReadBuf::empty(),
                         from: range.start,
                     });
                     lock(&inner.shared.waiting).push(Box::new(move || callback(Ok(()))));
                     return;
                 }
-                let mut bytes = match lock(&inner.read_scratch).take() {
-                    Some(buf) if buf.len() == len => buf,
-                    _ => vec![0u8; len].into_boxed_slice(),
+                let recycled = match lock(&inner.read_scratch).take() {
+                    Some(buf) if buf.len() == len => Some(buf),
+                    Some(other) => {
+                        inner.shared.recycle_read_buf(other);
+                        lock(&inner.shared.read_pool).take(len)
+                    }
+                    None => lock(&inner.shared.read_pool).take(len),
                 };
+                // Allocate fresh host memory outside `shared.cl` so page faulting does not stall
+                // other threads submitting GPU work.
+                let fresh_bytes = recycled
+                    .is_none()
+                    .then(|| vec![0u8; len].into_boxed_slice());
+
                 let cl = lock(&inner.shared.cl);
+                let mut buf = match recycled {
+                    Some(buf) => buf,
+                    None => {
+                        let mut bytes = fresh_bytes.expect("allocated when recycled is None");
+                        let pin = (!cl.on_cpu && len >= PIN_READ_MIN_BYTES)
+                            .then(|| {
+                                #[expect(
+                                    unsafe_code,
+                                    reason = "bytes is a fixed-address Box<[u8]> stored after pin in PinnedReadBuf so pin always drops before bytes"
+                                )]
+                                // SAFETY: `bytes` is heap-allocated, immobile in `Box<[u8]>`, and
+                                // declared after `pin` in `PinnedReadBuf`, guaranteeing `pin`
+                                // drops before `bytes` is freed.
+                                unsafe { cl.register_host_buffer(bytes.as_mut_ptr(), len) }.ok()
+                            })
+                            .flatten();
+                        PinnedReadBuf { _pin: pin, bytes }
+                    }
+                };
                 let memory = lock(&held.memory);
                 // Non-blocking read on the in-order queue pipelines multiple multi-AOV readbacks
-                // over PCIe and resolves them together in one `clFinish` inside `Device::poll`.
+                // over PCIe and resolves them via event waits inside `Device::poll`.
                 #[expect(
                     unsafe_code,
-                    reason = "non-blocking read within buffer bounds into a Box<[u8]> kept pinned and unaliased in pending_reads until clFinish"
+                    reason = "non-blocking read within buffer bounds into a PinnedReadBuf kept immobile and unaliased in pending_reads until its event completes"
                 )]
                 let read = unsafe {
-                    cl.queue
-                        .enqueue_read_buffer(&memory, CL_NON_BLOCKING, from, &mut bytes, &[])
+                    cl.queue.enqueue_read_buffer(
+                        &memory,
+                        CL_NON_BLOCKING,
+                        from,
+                        &mut buf.bytes,
+                        &[],
+                    )
                 };
                 drop(memory);
                 match read {
@@ -1043,7 +1420,7 @@ impl BufferInterface for Buffer {
                         lock(&inner.shared.pending_reads).push(PendingRead {
                             buffer: Arc::clone(inner),
                             _held: Arc::clone(held),
-                            bytes,
+                            buf,
                             from: range.start,
                             submission,
                             event,
@@ -1052,7 +1429,7 @@ impl BufferInterface for Buffer {
                     }
                     Err(error) => {
                         drop(cl);
-                        *lock(&inner.read_scratch) = Some(bytes);
+                        *lock(&inner.read_scratch) = Some(buf);
                         inner
                             .shared
                             .report(format!("a buffer did not come back: {error}"));
@@ -1075,50 +1452,78 @@ impl BufferInterface for Buffer {
     ) -> Result<DispatchBufferMappedRange, wgpu::MapRangeError> {
         let length = (sub_range.end - sub_range.start) as usize;
         let mut mapped = lock(&self.0.mapped);
-        let bytes = match mapped.as_mut() {
-            Some(Mapped::ToWrite) => vec![0u8; length],
-            Some(Mapped::Read { bytes, from }) => {
+        let (storage, writes, recycle) = match mapped.as_mut() {
+            Some(Mapped::ToWrite) => (MappedStorage::Owned(vec![0u8; length]), true, None),
+            Some(Mapped::Read { buf, from }) => {
                 let start = sub_range.start.saturating_sub(*from) as usize;
-                if sub_range.start == *from && length == bytes.len() {
-                    // All of it: handed over as it is with zero copy.
-                    std::mem::replace(bytes, Box::new([])).into_vec()
+                if sub_range.start == *from && length == buf.len() {
+                    // Full-range read: hand over the pinned WB buffer directly with zero copy and
+                    // zero reallocation, preserving its `CL_MEM_USE_HOST_PTR` registration.
+                    let owned = std::mem::replace(buf, PinnedReadBuf::empty());
+                    let recycle = (!owned.is_empty()).then(|| self.0.clone());
+                    (MappedStorage::Pinned(owned), false, recycle)
                 } else {
-                    bytes.get(start..start + length).unwrap_or(&[]).to_vec()
+                    let slice = buf.bytes.get(start..start + length).unwrap_or(&[]).to_vec();
+                    (MappedStorage::Owned(slice), false, None)
                 }
             }
-            None => Vec::new(),
+            None => (MappedStorage::Owned(Vec::new()), false, None),
         };
-        let writes = matches!(mapped.as_ref(), Some(Mapped::ToWrite));
-        let recycle = (!writes && !bytes.is_empty()).then(|| self.0.clone());
         Ok(DispatchBufferMappedRange::custom(MappedRange {
-            bytes,
+            storage,
             into: writes.then(|| (self.0.clone(), sub_range.start as usize)),
             recycle,
         }))
     }
 
     fn unmap(&self) {
-        if let Some(Mapped::Read { bytes, .. }) = lock(&self.0.mapped).take()
-            && !bytes.is_empty()
+        if let Some(Mapped::Read { buf, .. }) = lock(&self.0.mapped).take()
+            && !buf.is_empty()
         {
-            *lock(&self.0.read_scratch) = Some(bytes);
+            *lock(&self.0.read_scratch) = Some(buf);
         }
     }
 
     fn destroy(&self) {}
 }
 
-/// A view of a mapped buffer: bytes of its own, which go up as it is let go where the mapping
-/// is one to write through, or return to the buffer's scratch pool when read-only.
+enum MappedStorage {
+    Owned(Vec<u8>),
+    Pinned(PinnedReadBuf),
+}
+
+impl MappedStorage {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Pinned(buf) => &buf.bytes,
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Pinned(buf) => &mut buf.bytes,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+/// A view of a mapped buffer: bytes of its own, which go up through the pinned upload ring as it is
+/// let go where the mapping is one to write through, or return directly to the buffer's pinned
+/// scratch slot when read-only.
 struct MappedRange {
-    bytes: Vec<u8>,
+    storage: MappedStorage,
     into: Option<(Arc<BufferInner>, usize)>,
     recycle: Option<Arc<BufferInner>>,
 }
 
 impl std::fmt::Debug for MappedRange {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} mapped bytes", self.bytes.len())
+        write!(f, "{} mapped bytes", self.storage.len())
     }
 }
 
@@ -1128,15 +1533,15 @@ impl std::fmt::Debug for MappedRange {
 )]
 impl BufferMappedRangeInterface for MappedRange {
     fn len(&self) -> usize {
-        self.bytes.len()
+        self.storage.len()
     }
 
     unsafe fn read_slice(&self) -> &[u8] {
-        &self.bytes
+        self.storage.as_slice()
     }
 
     unsafe fn write_slice(&mut self) -> WriteOnly<'_, [u8]> {
-        WriteOnly::from_mut(self.bytes.as_mut_slice())
+        WriteOnly::from_mut(self.storage.as_mut_slice())
     }
 }
 
@@ -1144,18 +1549,20 @@ impl Drop for MappedRange {
     fn drop(&mut self) {
         if let Some((buffer, at)) = self.into.take() {
             if let Some(held) = &buffer.held {
-                let owned = std::mem::take(&mut self.bytes).into_boxed_slice();
+                let bytes = self.storage.as_slice();
                 Queue {
                     shared: buffer.shared.clone(),
                 }
-                .write_owned(held, at, owned);
+                .write(held, at, bytes);
             }
             return;
         }
         if let Some(buffer) = self.recycle.take() {
-            let bytes = std::mem::take(&mut self.bytes);
-            if !bytes.is_empty() {
-                *lock(&buffer.read_scratch) = Some(bytes.into_boxed_slice());
+            let taken = std::mem::replace(&mut self.storage, MappedStorage::Owned(Vec::new()));
+            if let MappedStorage::Pinned(buf) = taken
+                && !buf.is_empty()
+            {
+                *lock(&buffer.read_scratch) = Some(buf);
             }
         }
     }

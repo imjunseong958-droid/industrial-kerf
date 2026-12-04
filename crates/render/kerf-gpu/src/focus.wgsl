@@ -61,36 +61,70 @@ fn radius_at(x: i32, y: i32) -> f32 {
     return min(u.focus.y * abs(depth - u.focus.x) / depth, u.focus.z);
 }
 
-// A tile at a time, one invocation to each, so `found` is touched once a tile and not once a pixel.
-// A radius is never negative, so its bits are in the same order as it is.
-@compute @workgroup_size(1)
-fn find_reach(@builtin(global_invocation_id) id: vec3<u32>) {
-    let start = vec2<i32>(id.xy) * TILE;
-    let end = min(start + TILE, u.size.xy);
-    var low = end;
-    var high = start - 1;
-    var reach = 0.0;
-    for (var y = start.y; y < end.y; y++) {
-        for (var x = start.x; x < end.x; x++) {
-            if textureLoad(src, vec2(x, y), 0).a > 0.0 {
-                low = min(low, vec2(x, y));
-                high = max(high, vec2(x, y));
-                reach = max(reach, radius_at(x, y));
-            }
+// Workgroup-shared scratch for parallel tile reductions (`find_reach`, `find_range`) and tiled
+// Hillis-Steele prefix scans (`row_sums`). Each entry point only reserves what it references.
+var<workgroup> wg_left: array<u32, 256>;
+var<workgroup> wg_top: array<u32, 256>;
+var<workgroup> wg_right: array<u32, 256>;
+var<workgroup> wg_bottom: array<u32, 256>;
+var<workgroup> wg_reach: array<u32, 256>;
+var<workgroup> scan_a: array<vec4<f32>, 256>;
+var<workgroup> scan_b: array<vec4<f32>, 256>;
+
+// A 16x16 tile at a time, one thread per pixel across full Wave64 wavefronts, reducing in LDS so
+// `found` is touched once per non-empty tile and not once per pixel. A radius is never negative,
+// so its IEEE-754 bits are in the same order as its float value.
+@compute @workgroup_size(16, 16)
+fn find_reach(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let x = i32(id.x);
+    let y = i32(id.y);
+    var lx = 0xffffffffu;
+    var ly = 0xffffffffu;
+    var hx = 0u;
+    var hy = 0u;
+    var r = 0u;
+    if x < u.size.x && y < u.size.y {
+        if textureLoad(src, vec2(x, y), 0).a > 0.0 {
+            lx = id.x;
+            ly = id.y;
+            hx = id.x;
+            hy = id.y;
+            r = bitcast<u32>(max(radius_at(x, y), 0.0));
         }
     }
-    if high.x < start.x {
-        return;
+    wg_left[lid] = lx;
+    wg_top[lid] = ly;
+    wg_right[lid] = hx;
+    wg_bottom[lid] = hy;
+    wg_reach[lid] = r;
+    workgroupBarrier();
+    for (var stride = 128u; stride > 0u; stride >>= 1u) {
+        if lid < stride {
+            wg_left[lid] = min(wg_left[lid], wg_left[lid + stride]);
+            wg_top[lid] = min(wg_top[lid], wg_top[lid + stride]);
+            wg_right[lid] = max(wg_right[lid], wg_right[lid + stride]);
+            wg_bottom[lid] = max(wg_bottom[lid], wg_bottom[lid + stride]);
+            wg_reach[lid] = max(wg_reach[lid], wg_reach[lid + stride]);
+        }
+        workgroupBarrier();
     }
-    atomicMin(&found[LEFT], u32(low.x));
-    atomicMin(&found[TOP], u32(low.y));
-    atomicMax(&found[RIGHT], u32(high.x));
-    atomicMax(&found[BOTTOM], u32(high.y));
-    atomicMax(&found[REACH], bitcast<u32>(reach));
+    if lid == 0u && wg_left[0u] != 0xffffffffu {
+        atomicMin(&found[LEFT], wg_left[0u]);
+        atomicMin(&found[TOP], wg_top[0u]);
+        atomicMax(&found[RIGHT], wg_right[0u]);
+        atomicMax(&found[BOTTOM], wg_bottom[0u]);
+        atomicMax(&found[REACH], wg_reach[0u]);
+    }
 }
 
-@compute @workgroup_size(1)
-fn find_range(@builtin(global_invocation_id) id: vec3<u32>) {
+@compute @workgroup_size(16, 16)
+fn find_range(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
     let reach = bitcast<f32>(atomicLoad(&found[REACH]));
     let margin = i32(ceil(reach * u.margin.x) + u.margin.y);
     let area_low = max(vec2(i32(atomicLoad(&found[LEFT])), i32(atomicLoad(&found[TOP]))) - margin, vec2(0));
@@ -98,22 +132,33 @@ fn find_range(@builtin(global_invocation_id) id: vec3<u32>) {
         vec2(i32(atomicLoad(&found[RIGHT])), i32(atomicLoad(&found[BOTTOM]))) + margin,
         u.size.xy - 1,
     );
-    let start = max(vec2<i32>(id.xy) * TILE, area_low);
-    let end = min((vec2<i32>(id.xy) + 1) * TILE - 1, area_high);
-    if end.x < start.x || end.y < start.y {
-        return;
+    let x = i32(id.x);
+    let y = i32(id.y);
+    var lo = 0x7f7fffffu;
+    var hi = 0u;
+    var has_any = 0u;
+    if x >= area_low.x && x <= area_high.x && y >= area_low.y && y <= area_high.y {
+        let bits = bitcast<u32>(max(radius_at(x, y), 0.0));
+        lo = bits;
+        hi = bits;
+        has_any = 1u;
     }
-    var least = 1e30;
-    var most = 0.0;
-    for (var y = start.y; y <= end.y; y++) {
-        for (var x = start.x; x <= end.x; x++) {
-            let radius = radius_at(x, y);
-            least = min(least, radius);
-            most = max(most, radius);
+    wg_left[lid] = lo;
+    wg_right[lid] = hi;
+    wg_top[lid] = has_any;
+    workgroupBarrier();
+    for (var stride = 128u; stride > 0u; stride >>= 1u) {
+        if lid < stride {
+            wg_left[lid] = min(wg_left[lid], wg_left[lid + stride]);
+            wg_right[lid] = max(wg_right[lid], wg_right[lid + stride]);
+            wg_top[lid] = wg_top[lid] | wg_top[lid + stride];
         }
+        workgroupBarrier();
     }
-    atomicMin(&found[LEAST], bitcast<u32>(least));
-    atomicMax(&found[MOST], bitcast<u32>(most));
+    if lid == 0u && wg_top[0u] != 0u {
+        atomicMin(&found[LEAST], wg_left[0u]);
+        atomicMax(&found[MOST], wg_right[0u]);
+    }
 }
 
 // `focus::shrunk`, over what a gather reads.
@@ -136,34 +181,66 @@ fn shrink(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(dst, at, sum / count);
 }
 
-// `focus::running_sums` over what a gather reads, a row to an invocation. A gather only takes one sum
-// from another, so a row may start counting where it is first read.
-@compute @workgroup_size(1)
-fn row_sums(@builtin(global_invocation_id) id: vec3<u32>) {
-    let y = i32(id.x) + u.area.y;
+// `focus::running_sums` over what a gather reads, one 256-thread workgroup per row using coalesced
+// tiled Hillis-Steele inclusive prefix scans (8 LDS barriers per 256-pixel tile, full Wave64
+// occupancy, and O(log 256 + W/256) rounding error).
+@compute @workgroup_size(256)
+fn row_sums(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let y = i32(wid.x) + u.area.y;
     let w = u.size.x;
     let room = u.size.z;
     let start = u.area.x;
     let end = u.area.z;
-    var sum = vec4(0.0);
-    textureStore(dst, vec2(room + start, y), sum);
+    if lid == 0u {
+        textureStore(dst, vec2(room + start, y), vec4(0.0));
+    }
     if start == 0 {
         let first = textureLoad(src, vec2(0, y), 0);
-        for (var index = room - 1; index >= 0; index--) {
-            sum -= first;
-            textureStore(dst, vec2(index, y), sum);
+        for (var index = i32(lid); index < room; index += 256) {
+            textureStore(dst, vec2(index, y), -first * f32(room - index));
         }
     }
-    sum = vec4(0.0);
-    for (var x = start; x <= end; x++) {
-        sum += textureLoad(src, vec2(x, y), 0);
-        textureStore(dst, vec2(room + x + 1, y), sum);
+    var carry = vec4(0.0);
+    for (var base = start; base <= end; base += 256) {
+        let x = base + i32(lid);
+        var v = vec4(0.0);
+        if x <= end {
+            v = textureLoad(src, vec2(x, y), 0);
+        }
+        scan_a[lid] = v;
+        workgroupBarrier();
+        for (var s = 0u; s < 4u; s++) {
+            let o1 = 1u << (s * 2u);
+            var t1 = scan_a[lid];
+            if lid >= o1 {
+                t1 += scan_a[lid - o1];
+            }
+            scan_b[lid] = t1;
+            workgroupBarrier();
+
+            let o2 = o1 << 1u;
+            var t2 = scan_b[lid];
+            if lid >= o2 {
+                t2 += scan_b[lid - o2];
+            }
+            scan_a[lid] = t2;
+            workgroupBarrier();
+        }
+        let tile_sum = scan_a[lid];
+        let tile_total = scan_a[255u];
+        if x <= end {
+            textureStore(dst, vec2(room + x + 1, y), carry + tile_sum);
+        }
+        carry += tile_total;
+        workgroupBarrier();
     }
     if end == w - 1 {
         let last = textureLoad(src, vec2(w - 1, y), 0);
-        for (var past = room + w + 1; past < w + 2 * room + 1; past++) {
-            sum += last;
-            textureStore(dst, vec2(past, y), sum);
+        for (var k = i32(lid); k < room; k += 256) {
+            textureStore(dst, vec2(room + w + 1 + k, y), carry + last * f32(k + 1));
         }
     }
 }

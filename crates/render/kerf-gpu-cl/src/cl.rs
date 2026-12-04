@@ -7,8 +7,12 @@ use opencl3::device::{
     get_all_devices, Device, CL_DEVICE_TYPE_ACCELERATOR, CL_DEVICE_TYPE_CPU, CL_DEVICE_TYPE_GPU,
 };
 use opencl3::kernel::Kernel;
-use opencl3::memory::{Buffer, CL_MEM_READ_WRITE};
+use opencl3::memory::{
+    Buffer, CL_MAP_WRITE, CL_MEM_ALLOC_HOST_PTR, CL_MEM_HOST_WRITE_ONLY, CL_MEM_READ_WRITE,
+    CL_MEM_USE_HOST_PTR,
+};
 use opencl3::program::Program;
+use opencl3::types::{cl_mem, CL_BLOCKING};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
@@ -19,7 +23,7 @@ use std::sync::Arc;
 pub(crate) type Memory = Buffer<u8>;
 
 /// Bump whenever OpenCL codegen / binary cache layout changes.
-const BINARY_CACHE_VERSION: &str = "kerf-opencl-bin-v1";
+const BINARY_CACHE_VERSION: &str = "kerf-opencl-bin-v3";
 
 pub(crate) struct Cl {
     pub context: Context,
@@ -28,7 +32,8 @@ pub(crate) struct Cl {
     pub name: String,
     /// It is a CPU that runs OpenCL, as a GPU's driver on a CPU is to wgpu.
     pub on_cpu: bool,
-    /// It has doubles, which a float's quotients, roots and powers are worked out through.
+    /// When explicitly opted in (`KERF_OPENCL_EXACT=1` on a `cl_khr_fp64` device), promotes float
+    /// quotients, roots, and powers through doubles and disables FMA contraction.
     pub exact: bool,
     /// The most bytes one buffer holds.
     pub most_bytes: u64,
@@ -73,9 +78,15 @@ impl Cl {
             .unwrap_or_default()
             .trim()
             .to_owned();
-        let exact = extensions
+        let has_fp64 = extensions
             .split_whitespace()
             .any(|ext| ext == "cl_khr_fp64");
+        // Default to native FP32 + FMA contraction so accelerators like MI250 avoid blanket FP64
+        // promotions and VGPR doubling; opt into strict FP64 promotion with `KERF_OPENCL_EXACT=1`.
+        let exact_requested = std::env::var("KERF_OPENCL_EXACT").is_ok_and(|v| {
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+        });
+        let exact = has_fp64 && exact_requested;
         let cache_disabled = std::env::var("KERF_OPENCL_CACHE")
             .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("off"));
         let cache_dir = (!cache_disabled)
@@ -189,5 +200,62 @@ impl Cl {
         }
         .map_err(|error| error.to_string())?;
         Ok(memory)
+    }
+
+    /// Allocate and persistently map a write-only page-locked host staging buffer
+    /// (`CL_MEM_ALLOC_HOST_PTR | CL_MEM_HOST_WRITE_ONLY`) for non-blocking H2D ring DMA.
+    pub fn pinned_upload_buffer(&self, bytes: usize) -> Result<(Memory, *mut u8), String> {
+        let bytes = bytes.max(256);
+        #[expect(
+            unsafe_code,
+            reason = "allocates a page-locked OpenCL staging buffer and maps it once for host writes"
+        )]
+        let (mem, ptr) = unsafe {
+            let mem = Buffer::<u8>::create(
+                &self.context,
+                CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR | CL_MEM_HOST_WRITE_ONLY,
+                bytes,
+                std::ptr::null_mut(),
+            )
+            .map_err(|error| error.to_string())?;
+            let mut mapped: cl_mem = std::ptr::null_mut();
+            self.queue
+                .enqueue_map_buffer(&mem, CL_BLOCKING, CL_MAP_WRITE, 0, bytes, &mut mapped, &[])
+                .map_err(|error| error.to_string())?;
+            if mapped.is_null() {
+                return Err("clEnqueueMapBuffer returned null".to_owned());
+            }
+            (mem, mapped.cast::<u8>())
+        };
+        Ok((mem, ptr))
+    }
+
+    /// Pin and register an existing cacheable write-back host allocation with OpenCL
+    /// (`CL_MEM_USE_HOST_PTR`) so even the first D2H readback runs at full PCIe SDMA speed while
+    /// keeping full write-back CPU read bandwidth.
+    ///
+    /// # Safety
+    /// The caller must ensure `ptr` remains valid and unmoved for `bytes` bytes until the returned
+    /// [`Memory`] is dropped.
+    #[expect(
+        unsafe_code,
+        reason = "registers a pinned host slice with OpenCL via CL_MEM_USE_HOST_PTR; caller upholds lifetime and immobility"
+    )]
+    pub unsafe fn register_host_buffer(
+        &self,
+        ptr: *mut u8,
+        bytes: usize,
+    ) -> Result<Memory, String> {
+        // SAFETY: Caller guarantees `ptr` points to at least `bytes` valid, immobile bytes that
+        // outlive the returned `Buffer<u8>`.
+        unsafe {
+            Buffer::<u8>::create(
+                &self.context,
+                CL_MEM_READ_WRITE | CL_MEM_USE_HOST_PTR,
+                bytes,
+                ptr.cast(),
+            )
+        }
+        .map_err(|error| error.to_string())
     }
 }
