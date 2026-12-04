@@ -129,6 +129,29 @@ pub(crate) struct SynthArgs {
 }
 
 #[derive(Debug, clap::Args)]
+pub(crate) struct WorldArgs {
+    #[command(subcommand)]
+    pub(crate) action: WorldAction,
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub(crate) enum WorldAction {
+    /// Bake a multi-frame projective UV atlas, harmonic K-handle cage, and SH light probe from a JSON spec.
+    Bake {
+        /// Path to a `WorldBakeSpec` JSON file (or `-` to read from stdin).
+        spec: PathBuf,
+        /// Optional output raw RGB atlas path (overrides `out_atlas_rgb_path` in the spec).
+        #[arg(long)]
+        out_atlas: Option<PathBuf>,
+    },
+    /// Print the compact `< 4 KB` Sovereign 4D World Matrix Sheet for a saved `world.json` or world directory.
+    Sheet {
+        /// Saved world directory containing `world.json`, or direct path to `world.json`.
+        world: PathBuf,
+    },
+}
+
+#[derive(Debug, clap::Args)]
 pub(crate) struct RunArgs {
     /// Python authoring script to execute with the `kerf` SDK on `PYTHONPATH`.
     pub(crate) script: PathBuf,
@@ -586,6 +609,155 @@ pub(crate) fn run_synth(args: &SynthArgs, requested_dir: Option<&Path>) -> Resul
     let (_scene, report) = kerf_engine::analysis::synth::write_synth_glb(&spec, &out_path, &label)?;
     println!("{}", serde_json::to_string(&report)?);
     Ok(())
+}
+
+pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Result<()> {
+    match &args.action {
+        WorldAction::Bake { spec, out_atlas } => {
+            let (raw, base_dir) = if spec.as_os_str() == "-" {
+                use std::io::Read;
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                let base = requested_dir
+                    .map(Path::to_path_buf)
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| PathBuf::from("."));
+                (buf, base)
+            } else {
+                let raw = std::fs::read_to_string(spec)
+                    .map_err(|e| anyhow!("reading {}: {e}", spec.display()))?;
+                let abs = std::path::absolute(spec).unwrap_or_else(|_| spec.clone());
+                let base = abs
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                (raw, base)
+            };
+            let mut parsed: kerf_engine::analysis::world_atlas::WorldBakeSpec =
+                serde_json::from_str(&raw)
+                    .map_err(|e| anyhow!("parsing WorldBakeSpec JSON: {e}"))?;
+            if let Some(out) = out_atlas {
+                let candidate = if out.is_absolute() {
+                    out.clone()
+                } else if let Some(dir) = requested_dir {
+                    dir.join(out)
+                } else {
+                    out.clone()
+                };
+                parsed.out_atlas_rgb_path =
+                    Some(std::path::absolute(&candidate).unwrap_or(candidate));
+            }
+            let report =
+                kerf_engine::analysis::world_atlas::run_world_bake_spec(&parsed, &base_dir)
+                    .map_err(|e| anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string(&report)?);
+            Ok(())
+        }
+        WorldAction::Sheet { world } => {
+            let resolved = if world.is_absolute() {
+                world.clone()
+            } else if let Some(dir) = requested_dir {
+                dir.join(world)
+            } else {
+                world.clone()
+            };
+            let candidate = if resolved.is_dir() {
+                resolved.join("world.json")
+            } else {
+                resolved
+            };
+            let raw = std::fs::read_to_string(&candidate)
+                .map_err(|e| anyhow!("reading {}: {e}", candidate.display()))?;
+            let doc: Value = serde_json::from_str(&raw)
+                .map_err(|e| anyhow!("parsing {}: {e}", candidate.display()))?;
+            let sheet = build_compact_world_sheet(&doc);
+            println!("{}", serde_json::to_string(&sheet)?);
+            Ok(())
+        }
+    }
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn compact_vec3(v: Option<&Value>) -> Value {
+    match v.and_then(Value::as_array) {
+        Some(arr) if arr.len() >= 3 => json!([
+            round3(arr[0].as_f64().unwrap_or(0.0)),
+            round3(arr[1].as_f64().unwrap_or(0.0)),
+            round3(arr[2].as_f64().unwrap_or(0.0)),
+        ]),
+        _ => json!([0.0, 0.0, 0.0]),
+    }
+}
+
+fn build_compact_world_sheet(doc: &Value) -> Value {
+    if let Some(sheet) = doc.get("matrix_sheet").filter(|v| v.is_object()) {
+        return sheet.clone();
+    }
+    let objects: Vec<Value> = doc
+        .get("objects")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|o| {
+                    let handles: Vec<Value> = o
+                        .get("handles")
+                        .and_then(Value::as_array)
+                        .map(|hs| {
+                            hs.iter()
+                                .map(|h| {
+                                    json!({
+                                        "i": h.get("index").and_then(Value::as_u64).unwrap_or(0),
+                                        "name": h.get("name").and_then(Value::as_str).unwrap_or(""),
+                                        "at": compact_vec3(h.get("anchor_world")),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    json!({
+                        "id": o.get("id").and_then(Value::as_str).unwrap_or(""),
+                        "kind": o.get("kind").and_then(Value::as_str).unwrap_or("mesh"),
+                        "origin": compact_vec3(o.get("mid_world")),
+                        "height": round3(o.get("tall_world").and_then(Value::as_f64).unwrap_or(1.0)),
+                        "material": o.get("material_mode").and_then(Value::as_str).unwrap_or("unlit_footage"),
+                        "physics": o.get("physics").and_then(Value::as_str).unwrap_or("none"),
+                        "handles": handles,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let lights: Vec<Value> = doc
+        .get("lights")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|l| {
+                    json!({
+                        "id": l.get("id").and_then(Value::as_str).unwrap_or(""),
+                        "kind": l.get("kind").and_then(Value::as_str).unwrap_or("point"),
+                        "color": l.get("color").and_then(Value::as_str).unwrap_or("#ffffff"),
+                        "intensity": round3(l.get("intensity").and_then(Value::as_f64).unwrap_or(1.0)),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({
+        "schema": "kerf.world.sheet.v1",
+        "size": doc.get("size").cloned().unwrap_or_else(|| json!([1280, 720])),
+        "fps": doc.get("fps").cloned().unwrap_or_else(|| json!(30.0)),
+        "duration_s": doc.get("duration_s").cloned().unwrap_or_else(|| json!(2.0)),
+        "camera": {
+            "keys": doc.get("camera").and_then(|c| c.get("keys")).and_then(Value::as_array).map_or(0, Vec::len),
+            "delta_applied": doc.get("camera").and_then(|c| c.get("delta_applied")).and_then(Value::as_bool).unwrap_or(false),
+        },
+        "objects": objects,
+        "lights": lights,
+    })
 }
 
 fn find_python_sdk_dir() -> Option<PathBuf> {

@@ -1480,3 +1480,280 @@ print(json.dumps({"ok": True, "has_vision_deps": has_vision_deps, "mold_tris": m
         assert!(mold_glb.is_file(), "expected mold GLB at {mold_glb:?}");
     }
 }
+
+#[test]
+fn kerf_world_bake_and_sheet_cli_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = 24u32;
+    let h = 24u32;
+    // Build a 1x1 quad spanning the full unit frame at resting camera depth (z = 0 -> ahead = f_rest).
+    let f_rest = 0.5 / (20.0f64.to_radians()).tan();
+    let positions = vec![
+        [-0.5, -0.5, 0.0],
+        [0.5, -0.5, 0.0],
+        [-0.5, 0.5, 0.0],
+        [0.5, 0.5, 0.0],
+    ];
+    let uvs = vec![[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+    let triangles = vec![[0u32, 2, 3], [0, 3, 1]];
+
+    // Two observations: frame 0 masks out left half (filled with magenta), frame 1 masks out right half (cyan).
+    let mut f0 = vec![0u8; (w * h * 3) as usize];
+    let mut m0 = vec![255u8; (w * h) as usize];
+    let mut f1 = vec![0u8; (w * h * 3) as usize];
+    let mut m1 = vec![255u8; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let p = (y * w + x) as usize;
+            let gt = [80u8, 170u8, 220u8];
+            if x < w / 2 + 2 {
+                m0[p] = 0;
+                f0[p * 3..p * 3 + 3].copy_from_slice(&[255, 0, 255]);
+            } else {
+                f0[p * 3..p * 3 + 3].copy_from_slice(&gt);
+            }
+            if x + 2 >= w / 2 {
+                m1[p] = 0;
+                f1[p * 3..p * 3 + 3].copy_from_slice(&[0, 255, 255]);
+            } else {
+                f1[p * 3..p * 3 + 3].copy_from_slice(&gt);
+            }
+        }
+    }
+
+    let atlas_out = dir.path().join("baked.rgb");
+    let spec_path = dir.path().join("bake_spec.json");
+    let spec = serde_json::json!({
+        "positions": positions,
+        "uvs": uvs,
+        "triangles": triangles,
+        "atlas_width": w,
+        "atlas_height": h,
+        "k_handles": 4,
+        "estimate_lighting": true,
+        "observations": [
+            {
+                "width": w, "height": h,
+                "rgb_u8": f0, "valid_mask": m0,
+                "camera": { "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0 }
+            },
+            {
+                "width": w, "height": h,
+                "rgb_u8": f1, "valid_mask": m1,
+                "camera": { "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0 }
+            }
+        ]
+    });
+    std::fs::write(&spec_path, serde_json::to_string(&spec).unwrap()).unwrap();
+
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "world",
+        "bake",
+        spec_path.to_str().unwrap(),
+        "--out-atlas",
+        atlas_out.to_str().unwrap(),
+    ]);
+    assert!(
+        ok,
+        "kerf world bake failed: stdout={stdout} stderr={stderr}"
+    );
+    let rep: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(rep["vertex_count"], 4);
+    assert_eq!(rep["triangle_count"], 2);
+    assert!(rep["observed_ratio"].as_f64().unwrap() > 0.75, "rep={rep}");
+    assert_eq!(rep["handles"].as_array().unwrap().len(), 4);
+    assert!(rep["light_probe"]["sample_count"].as_u64().unwrap() > 0);
+    assert!((f_rest - 1.3737387).abs() < 1e-4);
+
+    let baked = std::fs::read(&atlas_out).unwrap();
+    assert_eq!(baked.len(), (w * h * 3) as usize);
+    // Every pixel must match the clean plate `[80, 170, 220]` with zero magenta/cyan bleed!
+    for px in baked.as_chunks::<3>().0 {
+        assert!((px[0] as i32 - 80).abs() <= 4, "red bleed: {px:?}");
+        assert!((px[1] as i32 - 170).abs() <= 4, "green bleed: {px:?}");
+        assert!((px[2] as i32 - 220).abs() <= 4, "blue bleed: {px:?}");
+    }
+
+    // Verify `kerf world sheet` reads a saved world directory and stays compact (< 4 KB).
+    let world_dir = dir.path().join("w_saved");
+    std::fs::create_dir_all(&world_dir).unwrap();
+    let world_doc = serde_json::json!({
+        "schema": "kerf.world.v1",
+        "size": [640, 360],
+        "fps": 30.0,
+        "duration_s": 2.0,
+        "camera": { "keys": [{ "t": 0.0, "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0 }] },
+        "objects": [{ "id": "bg_shell", "kind": "video_shell", "mid_world": [0.0, 0.0, 0.5], "tall_world": 1.35, "material_mode": "unlit_footage", "physics": "none", "handles": [] }],
+        "lights": []
+    });
+    std::fs::write(
+        world_dir.join("world.json"),
+        serde_json::to_string(&world_doc).unwrap(),
+    )
+    .unwrap();
+    let (sh_out, sh_err, sh_ok) = kerf_direct(&["world", "sheet", world_dir.to_str().unwrap()]);
+    assert!(
+        sh_ok,
+        "kerf world sheet failed: stdout={sh_out} stderr={sh_err}"
+    );
+    assert!(
+        sh_out.len() < 4096,
+        "matrix sheet exceeded 4 KB: {}",
+        sh_out.len()
+    );
+    let sheet: serde_json::Value = serde_json::from_str(sh_out.trim()).unwrap();
+    assert_eq!(sheet["schema"], "kerf.world.sheet.v1");
+    assert_eq!(sheet["objects"][0]["id"], "bg_shell");
+}
+
+#[test]
+fn kerf_run_sovereign_4d_world_zero_edit_and_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("sovereign_4d.py");
+    std::fs::write(
+        &script,
+        r##"import json, math, os, sys
+from pathlib import Path
+import kerf
+
+out_dir = Path(sys.argv[1])
+
+# 1. Pure-Python SE(3) Lie group + CameraKey exact inverse + World persistence checks.
+pose = kerf.SE3.from_kerf_euler_deg(12.5, -24.0, 8.0, (0.3, -0.2, 0.45))
+omega, vel = pose.log()
+rebuilt = kerf.SE3.exp(omega, vel)
+for r in range(3):
+    for c in range(3):
+        assert abs(pose.R[r][c] - rebuilt.R[r][c]) < 1e-9
+for a in range(3):
+    assert abs(pose.t[a] - rebuilt.t[a]) < 1e-9
+
+cam = kerf.CameraKey(x=0.1, y=-0.05, z=0.2, pan=15.0, tilt=-8.0, roll=4.0, fov=46.0)
+p_w = cam.unproject(0.73, 0.29, 1.8, 16.0 / 9.0)
+u2, v2, d2 = cam.project(p_w, 16.0 / 9.0)
+assert abs(u2 - 0.73) < 1e-9 and abs(v2 - 0.29) < 1e-9 and abs(d2 - 1.8) < 1e-9
+
+# Verify off-origin `set_pose` matches `effective_pose_at` algebraically (no translation drift).
+off_obj = kerf.WorldObject(id="off_box", kind="python_3d", mid_world=(0.25, -0.1, 1.5))
+off_obj.set_pose(0.0, 0.0, 1.5, ry=90.0)
+eff_p = off_obj.effective_pose_at(0.0)
+assert max(abs(eff_p.t[0] - 0.0), abs(eff_p.t[1] - 0.0), abs(eff_p.t[2] - 1.5)) < 1e-9, eff_p.t
+rx_e, ry_e, rz_e = eff_p.to_kerf_euler_deg()
+assert abs(ry_e - 90.0) < 1e-6, (rx_e, ry_e, rz_e)
+
+# Verify unsafe path-traversal object IDs are rejected.
+try:
+    kerf.WorldObject(id="../escape", kind="python_3d")
+    raise AssertionError("expected ValueError for traversal id")
+except ValueError:
+    pass
+
+try:
+    import numpy as np
+    from PIL import Image
+    has_np = True
+except ImportError:
+    has_np = False
+
+metrics = {"ok": True, "has_np": has_np}
+if has_np:
+    def psnr(a, b):
+        mse = float(np.mean((a.astype(np.float64) - b.astype(np.float64)) ** 2))
+        return 99.0 if mse < 1e-9 else 10.0 * math.log10((255.0 ** 2) / mse)
+
+    W, H = 320, 180
+    yy = (np.arange(H, dtype=np.float64) + 0.5) / H
+    xx = (np.arange(W, dtype=np.float64) + 0.5) / W
+    gx, gy = np.meshgrid(xx, yy)
+    bg_gt = np.zeros((H, W, 3), dtype=np.uint8)
+    bg_gt[..., 0] = np.clip(50 + 140 * gx, 0, 255).astype(np.uint8)
+    bg_gt[..., 1] = np.clip(60 + 130 * gy, 0, 255).astype(np.uint8)
+    bg_gt[..., 2] = np.clip(120 + 80 * (1.0 - gx), 0, 255).astype(np.uint8)
+
+    centers = [0.35, 0.50, 0.65]
+    frames, depths, masks, cams = [], [], [], []
+    for fi, cu in enumerate(centers):
+        cams.append(kerf.CameraKey(t=fi * 0.5))
+        m = (np.abs((gx - cu) / 0.11) <= 1.0) & (np.abs((gy - 0.52) / 0.22) <= 1.0)
+        fg = np.full((H, W, 3), [225, 140, 45], dtype=np.uint8)
+        frames.append(np.where(m[..., None], fg, bg_gt))
+        depths.append(np.where(m, 1.25, 1.85).astype(np.float32))
+        masks.append(m)
+
+    world = kerf.World.from_frames(
+        frames, depths=depths, camera_keys=cams, masks=masks,
+        fps=30.0, duration_s=1.0, out_dir=out_dir / "w",
+        bg_grid=(24, 16), fg_grid=(18, 18), atlas_size=(256, 256), k_handles=6,
+    )
+    proj0 = world.to_project("ZeroEdit")
+    assert proj0.check()["ok"] is True
+    p0_png = out_dir / "z0.png"
+    p2_png = out_dir / "z2.png"
+    proj0.frame(p0_png, at="0s")
+    proj0.frame(p2_png, at="1s")
+    r0 = np.asarray(Image.open(p0_png).convert("RGB"))
+    r2 = np.asarray(Image.open(p2_png).convert("RGB"))
+    zero_psnr_0 = psnr(r0, frames[0])
+    zero_psnr_2 = psnr(r2, frames[2])
+    assert zero_psnr_0 >= 36.0, f"Zero-Edit Frame0 PSNR too low: {zero_psnr_0:.2f}"
+    assert zero_psnr_2 >= 36.0, f"Zero-Edit Frame2 PSNR too low: {zero_psnr_2:.2f}"
+
+    # Move foreground object and verify hidden clean plate matches true background.
+    world.obj("fg_0").offset_se3(dx=0.45, ry=20.0)
+    proj_m = world.to_project("Moved")
+    assert proj_m.check()["ok"] is True
+    pm_png = out_dir / "moved.png"
+    proj_m.frame(pm_png, at="0s")
+    rm = np.asarray(Image.open(pm_png).convert("RGB"))
+    vac = (np.abs((gx - centers[0]) / 0.07) <= 1.0) & (np.abs((gy - 0.52) / 0.14) <= 1.0)
+    clean_psnr = psnr(rm[vac], bg_gt[vac])
+    assert clean_psnr >= 42.0, f"Disoccluded clean-plate PSNR too low: {clean_psnr:.2f}"
+
+    # Non-rigid Harmonic Cage Dual-Quaternion Skinning handle deformation.
+    world.obj("fg_0").reset_edits()
+    world.obj("fg_0").handle(0).rotate_deg(rz=35.0).translate(dx=-0.12, dy=-0.12)
+    proj_b = world.to_project("Bent")
+    assert proj_b.check()["ok"] is True
+    pb_png = out_dir / "bent.png"
+    proj_b.frame(pb_png, at="0s")
+    rb = np.asarray(Image.open(pb_png).convert("RGB"))
+    bend_changed = int((np.abs(rb.astype(np.int32) - r0.astype(np.int32)).max(axis=-1) > 20).sum())
+    assert bend_changed >= 150, f"Harmonic cage bend changed too few pixels: {bend_changed}"
+
+    # Unified Scene3D + Orbit + PBR Relight + Save/Load + <4KB Matrix Sheet.
+    prop = kerf.Scene3D("prop")
+    prop.box(size=(0.3, 0.6, 0.3), mat=kerf.Material(color="#dde6f2", roughness=0.3, metallic=0.5))
+    world.add_scene3d("prop_0", prop, pos=(-0.4, 0.0, 0.0), height=0.45)
+    world.camera.compose_delta(orbit_yaw=12.0, dolly=-0.1)
+    world.relight("neon", shadow=0.4)
+    world.save(out_dir / "saved")
+    sheet_bytes = len(json.dumps(world.matrix_sheet(), separators=(",", ":")).encode("utf-8"))
+    assert sheet_bytes < 4096, f"matrix_sheet too large: {sheet_bytes}"
+    reloaded = kerf.World.load(out_dir / "saved")
+    assert reloaded.to_project("Reloaded").check()["ok"] is True
+    metrics.update({
+        "zero_psnr_0": round(zero_psnr_0, 2),
+        "zero_psnr_2": round(zero_psnr_2, 2),
+        "clean_psnr": round(clean_psnr, 2),
+        "bend_changed": bend_changed,
+        "sheet_bytes": sheet_bytes,
+    })
+
+print(json.dumps(metrics))
+"##,
+    )
+    .unwrap();
+
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "run",
+        script.to_str().unwrap(),
+        "--",
+        dir.path().to_str().unwrap(),
+    ]);
+    assert!(
+        ok,
+        "kerf run sovereign_4d failed: stdout={stdout} stderr={stderr}"
+    );
+    let res: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(res["ok"], true, "res={res}");
+}

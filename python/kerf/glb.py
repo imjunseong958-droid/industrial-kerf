@@ -445,6 +445,44 @@ class _BinBuilder:
         )
         return len(self.accessors) - 1
 
+    def push_u16_vec4(self, values: Sequence[Sequence[int]], target: int | None = 34962) -> int:
+        count = len(values)
+        flat: list[int] = []
+        for row in values:
+            flat.extend((int(row[0]), int(row[1]), int(row[2]), int(row[3])))
+        raw = struct.pack(f"<{len(flat)}H", *flat) if flat else b""
+        bv = self.push_bytes(raw, target=target)
+        self.accessors.append(
+            {
+                "bufferView": bv,
+                "componentType": 5123,
+                "count": count,
+                "type": "VEC4",
+            }
+        )
+        return len(self.accessors) - 1
+
+    def push_mat4_f32(self, matrices: Sequence[Sequence[float]]) -> int:
+        """Push column-major 4x4 float32 matrices (glTF `MAT4`, e.g., `inverseBindMatrices`)."""
+        count = len(matrices)
+        flat: list[float] = []
+        for m in matrices:
+            if len(m) != 16:
+                raise ValueError(f"MAT4 entry requires 16 floats, got {len(m)}")
+            flat.extend(float(v) for v in m)
+        raw = struct.pack(f"<{len(flat)}f", *flat) if flat else b""
+        # glTF 2.0 §3.7.3.1: inverseBindMatrices bufferViews must omit `target`.
+        bv = self.push_bytes(raw, target=None)
+        self.accessors.append(
+            {
+                "bufferView": bv,
+                "componentType": 5126,
+                "count": count,
+                "type": "MAT4",
+            }
+        )
+        return len(self.accessors) - 1
+
 
 def _coerce_material(
     mat: Material | str | tuple[float, float, float] | None,
@@ -493,6 +531,7 @@ class Scene3D:
         self._textures: list[dict] = []
         self._images: list[dict] = []
         self._image_cache: dict[bytes, int] = {}
+        self._skins: list[dict] = []
         self._animations: list[dict] = []
         self._node_by_name: dict[str, int] = {}
         self._extensions_used: set[str] = set()
@@ -635,6 +674,95 @@ class Scene3D:
         mesh_idx = len(self._meshes)
         self._meshes.append({"primitives": [{"attributes": attrs, "indices": idx_acc, "material": mat_idx}]})
         return self._add_node(name=name, pos=pos, rot=rot, scale=scale, mesh_idx=mesh_idx)
+
+    def skinned_mesh(
+        self,
+        positions: Sequence[Vec3],
+        indices: Sequence[int],
+        *,
+        joints: Sequence[tuple[int, int, int, int]],
+        weights: Sequence[tuple[float, float, float, float]],
+        joint_anchors: Sequence[Vec3],
+        joint_names: Sequence[str] | None = None,
+        normals: Sequence[Vec3] | None = None,
+        uvs: Sequence[tuple[float, float]] | None = None,
+        colors: Sequence[tuple[float, float, float]] | None = None,
+        mat: Material | str | tuple[float, float, float] | None = None,
+        name: str | None = None,
+    ) -> tuple[int, list[int]]:
+        """Add an indexed triangle mesh bound to a glTF 2.0 `SKIN` (for Dual-Quaternion Skinning).
+
+        Each joint `k` rests at `joint_anchors[k]` with exact `inverseBindMatrices[k] = T(-anchor_k)`
+        so at rest (`animation=None` or identity joint deltas) every vertex stays bit-identically at
+        `positions[v]`. Returns `(mesh_node_idx, joint_node_indices)`.
+        """
+        n_pos = len(positions)
+        if n_pos == 0 or len(indices) == 0:
+            raise ValueError("skinned_mesh requires non-empty positions and indices")
+        if len(indices) % 3 != 0:
+            raise ValueError(f"triangle mesh indices must be a multiple of 3, got {len(indices)}")
+        if len(joints) != n_pos or len(weights) != n_pos:
+            raise ValueError(
+                f"joints ({len(joints)}) and weights ({len(weights)}) must match positions ({n_pos})"
+            )
+        n_joints = len(joint_anchors)
+        if n_joints == 0:
+            raise ValueError("skinned_mesh requires at least one joint anchor")
+        if n_joints > 65535:
+            raise ValueError(f"skinned_mesh supports at most 65535 joints, got {n_joints}")
+        for vi, jrow in enumerate(joints):
+            for ji in jrow:
+                if ji < 0 or ji >= n_joints:
+                    raise ValueError(
+                        f"skinned_mesh vertex {vi} joint index {ji} out of range [0, {n_joints - 1}]"
+                    )
+        if joint_names is not None and len(joint_names) != n_joints:
+            raise ValueError(f"joint_names length {len(joint_names)} != joint_anchors length {n_joints}")
+
+        material = _coerce_material(mat)
+        mat_idx = self._register_material(material)
+        nrm = normals if normals is not None else _compute_vertex_normals(positions, indices)
+        pos_acc = self._bin.push_f32_vec(positions, 3, with_bounds=True, target=34962)
+        nrm_acc = self._bin.push_f32_vec(nrm, 3, target=34962)
+        idx_acc = self._bin.push_indices(indices)
+        joints_acc = self._bin.push_u16_vec4(joints, target=34962)
+        weights_acc = self._bin.push_f32_vec(weights, 4, target=34962)
+        attrs: dict = {
+            "POSITION": pos_acc,
+            "NORMAL": nrm_acc,
+            "JOINTS_0": joints_acc,
+            "WEIGHTS_0": weights_acc,
+        }
+        if uvs is not None:
+            attrs["TEXCOORD_0"] = self._bin.push_f32_vec(uvs, 2, target=34962)
+        if colors is not None:
+            attrs["COLOR_0"] = self._bin.push_f32_vec(colors, 3, target=34962)
+
+        joint_nodes: list[int] = []
+        inv_bind_mats: list[list[float]] = []
+        for k, anchor in enumerate(joint_anchors):
+            ax, ay, az = float(anchor[0]), float(anchor[1]), float(anchor[2])
+            jname = joint_names[k] if joint_names is not None else f"handle_{k}"
+            jn = self._add_node(name=jname, pos=(ax, ay, az))
+            joint_nodes.append(jn)
+            # Column-major T(-anchor) so `T(anchor) * T(-anchor) = I` at bind pose.
+            inv_bind_mats.append(
+                [
+                    1.0, 0.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0,
+                    -ax, -ay, -az, 1.0,
+                ]
+            )
+        ibm_acc = self._bin.push_mat4_f32(inv_bind_mats)
+        skin_idx = len(self._skins)
+        self._skins.append({"joints": joint_nodes, "inverseBindMatrices": ibm_acc})
+
+        mesh_idx = len(self._meshes)
+        self._meshes.append({"primitives": [{"attributes": attrs, "indices": idx_acc, "material": mat_idx}]})
+        mesh_node = self._add_node(name=name, mesh_idx=mesh_idx)
+        self._nodes[mesh_node]["skin"] = skin_idx
+        return (mesh_node, joint_nodes)
 
     def box(
         self,
@@ -1336,23 +1464,38 @@ class Scene3D:
         *,
         translations: Sequence[Vec3] | None = None,
         rotations_deg: Sequence[Vec3] | None = None,
+        rotations_quat: Sequence[tuple[float, float, float, float]] | None = None,
         scales: Sequence[Vec3] | None = None,
         name: str = "anim",
     ) -> None:
-        """Add glTF keyframe animation channels on a node by index or name."""
-        if translations is None and rotations_deg is None and scales is None:
+        """Add glTF keyframe animation channels on a node by index or name.
+
+        Multiple calls sharing the same `name` merge their channels into one animation clip so
+        multi-joint harmonic cages play synchronously under a single glTF animation name.
+        """
+        if translations is None and rotations_deg is None and rotations_quat is None and scales is None:
             return
+        if rotations_deg is not None and rotations_quat is not None:
+            raise ValueError("animate_node accepts either `rotations_deg` or `rotations_quat`, not both")
         t_list = [float(t) for t in times]
         if not t_list:
             raise ValueError("animate_node requires non-empty `times`")
+        if t_list[0] < 0.0 or any(not math.isfinite(t) for t in t_list):
+            raise ValueError("animate_node `times` must be finite and >= 0")
+        for i in range(1, len(t_list)):
+            if t_list[i] < t_list[i - 1]:
+                raise ValueError(f"animate_node `times` must be non-decreasing: {t_list[i]} < {t_list[i - 1]}")
         for label, seq in (
             ("translations", translations),
             ("rotations_deg", rotations_deg),
+            ("rotations_quat", rotations_quat),
             ("scales", scales),
         ):
             if seq is not None and len(seq) != len(t_list):
                 raise ValueError(f"animate_node `{label}` length {len(seq)} != times length {len(t_list)}")
         node_idx = self._node_by_name[node] if isinstance(node, str) else int(node)
+        if node_idx < 0 or node_idx >= len(self._nodes):
+            raise IndexError(f"animate_node index {node_idx} out of range [0, {len(self._nodes) - 1}]")
         time_acc = self._bin.push_f32_vec(t_list, 1, with_bounds=True)
         channels: list[dict] = []
         samplers: list[dict] = []
@@ -1360,10 +1503,19 @@ class Scene3D:
             out_acc = self._bin.push_f32_vec(translations, 3)
             samplers.append({"input": time_acc, "output": out_acc, "interpolation": "LINEAR"})
             channels.append({"sampler": len(samplers) - 1, "target": {"node": node_idx, "path": "translation"}})
-        if rotations_deg is not None:
+        if rotations_deg is not None or rotations_quat is not None:
             quats: list[tuple[float, float, float, float]] = []
-            for r in rotations_deg:
-                q = _euler_xyz_to_quat(r[0], r[1], r[2])
+            raw_quats = (
+                [_euler_xyz_to_quat(r[0], r[1], r[2]) for r in rotations_deg]
+                if rotations_deg is not None
+                else [(float(q[0]), float(q[1]), float(q[2]), float(q[3])) for q in rotations_quat]  # type: ignore[union-attr]
+            )
+            for q in raw_quats:
+                n = math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+                if n > 1e-12:
+                    q = (q[0] / n, q[1] / n, q[2] / n, q[3] / n)
+                else:
+                    q = (0.0, 0.0, 0.0, 1.0)
                 # Enforce double-cover hemisphere continuity on S^3 so glTF SLERP never takes
                 # the long 360-degree reverse arc across 180-degree rotation boundaries.
                 if quats:
@@ -1379,7 +1531,22 @@ class Scene3D:
             samplers.append({"input": time_acc, "output": out_acc, "interpolation": "LINEAR"})
             channels.append({"sampler": len(samplers) - 1, "target": {"node": node_idx, "path": "scale"}})
         if channels:
-            self._animations.append({"name": name, "channels": channels, "samplers": samplers})
+            existing = next((a for a in self._animations if a.get("name") == name), None)
+            if existing is not None:
+                base = len(existing["samplers"])
+                existing["samplers"].extend(samplers)
+                # glTF 2.0 §3.7.3.1 forbids two channels in the same animation targeting the same
+                # `(node, path)`; replace any prior channel with the same target cleanly.
+                new_targets = {(ch["target"]["node"], ch["target"]["path"]) for ch in channels}
+                existing["channels"] = [
+                    ch
+                    for ch in existing["channels"]
+                    if (ch["target"]["node"], ch["target"]["path"]) not in new_targets
+                ]
+                for ch in channels:
+                    existing["channels"].append({"sampler": base + ch["sampler"], "target": ch["target"]})
+            else:
+                self._animations.append({"name": name, "channels": channels, "samplers": samplers})
 
     def to_glb_bytes(self) -> bytes:
         """Serialize the scene to a valid binary glTF 2.0 (`.glb`) byte buffer."""
@@ -1397,6 +1564,8 @@ class Scene3D:
             gltf["meshes"] = self._meshes
         if self._materials:
             gltf["materials"] = self._materials
+        if self._skins:
+            gltf["skins"] = self._skins
         if len(self._bin.buf) > 0:
             gltf["buffers"] = [{"byteLength": len(self._bin.buf)}]
         if self._bin.views:
