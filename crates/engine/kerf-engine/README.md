@@ -23,7 +23,7 @@ Default resource limits:
 - decode hwaccel: VideoToolbox on macOS (not in a virtual machine, where it can stop answering), D3D11VA on Windows (only where a D3D11 video device opens: a machine without one decodes in software) (`KERF_HWACCEL=none` disables; `KERF_HWACCEL=cuda` forces another backend, with nothing tried first)
 
 `kerf-engine resources` prints the resolved budget. Other knobs: `KERF_FFMPEG_THREADS`,
-`KERF_WHISPER_THREADS`, `KERF_EXTRACT_JOBS`, `KERF_PRESET`, `KERF_CRF`.
+`KERF_WHISPER_THREADS`, `KERF_EXTRACT_JOBS`, `KERF_PRESET`, `KERF_CRF`, `KERF_PROBE_TIMEOUT_MS`.
 
 A render encodes its picture a stretch of about four seconds at a time and keeps the stretches,
 and its sound beside them (each clip's decoded, and the AAC in pieces of 22 seconds), so rendering

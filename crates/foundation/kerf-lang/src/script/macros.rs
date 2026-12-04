@@ -32,6 +32,10 @@ struct MacroCtx<'a> {
     active_seq: Option<String>,
     created_tracks: HashSet<(String, String)>,
     created_clips: HashSet<String>,
+    /// Indexed clip lookup: `(sequence_id, clip_id) -> (track_id, &Clip)`.
+    clips_by_seq: HashMap<(&'a str, &'a str), (&'a str, &'a kerf_model::Clip)>,
+    /// Set of all live clip ids across the project.
+    all_clips: HashSet<&'a str>,
 }
 
 struct ClipUpsert<'a> {
@@ -49,11 +53,27 @@ impl<'a> MacroCtx<'a> {
         let active_seq = project
             .and_then(|p| p.sequences.first())
             .map(|s| s.id.to_string());
+        let mut clips_by_seq = HashMap::new();
+        let mut all_clips = HashSet::new();
+        if let Some(p) = project {
+            for seq in &p.sequences {
+                for track in &seq.tracks {
+                    for clip in &track.clips {
+                        all_clips.insert(clip.id.as_str());
+                        clips_by_seq
+                            .entry((seq.id.as_str(), clip.id.as_str()))
+                            .or_insert((track.id.as_str(), clip));
+                    }
+                }
+            }
+        }
         Self {
             project,
             active_seq,
             created_tracks: HashSet::new(),
             created_clips: HashSet::new(),
+            clips_by_seq,
+            all_clips,
         }
     }
 
@@ -87,21 +107,15 @@ impl<'a> MacroCtx<'a> {
 
     fn clip_live_on_active(&self, id: &str) -> Option<(&'a str, &'a kerf_model::Clip)> {
         let seq = self.current_seq()?;
-        for track in &seq.tracks {
-            if let Some(clip) = track.clips.iter().find(|c| c.id.as_str() == id) {
-                return Some((track.id.as_str(), clip));
-            }
-        }
-        None
+        self.clips_by_seq.get(&(seq.id.as_str(), id)).copied()
     }
 
     fn clip_exists_anywhere(&self, id: &str) -> bool {
-        self.created_clips.contains(id) || self.project.is_some_and(|p| p.clip(id).is_some())
+        self.created_clips.contains(id) || self.all_clips.contains(id)
     }
 
     fn is_retired(&self, id: &str) -> bool {
-        self.project
-            .is_some_and(|p| p.retired.iter().any(|r| r.as_str() == id))
+        self.project.is_some_and(|p| p.retired.contains(id))
     }
 
     /// Resolve a macro prefix against tombstoned IDs: if `<base>_0<suffix>` is live, keep `base`

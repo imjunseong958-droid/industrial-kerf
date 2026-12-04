@@ -426,12 +426,41 @@ impl Track {
             .all(|clip| clip.end() <= from || clip.start >= to)
     }
 
+    /// O(log C) equivalent of [`Self::is_free`] when `self.clips` is sorted and non-overlapping.
+    pub(crate) fn is_free_sorted(&self, from: Time, to: Time, ignore: &[&Id]) -> bool {
+        let start = self.clips.partition_point(|clip| clip.end() <= from);
+        for clip in &self.clips[start..] {
+            if clip.start >= to {
+                break;
+            }
+            if !ignore.contains(&&clip.id) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Insert keeping start order. The caller guarantees no overlap.
     pub fn insert_sorted(&mut self, clip: Clip) {
+        let _ = self.insert_sorted_index(clip);
+    }
+
+    /// Insert keeping start order and return the inserted clip's index.
+    pub(crate) fn insert_sorted_index(&mut self, clip: Clip) -> usize {
+        if self
+            .clips
+            .last()
+            .is_none_or(|last| last.start <= clip.start)
+        {
+            let index = self.clips.len();
+            self.clips.push(clip);
+            return index;
+        }
         let index = self
             .clips
             .partition_point(|other| other.start <= clip.start);
         self.clips.insert(index, clip);
+        index
     }
 
     pub fn transition(&self, id: &str) -> Option<&Transition> {

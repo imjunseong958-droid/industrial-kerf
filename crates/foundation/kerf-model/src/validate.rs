@@ -48,6 +48,14 @@ impl Validator<'_> {
     fn parents(&mut self) {
         let project = self.project;
         for sequence in &project.sequences {
+            if !sequence
+                .tracks
+                .iter()
+                .flat_map(|track| &track.clips)
+                .any(|clip| clip.parent.is_some())
+            {
+                continue;
+            }
             let parents: HashMap<&Id, Option<&Id>> = sequence
                 .tracks
                 .iter()
@@ -88,6 +96,14 @@ impl Validator<'_> {
     fn follows(&mut self) {
         let project = self.project;
         for sequence in &project.sequences {
+            if !sequence
+                .tracks
+                .iter()
+                .flat_map(|track| &track.clips)
+                .any(|clip| clip.follows.is_some())
+            {
+                continue;
+            }
             let follows: HashMap<&Id, Option<&Id>> = sequence
                 .tracks
                 .iter()
@@ -566,6 +582,7 @@ impl Validator<'_> {
     /// A look's time that names a marker lands on it: the marker must be
     /// the clip's sequence's, and transitions' times count across the cut.
     fn marker_reads(&mut self, sequence: &Sequence) {
+        let markers: HashSet<&str> = sequence.markers.iter().map(|m| m.id.as_str()).collect();
         for track in &sequence.tracks {
             let effects = track.clips.iter().flat_map(|clip| {
                 clip.effects
@@ -595,7 +612,7 @@ impl Validator<'_> {
                             owner,
                             format!("`{owner}` {fx}: `{name}` names marker `{marker}`, but a transition's times count across the cut"),
                         );
-                    } else if !sequence.markers.iter().any(|m| m.id == marker.as_str()) {
+                    } else if !markers.contains(marker.as_str()) {
                         self.error(
                             "marker.read",
                             owner,
@@ -609,6 +626,18 @@ impl Validator<'_> {
 
     fn track(&mut self, sequence: &Sequence, track: &Track) {
         let rate = sequence.rate;
+        let transitions_by_from: HashMap<&str, Vec<&Transition>> = if track.transitions.is_empty() {
+            HashMap::new()
+        } else {
+            let mut map: HashMap<&str, Vec<&Transition>> =
+                HashMap::with_capacity(track.transitions.len());
+            for transition in &track.transitions {
+                map.entry(transition.from.as_str())
+                    .or_default()
+                    .push(transition);
+            }
+            map
+        };
         let mut previous: Option<&Clip> = None;
         for clip in &track.clips {
             if clip.start.is_negative() || !clip.duration.is_positive() {
@@ -641,7 +670,10 @@ impl Validator<'_> {
                 );
             }
             previous = Some(clip);
-            self.clip(sequence, track, clip);
+            let outgoing = transitions_by_from
+                .get(clip.id.as_str())
+                .map_or(&[][..], Vec::as_slice);
+            self.clip(sequence, track, clip, outgoing);
         }
         self.transitions(sequence, track);
     }
@@ -649,7 +681,7 @@ impl Validator<'_> {
     /// A picture clip's masks: unique names, outlines that enclose
     /// something, and properties from the catalog; and the masks its
     /// effects (and the transitions out of it) read are its own.
-    fn masks(&mut self, track: &Track, clip: &Clip) {
+    fn masks(&mut self, track: &Track, clip: &Clip, outgoing: &[&Transition]) {
         let id = &clip.id;
         if !clip.masks.is_empty() && track.kind != TrackKind::Video {
             self.error(
@@ -694,12 +726,14 @@ impl Validator<'_> {
                 }
             }
         }
-        let transitions = track.transitions.iter().filter(|t| t.from == *id);
+        if clip.effects.is_empty() && outgoing.is_empty() {
+            return;
+        }
         let uses = clip
             .effects
             .iter()
             .map(|effect| (id, &effect.fx, &effect.params))
-            .chain(transitions.map(|t| (&t.id, &t.fx, &t.params)));
+            .chain(outgoing.iter().map(|t| (&t.id, &t.fx, &t.params)));
         for (owner, fx, params) in uses.collect::<Vec<_>>() {
             let Some(def) = self.catalog.fx(fx.as_str()) else {
                 continue;
@@ -724,9 +758,9 @@ impl Validator<'_> {
         }
     }
 
-    fn clip(&mut self, sequence: &Sequence, track: &Track, clip: &Clip) {
+    fn clip(&mut self, sequence: &Sequence, track: &Track, clip: &Clip, outgoing: &[&Transition]) {
         self.angle(track, clip);
-        self.masks(track, clip);
+        self.masks(track, clip, outgoing);
         let id = &clip.id;
         let domain = track.kind.domain();
         match (&clip.content, domain) {
@@ -1112,13 +1146,20 @@ impl Validator<'_> {
     }
 
     fn transitions(&mut self, sequence: &Sequence, track: &Track) {
+        if track.transitions.is_empty() {
+            return;
+        }
+        let mut clip_indices: HashMap<&str, usize> = HashMap::with_capacity(track.clips.len());
+        for (index, clip) in track.clips.iter().enumerate() {
+            clip_indices.entry(clip.id.as_str()).or_insert(index);
+        }
         let mut cuts = HashSet::new();
         let mut incoming: HashMap<&Id, (Time, &Id)> = HashMap::new();
         let mut outgoing: HashMap<&Id, (Time, &Id)> = HashMap::new();
         for transition in &track.transitions {
             let id = &transition.id;
-            let from = track.clip_index(transition.from.as_str());
-            let to = track.clip_index(transition.to.as_str());
+            let from = clip_indices.get(transition.from.as_str()).copied();
+            let to = clip_indices.get(transition.to.as_str()).copied();
             let (Some(from), Some(to)) = (from, to) else {
                 self.error(
                     "transition.ref",

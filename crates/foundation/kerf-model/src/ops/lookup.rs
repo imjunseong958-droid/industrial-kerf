@@ -45,7 +45,7 @@ impl Editor<'_> {
     }
 
     pub(super) fn locate(&self, clip: &Id) -> Outcome<ClipAt> {
-        self.project.locate(clip.as_str()).ok_or_else(|| {
+        self.locate_clip(clip.as_str()).ok_or_else(|| {
             fail("ref.missing", self.project.no_clip(clip.as_str()))
                 .missing(MissingKind::Clip, clip.as_str())
         })
@@ -53,8 +53,7 @@ impl Editor<'_> {
 
     /// Locate a clip known to exist: one the operation read from the project and has not removed.
     pub(super) fn find(&self, clip: &Id) -> ClipAt {
-        self.project
-            .locate(clip.as_str())
+        self.locate_clip(clip.as_str())
             .expect("an operation finds only clips it read from the project and has not removed")
     }
 

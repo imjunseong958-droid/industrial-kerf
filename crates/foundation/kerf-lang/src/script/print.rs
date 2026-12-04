@@ -10,7 +10,7 @@ use crate::text::{print_fx_ref, print_speed, quote, Clock};
 use kerf_model::{
     apply, Align, Bus, BusChange, BusFx, Catalog, ClipChange, Content, Domain, Edge, Effect, Id,
     MarkerChange, MarkerColor, Mask, MaskMode, MaskShape, Media, NewClip, Op, Param, Params,
-    Project, Rate, SequenceChange, Time, TrackChange, TrackKind, TrackRoleChange,
+    Project, Rate, SequenceChange, Steps, Time, TrackChange, TrackKind, TrackRoleChange,
 };
 use std::fmt::Write as _;
 
@@ -24,14 +24,29 @@ pub fn print_op(project: &Project, catalog: &Catalog, op: &Op) -> String {
 /// Print a list of operations as a script, each against the project as the
 /// earlier ones leave it, switching sequences with `use` only when needed.
 pub fn print_ops(project: &Project, catalog: &Catalog, ops: &[Op]) -> String {
-    let mut state = project.clone();
+    let mut steps = Steps::new(project, catalog);
     let mut current = None;
     let mut out = String::new();
-    for op in ops {
-        out.push_str(&print_in(&state, catalog, op, &mut current));
+    for (i, op) in ops.iter().enumerate() {
+        out.push_str(&print_in(steps.project(), catalog, op, &mut current));
         out.push('\n');
-        if let Ok((next, _)) = apply(&state, catalog, std::slice::from_ref(op)) {
-            state = next;
+        if steps.step(op).is_err() {
+            // `Steps::step` can leave partial mutations on a rejected op; fall back to
+            // isolated per-op stepping for the remaining ops when printing a non-applicable list.
+            let mut state = project.clone();
+            for prev in &ops[..i] {
+                if let Ok((next, _)) = apply(&state, catalog, std::slice::from_ref(prev)) {
+                    state = next;
+                }
+            }
+            for rest in &ops[i + 1..] {
+                out.push_str(&print_in(&state, catalog, rest, &mut current));
+                out.push('\n');
+                if let Ok((next, _)) = apply(&state, catalog, std::slice::from_ref(rest)) {
+                    state = next;
+                }
+            }
+            break;
         }
     }
     out

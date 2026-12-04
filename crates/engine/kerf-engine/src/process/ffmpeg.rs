@@ -8,9 +8,25 @@ use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use crate::error::{EngineError, Result};
 use crate::process::resources::ffmpeg_thread_count;
+
+/// Default wall-clock budget for short-lived FFmpeg capability and hardware probes
+/// (`-version`, `-encoders`, `-hwaccels`, `-init_hw_device`, and single-frame encoder open checks).
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MIN_PROBE_TIMEOUT_MS: u64 = 50;
+const MAX_PROBE_TIMEOUT_MS: u64 = 60_000;
+
+/// Timeout applied to FFmpeg capability and hardware probes; overridden by `KERF_PROBE_TIMEOUT_MS`.
+pub fn probe_timeout() -> Duration {
+    std::env::var("KERF_PROBE_TIMEOUT_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(|ms| Duration::from_millis(ms.clamp(MIN_PROBE_TIMEOUT_MS, MAX_PROBE_TIMEOUT_MS)))
+        .unwrap_or(DEFAULT_PROBE_TIMEOUT)
+}
 
 #[derive(Debug, Clone)]
 pub struct CommandOutput {
@@ -35,18 +51,14 @@ pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     Command::new(program)
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "short-lived and waited on: -version"
-)]
 fn bin_exists(candidate: &str) -> bool {
-    hidden_command(candidate)
-        .arg("-version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    crate::process::sidecar::output_with_timeout(
+        hidden_command(candidate).arg("-version"),
+        probe_timeout(),
+    )
+    .ok()
+    .flatten()
+    .is_some_and(|output| output.status.success())
 }
 
 pub fn resolve_ffmpeg_bin() -> &'static str {
@@ -174,17 +186,26 @@ fn chosen_hwaccel(
 /// Whether `ffmpeg -hwaccels` lists `name`: that the build has it, not that
 /// this machine can use it.
 fn hwaccel_listed(name: &str) -> bool {
-    run_allow_failure(
+    let timeout = probe_timeout();
+    match run_allow_failure_timeout(
         resolve_ffmpeg_bin(),
-        &["-hide_banner".into(), "-hwaccels".into()],
-    )
-    .is_ok_and(|output| {
-        output
+        &["-nostdin".into(), "-hide_banner".into(), "-hwaccels".into()],
+        timeout,
+    ) {
+        Ok(Some(output)) => output
             .stdout
             .lines()
             .chain(output.stderr.lines())
-            .any(|line| line.trim() == name)
-    })
+            .any(|line| line.trim() == name),
+        Ok(None) => {
+            log::warn!(
+                "ffmpeg -hwaccels probe timed out after {} ms",
+                timeout.as_millis()
+            );
+            false
+        }
+        Err(_) => false,
+    }
 }
 
 /// Whether ffmpeg can make a hardware device of type `kind` on this machine,
@@ -196,9 +217,11 @@ fn hwaccel_listed(name: &str) -> bool {
 /// So it went on a GitHub hosted Windows runner, which has no GPU: its
 /// ffmpeg lists d3d11va, and "Device creation failed" there.
 fn hw_device_opens(kind: &str) -> bool {
-    run_allow_failure(
+    let timeout = probe_timeout();
+    match run_allow_failure_timeout(
         resolve_ffmpeg_bin(),
         &[
+            "-nostdin",
             "-hide_banner",
             "-loglevel",
             "error",
@@ -215,8 +238,18 @@ fn hw_device_opens(kind: &str) -> bool {
             "-",
         ]
         .map(String::from),
-    )
-    .is_ok_and(|output| output.code == 0)
+        timeout,
+    ) {
+        Ok(Some(output)) => output.code == 0,
+        Ok(None) => {
+            log::warn!(
+                "ffmpeg hwaccel device probe `{kind}` timed out after {} ms",
+                timeout.as_millis()
+            );
+            false
+        }
+        Err(_) => false,
+    }
 }
 
 /// Whether this Mac runs under a hypervisor, by `kern.hv_vmm_present`.
@@ -254,7 +287,18 @@ pub fn cached_encoder_listing() -> Result<&'static str> {
         return Ok(listing.as_str());
     }
     let ffmpeg = resolve_ffmpeg_bin();
-    let output = run_allow_failure(ffmpeg, &["-hide_banner".into(), "-encoders".into()])?;
+    let timeout = probe_timeout();
+    let Some(output) = run_allow_failure_timeout(
+        ffmpeg,
+        &["-nostdin".into(), "-hide_banner".into(), "-encoders".into()],
+        timeout,
+    )?
+    else {
+        return Err(EngineError::msg(format!(
+            "{ffmpeg} -encoders timed out after {} ms",
+            timeout.as_millis()
+        )));
+    };
     let listing = format!("{}\n{}", output.stdout, output.stderr);
     Ok(LISTING.get_or_init(|| listing).as_str())
 }
@@ -305,6 +349,25 @@ pub fn run_allow_failure(bin: &str, args: &[String]) -> Result<CommandOutput> {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     })
+}
+
+/// Like [`run_allow_failure`], returning `Ok(None)` and killing the child process group
+/// when `bin` does not finish within `timeout`.
+pub fn run_allow_failure_timeout(
+    bin: &str,
+    args: &[String],
+    timeout: Duration,
+) -> Result<Option<CommandOutput>> {
+    let Some(output) =
+        crate::process::sidecar::output_with_timeout(hidden_command(bin).args(args), timeout)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(CommandOutput {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }))
 }
 
 /// Parse ffmpeg's `time=HH:MM:SS.xx` (or `time=N.NN`) into seconds.

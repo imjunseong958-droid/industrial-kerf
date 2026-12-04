@@ -2,7 +2,6 @@
 //! the steps that make them, sequences, buses and their effects, tracks, a
 //! clip's properties (`set`), masks, and effects, transitions, and markers.
 
-use super::positions::Positions;
 use super::{required, Parsed, Script};
 use crate::doc::{
     media_fields, parse_align, parse_marker_color, parse_mask_mode, parse_retime,
@@ -17,7 +16,7 @@ use kerf_model::{
     SequenceChange, Time, TrackChange, TrackKind, TrackRoleChange,
 };
 
-impl Script<'_> {
+impl Script<'_, '_> {
     pub(super) fn media(&mut self, mut fields: Fields<'_>) -> Parsed {
         let line = fields.line();
         let action = fields.word(1, "add, relink, replace, sync, or remove")?;
@@ -73,7 +72,7 @@ impl Script<'_> {
             .and_then(|word| Id::new(word).ok())
             .ok_or_else(|| line.error(column(1), format!("expected a media id: {SHAPE}")))?;
         let media = self
-            .project
+            .project()
             .media(id.as_str())
             .ok_or_else(|| line.missing(column(1), format!("no media `{id}`")))?;
         let steps = &media.steps;
@@ -174,7 +173,7 @@ impl Script<'_> {
             }
             "set" => {
                 let existing = self
-                    .project
+                    .project()
                     .sequence(id.as_str())
                     .ok_or_else(|| line.missing(1, format!("no sequence `{id}`")))?;
                 let rate =
@@ -207,8 +206,8 @@ impl Script<'_> {
     pub(super) fn bus(&mut self, mut fields: Fields<'_>) -> Parsed {
         let line = fields.line();
         let s = self.current(line)?;
-        let sequence = self.project.sequences[s].id.clone();
-        let rate = self.project.sequences[s].rate;
+        let sequence = self.project().sequences[s].id.clone();
+        let rate = self.project().sequences[s].rate;
         let action = fields.word(1, "add, set, remove, or fx")?;
         let id = fields.id(2, "a bus id")?;
         let defs = self.catalog.props(Domain::Audio);
@@ -291,7 +290,7 @@ impl Script<'_> {
             }
             "set" | "remove" => {
                 let found = self
-                    .project
+                    .project()
                     .sequence(sequence.as_str())
                     .and_then(|s| s.bus(bus.as_str()))
                     .ok_or_else(|| line.error(1, format!("no bus `{bus}`")))?;
@@ -346,7 +345,7 @@ impl Script<'_> {
     pub(super) fn track(&mut self, mut fields: Fields<'_>) -> Parsed {
         let line = fields.line();
         let s = self.current(line)?;
-        let sequence = self.project.sequences[s].id.clone();
+        let sequence = self.project().sequences[s].id.clone();
         let action = fields.word(1, "add, set, or remove")?;
         let id = fields.id(2, "a track id")?;
         let mut ops = Vec::new();
@@ -361,7 +360,7 @@ impl Script<'_> {
                     )
                 })?;
                 used = 4;
-                let tracks = &self.project.sequences[s].tracks;
+                let tracks = &self.project().sequences[s].tracks;
                 let position = |anchor: Id, offset: usize| {
                     tracks
                         .iter()
@@ -428,22 +427,18 @@ impl Script<'_> {
         Ok(ops)
     }
 
-    fn domain_of(&self, clip: &Id) -> Option<Domain> {
-        let at = self.project.locate(clip.as_str())?;
-        self.project.sequences[at.sequence].tracks[at.track]
-            .kind
-            .domain()
-    }
-
     pub(super) fn set(&mut self, mut fields: Fields<'_>) -> Parsed {
         let line = fields.line();
         let clip = fields.id(1, "a clip id")?;
-        let (found, clock) = self.clip(&clip, line)?;
+        let (at, found, clock) = self.clip_at(&clip, line)?;
         let generator = match &found.content {
             Content::Generator { fx, .. } => self.catalog.fx(fx.as_str()),
             _ => None,
         };
-        let domain = self.domain_of(&clip);
+        let domain = self.project().sequences[at.sequence].tracks[at.track]
+            .kind
+            .domain();
+        let existing_cell = crate::doc::existing_clip_fill_cell(found);
         let lookup = |name: &str| -> Option<&ParamDef> {
             domain
                 .and_then(|d| self.catalog.prop(d, name))
@@ -532,10 +527,6 @@ impl Script<'_> {
             }
         }
         let rest = fields.rest();
-        let existing_cell = self
-            .project
-            .clip(clip.as_str())
-            .and_then(crate::doc::existing_clip_fill_cell);
         let line_cell = crate::doc::resolve_line_cell(&rest, existing_cell);
         for (key, arg) in rest {
             let def = lookup(key).ok_or_else(|| {
@@ -739,7 +730,7 @@ impl Script<'_> {
             "set" | "remove" => {
                 let id = fields.id(2, "a transition id")?;
                 let (s, transition) = self
-                    .project
+                    .project()
                     .sequences
                     .iter()
                     .enumerate()
@@ -753,7 +744,7 @@ impl Script<'_> {
                 if action == "remove" {
                     Op::RemoveTransition { id }
                 } else {
-                    let clock = Clock::of_sequence(&self.project.sequences[s]);
+                    let clock = Clock::of_sequence(&self.project().sequences[s]);
                     let duration = fields.take_with("dur", |t| clock.duration(t))?;
                     let align = fields.take_with("align", parse_align)?;
                     let fx = transition.fx.clone();
@@ -795,9 +786,9 @@ impl Script<'_> {
         let (op, used) = match action {
             "add" => {
                 let s = self.current(line)?;
-                let clock = Positions::of(&self.project, s);
+                let clock = self.positions(s);
                 let op = Op::AddMarker {
-                    sequence: self.project.sequences[s].id.clone(),
+                    sequence: self.project().sequences[s].id.clone(),
                     id: fields.take_id("as")?,
                     at: required(&mut fields, "at", |t| clock.position(t))?,
                     duration: fields
@@ -812,7 +803,7 @@ impl Script<'_> {
             "set" | "remove" => {
                 let id = fields.id(2, "a marker id")?;
                 let s = self
-                    .project
+                    .project()
                     .sequences
                     .iter()
                     .position(|seq| seq.marker(id.as_str()).is_some())
@@ -820,7 +811,7 @@ impl Script<'_> {
                 if action == "remove" {
                     (Op::RemoveMarker { id }, 3)
                 } else {
-                    let clock = Positions::of(&self.project, s);
+                    let clock = self.positions(s);
                     let optional = |text: &str| (!text.is_empty()).then(|| text.to_owned());
                     let change = MarkerChange {
                         at: fields.take_with("at", |t| clock.position(t))?,

@@ -22,6 +22,7 @@ impl Editor<'_> {
                 ClipChange::Parent(parent) => {
                     if let Some(parent) = parent {
                         self.check_parent(at, clip, parent)?;
+                        self.has_parents = true;
                     }
                     self.project.clip_at_mut(at).parent.clone_from(parent);
                 }
@@ -107,14 +108,6 @@ impl Editor<'_> {
     /// Whether `clip`, at `at`, can move with `parent`: a clip of its sequence that does not
     /// already move with it.
     fn check_parent(&self, at: ClipAt, clip: &Id, parent: &Id) -> Result<(), Diagnostic> {
-        let sequence = &self.project.sequences[at.sequence];
-        let find = |id: &Id| {
-            sequence
-                .tracks
-                .iter()
-                .flat_map(|track| &track.clips)
-                .find(|clip| clip.id == *id)
-        };
         let mut ancestor = Some(parent);
         while let Some(id) = ancestor {
             if id == clip {
@@ -123,12 +116,25 @@ impl Editor<'_> {
                     format!("`{clip}` cannot move with `{parent}`, which moves with it"),
                 ));
             }
-            let found = find(id).ok_or_else(|| {
-                fail(
-                    "clip.parent",
-                    format!("`{id}` is not a clip of the sequence `{clip}` is in"),
-                )
-            })?;
+            let found = self
+                .locate_clip(id.as_str())
+                .filter(|pos| pos.sequence == at.sequence)
+                .map(|pos| self.clip(pos))
+                .or_else(|| {
+                    (!self.unique_ids).then(|| {
+                        self.project.sequences[at.sequence]
+                            .tracks
+                            .iter()
+                            .flat_map(|track| &track.clips)
+                            .find(|clip| clip.id == *id)
+                    })?
+                })
+                .ok_or_else(|| {
+                    fail(
+                        "clip.parent",
+                        format!("`{id}` is not a clip of the sequence `{clip}` is in"),
+                    )
+                })?;
             ancestor = found.parent.as_ref();
         }
         Ok(())
@@ -315,6 +321,7 @@ impl Editor<'_> {
                 align,
                 params: params.clone(),
             });
+        self.has_transitions = true;
         Ok(())
     }
 
@@ -359,6 +366,7 @@ impl Editor<'_> {
         self.project.sequences[s].tracks[t]
             .transitions
             .remove(index);
+        self.step_removed_ids.push(id.clone());
         Ok(())
     }
 }

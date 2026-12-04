@@ -1329,3 +1329,389 @@ fn overlapping_transitions_on_same_clip_are_rejected() {
         }],
     );
 }
+
+/// Stateful differential property check for incremental `Steps`:
+/// compares a single batched `Steps` run (and every intermediate `Steps::locate`)
+/// against a reference model that runs each accepted op individually through a fresh
+/// `apply(&prev, catalog, &[op])` (which rebuilds `IdGen`, `clip_index`, full
+/// `housekeep()`, and full `retire_missing` on every step).
+#[test]
+fn incremental_steps_matches_single_op_reference_on_random_sequences() {
+    use kerf_model::{Effect, Mask, MaskMode, MaskShape, Steps};
+
+    let catalog = Catalog::builtin();
+
+    // Deterministic xorshift64 so failures are reproducible without flakiness.
+    let mut seed: u64 = 0x5EED_CAFE_1234_ABCD;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    for trial in 0..40 {
+        let mut start = scene();
+        // Add an extra video track V2 for moves, links, followers, and parents.
+        start.sequences[0]
+            .tracks
+            .push(Track::new(id("V2"), TrackKind::Video));
+
+        let mut reference = start.clone();
+        let mut accepted_ops: Vec<Op> = Vec::new();
+        let mut ref_notes: Vec<String> = Vec::new();
+
+        for _ in 0..35 {
+            let v1_clips: Vec<Id> = reference.sequences[0].tracks[0]
+                .clips
+                .iter()
+                .map(|c| c.id.clone())
+                .collect();
+            let v2_clips: Vec<Id> = reference.sequences[0].tracks[3]
+                .clips
+                .iter()
+                .map(|c| c.id.clone())
+                .collect();
+            let all_clips: Vec<Id> = reference.sequences[0]
+                .tracks
+                .iter()
+                .flat_map(|t| &t.clips)
+                .map(|c| c.id.clone())
+                .collect();
+            let transitions: Vec<Id> = reference.sequences[0]
+                .tracks
+                .iter()
+                .flat_map(|t| &t.transitions)
+                .map(|t| t.id.clone())
+                .collect();
+            let markers: Vec<Id> = reference.sequences[0]
+                .markers
+                .iter()
+                .map(|m| m.id.clone())
+                .collect();
+
+            let pick_clip = |list: &[Id], r: u64| -> Option<Id> {
+                (!list.is_empty()).then(|| list[(r as usize) % list.len()].clone())
+            };
+
+            let r = next_u64();
+            let op = match r % 19 {
+                0 => {
+                    // Insert linked V1+A1 or single V2 clip.
+                    let at = f(((next_u64() % 12) * 12) as i64);
+                    let dur = f((12 + (next_u64() % 3) * 12) as i64);
+                    let src = f((120 + (next_u64() % 20) * 24) as i64);
+                    let targets = if next_u64() % 2 == 0 {
+                        vec![
+                            (
+                                id("V1"),
+                                NewClip::new(Content::Media {
+                                    media: id("m1"),
+                                    source_in: src,
+                                    speed: Ratio::ONE.into(),
+                                }),
+                            ),
+                            (
+                                id("A1"),
+                                NewClip::new(Content::Media {
+                                    media: id("m1"),
+                                    source_in: src,
+                                    speed: Ratio::ONE.into(),
+                                }),
+                            ),
+                        ]
+                    } else {
+                        vec![(
+                            id("V2"),
+                            NewClip::new(Content::Generator {
+                                fx: id("solid"),
+                                version: 1,
+                                params: Params::new(),
+                            }),
+                        )]
+                    };
+                    Op::Insert {
+                        sequence: id("s1"),
+                        at,
+                        duration: dur,
+                        targets,
+                    }
+                }
+                1 => {
+                    let at = f(((next_u64() % 14) * 12) as i64);
+                    let dur = f((12 + (next_u64() % 3) * 12) as i64);
+                    let track_id = if next_u64() % 2 == 0 { "V1" } else { "V2" };
+                    Op::Overwrite {
+                        sequence: id("s1"),
+                        at,
+                        duration: dur,
+                        targets: vec![(
+                            id(track_id),
+                            NewClip::new(Content::Generator {
+                                fx: id("solid"),
+                                version: 1,
+                                params: Params::new(),
+                            }),
+                        )],
+                    }
+                }
+                2 => {
+                    let Some(clip) = pick_clip(&all_clips, next_u64()) else {
+                        continue;
+                    };
+                    Op::Delete { clips: vec![clip] }
+                }
+                3 => {
+                    let Some(clip) = pick_clip(&v1_clips, next_u64()) else {
+                        continue;
+                    };
+                    Op::RippleDelete { clips: vec![clip] }
+                }
+                4 => {
+                    let Some(clip) = pick_clip(&all_clips, next_u64()) else {
+                        continue;
+                    };
+                    let found = reference.clip(clip.as_str()).unwrap();
+                    let mid = found.start + f(6);
+                    Op::Split {
+                        clip,
+                        at: mid,
+                        tail: None,
+                    }
+                }
+                5 => Op::Blade {
+                    sequence: id("s1"),
+                    at: f(((1 + next_u64() % 10) * 12) as i64),
+                    tracks: None,
+                },
+                6 => {
+                    let Some(clip) = pick_clip(&all_clips, next_u64()) else {
+                        continue;
+                    };
+                    let delta = if next_u64() % 2 == 0 { f(6) } else { f(-6) };
+                    Op::Trim {
+                        clip,
+                        edge: if next_u64() % 2 == 0 {
+                            Edge::Out
+                        } else {
+                            Edge::In
+                        },
+                        delta,
+                        ripple: next_u64() % 2 == 0,
+                    }
+                }
+                7 => {
+                    let Some(clip) = pick_clip(&v1_clips, next_u64()) else {
+                        continue;
+                    };
+                    Op::Roll {
+                        clip,
+                        delta: if next_u64() % 2 == 0 { f(6) } else { f(-6) },
+                        alone: next_u64() % 2 == 0,
+                    }
+                }
+                8 => {
+                    let Some(clip) = pick_clip(&v1_clips, next_u64()) else {
+                        continue;
+                    };
+                    Op::Slip {
+                        clip,
+                        delta: if next_u64() % 2 == 0 { f(6) } else { f(-6) },
+                    }
+                }
+                9 => {
+                    let Some(clip) = pick_clip(&v1_clips, next_u64()) else {
+                        continue;
+                    };
+                    Op::Slide {
+                        clip,
+                        delta: if next_u64() % 2 == 0 { f(6) } else { f(-6) },
+                    }
+                }
+                10 => {
+                    let Some(clip) = pick_clip(&v2_clips, next_u64()) else {
+                        continue;
+                    };
+                    Op::Move {
+                        clip,
+                        track: None,
+                        delta: if next_u64() % 2 == 0 { f(12) } else { f(-12) },
+                    }
+                }
+                11 => {
+                    let Some(clip) = pick_clip(&v1_clips, next_u64()) else {
+                        continue;
+                    };
+                    let mut changes = vec![ClipChange::Param(
+                        "opacity".into(),
+                        Some(Param::Static(Value::Number(0.5))),
+                    )];
+                    if let Some(parent) = pick_clip(&v2_clips, next_u64())
+                        && parent != clip
+                        && next_u64() % 2 == 0
+                    {
+                        changes.push(ClipChange::Parent(Some(parent)));
+                    }
+                    Op::Set { clip, changes }
+                }
+                12 => {
+                    let Some(clip) = pick_clip(&v1_clips, next_u64()) else {
+                        continue;
+                    };
+                    Op::FxAdd {
+                        clip,
+                        effect: Effect {
+                            fx: id("color.basic"),
+                            version: 1,
+                            enabled: true,
+                            params: Params::new(),
+                        },
+                        index: None,
+                    }
+                }
+                13 => {
+                    if v1_clips.len() < 2 {
+                        continue;
+                    }
+                    let idx = (next_u64() as usize) % (v1_clips.len() - 1);
+                    Op::AddTransition {
+                        id: None,
+                        from: v1_clips[idx].clone(),
+                        to: v1_clips[idx + 1].clone(),
+                        fx: id("dissolve"),
+                        version: 1,
+                        duration: f(6),
+                        align: Align::Center,
+                        params: Params::new(),
+                    }
+                }
+                14 => {
+                    if let Some(tid) = pick_clip(&transitions, next_u64()) {
+                        Op::RemoveTransition { id: tid }
+                    } else if let Some(mid) = pick_clip(&markers, next_u64()) {
+                        Op::RemoveMarker { id: mid }
+                    } else {
+                        Op::AddMarker {
+                            sequence: id("s1"),
+                            id: None,
+                            at: f(((next_u64() % 10) * 12) as i64),
+                            duration: f(0),
+                            name: Some("mk".into()),
+                            color: None,
+                            note: None,
+                        }
+                    }
+                }
+                15 => {
+                    if v1_clips.is_empty() || v2_clips.is_empty() {
+                        continue;
+                    }
+                    let a = v1_clips[(next_u64() as usize) % v1_clips.len()].clone();
+                    let b = v2_clips[(next_u64() as usize) % v2_clips.len()].clone();
+                    if next_u64() % 2 == 0 {
+                        Op::Link {
+                            clips: vec![a, b],
+                            group: None,
+                        }
+                    } else {
+                        Op::Unlink { clips: vec![a] }
+                    }
+                }
+                16 => {
+                    if v1_clips.is_empty() || v2_clips.is_empty() {
+                        continue;
+                    }
+                    let follower = v2_clips[(next_u64() as usize) % v2_clips.len()].clone();
+                    let leader = v1_clips[(next_u64() as usize) % v1_clips.len()].clone();
+                    if next_u64() % 3 == 0 {
+                        Op::Detach {
+                            clips: vec![follower],
+                        }
+                    } else {
+                        Op::Attach {
+                            clips: vec![follower],
+                            to: leader,
+                        }
+                    }
+                }
+                17 => {
+                    let from = f(((next_u64() % 8) * 12) as i64);
+                    let to = from + f(12);
+                    if next_u64() % 2 == 0 {
+                        Op::Lift {
+                            sequence: id("s1"),
+                            from,
+                            to,
+                            tracks: Some(vec![id("V2")]),
+                        }
+                    } else {
+                        Op::Extract {
+                            sequence: id("s1"),
+                            from,
+                            to,
+                            tracks: Some(vec![id("V1"), id("A1")]),
+                        }
+                    }
+                }
+                _ => {
+                    let Some(clip) = pick_clip(&v1_clips, next_u64()) else {
+                        continue;
+                    };
+                    Op::MaskAdd {
+                        clip,
+                        mask: Mask {
+                            name: id(&format!("m{}", next_u64() % 5)),
+                            shape: MaskShape::Rect([0.1, 0.1, 0.8, 0.8]),
+                            mode: MaskMode::Add,
+                            inverted: false,
+                            params: Params::new(),
+                        },
+                        index: None,
+                    }
+                }
+            };
+
+            // Only retain ops that succeed individually on the reference model.
+            if let Ok((next_ref, step_report)) =
+                apply(&reference, catalog, std::slice::from_ref(&op))
+            {
+                reference = next_ref;
+                ref_notes.extend(step_report.notes);
+                accepted_ops.push(op);
+            }
+        }
+
+        // Now replay the entire accepted sequence through one incremental `Steps` batch,
+        // verifying `Steps::locate` matches `Project::locate` at every intermediate step.
+        let mut steps = Steps::new(&start, catalog);
+        for (i, op) in accepted_ops.iter().enumerate() {
+            steps
+                .step(op)
+                .unwrap_or_else(|e| panic!("trial {trial} step {i} ({op:?}) failed: {e:?}"));
+            let current = steps.project();
+            for seq in &current.sequences {
+                for track in &seq.tracks {
+                    for clip in &track.clips {
+                        assert_eq!(
+                            steps.locate(clip.id.as_str()),
+                            current.locate(clip.id.as_str()),
+                            "trial {trial} step {i}: clip_index mismatch for `{}`",
+                            clip.id
+                        );
+                    }
+                }
+            }
+        }
+        let (batched, batch_report) = steps
+            .finish()
+            .unwrap_or_else(|e| panic!("trial {trial} finish failed: {e:?}"));
+        assert_eq!(
+            batched, reference,
+            "trial {trial}: batched Steps diverged from single-op reference"
+        );
+        assert_eq!(
+            batch_report.notes, ref_notes,
+            "trial {trial}: housekeeping notes diverged from single-op reference"
+        );
+    }
+}

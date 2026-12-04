@@ -541,3 +541,114 @@ fn titles_solids_and_nested_sequences_take_effects() {
         pixel_at(&output, 60, 80)
     );
 }
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test invokes kerf-engine binary directly and checks its output"
+)]
+fn kerf_engine_encoders_auto_detects_without_stdin_and_bounds_hanging_probes() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    // 1. Bare `kerf-engine encoders` with closed stdin auto-detects instead of returning empty.
+    let started = Instant::now();
+    let auto = Command::new(env!("CARGO_BIN_EXE_kerf-engine"))
+        .arg("encoders")
+        .stdin(Stdio::null())
+        .output()
+        .expect("kerf-engine encoders runs");
+    assert!(
+        auto.status.success(),
+        "{}",
+        String::from_utf8_lossy(&auto.stderr)
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let parsed: serde_json::Value = serde_json::from_slice(&auto.stdout).expect("valid JSON");
+    assert!(
+        !parsed["raw"].as_str().unwrap_or_default().is_empty(),
+        "expected non-empty ffmpeg -encoders listing on auto-detect"
+    );
+
+    // 2. Hanging hardware/VAAPI probes and hanging `-encoders` listings time out cleanly.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Fake ffmpeg: lists QSV/AMF quickly, hangs on hardware encode probe.
+        let hanging_probe = dir.path().join("fake-ffmpeg-hang-probe");
+        std::fs::write(
+            &hanging_probe,
+            "#!/bin/sh\ncase \"$*\" in\n  *-version*) echo 'ffmpeg version fake'; exit 0 ;;\n  *-encoders*) echo ' V....D h264_qsv QSV'; echo ' V....D h264_amf AMF'; exit 0 ;;\n  *) sleep 30 ;;\nesac\n",
+        )
+        .expect("write fake ffmpeg");
+        std::fs::set_permissions(&hanging_probe, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+
+        let started = Instant::now();
+        let probed = Command::new(env!("CARGO_BIN_EXE_kerf-engine"))
+            .args(["encoders", "--probe", "--timeout-ms", "200"])
+            .env("KERF_FFMPEG", &hanging_probe)
+            .stdin(Stdio::null())
+            .output()
+            .expect("kerf-engine encoders --probe runs");
+        assert!(
+            probed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&probed.stderr)
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "parallel hanging probes should time out near 200ms, took {:?}",
+            started.elapsed()
+        );
+        let payload: serde_json::Value =
+            serde_json::from_slice(&probed.stdout).expect("valid JSON");
+        for name in ["h264_qsv", "h264_amf"] {
+            let entry = payload["encoders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["encoder"] == name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(entry["available"], false, "{entry}");
+            assert!(
+                entry["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("timed out")),
+                "expected timeout reason for {name}, got {entry}"
+            );
+        }
+
+        // Fake ffmpeg: hangs during `-encoders` listing itself.
+        let hanging_list = dir.path().join("fake-ffmpeg-hang-list");
+        std::fs::write(
+            &hanging_list,
+            "#!/bin/sh\ncase \"$*\" in\n  *-version*) echo 'ffmpeg version fake'; exit 0 ;;\n  *) sleep 30 ;;\nesac\n",
+        )
+        .expect("write fake ffmpeg");
+        std::fs::set_permissions(&hanging_list, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+
+        let started = Instant::now();
+        let listed = Command::new(env!("CARGO_BIN_EXE_kerf-engine"))
+            .args(["encoders", "--detect", "--timeout-ms", "200"])
+            .env("KERF_FFMPEG", &hanging_list)
+            .stdin(Stdio::null())
+            .output()
+            .expect("kerf-engine encoders --detect runs");
+        assert!(
+            !listed.status.success(),
+            "expected timed-out listing to exit non-zero"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "hanging listing took {:?}",
+            started.elapsed()
+        );
+        let stderr = String::from_utf8_lossy(&listed.stderr);
+        assert!(stderr.contains("timed out"), "stderr={stderr}");
+    }
+}

@@ -12,14 +12,14 @@ use crate::diag::Diagnostic;
 use crate::id::{Id, IdGen};
 use crate::making::Step;
 use crate::model::{
-    Align, Clip, Content, Effect, MarkerColor, Mask, MaskMode, MaskShape, Media, Params, Project,
-    Sequence, Synced, TrackKind,
+    Align, Clip, ClipAt, Content, Effect, MarkerColor, Mask, MaskMode, MaskShape, Media, Params,
+    Project, Sequence, Synced, TrackKind,
 };
 use crate::speed::Speed;
 use crate::time::{Rate, Time};
 use crate::validate::errors;
 use crate::value::Param;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod clip;
 mod follow;
@@ -460,14 +460,101 @@ pub struct Steps<'a> {
 
 impl<'a> Steps<'a> {
     pub fn new(project: &'a Project, catalog: &'a Catalog) -> Self {
+        let mut ids = IdGen::default();
+        let mut unique_ids = true;
+        let mut clip_index = HashMap::new();
+        let mut has_followers = false;
+        let mut has_parents = false;
+        let mut has_transitions = false;
+        let mut has_links = false;
+        let mut sorted_non_overlapping = true;
+
+        for media in &project.media {
+            if project.retired.contains(&media.id) || !ids.reserve(&media.id) {
+                unique_ids = false;
+            }
+        }
+        let mut distinct_links: HashSet<&Id> = HashSet::new();
+        for (s, sequence) in project.sequences.iter().enumerate() {
+            if project.retired.contains(&sequence.id) || !ids.reserve(&sequence.id) {
+                unique_ids = false;
+            }
+            for marker in &sequence.markers {
+                if project.retired.contains(&marker.id) || !ids.reserve(&marker.id) {
+                    unique_ids = false;
+                }
+            }
+            for (t, track) in sequence.tracks.iter().enumerate() {
+                if !track.transitions.is_empty() {
+                    has_transitions = true;
+                    for transition in &track.transitions {
+                        if project.retired.contains(&transition.id) || !ids.reserve(&transition.id)
+                        {
+                            unique_ids = false;
+                        }
+                    }
+                }
+                let mut prev_end: Option<Time> = None;
+                for (c, clip) in track.clips.iter().enumerate() {
+                    if project.retired.contains(&clip.id) || !ids.reserve(&clip.id) {
+                        unique_ids = false;
+                    }
+                    if !clip.duration.is_positive() || prev_end.is_some_and(|end| clip.start < end)
+                    {
+                        sorted_non_overlapping = false;
+                    }
+                    prev_end = Some(clip.end());
+                    clip_index.entry(clip.id.clone()).or_insert(ClipAt {
+                        sequence: s,
+                        track: t,
+                        clip: c,
+                    });
+                    if clip.follows.is_some() {
+                        has_followers = true;
+                    }
+                    if clip.parent.is_some() {
+                        has_parents = true;
+                    }
+                    if let Some(link) = &clip.link {
+                        has_links = true;
+                        distinct_links.insert(link);
+                    }
+                }
+            }
+        }
+        for link in distinct_links {
+            if project.retired.contains(link) || !ids.reserve(link) {
+                unique_ids = false;
+            }
+        }
+        for retired in &project.retired {
+            ids.retire(retired);
+        }
+
+        let needs_initial_housekeep = has_followers || has_parents || has_transitions || has_links;
+
         Self {
             from: project,
             editor: Editor {
                 project: project.clone(),
                 catalog,
-                ids: IdGen::default(),
+                ids,
                 notes: Vec::new(),
                 followed: follow::Followed::new(),
+                clip_index,
+                has_followers,
+                has_parents,
+                has_transitions,
+                has_links,
+                unique_ids,
+                sorted_non_overlapping,
+                needs_initial_housekeep,
+                step_clips_removed: false,
+                step_layout_changed: false,
+                step_links_changed: false,
+                step_full_retire: false,
+                step_removed_ids: Vec::new(),
+                step_touched_links: Vec::new(),
             },
             done: 0,
         }
@@ -479,19 +566,38 @@ impl<'a> Steps<'a> {
         &self.editor.project
     }
 
+    /// O(1) indexed lookup of a clip's current coordinates in [`Self::project`].
+    pub fn locate(&self, clip: &str) -> Option<ClipAt> {
+        self.editor.locate_clip(clip)
+    }
+
     /// Apply the next operation. One that is refused leaves the steps of
     /// no further use.
     pub fn step(&mut self, op: &Op) -> Result<(), Rejected> {
         let editor = &mut self.editor;
-        editor.ids = editor.project.id_gen();
-        let before: Vec<Id> = editor.project.ids().cloned().collect();
-        editor.followed = editor.followed();
+        editor.begin_step();
+        let needs_before_ids = !editor.unique_ids || matches!(op, Op::RemoveSequence { .. });
+        let before_ids =
+            needs_before_ids.then(|| editor.project.ids().cloned().collect::<Vec<_>>());
+        if editor.has_followers && op.may_remove_clips() {
+            editor.followed = editor.followed();
+        } else {
+            editor.followed.clear();
+        }
         editor.apply(op).map_err(|diagnostic| Rejected {
             op: Some(self.done),
             diagnostics: vec![diagnostic],
         })?;
         editor.housekeep();
-        editor.project.retire_missing(&before);
+        if let Some(before) = before_ids {
+            editor.project.retire_missing(&before);
+            editor.ids = editor.project.id_gen();
+        } else if editor.step_full_retire {
+            // Fallback path for any op requesting full retirement reconciliation.
+            editor.ids = editor.project.id_gen();
+        } else {
+            editor.retire_step_ids();
+        }
         self.done += 1;
         Ok(())
     }
@@ -548,6 +654,21 @@ fn fail(code: &'static str, message: impl Into<String>) -> Diagnostic {
     Diagnostic::error(code, message)
 }
 
+impl Op {
+    /// Whether this operation can remove an existing clip from any sequence.
+    fn may_remove_clips(&self) -> bool {
+        matches!(
+            self,
+            Self::Overwrite { .. }
+                | Self::Delete { .. }
+                | Self::RippleDelete { .. }
+                | Self::Lift { .. }
+                | Self::Extract { .. }
+                | Self::RemoveSequence { .. }
+        )
+    }
+}
+
 struct Editor<'a> {
     project: Project,
     catalog: &'a Catalog,
@@ -556,9 +677,143 @@ struct Editor<'a> {
     /// Where each clip another follows stood before the operation at hand, for what follows
     /// one it removes.
     followed: follow::Followed,
+    /// Clip id -> current `(sequence, track, clip)` index; kept in sync on every clip/track/seq edit.
+    clip_index: HashMap<Id, ClipAt>,
+    /// Monotone over-approximations of populated invariant domains for frame-rule housekeeping.
+    has_followers: bool,
+    has_parents: bool,
+    has_transitions: bool,
+    has_links: bool,
+    /// True when the initial project had unique live IDs disjoint from `retired`.
+    unique_ids: bool,
+    /// True when every track's clips are sorted by start and non-overlapping.
+    sorted_non_overlapping: bool,
+    /// Ensures any pre-existing broken transitions, singleton links, dangling parents, or
+    /// orphaned followers in `from` are cleaned on the first step, matching full housekeeping.
+    needs_initial_housekeep: bool,
+    /// Per-step dirty flags populated by `Editor::apply` and consumed by `housekeep`/`retire_step_ids`.
+    step_clips_removed: bool,
+    step_layout_changed: bool,
+    step_links_changed: bool,
+    step_full_retire: bool,
+    step_removed_ids: Vec<Id>,
+    step_touched_links: Vec<Id>,
 }
 
 impl Editor<'_> {
+    fn begin_step(&mut self) {
+        self.step_clips_removed = false;
+        self.step_layout_changed = false;
+        self.step_links_changed = false;
+        self.step_full_retire = false;
+        self.step_removed_ids.clear();
+        self.step_touched_links.clear();
+    }
+
+    pub(super) fn locate_clip(&self, clip: &str) -> Option<ClipAt> {
+        self.clip_index.get(clip).copied()
+    }
+
+    pub(super) fn is_track_free(
+        &self,
+        s: usize,
+        t: usize,
+        from: Time,
+        to: Time,
+        ignore: &[&Id],
+    ) -> bool {
+        let track = &self.project.sequences[s].tracks[t];
+        if self.sorted_non_overlapping {
+            track.is_free_sorted(from, to, ignore)
+        } else {
+            track.is_free(from, to, ignore)
+        }
+    }
+
+    pub(super) fn insert_clip(&mut self, s: usize, t: usize, clip: Clip) -> usize {
+        let id = clip.id.clone();
+        let idx = self.project.sequences[s].tracks[t].insert_sorted_index(clip);
+        if !self.unique_ids {
+            self.rebuild_clip_index();
+        } else if idx + 1 == self.project.sequences[s].tracks[t].clips.len() {
+            self.clip_index.insert(
+                id,
+                ClipAt {
+                    sequence: s,
+                    track: t,
+                    clip: idx,
+                },
+            );
+        } else {
+            self.reindex_track(s, t, idx);
+        }
+        idx
+    }
+
+    pub(super) fn insert_clip_at(&mut self, s: usize, t: usize, idx: usize, clip: Clip) {
+        self.project.sequences[s].tracks[t].clips.insert(idx, clip);
+        self.reindex_track(s, t, idx);
+    }
+
+    pub(super) fn remove_clip_at(&mut self, s: usize, t: usize, idx: usize, retire: bool) -> Clip {
+        let clip = self.project.sequences[s].tracks[t].clips.remove(idx);
+        if self.unique_ids {
+            self.clip_index.remove(&clip.id);
+            self.reindex_track(s, t, idx);
+        } else {
+            self.rebuild_clip_index();
+        }
+        if retire {
+            self.step_clips_removed = true;
+            self.step_layout_changed = true;
+            self.step_removed_ids.push(clip.id.clone());
+            if let Some(link) = &clip.link {
+                self.step_touched_links.push(link.clone());
+                self.step_links_changed = true;
+            }
+        }
+        clip
+    }
+
+    pub(super) fn reindex_track(&mut self, s: usize, t: usize, from: usize) {
+        if !self.unique_ids {
+            self.rebuild_clip_index();
+            return;
+        }
+        let clips = &self.project.sequences[s].tracks[t].clips;
+        for (c, clip) in clips.iter().enumerate().skip(from) {
+            self.clip_index.insert(
+                clip.id.clone(),
+                ClipAt {
+                    sequence: s,
+                    track: t,
+                    clip: c,
+                },
+            );
+        }
+    }
+
+    pub(super) fn rebuild_clip_index(&mut self) {
+        self.clip_index.clear();
+        for (s, sequence) in self.project.sequences.iter().enumerate() {
+            for (t, track) in sequence.tracks.iter().enumerate() {
+                for (c, clip) in track.clips.iter().enumerate() {
+                    self.clip_index.entry(clip.id.clone()).or_insert(ClipAt {
+                        sequence: s,
+                        track: t,
+                        clip: c,
+                    });
+                }
+            }
+        }
+    }
+
+    fn retire_step_ids(&mut self) {
+        for id in self.step_removed_ids.drain(..) {
+            self.ids.retire(&id);
+            self.project.retired.insert(id);
+        }
+    }
     fn apply(&mut self, op: &Op) -> Outcome {
         match op {
             Op::AddMedia(media) => self.add_media(media),
@@ -716,50 +971,120 @@ impl Editor<'_> {
     /// parents that no longer exist, and give what followed a clip that is gone another to
     /// follow.
     fn housekeep(&mut self) {
-        let followed = std::mem::take(&mut self.followed);
-        self.refollow(&followed);
-        for sequence in &mut self.project.sequences {
-            for track in &mut sequence.tracks {
-                let clips = &track.clips;
-                let notes = &mut self.notes;
-                track.transitions.retain(|transition| {
-                    let from = clips.iter().position(|c| c.id == transition.from);
-                    let to = clips.iter().position(|c| c.id == transition.to);
-                    let meets = matches!((from, to), (Some(a), Some(b)) if b == a + 1 && clips[a].end() == clips[b].start);
-                    if !meets {
-                        notes.push(format!(
-                            "removed transition `{}`: `{}` and `{}` no longer meet",
-                            transition.id, transition.from, transition.to
-                        ));
+        let initial = std::mem::take(&mut self.needs_initial_housekeep);
+        if self.has_followers && (self.step_clips_removed || initial) {
+            let followed = std::mem::take(&mut self.followed);
+            self.refollow(&followed);
+        }
+        if self.has_transitions && (self.step_layout_changed || self.step_clips_removed || initial)
+        {
+            let unique_ids = self.unique_ids;
+            let clip_index = &self.clip_index;
+            let notes = &mut self.notes;
+            let removed_ids = &mut self.step_removed_ids;
+            for (s, sequence) in self.project.sequences.iter_mut().enumerate() {
+                for (t, track) in sequence.tracks.iter_mut().enumerate() {
+                    if track.transitions.is_empty() {
+                        continue;
                     }
-                    meets
-                });
-            }
-            let mut counts = BTreeMap::<Id, usize>::new();
-            for clip in sequence.tracks.iter().flat_map(|t| &t.clips) {
-                if let Some(link) = &clip.link {
-                    *counts.entry(link.clone()).or_default() += 1;
+                    let clips = &track.clips;
+                    track.transitions.retain(|transition| {
+                        let (from, to) = if unique_ids {
+                            (
+                                clip_index
+                                    .get(&transition.from)
+                                    .filter(|at| at.sequence == s && at.track == t)
+                                    .map(|at| at.clip),
+                                clip_index
+                                    .get(&transition.to)
+                                    .filter(|at| at.sequence == s && at.track == t)
+                                    .map(|at| at.clip),
+                            )
+                        } else {
+                            (
+                                clips.iter().position(|c| c.id == transition.from),
+                                clips.iter().position(|c| c.id == transition.to),
+                            )
+                        };
+                        let meets = matches!((from, to), (Some(a), Some(b)) if b == a + 1 && clips[a].end() == clips[b].start);
+                        if !meets {
+                            notes.push(format!(
+                                "removed transition `{}`: `{}` and `{}` no longer meet",
+                                transition.id, transition.from, transition.to
+                            ));
+                            removed_ids.push(transition.id.clone());
+                        }
+                        meets
+                    });
                 }
             }
-            for clip in sequence.tracks.iter_mut().flat_map(|t| &mut t.clips) {
-                if clip.link.as_ref().is_some_and(|link| counts[link] < 2) {
-                    clip.link = None;
+        }
+        if self.has_links && (self.step_links_changed || self.step_clips_removed || initial) {
+            let mut live_links: HashSet<Id> = HashSet::new();
+            let mut cleared_links: Vec<Id> = Vec::new();
+            for sequence in &mut self.project.sequences {
+                let mut counts = BTreeMap::<Id, usize>::new();
+                for clip in sequence.tracks.iter().flat_map(|t| &t.clips) {
+                    if let Some(link) = &clip.link {
+                        *counts.entry(link.clone()).or_default() += 1;
+                    }
+                }
+                for clip in sequence.tracks.iter_mut().flat_map(|t| &mut t.clips) {
+                    if clip.link.as_ref().is_some_and(|link| counts[link] < 2) {
+                        if let Some(link) = clip.link.take() {
+                            cleared_links.push(link);
+                        }
+                    } else if let Some(link) = &clip.link {
+                        live_links.insert(link.clone());
+                    }
                 }
             }
-            let clips: BTreeSet<Id> = sequence
-                .tracks
-                .iter()
-                .flat_map(|track| &track.clips)
-                .map(|clip| clip.id.clone())
-                .collect();
-            for clip in sequence.tracks.iter_mut().flat_map(|t| &mut t.clips) {
-                if clip.parent.as_ref().is_some_and(|id| !clips.contains(id)) {
-                    self.notes.push(format!(
-                        "`{}` no longer moves with `{}`, which is gone",
-                        clip.id,
-                        clip.parent.as_ref().map_or("", Id::as_str)
-                    ));
-                    clip.parent = None;
+            for link in cleared_links
+                .into_iter()
+                .chain(self.step_touched_links.drain(..))
+            {
+                if !live_links.contains(&link) {
+                    self.step_removed_ids.push(link);
+                }
+            }
+        } else {
+            self.step_touched_links.clear();
+        }
+        if self.has_parents && (self.step_clips_removed || initial) {
+            if self.unique_ids {
+                let clip_index = &self.clip_index;
+                for (s, sequence) in self.project.sequences.iter_mut().enumerate() {
+                    for clip in sequence.tracks.iter_mut().flat_map(|t| &mut t.clips) {
+                        if clip.parent.as_ref().is_some_and(|id| {
+                            !clip_index.get(id).is_some_and(|at| at.sequence == s)
+                        }) {
+                            self.notes.push(format!(
+                                "`{}` no longer moves with `{}`, which is gone",
+                                clip.id,
+                                clip.parent.as_ref().map_or("", Id::as_str)
+                            ));
+                            clip.parent = None;
+                        }
+                    }
+                }
+            } else {
+                for sequence in &mut self.project.sequences {
+                    let clips: BTreeSet<Id> = sequence
+                        .tracks
+                        .iter()
+                        .flat_map(|track| &track.clips)
+                        .map(|clip| clip.id.clone())
+                        .collect();
+                    for clip in sequence.tracks.iter_mut().flat_map(|t| &mut t.clips) {
+                        if clip.parent.as_ref().is_some_and(|id| !clips.contains(id)) {
+                            self.notes.push(format!(
+                                "`{}` no longer moves with `{}`, which is gone",
+                                clip.id,
+                                clip.parent.as_ref().map_or("", Id::as_str)
+                            ));
+                            clip.parent = None;
+                        }
+                    }
                 }
             }
         }

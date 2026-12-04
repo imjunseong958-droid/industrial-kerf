@@ -12,7 +12,7 @@ use crate::text::{quote, Clock, Fields};
 use kerf_model::{Clip, Content, Diagnostic, Media, Rate, Time};
 use std::rc::Rc;
 
-impl Script<'_> {
+impl Script<'_, '_> {
     /// `line` with each quoted phrase in its `src=` or `out=` replaced by
     /// when the phrase was said, from transcripts of the media: an in point
     /// on the frame its first word starts, an out point past the frame its
@@ -39,14 +39,15 @@ impl Script<'_> {
                 _ => None,
             })
         };
+        let project = self.project();
         let (media, trims_out) = match word(0) {
             Some("insert" | "overwrite") => {
-                (keyed("media").and_then(|id| self.project.media(id)), false)
+                (keyed("media").and_then(|id| project.media(id)), false)
             }
             Some("trim") => (
                 word(1)
-                    .and_then(|id| self.project.locate(id))
-                    .and_then(|at| self.media_of(self.project.clip_at(at))),
+                    .and_then(|id| self.locate(id))
+                    .and_then(|at| self.media_of(project.clip_at(at))),
                 word(2) == Some("out"),
             ),
             // Other commands read their fields as they always do.
@@ -368,12 +369,10 @@ impl Script<'_> {
             })?
             .unwrap_or(DEFAULT_CAPTION_WORDS);
         fields.finish(2)?;
-        let found = self
-            .project
-            .locate(clip.as_str())
-            .map(|at| self.project.clip_at(at));
+        let project = self.project();
+        let found = self.locate(clip.as_str()).map(|at| project.clip_at(at));
         let Some((found, media)) = found.and_then(|found| match &found.content {
-            Content::Media { media, .. } => Some((found, self.project.media(media.as_str())?)),
+            Content::Media { media, .. } => Some((found, project.media(media.as_str())?)),
             _ => None,
         }) else {
             return Err(line.missing(1, format!("no media clip `{clip}`")));
@@ -392,14 +391,8 @@ impl Script<'_> {
                 ),
             ));
         }
-        let script = caption_script(
-            &self.project,
-            clip.as_str(),
-            track.as_str(),
-            &speech.words,
-            most,
-        )
-        .map_err(|message| line.error(1, message))?;
+        let script = caption_script(project, clip.as_str(), track.as_str(), &speech.words, most)
+            .map_err(|message| line.error(1, message))?;
         // The caption lines run in the clip's sequence; the script's own
         // choice of sequence holds after them.
         let lines = lex(&script).map_err(|mut errors| line.error(1, errors.remove(0).message))?;

@@ -41,6 +41,8 @@ mod job;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// How long a stopped sidecar has to end by itself once asked to, before it is killed.
 pub const GRACE: Duration = Duration::from_secs(5);
+/// Short polite-termination grace used when a bounded-timeout probe expires before SIGKILL.
+const TIMEOUT_GRACE: Duration = Duration::from_millis(100);
 
 /// Cancellation handle shared with work that runs a sidecar.
 #[derive(Clone, Debug, Default)]
@@ -306,6 +308,37 @@ pub fn output(command: &mut Command) -> io::Result<Output> {
         stdout: stdout.join().unwrap_or_default(),
         stderr: stderr.join().unwrap_or_default(),
     })
+}
+
+/// Like [`output`], but gives `command` at most `timeout` to exit. When it has not exited by
+/// then, its process group (or Windows job) is asked to end and killed, and `Ok(None)` is
+/// returned without waiting on detached pipe readers.
+pub fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<Option<Output>> {
+    let mut sidecar = Sidecar::start_uncancellable(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
+    let stdout = read_to_end(sidecar.stdout.take());
+    let stderr = read_to_end(sidecar.stderr.take());
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = sidecar.try_wait()? {
+            return Ok(Some(Output {
+                status,
+                stdout: stdout.join().unwrap_or_default(),
+                stderr: stderr.join().unwrap_or_default(),
+            }));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            sidecar.stopper().stop(TIMEOUT_GRACE);
+            sidecar.kill();
+            return Ok(None);
+        }
+        thread::sleep(POLL_INTERVAL.min(deadline - now));
+    }
 }
 
 /// Read `pipe` to its end on a thread of its own.
@@ -708,6 +741,47 @@ mod tests {
         assert_eq!(lines.next(), Some("warned"));
         let sleeper = lines.next().expect("the shell reports the sleeper's id");
         assert!(ends_within(sleeper, Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn output_with_timeout_returns_output_or_kills_hanging_sidecar_and_children() {
+        let _signals = signals();
+        let fast = output_with_timeout(
+            Command::new("sh").args(["-c", "echo ok; exit 0"]),
+            Duration::from_secs(2),
+        )
+        .expect("sh runs")
+        .expect("fast command finishes before timeout");
+        assert!(fast.status.success());
+        assert_eq!(String::from_utf8_lossy(&fast.stdout), "ok\n");
+
+        // Hanging shell that spawns a background `sleep 30` child and records its pid to a file
+        // so we can verify the entire process group is terminated when the timeout fires.
+        let pid_file = std::env::temp_dir().join(format!(
+            "kerf-sidecar-timeout-test-{}.pid",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&pid_file);
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+        let started = Instant::now();
+        let timed_out = output_with_timeout(
+            Command::new("sh").args(["-c", &script]),
+            Duration::from_millis(200),
+        )
+        .expect("sh starts");
+        assert!(timed_out.is_none(), "expected hanging sidecar to time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+        if let Ok(sleeper) = std::fs::read_to_string(&pid_file) {
+            let sleeper = sleeper.trim();
+            if !sleeper.is_empty() {
+                assert!(ends_within(sleeper, Duration::from_secs(3)));
+            }
+        }
+        let _ = std::fs::remove_file(&pid_file);
     }
 
     #[test]

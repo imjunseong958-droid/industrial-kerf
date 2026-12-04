@@ -78,7 +78,9 @@ impl Editor<'_> {
         delta: Time,
         from: Option<Time>,
     ) -> Outcome {
-        if delta != Time::ZERO && !ahead.is_empty() {
+        let had_work = delta != Time::ZERO && !ahead.is_empty();
+        let mut any_carried = false;
+        if self.has_followers && had_work {
             // Of what has moved, the ones whose followers have yet to.
             let (mut ahead, mut from) = (ahead, from);
             loop {
@@ -112,20 +114,38 @@ impl Editor<'_> {
                 if carried.is_empty() {
                     break;
                 }
+                any_carried = true;
                 done.extend(carried.iter().cloned());
                 // What follows a follower goes wherever it does.
                 (ahead, from) = (carried, None);
             }
         }
-        self.in_start_order(s);
+        if had_work || !self.sorted_non_overlapping {
+            self.in_start_order(s);
+        }
+        if any_carried && self.sorted_non_overlapping {
+            self.sorted_non_overlapping = self.project.sequences[s].tracks.iter().all(|track| {
+                track
+                    .clips
+                    .windows(2)
+                    .all(|pair| pair[0].end() <= pair[1].start)
+            });
+        }
         Ok(())
     }
 
     /// Put the clips of each track of sequence `s` in start order again, after some of them
     /// moved and others did not.
     pub(super) fn in_start_order(&mut self, s: usize) {
-        for track in &mut self.project.sequences[s].tracks {
-            track.clips.sort_by_key(|clip| clip.start);
+        let mut resorted = Vec::new();
+        for (t, track) in self.project.sequences[s].tracks.iter_mut().enumerate() {
+            if !track.clips.is_sorted_by_key(|clip| clip.start) {
+                track.clips.sort_by_key(|clip| clip.start);
+                resorted.push(t);
+            }
+        }
+        for t in resorted {
+            self.reindex_track(s, t, 0);
         }
     }
 
@@ -190,10 +210,12 @@ impl Editor<'_> {
             }
             steps += 1;
             ahead = self
-                .project
-                .locate(id.as_str())
+                .locate_clip(id.as_str())
                 .filter(|_| steps <= clips_there)
                 .and_then(|at| self.clip(at).follows.clone());
+        }
+        if !selection.is_empty() {
+            self.has_followers = true;
         }
         for at in selection {
             self.project.clip_at_mut(at).follows = Some(to.clone());
