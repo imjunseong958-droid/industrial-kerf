@@ -98,10 +98,10 @@ impl Editor<'_> {
             ));
         }
         self.project.sequences.remove(s);
-        self.rebuild_clip_index();
+        self.rebuild_all_indexes();
         self.step_clips_removed = true;
-        self.step_layout_changed = true;
         self.step_links_changed = true;
+        self.step_full_transition_check = true;
         Ok(())
     }
 
@@ -225,7 +225,7 @@ impl Editor<'_> {
         let index = index.unwrap_or(len_before).min(len_before);
         tracks.insert(index, Track::new(id.clone(), kind));
         if index < len_before {
-            self.rebuild_clip_index();
+            self.rebuild_all_indexes();
         }
         Ok(())
     }
@@ -259,9 +259,12 @@ impl Editor<'_> {
                 ),
             ));
         }
-        self.project.sequences[s].tracks.remove(t);
-        if t < self.project.sequences[s].tracks.len() {
-            self.rebuild_clip_index();
+        let removed = self.project.sequences[s].tracks.remove(t);
+        for tr in &removed.transitions {
+            self.step_removed_ids.push(tr.id.clone());
+        }
+        if t < self.project.sequences[s].tracks.len() || !removed.transitions.is_empty() {
+            self.rebuild_all_indexes();
         }
         Ok(())
     }

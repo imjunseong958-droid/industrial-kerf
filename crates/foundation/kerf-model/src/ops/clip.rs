@@ -22,9 +22,8 @@ impl Editor<'_> {
                 ClipChange::Parent(parent) => {
                     if let Some(parent) = parent {
                         self.check_parent(at, clip, parent)?;
-                        self.has_parents = true;
                     }
-                    self.project.clip_at_mut(at).parent.clone_from(parent);
+                    self.set_clip_parent(at, parent.clone());
                 }
                 ClipChange::Retime(retime) => {
                     let target = self.project.clip_at_mut(at);
@@ -287,11 +286,26 @@ impl Editor<'_> {
         self.unlocked(s, a.track)?;
         self.aligned(s, duration, "transition duration")?;
         let track = &self.project.sequences[s].tracks[a.track];
-        if track
-            .transitions
-            .iter()
-            .any(|t| t.from == *from && t.to == *to)
-        {
+        let duplicate = if self.unique_ids {
+            self.transitions_by_clip.get(from).is_some_and(|trs| {
+                trs.iter().any(|tr_id| {
+                    self.transition_index
+                        .get(tr_id)
+                        .is_some_and(|&(ts, tt, idx)| {
+                            ts == s
+                                && tt == a.track
+                                && track.transitions[idx].from == *from
+                                && track.transitions[idx].to == *to
+                        })
+                })
+            })
+        } else {
+            track
+                .transitions
+                .iter()
+                .any(|t| t.from == *from && t.to == *to)
+        };
+        if duplicate {
             return Err(fail(
                 "transition.duplicate",
                 format!("the cut between `{from}` and `{to}` already has a transition"),
@@ -309,9 +323,10 @@ impl Editor<'_> {
             }
             None => self.ids.next("t"),
         };
-        self.project.sequences[s].tracks[a.track]
-            .transitions
-            .push(Transition {
+        self.add_transition_indexed(
+            s,
+            a.track,
+            Transition {
                 id,
                 from: from.clone(),
                 to: to.clone(),
@@ -320,8 +335,8 @@ impl Editor<'_> {
                 duration,
                 align,
                 params: params.clone(),
-            });
-        self.has_transitions = true;
+            },
+        );
         Ok(())
     }
 
@@ -363,9 +378,7 @@ impl Editor<'_> {
     pub(super) fn remove_transition(&mut self, id: &Id) -> Outcome {
         let (s, t, index) = self.transition(id)?;
         self.unlocked(s, t)?;
-        self.project.sequences[s].tracks[t]
-            .transitions
-            .remove(index);
+        self.remove_transition_at(s, t, index);
         self.step_removed_ids.push(id.clone());
         Ok(())
     }

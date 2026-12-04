@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 /// the operation. Applying the printed script repeats the operation. A
 /// `use` line comes first when the project has several sequences.
 pub fn print_op(project: &Project, catalog: &Catalog, op: &Op) -> String {
-    print_in(project, catalog, op, &mut None)
+    print_in(project, None, catalog, op, &mut None)
 }
 
 /// Print a list of operations as a script, each against the project as the
@@ -28,7 +28,13 @@ pub fn print_ops(project: &Project, catalog: &Catalog, ops: &[Op]) -> String {
     let mut current = None;
     let mut out = String::new();
     for (i, op) in ops.iter().enumerate() {
-        out.push_str(&print_in(steps.project(), catalog, op, &mut current));
+        out.push_str(&print_in(
+            steps.project(),
+            Some(&steps),
+            catalog,
+            op,
+            &mut current,
+        ));
         out.push('\n');
         if steps.step(op).is_err() {
             // `Steps::step` can leave partial mutations on a rejected op; fall back to
@@ -40,7 +46,7 @@ pub fn print_ops(project: &Project, catalog: &Catalog, ops: &[Op]) -> String {
                 }
             }
             for rest in &ops[i + 1..] {
-                out.push_str(&print_in(&state, catalog, rest, &mut current));
+                out.push_str(&print_in(&state, None, catalog, rest, &mut current));
                 out.push('\n');
                 if let Ok((next, _)) = apply(&state, catalog, std::slice::from_ref(rest)) {
                     state = next;
@@ -73,8 +79,14 @@ fn context_of(op: &Op) -> Option<&Id> {
     }
 }
 
-fn print_in(project: &Project, catalog: &Catalog, op: &Op, current: &mut Option<Id>) -> String {
-    let line = op_line(project, catalog, op);
+fn print_in(
+    project: &Project,
+    steps: Option<&Steps<'_>>,
+    catalog: &Catalog,
+    op: &Op,
+    current: &mut Option<Id>,
+) -> String {
+    let line = op_line(project, steps, catalog, op);
     if let Op::AddSequence(sequence) = op {
         current.get_or_insert_with(|| sequence.id.clone());
     }
@@ -92,7 +104,7 @@ fn print_in(project: &Project, catalog: &Catalog, op: &Op, current: &mut Option<
     }
 }
 
-fn op_line(project: &Project, catalog: &Catalog, op: &Op) -> String {
+fn op_line(project: &Project, steps: Option<&Steps<'_>>, catalog: &Catalog, op: &Op) -> String {
     match op {
         Op::AddMedia(media) => add_media_line(media),
         Op::RelinkMedia { media, path } => format!("media relink {media} path={}", quote(path)),
@@ -176,52 +188,62 @@ fn op_line(project: &Project, catalog: &Catalog, op: &Op) -> String {
             edge,
             delta,
             ripple,
-        } => trim_line(project, clip, edge, delta, ripple),
+        } => trim_line(clip_clock(project, steps, clip), clip, edge, delta, ripple),
         Op::Roll { clip, delta, alone } => format!(
             "roll {clip} {}{}",
-            clip_clock(project, clip)
-                .unwrap_or(FALLBACK)
-                .print_delta(*delta),
+            clip_clock(project, steps, clip).print_delta(*delta),
             if *alone { " alone" } else { "" }
         ),
         Op::Slip { clip, delta } => format!(
             "slip {clip} {}",
-            clip_clock(project, clip)
-                .unwrap_or(FALLBACK)
-                .print_delta(*delta)
+            clip_clock(project, steps, clip).print_delta(*delta)
         ),
         Op::Slide { clip, delta } => format!(
             "slide {clip} {}",
-            clip_clock(project, clip)
-                .unwrap_or(FALLBACK)
-                .print_delta(*delta)
+            clip_clock(project, steps, clip).print_delta(*delta)
         ),
-        Op::Split { clip, at, tail } => split_line(project, clip, at, tail),
+        Op::Split { clip, at, tail } => {
+            split_line(clip_clock(project, steps, clip), clip, at, tail)
+        }
         Op::Blade {
             sequence,
             at,
             tracks,
         } => blade_line(project, sequence, at, tracks),
-        Op::Move { clip, track, delta } => move_line(project, clip, track, delta),
-        Op::Set { clip, changes } => set_line(project, clip, changes),
+        Op::Move { clip, track, delta } => {
+            move_line(clip_clock(project, steps, clip), clip, track, delta)
+        }
+        Op::Set { clip, changes } => set_line(clip_clock(project, steps, clip), clip, changes),
         Op::Speed { clip, speed } => {
-            let rate = project
-                .locate(clip.as_str())
-                .map_or(Rate::FPS_24, |at| project.sequences[at.sequence].rate);
+            let rate = clip_clock(project, steps, clip).rate;
             format!("speed {clip} {}", print_speed(speed, rate))
         }
         Op::FxAdd {
             clip,
             effect,
             index,
-        } => fx_add_line(project, catalog, clip, effect, index),
+        } => fx_add_line(
+            clip_clock(project, steps, clip),
+            catalog,
+            clip,
+            effect,
+            index,
+        ),
         Op::FxSet {
             clip,
             index,
             enabled,
             params,
-        } => fx_set_line(project, clip, index, enabled, params),
-        Op::MaskAdd { clip, mask, index } => mask_add_line(project, catalog, clip, mask, index),
+        } => fx_set_line(
+            clip_clock(project, steps, clip),
+            clip,
+            index,
+            enabled,
+            params,
+        ),
+        Op::MaskAdd { clip, mask, index } => {
+            mask_add_line(clip_clock(project, steps, clip), catalog, clip, mask, index)
+        }
         Op::MaskSet {
             clip,
             name,
@@ -229,7 +251,15 @@ fn op_line(project: &Project, catalog: &Catalog, op: &Op) -> String {
             mode,
             inverted,
             params,
-        } => mask_set_line(project, clip, name, shape, mode, inverted, params),
+        } => mask_set_line(
+            clip_clock(project, steps, clip),
+            clip,
+            name,
+            shape,
+            mode,
+            inverted,
+            params,
+        ),
         Op::MaskRemove { clip, name } => format!("mask {clip} remove {name}"),
         Op::FxRemove { clip, index } => format!("fx {clip} remove {}", index + 1),
         Op::FxFlatten { clip, index } => format!("fx {clip} flatten {}", index + 1),
@@ -244,7 +274,7 @@ fn op_line(project: &Project, catalog: &Catalog, op: &Op) -> String {
             align,
             params,
         } => add_transition_line(
-            project,
+            clip_clock(project, steps, from),
             catalog,
             id,
             (from, to),
@@ -257,7 +287,13 @@ fn op_line(project: &Project, catalog: &Catalog, op: &Op) -> String {
             duration,
             align,
             params,
-        } => set_transition_line(project, id, duration, align, params),
+        } => set_transition_line(
+            transition_clock(project, steps, id),
+            id,
+            duration,
+            align,
+            params,
+        ),
         Op::RemoveTransition { id } => format!("transition remove {id}"),
         Op::AddMarker {
             sequence,
@@ -565,16 +601,14 @@ fn take_out_line(
 }
 
 /// `trim …`.
-fn trim_line(project: &Project, clip: &Id, edge: &Edge, delta: &Time, ripple: &bool) -> String {
-    let clock = clip_clock(project, clip).unwrap_or(FALLBACK);
+fn trim_line(clock: Clock, clip: &Id, edge: &Edge, delta: &Time, ripple: &bool) -> String {
     let edge = if *edge == Edge::In { "in" } else { "out" };
     let ripple = if *ripple { " ripple" } else { "" };
     format!("trim {clip} {edge} {}{ripple}", clock.print_delta(*delta))
 }
 
 /// `split …`.
-fn split_line(project: &Project, clip: &Id, at: &Time, tail: &Option<Id>) -> String {
-    let clock = clip_clock(project, clip).unwrap_or(FALLBACK);
+fn split_line(clock: Clock, clip: &Id, at: &Time, tail: &Option<Id>) -> String {
     let mut text = format!("split {clip} at={}", clock.print_position(*at));
     if let Some(tail) = tail {
         write!(text, " as={tail}").expect("writing to a String cannot fail");
@@ -593,8 +627,7 @@ fn blade_line(project: &Project, sequence: &Id, at: &Time, tracks: &Option<Vec<I
 }
 
 /// `move …`.
-fn move_line(project: &Project, clip: &Id, track: &Option<Id>, delta: &Time) -> String {
-    let clock = clip_clock(project, clip).unwrap_or(FALLBACK);
+fn move_line(clock: Clock, clip: &Id, track: &Option<Id>, delta: &Time) -> String {
     let mut text = format!("move {clip}");
     if let Some(track) = track {
         write!(text, " on={track}").expect("writing to a String cannot fail");
@@ -606,8 +639,7 @@ fn move_line(project: &Project, clip: &Id, track: &Option<Id>, delta: &Time) -> 
 }
 
 /// `set …` with each of `changes`.
-fn set_line(project: &Project, clip: &Id, changes: &[ClipChange]) -> String {
-    let clock = clip_clock(project, clip).unwrap_or(FALLBACK);
+fn set_line(clock: Clock, clip: &Id, changes: &[ClipChange]) -> String {
     let mut text = format!("set {clip}");
     let mut params = Vec::new();
     for change in changes {
@@ -645,13 +677,12 @@ fn set_line(project: &Project, clip: &Id, changes: &[ClipChange]) -> String {
 
 /// `fx <clip> add …`.
 fn fx_add_line(
-    project: &Project,
+    clock: Clock,
     catalog: &Catalog,
     clip: &Id,
     effect: &Effect,
     index: &Option<usize>,
 ) -> String {
-    let clock = clip_clock(project, clip).unwrap_or(FALLBACK);
     let mut text = format!("fx {clip} add {}", print_fx_ref(&effect.fx, effect.version));
     if let Some(index) = index {
         write!(text, " at={}", index + 1).expect("writing to a String cannot fail");
@@ -669,13 +700,12 @@ fn fx_add_line(
 
 /// `fx <clip> set …`.
 fn fx_set_line(
-    project: &Project,
+    clock: Clock,
     clip: &Id,
     index: &usize,
     enabled: &Option<bool>,
     params: &[(String, Option<Param>)],
 ) -> String {
-    let clock = clip_clock(project, clip).unwrap_or(FALLBACK);
     let mut text = format!("fx {clip} set {}", index + 1);
     if let Some(enabled) = enabled {
         write!(text, " enabled={enabled}").expect("writing to a String cannot fail");
@@ -686,13 +716,12 @@ fn fx_set_line(
 
 /// `mask <clip> add …`.
 fn mask_add_line(
-    project: &Project,
+    clock: Clock,
     catalog: &Catalog,
     clip: &Id,
     mask: &Mask,
     index: &Option<usize>,
 ) -> String {
-    let clock = clip_clock(project, clip).unwrap_or(FALLBACK);
     let mut text = format!("mask {clip} add {}", mask.name);
     text.push_str(&mask_text(mask, catalog, clock.rate));
     if let Some(index) = index {
@@ -703,7 +732,7 @@ fn mask_add_line(
 
 /// `mask <clip> set …`.
 fn mask_set_line(
-    project: &Project,
+    clock: Clock,
     clip: &Id,
     name: &Id,
     shape: &Option<MaskShape>,
@@ -711,7 +740,6 @@ fn mask_set_line(
     inverted: &Option<bool>,
     params: &[(String, Option<Param>)],
 ) -> String {
-    let clock = clip_clock(project, clip).unwrap_or(FALLBACK);
     let mut text = format!("mask {clip} set {name}");
     if let Some(shape) = shape {
         text.push_str(&mask_shape_text(shape, clock.rate));
@@ -728,7 +756,7 @@ fn mask_set_line(
 
 /// `transition add …`: the transition `fx` at `version` over the cut from `from` to `to`.
 fn add_transition_line(
-    project: &Project,
+    clock: Clock,
     catalog: &Catalog,
     id: &Option<Id>,
     (from, to): (&Id, &Id),
@@ -736,7 +764,6 @@ fn add_transition_line(
     (duration, align): (&Time, &Align),
     params: &Params,
 ) -> String {
-    let clock = clip_clock(project, from).unwrap_or(FALLBACK);
     let mut text = String::from("transition add");
     if let Some(id) = id {
         write!(text, " as={id}").expect("writing to a String cannot fail");
@@ -761,17 +788,12 @@ fn add_transition_line(
 
 /// `transition set …`.
 fn set_transition_line(
-    project: &Project,
+    clock: Clock,
     id: &Id,
     duration: &Option<Time>,
     align: &Option<Align>,
     params: &[(String, Option<Param>)],
 ) -> String {
-    let clock = project
-        .sequences
-        .iter()
-        .find(|s| s.tracks.iter().any(|t| t.transition(id.as_str()).is_some()))
-        .map_or(FALLBACK, Clock::of_sequence);
     let mut text = format!("transition set {id}");
     if let Some(duration) = duration {
         write!(text, " dur={}", clock.print_duration(*duration))
@@ -861,10 +883,30 @@ fn sequence_clock(project: &Project, id: &Id) -> Option<Clock> {
 }
 
 /// The clock of the sequence the clip `id` of `project` is on.
-fn clip_clock(project: &Project, id: &Id) -> Option<Clock> {
+fn clip_clock(project: &Project, steps: Option<&Steps<'_>>, id: &Id) -> Clock {
+    let located = match steps {
+        Some(steps) => steps.locate(id.as_str()),
+        None => project.locate(id.as_str()),
+    };
+    located.map_or(FALLBACK, |at| {
+        Clock::of_sequence(&project.sequences[at.sequence])
+    })
+}
+
+/// The clock of the sequence the transition `id` of `project` is on.
+fn transition_clock(project: &Project, steps: Option<&Steps<'_>>, id: &Id) -> Clock {
+    if let Some(steps) = steps {
+        return steps
+            .locate_transition(id.as_str())
+            .map_or(FALLBACK, |(s, _, _)| {
+                Clock::of_sequence(&project.sequences[s])
+            });
+    }
     project
-        .locate(id.as_str())
-        .map(|at| Clock::of_sequence(&project.sequences[at.sequence]))
+        .sequences
+        .iter()
+        .find(|s| s.tracks.iter().any(|t| t.transition(id.as_str()).is_some()))
+        .map_or(FALLBACK, Clock::of_sequence)
 }
 
 /// The clock a line is printed with where the project has none for it.

@@ -145,14 +145,8 @@ impl Editor<'_> {
     }
 
     pub(super) fn transition(&self, id: &Id) -> Outcome<(usize, usize, usize)> {
-        for (s, sequence) in self.project.sequences.iter().enumerate() {
-            for (t, track) in sequence.tracks.iter().enumerate() {
-                if let Some(index) = track.transitions.iter().position(|tr| tr.id == *id) {
-                    return Ok((s, t, index));
-                }
-            }
-        }
-        Err(fail("ref.missing", format!("no transition `{id}`")))
+        self.locate_transition_pos(id.as_str())
+            .ok_or_else(|| fail("ref.missing", format!("no transition `{id}`")))
     }
 
     pub(super) fn marker(&self, id: &Id) -> Outcome<(usize, usize)> {
@@ -169,6 +163,17 @@ impl Editor<'_> {
         let Some(link) = self.clip(at).link.clone() else {
             return vec![at];
         };
+        if self.unique_ids
+            && let Some(ids) = self.link_members.get(&link)
+        {
+            let mut members: Vec<ClipAt> = ids
+                .iter()
+                .filter_map(|id| self.locate_clip(id.as_str()))
+                .filter(|pos| pos.sequence == at.sequence)
+                .collect();
+            members.sort_by_key(|pos| (pos.track, pos.clip));
+            return members;
+        }
         let sequence = &self.project.sequences[at.sequence];
         let mut members = Vec::new();
         for (t, track) in sequence.tracks.iter().enumerate() {
@@ -245,7 +250,7 @@ impl Editor<'_> {
             return Ok(());
         };
         let available = match &clip.content {
-            Content::Media { media, .. } => self.project.media(media.as_str()).map(|m| m.duration),
+            Content::Media { media, .. } => self.lookup_media(media.as_str()).map(|m| m.duration),
             Content::Sequence { sequence, .. } => self
                 .project
                 .sequence(sequence.as_str())
@@ -346,8 +351,7 @@ impl Editor<'_> {
         match (content, domain) {
             (Content::Media { media, .. }, Some(domain)) => {
                 let found = self
-                    .project
-                    .media(media.as_str())
+                    .lookup_media(media.as_str())
                     .ok_or_else(|| fail("ref.missing", format!("no media `{media}`")))?;
                 if !found.supports(domain) {
                     return Err(fail(

@@ -729,18 +729,11 @@ impl Script<'_, '_> {
             }
             "set" | "remove" => {
                 let id = fields.id(2, "a transition id")?;
-                let (s, transition) = self
-                    .project()
-                    .sequences
-                    .iter()
-                    .enumerate()
-                    .find_map(|(s, seq)| {
-                        seq.tracks
-                            .iter()
-                            .find_map(|t| t.transition(id.as_str()))
-                            .map(|tr| (s, tr))
-                    })
+                let (s, t, idx) = self
+                    .steps
+                    .locate_transition(id.as_str())
                     .ok_or_else(|| line.missing(1, format!("no transition `{id}`")))?;
+                let transition = &self.project().sequences[s].tracks[t].transitions[idx];
                 if action == "remove" {
                     Op::RemoveTransition { id }
                 } else {
