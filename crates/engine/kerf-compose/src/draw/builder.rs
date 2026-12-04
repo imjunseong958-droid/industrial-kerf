@@ -98,10 +98,12 @@ impl<'a> Builder<'a> {
     }
 
     /// A sound track's enabled media clips that have sound, for the effects that draw it.
+    /// Muted or disabled sound tracks produce silence so audio-reactive expressions match the mix.
     fn sound(&self, track: &Track) -> SoundPlan {
-        SoundPlan {
-            id: track.id.to_string(),
-            clips: track
+        let clips = if track.muted || !track.enabled {
+            Vec::new()
+        } else {
+            track
                 .clips
                 .iter()
                 .filter(|clip| clip.enabled)
@@ -116,7 +118,11 @@ impl<'a> Builder<'a> {
                         map: clip.time_map()?.into_owned(),
                     })
                 })
-                .collect(),
+                .collect()
+        };
+        SoundPlan {
+            id: track.id.to_string(),
+            clips,
         }
     }
 

@@ -1273,3 +1273,59 @@ fn replacing_media_refuses_a_file_too_short_for_a_transition_s_handles() {
         vec![Op::ReplaceMedia(camera_take(294, true, true))],
     );
 }
+
+#[test]
+fn overlapping_transitions_on_same_clip_are_rejected() {
+    let mut scene = scene();
+    scene.sequences[0].tracks[0].clips = vec![
+        media_clip("c1", "m1", 100, 0, 48, None),
+        media_clip("c2", "m1", 200, 48, 24, None),
+        media_clip("c3", "m1", 300, 72, 48, None),
+    ];
+    scene.sequences[0].tracks[1].clips.clear();
+    // First dissolve c1->c2 (30f centered => 15f after cut on c2) is valid (< 24f).
+    let with_first = run(
+        &scene,
+        vec![Op::AddTransition {
+            id: Some(id("t1")),
+            from: id("c1"),
+            to: id("c2"),
+            fx: id("dissolve"),
+            version: 1,
+            duration: f(30),
+            align: Align::Center,
+            params: Params::new(),
+        }],
+    );
+    // Second dissolve c2->c3 (30f centered => 15f before cut on c2) overlaps t1 (15+15=30 > 24f).
+    assert_eq!(
+        rejects(
+            &with_first,
+            vec![Op::AddTransition {
+                id: Some(id("t2")),
+                from: id("c2"),
+                to: id("c3"),
+                fx: id("dissolve"),
+                version: 1,
+                duration: f(30),
+                align: Align::Center,
+                params: Params::new(),
+            }]
+        ),
+        "transition.overlap"
+    );
+    // A 16f dissolve (8f before cut: 15 + 8 = 23 <= 24f) fits without overlap.
+    run(
+        &with_first,
+        vec![Op::AddTransition {
+            id: Some(id("t2")),
+            from: id("c2"),
+            to: id("c3"),
+            fx: id("dissolve"),
+            version: 1,
+            duration: f(16),
+            align: Align::Center,
+            params: Params::new(),
+        }],
+    );
+}

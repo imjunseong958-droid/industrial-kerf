@@ -706,74 +706,73 @@ class Scene3D:
             return self.box((sx, sy, sz), pos=pos, rot=rot, scale=scale, mat=mat, name=name)
         hx, hy, hz = sx * 0.5, sy * 0.5, sz * 0.5
         ix, iy, iz = hx - b, hy - b, hz - b
-        # Clean 3-band chamfer profile along Y, swept around an 8-corner octagon in XZ.
-        # Filter degenerate zero-area corner triangles cleanly so vertex normals never distort.
-        ring_y = [(-hy, 0.0), (-iy, 1.0), (iy, 1.0), (hy, 0.0)]
-        oct_pts = [
-            (ix, hz),
-            (hx, iz),
-            (hx, -iz),
-            (ix, -hz),
-            (-ix, -hz),
-            (-hx, -iz),
-            (-hx, iz),
-            (-ix, hz),
-        ]
-        oct_inner = [
-            (ix, iz),
-            (ix, iz),
-            (ix, -iz),
-            (ix, -iz),
-            (-ix, -iz),
-            (-ix, -iz),
-            (-ix, iz),
-            (-ix, iz),
-        ]
+        # Build flat-normal core faces + separate bevel strips and corner chamfers so flat box
+        # faces keep crisp planar normals while every chamfer edge catches GGX specular highlights.
         positions: list[Vec3] = []
+        normals: list[Vec3] = []
         uvs: list[tuple[float, float]] = []
         indices: list[int] = []
-        n_ring = len(oct_pts)
-        # Bottom cap center (index 0)
-        positions.append((0.0, -hy, 0.0))
-        uvs.append((0.5, 0.5))
-        for ry_i, (yv, expand) in enumerate(ring_y):
-            v_coord = ry_i / (len(ring_y) - 1)
-            for k in range(n_ring):
-                ox, oz = oct_pts[k] if expand > 0.5 else oct_inner[k]
-                positions.append((ox, yv, oz))
-                uvs.append((k / n_ring, v_coord))
-        # Top cap center
-        top_center = len(positions)
-        positions.append((0.0, hy, 0.0))
-        uvs.append((0.5, 0.5))
 
-        def _push_tri(i0: int, i1: int, i2: int) -> None:
-            p0, p1, p2 = positions[i0], positions[i1], positions[i2]
-            cr = _cross3(_sub3(p1, p0), _sub3(p2, p0))
-            if cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2] > 1e-18:
-                indices.extend((i0, i1, i2))
+        def _add_quad(a: Vec3, b_pt: Vec3, c: Vec3, d: Vec3, n: Vec3) -> None:
+            base = len(positions)
+            nrm = _normalize3(n)
+            positions.extend((a, b_pt, c, d))
+            normals.extend((nrm, nrm, nrm, nrm))
+            uvs.extend(((0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, 0.0)))
+            indices.extend((base, base + 1, base + 2, base, base + 2, base + 3))
 
-        # Bottom fan (outward -Y)
-        r0 = 1
-        for k in range(n_ring):
-            kn = (k + 1) % n_ring
-            _push_tri(0, r0 + kn, r0 + k)
-        # Side & chamfer bands (outward radial)
-        for ry_i in range(len(ring_y) - 1):
-            a = 1 + ry_i * n_ring
-            c = a + n_ring
-            for k in range(n_ring):
-                kn = (k + 1) % n_ring
-                _push_tri(a + k, c + kn, c + k)
-                _push_tri(a + k, a + kn, c + kn)
-        # Top fan (outward +Y)
-        rt = 1 + (len(ring_y) - 1) * n_ring
-        for k in range(n_ring):
-            kn = (k + 1) % n_ring
-            _push_tri(top_center, rt + k, rt + kn)
+        def _add_tri(a: Vec3, b_pt: Vec3, c: Vec3, n: Vec3) -> None:
+            base = len(positions)
+            nrm = _normalize3(n)
+            positions.extend((a, b_pt, c))
+            normals.extend((nrm, nrm, nrm))
+            uvs.extend(((0.0, 0.0), (0.5, 1.0), (1.0, 0.0)))
+            indices.extend((base, base + 1, base + 2))
+
+        # 6 flat inset faces (exact outward axis normals)
+        _add_quad((-ix, iy, hz), (-ix, -iy, hz), (ix, -iy, hz), (ix, iy, hz), (0.0, 0.0, 1.0))
+        _add_quad((ix, iy, -hz), (ix, -iy, -hz), (-ix, -iy, -hz), (-ix, iy, -hz), (0.0, 0.0, -1.0))
+        _add_quad((hx, iy, iz), (hx, -iy, iz), (hx, -iy, -iz), (hx, iy, -iz), (1.0, 0.0, 0.0))
+        _add_quad((-hx, iy, -iz), (-hx, -iy, -iz), (-hx, -iy, iz), (-hx, iy, iz), (-1.0, 0.0, 0.0))
+        _add_quad((-ix, hy, -iz), (-ix, hy, iz), (ix, hy, iz), (ix, hy, -iz), (0.0, 1.0, 0.0))
+        _add_quad((-ix, -hy, iz), (-ix, -hy, -iz), (ix, -hy, -iz), (ix, -hy, iz), (0.0, -1.0, 0.0))
+
+        # 4 vertical edge chamfers (±X, ±Z)
+        _add_quad((ix, iy, hz), (ix, -iy, hz), (hx, -iy, iz), (hx, iy, iz), (1.0, 0.0, 1.0))
+        _add_quad((hx, iy, -iz), (hx, -iy, -iz), (ix, -iy, -hz), (ix, iy, -hz), (1.0, 0.0, -1.0))
+        _add_quad((-ix, iy, -hz), (-ix, -iy, -hz), (-hx, -iy, -iz), (-hx, iy, -iz), (-1.0, 0.0, -1.0))
+        _add_quad((-hx, iy, iz), (-hx, -iy, iz), (-ix, -iy, hz), (-ix, iy, hz), (-1.0, 0.0, 1.0))
+
+        # 4 top edge chamfers (+Y with ±Z, ±X)
+        _add_quad((-ix, hy, iz), (-ix, iy, hz), (ix, iy, hz), (ix, hy, iz), (0.0, 1.0, 1.0))
+        _add_quad((ix, hy, -iz), (ix, iy, -hz), (-ix, iy, -hz), (-ix, hy, -iz), (0.0, 1.0, -1.0))
+        _add_quad((ix, hy, iz), (hx, iy, iz), (hx, iy, -iz), (ix, hy, -iz), (1.0, 1.0, 0.0))
+        _add_quad((-ix, hy, -iz), (-hx, iy, -iz), (-hx, iy, iz), (-ix, hy, iz), (-1.0, 1.0, 0.0))
+
+        # 4 bottom edge chamfers (-Y with ±Z, ±X)
+        _add_quad((-ix, -iy, hz), (-ix, -hy, iz), (ix, -hy, iz), (ix, -iy, hz), (0.0, -1.0, 1.0))
+        _add_quad((ix, -iy, -hz), (ix, -hy, -iz), (-ix, -hy, -iz), (-ix, -iy, -hz), (0.0, -1.0, -1.0))
+        _add_quad((hx, -iy, iz), (ix, -hy, iz), (ix, -hy, -iz), (hx, -iy, -iz), (1.0, -1.0, 0.0))
+        _add_quad((-hx, -iy, -iz), (-ix, -hy, -iz), (-ix, -hy, iz), (-hx, -iy, iz), (-1.0, -1.0, 0.0))
+
+        # 8 triangular corner bevels (±X, ±Y, ±Z), outward-wound CCW
+        for sx_s in (-1.0, 1.0):
+            for sy_s in (-1.0, 1.0):
+                for sz_s in (-1.0, 1.0):
+                    p_x = (sx_s * hx, sy_s * iy, sz_s * iz)
+                    p_y = (sx_s * ix, sy_s * hy, sz_s * iz)
+                    p_z = (sx_s * ix, sy_s * iy, sz_s * hz)
+                    n_c = (sx_s, sy_s, sz_s)
+                    cr = _cross3(_sub3(p_y, p_x), _sub3(p_z, p_x))
+                    if cr[0] * n_c[0] + cr[1] * n_c[1] + cr[2] * n_c[2] >= 0.0:
+                        _add_tri(p_x, p_y, p_z, n_c)
+                    else:
+                        _add_tri(p_x, p_z, p_y, n_c)
+
         return self.mesh(
             positions,
             indices,
+            normals=normals,
             uvs=uvs,
             mat=_coerce_material(mat),
             pos=pos,
@@ -958,7 +957,10 @@ class Scene3D:
             b = a + 1
             c = a + 2
             d = a + 3
-            indices.extend((a, b, d, a, d, c))
+            if rb > 1e-6:
+                indices.extend((a, b, d))
+            if rt > 1e-6:
+                indices.extend((a, d, c))
         if capped:
             if rt > 1e-6:
                 tc = len(positions)
@@ -1093,16 +1095,33 @@ class Scene3D:
             raise ValueError("lathe profile requires at least 2 (radius, y) points")
         segs = max(6, segments)
         positions: list[Vec3] = []
+        normals: list[Vec3] = []
         uvs: list[tuple[float, float]] = []
         indices: list[int] = []
         n_p = len(profile_ry)
-        for j, (r, y) in enumerate(profile_ry):
+        prof = [(max(1e-5, float(r)), float(y)) for r, y in profile_ry]
+        # Analytical smooth outward normals welded seamlessly across the u=0/u=1 UV seam.
+        ring_slopes: list[tuple[float, float]] = []
+        for j in range(n_p):
+            j0 = max(0, j - 1)
+            j1 = min(n_p - 1, j + 1)
+            dr = prof[j1][0] - prof[j0][0]
+            dy = prof[j1][1] - prof[j0][1]
+            ln = math.hypot(dr, dy)
+            if ln < 1e-12:
+                ring_slopes.append((1.0, 0.0))
+            else:
+                # Outward normal for ascending y profile is (dy, -dr) normalized.
+                ring_slopes.append((dy / ln, -dr / ln))
+        for j, (r, y) in enumerate(prof):
             v = j / (n_p - 1)
-            r = max(1e-5, float(r))
+            nr, ny = ring_slopes[j]
             for i in range(segs + 1):
                 u = i / segs
                 th = u * math.tau
-                positions.append((r * math.sin(th), float(y), r * math.cos(th)))
+                st, ct = math.sin(th), math.cos(th)
+                positions.append((r * st, y, r * ct))
+                normals.append(_normalize3((nr * st, ny, nr * ct)))
                 uvs.append((u, 1.0 - v))
         row = segs + 1
         for j in range(n_p - 1):
@@ -1115,6 +1134,7 @@ class Scene3D:
         return self.mesh(
             positions,
             indices,
+            normals=normals,
             uvs=uvs,
             mat=_coerce_material(mat),
             pos=pos,
@@ -1341,7 +1361,16 @@ class Scene3D:
             samplers.append({"input": time_acc, "output": out_acc, "interpolation": "LINEAR"})
             channels.append({"sampler": len(samplers) - 1, "target": {"node": node_idx, "path": "translation"}})
         if rotations_deg is not None:
-            quats = [_euler_xyz_to_quat(r[0], r[1], r[2]) for r in rotations_deg]
+            quats: list[tuple[float, float, float, float]] = []
+            for r in rotations_deg:
+                q = _euler_xyz_to_quat(r[0], r[1], r[2])
+                # Enforce double-cover hemisphere continuity on S^3 so glTF SLERP never takes
+                # the long 360-degree reverse arc across 180-degree rotation boundaries.
+                if quats:
+                    prev = quats[-1]
+                    if prev[0] * q[0] + prev[1] * q[1] + prev[2] * q[2] + prev[3] * q[3] < 0.0:
+                        q = (-q[0], -q[1], -q[2], -q[3])
+                quats.append(q)
             out_acc = self._bin.push_f32_vec(quats, 4)
             samplers.append({"input": time_acc, "output": out_acc, "interpolation": "LINEAR"})
             channels.append({"sampler": len(samplers) - 1, "target": {"node": node_idx, "path": "rotation"}})

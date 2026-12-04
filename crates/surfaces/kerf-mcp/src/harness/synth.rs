@@ -1,6 +1,5 @@
-//! Built-in `synth` tool: zero-model procedural 3D / Smooth-CSG SDF / articulated humanoid rig
-//! `.glb` synthesis, gauge-invariant projective placement, and Reynolds-Transport boundary-integral
-//! adjoint fitting (7-DoF rigid + 20-DoF articulated humanoid pose).
+//! Built-in `synth` tool: zero-model procedural 3D / Smooth-CSG SDF `.glb` synthesis,
+//! gauge-invariant projective placement, and Reynolds-Transport 7-DoF/4D rigid adjoint fitting.
 
 use super::tools::{input, strip_top_level_nulls, SynthInput, SynthPreviewInput};
 use super::{
@@ -9,15 +8,10 @@ use super::{
 };
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
 use kerf_compose::{ComposeOptions, Compositor, Pass};
-use kerf_engine::analysis::adjoint_fit::{
-    fit_clip_rigid_4d, fit_humanoid_pose_4d, fit_skeleton_pose_4d, ClipRigid4dSpec,
-    VideoPose4dSpec, VideoSkeleton4dSpec, VideoTargetSource,
-};
+use kerf_engine::analysis::adjoint_fit::{fit_clip_rigid_4d, ClipRigid4dSpec, VideoTargetSource};
 use kerf_engine::analysis::camera_track::{track_sequence_camera, CameraTrackSpec};
 use kerf_engine::analysis::proxy::{estimate_sequence_horizon, MaskScore};
-use kerf_engine::analysis::synth::{
-    gauge_place_from_bbox, write_synth_glb, SkeletonBoneSpec, SynthSceneSpec,
-};
+use kerf_engine::analysis::synth::{gauge_place_from_bbox, write_synth_glb, SynthSceneSpec};
 use kerf_engine::recipe::model::{Generation, Generator as _};
 use kerf_engine::render::still::{
     extract_anchor_frame, write_guide_mp4, write_multipass_bundle, write_png, MultipassBundleSpec,
@@ -215,20 +209,13 @@ impl KerfMcpRouter {
         let req: SynthInput = input(strip_top_level_nulls(arguments))?;
         let has_build = !req.parts.is_empty();
         let has_fit = req.fit.is_some();
-        let has_fit_pose = req.fit_pose.is_some();
         let has_bundle = req.bundle.is_some();
         let has_track_camera = req.track_camera.is_some();
         let has_preview = req.preview.is_some();
-        if !has_build
-            && !has_fit
-            && !has_fit_pose
-            && !has_bundle
-            && !has_track_camera
-            && !has_preview
-        {
+        if !has_build && !has_fit && !has_bundle && !has_track_camera && !has_preview {
             return Err(McpError::new(
                 McpCode::InvalidArguments,
-                "`synth` needs `parts` (with `out`), `fit` (7-DoF rigid / 4D adjoint), `fitPose` (20-DoF humanoid / 4D animated adjoint), `bundle` (single-pass lossless `.kpb` G-buffers), `trackCamera` (zero-model camera visual odometry), or `preview` (synchronous neural lookdev preview)",
+                "`synth` needs `parts` (with `out`), `fit` (7-DoF rigid / 4D adjoint), `bundle` (single-pass lossless `.kpb` G-buffers), `trackCamera` (zero-model camera visual odometry), or `preview` (synchronous neural lookdev preview)",
             ));
         }
 
@@ -456,153 +443,7 @@ impl KerfMcpRouter {
             });
         }
 
-        // 3. Reynolds-Transport 20-DoF Articulated Humanoid Pose Adjoint Fit -> static or 4D
-        //    animated rigged `.glb` (from either `matte` OR direct zero-model raw-video `box`).
-        if let Some(ref fp) = req.fit_pose {
-            let matte_buf = fp
-                .matte
-                .as_deref()
-                .map(|m| resolve_matte_path(&project, &self.dir, m))
-                .transpose()?;
-            let source = match (&matte_buf, fp.bbox) {
-                (Some(mp), _) => VideoTargetSource::Matte(mp.as_path()),
-                (None, Some(bbox)) => VideoTargetSource::DirectBox {
-                    bbox,
-                    inside: &fp.inside,
-                    outside: &fp.outside,
-                },
-                (None, None) => {
-                    return Err(McpError::new(
-                        McpCode::InvalidArguments,
-                        "`synth.fitPose` requires either `matte` or direct raw-video `box: [x0, y0, x1, y1]`",
-                    ));
-                }
-            };
-            let from = match fp.from.as_deref().or(fp.at.as_deref()) {
-                Some(text) => program_position(&project, seq, text)?,
-                None => Time::ZERO,
-            };
-            let to = match fp.to.as_deref() {
-                Some(text) => program_position(&project, seq, text)?,
-                None => from,
-            };
-            let keyframes = fp
-                .keyframes
-                .unwrap_or_else(|| if to > from { 5 } else { 1 });
-            let out_rel = fp.out.as_deref().unwrap_or("assets/actor_posed.glb").trim();
-            if out_rel.is_empty() || !out_rel.to_ascii_lowercase().ends_with(".glb") {
-                return Err(McpError::new(
-                    McpCode::InvalidArguments,
-                    "`synth.fitPose.out` must be a project-relative `.glb` path",
-                ));
-            }
-            let out_path = safe_project_output(&self.dir, "fitPose.out", out_rel)?;
-            let ground_y = match fp.ground_y {
-                Some(gy) => gy,
-                None => estimate_sequence_horizon(&resolved, Some(seq_id), from)
-                    .map_or(0.45, |h| h.suggested_ground_y),
-            };
-            let clip_id = fp.clip.as_deref().unwrap_or("actor1");
-            let use_skeleton = !fp.bones.is_empty()
-                || fp.template.as_deref().is_some_and(|t| {
-                    !t.trim().is_empty() && !t.trim().eq_ignore_ascii_case("humanoid")
-                });
-            let res = if use_skeleton {
-                let custom_bones: Vec<SkeletonBoneSpec> = if fp.bones.is_empty() {
-                    Vec::new()
-                } else {
-                    serde_json::from_value(Value::Array(fp.bones.clone())).map_err(|e| {
-                        McpError::new(
-                            McpCode::InvalidArguments,
-                            format!("invalid `synth.fitPose.bones` specification: {e}"),
-                        )
-                    })?
-                };
-                fit_skeleton_pose_4d(
-                    &resolved,
-                    Some(seq_id),
-                    &VideoSkeleton4dSpec {
-                        clip_id,
-                        template: fp.template.as_deref(),
-                        custom_bones: &custom_bones,
-                        size: fp.size.unwrap_or(1.0),
-                        build: fp.build.unwrap_or(1.0),
-                        source,
-                        from,
-                        to,
-                        keyframes,
-                        ground_y,
-                        init_preset: fp.preset.as_deref(),
-                        init_rotate_y: fp.rotate_y,
-                        iterations: fp.iterations.unwrap_or(55),
-                        out_glb: (&out_path, out_rel),
-                    },
-                )
-                .map_err(engine_error)?
-            } else {
-                fit_humanoid_pose_4d(
-                    &resolved,
-                    Some(seq_id),
-                    &VideoPose4dSpec {
-                        clip_id,
-                        source,
-                        from,
-                        to,
-                        keyframes,
-                        ground_y,
-                        init_preset: fp.preset.as_deref(),
-                        init_rotate_y: fp.rotate_y.unwrap_or(0.0),
-                        iterations: fp.iterations.unwrap_or(55),
-                        out_glb: (&out_path, out_rel),
-                    },
-                )
-                .map_err(engine_error)?
-            };
-            let first_kf = &res.keyframes[0];
-            let kfs_json: Vec<Value> = res
-                .keyframes
-                .iter()
-                .map(|k| {
-                    json!({
-                        "atSecs": round4(k.at_secs),
-                        "before": mask_score_json(&k.before),
-                        "after": mask_score_json(&k.after),
-                        "x": round4(k.x),
-                        "y": round4(k.y),
-                        "z": round4(k.z),
-                        "scale": round4(k.scale),
-                        "rotateY": round2(k.rotate_y),
-                        "pose": k.pose,
-                    })
-                })
-                .collect();
-            out["fitPose"] = json!({
-                "clip": clip_id,
-                "path": res.path,
-                "animated": res.animated,
-                "bottomCropped": res.bottom_cropped,
-                "motionCarved": res.motion_carved,
-                "homographyStabilized": res.homography_stabilized,
-                "interiorFlowActive": res.interior_flow_active,
-                "recoveries": res.recoveries,
-                "before": mask_score_json(&first_kf.before),
-                "after": mask_score_json(&first_kf.after),
-                "meanBeforeIou": round4(res.mean_before_iou),
-                "meanAfterIou": round4(res.mean_after_iou),
-                "meanAfterChamfer": round4(res.mean_after_chamfer),
-                "x": round4(first_kf.x),
-                "y": round4(first_kf.y),
-                "z": round4(first_kf.z),
-                "scale": round4(first_kf.scale),
-                "rotateY": round2(first_kf.rotate_y),
-                "pose": first_kf.pose,
-                "keyframes": kfs_json,
-                "elapsedMs": res.elapsed_ms,
-                "script": res.script,
-            });
-        }
-
-        // 4. Single-pass multi-output lossless `.kpb` G-buffer bundle export (zero FFmpeg).
+        // 3. Single-pass multi-output lossless `.kpb` G-buffer bundle export (zero FFmpeg).
         if let Some(ref b) = req.bundle {
             let rel = b.out.trim();
             if rel.is_empty() || !rel.to_ascii_lowercase().ends_with(".kpb") {

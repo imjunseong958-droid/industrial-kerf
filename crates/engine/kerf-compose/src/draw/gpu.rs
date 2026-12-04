@@ -3021,7 +3021,11 @@ impl Drawing {
             && last_posterize.is_none()
             && matches!(
                 plan.source,
-                Source::Title(_) | Source::Drawn(_) | Source::Solid(_) | Source::Media { .. }
+                Source::Title(_)
+                    | Source::Drawn(_)
+                    | Source::Solid(_)
+                    | Source::Sound(_)
+                    | Source::Media { .. }
             );
         let mut roi_offset: Option<dod::PixelBox> = None;
         if allow_tight {

@@ -1423,6 +1423,81 @@ class ProxyVfxTest(unittest.TestCase):
                 httpd.server_close()
                 wan_vace._instance_memory.clear()
 
+    def test_burst_spin_monotonic_and_checkpoint_cpu_offload(self):
+        """Burst fragments decelerate monotonically without reversing spin; 4D checkpoints stay on CPU."""
+        import struct
+        import numpy as np
+        import torch
+
+        # 1. Run real `op_burst` over 3.0s and verify fragment rotation never reverses after bounce.
+        mesh = proxy_vfx.make_box_mesh()
+        q = proxy_vfx.SceneQuery(mesh, fps=24.0, total_duration=3.0)
+        out = proxy_vfx.op_burst(q, proxy_vfx.VfxParams(start=0.1, duration=1.5, strength=1.0))
+        glb = out.glb_bytes
+        json_len = struct.unpack_from("<I", glb, 12)[0]
+        gltf = json.loads(glb[20 : 20 + json_len].decode("utf-8"))
+        bin_chunk = glb[20 + json_len + 8 :]
+        anim = gltf["animations"][0]
+        checked_rot_channels = 0
+        for ch in anim["channels"]:
+            if ch["target"]["path"] != "rotation":
+                continue
+            acc = gltf["accessors"][anim["samplers"][ch["sampler"]]["output"]]
+            bv = gltf["bufferViews"][acc["bufferView"]]
+            off = bv.get("byteOffset", 0) + acc.get("byteOffset", 0)
+            quats = np.frombuffer(bin_chunk, dtype=np.float32, count=acc["count"] * 4, offset=off).reshape(-1, 4)
+            # Compute incremental angular axis-angle step between consecutive frames after burst start.
+            steps = []
+            for k in range(3, len(quats) - 1):
+                q0, q1 = quats[k], quats[k + 1]
+                if float(np.dot(q0, q1)) < 0.0:
+                    q1 = -q1
+                # q_rel = q1 * conj(q0), vector part is sin(theta/2) * axis
+                x0, y0, z0, w0 = -q0[0], -q0[1], -q0[2], q0[3]
+                x1, y1, z1, w1 = q1[0], q1[1], q1[2], q1[3]
+                vx = w1 * x0 + x1 * w0 + y1 * z0 - z1 * y0
+                vy = w1 * y0 - x1 * z0 + y1 * w0 + z1 * x0
+                vz = w1 * z0 + x1 * y0 - y1 * x0 + z1 * w0
+                steps.append(np.array([vx, vy, vz], dtype=np.float64))
+            prev_u = None
+            for step in steps:
+                n = float(np.linalg.norm(step))
+                if n > 1e-4:
+                    u = step / n
+                    if prev_u is not None:
+                        self.assertGreater(
+                            float(np.dot(prev_u, u)),
+                            0.5,
+                            "burst fragment angular velocity reversed direction after ground impact",
+                        )
+                    prev_u = u
+            if prev_u is not None:
+                checked_rot_channels += 1
+        self.assertGreater(checked_rot_channels, 0, "expected animated burst rotation channels")
+
+        # 2. TrajectoryCheckpointTree offloads tensors to CPU and preserves unedited base_x0 on masked fork.
+        tree = wan_vace.TrajectoryCheckpointTree()
+        base = torch.full((1, 2, 2, 4), 2.0)
+        v_zero = torch.zeros_like(base)
+        tree.record("branch_0", step_idx=2, sigma=0.5, x_t=base, v_t=v_zero)
+        cp = tree.get("branch_0", 2)
+        self.assertIsNotNone(cp)
+        self.assertEqual(cp["x_t"].device.type, "cpu")
+        self.assertEqual(cp["x0_hat"].device.type, "cpu")
+
+        edited = torch.full_like(base, 8.0)
+        eps = torch.zeros_like(base)
+        mask = torch.zeros_like(base)
+        mask[..., :2] = 1.0
+        forked = tree.fork_latent("branch_0", 2, edited, eps, mask_lat=mask)
+        self.assertIsNotNone(forked)
+        latents, sigma_r, steps_saved = forked
+        self.assertAlmostEqual(sigma_r, 0.5)
+        self.assertEqual(steps_saved, 2)
+        # Left half blended with edited (1-0.5)*8 = 4.0, right half preserves base (1-0.5)*2 = 1.0.
+        self.assertAlmostEqual(float(latents[..., 0].mean()), 4.0, places=5)
+        self.assertAlmostEqual(float(latents[..., 3].mean()), 1.0, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

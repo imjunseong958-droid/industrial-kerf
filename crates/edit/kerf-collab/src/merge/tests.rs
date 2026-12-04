@@ -1021,3 +1021,43 @@ fn a_shot_and_its_title_moved_on_either_side_merge_as_each_side_meant() {
         }
     }
 }
+
+#[test]
+fn merge_preserves_audio_track_bus_assignment() {
+    use kerf_model::{apply, Id, Op, Rate};
+
+    let base_text = concat!(
+        "kerf 1\n",
+        "project name=\"bus_merge\"\n",
+        "media a path=\"a.wav\" rate=24 dur=240f audio=2ch@48000\n",
+        "sequence s1 rate=24 size=1920x1080 audio=48000\n",
+        "  bus music gain=-3\n",
+        "  track A1 audio bus=music\n",
+        "    clip c1 media=a src=0f at=0f dur=24f\n",
+    );
+    let base = kerf_lang::parse_document(base_text, Catalog::builtin())
+        .unwrap()
+        .project;
+    let ours = apply(
+        &base,
+        Catalog::builtin(),
+        &[Op::Move {
+            clip: Id::new("c1").unwrap(),
+            track: None,
+            delta: Rate::FPS_24.time_of(12),
+        }],
+    )
+    .unwrap()
+    .0;
+    let merged = merge_projects(&base, &ours, &base, Catalog::builtin()).expect("merges cleanly");
+    let a1 = merged.project.sequences[0]
+        .tracks
+        .iter()
+        .find(|t| t.id.as_str() == "A1")
+        .expect("A1 present");
+    assert_eq!(
+        a1.bus,
+        Some(Id::new("music").unwrap()),
+        "3-way merge must preserve audio track bus routing"
+    );
+}

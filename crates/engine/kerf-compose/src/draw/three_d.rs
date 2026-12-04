@@ -433,6 +433,8 @@ pub(super) struct PartMaterial {
     pub(super) clip_emissive: f32,
     pub(super) cel_bands: f32,
     pub(super) emissive_rgb: [f32; 3],
+    pub(super) explicit_pbr: bool,
+    pub(super) single_sided: bool,
 }
 
 impl PartMaterial {
@@ -444,12 +446,15 @@ impl PartMaterial {
             clip_emissive: mat.emissive,
             cel_bands: mat.cel_bands,
             emissive_rgb: [0.0; 3],
+            explicit_pbr: false,
+            single_sided: false,
         }
     }
 
     #[inline]
     pub(super) fn is_legacy(self) -> bool {
-        self.roughness >= 0.9999
+        !self.explicit_pbr
+            && self.roughness >= 0.9999
             && self.metallic <= 0.0001
             && self.clip_emissive <= 0.0001
             && self.cel_bands < 1.5
@@ -460,6 +465,7 @@ impl PartMaterial {
 
     #[inline]
     pub(super) fn to_gpu_slot(self) -> [f32; 8] {
+        let flags = (u32::from(self.explicit_pbr)) | (u32::from(self.single_sided) << 1);
         [
             self.roughness,
             self.metallic,
@@ -468,7 +474,7 @@ impl PartMaterial {
             self.emissive_rgb[0],
             self.emissive_rgb[1],
             self.emissive_rgb[2],
-            0.0,
+            flags as f32,
         ]
     }
 }
@@ -1051,23 +1057,34 @@ impl Scene {
 
     /// How much of a light gets to `at` on clip `receiver`, going along `way`, a unit long, for
     /// `reach`, with `shadow` of it blocked by what is in its way: all of it where there is nothing.
+    /// Supports intra-GLB mesh self-shadowing via slope-scaled normal offset along `shadow_n`.
     fn gets_through(
         &self,
         receiver: &Id,
         at: Vector,
+        shadow_n: Vector,
         (way, reach): (Vector, f64),
         shadow: f32,
+        self_bias: f64,
     ) -> f32 {
         if shadow <= 0.0 {
             return 1.0;
         }
+        let at_self = add(at, times(shadow_n, self_bias));
+        let reach_self = if reach.is_finite() {
+            (reach - dot(shadow_n, way) * self_bias).max(0.0)
+        } else {
+            reach
+        };
         let through = self
             .casters
             .iter()
             .filter(|caster| caster.clip != *receiver)
             .map(|caster| caster.lets_through(at, way, reach))
             .product::<f32>()
-            * self.standing.lets_through(receiver, at, way, reach);
+            * self
+                .standing
+                .lets_through(receiver, at, at_self, way, reach, reach_self);
         1.0 - shadow * (1.0 - through)
     }
 
@@ -1078,9 +1095,10 @@ impl Scene {
     fn gets_through_across(
         &self,
         receiver: &Id,
-        (at, way): (Vector, Vector),
+        (at, shadow_n, way): (Vector, Vector, Vector),
         (radius, spread): (f64, f64),
         shadow: f32,
+        self_bias: f64,
         ray: impl Fn(Vector) -> (Vector, f64),
     ) -> f32 {
         if shadow <= 0.0 {
@@ -1118,18 +1136,50 @@ impl Scene {
         // each ray asks it.
         if !self.standing.is_empty() {
             let beam = mesh::Beam::between(at, way, &around);
-            self.standing.reached(receiver, &beam, |mesh| {
+            self.standing.reached(&beam, |mesh| {
+                if mesh.clip == *receiver {
+                    return false;
+                }
                 let rays = rays.get_or_insert_with(|| spiral().map(|at| off(at, radius)));
                 let (mut some_left, mut met) = (false, None);
-                for (through, (way, reach)) in through.iter_mut().zip(rays.iter()) {
+                for (through, (r_way, reach)) in through.iter_mut().zip(rays.iter()) {
                     // Nothing more is taken of a ray that nothing gets along.
                     if *through != 0.0 {
-                        *through *= mesh.lets_through_after(at, *way, *reach, &mut met);
+                        *through *= mesh.lets_through_after(at, *r_way, *reach, &mut met);
                         some_left |= *through != 0.0;
                     }
                 }
                 !some_left
             });
+            if through.iter().any(|&t| t != 0.0) {
+                let at_self = add(at, times(shadow_n, self_bias));
+                let beam_self = mesh::Beam::between(at_self, way, &around);
+                self.standing.reached(&beam_self, |mesh| {
+                    if mesh.clip != *receiver {
+                        return false;
+                    }
+                    let rays = rays.get_or_insert_with(|| spiral().map(|at| off(at, radius)));
+                    let (mut some_left, mut met) = (false, None);
+                    for (through, (r_way, reach)) in through.iter_mut().zip(rays.iter()) {
+                        if *through != 0.0 {
+                            let rn = dot(*r_way, shadow_n);
+                            if rn > 0.05 {
+                                let r_reach = if reach.is_finite() {
+                                    (*reach - rn * self_bias).max(0.0)
+                                } else {
+                                    *reach
+                                };
+                                if r_reach > 1e-4 {
+                                    *through *=
+                                        mesh.lets_through_after(at_self, *r_way, r_reach, &mut met);
+                                }
+                            }
+                            some_left |= *through != 0.0;
+                        }
+                    }
+                    !some_left
+                });
+            }
         }
         let through = all_alike * through.iter().sum::<f32>() / RAYS as f32;
         1.0 - shadow * (1.0 - through)
@@ -1307,6 +1357,8 @@ impl Scene {
                         continue;
                     }
                     let reach = dot(to, to).sqrt();
+                    let self_bias =
+                        (0.003 + 0.006 * (1.0 - raw_ndl.clamp(0.0, 1.0))) * self.camera.focal;
                     let (through, alpha_eff) = if *radius > 0.0 {
                         let ray = |off| {
                             let to = add(to, off);
@@ -1314,13 +1366,20 @@ impl Scene {
                             (times(to, 1.0 / reach.max(1e-12)), reach)
                         };
                         let wide = (*radius, *radius / reach.max(1e-12));
-                        let t = self.gets_through_across(receiver, (at, way), wide, *shadow, ray);
+                        let t = self.gets_through_across(
+                            receiver,
+                            (at, n, way),
+                            wide,
+                            *shadow,
+                            self_bias,
+                            ray,
+                        );
                         let ae =
                             (alpha + (*radius as f32) / (2.0 * (reach as f32).max(1e-3))).min(1.0);
                         (t, ae)
                     } else {
                         (
-                            self.gets_through(receiver, at, (way, reach), *shadow),
+                            self.gets_through(receiver, at, n, (way, reach), *shadow, self_bias),
                             alpha,
                         )
                     };
@@ -1337,15 +1396,31 @@ impl Scene {
                     if raw_ndl <= 0.0 {
                         continue;
                     }
+                    let self_bias =
+                        (0.003 + 0.006 * (1.0 - raw_ndl.clamp(0.0, 1.0))) * self.camera.focal;
                     let (through, alpha_eff) = if *spread > 0.0 {
                         let ray = |off| (unit(add(back, off)), f64::INFINITY);
                         let wide = (*spread, *spread);
-                        let t = self.gets_through_across(receiver, (at, back), wide, *shadow, ray);
+                        let t = self.gets_through_across(
+                            receiver,
+                            (at, n, back),
+                            wide,
+                            *shadow,
+                            self_bias,
+                            ray,
+                        );
                         let ae = (alpha + (*spread as f32) * 0.5).min(1.0);
                         (t, ae)
                     } else {
                         (
-                            self.gets_through(receiver, at, (back, f64::INFINITY), *shadow),
+                            self.gets_through(
+                                receiver,
+                                at,
+                                n,
+                                (back, f64::INFINITY),
+                                *shadow,
+                                self_bias,
+                            ),
                             alpha,
                         )
                     };
@@ -1391,12 +1466,20 @@ impl Scene {
                 Light::Point(place, color, shadow, radius) => {
                     let to = minus(*place, at);
                     let way = unit(to);
-                    let facing = facing(dot(way, normal));
+                    let cos_n = dot(way, normal);
+                    let facing = facing(cos_n);
                     // What faces away from a light gets none of it, whatever is in the light's
                     // way, which is then not asked what it lets through.
                     if facing == 0.0 {
                         continue;
                     }
+                    let shadow_n = if cos_n >= 0.0 {
+                        normal
+                    } else {
+                        times(normal, -1.0)
+                    };
+                    let self_bias =
+                        (0.003 + 0.006 * (1.0 - facing.clamp(0.0, 1.0))) * self.camera.focal;
                     let reach = dot(to, to).sqrt();
                     let through = if *radius > 0.0 {
                         let ray = |off| {
@@ -1405,25 +1488,54 @@ impl Scene {
                             (times(to, 1.0 / reach.max(1e-12)), reach)
                         };
                         let wide = (*radius, *radius / reach.max(1e-12));
-                        self.gets_through_across(receiver, (at, way), wide, *shadow, ray)
+                        self.gets_through_across(
+                            receiver,
+                            (at, shadow_n, way),
+                            wide,
+                            *shadow,
+                            self_bias,
+                            ray,
+                        )
                     } else {
-                        self.gets_through(receiver, at, (way, reach), *shadow)
+                        self.gets_through(receiver, at, shadow_n, (way, reach), *shadow, self_bias)
                     };
                     (color, facing, through)
                 }
                 Light::Directional(way, color, shadow, spread) => {
                     let back = times(*way, -1.0);
-                    let facing = facing(dot(back, normal));
+                    let cos_n = dot(back, normal);
+                    let facing = facing(cos_n);
                     // As under a point light.
                     if facing == 0.0 {
                         continue;
                     }
+                    let shadow_n = if cos_n >= 0.0 {
+                        normal
+                    } else {
+                        times(normal, -1.0)
+                    };
+                    let self_bias =
+                        (0.003 + 0.006 * (1.0 - facing.clamp(0.0, 1.0))) * self.camera.focal;
                     let through = if *spread > 0.0 {
                         let ray = |off| (unit(add(back, off)), f64::INFINITY);
                         let wide = (*spread, *spread);
-                        self.gets_through_across(receiver, (at, back), wide, *shadow, ray)
+                        self.gets_through_across(
+                            receiver,
+                            (at, shadow_n, back),
+                            wide,
+                            *shadow,
+                            self_bias,
+                            ray,
+                        )
                     } else {
-                        self.gets_through(receiver, at, (back, f64::INFINITY), *shadow)
+                        self.gets_through(
+                            receiver,
+                            at,
+                            shadow_n,
+                            (back, f64::INFINITY),
+                            *shadow,
+                            self_bias,
+                        )
                     };
                     (color, facing, through)
                 }

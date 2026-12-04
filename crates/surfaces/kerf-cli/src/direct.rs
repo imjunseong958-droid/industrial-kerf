@@ -506,16 +506,22 @@ pub(crate) fn run_edit(args: &EditArgs, requested_dir: Option<&Path>) -> Result<
                     .join("; ")
             )
         })?;
-    let applied = kerf_lang::apply_script_expanded(&parsed.project, Catalog::builtin(), &expanded)
-        .map_err(|errs| {
-            anyhow!(
-                "edit script failed: {}",
-                errs.iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            )
-        })?;
+    let facts = kerf_runtime::CachedFacts::new(folder);
+    let applied = kerf_lang::apply_script_expanded_with(
+        &parsed.project,
+        Catalog::builtin(),
+        &facts,
+        &expanded,
+    )
+    .map_err(|errs| {
+        anyhow!(
+            "edit script failed: {}",
+            errs.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+    })?;
     let after_text = kerf_lang::print_document(
         &applied.project,
         Catalog::builtin(),

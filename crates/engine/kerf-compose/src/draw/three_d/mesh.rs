@@ -121,6 +121,8 @@ impl Part {
             clip_emissive: clip_mat.emissive,
             cel_bands: clip_mat.cel_bands,
             emissive_rgb: self.emissive.unwrap_or([0.0; 3]),
+            explicit_pbr: self.has_part_override() || !clip_mat.is_legacy(),
+            single_sided: self.double_sided == Some(false),
         }
     }
 }
@@ -1812,16 +1814,28 @@ impl InTheWay {
         self.meshes.is_empty()
     }
 
-    /// How much of a light gets past all of them but that of the clip `receiver` to `at`,
-    /// going along `way`, a unit long, for `reach`.
-    pub fn lets_through(&self, receiver: &Id, at: Vector, way: Vector, reach: f64) -> f32 {
+    /// How much of a light gets past all meshes to `at` (and to `at_self` with `reach_self`
+    /// for intra-GLB self-shadowing when `mesh.clip == *receiver`), going along `way`.
+    pub fn lets_through(
+        &self,
+        receiver: &Id,
+        at: Vector,
+        at_self: Vector,
+        way: Vector,
+        reach: f64,
+        reach_self: f64,
+    ) -> f32 {
         let over = over(way);
         let mut through = 1.0f32;
         self.tree.walk(
             |boxed| boxed.crossed(&at, &over, STARTS, reach),
             |from, to| {
                 for mesh in &self.meshes[from..to] {
-                    if mesh.clip != *receiver {
+                    if mesh.clip == *receiver {
+                        if reach_self > STARTS {
+                            through *= mesh.lets_through(at_self, way, &over, reach_self);
+                        }
+                    } else {
                         through *= mesh.lets_through(at, way, &over, reach);
                     }
                 }
@@ -1832,15 +1846,15 @@ impl InTheWay {
         through
     }
 
-    /// Give `each` every mesh but that of the clip `receiver` that a ray of `beam` may meet,
-    /// until it says that no more are wanted.
-    pub fn reached(&self, receiver: &Id, beam: &Beam, mut each: impl FnMut(&Standing) -> bool) {
+    /// Give `each` every mesh (including the receiver's own mesh for intra-GLB self-shadowing)
+    /// that a ray of `beam` may meet, until it says that no more are wanted.
+    pub fn reached(&self, beam: &Beam, mut each: impl FnMut(&Standing) -> bool) {
         self.tree.walk(
             |boxed| !beam.clears_box(&boxed.least, &boxed.most),
             |from, to| {
                 self.meshes[from..to]
                     .iter()
-                    .any(|mesh| mesh.clip != *receiver && mesh.reached_by(beam) && each(mesh))
+                    .any(|mesh| mesh.reached_by(beam) && each(mesh))
             },
         );
     }
@@ -2087,8 +2101,11 @@ fn draw_inner(
                 };
                 let at = mixed(&points);
                 let mut normal = unit(mixed(&normals));
-                // Seen from behind, a side faces whoever sees it.
-                if dot(minus(scene.camera.eye, at), normal) < 0.0 {
+                // Seen from behind, a two-sided face flips toward whoever sees it; single-sided
+                // glTF meshes (`doubleSided: false`) keep their outward shading normal.
+                if part.double_sided != Some(false)
+                    && dot(minus(scene.camera.eye, at), normal) < 0.0
+                {
                     normal = times(normal, -1.0);
                 }
                 let mat = part.resolved_material(clip_mat);
@@ -2437,7 +2454,9 @@ pub(in crate::draw) fn draw_gbuffer(
                         };
                         let world_p = mixed(&points);
                         let mut n = unit(mixed(&normals));
-                        if dot(minus(scene.camera.eye, world_p), n) < 0.0 {
+                        if part.double_sided != Some(false)
+                            && dot(minus(scene.camera.eye, world_p), n) < 0.0
+                        {
                             n = times(n, -1.0);
                         }
                         if lit_hits == 0 {
@@ -2722,7 +2741,9 @@ pub(in crate::draw) fn draw_gbuffer_bins(
                             };
                             let world_p = mixed(&points);
                             let mut n = unit(mixed(&normals));
-                            if dot(minus(scene.camera.eye, world_p), n) < 0.0 {
+                            if part.double_sided != Some(false)
+                                && dot(minus(scene.camera.eye, world_p), n) < 0.0
+                            {
                                 n = times(n, -1.0);
                             }
                             if lit_hits == 0 {
@@ -3103,7 +3124,7 @@ pub(in crate::draw) fn pack_gpu_tris(
         let mut slots = Vec::with_capacity(mesh.parts.len());
         for part in &mesh.parts {
             let unlit = part.is_unlit(clip_mat);
-            let slot = if !unlit && part.has_part_override() {
+            let slot = if !unlit && (part.has_part_override() || part.double_sided == Some(false)) {
                 let entry = part.resolved_material(clip_mat).to_gpu_slot();
                 if let Some(pos) = part_materials.iter().position(|m| {
                     m.iter()

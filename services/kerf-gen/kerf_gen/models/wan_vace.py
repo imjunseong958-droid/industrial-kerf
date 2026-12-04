@@ -2284,12 +2284,16 @@ class TrajectoryCheckpointTree:
                 evict = self._order.pop(0)
                 self._branches.pop(evict, None)
         slot = self._branches[branch_id]
-        clone = lambda t: t.detach().clone() if hasattr(t, "detach") else t.copy()
+        # Offload stored checkpoint latents to CPU host RAM so 16x8 branches never bloat GPU VRAM.
+        def _clone_cpu(t):
+            if hasattr(t, "detach"):
+                return t.detach().to("cpu").clone()
+            return t.copy()
         slot[int(step_idx)] = {
             "step": int(step_idx),
             "sigma": float(sigma),
-            "x_t": clone(x_t),
-            "x0_hat": clone(x0_hat),
+            "x_t": _clone_cpu(x_t),
+            "x0_hat": _clone_cpu(x0_hat),
             "cond_digest": str(cond_digest),
         }
         while len(slot) > self._max_steps:
@@ -2318,12 +2322,20 @@ class TrajectoryCheckpointTree:
             return None
         sigma = ckpt["sigma"]
         base_x0 = ckpt["x0_hat"]
-        if base_x0.shape != edited_x0.shape or base_x0.shape != eps.shape:
+        ref_t = edited_x0 if edited_x0 is not None else eps
+        if hasattr(base_x0, "to") and hasattr(ref_t, "device"):
+            base_x0 = base_x0.to(device=ref_t.device, dtype=ref_t.dtype)
+        if base_x0.shape != eps.shape:
             return None
-        if mask_lat is not None:
-            blended_x0 = mask_lat * edited_x0 + (1.0 - mask_lat) * base_x0
+        if edited_x0 is None:
+            blended_x0 = base_x0
         else:
-            blended_x0 = edited_x0
+            if base_x0.shape != edited_x0.shape:
+                return None
+            if mask_lat is not None:
+                blended_x0 = mask_lat * edited_x0 + (1.0 - mask_lat) * base_x0
+            else:
+                blended_x0 = edited_x0
         x_reentry = (1.0 - sigma) * blended_x0 + sigma * eps
         return x_reentry, sigma, ckpt["step"]
 
@@ -3221,9 +3233,31 @@ def _run_vace_cached(
             used_warm = True
 
     if not used_warm and fork_branch and int(reentry_step) > 0:
-        fork_src = prev["x0"] if (prev is not None and prev["x0"].shape == latents.shape) else latents
+        ckpt_peek = _trajectory_tree.get(str(fork_branch), int(reentry_step))
+        has_prev_x0 = prev is not None and prev["x0"].shape == latents.shape
+        fork_src = (
+            prev["x0"]
+            if has_prev_x0
+            else (
+                ckpt_peek["x0_hat"].to(device=latents.device, dtype=latents.dtype)
+                if ckpt_peek is not None and hasattr(ckpt_peek["x0_hat"], "to")
+                else (ckpt_peek["x0_hat"] if ckpt_peek is not None else latents)
+            )
+        )
+        fork_mask_lat = None
+        if has_prev_x0 and (region_lambdas or float(edit_lambda) > 0.0) and ids_frames:
+            fm_np = build_id_lambda_field(
+                ids_frames,
+                region_lambdas,
+                default_lambda=float(edit_lambda),
+                t_lat=latents.shape[2],
+                h_lat=latents.shape[3],
+                w_lat=latents.shape[4],
+                num_refs=num_refs,
+            )
+            fork_mask_lat = torch.from_numpy(fm_np).to(device=device, dtype=latents.dtype)
         forked = _trajectory_tree.fork_latent(
-            str(fork_branch), int(reentry_step), fork_src, eps
+            str(fork_branch), int(reentry_step), fork_src, eps, mask_lat=fork_mask_lat
         )
         if forked is not None:
             fork_lat, fork_sigma, saved_step = forked
@@ -3231,6 +3265,8 @@ def _run_vace_cached(
             all_ts = pipe.scheduler.timesteps
             if 0 < saved_step < len(all_ts):
                 pipe.scheduler.timesteps = all_ts[saved_step:]
+                if hasattr(pipe.scheduler, "sigmas") and len(pipe.scheduler.sigmas) > saved_step:
+                    pipe.scheduler.sigmas = pipe.scheduler.sigmas[saved_step:]
                 latents = fork_lat
                 stats["forked_from"] = str(fork_branch)
                 stats["sigma_start"] = round(float(fork_sigma), 4)
@@ -3282,8 +3318,10 @@ def _run_vace_cached(
             if lock_slices > 0:
                 mem_mask_t[:, :, : min(int(mem_mask_t.shape[2]), num_refs + lock_slices)] = 0.0
             # Softly bias initial noisy trajectory toward the instance's banked appearance prior.
+            # Cap `s_eff <= 0.92` so cold starts (`sigmas[0] == 1.0`) still carry the visual prior.
             s_init = float(pipe.scheduler.sigmas[0].item()) if len(pipe.scheduler.sigmas) > 0 else 1.0
-            mem_noisy = (1.0 - s_init) * mem_lat_t + s_init * eps.float()
+            s_eff = min(s_init, 0.92)
+            mem_noisy = (1.0 - s_eff) * mem_lat_t + s_eff * eps.float()
             w_init = mem_mask_t * (mem_strength * 0.5)
             latents = (latents.float() * (1.0 - w_init) + mem_noisy * w_init).to(latents.dtype)
 
@@ -3344,8 +3382,14 @@ def _run_vace_cached(
             if lam_tensor is not None and src_anchor_x0 is not None:
                 # Unified λ-field FlowEdit ↔ SDEdit velocity interpolation driven by Kerf `ids`:
                 # v = (1 - λ) * v_tar + λ * (v_tar - v_src + (eps - z_src)).
-                # Evaluate true contrastive source velocity v_src = v_θ(x_src_t, prev_cond).
-                x_src_t = ((1.0 - sigma_raw) * src_anchor_x0 + sigma_raw * src_anchor_eps).to(tr_dtype)
+                # Evaluate true contrastive source velocity on the EXACT shifted `sigma_t` manifold
+                # with matching CFG so `tar == src, λ = 1` satisfies exact fixed-point identity.
+                sigma_t = (
+                    float(pipe.scheduler.sigmas[i].item())
+                    if i < len(pipe.scheduler.sigmas)
+                    else float(ts.item()) / 1000.0
+                )
+                x_src_t = ((1.0 - sigma_t) * src_anchor_x0 + sigma_t * src_anchor_eps).to(tr_dtype)
                 src_cond = prev.get("cond_latents")
                 if src_cond is None or src_cond.shape != step_cond.shape:
                     src_cond = step_cond
@@ -3358,6 +3402,17 @@ def _run_vace_cached(
                         control_hidden_states_scale=cond_scale,
                         return_dict=False,
                     )[0].float()
+                if use_cfg and (cfg_min_sigma <= 0.0 or sigma_raw > cfg_min_sigma or i == 0):
+                    with pipe.transformer.cache_context("src_uncond"):
+                        v_src_uncond = pipe.transformer(
+                            hidden_states=x_src_t,
+                            timestep=t_vec,
+                            encoder_hidden_states=negative_prompt_embeds,
+                            control_hidden_states=src_cond.to(tr_dtype),
+                            control_hidden_states_scale=cond_scale,
+                            return_dict=False,
+                        )[0].float()
+                    v_src = v_src_uncond + guidance * (v_src - v_src_uncond)
                 noise_pred = compute_unified_lambda_velocity(
                     noise_pred.float(),
                     v_src,
@@ -3381,7 +3436,7 @@ def _run_vace_cached(
                 _trajectory_tree.record(
                     str(session_key),
                     i + 1,
-                    sigma_raw,
+                    sigma_next,
                     latents,
                     v_t=noise_pred,
                     cond_digest=str(stats.get("sigma_start", "")),

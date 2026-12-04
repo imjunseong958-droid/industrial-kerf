@@ -82,11 +82,19 @@ def _edt_1d(f: Any) -> Any:
     return out
 
 
+try:
+    from scipy.ndimage import distance_transform_edt as _scipy_edt
+except ImportError:  # pragma: no cover
+    _scipy_edt = None  # type: ignore[assignment]
+
+
 def euclidean_distance_transform(mask: Any) -> Any:
     """Exact 2D Euclidean Distance Transform to nearest False pixel in $O(H W)$ time.
 
     Pads a 1-pixel False frame outside the image border so masks touching the frame edge
     or all-True masks still round off smoothly toward zero at the perimeter.
+    Uses `scipy.ndimage.distance_transform_edt` when installed (C-speed exact EDT) and falls
+    back to pure-Python separable Felzenszwalb-Huttenlocher otherwise.
     """
     _require_vision_deps()
     m = np.asarray(mask, dtype=bool)
@@ -96,6 +104,8 @@ def euclidean_distance_transform(mask: Any) -> Any:
     if h == 0 or w == 0:
         return np.empty((h, w), dtype=np.float64)
     padded = np.pad(m, 1, mode="constant", constant_values=False)
+    if _scipy_edt is not None:
+        return np.asarray(_scipy_edt(padded)[1:-1, 1:-1], dtype=np.float64)
     ph, pw = padded.shape
     inf = float(ph * ph + pw * pw + 1)
     f = np.where(padded, inf, 0.0)
@@ -193,6 +203,25 @@ def extract_foreground_mask(
     return cleaned
 
 
+def _resample_f32_bilinear(arr: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
+    """Exact float32 bilinear resampling without 8-bit uint8 depth quantization."""
+    a = np.asarray(arr, dtype=np.float32)
+    ih, iw = a.shape
+    if ih == out_h and iw == out_w:
+        return a.copy()
+    ys = np.linspace(0.0, max(0, ih - 1), out_h, dtype=np.float32)
+    xs = np.linspace(0.0, max(0, iw - 1), out_w, dtype=np.float32)
+    y0 = np.floor(ys).astype(np.int32)
+    x0 = np.floor(xs).astype(np.int32)
+    y1 = np.minimum(y0 + 1, ih - 1)
+    x1 = np.minimum(x0 + 1, iw - 1)
+    wy = (ys - y0)[:, None]
+    wx = (xs - x0)[None, :]
+    top = a[y0[:, None], x0[None, :]] * (1.0 - wx) + a[y0[:, None], x1[None, :]] * wx
+    bot = a[y1[:, None], x0[None, :]] * (1.0 - wx) + a[y1[:, None], x1[None, :]] * wx
+    return (top * (1.0 - wy) + bot * wy).astype(np.float32)
+
+
 def mold_frame_to_glb(
     frame: str | Path | Image.Image | np.ndarray,
     out_glb: str | Path,
@@ -238,27 +267,38 @@ def mold_frame_to_glb(
     gh = max(4, int(grid_h))
 
     if mask is not None:
-        m_img = Image.fromarray((np.asarray(mask) > 0).astype(np.uint8) * 255, mode="L").resize(
-            (gw + 1, gh + 1), Image.NEAREST
-        )
-        m_grid = np.asarray(m_img, dtype=np.uint8) > 127
+        m_full = np.asarray(mask) > 0
+        # Bilinear-interpolated float32 coverage at the relief grid vertices.
+        m_cov = _resample_f32_bilinear(m_full.astype(np.float32), gh + 1, gw + 1)
+        m_grid = m_cov >= 0.35
     else:
+        m_full = None
         m_grid = np.ones((gh + 1, gw + 1), dtype=bool)
 
     if depth_map is not None:
         d_arr = np.asarray(depth_map, dtype=np.float32)
-        d_min, d_max = float(np.nanmin(d_arr)), float(np.nanmax(d_arr))
-        d_norm = (d_arr - d_min) / max(d_max - d_min, 1e-6)
-        d_img = Image.fromarray(np.clip(d_norm * 255.0, 0, 255).astype(np.uint8), mode="L").resize(
-            (gw + 1, gh + 1), Image.BILINEAR
-        )
-        z_grid = (np.asarray(d_img, dtype=np.float32) / 255.0) * float(relief)
+        finite = np.isfinite(d_arr)
+        if np.any(finite):
+            d_min, d_max = float(np.min(d_arr[finite])), float(np.max(d_arr[finite]))
+            d_clean = np.where(finite, d_arr, d_min).astype(np.float32)
+            d_norm = np.clip((d_clean - d_min) / max(d_max - d_min, 1e-6), 0.0, 1.0)
+        else:
+            d_norm = np.zeros_like(d_arr, dtype=np.float32)
+        z_grid = _resample_f32_bilinear(d_norm, gh + 1, gw + 1) * float(relief)
         z_grid *= m_grid.astype(np.float32)
     elif mask is not None:
-        edt = euclidean_distance_transform(m_grid)
+        # Compute exact EDT on full/capped mask before downsampling to preserve thin features.
+        assert m_full is not None
+        edt_src = m_full
+        if max(edt_src.shape) > 512:
+            sc_e = 512.0 / max(edt_src.shape)
+            eh, ew = max(4, int(round(edt_src.shape[0] * sc_e))), max(4, int(round(edt_src.shape[1] * sc_e)))
+            edt_src = _resample_f32_bilinear(edt_src.astype(np.float32), eh, ew) >= 0.35
+        edt_hi = euclidean_distance_transform(edt_src)
+        edt = _resample_f32_bilinear(edt_hi.astype(np.float32), gh + 1, gw + 1) * m_grid.astype(np.float32)
         d_max = float(edt.max())
         if d_max > 1e-6:
-            z_grid = np.sqrt(edt / d_max).astype(np.float32) * float(relief)
+            z_grid = np.sqrt(np.maximum(edt, 0.0) / d_max).astype(np.float32) * float(relief)
         else:
             z_grid = np.zeros((gh + 1, gw + 1), dtype=np.float32)
     else:
@@ -328,7 +368,8 @@ def mold_frame_to_glb(
         for i0, i1, i2 in front_tris:
             b0, b1, b2 = front_n + remap[i0], front_n + remap[i1], front_n + remap[i2]
             indices.extend((b0, b2, b1))
-        # Stitch every directed boundary half-edge `(u -> v)` whose twin `(v -> u)` is absent.
+        # Stitch every directed boundary half-edge `(u -> v)` whose twin `(v -> u)` is absent
+        # using dedicated perimeter vertices so front/back shell normals never bleed into the rim.
         edge_set: set[tuple[int, int]] = set()
         for i0, i1, i2 in front_tris:
             r0, r1, r2 = remap[i0], remap[i1], remap[i2]
@@ -338,8 +379,15 @@ def mold_frame_to_glb(
         for u_idx, v_idx in sorted(edge_set):
             if (v_idx, u_idx) not in edge_set:
                 ub, vb = front_n + u_idx, front_n + v_idx
-                # Outward normal across the perimeter edge: `(u_front, u_back, v_back)` + `(u_front, v_back, v_front)`
-                indices.extend((u_idx, ub, vb, u_idx, vb, v_idx))
+                pu_f, pv_f = positions[u_idx], positions[v_idx]
+                pu_b, pv_b = positions[ub], positions[vb]
+                # Skip degenerate zero-thickness rim quads when z == 0 on both endpoints.
+                if abs(pu_f[2] - pu_b[2]) < 1e-6 and abs(pv_f[2] - pv_b[2]) < 1e-6:
+                    continue
+                base = len(positions)
+                positions.extend((pu_f, pu_b, pv_b, pv_f))
+                uvs.extend((uvs[u_idx], uvs[ub], uvs[vb], uvs[v_idx]))
+                indices.extend((base, base + 1, base + 2, base, base + 2, base + 3))
 
     scene = Scene3D(name="video_mold")
     mat = Material(
@@ -517,9 +565,9 @@ def analyze_video_beats_and_cuts(
         n_hops = max(0, (len(pcm) - win) // hop)
         if n_hops > 4:
             hann = np.hanning(win).astype(np.float32)
-            # Vectorized strided STFT magnitude
-            idx = np.arange(win)[None, :] + np.arange(n_hops)[:, None] * hop
-            spec = np.abs(np.fft.rfft(pcm[idx] * hann[None, :], axis=1))
+            # Zero-copy strided STFT view avoiding dense `(n_hops, 512)` index allocation.
+            frames_win = np.lib.stride_tricks.sliding_window_view(pcm, win)[::hop][:n_hops]
+            spec = np.abs(np.fft.rfft(frames_win * hann[None, :], axis=1))
             flux = np.maximum(spec[1:] - spec[:-1], 0.0).sum(axis=1)
             med = float(np.median(flux))
             std = float(np.std(flux))

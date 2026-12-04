@@ -750,16 +750,62 @@ fn step_particles(
     }
 }
 
-fn apply_contact_projection(bodies: &mut [RigidBody], contact: &Contact) {
+fn apply_angular_displacement(body: &mut RigidBody, r: Vec3, impulse: Vec3) {
+    if !body.is_dynamic() {
+        return;
+    }
+    let torque = cross(r, impulse);
+    let local_t = body.pose.rot.inverse().rotate_vec(torque);
+    let local_dtheta = [
+        local_t[0] * body.inv_inertia[0],
+        local_t[1] * body.inv_inertia[1],
+        local_t[2] * body.inv_inertia[2],
+    ];
+    let world_dtheta = body.pose.rot.rotate_vec(local_dtheta);
+    if dot(world_dtheta, world_dtheta) > 1e-24 {
+        body.pose.rot = (Quat::exp(world_dtheta) * body.pose.rot).normalized();
+    }
+}
+
+/// Pure translational non-penetration polish used as a final static-boundary safeguard
+/// after $T^*SE(3)$ rotational XPBD projection passes, eliminating $O(\|\Delta\theta\|^2)$
+/// finite-rotation or multi-corner seesaw residuals.
+fn apply_translational_projection(bodies: &mut [RigidBody], contact: &Contact) {
+    if contact.penetration <= 0.0 {
+        return;
+    }
     let wa = bodies[contact.a].inv_mass;
     let wb = bodies[contact.b].inv_mass;
     let w_sum = wa + wb;
-    if w_sum <= 0.0 || contact.penetration <= 0.0 {
+    if w_sum <= 1e-12 {
         return;
     }
     let corr = scale(contact.normal, contact.penetration / w_sum);
     bodies[contact.a].pose.trans = add(bodies[contact.a].pose.trans, scale(corr, wa));
     bodies[contact.b].pose.trans = sub(bodies[contact.b].pose.trans, scale(corr, wb));
+}
+
+/// Full T*SE(3) XPBD rigid-body positional contact projection with Delassus
+/// rotational compliance: `w_eff = w_a + w_b + (r_a x n)^T I_a^-1 (r_a x n) + (r_b x n)^T I_b^-1 (r_b x n)`.
+fn apply_contact_projection(bodies: &mut [RigidBody], contact: &Contact) {
+    if contact.penetration <= 0.0 {
+        return;
+    }
+    let wa = bodies[contact.a].inv_mass;
+    let wb = bodies[contact.b].inv_mass;
+    let ra = sub(contact.point, bodies[contact.a].pose.trans);
+    let rb = sub(contact.point, bodies[contact.b].pose.trans);
+    let rot_a = rotational_term(&bodies[contact.a], ra, contact.normal);
+    let rot_b = rotational_term(&bodies[contact.b], rb, contact.normal);
+    let w_sum = wa + wb + rot_a + rot_b;
+    if w_sum <= 1e-12 {
+        return;
+    }
+    let impulse = scale(contact.normal, contact.penetration / w_sum);
+    bodies[contact.a].pose.trans = add(bodies[contact.a].pose.trans, scale(impulse, wa));
+    bodies[contact.b].pose.trans = sub(bodies[contact.b].pose.trans, scale(impulse, wb));
+    apply_angular_displacement(&mut bodies[contact.a], ra, impulse);
+    apply_angular_displacement(&mut bodies[contact.b], rb, scale(impulse, -1.0));
 }
 
 /// Advance `state` by exactly ONE fixed tick (`spec.step_flicks`) using deterministic Symplectic
@@ -837,6 +883,13 @@ pub fn step_world(spec: &WorldSpec, state: &mut WorldState) {
                         active_contacts.push(sc);
                     }
                 }
+            }
+        }
+        // Final strict non-penetration polish against static boundaries so finite-rotation
+        // curvature or alternating box corners can never leave residual floor penetration.
+        for sc in detect_contacts_at(&state.bodies, t_sub_flicks) {
+            if !state.bodies[sc.a].is_dynamic() || !state.bodies[sc.b].is_dynamic() {
+                apply_translational_projection(&mut state.bodies, &sc);
             }
         }
         let contacts = active_contacts;

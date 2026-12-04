@@ -301,6 +301,7 @@ pub(super) fn track_head(track: &Track) -> Track {
         muted: track.muted,
         role: track.role.clone(),
         sync_locked: track.sync_locked,
+        bus: track.bus.clone(),
         ..Track::new(track.id.clone(), track.kind)
     }
 }

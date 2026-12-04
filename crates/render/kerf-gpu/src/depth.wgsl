@@ -284,8 +284,18 @@ fn mesh_ray_hit(m: u32, start: vec3<f32>, way: vec3<f32>, reach: f32) -> bool {
     return false;
 }
 
-// `Scene::gets_through`.
-fn gets_through(at: vec3<f32>, way: vec3<f32>, reach: f32, shadow: f32, clip_id: u32) -> f32 {
+// `Scene::gets_through`. Supports intra-GLB mesh self-shadowing via slope-scaled normal offset
+// (`at_self = at + n * self_bias`) so multi-object Python/Synth `.glb` worlds cast shadows cleanly
+// onto their own floors and limbs without self-intersection acne.
+fn gets_through(
+    at: vec3<f32>,
+    n: vec3<f32>,
+    way: vec3<f32>,
+    reach: f32,
+    shadow: f32,
+    clip_id: u32,
+    self_bias: f32,
+) -> f32 {
     if shadow <= 0.0 {
         return 1.0;
     }
@@ -306,6 +316,8 @@ fn gets_through(at: vec3<f32>, way: vec3<f32>, reach: f32, shadow: f32, clip_id:
             1.0 / select(way.y, 1e-20, abs(way.y) < 1e-20),
             1.0 / select(way.z, 1e-20, abs(way.z) < 1e-20),
         );
+        let at_self = at + n * self_bias;
+        let reach_self = select(max(reach - dot(n, way) * self_bias, 0.0), FAR, reach >= FAR * 0.5);
         let t_min = 1e-4;
         var node = 0u;
         while node < tlas_count {
@@ -330,7 +342,14 @@ fn gets_through(at: vec3<f32>, way: vec3<f32>, reach: f32, shadow: f32, clip_id:
             if tables[nb + 2u] != 0u {
                 let m = tables[nb + 1u];
                 let base = scene.counts.w + m * 4u;
-                if tables[base] != clip_id && mesh_ray_hit(m, at, way, reach) {
+                let is_self = tables[base] == clip_id;
+                var hit = false;
+                if is_self {
+                    hit = reach_self > 1e-4 && mesh_ray_hit(m, at_self, way, reach_self);
+                } else {
+                    hit = mesh_ray_hit(m, at, way, reach);
+                }
+                if hit {
                     through *= 1.0 - floats[tables[base + 3u]];
                     if through <= 0.0 {
                         return 1.0 - shadow;
@@ -528,6 +547,7 @@ fn mean_through_all(a: Across, around: array<vec4<f32>, 4>, clip_id: u32) -> f32
 // `Scene::gets_through_across`.
 fn gets_through_across(
     at: vec3<f32>,
+    n: vec3<f32>,
     way: vec3<f32>,
     radius: f32,
     spread: f32,
@@ -535,6 +555,7 @@ fn gets_through_across(
     point: bool,
     toward: vec3<f32>,
     clip_id: u32,
+    self_bias: f32,
 ) -> f32 {
     if shadow <= 0.0 {
         return 1.0;
@@ -667,28 +688,38 @@ fn gets_through_across(
                 if tables[nb + 2u] != 0u {
                     let m = tables[nb + 1u];
                     let base = scene.counts.w + m * 4u;
-                    if tables[base] != clip_id {
-                        let keep_m = 1.0 - floats[tables[base + 3u]];
-                        for (var ray = 0u; ray < RAYS; ray++) {
-                            let bit = 1u << ray;
-                            if (active_mask & bit) == 0u {
-                                continue;
+                    let is_self = tables[base] == clip_id;
+                    let at_self = a.at + n * self_bias;
+                    let keep_m = 1.0 - floats[tables[base + 3u]];
+                    for (var ray = 0u; ray < RAYS; ray++) {
+                        let bit = 1u << ray;
+                        if (active_mask & bit) == 0u {
+                            continue;
+                        }
+                        let r = nth_ray(a, ray);
+                        var hit = false;
+                        if is_self {
+                            let rn = dot(r.xyz, n);
+                            if rn > 0.05 {
+                                let r_reach = select(max(r.w - rn * self_bias, 0.0), FAR, r.w >= FAR * 0.5);
+                                hit = r_reach > 1e-4 && mesh_ray_hit(m, at_self, r.xyz, r_reach);
                             }
-                            let r = nth_ray(a, ray);
-                            if mesh_ray_hit(m, a.at, r.xyz, r.w) {
-                                let next = per_ray[ray] * keep_m;
-                                per_ray[ray] = next;
-                                if next <= 0.0 {
-                                    active_mask &= ~bit;
-                                    if active_mask == 0u {
-                                        break;
-                                    }
+                        } else {
+                            hit = mesh_ray_hit(m, a.at, r.xyz, r.w);
+                        }
+                        if hit {
+                            let next = per_ray[ray] * keep_m;
+                            per_ray[ray] = next;
+                            if next <= 0.0 {
+                                active_mask &= ~bit;
+                                if active_mask == 0u {
+                                    break;
                                 }
                             }
                         }
-                        if active_mask == 0u {
-                            break;
-                        }
+                    }
+                    if active_mask == 0u {
+                        break;
                     }
                 }
                 node += 1u;
@@ -786,7 +817,7 @@ fn env_brdf_approx(roughness: f32, n_dot_v: f32) -> vec2<f32> {
 // with ONE `gets_through` / `gets_through_across` call site to minimize shader compilation time
 // and register pressure across Vulkan, Metal, DX12, and software lavapipe/OpenCL drivers.
 fn shade(albedo: vec3<f32>, at: vec3<f32>, normal: vec3<f32>, outside: bool, clip_id: u32) -> vec3<f32> {
-    return shade_with(albedo, at, normal, outside, clip_id, clip_material(clip_id), vec3<f32>(0.0));
+    return shade_with(albedo, at, normal, outside, clip_id, clip_material(clip_id), vec3<f32>(0.0), false);
 }
 
 fn shade_with(
@@ -797,10 +828,11 @@ fn shade_with(
     clip_id: u32,
     mat: vec4<f32>,
     emissive_in: vec3<f32>,
+    explicit_pbr: bool,
 ) -> vec3<f32> {
     let emissive_rgb = max(emissive_in, vec3<f32>(0.0));
     let has_emissive_rgb = emissive_rgb.x > 0.0001 || emissive_rgb.y > 0.0001 || emissive_rgb.z > 0.0001;
-    let legacy = is_legacy_material(mat) && !has_emissive_rgb;
+    let legacy = !explicit_pbr && is_legacy_material(mat) && !has_emissive_rgb;
     let emissive = select(max(mat.z, 0.0), 0.0, legacy);
     if scene.counts.x == 0u {
         return albedo * (1.0 + emissive) + emissive_rgb;
@@ -858,12 +890,14 @@ fn shade_with(
                 continue;
             }
             let reach = select(FAR, sqrt(dot(to, to)), is_point);
+            let shadow_n = select(n, select(-normal, normal, cosine >= 0.0), legacy);
+            let self_bias = (0.003 + 0.006 * (1.0 - clamp(facing, 0.0, 1.0))) * scene.right.w;
             var through: f32;
             if wide > 0.0 {
                 let spread = select(wide, wide / max(reach, 1e-12), is_point);
-                through = gets_through_across(at, way, wide, spread, shadow, is_point, to, clip_id);
+                through = gets_through_across(at, shadow_n, way, wide, spread, shadow, is_point, to, clip_id, self_bias);
             } else {
-                through = gets_through(at, way, reach, shadow, clip_id);
+                through = gets_through(at, shadow_n, way, reach, shadow, clip_id, self_bias);
             }
             if legacy {
                 sum += albedo * color * facing * through;
@@ -1198,12 +1232,18 @@ fn canon_edge(px: f32, py: f32, qx: f32, qy: f32, sx: f32, sy: f32) -> f32 {
     return -((px - qx) * (sy - qy) - (py - qy) * (sx - qx));
 }
 
+// Degree-5 minimax polynomial for IEC 61966-2-1 sRGB u8 -> linear f32.
+// Max error across all 256 u8 levels is 5.28e-5 (~0.013/255), avoiding both per-texel `pow()`
+// FP64 promotions under OpenCL KERF_EXACT and 1 KB private-array VGPR spilling on Wave64 GPUs.
 fn raster_srgb1(u8_val: u32) -> f32 {
-    let c = f32(u8_val) / 255.0;
-    if c <= 0.04045 {
-        return c / 12.92;
+    if u8_val >= 255u {
+        return 1.0;
     }
-    return pow((c + 0.055) / 1.055, 2.4);
+    let c = f32(u8_val) * (1.0 / 255.0);
+    if c <= 0.04045 {
+        return c * (1.0 / 12.92);
+    }
+    return ((((0.05407845 * c - 0.22468241) * c + 0.59403116) * c + 0.54689738) * c + 0.02860450) * c + 0.00110084;
 }
 
 fn raster_decode_texel(packed: u32) -> vec3<f32> {
@@ -1460,6 +1500,8 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
         if !is_unlit {
             var mat = clip_material(clip_id);
             var emissive_rgb = vec3<f32>(0.0);
+            var explicit_pbr = false;
+            var single_sided = false;
             if mat_slot > 0u && mat_slot <= u.depth_at.z {
                 let mo = u.depth_at.y + (mat_slot - 1u) * 8u;
                 mat = vec4(
@@ -1473,9 +1515,12 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
                     raster_tris[mo + 5u],
                     raster_tris[mo + 6u],
                 );
+                let mat_flags = u32(raster_tris[mo + 7u] + 0.5);
+                explicit_pbr = (mat_flags & 1u) != 0u;
+                single_sided = (mat_flags & 2u) != 0u;
             }
             let has_emissive_rgb = emissive_rgb.x > 0.0001 || emissive_rgb.y > 0.0001 || emissive_rgb.z > 0.0001;
-            if scene.counts.x > 0u || !is_legacy_material(mat) || has_emissive_rgb {
+            if scene.counts.x > 0u || explicit_pbr || !is_legacy_material(mat) || has_emissive_rgb {
                 let n0 = vec3(raster_tris[base + 9u], raster_tris[base + 10u], raster_tris[base + 11u]);
                 let n1 = vec3(raster_tris[base + 12u], raster_tris[base + 13u], raster_tris[base + 14u]);
                 let n2 = vec3(raster_tris[base + 15u], raster_tris[base + 16u], raster_tris[base + 17u]);
@@ -1484,10 +1529,10 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
                     + scene.down.xyz * (sub_y[s] * 0.5 - scene.forward.w)
                     + scene.forward.xyz * scene.right.w;
                 let hit_s = ray_s * (best_z[s] * inv_focal);
-                if dot(-hit_s, n) < 0.0 {
+                if !single_sided && dot(-hit_s, n) < 0.0 {
                     n = -n;
                 }
-                col = shade_with(col, hit_s, n, true, clip_id, mat, emissive_rgb);
+                col = shade_with(col, hit_s, n, true, clip_id, mat, emissive_rgb, explicit_pbr);
             }
         }
         shaded[s] = col;

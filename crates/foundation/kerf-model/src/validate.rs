@@ -1113,6 +1113,8 @@ impl Validator<'_> {
 
     fn transitions(&mut self, sequence: &Sequence, track: &Track) {
         let mut cuts = HashSet::new();
+        let mut incoming: HashMap<&Id, (Time, &Id)> = HashMap::new();
+        let mut outgoing: HashMap<&Id, (Time, &Id)> = HashMap::new();
         for transition in &track.transitions {
             let id = &transition.id;
             let from = track.clip_index(transition.from.as_str());
@@ -1182,12 +1184,29 @@ impl Validator<'_> {
                     format!("transition `{id}` is longer than the clips it joins"),
                 );
             }
+            outgoing.entry(&from.id).or_insert((before, id));
+            incoming.entry(&to.id).or_insert((after, id));
             let (head, tail) = (self.head_handle(to), self.tail_handle(from));
             if head.is_some_and(|handle| handle < before)
                 || tail.is_some_and(|handle| handle < after)
             {
                 let message = self.short_handles(sequence.rate, transition, from, to, head, tail);
                 self.error("transition.handles", id, message);
+            }
+        }
+        for clip in &track.clips {
+            if let (Some(&(in_after, in_id)), Some(&(out_before, out_id))) =
+                (incoming.get(&clip.id), outgoing.get(&clip.id))
+                && in_after + out_before > clip.duration
+            {
+                self.error(
+                    "transition.overlap",
+                    out_id,
+                    format!(
+                        "transitions `{in_id}` and `{out_id}` overlap on clip `{}`",
+                        clip.id
+                    ),
+                );
             }
         }
     }

@@ -2286,3 +2286,228 @@ fn gltf_pbr_materials_unlit_emissive_backface_culling_and_gpu_parity() {
         );
     }
 }
+
+#[test]
+fn intra_glb_self_shadow_roughness_one_continuity_and_mirrored_cull_cpu_gpu() {
+    use kerf_compose::Accel;
+
+    let folder = tempfile::tempdir().expect("tempdir");
+
+    // 1. Single GLB with a large matte back wall (z=0) and a smaller occluder quad in front (z=0.6)
+    //    both sharing the same GLB. Directional light from front-left casts the occluder's shadow
+    //    onto the right half of the back wall (intra-GLB self-shadowing).
+    let write_pair = |name: &str, roughness: f32| {
+        let mut w = Writing::default();
+        let wall = w.floats(
+            3,
+            &[
+                -1.0, 0.8, 0.0, // TL
+                -1.0, -0.8, 0.0, // BL
+                1.0, -0.8, 0.0, // BR
+                1.0, 0.8, 0.0, // TR
+            ],
+        );
+        let blocker = w.floats(
+            3,
+            &[
+                -0.55, 0.35, 0.6, // TL
+                -0.55, -0.35, 0.6, // BL
+                -0.15, -0.35, 0.6, // BR
+                -0.15, 0.35, 0.6, // TR
+            ],
+        );
+        let normals = w.floats(3, &[0.0, 0.0, 1.0].repeat(4));
+        let idx = w.accessor(&[0u8, 1, 2, 0, 2, 3], 5121, 1, "");
+        w.glb(
+            folder.path(),
+            name,
+            &format!(
+                concat!(
+                    "{},\"meshes\":[{{\"primitives\":[",
+                    "{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{}}},\"indices\":{},\"material\":0}},",
+                    "{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{}}},\"indices\":{},\"material\":0}}",
+                    "]}}],",
+                    "\"materials\":[{{\"doubleSided\":false,\"pbrMetallicRoughness\":{{\"baseColorFactor\":[0.85,0.85,0.85,1.0],\"roughnessFactor\":{},\"metallicFactor\":0.0}}}}]"
+                ),
+                SCENE, wall, normals, idx, blocker, normals, idx, roughness
+            ),
+        );
+    };
+    write_pair("self_r1000.glb", 1.0);
+    write_pair("self_r0999.glb", 0.999);
+    // Negative-determinant glTF node (`scale: [-1, 1, 1]`) with `doubleSided: false`:
+    // per glTF 2.0 §3.7.4, triangle winding is reversed so the front face remains visible.
+    {
+        let mut w = Writing::default();
+        let wall = w.floats(
+            3,
+            &[
+                -1.0, 0.8, 0.0, // TL
+                -1.0, -0.8, 0.0, // BL
+                1.0, -0.8, 0.0, // BR
+                1.0, 0.8, 0.0, // TR
+            ],
+        );
+        let normals = w.floats(3, &[0.0, 0.0, 1.0].repeat(4));
+        let idx = w.accessor(&[0u8, 1, 2, 0, 2, 3], 5121, 1, "");
+        w.glb(
+            folder.path(),
+            "mirrored_node.glb",
+            &format!(
+                concat!(
+                    "\"scene\":0,\"scenes\":[{{\"nodes\":[0]}}],",
+                    "\"nodes\":[{{\"mesh\":0,\"scale\":[-1.0,1.0,1.0]}}],",
+                    "\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{}}},\"indices\":{},\"material\":0}}]}}],",
+                    "\"materials\":[{{\"doubleSided\":false,\"pbrMetallicRoughness\":{{\"baseColorFactor\":[0.85,0.85,0.85,1.0],\"roughnessFactor\":0.5,\"metallicFactor\":0.0}}}}]"
+                ),
+                wall, normals, idx
+            ),
+        );
+    }
+
+    let make_doc = |glb: &str, shadow: u8, extra: &str| {
+        format!(
+            "kerf 1\n\
+             project name=\"self_shadow\"\n\
+             sequence s1 rate=24 size=320x180 audio=48000\n  \
+               track V1 video\n    \
+                 clip m gen=mesh@1 at=0f dur=24f\n      \
+                   set file=\"{}\" height=0.7 {extra}\n  \
+               track L1 video\n    \
+                 clip sun gen=light@1 at=0f dur=24f\n      \
+                   set kind=directional x=-0.55 y=0.0 z=0.8 intensity=1.2 shadow={shadow}\n  \
+               track L2 video\n    \
+                 clip amb gen=light@1 at=0f dur=24f\n      \
+                   set kind=ambient intensity=0.12\n",
+            folder.path().join(glb).display()
+        )
+    };
+
+    let cpu_opts = ComposeOptions {
+        accel: Accel::Never,
+        ..ComposeOptions::default()
+    };
+    let gpu_opts = ComposeOptions {
+        accel: Accel::Always,
+        ..ComposeOptions::default()
+    };
+
+    let p_lit = kerf_lang::parse_document(&make_doc("self_r1000.glb", 0, ""), Catalog::builtin())
+        .unwrap()
+        .project;
+    let p_shd = kerf_lang::parse_document(&make_doc("self_r1000.glb", 1, ""), Catalog::builtin())
+        .unwrap()
+        .project;
+    let p_r999 = kerf_lang::parse_document(&make_doc("self_r0999.glb", 0, ""), Catalog::builtin())
+        .unwrap()
+        .project;
+
+    let cpu_lit = Compositor::new(&p_lit, Catalog::builtin(), &cpu_opts)
+        .unwrap()
+        .frame(Rate::FPS_24.time_of(0), 1.0);
+    let cpu_shd = Compositor::new(&p_shd, Catalog::builtin(), &cpu_opts)
+        .unwrap()
+        .frame(Rate::FPS_24.time_of(0), 1.0);
+    let cpu_r999 = Compositor::new(&p_r999, Catalog::builtin(), &cpu_opts)
+        .unwrap()
+        .frame(Rate::FPS_24.time_of(0), 1.0);
+
+    // Intra-GLB self-shadowing must visibly darken pixels cast behind the blocker on CPU.
+    let self_shadow_diff = cpu_lit
+        .rgba
+        .iter()
+        .zip(&cpu_shd.rgba)
+        .map(|(&a, &b)| a.saturating_sub(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        self_shadow_diff >= 40,
+        "expected strong intra-GLB self-shadow darkening on CPU, got max_drop={self_shadow_diff}"
+    );
+
+    // Roughness continuity at 0.999 vs 1.000 (must stay in PBR Cook-Torrance, not fall back to Blinn-Phong).
+    let rough_diff = cpu_lit
+        .rgba
+        .iter()
+        .zip(&cpu_r999.rgba)
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        rough_diff <= 1,
+        "roughnessFactor=1.0 must stay continuous with 0.999, got max_diff={rough_diff}"
+    );
+
+    // Mirrored negative-determinant glTF node (`scale: [-1, 1, 1]`) on doubleSided:false must remain visible!
+    let p_mirrored =
+        kerf_lang::parse_document(&make_doc("mirrored_node.glb", 0, ""), Catalog::builtin())
+            .unwrap()
+            .project;
+    let cpu_mir = Compositor::new(&p_mirrored, Catalog::builtin(), &cpu_opts)
+        .unwrap()
+        .frame(Rate::FPS_24.time_of(0), 1.0);
+    let center_mir = pixel(&cpu_mir, 160, 90);
+    assert!(
+        center_mir[0] > 40,
+        "negative-determinant mirrored doubleSided=false mesh must stay visible on CPU, got {center_mir:?}"
+    );
+
+    if let Ok(gpu_shd_comp) = Compositor::new(&p_shd, Catalog::builtin(), &gpu_opts) {
+        let gpu_shd = gpu_shd_comp.frame(Rate::FPS_24.time_of(0), 1.0);
+        let gpu_lit = Compositor::new(&p_lit, Catalog::builtin(), &gpu_opts)
+            .unwrap()
+            .frame(Rate::FPS_24.time_of(0), 1.0);
+        let gpu_shadow_diff = gpu_lit
+            .rgba
+            .iter()
+            .zip(&gpu_shd.rgba)
+            .map(|(&a, &b)| a.saturating_sub(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            gpu_shadow_diff >= 40,
+            "expected strong intra-GLB self-shadow darkening on GPU, got max_drop={gpu_shadow_diff}"
+        );
+        let gpu_mir = Compositor::new(&p_mirrored, Catalog::builtin(), &gpu_opts)
+            .unwrap()
+            .frame(Rate::FPS_24.time_of(0), 1.0);
+        assert!(
+            pixel(&gpu_mir, 160, 90)[0] > 40,
+            "negative-determinant mirrored doubleSided=false mesh must stay visible on GPU"
+        );
+
+        // Soft directional self-shadow parity (size=3.0): CPU beam anchored at `at_self` must match GPU!
+        let soft_doc = make_doc("self_r1000.glb", 1, "").replace("shadow=1", "shadow=1 size=3.0");
+        let p_soft = kerf_lang::parse_document(&soft_doc, Catalog::builtin())
+            .unwrap()
+            .project;
+        let cpu_soft = Compositor::new(&p_soft, Catalog::builtin(), &cpu_opts)
+            .unwrap()
+            .frame(Rate::FPS_24.time_of(0), 1.0);
+        let gpu_soft = Compositor::new(&p_soft, Catalog::builtin(), &gpu_opts)
+            .unwrap()
+            .frame(Rate::FPS_24.time_of(0), 1.0);
+        let soft_cpu_drop = cpu_lit
+            .rgba
+            .iter()
+            .zip(&cpu_soft.rgba)
+            .map(|(&a, &b)| a.saturating_sub(b))
+            .max()
+            .unwrap_or(0);
+        let soft_parity_max = cpu_soft
+            .rgba
+            .iter()
+            .zip(&gpu_soft.rgba)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            soft_cpu_drop >= 40,
+            "CPU soft directional intra-GLB self-shadow must darken occluded pixels, got drop={soft_cpu_drop}"
+        );
+        assert!(
+            soft_parity_max <= 4,
+            "CPU vs GPU soft directional self-shadow max diff {soft_parity_max} > 4"
+        );
+    }
+}
