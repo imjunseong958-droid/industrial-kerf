@@ -830,8 +830,12 @@ fn a_terminated_kerf_ends_the_mcp_servers_it_runs() {
     clippy::disallowed_methods,
     reason = "integration test invokes the built kerf binary directly and waits on it"
 )]
-fn kerf_direct(words: &[&str]) -> (String, String, bool) {
-    let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
+fn kerf_direct_in(cwd: Option<&Path>, words: &[&str]) -> (String, String, bool) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kerf"));
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let output = cmd
         .args(words)
         .stdin(std::process::Stdio::null())
         .output()
@@ -841,6 +845,10 @@ fn kerf_direct(words: &[&str]) -> (String, String, bool) {
         String::from_utf8_lossy(&output.stderr).into_owned(),
         output.status.success(),
     )
+}
+
+fn kerf_direct(words: &[&str]) -> (String, String, bool) {
+    kerf_direct_in(None, words)
 }
 
 #[test]
@@ -1049,4 +1057,110 @@ fn direct_synth_export_and_missing_glyph_check_work_without_kerfd() {
     assert!(ok, "kerf export failed without kerfd: stderr={stderr}");
     assert!(stdout.contains("wrote"), "{stdout}");
     assert!(otio_path.is_file());
+
+    // 4. `kerf export <project.kerf> --out <file>` ergonomic form.
+    let otio_out = dir.path().join("out/timeline_flag.otio");
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "export",
+        dir.path().join("project.kerf").to_str().unwrap(),
+        "--out",
+        otio_out.to_str().unwrap(),
+    ]);
+    assert!(ok, "kerf export --out failed: stderr={stderr}");
+    assert!(stdout.contains("wrote"), "{stdout}");
+    assert!(otio_out.is_file());
+
+    // 5. `kerf frame --at 0f,12f` and `--sheet 4` tile contact sheets in a single invocation,
+    //    and inline `Step::Synth` materializes on demand with no external JSON files.
+    let synth_dir = tempfile::tempdir().unwrap();
+    let wav_path = synth_dir.path().join("media/tone.wav");
+    std::fs::create_dir_all(wav_path.parent().unwrap()).unwrap();
+    // Write a tiny valid 0.5s 48kHz mono PCM WAV so `kerf loudness` works via relative path.
+    let samples = 24_000u32;
+    let data_bytes = samples * 2;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // 1 ch
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&(48_000u32 * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..samples {
+        let s = ((i as f64 * 440.0 * std::f64::consts::TAU / 48_000.0).sin() * 4000.0) as i16;
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(&wav_path, &wav).unwrap();
+    let unified_doc = concat!(
+        "kerf 1\nproject name=\"unified\"\n",
+        "media bgm path=\"media/tone.wav\" rate=24 dur=12f audio=1ch@48000\n",
+        "media chair path=\"media/chair.glb\" rate=24 dur=12f\n",
+        "  synth {out} kind=chair color=#f4d0e0\n",
+        "sequence s1 rate=24 size=160x160 audio=48000\n",
+        "  track V1 video\n",
+        "    clip bg gen=shape@1 at=0f dur=12f\n",
+        "      set kind=rect width=1 height=1 fill=#ffd4e8 fill_2=#ff5ca8 fill_kind=dots fill_cell=0.16 fill_line=0.045\n",
+        "  track V2 video\n",
+        "    clip prop gen=mesh@1 at=0f dur=12f\n",
+        "      set file=\"media/chair.glb\" height=0.6 z=1.4 three_d=true cel_bands=3 ink=0.01\n",
+        "  track A1 audio\n",
+        "    clip music media=bgm src=0f at=0f dur=12f\n",
+    );
+    std::fs::write(synth_dir.path().join("project.kerf"), unified_doc).unwrap();
+
+    // Multi-timestamp contact sheet (`--at 0f,6f`) materializes `media/chair.glb` automatically.
+    let sheet_png = synth_dir.path().join("out/sheet.png");
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "frame",
+        synth_dir.path().join("project.kerf").to_str().unwrap(),
+        "--at",
+        "0f,6f",
+        "--out",
+        sheet_png.to_str().unwrap(),
+    ]);
+    assert!(ok, "kerf frame --at 0f,6f failed: stderr={stderr}");
+    let sheet_info: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(sheet_info["sheet_count"], 2);
+    assert_eq!(sheet_info["cols"], 2);
+    assert_eq!(sheet_info["rows"], 1);
+    assert!(sheet_png.is_file());
+    assert!(synth_dir.path().join("media/chair.glb").is_file());
+
+    // Relative-path `kerf loudness` regression check (running from parent dir with relative path).
+    let rel_project = format!(
+        "{}/project.kerf",
+        synth_dir.path().file_name().unwrap().to_str().unwrap()
+    );
+    let (stdout, stderr, ok) = kerf_direct_in(
+        Some(synth_dir.path().parent().unwrap()),
+        &["loudness", &rel_project],
+    );
+    assert!(ok, "relative-path `kerf loudness` failed: stderr={stderr}");
+    let loud_json: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("valid loudness JSON");
+    assert!(loud_json["integrated"].is_number(), "{loud_json}");
+
+    // `kerf render --no-cache --no-sound` and `kerf cache clean`.
+    let out_mp4 = synth_dir.path().join("out/no_cache.mp4");
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "render",
+        synth_dir.path().join("project.kerf").to_str().unwrap(),
+        "--no-cache",
+        "--no-sound",
+        "--out",
+        out_mp4.to_str().unwrap(),
+    ]);
+    assert!(ok, "kerf render --no-cache failed: stderr={stderr}");
+    assert!(stdout.contains("no_cache.mp4"), "{stdout}");
+    assert!(out_mp4.is_file());
+
+    let (stdout, stderr, ok) = kerf_direct(&["cache", "clean"]);
+    assert!(ok, "kerf cache clean failed: stderr={stderr}");
+    let cache_json: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert!(cache_json["removed_files"].is_number(), "{cache_json}");
 }

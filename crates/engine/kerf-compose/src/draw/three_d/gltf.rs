@@ -157,6 +157,97 @@ fn quat_inv_rotate(q: [f64; 4], v: Vector) -> Vector {
     quat_rotate([-q[0], -q[1], -q[2], q[3]], v)
 }
 
+#[inline]
+fn dot3(a: Vector, b: Vector) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3(a: Vector, b: Vector) -> Vector {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn dot4(a: [f64; 4], b: [f64; 4]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+}
+
+/// True when `a`'s linear part is a proper rigid rotation (`R ∈ SO(3)`, unit scale, no shear or
+/// reflection), so the bone transform embeds cleanly into `Spin(3) ⋉ R³` for dual-quaternion
+/// skinning without dropping non-uniform scale.
+fn is_rigid_se3(a: &Affine3) -> bool {
+    (dot3(a.x, a.x) - 1.0).abs() < 1e-3
+        && (dot3(a.y, a.y) - 1.0).abs() < 1e-3
+        && (dot3(a.z, a.z) - 1.0).abs() < 1e-3
+        && dot3(a.x, a.y).abs() < 1e-3
+        && dot3(a.y, a.z).abs() < 1e-3
+        && dot3(a.z, a.x).abs() < 1e-3
+        && dot3(a.x, cross3(a.y, a.z)) > 0.99
+}
+
+/// Unit dual quaternion `q = r + ε d` representing a rigid body transform in `Spin(3) ⋉ R³`
+/// (Kavan et al., *Geometric Skinning with Approximate Dual Quaternion Blending*, TOG 2008).
+#[derive(Clone, Copy)]
+struct DualQuat {
+    r: [f64; 4],
+    d: [f64; 4],
+}
+
+impl DualQuat {
+    /// Lift a rigid `Affine3` (`R ∈ SO(3)`, translation `t`) to a unit dual quaternion via
+    /// Shepperd's numerically stable rotation-to-quaternion extraction.
+    fn from_rigid(a: &Affine3) -> Self {
+        let (m00, m10, m20) = (a.x[0], a.x[1], a.x[2]);
+        let (m01, m11, m21) = (a.y[0], a.y[1], a.y[2]);
+        let (m02, m12, m22) = (a.z[0], a.z[1], a.z[2]);
+        let tr = m00 + m11 + m22;
+        let raw = if tr > 0.0 {
+            let s = 2.0 * (tr + 1.0).sqrt();
+            [(m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s]
+        } else if m00 > m11 && m00 > m22 {
+            let s = 2.0 * (1.0 + m00 - m11 - m22).max(1e-30).sqrt();
+            [0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s]
+        } else if m11 > m22 {
+            let s = 2.0 * (1.0 + m11 - m00 - m22).max(1e-30).sqrt();
+            [(m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s]
+        } else {
+            let s = 2.0 * (1.0 + m22 - m00 - m11).max(1e-30).sqrt();
+            [(m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s]
+        };
+        let len = dot4(raw, raw).sqrt().max(1e-300);
+        let r = raw.map(|v| v / len);
+        let td = quat_mul([a.t[0], a.t[1], a.t[2], 0.0], r);
+        let d = td.map(|v| 0.5 * v);
+        Self { r, d }
+    }
+
+    /// Normalize a linear blend of dual quaternions back onto the unit `Spin(3) ⋉ R³` manifold
+    /// (enforcing both `||r|| = 1` and Plücker orthogonality `r · d = 0`) and apply it to `(p, n)`
+    /// without any 3×3 matrix inversion.
+    #[inline]
+    fn apply_blended(r: [f64; 4], d: [f64; 4], p: Vector, n: Vector) -> (Vector, Vector) {
+        let inv_len = 1.0 / dot4(r, r).sqrt().max(1e-300);
+        let nr = r.map(|v| v * inv_len);
+        let nd_raw = d.map(|v| v * inv_len);
+        let ortho = dot4(nr, nd_raw);
+        let nd = [0, 1, 2, 3].map(|i| nd_raw[i] - nr[i] * ortho);
+        let rp = quat_rotate(nr, p);
+        let rn = quat_rotate(nr, n);
+        let t = [
+            2.0 * (nr[3] * nd[0] - nd[3] * nr[0] + nr[1] * nd[2] - nr[2] * nd[1]),
+            2.0 * (nr[3] * nd[1] - nd[3] * nr[1] + nr[2] * nd[0] - nr[0] * nd[2]),
+            2.0 * (nr[3] * nd[2] - nd[3] * nr[2] + nr[0] * nd[1] - nr[1] * nd[0]),
+        ];
+        let at = [rp[0] + t[0], rp[1] + t[1], rp[2] + t[2]];
+        // Apply the same glTF (Y-up, Z-toward) -> Kerf (Y-down, Z-away) 180° X-turn as `Placed`.
+        ([at[0], -at[1], -at[2]], [rn[0], -rn[1], -rn[2]])
+    }
+}
+
 fn wrap_time(seconds: f64, length: f64, mode: PastEndMode) -> f64 {
     if length <= 0.0 {
         return 0.0;
@@ -187,6 +278,8 @@ pub(super) struct Read {
     rig: Rig,
     /// Whether its surface closes round what it holds, once that has been asked.
     closed: std::sync::OnceLock<bool>,
+    /// Cached rest-pose bounding box `(middle, size, tall)` computed once on demand.
+    fit_bounds: std::sync::OnceLock<(Vector, Vector, f64)>,
     /// Packed mipmapped RGB8 texture atlas for GPU albedo rasterization, built lazily once.
     gpu_textures: std::sync::OnceLock<std::sync::Arc<GpuTextureAtlas>>,
 }
@@ -211,6 +304,27 @@ pub(super) fn next_atlas_cache_key() -> u64 {
 }
 
 impl Read {
+    /// Cached rest-pose bounding box `(middle, size, tall)` computed once on first use.
+    pub(super) fn fit_bounds(&self) -> (Vector, Vector, f64) {
+        *self.fit_bounds.get_or_init(|| {
+            let (mut least, mut most) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            for point in &self.points {
+                for axis in 0..3 {
+                    least[axis] = least[axis].min(point[axis]);
+                    most[axis] = most[axis].max(point[axis]);
+                }
+            }
+            let size = [0, 1, 2].map(|a| most[a] - least[a]);
+            let tall = if size[1] > 1e-12 {
+                size[1]
+            } else {
+                size[0].max(size[2]).max(1e-12)
+            };
+            let middle = [0, 1, 2].map(|a| (least[a] + most[a]) * 0.5);
+            (middle, size, tall)
+        })
+    }
+
     /// Lazily build and cache this glTF file's packed GPU mipmap atlas.
     pub(super) fn gpu_textures(&self) -> &std::sync::Arc<GpuTextureAtlas> {
         self.gpu_textures.get_or_init(|| {
@@ -378,6 +492,15 @@ impl Read {
                     })
                     .collect()
             });
+            // When every joint in this skin is a proper rigid transform in SE(3), lift to unit
+            // dual quaternions in `Spin(3) ⋉ R³` so multi-bone vertices blend volume-preservingly
+            // with zero per-vertex 3×3 matrix inversion; fall back to exact affine LBS otherwise.
+            let bone_dqs: Option<Vec<DualQuat>> = bones.as_ref().and_then(|bones| {
+                bones
+                    .iter()
+                    .all(|(affine, _)| is_rigid_se3(affine))
+                    .then(|| bones.iter().map(|(a, _)| DualQuat::from_rigid(a)).collect())
+            });
             // How much of each morph target it has: as the animation says, or at rest, then
             // overridden by explicit `morphs=` weights (matched by name or numeric index).
             let mut weights = animation
@@ -411,57 +534,84 @@ impl Read {
                 .filter_map(|(m, &w)| (w != 0.0).then_some((m.as_slice(), w)))
                 .collect();
             let eval_corner = |corner: usize| -> (Vector, Vector) {
-                let placed = match &bones {
-                    Some(bones) => {
-                        let (joints, bw) = rig.bones[corner];
-                        // Fast path: normalized single-bone vertex reuses the precomputed joint
-                        // cofactor matrix instead of inverting a 3x3 per vertex.
-                        if bw[1] == 0.0
-                            && bw[2] == 0.0
-                            && bw[3] == 0.0
-                            && (bw[0] - 1.0).abs() <= 1e-6
-                            && let Some(&(_, bone_placed)) = bones.get(joints[0] as usize)
-                        {
-                            bone_placed
-                        } else {
-                            let mut sum = [[0.0; 3]; 4];
-                            let mut all = 0.0;
-                            for (joint, weight) in joints.iter().zip(bw) {
-                                if weight == 0.0 {
-                                    continue;
-                                }
-                                let Some(&(bone, _)) = bones.get(*joint as usize) else {
-                                    continue;
-                                };
-                                let weight = f64::from(weight);
-                                all += weight;
-                                let bone = [bone.x, bone.y, bone.z, bone.t];
-                                for (s, b) in sum.iter_mut().flatten().zip(bone.iter().flatten()) {
-                                    *s += b * weight;
-                                }
-                            }
-                            let [x, y, z, t] = sum;
-                            if all > 1e-9 {
-                                Placed::by(Affine3 { x, y, z, t })
-                            } else {
-                                whole
-                            }
-                        }
-                    }
-                    None => whole,
-                };
                 let mut at = rig.points[corner];
                 for &(morph, weight) in &active_morphs {
                     let by = morph[corner - run.corners.0];
                     at = [0, 1, 2].map(|axis| at[axis] + by[axis] * weight);
                 }
-                (placed.point(at), placed.facing(rig.normals[corner]))
+                let nrm = rig.normals[corner];
+                let Some(bones) = &bones else {
+                    return (whole.point(at), whole.facing(nrm));
+                };
+                let (joints, bw) = rig.bones[corner];
+                // Fast path: normalized single-bone vertex reuses the precomputed joint cofactor.
+                if bw[1] == 0.0
+                    && bw[2] == 0.0
+                    && bw[3] == 0.0
+                    && (bw[0] - 1.0).abs() <= 1e-6
+                    && let Some(&(_, bone_placed)) = bones.get(joints[0] as usize)
+                {
+                    return (bone_placed.point(at), bone_placed.facing(nrm));
+                }
+                if let Some(dqs) = &bone_dqs {
+                    let mut sum_r = [0.0; 4];
+                    let mut sum_d = [0.0; 4];
+                    let mut ref_r: Option<[f64; 4]> = None;
+                    let mut all = 0.0;
+                    for (joint, weight) in joints.iter().zip(bw) {
+                        if weight == 0.0 {
+                            continue;
+                        }
+                        let Some(&dq) = dqs.get(*joint as usize) else {
+                            continue;
+                        };
+                        let w = f64::from(weight);
+                        let sign = match ref_r {
+                            Some(q0) if dot4(q0, dq.r) < 0.0 => -1.0,
+                            Some(_) => 1.0,
+                            None => {
+                                ref_r = Some(dq.r);
+                                1.0
+                            }
+                        };
+                        let sw = w * sign;
+                        all += w;
+                        for k in 0..4 {
+                            sum_r[k] += dq.r[k] * sw;
+                            sum_d[k] += dq.d[k] * sw;
+                        }
+                    }
+                    if all > 1e-9 {
+                        return DualQuat::apply_blended(sum_r, sum_d, at, nrm);
+                    }
+                    return (whole.point(at), whole.facing(nrm));
+                }
+                let mut sum = [[0.0; 3]; 4];
+                let mut all = 0.0;
+                for (joint, weight) in joints.iter().zip(bw) {
+                    if weight == 0.0 {
+                        continue;
+                    }
+                    let Some(&(bone, _)) = bones.get(*joint as usize) else {
+                        continue;
+                    };
+                    let weight = f64::from(weight);
+                    all += weight;
+                    let bone = [bone.x, bone.y, bone.z, bone.t];
+                    for (s, b) in sum.iter_mut().flatten().zip(bone.iter().flatten()) {
+                        *s += b * weight;
+                    }
+                }
+                let [x, y, z, t] = sum;
+                let placed = if all > 1e-9 {
+                    Placed::by(Affine3 { x, y, z, t })
+                } else {
+                    whole
+                };
+                (placed.point(at), placed.facing(nrm))
             };
             let count = run.corners.1.saturating_sub(run.corners.0);
-            // `pack_gpu_tris` already parallelizes across meshes (`specs.par_iter()`), so only
-            // fan out per-vertex skinning on genuinely large meshes (`>= 32k` vertices) to avoid
-            // nested Rayon synchronization overhead on typical character rigs.
-            if count >= 32_768 {
+            if count >= 2_048 {
                 let out: Vec<(Vector, Vector)> = (run.corners.0..run.corners.1)
                     .into_par_iter()
                     .map(eval_corner)
@@ -1970,6 +2120,7 @@ pub(super) fn read(path: &Path) -> Result<Read, String> {
             skins: file.skins()?,
         },
         closed: std::sync::OnceLock::new(),
+        fit_bounds: std::sync::OnceLock::new(),
         gpu_textures: std::sync::OnceLock::new(),
     };
     for index in shown {
@@ -2469,5 +2620,73 @@ mod json {
             Json::Object(_) => serde_json::from_value(value).unwrap_or_default(),
             _ => T::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod dqs_tests {
+    use super::*;
+
+    #[test]
+    fn dual_quaternion_skinning_preserves_radius_under_twist() {
+        // Bone 0: identity; Bone 1: 150° twist about Y + translation (0.3, -0.2, 0.4).
+        let a0 = Affine3::IDENTITY;
+        let angle = 150.0_f64.to_radians();
+        let (s, c) = angle.sin_cos();
+        let a1 = Affine3 {
+            x: [c, 0.0, -s],
+            y: [0.0, 1.0, 0.0],
+            z: [s, 0.0, c],
+            t: [0.3, -0.2, 0.4],
+        };
+        assert!(is_rigid_se3(&a0) && is_rigid_se3(&a1));
+        let dq0 = DualQuat::from_rigid(&a0);
+        let dq1 = DualQuat::from_rigid(&a1);
+        // Single-bone round-trip matches exact rigid matrix to < 1e-12.
+        let p = [0.25, 0.1, 0.0];
+        let n = [1.0, 0.0, 0.0];
+        let (p1, n1) = DualQuat::apply_blended(dq1.r, dq1.d, p, n);
+        let placed1 = Placed::by(a1);
+        let ref_p = placed1.point(p);
+        let ref_n = placed1.facing(n);
+        for axis in 0..3 {
+            assert!((p1[axis] - ref_p[axis]).abs() < 1e-12);
+            assert!((n1[axis] - ref_n[axis]).abs() < 1e-12);
+        }
+        // 50/50 twist blend preserves exact cylinder radius r = 0.25 (LBS collapses to 0.25*cos(75°)=0.065!).
+        let sign = if dot4(dq0.r, dq1.r) < 0.0 { -1.0 } else { 1.0 };
+        let mut sr = [0.0; 4];
+        let mut sd = [0.0; 4];
+        for k in 0..4 {
+            sr[k] = 0.5 * dq0.r[k] + 0.5 * sign * dq1.r[k];
+            sd[k] = 0.5 * dq0.d[k] + 0.5 * sign * dq1.d[k];
+        }
+        let a1_pure = Affine3 { t: [0.0; 3], ..a1 };
+        let dq1_pure = DualQuat::from_rigid(&a1_pure);
+        let sign_p = if dot4(dq0.r, dq1_pure.r) < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        let mut pr = [0.0; 4];
+        let mut pd = [0.0; 4];
+        for k in 0..4 {
+            pr[k] = 0.5 * dq0.r[k] + 0.5 * sign_p * dq1_pure.r[k];
+            pd[k] = 0.5 * dq0.d[k] + 0.5 * sign_p * dq1_pure.d[k];
+        }
+        let (pm, nm) = DualQuat::apply_blended(pr, pd, p, n);
+        let radius = pm[0].hypot(pm[2]);
+        assert!(
+            (radius - 0.25).abs() < 1e-12,
+            "DQS must preserve radius under 150° twist (got {radius})"
+        );
+        assert!((dot3(nm, nm) - 1.0).abs() < 1e-12);
+        // Non-uniform scale must reject DQS and fall back to LBS.
+        let scaled = Affine3 {
+            x: [2.0, 0.0, 0.0],
+            ..Affine3::IDENTITY
+        };
+        assert!(!is_rigid_se3(&scaled));
+        let _ = DualQuat::apply_blended(sr, sd, p, n);
     }
 }

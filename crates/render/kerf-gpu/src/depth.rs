@@ -99,6 +99,8 @@ pub struct Kernels {
     signed_distance: wgpu::ComputePipeline,
     eroded: wgpu::ComputePipeline,
     outline_border: wgpu::ComputePipeline,
+    ink_contour: wgpu::ComputePipeline,
+    dilate_depth: wgpu::ComputePipeline,
     /// What a kernel writes depth to when nobody wants it.
     no_depth: wgpu::TextureView,
     /// What a kernel reads and writes in place of a texture it does not use.
@@ -357,6 +359,8 @@ impl Kernels {
             signed_distance: pipeline(&distance, "signed_distance"),
             eroded: pipeline(&distance, "eroded"),
             outline_border: pipeline(&distance, "outline_border"),
+            ink_contour: pipeline(&distance, "ink_contour"),
+            dilate_depth: pipeline(&distance, "dilate_depth"),
             distance_layout,
             no_depth,
             no_distance,
@@ -1899,6 +1903,57 @@ impl Frame<'_> {
             DistanceOut::Picture(&out.view),
         );
         Some(out)
+    }
+
+    /// Apply native 3D anime ink contours (interior normal-crease / suggestive-contour ink from
+    /// `normals` plus an anti-aliased outer silhouette contour of pixel radius `width` in
+    /// premultiplied linear `color`).
+    pub fn ink_contour(
+        &mut self,
+        picture: &Picture,
+        normals: Option<&Picture>,
+        width: f32,
+        color: [f32; 4],
+    ) -> Option<Picture> {
+        let kernels = self.gpu.depth_kernels()?;
+        let out = self.take(picture.w, picture.h);
+        let has_normals = u32::from(normals.is_some());
+        self.distance_pass(
+            &kernels.ink_contour,
+            (picture, has_normals),
+            (color, [0.0, width, 1.0, 1.0]),
+            normals.map(|n| &n.view),
+            DistanceOut::Picture(&out.view),
+        );
+        Some(out)
+    }
+
+    /// Dilate foreground depth from `src` into `dst` by `width` pixels so outer 3D ink halos
+    /// preserve depth ordering in multi-layer `by_depth` compositing.
+    pub fn dilate_depth(
+        &mut self,
+        picture: &Picture,
+        src: &Depths,
+        dst: &Depths,
+        width: f32,
+    ) -> Option<()> {
+        let kernels = self.gpu.depth_kernels()?;
+        self.distance_pass(
+            &kernels.dilate_depth,
+            (picture, 0),
+            (
+                [
+                    dst.first_col as f32,
+                    dst.first_row as f32,
+                    src.first_col as f32,
+                    src.first_row as f32,
+                ],
+                [0.0, width, 1.0, 1.0],
+            ),
+            Some(&src.view),
+            DistanceOut::Distance(&dst.view),
+        );
+        Some(())
     }
 
     fn take_r32(&mut self, w: u32, h: u32) -> wgpu::Texture {

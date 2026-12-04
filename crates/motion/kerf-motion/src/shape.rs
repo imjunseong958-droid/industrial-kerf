@@ -123,6 +123,20 @@ pub enum Paint {
         line: f32,
         colors: [[f32; 4]; 2],
     },
+    /// Staggered diagonal polka dots of radius `radius` spaced `cell` apart, `colors[0]` on `colors[1]`.
+    Dots {
+        from: [f32; 2],
+        cell: f32,
+        radius: f32,
+        colors: [[f32; 4]; 2],
+    },
+    /// Deterministic scattered rotated equilateral triangles (`colors[0]`/`colors[2]` on `colors[1]`).
+    Triangles {
+        from: [f32; 2],
+        cell: f32,
+        radius: f32,
+        colors: [[f32; 4]; 3],
+    },
 }
 
 impl Paint {
@@ -130,10 +144,12 @@ impl Paint {
         match self {
             Self::Solid(color) => std::slice::from_ref(color),
             Self::Corners(colors) => colors,
+            Self::Triangles { colors, .. } => colors,
             Self::Linear { colors, .. }
             | Self::Radial { colors, .. }
             | Self::Checker { colors, .. }
-            | Self::Grid { colors, .. } => colors,
+            | Self::Grid { colors, .. }
+            | Self::Dots { colors, .. } => colors,
         }
     }
 
@@ -210,8 +226,114 @@ impl Paint {
                 let [lines, ground] = colors;
                 std::array::from_fn(|at| ground[at] + (lines[at] - ground[at]) * on)
             }
+            Self::Dots {
+                from,
+                cell,
+                radius,
+                colors,
+            } => {
+                let cell = cell.max(1.0);
+                let row_h = (cell * 0.72).max(1.0);
+                let dx = x - from[0];
+                let dy = y - from[1];
+                let r_base = (dy / row_h).floor();
+                let mut min_d = f32::INFINITY;
+                for dr in -1..=2 {
+                    let row = r_base + dr as f32;
+                    let ox = if row.rem_euclid(2.0) >= 1.0 {
+                        cell * 0.5
+                    } else {
+                        0.0
+                    };
+                    let cx = ((dx - ox) / cell + 0.5).floor() * cell + ox;
+                    let cy = row * row_h;
+                    min_d = min_d.min((dx - cx).hypot(dy - cy));
+                }
+                let on = (radius - min_d + 0.5).clamp(0.0, 1.0);
+                let [dot, ground] = colors;
+                std::array::from_fn(|at| ground[at] + (dot[at] - ground[at]) * on)
+            }
+            Self::Triangles {
+                from,
+                cell,
+                radius,
+                colors,
+            } => {
+                let cell = cell.max(1.0);
+                let dx = x - from[0];
+                let dy = y - from[1];
+                let c0x = (dx / cell).floor() as i32;
+                let c0y = (dy / cell).floor() as i32;
+                let [tri_a, ground, tri_b] = *colors;
+                let mut best_cov = 0.0f32;
+                let mut best_col = tri_a;
+                for oy in -1..=1 {
+                    for ox in -1..=1 {
+                        let ix = c0x.wrapping_add(ox);
+                        let iy = c0y.wrapping_add(oy);
+                        let h0 = tile_hash(ix, iy);
+                        let h1 = tile_hash(ix.wrapping_add(17), iy.wrapping_sub(31));
+                        let jx = 0.22 + 0.56 * hash_unit(h0);
+                        let jy = 0.22 + 0.56 * hash_unit(h0.rotate_left(13));
+                        let ang = std::f32::consts::TAU * hash_unit(h1);
+                        let rad = radius * (0.65 + 0.50 * hash_unit(h1.rotate_left(11)));
+                        let cx = (ix as f32 + jx) * cell;
+                        let cy = (iy as f32 + jy) * cell;
+                        let sd = sd_equilateral_triangle(dx - cx, dy - cy, ang, rad);
+                        let cov = (-sd + 0.5).clamp(0.0, 1.0);
+                        if cov > best_cov {
+                            best_cov = cov;
+                            best_col = if (h1 & 1) == 1 && tri_b[3] > 0.0 {
+                                tri_b
+                            } else {
+                                tri_a
+                            };
+                        }
+                    }
+                }
+                std::array::from_fn(|at| ground[at] + (best_col[at] - ground[at]) * best_cov)
+            }
         }
     }
+}
+
+#[inline]
+fn tile_hash(ix: i32, iy: i32) -> u32 {
+    let mut h = (ix as u32)
+        .wrapping_mul(374_761_393)
+        .wrapping_add((iy as u32).wrapping_mul(668_265_263));
+    h ^= h >> 13;
+    h = h.wrapping_mul(1_274_126_177);
+    h ^ (h >> 16)
+}
+
+#[inline]
+fn hash_unit(h: u32) -> f32 {
+    ((h & 0x00ff_ffff) as f32) * (1.0 / 16_777_216.0)
+}
+
+/// Exact signed distance to a rotated equilateral triangle of circumradius `r` (Inigo Quilez).
+#[inline]
+fn sd_equilateral_triangle(px: f32, py: f32, angle: f32, r: f32) -> f32 {
+    if r <= 0.0 {
+        return 1e6;
+    }
+    let (s, c) = angle.sin_cos();
+    let rx = (px * c + py * s) / r;
+    let ry = (-px * s + py * c) / r;
+    const K: f32 = 1.732_050_8; // sqrt(3)
+    let mut x = rx.abs() - 1.0;
+    let mut y = ry + 1.0 / K;
+    if x + K * y > 0.0 {
+        let nx = (x - K * y) * 0.5;
+        let ny = (-K * x - y) * 0.5;
+        x = nx;
+        y = ny;
+    }
+    x -= x.clamp(-2.0, 0.0);
+    let len = x.hypot(y);
+    let sign = if y >= 0.0 { 1.0 } else { -1.0 };
+    -len * sign * r
 }
 
 /// A premultiplied linear color as a blend is worked out on it: sRGB-encoded, still premultiplied.

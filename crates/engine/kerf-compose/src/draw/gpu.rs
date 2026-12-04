@@ -2153,6 +2153,7 @@ impl Drawing {
         (at, scale): (Time, f64),
         size: (u32, u32),
         depths: Option<&kerf_gpu::depth::Depths>,
+        ink: Option<(f32, [f32; 4])>,
     ) -> Option<Option<GpuPicture>> {
         let canvas_usize = (size.0 as usize, size.1 as usize);
         let bin_step = if self.pass == Pass::Motion {
@@ -2251,7 +2252,29 @@ impl Drawing {
         };
 
         let drawn = match self.pass {
-            Pass::Picture => frame.raster_lit(&binned, &depth.built, depths)?,
+            Pass::Picture => {
+                if let Some((ink_px, ink_color)) = ink {
+                    let raw_depths = depths.map(|_| frame.depths(size));
+                    let lit = frame.raster_lit(&binned, &depth.built, raw_depths.as_ref())?;
+                    let normals = frame.raster_guide(
+                        &binned,
+                        &depth.scene.seen(),
+                        kerf_gpu::depth::GuideMode::Normals,
+                        &[],
+                        None,
+                    )?;
+                    let inked = frame.ink_contour(&lit, Some(&normals), ink_px, ink_color)?;
+                    if let (Some(raw), Some(dst)) = (raw_depths, depths) {
+                        frame.dilate_depth(&inked, &raw, dst, ink_px)?;
+                        frame.release_depths(raw);
+                    }
+                    frame.release(lit);
+                    frame.release(normals);
+                    inked
+                } else {
+                    frame.raster_lit(&binned, &depth.built, depths)?
+                }
+            }
             Pass::Ids => {
                 let max_id = specs
                     .iter()
@@ -2366,6 +2389,9 @@ impl Drawing {
                     .clone()
             })
         });
+        let ink_opt = (self.pass == Pass::Picture)
+            .then(|| three_d::mesh::clip_ink(plan, time, f64::from(size.1)))
+            .flatten();
         let max_storage = frame.gpu().max_storage_buffer_binding_size();
         let use_gpu_raster =
             three_d::mesh::can_gpu_raster(plan, time, self.pass == Pass::Picture, max_storage)
@@ -2379,6 +2405,7 @@ impl Drawing {
                 (at, scale),
                 size,
                 depths.as_ref(),
+                ink_opt,
             )?
             else {
                 return Some(None);
@@ -2393,15 +2420,35 @@ impl Drawing {
             ) else {
                 return Some(None);
             };
-            frame.shade_gbuffer(
-                &depth.built,
-                &cropped.albedo,
-                &cropped.gbuf,
-                cropped.origin,
-                number,
-                size,
-                depths.as_ref(),
-            )
+            if let Some((ink_px, ink_color)) = ink_opt {
+                let raw_depths = depths.as_ref().map(|_| frame.depths(size));
+                let lit = frame.shade_gbuffer(
+                    &depth.built,
+                    &cropped.albedo,
+                    &cropped.gbuf,
+                    cropped.origin,
+                    number,
+                    size,
+                    raw_depths.as_ref(),
+                )?;
+                let inked = frame.ink_contour(&lit, None, ink_px, ink_color)?;
+                if let (Some(raw), Some(dst)) = (raw_depths, depths.as_ref()) {
+                    frame.dilate_depth(&inked, &raw, dst, ink_px)?;
+                    frame.release_depths(raw);
+                }
+                frame.release(lit);
+                Some(inked)
+            } else {
+                frame.shade_gbuffer(
+                    &depth.built,
+                    &cropped.albedo,
+                    &cropped.gbuf,
+                    cropped.origin,
+                    number,
+                    size,
+                    depths.as_ref(),
+                )
+            }
         };
         let mut drawn = match (drawn, depths) {
             (Some(drawn), Some(depths)) if depth.scene.has_aperture() => {
@@ -2465,6 +2512,9 @@ impl Drawing {
             Some((Reveal::Wipe { .. }, _, _)) => return false,
         };
         let time = sequence.placement(plan, at).time();
+        if self.pass == Pass::Picture && three_d::mesh::clip_ink(plan, time, 1.0).is_some() {
+            return false;
+        }
         let opacity = (number(&param(&plan.clip, "opacity").value_at(time)) * fade) as f32;
         opacity >= 1.0 - 1e-6
     }
@@ -2548,6 +2598,7 @@ impl Drawing {
                         (at, scale),
                         size,
                         None,
+                        None,
                     )? {
                         let whole = Rect::new(0.0, 0.0, f64::from(size.0), f64::from(size.1));
                         let out = frame.composite(
@@ -2619,6 +2670,7 @@ impl Drawing {
                     (at, scale),
                     size,
                     Some(&depths),
+                    None,
                 )? {
                     frame.lay(&mut layers, &drawn, 1.0, Blend::Normal);
                     frame.release(drawn);
@@ -2697,6 +2749,7 @@ impl Drawing {
                             (at, scale),
                             size,
                             Some(&depths),
+                            None,
                         )? {
                             frame.lay(&mut layers, &drawn, 1.0, Blend::Normal);
                             frame.release(drawn);
@@ -3377,7 +3430,18 @@ impl Drawing {
             } => {
                 let inner = &self.sequences[*nested];
                 let shown = map.nested(time, inner.rate);
-                self.gpu_draw(frame, *nested, shown, scale, angle.as_ref())?
+                let memo_key = format!(
+                    "nested:{}:{:?}:{}:{}:{}:{}",
+                    self as *const Drawing as usize,
+                    self.pass,
+                    *nested,
+                    shown.flicks(),
+                    scale.to_bits(),
+                    angle.as_ref().map_or("", |id| id.as_str()),
+                );
+                frame.picture_memo(&memo_key, |frame| {
+                    self.gpu_draw(frame, *nested, shown, scale, angle.as_ref())
+                })?
             }
             Source::Solid(color) => frame.filled(cw as u32, ch as u32, premultiplied(*color)),
             Source::Title(title) => {
@@ -4612,6 +4676,28 @@ fn build_gpu_shape_roi(
             from,
             cell,
             line,
+            colors,
+        },
+        kerf_motion::Paint::Dots {
+            from,
+            cell,
+            radius,
+            colors,
+        } => GpuPaint::Dots {
+            from,
+            cell,
+            radius,
+            colors,
+        },
+        kerf_motion::Paint::Triangles {
+            from,
+            cell,
+            radius,
+            colors,
+        } => GpuPaint::Triangles {
+            from,
+            cell,
+            radius,
             colors,
         },
     };

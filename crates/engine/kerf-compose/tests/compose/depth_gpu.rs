@@ -1164,3 +1164,183 @@ fn multiscale_anamorphic_hdr_bloom_and_edf_outline_border_hold_to_the_cpu() {
     );
     eprintln!("[bench] 1080p HDR emissive=15 + anamorphic stylize.bloom@1 GPU frame = {ms:.1} ms");
 }
+
+#[test]
+fn procedural_patterns_cel_ink_and_nested_dag_memo_match_cpu_and_gpu() {
+    let at = Rate::FPS_24.time_of(0);
+    let draw = |doc: &str, accel: Accel| {
+        let project = parse_document(doc, Catalog::builtin()).unwrap().project;
+        Compositor::new(
+            &project,
+            Catalog::builtin(),
+            &ComposeOptions {
+                accel,
+                keep_frames: false,
+                frame_folder: None,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .frame(at, 1.0)
+    };
+    let max_channel_diff = |a: &kerf_compose::Frame, b: &kerf_compose::Frame| -> u8 {
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        a.rgba
+            .iter()
+            .zip(&b.rgba)
+            .map(|(x, y)| x.abs_diff(*y))
+            .max()
+            .unwrap_or(0)
+    };
+
+    // 1. Procedural `fill_kind=dots` and `fill_kind=triangles` CPU vs GPU parity + real contrast.
+    for kind in ["dots", "triangles"] {
+        let doc = format!(
+            concat!(
+                "kerf 1\nproject name=\"pattern_{kind}\"\n",
+                "sequence s1 rate=24 size=192x192 audio=48000\n",
+                "  track V1 video\n",
+                "    clip bg gen=shape@1 at=0f dur=24f\n",
+                "      set kind=rect width=1 height=1 fill=#ffd4e8 fill_2=#ff5ca8 fill_kind={kind} fill_cell=0.14 fill_line=0.04\n",
+            ),
+            kind = kind
+        );
+        let cpu = draw(&doc, Accel::Never);
+        let gpu = draw(&doc, Accel::Always);
+        let diff = max_channel_diff(&cpu, &gpu);
+        assert!(
+            diff <= 3,
+            "fill_kind={kind} CPU/GPU mismatch: max_diff={diff}"
+        );
+        // Must actually render two distinct tones (both background fill and foreground pattern).
+        let (mut min_g, mut max_g) = (255u8, 0u8);
+        for px in cpu.rgba.as_chunks::<4>().0 {
+            min_g = min_g.min(px[1]);
+            max_g = max_g.max(px[1]);
+        }
+        assert!(
+            max_g.saturating_sub(min_g) > 80,
+            "fill_kind={kind} produced flat output (green range {min_g}..{max_g})"
+        );
+    }
+
+    // 2. Native 3D `cel_bands` quantization + `ink`/`ink_color` outer silhouette & crease contours.
+    let make_3d_doc = |cel: &str, ink: &str| {
+        format!(
+            concat!(
+                "kerf 1\nproject name=\"cel_ink\"\n",
+                "sequence s1 rate=24 size=200x200 audio=48000\n",
+                "  track V1 video\n",
+                "    clip cam gen=camera@1 at=0f dur=24f\n",
+                "  track V2 video\n",
+                "    clip amb gen=light@1 at=0f dur=24f\n",
+                "      set kind=ambient intensity=0.25\n",
+                "  track V3 video\n",
+                "    clip key gen=light@1 at=0f dur=24f\n",
+                "      set kind=directional intensity=1.1 x=-0.4 y=-0.4 z=-0.8\n",
+                "  track V4 video\n",
+                "    clip ball gen=mesh@1 at=0f dur=24f\n",
+                "      set kind=ball width=0.55 height=0.55 length=0.55 color=#ffe4d4 three_d=true z=1.2 roughness=0.7 cel_bands={cel} ink={ink} ink_color=#ff00cc\n",
+            ),
+            cel = cel,
+            ink = ink
+        )
+    };
+    let smooth_cpu = draw(&make_3d_doc("0", "0"), Accel::Never);
+    let cel_cpu = draw(&make_3d_doc("3", "0"), Accel::Never);
+    let cel_gpu = draw(&make_3d_doc("3", "0"), Accel::Always);
+    assert!(
+        max_channel_diff(&smooth_cpu, &cel_cpu) > 15,
+        "cel_bands=3 must visibly quantize lighting compared to cel_bands=0"
+    );
+    let (cel_mean, cel_off, cel_most) = difference(&cel_gpu, &cel_cpu);
+    assert!(
+        cel_mean <= 0.5 && cel_off <= 0.005,
+        "cel_bands=3 CPU/GPU mismatch: mean={cel_mean:.3}, off={:.3}%, max_diff={cel_most}",
+        cel_off * 100.0
+    );
+
+    let inked_cpu = draw(&make_3d_doc("3", "0.025"), Accel::Never);
+    let inked_gpu = draw(&make_3d_doc("3", "0.025"), Accel::Always);
+    let magenta_pixels = |fr: &kerf_compose::Frame| -> usize {
+        fr.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 180 && px[1] < 40 && px[2] > 140 && px[3] > 180)
+            .count()
+    };
+    assert_eq!(magenta_pixels(&cel_cpu), 0);
+    assert!(
+        magenta_pixels(&inked_cpu) > 300,
+        "ink=0.025 must draw a visible magenta silhouette contour on CPU"
+    );
+    assert!(
+        magenta_pixels(&inked_gpu) > 300,
+        "ink=0.025 must draw a visible magenta silhouette contour on GPU"
+    );
+    // Compute PSNR between CPU and GPU inked frames (must exceed 38 dB).
+    let mse: f64 = inked_cpu
+        .rgba
+        .iter()
+        .zip(&inked_gpu.rgba)
+        .map(|(&a, &b)| {
+            let d = f64::from(a) - f64::from(b);
+            d * d
+        })
+        .sum::<f64>()
+        / inked_cpu.rgba.len() as f64;
+    let psnr = if mse == 0.0 {
+        99.0
+    } else {
+        10.0 * (255.0_f64 * 255.0 / mse).log10()
+    };
+    assert!(
+        psnr > 38.0,
+        "3D ink CPU/GPU parity PSNR too low: {psnr:.2} dB"
+    );
+
+    // 3. Per-frame nested-sequence DAG memoization: identical nested refs render identically on left & right.
+    let memo_doc = concat!(
+        "kerf 1\nproject name=\"dag_memo\"\n",
+        "sequence main rate=24 size=256x128 audio=48000\n",
+        "  track V1 video\n",
+        "    clip left seq=inner at=0f dur=24f\n",
+        "      set x=-0.25\n",
+        "  track V2 video\n",
+        "    clip right seq=inner at=0f dur=24f\n",
+        "      set x=0.25\n",
+        "sequence inner rate=24 size=128x128 audio=48000\n",
+        "  track V1 video\n",
+        "    clip cam gen=camera@1 at=0f dur=24f\n",
+        "  track V2 video\n",
+        "    clip ball gen=mesh@1 at=0f dur=24f\n",
+        "      set kind=box width=0.5 height=0.5 length=0.5 color=#44ccee three_d=true z=1.2 rotate_y=25\n",
+    );
+    for accel in [Accel::Never, Accel::Always] {
+        let fr = draw(memo_doc, accel);
+        let mut left_right_max_diff = 0u8;
+        let mut lit_px = 0usize;
+        for y in 0..128usize {
+            for x in 0..128usize {
+                let li = (y * 256 + x) * 4;
+                let ri = (y * 256 + (x + 128)) * 4;
+                if fr.rgba[li + 2] > 100 {
+                    lit_px += 1;
+                }
+                for c in 0..4 {
+                    left_right_max_diff =
+                        left_right_max_diff.max(fr.rgba[li + c].abs_diff(fr.rgba[ri + c]));
+                }
+            }
+        }
+        assert!(
+            lit_px > 200,
+            "expected visible 3D mesh in memoized nested sequence"
+        );
+        assert_eq!(
+            left_right_max_diff, 0,
+            "memoized duplicate nested sequence must match identically ({accel:?})"
+        );
+    }
+}

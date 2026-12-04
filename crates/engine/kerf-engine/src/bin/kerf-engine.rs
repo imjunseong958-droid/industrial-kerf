@@ -676,6 +676,7 @@ fn draw_frame(args: &FrameArgs) -> Result<Value> {
             scale: args.scale,
             captions: args.captions,
             frames: args.frames,
+            sheet: None,
             pass,
             matte: args.matte.clone(),
             gpu: args.gpu,

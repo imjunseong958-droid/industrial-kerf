@@ -259,7 +259,12 @@ impl Validator<'_> {
                     );
                 }
             }
-            if media.video.is_none() && media.audio.is_none() {
+            let is_synth_mesh = !media.steps.is_empty()
+                && media
+                    .steps
+                    .iter()
+                    .all(|step| matches!(step, crate::making::Step::Synth { .. }));
+            if media.video.is_none() && media.audio.is_none() && !is_synth_mesh {
                 self.error(
                     "media.streams",
                     &media.id,

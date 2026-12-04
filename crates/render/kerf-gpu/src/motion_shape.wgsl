@@ -45,6 +45,46 @@ const PAINT_RADIAL: u32 = 2u;
 const PAINT_CORNERS: u32 = 3u;
 const PAINT_CHECKER: u32 = 4u;
 const PAINT_GRID: u32 = 5u;
+const PAINT_DOTS: u32 = 6u;
+const PAINT_TRIANGLES: u32 = 7u;
+
+fn tile_hash(ix: i32, iy: i32) -> u32 {
+    var h = bitcast<u32>(ix) * 374761393u + bitcast<u32>(iy) * 668265263u;
+    h = h ^ (h >> 13u);
+    h = h * 1274126177u;
+    return h ^ (h >> 16u);
+}
+
+fn rotl32(v: u32, s: u32) -> u32 {
+    return (v << s) | (v >> (32u - s));
+}
+
+fn hash_unit(h: u32) -> f32 {
+    return f32(h & 0x00ffffffu) * (1.0 / 16777216.0);
+}
+
+fn sd_equilateral_triangle(px: f32, py: f32, angle: f32, r: f32) -> f32 {
+    if r <= 0.0 {
+        return 1e6;
+    }
+    let s = sin(angle);
+    let c = cos(angle);
+    let rx = (px * c + py * s) / r;
+    let ry = (-px * s + py * c) / r;
+    let k = 1.7320508;
+    var x = abs(rx) - 1.0;
+    var y = ry + 1.0 / k;
+    if x + k * y > 0.0 {
+        let nx = (x - k * y) * 0.5;
+        let ny = (-k * x - y) * 0.5;
+        x = nx;
+        y = ny;
+    }
+    x = x - clamp(x, -2.0, 0.0);
+    let len = length(vec2<f32>(x, y));
+    let sgn = select(-1.0, 1.0, y >= 0.0);
+    return -len * sgn * r;
+}
 
 fn srgb_to_linear_scalar(v: f32) -> f32 {
     let x = clamp(v, 0.0, 1.0);
@@ -121,18 +161,74 @@ fn eval_paint(x: f32, y: f32, kind: u32) -> vec4<f32> {
         let odd = rem_euclid_pos(sq, 2.0) >= 1.0;
         return select(u.c0, u.c1, odd);
     }
-    // PAINT_GRID
+    if kind == PAINT_GRID {
+        let cell = max(u.center_pat.z, 1.0);
+        let line_w = u.center_pat.w;
+        let p_from = u.paint_pts.xy;
+        let ix = rem_euclid_pos(x - p_from.x, cell);
+        let iy = rem_euclid_pos(y - p_from.y, cell);
+        let dx = min(ix, cell - ix);
+        let dy = min(iy, cell - iy);
+        let cx = clamp(line_w * 0.5 - dx + 0.5, 0.0, 1.0);
+        let cy = clamp(line_w * 0.5 - dy + 0.5, 0.0, 1.0);
+        let on = max(cx, cy);
+        return mix(u.c1, u.c0, on);
+    }
+    if kind == PAINT_DOTS {
+        let cell = max(u.center_pat.z, 1.0);
+        let radius = u.center_pat.w;
+        let row_h = max(cell * 0.72, 1.0);
+        let p_from = u.paint_pts.xy;
+        let dx = x - p_from.x;
+        let dy = y - p_from.y;
+        let r_base = floor(dy / row_h);
+        var min_d = 1e30;
+        for (var dr = -1; dr <= 2; dr++) {
+            let row = r_base + f32(dr);
+            let odd = rem_euclid_pos(row, 2.0) >= 1.0;
+            let ox = select(0.0, cell * 0.5, odd);
+            let cx = floor((dx - ox) / cell + 0.5) * cell + ox;
+            let cy = row * row_h;
+            min_d = min(min_d, length(vec2<f32>(dx - cx, dy - cy)));
+        }
+        let on = clamp(radius - min_d + 0.5, 0.0, 1.0);
+        return mix(u.c1, u.c0, on);
+    }
+    // PAINT_TRIANGLES
     let cell = max(u.center_pat.z, 1.0);
-    let line_w = u.center_pat.w;
+    let radius = u.center_pat.w;
     let p_from = u.paint_pts.xy;
-    let ix = rem_euclid_pos(x - p_from.x, cell);
-    let iy = rem_euclid_pos(y - p_from.y, cell);
-    let dx = min(ix, cell - ix);
-    let dy = min(iy, cell - iy);
-    let cx = clamp(line_w * 0.5 - dx + 0.5, 0.0, 1.0);
-    let cy = clamp(line_w * 0.5 - dy + 0.5, 0.0, 1.0);
-    let on = max(cx, cy);
-    return mix(u.c1, u.c0, on);
+    let dx = x - p_from.x;
+    let dy = y - p_from.y;
+    let c0x = i32(floor(dx / cell));
+    let c0y = i32(floor(dy / cell));
+    var best_cov = 0.0;
+    var best_col = u.c0;
+    for (var oy = -1; oy <= 1; oy++) {
+        for (var ox = -1; ox <= 1; ox++) {
+            let ix = c0x + ox;
+            let iy = c0y + oy;
+            let h0 = tile_hash(ix, iy);
+            let h1 = tile_hash(ix + 17, iy - 31);
+            let jx = 0.22 + 0.56 * hash_unit(h0);
+            let jy = 0.22 + 0.56 * hash_unit(rotl32(h0, 13u));
+            let ang = 6.283185307179586 * hash_unit(h1);
+            let rad = radius * (0.65 + 0.50 * hash_unit(rotl32(h1, 11u)));
+            let cx = (f32(ix) + jx) * cell;
+            let cy = (f32(iy) + jy) * cell;
+            let sd = sd_equilateral_triangle(dx - cx, dy - cy, ang, rad);
+            let cov = clamp(-sd + 0.5, 0.0, 1.0);
+            if cov > best_cov {
+                best_cov = cov;
+                if ((h1 & 1u) == 1u) && (u.c2.a > 0.0) {
+                    best_col = u.c2;
+                } else {
+                    best_col = u.c0;
+                }
+            }
+        }
+    }
+    return mix(u.c1, best_col, best_cov);
 }
 
 @compute @workgroup_size(16, 16)

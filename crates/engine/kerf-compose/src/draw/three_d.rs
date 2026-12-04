@@ -380,13 +380,15 @@ fn square_to(way: Vector) -> (Vector, Vector) {
     ([1.0 + x * x * by, both, -x], [both, 1.0 + y * y * by, -y])
 }
 
-/// Per-clip PBR surface material parameters read from clip properties (`roughness`, `metallic`,
-/// `emissive`). Default `(1.0, 0.0, 0.0)` runs the exact legacy Lambertian lighting path.
+/// Per-clip PBR & cel-shading surface material parameters read from clip properties (`roughness`,
+/// `metallic`, `emissive`, `cel_bands`). Default `(1.0, 0.0, 0.0, 0.0)` runs the exact legacy
+/// Lambertian lighting path.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Material {
     pub(super) roughness: f32,
     pub(super) metallic: f32,
     pub(super) emissive: f32,
+    pub(super) cel_bands: f32,
 }
 
 impl Material {
@@ -394,16 +396,20 @@ impl Material {
         roughness: 1.0,
         metallic: 0.0,
         emissive: 0.0,
+        cel_bands: 0.0,
     };
 
     #[inline]
     pub(super) fn is_legacy(self) -> bool {
-        self.roughness >= 0.9999 && self.metallic <= 0.0001 && self.emissive <= 0.0001
+        self.roughness >= 0.9999
+            && self.metallic <= 0.0001
+            && self.emissive <= 0.0001
+            && self.cel_bands < 1.5
     }
 
     #[inline]
     pub(super) fn to_vec4(self) -> [f32; 4] {
-        [self.roughness, self.metallic, self.emissive, 0.0]
+        [self.roughness, self.metallic, self.emissive, self.cel_bands]
     }
 }
 
@@ -619,6 +625,8 @@ impl Scene {
                 metallic: (number(&param(clip, "metallic").value_at(t_clip)) as f32)
                     .clamp(0.0, 1.0),
                 emissive: (number(&param(clip, "emissive").value_at(t_clip)) as f32).max(0.0),
+                cel_bands: (number(&param(clip, "cel_bands").value_at(t_clip)) as f32)
+                    .clamp(0.0, 12.0),
             };
             if !mat.is_legacy() {
                 materials.insert(clip.id.clone(), mat);
@@ -1095,7 +1103,7 @@ impl Scene {
                         &mut sum,
                         (v, n, way, n_dot_v),
                         (alpha, alpha_eff, f0, diffuse_albedo, f_ms),
-                        (*color, through),
+                        (*color, through, mat.cel_bands),
                     );
                 }
                 Light::Directional(dir, color, shadow, spread) => {
@@ -1120,7 +1128,7 @@ impl Scene {
                         &mut sum,
                         (v, n, back, n_dot_v),
                         (alpha, alpha_eff, f0, diffuse_albedo, f_ms),
-                        (*color, through),
+                        (*color, through, mat.cel_bands),
                     );
                 }
             }
@@ -2368,6 +2376,20 @@ fn env_brdf_approx(roughness: f32, n_dot_v: f32) -> [f32; 2] {
     ]
 }
 
+/// C¹-continuous cel-shading quantizer mapping `x ∈ [0, 1]` onto `bands` flat plateaus
+/// (`0, 1/(bands-1), …, 1`) with narrow anti-aliased smoothstep transitions (`±0.08` around each
+/// half-band boundary). Matches `kerf-gpu/src/depth.wgsl::cel_quantize`.
+#[inline]
+fn cel_quantize(x: f32, bands: f32) -> f32 {
+    let steps = (bands - 1.0).max(1.0);
+    let s = x.clamp(0.0, 1.0) * steps;
+    let band = s.floor();
+    let frac = s - band;
+    let u = ((frac - 0.42) / 0.16).clamp(0.0, 1.0);
+    let smooth = u * u * (3.0 - 2.0 * u);
+    ((band + smooth) / steps).clamp(0.0, 1.0)
+}
+
 /// Evaluate one direct point/directional light's Cook–Torrance GGX + Turquin multi-scattering
 /// contribution and add it to `sum` (exact CPU mirror of `kerf-gpu/src/depth.wgsl::shade`).
 #[inline]
@@ -2375,7 +2397,7 @@ fn add_direct_pbr(
     sum: &mut [f32; 3],
     (v, n, way, n_dot_v): (Vector, Vector, Vector, f32),
     (alpha, alpha_eff, f0, diffuse_albedo, f_ms): (f32, f32, [f32; 3], [f32; 3], [f32; 3]),
-    (color, through): ([f32; 3], f32),
+    (color, through, cel_bands): ([f32; 3], f32, f32),
 ) {
     let n_dot_l = (dot(n, way) as f32).max(1e-4);
     let h = unit(add(v, way));
@@ -2392,7 +2414,12 @@ fn add_direct_pbr(
     let om = 1.0 - v_dot_h;
     let om2 = om * om;
     let f_pow = om2 * om2 * om;
-    let scale = n_dot_l * through;
+    let raw_scale = n_dot_l * through;
+    let scale = if cel_bands >= 1.5 {
+        cel_quantize(raw_scale, cel_bands)
+    } else {
+        raw_scale
+    };
     let spec_factor = d_pi * vis * norm_area;
     for c in 0..3 {
         let fresnel = f0[c] + (1.0 - f0[c]) * f_pow;

@@ -976,6 +976,15 @@ fn builtin_catalog() -> Catalog {
         P::number("emissive", 0.0)
             .range(0.0, 20.0)
             .doc("With `three_d`, linear HDR self-emission multiplier added after lighting."),
+        P::number("cel_bands", 0.0)
+            .range(0.0, 12.0)
+            .doc("With `three_d`, quantizes direct light into this many smoothstep cel-shading bands (0 disables)."),
+        P::number("ink", 0.0)
+            .range(0.0, 0.1)
+            .unit("frame heights")
+            .doc("With `three_d`, outer silhouette and differential-geometry normal-crease anime ink contour width."),
+        P::color("ink_color", Rgba::rgb(30, 22, 38))
+            .doc("Color of the 3D `ink` contour."),
         P::number("opacity", 1.0)
             .range(0.0, 1.0)
             .doc("Layer opacity."),
@@ -1363,14 +1372,25 @@ fn builtin_catalog() -> Catalog {
         .param(
             P::choice(
                 "fill_kind",
-                &["solid", "linear", "radial", "corners", "checker", "grid"],
+                &[
+                    "solid",
+                    "linear",
+                    "radial",
+                    "corners",
+                    "checker",
+                    "grid",
+                    "dots",
+                    "triangles",
+                ],
             )
             .doc(
                 "What fills it: `fill` alone; `fill` at the fill's start blended to `fill_2` at its \
                  end, along the line between (`linear`) or out from the start (`radial`); `fill` \
                  to `fill_4` at the corners of the box around it, top left, top right, bottom \
-                 left, bottom right (`corners`); squares of `fill` and `fill_2` (`checker`); or \
-                 lines of `fill` on `fill_2` (`grid`).",
+                 left, bottom right (`corners`); squares of `fill` and `fill_2` (`checker`); \
+                 lines of `fill` on `fill_2` (`grid`); staggered polka dots of `fill` on `fill_2` \
+                 (`dots`); or scattered geometric triangles of `fill`/`fill_3` on `fill_2` \
+                 (`triangles`).",
             ),
         )
         .param(P::color("fill_2", Rgba::BLACK))
@@ -1408,7 +1428,7 @@ fn builtin_catalog() -> Catalog {
             P::number("fill_line", 0.004)
                 .range(0.0, 100.0)
                 .unit("frame heights")
-                .doc("How wide a grid's lines are."),
+                .doc("How wide a grid's lines are, or the motif radius for `dots` and `triangles`."),
         )
         .param(P::color("stroke", Rgba::WHITE))
         .param(

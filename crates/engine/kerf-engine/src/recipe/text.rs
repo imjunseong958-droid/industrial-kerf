@@ -101,6 +101,13 @@ pub fn changed(text: &str, number: usize, change: Change) -> Result<String> {
     // the file of a `render`, and the parts and the file of a `join`.
     let named = match &steps[index] {
         Step::Generate(_) => 1,
+        Step::Synth { to, .. } => {
+            if to == kerf_model::making::OUT {
+                1
+            } else {
+                2
+            }
+        }
         Step::Render { .. } => 3,
         Step::Join { parts, .. } => 2 + parts.len(),
     };

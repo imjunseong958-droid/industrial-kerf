@@ -33,6 +33,18 @@ pub enum GpuPaint {
         line: f32,
         colors: [[f32; 4]; 2],
     },
+    Dots {
+        from: [f32; 2],
+        cell: f32,
+        radius: f32,
+        colors: [[f32; 4]; 2],
+    },
+    Triangles {
+        from: [f32; 2],
+        cell: f32,
+        radius: f32,
+        colors: [[f32; 4]; 3],
+    },
 }
 
 /// One trimmed & tapered stroke segment for `motion_shape.wgsl` (32 bytes, 16-byte aligned).
@@ -496,6 +508,36 @@ impl Frame<'_> {
                 colors[0],
                 colors[1],
                 [0.0; 4],
+                [0.0; 4],
+            ),
+            GpuPaint::Dots {
+                from,
+                cell,
+                radius,
+                colors,
+            } => (
+                6u32,
+                [from[0], from[1], 0.0, 0.0],
+                *cell,
+                *radius,
+                colors[0],
+                colors[1],
+                [0.0; 4],
+                [0.0; 4],
+            ),
+            GpuPaint::Triangles {
+                from,
+                cell,
+                radius,
+                colors,
+            } => (
+                7u32,
+                [from[0], from[1], 0.0, 0.0],
+                *cell,
+                *radius,
+                colors[0],
+                colors[1],
+                colors[2],
                 [0.0; 4],
             ),
         };
