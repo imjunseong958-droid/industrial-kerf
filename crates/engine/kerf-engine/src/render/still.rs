@@ -254,20 +254,21 @@ pub struct FrameOptions {
 
 pub fn parse_at_token(token: &str, rate: kerf_model::Rate) -> Result<i64> {
     let trimmed = token.trim();
-    match trimmed.strip_suffix('f') {
-        Some(frames) => frames
+    if let Some(frames) = trimmed.strip_suffix('f') {
+        return frames
             .trim()
             .parse::<i64>()
-            .map_err(|_| EngineError::msg(format!("invalid --at frames `{trimmed}`"))),
-        None => {
-            let seconds: f64 = trimmed.parse().map_err(|_| {
-                EngineError::msg(format!("--at must be seconds or `<n>f`, got `{trimmed}`"))
-            })?;
-            let time = Time::from_seconds(seconds)
-                .ok_or_else(|| EngineError::msg(format!("--at `{trimmed}` is out of range")))?;
-            Ok(rate.frames_floor(time))
-        }
+            .map_err(|_| EngineError::msg(format!("invalid --at frames `{trimmed}`")));
     }
+    let secs_str = trimmed.strip_suffix('s').unwrap_or(trimmed).trim();
+    let seconds: f64 = secs_str.parse().map_err(|_| {
+        EngineError::msg(format!(
+            "--at must be seconds (`1.5` or `1.5s`) or `<n>f`, got `{trimmed}`"
+        ))
+    })?;
+    let time = Time::from_seconds(seconds)
+        .ok_or_else(|| EngineError::msg(format!("--at `{trimmed}` is out of range")))?;
+    Ok(rate.frames_floor(time))
 }
 
 /// Pack `tiles` (same dimensions) into a grid contact sheet RGBA frame with a thin dark gutter.

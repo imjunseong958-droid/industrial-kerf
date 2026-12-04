@@ -133,9 +133,10 @@ impl AdjointCamera {
         let dist = if dir_bot[1] > 0.02 && dy_world > 0.02 {
             (dy_world / dir_bot[1]).clamp(0.35 * f_norm, 25.0 * f_norm)
         } else {
-            // Fallback when looking upward or ground plane is parallel to bottom ray.
-            let dy_bot = (y1 - 0.5).max(0.02);
-            (ground_y.max(0.05) * f_norm / dy_bot).clamp(0.35 * f_norm, 25.0 * f_norm)
+            // High-angle / upper-frame fallback when bottom ray sits at or above camera horizon:
+            // anchor projective depth from visible box height rather than blowing up to z -> inf.
+            let box_h = (y1 - y0).max(0.08);
+            (1.6 / box_h).clamp(0.8, 10.0) * f_norm
         };
         let p_bot = [
             self.eye[0] + dist * dir_bot[0],
@@ -1317,14 +1318,14 @@ fn fit_rigid_adjoint_inner(
     let mut best_score = start_eval.score;
     let s0 = init.scale.max(0.1);
     let cz0 = cam.forward_depth_of(init.x, init.y, init.z).max(0.25);
-    let cz_lo = (cz0 * 0.35).max(0.20);
-    let cz_hi = (cz0 * 2.5).clamp(2.5, 18.0);
+    let cz_hi = (cz0 * 2.5).clamp(2.5, 36.0);
+    let cz_lo = (cz0 * 0.35).clamp(0.20, cz_hi);
     let x_lo = init.x - 2.5;
     let x_hi = init.x + 2.5;
     let y_lo = init.y - 2.0;
     let y_hi = init.y + 2.0;
-    let s_lo = (s0 * 0.45).max(0.08);
-    let s_hi = (s0 * 2.2).clamp(1.2, 6.0);
+    let s_hi = (s0 * 2.2).clamp(1.2, 24.0);
+    let s_lo = (s0 * 0.45).clamp(0.08, s_hi);
 
     // Per-parameter Adam learning rates scaled to physical parameter magnitudes.
     let lrs = [
@@ -1792,7 +1793,10 @@ pub fn fit_humanoid_pose_adjoint(
         target,
         cur,
         spec.iterations,
-        SkeletonTemporalAnchor::default(),
+        SkeletonTemporalAnchor {
+            pose_screen: spec.init_preset.is_none(),
+            ..SkeletonTemporalAnchor::default()
+        },
     );
 
     let pose = pose_map_from_params(&best);
@@ -2380,6 +2384,102 @@ fn carve_static_background_pockets(
     }
 }
 
+/// Recover moving body parts (e.g., low-contrast dark pants on a dark background or outstretched
+/// dancing limbs dropped by single-cluster color segmentation) inside the slightly expanded `bbox`
+/// using the temporal motion residual `env`, guarded against flash/cut frames and speckle noise.
+fn recover_moving_body_parts(
+    mask: &mut BinaryMask,
+    env: &[f64],
+    env_w: usize,
+    env_h: usize,
+    bbox: [f64; 4],
+    luma: &[f32],
+) {
+    let (w, h) = (mask.width, mask.height);
+    if w < 8 || h < 8 || env.len() < env_w * env_h {
+        return;
+    }
+    // Skip white/black flash frames where global luma saturates.
+    if !luma.is_empty() {
+        let mean_l: f64 = luma.iter().map(|&v| f64::from(v)).sum::<f64>() / luma.len() as f64;
+        if !(0.035..=0.90).contains(&mean_l) {
+            return;
+        }
+    }
+    let pad_x = ((bbox[2] - bbox[0]) * 0.25).clamp(0.02, 0.08);
+    let pad_y = ((bbox[3] - bbox[1]) * 0.06).clamp(0.01, 0.04);
+    let bx0 = (((bbox[0] - pad_x).max(0.0)) * w as f64).floor() as usize;
+    let by0 = (((bbox[1] - pad_y).max(0.0)) * h as f64).floor() as usize;
+    let bx1 = (((bbox[2] + pad_x).min(1.0)) * w as f64).ceil() as usize;
+    let by1 = (((bbox[3] + pad_y).min(1.0)) * h as f64).ceil() as usize;
+    let bx1 = bx1.min(w);
+    let by1 = by1.min(h);
+    if bx1 <= bx0 + 2 || by1 <= by0 + 2 {
+        return;
+    }
+
+    // Measure global motion ratio to skip hard scene-cut frames where the whole canvas jumped.
+    let global_high = env.iter().filter(|&&v| v > 22.0).count();
+    if global_high * 100 > env.len() * 62 {
+        return;
+    }
+
+    let mut box_vals = Vec::with_capacity((bx1 - bx0) * (by1 - by0));
+    for y in by0..by1 {
+        let ey = ((y * env_h) / h).min(env_h - 1);
+        for x in bx0..bx1 {
+            let ex = ((x * env_w) / w).min(env_w - 1);
+            box_vals.push(env[ey * env_w + ex]);
+        }
+    }
+    if box_vals.is_empty() {
+        return;
+    }
+    box_vals.sort_by(|a, b| a.total_cmp(b));
+    let p95 = box_vals[(box_vals.len() * 95 / 100).min(box_vals.len() - 1)];
+    if p95 < 20.0 {
+        return;
+    }
+    let thresh = (p95 * 0.28).max(16.0);
+
+    // Build raw motion candidate grid inside expanded bbox, then apply 3x3 majority denoise.
+    let mut moving = vec![false; w * h];
+    for y in by0..by1 {
+        let ey = ((y * env_h) / h).min(env_h - 1);
+        for x in bx0..bx1 {
+            let ex = ((x * env_w) / w).min(env_w - 1);
+            moving[y * w + x] = env[ey * env_w + ex] >= thresh;
+        }
+    }
+    let mut added = 0usize;
+    let mut merged = mask.fg.clone();
+    let max_add = ((bx1 - bx0) * (by1 - by0) * 65) / 100;
+    for y in (by0 + 1)..by1.saturating_sub(1) {
+        for x in (bx0 + 1)..bx1.saturating_sub(1) {
+            let idx = y * w + x;
+            if merged[idx] || !moving[idx] {
+                continue;
+            }
+            let mut n = 0u8;
+            for dy in -1isize..=1 {
+                for dx in -1isize..=1 {
+                    let ni = ((y as isize + dy) as usize) * w + ((x as isize + dx) as usize);
+                    if moving[ni] || mask.fg[ni] {
+                        n += 1;
+                    }
+                }
+            }
+            if n >= 5 {
+                merged[idx] = true;
+                added += 1;
+            }
+        }
+    }
+    if added > 0 && added <= max_add {
+        mask.fg = merged;
+    }
+}
+
 struct ExtractTargetsSpec<'a> {
     sequence: Option<&'a str>,
     source: &'a VideoTargetSource<'a>,
@@ -2431,7 +2531,7 @@ fn extract_zero_model_targets(
     let k_count = if (t_end.seconds() - t_start.seconds()).abs() < 1e-4 {
         1
     } else {
-        keyframe_count.clamp(1, 16)
+        keyframe_count.clamp(1, 64)
     };
     let mut kf_times = Vec::with_capacity(k_count);
     for i in 0..k_count {
@@ -2499,8 +2599,10 @@ fn extract_zero_model_targets(
             let frame_ticks = rate.frame_duration().flicks().max(1);
             let f0 = t_start.flicks().div_euclid(frame_ticks).max(0);
             let f1 = t_end.flicks().div_euclid(frame_ticks).max(f0);
-            let total_span = (f1 - f0 + 1).clamp(1, 64) as usize;
-            let stride = ((total_span as f64) / 20.0).ceil().max(1.0) as usize;
+            let total_span = (f1 - f0 + 1).clamp(1, 240) as usize;
+            let stride = ((total_span as f64) / (k_count.max(20) as f64))
+                .ceil()
+                .max(1.0) as usize;
             let scale = (320.0 / f64::from(seq.width.max(1))).min(1.0);
             let clean_proj = exclude_clip.map(|skip_id| {
                 let mut cloned = project.clone();
@@ -2639,11 +2741,12 @@ fn extract_zero_model_targets(
                             fit_h as usize,
                             &followed.outlines[oi],
                         );
+                        let (dw, dh, ref rgba) = decoded[best_i];
+                        let fit_rgba =
+                            downsample_rgba_nearest(rgba, dw, dh, fit_w as usize, fit_h as usize);
+                        let luma = rgba_to_luma_01(&fit_rgba);
                         if let Some(ref me) = motion_env {
-                            let (dw, dh, _) = &decoded[0];
-                            // On moving cameras, carve using frame `best_i`'s own homography-compensated
-                            // motion map around the current frame's tracked mask bbox.
-                            let frame_env = match me.mode {
+                            let carve_env = match me.mode {
                                 MotionBackgroundMode::Static => &me.env,
                                 MotionBackgroundMode::HomographyCompensated => {
                                     &me.per_frame[best_i.min(me.per_frame.len() - 1)]
@@ -2651,13 +2754,14 @@ fn extract_zero_model_targets(
                             };
                             let frame_box = mask_bbox_norm(&mask).unwrap_or(*bbox);
                             carve_static_background_pockets(
-                                &mut mask, frame_env, *dw, *dh, frame_box,
+                                &mut mask, carve_env, dw, dh, frame_box,
                             );
+                            if let Some(frame_env) = me.per_frame.get(best_i) {
+                                recover_moving_body_parts(
+                                    &mut mask, frame_env, dw, dh, *bbox, &luma,
+                                );
+                            }
                         }
-                        let (dw, dh, ref rgba) = decoded[best_i];
-                        let fit_rgba =
-                            downsample_rgba_nearest(rgba, dw, dh, fit_w as usize, fit_h as usize);
-                        let luma = rgba_to_luma_01(&fit_rgba);
                         let target = TargetSdf::from_mask_and_rgba(&mask, &fit_rgba, 0.25);
                         KeyframeObservation {
                             at,
@@ -3185,6 +3289,8 @@ pub fn fit_humanoid_pose_4d(
             obs: &obs,
             interior_pairs: &interior_pairs,
             clip_height,
+            ground_y: spec.ground_y,
+            is_humanoid: true,
             iterations: spec.iterations,
             multi_yaw: false,
             heading_dir_x: 0.0,
@@ -3251,7 +3357,10 @@ pub fn fit_humanoid_pose_4d(
 
         let frame_ticks = seq.rate.frame_duration().flicks().max(1);
         let at_f = obs[0].at.flicks().div_euclid(frame_ticks).max(0);
-        let dur_f = seq.duration().flicks().div_euclid(frame_ticks).max(1);
+        let end_f = obs
+            .last()
+            .map_or(at_f + 1, |ob| ob.at.flicks().div_euclid(frame_ticks) + 1);
+        let dur_f = (end_f - at_f).max(1);
         let rel_frames: Vec<i64> = obs
             .iter()
             .map(|ob| {
@@ -3715,6 +3824,9 @@ struct SkeletonTemporalAnchor<'a> {
     lambda_v: f64,
     lambda_a: f64,
     multi_yaw: bool,
+    /// Enable parallel multi-pose basin screening with Separable 2D Entropic Sinkhorn ($W_{2,\varepsilon}$)
+    /// optimal-transport scoring to escape local Reynolds silhouette minima when arms/legs are flung wide.
+    pose_screen: bool,
     /// Optional horizontal translation sign (`+1.0` moving right, `-1.0` moving left, `0.0` none)
     /// used as a Galilean velocity-heading prior during Multi-Yaw screening to break 180° profile
     /// silhouette symmetry on moving creatures/vehicles.
@@ -3730,10 +3842,247 @@ impl Default for SkeletonTemporalAnchor<'_> {
             lambda_v: 0.0,
             lambda_a: 0.0,
             multi_yaw: false,
+            pose_screen: false,
             heading_dir_x: 0.0,
             interior: None,
         }
     }
+}
+
+/// Fast separable 2D Entropic Optimal Transport ($W_{2,\varepsilon}$) on a `24 x 16` normalized
+/// screen-space mass grid. Because $e^{-\|x-x'\|^2/\varepsilon} = K_x \otimes K_y$ factorizes,
+/// each Sinkhorn scaling pass costs $O(G_x G_y (G_x + G_y))$ (~15k flops, <0.1 ms) and provides a
+/// globally informative transport gradient even when outstretched limbs have zero overlap with `stand`.
+struct SeparableSinkhorn2d {
+    kx: [[f64; 24]; 24],
+    ckx: [[f64; 24]; 24],
+    ky: [[f64; 16]; 16],
+    cky: [[f64; 16]; 16],
+    q: [f64; 24 * 16],
+    w_qq: f64,
+}
+
+impl SeparableSinkhorn2d {
+    const GX: usize = 24;
+    const GY: usize = 16;
+    const N: usize = Self::GX * Self::GY;
+    const EPS: f64 = 0.025;
+
+    fn from_target(mask: &BinaryMask) -> Self {
+        let mut kx = [[0.0f64; Self::GX]; Self::GX];
+        let mut ckx = [[0.0f64; Self::GX]; Self::GX];
+        for i in 0..Self::GX {
+            let xi = (i as f64 + 0.5) / Self::GX as f64;
+            for j in 0..Self::GX {
+                let xj = (j as f64 + 0.5) / Self::GX as f64;
+                let c = (xi - xj) * (xi - xj);
+                let k = (-c / Self::EPS).exp();
+                kx[i][j] = k;
+                ckx[i][j] = c * k;
+            }
+        }
+        let mut ky = [[0.0f64; Self::GY]; Self::GY];
+        let mut cky = [[0.0f64; Self::GY]; Self::GY];
+        for i in 0..Self::GY {
+            let yi = (i as f64 + 0.5) / Self::GY as f64;
+            for j in 0..Self::GY {
+                let yj = (j as f64 + 0.5) / Self::GY as f64;
+                let c = (yi - yj) * (yi - yj);
+                let k = (-c / Self::EPS).exp();
+                ky[i][j] = k;
+                cky[i][j] = c * k;
+            }
+        }
+        let q = Self::mass_from_bools(&mask.fg, mask.width, mask.height);
+        let mut s = Self {
+            kx,
+            ckx,
+            ky,
+            cky,
+            q,
+            w_qq: 0.0,
+        };
+        s.w_qq = s.transport_cost(&s.q, &s.q);
+        s
+    }
+
+    fn mass_from_bools(fg: &[bool], w: usize, h: usize) -> [f64; Self::N] {
+        let mut bins = [1e-6f64; Self::N];
+        if w > 0 && h > 0 && fg.len() >= w * h {
+            for y in 0..h {
+                let gy = (y * Self::GY / h).min(Self::GY - 1);
+                for x in 0..w {
+                    if fg[y * w + x] {
+                        let gx = (x * Self::GX / w).min(Self::GX - 1);
+                        bins[gy * Self::GX + gx] += 1.0;
+                    }
+                }
+            }
+        }
+        let sum: f64 = bins.iter().sum();
+        let inv = 1.0 / sum.max(1e-12);
+        for v in &mut bins {
+            *v *= inv;
+        }
+        bins
+    }
+
+    fn mass_from_zbuf(zbuf: &[f64], w: usize, h: usize) -> [f64; Self::N] {
+        let mut bins = [1e-6f64; Self::N];
+        if w > 0 && h > 0 && zbuf.len() >= w * h {
+            for y in 0..h {
+                let gy = (y * Self::GY / h).min(Self::GY - 1);
+                for x in 0..w {
+                    if zbuf[y * w + x].is_finite() {
+                        let gx = (x * Self::GX / w).min(Self::GX - 1);
+                        bins[gy * Self::GX + gx] += 1.0;
+                    }
+                }
+            }
+        }
+        let sum: f64 = bins.iter().sum();
+        let inv = 1.0 / sum.max(1e-12);
+        for v in &mut bins {
+            *v *= inv;
+        }
+        bins
+    }
+
+    fn apply_sep(
+        &self,
+        mx: &[[f64; Self::GX]; Self::GX],
+        my: &[[f64; Self::GY]; Self::GY],
+        src: &[f64; Self::N],
+    ) -> [f64; Self::N] {
+        let mut tmp = [0.0f64; Self::N];
+        for y in 0..Self::GY {
+            let row = y * Self::GX;
+            for x in 0..Self::GX {
+                let mut acc = 0.0;
+                for xp in 0..Self::GX {
+                    acc += mx[x][xp] * src[row + xp];
+                }
+                tmp[row + x] = acc;
+            }
+        }
+        let mut out = [0.0f64; Self::N];
+        for y in 0..Self::GY {
+            for x in 0..Self::GX {
+                let mut acc = 0.0;
+                for yp in 0..Self::GY {
+                    acc += my[y][yp] * tmp[yp * Self::GX + x];
+                }
+                out[y * Self::GX + x] = acc;
+            }
+        }
+        out
+    }
+
+    fn transport_cost(&self, p: &[f64; Self::N], q: &[f64; Self::N]) -> f64 {
+        let mut u = [1.0f64; Self::N];
+        let mut v = [1.0f64; Self::N];
+        for _ in 0..8 {
+            let kv = self.apply_sep(&self.kx, &self.ky, &v);
+            for i in 0..Self::N {
+                u[i] = p[i] / kv[i].max(1e-30);
+            }
+            let ku = self.apply_sep(&self.kx, &self.ky, &u);
+            for i in 0..Self::N {
+                v[i] = q[i] / ku[i].max(1e-30);
+            }
+        }
+        let cx_v = self.apply_sep(&self.ckx, &self.ky, &v);
+        let cy_v = self.apply_sep(&self.kx, &self.cky, &v);
+        let mut cost = 0.0;
+        for i in 0..Self::N {
+            cost += u[i] * (cx_v[i] + cy_v[i]);
+        }
+        cost
+    }
+
+    /// Unbiased Sinkhorn Divergence $S_\varepsilon(p, q) = W_\varepsilon(p,q) - \frac{1}{2}(W_\varepsilon(p,p)+W_\varepsilon(q,q)) \ge 0$.
+    fn divergence_from_zbuf(&self, zbuf: &[f64], w: usize, h: usize) -> f64 {
+        let p = Self::mass_from_zbuf(zbuf, w, h);
+        let w_pq = self.transport_cost(&p, &self.q);
+        let w_pp = self.transport_cost(&p, &p);
+        (w_pq - 0.5 * (w_pp + self.w_qq)).max(0.0)
+    }
+}
+
+/// Canonical spanning library of 9 humanoid joint poses (indices 6..20 of `POSE_N_PARAMS`) used
+/// by Entropic Optimal Transport basin screening to escape local Reynolds silhouette minima.
+fn humanoid_ot_pose_candidates(base: &[f64]) -> Vec<Vec<f64>> {
+    if base.len() != POSE_N_PARAMS {
+        return Vec::new();
+    }
+    // Each entry sets `(dof_idx, deg)` overrides relative to `base[0..6]` root placement.
+    let presets: [&[(usize, f64)]; 9] = [
+        // 1. Wide T-arms (outstretched airplane / dance arms)
+        &[(5, 78.0), (8, -78.0)],
+        // 2. High cheer / V-arms overhead
+        &[(5, 130.0), (8, -130.0)],
+        // 3. Left arm wave high, right arm out
+        &[(4, -30.0), (5, 122.0), (6, -35.0), (8, -48.0)],
+        // 4. Right arm wave high, left arm out
+        &[(5, 48.0), (7, -30.0), (8, -122.0), (9, -35.0)],
+        // 5. Wide dance squat + arms out
+        &[
+            (0, 14.0),
+            (5, 68.0),
+            (8, -68.0),
+            (10, -52.0),
+            (11, 88.0),
+            (12, -52.0),
+            (13, 88.0),
+        ],
+        // 6. Hands on hips / akimbo
+        &[(5, 44.0), (6, -86.0), (8, -44.0), (9, -86.0)],
+        // 7. Dynamic stride L-forward
+        &[
+            (4, -52.0),
+            (5, 34.0),
+            (6, -55.0),
+            (7, 32.0),
+            (8, -34.0),
+            (10, -42.0),
+            (11, 45.0),
+            (12, 26.0),
+            (13, 52.0),
+        ],
+        // 8. Dynamic stride R-forward
+        &[
+            (4, 32.0),
+            (5, 34.0),
+            (7, -52.0),
+            (8, -34.0),
+            (9, -55.0),
+            (10, 26.0),
+            (11, 52.0),
+            (12, -42.0),
+            (13, 45.0),
+        ],
+        // 9. Side-profile walk / reach (moonwalk / running silhouette)
+        &[
+            (4, -58.0),
+            (6, -30.0),
+            (7, 34.0),
+            (10, -34.0),
+            (11, 28.0),
+            (12, 24.0),
+            (13, 38.0),
+        ],
+    ];
+    presets
+        .iter()
+        .map(|pairs| {
+            let mut c = vec![0.0f64; POSE_N_PARAMS];
+            c[..6].copy_from_slice(&base[..6]);
+            for &(di, deg) in *pairs {
+                c[6 + di] = deg;
+            }
+            c
+        })
+        .collect()
 }
 
 struct SkeletonSolveCtx<'a> {
@@ -3832,20 +4181,47 @@ fn solve_skeleton_params(
         }
     }
 
+    // Parallel Entropic Optimal Transport (Sinkhorn W2) + Multi-Pose Basin Screening for humanoids:
+    // escapes local Reynolds boundary-integral minima when dancing arms/legs are flung far outside
+    // the neutral standing silhouette (where local boundary overlap gradient is zero).
+    if anchor.pose_screen && n_params == POSE_N_PARAMS && first.score.iou < 0.72 {
+        use rayon::prelude::*;
+        let ot = SeparableSinkhorn2d::from_target(&target.mask);
+        let base_ot = ot.divergence_from_zbuf(&first.zbuf, cam.width, cam.height);
+        let base_score = first.energy + 0.55 * base_ot;
+        let cands = humanoid_ot_pose_candidates(&cur);
+        let best_pose = cands
+            .into_par_iter()
+            .map(|cand| {
+                let (ev, dg) = eval_at(&cand, stage1_w);
+                let ot_div = ot.divergence_from_zbuf(&ev.zbuf, cam.width, cam.height);
+                let sc = ev.energy + 0.55 * ot_div;
+                (cand, ev, dg, sc)
+            })
+            .min_by(|a, b| a.3.total_cmp(&b.3));
+        if let Some((best_p, best_ev, best_dg, best_sc)) = best_pose
+            && best_sc < base_score - 1e-4
+        {
+            cur = best_p;
+            first = best_ev;
+            diag_g = best_dg;
+        }
+    }
+
     let mut best = cur.clone();
     let mut best_energy = first.energy;
     let mut best_score = first.score;
 
     let s0 = init[3].max(0.1);
     let cz0 = cam.forward_depth_of(init[0], init[1], init[2]).max(0.25);
-    let cz_lo = (cz0 * 0.45).max(0.20);
-    let cz_hi = (cz0 * 2.2).clamp(2.5, 16.0);
+    let cz_hi = (cz0 * 2.2).clamp(2.5, 36.0);
+    let cz_lo = (cz0 * 0.45).clamp(0.20, cz_hi);
     let x_lo = init[0] - 2.0;
     let x_hi = init[0] + 2.0;
     let y_lo = init[1] - 1.5;
     let y_hi = init[1] + 1.5;
-    let s_lo = (s0 * 0.50).max(0.1);
-    let s_hi = (s0 * 2.1).clamp(1.2, 6.0);
+    let s_hi = (s0 * 2.1).clamp(1.2, 24.0);
+    let s_lo = (s0 * 0.50).clamp(0.1, s_hi);
 
     // Diagonal Riemannian mass-matrix preconditioner for joint DoFs (6..n_params).
     let compute_riemannian_scales = |dg: &[f64]| -> (Vec<f64>, Vec<f64>) {
@@ -4047,6 +4423,8 @@ struct Articulated4dRun<'a> {
     obs: &'a [KeyframeObservation],
     interior_pairs: &'a [Option<InteriorMotionPair>],
     clip_height: f64,
+    ground_y: f64,
+    is_humanoid: bool,
     iterations: usize,
     multi_yaw: bool,
     heading_dir_x: f64,
@@ -4056,36 +4434,169 @@ struct Articulated4dRun<'a> {
     pass2_flow_w: f64,
 }
 
+/// Jump-Diffusion / Change-Point detector for 4D trajectories across hyper-edited video:
+/// identifies white/black flash frames (masked out of temporal coupling so optimization never
+/// drifts into empty frames) and hard scene cuts / abrupt scale jumps (breaking `lambda_v/lambda_a`
+/// and triggering fresh projective gauge re-initialization).
+fn detect_cuts_and_flashes(obs: &[KeyframeObservation]) -> (Vec<bool>, Vec<bool>) {
+    let n = obs.len();
+    let mut is_flash = vec![false; n];
+    let mut is_cut = vec![false; n];
+    if n < 2 {
+        return (is_flash, is_cut);
+    }
+
+    let means: Vec<f64> = obs
+        .iter()
+        .map(|ob| {
+            if ob.luma.is_empty() {
+                0.5
+            } else {
+                ob.luma.iter().map(|&v| f64::from(v)).sum::<f64>() / ob.luma.len() as f64
+            }
+        })
+        .collect();
+    let mut sorted_means = means.clone();
+    sorted_means.sort_by(|a, b| a.total_cmp(b));
+    let med_mean = sorted_means[n / 2];
+
+    let covs: Vec<f64> = obs.iter().map(|ob| ob.target.mask.coverage()).collect();
+    let mut sorted_covs = covs.clone();
+    sorted_covs.sort_by(|a, b| a.total_cmp(b));
+    let med_cov = sorted_covs[n / 2];
+
+    for k in 0..n {
+        let white_flash = means[k] > 0.87 && (means[k] - med_mean) > 0.22;
+        let black_flash = means[k] < 0.035 && (med_mean - means[k]) > 0.18;
+        let empty_mask = covs[k] < 0.0005 && med_cov > 0.004;
+        is_flash[k] = white_flash || black_flash || empty_mask;
+    }
+
+    let mut last_valid: Option<(usize, Option<[f64; 4]>)> = None;
+    for k in 0..n {
+        if is_flash[k] {
+            continue;
+        }
+        let cur_box = mask_bbox_norm(&obs[k].target.mask);
+        if let Some((prev_k, prev_box)) = last_valid {
+            // Resuming immediately after one or more flash frames is always a cut boundary.
+            let after_flash = prev_k + 1 < k;
+            let luma_mad = if obs[k].luma.len() == obs[prev_k].luma.len() && !obs[k].luma.is_empty()
+            {
+                obs[k]
+                    .luma
+                    .iter()
+                    .zip(&obs[prev_k].luma)
+                    .map(|(&a, &b)| f64::from((a - b).abs()))
+                    .sum::<f64>()
+                    / obs[k].luma.len() as f64
+            } else {
+                0.0
+            };
+            let box_jump = match (prev_box, cur_box) {
+                (Some(pb), Some(cb)) => {
+                    let ph = (pb[3] - pb[1]).max(0.02);
+                    let ch = (cb[3] - cb[1]).max(0.02);
+                    let ratio = ch / ph;
+                    let pcx = 0.5 * (pb[0] + pb[2]);
+                    let pcy = 0.5 * (pb[1] + pb[3]);
+                    let ccx = 0.5 * (cb[0] + cb[2]);
+                    let ccy = 0.5 * (cb[1] + cb[3]);
+                    let cdist = ((ccx - pcx).powi(2) + (ccy - pcy).powi(2)).sqrt();
+                    ratio > 1.50 || ratio < 0.66 || cdist > 0.22
+                }
+                _ => false,
+            };
+            if after_flash || luma_mad > 0.22 || box_jump {
+                is_cut[k] = true;
+            }
+        }
+        last_valid = Some((k, cur_box));
+    }
+    (is_flash, is_cut)
+}
+
 /// Shared 4D warm-continuation forward sweep + Rayon-parallel coupled Discrete Euler-Lagrange
-/// refinement across keyframes for both Humanoid (20-DoF) and Universal SkeletonRig solvers.
+/// refinement across keyframes for both Humanoid (20-DoF) and Universal SkeletonRig solvers,
+/// augmented with Jump-Diffusion cut/flash gating and Entropic OT pose basin screening.
 fn solve_articulated_4d_trajectory(
     run: &Articulated4dRun<'_>,
     init0: Vec<f64>,
 ) -> (Vec<Vec<f64>>, Vec<MaskScore>, Vec<MaskScore>) {
     let k_n = run.obs.len();
+    let (is_flash, is_cut) = detect_cuts_and_flashes(run.obs);
     let mut solved: Vec<Vec<f64>> = Vec::with_capacity(k_n);
     let mut befores: Vec<MaskScore> = Vec::with_capacity(k_n);
     let mut afters: Vec<MaskScore> = Vec::with_capacity(k_n);
 
-    // 1. Warm-continuation forward sweep (coarse continuation when `k_n >= 3`, delegating
-    //    full-precision bidirectional coupling to the Rayon-parallel Pass 2 below).
+    // 1. Warm-continuation forward sweep (resetting across detected hard cuts & skipping flashes).
     let pass1_tail_iters = if k_n >= 3 {
-        (run.iterations / 3).clamp(10, 18)
+        (run.iterations / 2).clamp(14, 26)
     } else {
         (run.iterations * 2 / 3).max(20)
     };
     for (k, ob) in run.obs.iter().enumerate() {
+        if is_flash[k] {
+            let hold = if k > 0 {
+                solved[k - 1].clone()
+            } else {
+                init0.clone()
+            };
+            let zero_score = MaskScore {
+                iou: 0.0,
+                precision: 0.0,
+                recall: 0.0,
+                chamfer: 0.0,
+                centroid_off: 0.0,
+            };
+            solved.push(hold);
+            befores.push(zero_score);
+            afters.push(zero_score);
+            continue;
+        }
+
+        let cut_here = k == 0 || is_cut[k] || is_flash[k - 1];
         let seed = if k == 0 {
             init0.clone()
+        } else if cut_here {
+            // Re-run projective gauge initialization after a hard cut / flash scale jump.
+            let mut fresh = vec![0.0f64; init0.len()];
+            fresh[4] = solved[k - 1][4];
+            let reinit = if run.is_humanoid {
+                gauge_init_humanoid_from_mask(
+                    &ob.target.mask,
+                    &ob.cam,
+                    run.ground_y,
+                    run.clip_height,
+                )
+            } else {
+                gauge_init_skeleton_from_mask(
+                    &ob.target.mask,
+                    &ob.cam,
+                    run.ground_y,
+                    run.clip_height,
+                    run.base_scene,
+                )
+            };
+            if let Ok((rx, ry, rz, rs)) = reinit {
+                fresh[0] = rx;
+                fresh[1] = ry;
+                fresh[2] = rz;
+                fresh[3] = rs;
+                fresh
+            } else {
+                solved[k - 1].clone()
+            }
         } else {
             solved[k - 1].clone()
         };
-        let iters = if k == 0 {
+        let iters = if cut_here {
             run.iterations
         } else {
             pass1_tail_iters
         };
-        let int_state = if k > 0
+        let int_state = if !cut_here
+            && k > 0
             && let Some(ref pair) = run.interior_pairs[k]
         {
             let (pw, _, _) = eval_skeleton_fk_and_jac(
@@ -4107,9 +4618,10 @@ fn solve_articulated_4d_trajectory(
         } else {
             None
         };
-        let anchor = if k == 0 {
+        let anchor = if cut_here {
             SkeletonTemporalAnchor {
                 multi_yaw: run.multi_yaw,
+                pose_screen: run.is_humanoid,
                 heading_dir_x: run.heading_dir_x,
                 ..SkeletonTemporalAnchor::default()
             }
@@ -4120,6 +4632,8 @@ fn solve_articulated_4d_trajectory(
                 lambda_v: run.pass1_lv,
                 lambda_a: 0.0,
                 multi_yaw: false,
+                // Allow Sinkhorn OT pose-jump recovery on fast-dancing frames when warm-start drops.
+                pose_screen: run.is_humanoid,
                 heading_dir_x: 0.0,
                 interior: int_state.as_ref(),
             }
@@ -4137,17 +4651,29 @@ fn solve_articulated_4d_trajectory(
         afters.push(a);
     }
 
-    // 2. Coupled 4D Euler-Lagrange refinement pass in parallel across all keyframes.
+    // 2. Coupled 4D Euler-Lagrange refinement pass in parallel across all non-flash keyframes,
+    //    strictly breaking temporal coupling across hard cuts and flash boundaries.
     if k_n >= 3 {
         use rayon::prelude::*;
         let refine_iters = (run.iterations * 2 / 3).clamp(18, 40);
         let snap = solved.clone();
-        let refined: Vec<(Vec<f64>, MaskScore)> = (0..k_n)
+        let refined: Vec<Option<(Vec<f64>, MaskScore)>> = (0..k_n)
             .into_par_iter()
             .map(|k| {
-                let prev = k.checked_sub(1).map(|i| snap[i].as_slice());
-                let next = (k + 1 < k_n).then(|| snap[k + 1].as_slice());
-                let int_state = if k > 0
+                if is_flash[k] {
+                    return None;
+                }
+                let prev = if k > 0 && !is_cut[k] && !is_flash[k - 1] {
+                    Some(snap[k - 1].as_slice())
+                } else {
+                    None
+                };
+                let next = if k + 1 < k_n && !is_cut[k + 1] && !is_flash[k + 1] {
+                    Some(snap[k + 1].as_slice())
+                } else {
+                    None
+                };
+                let int_state = if prev.is_some()
                     && let Some(ref pair) = run.interior_pairs[k]
                 {
                     let (pw, _, _) = eval_skeleton_fk_and_jac(
@@ -4184,19 +4710,30 @@ fn solve_articulated_4d_trajectory(
                     SkeletonTemporalAnchor {
                         prev,
                         next,
-                        lambda_v: run.pass2_lv,
-                        lambda_a: run.pass2_la,
+                        lambda_v: if prev.is_some() || next.is_some() {
+                            run.pass2_lv
+                        } else {
+                            0.0
+                        },
+                        lambda_a: if prev.is_some() && next.is_some() {
+                            run.pass2_la
+                        } else {
+                            0.0
+                        },
                         multi_yaw: false,
+                        pose_screen: false,
                         heading_dir_x: 0.0,
                         interior: int_state.as_ref(),
                     },
                 );
-                (p, a)
+                Some((p, a))
             })
             .collect();
-        for (k, (p, a)) in refined.into_iter().enumerate() {
-            solved[k] = p;
-            afters[k] = a;
+        for (k, item) in refined.into_iter().enumerate() {
+            if let Some((p, a)) = item {
+                solved[k] = p;
+                afters[k] = a;
+            }
         }
     }
     (solved, befores, afters)
@@ -4358,6 +4895,8 @@ pub fn fit_skeleton_pose_4d(
             obs: &obs,
             interior_pairs: &interior_pairs,
             clip_height,
+            ground_y: spec.ground_y,
+            is_humanoid: false,
             iterations: spec.iterations,
             multi_yaw: spec.init_rotate_y.is_none(),
             heading_dir_x,
@@ -4422,7 +4961,10 @@ pub fn fit_skeleton_pose_4d(
 
         let frame_ticks = seq.rate.frame_duration().flicks().max(1);
         let at_f = obs[0].at.flicks().div_euclid(frame_ticks).max(0);
-        let dur_f = seq.duration().flicks().div_euclid(frame_ticks).max(1);
+        let end_f = obs
+            .last()
+            .map_or(at_f + 1, |ob| ob.at.flicks().div_euclid(frame_ticks) + 1);
+        let dur_f = (end_f - at_f).max(1);
         let rel_frames: Vec<i64> = obs
             .iter()
             .map(|ob| {
@@ -4573,4 +5115,125 @@ pub fn fit_skeleton_pose_4d(
         elapsed_ms: started.elapsed().as_millis() as u64,
         script,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upper_frame_small_subject_never_panics_and_sinkhorn_ot_ranks_matching_pose_lower() {
+        // 1. Regression for `.clamp(s_lo, s_hi)` panic when a small subject sits strictly in the
+        //    upper half of the frame (above resting horizon, e.g. high-angle shot `y=[0.04, 0.44]`).
+        let (w, h) = (96usize, 54usize);
+        let mut fg = vec![false; w * h];
+        for y in 3..24 {
+            for x in 42..54 {
+                fg[y * w + x] = true;
+            }
+        }
+        let mask = BinaryMask {
+            width: w,
+            height: h,
+            fg,
+        };
+        let cam = AdjointCamera::resting(w, h, 40.0);
+        let (ix, iy, iz, iscale) = gauge_init_humanoid_from_mask(&mask, &cam, 0.45, 0.55).unwrap();
+        let target = TargetSdf::from_mask(&mask);
+        let res = fit_humanoid_pose_adjoint(
+            &cam,
+            &target,
+            &HumanoidFitSpec {
+                clip_id: "upper",
+                clip_height: 0.55,
+                init_x: ix,
+                init_y: iy,
+                init_z: iz,
+                init_scale: iscale,
+                init_rotate_y: 0.0,
+                init_preset: None,
+                iterations: 16,
+                out_glb: None,
+            },
+        )
+        .expect("upper-frame humanoid fit must not panic");
+        assert!(res.after.iou > 0.0 && res.scale.is_finite());
+
+        // 2. Separable 2D Sinkhorn Divergence must vanish identically on self and strictly prefer
+        //    a T-pose silhouette over a narrow column when matching a T-pose target.
+        let mut t_fg = vec![false; w * h];
+        for y in 10..46 {
+            for x in 44..52 {
+                t_fg[y * w + x] = true;
+            }
+        }
+        for y in 16..22 {
+            for x in 24..72 {
+                t_fg[y * w + x] = true;
+            }
+        }
+        let t_mask = BinaryMask {
+            width: w,
+            height: h,
+            fg: t_fg.clone(),
+        };
+        let ot = SeparableSinkhorn2d::from_target(&t_mask);
+        let z_same: Vec<f64> = t_fg
+            .iter()
+            .map(|&b| if b { 1.0 } else { f64::INFINITY })
+            .collect();
+        let mut z_stand = vec![f64::INFINITY; w * h];
+        for y in 10..46 {
+            for x in 44..52 {
+                z_stand[y * w + x] = 1.0;
+            }
+        }
+        let d_self = ot.divergence_from_zbuf(&z_same, w, h);
+        let d_stand = ot.divergence_from_zbuf(&z_stand, w, h);
+        assert!(
+            d_self < 1e-9,
+            "self Sinkhorn divergence must be 0, got {d_self}"
+        );
+        assert!(
+            d_stand > 0.005,
+            "missing outstretched arms must incur positive Sinkhorn transport cost, got {d_stand}"
+        );
+    }
+
+    #[test]
+    fn detect_cuts_and_flashes_flags_white_flash_and_scale_jump() {
+        let (w, h) = (32usize, 18usize);
+        let cam = AdjointCamera::resting(w, h, 40.0);
+        let mk_obs = |secs: f64, luma_val: f32, y0: usize, y1: usize| {
+            let mut fg = vec![false; w * h];
+            for y in y0..y1 {
+                for x in 12..20 {
+                    fg[y * w + x] = true;
+                }
+            }
+            let mask = BinaryMask {
+                width: w,
+                height: h,
+                fg,
+            };
+            KeyframeObservation {
+                at: kerf_model::Time::from_seconds(secs).unwrap(),
+                cam,
+                target: TargetSdf::from_mask(&mask),
+                luma: vec![luma_val; w * h],
+            }
+        };
+        let obs = vec![
+            mk_obs(0.0, 0.35, 6, 12),
+            mk_obs(0.2, 0.36, 6, 12),
+            mk_obs(0.4, 0.98, 6, 7),  // blinding white flash frame
+            mk_obs(0.6, 0.35, 1, 17), // post-flash 2.5x closeup scale jump
+        ];
+        let (flashes, cuts) = detect_cuts_and_flashes(&obs);
+        assert_eq!(flashes, vec![false, false, true, false]);
+        assert!(
+            !cuts[1] && cuts[3],
+            "expected cut flag after flash+scale jump: {cuts:?}"
+        );
+    }
 }

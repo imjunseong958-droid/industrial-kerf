@@ -768,7 +768,9 @@ impl Validator<'_> {
                 if nested == &sequence.id {
                     self.error("sequence.cycle", id, format!("clip `{id}` nests its own sequence"));
                 } else if let Some(found) = self.project.sequence(nested.as_str()) {
-                    self.source_bounds(clip, found.duration());
+                    if !found.is_procedural(self.project) {
+                        self.source_bounds(clip, found.duration());
+                    }
                 } else {
                     self.error(
                         "ref.missing",
@@ -821,7 +823,7 @@ impl Validator<'_> {
                         }
                     }
                 }
-                self.semantic_clip_warnings(clip);
+                self.semantic_clip_warnings(sequence, clip);
                 for effect in &clip.effects {
                     self.fx_params(
                         id,
@@ -970,7 +972,7 @@ impl Validator<'_> {
     /// Catches parameter combinations that parse cleanly but degenerate visually (e.g., dot radius
     /// exceeding cell spacing and collapsing a `dots` pattern into a solid fill, or overly thick
     /// 3D silhouette ink).
-    fn semantic_clip_warnings(&mut self, clip: &Clip) {
+    fn semantic_clip_warnings(&mut self, sequence: &Sequence, clip: &Clip) {
         let id = &clip.id;
         if let Content::Generator { fx, params, .. } = &clip.content
             && fx == "shape"
@@ -985,6 +987,28 @@ impl Validator<'_> {
                         .and_then(|p| p.default.as_number()),
                 }
             };
+            let shape_kind = match params.get("kind") {
+                Some(Param::Static(Value::Enum(k))) => k.as_str(),
+                _ => "rect",
+            };
+            let aspect = f64::from(sequence.width) / f64::from(sequence.height.max(1));
+            if shape_kind == "rect"
+                && aspect >= 1.15
+                && let (Some(w), Some(h)) = (static_num("width"), static_num("height"))
+                && h >= 0.98
+                && (0.95..=1.05).contains(&w)
+                && !clip.props.contains_key("scale")
+            {
+                let full_w = (aspect * 1000.0).round() / 1000.0;
+                self.warning(
+                    "shape.pillarbox",
+                    id,
+                    format!(
+                        "clip `{id}`: `gen=shape@1` `width={w}` is in frame-height units (1.0 = square), leaving side pillarboxes on {}x{}; set `width={full_w}` for a full-bleed background",
+                        sequence.width, sequence.height
+                    ),
+                );
+            }
             let fill_kind = match params.get("fill_kind") {
                 Some(Param::Static(Value::Enum(k))) => k.as_str(),
                 _ => "solid",

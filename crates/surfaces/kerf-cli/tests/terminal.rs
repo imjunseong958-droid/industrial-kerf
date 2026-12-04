@@ -1327,4 +1327,75 @@ fn agentic_dsl_inspect_framing_poses_auto_handles_and_edit_macros() {
         ok,
         "idempotent pills upsert failed: stdout={stdout} stderr={stderr}"
     );
+
+    // 6. Wave-3: parametric tubular garment field (`garments=` + `bottom=hakama` + `hair=spiky`),
+    //    `shape.pillarbox` lint, procedural subsequence auto-extend beyond nominal duration,
+    //    `--at <sec>s` parsing, and nested-sequence `mesh` propagation in `kerf inspect`.
+    let w3_doc = dir.path().join("wave3.kerf");
+    std::fs::write(
+        &w3_doc,
+        concat!(
+            "kerf 1\n",
+            "project name=\"Wave3Verify\"\n",
+            "media fighter path=\"assets/fighter.glb\" rate=24 dur=2s\n",
+            "  synth {out} kind=character height=1.76 build=0.96 skin=#ecc3a8 hair=spiky hair_color=#e6899c outfit=none bottom=hakama skirt=#252a38 pose=cheer garments=\"chest:0.06..-0.18:0.10..0.11:#181d2c | head:0.01..0.06:0.088..0.090:#0e1018\"\n",
+            "sequence s_shot rate=24 size=640x360\n",
+            "  track V1 video\n",
+            "    clip bg gen=shape@1 at=0f dur=24f\n",
+            "      set kind=rect width=1.0 height=1.0 fill=#181c28\n",
+            "  track V2 video\n",
+            "    clip hero gen=mesh@1 at=0f dur=24f\n",
+            "      set file=\"assets/fighter.glb\" height=1.76 x=0 y=0 z=2.0\n",
+            "  track V3 video\n",
+            "    clip cam gen=camera@1 at=0f dur=24f\n",
+            "      set look_at=hero framing=full headroom=0.08 avoid=bottom\n",
+            "sequence main rate=24 size=640x360\n",
+            "  track V1 video\n",
+            "    clip nested seq=s_shot src=0f at=0f dur=48f\n",
+            "  track V2 video\n",
+            "    clip sub_txt gen=title@1 at=0f dur=48f\n",
+            "      set text=\"WAVE 3\" y=0.41 size=0.055\n",
+        ),
+    )
+    .unwrap();
+    let (stdout, stderr, ok) = kerf_direct(&["check", w3_doc.to_str().unwrap()]);
+    assert!(
+        ok,
+        "wave3 procedural auto-extend check failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("shape.pillarbox"),
+        "expected shape.pillarbox warning on 16:9 width=1.0 bg: {stdout}"
+    );
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "inspect",
+        w3_doc.to_str().unwrap(),
+        "--sequence",
+        "main",
+        "--at",
+        "0.5s",
+    ]);
+    assert!(ok, "wave3 inspect --at 0.5s failed: stderr={stderr}");
+    let w3_insp: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert!(
+        w3_insp["clips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["role"] == "mesh" && c["clip"] == "nested/hero"),
+        "expected nested 3D mesh propagation in `inspect main`: {w3_insp}"
+    );
+    let w3_png = dir.path().join("wave3_frame.png");
+    let (_stdout, stderr, ok) = kerf_direct(&[
+        "frame",
+        w3_doc.to_str().unwrap(),
+        "--sequence",
+        "main",
+        "--at",
+        "0.5s",
+        "--out",
+        w3_png.to_str().unwrap(),
+    ]);
+    assert!(ok, "wave3 frame --at 0.5s failed: stderr={stderr}");
+    assert!(w3_png.is_file());
 }

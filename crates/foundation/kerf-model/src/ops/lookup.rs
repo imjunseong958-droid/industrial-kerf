@@ -250,6 +250,7 @@ impl Editor<'_> {
             Content::Sequence { sequence, .. } => self
                 .project
                 .sequence(sequence.as_str())
+                .filter(|seq| !seq.is_procedural(&self.project))
                 .map(Sequence::duration),
             _ => None,
         };
