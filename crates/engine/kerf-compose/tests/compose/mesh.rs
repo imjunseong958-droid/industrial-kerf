@@ -2120,3 +2120,169 @@ fn camera_toric_avoid_clears_bottom_pill_overlay() {
         "avoid=\"pill_bg\" must keep subject bottom strictly above pill top (0.82), got {bot_frac:.3}"
     );
 }
+
+#[test]
+fn gltf_pbr_materials_unlit_emissive_backface_culling_and_gpu_parity() {
+    use kerf_compose::Accel;
+
+    let folder = tempfile::tempdir().expect("tempdir");
+    let red_tex = png(8, 8, |_, _| [255, 0, 0]);
+
+    // 1. Multi-material glTF: left half = PBR textured (roughness=0.35, metallic=0.1, doubleSided=false),
+    //    right half = KHR_materials_unlit textured, bottom strip = dark base + bright green emissiveFactor.
+    let mut w = Writing::default();
+    let p_left = w.floats(
+        3,
+        &[
+            -1.0, 0.5, 0.0, // TL
+            -1.0, -0.5, 0.0, // BL
+            0.0, -0.5, 0.0, // BR
+            0.0, 0.5, 0.0, // TR
+        ],
+    );
+    let p_right = w.floats(
+        3,
+        &[
+            0.0, 0.5, 0.0, // TL
+            0.0, -0.5, 0.0, // BL
+            1.0, -0.5, 0.0, // BR
+            1.0, 0.5, 0.0, // TR
+        ],
+    );
+    let p_glow = w.floats(
+        3,
+        &[
+            -0.5, -0.1, 0.05, // TL
+            -0.5, -0.5, 0.05, // BL
+            0.5, -0.5, 0.05, // BR
+            0.5, -0.1, 0.05, // TR
+        ],
+    );
+    let normals = w.floats(3, &[0.0, 0.0, 1.0].repeat(4));
+    let uvs = w.floats(2, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0]);
+    let idx = w.accessor(&[0u8, 1, 2, 0, 2, 3], 5121, 1, ""); // glTF CCW facing +Z (toward camera)
+    let img_view = w.view(&red_tex);
+    w.glb(
+        folder.path(),
+        "pbr_mix.glb",
+        &format!(
+            concat!(
+                "{},\"meshes\":[{{\"primitives\":[",
+                "{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{},\"TEXCOORD_0\":{}}},\"indices\":{},\"material\":0}},",
+                "{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{},\"TEXCOORD_0\":{}}},\"indices\":{},\"material\":1}},",
+                "{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{}}},\"indices\":{},\"material\":2}}",
+                "]}}],",
+                "\"materials\":[",
+                "{{\"doubleSided\":false,\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}},\"roughnessFactor\":0.35,\"metallicFactor\":0.1}}}},",
+                "{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}},\"roughnessFactor\":0.35}},\"extensions\":{{\"KHR_materials_unlit\":{{}}}}}},",
+                "{{\"pbrMetallicRoughness\":{{\"baseColorFactor\":[0.02,0.02,0.02,1.0],\"roughnessFactor\":0.8,\"metallicFactor\":0.0}},\"emissiveFactor\":[0.0,1.5,0.0]}}",
+                "],",
+                "\"textures\":[{{\"source\":0}}],\"images\":[{{\"bufferView\":{},\"mimeType\":\"image/png\"}}]",
+            ),
+            SCENE, p_left, normals, uvs, idx, p_right, normals, uvs, idx, p_glow, normals, idx, img_view
+        ),
+    );
+
+    let file = folder.path().join("pbr_mix.glb");
+    let make_doc = |rot_y: i32| {
+        format!(
+            "kerf 1\n\
+             project name=\"pbr_mix\"\n\
+             sequence s1 rate=24 size=320x180 audio=48000\n  \
+               track V1 video\n    \
+                 clip m gen=mesh@1 at=0f dur=24f\n      \
+                   set file=\"{}\" height=0.5 rotate_y={rot_y}\n  \
+               track L1 video\n    \
+                 clip sun gen=light@1 at=0f dur=24f\n      \
+                   set kind=directional x=0.9 y=0.0 z=0.35 intensity=1.0\n  \
+               track L2 video\n    \
+                 clip amb gen=light@1 at=0f dur=24f\n      \
+                   set kind=ambient intensity=0.15\n",
+            file.display()
+        )
+    };
+
+    let cpu_opts = ComposeOptions {
+        accel: Accel::Never,
+        ..ComposeOptions::default()
+    };
+    let gpu_opts = ComposeOptions {
+        accel: Accel::Always,
+        ..ComposeOptions::default()
+    };
+    let project_front = kerf_lang::parse_document(&make_doc(0), Catalog::builtin())
+        .unwrap()
+        .project;
+    let cpu = Compositor::new(&project_front, Catalog::builtin(), &cpu_opts)
+        .unwrap()
+        .frame(Rate::FPS_24.time_of(0), 1.0);
+    // Left PBR textured half is visibly shaded/dimmed by grazing side light (not flat 255).
+    let pbr_px = pixel(&cpu, 115, 70);
+    assert!(
+        pbr_px[0] > 40 && pbr_px[0] < 230 && pbr_px[1] < 30,
+        "PBR textured part must be shaded by directional light, got {pbr_px:?}"
+    );
+    // Right KHR_materials_unlit half remains pure unlit red `[255, 0, 0]`.
+    let unlit_px = pixel(&cpu, 205, 70);
+    assert_eq!(
+        unlit_px,
+        [255, 0, 0],
+        "KHR_materials_unlit must bypass lighting"
+    );
+    // Bottom emissive strip glows bright green even with near-black baseColorFactor.
+    let glow_px = pixel(&cpu, 160, 120);
+    assert!(
+        glow_px[1] > 235 && glow_px[0] < 40,
+        "emissiveFactor must glow bright green, got {glow_px:?}"
+    );
+
+    // GPU parity check (if GPU adapter available).
+    if let Ok(gpu_comp) = Compositor::new(&project_front, Catalog::builtin(), &gpu_opts) {
+        let gpu = gpu_comp.frame(Rate::FPS_24.time_of(0), 1.0);
+        let max_diff = cpu
+            .rgba
+            .iter()
+            .zip(&gpu.rgba)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 4,
+            "PBR + unlit + emissive GPU/CPU max channel diff {max_diff} > 4 (cpu={pbr_px:?}, gpu={:?})",
+            pixel(&gpu, 115, 70)
+        );
+    }
+
+    // Back-face culling check: rotating `rotate_y=180` flips left (`doubleSided: false`) away from camera,
+    // so pixel (205, 70) (where left half rotated to) must be culled to black background, while
+    // pixel (115, 70) (where right `KHR_materials_unlit` double-sided half rotated to) stays bright red!
+    let project_back = kerf_lang::parse_document(&make_doc(180), Catalog::builtin())
+        .unwrap()
+        .project;
+    let back_cpu = Compositor::new(&project_back, Catalog::builtin(), &cpu_opts)
+        .unwrap()
+        .frame(Rate::FPS_24.time_of(0), 1.0);
+    assert_eq!(
+        pixel(&back_cpu, 205, 70),
+        [0, 0, 0],
+        "doubleSided=false part rotated 180 deg must be back-face culled on CPU"
+    );
+    assert_eq!(
+        pixel(&back_cpu, 115, 70),
+        [255, 0, 0],
+        "default double-sided part rotated 180 deg must remain visible on CPU"
+    );
+    if let Ok(gpu_back_comp) = Compositor::new(&project_back, Catalog::builtin(), &gpu_opts) {
+        let back_gpu = gpu_back_comp.frame(Rate::FPS_24.time_of(0), 1.0);
+        assert_eq!(
+            pixel(&back_gpu, 205, 70),
+            [0, 0, 0],
+            "doubleSided=false part rotated 180 deg must be back-face culled on GPU"
+        );
+        assert_eq!(
+            pixel(&back_gpu, 115, 70),
+            [255, 0, 0],
+            "default double-sided part rotated 180 deg must remain visible on GPU"
+        );
+    }
+}

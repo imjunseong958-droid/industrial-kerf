@@ -2239,6 +2239,7 @@ impl Drawing {
                         size,
                         packed.max_nodes,
                         packed.textures.as_ref().map(|t| (t.words(), t.cache_key())),
+                        &packed.part_materials,
                     )?)
                 };
                 if let (Some(cache), Some(key)) = (depth.multi.as_deref_mut(), cache_key) {
@@ -2412,6 +2413,11 @@ impl Drawing {
             };
             Some(drawn)
         } else {
+            if self.pass == Pass::Picture
+                && !three_d::mesh::can_gpu_gbuffer(&depth.scene, plan, time)
+            {
+                return None;
+            }
             let Some(cropped) = three_d::mesh::draw_gbuffer(
                 &depth.scene,
                 plan,
@@ -2573,8 +2579,16 @@ impl Drawing {
                         max_storage,
                     ) {
                         gpu_raster_specs.push((&shown.plan, placement, clip_id));
-                    } else {
+                    } else if self.pass != Pass::Picture
+                        || three_d::mesh::can_gpu_gbuffer(
+                            &depth.scene,
+                            &shown.plan,
+                            placement.time(),
+                        )
+                    {
                         cpu_gbuf_specs.push((&shown.plan, placement, clip_id));
+                    } else {
+                        others.push(shown);
                     }
                 } else {
                     others.push(shown);

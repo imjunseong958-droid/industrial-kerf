@@ -253,6 +253,9 @@ enum Light {
 /// panorama, with its middle straight ahead of the camera and its top straight up. Flat clips have no
 /// shine, so this is all of a picture that they can show.
 struct Irradiance {
+    /// Unconvolved radiance cells for specular IBL reflections (`roughness -> 0`).
+    radiance: Vec<[f32; 3]>,
+    /// Cosine-convolved diffuse irradiance cells (`roughness -> 1`).
     /// By rows from straight up to straight down, and by columns from straight behind the camera,
     /// going round by its right.
     values: Vec<[f32; 3]>,
@@ -316,11 +319,10 @@ impl Irradiance {
                 sum.map(|value| (value / std::f64::consts::PI) as f32)
             })
             .collect();
-        Self { values }
+        Self { radiance, values }
     }
 
-    /// The light on a surface whose outside faces along `normal`, a unit long.
-    fn toward(&self, normal: Vector) -> [f32; 3] {
+    fn sample_table(table: &[[f32; 3]], normal: Vector) -> [f32; 3] {
         let (across, down) = (Self::ACROSS, Self::DOWN);
         let around = normal[0].atan2(normal[2]) / std::f64::consts::TAU + 0.5;
         let from_up = (-normal[1]).clamp(-1.0, 1.0).acos() / std::f64::consts::PI;
@@ -330,7 +332,7 @@ impl Irradiance {
         let at = |column: f64, row: f64| {
             let column = (column as i64).rem_euclid(across as i64) as usize;
             let row = (row.max(0.0) as usize).min(down - 1);
-            self.values[row * across + column]
+            table[row * across + column]
         };
         let mix = |a: [f32; 3], b: [f32; 3], by: f32| {
             [
@@ -344,6 +346,16 @@ impl Irradiance {
             mix(at(left, top + 1.0), at(left + 1.0, top + 1.0), right_part),
             lower_part,
         )
+    }
+
+    /// The diffuse light on a surface whose outside faces along `normal`, a unit long.
+    fn toward(&self, normal: Vector) -> [f32; 3] {
+        Self::sample_table(&self.values, normal)
+    }
+
+    /// The unconvolved panorama radiance coming from `way`, a unit long (for glossy specular IBL).
+    fn radiance_toward(&self, way: Vector) -> [f32; 3] {
+        Self::sample_table(&self.radiance, way)
     }
 }
 
@@ -410,6 +422,54 @@ impl Material {
     #[inline]
     pub(super) fn to_vec4(self) -> [f32; 4] {
         [self.roughness, self.metallic, self.emissive, self.cel_bands]
+    }
+}
+
+/// Resolved per-part PBR material combining clip-level props with glTF 2.0 material factors.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PartMaterial {
+    pub(super) roughness: f32,
+    pub(super) metallic: f32,
+    pub(super) clip_emissive: f32,
+    pub(super) cel_bands: f32,
+    pub(super) emissive_rgb: [f32; 3],
+}
+
+impl PartMaterial {
+    #[inline]
+    pub(super) fn from_clip(mat: Material) -> Self {
+        Self {
+            roughness: mat.roughness,
+            metallic: mat.metallic,
+            clip_emissive: mat.emissive,
+            cel_bands: mat.cel_bands,
+            emissive_rgb: [0.0; 3],
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_legacy(self) -> bool {
+        self.roughness >= 0.9999
+            && self.metallic <= 0.0001
+            && self.clip_emissive <= 0.0001
+            && self.cel_bands < 1.5
+            && self.emissive_rgb[0] <= 0.0001
+            && self.emissive_rgb[1] <= 0.0001
+            && self.emissive_rgb[2] <= 0.0001
+    }
+
+    #[inline]
+    pub(super) fn to_gpu_slot(self) -> [f32; 8] {
+        [
+            self.roughness,
+            self.metallic,
+            self.clip_emissive,
+            self.cel_bands,
+            self.emissive_rgb[0],
+            self.emissive_rgb[1],
+            self.emissive_rgb[2],
+            0.0,
+        ]
     }
 }
 
@@ -864,12 +924,14 @@ impl Scene {
     }
 
     /// The scene as a pass draws it: seen as it is, with nothing lit and nothing out of focus.
+    ///
+    /// Keeps `materials` intact so cached GPU triangle streams (`shared_packed_tris`) packed by
+    /// guide passes never poison `Pass::Picture` with `Material::DEFAULT`.
     pub(super) fn bare(mut self) -> Self {
         self.lights.clear();
         self.casters.clear();
         self.standing = mesh::InTheWay::default();
         self.aperture = 0.0;
-        self.materials.clear();
         self
     }
 
@@ -886,7 +948,7 @@ impl Scene {
             aperture: 0.0,
             carried: self.carried.clone(),
             simulated: self.simulated.clone(),
-            materials: HashMap::new(),
+            materials: self.materials.clone(),
         }
     }
 
@@ -1151,17 +1213,43 @@ impl Scene {
         normal: Vector,
         outside: bool,
     ) -> [f32; 3] {
-        let mat = self.material(receiver);
+        self.shade_with_material(
+            receiver,
+            PartMaterial::from_clip(self.material(receiver)),
+            albedo,
+            at,
+            normal,
+            outside,
+        )
+    }
+
+    /// Evaluate Cook–Torrance GGX PBR with an explicit resolved [`PartMaterial`] (supporting
+    /// per-part glTF `metallicFactor`/`roughnessFactor`/`emissiveFactor` + analytical 3-band
+    /// hemisphere IBL + unconvolved specular environment radiance).
+    pub(super) fn shade_with_material(
+        &self,
+        receiver: &Id,
+        mat: PartMaterial,
+        albedo: [f32; 3],
+        at: Vector,
+        normal: Vector,
+        outside: bool,
+    ) -> [f32; 3] {
         if mat.is_legacy() {
             return match self.lit_by(receiver, at, normal, outside) {
                 Some(light) => [0, 1, 2].map(|c| albedo[c] * light[c]),
                 None => albedo,
             };
         }
-        let emissive = mat.emissive.max(0.0);
+        let emissive = mat.clip_emissive.max(0.0);
+        let emissive_rgb = mat.emissive_rgb.map(|v| v.max(0.0));
         if self.lights.is_empty() {
             let gain = 1.0 + emissive;
-            return [albedo[0] * gain, albedo[1] * gain, albedo[2] * gain];
+            return [
+                albedo[0] * gain + emissive_rgb[0],
+                albedo[1] * gain + emissive_rgb[1],
+                albedo[2] * gain + emissive_rgb[2],
+            ];
         }
         let roughness = mat.roughness.clamp(0.045, 1.0);
         let metallic = mat.metallic.clamp(0.0, 1.0);
@@ -1181,11 +1269,20 @@ impl Scene {
         let f_ms = [0, 1, 2].map(|c| 1.0 + f0[c] * ms_ratio);
         let r_spec_ibl = [0, 1, 2].map(|c| (f0[c] * ab_x + ab_y) * f_ms[c]);
         let k_d_ibl = [0, 1, 2].map(|c| diffuse_albedo[c] * (1.0 - r_spec_ibl[c]).clamp(0.0, 1.0));
+        let vn = dot(v, n);
+        let refl_dir = minus(times(n, 2.0 * vn), v);
+        let refl = unit([
+            refl_dir[0] + (n[0] - refl_dir[0]) * f64::from(alpha),
+            refl_dir[1] + (n[1] - refl_dir[1]) * f64::from(alpha),
+            refl_dir[2] + (n[2] - refl_dir[2]) * f64::from(alpha),
+        ]);
 
         let mut sum = [0.0f32; 3];
         for light in &self.lights {
             match light {
                 Light::Ambient(color) => {
+                    // Isotropic white-furnace uniform dome: `L_env(omega) = color` everywhere so
+                    // conductors (`metallic=1, albedo=1`) conserve unit energy across all roughness.
                     for c in 0..3 {
                         sum[c] += (k_d_ibl[c] + r_spec_ibl[c]) * color[c];
                     }
@@ -1195,17 +1292,11 @@ impl Scene {
                         continue;
                     };
                     let diff_env = table.toward(n);
-                    let vn = dot(v, n);
-                    let refl_dir = minus(times(n, 2.0 * vn), v);
-                    let blended = unit([
-                        refl_dir[0] + (n[0] - refl_dir[0]) * f64::from(alpha),
-                        refl_dir[1] + (n[1] - refl_dir[1]) * f64::from(alpha),
-                        refl_dir[2] + (n[2] - refl_dir[2]) * f64::from(alpha),
-                    ]);
-                    let spec_env = table.toward(blended);
+                    let spec_sharp = table.radiance_toward(refl);
+                    let spec_diff = table.toward(refl);
                     for c in 0..3 {
-                        sum[c] +=
-                            (k_d_ibl[c] * diff_env[c] + r_spec_ibl[c] * spec_env[c]) * color[c];
+                        let spec_env = spec_sharp[c] + (spec_diff[c] - spec_sharp[c]) * alpha;
+                        sum[c] += (k_d_ibl[c] * diff_env[c] + r_spec_ibl[c] * spec_env) * color[c];
                     }
                 }
                 Light::Point(place, color, shadow, radius) => {
@@ -1267,7 +1358,7 @@ impl Scene {
                 }
             }
         }
-        [0, 1, 2].map(|c| sum[c] + albedo[c] * emissive)
+        [0, 1, 2].map(|c| sum[c] + albedo[c] * emissive + emissive_rgb[c])
     }
 
     fn lit_by(&self, receiver: &Id, at: Vector, normal: Vector, outside: bool) -> Option<[f32; 3]> {

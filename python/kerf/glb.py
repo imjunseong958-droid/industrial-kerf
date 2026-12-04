@@ -1,0 +1,1410 @@
+"""Pure-Python glTF 2.0 (.glb) procedural PBR 3D scene & texture builder.
+
+Generates compact, valid binary `.glb` assets directly from standard Python with:
+- Full glTF 2.0 PBR materials (`baseColorFactor`, embedded PNG `baseColorTexture`,
+  `metallicFactor`, `roughnessFactor`, `emissiveFactor` + `KHR_materials_emissive_strength`,
+  `doubleSided`, and `KHR_materials_unlit` for 1:1 unlit video/photo relief molds).
+- Outward-wound right-handed Y-up primitives (`box`, `beveled_box`, `cylinder`, `cone`,
+  `sphere`, `torus`, `plane`, `quad`, `tube`, `lathe`, `truss_beam`, and raw `mesh`).
+- Hierarchical node groups and glTF keyframe animations.
+- Fast procedural PBR textures (`tex_wood`, `tex_concrete`, `tex_checker`, `tex_stripes`,
+  `tex_water`, `tex_gradient`, `tex_image`) via `numpy` + `PIL`.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import math
+import struct
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable, Sequence
+
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover
+    np = None  # type: ignore[assignment]
+
+try:
+    from PIL import Image
+except ImportError:  # pragma: no cover
+    Image = None  # type: ignore[assignment]
+
+
+Vec3 = tuple[float, float, float]
+
+
+def _srgb_to_linear(c: float) -> float:
+    c = max(0.0, min(1.0, float(c)))
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _parse_color_linear(color: str | Sequence[float]) -> tuple[float, float, float]:
+    """Convert `#rrggbb` or sRGB `(r, g, b)` (in `[0, 1]` or `[0, 255]`) to linear RGB."""
+    if isinstance(color, str):
+        s = color.strip().lstrip("#")
+        if len(s) == 3:
+            s = "".join(ch * 2 for ch in s)
+        if len(s) < 6:
+            raise ValueError(f"invalid hex color `{color}`")
+        r = int(s[0:2], 16) / 255.0
+        g = int(s[2:4], 16) / 255.0
+        b = int(s[4:6], 16) / 255.0
+        return (_srgb_to_linear(r), _srgb_to_linear(g), _srgb_to_linear(b))
+    vals = [float(x) for x in color[:3]]
+    if any(v > 1.0 for v in vals):
+        vals = [v / 255.0 for v in vals]
+    return (_srgb_to_linear(vals[0]), _srgb_to_linear(vals[1]), _srgb_to_linear(vals[2]))
+
+
+def _parse_rgb_u8(color: str | Sequence[float]) -> tuple[int, int, int]:
+    if isinstance(color, str):
+        s = color.strip().lstrip("#")
+        if len(s) == 3:
+            s = "".join(ch * 2 for ch in s)
+        if len(s) < 6:
+            raise ValueError(f"invalid hex color `{color}`")
+        return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+    vals = [float(x) for x in color[:3]]
+    if all(v <= 1.0 for v in vals):
+        return (
+            max(0, min(255, int(round(vals[0] * 255)))),
+            max(0, min(255, int(round(vals[1] * 255)))),
+            max(0, min(255, int(round(vals[2] * 255)))),
+        )
+    return (
+        max(0, min(255, int(round(vals[0])))),
+        max(0, min(255, int(round(vals[1])))),
+        max(0, min(255, int(round(vals[2])))),
+    )
+
+
+def _encode_png_rgb(arr_u8) -> bytes:
+    """Encode a `(H, W, 3)` uint8 numpy array (or PIL Image) into PNG bytes."""
+    if Image is None:
+        raise RuntimeError("Pillow (`PIL`) is required to encode embedded glTF PNG textures")
+    if isinstance(arr_u8, Image.Image):
+        img = arr_u8.convert("RGB")
+    else:
+        img = Image.fromarray(np.asarray(arr_u8, dtype=np.uint8), mode="RGB")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", compress_level=3)
+    return buf.getvalue()
+
+
+def tex_image(source: bytes | str | Path | object) -> bytes:
+    """Convert raw image bytes, a file path, PIL Image, or `(H,W,3)` uint8 array to PNG bytes."""
+    if isinstance(source, (bytes, bytearray)):
+        raw = bytes(source)
+        if raw[:8] == b"\x89PNG\r\n\x1a\n":
+            return raw
+        if Image is None:
+            raise RuntimeError("Pillow is required to transcode non-PNG image bytes")
+        with Image.open(io.BytesIO(raw)) as im:
+            return _encode_png_rgb(im)
+    if isinstance(source, (str, Path)):
+        p = Path(source)
+        raw = p.read_bytes()
+        if raw[:8] == b"\x89PNG\r\n\x1a\n":
+            return raw
+        if Image is None:
+            raise RuntimeError("Pillow is required to transcode non-PNG image files")
+        with Image.open(p) as im:
+            return _encode_png_rgb(im)
+    return _encode_png_rgb(source)
+
+
+def _require_numpy() -> None:
+    if np is None or Image is None:
+        raise RuntimeError("Procedural texture generators require `numpy` and `Pillow`")
+
+
+def tex_wood(
+    w: int = 256,
+    h: int = 256,
+    base: str | Sequence[float] = "#c99254",
+    grain: str | Sequence[float] = "#8f5b28",
+    planks: int = 8,
+    seed: int = 0,
+) -> bytes:
+    """Procedural PBR wood plank texture with longitudinal grain streaks & plank tone variation."""
+    _require_numpy()
+    rng = np.random.default_rng(seed)
+    c0 = np.array(_parse_rgb_u8(base), dtype=np.float32)
+    c1 = np.array(_parse_rgb_u8(grain), dtype=np.float32)
+    y = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+    x = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+    plank_idx = np.floor(x * max(1, planks)).astype(np.int32) % max(1, planks)
+    plank_tone = rng.uniform(0.86, 1.12, size=max(1, planks)).astype(np.float32)[plank_idx]
+    plank_phase = rng.uniform(0.0, 6.283, size=max(1, planks)).astype(np.float32)[plank_idx]
+    ring = np.sin((x * max(1, planks) * 9.0 + np.sin(y * 7.5 + plank_phase) * 0.55) * math.pi)
+    fine = np.sin((x * max(1, planks) * 34.0 + y * 2.0 + plank_phase) * math.pi) * 0.25
+    t = np.clip(0.5 + 0.35 * ring + fine, 0.0, 1.0)
+    rgb = (c0 * (1.0 - t[..., None]) + c1 * t[..., None]) * plank_tone[..., None]
+    # Crisp dark plank seams
+    seam_x = (x[0] * max(1, planks)) % 1.0
+    seam = (seam_x < 0.025) | (seam_x > 0.975)
+    rgb[:, seam] *= 0.42
+    # Cross joints staggered per plank
+    joint_y = (y * 2.0 + (plank_idx % 2) * 0.5) % 1.0
+    rgb[joint_y < 0.012] *= 0.50
+    return _encode_png_rgb(np.clip(rgb, 0, 255).astype(np.uint8))
+
+
+def tex_concrete(
+    w: int = 256,
+    h: int = 256,
+    base: str | Sequence[float] = "#7d828c",
+    speck: float = 0.14,
+    tiles: int = 0,
+    seed: int = 0,
+) -> bytes:
+    """Procedural concrete / asphalt / stone texture with multi-scale grain and optional joints."""
+    _require_numpy()
+    rng = np.random.default_rng(seed)
+    c0 = np.array(_parse_rgb_u8(base), dtype=np.float32)
+    fine = rng.normal(0.0, speck, size=(h, w, 1)).astype(np.float32)
+    coarse_small = rng.normal(0.0, speck * 0.7, size=(max(4, h // 8), max(4, w // 8))).astype(
+        np.float32
+    )
+    coarse_img = Image.fromarray(
+        np.clip((coarse_small + 0.5) * 255.0, 0, 255).astype(np.uint8), mode="L"
+    ).resize((w, h), Image.BILINEAR)
+    coarse = (np.asarray(coarse_img, dtype=np.float32) / 255.0 - 0.5)[..., None]
+    rgb = c0 * (1.0 + fine + coarse)
+    if tiles > 0:
+        y = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+        x = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+        gx = (x * tiles) % 1.0
+        gy = (y * tiles) % 1.0
+        rgb[(gx < 0.02) | (gy < 0.02)] *= 0.65
+    return _encode_png_rgb(np.clip(rgb, 0, 255).astype(np.uint8))
+
+
+def tex_checker(
+    w: int = 256,
+    h: int = 256,
+    a: str | Sequence[float] = "#e8eaf0",
+    b: str | Sequence[float] = "#2c3140",
+    cells: int = 8,
+) -> bytes:
+    """Crisp procedural checkerboard texture."""
+    _require_numpy()
+    ca = np.array(_parse_rgb_u8(a), dtype=np.uint8)
+    cb = np.array(_parse_rgb_u8(b), dtype=np.uint8)
+    yi = (np.arange(h) * cells // h)[:, None]
+    xi = (np.arange(w) * cells // w)[None, :]
+    mask = ((xi + yi) & 1) == 0
+    rgb = np.where(mask[..., None], ca, cb)
+    return _encode_png_rgb(rgb)
+
+
+def tex_stripes(
+    w: int = 256,
+    h: int = 256,
+    a: str | Sequence[float] = "#202838",
+    b: str | Sequence[float] = "#e84868",
+    bands: int = 8,
+    vertical: bool = False,
+) -> bytes:
+    """Procedural stripe texture (road markings, wallpapers, awnings, banners)."""
+    _require_numpy()
+    ca = np.array(_parse_rgb_u8(a), dtype=np.uint8)
+    cb = np.array(_parse_rgb_u8(b), dtype=np.uint8)
+    if vertical:
+        idx = (np.arange(w) * bands // w)[None, :]
+        mask = np.broadcast_to((idx & 1) == 0, (h, w))
+    else:
+        idx = (np.arange(h) * bands // h)[:, None]
+        mask = np.broadcast_to((idx & 1) == 0, (h, w))
+    rgb = np.where(mask[..., None], ca, cb)
+    return _encode_png_rgb(rgb)
+
+
+def tex_water(
+    w: int = 256,
+    h: int = 256,
+    deep: str | Sequence[float] = "#1b4568",
+    highlight: str | Sequence[float] = "#5ca0c8",
+    seed: int = 0,
+) -> bytes:
+    """Procedural rippling water texture for rivers, bays, and pools."""
+    _require_numpy()
+    rng = np.random.default_rng(seed)
+    c0 = np.array(_parse_rgb_u8(deep), dtype=np.float32)
+    c1 = np.array(_parse_rgb_u8(highlight), dtype=np.float32)
+    y = np.linspace(0.0, 2.0 * math.pi, h, dtype=np.float32)[:, None]
+    x = np.linspace(0.0, 2.0 * math.pi, w, dtype=np.float32)[None, :]
+    wave = (
+        0.45 * np.sin(y * 14.0 + np.sin(x * 3.0) * 1.4)
+        + 0.30 * np.sin(y * 23.0 - x * 4.0 + 1.1)
+        + 0.25 * np.sin(y * 37.0 + x * 7.0 + 2.3)
+    )
+    shimmer = np.clip(0.45 + 0.45 * wave + rng.normal(0.0, 0.04, size=(h, w)), 0.0, 1.0)
+    rgb = c0 * (1.0 - shimmer[..., None]) + c1 * shimmer[..., None]
+    return _encode_png_rgb(np.clip(rgb, 0, 255).astype(np.uint8))
+
+
+def tex_gradient(
+    w: int = 256,
+    h: int = 256,
+    top: str | Sequence[float] = "#4a8ce0",
+    bottom: str | Sequence[float] = "#e8f2fc",
+    horizon: str | Sequence[float] | None = None,
+) -> bytes:
+    """Vertical gradient texture (skies, walls, environment panoramas)."""
+    _require_numpy()
+    ct = np.array(_parse_rgb_u8(top), dtype=np.float32)
+    cb = np.array(_parse_rgb_u8(bottom), dtype=np.float32)
+    t = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None, None]
+    if horizon is None:
+        col = ct * (1.0 - t) + cb * t
+    else:
+        ch = np.array(_parse_rgb_u8(horizon), dtype=np.float32)
+        upper = ct * (1.0 - np.clip(t * 2.0, 0.0, 1.0)) + ch * np.clip(t * 2.0, 0.0, 1.0)
+        lower = ch * (1.0 - np.clip((t - 0.5) * 2.0, 0.0, 1.0)) + cb * np.clip(
+            (t - 0.5) * 2.0, 0.0, 1.0
+        )
+        col = np.where(t <= 0.5, upper, lower)
+    rgb = np.broadcast_to(col, (h, w, 3))
+    return _encode_png_rgb(np.clip(rgb, 0, 255).astype(np.uint8))
+
+
+@dataclass(frozen=True)
+class Material:
+    """glTF 2.0 PBR surface material."""
+
+    color: str | tuple[float, float, float] = "#d8dce6"
+    roughness: float = 0.55
+    metallic: float = 0.0
+    emissive: str | tuple[float, float, float] | None = None
+    emissive_strength: float = 1.0
+    texture: bytes | None = None
+    double_sided: bool = False
+    unlit: bool = False
+
+    def _key(self) -> tuple:
+        c = _parse_color_linear(self.color)
+        em = _parse_color_linear(self.emissive) if self.emissive is not None else None
+        tex_h = hashlib.sha256(self.texture).digest() if self.texture is not None else None
+        return (
+            tuple(round(v, 5) for v in c),
+            round(max(0.045, min(1.0, float(self.roughness))), 4),
+            round(max(0.0, min(1.0, float(self.metallic))), 4),
+            tuple(round(v, 5) for v in em) if em is not None else None,
+            round(max(0.0, float(self.emissive_strength)), 4),
+            tex_h,
+            bool(self.double_sided),
+            bool(self.unlit),
+        )
+
+
+def _euler_xyz_to_quat(rx_deg: float, ry_deg: float, rz_deg: float) -> tuple[float, float, float, float]:
+    """Euler XYZ degrees -> unit quaternion `(x, y, z, w)` matching glTF node rotation."""
+    hx = math.radians(rx_deg) * 0.5
+    hy = math.radians(ry_deg) * 0.5
+    hz = math.radians(rz_deg) * 0.5
+    cx, sx = math.cos(hx), math.sin(hx)
+    cy, sy = math.cos(hy), math.sin(hy)
+    cz, sz = math.cos(hz), math.sin(hz)
+    # q = qz * qy * qx
+    x = sx * cy * cz - cx * sy * sz
+    y = cx * sy * cz + sx * cy * sz
+    z = cx * cy * sz - sx * sy * cz
+    w = cx * cy * cz + sx * sy * sz
+    return (x, y, z, w)
+
+
+def _normalize3(v: Vec3) -> Vec3:
+    l = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if l < 1e-12:
+        return (0.0, 1.0, 0.0)
+    return (v[0] / l, v[1] / l, v[2] / l)
+
+
+def _cross3(a: Vec3, b: Vec3) -> Vec3:
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def _sub3(a: Vec3, b: Vec3) -> Vec3:
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _add3(a: Vec3, b: Vec3) -> Vec3:
+    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
+
+
+def _scale3(a: Vec3, s: float) -> Vec3:
+    return (a[0] * s, a[1] * s, a[2] * s)
+
+
+def _compute_vertex_normals(
+    positions: Sequence[Vec3], indices: Sequence[int]
+) -> list[Vec3]:
+    acc = [[0.0, 0.0, 0.0] for _ in range(len(positions))]
+    for i in range(0, len(indices) - 2, 3):
+        i0, i1, i2 = indices[i], indices[i + 1], indices[i + 2]
+        p0, p1, p2 = positions[i0], positions[i1], positions[i2]
+        n = _cross3(_sub3(p1, p0), _sub3(p2, p0))
+        for idx in (i0, i1, i2):
+            acc[idx][0] += n[0]
+            acc[idx][1] += n[1]
+            acc[idx][2] += n[2]
+    return [_normalize3((a[0], a[1], a[2])) for a in acc]
+
+
+class _BinBuilder:
+    """Append-only 4-byte-aligned glTF binary buffer builder."""
+
+    def __init__(self) -> None:
+        self.buf = bytearray()
+        self.views: list[dict] = []
+        self.accessors: list[dict] = []
+
+    def _align4(self) -> None:
+        rem = len(self.buf) & 3
+        if rem:
+            self.buf.extend(b"\x00" * (4 - rem))
+
+    def push_bytes(self, data: bytes, target: int | None = None) -> int:
+        self._align4()
+        offset = len(self.buf)
+        self.buf.extend(data)
+        self._align4()
+        view: dict = {"buffer": 0, "byteOffset": offset, "byteLength": len(data)}
+        if target is not None:
+            view["target"] = target
+        self.views.append(view)
+        return len(self.views) - 1
+
+    def push_f32_vec(
+        self,
+        values: Sequence[Sequence[float]] | Sequence[float],
+        arity: int,
+        with_bounds: bool = False,
+        target: int | None = None,
+    ) -> int:
+        if arity == 1:
+            flat = [float(v) for v in values]  # type: ignore[arg-type]
+            count = len(flat)
+        else:
+            flat = []
+            count = len(values)
+            for row in values:  # type: ignore[union-attr]
+                for c in range(arity):
+                    flat.append(float(row[c]))  # type: ignore[index]
+        raw = struct.pack(f"<{len(flat)}f", *flat) if flat else b""
+        bv = self.push_bytes(raw, target=target)
+        type_name = {1: "SCALAR", 2: "VEC2", 3: "VEC3", 4: "VEC4"}[arity]
+        acc: dict = {
+            "bufferView": bv,
+            "componentType": 5126,
+            "count": count,
+            "type": type_name,
+        }
+        if with_bounds and count > 0:
+            if arity == 1:
+                acc["min"] = [min(flat)]
+                acc["max"] = [max(flat)]
+            else:
+                mins = [min(flat[c::arity]) for c in range(arity)]
+                maxs = [max(flat[c::arity]) for c in range(arity)]
+                acc["min"] = mins
+                acc["max"] = maxs
+        self.accessors.append(acc)
+        return len(self.accessors) - 1
+
+    def push_indices(self, indices: Sequence[int]) -> int:
+        count = len(indices)
+        min_idx = min(indices) if count > 0 else 0
+        max_idx = max(indices) if count > 0 else 0
+        # glTF 2.0 §3.7.2.1 reserves 65535 (`0xFFFF`) for primitive restart in UNSIGNED_SHORT.
+        if max_idx < 65535:
+            raw = struct.pack(f"<{count}H", *indices) if count else b""
+            comp = 5123
+        else:
+            raw = struct.pack(f"<{count}I", *indices) if count else b""
+            comp = 5125
+        bv = self.push_bytes(raw, target=34963)
+        self.accessors.append(
+            {
+                "bufferView": bv,
+                "componentType": comp,
+                "count": count,
+                "type": "SCALAR",
+                "min": [min_idx],
+                "max": [max_idx],
+            }
+        )
+        return len(self.accessors) - 1
+
+
+def _coerce_material(
+    mat: Material | str | tuple[float, float, float] | None,
+    double_sided: bool | None = None,
+) -> Material:
+    if mat is None:
+        return Material(double_sided=bool(double_sided)) if double_sided is not None else Material()
+    if isinstance(mat, Material):
+        if double_sided is not None and mat.double_sided != double_sided:
+            return Material(
+                color=mat.color,
+                roughness=mat.roughness,
+                metallic=mat.metallic,
+                emissive=mat.emissive,
+                emissive_strength=mat.emissive_strength,
+                texture=mat.texture,
+                double_sided=double_sided,
+                unlit=mat.unlit,
+            )
+        return mat
+    return Material(color=mat, double_sided=bool(double_sided) if double_sided is not None else False)
+
+
+def _coerce_scale(scale: float | Sequence[float]) -> Vec3:
+    if isinstance(scale, (int, float)):
+        s = float(scale)
+        return (s, s, s)
+    return (float(scale[0]), float(scale[1]), float(scale[2]))
+
+
+class Scene3D:
+    """Declarative pure-Python 3D scene graph that compiles to binary glTF 2.0 (`.glb`).
+
+    Coordinate system follows glTF 2.0 standard: `+X` right, `+Y` up, `+Z` toward viewer.
+    """
+
+    def __init__(self, name: str = "scene") -> None:
+        self.name = name
+        self._bin = _BinBuilder()
+        self._nodes: list[dict] = []
+        self._root_nodes: list[int] = []
+        self._parent_stack: list[int] = []
+        self._meshes: list[dict] = []
+        self._materials: list[dict] = []
+        self._material_cache: dict[tuple, int] = {}
+        self._textures: list[dict] = []
+        self._images: list[dict] = []
+        self._image_cache: dict[bytes, int] = {}
+        self._animations: list[dict] = []
+        self._node_by_name: dict[str, int] = {}
+        self._extensions_used: set[str] = set()
+
+    def _register_texture(self, png_bytes: bytes) -> int:
+        digest = hashlib.sha256(png_bytes).digest()
+        if digest in self._image_cache:
+            return self._image_cache[digest]
+        bv = self._bin.push_bytes(png_bytes)
+        img_idx = len(self._images)
+        self._images.append({"bufferView": bv, "mimeType": "image/png"})
+        tex_idx = len(self._textures)
+        self._textures.append({"source": img_idx, "sampler": 0})
+        self._image_cache[digest] = tex_idx
+        return tex_idx
+
+    def _register_material(self, mat: Material) -> int:
+        key = mat._key()
+        if key in self._material_cache:
+            return self._material_cache[key]
+        r, g, b = _parse_color_linear(mat.color)
+        pbr: dict = {
+            "baseColorFactor": [r, g, b, 1.0],
+            "metallicFactor": max(0.0, min(1.0, float(mat.metallic))),
+            "roughnessFactor": max(0.045, min(1.0, float(mat.roughness))),
+        }
+        if mat.texture is not None:
+            tex_idx = self._register_texture(mat.texture)
+            pbr["baseColorTexture"] = {"index": tex_idx}
+        entry: dict = {
+            "pbrMetallicRoughness": pbr,
+            "doubleSided": bool(mat.double_sided),
+        }
+        exts: dict = {}
+        if mat.emissive is not None:
+            er, eg, eb = _parse_color_linear(mat.emissive)
+            entry["emissiveFactor"] = [er, eg, eb]
+            if mat.emissive_strength != 1.0:
+                exts["KHR_materials_emissive_strength"] = {
+                    "emissiveStrength": max(0.0, float(mat.emissive_strength))
+                }
+                self._extensions_used.add("KHR_materials_emissive_strength")
+        if mat.unlit:
+            exts["KHR_materials_unlit"] = {}
+            self._extensions_used.add("KHR_materials_unlit")
+        if exts:
+            entry["extensions"] = exts
+        idx = len(self._materials)
+        self._materials.append(entry)
+        self._material_cache[key] = idx
+        return idx
+
+    def _add_node(
+        self,
+        name: str | None = None,
+        pos: Vec3 = (0.0, 0.0, 0.0),
+        rot: Vec3 = (0.0, 0.0, 0.0),
+        scale: float | Vec3 = (1.0, 1.0, 1.0),
+        mesh_idx: int | None = None,
+    ) -> int:
+        node: dict = {}
+        if name:
+            node["name"] = name
+        if mesh_idx is not None:
+            node["mesh"] = mesh_idx
+        if any(abs(v) > 1e-9 for v in pos):
+            node["translation"] = [float(pos[0]), float(pos[1]), float(pos[2])]
+        if any(abs(v) > 1e-9 for v in rot):
+            qx, qy, qz, qw = _euler_xyz_to_quat(rot[0], rot[1], rot[2])
+            node["rotation"] = [qx, qy, qz, qw]
+        sc = _coerce_scale(scale)
+        if any(abs(v - 1.0) > 1e-9 for v in sc):
+            node["scale"] = [sc[0], sc[1], sc[2]]
+        idx = len(self._nodes)
+        self._nodes.append(node)
+        if name:
+            self._node_by_name[name] = idx
+        if self._parent_stack:
+            parent = self._nodes[self._parent_stack[-1]]
+            parent.setdefault("children", []).append(idx)
+        else:
+            self._root_nodes.append(idx)
+        return idx
+
+    @contextlib.contextmanager
+    def group(
+        self,
+        name: str | None = None,
+        pos: Vec3 = (0.0, 0.0, 0.0),
+        rot: Vec3 = (0.0, 0.0, 0.0),
+        scale: float | Vec3 = (1.0, 1.0, 1.0),
+    ):
+        """Context manager grouping child geometry under a shared transform node."""
+        idx = self._add_node(name=name, pos=pos, rot=rot, scale=scale)
+        self._parent_stack.append(idx)
+        try:
+            yield idx
+        finally:
+            self._parent_stack.pop()
+
+    def mesh(
+        self,
+        positions: Sequence[Vec3],
+        indices: Sequence[int],
+        *,
+        normals: Sequence[Vec3] | None = None,
+        uvs: Sequence[tuple[float, float]] | None = None,
+        colors: Sequence[tuple[float, float, float]] | None = None,
+        mat: Material | str | tuple[float, float, float] | None = None,
+        pos: Vec3 = (0.0, 0.0, 0.0),
+        rot: Vec3 = (0.0, 0.0, 0.0),
+        scale: float | Vec3 = (1.0, 1.0, 1.0),
+        name: str | None = None,
+    ) -> int:
+        """Add an arbitrary indexed triangle mesh (right-handed CCW front faces)."""
+        if len(positions) == 0 or len(indices) == 0:
+            raise ValueError("mesh requires non-empty positions and indices")
+        if len(indices) % 3 != 0:
+            raise ValueError(f"triangle mesh indices must be a multiple of 3, got {len(indices)}")
+        n_pos = len(positions)
+        if min(indices) < 0 or max(indices) >= n_pos:
+            raise ValueError(f"mesh indices out of range [0, {n_pos - 1}]")
+        if normals is not None and len(normals) != n_pos:
+            raise ValueError(f"normals length {len(normals)} != positions length {n_pos}")
+        if uvs is not None and len(uvs) != n_pos:
+            raise ValueError(f"uvs length {len(uvs)} != positions length {n_pos}")
+        if colors is not None and len(colors) != n_pos:
+            raise ValueError(f"colors length {len(colors)} != positions length {n_pos}")
+        material = _coerce_material(mat)
+        mat_idx = self._register_material(material)
+        nrm = normals if normals is not None else _compute_vertex_normals(positions, indices)
+        pos_acc = self._bin.push_f32_vec(positions, 3, with_bounds=True, target=34962)
+        nrm_acc = self._bin.push_f32_vec(nrm, 3, target=34962)
+        idx_acc = self._bin.push_indices(indices)
+        attrs: dict = {"POSITION": pos_acc, "NORMAL": nrm_acc}
+        if uvs is not None:
+            attrs["TEXCOORD_0"] = self._bin.push_f32_vec(uvs, 2, target=34962)
+        if colors is not None:
+            attrs["COLOR_0"] = self._bin.push_f32_vec(colors, 3, target=34962)
+        mesh_idx = len(self._meshes)
+        self._meshes.append({"primitives": [{"attributes": attrs, "indices": idx_acc, "material": mat_idx}]})
+        return self._add_node(name=name, pos=pos, rot=rot, scale=scale, mesh_idx=mesh_idx)
+
+    def box(
+        self,
+        size: Vec3 = (1.0, 1.0, 1.0),
+        *,
+        pos: Vec3 = (0.0, 0.0, 0.0),
+        rot: Vec3 = (0.0, 0.0, 0.0),
+        scale: float | Vec3 = (1.0, 1.0, 1.0),
+        mat: Material | str | tuple[float, float, float] | None = None,
+        uv_scale: tuple[float, float] = (1.0, 1.0),
+        name: str | None = None,
+    ) -> int:
+        """Closed outward-wound axis-aligned box with per-face normals and UVs."""
+        hx, hy, hz = size[0] * 0.5, size[1] * 0.5, size[2] * 0.5
+        us, vs = uv_scale
+        faces = [
+            # +Z front
+            ((-hx, hy, hz), (-hx, -hy, hz), (hx, -hy, hz), (hx, hy, hz), (0.0, 0.0, 1.0)),
+            # -Z back
+            ((hx, hy, -hz), (hx, -hy, -hz), (-hx, -hy, -hz), (-hx, hy, -hz), (0.0, 0.0, -1.0)),
+            # +X right
+            ((hx, hy, hz), (hx, -hy, hz), (hx, -hy, -hz), (hx, hy, -hz), (1.0, 0.0, 0.0)),
+            # -X left
+            ((-hx, hy, -hz), (-hx, -hy, -hz), (-hx, -hy, hz), (-hx, hy, hz), (-1.0, 0.0, 0.0)),
+            # +Y top
+            ((-hx, hy, -hz), (-hx, hy, hz), (hx, hy, hz), (hx, hy, -hz), (0.0, 1.0, 0.0)),
+            # -Y bottom
+            ((-hx, -hy, hz), (-hx, -hy, -hz), (hx, -hy, -hz), (hx, -hy, hz), (0.0, -1.0, 0.0)),
+        ]
+        positions: list[Vec3] = []
+        normals: list[Vec3] = []
+        uvs: list[tuple[float, float]] = []
+        indices: list[int] = []
+        for a, b, c, d, n in faces:
+            base = len(positions)
+            positions.extend((a, b, c, d))
+            normals.extend((n, n, n, n))
+            uvs.extend(((0.0, 0.0), (0.0, vs), (us, vs), (us, 0.0)))
+            indices.extend((base, base + 1, base + 2, base, base + 2, base + 3))
+        return self.mesh(
+            positions,
+            indices,
+            normals=normals,
+            uvs=uvs,
+            mat=_coerce_material(mat),
+            pos=pos,
+            rot=rot,
+            scale=scale,
+            name=name,
+        )
+
+    def beveled_box(
+        self,
+        size: Vec3 = (1.0, 1.0, 1.0),
+        bevel: float = 0.05,
+        *,
+        pos: Vec3 = (0.0, 0.0, 0.0),
+        rot: Vec3 = (0.0, 0.0, 0.0),
+        scale: float | Vec3 = (1.0, 1.0, 1.0),
+        mat: Material | str | tuple[float, float, float] | None = None,
+        name: str | None = None,
+    ) -> int:
+        """Box with chamfered edges that catch crisp GGX specular rim highlights."""
+        sx, sy, sz = abs(float(size[0])), abs(float(size[1])), abs(float(size[2]))
+        if sx < 1e-6 or sy < 1e-6 or sz < 1e-6:
+            raise ValueError(f"beveled_box requires positive extents, got {size}")
+        b = max(0.0, min(float(bevel), min(sx, sy, sz) * 0.45))
+        if b < 1e-5:
+            return self.box((sx, sy, sz), pos=pos, rot=rot, scale=scale, mat=mat, name=name)
+        hx, hy, hz = sx * 0.5, sy * 0.5, sz * 0.5
+        ix, iy, iz = hx - b, hy - b, hz - b
+        # Clean 3-band chamfer profile along Y, swept around an 8-corner octagon in XZ.
+        # Filter degenerate zero-area corner triangles cleanly so vertex normals never distort.
+        ring_y = [(-hy, 0.0), (-iy, 1.0), (iy, 1.0), (hy, 0.0)]
+        oct_pts = [
+            (ix, hz),
+            (hx, iz),
+            (hx, -iz),
+            (ix, -hz),
+            (-ix, -hz),
+            (-hx, -iz),
+            (-hx, iz),
+            (-ix, hz),
+        ]
+        oct_inner = [
+            (ix, iz),
+            (ix, iz),
+            (ix, -iz),
+            (ix, -iz),
+            (-ix, -iz),
+            (-ix, -iz),
+            (-ix, iz),
+            (-ix, iz),
+        ]
+        positions: list[Vec3] = []
+        uvs: list[tuple[float, float]] = []
+        indices: list[int] = []
+        n_ring = len(oct_pts)
+        # Bottom cap center (index 0)
+        positions.append((0.0, -hy, 0.0))
+        uvs.append((0.5, 0.5))
+        for ry_i, (yv, expand) in enumerate(ring_y):
+            v_coord = ry_i / (len(ring_y) - 1)
+            for k in range(n_ring):
+                ox, oz = oct_pts[k] if expand > 0.5 else oct_inner[k]
+                positions.append((ox, yv, oz))
+                uvs.append((k / n_ring, v_coord))
+        # Top cap center
+        top_center = len(positions)
+        positions.append((0.0, hy, 0.0))
+        uvs.append((0.5, 0.5))
+
+        def _push_tri(i0: int, i1: int, i2: int) -> None:
+            p0, p1, p2 = positions[i0], positions[i1], positions[i2]
+            cr = _cross3(_sub3(p1, p0), _sub3(p2, p0))
+            if cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2] > 1e-18:
+                indices.extend((i0, i1, i2))
+
+        # Bottom fan (outward -Y)
+        r0 = 1
+        for k in range(n_ring):
+            kn = (k + 1) % n_ring
+            _push_tri(0, r0 + kn, r0 + k)
+        # Side & chamfer bands (outward radial)
+        for ry_i in range(len(ring_y) - 1):
+            a = 1 + ry_i * n_ring
+            c = a + n_ring
+            for k in range(n_ring):
+                kn = (k + 1) % n_ring
+                _push_tri(a + k, c + kn, c + k)
+                _push_tri(a + k, a + kn, c + kn)
+        # Top fan (outward +Y)
+        rt = 1 + (len(ring_y) - 1) * n_ring
+        for k in range(n_ring):
+            kn = (k + 1) % n_ring
+            _push_tri(top_center, rt + k, rt + kn)
+        return self.mesh(
+            positions,
+            indices,
+            uvs=uvs,
+            mat=_coerce_material(mat),
+            pos=pos,
+            rot=rot,
+            scale=scale,
+            name=name,
+        )
+
+    def plane(
+        self,
+        width: float = 4.0,
+        depth: float = 4.0,
+        *,
+        subdivs: tuple[int, int] = (1, 1),
+        pos: Vec3 = (0.0, 0.0, 0.0),
+        rot: Vec3 = (0.0, 0.0, 0.0),
+        scale: float | Vec3 = (1.0, 1.0, 1.0),
+        mat: Material | str | tuple[float, float, float] | None = None,
+        uv_scale: tuple[float, float] = (1.0, 1.0),
+        name: str | None = None,
+    ) -> int:
+        """Horizontal XZ surface facing `+Y` (floor, ground, lane, road, water)."""
+        nx, nz = max(1, int(subdivs[0])), max(1, int(subdivs[1]))
+        us, vs = uv_scale
+        positions: list[Vec3] = []
+        normals: list[Vec3] = []
+        uvs: list[tuple[float, float]] = []
+        indices: list[int] = []
+        for iz in range(nz + 1):
+            fz = iz / nz
+            z = (fz - 0.5) * depth
+            for ix in range(nx + 1):
+                fx = ix / nx
+                x = (fx - 0.5) * width
+                positions.append((x, 0.0, z))
+                normals.append((0.0, 1.0, 0.0))
+                uvs.append((fx * us, fz * vs))
+        row = nx + 1
+        for iz in range(nz):
+            for ix in range(nx):
+                a = iz * row + ix
+                b = a + 1
+                c = a + row
+                d = c + 1
+                # Outward +Y (CCW viewed from +Y)
+                indices.extend((a, c, d, a, d, b))
+        return self.mesh(
+            positions,
+            indices,
+            normals=normals,
+            uvs=uvs,
+            mat=_coerce_material(mat, double_sided=True),
+            pos=pos,
+            rot=rot,
+            scale=scale,
+            name=name,
+        )
+
+    def quad(
+        self,
+        width: float = 1.0,
+        height: float = 1.0,
+        *,
+        pos: Vec3 = (0.0, 0.0, 0.0),
+        rot: Vec3 = (0.0, 0.0, 0.0),
+        scale: float | Vec3 = (1.0, 1.0, 1.0),
+        mat: Material | str | tuple[float, float, float] | None = None,
+        uv_scale: tuple[float, float] = (1.0, 1.0),
+        name: str | None = None,
+    ) -> int:
+        """Vertical XY quad facing `+Z` (wall, screen, poster, backdrop)."""
+        hx, hy = width * 0.5, height * 0.5
+        us, vs = uv_scale
+        positions = [(-hx, hy, 0.0), (-hx, -hy, 0.0), (hx, -hy, 0.0), (hx, hy, 0.0)]
+        normals = [(0.0, 0.0, 1.0)] * 4
+        uvs = [(0.0, 0.0), (0.0, vs), (us, vs), (us, 0.0)]
+        indices = [0, 1, 2, 0, 2, 3]
+        return self.mesh(
+            positions,
+            indices,
+            normals=normals,
+            uvs=uvs,
+            mat=_coerce_material(mat, double_sided=True),
+            pos=pos,
+            rot=rot,
+            scale=scale,
+            name=name,
+        )
+
+    def sphere(
+        self,
+        radius: float = 0.5,
+        *,
+        rings: int = 16,
+        segments: int = 24,
+        pos: Vec3 = (0.0, 0.0, 0.0),
+        rot: Vec3 = (0.0, 0.0, 0.0),
+        scale: float | Vec3 = (1.0, 1.0, 1.0),
+        mat: Material | str | tuple[float, float, float] | None = None,
+        name: str | None = None,
+    ) -> int:
+        """Smooth UV sphere with outward analytical normals."""
+        rings = max(4, rings)
+        segments = max(6, segments)
+        positions: list[Vec3] = []
+        normals: list[Vec3] = []
+        uvs: list[tuple[float, float]] = []
+        indices: list[int] = []
+        for r in range(rings + 1):
+            v = r / rings
+            phi = v * math.pi
+            sp, cp = math.sin(phi), math.cos(phi)
+            for s in range(segments + 1):
+                u = s / segments
+                theta = u * math.tau
+                nx = sp * math.sin(theta)
+                ny = cp
+                nz = sp * math.cos(theta)
+                positions.append((nx * radius, ny * radius, nz * radius))
+                normals.append((nx, ny, nz))
+                uvs.append((u, v))
+        row = segments + 1
+        for r in range(rings):
+            for s in range(segments):
+                a = r * row + s
+                b = a + 1
+                c = a + row
+                d = c + 1
+                if r > 0:
+                    indices.extend((a, c, b))
+                if r < rings - 1:
+                    indices.extend((b, c, d))
+        return self.mesh(
+            positions,
+            indices,
+            normals=normals,
+            uvs=uvs,
+            mat=_coerce_material(mat),
+            pos=pos,
+            rot=rot,
+            scale=scale,
+            name=name,
+        )
+
+    def cylinder(
+        self,
+        radius: float = 0.5,
+        height: float = 1.0,
+        *,
+        radius_top: float | None = None,
+        segments: int = 24,
+        capped: bool = True,
+        pos: Vec3 = (0.0, 0.0, 0.0),
+        rot: Vec3 = (0.0, 0.0, 0.0),
+        scale: float | Vec3 = (1.0, 1.0, 1.0),
+        mat: Material | str | tuple[float, float, float] | None = None,
+        name: str | None = None,
+    ) -> int:
+        """Cylinder / frustum along Y with smooth side normals and flat caps."""
+        rb = float(radius)
+        rt = rb if radius_top is None else float(radius_top)
+        hy = height * 0.5
+        segs = max(6, segments)
+        slope = (rb - rt) / max(height, 1e-6)
+        positions: list[Vec3] = []
+        normals: list[Vec3] = []
+        uvs: list[tuple[float, float]] = []
+        indices: list[int] = []
+        for s in range(segs + 1):
+            u = s / segs
+            th = u * math.tau
+            sx, cz = math.sin(th), math.cos(th)
+            n = _normalize3((sx, slope, cz))
+            positions.append((sx * rt, hy, cz * rt))
+            normals.append(n)
+            uvs.append((u, 0.0))
+            positions.append((sx * rb, -hy, cz * rb))
+            normals.append(n)
+            uvs.append((u, 1.0))
+        for s in range(segs):
+            a = s * 2
+            b = a + 1
+            c = a + 2
+            d = a + 3
+            indices.extend((a, b, d, a, d, c))
+        if capped:
+            if rt > 1e-6:
+                tc = len(positions)
+                positions.append((0.0, hy, 0.0))
+                normals.append((0.0, 1.0, 0.0))
+                uvs.append((0.5, 0.5))
+                ring_start = len(positions)
+                for s in range(segs):
+                    th = (s / segs) * math.tau
+                    sx, cz = math.sin(th), math.cos(th)
+                    positions.append((sx * rt, hy, cz * rt))
+                    normals.append((0.0, 1.0, 0.0))
+                    uvs.append((0.5 + 0.5 * sx, 0.5 + 0.5 * cz))
+                for s in range(segs):
+                    indices.extend((tc, ring_start + s, ring_start + (s + 1) % segs))
+            if rb > 1e-6:
+                bc = len(positions)
+                positions.append((0.0, -hy, 0.0))
+                normals.append((0.0, -1.0, 0.0))
+                uvs.append((0.5, 0.5))
+                ring_start = len(positions)
+                for s in range(segs):
+                    th = (s / segs) * math.tau
+                    sx, cz = math.sin(th), math.cos(th)
+                    positions.append((sx * rb, -hy, cz * rb))
+                    normals.append((0.0, -1.0, 0.0))
+                    uvs.append((0.5 + 0.5 * sx, 0.5 + 0.5 * cz))
+                for s in range(segs):
+                    indices.extend((bc, ring_start + (s + 1) % segs, ring_start + s))
+        return self.mesh(
+            positions,
+            indices,
+            normals=normals,
+            uvs=uvs,
+            mat=_coerce_material(mat),
+            pos=pos,
+            rot=rot,
+            scale=scale,
+            name=name,
+        )
+
+    def cone(
+        self,
+        radius: float = 0.5,
+        height: float = 1.0,
+        *,
+        segments: int = 24,
+        pos: Vec3 = (0.0, 0.0, 0.0),
+        rot: Vec3 = (0.0, 0.0, 0.0),
+        scale: float | Vec3 = (1.0, 1.0, 1.0),
+        mat: Material | str | tuple[float, float, float] | None = None,
+        name: str | None = None,
+    ) -> int:
+        return self.cylinder(
+            radius=radius,
+            height=height,
+            radius_top=0.0,
+            segments=segments,
+            capped=True,
+            pos=pos,
+            rot=rot,
+            scale=scale,
+            mat=mat,
+            name=name,
+        )
+
+    def torus(
+        self,
+        major: float = 0.5,
+        minor: float = 0.15,
+        *,
+        major_segs: int = 28,
+        minor_segs: int = 14,
+        pos: Vec3 = (0.0, 0.0, 0.0),
+        rot: Vec3 = (0.0, 0.0, 0.0),
+        scale: float | Vec3 = (1.0, 1.0, 1.0),
+        mat: Material | str | tuple[float, float, float] | None = None,
+        name: str | None = None,
+    ) -> int:
+        """Torus lying in the XZ plane (around Y axis)."""
+        major_segs = max(3, int(major_segs))
+        minor_segs = max(3, int(minor_segs))
+        positions: list[Vec3] = []
+        normals: list[Vec3] = []
+        uvs: list[tuple[float, float]] = []
+        indices: list[int] = []
+        for i in range(major_segs + 1):
+            u = i / major_segs
+            phi = u * math.tau
+            cp, sp = math.cos(phi), math.sin(phi)
+            for j in range(minor_segs + 1):
+                v = j / minor_segs
+                th = v * math.tau
+                ct, st = math.cos(th), math.sin(th)
+                r = major + minor * ct
+                positions.append((r * cp, minor * st, r * sp))
+                normals.append((ct * cp, st, ct * sp))
+                uvs.append((u, v))
+        row = minor_segs + 1
+        for i in range(major_segs):
+            for j in range(minor_segs):
+                a = i * row + j
+                b = a + 1
+                c = a + row
+                d = c + 1
+                indices.extend((a, b, d, a, d, c))
+        return self.mesh(
+            positions,
+            indices,
+            normals=normals,
+            uvs=uvs,
+            mat=_coerce_material(mat),
+            pos=pos,
+            rot=rot,
+            scale=scale,
+            name=name,
+        )
+
+    def lathe(
+        self,
+        profile_ry: Sequence[tuple[float, float]],
+        *,
+        segments: int = 24,
+        pos: Vec3 = (0.0, 0.0, 0.0),
+        rot: Vec3 = (0.0, 0.0, 0.0),
+        scale: float | Vec3 = (1.0, 1.0, 1.0),
+        mat: Material | str | tuple[float, float, float] | None = None,
+        name: str | None = None,
+    ) -> int:
+        """Revolve a 2D `(radius, y)` profile (bottom-to-top) around the Y axis (bowling pins, lamps, vases)."""
+        if len(profile_ry) < 2:
+            raise ValueError("lathe profile requires at least 2 (radius, y) points")
+        segs = max(6, segments)
+        positions: list[Vec3] = []
+        uvs: list[tuple[float, float]] = []
+        indices: list[int] = []
+        n_p = len(profile_ry)
+        for j, (r, y) in enumerate(profile_ry):
+            v = j / (n_p - 1)
+            r = max(1e-5, float(r))
+            for i in range(segs + 1):
+                u = i / segs
+                th = u * math.tau
+                positions.append((r * math.sin(th), float(y), r * math.cos(th)))
+                uvs.append((u, 1.0 - v))
+        row = segs + 1
+        for j in range(n_p - 1):
+            for i in range(segs):
+                a = j * row + i
+                b = a + 1
+                c = a + row
+                d = c + 1
+                indices.extend((a, b, d, a, d, c))
+        return self.mesh(
+            positions,
+            indices,
+            uvs=uvs,
+            mat=_coerce_material(mat),
+            pos=pos,
+            rot=rot,
+            scale=scale,
+            name=name,
+        )
+
+    def tube(
+        self,
+        points: Sequence[Vec3],
+        radius: float | Sequence[float] = 0.04,
+        *,
+        segments: int = 10,
+        capped: bool = True,
+        mat: Material | str | tuple[float, float, float] | None = None,
+        name: str | None = None,
+    ) -> int:
+        """Sweep a circular tube along a 3D polyline using minimal-rotation Bishop frames."""
+        if len(points) < 2:
+            raise ValueError("tube requires at least 2 points")
+        if isinstance(radius, (int, float)):
+            radii = [float(radius)] * len(points)
+        else:
+            radii = [float(r) for r in radius]
+            if len(radii) != len(points):
+                raise ValueError(
+                    f"tube radius sequence length {len(radii)} != points length {len(points)}"
+                )
+        segs = max(4, int(segments))
+        tangents: list[Vec3] = []
+        for i in range(len(points)):
+            if i == 0:
+                t = _normalize3(_sub3(points[1], points[0]))
+            elif i == len(points) - 1:
+                t = _normalize3(_sub3(points[-1], points[-2]))
+            else:
+                t = _normalize3(_sub3(points[i + 1], points[i - 1]))
+            tangents.append(t)
+        # Initial normal orthogonal to tangents[0]
+        ref = (0.0, 1.0, 0.0) if abs(tangents[0][1]) < 0.9 else (1.0, 0.0, 0.0)
+        u_vec = _normalize3(_cross3(ref, tangents[0]))
+        v_vec = _normalize3(_cross3(tangents[0], u_vec))
+        positions: list[Vec3] = []
+        normals: list[Vec3] = []
+        uvs: list[tuple[float, float]] = []
+        indices: list[int] = []
+        for i, (pt, t, rad) in enumerate(zip(points, tangents, radii)):
+            if i > 0:
+                # Minimal-rotation Bishop parallel transport via Rodrigues rotation (never collapses
+                # even when `t` swings onto the previous `u_vec` axis).
+                t_prev = tangents[i - 1]
+                axis = _cross3(t_prev, t)
+                sin_a = math.sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2])
+                cos_a = max(-1.0, min(1.0, t_prev[0] * t[0] + t_prev[1] * t[1] + t_prev[2] * t[2]))
+                if sin_a > 1e-8:
+                    k_ax = (axis[0] / sin_a, axis[1] / sin_a, axis[2] / sin_a)
+                    k_dot_u = k_ax[0] * u_vec[0] + k_ax[1] * u_vec[1] + k_ax[2] * u_vec[2]
+                    k_x_u = _cross3(k_ax, u_vec)
+                    u_rot = (
+                        u_vec[0] * cos_a + k_x_u[0] * sin_a + k_ax[0] * k_dot_u * (1.0 - cos_a),
+                        u_vec[1] * cos_a + k_x_u[1] * sin_a + k_ax[1] * k_dot_u * (1.0 - cos_a),
+                        u_vec[2] * cos_a + k_x_u[2] * sin_a + k_ax[2] * k_dot_u * (1.0 - cos_a),
+                    )
+                    proj = u_rot[0] * t[0] + u_rot[1] * t[1] + u_rot[2] * t[2]
+                    u_vec = _normalize3(_sub3(u_rot, _scale3(t, proj)))
+                elif cos_a < 0.0:
+                    # 180-degree reversal: flip `u_vec` smoothly around an orthogonal axis.
+                    u_vec = _scale3(u_vec, -1.0)
+                v_vec = _normalize3(_cross3(t, u_vec))
+            v_coord = i / (len(points) - 1)
+            for s in range(segs + 1):
+                u_coord = s / segs
+                th = u_coord * math.tau
+                ct, st = math.cos(th), math.sin(th)
+                n = _normalize3(_add3(_scale3(u_vec, ct), _scale3(v_vec, st)))
+                positions.append(_add3(pt, _scale3(n, rad)))
+                normals.append(n)
+                uvs.append((u_coord, v_coord))
+        row = segs + 1
+        for i in range(len(points) - 1):
+            for s in range(segs):
+                a = i * row + s
+                b = a + 1
+                c = a + row
+                d = c + 1
+                indices.extend((a, b, d, a, d, c))
+        if capped:
+            # Separate flat-normal cap vertices so end-caps don't inherit radial side normals.
+            n0 = _scale3(tangents[0], -1.0)
+            c0 = len(positions)
+            positions.append(points[0])
+            normals.append(n0)
+            uvs.append((0.5, 0.5))
+            ring0 = len(positions)
+            for s in range(segs):
+                positions.append(positions[s])
+                normals.append(n0)
+                uvs.append((0.5, 0.5))
+            for s in range(segs):
+                indices.extend((c0, ring0 + (s + 1) % segs, ring0 + s))
+
+            n1 = tangents[-1]
+            c1 = len(positions)
+            base = (len(points) - 1) * row
+            positions.append(points[-1])
+            normals.append(n1)
+            uvs.append((0.5, 0.5))
+            ring1 = len(positions)
+            for s in range(segs):
+                positions.append(positions[base + s])
+                normals.append(n1)
+                uvs.append((0.5, 0.5))
+            for s in range(segs):
+                indices.extend((c1, ring1 + s, ring1 + (s + 1) % segs))
+        return self.mesh(positions, indices, normals=normals, uvs=uvs, mat=_coerce_material(mat), name=name)
+
+    def strut(
+        self,
+        p0: Vec3,
+        p1: Vec3,
+        radius: float = 0.04,
+        *,
+        segments: int = 8,
+        mat: Material | str | tuple[float, float, float] | None = None,
+        name: str | None = None,
+    ) -> int:
+        """Structural beam/bar connecting `p0` to `p1` (trusses, cables, legs, handrails)."""
+        return self.tube([p0, p1], radius=radius, segments=segments, capped=True, mat=mat, name=name)
+
+    def truss_span(
+        self,
+        start: Vec3,
+        end: Vec3,
+        height: float = 1.0,
+        width: float = 0.8,
+        bays: int = 8,
+        bar_radius: float = 0.045,
+        *,
+        mat: Material | str | tuple[float, float, float] | None = None,
+        name: str | None = None,
+    ) -> int:
+        """Build a 3D Warren/Pratt steel bridge truss span in a single grouped node."""
+        dx, dy, dz = _sub3(end, start)
+        span = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if span < 1e-6:
+            raise ValueError("truss_span requires distinct `start` and `end` points")
+        fwd = (dx / span, dy / span, dz / span)
+        ref_up = (0.0, 1.0, 0.0) if abs(fwd[1]) < 0.99 else (0.0, 0.0, 1.0)
+        side = _normalize3(_cross3(fwd, ref_up))
+        up = _normalize3(_cross3(side, fwd))
+        hw = width * 0.5
+        bays = max(1, bays)
+        with self.group(name=name or "truss_span") as gid:
+            for sgn in (-1.0, 1.0):
+                off = _scale3(side, sgn * hw)
+                b0 = _add3(start, off)
+                b1 = _add3(end, off)
+                t0 = _add3(b0, _scale3(up, height))
+                t1 = _add3(b1, _scale3(up, height))
+                # Top & bottom chords
+                self.strut(b0, b1, radius=bar_radius * 1.2, mat=mat)
+                self.strut(t0, t1, radius=bar_radius * 1.2, mat=mat)
+                for i in range(bays + 1):
+                    f = i / bays
+                    bp = _add3(b0, _scale3(fwd, span * f))
+                    tp = _add3(bp, _scale3(up, height))
+                    self.strut(bp, tp, radius=bar_radius, mat=mat)
+                    if i < bays:
+                        bp_n = _add3(b0, _scale3(fwd, span * (i + 1) / bays))
+                        tp_n = _add3(bp_n, _scale3(up, height))
+                        if i % 2 == 0:
+                            self.strut(bp, tp_n, radius=bar_radius * 0.85, mat=mat)
+                        else:
+                            self.strut(tp, bp_n, radius=bar_radius * 0.85, mat=mat)
+            # Cross-bracing deck & top struts
+            for i in range(bays + 1):
+                f = i / bays
+                mid_b = _add3(start, _scale3(fwd, span * f))
+                mid_t = _add3(mid_b, _scale3(up, height))
+                self.strut(
+                    _add3(mid_b, _scale3(side, -hw)),
+                    _add3(mid_b, _scale3(side, hw)),
+                    radius=bar_radius * 0.9,
+                    mat=mat,
+                )
+                self.strut(
+                    _add3(mid_t, _scale3(side, -hw)),
+                    _add3(mid_t, _scale3(side, hw)),
+                    radius=bar_radius * 0.8,
+                    mat=mat,
+                )
+        return gid
+
+    def animate_node(
+        self,
+        node: int | str,
+        times: Sequence[float],
+        *,
+        translations: Sequence[Vec3] | None = None,
+        rotations_deg: Sequence[Vec3] | None = None,
+        scales: Sequence[Vec3] | None = None,
+        name: str = "anim",
+    ) -> None:
+        """Add glTF keyframe animation channels on a node by index or name."""
+        if translations is None and rotations_deg is None and scales is None:
+            return
+        t_list = [float(t) for t in times]
+        if not t_list:
+            raise ValueError("animate_node requires non-empty `times`")
+        for label, seq in (
+            ("translations", translations),
+            ("rotations_deg", rotations_deg),
+            ("scales", scales),
+        ):
+            if seq is not None and len(seq) != len(t_list):
+                raise ValueError(f"animate_node `{label}` length {len(seq)} != times length {len(t_list)}")
+        node_idx = self._node_by_name[node] if isinstance(node, str) else int(node)
+        time_acc = self._bin.push_f32_vec(t_list, 1, with_bounds=True)
+        channels: list[dict] = []
+        samplers: list[dict] = []
+        if translations is not None:
+            out_acc = self._bin.push_f32_vec(translations, 3)
+            samplers.append({"input": time_acc, "output": out_acc, "interpolation": "LINEAR"})
+            channels.append({"sampler": len(samplers) - 1, "target": {"node": node_idx, "path": "translation"}})
+        if rotations_deg is not None:
+            quats = [_euler_xyz_to_quat(r[0], r[1], r[2]) for r in rotations_deg]
+            out_acc = self._bin.push_f32_vec(quats, 4)
+            samplers.append({"input": time_acc, "output": out_acc, "interpolation": "LINEAR"})
+            channels.append({"sampler": len(samplers) - 1, "target": {"node": node_idx, "path": "rotation"}})
+        if scales is not None:
+            out_acc = self._bin.push_f32_vec(scales, 3)
+            samplers.append({"input": time_acc, "output": out_acc, "interpolation": "LINEAR"})
+            channels.append({"sampler": len(samplers) - 1, "target": {"node": node_idx, "path": "scale"}})
+        if channels:
+            self._animations.append({"name": name, "channels": channels, "samplers": samplers})
+
+    def to_glb_bytes(self) -> bytes:
+        """Serialize the scene to a valid binary glTF 2.0 (`.glb`) byte buffer."""
+        scene_obj: dict = {"name": self.name}
+        if self._root_nodes:
+            scene_obj["nodes"] = list(self._root_nodes)
+        gltf: dict = {
+            "asset": {"version": "2.0", "generator": "industrial-kerf-python-sdk"},
+            "scene": 0,
+            "scenes": [scene_obj],
+        }
+        if self._nodes:
+            gltf["nodes"] = self._nodes
+        if self._meshes:
+            gltf["meshes"] = self._meshes
+        if self._materials:
+            gltf["materials"] = self._materials
+        if len(self._bin.buf) > 0:
+            gltf["buffers"] = [{"byteLength": len(self._bin.buf)}]
+        if self._bin.views:
+            gltf["bufferViews"] = self._bin.views
+        if self._bin.accessors:
+            gltf["accessors"] = self._bin.accessors
+        if self._textures:
+            gltf["textures"] = self._textures
+            gltf["images"] = self._images
+            gltf["samplers"] = [
+                {"magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497}
+            ]
+        if self._animations:
+            gltf["animations"] = self._animations
+        if self._extensions_used:
+            gltf["extensionsUsed"] = sorted(self._extensions_used)
+
+        json_bytes = json.dumps(gltf, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        while len(json_bytes) & 3:
+            json_bytes += b" "
+        if len(self._bin.buf) > 0:
+            bin_bytes = bytes(self._bin.buf)
+            while len(bin_bytes) & 3:
+                bin_bytes += b"\x00"
+            total_len = 12 + 8 + len(json_bytes) + 8 + len(bin_bytes)
+            header = struct.pack("<III", 0x46546C67, 2, total_len)
+            json_hdr = struct.pack("<II", len(json_bytes), 0x4E4F534A)
+            bin_hdr = struct.pack("<II", len(bin_bytes), 0x004E4942)
+            return header + json_hdr + json_bytes + bin_hdr + bin_bytes
+        total_len = 12 + 8 + len(json_bytes)
+        header = struct.pack("<III", 0x46546C67, 2, total_len)
+        json_hdr = struct.pack("<II", len(json_bytes), 0x4E4F534A)
+        return header + json_hdr + json_bytes
+
+    def save(self, path: str | Path) -> Path:
+        """Write binary `.glb` to disk and return the resolved `Path`."""
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(self.to_glb_bytes())
+        return p

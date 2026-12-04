@@ -23,7 +23,7 @@ mod print;
 mod snap;
 mod speech;
 
-pub use macros::{expand_script, expand_script_for};
+pub use macros::expand_script_for;
 pub use positions::sequence_position;
 pub use print::{print_op, print_ops};
 
@@ -60,6 +60,24 @@ pub fn apply_script(
     script: &str,
 ) -> Result<Applied, Vec<Diagnostic>> {
     apply_script_with(project, catalog, &NoFacts, script)
+}
+
+/// Run an already macro-expanded script with no analysis, skipping a second macro expansion pass.
+pub fn apply_script_expanded(
+    project: &Project,
+    catalog: &Catalog,
+    expanded: &str,
+) -> Result<Applied, Vec<Diagnostic>> {
+    let Lines { lines, snapped } = lines_expanded(project, catalog, &NoFacts, expanded)?;
+    let ops: Vec<Op> = lines.into_iter().flat_map(|(_, ops)| ops).collect();
+    let (project, report) =
+        apply(project, catalog, &ops).map_err(|rejected| rejected.diagnostics)?;
+    Ok(Applied {
+        project,
+        ops,
+        report,
+        snapped,
+    })
 }
 
 /// Run `script`, reading what analysis knows from `facts`.
@@ -99,7 +117,16 @@ pub(crate) fn lines_with(
     script: &str,
 ) -> Result<Lines, Vec<Diagnostic>> {
     let expanded = macros::expand_script_for(Some(project), script)?;
-    let lines = lex(&expanded)?;
+    lines_expanded(project, catalog, facts, &expanded)
+}
+
+fn lines_expanded(
+    project: &Project,
+    catalog: &Catalog,
+    facts: &dyn Facts,
+    expanded: &str,
+) -> Result<Lines, Vec<Diagnostic>> {
+    let lines = lex(expanded)?;
     let mut state = Script {
         project: project.clone(),
         catalog,

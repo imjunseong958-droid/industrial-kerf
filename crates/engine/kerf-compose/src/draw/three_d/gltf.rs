@@ -1343,10 +1343,12 @@ struct Placed {
 impl Placed {
     fn by(place: Affine3) -> Self {
         let axes = [place.x, place.y, place.z];
+        let det = dot3(cross3(place.x, place.y), place.z);
+        let sign = if det < 0.0 { -1.0 } else { 1.0 };
         let cofactor = |row: usize, column: usize| {
             let (r1, r2) = ((row + 1) % 3, (row + 2) % 3);
             let (c1, c2) = ((column + 1) % 3, (column + 2) % 3);
-            axes[c1][r1] * axes[c2][r2] - axes[c2][r1] * axes[c1][r2]
+            (axes[c1][r1] * axes[c2][r2] - axes[c2][r1] * axes[c1][r2]) * sign
         };
         Self {
             place,
@@ -1382,6 +1384,17 @@ pub(super) struct Part {
     pub texture: Option<(usize, [Wrap; 2])>,
     /// Whether its corners are given colors of their own.
     pub colored: bool,
+    /// Explicit glTF `pbrMetallicRoughness.metallicFactor`, if authored.
+    pub metallic: Option<f32>,
+    /// Explicit glTF `pbrMetallicRoughness.roughnessFactor`, if authored.
+    pub roughness: Option<f32>,
+    /// Explicit glTF `emissiveFactor` (scaled by `KHR_materials_emissive_strength`) in linear RGB,
+    /// when non-zero.
+    pub emissive: Option<[f32; 3]>,
+    /// Explicit glTF `doubleSided` (`Some(false)` enables back-face culling on closed surfaces).
+    pub double_sided: Option<bool>,
+    /// `true` when `extensions.KHR_materials_unlit` is present (1:1 unlit albedo / relief molds).
+    pub unlit: bool,
 }
 
 /// `inner`, and then `outer`.
@@ -1746,7 +1759,14 @@ impl File<'_> {
             4 => indices.as_chunks::<3>().0.to_vec(),
             5 => indices
                 .windows(3)
-                .map(|three| [three[0], three[1], three[2]])
+                .enumerate()
+                .map(|(i, three)| {
+                    if i & 1 == 1 {
+                        [three[0], three[2], three[1]]
+                    } else {
+                        [three[0], three[1], three[2]]
+                    }
+                })
                 .collect(),
             _ => indices
                 .windows(2)
@@ -1902,11 +1922,47 @@ impl File<'_> {
                 _ => [1.0; 3],
             }
         });
+        let metallic = material
+            .and_then(|m| m.pbr_metallic_roughness.metallic_factor)
+            .filter(|v| v.is_finite())
+            .map(|v| (v as f32).clamp(0.0, 1.0));
+        let roughness = material
+            .and_then(|m| m.pbr_metallic_roughness.roughness_factor)
+            .filter(|v| v.is_finite())
+            .map(|v| (v as f32).clamp(0.045, 1.0));
+        let emissive = material.and_then(|m| {
+            let [er, eg, eb, ..] = m.emissive_factor.as_deref()? else {
+                return None;
+            };
+            if !er.is_finite() || !eg.is_finite() || !eb.is_finite() {
+                return None;
+            }
+            let strength = m
+                .extensions
+                .khr_materials_emissive_strength
+                .emissive_strength
+                .filter(|s| s.is_finite() && *s >= 0.0)
+                .unwrap_or(1.0);
+            let rgb = [
+                (er * strength).max(0.0) as f32,
+                (eg * strength).max(0.0) as f32,
+                (eb * strength).max(0.0) as f32,
+            ];
+            (rgb.iter().all(|v| v.is_finite()) && (rgb[0] > 0.0 || rgb[1] > 0.0 || rgb[2] > 0.0))
+                .then_some(rgb)
+        });
+        let double_sided = material.and_then(|m| m.double_sided);
+        let unlit = material.is_some_and(|m| m.extensions.khr_materials_unlit.is_some());
         out.parts.push(Part {
             end: out.triangles.len(),
             color,
             texture: laid.map(|laid| (laid.texture, laid.wrap)),
             colored: colors.is_some(),
+            metallic,
+            roughness,
+            emissive,
+            double_sided,
+            unlit,
         });
         Ok(())
     }
@@ -2143,6 +2199,19 @@ pub(super) fn read(path: &Path) -> Result<Read, String> {
     }
     if out.triangles.is_empty() {
         return Err("it has no triangles".into());
+    }
+    // glTF 2.0 §3.7.4: unskinned nodes with negative-determinant transforms mirror geometry and
+    // reverse triangle winding; swap `(1, 2)` once here so outward CCW winding holds for culling.
+    let rest_places = out.rig.places(None);
+    for run in &out.rig.runs {
+        if run.skin.is_none() {
+            let p = rest_places[run.node];
+            if dot3(cross3(p.x, p.y), p.z) < 0.0 {
+                for tri in &mut out.triangles[run.triangles.0..run.triangles.1] {
+                    tri.swap(1, 2);
+                }
+            }
+        }
     }
     (out.points, out.normals) = out.posed(None);
     Ok(out)
@@ -2382,9 +2451,34 @@ mod json {
     pub(super) struct Material {
         #[serde(deserialize_with = "object_said")]
         pub pbr_metallic_roughness: MetallicRoughness,
+        #[serde(deserialize_with = "as_said")]
+        pub emissive_factor: Option<Vec<f64>>,
+        #[serde(deserialize_with = "as_said")]
+        pub double_sided: Option<bool>,
+        #[serde(deserialize_with = "object_said")]
+        pub extensions: MaterialExtensions,
     }
 
-    /// What a material says of its color.
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    pub(super) struct MaterialExtensions {
+        #[serde(rename = "KHR_materials_unlit")]
+        pub khr_materials_unlit: Option<IgnoredAny>,
+        #[serde(
+            rename = "KHR_materials_emissive_strength",
+            deserialize_with = "object_said"
+        )]
+        pub khr_materials_emissive_strength: EmissiveStrength,
+    }
+
+    #[derive(Default, Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    pub(super) struct EmissiveStrength {
+        #[serde(deserialize_with = "as_said")]
+        pub emissive_strength: Option<f64>,
+    }
+
+    /// What a material says of its surface albedo and metallic/roughness response.
     #[derive(Default, Deserialize)]
     #[serde(default, rename_all = "camelCase")]
     pub(super) struct MetallicRoughness {
@@ -2393,6 +2487,10 @@ mod json {
         pub base_color_factor: Option<Vec<f64>>,
         #[serde(deserialize_with = "object_said")]
         pub base_color_texture: TextureInfo,
+        #[serde(deserialize_with = "as_said")]
+        pub metallic_factor: Option<f64>,
+        #[serde(deserialize_with = "as_said")]
+        pub roughness_factor: Option<f64>,
     }
 
     /// The picture a material lays over its part.

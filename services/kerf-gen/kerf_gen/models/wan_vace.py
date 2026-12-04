@@ -14,6 +14,7 @@ import hashlib
 import math
 import os
 import random
+import re
 import subprocess
 import sys
 import threading
@@ -88,6 +89,9 @@ SPEC = {
         "fork_branch": "",
         "reentry_step": 0,
         "code_only": False,
+        "memory_bank": "",
+        "memory_write": True,
+        "memory_strength": 0.35,
         "negative": "",
     },
 }
@@ -113,11 +117,12 @@ def last_stats():
 
 
 def clear_caches():
-    """Clear GPU latent/prompt/homotopy caches (useful for tests or memory reclamation)."""
+    """Clear GPU latent/prompt/homotopy/instance-memory caches (useful for tests or reclamation)."""
     _prompt_cache.clear()
     _inactive_cache.clear()
     _ref_cache.clear()
     _homotopy_cache.clear()
+    _instance_memory.clear()
 
 
 def _lru_put(cache, max_len, key, value):
@@ -316,9 +321,12 @@ def read_frames(path, width, height, count):
 
 def number(more, name, default):
     try:
-        return float(more.get(name, default))
+        val = float(more.get(name, default))
     except (TypeError, ValueError):
         raise RuntimeError(f"`{name}={more.get(name)}` is not a number")
+    if not math.isfinite(val):
+        raise RuntimeError(f"`{name}={more.get(name)}` must be finite")
+    return val
 
 
 def apply_epistemic_trust(video, trust_frames, keep_first=False, floor=0.35):
@@ -2147,11 +2155,25 @@ def parse_region_lambdas(spec) -> dict:
             continue
         try:
             rgb = (int(ks[0:2], 16), int(ks[2:4], 16), int(ks[4:6], 16))
-            lam = max(0.0, min(1.0, float(v)))
+            raw_v = float(v)
+            if not math.isfinite(raw_v):
+                continue
+            lam = max(0.0, min(1.0, raw_v))
         except ValueError:
             continue
         out[rgb] = lam
     return out
+
+
+def _causal_vae_frame_index(vid_slice: int, n_vid: int) -> int:
+    """Map Wan2.1 causal 3D VAE video slice `k` to its representative source frame index.
+
+    Slice 0 encodes frame 0 alone; slice `k >= 1` encodes frames `4*(k-1)+1 .. 4*k`
+    (midpoint `4*k - 2`, clamped to `n_vid - 1`).
+    """
+    if n_vid <= 1 or vid_slice <= 0:
+        return 0
+    return min(n_vid - 1, 4 * vid_slice - 2)
 
 
 def build_id_lambda_field(
@@ -2161,35 +2183,44 @@ def build_id_lambda_field(
     t_lat: int = 1,
     h_lat: int = 1,
     w_lat: int = 1,
-    tolerance: int = 14,
+    tolerance: int = 6,
+    num_refs: int = 0,
 ):
     """Map Kerf's deterministic `guide_ids` pass into a spatiotemporal λ(t, h, w) ∈ [0, 1] field.
 
-    Each pixel matching an ID color in `region_lambdas` receives that object's exact FlowEdit/SDEdit
-    preservation weight (0 = full SDEdit redraw, 1 = strict FlowEdit source lock), pooled into
-    the latent grid `(1, 1, t_lat, h_lat, w_lat)` as float32 numpy array.
+    Uses `Image.NEAREST` downsampling (zero silhouette edge color bleed) and Chebyshev `L_inf <= tolerance`
+    matching (matching Kerf's `ids.rs` palette margin `APART=10, NEAR=6`) aligned to Wan2.1's causal-VAE
+    temporal slices. Prefix reference slices `0..num_refs` are strictly locked (`1.0`).
     """
     import numpy as np
+    from PIL import Image
 
     lam_default = float(np.clip(default_lambda, 0.0, 1.0))
-    parsed = parse_region_lambdas(region_lambdas)
-    if not ids_frames or not parsed:
-        return np.full((1, 1, max(1, t_lat), max(1, h_lat), max(1, w_lat)), lam_default, dtype=np.float32)
-
-    n_vid = len(ids_frames)
     t_out = max(1, int(t_lat))
     h_out = max(1, int(h_lat))
     w_out = max(1, int(w_lat))
+    n_refs = max(0, min(int(num_refs), t_out))
     field = np.full((t_out, h_out, w_out), lam_default, dtype=np.float32)
+    if n_refs > 0:
+        field[:n_refs] = 1.0
 
-    for ti in range(t_out):
-        fi = min(n_vid - 1, round(ti * max(0, n_vid - 1) / max(1, t_out - 1))) if t_out > 1 else 0
-        im = ids_frames[fi].convert("RGB").resize((w_out, h_out))
+    parsed = parse_region_lambdas(region_lambdas)
+    if not ids_frames or not parsed:
+        return field[None, None, ...]
+
+    n_vid = len(ids_frames)
+    tol = max(0, int(tolerance))
+    for ti in range(n_refs, t_out):
+        fi = _causal_vae_frame_index(ti - n_refs, n_vid)
+        im = ids_frames[fi].convert("RGB").resize((w_out, h_out), Image.NEAREST)
         arr = np.asarray(im, dtype=np.int16)
         grid = np.full((h_out, w_out), lam_default, dtype=np.float32)
         for (r, g, b), lam in parsed.items():
-            dist = np.abs(arr[..., 0] - r) + np.abs(arr[..., 1] - g) + np.abs(arr[..., 2] - b)
-            grid[dist <= tolerance * 3] = lam
+            linf = np.maximum(
+                np.maximum(np.abs(arr[..., 0] - r), np.abs(arr[..., 1] - g)),
+                np.abs(arr[..., 2] - b),
+            )
+            grid[linf <= tol] = lam
         field[ti] = grid
     return field[None, None, ...]
 
@@ -2287,6 +2318,8 @@ class TrajectoryCheckpointTree:
             return None
         sigma = ckpt["sigma"]
         base_x0 = ckpt["x0_hat"]
+        if base_x0.shape != edited_x0.shape or base_x0.shape != eps.shape:
+            return None
         if mask_lat is not None:
             blended_x0 = mask_lat * edited_x0 + (1.0 - mask_lat) * base_x0
         else:
@@ -2310,6 +2343,615 @@ def list_checkpoints(branch_id=None):
     if branch_id:
         return {"branch": str(branch_id), "steps": _trajectory_tree.list_steps(str(branch_id))}
     return {"branches": _trajectory_tree.list_all()}
+
+
+_SAFE_BANK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_MAX_MEMORY_IMAGE_BYTES = 8 * 1024 * 1024
+_MAX_MEMORY_IMAGE_DIM = 2048
+_STORED_CROP_MAX_DIM = 512
+
+
+def _validate_bank_name(bank: str) -> str:
+    key = str(bank or "").strip()
+    if not _SAFE_BANK_RE.match(key) or key in (".", ".."):
+        raise ValueError(
+            f"invalid memory bank `{bank}` (expected [A-Za-z0-9][A-Za-z0-9._-]{{0,63}})"
+        )
+    return key
+
+
+def _coerce_id_rgb(raw, clip_id: str = "") -> tuple[int, int, int]:
+    """Parse an RGB triple from `[r,g,b]`, `#rrggbb`, or hash `clip_id` deterministically."""
+    if isinstance(raw, (list, tuple)) and len(raw) >= 3:
+        return (
+            max(0, min(255, int(raw[0]))),
+            max(0, min(255, int(raw[1]))),
+            max(0, min(255, int(raw[2]))),
+        )
+    if isinstance(raw, str) and raw.strip():
+        s = raw.strip().lstrip("#")
+        if len(s) >= 6:
+            try:
+                return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+            except ValueError:
+                pass
+    h = hashlib.sha256(clip_id.encode("utf-8")).digest()
+    # Stay clear of pure black (background) & pure white (flash).
+    return (40 + (h[0] % 180), 40 + (h[1] % 180), 40 + (h[2] % 180))
+
+
+class InstanceMemoryBank:
+    """DriveBlox-inspired thread-safe Instance-Level Memory routed by Kerf's `Pass::Ids`.
+
+    Instead of retaining $O(T H W)$ frame-level KV caches that bloat memory and break across
+    hard cuts or white flashes, each 3D instance `(bank, id_rgb)` keeps:
+    - Its best-view RGB reference crop (updated only when visibility `area_px` improves and the
+      frame is not a near-white flash).
+    - A compact `(C, K_h, K_w)` spatial-pooled latent appearance descriptor (`4x4 = 16` tokens per
+      instance) plus chromatic mean/std, routed directly onto every matching `(t, h, w)` cell in
+      subsequent windows/shots via exact `Image.NEAREST` ID masks and Chebyshev `L_inf <= 6`.
+    """
+
+    def __init__(self, max_banks: int = 16, max_instances_per_bank: int = 32, grid_k: int = 4):
+        self._lock = threading.RLock()
+        self._max_banks = max(1, int(max_banks))
+        self._max_instances = max(1, int(max_instances_per_bank))
+        self._grid_k = max(2, int(grid_k))
+        self._banks: dict[str, dict[tuple[int, int, int], dict]] = {}
+        self._bank_order: list[str] = []
+
+    def clear(self) -> None:
+        with self._lock:
+            self._banks.clear()
+            self._bank_order.clear()
+
+    def delete_bank(self, bank: str) -> bool:
+        with self._lock:
+            key = str(bank).strip()
+            if key not in self._banks:
+                return False
+            del self._banks[key]
+            if key in self._bank_order:
+                self._bank_order.remove(key)
+            return True
+
+    def _touch_bank_locked(self, bank: str) -> dict[tuple[int, int, int], dict]:
+        key = str(bank).strip()
+        if key not in self._banks:
+            while len(self._bank_order) >= self._max_banks:
+                old = self._bank_order.pop(0)
+                self._banks.pop(old, None)
+            self._banks[key] = {}
+            self._bank_order.append(key)
+        else:
+            if key in self._bank_order:
+                self._bank_order.remove(key)
+            self._bank_order.append(key)
+        return self._banks[key]
+
+    def _entry_summary(self, rgb: tuple[int, int, int], e: dict) -> dict:
+        proto = e.get("latent_proto")
+        tokens = int(self._grid_k * self._grid_k) if proto is not None else 0
+        return {
+            "clip_id": e["clip_id"],
+            "id_rgb": [int(rgb[0]), int(rgb[1]), int(rgb[2])],
+            "id_hex": f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}",
+            "area_px": int(e["area_px"]),
+            "has_crop": e.get("crop_png") is not None,
+            "has_latent": proto is not None,
+            "tokens": tokens,
+            "updates": int(e["updates"]),
+            "rgb_mean": [round(float(v), 4) for v in e.get("rgb_mean", (0.5, 0.5, 0.5))],
+        }
+
+    def list_banks(self) -> dict:
+        with self._lock:
+            return {
+                "banks": {
+                    b: {
+                        "count": len(entries),
+                        "tokens": sum(
+                            self._grid_k * self._grid_k
+                            for e in entries.values()
+                            if e.get("latent_proto") is not None
+                        ),
+                        "instances": [self._entry_summary(rgb, e) for rgb, e in entries.items()],
+                    }
+                    for b, entries in self._banks.items()
+                }
+            }
+
+    def get_bank(self, bank: str):
+        with self._lock:
+            key = str(bank).strip()
+            entries = self._banks.get(key)
+            if entries is None:
+                return None
+            return {
+                "bank": key,
+                "count": len(entries),
+                "tokens": sum(
+                    self._grid_k * self._grid_k
+                    for e in entries.values()
+                    if e.get("latent_proto") is not None
+                ),
+                "instances": [self._entry_summary(rgb, e) for rgb, e in entries.items()],
+            }
+
+    def register(
+        self,
+        bank: str,
+        clip_id: str,
+        *,
+        id_rgb=None,
+        image=None,
+        crop_png: bytes | None = None,
+        latent_proto=None,
+        area_px: int = 0,
+        force: bool = False,
+        flash_luma: float = 0.94,
+    ) -> dict:
+        """Register or best-view-update an instance inside `bank`."""
+        import io
+        import numpy as np
+        from PIL import Image
+
+        bank_key = _validate_bank_name(bank)
+        rgb_key = _coerce_id_rgb(id_rgb, clip_id=str(clip_id))
+        png_bytes = crop_png
+        has_image_stats = False
+        rgb_mean = (0.5, 0.5, 0.5)
+        rgb_std = (0.2, 0.2, 0.2)
+        inferred_area = max(0, int(area_px))
+
+        if png_bytes is not None and len(png_bytes) > _MAX_MEMORY_IMAGE_BYTES:
+            raise ValueError(f"image payload exceeds {_MAX_MEMORY_IMAGE_BYTES} bytes")
+
+        def _reject_flash_result() -> dict:
+            with self._lock:
+                existing = self._banks.get(bank_key, {}).get(rgb_key)
+                if existing is not None:
+                    return {**self._entry_summary(rgb_key, existing), "updated": False, "rejected": "flash"}
+            return {
+                "clip_id": str(clip_id),
+                "id_rgb": [int(rgb_key[0]), int(rgb_key[1]), int(rgb_key[2])],
+                "updated": False,
+                "rejected": "flash",
+            }
+
+        if image is not None:
+            if isinstance(image, Image.Image):
+                if image.width > _MAX_MEMORY_IMAGE_DIM or image.height > _MAX_MEMORY_IMAGE_DIM:
+                    raise ValueError(
+                        f"image dimensions {image.size} exceed {_MAX_MEMORY_IMAGE_DIM}x{_MAX_MEMORY_IMAGE_DIM}"
+                    )
+                im = image.convert("RGB")
+            else:
+                raw_arr = np.asarray(image)
+                if raw_arr.ndim < 2 or raw_arr.shape[0] > _MAX_MEMORY_IMAGE_DIM or raw_arr.shape[1] > _MAX_MEMORY_IMAGE_DIM:
+                    raise ValueError("image dimensions invalid or exceed limit")
+                im = Image.fromarray(raw_arr.astype(np.uint8), mode="RGB")
+            if inferred_area <= 0:
+                inferred_area = int(im.width * im.height)
+            if max(im.width, im.height) > _STORED_CROP_MAX_DIM:
+                im = im.copy()
+                im.thumbnail((_STORED_CROP_MAX_DIM, _STORED_CROP_MAX_DIM), Image.LANCZOS)
+            arr = np.asarray(im, dtype=np.float32) / 255.0
+            if (not force) and float(arr.mean()) >= float(flash_luma):
+                return _reject_flash_result()
+            rgb_mean = tuple(float(v) for v in arr.mean(axis=(0, 1)))
+            rgb_std = tuple(float(v) for v in arr.std(axis=(0, 1)))
+            has_image_stats = True
+            if png_bytes is None:
+                buf = io.BytesIO()
+                im.save(buf, format="PNG")
+                png_bytes = buf.getvalue()
+        elif png_bytes is not None:
+            with Image.open(io.BytesIO(png_bytes)) as im_opened:
+                if im_opened.width > _MAX_MEMORY_IMAGE_DIM or im_opened.height > _MAX_MEMORY_IMAGE_DIM:
+                    raise ValueError(
+                        f"image dimensions {im_opened.size} exceed {_MAX_MEMORY_IMAGE_DIM}x{_MAX_MEMORY_IMAGE_DIM}"
+                    )
+                im = im_opened.convert("RGB")
+                if inferred_area <= 0:
+                    inferred_area = int(im.width * im.height)
+                if max(im.width, im.height) > _STORED_CROP_MAX_DIM:
+                    im.thumbnail((_STORED_CROP_MAX_DIM, _STORED_CROP_MAX_DIM), Image.LANCZOS)
+                    buf = io.BytesIO()
+                    im.save(buf, format="PNG")
+                    png_bytes = buf.getvalue()
+                arr = np.asarray(im, dtype=np.float32) / 255.0
+                if (not force) and float(arr.mean()) >= float(flash_luma):
+                    return _reject_flash_result()
+                rgb_mean = tuple(float(v) for v in arr.mean(axis=(0, 1)))
+                rgb_std = tuple(float(v) for v in arr.std(axis=(0, 1)))
+                has_image_stats = True
+
+        proto_np = None
+        if latent_proto is not None:
+            arr_p = latent_proto.detach().cpu().float().numpy() if hasattr(latent_proto, "detach") else np.asarray(
+                latent_proto, dtype=np.float32
+            )
+            if arr_p.ndim != 3:
+                raise ValueError(f"`latent_proto` must be a 3D (C, K_h, K_w) tensor, got shape {arr_p.shape}")
+            c_p, kh_p, kw_p = arr_p.shape
+            if not (1 <= c_p <= 64 and 1 <= kh_p <= 16 and 1 <= kw_p <= 16):
+                raise ValueError(
+                    f"`latent_proto` shape {arr_p.shape} out of allowed bounds (C<=64, K<=16)"
+                )
+            if not np.all(np.isfinite(arr_p)):
+                raise ValueError("`latent_proto` must contain only finite values")
+            proto_np = np.array(arr_p, dtype=np.float32, copy=True)
+
+        with self._lock:
+            entries = self._touch_bank_locked(bank_key)
+            existing = entries.get(rgb_key)
+            if existing is not None and not force and inferred_area < int(existing["area_px"]):
+                # Best-view retention: keep higher-area crop, optionally fill missing latent.
+                if existing.get("latent_proto") is None and proto_np is not None:
+                    existing["latent_proto"] = proto_np
+                    existing["updates"] += 1
+                    return {**self._entry_summary(rgb_key, existing), "updated": True}
+                return {**self._entry_summary(rgb_key, existing), "updated": False}
+
+            if existing is None and len(entries) >= self._max_instances:
+                # Evict lowest-area entry when at capacity.
+                evict_key = min(entries.items(), key=lambda kv: kv[1]["area_px"])[0]
+                del entries[evict_key]
+
+            prev_updates = existing["updates"] if existing is not None else 0
+            # Preserve an explicit user-registered clip_id when an auto-harvested `inst_*` updates it.
+            cid_req = str(clip_id).strip()
+            if existing is not None and (not cid_req or cid_req.startswith("inst_")) and existing.get("clip_id"):
+                final_cid = existing["clip_id"]
+            else:
+                final_cid = cid_req or f"id_{rgb_key[0]:02x}{rgb_key[1]:02x}{rgb_key[2]:02x}"
+            entries[rgb_key] = {
+                "clip_id": final_cid,
+                "area_px": max(1, inferred_area),
+                "crop_png": png_bytes if png_bytes is not None else (existing.get("crop_png") if existing else None),
+                "latent_proto": proto_np if proto_np is not None else (existing.get("latent_proto") if existing else None),
+                "rgb_mean": rgb_mean if has_image_stats else (existing.get("rgb_mean", rgb_mean) if existing else rgb_mean),
+                "rgb_std": rgb_std if has_image_stats else (existing.get("rgb_std", rgb_std) if existing else rgb_std),
+                "updates": prev_updates + 1,
+            }
+            return {**self._entry_summary(rgb_key, entries[rgb_key]), "updated": True}
+
+    def harvest_from_frames(
+        self,
+        bank: str,
+        ids_frames,
+        rgb_frames,
+        *,
+        latents=None,
+        num_refs: int = 0,
+        min_area_px: int = 48,
+        flash_luma: float = 0.94,
+        tolerance: int = 6,
+    ) -> dict:
+        """Scan rendered frames + `ids_frames` and harvest best-view crops & `(C, K, K)` latent prototypes."""
+        import numpy as np
+        from PIL import Image
+
+        bank_key = _validate_bank_name(bank)
+        if not ids_frames or rgb_frames is None or len(rgb_frames) == 0:
+            return {"harvested": 0, "skipped_flashes": 0}
+
+        lat_np = None
+        if latents is not None:
+            raw_l = latents.detach().cpu().float().numpy() if hasattr(latents, "detach") else np.asarray(
+                latents, dtype=np.float32
+            )
+            if raw_l.ndim == 5:
+                lat_np = raw_l[0, :, num_refs:]  # (C, T_vid, H_lat, W_lat)
+
+        with self._lock:
+            known_rgbs = list(self._banks.get(bank_key, {}).keys())
+
+        tol = max(0, int(tolerance))
+
+        def _snap_id_rgb(rgb: tuple[int, int, int], anchors: list[tuple[int, int, int]]) -> tuple[int, int, int]:
+            for cand in anchors:
+                if (
+                    abs(rgb[0] - cand[0]) <= tol
+                    and abs(rgb[1] - cand[1]) <= tol
+                    and abs(rgb[2] - cand[2]) <= tol
+                ):
+                    return cand
+            return rgb
+
+        n_frames = min(len(ids_frames), len(rgb_frames))
+        best_per_id: dict[tuple[int, int, int], tuple[int, int, tuple[int, int, int, int]]] = {}
+        skipped_flashes = 0
+
+        for fi in range(n_frames):
+            rf = rgb_frames[fi]
+            if isinstance(rf, Image.Image):
+                rgb_arr = np.asarray(rf.convert("RGB"), dtype=np.float32) / 255.0
+            else:
+                raw_rf = np.asarray(rf)
+                if np.issubdtype(raw_rf.dtype, np.floating):
+                    rgb_arr = raw_rf.astype(np.float32)
+                    if float(rgb_arr.max()) > 1.5:
+                        rgb_arr = rgb_arr / 255.0
+                else:
+                    rgb_arr = raw_rf.astype(np.float32) / 255.0
+            if float(rgb_arr.mean()) >= float(flash_luma):
+                skipped_flashes += 1
+                continue
+
+            h_f, w_f = rgb_arr.shape[:2]
+            id_im = ids_frames[fi].convert("RGB").resize((w_f, h_f), Image.NEAREST)
+            id_arr = np.asarray(id_im, dtype=np.uint8)
+            flat = id_arr.reshape(-1, 3)
+            # Quantize background [0,0,0] out and cluster H.264/YUV420p RGB jitter within Chebyshev L_inf <= tol.
+            non_bg = (flat[:, 0] > 4) | (flat[:, 1] > 4) | (flat[:, 2] > 4)
+            if not np.any(non_bg):
+                continue
+            fg = flat[non_bg]
+            packed = (
+                (fg[:, 0].astype(np.int32) << 16)
+                | (fg[:, 1].astype(np.int32) << 8)
+                | fg[:, 2].astype(np.int32)
+            )
+            uniq, counts = np.unique(packed, return_counts=True)
+            order = np.argsort(-counts)
+            frame_anchors = list(known_rgbs)
+            merged_counts: dict[tuple[int, int, int], int] = {}
+            for idx_o in order:
+                cnt_i = int(counts[idx_o])
+                code = int(uniq[idx_o])
+                rgb = ((code >> 16) & 255, (code >> 8) & 255, code & 255)
+                canon = _snap_id_rgb(rgb, frame_anchors)
+                if canon == rgb and canon not in frame_anchors:
+                    frame_anchors.append(canon)
+                merged_counts[canon] = merged_counts.get(canon, 0) + cnt_i
+
+            id_i16 = id_arr.astype(np.int16)
+            for canon, cnt_i in merged_counts.items():
+                if cnt_i < min_area_px:
+                    continue
+                prev = best_per_id.get(canon)
+                if prev is None or cnt_i > prev[0]:
+                    linf = np.maximum(
+                        np.maximum(np.abs(id_i16[..., 0] - canon[0]), np.abs(id_i16[..., 1] - canon[1])),
+                        np.abs(id_i16[..., 2] - canon[2]),
+                    )
+                    m = linf <= tol
+                    if not np.any(m):
+                        continue
+                    ys, xs = np.nonzero(m)
+                    bbox = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+                    best_per_id[canon] = (cnt_i, fi, bbox)
+                    if canon not in known_rgbs:
+                        known_rgbs.append(canon)
+
+        harvested = 0
+        for rgb, (area_px, fi, (x0, y0, x1, y1)) in best_per_id.items():
+            rf = rgb_frames[fi]
+            if isinstance(rf, Image.Image):
+                rgb_u8 = np.asarray(rf.convert("RGB"), dtype=np.uint8)
+            else:
+                raw_rf = np.asarray(rf)
+                if np.issubdtype(raw_rf.dtype, np.floating):
+                    arr = raw_rf.astype(np.float32)
+                    if float(arr.max()) <= 1.5:
+                        arr = np.clip(arr * 255.0 + 0.5, 0, 255)
+                    rgb_u8 = np.clip(arr, 0, 255).astype(np.uint8)
+                else:
+                    rgb_u8 = np.clip(raw_rf, 0, 255).astype(np.uint8)
+            h_f, w_f = rgb_u8.shape[:2]
+            crop = Image.fromarray(rgb_u8[y0:y1, x0:x1], mode="RGB")
+            crop.thumbnail((256, 256), Image.LANCZOS)
+
+            proto = None
+            if lat_np is not None and lat_np.shape[1] > 0:
+                c_dim, t_vid, h_lat, w_lat = lat_np.shape
+                ti = 0 if fi == 0 else min(t_vid - 1, 1 + (fi - 1) // 4)
+                lx0 = max(0, int(math.floor(x0 * w_lat / max(1, w_f))))
+                lx1 = min(w_lat, max(lx0 + 1, int(math.ceil(x1 * w_lat / max(1, w_f)))))
+                ly0 = max(0, int(math.floor(y0 * h_lat / max(1, h_f))))
+                ly1 = min(h_lat, max(ly0 + 1, int(math.ceil(y1 * h_lat / max(1, h_f)))))
+                patch = lat_np[:, ti, ly0:ly1, lx0:lx1]  # (C, ph, pw)
+                # Spatial adaptive pool onto compact (C, grid_k, grid_k) descriptor.
+                k = self._grid_k
+                proto = np.empty((c_dim, k, k), dtype=np.float32)
+                ph, pw = patch.shape[1], patch.shape[2]
+                for gy in range(k):
+                    py0 = (gy * ph) // k
+                    py1 = max(py0 + 1, ((gy + 1) * ph) // k)
+                    for gx in range(k):
+                        px0 = (gx * pw) // k
+                        px1 = max(px0 + 1, ((gx + 1) * pw) // k)
+                        proto[:, gy, gx] = patch[:, py0:py1, px0:px1].mean(axis=(1, 2))
+
+            res = self.register(
+                bank,
+                clip_id=f"inst_{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}",
+                id_rgb=rgb,
+                image=crop,
+                latent_proto=proto,
+                area_px=area_px,
+            )
+            if res.get("updated"):
+                harvested += 1
+        return {"harvested": harvested, "skipped_flashes": skipped_flashes}
+
+    def get_reference_images(self, bank: str, ids_frames, max_refs: int = 2, tolerance: int = 6):
+        """Return best-view PIL crops for banked instances visible in `ids_frames`."""
+        import io
+        import numpy as np
+        from PIL import Image
+
+        with self._lock:
+            entries = self._banks.get(str(bank).strip())
+            if not entries or not ids_frames:
+                return []
+            snapshot = [(rgb, e.get("crop_png")) for rgb, e in entries.items() if e.get("crop_png")]
+        if not snapshot:
+            return []
+
+        sample_idx = sorted({0, len(ids_frames) // 2, len(ids_frames) - 1})
+        tol = max(0, int(tolerance))
+        scores: dict[tuple[int, int, int], int] = {}
+        for fi in sample_idx:
+            im = ids_frames[fi].convert("RGB").resize((64, 36), Image.NEAREST)
+            arr = np.asarray(im, dtype=np.int16)
+            for rgb, _ in snapshot:
+                linf = np.maximum(
+                    np.maximum(np.abs(arr[..., 0] - rgb[0]), np.abs(arr[..., 1] - rgb[1])),
+                    np.abs(arr[..., 2] - rgb[2]),
+                )
+                cnt = int((linf <= tol).sum())
+                if cnt > 0:
+                    scores[rgb] = scores.get(rgb, 0) + cnt
+        ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)[: max(0, int(max_refs))]
+        png_map = dict(snapshot)
+        out = []
+        for rgb, _ in ranked:
+            raw = png_map.get(rgb)
+            if raw:
+                with Image.open(io.BytesIO(raw)) as im_opened:
+                    out.append(im_opened.convert("RGB"))
+        return out
+
+    def route_memory_field(
+        self,
+        bank: str,
+        ids_frames,
+        target_shape: tuple[int, int, int, int, int],
+        *,
+        num_refs: int = 0,
+        tolerance: int = 6,
+    ):
+        """Spatially route stored `(C, K, K)` instance prototypes onto latent grid `target_shape`.
+
+        Returns `(mem_latent, mem_mask, stats)`:
+        - `mem_latent`: `(1, C, T_lat, H_lat, W_lat)` float32 routed appearance prior.
+        - `mem_mask`: `(1, 1, T_lat, H_lat, W_lat)` float32 binary routing mask (`0` on `0..num_refs`).
+        - `stats`: matched instance IDs, coverage, compact token count vs equivalent frame KV tokens.
+        """
+        import numpy as np
+        from PIL import Image
+
+        _, c_dim, t_lat, h_lat, w_lat = [int(x) for x in target_shape]
+        n_refs = max(0, min(int(num_refs), t_lat))
+        mem_lat = np.zeros((1, c_dim, t_lat, h_lat, w_lat), dtype=np.float32)
+        mem_mask = np.zeros((1, 1, t_lat, h_lat, w_lat), dtype=np.float32)
+
+        with self._lock:
+            entries = self._banks.get(str(bank).strip())
+            if not entries or not ids_frames:
+                return mem_lat, mem_mask, {
+                    "bank": str(bank),
+                    "matched_instances": [],
+                    "coverage_frac": 0.0,
+                    "memory_tokens": 0,
+                    "frame_kv_tokens_equivalent": int(max(1, t_lat - n_refs) * h_lat * w_lat),
+                    "compression_ratio": 0.0,
+                }
+            snapshot = [
+                (rgb, e["clip_id"], e["latent_proto"])
+                for rgb, e in entries.items()
+                if e.get("latent_proto") is not None and e["latent_proto"].shape[0] == c_dim
+            ]
+
+        n_vid = len(ids_frames)
+        tol = max(0, int(tolerance))
+        matched_ids: set[str] = set()
+        for ti in range(n_refs, t_lat):
+            fi = _causal_vae_frame_index(ti - n_refs, n_vid)
+            im = ids_frames[fi].convert("RGB").resize((w_lat, h_lat), Image.NEAREST)
+            arr = np.asarray(im, dtype=np.int16)
+            for rgb, clip_id, proto in snapshot:
+                linf = np.maximum(
+                    np.maximum(np.abs(arr[..., 0] - rgb[0]), np.abs(arr[..., 1] - rgb[1])),
+                    np.abs(arr[..., 2] - rgb[2]),
+                )
+                m = linf <= tol
+                if not np.any(m):
+                    continue
+                matched_ids.add(clip_id)
+                ys, xs = np.nonzero(m)
+                y0, y1 = int(ys.min()), int(ys.max())
+                x0, x1 = int(xs.min()), int(xs.max())
+                k_h, k_w = proto.shape[1], proto.shape[2]
+                # Map each active pixel inside the instance's bbox to its normalized (gy, gx) token.
+                gy = np.clip(
+                    np.round((ys - y0) * (k_h - 1) / max(1, y1 - y0)).astype(np.int32), 0, k_h - 1
+                )
+                gx = np.clip(
+                    np.round((xs - x0) * (k_w - 1) / max(1, x1 - x0)).astype(np.int32), 0, k_w - 1
+                )
+                mem_lat[0, :, ti, ys, xs] = proto[:, gy, gx].T
+                mem_mask[0, 0, ti, ys, xs] = 1.0
+
+        vid_cells = max(1, (t_lat - n_refs) * h_lat * w_lat)
+        mem_tokens = sum(int(p.shape[1] * p.shape[2]) for _, _, p in snapshot)
+        return mem_lat, mem_mask, {
+            "bank": str(bank),
+            "matched_instances": sorted(matched_ids),
+            "coverage_frac": round(float(mem_mask[:, :, n_refs:].sum()) / vid_cells, 4),
+            "memory_tokens": mem_tokens,
+            "frame_kv_tokens_equivalent": vid_cells,
+            "compression_ratio": round(vid_cells / max(1, mem_tokens), 2) if mem_tokens > 0 else 0.0,
+        }
+
+
+_instance_memory = InstanceMemoryBank()
+
+
+def list_memory_banks():
+    return _instance_memory.list_banks()
+
+
+def get_memory_bank(bank: str):
+    return _instance_memory.get_bank(bank)
+
+
+def register_memory_instance(bank: str, payload: dict):
+    import base64
+
+    bank_key = _validate_bank_name(bank)
+    clip_id = str(payload.get("clip_id") or "").strip()
+    if not clip_id:
+        raise ValueError("`clip_id` is required")
+    crop_png = None
+    if payload.get("image_b64"):
+        b64_str = str(payload["image_b64"])
+        if len(b64_str) > (_MAX_MEMORY_IMAGE_BYTES * 4) // 3 + 16:
+            raise ValueError(f"`image_b64` exceeds {_MAX_MEMORY_IMAGE_BYTES} byte limit")
+        crop_png = base64.b64decode(b64_str, validate=True)
+        if len(crop_png) > _MAX_MEMORY_IMAGE_BYTES:
+            raise ValueError(f"decoded image exceeds {_MAX_MEMORY_IMAGE_BYTES} byte limit")
+    latent_proto = payload.get("latent_proto")
+    return _instance_memory.register(
+        bank_key,
+        clip_id=clip_id,
+        id_rgb=payload.get("id_rgb"),
+        crop_png=crop_png,
+        latent_proto=latent_proto,
+        area_px=int(payload.get("area_px") or 0),
+        force=bool(payload.get("force", False)),
+    )
+
+
+def _augment_refs_with_memory(memory_bank, ids_frames, references, ref_fps, max_total: int = 3):
+    """Append visible DriveBlox best-view instance crops BEFORE installing VACE controllers."""
+    eff_refs = list(references) if references else []
+    eff_fps = list(ref_fps) if ref_fps else []
+    if memory_bank and ids_frames and len(eff_refs) < max_total:
+        bank_refs = _instance_memory.get_reference_images(
+            str(memory_bank), ids_frames, max_refs=max_total - len(eff_refs)
+        )
+        for im_ref in bank_refs:
+            eff_refs.append(im_ref)
+            eff_fps.append(None)
+    return eff_refs, eff_fps
+
+
+def delete_memory_bank(bank: str) -> bool:
+    return _instance_memory.delete_bank(bank)
 
 
 def _run_vace_cached(
@@ -2352,6 +2994,9 @@ def _run_vace_cached(
     checkpoint_steps=None,
     fork_branch="",
     reentry_step=0,
+    memory_bank="",
+    memory_write=True,
+    memory_strength=0.35,
     report,
     stopped,
 ):
@@ -2392,6 +3037,8 @@ def _run_vace_cached(
 
     _sync()
     t_enc = time.perf_counter()
+    # Callers already augment `references` with DriveBlox memory crops before installing VACE
+    # controllers so `controller.num_refs == len(refs_t[0])` stays 100% in sync.
     v_t, m_t, refs_t = pipe.preprocess_conditions(
         video, mask, references or None, 1, height, width, count, torch.float32, device
     )
@@ -2595,7 +3242,7 @@ def _run_vace_cached(
         pipe.scheduler.set_timesteps(steps, device=device)
 
     # Precompute spatiotemporal λ(t, h, w) field from Kerf's deterministic `ids` pass when
-    # unified SDEdit ↔ FlowEdit control is active.
+    # unified SDEdit ↔ FlowEdit control is active (aligned to Wan2.1 causal-VAE slices).
     lam_tensor = None
     src_anchor_x0 = None
     src_anchor_eps = None
@@ -2607,10 +3254,38 @@ def _run_vace_cached(
             t_lat=latents.shape[2],
             h_lat=latents.shape[3],
             w_lat=latents.shape[4],
+            num_refs=num_refs,
         )
         lam_tensor = torch.from_numpy(lam_np).to(device=device, dtype=torch.float32)
         src_anchor_x0 = prev["x0"].float()
         src_anchor_eps = prev["eps"].float() if prev["eps"].shape == eps.shape else eps.float()
+
+    # DriveBlox Instance-Level Memory spatial latent routing across cuts, speed-ramps & flashes.
+    mem_lat_t = None
+    mem_mask_t = None
+    mem_strength = float(np.clip(memory_strength, 0.0, 1.0))
+    if memory_bank and ids_frames and mem_strength > 0.0:
+        m_lat_np, m_mask_np, m_stats = _instance_memory.route_memory_field(
+            str(memory_bank),
+            ids_frames,
+            tuple(int(d) for d in latents.shape),
+            num_refs=num_refs,
+        )
+        stats["instance_memory"] = m_stats
+        if m_stats.get("matched_instances"):
+            mem_lat_t = torch.from_numpy(m_lat_np).to(device=device, dtype=torch.float32)
+            mem_mask_t = torch.from_numpy(m_mask_np).to(device=device, dtype=torch.float32)
+            # Never perturb locked anchor slices (Frame 0 when `first_fp` is set, or multi-window overlap).
+            lock_slices = 1 if first_fp else 0
+            if prefix_lock_frames > 0:
+                lock_slices = max(lock_slices, 1 + max(0, (int(prefix_lock_frames) - 1) // 4))
+            if lock_slices > 0:
+                mem_mask_t[:, :, : min(int(mem_mask_t.shape[2]), num_refs + lock_slices)] = 0.0
+            # Softly bias initial noisy trajectory toward the instance's banked appearance prior.
+            s_init = float(pipe.scheduler.sigmas[0].item()) if len(pipe.scheduler.sigmas) > 0 else 1.0
+            mem_noisy = (1.0 - s_init) * mem_lat_t + s_init * eps.float()
+            w_init = mem_mask_t * (mem_strength * 0.5)
+            latents = (latents.float() * (1.0 - w_init) + mem_noisy * w_init).to(latents.dtype)
 
     vace_layers = pipe.transformer.config.vace_layers
     cond_scale = torch.full((len(vace_layers),), float(strength), device=device, dtype=tr_dtype)
@@ -2691,6 +3366,17 @@ def _run_vace_cached(
                     lam_tensor,
                 ).to(noise_pred.dtype)
             latents = pipe.scheduler.step(noise_pred, ts, latents, return_dict=False)[0]
+            # Use post-step shifted `sigma_next` (`sigmas[i + 1]`) so the final denoising step
+            # (`sigma_next == 0.0`) NEVER injects Gaussian noise into clean `x_0`.
+            sigma_next = (
+                float(pipe.scheduler.sigmas[i + 1].item())
+                if (i + 1) < len(pipe.scheduler.sigmas)
+                else 0.0
+            )
+            if mem_lat_t is not None and mem_mask_t is not None and sigma_next > 0.20:
+                w_step = mem_mask_t * (mem_strength * 0.18 * sigma_next)
+                mem_at_t = (1.0 - sigma_next) * mem_lat_t + sigma_next * eps.float()
+                latents = (latents.float() * (1.0 - w_step) + mem_at_t * w_step).to(latents.dtype)
             if checkpoint_steps and session_key and (i + 1) in checkpoint_steps:
                 _trajectory_tree.record(
                     str(session_key),
@@ -2745,6 +3431,16 @@ def _run_vace_cached(
             bg_np = np.concatenate([bg_np, np.repeat(bg_np[-1:], pad_n, axis=0)], axis=0)
         alpha = np.stack(soft_masks[: made.shape[0]], axis=0)[..., None].astype(np.float32)
         made = np.clip(alpha * made + (1.0 - alpha) * bg_np, 0.0, 1.0)
+
+    if memory_bank and memory_write and ids_frames:
+        harvest = _instance_memory.harvest_from_frames(
+            str(memory_bank),
+            ids_frames,
+            made,
+            latents=latents,
+            num_refs=num_refs,
+        )
+        stats.setdefault("instance_memory", {})["harvest"] = harvest
 
     if preview and session_key:
         _lru_put(
@@ -3066,6 +3762,11 @@ def generate(request, out, report, stopped):
     fork_branch = str(more.get("fork_branch") or "").strip()
     reentry_step = max(0, int(number(more, "reentry_step", 0)))
     code_only = _flag(more, "code_only", False)
+    memory_bank = str(more.get("memory_bank") or "").strip()
+    if memory_bank:
+        memory_bank = _validate_bank_name(memory_bank)
+    memory_write = _flag(more, "memory_write", True)
+    memory_strength = float(np.clip(number(more, "memory_strength", 0.35), 0.0, 1.0))
     ckpt_raw = str(more.get("checkpoint_steps") or "").strip()
     checkpoint_steps = {
         int(tok.strip())
@@ -3087,17 +3788,21 @@ def generate(request, out, report, stopped):
         return
 
     if len(windows) == 1:
+        eff_references, eff_ref_fps = _augment_refs_with_memory(
+            memory_bank, ids_frames, references, ref_fps, max_total=3
+        )
+        eff_session_key = (*session_key, memory_bank, len(eff_references))
         hook_handle, spectral_ctrl = _install_controller(
-            count, len(references), trust_frames, bandwidth_frames, has_first
+            count, len(eff_references), trust_frames, bandwidth_frames, has_first
         )
         try:
             made, stats = _run_vace_cached(
                 pipe,
                 video=video,
                 mask=mask,
-                references=references,
+                references=eff_references,
                 first_fp=first_fp,
-                ref_fps=ref_fps,
+                ref_fps=eff_ref_fps,
                 prompt_embeds=prompt_embeds,
                 negative_prompt_embeds=negative_prompt_embeds if use_cfg else None,
                 height=height,
@@ -3112,7 +3817,7 @@ def generate(request, out, report, stopped):
                 warm_steps=warm_steps,
                 warm_sigma_override=warm_sigma_override,
                 decode_mode=decode_mode,
-                session_key=session_key,
+                session_key=eff_session_key,
                 motion_frames=motion_frames,
                 depth_frames=depth_frames,
                 normal_frames=normal_frames,
@@ -3127,6 +3832,9 @@ def generate(request, out, report, stopped):
                 checkpoint_steps=checkpoint_steps,
                 fork_branch=fork_branch,
                 reentry_step=reentry_step,
+                memory_bank=memory_bank,
+                memory_write=memory_write,
+                memory_strength=memory_strength,
                 report=report,
                 stopped=stopped,
             )
@@ -3166,6 +3874,7 @@ def generate(request, out, report, stopped):
             w_motion = _slice_list(motion_frames, s_i, e_i)
             w_depth = _slice_list(depth_frames, s_i, e_i)
             w_normals = _slice_list(normal_frames, s_i, e_i)
+            w_ids = _slice_list(ids_frames, s_i, e_i)
             w_trust = _slice_list(trust_frames, s_i, e_i)
             w_bw = _slice_list(bandwidth_frames, s_i, e_i)
 
@@ -3210,17 +3919,20 @@ def generate(request, out, report, stopped):
                 (wi + frac) / max(1, wn), f"window {wi + 1}/{wn}: {msg}"
             )
             cap_eps = {}
+            w_eff_refs, w_eff_ref_fps = _augment_refs_with_memory(
+                memory_bank, w_ids, w_refs, w_ref_fps, max_total=3
+            )
             hook_handle, spectral_ctrl = _install_controller(
-                w_cnt, len(w_refs), w_trust, w_bw, has_first or (w_idx > 0 and ov > 0)
+                w_cnt, len(w_eff_refs), w_trust, w_bw, has_first or (w_idx > 0 and ov > 0)
             )
             try:
                 made_w, st_w = _run_vace_cached(
                     pipe,
                     video=w_video,
                     mask=w_mask,
-                    references=w_refs,
+                    references=w_eff_refs,
                     first_fp=first_fp if w_idx == 0 else None,
-                    ref_fps=w_ref_fps,
+                    ref_fps=w_eff_ref_fps,
                     prompt_embeds=prompt_embeds,
                     negative_prompt_embeds=negative_prompt_embeds if use_cfg else None,
                     height=height,
@@ -3247,6 +3959,10 @@ def generate(request, out, report, stopped):
                     eps_head_override=w_eps_override,
                     capture_eps=cap_eps,
                     prefix_lock_frames=ov if w_idx > 0 else 0,
+                    ids_frames=w_ids,
+                    memory_bank=memory_bank,
+                    memory_write=memory_write,
+                    memory_strength=memory_strength,
                     report=w_report,
                     stopped=stopped,
                 )

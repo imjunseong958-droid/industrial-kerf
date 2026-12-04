@@ -475,6 +475,8 @@ pub struct BinnedMeshes {
     tiles_x: u32,
     stride: u32,
     max_nodes: u32,
+    part_mat_off: u32,
+    part_mat_count: u32,
 }
 
 /// Which AI-render guide pass [`Frame::raster_guide`] emits from a [`BinnedMeshes`] tile grid.
@@ -1052,11 +1054,17 @@ impl Frame<'_> {
             let table = environments
                 .iter()
                 .position(|environment| environment.light == index);
-            // Past what it reads: what reaches each way, by `irradiance`.
+            // Unconvolved radiance sits at `place * cells * 2`; diffuse irradiance sits at `+ cells`.
+            let rad_at = table.map_or(0, |place| place as u64 * cells * 2);
             let at = table.map_or(0, |place| place as u64 * cells * 2 + cells);
             push_whole(
                 &mut scene,
-                &[light.kind as u32, at as u32, u32::from(table.is_some()), 0],
+                &[
+                    light.kind as u32,
+                    at as u32,
+                    u32::from(table.is_some()),
+                    rad_at as u32,
+                ],
             );
         }
         if seen.lights.is_empty() {
@@ -1364,6 +1372,7 @@ impl Frame<'_> {
         size: (u32, u32),
         max_nodes: u32,
         textures: Option<(&[u32], u64)>,
+        part_materials: &[[f32; 8]],
     ) -> Option<BinnedMeshes> {
         let gpu = self.gpu;
         let kernels = gpu.depth_kernels()?;
@@ -1374,6 +1383,12 @@ impl Frame<'_> {
         let stride = stride.max(RASTER_STRIDE);
         let num_tris = (tris.len() / stride as usize) as u32;
         let max_nodes = max_nodes.max(1);
+        let part_mat_off = tris.len() as u32;
+        let part_mat_count = if tris.is_empty() {
+            0
+        } else {
+            part_materials.len() as u32
+        };
 
         let most = gpu.device.limits().max_storage_buffer_binding_size;
         let tris_bytes: &[u8] = if tris.is_empty() {
@@ -1381,9 +1396,15 @@ impl Frame<'_> {
         } else {
             bytemuck::cast_slice(tris)
         };
+        let mat_bytes: &[u8] = bytemuck::cast_slice(part_materials);
+        let total_tris_bytes = if tris.is_empty() {
+            tris_bytes.len() as u64
+        } else {
+            (tris_bytes.len() + mat_bytes.len()) as u64
+        };
         let heads_bytes = u64::from(tile_count + 1) * 4;
         let nodes_bytes = u64::from(max_nodes) * 8;
-        if tris_bytes.len() as u64 > most || heads_bytes > most || nodes_bytes > most {
+        if total_tris_bytes > most || heads_bytes > most || nodes_bytes > most {
             return None;
         }
         let tex_buf = match textures {
@@ -1403,8 +1424,12 @@ impl Frame<'_> {
             }
             _ => None,
         };
-        let tris_buf = self.working_buffer(tris_bytes.len() as u64);
+        let tris_buf = self.working_buffer(total_tris_bytes);
         gpu.queue.write_buffer(&tris_buf, 0, tris_bytes);
+        if !tris.is_empty() && !mat_bytes.is_empty() {
+            gpu.queue
+                .write_buffer(&tris_buf, tris_bytes.len() as u64, mat_bytes);
+        }
         let heads = self.working_buffer(heads_bytes);
         let nodes = self.working_buffer(nodes_bytes);
 
@@ -1475,6 +1500,8 @@ impl Frame<'_> {
             tiles_x,
             stride,
             max_nodes,
+            part_mat_off,
+            part_mat_count,
         })
     }
 
@@ -1505,7 +1532,15 @@ impl Frame<'_> {
             ],
         );
         uniforms.resize(176, 0);
-        push_whole(&mut uniforms, &[depths.map_or(0, |d| d.first_col), 0, 0, 0]);
+        push_whole(
+            &mut uniforms,
+            &[
+                depths.map_or(0, |d| d.first_col),
+                binned.part_mat_off,
+                binned.part_mat_count,
+                0,
+            ],
+        );
         let u_buf = gpu
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {

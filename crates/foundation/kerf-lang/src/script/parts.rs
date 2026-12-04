@@ -535,24 +535,8 @@ impl Script<'_> {
         let existing_cell = self
             .project
             .clip(clip.as_str())
-            .and_then(|c| match &c.content {
-                Content::Generator { params, .. } => {
-                    params.get("fill_cell").and_then(|p| match p {
-                        kerf_model::Param::Static(kerf_model::Value::Number(n)) => Some(*n),
-                        _ => None,
-                    })
-                }
-                _ => None,
-            });
-        let line_cell = rest
-            .iter()
-            .find(|(k, _)| *k == "fill_cell")
-            .and_then(|(_, a)| match &a.value {
-                crate::lex::Atom::Word(w) | crate::lex::Atom::Str(w) => w.parse::<f64>().ok(),
-                _ => None,
-            })
-            .or(existing_cell)
-            .unwrap_or(0.1);
+            .and_then(crate::doc::existing_clip_fill_cell);
+        let line_cell = crate::doc::resolve_line_cell(&rest, existing_cell);
         for (key, arg) in rest {
             let def = lookup(key).ok_or_else(|| {
                 let hint = kerf_model::catalog::suggest_param(key, known_names())
@@ -560,20 +544,9 @@ impl Script<'_> {
                     .unwrap_or_default();
                 fields.error(arg, format!("no property `{key}`{hint} (has: {})", known()))
             })?;
-            let param = if key == "fill_line" {
-                crate::doc::parse_cell_relative_param(&arg.value, line_cell)
-                    .transpose()
-                    .map_err(|m| fields.error(arg, m))?
-                    .map_or_else(
-                        || {
-                            parse_param(&arg.value, def, clock.rate)
-                                .map_err(|m| fields.error(arg, m))
-                        },
-                        Ok,
-                    )?
-            } else {
-                parse_param(&arg.value, def, clock.rate).map_err(|m| fields.error(arg, m))?
-            };
+            let param =
+                crate::doc::parse_param_with_cell(key, &arg.value, def, clock.rate, line_cell)
+                    .map_err(|m| fields.error(arg, m))?;
             changes.push(ClipChange::Param(key.to_owned(), Some(param)));
         }
         fields.finish(2)?;

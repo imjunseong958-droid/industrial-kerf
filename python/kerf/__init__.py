@@ -1,0 +1,45 @@
+"""Standard Python authoring SDK for Industrial Kerf.
+
+Write normal Python (`for` loops, `numpy`, `PIL`, procedural PBR `.glb` 3D scenes,
+1:1 textured 2.5D/3D video relief molds, audio beat/cut detection, and DriveBlox
+Instance Memory) and compile deterministically to canonical `.kerf` IR rendered
+by Kerf's native `wgpu` engine.
+"""
+
+from .glb import (
+    Material,
+    Scene3D,
+    tex_checker,
+    tex_concrete,
+    tex_gradient,
+    tex_image,
+    tex_stripes,
+    tex_water,
+    tex_wood,
+)
+from .project import ClipRef, Project, Sequence
+from .vision import (
+    analyze_video_beats_and_cuts,
+    extract_foreground_mask,
+    extract_instance_crop,
+    mold_frame_to_glb,
+)
+
+__all__ = [
+    "ClipRef",
+    "Material",
+    "Project",
+    "Scene3D",
+    "Sequence",
+    "analyze_video_beats_and_cuts",
+    "extract_foreground_mask",
+    "extract_instance_crop",
+    "mold_frame_to_glb",
+    "tex_checker",
+    "tex_concrete",
+    "tex_gradient",
+    "tex_image",
+    "tex_stripes",
+    "tex_water",
+    "tex_wood",
+]
