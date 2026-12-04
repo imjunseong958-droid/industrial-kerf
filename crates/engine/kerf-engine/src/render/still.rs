@@ -213,13 +213,14 @@ pub fn missing_glyph_warnings(project: &Project) -> Vec<String> {
     warnings
 }
 
-/// Parse a `.kerf` document from disk, install its project-local looks and fonts, and resolve
-/// relative media and effect file paths against the document's folder. Returns the project and
-/// any warnings.
+/// Parse a `.kerf` document from disk, install its project-local looks and fonts, resolve
+/// relative media and effect file paths against the document's absolute folder, and materialize
+/// any declarative `Step::Synth` 3D assets whose target `.glb` is missing or stale.
 pub fn load_project_document(path: &Path) -> Result<(Project, Vec<kerf_model::Diagnostic>)> {
-    let text = std::fs::read_to_string(path)
+    let abs_path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = std::fs::read_to_string(&abs_path)
         .map_err(|error| EngineError::msg(format!("reading {}: {error}", path.display())))?;
-    let folder = path
+    let folder = abs_path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
@@ -230,6 +231,7 @@ pub fn load_project_document(path: &Path) -> Result<(Project, Vec<kerf_model::Di
         EngineError::msg(format!("{}: {}", path.display(), lines.join("; ")))
     })?;
     document.project.resolve_paths(Catalog::builtin(), folder);
+    crate::analysis::synth::materialize_project_synth(&document.project, folder)?;
     Ok((document.project, document.warnings))
 }
 
@@ -237,21 +239,95 @@ pub fn load_project_document(path: &Path) -> Result<(Project, Vec<kerf_model::Di
 #[derive(Clone, Debug)]
 pub struct FrameOptions {
     pub sequence: Option<String>,
+    /// Single timestamp (`48f` or `1.5`) or comma-separated list (`18f,70f,112f`) to tile into a contact sheet.
     pub at: String,
     pub scale: f64,
     pub captions: bool,
     pub frames: u32,
+    /// When set (`>= 1`), render `N` evenly spaced frames across the sequence into one contact sheet PNG.
+    pub sheet: Option<u32>,
     pub pass: kerf_model::Pass,
     pub matte: Vec<String>,
     pub gpu: bool,
     pub out: std::path::PathBuf,
 }
 
-/// Draw `options.frames` frames starting at `options.at` (seconds or `<n>f`), write the final PNG
-/// to `options.out`, and return timing and diagnostic metrics as JSON.
+fn parse_at_token(token: &str, rate: kerf_model::Rate) -> Result<i64> {
+    let trimmed = token.trim();
+    match trimmed.strip_suffix('f') {
+        Some(frames) => frames
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| EngineError::msg(format!("invalid --at frames `{trimmed}`"))),
+        None => {
+            let seconds: f64 = trimmed.parse().map_err(|_| {
+                EngineError::msg(format!("--at must be seconds or `<n>f`, got `{trimmed}`"))
+            })?;
+            let time = Time::from_seconds(seconds)
+                .ok_or_else(|| EngineError::msg(format!("--at `{trimmed}` is out of range")))?;
+            Ok(rate.frames_floor(time))
+        }
+    }
+}
+
+/// Pack `tiles` (same dimensions) into a grid contact sheet RGBA frame with a thin dark gutter.
+fn tile_contact_sheet(tiles: &[Frame]) -> (Frame, u32, u32) {
+    let n = tiles.len().max(1);
+    let cols = (n as f64).sqrt().ceil() as u32;
+    let rows = (n as u32).div_ceil(cols);
+    let tw = tiles[0].width;
+    let th = tiles[0].height;
+    let pad: u32 = if n > 1 { 4 } else { 0 };
+    let out_w = cols * tw + cols.saturating_sub(1) * pad;
+    let out_h = rows * th + rows.saturating_sub(1) * pad;
+    let mut rgba = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[0] = 18;
+        px[1] = 18;
+        px[2] = 22;
+        px[3] = 255;
+    }
+    for (idx, tile) in tiles.iter().enumerate() {
+        let col = (idx as u32) % cols;
+        let row = (idx as u32) / cols;
+        let ox = (col * (tw + pad)) as usize;
+        let oy = (row * (th + pad)) as usize;
+        let copy_w = tile.width.min(tw) as usize;
+        let copy_h = tile.height.min(th) as usize;
+        for y in 0..copy_h {
+            let src_off = y * (tile.width as usize) * 4;
+            let dst_off = ((oy + y) * (out_w as usize) + ox) * 4;
+            let len = copy_w * 4;
+            rgba[dst_off..dst_off + len].copy_from_slice(&tile.rgba[src_off..src_off + len]);
+        }
+    }
+    (
+        Frame {
+            width: out_w,
+            height: out_h,
+            rgba,
+        },
+        cols,
+        rows,
+    )
+}
+
+/// Draw `options.frames` frames starting at `options.at` (seconds or `<n>f`), or tile multiple
+/// frames into a contact sheet when `--at` is comma-separated or `options.sheet` is set, write
+/// the output PNG to `options.out`, and return timing and diagnostic metrics as JSON.
 pub fn render_frame_png(project: &Project, options: &FrameOptions) -> Result<serde_json::Value> {
     let catalog = Catalog::builtin();
     let hard_edges = options.pass == kerf_model::Pass::Ids || !options.matte.is_empty();
+    let tokens: Vec<&str> = options
+        .at
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Err(EngineError::msg("--at cannot be empty"));
+    }
+    let multi_sheet = options.sheet.is_some() || tokens.len() > 1;
     let compositor = Compositor::new(
         project,
         catalog,
@@ -263,7 +339,7 @@ pub fn render_frame_png(project: &Project, options: &FrameOptions) -> Result<ser
             pass: options.pass,
             matte: options.matte.clone(),
             hard_edges,
-            accel: if options.gpu || options.frames > 1 {
+            accel: if options.gpu || options.frames > 1 || multi_sheet {
                 kerf_compose::Accel::Auto
             } else {
                 kerf_compose::Accel::Never
@@ -272,25 +348,58 @@ pub fn render_frame_png(project: &Project, options: &FrameOptions) -> Result<ser
         },
     )?;
     let rate = compositor.rate();
-    let at = options.at.as_str();
-    let time = match at.strip_suffix('f') {
-        Some(frames) => {
-            let n: i64 = frames
-                .trim()
-                .parse()
-                .map_err(|_| EngineError::msg(format!("invalid --at frames `{at}`")))?;
-            rate.time_of(n)
+    let ms = |value: f64| (value * 10.0).round() / 10.0;
+
+    if multi_sheet {
+        let sample_frames: Vec<i64> = if tokens.len() > 1 {
+            tokens
+                .iter()
+                .map(|tok| parse_at_token(tok, rate))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            let count = options.sheet.unwrap_or(1).max(1);
+            let seq = crate::program::program_sequence(project, options.sequence.as_deref())?;
+            let total_frames = rate.frames_floor(seq.duration()).max(1);
+            (0..count)
+                .map(|i| {
+                    let frac = (f64::from(i) + 0.5) / f64::from(count);
+                    ((frac * total_frames as f64).floor() as i64).clamp(0, total_frames - 1)
+                })
+                .collect()
+        };
+        let started_all = std::time::Instant::now();
+        let mut tiles = Vec::with_capacity(sample_frames.len());
+        let mut times = Vec::with_capacity(sample_frames.len());
+        for &idx in &sample_frames {
+            let started = std::time::Instant::now();
+            tiles.push(compositor.frame(rate.time_of(idx), options.scale));
+            times.push(started.elapsed().as_secs_f64() * 1000.0);
         }
-        None => {
-            let seconds: f64 = at.trim().parse().map_err(|_| {
-                EngineError::msg(format!("--at must be seconds or `<n>f`, got `{at}`"))
-            })?;
-            let time = Time::from_seconds(seconds)
-                .ok_or_else(|| EngineError::msg(format!("--at `{at}` is out of range")))?;
-            rate.time_of(rate.frames_floor(time))
+        let (sheet, cols, rows) = tile_contact_sheet(&tiles);
+        if let Some(parent) = options.out.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
         }
-    };
-    let first = rate.frames_floor(time);
+        write_png(&sheet, &options.out)?;
+        let steady = &times[1.min(times.len() - 1)..];
+        return Ok(serde_json::json!({
+            "out": options.out,
+            "pass": options.pass.name(),
+            "sheet_count": sample_frames.len(),
+            "frames": sample_frames,
+            "cols": cols,
+            "rows": rows,
+            "width": sheet.width,
+            "height": sheet.height,
+            "ms": ms(times[0]),
+            "steady_ms": ms(steady.iter().sum::<f64>() / steady.len() as f64),
+            "total_ms": ms(started_all.elapsed().as_secs_f64() * 1000.0),
+            "problems": compositor.problems(),
+        }));
+    }
+
+    let first = parse_at_token(tokens[0], rate)?;
     let mut times = Vec::new();
     let mut frame = None;
     for index in first..first + i64::from(options.frames.max(1)) {
@@ -305,7 +414,6 @@ pub fn render_frame_png(project: &Project, options: &FrameOptions) -> Result<ser
         std::fs::create_dir_all(parent)?;
     }
     write_png(&frame, &options.out)?;
-    let ms = |value: f64| (value * 10.0).round() / 10.0;
     let steady = &times[1.min(times.len() - 1)..];
     Ok(serde_json::json!({
         "out": options.out,

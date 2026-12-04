@@ -130,6 +130,7 @@ pub(crate) fn export_format(file: &Path, format: Option<&str>) -> Result<kerf_in
 /// Reads `project.kerf` directly from disk unless `--kerfd` was explicitly requested (and
 /// `--direct` was not set), matching `kerf check`, `kerf frame`, and `kerf render`.
 pub(crate) fn run_export(
+    project: Option<&Path>,
     directory: &Path,
     kerfd: Option<&Path>,
     direct: bool,
@@ -137,7 +138,7 @@ pub(crate) fn run_export(
     format: kerf_interchange::Format,
     sequence: Option<&str>,
 ) -> Result<()> {
-    let project = if !direct && kerfd.is_some() {
+    let project = if !direct && kerfd.is_some() && project.is_none() {
         let runtime = runtime_for(directory, kerfd)?;
         let state = runtime.get_state().map_err(runtime_error)?;
         in_step(&state)?;
@@ -146,7 +147,7 @@ pub(crate) fn run_export(
         kerf_runtime::resolve_media_paths(&mut project, runtime.directory());
         project
     } else {
-        let doc_path = crate::direct::resolve_document(None, Some(directory))?;
+        let doc_path = crate::direct::resolve_document(project, Some(directory))?;
         let (project, _) = kerf_engine::render::still::load_project_document(&doc_path)?;
         project
     };

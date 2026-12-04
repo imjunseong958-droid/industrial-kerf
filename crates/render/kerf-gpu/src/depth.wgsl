@@ -757,7 +757,18 @@ fn clip_material(clip_id: u32) -> vec4<f32> {
 }
 
 fn is_legacy_material(mat: vec4<f32>) -> bool {
-    return mat.x >= 0.9999 && mat.y <= 0.0001 && mat.z <= 0.0001;
+    return mat.x >= 0.9999 && mat.y <= 0.0001 && mat.z <= 0.0001 && mat.w < 1.5;
+}
+
+// C¹-continuous cel-shading quantizer matching `kerf-compose/src/draw/three_d.rs::cel_quantize`.
+fn cel_quantize(x: f32, bands: f32) -> f32 {
+    let steps = max(bands - 1.0, 1.0);
+    let s = clamp(x, 0.0, 1.0) * steps;
+    let band = floor(s);
+    let frac = s - band;
+    let u = clamp((frac - 0.42) / 0.16, 0.0, 1.0);
+    let sm = u * u * (3.0 - 2.0 * u);
+    return clamp((band + sm) / steps, 0.0, 1.0);
 }
 
 // Analytical Karis/Lazarov directional-albedo split-sum approximation `(scale, bias)` for GGX.
@@ -864,7 +875,9 @@ fn shade(albedo: vec3<f32>, at: vec3<f32>, normal: vec3<f32>, outside: bool, cli
                 let fresnel = f0 + (vec3<f32>(1.0) - f0) * (om2 * om2 * om);
                 let spec = (d_pi * vis * norm_area) * fresnel * f_ms;
                 let diff = diffuse_albedo * (vec3<f32>(1.0) - fresnel);
-                sum += (diff + spec) * color * n_dot_l * through;
+                let raw_scale = n_dot_l * through;
+                let scale = select(raw_scale, cel_quantize(raw_scale, mat.w), mat.w >= 1.5);
+                sum += (diff + spec) * color * scale;
             }
         } else if scene.lights[index].what.z != 0u {
             let table_idx = scene.lights[index].what.y;

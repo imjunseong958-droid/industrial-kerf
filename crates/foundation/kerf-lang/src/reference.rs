@@ -101,7 +101,7 @@ lift|extract <clip> snaps to a pause, cut, musical beat, or sound onset.
 `shape.outline@1` adds an outline to a `gen=shape` clip, in order, by `mode` (add, subtract,
 intersect, difference), with the shape's own numbers and `x`, `y`, `rotation`.
 
-A media Kerf or a model makes has its steps under its line, written by `step` lines after `media add`: `render <sequence> {name}
+A media Kerf or a model makes has its steps under its line, written by `step` lines after `media add`: `synth {name} [spec=<file>] [kind=character|chair|humanoid ...]`, `render <sequence> {name}
 [size=WxH] [rate=<fps>] [pass=ids|depth|relative|normals|motion|clay] [matte=<clip>] [only=filmed]` (Kerf draws a guide, no sound, at a model's
 size and rate; `pass=depth`, `ids`, `clay`), `generate model=<name> prompt="…" [guide=|guide_<name>=|first=|last=|ref=<file>[@first|@last|@<n>f|@<s>s]]
 [signal=<clip>] [moves=<clip>] [cast=<name>] [style=<name>] [seconds=<n>] [size=WxH] [seed=<n>] [out={name}]`, or `join {part} … {name}`. `cast=`/`style=` name
@@ -144,7 +144,7 @@ pub fn reference(catalog: &Catalog) -> String {
         if omitted > 0 {
             writeln!(
                 out,
-                "- {omitted} more physics/PBR/border props (`vel_x..z`, `mass`, `restitution`, `friction`, `world_gravity`, `linear_drag`, `pin_distance`, `roughness`, `metallic`, `emissive`, `border_mode`): `look`"
+                "- {omitted} more physics/PBR/cel/ink/border props (`vel_x..z`, `mass`, `restitution`, `friction`, `world_gravity`, `linear_drag`, `pin_distance`, `roughness`, `metallic`, `emissive`, `cel_bands`, `ink`, `ink_color`, `border_mode`): `look`"
             )
             .expect("writing to a String cannot fail");
         }
@@ -255,6 +255,9 @@ const BRIEF_PHYSICS_PROPS: &[&str] = &[
     "roughness",
     "metallic",
     "emissive",
+    "cel_bands",
+    "ink",
+    "ink_color",
     "border_mode",
 ];
 

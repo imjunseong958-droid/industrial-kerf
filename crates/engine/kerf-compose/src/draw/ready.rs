@@ -346,9 +346,9 @@ impl Drawing {
             } => {
                 let inner = &self.sequences[*nested];
                 let shown = map.nested(time, inner.rate);
-                let image = self.draw_of(*nested, shown, scale, angle.as_ref());
+                let image = self.draw_nested_cached(*nested, shown, scale, angle.as_ref());
                 let per_source = image.w as f64 / f64::from(inner.width);
-                (Arc::new(image), per_source)
+                (image, per_source)
             }
             Source::Solid(color) => (
                 Arc::new(spare::filled(cw, ch, premultiplied(*color))),

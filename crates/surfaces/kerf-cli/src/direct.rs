@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 pub(crate) struct FrameArgs {
     /// `.kerf` document or project directory (defaults to `--dir` or `.`).
     pub(crate) project: Option<PathBuf>,
-    /// Where in the sequence: seconds, or frames with `f` (`48f`).
+    /// Where in the sequence: seconds, frames with `f` (`48f`), or comma-separated list (`18f,70f,112f`) for a contact sheet.
     #[arg(long, default_value = "0f")]
     pub(crate) at: String,
     /// Sequence id to draw; the first sequence when omitted.
@@ -39,6 +39,9 @@ pub(crate) struct FrameArgs {
     /// Draw this many frames on from `--at` and time them; the last is written.
     #[arg(long, default_value_t = 1)]
     pub(crate) frames: u32,
+    /// Sample this many evenly spaced frames across the sequence and tile them into one PNG contact sheet.
+    #[arg(long, value_name = "N")]
+    pub(crate) sheet: Option<u32>,
     /// Enable GPU acceleration even when drawing a single frame.
     #[arg(long)]
     pub(crate) gpu: bool,
@@ -69,6 +72,9 @@ pub(crate) struct RenderArgs {
     /// Omit audio from the rendered output.
     #[arg(long)]
     pub(crate) no_sound: bool,
+    /// Bypass and do not populate disk frame and section caches (for true cold benchmarks).
+    #[arg(long)]
+    pub(crate) no_cache: bool,
     /// Output video file path.
     #[arg(long)]
     pub(crate) out: PathBuf,
@@ -111,7 +117,7 @@ pub(crate) fn resolve_document(
     if !path.is_file() {
         bail!("no .kerf document at {}", path.display());
     }
-    Ok(path)
+    Ok(std::path::absolute(&path).unwrap_or(path))
 }
 
 fn project_folder(document: &Path) -> &Path {
@@ -133,6 +139,7 @@ pub(crate) fn run_frame(args: &FrameArgs, requested_dir: Option<&Path>) -> Resul
             scale: args.scale,
             captions: args.captions,
             frames: args.frames,
+            sheet: args.sheet,
             pass,
             matte: args.matte.clone(),
             gpu: args.gpu,
@@ -172,6 +179,16 @@ pub(crate) fn run_render(args: &RenderArgs, requested_dir: Option<&Path>) -> Res
             matte: args.matte.clone(),
             sound,
             project_dir: Some(project_folder(&path).to_path_buf()),
+            frame_cache: if args.no_cache {
+                kerf_engine::render::CacheFolder::Off
+            } else {
+                kerf_engine::render::CacheFolder::Default
+            },
+            section_cache: if args.no_cache {
+                kerf_engine::render::CacheFolder::Off
+            } else {
+                kerf_engine::render::CacheFolder::Default
+            },
             ..kerf_engine::render::RenderOptions::default()
         },
         None,
@@ -513,4 +530,52 @@ fn print_fx_detail(def: &FxDef) {
     for p in &def.params {
         println!("  {:24} {}", p.name, describe_param(p));
     }
+}
+
+pub(crate) fn run_cache_clean() -> Result<()> {
+    let Some(root) = kerf_paths::cache_dir() else {
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "cache_dir": null,
+                "removed_files": 0,
+                "removed_bytes": 0,
+            }))?
+        );
+        return Ok(());
+    };
+    let mut removed_files = 0u64;
+    let mut removed_bytes = 0u64;
+    for sub in ["frames", "sections"] {
+        let dir = root.join(sub);
+        if !dir.exists() {
+            continue;
+        }
+        let mut stack = vec![dir.clone()];
+        while let Some(cur) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(&cur) {
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    if let Ok(meta) = entry.metadata() {
+                        if meta.is_dir() {
+                            stack.push(path);
+                        } else {
+                            removed_files += 1;
+                            removed_bytes += meta.len();
+                        }
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir)?;
+    }
+    println!(
+        "{}",
+        serde_json::to_string(&json!({
+            "cache_dir": root,
+            "removed_files": removed_files,
+            "removed_bytes": removed_bytes,
+        }))?
+    );
+    Ok(())
 }

@@ -1060,6 +1060,7 @@ impl Gpu {
             used_buffers: Vec::new(),
             fields_to_keep: Vec::new(),
             pictures_to_keep: Vec::new(),
+            frame_memo: HashMap::new(),
             sent: HashMap::new(),
         }
     }
@@ -1149,6 +1150,9 @@ pub struct Picture {
     /// What it is kept under from frame to frame, which no kernel writes and no frame takes back.
     /// Whatever is drawn from it is a new picture, so a picture with this is as it was made.
     pub kept: Option<Arc<str>>,
+    /// True when this picture is memoized for reuse within the current [`Frame`] only: `release`
+    /// leaves its texture intact until the frame submits, without entering the cross-frame cache.
+    pub memo: bool,
 }
 
 /// One frame's work, recorded in order and submitted by [`Frame::finish`].
@@ -1172,6 +1176,8 @@ pub struct Frame<'a> {
     /// GPU-generated pictures to publish into `gpu.kept` strictly after this frame submits,
     /// while remaining immediately reusable by later commands within the same frame.
     pictures_to_keep: Vec<(String, usize, Picture)>,
+    /// Intra-frame DAG memoization table for repeated nested-sequence evaluations within one frame.
+    frame_memo: HashMap<String, Picture>,
     /// The footage [`Frame::decoded`] has sent up, each texture with what holds the bytes it was
     /// sent from. Held until the frame is submitted, so that nothing else comes to be where those
     /// bytes are while the frame knows them by it.
@@ -1465,12 +1471,14 @@ impl<'a> Frame<'a> {
             texture,
             view,
             kept: None,
+            memo: false,
         }
     }
 
-    /// Done with `picture` for now: a later command of this frame may overwrite it, unless it is kept.
+    /// Done with `picture` for now: a later command of this frame may overwrite it, unless it is kept
+    /// or memoized for reuse within this frame.
     pub fn release(&mut self, picture: Picture) {
-        if picture.kept.is_some() {
+        if picture.kept.is_some() || picture.memo {
             return;
         }
         self.working
@@ -2219,6 +2227,7 @@ impl<'a> Frame<'a> {
             texture,
             view,
             kept: None,
+            memo: false,
         }
     }
 
@@ -2275,6 +2284,7 @@ impl<'a> Frame<'a> {
             texture,
             view,
             kept: Some(key.into()),
+            memo: false,
         };
         gpu.kept().put(key, bytes, Kept::Picture(picture.clone()));
         picture
@@ -2331,10 +2341,28 @@ impl<'a> Frame<'a> {
             texture,
             view,
             kept: Some(key.into()),
+            memo: false,
         };
         self.pictures_to_keep
             .push((key.to_owned(), bytes, kept.clone()));
         Some(kept)
+    }
+
+    /// Intra-frame DAG memoization: evaluates `make` at most once per unique `key` within this
+    /// [`Frame`] and hands out clones whose texture stays protected from mid-frame recycling until
+    /// frame submission, without polluting the cross-frame `gpu.kept` LRU.
+    pub fn picture_memo(
+        &mut self,
+        key: &str,
+        make: impl FnOnce(&mut Self) -> Option<Picture>,
+    ) -> Option<Picture> {
+        if let Some(picture) = self.frame_memo.get(key) {
+            return Some(picture.clone());
+        }
+        let mut picture = make(self)?;
+        picture.memo = true;
+        self.frame_memo.insert(key.to_owned(), picture.clone());
+        Some(picture)
     }
 
     /// `picture` with every value by `coverage`, one number a pixel.

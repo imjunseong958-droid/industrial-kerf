@@ -24,11 +24,88 @@ fn from_spare(source: &Source) -> bool {
     matches!(source, Source::Solid(_) | Source::Nested { .. })
 }
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+type NestedMemoKey = (usize, usize, i64, u64, Option<Id>);
+
+struct CpuNestedMemo {
+    depth: usize,
+    entries: HashMap<NestedMemoKey, Arc<Image>>,
+}
+
+thread_local! {
+    static CPU_NESTED_MEMO: RefCell<CpuNestedMemo> = RefCell::new(CpuNestedMemo {
+        depth: 0,
+        entries: HashMap::new(),
+    });
+}
+
+struct CpuNestedMemoGuard;
+
+impl CpuNestedMemoGuard {
+    fn enter() -> Self {
+        CPU_NESTED_MEMO.with(|memo| {
+            memo.borrow_mut().depth += 1;
+        });
+        Self
+    }
+}
+
+impl Drop for CpuNestedMemoGuard {
+    fn drop(&mut self) {
+        CPU_NESTED_MEMO.with(|memo| {
+            let mut m = memo.borrow_mut();
+            m.depth = m.depth.saturating_sub(1);
+            if m.depth == 0 {
+                m.entries.clear();
+            }
+        });
+    }
+}
+
 impl Drawing {
     /// Sequence `index` at its time `at`, at `scale` of its canvas,
     /// transparent where nothing is.
     pub(super) fn draw(&self, index: usize, at: Time, scale: f64) -> Image {
+        let _memo = CpuNestedMemoGuard::enter();
         self.draw_of(index, at, scale, None)
+    }
+
+    /// Evaluate a nested sequence with per-frame DAG memoization on the CPU thread, avoiding
+    /// duplicate rasterization when one frame references the same `(sequence, time, scale, angle)`
+    /// multiple times.
+    pub(super) fn draw_nested_cached(
+        &self,
+        index: usize,
+        at: Time,
+        scale: f64,
+        angle: Option<&Id>,
+    ) -> Arc<Image> {
+        let key: NestedMemoKey = (
+            self as *const Drawing as usize,
+            index,
+            at.flicks(),
+            scale.to_bits(),
+            angle.cloned(),
+        );
+        if let Some(hit) = CPU_NESTED_MEMO.with(|memo| {
+            let m = memo.borrow();
+            (m.depth > 0)
+                .then(|| m.entries.get(&key).cloned())
+                .flatten()
+        }) {
+            return hit;
+        }
+        let drawn = Arc::new(self.draw_of(index, at, scale, angle));
+        CPU_NESTED_MEMO.with(|memo| {
+            let mut m = memo.borrow_mut();
+            if m.depth > 0 {
+                m.entries.insert(key, Arc::clone(&drawn));
+            }
+        });
+        drawn
     }
 
     /// [`Drawing::draw`], of the one track `angle` when it names one.
@@ -715,8 +792,28 @@ impl Drawing {
                 )
             }
         };
-        let (mut picture, depth, mut within) =
-            three_d::mesh::draw(scene, plan, &placement, size, shade);
+        let ink_opt = (self.pass == Pass::Picture)
+            .then(|| three_d::mesh::clip_ink(plan, time, size.1 as f64))
+            .flatten();
+        let (mut picture, depth, mut within) = if let Some((ink_px, ink_color)) = ink_opt {
+            let (mut pic, mut d, mut w_box, normals) =
+                three_d::mesh::draw_with_normals(scene, plan, &placement, size, shade);
+            three_d::mesh::apply_ink_contour(
+                &mut pic,
+                Some(&normals),
+                &mut d,
+                &w_box,
+                ink_px,
+                ink_color,
+            );
+            let pad = ink_px.ceil() as usize + 1;
+            w_box.columns =
+                w_box.columns.start.saturating_sub(pad)..(w_box.columns.end + pad).min(size.0);
+            w_box.rows = w_box.rows.start.saturating_sub(pad)..(w_box.rows.end + pad).min(size.1);
+            (pic, d, w_box)
+        } else {
+            three_d::mesh::draw(scene, plan, &placement, size, shade)
+        };
         if let Some((Reveal::Wipe { angle, softness }, progress)) = reveal {
             let covered = wipe::coverage(picture.w, picture.h, angle, softness, progress);
             picture.mul_coverage(&covered);

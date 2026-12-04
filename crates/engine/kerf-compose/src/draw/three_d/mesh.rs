@@ -487,17 +487,19 @@ impl Mesh {
         ctrl: Option<&super::gltf::PoseControl>,
     ) -> Self {
         let (middle, _, tall) = fit(read);
-        let (points, normals) = match ctrl {
+        let (mut points, normals) = match ctrl {
             Some(ctrl) => read.posed_controlled(ctrl),
             None => (read.points.clone(), read.normals.clone()),
         };
+        let scale = height / tall;
+        for point in &mut points {
+            *point = times(minus(*point, middle), scale);
+        }
         Self {
-            points: points
-                .iter()
-                .map(|point| times(minus(*point, middle), height / tall))
-                .collect(),
+            points,
             normals,
-            triangles: read.triangles.clone(),
+            // Borrow `read.triangles` via `Mesh::tris()` with zero per-frame allocation/clone.
+            triangles: Vec::new(),
             parts: read
                 .parts
                 .iter()
@@ -571,6 +573,14 @@ impl Mesh {
         }
     }
 
+    /// Triangle index slice, borrowing `file.triangles` without cloning when backed by a glTF.
+    #[inline]
+    fn tris(&self) -> &[[u32; 3]] {
+        self.file
+            .as_deref()
+            .map_or(self.triangles.as_slice(), |file| file.triangles.as_slice())
+    }
+
     fn part_of(&self, triangle: usize) -> Option<&Part> {
         let part = self.parts.partition_point(|part| part.end <= triangle);
         self.parts.get(part)
@@ -583,7 +593,7 @@ impl Mesh {
             return part.color;
         };
         let mut color = part.color;
-        let corners = self.triangles[triangle];
+        let corners = self.tris()[triangle];
         for (channel, color) in color.iter_mut().enumerate() {
             *color *= corners
                 .iter()
@@ -609,7 +619,7 @@ impl Mesh {
 
     /// Where on its part's picture each corner of `triangle` is.
     fn places(&self, triangle: usize) -> [[f64; 2]; 3] {
-        self.triangles[triangle].map(|corner| {
+        self.tris()[triangle].map(|corner| {
             self.file
                 .as_ref()
                 .map_or([0.0; 2], |file| file.uvs[corner as usize].map(f64::from))
@@ -619,21 +629,7 @@ impl Mesh {
 
 /// The box a file's mesh fills at rest: its middle, its size, and how tall it is taken to be.
 fn fit(read: &super::gltf::Read) -> (Vector, Vector, f64) {
-    let (mut least, mut most) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for point in &read.points {
-        for axis in 0..3 {
-            least[axis] = least[axis].min(point[axis]);
-            most[axis] = most[axis].max(point[axis]);
-        }
-    }
-    let size = minus(most, least);
-    // Flat as a sheet lying down, it is as wide as it was to be tall.
-    let tall = if size[1] > 1e-12 {
-        size[1]
-    } else {
-        size[0].max(size[2]).max(1e-12)
-    };
-    (times(add(least, most), 0.5), size, tall)
+    read.fit_bounds()
 }
 
 /// What a `gen=mesh` clip's file holds besides its triangles, for one who is to write of it.
@@ -1268,7 +1264,7 @@ pub(in crate::draw) fn in_the_world(
         points,
         closed: mesh.closed(),
         convex: mesh.file.is_none(),
-        triangles: mesh.triangles,
+        triangles: mesh.tris().to_vec(),
     }
 }
 
@@ -1796,6 +1792,36 @@ pub(in crate::draw) fn draw(
     (w, h): (usize, usize),
     shade: Shade,
 ) -> (Image, Vec<f32>, Within) {
+    let (out, depth, within, _) = draw_inner(scene, plan, placement, (w, h), shade, false);
+    (out, depth, within)
+}
+
+/// Fused single-pass CPU mesh rasterization outputting BOTH lit picture AND camera-space normals
+/// in one skinning/projection/2×2-MSAA pass (used when a 3D clip enables `ink > 0`).
+pub(in crate::draw) fn draw_with_normals(
+    scene: &Scene,
+    plan: &ClipPlan,
+    placement: &Placement,
+    (w, h): (usize, usize),
+    shade: Shade,
+) -> (Image, Vec<f32>, Within, Image) {
+    let (out, depth, within, normals) = draw_inner(scene, plan, placement, (w, h), shade, true);
+    (
+        out,
+        depth,
+        within,
+        normals.expect("want_normals=true always populates normals image"),
+    )
+}
+
+fn draw_inner(
+    scene: &Scene,
+    plan: &ClipPlan,
+    placement: &Placement,
+    (w, h): (usize, usize),
+    shade: Shade,
+    want_normals: bool,
+) -> (Image, Vec<f32>, Within, Option<Image>) {
     let (mesh, space, points) = at_moment(scene, plan, placement);
     // The ways are square to each other, so a side faces along each by its length less.
     let ways = [space.x, space.y, space.z];
@@ -1837,11 +1863,12 @@ pub(in crate::draw) fn draw(
     // a texel is as large as a place read, by how much of the picture and of the screen the
     // triangle covers.
     let pictured = mesh.parts.iter().any(|part| part.texture.is_some());
-    let mut sizes = vec![0.0f32; if pictured { mesh.triangles.len() } else { 0 }];
+    let mesh_tris = mesh.tris();
+    let mut sizes = vec![0.0f32; if pictured { mesh_tris.len() } else { 0 }];
     // Its triangles on the screen, in their order: one that is the nearest at a place keeps it
     // from another as near that comes after.
-    let mut on_screen: Vec<(u32, OnScreen)> = Vec::with_capacity(mesh.triangles.len());
-    for (index, triangle) in mesh.triangles.iter().enumerate() {
+    let mut on_screen: Vec<(u32, OnScreen)> = Vec::with_capacity(mesh_tris.len());
+    for (index, triangle) in mesh_tris.iter().enumerate() {
         let corners = [0, 1, 2].map(|corner| Cut {
             seen: seen[triangle[corner] as usize],
             of: [0, 1, 2].map(|other| if other == corner { 1.0 } else { 0.0 }),
@@ -1908,7 +1935,7 @@ pub(in crate::draw) fn draw(
     };
     // A place of a triangle among `all`, the points of the mesh, by its shares of two corners.
     let place = |triangle: u32, of: [f32; 2], all: &[Vector]| -> Vector {
-        let corners = mesh.triangles[triangle as usize];
+        let corners = mesh_tris[triangle as usize];
         let shares = [
             f64::from(of[0]),
             f64::from(of[1]),
@@ -1942,7 +1969,7 @@ pub(in crate::draw) fn draw(
             }
             Shade::Near => [kerf_draw::color::to_linear(scene.nearness(f64::from(ahead))); 3],
             Shade::Facing | Shade::Clay => {
-                let corners = mesh.triangles[triangle as usize];
+                let corners = mesh_tris[triangle as usize];
                 let shares = [
                     f64::from(of[0]),
                     f64::from(of[1]),
@@ -1962,7 +1989,7 @@ pub(in crate::draw) fn draw(
                 }
             }
             Shade::Lit(receiver) => {
-                let corners = mesh.triangles[triangle as usize];
+                let corners = mesh_tris[triangle as usize];
                 let shares = [
                     f64::from(of[0]),
                     f64::from(of[1]),
@@ -1992,7 +2019,24 @@ pub(in crate::draw) fn draw(
             }
         }
     };
+    let facing_at = |triangle: u32, of: [f32; 2]| -> [f32; 3] {
+        let corners = mesh_tris[triangle as usize];
+        let shares = [
+            f64::from(of[0]),
+            f64::from(of[1]),
+            f64::from(1.0 - of[0] - of[1]),
+        ];
+        let mixed = |all: &[Vector]| {
+            let mut sum = [0.0; 3];
+            for (corner, share) in corners.iter().zip(shares) {
+                sum = add(sum, times(all[*corner as usize], share));
+            }
+            sum
+        };
+        scene.facing(mixed(&points), unit(mixed(&normals)))
+    };
     let mut out = Image::new(w, h);
+    let mut normals_img = want_normals.then(|| Image::new(w, h));
     // Infinitely far all over, written by every core: one writing it all took longer than a
     // small mesh takes to draw.
     let mut depth = vec![0.0f32; w * h];
@@ -2001,55 +2045,115 @@ pub(in crate::draw) fn draw(
         .for_each(|row| row.fill(f32::INFINITY));
     let share = 1.0 / (SAMPLES * SAMPLES) as f32;
     // Only the pixels its triangles reach: every other is clear and infinitely far, as made.
-    out.px
-        .par_chunks_mut(w.max(1) * 4)
-        .zip(depth.par_chunks_mut(w.max(1)))
-        .enumerate()
-        .skip(rows.start)
-        .take(rows.len())
-        .for_each(|(y, (row, depth))| {
-            for x in columns.clone() {
-                let mut sum = [0.0f32; 4];
-                // A pixel is mostly of one triangle, which is then lit once.
-                let mut last: Option<(u32, [f32; 3])> = None;
-                for place in 0..SAMPLES * SAMPLES {
-                    let at =
-                        nearest.at(x * SAMPLES + place % SAMPLES, y * SAMPLES + place / SAMPLES);
-                    let triangle = nearest.triangle[at];
-                    if triangle == NONE {
-                        continue;
+    if let Some(ref mut n_img) = normals_img {
+        out.px
+            .par_chunks_mut(w.max(1) * 4)
+            .zip(depth.par_chunks_mut(w.max(1)))
+            .zip(n_img.px.par_chunks_mut(w.max(1) * 4))
+            .enumerate()
+            .skip(rows.start)
+            .take(rows.len())
+            .for_each(|(y, ((row, depth), n_row))| {
+                for x in columns.clone() {
+                    let mut sum = [0.0f32; 4];
+                    let mut n_sum = [0.0f32; 4];
+                    let mut last: Option<(u32, [f32; 3])> = None;
+                    for place in 0..SAMPLES * SAMPLES {
+                        let at = nearest
+                            .at(x * SAMPLES + place % SAMPLES, y * SAMPLES + place / SAMPLES);
+                        let triangle = nearest.triangle[at];
+                        if triangle == NONE {
+                            continue;
+                        }
+                        let ahead = nearest.ahead[at];
+                        depth[x] = depth[x].min(ahead);
+                        let once = match shade {
+                            Shade::Near | Shade::Facing | Shade::Clay | Shade::Moving(..) => false,
+                            Shade::Flat(_) => true,
+                            Shade::Lit(_) => {
+                                !mesh.part_of(triangle as usize).is_some_and(|p| p.own)
+                            }
+                        };
+                        let color = match last {
+                            Some((lit, color)) if lit == triangle && once => color,
+                            _ => colored(triangle, nearest.of[at], ahead),
+                        };
+                        last = Some((triangle, color));
+                        for (sum, channel) in sum.iter_mut().zip(color) {
+                            *sum += channel * share;
+                        }
+                        sum[3] += share;
+                        let nf = facing_at(triangle, nearest.of[at]);
+                        for (ns, ch) in n_sum.iter_mut().zip(nf) {
+                            *ns += ch * share;
+                        }
+                        n_sum[3] += share;
                     }
-                    let ahead = nearest.ahead[at];
-                    depth[x] = depth[x].min(ahead);
-                    // Its own colors change within a pixel, and are read at each place.
-                    let once = match shade {
-                        Shade::Near | Shade::Facing | Shade::Clay | Shade::Moving(..) => false,
-                        Shade::Flat(_) => true,
-                        Shade::Lit(_) => !mesh.part_of(triangle as usize).is_some_and(|p| p.own),
-                    };
-                    let color = match last {
-                        Some((lit, color)) if lit == triangle && once => color,
-                        _ => colored(triangle, nearest.of[at], ahead),
-                    };
-                    last = Some((triangle, color));
-                    for (sum, channel) in sum.iter_mut().zip(color) {
-                        *sum += channel * share;
+                    if let Shade::Flat(color) = &shade {
+                        sum = if sum[3] >= 0.5 {
+                            [color[0], color[1], color[2], 1.0]
+                        } else {
+                            depth[x] = f32::INFINITY;
+                            [0.0; 4]
+                        };
                     }
-                    sum[3] += share;
+                    row[x * 4..x * 4 + 4].copy_from_slice(&sum);
+                    n_row[x * 4..x * 4 + 4].copy_from_slice(&n_sum);
                 }
-                // An ids pass says which clip a pixel is of, and a pixel half of one is of none:
-                // there it is the mesh's or it is not.
-                if let Shade::Flat(color) = &shade {
-                    sum = if sum[3] >= 0.5 {
-                        [color[0], color[1], color[2], 1.0]
-                    } else {
-                        depth[x] = f32::INFINITY;
-                        [0.0; 4]
-                    };
+            });
+    } else {
+        out.px
+            .par_chunks_mut(w.max(1) * 4)
+            .zip(depth.par_chunks_mut(w.max(1)))
+            .enumerate()
+            .skip(rows.start)
+            .take(rows.len())
+            .for_each(|(y, (row, depth))| {
+                for x in columns.clone() {
+                    let mut sum = [0.0f32; 4];
+                    // A pixel is mostly of one triangle, which is then lit once.
+                    let mut last: Option<(u32, [f32; 3])> = None;
+                    for place in 0..SAMPLES * SAMPLES {
+                        let at = nearest
+                            .at(x * SAMPLES + place % SAMPLES, y * SAMPLES + place / SAMPLES);
+                        let triangle = nearest.triangle[at];
+                        if triangle == NONE {
+                            continue;
+                        }
+                        let ahead = nearest.ahead[at];
+                        depth[x] = depth[x].min(ahead);
+                        // Its own colors change within a pixel, and are read at each place.
+                        let once = match shade {
+                            Shade::Near | Shade::Facing | Shade::Clay | Shade::Moving(..) => false,
+                            Shade::Flat(_) => true,
+                            Shade::Lit(_) => {
+                                !mesh.part_of(triangle as usize).is_some_and(|p| p.own)
+                            }
+                        };
+                        let color = match last {
+                            Some((lit, color)) if lit == triangle && once => color,
+                            _ => colored(triangle, nearest.of[at], ahead),
+                        };
+                        last = Some((triangle, color));
+                        for (sum, channel) in sum.iter_mut().zip(color) {
+                            *sum += channel * share;
+                        }
+                        sum[3] += share;
+                    }
+                    // An ids pass says which clip a pixel is of, and a pixel half of one is of none:
+                    // there it is the mesh's or it is not.
+                    if let Shade::Flat(color) = &shade {
+                        sum = if sum[3] >= 0.5 {
+                            [color[0], color[1], color[2], 1.0]
+                        } else {
+                            depth[x] = f32::INFINITY;
+                            [0.0; 4]
+                        };
+                    }
+                    row[x * 4..x * 4 + 4].copy_from_slice(&sum);
                 }
-                row[x * 4..x * 4 + 4].copy_from_slice(&sum);
-            }
-        });
+            });
+    }
     if scene.aperture > 0.0 {
         let mut radii = scene.blur_radii(&depth);
         for (radius, depth) in radii.iter_mut().zip(&depth) {
@@ -2059,9 +2163,9 @@ pub(in crate::draw) fn draw(
         }
         out = super::super::focus::blurred(&out, &radii);
         // Blurred, it reaches past where its triangles do.
-        return (out, depth, Within::all((w, h)));
+        return (out, depth, Within::all((w, h)), normals_img);
     }
-    (out, depth, Within { columns, rows })
+    (out, depth, Within { columns, rows }, normals_img)
 }
 
 /// Tight screen-space cropped G-buffer (Domain of Definition) for deferred GPU mesh shading.
@@ -2119,9 +2223,10 @@ pub(in crate::draw) fn draw_gbuffer(
         )
     };
     let pictured = mesh.parts.iter().any(|part| part.texture.is_some());
-    let mut on_screen: Vec<(u32, OnScreen)> = Vec::with_capacity(mesh.triangles.len());
-    let mut sizes = vec![0.0f32; if pictured { mesh.triangles.len() } else { 0 }];
-    for (index, triangle) in mesh.triangles.iter().enumerate() {
+    let mesh_tris = mesh.tris();
+    let mut on_screen: Vec<(u32, OnScreen)> = Vec::with_capacity(mesh_tris.len());
+    let mut sizes = vec![0.0f32; if pictured { mesh_tris.len() } else { 0 }];
+    for (index, triangle) in mesh_tris.iter().enumerate() {
         let corners = [0, 1, 2].map(|corner| Cut {
             seen: seen[triangle[corner] as usize],
             of: [0, 1, 2].map(|other| if other == corner { 1.0 } else { 0.0 }),
@@ -2231,7 +2336,7 @@ pub(in crate::draw) fn draw_gbuffer(
                         lit_hits += 1;
                         prev_col
                     } else {
-                        let corners = mesh.triangles[triangle as usize];
+                        let corners = mesh_tris[triangle as usize];
                         let mixed = |all: &[Vector]| {
                             let mut sum = [0.0; 3];
                             for (corner, s) in corners.iter().zip(shares) {
@@ -2399,9 +2504,10 @@ pub(in crate::draw) fn draw_gbuffer_bins(
                 )
             };
             let pictured = mesh.parts.iter().any(|part| part.texture.is_some());
-            let mut on_screen: Vec<(u32, OnScreen)> = Vec::with_capacity(mesh.triangles.len());
-            let mut sizes = vec![0.0f32; if pictured { mesh.triangles.len() } else { 0 }];
-            for (index, triangle) in mesh.triangles.iter().enumerate() {
+            let mesh_tris = mesh.tris();
+            let mut on_screen: Vec<(u32, OnScreen)> = Vec::with_capacity(mesh_tris.len());
+            let mut sizes = vec![0.0f32; if pictured { mesh_tris.len() } else { 0 }];
+            for (index, triangle) in mesh_tris.iter().enumerate() {
                 let corners = [0, 1, 2].map(|corner| Cut {
                     seen: seen[triangle[corner] as usize],
                     of: [0, 1, 2].map(|other| if other == corner { 1.0 } else { 0.0 }),
@@ -2499,7 +2605,7 @@ pub(in crate::draw) fn draw_gbuffer_bins(
                             lit_hits += 1;
                             prev_col
                         } else {
-                            let corners = mesh.triangles[triangle as usize];
+                            let corners = mesh_tris[triangle as usize];
                             let mixed = |all: &[Vector]| {
                                 let mut sum = [0.0; 3];
                                 for (corner, s) in corners.iter().zip(shares) {
@@ -2919,31 +3025,36 @@ pub(in crate::draw) fn pack_gpu_tris(
         .enumerate()
         .map(
             |(spec_i, ((plan, _placement, clip_id), (mesh, space, points)))| {
+                let mesh_tris = mesh.tris();
+                let par_inner = specs.len() == 1 && mesh_tris.len() >= 1_024;
                 let ways = [space.x, space.y, space.z];
-                let normals: Vec<Vector> = mesh
-                    .normals
-                    .iter()
-                    .map(|normal| {
-                        let along = |axis: usize| {
-                            times(
-                                ways[axis],
-                                normal[axis] / dot(ways[axis], ways[axis]).max(1e-18),
-                            )
-                        };
-                        unit(add(add(along(0), along(1)), along(2)))
-                    })
-                    .collect();
-                let seen: Vec<Vector> = points
-                    .iter()
-                    .map(|point| {
-                        let from = minus(*point, scene.camera.eye);
-                        [
-                            dot(from, scene.camera.right),
-                            dot(from, scene.camera.down),
-                            dot(from, scene.camera.forward),
-                        ]
-                    })
-                    .collect();
+                let xform_normal = |normal: &Vector| -> Vector {
+                    let along = |axis: usize| {
+                        times(
+                            ways[axis],
+                            normal[axis] / dot(ways[axis], ways[axis]).max(1e-18),
+                        )
+                    };
+                    unit(add(add(along(0), along(1)), along(2)))
+                };
+                let normals: Vec<Vector> = if par_inner {
+                    mesh.normals.par_iter().map(xform_normal).collect()
+                } else {
+                    mesh.normals.iter().map(xform_normal).collect()
+                };
+                let to_seen = |point: &Vector| -> Vector {
+                    let from = minus(*point, scene.camera.eye);
+                    [
+                        dot(from, scene.camera.right),
+                        dot(from, scene.camera.down),
+                        dot(from, scene.camera.forward),
+                    ]
+                };
+                let seen: Vec<Vector> = if par_inner {
+                    points.par_iter().map(to_seen).collect()
+                } else {
+                    points.iter().map(to_seen).collect()
+                };
                 let later_seen: Option<Vec<Vector>> = next_motion.and_then(|(next, placements)| {
                     let (_, _, later) = at_moment(next, plan, &placements[spec_i]);
                     (later.len() == points.len()).then(|| {
@@ -2971,253 +3082,275 @@ pub(in crate::draw) fn pack_gpu_tris(
                 let spec_atlas =
                     spec_atlas_idx[spec_i].map(|idx| (&unique_atlases[idx], atlas_level_base[idx]));
 
-                let mut out = Vec::with_capacity(mesh.triangles.len() * stride as usize);
-                let mut node_budget = 0u64;
-                for (tri_i, tri) in mesh.triangles.iter().enumerate() {
-                    let corners = [0, 1, 2].map(|corner| Cut {
-                        seen: seen[tri[corner] as usize],
-                        of: [0, 1, 2].map(|other| if other == corner { 1.0 } else { 0.0 }),
-                    });
-                    let cut = cut_near(&corners, near);
-                    if cut.len() < 3 {
-                        continue;
-                    }
-                    let part = mesh.part_of(tri_i);
-                    let color = part.map_or([1.0; 3], |p| p.color);
-                    let is_own = part.is_some_and(|p| p.own);
-                    let tag_f32 = ((*clip_id << 1) | u32::from(is_own)) as f32;
-                    let tri_n = [
-                        normals[tri[0] as usize],
-                        normals[tri[1] as usize],
-                        normals[tri[2] as usize],
-                    ];
-                    let tri_later = later_seen.as_ref().map(|ls| {
-                        [
-                            ls[tri[0] as usize],
-                            ls[tri[1] as usize],
-                            ls[tri[2] as usize],
-                        ]
-                    });
-                    let mix3 = |arr: &[Vector; 3], of: [f64; 3]| -> Vector {
-                        add(
-                            add(times(arr[0], of[0]), times(arr[1], of[1])),
-                            times(arr[2], of[2]),
-                        )
-                    };
-
-                    // Pre-compute per-triangle own albedo metadata (vertex colors, UVs, mipmap LOD,
-                    // texture level index, wrap bits) when `is_own && has_own`.
-                    let (base_c0, base_c1, base_c2, tri_vc, tri_uv, tri_lod) = if is_own && has_own
-                    {
-                        let vc = [0, 1, 2].map(|corner| {
-                            let raw = mesh
-                                .file
-                                .as_ref()
-                                .map_or([1.0; 3], |file| file.colors[tri[corner] as usize]);
+                let pack_range = |start: usize, tris_slice: &[[u32; 3]]| -> (Vec<f32>, u64) {
+                    let mut out = Vec::with_capacity(tris_slice.len() * stride as usize);
+                    let mut node_budget = 0u64;
+                    for (offset, tri) in tris_slice.iter().enumerate() {
+                        let tri_i = start + offset;
+                        let corners = [0, 1, 2].map(|corner| Cut {
+                            seen: seen[tri[corner] as usize],
+                            of: [0, 1, 2].map(|other| if other == corner { 1.0 } else { 0.0 }),
+                        });
+                        let cut = cut_near(&corners, near);
+                        if cut.len() < 3 {
+                            continue;
+                        }
+                        let part = mesh.part_of(tri_i);
+                        let color = part.map_or([1.0; 3], |p| p.color);
+                        let is_own = part.is_some_and(|p| p.own);
+                        let tag_f32 = ((*clip_id << 1) | u32::from(is_own)) as f32;
+                        let tri_n = [
+                            normals[tri[0] as usize],
+                            normals[tri[1] as usize],
+                            normals[tri[2] as usize],
+                        ];
+                        let tri_later = later_seen.as_ref().map(|ls| {
                             [
-                                f64::from(color[0] * raw[0]),
-                                f64::from(color[1] * raw[1]),
-                                f64::from(color[2] * raw[2]),
+                                ls[tri[0] as usize],
+                                ls[tri[1] as usize],
+                                ls[tri[2] as usize],
                             ]
                         });
-                        let places = mesh.places(tri_i);
-                        let (tex_plus_1, wrap_bits, lod) =
-                            match (part.and_then(|p| p.texture), spec_atlas) {
-                                (Some((tex_idx, wrap)), Some((atlas, level_base))) => {
-                                    let lod = mesh
-                                        .file
-                                        .as_ref()
-                                        .and_then(|file| file.textures.get(tex_idx))
-                                        .map_or(0.0f32, |tex| {
-                                            let on = [cut[0], cut[1], cut[2]].map(|c| {
-                                                let (x, y, _) = onto(c);
-                                                let place = [0, 1].map(|axis| {
-                                                    (0..3)
-                                                        .map(|corner| {
-                                                            c.of[corner] * places[corner][axis]
-                                                        })
-                                                        .sum::<f64>()
+                        let mix3 = |arr: &[Vector; 3], of: [f64; 3]| -> Vector {
+                            add(
+                                add(times(arr[0], of[0]), times(arr[1], of[1])),
+                                times(arr[2], of[2]),
+                            )
+                        };
+
+                        // Pre-compute per-triangle own albedo metadata (vertex colors, UVs, mipmap
+                        // LOD, texture level index, wrap bits) when `is_own && has_own`.
+                        let (base_c0, base_c1, base_c2, tri_vc, tri_uv, tri_lod) = if is_own
+                            && has_own
+                        {
+                            let vc = [0, 1, 2].map(|corner| {
+                                let raw = mesh
+                                    .file
+                                    .as_ref()
+                                    .map_or([1.0; 3], |file| file.colors[tri[corner] as usize]);
+                                [
+                                    f64::from(color[0] * raw[0]),
+                                    f64::from(color[1] * raw[1]),
+                                    f64::from(color[2] * raw[2]),
+                                ]
+                            });
+                            let places = mesh.places(tri_i);
+                            let (tex_plus_1, wrap_bits, lod) =
+                                match (part.and_then(|p| p.texture), spec_atlas) {
+                                    (Some((tex_idx, wrap)), Some((atlas, level_base))) => {
+                                        let lod = mesh
+                                            .file
+                                            .as_ref()
+                                            .and_then(|file| file.textures.get(tex_idx))
+                                            .map_or(0.0f32, |tex| {
+                                                let on = [cut[0], cut[1], cut[2]].map(|c| {
+                                                    let (x, y, _) = onto(c);
+                                                    let place = [0, 1].map(|axis| {
+                                                        (0..3)
+                                                            .map(|corner| {
+                                                                c.of[corner] * places[corner][axis]
+                                                            })
+                                                            .sum::<f64>()
+                                                    });
+                                                    ((x, y), place)
                                                 });
-                                                ((x, y), place)
+                                                let tri_area = |[a, b, c]: [(f64, f64); 3]| {
+                                                    ((b.0 - a.0) * (c.1 - a.1)
+                                                        - (b.1 - a.1) * (c.0 - a.0))
+                                                        .abs()
+                                                };
+                                                let (wide, tall) = tex.size();
+                                                let texels = tri_area(
+                                                    on.map(|(_, place)| (place[0], place[1])),
+                                                ) * (wide * tall) as f64;
+                                                let read = tri_area(on.map(|(screen, _)| screen));
+                                                if texels > 0.0 && read > 0.0 {
+                                                    (0.5 * (texels / read).log2()).max(0.0) as f32
+                                                } else {
+                                                    0.0
+                                                }
                                             });
-                                            let tri_area = |[a, b, c]: [(f64, f64); 3]| {
-                                                ((b.0 - a.0) * (c.1 - a.1)
-                                                    - (b.1 - a.1) * (c.0 - a.0))
-                                                    .abs()
-                                            };
-                                            let (wide, tall) = tex.size();
-                                            let texels =
-                                                tri_area(on.map(|(_, place)| (place[0], place[1])))
-                                                    * (wide * tall) as f64;
-                                            let read = tri_area(on.map(|(screen, _)| screen));
-                                            if texels > 0.0 && read > 0.0 {
-                                                (0.5 * (texels / read).log2()).max(0.0) as f32
-                                            } else {
-                                                0.0
-                                            }
-                                        });
-                                    let entry = level_base + atlas.first_levels[tex_idx] + 1;
-                                    (entry as f32, super::texture::wrap_bits(wrap) as f32, lod)
-                                }
-                                _ => (0.0, 0.0, 0.0),
-                            };
-                        (tex_plus_1, wrap_bits, 0.0, vc, places, lod)
-                    } else {
-                        (
-                            color[0],
-                            color[1],
-                            color[2],
-                            [[0.0; 3]; 3],
-                            [[0.0; 2]; 3],
-                            0.0,
-                        )
-                    };
-
-                    let v0 = onto(cut[0]);
-                    for last in 2..cut.len() {
-                        let mut v1 = onto(cut[last - 1]);
-                        let mut v2 = onto(cut[last]);
-                        // Compute winding, area, and top-left edge ownership on the exact f32 vertex
-                        // coordinates the GPU rasterizer evaluates, so sliver silhouette triangles
-                        // never flip sign when rounded from f64 to f32.
-                        let (ax, ay) = (f64::from(v0.0 as f32), f64::from(v0.1 as f32));
-                        let (mut bx, mut by) = (f64::from(v1.0 as f32), f64::from(v1.1 as f32));
-                        let (mut cx, mut cy) = (f64::from(v2.0 as f32), f64::from(v2.1 as f32));
-                        let mut area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-                        if area.abs() <= 1e-12 {
-                            continue;
-                        }
-                        if area < 0.0 {
-                            std::mem::swap(&mut v1, &mut v2);
-                            std::mem::swap(&mut bx, &mut cx);
-                            std::mem::swap(&mut by, &mut cy);
-                            area = -area;
-                        }
-                        let min_x = ax.min(bx).min(cx);
-                        let max_x = ax.max(bx).max(cx);
-                        let min_y = ay.min(by).min(cy);
-                        let max_y = ay.max(by).max(cy);
-                        if max_x < 0.5 || max_y < 0.5 || min_x >= sub_w || min_y >= sub_h {
-                            continue;
-                        }
-                        let sx0 = (min_x - 0.5).floor().max(0.0) as u32;
-                        let sx1 = ((max_x - 0.5).ceil().max(0.0) as u32).min(max_sx);
-                        let sy0 = (min_y - 0.5).floor().max(0.0) as u32;
-                        let sy1 = ((max_y - 0.5).ceil().max(0.0) as u32).min(max_sy);
-                        if sx0 > sx1 || sy0 > sy1 {
-                            continue;
-                        }
-                        let tx0 = sx0 >> 5;
-                        let tx1 = (sx1 >> 5).min(tiles_x - 1);
-                        let ty0 = sy0 >> 5;
-                        let ty1 = (sy1 >> 5).min(tiles_y - 1);
-                        node_budget += u64::from(tx1 - tx0 + 1) * u64::from(ty1 - ty0 + 1);
-
-                        let own0 = own_edge((bx, by), (cx, cy));
-                        let own1 = own_edge((cx, cy), (ax, ay));
-                        let own2 = own_edge((ax, ay), (bx, by));
-                        let owns_f32 = (u32::from(own0)
-                            | (u32::from(own1) << 1)
-                            | (u32::from(own2) << 2)) as f32;
-
-                        let n0 = unit(mix3(&tri_n, v0.2.of));
-                        let n1 = unit(mix3(&tri_n, v1.2.of));
-                        let n2 = unit(mix3(&tri_n, v2.2.of));
-
-                        out.extend_from_slice(&[
-                            v0.0 as f32,
-                            v0.1 as f32,
-                            (1.0 / v0.2.seen[2]) as f32,
-                            v1.0 as f32,
-                            v1.1 as f32,
-                            (1.0 / v1.2.seen[2]) as f32,
-                            v2.0 as f32,
-                            v2.1 as f32,
-                            (1.0 / v2.2.seen[2]) as f32,
-                            n0[0] as f32,
-                            n0[1] as f32,
-                            n0[2] as f32,
-                            n1[0] as f32,
-                            n1[1] as f32,
-                            n1[2] as f32,
-                            n2[0] as f32,
-                            n2[1] as f32,
-                            n2[2] as f32,
-                            base_c0,
-                            base_c1,
-                            base_c2,
-                            tag_f32,
-                            area as f32,
-                            owns_f32,
-                        ]);
-                        if has_motion {
-                            if let Some(ref tl) = tri_later {
-                                let l0 = mix3(tl, v0.2.of);
-                                let l1 = mix3(tl, v1.2.of);
-                                let l2 = mix3(tl, v2.2.of);
-                                out.extend_from_slice(&[
-                                    l0[0] as f32,
-                                    l0[1] as f32,
-                                    l0[2] as f32,
-                                    l1[0] as f32,
-                                    l1[1] as f32,
-                                    l1[2] as f32,
-                                    l2[0] as f32,
-                                    l2[1] as f32,
-                                    l2[2] as f32,
-                                    0.0,
-                                    0.0,
-                                    0.0,
-                                ]);
-                            } else {
-                                out.extend_from_slice(&[0.0; 12]);
-                            }
-                        }
-                        if has_own {
-                            if is_own {
-                                let c0 = mix3(&tri_vc, v0.2.of);
-                                let c1 = mix3(&tri_vc, v1.2.of);
-                                let c2 = mix3(&tri_vc, v2.2.of);
-                                let mix2 = |of: [f64; 3]| -> [f32; 2] {
-                                    [
-                                        (tri_uv[0][0] * of[0]
-                                            + tri_uv[1][0] * of[1]
-                                            + tri_uv[2][0] * of[2])
-                                            as f32,
-                                        (tri_uv[0][1] * of[0]
-                                            + tri_uv[1][1] * of[1]
-                                            + tri_uv[2][1] * of[2])
-                                            as f32,
-                                    ]
+                                        let entry = level_base + atlas.first_levels[tex_idx] + 1;
+                                        (entry as f32, super::texture::wrap_bits(wrap) as f32, lod)
+                                    }
+                                    _ => (0.0, 0.0, 0.0),
                                 };
-                                let uv0 = mix2(v0.2.of);
-                                let uv1 = mix2(v1.2.of);
-                                let uv2 = mix2(v2.2.of);
-                                out.extend_from_slice(&[
-                                    c0[0] as f32,
-                                    c0[1] as f32,
-                                    c0[2] as f32,
-                                    c1[0] as f32,
-                                    c1[1] as f32,
-                                    c1[2] as f32,
-                                    c2[0] as f32,
-                                    c2[1] as f32,
-                                    c2[2] as f32,
-                                    uv0[0],
-                                    uv0[1],
-                                    uv1[0],
-                                    uv1[1],
-                                    uv2[0],
-                                    uv2[1],
-                                    tri_lod,
-                                ]);
-                            } else {
-                                out.extend_from_slice(&[0.0; 16]);
+                            (tex_plus_1, wrap_bits, 0.0, vc, places, lod)
+                        } else {
+                            (
+                                color[0],
+                                color[1],
+                                color[2],
+                                [[0.0; 3]; 3],
+                                [[0.0; 2]; 3],
+                                0.0,
+                            )
+                        };
+
+                        let v0 = onto(cut[0]);
+                        for last in 2..cut.len() {
+                            let mut v1 = onto(cut[last - 1]);
+                            let mut v2 = onto(cut[last]);
+                            // Compute winding, area, and top-left edge ownership on the exact f32
+                            // vertex coordinates the GPU rasterizer evaluates, so sliver silhouette
+                            // triangles never flip sign when rounded from f64 to f32.
+                            let (ax, ay) = (f64::from(v0.0 as f32), f64::from(v0.1 as f32));
+                            let (mut bx, mut by) = (f64::from(v1.0 as f32), f64::from(v1.1 as f32));
+                            let (mut cx, mut cy) = (f64::from(v2.0 as f32), f64::from(v2.1 as f32));
+                            let mut area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+                            if area.abs() <= 1e-12 {
+                                continue;
+                            }
+                            if area < 0.0 {
+                                std::mem::swap(&mut v1, &mut v2);
+                                std::mem::swap(&mut bx, &mut cx);
+                                std::mem::swap(&mut by, &mut cy);
+                                area = -area;
+                            }
+                            let min_x = ax.min(bx).min(cx);
+                            let max_x = ax.max(bx).max(cx);
+                            let min_y = ay.min(by).min(cy);
+                            let max_y = ay.max(by).max(cy);
+                            if max_x < 0.5 || max_y < 0.5 || min_x >= sub_w || min_y >= sub_h {
+                                continue;
+                            }
+                            let sx0 = (min_x - 0.5).floor().max(0.0) as u32;
+                            let sx1 = ((max_x - 0.5).ceil().max(0.0) as u32).min(max_sx);
+                            let sy0 = (min_y - 0.5).floor().max(0.0) as u32;
+                            let sy1 = ((max_y - 0.5).ceil().max(0.0) as u32).min(max_sy);
+                            if sx0 > sx1 || sy0 > sy1 {
+                                continue;
+                            }
+                            let tx0 = sx0 >> 5;
+                            let tx1 = (sx1 >> 5).min(tiles_x - 1);
+                            let ty0 = sy0 >> 5;
+                            let ty1 = (sy1 >> 5).min(tiles_y - 1);
+                            node_budget += u64::from(tx1 - tx0 + 1) * u64::from(ty1 - ty0 + 1);
+
+                            let own0 = own_edge((bx, by), (cx, cy));
+                            let own1 = own_edge((cx, cy), (ax, ay));
+                            let own2 = own_edge((ax, ay), (bx, by));
+                            let owns_f32 =
+                                (u32::from(own0) | (u32::from(own1) << 1) | (u32::from(own2) << 2))
+                                    as f32;
+
+                            let n0 = unit(mix3(&tri_n, v0.2.of));
+                            let n1 = unit(mix3(&tri_n, v1.2.of));
+                            let n2 = unit(mix3(&tri_n, v2.2.of));
+
+                            out.extend_from_slice(&[
+                                v0.0 as f32,
+                                v0.1 as f32,
+                                (1.0 / v0.2.seen[2]) as f32,
+                                v1.0 as f32,
+                                v1.1 as f32,
+                                (1.0 / v1.2.seen[2]) as f32,
+                                v2.0 as f32,
+                                v2.1 as f32,
+                                (1.0 / v2.2.seen[2]) as f32,
+                                n0[0] as f32,
+                                n0[1] as f32,
+                                n0[2] as f32,
+                                n1[0] as f32,
+                                n1[1] as f32,
+                                n1[2] as f32,
+                                n2[0] as f32,
+                                n2[1] as f32,
+                                n2[2] as f32,
+                                base_c0,
+                                base_c1,
+                                base_c2,
+                                tag_f32,
+                                area as f32,
+                                owns_f32,
+                            ]);
+                            if has_motion {
+                                if let Some(ref tl) = tri_later {
+                                    let l0 = mix3(tl, v0.2.of);
+                                    let l1 = mix3(tl, v1.2.of);
+                                    let l2 = mix3(tl, v2.2.of);
+                                    out.extend_from_slice(&[
+                                        l0[0] as f32,
+                                        l0[1] as f32,
+                                        l0[2] as f32,
+                                        l1[0] as f32,
+                                        l1[1] as f32,
+                                        l1[2] as f32,
+                                        l2[0] as f32,
+                                        l2[1] as f32,
+                                        l2[2] as f32,
+                                        0.0,
+                                        0.0,
+                                        0.0,
+                                    ]);
+                                } else {
+                                    out.extend_from_slice(&[0.0; 12]);
+                                }
+                            }
+                            if has_own {
+                                if is_own {
+                                    let c0 = mix3(&tri_vc, v0.2.of);
+                                    let c1 = mix3(&tri_vc, v1.2.of);
+                                    let c2 = mix3(&tri_vc, v2.2.of);
+                                    let mix2 = |of: [f64; 3]| -> [f32; 2] {
+                                        [
+                                            (tri_uv[0][0] * of[0]
+                                                + tri_uv[1][0] * of[1]
+                                                + tri_uv[2][0] * of[2])
+                                                as f32,
+                                            (tri_uv[0][1] * of[0]
+                                                + tri_uv[1][1] * of[1]
+                                                + tri_uv[2][1] * of[2])
+                                                as f32,
+                                        ]
+                                    };
+                                    let uv0 = mix2(v0.2.of);
+                                    let uv1 = mix2(v1.2.of);
+                                    let uv2 = mix2(v2.2.of);
+                                    out.extend_from_slice(&[
+                                        c0[0] as f32,
+                                        c0[1] as f32,
+                                        c0[2] as f32,
+                                        c1[0] as f32,
+                                        c1[1] as f32,
+                                        c1[2] as f32,
+                                        c2[0] as f32,
+                                        c2[1] as f32,
+                                        c2[2] as f32,
+                                        uv0[0],
+                                        uv0[1],
+                                        uv1[0],
+                                        uv1[1],
+                                        uv2[0],
+                                        uv2[1],
+                                        tri_lod,
+                                    ]);
+                                } else {
+                                    out.extend_from_slice(&[0.0; 16]);
+                                }
                             }
                         }
                     }
+                    (out, node_budget)
+                };
+
+                if par_inner {
+                    const CHUNK: usize = 512;
+                    let sub_chunks: Vec<(Vec<f32>, u64)> = mesh_tris
+                        .par_chunks(CHUNK)
+                        .enumerate()
+                        .map(|(chunk_i, slice)| pack_range(chunk_i * CHUNK, slice))
+                        .collect();
+                    let total_f: usize = sub_chunks.iter().map(|(v, _)| v.len()).sum();
+                    let total_n: u64 = sub_chunks.iter().map(|(_, n)| *n).sum();
+                    let mut out = Vec::with_capacity(total_f);
+                    for (sub, _) in sub_chunks {
+                        out.extend_from_slice(&sub);
+                    }
+                    (out, total_n)
+                } else {
+                    pack_range(0, mesh_tris)
                 }
-                (out, node_budget)
             },
         )
         .collect();
@@ -3234,6 +3367,274 @@ pub(in crate::draw) fn pack_gpu_tris(
         max_nodes: u32::try_from(total_nodes).unwrap_or(u32::MAX),
         textures,
     }
+}
+
+/// Evaluate a 3D mesh clip's native anime `ink` contour width (in output pixels) and premultiplied
+/// linear `ink_color` at clip `time`. Returns `None` when `ink <= 0` or transparent.
+pub(in crate::draw) fn clip_ink(
+    plan: &ClipPlan,
+    time: Time,
+    canvas_h: f64,
+) -> Option<(f32, [f32; 4])> {
+    let width = (number(&param(&plan.clip, "ink").value_at(time)) * canvas_h) as f32;
+    if !width.is_finite() || width <= 0.0 {
+        return None;
+    }
+    let color = match param(&plan.clip, "ink_color").value_at(time) {
+        Value::Color(c) => c,
+        _ => Rgba::rgb(30, 22, 38),
+    };
+    let premul = kerf_draw::source::premultiplied(color);
+    if premul[3] <= 0.0 {
+        return None;
+    }
+    Some((width, premul))
+}
+
+#[inline]
+fn lin_to_srgb1(x: f32) -> f32 {
+    let c = x.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+#[inline]
+fn decode_normal_rgba(p: [f32; 4]) -> [f32; 3] {
+    let inv_a = 1.0 / p[3].max(1e-6);
+    [
+        lin_to_srgb1(p[0] * inv_a) * 2.0 - 1.0,
+        lin_to_srgb1(p[1] * inv_a) * 2.0 - 1.0,
+        lin_to_srgb1(p[2] * inv_a) * 2.0 - 1.0,
+    ]
+}
+
+/// CPU reference implementation of native 3D anime ink contours matching `distance.wgsl::ink_contour`
+/// and `distance.wgsl::dilate_depth`:
+/// 1. Interior differential-geometry crease & suggestive-contour ink from camera-space `normals`.
+/// 2. Anti-aliased outer silhouette contour composited under the foreground, plus depth dilation so
+///    multi-layer `by_depth` occlusion treats outer ink at the mesh's own foreground depth.
+///
+/// Uses an exact $O(\text{roi\_w} \cdot \text{roi\_h})$ separable morphological presence pre-filter
+/// restricted to `within` expanded by `r_max` so empty background pixels take $O(1)$ time with
+/// bit-identical results to the full-frame disk search.
+pub(in crate::draw) fn apply_ink_contour(
+    picture: &mut Image,
+    normals: Option<&Image>,
+    depth: &mut [f32],
+    within: &Within,
+    ink_px: f32,
+    ink_color: [f32; 4],
+) {
+    let ink_a = ink_color[3];
+    if !ink_px.is_finite() || ink_px <= 0.0 || ink_a <= 0.0 {
+        return;
+    }
+    let w = picture.w;
+    let h = picture.h;
+    if w == 0 || h == 0 || within.columns.is_empty() || within.rows.is_empty() {
+        return;
+    }
+    let step_i = ((ink_px * 0.35 + 0.5).floor() as isize).clamp(1, 2);
+    let limit = ink_px + 0.5;
+    let limit2 = limit * limit;
+    let r_max = (ink_px.ceil() as isize + 1).clamp(1, 12);
+    let pad = r_max as usize;
+    let y0 = within.rows.start.saturating_sub(pad);
+    let y1 = (within.rows.end + pad).min(h);
+    let x0 = within.columns.start.saturating_sub(pad);
+    let x1 = (within.columns.end + pad).min(w);
+    let roi_w = x1.saturating_sub(x0);
+    let roi_h = y1.saturating_sub(y0);
+    if roi_w == 0 || roi_h == 0 {
+        return;
+    }
+
+    // Clone only the active vertical strip `[y0..y1]` instead of the full canvas.
+    let src_strip = picture.px[y0 * w * 4..y1 * w * 4].to_vec();
+    let depth_strip = depth[y0 * w..y1 * w].to_vec();
+
+    // Exact separable 1D sliding-window morphological dilation of `(alpha > 0 || depth < 1e29)`
+    // over `±r_max`: skips the disk search on ~97% of background pixels with zero approximation.
+    let mut row_has = vec![0u8; roi_h * roi_w];
+    row_has
+        .par_chunks_mut(roi_w)
+        .enumerate()
+        .for_each(|(ry, out_rh)| {
+            let y_abs = y0 + ry;
+            let row_px_off = (y_abs - y0) * w * 4;
+            let row_d_off = (y_abs - y0) * w;
+            let is_fg = |x_abs: usize| -> i32 {
+                i32::from(
+                    src_strip[row_px_off + x_abs * 4 + 3] > 0.0
+                        || depth_strip[row_d_off + x_abs] < 1e29,
+                )
+            };
+            let mut cnt = 0i32;
+            let init_lo = x0.saturating_sub(pad);
+            let init_hi = (x0 + pad).min(w - 1);
+            for cx in init_lo..=init_hi {
+                cnt += is_fg(cx);
+            }
+            for (rx, slot) in out_rh.iter_mut().enumerate() {
+                let x_abs = x0 + rx;
+                *slot = u8::from(cnt > 0);
+                if x_abs >= pad {
+                    cnt -= is_fg(x_abs - pad);
+                }
+                let next_hi = x_abs + pad + 1;
+                if next_hi < w {
+                    cnt += is_fg(next_hi);
+                }
+            }
+        });
+    let mut box_has = vec![0u8; roi_h * roi_w];
+    for rx in 0..roi_w {
+        let mut cnt = 0i32;
+        let init_hi = pad.min(roi_h - 1);
+        for ry in 0..=init_hi {
+            cnt += i32::from(row_has[ry * roi_w + rx]);
+        }
+        for ry in 0..roi_h {
+            box_has[ry * roi_w + rx] = u8::from(cnt > 0);
+            if ry >= pad {
+                cnt -= i32::from(row_has[(ry - pad) * roi_w + rx]);
+            }
+            let next_hi = ry + pad + 1;
+            if next_hi < roi_h {
+                cnt += i32::from(row_has[next_hi * roi_w + rx]);
+            }
+        }
+    }
+
+    let ink_straight = [
+        ink_color[0] / ink_a.max(1e-6),
+        ink_color[1] / ink_a.max(1e-6),
+        ink_color[2] / ink_a.max(1e-6),
+    ];
+    let scale_interior = (ink_px / 1.5).clamp(0.0, 1.0) * 0.78;
+    let w_i = w as isize;
+    let h_i = h as isize;
+
+    let read_strip = |x: isize, y: isize| -> [f32; 4] {
+        let idx = (((y as usize) - y0) * w + (x as usize)) * 4;
+        [
+            src_strip[idx],
+            src_strip[idx + 1],
+            src_strip[idx + 2],
+            src_strip[idx + 3],
+        ]
+    };
+    let read_norm = |buf: &[f32], x: isize, y: isize| -> [f32; 4] {
+        let idx = ((y as usize) * w + (x as usize)) * 4;
+        [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+    };
+
+    picture.px[y0 * w * 4..y1 * w * 4]
+        .par_chunks_mut(w * 4)
+        .zip(depth[y0 * w..y1 * w].par_chunks_mut(w))
+        .enumerate()
+        .for_each(|(ry, (out_row, out_depth_row))| {
+            let y_u = y0 + ry;
+            let y = y_u as isize;
+            for rx in 0..roi_w {
+                let x_u = x0 + rx;
+                if box_has[ry * roi_w + rx] == 0 {
+                    continue;
+                }
+                let x = x_u as isize;
+                let pic = read_strip(x, y);
+                let mut inked = pic;
+
+                if pic[3] >= 0.5
+                    && let Some(n_img) = normals
+                {
+                    let nc_raw = read_norm(&n_img.px, x, y);
+                    if nc_raw[3] >= 0.5 {
+                        let nc = decode_normal_rgba(nc_raw);
+                        let mut dn = 0.0f32;
+                        let mut gz = 0.0f32;
+                        for (ox, oy) in [(-step_i, 0), (step_i, 0), (0, -step_i), (0, step_i)] {
+                            let nx = (x + ox).clamp(0, w_i - 1);
+                            let ny = (y + oy).clamp(0, h_i - 1);
+                            let nb_raw = read_norm(&n_img.px, nx, ny);
+                            if nb_raw[3] >= 0.5 {
+                                let nn = decode_normal_rgba(nb_raw);
+                                let diff = [nc[0] - nn[0], nc[1] - nn[1], nc[2] - nn[2]];
+                                let len =
+                                    (diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2])
+                                        .sqrt();
+                                dn = dn.max(len);
+                                gz = gz.max((nc[2] - nn[2]).abs());
+                            }
+                        }
+                        let edge = dn + 0.65 * gz * (1.0 - nc[2].clamp(0.0, 1.0));
+                        let ue = ((edge - 0.55) / 0.40).clamp(0.0, 1.0);
+                        let interior = ue * ue * (3.0 - 2.0 * ue) * scale_interior;
+                        let t = interior * ink_a;
+                        for c in 0..3 {
+                            inked[c] = pic[c] * (1.0 - t) + (ink_straight[c] * pic[3]) * t;
+                        }
+                    }
+                }
+
+                let d0 = depth_strip[ry * w + x_u];
+                let need_sil = inked[3] < 0.999;
+                let need_depth = d0 >= 1e29;
+                let mut out_col = inked;
+                if need_sil || need_depth {
+                    let mut sil_cov = 0.0f32;
+                    let mut best_d = f32::INFINITY;
+                    let dy_lo = (-r_max).max(y0 as isize - y);
+                    let dy_hi = r_max.min(y1 as isize - 1 - y);
+                    for dy in dy_lo..=dy_hi {
+                        let ny = y + dy;
+                        if ny < 0 || ny >= h_i {
+                            continue;
+                        }
+                        let ny_rel = (ny as usize) - y0;
+                        let dy2 = (dy * dy) as f32;
+                        for dx in -r_max..=r_max {
+                            let r2 = dy2 + (dx * dx) as f32;
+                            if r2 > limit2 {
+                                continue;
+                            }
+                            let nx = x + dx;
+                            if nx < 0 || nx >= w_i {
+                                continue;
+                            }
+                            let nx_u = nx as usize;
+                            if need_sil {
+                                let na = src_strip[(ny_rel * w + nx_u) * 4 + 3];
+                                if na > 0.0 {
+                                    let cov = na * (limit - r2.sqrt()).clamp(0.0, 1.0);
+                                    sil_cov = sil_cov.max(cov);
+                                }
+                            }
+                            if need_depth {
+                                let dn = depth_strip[ny_rel * w + nx_u];
+                                if dn < best_d {
+                                    best_d = dn;
+                                }
+                            }
+                        }
+                    }
+                    if need_sil {
+                        let inv_a = (1.0 - inked[3]).max(0.0);
+                        for c in 0..4 {
+                            out_col[c] = inked[c] + (ink_color[c] * sil_cov) * inv_a;
+                        }
+                    }
+                    if need_depth {
+                        out_depth_row[x_u] = best_d;
+                    }
+                }
+                let base = x_u * 4;
+                out_row[base..base + 4].copy_from_slice(&out_col);
+            }
+        });
 }
 
 #[cfg(test)]

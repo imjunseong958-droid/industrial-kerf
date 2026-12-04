@@ -197,8 +197,11 @@ enum Command {
     /// does not carry: .otio for DaVinci Resolve and Premiere Pro, .fcpxml for Final Cut
     /// Pro and DaVinci Resolve. No Python or daemon needed.
     Export {
-        /// The file to write. Its extension says the format: .otio or .fcpxml.
-        file: PathBuf,
+        /// Output file (`.otio`/`.fcpxml`), or `.kerf` document/directory when `--out` is given.
+        target: Option<PathBuf>,
+        /// Output `.otio` or `.fcpxml` file path (allows passing a `.kerf` project path positionally).
+        #[arg(long)]
+        out: Option<PathBuf>,
         /// otio or fcpxml, for a file whose extension does not say.
         #[arg(long)]
         format: Option<String>,
@@ -238,6 +241,17 @@ enum Command {
     Catalog(direct::CatalogArgs),
     /// Compile a procedural 3D / Smooth-CSG SDF / rigged humanoid JSON spec directly to `.glb`. No daemon needed.
     Synth(direct::SynthArgs),
+    /// Inspect or clear Kerf's disk frame and section render caches.
+    Cache {
+        #[command(subcommand)]
+        action: CacheAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CacheAction {
+    /// Remove cached rendered frames and encoded sections from Kerf's cache directory.
+    Clean,
 }
 
 #[derive(Debug, clap::Args)]
@@ -405,14 +419,25 @@ fn run() -> Result<()> {
             return run_preset(action, &directory, args.kerfd.as_deref());
         }
         Some(Command::Export {
-            file,
+            target,
+            out,
             format,
             sequence,
             direct,
         }) => {
+            let (project_arg, file): (Option<&Path>, &Path) = match (target.as_deref(), out.as_deref()) {
+                (proj, Some(out_file)) => (proj, out_file),
+                (Some(out_file), None) => (None, out_file),
+                (None, None) => bail!("export requires an output file (`kerf export out.otio` or `kerf export project.kerf --out out.otio`)"),
+            };
             let format = export_format(file, format.as_deref())?;
-            let directory = resolve_directory(&requested.unwrap_or_else(current))?;
+            let directory = if project_arg.is_some() {
+                requested.unwrap_or_else(current)
+            } else {
+                resolve_directory(&requested.unwrap_or_else(current))?
+            };
             return run_export(
+                project_arg,
                 &directory,
                 args.kerfd.as_deref(),
                 *direct,
@@ -442,6 +467,9 @@ fn run() -> Result<()> {
         }
         Some(Command::Catalog(catalog)) => return direct::run_catalog(catalog),
         Some(Command::Synth(synth)) => return direct::run_synth(synth, requested.as_deref()),
+        Some(Command::Cache {
+            action: CacheAction::Clean,
+        }) => return direct::run_cache_clean(),
         None => {}
     }
 

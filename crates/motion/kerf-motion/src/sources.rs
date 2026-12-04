@@ -218,6 +218,18 @@ fn paint_of(read: &Reading, height: f64) -> Paint {
             line: size("fill_line"),
             colors,
         },
+        "dots" => Paint::Dots {
+            from,
+            cell: size("fill_cell"),
+            radius: size("fill_line"),
+            colors,
+        },
+        "triangles" => Paint::Triangles {
+            from,
+            cell: size("fill_cell"),
+            radius: size("fill_line"),
+            colors: [colors[0], colors[1], read.color("fill_3")],
+        },
         _ => Paint::Solid(colors[0]),
     }
 }

@@ -28,5 +28,6 @@ pub mod shows;
 pub mod stands;
 pub mod sync;
 pub mod synth;
+pub mod synth_presets;
 pub mod transcription;
 pub mod unheard;

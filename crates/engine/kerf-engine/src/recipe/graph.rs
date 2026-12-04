@@ -971,6 +971,28 @@ pub fn graph(
                 id
             }
             Step::Generate(ask) => building.model(ask, line, cast.as_ref()),
+            Step::Synth { to, spec, params } => {
+                let id = building.ids.of(format!("made:{to}"));
+                let detail = spec
+                    .as_deref()
+                    .or_else(|| params.get("kind").map(String::as_str))
+                    .unwrap_or("inline JSON")
+                    .to_owned();
+                building.nodes.push(Node {
+                    id: id.clone(),
+                    title: "Synth 3D".to_owned(),
+                    detail,
+                    gives: Gives::File,
+                    line: Some(line),
+                    what: What::File(FileNode {
+                        path: spec.clone().unwrap_or_else(|| format!("{{{to}}}")),
+                        in_project: spec.clone(),
+                        there: true,
+                    }),
+                });
+                building.makers.insert(to.clone(), id.clone());
+                id
+            }
             Step::Join { parts, to, lap } => {
                 let id = building.ids.of(format!("made:{to}"));
                 building.nodes.push(Node {

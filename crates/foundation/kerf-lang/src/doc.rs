@@ -292,7 +292,7 @@ impl Parser<'_> {
                         Err(line.error(
                             1,
                             format!(
-                                "under a media come the steps that make its file, `render`, `generate`, or `join`, not `{word}`"
+                                "under a media come the steps that make its file, `synth`, `render`, `generate`, or `join`, not `{word}`"
                             ),
                         ))
                     }
