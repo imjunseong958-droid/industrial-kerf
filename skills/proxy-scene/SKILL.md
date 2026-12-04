@@ -1,6 +1,6 @@
 ---
 name: proxy-scene
-description: Edit an existing video in 3D/4D by reconstructing a verified proxy scene, making exact camera, timing, motion, or VFX edits there, and re-rendering photorealistically.
+description: Edit an existing video in 3D/4D by reconstructing a verified proxy scene (zero-model autoBlock), making exact camera, timing, motion, or VFX edits there, and re-rendering photorealistically.
 ---
 
 # Video editing via a verified 4D proxy scene

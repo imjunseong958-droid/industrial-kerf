@@ -111,12 +111,21 @@ pub(crate) struct EditArgs {
     /// Edit script file (supports `let`, `for`, `grid`, `pills` macros), or `-` to read stdin.
     #[arg(long)]
     pub(crate) script: PathBuf,
-    /// Validate and print diff without writing `project.kerf`.
+    /// Validate and print diff without writing `project.kerf` or staging a proposal.
     #[arg(long)]
     pub(crate) dry_run: bool,
     /// Include the macro-expanded canonical script in the JSON output.
     #[arg(long)]
     pub(crate) show_expanded: bool,
+    /// Stage the edit script as a reviewable `kerfd` proposal instead of modifying `project.kerf` directly.
+    #[arg(long)]
+    pub(crate) propose: bool,
+    /// Proposal author name when `--propose` is set (default: `"kerf-cli"`).
+    #[arg(long)]
+    pub(crate) author: Option<String>,
+    /// Existing pending proposal id to revise as its next version when `--propose` is set.
+    #[arg(long)]
+    pub(crate) revise: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -494,10 +503,15 @@ pub(crate) fn run_inspect(args: &InspectArgs, requested_dir: Option<&Path>) -> R
     Ok(())
 }
 
-pub(crate) fn run_edit(args: &EditArgs, requested_dir: Option<&Path>) -> Result<()> {
+pub(crate) fn run_edit(
+    args: &EditArgs,
+    requested_dir: Option<&Path>,
+    kerfd: Option<&Path>,
+) -> Result<()> {
+    if !args.propose && (args.author.is_some() || args.revise.is_some()) {
+        bail!("`--author` and `--revise` require `--propose`");
+    }
     let path = resolve_document(args.project.as_deref(), requested_dir)?;
-    let before_text = std::fs::read_to_string(&path)
-        .map_err(|error| anyhow!("reading {}: {error}", path.display()))?;
     let script_raw = if args.script.as_os_str() == "-" {
         use std::io::Read;
         let mut buf = String::new();
@@ -509,6 +523,17 @@ pub(crate) fn run_edit(args: &EditArgs, requested_dir: Option<&Path>) -> Result<
     };
     let folder = project_folder(&path);
     kerf_model::look::install_project_looks(folder).map_err(anyhow::Error::msg)?;
+
+    let (runtime, base_revision, before_text) = if args.propose {
+        let runtime = crate::runtime_for(folder, kerfd)?;
+        let (revision, document) = runtime.get_document(false).map_err(crate::runtime_error)?;
+        (Some(runtime), Some(revision), document)
+    } else {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| anyhow!("reading {}: {error}", path.display()))?;
+        (None, None, text)
+    };
+
     let parsed = kerf_lang::parse_document(&before_text, Catalog::builtin()).map_err(|errs| {
         anyhow!(
             "parsing {}: {}",
@@ -550,25 +575,83 @@ pub(crate) fn run_edit(args: &EditArgs, requested_dir: Option<&Path>) -> Result<
         Catalog::builtin(),
         kerf_lang::PrintOptions::default(),
     );
-    if !args.dry_run {
-        std::fs::write(&path, &after_text)?;
-    }
     let post_warnings: Vec<String> = kerf_model::validate(&applied.project, Catalog::builtin())
         .into_iter()
         .filter(|d| d.severity == kerf_model::Severity::Warning)
         .map(|d| d.to_string())
         .collect();
     let diff = kerf_lang::diff_text(&before_text, &after_text);
-    let mut payload = json!({
-        "ok": true,
-        "path": path,
-        "dry_run": args.dry_run,
-        "ops": applied.ops.len(),
-        "input_lines": script_raw.lines().filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#')).count(),
-        "expanded_lines": expanded.lines().filter(|l| !l.trim().is_empty()).count(),
-        "warnings": post_warnings,
-        "diff": diff,
-    });
+    let input_lines = script_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
+        .count();
+    let expanded_lines = expanded.lines().filter(|l| !l.trim().is_empty()).count();
+
+    let mut payload = if let (Some(runtime), Some(base_revision)) = (runtime, base_revision) {
+        if args.dry_run {
+            json!({
+                "ok": true,
+                "mode": "proposal_dry_run",
+                "path": path,
+                "dry_run": true,
+                "baseRevision": base_revision,
+                "ops": applied.ops.len(),
+                "input_lines": input_lines,
+                "expanded_lines": expanded_lines,
+                "warnings": post_warnings,
+                "diff": diff,
+            })
+        } else {
+            let author =
+                kerf_mcp::client_author(Some(args.author.as_deref().unwrap_or("kerf-cli")));
+            let staged = runtime
+                .stage_script_proposal_by(
+                    &crate::operation_key("cli-edit"),
+                    base_revision,
+                    &expanded,
+                    Some(&script_raw),
+                    &author,
+                    args.revise.as_deref(),
+                )
+                .map_err(crate::runtime_error)?;
+            let entry = staged
+                .proposals
+                .first()
+                .ok_or_else(|| anyhow!("kerfd did not return the staged proposal"))?;
+            json!({
+                "ok": true,
+                "mode": "proposal",
+                "status": "awaiting_review",
+                "path": path,
+                "dry_run": false,
+                "proposalId": entry.proposal_id,
+                "version": entry.version,
+                "supersedes": entry.supersedes,
+                "author": entry.author.name,
+                "baseRevision": entry.base_revision,
+                "ops": applied.ops.len(),
+                "input_lines": input_lines,
+                "expanded_lines": expanded_lines,
+                "warnings": post_warnings,
+                "diff": entry.document_diff,
+            })
+        }
+    } else {
+        if !args.dry_run {
+            std::fs::write(&path, &after_text)?;
+        }
+        json!({
+            "ok": true,
+            "mode": "direct",
+            "path": path,
+            "dry_run": args.dry_run,
+            "ops": applied.ops.len(),
+            "input_lines": input_lines,
+            "expanded_lines": expanded_lines,
+            "warnings": post_warnings,
+            "diff": diff,
+        })
+    };
     if args.show_expanded {
         payload["expanded"] = json!(expanded);
     }
@@ -832,7 +915,11 @@ fn find_python_exe(override_bin: Option<&Path>) -> PathBuf {
     }
 }
 
-pub(crate) fn run_python(args: &RunArgs, requested_dir: Option<&Path>) -> Result<()> {
+pub(crate) fn run_python(
+    args: &RunArgs,
+    requested_dir: Option<&Path>,
+    kerfd: Option<&Path>,
+) -> Result<()> {
     if !args.script.is_file() {
         bail!("python script not found: {}", args.script.display());
     }
@@ -861,6 +948,9 @@ pub(crate) fn run_python(args: &RunArgs, requested_dir: Option<&Path>) -> Result
     }
     if let Some(dir) = requested_dir {
         cmd.env("KERF_PROJECT_DIR", dir);
+    }
+    if let Some(kerfd) = kerfd {
+        cmd.env("KERFD_BIN", kerfd);
     }
     #[expect(
         clippy::disallowed_methods,

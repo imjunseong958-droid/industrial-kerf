@@ -501,16 +501,20 @@ impl AgentSession {
         self.snapshot = Some(text);
     }
 
-    fn provider_request(&mut self, budget: &ContextBudget) -> Result<ProviderRequest, AgentError> {
-        let tools = self.normalized_tools();
-        let system = self.system_prompt.clone();
-        let fixed = system.len()
+    fn fixed_input_units(&self, tools: &[NormalizedTool]) -> Result<usize, AgentError> {
+        Ok(self.system_prompt.len()
             + context::units(
-                &serde_json::to_value(&tools)
+                &serde_json::to_value(tools)
                     .map_err(|error| AgentError::Serialization(error.to_string()))?,
             )
             + tools.len() * 256
-            + 1024;
+            + 1024)
+    }
+
+    fn provider_request(&mut self, budget: &ContextBudget) -> Result<ProviderRequest, AgentError> {
+        let tools = self.normalized_tools();
+        let system = self.system_prompt.clone();
+        let fixed = self.fixed_input_units(&tools)?;
         let available = budget.max_input_units.checked_sub(fixed)
             .ok_or_else(|| AgentError::ContextBudget("System prompt and tool definitions exceed the input allowance. Increase the budget for this model.".into()))?;
         self.add_context();
@@ -541,6 +545,11 @@ impl AgentSession {
         &mut self,
         on_piece: &mut dyn FnMut(LivePiece<'_>),
     ) -> Result<Vec<ProviderChunk>, AgentError> {
+        /// Minimum dynamic conversation headroom preserved above fixed prompt/tool cost on a
+        /// context-limit retry before switching from halving the total budget to halving the
+        /// dynamic budget above `fixed`.
+        const MIN_RETRY_HEADROOM: usize = 8 * 1024;
+
         let budget = self.context_budget.clone();
         let request = self.provider_request(&budget)?;
         let aborted = self.aborted.clone();
@@ -551,8 +560,14 @@ impl AgentSession {
         match self.llm.stream_live_pieces(&request, on_piece, &stop) {
             Ok(chunks) => Ok(chunks),
             Err(error) if is_context_limit(&error) => {
-                let mut smaller = budget;
-                smaller.max_input_units /= 2;
+                let fixed = self.fixed_input_units(&request.tools)?;
+                let mut smaller = budget.clone();
+                let halved = budget.max_input_units / 2;
+                smaller.max_input_units = if halved >= fixed.saturating_add(MIN_RETRY_HEADROOM) {
+                    halved
+                } else {
+                    fixed.saturating_add(budget.max_input_units.saturating_sub(fixed) / 2)
+                };
                 self.context_budget = smaller.clone();
                 let request = self.provider_request(&smaller)?;
                 self.llm
@@ -1390,6 +1405,89 @@ mod tests {
                 .unwrap()
                 .len()
                 > 100_000
+        );
+    }
+
+    #[test]
+    fn context_limit_retry_stays_above_fixed_prompt_and_tools_cost() {
+        struct RejectOnceProvider {
+            calls: Arc<Mutex<usize>>,
+            seen_messages: Arc<Mutex<Vec<usize>>>,
+        }
+        impl LlmProvider for RejectOnceProvider {
+            fn name(&self) -> ProviderName {
+                ProviderName::Anthropic
+            }
+            fn default_model(&self) -> &'static str {
+                "test"
+            }
+            fn stream(
+                &self,
+                request: &ProviderRequest,
+            ) -> Result<Vec<ProviderChunk>, ProviderError> {
+                let mut calls = self.calls.lock().unwrap();
+                *calls += 1;
+                self.seen_messages
+                    .lock()
+                    .unwrap()
+                    .push(context::cost(&request.messages));
+                match *calls {
+                    1 => Ok(vec![ProviderChunk::MessageEnd {
+                        stop_reason: "tool_use".into(),
+                        content: vec![
+                            json!({"type":"tool_use","id":"call-1","name":"look","input":{}}),
+                        ],
+                    }]),
+                    2 => Err(ProviderError::new(
+                        "HTTP_400",
+                        "prompt is too long: maximum context length exceeded",
+                    )),
+                    _ => Ok(vec![ProviderChunk::MessageEnd {
+                        stop_reason: "end_turn".into(),
+                        content: vec![json!({"type":"text","text":"recovered after compaction"})],
+                    }]),
+                }
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(0));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut tools = ToolMap::new();
+        tools.insert(
+            "look".into(),
+            AgentTool::new("look", "inspect", json!({"type":"object"}), |_| {
+                Ok(json!({"evidence": "z".repeat(40_000)}))
+            }),
+        );
+        // Large fixed system prompt (> half of default 192 KiB budget) simulating extra MCP servers.
+        let mut session = AgentSession::from_provider(
+            Box::new(RejectOnceProvider {
+                calls: Arc::clone(&calls),
+                seen_messages: Arc::clone(&seen),
+            }),
+            None,
+            Some("s".repeat(120_000)),
+            vec![],
+            tools,
+            3,
+            OpenAiApiMode::Chat,
+            None,
+        );
+        let reply = session.run("inspect the sequence").unwrap();
+        assert_eq!(reply, "recovered after compaction");
+        assert_eq!(*calls.lock().unwrap(), 3);
+        let fixed = session
+            .fixed_input_units(&session.normalized_tools())
+            .unwrap();
+        assert!(
+            session.context_budget.max_input_units > fixed,
+            "retry budget {} must remain above fixed cost {}",
+            session.context_budget.max_input_units,
+            fixed
+        );
+        assert!(
+            session.context_budget.max_input_units < ContextBudget::default().max_input_units,
+            "retry budget must strictly shrink"
         );
     }
 

@@ -28,7 +28,7 @@ pub use facts::{
 };
 pub use forward::{bring_forward, Forwarded};
 pub use making::print_step;
-pub use reference::{fx_reference, property_reference, reference};
+pub use reference::{fx_reference, property_reference, reference, reference_compact};
 pub use script::{
     apply_script, apply_script_expanded, apply_script_expanded_with, apply_script_with,
     expand_script_for, print_op, print_ops, sequence_position, Applied,

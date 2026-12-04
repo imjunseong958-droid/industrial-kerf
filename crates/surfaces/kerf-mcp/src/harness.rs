@@ -13,6 +13,7 @@ mod director;
 mod edit;
 mod footage;
 mod look;
+pub(crate) mod manual;
 mod mesh;
 mod preview;
 mod project;
