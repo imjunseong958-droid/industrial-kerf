@@ -2008,7 +2008,7 @@ pub const HUMANOID_JOINTS: [&str; 17] = [
 ];
 
 /// Every semantic humanoid pose supported by `pose=` / `preset=` in `Step::Synth`.
-pub(crate) const KNOWN_HUMANOID_POSES: &[&str] = &[
+pub const KNOWN_HUMANOID_POSES: &[&str] = &[
     "stand",
     "relaxed",
     "peace",

@@ -113,6 +113,8 @@ impl KerfMcpRouter {
             let showing =
                 kerf_engine::analysis::shows::showing(&resolved, Some(sequence.id.as_str()), time)
                     .map_err(|error| McpError::new(McpCode::RenderFailed, error.to_string()))?;
+            let inspection =
+                kerf_engine::analysis::shows::analyze_showing(sequence, &showing, time);
             let clips: Vec<Value> = showing
                 .clips
                 .iter()
@@ -139,12 +141,26 @@ impl KerfMcpRouter {
                     if let Some(opacity) = shown.opacity {
                         clip["opacity"] = json!(opacity);
                     }
+                    if let Some(insp) = inspection.clips.iter().find(|c| c.clip == shown.clip) {
+                        if let Some(hb) = insp.head_bbox {
+                            clip["headBox"] = json!(hb);
+                        }
+                        if let Some(hr) = insp.headroom {
+                            clip["headroom"] = json!(hr);
+                        }
+                        if let Some(fh) = insp.frame_fill_h {
+                            clip["frameFillH"] = json!(fh);
+                        }
+                    }
                     clip
                 })
                 .collect();
             let mut frame = json!({"at": text, "clips": clips, "empty": showing.empty});
             if !showing.unread.is_empty() {
                 frame["unread"] = json!(showing.unread);
+            }
+            if !inspection.issues.is_empty() {
+                frame["issues"] = json!(inspection.issues);
             }
             frames.push(frame);
         }

@@ -1289,4 +1289,42 @@ fn agentic_dsl_inspect_framing_poses_auto_handles_and_edit_macros() {
     ]);
     assert!(ok, "transition render failed: stderr={stderr}");
     assert!(trans_png.is_file());
+
+    // 4. On-demand discovery: `kerf catalog --kind pose --json` & `--kind macro --json`.
+    let (stdout, stderr, ok) = kerf_direct(&["catalog", "--kind", "pose", "--json"]);
+    assert!(ok, "kerf catalog --kind pose failed: stderr={stderr}");
+    let pose_cat: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert!(pose_cat["poses"].as_array().unwrap().len() >= 20);
+    assert!(!pose_cat["egocentric_modifiers"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let (stdout, stderr, ok) = kerf_direct(&["catalog", "--kind", "macro", "--json"]);
+    assert!(ok, "kerf catalog --kind macro failed: stderr={stderr}");
+    let macro_cat: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(macro_cat.as_array().unwrap().len(), 6);
+
+    // 5. Idempotent Lens re-execution of `pills` with the SAME prefix (`cap`) succeeds cleanly!
+    std::fs::write(
+        &script_path,
+        concat!(
+            "use s_char\n",
+            "pills on=V4,V5 prefix=cap y=0.35 bg=#241838 color=#ffe066 size=0.050\n",
+            "  0f..12f \"Updated line one\"\n",
+            "  12f..24f \"Updated line two\"\n",
+            "end\n",
+        ),
+    )
+    .unwrap();
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "edit",
+        doc_path.to_str().unwrap(),
+        "--script",
+        script_path.to_str().unwrap(),
+    ]);
+    assert!(
+        ok,
+        "idempotent pills upsert failed: stdout={stdout} stderr={stderr}"
+    );
 }

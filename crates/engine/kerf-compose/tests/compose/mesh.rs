@@ -2074,3 +2074,49 @@ fn camera_toric_framing_holds_headroom_and_horizontal_offset() {
         "expected frame_x=-0.15 -> screen cx ~0.35, got {cx_frac:.3}"
     );
 }
+
+#[test]
+fn camera_toric_avoid_clears_bottom_pill_overlay() {
+    let doc = concat!(
+        "kerf 1\n",
+        "project name=\"toric_avoid\"\n",
+        "sequence s1 rate=24 size=320x180 audio=48000\n",
+        "  track V1 video\n",
+        "    clip hero gen=mesh@1 at=0f dur=12f\n",
+        "      set kind=box width=0.35 height=1.62 length=0.25 color=#30d060 y=0.3 z=0.4\n",
+        "  track V2 video\n",
+        "    clip pill_bg gen=shape@1 at=0f dur=12f\n",
+        "      set kind=rect x=0 y=0.38 width=0.8 height=0.12 fill=#202030\n",
+        "  track V3 video\n",
+        "    clip cam gen=camera@1 at=0f dur=12f\n",
+        "      set look_at=\"hero\" framing=full headroom=0.08 avoid=\"pill_bg\" fov=39\n",
+    );
+    let project = kerf_lang::parse_document(doc, Catalog::builtin())
+        .unwrap()
+        .project;
+    let comp = Compositor::new(&project, Catalog::builtin(), &ComposeOptions::default()).unwrap();
+    let fr = comp.frame(Rate::FPS_24.time_of(0), 1.0);
+    let (mut min_y, mut max_y, mut n) = (fr.height, 0u32, 0usize);
+    for y in 0..fr.height {
+        for x in 0..fr.width {
+            let i = ((y * fr.width + x) * 4) as usize;
+            if fr.rgba[i + 1] > 100 && fr.rgba[i] < 80 {
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+                n += 1;
+            }
+        }
+    }
+    assert!(n > 100, "hero must stay clearly visible (n={n})");
+    let top_frac = min_y as f64 / fr.height as f64;
+    let bot_frac = (max_y + 1) as f64 / fr.height as f64;
+    // Pill sits at `cy=0.88, h=0.12` -> `top=0.82`; Toric `avoid="pill_bg"` must keep mesh strictly above it!
+    assert!(
+        (top_frac - 0.08).abs() < 0.05,
+        "expected headroom ~0.08, got {top_frac:.3}"
+    );
+    assert!(
+        bot_frac <= 0.82,
+        "avoid=\"pill_bg\" must keep subject bottom strictly above pill top (0.82), got {bot_frac:.3}"
+    );
+}

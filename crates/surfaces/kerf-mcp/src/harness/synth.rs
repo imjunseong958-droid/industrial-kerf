@@ -1141,6 +1141,36 @@ impl KerfMcpRouter {
         if let Some(tm) = spec.trust_mode {
             more.insert("trust_mode".to_owned(), tm);
         }
+        if let Some(lam) = pv.edit_lambda {
+            if !lam.is_finite() || !(0.0..=1.0).contains(&lam) {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`synth.preview.editLambda` must be in 0.0..=1.0",
+                ));
+            }
+            more.insert("edit_lambda".to_owned(), format!("{lam:.4}"));
+        }
+        if let Some(ref rl) = pv.region_lambdas
+            && !rl.trim().is_empty()
+        {
+            more.insert("region_lambdas".to_owned(), rl.trim().to_owned());
+        }
+        if let Some(ref cs) = pv.checkpoint_steps
+            && !cs.trim().is_empty()
+        {
+            more.insert("checkpoint_steps".to_owned(), cs.trim().to_owned());
+        }
+        if let Some(ref fb) = pv.fork_branch
+            && !fb.trim().is_empty()
+        {
+            more.insert("fork_branch".to_owned(), fb.trim().to_owned());
+        }
+        if let Some(rs) = pv.reentry_step {
+            more.insert("reentry_step".to_owned(), rs.to_string());
+        }
+        if pv.code_only.unwrap_or(false) {
+            more.insert("code_only".to_owned(), "true".to_owned());
+        }
 
         let prompt = pv
             .prompt

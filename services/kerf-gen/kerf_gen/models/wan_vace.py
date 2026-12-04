@@ -2298,8 +2298,18 @@ class TrajectoryCheckpointTree:
         slot = self._branches.get(branch_id)
         return sorted(slot.keys()) if slot else []
 
+    def list_all(self) -> dict:
+        return {bid: sorted(slot.keys()) for bid, slot in self._branches.items()}
+
 
 _trajectory_tree = TrajectoryCheckpointTree()
+
+
+def list_checkpoints(branch_id=None):
+    """Return recorded mid-trajectory checkpoint steps for `branch_id` or all active branches."""
+    if branch_id:
+        return {"branch": str(branch_id), "steps": _trajectory_tree.list_steps(str(branch_id))}
+    return {"branches": _trajectory_tree.list_all()}
 
 
 def _run_vace_cached(

@@ -1196,6 +1196,33 @@ class ProxyVfxTest(unittest.TestCase):
         self.assertEqual(payload["region_lambdas"], "#e04040=0.9")
         self.assertTrue(payload["code_only"])
 
+        # 6) HTTP `GET /v1/checkpoints` & `GET /v1/checkpoints/<branch>` endpoint wiring.
+        import threading
+        import urllib.request
+        from kerf_gen import keys as keys_mod, server
+
+        wan_vace._trajectory_tree.record("branch_http", step_idx=8, sigma=0.6, x_t=z_src, v_t=v_true)
+        with tempfile.TemporaryDirectory() as tmp:
+            token = keys_mod.add(tmp, "ckpt-test")
+            httpd = server.make_server(tmp, "127.0.0.1:0", {"wan-vace": wan_vace})
+            port = httpd.server_address[1]
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/checkpoints/branch_http",
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+                    body = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(body["branch"], "branch_http")
+                self.assertIn(8, body["models"]["wan-vace"]["steps"])
+            finally:
+                httpd.shutdown()
+                httpd.worker.stopping.set()
+                httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

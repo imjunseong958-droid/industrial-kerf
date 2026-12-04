@@ -640,13 +640,19 @@ pub fn inspect_frame(
             .ok_or_else(|| crate::error::EngineError::msg("project has no sequences"))?,
     };
     let shown = showing(project, Some(seq.id.as_str()), at)?;
+    Ok(analyze_showing(seq, &shown, at))
+}
+
+/// Analyze an already-computed [`Showing`] pass for semantic framing telemetry and issues
+/// without re-rendering any frame.
+pub fn analyze_showing(seq: &kerf_model::Sequence, shown: &Showing, at: Time) -> FrameInspection {
     let frame = seq.rate.frames_round(at);
     let seconds = (at.seconds() * 1000.0).round() / 1000.0;
 
     let mut inspected = Vec::with_capacity(shown.clips.len());
     let mut issues = Vec::new();
 
-    for entry in shown.clips {
+    for entry in &shown.clips {
         let role = seq
             .tracks
             .iter()
@@ -729,7 +735,7 @@ pub fn inspect_frame(
         }
 
         inspected.push(InspectedClip {
-            clip: entry.clip,
+            clip: entry.clip.clone(),
             role,
             bbox: entry.at,
             head_bbox,
@@ -738,9 +744,9 @@ pub fn inspect_frame(
             area: entry.area,
             shows: entry.shows,
             hidden: entry.hidden,
-            clipped_edges: entry.edges,
+            clipped_edges: entry.edges.clone(),
             off_frame,
-            occluded_by: entry.by,
+            occluded_by: entry.by.clone(),
         });
     }
 
@@ -823,8 +829,8 @@ pub fn inspect_frame(
                             subject.clip
                         ),
                         suggestion: format!(
-                            "consider moving `{}` to a clear band or shifting subject with camera `frame_x`",
-                            text_clip.clip
+                            "consider moving `{}` to a clear band or setting camera `avoid=\"{}\"`",
+                            text_clip.clip, text_clip.clip
                         ),
                     });
                 }
@@ -832,12 +838,12 @@ pub fn inspect_frame(
         }
     }
 
-    Ok(FrameInspection {
+    FrameInspection {
         sequence: seq.id.to_string(),
         frame,
         seconds,
         empty: shown.empty,
         clips: inspected,
         issues,
-    })
+    }
 }

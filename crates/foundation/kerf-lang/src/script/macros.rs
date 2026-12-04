@@ -1,11 +1,19 @@
 //! Pure, terminating macro lowering for Kerf edit scripts (Two-Tier Authoring).
 //!
-//! Expands high-level authoring constructs (`let`, bounded `for ... end`, `grid`, `pills ... end`)
-//! into flat, canonical Kerf edit operations before execution, keeping `project.kerf` purely
-//! declarative, Git-mergeable, SHA-256 cacheable, and bidirectionally editable in the GUI.
+//! Expands high-level authoring constructs (`let`, bounded `for ... end`, `grid`, `pills ... end`,
+//! `lighting`, `scene`) into flat, canonical Kerf edit operations before execution, keeping
+//! `project.kerf` purely declarative, Git-mergeable, SHA-256 cacheable, and bidirectionally
+//! editable in the GUI.
+//!
+//! When supplied with the current [`Project`] via [`expand_script_for`], layout macros perform
+//! **idempotent Lens reconciliation**: clips that already exist under deterministic provenance IDs
+//! are updated in-place via `set`/`move`/`trim` (preserving human-added effects, masks, and
+//! keyframes without triggering `id.taken` or `id.retired`), while tombstoned prefixes advance
+//! automatically to a fresh unretired generation.
 
-use kerf_model::Diagnostic;
-use std::collections::HashMap;
+use crate::text::Clock;
+use kerf_model::{Diagnostic, Project, Time};
+use std::collections::{HashMap, HashSet};
 
 /// Hard upper bound on loop iterations so macro expansion is strictly total (terminating).
 const MAX_ITERS: usize = 256;
@@ -18,9 +26,186 @@ enum MacroVal {
     Tuple(Vec<String>),
 }
 
-/// Expand all pure script macros (`let`, `for`, `grid`, `pills`) into canonical flat edit script
-/// lines. Scripts without macro keywords pass through unchanged.
+/// Read-only project snapshot + active sequence cursor used for idempotent Lens reconciliation.
+struct MacroCtx<'a> {
+    project: Option<&'a Project>,
+    active_seq: Option<String>,
+    created_seqs: HashSet<String>,
+    created_tracks: HashSet<(String, String)>,
+    created_clips: HashSet<String>,
+}
+
+struct ClipUpsert<'a> {
+    mode: &'a str,
+    content: &'a str,
+    at: &'a str,
+    dur: &'a str,
+    track: &'a str,
+    id: &'a str,
+    props: &'a str,
+}
+
+impl<'a> MacroCtx<'a> {
+    fn new(project: Option<&'a Project>) -> Self {
+        let active_seq = project
+            .and_then(|p| p.sequences.first())
+            .map(|s| s.id.to_string());
+        Self {
+            project,
+            active_seq,
+            created_seqs: HashSet::new(),
+            created_tracks: HashSet::new(),
+            created_clips: HashSet::new(),
+        }
+    }
+
+    fn current_seq(&self) -> Option<&'a kerf_model::Sequence> {
+        let p = self.project?;
+        match self.active_seq.as_deref() {
+            Some(id) => p.sequence(id),
+            None => p.sequences.first(),
+        }
+    }
+
+    fn seq_exists(&self, id: &str) -> bool {
+        self.created_seqs.contains(id) || self.project.is_some_and(|p| p.sequence(id).is_some())
+    }
+
+    fn track_exists(&self, track_id: &str) -> bool {
+        let seq_id = self.active_seq.as_deref().unwrap_or("");
+        if self
+            .created_tracks
+            .contains(&(seq_id.to_owned(), track_id.to_owned()))
+        {
+            return true;
+        }
+        self.current_seq()
+            .is_some_and(|s| s.track(track_id).is_some())
+    }
+
+    fn ensure_video_track(&mut self, track_id: &str, name: &str, out: &mut Vec<String>) {
+        if !self.track_exists(track_id) {
+            out.push(format!("track add {track_id} video name=\"{name}\""));
+            let seq_id = self.active_seq.clone().unwrap_or_default();
+            self.created_tracks.insert((seq_id, track_id.to_owned()));
+        }
+    }
+
+    fn clip_live_on_active(&self, id: &str) -> Option<(&'a str, &'a kerf_model::Clip)> {
+        let seq = self.current_seq()?;
+        for track in &seq.tracks {
+            if let Some(clip) = track.clips.iter().find(|c| c.id.as_str() == id) {
+                return Some((track.id.as_str(), clip));
+            }
+        }
+        None
+    }
+
+    fn clip_exists_anywhere(&self, id: &str) -> bool {
+        self.created_clips.contains(id) || self.project.is_some_and(|p| p.clip(id).is_some())
+    }
+
+    fn is_retired(&self, id: &str) -> bool {
+        self.project
+            .is_some_and(|p| p.retired.iter().any(|r| r.as_str() == id))
+    }
+
+    /// Resolve a macro prefix against tombstoned IDs: if `<base>_0<suffix>` is live, keep `base`
+    /// so we reconcile in place; if it was deleted/retired, advance to `<base>_g2`, `<base>_g3`, ...
+    fn resolve_prefix(&self, base: &str, probe_suffix: &str) -> String {
+        let probe0 = format!("{base}_0{probe_suffix}");
+        if !self.is_retired(&probe0) {
+            return base.to_owned();
+        }
+        for gen_idx in 2..=64 {
+            let cand = format!("{base}_g{gen_idx}");
+            let probe = format!("{cand}_0{probe_suffix}");
+            if !self.is_retired(&probe) {
+                return cand;
+            }
+        }
+        base.to_owned()
+    }
+
+    fn parse_seq_time(&self, raw: &str) -> Option<Time> {
+        let seq = self.current_seq()?;
+        let clock = Clock::of_sequence(seq);
+        clock
+            .position(raw)
+            .ok()
+            .or_else(|| clock.duration(raw).ok())
+    }
+
+    fn parse_seq_dur(&self, raw: &str) -> Option<Time> {
+        let seq = self.current_seq()?;
+        Clock::of_sequence(seq).duration(raw).ok()
+    }
+
+    /// Emit either a fresh `overwrite` (when `spec.id` does not exist) or minimal in-place
+    /// Lens reconciliation ops (`move`/`trim`/`set`) when `spec.id` is already live on the active
+    /// sequence, preserving human-added effects, masks, keyframes, and Git ID stability.
+    fn emit_clip_upsert(&mut self, spec: ClipUpsert<'_>, out: &mut Vec<String>) {
+        let ClipUpsert {
+            mode,
+            content: content_spec,
+            at,
+            dur,
+            track,
+            id: clip_id,
+            props,
+        } = spec;
+        if let Some((cur_track, existing)) = self.clip_live_on_active(clip_id) {
+            let target_at = self.parse_seq_time(at);
+            let target_dur = self.parse_seq_dur(dur);
+            if let Some(t_at) = target_at
+                && (cur_track != track || existing.start != t_at)
+            {
+                out.push(format!("move {clip_id} on={track} at={at}"));
+            }
+            if let (Some(t_at), Some(t_dur)) = (target_at, target_dur)
+                && existing.duration != t_dur
+                && let Some(seq) = self.current_seq()
+            {
+                let end_frames = seq.rate.frames_round(t_at + t_dur - seq.start);
+                out.push(format!("trim {clip_id} out to={end_frames}f"));
+            }
+            if !props.trim().is_empty() {
+                out.push(format!("set {clip_id} {props}"));
+            }
+        } else {
+            let id_resolved = if self.clip_exists_anywhere(clip_id) || self.is_retired(clip_id) {
+                (2..=64)
+                    .map(|g| format!("{clip_id}_g{g}"))
+                    .find(|c| !self.clip_exists_anywhere(c) && !self.is_retired(c))
+                    .unwrap_or_else(|| clip_id.to_owned())
+            } else {
+                clip_id.to_owned()
+            };
+            self.created_clips.insert(id_resolved.clone());
+            if props.trim().is_empty() {
+                out.push(format!(
+                    "{mode} {content_spec} at={at} dur={dur} on={track} as={id_resolved}"
+                ));
+            } else {
+                out.push(format!(
+                    "{mode} {content_spec} at={at} dur={dur} on={track} as={id_resolved} {props}"
+                ));
+            }
+        }
+    }
+}
+
+/// Expand all pure script macros (`let`, `for`, `grid`, `pills`, `lighting`, `scene`) into
+/// canonical flat edit script lines without project-aware upsert.
 pub fn expand_script(script: &str) -> Result<String, Vec<Diagnostic>> {
+    expand_script_for(None, script)
+}
+
+/// Project-aware pure script macro expansion with idempotent Lens reconciliation on live clips.
+pub fn expand_script_for(
+    project: Option<&Project>,
+    script: &str,
+) -> Result<String, Vec<Diagnostic>> {
     // Fast-path: scripts without macro syntax pass through verbatim with exact line numbers.
     let has_macro = script.lines().any(|l| {
         let t = l.trim();
@@ -29,6 +214,8 @@ pub fn expand_script(script: &str) -> Result<String, Vec<Diagnostic>> {
             || t.starts_with("grid ")
             || t == "pills"
             || t.starts_with("pills ")
+            || t.starts_with("lighting ")
+            || t.starts_with("scene ")
             || t == "end"
             || t.contains("${")
     });
@@ -42,7 +229,8 @@ pub fn expand_script(script: &str) -> Result<String, Vec<Diagnostic>> {
         .collect();
     let mut env: HashMap<String, String> = HashMap::new();
     let mut out: Vec<String> = Vec::new();
-    expand_block(&raw_lines, &mut env, &mut out, 0)?;
+    let mut ctx = MacroCtx::new(project);
+    expand_block(&raw_lines, &mut env, &mut ctx, &mut out, 0)?;
     Ok(out.join("\n"))
 }
 
@@ -53,6 +241,7 @@ fn macro_err(line_no: usize, message: impl Into<String>) -> Vec<Diagnostic> {
 fn expand_block(
     lines: &[(usize, &str)],
     env: &mut HashMap<String, String>,
+    ctx: &mut MacroCtx<'_>,
     out: &mut Vec<String>,
     depth: usize,
 ) -> Result<(), Vec<Diagnostic>> {
@@ -129,7 +318,7 @@ fn expand_block(
                         ));
                     }
                 }
-                expand_block(body, env, out, depth + 1)?;
+                expand_block(body, env, ctx, out, depth + 1)?;
                 if out.len() > MAX_EXPANDED_LINES {
                     return Err(macro_err(
                         line_no,
@@ -147,7 +336,14 @@ fn expand_block(
             let body_start = idx + 1;
             let body_end = find_matching_end(lines, body_start, line_no)?;
             let header = interpolate(trimmed, env, line_no)?;
-            expand_pills(&header, &lines[body_start..body_end], env, out, line_no)?;
+            expand_pills(
+                &header,
+                &lines[body_start..body_end],
+                env,
+                ctx,
+                out,
+                line_no,
+            )?;
             idx = body_end + 1;
             continue;
         }
@@ -155,7 +351,23 @@ fn expand_block(
         // `grid rows=<R> cols=<C> at=<pos> dur=<dur> on=<tracks> ...`
         if trimmed.starts_with("grid ") {
             let expanded_line = interpolate(trimmed, env, line_no)?;
-            expand_grid(&expanded_line, out, line_no)?;
+            expand_grid(&expanded_line, ctx, out, line_no)?;
+            idx += 1;
+            continue;
+        }
+
+        // `lighting at=<pos> dur=<dur> preset=studio|dramatic|sunset|neon|soft ...`
+        if trimmed.starts_with("lighting ") {
+            let expanded_line = interpolate(trimmed, env, line_no)?;
+            expand_lighting(&expanded_line, ctx, out, line_no)?;
+            idx += 1;
+            continue;
+        }
+
+        // `scene id=<seq> rate=24 size=1280x720 dur=48f ...`
+        if trimmed.starts_with("scene ") {
+            let expanded_line = interpolate(trimmed, env, line_no)?;
+            expand_scene(&expanded_line, ctx, out, line_no)?;
             idx += 1;
             continue;
         }
@@ -168,6 +380,24 @@ fn expand_block(
         }
 
         let expanded = interpolate(raw, env, line_no)?;
+        let exp_trim = expanded.trim();
+        if let Some(tok) = exp_trim
+            .strip_prefix("use ")
+            .and_then(|s| s.split_whitespace().next())
+        {
+            ctx.active_seq = Some(tok.to_owned());
+        } else if let Some(tok) = exp_trim
+            .strip_prefix("sequence add ")
+            .and_then(|s| s.split_whitespace().next())
+        {
+            ctx.created_seqs.insert(tok.to_owned());
+        } else if let Some(tok) = exp_trim
+            .strip_prefix("track add ")
+            .and_then(|s| s.split_whitespace().next())
+        {
+            let seq_id = ctx.active_seq.clone().unwrap_or_default();
+            ctx.created_tracks.insert((seq_id, tok.to_owned()));
+        }
         out.push(expanded);
         if out.len() > MAX_EXPANDED_LINES {
             return Err(macro_err(
@@ -622,8 +852,13 @@ fn parse_kv_tokens(line: &str) -> HashMap<String, String> {
 }
 
 /// Lower `grid rows=2 cols=2 at=0f dur=72f on=V1,V2,V3,V4 items=seq:s1,seq:s2,seq:s3,seq:s4 [gap=0.02] [prefix=quad]`
-/// into canonical `overwrite` + `set` lines with deterministic provenance IDs.
-fn expand_grid(line: &str, out: &mut Vec<String>, line_no: usize) -> Result<(), Vec<Diagnostic>> {
+/// into canonical `overwrite` (or in-place Lens `set`/`move`/`trim`) lines with deterministic IDs.
+fn expand_grid(
+    line: &str,
+    ctx: &mut MacroCtx<'_>,
+    out: &mut Vec<String>,
+    line_no: usize,
+) -> Result<(), Vec<Diagnostic>> {
     let kv = parse_kv_tokens(line);
     let rows: usize = kv
         .get("rows")
@@ -653,7 +888,8 @@ fn expand_grid(line: &str, out: &mut Vec<String>, line_no: usize) -> Result<(), 
     if tracks.is_empty() {
         return Err(macro_err(line_no, "`grid` requires `on=V1,V2,...`"));
     }
-    let prefix = kv.get("prefix").map(String::as_str).unwrap_or("grid");
+    let raw_prefix = kv.get("prefix").map(String::as_str).unwrap_or("grid");
+    let prefix = ctx.resolve_prefix(raw_prefix, "");
     let gap: f64 = kv
         .get("gap")
         .and_then(|v| v.parse::<f64>().ok())
@@ -683,6 +919,7 @@ fn expand_grid(line: &str, out: &mut Vec<String>, line_no: usize) -> Result<(), 
         let x = -0.5 + gap * (c as f64 + 1.0) + cell_w * (c as f64 + 0.5);
         let y = -0.5 + gap * (r as f64 + 1.0) + cell_h * (r as f64 + 0.5);
         let track = tracks[idx % tracks.len()];
+        ctx.ensure_video_track(track, track, out);
         let clip_id = format!("{prefix}_{idx}");
         let content_spec = match items.get(idx).copied() {
             Some(spec) => {
@@ -699,28 +936,34 @@ fn expand_grid(line: &str, out: &mut Vec<String>, line_no: usize) -> Result<(), 
             None => format!("gen={default_gen}"),
         };
         let is_shape = content_spec.starts_with("gen=shape");
-        if is_shape {
-            out.push(format!(
-                "{mode} {content_spec} at={at} dur={dur} on={track} as={clip_id} \
-                 x={x:.4} y={y:.4} width={cell_w:.4} height={cell_h:.4}"
-            ));
+        let props = if is_shape {
+            format!("x={x:.4} y={y:.4} width={cell_w:.4} height={cell_h:.4}")
         } else {
-            out.push(format!(
-                "{mode} {content_spec} at={at} dur={dur} on={track} as={clip_id} \
-                 x={x:.4} y={y:.4} scale={scale:.4}"
-            ));
-        }
+            format!("x={x:.4} y={y:.4} scale={scale:.4}")
+        };
+        ctx.emit_clip_upsert(
+            ClipUpsert {
+                mode,
+                content: &content_spec,
+                at,
+                dur,
+                track,
+                id: &clip_id,
+                props: &props,
+            },
+            out,
+        );
     }
     Ok(())
 }
 
-/// Lower a compact `pills ... end` block into paired background pill shapes + centered title clips.
-///
-/// Each body line has the form: `<start>..<end> "Text"` or `<start> +<dur> "Text"`.
+/// Lower a compact `pills ... end` block into paired background pill shapes + centered title clips,
+/// reconciling in-place via `set`/`move`/`trim` if the provenance IDs already exist.
 fn expand_pills(
     header: &str,
     body: &[(usize, &str)],
     env: &HashMap<String, String>,
+    ctx: &mut MacroCtx<'_>,
     out: &mut Vec<String>,
     line_no: usize,
 ) -> Result<(), Vec<Diagnostic>> {
@@ -742,7 +985,13 @@ fn expand_pills(
     }
     let bg_track = tracks[0];
     let txt_track = tracks[1];
-    let prefix = kv.get("prefix").map(String::as_str).unwrap_or("pill");
+    ctx.ensure_video_track(bg_track, "Pill BG", out);
+    ctx.ensure_video_track(txt_track, "Pill Text", out);
+    let raw_prefix = kv.get("prefix").map(String::as_str).unwrap_or("pill");
+    let prefix = ctx.resolve_prefix(raw_prefix, "_bg");
+    let prune = kv
+        .get("prune")
+        .is_some_and(|v| matches!(v.as_str(), "true" | "1" | "yes"));
     let y: f64 = kv.get("y").and_then(|v| v.parse().ok()).unwrap_or(0.38);
     let x: f64 = kv.get("x").and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let bg = kv.get("bg").map(String::as_str).unwrap_or("#141422");
@@ -785,7 +1034,6 @@ fn expand_pills(
         let (at, dur) = if let Some((a, b)) = timing.split_once("..") {
             let a = a.trim();
             let b = b.trim();
-            // Compute duration if both end in `f` or `s`; otherwise require `+dur`.
             if let (Some(af), Some(bf)) = (a.strip_suffix('f'), b.strip_suffix('f'))
                 && let (Ok(ai), Ok(bi)) = (af.parse::<i64>(), bf.parse::<i64>())
                 && bi > ai
@@ -814,8 +1062,6 @@ fn expand_pills(
             }
         };
 
-        // Estimate proportional pill box width in frame-height units (matches `gen=shape` `width`
-        // and `gen=title` `size`, which are both in frame heights; CJK glyphs ~1.05x, ASCII ~0.62x).
         let glyph_units: f64 = text
             .chars()
             .map(|c| if c.is_ascii() { 0.62 } else { 1.05 })
@@ -826,20 +1072,438 @@ fn expand_pills(
         let bg_id = format!("{prefix}_{pill_idx}_bg");
         let txt_id = format!("{prefix}_{pill_idx}_txt");
 
-        out.push(format!(
-            "overwrite gen=shape@1 at={at} dur={dur} on={bg_track} as={bg_id} \
-             kind=rect x={x:.4} y={y:.4} width={pill_w:.4} height={pill_h:.4} round={round:.4} \
+        let bg_props = format!(
+            "kind=rect x={x:.4} y={y:.4} width={pill_w:.4} height={pill_h:.4} round={round:.4} \
              fill={bg} opacity={bg_opacity:.3}"
-        ));
-        let mut title_line = format!(
-            "overwrite gen=title@1 at={at} dur={dur} on={txt_track} as={txt_id} \
-             text=\"{escaped}\" x={x:.4} y={y:.4} size={size:.4} color={color} weight={weight}"
+        );
+        let mut txt_props = format!(
+            "text=\"{escaped}\" x={x:.4} y={y:.4} size={size:.4} color={color} weight={weight}"
         );
         if let Some(f) = font {
-            title_line.push_str(&format!(" font=\"{f}\""));
+            txt_props.push_str(&format!(" font=\"{f}\""));
         }
-        out.push(title_line);
+        ctx.emit_clip_upsert(
+            ClipUpsert {
+                mode: "overwrite",
+                content: "gen=shape@1",
+                at: &at,
+                dur: &dur,
+                track: bg_track,
+                id: &bg_id,
+                props: &bg_props,
+            },
+            out,
+        );
+        ctx.emit_clip_upsert(
+            ClipUpsert {
+                mode: "overwrite",
+                content: "gen=title@1",
+                at: &at,
+                dur: &dur,
+                track: txt_track,
+                id: &txt_id,
+                props: &txt_props,
+            },
+            out,
+        );
         pill_idx += 1;
+    }
+
+    if prune {
+        let mut stale = Vec::new();
+        for extra in pill_idx..MAX_ITERS {
+            let bg_id = format!("{prefix}_{extra}_bg");
+            let txt_id = format!("{prefix}_{extra}_txt");
+            let has_bg = ctx.clip_live_on_active(&bg_id).is_some();
+            let has_txt = ctx.clip_live_on_active(&txt_id).is_some();
+            if !has_bg && !has_txt {
+                break;
+            }
+            if has_bg {
+                stale.push(bg_id);
+            }
+            if has_txt {
+                stale.push(txt_id);
+            }
+        }
+        if !stale.is_empty() {
+            out.push(format!("delete {}", stale.join(" ")));
+        }
+    }
+    Ok(())
+}
+
+/// Lower `lighting at=0f dur=48f preset=studio|dramatic|sunset|neon|soft [prefix=lgt] [on=L1,L2,L3] [intensity=1.0]`
+/// into an idempotent 3-point 3D light rig (`key`, `fill`, `rim`), creating tracks automatically if missing.
+fn expand_lighting(
+    line: &str,
+    ctx: &mut MacroCtx<'_>,
+    out: &mut Vec<String>,
+    line_no: usize,
+) -> Result<(), Vec<Diagnostic>> {
+    let kv = parse_kv_tokens(line);
+    let at = kv.get("at").map(String::as_str).unwrap_or("0f");
+    let dur = kv
+        .get("dur")
+        .ok_or_else(|| macro_err(line_no, "`lighting` requires `dur=<dur>`"))?;
+    let preset = kv.get("preset").map(String::as_str).unwrap_or("studio");
+    let scale: f64 = kv
+        .get("intensity")
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(1.0)
+        .clamp(0.05, 5.0);
+    let shadow: f64 = kv
+        .get("shadow")
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(0.25)
+        .clamp(0.0, 1.0);
+    let prefix = kv.get("prefix").map(String::as_str).unwrap_or("lgt");
+    let tracks: Vec<String> = match kv.get("on") {
+        Some(s) => s
+            .split(',')
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .collect(),
+        None => vec!["L1".to_owned(), "L2".to_owned(), "L3".to_owned()],
+    };
+    if tracks.len() < 3 {
+        return Err(macro_err(
+            line_no,
+            "`lighting` needs 3 track ids (e.g. `on=L1,L2,L3`) or omit `on=` for auto `L1,L2,L3`",
+        ));
+    }
+
+    // (suffix, label, kind, color, intensity, x, y, z, shadow)
+    type LightSpec<'a> = (&'a str, &'a str, &'a str, &'a str, f64, f64, f64, f64, f64);
+    let rig: [LightSpec<'_>; 3] = match preset.to_ascii_lowercase().as_str() {
+        "studio" => [
+            (
+                "key",
+                "Key Light",
+                "point",
+                "#fff7ed",
+                1.15,
+                -0.55,
+                -0.45,
+                -0.65,
+                shadow,
+            ),
+            (
+                "fill",
+                "Fill Light",
+                "point",
+                "#dceeff",
+                0.55,
+                0.65,
+                -0.15,
+                -0.55,
+                0.0,
+            ),
+            (
+                "rim",
+                "Rim Light",
+                "point",
+                "#e8f4ff",
+                0.80,
+                0.25,
+                -0.55,
+                1.15,
+                0.0,
+            ),
+        ],
+        "dramatic" => [
+            (
+                "key",
+                "Key Light",
+                "point",
+                "#ffe8cc",
+                1.45,
+                -0.75,
+                -0.55,
+                -0.45,
+                shadow.max(0.55),
+            ),
+            (
+                "fill",
+                "Fill Light",
+                "ambient",
+                "#283858",
+                0.25,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ),
+            (
+                "rim",
+                "Rim Light",
+                "point",
+                "#88ccff",
+                1.15,
+                0.65,
+                -0.50,
+                1.25,
+                0.0,
+            ),
+        ],
+        "sunset" => [
+            (
+                "key",
+                "Key Light",
+                "point",
+                "#ff9c54",
+                1.35,
+                -0.80,
+                -0.20,
+                -0.40,
+                shadow,
+            ),
+            (
+                "fill",
+                "Fill Light",
+                "point",
+                "#7c6cb8",
+                0.45,
+                0.70,
+                -0.35,
+                -0.50,
+                0.0,
+            ),
+            (
+                "rim",
+                "Rim Light",
+                "point",
+                "#ffd080",
+                0.95,
+                0.30,
+                -0.45,
+                1.20,
+                0.0,
+            ),
+        ],
+        "neon" => [
+            (
+                "key",
+                "Key Light",
+                "point",
+                "#30f0ff",
+                1.25,
+                -0.65,
+                -0.30,
+                -0.50,
+                shadow,
+            ),
+            (
+                "fill",
+                "Fill Light",
+                "point",
+                "#ff30b8",
+                0.90,
+                0.70,
+                -0.25,
+                -0.45,
+                0.0,
+            ),
+            (
+                "rim",
+                "Rim Light",
+                "point",
+                "#9050ff",
+                1.10,
+                0.0,
+                -0.60,
+                1.15,
+                0.0,
+            ),
+        ],
+        "soft" => [
+            (
+                "key",
+                "Key Light",
+                "point",
+                "#ffffff",
+                0.85,
+                -0.25,
+                -0.50,
+                -0.80,
+                0.0,
+            ),
+            (
+                "fill",
+                "Fill Light",
+                "ambient",
+                "#f5f4ff",
+                0.55,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ),
+            (
+                "rim",
+                "Rim Light",
+                "point",
+                "#fff0fa",
+                0.45,
+                0.35,
+                -0.45,
+                1.05,
+                0.0,
+            ),
+        ],
+        other => {
+            let known = ["studio", "dramatic", "sunset", "neon", "soft"];
+            let hint = kerf_model::catalog::suggest_param(other, known)
+                .map(|s| format!("; did you mean `{s}`?"))
+                .unwrap_or_default();
+            return Err(macro_err(
+                line_no,
+                format!("unknown lighting preset `{other}`{hint} (expected: studio, dramatic, sunset, neon, soft)"),
+            ));
+        }
+    };
+
+    for (i, (suffix, label, kind, color, base_i, x, y, z, sh)) in rig.iter().enumerate() {
+        let track = &tracks[i];
+        ctx.ensure_video_track(track, label, out);
+        let clip_id = format!("{prefix}_{suffix}");
+        let inten = (base_i * scale).clamp(0.0, 100.0);
+        let props = format!(
+            "kind={kind} color={color} intensity={inten:.3} x={x:.3} y={y:.3} z={z:.3} shadow={sh:.3}"
+        );
+        ctx.emit_clip_upsert(
+            ClipUpsert {
+                mode: "overwrite",
+                content: "gen=light@1",
+                at,
+                dur,
+                track,
+                id: &clip_id,
+                props: &props,
+            },
+            out,
+        );
+    }
+    Ok(())
+}
+
+/// Lower a single-line declarative `scene` macro into a complete self-contained 3D character scene
+/// sequence (background pattern + 3D mesh + Toric auto-framed camera + optional 3-point lighting).
+fn expand_scene(
+    line: &str,
+    ctx: &mut MacroCtx<'_>,
+    out: &mut Vec<String>,
+    line_no: usize,
+) -> Result<(), Vec<Diagnostic>> {
+    let kv = parse_kv_tokens(line);
+    let id = kv
+        .get("id")
+        .ok_or_else(|| macro_err(line_no, "`scene` requires `id=<sequence_id>`"))?;
+    let dur = kv
+        .get("dur")
+        .ok_or_else(|| macro_err(line_no, "`scene` requires `dur=<dur>`"))?;
+    let rate = kv.get("rate").map(String::as_str).unwrap_or("24");
+    let size = kv.get("size").map(String::as_str).unwrap_or("1280x720");
+
+    if !ctx.seq_exists(id) {
+        out.push(format!("sequence add {id} rate={rate} size={size}"));
+        ctx.created_seqs.insert(id.clone());
+    }
+    out.push(format!("use {id}"));
+    ctx.active_seq = Some(id.clone());
+
+    // 1. Background track (`V1`)
+    ctx.ensure_video_track("V1", "Background", out);
+    let bg_kind = kv.get("bg_kind").map(String::as_str).unwrap_or("solid");
+    let bg = kv.get("bg").map(String::as_str).unwrap_or("#181a24");
+    let bg2 = kv.get("bg2").map(String::as_str).unwrap_or("#2c3248");
+    let cell = kv.get("cell").map(String::as_str).unwrap_or("0.16");
+    let motif = kv
+        .get("motif")
+        .map(String::as_str)
+        .unwrap_or(match bg_kind {
+            "grid" => "0.12cell",
+            _ => "0.28cell",
+        });
+    let mut bg_props = format!("kind=rect width=2.2 height=1.1 fill={bg} fill_kind={bg_kind}");
+    if bg_kind != "solid" {
+        bg_props.push_str(&format!(" fill_2={bg2} fill_cell={cell} fill_line={motif}"));
+    }
+    let bg_id = format!("{id}_bg");
+    ctx.emit_clip_upsert(
+        ClipUpsert {
+            mode: "overwrite",
+            content: "gen=shape@1",
+            at: "0f",
+            dur,
+            track: "V1",
+            id: &bg_id,
+            props: &bg_props,
+        },
+        out,
+    );
+
+    // 2. 3D subject mesh (`V2`)
+    let mesh_id = format!("{id}_mesh");
+    if let Some(mesh_file) = kv.get("mesh") {
+        ctx.ensure_video_track("V2", "Subject", out);
+        let height = kv.get("height").map(String::as_str).unwrap_or("1.62");
+        let y = kv.get("y").map(String::as_str).unwrap_or("0.2");
+        let z = kv.get("z").map(String::as_str).unwrap_or("0.4");
+        let cel = kv.get("cel").map(String::as_str).unwrap_or("3");
+        let ink = kv.get("ink").map(String::as_str).unwrap_or("0.006");
+        let esc = mesh_file.replace('\\', "\\\\").replace('"', "\\\"");
+        let mesh_props = format!(
+            "file=\"{esc}\" height={height} y={y} z={z} three_d=true cel_bands={cel} ink={ink}"
+        );
+        ctx.emit_clip_upsert(
+            ClipUpsert {
+                mode: "overwrite",
+                content: "gen=mesh@1",
+                at: "0f",
+                dur,
+                track: "V2",
+                id: &mesh_id,
+                props: &mesh_props,
+            },
+            out,
+        );
+
+        // 3. Toric auto-framed camera (`V3`)
+        ctx.ensure_video_track("V3", "Camera", out);
+        let framing = kv.get("framing").map(String::as_str).unwrap_or("closeup");
+        let headroom = kv.get("headroom").map(String::as_str).unwrap_or("0.10");
+        let frame_x = kv.get("frame_x").map(String::as_str).unwrap_or("0");
+        let fov = kv.get("fov").map(String::as_str).unwrap_or("38");
+        let mut cam_props = format!(
+            "look_at=\"{mesh_id}\" framing={framing} headroom={headroom} frame_x={frame_x} fov={fov}"
+        );
+        if let Some(avoid) = kv.get("avoid") {
+            let esc_avoid = avoid.replace('\\', "\\\\").replace('"', "\\\"");
+            cam_props.push_str(&format!(" avoid=\"{esc_avoid}\""));
+        }
+        let cam_id = format!("{id}_cam");
+        ctx.emit_clip_upsert(
+            ClipUpsert {
+                mode: "overwrite",
+                content: "gen=camera@1",
+                at: "0f",
+                dur,
+                track: "V3",
+                id: &cam_id,
+                props: &cam_props,
+            },
+            out,
+        );
+    }
+
+    // 4. Optional 3-point 3D light rig (`L1,L2,L3`)
+    if let Some(lighting) = kv.get("lighting")
+        && lighting != "none"
+    {
+        let light_line =
+            format!("lighting at=0f dur={dur} preset={lighting} prefix={id}_lgt on=L1,L2,L3");
+        expand_lighting(&light_line, ctx, out, line_no)?;
     }
     Ok(())
 }

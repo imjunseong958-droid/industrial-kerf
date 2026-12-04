@@ -23,7 +23,7 @@ mod print;
 mod snap;
 mod speech;
 
-pub use macros::expand_script;
+pub use macros::{expand_script, expand_script_for};
 pub use positions::sequence_position;
 pub use print::{print_op, print_ops};
 
@@ -98,7 +98,7 @@ pub(crate) fn lines_with(
     facts: &dyn Facts,
     script: &str,
 ) -> Result<Lines, Vec<Diagnostic>> {
-    let expanded = macros::expand_script(script)?;
+    let expanded = macros::expand_script_for(Some(project), script)?;
     let lines = lex(&expanded)?;
     let mut state = Script {
         project: project.clone(),
