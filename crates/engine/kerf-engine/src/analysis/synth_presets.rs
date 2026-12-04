@@ -80,26 +80,174 @@ fn bone_part(
     p
 }
 
-fn loft_ring_pleated(
-    cx: f64,
-    cy: f64,
-    cz: f64,
-    r_base: f64,
-    pleat_amp: f64,
+/// Bone-attached parametric Fourier tubular garment shell:
+/// $\partial\{x : d_{\text{bone}}(x) \le r(s)(1 + a(s)\cos(k\theta))\}$ over $s \in [0, 1]$
+/// mapping `y0..y1` in character-height units `h`. Generates any garment (pants, hakama, shorts,
+/// pleated skirt, hoodie, kimono, cape, blindfold, armor) without hardcoded outfit enums.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "parametric tubular garment coordinates are distinct physical quantities"
+)]
+fn tubular_garment_shell(
+    name: impl Into<String>,
+    bone: &str,
+    h: f64,
+    y0: f64,
+    y1: f64,
+    r0: f64,
+    r1: f64,
+    rz_ratio: f64,
     pleats: usize,
-    n: usize,
-) -> LoftSection {
-    let mut points = Vec::with_capacity(n);
-    for i in 0..n {
-        let a = TAU * (i as f64) / (n as f64);
-        let r = r_base + pleat_amp * (pleats as f64 * a).cos();
-        points.push([r * a.cos(), r * 0.92 * a.sin()]);
+    pleat_amp: f64,
+    z_off: f64,
+    color: &str,
+) -> SynthPartSpec {
+    let segs = if pleats > 0 {
+        (pleats * 3).clamp(18, 48)
+    } else {
+        18
+    };
+    let mut sections = Vec::with_capacity(4);
+    for ring in 0..4usize {
+        let s = ring as f64 / 3.0;
+        let cy = (y0 + (y1 - y0) * s) * h;
+        let rb = (r0 + (r1 - r0) * s).max(0.004) * h;
+        let amp = pleat_amp * (0.25 + 0.75 * s) * h;
+        let mut points = Vec::with_capacity(segs);
+        for i in 0..segs {
+            let a = TAU * (i as f64) / (segs as f64);
+            let r = (rb
+                + if pleats > 0 {
+                    amp * (pleats as f64 * a).cos()
+                } else {
+                    0.0
+                })
+            .max(0.002 * h);
+            points.push([r * a.cos(), r * rz_ratio * a.sin()]);
+        }
+        sections.push(LoftSection {
+            pos: [0.0, cy, z_off * h],
+            radius: None,
+            points,
+        });
     }
-    LoftSection {
-        pos: [cx, cy, cz],
-        radius: None,
-        points,
+    bone_part(
+        name,
+        PartShape::Loft {
+            sections,
+            segments: Some(segs),
+            capped: true,
+        },
+        bone,
+        [0.0; 3],
+        [0.0; 3],
+        color,
+    )
+}
+
+const VALID_GARMENT_BONES: &[&str] = &[
+    "pelvis",
+    "spine",
+    "chest",
+    "neck",
+    "head",
+    "arm_upper_l",
+    "arm_lower_l",
+    "hand_l",
+    "arm_upper_r",
+    "arm_lower_r",
+    "hand_r",
+    "leg_upper_l",
+    "leg_lower_l",
+    "foot_l",
+    "leg_upper_r",
+    "leg_lower_r",
+    "foot_r",
+];
+
+fn parse_range_pair(s: &str, label: &str) -> Result<(f64, f64)> {
+    let Some((a, b)) = s.split_once("..") else {
+        let v = s
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| EngineError::msg(format!("invalid garment {label} `{s}`")))?;
+        return Ok((v, v));
+    };
+    let va = a
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| EngineError::msg(format!("invalid garment {label} start `{a}`")))?;
+    let vb = b
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| EngineError::msg(format!("invalid garment {label} end `{b}`")))?;
+    Ok((va, vb))
+}
+
+/// Parse pipe-separated declarative tubular garments:
+/// `bone:y0..y1:r0..r1:#rrggbb[:pleats=K,A][:rz=R][:z=Z] | ...`
+fn parse_garments_dsl(dsl: &str, h: f64) -> Result<Vec<SynthPartSpec>> {
+    let mut out = Vec::new();
+    for (idx, raw) in dsl.split('|').enumerate() {
+        let seg = raw.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let toks: Vec<&str> = seg.split(':').map(str::trim).collect();
+        if toks.len() < 4 {
+            return Err(EngineError::msg(format!(
+                "garment `{seg}` needs `<bone>:<y0..y1>:<r0..r1>:<#color>`"
+            )));
+        }
+        let bone = expand_joint_alias(toks[0]);
+        if !VALID_GARMENT_BONES.contains(&bone) {
+            let hint =
+                kerf_model::catalog::suggest_param(toks[0], VALID_GARMENT_BONES.iter().copied())
+                    .map(|s| format!("; did you mean `{s}`?"))
+                    .unwrap_or_default();
+            return Err(EngineError::msg(format!(
+                "unknown garment bone `{}`{hint}",
+                toks[0]
+            )));
+        }
+        let (y0, y1) = parse_range_pair(toks[1], "y-range")?;
+        let (r0, r1) = parse_range_pair(toks[2], "radius-range")?;
+        let color = toks[3];
+        let mut pleats = 0usize;
+        let mut pleat_amp = 0.0f64;
+        let mut rz_ratio = 0.90f64;
+        let mut z_off = 0.0f64;
+        for extra in &toks[4..] {
+            if let Some(rest) = extra.strip_prefix("pleats=") {
+                if let Some((ks, as_)) = rest.split_once(',') {
+                    pleats = ks.trim().parse().unwrap_or(0);
+                    pleat_amp = as_.trim().parse().unwrap_or(0.0);
+                } else {
+                    pleats = rest.trim().parse().unwrap_or(0);
+                    pleat_amp = 0.012;
+                }
+            } else if let Some(rest) = extra.strip_prefix("rz=") {
+                rz_ratio = rest.trim().parse::<f64>().unwrap_or(0.90).clamp(0.3, 2.0);
+            } else if let Some(rest) = extra.strip_prefix("z=") {
+                z_off = rest.trim().parse::<f64>().unwrap_or(0.0);
+            }
+        }
+        out.push(tubular_garment_shell(
+            format!("garment_{idx}_{bone}"),
+            bone,
+            h,
+            y0,
+            y1,
+            r0,
+            r1,
+            rz_ratio,
+            pleats,
+            pleat_amp,
+            z_off,
+            color,
+        ));
     }
+    Ok(out)
 }
 
 fn hair_strand(
@@ -589,20 +737,24 @@ fn build_basic_humanoid(params: &BTreeMap<String, String>) -> Result<SynthSceneS
             );
         }
     }
+    let mut parts = vec![part(
+        "body",
+        PartShape::Humanoid {
+            height: Some(h),
+            build: Some(b),
+            preset: base_pose,
+            pose: pose_overrides,
+            keyframes,
+            colors: BTreeMap::new(),
+            animations,
+        },
+        color,
+    )];
+    if let Some(garments_dsl) = params.get("garments") {
+        parts.extend(parse_garments_dsl(garments_dsl, h)?);
+    }
     Ok(SynthSceneSpec {
-        parts: vec![part(
-            "body",
-            PartShape::Humanoid {
-                height: Some(h),
-                build: Some(b),
-                preset: base_pose,
-                pose: pose_overrides,
-                keyframes,
-                colors: BTreeMap::new(),
-                animations,
-            },
-            color,
-        )],
+        parts,
         ground_base: true,
         center_xz: true,
     })
@@ -1077,32 +1229,84 @@ fn build_stylized_character(params: &BTreeMap<String, String>) -> Result<SynthSc
         "ponytail" => -0.14,
         _ => -0.07,
     };
-    for (side, sgn) in [("l", -1.0), ("r", 1.0)] {
-        parts.push(hair_strand(
-            format!("sidelock_{side}"),
-            &[
-                (sgn * 0.072 * h, 0.105 * h, 0.026 * h, 0.024 * h, 0.024 * h),
-                (sgn * 0.084 * h, 0.042 * h, 0.042 * h, 0.024 * h, 0.022 * h),
-                (
-                    sgn * 0.078 * h,
-                    side_len * 0.55 * h,
-                    0.048 * h,
-                    0.019 * h,
-                    0.017 * h,
-                ),
-                (
-                    sgn * 0.066 * h,
-                    side_len * h,
-                    0.044 * h,
-                    0.008 * h,
-                    0.008 * h,
-                ),
-            ],
-            hair_col,
-            8,
-        ));
+    if !matches!(hair_style, "spiky" | "short") {
+        for (side, sgn) in [("l", -1.0), ("r", 1.0)] {
+            parts.push(hair_strand(
+                format!("sidelock_{side}"),
+                &[
+                    (sgn * 0.072 * h, 0.105 * h, 0.026 * h, 0.024 * h, 0.024 * h),
+                    (sgn * 0.084 * h, 0.042 * h, 0.042 * h, 0.024 * h, 0.022 * h),
+                    (
+                        sgn * 0.078 * h,
+                        side_len * 0.55 * h,
+                        0.048 * h,
+                        0.019 * h,
+                        0.017 * h,
+                    ),
+                    (
+                        sgn * 0.066 * h,
+                        side_len * h,
+                        0.044 * h,
+                        0.008 * h,
+                        0.008 * h,
+                    ),
+                ],
+                hair_col,
+                8,
+            ));
+        }
     }
     match hair_style {
+        "spiky" => {
+            // Parametric anime crown spikes radiating upward & outward from skull cap.
+            for (i, deg) in [
+                -150.0_f64, -110.0, -70.0, -30.0, 0.0, 30.0, 70.0, 110.0, 150.0,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let rad = deg.to_radians();
+                let bx = rad.sin() * 0.062 * h;
+                let bz = -rad.cos() * 0.056 * h;
+                let lift = if i % 2 == 0 { 0.215 } else { 0.185 };
+                parts.push(hair_strand(
+                    format!("spike_{i}"),
+                    &[
+                        (bx * 0.65, 0.112 * h, bz * 0.65, 0.028 * h, 0.026 * h),
+                        (
+                            bx * 1.15,
+                            (lift - 0.035) * h,
+                            bz * 1.15,
+                            0.020 * h,
+                            0.018 * h,
+                        ),
+                        (bx * 1.55, lift * h, bz * 1.45, 0.005 * h, 0.005 * h),
+                    ],
+                    hair_col,
+                    7,
+                ));
+            }
+        }
+        "short" => {
+            for (i, deg) in [-125.0_f64, -85.0, -45.0, 45.0, 85.0, 125.0]
+                .into_iter()
+                .enumerate()
+            {
+                let rad = deg.to_radians();
+                let sx = rad.sin() * 0.078 * h;
+                let sz = -rad.cos() * 0.074 * h - 0.006 * h;
+                parts.push(hair_strand(
+                    format!("short_back_{i}"),
+                    &[
+                        (sx * 0.80, 0.095 * h, sz * 0.80, 0.030 * h, 0.028 * h),
+                        (sx * 0.96, 0.045 * h, sz * 0.96, 0.026 * h, 0.024 * h),
+                        (sx * 0.82, 0.002 * h, sz * 0.82, 0.012 * h, 0.012 * h),
+                    ],
+                    hair_col,
+                    8,
+                ));
+            }
+        }
         "ponytail" => {
             parts.push(hair_strand(
                 "hair_ponytail",
@@ -1774,23 +1978,166 @@ fn build_stylized_character(params: &BTreeMap<String, String>) -> Result<SynthSc
         _ => {}
     }
 
-    // Pleated skirt attached to pelvis
-    parts.push(bone_part(
-        "pleated_skirt",
-        PartShape::Loft {
-            sections: vec![
-                loft_ring_pleated(0.0, 0.044 * h, 0.0, 0.082 * h, 0.004 * h, 14, 42),
-                loft_ring_pleated(0.0, -0.055 * h, 0.0, 0.126 * h, 0.011 * h, 14, 42),
-                loft_ring_pleated(0.0, -0.162 * h, 0.0, 0.164 * h, 0.016 * h, 14, 42),
-            ],
-            segments: Some(42),
-            capped: true,
-        },
-        "pelvis",
-        [0.0; 3],
-        [0.0; 3],
-        skirt_col,
-    ));
+    // Lower garment generated by the unified tubular garment field (`bottom=skirt|pants|hakama|shorts|none`).
+    // Default keeps `"skirt"` for legacy outfits (`blazer`/`open_blazer`/`coat`/`sleeveless`), while
+    // `outfit=none` or explicit `garments=` omits the forced skirt unless `bottom=skirt` is requested.
+    let default_bottom = if outfit == "none" || params.contains_key("garments") {
+        "none"
+    } else {
+        "skirt"
+    };
+    let bottom = params
+        .get("bottom")
+        .map(String::as_str)
+        .unwrap_or(default_bottom);
+    match bottom {
+        "skirt" => {
+            parts.push(tubular_garment_shell(
+                "pleated_skirt",
+                "pelvis",
+                h,
+                0.044,
+                -0.162,
+                0.082,
+                0.164,
+                0.92,
+                14,
+                0.016,
+                0.0,
+                skirt_col,
+            ));
+        }
+        "pants" => {
+            parts.push(tubular_garment_shell(
+                "pants_pelvis",
+                "pelvis",
+                h,
+                0.045,
+                -0.045,
+                0.092,
+                0.096,
+                0.88,
+                0,
+                0.0,
+                0.0,
+                skirt_col,
+            ));
+            for side in ["l", "r"] {
+                parts.push(tubular_garment_shell(
+                    format!("pants_u_{side}"),
+                    &format!("leg_upper_{side}"),
+                    h,
+                    0.02,
+                    -0.23,
+                    0.064,
+                    0.056,
+                    0.94,
+                    0,
+                    0.0,
+                    0.0,
+                    skirt_col,
+                ));
+                parts.push(tubular_garment_shell(
+                    format!("pants_l_{side}"),
+                    &format!("leg_lower_{side}"),
+                    h,
+                    0.02,
+                    -0.22,
+                    0.054,
+                    0.046,
+                    0.94,
+                    0,
+                    0.0,
+                    0.0,
+                    skirt_col,
+                ));
+            }
+        }
+        "hakama" => {
+            parts.push(tubular_garment_shell(
+                "hakama_pelvis",
+                "pelvis",
+                h,
+                0.050,
+                -0.055,
+                0.098,
+                0.112,
+                0.90,
+                6,
+                0.008,
+                0.0,
+                skirt_col,
+            ));
+            for side in ["l", "r"] {
+                parts.push(tubular_garment_shell(
+                    format!("hakama_u_{side}"),
+                    &format!("leg_upper_{side}"),
+                    h,
+                    0.02,
+                    -0.24,
+                    0.072,
+                    0.098,
+                    0.95,
+                    4,
+                    0.007,
+                    0.0,
+                    skirt_col,
+                ));
+                parts.push(tubular_garment_shell(
+                    format!("hakama_l_{side}"),
+                    &format!("leg_lower_{side}"),
+                    h,
+                    0.02,
+                    -0.22,
+                    0.095,
+                    0.072,
+                    0.95,
+                    4,
+                    0.006,
+                    0.0,
+                    skirt_col,
+                ));
+            }
+        }
+        "shorts" => {
+            parts.push(tubular_garment_shell(
+                "shorts_pelvis",
+                "pelvis",
+                h,
+                0.045,
+                -0.045,
+                0.092,
+                0.098,
+                0.90,
+                0,
+                0.0,
+                0.0,
+                skirt_col,
+            ));
+            for side in ["l", "r"] {
+                parts.push(tubular_garment_shell(
+                    format!("shorts_u_{side}"),
+                    &format!("leg_upper_{side}"),
+                    h,
+                    0.02,
+                    -0.155,
+                    0.068,
+                    0.074,
+                    0.95,
+                    0,
+                    0.0,
+                    0.0,
+                    skirt_col,
+                ));
+            }
+        }
+        _ => {}
+    }
+
+    // Freeform declarative tubular garment shells (`garments="bone:y0..y1:r0..r1:#color | ..."`).
+    if let Some(garments_dsl) = params.get("garments") {
+        parts.extend(parse_garments_dsl(garments_dsl, h)?);
+    }
 
     if let Some(st_col) = stockings {
         for side in ["l", "r"] {

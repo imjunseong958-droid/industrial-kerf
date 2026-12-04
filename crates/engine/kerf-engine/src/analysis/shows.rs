@@ -624,7 +624,7 @@ fn clip_role(clip: &kerf_model::Clip) -> &'static str {
 }
 
 /// Inspect a frame's screen-space layout, off-frame clipping, headroom, and text/subtitle-vs-face
-/// collisions in JSON-ready structured form.
+/// collisions in JSON-ready structured form, including 3D subjects inside active nested sequences.
 pub fn inspect_frame(
     project: &Project,
     sequence: Option<&str>,
@@ -640,7 +640,95 @@ pub fn inspect_frame(
             .ok_or_else(|| crate::error::EngineError::msg("project has no sequences"))?,
     };
     let shown = showing(project, Some(seq.id.as_str()), at)?;
-    Ok(analyze_showing(seq, &shown, at))
+    let mut inspection = analyze_showing(seq, &shown, at);
+
+    // Propagate 3D `mesh` subjects from active nested `Content::Sequence` clips (depth 1) so
+    // `kerf inspect main --at ...` sees face/subject bboxes beneath top-level `pills`/titles.
+    let mut nested_meshes = Vec::new();
+    for track in &seq.tracks {
+        if !track.enabled || track.kind != kerf_model::TrackKind::Video {
+            continue;
+        }
+        for clip in &track.clips {
+            if !clip.enabled || at < clip.start || at >= clip.end() {
+                continue;
+            }
+            let kerf_model::Content::Sequence {
+                sequence: child_id,
+                source_in,
+                ..
+            } = &clip.content
+            else {
+                continue;
+            };
+            let Some(child_seq) = project.sequence(child_id.as_str()) else {
+                continue;
+            };
+            let has_mesh = child_seq.tracks.iter().any(|t| {
+                t.enabled
+                    && t.clips.iter().any(|c| {
+                        c.enabled
+                            && matches!(&c.content, kerf_model::Content::Generator { fx, .. } if fx == "mesh")
+                    })
+            });
+            if !has_mesh {
+                continue;
+            }
+            let local_t = Time::from_flicks((at.flicks() - clip.start.flicks()).max(0));
+            let child_dur = child_seq.duration();
+            let raw_child_t = Time::from_flicks(source_in.flicks() + local_t.flicks());
+            let child_t = if child_dur.flicks() > 0 && raw_child_t >= child_dur {
+                let fd = child_seq.rate.frame_duration().flicks().max(1);
+                Time::from_flicks((child_dur.flicks() - fd).max(0))
+            } else {
+                raw_child_t.max(Time::ZERO)
+            };
+            let Ok(child_shown) = showing(project, Some(child_id.as_str()), child_t) else {
+                continue;
+            };
+            let child_insp = analyze_showing(child_seq, &child_shown, child_t);
+            let px = clip
+                .props
+                .get("x")
+                .and_then(|p| p.value_at(local_t).as_number())
+                .unwrap_or(0.0);
+            let py = clip
+                .props
+                .get("y")
+                .and_then(|p| p.value_at(local_t).as_number())
+                .unwrap_or(0.0);
+            let ps = clip
+                .props
+                .get("scale")
+                .and_then(|p| p.value_at(local_t).as_number())
+                .unwrap_or(1.0);
+            let map_rect = |[l, t, r, b]: [f64; 4]| -> [f64; 4] {
+                let tx = |u: f64| rounded((0.5 + (u - 0.5) * ps + px).clamp(0.0, 1.0));
+                let ty = |v: f64| rounded((0.5 + (v - 0.5) * ps + py).clamp(0.0, 1.0));
+                [tx(l), ty(t), tx(r), ty(b)]
+            };
+            for mut cm in child_insp.clips.into_iter().filter(|c| c.role == "mesh") {
+                cm.clip = format!("{}/{}", clip.id, cm.clip);
+                cm.bbox = cm.bbox.map(map_rect);
+                cm.head_bbox = cm.head_bbox.map(map_rect);
+                if let Some([_, t, _, b]) = cm.bbox {
+                    cm.headroom = Some(rounded(t));
+                    cm.frame_fill_h = Some(rounded((b - t).max(0.0)));
+                }
+                nested_meshes.push(cm);
+            }
+        }
+    }
+    if !nested_meshes.is_empty() {
+        let start_idx = inspection.clips.len();
+        inspection.clips.extend(nested_meshes);
+        append_text_subject_issues(
+            &inspection.clips,
+            &inspection.clips[start_idx..],
+            &mut inspection.issues,
+        );
+    }
+    Ok(inspection)
 }
 
 /// Analyze an already-computed [`Showing`] pass for semantic framing telemetry and issues
@@ -777,7 +865,24 @@ pub fn analyze_showing(seq: &kerf_model::Sequence, shown: &Showing, at: Time) ->
     }
 
     // Pairwise semantic overlap checks: text/captions vs 3D character faces & subjects.
-    for text_clip in inspected
+    append_text_subject_issues(&inspected, &inspected, &mut issues);
+
+    FrameInspection {
+        sequence: seq.id.to_string(),
+        frame,
+        seconds,
+        empty: shown.empty,
+        clips: inspected,
+        issues,
+    }
+}
+
+fn append_text_subject_issues(
+    all_clips: &[InspectedClip],
+    subjects: &[InspectedClip],
+    issues: &mut Vec<FramingIssue>,
+) {
+    for text_clip in all_clips
         .iter()
         .filter(|c| matches!(c.role, "title" | "caption"))
     {
@@ -786,7 +891,7 @@ pub fn analyze_showing(seq: &kerf_model::Sequence, shown: &Showing, at: Time) ->
         if t_area <= 1e-6 {
             continue;
         }
-        for subject in inspected.iter().filter(|c| c.role == "mesh") {
+        for subject in subjects.iter().filter(|c| c.role == "mesh") {
             if let Some(hb) = subject.head_bbox {
                 let h_area = rect_area(hb);
                 let inter = rect_intersection_area(tb, hb);
@@ -836,14 +941,5 @@ pub fn analyze_showing(seq: &kerf_model::Sequence, shown: &Showing, at: Time) ->
                 }
             }
         }
-    }
-
-    FrameInspection {
-        sequence: seq.id.to_string(),
-        frame,
-        seconds,
-        empty: shown.empty,
-        clips: inspected,
-        issues,
     }
 }

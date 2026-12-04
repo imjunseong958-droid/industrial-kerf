@@ -883,8 +883,8 @@ pub(crate) struct SynthFitPoseInput {
     pub(crate) from: Option<String>,
     /// Range end for 4D animated pose fitting.
     pub(crate) to: Option<String>,
-    /// Number of 4D pose keyframes across `from`–`to` (`1..=16`; `>= 2` exports animated `"Action"` `.glb`).
-    #[schemars(range(min = 1, max = 16))]
+    /// Number of 4D pose keyframes across `from`–`to` (`1..=64`; `>= 2` exports animated `"Action"` `.glb`).
+    #[schemars(range(min = 1, max = 64))]
     pub(crate) keyframes: Option<usize>,
     /// Ground-plane Y coordinate (auto-estimated from horizon when omitted).
     #[serde(rename = "groundY")]

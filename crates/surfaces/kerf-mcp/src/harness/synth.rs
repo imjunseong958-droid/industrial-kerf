@@ -777,6 +777,7 @@ impl KerfMcpRouter {
                 "meanReprojPx": round4(res.mean_reproj_px),
                 "gricHomography": round2(res.gric_homography),
                 "gricEssential": round2(res.gric_essential),
+                "cutsDetected": res.cuts_detected,
                 "elapsedMs": res.elapsed_ms,
                 "script": res.script,
             });
