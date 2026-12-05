@@ -1043,13 +1043,11 @@ pub enum TrackCameraStatus {
 
 /// Status & telemetry for `Command::TrackCamera`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(remote = "Self", default, rename_all = "camelCase")]
 pub struct TrackCameraEvent {
     pub status: TrackCameraStatus,
-    /// First emitted shot camera clip id (kept for backward compatibility alongside `camera_clips`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub camera_clip: Option<String>,
-    /// All emitted shot camera clip ids in chronological order. Left out when empty.
+    /// All emitted shot camera clip ids in chronological order, the first shot's first. Left
+    /// out when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub camera_clips: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1071,6 +1069,30 @@ pub struct TrackCameraEvent {
     pub elapsed_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+}
+
+impl Serialize for TrackCameraEvent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        TrackCameraEvent::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TrackCameraEvent {
+    /// An event written before a track made a clip for each shot names its one clip as
+    /// `cameraClip` and has no `cameraClips`: it reads as that clip alone. Beside
+    /// `cameraClips`, as it was written since, `cameraClip` only said the first of them again.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        let mut event = TrackCameraEvent::deserialize(&value).map_err(serde::de::Error::custom)?;
+        let one = match value.get("cameraClip") {
+            Some(clip) => Option::<String>::deserialize(clip).map_err(serde::de::Error::custom)?,
+            None => None,
+        };
+        if event.camera_clips.is_empty() {
+            event.camera_clips.extend(one);
+        }
+        Ok(event)
+    }
 }
 
 /// How an effect looks: `width` by `height` RGBA pixels, base64 (padded), and the entry's

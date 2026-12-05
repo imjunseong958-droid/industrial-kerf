@@ -2662,7 +2662,10 @@ fn three_d_gizmo_projection_jacobian_drag_and_fit_3d_state() {
         "meanReprojPx": 0.24
     })));
     assert!(!state.track_camera.running);
-    assert_eq!(state.track_camera.camera_clip.as_deref(), Some("cam1"));
+    assert_eq!(
+        state.track_camera.camera_clips.first().map(String::as_str),
+        Some("cam1")
+    );
     assert_eq!(state.track_camera.regime.as_deref(), Some("pure_rotation"));
     assert_eq!(state.track_camera.mean_reproj_px, Some(0.24));
     assert!(state
@@ -2821,7 +2824,10 @@ fn track_camera_multishot_state_and_notice_summary() {
         "cutsDetected": 2
     })));
     assert!(!state.track_camera.running);
-    assert_eq!(state.track_camera.camera_clip.as_deref(), Some("cam1"));
+    assert_eq!(
+        state.track_camera.camera_clips.first().map(String::as_str),
+        Some("cam1")
+    );
     assert_eq!(
         state.track_camera.camera_clips,
         vec!["cam1", "cam2", "cam3"]
@@ -2854,7 +2860,10 @@ fn track_camera_multishot_state_and_notice_summary() {
         "shots": 2,
         "shotGroups": 1
     })));
-    assert_eq!(state.track_camera.camera_clip.as_deref(), Some("cam4"));
+    assert_eq!(
+        state.track_camera.camera_clips.first().map(String::as_str),
+        Some("cam4")
+    );
     assert_eq!(state.track_camera.camera_clips, vec!["cam4", "cam5"]);
     assert_eq!(state.track_camera.shot_groups, Some(1));
     assert_eq!(
@@ -2870,7 +2879,10 @@ fn track_camera_multishot_state_and_notice_summary() {
         "regime": "static",
         "meanReprojPx": 0.05
     })));
-    assert_eq!(state.track_camera.camera_clip.as_deref(), Some("cam6"));
+    assert_eq!(
+        state.track_camera.camera_clips.first().map(String::as_str),
+        Some("cam6")
+    );
     assert_eq!(state.track_camera.camera_clips, vec!["cam6"]);
     assert_eq!(state.track_camera.shots, None);
     assert_eq!(state.track_camera.shot_groups, None);

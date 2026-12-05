@@ -10,7 +10,7 @@ use kerf_bridge::event::{
     LoudnessEvent, MeterReading, PresetInspection, PresetLook, Preview, PreviewStatus,
     QueuedRender, RenderCodec, RenderExport, RenderQuality, RenderStatus, SlotClip, SlotFit,
     Snapshot, SyncCommit, SyncConflict, SyncReport, TakeRead, TimelineView, ToolState,
-    ViewParamDef,
+    TrackCameraEvent, TrackCameraStatus, ViewParamDef,
 };
 use kerf_bridge::{
     Command, EditKey, EditOp, EditParam, Event, GeneratorSpec, MaskOutline, ShotOf, TrimSide,
@@ -80,6 +80,29 @@ fn a_snapshot_reads_past_what_an_older_kerfd_wrote_that_nothing_here_reads() {
 }
 
 #[test]
+fn a_camera_track_reads_as_older_bridges_wrote_it_and_says_its_clips_once() {
+    // `cameraClip` beside `cameraClips`, their first again: as a bridge that made a clip for
+    // each shot wrote it.
+    let both = json!({"type": "track_camera", "status": "ready", "cameraClip": "cam1",
+        "cameraClips": ["cam1", "cam2"]});
+    assert_eq!(
+        serde_json::from_value::<Event>(both).unwrap(),
+        Event::TrackCamera(TrackCameraEvent {
+            status: TrackCameraStatus::Ready,
+            camera_clips: vec!["cam1".to_owned(), "cam2".to_owned()],
+            ..TrackCameraEvent::default()
+        })
+    );
+    // `cameraClip` alone, as a bridge that made one clip wrote it: read, it writes as its clips.
+    let one = json!({"type": "track_camera", "status": "ready", "cameraClip": "cam1"});
+    let read: Event = serde_json::from_value(one).unwrap();
+    assert_eq!(
+        serde_json::to_value(&read).unwrap(),
+        json!({"type": "track_camera", "status": "ready", "cameraClips": ["cam1"]})
+    );
+}
+
+#[test]
 fn a_definition_this_build_cannot_read_is_left_out_and_the_timeline_still_reads() {
     let number =
         json!({"name": "x", "type": "number", "default": 0.0, "animatable": true, "doc": ""});
@@ -122,6 +145,27 @@ proptest! {
         prop_assert_eq!(value["type"].as_str(), Some(command.kind()));
         prop_assert_eq!(&read, &command);
         prop_assert_eq!(serde_json::to_string(&read).unwrap(), written);
+    }
+
+    /// `track_camera` names its fields as the other commands name theirs (`maxFrames`,
+    /// `excludeBox`), and one that says `max_frames`, as it was written before, reads as the
+    /// same command.
+    #[test]
+    fn a_camera_track_reads_under_its_older_name_and_writes_the_one(command in track_camera()) {
+        let written = serde_json::to_value(&command).unwrap();
+        let Command::TrackCamera { max_frames, exclude_bbox, .. } = &command else {
+            unreachable!("not a camera track");
+        };
+        prop_assert_eq!(written.get("maxFrames").is_some(), max_frames.is_some());
+        prop_assert_eq!(written.get("excludeBox").is_some(), exclude_bbox.is_some());
+        let names = written.as_object().unwrap().keys();
+        prop_assert!(names.clone().all(|name| !name.contains('_')), "{:?}", names);
+        let mut older = written.clone();
+        if let Some(frames) = older.as_object_mut().unwrap().remove("maxFrames") {
+            older["max_frames"] = frames;
+        }
+        prop_assert_eq!(&serde_json::from_value::<Command>(older).unwrap(), &command);
+        prop_assert_eq!(&serde_json::from_value::<Command>(written).unwrap(), &command);
     }
 
     /// kerfd journals a typed edit by its text and checks a retried request against it, so a
@@ -944,6 +988,28 @@ fn command() -> impl Strategy<Value = Command> {
             revision,
         }),
     ]
+}
+
+/// A camera track, each of its fields said or not.
+fn track_camera() -> impl Strategy<Value = Command> {
+    (
+        option::of(number()),
+        option::of(number()),
+        option::of(any::<usize>()),
+        option::of(number()),
+        option::of([number(), number(), number(), number()]),
+        any::<u64>(),
+    )
+        .prop_map(
+            |(from, to, max_frames, fov, exclude_bbox, revision)| Command::TrackCamera {
+                from,
+                to,
+                max_frames,
+                fov,
+                exclude_bbox,
+                revision,
+            },
+        )
 }
 
 fn edit_op() -> impl Strategy<Value = EditOp> {

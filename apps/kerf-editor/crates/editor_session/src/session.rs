@@ -719,18 +719,12 @@ impl Session {
                 && tc.status == kerf_bridge::event::TrackCameraStatus::Ready
             {
                 let timeline = self.timeline();
-                let mut selected: Vec<String> = tc
+                let selected: Vec<String> = tc
                     .camera_clips
                     .iter()
                     .filter(|id| timeline.clip(id).is_some())
                     .cloned()
                     .collect();
-                if selected.is_empty()
-                    && let Some(cam_clip) = tc.camera_clip.as_deref()
-                    && timeline.clip(cam_clip).is_some()
-                {
-                    selected.push(cam_clip.to_owned());
-                }
                 if !selected.is_empty() {
                     self.selection = selected;
                     self.chosen_mask = None;
