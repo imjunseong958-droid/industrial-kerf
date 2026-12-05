@@ -522,6 +522,152 @@ fn a_person_runs_a_script_from_the_chat_and_is_offered_the_ones_an_agent_kept() 
     assert!(!folder.0.join("heard.jsonl").exists());
 }
 
+/// A stand-in Codex that keeps how it was started and the request it is sent, then says
+/// what `said.jsonl` holds: the lines `codex exec --json` prints.
+#[cfg(unix)]
+const HEARING_CODEX: &str = r#"#!/bin/sh
+here="$(dirname "$0")"
+printf '%s\n' "$@" > "$here/argv.txt"
+cat > "$here/heard.txt"
+cat "$here/said.jsonl"
+"#;
+
+/// The chat on the person's own Codex: a turn is one `codex exec` with Kerf's tools as an
+/// MCP server and its sandbox set by the chat's mode, what it says reaches the chat, and
+/// the next turn goes on in the thread Codex named.
+#[cfg(unix)]
+#[test]
+fn a_turn_on_codex_reaches_the_chat_and_the_next_goes_on_in_its_thread() {
+    let test = "api::a_turn_on_codex_reaches_the_chat_and_the_next_goes_on_in_its_thread";
+    let named = std::env::temp_dir()
+        .join(format!("kq-codex-{}", std::process::id()))
+        .join("codex");
+    if !alone(
+        test,
+        &[
+            ("KERF_CODEX_BIN", named.as_os_str()),
+            ("KERF_MCP_BIN", "kerf-mcp".as_ref()),
+        ],
+    ) {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let project = Project::new();
+    let codex = PathBuf::from(std::env::var_os("KERF_CODEX_BIN").unwrap());
+    let folder = Project(codex.parent().unwrap().to_owned());
+    fs::create_dir_all(&folder.0).unwrap();
+    let said = [
+        json!({"type": "thread.started", "thread_id": "thread-1"}),
+        json!({"type": "turn.started"}),
+        json!({"type": "item.started", "item": {"id": "item_0", "type": "mcp_tool_call",
+            "server": "kerf", "tool": "look", "arguments": {}, "result": null, "error": null,
+            "status": "in_progress"}}),
+        json!({"type": "item.completed", "item": {"id": "item_0", "type": "mcp_tool_call",
+            "server": "kerf", "tool": "look", "arguments": {},
+            "result": {"content": [{"type": "text", "text": "{\"ok\":true,\"result\":{}}"}],
+                "structured_content": null},
+            "error": null, "status": "completed"}}),
+        json!({"type": "item.completed", "item": {"id": "item_1", "type": "agent_message",
+            "text": "The cut is two seconds of black."}}),
+        json!({"type": "turn.completed", "usage": {"input_tokens": 1200, "output_tokens": 20}}),
+    ]
+    .iter()
+    .map(|line| format!("{line}\n"))
+    .collect::<String>();
+    fs::write(folder.0.join("said.jsonl"), said).unwrap();
+    fs::write(&codex, HEARING_CODEX).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut bridge = Bridge::open(&project.0, &kerfd());
+    let mut turn = |text: &str, permissions: &str, conversation: Option<&str>| {
+        assert!(send(
+            &mut bridge,
+            &json!({"type": "agent", "text": text, "provider": "codex",
+                "conversation": conversation, "permissions": permissions})
+        ));
+        let mut events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            match poll(&mut bridge) {
+                Some(event) => {
+                    let over = event["type"] == "agent_busy" && event["busy"] == false;
+                    events.push(event);
+                    if over {
+                        break events;
+                    }
+                }
+                None => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the turn did not end: {events:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    };
+    let argv = || -> Vec<String> {
+        fs::read_to_string(folder.0.join("argv.txt"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+
+    // Asking first: Codex writes nowhere, and Kerf's server is told the same mode.
+    let events = turn("What is in the cut?", "ask", None);
+    let conversation = events
+        .iter()
+        .find(|event| event["type"] == "conversation")
+        .and_then(|event| event["id"].as_str())
+        .expect("the turn is kept in a conversation")
+        .to_owned();
+    let said: String = events
+        .iter()
+        .filter(|event| event["type"] == "agent" && event["kind"] == "delta")
+        .filter_map(|event| event["text"].as_str())
+        .collect();
+    assert_eq!(said, "The cut is two seconds of black.", "{events:?}");
+    assert!(
+        events.iter().any(|event| event["type"] == "agent"
+            && event["kind"] == "tool"
+            && event["text"] == "Looked at the project"),
+        "{events:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(folder.0.join("heard.txt")).unwrap(),
+        "What is in the cut?"
+    );
+    let first = argv();
+    assert_eq!(&first[..2], ["exec", "--json"], "{first:?}");
+    assert!(
+        first.contains(&"sandbox_mode=\"read-only\"".to_owned()),
+        "{first:?}"
+    );
+    assert!(
+        first
+            .iter()
+            .any(|value| value.starts_with("mcp_servers.kerf.command=")),
+        "{first:?}"
+    );
+    assert!(
+        first
+            .iter()
+            .any(|value| value.contains("KERF_AGENT_PERMISSIONS=\"ask\"")),
+        "{first:?}"
+    );
+
+    // The next turn, with edits accepted: the same thread, now let to write in the project.
+    turn("Make it one second.", "accept-edits", Some(&conversation));
+    let second = argv();
+    assert_eq!(&second[..2], ["exec", "resume"], "{second:?}");
+    assert_eq!(&second[second.len() - 2..], ["thread-1", "-"], "{second:?}");
+    assert!(
+        second.contains(&"sandbox_mode=\"workspace-write\"".to_owned()),
+        "{second:?}"
+    );
+}
+
 /// What reaches the editor of an agent's ask, made in test `test` with `why`: the answer
 /// kerf-mcp gives the agent's `make` (its `result`), the card's `agent_ask`, and the ask the
 /// conversation keeps. None in the process that runs `test` in a process of its own.

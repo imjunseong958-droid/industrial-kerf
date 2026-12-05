@@ -86,6 +86,7 @@ mod agent;
 mod analysis;
 mod claude_code;
 mod cloud_session;
+mod codex;
 mod collab;
 mod command;
 mod conversations;

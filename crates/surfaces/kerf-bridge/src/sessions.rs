@@ -123,6 +123,21 @@ impl Sessions {
                     .store
                     .load(conversation)
                     .and_then(|kept| kept.claude_session)
+                    .filter(|id| !id.starts_with(CODEX))
+                {
+                    Some(id) => {
+                        session.resume(id);
+                        Opened::Restored
+                    }
+                    None => Opened::New,
+                }
+            }
+            Agent::Codex(session) => {
+                match self
+                    .store
+                    .load(conversation)
+                    .and_then(|kept| kept.claude_session)
+                    .and_then(|id| id.strip_prefix(CODEX).map(str::to_owned))
                 {
                     Some(id) => {
                         session.resume(id);
@@ -177,9 +192,14 @@ impl Sessions {
                 None
             }
             Agent::ClaudeCode(session) => session.session().map(str::to_owned),
+            Agent::Codex(session) => session.session().map(|id| format!("{CODEX}{id}")),
         }
     }
 }
+
+/// What begins the id kept of a Codex thread, in the place a Claude Code session's is kept:
+/// a conversation goes on with the one it was had with, and afresh with the other.
+const CODEX: &str = "codex:";
 
 /// Where a project's agent transcripts are kept.
 pub(crate) fn transcripts(project: &Path) -> PathBuf {

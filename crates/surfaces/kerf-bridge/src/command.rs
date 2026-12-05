@@ -43,6 +43,9 @@ pub enum ChatProvider {
     /// The installed Claude Code, signed in on its own, with this project's kerf-mcp and
     /// the tools of its own the chat's mode allows; it needs no key.
     ClaudeCode,
+    /// The installed Codex, signed in on its own, with this project's kerf-mcp and its
+    /// own tools held to the chat's mode by its sandbox; it needs no key.
+    Codex,
 }
 
 impl ChatProvider {
@@ -50,7 +53,7 @@ impl ChatProvider {
         match self {
             Self::Anthropic => Some(ProviderName::Anthropic),
             Self::Openai => Some(ProviderName::Openai),
-            Self::ClaudeCode => None,
+            Self::ClaudeCode | Self::Codex => None,
         }
     }
 }

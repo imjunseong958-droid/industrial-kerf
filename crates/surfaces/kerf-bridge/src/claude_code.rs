@@ -331,13 +331,13 @@ impl Abort {
     }
 
     /// A turn begins: what was asked of the one before is over.
-    fn begin(&self) {
+    pub(crate) fn begin(&self) {
         *self.stopping() = Stopping::default();
     }
 
     /// Claude Code has started the turn: stopped at once if it was asked to
     /// stop while it started.
-    fn runs(&self, claude: Stopper) {
+    pub(crate) fn runs(&self, claude: Stopper) {
         let mut stopping = self.stopping();
         if stopping.asked {
             stop(claude);
@@ -347,7 +347,7 @@ impl Abort {
     }
 
     /// The turn is over; whether it was asked to stop.
-    fn over(&self) -> bool {
+    pub(crate) fn over(&self) -> bool {
         let mut stopping = self.stopping();
         stopping.running = None;
         stopping.asked
@@ -866,6 +866,11 @@ fn result_summary(content: &ResultContent, ok: bool) -> ToolResultSummary {
             .collect(),
         ResultContent::Nothing => Vec::new(),
     };
+    result_summary_of(&texts, ok)
+}
+
+/// What Kerf's answer says, from the text blocks of a tool's result.
+pub(crate) fn result_summary_of(texts: &[&str], ok: bool) -> ToolResultSummary {
     let values: Vec<Value> = texts
         .iter()
         .map(|text| {
@@ -930,9 +935,20 @@ fn find_claude() -> Option<PathBuf> {
 }
 
 /// The program that serves Kerf's tools over MCP, and what it is given before `--dir`.
-struct McpProgram {
-    program: PathBuf,
-    args: &'static [&'static str],
+pub(crate) struct McpProgram {
+    pub(crate) program: PathBuf,
+    pub(crate) args: &'static [&'static str],
+}
+
+impl McpProgram {
+    /// The program `path` names, given nothing before `--dir`.
+    #[cfg(test)]
+    pub(crate) fn named(path: &str) -> Self {
+        Self {
+            program: path.into(),
+            args: &[],
+        }
+    }
 }
 
 /// The editor's argument that has it serve Kerf's tools as `kerf-mcp` does, without a window:
@@ -942,7 +958,7 @@ pub const SERVE_MCP: &str = "--serve-mcp";
 /// `KERF_MCP_BIN`, then `kerf-mcp` beside kerfd, then beside this program, then the editor
 /// itself, which serves the same tools: a `kerf-mcp` that was never built, or that is not
 /// where kerfd is, does not keep Claude Code from them.
-fn find_kerf_mcp(kerfd: &Path) -> Option<McpProgram> {
+pub(crate) fn find_kerf_mcp(kerfd: &Path) -> Option<McpProgram> {
     let program = std::env::current_exe().ok();
     mcp_program(
         std::env::var_os("KERF_MCP_BIN").map(PathBuf::from),
