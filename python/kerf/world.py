@@ -90,7 +90,7 @@ except ImportError:  # pragma: no cover
     Image = None  # type: ignore[assignment]
 
 from .glb import GlbDocument, Material, Scene3D, _encode_png_rgb, read_glb
-from .project import Project, _find_kerf_bin, _fmt_num, _scan_kerf_ids, _strip_comment_quote_aware
+from .project import Project, _find_kerf_bin, _fmt_num, _kerf_lines, _scan_kerf_ids, _split_kerf_tokens
 from .vision import _load_rgb, _resample_f32_bilinear, euclidean_distance_transform
 
 
@@ -3280,11 +3280,7 @@ class World:
         known = set(self._owned_clips) | {o.id for o in self.objects} | set(self._light_order) | {"cam", WORLD_META_ID}
         sequences = 0
         gen: str | None = None
-        for raw in doc_text.splitlines():
-            code = _strip_comment_quote_aware(raw.strip())
-            parts = _split_kerf_kv_tokens(code)
-            if not parts:
-                continue
+        for _code, parts in _kerf_lines(doc_text, groups=True):
             head = parts[0]
             if head == "kerf":
                 continue
@@ -4522,43 +4518,6 @@ def _read_world_anchor(file: Path | None) -> dict[str, Any]:
 _TIMECODE_KF_RE = re.compile(r"^(\d{1,2}:\d{2}:\d{2}[:;]\d{1,3}):(.*)$")
 
 
-def _split_kerf_kv_tokens(line: str) -> list[str]:
-    """Split a `.kerf` line into tokens keeping `"..."` quotes and `{...}` keyframe maps intact."""
-    tokens: list[str] = []
-    cur: list[str] = []
-    in_quote = False
-    esc = False
-    brace_depth = 0
-    for ch in line:
-        if in_quote:
-            cur.append(ch)
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_quote = False
-            continue
-        if ch == '"':
-            in_quote = True
-            cur.append(ch)
-        elif ch == "{":
-            brace_depth += 1
-            cur.append(ch)
-        elif ch == "}":
-            brace_depth = max(0, brace_depth - 1)
-            cur.append(ch)
-        elif ch.isspace() and brace_depth == 0:
-            if cur:
-                tokens.append("".join(cur))
-                cur.clear()
-        else:
-            cur.append(ch)
-    if cur:
-        tokens.append("".join(cur))
-    return tokens
-
-
 def _unquote_kerf(tok: str) -> str:
     """Strip surrounding double quotes and unescape standard `.kerf` escape sequences."""
     s = tok.strip()
@@ -4646,7 +4605,7 @@ def _parse_kerf_param_value(raw: str, rate: float) -> Any:
         if not inner:
             return {}
         kf_map: dict[float, Any] = {}
-        for entry in _split_kerf_kv_tokens(inner):
+        for entry in _split_kerf_tokens(inner, groups=True):
             m = _TIMECODE_KF_RE.match(entry)
             if m is not None:
                 t_tok, rest = m.group(1), m.group(2)
@@ -4817,14 +4776,7 @@ def _parse_kerf_doc(
                 continue
             target["props"][k] = _parse_kerf_param_value(raw_v, rate)
 
-    for raw in doc_text.splitlines():
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        code = _strip_comment_quote_aware(stripped)
-        parts = _split_kerf_kv_tokens(code)
-        if not parts:
-            continue
+    for _code, parts in _kerf_lines(doc_text, groups=True):
         head = parts[0]
 
         if head == "sequence" and len(parts) >= 2:
@@ -5494,55 +5446,6 @@ def _build_depth_sheet_mesh(
     return (all_pos, all_uv, all_tris)
 
 
-def _bake_mesh_atlas_and_cage(
-    *,
-    positions_world: np.ndarray,
-    uvs: np.ndarray,
-    triangles: np.ndarray,
-    rgb_frames: list[np.ndarray],
-    camera_keys: list[CameraKey],
-    valid_masks: list[np.ndarray | None],
-    object_poses: list[SE3] | None,
-    atlas_size: tuple[int, int],
-    k_handles: int,
-    estimate_lighting: bool,
-    use_rust: bool = True,
-) -> dict[str, Any]:
-    """Bake multi-frame UV atlas, harmonic K-handle cage, and SH light probe (Rust CLI accelerated)."""
-    kerf_bin: str | None = None
-    if use_rust:
-        try:
-            kerf_bin = _find_kerf_bin()
-        except FileNotFoundError:
-            kerf_bin = None
-
-    if kerf_bin is not None:
-        return _bake_via_rust_cli(
-            kerf_bin=kerf_bin,
-            positions_world=positions_world,
-            uvs=uvs,
-            triangles=triangles,
-            rgb_frames=rgb_frames,
-            camera_keys=camera_keys,
-            valid_masks=valid_masks,
-            object_poses=object_poses,
-            atlas_size=atlas_size,
-            k_handles=k_handles,
-            estimate_lighting=estimate_lighting,
-        )
-
-    return _bake_numpy_fallback(
-        positions_world=positions_world,
-        uvs=uvs,
-        triangles=triangles,
-        rgb_frames=rgb_frames,
-        camera_keys=camera_keys,
-        valid_masks=valid_masks,
-        atlas_size=atlas_size,
-        k_handles=k_handles,
-    )
-
-
 def _parse_rust_bake_report(
     report: dict[str, Any],
     *,
@@ -5736,27 +5639,7 @@ def _bake_batch_via_rust_cli(
             check=False,
         )
         if proc.returncode != 0:
-            err_txt = proc.stderr.strip()
-            # Compatibility fallback only when running against a pre-batch `kerf` binary that
-            # rejects `WorldBakeBatchSpec` for lacking top-level `positions_f64_path`.
-            if "positions_f64_path" in err_txt and "WorldBakeSpec requires" in err_txt:
-                return [
-                    _bake_via_rust_cli(
-                        kerf_bin=kerf_bin,
-                        positions_world=job["positions_world"],
-                        uvs=job["uvs"],
-                        triangles=job["triangles"],
-                        rgb_frames=rgb_frames,
-                        camera_keys=camera_keys,
-                        valid_masks=job["valid_masks"],
-                        object_poses=job.get("object_poses"),
-                        atlas_size=atlas_size,
-                        k_handles=int(job.get("k_handles", 0)),
-                        estimate_lighting=bool(job.get("estimate_lighting", False)),
-                    )
-                    for job in object_jobs
-                ]
-            raise RuntimeError(f"`kerf world bake` batch failed ({proc.returncode}): {err_txt}")
+            raise RuntimeError(f"`kerf world bake` batch failed ({proc.returncode}): {proc.stderr.strip()}")
 
         batch_report = json.loads(proc.stdout)
         reports = batch_report.get("objects")
@@ -5779,93 +5662,6 @@ def _bake_batch_via_rust_cli(
             )
             for rep, (atlas_p, spec_p, joints_p, weights_p, n_verts, k_handles) in zip(reports, io_paths)
         ]
-
-
-def _bake_via_rust_cli(
-    *,
-    kerf_bin: str,
-    positions_world: np.ndarray,
-    uvs: np.ndarray,
-    triangles: np.ndarray,
-    rgb_frames: list[np.ndarray],
-    camera_keys: list[CameraKey],
-    valid_masks: list[np.ndarray | None],
-    object_poses: list[SE3] | None,
-    atlas_size: tuple[int, int],
-    k_handles: int,
-    estimate_lighting: bool,
-) -> dict[str, Any]:
-    aw, ah = int(atlas_size[0]), int(atlas_size[1])
-    with tempfile.TemporaryDirectory(prefix="kerf_world_bake_") as td:
-        tmp = Path(td)
-        pos_p = tmp / "pos.f64"
-        uv_p = tmp / "uv.f32"
-        tri_p = tmp / "tri.u32"
-        atlas_p = tmp / "atlas.rgb"
-        spec_p = tmp / "specular.rgb"
-        pos_p.write_bytes(np.ascontiguousarray(positions_world, dtype="<f8").tobytes())
-        uv_p.write_bytes(np.ascontiguousarray(uvs, dtype="<f4").tobytes())
-        tri_p.write_bytes(np.ascontiguousarray(triangles, dtype="<u4").tobytes())
-
-        obs_specs: list[dict[str, Any]] = []
-        for fi, (rgb, ck, vmask) in enumerate(zip(rgb_frames, camera_keys, valid_masks)):
-            h, w, _ = rgb.shape
-            rgb_p = tmp / f"obs_{fi}.rgb"
-            rgb_p.write_bytes(np.ascontiguousarray(rgb, dtype=np.uint8).tobytes())
-            entry: dict[str, Any] = {
-                "width": int(w),
-                "height": int(h),
-                "rgb_path": str(rgb_p),
-                "camera": ck.to_rust_dict(),
-            }
-            if object_poses is not None and not object_poses[fi].is_identity():
-                entry["object_pose"] = object_poses[fi].to_rigid_pose_dict()
-            if vmask is not None:
-                m_p = tmp / f"mask_{fi}.u8"
-                m_p.write_bytes(np.ascontiguousarray(vmask, dtype=np.uint8).tobytes())
-                entry["valid_mask_path"] = str(m_p)
-            obs_specs.append(entry)
-
-        spec: dict[str, Any] = {
-            "positions_f64_path": str(pos_p),
-            "uvs_f32_path": str(uv_p),
-            "triangles_u32_path": str(tri_p),
-            "observations": obs_specs,
-            "atlas_width": aw,
-            "atlas_height": ah,
-            "out_atlas_rgb_path": str(atlas_p),
-            "out_specular_rgb_path": str(spec_p),
-            "estimate_lighting": bool(estimate_lighting),
-        }
-        joints_p = tmp / "joints.u16"
-        weights_p = tmp / "weights.f32"
-        if k_handles > 0:
-            spec["k_handles"] = int(k_handles)
-            spec["out_cage_joints_path"] = str(joints_p)
-            spec["out_cage_weights_path"] = str(weights_p)
-
-        spec_p_json = tmp / "spec.json"
-        spec_p_json.write_text(json.dumps(spec), encoding="utf-8")
-        proc = subprocess.run(
-            [kerf_bin, "world", "bake", str(spec_p_json)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"`kerf world bake` failed ({proc.returncode}): {proc.stderr.strip()}")
-        report = json.loads(proc.stdout)
-        return _parse_rust_bake_report(
-            report,
-            atlas_p=atlas_p,
-            spec_p=spec_p,
-            joints_p=joints_p,
-            weights_p=weights_p,
-            n_verts=len(positions_world),
-            aw=aw,
-            ah=ah,
-            k_handles=k_handles,
-        )
 
 
 def _spatial_handle_tag(d: Sequence[float]) -> str:

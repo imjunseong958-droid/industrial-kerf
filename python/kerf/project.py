@@ -21,7 +21,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 _HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 _SAFE_BANK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -709,12 +709,18 @@ def _strip_comment_quote_aware(line: str) -> str:
     return line.rstrip()
 
 
-def _split_kerf_tokens(line: str) -> list[str]:
-    """Split a `.kerf` line into whitespace-delimited tokens while keeping quoted substrings intact."""
+def _split_kerf_tokens(line: str, *, groups: bool = False) -> list[str]:
+    """Split a `.kerf` line into whitespace-delimited tokens while keeping quoted substrings intact.
+
+    With `groups`, a `{...}` keyframe map stays one token as well, spaces and all. A reader that
+    takes only ids and parameter names leaves it off and sees a map split at its spaces, which
+    changes nothing it reads on a line the engine accepts: a map there holds neither `=` nor `"`.
+    """
     tokens: list[str] = []
     cur: list[str] = []
     in_quote = False
     esc = False
+    brace_depth = 0
     for ch in line:
         if in_quote:
             cur.append(ch)
@@ -728,7 +734,13 @@ def _split_kerf_tokens(line: str) -> list[str]:
         if ch == '"':
             in_quote = True
             cur.append(ch)
-        elif ch.isspace():
+        elif groups and ch == "{":
+            brace_depth += 1
+            cur.append(ch)
+        elif groups and ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+            cur.append(ch)
+        elif ch.isspace() and brace_depth == 0:
             if cur:
                 tokens.append("".join(cur))
                 cur.clear()
@@ -737,6 +749,16 @@ def _split_kerf_tokens(line: str) -> list[str]:
     if cur:
         tokens.append("".join(cur))
     return tokens
+
+
+def _kerf_lines(doc_text: str, *, groups: bool = False) -> Iterator[tuple[str, list[str]]]:
+    """The lines of a `.kerf` document or edit script that say something, each as `(code, tokens)`:
+    the line without its indent and comment, and that split by `_split_kerf_tokens`."""
+    for raw in doc_text.splitlines():
+        code = _strip_comment_quote_aware(raw.strip())
+        parts = _split_kerf_tokens(code, groups=groups)
+        if parts:
+            yield code, parts
 
 
 def _parse_time_frames(tok: str, rate: float) -> int | None:
@@ -777,14 +799,7 @@ def _scan_kerf_ids(doc_text: str) -> dict[str, Any]:
     cur_seq: str | None = None
     cur_track: str | None = None
     cur_clip: str | None = None
-    for raw in doc_text.splitlines():
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        code = _strip_comment_quote_aware(stripped)
-        parts = _split_kerf_tokens(code)
-        if not parts:
-            continue
+    for code, parts in _kerf_lines(doc_text):
         head = parts[0]
         if head == "media" and len(parts) >= 2:
             media[parts[1]] = code
