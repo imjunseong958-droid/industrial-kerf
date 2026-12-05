@@ -269,7 +269,8 @@ pub enum AsDecoded<'a> {
     },
     /// As [`Frame::yuv`] takes it.
     Yuv(Yuv<'a>),
-    /// As [`Frame::yuv16`] takes it.
+    /// A decoded frame as its planes, taken into linear light by its `InputTransform`, as
+    /// [`Frame::rgba16`] takes the same frame made into 16-bit RGBA.
     Yuv16(Yuv<'a>, &'a InputTransform),
 }
 
@@ -1833,12 +1834,6 @@ impl<'a> Frame<'a> {
     /// [`Self::rgba8`] takes the same frame made into RGBA.
     pub fn yuv(&mut self, yuv: &Yuv<'_>) -> Picture {
         self.taken(None, AsDecoded::Yuv(*yuv))
-    }
-
-    /// A decoded frame as its planes, taken into linear light by `input`, as [`Self::rgba16`] takes
-    /// the same frame made into 16-bit RGBA.
-    pub fn yuv16(&mut self, yuv: &Yuv<'_>, input: &InputTransform) -> Picture {
-        self.taken(None, AsDecoded::Yuv16(*yuv, input))
     }
 
     /// The picture of the frame of footage that `holder` holds, which `of` reads from it. More
@@ -3926,6 +3921,12 @@ mod tests {
     #[test]
     fn every_kernel_here_is_written_out_for_opencl() {
         let by_depth = depth::by_depth_source();
+        let baked = depth::baked_depth_source();
+        assert_ne!(
+            baked,
+            include_str!("depth.wgsl"),
+            "nothing turns the baked specular on"
+        );
         for (name, source) in [
             ("picture", include_str!("picture.wgsl")),
             ("smear", include_str!("smear.wgsl")),
@@ -3939,6 +3940,7 @@ mod tests {
             ("planes", include_str!("planes.wgsl")),
             ("output", include_str!("output.wgsl")),
             ("depth", include_str!("depth.wgsl")),
+            ("depth, baked specular", baked.as_str()),
             ("raster_bin", include_str!("raster_bin.wgsl")),
             ("raster_guide", include_str!("raster_guide.wgsl")),
             ("depth_prep", include_str!("depth_prep.wgsl")),
@@ -3960,6 +3962,146 @@ mod tests {
         ] {
             let kernels = written_for_opencl(source).unwrap_or_else(|why| panic!("{name}: {why}"));
             assert!(kernels > 0, "{name} has no kernel");
+        }
+    }
+
+    /// Triangles as `Frame::bin_meshes` takes them, 24 floats each, on a canvas `w` by `h`: many
+    /// under the widest tile across and some over much of the canvas, at depths that cross.
+    fn scattered_triangles(w: u32, h: u32) -> Vec<f32> {
+        let mut state = 0x2545_f491u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let (sub_w, sub_h) = ((w * 2) as f32, (h * 2) as f32);
+        let mut tris = Vec::new();
+        for number in 0..2_400u32 {
+            let reach = if number % 100 == 0 { 1.5 * sub_h } else { 24.0 };
+            let (x, y) = (next() * sub_w, next() * sub_h);
+            let mut corners = [0; 3].map(|_| {
+                (
+                    (x + (next() - 0.5) * reach).round() * 0.5 + 0.25,
+                    (y + (next() - 0.5) * reach).round() * 0.5 + 0.25,
+                    0.2 + next(),
+                )
+            });
+            let area = |[a, b, c]: [(f32, f32, f32); 3]| {
+                (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+            };
+            if area(corners) < 0.0 {
+                corners.swap(1, 2);
+            }
+            let [a, b, c] = corners;
+            let owns = |p: (f32, f32, f32), q: (f32, f32, f32)| {
+                let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+                u32::from(dy < 0.0 || (dy == 0.0 && dx > 0.0))
+            };
+            for corner in corners {
+                tris.extend([corner.0, corner.1, corner.2]);
+            }
+            tris.extend([0.0, 0.0, -1.0].repeat(3));
+            tris.extend([next(), next(), next()]);
+            tris.push(((number % 4) << 1) as f32);
+            tris.push(area(corners));
+            tris.push((owns(b, c) | owns(c, a) << 1 | owns(a, b) << 2) as f32);
+        }
+        tris
+    }
+
+    #[test]
+    fn triangles_binned_into_tiles_of_any_width_draw_the_same_picture() {
+        let Some(gpu) = shared() else {
+            eprintln!("no GPU: nothing to compare");
+            return;
+        };
+        // Neither way a whole number of the widest tiles.
+        let (w, h) = (212u32, 124u32);
+        let tris = scattered_triangles(w, h);
+        let seen = depth::Seen {
+            right: [1.0, 0.0, 0.0],
+            down: [0.0, 1.0, 0.0],
+            forward: [0.0, 0.0, 1.0],
+            focal: h as f32,
+            center: [w as f32 / 2.0, h as f32 / 2.0],
+            near: 0.01,
+            lights: vec![depth::Light {
+                kind: depth::LightKind::Ambient,
+                place: [0.0; 3],
+                color: [0.7; 3],
+                shadow: 0.0,
+                wide: 0.0,
+            }],
+            spiral: vec![[0.0; 2]; 32],
+            share: 0.0,
+            materials: vec![[1.0, 0.0, 0.0, 0.0]; 4],
+            sh_lights: Vec::new(),
+        };
+        let ids = [
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0, 1.0, 0.0, 1.0],
+        ];
+        let drawn = depth::RASTER_TILE_SHIFTS.map(|shift| {
+            // Every tile a triangle's box may touch, and one more each way.
+            let nodes: u32 = tris
+                .as_chunks::<{ depth::RASTER_STRIDE as usize }>()
+                .0
+                .iter()
+                .map(|tri| {
+                    let tiles = |at: usize, most: u32| {
+                        let along = [tri[at], tri[at + 3], tri[at + 6]];
+                        let tile = |v: f32| (v.clamp(0.0, (most * 2) as f32) as u32) >> (shift + 1);
+                        let least = along.iter().fold(f32::MAX, |a, b| a.min(*b));
+                        let last = along.iter().fold(f32::MIN, |a, b| a.max(*b));
+                        tile(last) - tile(least) + 2
+                    };
+                    tiles(0, w) * tiles(1, h)
+                })
+                .sum();
+            // The lit picture, then the ids guide: a frame is read back once.
+            let mut both = Vec::new();
+            for lit in [true, false] {
+                let mut frame = gpu.frame();
+                let binned = frame
+                    .bin_meshes(
+                        &tris,
+                        depth::RASTER_STRIDE,
+                        (w, h),
+                        (shift, nodes),
+                        None,
+                        &[],
+                    )
+                    .expect("binned");
+                let picture = if lit {
+                    let scene = frame.depth_scene(&seen, &[], &[], &[]).expect("a scene");
+                    frame.raster_lit(&binned, &scene, None).expect("lit")
+                } else {
+                    let mode = depth::GuideMode::Ids { hard: true };
+                    frame
+                        .raster_guide(&binned, &seen, mode, &ids, None)
+                        .expect("a guide")
+                };
+                both.extend(frame.read_floats(&picture).expect("read back"));
+            }
+            both
+        });
+        let covered = drawn[0]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 0.0)
+            .count();
+        assert!(
+            covered > (w * h / 2) as usize,
+            "the triangles cover a quarter of each picture and more, not {covered} pixels of the two"
+        );
+        for (shift, picture) in depth::RASTER_TILE_SHIFTS.iter().zip(&drawn).skip(1) {
+            assert!(
+                picture == &drawn[0],
+                "tiles {} pixels wide draw another picture than tiles 16 wide",
+                1 << shift
+            );
         }
     }
 

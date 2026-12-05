@@ -938,6 +938,71 @@ fn set_validates_against_the_catalog() {
 }
 
 #[test]
+fn set_takes_keyed_handles_and_refuses_a_key_that_does_not_read() {
+    let mesh = NewClip::new(Content::Generator {
+        fx: id("mesh"),
+        version: 1,
+        params: Params::new(),
+    });
+    let scene = run(
+        &scene(),
+        vec![Op::Insert {
+            sequence: id("s1"),
+            at: f(48),
+            duration: f(24),
+            targets: vec![(id("V1"), mesh)],
+        }],
+    );
+    let keyed = |keys: &[(i64, &str)]| {
+        Param::Animated(
+            keys.iter()
+                .map(|(at, handles)| kerf_model::Keyframe {
+                    at: f(*at),
+                    value: Value::Text((*handles).into()),
+                    interp: kerf_model::Interp::Ease,
+                })
+                .collect(),
+        )
+    };
+    let set = |name: &str, param: Param| {
+        vec![Op::Set {
+            clip: id("c3"),
+            changes: vec![ClipChange::Param(name.into(), Some(param))],
+        }]
+    };
+    let moving = keyed(&[(0, "0:0,0,0"), (12, "0:0.1,0,0,0,0,10;top:0,0.2,0")]);
+    let project = run(&scene, set("handles", moving.clone()));
+    let Content::Generator { params, .. } = &project.clip("c3").unwrap().content else {
+        panic!("c3 is a generator");
+    };
+    assert_eq!(params["handles"], moving);
+    assert_eq!(validate(&project, Catalog::builtin()), vec![]);
+    for unread in [
+        "0:0,0",
+        "0:0.1,0,0 top:0,0.2,0",
+        "0:0,0,0;0:0.1,0,0",
+        "to p:0,0,0",
+        "0:0,0,NaN",
+        "",
+    ] {
+        let one_bad_key = keyed(&[(0, "0:0,0,0"), (12, unread)]);
+        assert_eq!(
+            rejects(&scene, set("handles", one_bad_key)),
+            "param.invalid",
+            "{unread}"
+        );
+    }
+    // Held still it takes any text, as it always has: what does not read moves nothing.
+    let loose = Param::Static(Value::Text("0:0.1,0,0 top:0,0.2".into()));
+    run(&scene, set("handles", loose));
+    // And no other text takes keys.
+    assert_eq!(
+        rejects(&scene, set("animation", keyed(&[(0, "0:0,0,0")]))),
+        "param.invalid"
+    );
+}
+
+#[test]
 fn speed_keeps_the_source_range() {
     let project = run(
         &scene(),

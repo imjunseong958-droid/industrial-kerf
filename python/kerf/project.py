@@ -21,7 +21,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable, Iterator
 
 _HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 _SAFE_BANK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -112,7 +112,17 @@ def _fmt_scalar_kf(v: Any) -> str:
     return _quote(s)
 
 
+class _KeyedText(str):
+    """A keyframe group whose keys hold text, not numbers (a mesh clip's keyed cage `handles`),
+    as the document wrote it, braces and all. The SDK does not read inside it, and `_fmt_value`
+    writes it back unchanged."""
+
+    __slots__ = ()
+
+
 def _fmt_value(v: Any, rate: float = 30.0, *, key: str | None = None) -> str:
+    if isinstance(v, _KeyedText):
+        return str(v)
     if isinstance(v, bool):
         return "true" if v else "false"
     if isinstance(v, (int, float)):
@@ -175,6 +185,15 @@ def _find_kerf_bin() -> str:
     )
 
 
+def _coerce_enabled(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("true", "false"):
+        return text == "true"
+    raise ValueError(f"clip `enabled` must be True or False, got {value!r}")
+
+
 @dataclass
 class _ClipNode:
     id: str
@@ -186,10 +205,11 @@ class _ClipNode:
     effects: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     parent: str | None = None
     name: str | None = None
+    enabled: bool = True
 
 
 class ClipRef:
-    """Handle to a placed clip supporting fluent `.fx(...)`, `.set(...)`, and `.parent_to(...)`."""
+    """Handle to a placed clip supporting fluent `.fx(...)`, `.set(...)`, `.parent_to(...)`, and `.disable()`."""
 
     def __init__(self, seq: Sequence, node: _ClipNode) -> None:
         self._seq = seq
@@ -200,7 +220,19 @@ class ClipRef:
         return self._node.id
 
     def set(self, **props: Any) -> ClipRef:
+        """Set clip parameters. `enabled=False` turns the clip off (it stays in the document)."""
+        if "enabled" in props:
+            self._node.enabled = _coerce_enabled(props.pop("enabled"))
         self._node.props.update(props)
+        return self
+
+    def disable(self) -> ClipRef:
+        """Keep the clip in the document but out of the picture and the sound (`enabled=false`)."""
+        self._node.enabled = False
+        return self
+
+    def enable(self) -> ClipRef:
+        self._node.enabled = True
         return self
 
     def fx(self, effect: str, **params: Any) -> ClipRef:
@@ -271,15 +303,19 @@ class Sequence:
     ) -> ClipRef:
         tr = self.track(track, kind=kind, name=track_name)
         cid = self._project._claim_id(id) if id else self._next_id("c")
+        clip_props = dict(props or {})
+        # `enabled` is a clip attribute, not a generator parameter: every builder takes `enabled=False`.
+        enabled = _coerce_enabled(clip_props.pop("enabled", True))
         node = _ClipNode(
             id=cid,
             content=content,
             at=_fmt_time(at, float(self.rate)),
             dur=_fmt_time(dur, float(self.rate)),
             track=track,
-            props=dict(props or {}),
+            props=clip_props,
             parent=parent.id if isinstance(parent, ClipRef) else parent,
             name=name,
+            enabled=enabled,
         )
         tr.clips.append(node)
         return ClipRef(self, node)
@@ -632,6 +668,8 @@ class Sequence:
                 cl = f"    clip {clip.id} {clip.content} at={clip.at} dur={clip.dur}"
                 if clip.name:
                     cl += f" name={_quote(clip.name)}"
+                if not clip.enabled:
+                    cl += " enabled=false"
                 if clip.parent:
                     cl += f" parent={clip.parent}"
                 lines.append(cl)
@@ -681,12 +719,18 @@ def _strip_comment_quote_aware(line: str) -> str:
     return line.rstrip()
 
 
-def _split_kerf_tokens(line: str) -> list[str]:
-    """Split a `.kerf` line into whitespace-delimited tokens while keeping quoted substrings intact."""
+def _split_kerf_tokens(line: str, *, groups: bool = False) -> list[str]:
+    """Split a `.kerf` line into whitespace-delimited tokens while keeping quoted substrings intact.
+
+    With `groups`, a `{...}` keyframe map stays one token as well, spaces and all. A reader that
+    takes only ids and parameter names leaves it off and sees a map split at its spaces, which
+    changes nothing it reads on a line the engine accepts: a map there holds neither `=` nor `"`.
+    """
     tokens: list[str] = []
     cur: list[str] = []
     in_quote = False
     esc = False
+    brace_depth = 0
     for ch in line:
         if in_quote:
             cur.append(ch)
@@ -700,7 +744,13 @@ def _split_kerf_tokens(line: str) -> list[str]:
         if ch == '"':
             in_quote = True
             cur.append(ch)
-        elif ch.isspace():
+        elif groups and ch == "{":
+            brace_depth += 1
+            cur.append(ch)
+        elif groups and ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+            cur.append(ch)
+        elif ch.isspace() and brace_depth == 0:
             if cur:
                 tokens.append("".join(cur))
                 cur.clear()
@@ -709,6 +759,18 @@ def _split_kerf_tokens(line: str) -> list[str]:
     if cur:
         tokens.append("".join(cur))
     return tokens
+
+
+def _kerf_lines(doc_text: str, *, groups: bool = False) -> Iterator[tuple[str, list[str]]]:
+    """The lines of a `.kerf` document or edit script that say something, each as `(code, tokens)`:
+    the line without its indent and comment, and that split by `_split_kerf_tokens`. A line ends at
+    a newline and nowhere else, as the engine has it: `str.splitlines()` would also cut at a form
+    feed or a U+2028 inside a quoted text, and lose the clip that holds it."""
+    for raw in doc_text.split("\n"):
+        code = _strip_comment_quote_aware(raw.strip())
+        parts = _split_kerf_tokens(code, groups=groups)
+        if parts:
+            yield code, parts
 
 
 def _parse_time_frames(tok: str, rate: float) -> int | None:
@@ -734,7 +796,11 @@ def _parse_time_frames(tok: str, rate: float) -> int | None:
 
 
 def _scan_kerf_ids(doc_text: str) -> dict[str, Any]:
-    """Extract existing media, sequence, track, clip (with placement & fx stack), transition, and retired IDs."""
+    """Extract existing media, sequence, track, clip, transition, and retired IDs.
+
+    Each clip records its placement, fx stack, whether it is enabled, its parent, and the names
+    of the parameters it sets.
+    """
     media: dict[str, str] = {}
     media_paths: dict[str, str] = {}
     sequences: set[str] = set()
@@ -745,14 +811,7 @@ def _scan_kerf_ids(doc_text: str) -> dict[str, Any]:
     cur_seq: str | None = None
     cur_track: str | None = None
     cur_clip: str | None = None
-    for raw in doc_text.splitlines():
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        code = _strip_comment_quote_aware(stripped)
-        parts = _split_kerf_tokens(code)
-        if not parts:
-            continue
+    for code, parts in _kerf_lines(doc_text):
         head = parts[0]
         if head == "media" and len(parts) >= 2:
             media[parts[1]] = code
@@ -761,6 +820,12 @@ def _scan_kerf_ids(doc_text: str) -> dict[str, Any]:
             cur_clip = None
         elif head == "retired":
             retired.update(parts[1:])
+            cur_clip = None
+        elif head == "project":
+            # The canonical document keeps retired ids on the project line: `retired=a,b`.
+            for tok in parts[1:]:
+                if tok.startswith("retired="):
+                    retired.update(p for p in tok[len("retired=") :].split(",") if p)
             cur_clip = None
         elif head == "sequence" and len(parts) >= 2:
             cur_seq = parts[1]
@@ -778,12 +843,25 @@ def _scan_kerf_ids(doc_text: str) -> dict[str, Any]:
             cur_clip = parts[1]
             at_tok = next((p[3:] for p in parts[2:] if p.startswith("at=")), "")
             dur_tok = next((p[4:] for p in parts[2:] if p.startswith("dur=")), "")
+            parent_tok = next((p[7:] for p in parts[2:] if p.startswith("parent=")), "")
+            if parent_tok.startswith('"') and parent_tok.endswith('"') and len(parent_tok) >= 2:
+                parent_tok = parent_tok[1:-1]
             clips[cur_seq][cur_clip] = {
+                "gen": next((p[4:].split("@", 1)[0] for p in parts[2:] if p.startswith("gen=")), ""),
                 "track": cur_track or "",
                 "at": at_tok,
                 "dur": dur_tok,
                 "fx_ids": [],
+                "enabled": "enabled=false" not in parts[2:],
+                "parent": parent_tok or None,
+                "props": [],
             }
+        elif head == "set" and cur_seq is not None and cur_clip is not None:
+            known = clips[cur_seq][cur_clip]["props"]
+            for tok in parts[1:]:
+                key = tok.split("=", 1)[0]
+                if "=" in tok and key and key not in known:
+                    known.append(key)
         elif head == "fx" and len(parts) >= 2 and cur_seq is not None and cur_clip is not None:
             clips[cur_seq][cur_clip]["fx_ids"].append(parts[1])
         elif head == "transition" and len(parts) >= 2 and cur_seq is not None:
@@ -895,13 +973,24 @@ class Project:
         existing_doc: str | Path | None = None,
         *,
         replace_clips: bool = True,
+        exact: bool | Iterable[str] = False,
+        delete_clips: Iterable[str] = (),
+        disable_clips: Iterable[str] = (),
     ) -> str:
         """Compile this project into a non-destructive `.kerf` edit script.
 
         When `existing_doc` is supplied (as document text or a `.kerf` file path),
         already-present media, sequences, and tracks are preserved without interfering
         with untouched tracks/clips, and matching clip IDs are replaced cleanly when
-        `replace_clips=True`.
+        `replace_clips=True`. A clip's `enabled` state always follows this project: a live clip
+        is turned off or back on to match.
+
+        `exact=True` makes each clip this project places match it exactly: parameters the live
+        clip sets but this project does not are reset to their defaults, and a parent this project
+        does not give is let go. Given parameter names instead of `True`, only those are reset.
+        `delete_clips` lists live clip ids to delete (a deleted id is retired for good) and
+        `disable_clips` live clip ids to switch off; ids that are not live, or that this project
+        places, are skipped.
         """
         if isinstance(existing_doc, Path):
             doc_text = existing_doc.read_text(encoding="utf-8") if existing_doc.is_file() else ""
@@ -976,9 +1065,23 @@ class Project:
                         set_parts: list[str] = []
                         if clip.name:
                             set_parts.append(f"name={_quote(clip.name)}")
+                        if bool(live.get("enabled", True)) != clip.enabled:
+                            set_parts.append(f"enabled={'true' if clip.enabled else 'false'}")
                         for k, v in clip.props.items():
                             if v is not None:
                                 set_parts.append(f"{k}={_fmt_value(v, rate_f, key=k)}")
+                        if exact:
+                            kept = {k for k, v in clip.props.items() if v is not None}
+                            eligible = None if exact is True else set(exact)
+                            stale = [
+                                k
+                                for k in live.get("props", [])
+                                if k not in kept and (eligible is None or k in eligible)
+                            ]
+                            if stale:
+                                set_parts.append("reset=" + ",".join(stale))
+                            if live.get("parent") and not clip.parent:
+                                set_parts.append('parent=""')
                         if set_parts:
                             lines.append(f"set {clip.id} " + " ".join(set_parts))
                         live_fx: list[str] = list(live["fx_ids"])
@@ -1017,14 +1120,17 @@ class Project:
                         if clip.name:
                             cl += f" name={_quote(clip.name)}"
                         lines.append(cl)
-                        if clip.props:
-                            kv = " ".join(
+                        # `overwrite` cannot place a clip switched off; a `set` right after does.
+                        kv = " ".join(
+                            ([] if clip.enabled else ["enabled=false"])
+                            + [
                                 f"{k}={_fmt_value(v, rate_f, key=k)}"
                                 for k, v in clip.props.items()
                                 if v is not None
-                            )
-                            if kv:
-                                lines.append(f"set {clip.id} {kv}")
+                            ]
+                        )
+                        if kv:
+                            lines.append(f"set {clip.id} {kv}")
                         for fx_id, fx_params in clip.effects:
                             if fx_params:
                                 fkv = " ".join(
@@ -1040,6 +1146,14 @@ class Project:
 
             for cid, parent_id in parent_links:
                 lines.append(f"set {cid} parent={parent_id}")
+
+            placed = {clip.id for tid in seq._track_order for clip in seq._tracks[tid].clips}
+            for cid in disable_clips:
+                if cid in known_clips and cid not in placed and known_clips[cid].get("enabled", True):
+                    lines.append(f"set {cid} enabled=false")
+            for cid in delete_clips:
+                if cid in known_clips and cid not in placed:
+                    lines.append(f"delete {cid}")
 
             for tr_id, _owner, a, b, fx, dur, align, params in seq._transitions:
                 pkv = " ".join(
@@ -1094,12 +1208,16 @@ class Project:
         replace_clips: bool = True,
         fallback_direct: bool = False,
         kerfd: str | Path | None = None,
+        exact: bool | Iterable[str] = False,
+        delete_clips: Iterable[str] = (),
+        disable_clips: Iterable[str] = (),
     ) -> dict[str, Any]:
         """Stage Python-authored edits as a reviewable `kerfd` proposal without clobbering untouched tracks.
 
         Compiles this `Project` into canonical `.kerf` edit operations relative to the existing
         `project.kerf` and pipes them to `kerf edit --script - --propose`. If `fallback_direct=True`
         and `kerfd` cannot be reached, applies the same non-destructive edit script directly.
+        `exact`, `delete_clips` and `disable_clips` are passed to `to_edit_script`.
         """
         target = Path(path) if path is not None else (self.dir / "project.kerf")
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1108,7 +1226,13 @@ class Project:
                 f"kerf 1\nproject name={_quote(self.name)}\n", encoding="utf-8"
             )
         existing_doc = target.read_text(encoding="utf-8")
-        script = self.to_edit_script(existing_doc=existing_doc, replace_clips=replace_clips)
+        script = self.to_edit_script(
+            existing_doc=existing_doc,
+            replace_clips=replace_clips,
+            exact=exact,
+            delete_clips=delete_clips,
+            disable_clips=disable_clips,
+        )
         if not script.strip():
             return {"ok": True, "mode": "noop", "ops": 0, "diff": ""}
 

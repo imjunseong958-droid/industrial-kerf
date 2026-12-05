@@ -216,6 +216,20 @@ pub enum Event {
         #[serde(default)]
         at: f64,
     },
+    /// Answer to [`Command::MeshHandles`](crate::Command::MeshHandles): the joints of the skin
+    /// of `clip`'s file at `at` seconds, in the order the file has them. None for a clip that
+    /// is no mesh of a file, for a file with no skin, and outside the clip. `clip`, `at`, and
+    /// `revision` are the command's own.
+    MeshHandles {
+        #[serde(default)]
+        clip: String,
+        #[serde(default)]
+        at: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
+        #[serde(default)]
+        handles: Vec<MeshHandle>,
+    },
     /// Status and telemetry for an interactive zero-model drag-box 4D fit (`Command::Fit3d`).
     #[serde(rename = "fit_3d")]
     Fit3d(Fit3dEvent),
@@ -481,9 +495,6 @@ pub struct Snapshot {
     pub import_warnings: Vec<String>,
     #[serde(deserialize_with = "proposals")]
     pub proposals: Vec<ProposalEntry>,
-    /// Never set now; kept so old journal records still read. Left out when 0.
-    #[serde(skip_serializing_if = "is_zero")]
-    pub review_revision: u64,
     /// When the current revision was made, ISO 8601. Left out when kerfd did not say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision_time: Option<String>,
@@ -544,16 +555,11 @@ impl Default for Snapshot {
             projection_status: ProjectionStatus::Current,
             import_warnings: Vec::new(),
             proposals: Vec::new(),
-            review_revision: 0,
             revision_time: None,
             proposal_timeline: None,
             proposal_timelines: BTreeMap::new(),
         }
     }
-}
-
-fn is_zero(value: &u64) -> bool {
-    *value == 0
 }
 
 /// How the connection to kerfd stands. Read back, `connected` is `ready`, `failed` and
@@ -1018,6 +1024,22 @@ pub enum Fit3dStatus {
     Error,
 }
 
+/// One joint of a skinned mesh clip's file, which a `handles` entry moves
+/// ([`Event::MeshHandles`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MeshHandle {
+    /// Its number among its skin's joints, which an entry may name it by.
+    pub index: usize,
+    /// What the file calls its node: empty where it calls it nothing.
+    pub name: String,
+    /// Where it is, in frame heights from the frame's middle: x right, y down, z away.
+    pub world: [f64; 3],
+    /// How far in that world one more of its entry's `dx`, of its `dy`, and of its `dz` moves
+    /// it, the clip being sized, turned, and parented as it is then.
+    pub axes: [[f64; 3]; 3],
+}
+
 /// Status & telemetry for `Command::Fit3d`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -1051,13 +1073,11 @@ pub enum TrackCameraStatus {
 
 /// Status & telemetry for `Command::TrackCamera`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(remote = "Self", default, rename_all = "camelCase")]
 pub struct TrackCameraEvent {
     pub status: TrackCameraStatus,
-    /// First emitted shot camera clip id (kept for backward compatibility alongside `camera_clips`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub camera_clip: Option<String>,
-    /// All emitted shot camera clip ids in chronological order. Left out when empty.
+    /// All emitted shot camera clip ids in chronological order, the first shot's first. Left
+    /// out when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub camera_clips: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1079,6 +1099,30 @@ pub struct TrackCameraEvent {
     pub elapsed_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+}
+
+impl Serialize for TrackCameraEvent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        TrackCameraEvent::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TrackCameraEvent {
+    /// An event written before a track made a clip for each shot names its one clip as
+    /// `cameraClip` and has no `cameraClips`: it reads as that clip alone. Beside
+    /// `cameraClips`, as it was written since, `cameraClip` only said the first of them again.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        let mut event = TrackCameraEvent::deserialize(&value).map_err(serde::de::Error::custom)?;
+        let one = match value.get("cameraClip") {
+            Some(clip) => Option::<String>::deserialize(clip).map_err(serde::de::Error::custom)?,
+            None => None,
+        };
+        if event.camera_clips.is_empty() {
+            event.camera_clips.extend(one);
+        }
+        Ok(event)
+    }
 }
 
 /// How an effect looks: `width` by `height` RGBA pixels, base64 (padded), and the entry's

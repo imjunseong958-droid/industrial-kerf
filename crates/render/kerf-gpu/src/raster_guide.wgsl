@@ -1,5 +1,5 @@
 // GPU compute 2x2 MSAA 3D guide rasterizer for AI-render passes (Ids, Depth/Relative, Normals,
-// Motion) reading lock-free 16x16 tile lists built by `raster_bin.wgsl`.
+// Motion) reading the lock-free tile lists built by `raster_bin.wgsl`.
 //
 // Determinism invariant: depth ties resolve by canonical triangle index (`ti < best_tri`), making
 // subsample visibility invariant to concurrent atomic insertion order in `raster_bin`.
@@ -12,6 +12,7 @@ struct GuideU {
     cam_f: vec4<f32>,    // camera forward.xyz, center_y
     guide: vec4<f32>,    // near_unit (Depth), next_focal (Motion), next_cx, next_cy
     guide2: vec4<f32>,   // next_near, most_motion, hard_ids (1.0=hard), max_nodes
+    tile: vec4<u32>,     // a tile's width in pixels as a shift, then unused
 };
 
 @group(0) @binding(0) var<uniform> u: GuideU;
@@ -65,8 +66,8 @@ fn raster_guide(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= u.size.x || id.y >= u.size.y {
         return;
     }
-    let tx = id.x >> 4u;
-    let ty = id.y >> 4u;
+    let tx = id.x >> u.tile.x;
+    let ty = id.y >> u.tile.x;
     var node = tile_head[ty * u.size.z + tx];
     if node == 0u {
         write_out(id.xy, vec4(0.0), NO_DEPTH);

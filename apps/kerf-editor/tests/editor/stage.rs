@@ -1,8 +1,11 @@
 //! The picture: the viewer and what is drawn over it, the transport, the picture tools, and where the compositor puts things.
 
 use crate::support::event;
-use gpui::{point, px, size, Bounds};
-use kerf_bridge::event::{Check, Finding};
+use gpui::{
+    div, point, px, size, AppContext, Bounds, Context, Entity, IntoElement, Modifiers, MouseButton,
+    ParentElement, Render, Styled, TestAppContext, VisualTestContext, Window,
+};
+use kerf_bridge::event::{Check, Finding, MeshHandle};
 use kerf_bridge::Event;
 use kerf_editor::artwork::ffmpeg_bin;
 use kerf_editor::changes::ClipChange;
@@ -12,7 +15,8 @@ use kerf_editor::focus::{
     typed_time, Region, NO_FRAME, TRACK_SIZE,
 };
 use kerf_editor::model::{Clip, Snapshot, SnapshotShow, Timeline};
-use kerf_editor::session::{fitted_size, resample_bgra};
+use kerf_editor::prefs::Prefs;
+use kerf_editor::session::{fitted_size, resample_bgra, Session};
 use kerf_editor::stage::overlay::{
     camera_at, canvas_of, dragged, drawn, follow_point, mask_add, mask_names, mask_set, masks_of,
     new_mask_name, overlap_at, parse_path, path_holds, path_of, path_text, placement, property_at,
@@ -20,19 +24,22 @@ use kerf_editor::stage::overlay::{
     Projective, Props, Pt, DRAW_LEAST, SAMPLED_STEPS,
 };
 use kerf_editor::stage::{
-    apply_gizmo_drag, base64_decode, fit_3d_button_label, fit_3d_shape_label, gizmo_edit_op,
-    gizmo_edit_op_for_clip, gizmo_for_clip, gizmo_readout, hit_gizmo, hud, kerf_cutting,
+    apply_cage_drag, apply_gizmo_drag, base64_decode, cage_answers, cage_ask, cage_asks,
+    cage_edit_op_for_clip, cage_for_clip, fit_3d_button_label, fit_3d_shape_label, gizmo_edit_op,
+    gizmo_edit_op_for_clip, gizmo_for_clip, gizmo_readout, hit_cage, hit_gizmo, hud, kerf_cutting,
     neural_button_label, neural_button_tip, neural_decode_label, neural_frame_mode_label,
     neural_lookdev_button_label, placed_clips, poster_source, preview_chip_words,
     previewed_version, releases_cover, shows_program, snap_bounds, track_camera_button_label,
     transport_reasons, transport_tip, viewer_pass_button_label, viewer_pass_label, wide,
-    zoom_words, zoomed, GizmoHandle, Heard, Kept, FIT_3D_SHAPES, TRANSPORT, WIDE_FROM, ZOOMS,
+    zoom_words, zoomed, CageAsk, GizmoHandle, Heard, Kept, StageView, CAGE_REACH, FIT_3D_SHAPES,
+    TRANSPORT, WIDE_FROM, ZOOMS,
 };
-use kerf_editor::store::{Change, EditorState, Making, Preview};
+use kerf_editor::store::{CageState, Change, EditorState, Making, Preview};
 use kerf_editor::workspace::render_stop_holds;
 use proptest::prelude::*;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -2662,7 +2669,10 @@ fn three_d_gizmo_projection_jacobian_drag_and_fit_3d_state() {
         "meanReprojPx": 0.24
     })));
     assert!(!state.track_camera.running);
-    assert_eq!(state.track_camera.camera_clip.as_deref(), Some("cam1"));
+    assert_eq!(
+        state.track_camera.camera_clips.first().map(String::as_str),
+        Some("cam1")
+    );
     assert_eq!(state.track_camera.regime.as_deref(), Some("pure_rotation"));
     assert_eq!(state.track_camera.mean_reproj_px, Some(0.24));
     assert!(state
@@ -2821,7 +2831,10 @@ fn track_camera_multishot_state_and_notice_summary() {
         "cutsDetected": 2
     })));
     assert!(!state.track_camera.running);
-    assert_eq!(state.track_camera.camera_clip.as_deref(), Some("cam1"));
+    assert_eq!(
+        state.track_camera.camera_clips.first().map(String::as_str),
+        Some("cam1")
+    );
     assert_eq!(
         state.track_camera.camera_clips,
         vec!["cam1", "cam2", "cam3"]
@@ -2854,7 +2867,10 @@ fn track_camera_multishot_state_and_notice_summary() {
         "shots": 2,
         "shotGroups": 1
     })));
-    assert_eq!(state.track_camera.camera_clip.as_deref(), Some("cam4"));
+    assert_eq!(
+        state.track_camera.camera_clips.first().map(String::as_str),
+        Some("cam4")
+    );
     assert_eq!(state.track_camera.camera_clips, vec!["cam4", "cam5"]);
     assert_eq!(state.track_camera.shot_groups, Some(1));
     assert_eq!(
@@ -2870,7 +2886,10 @@ fn track_camera_multishot_state_and_notice_summary() {
         "regime": "static",
         "meanReprojPx": 0.05
     })));
-    assert_eq!(state.track_camera.camera_clip.as_deref(), Some("cam6"));
+    assert_eq!(
+        state.track_camera.camera_clips.first().map(String::as_str),
+        Some("cam6")
+    );
     assert_eq!(state.track_camera.camera_clips, vec!["cam6"]);
     assert_eq!(state.track_camera.shots, None);
     assert_eq!(state.track_camera.shot_groups, None);
@@ -3478,4 +3497,913 @@ fn three_d_camera_overlay_lossless_geodesic_cubic_and_look_at_framing() {
         to_win(m_cub.tip_z),
     );
     assert!((dragged_z.z - (m_cub.pose.z + m_cub.step_z)).abs() < 1e-4);
+}
+
+// ------------------------------------------------------------ The cage of a skinned mesh
+
+/// A joint as the bridge answers one (`mesh_handles`): its place in frame heights, and its
+/// entry's `dx`, `dy`, `dz` taking it along the frame's own ways.
+fn joint(index: usize, name: &str, world: [f64; 3]) -> MeshHandle {
+    MeshHandle {
+        index,
+        name: name.to_owned(),
+        world,
+        axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    }
+}
+
+/// The joints of the cage the tests below drag: `bottom`, `top` and `left`.
+fn joints() -> Vec<MeshHandle> {
+    vec![
+        joint(0, "bottom", [0.1, 0.3, 2.2]),
+        joint(1, "top", [0.15, -0.25, 2.5]),
+        joint(2, "left", [-0.2, 0.0, 2.6]),
+    ]
+}
+
+/// A program 1280 by 720 at 24 frames a second under a camera panned and tilted. `m1` is a mesh
+/// of a file from one second to five, its `handles` as given (null: none written). `bare` is a
+/// mesh of no file, `off` one switched off, and `flat1` no mesh.
+fn caged(handles: Value) -> Timeline {
+    use kerf_editor::model::TimelineShow;
+
+    let mut mesh = json!({
+        "id": "m1", "kind": "generator", "fx": "mesh", "enabled": true,
+        "timelineStart": 1.0, "duration": 4.0,
+        "props": {"file": "assets/cage.glb", "x": 0.12, "y": -0.05, "z": 2.4, "rotate_y": 15.0}
+    });
+    if !handles.is_null() {
+        mesh["props"]["handles"] = handles;
+    }
+    Timeline::from_value(&json!({
+        "id": "s1", "width": 1280, "height": 720, "fps": 24,
+        "tracks": [{"id": "V1", "kind": "video", "enabled": true, "clips": [
+            {"id": "cam1", "kind": "generator", "fx": "camera", "enabled": true,
+             "timelineStart": 0.0, "duration": 5.0,
+             "props": {"pan": 18.0, "tilt": -12.0, "fov": 42.0}},
+            mesh,
+            {"id": "bare", "kind": "generator", "fx": "mesh", "enabled": true,
+             "timelineStart": 0.0, "duration": 5.0, "props": {"kind": "box"}},
+            {"id": "off", "kind": "generator", "fx": "mesh", "enabled": false,
+             "timelineStart": 0.0, "duration": 5.0, "props": {"file": "assets/cage.glb"}},
+            {"id": "flat1", "kind": "generator", "fx": "solid", "enabled": true,
+             "timelineStart": 0.0, "duration": 5.0, "props": {}}
+        ]}]
+    }))
+}
+
+#[test]
+fn a_cage_s_dots_are_where_the_camera_sees_its_joints_and_a_press_takes_the_nearest() {
+    let timeline = caged(Value::Null);
+    // The mesh's own place in frame heights, where its gizmo's middle is, has a joint too.
+    let own = [0.12 * 1280.0 / 720.0, -0.05, 2.4];
+    let mut joints = joints();
+    joints[1].world = own;
+    let cage = cage_for_clip(&timeline, "m1", 1.5, &joints).expect("a cage");
+    let camera = camera_at(&timeline, canvas_of(&timeline), 1.5);
+    for (dot, joint) in cage.dots.iter().zip(&joints) {
+        assert_eq!(
+            (dot.index, dot.name.as_str()),
+            (joint.index, joint.name.as_str())
+        );
+        // The world the camera sees is the canvas's pixels; the bridge answers in frame heights.
+        let (x, y) = camera
+            .on_screen(joint.world.map(|along| along * 720.0))
+            .expect("in sight");
+        let at = dot.at.expect("shown");
+        close(at.0, x / 1280.0, 1e-12, &joint.name);
+        close(at.1, y / 720.0, 1e-12, &joint.name);
+    }
+    let gizmo = gizmo_for_clip(&timeline, "m1", 1.5, None).expect("a gizmo");
+    let top = cage.dots[1].at.unwrap();
+    close(top.0, gizmo.origin.0, 1e-9, "the mesh's own place, across");
+    close(top.1, gizmo.origin.1, 1e-9, "the mesh's own place, down");
+
+    // No cage for a clip that is no mesh of a file that is on, nor of a file with no skin.
+    for clip in ["bare", "off", "flat1", "nothing"] {
+        assert!(
+            cage_for_clip(&timeline, clip, 1.5, &joints).is_none(),
+            "{clip}"
+        );
+    }
+    assert!(cage_for_clip(&timeline, "m1", 1.5, &[]).is_none());
+    // A joint behind the camera has no dot, and a cage of none is not there to press.
+    let behind = [joint(0, "bottom", [0.0, 0.0, -50.0])];
+    let behind = cage_for_clip(&timeline, "m1", 1.5, &behind).expect("a cage out of sight");
+    assert_eq!(behind.dots[0].at, None);
+    assert!(cage.shows() && !behind.shows());
+
+    let picture = Bounds::new(point(px(100.0), px(50.0)), size(px(800.0), px(450.0)));
+    let in_window = |at: Pt| (100.0 + at.0 * 800.0, 50.0 + at.1 * 450.0);
+    let on_canvas = |at: Pt| ((at.0 - 100.0) / 800.0, (at.1 - 50.0) / 450.0);
+    for (which, dot) in cage.dots.iter().enumerate() {
+        let (x, y) = in_window(dot.at.unwrap());
+        assert_eq!(hit_cage(&cage, picture, (x, y)), Some(which));
+        assert_eq!(
+            hit_cage(&cage, picture, (x + CAGE_REACH - 0.01, y)),
+            Some(which)
+        );
+        assert_eq!(hit_cage(&cage, picture, (x, y - CAGE_REACH - 0.01)), None);
+        assert_eq!(hit_cage(&behind, picture, (x, y)), None);
+    }
+    // Of two dots as near, the one drawn last, which is on top; else the nearer.
+    let twice = [joints[0].clone(), joints[0].clone()];
+    let pair = cage_for_clip(&timeline, "m1", 1.5, &twice).unwrap();
+    let (x, y) = in_window(pair.dots[0].at.unwrap());
+    assert_eq!(hit_cage(&pair, picture, (x + 2.0, y)), Some(1));
+    let aside = apply_cage_drag(&pair, 1, on_canvas((x + 6.0, y))).expect("a place");
+    let pair = pair.moved(1, aside);
+    assert_eq!(hit_cage(&pair, picture, (x + 2.0, y)), Some(0));
+    assert_eq!(hit_cage(&pair, picture, (x + 4.0, y)), Some(1));
+    // The gizmo's middle is under the joint at the mesh's own place: a press there is both's to
+    // take, and the stage gives it to the cage
+    // (`a_cage_s_joint_dragged_on_the_stage_is_one_edit_that_puts_it_under_the_pointer`).
+    assert_eq!(
+        hit_gizmo(&gizmo, picture, in_window(top)),
+        Some(GizmoHandle::Center)
+    );
+    assert_eq!(hit_cage(&cage, picture, in_window(top)), Some(1));
+}
+
+proptest! {
+    /// A joint dragged shows under the pointer, moved across the camera's sight and no nearer
+    /// to it or farther, whichever ways its entry's `dx`, `dy` and `dz` take it.
+    #[test]
+    fn a_cage_s_joint_dragged_shows_under_the_pointer(
+        to in (0.05f64..0.95, 0.05f64..0.95),
+        turn in 0.0f64..360.0,
+        long in 0.25f64..4.0,
+        lean in -0.5f64..0.5,
+    ) {
+        let timeline = caged(Value::Null);
+        let (sin, cos) = turn.to_radians().sin_cos();
+        let mut top = joint(1, "top", [0.15, -0.25, 2.5]);
+        top.axes = [[cos * long, sin * long, 0.0], [-sin, cos, lean], [lean, 0.0, 1.0]];
+        let cage = cage_for_clip(&timeline, "m1", 1.5, &[top]).expect("a cage");
+        let by = apply_cage_drag(&cage, 0, to).expect("a place under the pointer");
+        let at = cage.moved(0, by).dots[0].at.expect("shown");
+        prop_assert!(
+            (at.0 - to.0).abs() < 1e-9 && (at.1 - to.1).abs() < 1e-9,
+            "dragged to {to:?}, it shows at {at:?}"
+        );
+        let dot = &cage.dots[0];
+        let away: f64 = (0..3)
+            .map(|way| {
+                let gone: f64 = (0..3).map(|axis| dot.axes[axis][way] * by[axis]).sum();
+                gone * cage.camera.forward[way]
+            })
+            .sum();
+        prop_assert!(away.abs() < 1e-6, "it went {away} pixels away from the camera");
+    }
+}
+
+#[test]
+fn a_joint_its_entry_cannot_take_anywhere_is_not_dragged() {
+    let timeline = caged(Value::Null);
+    let dragged = |axes: [[f64; 3]; 3]| {
+        let mut top = joint(1, "top", [0.15, -0.25, 2.5]);
+        top.axes = axes;
+        let cage = cage_for_clip(&timeline, "m1", 1.5, &[top]).expect("a cage");
+        apply_cage_drag(&cage, 0, (0.4, 0.6))
+    };
+    assert!(dragged([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]).is_some());
+    // Two of its ways are one: it has no third to go.
+    assert_eq!(
+        dragged([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [2.0, 0.0, 0.0]]),
+        None
+    );
+    // A mesh of no size: its entry moves it nowhere.
+    assert_eq!(dragged([[0.0; 3]; 3]), None);
+}
+
+/// The edit a drag of joint `which` of `m1` by `by` is with the playhead `frame` frames into
+/// the clip, as it is sent.
+fn cage_drag_op(timeline: &Timeline, frame: i64, which: usize, by: [f64; 3]) -> Option<Value> {
+    let clip = timeline.tracks[0]
+        .clips
+        .iter()
+        .find(|clip| clip.id == "m1")
+        .expect("m1");
+    let into = frame as f64 / 24.0;
+    let cage = cage_for_clip(timeline, "m1", 1.0 + into, &joints()).expect("a cage");
+    cage_edit_op_for_clip(clip, frame, into, &cage, which, by)
+        .map(|op| serde_json::to_value(op).expect("an op"))
+}
+
+#[test]
+fn a_cage_drag_on_handles_held_still_changes_or_adds_one_entry() {
+    // What is written, what `top` (joint 1) is dragged by, and what is written after.
+    let cases: [(Value, [f64; 3], &str); 11] = [
+        // None written, or nothing: the one entry, by the joint's number.
+        (Value::Null, [0.1, -0.05, 0.0], "1:0.1,-0.05,0"),
+        (json!(""), [0.1, -0.05, 0.0], "1:0.1,-0.05,0"),
+        // Its own entry, by number or by name in any case: more of the same.
+        (
+            json!("1:0.1,-0.05,0"),
+            [0.1, 0.02, -0.3],
+            "1:0.2,-0.03,-0.3",
+        ),
+        (json!("TOP:1,2,3"), [1.0, 1.0, 1.0], "TOP:2,3,4"),
+        // Its turn stays.
+        (
+            json!("top:0.1,0,0,0,0,45"),
+            [0.1, 0.05, 0.0],
+            "top:0.2,0.05,0,0,0,45",
+        ),
+        // Another's entry: left, and one added after it.
+        (
+            json!("bottom:0,0,0.2"),
+            [0.1, -0.05, 0.0],
+            "bottom:0,0,0.2 1:0.1,-0.05,0",
+        ),
+        // Three others, one unreadable, spaced and parted as they were.
+        (
+            json!("  0:0.5,0,0 ;junk  top:0.1,0,0,0,0,45;2:1,1,1 "),
+            [0.1, 0.05, 0.0],
+            "  0:0.5,0,0 ;junk  top:0.2,0.05,0,0,0,45;2:1,1,1 ",
+        ),
+        (
+            json!("0:0.5,0,0;junk\n2:1,1,1; "),
+            [0.1, 0.0, 0.0],
+            "0:0.5,0,0;junk\n2:1,1,1 1:0.1,0,0",
+        ),
+        // An entry that names two joints (`bottom` and `top` both hold `to`) is not its own.
+        (json!("to:0,0.1,0"), [0.1, 0.0, 0.0], "to:0,0.1,0 1:0.1,0,0"),
+        // Of two that are its own, the first.
+        (
+            json!("0:1,1,1 1:0.1,0,0 1:9,9,9"),
+            [0.1, 0.0, 0.0],
+            "0:1,1,1 1:0.2,0,0 1:9,9,9",
+        ),
+        // To a hundred-thousandth of a frame height.
+        (json!("1:0.123456789,0,0"), [0.1, 0.0, 0.0], "1:0.22346,0,0"),
+    ];
+    for (before, by, after) in cases {
+        let timeline = caged(before.clone());
+        assert_eq!(
+            cage_drag_op(&timeline, 12, 1, by),
+            Some(json!({"op": "set", "clip": "m1", "props": {"handles": after}})),
+            "{before} dragged by {by:?}"
+        );
+    }
+    // A drag that ends where it began, or within what is written of it, is no edit.
+    for before in [Value::Null, json!("1:0.1,-0.05,0"), json!("bottom:0,0,0.2")] {
+        let timeline = caged(before.clone());
+        for by in [[0.0; 3], [4e-6, -4e-6, 0.0]] {
+            assert_eq!(
+                cage_drag_op(&timeline, 12, 1, by),
+                None,
+                "{before} by {by:?}"
+            );
+        }
+    }
+}
+
+proptest! {
+    /// However many other entries there are and however they are parted, a drag leaves each as
+    /// it was written, where it was.
+    #[test]
+    fn a_cage_drag_leaves_every_other_entry_as_it_was_written(
+        others in prop::collection::vec(
+            (
+                prop::sample::select(vec![
+                    "0:0.5,0,0", "bottom:0,0.25,0,10,0,0", "2:1,1,1", "left:0,0,-0.5", "junk",
+                    "to:0.1,0.1,0.1",
+                ]),
+                prop::sample::select(vec![" ", ";", "  ", " ; ", "\n"]),
+            ),
+            0..=3,
+        ),
+        own in prop::option::of((
+            0usize..=3,
+            prop::sample::select(vec!["1:0.1,0,0", "top:0,0.2,0,0,0,45"]),
+            prop::sample::select(vec![" ", ";", " ;"]),
+        )),
+        by in (0.01f64..0.5, -0.5f64..0.5, -0.5f64..0.5),
+    ) {
+        let mut entries = others.clone();
+        let place = own.map(|(place, entry, parted)| {
+            let place = place.min(entries.len());
+            entries.insert(place, (entry, parted));
+            place
+        });
+        let mut text = String::new();
+        let mut span = None;
+        for (index, (entry, parted)) in entries.iter().enumerate() {
+            if Some(index) == place {
+                span = Some((text.len(), text.len() + entry.len()));
+            }
+            text.push_str(entry);
+            text.push_str(parted);
+        }
+        let op = cage_drag_op(&caged(json!(text)), 12, 1, [by.0, by.1, by.2]).expect("an edit");
+        let after = op["props"]["handles"].as_str().expect("a text").to_owned();
+        let parts = |c: char| c.is_whitespace() || c == ';';
+        match span {
+            Some((start, end)) => {
+                // Its own entry, where it was: all before it and all after it as they were.
+                prop_assert!(after.starts_with(&text[..start]), "{text:?} came to {after:?}");
+                prop_assert!(after.ends_with(&text[end..]), "{text:?} came to {after:?}");
+                let own = &after[start..after.len() - (text.len() - end)];
+                let named = text[start..end].split(':').next().unwrap();
+                prop_assert!(own.starts_with(&format!("{named}:")), "{text:?} came to {after:?}");
+                prop_assert!(!own.contains(parts), "{text:?} came to {after:?}");
+                prop_assert_eq!(own.ends_with(",0,0,45"), text[start..end].ends_with(",0,0,45"));
+            }
+            None => {
+                // One more entry, after all there were.
+                let were = text.trim_end_matches(parts);
+                let added = after.strip_prefix(were);
+                prop_assert!(added.is_some(), "{text:?} came to {after:?}");
+                let added = added.unwrap().strip_prefix(' ').unwrap_or(added.unwrap());
+                prop_assert!(
+                    added.starts_with("1:") && !added.contains(parts),
+                    "{text:?} came to {after:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cage_drag_on_keyed_handles_changes_the_key_at_the_playhead_or_puts_one_there() {
+    let key = |frame: i64, value: &str, interp: &str| json!({"frame": frame, "at": frame as f64 / 24.0, "value": value, "interp": interp});
+    let timeline = caged(json!([
+        key(12, "1:0,0,0;bottom:0,0.25,0", "linear"),
+        key(24, "1:0.5,0,0;bottom:0,0.75,0", "hold"),
+        key(48, "bottom:0,0.75,0", "ease"),
+    ]));
+    let sent =
+        |at: i64, value: &str, interp: &str| json!({"at": at, "value": value, "interp": interp});
+    let first = sent(12, "1:0,0,0;bottom:0,0.25,0", "linear");
+    let second = sent(24, "1:0.5,0,0;bottom:0,0.75,0", "hold");
+    let third = sent(48, "bottom:0,0.75,0", "ease");
+    let by = [0.125, 0.0, -0.5];
+    // Where the playhead is, in frames into the clip, and the keys after a drag there.
+    let cases = [
+        // Before the first key: a key of what the first says, curved straight.
+        (
+            6,
+            vec![
+                sent(6, "1:0.125,0,-0.5;bottom:0,0.25,0", "linear"),
+                first.clone(),
+                second.clone(),
+                third.clone(),
+            ],
+        ),
+        // On a key: that key.
+        (
+            24,
+            vec![
+                first.clone(),
+                sent(24, "1:0.625,0,-0.5;bottom:0,0.75,0", "hold"),
+                third.clone(),
+            ],
+        ),
+        // On a key with no entry of the joint's: one added to it, parted as a key's are.
+        (
+            48,
+            vec![
+                first.clone(),
+                second.clone(),
+                sent(48, "bottom:0,0.75,0;1:0.125,0,-0.5", "ease"),
+            ],
+        ),
+        // Between two: a key of what the handles come to there, curved as the one before.
+        (
+            18,
+            vec![
+                first.clone(),
+                sent(18, "1:0.375,0,-0.5;bottom:0,0.5,0", "linear"),
+                second.clone(),
+                third.clone(),
+            ],
+        ),
+        (
+            36,
+            vec![
+                first.clone(),
+                second.clone(),
+                sent(36, "1:0.625,0,-0.5;bottom:0,0.75,0", "hold"),
+                third.clone(),
+            ],
+        ),
+        // After the last: a key of what the last says, curved as it is.
+        (
+            60,
+            vec![
+                first.clone(),
+                second.clone(),
+                third.clone(),
+                sent(60, "bottom:0,0.75,0;1:0.125,0,-0.5", "ease"),
+            ],
+        ),
+    ];
+    for (frame, keys) in cases {
+        assert_eq!(
+            cage_drag_op(&timeline, frame, 1, by),
+            Some(json!({"op": "set", "clip": "m1", "props": {"handles": {"keys": keys}}})),
+            "the playhead {frame} frames into the clip"
+        );
+    }
+    for frame in [6, 24, 48, 18, 60] {
+        assert_eq!(cage_drag_op(&timeline, frame, 1, [0.0; 3]), None, "{frame}");
+    }
+}
+
+#[test]
+fn a_cage_is_asked_for_where_the_picture_is_the_program_s_and_once_for_a_moment() {
+    let timeline = caged(Value::Null);
+    let ask = |clip: &str, revision: u64, at: f64| CageAsk {
+        clip: clip.to_owned(),
+        revision,
+        at,
+    };
+    // The chosen mesh of a file, at the playhead, of the revision shown.
+    assert_eq!(
+        cage_ask(&timeline, Some("m1"), 1.5, 7, true, false),
+        Some(ask("m1", 7, 1.5))
+    );
+    // A proposal waiting over a program with clips leaves the picture the program's, and the
+    // cage with it; a first cut or a proposal's preview standing in takes both.
+    let mut previewing = state(true, true);
+    previewing.apply(&event(
+        json!({"type": "preview", "status": "running", "proposalId": "p1"}),
+    ));
+    for (state, has_clips, shows) in [
+        (state(true, false), true, true),
+        (state(true, true), true, true),
+        (state(false, true), false, false),
+        (previewing, true, false),
+    ] {
+        let program = shows_program(&state, has_clips);
+        assert_eq!(program, shows);
+        assert_eq!(
+            cage_ask(&timeline, Some("m1"), 1.5, 7, program, false).is_some(),
+            shows
+        );
+    }
+    // None while the program plays, with nothing chosen, for a clip that is no mesh of a file
+    // that is on, and where the playhead is off the clip.
+    assert_eq!(cage_ask(&timeline, Some("m1"), 1.5, 7, true, true), None);
+    assert_eq!(cage_ask(&timeline, None, 1.5, 7, true, false), None);
+    for clip in ["bare", "off", "flat1", "nothing"] {
+        assert_eq!(
+            cage_ask(&timeline, Some(clip), 1.5, 7, true, false),
+            None,
+            "{clip}"
+        );
+    }
+    for (at, on) in [
+        (0.5, false),
+        (1.0, true),
+        (4.99, true),
+        (5.0, false),
+        (9.0, false),
+    ] {
+        assert_eq!(
+            cage_ask(&timeline, Some("m1"), at, 7, true, false).is_some(),
+            on,
+            "the playhead at {at}"
+        );
+    }
+
+    // The bridge's answer is kept as it came, and goes with the connection.
+    let mut state = EditorState::default();
+    assert_eq!(state.cage, None);
+    let change = state.apply(&event(json!({
+        "type": "mesh_handles", "clip": "m1", "at": 1.5, "revision": 7,
+        "handles": [{"index": 1, "name": "top", "world": [0.15, -0.25, 2.5],
+                     "axes": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]}]
+    })));
+    assert_eq!(change, Change::Other);
+    let answer = CageState {
+        clip: "m1".to_owned(),
+        revision: Some(7),
+        at: 1.5,
+        handles: vec![joint(1, "top", [0.15, -0.25, 2.5])],
+    };
+    assert_eq!(state.cage.as_ref(), Some(&answer));
+    state.apply(&event(
+        json!({"type": "connection", "status": "disconnected"}),
+    ));
+    assert_eq!(state.cage, None);
+
+    // An answer is of one clip, one revision and one moment.
+    let wanted = ask("m1", 7, 1.5);
+    assert!(cage_answers(&answer, &wanted));
+    let others = [
+        ask("m2", 7, 1.5),
+        ask("m1", 8, 1.5),
+        ask("m1", 7, 1.5 + 1.0 / 24.0),
+    ];
+    for other in &others {
+        assert!(!cage_answers(&answer, other), "{other:?}");
+    }
+    // Asked once: not again while the question is out, and not once it is answered.
+    assert!(cage_asks(&wanted, None, None));
+    assert!(!cage_asks(&wanted, Some(&wanted), None));
+    assert!(!cage_asks(&wanted, Some(&wanted), Some(&answer)));
+    assert!(!cage_asks(&wanted, None, Some(&answer)));
+    // Another clip chosen, the document changed, the playhead moved: each is asked for, one
+    // question at a time, the next when the last one out is answered.
+    for other in &others {
+        assert!(cage_asks(other, None, Some(&answer)), "{other:?}");
+        assert!(cage_asks(other, Some(&wanted), Some(&answer)), "{other:?}");
+        assert!(!cage_asks(other, Some(&wanted), None), "{other:?}");
+        assert!(!cage_asks(other, Some(other), Some(&answer)), "{other:?}");
+    }
+}
+
+// ------------------------------------------------------------ The cage, dragged on the stage
+
+/// kerfd as it is built beside the editor: `cargo build -p kerf-runtime --bin kerfd`.
+fn kerfd() -> PathBuf {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/debug")
+        .join(format!("kerfd{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        path.is_file(),
+        "build kerfd first: cargo build -p kerf-runtime --bin kerfd"
+    );
+    path
+}
+
+/// Writes `cage.gltf` in `folder`: a sheet half as wide as it is tall, hung on three joints
+/// under no node. `bottom` and `top` are at its left corners, and `middle` is at its middle,
+/// where the gizmo of a clip of it has its own.
+fn skinned_sheet(folder: &Path) {
+    fn floats(values: &[f32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    }
+    // Where the corners are, the joint each hangs on, how much of it, each joint's way back
+    // from where it is at rest, and the triangles.
+    let mut bytes = floats(&[0.0, -0.5, 0.0, 0.5, -0.5, 0.0, 0.0, 0.5, 0.0, 0.5, 0.5, 0.0]);
+    bytes.extend([0u8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+    bytes.extend(floats(&[1.0, 0.0, 0.0, 0.0].repeat(4)));
+    for [x, y, z] in [[0.0, 0.5, 0.0], [0.0, -0.5, 0.0], [-0.25, 0.0, 0.0]] {
+        bytes.extend(floats(&[
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, y, z, 1.0,
+        ]));
+    }
+    bytes.extend(
+        [0u16, 1, 3, 0, 3, 2]
+            .iter()
+            .flat_map(|index| index.to_le_bytes()),
+    );
+    std::fs::create_dir_all(folder).unwrap();
+    std::fs::write(folder.join("cage.bin"), &bytes).unwrap();
+    let gltf = json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0, 1, 2, 3]}],
+        "nodes": [
+            {"mesh": 0, "skin": 0},
+            {"name": "bottom", "translation": [0.0, -0.5, 0.0]},
+            {"name": "top", "translation": [0.0, 0.5, 0.0]},
+            {"name": "middle", "translation": [0.25, 0.0, 0.0]},
+        ],
+        "skins": [{"joints": [1, 2, 3], "inverseBindMatrices": 3}],
+        "meshes": [{"primitives": [{
+            "attributes": {"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2},
+            "indices": 4,
+        }]}],
+        "buffers": [{"uri": "cage.bin", "byteLength": bytes.len()}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 48},
+            {"buffer": 0, "byteOffset": 48, "byteLength": 16},
+            {"buffer": 0, "byteOffset": 64, "byteLength": 64},
+            {"buffer": 0, "byteOffset": 128, "byteLength": 192},
+            {"buffer": 0, "byteOffset": 320, "byteLength": 12},
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5121, "count": 4, "type": "VEC4"},
+            {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC4"},
+            {"bufferView": 3, "componentType": 5126, "count": 3, "type": "MAT4"},
+            {"bufferView": 4, "componentType": 5123, "count": 6, "type": "SCALAR"},
+        ],
+    });
+    std::fs::write(folder.join("cage.gltf"), gltf.to_string()).unwrap();
+}
+
+/// The stage in a window, with the session it shows.
+struct Staged {
+    session: Entity<Session>,
+    stage: Entity<StageView>,
+}
+
+impl Render for Staged {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.stage.clone())
+    }
+}
+
+/// Runs the window until `done` holds of the session, as kerfd answers from its own process.
+fn staged_until(
+    cx: &mut VisualTestContext,
+    session: &Entity<Session>,
+    what: &str,
+    done: impl Fn(&Session) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        cx.run_until_parked();
+        if session.read_with(cx, |session, _| done(session)) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "kerfd never showed {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn staged_clip<'a>(session: &'a Session, id: &str) -> &'a Clip {
+    session
+        .timeline()
+        .tracks
+        .iter()
+        .flat_map(|track| &track.clips)
+        .find(|clip| clip.id == id)
+        .expect("the clip")
+}
+
+/// What `clip` says of its `handles`, and of everything else.
+fn staged_props(session: &Session, clip: &str) -> (Value, Value) {
+    let mut rest = serde_json::to_value(&staged_clip(session, clip).props).expect("its props");
+    let handles = rest
+        .as_object_mut()
+        .and_then(|props| props.remove("handles"))
+        .unwrap_or(Value::Null);
+    (handles, rest)
+}
+
+/// Where the dots of `clip`'s cage are in the window, once the stage has asked the bridge for
+/// the cage of the document and the playhead as they are and has its answer; and how many of
+/// the frame's pixels one of the window's points is.
+fn staged_dots(
+    cx: &mut VisualTestContext,
+    session: &Entity<Session>,
+    stage: &Entity<StageView>,
+    clip: &str,
+) -> (Vec<Pt>, f64) {
+    staged_until(cx, session, &format!("the cage of {clip}"), |session| {
+        session.state.cage.as_ref().is_some_and(|cage| {
+            cage.clip == clip
+                && cage.revision == Some(session.revision())
+                && (cage.at - session.state.position).abs() < 1e-9
+        })
+    });
+    let picture = stage
+        .read_with(cx, |stage, _| stage.picture_bounds())
+        .expect("a picture");
+    let (left, top) = (
+        f64::from(f32::from(picture.origin.x)),
+        f64::from(f32::from(picture.origin.y)),
+    );
+    let (wide, tall) = (
+        f64::from(f32::from(picture.size.width)),
+        f64::from(f32::from(picture.size.height)),
+    );
+    session.read_with(cx, |session, _| {
+        let answer = session.state.cage.as_ref().expect("an answer");
+        let cage =
+            cage_for_clip(session.timeline(), clip, answer.at, &answer.handles).expect("a cage");
+        let dots = cage
+            .dots
+            .iter()
+            .map(|dot| {
+                let at = dot.at.expect("in sight");
+                (left + at.0 * wide, top + at.1 * tall)
+            })
+            .collect();
+        (dots, cage.canvas.0 / wide)
+    })
+}
+
+/// The pointer pressed at `from` in the window, taken to `to` and let go there.
+fn staged_drag(cx: &mut VisualTestContext, from: Pt, to: Pt) {
+    let at = |(x, y): Pt| point(px(x as f32), px(y as f32));
+    cx.simulate_mouse_down(at(from), MouseButton::Left, Modifiers::none());
+    if from != to {
+        let half = ((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0);
+        for place in [half, to] {
+            cx.simulate_mouse_move(at(place), Some(MouseButton::Left), Modifiers::none());
+        }
+    }
+    cx.simulate_mouse_up(at(to), MouseButton::Left, Modifiers::none());
+}
+
+/// A joint of a skinned mesh dragged on the stage, as the pointer does it, with kerfd behind:
+/// one drag is one edit, of the clip's `handles` alone, that puts the joint under the pointer
+/// where it was let go to half a pixel, and one Undo takes back; a press that does not move is
+/// none. For a clip as it is, one placed, turned and scaled, one under a parent, and one whose
+/// handles are keyframed, with the playhead between two keys.
+#[gpui::test]
+fn a_cage_s_joint_dragged_on_the_stage_is_one_edit_that_puts_it_under_the_pointer(
+    cx: &mut TestAppContext,
+) {
+    let project = tempfile::Builder::new()
+        .prefix("kq-cage")
+        .tempdir()
+        .unwrap();
+    let folder = project.path().to_owned();
+    skinned_sheet(&folder.join("assets"));
+    std::fs::write(
+        folder.join("project.kerf"),
+        "kerf 1\nproject name=\"Cage\"\n\
+         sequence s1 rate=24 size=640x360 audio=48000\n\
+         \x20 track V1 video\n\
+         \x20   clip plain gen=mesh@1 at=0f dur=48f\n\
+         \x20     set file=\"assets/cage.gltf\" height=0.5\n\
+         \x20 track V2 video\n\
+         \x20   clip turned gen=mesh@1 at=0f dur=48f\n\
+         \x20     set file=\"assets/cage.gltf\" height=0.4 x=0.2 y=-0.1 z=0.4 rotate_x=20 rotate_y=30 scale=1.5 handles=\"bottom:0.05,0,0 1:0,0,0.1\"\n\
+         \x20 track V3 video\n\
+         \x20   clip rig gen=null@1 at=0f dur=48f\n\
+         \x20     set x=-0.25 y=0.1 z=0.5 rotate_y=-25\n\
+         \x20 track V4 video\n\
+         \x20   clip led gen=mesh@1 at=0f dur=48f parent=rig\n\
+         \x20     set file=\"assets/cage.gltf\" height=0.4 rotate_x=10 scale=0.8\n\
+         \x20 track V5 video\n\
+         \x20   clip keyed gen=mesh@1 at=0f dur=48f\n\
+         \x20     set file=\"assets/cage.gltf\" height=0.3 x=-0.3 y=-0.25 handles={0f:top:0,0,0 24f:top:0.2,0,0:ease}\n",
+    )
+    .unwrap();
+    let (window, cx) = cx.add_window_view(|window, cx| {
+        let session = Session::open(Some(folder), Some(kerfd()), Prefs::default(), window, cx);
+        let stage = cx.new(|cx| StageView::new(session.clone(), window, cx));
+        Staged { session, stage }
+    });
+    let (session, stage) = window.read_with(cx, |staged, _| {
+        (staged.session.clone(), staged.stage.clone())
+    });
+    staged_until(cx, &session, "the project", |session| {
+        session.connected() && session.timeline().has_clips()
+    });
+    let far = |a: Pt, b: Pt| (a.0 - b.0).hypot(a.1 - b.1);
+    let entries = |text: &Value| -> Vec<String> {
+        let text = text.as_str().expect("a text");
+        text.split([' ', ';']).map(str::to_owned).collect()
+    };
+
+    // The clip, the joint dragged, how far in the window's points, and what the clip's
+    // handles are to say after: each entry as it was, or `*` for the joint's own.
+    let drags: [(&str, usize, Pt, &[&str]); 3] = [
+        // `middle` is under the gizmo's middle: the press is the cage's.
+        ("plain", 2, (60.0, -35.0), &["2:*"]),
+        ("turned", 0, (-48.0, 22.0), &["bottom:*", "1:0,0,0.1"]),
+        ("led", 1, (37.0, 41.0), &["1:*"]),
+    ];
+    for (clip, which, by, said) in drags {
+        session.update(cx, |session, cx| {
+            session.selection = vec![clip.to_owned()];
+            cx.notify();
+        });
+        let (before, per_point) = staged_dots(cx, &session, &stage, clip);
+        let (revision, (handles, rest)) = session.read_with(cx, |session, _| {
+            (session.revision(), staged_props(session, clip))
+        });
+        if clip == "plain" {
+            let gizmo = session.read_with(cx, |session, _| {
+                gizmo_for_clip(session.timeline(), clip, 0.0, None).expect("a gizmo")
+            });
+            let picture = stage.read_with(cx, |stage, _| stage.picture_bounds().unwrap());
+            let middle = (
+                f64::from(f32::from(picture.origin.x))
+                    + gizmo.origin.0 * f64::from(f32::from(picture.size.width)),
+                f64::from(f32::from(picture.origin.y))
+                    + gizmo.origin.1 * f64::from(f32::from(picture.size.height)),
+            );
+            assert!(far(before[2], middle) < 1e-3, "{:?} {middle:?}", before[2]);
+        }
+        let from = before[which];
+        // A press let go where it was, and one let go nearer than a drag starts: no edit.
+        staged_drag(cx, from, from);
+        staged_drag(cx, from, (from.0 + 2.0, from.1));
+        let to = (from.0 + by.0, from.1 + by.1);
+        staged_drag(cx, from, to);
+        staged_until(cx, &session, "the drag's edit", |session| {
+            session.revision() != revision
+        });
+        let (after, _) = staged_dots(cx, &session, &stage, clip);
+        session.read_with(cx, |session, _| {
+            assert_eq!(
+                session.revision(),
+                revision + 1,
+                "{clip}: one drag, one edit"
+            );
+            assert!(!session.state.playing, "{clip}: the press was the cage's");
+            let (now, rest_now) = staged_props(session, clip);
+            assert_eq!(rest_now, rest, "{clip}: only its handles");
+            let now = entries(&now);
+            assert_eq!(now.len(), said.len(), "{clip}: {now:?}");
+            for (entry, said) in now.iter().zip(said) {
+                match said.strip_suffix('*') {
+                    Some(named) => assert!(entry.starts_with(named), "{clip}: {now:?}"),
+                    None => assert_eq!(entry, said, "{clip}: {now:?}"),
+                }
+            }
+        });
+        // Under the pointer where it was let go, and every other joint where it was.
+        let off = far(after[which], to);
+        assert!(
+            off < 0.5 && off * per_point < 0.5,
+            "{clip}: let go at {to:?}, it is at {:?}",
+            after[which]
+        );
+        for (joint, (was, is)) in before.iter().zip(&after).enumerate() {
+            assert!(
+                joint == which || far(*was, *is) < 1e-6,
+                "{clip}: joint {joint}"
+            );
+        }
+        // One Undo takes the drag back.
+        session.update(cx, |session, _| session.undo());
+        staged_until(cx, &session, "the drag undone", |session| {
+            staged_props(session, clip).0 == handles
+        });
+        let (back, _) = staged_dots(cx, &session, &stage, clip);
+        assert!(far(back[which], from) < 1e-6, "{clip}: undone");
+        // kerfd answers in order: whatever else the drag sent has been refused by now.
+        let refused = session.read_with(cx, |session, _| {
+            let said = session.state.notices.iter();
+            said.filter(|notice| notice.error)
+                .map(|notice| notice.text.clone())
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            refused.is_empty(),
+            "{clip}: one drag sent more: {refused:?}"
+        );
+    }
+
+    // Keyframed, the playhead half a second in, between the keys at 0 and at 24 frames: a key
+    // is put at 12, and the two there were stay as they were.
+    session.update(cx, |session, cx| {
+        session.selection = vec!["keyed".to_owned()];
+        session.seek(0.5, false);
+        cx.notify();
+    });
+    let (before, per_point) = staged_dots(cx, &session, &stage, "keyed");
+    let (revision, (handles, rest)) = session.read_with(cx, |session, _| {
+        (session.revision(), staged_props(session, "keyed"))
+    });
+    let keys = |handles: &Value| -> Vec<(i64, String, String)> {
+        let keys = handles.as_array().expect("keys");
+        keys.iter()
+            .map(|key| {
+                (
+                    key["frame"].as_i64().expect("a frame"),
+                    key["value"].as_str().expect("a text").to_owned(),
+                    key["interp"].as_str().expect("a curve").to_owned(),
+                )
+            })
+            .collect()
+    };
+    let were = keys(&handles);
+    assert_eq!(
+        were,
+        [
+            (0, "top:0,0,0".to_owned(), "linear".to_owned()),
+            (24, "top:0.2,0,0".to_owned(), "ease".to_owned())
+        ]
+    );
+    let from = before[1];
+    let to = (from.0 - 30.0, from.1 + 26.0);
+    staged_drag(cx, from, to);
+    staged_until(cx, &session, "the drag's edit", |session| {
+        session.revision() != revision
+    });
+    let (after, _) = staged_dots(cx, &session, &stage, "keyed");
+    session.read_with(cx, |session, _| {
+        assert_eq!(session.revision(), revision + 1);
+        let (now, rest_now) = staged_props(session, "keyed");
+        assert_eq!(rest_now, rest);
+        let now = keys(&now);
+        assert_eq!(now.len(), 3, "{now:?}");
+        assert_eq!((&now[0], &now[2]), (&were[0], &were[1]));
+        assert_eq!((now[1].0, now[1].2.as_str()), (12, "linear"), "{now:?}");
+        assert!(
+            now[1].1.starts_with("top:") && !now[1].1.contains(';'),
+            "{now:?}"
+        );
+        assert!(session.state.notices.iter().all(|notice| !notice.error));
+    });
+    let off = far(after[1], to);
+    assert!(
+        off < 0.5 && off * per_point < 0.5,
+        "keyed: let go at {to:?}, it is at {:?}",
+        after[1]
+    );
+    session.update(cx, |session, _| session.undo());
+    staged_until(cx, &session, "the key undone", |session| {
+        staged_props(session, "keyed").0 == handles
+    });
 }

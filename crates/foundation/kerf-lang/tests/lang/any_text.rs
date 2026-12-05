@@ -124,6 +124,13 @@ use s3
 blade at=24f
 "#;
 
+/// Edits of the solids fixture: a mesh's cage handles keyframed, then cut between two keys.
+const SOLIDS_SCRIPT: &str = r#"use snowman
+set snow_arm_l handles={0f:0:0,0,0 12f:0:0.1,0,0,0,0,10;top:0,0.2,0:ease 24f:top:0,0.1,0,45,0,0:0.3,0,0.7,1}
+set snow_arm_r handles="0:0.1,0,0 top:0,0.2,0"
+split snow_arm_l at=6f as=snow_arm_l2
+"#;
+
 const LOOKS: [&str; 9] = [
     include_str!("../../../kerf-model/looks/whip.kerflook"),
     include_str!("../../../kerf-model/looks/zoom-through@2.kerflook"),
@@ -310,6 +317,9 @@ fn seeds() -> &'static Seeds {
         let driven = apply_script_with(&car, catalog, &Heard, CAR_SCRIPT)
             .unwrap_or_else(|errors| panic!("{errors:#?}"))
             .project;
+        let posed = apply_script_with(&read(SOLIDS), catalog, &Heard, SOLIDS_SCRIPT)
+            .unwrap_or_else(|errors| panic!("{errors:#?}"))
+            .project;
         let documents = vec![
             EDIT.to_owned(),
             printed(&rich),
@@ -319,11 +329,13 @@ fn seeds() -> &'static Seeds {
             WALK.to_owned(),
             SOLIDS.to_owned(),
             printed(&driven),
+            printed(&posed),
         ];
         let scripts = vec![
             (0, SCRIPT.to_owned()),
             (1, TIDY.to_owned()),
             (4, CAR_SCRIPT.to_owned()),
+            (6, SOLIDS_SCRIPT.to_owned()),
         ];
         let projects: Vec<Project> = documents.iter().map(|document| read(document)).collect();
         let mut presets = Vec::new();

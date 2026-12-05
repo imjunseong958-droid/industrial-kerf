@@ -116,15 +116,6 @@ def last_stats():
     return dict(_last_stats)
 
 
-def clear_caches():
-    """Clear GPU latent/prompt/homotopy/instance-memory caches (useful for tests or reclamation)."""
-    _prompt_cache.clear()
-    _inactive_cache.clear()
-    _ref_cache.clear()
-    _homotopy_cache.clear()
-    _instance_memory.clear()
-
-
 def _lru_put(cache, max_len, key, value):
     if key in cache:
         cache.pop(key)
@@ -853,30 +844,6 @@ def read_kpb_bundle(path, width, height, count):
     return out
 
 
-def _sh_basis_l2(n_unit):
-    """Evaluate the 9 real Spherical Harmonics basis functions up to order L=2 on unit normals
-    `(..., 3)` in Kerf's camera-space normal convention (`+X` right, `+Y` up, `+Z` toward camera)."""
-    import numpy as np
-
-    nx = n_unit[..., 0]
-    ny = n_unit[..., 1]
-    nz = n_unit[..., 2]
-    return np.stack(
-        [
-            np.ones_like(nx),
-            nx,
-            ny,
-            nz,
-            nx * ny,
-            ny * nz,
-            3.0 * nz * nz - 1.0,
-            nx * nz,
-            nx * nx - ny * ny,
-        ],
-        axis=-1,
-    )
-
-
 def directional_shadow_offset(light_dir, shadow_px=14.0):
     """Project a 3D unit key-light vector `(lx, ly, lz)` (`+X` right, `+Y` up, `+Z` toward camera)
     onto a 2D image-space ground-plane cast-shadow offset `(dx_px, dy_px)` (`+dx` right, `+dy` down).
@@ -1009,17 +976,27 @@ def estimate_scene_lighting_sh(bg_frames, normal_frames=None, occ_list=None, sha
     """Zero-model real-footage 3D lighting & cast-shadow direction inverse solver.
 
     Fuses three deterministic physical cues (zero external ML models):
-      1. Cue A (Subject-Normal Non-Negative Half-Cosine Lambertian Probe + L=2 SH): first tests
+      1. Cue A (Subject-Normal Non-Negative Half-Cosine Lambertian Probe): first tests
          row-wise subject presence against left/right background strips so empty-plate insertion
          shots never suffer horizon-to-`n_y` correlation; when an actual subject occupies `occ_b`,
          solves an exact 96-direction Fibonacci-sphere half-cosine probe + Huber-IRLS $S^2$ tangent
          refinement (eliminating front-hemisphere `1`-vs-`n_z` collinearity and recovering backlit
-         light!) alongside full $L=2$ SH coefficients.
+         light!).
       2. Cue B (Background Upper-Hemisphere Radiance Dipole + Color Temperature): luminance dipole on
          the upper 48% of background pixels strictly outside `occ_list` plus key/ambient RGB tints
          (handles empty-plate 3D object insertion cleanly).
       3. Cue C (Ground-Contact Shadow Ring Radon Azimuth): radial darkening profile in the ground
          ring beneath the lower silhouette foot band to reinforce horizontal shadow direction.
+
+    Frames: `light_dir` points toward the key light in the camera space of the `normals` pass
+    (`+X` right, `+Y` up, `+Z` toward the camera). Despite the name, no Spherical Harmonics
+    coefficients are returned, and none must be added in this frame under the key `sh_coeffs`:
+    Kerf's own Order-2 SH lights (`gen=light@1 kind=sh`, `sh_coeffs`) take 27 floats
+    `[r0..r8, g0..g8, b0..b8]` over `[1, ny, nz, nx, nx*ny, ny*nz, 3*nz*nz - 1, nx*nz, nx*nx - ny*ny]`
+    of the normal in Kerf's world (`+Y` down, `+Z` away). A fit to this frame's normals over
+    `[1, nx, ny, nz, ...]` becomes one of those only with its `nx`, `ny`, `nz` terms re-ordered,
+    its `ny`, `nz`, `nx*ny`, and `nx*nz` terms negated, its matrix laid a channel at a time, and,
+    where the camera is turned, the turn applied.
     """
     import numpy as np
     from PIL import Image, ImageFilter
@@ -1031,7 +1008,6 @@ def estimate_scene_lighting_sh(bg_frames, normal_frames=None, occ_list=None, sha
         return {
             "light_dir": [round(float(x), 4) for x in default_light],
             "shadow_vec": [round(dx, 2), round(dy, 2)],
-            "sh_coeffs": None,
             "key_tint": [1.0, 1.0, 1.0],
             "amb_tint": [0.95, 0.97, 1.0],
             "r2_sh": 0.0,
@@ -1212,7 +1188,6 @@ def estimate_scene_lighting_sh(bg_frames, normal_frames=None, occ_list=None, sha
         float(np.median(subject_presence_scores)) >= 0.055 if subject_presence_scores else True
     )
 
-    sh_coeffs = None
     l_sh = None
     r2_sh = 0.0
     key_contrast = 0.0
@@ -1223,14 +1198,6 @@ def estimate_scene_lighting_sh(bg_frames, normal_frames=None, occ_list=None, sha
         if m_pts >= 48:
             obs_luma = 0.2126 * rgb_all[:, 0] + 0.7152 * rgb_all[:, 1] + 0.0722 * rgb_all[:, 2]
             l_sh, r2_sh, key_contrast = _solve_lambertian_hemisphere_probe(n_all, obs_luma)
-            # Also solve L=2 SH irradiance coefficients for smooth multi-band shading diagnostics.
-            Y = _sh_basis_l2(n_all)
-            reg = np.diag([0.0, 0.025, 0.025, 0.025, 0.09, 0.09, 0.09, 0.09, 0.09]) * float(m_pts)
-            try:
-                C = np.linalg.solve(Y.T @ Y + reg, Y.T @ rgb_all)
-            except np.linalg.LinAlgError:
-                C = np.linalg.lstsq(Y.T @ Y + reg, Y.T @ rgb_all, rcond=None)[0]
-            sh_coeffs = C.astype(np.float32)
 
     # Epistemic fusion of hemisphere Lambertian probe (Cue A) with background radiance/shadow (B+C).
     w_sh = 0.0
@@ -1252,7 +1219,6 @@ def estimate_scene_lighting_sh(bg_frames, normal_frames=None, occ_list=None, sha
     return {
         "light_dir": [round(float(x), 4) for x in light_dir],
         "shadow_vec": [round(dx, 2), round(dy, 2)],
-        "sh_coeffs": sh_coeffs.tolist() if sh_coeffs is not None else None,
         "key_tint": [round(float(x), 4) for x in key_tint],
         "amb_tint": [round(float(x), 4) for x in amb_tint],
         "r2_sh": round(float(r2_sh), 4),
@@ -1274,8 +1240,8 @@ def build_3d_edit_masks(
     original-subject matte union for ghost-free object replacement).
 
     Adds an isotropic latent-aligned halo (`halo_px`) plus a ground-contact shadow apron from the
-    lower 35% of the silhouette. When `light_dir` (solved via Track 6 L=2 SH / background dipole)
-    is provided, sweeps a directional Minkowski line-segment shadow apron away from the light;
+    lower 35% of the silhouette. When `light_dir` (solved via Track 6 Lambertian probe / background
+    dipole) is provided, sweeps a directional Minkowski line-segment shadow apron away from the light;
     otherwise falls back to a symmetric downward apron (`shadow_down_px`).
     """
     import numpy as np
@@ -3818,7 +3784,8 @@ def generate(request, out, report, stopped):
     halo_px = int(number(more, "halo_px", 12))
     shadow_px = int(number(more, "shadow_px", 14))
 
-    # Track 6: Zero-model L=2 Spherical Harmonics + background sky/shadow-ring lighting estimation.
+    # Track 6: Zero-model subject-normal Lambertian probe + background sky/shadow-ring lighting
+    # estimation, in the `normals` pass's camera space (see `estimate_scene_lighting_sh`).
     lighting = None
     if auto_lighting and bg_frames is not None:
         pre_occ = None

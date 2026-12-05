@@ -1,9 +1,11 @@
-//! Direct, zero-daemon project commands on the `kerf` CLI: `frame`, `render`, `bundle`,
-//! `check`, `loudness`, `qc`, `world`, and `catalog`.
+//! Direct project commands on the `kerf` CLI: `frame`, `render`, `bundle`, `check`,
+//! `loudness`, `qc`, `inspect`, `edit`, `world`, `run`, `catalog`, and `cache clean`.
 //!
 //! Each command works on either a `.kerf` file directly or a project folder containing
 //! `project.kerf` (defaulting to `--dir`, `KERF_PROJECT_DIR`, or the current directory) without
 //! starting `kerfd`, making scripting and agent iteration single-binary and self-contained.
+//! The one that reaches `kerfd` is `edit --propose`, which stages its script for review
+//! instead of writing the file; `run` passes `--kerfd` on to the Python script it runs.
 
 use anyhow::{anyhow, bail, Result};
 use kerf_engine::render::still::{
@@ -202,10 +204,36 @@ pub(crate) enum WorldAction {
         #[arg(long, value_name = "DEG")]
         fov: Option<f64>,
     },
-    /// Print the compact `< 4 KB` Sovereign 4D World Matrix Sheet for a saved `world.json` or world directory.
+    /// Print the compact `< 4 KB` Sovereign 4D World Matrix Sheet (`kerf.world.sheet.v1`), computed from a world's `project.kerf` and the `.glb` files its clips name.
     Sheet {
-        /// Saved world directory containing `world.json`, or direct path to `world.json`.
+        /// World directory, or its `.kerf` document. A directory saved before `project.kerf` held the world, or a direct path to its legacy `world.json`, is read from that manifest.
         world: PathBuf,
+    },
+    /// Split a video into motion layers: the background as a chain of homographies, each flat thing that moves another way, and the pixels neither accounts for. Writes one raw label map per sampled frame and prints the layers as one line of JSON.
+    Segment {
+        /// Path to a local video file (e.g. `.mp4`, `.mov`).
+        video: PathBuf,
+        /// Number of frames to sample, evenly from `--from` to `--to` (3 to 24).
+        #[arg(long, value_name = "N", default_value_t = 12)]
+        max_frames: usize,
+        /// Most layers to find, the background among them (1 to 8).
+        #[arg(long, value_name = "L", default_value_t = 3)]
+        max_layers: usize,
+        /// Width in pixels the frames are read at and the label maps are written at (64 to 1024, and never wider than the video).
+        #[arg(long, value_name = "PX", default_value_t = 384)]
+        work_width: u32,
+        /// Where in the video to start, in seconds (its first frame when omitted).
+        #[arg(long, value_name = "SECS")]
+        from: Option<f64>,
+        /// Where in the video to end, in seconds (its last frame when omitted).
+        #[arg(long, value_name = "SECS")]
+        to: Option<f64>,
+        /// Folder for the label maps `labels_0000.u8`, `labels_0001.u8`, ...: `width*height` bytes each, 0 for the background, 1 and up for further layers, 255 for unassigned. Defaults to `<video name>_segment` under `--dir`, or under the current directory.
+        #[arg(long, value_name = "DIR")]
+        out_dir: Option<PathBuf>,
+        /// Also write each label map as a grayscale PNG to look at.
+        #[arg(long)]
+        png: bool,
     },
 }
 
@@ -983,103 +1011,50 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
             } else {
                 world.clone()
             };
-            let candidate = if resolved.is_dir() {
-                resolved.join("world.json")
-            } else {
-                resolved
-            };
-            let raw = std::fs::read_to_string(&candidate)
-                .map_err(|e| anyhow!("reading {}: {e}", candidate.display()))?;
-            let doc: Value = serde_json::from_str(&raw)
-                .map_err(|e| anyhow!("parsing {}: {e}", candidate.display()))?;
-            let sheet = build_compact_world_sheet(&doc);
+            let sheet = kerf_engine::analysis::world_sheet::sheet_at(&resolved)?;
             println!("{}", serde_json::to_string(&sheet)?);
             Ok(())
         }
+        WorldAction::Segment {
+            video,
+            max_frames,
+            max_layers,
+            work_width,
+            from,
+            to,
+            out_dir,
+            png,
+        } => {
+            let base_dir = requested_dir
+                .map(Path::to_path_buf)
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            // As `world track` reads its video: under `--dir`, unless it is only found from here.
+            let video_path = match requested_dir {
+                Some(dir)
+                    if video.is_relative() && !dir.join(video).is_file() && video.is_file() =>
+                {
+                    std::path::absolute(video).unwrap_or_else(|_| video.clone())
+                }
+                _ => video.clone(),
+            };
+            let spec = kerf_engine::analysis::world_segment::WorldSegmentSpec {
+                video_path,
+                max_frames: *max_frames,
+                max_layers: *max_layers,
+                work_width: *work_width,
+                from: *from,
+                to: *to,
+                out_dir: out_dir.clone(),
+                png: *png,
+            };
+            let report =
+                kerf_engine::analysis::world_segment::segment_video_layers(&spec, &base_dir)
+                    .map_err(|e| anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string(&report)?);
+            Ok(())
+        }
     }
-}
-
-fn round3(v: f64) -> f64 {
-    (v * 1000.0).round() / 1000.0
-}
-
-fn compact_vec3(v: Option<&Value>) -> Value {
-    match v.and_then(Value::as_array) {
-        Some(arr) if arr.len() >= 3 => json!([
-            round3(arr[0].as_f64().unwrap_or(0.0)),
-            round3(arr[1].as_f64().unwrap_or(0.0)),
-            round3(arr[2].as_f64().unwrap_or(0.0)),
-        ]),
-        _ => json!([0.0, 0.0, 0.0]),
-    }
-}
-
-fn build_compact_world_sheet(doc: &Value) -> Value {
-    if let Some(sheet) = doc.get("matrix_sheet").filter(|v| v.is_object()) {
-        return sheet.clone();
-    }
-    let objects: Vec<Value> = doc
-        .get("objects")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .map(|o| {
-                    let handles: Vec<Value> = o
-                        .get("handles")
-                        .and_then(Value::as_array)
-                        .map(|hs| {
-                            hs.iter()
-                                .map(|h| {
-                                    json!({
-                                        "i": h.get("index").and_then(Value::as_u64).unwrap_or(0),
-                                        "name": h.get("name").and_then(Value::as_str).unwrap_or(""),
-                                        "at": compact_vec3(h.get("anchor_world")),
-                                    })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    json!({
-                        "id": o.get("id").and_then(Value::as_str).unwrap_or(""),
-                        "kind": o.get("kind").and_then(Value::as_str).unwrap_or("mesh"),
-                        "origin": compact_vec3(o.get("mid_world")),
-                        "height": round3(o.get("tall_world").and_then(Value::as_f64).unwrap_or(1.0)),
-                        "material": o.get("material_mode").and_then(Value::as_str).unwrap_or("unlit_footage"),
-                        "physics": o.get("physics").and_then(Value::as_str).unwrap_or("none"),
-                        "handles": handles,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let lights: Vec<Value> = doc
-        .get("lights")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .map(|l| {
-                    json!({
-                        "id": l.get("id").and_then(Value::as_str).unwrap_or(""),
-                        "kind": l.get("kind").and_then(Value::as_str).unwrap_or("point"),
-                        "color": l.get("color").and_then(Value::as_str).unwrap_or("#ffffff"),
-                        "intensity": round3(l.get("intensity").and_then(Value::as_f64).unwrap_or(1.0)),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    json!({
-        "schema": "kerf.world.sheet.v1",
-        "size": doc.get("size").cloned().unwrap_or_else(|| json!([1280, 720])),
-        "fps": doc.get("fps").cloned().unwrap_or_else(|| json!(30.0)),
-        "duration_s": doc.get("duration_s").cloned().unwrap_or_else(|| json!(2.0)),
-        "camera": {
-            "keys": doc.get("camera").and_then(|c| c.get("keys")).and_then(Value::as_array).map_or(0, Vec::len),
-            "delta_applied": doc.get("camera").and_then(|c| c.get("delta_applied")).and_then(Value::as_bool).unwrap_or(false),
-        },
-        "objects": objects,
-        "lights": lights,
-    })
 }
 
 fn find_python_sdk_dir() -> Option<PathBuf> {

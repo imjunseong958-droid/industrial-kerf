@@ -1736,14 +1736,25 @@ class ProxyVfxTest(unittest.TestCase):
             c_block = kerf_w.split("clip c_box")[1].split("clip ")[0]
             self.assertIn("parent=p_box", c_block)
             self.assertIn("z=0", c_block)
-            # dry_run=True must NOT write world.json to disk.
-            world_json = os.path.join(tmp, "world.json")
-            self.assertFalse(os.path.exists(world_json))
+            # dry_run=True must NOT write, change or remove anything under the world directory.
+            def tree(root):
+                seen = {}
+                for base, dirs, names in os.walk(root):
+                    for d in dirs:
+                        seen[os.path.relpath(os.path.join(base, d), root)] = None
+                    for name in names:
+                        path = os.path.join(base, name)
+                        with open(path, "rb") as fh:
+                            seen[os.path.relpath(path, root)] = (fh.read(), os.stat(path).st_mtime_ns)
+                return seen
+
+            before = tree(tmp)
+            self.assertEqual(sorted(k for k, v in before.items() if v is not None and not k.endswith(".glb")), [])
             try:
                 w.stage_proposal(dry_run=True)
             except Exception:
                 pass
-            self.assertFalse(os.path.exists(world_json), "stage_proposal(dry_run=True) must not mutate world.json")
+            self.assertEqual(tree(tmp), before, "stage_proposal(dry_run=True) must not write any file")
 
     def test_wan_vace_bg_preserve_default_consistency_and_explicit_false(self):
         """Verify `bg_preserve` tri-state semantics (`"auto"` | `True` | `False`) across
@@ -1877,6 +1888,11 @@ class ProxyVfxTest(unittest.TestCase):
                 self.assertIsNotNone(call_omit_bg["bg_frames"])
                 self.assertIsNotNone(call_omit_bg["soft_masks"])
                 self.assertTrue(stats_omit_bg["bg_preserve"])
+                # `stats["lighting"]` is in the normals pass's camera space, and is read beside
+                # Kerf's own `kind=sh` lights, whose `sh_coeffs` are ordered and oriented
+                # otherwise: it carries a direction and no `sh_coeffs`.
+                self.assertEqual(len(stats_omit_bg["lighting"]["light_dir"]), 3)
+                self.assertNotIn("sh_coeffs", stats_omit_bg["lighting"])
                 self.assertIsNotNone(call_auto_bg["bg_frames"])
                 self.assertIsNotNone(call_auto_bg["soft_masks"])
                 self.assertTrue(stats_auto_bg["bg_preserve"])

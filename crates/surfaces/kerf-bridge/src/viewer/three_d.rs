@@ -1,12 +1,16 @@
 //! 3D viewport interactivity over Kerf's deterministic compositor & zero-model 4D engine:
 //! - O(1) `Pass::Ids` pixel picking (`pick_clip_at`) matching exact non-antialiased clip ID colors
 //!   from [`kerf_compose::Compositor::ids`] so clicking any 3D mesh or occluded layer selects it.
+//! - Where a skinned mesh clip's cage joints are (`Command::MeshHandles`), posed as its
+//!   `handles` have them, for the handles the stage draws over the picture and drags.
 //! - Zero-model drag-box 4D rigid fitting (`plan_fit_3d`) invoking
 //!   [`kerf_engine::analysis::adjoint_fit::fit_clip_rigid_4d`] directly from a normalized viewport
 //!   bounding box `[x0, y0, x1, y1]`, either refitting an existing `gen=mesh` clip or spawning a
 //!   fitted `gen=mesh@1` proxy clip on `V_3d` over a video clip.
 
-use crate::event::{Event, Fit3dEvent, Fit3dStatus, TrackCameraEvent, TrackCameraStatus};
+use crate::event::{
+    Event, Fit3dEvent, Fit3dStatus, MeshHandle, TrackCameraEvent, TrackCameraStatus,
+};
 use crate::wake::Outbox;
 use crate::{emit, Shared};
 use kerf_compose::{Accel, ComposeOptions, Compositor, Pass};
@@ -146,6 +150,77 @@ pub(crate) fn spawn_pick_clip(shared: Arc<Shared>, tx: Outbox, x: f64, y: f64, a
                 .flatten()
         });
         emit(&tx, Event::PickedClip { clip, x, y, at });
+    });
+}
+
+/// Where the joints of the skin of the file of the `gen=mesh` clip `clip` are at `at` seconds in
+/// `sequence` of `project` (its first with none), as the clip's `animation` and its `handles`
+/// have them then: what its `handles` move ([`kerf_compose::Compositor::mesh_handles`]). None
+/// for a clip that is no mesh of a file, for a file with no skin, and outside the clip.
+fn mesh_handles_at(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: Option<&str>,
+    clip: &str,
+    at: f64,
+) -> Result<Vec<MeshHandle>, String> {
+    let Some(at) = Some(at)
+        .filter(|at| at.is_finite() && *at >= 0.0)
+        .and_then(Time::from_seconds)
+    else {
+        return Err("a time must be finite and no earlier than 0".to_owned());
+    };
+    let Some(seq) = sequence
+        .and_then(|id| project.sequence(id))
+        .or_else(|| project.sequences.first())
+    else {
+        return Ok(Vec::new());
+    };
+    // Nothing is drawn for it: it is asked of the plan a frame would be drawn from.
+    let options = ComposeOptions {
+        sequence: Some(seq.id.as_str().to_owned()),
+        accel: Accel::Never,
+        ..ComposeOptions::default()
+    };
+    let compositor = Compositor::new(project, catalog, &options).map_err(|err| err.to_string())?;
+    Ok(compositor
+        .mesh_handles(clip, at)
+        .into_iter()
+        .map(|handle| MeshHandle {
+            index: handle.index,
+            name: handle.name,
+            world: handle.world,
+            axes: handle.axes,
+        })
+        .collect())
+}
+
+/// Answer [`Command::MeshHandles`](crate::Command::MeshHandles) from a worker thread, of the
+/// project as the bridge has it: [`Event::MeshHandles`], with none where it cannot be asked.
+pub(crate) fn spawn_mesh_handles(
+    shared: Arc<Shared>,
+    tx: Outbox,
+    clip: String,
+    at: f64,
+    revision: Option<u64>,
+) {
+    shared.workers.clone().spawn("bridge:cage3d", move || {
+        let project = shared.model.lock().ok().and_then(|m| m.clone());
+        let catalog = shared.catalog();
+        let seq = shared.active_sequence();
+        let handles = project
+            .as_ref()
+            .and_then(|project| mesh_handles_at(project, &catalog, seq.as_deref(), &clip, at).ok())
+            .unwrap_or_default();
+        emit(
+            &tx,
+            Event::MeshHandles {
+                clip,
+                at,
+                revision,
+                handles,
+            },
+        );
     });
 }
 
@@ -380,7 +455,7 @@ pub struct TrackCameraRequest {
 /// Result of planning a zero-model camera track before applying its edit script to `kerfd`.
 #[derive(Clone, Debug)]
 pub struct TrackCameraPlan {
-    pub camera_clip: String,
+    /// The shot camera clips the script makes, by id, in chronological order.
     pub camera_clips: Vec<String>,
     pub shots: usize,
     pub shot_groups: usize,
@@ -403,7 +478,6 @@ impl TrackCameraPlan {
         };
         TrackCameraEvent {
             status: TrackCameraStatus::Ready,
-            camera_clip: Some(self.camera_clip.clone()),
             camera_clips: self.camera_clips.clone(),
             regime: Some(regime_str.to_owned()),
             fov_deg: Some((self.fov_deg * 100.0).round() / 100.0),
@@ -512,7 +586,7 @@ pub fn plan_track_camera_in_sequence(
         fov: req.fov.filter(|v| v.is_finite()),
         exclude_bbox: req.exclude_bbox,
         track_id,
-        clip_id: clip_id.clone(),
+        clip_id,
         project_dir: Some(dir.to_path_buf()),
         catalog: Some(catalog),
         reserved_ids,
@@ -544,9 +618,7 @@ pub fn plan_track_camera_in_sequence(
     }
     let res = track_sequence_camera(&bg_only, Some(&seq_id), &spec).map_err(|e| e.to_string())?;
     let (camera_clips, shot_groups) = summarize_shots(&res.shots);
-    let first_clip = camera_clips.first().cloned().unwrap_or(clip_id);
     Ok(TrackCameraPlan {
-        camera_clip: first_clip,
         camera_clips,
         shots: res.shots.len(),
         shot_groups,
@@ -615,7 +687,7 @@ mod tests {
         let plan2 = plan_track_camera_in_sequence(&after1, dir.path(), Some("s2"), &req)
             .expect("second Track Cam plan");
         assert_ne!(
-            plan1.camera_clip, plan2.camera_clip,
+            plan1.camera_clips[0], plan2.camera_clips[0],
             "re-running Track Cam must allocate a fresh non-retired clip ID"
         );
         let after2 = kerf_lang::apply_script(&after1, Catalog::builtin(), &plan2.full_script)
@@ -630,9 +702,9 @@ mod tests {
             s2.tracks
                 .iter()
                 .flat_map(|t| &t.clips)
-                .any(|c| c.id.as_str() == plan2.camera_clip),
+                .any(|c| c.id.as_str() == plan2.camera_clips[0]),
             "new camera clip `{}` must exist on `s2`",
-            plan2.camera_clip
+            plan2.camera_clips[0]
         );
     }
 
@@ -686,7 +758,6 @@ mod tests {
         assert_eq!(plan1.shots, 2, "expected 2 independent shots: {plan1:?}");
         assert_eq!(plan1.cuts_detected, 1, "{plan1:?}");
         assert_eq!(plan1.camera_clips.len(), 2, "{plan1:?}");
-        assert_eq!(plan1.camera_clip, plan1.camera_clips[0], "{plan1:?}");
         assert!(
             (1..=plan1.shots).contains(&plan1.shot_groups),
             "expected distinct shot_groups in 1..={}, got {}",
@@ -694,10 +765,6 @@ mod tests {
             plan1.shot_groups
         );
         let ready_ev = plan1.to_ready_event();
-        assert_eq!(
-            ready_ev.camera_clip.as_deref(),
-            Some(plan1.camera_clip.as_str())
-        );
         assert_eq!(ready_ev.camera_clips, plan1.camera_clips);
         assert_eq!(ready_ev.shots, Some(2));
         assert_eq!(ready_ev.shot_groups, Some(plan1.shot_groups));
@@ -795,7 +862,7 @@ mod tests {
             "continuous fast pan must not shatter into multiple shots: {fast_plan:?}"
         );
         assert_eq!(fast_plan.cuts_detected, 0, "{fast_plan:?}");
-        assert_eq!(fast_plan.camera_clips, vec![fast_plan.camera_clip.clone()]);
+        assert_eq!(fast_plan.camera_clips.len(), 1, "{fast_plan:?}");
         assert_eq!(fast_plan.shot_groups, 1);
     }
 
@@ -833,7 +900,6 @@ mod tests {
         assert_eq!(groups, 2);
 
         let plan = TrackCameraPlan {
-            camera_clip: clips[0].clone(),
             camera_clips: clips.clone(),
             shots: shots.len(),
             shot_groups: groups,
@@ -847,7 +913,6 @@ mod tests {
         };
         let ev = plan.to_ready_event();
         assert_eq!(ev.status, TrackCameraStatus::Ready);
-        assert_eq!(ev.camera_clip.as_deref(), Some("cam1"));
         assert_eq!(ev.camera_clips, vec!["cam1", "cam2", "cam3"]);
         assert_eq!(ev.shots, Some(3));
         assert_eq!(ev.shot_groups, Some(2));
@@ -858,7 +923,6 @@ mod tests {
         assert_eq!(ev.elapsed_ms, Some(42.3));
 
         let wire = serde_json::to_value(Event::TrackCamera(ev.clone())).unwrap();
-        assert_eq!(wire["cameraClip"], "cam1");
         assert_eq!(
             wire["cameraClips"],
             serde_json::json!(["cam1", "cam2", "cam3"])

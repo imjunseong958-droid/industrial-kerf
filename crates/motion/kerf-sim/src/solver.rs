@@ -8,10 +8,10 @@ use kerf_geom::lie::{Quat, Se3, Twist};
 use kerf_model::Time;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
-/// Scalar ring abstraction shared by primal `f64` simulation ([`step_world`]) and vectorized
-/// forward-mode jet AD ([`crate::director::adjoint_gradients`]) so primal physics and analytical
-/// sensitivities execute the exact same substep code and can never drift.
-pub(crate) trait SimScalar:
+/// The scalar ring the substep code is written over. [`step_world`] runs it on `f64`, its only
+/// implementer; it stays a trait so a jet type can run the very same substep code for
+/// sensitivities without a second copy of the physics.
+trait SimScalar:
     Copy
     + Add<Output = Self>
     + Sub<Output = Self>
@@ -99,7 +99,7 @@ impl SimScalar for f64 {
     }
 }
 
-pub(crate) type Vec3<S = f64> = [S; 3];
+type Vec3<S = f64> = [S; 3];
 
 #[inline]
 fn vec3_from_f64<S: SimScalar>(v: [f64; 3]) -> Vec3<S> {
@@ -153,7 +153,7 @@ fn norm<S: SimScalar>(a: Vec3<S>) -> S {
 /// Generic unit quaternion matching [`kerf_geom::lie::Quat`] bit-for-bit for `S = f64` and
 /// propagating exact smooth derivatives (including Taylor expansions near `theta = 0`) for jet AD.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct QuatS<S> {
+struct QuatS<S> {
     pub w: S,
     pub x: S,
     pub y: S,
@@ -298,10 +298,9 @@ fn inverse_apply_point<S: SimScalar>(trans: Vec3<S>, rot: QuatS<S>, p: Vec3<S>) 
     rot.inverse().rotate_vec(sub(p, trans))
 }
 
-/// Generic working rigid-body state shared between primal `step_world` (`S = f64`) and
-/// differentiable trajectory rollouts (`S = Dual11`). Borrows the collider geometry without
-/// cloning `Arc<TriangleMeshCollider>`.
-pub(crate) struct DynBody<'a, S> {
+/// Generic working rigid-body state of a substep in scalar ring `S` (`f64` in `step_world`).
+/// Borrows the collider geometry without cloning `Arc<TriangleMeshCollider>`.
+struct DynBody<'a, S> {
     pub trans: Vec3<S>,
     pub rot: QuatS<S>,
     pub v: Vec3<S>,
@@ -1358,7 +1357,7 @@ fn box_vs_box_sat<S: SimScalar>(
 /// Reusable scratch buffers for broadphase pair caching and narrowphase contact collection across
 /// all passes of a substep (avoiding 5x redundant SAP sorts and repeated allocations per substep).
 #[derive(Default)]
-pub(crate) struct SubstepScratch {
+struct SubstepScratch {
     finites: Vec<BodyAabb>,
     planes: Vec<usize>,
     cached_min: Vec<[f64; 3]>,
@@ -2065,9 +2064,8 @@ fn apply_contact_projection<S: SimScalar>(
     lambda_n
 }
 
-/// Execute ONE Symplectic + XPBD rigid-body substep in scalar ring `S` (`f64` for primal
-/// simulation, `Dual11` for exact tangent-mode AD).
-pub(crate) fn step_substep<S: SimScalar>(
+/// Execute ONE Symplectic + XPBD rigid-body substep in scalar ring `S` (`f64` in `step_world`).
+fn step_substep<S: SimScalar>(
     gravity: Vec3<S>,
     constraints: &[Constraint],
     bodies: &mut [DynBody<'_, S>],

@@ -5,39 +5,59 @@ use rayon::prelude::*;
 
 const BIG: f32 = 1e12;
 
-/// 1-D squared distance transform of `f` (lower envelope of parabolas).
-fn dt1(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f64]) {
+/// 1-D squared distance transform of `f` (lower envelope of parabolas): `put` is given each `q`
+/// with the least `(q - p)² + f[p]` over every `p`. `v` holds as many as `f`, and `z` one more.
+///
+/// The one kernel of the transforms here and of kerf-engine's proxy scoring. The envelope is
+/// found in f64 whatever `f` is held in; what becomes of each squared distance (kept as it is,
+/// or rounded to f32 between the two passes) is its caller's, and so is what stands for "no
+/// seed": a large finite number, or infinity, which no parabola of the envelope may be.
+pub fn squared_distance_1d<T: Copy + Into<f64>>(
+    f: &[T],
+    v: &mut [usize],
+    z: &mut [f64],
+    mut put: impl FnMut(usize, f64),
+) {
     let n = f.len();
     if n == 0 {
         return;
     }
-    let ff = |q: usize| f[q] as f64 + (q * q) as f64;
+    let at = |q: usize| -> f64 { f[q].into() };
     let mut k = 0usize;
     v[0] = 0;
     z[0] = f64::NEG_INFINITY;
     z[1] = f64::INFINITY;
     for q in 1..n {
-        let mut s = (ff(q) - ff(v[k])) / (2.0 * (q as f64 - v[k] as f64));
-        while s <= z[k] {
-            if k == 0 {
+        let fq = at(q);
+        if !fq.is_finite() {
+            continue;
+        }
+        loop {
+            let vk = v[k];
+            let s = ((fq + (q * q) as f64) - (at(vk) + (vk * vk) as f64))
+                / (2.0 * (q as f64 - vk as f64));
+            if s <= z[k] {
+                if k == 0 {
+                    v[0] = q;
+                    break;
+                }
+                k -= 1;
+            } else {
+                k += 1;
+                v[k] = q;
+                z[k] = s;
+                z[k + 1] = f64::INFINITY;
                 break;
             }
-            k -= 1;
-            s = (ff(q) - ff(v[k])) / (2.0 * (q as f64 - v[k] as f64));
         }
-        k += 1;
-        v[k] = q;
-        z[k] = s;
-        z[k + 1] = f64::INFINITY;
     }
     k = 0;
-    for (q, dq) in d.iter_mut().enumerate().take(n) {
+    for q in 0..n {
         while z[k + 1] < q as f64 {
             k += 1;
         }
-        let p = v[k];
-        let dd = q as f64 - p as f64;
-        *dq = (dd * dd + f[p] as f64) as f32;
+        let d = q as f64 - v[k] as f64;
+        put(q, d * d + at(v[k]));
     }
 }
 
@@ -55,7 +75,7 @@ pub fn distance(seed: &[bool], w: usize, h: usize) -> Vec<f32> {
             let f: Vec<f32> = (0..h).map(|y| g[y * w + x]).collect();
             let mut d = vec![0.0; h];
             let (mut v, mut z) = (vec![0usize; h], vec![0.0f64; h + 1]);
-            dt1(&f, &mut d, &mut v, &mut z);
+            squared_distance_1d(&f, &mut v, &mut z, |y, squared| d[y] = squared as f32);
             d
         })
         .collect();
@@ -68,7 +88,7 @@ pub fn distance(seed: &[bool], w: usize, h: usize) -> Vec<f32> {
     g.par_chunks_mut(w).for_each(|row| {
         let f = row.to_vec();
         let (mut v, mut z) = (vec![0usize; w], vec![0.0f64; w + 1]);
-        dt1(&f, row, &mut v, &mut z);
+        squared_distance_1d(&f, &mut v, &mut z, |x, squared| row[x] = squared as f32);
     });
     g.par_iter_mut().for_each(|v| *v = v.sqrt());
     g

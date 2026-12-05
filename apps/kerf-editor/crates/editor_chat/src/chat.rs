@@ -75,7 +75,7 @@ pub use script::{
 pub use spans::{spans, timecode_position, timecode_seconds, Span};
 pub use turns::{request_before, stamp_tip, work_length, worked_headline, COPIED_HOLD};
 pub use welcome::{recent_conversations, try_asking, WELCOME_COLUMN};
-pub use working::{draft_dot, work_clock, DRAFT_BEAT, FOOTAGE_MOST, FOOTAGE_TILE};
+pub use working::{work_clock, FOOTAGE_MOST, FOOTAGE_TILE};
 
 use cards::CardKeys;
 use menus::Menu;

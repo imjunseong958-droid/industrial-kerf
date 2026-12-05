@@ -2997,6 +2997,384 @@ fn per_pixel_analytical_mip_lod_improves_psnr_on_tilted_plane_and_matches_gpu() 
     );
 }
 
+/// The color the sheet of [`baked_sheet`] is all over, and the lobe its specular picture shines
+/// in: toward a light to the right, above and before the sheet.
+const BAKED_ALBEDO: [u8; 3] = [60, 90, 120];
+const BAKED_GAIN: f64 = 0.8;
+const BAKED_EXPONENT: f64 = 300.0;
+const BAKED_TOWARD_LIGHT: [f64; 3] = [0.2, -0.1, -1.0];
+
+/// What a material says after its picture to name the file's second texture as its baked specular
+/// picture, in a lobe of `exponent` toward the light `[x, y, z]` is the way to, as a world bake
+/// writes it.
+fn baked_extras(exponent: f64, [x, y, z]: [f64; 3]) -> String {
+    let length = (x * x + y * y + z * z).sqrt();
+    format!(
+        ",\"extras\":{{\"specularImage\":{{\"index\":1,\"gain\":{BAKED_GAIN},\"exponent\":{exponent},\"direction_world\":[{},{},{}]}}}}",
+        x / length,
+        y / length,
+        z / length
+    )
+}
+
+/// A sheet as [`Writing::sheet`] has it, two-sided, with two pictures in the file as a world bake
+/// leaves an object: one of `BAKED_ALBEDO` laid over it, and `specular`, which only `extras` (what
+/// the material says after its picture) makes anything of. A third texture has no picture.
+fn baked_sheet(folder: &std::path::Path, name: &str, specular: &[u8], extras: &str) {
+    let mut written = Writing::default();
+    let (points, indices) = written.sheet();
+    let normals = written.floats(3, &[0.0, 0.0, 1.0].repeat(4));
+    let places = written.floats(2, &[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+    let albedo = written.view(&png(8, 8, |_, _| BAKED_ALBEDO));
+    let specular = written.view(specular);
+    written.glb(
+        folder,
+        name,
+        &format!(
+            concat!(
+                "{},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{},\"TEXCOORD_0\":{}}},",
+                "\"indices\":{},\"material\":0}}]}}],",
+                "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}}}},\"doubleSided\":true{}}}],",
+                "\"textures\":[{{\"source\":0,\"sampler\":0}},{{\"source\":1,\"sampler\":0}},{{}}],",
+                "\"samplers\":[{{\"wrapS\":10497,\"wrapT\":10497}}],",
+                "\"images\":[{{\"bufferView\":{},\"mimeType\":\"image/png\"}},{{\"bufferView\":{},\"mimeType\":\"image/png\"}}]",
+            ),
+            SCENE, points, normals, places, indices, extras, albedo, specular
+        ),
+    );
+}
+
+/// A specular picture white on its left half and orange on its right.
+fn baked_halves() -> Vec<u8> {
+    png(8, 8, |x, _| if x < 4 { [255; 3] } else { [255, 128, 0] })
+}
+
+/// The sheet of the file `name` drawn as [`posed`] has it, by the CPU or by the GPU as `accel` says.
+fn baked(
+    folder: &std::path::Path,
+    name: &str,
+    set: &str,
+    more: &str,
+    accel: kerf_compose::Accel,
+) -> Compositor {
+    let mut project = parse_document(
+        &format!(
+            "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip thing gen=mesh@1 at=0f dur=48f\n      set file=\"{name}\" height=0.5 {set}\n{more}"
+        ),
+        Catalog::builtin(),
+    )
+    .unwrap_or_else(|errors| panic!("{errors:?}"))
+    .project;
+    project.resolve_paths(Catalog::builtin(), folder);
+    Compositor::new(
+        &project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            accel,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap_or_else(|error| panic!("{name}: {error}"))
+}
+
+fn srgb_to_linear(byte: u8) -> f64 {
+    let share = f64::from(byte) / 255.0;
+    if share <= 0.04045 {
+        share / 12.92
+    } else {
+        ((share + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(light: f64) -> u8 {
+    let light = light.clamp(0.0, 1.0);
+    let share = if light <= 0.003_130_8 {
+        12.92 * light
+    } else {
+        1.055 * light.powf(1.0 / 2.4) - 0.055
+    };
+    (share * 255.0).round() as u8
+}
+
+/// What the pixel `(x, y)` of the sheet of [`baked_sheet`] is with [`baked_halves`] as its specular
+/// picture, worked out here from what a world bake fitted and nothing of the renderer's:
+/// `shaded + gain * S * max(n.h, 0)^exponent` in linear light, `h` halfway between the way to the
+/// eye and the way to the light. `shaded` is the pixel without the specular picture, and `turned`
+/// says the sheet is turned half round in its own plane, its picture with it.
+fn baked_by_hand(shaded: [u8; 3], (x, y): (u32, u32), turned: bool) -> [u8; 3] {
+    let unit = |way: [f64; 3]| {
+        let length = way.iter().map(|along| along * along).sum::<f64>().sqrt();
+        way.map(|along| along / length)
+    };
+    // The camera at rest sees the plane z = 0 as the frame, 180 pixels down in 40 degrees, from
+    // straight before its middle. The sheet lies in that plane and faces the camera.
+    let back = 90.0 / 20f64.to_radians().tan();
+    let toward_eye = unit([
+        160.0 - (f64::from(x) + 0.5),
+        90.0 - (f64::from(y) + 0.5),
+        -back,
+    ]);
+    let toward_light = unit(BAKED_TOWARD_LIGHT);
+    let halfway = unit([0, 1, 2].map(|axis| toward_eye[axis] + toward_light[axis]));
+    // The sheet faces z = -1, so what its normal has of `halfway` is `-halfway[2]`.
+    let lobe = (-halfway[2]).max(0.0).powf(BAKED_EXPONENT);
+    let specular = if (x < 160) != turned {
+        [255; 3]
+    } else {
+        [255, 128, 0]
+    };
+    [0, 1, 2].map(|channel| {
+        let more = BAKED_GAIN * srgb_to_linear(specular[channel]) * lobe;
+        linear_to_srgb(srgb_to_linear(shaded[channel]) + more)
+    })
+}
+
+#[test]
+fn a_baked_specular_picture_shines_in_its_lobe_over_the_part_lit_or_not() {
+    use kerf_compose::Accel;
+
+    let folder = tempfile::tempdir().expect("a folder");
+    baked_sheet(
+        folder.path(),
+        "shiny.glb",
+        &baked_halves(),
+        &baked_extras(BAKED_EXPONENT, BAKED_TOWARD_LIGHT),
+    );
+    baked_sheet(folder.path(), "matte.glb", &baked_halves(), "");
+    let at = Rate::FPS_24.time_of(3);
+    // The middle of the lobe, two places down its side on either half of the specular picture,
+    // and one well out of it. Each is clear of where two texels of the picture are mixed.
+    let (middle, right, left, outside) = ((209, 65), (190, 100), (140, 75), (90, 125));
+    // Unlit, turned half round in its plane, seen from behind, and lit by a light from the side:
+    // the lobe is where the world's light is whichever way the sheet is turned and whichever
+    // side of it shows, and is added to what the light leaves of the part's color, not dimmed
+    // with it. Turned either way the picture's halves change sides.
+    for (how, set, more, turned) in [
+        ("unlit", "", "", false),
+        ("unlit and turned", "rotation=180", "", true),
+        ("unlit from behind", "rotate_y=180", "", true),
+        ("lit", "unlit=false", SUN, false),
+    ] {
+        let shiny = baked(folder.path(), "shiny.glb", set, more, Accel::Never).frame(at, 1.0);
+        let matte = baked(folder.path(), "matte.glb", set, more, Accel::Never).frame(at, 1.0);
+        for (x, y) in [middle, right, left, outside] {
+            let shaded = pixel(&matte, x, y);
+            let wanted = baked_by_hand(shaded, (x, y), turned);
+            let drawn = pixel(&shiny, x, y);
+            // Two levels for the four places a pixel is the mean of, the picture's own rounding
+            // and, lit, the rounding of `shaded`.
+            assert!(
+                (0..3).all(|channel| drawn[channel].abs_diff(wanted[channel]) <= 2),
+                "{how} at {x},{y}: drawn {drawn:?}, by hand {wanted:?} over {shaded:?}"
+            );
+        }
+        // With nothing said of a specular picture the file is the part's own color, unlit as it
+        // is and dimmed by the light where it is lit: the second picture alone is nothing.
+        let own = pixel(&matte, middle.0, middle.1);
+        if more.is_empty() {
+            assert_eq!(own, BAKED_ALBEDO, "{how}");
+            assert_eq!(pixel(&matte, outside.0, outside.1), BAKED_ALBEDO, "{how}");
+        } else {
+            assert!(
+                own[0] + 10 < BAKED_ALBEDO[0] || own[0] > BAKED_ALBEDO[0] + 10,
+                "{how}: the light leaves the part as it was, {own:?}"
+            );
+        }
+        // And the lobe is something to see: far brighter than the part in its middle, and gone
+        // outside it.
+        let shone = pixel(&shiny, middle.0, middle.1);
+        assert!(
+            shone[0] > own[0].saturating_add(100),
+            "{how}: {shone:?} over {own:?}"
+        );
+        let beside = pixel(&shiny, outside.0, outside.1);
+        let dull = pixel(&matte, outside.0, outside.1);
+        assert!(
+            (0..3).all(|channel| beside[channel].abs_diff(dull[channel]) <= 1),
+            "{how}: {beside:?} outside the lobe, {dull:?} without it"
+        );
+    }
+}
+
+#[test]
+fn a_baked_specular_picture_is_the_same_on_the_gpu_lit_or_not() {
+    use kerf_compose::Accel;
+
+    if kerf_gpu::shared().is_none() {
+        eprintln!("a baked specular picture on the GPU: no GPU here");
+        return;
+    }
+    let folder = tempfile::tempdir().expect("a folder");
+    // A specular picture far finer than the part's own, in small squares, on a sheet tilted
+    // away: it is read at mip levels of its own, which the part's picture is never read at. The
+    // light is where the tilted sheet throws it back at the camera, a little to one side.
+    let squares = png(128, 128, |x, y| {
+        if (x / 2 + y / 2) % 2 == 0 {
+            [255; 3]
+        } else {
+            [255, 128, 0]
+        }
+    });
+    let shiny = baked_extras(40.0, [0.15, -0.985, 0.174]);
+    baked_sheet(folder.path(), "shiny.glb", &squares, &shiny);
+    baked_sheet(folder.path(), "matte.glb", &squares, "");
+    // A smaller sheet of another file with a lobe of its own, tipped the other way before the
+    // first and clear of it: two meshes in depth are drawn as one, their pictures in one atlas
+    // and their lobes side by side. (Where two meet, the CPU and the GPU part them each in its
+    // own way along the line, specular or none, which is not what is looked at here.)
+    let other = baked_extras(12.0, [-0.15, 0.985, -0.174]);
+    baked_sheet(folder.path(), "other.glb", &baked_halves(), &other);
+    let before = "  track V3 video\n    clip other gen=mesh@1 at=0f dur=48f\n      set file=\"other.glb\" height=0.25 rotate_x=40 x=0.1 z=-0.5\n";
+    let at = Rate::FPS_24.time_of(3);
+    // Half a turn more shows the sheet's other side in the same plane, the lobe still on it.
+    for (how, set, more) in [
+        ("unlit", "rotate_x=-50", ""),
+        ("behind", "rotate_x=130", ""),
+        ("lit", "unlit=false rotate_x=-50", SUN),
+        ("two", "rotate_x=-50", before),
+    ] {
+        let gpu = baked(folder.path(), "shiny.glb", set, more, Accel::Always);
+        assert!(gpu.draws_on_gpu(at, 1.0), "{how} went to the CPU");
+        // A frame given up partway goes to the CPU, which would pass for a match.
+        let drawn = gpu
+            .frame_on_gpu(at, 1.0)
+            .unwrap_or_else(|| panic!("{how} gave up on the GPU"));
+        let reference = baked(folder.path(), "shiny.glb", set, more, Accel::Never).frame(at, 1.0);
+        let matte = baked(folder.path(), "matte.glb", set, more, Accel::Never).frame(at, 1.0);
+        let apart = |a: &Frame, b: &Frame| {
+            let (mut sum, mut off, mut most, mut far) = (0u64, 0u64, 0u8, 0u64);
+            let (a_pixels, b_pixels) = (a.rgba.as_chunks::<4>().0, b.rgba.as_chunks::<4>().0);
+            for (a, b) in a_pixels.iter().zip(b_pixels) {
+                let worst = (0..3).map(|k| a[k].abs_diff(b[k])).max().unwrap_or(0);
+                sum += u64::from(worst);
+                off += u64::from(worst > 2);
+                far += u64::from(worst > 24);
+                most = most.max(worst);
+            }
+            let pixels = f64::from(a.width * a.height);
+            (sum as f64 / pixels, off as f64 / pixels, most, far)
+        };
+        // The lobe is over a good part of the sheet, so there is something to hold to.
+        let (_, _, _, shone) = apart(&reference, &matte);
+        assert!(shone > 1500, "{how}: the lobe is over {shone} pixels");
+        // What the scenes in depth hold to (`depth_gpu`), and what the meshes here do.
+        let (mean, off, most, _) = apart(&drawn, &reference);
+        println!(
+            "baked specular, {how:<6} mean {mean:.4}, off by >2 {:.4}%, most {most}",
+            off * 100.0
+        );
+        assert!(
+            mean <= 0.05 && off <= 0.0005 && most <= 4,
+            "{how}: mean {mean:.4}, {:.4}% off by more than 2, at most {most}",
+            off * 100.0
+        );
+    }
+}
+
+#[test]
+fn a_specular_picture_said_wrong_is_no_specular_and_fails_nothing() {
+    use kerf_compose::Accel;
+
+    let folder = tempfile::tempdir().expect("a folder");
+    let at = Rate::FPS_24.time_of(3);
+    baked_sheet(folder.path(), "matte.glb", &baked_halves(), "");
+    let matte = baked(folder.path(), "matte.glb", "", "", Accel::Never).frame(at, 1.0);
+    assert_eq!(pixel(&matte, 209, 65), BAKED_ALBEDO);
+    // What a material says of its specular picture with `wrong` said of `field`, or with nothing
+    // said of it where `wrong` is empty, and the rest said right. `extras` and `specularImage`
+    // are the whole of what holds the lobe, said as something else.
+    let right = [
+        ("index", "1"),
+        ("gain", "0.8"),
+        ("exponent", "200"),
+        ("direction_world", "[0.2,-0.1,-1.0]"),
+    ];
+    let said = |field: &str, wrong: &str| -> String {
+        let lobe: Vec<String> = right
+            .iter()
+            .map(|(name, value)| (name, if *name == field { wrong } else { value }))
+            .filter(|(_, value)| !value.is_empty())
+            .map(|(name, value)| format!("\"{name}\":{value}"))
+            .collect();
+        match field {
+            "extras" => format!(",\"extras\":{wrong}"),
+            "specularImage" => format!(",\"extras\":{{\"specularImage\":{wrong}}}"),
+            _ => format!(",\"extras\":{{\"specularImage\":{{{}}}}}", lobe.join(",")),
+        }
+    };
+    // Texture 9 is one the file has not, and texture 2 one with no picture.
+    let wrong = [
+        ("extras", "3"),
+        ("extras", "[1]"),
+        ("extras", "null"),
+        ("specularImage", "1"),
+        ("specularImage", "\"1\""),
+        ("specularImage", "{}"),
+        ("index", ""),
+        ("index", "9"),
+        ("index", "2"),
+        ("index", "-1"),
+        ("index", "1.5"),
+        ("index", "\"1\""),
+        ("gain", ""),
+        ("gain", "0"),
+        ("gain", "-0.8"),
+        ("gain", "\"0.8\""),
+        ("gain", "null"),
+        ("exponent", ""),
+        ("exponent", "0"),
+        ("exponent", "-200"),
+        ("exponent", "[200]"),
+        ("direction_world", ""),
+        ("direction_world", "[0,0,0]"),
+        ("direction_world", "[0.2,-1.0]"),
+        ("direction_world", "[0.2,-0.1,-1.0,0]"),
+        ("direction_world", "[\"a\",\"b\",\"c\"]"),
+        ("direction_world", "1"),
+    ];
+    // The GPU's picture too, where there is a GPU: its kernel is given the lobe as it was read,
+    // and has none of the CPU's own care for a lobe that sends nothing.
+    let matte_gpu = kerf_gpu::shared().is_some().then(|| {
+        baked(folder.path(), "matte.glb", "", "", Accel::Always)
+            .frame_on_gpu(at, 1.0)
+            .expect("the GPU draws the sheet")
+    });
+    for (row, (field, wrong)) in wrong.iter().enumerate() {
+        let name = format!("wrong{row}.glb");
+        baked_sheet(folder.path(), &name, &baked_halves(), &said(field, wrong));
+        let drawn = baked(folder.path(), &name, "", "", Accel::Never).frame(at, 1.0);
+        let lit = pixel(&drawn, 209, 65);
+        assert!(drawn == matte, "{field} said as `{wrong}`: {lit:?}");
+        if let Some(matte_gpu) = &matte_gpu {
+            let drawn = baked(folder.path(), &name, "", "", Accel::Always)
+                .frame_on_gpu(at, 1.0)
+                .unwrap_or_else(|| panic!("{field} said as `{wrong}` gave up on the GPU"));
+            let most = drawn
+                .rgba
+                .iter()
+                .zip(&matte_gpu.rgba)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max();
+            let lit = pixel(&drawn, 209, 65);
+            assert!(
+                most <= Some(1),
+                "{field} said as `{wrong}` on the GPU: {lit:?}"
+            );
+        }
+    }
+    // A specular picture that is no picture is none either, and the part's own is still read.
+    let all_right = said("", "");
+    baked_sheet(folder.path(), "unread.glb", b"no picture", &all_right);
+    let unread = baked(folder.path(), "unread.glb", "", "", Accel::Never).frame(at, 1.0);
+    assert!(unread == matte, "{:?}", pixel(&unread, 209, 65));
+    // Said right, the same words make the lobe, so each of those above was turned down for
+    // what was wrong in it.
+    baked_sheet(folder.path(), "right.glb", &baked_halves(), &all_right);
+    let shiny = baked(folder.path(), "right.glb", "", "", Accel::Never).frame(at, 1.0);
+    let lit = pixel(&shiny, 209, 65);
+    assert!(lit[0] > 200, "{lit:?}");
+}
+
 #[test]
 fn declarative_handles_and_unlit_override_without_rewriting_glb() {
     use kerf_compose::Accel;
@@ -3226,6 +3604,230 @@ fn declarative_handles_and_unlit_override_without_rewriting_glb() {
         glb_before,
         "glb bytes must remain completely untouched"
     );
+}
+
+/// A sheet 2 across and 1 up hung on two bones at the middle of its foot, `left` with its left
+/// corners and `right` with its right ones, as a `mesh` clip `thing` half a frame tall for two
+/// seconds, with `set` said of it and `more` tracks.
+fn hung_sheet(
+    folder: &std::path::Path,
+    set: &str,
+    more: &str,
+    accel: kerf_compose::Accel,
+) -> Compositor {
+    shared_sheet(folder, set, more, accel, 1.0)
+}
+
+/// `hung_sheet`, with `share` of each right corner hung on `right` and the rest of it on `left`.
+fn shared_sheet(
+    folder: &std::path::Path,
+    set: &str,
+    more: &str,
+    accel: kerf_compose::Accel,
+    share: f32,
+) -> Compositor {
+    let mut file = Writing::default();
+    let (points, indices) = file.sheet();
+    let joints = file.accessor(
+        &[0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+        5121,
+        4,
+        "",
+    );
+    let (whole, shared) = ([1.0, 0.0, 0.0, 0.0], [share, 1.0 - share, 0.0, 0.0]);
+    let weights = file.floats(4, &[whole, shared, shared, whole].concat());
+    file.glb(
+        folder,
+        "hung.glb",
+        &format!(
+            concat!(
+                "\"scene\":0,\"scenes\":[{{\"nodes\":[0,1,2]}}],",
+                "\"nodes\":[{{\"mesh\":0,\"skin\":0}},{{\"name\":\"left\"}},{{\"name\":\"right\"}}],",
+                "\"skins\":[{{\"joints\":[1,2]}}],",
+                "\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"JOINTS_0\":{},\"WEIGHTS_0\":{}}},\"indices\":{}}}]}}]",
+            ),
+            points, joints, weights, indices
+        ),
+    );
+    let mut project = parse_document(
+        &format!(
+            "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip thing gen=mesh@1 at=0f dur=48f\n      set file=\"hung.glb\" height=0.5 {set}\n{more}"
+        ),
+        Catalog::builtin(),
+    )
+    .unwrap_or_else(|errors| panic!("{set}: {errors:?}"))
+    .project;
+    project.resolve_paths(Catalog::builtin(), folder);
+    Compositor::new(
+        &project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            accel,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap_or_else(|error| panic!("{set}: {error}"))
+}
+
+#[test]
+fn keyframed_handles_bend_a_mesh_as_their_blend_held_still_does() {
+    use kerf_compose::Accel;
+
+    let folder = tempfile::tempdir().expect("a folder");
+    let at = |frame: i64| Rate::FPS_24.time_of(frame);
+    let drawn = |set: &str, frame: i64| {
+        hung_sheet(folder.path(), set, "", Accel::Never).frame(at(frame), 1.0)
+    };
+    let held = |handles: &str, frame: i64| drawn(&format!("handles=\"{handles}\""), frame);
+
+    // The right side goes up a fifth of a frame over a second. At each key the mesh is as that
+    // key held still has it, and after the last it stays; halfway it is halfway, to the byte.
+    let lifts = "handles={0f:right:0,0,0 24f:right:0,-0.2,0}";
+    assert!(drawn(lifts, 0) == held("right:0,0,0", 0));
+    assert!(drawn(lifts, 12) == held("right:0,-0.1,0", 12));
+    assert!(drawn(lifts, 24) == held("right:0,-0.2,0", 24));
+    assert!(drawn(lifts, 40) == held("right:0,-0.2,0", 40));
+    // At rest the sheet is 180 across and 90 down about the middle; its right side rises 36.
+    let tops = [0, 12, 24].map(|frame| reach(&drawn(lifts, frame))[1]);
+    assert!(
+        tops.iter()
+            .zip([45, 27, 9])
+            .all(|(top, wanted)| top.abs_diff(wanted) <= 1),
+        "{tops:?}"
+    );
+
+    // A turn, a curve between the keys, and a bone only the second key names: between them the
+    // mesh is the model's blend of the two held still, and that is each bone halfway where the
+    // curve is halfway, the turn too.
+    let (first, second) = ("left:0,0,0", "left:0.05,0,0;right:0,-0.2,0,0,0,40");
+    let turns = format!("handles={{0f:{first}:ease 24f:{second}}}");
+    let halfway = kerf_model::handles::blend_keys(first, second, 0.5).expect("two keys");
+    let bent = drawn(&turns, 12);
+    assert!(bent == held(&halfway, 12), "{halfway}");
+    let by_hand = held("left:0.025,0,0;right:0,-0.1,0,0,0,20", 12);
+    let apart = bent
+        .rgba
+        .iter()
+        .zip(&by_hand.rgba)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max();
+    assert!(
+        apart <= Some(1),
+        "{halfway}: {apart:?} apart from each bone halfway"
+    );
+    assert!(bent != drawn(&turns, 0) && bent != drawn(&turns, 24));
+    // Eased, a quarter of the way in time is less than a quarter of the way there.
+    let early = kerf_model::handles::blend_keys(first, second, 0.15625).expect("two keys");
+    assert!(drawn(&turns, 6) == held(&early, 6), "{early}");
+}
+
+/// A corner hung on two bones goes where the blend of their two motions puts it, each by its
+/// weight. For two bones that turn about one axis through one point that is a turn about it
+/// too: with `w` of the corner on a bone turned by `t` and the rest on one at rest, by the
+/// angle whose half has the tangent `w sin(t/2) / (1 - w + w cos(t/2))`. Two bones more than
+/// half a turn apart are blended the short way round, through the half turn.
+#[test]
+fn a_corner_shared_by_two_bones_turns_by_their_blend_the_short_way_round() {
+    use kerf_compose::Accel;
+
+    let folder = tempfile::tempdir().expect("a folder");
+    let drawn = |share: f32, handles: &str| {
+        let set = format!("handles=\"{handles}\"");
+        shared_sheet(folder.path(), &set, "", Accel::Never, share)
+            .frame(Rate::FPS_24.time_of(0), 1.0)
+    };
+    // Pixels that are plainly another colour: an edge that lands a hair elsewhere is not one.
+    let apart = |a: &Frame, b: &Frame| {
+        let differs =
+            |(a, b): &(&[u8; 4], &[u8; 4])| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 64);
+        let (a, b) = (a.rgba.as_chunks::<4>().0, b.rgba.as_chunks::<4>().0);
+        a.iter().zip(b).filter(differs).count()
+    };
+    for (share, turn) in [
+        (0.25_f32, 170.0_f64),
+        (0.75, 170.0),
+        (0.3, -160.0),
+        (0.6, 150.0),
+    ] {
+        let (w, half) = (f64::from(share), (turn / 2.0).to_radians());
+        let blend = 2.0
+            * (w * half.sin())
+                .atan2(1.0 - w + w * half.cos())
+                .to_degrees();
+        let shared = drawn(share, &format!("right:0,0,0,0,0,{turn}"));
+        let turned = drawn(1.0, &format!("right:0,0,0,0,0,{blend:.5}"));
+        let unshared = drawn(1.0, &format!("right:0,0,0,0,0,{turn}"));
+        let by_weight = drawn(1.0, &format!("right:0,0,0,0,0,{:.5}", w * turn));
+        let (off, others) = (
+            apart(&shared, &turned),
+            [apart(&shared, &unshared), apart(&shared, &by_weight)],
+        );
+        assert!(
+            off <= 8,
+            "{share} of {turn}: {off} pixels off a turn of {blend}"
+        );
+        assert!(
+            others[0] > 150 && others[1] > 30,
+            "{share} of {turn}: {others:?} pixels apart from the whole turn and the weighted one"
+        );
+    }
+    let apart_bones = drawn(0.5, "left:0,0,0,0,0,100;right:0,0,0,0,0,-100");
+    let half_turn = drawn(1.0, "left:0,0,0,0,0,100;right:0,0,0,0,0,180");
+    let no_turn = drawn(1.0, "left:0,0,0,0,0,100;right:0,0,0,0,0,0");
+    let (off, other) = (
+        apart(&apart_bones, &half_turn),
+        apart(&apart_bones, &no_turn),
+    );
+    assert!(
+        off <= 8 && other > 150,
+        "{off} pixels off a half turn, {other} off none"
+    );
+}
+
+#[test]
+fn keyframed_handles_bend_a_mesh_the_same_on_the_gpu() {
+    use kerf_compose::Accel;
+
+    if kerf_gpu::shared().is_none() {
+        eprintln!("keyframed handles on the GPU: no GPU here");
+        return;
+    }
+    let folder = tempfile::tempdir().expect("a folder");
+    let turns = "handles={0f:left:0,0,0:ease 24f:left:0.05,0,0;right:0,-0.2,0,0,0,40}";
+    for (how, set, more) in [
+        ("unlit", turns.to_owned(), ""),
+        ("lit", format!("unlit=false {turns}"), SUN),
+    ] {
+        let mut frames = Vec::new();
+        for frame in [0, 6, 12, 24] {
+            let at = Rate::FPS_24.time_of(frame);
+            let gpu = hung_sheet(folder.path(), &set, more, Accel::Always);
+            assert!(
+                gpu.draws_on_gpu(at, 1.0),
+                "{how} at {frame} went to the CPU"
+            );
+            // A frame given up partway goes to the CPU, which would pass for a match.
+            let drawn = gpu
+                .frame_on_gpu(at, 1.0)
+                .unwrap_or_else(|| panic!("{how} at {frame} gave up on the GPU"));
+            let reference = hung_sheet(folder.path(), &set, more, Accel::Never).frame(at, 1.0);
+            let most = drawn
+                .rgba
+                .iter()
+                .zip(&reference.rgba)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            println!("keyframed handles, {how:<5} frame {frame:>2}: most {most} apart");
+            assert!(most <= 4, "{how} at {frame}: CPU and GPU {most} apart");
+            frames.push(drawn);
+        }
+        // The GPU's own frames bend as the keys go, so it is not one pose that matched.
+        assert!(
+            frames.windows(2).all(|pair| pair[0] != pair[1]),
+            "{how}: the mesh did not move on the GPU"
+        );
+    }
 }
 
 #[test]
@@ -3663,4 +4265,195 @@ fn pass_motion_dynamic_physics_runs_on_gpu_with_cpu_parity_and_zoom() {
         batch_motion.rgba, gpu_zoom.rgba,
         "multi-AOV batched GPU Motion must match solo GPU Motion bit-for-bit"
     );
+}
+
+/// A skinned sheet of three joints, written as `cage.glb` in `folder`. Joints 0 and 1 hang
+/// under a node turned a quarter round z and twice the size; joint 2 (`free`) is under none.
+/// The first corner bound to each joint is where the joint is, so that it goes where the joint
+/// goes whatever turns the joint.
+fn caged(folder: &std::path::Path) -> std::path::PathBuf {
+    let mut w = Writing::default();
+    // The joints at rest in the file's world: 2·Rz(90°) of what each says under `rig`.
+    let pts = w.floats(
+        3,
+        &[
+            -0.2, 0.5, 0.1, // 0: where joint 0 is
+            0.35, 0.5, 0.0, // 1
+            0.0, -0.5, 0.0, // 2: where joint 1 is
+            0.35, -0.5, 0.0, // 3
+            0.6, 0.0, 0.0, // 4: where joint 2 is
+        ],
+    );
+    let nrm = w.floats(3, &[0.0, 0.0, 1.0].repeat(5));
+    let joints = w.accessor(
+        &[0u8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0],
+        5121,
+        4,
+        "",
+    );
+    let weights = w.floats(4, &[1.0, 0.0, 0.0, 0.0].repeat(5));
+    // Each joint's way back from where it is at rest: for those under `rig`, turned back,
+    // halved, and then moved back by what the joint says.
+    let ibm = w.floats(
+        16,
+        &[
+            0.0, -0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, -0.25, -0.1, -0.05,
+            1.0, // joint 0
+            0.0, -0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.25, 0.0, 0.0,
+            1.0, // joint 1
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -0.6, 0.0, 0.0,
+            1.0, // joint 2
+        ],
+    );
+    let idx = w.shorts(&[0, 1, 3, 0, 3, 2, 1, 4, 3]);
+    w.glb(
+        folder,
+        "cage.glb",
+        &format!(
+            concat!(
+                "\"scene\":0,\"scenes\":[{{\"nodes\":[0,1,4]}}],",
+                "\"nodes\":[",
+                "{{\"mesh\":0,\"skin\":0}},",
+                "{{\"name\":\"rig\",\"rotation\":[0,0,0.7071067811865476,0.7071067811865476],\"scale\":[2,2,2],\"children\":[2,3]}},",
+                "{{\"name\":\"handle_0_bottom\",\"translation\":[0.25,0.1,0.05]}},",
+                "{{\"name\":\"handle_1_top\",\"translation\":[-0.25,0.0,0.0]}},",
+                "{{\"name\":\"free\",\"translation\":[0.6,0.0,0.0]}}",
+                "],",
+                "\"skins\":[{{\"joints\":[2,3,4],\"inverseBindMatrices\":{}}}],",
+                "\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{},\"JOINTS_0\":{},\"WEIGHTS_0\":{}}},\"indices\":{}}}]}}]"
+            ),
+            ibm, pts, nrm, joints, weights, idx
+        ),
+    );
+    folder.join("cage.glb")
+}
+
+/// What a `handles=` entry moves is asked for where it is: each joint of a skinned mesh's file
+/// is where the corner bound to it is drawn, however the clip is placed, sized, turned, and
+/// parented, and an entry moves it as far as the answer says one more of `dx`, `dy`, `dz` does.
+#[test]
+fn a_cage_s_handles_are_where_what_hangs_on_them_is_and_go_as_far_as_they_say() {
+    let folder = tempfile::tempdir().expect("tempdir");
+    let file = caged(folder.path());
+    let at = Rate::FPS_24.time_of(3);
+    let of = |parent: &str, set: &str, more: &str| {
+        compositor(
+            &format!(
+                "  track V1 video\n    clip m gen=mesh@1 at=0f dur=24f{parent}\n      set file=\"{}\" height=0.6 {set}\n{more}",
+                file.display()
+            ),
+            Pass::Picture,
+        )
+    };
+    let corners = |compositor: &Compositor| {
+        let world = compositor.in_depth(at);
+        world
+            .clips
+            .iter()
+            .find(|clip| clip.clip == "m")
+            .expect("the mesh is in depth")
+            .corners
+            .clone()
+    };
+    let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|axis| (a[axis] - b[axis]).abs() < 1e-9);
+    // What each entry says, and the text that says it: joint 0 by its number with a turn,
+    // joint 1 by part of its name, joint 2 by its whole name.
+    let said = [
+        [0.07, -0.04, 0.11],
+        [0.02, 0.03, -0.05],
+        [-0.06, 0.05, 0.02],
+    ];
+    let entries =
+        "handles=\"0:0.07,-0.04,0.11,10,20,30 handle_1:0.02,0.03,-0.05;free:-0.06,0.05,0.02\"";
+    let rig = "  track V2 video\n    clip rig gen=null@1 at=0f dur=24f\n      set z=0.8 rotate_y=25 y=0.1\n";
+    let placings = [
+        ("as it is", "", "", ""),
+        (
+            "placed, sized and turned",
+            "",
+            "x=0.2 y=-0.1 z=0.5 scale=1.4 rotation=25 rotate_x=20 rotate_y=-35",
+            "",
+        ),
+        (
+            "under a parent",
+            " parent=rig",
+            "x=0.15 scale=0.8 rotate_x=10",
+            rig,
+        ),
+    ];
+    for (name, parent, set, more) in placings {
+        let rest = of(parent, set, more);
+        let moved = of(parent, &format!("{set} {entries}"), more);
+        let (still, gone) = (rest.mesh_handles("m", at), moved.mesh_handles("m", at));
+        let names: Vec<(usize, &str)> = still
+            .iter()
+            .map(|handle| (handle.index, handle.name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [(0, "handle_0_bottom"), (1, "handle_1_top"), (2, "free")],
+            "{name}"
+        );
+        for (handles, compositor) in [(&still, &rest), (&gone, &moved)] {
+            let drawn = corners(compositor);
+            for handle in handles {
+                assert!(
+                    drawn.iter().any(|corner| near(*corner, handle.world)),
+                    "{name}: joint {} is at {:?}, where no corner of {drawn:?} is",
+                    handle.index,
+                    handle.world
+                );
+            }
+        }
+        for ((before, after), by) in still.iter().zip(&gone).zip(said) {
+            let told = [0, 1, 2].map(|axis| {
+                before.world[axis]
+                    + (0..3)
+                        .map(|way| before.axes[way][axis] * by[way])
+                        .sum::<f64>()
+            });
+            assert!(
+                near(after.world, told),
+                "{name}: joint {} went to {:?}, and was told {told:?}",
+                before.index,
+                after.world
+            );
+            assert_ne!(before.world, after.world, "{name}: joint {}", before.index);
+        }
+    }
+    // A joint under no node of its file's goes as the document says a handle does: `dx` a
+    // frame height right at `scale=1`, `dy` one down, `dz` one away.
+    let free = &of("", "", "").mesh_handles("m", at)[2];
+    let (right, down, away) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    for (way, along) in free.axes.iter().zip([right, down, away]) {
+        assert!(near(*way, along), "{:?}", free.axes);
+    }
+    // Outside the clip, of a mesh that is of no file, of a file with no skin, and of what is
+    // no mesh, there is none.
+    assert!(of("", "", "")
+        .mesh_handles("m", Rate::FPS_24.time_of(24))
+        .is_empty());
+    assert!(of("", "", rig).mesh_handles("rig", at).is_empty());
+    let solid = compositor(
+        &mesh("m", 1, "kind=box width=0.3 height=0.3 length=0.3"),
+        Pass::Picture,
+    );
+    assert!(solid.mesh_handles("m", at).is_empty());
+    let mut bare = Writing::default();
+    let (corners_of, indices) = bare.sheet();
+    bare.glb(
+        folder.path(),
+        "bare.glb",
+        &format!(
+            "\"scene\":0,\"scenes\":[{{\"nodes\":[0]}}],\"nodes\":[{{\"mesh\":0}}],\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{corners_of}}},\"indices\":{indices}}}]}}]"
+        ),
+    );
+    let unskinned = compositor(
+        &format!(
+            "  track V1 video\n    clip m gen=mesh@1 at=0f dur=24f\n      set file=\"{}\" height=0.6\n",
+            folder.path().join("bare.glb").display()
+        ),
+        Pass::Picture,
+    );
+    assert!(unskinned.mesh_handles("m", at).is_empty());
 }

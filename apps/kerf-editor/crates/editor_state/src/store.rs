@@ -478,7 +478,6 @@ pub struct Fit3dState {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TrackCameraState {
     pub running: bool,
-    pub camera_clip: Option<String>,
     /// All emitted shot camera clip ids in chronological order.
     pub camera_clips: Vec<String>,
     pub regime: Option<String>,
@@ -489,6 +488,17 @@ pub struct TrackCameraState {
     /// Distinct visual-location `shot_group` count across emitted shots.
     pub shot_groups: Option<usize>,
     pub message: Option<String>,
+}
+
+/// The cage of a skinned mesh clip as the bridge last answered (`mesh_handles` events): the
+/// question it answers (the clip, the document's revision, the moment in seconds), and each
+/// joint the clip's `handles` move, where it is then.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CageState {
+    pub clip: String,
+    pub revision: Option<u64>,
+    pub at: f64,
+    pub handles: Vec<event::MeshHandle>,
 }
 
 /// Live Neural Viewport preview state (`neural_preview` events).
@@ -696,6 +706,9 @@ pub struct EditorState {
     pub fit_3d: Fit3dState,
     /// Interactive zero-model visual odometry camera tracking state (`track_camera` events).
     pub track_camera: TrackCameraState,
+    /// The cage last answered, whichever clip, revision and moment it is of: the stage
+    /// draws it only while it is of what the stage shows.
+    pub cage: Option<CageState>,
     pub renders: Vec<RenderJob>,
     pub makings: BTreeMap<String, Making>,
     pub notices: Vec<Notice>,
@@ -906,6 +919,7 @@ impl EditorState {
                     self.neural.status = "off".to_owned();
                     self.fit_3d.running = false;
                     self.track_camera.running = false;
+                    self.cage = None;
                 }
                 Change::Connection
             }
@@ -1172,6 +1186,20 @@ impl EditorState {
                 Change::Preview
             }
             Event::PickedClip { .. } => Change::Other,
+            Event::MeshHandles {
+                clip,
+                at,
+                revision,
+                handles,
+            } => {
+                self.cage = Some(CageState {
+                    clip: clip.clone(),
+                    revision: *revision,
+                    at: *at,
+                    handles: handles.clone(),
+                });
+                Change::Other
+            }
             Event::Fit3d(fit) => {
                 use kerf_bridge::event::Fit3dStatus;
                 self.fit_3d.running = fit.status == Fit3dStatus::Running;
@@ -1202,13 +1230,6 @@ impl EditorState {
                 self.track_camera.running = tc.status == TrackCameraStatus::Running;
                 if !tc.camera_clips.is_empty() {
                     self.track_camera.camera_clips = tc.camera_clips.clone();
-                    self.track_camera.camera_clip = tc
-                        .camera_clip
-                        .clone()
-                        .or_else(|| tc.camera_clips.first().cloned());
-                } else if let Some(ref clip) = tc.camera_clip {
-                    self.track_camera.camera_clip = Some(clip.clone());
-                    self.track_camera.camera_clips = vec![clip.clone()];
                 }
                 if tc.regime.is_some() {
                     self.track_camera.regime = tc.regime.clone();
@@ -1236,11 +1257,7 @@ impl EditorState {
                 self.track_camera.message = tc.message.clone();
                 match tc.status {
                     TrackCameraStatus::Ready => {
-                        let id = tc
-                            .camera_clip
-                            .as_deref()
-                            .or_else(|| tc.camera_clips.first().map(String::as_str))
-                            .unwrap_or("cam1");
+                        let id = tc.camera_clips.first().map_or("cam1", String::as_str);
                         let regime = tc.regime.as_deref().unwrap_or("tracked");
                         let shot_count = tc.shots.unwrap_or(tc.camera_clips.len());
                         let target = if shot_count > 1 {

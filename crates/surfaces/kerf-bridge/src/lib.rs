@@ -530,6 +530,19 @@ impl Bridge {
                 );
                 true
             }
+            Command::MeshHandles { clip, at, revision } => {
+                if !at.is_finite() || at < 0.0 {
+                    return false;
+                }
+                viewer::three_d::spawn_mesh_handles(
+                    self.shared.clone(),
+                    self.events_tx.clone(),
+                    clip,
+                    at,
+                    revision,
+                );
+                true
+            }
             Command::Abort => self.shared.agent.try_stop(),
             Command::EffectPreviews(request) => {
                 let generation = self.shared.effect_previews.fetch_add(1, Ordering::SeqCst) + 1;

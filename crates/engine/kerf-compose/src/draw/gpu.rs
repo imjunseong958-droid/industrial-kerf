@@ -95,7 +95,7 @@ struct GpuReady {
     opaque: bool,
 }
 
-/// Shared GPU 3D scene and lock-free 16×16 tile-binned mesh cache across simultaneous AI-render
+/// Shared GPU 3D scene and lock-free tile-binned mesh cache across simultaneous AI-render
 /// AOV passes rendered inside a single [`GpuFrame`] (`Compositor::draw_passes`).
 ///
 /// Invariant: every `BinnedMeshes` entry is keyed by `(ordered clip_ids, motion_step_flicks)` and
@@ -2141,7 +2141,7 @@ impl Drawing {
         }
     }
 
-    /// Rasterize one or more GPU-rasterizable 3D meshes in a single lock-free 16×16 tile-binned
+    /// Rasterize one or more GPU-rasterizable 3D meshes in a single lock-free tile-binned
     /// 2×2 MSAA compute pass for the active `self.pass` (`Picture`, `Ids`, `Depth`, `Relative`,
     /// `Normals`, `Clay`, or `Motion`).
     #[expect(
@@ -2239,7 +2239,7 @@ impl Drawing {
                         &packed.tris,
                         packed.stride,
                         size,
-                        packed.max_nodes,
+                        (packed.tile_shift, packed.max_nodes),
                         packed.textures.as_ref().map(|t| (t.words(), t.cache_key())),
                         &packed.part_materials,
                     )?)
@@ -2520,7 +2520,7 @@ impl Drawing {
     /// Clips in depth that cross, each cut where it meets another, over `canvas`.
     ///
     /// - Opaque normal-blended GPU-rasterizable 3D meshes in a crossing run collapse into ONE
-    ///   lock-free 16×16 tile-binned 2×2 MSAA GPU raster pass (`raster_lit` / `raster_guide`),
+    ///   lock-free tile-binned 2×2 MSAA GPU raster pass (`raster_lit` / `raster_guide`),
     ///   avoiding CPU rasterization and G-buffer upload while handling multi-mesh silhouettes at
     ///   subsample resolution.
     /// - Textured/vertex-colored glTF meshes in `Pass::Picture` pack into occlusion-exact G-buffer

@@ -614,8 +614,6 @@ pub mod motion {
     pub const REEL_PROGRAM_WAIT: Duration = ms(1500);
     /// How long Copy says Copied.
     pub const COPIED_HOLD: Duration = ms(1500);
-    /// The drafting dots' beat: each in turn, before Kerf has said anything.
-    pub const DRAFT_BEAT: Duration = ms(320);
     /// The conversation while what a proposal changed is watched.
     pub const CHAT_BEHIND: f32 = 0.28;
     /// How far a footage tile rises as it pops in.
@@ -1028,4 +1026,7 @@ pub mod over_picture {
     pub fn overlap() -> Rgba {
         rgba(0xec5d6152)
     }
+    /// A cage handle's dot over a skinned mesh, across, in points: as it lies, and in hand.
+    pub const CAGE_DOT: f32 = 8.0;
+    pub const CAGE_DOT_HELD: f32 = 10.0;
 }
