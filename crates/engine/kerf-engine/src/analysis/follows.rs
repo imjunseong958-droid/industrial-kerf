@@ -85,11 +85,19 @@ impl Following {
     /// The guide `sequence` (the first when `None`) of `project` draws. Media is read from
     /// where the project's paths say, so resolve them first.
     pub fn new(project: &Project, sequence: Option<&str>) -> Result<Self> {
+        Self::new_with_catalog(project, Catalog::bundled(), sequence)
+    }
+
+    pub fn new_with_catalog(
+        project: &Project,
+        catalog: &Catalog,
+        sequence: Option<&str>,
+    ) -> Result<Self> {
         let target = crate::program::program_sequence(project, sequence)?;
         let drawing = |pass: Pass| -> Result<Compositor> {
             Ok(Compositor::new(
                 project,
-                Catalog::builtin(),
+                catalog,
                 &ComposeOptions {
                     sequence: Some(target.id.to_string()),
                     pass,
@@ -210,7 +218,18 @@ pub fn follows(
     take: &Path,
     rate: u32,
 ) -> Result<Followed> {
-    let mut following = Following::new(project, sequence)?;
+    follows_with_catalog(project, Catalog::bundled(), sequence, take, rate)
+}
+
+/// [`follows`] using an explicit project-scoped `catalog`.
+pub fn follows_with_catalog(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: Option<&str>,
+    take: &Path,
+    rate: u32,
+) -> Result<Followed> {
+    let mut following = Following::new_with_catalog(project, catalog, sequence)?;
     let ends = crate::program::program_sequence(project, sequence)?.duration();
     let size = following.size();
     crate::media::index::small_grey_frames(take, rate.max(1), size, |seconds, grey| {

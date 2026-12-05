@@ -45,6 +45,7 @@ pub(crate) struct Fit {
 pub(crate) struct Seen<'a> {
     /// The project with its media where they are.
     pub project: &'a Project,
+    pub catalog: &'a Catalog,
     pub sequence: usize,
     pub clip: &'a str,
     /// How much of the sequence's size is drawn.
@@ -112,7 +113,7 @@ impl Seen<'_> {
         let sequence = project.sequences.get(self.sequence)?;
         Compositor::new(
             project,
-            Catalog::builtin(),
+            self.catalog,
             &ComposeOptions {
                 sequence: Some(sequence.id.to_string()),
                 ..ComposeOptions::default()
@@ -314,7 +315,12 @@ pub(crate) fn fit(
 
 /// Where the origin of a mesh clip's file is in its sequence, as a camera's place is said,
 /// and how many frame heights one of the file's units is.
-fn file_in_sequence(project: &Project, sequence: usize, clip: &str) -> Option<([f64; 3], f64)> {
+fn file_in_sequence(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: usize,
+    clip: &str,
+) -> Option<([f64; 3], f64)> {
     let planned = project.sequences.get(sequence)?;
     let start = planned
         .tracks
@@ -324,7 +330,7 @@ fn file_in_sequence(project: &Project, sequence: usize, clip: &str) -> Option<([
         .start;
     let compositor = Compositor::new(
         project,
-        Catalog::builtin(),
+        catalog,
         &ComposeOptions {
             sequence: Some(planned.id.to_string()),
             ..ComposeOptions::default()
@@ -366,6 +372,7 @@ fn clip_of<'a>(project: &'a mut Project, sequence: usize, id: &str) -> Option<&'
 /// two origins are one place.
 pub(crate) fn beside(
     project: &Project,
+    catalog: &Catalog,
     sequence: usize,
     clip: &str,
     other: &str,
@@ -391,7 +398,7 @@ pub(crate) fn beside(
         }
     }
     let wanted = |project: &Project, id: &str| {
-        file_in_sequence(project, sequence, id)
+        file_in_sequence(project, catalog, sequence, id)
             .ok_or(format!("`{id}`: it is no `gen=mesh@1` clip with a `file`"))
     };
     let (to, unit) = wanted(&project, other)?;

@@ -72,11 +72,20 @@ fn failed(tx: &Outbox, command: CommandName, clip: &str, of: Of, why: String) {
 fn opened(
     shared: &Shared,
     client: &kerf_runtime::RuntimeClient,
-) -> Result<(u64, kerf_model::Project), String> {
+) -> Result<
+    (
+        u64,
+        kerf_model::Project,
+        std::sync::Arc<kerf_model::Catalog>,
+    ),
+    String,
+> {
+    let catalog = shared.catalog.refresh_or_current();
     let (revision, text) = client.get_document(false).map_err(|error| error.message)?;
-    let mut project = kerf_runtime::parse_document(&text).map_err(|error| error.message)?;
-    kerf_runtime::resolve_media_paths(&mut project, &shared.directory);
-    Ok((revision, project))
+    let mut project = kerf_runtime::parse_document_with_catalog(&text, &catalog)
+        .map_err(|error| error.message)?;
+    kerf_runtime::resolve_media_paths_with_catalog(&mut project, &catalog, &shared.directory);
+    Ok((revision, project, catalog))
 }
 
 /// Answer `shot_picture`: the picture to point on, as a file the editor reads.
@@ -89,13 +98,13 @@ pub(crate) fn picture(
 ) {
     let (shared, client, tx) = (shared.clone(), client.clone(), tx.clone());
     shared.workers.clone().spawn("bridge:picture", move || {
-        let drawn = opened(&shared, &client).and_then(|(revision, project)| {
+        let drawn = opened(&shared, &client).and_then(|(revision, project, catalog)| {
             let frame = {
                 // The bridge was let go: nobody is left to point on a picture.
                 let Some(_drawing) = shared.drawers.begin() else {
                     return Ok(None);
                 };
-                kerf_shots::tracks::picture(&project, &clip, of.what())?
+                kerf_shots::tracks::picture_with_catalog(&project, &catalog, &clip, of.what())?
             };
             let path = std::env::temp_dir().join(format!(
                 "kerf-shot-picture-{}-{}.png",
@@ -136,15 +145,17 @@ pub(crate) fn follow(
             points,
             outside,
         } = asked;
-        let done = opened(&shared, &client).and_then(|(revision, project)| {
+        let done = opened(&shared, &client).and_then(|(revision, project, catalog)| {
             // A frame at a time: the frames not begun when the bridge is let go are left.
             let drawing = || shared.drawers.begin();
             let read = match (of, points.as_slice()) {
-                (Of::Moves, [point]) => kerf_shots::tracks::moves(&project, &clip, *point, drawing),
+                (Of::Moves, [point]) => kerf_shots::tracks::moves_with_catalog(
+                    &project, &catalog, &clip, *point, drawing,
+                ),
                 (Of::Moves, _) => Err("a clip follows one point".into()),
-                (Of::Matte, inside) => {
-                    kerf_shots::tracks::matte(&project, &clip, inside, &outside, drawing)
-                }
+                (Of::Matte, inside) => kerf_shots::tracks::matte_with_catalog(
+                    &project, &catalog, &clip, inside, &outside, drawing,
+                ),
             }?;
             // Followed part of its way for a bridge let go meanwhile: no edit is made of that.
             let Some(read) = read else {

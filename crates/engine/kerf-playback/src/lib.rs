@@ -27,8 +27,8 @@ pub use drawn::{drawing_settled, Drawers, OnFrame};
 pub use loudness::LEVEL_FLOOR_DB;
 
 pub use timeline::{
-    preview_plan, preview_plan_for, CaptionCue, ClipKind, PlaybackClip, PlaybackSource,
-    PlaybackTimeline, ResolvedClip,
+    preview_plan, preview_plan_for, preview_plan_for_with_catalog, CaptionCue, ClipKind,
+    PlaybackClip, PlaybackSource, PlaybackTimeline, ResolvedClip,
 };
 
 use audio::{AudioRuntime, LevelTap};
@@ -178,6 +178,7 @@ pub enum PlaybackEvent {
 enum WorkerCommand {
     Open {
         project: Box<kerf_model::Project>,
+        catalog: Option<Arc<kerf_model::Catalog>>,
         request_id: u64,
     },
     Play,
@@ -244,10 +245,28 @@ pub struct PlaybackHandle {
 impl PlaybackHandle {
     /// Replace the project without touching the editor's canonical runtime.
     pub fn open(&self, project: kerf_model::Project) -> Result<(), PlaybackError> {
+        self.open_impl(project, None)
+    }
+
+    /// Replace the project and its project-scoped catalog without touching the canonical runtime.
+    pub fn open_with_catalog(
+        &self,
+        project: kerf_model::Project,
+        catalog: Arc<kerf_model::Catalog>,
+    ) -> Result<(), PlaybackError> {
+        self.open_impl(project, Some(catalog))
+    }
+
+    fn open_impl(
+        &self,
+        project: kerf_model::Project,
+        catalog: Option<Arc<kerf_model::Catalog>>,
+    ) -> Result<(), PlaybackError> {
         let mut control = self.lock_control();
         let request_id = control.allocate_request_id();
         let result = self.send(WorkerCommand::Open {
             project: Box::new(project),
+            catalog,
             request_id,
         });
         if result.is_ok() {
@@ -369,8 +388,12 @@ impl PlaybackSession {
         project: kerf_model::Project,
         config: PlaybackConfig,
     ) -> Result<Self, PlaybackError> {
-        let timeline =
-            PlaybackTimeline::from_project_sequence(&project, config.sequence.as_deref())?;
+        let catalog = config.resolved_catalog();
+        let timeline = PlaybackTimeline::from_project_sequence_with_catalog(
+            &project,
+            &catalog,
+            config.sequence.as_deref(),
+        )?;
         let (command_tx, command_rx) = mpsc::sync_channel(COMMAND_QUEUE_CAPACITY);
         let event_queue_capacity = config.event_queue_capacity.max(8);
         let (event_tx, event_rx) = mpsc::sync_channel::<QueuedEvent>(event_queue_capacity);
@@ -382,8 +405,9 @@ impl PlaybackSession {
                 .epoch,
         );
         let drawn = if config.composited || config.pass != kerf_model::Pass::Picture {
-            Some(Drawn::open(
+            Some(Drawn::open_with_catalog(
                 &project,
+                &catalog,
                 config.sequence.as_deref(),
                 config.frame_size(),
                 config.pass,
@@ -550,6 +574,8 @@ pub struct PlaybackConfig {
     /// What lets the compositor's frames begin, for whoever opened the session to close
     /// before the process exits. Its own unless one is given.
     pub drawers: Drawers,
+    /// Project-scoped catalog (with project-local looks) used to expand and draw this session.
+    pub catalog: Option<Arc<kerf_model::Catalog>>,
 }
 
 impl Default for PlaybackConfig {
@@ -564,7 +590,16 @@ impl Default for PlaybackConfig {
             pass: kerf_model::Pass::Picture,
             sequence: None,
             drawers: Drawers::default(),
+            catalog: None,
         }
+    }
+}
+
+impl PlaybackConfig {
+    fn resolved_catalog(&self) -> Arc<kerf_model::Catalog> {
+        self.catalog
+            .clone()
+            .unwrap_or_else(kerf_model::Catalog::bundled_arc)
     }
 }
 
@@ -612,6 +647,12 @@ impl PlaybackConfig {
     /// session of an owner that closes them all at once.
     pub fn with_drawers(mut self, drawers: Drawers) -> Self {
         self.drawers = drawers;
+        self
+    }
+
+    /// Use an explicit project-scoped [`Catalog`] for look expansion and effect lookup.
+    pub fn with_catalog(mut self, catalog: Arc<kerf_model::Catalog>) -> Self {
+        self.catalog = Some(catalog);
         self
     }
 
@@ -775,54 +816,63 @@ impl Worker {
         match command {
             WorkerCommand::Open {
                 project,
+                catalog,
                 request_id,
-            } => match PlaybackTimeline::from_project_sequence(
-                &project,
-                self.config.sequence.as_deref(),
-            ) {
-                Ok(timeline) => {
-                    self.accept_open(request_id);
-                    self.stop_decoder();
-                    if self.drawn.is_some() {
-                        self.drawn = None;
-                        let size = self.config.frame_size();
-                        let drawers = &self.config.drawers;
-                        let pass = self.config.pass;
-                        let seq = self.config.sequence.as_deref();
-                        match Drawn::open(
-                            &project,
-                            seq,
-                            size,
-                            pass,
-                            Arc::clone(&self.epoch),
-                            drawers,
-                        ) {
-                            Ok(drawn) => self.drawn = Some(drawn),
-                            Err(error) => self.emit(PlaybackEvent::Error(error)),
+            } => {
+                if let Some(catalog) = catalog {
+                    self.config.catalog = Some(catalog);
+                }
+                let active_catalog = self.config.resolved_catalog();
+                match PlaybackTimeline::from_project_sequence_with_catalog(
+                    &project,
+                    &active_catalog,
+                    self.config.sequence.as_deref(),
+                ) {
+                    Ok(timeline) => {
+                        self.accept_open(request_id);
+                        self.stop_decoder();
+                        if self.drawn.is_some() {
+                            self.drawn = None;
+                            let size = self.config.frame_size();
+                            let drawers = &self.config.drawers;
+                            let pass = self.config.pass;
+                            let seq = self.config.sequence.as_deref();
+                            match Drawn::open_with_catalog(
+                                &project,
+                                &active_catalog,
+                                seq,
+                                size,
+                                pass,
+                                Arc::clone(&self.epoch),
+                                drawers,
+                            ) {
+                                Ok(drawn) => self.drawn = Some(drawn),
+                                Err(error) => self.emit(PlaybackEvent::Error(error)),
+                            }
+                            self.reset_drawn();
                         }
-                        self.reset_drawn();
+                        self.timeline = timeline.clone();
+                        self.audio.open(timeline);
+                        self.dropped = 0;
+                        self.gap_shown = None;
+                        self.position = 0.0;
+                        self.decode_cursor = 0.0;
+                        self.decode_queue.clear();
+                        self.preview_requested = true;
+                        self.set_state(PlaybackState::Ready);
+                        self.emit(PlaybackEvent::Opened {
+                            duration: self.timeline.duration,
+                            width: self.timeline.width,
+                            height: self.timeline.height,
+                        });
+                        self.emit_clock(true);
                     }
-                    self.timeline = timeline.clone();
-                    self.audio.open(timeline);
-                    self.dropped = 0;
-                    self.gap_shown = None;
-                    self.position = 0.0;
-                    self.decode_cursor = 0.0;
-                    self.decode_queue.clear();
-                    self.preview_requested = true;
-                    self.set_state(PlaybackState::Ready);
-                    self.emit(PlaybackEvent::Opened {
-                        duration: self.timeline.duration,
-                        width: self.timeline.width,
-                        height: self.timeline.height,
-                    });
-                    self.emit_clock(true);
+                    Err(error) => {
+                        self.accept_open(request_id);
+                        self.emit(PlaybackEvent::Error(error));
+                    }
                 }
-                Err(error) => {
-                    self.accept_open(request_id);
-                    self.emit(PlaybackEvent::Error(error));
-                }
-            },
+            }
             WorkerCommand::Play => self.start_playing(),
             WorkerCommand::Pause => self.pause_playing(),
             WorkerCommand::SeekWake => {

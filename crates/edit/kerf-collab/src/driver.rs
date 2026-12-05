@@ -25,11 +25,19 @@ pub fn run_merge_driver(args: &[String]) -> i32 {
         .first()
         .cloned()
         .unwrap_or_else(|| "project.kerf".into());
-    if let Err(message) = install_looks(&path) {
-        eprintln!("kerf: {path}: the project's looks are not loaded: {message}");
-    }
-    let catalog = Catalog::builtin();
-    match merge_files(Path::new(base), Path::new(ours), Path::new(theirs), catalog) {
+    let catalog = match load_catalog(&path) {
+        Ok(catalog) => catalog,
+        Err(message) => {
+            eprintln!("kerf: {path}: the project's looks are not loaded: {message}");
+            Catalog::bundled_arc()
+        }
+    };
+    match merge_files(
+        Path::new(base),
+        Path::new(ours),
+        Path::new(theirs),
+        &catalog,
+    ) {
         Ok(report) => {
             for conflict in &report.conflicts {
                 eprintln!(
@@ -64,9 +72,9 @@ pub fn run_merge_driver(args: &[String]) -> i32 {
     }
 }
 
-/// Install the looks of the project `path` belongs to: its looks folder in
-/// the work tree, then those only the branch being merged has.
-fn install_looks(path: &str) -> Result<(), String> {
+/// Load a scoped catalog containing the looks of the project `path` belongs to: its looks folder
+/// in the work tree, then those only the branch being merged has.
+fn load_catalog(path: &str) -> Result<std::sync::Arc<Catalog>, String> {
     let project = Path::new(path).parent().unwrap_or(Path::new(""));
     let folder = look::project_looks(project);
     let mut looks = look::read_dir(&folder)?;
@@ -79,10 +87,7 @@ fn install_looks(path: &str) -> Result<(), String> {
             looks.push(look);
         }
     }
-    if looks.is_empty() {
-        return Ok(());
-    }
-    Catalog::install_looks(looks)
+    Catalog::with_looks(looks)
 }
 
 /// The looks in `folder` on the branch being merged in.

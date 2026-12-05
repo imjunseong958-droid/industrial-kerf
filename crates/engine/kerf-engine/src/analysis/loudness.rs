@@ -156,14 +156,16 @@ pub fn measure_program_with_progress(
     if cancellation.is_cancelled() {
         return Err(EngineError::Cancelled);
     }
-    let heard = crate::render::ramps::with_sound(project, cancellation);
+    let catalog = kerf_model::look::load_project_catalog(dir)
+        .unwrap_or_else(|_| kerf_model::Catalog::bundled_arc());
+    let heard = crate::render::ramps::with_sound_with_catalog(project, &catalog, cancellation);
     // A cancel during a nested mix leaves that sound out: what is kept for that is not the answer.
     if cancellation.is_cancelled() {
         return Err(EngineError::Cancelled);
     }
     let compiled = compile_program(
         &heard,
-        kerf_model::Catalog::builtin(),
+        &catalog,
         &ProgramOptions {
             sequence: sequence.map(str::to_owned),
             ..ProgramOptions::default()

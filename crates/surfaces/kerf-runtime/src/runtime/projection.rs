@@ -2,10 +2,7 @@
 //! it, checking it against the state, repairing it, importing an edit made
 //! outside Kerf, and the git operations that change it.
 
-use super::{
-    digest, refresh_looks, truncate_after_checkpoint, validate_request_identity, JournalEvent,
-    Runtime,
-};
+use super::{digest, truncate_after_checkpoint, validate_request_identity, JournalEvent, Runtime};
 use crate::kernel;
 use crate::store::{
     inspect_projection, projection_digest, truncate_journal, write_bytes_atomic, Change,
@@ -23,7 +20,9 @@ impl Runtime {
             self.projection_status = ProjectionStatus::Current;
             return;
         }
-        self.projection_status = inspect_projection(&self.project_path, &self.state.project);
+        let catalog = self.catalog();
+        self.projection_status =
+            inspect_projection(&self.project_path, &self.state.project, &catalog);
         if self.projection_status == ProjectionStatus::Current {
             self.projection_digest = digest;
         }
@@ -31,9 +30,10 @@ impl Runtime {
 
     /// Write the canonical document.
     pub(super) fn materialize_project(&self) -> Result<(), RuntimeError> {
+        let catalog = self.catalog();
         write_bytes_atomic(
             &self.project_path,
-            kernel::print(&self.state.project).as_bytes(),
+            kernel::print(&self.state.project, &catalog).as_bytes(),
         )
     }
 
@@ -58,8 +58,9 @@ impl Runtime {
                 "project.kerf is required for an explicit projection import",
             ));
         }
+        let catalog = self.catalog();
         let text = fs::read_to_string(&self.project_path).map_err(io_error)?;
-        let project = kernel::parse(&text)?;
+        let project = kernel::parse(&text, &catalog)?;
         let project_changed = project != self.state.project;
         let revision = if project_changed {
             self.state.revision + 1
@@ -81,15 +82,15 @@ impl Runtime {
             // also a repair request in this case.
             write_bytes_atomic(
                 &self.project_path,
-                kernel::print(&candidate.project).as_bytes(),
+                kernel::print(&candidate.project, &catalog).as_bytes(),
             )?;
             self.projection_status = ProjectionStatus::Current;
             self.projection_digest = projection_digest(&self.project_path).ok();
         }
         let change = Change {
             script: None,
-            document: Some(kernel::print(&candidate.project)),
-            digest: digest(&candidate.project),
+            document: Some(kernel::print(&candidate.project, &catalog)),
+            digest: digest(&candidate.project, &catalog),
         };
         self.commit_projection_import(
             candidate,
@@ -142,7 +143,7 @@ impl Runtime {
         // What git left decides, not what git reports: after a crash between
         // a merge and its journal record, a retry merges nothing while this
         // runtime is still behind.
-        let project = match self.read_projection(&directory) {
+        let project = match self.read_projection() {
             Ok(project) => project,
             Err(error) => {
                 if let Some(undo) = undo {
@@ -154,7 +155,7 @@ impl Runtime {
                             kerf_collab::git::undo_switch(&directory, &previous)
                         }
                     };
-                    refresh_looks(&directory);
+                    self.refresh_looks();
                     if undone.is_ok() {
                         self.refresh_projection_status();
                     }
@@ -184,10 +185,11 @@ impl Runtime {
         candidate.future.clear();
         candidate.proposals.clear();
         let operation = candidate.record_operation(receipt, fingerprint);
+        let catalog = self.catalog();
         let change = Change {
             script: None,
-            document: Some(kernel::print(&candidate.project)),
-            digest: digest(&candidate.project),
+            document: Some(kernel::print(&candidate.project, &catalog)),
+            digest: digest(&candidate.project, &catalog),
         };
         self.commit_projection_import(
             candidate,
@@ -210,16 +212,18 @@ impl Runtime {
     }
 
     /// `project.kerf` as it is on disk, read with the looks now beside it.
-    fn read_projection(&self, directory: &Path) -> Result<Project, RuntimeError> {
-        refresh_looks(directory);
+    fn read_projection(&self) -> Result<Project, RuntimeError> {
+        self.refresh_looks();
+        let catalog = self.catalog();
         let text = fs::read_to_string(&self.project_path).map_err(io_error)?;
-        kernel::parse(&text)
+        kernel::parse(&text, &catalog)
     }
 
     /// How the project differs from its last commit, for a commit message.
     fn uncommitted_changes(&self, directory: &Path) -> Vec<String> {
+        let catalog = self.catalog();
         match kerf_collab::git::committed_document(directory)
-            .and_then(|text| kernel::parse(&text).ok())
+            .and_then(|text| kernel::parse(&text, &catalog).ok())
         {
             Some(committed) => kerf_collab::summarize(&committed, &self.state.project),
             None => vec![format!("Create {}", self.state.project.name)],

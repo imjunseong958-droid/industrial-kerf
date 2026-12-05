@@ -3,14 +3,15 @@
 
 use super::tools::PreviewInput;
 use super::{
-    cannot_said, catalog, inline_image, no_model_said, program, program_position,
+    cannot_said, inline_image, no_model_said, program, program_position,
     resolve_project_source_path,
 };
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
 use kerf_compose::{ComposeOptions, Compositor, Pass};
 use kerf_engine::recipe::model::{Generation, Generator as _};
 use kerf_engine::render::still::{
-    extract_anchor_frame, write_guide_mp4, write_multipass_bundle, write_png, MultipassBundleSpec,
+    extract_anchor_frame, write_guide_mp4_with_catalog, write_multipass_bundle_with_catalog,
+    write_png, MultipassBundleSpec,
 };
 use kerf_engine::CancellationToken;
 use kerf_generate::api::{GenerateRequest, REQUEST_VERSION};
@@ -177,9 +178,13 @@ impl KerfMcpRouter {
         proposal: Option<&str>,
         pv: &PreviewInput,
     ) -> Result<Value, McpError> {
+        let catalog = self.catalog();
         let (revision, project) = self.project_at(proposal)?;
         let mut resolved = project.clone();
-        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
+        if let Ok(expanded) = kerf_model::look::expand(&resolved, &catalog) {
+            resolved = expanded;
+        }
         let seq = program(&resolved, sequence)?;
         let seq_id = seq.id.as_str();
         let preview = self.run_neural_preview(&resolved, seq, pv)?;
@@ -341,8 +346,10 @@ impl KerfMcpRouter {
             if !still {
                 pass_list.push(("motion", Pass::Motion));
             }
-            let rep = write_multipass_bundle(
+            let catalog = self.catalog();
+            let rep = write_multipass_bundle_with_catalog(
                 resolved,
+                &catalog,
                 &MultipassBundleSpec {
                     sequence: Some(seq_id),
                     passes: &pass_list,
@@ -364,9 +371,10 @@ impl KerfMcpRouter {
             (bundle_path, (!still).then_some(seconds))
         } else if still {
             let guide_png = work_dir.join("guide.png");
+            let catalog = self.catalog();
             let comp = Compositor::new(
                 resolved,
-                catalog(),
+                &catalog,
                 &ComposeOptions {
                     sequence: Some(seq_id.to_owned()),
                     pass: spec.pass,
@@ -383,8 +391,10 @@ impl KerfMcpRouter {
             (guide_png, None)
         } else {
             let guide_mp4 = work_dir.join("guide.mp4");
-            write_guide_mp4(
+            let catalog = self.catalog();
+            write_guide_mp4_with_catalog(
                 resolved,
+                &catalog,
                 Some(seq_id),
                 spec.pass,
                 (PREVIEW_WIDTH, PREVIEW_HEIGHT),
@@ -423,9 +433,10 @@ impl KerfMcpRouter {
                         return None;
                     }
                     let png = work_dir.join("first.png");
+                    let catalog = self.catalog();
                     let comp = Compositor::new(
                         resolved,
-                        catalog(),
+                        &catalog,
                         &ComposeOptions {
                             sequence: Some(seq_id.to_owned()),
                             pass: Pass::Picture,
@@ -467,6 +478,7 @@ impl KerfMcpRouter {
         }
 
         if !use_bundle {
+            let catalog = self.catalog();
             let aux_passes: [(&str, &str, Pass, bool); 4] = [
                 ("guide_depth", "depth", Pass::Depth, true),
                 ("guide_normals", "normals", Pass::Normals, true),
@@ -485,7 +497,7 @@ impl KerfMcpRouter {
                     let aux_png = work_dir.join(format!("guide_{guide_name}.png"));
                     if let Ok(comp) = Compositor::new(
                         resolved,
-                        catalog(),
+                        &catalog,
                         &ComposeOptions {
                             sequence: Some(seq_id.to_owned()),
                             pass: aux_pass,
@@ -507,8 +519,9 @@ impl KerfMcpRouter {
                     }
                 } else {
                     let aux_mp4 = work_dir.join(format!("guide_{guide_name}.mp4"));
-                    if write_guide_mp4(
+                    if write_guide_mp4_with_catalog(
                         resolved,
+                        &catalog,
                         Some(seq_id),
                         aux_pass,
                         (PREVIEW_WIDTH, PREVIEW_HEIGHT),

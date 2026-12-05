@@ -19,13 +19,14 @@ pub(crate) fn to_json(view: &TimelineView) -> Json {
     serde_json::to_value(view).unwrap_or_default()
 }
 
-/// [`timeline_view_for`] with each source's takes and the cast and styles it shows.
+/// [`timeline_view_for_with_catalog`] with each source's takes and the cast and styles it shows.
 pub(crate) fn timeline_with_takes_for(
     project: &Project,
+    catalog: &Catalog,
     directory: &std::path::Path,
     sequence: Option<&str>,
 ) -> TimelineView {
-    let mut view = timeline_view_for(project, sequence);
+    let mut view = timeline_view_for_with_catalog(project, catalog, sequence);
     for (source, media) in view.sources.iter_mut().zip(&project.media) {
         source.takes = kerf_engine::recipe::takes::listed(directory, media)
             .into_iter()
@@ -46,18 +47,23 @@ const SIGNAL_POINTS: usize = 512;
 
 /// The timeline view of `project`'s `sequence` (or its first sequence when `None`), without takes.
 pub fn timeline_view_for(project: &Project, sequence: Option<&str>) -> TimelineView {
+    timeline_view_for_with_catalog(project, Catalog::bundled(), sequence)
+}
+
+/// [`timeline_view_for`] using an explicit project-scoped `catalog`.
+pub fn timeline_view_for_with_catalog(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: Option<&str>,
+) -> TimelineView {
     let mut view = TimelineView {
         name: project.name.clone(),
         sources: project.media.iter().map(source_view).collect(),
         sequences: project.sequences.iter().map(sequence_view).collect(),
         properties: clip_properties(),
-        mask_properties: Catalog::builtin()
-            .mask_props()
-            .iter()
-            .map(param_def_view)
-            .collect(),
+        mask_properties: catalog.mask_props().iter().map(param_def_view).collect(),
         mask_modes: MaskMode::ALL.map(|mode| mode.name().to_owned()).into(),
-        generators: Catalog::builtin()
+        generators: catalog
             .all()
             .filter(|def| def.kind == FxKind::Generator)
             .map(|def| {
@@ -87,7 +93,7 @@ pub fn timeline_view_for(project: &Project, sequence: Option<&str>) -> TimelineV
     view.tracks = sequence
         .tracks
         .iter()
-        .map(|track| track_view(project, sequence, track))
+        .map(|track| track_view(project, catalog, sequence, track))
         .collect();
     view.markers = sequence
         .markers
@@ -154,7 +160,12 @@ fn frames(rate: Rate, time: Time) -> i64 {
     rate.frames_round(time)
 }
 
-fn track_view(project: &Project, sequence: &Sequence, track: &Track) -> ViewTrack {
+fn track_view(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: &Sequence,
+    track: &Track,
+) -> ViewTrack {
     let rate = sequence.rate;
     ViewTrack {
         id: track.id.as_str().to_owned(),
@@ -173,7 +184,7 @@ fn track_view(project: &Project, sequence: &Sequence, track: &Track) -> ViewTrac
         clips: track
             .clips
             .iter()
-            .map(|clip| clip_view(project, rate, clip))
+            .map(|clip| clip_view(project, catalog, rate, clip))
             .collect(),
         transitions: track
             .transitions
@@ -200,7 +211,7 @@ fn track_view(project: &Project, sequence: &Sequence, track: &Track) -> ViewTrac
     }
 }
 
-fn clip_view(project: &Project, rate: Rate, clip: &Clip) -> ViewClip {
+fn clip_view(project: &Project, catalog: &Catalog, rate: Rate, clip: &Clip) -> ViewClip {
     let mut view = ViewClip {
         id: clip.id.as_str().to_owned(),
         timeline_start: clip.start.seconds(),
@@ -301,9 +312,7 @@ fn clip_view(project: &Project, rate: Rate, clip: &Clip) -> ViewClip {
             fx: effect.fx.as_str().to_owned(),
             version: effect.version,
             enabled: effect.enabled,
-            doc: Catalog::builtin()
-                .fx(effect.fx.as_str())
-                .map(|def| def.doc.clone()),
+            doc: catalog.fx(effect.fx.as_str()).map(|def| def.doc.clone()),
             params: params_json(&effect.params, rate),
         })
         .collect();
@@ -401,7 +410,12 @@ fn params_json(params: &Params, rate: Rate) -> BTreeMap<String, ViewParam> {
 /// `generator`), each with its display name, when to use it, what renders
 /// it, its parameter definitions and its `domain` (`video` or `audio`).
 pub fn fx_catalog_all() -> Vec<ViewFxDef> {
-    Catalog::builtin().all().map(fx_def_view).collect()
+    fx_catalog_all_with_catalog(Catalog::bundled())
+}
+
+/// [`fx_catalog_all`] using an explicit project-scoped `catalog`.
+pub fn fx_catalog_all_with_catalog(catalog: &Catalog) -> Vec<ViewFxDef> {
+    catalog.all().map(fx_def_view).collect()
 }
 
 fn fx_def_view(fx: &kerf_model::FxDef) -> ViewFxDef {

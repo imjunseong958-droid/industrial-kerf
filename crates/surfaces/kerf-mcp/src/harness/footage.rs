@@ -3,7 +3,7 @@
 
 use super::tools::LookInput;
 use super::{
-    catalog, inline_image, program, program_position, resolve_project_source_path, MAX_SHEET_FRAMES,
+    inline_image, program, program_position, resolve_project_source_path, MAX_SHEET_FRAMES,
 };
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
 use kerf_engine::media::derivatives::{DerivativeCache, SourceIdentity};
@@ -396,8 +396,9 @@ impl KerfMcpRouter {
             })
             .collect();
         times.dedup();
+        let catalog = self.catalog();
         let mut resolved = project.clone();
-        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
         let capture = self.capture_frames_pass(
             &resolved,
             sequence.id.as_str(),
@@ -458,9 +459,10 @@ impl KerfMcpRouter {
         let Some(drawn) = project.sequence(sequence).filter(|_| !proxies.is_empty()) else {
             return proxied;
         };
+        let catalog = self.catalog();
         let Ok(compositor) = kerf_compose::Compositor::new(
             project,
-            catalog(),
+            &catalog,
             &kerf_compose::ComposeOptions {
                 sequence: Some(sequence.to_owned()),
                 accel: kerf_compose::Accel::Never,
@@ -608,8 +610,9 @@ impl KerfMcpRouter {
                 "a transcript covers at most 15 minutes; choose a range with from and to",
             ));
         }
+        let catalog = self.catalog();
         let mut resolved = project.clone();
-        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
         kerf_runtime::use_proxies(&mut resolved, &self.dir);
         let entry = self.program_entry(
             &resolved,
@@ -619,8 +622,9 @@ impl KerfMcpRouter {
         )?;
         let sound = entry.path("sound.wav");
         if !entry.is_complete(&["sound.wav"]) {
-            kerf_engine::render::render_sound(
+            kerf_engine::render::render_sound_with_catalog(
                 &resolved,
+                &catalog,
                 Some(sequence.id.as_str()),
                 Some((from, to)),
                 kerf_engine::TRANSCRIPTION_SAMPLE_RATE,
@@ -677,9 +681,10 @@ impl KerfMcpRouter {
         kind: &str,
         options: &Value,
     ) -> Result<kerf_engine::media::derivatives::CacheEntry, McpError> {
-        kerf_engine::render::renderable(project, Some(sequence))
+        let catalog = self.catalog();
+        kerf_engine::render::renderable_with_catalog(project, &catalog, Some(sequence))
             .map_err(|error| McpError::new(McpCode::Unrenderable, error.to_string()))?;
-        let document = print_document(project, catalog(), PrintOptions::default());
+        let document = print_document(project, &catalog, PrintOptions::default());
         let identities = crate::qc::used_media(project)
             .map(|media| {
                 SourceIdentity::from_path(std::path::Path::new(&media.path)).map_err(|error| {
@@ -767,8 +772,9 @@ impl KerfMcpRouter {
                 Ok(time)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let catalog = self.catalog();
         let mut resolved = project.clone();
-        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
         let capture =
             self.capture_frames_pass(&resolved, sequence.id.as_str(), &times, width, None, pass)?;
         let mut frames = Vec::new();
@@ -840,12 +846,14 @@ impl KerfMcpRouter {
             // (preserving open decoders, 3D caches, and GPU texture pools across the whole
             // batch) and stream raw RGBA into one FFmpeg JPEG scaler/encoder — zero MP4
             // round-trips, zero audio graph compiles, zero subprocesses per frame.
+            let catalog = self.catalog();
             let compositor = if pass == kerf_compose::Pass::Picture {
-                still::drawer_settled(project, Some(sequence.id.as_str())).map_err(engine_error)?
+                still::drawer_settled_with_catalog(project, &catalog, Some(sequence.id.as_str()))
+                    .map_err(engine_error)?
             } else {
                 kerf_compose::Compositor::new(
                     project,
-                    catalog(),
+                    &catalog,
                     &kerf_compose::ComposeOptions {
                         sequence: Some(sequence.id.to_string()),
                         pass,
@@ -948,7 +956,7 @@ pub(super) struct Capture {
 /// the media's shape, and has only effects that draw it at its size.
 fn within_proxy(landing: &kerf_compose::Landing, media: &Media, frame: (f64, f64)) -> bool {
     let at_its_size = landing.effects.iter().all(|id| {
-        catalog()
+        kerf_model::Catalog::bundled()
             .fx(id)
             .is_some_and(|fx| AT_ITS_SIZE.contains(&fx.category.as_str()))
     });

@@ -2214,63 +2214,205 @@ pub fn project_looks(directory: &std::path::Path) -> std::path::PathBuf {
     directory.join(".kerf").join("looks")
 }
 
-/// Draw with the looks of the project in `directory`, on top of the
-/// bundled ones, from now on; how many it has.
-pub fn install_project_looks(directory: &std::path::Path) -> Result<usize, String> {
-    let folder = project_looks(directory);
-    // Taken before reading, so a look added meanwhile is read next time.
-    let stamp = stamp(&folder);
-    *INSTALLED_FROM
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((folder.clone(), stamp));
-    let looks = read_dir(&folder)?;
-    let count = looks.len();
-    Catalog::install_looks(looks)?;
-    Ok(count)
+/// Build a scoped [`Arc<Catalog>`](std::sync::Arc) containing the bundled catalog plus the
+/// project-local looks in `directory`.
+pub fn load_project_catalog(
+    directory: &std::path::Path,
+) -> Result<std::sync::Arc<Catalog>, String> {
+    let looks = read_dir(&project_looks(directory))?;
+    Catalog::with_looks(looks)
 }
 
-/// Install the looks of the project in `directory` again when its looks
-/// folder changed since they were last installed, so a process sees the
-/// looks another adds beside it (an applied preset's, say); whether it did.
-pub fn refresh_project_looks(directory: &std::path::Path) -> Result<bool, String> {
-    let folder = project_looks(directory);
-    let current = INSTALLED_FROM
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .is_some_and(|(installed, at)| *installed == folder && *at == stamp(&folder));
-    if current {
-        return Ok(false);
+/// Project-scoped catalog holder that layers `<directory>/.kerf/looks/*.kerflook` on top of
+/// [`Catalog::bundled`] and reloads only when that folder's stamp changes.
+///
+/// Cheap to clone (`Arc`-backed): all workers for one project share the same cache while
+/// remaining completely isolated from other projects running concurrently in the same process.
+#[derive(Clone, Debug)]
+pub struct ProjectCatalog {
+    inner: std::sync::Arc<ProjectCatalogInner>,
+}
+
+#[derive(Debug)]
+struct ProjectCatalogInner {
+    directory: std::path::PathBuf,
+    folder: std::path::PathBuf,
+    reload_lock: std::sync::Mutex<()>,
+    state: std::sync::RwLock<ProjectCatalogState>,
+}
+
+#[derive(Debug)]
+struct ProjectCatalogState {
+    stamp: Option<Stamp>,
+    catalog: std::sync::Arc<Catalog>,
+}
+
+impl ProjectCatalog {
+    /// Create a project-scoped catalog for `directory` initialized to [`Catalog::bundled_arc`].
+    /// Call [`Self::refresh`] or [`Self::reload`] (or use [`Self::open`]) to load looks from disk.
+    pub fn new(directory: &std::path::Path) -> Self {
+        Self {
+            inner: std::sync::Arc::new(ProjectCatalogInner {
+                directory: directory.to_path_buf(),
+                folder: project_looks(directory),
+                reload_lock: std::sync::Mutex::new(()),
+                state: std::sync::RwLock::new(ProjectCatalogState {
+                    stamp: None,
+                    catalog: Catalog::bundled_arc(),
+                }),
+            }),
+        }
     }
-    install_project_looks(directory).map(|_| true)
-}
 
-/// The looks folder last installed from, and its stamp then.
-static INSTALLED_FROM: std::sync::Mutex<Option<(std::path::PathBuf, Stamp)>> =
-    std::sync::Mutex::new(None);
+    /// Create a project-scoped catalog for `directory` and load its looks immediately.
+    pub fn open(directory: &std::path::Path) -> Result<Self, String> {
+        let catalog = Self::new(directory);
+        catalog.reload()?;
+        Ok(catalog)
+    }
+
+    /// The project root directory this catalog belongs to.
+    pub fn project_dir(&self) -> &std::path::Path {
+        &self.inner.directory
+    }
+
+    /// The looks folder this catalog watches (`<directory>/.kerf/looks`).
+    pub fn looks_dir(&self) -> &std::path::Path {
+        &self.inner.folder
+    }
+
+    /// Current catalog snapshot without touching disk.
+    pub fn current(&self) -> std::sync::Arc<Catalog> {
+        std::sync::Arc::clone(
+            &self
+                .inner
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .catalog,
+        )
+    }
+
+    /// Unconditionally read the project's looks folder and update the stored catalog.
+    /// On error, the previously loaded catalog stays intact.
+    pub fn reload(&self) -> Result<std::sync::Arc<Catalog>, String> {
+        let _guard = self
+            .inner
+            .reload_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Taken before reading, so a look added meanwhile is read next time.
+        let current_stamp = stamp(&self.inner.folder);
+        let looks = read_dir(&self.inner.folder)?;
+        let catalog = Catalog::with_looks(looks)?;
+        let mut state = self
+            .inner
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.stamp = Some(current_stamp);
+        state.catalog = std::sync::Arc::clone(&catalog);
+        Ok(catalog)
+    }
+
+    /// Reload only when `<directory>/.kerf/looks` changed since the last load, returning
+    /// `(catalog, refreshed)`. On read or check error, the last valid catalog stays intact.
+    pub fn refresh(&self) -> Result<(std::sync::Arc<Catalog>, bool), String> {
+        let fast_stamp = stamp(&self.inner.folder);
+        {
+            let state = self
+                .inner
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.stamp.as_ref() == Some(&fast_stamp) {
+                return Ok((std::sync::Arc::clone(&state.catalog), false));
+            }
+        }
+        let _guard = self
+            .inner
+            .reload_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Re-check after acquiring the reload lock to avoid stale overwrites under concurrent refresh.
+        let current_stamp = stamp(&self.inner.folder);
+        {
+            let state = self
+                .inner
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.stamp.as_ref() == Some(&current_stamp) {
+                return Ok((std::sync::Arc::clone(&state.catalog), false));
+            }
+        }
+        let looks = read_dir(&self.inner.folder)?;
+        let catalog = Catalog::with_looks(looks)?;
+        let mut state = self
+            .inner
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.stamp = Some(current_stamp);
+        state.catalog = std::sync::Arc::clone(&catalog);
+        Ok((catalog, true))
+    }
+
+    /// Refresh from disk when changed, falling back to the last valid catalog on error.
+    pub fn refresh_or_current(&self) -> std::sync::Arc<Catalog> {
+        match self.refresh() {
+            Ok((catalog, _)) => catalog,
+            Err(_) => self.current(),
+        }
+    }
+}
 
 /// A looks folder's files: name, length, and when each last changed.
-type Stamp = Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>;
+#[derive(Debug)]
+enum Stamp {
+    Entries(Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>),
+    /// Directory or entry metadata could not be read; never matches any prior stamp so
+    /// [`ProjectCatalog::refresh`] retries and surfaces real I/O errors via [`read_dir`].
+    Unreadable,
+}
+
+impl PartialEq for Stamp {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Entries(a), Self::Entries(b)) => a == b,
+            _ => false,
+        }
+    }
+}
 
 fn stamp(folder: &std::path::Path) -> Stamp {
-    let mut files: Stamp = std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let name = entry.file_name();
-            if !std::path::Path::new(&name)
-                .extension()
-                .is_some_and(|e| e == "kerflook")
-            {
-                return None;
-            }
-            let meta = entry.metadata().ok()?;
-            Some((name, meta.len(), meta.modified().ok()))
-        })
-        .collect();
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Stamp::Entries(Vec::new());
+        }
+        Err(_) => return Stamp::Unreadable,
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return Stamp::Unreadable;
+        };
+        let name = entry.file_name();
+        if !std::path::Path::new(&name)
+            .extension()
+            .is_some_and(|e| e == "kerflook")
+        {
+            continue;
+        }
+        // Follow symlinks consistently with `read_dir` -> `std::fs::read_to_string`.
+        let Ok(meta) = std::fs::metadata(entry.path()) else {
+            return Stamp::Unreadable;
+        };
+        files.push((name, meta.len(), meta.modified().ok()));
+    }
     files.sort();
-    files
+    Stamp::Entries(files)
 }
 
 /// Read the look files of a folder (`*.kerflook`), in name order.
@@ -2783,5 +2925,135 @@ mod tests {
                 "frame {f}: actual={actual} expected={expected}"
             );
         }
+    }
+
+    #[test]
+    fn project_catalog_isolates_concurrent_projects_and_reclaims_memory() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        struct TempDirGuard(std::path::PathBuf);
+        impl TempDirGuard {
+            fn new(tag: &str) -> Self {
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                let n = NEXT.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir().join(format!(
+                    "kerf-model-project-catalog-{tag}-{}-{n}",
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                Self(dir)
+            }
+        }
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let only_a = "kerf-look 1\n\
+            look look.iso.only_a version=1 name=\"Only A\" category=\"Test\" on=clip\n\
+              doc \"Only project A\"\n\
+              set x=0.11\n";
+        let only_b = "kerf-look 1\n\
+            look look.iso.only_b version=1 name=\"Only B\" category=\"Test\" on=clip\n\
+              doc \"Only project B\"\n\
+              set x=0.22\n";
+        let shared_a = "kerf-look 1\n\
+            look look.iso.shared version=1 name=\"Shared A\" category=\"Test\" on=clip\n\
+              doc \"Shared definition A\"\n\
+              set x=0.33\n";
+        let shared_b = "kerf-look 1\n\
+            look look.iso.shared version=1 name=\"Shared B\" category=\"Test\" on=clip\n\
+              doc \"Shared definition B\"\n\
+              set x=-0.44\n";
+
+        let dir_a = TempDirGuard::new("a");
+        let dir_b = TempDirGuard::new("b");
+        let looks_a = project_looks(&dir_a.0);
+        let looks_b = project_looks(&dir_b.0);
+        std::fs::create_dir_all(&looks_a).unwrap();
+        std::fs::create_dir_all(&looks_b).unwrap();
+        std::fs::write(looks_a.join("only_a.kerflook"), only_a).unwrap();
+        std::fs::write(looks_a.join("shared.kerflook"), shared_a).unwrap();
+        std::fs::write(looks_b.join("only_b.kerflook"), only_b).unwrap();
+        std::fs::write(looks_b.join("shared.kerflook"), shared_b).unwrap();
+
+        let pc_a = ProjectCatalog::open(&dir_a.0).unwrap();
+        let pc_b = ProjectCatalog::open(&dir_b.0).unwrap();
+
+        // 1. Bundled catalog never receives project looks.
+        assert!(Catalog::bundled().look("look.iso.only_a", 1).is_none());
+        assert!(Catalog::bundled().look("look.iso.only_b", 1).is_none());
+        assert!(Catalog::bundled().look("look.iso.shared", 1).is_none());
+
+        // 2. Project A and Project B stay isolated, even on the same look id.
+        let cat_a = pc_a.current();
+        let cat_b = pc_b.current();
+        assert!(cat_a.look("look.iso.only_a", 1).is_some());
+        assert!(cat_a.look("look.iso.only_b", 1).is_none());
+        assert!(cat_b.look("look.iso.only_b", 1).is_some());
+        assert!(cat_b.look("look.iso.only_a", 1).is_none());
+        assert_eq!(
+            cat_a.fx("look.iso.shared").unwrap().doc,
+            "Shared A: Shared definition A"
+        );
+        assert_eq!(
+            cat_b.fx("look.iso.shared").unwrap().doc,
+            "Shared B: Shared definition B"
+        );
+
+        // 3. Stamp fast-path returns refreshed=false; error preserves previous valid snapshot.
+        let (same_a, refreshed) = pc_a.refresh().unwrap();
+        assert!(!refreshed);
+        assert!(Arc::ptr_eq(&cat_a, &same_a));
+
+        let bad_file = looks_a.join("broken.kerflook");
+        std::fs::write(&bad_file, "kerf-look 1\nnot valid syntax\n").unwrap();
+        assert!(pc_a.refresh().is_err());
+        assert!(Arc::ptr_eq(&pc_a.current(), &cat_a));
+        assert!(pc_a.current().look("look.iso.only_a", 1).is_some());
+        std::fs::remove_file(&bad_file).unwrap();
+
+        // 4. Multi-threaded concurrent refreshes across both projects stay isolated.
+        let added_a = "kerf-look 1\n\
+            look look.iso.extra_a version=1 name=\"Extra A\" category=\"Test\" on=clip\n\
+              doc \"Added later to A\"\n\
+              set x=0.55\n";
+        std::fs::write(looks_a.join("extra_a.kerflook"), added_a).unwrap();
+
+        std::thread::scope(|scope| {
+            for worker in 0..8 {
+                let pc_a = pc_a.clone();
+                let pc_b = pc_b.clone();
+                scope.spawn(move || {
+                    for _ in 0..16 {
+                        let a = pc_a.refresh().unwrap().0;
+                        let b = pc_b.refresh().unwrap().0;
+                        assert!(a.look("look.iso.only_a", 1).is_some());
+                        assert!(a.look("look.iso.extra_a", 1).is_some());
+                        assert!(a.look("look.iso.only_b", 1).is_none());
+                        assert!(b.look("look.iso.only_b", 1).is_some());
+                        assert!(b.look("look.iso.only_a", 1).is_none());
+                        assert!(b.look("look.iso.extra_a", 1).is_none());
+                        if worker % 2 == 0 {
+                            assert!(Catalog::bundled().look("look.iso.shared", 1).is_none());
+                        }
+                    }
+                });
+            }
+        });
+
+        // 5. Dropping ProjectCatalog and all Arc snapshots reclaims the Catalog (zero leak).
+        let weak_a = Arc::downgrade(&pc_a.current());
+        let weak_old_a = Arc::downgrade(&cat_a);
+        drop(same_a);
+        drop(cat_a);
+        assert!(weak_old_a.upgrade().is_none());
+        drop(pc_a);
+        assert!(weak_a.upgrade().is_none());
+        drop(cat_b);
+        drop(pc_b);
     }
 }

@@ -446,7 +446,9 @@ fn render(
 ) -> Result<(), RuntimeError> {
     let encoding = Encoding::of(job, draft)?;
     let draft = draft && encoding.preset == RenderPreset::Standard;
-    let mut project = kernel::parse(document)?;
+    let catalog = kerf_model::look::load_project_catalog(directory)
+        .unwrap_or_else(|_| kerf_model::Catalog::bundled_arc());
+    let mut project = kernel::parse(document, &catalog)?;
     if draft {
         kernel::use_proxies(&mut project, directory);
     }
@@ -465,6 +467,7 @@ fn render(
         codec: encoding.video,
         preset: encoding.preset,
         project_dir: Some(directory.to_path_buf()),
+        catalog: Some(catalog),
         ..kerf_engine::render::RenderOptions::default()
     };
     let cancellation = kerf_engine::CancellationToken::new();

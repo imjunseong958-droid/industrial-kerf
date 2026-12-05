@@ -2,8 +2,8 @@
 //! a model found and wrote to a file, as a camera clip's keys; or the place that puts the file
 //! where another mesh's of the same space is.
 
+use super::resolve_project_source_path;
 use super::tools::MeshInput;
-use super::{catalog, resolve_project_source_path};
 use crate::{KerfMcpRouter, McpCode, McpError};
 use kerf_compose::{CameraPlace, Compositor, MeshFile};
 use kerf_model::{ClipAt, Content, Project, Sequence};
@@ -44,11 +44,12 @@ impl KerfMcpRouter {
         let at = self.clip_located(project, &input.clip)?;
         let clip = project.clip_at(at);
         let sequence = &project.sequences[at.sequence];
+        let catalog = self.catalog();
         let mut resolved = project.clone();
-        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
         let compositor = kerf_compose::Compositor::new(
             &resolved,
-            catalog(),
+            &catalog,
             &kerf_compose::ComposeOptions {
                 sequence: Some(sequence.id.to_string()),
                 ..Default::default()
@@ -143,8 +144,15 @@ impl KerfMcpRouter {
                 input.clip
             )));
         }
-        let placed = crate::set_scale::beside(mesh.resolved, mesh.at.sequence, &input.clip, beside)
-            .map_err(invalid)?;
+        let catalog = self.catalog();
+        let placed = crate::set_scale::beside(
+            mesh.resolved,
+            &catalog,
+            mesh.at.sequence,
+            &input.clip,
+            beside,
+        )
+        .map_err(invalid)?;
         result["beside"] = json!(beside);
         result["script"] = json!(placed);
         Ok(result)
@@ -238,8 +246,10 @@ impl KerfMcpRouter {
                 "the camera of `{from}` does not move, so the set looks the same at any size: `scale` is not to be found, and is not needed"
             )));
         }
+        let catalog = self.catalog();
         let seen = crate::set_scale::Seen {
             project: mesh.resolved,
+            catalog: &catalog,
             sequence: mesh.at.sequence,
             clip: &input.clip,
             small: (180.0 / f64::from(mesh.sequence.height.max(1))).min(1.0),

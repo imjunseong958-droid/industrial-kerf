@@ -222,9 +222,18 @@ impl PlaybackTimeline {
         project: &Project,
         sequence_id: Option<&str>,
     ) -> Result<Self, PlaybackError> {
+        Self::from_project_sequence_with_catalog(project, Catalog::bundled(), sequence_id)
+    }
+
+    /// [`Self::from_project_sequence`] using an explicit project-scoped `catalog`.
+    pub fn from_project_sequence_with_catalog(
+        project: &Project,
+        catalog: &Catalog,
+        sequence_id: Option<&str>,
+    ) -> Result<Self, PlaybackError> {
         // Looks play as the built-ins they stand for.
-        let expanded = kerf_model::look::expand(project, Catalog::builtin())
-            .map_err(PlaybackError::InvalidProject)?;
+        let expanded =
+            kerf_model::look::expand(project, catalog).map_err(PlaybackError::InvalidProject)?;
         let project = &expanded;
         let sequence = sequence_id
             .and_then(|id| project.sequence(id))
@@ -297,7 +306,7 @@ impl PlaybackTimeline {
         // A clip that ramps plays sound made for it.
         let heard = kerf_compose::ramps::with_sound(project, |_, _, _| None);
         let selected_id = sequence.map(|s| s.id.as_str());
-        let sounds = program_sound(&heard, Catalog::builtin(), selected_id).unwrap_or_default();
+        let sounds = program_sound(&heard, catalog, selected_id).unwrap_or_default();
         let program = heard.into_owned();
         let rate = sequence.map_or(Rate::FPS_30, |sequence| sequence.rate);
         Ok(Self {
@@ -551,7 +560,16 @@ pub fn preview_plan(project: &Project) -> PreviewPlan {
 
 /// How the viewer plays `sequence_id` (or the first sequence when `None`).
 pub fn preview_plan_for(project: &Project, sequence_id: Option<&str>) -> PreviewPlan {
-    let expanded = match kerf_model::look::expand(project, Catalog::builtin()) {
+    preview_plan_for_with_catalog(project, Catalog::bundled(), sequence_id)
+}
+
+/// [`preview_plan_for`] using an explicit project-scoped `catalog`.
+pub fn preview_plan_for_with_catalog(
+    project: &Project,
+    catalog: &Catalog,
+    sequence_id: Option<&str>,
+) -> PreviewPlan {
+    let expanded = match kerf_model::look::expand(project, catalog) {
         Ok(expanded) => expanded,
         Err(message) => {
             return plan(
@@ -590,7 +608,7 @@ pub fn preview_plan_for(project: &Project, sequence_id: Option<&str>) -> Preview
     let seq_opt = Some(sequence.id.as_str().to_owned());
     let unmixed = compile_program(
         project,
-        Catalog::builtin(),
+        catalog,
         &ProgramOptions {
             sequence: seq_opt.clone(),
             ..ProgramOptions::default()
@@ -608,7 +626,7 @@ pub fn preview_plan_for(project: &Project, sequence_id: Option<&str>) -> Preview
     });
     let drawn = Compositor::new(
         project,
-        Catalog::builtin(),
+        catalog,
         &ComposeOptions {
             sequence: seq_opt,
             ..ComposeOptions::default()

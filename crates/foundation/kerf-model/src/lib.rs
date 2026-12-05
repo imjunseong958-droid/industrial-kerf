@@ -26,6 +26,7 @@ pub use expr::{AudioBand, AudioTable, AudioTrackCurve};
 pub use features::parse_features;
 pub use id::{Id, IdGen, InvalidId};
 pub use kerf_color::ColorSpace;
+pub use look::ProjectCatalog;
 pub use making::Pass;
 pub use model::{
     track_role, Align, AudioInfo, Bus, Clip, ClipAt, Content, Effect, Marker, MarkerColor, Mask,

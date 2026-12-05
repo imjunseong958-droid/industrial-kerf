@@ -7,7 +7,7 @@ use crate::{
     RuntimeError, StateSnapshot,
 };
 use fs2::FileExt;
-use kerf_model::Project;
+use kerf_model::{Catalog, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -82,44 +82,18 @@ impl Drop for RuntimeLock {
 /// One undoable edit: how it reads, and the project on the other side of
 /// it (before the edit in `past`, after it in `future`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct HistoryEntry {
+pub(crate) struct HistoryEntry<P = Arc<Project>> {
     pub(crate) script: String,
-    #[serde(with = "document_text")]
-    pub(crate) project: Arc<Project>,
+    pub(crate) project: P,
 }
 
 /// The project as it was at `revision`, kept from when the project moved on
 /// while a proposal made on it was still open: what that proposal is
 /// brought forward from.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ProposalBase {
+pub(crate) struct ProposalBase<P = Arc<Project>> {
     pub(crate) revision: u64,
-    #[serde(with = "document_text")]
-    pub(crate) project: Arc<Project>,
-}
-
-/// Projects in history and checkpoints are stored as `.kerf` text.
-mod document_text {
-    use super::kernel;
-    use kerf_model::Project;
-    use serde::{Deserialize, Deserializer, Serializer};
-    use std::sync::Arc;
-
-    pub fn serialize<S: Serializer>(
-        project: &Arc<Project>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&kernel::print(project))
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Arc<Project>, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        kernel::parse(&text)
-            .map(Arc::new)
-            .map_err(|error| serde::de::Error::custom(error.message))
-    }
+    pub(crate) project: P,
 }
 
 /// How a journaled mutation changed the project. Edits replay from their
@@ -197,15 +171,14 @@ impl JournalRecord {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct PersistedCheckpoint {
+pub(crate) struct PersistedCheckpoint<P = Arc<Project>> {
     pub(crate) format_version: u64,
-    #[serde(with = "document_text")]
-    pub(crate) project: Arc<Project>,
+    pub(crate) project: P,
     pub(crate) revision: u64,
     #[serde(default)]
-    pub(crate) past: Vec<HistoryEntry>,
+    pub(crate) past: Vec<HistoryEntry<P>>,
     #[serde(default)]
-    pub(crate) future: Vec<HistoryEntry>,
+    pub(crate) future: Vec<HistoryEntry<P>>,
     #[serde(default)]
     pub(crate) journal_sequence: u64,
     pub(crate) operations: HashMap<String, OperationRecord>,
@@ -219,7 +192,7 @@ pub(crate) struct PersistedCheckpoint {
     /// checkpoints from before they were kept, whose stale proposals are
     /// revised instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) bases: Vec<ProposalBase>,
+    pub(crate) bases: Vec<ProposalBase<P>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) revision_time: Option<String>,
     #[serde(default)]
@@ -228,6 +201,108 @@ pub(crate) struct PersistedCheckpoint {
     pub(crate) import_warnings: Vec<String>,
     #[serde(default)]
     pub(crate) projection_digest: Option<String>,
+}
+
+impl PersistedCheckpoint {
+    /// Convert in-memory projects to `.kerf` document text for JSON persistence using `catalog`.
+    pub(crate) fn to_wire(&self, catalog: &Catalog) -> PersistedCheckpoint<String> {
+        PersistedCheckpoint {
+            format_version: self.format_version,
+            project: kernel::print(&self.project, catalog),
+            revision: self.revision,
+            past: self
+                .past
+                .iter()
+                .map(|entry| HistoryEntry {
+                    script: entry.script.clone(),
+                    project: kernel::print(&entry.project, catalog),
+                })
+                .collect(),
+            future: self
+                .future
+                .iter()
+                .map(|entry| HistoryEntry {
+                    script: entry.script.clone(),
+                    project: kernel::print(&entry.project, catalog),
+                })
+                .collect(),
+            journal_sequence: self.journal_sequence,
+            operations: self.operations.clone(),
+            imports: self.imports.clone(),
+            proposal: self.proposal.clone(),
+            proposals: self.proposals.clone(),
+            bases: self
+                .bases
+                .iter()
+                .map(|base| ProposalBase {
+                    revision: base.revision,
+                    project: kernel::print(&base.project, catalog),
+                })
+                .collect(),
+            revision_time: self.revision_time.clone(),
+            jobs: self.jobs.clone(),
+            import_warnings: self.import_warnings.clone(),
+            projection_digest: self.projection_digest.clone(),
+        }
+    }
+}
+
+impl PersistedCheckpoint<String> {
+    /// Parse persisted `.kerf` document text back into in-memory projects using `catalog`.
+    pub(crate) fn into_projects(
+        self,
+        catalog: &Catalog,
+    ) -> Result<PersistedCheckpoint, RuntimeError> {
+        let parse = |text: String| -> Result<Arc<Project>, RuntimeError> {
+            kernel::parse(&text, catalog)
+                .map(Arc::new)
+                .map_err(|error| RuntimeError::new(ErrorCode::InvalidCheckpoint, error.message))
+        };
+        Ok(PersistedCheckpoint {
+            format_version: self.format_version,
+            project: parse(self.project)?,
+            revision: self.revision,
+            past: self
+                .past
+                .into_iter()
+                .map(|entry| {
+                    Ok(HistoryEntry {
+                        script: entry.script,
+                        project: parse(entry.project)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, RuntimeError>>()?,
+            future: self
+                .future
+                .into_iter()
+                .map(|entry| {
+                    Ok(HistoryEntry {
+                        script: entry.script,
+                        project: parse(entry.project)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, RuntimeError>>()?,
+            journal_sequence: self.journal_sequence,
+            operations: self.operations,
+            imports: self.imports,
+            proposal: self.proposal,
+            proposals: self.proposals,
+            bases: self
+                .bases
+                .into_iter()
+                .map(|base| {
+                    Ok(ProposalBase {
+                        revision: base.revision,
+                        project: parse(base.project)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, RuntimeError>>()?,
+            revision_time: self.revision_time,
+            jobs: self.jobs,
+            import_warnings: self.import_warnings,
+            projection_digest: self.projection_digest,
+        })
+    }
 }
 
 /// The receipt of a keyed request: what it asked, and the revision it
@@ -505,21 +580,25 @@ pub(crate) fn truncate_journal(path: &Path) -> Result<(), RuntimeError> {
 
 /// Whether `project.kerf` holds `expected`. Formatting and comments do not
 /// matter; the parsed project does.
-pub(crate) fn inspect_projection(path: &Path, expected: &Project) -> ProjectionStatus {
+pub(crate) fn inspect_projection(
+    path: &Path,
+    expected: &Project,
+    catalog: &Catalog,
+) -> ProjectionStatus {
     if !path.is_file() {
         return ProjectionStatus::Missing;
     }
     let Ok(text) = fs::read_to_string(path) else {
         return ProjectionStatus::Diverged;
     };
-    match kernel::parse(&text) {
+    match kernel::parse(&text, catalog) {
         Ok(project) if project == *expected => ProjectionStatus::Current,
         _ => ProjectionStatus::Diverged,
     }
 }
 
-pub(crate) fn projection_matches(path: &Path, expected: &Project) -> bool {
-    inspect_projection(path, expected) == ProjectionStatus::Current
+pub(crate) fn projection_matches(path: &Path, expected: &Project, catalog: &Catalog) -> bool {
+    inspect_projection(path, expected, catalog) == ProjectionStatus::Current
 }
 
 pub(crate) fn projection_digest(path: &Path) -> Result<String, RuntimeError> {
@@ -535,7 +614,7 @@ pub(crate) enum Loaded {
     Previous,
 }
 
-pub(crate) fn load_checkpoint(directory: &Path) -> Result<Loaded, RuntimeError> {
+pub(crate) fn load_checkpoint(directory: &Path, catalog: &Catalog) -> Result<Loaded, RuntimeError> {
     let checkpoint_path = directory.join(CHECKPOINT_FILE);
     let temporary_path = directory.join(CHECKPOINT_TEMP_FILE);
     for path in [&checkpoint_path, &temporary_path] {
@@ -546,13 +625,13 @@ pub(crate) fn load_checkpoint(directory: &Path) -> Result<Loaded, RuntimeError> 
         }
     }
     if !checkpoint_path.is_file() && temporary_path.is_file() {
-        let value = read_checkpoint(&temporary_path)?;
+        let value = read_checkpoint(&temporary_path, catalog)?;
         replace_file(&temporary_path, &checkpoint_path)?;
         sync_parent_dir(directory);
         return Ok(Loaded::Current(Box::new(value)));
     }
     if checkpoint_path.is_file() {
-        match read_checkpoint(&checkpoint_path) {
+        match read_checkpoint(&checkpoint_path, catalog) {
             Ok(value) => {
                 // A completed checkpoint supersedes an abandoned write left
                 // by a crash.  The temp path is explicit and safe to remove,
@@ -565,15 +644,16 @@ pub(crate) fn load_checkpoint(directory: &Path) -> Result<Loaded, RuntimeError> 
             Err(canonical_error) if temporary_path.is_file() => {
                 // A manually interrupted/corrupted canonical file can still
                 // be recovered from the last complete atomic temp write.
-                let value = read_checkpoint(&temporary_path).map_err(|temporary_error| {
-                    RuntimeError::new(
-                        ErrorCode::InvalidCheckpoint,
-                        format!(
-                            "canonical checkpoint failed: {}; temp checkpoint failed: {}",
-                            canonical_error.message, temporary_error.message
-                        ),
-                    )
-                })?;
+                let value =
+                    read_checkpoint(&temporary_path, catalog).map_err(|temporary_error| {
+                        RuntimeError::new(
+                            ErrorCode::InvalidCheckpoint,
+                            format!(
+                                "canonical checkpoint failed: {}; temp checkpoint failed: {}",
+                                canonical_error.message, temporary_error.message
+                            ),
+                        )
+                    })?;
                 replace_file(&temporary_path, &checkpoint_path)?;
                 sync_parent_dir(directory);
                 return Ok(Loaded::Current(Box::new(value)));
@@ -594,7 +674,7 @@ fn checkpoint_format(path: &Path) -> Option<u64> {
         .and_then(Value::as_u64)
 }
 
-fn read_checkpoint(path: &Path) -> Result<PersistedCheckpoint, RuntimeError> {
+fn read_checkpoint(path: &Path, catalog: &Catalog) -> Result<PersistedCheckpoint, RuntimeError> {
     let text = fs::read_to_string(path).map_err(io_error)?;
     let value: Value = serde_json::from_str(&text)
         .map_err(|error| RuntimeError::new(ErrorCode::InvalidCheckpoint, error.to_string()))?;
@@ -614,8 +694,9 @@ fn read_checkpoint(path: &Path) -> Result<PersistedCheckpoint, RuntimeError> {
             format!("checkpoint format {format_version} is not supported"),
         ));
     }
-    serde_json::from_value(value)
-        .map_err(|error| RuntimeError::new(ErrorCode::InvalidCheckpoint, error.to_string()))
+    let wire: PersistedCheckpoint<String> = serde_json::from_value(value)
+        .map_err(|error| RuntimeError::new(ErrorCode::InvalidCheckpoint, error.to_string()))?;
+    wire.into_projects(catalog)
 }
 
 pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), RuntimeError> {

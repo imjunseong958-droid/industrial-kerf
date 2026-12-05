@@ -14,14 +14,24 @@ use std::sync::Arc;
 /// `cancellation` is asked for, a nested mix under way is stopped and no other is made, so their
 /// sound is left out: what reads the sound must stop on the token too.
 pub fn with_sound<'a>(project: &'a Project, cancellation: &CancellationToken) -> Cow<'a, Project> {
+    with_sound_with_catalog(project, Catalog::bundled(), cancellation)
+}
+
+/// [`with_sound`] using an explicit project-scoped `catalog`.
+pub fn with_sound_with_catalog<'a>(
+    project: &'a Project,
+    catalog: &Catalog,
+    cancellation: &CancellationToken,
+) -> Cow<'a, Project> {
     kerf_compose::ramps::with_sound(project, |sequence, from, to| {
-        mixed(project, sequence, from, to, cancellation)
+        mixed(project, catalog, sequence, from, to, cancellation)
     })
 }
 
 /// `[from, to)` of a nested sequence's mix, as stereo floats, and the frame they start at.
 fn mixed(
     project: &Project,
+    catalog: &Catalog,
     sequence: &Id,
     from: Time,
     to: Time,
@@ -34,7 +44,7 @@ fn mixed(
     }
     let compiled = compile_program(
         project,
-        Catalog::builtin(),
+        catalog,
         &ProgramOptions {
             sequence: Some(sequence.to_string()),
             range: Some((low, high)),

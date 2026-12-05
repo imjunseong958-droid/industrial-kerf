@@ -2,7 +2,7 @@
 //! what it reads beside the project: the catalog's effects and clip properties, and fonts.
 
 use super::tools::{input, strip_top_level_nulls, CutsWith, EyeWith, LookInput, Toggle};
-use super::{catalog, program, MAX_LOOK_FRAMES, MAX_SHEET_FRAMES};
+use super::{program, MAX_LOOK_FRAMES, MAX_SHEET_FRAMES};
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
 use kerf_lang::{print_document, PrintOptions};
 use kerf_model::Project;
@@ -97,7 +97,8 @@ impl KerfMcpRouter {
             if !preset_only {
                 return Err(McpError::new(McpCode::InvalidArguments, "use help alone"));
             }
-            return look_help(topic).map(Some);
+            let catalog = self.catalog();
+            return look_help(topic, &catalog).map(Some);
         }
         if let Some(font) = &input.font {
             if !preset_only {
@@ -112,9 +113,11 @@ impl KerfMcpRouter {
                     "use effects alone, or with area",
                 ));
             }
-            return Ok(Some(
-                json!({"effects": find_fx(words, area), "properties": find_properties(words)}),
-            ));
+            let catalog = self.catalog();
+            return Ok(Some(json!({
+                "effects": find_fx(&catalog, words, area),
+                "properties": find_properties(words)
+            })));
         }
         if area.is_some() {
             return Err(McpError::new(
@@ -126,7 +129,8 @@ impl KerfMcpRouter {
             if !preset_only {
                 return Err(McpError::new(McpCode::InvalidArguments, "use effect alone"));
             }
-            return effect_reference(id).map(Some);
+            let catalog = self.catalog();
+            return effect_reference(&catalog, id).map(Some);
         }
         if let Some(file) = &input.file {
             if !preset_only {
@@ -440,9 +444,10 @@ impl KerfMcpRouter {
     /// The annotated document of `project`, and what it would have made: `waiting` where it
     /// is what a proposal would make, which makes nothing until it is accepted.
     fn document_shown(&self, project: &Project, revision: u64, waiting: bool) -> Value {
+        let catalog = self.catalog();
         let mut shown = json!({
             "revision": revision,
-            "document": print_document(project, catalog(), PrintOptions { annotate: true }),
+            "document": print_document(project, &catalog, PrintOptions { annotate: true }),
         });
         // What it would have made, as `look` with no arguments says of the project:
         // of a proposal, with what would refuse the making once it is accepted.
@@ -538,12 +543,12 @@ impl KerfMcpRouter {
 }
 
 /// Load an on-demand tool/workflow manual by topic name, or list topics when empty.
-fn look_help(topic: &str) -> Result<Value, McpError> {
+fn look_help(topic: &str, catalog: &kerf_model::Catalog) -> Result<Value, McpError> {
     let trimmed = topic.trim();
     if trimmed.is_empty() {
         return Ok(super::manual::list_topics());
     }
-    let (summary, body) = super::manual::lookup(trimmed).ok_or_else(|| {
+    let (summary, body) = super::manual::lookup(trimmed, catalog).ok_or_else(|| {
         McpError::new(
             McpCode::InvalidArguments,
             format!(
@@ -806,7 +811,7 @@ fn font_description(wanted: &str) -> Value {
 
 /// What `look` with `effect` says of `id`: a clip property's reference, or every parameter of
 /// an effect, transition, or generator of the catalog.
-fn effect_reference(id: &str) -> Result<Value, McpError> {
+fn effect_reference(catalog: &kerf_model::Catalog, id: &str) -> Result<Value, McpError> {
     if let Some(property) = clip_properties().find(|param| param.name == id) {
         return Ok(json!({
             "property": property.name,
@@ -824,11 +829,11 @@ fn effect_reference(id: &str) -> Result<Value, McpError> {
         None => (id.to_owned(), None),
     };
     let id = id.as_str();
-    let fx = catalog().fx(id).ok_or_else(|| {
+    let fx = catalog.fx(id).ok_or_else(|| {
         let message = match kerf_model::catalog::retired(id) {
             Some(_) => kerf_model::catalog::unknown("effect", id),
             None => {
-                let names = catalog()
+                let names = catalog
                     .all()
                     .map(|fx| fx.id.as_str())
                     .chain(clip_properties().map(|param| param.name.as_str()));
@@ -859,13 +864,17 @@ fn effect_reference(id: &str) -> Result<Value, McpError> {
 
 /// Catalog entries matching `words`, by how many of the words their id,
 /// category, and doc contain, then in catalog order.
-fn find_fx(words: &str, area: Option<kerf_model::Area>) -> Vec<Value> {
+fn find_fx(
+    catalog: &kerf_model::Catalog,
+    words: &str,
+    area: Option<kerf_model::Area>,
+) -> Vec<Value> {
     let words: Vec<String> = words
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .map(str::to_lowercase)
         .collect();
-    let mut found: Vec<(usize, &kerf_model::FxDef)> = catalog()
+    let mut found: Vec<(usize, &kerf_model::FxDef)> = catalog
         .all()
         .filter(|fx| area.is_none_or(|area| fx.area() == area))
         .filter_map(|fx| {
@@ -917,7 +926,7 @@ fn find_fx(words: &str, area: Option<kerf_model::Area>) -> Vec<Value> {
 fn clip_properties() -> impl Iterator<Item = &'static kerf_model::ParamDef> {
     [kerf_model::Domain::Video, kerf_model::Domain::Audio]
         .into_iter()
-        .flat_map(|domain| catalog().props(domain).iter())
+        .flat_map(|domain| kerf_model::Catalog::bundled().props(domain).iter())
 }
 
 /// The clip properties whose name or guidance match `words`, best first: what no effect does, such as a

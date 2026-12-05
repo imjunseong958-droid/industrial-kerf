@@ -15,7 +15,7 @@ use crate::{
     RenderJob, RenderRange, RuntimeError, RuntimeRequest, RuntimeResponse, StartRenderOptions,
     StateSnapshot,
 };
-use kerf_model::Project;
+use kerf_model::{Catalog, Project, ProjectCatalog};
 use kerf_protocol::SOURCE_VERSION;
 use projection::{collab_error, merge_driver, Undo};
 use proposals::{bound_bases, freshness_at, made_on, proposal_entry};
@@ -157,6 +157,8 @@ struct Runtime {
     _lock: RuntimeLock,
     project_path: PathBuf,
     journal_path: PathBuf,
+    /// Project-scoped catalog holding built-ins plus this project's `.kerflook`s.
+    catalog: ProjectCatalog,
     /// What a commit replaces as one unit.
     state: DurableState,
     import_warnings: Vec<String>,
@@ -203,21 +205,26 @@ fn truncate_after_checkpoint(journal: &Path) {
     }
 }
 
-/// Install the looks beside the project again when they changed since they
-/// were last installed. One that does not read leaves the catalog as it
-/// was, and edits that use it say so.
-fn refresh_looks(directory: &Path) {
-    if let Err(error) = kerf_model::look::refresh_project_looks(directory) {
-        log::warn!(
-            "{}: the project's looks were not installed again: {error}",
-            directory.display()
-        );
-    }
-}
-
 // The reducer is private to the actor; the public surface is
 // `RuntimeHandle`.
 impl Runtime {
+    /// Current project-scoped catalog snapshot.
+    fn catalog(&self) -> Arc<Catalog> {
+        self.catalog.current()
+    }
+
+    /// Reload the looks beside the project when they changed since they
+    /// were last loaded. One that does not read leaves this runtime's
+    /// catalog as it was, and edits that use it say so.
+    fn refresh_looks(&self) {
+        if let Err(error) = self.catalog.refresh() {
+            log::warn!(
+                "{}: the project's looks were not loaded again: {error}",
+                self.directory().display()
+            );
+        }
+    }
+
     pub fn snapshot(&self) -> StateSnapshot {
         self.snapshot_of_sequence(&self.state, None)
     }
@@ -228,6 +235,7 @@ impl Runtime {
     }
 
     fn snapshot_of_sequence(&self, state: &DurableState, sequence: Option<&str>) -> StateSnapshot {
+        let catalog = self.catalog();
         let duration = sequence
             .and_then(|id| state.project.sequence(id))
             .or_else(|| state.project.sequences.first())
@@ -235,9 +243,10 @@ impl Runtime {
             .seconds();
         StateSnapshot {
             duration,
-            document: kernel::print(&state.project),
+            document: kernel::print(&state.project, &catalog),
             timeline: timeline::to_json(&timeline::timeline_with_takes_for(
                 &state.project,
+                &catalog,
                 self.project_path.parent().unwrap_or(Path::new("")),
                 sequence,
             )),
@@ -351,7 +360,9 @@ impl Runtime {
         bound_bases(&mut candidate.bases, &candidate.proposals);
         let project_changed = candidate.project != self.state.project;
         if project_changed {
-            self.projection_status = inspect_projection(&self.project_path, &self.state.project);
+            let catalog = self.catalog();
+            self.projection_status =
+                inspect_projection(&self.project_path, &self.state.project, &catalog);
             if self.projection_status == ProjectionStatus::Diverged && !allow_diverged_projection {
                 return Err(RuntimeError::new(
                     ErrorCode::ProjectionDiverged,
@@ -424,11 +435,12 @@ impl Runtime {
     /// The state after an edit, with a history entry, and how to journal
     /// it.
     fn edit_candidate(&self, edited: Edited) -> (DurableState, Change) {
+        let catalog = self.catalog();
         let Edited { project, script } = edited;
         let change = Change {
             script: Some(script.clone()),
             document: None,
-            digest: digest(&project),
+            digest: digest(&project, &catalog),
         };
         let mut past = self.state.past.clone();
         past.push(HistoryEntry {
@@ -450,8 +462,10 @@ impl Runtime {
     /// The document for a renderer: media paths resolved against the
     /// project directory.
     fn renderable(&self, project: &Project) -> String {
+        let catalog = self.catalog();
         kernel::renderable(
             project,
+            &catalog,
             self.project_path.parent().unwrap_or(Path::new(".")),
         )
     }
@@ -462,12 +476,10 @@ impl Runtime {
     }
 
     fn execute(&mut self, request: RuntimeRequest) -> Result<RuntimeResponse, RuntimeError> {
-        self.refresh_projection_status();
         // Looks another process added, as an applied preset's, join the
-        // catalog edits are checked with.
-        if let Some(directory) = self.project_path.parent() {
-            refresh_looks(directory);
-        }
+        // catalog edits are checked with before checking project.kerf.
+        self.refresh_looks();
+        self.refresh_projection_status();
         match request {
             RuntimeRequest::GetState { sequence } => {
                 if let Some(id) = sequence.as_deref()
@@ -732,17 +744,18 @@ impl Runtime {
     }
 
     fn document(&self, annotated: bool) -> String {
+        let catalog = self.catalog();
         if annotated {
-            kernel::print_annotated(&self.state.project)
+            kernel::print_annotated(&self.state.project, &catalog)
         } else {
-            kernel::print(&self.state.project)
+            kernel::print(&self.state.project, &catalog)
         }
     }
 }
 
 /// The digest a journaled change records of the project it produced.
-fn digest(project: &Project) -> String {
-    sha256_hex(kernel::print(project).as_bytes())
+fn digest(project: &Project, catalog: &Catalog) -> String {
+    sha256_hex(kernel::print(project, catalog).as_bytes())
 }
 
 fn validate_request_identity(actor: &str, key: &str) -> Result<(), RuntimeError> {

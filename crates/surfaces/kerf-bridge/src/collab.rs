@@ -545,7 +545,10 @@ impl Collab {
                 .and_then(|client| client.get_document(false).ok())
                 .map(|(_, document)| document),
         };
-        if let Some(project) = document.and_then(|text| kerf_runtime::parse_document(&text).ok()) {
+        let catalog = self.shared.catalog.refresh_or_current();
+        if let Some(project) = document
+            .and_then(|text| kerf_runtime::parse_document_with_catalog(&text, &catalog).ok())
+        {
             media::publish_status(&self.shared, &self.tx, &project);
         }
     }
@@ -553,13 +556,14 @@ impl Collab {
     /// A commit message describing how the project differs from the last
     /// commit.
     fn describe_changes(&mut self) -> String {
+        let catalog = self.shared.catalog.refresh_or_current();
         let current = self
             .client()
             .ok()
             .and_then(|client| client.get_document(false).ok())
-            .and_then(|(_, text)| kerf_runtime::parse_document(&text).ok());
+            .and_then(|(_, text)| kerf_runtime::parse_document_with_catalog(&text, &catalog).ok());
         let committed = git::committed_document(&self.directory)
-            .and_then(|text| kerf_runtime::parse_document(&text).ok());
+            .and_then(|text| kerf_runtime::parse_document_with_catalog(&text, &catalog).ok());
         match (committed, current) {
             (Some(before), Some(after)) => {
                 git::commit_message(&kerf_collab::summarize(&before, &after))
@@ -719,7 +723,9 @@ impl Collab {
         let (_, document) = client
             .get_document(false)
             .map_err(|error| self.lost(error))?;
-        let project = kerf_runtime::parse_document(&document).map_err(|error| error.message)?;
+        let catalog = self.shared.catalog.refresh_or_current();
+        let project = kerf_runtime::parse_document_with_catalog(&document, &catalog)
+            .map_err(|error| error.message)?;
         let result = media::consolidate(&project, &self.directory, media::probe);
         let report = SyncReport {
             summary: result.summary(),

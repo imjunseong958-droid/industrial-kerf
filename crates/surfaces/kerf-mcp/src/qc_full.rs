@@ -18,7 +18,7 @@
 
 use crate::lint;
 use crate::qc::{
-    check, CheckReport, Finding, RowDef, Severity, CAPTION_DURATION, CAPTION_GAPS, CAPTION_OVERLAP,
+    CheckReport, Finding, RowDef, Severity, CAPTION_DURATION, CAPTION_GAPS, CAPTION_OVERLAP,
     CUTS_IN_WORDS, DOCUMENT, FRAME_EDGES, IN_STEP, MEDIA, READING_SPEED_ROW, RENDER, TITLE_SAFE,
 };
 use kerf_engine::analysis::loudness::{self, Loudness};
@@ -182,7 +182,9 @@ pub fn check_full_with(
     cancel: &CancellationToken,
     mut on_progress: impl FnMut(f64),
 ) -> Result<CheckReport, EngineError> {
-    let mut findings = check(project, dir).findings;
+    let catalog =
+        kerf_model::look::load_project_catalog(dir).unwrap_or_else(|_| Catalog::bundled_arc());
+    let mut findings = crate::qc::check_with_catalog(project, &catalog, dir).findings;
     let target = match sequence {
         Some(id) => project.sequence(id),
         None => project.sequences.first(),
@@ -205,7 +207,7 @@ pub fn check_full_with(
     let sound = match sound {
         Ok(sound) => {
             findings.extend(loudness_findings(
-                project, target, dir, &sound, limits, cancel,
+                project, &catalog, target, dir, &sound, limits, cancel,
             )?);
             Some(sound)
         }
@@ -252,6 +254,7 @@ pub fn check_full_with(
 
     crate::text_lint::contrast_of(
         project,
+        &catalog,
         target,
         whole(target),
         |done| {
@@ -306,6 +309,7 @@ fn whole(sequence: &Sequence) -> (Time, Time) {
 /// The R128 findings of `sound`, measured on `sequence`.
 fn loudness_findings(
     project: &Project,
+    catalog: &Catalog,
     sequence: &Sequence,
     dir: &Path,
     sound: &Loudness,
@@ -363,7 +367,14 @@ fn loudness_findings(
     if peak.is_finite() && peak > limits.true_peak_dbtp {
         // Where it peaks only places the finding: a pass that cannot run
         // leaves it on the whole programme.
-        let located = match locate_peak(project, sequence, dir, limits.true_peak_dbtp, cancel) {
+        let located = match locate_peak(
+            project,
+            catalog,
+            sequence,
+            dir,
+            limits.true_peak_dbtp,
+            cancel,
+        ) {
             Ok(located) => located,
             Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
             Err(_) => None,
@@ -644,15 +655,16 @@ const PEAK_OVERSAMPLE: u32 = 4;
 /// no sound graph or the pass finds no block over the limit.
 fn locate_peak(
     project: &Project,
+    catalog: &Catalog,
     sequence: &Sequence,
     dir: &Path,
     limit: f64,
     cancel: &CancellationToken,
 ) -> Result<Option<PeakStretch>, EngineError> {
-    let heard = kerf_engine::render::ramps::with_sound(project, cancel);
+    let heard = kerf_engine::render::ramps::with_sound_with_catalog(project, catalog, cancel);
     let compiled = compile_program(
         &heard,
-        Catalog::builtin(),
+        catalog,
         &ProgramOptions {
             sequence: Some(sequence.id.to_string()),
             ..ProgramOptions::default()

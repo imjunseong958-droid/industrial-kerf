@@ -13,7 +13,7 @@ use kerf_engine::recipe::model::Generation;
 use kerf_engine::CancellationToken;
 use kerf_generate::api::{GenerateRequest, REQUEST_VERSION};
 use kerf_model::making::{Source, Step};
-use kerf_model::{Catalog, Project, Time};
+use kerf_model::{Project, Time};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -556,8 +556,10 @@ fn run_once(
                 pass_list.push((guide_name, aux_pass));
             }
         }
-        kerf_engine::render::still::write_multipass_bundle(
+        let catalog = shared.catalog();
+        kerf_engine::render::still::write_multipass_bundle_with_catalog(
             &project,
+            &catalog,
             &kerf_engine::render::still::MultipassBundleSpec {
                 sequence: Some(seq_id),
                 passes: &pass_list,
@@ -596,9 +598,10 @@ fn run_once(
         // Legacy 1-frame Still Lookdev PNG path for models without `guide_bundle` support.
         let guide_png = work_dir.join("guide.png");
         let out_png = std::env::temp_dir().join(format!("{stamp}-out.png"));
+        let catalog = shared.catalog();
         let comp = Compositor::new(
             &project,
-            Catalog::builtin(),
+            &catalog,
             &ComposeOptions {
                 sequence: Some(seq_id.to_owned()),
                 pass: spec.pass,
@@ -631,8 +634,10 @@ fn run_once(
         // Legacy short clip MP4 path for models without `guide_bundle` support.
         let guide_mp4 = work_dir.join("guide.mp4");
         let out_mp4 = std::env::temp_dir().join(format!("{stamp}-out.mp4"));
-        kerf_engine::render::still::write_guide_mp4(
+        let catalog = shared.catalog();
+        kerf_engine::render::still::write_guide_mp4_with_catalog(
             &project,
+            &catalog,
             Some(seq_id),
             spec.pass,
             (PREVIEW_WIDTH, PREVIEW_HEIGHT),
@@ -674,9 +679,10 @@ fn run_once(
                 return None;
             }
             let png = work_dir.join("first.png");
+            let catalog = shared.catalog();
             let comp = Compositor::new(
                 &project,
-                Catalog::builtin(),
+                &catalog,
                 &ComposeOptions {
                     sequence: Some(seq_id.to_owned()),
                     pass: Pass::Picture,
@@ -723,6 +729,7 @@ fn run_once(
         ("guide_ids", "ids", Pass::Ids, true),
         ("guide_motion", "motion", Pass::Motion, false),
     ];
+    let catalog = shared.catalog();
     for (read_key, guide_name, aux_pass, allow_still) in aux_passes {
         if use_bundle
             || !model_reads.iter().any(|r| r == read_key)
@@ -736,7 +743,7 @@ fn run_once(
             let aux_png = work_dir.join(format!("guide_{guide_name}.png"));
             if let Ok(comp) = Compositor::new(
                 &project,
-                Catalog::builtin(),
+                &catalog,
                 &ComposeOptions {
                     sequence: Some(seq_id.to_owned()),
                     pass: aux_pass,
@@ -763,8 +770,9 @@ fn run_once(
             }
         } else {
             let aux_mp4 = work_dir.join(format!("guide_{guide_name}.mp4"));
-            if kerf_engine::render::still::write_guide_mp4(
+            if kerf_engine::render::still::write_guide_mp4_with_catalog(
                 &project,
+                &catalog,
                 Some(seq_id),
                 aux_pass,
                 (PREVIEW_WIDTH, PREVIEW_HEIGHT),
@@ -1136,7 +1144,7 @@ mod tests {
         let png = dir.join("mock_still.png");
         let comp = Compositor::new(
             project,
-            Catalog::builtin(),
+            kerf_model::Catalog::builtin(),
             &ComposeOptions {
                 sequence: Some("s1".to_owned()),
                 pass: Pass::Picture,

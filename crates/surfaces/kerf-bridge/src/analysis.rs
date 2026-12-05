@@ -70,8 +70,13 @@ struct SignalState {
     next: Option<(f64, Option<String>)>,
     /// Whether the last request found a signal to read.
     was_hdr: bool,
-    /// The project and sequence the compositor is for, which opening footage makes worth keeping.
-    drawing: Option<(Project, Option<String>, kerf_compose::Compositor)>,
+    /// The project, sequence and catalog the compositor is for, which opening footage makes worth keeping.
+    drawing: Option<(
+        Project,
+        Option<String>,
+        Arc<kerf_model::Catalog>,
+        kerf_compose::Compositor,
+    )>,
 }
 
 #[derive(Default)]
@@ -165,13 +170,21 @@ fn draw_signal(shared: &Shared, tx: &Outbox, time: f64, sequence: Option<&str>) 
     let Some(curve) = curve else {
         return;
     };
-    let same = |(kept, kept_sequence, _): &(Project, Option<String>, kerf_compose::Compositor)| {
-        *kept == project && kept_sequence.as_deref() == sequence
+    let catalog = shared.catalog();
+    let same = |(kept, kept_sequence, kept_catalog, _): &(
+        Project,
+        Option<String>,
+        Arc<kerf_model::Catalog>,
+        kerf_compose::Compositor,
+    )| {
+        *kept == project
+            && kept_sequence.as_deref() == sequence
+            && Arc::ptr_eq(kept_catalog, &catalog)
     };
     let drawing = drawing.filter(same).or_else(|| {
         let compositor = kerf_compose::Compositor::new(
             &project,
-            kerf_model::Catalog::builtin(),
+            &catalog,
             &kerf_compose::ComposeOptions {
                 sequence: sequence.map(str::to_owned),
                 captions: true,
@@ -179,7 +192,12 @@ fn draw_signal(shared: &Shared, tx: &Outbox, time: f64, sequence: Option<&str>) 
             },
         )
         .ok()?;
-        Some((project.clone(), sequence.map(str::to_owned), compositor))
+        Some((
+            project.clone(),
+            sequence.map(str::to_owned),
+            Arc::clone(&catalog),
+            compositor,
+        ))
     });
     let Some(drawing) = drawing else {
         return;
@@ -195,7 +213,7 @@ fn draw_signal(shared: &Shared, tx: &Outbox, time: f64, sequence: Option<&str>) 
         let Some(_drawing) = shared.drawers.begin() else {
             return;
         };
-        drawing.2.frame16(at, (SIGNAL_WIDTH / width).min(1.0))
+        drawing.3.frame16(at, (SIGNAL_WIDTH / width).min(1.0))
     };
     *lock(&shared.analysis.signal_frame) = Some(SignalFrame {
         pixels: frame.rgba.into(),
@@ -260,7 +278,8 @@ fn measure(shared: &Shared, tx: &Outbox, sequence: Option<&str>) -> Event {
     {
         return event.clone();
     }
-    let mut project = match kerf_runtime::parse_document(&document) {
+    let catalog = shared.catalog.refresh_or_current();
+    let mut project = match kerf_runtime::parse_document_with_catalog(&document, &catalog) {
         Ok(project) => project,
         Err(error) => return failed(&error.message, Some(revision)),
     };
@@ -269,7 +288,7 @@ fn measure(shared: &Shared, tx: &Outbox, sequence: Option<&str>) -> Event {
     {
         return failed(&format!("no sequence `{id}`"), Some(revision));
     }
-    kerf_runtime::resolve_media_paths(&mut project, &shared.directory);
+    kerf_runtime::resolve_media_paths_with_catalog(&mut project, &catalog, &shared.directory);
     let running = |progress: f64| {
         Event::Loudness(LoudnessEvent::Running {
             progress,

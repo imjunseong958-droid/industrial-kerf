@@ -152,11 +152,20 @@ impl Placing {
     /// The clip `clip` of the guide `sequence` (the first when `None`) of `project`. Media
     /// is read from where the project's paths say, so resolve them first.
     pub fn new(project: &Project, sequence: Option<&str>, clip: &str) -> Result<Self> {
+        Self::new_with_catalog(project, Catalog::bundled(), sequence, clip)
+    }
+
+    pub fn new_with_catalog(
+        project: &Project,
+        catalog: &Catalog,
+        sequence: Option<&str>,
+        clip: &str,
+    ) -> Result<Self> {
         let target = crate::program::program_sequence(project, sequence)?;
         let drawing = |pass: Pass| {
             Compositor::new(
                 project,
-                Catalog::builtin(),
+                catalog,
                 &ComposeOptions {
                     sequence: Some(target.id.to_string()),
                     pass,
@@ -309,7 +318,19 @@ pub fn placed(
     take: &Path,
     rate: u32,
 ) -> Result<Placed> {
-    let mut placing = Placing::new(project, sequence, clip)?;
+    placed_with_catalog(project, Catalog::bundled(), sequence, clip, take, rate)
+}
+
+/// [`placed`] using an explicit project-scoped `catalog`.
+pub fn placed_with_catalog(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: Option<&str>,
+    clip: &str,
+    take: &Path,
+    rate: u32,
+) -> Result<Placed> {
+    let mut placing = Placing::new_with_catalog(project, catalog, sequence, clip)?;
     let ends = crate::program::program_sequence(project, sequence)?.duration();
     let size = placing.size();
     crate::media::index::small_color_frames(take, rate.max(1), size, |seconds, rgba| {

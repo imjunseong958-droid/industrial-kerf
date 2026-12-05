@@ -186,6 +186,7 @@ struct Seen<'a, G> {
 impl<'a, G> Seen<'a, G> {
     fn of(
         project: &Project,
+        catalog: &kerf_model::Catalog,
         clip: &str,
         what: For,
         drawing: &'a dyn Fn() -> Option<G>,
@@ -222,8 +223,12 @@ impl<'a, G> Seen<'a, G> {
                 "`{clip}` runs for {count} frames, and at most {MOST_FRAMES} are followed at a time: cut it where the shot ends"
             ).into());
         }
-        let drawer = kerf_engine::render::still::drawer(&seen, Some(sequence.id.as_str()))
-            .map_err(ShotError::from)?;
+        let drawer = kerf_engine::render::still::drawer_with_catalog(
+            &seen,
+            catalog,
+            Some(sequence.id.as_str()),
+        )
+        .map_err(ShotError::from)?;
         Ok(Self {
             drawer,
             at,
@@ -273,7 +278,17 @@ impl<'a, G> Seen<'a, G> {
 /// as it is followed. It is one frame, drawn before this returns: whoever keeps frames from
 /// being drawn does so around the call.
 pub fn picture(project: &Project, clip: &str, what: For) -> Result<Frame, ShotError> {
-    Ok(Seen::of(project, clip, what, &|| Some(()))?.draw(0))
+    picture_with_catalog(project, kerf_model::Catalog::bundled(), clip, what)
+}
+
+/// [`picture`] using an explicit project-scoped `catalog`.
+pub fn picture_with_catalog(
+    project: &Project,
+    catalog: &kerf_model::Catalog,
+    clip: &str,
+    what: For,
+) -> Result<Frame, ShotError> {
+    Ok(Seen::of(project, catalog, clip, what, &|| Some(()))?.draw(0))
 }
 
 fn within(points: &[[f64; 2]]) -> Result<(), ShotError> {
@@ -302,8 +317,25 @@ pub fn moves<G>(
     point: [f64; 2],
     drawing: impl Fn() -> Option<G>,
 ) -> Result<Option<Read>, ShotError> {
+    moves_with_catalog(
+        project,
+        kerf_model::Catalog::bundled(),
+        clip,
+        point,
+        drawing,
+    )
+}
+
+/// [`moves`] using an explicit project-scoped `catalog`.
+pub fn moves_with_catalog<G>(
+    project: &Project,
+    catalog: &kerf_model::Catalog,
+    clip: &str,
+    point: [f64; 2],
+    drawing: impl Fn() -> Option<G>,
+) -> Result<Option<Read>, ShotError> {
     within(&[point])?;
-    let seen = Seen::of(project, clip, For::Moves, &drawing)?;
+    let seen = Seen::of(project, catalog, clip, For::Moves, &drawing)?;
     let mut followed = kerf_track::follow(seen.count, point, seen.read());
     if seen.stopped() {
         return Ok(None);
@@ -399,12 +431,31 @@ pub fn matte<G>(
     outside: &[[f64; 2]],
     drawing: impl Fn() -> Option<G>,
 ) -> Result<Option<Read>, ShotError> {
+    matte_with_catalog(
+        project,
+        kerf_model::Catalog::bundled(),
+        clip,
+        inside,
+        outside,
+        drawing,
+    )
+}
+
+/// [`matte`] using an explicit project-scoped `catalog`.
+pub fn matte_with_catalog<G>(
+    project: &Project,
+    catalog: &kerf_model::Catalog,
+    clip: &str,
+    inside: &[[f64; 2]],
+    outside: &[[f64; 2]],
+    drawing: impl Fn() -> Option<G>,
+) -> Result<Option<Read>, ShotError> {
     if inside.is_empty() {
         return Err("point at what to cut out: at least one point on it".into());
     }
     within(inside)?;
     within(outside)?;
-    let seen = Seen::of(project, clip, For::Matte, &drawing)?;
+    let seen = Seen::of(project, catalog, clip, For::Matte, &drawing)?;
     let hints = Hints {
         inside: inside.to_vec(),
         outside: outside.to_vec(),

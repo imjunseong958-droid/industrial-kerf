@@ -217,8 +217,30 @@ impl Drawn {
     /// The named `sequence` (or first sequence) of `project`, drawn at most `frame_size`. `epoch`
     /// is the playback's seek counter: work asked for before the latest
     /// seek is skipped. A frame is drawn only while `drawers` lets it begin.
+    #[cfg(test)]
     pub fn open(
         project: &Project,
+        sequence: Option<&str>,
+        frame_size: Option<(u32, u32)>,
+        pass: kerf_model::Pass,
+        epoch: Arc<AtomicU64>,
+        drawers: &Drawers,
+    ) -> Result<Self, PlaybackError> {
+        Self::open_with_catalog(
+            project,
+            Catalog::bundled(),
+            sequence,
+            frame_size,
+            pass,
+            epoch,
+            drawers,
+        )
+    }
+
+    /// [`Self::open`] using an explicit project-scoped `catalog`.
+    pub fn open_with_catalog(
+        project: &Project,
+        catalog: &Catalog,
         sequence: Option<&str>,
         frame_size: Option<(u32, u32)>,
         pass: kerf_model::Pass,
@@ -233,7 +255,7 @@ impl Drawn {
             frame_folder: kerf_compose::default_frame_folder(),
             ..ComposeOptions::default()
         };
-        let compositor = Compositor::new(project, Catalog::builtin(), &options)
+        let compositor = Compositor::new(project, catalog, &options)
             .map_err(|error| PlaybackError::InvalidProject(error.to_string()))?;
         let (width, height) = compositor.size();
         let (width, height) = (f64::from(width.max(1)), f64::from(height.max(1)));

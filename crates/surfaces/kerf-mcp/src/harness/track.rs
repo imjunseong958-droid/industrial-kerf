@@ -128,8 +128,9 @@ impl KerfMcpRouter {
             ),
             None => None,
         };
+        let catalog = self.catalog();
         let mut resolved = project.clone();
-        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
         // The clip that will follow a point is not drawn while the point is followed, or what
         // was followed would be the clip.
         if let (Some(_), Some(at)) = (
@@ -143,7 +144,7 @@ impl KerfMcpRouter {
         // One drawer for the run: its frames are decoded once through. One made for each
         // frame decoded each from its media's last keyframe again, and following a point for
         // five seconds of a clip with one keyframe took 70 s.
-        let drawer = kerf_engine::render::still::drawer(&resolved, Some(id))
+        let drawer = kerf_engine::render::still::drawer_with_catalog(&resolved, &catalog, Some(id))
             .map_err(|error| McpError::new(McpCode::RenderFailed, error.to_string()))?;
         let read = |index: usize| {
             let at = rate.time_of(first + index as i64);
@@ -302,8 +303,9 @@ impl KerfMcpRouter {
         proposal: Option<&str>,
         tc: &TrackCameraInput,
     ) -> Result<Value, McpError> {
+        let catalog = self.catalog();
         let mut resolved = project.clone();
-        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
         let seq = program(&resolved, sequence)?;
         let seq_id = seq.id.as_str();
 
@@ -329,6 +331,7 @@ impl KerfMcpRouter {
             exclude_bbox: tc.exclude_box,
             split_cuts: tc.split_cuts.unwrap_or(true),
             project_dir: Some(self.dir.clone()),
+            catalog: Some(std::sync::Arc::clone(&catalog)),
             reserved_ids,
             ..CameraTrackSpec::default()
         };

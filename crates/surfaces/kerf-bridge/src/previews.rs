@@ -218,6 +218,7 @@ fn find_clip<'a>(project: &'a Project, id: &str) -> Option<(&'a Sequence, &'a Cl
 fn compose(
     drawers: &Drawers,
     project: &Project,
+    catalog: &Catalog,
     sequence: &Sequence,
     at: Time,
     width: u32,
@@ -226,7 +227,7 @@ fn compose(
     let _drawing = drawers.begin()?;
     let compositor = Compositor::new(
         project,
-        Catalog::builtin(),
+        catalog,
         &ComposeOptions {
             sequence: Some(sequence.id.to_string()),
             captions: false,
@@ -292,7 +293,7 @@ pub(crate) fn resample(rgba: &[u8], from: (u32, u32), to: (u32, u32)) -> Option<
 /// `clip` alone on `sequence` of `project`, with `effects` in place of its
 /// own, drawn by the compositor at `at`.
 fn compose_clip(
-    drawers: &Drawers,
+    shared: &Shared,
     project: &Project,
     sequence: &Sequence,
     clip: &Clip,
@@ -310,13 +311,15 @@ fn compose_clip(
     lone.tracks = vec![track];
     lone.markers.clear();
     let lone = lone.clone();
-    compose(drawers, &project, &lone, at, width)
+    let catalog = shared.catalog();
+    compose(&shared.drawers, &project, &catalog, &lone, at, width)
 }
 
 /// Generator `def` with `given` parameters alone on black, on a canvas
 /// shaped like `like`, at its first frame.
 fn compose_generator(
     drawers: &Drawers,
+    catalog: &Catalog,
     def: &FxDef,
     given: Option<&Map<String, Json>>,
     like: Option<&Sequence>,
@@ -363,7 +366,7 @@ fn compose_generator(
         sequences: vec![sequence.clone()],
         ..Project::default()
     };
-    compose(drawers, &project, &sequence, Time::ZERO, width)
+    compose(drawers, &project, catalog, &sequence, Time::ZERO, width)
 }
 
 /// The clip's picture on the frame of its sequence showing at `at`, decoded from its media,
@@ -490,13 +493,14 @@ pub(crate) fn run(
     let found = find_clip(&project, &request.clip);
     let width = request.width.clamp(16, MAX_WIDTH) & !1;
     let mut picture: Option<Option<Picture>> = None;
+    let catalog = shared.catalog.refresh_or_current();
     for entry in &request.effects {
         if shared.closed.load(Ordering::SeqCst)
             || shared.effect_previews.load(Ordering::SeqCst) != generation
         {
             return Ok(());
         }
-        let Some(def) = Catalog::builtin().fx(entry.fx()) else {
+        let Some(def) = catalog.fx(entry.fx()) else {
             continue;
         };
         let Some(plan) = plan(def) else {
@@ -510,7 +514,7 @@ pub(crate) fn run(
                     .map(|(sequence, _)| sequence)
                     .or_else(|| active.as_deref().and_then(|id| project.sequence(id)))
                     .or(project.sequences.first());
-                compose_generator(&shared.drawers, def, entry.params(), like, width)
+                compose_generator(&shared.drawers, &catalog, def, entry.params(), like, width)
             }
             Plan::Effect => {
                 let (sequence, clip) =
@@ -530,15 +534,7 @@ pub(crate) fn run(
                         let at = Time::from_seconds(request.at)
                             .unwrap_or(Time::ZERO)
                             .clamp(clip.start, clip.end() - sequence.rate.frame_duration());
-                        compose_clip(
-                            &shared.drawers,
-                            &project,
-                            sequence,
-                            clip,
-                            effects,
-                            at,
-                            width,
-                        )
+                        compose_clip(shared, &project, sequence, clip, effects, at, width)
                     }
                 }
             }

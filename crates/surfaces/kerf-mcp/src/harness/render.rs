@@ -4,7 +4,7 @@
 use super::tools::{input, BundleInput, RenderInput};
 use super::{program, program_position};
 use crate::{engine_error, Begins, KerfMcpRouter, McpCode, McpError};
-use kerf_engine::render::still::{write_multipass_bundle, MultipassBundleSpec};
+use kerf_engine::render::still::{write_multipass_bundle_with_catalog, MultipassBundleSpec};
 use kerf_model::Time;
 use kerf_runtime::{ErrorCode, RenderJob, RenderQuality, RenderRange, RenderStatus};
 use serde_json::{json, Value};
@@ -117,8 +117,9 @@ impl KerfMcpRouter {
         let sequence = program(&project, sequence)?;
         let (id, name) = (sequence.id.to_string(), sequence.name.clone());
         // Another editor finds a file by where it is, not by where the project is.
+        let catalog = self.catalog();
         let directory = self.runtime.directory();
-        kerf_runtime::resolve_media_paths(&mut project, directory);
+        kerf_runtime::resolve_media_paths_with_catalog(&mut project, &catalog, directory);
         let output = directory.join("deliveries").join(format!(
             "{}.{}",
             file_stem(&name, &id),
@@ -172,9 +173,10 @@ impl KerfMcpRouter {
             ));
         }
         let out_path = self.dir.join(rel_path);
+        let catalog = self.catalog();
         let (revision, project) = self.project_at(proposal)?;
         let mut resolved = project.clone();
-        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
         let seq = program(&resolved, sequence)?;
         let seq_id = seq.id.as_str();
         let still_at =
@@ -220,8 +222,9 @@ impl KerfMcpRouter {
             };
             pass_specs.push((name.as_str(), p));
         }
-        let rep = write_multipass_bundle(
+        let rep = write_multipass_bundle_with_catalog(
             &resolved,
+            &catalog,
             &MultipassBundleSpec {
                 sequence: Some(seq_id),
                 passes: &pass_specs,

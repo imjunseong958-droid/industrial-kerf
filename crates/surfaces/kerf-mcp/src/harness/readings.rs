@@ -4,7 +4,7 @@
 //! either side of its cuts; and how recordings line up by their sound.
 
 use super::tools::LookInput;
-use super::{catalog, program, program_position, resolve_project_source_path, SCOPE_WIDTH};
+use super::{program, program_position, resolve_project_source_path, SCOPE_WIDTH};
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
 use kerf_engine::media::derivatives::DerivativeCache;
 use kerf_lang::Clock;
@@ -28,11 +28,12 @@ impl KerfMcpRouter {
     ) -> Result<Value, McpError> {
         let sequence = program(project, sequence)?;
         let duration = sequence.duration();
+        let catalog = self.catalog();
         let mut resolved = project.clone();
-        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
         let compositor = kerf_compose::Compositor::new(
             &resolved,
-            catalog(),
+            &catalog,
             &kerf_compose::ComposeOptions {
                 sequence: Some(sequence.id.to_string()),
                 accel: kerf_compose::Accel::Always,
@@ -95,8 +96,9 @@ impl KerfMcpRouter {
     ) -> Result<Value, McpError> {
         let sequence = program(project, sequence)?;
         let duration = sequence.duration();
+        let catalog = self.catalog();
         let mut resolved = project.clone();
-        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
         let mut frames = Vec::with_capacity(at.len());
         for text in at {
             let time = program_position(project, sequence, text)?;
@@ -110,9 +112,13 @@ impl KerfMcpRouter {
                     ),
                 ));
             }
-            let showing =
-                kerf_engine::analysis::shows::showing(&resolved, Some(sequence.id.as_str()), time)
-                    .map_err(|error| McpError::new(McpCode::RenderFailed, error.to_string()))?;
+            let showing = kerf_engine::analysis::shows::showing_with_catalog(
+                &resolved,
+                &catalog,
+                Some(sequence.id.as_str()),
+                time,
+            )
+            .map_err(|error| McpError::new(McpCode::RenderFailed, error.to_string()))?;
             let inspection =
                 kerf_engine::analysis::shows::analyze_showing(sequence, &showing, time);
             let clips: Vec<Value> = showing
@@ -195,11 +201,16 @@ impl KerfMcpRouter {
             }
             times.push(time);
         }
+        let catalog = self.catalog();
         let mut resolved = project.clone();
-        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
-        let standing =
-            kerf_engine::analysis::stands::standing(&resolved, Some(sequence.id.as_str()), &times)
-                .map_err(|error| McpError::new(McpCode::RenderFailed, error.to_string()))?;
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
+        let standing = kerf_engine::analysis::stands::standing_with_catalog(
+            &resolved,
+            &catalog,
+            Some(sequence.id.as_str()),
+            &times,
+        )
+        .map_err(|error| McpError::new(McpCode::RenderFailed, error.to_string()))?;
         Ok(crate::stands::said(&standing))
     }
 
@@ -234,10 +245,12 @@ impl KerfMcpRouter {
         } else {
             None
         };
+        let catalog = self.catalog();
         let mut resolved = project.clone();
-        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
-        let seen = kerf_engine::analysis::eye::eye(
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
+        let seen = kerf_engine::analysis::eye::eye_with_catalog(
             &resolved,
+            &catalog,
             Some(sequence.id.as_str()),
             range,
             subjects,
@@ -263,8 +276,9 @@ impl KerfMcpRouter {
         if ids.len() < 2 {
             return Err(invalid("`sync` lines up two or more media".to_owned()));
         }
+        let catalog = self.catalog();
         let mut resolved = project.clone();
-        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
         let mut media = Vec::with_capacity(ids.len());
         for id in ids {
             let found = resolved
@@ -371,11 +385,18 @@ impl KerfMcpRouter {
             moment(&input.from, Time::ZERO)?,
             moment(&input.to, duration)?,
         );
+        let catalog = self.catalog();
         let mut resolved = project.clone();
-        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
         let mut findings = Vec::new();
-        let (read, of) =
-            crate::text_lint::contrast_of(&resolved, sequence, (from, to), |_| true, &mut findings);
+        let (read, of) = crate::text_lint::contrast_of(
+            &resolved,
+            &catalog,
+            sequence,
+            (from, to),
+            |_| true,
+            &mut findings,
+        );
         // The same frames say what the edge of the frame cuts off.
         let (clipped, findings): (Vec<_>, Vec<_>) = findings
             .into_iter()
@@ -484,8 +505,9 @@ impl KerfMcpRouter {
         }
         let sequence = program(project, input.sequence.as_deref())?;
         let clock = Clock::of_sequence(sequence);
+        let catalog = self.catalog();
         let mut resolved = project.clone();
-        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
         let entry = self.program_entry(
             &resolved,
             sequence.id.as_str(),
@@ -559,10 +581,11 @@ impl KerfMcpRouter {
     ) -> Result<Value, McpError> {
         let sequence = program(project, sequence)?;
         let duration = sequence.duration();
+        let catalog = self.catalog();
         // What scopes read of `sequence` of `project` at `time`.
         let read = |project: &Project, sequence: &Sequence, time: Time| {
             let mut resolved = project.clone();
-            kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
+            kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
             // Scopes read a few hundred samples across, so a smaller frame reads the same.
             let scale = (SCOPE_WIDTH / f64::from(sequence.width.max(1))).min(1.0);
             // An HDR sequence is read by the signal it masters to, and not what a monitor
@@ -574,8 +597,12 @@ impl KerfMcpRouter {
             };
             let id = Some(sequence.id.as_str());
             let drawn = match hdr {
-                Some(_) => kerf_engine::render::still::draw_signal(&resolved, id, time, scale),
-                None => kerf_engine::render::still::draw_frame(&resolved, id, time, scale),
+                Some(_) => kerf_engine::render::still::draw_signal_with_catalog(
+                    &resolved, &catalog, id, time, scale,
+                ),
+                None => kerf_engine::render::still::draw_frame_with_catalog(
+                    &resolved, &catalog, id, time, scale,
+                ),
             };
             let frame =
                 drawn.map_err(|error| McpError::new(McpCode::RenderFailed, error.to_string()))?;

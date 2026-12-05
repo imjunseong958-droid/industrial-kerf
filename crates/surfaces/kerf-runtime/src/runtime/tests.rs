@@ -761,10 +761,13 @@ fn interrupted_checkpoint_write_recovers_from_complete_temp_file() {
 fn state_from_an_older_runtime_is_preserved_and_the_project_reopened() {
     let directory = std::env::temp_dir().join(format!("kerf-runtime-old-state-{}", unique_id()));
     fs::create_dir_all(&directory).unwrap();
-    let document = kernel::print(&Project {
-        name: "Earlier".into(),
-        ..kernel::empty_project()
-    });
+    let document = kernel::print(
+        &Project {
+            name: "Earlier".into(),
+            ..kernel::empty_project()
+        },
+        Catalog::bundled(),
+    );
     fs::write(directory.join(PROJECT_FILE), &document).unwrap();
     let old_checkpoint = br#"{"format_version":3,"project":"","revision":7}"#;
     fs::write(directory.join(CHECKPOINT_FILE), old_checkpoint).unwrap();
@@ -1441,4 +1444,99 @@ fn extended_typed_ops_execute_and_get_state_selects_each_sequence() {
 
     drop(runtime);
     let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn concurrent_runtimes_isolate_project_looks_across_edits_and_checkpoints() {
+    let dir_a = std::env::temp_dir().join(format!("kerf-rt-look-a-{}", unique_id()));
+    let dir_b = std::env::temp_dir().join(format!("kerf-rt-look-b-{}", unique_id()));
+    let looks_a = kerf_model::look::project_looks(&dir_a);
+    let looks_b = kerf_model::look::project_looks(&dir_b);
+    fs::create_dir_all(&looks_a).unwrap();
+    fs::create_dir_all(&looks_b).unwrap();
+
+    fs::write(
+        looks_a.join("only_a.kerflook"),
+        "kerf-look 1\n\
+         look look.rt.only_a version=1 name=\"Only A\" category=\"Test\" on=clip\n\
+           doc \"Runtime A look\"\n\
+           set x=0.1\n",
+    )
+    .unwrap();
+    fs::write(
+        looks_b.join("only_b.kerflook"),
+        "kerf-look 1\n\
+         look look.rt.only_b version=1 name=\"Only B\" category=\"Test\" on=clip\n\
+           doc \"Runtime B look\"\n\
+           set x=-0.1\n",
+    )
+    .unwrap();
+
+    let mut rt_a = Runtime::open(&dir_a).unwrap();
+    let mut rt_b = Runtime::open(&dir_b).unwrap();
+
+    let base_script = "track add V1 video\ninsert gen=solid@1 at=0f dur=24f on=V1 as=c1\n";
+    let state_a = rt_a
+        .apply_script_request(
+            "ui",
+            "a-1",
+            &format!("{base_script}fx c1 add look.rt.only_a@1\n"),
+            0,
+        )
+        .unwrap();
+    let state_b = rt_b
+        .apply_script_request(
+            "ui",
+            "b-1",
+            &format!("{base_script}fx c1 add look.rt.only_b@1\n"),
+            0,
+        )
+        .unwrap();
+
+    assert_eq!(state_a.projection_status, ProjectionStatus::Current);
+    assert_eq!(state_b.projection_status, ProjectionStatus::Current);
+    assert!(state_a.document.contains("fx look.rt.only_a@1"));
+    assert!(state_b.document.contains("fx look.rt.only_b@1"));
+
+    // Cross-project look application must be refused by each runtime.
+    let err_a = rt_a
+        .apply_script_request("ui", "a-bad", "fx c1 add look.rt.only_b@1\n", 1)
+        .unwrap_err();
+    assert_eq!(err_a.code, ErrorCode::EditRejected);
+    let err_b = rt_b
+        .apply_script_request("ui", "b-bad", "fx c1 add look.rt.only_a@1\n", 1)
+        .unwrap_err();
+    assert_eq!(err_b.code, ErrorCode::EditRejected);
+
+    // Persisting checkpoints and reopening both projects must deserialize project looks cleanly.
+    rt_a.persist_checkpoint().unwrap();
+    rt_b.persist_checkpoint().unwrap();
+    drop(rt_a);
+    drop(rt_b);
+
+    let reopened_a = Runtime::open(&dir_a).unwrap();
+    let reopened_b = Runtime::open(&dir_b).unwrap();
+    assert_eq!(
+        reopened_a.snapshot().projection_status,
+        ProjectionStatus::Current
+    );
+    assert_eq!(
+        reopened_b.snapshot().projection_status,
+        ProjectionStatus::Current
+    );
+    assert!(reopened_a
+        .snapshot()
+        .document
+        .contains("fx look.rt.only_a@1"));
+    assert!(reopened_b
+        .snapshot()
+        .document
+        .contains("fx look.rt.only_b@1"));
+    assert!(Catalog::bundled().look("look.rt.only_a", 1).is_none());
+    assert!(Catalog::bundled().look("look.rt.only_b", 1).is_none());
+
+    drop(reopened_a);
+    drop(reopened_b);
+    let _ = fs::remove_dir_all(dir_a);
+    let _ = fs::remove_dir_all(dir_b);
 }

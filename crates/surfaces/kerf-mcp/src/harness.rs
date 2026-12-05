@@ -173,12 +173,8 @@ fn bounded_lines(text: &str, max: usize, note: &str) -> String {
     format!("{}{note}\n", &text[..end])
 }
 
-fn catalog() -> &'static Catalog {
-    Catalog::builtin()
-}
-
-fn parse(text: &str) -> Result<Project, McpError> {
-    parse_document(text, catalog())
+fn parse(text: &str, catalog: &Catalog) -> Result<Project, McpError> {
+    parse_document(text, catalog)
         .map(|document| document.project)
         .map_err(|errors| McpError::new(McpCode::InvalidProject, diagnostics(&errors)))
 }
@@ -287,8 +283,9 @@ impl KerfMcpRouter {
     /// The current revision and the project, or what the pending
     /// `proposal` would make of it.
     pub(crate) fn project_at(&self, proposal: Option<&str>) -> Result<(u64, Project), McpError> {
+        let catalog = self.catalog();
         let (revision, document) = self.runtime.get_document(false)?;
-        let project = parse(&document)?;
+        let project = parse(&document, &catalog)?;
         let Some(id) = proposal else {
             return Ok((revision, project));
         };
@@ -303,7 +300,7 @@ impl KerfMcpRouter {
                 ),
             ));
         }
-        let proposed = apply_script(&project, catalog(), &script)
+        let proposed = apply_script(&project, &catalog, &script)
             .map_err(|errors| McpError::new(McpCode::ProposalStale, diagnostics(&errors)))?;
         Ok((revision, proposed.project))
     }

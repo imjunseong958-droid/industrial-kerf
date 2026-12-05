@@ -70,8 +70,9 @@ impl Runtime {
             return replayed;
         }
         self.check_revision(Some(base_revision))?;
+        let catalog = self.catalog();
         let (mut candidate, change) =
-            self.edit_candidate(edit.run(&self.state.project, &self.facts())?);
+            self.edit_candidate(edit.run(&self.state.project, &catalog, &self.facts())?);
         candidate.proposals = proposals;
         candidate.revision_time = Some(timestamp());
         if let Some(index) = accepted {
@@ -191,10 +192,11 @@ impl Runtime {
             project: Arc::new(self.state.project.clone()),
         });
         bound_history(&mut to);
+        let catalog = self.catalog();
         let change = Change {
             script: None,
             document: None,
-            digest: digest(&project),
+            digest: digest(&project, &catalog),
         };
         match direction {
             Direction::Undo => (project, from, to, change),
@@ -251,8 +253,9 @@ impl Runtime {
                 kernel::import_media(&self.state.project, &stored, probe.as_ref())?;
             (ops, media_id, Some(clip_id))
         };
+        let catalog = self.catalog();
         let (mut candidate, change) =
-            self.edit_candidate(kernel::apply_ops(&self.state.project, &ops)?);
+            self.edit_candidate(kernel::apply_ops(&self.state.project, &catalog, &ops)?);
         let media_id = media_id.to_string();
         let clip_id = clip_id.map(|clip| clip.to_string()).unwrap_or_default();
         let record = ImportRecord::new(
@@ -324,8 +327,12 @@ impl Runtime {
         // No probe reads a reel or a recipe, so those the media was given stay.
         replacement.reel.clone_from(&existing.reel);
         replacement.recipe.clone_from(&existing.recipe);
-        let (mut candidate, change) =
-            self.edit_candidate(kernel::replace_media(&self.state.project, replacement)?);
+        let catalog = self.catalog();
+        let (mut candidate, change) = self.edit_candidate(kernel::replace_media(
+            &self.state.project,
+            &catalog,
+            replacement,
+        )?);
         let operation = candidate.record_operation(operation, fingerprint);
         let proposals = candidate.proposals.clone();
         let snapshot = self.commit_candidate(

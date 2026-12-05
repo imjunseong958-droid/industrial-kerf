@@ -27,13 +27,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-pub(crate) fn catalog() -> &'static Catalog {
-    Catalog::builtin()
-}
-
 /// The canonical text of a project.
-pub(crate) fn print(project: &Project) -> String {
-    print_document(project, catalog(), PrintOptions::default())
+pub(crate) fn print(project: &Project, catalog: &Catalog) -> String {
+    print_document(project, catalog, PrintOptions::default())
 }
 
 /// The length of the program: the first sequence.
@@ -88,7 +84,16 @@ pub(crate) fn time_range(
 /// project so it can move; renderers and players run elsewhere and need
 /// them resolved.
 pub fn resolve_media_paths(project: &mut Project, directory: &std::path::Path) {
-    project.resolve_paths(catalog(), directory);
+    resolve_media_paths_with_catalog(project, Catalog::bundled(), directory);
+}
+
+/// [`resolve_media_paths`] using an explicit project-scoped `catalog`.
+pub fn resolve_media_paths_with_catalog(
+    project: &mut Project,
+    catalog: &Catalog,
+    directory: &std::path::Path,
+) {
+    project.resolve_paths(catalog, directory);
 }
 
 /// Point media at their proxies where `directory`'s cache has one. Paths
@@ -463,18 +468,22 @@ pub(crate) fn background_work(directory: &Path) -> (bool, Option<Instant>) {
 }
 
 /// The document of `project` with media paths resolved, for a renderer.
-pub(crate) fn renderable(project: &Project, directory: &std::path::Path) -> String {
+pub(crate) fn renderable(
+    project: &Project,
+    catalog: &Catalog,
+    directory: &std::path::Path,
+) -> String {
     let mut project = project.clone();
-    resolve_media_paths(&mut project, directory);
-    print(&project)
+    resolve_media_paths_with_catalog(&mut project, catalog, directory);
+    print(&project, catalog)
 }
 
-pub(crate) fn print_annotated(project: &Project) -> String {
-    print_document(project, catalog(), PrintOptions { annotate: true })
+pub(crate) fn print_annotated(project: &Project, catalog: &Catalog) -> String {
+    print_document(project, catalog, PrintOptions { annotate: true })
 }
 
-pub(crate) fn parse(text: &str) -> Result<Project, RuntimeError> {
-    parse_document(text, catalog())
+pub(crate) fn parse(text: &str, catalog: &Catalog) -> Result<Project, RuntimeError> {
+    parse_document(text, catalog)
         .map(|document| document.project)
         .map_err(|errors| diagnostics_error(ErrorCode::InvalidProject, &errors))
 }
@@ -541,30 +550,39 @@ impl Edit {
     /// Run a canonical (already macro-expanded / `print_ops`-serialized) script on `project`
     /// without re-running macro expansion, so literal `${...}` or `let ...` in strings never fail
     /// journal replay or proposal acceptance.
-    pub fn run_canonical_script(project: &Project, script: &str) -> Result<Edited, RuntimeError> {
-        let applied = kerf_lang::apply_script_expanded_with(project, catalog(), &NoFacts, script)
+    pub fn run_canonical_script(
+        project: &Project,
+        catalog: &Catalog,
+        script: &str,
+    ) -> Result<Edited, RuntimeError> {
+        let applied = kerf_lang::apply_script_expanded_with(project, catalog, &NoFacts, script)
             .map_err(|errors| diagnostics_error(ErrorCode::EditRejected, &errors))?;
         Ok(Edited {
-            script: print_ops(project, catalog(), &applied.ops),
+            script: print_ops(project, catalog, &applied.ops),
             project: applied.project,
         })
     }
 
     /// Run the edit on `project`; script lines that read analysis read it
     /// from `facts`.
-    pub fn run(&self, project: &Project, facts: &dyn Facts) -> Result<Edited, RuntimeError> {
+    pub fn run(
+        &self,
+        project: &Project,
+        catalog: &Catalog,
+        facts: &dyn Facts,
+    ) -> Result<Edited, RuntimeError> {
         match self {
             Self::Script { script } => {
-                let applied = apply_script_with(project, catalog(), facts, script)
+                let applied = apply_script_with(project, catalog, facts, script)
                     .map_err(|errors| diagnostics_error(ErrorCode::EditRejected, &errors))?;
                 Ok(Edited {
-                    script: print_ops(project, catalog(), &applied.ops),
+                    script: print_ops(project, catalog, &applied.ops),
                     project: applied.project,
                 })
             }
             Self::Ops { ops } => {
-                let ops = lower_ops(project, ops)?;
-                apply_ops(project, &ops)
+                let ops = lower_ops(project, catalog, ops)?;
+                apply_ops(project, catalog, &ops)
             }
         }
     }
@@ -578,17 +596,18 @@ impl Edit {
 pub(crate) fn forward(
     base: &Project,
     current: &Project,
+    catalog: &Catalog,
     script: &str,
 ) -> Result<Edited, RuntimeError> {
     let refused =
         |errors: Vec<Diagnostic>| diagnostics_error(ErrorCode::ProposalNotForwarded, &errors);
-    let forwarded = bring_forward(base, current, catalog(), script).map_err(refused)?;
+    let forwarded = bring_forward(base, current, catalog, script).map_err(refused)?;
     // What is kept is the script, so it is the script that has to make this
     // project.
     let edited = Edit::Script {
-        script: print_ops(current, catalog(), &forwarded.ops),
+        script: print_ops(current, catalog, &forwarded.ops),
     }
-    .run(current, &NoFacts)
+    .run(current, catalog, &NoFacts)
     .map_err(|error| RuntimeError::new(ErrorCode::ProposalNotForwarded, error.message))?;
     if edited.project != forwarded.project {
         return Err(RuntimeError::new(
@@ -599,10 +618,14 @@ pub(crate) fn forward(
     Ok(edited)
 }
 
-pub(crate) fn apply_ops(project: &Project, ops: &[Op]) -> Result<Edited, RuntimeError> {
-    let (next, _) = apply(project, catalog(), ops).map_err(rejected_error)?;
+pub(crate) fn apply_ops(
+    project: &Project,
+    catalog: &Catalog,
+    ops: &[Op],
+) -> Result<Edited, RuntimeError> {
+    let (next, _) = apply(project, catalog, ops).map_err(rejected_error)?;
     Ok(Edited {
-        script: print_ops(project, catalog(), ops),
+        script: print_ops(project, catalog, ops),
         project: next,
     })
 }
@@ -788,7 +811,11 @@ fn assumed_media(
 /// Swap the file behind `media.id` for the one `media` describes. Every
 /// clip keeps its timing; a file one no longer fits is refused with the
 /// clips (and transitions) it would break.
-pub(crate) fn replace_media(project: &Project, mut media: Media) -> Result<Edited, RuntimeError> {
+pub(crate) fn replace_media(
+    project: &Project,
+    catalog: &Catalog,
+    mut media: Media,
+) -> Result<Edited, RuntimeError> {
     let (id, path) = (media.id.clone(), media.path.clone());
     // Clips keep their timing, so the file is taken to keep its own: what the media was lined
     // up with, a file read from disk having nothing to say of it, it still is.
@@ -802,7 +829,7 @@ pub(crate) fn replace_media(project: &Project, mut media: Media) -> Result<Edite
     let mut ops = vec![Op::ReplaceMedia(media)];
     if let Some(before) = before.filter(|before| *before != path) {
         ops.extend(
-            clips_reading_file(project, &before)
+            clips_reading_file(project, catalog, &before)
                 .into_iter()
                 .map(|(clip, name)| Op::Set {
                     clip,
@@ -813,7 +840,7 @@ pub(crate) fn replace_media(project: &Project, mut media: Media) -> Result<Edite
                 }),
         );
     }
-    let (next, _) = apply(project, catalog(), &ops).map_err(|rejected| {
+    let (next, _) = apply(project, catalog, &ops).map_err(|rejected| {
         let reasons: Vec<String> = rejected
             .diagnostics
             .iter()
@@ -825,14 +852,14 @@ pub(crate) fn replace_media(project: &Project, mut media: Media) -> Result<Edite
         )
     })?;
     Ok(Edited {
-        script: print_ops(project, catalog(), &ops),
+        script: print_ops(project, catalog, &ops),
         project: next,
     })
 }
 
 /// Each generator clip, with the name of its file parameter, that reads the
 /// file at `path` (a path as the document writes it).
-fn clips_reading_file(project: &Project, path: &str) -> Vec<(Id, String)> {
+fn clips_reading_file(project: &Project, catalog: &Catalog, path: &str) -> Vec<(Id, String)> {
     let mut found = Vec::new();
     for clip in project
         .sequences
@@ -843,7 +870,7 @@ fn clips_reading_file(project: &Project, path: &str) -> Vec<(Id, String)> {
         let Content::Generator { fx, params, .. } = &clip.content else {
             continue;
         };
-        let Some(def) = catalog().fx(fx.as_str()) else {
+        let Some(def) = catalog.fx(fx.as_str()) else {
             continue;
         };
         for (name, param) in params {
@@ -878,8 +905,12 @@ fn new_track_id(sequence: &Sequence, kind: TrackKind) -> Id {
 pub const RATE_NEEDS_EMPTY: &str = "Frame rate can change only while the sequence is empty";
 
 /// The clip content a generator makes; keyframes count frames of `rate`.
-fn generator_content(spec: &GeneratorSpec, rate: Rate) -> Result<Content, RuntimeError> {
-    let def = catalog()
+fn generator_content(
+    catalog: &Catalog,
+    spec: &GeneratorSpec,
+    rate: Rate,
+) -> Result<Content, RuntimeError> {
+    let def = catalog
         .fx(&spec.fx)
         .ok_or_else(|| invalid(format!("no generator `{}`", spec.fx)))?;
     if def.kind != FxKind::Generator {
@@ -986,13 +1017,14 @@ fn mask_mode(mode: &Option<String>) -> Result<Option<MaskMode>, RuntimeError> {
 /// A mask's properties, as `fx_params` reads an effect's.
 /// Keyframes count frames of `rate`, the rate of the clip's sequence.
 fn mask_params(
+    catalog: &Catalog,
     params: &BTreeMap<String, EditParam>,
     rate: Option<Rate>,
 ) -> Result<Vec<(String, Option<Param>)>, RuntimeError> {
     params
         .iter()
         .map(|(name, value)| {
-            let def = catalog()
+            let def = catalog
                 .mask_prop(name)
                 .ok_or_else(|| invalid(format!("a mask has no property `{name}`")))?;
             Ok((name.clone(), param_value(name, def, value, rate)?))
@@ -1027,12 +1059,16 @@ fn edit_ids(texts: &[String]) -> Result<Vec<Id>, RuntimeError> {
 /// Lower typed operations to kernel operations. Each one is read against the
 /// project as the earlier ones leave it, so later operations may name clips
 /// that earlier ones created.
-pub(crate) fn lower_ops(project: &Project, ops: &[EditOp]) -> Result<Vec<Op>, RuntimeError> {
+pub(crate) fn lower_ops(
+    project: &Project,
+    catalog: &Catalog,
+    ops: &[EditOp],
+) -> Result<Vec<Op>, RuntimeError> {
     let mut state = project.clone();
     let mut lowered = Vec::with_capacity(ops.len());
     for op in ops {
-        let ops = lower(&state, op)?;
-        state = apply(&state, catalog(), &ops).map_err(rejected_error)?.0;
+        let ops = lower(&state, catalog, op)?;
+        state = apply(&state, catalog, &ops).map_err(rejected_error)?.0;
         lowered.extend(ops);
     }
     Ok(lowered)
@@ -1040,7 +1076,7 @@ pub(crate) fn lower_ops(project: &Project, ops: &[EditOp]) -> Result<Vec<Op>, Ru
 
 /// Lower one typed operation, read against `project`. Most lower to one
 /// kernel operation; `set-track` and `add-track` may lower to two.
-fn lower(project: &Project, op: &EditOp) -> Result<Vec<Op>, RuntimeError> {
+fn lower(project: &Project, catalog: &Catalog, op: &EditOp) -> Result<Vec<Op>, RuntimeError> {
     Ok(vec![match op {
         EditOp::Trim {
             clip,
@@ -1113,20 +1149,20 @@ fn lower(project: &Project, op: &EditOp) -> Result<Vec<Op>, RuntimeError> {
                 tracks: tracks.as_deref().map(edit_ids).transpose()?,
             }
         }
-        EditOp::Set { .. } => lower_set(project, op)?,
+        EditOp::Set { .. } => lower_set(project, catalog, op)?,
         EditOp::Speed { clip, speed, ramp } => lower_speed(project, clip, speed, ramp)?,
         EditOp::FxAdd {
             clip,
             fx,
             params,
             index,
-        } => lower_fx_add(project, clip, fx, params, *index)?,
+        } => lower_fx_add(project, catalog, clip, fx, params, *index)?,
         EditOp::FxSet {
             clip,
             index,
             enabled,
             params,
-        } => lower_fx_set(project, clip, *index, *enabled, params)?,
+        } => lower_fx_set(project, catalog, clip, *index, *enabled, params)?,
         EditOp::FxRemove { clip, index } => Op::FxRemove {
             clip: edit_id(clip)?,
             index: *index,
@@ -1140,13 +1176,13 @@ fn lower(project: &Project, op: &EditOp) -> Result<Vec<Op>, RuntimeError> {
             clip: edit_id(clip)?,
             index: *index,
         },
-        EditOp::TransitionAdd { .. } => lower_transition_add(project, op)?,
+        EditOp::TransitionAdd { .. } => lower_transition_add(project, catalog, op)?,
         EditOp::TransitionSet {
             id,
             frames,
             align,
             params,
-        } => lower_transition_set(project, id, *frames, align, params)?,
+        } => lower_transition_set(project, catalog, id, *frames, align, params)?,
         EditOp::TransitionRemove { id } => Op::RemoveTransition { id: edit_id(id)? },
         EditOp::BusAdd {
             id,
@@ -1172,7 +1208,7 @@ fn lower(project: &Project, op: &EditOp) -> Result<Vec<Op>, RuntimeError> {
                 bus,
             }
         }
-        EditOp::BusSet { .. } => lower_bus_set(project, op)?,
+        EditOp::BusSet { .. } => lower_bus_set(project, catalog, op)?,
         EditOp::BusRemove {
             bus,
             sequence: seq_id,
@@ -1186,7 +1222,14 @@ fn lower(project: &Project, op: &EditOp) -> Result<Vec<Op>, RuntimeError> {
             params,
             index,
             sequence: seq_id,
-        } => lower_bus_fx_add(sequence_or_first(project, seq_id)?, bus, fx, params, *index)?,
+        } => lower_bus_fx_add(
+            sequence_or_first(project, seq_id)?,
+            catalog,
+            bus,
+            fx,
+            params,
+            *index,
+        )?,
         EditOp::BusFxSet {
             bus,
             index,
@@ -1195,6 +1238,7 @@ fn lower(project: &Project, op: &EditOp) -> Result<Vec<Op>, RuntimeError> {
             sequence: seq_id,
         } => lower_bus_fx_set(
             sequence_or_first(project, seq_id)?,
+            catalog,
             bus,
             *index,
             *enabled,
@@ -1210,27 +1254,7 @@ fn lower(project: &Project, op: &EditOp) -> Result<Vec<Op>, RuntimeError> {
             change: BusFx::Remove { index: *index },
         },
         // Outlines and values are checked with the rest of the project.
-        EditOp::MaskAdd {
-            clip,
-            name,
-            outline,
-            mode,
-            inverted,
-            params,
-            index,
-        } => {
-            let name = match name {
-                Some(name) => edit_id(name)?,
-                None => new_mask_name(project, clip)?,
-            };
-            let shape = outline_shape(outline)?
-                .ok_or_else(|| invalid("a mask needs rect, ellipse, or points"))?;
-            Op::MaskAdd {
-                clip: edit_id(clip)?,
-                mask: new_mask(project, clip, name, shape, mode, *inverted, params)?,
-                index: *index,
-            }
-        }
+        EditOp::MaskAdd { .. } => lower_mask_add(project, catalog, op)?,
         EditOp::MaskSet {
             clip,
             name,
@@ -1245,7 +1269,7 @@ fn lower(project: &Project, op: &EditOp) -> Result<Vec<Op>, RuntimeError> {
                 .map(|shape| kept_soft(project, clip, name, outline, shape)),
             mode: mask_mode(mode)?,
             inverted: *inverted,
-            params: mask_params(params, rate_of(project, clip))?,
+            params: mask_params(catalog, params, rate_of(project, clip))?,
         },
         EditOp::MaskRemove { clip, name } => Op::MaskRemove {
             clip: edit_id(clip)?,
@@ -1277,7 +1301,14 @@ fn lower(project: &Project, op: &EditOp) -> Result<Vec<Op>, RuntimeError> {
             if ids.len() > tracks.len() {
                 return Err(invalid("give at most one id per track"));
             }
-            let content = placed_content(project, sequence.rate, media, generator, *source_in)?;
+            let content = placed_content(
+                project,
+                catalog,
+                sequence.rate,
+                media,
+                generator,
+                *source_in,
+            )?;
             let overwrite = overwrites(op, mode)?;
             lower_placement(sequence, overwrite, content, tracks, ids, *at, *frames)?
         }
@@ -1413,7 +1444,7 @@ fn lower_extract(project: &Project, clips: &[String]) -> Result<Op, RuntimeError
 
 /// Lower `EditOp::Set`: each of `props` is a property of the clip's track
 /// kind or a parameter of its generator, alongside optional clip flags.
-fn lower_set(project: &Project, op: &EditOp) -> Result<Op, RuntimeError> {
+fn lower_set(project: &Project, catalog: &Catalog, op: &EditOp) -> Result<Op, RuntimeError> {
     let EditOp::Set {
         clip,
         props,
@@ -1437,11 +1468,11 @@ fn lower_set(project: &Project, op: &EditOp) -> Result<Op, RuntimeError> {
         .domain();
     let mut changes = Vec::new();
     for (name, value) in props {
-        let prop = domain.and_then(|domain| catalog().prop(domain, name));
+        let prop = domain.and_then(|domain| catalog.prop(domain, name));
         let def = prop
             .or_else(|| match &target.content {
                 Content::Generator { fx, .. } => {
-                    catalog().fx(fx.as_str()).and_then(|def| def.find(name))
+                    catalog.fx(fx.as_str()).and_then(|def| def.find(name))
                 }
                 _ => None,
             })
@@ -1522,7 +1553,11 @@ fn lower_speed(
     })
 }
 
-fn lower_transition_add(project: &Project, op: &EditOp) -> Result<Op, RuntimeError> {
+fn lower_transition_add(
+    project: &Project,
+    catalog: &Catalog,
+    op: &EditOp,
+) -> Result<Op, RuntimeError> {
     let EditOp::TransitionAdd {
         id,
         from,
@@ -1536,7 +1571,7 @@ fn lower_transition_add(project: &Project, op: &EditOp) -> Result<Op, RuntimeErr
         return Err(invalid("expected TransitionAdd"));
     };
     let rate = clip_rate(project, from)?;
-    let def = catalog()
+    let def = catalog
         .fx(fx)
         .filter(|def| def.kind == FxKind::Transition)
         .ok_or_else(|| invalid(format!("no transition `{fx}`")))?;
@@ -1563,6 +1598,7 @@ fn lower_transition_add(project: &Project, op: &EditOp) -> Result<Op, RuntimeErr
 
 fn lower_transition_set(
     project: &Project,
+    catalog: &Catalog,
     id: &str,
     frames: Option<i64>,
     align: &Option<String>,
@@ -1578,7 +1614,7 @@ fn lower_transition_set(
                 .map(|tr| (seq, tr))
         })
         .ok_or_else(|| invalid(format!("no transition `{id}`")))?;
-    let def = catalog()
+    let def = catalog
         .fx(transition.fx.as_str())
         .ok_or_else(|| invalid(format!("no transition `{}`", transition.fx)))?;
     let align = align
@@ -1596,7 +1632,7 @@ fn lower_transition_set(
     })
 }
 
-fn lower_bus_set(project: &Project, op: &EditOp) -> Result<Op, RuntimeError> {
+fn lower_bus_set(project: &Project, catalog: &Catalog, op: &EditOp) -> Result<Op, RuntimeError> {
     let EditOp::BusSet {
         bus,
         sequence: seq_id,
@@ -1610,7 +1646,7 @@ fn lower_bus_set(project: &Project, op: &EditOp) -> Result<Op, RuntimeError> {
     let sequence = sequence_or_first(project, seq_id)?;
     let mut parsed_params = Vec::new();
     for (key, value) in params {
-        let def = catalog()
+        let def = catalog
             .prop(Domain::Audio, key)
             .ok_or_else(|| invalid(format!("audio bus `{bus}` has no property `{key}`")))?;
         let param = param_value(key, def, value, Some(sequence.rate))?;
@@ -1640,12 +1676,13 @@ fn lower_bus_set(project: &Project, op: &EditOp) -> Result<Op, RuntimeError> {
 
 fn lower_bus_fx_add(
     sequence: &Sequence,
+    catalog: &Catalog,
     bus: &str,
     fx: &str,
     params: &BTreeMap<String, EditParam>,
     index: Option<usize>,
 ) -> Result<Op, RuntimeError> {
-    let def = catalog()
+    let def = catalog
         .fx(fx)
         .ok_or_else(|| invalid(format!("no effect `{fx}`")))?;
     let params = fx_params(def, params, Some(sequence.rate))?
@@ -1669,6 +1706,7 @@ fn lower_bus_fx_add(
 
 fn lower_bus_fx_set(
     sequence: &Sequence,
+    catalog: &Catalog,
     bus: &str,
     index: usize,
     enabled: Option<bool>,
@@ -1678,7 +1716,7 @@ fn lower_bus_fx_set(
         .bus(bus)
         .and_then(|found| found.effects.get(index))
         .ok_or_else(|| invalid(format!("bus `{bus}` has no effect {index}")))?;
-    let def = catalog()
+    let def = catalog
         .fx(effect.fx.as_str())
         .ok_or_else(|| invalid(format!("no effect `{}`", effect.fx)))?;
     Ok(Op::BusFx {
@@ -1695,12 +1733,13 @@ fn lower_bus_fx_set(
 /// Lower `EditOp::FxAdd` of the effect `fx`.
 fn lower_fx_add(
     project: &Project,
+    catalog: &Catalog,
     clip: &str,
     fx: &str,
     params: &BTreeMap<String, EditParam>,
     index: Option<usize>,
 ) -> Result<Op, RuntimeError> {
-    let def = catalog()
+    let def = catalog
         .fx(fx)
         .ok_or_else(|| invalid(format!("no effect `{fx}`")))?;
     let params = fx_params(def, params, rate_of(project, clip))?
@@ -1722,6 +1761,7 @@ fn lower_fx_add(
 /// Lower `EditOp::FxSet` on the effect at `index` of `clip`.
 fn lower_fx_set(
     project: &Project,
+    catalog: &Catalog,
     clip: &str,
     index: usize,
     enabled: Option<bool>,
@@ -1731,7 +1771,7 @@ fn lower_fx_set(
         .clip(clip)
         .and_then(|found| found.effects.get(index))
         .ok_or_else(|| invalid(format!("clip `{clip}` has no effect {index}")))?;
-    let def = catalog()
+    let def = catalog
         .fx(effect.fx.as_str())
         .ok_or_else(|| invalid(format!("no effect `{}`", effect.fx)))?;
     Ok(Op::FxSet {
@@ -1742,26 +1782,41 @@ fn lower_fx_set(
     })
 }
 
-/// The mask `EditOp::MaskAdd` adds to `clip`, named `name` with `shape`:
-/// the mode, inversion, and properties it gives, else their defaults.
-fn new_mask(
-    project: &Project,
-    clip: &str,
-    name: Id,
-    shape: MaskShape,
-    mode: &Option<String>,
-    inverted: Option<bool>,
-    params: &BTreeMap<String, EditParam>,
-) -> Result<Mask, RuntimeError> {
-    Ok(Mask {
+/// Lower `EditOp::MaskAdd`: the mask added to `clip`, with its mode,
+/// inversion, and properties, else their defaults.
+fn lower_mask_add(project: &Project, catalog: &Catalog, op: &EditOp) -> Result<Op, RuntimeError> {
+    let EditOp::MaskAdd {
+        clip,
+        name,
+        outline,
+        mode,
+        inverted,
+        params,
+        index,
+    } = op
+    else {
+        return Err(invalid("expected MaskAdd"));
+    };
+    let name = match name {
+        Some(name) => edit_id(name)?,
+        None => new_mask_name(project, clip)?,
+    };
+    let shape =
+        outline_shape(outline)?.ok_or_else(|| invalid("a mask needs rect, ellipse, or points"))?;
+    let mask = Mask {
         name,
         shape,
         mode: mask_mode(mode)?.unwrap_or_default(),
         inverted: inverted.unwrap_or(false),
-        params: mask_params(params, rate_of(project, clip))?
+        params: mask_params(catalog, params, rate_of(project, clip))?
             .into_iter()
             .filter_map(|(name, param)| param.map(|param| (name, param)))
             .collect(),
+    };
+    Ok(Op::MaskAdd {
+        clip: edit_id(clip)?,
+        mask,
+        index: *index,
     })
 }
 
@@ -1770,6 +1825,7 @@ fn new_mask(
 /// of `rate`, the sequence's.
 fn placed_content(
     project: &Project,
+    catalog: &Catalog,
     rate: Rate,
     media: &Option<String>,
     generator: &Option<GeneratorSpec>,
@@ -1790,7 +1846,7 @@ fn placed_content(
             if source_in != 0 {
                 return Err(invalid("a generator has no source in point"));
             }
-            generator_content(generator, rate)?
+            generator_content(catalog, generator, rate)?
         }
         (Some(_), Some(_)) => {
             return Err(invalid("place media or a generator, not both"));

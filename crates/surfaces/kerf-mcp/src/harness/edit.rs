@@ -4,7 +4,7 @@
 
 use super::preview::changed_range;
 use super::tools::{input, strip_top_level_nulls, EditInput};
-use super::{catalog, diagnostics, not_pending, operation_key, parse};
+use super::{diagnostics, not_pending, operation_key, parse};
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
 use kerf_lang::{apply_script, apply_script_with, print_document, PrintOptions};
 use kerf_model::{MissingKind, Project};
@@ -79,9 +79,10 @@ impl KerfMcpRouter {
         // media come first, so that the script's own lines can change them.
         let carried = self.carried(&before, &input)?;
         let source_script = with_carried(&carried, source_script);
+        let catalog = self.catalog();
         let facts = CachedFacts::new(&self.dir);
         let mut applied =
-            apply_script_with(&before, catalog(), &facts, &source_script).map_err(refused)?;
+            apply_script_with(&before, &catalog, &facts, &source_script).map_err(refused)?;
         // A take gone back to changes steps: by lines of the script itself, after its own.
         // No file says how a media is made, and undo takes them back with the rest of the
         // edit. They are read from the steps as the script left them, so that a word it set
@@ -91,7 +92,7 @@ impl KerfMcpRouter {
         if !steps.is_empty() {
             source_script = with_shot_lines(&steps, &source_script);
             applied =
-                apply_script_with(&before, catalog(), &facts, &source_script).map_err(refused)?;
+                apply_script_with(&before, &catalog, &facts, &source_script).map_err(refused)?;
         }
         // Who and what the edit's steps show that the project has not said yet is added to its
         // cast file, which asks for no shot again; one it has is the person's to change.
@@ -101,8 +102,8 @@ impl KerfMcpRouter {
             kerf_engine::recipe::cast::Cast::add(&self.dir, &input.cast)
                 .map_err(|error| McpError::new(McpCode::InvalidCast, error.to_string()))?
         };
-        if print_document(&applied.project, catalog(), PrintOptions::default())
-            == print_document(&before, catalog(), PrintOptions::default())
+        if print_document(&applied.project, &catalog, PrintOptions::default())
+            == print_document(&before, &catalog, PrintOptions::default())
         {
             if !cast_added.is_empty() {
                 return Ok(json!({
@@ -252,13 +253,14 @@ impl KerfMcpRouter {
     ) -> Result<(String, Option<String>), McpError> {
         let operations = operations.trim_end();
         let script = format!("{operations}\n{source_script}");
+        let catalog = self.catalog();
         let (_, base) = self.project_at(None)?;
-        let staged = apply_script_with(&base, catalog(), facts, &script)
+        let staged = apply_script_with(&base, &catalog, facts, &script)
             .map_err(|errors| refused(after(errors, operations.lines().count())))?;
         // Such as when the operations end on another sequence than
         // this script started on.
-        if print_document(&staged.project, catalog(), PrintOptions::default())
-            != print_document(applied, catalog(), PrintOptions::default())
+        if print_document(&staged.project, &catalog, PrintOptions::default())
+            != print_document(applied, &catalog, PrintOptions::default())
         {
             return Err(McpError::new(
                 McpCode::ScriptRefused,
@@ -424,7 +426,8 @@ impl KerfMcpRouter {
                 _ => McpError::from(error),
             })?;
         let staged = first_pending(&snapshot)?;
-        let after = apply_script(&before, catalog(), &staged.script)
+        let catalog = self.catalog();
+        let after = apply_script(&before, &catalog, &staged.script)
             .map_err(refused)?
             .project;
         let mut result = self.staged(staged, revision, &before, &after)?;
@@ -442,11 +445,12 @@ impl KerfMcpRouter {
         before: &Project,
         after: &Project,
     ) -> Result<Value, McpError> {
+        let catalog = self.catalog();
         let (_, after_document) = self.runtime.proposal_documents(&staged.proposal_id)?;
-        let after_program = parse(&after_document)?;
+        let after_program = parse(&after_document, &catalog)?;
         let mut before_program = before.clone();
-        kerf_runtime::resolve_media_paths(&mut before_program, &self.dir);
-        let check = crate::qc::check(&after_program, &self.dir).to_json();
+        kerf_runtime::resolve_media_paths_with_catalog(&mut before_program, &catalog, &self.dir);
+        let check = crate::qc::check_with_catalog(&after_program, &catalog, &self.dir).to_json();
         let preview = match changed_range(before, after) {
             None => json!({"unavailable": "the edit changes nothing on the sequence"}),
             Some((sequence, from, to)) => self

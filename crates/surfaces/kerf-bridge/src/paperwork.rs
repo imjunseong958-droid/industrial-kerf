@@ -192,9 +192,10 @@ pub(crate) fn write_atomic(directory: &Path, path: &Path, text: &str) -> Result<
 }
 
 /// The project kerfd has, and its program sequence (or `sequence`).
-fn project(client: &RuntimeClient) -> Result<Project, RuntimeError> {
+fn project(client: &RuntimeClient, shared: &crate::Shared) -> Result<Project, RuntimeError> {
     let (_, document) = client.get_document(false)?;
-    kerf_runtime::parse_document(&document)
+    let catalog = shared.catalog.refresh_or_current();
+    kerf_runtime::parse_document_with_catalog(&document, &catalog)
 }
 
 fn sequence<'a>(project: &'a Project, id: Option<&str>) -> Result<&'a Sequence, String> {
@@ -214,12 +215,13 @@ fn sequence<'a>(project: &'a Project, id: Option<&str>) -> Result<&'a Sequence, 
 /// `export_captions` as an srt or vtt file.
 pub(crate) fn export_captions(
     client: &RuntimeClient,
-    directory: &Path,
+    shared: &crate::Shared,
     request: &CaptionsRequest,
     tx: &Outbox,
 ) -> Result<(), RuntimeError> {
+    let directory = shared.directory.as_path();
     let format = request.format.as_str();
-    let project = project(client)?;
+    let project = project(client, shared)?;
     let master = latest_master(&client.list_renders()?);
     let made = sequence(&project, request.sequence.as_deref()).and_then(|chosen| {
         let text = captions(chosen, format, request.track.as_deref())?;

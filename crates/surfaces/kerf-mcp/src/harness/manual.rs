@@ -265,13 +265,10 @@ pub(crate) fn list_topics() -> Value {
 }
 
 /// Return one on-demand manual body by exact topic name.
-pub(crate) fn lookup(topic: &str) -> Option<(&'static str, String)> {
+pub(crate) fn lookup(topic: &str, catalog: &Catalog) -> Option<(&'static str, String)> {
     let key = topic.trim();
     if key == "reference" {
-        return Some((
-            "Complete `.kerf` language reference",
-            reference(Catalog::builtin()),
-        ));
+        return Some(("Complete `.kerf` language reference", reference(catalog)));
     }
     TOPICS
         .iter()

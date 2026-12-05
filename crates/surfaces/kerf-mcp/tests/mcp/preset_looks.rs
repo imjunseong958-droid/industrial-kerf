@@ -1,6 +1,6 @@
 //! A preset that carries a project's look, applied to a project without it
-//! on music whose beats its marker moves to, against a real kerfd. A file of
-//! its own: the process's catalog has one project's looks at a time.
+//! on music whose beats its marker moves to, against a real kerfd — plus
+//! concurrent in-process multi-project catalog isolation checks.
 
 use kerf_mcp::KerfMcpRouter;
 use kerf_model::Catalog;
@@ -93,9 +93,6 @@ fn kept(directory: &Path) -> PathBuf {
 
 #[test]
 fn a_preset_brings_its_looks_and_lands_its_markers_on_new_beats() {
-    if !crate::alone("preset_looks::a_preset_brings_its_looks_and_lands_its_markers_on_new_beats") {
-        return;
-    }
     let Some((source_directory, source)) = router() else {
         return;
     };
@@ -128,7 +125,10 @@ fn a_preset_brings_its_looks_and_lands_its_markers_on_new_beats() {
         destination_directory.path().join("looks.kerfpreset"),
     )
     .unwrap();
-    assert!(Catalog::builtin().look("look.test.mine", 1).is_none());
+    // Both routers are alive simultaneously: source owns the look, destination and bundled do not.
+    assert!(source.catalog().look("look.test.mine", 1).is_some());
+    assert!(destination.catalog().look("look.test.mine", 1).is_none());
+    assert!(Catalog::bundled().look("look.test.mine", 1).is_none());
     let inspected = ok(&destination, "look", json!({"preset":"looks.kerfpreset"}));
     assert_eq!(inspected["looks"][0]["id"], "look.test.mine");
     let before = destination.runtime().get_document(false).unwrap();
@@ -154,7 +154,9 @@ fn a_preset_brings_its_looks_and_lands_its_markers_on_new_beats() {
         )
         .unwrap();
     let (_, document) = destination.runtime().get_document(false).unwrap();
-    let project = kerf_lang::parse_document(&document, Catalog::builtin())
+    // Bundled catalog stays uncontaminated; destination's scoped catalog parses the project.
+    assert!(kerf_lang::parse_document(&document, Catalog::bundled()).is_err());
+    let project = kerf_lang::parse_document(&document, &destination.catalog())
         .unwrap()
         .project;
     let sequence = &project.sequences[0];
@@ -166,4 +168,130 @@ fn a_preset_brings_its_looks_and_lands_its_markers_on_new_beats() {
         document.contains(&format!("fx look.test.mine@1 hit={}", marker.id)),
         "{document}"
     );
+}
+
+#[test]
+fn concurrent_projects_with_conflicting_looks_stay_isolated_in_process() {
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let make_project = |name: &str, only_name: &str, only_doc: &str, shared_doc: &str, x: f64| {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("project.kerf"),
+            format!(
+                "kerf 1\n\
+                 project name=\"{name}\"\n\
+                 sequence s1 rate=24 size=160x90\n\
+                 \x20 track V1 video\n\
+                 \x20   clip c1 gen=solid@1 at=0f dur=24f\n\
+                 \x20     set color=#808080\n"
+            ),
+        )
+        .unwrap();
+        let looks = kerf_model::look::project_looks(dir.path());
+        std::fs::create_dir_all(&looks).unwrap();
+        std::fs::write(
+            looks.join(format!("{only_name}.kerflook")),
+            format!(
+                "kerf-look 1\n\
+                 look look.iso.{only_name} version=1 name=\"{only_name}\" category=\"Test\" on=clip\n\
+                   doc \"{only_doc}\"\n\
+                   set x={x}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            looks.join("shared.kerflook"),
+            format!(
+                "kerf-look 1\n\
+                 look look.iso.shared version=1 name=\"{name} Shared\" category=\"Test\" on=clip\n\
+                   doc \"{shared_doc}\"\n\
+                   set x={x}\n"
+            ),
+        )
+        .unwrap();
+        let router = router_on(dir.path(), Some(&kerfd));
+        (dir, router)
+    };
+
+    let (_dir_a, router_a) = make_project("ProjA", "only_a", "Only A doc", "Shared from A", 0.25);
+    let (_dir_b, router_b) = make_project("ProjB", "only_b", "Only B doc", "Shared from B", -0.25);
+
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            let shared_ref = ok(&router_a, "look", json!({"effect": "look.iso.shared"}));
+            assert!(
+                shared_ref["reference"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Shared from A"),
+                "{shared_ref}"
+            );
+            let only_a_ref = ok(&router_a, "look", json!({"effect": "look.iso.only_a"}));
+            assert_eq!(only_a_ref["effect"], "look.iso.only_a");
+            let missing_b = router_a.call("look", json!({"effect": "look.iso.only_b"}));
+            assert_eq!(
+                missing_b["ok"], false,
+                "A must not see B's look: {missing_b}"
+            );
+
+            let bad_edit = router_a.call("edit", json!({"script": "fx c1 add look.iso.only_b@1"}));
+            assert_eq!(bad_edit["ok"], false, "A must refuse B's look: {bad_edit}");
+
+            let proposed = ok(
+                &router_a,
+                "edit",
+                json!({"script": "fx c1 add look.iso.only_a@1\nfx c1 add look.iso.shared@1"}),
+            );
+            assert_eq!(proposed["check"]["valid"], true, "{proposed}");
+            let proposal = proposed["proposal"].as_str().unwrap();
+            let frame = ok(
+                &router_a,
+                "look",
+                json!({"at": ["6f"], "proposal": proposal}),
+            );
+            assert_eq!(frame["frames"].as_array().unwrap().len(), 1);
+        });
+
+        let b = scope.spawn(|| {
+            let shared_ref = ok(&router_b, "look", json!({"effect": "look.iso.shared"}));
+            assert!(
+                shared_ref["reference"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Shared from B"),
+                "{shared_ref}"
+            );
+            let only_b_ref = ok(&router_b, "look", json!({"effect": "look.iso.only_b"}));
+            assert_eq!(only_b_ref["effect"], "look.iso.only_b");
+            let missing_a = router_b.call("look", json!({"effect": "look.iso.only_a"}));
+            assert_eq!(
+                missing_a["ok"], false,
+                "B must not see A's look: {missing_a}"
+            );
+
+            let bad_edit = router_b.call("edit", json!({"script": "fx c1 add look.iso.only_a@1"}));
+            assert_eq!(bad_edit["ok"], false, "B must refuse A's look: {bad_edit}");
+
+            let proposed = ok(
+                &router_b,
+                "edit",
+                json!({"script": "fx c1 add look.iso.only_b@1\nfx c1 add look.iso.shared@1"}),
+            );
+            assert_eq!(proposed["check"]["valid"], true, "{proposed}");
+            let proposal = proposed["proposal"].as_str().unwrap();
+            let frame = ok(
+                &router_b,
+                "look",
+                json!({"at": ["6f"], "proposal": proposal}),
+            );
+            assert_eq!(frame["frames"].as_array().unwrap().len(), 1);
+        });
+
+        a.join().unwrap();
+        b.join().unwrap();
+    });
+
+    assert!(Catalog::bundled().look("look.iso.only_a", 1).is_none());
+    assert!(Catalog::bundled().look("look.iso.only_b", 1).is_none());
+    assert!(Catalog::bundled().look("look.iso.shared", 1).is_none());
 }

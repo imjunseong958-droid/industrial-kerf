@@ -423,6 +423,7 @@ fn taken(shot: &Shot, spot: &Spot, pictures: &Beside) -> std::result::Result<[f6
 
 struct Reader<'a> {
     project: &'a Project,
+    catalog: &'a Catalog,
     subjects: &'a BTreeMap<String, String>,
     program: Compositor,
     /// How many times as wide as it is tall the program's frame is.
@@ -434,7 +435,7 @@ impl<'a> Reader<'a> {
     fn drawing(&self, sequence: &str, pass: Pass) -> std::result::Result<Compositor, String> {
         Compositor::new(
             self.project,
-            Catalog::builtin(),
+            self.catalog,
             &ComposeOptions {
                 sequence: Some(sequence.to_owned()),
                 pass,
@@ -784,10 +785,29 @@ pub fn eye(
     subjects: &BTreeMap<String, String>,
     takes: &mut Takes,
 ) -> Result<Eye> {
+    eye_with_catalog(
+        project,
+        Catalog::bundled(),
+        sequence,
+        range,
+        subjects,
+        takes,
+    )
+}
+
+/// [`eye`] using an explicit project-scoped `catalog`.
+pub fn eye_with_catalog(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: Option<&str>,
+    range: Option<(Time, Time)>,
+    subjects: &BTreeMap<String, String>,
+    takes: &mut Takes,
+) -> Result<Eye> {
     let target = crate::program::program_sequence(project, sequence)?;
     let program = Compositor::new(
         project,
-        Catalog::builtin(),
+        catalog,
         &ComposeOptions {
             sequence: Some(target.id.to_string()),
             ..ComposeOptions::default()
@@ -796,6 +816,7 @@ pub fn eye(
     let (wide, tall) = program.size();
     let mut reader = Reader {
         project,
+        catalog,
         subjects,
         program,
         aspect: f64::from(wide) / f64::from(tall.max(1)),

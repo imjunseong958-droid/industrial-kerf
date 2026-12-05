@@ -6,7 +6,7 @@
 
 use super::{KerfMcpRouter, ToolDefinition};
 use kerf_lang::Clock;
-use kerf_model::{Catalog, Project};
+use kerf_model::Project;
 use kerf_runtime::{RequestEnvelope, RuntimeError};
 use kerf_skills::Skill;
 use serde_json::{json, Value};
@@ -85,7 +85,8 @@ impl From<io::Error> for DocsError {
 /// Generate the four project-local agent documentation files.
 pub fn generate_agent_docs(router: &KerfMcpRouter) -> Result<GeneratedDocs, DocsError> {
     let (revision, document) = router.runtime().get_document(false)?;
-    let project = kerf_lang::parse_document(&document, Catalog::builtin())
+    let catalog = router.refreshed_catalog();
+    let project = kerf_lang::parse_document(&document, &catalog)
         .map(|document| document.project)
         .map_err(|errors| {
             DocsError::InvalidProject(
