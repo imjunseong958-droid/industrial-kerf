@@ -569,6 +569,17 @@ CI runs these on Linux, and also runs the workspace's clippy on Windows, for cod
 Windows compiles: a clean run on Linux or macOS can still meet a warning there. The
 Rust release is the one `rust-toolchain.toml` names, which rustup installs on first use.
 
+The Python SDK (`python/kerf`) and `services/kerf-gen` have tests of their own. CI runs
+them on Linux against the `kerf` and `kerfd` the workspace's tests built, in a Python
+with NumPy, Pillow and PyTorch (without one of them, the tests that need it skip), and
+runs `python/tests/test_glb.py` once more in a Python with nothing installed, which
+`python/kerf/glb.py` has to run on:
+
+```bash
+KERF_BIN="$PWD/target/debug/kerf" KERFD_BIN="$PWD/target/debug/kerfd" python3 -m unittest discover -s python/tests -t python
+python3 -m unittest discover -s services/kerf-gen -t services/kerf-gen
+```
+
 CI also holds both workspaces' dependencies to `deny.toml`, with
 [cargo-deny](https://github.com/EmbarkStudios/cargo-deny): none with a known
 vulnerability or a withdrawn release, each under a license the file names, all
