@@ -148,10 +148,11 @@ fn read_value(chars: &[char], i: &mut usize, number: usize) -> Result<Atom, Diag
                             Some('\\') => '\\',
                             Some('n') => '\n',
                             Some('t') => '\t',
+                            Some('r') => '\r',
                             _ => {
                                 return Err(fail(
                                     *i + 1,
-                                    "unknown escape; use \\\" \\\\ \\n or \\t",
+                                    "unknown escape; use \\\" \\\\ \\n \\t or \\r",
                                 ))
                             }
                         };

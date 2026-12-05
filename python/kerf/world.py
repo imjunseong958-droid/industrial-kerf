@@ -91,7 +91,19 @@ except ImportError:  # pragma: no cover
     Image = None  # type: ignore[assignment]
 
 from .glb import GlbDocument, Material, Scene3D, _encode_png_rgb, read_glb
-from .project import Project, _find_kerf_bin, _fmt_num, _kerf_lines, _KeyedText, _scan_kerf_ids, _split_kerf_tokens
+from .project import (
+    Project,
+    _find_kerf_bin,
+    _fmt_num,
+    DocumentError,
+    EngineUnavailable,
+    _is_document,
+    _kerf_lines,
+    _KeyedText,
+    _read_document,
+    _scan_kerf_ids,
+    _split_kerf_tokens,
+)
 from .vision import _load_rgb, _resample_f32_bilinear, euclidean_distance_transform
 
 
@@ -3790,7 +3802,7 @@ class World:
         """Build a world from `.kerf` text: canonical content from the object `.glb`s, what the
         clips cannot say from the anchor (`meta`, read from the `world_meta` clip's `.glb` when
         not given), and every edit derived as `effective (-) base`."""
-        parsed = _parse_kerf_doc(text, default_fps=30.0, target_sequence=sequence)
+        parsed = _parse_kerf_doc(text, default_fps=30.0, target_sequence=sequence, folder=base_dir)
         clips: dict[str, dict[str, Any]] = parsed["clips"]
         if meta is None:
             meta = {}
@@ -3968,6 +3980,7 @@ class World:
             p.read_text(encoding="utf-8"),
             default_fps=self.fps,
             target_sequence=sequence,
+            folder=p.parent,
         )
         self._sync_parsed(parsed, base_dir=p.parent, fresh=False)
         return self
@@ -4547,7 +4560,7 @@ class World:
     @staticmethod
     def _doc_has_world_layout(doc_path: Path) -> bool:
         """True when the project names a world anchor or a Kerf object `.glb`."""
-        parsed = _parse_kerf_doc(doc_path.read_text(encoding="utf-8"))
+        parsed = _parse_kerf_doc(doc_path.read_text(encoding="utf-8"), folder=doc_path.parent)
         for cid, entry in parsed["clips"].items():
             if entry.get("gen") != "mesh":
                 continue
@@ -4934,8 +4947,128 @@ def _parse_kerf_doc(
     *,
     default_fps: float = 30.0,
     target_sequence: str | None = None,
+    folder: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Parse canonical `project.kerf` documents and/or `set <id> ...` edit scripts."""
+    """What a `project.kerf` document, or a `set <id> ...` edit script, says of a sequence's
+    clips: `rate`, `size`, `clips` (each with `gen`, `parent`, `props`, `at_s`, `dur_s`,
+    `track_enabled`) and `clip_order`.
+
+    A document is read by the engine ([`_read_document`]): its own parser is the one that
+    knows the grammar. An edit script has no document under it for the engine to read it
+    onto, and is walked here.
+    """
+    if _is_document(doc_text):
+        try:
+            view = _read_document(doc_text, str(folder) if folder is not None else None)
+        except (FileNotFoundError, EngineUnavailable, OSError):
+            # No `kerf` binary that answers here: the lines are walked as an edit script's
+            # are, which reads what this SDK writes but not all the engine's grammar.
+            return _parse_kerf_script(doc_text, default_fps=default_fps, target_sequence=target_sequence)
+        except DocumentError as refused:
+            # Walked all the same, as it was before the engine read documents, so a world can
+            # still be loaded from, or saved over, a document that needs mending. What the
+            # engine says of it is passed on: it will not render until that is put right.
+            warnings.warn(f"{refused}; read line by line instead", stacklevel=2)
+            return _parse_kerf_script(doc_text, default_fps=default_fps, target_sequence=target_sequence)
+        parsed = _clips_of_view(view, doc_text, default_fps=default_fps, target_sequence=target_sequence)
+        keyed = [cid for cid, clip in parsed["clips"].items() if clip["props"].get("handles") is _KEYED_HANDLES]
+        if keyed:
+            # Cage handles keyed over time are text the world writes back as it was written
+            # (`24f`, not the `1s` the engine would print), so that text is taken as it stands.
+            written = _parse_kerf_script(doc_text, default_fps=default_fps, target_sequence=target_sequence)
+            for cid in keyed:
+                raw = written["clips"].get(cid, {}).get("props", {}).get("handles")
+                if isinstance(raw, _KeyedText):
+                    parsed["clips"][cid]["props"]["handles"] = raw
+                else:
+                    del parsed["clips"][cid]["props"]["handles"]
+        return parsed
+    return _parse_kerf_script(doc_text, default_fps=default_fps, target_sequence=target_sequence)
+
+
+_KEYED_HANDLES = object()
+"""Stands in [`_clips_of_view`] for cage handles keyed over time, until their text is read."""
+
+
+def _written_rate(sequence: dict[str, Any], doc_text: str) -> float:
+    """A sequence's rate as its document writes it, which is the rate a world is made at and
+    writes back: `29.97` stays 29.97 and `23.98` 23.98, though the engine counts the frames
+    of both at an NTSC fraction and says so in its view. A rate written as a fraction, or
+    not found on the sequence's line, is the engine's."""
+    for _code, parts in _kerf_lines(doc_text):
+        if parts[0] == "sequence" and len(parts) >= 2 and parts[1] == sequence["id"]:
+            written = next((tok[len("rate=") :] for tok in parts[2:] if tok.startswith("rate=")), "")
+            try:
+                rate = float(written)
+            except ValueError:
+                break
+            if math.isfinite(rate) and rate > 0.0:
+                return rate
+            break
+    return float(sequence["fps"])
+
+
+def _clips_of_view(
+    view: dict[str, Any],
+    doc_text: str,
+    *,
+    default_fps: float,
+    target_sequence: str | None,
+) -> dict[str, Any]:
+    """The engine's view of a document as [`_parse_kerf_doc`] hands it on: the clips of
+    `target_sequence`, or of the first sequence."""
+    sequences = view.get("sequences") or []
+    chosen = next((seq for seq in sequences if seq["id"] == target_sequence), None)
+    if chosen is None and target_sequence is None and sequences:
+        chosen = sequences[0]
+    if chosen is None:
+        return {"rate": float(default_fps), "size": None, "duration_s": 0.0, "clips": {}, "clip_order": []}
+    rate = _written_rate(chosen, doc_text)
+    clips: dict[str, dict[str, Any]] = {}
+    clip_order: list[str] = []
+    for track in chosen.get("tracks", []):
+        for clip in track.get("clips", []):
+            props: dict[str, Any] = {}
+            for name, value in (clip.get("props") or {}).items():
+                if not isinstance(value, list):
+                    props[name] = value
+                elif name == "handles":
+                    props[name] = _KEYED_HANDLES
+                else:
+                    # Whole frames of the sequence, which is what the world keys on.
+                    props[name] = {key["frame"] / rate: key["value"] for key in value}
+            parent = clip.get("parent")
+            if parent is not None:
+                props["parent"] = parent
+            if not clip.get("enabled", True):
+                props["enabled"] = False
+            clips[clip["id"]] = {
+                "id": clip["id"],
+                "gen": clip.get("fx") if clip.get("kind") == "generator" else None,
+                "parent": parent,
+                "props": props,
+                "is_full_clip": True,
+                "at_s": clip["startFrame"] / rate,
+                "dur_s": clip["durationFrames"] / rate,
+                "track_enabled": bool(track.get("enabled", True)),
+            }
+            clip_order.append(clip["id"])
+    return {
+        "rate": rate,
+        "size": (int(chosen["width"]), int(chosen["height"])),
+        "duration_s": float(chosen.get("duration") or 0.0),
+        "clips": clips,
+        "clip_order": clip_order,
+    }
+
+
+def _parse_kerf_script(
+    doc_text: str,
+    *,
+    default_fps: float = 30.0,
+    target_sequence: str | None = None,
+) -> dict[str, Any]:
+    """Walk an edit script's (`set <id> ...`, `clip`, `overwrite`) lines for what it sets."""
     rate: float = float(default_fps)
     size: tuple[int, int] | None = None
     max_end_s: float = 0.0

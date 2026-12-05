@@ -9,6 +9,7 @@ deterministic, SHA-256 cacheable, and Git-mergeable.
 from __future__ import annotations
 
 import base64
+import functools
 import io
 import json
 import math
@@ -16,6 +17,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -183,6 +185,65 @@ def _find_kerf_bin() -> str:
     raise FileNotFoundError(
         "Could not locate `kerf` binary (set KERF_BIN or build with `cargo build -p kerf-cli`)"
     )
+
+
+class DocumentError(ValueError):
+    """A `.kerf` document the engine does not take, with what it says of it."""
+
+
+class EngineUnavailable(RuntimeError):
+    """The `kerf` binary found here gave no answer about a document: it does not start, or it
+    is one from before `kerf check --view`."""
+
+
+@functools.lru_cache(maxsize=8)
+def _read_document(doc_text: str, folder: str | None = None) -> dict[str, Any]:
+    """A `.kerf` document as the engine reads it (`kerf check --view`): its media, retired ids
+    and, for each sequence, the rate, size and tracks with every clip's times in seconds and
+    frames and its parameters' values and keyframes.
+
+    The engine's parser is the one reader of a document. Its grammar (indentation, timecodes
+    at a sequence's origin and at NTSC rates, flicks, expressions, a clip that follows
+    another) is not written a second time here, where it would come to differ. `folder` is
+    the project's, for the looks it adds to the catalog. Kept for the last few texts: a save
+    asks about the same document more than once.
+    """
+    with tempfile.TemporaryDirectory(prefix="kerf-read-") as empty:
+        proc = subprocess.run(
+            [_find_kerf_bin(), "check", "-", "--view", "--dir", folder or empty],
+            # Bytes, not text: text mode would turn each newline about on Windows.
+            input=doc_text.encode("utf-8"),
+            capture_output=True,
+        )
+    # A newline alone ends the answer: a title may hold any other line break.
+    first = proc.stdout.decode("utf-8", "replace").split("\n", 1)[0]
+    stderr = proc.stderr.decode("utf-8", "replace")
+    try:
+        said = json.loads(first)
+        if not isinstance(said, dict):
+            raise ValueError(first)
+    except ValueError:
+        raise EngineUnavailable(
+            f"`kerf check --view` gave no answer (code {proc.returncode}): {stderr.strip()}"
+        ) from None
+    if not said.get("ok") or "view" not in said:
+        errors = "; ".join(
+            f"line {e.get('line')}: {e.get('message')}" for e in said.get("errors", [])
+        )
+        raise DocumentError(f"the engine does not take this document: {errors or stderr.strip()}")
+    return said["view"]
+
+
+def _is_document(text: str) -> bool:
+    """Whether `text` is a whole document (it opens with its `kerf <version>` line) and not
+    an edit script."""
+    for raw in text.split("\n"):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        return parts[0] == "kerf" and len(parts) >= 2 and parts[1].isdigit() and (len(parts) == 2 or parts[2].startswith("#"))
+    return False
 
 
 def _coerce_enabled(value: Any) -> bool:

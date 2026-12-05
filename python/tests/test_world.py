@@ -1734,14 +1734,75 @@ def _normal_zeros(value):
 class WithKerf(WorldCase):
     def test_the_engine_reads_a_title_of_any_characters(self):
         """The document of such titles is one the engine takes, which ends a line at a newline
-        alone. All but a carriage return: the SDK writes that as `\\r`, as it did before the
-        document held the world, and the engine knows no such escape."""
+        alone, a carriage return among them: the SDK writes that as `\\r`, an escape the engine
+        reads."""
         self.need_kerf()
-        w, said = world_of_titles(self.tmp, carriage_return=False)
+        w, said = world_of_titles(self.tmp, carriage_return=True)
         w.save()
         self.assertTrue(json.loads(self.kerf("check", str(self.tmp)))["ok"])
         sheet = json.loads(self.kerf("world", "sheet", str(self.tmp)))
         self.assertEqual([o["id"] for o in sheet["objects"]], list(said))
+
+    def test_a_document_in_the_engines_writing_syncs_as_the_same_one_in_plain_frames(self):
+        """A document is read as the engine reads it. One that writes its times as the engine
+        may (a rate as a fraction, a timecode from the sequence's origin, flicks) moves a
+        world's camera as the same document in plain frames does."""
+        self.need_kerf()
+        head = 'kerf 1\nproject name="p"\n\n'
+        plain = head + (
+            "sequence main rate=29.97 size=320x180\n"
+            "  track CAM video\n"
+            "    clip cam gen=camera@1 at=30f dur=60f\n"
+            "      set x={0f:0 30f:1:ease} y=0 z=-3 pan=0 tilt=0 roll=0 fov={0f:40 45f:30}\n"
+        )
+        engine = head + (
+            "sequence main rate=30000/1001 size=320x180 start=01:00:00:00\n"
+            "  track CAM video\n"
+            "    clip cam gen=camera@1 at=01:00:01:00 dur=1412611200fl\n"
+            "      set x={0f:0 706305600fl:1:ease} y=0 z=-3 pan=0 tilt=0 roll=0 fov={0f:40 45f:30}\n"
+        )
+        moves = []
+        for name, text in (("plain", plain), ("engine", engine)):
+            root = self.tmp / name
+            root.mkdir()
+            (root / "project.kerf").write_text(text, encoding="utf-8")
+            w = World(size=(320, 180), fps=29.97, duration_s=4.0, out_dir=root)
+            w.sync_from_project(root)
+            moves.append([k.to_dict() for k in w.camera.keys])
+        self.assertEqual([k["x"] for k in moves[0]], [0.0, 1.0, 1.0])
+        # To a ten-thousandth: 29.97 and 30000/1001 put a frame a millionth of a second apart.
+        self.assertEqual(len(moves[1]), len(moves[0]))
+        for mine, theirs in zip(moves[1], moves[0]):
+            for name, value in theirs.items():
+                self.assertAlmostEqual(mine[name], value, places=4, msg=name)
+
+    def test_a_document_the_engine_does_not_take_still_syncs_and_says_what_the_engine_said(self):
+        """A document the engine refuses can still be read from, as it could before the engine
+        read documents, and the engine's own words for the line are passed on."""
+        self.need_kerf()
+        (self.tmp / "project.kerf").write_text(
+            'kerf 1\nproject name="p"\n\nsequence main rate=24 size=320x180\n  track CAM video\n'
+            "    clip cam gen=camera@1 at=0f dur=24f\n      set x={0f:0 12f:2} color=#FFF\n",
+            encoding="utf-8",
+        )
+        w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
+        with self.assertWarnsRegex(UserWarning, "line 7"):
+            w.sync_from_project(self.tmp)
+        self.assertEqual([(k.t, k.x) for k in w.camera.keys], [(0.0, 0.0), (0.5, 2.0)])
+
+    def test_a_world_at_a_rate_near_an_ntsc_one_keeps_its_frames_through_a_save(self):
+        """A world's rate is the one its document writes: at 23.98, which the engine counts as
+        24000/1001, a key thousands of frames in loads on the frame it was saved on."""
+        self.need_kerf()
+        w = World(size=(320, 180), fps=23.98, duration_s=200.0, out_dir=self.tmp)
+        w.camera = WorldCamera(
+            [CameraKey(t=frame / 23.98, x=x, z=-2.0) for frame, x in ((0, 0.0), (4000, 1.0), (4700, 2.0))],
+            aspect=w.aspect,
+        )
+        w.save()
+        loaded = World.load(self.tmp)
+        self.assertEqual(loaded.fps, 23.98)
+        self.assertEqual([round(k.t * 23.98) for k in loaded.camera.keys], [0, 4000, 4700])
 
     @NEEDS_NUMPY
     def test_kerf_world_sheet_of_a_saved_world_is_its_matrix_sheet(self):

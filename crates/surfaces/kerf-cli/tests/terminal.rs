@@ -907,6 +907,80 @@ fn direct_check_and_catalog_work_without_kerfd() {
     );
 }
 
+/// `kerf check - --view` reads a document from its input and says what it holds in whole
+/// frames of each sequence, however the document writes a time: a timecode from the
+/// sequence's origin, flicks, or frames, at a rate written as a fraction.
+#[test]
+fn a_document_on_the_input_is_read_into_its_view_in_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let document = "kerf 1\nproject name=\"view\" retired=old1\n\n\
+sequence s1 rate=30000/1001 size=320x180 audio=48000 start=01:00:00:00\n  \
+track V1 video\n    \
+clip c1 gen=solid@1 at=01:00:01:00 dur=1412611200fl\n      \
+set color=#ff0000 opacity={0f:0 706305600fl:1:ease}\n    \
+clip c2 gen=solid@1 at=c1.start+60f dur=12f enabled=false\n      \
+set color=#00ff00\n";
+    let (stdout, stderr, ok) = kerf_direct_reading(
+        document,
+        &[
+            "check",
+            "-",
+            "--view",
+            "--dir",
+            dir.path().to_str().unwrap(),
+        ],
+    );
+    assert!(
+        ok,
+        "kerf check - --view failed: stderr={stderr} stdout={stdout}"
+    );
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(report["ok"], true);
+    let view = &report["view"];
+    assert_eq!(view["retired"], serde_json::json!(["old1"]));
+    let sequence = &view["sequences"][0];
+    assert_eq!(sequence["id"], "s1");
+    assert_eq!(sequence["rate"], "29.97");
+    assert_eq!(
+        (&sequence["width"], &sequence["height"]),
+        (&320.into(), &180.into())
+    );
+    let clips = sequence["tracks"][0]["clips"].as_array().unwrap();
+    let frames = |clip: &serde_json::Value| {
+        (
+            clip["startFrame"].as_i64().unwrap(),
+            clip["durationFrames"].as_i64().unwrap(),
+        )
+    };
+    assert_eq!(frames(&clips[0]), (30, 60), "{}", clips[0]);
+    assert_eq!(frames(&clips[1]), (90, 12), "{}", clips[1]);
+    assert_eq!(clips[1]["enabled"], false);
+    assert_eq!(clips[0]["props"]["color"], "#ff0000");
+    let keys = clips[0]["props"]["opacity"].as_array().unwrap();
+    let said: Vec<_> = keys
+        .iter()
+        .map(|key| {
+            (
+                key["frame"].as_i64().unwrap(),
+                key["value"].as_f64().unwrap(),
+                key["interp"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(said, [(0, 0.0, "linear"), (30, 1.0, "ease")]);
+
+    // Nothing is written from the input, and a document that does not read has no view.
+    assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+    let (stdout, _stderr, ok) = kerf_direct_reading(
+        "kerf 1\nproject name=\"view\"\nsequence s1 rate=24 size=320x180\n  track V1 video\n    clip c1 gen=nothing@1 at=0f dur=1f\n",
+        &["check", "-", "--view", "--dir", dir.path().to_str().unwrap()],
+    );
+    assert!(!ok, "a document that does not read fails the check");
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(report["ok"], false);
+    assert!(report.get("view").is_none(), "{report}");
+}
+
 #[test]
 fn direct_frame_and_render_multipass_work_without_kerfd() {
     let dir = tempfile::tempdir().unwrap();
