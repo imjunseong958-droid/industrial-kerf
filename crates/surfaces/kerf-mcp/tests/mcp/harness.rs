@@ -7118,11 +7118,7 @@ fn moving_camera_pgl3_homography_and_interior_flow_adjoint() {
                                         + pw1 * local_mesh.points[vb][2]
                                         + pw2 * local_mesh.points[vc][2],
                                 ];
-                                let mut alb = local_albedo(lp);
-                                if local_mesh.vertex_joint[va] > 0 {
-                                    alb = (0.86 - 0.55 * alb).clamp(0.15, 0.96);
-                                }
-                                luma[idx] = alb;
+                                luma[idx] = local_albedo(lp);
                             }
                         }
                     }
@@ -7298,6 +7294,467 @@ fn moving_camera_pgl3_homography_and_interior_flow_adjoint() {
         "Track 7 must recover +28 deg spin, got {:.2}",
         with_int.pose.rotate_y
     );
+}
+
+/// Writes a bar with a cage of three handles (top, middle, bottom) as a baked layer's `.glb`
+/// has one: 0.16 wide, 0.6 tall and 0.1 deep in glTF's axes, in rings a bend can show between.
+fn cage_bar_glb(path: &Path) {
+    const RINGS: usize = 25;
+    let anchors = [0.25f32, 0.0, -0.25];
+    let (mut positions, mut joints, mut weights) = (Vec::new(), Vec::new(), Vec::new());
+    for ring in 0..RINGS {
+        let y = 0.3 - 0.6 * ring as f32 / (RINGS - 1) as f32;
+        // Each handle's hold falls off to nothing at the next one, and the three sum to one.
+        let hold = anchors.map(|anchor| (1.0 - (y - anchor).abs() / 0.25).max(0.0));
+        let hold = [
+            if y > 0.25 { 1.0 } else { hold[0] },
+            hold[1],
+            if y < -0.25 { 1.0 } else { hold[2] },
+        ];
+        for (x, z) in [
+            (-0.08f32, -0.05f32),
+            (0.08, -0.05),
+            (0.08, 0.05),
+            (-0.08, 0.05),
+        ] {
+            positions.extend([x, y, z]);
+            joints.extend([0u16, 1, 2, 0]);
+            weights.extend([hold[0], hold[1], hold[2], 0.0]);
+        }
+    }
+    let mut indices: Vec<u16> = Vec::new();
+    for ring in 0..RINGS - 1 {
+        for side in 0..4 {
+            let (a, b) = ((4 * ring + side) as u16, (4 * ring + (side + 1) % 4) as u16);
+            indices.extend([a, b, a + 4, b, b + 4, a + 4]);
+        }
+    }
+    let last = (4 * (RINGS - 1)) as u16;
+    indices.extend([0, 2, 1, 0, 3, 2]);
+    indices.extend([last, last + 1, last + 2, last, last + 2, last + 3]);
+    let binds: Vec<f32> = anchors
+        .iter()
+        .flat_map(|anchor| {
+            let mut bind = [0.0f32; 16];
+            (bind[0], bind[5], bind[10], bind[15]) = (1.0, 1.0, 1.0, 1.0);
+            bind[13] = -anchor;
+            bind
+        })
+        .collect();
+
+    let mut binary: Vec<u8> = Vec::new();
+    let mut views = Vec::new();
+    let mut view = |bytes: Vec<u8>| {
+        views.push(json!({"buffer": 0, "byteOffset": binary.len(), "byteLength": bytes.len()}));
+        binary.extend(bytes);
+        binary.resize(binary.len().next_multiple_of(4), 0);
+    };
+    let floats = |values: &[f32]| values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let shorts = |values: &[u16]| values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    view(floats(&positions));
+    view(shorts(&indices));
+    view(shorts(&joints));
+    view(floats(&weights));
+    view(floats(&binds));
+    let corners = positions.len() / 3;
+    world_glb(
+        path,
+        &json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0, 1, 2, 3]}],
+            "nodes": [
+                {"name": "handle_0_top", "translation": [0.0, anchors[0], 0.0]},
+                {"name": "handle_1_mid"},
+                {"name": "handle_2_bottom", "translation": [0.0, anchors[2], 0.0]},
+                {"name": "bar", "mesh": 0, "skin": 0},
+            ],
+            "meshes": [{"primitives": [{
+                "attributes": {"POSITION": 0, "JOINTS_0": 2, "WEIGHTS_0": 3},
+                "indices": 1,
+            }]}],
+            "skins": [{"joints": [0, 1, 2], "inverseBindMatrices": 4}],
+            "buffers": [{"byteLength": binary.len()}],
+            "bufferViews": views,
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": corners, "type": "VEC3",
+                    "min": [-0.08, -0.3, -0.05], "max": [0.08, 0.3, 0.05]},
+                {"bufferView": 1, "componentType": 5123, "count": indices.len(), "type": "SCALAR"},
+                {"bufferView": 2, "componentType": 5123, "count": corners, "type": "VEC4"},
+                {"bufferView": 3, "componentType": 5126, "count": corners, "type": "VEC4"},
+                {"bufferView": 4, "componentType": 5126, "count": 3, "type": "MAT4"},
+            ],
+        }),
+        &binary,
+    );
+}
+
+/// The silhouette of everything `project` draws on frame `frame`, at the sequence's own size.
+fn drawn_silhouette(
+    project: &kerf_model::Project,
+    frame: i64,
+) -> kerf_engine::analysis::proxy::BinaryMask {
+    let compositor = kerf_compose::Compositor::new(
+        project,
+        kerf_model::Catalog::builtin(),
+        &kerf_compose::ComposeOptions {
+            pass: kerf_compose::Pass::Ids,
+            hard_edges: true,
+            ..kerf_compose::ComposeOptions::default()
+        },
+    )
+    .unwrap();
+    let at = project.sequences[0].rate.time_of(frame);
+    kerf_engine::analysis::proxy::BinaryMask::from_ids(&compositor.frame(at, 1.0), &[])
+}
+
+/// The fit bends a mesh as the renderer does: the silhouette of the corners the fit places
+/// for a pose and `handles` is the one the compositor draws of the clip that has them, where
+/// the handles' turns are within a half turn of each other and where one is past it (which
+/// is where a blend of turns has to say which way round it goes).
+#[test]
+fn a_cage_the_fit_bends_draws_the_silhouette_the_renderer_draws() {
+    use kerf_engine::analysis::adjoint_fit::{
+        eval_reynolds_adjoint, local_mesh_from_glb, AdjointCamera, RigidPose7, TargetSdf,
+    };
+    use kerf_engine::analysis::cage_fit::{pose_mesh_cage, HandleDelta};
+    use kerf_engine::analysis::proxy::{score_masks, BinaryMask};
+
+    let dir = TempDir::new().unwrap();
+    let glb = dir.path().join("bar.glb");
+    cage_bar_glb(&glb);
+    let (mesh, why_not) = local_mesh_from_glb(&glb).unwrap();
+    assert_eq!(why_not, None);
+    let pose = RigidPose7 {
+        x: 0.06,
+        y: -0.03,
+        z: 0.6,
+        scale: 1.1,
+        rotate_x: 8.0,
+        rotate_y: 24.0,
+        rotation: -6.0,
+    };
+    let cases = [
+        (
+            "0:0.05,-0.02,0.03,10,-15,40;2:-0.02,0.01,0,-5,20,-25",
+            [
+                HandleDelta {
+                    by: [0.05, -0.02, 0.03],
+                    turn: [10.0, -15.0, 40.0],
+                },
+                HandleDelta::default(),
+                HandleDelta {
+                    by: [-0.02, 0.01, 0.0],
+                    turn: [-5.0, 20.0, -25.0],
+                },
+            ],
+        ),
+        (
+            "0:0.02,0,0,0,0,200;1:0,0,0,0,0,10",
+            [
+                HandleDelta {
+                    by: [0.02, 0.0, 0.0],
+                    turn: [0.0, 0.0, 200.0],
+                },
+                HandleDelta {
+                    by: [0.0; 3],
+                    turn: [0.0, 0.0, 10.0],
+                },
+                HandleDelta::default(),
+            ],
+        ),
+    ];
+    for (text, handles) in cases {
+        let doc = format!(
+            concat!(
+                "kerf 1\n",
+                "project name=\"bent\"\n",
+                "sequence s1 rate=16 size=960x540 audio=48000\n",
+                "  track V1 video\n",
+                "    clip bar gen=mesh@1 at=0f dur=2f\n",
+                "      set file=\"{}\" height=0.7 unlit=true three_d=true x=0.06 y=-0.03 z=0.6",
+                " scale=1.1 rotate_x=8 rotate_y=24 rotation=-6 handles=\"{}\"\n",
+            ),
+            glb.display(),
+            text
+        );
+        let project = kerf_lang::parse_document(&doc, kerf_model::Catalog::builtin())
+            .unwrap()
+            .project;
+        let drawn = drawn_silhouette(&project, 0);
+        let drawer = kerf_engine::render::still::drawer(&project, None).unwrap();
+        let cam = AdjointCamera::from_scene_camera(
+            drawer.camera_at(kerf_model::Time::ZERO).unwrap(),
+            drawn.width,
+            drawn.height,
+        );
+        let (world, jac) = pose_mesh_cage(&mesh, 0.7, cam.aspect(), pose, &handles);
+        let nothing = TargetSdf::from_mask(&BinaryMask {
+            width: drawn.width,
+            height: drawn.height,
+            fg: vec![false; drawn.width * drawn.height],
+        });
+        let placed = eval_reynolds_adjoint(&world, &jac, 25, &mesh.triangles, &cam, &nothing).mask;
+        let score = score_masks(&placed, &drawn);
+        assert!(
+            score.iou >= 0.99,
+            "handles `{text}`: the fit's corners and the renderer's part at IoU {:.4}",
+            score.iou
+        );
+    }
+}
+
+/// `look(fit)` with `cage: true` on a clip whose file has a cage bends the mesh to a matte
+/// the pose alone cannot reach: its script sets `handles` on whole frames beside the pose,
+/// `edit` takes it, and the clip then drawn is closer to the matte, in silhouette and in
+/// picture, than the clip the rigid fit's script leaves. Unasked, or asked not to, the fit
+/// is the rigid one.
+#[test]
+fn look_fit_with_cage_bends_a_skinned_clip_closer_to_its_matte_than_the_pose_alone() {
+    let dir = TempDir::new().unwrap();
+    let glb = dir.path().join("bar.glb");
+    cage_bar_glb(&glb);
+    let matte = dir.path().join("matte.mp4");
+
+    // The matte: the bar bending and turning over nine frames, drawn by the renderer.
+    let truth_doc = format!(
+        concat!(
+            "kerf 1\n",
+            "project name=\"truth\"\n",
+            "media m_matte path=\"matte.mp4\" rate=16 dur=9f video=320x180\n",
+            "  render s1 {{out}} size=320x180 rate=16\n",
+            "sequence s1 rate=16 size=320x180 audio=48000\n",
+            "  track V1 video\n",
+            "    clip bar gen=mesh@1 at=0f dur=9f\n",
+            "      set file=\"{}\" height=0.7 unlit=true three_d=true x={{0f:0 8f:0.04}} y=0 z=0.5",
+            " rotate_y={{0f:0 8f:12}}",
+            " handles={{0f:0:0,0,0,0,0,0;2:0,0,0,0,0,0 8f:0:0.04,0,0,0,0,45;2:0,0,0,0,0,-20}}\n",
+        ),
+        glb.display()
+    );
+    let truth = kerf_lang::parse_document(&truth_doc, kerf_model::Catalog::builtin())
+        .unwrap()
+        .project;
+    let no_models = kerf_generate::Generator::read(&dir.path().join("no_models.json")).unwrap();
+    let plan = kerf_engine::recipe::plan(&truth, dir.path(), "m_matte", &no_models).unwrap();
+    let made = kerf_engine::recipe::make(
+        &truth,
+        dir.path(),
+        &plan,
+        &no_models,
+        &kerf_engine::CancellationToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    std::fs::copy(dir.path().join(&made.stored), &matte).unwrap();
+
+    // The clip to fit: the same bar at rest over the matte as its plate.
+    std::fs::write(
+        dir.path().join("project.kerf"),
+        format!(
+            concat!(
+                "kerf 1\n",
+                "project name=\"cage-mcp\"\n",
+                "media footage path=\"{}\" rate=16 dur=9f video=320x180\n",
+                "sequence s1 rate=16 size=320x180 audio=48000\n",
+                "  track V0 video\n",
+                "    clip plate media=footage src=0f at=0f dur=9f\n",
+                "  track V1 video\n",
+                "    clip bar gen=mesh@1 at=0f dur=9f\n",
+                "      set file=\"{}\" height=0.7 unlit=true three_d=true x=0 y=0 z=0.5\n",
+            ),
+            matte.display(),
+            glb.display()
+        ),
+    )
+    .unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+    router.set_permissions(Some(kerf_mcp::permissions::Permissions {
+        mode: kerf_mcp::permissions::Mode::Auto,
+        ..kerf_mcp::permissions::Permissions::default()
+    }));
+
+    let fit = |cage: Option<bool>| {
+        let mut asked = json!({
+            "clip": "bar", "matte": "matte.mp4", "from": "0f", "to": "8f", "keyframes": 4,
+        });
+        if let Some(cage) = cage {
+            asked["cage"] = json!(cage);
+        }
+        let mut found = ok(&router, "look", json!({"fit": asked}))["fit"].clone();
+        found.as_object_mut().unwrap().remove("elapsedMs");
+        found
+    };
+    let rigid = fit(None);
+    assert_eq!(
+        fit(Some(false)),
+        rigid,
+        "asked not to, the fit is the rigid one"
+    );
+    assert!(rigid.get("cage").is_none(), "{rigid}");
+    assert!(
+        !rigid["script"].as_str().unwrap().contains("handles"),
+        "{rigid}"
+    );
+
+    let caged = fit(Some(true));
+    assert_eq!(caged["cage"]["fitted"], json!(true), "{caged}");
+    assert_eq!(
+        caged["cage"]["handles"],
+        json!(["handle_0_top", "handle_1_mid", "handle_2_bottom"]),
+        "{caged}"
+    );
+    // The bend has no rigid motion left in it: the pose holds that.
+    assert!(
+        caged["cage"]["residual"]["moved"].as_f64().unwrap() < 1e-9,
+        "{caged}"
+    );
+    assert!(
+        caged["cage"]["residual"]["turned"].as_f64().unwrap() < 1e-9,
+        "{caged}"
+    );
+    // Its keyframes are on whole frames, and the script keys the pose and the handles there.
+    let frames: Vec<f64> = caged["keyframes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| key["atSecs"].as_f64().unwrap() * 16.0)
+        .collect();
+    assert_eq!(frames, [0.0, 3.0, 5.0, 8.0], "{caged}");
+    let script = caged["script"].as_str().unwrap();
+    assert!(
+        script.contains(" handles={0f:0:") && script.contains(" 3f:0:"),
+        "{script}"
+    );
+    assert!(
+        script.contains(" x={0f:") && script.contains(" 5f:"),
+        "{script}"
+    );
+    assert!(
+        caged["keyframes"][3]["handles"]
+            .as_str()
+            .unwrap()
+            .starts_with("0:"),
+        "{caged}"
+    );
+
+    // Each script applied, the clip is drawn and held against the matte and the truth.
+    let truth_picture = kerf_compose::Compositor::new(
+        &truth,
+        kerf_model::Catalog::builtin(),
+        &kerf_compose::ComposeOptions::default(),
+    )
+    .unwrap();
+    let drawn = |script: &str| {
+        let applied = ok(&router, "edit", json!({"script": script}));
+        assert_eq!(applied["status"], "accepted", "{applied}");
+        let against = ok(
+            &router,
+            "look",
+            json!({"proxy": {"matte": "matte.mp4", "clips": ["bar"]}}),
+        );
+        let saved = std::fs::read_to_string(dir.path().join("project.kerf")).unwrap();
+        let mut project = kerf_lang::parse_document(&saved, kerf_model::Catalog::builtin())
+            .unwrap()
+            .project;
+        project.sequences[0].tracks[0].clips[0].enabled = false;
+        let picture = kerf_compose::Compositor::new(
+            &project,
+            kerf_model::Catalog::builtin(),
+            &kerf_compose::ComposeOptions::default(),
+        )
+        .unwrap();
+        let mut psnr = 0.0;
+        for frame in 0..9 {
+            let at = truth.sequences[0].rate.time_of(frame);
+            let (ours, theirs) = (picture.frame(at, 1.0), truth_picture.frame(at, 1.0));
+            let squared: f64 = ours
+                .rgba
+                .iter()
+                .zip(&theirs.rgba)
+                .map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2))
+                .sum();
+            let mean = (squared / ours.rgba.len() as f64).max(1e-9);
+            psnr += 10.0 * (255.0f64 * 255.0 / mean).log10() / 9.0;
+        }
+        (
+            against["silhouette"]["meanIou"].as_f64().unwrap(),
+            against["silhouette"]["minIou"].as_f64().unwrap(),
+            psnr,
+        )
+    };
+    let (rigid_iou, rigid_worst, rigid_psnr) = drawn(rigid["script"].as_str().unwrap());
+    let (caged_iou, caged_worst, caged_psnr) = drawn(script);
+    assert!(
+        caged_iou > rigid_iou + 0.05 && caged_worst > rigid_worst + 0.05 && caged_iou > 0.93,
+        "silhouette: rigid {rigid_iou:.4} (worst {rigid_worst:.4}), \
+         with its cage {caged_iou:.4} (worst {caged_worst:.4})"
+    );
+    assert!(
+        caged_psnr > rigid_psnr + 1.0,
+        "picture: rigid {rigid_psnr:.2} dB, with its cage {caged_psnr:.2} dB"
+    );
+}
+
+/// A clip with no cage to bend is fitted with `cage` as it is without: the same keyframes,
+/// every number of every pose the same to the bit, the same script, and the reason said.
+#[test]
+fn a_clip_with_no_cage_is_fitted_with_cage_asked_exactly_as_without() {
+    use kerf_engine::analysis::adjoint_fit::{
+        fit_clip_cage_4d, fit_clip_rigid_4d, ClipRigid4dSpec, VideoTargetSource,
+    };
+
+    // A box moving over a dark ground, and a box to fit to it by the picture alone. Four
+    // keyframes over nine frames fall between frames, where the rigid fit takes them.
+    let doc = concat!(
+        "kerf 1\n",
+        "project name=\"no-cage\"\n",
+        "sequence s1 rate=16 size=320x180 audio=48000\n",
+        "  track V0 video\n",
+        "    clip ground gen=solid@1 at=0f dur=9f\n",
+        "      set color=#182028\n",
+        "  track V1 video\n",
+        "    clip actor gen=mesh@1 at=0f dur=9f\n",
+        "      set kind=box height=0.6 color=#e08030 x={0f:-0.1 8f:0.1} y=0.05 z=1.9\n",
+        "  track V2 video\n",
+        "    clip crate gen=mesh@1 at=0f dur=9f\n",
+        "      set kind=box height=0.55 x=0 y=0 z=2.4\n",
+    );
+    let project = kerf_lang::parse_document(doc, kerf_model::Catalog::builtin())
+        .unwrap()
+        .project;
+    let rate = project.sequences[0].rate;
+    let spec = ClipRigid4dSpec {
+        clip_id: "crate",
+        source: VideoTargetSource::DirectBox {
+            bbox: [0.2, 0.15, 0.8, 0.85],
+            inside: &[],
+            outside: &[],
+        },
+        from: rate.time_of(0),
+        to: rate.time_of(8),
+        keyframes: 4,
+        allow_tilt_roll: true,
+        iterations: 12,
+    };
+    let rigid = fit_clip_rigid_4d(&project, None, &spec).unwrap();
+    let asked = fit_clip_cage_4d(&project, None, &spec).unwrap();
+    assert_eq!(
+        asked.no_cage.as_deref(),
+        Some("the clip draws a built-in shape, which has no cage")
+    );
+    assert!(asked.handles.is_empty() && asked.gauge.is_empty());
+    assert_eq!(asked.fit.script, rigid.script);
+    assert_eq!(asked.fit.keyframes.len(), rigid.keyframes.len());
+    for (with, without) in asked.fit.keyframes.iter().zip(&rigid.keyframes) {
+        assert_eq!(with.at_secs.to_bits(), without.at_secs.to_bits());
+        assert_eq!(
+            with.pose.to_array().map(f64::to_bits),
+            without.pose.to_array().map(f64::to_bits)
+        );
+        assert_eq!(with.after.iou.to_bits(), without.after.iou.to_bits());
+    }
 }
 
 #[test]

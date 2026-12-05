@@ -677,6 +677,9 @@ pub(crate) struct AdjointFitInput {
     pub(crate) allow_tilt_roll: Option<bool>,
     #[schemars(range(min = 5, max = 160))]
     pub(crate) iterations: Option<usize>,
+    /// Fit the handles of a clip whose file has a cage as well, so the mesh bends: the
+    /// script then sets `handles` with the pose.
+    pub(crate) cage: Option<bool>,
 }
 
 // Single-batch multi-pass lossless `.kpb` G-buffer bundle export.

@@ -15,6 +15,7 @@
 //! - [`sync`]: where one recording's sound falls against another's, to line cameras up by it.
 
 pub mod adjoint_fit;
+pub mod cage_fit;
 pub mod camera_track;
 pub mod eye;
 pub mod follows;

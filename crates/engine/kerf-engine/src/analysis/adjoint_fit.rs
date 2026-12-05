@@ -23,6 +23,9 @@ use std::f64::consts::{PI, TAU};
 use std::path::Path;
 use std::time::Instant;
 
+use crate::analysis::cage_fit::{
+    handles_text, solve_cage_4d, CageJob, CageView, GaugeResidual, HandleDelta,
+};
 use crate::analysis::homography_motion::{compute_motion_envelope, MotionBackgroundMode};
 use crate::analysis::interior_flow::{
     eval_interior_motion_adjoint_scaled, rgba_to_luma_01, InteriorMotionPair, InteriorPrevState,
@@ -90,7 +93,7 @@ impl AdjointCamera {
     /// `[r_x / aspect, r_y, r_z, scale]` (where `r = p - eye`) from `grad[0..4]` so scale and
     /// depth along the camera ray cannot co-drift under ANY camera orientation or position.
     #[inline]
-    fn project_gauge_orthogonal(
+    pub(super) fn project_gauge_orthogonal(
         &self,
         cur_x: f64,
         cur_y: f64,
@@ -115,7 +118,7 @@ impl AdjointCamera {
     /// Keep world center `(x * aspect, y, z)` strictly in front of the camera (`cz in [cz_lo, cz_hi]`)
     /// by shifting along `self.forward` if needed (handles rotated/translated cameras cleanly).
     #[inline]
-    fn clamp_forward_depth(&self, cand: &mut [f64], cz_lo: f64, cz_hi: f64) {
+    pub(super) fn clamp_forward_depth(&self, cand: &mut [f64], cz_lo: f64, cz_hi: f64) {
         let aspect = self.aspect().max(1e-6);
         let rel = [
             cand[0] * aspect - self.eye[0],
@@ -137,7 +140,7 @@ impl AdjointCamera {
     }
 
     #[inline]
-    fn forward_depth_of(&self, x_clip: f64, y_clip: f64, z_clip: f64) -> f64 {
+    pub(super) fn forward_depth_of(&self, x_clip: f64, y_clip: f64, z_clip: f64) -> f64 {
         let rel = [
             x_clip * self.aspect() - self.eye[0],
             y_clip - self.eye[1],
@@ -474,8 +477,57 @@ pub struct LocalMesh {
     /// centered at bbox middle and normalized to unit height (`tall = 1.0`, matching `mesh::fit`).
     pub points: Vec<[f64; 3]>,
     pub triangles: Vec<[u32; 3]>,
-    /// Optional primary joint index per vertex (for articulated kinematic-chain derivatives).
-    pub vertex_joint: Vec<u16>,
+    /// The cage a file's skin gives it, where it has one the fit can bend
+    /// ([`crate::analysis::cage_fit`]): none for a proxy, a mesh with no skin, or a skin that
+    /// is not a cage.
+    pub skin: Option<CageSkin>,
+}
+
+/// The cage of a skinned mesh: K handles, each a joint resting at its anchor, and for every
+/// vertex the handles that move it and how much each (what a file's `JOINTS_0` / `WEIGHTS_0`
+/// say, as the renderer reads them).
+#[derive(Clone, Debug)]
+pub struct CageSkin {
+    pub joints: Vec<[u16; 4]>,
+    pub weights: Vec<[f32; 4]>,
+    /// Where each handle rests, in the mesh's own normalized axes ([`LocalMesh::points`]).
+    pub anchors: Vec<[f64; 3]>,
+    /// What the file calls each handle's node.
+    pub names: Vec<String>,
+}
+
+/// `raw` about the middle of its box and one unit tall, as `kerf-compose`'s `mesh::fit` places a
+/// mesh, with that middle and how tall it was.
+fn normalized_to_unit_height(raw: &[[f64; 3]]) -> (Vec<[f64; 3]>, [f64; 3], f64) {
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for p in raw {
+        for ax in 0..3 {
+            lo[ax] = lo[ax].min(p[ax]);
+            hi[ax] = hi[ax].max(p[ax]);
+        }
+    }
+    let mid = [
+        0.5 * (lo[0] + hi[0]),
+        0.5 * (lo[1] + hi[1]),
+        0.5 * (lo[2] + hi[2]),
+    ];
+    let size = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    let tall = if size[1] > 1e-12 {
+        size[1]
+    } else {
+        size[0].max(size[2]).max(1e-12)
+    };
+    let points: Vec<[f64; 3]> = raw
+        .iter()
+        .map(|p| {
+            [
+                (p[0] - mid[0]) / tall,
+                (p[1] - mid[1]) / tall,
+                (p[2] - mid[2]) / tall,
+            ]
+        })
+        .collect();
+    (points, mid, tall)
 }
 
 impl LocalMesh {
@@ -485,38 +537,52 @@ impl LocalMesh {
         if raw.is_empty() || triangles.is_empty() {
             return Err(EngineError::msg("cannot run adjoint fit on an empty mesh"));
         }
-        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-        for p in raw {
-            for ax in 0..3 {
-                lo[ax] = lo[ax].min(p[ax]);
-                hi[ax] = hi[ax].max(p[ax]);
-            }
+        let (points, _, _) = normalized_to_unit_height(raw);
+        Ok(Self {
+            points,
+            triangles: triangles.to_vec(),
+            skin: None,
+        })
+    }
+
+    /// [`Self::from_kerf_tris`] of a skinned mesh, with its cage: `anchors` are where the
+    /// handles rest in the same raw Kerf axes as `raw`, and are normalized with it.
+    pub fn from_kerf_cage(
+        raw: &[[f64; 3]],
+        triangles: &[[u32; 3]],
+        joints: Vec<[u16; 4]>,
+        weights: Vec<[f32; 4]>,
+        anchors: &[[f64; 3]],
+        names: Vec<String>,
+    ) -> Result<Self> {
+        if raw.is_empty() || triangles.is_empty() {
+            return Err(EngineError::msg("cannot run adjoint fit on an empty mesh"));
         }
-        let mid = [
-            0.5 * (lo[0] + hi[0]),
-            0.5 * (lo[1] + hi[1]),
-            0.5 * (lo[2] + hi[2]),
-        ];
-        let size = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
-        let tall = if size[1] > 1e-12 {
-            size[1]
-        } else {
-            size[0].max(size[2]).max(1e-12)
-        };
-        let points: Vec<[f64; 3]> = raw
+        if joints.len() != raw.len() || weights.len() != raw.len() || names.len() != anchors.len() {
+            return Err(EngineError::msg(
+                "a cage needs joints and weights for every vertex and a name for every handle",
+            ));
+        }
+        let (points, mid, tall) = normalized_to_unit_height(raw);
+        let anchors = anchors
             .iter()
-            .map(|p| {
+            .map(|a| {
                 [
-                    (p[0] - mid[0]) / tall,
-                    (p[1] - mid[1]) / tall,
-                    (p[2] - mid[2]) / tall,
+                    (a[0] - mid[0]) / tall,
+                    (a[1] - mid[1]) / tall,
+                    (a[2] - mid[2]) / tall,
                 ]
             })
             .collect();
         Ok(Self {
-            vertex_joint: vec![0; points.len()],
             points,
             triangles: triangles.to_vec(),
+            skin: Some(CageSkin {
+                joints,
+                weights,
+                anchors,
+                names,
+            }),
         })
     }
 
@@ -621,6 +687,12 @@ impl LocalMesh {
     /// Reynolds-Transport fitting: reduces high-polygon meshes (`> max_tris`, e.g. 8k-38k
     /// triangles) to `<= max_tris` silhouette-preserving triangles in ~1 ms while leaving compact
     /// meshes (`<= max_tris`) untouched.
+    ///
+    /// A cage goes with it: a cluster's vertex takes the mean of its members' weights, cut to
+    /// its four largest and brought back to a sum of one, as a baked cage's weights are. The
+    /// handles and their anchors are the file's, so a pose fitted on the LOD is a pose of the
+    /// full mesh; what differs is the surface between cluster centres, where the full mesh
+    /// keeps every vertex's own weights.
     pub fn decimate_for_fit(&self, max_tris: usize) -> Self {
         if self.triangles.len() <= max_tris || max_tris < 64 {
             return self.clone();
@@ -645,7 +717,6 @@ impl LocalMesh {
                 std::collections::HashMap::with_capacity(self.points.len() / 2);
             let mut acc_pos: Vec<[f64; 3]> = Vec::new();
             let mut acc_cnt: Vec<u32> = Vec::new();
-            let mut acc_joint: Vec<u16> = Vec::new();
             let mut remap = vec![0u32; self.points.len()];
 
             let gf = grid as f64;
@@ -659,7 +730,6 @@ impl LocalMesh {
                     let id = acc_pos.len();
                     acc_pos.push([0.0; 3]);
                     acc_cnt.push(0);
-                    acc_joint.push(self.vertex_joint.get(vi).copied().unwrap_or(0));
                     id
                 });
                 acc_pos[cid][0] += p[0];
@@ -668,6 +738,10 @@ impl LocalMesh {
                 acc_cnt[cid] += 1;
                 remap[vi] = cid as u32;
             }
+            let skin = self
+                .skin
+                .as_ref()
+                .map(|skin| skin.clustered(&remap, &acc_cnt));
             let points: Vec<[f64; 3]> = acc_pos
                 .into_iter()
                 .zip(acc_cnt)
@@ -697,7 +771,7 @@ impl LocalMesh {
                 best = Self {
                     points,
                     triangles,
-                    vertex_joint: acc_joint,
+                    skin,
                 };
                 if best.triangles.len() <= max_tris {
                     break;
@@ -709,13 +783,57 @@ impl LocalMesh {
     }
 }
 
+impl CageSkin {
+    /// The cage of the mesh whose vertex `v` went into cluster `remap[v]`, one of `clusters`:
+    /// each cluster's weights are the sum of its members' (the mean, but for a factor the
+    /// renormalization takes out), cut to the four largest and brought to a sum of one.
+    fn clustered(&self, remap: &[u32], clusters: &[u32]) -> Self {
+        let k = self.anchors.len();
+        let mut sums = vec![0.0f64; clusters.len() * k];
+        for (vi, &cluster) in remap.iter().enumerate() {
+            let (Some(joints), Some(weights)) = (self.joints.get(vi), self.weights.get(vi)) else {
+                continue;
+            };
+            for (joint, weight) in joints.iter().zip(weights) {
+                if (*joint as usize) < k {
+                    sums[cluster as usize * k + *joint as usize] += f64::from(*weight);
+                }
+            }
+        }
+        let mut joints = Vec::with_capacity(clusters.len());
+        let mut weights = Vec::with_capacity(clusters.len());
+        for row in sums.chunks(k.max(1)).take(clusters.len()) {
+            let mut order: Vec<usize> = (0..row.len()).filter(|&j| row[j] > 0.0).collect();
+            // The heaviest first, and of two as heavy the lower handle, so the cut is one answer.
+            order.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then(a.cmp(&b)));
+            order.truncate(4);
+            let all: f64 = order.iter().map(|&j| row[j]).sum();
+            let (mut js, mut ws) = ([0u16; 4], [0.0f32; 4]);
+            for (slot, &j) in order.iter().enumerate() {
+                js[slot] = j as u16;
+                ws[slot] = (row[j] / all) as f32;
+            }
+            joints.push(js);
+            weights.push(ws);
+        }
+        joints.resize(clusters.len(), [0; 4]);
+        weights.resize(clusters.len(), [0.0; 4]);
+        Self {
+            joints,
+            weights,
+            anchors: self.anchors.clone(),
+            names: self.names.clone(),
+        }
+    }
+}
+
 #[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub(super) fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 #[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(super) fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -724,7 +842,7 @@ fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 }
 
 /// Apply Kerf's exact rotation order: roll `rz` (about Z), pitch `rx` (about X), yaw `ry` (about Y).
-fn kerf_rotate(p: [f64; 3], rx: f64, ry: f64, rz: f64) -> [f64; 3] {
+pub(super) fn kerf_rotate(p: [f64; 3], rx: f64, ry: f64, rz: f64) -> [f64; 3] {
     let (sz, cz) = rz.sin_cos();
     let p1 = [p[0] * cz - p[1] * sz, p[0] * sz + p[1] * cz, p[2]];
     let (sx, cx) = rx.sin_cos();
@@ -1562,7 +1680,7 @@ fn fit_rigid_adjoint_inner(
 }
 
 #[inline]
-fn wrap_deg(mut deg: f64) -> f64 {
+pub(super) fn wrap_deg(mut deg: f64) -> f64 {
     while deg > 180.0 {
         deg -= 360.0;
     }
@@ -1582,6 +1700,37 @@ pub type GlbGeometry = (Vec<[f32; 3]>, Vec<[u32; 3]>);
 /// Read vertices and triangle indices (in glTF Y-up space) from a `.glb` binary file for
 /// round-trip verification and in-memory Reynolds-Transport adjoint fitting.
 pub fn read_glb_geometry(path: &Path) -> Result<GlbGeometry> {
+    let read = read_glb(path, false)?;
+    Ok((read.positions, read.indices))
+}
+
+/// A `.glb`'s cage as the file has it: glTF axes, the file's own units.
+struct GlbCage {
+    joints: Vec<[u16; 4]>,
+    weights: Vec<[f32; 4]>,
+    anchors: Vec<[f64; 3]>,
+    names: Vec<String>,
+}
+
+/// What [`read_glb`] reads: the geometry of [`read_glb_geometry`], and where a cage was asked
+/// for, the cage or why the file has none the fit can bend.
+struct GlbRead {
+    positions: Vec<[f32; 3]>,
+    indices: Vec<[u32; 3]>,
+    cage: std::result::Result<GlbCage, &'static str>,
+}
+
+/// Why a file read without asking for its cage has none.
+const NO_CAGE_ASKED: &str = "no cage was asked for";
+
+/// The mesh of a `.glb` and, with `want_cage`, its cage.
+///
+/// A cage is a skin the renderer's `handles=` moves as `v -> R_k (v - a_k) + a_k + d_k`, which
+/// holds when every primitive hangs on one skin, drawn where the file has it (its node moves it
+/// nowhere), whose joints rest unturned at their anchors, none under another, each bound there
+/// (`inverseBindMatrices[k] = T(-a_k)`): what `kerf.glb`'s `skinned_mesh` writes. Any other skin
+/// is told as no cage, and its mesh is fitted rigidly.
+fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
     let bytes = std::fs::read(path)?;
     if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
         return Err(EngineError::msg(format!(
@@ -1654,7 +1803,9 @@ pub fn read_glb_geometry(path: &Path) -> Result<GlbGeometry> {
 
     let nodes = root["nodes"].as_array();
     let mut node_worlds: Vec<[f64; 16]> = Vec::new();
-    let mut mesh_instances: Vec<(usize, [f64; 16])> = Vec::new();
+    let mut node_parents: Vec<Option<usize>> = Vec::new();
+    // Each mesh a node holds: the mesh, where the node puts it, and the skin the node gives it.
+    let mut mesh_instances: Vec<(usize, [f64; 16], Option<u64>)> = Vec::new();
     let mul_mat4 = |a: [f64; 16], b: [f64; 16]| -> [f64; 16] {
         let mut out = [0.0f64; 16];
         for col in 0..4 {
@@ -1770,19 +1921,27 @@ pub fn read_glb_geometry(path: &Path) -> Result<GlbGeometry> {
             if let Some(mi) = nodes[ni]["mesh"].as_u64().map(|v| v as usize)
                 && mi < meshes.len()
             {
-                mesh_instances.push((mi, node_worlds[ni]));
+                mesh_instances.push((mi, node_worlds[ni], nodes[ni]["skin"].as_u64()));
             }
         }
+        node_parents = parent_of;
     }
     if mesh_instances.is_empty() {
         for mi in 0..meshes.len() {
-            mesh_instances.push((mi, ident4));
+            mesh_instances.push((mi, ident4, None));
         }
     }
 
+    // The cage, gathered beside the corners it moves: the one skin every primitive hangs on,
+    // and each corner's joints and weights in the order the corners are read.
+    let mut cage_skin: Option<u64> = None;
+    let mut cage_joints: Vec<[u16; 4]> = Vec::new();
+    let mut cage_weights: Vec<[f32; 4]> = Vec::new();
+    let mut no_cage: Option<&'static str> = (!want_cage).then_some(NO_CAGE_ASKED);
+
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut indices: Vec<[u32; 3]> = Vec::new();
-    for (mesh_idx, world_m) in mesh_instances {
+    for (mesh_idx, world_m, node_skin) in mesh_instances {
         let Some(prims) = meshes[mesh_idx]["primitives"].as_array() else {
             continue;
         };
@@ -1794,6 +1953,30 @@ pub fn read_glb_geometry(path: &Path) -> Result<GlbGeometry> {
             let pstride = pstride_raw.max(12);
             if pcomp != 5126 || (pcount > 0 && (pcount - 1) * pstride + 12 > pdata.len()) {
                 continue;
+            }
+            if no_cage.is_none() {
+                let bound = match (node_skin, cage_skin) {
+                    (None, _) => Err("its mesh has no skin"),
+                    (Some(skin), Some(first)) if skin != first => {
+                        Err("its mesh hangs on more than one skin")
+                    }
+                    // The renderer places a skinned primitive by its joints alone: only where
+                    // its node moves it nowhere are the corners read here the ones it bends.
+                    (Some(_), _) if !near_identity4(&world_m) => {
+                        Err("its skinned mesh is moved by its node")
+                    }
+                    (Some(skin), _) => {
+                        cage_skin = Some(skin);
+                        read_vertex_bones(&slice_of, prim, pcount)
+                    }
+                };
+                match bound {
+                    Ok((joints, weights)) => {
+                        cage_joints.extend(joints);
+                        cage_weights.extend(weights);
+                    }
+                    Err(why) => no_cage = Some(why),
+                }
             }
             let base = positions.len() as u32;
             for i in 0..pcount {
@@ -1876,7 +2059,206 @@ pub fn read_glb_geometry(path: &Path) -> Result<GlbGeometry> {
             "GLB contained no readable triangle primitives",
         ));
     }
-    Ok((positions, indices))
+    let cage = match (no_cage, cage_skin) {
+        (Some(why), _) => Err(why),
+        (None, None) => Err("its mesh has no skin"),
+        (None, Some(skin)) => (|| {
+            let skin = &root["skins"][skin as usize];
+            let joint_nodes: Vec<usize> = skin["joints"]
+                .as_array()
+                .map(|joints| {
+                    joints
+                        .iter()
+                        .filter_map(|joint| joint.as_u64().map(|node| node as usize))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let all_nodes = nodes.map_or(&[][..], Vec::as_slice);
+            if joint_nodes.len() < 2 {
+                return Err("its skin has fewer than two handles");
+            }
+            if joint_nodes.iter().any(|&node| node >= all_nodes.len()) {
+                return Err("its skin names a joint the file does not have");
+            }
+            let binds = match skin["inverseBindMatrices"].as_u64() {
+                Some(accessor) => read_mat4s(&slice_of, accessor as usize)
+                    .ok_or("its skin's binds do not read")?,
+                None => vec![ident4; joint_nodes.len()],
+            };
+            if binds.len() < joint_nodes.len() {
+                return Err("its skin has fewer binds than joints");
+            }
+            let mut anchors = Vec::with_capacity(joint_nodes.len());
+            let mut names = Vec::with_capacity(joint_nodes.len());
+            for (&node, bind) in joint_nodes.iter().zip(&binds) {
+                let world = node_worlds[node];
+                let anchor = [world[12], world[13], world[14]];
+                let mut under = node_parents[node];
+                while let Some(above) = under {
+                    if joint_nodes.contains(&above) {
+                        return Err("its handles hang on one another");
+                    }
+                    under = node_parents[above];
+                }
+                // A handle moves and turns its joint's own place: with a turned or sized joint,
+                // or one under a turned node, that is not a turn about the anchor in the mesh's
+                // axes. And the joint has to be bound where it rests, so that at rest it moves
+                // nothing.
+                // The bind is written in single precision: it is off the anchor by that much.
+                let off = 1e-5 * (1.0 + anchor.iter().fold(0.0f64, |most, a| most.max(a.abs())));
+                let bound_there = (0..3).all(|axis| (bind[12 + axis] + anchor[axis]).abs() <= off);
+                if !near_identity3(&world)
+                    || !near_identity3(&local_mat4(&all_nodes[node]))
+                    || !near_identity3(bind)
+                    || !bound_there
+                {
+                    return Err("its skin is not a cage of handles bound where they rest");
+                }
+                anchors.push(anchor);
+                names.push(all_nodes[node]["name"].as_str().unwrap_or("").to_owned());
+            }
+            if cage_joints.len() != positions.len() {
+                return Err("its skin does not cover every corner");
+            }
+            let reaches_past = cage_joints
+                .iter()
+                .zip(&cage_weights)
+                .any(|(joints, weights)| {
+                    joints
+                        .iter()
+                        .zip(weights)
+                        .any(|(joint, weight)| *weight != 0.0 && *joint as usize >= anchors.len())
+                });
+            if reaches_past {
+                return Err("a corner hangs on a joint its skin does not have");
+            }
+            Ok(GlbCage {
+                joints: cage_joints,
+                weights: cage_weights,
+                anchors,
+                names,
+            })
+        })(),
+    };
+    Ok(GlbRead {
+        positions,
+        indices,
+        cage,
+    })
+}
+
+/// Whether the upper-left 3x3 of a column-major 4x4 is the identity: no turn, size or shear.
+fn near_identity3(m: &[f64; 16]) -> bool {
+    [0usize, 1, 2].iter().all(|&col| {
+        [0usize, 1, 2].iter().all(|&row| {
+            let want = if col == row { 1.0 } else { 0.0 };
+            (m[col * 4 + row] - want).abs() <= 1e-6
+        })
+    })
+}
+
+/// Whether a column-major 4x4 moves nothing: [`near_identity3`] and no translation to speak of
+/// beside the size of what it places.
+fn near_identity4(m: &[f64; 16]) -> bool {
+    near_identity3(m) && [12usize, 13, 14].iter().all(|&at| m[at].abs() <= 1e-6)
+}
+
+/// What one accessor holds, as the reader's `slice_of` gives it: bytes, count, component type,
+/// and stride.
+type GlbSlice<'a> = (&'a [u8], usize, u64, usize);
+
+/// One component of an accessor's element as a number: a float, or an unsigned byte or short.
+fn glb_component(data: &[u8], at: usize, component: u64) -> Option<f64> {
+    match component {
+        5126 => {
+            let b = data.get(at..at + 4)?;
+            Some(f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+        }
+        5123 => {
+            let b = data.get(at..at + 2)?;
+            Some(f64::from(u16::from_le_bytes([b[0], b[1]])))
+        }
+        5121 => data.get(at).map(|b| f64::from(*b)),
+        _ => None,
+    }
+}
+
+/// How many bytes one component of `component` type takes.
+fn glb_component_width(component: u64) -> usize {
+    match component {
+        5126 | 5125 => 4,
+        5123 | 5122 => 2,
+        _ => 1,
+    }
+}
+
+/// Each corner's joints and how much of it each holds.
+type VertexBones = (Vec<[u16; 4]>, Vec<[f32; 4]>);
+
+/// `JOINTS_0` and `WEIGHTS_0` of one primitive of `count` corners. Weights written as bytes or
+/// shorts are shares of the largest the type holds, as glTF says.
+fn read_vertex_bones<'a>(
+    slice_of: &impl Fn(usize) -> Result<GlbSlice<'a>>,
+    prim: &Value,
+    count: usize,
+) -> std::result::Result<VertexBones, &'static str> {
+    const UNREAD: &str = "its skin's joints and weights do not read";
+    let attribute = |name: &str| {
+        let accessor = prim["attributes"][name].as_u64().ok_or(UNREAD)?;
+        let (data, n, component, stride) = slice_of(accessor as usize).map_err(|_| UNREAD)?;
+        if n != count {
+            return Err(UNREAD);
+        }
+        let width = glb_component_width(component);
+        Ok((data, component, width, stride.max(4 * width)))
+    };
+    let (jdata, jcomp, jwidth, jstride) = attribute("JOINTS_0")?;
+    let (wdata, wcomp, wwidth, wstride) = attribute("WEIGHTS_0")?;
+    if !matches!(jcomp, 5121 | 5123) || !matches!(wcomp, 5126 | 5121 | 5123) {
+        return Err(UNREAD);
+    }
+    let whole = match wcomp {
+        5121 => 255.0,
+        5123 => 65_535.0,
+        _ => 1.0,
+    };
+    let mut joints = Vec::with_capacity(count);
+    let mut weights = Vec::with_capacity(count);
+    for corner in 0..count {
+        let (mut js, mut ws) = ([0u16; 4], [0.0f32; 4]);
+        for slot in 0..4 {
+            let joint =
+                glb_component(jdata, corner * jstride + slot * jwidth, jcomp).ok_or(UNREAD)?;
+            let weight =
+                glb_component(wdata, corner * wstride + slot * wwidth, wcomp).ok_or(UNREAD)?;
+            js[slot] = joint as u16;
+            ws[slot] = (weight / whole) as f32;
+        }
+        joints.push(js);
+        weights.push(ws);
+    }
+    Ok((joints, weights))
+}
+
+/// An accessor of 4x4 float matrices, column-major as glTF writes them.
+fn read_mat4s<'a>(
+    slice_of: &impl Fn(usize) -> Result<GlbSlice<'a>>,
+    accessor: usize,
+) -> Option<Vec<[f64; 16]>> {
+    let (data, count, component, stride) = slice_of(accessor).ok()?;
+    if component != 5126 {
+        return None;
+    }
+    let stride = stride.max(64);
+    (0..count)
+        .map(|index| {
+            let mut m = [0.0f64; 16];
+            for (at, value) in m.iter_mut().enumerate() {
+                *value = glb_component(data, index * stride + at * 4, 5126)?;
+            }
+            Some(m)
+        })
+        .collect()
 }
 
 fn push_proxy_box(
@@ -1986,7 +2368,19 @@ fn push_proxy_cylinder(
     }
 }
 
+#[cfg(test)]
 fn load_clip_local_mesh(clip: &kerf_model::Clip, t: kerf_model::Time) -> Result<(f64, LocalMesh)> {
+    load_clip_mesh(clip, t, false).map(|(height, mesh, _)| (height, mesh))
+}
+
+/// A `gen=mesh@1` clip's `height` and its mesh as the fit poses it. With `want_cage` the mesh
+/// of a file comes with its cage ([`LocalMesh::skin`]), or the third value says why the clip
+/// has none the fit can bend.
+fn load_clip_mesh(
+    clip: &kerf_model::Clip,
+    t: kerf_model::Time,
+    want_cage: bool,
+) -> Result<(f64, LocalMesh, Option<&'static str>)> {
     let kerf_model::Content::Generator { fx, params, .. } = &clip.content else {
         return Err(EngineError::msg(format!(
             "clip `{}` is not a `gen=mesh@1` clip",
@@ -2012,9 +2406,35 @@ fn load_clip_local_mesh(clip: &kerf_model::Clip, t: kerf_model::Time) -> Result<
         .get("file")
         .and_then(|p| val_text(p.value_at(t)))
         .filter(|s| !s.is_empty());
+    let mut no_cage = want_cage.then_some("the clip draws a built-in shape, which has no cage");
     let mesh = if let Some(fp) = file_path {
-        let (pts, idx) = read_glb_geometry(Path::new(&fp))?;
-        local_mesh_from_gltf_tris(&pts, &idx)?
+        // Handles ride on an animation the clip plays and on the morphs it is given, neither
+        // of which the fit poses.
+        let told = |name: &str| {
+            params
+                .get(name)
+                .and_then(|p| val_text(p.value_at(t)))
+                .is_some_and(|text| !text.trim().is_empty())
+        };
+        if !want_cage {
+            let (pts, idx) = read_glb_geometry(Path::new(&fp))?;
+            local_mesh_from_gltf_tris(&pts, &idx)?
+        } else {
+            let (mut mesh, why) = local_mesh_from_glb(Path::new(&fp))?;
+            no_cage = if mesh.skin.is_none() {
+                why
+            } else if told("animation") {
+                Some("the clip plays an `animation`")
+            } else if told("morphs") {
+                Some("the clip is given `morphs`")
+            } else {
+                None
+            };
+            if no_cage.is_some() {
+                mesh.skin = None;
+            }
+            mesh
+        }
     } else {
         let w = params
             .get("width")
@@ -2032,7 +2452,7 @@ fn load_clip_local_mesh(clip: &kerf_model::Clip, t: kerf_model::Time) -> Result<
             .unwrap_or_else(|| "box".to_owned());
         LocalMesh::proxy(&kind, w, h, l)?
     };
-    Ok((h, mesh))
+    Ok((h, mesh, no_cage))
 }
 
 /// Decode the matte frame closest to `at_seconds` from `matte_path` at analysis resolution `(w, h)`.
@@ -2065,6 +2485,39 @@ pub fn load_matte_mask_at(
             matte_path.display()
         ))
     })
+}
+
+/// A `.glb`'s mesh as the fit poses it, with its cage where it has one the fit can bend
+/// ([`LocalMesh::skin`]): one skin of two joints or more, each resting at its own anchor and
+/// neither turned, sized, nor hung on another, on a mesh no node moves. The second value says
+/// why a mesh has none.
+pub fn local_mesh_from_glb(path: &Path) -> Result<(LocalMesh, Option<&'static str>)> {
+    let read = read_glb(path, true)?;
+    match read.cage {
+        Ok(cage) => {
+            // glTF's axes to Kerf's, as `local_mesh_from_gltf_tris` turns the corners.
+            let kerf = |p: [f64; 3]| [p[0], -p[1], -p[2]];
+            let raw: Vec<[f64; 3]> = read
+                .positions
+                .iter()
+                .map(|p| kerf([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]))
+                .collect();
+            let anchors: Vec<[f64; 3]> = cage.anchors.iter().map(|a| kerf(*a)).collect();
+            let mesh = LocalMesh::from_kerf_cage(
+                &raw,
+                &read.indices,
+                cage.joints,
+                cage.weights,
+                &anchors,
+                cage.names,
+            )?;
+            Ok((mesh, None))
+        }
+        Err(why) => Ok((
+            local_mesh_from_gltf_tris(&read.positions, &read.indices)?,
+            Some(why),
+        )),
+    }
 }
 
 /// Build a normalized [`LocalMesh`] from raw glTF Y-up positions and triangle indices.
@@ -2444,6 +2897,11 @@ struct ExtractTargetsSpec<'a> {
     /// Optional 3D mesh clip currently being fitted: hidden while rendering raw `DirectBox` video
     /// frames so the proxy mesh never occludes the real subject it is trying to track.
     exclude_clip: Option<&'a str>,
+    /// Keyframes on whole frames, each frame once: where they are spread evenly over the span
+    /// they fall between frames, and a matte is then the frame nearest and the script the
+    /// frame rounded to, which need not be the same one. The rigid fit keeps the even spread
+    /// its results were always made on.
+    whole_frames: bool,
 }
 
 struct ExtractedTargets {
@@ -2451,6 +2909,21 @@ struct ExtractedTargets {
     motion_carved: bool,
     homography_stabilized: bool,
     recoveries: usize,
+}
+
+/// The project with one clip turned off, to draw what is behind it.
+fn without_clip(project: &kerf_model::Project, clip_id: &str) -> kerf_model::Project {
+    let mut cloned = project.clone();
+    for s in &mut cloned.sequences {
+        for t in &mut s.tracks {
+            for c in &mut t.clips {
+                if c.id.as_str() == clip_id {
+                    c.enabled = false;
+                }
+            }
+        }
+    }
+    cloned
 }
 
 /// Extract aligned multi-keyframe `(Time, AdjointCamera, TargetSdf, luma)` observations directly
@@ -2468,6 +2941,7 @@ fn extract_zero_model_targets(
         keyframe_count,
         fit_size: (fit_w, fit_h),
         exclude_clip,
+        whole_frames,
     } = *spec;
     let seq = crate::program::program_sequence(project, sequence)?;
     let fps = crate::analysis::proxy::sequence_fps(seq.rate);
@@ -2497,6 +2971,15 @@ fn extract_zero_model_targets(
         let secs = t_start.seconds() + frac * (t_end.seconds() - t_start.seconds());
         kf_times.push(kerf_model::Time::from_seconds(secs).unwrap_or(t_start));
     }
+    if whole_frames {
+        let frame_ticks = frame_dur.flicks().max(1);
+        for at in &mut kf_times {
+            let frame = (at.flicks() as f64 / frame_ticks as f64).round() as i64;
+            *at = seq.rate.time_of(frame).min(last_valid);
+        }
+        kf_times.dedup();
+    }
+    let k_count = kf_times.len();
 
     let cam_from_drawer = |drawer: Option<&kerf_compose::Compositor>, at: kerf_model::Time| {
         if let Some(d) = drawer
@@ -2510,12 +2993,22 @@ fn extract_zero_model_targets(
     match source {
         VideoTargetSource::Matte(matte_path) => {
             let drawer = crate::render::still::drawer(project, Some(seq.id.as_str())).ok();
+            // A cage is fitted to the surface inside the matte as well as its outline, so
+            // its pictures are drawn without the clip being fitted: left in, the clip covers
+            // what it is to be fitted to, at the pose it has yet to leave.
+            let clean = exclude_clip
+                .filter(|_| whole_frames)
+                .map(|skip_id| without_clip(project, skip_id));
+            let pictures = match &clean {
+                Some(clean) => crate::render::still::drawer(clean, Some(seq.id.as_str())).ok(),
+                None => None,
+            };
             let scale = (f64::from(fit_w) / f64::from(seq.width.max(1))).min(1.0);
             let mut obs = Vec::with_capacity(k_count);
             for &at in &kf_times {
                 let mask = load_matte_mask_at(matte_path, fit_w, fit_h, fps, at.seconds())?;
                 let cam = cam_from_drawer(drawer.as_ref(), at);
-                let (target, luma) = if let Some(ref d) = drawer {
+                let (target, luma) = if let Some(d) = pictures.as_ref().or(drawer.as_ref()) {
                     let fr = d.frame(at, scale);
                     let rgb = downsample_rgba_nearest(
                         &fr.rgba,
@@ -2558,19 +3051,7 @@ fn extract_zero_model_targets(
                 .ceil()
                 .max(1.0) as usize;
             let scale = (320.0 / f64::from(seq.width.max(1))).min(1.0);
-            let clean_proj = exclude_clip.map(|skip_id| {
-                let mut cloned = project.clone();
-                for s in &mut cloned.sequences {
-                    for t in &mut s.tracks {
-                        for c in &mut t.clips {
-                            if c.id.as_str() == skip_id {
-                                c.enabled = false;
-                            }
-                        }
-                    }
-                }
-                cloned
-            });
+            let clean_proj = exclude_clip.map(|skip_id| without_clip(project, skip_id));
             let video_proj = clean_proj.as_ref().unwrap_or(project);
             let drawer = crate::render::still::drawer(video_proj, Some(seq.id.as_str()))?;
 
@@ -2923,15 +3404,37 @@ fn solve_rigid_4d_observations(
     (poses, befores, afters, interior_flow_active)
 }
 
-/// Fit an existing `gen=mesh@1` clip across 1..=16 keyframes using zero-model direct tracking (or
-/// matte) + per-keyframe 3D cameras + Reynolds-Transport 7-DoF adjoints + visible-surface interior
-/// flow/photometric pullback coupled by 4D Discrete Euler-Lagrange action regularization.
-pub fn fit_clip_rigid_4d(
-    project: &kerf_model::Project,
+/// A clip's keyframes observed and their rigid poses solved: what [`fit_clip_rigid_4d`] writes
+/// its result from, and what a cage's fit starts from.
+struct ClipRigid4dSolve<'p> {
+    seq: &'p kerf_model::Sequence,
+    clip: &'p kerf_model::Clip,
+    obs: Vec<KeyframeObservation>,
+    clip_height: f64,
+    /// The mesh the poses were fitted on: the clip's, or its LOD.
+    fit_mesh: LocalMesh,
+    init_poses: Vec<RigidPose7>,
+    cut_before: Vec<bool>,
+    poses: Vec<RigidPose7>,
+    befores: Vec<MaskScore>,
+    afters: Vec<MaskScore>,
+    motion_carved: bool,
+    homography_stabilized: bool,
+    interior_flow_active: bool,
+    recoveries: usize,
+    /// Why the clip has no cage to fit, where one was asked for and it has none.
+    no_cage: Option<&'static str>,
+}
+
+/// Observes `spec`'s keyframes and solves their rigid poses. With `want_cage` the clip's mesh
+/// is read with its cage, and where it has one the keyframes are on whole frames; a clip with
+/// none is solved exactly as it is without `want_cage`.
+fn solve_clip_rigid_4d<'p>(
+    project: &'p kerf_model::Project,
     sequence: Option<&str>,
     spec: &ClipRigid4dSpec<'_>,
-) -> Result<AdjointRigid4dResult> {
-    let started = Instant::now();
+    want_cage: bool,
+) -> Result<ClipRigid4dSolve<'p>> {
     let seq = crate::program::program_sequence(project, sequence)?;
     let clip = seq
         .tracks
@@ -2945,6 +3448,13 @@ pub fn fit_clip_rigid_4d(
             ))
         })?;
     let (_, fw, fh, _fps) = sequence_camera_and_size(project, sequence, spec.from)?;
+    let t = clip.time_at(spec.from);
+    // A cage decides which frames are observed, so its mesh is read before they are.
+    let with_cage = if want_cage {
+        Some(load_clip_mesh(clip, t, true)?)
+    } else {
+        None
+    };
     let ExtractedTargets {
         obs,
         motion_carved,
@@ -2960,11 +3470,16 @@ pub fn fit_clip_rigid_4d(
             keyframe_count: spec.keyframes,
             fit_size: (fw, fh),
             exclude_clip: Some(spec.clip_id),
+            whole_frames: with_cage
+                .as_ref()
+                .is_some_and(|(_, mesh, _)| mesh.skin.is_some()),
         },
     )?;
 
-    let t = clip.time_at(spec.from);
-    let (clip_height, local_mesh) = load_clip_local_mesh(clip, t)?;
+    let (clip_height, local_mesh, no_cage) = match with_cage {
+        Some(read) => read,
+        None => load_clip_mesh(clip, t, false)?,
+    };
 
     let init_pose_at = |at: kerf_model::Time| {
         let ct = clip.time_at(at);
@@ -2993,10 +3508,9 @@ pub fn fit_clip_rigid_4d(
 
     let lod_holder =
         (local_mesh.triangles.len() > 1_800).then(|| local_mesh.decimate_for_fit(1_800));
-    let fit_mesh = lod_holder.as_ref().unwrap_or(&local_mesh);
-    let k_n = obs.len();
+    let fit_mesh = lod_holder.unwrap_or(local_mesh);
     let (poses, befores, afters, interior_flow_active) = solve_rigid_4d_observations(
-        fit_mesh,
+        &fit_mesh,
         spec.clip_id,
         clip_height,
         &obs,
@@ -3005,91 +3519,253 @@ pub fn fit_clip_rigid_4d(
         spec.allow_tilt_roll,
         spec.iterations,
     );
-
-    let r4 = |x: f64| (x * 10_000.0).round() / 10_000.0 + 0.0;
-    let r2 = |x: f64| (x * 100.0).round() / 100.0 + 0.0;
-    let frame_ticks = seq.rate.frame_duration().flicks().max(1);
-    let rel_frames: Vec<i64> = obs
-        .iter()
-        .map(|ob| {
-            let dt = (ob.at.flicks() - clip.start.flicks()).max(0);
-            (dt as f64 / frame_ticks as f64).round() as i64
-        })
-        .collect();
-    let fmt_curve = |vals: Vec<f64>| -> String {
-        let mut parts = Vec::with_capacity(vals.len());
-        let mut last_f = i64::MIN;
-        for (&f, v) in rel_frames.iter().zip(vals) {
-            let ff = if f <= last_f { last_f + 1 } else { f };
-            last_f = ff;
-            parts.push(format!("{ff}f:{v}"));
-        }
-        format!("{{{}}}", parts.join(" "))
-    };
-    let cid = spec.clip_id;
-    let script = if k_n == 1 {
-        let p = poses[0];
-        if spec.allow_tilt_roll {
-            format!(
-                "set {cid} x={} y={} z={} scale={} rotate_x={} rotate_y={} rotation={}",
-                r4(p.x),
-                r4(p.y),
-                r4(p.z),
-                r4(p.scale),
-                r2(p.rotate_x),
-                r2(p.rotate_y),
-                r2(p.rotation),
-            )
-        } else {
-            format!(
-                "set {cid} x={} y={} z={} scale={} rotate_y={}",
-                r4(p.x),
-                r4(p.y),
-                r4(p.z),
-                r4(p.scale),
-                r2(p.rotate_y),
-            )
-        }
-    } else {
-        let cx = fmt_curve(poses.iter().map(|p| r4(p.x)).collect());
-        let cy = fmt_curve(poses.iter().map(|p| r4(p.y)).collect());
-        let cz = fmt_curve(poses.iter().map(|p| r4(p.z)).collect());
-        let cs = fmt_curve(poses.iter().map(|p| r4(p.scale)).collect());
-        let cry = fmt_curve(poses.iter().map(|p| r2(p.rotate_y)).collect());
-        if spec.allow_tilt_roll {
-            let crx = fmt_curve(poses.iter().map(|p| r2(p.rotate_x)).collect());
-            let crz = fmt_curve(poses.iter().map(|p| r2(p.rotation)).collect());
-            format!(
-                "set {cid} x={cx} y={cy} z={cz} scale={cs} rotate_x={crx} rotate_y={cry} rotation={crz}"
-            )
-        } else {
-            format!("set {cid} x={cx} y={cy} z={cz} scale={cs} rotate_y={cry}")
-        }
-    };
-
-    let mean_before_iou = befores.iter().map(|s| s.iou).sum::<f64>() / k_n.max(1) as f64;
-    let mean_after_iou = afters.iter().map(|s| s.iou).sum::<f64>() / k_n.max(1) as f64;
-    let mean_after_chamfer = afters.iter().map(|s| s.chamfer).sum::<f64>() / k_n.max(1) as f64;
-    let keyframes = (0..k_n)
-        .map(|k| RigidKeyframeResult {
-            at_secs: obs[k].at.seconds(),
-            pose: poses[k],
-            before: befores[k],
-            after: afters[k],
-        })
-        .collect();
-
-    Ok(AdjointRigid4dResult {
-        keyframes,
-        mean_before_iou,
-        mean_after_iou,
-        mean_after_chamfer,
+    Ok(ClipRigid4dSolve {
+        seq,
+        clip,
+        obs,
+        clip_height,
+        fit_mesh,
+        init_poses,
+        cut_before,
+        poses,
+        befores,
+        afters,
         motion_carved,
         homography_stabilized,
         interior_flow_active,
         recoveries,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-        script,
+        no_cage,
+    })
+}
+
+impl ClipRigid4dSolve<'_> {
+    /// The frame of the clip each keyframe is written at: its own, or the one after the
+    /// keyframe before it where two round to the same.
+    fn key_frames(&self) -> Vec<i64> {
+        let frame_ticks = self.seq.rate.frame_duration().flicks().max(1);
+        let mut last_f = i64::MIN;
+        self.obs
+            .iter()
+            .map(|ob| {
+                let dt = (ob.at.flicks() - self.clip.start.flicks()).max(0);
+                let f = (dt as f64 / frame_ticks as f64).round() as i64;
+                let ff = if f <= last_f { last_f + 1 } else { f };
+                last_f = ff;
+                ff
+            })
+            .collect()
+    }
+
+    /// `set <clip> x=.. y=.. z=.. scale=.. [rotate_x=..] rotate_y=.. [rotation=..]` of `poses`,
+    /// one for each keyframe: numbers for one keyframe, curves for more.
+    fn pose_script(&self, spec: &ClipRigid4dSpec<'_>, poses: &[RigidPose7]) -> String {
+        let r4 = |x: f64| (x * 10_000.0).round() / 10_000.0 + 0.0;
+        let r2 = |x: f64| (x * 100.0).round() / 100.0 + 0.0;
+        let key_frames = self.key_frames();
+        let fmt_curve = |vals: Vec<f64>| -> String {
+            let parts: Vec<String> = key_frames
+                .iter()
+                .zip(vals)
+                .map(|(ff, v)| format!("{ff}f:{v}"))
+                .collect();
+            format!("{{{}}}", parts.join(" "))
+        };
+        let cid = spec.clip_id;
+        if poses.len() == 1 {
+            let p = poses[0];
+            if spec.allow_tilt_roll {
+                format!(
+                    "set {cid} x={} y={} z={} scale={} rotate_x={} rotate_y={} rotation={}",
+                    r4(p.x),
+                    r4(p.y),
+                    r4(p.z),
+                    r4(p.scale),
+                    r2(p.rotate_x),
+                    r2(p.rotate_y),
+                    r2(p.rotation),
+                )
+            } else {
+                format!(
+                    "set {cid} x={} y={} z={} scale={} rotate_y={}",
+                    r4(p.x),
+                    r4(p.y),
+                    r4(p.z),
+                    r4(p.scale),
+                    r2(p.rotate_y),
+                )
+            }
+        } else {
+            let cx = fmt_curve(poses.iter().map(|p| r4(p.x)).collect());
+            let cy = fmt_curve(poses.iter().map(|p| r4(p.y)).collect());
+            let cz = fmt_curve(poses.iter().map(|p| r4(p.z)).collect());
+            let cs = fmt_curve(poses.iter().map(|p| r4(p.scale)).collect());
+            let cry = fmt_curve(poses.iter().map(|p| r2(p.rotate_y)).collect());
+            if spec.allow_tilt_roll {
+                let crx = fmt_curve(poses.iter().map(|p| r2(p.rotate_x)).collect());
+                let crz = fmt_curve(poses.iter().map(|p| r2(p.rotation)).collect());
+                format!(
+                    "set {cid} x={cx} y={cy} z={cz} scale={cs} rotate_x={crx} rotate_y={cry} rotation={crz}"
+                )
+            } else {
+                format!("set {cid} x={cx} y={cy} z={cz} scale={cs} rotate_y={cry}")
+            }
+        }
+    }
+
+    /// The fit's result: `poses` and their scores `afters` at each keyframe, and `script`.
+    fn result(
+        &self,
+        poses: &[RigidPose7],
+        afters: &[MaskScore],
+        script: String,
+        started: Instant,
+    ) -> AdjointRigid4dResult {
+        let k_n = self.obs.len();
+        let mean_before_iou = self.befores.iter().map(|s| s.iou).sum::<f64>() / k_n.max(1) as f64;
+        let mean_after_iou = afters.iter().map(|s| s.iou).sum::<f64>() / k_n.max(1) as f64;
+        let mean_after_chamfer = afters.iter().map(|s| s.chamfer).sum::<f64>() / k_n.max(1) as f64;
+        let keyframes = (0..k_n)
+            .map(|k| RigidKeyframeResult {
+                at_secs: self.obs[k].at.seconds(),
+                pose: poses[k],
+                before: self.befores[k],
+                after: afters[k],
+            })
+            .collect();
+        AdjointRigid4dResult {
+            keyframes,
+            mean_before_iou,
+            mean_after_iou,
+            mean_after_chamfer,
+            motion_carved: self.motion_carved,
+            homography_stabilized: self.homography_stabilized,
+            interior_flow_active: self.interior_flow_active,
+            recoveries: self.recoveries,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            script,
+        }
+    }
+}
+
+/// Fit an existing `gen=mesh@1` clip across 1..=16 keyframes using zero-model direct tracking (or
+/// matte) + per-keyframe 3D cameras + Reynolds-Transport 7-DoF adjoints + visible-surface interior
+/// flow/photometric pullback coupled by 4D Discrete Euler-Lagrange action regularization.
+pub fn fit_clip_rigid_4d(
+    project: &kerf_model::Project,
+    sequence: Option<&str>,
+    spec: &ClipRigid4dSpec<'_>,
+) -> Result<AdjointRigid4dResult> {
+    let started = Instant::now();
+    let solve = solve_clip_rigid_4d(project, sequence, spec, false)?;
+    let script = solve.pose_script(spec, &solve.poses);
+    Ok(solve.result(&solve.poses, &solve.afters, script, started))
+}
+
+/// What [`fit_clip_cage_4d`] found.
+#[derive(Clone, Debug)]
+pub struct AdjointCage4dResult {
+    /// The fit as [`fit_clip_rigid_4d`] reports one. With a cage fitted its keyframes' poses
+    /// and scores are those that go with the handles, and its script sets `handles` too.
+    pub fit: AdjointRigid4dResult,
+    /// What the file calls each handle, in the order `handles` numbers them. Empty where no
+    /// cage was fitted.
+    pub handle_names: Vec<String>,
+    /// Each keyframe's handles, one for each name. Empty where no cage was fitted.
+    pub handles: Vec<Vec<HandleDelta>>,
+    /// How far each keyframe's bend is from having no rigid motion in it, which the pose
+    /// holds. Empty where no cage was fitted.
+    pub gauge: Vec<GaugeResidual>,
+    /// The mean IoU the rigid fit alone reached over the same keyframes.
+    pub rigid_mean_iou: f64,
+    /// The steps the cage's fit took after the rigid fit's.
+    pub cage_iterations: usize,
+    /// Why no cage was fitted, where none was: `fit` is then the rigid fit's result.
+    pub no_cage: Option<String>,
+}
+
+/// [`fit_clip_rigid_4d`], and then the cage of a clip whose file has one fitted from the poses
+/// that found ([`super::cage_fit`]): the script sets the clip's `handles` with its pose, held
+/// still for one keyframe and keyed for more.
+///
+/// A cage's keyframes are on whole frames, where the rigid fit's are spread evenly between
+/// them. A clip with no cage the fit can bend is fitted exactly as [`fit_clip_rigid_4d`] fits
+/// it, and [`AdjointCage4dResult::no_cage`] says why.
+pub fn fit_clip_cage_4d(
+    project: &kerf_model::Project,
+    sequence: Option<&str>,
+    spec: &ClipRigid4dSpec<'_>,
+) -> Result<AdjointCage4dResult> {
+    let started = Instant::now();
+    let solve = solve_clip_rigid_4d(project, sequence, spec, true)?;
+    let k_n = solve.obs.len();
+    let rigid_mean_iou = solve.afters.iter().map(|s| s.iou).sum::<f64>() / k_n.max(1) as f64;
+    let views: Vec<CageView<'_>> = solve
+        .obs
+        .iter()
+        .map(|ob| CageView {
+            cam: &ob.cam,
+            target: &ob.target,
+        })
+        .collect();
+    let cage = solve_cage_4d(&CageJob {
+        mesh: &solve.fit_mesh,
+        clip_height: solve.clip_height,
+        views: &views,
+        cut_before: &solve.cut_before,
+        init_poses: &solve.init_poses,
+        rigid_poses: &solve.poses,
+        rigid_scores: &solve.afters,
+        allow_tilt_roll: spec.allow_tilt_roll,
+        iterations: spec.iterations,
+        pairs: &build_interior_pairs(&solve.obs, &solve.cut_before),
+    })
+    .filter(|cage| {
+        cage.handles
+            .iter()
+            .flatten()
+            .any(|handle| *handle != HandleDelta::default())
+    });
+    let Some(cage) = cage else {
+        let script = solve.pose_script(spec, &solve.poses);
+        let no_cage = solve
+            .no_cage
+            .unwrap_or("bending the mesh brought no keyframe's silhouette closer");
+        return Ok(AdjointCage4dResult {
+            fit: solve.result(&solve.poses, &solve.afters, script, started),
+            handle_names: Vec::new(),
+            handles: Vec::new(),
+            gauge: Vec::new(),
+            rigid_mean_iou,
+            cage_iterations: 0,
+            no_cage: Some(no_cage.to_owned()),
+        });
+    };
+    let handles = if k_n == 1 {
+        format!("\"{}\"", handles_text(&cage.handles[0]))
+    } else {
+        let keys: Vec<String> = solve
+            .key_frames()
+            .iter()
+            .zip(&cage.handles)
+            .map(|(frame, handles)| format!("{frame}f:{}", handles_text(handles)))
+            .collect();
+        format!("{{{}}}", keys.join(" "))
+    };
+    let script = format!("{} handles={handles}", solve.pose_script(spec, &cage.poses));
+    let handle_names = solve
+        .fit_mesh
+        .skin
+        .as_ref()
+        .map(|skin| skin.names.clone())
+        .unwrap_or_default();
+    Ok(AdjointCage4dResult {
+        fit: solve.result(&cage.poses, &cage.scores, script, started),
+        handle_names,
+        handles: cage.handles,
+        gauge: cage.gauge,
+        rigid_mean_iou,
+        cage_iterations: cage.iterations,
+        no_cage: None,
     })
 }
 
