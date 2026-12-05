@@ -33,6 +33,7 @@ pub fn account_line(
     }
     match provider {
         Provider::ClaudeCode => ("Claude Code".into(), "Your Claude plan".into()),
+        Provider::Codex => ("Codex".into(), "Your ChatGPT plan".into()),
         Provider::Cloud => ("Kerf".into(), "Not signed in".into()),
         Provider::Anthropic | Provider::Openai => {
             let model = model.trim();

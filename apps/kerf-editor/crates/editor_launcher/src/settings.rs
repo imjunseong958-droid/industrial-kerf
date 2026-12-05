@@ -539,7 +539,7 @@ impl SettingsView {
                     .update(cx, |session, _| match session.prefs.provider {
                         Provider::Anthropic => session.prefs.anthropic_model = text,
                         Provider::Openai => session.prefs.openai_model = text,
-                        Provider::ClaudeCode | Provider::Cloud => {}
+                        Provider::ClaudeCode | Provider::Codex | Provider::Cloud => {}
                     });
             }
             InputEvent::Submit => self.session.read(cx).save_prefs(),
@@ -561,7 +561,7 @@ impl SettingsView {
                     .update(cx, |session, _| match session.prefs.provider {
                         Provider::Anthropic => session.prefs.anthropic_base_url = text,
                         Provider::Openai => session.prefs.openai_base_url = text,
-                        Provider::ClaudeCode | Provider::Cloud => {}
+                        Provider::ClaudeCode | Provider::Codex | Provider::Cloud => {}
                     });
             }
             InputEvent::Submit => self.session.read(cx).save_prefs(),
@@ -819,6 +819,17 @@ impl SettingsView {
                         )
                         .into_any_element(),
                     ),
+                    Vec::new(),
+                ));
+            }
+            Provider::Codex => {
+                rows.push(row(
+                    "API key",
+                    Some(
+                        "Codex keeps its own sign-in and its own choice of model, so Kerf needs no key for it. Sign in once by running codex in a terminal"
+                            .into(),
+                    ),
+                    Some(ui::chip("Not needed", theme::ink2()).into_any_element()),
                     Vec::new(),
                 ));
             }
@@ -2212,7 +2223,7 @@ fn key_placeholder(provider: Provider) -> &'static str {
     match provider {
         Provider::Anthropic => "sk-ant-…",
         Provider::Openai => "sk-…",
-        Provider::ClaudeCode | Provider::Cloud => "",
+        Provider::ClaudeCode | Provider::Codex | Provider::Cloud => "",
     }
 }
 
@@ -2220,7 +2231,7 @@ fn base_url_placeholder(provider: Provider) -> &'static str {
     match provider {
         Provider::Anthropic => "https://api.anthropic.com/v1",
         Provider::Openai => "https://api.openai.com/v1",
-        Provider::ClaudeCode | Provider::Cloud => "",
+        Provider::ClaudeCode | Provider::Codex | Provider::Cloud => "",
     }
 }
 
@@ -2242,6 +2253,9 @@ fn provider_hint(provider: Provider) -> SharedString {
         Provider::ClaudeCode => {
             "Uses your installed Claude Code, signed in on its own, with this project's Kerf tools"
                 .into()
+        }
+        Provider::Codex => {
+            "Uses your installed Codex, signed in on its own, with this project's Kerf tools".into()
         }
     }
 }
@@ -2409,7 +2423,7 @@ pub fn account_status(cloud: Option<&CloudStatus>) -> AccountStatus {
     let available = access.is_some_and(|access| access != CloudAccess::Unavailable);
     let signed_in = available && !email.is_empty() && access != Some(CloudAccess::SignedOut);
     let mut words = if !available {
-        "Not available yet. Chat can run on your own API key or Claude Code".to_owned()
+        "Not available yet. Chat can run on your own API key, Claude Code or Codex".to_owned()
     } else if !signed_in {
         if access == Some(CloudAccess::Unreachable) {
             "Kerf can't be reached right now".to_owned()

@@ -40,14 +40,17 @@ pub enum Provider {
     Openai,
     /// The installed Claude Code, signed in on its own: no key.
     ClaudeCode,
+    /// The installed Codex, signed in on its own: no key.
+    Codex,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 4] = [
+    pub const ALL: [Provider; 5] = [
         Provider::Cloud,
         Provider::Anthropic,
         Provider::Openai,
         Provider::ClaudeCode,
+        Provider::Codex,
     ];
 
     pub fn label(self) -> &'static str {
@@ -56,6 +59,7 @@ impl Provider {
             Provider::Anthropic => "Anthropic",
             Provider::Openai => "OpenAI",
             Provider::ClaudeCode => "Claude Code",
+            Provider::Codex => "Codex",
         }
     }
 
@@ -66,6 +70,7 @@ impl Provider {
             Provider::Anthropic => "anthropic",
             Provider::Openai => "openai",
             Provider::ClaudeCode => "claude-code",
+            Provider::Codex => "codex",
         }
     }
 
@@ -74,7 +79,7 @@ impl Provider {
         match self {
             Provider::Anthropic => Some("agent/anthropic/apiKey"),
             Provider::Openai => Some("agent/openai/apiKey"),
-            Provider::Cloud | Provider::ClaudeCode => None,
+            Provider::Cloud | Provider::ClaudeCode | Provider::Codex => None,
         }
     }
 
@@ -83,7 +88,7 @@ impl Provider {
         match self {
             Provider::Anthropic => Some("ANTHROPIC_API_KEY"),
             Provider::Openai => Some("OPENAI_API_KEY"),
-            Provider::Cloud | Provider::ClaudeCode => None,
+            Provider::Cloud | Provider::ClaudeCode | Provider::Codex => None,
         }
     }
 
@@ -93,6 +98,7 @@ impl Provider {
             "anthropic" => Some(Provider::Anthropic),
             "openai" => Some(Provider::Openai),
             "claude-code" | "claudecode" => Some(Provider::ClaudeCode),
+            "codex" => Some(Provider::Codex),
             "cloud" | "kerf" => Some(Provider::Cloud),
             _ => None,
         }
@@ -644,7 +650,7 @@ impl Prefs {
             Provider::Anthropic => &self.anthropic_model,
             Provider::Openai => &self.openai_model,
             Provider::ClaudeCode if self.claude_code_model != "default" => &self.claude_code_model,
-            Provider::ClaudeCode | Provider::Cloud => "",
+            Provider::ClaudeCode | Provider::Codex | Provider::Cloud => "",
         }
     }
 
@@ -653,7 +659,7 @@ impl Prefs {
         match self.provider {
             Provider::Anthropic => &self.anthropic_base_url,
             Provider::Openai => &self.openai_base_url,
-            Provider::ClaudeCode | Provider::Cloud => "",
+            Provider::ClaudeCode | Provider::Codex | Provider::Cloud => "",
         }
     }
 

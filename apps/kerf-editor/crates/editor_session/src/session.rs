@@ -2519,7 +2519,7 @@ impl Session {
     }
 
     /// What a request runs on, as the agent command takes it: Kerf's
-    /// hosted model (`cloud`), Claude Code and its model, or a provider
+    /// hosted model (`cloud`), Claude Code and its model, Codex, or a provider
     /// with its key, model, base URL and (OpenAI) API shape. The MCP
     /// servers' switch and how many times their file was saved go with each.
     pub fn agent_settings(&self) -> AgentSettings {
@@ -2539,6 +2539,7 @@ impl Session {
             Provider::Anthropic => ChatProvider::Anthropic,
             Provider::Openai => ChatProvider::Openai,
             Provider::ClaudeCode => ChatProvider::ClaudeCode,
+            Provider::Codex => ChatProvider::Codex,
         });
         if !prefs.model().is_empty() {
             settings.model = Some(prefs.model().to_owned());
@@ -2563,7 +2564,7 @@ impl Session {
     /// heard). None when it can.
     pub fn ai_access(&self, cloud: Option<&CloudStatus>) -> Option<String> {
         match self.prefs.provider {
-            Provider::ClaudeCode => None,
+            Provider::ClaudeCode | Provider::Codex => None,
             Provider::Cloud => {
                 let access = cloud.map_or(CloudAccess::Unavailable, |cloud| cloud.access);
                 if access == CloudAccess::Ready {
