@@ -44,7 +44,7 @@ pub use gric::{solve_with, CameraRegime, RegimeSolve, SolveOptions};
 use kerf_geom::lie::{Quat, Se3};
 use kerf_geom::place::Lens;
 use math::{transposed, Matrix};
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::BTreeMap;
 
 use follow::Followed;
 
@@ -323,15 +323,57 @@ impl SolvedShot {
     }
 
     /// The indexes of the cameras that keep the way within `tolerance` pixels of the whole, first and
-    /// last among them, as far as what the solve found shows: the rest are written between them.
-    pub fn simplified(&self, tolerance: f64) -> Vec<usize> {
+    /// last among them, as far as what the solve found shows, when the rest are written between them
+    /// as a camera with `geodesic=true` is drawn: on the shortest way in $SE(3)$ from one kept camera
+    /// to the next ([`Se3::interpolate`], in frame heights, `aspect` of them wide), with its lens
+    /// mixed between theirs. That is not the way each of its numbers takes by itself: cameras chosen
+    /// by mixing the numbers stray from it once drawn, by pixels where a camera turns as it travels.
+    pub fn simplified_geodesic_within(&self, tolerance: f64, aspect: f64) -> Vec<usize> {
         let count = self.cameras.len();
         if count <= 2 {
             return (0..count).collect();
         }
-        // What it found, a fair spread of it, is what must not stray.
+        let aspect = if aspect.is_finite() && aspect > 1e-9 {
+            aspect
+        } else {
+            (self.width / self.height.max(1e-9)).max(1e-9)
+        };
+        let poses: Vec<Se3> = self
+            .cameras
+            .iter()
+            .map(|camera| Se3::from_lens(&camera_to_lens(camera), (aspect, 1.0)))
+            .collect();
+        // What it found, a fair spread of it, is what must not stray: in frame heights, as the
+        // poses are.
         let step = (self.points.len() / 48).max(1);
-        let watched: Vec<&SolvedPoint> = self.points.iter().step_by(step).collect();
+        let watched: Vec<math::Vector> = self
+            .points
+            .iter()
+            .step_by(step)
+            .map(|point| [point.x * aspect, point.y, point.z])
+            .collect();
+        // Where a point shows through a camera, in pixels of the frames read from the middle of
+        // the frame: none behind it, as in `shows_at`.
+        let shows = |pose: &Se3, fov: f64, point: math::Vector| {
+            let seen = pose
+                .rot
+                .inverse()
+                .rotate_vec(math::minus(point, pose.trans));
+            let focal = focal_of_fov(self.height, fov);
+            (seen[2] * self.height > 1e-6)
+                .then(|| [focal * seen[0] / seen[2], focal * seen[1] / seen[2]])
+        };
+        let there: Vec<Vec<Option<[f64; 2]>>> = self
+            .cameras
+            .iter()
+            .zip(&poses)
+            .map(|(camera, pose)| {
+                watched
+                    .iter()
+                    .map(|point| shows(pose, camera.fov, *point))
+                    .collect()
+            })
+            .collect();
         let mut keep = vec![false; count];
         keep[0] = true;
         keep[count - 1] = true;
@@ -340,24 +382,16 @@ impl SolvedShot {
             let (a, b) = (&self.cameras[low], &self.cameras[high]);
             let mut worst = (0.0, None);
             for index in low + 1..high {
-                let true_camera = &self.cameras[index];
-                let t = (true_camera.frame - a.frame) as f64 / (b.frame - a.frame) as f64;
-                let mix = |p: f64, q: f64| p + (q - p) * t;
-                let written = SolvedCamera {
-                    frame: true_camera.frame,
-                    x: mix(a.x, b.x),
-                    y: mix(a.y, b.y),
-                    z: mix(a.z, b.z),
-                    pan: mix(a.pan, b.pan),
-                    tilt: mix(a.tilt, b.tilt),
-                    roll: mix(a.roll, b.roll),
-                    fov: mix(a.fov, b.fov),
-                };
+                let frame = self.cameras[index].frame;
+                let t = (frame - a.frame) as f64 / (b.frame - a.frame) as f64;
+                let written = poses[low].interpolate(&poses[high], t);
+                let fov = a.fov + (b.fov - a.fov) * t;
                 let off = watched
                     .iter()
-                    .filter_map(|point| {
-                        let there = self.shows_at(true_camera, point)?;
-                        let here = self.shows_at(&written, point)?;
+                    .zip(&there[index])
+                    .filter_map(|(point, there)| {
+                        let there = (*there)?;
+                        let here = shows(&written, fov, *point)?;
                         Some((there[0] - here[0]).hypot(there[1] - here[1]))
                     })
                     .fold(0.0, f64::max);
@@ -374,152 +408,6 @@ impl SolvedShot {
             }
         }
         (0..count).filter(|index| keep[*index]).collect()
-    }
-
-    /// Decimate camera keyframes down to at most `max_frames` using exact left-invariant $SE(3)$
-    /// geodesic chord error ([`Se3::interpolate`]) in isotropic frame-height coordinates
-    /// `(aspect, 1.0)`.
-    ///
-    /// Unlike [`Self::simplified`], which linearly interpolates Euler angles and projects solved 3D
-    /// points, this evaluates translation chord error (in frame heights, converted to visual ray
-    /// angle on `z = 0`), bi-invariant $SO(3)$ geodesic rotation error (in degrees), and vertical
-    /// FOV error (in degrees), avoiding gimbal-lock drift and working even when `points` is empty.
-    pub fn simplified_geodesic(&self, max_frames: usize, aspect: f64) -> Self {
-        if max_frames == 0 {
-            return Self {
-                cameras: Vec::new(),
-                ..self.clone()
-            };
-        }
-        let count = self.cameras.len();
-        if count <= max_frames {
-            return self.clone();
-        }
-        if max_frames == 1 {
-            return Self {
-                cameras: vec![self.cameras[0]],
-                ..self.clone()
-            };
-        }
-
-        let aspect = if aspect.is_finite() && aspect > 1e-9 {
-            aspect
-        } else {
-            (self.width / self.height.max(1e-9)).max(1e-9)
-        };
-        let rest_dist = focal_of_fov(1.0, REST_FOV);
-        let poses: Vec<Se3> = self
-            .cameras
-            .iter()
-            .map(|cam| Se3::from_lens(&camera_to_lens(cam), (aspect, 1.0)))
-            .collect();
-
-        #[derive(Clone, Copy)]
-        struct GeodesicSpan {
-            error: f64,
-            split: usize,
-            low: usize,
-            high: usize,
-        }
-
-        impl PartialEq for GeodesicSpan {
-            fn eq(&self, other: &Self) -> bool {
-                self.error.to_bits() == other.error.to_bits()
-                    && self.split == other.split
-                    && self.low == other.low
-                    && self.high == other.high
-            }
-        }
-        impl Eq for GeodesicSpan {}
-        impl PartialOrd for GeodesicSpan {
-            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-        impl Ord for GeodesicSpan {
-            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-                self.error
-                    .total_cmp(&other.error)
-                    .then_with(|| other.low.cmp(&self.low))
-                    .then_with(|| other.split.cmp(&self.split))
-                    .then_with(|| other.high.cmp(&self.high))
-            }
-        }
-
-        let worst_in_span = |low: usize, high: usize| -> Option<GeodesicSpan> {
-            if high <= low + 1 {
-                return None;
-            }
-            let a = &self.cameras[low];
-            let b = &self.cameras[high];
-            let frame_span = b.frame.saturating_sub(a.frame);
-            let mut best_err = -1.0f64;
-            let mut best_idx = low + 1;
-            for index in (low + 1)..high {
-                let cam = &self.cameras[index];
-                let t = if frame_span > 0 {
-                    cam.frame.saturating_sub(a.frame) as f64 / frame_span as f64
-                } else {
-                    (index - low) as f64 / (high - low) as f64
-                };
-                let interp = poses[low].interpolate(&poses[high], t);
-                let interp_fov = a.fov + (b.fov - a.fov) * t;
-                let trans_err_fh = math::length(math::minus(poses[index].trans, interp.trans));
-                let trans_err_deg = (trans_err_fh / rest_dist).to_degrees();
-                let ang_err_deg =
-                    math::length((poses[index].rot.inverse() * interp.rot).log()).to_degrees();
-                let fov_err_deg = 0.5 * (cam.fov - interp_fov).abs();
-                let err = trans_err_deg + ang_err_deg + fov_err_deg;
-                if err > best_err {
-                    best_err = err;
-                    best_idx = index;
-                }
-            }
-            Some(GeodesicSpan {
-                error: best_err,
-                split: best_idx,
-                low,
-                high,
-            })
-        };
-
-        let mut keep = vec![false; count];
-        keep[0] = true;
-        keep[count - 1] = true;
-        let mut kept = 2usize;
-
-        let mut heap = BinaryHeap::new();
-        if let Some(span) = worst_in_span(0, count - 1) {
-            heap.push(span);
-        }
-
-        while kept < max_frames {
-            let Some(span) = heap.pop() else {
-                break;
-            };
-            if span.error <= 1e-12 {
-                break;
-            }
-            keep[span.split] = true;
-            kept += 1;
-            if let Some(left) = worst_in_span(span.low, span.split) {
-                heap.push(left);
-            }
-            if let Some(right) = worst_in_span(span.split, span.high) {
-                heap.push(right);
-            }
-        }
-
-        let cameras = self
-            .cameras
-            .iter()
-            .enumerate()
-            .filter_map(|(i, cam)| keep[i].then_some(*cam))
-            .collect();
-        Self {
-            cameras,
-            ..self.clone()
-        }
     }
 
     /// Up to `most` of the points it found, the longest seen of them in each part of the frame they

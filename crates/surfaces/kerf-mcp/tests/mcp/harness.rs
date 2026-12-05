@@ -3454,6 +3454,115 @@ fn look_solves_a_lens_that_zooms_and_a_clip_stays_where_it_is_pinned() {
 }
 
 #[test]
+fn look_keeps_a_solved_camera_on_the_picture_between_its_keyframes() {
+    let (width, height) = (480, 270);
+    let (w, h) = (width as f64, height as f64);
+    // A camera walking straight across the room and turning at a steady rate. Each of its numbers
+    // runs straight from its first to its last, so two keyframes would say them all, but between
+    // two keyframes a camera written with `geodesic=true` is drawn on the shortest way in SE(3),
+    // which bows away from that straight walk: it takes more keyframes to hold it to the picture.
+    let frames = 36;
+    let shots: Vec<scene::Shot> = (0..frames)
+        .map(|frame| {
+            let t = frame as f64 / (frames - 1) as f64;
+            let (sin, cos) = (16.0 - 34.0 * t).to_radians().sin_cos();
+            scene::Shot {
+                turn: [[cos, 0.0, -sin], [0.0, 1.0, 0.0], [sin, 0.0, cos]],
+                place: [-2.5 + 5.0 * t, -0.5, -2.0 + 1.2 * t],
+                focal: 260.0,
+            }
+        })
+        .collect();
+    let room = scene::room();
+    let Some((directory, router)) = filmed(&room, &shots, (width, height)) else {
+        return;
+    };
+    let solved = ok(
+        &router,
+        "look",
+        json!({"track": {"camera": true}, "from": "0f", "to": "36f"}),
+    );
+    assert_eq!(solved["solved"], true, "{solved}");
+    assert_eq!(solved["solvedFrames"], 36, "{solved}");
+    let script = solved["script"].as_str().unwrap();
+    assert!(script.contains(" geodesic=true"), "{script}");
+
+    let spot_of = |place: &Value| {
+        let at = [
+            (place["at"][0].as_f64().unwrap() - 0.5) * w,
+            (place["at"][1].as_f64().unwrap() - 0.5) * h,
+        ];
+        scene::point_at(&room, &shots[0], at)
+    };
+    let in_view = |spot: [f64; 3]| {
+        shots.iter().all(|shot| {
+            shot.shows(spot)
+                .is_some_and(|at| at[0].abs() < w / 2.0 - 12.0 && at[1].abs() < h / 2.0 - 12.0)
+        })
+    };
+    let place = solved["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|place| place["frame"] == 0 && place["lastFrame"] == 35)
+        .find(|place| spot_of(place).is_some_and(in_view))
+        .unwrap_or_else(|| panic!("nothing stays in view: {solved}"));
+    let spot = spot_of(place).unwrap();
+    let camera = ok(&router, "edit", json!({ "script": script }));
+    let proposal = camera["proposal"]["id"]
+        .as_str()
+        .or_else(|| camera["proposal"].as_str())
+        .unwrap_or_else(|| panic!("{camera}"));
+    let pinned = ok(
+        &router,
+        "edit",
+        json!({
+            "extend": proposal,
+            "script": format!(
+                "track add V3 video\noverwrite gen=solid dur=36f at=0f on=V3 as=pin\nset pin color=#ff00ff scale=0.025 three_d=true x={} y={} z={}",
+                place["x"], place["y"], place["z"]
+            ),
+        }),
+    );
+    let proposal = pinned["proposal"]["id"]
+        .as_str()
+        .or_else(|| pinned["proposal"].as_str())
+        .unwrap_or(proposal);
+    let document = ok(&router, "look", json!({ "proposal": proposal }));
+    let text = document["document"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{document}"));
+    let mut project = kerf_lang::parse_document(text, kerf_model::Catalog::builtin())
+        .unwrap_or_else(|errors| panic!("{errors:?}"))
+        .project;
+    kerf_runtime::resolve_media_paths(&mut project, directory.path());
+
+    // On every frame, those between keyframes too, the clip is where the known spot shows.
+    let mut worst = (0.0f64, 0);
+    for (frame, shot) in shots.iter().enumerate() {
+        let found = marker_at(&project, frame as i64)
+            .unwrap_or_else(|| panic!("no marker on frame {frame}"));
+        let known = shot.shows(spot).unwrap();
+        let known = [known[0] + w / 2.0, known[1] + h / 2.0];
+        let off = (found[0] - known[0]).hypot(found[1] - known[1]);
+        if off > worst.0 {
+            worst = (off, frame);
+        }
+    }
+    eprintln!(
+        "{} keyframes: the pinned clip was at worst {:.2} pixels off, on frame {}",
+        solved["keyframes"], worst.0, worst.1
+    );
+    assert!(
+        worst.0 < 1.5,
+        "at worst {} pixels off, on frame {}, with {} keyframes",
+        worst.0,
+        worst.1,
+        solved["keyframes"]
+    );
+}
+
+#[test]
 fn look_says_when_a_shot_cannot_tell_a_zoom_from_a_push_in() {
     let (width, height) = (480, 270);
     let shots: Vec<scene::Shot> = (0..30)
