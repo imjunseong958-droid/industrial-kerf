@@ -244,9 +244,8 @@ pub fn missing_glyph_warnings(project: &Project) -> Vec<String> {
 }
 
 /// Parse a `.kerf` document from disk, load its project-local looks into a scoped `Arc<Catalog>`
-/// and register project fonts, resolve relative media and effect file paths against the document's
-/// absolute folder, and materialize any declarative `Step::Synth` 3D assets whose target `.glb` is
-/// missing or stale.
+/// and register project fonts, and resolve relative media and effect file paths against the
+/// document's absolute folder.
 pub fn load_project_document_with_catalog(
     path: &Path,
 ) -> Result<(Project, Arc<Catalog>, Vec<kerf_model::Diagnostic>)> {
@@ -264,7 +263,6 @@ pub fn load_project_document_with_catalog(
         EngineError::msg(format!("{}: {}", path.display(), lines.join("; ")))
     })?;
     document.project.resolve_paths(&catalog, folder);
-    crate::analysis::synth::materialize_project_synth(&document.project, folder)?;
     Ok((document.project, catalog, document.warnings))
 }
 

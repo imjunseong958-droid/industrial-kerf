@@ -19,7 +19,7 @@
 //! $$\frac{\partial E}{\partial \theta_k} = \frac{1}{WH} \oint_{\partial \Omega(\theta)}
 //!     \phi(p)\, \left(\frac{\partial p}{\partial \theta_k} \cdot \mathbf{n}_{\text{2D}}(p)\right) ds$$
 
-use std::collections::BTreeMap;
+use std::f64::consts::{PI, TAU};
 use std::path::Path;
 use std::time::Instant;
 
@@ -30,10 +30,8 @@ use crate::analysis::interior_flow::{
 use crate::analysis::proxy::{
     euclidean_dt, follow_with_recovery, rasterize_outline_mask, score_masks, BinaryMask, MaskScore,
 };
-use crate::analysis::synth::{
-    compile_scene, CompiledScene, PartShape, SynthPartSpec, SynthSceneSpec,
-};
 use crate::error::{EngineError, Result};
+use serde_json::Value;
 
 /// Camera parameters for analytical projection in Kerf frame-height world coordinates
 /// (`+X` right, `+Y` down, `+Z` forward into scene; resting camera sits at `(0, 0, -f)`).
@@ -97,8 +95,7 @@ impl AdjointCamera {
 
     /// General-camera gauge-invariant placement `(x, y, z, scale)` from a normalized 2D bbox
     /// `[x0, y0, x1, y1]` onto the horizontal ground plane `y_world = ground_y`.
-    /// Reduces identically to `synth::gauge_place_from_bbox` for a resting camera while placing
-    /// subjects cleanly inside the frustum of any panned, tilted, or translated 3D camera.
+    /// Places subjects cleanly inside the frustum of any resting, panned, tilted, or translated 3D camera.
     pub fn gauge_place_from_bbox(
         &self,
         bbox: [f64; 4],
@@ -546,32 +543,14 @@ pub struct LocalMesh {
 }
 
 impl LocalMesh {
-    /// Convert a glTF Y-up [`CompiledScene`] into Kerf clip-local space matching `kerf-compose`'s
-    /// `gltf.rs` axis flip `[x, -y, -z]` and `mesh::fit` normalization.
-    pub fn from_compiled(scene: &CompiledScene) -> Result<Self> {
-        let mut raw_pts: Vec<[f64; 3]> = Vec::new();
-        let mut tris: Vec<[u32; 3]> = Vec::new();
-        let mut v_joint: Vec<u16> = Vec::new();
-        for part in &scene.parts {
-            let base = raw_pts.len() as u32;
-            for (vi, p) in part.positions.iter().enumerate() {
-                raw_pts.push([f64::from(p[0]), -f64::from(p[1]), -f64::from(p[2])]);
-                let j = part
-                    .joints
-                    .as_ref()
-                    .and_then(|js| js.get(vi))
-                    .map_or(0, |j4| j4[0]);
-                v_joint.push(j);
-            }
-            for t in &part.indices {
-                tris.push([base + t[0], base + t[1], base + t[2]]);
-            }
-        }
-        if raw_pts.is_empty() || tris.is_empty() {
+    /// Normalize raw vertices in Kerf clip-local space (`+X` right, `+Y` down, `+Z` away)
+    /// into a centered, unit-height [`LocalMesh`] matching `kerf-compose`'s `mesh::fit`.
+    pub fn from_kerf_tris(raw: &[[f64; 3]], triangles: &[[u32; 3]]) -> Result<Self> {
+        if raw.is_empty() || triangles.is_empty() {
             return Err(EngineError::msg("cannot run adjoint fit on an empty mesh"));
         }
         let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-        for p in &raw_pts {
+        for p in raw {
             for ax in 0..3 {
                 lo[ax] = lo[ax].min(p[ax]);
                 hi[ax] = hi[ax].max(p[ax]);
@@ -588,8 +567,8 @@ impl LocalMesh {
         } else {
             size[0].max(size[2]).max(1e-12)
         };
-        let points = raw_pts
-            .into_iter()
+        let points: Vec<[f64; 3]> = raw
+            .iter()
             .map(|p| {
                 [
                     (p[0] - mid[0]) / tall,
@@ -599,10 +578,107 @@ impl LocalMesh {
             })
             .collect();
         Ok(Self {
+            vertex_joint: vec![0; points.len()],
             points,
-            triangles: tris,
-            vertex_joint: v_joint,
+            triangles: triangles.to_vec(),
         })
+    }
+
+    /// Build a minimal built-in `gen=mesh@1` proxy (`box`, `ball`, `cylinder`, `car`, `human`)
+    /// matching `kerf-compose`'s clip-local proxy silhouettes for 7-DoF rigid adjoint fitting.
+    pub fn proxy(kind: &str, w: f64, h: f64, l: f64) -> Result<Self> {
+        let mut pts: Vec<[f64; 3]> = Vec::new();
+        let mut tris: Vec<[u32; 3]> = Vec::new();
+        match kind {
+            "ball" => push_proxy_ellipsoid(&mut pts, &mut tris, [w, h, l], 24, 14),
+            "cylinder" => push_proxy_cylinder(&mut pts, &mut tris, [w, h, l], 24),
+            "car" => {
+                // Match `kerf-compose`'s `a_car` silhouette (chassis + upper-rear cabin + wheel bounds).
+                let wheel_r = (0.21 * h).min(0.16 * l).max(1e-4);
+                let wheel_t = (0.14 * w).max(1e-4);
+                let wheel_y = 0.5 * h - wheel_r;
+                let body_h = 0.36 * h;
+                let body_y = 0.5 * h - wheel_r * 0.65 - body_h * 0.5;
+                push_proxy_box(
+                    &mut pts,
+                    &mut tris,
+                    [0.0, body_y, 0.0],
+                    [0.94 * w, body_h, l],
+                );
+                let cabin_top = -0.5 * h;
+                let cabin_bot = body_y - body_h * 0.5;
+                let cabin_h = (cabin_bot - cabin_top).max(0.1 * h);
+                push_proxy_box(
+                    &mut pts,
+                    &mut tris,
+                    [0.0, cabin_top + cabin_h * 0.5, -0.06 * l],
+                    [0.78 * w, cabin_h, 0.48 * l],
+                );
+                let wx = 0.5 * w - wheel_t * 0.5;
+                let wz = 0.31 * l;
+                for sx in [-1.0, 1.0] {
+                    for sz in [-1.0, 1.0] {
+                        push_proxy_box(
+                            &mut pts,
+                            &mut tris,
+                            [sx * wx, wheel_y, sz * wz],
+                            [wheel_t, 2.0 * wheel_r, 2.0 * wheel_r],
+                        );
+                    }
+                }
+            }
+            "human" => {
+                // Match `kerf-compose`'s neutral `a_human` proxy silhouette (`-h/2` head to `+h/2` feet).
+                let depth = l.max(0.18 * h);
+                let head_h = 0.14 * h;
+                let torso_h = 0.30 * h;
+                let pelvis_h = 0.09 * h;
+                let leg_h = 0.47 * h;
+                let arm_h = 0.35 * h;
+                push_proxy_box(
+                    &mut pts,
+                    &mut tris,
+                    [0.0, -0.5 * h + head_h * 0.5, 0.0],
+                    [0.34 * w, head_h, 0.62 * depth],
+                );
+                let torso_top = -0.5 * h + head_h + 0.01 * h;
+                push_proxy_box(
+                    &mut pts,
+                    &mut tris,
+                    [0.0, torso_top + torso_h * 0.5, 0.0],
+                    [0.64 * w, torso_h, 0.72 * depth],
+                );
+                let pelvis_top = torso_top + torso_h;
+                push_proxy_box(
+                    &mut pts,
+                    &mut tris,
+                    [0.0, pelvis_top + pelvis_h * 0.5, 0.0],
+                    [0.54 * w, pelvis_h, 0.64 * depth],
+                );
+                let shoulder_y = torso_top + 0.04 * h;
+                let hip_y = pelvis_top + pelvis_h * 0.6;
+                let arm_w = (0.17 * w).max(0.04 * h);
+                let leg_w = (0.22 * w).max(0.05 * h);
+                let arm_d = (0.42 * depth).max(0.04 * h);
+                let leg_d = (0.52 * depth).max(0.05 * h);
+                for side in [-1.0f64, 1.0f64] {
+                    push_proxy_box(
+                        &mut pts,
+                        &mut tris,
+                        [side * 0.42 * w, shoulder_y + arm_h * 0.5, 0.0],
+                        [arm_w, arm_h, arm_d],
+                    );
+                    push_proxy_box(
+                        &mut pts,
+                        &mut tris,
+                        [side * 0.16 * w, hip_y + leg_h * 0.5, 0.0],
+                        [leg_w, leg_h, leg_d],
+                    );
+                }
+            }
+            _ => push_proxy_box(&mut pts, &mut tris, [0.0; 3], [w, h, l]),
+        }
+        Self::from_kerf_tris(&pts, &tris)
     }
 
     /// Spatial quantized vertex-clustering proxy LOD (Rossignac-Borrel) for fast silhouette
@@ -1561,8 +1637,467 @@ fn wrap_deg(mut deg: f64) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// Project/video integration helpers for built-in `synth` tool
+// Project/video integration helpers for Reynolds-Transport 3D/4D adjoint fit
 // ---------------------------------------------------------------------------
+
+/// Decoded raw vertices and triangle indices from a binary glTF 2.0 (`.glb`) file.
+pub type GlbGeometry = (Vec<[f32; 3]>, Vec<[u32; 3]>);
+
+/// Read vertices and triangle indices (in glTF Y-up space) from a `.glb` binary file for
+/// round-trip verification and in-memory Reynolds-Transport adjoint fitting.
+pub fn read_glb_geometry(path: &Path) -> Result<GlbGeometry> {
+    let bytes = std::fs::read(path)?;
+    if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
+        return Err(EngineError::msg(format!(
+            "`{}` is not a binary glTF 2.0 (.glb) file",
+            path.display()
+        )));
+    }
+    let read_u32 = |at: usize| -> Result<usize> {
+        let slice = bytes
+            .get(at..at + 4)
+            .ok_or_else(|| EngineError::msg("truncated GLB header"))?;
+        Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize)
+    };
+    let json_len = read_u32(12)?;
+    let json_end = 20 + json_len;
+    let json_bytes = bytes
+        .get(20..json_end)
+        .ok_or_else(|| EngineError::msg("truncated GLB JSON chunk"))?;
+    let root: Value = serde_json::from_slice(json_bytes)
+        .map_err(|e| EngineError::msg(format!("invalid GLB JSON: {e}")))?;
+    let bin_start = json_end + 8;
+    let bin_len = if bytes.len() >= bin_start {
+        read_u32(json_end)?
+    } else {
+        0
+    };
+    let bin = bytes.get(bin_start..bin_start + bin_len).unwrap_or(&[]);
+
+    let accessors = root["accessors"]
+        .as_array()
+        .ok_or_else(|| EngineError::msg("GLB missing accessors"))?;
+    let views = root["bufferViews"]
+        .as_array()
+        .ok_or_else(|| EngineError::msg("GLB missing bufferViews"))?;
+    let meshes = root["meshes"]
+        .as_array()
+        .ok_or_else(|| EngineError::msg("GLB missing meshes"))?;
+
+    let slice_of = |acc_idx: usize| -> Result<(&[u8], usize, u64, usize)> {
+        let acc = accessors
+            .get(acc_idx)
+            .ok_or_else(|| EngineError::msg("GLB accessor index out of bounds"))?;
+        let bv_idx = acc["bufferView"]
+            .as_u64()
+            .ok_or_else(|| EngineError::msg("GLB accessor missing bufferView"))?
+            as usize;
+        let bv = views
+            .get(bv_idx)
+            .ok_or_else(|| EngineError::msg("GLB bufferView index out of bounds"))?;
+        let bv_off = bv["byteOffset"].as_u64().unwrap_or(0) as usize;
+        let bv_len = bv["byteLength"].as_u64().unwrap_or(0) as usize;
+        let acc_off = acc["byteOffset"].as_u64().unwrap_or(0) as usize;
+        let start = bv_off
+            .checked_add(acc_off)
+            .ok_or_else(|| EngineError::msg("GLB accessor offset overflow"))?;
+        let bv_end = bv_off
+            .checked_add(bv_len)
+            .ok_or_else(|| EngineError::msg("GLB bufferView length overflow"))?;
+        if start > bv_end {
+            return Err(EngineError::msg("GLB accessor offset past bufferView end"));
+        }
+        let count = acc["count"].as_u64().unwrap_or(0) as usize;
+        let comp = acc["componentType"].as_u64().unwrap_or(0);
+        let stride = bv["byteStride"].as_u64().unwrap_or(0) as usize;
+        let data = bin
+            .get(start..bv_end)
+            .ok_or_else(|| EngineError::msg("GLB bufferView out of bounds"))?;
+        Ok((data, count, comp, stride))
+    };
+
+    let nodes = root["nodes"].as_array();
+    let mut node_worlds: Vec<[f64; 16]> = Vec::new();
+    let mut mesh_instances: Vec<(usize, [f64; 16])> = Vec::new();
+    let mul_mat4 = |a: [f64; 16], b: [f64; 16]| -> [f64; 16] {
+        let mut out = [0.0f64; 16];
+        for col in 0..4 {
+            for row in 0..4 {
+                out[col * 4 + row] = (0..4).map(|k| a[k * 4 + row] * b[col * 4 + k]).sum::<f64>();
+            }
+        }
+        out
+    };
+    let ident4 = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let local_mat4 = |node: &Value| -> [f64; 16] {
+        if let Some(m) = node["matrix"].as_array()
+            && m.len() == 16
+        {
+            let mut out = ident4;
+            for (i, v) in m.iter().enumerate() {
+                out[i] = v.as_f64().unwrap_or(ident4[i]);
+            }
+            return out;
+        }
+        let t = node["translation"].as_array().map_or([0.0; 3], |a| {
+            [
+                a.first().and_then(Value::as_f64).unwrap_or(0.0),
+                a.get(1).and_then(Value::as_f64).unwrap_or(0.0),
+                a.get(2).and_then(Value::as_f64).unwrap_or(0.0),
+            ]
+        });
+        let r = node["rotation"]
+            .as_array()
+            .map_or([0.0, 0.0, 0.0, 1.0], |a| {
+                [
+                    a.first().and_then(Value::as_f64).unwrap_or(0.0),
+                    a.get(1).and_then(Value::as_f64).unwrap_or(0.0),
+                    a.get(2).and_then(Value::as_f64).unwrap_or(0.0),
+                    a.get(3).and_then(Value::as_f64).unwrap_or(1.0),
+                ]
+            });
+        let s = node["scale"].as_array().map_or([1.0; 3], |a| {
+            [
+                a.first().and_then(Value::as_f64).unwrap_or(1.0),
+                a.get(1).and_then(Value::as_f64).unwrap_or(1.0),
+                a.get(2).and_then(Value::as_f64).unwrap_or(1.0),
+            ]
+        });
+        let (x, y, z, w) = (r[0], r[1], r[2], r[3]);
+        let r00 = 1.0 - 2.0 * (y * y + z * z);
+        let r01 = 2.0 * (x * y - z * w);
+        let r02 = 2.0 * (x * z + y * w);
+        let r10 = 2.0 * (x * y + z * w);
+        let r11 = 1.0 - 2.0 * (x * x + z * z);
+        let r12 = 2.0 * (y * z - x * w);
+        let r20 = 2.0 * (x * z - y * w);
+        let r21 = 2.0 * (y * z + x * w);
+        let r22 = 1.0 - 2.0 * (x * x + y * y);
+        [
+            r00 * s[0],
+            r10 * s[0],
+            r20 * s[0],
+            0.0,
+            r01 * s[1],
+            r11 * s[1],
+            r21 * s[1],
+            0.0,
+            r02 * s[2],
+            r12 * s[2],
+            r22 * s[2],
+            0.0,
+            t[0],
+            t[1],
+            t[2],
+            1.0,
+        ]
+    };
+    if let Some(nodes) = nodes
+        && !nodes.is_empty()
+    {
+        let mut parent_of = vec![None::<usize>; nodes.len()];
+        for (pi, node) in nodes.iter().enumerate() {
+            if let Some(children) = node["children"].as_array() {
+                for ch in children {
+                    if let Some(ci) = ch.as_u64().map(|v| v as usize)
+                        && ci < nodes.len()
+                    {
+                        parent_of[ci] = Some(pi);
+                    }
+                }
+            }
+        }
+        node_worlds.resize(nodes.len(), ident4);
+        let mut computed = vec![false; nodes.len()];
+        for ni in 0..nodes.len() {
+            let mut chain = Vec::new();
+            let mut cur = Some(ni);
+            let mut steps = 0;
+            while let Some(k) = cur {
+                if computed[k] || steps > nodes.len() {
+                    break;
+                }
+                chain.push(k);
+                cur = parent_of[k];
+                steps += 1;
+            }
+            for &k in chain.iter().rev() {
+                let loc = local_mat4(&nodes[k]);
+                node_worlds[k] = match parent_of[k] {
+                    Some(p) => mul_mat4(node_worlds[p], loc),
+                    None => loc,
+                };
+                computed[k] = true;
+            }
+            if let Some(mi) = nodes[ni]["mesh"].as_u64().map(|v| v as usize)
+                && mi < meshes.len()
+            {
+                mesh_instances.push((mi, node_worlds[ni]));
+            }
+        }
+    }
+    if mesh_instances.is_empty() {
+        for mi in 0..meshes.len() {
+            mesh_instances.push((mi, ident4));
+        }
+    }
+
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut indices: Vec<[u32; 3]> = Vec::new();
+    for (mesh_idx, world_m) in mesh_instances {
+        let Some(prims) = meshes[mesh_idx]["primitives"].as_array() else {
+            continue;
+        };
+        for prim in prims {
+            let Some(pos_idx) = prim["attributes"]["POSITION"].as_u64() else {
+                continue;
+            };
+            let (pdata, pcount, pcomp, pstride_raw) = slice_of(pos_idx as usize)?;
+            let pstride = pstride_raw.max(12);
+            if pcomp != 5126 || (pcount > 0 && (pcount - 1) * pstride + 12 > pdata.len()) {
+                continue;
+            }
+            let base = positions.len() as u32;
+            for i in 0..pcount {
+                let o = i * pstride;
+                let x = f64::from(f32::from_le_bytes([
+                    pdata[o],
+                    pdata[o + 1],
+                    pdata[o + 2],
+                    pdata[o + 3],
+                ]));
+                let y = f64::from(f32::from_le_bytes([
+                    pdata[o + 4],
+                    pdata[o + 5],
+                    pdata[o + 6],
+                    pdata[o + 7],
+                ]));
+                let z = f64::from(f32::from_le_bytes([
+                    pdata[o + 8],
+                    pdata[o + 9],
+                    pdata[o + 10],
+                    pdata[o + 11],
+                ]));
+                let wx = world_m[0] * x + world_m[4] * y + world_m[8] * z + world_m[12];
+                let wy = world_m[1] * x + world_m[5] * y + world_m[9] * z + world_m[13];
+                let wz = world_m[2] * x + world_m[6] * y + world_m[10] * z + world_m[14];
+                positions.push([wx as f32, wy as f32, wz as f32]);
+            }
+            if let Some(ind_idx) = prim["indices"].as_u64() {
+                let (idata, icount, icomp, istride_raw) = slice_of(ind_idx as usize)?;
+                let mut flat: Vec<u32> = Vec::with_capacity(icount);
+                match icomp {
+                    5125 => {
+                        let s = istride_raw.max(4);
+                        for i in 0..icount {
+                            let o = i * s;
+                            if o + 4 <= idata.len() {
+                                flat.push(u32::from_le_bytes([
+                                    idata[o],
+                                    idata[o + 1],
+                                    idata[o + 2],
+                                    idata[o + 3],
+                                ]));
+                            }
+                        }
+                    }
+                    5123 => {
+                        let s = istride_raw.max(2);
+                        for i in 0..icount {
+                            let o = i * s;
+                            if o + 2 <= idata.len() {
+                                flat.push(u32::from(u16::from_le_bytes([idata[o], idata[o + 1]])));
+                            }
+                        }
+                    }
+                    5121 => {
+                        let s = istride_raw.max(1);
+                        for i in 0..icount {
+                            let o = i * s;
+                            if o < idata.len() {
+                                flat.push(u32::from(idata[o]));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                for tri in flat.as_chunks::<3>().0 {
+                    indices.push([base + tri[0], base + tri[1], base + tri[2]]);
+                }
+            } else {
+                for i in (0..pcount).step_by(3) {
+                    if i + 2 < pcount {
+                        indices.push([base + i as u32, base + i as u32 + 1, base + i as u32 + 2]);
+                    }
+                }
+            }
+        }
+    }
+    if positions.is_empty() || indices.is_empty() {
+        return Err(EngineError::msg(
+            "GLB contained no readable triangle primitives",
+        ));
+    }
+    Ok((positions, indices))
+}
+
+fn push_proxy_box(
+    pts: &mut Vec<[f64; 3]>,
+    tris: &mut Vec<[u32; 3]>,
+    center: [f64; 3],
+    [w, h, l]: [f64; 3],
+) {
+    let base = pts.len() as u32;
+    let (hx, hy, hz) = (0.5 * w, 0.5 * h, 0.5 * l);
+    let [cx, cy, cz] = center;
+    let corners = [
+        [cx - hx, cy - hy, cz - hz],
+        [cx + hx, cy - hy, cz - hz],
+        [cx + hx, cy + hy, cz - hz],
+        [cx - hx, cy + hy, cz - hz],
+        [cx - hx, cy - hy, cz + hz],
+        [cx + hx, cy - hy, cz + hz],
+        [cx + hx, cy + hy, cz + hz],
+        [cx - hx, cy + hy, cz + hz],
+    ];
+    pts.extend_from_slice(&corners);
+    let faces = [
+        [0, 1, 2, 3], // -Z
+        [5, 4, 7, 6], // +Z
+        [4, 0, 3, 7], // -X
+        [1, 5, 6, 2], // +X
+        [4, 5, 1, 0], // -Y
+        [3, 2, 6, 7], // +Y
+    ];
+    for [a, b, c, d] in faces {
+        tris.push([base + a, base + b, base + c]);
+        tris.push([base + a, base + c, base + d]);
+    }
+}
+
+fn push_proxy_ellipsoid(
+    pts: &mut Vec<[f64; 3]>,
+    tris: &mut Vec<[u32; 3]>,
+    [w, h, l]: [f64; 3],
+    segs: usize,
+    rings: usize,
+) {
+    let base = pts.len() as u32;
+    let (rx, ry, rz) = (
+        (0.5 * w).max(1e-6),
+        (0.5 * h).max(1e-6),
+        (0.5 * l).max(1e-6),
+    );
+    for r in 0..=rings {
+        let phi = PI * (r as f64) / (rings as f64);
+        let (sp, cp) = phi.sin_cos();
+        for s in 0..=segs {
+            let theta = TAU * (s as f64) / (segs as f64);
+            let (st, ct) = theta.sin_cos();
+            pts.push([rx * sp * ct, -ry * cp, rz * sp * st]);
+        }
+    }
+    let stride = (segs + 1) as u32;
+    for r in 0..rings as u32 {
+        for s in 0..segs as u32 {
+            let a = base + r * stride + s;
+            let b = a + stride;
+            if r > 0 {
+                tris.push([a, b, a + 1]);
+            }
+            if r + 1 < rings as u32 {
+                tris.push([a + 1, b, b + 1]);
+            }
+        }
+    }
+}
+
+fn push_proxy_cylinder(
+    pts: &mut Vec<[f64; 3]>,
+    tris: &mut Vec<[u32; 3]>,
+    [w, h, l]: [f64; 3],
+    segs: usize,
+) {
+    let (rx, hy, rz) = (
+        (0.5 * w).max(1e-6),
+        (0.5 * h).max(1e-6),
+        (0.5 * l).max(1e-6),
+    );
+    let base = pts.len() as u32;
+    let top_center = base;
+    pts.push([0.0, -hy, 0.0]);
+    let bot_center = base + 1;
+    pts.push([0.0, hy, 0.0]);
+    let ring_base = base + 2;
+    for i in 0..segs {
+        let a = TAU * (i as f64) / (segs as f64);
+        let (sa, ca) = a.sin_cos();
+        pts.push([rx * ca, -hy, rz * sa]);
+        pts.push([rx * ca, hy, rz * sa]);
+    }
+    for i in 0..segs as u32 {
+        let next = (i + 1) % segs as u32;
+        let t0 = ring_base + 2 * i;
+        let b0 = t0 + 1;
+        let t1 = ring_base + 2 * next;
+        let b1 = t1 + 1;
+        tris.push([t0, b0, t1]);
+        tris.push([t1, b0, b1]);
+        tris.push([top_center, t0, t1]);
+        tris.push([bot_center, b1, b0]);
+    }
+}
+
+fn load_clip_local_mesh(clip: &kerf_model::Clip, t: kerf_model::Time) -> Result<(f64, LocalMesh)> {
+    let kerf_model::Content::Generator { fx, params, .. } = &clip.content else {
+        return Err(EngineError::msg(format!(
+            "clip `{}` is not a `gen=mesh@1` clip",
+            clip.id
+        )));
+    };
+    if fx != "mesh" {
+        return Err(EngineError::msg(format!(
+            "clip `{}` is not a `gen=mesh@1` clip",
+            clip.id
+        )));
+    }
+    let h = params
+        .get("height")
+        .and_then(|p| p.value_at(t).as_number())
+        .unwrap_or(0.5)
+        .max(0.05);
+    let val_text = |v: kerf_model::Value| match v {
+        kerf_model::Value::Text(s) | kerf_model::Value::Enum(s) => Some(s),
+        _ => None,
+    };
+    let file_path = params
+        .get("file")
+        .and_then(|p| val_text(p.value_at(t)))
+        .filter(|s| !s.is_empty());
+    let mesh = if let Some(fp) = file_path {
+        let (pts, idx) = read_glb_geometry(Path::new(&fp))?;
+        local_mesh_from_gltf_tris(&pts, &idx)?
+    } else {
+        let w = params
+            .get("width")
+            .and_then(|p| p.value_at(t).as_number())
+            .unwrap_or(h)
+            .max(0.05);
+        let l = params
+            .get("length")
+            .and_then(|p| p.value_at(t).as_number())
+            .unwrap_or(h)
+            .max(0.05);
+        let kind = params
+            .get("kind")
+            .and_then(|p| val_text(p.value_at(t)))
+            .unwrap_or_else(|| "box".to_owned());
+        LocalMesh::proxy(&kind, w, h, l)?
+    };
+    Ok((h, mesh))
+}
 
 /// Decode the matte frame closest to `at_seconds` from `matte_path` at analysis resolution `(w, h)`.
 pub fn load_matte_mask_at(
@@ -1743,123 +2278,7 @@ pub fn fit_clip_rigid_adjoint_video(
             .and_then(|p| p.value_at(t).as_number())
             .unwrap_or(default)
     };
-    let (clip_height, local_mesh) = match &clip.content {
-        kerf_model::Content::Generator { fx, params, .. } if fx == "mesh" => {
-            let h = params
-                .get("height")
-                .and_then(|p| p.value_at(t).as_number())
-                .unwrap_or(0.5)
-                .max(0.05);
-            let val_text = |v: kerf_model::Value| match v {
-                kerf_model::Value::Text(s) | kerf_model::Value::Enum(s) => Some(s),
-                _ => None,
-            };
-            let file_path = params
-                .get("file")
-                .and_then(|p| val_text(p.value_at(t)))
-                .filter(|s| !s.is_empty());
-            let mesh = if let Some(fp) = file_path {
-                let (pts, idx) = crate::analysis::synth::read_glb_geometry(Path::new(&fp))?;
-                local_mesh_from_gltf_tris(&pts, &idx)?
-            } else {
-                let w = params
-                    .get("width")
-                    .and_then(|p| p.value_at(t).as_number())
-                    .unwrap_or(h)
-                    .max(0.05);
-                let l = params
-                    .get("length")
-                    .and_then(|p| p.value_at(t).as_number())
-                    .unwrap_or(h)
-                    .max(0.05);
-                let kind = params
-                    .get("kind")
-                    .and_then(|p| val_text(p.value_at(t)))
-                    .unwrap_or_else(|| "box".to_owned());
-                let parts = if kind.as_str() == "car" {
-                    let mk = |name: &str, size: [f64; 3], pos: [f64; 3]| SynthPartSpec {
-                        name: name.to_owned(),
-                        shape: PartShape::Box { size, bevel: 0.0 },
-                        pos,
-                        rot: [0.0; 3],
-                        scale: [1.0; 3],
-                        color: None,
-                        parent: None,
-                        bone: None,
-                        hidden: false,
-                        contact: None,
-                        roughness: None,
-                        metallic: None,
-                        emissive: None,
-                    };
-                    vec![
-                        mk("chassis", [w, h * 0.52, l], [0.0, -h * 0.24, 0.0]),
-                        mk(
-                            "cabin",
-                            [w * 0.86, h * 0.48, l * 0.54],
-                            [0.0, h * 0.26, -l * 0.04],
-                        ),
-                    ]
-                } else {
-                    let shape = match kind.as_str() {
-                        "ball" => PartShape::Sphere {
-                            radius: None,
-                            size: Some([w, h, l]),
-                            segments: Some(16),
-                        },
-                        "cylinder" => PartShape::Cylinder {
-                            radius: Some(0.5 * w),
-                            radius_top: None,
-                            radius_bottom: None,
-                            height: h,
-                            segments: Some(16),
-                        },
-                        "human" => PartShape::Humanoid {
-                            height: Some(h),
-                            build: Some(1.0),
-                            preset: Some("stand".to_owned()),
-                            pose: BTreeMap::new(),
-                            colors: BTreeMap::new(),
-                            keyframes: Vec::new(),
-                            animations: BTreeMap::new(),
-                        },
-                        _ => PartShape::Box {
-                            size: [w, h, l],
-                            bevel: 0.0,
-                        },
-                    };
-                    vec![SynthPartSpec {
-                        name: "proxy".to_owned(),
-                        shape,
-                        pos: [0.0; 3],
-                        rot: [0.0; 3],
-                        scale: [1.0; 3],
-                        color: None,
-                        parent: None,
-                        bone: None,
-                        hidden: false,
-                        contact: None,
-                        roughness: None,
-                        metallic: None,
-                        emissive: None,
-                    }]
-                };
-                let sc = compile_scene(&SynthSceneSpec {
-                    parts,
-                    ground_base: true,
-                    center_xz: true,
-                })?;
-                LocalMesh::from_compiled(&sc)?
-            };
-            (h, mesh)
-        }
-        _ => {
-            return Err(EngineError::msg(format!(
-                "clip `{}` is not a `gen=mesh@1` clip",
-                spec.clip_id
-            )));
-        }
-    };
+    let (clip_height, local_mesh) = load_clip_local_mesh(clip, t)?;
 
     let init = RigidPose7 {
         x: prop_num("x", 0.0),
@@ -2517,123 +2936,7 @@ pub fn fit_clip_rigid_4d(
             .and_then(|p| p.value_at(t).as_number())
             .unwrap_or(default)
     };
-    let (clip_height, local_mesh) = match &clip.content {
-        kerf_model::Content::Generator { fx, params, .. } if fx == "mesh" => {
-            let h = params
-                .get("height")
-                .and_then(|p| p.value_at(t).as_number())
-                .unwrap_or(0.5)
-                .max(0.05);
-            let val_text = |v: kerf_model::Value| match v {
-                kerf_model::Value::Text(s) | kerf_model::Value::Enum(s) => Some(s),
-                _ => None,
-            };
-            let file_path = params
-                .get("file")
-                .and_then(|p| val_text(p.value_at(t)))
-                .filter(|s| !s.is_empty());
-            let mesh = if let Some(fp) = file_path {
-                let (pts, idx) = crate::analysis::synth::read_glb_geometry(Path::new(&fp))?;
-                local_mesh_from_gltf_tris(&pts, &idx)?
-            } else {
-                let w = params
-                    .get("width")
-                    .and_then(|p| p.value_at(t).as_number())
-                    .unwrap_or(h)
-                    .max(0.05);
-                let l = params
-                    .get("length")
-                    .and_then(|p| p.value_at(t).as_number())
-                    .unwrap_or(h)
-                    .max(0.05);
-                let kind = params
-                    .get("kind")
-                    .and_then(|p| val_text(p.value_at(t)))
-                    .unwrap_or_else(|| "box".to_owned());
-                let parts = if kind.as_str() == "car" {
-                    let mk = |name: &str, size: [f64; 3], pos: [f64; 3]| SynthPartSpec {
-                        name: name.to_owned(),
-                        shape: PartShape::Box { size, bevel: 0.0 },
-                        pos,
-                        rot: [0.0; 3],
-                        scale: [1.0; 3],
-                        color: None,
-                        parent: None,
-                        bone: None,
-                        hidden: false,
-                        contact: None,
-                        roughness: None,
-                        metallic: None,
-                        emissive: None,
-                    };
-                    vec![
-                        mk("chassis", [w, h * 0.52, l], [0.0, -h * 0.24, 0.0]),
-                        mk(
-                            "cabin",
-                            [w * 0.86, h * 0.48, l * 0.54],
-                            [0.0, h * 0.26, -l * 0.04],
-                        ),
-                    ]
-                } else {
-                    let shape = match kind.as_str() {
-                        "ball" => PartShape::Sphere {
-                            radius: None,
-                            size: Some([w, h, l]),
-                            segments: Some(16),
-                        },
-                        "cylinder" => PartShape::Cylinder {
-                            radius: Some(0.5 * w),
-                            radius_top: None,
-                            radius_bottom: None,
-                            height: h,
-                            segments: Some(16),
-                        },
-                        "human" => PartShape::Humanoid {
-                            height: Some(h),
-                            build: Some(1.0),
-                            preset: Some("stand".to_owned()),
-                            pose: BTreeMap::new(),
-                            colors: BTreeMap::new(),
-                            keyframes: Vec::new(),
-                            animations: BTreeMap::new(),
-                        },
-                        _ => PartShape::Box {
-                            size: [w, h, l],
-                            bevel: 0.0,
-                        },
-                    };
-                    vec![SynthPartSpec {
-                        name: "proxy".to_owned(),
-                        shape,
-                        pos: [0.0; 3],
-                        rot: [0.0; 3],
-                        scale: [1.0; 3],
-                        color: None,
-                        parent: None,
-                        bone: None,
-                        hidden: false,
-                        contact: None,
-                        roughness: None,
-                        metallic: None,
-                        emissive: None,
-                    }]
-                };
-                let sc = compile_scene(&SynthSceneSpec {
-                    parts,
-                    ground_base: true,
-                    center_xz: true,
-                })?;
-                LocalMesh::from_compiled(&sc)?
-            };
-            (h, mesh)
-        }
-        _ => {
-            return Err(EngineError::msg(format!(
-                "clip `{}` is not a `gen=mesh@1` clip",
-                spec.clip_id
-            )));
-        }
-    };
+    let (clip_height, local_mesh) = load_clip_local_mesh(clip, t)?;
 
     let init0 = RigidPose7 {
         x: prop_num("x", 0.0),

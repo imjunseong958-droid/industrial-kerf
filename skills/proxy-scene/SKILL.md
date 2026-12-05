@@ -11,17 +11,16 @@ Use this workflow when an edit needs 3D consistency that 2D compositing or direc
 
 - Inspect footage first (`look` with `media`, `sheet`, `facts`).
 - **One-shot `autoBlock`**: call `look` with `proxy: {"autoBlock": {"kind": "car"|"human"|"box", "clip": "<id>", "box": [x0,y0,x1,y1], "matteOut": "guides/matte.mp4", "trustOut": "guides/trust.mp4", "addRoom": true}}` (optional `inside`/`outside` hints). Estimates horizon, tracks silhouette, writes `matte.mp4` + `trust.mp4`, lifts 3D trajectory via Projective BA + Bilevel spline fit, and returns an edit script.
-- Solve a moving camera with `synth` (`trackCamera: {}` — GRIC SO(3)/SE(3) VO emitting `gen=camera@1` keyframes; `backgroundOnly: true`, optional `excludeBox`/`fov`/`from`/`to`), estimate horizon (`look` `proxy: {"horizon": true}`), or import extrinsics (`look` `mesh: {"clip": "<set>", "from": "<cam.json>", "fits": "<media>"}`).
-- Built-in `gen=mesh@1` proxies: `kind=room`, `car`, `human` (`animation="walk"|"run"`, `parts="arms=... legs=..."`), `box`/`ball`/`cylinder`, or rigged `.glb`. Manual lift: `look` (`proxy: {"lift": {"clip": "<id>", "points": [...], "groundY": 0.55}}`).
-- **Procedural 3D / SDF / articulated rigs (`synth`)**: pass `parts` (`box`/`bevel`, `sphere`, `cylinder`, `capsule`, `torus`, `extrude`, `lathe`, `loft`, `heightfield`, `sdf`, `mesh`, 17-joint `humanoid` with 26 semantic poses like `pose: "peace+bow:0.3"`, or `skeleton` with `template: "quadruped"|"arm"` / custom `bones`), `contact` (`on`/`against`), and `place: {"box": [...], "groundY": ...}`.
+- Solve a moving camera with `look` (`trackCamera: {}` — GRIC SO(3)/SE(3) VO emitting `gen=camera@1` keyframes; `backgroundOnly: true`, optional `excludeBox`/`fov`/`from`/`to`), estimate horizon (`look` `proxy: {"horizon": true}`), or import extrinsics (`look` `mesh: {"clip": "<set>", "from": "<cam.json>", "fits": "<media>"}`).
+- Built-in `gen=mesh@1` proxies: `kind=room`, `car`, `human` (`animation="walk"|"run"`, `parts="arms=... legs=..."`), `box`/`ball`/`cylinder`, or any `.glb`. Manual lift: `look` (`proxy: {"lift": {"clip": "<id>", "points": [...], "groundY": 0.55}}`).
+- **Procedural 3D `.glb` & 4D world reconstruction (`python/kerf`)**: author custom procedural PBR `.glb` assets (`Scene3D`, `Material`) or topology-agnostic footage-reconstructed 4D worlds with harmonic cages & SH lighting (`World.from_video` / `World.from_frames` → `kerf world bake`) via `kerf run script.py` and stage non-destructively with `stage_proposal()` (`look(help="python")`).
 
 ## 2. Verify and numerically fit before editing
 
 Place roughly, then solve mechanically:
 
 - Grounding: `look` with `stands` and run its `script`.
-- **4D adjoint fit**: call `synth` with `fit: {"clip": "<id>", "box": [x0,y0,x1,y1], "from": "0f", "to": "24f", "keyframes": 5}` (or `"matte": "<matte>"`) for 7-DoF Euler-Lagrange trajectory fitting (`box`/`ball`/`cylinder`/`car`/`human`/`.glb`). Camera rests at `z=-1.3737` (`RESTING_FOV=40°`) looking `+Z` (`z=0` is the frame plane).
-- **Sovereign 4D World SDK (`python/kerf`)**: for multi-view baked 4D worlds with biharmonic cages, SH lighting, and `kerfd` proposals, run Python via `kerf run` using `from kerf import World, Scene3D, Material, Project` (`World.from_video` / `from_frames` → `kerf world bake` → `stage_proposal()`).
+- **4D adjoint fit**: call `look` with `fit: {"clip": "<id>", "box": [x0,y0,x1,y1], "from": "0f", "to": "24f", "keyframes": 5}` (or `"matte": "<matte>"`) for 7-DoF Euler-Lagrange trajectory fitting (`box`/`ball`/`cylinder`/`car`/`human`/`.glb`). Camera rests at `z=-1.3737` (`RESTING_FOV=40°`) looking `+Z` (`z=0` is the frame plane).
 - **Toric framing**: `gen=camera@1` supports `look_at=<clip> framing=ecu|closeup|mcu|medium|full|wide headroom=... frame_x=... avoid=bottom|<clip_id> geodesic=true`.
 - Inspect G-buffer passes: `look` (`pass: "clay"|"depth"|"relative"|"normals"|"motion"|"ids"`). Before orbit/crane, check `look` (`proxy: {"coverage": true, "focusDepth": <z>}`); if `minCovered < 0.75`, add back/side geometry.
 
@@ -35,9 +34,9 @@ Place roughly, then solve mechanically:
 ## 4. Select multi-view references and render
 
 - Complementary appearance frames: `look` (`proxy: {"refs": 4, "media": "<src>"}`) returns Frame-0-anchored `recipeArgs`.
-- Multi-pass conditioning: use `guide_trust=guides/trust.mp4` with `trust_mode="spectral_rms"` or a lossless `.kpb` bundle (`synth` `bundle: {"out": "assets/passes.kpb", "includeBg": true, "cleanPlate": true}` — 16-bit depth + `"bg"` + clean-plate `"mask"` when `frames >= 3`). `wan-vace` accepts `guide=assets/passes.kpb` with `bg_preserve`, `auto_lighting`, `window_frames`, `color_lock`, DriveBlox `memory_bank`/`memory_strength`, and 4D λ-control (`edit_lambda`, `region_lambdas="#rrggbb=0.8"`, `checkpoint_steps="8,16"`, `fork_branch`, `reentry_step`, `code_only`).
-- Fast lookdev preview (`auto`): `synth` `preview: {"prompt": "...", "still": true, "at": "0f", "bgPreserve": true}` (or `"still": false, "seconds": 0.5, "cleanPlate": true, "decode": "vae"|"surrogate"` plus λ/checkpoint/memory flags) runs `POST /v1/preview` inline before full `make`.
+- Multi-pass conditioning: use `guide_trust=guides/trust.mp4` with `trust_mode="spectral_rms"` or a lossless `.kpb` bundle (`render` `bundle: {"out": "assets/passes.kpb", "includeBg": true, "cleanPlate": true}` — 16-bit depth + `"bg"` + clean-plate `"mask"` when `frames >= 3`). `wan-vace` accepts `guide=assets/passes.kpb` with `bg_preserve`, `auto_lighting`, `window_frames`, `color_lock`, DriveBlox `memory_bank`/`memory_strength`, and 4D λ-control (`edit_lambda`, `region_lambdas="#rrggbb=0.8"`, `checkpoint_steps="8,16"`, `fork_branch`, `reentry_step`, `code_only`).
+- Fast lookdev preview (`auto`): `make` `preview: {"prompt": "...", "still": true, "at": "0f", "bgPreserve": true}` (or `"still": false, "seconds": 0.5, "cleanPlate": true, "decode": "vae"|"surrogate"` plus λ/checkpoint/memory flags) runs `POST /v1/preview` inline before full `make`.
 - Wire steps:
-  1. `step <shot> add render <proxy-seq> {clay.mp4} size=<W>x<H> rate=<R> pass=clay` (or `synth.bundle` `.kpb`).
+  1. `step <shot> add render <proxy-seq> {clay.mp4} size=<W>x<H> rate=<R> pass=clay` (or `render.bundle` `.kpb`).
   2. `step <shot> add generate model=<renderer> prompt="<appearance + edited action>" guide={clay.mp4} first=<src>@0f ref=<src>@<f1>f ... [guide_trust=guides/trust.mp4] [bg_preserve=true] [auto_lighting=true] seconds=<S> seed=<N>`
 - Run `make` after accepting, then inspect the take (`media` + `sheet`, and `follows`/`placed`).

@@ -301,12 +301,7 @@ impl Validator<'_> {
                     );
                 }
             }
-            let is_synth_mesh = !media.steps.is_empty()
-                && media
-                    .steps
-                    .iter()
-                    .all(|step| matches!(step, crate::making::Step::Synth { .. }));
-            if media.video.is_none() && media.audio.is_none() && !is_synth_mesh {
+            if media.video.is_none() && media.audio.is_none() {
                 self.error(
                     "media.streams",
                     &media.id,

@@ -289,6 +289,42 @@ impl KerfMcpRouter {
                 .match_grade_clip(&project, input.sequence.as_deref(), revision, match_grade)
                 .map(Some);
         }
+        if let Some(fit) = &input.fit {
+            if input.media.is_some() || !input.at.is_empty() || input.track_camera.is_some() {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`fit` solves a 7-DoF/4D rigid adjoint fit, and is used alone or with `sequence` or `proposal`",
+                ));
+            }
+            let (revision, project) = self.project_at(input.proposal.as_deref())?;
+            return self
+                .look_fit(
+                    &project,
+                    input.sequence.as_deref(),
+                    revision,
+                    input.proposal.as_deref(),
+                    fit,
+                )
+                .map(Some);
+        }
+        if let Some(tc) = &input.track_camera {
+            if input.media.is_some() || !input.at.is_empty() {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`trackCamera` tracks camera motion on the sequence, and is used alone or with `sequence` or `proposal`",
+                ));
+            }
+            let (revision, project) = self.project_at(input.proposal.as_deref())?;
+            return self
+                .look_track_camera(
+                    &project,
+                    input.sequence.as_deref(),
+                    revision,
+                    input.proposal.as_deref(),
+                    tc,
+                )
+                .map(Some);
+        }
         if !input.sync.is_empty() {
             let (revision, project) = self.project_at(input.proposal.as_deref())?;
             return self.line_up(&project, revision, &input.sync).map(Some);
@@ -559,6 +595,8 @@ fn has_named_reading(input: &LookInput) -> bool {
         || input.direct.is_some()
         || input.proxy.is_some()
         || input.match_grade.is_some()
+        || input.fit.is_some()
+        || input.track_camera.is_some()
         || !input.sync.is_empty()
 }
 

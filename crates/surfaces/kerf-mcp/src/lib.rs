@@ -626,7 +626,6 @@ impl KerfMcpRouter {
             "edit" => self.edit(arguments),
             "render" => self.render(arguments),
             "make" => self.make(arguments),
-            "synth" => self.synth(arguments),
             _ => Err(McpError::new(
                 McpCode::UnknownTool,
                 format!("unknown tool: {name}"),

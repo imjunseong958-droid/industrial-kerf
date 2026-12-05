@@ -984,49 +984,12 @@ fn direct_frame_and_render_multipass_work_without_kerfd() {
 }
 
 #[test]
-fn direct_synth_export_and_missing_glyph_check_work_without_kerfd() {
+fn direct_export_and_missing_glyph_check_work_without_kerfd() {
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. `kerf synth` compiles a rigged multi-color bone-attached GLB directly without kerfd.
-    let spec_path = dir.path().join("actor.json");
-    let glb_path = dir.path().join("assets/actor.glb");
-    std::fs::write(
-        &spec_path,
-        serde_json::json!({
-            "parts": [
-                {
-                    "name": "actor",
-                    "shape": "humanoid",
-                    "height": 1.6,
-                    "colors": { "head": "#ffe0c8", "torso": "#4455aa" },
-                    "keyframes": [
-                        { "time": 0.0, "pose": { "head": [0.0, 0.0, 0.0] } },
-                        { "time": 0.5, "pose": { "head": [0.0, 45.0, 0.0] } }
-                    ]
-                },
-                {
-                    "name": "ribbon",
-                    "shape": "box",
-                    "size": [0.15, 0.08, 0.08],
-                    "bone": "head",
-                    "pos": [0.0, 0.14, 0.0],
-                    "color": "#ff3366"
-                }
-            ]
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let (stdout, stderr, ok) = kerf_direct(&[
-        "synth",
-        spec_path.to_str().unwrap(),
-        "--out",
-        glb_path.to_str().unwrap(),
-    ]);
-    assert!(ok, "kerf synth failed: stderr={stderr}");
-    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert_eq!(report["animations"], serde_json::json!(["Action"]));
-    assert!(std::fs::read(&glb_path).unwrap().starts_with(b"glTF"));
+    // 1. Legacy `kerf synth` subcommand has been removed (3D assets are authored via `python/kerf`).
+    let (_, _, synth_ok) = kerf_direct(&["help", "synth"]);
+    assert!(!synth_ok, "removed `kerf synth` subcommand must fail");
 
     // 2. `kerf check` warns on uncovered glyphs in static titles.
     let doc = dir.path().join("project.kerf");
@@ -1070,10 +1033,10 @@ fn direct_synth_export_and_missing_glyph_check_work_without_kerfd() {
     assert!(stdout.contains("wrote"), "{stdout}");
     assert!(otio_out.is_file());
 
-    // 5. `kerf frame --at 0f,12f` and `--sheet 4` tile contact sheets in a single invocation,
-    //    and inline `Step::Synth` materializes on demand with no external JSON files.
-    let synth_dir = tempfile::tempdir().unwrap();
-    let wav_path = synth_dir.path().join("media/tone.wav");
+    // 5. `kerf frame --at 0f,6f` tiles contact sheets in a single invocation, and direct
+    //    `loudness`/`render --no-cache`/`cache clean` work without kerfd.
+    let direct_dir = tempfile::tempdir().unwrap();
+    let wav_path = direct_dir.path().join("media/tone.wav");
     std::fs::create_dir_all(wav_path.parent().unwrap()).unwrap();
     // Write a tiny valid 0.5s 48kHz mono PCM WAV so `kerf loudness` works via relative path.
     let samples = 24_000u32;
@@ -1099,25 +1062,23 @@ fn direct_synth_export_and_missing_glyph_check_work_without_kerfd() {
     let unified_doc = concat!(
         "kerf 1\nproject name=\"unified\"\n",
         "media bgm path=\"media/tone.wav\" rate=24 dur=12f audio=1ch@48000\n",
-        "media chair path=\"media/chair.glb\" rate=24 dur=12f\n",
-        "  synth {out} kind=chair color=#f4d0e0\n",
         "sequence s1 rate=24 size=160x160 audio=48000\n",
         "  track V1 video\n",
         "    clip bg gen=shape@1 at=0f dur=12f\n",
         "      set kind=rect width=1 height=1 fill=#ffd4e8 fill_2=#ff5ca8 fill_kind=dots fill_cell=0.16 fill_line=0.045\n",
         "  track V2 video\n",
         "    clip prop gen=mesh@1 at=0f dur=12f\n",
-        "      set file=\"media/chair.glb\" height=0.6 z=1.4 three_d=true cel_bands=3 ink=0.01\n",
+        "      set kind=box color=#f4d0e0 height=0.6 z=1.4 three_d=true cel_bands=3 ink=0.01\n",
         "  track A1 audio\n",
         "    clip music media=bgm src=0f at=0f dur=12f\n",
     );
-    std::fs::write(synth_dir.path().join("project.kerf"), unified_doc).unwrap();
+    std::fs::write(direct_dir.path().join("project.kerf"), unified_doc).unwrap();
 
-    // Multi-timestamp contact sheet (`--at 0f,6f`) materializes `media/chair.glb` automatically.
-    let sheet_png = synth_dir.path().join("out/sheet.png");
+    // Multi-timestamp contact sheet (`--at 0f,6f`).
+    let sheet_png = direct_dir.path().join("out/sheet.png");
     let (stdout, stderr, ok) = kerf_direct(&[
         "frame",
-        synth_dir.path().join("project.kerf").to_str().unwrap(),
+        direct_dir.path().join("project.kerf").to_str().unwrap(),
         "--at",
         "0f,6f",
         "--out",
@@ -1129,15 +1090,14 @@ fn direct_synth_export_and_missing_glyph_check_work_without_kerfd() {
     assert_eq!(sheet_info["cols"], 2);
     assert_eq!(sheet_info["rows"], 1);
     assert!(sheet_png.is_file());
-    assert!(synth_dir.path().join("media/chair.glb").is_file());
 
     // Relative-path `kerf loudness` regression check (running from parent dir with relative path).
     let rel_project = format!(
         "{}/project.kerf",
-        synth_dir.path().file_name().unwrap().to_str().unwrap()
+        direct_dir.path().file_name().unwrap().to_str().unwrap()
     );
     let (stdout, stderr, ok) = kerf_direct_in(
-        Some(synth_dir.path().parent().unwrap()),
+        Some(direct_dir.path().parent().unwrap()),
         &["loudness", &rel_project],
     );
     assert!(ok, "relative-path `kerf loudness` failed: stderr={stderr}");
@@ -1146,10 +1106,10 @@ fn direct_synth_export_and_missing_glyph_check_work_without_kerfd() {
     assert!(loud_json["integrated"].is_number(), "{loud_json}");
 
     // `kerf render --no-cache --no-sound` and `kerf cache clean`.
-    let out_mp4 = synth_dir.path().join("out/no_cache.mp4");
+    let out_mp4 = direct_dir.path().join("out/no_cache.mp4");
     let (stdout, stderr, ok) = kerf_direct(&[
         "render",
-        synth_dir.path().join("project.kerf").to_str().unwrap(),
+        direct_dir.path().join("project.kerf").to_str().unwrap(),
         "--no-cache",
         "--no-sound",
         "--out",
@@ -1166,22 +1126,20 @@ fn direct_synth_export_and_missing_glyph_check_work_without_kerfd() {
 }
 
 #[test]
-fn agentic_dsl_inspect_framing_poses_auto_handles_and_edit_macros() {
+fn agentic_dsl_inspect_framing_auto_handles_and_edit_macros() {
     let dir = tempfile::tempdir().unwrap();
     let doc_path = dir.path().join("project.kerf");
 
     // 1. Semantic pattern lint + `kerf check --fix` automatically resolves occluded dots.
     let doc_v1 = concat!(
         "kerf 1\nproject name=\"agent_e2e\"\n",
-        "media monika path=\"media/monika.glb\" rate=24 dur=1f\n",
-        "  synth {out} kind=character height=1.62 pose=peace arm_l_out=15 head_tilt=8\n",
         "sequence s_char rate=24 size=320x180 audio=48000\n",
         "  track V1 video\n",
         "    clip bg gen=shape@1 at=0f dur=24f\n",
         "      set kind=rect width=2 height=1 fill=#ffd4e8 fill_2=#ff5ca8 fill_kind=dots fill_cell=0.16 fill_line=0.15\n",
         "  track V2 video\n",
         "    clip actor gen=mesh@1 at=0f dur=24f\n",
-        "      set file=\"media/monika.glb\" height=1.62 y=0.44 z=0.35 three_d=true cel_bands=3 ink=0.008\n",
+        "      set kind=human height=1.62 y=0.44 z=0.35 three_d=true cel_bands=3 ink=0.008\n",
         "  track V3 video\n",
         "    clip cam gen=camera@1 at=0f dur=24f\n",
         "      set fov=39\n",
@@ -1290,15 +1248,9 @@ fn agentic_dsl_inspect_framing_poses_auto_handles_and_edit_macros() {
     assert!(ok, "transition render failed: stderr={stderr}");
     assert!(trans_png.is_file());
 
-    // 4. On-demand discovery: `kerf catalog --kind pose --json` & `--kind macro --json`.
-    let (stdout, stderr, ok) = kerf_direct(&["catalog", "--kind", "pose", "--json"]);
-    assert!(ok, "kerf catalog --kind pose failed: stderr={stderr}");
-    let pose_cat: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert!(pose_cat["poses"].as_array().unwrap().len() >= 20);
-    assert!(!pose_cat["egocentric_modifiers"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    // 4. On-demand discovery: `kerf catalog --kind macro --json` works and removed `--kind pose` is rejected.
+    let (_, _, pose_ok) = kerf_direct(&["catalog", "--kind", "pose", "--json"]);
+    assert!(!pose_ok, "removed `catalog --kind pose` must be rejected");
 
     let (stdout, stderr, ok) = kerf_direct(&["catalog", "--kind", "macro", "--json"]);
     assert!(ok, "kerf catalog --kind macro failed: stderr={stderr}");
@@ -1328,8 +1280,7 @@ fn agentic_dsl_inspect_framing_poses_auto_handles_and_edit_macros() {
         "idempotent pills upsert failed: stdout={stdout} stderr={stderr}"
     );
 
-    // 6. Wave-3: parametric tubular garment field (`garments=` + `bottom=hakama` + `hair=spiky`),
-    //    `shape.pillarbox` lint, procedural subsequence auto-extend beyond nominal duration,
+    // 6. `shape.pillarbox` lint, procedural subsequence auto-extend beyond nominal duration,
     //    `--at <sec>s` parsing, and nested-sequence `mesh` propagation in `kerf inspect`.
     let w3_doc = dir.path().join("wave3.kerf");
     std::fs::write(
@@ -1337,15 +1288,13 @@ fn agentic_dsl_inspect_framing_poses_auto_handles_and_edit_macros() {
         concat!(
             "kerf 1\n",
             "project name=\"Wave3Verify\"\n",
-            "media fighter path=\"assets/fighter.glb\" rate=24 dur=2s\n",
-            "  synth {out} kind=character height=1.76 build=0.96 skin=#ecc3a8 hair=spiky hair_color=#e6899c outfit=none bottom=hakama skirt=#252a38 pose=cheer garments=\"chest:0.06..-0.18:0.10..0.11:#181d2c | head:0.01..0.06:0.088..0.090:#0e1018\"\n",
             "sequence s_shot rate=24 size=640x360\n",
             "  track V1 video\n",
             "    clip bg gen=shape@1 at=0f dur=24f\n",
             "      set kind=rect width=1.0 height=1.0 fill=#181c28\n",
             "  track V2 video\n",
             "    clip hero gen=mesh@1 at=0f dur=24f\n",
-            "      set file=\"assets/fighter.glb\" height=1.76 x=0 y=0 z=2.0\n",
+            "      set kind=human height=1.76 x=0 y=0 z=2.0\n",
             "  track V3 video\n",
             "    clip cam gen=camera@1 at=0f dur=24f\n",
             "      set look_at=hero framing=full headroom=0.08 avoid=bottom\n",

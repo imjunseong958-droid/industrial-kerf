@@ -246,8 +246,6 @@ enum Command {
     },
     /// Search or inspect built-in effects, transitions, generators, and clip properties.
     Catalog(direct::CatalogArgs),
-    /// Compile a procedural 3D / Smooth-CSG SDF / rigged humanoid JSON spec directly to `.glb`. No daemon needed.
-    Synth(direct::SynthArgs),
     /// Sovereign 4D World operations: multi-frame projective UV atlas baking, harmonic cages, and matrix sheets.
     World(direct::WorldArgs),
     /// Execute a standard Python authoring script with the `kerf` SDK (`python/kerf`) on `PYTHONPATH`.
@@ -483,7 +481,6 @@ fn run() -> Result<()> {
             );
         }
         Some(Command::Catalog(catalog)) => return direct::run_catalog(catalog),
-        Some(Command::Synth(synth)) => return direct::run_synth(synth, requested.as_deref()),
         Some(Command::World(world)) => return direct::run_world(world, requested.as_deref()),
         Some(Command::Run(run_args)) => {
             return direct::run_python(run_args, requested.as_deref(), args.kerfd.as_deref())

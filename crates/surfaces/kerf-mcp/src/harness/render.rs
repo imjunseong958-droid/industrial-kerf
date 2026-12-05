@@ -1,13 +1,14 @@
 //! `render`: the sequence, a range of it, or what a pending proposal would make, rendered to a
 //! file by a job; or written whole as a timeline file another editor opens.
 
-use super::tools::{input, RenderInput};
+use super::tools::{input, BundleInput, RenderInput};
 use super::{program, program_position};
-use crate::{Begins, KerfMcpRouter, McpCode, McpError};
+use crate::{engine_error, Begins, KerfMcpRouter, McpCode, McpError};
+use kerf_engine::render::still::{write_multipass_bundle_with_catalog, MultipassBundleSpec};
 use kerf_model::Time;
 use kerf_runtime::{ErrorCode, RenderJob, RenderQuality, RenderRange, RenderStatus};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 impl KerfMcpRouter {
     /// Start a render job of the project, or of a pending proposal, in the
@@ -146,8 +147,145 @@ impl KerfMcpRouter {
         Ok(result)
     }
 
+    /// Write a single-batch lossless `.kpb` multi-pass G-buffer bundle (zero FFmpeg).
+    fn render_bundle(
+        &self,
+        b: &BundleInput,
+        sequence: Option<&str>,
+        proposal: Option<&str>,
+    ) -> Result<Value, McpError> {
+        let rel = b.out.trim();
+        if rel.is_empty() || !rel.to_ascii_lowercase().ends_with(".kpb") {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                "`render.bundle.out` must be a project-relative `.kpb` path",
+            ));
+        }
+        let rel_path = Path::new(rel);
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+        {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                format!("`bundle.out` must be a relative path inside the project folder: `{rel}`"),
+            ));
+        }
+        let out_path = self.dir.join(rel_path);
+        let catalog = self.catalog();
+        let (revision, project) = self.project_at(proposal)?;
+        let mut resolved = project.clone();
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
+        let seq = program(&resolved, sequence)?;
+        let seq_id = seq.id.as_str();
+        let still_at =
+            b.at.as_deref()
+                .map(|text| program_position(&project, seq, text))
+                .transpose()?;
+        let names: Vec<String> = if b.passes.is_empty() {
+            if still_at.is_some() {
+                vec![
+                    "clay".to_owned(),
+                    "depth".to_owned(),
+                    "normals".to_owned(),
+                    "ids".to_owned(),
+                ]
+            } else {
+                vec![
+                    "clay".to_owned(),
+                    "depth".to_owned(),
+                    "normals".to_owned(),
+                    "ids".to_owned(),
+                    "motion".to_owned(),
+                ]
+            }
+        } else {
+            b.passes.clone()
+        };
+        let mut pass_specs: Vec<(&str, kerf_compose::Pass)> = Vec::with_capacity(names.len());
+        for name in &names {
+            let p = match name.trim().to_ascii_lowercase().as_str() {
+                "clay" => kerf_compose::Pass::Clay,
+                "picture" => kerf_compose::Pass::Picture,
+                "depth" => kerf_compose::Pass::Depth,
+                "relative" => kerf_compose::Pass::Relative,
+                "normals" => kerf_compose::Pass::Normals,
+                "ids" => kerf_compose::Pass::Ids,
+                "motion" => kerf_compose::Pass::Motion,
+                other => {
+                    return Err(McpError::new(
+                        McpCode::InvalidArguments,
+                        format!("unknown bundle pass `{other}`"),
+                    ));
+                }
+            };
+            pass_specs.push((name.as_str(), p));
+        }
+        let rep = write_multipass_bundle_with_catalog(
+            &resolved,
+            &catalog,
+            &MultipassBundleSpec {
+                sequence: Some(seq_id),
+                passes: &pass_specs,
+                size: (b.width.unwrap_or(320), b.height.unwrap_or(192)),
+                fps: b.fps.unwrap_or(16),
+                frame_count: b.frames.unwrap_or(9),
+                still_at,
+                include_clean_bg: b.include_bg.unwrap_or(false),
+                clean_plate: b.clean_plate.unwrap_or(false),
+            },
+            &out_path,
+        )
+        .map_err(engine_error)?;
+        let mut bundle_json = json!({
+            "path": rel,
+            "width": rep.width,
+            "height": rep.height,
+            "frames": rep.frames,
+            "fps": rep.fps,
+            "passes": rep.passes,
+            "bytes": rep.bytes,
+            "elapsedMs": rep.elapsed_ms,
+        });
+        if let Some(gr) = rep.clean_plate_ghost_reduction {
+            bundle_json["cleanPlateGhostReduction"] = json!(gr);
+        }
+        if let Some(ip) = rep.clean_plate_inpainted_fraction {
+            bundle_json["cleanPlateInpaintedFraction"] = json!(ip);
+        }
+        let mut result = json!({
+            "sequence": seq_id,
+            "revision": revision,
+            "bundle": bundle_json,
+        });
+        if let Some(proposal) = proposal {
+            result["proposal"] = json!(proposal);
+        }
+        Ok(result)
+    }
+
     pub(crate) fn render(&self, arguments: Value) -> Result<Value, McpError> {
         let input: RenderInput = input(arguments)?;
+        if let Some(ref bundle) = input.bundle {
+            if input.handoff.is_some()
+                || input.job.is_some()
+                || input.cancel
+                || input.quality.is_some()
+                || input.from.is_some()
+                || input.to.is_some()
+            {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`bundle` writes a lossless `.kpb` G-buffer bundle; it takes no handoff, job, quality, or range",
+                ));
+            }
+            return self.render_bundle(
+                bundle,
+                input.sequence.as_deref(),
+                input.proposal.as_deref(),
+            );
+        }
         if let Some(format) = input.handoff.as_deref() {
             if input.job.is_some()
                 || input.cancel

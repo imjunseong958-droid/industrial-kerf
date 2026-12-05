@@ -85,7 +85,7 @@ pub(crate) struct RenderArgs {
 pub(crate) struct CatalogArgs {
     /// Exact catalog id (e.g. `color.lumetri`, `particles`, `neon-wipe`) or search keyword.
     pub(crate) query: Option<String>,
-    /// Filter by kind: `effect`, `transition`, `generator`, `prop`, `pose`, or `macro`.
+    /// Filter by kind: `effect`, `transition`, `generator`, `prop`, or `macro`.
     #[arg(long)]
     pub(crate) kind: Option<String>,
     /// Print structured JSON instead of a readable summary.
@@ -127,15 +127,6 @@ pub(crate) struct EditArgs {
     /// Existing pending proposal id to revise as its next version when `--propose` is set.
     #[arg(long)]
     pub(crate) revise: Option<String>,
-}
-
-#[derive(Debug, clap::Args)]
-pub(crate) struct SynthArgs {
-    /// JSON spec file describing `parts` (or `-` to read from stdin). Accepts the same schema as MCP `synth`.
-    pub(crate) spec: PathBuf,
-    /// Output `.glb` path (overrides any `"out"` field inside the JSON spec).
-    #[arg(long)]
-    pub(crate) out: Option<PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -714,41 +705,6 @@ pub(crate) fn run_edit(
     Ok(())
 }
 
-pub(crate) fn run_synth(args: &SynthArgs, requested_dir: Option<&Path>) -> Result<()> {
-    let raw = if args.spec.as_os_str() == "-" {
-        use std::io::Read;
-        let mut buf = String::new();
-        std::io::stdin().read_to_string(&mut buf)?;
-        buf
-    } else {
-        std::fs::read_to_string(&args.spec)
-            .map_err(|error| anyhow!("reading {}: {error}", args.spec.display()))?
-    };
-    let doc: Value =
-        serde_json::from_str(&raw).map_err(|error| anyhow!("parsing synth spec JSON: {error}"))?;
-    let spec: kerf_engine::analysis::synth::SynthSceneSpec = serde_json::from_value(doc.clone())
-        .map_err(|error| anyhow!("invalid synth spec: {error}"))?;
-
-    let out_path = if let Some(out) = &args.out {
-        out.clone()
-    } else if let Some(rel) = doc.get("out").and_then(Value::as_str) {
-        let p = PathBuf::from(rel);
-        if p.is_absolute() {
-            p
-        } else if let Some(dir) = requested_dir {
-            dir.join(p)
-        } else {
-            p
-        }
-    } else {
-        bail!("missing output path: pass `--out <file.glb>` or set `\"out\"` in the spec JSON");
-    };
-    let label = out_path.to_string_lossy().into_owned();
-    let (_scene, report) = kerf_engine::analysis::synth::write_synth_glb(&spec, &out_path, &label)?;
-    println!("{}", serde_json::to_string(&report)?);
-    Ok(())
-}
-
 pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Result<()> {
     match &args.action {
         WorldAction::Bake { spec, out_atlas } => {
@@ -1028,49 +984,14 @@ pub(crate) fn run_catalog(args: &CatalogArgs) -> Result<()> {
         Some("transition") => Some("transition"),
         Some("generator") => Some("generator"),
         Some("prop" | "property") => Some("prop"),
-        Some("pose" | "poses") => Some("pose"),
         Some("macro" | "macros") => Some("macro"),
         Some(other) => {
-            bail!("unknown --kind `{other}`: expected effect, transition, generator, prop, pose, or macro")
+            bail!(
+                "unknown --kind `{other}`: expected effect, transition, generator, prop, or macro"
+            )
         }
     };
     let needle = args.query.as_deref().map(str::to_ascii_lowercase);
-
-    if kind_filter == Some("pose") {
-        let poses: Vec<&str> = kerf_engine::analysis::synth::KNOWN_HUMANOID_POSES
-            .iter()
-            .copied()
-            .filter(|p| needle.as_ref().is_none_or(|q| p.contains(q.as_str())))
-            .collect();
-        let mods: Vec<(&str, &str)> =
-            kerf_engine::analysis::synth_presets::EGOCENTRIC_MODIFIER_DOCS
-                .iter()
-                .copied()
-                .filter(|(k, d)| {
-                    needle.as_ref().is_none_or(|q| {
-                        k.contains(q.as_str()) || d.to_ascii_lowercase().contains(q)
-                    })
-                })
-                .collect();
-        if args.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "poses": poses,
-                    "blend_syntax": "pose=peace+bow:0.3 (Lie-algebra so(3) weighted blend)",
-                    "egocentric_modifiers": mods.iter().map(|(k, d)| json!({"name": k, "doc": d})).collect::<Vec<_>>(),
-                }))?
-            );
-        } else {
-            println!("Semantic poses ({}): {}", poses.len(), poses.join(", "));
-            println!("Lie-algebra blend syntax: pose=peace+bow:0.3");
-            println!("Egocentric modifiers (auto L/R mirror-symmetric):");
-            for (k, d) in mods {
-                println!("  {k:16} {d}");
-            }
-        }
-        return Ok(());
-    }
 
     if kind_filter == Some("macro") {
         let macros = [

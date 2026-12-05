@@ -1044,9 +1044,6 @@ pub fn render_program_with_cancellation<F>(
 where
     F: FnMut(f64),
 {
-    if let Some(dir) = opts.project_dir.as_deref() {
-        crate::analysis::synth::materialize_project_synth(project, dir)?;
-    }
     render_composited(project, sequence, range, opts, cancellation, on_progress)
 }
 
