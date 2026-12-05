@@ -208,6 +208,7 @@ impl Frame<'_> {
 
     /// Upload a boolean mask (`true` = unknown / inside `Ω`, `false` = known / Dirichlet boundary)
     /// into an RGBA32F GPU texture (`.r = 1.0` inside `Ω`, `0.0` outside).
+    #[cfg(test)]
     pub fn upload_bool_mask(&mut self, w: u32, h: u32, hole: &[bool]) -> Picture {
         let mut img = Image::new(w as usize, h as usize);
         for (px, &is_hole) in img.px.as_chunks_mut::<4>().0.iter_mut().zip(hole) {
@@ -355,6 +356,7 @@ impl Frame<'_> {
     /// Solve the 2-D discrete Poisson PDE `∇²u = rhs` inside `Ω` (`mask.r > 0.5`) with Dirichlet
     /// boundary `u|_{∂Ω ∪ Ω^c}` held strictly fixed (`0 LSB`) using `v_cycles` geometric
     /// Multigrid V-Cycles (`O(N)` work).
+    #[cfg(test)]
     pub fn solve_poisson_multigrid(
         &mut self,
         mut u: Picture,

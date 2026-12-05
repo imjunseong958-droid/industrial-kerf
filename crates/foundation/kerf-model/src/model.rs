@@ -42,10 +42,11 @@ pub struct Media {
     pub video: Option<VideoInfo>,
     pub audio: Option<AudioInfo>,
     pub reel: Option<String>,
-    /// The text file the media's file was made from, where another program
-    /// made it: a scene a renderer drew, or what a model was asked for. A
-    /// path as the media's own is, and a label as the reel is: Kerf reads
-    /// nothing from it.
+    /// The recipe file its steps were written in before the document held them
+    /// (`recipe="shots/open.kerfrecipe"`, named from the project's folder). Nothing
+    /// is made from it: `kerf carry`, or an agent's `edit` with `carry`, reads it
+    /// once to write those steps under the media's line, and takes `recipe=` off.
+    /// A media that names one has no `steps`: validation refuses the two together.
     pub recipe: Option<String>,
     /// How its file is made, where Kerf or a model makes it: the steps written
     /// under its line, in the order they run ([`crate::making`]). A media

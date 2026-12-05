@@ -1,0 +1,407 @@
+"""`kerf.glb`: the `.glb` writer and reader, checked through their public interface.
+
+Runs on a stdlib-only interpreter as well as one with NumPy:
+`python -m unittest discover -s python/tests -t python`.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import random
+import struct
+import tempfile
+import unittest
+import zlib
+from pathlib import Path
+from unittest import mock
+
+import kerf.glb as kg
+from kerf import GlbDocument, Material, Scene3D, read_glb
+
+
+def _f32(value: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def _png(seed: int, width: int = 3, height: int = 2) -> bytes:
+    """A real RGB PNG written with the standard library, different for every seed."""
+    rnd = random.Random(seed)
+    rows = b"".join(b"\x00" + bytes(rnd.randrange(256) for _ in range(width * 3)) for _ in range(height))
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    head = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+def _extras(rnd: random.Random, depth: int = 0):
+    """Random plain JSON, with keys in random order and of any script."""
+    roll = rnd.random()
+    if depth >= 3 or roll < 0.45:
+        return rnd.choice(
+            [None, True, False, rnd.randint(-(2**40), 2**40), rnd.uniform(-1e6, 1e6), 0.1, -0.0, "", "héllo ✓", "a\"b\\c"]
+        )
+    if roll < 0.7:
+        return [_extras(rnd, depth + 1) for _ in range(rnd.randint(0, 4))]
+    keys = rnd.sample(["kerf", "z", "a", "ключ", "k k", "10", "2", "Ä"], rnd.randint(0, 5))
+    return {key: _extras(rnd, depth + 1) for key in keys}
+
+
+def _rows(data) -> list:
+    """Accessor data as plain Python, whichever of NumPy or lists the reader returned."""
+    data = data.tolist() if hasattr(data, "tolist") else data
+    return [list(row) if isinstance(row, (list, tuple)) else row for row in data]
+
+
+def _random_scene(seed: int) -> tuple[Scene3D, dict]:
+    """A scene using every part of the writer, and what a reader must find in its file."""
+    rnd = random.Random(seed)
+    asset_extras = {"kerf": _extras(rnd), "other": _extras(rnd)} if rnd.random() < 0.8 else None
+    scene = Scene3D(f"scene {seed}", asset_extras=asset_extras)
+    want: dict = {"asset_extras": asset_extras, "meshes": [], "node_extras": {}, "material_extras": {}, "textures": {}}
+
+    def material() -> Material:
+        extras = None
+        if rnd.random() < 0.5:
+            png = _png(rnd.randrange(4))
+            extras = {"specularImage": {"index": scene.add_texture(png), "gain": rnd.random()}, "x": _extras(rnd)}
+            want["textures"][extras["specularImage"]["index"]] = png
+        texture = _png(10 + rnd.randrange(3)) if rnd.random() < 0.5 else None
+        return Material(
+            color=(rnd.random(), rnd.random(), rnd.random()),
+            roughness=rnd.uniform(0.1, 1.0),
+            metallic=rnd.random(),
+            texture=texture,
+            unlit=rnd.random() < 0.3,
+            extras=extras,
+        )
+
+    def geometry() -> tuple[list, list, list]:
+        n = rnd.randint(3, 40)
+        positions = [(rnd.uniform(-2, 2), rnd.uniform(-2, 2), rnd.uniform(-2, 2)) for _ in range(n)]
+        indices = [rnd.randrange(n) for _ in range(3 * rnd.randint(1, 30))]
+        uvs = [(rnd.random(), rnd.random()) for _ in range(n)]
+        return positions, indices, uvs
+
+    for i in range(rnd.randint(0, 3)):
+        positions, indices, uvs = geometry()
+        mat = material()
+        extras = {"kerf": _extras(rnd)} if rnd.random() < 0.6 else None
+        node = scene.mesh(
+            positions,
+            indices,
+            uvs=uvs if rnd.random() < 0.7 else None,
+            mat=mat,
+            pos=(rnd.uniform(-1, 1), 0.0, rnd.uniform(-1, 1)),
+            rot=(rnd.uniform(-90, 90), rnd.uniform(-90, 90), 0.0),
+            name=f"mesh_{i}",
+            extras=extras,
+            indices_u32=rnd.random() < 0.5,
+        )
+        want["meshes"].append((node, positions, indices))
+        want["node_extras"][node] = extras
+        want["material_extras"][scene._nodes[node]["mesh"]] = mat.extras
+    if rnd.random() < 0.6:
+        positions, indices, uvs = geometry()
+        joints_n = rnd.randint(1, 4)
+        weights = []
+        for _ in positions:
+            raw = [rnd.random() + 0.01 for _ in range(4)]
+            weights.append(tuple(v / sum(raw) for v in raw))
+        joint_extras = [{"kerf": {"handle": {"index": k, "anchor_world": [rnd.random()] * 3}}} for k in range(joints_n)]
+        mat = material()
+        node, joint_nodes = scene.skinned_mesh(
+            positions,
+            indices,
+            joints=[tuple(rnd.randrange(joints_n) for _ in range(4)) for _ in positions],
+            weights=weights,
+            joint_anchors=[(rnd.uniform(-1, 1), rnd.uniform(-1, 1), rnd.uniform(-1, 1)) for _ in range(joints_n)],
+            uvs=uvs,
+            mat=mat,
+            name="skinned",
+            joint_extras=joint_extras,
+            extras={"kerf": _extras(rnd)},
+        )
+        want["meshes"].append((node, positions, indices))
+        want["material_extras"][scene._nodes[node]["mesh"]] = mat.extras
+        for joint_node, extras in zip(joint_nodes, joint_extras):
+            want["node_extras"][joint_node] = extras
+        if rnd.random() < 0.7:
+            times = sorted(rnd.uniform(0, 2) for _ in range(rnd.randint(1, 4)))
+            scene.animate_node(
+                joint_nodes[0],
+                times,
+                translations=[(rnd.random(), rnd.random(), rnd.random()) for _ in times],
+                rotations_deg=[(rnd.uniform(-40, 40), 0.0, rnd.uniform(-40, 40)) for _ in times],
+                name="cage",
+            )
+    return scene, want
+
+
+def _canonical(value) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+class GlbRoundTrip(unittest.TestCase):
+    def test_a_written_file_reads_back_whole_and_rewrites_byte_for_byte(self):
+        """write -> read -> re-write is the identity on bytes, and the reader returns what was written."""
+        for seed in range(60):
+            with self.subTest(seed=seed):
+                scene, want = _random_scene(seed)
+                data = scene.to_glb_bytes()
+                doc = read_glb(data)
+                self.assertIsInstance(doc, GlbDocument)
+                self.assertEqual(doc.to_glb_bytes(), data)
+                self.assertEqual(read_glb(doc.to_glb_bytes()).to_glb_bytes(), data)
+                self.assertEqual(len(data) % 4, 0)
+                self.assertEqual(struct.unpack_from("<I", data, 8)[0], len(data))
+
+                self.assertEqual(_canonical(doc.asset_extras), _canonical(want["asset_extras"]))
+                for node, extras in want["node_extras"].items():
+                    self.assertEqual(_canonical(doc.node_extras(node)), _canonical(extras))
+                for mesh_index, extras in want["material_extras"].items():
+                    material = doc.json["meshes"][mesh_index]["primitives"][0]["material"]
+                    self.assertEqual(_canonical(doc.material_extras(material)), _canonical(extras))
+                for texture, png in want["textures"].items():
+                    self.assertEqual(doc.texture_image_bytes(texture), png)
+                for node, positions, indices in want["meshes"]:
+                    primitive = doc.json["meshes"][doc.json["nodes"][node]["mesh"]]["primitives"][0]
+                    got = _rows(doc.accessor(primitive["attributes"]["POSITION"]))
+                    self.assertEqual(got, [[_f32(v) for v in p] for p in positions])
+                    self.assertEqual(_rows(doc.accessor(primitive["indices"])), indices)
+
+    def test_a_file_reads_the_same_from_a_path_as_from_its_bytes(self):
+        scene, _ = _random_scene(7)
+        data = scene.to_glb_bytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = scene.save(Path(tmp) / "nested" / "scene.glb")
+            self.assertEqual(path.read_bytes(), data)
+            for source in (path, str(path), bytearray(data), memoryview(data)):
+                doc = read_glb(source)
+                self.assertEqual((doc.json, doc.bin), (read_glb(data).json, read_glb(data).bin))
+
+    def test_a_scene_without_geometry_is_a_file_of_json_alone(self):
+        """The world anchor's form: `asset.extras` and no node, mesh or buffer."""
+        data = Scene3D("world", asset_extras={"kerf": {"schema": "kerf.world.v2", "duration_s": 1.25}}).to_glb_bytes()
+        doc = read_glb(data)
+        self.assertEqual(doc.asset_extras, {"kerf": {"schema": "kerf.world.v2", "duration_s": 1.25}})
+        self.assertEqual(doc.bin, b"")
+        for absent in ("nodes", "meshes", "buffers", "bufferViews", "accessors"):
+            self.assertNotIn(absent, doc.json)
+        self.assertEqual(doc.to_glb_bytes(), data)
+
+
+class GlbDamage(unittest.TestCase):
+    """Bytes that are not a whole `.glb` are refused with `ValueError`, whatever is wrong with them."""
+
+    def _probe(self, blob: bytes, label: str) -> None:
+        """Read `blob` and use every helper of the result: only `ValueError` may come out."""
+        try:
+            try:
+                doc = read_glb(blob)
+            except ValueError:
+                return
+            calls = [lambda: doc.asset_extras, doc.to_glb_bytes]
+            for name, collection in (
+                ("node_extras", "nodes"),
+                ("material_extras", "materials"),
+                ("accessor", "accessors"),
+                ("image_bytes", "images"),
+                ("texture_image_bytes", "textures"),
+            ):
+                items = doc.json.get(collection)
+                count = len(items) if isinstance(items, list) else 0
+                for index in (-1, *range(count + 1)):
+                    calls.append(lambda name=name, index=index: getattr(doc, name)(index))
+            for call in calls:
+                try:
+                    call()
+                except ValueError:
+                    pass
+        except Exception as err:  # the property under test: nothing but ValueError escapes
+            self.fail(f"{label}: {type(err).__name__}: {err}")
+
+    def test_truncated_and_corrupted_bytes_raise_nothing_but_value_error(self):
+        for seed in (1, 2, 3, 5, 8, 13):
+            scene, _ = _random_scene(seed)
+            data = scene.to_glb_bytes()
+            rnd = random.Random(seed)
+            cuts = set(range(0, min(len(data), 64))) | {rnd.randrange(len(data)) for _ in range(150)}
+            for cut in sorted(cuts):
+                self._probe(data[:cut], f"seed {seed} cut at {cut}")
+                with self.assertRaises(ValueError, msg=f"seed {seed}: a file cut at {cut} of {len(data)} was read"):
+                    read_glb(data[:cut])
+            json_end = 20 + struct.unpack_from("<I", data, 12)[0]
+            for step in range(400):
+                blob = bytearray(data)
+                for _ in range(rnd.randint(1, 4)):
+                    # Half of the damage goes to the header and the JSON, where the structure is.
+                    at = rnd.randrange(json_end) if rnd.random() < 0.5 else rnd.randrange(len(blob))
+                    blob[at] = rnd.randrange(256)
+                self._probe(bytes(blob), f"seed {seed} flip {step}")
+            self._probe(data + b"\x00\x00\x00\x00", f"seed {seed} trailing bytes")
+
+    def test_json_that_is_not_gltf_raises_nothing_but_value_error(self):
+        """Well-formed containers whose JSON has wrong types, indices and sizes in it."""
+        junk = [None, True, -1, 0, 3, 2**40, 1.5, float("nan"), "x", [], [1], {}, {"bufferView": 0}, [None], [{}]]
+        for seed in (1, 2, 3, 5, 8, 13):
+            scene, _ = _random_scene(seed)
+            doc = read_glb(scene.to_glb_bytes())
+            rnd = random.Random(seed * 7919)
+            for step in range(500):
+                gltf = copy.deepcopy(doc.json)
+                for _ in range(rnd.randint(1, 3)):
+                    # Walk to a random place in the JSON and put junk there.
+                    holder, key = None, None
+                    here = gltf
+                    while isinstance(here, (dict, list)) and len(here) > 0:
+                        key = rnd.choice(sorted(here)) if isinstance(here, dict) else rnd.randrange(len(here))
+                        holder, here = here, here[key]
+                        if rnd.random() < 0.25:
+                            break
+                    if holder is None:
+                        continue
+                    if rnd.random() < 0.15:
+                        del holder[key]
+                    else:
+                        holder[key] = copy.deepcopy(rnd.choice(junk))
+                payload = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+                payload += b" " * (-len(payload) & 3)
+                body = doc.bin + b"\x00" * (-len(doc.bin) & 3)
+                blob = struct.pack("<II", len(payload), 0x4E4F534A) + payload
+                if body:
+                    blob += struct.pack("<II", len(body), 0x004E4942) + body
+                blob = struct.pack("<III", 0x46546C67, 2, 12 + len(blob)) + blob
+                self._probe(blob, f"seed {seed} json damage {step}")
+
+    def test_what_is_wrong_with_a_file_is_said(self):
+        data = Scene3D("s", asset_extras={"k": 1}).to_glb_bytes()
+        cases = {
+            "magic": b"XXXX" + data[4:],
+            "version 3": data[:4] + struct.pack("<I", 3) + data[8:],
+            "declares": data + b"\x00\x00\x00\x00",
+            "first chunk": data[:16] + struct.pack("<I", 0x004E4942) + data[20:],
+            "does not parse": data[:20] + b"]" + data[21:],
+        }
+        for expected, blob in cases.items():
+            with self.assertRaisesRegex(ValueError, expected):
+                read_glb(blob)
+
+
+class GlbExtras(unittest.TestCase):
+    def test_equal_extras_give_equal_bytes_whatever_their_key_order(self):
+        """Extras are written with sorted keys, so content addressing does not see dict order."""
+
+        def build(flip: bool) -> bytes:
+            def ordered(pairs: list) -> dict:
+                return dict(reversed(pairs) if flip else pairs)
+
+            scene = Scene3D("s", asset_extras=ordered([("kerf", ordered([("schema", "x"), ("kind", "y")])), ("a", 1)]))
+            mat = Material(color="#336699", extras=ordered([("specularImage", ordered([("index", 0), ("gain", 0.5)])), ("b", 2)]))
+            node = scene.mesh([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [0, 1, 2], mat=mat, extras=ordered([("p", 1), ("q", [1, 2])]))
+            scene.set_node_extras(node, ordered([("q", [1, 2]), ("p", 1), ("r", None)]))
+            return scene.to_glb_bytes()
+
+        self.assertEqual(build(False), build(True))
+        doc = read_glb(build(True))
+        self.assertEqual(list(doc.asset_extras), ["a", "kerf"])
+        self.assertEqual(list(doc.asset_extras["kerf"]), ["kind", "schema"])
+        self.assertEqual(doc.node_extras(0), {"p": 1, "q": [1, 2], "r": None})
+        self.assertEqual(doc.material_extras(0), {"b": 2, "specularImage": {"gain": 0.5, "index": 0}})
+
+    def test_numbers_in_extras_keep_every_digit(self):
+        """A float in extras is written in its shortest exact form: what is read is the same float."""
+        values = [0.1, 1 / 3, 0.123456789012, 31.4159265, 5e-324, 1.7976931348623157e308, -0.0, 2**53 + 1]
+        doc = read_glb(Scene3D("s", asset_extras={"v": values}).to_glb_bytes())
+        self.assertEqual([repr(v) for v in doc.asset_extras["v"]], [repr(v) for v in values])
+
+    def test_extras_that_are_not_json_are_refused(self):
+        for bad in (float("nan"), float("inf"), -float("inf")):
+            with self.assertRaises(ValueError):
+                Scene3D("s", asset_extras={"v": [1.0, bad]}).to_glb_bytes()
+            with self.assertRaises(ValueError):
+                Scene3D("s").mesh([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [0, 1, 2], extras={"v": bad})
+        with self.assertRaises(TypeError):
+            Scene3D("s", asset_extras={1: "integer key"}).to_glb_bytes()
+        with self.assertRaises(TypeError):
+            Scene3D("s", asset_extras={"v": object()}).to_glb_bytes()
+
+    def test_a_node_without_extras_has_none(self):
+        scene = Scene3D("s")
+        node = scene.mesh([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [0, 1, 2], extras={"gone": True})
+        scene.set_node_extras(node, None)
+        doc = read_glb(scene.to_glb_bytes())
+        self.assertIsNone(doc.node_extras(node))
+        self.assertIsNone(doc.asset_extras)
+        self.assertIsNone(doc.material_extras(0))
+
+
+class GlbAuxiliaryImages(unittest.TestCase):
+    def test_an_auxiliary_image_is_embedded_once_and_read_back_exactly(self):
+        """An image no standard slot points at lives in the file, named by a texture index in extras."""
+        base, spec = _png(1), _png(2)
+        scene = Scene3D("s")
+        first = scene.add_texture(spec)
+        self.assertEqual(scene.add_texture(spec), first)
+        mat = Material(texture=base, extras={"specularImage": {"index": first, "gain": 0.25}})
+        scene.mesh([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [0, 1, 2], uvs=[(0, 0), (1, 0), (0, 1)], mat=mat)
+        doc = read_glb(scene.to_glb_bytes())
+        self.assertEqual(len(doc.json["images"]), 2)
+        record = doc.material_extras(0)["specularImage"]
+        self.assertEqual(doc.texture_image_bytes(record["index"]), spec)
+        color = doc.json["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+        self.assertNotEqual(color, record["index"])
+        self.assertEqual(doc.texture_image_bytes(color), base)
+        with self.assertRaises(TypeError):
+            scene.add_texture("not bytes")
+
+
+@unittest.skipIf(kg.np is None, "NumPy is not installed: there is no fast path to compare with the stdlib one")
+class GlbNumpyAndStdlibAgree(unittest.TestCase):
+    def test_both_packers_write_the_same_bytes_and_read_the_same_values(self):
+        """The NumPy fast path is an optimisation only: every byte equals the stdlib path's."""
+        np = kg.np
+        for seed in range(25):
+            with self.subTest(seed=seed):
+                fast = _random_scene(seed)[0].to_glb_bytes()
+                with mock.patch.object(kg, "_FORCE_STDLIB", True):
+                    slow = _random_scene(seed)[0].to_glb_bytes()
+                self.assertEqual(fast, slow)
+                doc = read_glb(fast)
+                for index in range(len(doc.json.get("accessors", []))):
+                    quick = doc.accessor(index)
+                    with mock.patch.object(kg, "_FORCE_STDLIB", True):
+                        plain = doc.accessor(index)
+                    self.assertEqual(_rows(quick), _rows(plain))
+
+        rng = np.random.default_rng(3)
+        positions = rng.standard_normal((70000, 3))  # float64 in, more vertices than 16-bit indices reach
+        triangles = rng.integers(0, 70000, (500, 3)).astype(np.uint32)
+        uvs = rng.random((70000, 2)).astype(np.float32)
+        joints = rng.integers(0, 3, (70000, 4)).astype(np.uint16)
+        weights = rng.random((70000, 4)).astype(np.float32)
+
+        def build(as_lists: bool) -> bytes:
+            conv = (lambda a: a.tolist()) if as_lists else (lambda a: a)
+            scene = Scene3D("big")
+            scene.skinned_mesh(
+                conv(positions),
+                conv(triangles.reshape(-1)),
+                joints=conv(joints),
+                weights=conv(weights),
+                joint_anchors=[(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.0, 0.5, 0.0)],
+                uvs=conv(uvs),
+            )
+            return scene.to_glb_bytes()
+
+        from_arrays = build(False)
+        self.assertEqual(from_arrays, build(True))
+        with mock.patch.object(kg, "_FORCE_STDLIB", True):
+            self.assertEqual(from_arrays, build(True))
+            self.assertEqual(from_arrays, build(False))
+
+
+if __name__ == "__main__":
+    unittest.main()

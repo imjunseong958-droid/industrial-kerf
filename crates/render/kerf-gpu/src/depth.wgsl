@@ -286,7 +286,7 @@ fn mesh_ray_hit(m: u32, start: vec3<f32>, way: vec3<f32>, reach: f32) -> bool {
 }
 
 // `Scene::gets_through`. Supports intra-GLB mesh self-shadowing via slope-scaled normal offset
-// (`at_self = at + n * self_bias`) so multi-object Python/Synth `.glb` worlds cast shadows cleanly
+// (`at_self = at + n * self_bias`) so multi-object Python-authored `.glb` worlds cast shadows cleanly
 // onto their own floors and limbs without self-intersection acne.
 fn gets_through(
     at: vec3<f32>,

@@ -86,70 +86,6 @@ impl AdjointCamera {
         self.width as f64 / self.height.max(1) as f64
     }
 
-    pub fn fov_deg(&self) -> f64 {
-        (0.5 * (self.height as f64) / self.focal_px.max(1e-6))
-            .atan()
-            .to_degrees()
-            * 2.0
-    }
-
-    /// General-camera gauge-invariant placement `(x, y, z, scale)` from a normalized 2D bbox
-    /// `[x0, y0, x1, y1]` onto the horizontal ground plane `y_world = ground_y`.
-    /// Places subjects cleanly inside the frustum of any resting, panned, tilted, or translated 3D camera.
-    pub fn gauge_place_from_bbox(
-        &self,
-        bbox: [f64; 4],
-        ground_y: f64,
-        clip_height: f64,
-    ) -> Result<(f64, f64, f64, f64)> {
-        let [x0, y0, x1, y1] = bbox;
-        if !(x1 > x0 && y1 > y0 && (0.0..=1.0).contains(&x0) && (0.0..=1.0).contains(&y1)) {
-            return Err(EngineError::msg(
-                "gauge placement `box` must be [x0, y0, x1, y1] with 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1",
-            ));
-        }
-        let aspect = self.aspect();
-        let f_norm = self.focal_px / self.height.max(1) as f64;
-        let ray_dir = |u_norm: f64, v_norm: f64| -> [f64; 3] {
-            let rx = (u_norm - 0.5) * self.width as f64 / self.focal_px;
-            let ry = (v_norm - 0.5) * self.height as f64 / self.focal_px;
-            [
-                self.forward[0] + rx * self.right[0] + ry * self.down[0],
-                self.forward[1] + rx * self.right[1] + ry * self.down[1],
-                self.forward[2] + rx * self.right[2] + ry * self.down[2],
-            ]
-        };
-        let u_mid = 0.5 * (x0 + x1);
-        let dir_bot = ray_dir(u_mid, y1);
-        let dir_top = ray_dir(u_mid, y0);
-        let dy_world = ground_y - self.eye[1];
-        let dist = if dir_bot[1] > 0.02 && dy_world > 0.02 {
-            (dy_world / dir_bot[1]).clamp(0.35 * f_norm, 25.0 * f_norm)
-        } else {
-            // High-angle / upper-frame fallback when bottom ray sits at or above camera horizon:
-            // anchor projective depth from visible box height rather than blowing up to z -> inf.
-            let box_h = (y1 - y0).max(0.08);
-            (1.6 / box_h).clamp(0.8, 10.0) * f_norm
-        };
-        let p_bot = [
-            self.eye[0] + dist * dir_bot[0],
-            self.eye[1] + dist * dir_bot[1],
-            self.eye[2] + dist * dir_bot[2],
-        ];
-        let p_top = [
-            self.eye[0] + dist * dir_top[0],
-            self.eye[1] + dist * dir_top[1],
-            self.eye[2] + dist * dir_top[2],
-        ];
-        let world_h = (p_bot[1] - p_top[1]).abs().clamp(0.05, 20.0);
-        let center_y = p_bot[1] - 0.5 * world_h;
-        let x = p_bot[0] / aspect.max(1e-6);
-        let y = center_y;
-        let z = p_bot[2];
-        let scale = (world_h / clip_height.max(0.05)).clamp(0.05, 20.0);
-        Ok((x, y, z, scale))
-    }
-
     /// Project out the $\mathrm{Sim}(3)$ projective viewing-ray scale-depth nullspace generator
     /// `[r_x / aspect, r_y, r_z, scale]` (where `r = p - eye`) from `grad[0..4]` so scale and
     /// depth along the camera ray cannot co-drift under ANY camera orientation or position.
@@ -682,7 +618,7 @@ impl LocalMesh {
     }
 
     /// Spatial quantized vertex-clustering proxy LOD (Rossignac-Borrel) for fast silhouette
-    /// Reynolds-Transport fitting: reduces high-polygon SDF meshes (`> max_tris`, e.g. 8k-38k
+    /// Reynolds-Transport fitting: reduces high-polygon meshes (`> max_tris`, e.g. 8k-38k
     /// triangles) to `<= max_tris` silhouette-preserving triangles in ~1 ms while leaving compact
     /// meshes (`<= max_tris`) untouched.
     pub fn decimate_for_fit(&self, max_tris: usize) -> Self {
@@ -983,7 +919,7 @@ pub fn eval_reynolds_adjoint(
     // 3. Exact Discrete-Divergence / Reynolds-Transport Pixel-Boundary Integrator.
     //    Every outer crack between a foreground pixel `p` (`tbuf[p] = ti`) and an adjacent
     //    4-neighbor background pixel `q = p + n` is visited strictly once (zero double-counting
-    //    and zero dropped sub-pixel grazing triangles on fine curved capsules/SDFs). At each
+    //    and zero dropped sub-pixel grazing triangles on fine curved capsules). At each
     //    boundary pixel we reconstruct the exact perspective-correct surface point on winning
     //    triangle `ti` and accumulate `dE/dtheta = (1/WH) * sum phi((p+q)/2) * (dp/dtheta . n)`.
     let mut grad = vec![0.0; n_params];
@@ -1320,7 +1256,7 @@ fn fit_rigid_adjoint_inner(
     use rayon::prelude::*;
 
     // Build silhouette-preserving spatial-clustered proxy LOD (<= 1,800 tris) once so high-poly
-    // Smooth-CSG SDF meshes (8k-38k tris) fit 5x-20x faster with <0.003 IoU difference.
+    // Dense meshes (8k-38k tris) fit 5x-20x faster with <0.003 IoU difference.
     // Skip decimation if an interior anchor already references `mesh`'s vertex indices.
     let lod_holder = (mesh.triangles.len() > 1_800 && anchor.interior.is_none())
         .then(|| mesh.decimate_for_fit(1_800));
@@ -2143,49 +2079,22 @@ pub fn local_mesh_from_gltf_tris(
         .iter()
         .map(|p| [f64::from(p[0]), -f64::from(p[1]), -f64::from(p[2])])
         .collect();
-    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for p in &raw {
-        for ax in 0..3 {
-            lo[ax] = lo[ax].min(p[ax]);
-            hi[ax] = hi[ax].max(p[ax]);
-        }
-    }
-    let mid = [
-        0.5 * (lo[0] + hi[0]),
-        0.5 * (lo[1] + hi[1]),
-        0.5 * (lo[2] + hi[2]),
-    ];
-    let size = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
-    let tall = if size[1] > 1e-12 {
-        size[1]
-    } else {
-        size[0].max(size[2]).max(1e-12)
-    };
-    let points: Vec<[f64; 3]> = raw
-        .into_iter()
-        .map(|p| {
-            [
-                (p[0] - mid[0]) / tall,
-                (p[1] - mid[1]) / tall,
-                (p[2] - mid[2]) / tall,
-            ]
-        })
-        .collect();
-    Ok(LocalMesh {
-        vertex_joint: vec![0; points.len()],
-        points,
-        triangles: indices.to_vec(),
-    })
+    LocalMesh::from_kerf_tris(&raw, indices)
 }
 
 /// Compute the normalized `[x0, y0, x1, y1]` bounding box of a binary mask (`None` if empty).
 pub fn mask_bbox_norm(mask: &BinaryMask) -> Option<[f64; 4]> {
+    fg_bbox_norm(&mask.fg, mask.width, mask.height)
+}
+
+/// [`mask_bbox_norm`] of a row-major `width * height` foreground slice.
+pub(crate) fn fg_bbox_norm(fg: &[bool], width: usize, height: usize) -> Option<[f64; 4]> {
     let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
     let mut any = false;
-    for y in 0..mask.height {
-        let row = y * mask.width;
-        for x in 0..mask.width {
-            if mask.fg[row + x] {
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            if fg[row + x] {
                 any = true;
                 x0 = x0.min(x);
                 y0 = y0.min(y);
@@ -2194,14 +2103,14 @@ pub fn mask_bbox_norm(mask: &BinaryMask) -> Option<[f64; 4]> {
             }
         }
     }
-    if !any || mask.width == 0 || mask.height == 0 {
+    if !any || width == 0 || height == 0 {
         return None;
     }
     Some([
-        x0 as f64 / mask.width as f64,
-        y0 as f64 / mask.height as f64,
-        (x1 + 1) as f64 / mask.width as f64,
-        (y1 + 1) as f64 / mask.height as f64,
+        x0 as f64 / width as f64,
+        y0 as f64 / height as f64,
+        (x1 + 1) as f64 / width as f64,
+        (y1 + 1) as f64 / height as f64,
     ])
 }
 
@@ -2233,70 +2142,6 @@ fn sequence_camera_and_size(
         .unwrap_or(40.0);
     let cam = AdjointCamera::resting(fit_w as usize, fit_h as usize, fov);
     Ok((cam, fit_w, fit_h, fps))
-}
-
-/// Parameters for project-level Reynolds-Transport 7-DoF rigid fitting of an existing clip.
-pub struct ClipRigidFitSpec<'a> {
-    pub clip_id: &'a str,
-    pub matte_path: &'a Path,
-    pub at: kerf_model::Time,
-    pub allow_tilt_roll: bool,
-    pub iterations: usize,
-}
-
-/// Fit an existing `gen=mesh@1` clip (procedural `.glb` or built-in primitive) in `project`
-/// against a matte video/image using Reynolds-Transport 7-DoF boundary-integral adjoints.
-pub fn fit_clip_rigid_adjoint_video(
-    project: &kerf_model::Project,
-    sequence: Option<&str>,
-    spec: &ClipRigidFitSpec<'_>,
-) -> Result<AdjointRigidResult> {
-    let seq = crate::program::program_sequence(project, sequence)?;
-    let clip = seq
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .find(|c| c.id.as_str() == spec.clip_id)
-        .ok_or_else(|| {
-            EngineError::msg(format!(
-                "clip `{}` not found in sequence `{}`",
-                spec.clip_id, seq.id
-            ))
-        })?;
-    let (cam, fw, fh, fps) = sequence_camera_and_size(project, sequence, spec.at)?;
-    let mask = load_matte_mask_at(spec.matte_path, fw, fh, fps, spec.at.seconds())?;
-    let target = TargetSdf::from_mask(&mask);
-
-    let t = clip.time_at(spec.at);
-    let prop_num = |name: &str, default: f64| {
-        clip.props
-            .get(name)
-            .and_then(|p| p.value_at(t).as_number())
-            .unwrap_or(default)
-    };
-    let (clip_height, local_mesh) = load_clip_local_mesh(clip, t)?;
-
-    let init = RigidPose7 {
-        x: prop_num("x", 0.0),
-        y: prop_num("y", 0.0),
-        z: prop_num("z", 1.5),
-        scale: prop_num("scale", 1.0).max(0.05),
-        rotate_x: prop_num("rotate_x", 0.0),
-        rotate_y: prop_num("rotate_y", 0.0),
-        rotation: prop_num("rotation", 0.0),
-    };
-    Ok(fit_rigid_adjoint(
-        &local_mesh,
-        &cam,
-        &target,
-        &RigidFitOptions {
-            clip_id: spec.clip_id,
-            clip_height,
-            init,
-            iterations: spec.iterations,
-            allow_tilt_roll: spec.allow_tilt_roll,
-        },
-    ))
 }
 
 // ---------------------------------------------------------------------------

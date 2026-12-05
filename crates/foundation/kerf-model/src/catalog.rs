@@ -1817,7 +1817,6 @@ pub fn suggest_param<'a>(
             &["alpha", "opacity"],
             &["size", "scale", "height", "width"],
             &["target", "look", "aim", "focus"],
-            &["pose", "preset", "stance", "posture"],
             &["frame", "framing", "shot"],
         ];
         GROUPS

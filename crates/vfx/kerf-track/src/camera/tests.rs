@@ -751,11 +751,12 @@ fn angles_of_and_turn_of_are_stable_at_gimbal_lock() {
 }
 
 #[test]
-fn simplified_geodesic_beats_linear_euler_simplified_on_curved_3d_arc() {
+fn simplified_geodesic_within_keeps_a_drawn_camera_within_tolerance_and_a_screw_to_its_ends() {
     use kerf_geom::lie::{Se3, Twist};
 
     let aspect = W / H;
     let frames = 60usize;
+    let tolerance = 0.5;
 
     // 1. Curved 3D overhead crane/orbit arc with simultaneous 3D translation, sweeping pan,
     //    steep crane tilt (~75° where linear Euler interpolation suffers strong pan/roll coupling),
@@ -801,9 +802,9 @@ fn simplified_geodesic_beats_linear_euler_simplified_on_curved_3d_arc() {
         });
     }
 
-    // Populate 3D points visible to the arc so legacy `simplified` exercises its real path.
+    // Points the arc looks at, few enough that every one of them is watched.
     let mut draws = Draws::new(77);
-    let points: Vec<SolvedPoint> = (0..120)
+    let points: Vec<SolvedPoint> = (0..48)
         .map(|_| SolvedPoint {
             x: (draws.part() * 1.4) / aspect,
             y: 0.35 + draws.part() * 1.1,
@@ -829,130 +830,122 @@ fn simplified_geodesic_beats_linear_euler_simplified_on_curved_3d_arc() {
         ended_at: None,
     };
 
-    let true_poses: Vec<Se3> = cameras
-        .iter()
-        .map(|c| Se3::from_lens(&camera_to_lens(c), (aspect, 1.0)))
-        .collect();
-
-    let budget = 10usize;
-    let geo = shot.simplified_geodesic(budget, aspect);
-    assert_eq!(geo.cameras.len(), budget);
-    assert_eq!(geo.cameras.first().unwrap().frame, 0);
-    assert_eq!(geo.cameras.last().unwrap().frame, frames - 1);
-
-    // Measure max SE(3) pose error when reconstructing every frame via Se3::interpolate on `geo`.
-    let eval_geodesic = |keys: &[SolvedCamera]| -> (f64, f64) {
-        let key_poses: Vec<Se3> = keys
-            .iter()
-            .map(|c| Se3::from_lens(&camera_to_lens(c), (aspect, 1.0)))
-            .collect();
-        let (mut max_trans, mut max_ang) = (0.0f64, 0.0f64);
-        for (idx, truth) in true_poses.iter().enumerate() {
-            let pos = keys.partition_point(|k| k.frame <= idx);
-            let seg = pos.saturating_sub(1).min(keys.len() - 2);
-            let (f0, f1) = (keys[seg].frame, keys[seg + 1].frame);
-            let t = (idx - f0) as f64 / (f1 - f0).max(1) as f64;
-            let interp = key_poses[seg].interpolate(&key_poses[seg + 1], t);
-            max_trans = max_trans.max(length(minus(truth.trans, interp.trans)));
-            max_ang = max_ang.max(length((truth.rot.inverse() * interp.rot).log()).to_degrees());
-        }
-        (max_trans, max_ang)
-    };
-
-    // Match legacy `simplified` to the same (or slightly larger) keyframe budget via tolerance search,
-    // then measure its linear-Euler reconstruction error in SE(3).
-    let mut lo = 0.01f64;
-    let mut hi = 400.0f64;
-    for _ in 0..40 {
-        let mid = 0.5 * (lo + hi);
-        if shot.simplified(mid).len() > budget {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    let lin_idx = shot.simplified(hi);
-    assert!(lin_idx.len() <= budget && lin_idx.len() >= 2);
-    let lin_keys: Vec<SolvedCamera> = lin_idx.iter().map(|&i| cameras[i]).collect();
-
-    let eval_linear_euler = |keys: &[SolvedCamera]| -> (f64, f64) {
-        let (mut max_trans, mut max_ang) = (0.0f64, 0.0f64);
-        for (idx, truth) in true_poses.iter().enumerate() {
-            let pos = keys.partition_point(|k| k.frame <= idx);
-            let seg = pos.saturating_sub(1).min(keys.len() - 2);
-            let (a, b) = (&keys[seg], &keys[seg + 1]);
-            let t = (idx - a.frame) as f64 / (b.frame - a.frame).max(1) as f64;
-            let mix = |p: f64, q: f64| p + (q - p) * t;
-            let interp_cam = SolvedCamera {
-                frame: idx,
-                x: mix(a.x, b.x),
-                y: mix(a.y, b.y),
-                z: mix(a.z, b.z),
-                pan: mix(a.pan, b.pan),
-                tilt: mix(a.tilt, b.tilt),
-                roll: mix(a.roll, b.roll),
-                fov: mix(a.fov, b.fov),
-            };
-            let interp = Se3::from_lens(&camera_to_lens(&interp_cam), (aspect, 1.0));
-            max_trans = max_trans.max(length(minus(truth.trans, interp.trans)));
-            max_ang = max_ang.max(length((truth.rot.inverse() * interp.rot).log()).to_degrees());
-        }
-        (max_trans, max_ang)
-    };
-
-    let (geo_trans, geo_ang) = eval_geodesic(&geo.cameras);
-    let (lin_trans, lin_ang) = eval_linear_euler(&lin_keys);
-    eprintln!(
-        "curved 3D arc (budget={budget}): geodesic ({} keys) max_trans={geo_trans:.5} fh, max_ang={geo_ang:.4} deg | linear Euler ({} keys) max_trans={lin_trans:.5} fh, max_ang={lin_ang:.4} deg",
-        geo.cameras.len(),
-        lin_keys.len()
-    );
-    assert!(
-        geo_ang < lin_ang && geo_trans < lin_trans,
-        "expected geodesic simplification to beat linear Euler: geo=({geo_trans:.5}, {geo_ang:.4}) vs lin=({lin_trans:.5}, {lin_ang:.4})"
-    );
-
-    // 2. Exact SE(3) screw motion with zero 3D points: `simplified_geodesic` collapses to exactly
-    //    2 keyframes with machine-precision pose error (whereas linear Euler diverges sharply).
-    let start_pose = Se3::new(
-        Quat::from_euler_yxz_deg(20.0, -35.0, 10.0),
-        [-0.6, -0.2, -1.2],
-    );
-    let twist = Twist::new([0.45, 0.9, -0.55], [0.8, 0.35, 0.5]);
-    let screw_cams: Vec<SolvedCamera> = (0..40)
-        .map(|i| {
-            let u = i as f64 / 39.0;
-            let p = start_pose.compose(&Se3::exp(twist.scale(u)));
-            let lens = p.to_lens((aspect, 1.0), REST_FOV);
-            SolvedCamera {
-                frame: i,
+    // How far a point strays at worst, over every solved frame, once only the kept cameras are
+    // written and the rest drawn between them as the compositor draws a camera with
+    // `geodesic=true`: on the shortest way in SE(3), in pixels of the frame, its lens mixed.
+    let strays = |shot: &SolvedShot, kept: &[usize]| -> f64 {
+        let mut worst = 0.0f64;
+        for (index, truth) in shot.cameras.iter().enumerate() {
+            let next = kept
+                .partition_point(|k| *k <= index)
+                .clamp(1, kept.len() - 1);
+            let (a, b) = (&shot.cameras[kept[next - 1]], &shot.cameras[kept[next]]);
+            let t = (truth.frame - a.frame) as f64 / (b.frame - a.frame) as f64;
+            let fov = a.fov + (b.fov - a.fov) * t;
+            let lens = Se3::from_lens(&camera_to_lens(a), (W, H))
+                .interpolate(&Se3::from_lens(&camera_to_lens(b), (W, H)), t)
+                .to_lens((W, H), fov);
+            let drawn = SolvedCamera {
+                frame: truth.frame,
                 x: lens.at[0],
                 y: lens.at[1],
                 z: lens.at[2],
                 pan: lens.pan,
                 tilt: lens.tilt,
                 roll: lens.roll,
-                fov: REST_FOV,
+                fov,
+            };
+            for point in &shot.points {
+                if let (Some(there), Some(here)) =
+                    (shot.shows_at(truth, point), shot.shows_at(&drawn, point))
+                {
+                    worst = worst.max((there[0] - here[0]).hypot(there[1] - here[1]));
+                }
+            }
+        }
+        worst
+    };
+
+    let kept = shot.simplified_geodesic_within(tolerance, aspect);
+    assert_eq!((kept[0], kept[kept.len() - 1]), (0, frames - 1));
+    let off = strays(&shot, &kept);
+    eprintln!(
+        "curved 3D arc: {} of {frames} cameras kept, drawn at worst {off:.3} pixels off",
+        kept.len()
+    );
+    assert!(
+        kept.len() < frames,
+        "nothing was thinned: {} of {frames} cameras kept",
+        kept.len()
+    );
+    assert!(
+        off <= tolerance + 1e-6,
+        "{} kept cameras are drawn {off} pixels off, past {tolerance}",
+        kept.len()
+    );
+
+    // 2. One twist all the way is exactly the way a camera is drawn between two keyframes, so its
+    //    ends say all of it, though every one of its numbers bends on the way.
+    let start_pose = Se3::new(
+        Quat::from_euler_yxz_deg(20.0, -35.0, 10.0),
+        [-0.6, -0.2, -1.2],
+    );
+    let twist = Twist::new([0.45, 0.9, -0.55], [0.8, 0.35, 0.5]);
+    let screw_poses: Vec<Se3> = (0..40)
+        .map(|i| start_pose.compose(&Se3::exp(twist.scale(i as f64 / 39.0))))
+        .collect();
+    let mut screw_cams: Vec<SolvedCamera> = Vec::with_capacity(screw_poses.len());
+    for (i, pose) in screw_poses.iter().enumerate() {
+        let lens = pose.to_lens((aspect, 1.0), REST_FOV);
+        let (pan, roll) = match screw_cams.last() {
+            Some(prev) => (
+                nearest_turn(lens.pan, prev.pan),
+                nearest_turn(lens.roll, prev.roll),
+            ),
+            None => (lens.pan, lens.roll),
+        };
+        screw_cams.push(SolvedCamera {
+            frame: i,
+            x: lens.at[0],
+            y: lens.at[1],
+            z: lens.at[2],
+            pan,
+            tilt: lens.tilt,
+            roll,
+            fov: REST_FOV,
+        });
+    }
+    // Points in front of the cameras along the way.
+    let half = (REST_FOV.to_radians() / 2.0).tan();
+    let screw_points: Vec<SolvedPoint> = (0..48)
+        .map(|k| {
+            let depth = 1.5 + 4.0 * draws.part().abs();
+            let at = screw_poses[(k * screw_poses.len()) / 48].apply_point([
+                draws.part() * 1.8 * half * aspect * depth,
+                draws.part() * 1.8 * half * depth,
+                depth,
+            ]);
+            SolvedPoint {
+                x: at[0] / aspect,
+                y: at[1],
+                z: at[2],
+                frame: 0,
+                seen_at: [0.5, 0.5],
+                last_frame: screw_poses.len() - 1,
             }
         })
         .collect();
     let screw_shot = SolvedShot {
         cameras: screw_cams,
-        points: Vec::new(),
+        points: screw_points,
+        zooms: false,
         ..shot.clone()
     };
-    let screw_geo = screw_shot.simplified_geodesic(12, aspect);
     assert_eq!(
-        screw_geo.cameras.len(),
-        2,
-        "exact SE(3) geodesic screw motion must collapse to 2 keyframes"
+        screw_shot.simplified_geodesic_within(tolerance, aspect),
+        vec![0, 39],
+        "one twist is told by its two ends"
     );
-
-    // 3. Edge cases on `max_frames`.
-    assert!(shot.simplified_geodesic(0, aspect).cameras.is_empty());
-    assert_eq!(shot.simplified_geodesic(1, aspect).cameras.len(), 1);
-    assert_eq!(shot.simplified_geodesic(2, aspect).cameras.len(), 2);
-    assert_eq!(shot.simplified_geodesic(100, aspect).cameras.len(), frames);
 }
 
 #[test]

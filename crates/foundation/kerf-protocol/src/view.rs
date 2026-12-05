@@ -137,7 +137,7 @@ pub struct ViewSource {
     pub channels: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sample_rate: Option<u32>,
-    /// The text file another program made its file from.
+    /// The recipe file its steps were written in before the document held them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recipe: Option<String>,
     /// How many steps the document has under it: a media those make. Absent

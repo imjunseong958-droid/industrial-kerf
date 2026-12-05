@@ -190,6 +190,7 @@ impl LowRankPsf {
     /// Decompose a row-major `width × height` 2D PSF kernel into its optimal rank-`k` (`1..=3`)
     /// separable SVD representation using exact symmetric Jacobi eigendecomposition of `K^T K`
     /// (or `K K^T` when `height < width`), followed by exact DC energy normalization.
+    #[cfg(test)]
     pub fn decompose(kernel: &[f32], width: usize, height: usize, rank: usize) -> Option<Self> {
         if width == 0 || height == 0 || kernel.len() != width * height {
             return None;
@@ -336,6 +337,7 @@ impl LowRankPsf {
     }
 
     /// Exact DC sum of the reconstructed 2D PSF (`Σ_{x,y} K_hat(x, y)`).
+    #[cfg(test)]
     pub fn dc_sum(&self) -> f32 {
         self.components
             .iter()
@@ -346,6 +348,7 @@ impl LowRankPsf {
 
 /// Classical cyclic Jacobi eigendecomposition for a symmetric `n × n` matrix `a` (row-major).
 /// Returns `(eigenvalues, eigenvectors)` where column `j` of `eigenvectors` is eigenvector `j`.
+#[cfg(test)]
 fn jacobi_symmetric_eigen(a: &mut [f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     let mut v = vec![0.0f64; n * n];
     for i in 0..n {
@@ -409,6 +412,7 @@ fn jacobi_symmetric_eigen(a: &mut [f64], n: usize) -> (Vec<f64>, Vec<f64>) {
 
 /// Generate a normalized 2D rotated anamorphic elliptical bokeh PSF with optional bright aperture
 /// ring (`edge_ring ∈ [0, 1]`). Returns `(row_major_weights, width, height)`.
+#[cfg(test)]
 pub fn anamorphic_bokeh_psf(
     radius_x: f32,
     radius_y: f32,
@@ -453,6 +457,7 @@ pub fn anamorphic_bokeh_psf(
 
 /// Generate a normalized 2D regular polygonal aperture bokeh PSF (e.g. `blades = 6` hexagonal or
 /// `blades = 8` octagonal cinema iris).
+#[cfg(test)]
 pub fn polygonal_bokeh_psf(radius: f32, blades: usize, angle_rad: f32) -> (Vec<f32>, usize, usize) {
     let r = radius.max(1.0);
     let n = blades.max(3) as f32;
@@ -926,6 +931,7 @@ where
 }
 
 /// CPU reference matching [`Frame::dual_kawase_blur`] tap-for-tap.
+#[cfg(test)]
 pub fn dual_kawase_blur_cpu(img: &Image, sigma: f32, repeat_edge: bool) -> Image {
     let (levels, delta) = kawase_schedule(sigma, img.w as u32, img.h as u32);
     if levels == 0 {
@@ -999,6 +1005,7 @@ pub fn dual_kawase_blur_cpu(img: &Image, sigma: f32, repeat_edge: bool) -> Image
 }
 
 /// CPU reference matching [`Frame::convolve_low_rank_psf`].
+#[cfg(test)]
 pub fn convolve_low_rank_psf_cpu(img: &Image, psf: &LowRankPsf, repeat_edge: bool) -> Image {
     let (w, h) = (img.w, img.h);
     let mut out = Image::new(w, h);
@@ -1043,6 +1050,7 @@ pub fn convolve_low_rank_psf_cpu(img: &Image, psf: &LowRankPsf, repeat_edge: boo
 }
 
 /// Direct dense 2D PSF convolution on CPU (ground truth for validating SVD low-rank fidelity).
+#[cfg(test)]
 pub fn convolve_2d_psf_cpu(
     img: &Image,
     kernel: &[f32],

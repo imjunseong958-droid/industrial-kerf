@@ -1,8 +1,9 @@
 """SolarRenderer-compatible proxy-to-video renderer adapter.
 
-Consumes a 3D proxy clay guide (`guide`), optional auxiliary passes (`guide_depth`,
-`guide_normals`, `guide_trust`), Frame-0 appearance anchor (`first`), and submodularly selected
-multi-view references (`ref`), plus text prompt, and forwards the request to either:
+Consumes a 3D proxy clay guide (`guide`), the optional auxiliary passes `SPEC["reads"]` names
+(`guide_depth`, `guide_normals`, `guide_trust`, ...), Frame-0 appearance anchor (`first`), and
+submodularly selected multi-view references (`ref`), plus text prompt, and forwards the request
+to either:
 - `KERF_GEN_SOLAR_ENDPOINT`: HTTP JSON endpoint returning raw MP4 bytes (or `{"output_path": ...}`),
 - `KERF_GEN_SOLAR_CMD`: local executable invoked as `<cmd> <request.json> <out.mp4>`.
 """

@@ -85,6 +85,57 @@ impl Homography {
         }
         Self(out)
     }
+
+    /// `first` and then this, as one map whose last number is 1: how a chain of them is kept,
+    /// so that its numbers neither grow nor fade along it. Left as it comes where that number
+    /// is nothing.
+    pub fn after(&self, first: &Self) -> Self {
+        let Self(mut out) = self.then(first);
+        let scale = if out[2][2].abs() > 1e-12 {
+            1.0 / out[2][2]
+        } else {
+            1.0
+        };
+        for row in &mut out {
+            for value in row {
+                *value *= scale;
+            }
+        }
+        Self(out)
+    }
+}
+
+/// Whether `h` could be how the background of a frame `wide` by `tall` moves in a shot: it
+/// keeps the frame the way round it was, folds none of it over the horizon, moves no corner
+/// farther than `max_shift`, and leaves it between a quarter and four times its area.
+pub fn is_plausible_homography(h: &Homography, wide: f64, tall: f64, max_shift: f64) -> bool {
+    let m = &h.0;
+    let d = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    if !d.is_finite() || d <= 1e-4 || d > 1e4 {
+        return false;
+    }
+    let corners = [[0.0, 0.0], [wide, 0.0], [wide, tall], [0.0, tall]];
+    let mut mapped = [[0.0; 2]; 4];
+    for (i, &[x, y]) in corners.iter().enumerate() {
+        let denom = m[2][0] * x + m[2][1] * y + m[2][2];
+        if !denom.is_finite() || denom <= 0.15 {
+            return false;
+        }
+        let q = h.apply([x, y]);
+        if !q[0].is_finite() || !q[1].is_finite() || (q[0] - x).hypot(q[1] - y) > max_shift {
+            return false;
+        }
+        mapped[i] = q;
+    }
+    let area = 0.5
+        * ((mapped[1][0] - mapped[0][0]) * (mapped[2][1] - mapped[0][1])
+            - (mapped[1][1] - mapped[0][1]) * (mapped[2][0] - mapped[0][0])
+            + (mapped[2][0] - mapped[0][0]) * (mapped[3][1] - mapped[0][1])
+            - (mapped[2][1] - mapped[0][1]) * (mapped[3][0] - mapped[0][0]));
+    let frame = wide * tall;
+    area > 0.25 * frame && area < 4.0 * frame
 }
 
 fn centroid(points: &[[f64; 2]]) -> [f64; 2] {

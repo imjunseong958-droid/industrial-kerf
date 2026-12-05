@@ -9,6 +9,11 @@ Generates compact, valid binary `.glb` assets directly from standard Python with
 - Hierarchical node groups and glTF keyframe animations.
 - Fast procedural PBR textures (`tex_wood`, `tex_concrete`, `tex_checker`, `tex_stripes`,
   `tex_water`, `tex_gradient`, `tex_image`) via `numpy` + `PIL`.
+- glTF 2.0 `extras` on the asset, nodes and materials, plus auxiliary embedded images
+  (`Scene3D.add_texture`), and `read_glb` to read all of it back.
+
+The writer is a pure function of what the scene was given: no timestamps, a fixed JSON key
+order, and the same bytes whether NumPy is installed (fast `tobytes()` packing) or not.
 """
 
 from __future__ import annotations
@@ -19,7 +24,7 @@ import io
 import json
 import math
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -35,6 +40,45 @@ except ImportError:  # pragma: no cover
 
 
 Vec3 = tuple[float, float, float]
+
+# Tests set this to run the stdlib packers on a machine that has NumPy, to compare the bytes.
+_FORCE_STDLIB = False
+
+
+def _np():
+    """NumPy for the optional fast paths, or None when it is absent (or switched off by a test)."""
+    return None if _FORCE_STDLIB else np
+
+
+def _plain(values):
+    """An array handed to the stdlib packers, as nested lists (exact for f32 and integers)."""
+    if values is not None and _np() is None and hasattr(values, "tolist"):
+        return values.tolist()
+    return values
+
+
+def _canonical_extras(value, where: str):
+    """A plain-JSON copy of `value` with object keys sorted, so equal extras give equal bytes."""
+    if isinstance(value, dict):
+        out = {}
+        for key in sorted(value, key=lambda k: (not isinstance(k, str), str(k))):
+            if not isinstance(key, str):
+                raise TypeError(f"{where}: extras object keys must be strings, got {key!r}")
+            out[key] = _canonical_extras(value[key], where)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_canonical_extras(v, where) for v in value]
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{where}: extras numbers must be finite, got {value!r}")
+        return float(value)
+    if hasattr(value, "tolist"):  # NumPy scalar or array
+        return _canonical_extras(value.tolist(), where)
+    raise TypeError(f"{where}: extras value {value!r} is not JSON")
 
 
 def _srgb_to_linear(c: float) -> float:
@@ -303,6 +347,8 @@ class Material:
     alpha: float | None = None
     alpha_mode: str | None = None
     alpha_cutoff: float | None = None
+    # Written as the glTF material's `extras` (plain JSON; keys are sorted when written).
+    extras: dict | None = field(default=None, hash=False)
 
     def _effective_rgba(self) -> tuple[float, float, float, float]:
         r, g, b, a = _parse_color_linear_rgba(self.color)
@@ -327,6 +373,9 @@ class Material:
             bool(self.unlit),
             am,
             ac,
+            json.dumps(_canonical_extras(self.extras, "Material.extras"), separators=(",", ":"), allow_nan=False)
+            if self.extras is not None
+            else None,
         )
 
 
@@ -373,9 +422,53 @@ def _scale3(a: Vec3, s: float) -> Vec3:
     return (a[0] * s, a[1] * s, a[2] * s)
 
 
+def _compute_vertex_normals_numpy(xp, positions, indices):
+    """`_compute_vertex_normals` in NumPy, or None when the input is not plain numeric arrays.
+
+    Every float64 operation is done in the order the loop below does it (`bincount` adds a
+    vertex's triangles one after another, as the loop does), so both give the same bytes.
+    """
+    try:
+        p = xp.asarray(positions, dtype=xp.float64)
+        idx = xp.asarray(indices)
+    except (TypeError, ValueError):
+        return None
+    if p.ndim != 2 or p.shape[1] < 3 or idx.ndim != 1 or idx.dtype.kind not in "iu" or len(p) == 0:
+        return None
+    n_tri = idx.size // 3
+    if n_tri == 0 or int(idx.min()) < 0 or int(idx.max()) >= len(p):
+        return None
+    tri = idx[: n_tri * 3].astype(xp.intp).reshape(-1, 3)
+    p0 = p[tri[:, 0], :3]
+    a = p[tri[:, 1], :3] - p0
+    b = p[tri[:, 2], :3] - p0
+    cross = (
+        a[:, 1] * b[:, 2] - a[:, 2] * b[:, 1],
+        a[:, 2] * b[:, 0] - a[:, 0] * b[:, 2],
+        a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0],
+    )
+    flat = tri.reshape(-1)
+    acc = xp.empty((len(p), 3), dtype=xp.float64)
+    for c in range(3):
+        acc[:, c] = xp.bincount(flat, weights=xp.repeat(cross[c], 3), minlength=len(p))
+    length = xp.sqrt(acc[:, 0] * acc[:, 0] + acc[:, 1] * acc[:, 1] + acc[:, 2] * acc[:, 2])
+    flat_face = length < 1e-12
+    with xp.errstate(divide="ignore", invalid="ignore"):
+        out = acc / length[:, None]
+    out[flat_face] = (0.0, 1.0, 0.0)
+    return out
+
+
 def _compute_vertex_normals(
     positions: Sequence[Vec3], indices: Sequence[int]
-) -> list[Vec3]:
+) -> Sequence[Vec3]:
+    xp = _np()
+    if xp is not None:
+        fast = _compute_vertex_normals_numpy(xp, positions, indices)
+        if fast is not None:
+            return fast
+    positions = _plain(positions)
+    indices = _plain(indices)
     acc = [[0.0, 0.0, 0.0] for _ in range(len(positions))]
     for i in range(0, len(indices) - 2, 3):
         i0, i1, i2 = indices[i], indices[i + 1], indices[i + 2]
@@ -412,6 +505,65 @@ class _BinBuilder:
         self.views.append(view)
         return len(self.views) - 1
 
+    @staticmethod
+    def _pack_f32_numpy(values, arity: int, with_bounds: bool):
+        """`(bytes, count, bounds)` through NumPy, or None to leave the input to `_pack_f32_stdlib`."""
+        xp = _np()
+        if xp is None:
+            return None
+        try:
+            arr = xp.asarray(values)
+        except (TypeError, ValueError):
+            return None
+        if arr.dtype.kind not in "fiu" or arr.size == 0:
+            return None
+        if arity == 1:
+            if arr.ndim != 1:
+                return None
+        elif arr.ndim != 2 or arr.shape[1] < arity:
+            return None
+        else:
+            arr = arr[:, :arity]
+        with xp.errstate(over="ignore", invalid="ignore"):
+            packed = xp.ascontiguousarray(arr, dtype="<f4")
+        if not bool(xp.isfinite(packed).all()):
+            return None  # the stdlib packer decides what a non-finite or too-large value does
+        bounds = None
+        if with_bounds:
+            # Bounds are taken from the values as given (not the rounded f32), as the stdlib path does.
+            lo = arr.min(axis=0)
+            hi = arr.max(axis=0)
+            if arity == 1:
+                bounds = ([float(lo) + 0.0], [float(hi) + 0.0])
+            else:
+                bounds = ([float(v) + 0.0 for v in lo], [float(v) + 0.0 for v in hi])
+        return packed.tobytes(), int(arr.shape[0]), bounds
+
+    @staticmethod
+    def _pack_f32_stdlib(values, arity: int, with_bounds: bool):
+        values = _plain(values)
+        if arity == 1:
+            flat = [float(v) for v in values]
+            count = len(flat)
+        else:
+            flat = []
+            count = len(values)
+            for row in values:
+                for c in range(arity):
+                    flat.append(float(row[c]))
+        raw = struct.pack(f"<{len(flat)}f", *flat) if flat else b""
+        bounds = None
+        if with_bounds and count > 0:
+            # `+ 0.0` writes a negative zero bound as `0.0` whichever of the two zeros came first.
+            if arity == 1:
+                bounds = ([min(flat) + 0.0], [max(flat) + 0.0])
+            else:
+                bounds = (
+                    [min(flat[c::arity]) + 0.0 for c in range(arity)],
+                    [max(flat[c::arity]) + 0.0 for c in range(arity)],
+                )
+        return raw, count, bounds
+
     def push_f32_vec(
         self,
         values: Sequence[Sequence[float]] | Sequence[float],
@@ -419,16 +571,11 @@ class _BinBuilder:
         with_bounds: bool = False,
         target: int | None = None,
     ) -> int:
-        if arity == 1:
-            flat = [float(v) for v in values]  # type: ignore[arg-type]
-            count = len(flat)
-        else:
-            flat = []
-            count = len(values)
-            for row in values:  # type: ignore[union-attr]
-                for c in range(arity):
-                    flat.append(float(row[c]))  # type: ignore[index]
-        raw = struct.pack(f"<{len(flat)}f", *flat) if flat else b""
+        """Append float32 scalars or vectors; `values` may be nested sequences or a NumPy array."""
+        packed = self._pack_f32_numpy(values, arity, with_bounds)
+        if packed is None:
+            packed = self._pack_f32_stdlib(values, arity, with_bounds)
+        raw, count, bounds = packed
         bv = self.push_bytes(raw, target=target)
         type_name = {1: "SCALAR", 2: "VEC2", 3: "VEC3", 4: "VEC4"}[arity]
         acc: dict = {
@@ -437,29 +584,39 @@ class _BinBuilder:
             "count": count,
             "type": type_name,
         }
-        if with_bounds and count > 0:
-            if arity == 1:
-                acc["min"] = [min(flat)]
-                acc["max"] = [max(flat)]
-            else:
-                mins = [min(flat[c::arity]) for c in range(arity)]
-                maxs = [max(flat[c::arity]) for c in range(arity)]
-                acc["min"] = mins
-                acc["max"] = maxs
+        if bounds is not None:
+            acc["min"] = bounds[0]
+            acc["max"] = bounds[1]
         self.accessors.append(acc)
         return len(self.accessors) - 1
 
-    def push_indices(self, indices: Sequence[int]) -> int:
-        count = len(indices)
-        min_idx = min(indices) if count > 0 else 0
-        max_idx = max(indices) if count > 0 else 0
-        # glTF 2.0 §3.7.2.1 reserves 65535 (`0xFFFF`) for primitive restart in UNSIGNED_SHORT.
-        if max_idx < 65535:
-            raw = struct.pack(f"<{count}H", *indices) if count else b""
-            comp = 5123
-        else:
-            raw = struct.pack(f"<{count}I", *indices) if count else b""
-            comp = 5125
+    def push_indices(self, indices: Sequence[int], force_u32: bool = False) -> int:
+        """Append triangle indices as u16 when they fit (u32 otherwise, or always with `force_u32`)."""
+        raw = None
+        xp = _np()
+        if xp is not None:
+            try:
+                arr = xp.asarray(indices)
+            except (TypeError, ValueError):
+                arr = None
+            if arr is not None and arr.ndim == 1 and arr.dtype.kind in "iu" and arr.size > 0:
+                lo, hi = int(arr.min()), int(arr.max())
+                if lo >= 0 and hi <= 0xFFFFFFFF:
+                    count, min_idx, max_idx = int(arr.size), lo, hi
+                    # glTF 2.0 §3.7.2.1 reserves 65535 (`0xFFFF`) for primitive restart in UNSIGNED_SHORT.
+                    comp = 5125 if (force_u32 or max_idx >= 65535) else 5123
+                    raw = arr.astype("<u4" if comp == 5125 else "<u2").tobytes()
+        if raw is None:
+            indices = _plain(indices)
+            count = len(indices)
+            min_idx = int(min(indices)) if count > 0 else 0
+            max_idx = int(max(indices)) if count > 0 else 0
+            if force_u32 or max_idx >= 65535:
+                raw = struct.pack(f"<{count}I", *indices) if count else b""
+                comp = 5125
+            else:
+                raw = struct.pack(f"<{count}H", *indices) if count else b""
+                comp = 5123
         bv = self.push_bytes(raw, target=34963)
         self.accessors.append(
             {
@@ -474,11 +631,31 @@ class _BinBuilder:
         return len(self.accessors) - 1
 
     def push_u16_vec4(self, values: Sequence[Sequence[int]], target: int | None = 34962) -> int:
-        count = len(values)
-        flat: list[int] = []
-        for row in values:
-            flat.extend((int(row[0]), int(row[1]), int(row[2]), int(row[3])))
-        raw = struct.pack(f"<{len(flat)}H", *flat) if flat else b""
+        raw = None
+        xp = _np()
+        if xp is not None:
+            try:
+                arr = xp.asarray(values)
+            except (TypeError, ValueError):
+                arr = None
+            if (
+                arr is not None
+                and arr.ndim == 2
+                and arr.shape[1] >= 4
+                and arr.dtype.kind in "iu"
+                and arr.size > 0
+                and int(arr.min()) >= 0
+                and int(arr.max()) <= 0xFFFF
+            ):
+                count = int(arr.shape[0])
+                raw = xp.ascontiguousarray(arr[:, :4], dtype="<u2").tobytes()
+        if raw is None:
+            values = _plain(values)
+            count = len(values)
+            flat: list[int] = []
+            for row in values:
+                flat.extend((int(row[0]), int(row[1]), int(row[2]), int(row[3])))
+            raw = struct.pack(f"<{len(flat)}H", *flat) if flat else b""
         bv = self.push_bytes(raw, target=target)
         self.accessors.append(
             {
@@ -520,21 +697,19 @@ def _coerce_material(
         return Material(double_sided=bool(double_sided)) if double_sided is not None else Material()
     if isinstance(mat, Material):
         if double_sided is not None and mat.double_sided != double_sided:
-            return Material(
-                color=mat.color,
-                roughness=mat.roughness,
-                metallic=mat.metallic,
-                emissive=mat.emissive,
-                emissive_strength=mat.emissive_strength,
-                texture=mat.texture,
-                double_sided=double_sided,
-                unlit=mat.unlit,
-                alpha=mat.alpha,
-                alpha_mode=mat.alpha_mode,
-                alpha_cutoff=mat.alpha_cutoff,
-            )
+            return replace(mat, double_sided=double_sided)
         return mat
     return Material(color=mat, double_sided=bool(double_sided) if double_sided is not None else False)
+
+
+def _index_range(indices) -> tuple[int, int]:
+    """`(min, max)` of a non-empty index list or array."""
+    xp = _np()
+    if xp is not None and hasattr(indices, "dtype"):
+        arr = xp.asarray(indices)
+        if arr.dtype.kind in "iu" and arr.size > 0:
+            return int(arr.min()), int(arr.max())
+    return int(min(indices)), int(max(indices))
 
 
 def _coerce_scale(scale: float | Sequence[float]) -> Vec3:
@@ -550,8 +725,10 @@ class Scene3D:
     Coordinate system follows glTF 2.0 standard: `+X` right, `+Y` up, `+Z` toward viewer.
     """
 
-    def __init__(self, name: str = "scene") -> None:
+    def __init__(self, name: str = "scene", asset_extras: dict | None = None) -> None:
         self.name = name
+        # Written as the glTF `asset.extras` (plain JSON; keys are sorted when written).
+        self.asset_extras: dict | None = asset_extras
         self._bin = _BinBuilder()
         self._nodes: list[dict] = []
         self._root_nodes: list[int] = []
@@ -578,6 +755,27 @@ class Scene3D:
         self._textures.append({"source": img_idx, "sampler": 0})
         self._image_cache[digest] = tex_idx
         return tex_idx
+
+    def add_texture(self, png_bytes: bytes) -> int:
+        """Embed a PNG as an image + texture and return the TEXTURE index.
+
+        For images no standard material slot points at: put the returned index in a material's
+        `extras` (e.g. `Material(extras={"specularImage": {"index": i}})`). The same bytes embed
+        once, and textures are numbered in the order they are first added.
+        """
+        if not isinstance(png_bytes, (bytes, bytearray)):
+            raise TypeError("add_texture expects encoded PNG bytes")
+        return self._register_texture(bytes(png_bytes))
+
+    def set_node_extras(self, node: int | str, extras: dict | None) -> None:
+        """Set (or with None, remove) the glTF `extras` of a node given by index or name."""
+        node_idx = self._node_by_name[node] if isinstance(node, str) else int(node)
+        if node_idx < 0 or node_idx >= len(self._nodes):
+            raise IndexError(f"set_node_extras index {node_idx} out of range [0, {len(self._nodes) - 1}]")
+        if extras is None:
+            self._nodes[node_idx].pop("extras", None)
+        else:
+            self._nodes[node_idx]["extras"] = _canonical_extras(extras, "node extras")
 
     def _register_material(self, mat: Material) -> int:
         key = mat._key()
@@ -615,6 +813,8 @@ class Scene3D:
             self._extensions_used.add("KHR_materials_unlit")
         if exts:
             entry["extensions"] = exts
+        if mat.extras is not None:
+            entry["extras"] = _canonical_extras(mat.extras, "Material.extras")
         idx = len(self._materials)
         self._materials.append(entry)
         self._material_cache[key] = idx
@@ -627,6 +827,7 @@ class Scene3D:
         rot: Vec3 = (0.0, 0.0, 0.0),
         scale: float | Vec3 = (1.0, 1.0, 1.0),
         mesh_idx: int | None = None,
+        extras: dict | None = None,
     ) -> int:
         node: dict = {}
         if name:
@@ -641,6 +842,8 @@ class Scene3D:
         sc = _coerce_scale(scale)
         if any(abs(v - 1.0) > 1e-9 for v in sc):
             node["scale"] = [sc[0], sc[1], sc[2]]
+        if extras is not None:
+            node["extras"] = _canonical_extras(extras, "node extras")
         idx = len(self._nodes)
         self._nodes.append(node)
         if name:
@@ -659,9 +862,10 @@ class Scene3D:
         pos: Vec3 = (0.0, 0.0, 0.0),
         rot: Vec3 = (0.0, 0.0, 0.0),
         scale: float | Vec3 = (1.0, 1.0, 1.0),
+        extras: dict | None = None,
     ):
         """Context manager grouping child geometry under a shared transform node."""
-        idx = self._add_node(name=name, pos=pos, rot=rot, scale=scale)
+        idx = self._add_node(name=name, pos=pos, rot=rot, scale=scale, extras=extras)
         self._parent_stack.append(idx)
         try:
             yield idx
@@ -681,14 +885,22 @@ class Scene3D:
         rot: Vec3 = (0.0, 0.0, 0.0),
         scale: float | Vec3 = (1.0, 1.0, 1.0),
         name: str | None = None,
+        extras: dict | None = None,
+        indices_u32: bool = False,
     ) -> int:
-        """Add an arbitrary indexed triangle mesh (right-handed CCW front faces)."""
+        """Add an arbitrary indexed triangle mesh (right-handed CCW front faces).
+
+        The arrays may be nested sequences or NumPy arrays (`indices` flat). `indices_u32` always
+        stores 32-bit indices; otherwise 16-bit ones are used when they fit.
+        """
+        positions, indices, normals, uvs, colors = (_plain(v) for v in (positions, indices, normals, uvs, colors))
         if len(positions) == 0 or len(indices) == 0:
             raise ValueError("mesh requires non-empty positions and indices")
         if len(indices) % 3 != 0:
             raise ValueError(f"triangle mesh indices must be a multiple of 3, got {len(indices)}")
         n_pos = len(positions)
-        if min(indices) < 0 or max(indices) >= n_pos:
+        lo_idx, hi_idx = _index_range(indices)
+        if lo_idx < 0 or hi_idx >= n_pos:
             raise ValueError(f"mesh indices out of range [0, {n_pos - 1}]")
         if normals is not None and len(normals) != n_pos:
             raise ValueError(f"normals length {len(normals)} != positions length {n_pos}")
@@ -701,7 +913,7 @@ class Scene3D:
         nrm = normals if normals is not None else _compute_vertex_normals(positions, indices)
         pos_acc = self._bin.push_f32_vec(positions, 3, with_bounds=True, target=34962)
         nrm_acc = self._bin.push_f32_vec(nrm, 3, target=34962)
-        idx_acc = self._bin.push_indices(indices)
+        idx_acc = self._bin.push_indices(indices, force_u32=indices_u32)
         attrs: dict = {"POSITION": pos_acc, "NORMAL": nrm_acc}
         if uvs is not None:
             attrs["TEXCOORD_0"] = self._bin.push_f32_vec(uvs, 2, target=34962)
@@ -709,7 +921,7 @@ class Scene3D:
             attrs["COLOR_0"] = self._bin.push_f32_vec(colors, 3, target=34962)
         mesh_idx = len(self._meshes)
         self._meshes.append({"primitives": [{"attributes": attrs, "indices": idx_acc, "material": mat_idx}]})
-        return self._add_node(name=name, pos=pos, rot=rot, scale=scale, mesh_idx=mesh_idx)
+        return self._add_node(name=name, pos=pos, rot=rot, scale=scale, mesh_idx=mesh_idx, extras=extras)
 
     def skinned_mesh(
         self,
@@ -725,13 +937,22 @@ class Scene3D:
         colors: Sequence[tuple[float, float, float]] | None = None,
         mat: Material | str | tuple[float, float, float] | None = None,
         name: str | None = None,
+        joint_extras: Sequence[dict | None] | None = None,
+        extras: dict | None = None,
+        indices_u32: bool = False,
     ) -> tuple[int, list[int]]:
         """Add an indexed triangle mesh bound to a glTF 2.0 `SKIN` (for Dual-Quaternion Skinning).
 
         Each joint `k` rests at `joint_anchors[k]` with exact `inverseBindMatrices[k] = T(-anchor_k)`
         so at rest (`animation=None` or identity joint deltas) every vertex stays bit-identically at
         `positions[v]`. Returns `(mesh_node_idx, joint_node_indices)`.
+
+        The arrays may be nested sequences or NumPy arrays. `joint_extras[k]` becomes joint node
+        `k`'s glTF `extras`, `extras` the mesh node's.
         """
+        positions, indices, joints, weights, normals, uvs, colors = (
+            _plain(v) for v in (positions, indices, joints, weights, normals, uvs, colors)
+        )
         n_pos = len(positions)
         if n_pos == 0 or len(indices) == 0:
             raise ValueError("skinned_mesh requires non-empty positions and indices")
@@ -746,21 +967,31 @@ class Scene3D:
             raise ValueError("skinned_mesh requires at least one joint anchor")
         if n_joints > 65535:
             raise ValueError(f"skinned_mesh supports at most 65535 joints, got {n_joints}")
-        for vi, jrow in enumerate(joints):
-            for ji in jrow:
-                if ji < 0 or ji >= n_joints:
-                    raise ValueError(
-                        f"skinned_mesh vertex {vi} joint index {ji} out of range [0, {n_joints - 1}]"
-                    )
+        joints_in_range = False
+        xp = _np()
+        if xp is not None and hasattr(joints, "dtype"):
+            jarr = xp.asarray(joints)
+            joints_in_range = bool(
+                jarr.dtype.kind in "iu" and jarr.size > 0 and int(jarr.min()) >= 0 and int(jarr.max()) < n_joints
+            )
+        if not joints_in_range:
+            for vi, jrow in enumerate(joints):
+                for ji in jrow:
+                    if ji < 0 or ji >= n_joints:
+                        raise ValueError(
+                            f"skinned_mesh vertex {vi} joint index {ji} out of range [0, {n_joints - 1}]"
+                        )
         if joint_names is not None and len(joint_names) != n_joints:
             raise ValueError(f"joint_names length {len(joint_names)} != joint_anchors length {n_joints}")
+        if joint_extras is not None and len(joint_extras) != n_joints:
+            raise ValueError(f"joint_extras length {len(joint_extras)} != joint_anchors length {n_joints}")
 
         material = _coerce_material(mat)
         mat_idx = self._register_material(material)
         nrm = normals if normals is not None else _compute_vertex_normals(positions, indices)
         pos_acc = self._bin.push_f32_vec(positions, 3, with_bounds=True, target=34962)
         nrm_acc = self._bin.push_f32_vec(nrm, 3, target=34962)
-        idx_acc = self._bin.push_indices(indices)
+        idx_acc = self._bin.push_indices(indices, force_u32=indices_u32)
         joints_acc = self._bin.push_u16_vec4(joints, target=34962)
         weights_acc = self._bin.push_f32_vec(weights, 4, target=34962)
         attrs: dict = {
@@ -779,7 +1010,9 @@ class Scene3D:
         for k, anchor in enumerate(joint_anchors):
             ax, ay, az = float(anchor[0]), float(anchor[1]), float(anchor[2])
             jname = joint_names[k] if joint_names is not None else f"handle_{k}"
-            jn = self._add_node(name=jname, pos=(ax, ay, az))
+            jn = self._add_node(
+                name=jname, pos=(ax, ay, az), extras=joint_extras[k] if joint_extras is not None else None
+            )
             joint_nodes.append(jn)
             # Column-major T(-anchor) so `T(anchor) * T(-anchor) = I` at bind pose.
             inv_bind_mats.append(
@@ -796,7 +1029,7 @@ class Scene3D:
 
         mesh_idx = len(self._meshes)
         self._meshes.append({"primitives": [{"attributes": attrs, "indices": idx_acc, "material": mat_idx}]})
-        mesh_node = self._add_node(name=name, mesh_idx=mesh_idx)
+        mesh_node = self._add_node(name=name, mesh_idx=mesh_idx, extras=extras)
         self._nodes[mesh_node]["skin"] = skin_idx
         return (mesh_node, joint_nodes)
 
@@ -1593,8 +1826,11 @@ class Scene3D:
         scene_obj: dict = {"name": self.name}
         if self._root_nodes:
             scene_obj["nodes"] = list(self._root_nodes)
+        asset: dict = {"version": "2.0", "generator": "industrial-kerf-python-sdk"}
+        if self.asset_extras is not None:
+            asset["extras"] = _canonical_extras(self.asset_extras, "asset extras")
         gltf: dict = {
-            "asset": {"version": "2.0", "generator": "industrial-kerf-python-sdk"},
+            "asset": asset,
             "scene": 0,
             "scenes": [scene_obj],
         }
@@ -1623,22 +1859,7 @@ class Scene3D:
         if self._extensions_used:
             gltf["extensionsUsed"] = sorted(self._extensions_used)
 
-        json_bytes = json.dumps(gltf, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        while len(json_bytes) & 3:
-            json_bytes += b" "
-        if len(self._bin.buf) > 0:
-            bin_bytes = bytes(self._bin.buf)
-            while len(bin_bytes) & 3:
-                bin_bytes += b"\x00"
-            total_len = 12 + 8 + len(json_bytes) + 8 + len(bin_bytes)
-            header = struct.pack("<III", 0x46546C67, 2, total_len)
-            json_hdr = struct.pack("<II", len(json_bytes), 0x4E4F534A)
-            bin_hdr = struct.pack("<II", len(bin_bytes), 0x004E4942)
-            return header + json_hdr + json_bytes + bin_hdr + bin_bytes
-        total_len = 12 + 8 + len(json_bytes)
-        header = struct.pack("<III", 0x46546C67, 2, total_len)
-        json_hdr = struct.pack("<II", len(json_bytes), 0x4E4F534A)
-        return header + json_hdr + json_bytes
+        return _encode_glb(gltf, bytes(self._bin.buf))
 
     def save(self, path: str | Path) -> Path:
         """Write binary `.glb` to disk and return the resolved `Path`."""
@@ -1646,3 +1867,280 @@ class Scene3D:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(self.to_glb_bytes())
         return p
+
+
+def _encode_glb(gltf: dict, bin_chunk: bytes) -> bytes:
+    """The GLB container for a glTF JSON object and its (possibly empty) binary buffer."""
+    json_bytes = json.dumps(gltf, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    json_bytes += b" " * (-len(json_bytes) & 3)
+    if len(bin_chunk) > 0:
+        bin_bytes = bin_chunk + b"\x00" * (-len(bin_chunk) & 3)
+        total_len = 12 + 8 + len(json_bytes) + 8 + len(bin_bytes)
+        header = struct.pack("<III", _GLB_MAGIC, 2, total_len)
+        json_hdr = struct.pack("<II", len(json_bytes), _GLB_CHUNK_JSON)
+        bin_hdr = struct.pack("<II", len(bin_bytes), _GLB_CHUNK_BIN)
+        return header + json_hdr + json_bytes + bin_hdr + bin_bytes
+    total_len = 12 + 8 + len(json_bytes)
+    header = struct.pack("<III", _GLB_MAGIC, 2, total_len)
+    json_hdr = struct.pack("<II", len(json_bytes), _GLB_CHUNK_JSON)
+    return header + json_hdr + json_bytes
+
+
+_GLB_MAGIC = 0x46546C67
+_GLB_CHUNK_JSON = 0x4E4F534A
+_GLB_CHUNK_BIN = 0x004E4942
+
+# glTF componentType -> (struct code, NumPy dtype, byte size)
+_GLB_COMPONENTS = {
+    5120: ("b", "<i1", 1),
+    5121: ("B", "<u1", 1),
+    5122: ("h", "<i2", 2),
+    5123: ("H", "<u2", 2),
+    5125: ("I", "<u4", 4),
+    5126: ("f", "<f4", 4),
+}
+_GLB_TYPE_ARITY = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT2": 4, "MAT3": 9, "MAT4": 16}
+_GLB_OBJECT_LISTS = (
+    "accessors",
+    "animations",
+    "bufferViews",
+    "buffers",
+    "images",
+    "materials",
+    "meshes",
+    "nodes",
+    "samplers",
+    "scenes",
+    "skins",
+    "textures",
+)
+
+
+def _glb_count(value, what: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"malformed GLB: {what} must be a non-negative integer, got {value!r}")
+    return value
+
+
+class GlbDocument:
+    """A binary glTF 2.0 file read by `read_glb`: the parsed JSON, the BIN chunk, and accessors to both.
+
+    `json` is the glTF JSON object exactly as parsed (key order kept) and `bin` the binary buffer
+    (`b""` when the file has none). Every helper raises `ValueError` for a file that does not
+    hold together (an index out of range, a view that runs past the buffer, ...).
+    """
+
+    def __init__(self, gltf: dict, bin_chunk: bytes) -> None:
+        self.json = gltf
+        self.bin = bin_chunk
+
+    def _item(self, collection: str, index) -> dict:
+        items = self.json.get(collection)
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise ValueError(f"malformed GLB: {collection} index must be an integer, got {index!r}")
+        if not isinstance(items, list) or index < 0 or index >= len(items):
+            size = len(items) if isinstance(items, list) else 0
+            raise ValueError(f"malformed GLB: {collection}[{index}] does not exist ({size} entries)")
+        return items[index]
+
+    @staticmethod
+    def _extras(entry: dict):
+        extras = entry.get("extras")
+        return extras if isinstance(extras, dict) else None
+
+    @property
+    def asset_extras(self) -> dict | None:
+        """`asset.extras`, or None when the file has none."""
+        return self._extras(self.json["asset"])
+
+    def node_extras(self, index: int) -> dict | None:
+        """`nodes[index].extras`, or None when that node has none."""
+        return self._extras(self._item("nodes", index))
+
+    def material_extras(self, index: int) -> dict | None:
+        """`materials[index].extras`, or None when that material has none."""
+        return self._extras(self._item("materials", index))
+
+    def _view_bytes(self, index) -> tuple[int, int, dict]:
+        """`(start, length, view)` of a bufferView, checked against the BIN chunk."""
+        view = self._item("bufferViews", index)
+        if view.get("buffer", 0) != 0:
+            raise ValueError(f"malformed GLB: bufferViews[{index}] uses a buffer other than the embedded one")
+        start = _glb_count(view.get("byteOffset", 0), f"bufferViews[{index}].byteOffset")
+        length = _glb_count(view.get("byteLength"), f"bufferViews[{index}].byteLength")
+        if start + length > len(self.bin):
+            raise ValueError(
+                f"malformed GLB: bufferViews[{index}] covers bytes {start}..{start + length} "
+                f"of a {len(self.bin)}-byte buffer"
+            )
+        return start, length, view
+
+    def accessor(self, index: int):
+        """The data of `accessors[index]`.
+
+        With NumPy installed: a read-only array of shape `(count,)` for `SCALAR` and
+        `(count, components)` otherwise, in the stored component type. Without it: a list of
+        numbers for `SCALAR` and a list of tuples otherwise.
+        """
+        acc = self._item("accessors", index)
+        where = f"accessors[{index}]"
+        if "sparse" in acc:
+            raise ValueError(f"unsupported GLB: {where} is sparse")
+        component = acc.get("componentType")
+        if isinstance(component, bool) or not isinstance(component, int) or component not in _GLB_COMPONENTS:
+            raise ValueError(f"malformed GLB: {where}.componentType {component!r} is not a glTF component type")
+        kind = acc.get("type")
+        if not isinstance(kind, str) or kind not in _GLB_TYPE_ARITY:
+            raise ValueError(f"malformed GLB: {where}.type {kind!r} is not a glTF accessor type")
+        code, dtype, size = _GLB_COMPONENTS[component]
+        arity = _GLB_TYPE_ARITY[kind]
+        if kind.startswith("MAT") and size < 4:
+            raise ValueError(f"unsupported GLB: {where} is a matrix of {size}-byte components")
+        count = _glb_count(acc.get("count"), f"{where}.count")
+        element = arity * size
+        xp = _np()
+        if "bufferView" not in acc:
+            # glTF 2.0 §3.6.2: an accessor without a bufferView is all zeros.
+            if count * element > 1 << 31:
+                raise ValueError(f"malformed GLB: {where} declares {count} elements with no data")
+            if xp is not None:
+                out = xp.zeros((count,) if arity == 1 else (count, arity), dtype=dtype)
+                out.setflags(write=False)
+                return out
+            zero = 0.0 if code == "f" else 0
+            return [zero] * count if arity == 1 else [(zero,) * arity] * count
+        start, length, view = self._view_bytes(acc["bufferView"])
+        offset = start + _glb_count(acc.get("byteOffset", 0), f"{where}.byteOffset")
+        stride = view.get("byteStride")
+        stride = element if stride is None else _glb_count(stride, f"bufferViews[{acc['bufferView']}].byteStride")
+        if count > 0 and stride < element:
+            raise ValueError(f"malformed GLB: {where} elements are {element} bytes but its stride is {stride}")
+        needed = stride * (count - 1) + element if count > 0 else 0
+        if offset + needed > start + length:
+            raise ValueError(
+                f"malformed GLB: {where} needs {needed} bytes at {offset - start} of a {length}-byte bufferView"
+            )
+        if xp is not None:
+            if stride == element or count == 0:
+                out = xp.frombuffer(self.bin, dtype=dtype, count=count * arity, offset=offset)
+                return out if arity == 1 else out.reshape(count, arity)
+            out = xp.ndarray((count, arity), dtype=dtype, buffer=self.bin, offset=offset, strides=(stride, size)).copy()
+            out.setflags(write=False)
+            return out[:, 0] if arity == 1 else out
+        if stride == element or count == 0:
+            flat = struct.unpack_from(f"<{count * arity}{code}", self.bin, offset)
+        else:
+            flat = tuple(
+                v for i in range(count) for v in struct.unpack_from(f"<{arity}{code}", self.bin, offset + i * stride)
+            )
+        if arity == 1:
+            return list(flat)
+        return [flat[i : i + arity] for i in range(0, count * arity, arity)]
+
+    def image_bytes(self, index: int) -> bytes:
+        """The encoded bytes (PNG, JPEG, ...) of the embedded `images[index]`."""
+        image = self._item("images", index)
+        if "bufferView" in image:
+            start, length, _view = self._view_bytes(image["bufferView"])
+            return bytes(self.bin[start : start + length])
+        uri = image.get("uri")
+        if isinstance(uri, str) and uri.startswith("data:") and ";base64," in uri:
+            import base64
+            import binascii
+
+            try:
+                return base64.b64decode(uri.split(";base64,", 1)[1], validate=True)
+            except (binascii.Error, ValueError) as err:
+                raise ValueError(f"malformed GLB: images[{index}] has a broken data URI: {err}") from None
+        raise ValueError(f"unsupported GLB: images[{index}] is not embedded in the file")
+
+    def texture_image_bytes(self, index: int) -> bytes:
+        """The encoded bytes of the image `textures[index]` shows."""
+        texture = self._item("textures", index)
+        if "source" not in texture:
+            raise ValueError(f"malformed GLB: textures[{index}] has no source image")
+        return self.image_bytes(texture["source"])
+
+    def to_glb_bytes(self) -> bytes:
+        """Write the document back out; a file this module wrote comes back byte for byte."""
+        return _encode_glb(self.json, self.bin)
+
+
+def read_glb(source: bytes | bytearray | memoryview | str | Path) -> GlbDocument:
+    """Read a binary glTF 2.0 file (a path, or its bytes) into a `GlbDocument`.
+
+    Checks the container (magic, version 2, declared lengths, 4-byte chunk padding, a JSON chunk
+    first) and that the JSON is a glTF object whose collections are lists of objects and whose
+    buffer fits the BIN chunk. Raises `ValueError` saying what is wrong with a malformed file.
+    """
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        data = bytes(source)
+    else:
+        data = Path(source).read_bytes()
+    if len(data) < 12:
+        raise ValueError(f"malformed GLB: {len(data)} bytes is shorter than the 12-byte header")
+    magic, version, total = struct.unpack_from("<III", data, 0)
+    if magic != _GLB_MAGIC:
+        raise ValueError("malformed GLB: the file does not start with the magic `glTF`")
+    if version != 2:
+        raise ValueError(f"unsupported GLB: container version {version} (only version 2 is read)")
+    if total != len(data):
+        raise ValueError(f"malformed GLB: the header declares {total} bytes but the file has {len(data)}")
+    gltf_bytes = None
+    bin_chunk = b""
+    seen_bin = False
+    offset = 12
+    index = 0
+    while offset < len(data):
+        if offset + 8 > len(data):
+            raise ValueError(f"malformed GLB: chunk {index} header runs past the end of the file")
+        length, kind = struct.unpack_from("<II", data, offset)
+        offset += 8
+        if length & 3:
+            raise ValueError(f"malformed GLB: chunk {index} is {length} bytes, not padded to a multiple of 4")
+        if offset + length > len(data):
+            raise ValueError(f"malformed GLB: chunk {index} declares {length} bytes but only {len(data) - offset} follow")
+        if index == 0:
+            if kind != _GLB_CHUNK_JSON:
+                raise ValueError("malformed GLB: the first chunk is not the JSON chunk")
+            gltf_bytes = data[offset : offset + length]
+        elif index == 1 and kind == _GLB_CHUNK_BIN:
+            bin_chunk = data[offset : offset + length]
+            seen_bin = True
+        elif kind in (_GLB_CHUNK_JSON, _GLB_CHUNK_BIN):
+            raise ValueError(f"malformed GLB: chunk {index} repeats or misplaces a JSON/BIN chunk")
+        offset += length
+        index += 1
+    if gltf_bytes is None:
+        raise ValueError("malformed GLB: the file has no JSON chunk")
+    try:
+        gltf = json.loads(gltf_bytes.decode("utf-8"))
+    except RecursionError:
+        raise ValueError("malformed GLB: the JSON chunk nests too deeply") from None
+    except ValueError as err:  # UnicodeDecodeError and JSONDecodeError are both ValueError
+        raise ValueError(f"malformed GLB: the JSON chunk does not parse: {err}") from None
+    if not isinstance(gltf, dict):
+        raise ValueError("malformed GLB: the JSON chunk is not an object")
+    asset = gltf.get("asset")
+    if not isinstance(asset, dict) or not isinstance(asset.get("version"), str):
+        raise ValueError("malformed GLB: the JSON has no `asset.version`")
+    for key in _GLB_OBJECT_LISTS:
+        items = gltf.get(key)
+        if items is None:
+            continue
+        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+            raise ValueError(f"malformed GLB: `{key}` must be a list of objects")
+    buffers = gltf.get("buffers") or []
+    if buffers:
+        declared = _glb_count(buffers[0].get("byteLength"), "buffers[0].byteLength")
+        if "uri" not in buffers[0]:
+            if not seen_bin:
+                raise ValueError("malformed GLB: the JSON declares an embedded buffer but the file has no BIN chunk")
+            if declared > len(bin_chunk):
+                raise ValueError(
+                    f"malformed GLB: buffers[0] declares {declared} bytes but the BIN chunk has {len(bin_chunk)}"
+                )
+            # Drop the chunk's alignment padding so `bin` is exactly the declared buffer.
+            if len(bin_chunk) - declared < 4:
+                bin_chunk = bin_chunk[:declared]
+    return GlbDocument(gltf, bin_chunk)

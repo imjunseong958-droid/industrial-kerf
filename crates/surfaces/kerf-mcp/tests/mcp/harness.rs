@@ -3454,6 +3454,115 @@ fn look_solves_a_lens_that_zooms_and_a_clip_stays_where_it_is_pinned() {
 }
 
 #[test]
+fn look_keeps_a_solved_camera_on_the_picture_between_its_keyframes() {
+    let (width, height) = (480, 270);
+    let (w, h) = (width as f64, height as f64);
+    // A camera walking straight across the room and turning at a steady rate. Each of its numbers
+    // runs straight from its first to its last, so two keyframes would say them all, but between
+    // two keyframes a camera written with `geodesic=true` is drawn on the shortest way in SE(3),
+    // which bows away from that straight walk: it takes more keyframes to hold it to the picture.
+    let frames = 36;
+    let shots: Vec<scene::Shot> = (0..frames)
+        .map(|frame| {
+            let t = frame as f64 / (frames - 1) as f64;
+            let (sin, cos) = (16.0 - 34.0 * t).to_radians().sin_cos();
+            scene::Shot {
+                turn: [[cos, 0.0, -sin], [0.0, 1.0, 0.0], [sin, 0.0, cos]],
+                place: [-2.5 + 5.0 * t, -0.5, -2.0 + 1.2 * t],
+                focal: 260.0,
+            }
+        })
+        .collect();
+    let room = scene::room();
+    let Some((directory, router)) = filmed(&room, &shots, (width, height)) else {
+        return;
+    };
+    let solved = ok(
+        &router,
+        "look",
+        json!({"track": {"camera": true}, "from": "0f", "to": "36f"}),
+    );
+    assert_eq!(solved["solved"], true, "{solved}");
+    assert_eq!(solved["solvedFrames"], 36, "{solved}");
+    let script = solved["script"].as_str().unwrap();
+    assert!(script.contains(" geodesic=true"), "{script}");
+
+    let spot_of = |place: &Value| {
+        let at = [
+            (place["at"][0].as_f64().unwrap() - 0.5) * w,
+            (place["at"][1].as_f64().unwrap() - 0.5) * h,
+        ];
+        scene::point_at(&room, &shots[0], at)
+    };
+    let in_view = |spot: [f64; 3]| {
+        shots.iter().all(|shot| {
+            shot.shows(spot)
+                .is_some_and(|at| at[0].abs() < w / 2.0 - 12.0 && at[1].abs() < h / 2.0 - 12.0)
+        })
+    };
+    let place = solved["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|place| place["frame"] == 0 && place["lastFrame"] == 35)
+        .find(|place| spot_of(place).is_some_and(in_view))
+        .unwrap_or_else(|| panic!("nothing stays in view: {solved}"));
+    let spot = spot_of(place).unwrap();
+    let camera = ok(&router, "edit", json!({ "script": script }));
+    let proposal = camera["proposal"]["id"]
+        .as_str()
+        .or_else(|| camera["proposal"].as_str())
+        .unwrap_or_else(|| panic!("{camera}"));
+    let pinned = ok(
+        &router,
+        "edit",
+        json!({
+            "extend": proposal,
+            "script": format!(
+                "track add V3 video\noverwrite gen=solid dur=36f at=0f on=V3 as=pin\nset pin color=#ff00ff scale=0.025 three_d=true x={} y={} z={}",
+                place["x"], place["y"], place["z"]
+            ),
+        }),
+    );
+    let proposal = pinned["proposal"]["id"]
+        .as_str()
+        .or_else(|| pinned["proposal"].as_str())
+        .unwrap_or(proposal);
+    let document = ok(&router, "look", json!({ "proposal": proposal }));
+    let text = document["document"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{document}"));
+    let mut project = kerf_lang::parse_document(text, kerf_model::Catalog::builtin())
+        .unwrap_or_else(|errors| panic!("{errors:?}"))
+        .project;
+    kerf_runtime::resolve_media_paths(&mut project, directory.path());
+
+    // On every frame, those between keyframes too, the clip is where the known spot shows.
+    let mut worst = (0.0f64, 0);
+    for (frame, shot) in shots.iter().enumerate() {
+        let found = marker_at(&project, frame as i64)
+            .unwrap_or_else(|| panic!("no marker on frame {frame}"));
+        let known = shot.shows(spot).unwrap();
+        let known = [known[0] + w / 2.0, known[1] + h / 2.0];
+        let off = (found[0] - known[0]).hypot(found[1] - known[1]);
+        if off > worst.0 {
+            worst = (off, frame);
+        }
+    }
+    eprintln!(
+        "{} keyframes: the pinned clip was at worst {:.2} pixels off, on frame {}",
+        solved["keyframes"], worst.0, worst.1
+    );
+    assert!(
+        worst.0 < 1.5,
+        "at worst {} pixels off, on frame {}, with {} keyframes",
+        worst.0,
+        worst.1,
+        solved["keyframes"]
+    );
+}
+
+#[test]
 fn look_says_when_a_shot_cannot_tell_a_zoom_from_a_push_in() {
     let (width, height) = (480, 270);
     let shots: Vec<scene::Shot> = (0..30)
@@ -8535,6 +8644,172 @@ fn look_world_reads_compact_matrix_sheet_and_keeps_tool_names_locked() {
     .unwrap();
     let pre_sheet = ok(&router, "look", json!({"world": true}));
     assert_eq!(pre_sheet, pre["matrix_sheet"]);
+}
+
+/// Write a `.glb` of `json` and, where there is any, the `binary` its buffer is.
+fn world_glb(path: &Path, json: &Value, binary: &[u8]) {
+    let mut json = serde_json::to_vec(json).unwrap();
+    json.resize(json.len().next_multiple_of(4), b' ');
+    let mut chunks = (json.len() as u32).to_le_bytes().to_vec();
+    chunks.extend(b"JSON");
+    chunks.extend(&json);
+    if !binary.is_empty() {
+        chunks.extend((binary.len() as u32).to_le_bytes());
+        chunks.extend(b"BIN\0");
+        chunks.extend(binary);
+    }
+    let mut file = b"glTF".to_vec();
+    file.extend(2u32.to_le_bytes());
+    file.extend((12 + chunks.len() as u32).to_le_bytes());
+    file.extend(chunks);
+    std::fs::write(path, file).unwrap();
+}
+
+/// `look(world=true)` computes the sheet from the document the runtime holds and the `.glb`
+/// files its clips name, as `kerf world sheet` does from the saved one (`kerf-cli`'s
+/// `tests/terminal.rs` holds the two to the same answer, and checks a whole world).
+#[test]
+fn look_world_computes_the_sheet_from_the_document_and_glb_extras() {
+    let doc = concat!(
+        "kerf 1\n",
+        "project name=\"world_look\"\n",
+        "sequence main rate=24 size=640x360 audio=48000\n",
+        "  track CAM video\n",
+        "    clip cam gen=camera@1 at=0f dur=49f\n",
+        "      set x=0.1 pan=5 fov=35\n",
+        "  track V1 video\n",
+        // World x 0.4, where its track has it.
+        "    clip hero gen=mesh@1 at=0f dur=49f\n",
+        "      set file=\"assets/hero_0123456789ab.glb\" height=0.5 x=0.225 y=-0.1 z=2 three_d=true unlit=true\n",
+        "  track META video\n",
+        "    clip world_meta gen=mesh@1 at=0f dur=49f enabled=false\n",
+        "      set file=\"assets/world_0123456789ab.glb\"\n",
+    );
+    let (dir, router) = open_test_doc(doc);
+    let assets = dir.path().join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    let hero = assets.join("hero_0123456789ab.glb");
+    // One triangle and a cage handle, as a baked layer's file has thousands and a few.
+    let triangle: Vec<u8> = [-0.2f32, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.4, 0.0]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    world_glb(
+        &hero,
+        &json!({
+            "asset": {"version": "2.0", "extras": {"kerf": {
+                "schema": "kerf.world.object.v1", "kind": "video_layer",
+                "mid_world": [0.4, -0.1, 2.0], "tall_world": 0.5,
+                "base_track": [[0.0, {"t": [0.4, -0.1, 2.0], "euler_deg": [0, 0, 0], "q": [0, 0, 0, 1]}]],
+            }}},
+            "scene": 0,
+            "scenes": [{"nodes": [0, 1]}],
+            "nodes": [
+                {"name": "hero", "mesh": 0},
+                {"name": "handle_0_head", "extras": {"kerf": {"handle": {
+                    "index": 0, "name": "handle_0_head", "vertex_index": 2, "anchor_world": [0.4, -0.35, 2.0],
+                }}}},
+            ],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "buffers": [{"byteLength": 36}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+        }),
+        &triangle,
+    );
+    // The anchor has no geometry: what it says, it says in its JSON.
+    world_glb(
+        &assets.join("world_0123456789ab.glb"),
+        &json!({"asset": {"version": "2.0", "extras": {"kerf": {
+            "schema": "kerf.world.v2",
+            "camera_base_keys": [
+                {"t": 0.0, "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0, "fov": 35.0},
+            ],
+        }}}}),
+        &[],
+    );
+    // A manifest left from before the document held the world is not read beside one that does.
+    std::fs::write(
+        dir.path().join("world.json"),
+        r#"{"schema":"kerf.world.v1","matrix_sheet":{"schema":"kerf.world.sheet.v1","objects":[{"id":"stale"}]}}"#,
+    )
+    .unwrap();
+
+    let mut expected = json!({
+        "schema": "kerf.world.sheet.v1",
+        "size": [640, 360],
+        "fps": 24.0,
+        "duration_s": 2.0,
+        "camera": {
+            "keys": 1,
+            "delta_applied": true,
+            "t0": {"x": 0.1, "y": 0.0, "z": 0.0, "pan": 5.0, "tilt": 0.0, "roll": 0.0, "fov": 35.0},
+        },
+        "lights": [],
+        // The anchor is where the world keeps what the document cannot say, not a thing in it.
+        "objects": [{
+            "id": "hero", "kind": "video_layer", "visible": true,
+            "origin": [0.4, -0.1, 2.0], "rot_deg": [0.0, 0.0, 0.0], "height": 0.5,
+            "material": "unlit_footage", "physics": "none",
+            "handles": [{"i": 0, "name": "handle_0_head", "at": [0.4, -0.35, 2.0]}],
+        }],
+    });
+    assert_eq!(ok(&router, "look", json!({"world": true})), expected);
+
+    // The document is the runtime's: an edit shows in the sheet as it is made, and what it
+    // moved a thing by is how far the thing now is from the track its file has.
+    router.set_permissions(Some(kerf_mcp::permissions::Permissions {
+        mode: kerf_mcp::permissions::Mode::Auto,
+        ..kerf_mcp::permissions::Permissions::default()
+    }));
+    let moved = ok(&router, "edit", json!({"script": "set hero x=0.28125"}));
+    assert_eq!(moved["status"], "accepted", "{moved}");
+    expected["objects"][0]["origin"] = json!([0.5, -0.1, 2.0]);
+    expected["objects"][0]["se3_delta"] = json!([0.1, 0.0, 0.0]);
+    assert_eq!(ok(&router, "look", json!({"world": true})), expected);
+
+    // A file that is no `.glb` is refused by its name; one that is gone leaves its object in.
+    let whole = std::fs::read(&hero).unwrap();
+    std::fs::write(&hero, &whole[..whole.len() - 8]).unwrap();
+    let refused = error(&router, "look", json!({"world": true}));
+    assert_eq!(refused["code"], "HANDLER_FAILED", "{refused}");
+    let said = refused["message"].as_str().unwrap();
+    assert!(
+        said.contains("hero_0123456789ab.glb") && said.contains("cut short"),
+        "{said}"
+    );
+    std::fs::remove_file(&hero).unwrap();
+    let object = expected["objects"][0].as_object_mut().unwrap();
+    object.insert("missing".into(), json!(true));
+    object.insert("kind".into(), json!("python_3d"));
+    object.remove("handles");
+    object.remove("se3_delta");
+    assert_eq!(ok(&router, "look", json!({"world": true})), expected);
+}
+
+/// `world: false` asks for no sheet, and `look` reads it as `world` not given: alone it is a
+/// look at the project, and beside an argument that is used alone it leaves that one alone.
+#[test]
+fn look_world_false_is_world_not_given() {
+    let (_dir, router) = open_test_doc(concat!(
+        "kerf 1\n",
+        "project name=\"world_look\"\n",
+        "sequence s1 rate=24 size=320x180 audio=48000\n",
+        "  track V1 video\n",
+        "    clip bg gen=solid@1 at=0f dur=24f\n",
+    ));
+    assert_eq!(
+        ok(&router, "look", json!({"world": false})),
+        ok(&router, "look", json!({}))
+    );
+    assert_eq!(
+        ok(&router, "look", json!({"help": "cuts", "world": false})),
+        ok(&router, "look", json!({"help": "cuts"}))
+    );
+    assert_eq!(
+        ok(&router, "look", json!({"at": ["0f"], "world": false})),
+        ok(&router, "look", json!({"at": ["0f"]}))
+    );
 }
 
 #[test]

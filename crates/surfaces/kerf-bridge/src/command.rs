@@ -179,7 +179,14 @@ pub enum Command {
         from: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// `max_frames`, as it was written before it was named as every other command's
+        /// fields are, still reads.
+        #[serde(
+            default,
+            rename = "maxFrames",
+            alias = "max_frames",
+            skip_serializing_if = "Option::is_none"
+        )]
         max_frames: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fov: Option<f64>,
