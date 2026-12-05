@@ -7,8 +7,16 @@
 //!
 //! Codex keeps its own tools, held by its own sandbox to what the chat's permission mode
 //! allows ([`sandbox`]): it reads the project and the web in every mode, writes in the
-//! project once edits are accepted, and nothing outside it. A turn has nobody to answer an
-//! approval, so Codex is told never to ask: what its sandbox does not allow fails.
+//! project (and the system's temporary folders) once edits are accepted, and nowhere
+//! else. A turn has nobody to answer an approval, so Codex is told never to ask: what its
+//! sandbox does not allow fails.
+//!
+//! Its shell comes with it in every mode, where Claude Code's waits for the mode that
+//! allows all: Codex reads files through its shell and has no other way to. So a command
+//! it runs, a script included, runs inside that sandbox (no writes while asking, the
+//! project alone and no network while accepting edits) without the person's Run, which
+//! Kerf's own `run` tool, unsandboxed, still waits for. It reads the whole disk, as a
+//! terminal's Codex does.
 //!
 //! `codex exec` takes one request and ends: a message sent while a turn runs is not heard
 //! by it, and becomes the next turn.
@@ -117,6 +125,7 @@ impl CodexSession {
                 self.mode(),
                 self.model.as_deref(),
                 self.session.as_deref(),
+                &forwarded(std::env::vars_os().filter_map(|(name, _)| name.into_string().ok())),
             ))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -152,8 +161,27 @@ impl CodexSession {
         };
         let status = status?;
         let errors = errors.join().unwrap_or_default();
+        // A thread gone on in names itself as a new one does. One that did not is one
+        // this Codex no longer has (the project came from elsewhere, or its sessions
+        // were cleared): it is let go, and the turn is said to be one to start afresh.
+        let lost = self.session.is_some() && stream.session.is_none() && !aborted;
         if let Some(session) = stream.session.take() {
             self.session = Some(session);
+        }
+        if lost {
+            self.session = None;
+            return Err(format!(
+                "{}{}",
+                crate::agent::RESTORED_FAILED,
+                failed_turn(
+                    stream
+                        .failure
+                        .as_deref()
+                        .or(stream.error.as_deref())
+                        .filter(|error| !error.is_empty())
+                        .unwrap_or(&stopped(status.code(), &errors)),
+                )
+            ));
         }
         if aborted {
             emit(AgentEvent::Aborted);
@@ -222,6 +250,44 @@ fn sandbox(mode: Mode) -> &'static str {
 }
 
 /// A string as TOML writes it, for a `-c key=value` override.
+/// The longest a Kerf tool may take: a making's longest wait, and some.
+const TOOL_TIMEOUT_SECONDS: u32 = 1500;
+const STARTUP_TIMEOUT_SECONDS: u32 = 60;
+
+/// The variables of `names` Kerf's server is to have. Codex starts a server with a few
+/// of its own (`HOME`, `PATH`, `TMPDIR`…) and no more, where Claude Code hands on all:
+/// without these the server looks for the editor's runtime in another folder than the
+/// editor keeps it in, and has none of Kerf's settings, service keys or libraries.
+/// They go by name, so no value is on the command line.
+fn forwarded(names: impl Iterator<Item = String>) -> Vec<String> {
+    const NAMED: [&str; 8] = [
+        "LD_LIBRARY_PATH",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "USERPROFILE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_FILE",
+    ];
+    let mut names: Vec<String> = names
+        .filter(|name| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|name| {
+            let upper = name.to_ascii_uppercase();
+            // The two the server is given outright.
+            upper != "KERFD_BIN"
+                && upper != MODE_VARIABLE
+                && (NAMED.contains(&upper.as_str())
+                    || ["KERF_", "XDG_", "DYLD_"]
+                        .iter()
+                        .any(|prefix| upper.starts_with(prefix))
+                    || ["_KEY", "_BASE_URL"].iter().any(|end| upper.ends_with(end)))
+        })
+        .collect();
+    names.sort();
+    names
+}
+
 fn toml(text: &str) -> String {
     // A JSON string is a TOML basic string: the same quotes and escapes.
     Value::String(text.to_owned()).to_string()
@@ -236,6 +302,7 @@ fn arguments(
     mode: Mode,
     model: Option<&str>,
     session: Option<&str>,
+    forwarded: &[String],
 ) -> Vec<String> {
     let mut server_args: Vec<String> = server.args.iter().map(|arg| (*arg).to_owned()).collect();
     server_args.extend(["--dir".to_owned(), directory.to_string_lossy().into_owned()]);
@@ -249,6 +316,8 @@ fn arguments(
         // Nobody is there to approve: what the sandbox does not allow fails.
         "approval_policy=\"never\"".to_owned(),
         "web_search=\"live\"".to_owned(),
+        // Its commands get the few variables a shell needs, not Kerf's keys.
+        "shell_environment_policy.inherit=\"core\"".to_owned(),
         format!("developer_instructions={}", toml(EDITOR_GUIDE)),
         format!(
             "mcp_servers.{SERVER}.command={}",
@@ -261,10 +330,29 @@ fn arguments(
             toml(&kerfd.to_string_lossy()),
             toml(mode.name())
         ),
+        format!(
+            "mcp_servers.{SERVER}.env_vars=[{}]",
+            forwarded
+                .iter()
+                .map(|name| toml(name))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        // A making waits for its service and a script for its own timeout, far past the
+        // minute Codex gives a tool; the editor's own binary, serving, is slow to start.
+        format!("mcp_servers.{SERVER}.tool_timeout_sec={TOOL_TIMEOUT_SECONDS}"),
+        format!("mcp_servers.{SERVER}.startup_timeout_sec={STARTUP_TIMEOUT_SECONDS}"),
         // Kerf's tools ask the person themselves (proposals, makings, scripts): Codex's own
         // approval of a tool that writes would refuse every one, with nobody to answer.
         format!("mcp_servers.{SERVER}.default_tools_approval_mode=\"approve\""),
     ];
+    let mut overrides = overrides.to_vec();
+    if mode != Mode::Auto {
+        // Accepting edits is the project and no more, whatever the person's own Codex
+        // settings add for their terminal: no other folder, no network.
+        overrides
+            .push("sandbox_workspace_write={network_access=false,writable_roots=[]}".to_owned());
+    }
     let mut arguments = vec!["exec".to_owned()];
     if session.is_some() {
         arguments.push("resume".to_owned());
@@ -276,6 +364,8 @@ fn arguments(
     if let Some(model) = model {
         arguments.extend(["--model".to_owned(), model.to_owned()]);
     }
+    // What follows is the thread and the request, whatever they read as.
+    arguments.push("--".to_owned());
     if let Some(session) = session {
         arguments.push(session.to_owned());
     }
@@ -497,7 +587,7 @@ fn finished(details: &Details) -> (bool, ToolResultSummary) {
 /// Why a turn failed, in words for the person.
 fn failed_turn(why: &str) -> String {
     let lower = why.to_lowercase();
-    if lower.contains("401") || lower.contains("not logged in") || lower.contains("login") {
+    if lower.contains("401 unauthorized") || lower.contains("not logged in") {
         return "Codex isn't signed in. Run `codex` once in a terminal and sign in, then try \
                 again."
             .to_owned();
@@ -607,6 +697,18 @@ mod tests {
                 mode,
                 Some("gpt-x"),
                 session,
+                &forwarded(
+                    [
+                        "XDG_RUNTIME_DIR",
+                        "KERF_FFMPEG",
+                        "FAL_KEY",
+                        "PATH",
+                        "KERFD_BIN",
+                        "A B",
+                    ]
+                    .map(str::to_owned)
+                    .into_iter(),
+                ),
             )
         };
         let fresh = turn(Mode::Ask, None);
@@ -624,6 +726,15 @@ mod tests {
         // A follow-up turn goes on in Codex's own thread.
         let resumed = turn(Mode::Auto, Some("t-1"));
         assert_eq!(&resumed[..2], ["exec", "resume"]);
-        assert_eq!(&resumed[resumed.len() - 2..], ["t-1", "-"]);
+        assert_eq!(&resumed[resumed.len() - 3..], ["--", "t-1", "-"]);
+        // The server has the editor's runtime folder and Kerf's settings, by name.
+        assert!(resumed.contains(
+            &"mcp_servers.kerf.env_vars=[\"FAL_KEY\",\"KERF_FFMPEG\",\"XDG_RUNTIME_DIR\"]"
+                .to_owned()
+        ));
+        // Only where all is allowed do the person's own Codex settings widen the sandbox.
+        let pinned = "sandbox_workspace_write={network_access=false,writable_roots=[]}";
+        assert!(turn(Mode::AcceptEdits, None).contains(&pinned.to_owned()));
+        assert!(!resumed.contains(&pinned.to_owned()));
     }
 }

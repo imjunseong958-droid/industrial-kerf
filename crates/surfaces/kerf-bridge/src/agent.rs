@@ -307,7 +307,7 @@ pub(crate) fn agent_worker(
                 &mut turn_events,
             )
             .map_err(|err| {
-                if opened == sessions::Opened::Restored {
+                if opened == sessions::Opened::Restored && !err.starts_with(RESTORED_FAILED) {
                     format!("{RESTORED_FAILED}{err}")
                 } else {
                     err
@@ -403,7 +403,7 @@ pub(crate) fn agent_worker(
 
 /// How a turn on a session gone on from what was kept fails, so that it is
 /// tried once more on a fresh one.
-const RESTORED_FAILED: &str = "\u{0}restored: ";
+pub(crate) const RESTORED_FAILED: &str = "\u{0}restored: ";
 
 /// A follow-up message sent while a turn was running.
 #[derive(Clone, Debug)]

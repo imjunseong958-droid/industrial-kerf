@@ -38,11 +38,24 @@ struct Open {
     used: u64,
 }
 
+/// Whether `id` reads as a session's id (Claude Code's and Codex's are UUIDs) and not as
+/// anything else a command line takes.
+fn session_id(id: &str) -> bool {
+    id.len() <= 128
+        && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 pub(crate) struct Sessions {
     store: Store,
     folder: PathBuf,
     open: Vec<Open>,
     clock: u64,
+    /// The kept sessions (Claude Code's and Codex's ids) that no longer go on: a
+    /// conversation's file still names one until a turn ends, and it is not gone back to.
+    forgotten: Vec<String>,
 }
 
 impl Sessions {
@@ -52,6 +65,7 @@ impl Sessions {
             folder: transcripts(project),
             open: Vec::new(),
             clock: 0,
+            forgotten: Vec::new(),
         }
     }
 
@@ -113,32 +127,28 @@ impl Sessions {
 
     /// Go on in `agent` from what was kept of `conversation`.
     fn restore(&self, conversation: &str, agent: &mut Agent) -> Opened {
+        let kept = self
+            .store
+            .load(conversation)
+            .and_then(|kept| kept.claude_session)
+            .filter(|id| !self.forgotten.contains(id))
+            // The file is the project's, which may be another's: an id goes on a command
+            // line, where one that reads as a flag would be taken for one.
+            .filter(|id| session_id(id.strip_prefix(CODEX).unwrap_or(id)));
         match agent {
             Agent::Native(session, _) => match self.transcript(conversation) {
                 Some(path) if path.is_file() && session.restore(&path).is_ok() => Opened::Restored,
                 _ => Opened::New,
             },
-            Agent::ClaudeCode(session) => {
-                match self
-                    .store
-                    .load(conversation)
-                    .and_then(|kept| kept.claude_session)
-                    .filter(|id| !id.starts_with(CODEX))
-                {
-                    Some(id) => {
-                        session.resume(id);
-                        Opened::Restored
-                    }
-                    None => Opened::New,
+            Agent::ClaudeCode(session) => match kept.filter(|id| !id.starts_with(CODEX)) {
+                Some(id) => {
+                    session.resume(id);
+                    Opened::Restored
                 }
-            }
+                None => Opened::New,
+            },
             Agent::Codex(session) => {
-                match self
-                    .store
-                    .load(conversation)
-                    .and_then(|kept| kept.claude_session)
-                    .and_then(|id| id.strip_prefix(CODEX).map(str::to_owned))
-                {
+                match kept.and_then(|id| id.strip_prefix(CODEX).map(str::to_owned)) {
                     Some(id) => {
                         session.resume(id);
                         Opened::Restored
@@ -153,6 +163,14 @@ impl Sessions {
     /// for a kept session that no longer goes on.
     pub(crate) fn forget(&mut self, conversation: &str) {
         self.open.retain(|open| open.conversation != conversation);
+        if let Some(id) = self
+            .store
+            .load(conversation)
+            .and_then(|kept| kept.claude_session)
+            && !self.forgotten.contains(&id)
+        {
+            self.forgotten.push(id);
+        }
         if let Some(path) = self.transcript(conversation) {
             // None kept is as forgotten. One that stays is restored next time, and fails again.
             if let Err(error) = std::fs::remove_file(&path)

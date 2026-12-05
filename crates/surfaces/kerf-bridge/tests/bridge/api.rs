@@ -661,10 +661,70 @@ fn a_turn_on_codex_reaches_the_chat_and_the_next_goes_on_in_its_thread() {
     turn("Make it one second.", "accept-edits", Some(&conversation));
     let second = argv();
     assert_eq!(&second[..2], ["exec", "resume"], "{second:?}");
-    assert_eq!(&second[second.len() - 2..], ["thread-1", "-"], "{second:?}");
+    assert_eq!(
+        &second[second.len() - 3..],
+        ["--", "thread-1", "-"],
+        "{second:?}"
+    );
     assert!(
         second.contains(&"sandbox_mode=\"workspace-write\"".to_owned()),
         "{second:?}"
+    );
+
+    // A thread this Codex no longer has (the project came from another machine): the
+    // turn starts a thread afresh and is answered, and that one is not gone back to.
+    fs::write(
+        &codex,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *resume*) cat > /dev/null; echo 'no rollout found' >&2; \
+             exit 1;; esac\n{}",
+            HEARING_CODEX.trim_start_matches("#!/bin/sh\n")
+        ),
+    )
+    .unwrap();
+    let events = turn("And now?", "ask", Some(&conversation));
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "agent" && event["kind"] == "done"),
+        "{events:?}"
+    );
+    assert_eq!(&argv()[..2], ["exec", "--json"]);
+
+    // A kept thread that reads as a flag (a project's files are not always the
+    // person's own) is not handed to Codex.
+    let kept = project
+        .0
+        .join(".kerf/conversations")
+        .join(format!("{conversation}.json"));
+    let planted = fs::read_to_string(&kept).unwrap().replace(
+        "codex:thread-1",
+        "codex:--dangerously-bypass-approvals-and-sandbox",
+    );
+    assert!(planted.contains("--dangerously"), "{planted}");
+    fs::write(&kept, planted).unwrap();
+    drop(bridge);
+    let mut bridge = Bridge::open(&project.0, &kerfd());
+    assert!(send(
+        &mut bridge,
+        &json!({"type": "agent", "text": "Again", "provider": "codex",
+            "conversation": conversation, "permissions": "ask"})
+    ));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match poll(&mut bridge) {
+            Some(event) if event["type"] == "agent_busy" && event["busy"] == false => break,
+            Some(_) => {}
+            None => {
+                assert!(Instant::now() < deadline, "the turn did not end");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    let last = argv();
+    assert!(
+        !last.iter().any(|value| value.starts_with("--dangerously")),
+        "{last:?}"
     );
 }
 
