@@ -1026,4 +1026,7 @@ pub mod over_picture {
     pub fn overlap() -> Rgba {
         rgba(0xec5d6152)
     }
+    /// A cage handle's dot over a skinned mesh, across, in points: as it lies, and in hand.
+    pub const CAGE_DOT: f32 = 8.0;
+    pub const CAGE_DOT_HELD: f32 = 10.0;
 }

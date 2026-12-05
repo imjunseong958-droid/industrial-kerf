@@ -112,7 +112,17 @@ def _fmt_scalar_kf(v: Any) -> str:
     return _quote(s)
 
 
+class _KeyedText(str):
+    """A keyframe group whose keys hold text, not numbers (a mesh clip's keyed cage `handles`),
+    as the document wrote it, braces and all. The SDK does not read inside it, and `_fmt_value`
+    writes it back unchanged."""
+
+    __slots__ = ()
+
+
 def _fmt_value(v: Any, rate: float = 30.0, *, key: str | None = None) -> str:
+    if isinstance(v, _KeyedText):
+        return str(v)
     if isinstance(v, bool):
         return "true" if v else "false"
     if isinstance(v, (int, float)):

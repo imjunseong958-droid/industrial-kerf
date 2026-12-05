@@ -930,6 +930,153 @@ fn typed_ops_apply_atomically_and_replay_by_key() {
 }
 
 #[test]
+fn a_typed_edit_keyframes_cage_handles_and_undo_puts_their_text_back() {
+    let (mut runtime, directory) = kernel_runtime("handles");
+    edit(
+        &mut runtime,
+        "track add V2 video\noverwrite gen=mesh@1 at=0f dur=48f on=V2 as=cage handles=\"0:0.1,0,0 top:0,0.2,0\"",
+        0,
+    )
+    .unwrap();
+    let still = runtime.document(false);
+    assert!(
+        still.contains("handles=\"0:0.1,0,0 top:0,0.2,0\""),
+        "{still}"
+    );
+    // Keys as the editor sends them: each value the handles at its frame, as one text.
+    let keyed = |at_twelve: &str| -> Vec<EditOp> {
+        serde_json::from_value(
+            json!([{"op": "set", "clip": "cage", "props": {"handles": {"keys": [
+                {"at": 12, "value": at_twelve, "interp": "linear"},
+                {"at": 24, "value": "0:0,0,0", "interp": "ease"},
+                {"at": 0, "value": "0:0,0,0", "interp": "0.3,0,0.7,1"}
+            ]}}}]),
+        )
+        .unwrap()
+    };
+    let moving = keyed("0:0.1,0,0,0,0,10;top:0,0.2,0");
+    assert!(matches!(
+        &moving[0],
+        EditOp::Set { props, .. } if matches!(props["handles"], crate::EditParam::Keyed(_))
+    ));
+    let state = runtime
+        .apply_ops_request("ui", "handles-1", moving, 1)
+        .unwrap();
+    assert_eq!(state.revision, 2);
+    let written =
+        "handles={0f:0:0,0,0:0.3,0,0.7,1 12f:0:0.1,0,0,0,0,10;top:0,0.2,0 24f:0:0,0,0:ease}";
+    assert!(
+        runtime.document(false).contains(written),
+        "{}",
+        state.document
+    );
+    assert_eq!(
+        runtime.state.past[1].script,
+        format!("set cage {written}\n")
+    );
+
+    // What the editor reads of them at a frame is what the engine poses the mesh with there.
+    let shown = state.timeline["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|track| track["clips"].as_array().unwrap())
+        .find(|clip| clip["id"] == "cage")
+        .unwrap()["props"]["handles"]
+        .clone();
+    let shown: kerf_protocol::ViewParam = serde_json::from_value(shown).unwrap();
+    let project = kerf_lang::parse_document(&runtime.document(false), Catalog::builtin())
+        .unwrap()
+        .project;
+    let kerf_model::Content::Generator { params, .. } = &project.clip("cage").unwrap().content
+    else {
+        panic!("cage is a generator");
+    };
+    // The editor counts a frame's place between two keys in seconds and the engine in flicks, so
+    // the two agree to the last bits of a number, not in every digit written.
+    let numbers = |text: &str| -> Vec<(String, Vec<f64>)> {
+        let handles = kerf_model::handles::parse_key(text).unwrap();
+        let numbers = |handle: &kerf_model::handles::Handle| {
+            let turn = handle.turn.into_iter().flatten();
+            handle.by.into_iter().chain(turn).collect()
+        };
+        handles
+            .iter()
+            .map(|handle| (handle.target.clone(), numbers(handle)))
+            .collect()
+    };
+    for frame in 0..=26 {
+        let at = kerf_model::Rate::FPS_24.time_of(frame);
+        let kerf_model::Value::Text(posed) = params["handles"].value_at(at) else {
+            panic!("handles are a text");
+        };
+        let read = shown.value_at(at.seconds());
+        let (read, posed) = (numbers(read.as_str().unwrap()), numbers(&posed));
+        let same = read.len() == posed.len()
+            && read.iter().zip(&posed).all(|((one, a), (other, b))| {
+                one == other
+                    && a.len() == b.len()
+                    && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9)
+            });
+        assert!(same, "frame {frame}: read {read:?}, posed {posed:?}");
+    }
+    // At a key they are the key as it is written, whatever curve leaves it.
+    assert_eq!(shown.value_at(0.0), json!("0:0,0,0"));
+    assert_eq!(shown.value_at(0.5), json!("0:0.1,0,0,0,0,10;top:0,0.2,0"));
+    // Halfway from the second key to the third, each handle is halfway: the one both keys
+    // name, and the one only the second does.
+    assert_eq!(shown.value_at(0.75), json!("0:0.05,0,0,0,0,5;top:0,0.1,0"));
+
+    // A key that does not read is refused as a document would refuse it, and changes nothing.
+    for (unread, why) in [
+        ("0:0.1,0,0 top:0,0.2,0", "no space"),
+        ("0:0,0", "should read id:dx,dy,dz"),
+        ("0:0,0,0;0:1,0,0", "twice"),
+        ("", "needs a handle"),
+    ] {
+        let error = runtime
+            .apply_ops_request("ui", &unique_id(), keyed(unread), 2)
+            .unwrap_err();
+        assert_eq!(error.code.as_str(), "EDIT_REJECTED", "{unread}: {error:?}");
+        assert!(error.message.contains(why), "{unread}: {error:?}");
+        assert!(runtime.document(false).contains(written));
+        assert_eq!(runtime.snapshot().revision, 2);
+    }
+    // No other text takes keys.
+    let other: Vec<EditOp> = serde_json::from_value(json!([{"op": "set", "clip": "cage",
+        "props": {"animation": {"keys": [{"at": 0, "value": "0:0,0,0", "interp": "linear"}]}}}]))
+    .unwrap();
+    let error = runtime
+        .apply_ops_request("ui", &unique_id(), other, 2)
+        .unwrap_err();
+    assert!(
+        error.message.contains("`animation` cannot be animated"),
+        "{error:?}"
+    );
+
+    let undone = undo(&mut runtime, 2).unwrap();
+    assert_eq!(runtime.document(false), still);
+
+    // A script says the same keys in a document's words, as an agent's edit does, and a key
+    // that does not read is refused where the script is read.
+    let error = edit(&mut runtime, "set cage handles={0f:0:0,0}", undone.revision).unwrap_err();
+    assert!(
+        error.message.contains("should read id:dx,dy,dz"),
+        "{error:?}"
+    );
+    assert_eq!(runtime.document(false), still);
+    let said = edit(
+        &mut runtime,
+        &format!("set cage {written}"),
+        undone.revision,
+    )
+    .unwrap();
+    assert!(said.document.contains(written), "{}", said.document);
+    drop(runtime);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
 fn a_typed_attach_has_a_clip_follow_another_as_the_timeline_then_says() {
     let (mut runtime, directory) = kernel_runtime("attach");
     edit(

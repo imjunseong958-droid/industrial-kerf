@@ -3,12 +3,14 @@
 //! it and goes to kerfd as one edit when its button comes up, drawn where
 //! it was dropped until kerfd answers; a double-click on the path's curve
 //! adds a point; Delete takes what is chosen; Start Motion Path gives a
-//! clip its first path.
+//! clip its first path. A skinned mesh's cage is asked of the bridge as the
+//! stage draws, and a drag of one of its joints is one edit of its `handles`.
 
+use super::cage;
 use super::gizmo;
 use super::overlay::{self, Pt};
 use super::picture::{apart, to_pt};
-use super::shown::{window_to_share, Drag, Shown};
+use super::shown::{share_to_window, shows_program, window_to_share, Drag, Shown};
 use super::tools::MaskTool;
 use super::{ensure_keys, RemoveChosen, StageView};
 use editor_session::session::Session;
@@ -26,6 +28,8 @@ use std::time::{Duration, Instant};
 pub(super) const DRAG_START: f64 = 3.0;
 /// How long an outline or a path let go waits where it was dropped for kerfd's answer.
 const HOLD: Duration = Duration::from_millis(1500);
+/// How long a cage asked of the bridge is waited for before it is asked for again.
+const CAGE_ASKS_AGAIN: Duration = Duration::from_secs(2);
 
 impl StageView {
     pub(super) fn set_cursor(&mut self, cursor: Option<CursorStyle>, cx: &mut Context<Self>) {
@@ -42,7 +46,9 @@ impl StageView {
                 Some(CursorStyle::ClosedHand)
             }
             Some(Drag::Draw { .. } | Drag::FitBox { .. }) => Some(CursorStyle::Crosshair),
-            Some(Drag::Mask { .. } | Drag::Point { .. }) => Some(CursorStyle::PointingHand),
+            Some(Drag::Mask { .. } | Drag::Point { .. } | Drag::CageHandle { .. }) => {
+                Some(CursorStyle::PointingHand)
+            }
             Some(Drag::Added { .. }) | None => None,
         }
     }
@@ -190,6 +196,29 @@ impl StageView {
             self.chosen_point = None;
         }
         let chosen = self.chosen_mask(cx);
+        // A cage's joint first: it lies on the mesh the gizmo's arms cross.
+        if let Some(cage) = &shown.cage
+            && let Some(which) = cage::hit_cage(cage, picture, at)
+        {
+            self.choose_mask(None, cx);
+            self.chosen_point = None;
+            // A joint let go a moment ago is where the bridge has yet to say: the press is
+            // the cage's, and nothing moves until it has.
+            let waits = matches!(&self.held, Some((Drag::CageHandle { .. }, _, _)));
+            if let (false, Some(dot)) = (waits, cage.dots[which].at) {
+                let (x, y) = share_to_window(picture, dot);
+                self.drag = Some(Drag::CageHandle {
+                    clip,
+                    cage: Box::new(cage.clone()),
+                    which,
+                    by: [0.0; 3],
+                    held: (x - at.0, y - at.1),
+                    pressed: at,
+                    moved: false,
+                });
+            }
+            return true;
+        }
         if let Some(gizmo) = &shown.gizmo
             && let Some(handle) = gizmo::hit_gizmo(gizmo, picture, at)
         {
@@ -314,6 +343,12 @@ impl StageView {
             let chosen = self.chosen_mask(cx);
             let chosen = chosen.as_deref();
             let cursor = if shown
+                .cage
+                .as_ref()
+                .is_some_and(|cage| cage::hit_cage(cage, canvas, at).is_some())
+            {
+                Some(CursorStyle::PointingHand)
+            } else if shown
                 .gizmo
                 .as_ref()
                 .is_some_and(|g| gizmo::hit_gizmo(g, canvas, at).is_some())
@@ -430,6 +465,25 @@ impl StageView {
                 *moved = true;
                 *now = gizmo::apply_gizmo_drag(start_gizmo, picture, *handle, *start, *pressed, at);
             }
+            Some(Drag::CageHandle {
+                cage,
+                which,
+                by,
+                held,
+                pressed,
+                moved,
+                ..
+            }) => {
+                if !*moved && apart(at, *pressed) < DRAG_START {
+                    return;
+                }
+                *moved = true;
+                let to = window_to_share(picture, (at.0 + held.0, at.1 + held.1));
+                // Where it cannot go, as behind the camera, it stays where it last was.
+                if let Some(to) = cage::apply_cage_drag(cage, *which, to) {
+                    *by = to;
+                }
+            }
             Some(Drag::Added { .. }) | None => return,
         }
         cx.notify();
@@ -541,6 +595,30 @@ impl StageView {
                     None => return,
                 }
             }
+            Drag::CageHandle {
+                clip,
+                cage,
+                which,
+                by,
+                moved: true,
+                ..
+            } => {
+                let fps = if self.program.fps > 0.0 {
+                    self.program.fps
+                } else {
+                    24.0
+                };
+                let op = overlay::clip_in(&self.program, clip).and_then(|(found, _)| {
+                    // At the moment the cage is of, which is when the joint was moved.
+                    let clip_time = cage.position - found.timeline_start;
+                    let clip_frame = (clip_time * fps).round() as i64;
+                    cage::cage_edit_op_for_clip(found, clip_frame, clip_time, cage, *which, *by)
+                });
+                match op {
+                    Some(op) => op,
+                    None => return,
+                }
+            }
             _ => return,
         };
         self.send_held(drag, op, cx);
@@ -600,6 +678,49 @@ impl StageView {
         if let Some((_, _, at)) = &self.held {
             self.hold_ends.at(*at + HOLD, cx);
         }
+    }
+
+    /// Asks the bridge where the chosen clip's cage is, as the stage draws: whenever the
+    /// clip chosen, the document's revision or the playhead is not what the last answer is
+    /// of, one question at a time ([`cage::cage_asks`]). A joint let go stays as it was
+    /// dropped until the answer for the document its edit left has come.
+    pub(super) fn follow_cage(&mut self, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let state = &session.state;
+        let shows = session.connected() && shows_program(state, session.timeline().has_clips());
+        let wanted = cage::cage_ask(
+            &self.program,
+            session.selection.first().map(String::as_str),
+            state.position,
+            session.revision(),
+            shows,
+            state.playing,
+        );
+        let Some(wanted) = wanted else {
+            self.cage_asked = None;
+            return;
+        };
+        let answer = state.cage.as_ref();
+        if answer.is_some_and(|answer| cage::cage_answers(answer, &wanted)) {
+            if matches!(&self.held, Some((Drag::CageHandle { .. }, sent_at, _)) if *sent_at != wanted.revision)
+            {
+                self.held = None;
+            }
+            return;
+        }
+        // An answer that never came, its bridge gone meanwhile, is not waited for for ever.
+        let asked = self
+            .cage_asked
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < CAGE_ASKS_AGAIN)
+            .map(|(asked, _)| asked);
+        if !cage::cage_asks(&wanted, asked, answer) {
+            return;
+        }
+        let sent = self.session.update(cx, |session, _| {
+            session.ask_mesh_handles(&wanted.clip, wanted.at)
+        });
+        self.cage_asked = sent.then(|| (wanted, Instant::now()));
     }
 
     /// Whether Delete has something here to take: a point of the path

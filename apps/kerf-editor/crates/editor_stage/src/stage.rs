@@ -21,6 +21,7 @@
 //! for only while the light runs.
 
 mod activity;
+pub mod cage;
 mod caption;
 mod editing;
 pub mod gizmo;
@@ -39,6 +40,10 @@ mod tools;
 mod transport;
 
 pub use activity::{kerf_cutting, pulse_level};
+pub use cage::{
+    apply_cage_drag, cage_answers, cage_ask, cage_asks, cage_edit_op_for_clip, cage_for_clip,
+    hit_cage, Cage, CageAsk, CageDot, CAGE_REACH,
+};
 pub use gizmo::{
     apply_gizmo_drag, gizmo_edit_op, gizmo_edit_op_for_clip, gizmo_for_clip, gizmo_readout,
     hit_gizmo, Gizmo3d, GizmoHandle, GizmoPose,
@@ -282,6 +287,9 @@ pub struct StageView {
     /// What a drag let go, drawn where it was dropped until kerfd's
     /// snapshot (the revision it was sent at) says where it is.
     held: Option<(Drag, u64, Instant)>,
+    /// The cage last asked of the bridge, and when: the next is asked once this one is
+    /// answered ([`cage::cage_asks`]).
+    cage_asked: Option<(cage::CageAsk, Instant)>,
     cursor: Option<CursorStyle>,
     /// The transport's commands' keys in the keymap they were read for, as
     /// the system writes them.
@@ -392,6 +400,7 @@ impl StageView {
             caption_fit: RefCell::new(None),
             drag: None,
             held: None,
+            cage_asked: None,
             cursor: None,
             keys: (String::new(), HashMap::new()),
             cut_seen: HashSet::new(),
@@ -427,11 +436,12 @@ impl StageView {
                 // What a drag let go is drawn where kerfd says once
                 // a snapshot after the one it was sent at has come.
                 let revision = self.session.read(cx).revision();
-                if self
-                    .held
-                    .as_ref()
-                    .is_some_and(|(_, sent_at, _)| *sent_at != revision)
-                {
+                // A cage's joint is where only the bridge can say, asked once the
+                // snapshot is here: it stays as dropped until that answer
+                // ([`Self::follow_cage`]).
+                if self.held.as_ref().is_some_and(|(drag, sent_at, _)| {
+                    *sent_at != revision && !matches!(drag, Drag::CageHandle { .. })
+                }) {
                     self.held = None;
                 }
             }
@@ -547,6 +557,7 @@ impl StageView {
         self.end_wipe(cx);
         let chip = self.follow_activity(cx);
         self.follow_held(cx);
+        self.follow_cage(cx);
         self.follow_posters(cx);
         if self.area.get().is_some() {
             self.follow_overlap(cx);

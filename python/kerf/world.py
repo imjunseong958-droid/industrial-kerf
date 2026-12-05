@@ -90,7 +90,7 @@ except ImportError:  # pragma: no cover
     Image = None  # type: ignore[assignment]
 
 from .glb import GlbDocument, Material, Scene3D, _encode_png_rgb, read_glb
-from .project import Project, _find_kerf_bin, _fmt_num, _kerf_lines, _scan_kerf_ids, _split_kerf_tokens
+from .project import Project, _find_kerf_bin, _fmt_num, _kerf_lines, _KeyedText, _scan_kerf_ids, _split_kerf_tokens
 from .vision import _load_rgb, _resample_f32_bilinear, euclidean_distance_transform
 
 
@@ -1081,6 +1081,10 @@ class WorldObject:
     base_track: list[tuple[float, SE3]] = field(default_factory=list)
     delta_track: list[tuple[float, SE3]] = field(default_factory=list)
     _handle_deltas: dict[int, list[tuple[float, SE3]]] = field(default_factory=dict)
+    # Keyframed `handles={...}` the object's clip holds, as the document wrote it. The SDK does
+    # not read inside it: it is written back unchanged, unless a `t=0` handle edit made here says
+    # the handles anew or `reset_edits()` takes them off.
+    _keyed_handles: _KeyedText | None = field(default=None, repr=False)
     # Canonical mesh payload of a video-extracted object: with the fields above it is what the
     # object's content-addressed `.glb` is written from.
     _mesh_positions_world: Any = None  # np.ndarray (N, 3) float64
@@ -1261,6 +1265,7 @@ class WorldObject:
         was_animated = self.has_animated_handle_edits()
         self.delta_track = [(0.0, SE3.identity())]
         self._handle_deltas.clear()
+        self._keyed_handles = None
         if was_animated:
             self._glb_dirty = True
         return self
@@ -3072,6 +3077,8 @@ class World:
             static_handles_str = obj.format_static_handles()
             if static_handles_str:
                 props["handles"] = static_handles_str
+            elif obj._keyed_handles is not None:
+                props["handles"] = obj._keyed_handles
             if obj.has_animated_handle_edits():
                 props["animation"] = "cage"
                 props["past_end"] = "hold"
@@ -4140,7 +4147,10 @@ class World:
                     obj.title_size = _keep_exact(obj.title_size, _eval_kf_float(oprops["size"], 0.0, obj.title_size))
 
             if "handles" in oprops:
-                raw_h = str(oprops["handles"])
+                # Keyed handles are kept whole and say no static handle: `_parse_handles_str` reads none in them.
+                keyed_h = oprops["handles"] if isinstance(oprops["handles"], _KeyedText) else None
+                obj._keyed_handles = keyed_h
+                raw_h = "" if keyed_h is not None else str(oprops["handles"])
                 parsed_h = _parse_handles_str(raw_h, obj.handles)
                 # Remove prior static handles; keep any animated tracks untouched unless overridden.
                 for hk in list(obj._handle_deltas):
@@ -4151,6 +4161,7 @@ class World:
                         obj._handle_deltas[h_idx] = [(0.0, h_se3)]
             elif is_full_clip or "handles" in cleared:
                 # A whole clip without `handles=` (or one that resets it) has no static handle edit.
+                obj._keyed_handles = None
                 for hk in list(obj._handle_deltas):
                     if not obj._is_handle_track_animated(obj._handle_deltas[hk]):
                         del obj._handle_deltas[hk]
@@ -4773,6 +4784,11 @@ def _parse_kerf_doc(
                 target["props"]["parent"] = _unquote_kerf(raw_v)
                 continue
             if skip_meta and k in meta_keys:
+                continue
+            if k == "handles" and raw_v.startswith("{") and raw_v.endswith("}"):
+                # A key of cage handles holds handles text (`12f:0:0.1,0,0;top:0,0.2,0:ease`),
+                # which is no number to read: the group stays as it is written.
+                target["props"][k] = _KeyedText(raw_v)
                 continue
             target["props"][k] = _parse_kerf_param_value(raw_v, rate)
 

@@ -1,9 +1,11 @@
-//! What the picture shows over the chosen clip: its masks and motion path
-//! as they land on the picture (`Shown`), what a press on them hits, what a
-//! press follows until its button comes up (`Drag`) and what a mask tool
-//! has drawn so far (`Drawn`); and whether the picture shows the program at
-//! all, so that they can be drawn on ([`shows_program`]).
+//! What the picture shows over the chosen clip: its masks and motion path,
+//! and a skinned mesh's cage, as they land on the picture (`Shown`), what a
+//! press on them hits, what a press follows until its button comes up
+//! (`Drag`) and what a mask tool has drawn so far (`Drawn`); and whether the
+//! picture shows the program at all, so that they can be drawn on
+//! ([`shows_program`]).
 
+use super::cage::{self, Cage, CageAsk};
 use super::gizmo::{self, Gizmo3d, GizmoHandle, GizmoPose};
 use super::overlay::{self, Affine, MotionPath, Outline, Projective, Pt};
 use super::picture::{apart, to_pt};
@@ -47,13 +49,21 @@ pub(super) struct Shown {
     pub(super) gizmo: Option<Gizmo3d>,
     /// Active 3D gizmo drag handle & live pose readout while dragging.
     pub(super) gizmo_active: Option<(GizmoHandle, GizmoPose)>,
+    /// The cage of a skinned mesh clip, where the bridge has answered for what is shown, or
+    /// as a drag has it.
+    pub(super) cage: Option<Cage>,
+    /// Which of its joints a drag has moved.
+    pub(super) cage_active: Option<usize>,
 }
 
 impl Shown {
     /// Whether the picture's clicks are its own: there is something to drag.
     /// A path is only here while some of it can be seen (`Stage::overlays`).
     pub(super) fn edits(&self) -> bool {
-        self.edits_masks() || self.path.is_some() || self.gizmo.is_some()
+        self.edits_masks()
+            || self.path.is_some()
+            || self.gizmo.is_some()
+            || self.cage.as_ref().is_some_and(Cage::shows)
     }
 
     /// Whether its masks take the picture's clicks: it has some, and its
@@ -302,6 +312,21 @@ pub(super) enum Drag {
     },
     /// Dragging a normalized `[0..1]` canvas bounding box for zero-model `Fit 3D`.
     FitBox { clip: String, from: Pt, to: Pt },
+    /// A joint of a skinned mesh's cage. `cage` is the cage as it was pressed, which the
+    /// drag is worked out from and which is drawn, with the joint moved, until the bridge
+    /// answers for the document the drag's edit leaves.
+    CageHandle {
+        clip: String,
+        cage: Box<Cage>,
+        /// Which of the cage's joints.
+        which: usize,
+        /// What the joint's entry says more than the document does, as the drag has it.
+        by: [f64; 3],
+        /// From the pointer to the dot, so the dot does not jump to it.
+        held: Pt,
+        pressed: Pt,
+        moved: bool,
+    },
 }
 
 /// What a mask tool or `Fit 3D` box tool has drawn so far, as the picture shows it.
@@ -358,6 +383,7 @@ impl StageView {
             }
         }
         let gizmo = gizmo::gizmo_for_clip(&self.program, clip, state.position, gizmo_override);
+        let (cage, cage_active) = self.cage_shown(session, clip);
         let mut shown = Shown {
             clip: clip.clone(),
             placement,
@@ -368,6 +394,8 @@ impl StageView {
             sampled: None,
             gizmo,
             gizmo_active,
+            cage,
+            cage_active,
         };
         for drag in [
             self.held.as_ref().map(|(drag, _, _)| drag),
@@ -396,6 +424,53 @@ impl StageView {
             shown.path = None;
         }
         Some(shown)
+    }
+
+    /// The cage of the chosen clip `clip` as the picture shows it now, and which of its
+    /// joints a drag has moved. A joint in hand, or let go and not yet answered for, is drawn
+    /// from the cage it was pressed on, where the drag has it. Else it is the bridge's answer
+    /// when that is of this clip, this revision and this moment, and none while the program
+    /// plays or the answer is of something else.
+    fn cage_shown(&self, session: &Session, clip: &str) -> (Option<Cage>, Option<usize>) {
+        let state = &session.state;
+        let dragged = [
+            self.drag.as_ref(),
+            self.held.as_ref().map(|(drag, _, _)| drag),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|drag| match drag {
+            Drag::CageHandle {
+                clip: of,
+                cage,
+                which,
+                by,
+                moved,
+                ..
+            } if of == clip && cage.position == state.position => {
+                Some((cage.moved(*which, *by), moved.then_some(*which)))
+            }
+            _ => None,
+        });
+        if let Some((cage, active)) = dragged {
+            return (Some(cage), active);
+        }
+        if state.playing {
+            return (None, None);
+        }
+        let ask = CageAsk {
+            clip: clip.to_owned(),
+            revision: session.revision(),
+            at: state.position,
+        };
+        let cage = state
+            .cage
+            .as_ref()
+            .filter(|answer| cage::cage_answers(answer, &ask))
+            .and_then(|answer| {
+                cage::cage_for_clip(&self.program, clip, state.position, &answer.handles)
+            });
+        (cage, None)
     }
 
     /// The overlays as last drawn: what a press and the pointer hit.

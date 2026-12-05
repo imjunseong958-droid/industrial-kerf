@@ -1,12 +1,16 @@
 //! 3D viewport interactivity over Kerf's deterministic compositor & zero-model 4D engine:
 //! - O(1) `Pass::Ids` pixel picking (`pick_clip_at`) matching exact non-antialiased clip ID colors
 //!   from [`kerf_compose::Compositor::ids`] so clicking any 3D mesh or occluded layer selects it.
+//! - Where a skinned mesh clip's cage joints are (`Command::MeshHandles`), posed as its
+//!   `handles` have them, for the handles the stage draws over the picture and drags.
 //! - Zero-model drag-box 4D rigid fitting (`plan_fit_3d`) invoking
 //!   [`kerf_engine::analysis::adjoint_fit::fit_clip_rigid_4d`] directly from a normalized viewport
 //!   bounding box `[x0, y0, x1, y1]`, either refitting an existing `gen=mesh` clip or spawning a
 //!   fitted `gen=mesh@1` proxy clip on `V_3d` over a video clip.
 
-use crate::event::{Event, Fit3dEvent, Fit3dStatus, TrackCameraEvent, TrackCameraStatus};
+use crate::event::{
+    Event, Fit3dEvent, Fit3dStatus, MeshHandle, TrackCameraEvent, TrackCameraStatus,
+};
 use crate::wake::Outbox;
 use crate::{emit, Shared};
 use kerf_compose::{Accel, ComposeOptions, Compositor, Pass};
@@ -146,6 +150,77 @@ pub(crate) fn spawn_pick_clip(shared: Arc<Shared>, tx: Outbox, x: f64, y: f64, a
                 .flatten()
         });
         emit(&tx, Event::PickedClip { clip, x, y, at });
+    });
+}
+
+/// Where the joints of the skin of the file of the `gen=mesh` clip `clip` are at `at` seconds in
+/// `sequence` of `project` (its first with none), as the clip's `animation` and its `handles`
+/// have them then: what its `handles` move ([`kerf_compose::Compositor::mesh_handles`]). None
+/// for a clip that is no mesh of a file, for a file with no skin, and outside the clip.
+fn mesh_handles_at(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: Option<&str>,
+    clip: &str,
+    at: f64,
+) -> Result<Vec<MeshHandle>, String> {
+    let Some(at) = Some(at)
+        .filter(|at| at.is_finite() && *at >= 0.0)
+        .and_then(Time::from_seconds)
+    else {
+        return Err("a time must be finite and no earlier than 0".to_owned());
+    };
+    let Some(seq) = sequence
+        .and_then(|id| project.sequence(id))
+        .or_else(|| project.sequences.first())
+    else {
+        return Ok(Vec::new());
+    };
+    // Nothing is drawn for it: it is asked of the plan a frame would be drawn from.
+    let options = ComposeOptions {
+        sequence: Some(seq.id.as_str().to_owned()),
+        accel: Accel::Never,
+        ..ComposeOptions::default()
+    };
+    let compositor = Compositor::new(project, catalog, &options).map_err(|err| err.to_string())?;
+    Ok(compositor
+        .mesh_handles(clip, at)
+        .into_iter()
+        .map(|handle| MeshHandle {
+            index: handle.index,
+            name: handle.name,
+            world: handle.world,
+            axes: handle.axes,
+        })
+        .collect())
+}
+
+/// Answer [`Command::MeshHandles`](crate::Command::MeshHandles) from a worker thread, of the
+/// project as the bridge has it: [`Event::MeshHandles`], with none where it cannot be asked.
+pub(crate) fn spawn_mesh_handles(
+    shared: Arc<Shared>,
+    tx: Outbox,
+    clip: String,
+    at: f64,
+    revision: Option<u64>,
+) {
+    shared.workers.clone().spawn("bridge:cage3d", move || {
+        let project = shared.model.lock().ok().and_then(|m| m.clone());
+        let catalog = shared.catalog();
+        let seq = shared.active_sequence();
+        let handles = project
+            .as_ref()
+            .and_then(|project| mesh_handles_at(project, &catalog, seq.as_deref(), &clip, at).ok())
+            .unwrap_or_default();
+        emit(
+            &tx,
+            Event::MeshHandles {
+                clip,
+                at,
+                revision,
+                handles,
+            },
+        );
     });
 }
 

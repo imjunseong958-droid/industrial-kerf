@@ -983,6 +983,149 @@ fn direct_frame_and_render_multipass_work_without_kerfd() {
     assert!(std::fs::metadata(&mov).unwrap().len() > 200);
 }
 
+/// Run `kerf` with `script` on its stdin, as `kerf edit <doc> --script -` reads one.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test invokes the built kerf binary directly, writes its stdin and waits on it"
+)]
+fn kerf_direct_reading(script: &str, words: &[&str]) -> (String, String, bool) {
+    use std::io::Write as _;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kerf"))
+        .args(words)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("kerf runs");
+    child
+        .stdin
+        .take()
+        .expect("kerf's stdin")
+        .write_all(script.as_bytes())
+        .expect("kerf reads its script");
+    let output = child.wait_with_output().expect("kerf ends");
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        output.status.success(),
+    )
+}
+
+/// A `.glb` of a sheet 2 across and 1 up hung on two bones at the middle of its foot: `left`
+/// has its left corners and `right` its right ones.
+fn write_hung_sheet(path: &Path) {
+    let floats =
+        |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    // Corners from the top left round by the top right.
+    let places = floats(&[-1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
+    let joints: [u8; 16] = [0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+    let weights = floats(&[1.0, 0.0, 0.0, 0.0].repeat(4));
+    let indices: Vec<u8> = [0u16, 1, 2, 0, 2, 3]
+        .iter()
+        .flat_map(|i| i.to_le_bytes())
+        .collect();
+    let mut binary = Vec::new();
+    let mut views = Vec::new();
+    for bytes in [&places[..], &joints[..], &weights[..], &indices[..]] {
+        views.push(
+            serde_json::json!({"buffer": 0, "byteOffset": binary.len(), "byteLength": bytes.len()}),
+        );
+        binary.extend_from_slice(bytes);
+        binary.resize(binary.len().next_multiple_of(4), 0);
+    }
+    let json = serde_json::json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0, 1, 2]}],
+        "nodes": [{"mesh": 0, "skin": 0}, {"name": "left"}, {"name": "right"}],
+        "skins": [{"joints": [1, 2]}],
+        "meshes": [{"primitives": [{
+            "attributes": {"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2},
+            "indices": 3,
+        }]}],
+        "buffers": [{"byteLength": binary.len()}],
+        "bufferViews": views,
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5121, "count": 4, "type": "VEC4"},
+            {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC4"},
+            {"bufferView": 3, "componentType": 5123, "count": 6, "type": "SCALAR"},
+        ],
+    });
+    let mut json = serde_json::to_vec(&json).unwrap();
+    json.resize(json.len().next_multiple_of(4), b' ');
+    let total = 12 + 8 + json.len() + 8 + binary.len();
+    let mut bytes = Vec::with_capacity(total);
+    bytes.extend_from_slice(b"glTF");
+    bytes.extend_from_slice(&2u32.to_le_bytes());
+    bytes.extend_from_slice(&(total as u32).to_le_bytes());
+    bytes.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(b"JSON");
+    bytes.extend_from_slice(&json);
+    bytes.extend_from_slice(&(binary.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(b"BIN\0");
+    bytes.extend_from_slice(&binary);
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn keyframed_handles_set_from_a_terminal_bend_a_mesh_frame_by_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    write_hung_sheet(&dir.path().join("hung.glb"));
+    let doc = dir.path().join("project.kerf");
+    let still = "kerf 1\nproject name=\"cage\"\n\nsequence s1 name=\"\" rate=24 size=320x180 audio=48000 start=00:00:00:00\n  track V1 video\n    clip thing gen=mesh@1 at=00:00:00:00 dur=00:00:02:00\n      set height=0.5 file=\"hung.glb\" handles=\"right:0,0,0\"\n";
+    std::fs::write(&doc, still).unwrap();
+    let doc = doc.to_str().unwrap();
+    let frame = |at: &str| {
+        let out = dir.path().join(format!("{at}.png"));
+        let (stdout, stderr, ok) =
+            kerf_direct(&["frame", doc, "--at", at, "--out", out.to_str().unwrap()]);
+        assert!(
+            ok,
+            "kerf frame --at {at} failed: stdout={stdout} stderr={stderr}"
+        );
+        std::fs::read(&out).unwrap()
+    };
+    // Held still, the mesh is one picture throughout.
+    let rest = frame("0f");
+    assert!(rest.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(frame("12f"), rest);
+
+    // A key that does not read is refused where it is written, and the file is as it was.
+    let (stdout, stderr, ok) = kerf_direct_reading(
+        "set thing handles={0f:right:0,0,0 24f:right:0,-0.2}\n",
+        &["edit", doc, "--script", "-"],
+    );
+    assert!(!ok, "a key of two numbers was taken: {stdout}");
+    assert!(
+        format!("{stdout}{stderr}").contains("should read id:dx,dy,dz"),
+        "stdout={stdout} stderr={stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(doc).unwrap(), still);
+
+    // Keyed, its right side rises and turns over a second, and then stays.
+    let keys = "handles={0f:right:0,0,0 24f:right:0,-0.2,0,0,0,40:ease}";
+    let (stdout, stderr, ok) = kerf_direct_reading(
+        &format!("set thing {keys}\n"),
+        &["edit", doc, "--script", "-"],
+    );
+    assert!(ok, "kerf edit failed: stdout={stdout} stderr={stderr}");
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(
+        std::fs::read_to_string(doc).unwrap(),
+        still.replace("handles=\"right:0,0,0\"", keys)
+    );
+    let (stdout, stderr, ok) = kerf_direct(&["check", doc]);
+    assert!(ok, "kerf check failed: stdout={stdout} stderr={stderr}");
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(report["ok"], true, "{report}");
+    let (start, middle, end) = (frame("0f"), frame("12f"), frame("24f"));
+    assert_eq!(start, rest, "the first key leaves the mesh where it was");
+    assert!(middle != start && middle != end && end != start);
+    assert_eq!(frame("40f"), end, "past the last key the mesh stays");
+}
+
 #[test]
 fn direct_export_and_missing_glyph_check_work_without_kerfd() {
     let dir = tempfile::tempdir().unwrap();

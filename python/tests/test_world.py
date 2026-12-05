@@ -465,6 +465,32 @@ def clip_line(doc: str, clip_id: str) -> str:
     return found.group(0)
 
 
+def set_line(doc: str, clip_id: str) -> str:
+    """The `set` line right under a clip, where the SDK and the engine both write its parameters."""
+    found = re.search(rf"^\s*clip {re.escape(clip_id)} .*\n\s*(set .*)$", doc, re.M)
+    if found is None:
+        raise AssertionError(f"no `set` line under clip `{clip_id}` in:\n{doc}")
+    return found.group(1)
+
+
+def keyed_handles(seed: int) -> str:
+    """Keyframed cage handles the engine takes, in one of the spellings a document may hold:
+    times in frames or seconds, handles by index or by name (one named as an easing is), three or
+    six numbers written every way a number can be, and each kind of easing or none."""
+    rnd = random.Random(seed)
+    seconds = {12: "0.5s", 24: "1s"}
+    numbers = ["0", "0.1", "-0.25", ".5", "-0", "1e-3", "10.", "+2"]
+    keys = []
+    for frame in sorted(rnd.sample(range(25), rnd.randint(1, 4))):
+        at = seconds[frame] if frame in seconds and rnd.random() < 0.5 else f"{frame}f"
+        handles = ";".join(
+            f"{target}:" + ",".join(rnd.choice(numbers) for _ in range(rnd.choice([3, 6])))
+            for target in rnd.sample(["0", "1", "2", "handle_1_x", "ease", "hold"], rnd.randint(1, 3))
+        )
+        keys.append(f"{at}:{handles}" + rnd.choice(["", ":linear", ":hold", ":ease", ":ease-in", ":ease-out", ":0.3,0,0.7,1"]))
+    return "{" + " ".join(keys) + "}"
+
+
 class WorldCase(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="kerf_world_test_")
@@ -1205,6 +1231,58 @@ class RoundTrips(WorldCase):
         World.load(self.tmp).save()
         self.assertEqual(stamp(self.tmp), first)
 
+    @NEEDS_NUMPY
+    def test_keyed_handles_made_in_the_document_are_written_back_as_they_are(self):
+        """A mesh clip's keyed `handles={...}` holds handles text at each key, which the SDK does
+        not read into handle edits of its own. It loads in place of the static handles the clip
+        held, and a save writes it back character for character: no file is written while
+        nothing else changed, and a document written anew holds it as it was. Handles an edit
+        script keys are kept the same way. A handle edit made here afterwards says the handles
+        anew, and `reset_edits()` takes them off."""
+        static = 'handles="1:0.02,-0.01,0,0,0,0"'
+        for seed in range(25):
+            with self.subTest(seed=seed):
+                root = self.tmp / f"k{seed}"
+                keyed = "handles=" + keyed_handles(seed)
+                a = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=root)
+                a._register_obj(baked("b", 9, handles=3, spec=False)).handle(1).translate(0.02, -0.01, 0.0)
+                a._register_obj(baked("other", 10, handles=2, spec=False, center=(-0.3, 0.1, 0.4)))
+                doc_path = a.save()
+                doc = doc_path.read_text(encoding="utf-8")
+                self.assertEqual(doc.count(static), 1)
+                doc_path.write_text(doc.replace(static, keyed), encoding="utf-8")
+                posed = set_line(doc_path.read_text(encoding="utf-8"), "b")
+
+                b = World.load(root)
+                self.assertEqual(b.obj("b").format_static_handles(), "")
+                first = stamp(root)
+                b.save()
+                self.assertEqual(stamp(root), first)
+
+                b.obj("other").opacity = 0.5
+                b.save()
+                written = doc_path.read_text(encoding="utf-8")
+                self.assertIn("opacity=0.5", set_line(written, "other"))
+                self.assertEqual(set_line(written, "b"), posed)
+
+                script = self.tmp / f"k{seed}.kerf"
+                script.write_text(f"use main\nset other {keyed}\n", encoding="utf-8")
+                b.sync_from_project(script)
+                b.save()
+                written = doc_path.read_text(encoding="utf-8")
+                self.assertIn(keyed, set_line(written, "other"))
+                self.assertEqual(set_line(written, "b"), posed)
+                first = stamp(root)
+                World.load(root).save()
+                self.assertEqual(stamp(root), first)
+
+                b.obj("b").handle(0).translate(0.0, 0.03, 0.0)
+                b.obj("other").reset_edits()
+                b.save()
+                written = doc_path.read_text(encoding="utf-8")
+                self.assertIn('handles="0:0,0.03,0,0,0,0"', set_line(written, "b"))
+                self.assertNotIn("handles=", set_line(written, "other"))
+
     def test_a_title_keeps_every_character_of_its_text(self):
         """A title's text loads as it was said, whatever characters it holds: those a document
         escapes, and those Python calls line breaks but a `.kerf` document does not."""
@@ -1306,6 +1384,56 @@ class WithKerf(WorldCase):
         self.assertEqual([lt.id for lt in World.load(self.tmp).lights], ["rim", "key"])
         assert_worlds_equal(again, World.load(self.tmp))
         self.assertTrue(json.loads(self.kerf("check", str(self.tmp)))["ok"])
+
+    @NEEDS_NUMPY
+    def test_the_engine_takes_the_keyed_handles_a_save_writes_back(self):
+        """Handles keyed through `kerf edit` bend the mesh from key to key, and a save keeps them:
+        one that writes the document anew and one that edits it in place through `kerf edit`
+        both leave a document the engine checks, with the same handles and the same frames."""
+        self.need_kerf()
+        root = self.tmp / "w"
+        doc_path = root / "project.kerf"
+        w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=root)
+        w._register_obj(baked("b", 9, handles=3, spec=False))
+        w.add_title("ttl", "one").hide()
+        w.save()
+        keyed = "handles={0f:0:0,0,0 12f:0:0.1,0,0,0,0,10;handle_1_x:0,0.2,0:ease 24f:handle_1_x:0,0.1,0,45,0,0:0.3,0,0.7,1}"
+        self.kerf("edit", str(doc_path), "--script", "-", input_text=f"use main\nset b {keyed}\n")
+        self.assertIn(keyed, set_line(doc_path.read_text(encoding="utf-8"), "b"))
+
+        def frames() -> list[bytes]:
+            self.assertTrue(json.loads(self.kerf("check", str(root)))["ok"])
+            shown = []
+            for at in ("0f", "12f", "24f"):
+                self.kerf("frame", str(doc_path), "--at", at, "--out", str(self.tmp / f"{at}.png"))
+                shown.append((self.tmp / f"{at}.png").read_bytes())
+            return shown
+
+        bent = frames()
+        self.assertEqual(len(set(bent)), 3, "the keyed handles do not bend the mesh from key to key")
+
+        # A hidden title's text shows in no frame: only the document changes.
+        loaded = World.load(root)
+        loaded.obj("ttl").title_text = "two"
+        loaded.save()
+        doc = doc_path.read_text(encoding="utf-8")
+        self.assertIn('text="two"', doc)
+        self.assertIn(keyed, set_line(doc, "b"))
+        self.assertEqual(frames(), bent)
+
+        # With a clip of someone else's in it, the document is edited in place.
+        doc_path.write_text(
+            doc + '  track U1 video\n    clip user_note gen=title@1 at=0f dur=24f enabled=false\n      set text="Keep Me"\n',
+            encoding="utf-8",
+        )
+        loaded = World.load(root)
+        loaded.obj("ttl").title_text = "three"
+        loaded.save()
+        doc = doc_path.read_text(encoding="utf-8")
+        for kept in ('text="three"', "clip user_note", 'text="Keep Me"'):
+            self.assertIn(kept, doc)
+        self.assertIn(keyed, set_line(doc, "b"))
+        self.assertEqual(frames(), bent)
 
     @NEEDS_NUMPY
     def test_end_to_end_from_frames_to_an_accepted_proposal(self):

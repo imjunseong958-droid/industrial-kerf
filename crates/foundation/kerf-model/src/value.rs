@@ -72,12 +72,17 @@ impl Value {
         }
     }
 
-    /// It `t` of the way to `other`, `t` already eased: numbers and colors move, anything else
-    /// holds at this one.
+    /// It `t` of the way to `other`, `t` already eased: numbers and colors move, and so do two
+    /// keys of cage handles, each handle on its own ([`crate::handles::blend_keys`]). Anything
+    /// else holds at this one.
     pub fn interpolate(&self, other: &Self, t: f64) -> Self {
         match (self, other) {
             (Self::Number(a), Self::Number(b)) => Self::Number(a + (b - a) * t),
             (Self::Color(a), Self::Color(b)) => Self::Color(a.lerp(*b, t)),
+            (Self::Text(a), Self::Text(b)) => match crate::handles::blend_keys(a, b, t) {
+                Some(blended) => Self::Text(blended),
+                None => self.clone(),
+            },
             _ => self.clone(),
         }
     }
@@ -327,6 +332,12 @@ impl Param {
         match (next.checked_sub(1).map(|i| &keys[i]), keys.get(next)) {
             (None, Some(first)) => first.value.clone(),
             (Some(last), None) => last.value.clone(),
+            // A key of cage handles is its own text at its own time. A curve finds its way by
+            // halving, which at the key is a little past 0, and handles blended that little are
+            // the same turn written with other angles.
+            (Some(left), Some(_)) if at == left.at && matches!(left.value, Value::Text(_)) => {
+                left.value.clone()
+            }
             (Some(left), Some(right)) => {
                 let span = (right.at - left.at).flicks() as f64;
                 let t = (at - left.at).flicks() as f64 / span;
@@ -399,7 +410,10 @@ impl Param {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handles::{self, Handle};
     use crate::time::Rate;
+    use kerf_geom::lie::Quat;
+    use proptest::prelude::*;
 
     fn frames(n: i64) -> Time {
         Rate::FPS_24.time_of(n)
@@ -407,6 +421,155 @@ mod tests {
 
     fn curve(text: &str) -> Interp {
         Interp::parse(text).unwrap_or_else(|| panic!("{text}"))
+    }
+
+    /// One key's cage handles as a document writes them: one to three of four joints.
+    fn handles_key() -> impl Strategy<Value = String> {
+        let number = || (-200i32..200).prop_map(|hundredths| f64::from(hundredths) / 100.0);
+        let angle = || (-170i32..170).prop_map(f64::from);
+        let handle = (
+            prop_oneof![Just("0"), Just("1"), Just("top"), Just("arm_l")],
+            [number(), number(), number()],
+            proptest::option::of([angle(), angle(), angle()]),
+        )
+            .prop_map(|(target, by, turn)| Handle {
+                target: target.to_owned(),
+                by,
+                turn,
+            });
+        proptest::collection::vec(handle, 1..4).prop_map(|mut key| {
+            let mut seen = std::collections::HashSet::new();
+            key.retain(|handle| seen.insert(handle.target.clone()));
+            handles::print(&key)
+        })
+    }
+
+    /// Every way a key leaves for the next, a curve that overshoots among them.
+    fn any_interp() -> impl Strategy<Value = Interp> {
+        let named = proptest::sample::select(Interp::ALL.to_vec());
+        let curved = (0.0..=1.0f64, -1.0..2.0f64, 0.0..=1.0f64, -1.0..2.0f64).prop_map(
+            |(x1, y1, x2, y2)| Interp::Bezier(Bezier::new(x1, y1, x2, y2).expect("a curve")),
+        );
+        prop_oneof![named, curved]
+    }
+
+    /// Keyframed cage handles: two to five keys, some frames apart, all of them linear where
+    /// `linear`.
+    fn keyed_handles(linear: bool) -> impl Strategy<Value = Param> {
+        let interp = move || {
+            if linear {
+                Just(Interp::Linear).boxed()
+            } else {
+                any_interp().boxed()
+            }
+        };
+        proptest::collection::vec((1i64..40, handles_key(), interp()), 2..6).prop_map(|keys| {
+            let mut at = -1;
+            let keys = keys.into_iter().map(|(gap, value, interp)| {
+                at += gap;
+                Keyframe {
+                    at: frames(at),
+                    value: Value::Text(value),
+                    interp,
+                }
+            });
+            Param::Animated(keys.collect())
+        })
+    }
+
+    fn text(value: Value) -> String {
+        match value {
+            Value::Text(text) => text,
+            other => panic!("{other:?} is not a text"),
+        }
+    }
+
+    /// Whether two keys' handles put every joint in the same place: what one does not name,
+    /// the other leaves where it is.
+    fn same_pose(a: &str, b: &str) -> bool {
+        let (a, b) = (
+            handles::parse_key(a).expect("a key"),
+            handles::parse_key(b).expect("a key"),
+        );
+        let turn = |handle: Option<&Handle>| {
+            handle
+                .and_then(|handle| handle.turn)
+                .map_or(Quat::IDENTITY, |[rx, ry, rz]| {
+                    Quat::from_euler_yxz_deg(rx, ry, rz)
+                })
+        };
+        a.iter().chain(&b).all(|handle| {
+            let named = |key: &[Handle]| key.iter().find(|h| h.target == handle.target).cloned();
+            let (one, other) = (named(&a), named(&b));
+            let moved = |h: &Option<Handle>, axis: usize| h.as_ref().map_or(0.0, |h| h.by[axis]);
+            let (p, q) = (turn(one.as_ref()), turn(other.as_ref()));
+            let dot = p.w * q.w + p.x * q.x + p.y * q.y + p.z * q.z;
+            (0..3).all(|axis| (moved(&one, axis) - moved(&other, axis)).abs() < 1e-9)
+                && 2.0 * dot.abs().min(1.0).acos() < 1e-6
+        })
+    }
+
+    proptest! {
+        /// At a key's time keyed handles are that key as it is written, whatever curve leaves
+        /// it, and between two keys they are the two blended as far as the curve has gone.
+        #[test]
+        fn keyed_handles_are_each_key_at_its_time_and_blend_between(param in keyed_handles(false)) {
+            let Param::Animated(keys) = &param else { unreachable!() };
+            for pair in keys.windows(2) {
+                let (left, right) = (&pair[0], &pair[1]);
+                prop_assert_eq!(&param.value_at(left.at), &left.value);
+                prop_assert_eq!(&param.value_at(right.at), &right.value);
+                let (from, to) = (text(left.value.clone()), text(right.value.clone()));
+                let span = (right.at - left.at).flicks() as f64;
+                let mut at = left.at + frames(1);
+                while at < right.at {
+                    let t = (at - left.at).flicks() as f64 / span;
+                    let blended = handles::blend_keys(&from, &to, left.interp.curve(t));
+                    prop_assert_eq!(Some(text(param.value_at(at))), blended);
+                    at += frames(1);
+                }
+            }
+            let (first, last) = (&keys[0], &keys[keys.len() - 1]);
+            prop_assert_eq!(&param.value_at(first.at - frames(5)), &first.value);
+            prop_assert_eq!(&param.value_at(last.at + frames(5)), &last.value);
+        }
+
+        /// Cut anywhere, keyed handles are the same text on both sides of the cut as they were
+        /// there before it, and each side is still keys the catalog takes.
+        #[test]
+        fn keyed_handles_cut_anywhere_are_the_same_at_the_cut(
+            param in keyed_handles(false),
+            cut in -3i64..200,
+        ) {
+            let def = crate::ParamDef::handles("handles");
+            prop_assert_eq!(def.check(&param), Ok(()));
+            let cut = frames(cut);
+            let there = param.value_at(cut);
+            let (head, tail) = param.split(cut);
+            prop_assert_eq!(&head.value_at(cut), &there);
+            prop_assert_eq!(&tail.value_at(Time::ZERO), &there);
+            prop_assert_eq!(def.check(&head), Ok(()));
+            prop_assert_eq!(def.check(&tail), Ok(()));
+        }
+
+        /// Between linear keys a cut changes nothing anywhere: each side puts every joint
+        /// where the uncut handles had it.
+        #[test]
+        fn linear_keyed_handles_cut_anywhere_pose_the_same_throughout(
+            param in keyed_handles(true),
+            cut in 0i64..120,
+        ) {
+            let (head, tail) = param.split(frames(cut));
+            for at in 0..=cut {
+                let (was, is) = (text(param.value_at(frames(at))), text(head.value_at(frames(at))));
+                prop_assert!(same_pose(&was, &is), "head at {}: {} became {}", at, was, is);
+            }
+            for at in 0..160 {
+                let was = text(param.value_at(frames(cut + at)));
+                let is = text(tail.value_at(frames(at)));
+                prop_assert!(same_pose(&was, &is), "tail at {}: {} became {}", at, was, is);
+            }
+        }
     }
 
     #[test]

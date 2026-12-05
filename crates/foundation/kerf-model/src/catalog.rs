@@ -93,6 +93,12 @@ impl ParamDef {
         Self::new(name, ParamType::Text, Value::Text(default.into()), false)
     }
 
+    /// Cage handles ([`crate::handles`]), held as text: the one text keyframes may animate,
+    /// each key the handles at its time.
+    pub fn handles(name: &str) -> Self {
+        Self::new(name, ParamType::Text, Value::Text(String::new()), true)
+    }
+
     pub fn points(name: &str) -> Self {
         Self::new(name, ParamType::Points, Value::Text(String::new()), false)
     }
@@ -252,7 +258,17 @@ impl ParamDef {
                         self.name
                     ));
                 }
-                keys.iter().try_for_each(|key| self.check_value(&key.value))
+                keys.iter().try_for_each(|key| {
+                    self.check_value(&key.value)?;
+                    // A text held still may hold anything. Keyframed it is cage handles, and
+                    // each key has to read, to blend with the next and to print as one word.
+                    match (&self.ty, &key.value) {
+                        (ParamType::Text, Value::Text(text)) => crate::handles::parse_key(text)
+                            .map(|_| ())
+                            .map_err(|problem| format!("`{}`: {problem}", self.name)),
+                        _ => Ok(()),
+                    }
+                })
             }
             Param::Expr(_) if self.ty != ParamType::Number => Err(format!(
                 "`{}` is a {}, and an expression gives a number",
@@ -1697,8 +1713,9 @@ fn builtin_catalog() -> Catalog {
                 .doc("Override shading (`true` unlit, `false` PBR)."),
         )
         .param(
-            P::text("handles", "")
-                .doc("Joint overrides (`id:dx,dy,dz[,rx,ry,rz]`), space-separated."),
+            P::handles("handles").doc(
+                "Joint overrides (`id:dx,dy,dz[,rx,ry,rz]`), space-separated; keyed, `;`-joined: `{0f:0:0,0,0 12f:0:0.1,0,0;top:0,0.2,0:ease}`.",
+            ),
         )
         .param(P::toggle("geodesic", false).doc("SE(3) geodesic pose interpolation."))
         .param(P::toggle("cubic", false).doc("With `geodesic=true`, C² cubic SE(3) spline.")),

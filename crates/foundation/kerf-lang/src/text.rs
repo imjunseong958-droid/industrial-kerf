@@ -195,8 +195,13 @@ pub fn print_param(param: &Param, rate: Rate) -> String {
             let keys: Vec<String> = keys
                 .iter()
                 .map(|key| {
-                    let mut text =
-                        format!("{}:{}", print_offset(key.at, rate), print_value(&key.value));
+                    // A key is one word of its group, so a text's is written bare: cage
+                    // handles, the one text with keys, hold nothing a word cannot.
+                    let value = match &key.value {
+                        Value::Text(handles) => handles.clone(),
+                        value => print_value(value),
+                    };
+                    let mut text = format!("{}:{value}", print_offset(key.at, rate));
                     if key.interp != Interp::Linear {
                         text.push(':');
                         text.push_str(&key.interp.name());
@@ -310,6 +315,23 @@ fn parse_expression(inner: &str, def: &ParamDef) -> Result<Param, String> {
         .map_err(|problem| format!("`{}`: {problem}", def.name))
 }
 
+/// A key of cage handles apart, `time:handles[:interp]`. Handles hold `:` of their own
+/// (`0:0.1,0,0;top:0,0.2,0`), so the time is what comes before the first, and what comes after
+/// the last is an interpolation where it reads as one: handles end in three or six numbers,
+/// which no interpolation is.
+fn handles_key(word: &str) -> Result<(&str, &str, Interp), String> {
+    let (at, rest) = word.split_once(':').ok_or_else(|| {
+        format!("keyframe `{word}` should read time:handles or time:handles:interp")
+    })?;
+    let (handles, interp) = rest
+        .rsplit_once(':')
+        .and_then(|(handles, last)| Some((handles, Interp::parse(last)?)))
+        .unwrap_or((rest, Interp::Linear));
+    kerf_model::handles::parse_key(handles)
+        .map_err(|problem| format!("keyframe `{word}`: {problem}"))?;
+    Ok((at, handles, interp))
+}
+
 pub fn parse_param(atom: &Atom, def: &ParamDef, rate: Rate) -> Result<Param, String> {
     match atom {
         // A number may be worked out from the time: `(t*90)`, or quoted to hold spaces.
@@ -348,11 +370,14 @@ pub fn parse_param(atom: &Atom, def: &ParamDef, rate: Rate) -> Result<Param, Str
             def.ty.name()
         )),
         Atom::Group(words) => {
+            // The one text keys animate is cage handles, which are not read as other values.
+            let handles = def.ty == ParamType::Text && def.animatable;
             let keys = words
                 .iter()
                 .map(|word| {
                     let parts: Vec<&str> = word.split(':').collect();
                     let (at, value, interp) = match parts[..] {
+                        _ if handles => handles_key(word)?,
                         [at, value] => (at, value, Interp::Linear),
                         [at, value, interp] => (
                             at,

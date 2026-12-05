@@ -3606,6 +3606,155 @@ fn declarative_handles_and_unlit_override_without_rewriting_glb() {
     );
 }
 
+/// A sheet 2 across and 1 up hung on two bones at the middle of its foot, `left` with its left
+/// corners and `right` with its right ones, as a `mesh` clip `thing` half a frame tall for two
+/// seconds, with `set` said of it and `more` tracks.
+fn hung_sheet(
+    folder: &std::path::Path,
+    set: &str,
+    more: &str,
+    accel: kerf_compose::Accel,
+) -> Compositor {
+    let mut file = Writing::default();
+    let (points, indices) = file.sheet();
+    let joints = file.accessor(
+        &[0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+        5121,
+        4,
+        "",
+    );
+    let weights = file.floats(4, &[1.0, 0.0, 0.0, 0.0].repeat(4));
+    file.glb(
+        folder,
+        "hung.glb",
+        &format!(
+            concat!(
+                "\"scene\":0,\"scenes\":[{{\"nodes\":[0,1,2]}}],",
+                "\"nodes\":[{{\"mesh\":0,\"skin\":0}},{{\"name\":\"left\"}},{{\"name\":\"right\"}}],",
+                "\"skins\":[{{\"joints\":[1,2]}}],",
+                "\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"JOINTS_0\":{},\"WEIGHTS_0\":{}}},\"indices\":{}}}]}}]",
+            ),
+            points, joints, weights, indices
+        ),
+    );
+    let mut project = parse_document(
+        &format!(
+            "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip thing gen=mesh@1 at=0f dur=48f\n      set file=\"hung.glb\" height=0.5 {set}\n{more}"
+        ),
+        Catalog::builtin(),
+    )
+    .unwrap_or_else(|errors| panic!("{set}: {errors:?}"))
+    .project;
+    project.resolve_paths(Catalog::builtin(), folder);
+    Compositor::new(
+        &project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            accel,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap_or_else(|error| panic!("{set}: {error}"))
+}
+
+#[test]
+fn keyframed_handles_bend_a_mesh_as_their_blend_held_still_does() {
+    use kerf_compose::Accel;
+
+    let folder = tempfile::tempdir().expect("a folder");
+    let at = |frame: i64| Rate::FPS_24.time_of(frame);
+    let drawn = |set: &str, frame: i64| {
+        hung_sheet(folder.path(), set, "", Accel::Never).frame(at(frame), 1.0)
+    };
+    let held = |handles: &str, frame: i64| drawn(&format!("handles=\"{handles}\""), frame);
+
+    // The right side goes up a fifth of a frame over a second. At each key the mesh is as that
+    // key held still has it, and after the last it stays; halfway it is halfway, to the byte.
+    let lifts = "handles={0f:right:0,0,0 24f:right:0,-0.2,0}";
+    assert!(drawn(lifts, 0) == held("right:0,0,0", 0));
+    assert!(drawn(lifts, 12) == held("right:0,-0.1,0", 12));
+    assert!(drawn(lifts, 24) == held("right:0,-0.2,0", 24));
+    assert!(drawn(lifts, 40) == held("right:0,-0.2,0", 40));
+    // At rest the sheet is 180 across and 90 down about the middle; its right side rises 36.
+    let tops = [0, 12, 24].map(|frame| reach(&drawn(lifts, frame))[1]);
+    assert!(
+        tops.iter()
+            .zip([45, 27, 9])
+            .all(|(top, wanted)| top.abs_diff(wanted) <= 1),
+        "{tops:?}"
+    );
+
+    // A turn, a curve between the keys, and a bone only the second key names: between them the
+    // mesh is the model's blend of the two held still, and that is each bone halfway where the
+    // curve is halfway, the turn too.
+    let (first, second) = ("left:0,0,0", "left:0.05,0,0;right:0,-0.2,0,0,0,40");
+    let turns = format!("handles={{0f:{first}:ease 24f:{second}}}");
+    let halfway = kerf_model::handles::blend_keys(first, second, 0.5).expect("two keys");
+    let bent = drawn(&turns, 12);
+    assert!(bent == held(&halfway, 12), "{halfway}");
+    let by_hand = held("left:0.025,0,0;right:0,-0.1,0,0,0,20", 12);
+    let apart = bent
+        .rgba
+        .iter()
+        .zip(&by_hand.rgba)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max();
+    assert!(
+        apart <= Some(1),
+        "{halfway}: {apart:?} apart from each bone halfway"
+    );
+    assert!(bent != drawn(&turns, 0) && bent != drawn(&turns, 24));
+    // Eased, a quarter of the way in time is less than a quarter of the way there.
+    let early = kerf_model::handles::blend_keys(first, second, 0.15625).expect("two keys");
+    assert!(drawn(&turns, 6) == held(&early, 6), "{early}");
+}
+
+#[test]
+fn keyframed_handles_bend_a_mesh_the_same_on_the_gpu() {
+    use kerf_compose::Accel;
+
+    if kerf_gpu::shared().is_none() {
+        eprintln!("keyframed handles on the GPU: no GPU here");
+        return;
+    }
+    let folder = tempfile::tempdir().expect("a folder");
+    let turns = "handles={0f:left:0,0,0:ease 24f:left:0.05,0,0;right:0,-0.2,0,0,0,40}";
+    for (how, set, more) in [
+        ("unlit", turns.to_owned(), ""),
+        ("lit", format!("unlit=false {turns}"), SUN),
+    ] {
+        let mut frames = Vec::new();
+        for frame in [0, 6, 12, 24] {
+            let at = Rate::FPS_24.time_of(frame);
+            let gpu = hung_sheet(folder.path(), &set, more, Accel::Always);
+            assert!(
+                gpu.draws_on_gpu(at, 1.0),
+                "{how} at {frame} went to the CPU"
+            );
+            // A frame given up partway goes to the CPU, which would pass for a match.
+            let drawn = gpu
+                .frame_on_gpu(at, 1.0)
+                .unwrap_or_else(|| panic!("{how} at {frame} gave up on the GPU"));
+            let reference = hung_sheet(folder.path(), &set, more, Accel::Never).frame(at, 1.0);
+            let most = drawn
+                .rgba
+                .iter()
+                .zip(&reference.rgba)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            println!("keyframed handles, {how:<5} frame {frame:>2}: most {most} apart");
+            assert!(most <= 4, "{how} at {frame}: CPU and GPU {most} apart");
+            frames.push(drawn);
+        }
+        // The GPU's own frames bend as the keys go, so it is not one pose that matched.
+        assert!(
+            frames.windows(2).all(|pair| pair[0] != pair[1]),
+            "{how}: the mesh did not move on the GPU"
+        );
+    }
+}
+
 #[test]
 fn geodesic_cubic_se3_camera_and_mesh_velocity_smoothness() {
     let centroid_x = |frame: &Frame| -> f64 {
@@ -4041,4 +4190,195 @@ fn pass_motion_dynamic_physics_runs_on_gpu_with_cpu_parity_and_zoom() {
         batch_motion.rgba, gpu_zoom.rgba,
         "multi-AOV batched GPU Motion must match solo GPU Motion bit-for-bit"
     );
+}
+
+/// A skinned sheet of three joints, written as `cage.glb` in `folder`. Joints 0 and 1 hang
+/// under a node turned a quarter round z and twice the size; joint 2 (`free`) is under none.
+/// The first corner bound to each joint is where the joint is, so that it goes where the joint
+/// goes whatever turns the joint.
+fn caged(folder: &std::path::Path) -> std::path::PathBuf {
+    let mut w = Writing::default();
+    // The joints at rest in the file's world: 2·Rz(90°) of what each says under `rig`.
+    let pts = w.floats(
+        3,
+        &[
+            -0.2, 0.5, 0.1, // 0: where joint 0 is
+            0.35, 0.5, 0.0, // 1
+            0.0, -0.5, 0.0, // 2: where joint 1 is
+            0.35, -0.5, 0.0, // 3
+            0.6, 0.0, 0.0, // 4: where joint 2 is
+        ],
+    );
+    let nrm = w.floats(3, &[0.0, 0.0, 1.0].repeat(5));
+    let joints = w.accessor(
+        &[0u8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0],
+        5121,
+        4,
+        "",
+    );
+    let weights = w.floats(4, &[1.0, 0.0, 0.0, 0.0].repeat(5));
+    // Each joint's way back from where it is at rest: for those under `rig`, turned back,
+    // halved, and then moved back by what the joint says.
+    let ibm = w.floats(
+        16,
+        &[
+            0.0, -0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, -0.25, -0.1, -0.05,
+            1.0, // joint 0
+            0.0, -0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.25, 0.0, 0.0,
+            1.0, // joint 1
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -0.6, 0.0, 0.0,
+            1.0, // joint 2
+        ],
+    );
+    let idx = w.shorts(&[0, 1, 3, 0, 3, 2, 1, 4, 3]);
+    w.glb(
+        folder,
+        "cage.glb",
+        &format!(
+            concat!(
+                "\"scene\":0,\"scenes\":[{{\"nodes\":[0,1,4]}}],",
+                "\"nodes\":[",
+                "{{\"mesh\":0,\"skin\":0}},",
+                "{{\"name\":\"rig\",\"rotation\":[0,0,0.7071067811865476,0.7071067811865476],\"scale\":[2,2,2],\"children\":[2,3]}},",
+                "{{\"name\":\"handle_0_bottom\",\"translation\":[0.25,0.1,0.05]}},",
+                "{{\"name\":\"handle_1_top\",\"translation\":[-0.25,0.0,0.0]}},",
+                "{{\"name\":\"free\",\"translation\":[0.6,0.0,0.0]}}",
+                "],",
+                "\"skins\":[{{\"joints\":[2,3,4],\"inverseBindMatrices\":{}}}],",
+                "\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{},\"JOINTS_0\":{},\"WEIGHTS_0\":{}}},\"indices\":{}}}]}}]"
+            ),
+            ibm, pts, nrm, joints, weights, idx
+        ),
+    );
+    folder.join("cage.glb")
+}
+
+/// What a `handles=` entry moves is asked for where it is: each joint of a skinned mesh's file
+/// is where the corner bound to it is drawn, however the clip is placed, sized, turned, and
+/// parented, and an entry moves it as far as the answer says one more of `dx`, `dy`, `dz` does.
+#[test]
+fn a_cage_s_handles_are_where_what_hangs_on_them_is_and_go_as_far_as_they_say() {
+    let folder = tempfile::tempdir().expect("tempdir");
+    let file = caged(folder.path());
+    let at = Rate::FPS_24.time_of(3);
+    let of = |parent: &str, set: &str, more: &str| {
+        compositor(
+            &format!(
+                "  track V1 video\n    clip m gen=mesh@1 at=0f dur=24f{parent}\n      set file=\"{}\" height=0.6 {set}\n{more}",
+                file.display()
+            ),
+            Pass::Picture,
+        )
+    };
+    let corners = |compositor: &Compositor| {
+        let world = compositor.in_depth(at);
+        world
+            .clips
+            .iter()
+            .find(|clip| clip.clip == "m")
+            .expect("the mesh is in depth")
+            .corners
+            .clone()
+    };
+    let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|axis| (a[axis] - b[axis]).abs() < 1e-9);
+    // What each entry says, and the text that says it: joint 0 by its number with a turn,
+    // joint 1 by part of its name, joint 2 by its whole name.
+    let said = [
+        [0.07, -0.04, 0.11],
+        [0.02, 0.03, -0.05],
+        [-0.06, 0.05, 0.02],
+    ];
+    let entries =
+        "handles=\"0:0.07,-0.04,0.11,10,20,30 handle_1:0.02,0.03,-0.05;free:-0.06,0.05,0.02\"";
+    let rig = "  track V2 video\n    clip rig gen=null@1 at=0f dur=24f\n      set z=0.8 rotate_y=25 y=0.1\n";
+    let placings = [
+        ("as it is", "", "", ""),
+        (
+            "placed, sized and turned",
+            "",
+            "x=0.2 y=-0.1 z=0.5 scale=1.4 rotation=25 rotate_x=20 rotate_y=-35",
+            "",
+        ),
+        (
+            "under a parent",
+            " parent=rig",
+            "x=0.15 scale=0.8 rotate_x=10",
+            rig,
+        ),
+    ];
+    for (name, parent, set, more) in placings {
+        let rest = of(parent, set, more);
+        let moved = of(parent, &format!("{set} {entries}"), more);
+        let (still, gone) = (rest.mesh_handles("m", at), moved.mesh_handles("m", at));
+        let names: Vec<(usize, &str)> = still
+            .iter()
+            .map(|handle| (handle.index, handle.name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [(0, "handle_0_bottom"), (1, "handle_1_top"), (2, "free")],
+            "{name}"
+        );
+        for (handles, compositor) in [(&still, &rest), (&gone, &moved)] {
+            let drawn = corners(compositor);
+            for handle in handles {
+                assert!(
+                    drawn.iter().any(|corner| near(*corner, handle.world)),
+                    "{name}: joint {} is at {:?}, where no corner of {drawn:?} is",
+                    handle.index,
+                    handle.world
+                );
+            }
+        }
+        for ((before, after), by) in still.iter().zip(&gone).zip(said) {
+            let told = [0, 1, 2].map(|axis| {
+                before.world[axis]
+                    + (0..3)
+                        .map(|way| before.axes[way][axis] * by[way])
+                        .sum::<f64>()
+            });
+            assert!(
+                near(after.world, told),
+                "{name}: joint {} went to {:?}, and was told {told:?}",
+                before.index,
+                after.world
+            );
+            assert_ne!(before.world, after.world, "{name}: joint {}", before.index);
+        }
+    }
+    // A joint under no node of its file's goes as the document says a handle does: `dx` a
+    // frame height right at `scale=1`, `dy` one down, `dz` one away.
+    let free = &of("", "", "").mesh_handles("m", at)[2];
+    let (right, down, away) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    for (way, along) in free.axes.iter().zip([right, down, away]) {
+        assert!(near(*way, along), "{:?}", free.axes);
+    }
+    // Outside the clip, of a mesh that is of no file, of a file with no skin, and of what is
+    // no mesh, there is none.
+    assert!(of("", "", "")
+        .mesh_handles("m", Rate::FPS_24.time_of(24))
+        .is_empty());
+    assert!(of("", "", rig).mesh_handles("rig", at).is_empty());
+    let solid = compositor(
+        &mesh("m", 1, "kind=box width=0.3 height=0.3 length=0.3"),
+        Pass::Picture,
+    );
+    assert!(solid.mesh_handles("m", at).is_empty());
+    let mut bare = Writing::default();
+    let (corners_of, indices) = bare.sheet();
+    bare.glb(
+        folder.path(),
+        "bare.glb",
+        &format!(
+            "\"scene\":0,\"scenes\":[{{\"nodes\":[0]}}],\"nodes\":[{{\"mesh\":0}}],\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{corners_of}}},\"indices\":{indices}}}]}}]"
+        ),
+    );
+    let unskinned = compositor(
+        &format!(
+            "  track V1 video\n    clip m gen=mesh@1 at=0f dur=24f\n      set file=\"{}\" height=0.6\n",
+            folder.path().join("bare.glb").display()
+        ),
+        Pass::Picture,
+    );
+    assert!(unskinned.mesh_handles("m", at).is_empty());
 }

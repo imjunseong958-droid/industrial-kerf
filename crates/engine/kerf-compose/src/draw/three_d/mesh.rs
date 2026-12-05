@@ -851,6 +851,45 @@ pub(in crate::draw) fn holds(clip: &Clip) -> std::result::Result<crate::MeshFile
     })
 }
 
+/// The joints of the skin of the file of the mesh clip of `plan` as `placement` has the clip
+/// ([`crate::Compositor::mesh_handles`]): each where [`Mesh::of`] has what hangs on it then,
+/// in frame heights, with how far one more of a `handles=` entry's `dx`, `dy`, and `dz` takes
+/// it there.
+pub(in crate::draw) fn handles(
+    scene: &Scene,
+    plan: &ClipPlan,
+    placement: &Placement,
+) -> Vec<crate::MeshHandle> {
+    let clip = &plan.clip;
+    let Some(read) = file_of(clip).and_then(|path| loaded(&path).ok()) else {
+        return Vec::new();
+    };
+    let def = Catalog::builtin().fx("mesh");
+    let at = placement.at();
+    let height = generated(def, clip, "height", at)
+        .and_then(|value| value.as_number())
+        .unwrap_or(0.0)
+        .max(0.0);
+    let ctrl = pose_control(clip, &read, height, at);
+    let (middle, _, tall) = fit(&read);
+    let space = space_at(scene, plan, placement);
+    // Frame heights, where the scene is in pixels.
+    let by = 1.0 / scene.camera.height.max(1.0);
+    // An entry is in frame heights at `scale=1`, which is this space's own unit: what
+    // `pose_control` takes into the file's units, the fit brings back. A mesh of no height is
+    // all at one place, and an entry moves nothing of it.
+    let reach = if height > 1e-12 { 1.0 } else { height / tall };
+    read.joints_controlled(ctrl.as_ref())
+        .into_iter()
+        .map(|(index, name, origin, ways)| crate::MeshHandle {
+            index,
+            name,
+            world: times(space.apply(times(minus(origin, middle), height / tall)), by),
+            axes: ways.map(|way| times(space.apply_vec(way), by * reach)),
+        })
+        .collect()
+}
+
 /// Where camera `which` of the file of the mesh clip of `plan` is as `placement` has the clip,
 /// as a `gen=camera@1` clip of the same sequence says it: the mesh being where its clip puts
 /// it, and its file's animation as far in as the clip has it then.
@@ -1089,42 +1128,30 @@ pub(super) fn static_collider_triangles(clip: &Clip) -> Option<Vec<[Vector; 3]>>
     )
 }
 
-/// Parse space- or semicolon-separated `index_or_name:dx,dy,dz[,rx,ry,rz]` declarative skin/cage
-/// handle overrides from Kerf frame-height units into glTF local coordinates:
+/// The declarative skin/cage handle overrides of a `handles` text, as the model reads one
+/// ([`kerf_model::handles::read`]: `index_or_name:dx,dy,dz[,rx,ry,rz]`, space- or
+/// semicolon-separated, a keyframed one blended to its time before it comes here), from Kerf
+/// frame-height units into glTF local coordinates:
 /// - Translation `(dx, dy, dz)` is scaled by `inv_scale = tall / height` and conjugated `[dx, -dy, -dz]`.
 /// - Rotation `(rx, ry, rz)` (Kerf YXZ Euler degrees) is conjugated via `C * R * C` into glTF
 ///   Y-up quaternion `[qx, -qy, -qz, qw]`.
 fn parse_handles(text: &str, inv_scale: f64) -> Vec<super::gltf::HandleOverride> {
-    text.split(|c: char| c.is_whitespace() || c == ';')
-        .filter_map(|token| {
-            let (target, coords) = token.split_once(':')?;
-            let target = target.trim();
-            if target.is_empty() {
-                return None;
-            }
-            let nums: Vec<f64> = coords
-                .split(',')
-                .map(|s| s.trim().parse::<f64>().ok().filter(|v| v.is_finite()))
-                .collect::<Option<Vec<f64>>>()?;
-            if nums.len() != 3 && nums.len() != 6 {
-                return None;
-            }
-            let delta_trans = [
-                nums[0] * inv_scale,
-                -nums[1] * inv_scale,
-                -nums[2] * inv_scale,
-            ];
-            let delta_rot = if nums.len() == 6 {
-                let q = kerf_geom::lie::Quat::from_euler_yxz_deg(nums[3], nums[4], nums[5]);
-                [q.x, -q.y, -q.z, q.w]
-            } else {
-                [0.0, 0.0, 0.0, 1.0]
+    kerf_model::handles::read(text)
+        .into_iter()
+        .map(|handle| {
+            let [dx, dy, dz] = handle.by;
+            let delta_rot = match handle.turn {
+                Some([rx, ry, rz]) => {
+                    let q = kerf_geom::lie::Quat::from_euler_yxz_deg(rx, ry, rz);
+                    [q.x, -q.y, -q.z, q.w]
+                }
+                None => [0.0, 0.0, 0.0, 1.0],
             };
-            Some(super::gltf::HandleOverride {
-                target: target.to_owned(),
-                delta_trans,
+            super::gltf::HandleOverride {
+                target: handle.target,
+                delta_trans: [dx * inv_scale, -dy * inv_scale, -dz * inv_scale],
                 delta_rot,
-            })
+            }
         })
         .collect()
 }

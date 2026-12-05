@@ -7,7 +7,7 @@ use kerf_bridge::event::{
     AgentState, AgentUpdate, CaptionsExport, Check, CheckSummary, ClipReading, CloudAccess,
     CloudAccount, CloudStatus, CollabSync, ConnectionStatus, ConversationSummary, ErrorCode,
     ErrorEvent, Export, ExportStatus, InspectedMade, InspectedSlot, Kept, ListedModel,
-    LoudnessEvent, MeterReading, PresetInspection, PresetLook, Preview, PreviewStatus,
+    LoudnessEvent, MeshHandle, MeterReading, PresetInspection, PresetLook, Preview, PreviewStatus,
     QueuedRender, RenderCodec, RenderExport, RenderQuality, RenderStatus, SlotClip, SlotFit,
     Snapshot, SyncCommit, SyncConflict, SyncReport, TakeRead, TimelineView, ToolState,
     TrackCameraEvent, TrackCameraStatus, ViewParamDef,
@@ -37,9 +37,10 @@ use serde_json::{json, Value as Json};
 /// made media reads and texts, written the same way before it was a type; its folder is made
 /// neutral. The recorded `state`'s timeline carries the catalog's definitions as kerfd writes
 /// them (`properties`, `maskProperties`, `generators`), which were JSON passed on unread too
-/// and are `ViewParamDef`s now. The last is a `state` with a proposal open, its timeline and
-/// the proposal's (which the bridge makes itself) as the bridge wrote them while those
-/// definitions were JSON.
+/// and are `ViewParamDef`s now. The one before the last is a `state` with a proposal open, its
+/// timeline and the proposal's (which the bridge makes itself) as the bridge wrote them while
+/// those definitions were JSON. The last is the cage of a skinned mesh clip (`mesh_handles`),
+/// as the bridge answered a session that asked for one.
 const SAMPLES: &str = include_str!("wire_samples.jsonl");
 
 #[test]
@@ -324,7 +325,40 @@ fn event() -> impl Strategy<Value = Event> {
         state(),
         cloud(),
         models(),
+        mesh_handles(),
     ]
+}
+
+/// A mesh clip's cage: the question given back, a revision said or not, and any joints.
+fn mesh_handles() -> impl Strategy<Value = Event> {
+    let handle = (
+        any::<usize>(),
+        text(),
+        [number(), number(), number()],
+        [
+            [number(), number(), number()],
+            [number(), number(), number()],
+            [number(), number(), number()],
+        ],
+    )
+        .prop_map(|(index, name, world, axes)| MeshHandle {
+            index,
+            name,
+            world,
+            axes,
+        });
+    (
+        text(),
+        number(),
+        option::of(any::<u64>()),
+        vec(handle, 0..4),
+    )
+        .prop_map(|(clip, at, revision, handles)| Event::MeshHandles {
+            clip,
+            at,
+            revision,
+            handles,
+        })
 }
 
 /// A parameter's definition: a type this build may not know, a default of each kind a
@@ -987,6 +1021,8 @@ fn command() -> impl Strategy<Value = Command> {
             proposal_id,
             revision,
         }),
+        (text(), number(), option::of(any::<u64>()))
+            .prop_map(|(clip, at, revision)| { Command::MeshHandles { clip, at, revision } }),
     ]
 }
 

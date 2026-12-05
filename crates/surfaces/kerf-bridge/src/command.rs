@@ -150,6 +150,16 @@ pub enum Command {
         y: f64,
         at: f64,
     },
+    /// Where the joints a skinned `gen=mesh` clip's `handles` move are at `at` seconds, as its
+    /// `animation` and its `handles` have them then: answers [`Event::MeshHandles`], with
+    /// `clip`, `at`, and `revision` as they are here, so that what asked can tell which of its
+    /// questions is answered. `revision` is the document's as the asker has it.
+    MeshHandles {
+        clip: String,
+        at: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
+    },
     /// Zero-model drag-box 4D rigid fit on `clip` over normalized bounding box `[x0, y0, x1, y1]`:
     /// emits `fit_3d {status: running}`, solves the 4D trajectory via `fit_clip_rigid_4d` (either
     /// refitting an existing `gen=mesh` clip or spawning a new `gen=mesh@1` proxy on `V_3d`),
@@ -593,6 +603,7 @@ impl Command {
             Self::NeuralPreview { .. } => &CommandName::NeuralPreview,
             Self::ViewerPass { .. } => &CommandName::ViewerPass,
             Self::PickClip { .. } => &CommandName::PickClip,
+            Self::MeshHandles { .. } => &CommandName::MeshHandles,
             Self::Fit3d { .. } => &CommandName::Fit3d,
             Self::TrackCamera { .. } => &CommandName::TrackCamera,
             Self::Import { .. } => &CommandName::Import,
@@ -702,6 +713,7 @@ kerf_runtime::named! {
         NeuralPreview = "neural_preview",
         ViewerPass = "viewer_pass",
         PickClip = "pick_clip",
+        MeshHandles = "mesh_handles",
         Fit3d = "fit_3d",
         TrackCamera = "track_camera",
         Import = "import",

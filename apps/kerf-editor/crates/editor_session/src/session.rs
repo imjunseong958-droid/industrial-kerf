@@ -1398,6 +1398,20 @@ impl Session {
         })
     }
 
+    /// Asks where the joints the `handles` of the skinned mesh clip `clip` move are `at`
+    /// seconds into the program, of the document as it is here: `Event::MeshHandles` answers
+    /// into `state.cage`, naming this question. False when it was not sent.
+    pub fn ask_mesh_handles(&mut self, clip: &str, at: f64) -> bool {
+        if clip.is_empty() || !at.is_finite() || at < 0.0 {
+            return false;
+        }
+        self.send(Command::MeshHandles {
+            clip: clip.to_owned(),
+            at,
+            revision: Some(self.revision()),
+        })
+    }
+
     /// Launches a zero-model drag-box 4D rigid fit on `clip` over normalized `[x0, y0, x1, y1]`,
     /// solving on the bridge runtime worker and applying the 4D trajectory edit atomically.
     pub fn fit_3d(&mut self, clip: &str, bbox: [f64; 4], mesh: Option<&str>) -> bool {

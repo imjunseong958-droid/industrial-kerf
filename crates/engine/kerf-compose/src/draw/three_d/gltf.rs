@@ -618,6 +618,55 @@ impl Read {
         (points, normals)
     }
 
+    /// Each joint of its skins once, as [`Self::posed_controlled`] has its node under `ctrl`
+    /// (at rest with none): its number in its skin, which a `handles=` entry may name it by,
+    /// what the file calls its node, where its node's origin is, and how far one more of an
+    /// entry's `dx`, of its `dy`, and of its `dz` takes it, in the file's own units. Those are
+    /// in Kerf's axes and the file's units, as `points` are. A handle moves a node within the
+    /// node it is under, so each way is that node's own.
+    pub(super) fn joints_controlled(
+        &self,
+        ctrl: Option<&PoseControl>,
+    ) -> Vec<(usize, String, Vector, [Vector; 3])> {
+        let rig = &self.rig;
+        let places = match ctrl {
+            Some(ctrl) => {
+                let animation = ctrl
+                    .animation
+                    .and_then(|(which, seconds)| Some((self.animations.get(which)?, seconds)));
+                rig.places_controlled(animation, ctrl.past_end, &ctrl.parts, &ctrl.handles)
+            }
+            None => rig.places(None),
+        };
+        // glTF's y is up and its z toward the viewer.
+        let turned = |of: Vector| [of[0], -of[1], -of[2]];
+        let mut listed = vec![false; rig.nodes.len()];
+        let mut joints = Vec::new();
+        for skin in &rig.skins {
+            for (index, &node) in skin.joints.iter().enumerate() {
+                let Some(place) = places.get(node) else {
+                    continue;
+                };
+                if std::mem::replace(&mut listed[node], true) {
+                    continue;
+                }
+                let under = rig.nodes[node]
+                    .parent
+                    .and_then(|parent| places.get(parent))
+                    .copied()
+                    .unwrap_or(Affine3::IDENTITY);
+                // An entry's `dy` and `dz` are Kerf's, the other way to the file's.
+                let ways = [
+                    turned(under.x),
+                    turned(under.y.map(|along| -along)),
+                    turned(under.z.map(|along| -along)),
+                ];
+                joints.push((index, rig.nodes[node].name.clone(), turned(place.t), ways));
+            }
+        }
+        joints
+    }
+
     /// Named skeleton joints (or animated nodes) exposed for `parts=` retiming and inspection.
     pub(super) fn bones(&self) -> Vec<String> {
         let mut indices: Vec<usize> = self
