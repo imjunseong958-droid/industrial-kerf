@@ -3989,6 +3989,7 @@ name = "kerf-mcp"
 version = "0.1.7"
 dependencies = [
  "base64 0.23.1",
+ "hex",
  "kerf-agent",
  "kerf-color",
  "kerf-compose",
@@ -4013,6 +4014,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

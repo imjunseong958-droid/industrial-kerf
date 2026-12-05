@@ -4,7 +4,7 @@
 mod native;
 mod versions;
 
-use crate::event::{AgentState, AgentUpdate, ErrorEvent, ToolState};
+use crate::event::{AgentState, AgentUpdate, ErrorEvent, NextStep, ToolState};
 use crate::wake::Outbox;
 use crate::CommandName;
 use crate::{
@@ -264,6 +264,7 @@ pub(crate) fn agent_worker(
             running: std::collections::HashMap::new(),
             heard: false,
             aborted: false,
+            scripts_asked: Vec::new(),
         };
         let open = || new_agent(&shared, &directory, &binary, &request.settings, &tx);
         let mut result = (|| {
@@ -440,6 +441,8 @@ pub(crate) struct Turns {
     steering: Mutex<TurnSteering>,
     /// What stops each agent making a version of a request, while they run.
     versions: Mutex<Vec<Abort>>,
+    /// What stops the script the person is running with `/run`, before the turn's agent.
+    script: Mutex<Option<kerf_mcp::script::CancellationToken>>,
 }
 
 impl Turns {
@@ -622,6 +625,7 @@ impl Turns {
     pub(crate) fn try_stop(&self) -> bool {
         self.clear_steering();
         self.stop_versions();
+        self.stop_script();
         match self.abort.try_lock() {
             Ok(abort) => {
                 if let Some(abort) = &*abort {
@@ -642,6 +646,19 @@ impl Turns {
             abort.abort();
         }
         self.stop_versions();
+        self.stop_script();
+    }
+
+    /// Stop the script the person is running, if one is.
+    fn stop_script(&self) {
+        if let Some(script) = &*self.script.lock().unwrap_or_else(PoisonError::into_inner) {
+            script.cancel();
+        }
+    }
+
+    /// The person's script runs, or is over with `None`: what stops it.
+    fn script_runs(&self, script: Option<kerf_mcp::script::CancellationToken>) {
+        *self.script.lock().unwrap_or_else(PoisonError::into_inner) = script;
     }
 
     fn clear_steering(&self) {
@@ -699,6 +716,8 @@ struct TurnEvents<'a> {
     heard: bool,
     /// Whether the turn was stopped by the user.
     aborted: bool,
+    /// The scripts `run` kept this turn and asked the person to run.
+    scripts_asked: Vec<String>,
 }
 
 impl TurnEvents<'_> {
@@ -808,6 +827,15 @@ impl TurnEvents<'_> {
                 if let Some(turn) = self.turn.as_deref_mut() {
                     turn.step_with_ok(&text, ok);
                 }
+                // A script the person is asked to run: a button for it once the turn ends.
+                if ok
+                    && steps::tool_name(&name) == "run"
+                    && summary.status.as_deref() == Some("asked")
+                    && let Some(script) = summary.script.clone()
+                    && !self.scripts_asked.contains(&script)
+                {
+                    self.scripts_asked.push(script);
+                }
                 // A making the person is asked to run: a card with Make. What the card shows
                 // is the ask's parts as kerf-mcp kept them, for the ask the agent was answered
                 // with; the agent's words are not read back for them.
@@ -879,6 +907,59 @@ impl TurnEvents<'_> {
 
 /// One turn on `agent`. A session that has nothing of the conversation hears
 /// what was said in it first.
+/// As many scripts as a turn offers a button for.
+const MAX_SCRIPT_BUTTONS: usize = 3;
+
+/// Run the project's script `file` for the person who asked with `/run`, shown in the chat
+/// as a step of the turn, and what the agent is told of it. A file that is no script of the
+/// project is an error for the person, and the agent is not asked.
+fn person_ran(
+    asked: kerf_mcp::script::PersonRun<'_>,
+    events: &mut TurnEvents<'_>,
+    unit: &str,
+) -> Result<String, String> {
+    let file = asked.file;
+    let id = "person-run".to_owned();
+    events.hear(
+        AgentEvent::ToolCallStarted {
+            id: id.clone(),
+            name: "run".to_owned(),
+            targets: Default::default(),
+        },
+        unit,
+    );
+    let stop = kerf_mcp::script::CancellationToken::new();
+    events.shared.agent.script_runs(Some(stop.clone()));
+    let ran = kerf_mcp::script::run_for_person(events.directory, asked, &stop);
+    events.shared.agent.script_runs(None);
+    // Stopped by the person: the turn they stopped does not go on to the agent.
+    if stop.is_cancelled() {
+        events.aborted = true;
+    }
+    let (answer, ok) = match &ran {
+        Ok(answer) => (answer.clone(), true),
+        Err(error) => (serde_json::json!({"error": error}), false),
+    };
+    events.hear(
+        AgentEvent::ToolCallFinished {
+            id,
+            name: "run".to_owned(),
+            ok,
+            summary: Box::new(kerf_agent::summarize_tool_result(&answer)),
+        },
+        unit,
+    );
+    let answer = ran?;
+    if events.aborted {
+        return Err(format!("{file} was stopped."));
+    }
+    Ok(format!(
+        "I ran `{file}` myself with `{} {file}`. This is what it did:\n{answer}\nGo on from \
+         there: look at what it made, and mend the script if it failed.",
+        kerf_mcp::script::PERSON_RUNS
+    ))
+}
+
 fn run_turn(
     agent: &mut Agent,
     opened: sessions::Opened,
@@ -887,11 +968,24 @@ fn run_turn(
     shared: &Shared,
     events: &mut TurnEvents<'_>,
 ) -> Result<(), String> {
-    let text = match (opened, earlier) {
-        (sessions::Opened::New, Some(earlier)) => format!("{earlier}\nNow: {}", request.text),
-        _ => request.text.clone(),
-    };
     agent.set_permissions(request.permissions);
+    let unit = agent.context_unit();
+    // `/run <script>` is the person starting a script themself: it runs here, as them, and
+    // the agent is told what it did in place of the words.
+    // The person's own words are read for it: what they focus on is added to them only
+    // for the agent.
+    let said = request
+        .turn
+        .as_ref()
+        .map_or(request.text.as_str(), |(prompt, ..)| prompt.as_str());
+    let asked = match kerf_mcp::script::asked_by_person(said) {
+        Some(asked) => person_ran(asked, events, unit)?,
+        None => request.text.clone(),
+    };
+    let text = match (opened, earlier) {
+        (sessions::Opened::New, Some(earlier)) => format!("{earlier}\nNow: {asked}"),
+        _ => asked,
+    };
     let sent_live = shared
         .agent
         .turn_runs(agent.abort_handle(), agent.steer_handle());
@@ -901,8 +995,23 @@ fn run_turn(
             Event::Agent(AgentUpdate::Steered { text: prompt, at }),
         );
     }
-    let unit = agent.context_unit();
     agent.run_with_events(&text, |event| events.hear(event, unit))?;
+    // What `run` kept for the person to start: a button each, which sends what they would.
+    // Each runs the script as it is now: one changed after this does not run by its button.
+    let steps: Vec<NextStep> = events
+        .scripts_asked
+        .iter()
+        .filter_map(|script| {
+            Some(NextStep {
+                label: format!("Run {script}"),
+                request: kerf_mcp::script::person_request(events.directory, script)?,
+            })
+        })
+        .take(MAX_SCRIPT_BUTTONS)
+        .collect();
+    if !steps.is_empty() && !events.aborted {
+        emit(events.tx, Event::AgentNext { steps });
+    }
     emit(
         events.tx,
         Event::AgentState {
