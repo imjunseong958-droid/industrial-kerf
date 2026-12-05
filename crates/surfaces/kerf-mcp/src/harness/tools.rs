@@ -32,13 +32,15 @@ shot `graph`/`takes`/`follows`/`placed`/`held`, `proxy` (`autoBlock`), `direct`,
 lookdev `preview` (`auto` mode); fix `toMake.cannot` first.
 - `render`: render draft/full video, export `.otio`/`.fcpxml` timeline `handoff`, or write a \
 lossless `.kpb` multi-pass G-buffer `bundle`.
+- `run`: run a Python authoring script with the `kerf` SDK (kept in `scripts/`); returns its \
+output and the files it wrote. Runs in `auto` mode, otherwise saved and the user is asked.
 
 ## Dual-layer authoring & on-demand manuals
 - Use built-in tools for timeline editing, deterministic inspection/QC, Rust fitting/tracking, \
 G-buffer bundles, neural preview, and proposals. Author procedural 3D `.glb` assets and 4D \
-reconstructed footage worlds in Python with `python/kerf` (`Scene3D`, `Project`, `World`) via \
-`kerf run` and stage non-destructively with `Project.stage_proposal()` / `World.stage_proposal()` \
-(`look(help=\"python\")`).
+reconstructed footage worlds in Python with the `kerf` SDK (`Scene3D`, `Project`, `World`) via \
+the `run` tool and stage non-destructively with `Project.stage_proposal()` / \
+`World.stage_proposal()` (`look(help=\"python\")`).
 - Detailed field glossaries live on demand in `look(help=\"<topic>\")` (or `kerf://manual/<topic>`): \
 `cuts`, `eye`, `scopes`, `shows`, `stands`, `track`, `mesh`, `sync`, `takes`, `proxy`, `direct`, \
 `edit`, `presets`, `steps`, `handoff`, `python`, `reference`.

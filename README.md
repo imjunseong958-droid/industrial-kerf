@@ -227,9 +227,8 @@ by category. The whole reference, each tool's manual, and each skill's guidance
 are read when the work needs them, so what every request starts with stays
 short. The built-in agent reads the
 document again before every model request, so it always sees the current
-revision and the state of its proposal. There is no tool discovery; four
-tools cover the work (with procedural 3D `.glb` scenes and 4D footage world
-reconstruction authored in Python via `python/kerf` and `kerf run`):
+revision and the state of its proposal. There is no tool discovery; five
+tools cover the work:
 
 | Tool | Purpose |
 |---|---|
@@ -237,6 +236,7 @@ reconstruction authored in Python via `python/kerf` and `kerf run`):
 | `edit` | Run an edit script. It becomes a proposal, returned with the document diff, check findings, and a before/after preview: the frames either side of each cut it made or moved, the middle of a clip it changed in place, and the frame that shows most of a title, shape, particles or solid it added or changed. `extend` runs the script on top of a pending proposal and makes the two one proposal; `revise` replaces it; `forward`, alone, brings a proposal the project changed under onto the project as it is, as its next version, or is refused by the name of the clip that changed. |
 | `render` | Render the sequence (or another `sequence`), or `from`–`to`, as a draft or full-quality file — of the project, or of a pending `proposal`; `job` reads progress, `cancel` stops it; `handoff` exports `.otio`/`.fcpxml`; `bundle` writes a lossless `.kpb` multi-pass G-buffer bundle. |
 | `make` | Run the recipe steps (`render`, `generate`, `join`) under a media to produce a new take; `wait` blocks until finished, `job`/`cancel` inspect or stop it; `preview` (`auto` mode) runs a synchronous neural lookdev preview (`POST /v1/preview`). |
+| `run` | Run a Python authoring script with the `kerf` SDK (`python/kerf`: `Scene3D` for procedural `.glb` scenes, `World` for 4D footage worlds, `Project.stage_proposal()` for timeline changes as a proposal). The source is kept as `scripts/<name>.py` and run in the project folder; the answer has its exit status, the end of what it printed, and the files it wrote. A script is a program run as the person, so it runs only in `auto`; otherwise it is saved and the person is asked. `kerf run <script.py>` runs one from a terminal. |
 
 An edit's check findings include what an editor would catch, as warnings:
 black stretches with nothing on screen, picture that leaves the frame's

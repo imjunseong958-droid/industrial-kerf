@@ -1,0 +1,464 @@
+//! `run`: a Python authoring script, run with the `kerf` SDK.
+//!
+//! Writing code that builds and steers the project's 3D and 4D world is what an agent is
+//! for, so it is a tool of the harness and every agent has it: the built-in one, an MCP
+//! client with no shell of its own (the editor's chat on Claude Code), and any other. The
+//! script is kept in the project's `scripts/` folder, so what made an asset stays beside it.
+//!
+//! A script is a program run as the person: it runs only where they let an agent act on its
+//! own (`auto`). Anywhere else it is saved and the person is asked, as a making is.
+//!
+//! How Python and the SDK are found is here too, and `kerf run` uses the same.
+
+use super::harness::{input, input_schema};
+use super::{KerfMcpRouter, McpCode, McpError, ToolAnnotations};
+use kerf_engine::process::sidecar::output_with_timeout;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime};
+
+/// The folder of a project its scripts are kept in.
+const SCRIPTS: &str = "scripts";
+const DEFAULT_TIMEOUT_SECONDS: u64 = 300;
+const MAX_TIMEOUT_SECONDS: u64 = 1800;
+/// The end of what a script printed that an agent is shown, of each stream.
+const MAX_OUTPUT_BYTES: usize = 12 * 1024;
+const MAX_SCRIPT_BYTES: usize = 512 * 1024;
+/// As many changed files as a result names.
+const MAX_WROTE: usize = 50;
+/// As many files as are looked at to find the changed ones.
+const MAX_SEEN: usize = 20_000;
+const MAX_DEPTH: usize = 6;
+/// Folders a script's work is not looked for in.
+const UNSEEN: &[&str] = &[".git", "target", "node_modules", "__pycache__"];
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RunInput {
+    /// Python source to save as `scripts/<name>.py` and run. `from kerf import Scene3D, Material, Project, World` is available (`look(help="python")`).
+    script: Option<String>,
+    /// Instead of `script`: a `.py` file already in the project (relative path) to run.
+    file: Option<String>,
+    /// With `script`: file name without `.py` (letters, digits, `.`, `_`, `-`). Reuse a name to replace that script; default is derived from the source.
+    name: Option<String>,
+    /// Arguments passed to the script (`sys.argv[1:]`).
+    #[serde(default)]
+    args: Vec<String>,
+    /// Seconds the script may run (default 300, at most 1800).
+    #[serde(rename = "timeoutSeconds")]
+    #[schemars(range(min = 1, max = 1800))]
+    timeout_seconds: Option<u64>,
+}
+
+pub(super) fn metadata() -> (&'static str, Value, ToolAnnotations) {
+    (
+        "Run a Python authoring script with the `kerf` SDK in the project folder: procedural 3D `.glb` scenes (`Scene3D`), 4D footage worlds (`World`), and timeline changes staged as a proposal (`Project.stage_proposal()`). Returns exit status, the end of stdout/stderr, and the files it `wrote`. Runs in `auto` mode; otherwise the script is saved and the user is asked (`asked`). See `look(help=\"python\")`.",
+        input_schema::<RunInput>(),
+        ToolAnnotations {
+            read_only_hint: Some(false),
+            destructive_hint: Some(false),
+            idempotent_hint: Some(false),
+        },
+    )
+}
+
+impl KerfMcpRouter {
+    pub(super) fn run(&self, arguments: Value) -> Result<Value, McpError> {
+        let input: RunInput = input(arguments)?;
+        let invalid = |message: String| McpError::new(McpCode::InvalidArguments, message);
+        let script = match (&input.script, &input.file) {
+            (Some(source), None) => self.save_script(source, input.name.as_deref())?,
+            (None, Some(file)) => {
+                if input.name.is_some() {
+                    return Err(invalid(
+                        "`name` names a `script`; `file` has its own".into(),
+                    ));
+                }
+                let path = inside(&self.dir, file).map_err(invalid)?;
+                if path.extension().and_then(|e| e.to_str()) != Some("py") || !path.is_file() {
+                    return Err(invalid(format!(
+                        "`file` is not a .py file in the project: {file}"
+                    )));
+                }
+                path
+            }
+            _ => return Err(invalid("give exactly one of `script` or `file`".into())),
+        };
+        let shown = shown(&self.dir, &script);
+        let permissions = self.permissions().map_err(|error| {
+            McpError::new(
+                McpCode::Permissions,
+                format!("{error}; the person mends their own permissions file"),
+            )
+        })?;
+        if permissions.mode != crate::permissions::Mode::Auto {
+            return Ok(json!({
+                "status": "asked",
+                "script": shown,
+                "ask": format!(
+                    "The script is saved but was not run: a script runs as the person, so it \
+                     needs `auto` permissions. Tell the user they can switch the chat to Auto \
+                     and ask again, or run `kerf run {shown}` in the project folder themself."
+                ),
+            }));
+        }
+        let timeout = Duration::from_secs(
+            input
+                .timeout_seconds
+                .unwrap_or(DEFAULT_TIMEOUT_SECONDS)
+                .clamp(1, MAX_TIMEOUT_SECONDS),
+        );
+        let started = SystemTime::now();
+        let before = seen(&self.dir);
+        // It runs in the project folder, so it is named from there: the folder itself may be
+        // a relative path, which would be read from inside it otherwise.
+        let project = std::path::absolute(&self.dir).unwrap_or_else(|_| self.dir.clone());
+        let mut command =
+            python_command(Path::new(&shown), &input.args, None, Some(&project), None);
+        command.current_dir(&self.dir);
+        let output = output_with_timeout(&mut command, timeout).map_err(|error| {
+            McpError::new(
+                McpCode::CapabilityUnavailable,
+                format!(
+                    "could not start Python (`{}`): {error}. Install Python 3 or set KERF_PYTHON.",
+                    command.get_program().to_string_lossy()
+                ),
+            )
+        })?;
+        let wrote = wrote(&self.dir, &before, started);
+        let mut answer = json!({"script": shown, "wrote": wrote});
+        match output {
+            Some(output) => {
+                answer["status"] = json!(if output.status.success() {
+                    "ran"
+                } else {
+                    "failed"
+                });
+                answer["exit"] = json!(output.status.code());
+                answer["stdout"] = json!(tail(&output.stdout));
+                answer["stderr"] = json!(tail(&output.stderr));
+            }
+            None => {
+                answer["status"] = json!("timedOut");
+                answer["error"] = json!(format!(
+                    "stopped after {}s; raise `timeoutSeconds` (at most {MAX_TIMEOUT_SECONDS}) \
+                     or do less in one script",
+                    timeout.as_secs()
+                ));
+            }
+        }
+        Ok(answer)
+    }
+
+    /// Keep `source` as `scripts/<name>.py`, and say where.
+    fn save_script(&self, source: &str, name: Option<&str>) -> Result<PathBuf, McpError> {
+        let invalid = |message: String| McpError::new(McpCode::InvalidArguments, message);
+        if source.trim().is_empty() {
+            return Err(invalid("`script` is empty".into()));
+        }
+        if source.len() > MAX_SCRIPT_BYTES {
+            return Err(invalid(format!(
+                "`script` is {} bytes; at most {MAX_SCRIPT_BYTES}",
+                source.len()
+            )));
+        }
+        let name = match name {
+            Some(name) => {
+                let name = name.strip_suffix(".py").unwrap_or(name);
+                let first = name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+                let rest = name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+                if !first || !rest || name.len() > 64 || name.contains("..") {
+                    return Err(invalid(format!(
+                        "`name` is letters, digits, `.`, `_`, `-` (at most 64, starting with a \
+                         letter or digit), not {name:?}"
+                    )));
+                }
+                name.to_owned()
+            }
+            None => format!("run-{:08x}", fnv1a(source.as_bytes())),
+        };
+        let folder = self.dir.join(SCRIPTS);
+        let path = folder.join(format!("{name}.py"));
+        let io = |error: std::io::Error| {
+            McpError::new(
+                McpCode::HandlerFailed,
+                format!("could not save {}: {error}", path.display()),
+            )
+        };
+        fs::create_dir_all(&folder).map_err(io)?;
+        // A project is opened from anywhere: a `scripts` or a script in it that is a link
+        // would have the source written wherever it points.
+        let leaves = match (
+            kerf_paths::canonicalize(&folder),
+            kerf_paths::canonicalize(&self.dir),
+        ) {
+            (Ok(real), Ok(root)) => !real.starts_with(&root),
+            _ => true,
+        };
+        let linked = fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink());
+        if leaves || linked {
+            return Err(invalid(format!(
+                "`{SCRIPTS}/{name}.py` is a link out of the project; scripts are kept in it"
+            )));
+        }
+        fs::write(&path, source).map_err(io)?;
+        Ok(path)
+    }
+}
+
+/// FNV-1a of `bytes`, folded to 32 bits: a short name for a script given none, the same for
+/// the same source.
+fn fnv1a(bytes: &[u8]) -> u32 {
+    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    (hash ^ (hash >> 32)) as u32
+}
+
+/// `path` as a result names it: relative to the project, with `/`.
+fn shown(directory: &Path, path: &Path) -> String {
+    path.strip_prefix(directory)
+        .unwrap_or(path)
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The file `relative` names inside `directory`; a path that leaves it is refused.
+fn inside(directory: &Path, relative: &str) -> Result<PathBuf, String> {
+    let path = Path::new(relative);
+    let stays = !relative.trim().is_empty()
+        && path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
+    if !stays {
+        return Err(format!(
+            "`file` is a relative path inside the project, not {relative:?}"
+        ));
+    }
+    let joined = directory.join(path);
+    // A link in the project may point out of it.
+    if let (Ok(real), Ok(root)) = (
+        kerf_paths::canonicalize(&joined),
+        kerf_paths::canonicalize(directory),
+    ) && !real.starts_with(&root)
+    {
+        return Err(format!("`file` leads outside the project: {relative:?}"));
+    }
+    Ok(joined)
+}
+
+/// The end of what a script printed, as text.
+fn tail(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    if text.len() <= MAX_OUTPUT_BYTES {
+        return text.into_owned();
+    }
+    let mut start = text.len() - MAX_OUTPUT_BYTES;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("… (earlier output left out)\n{}", &text[start..])
+}
+
+type Seen = BTreeMap<PathBuf, (u64, Option<SystemTime>)>;
+
+/// The project's files, each with its size and when it was last written.
+fn seen(directory: &Path) -> Seen {
+    fn walk(folder: &Path, depth: usize, found: &mut Seen) {
+        let Ok(entries) = fs::read_dir(folder) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if found.len() >= MAX_SEEN {
+                return;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            // Kerf's own state (`.kerf/`, kerfd's journal) is not the script's work.
+            let skipped = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| UNSEEN.contains(&name) || name.starts_with(".kerf"));
+            if skipped {
+                continue;
+            }
+            if kind.is_dir() {
+                if depth < MAX_DEPTH {
+                    walk(&path, depth + 1, found);
+                }
+            } else if let Ok(meta) = entry.metadata() {
+                found.insert(path, (meta.len(), meta.modified().ok()));
+            }
+        }
+    }
+    let mut found = Seen::new();
+    walk(directory, 0, &mut found);
+    found
+}
+
+/// The files that are new or changed since `before`, taken at `started`, as results name
+/// them. Where the project has more files than are looked at, the two looks may not be of
+/// the same ones, so a file counts only if it was also written since.
+fn wrote(directory: &Path, before: &Seen, started: SystemTime) -> Vec<String> {
+    let partial = before.len() >= MAX_SEEN;
+    let since = started
+        .checked_sub(Duration::from_secs(2))
+        .unwrap_or(started);
+    seen(directory)
+        .into_iter()
+        .filter(|(path, now)| before.get(path) != Some(now))
+        .filter(|(_, (_, modified))| !partial || modified.is_some_and(|at| at >= since))
+        .map(|(path, _)| shown(directory, &path))
+        .take(MAX_WROTE)
+        .collect()
+}
+
+/// The checkout this crate was built in (`crates/surfaces/kerf-mcp`, three below it), whose
+/// `python/` holds the SDK when Kerf is run from source.
+fn checkout() -> Option<&'static Path> {
+    Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3)
+}
+
+/// The folder that holds the `kerf` Python package: `KERF_PYTHON_SDK`, the checkout's
+/// `python/`, one beside or above the running program, or `./python`.
+pub fn python_sdk_dir() -> Option<PathBuf> {
+    let holds = |folder: PathBuf| {
+        folder
+            .join("kerf")
+            .is_dir()
+            .then(|| kerf_paths::canonicalize(&folder).unwrap_or(folder))
+    };
+    if let Some(explicit) = std::env::var_os("KERF_PYTHON_SDK")
+        && let Some(found) = holds(PathBuf::from(explicit))
+    {
+        return Some(found);
+    }
+    if let Some(found) = checkout().and_then(|root| holds(root.join("python"))) {
+        return Some(found);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for above in exe.ancestors().skip(1).take(4) {
+            if let Some(found) = holds(above.join("python")) {
+                return Some(found);
+            }
+        }
+    }
+    holds(PathBuf::from("python"))
+}
+
+fn venv_python(venv: &Path) -> Option<PathBuf> {
+    ["bin/python3", "bin/python", "Scripts/python.exe"]
+        .iter()
+        .map(|relative| venv.join(relative))
+        .find(|candidate| candidate.is_file())
+}
+
+/// The Python to run scripts with: `chosen`, `KERF_PYTHON`, the active virtual environment,
+/// one in the checkout, then the one on `PATH`.
+pub fn python_exe(chosen: Option<&Path>) -> PathBuf {
+    if let Some(chosen) = chosen {
+        return chosen.to_path_buf();
+    }
+    let said = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    };
+    if let Some(python) = said("KERF_PYTHON") {
+        return PathBuf::from(python);
+    }
+    if let Some(python) = said("VIRTUAL_ENV").and_then(|venv| venv_python(Path::new(&venv))) {
+        return python;
+    }
+    if let Some(root) = checkout() {
+        let above = root.parent().map(|parent| parent.join("venv"));
+        for venv in [Some(root.join("venv")), Some(root.join(".venv")), above]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(python) = venv_python(&venv) {
+                return python;
+            }
+        }
+    }
+    PathBuf::from(if cfg!(windows) { "python" } else { "python3" })
+}
+
+/// The `kerf` program the SDK stages proposals and bakes worlds with: the running program
+/// when it is `kerf` (`kerf run`), else `KERF_BIN`, else the one beside the running program.
+fn kerf_bin() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let name = if cfg!(windows) { "kerf.exe" } else { "kerf" };
+    // `kerf run` works with the `kerf` that runs it, whatever the environment names.
+    if let Some(exe) = exe
+        .as_ref()
+        .filter(|exe| exe.file_name().is_some_and(|file| file == name))
+    {
+        return Some(exe.clone());
+    }
+    if let Some(named) = std::env::var_os("KERF_BIN").map(PathBuf::from)
+        && named.is_file()
+    {
+        return Some(named);
+    }
+    let exe = exe?;
+    // A test program is in `deps`, one below the programs built with it.
+    exe.ancestors()
+        .skip(1)
+        .take(2)
+        .map(|folder| folder.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Python running `script` with `args`, the SDK on its `PYTHONPATH`, and told the `kerf`
+/// program, the project folder, and kerfd it works with.
+pub fn python_command(
+    script: &Path,
+    args: &[String],
+    python: Option<&Path>,
+    project: Option<&Path>,
+    kerfd: Option<&Path>,
+) -> Command {
+    // A relative name that starts with `-` would be read by Python as a flag.
+    let script = if script.is_relative() && script.to_str().is_some_and(|s| s.starts_with('-')) {
+        Path::new(".").join(script)
+    } else {
+        script.to_path_buf()
+    };
+    let mut command = Command::new(python_exe(python));
+    command.arg(script).args(args);
+    if let Some(sdk) = python_sdk_dir() {
+        let mut paths = vec![sdk];
+        if let Some(existing) = std::env::var_os("PYTHONPATH") {
+            paths.extend(std::env::split_paths(&existing).filter(|p| !p.as_os_str().is_empty()));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            command.env("PYTHONPATH", joined);
+        }
+    }
+    if let Some(kerf) = kerf_bin() {
+        command.env("KERF_BIN", kerf);
+    }
+    if let Some(project) = project {
+        command.env("KERF_PROJECT_DIR", OsString::from(project));
+    }
+    if let Some(kerfd) = kerfd {
+        command.env("KERFD_BIN", kerfd);
+    }
+    command
+}

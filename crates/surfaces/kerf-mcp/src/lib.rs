@@ -1,7 +1,7 @@
 //! MCP stdio transport and project-scoped capability router.
 //!
 //! Every mutation goes through kerfd. The MCP process is a stateless adapter
-//! for the kernel harness (`look`, `edit`, `render`, `make`; see `harness`):
+//! for the kernel harness (`look`, `edit`, `render`, `make`, `run`; see `harness`):
 //! it reads the current document for each request and stages every edit as a
 //! proposal for the user, which carries the client's name, as `initialize`
 //! gave it, as its author.
@@ -22,6 +22,7 @@ pub mod permissions;
 mod presets;
 pub mod qc;
 mod qc_full;
+pub mod script;
 mod set_scale;
 mod stands;
 mod text_lint;
@@ -603,13 +604,13 @@ impl KerfMcpRouter {
         } else {
             format!("{}.{}", self.namespace, base_name)
         };
-        let (description, input_schema, annotations) = if base_name == "make" {
-            making::metadata()
-        } else {
-            harness::metadata(base_name).expect(
+        let (description, input_schema, annotations) = match base_name {
+            "make" => making::metadata(),
+            "run" => script::metadata(),
+            _ => harness::metadata(base_name).expect(
                 "callers pass only harness::TOOL_NAMES, and harness::tools::metadata has an arm \
-                 for each of them but make, which is answered above",
-            )
+                 for each of them but make and run, which are answered above",
+            ),
         };
         ToolDefinition {
             name,
@@ -626,6 +627,7 @@ impl KerfMcpRouter {
             "edit" => self.edit(arguments),
             "render" => self.render(arguments),
             "make" => self.make(arguments),
+            "run" => self.run(arguments),
             _ => Err(McpError::new(
                 McpCode::UnknownTool,
                 format!("unknown tool: {name}"),
