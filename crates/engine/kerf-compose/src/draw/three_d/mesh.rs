@@ -86,6 +86,8 @@ struct Part {
     /// Declarative clip-level `unlit=auto|true|false` override (`Some(true)` forces 1:1 unlit
     /// footage, `Some(false)` forces Cook–Torrance PBR without rewriting the glTF).
     unlit_override: Option<bool>,
+    /// The specular picture a world bake left with it ([`Mesh::specular_at`]).
+    specular: Option<super::gltf::SpecularMap>,
 }
 
 impl Part {
@@ -195,6 +197,7 @@ impl Mesh {
             double_sided: None,
             unlit_ext: false,
             unlit_override: None,
+            specular: None,
         });
         self
     }
@@ -594,6 +597,7 @@ impl Mesh {
                     double_sided: part.double_sided,
                     unlit_ext: part.unlit,
                     unlit_override,
+                    specular: part.specular,
                 })
                 .collect(),
             file: Some(read.clone()),
@@ -726,6 +730,89 @@ impl Mesh {
                 .as_ref()
                 .map_or([0.0; 2], |file| file.uvs[corner as usize].map(f64::from))
         })
+    }
+}
+
+/// A mesh as one draw of it sees it, for the specular pictures a world bake left with its parts
+/// ([`super::gltf::SpecularMap`]): its corners and the ways they face in the world, where the
+/// eye is there, and the size of its own picture each triangle reads (`sizes`, as
+/// [`Mesh::own_color`] has them).
+struct BakedSpecular<'a> {
+    mesh: &'a Mesh,
+    points: &'a [Vector],
+    normals: &'a [Vector],
+    eye: Vector,
+    sizes: &'a [f32],
+}
+
+impl BakedSpecular<'_> {
+    /// The light the specular picture of `part` sends the eye from where its `triangle` is
+    /// `shares` of each of its corners: `gain * S(uv) * max(n.h, 0)^exponent`, as the bake that
+    /// made the picture fitted it (`evaluate_rank2_atlas` in `kerf-engine`), `h` halfway
+    /// between the way to the eye and the lobe's way to its light, and `n` the way the place
+    /// faces, turned toward the eye. None where the part has no such picture or the lobe sends
+    /// nothing. It is the shot's own light: what draws the part adds it to the part's color
+    /// after the scene's lights, and as it is where the part takes none (`depth.wgsl`'s
+    /// `raster_lit` does the same).
+    ///
+    /// The picture is read where the part's own is, at the size its own texels ask
+    /// ([`analytical_mip_lod`]); where a triangle has no area on the screen to ask by, at the
+    /// size the part's own picture is read at, the two being one size as a bake writes them.
+    fn at(
+        &self,
+        part: &Part,
+        triangle: usize,
+        shares: [f64; 3],
+        ahead: f32,
+        screen: Option<&OnScreen>,
+    ) -> Option<[f32; 3]> {
+        let specular = part.specular?;
+        let picture = self.mesh.file.as_ref()?.textures.get(specular.texture)?;
+        let corners = self.mesh.tris()[triangle];
+        let mixed = |all: &[Vector]| {
+            let mut sum = [0.0; 3];
+            for (corner, share) in corners.iter().zip(shares) {
+                sum = add(sum, times(all[*corner as usize], share));
+            }
+            sum
+        };
+        let toward_eye = unit(minus(self.eye, mixed(self.points)));
+        let mut facing = unit(mixed(self.normals));
+        if dot(facing, toward_eye) < 0.0 {
+            facing = times(facing, -1.0);
+        }
+        let halfway = add(toward_eye, specular.dir_world);
+        let length = dot(halfway, halfway).sqrt();
+        if length <= 1e-9 {
+            return None;
+        }
+        let toward_half = (dot(facing, halfway) / length).max(0.0);
+        let lobe = (toward_half.powf(specular.exponent) * specular.gain) as f32;
+        if lobe <= 0.0 {
+            return None;
+        }
+        let places = self.mesh.places(triangle);
+        let place = [0, 1].map(|axis| {
+            (0..3)
+                .map(|corner| shares[corner] * places[corner][axis])
+                .sum::<f64>()
+        });
+        let size = screen
+            .and_then(|tri| analytical_mip_lod(tri, places, place, ahead, picture.size()))
+            .unwrap_or_else(|| self.sizes.get(triangle).copied().unwrap_or(0.0));
+        Some(
+            picture
+                .at(place, size, specular.wrap)
+                .map(|channel| channel * lobe),
+        )
+    }
+}
+
+/// `color`, and the baked specular light of the place with it, where it has any.
+fn with_baked(color: [f32; 3], baked: Option<[f32; 3]>) -> [f32; 3] {
+    match baked {
+        Some(more) => [0, 1, 2].map(|channel| color[channel] + more[channel]),
+        None => color,
     }
 }
 
@@ -2267,6 +2354,13 @@ fn draw_inner(
         sum
     };
 
+    let baked = BakedSpecular {
+        mesh: &mesh,
+        points: &points,
+        normals: &normals,
+        eye: scene.camera.eye,
+        sizes: &sizes,
+    };
     let colored = |triangle: u32, of: [f32; 2], ahead: f32, screen_idx: u32| -> [f32; 3] {
         match &shade {
             Shade::Flat(color) => *color,
@@ -2333,8 +2427,9 @@ fn draw_inner(
                 } else {
                     part.color
                 };
+                let specular = baked.at(part, triangle as usize, shares, ahead, screen_tri);
                 if part.is_unlit(clip_mat) {
-                    return base_color;
+                    return with_baked(base_color, specular);
                 }
                 let mixed = |all: &[Vector]| {
                     let mut sum = [0.0; 3];
@@ -2353,7 +2448,8 @@ fn draw_inner(
                     normal = times(normal, -1.0);
                 }
                 let mat = part.resolved_material(clip_mat);
-                scene.shade_with_material(receiver, mat, base_color, at, normal, true)
+                let lit = scene.shade_with_material(receiver, mat, base_color, at, normal, true);
+                with_baked(lit, specular)
             }
         }
     };
@@ -2652,6 +2748,13 @@ pub(in crate::draw) fn draw_gbuffer(
         }
     });
     let share = 1.0 / (SAMPLES * SAMPLES) as f32;
+    let baked = BakedSpecular {
+        mesh: &mesh,
+        points: &points,
+        normals: &normals,
+        eye: scene.camera.eye,
+        sizes: &sizes,
+    };
     albedo
         .px
         .par_chunks_mut(bw.max(1) * 4)
@@ -2704,7 +2807,12 @@ pub(in crate::draw) fn draw_gbuffer(
                         part.color
                     };
                     let color = if part.is_unlit(clip_mat) {
-                        base_color
+                        // What is not lit is handed over as it is drawn, its baked specular
+                        // light with it. A lit part that has any is not drawn this way
+                        // ([`can_gpu_gbuffer`]): one color cannot be lit and also carry light
+                        // that is not to be lit again.
+                        let specular = baked.at(part, triangle as usize, shares, ahead, screen_tri);
+                        with_baked(base_color, specular)
                     } else if !part.has_albedo
                         && let Some((prev_tri, prev_n, prev_col)) = last_lit
                         && prev_tri == triangle
@@ -2951,6 +3059,13 @@ pub(in crate::draw) fn draw_gbuffer_bins(
             for px in gbuf_px.chunks_mut(4) {
                 px[3] = 1e30;
             }
+            let baked = BakedSpecular {
+                mesh: &mesh,
+                points: &points,
+                normals: &normals,
+                eye: scene.camera.eye,
+                sizes: &sizes,
+            };
             for ly in 0..raw_h {
                 let y = y0 + ly;
                 let row_off = ly * raw_w;
@@ -3006,7 +3121,10 @@ pub(in crate::draw) fn draw_gbuffer_bins(
                             part.color
                         };
                         let color = if part.is_unlit(clip_mat) {
-                            base_color
+                            // As [`draw_gbuffer`] hands it over: with its baked specular light.
+                            let specular =
+                                baked.at(part, triangle as usize, shares, ahead, screen_tri);
+                            with_baked(base_color, specular)
                         } else if !part.has_albedo
                             && let Some((prev_tri, prev_n, prev_col)) = last_lit
                             && prev_tri == triangle
@@ -3313,15 +3431,18 @@ pub(in crate::draw) struct PackedMeshTris {
     pub max_nodes: u32,
     /// Optional packed mipmapped albedo textures for textured glTF parts in this batch.
     pub textures: Option<PackedRasterTextures>,
-    /// Per-part PBR material table (`[roughness, metallic, clip_emissive, cel_bands, er, eg, eb, 0]`)
-    /// referenced via 1-based `mat_slot = owns >> 4` in `raster_lit`.
-    pub part_materials: Vec<[f32; 8]>,
+    /// Per-part material table referenced via 1-based `mat_slot = owns >> 4` in `raster_lit`:
+    /// a lit part's own PBR numbers and any part's baked specular picture, laid out as
+    /// [`kerf_gpu::depth::RASTER_MATERIAL_FLOATS`] says.
+    pub part_materials: Vec<[f32; kerf_gpu::depth::RASTER_MATERIAL_FLOATS]>,
 }
 
 /// True when `plan`'s mesh can be shaded faithfully through the CPU-G-buffer -> GPU `shade_gbuffer`
 /// fallback path (which carries a single clip-level material per clip). Meshes carrying per-part
-/// glTF PBR overrides (`metallicFactor`/`roughnessFactor`/`emissiveFactor`) or mixing lit and
-/// unlit parts fall back to full CPU `draw_inner` when GPU texture storage is exceeded.
+/// glTF PBR overrides (`metallicFactor`/`roughnessFactor`/`emissiveFactor`), mixing lit and
+/// unlit parts, or with a lit part that has a baked specular picture (the G-buffer holds one color
+/// a pixel, which the GPU then lights whole) fall back to full CPU `draw_inner` when GPU texture
+/// storage is exceeded.
 pub(in crate::draw) fn can_gpu_gbuffer(scene: &Scene, plan: &ClipPlan, at: Time) -> bool {
     let mesh = Mesh::of(&plan.clip, at);
     if mesh
@@ -3332,6 +3453,13 @@ pub(in crate::draw) fn can_gpu_gbuffer(scene: &Scene, plan: &ClipPlan, at: Time)
         return false;
     }
     let clip_mat = scene.material(&plan.clip.id);
+    if mesh
+        .parts
+        .iter()
+        .any(|p| p.specular.is_some() && !p.is_unlit(clip_mat))
+    {
+        return false;
+    }
     let any_lit = mesh.parts.iter().any(|p| !p.is_unlit(clip_mat));
     let any_unlit = mesh.parts.iter().any(|p| p.is_unlit(clip_mat));
     !(any_lit && any_unlit)
@@ -3404,38 +3532,6 @@ pub(in crate::draw) fn pack_gpu_tris(
         (true, true) => kerf_gpu::depth::RASTER_ALBEDO_MOTION_STRIDE,
     };
 
-    // Build compact deduplicated per-part PBR material slots (1-based; 0 = inherit clip material).
-    let mut part_materials: Vec<[f32; 8]> = Vec::new();
-    let mut spec_part_slots: Vec<Vec<(u32, bool)>> = Vec::with_capacity(moments.len());
-    for ((plan, _, _), (mesh, _, _)) in specs.iter().zip(&moments) {
-        let clip_mat = scene.material(&plan.clip.id);
-        let mut slots = Vec::with_capacity(mesh.parts.len());
-        for part in &mesh.parts {
-            let unlit = part.is_unlit(clip_mat);
-            let slot = if !unlit
-                && (part.has_part_override()
-                    || part.double_sided == Some(false)
-                    || part.unlit_override == Some(false))
-            {
-                let entry = part.resolved_material(clip_mat).to_gpu_slot();
-                if let Some(pos) = part_materials.iter().position(|m| {
-                    m.iter()
-                        .zip(&entry)
-                        .all(|(a, b)| a.to_bits() == b.to_bits())
-                }) {
-                    (pos + 1) as u32
-                } else {
-                    part_materials.push(entry);
-                    part_materials.len() as u32
-                }
-            } else {
-                0
-            };
-            slots.push((slot, unlit));
-        }
-        spec_part_slots.push(slots);
-    }
-
     // Collect distinct textured glTF atlases across the batch. Single-glTF scenes share the cached
     // `Arc<GpuTextureAtlas>` directly with zero CPU copy; multi-glTF batches merge cleanly.
     let mut unique_atlases: Vec<Arc<super::gltf::GpuTextureAtlas>> = Vec::new();
@@ -3475,6 +3571,62 @@ pub(in crate::draw) fn pack_gpu_tris(
             (Some(PackedRasterTextures(merged)), bases)
         }
     };
+
+    // Build compact deduplicated per-part material slots (1-based; 0 = the clip's material and no
+    // baked specular picture). A lit part has one for its own PBR numbers, for being single-sided
+    // or for `unlit=false`; any part, lit or unlit, has one for a baked specular picture, which then
+    // also holds the material the part is lit with (an unlit part's is never read). They come after
+    // the atlases because a specular picture is named by where it lies in them.
+    let mut part_materials: Vec<[f32; kerf_gpu::depth::RASTER_MATERIAL_FLOATS]> = Vec::new();
+    let mut spec_part_slots: Vec<Vec<(u32, bool)>> = Vec::with_capacity(moments.len());
+    for (spec_i, ((plan, _, _), (mesh, _, _))) in specs.iter().zip(&moments).enumerate() {
+        let clip_mat = scene.material(&plan.clip.id);
+        let spec_atlas =
+            spec_atlas_idx[spec_i].map(|idx| (&unique_atlases[idx], atlas_level_base[idx]));
+        let mut slots = Vec::with_capacity(mesh.parts.len());
+        for part in &mesh.parts {
+            let unlit = part.is_unlit(clip_mat);
+            let own = !unlit
+                && (part.has_part_override()
+                    || part.double_sided == Some(false)
+                    || part.unlit_override == Some(false));
+            let in_atlas = part.specular.zip(spec_atlas);
+            let baked = in_atlas.and_then(|(specular, (atlas, level_base))| {
+                let first = atlas.first_levels.get(specular.texture)?;
+                Some([
+                    (level_base + first + 1) as f32,
+                    super::texture::wrap_bits(specular.wrap) as f32,
+                    specular.gain as f32,
+                    specular.exponent as f32,
+                    specular.dir_world[0] as f32,
+                    specular.dir_world[1] as f32,
+                    specular.dir_world[2] as f32,
+                    0.0,
+                ])
+            });
+            let slot = if own || baked.is_some() {
+                let mut entry = [0.0; kerf_gpu::depth::RASTER_MATERIAL_FLOATS];
+                entry[..8].copy_from_slice(&part.resolved_material(clip_mat).to_gpu_slot());
+                if let Some(baked) = baked {
+                    entry[8..].copy_from_slice(&baked);
+                }
+                if let Some(pos) = part_materials.iter().position(|m| {
+                    m.iter()
+                        .zip(&entry)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                }) {
+                    (pos + 1) as u32
+                } else {
+                    part_materials.push(entry);
+                    part_materials.len() as u32
+                }
+            } else {
+                0
+            };
+            slots.push((slot, unlit));
+        }
+        spec_part_slots.push(slots);
+    }
 
     let near = NEAR * scene.camera.height;
     let sub_w = (w * SAMPLES) as f64;

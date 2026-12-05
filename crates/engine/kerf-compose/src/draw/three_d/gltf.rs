@@ -1453,6 +1453,43 @@ pub(super) struct Part {
     pub double_sided: Option<bool>,
     /// `true` when `extensions.KHR_materials_unlit` is present (1:1 unlit albedo / relief molds).
     pub unlit: bool,
+    /// The specular picture a world bake left with it, where its material says one and the part
+    /// has a picture laid over it, whose places it is read at.
+    pub specular: Option<SpecularMap>,
+}
+
+/// A baked specular picture and the one lobe it shines in, as a world bake fitted them
+/// (`evaluate_rank2_atlas` in `kerf-engine`) and wrote them to `materials[].extras.specularImage`:
+/// the light a place sends its viewer is `gain * S(uv) * max(n.h, 0)^exponent` more than its
+/// color, where `h = unit(v + dir_world)`, `v` is the way from the place to the eye and `n` the
+/// way it faces, turned toward the eye. It is light the shot already had in it, so it is added
+/// to a part's color after any lighting, and no light or shadow of the scene changes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SpecularMap {
+    /// Which of the file's pictures `S` is, and what it does past its edges.
+    pub texture: usize,
+    pub wrap: [Wrap; 2],
+    pub gain: f64,
+    pub exponent: f64,
+    /// The way to the light, a unit long, in the world's axes (x right, y down, z away) and
+    /// not the file's: it is not turned with the file's nodes or with the clip.
+    pub dir_world: Vector,
+}
+
+impl SpecularMap {
+    /// The lobe `told` says, where every number of it can be used: a gain and an exponent
+    /// above nothing, and a direction that has a length. Anything else is no specular.
+    fn lobe(told: &json::SpecularImage) -> Option<(f64, f64, Vector)> {
+        let (gain, exponent, dir) = (told.gain?, told.exponent?, told.direction_world?);
+        let length = dot3(dir, dir).sqrt();
+        let usable = gain.is_finite()
+            && gain > 0.0
+            && exponent.is_finite()
+            && exponent > 0.0
+            && length.is_finite()
+            && length > 1e-9;
+        usable.then(|| (gain, exponent, dir.map(|along| along / length)))
+    }
 }
 
 /// `inner`, and then `outer`.
@@ -1730,7 +1767,30 @@ impl File<'_> {
         read: &mut Vec<(usize, usize)>,
     ) -> Result<Option<Laid>, String> {
         let told = &material.pbr_metallic_roughness.base_color_texture;
-        let Some(texture) = told.index.and_then(|index| self.json.textures.get(index)) else {
+        let Some((texture, wrap)) = self.texture(told.index, out, read)? else {
+            return Ok(None);
+        };
+        let moved = &told.extensions.khr_texture_transform;
+        Ok(Some(Laid {
+            texture,
+            wrap,
+            set: moved.tex_coord.or(told.tex_coord).unwrap_or(0),
+            offset: moved.offset.unwrap_or([0.0; 2]),
+            turn: moved.rotation.unwrap_or(0.0),
+            scale: moved.scale.unwrap_or([1.0; 2]),
+        }))
+    }
+
+    /// The file's texture `index` as a place among `out`'s pictures, its picture read the first
+    /// time it is asked for, and what it does past its edges. None for a texture the file does
+    /// not have, or one with no picture.
+    fn texture(
+        &self,
+        index: Option<usize>,
+        out: &mut Read,
+        read: &mut Vec<(usize, usize)>,
+    ) -> Result<Option<(usize, [Wrap; 2])>, String> {
+        let Some(texture) = index.and_then(|index| self.json.textures.get(index)) else {
             return Ok(None);
         };
         let Some(image) = texture
@@ -1750,18 +1810,33 @@ impl File<'_> {
         let sampler = texture
             .sampler
             .and_then(|sampler| self.json.samplers.get(sampler));
-        let moved = &told.extensions.khr_texture_transform;
-        Ok(Some(Laid {
-            texture: place,
-            wrap: [
-                Wrap::of(sampler.and_then(|sampler| sampler.wrap_s)),
-                Wrap::of(sampler.and_then(|sampler| sampler.wrap_t)),
-            ],
-            set: moved.tex_coord.or(told.tex_coord).unwrap_or(0),
-            offset: moved.offset.unwrap_or([0.0; 2]),
-            turn: moved.rotation.unwrap_or(0.0),
-            scale: moved.scale.unwrap_or([1.0; 2]),
-        }))
+        let wrap = [
+            Wrap::of(sampler.and_then(|sampler| sampler.wrap_s)),
+            Wrap::of(sampler.and_then(|sampler| sampler.wrap_t)),
+        ];
+        Ok(Some((place, wrap)))
+    }
+
+    /// The specular picture a world bake left with `material` (`extras.specularImage`), as a
+    /// place among `out`'s pictures with its lobe. It is something Kerf adds to a file, and so
+    /// one said wrong is none and fails nothing: a number missing or of no use
+    /// ([`SpecularMap::lobe`]), a texture the file does not have, a picture that cannot be read.
+    fn specular_picture(
+        &self,
+        material: &json::Material,
+        out: &mut Read,
+        read: &mut Vec<(usize, usize)>,
+    ) -> Option<SpecularMap> {
+        let told = &material.extras.specular_image;
+        let (gain, exponent, dir_world) = SpecularMap::lobe(told)?;
+        let (texture, wrap) = self.texture(Some(told.index?), out, read).ok()??;
+        Some(SpecularMap {
+            texture,
+            wrap,
+            gain,
+            exponent,
+            dir_world,
+        })
     }
 
     fn indices(&self, index: json::Named) -> Result<Vec<u32>, String> {
@@ -1888,6 +1963,15 @@ impl File<'_> {
             None => None,
         };
         let laid = laid.filter(|_| uvs.is_some());
+        // A baked specular picture is read at the places its part's own picture is, so a part
+        // with no picture laid over it has none.
+        let specular = match (material, &laid) {
+            (Some(material), Some(_)) => {
+                let mut read = self.pictures.borrow_mut();
+                self.specular_picture(material, out, &mut read)
+            }
+            _ => None,
+        };
         // A corner's color is three numbers or, with how clear it is, four.
         let colors: Option<Vec<[f32; 3]>> = match attributes.color {
             None => None,
@@ -2021,6 +2105,7 @@ impl File<'_> {
             emissive,
             double_sided,
             unlit,
+            specular,
         });
         Ok(())
     }
@@ -2515,6 +2600,33 @@ mod json {
         pub double_sided: Option<bool>,
         #[serde(deserialize_with = "object_said")]
         pub extensions: MaterialExtensions,
+        #[serde(deserialize_with = "object_said")]
+        pub extras: MaterialExtras,
+    }
+
+    /// What Kerf writes of a material that glTF has no name for.
+    #[derive(Default, Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    pub(super) struct MaterialExtras {
+        #[serde(deserialize_with = "object_said")]
+        pub specular_image: SpecularImage,
+    }
+
+    /// The specular picture a world bake left with a material, and the numbers of its lobe
+    /// ([`super::SpecularMap`]).
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    pub(super) struct SpecularImage {
+        /// Which of the file's textures it is.
+        #[serde(deserialize_with = "as_said")]
+        pub index: Option<usize>,
+        #[serde(deserialize_with = "as_said")]
+        pub gain: Option<f64>,
+        #[serde(deserialize_with = "as_said")]
+        pub exponent: Option<f64>,
+        /// The way to its light, in the world's axes.
+        #[serde(deserialize_with = "as_said")]
+        pub direction_world: Option<[f64; 3]>,
     }
 
     #[derive(Default, Deserialize)]

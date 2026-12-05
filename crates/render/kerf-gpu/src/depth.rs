@@ -26,6 +26,25 @@ pub const RASTER_ALBEDO_STRIDE: u32 = 40;
 /// Floats per projected triangle in [`Frame::bin_meshes`] when BOTH next-frame motion positions
 /// (`24..36`) and glTF albedo attributes (`36..52`) are appended for shared multi-AOV binning.
 pub const RASTER_ALBEDO_MOTION_STRIDE: u32 = 52;
+/// Floats per part material in [`Frame::bin_meshes`], which a triangle names by the 1-based slot
+/// in the high bits of its float 23 (`mat_slot = owns >> 4`, 0 for the clip's own material and no
+/// baked specular picture). `raster_lit` reads slot `k` at `(k - 1) * 16` past the triangles:
+///
+/// | floats | what |
+/// |---|---|
+/// | 0..4 | roughness, metallic, the clip's emissive, cel bands: what a lit part is lit with |
+/// | 4..7 | the part's own emissive color |
+/// | 7 | bit 0: lit as PBR whatever the numbers; bit 1: single-sided |
+/// | 8 | the baked specular picture's first mip level in the texture atlas, plus 1; 0 for none |
+/// | 9 | that picture's wrap bits, as a triangle's float 19 has the albedo's |
+/// | 10, 11 | the specular lobe's gain and exponent |
+/// | 12..15 | the unit way to the light the lobe is about, in the world's axes |
+/// | 15 | unused, 0 |
+///
+/// Floats 0..8 are read only for a lit triangle, floats 8..15 for any triangle with a picture
+/// laid over it (it is read at the albedo's UVs): `C = shade(A) + gain * S * max(n.h, 0)^exponent`
+/// with `h` halfway between the way to the eye and the way to the light, `n` turned to the eye.
+pub const RASTER_MATERIAL_FLOATS: usize = 16;
 
 const MAX_TEX_CACHE_ENTRIES: usize = 8;
 const MAX_TEX_CACHE_BYTES: u64 = 256 << 20;
@@ -1406,6 +1425,8 @@ impl Frame<'_> {
     /// `max_nodes` must be at least the sum of `(tx1 - tx0 + 1) * (ty1 - ty0 + 1)` across all
     /// triangles so `raster_bin` cannot overflow. When `textures` has a non-zero `cache_key`, its
     /// immutable GPU storage buffer is reused across frames from a bounded LRU cache.
+    /// `part_materials` go into the same buffer right after the triangles, each laid out as
+    /// [`RASTER_MATERIAL_FLOATS`] says.
     pub fn bin_meshes(
         &mut self,
         tris: &[f32],
@@ -1413,7 +1434,7 @@ impl Frame<'_> {
         size: (u32, u32),
         max_nodes: u32,
         textures: Option<(&[u32], u64)>,
-        part_materials: &[[f32; 8]],
+        part_materials: &[[f32; RASTER_MATERIAL_FLOATS]],
     ) -> Option<BinnedMeshes> {
         let gpu = self.gpu;
         let kernels = gpu.depth_kernels()?;

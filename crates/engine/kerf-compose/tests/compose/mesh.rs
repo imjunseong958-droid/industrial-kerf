@@ -2997,6 +2997,384 @@ fn per_pixel_analytical_mip_lod_improves_psnr_on_tilted_plane_and_matches_gpu() 
     );
 }
 
+/// The color the sheet of [`baked_sheet`] is all over, and the lobe its specular picture shines
+/// in: toward a light to the right, above and before the sheet.
+const BAKED_ALBEDO: [u8; 3] = [60, 90, 120];
+const BAKED_GAIN: f64 = 0.8;
+const BAKED_EXPONENT: f64 = 300.0;
+const BAKED_TOWARD_LIGHT: [f64; 3] = [0.2, -0.1, -1.0];
+
+/// What a material says after its picture to name the file's second texture as its baked specular
+/// picture, in a lobe of `exponent` toward the light `[x, y, z]` is the way to, as a world bake
+/// writes it.
+fn baked_extras(exponent: f64, [x, y, z]: [f64; 3]) -> String {
+    let length = (x * x + y * y + z * z).sqrt();
+    format!(
+        ",\"extras\":{{\"specularImage\":{{\"index\":1,\"gain\":{BAKED_GAIN},\"exponent\":{exponent},\"direction_world\":[{},{},{}]}}}}",
+        x / length,
+        y / length,
+        z / length
+    )
+}
+
+/// A sheet as [`Writing::sheet`] has it, two-sided, with two pictures in the file as a world bake
+/// leaves an object: one of `BAKED_ALBEDO` laid over it, and `specular`, which only `extras` (what
+/// the material says after its picture) makes anything of. A third texture has no picture.
+fn baked_sheet(folder: &std::path::Path, name: &str, specular: &[u8], extras: &str) {
+    let mut written = Writing::default();
+    let (points, indices) = written.sheet();
+    let normals = written.floats(3, &[0.0, 0.0, 1.0].repeat(4));
+    let places = written.floats(2, &[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+    let albedo = written.view(&png(8, 8, |_, _| BAKED_ALBEDO));
+    let specular = written.view(specular);
+    written.glb(
+        folder,
+        name,
+        &format!(
+            concat!(
+                "{},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{},\"TEXCOORD_0\":{}}},",
+                "\"indices\":{},\"material\":0}}]}}],",
+                "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}}}},\"doubleSided\":true{}}}],",
+                "\"textures\":[{{\"source\":0,\"sampler\":0}},{{\"source\":1,\"sampler\":0}},{{}}],",
+                "\"samplers\":[{{\"wrapS\":10497,\"wrapT\":10497}}],",
+                "\"images\":[{{\"bufferView\":{},\"mimeType\":\"image/png\"}},{{\"bufferView\":{},\"mimeType\":\"image/png\"}}]",
+            ),
+            SCENE, points, normals, places, indices, extras, albedo, specular
+        ),
+    );
+}
+
+/// A specular picture white on its left half and orange on its right.
+fn baked_halves() -> Vec<u8> {
+    png(8, 8, |x, _| if x < 4 { [255; 3] } else { [255, 128, 0] })
+}
+
+/// The sheet of the file `name` drawn as [`posed`] has it, by the CPU or by the GPU as `accel` says.
+fn baked(
+    folder: &std::path::Path,
+    name: &str,
+    set: &str,
+    more: &str,
+    accel: kerf_compose::Accel,
+) -> Compositor {
+    let mut project = parse_document(
+        &format!(
+            "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip thing gen=mesh@1 at=0f dur=48f\n      set file=\"{name}\" height=0.5 {set}\n{more}"
+        ),
+        Catalog::builtin(),
+    )
+    .unwrap_or_else(|errors| panic!("{errors:?}"))
+    .project;
+    project.resolve_paths(Catalog::builtin(), folder);
+    Compositor::new(
+        &project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            accel,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap_or_else(|error| panic!("{name}: {error}"))
+}
+
+fn srgb_to_linear(byte: u8) -> f64 {
+    let share = f64::from(byte) / 255.0;
+    if share <= 0.04045 {
+        share / 12.92
+    } else {
+        ((share + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(light: f64) -> u8 {
+    let light = light.clamp(0.0, 1.0);
+    let share = if light <= 0.003_130_8 {
+        12.92 * light
+    } else {
+        1.055 * light.powf(1.0 / 2.4) - 0.055
+    };
+    (share * 255.0).round() as u8
+}
+
+/// What the pixel `(x, y)` of the sheet of [`baked_sheet`] is with [`baked_halves`] as its specular
+/// picture, worked out here from what a world bake fitted and nothing of the renderer's:
+/// `shaded + gain * S * max(n.h, 0)^exponent` in linear light, `h` halfway between the way to the
+/// eye and the way to the light. `shaded` is the pixel without the specular picture, and `turned`
+/// says the sheet is turned half round in its own plane, its picture with it.
+fn baked_by_hand(shaded: [u8; 3], (x, y): (u32, u32), turned: bool) -> [u8; 3] {
+    let unit = |way: [f64; 3]| {
+        let length = way.iter().map(|along| along * along).sum::<f64>().sqrt();
+        way.map(|along| along / length)
+    };
+    // The camera at rest sees the plane z = 0 as the frame, 180 pixels down in 40 degrees, from
+    // straight before its middle. The sheet lies in that plane and faces the camera.
+    let back = 90.0 / 20f64.to_radians().tan();
+    let toward_eye = unit([
+        160.0 - (f64::from(x) + 0.5),
+        90.0 - (f64::from(y) + 0.5),
+        -back,
+    ]);
+    let toward_light = unit(BAKED_TOWARD_LIGHT);
+    let halfway = unit([0, 1, 2].map(|axis| toward_eye[axis] + toward_light[axis]));
+    // The sheet faces z = -1, so what its normal has of `halfway` is `-halfway[2]`.
+    let lobe = (-halfway[2]).max(0.0).powf(BAKED_EXPONENT);
+    let specular = if (x < 160) != turned {
+        [255; 3]
+    } else {
+        [255, 128, 0]
+    };
+    [0, 1, 2].map(|channel| {
+        let more = BAKED_GAIN * srgb_to_linear(specular[channel]) * lobe;
+        linear_to_srgb(srgb_to_linear(shaded[channel]) + more)
+    })
+}
+
+#[test]
+fn a_baked_specular_picture_shines_in_its_lobe_over_the_part_lit_or_not() {
+    use kerf_compose::Accel;
+
+    let folder = tempfile::tempdir().expect("a folder");
+    baked_sheet(
+        folder.path(),
+        "shiny.glb",
+        &baked_halves(),
+        &baked_extras(BAKED_EXPONENT, BAKED_TOWARD_LIGHT),
+    );
+    baked_sheet(folder.path(), "matte.glb", &baked_halves(), "");
+    let at = Rate::FPS_24.time_of(3);
+    // The middle of the lobe, two places down its side on either half of the specular picture,
+    // and one well out of it. Each is clear of where two texels of the picture are mixed.
+    let (middle, right, left, outside) = ((209, 65), (190, 100), (140, 75), (90, 125));
+    // Unlit, turned half round in its plane, seen from behind, and lit by a light from the side:
+    // the lobe is where the world's light is whichever way the sheet is turned and whichever
+    // side of it shows, and is added to what the light leaves of the part's color, not dimmed
+    // with it. Turned either way the picture's halves change sides.
+    for (how, set, more, turned) in [
+        ("unlit", "", "", false),
+        ("unlit and turned", "rotation=180", "", true),
+        ("unlit from behind", "rotate_y=180", "", true),
+        ("lit", "unlit=false", SUN, false),
+    ] {
+        let shiny = baked(folder.path(), "shiny.glb", set, more, Accel::Never).frame(at, 1.0);
+        let matte = baked(folder.path(), "matte.glb", set, more, Accel::Never).frame(at, 1.0);
+        for (x, y) in [middle, right, left, outside] {
+            let shaded = pixel(&matte, x, y);
+            let wanted = baked_by_hand(shaded, (x, y), turned);
+            let drawn = pixel(&shiny, x, y);
+            // Two levels for the four places a pixel is the mean of, the picture's own rounding
+            // and, lit, the rounding of `shaded`.
+            assert!(
+                (0..3).all(|channel| drawn[channel].abs_diff(wanted[channel]) <= 2),
+                "{how} at {x},{y}: drawn {drawn:?}, by hand {wanted:?} over {shaded:?}"
+            );
+        }
+        // With nothing said of a specular picture the file is the part's own color, unlit as it
+        // is and dimmed by the light where it is lit: the second picture alone is nothing.
+        let own = pixel(&matte, middle.0, middle.1);
+        if more.is_empty() {
+            assert_eq!(own, BAKED_ALBEDO, "{how}");
+            assert_eq!(pixel(&matte, outside.0, outside.1), BAKED_ALBEDO, "{how}");
+        } else {
+            assert!(
+                own[0] + 10 < BAKED_ALBEDO[0] || own[0] > BAKED_ALBEDO[0] + 10,
+                "{how}: the light leaves the part as it was, {own:?}"
+            );
+        }
+        // And the lobe is something to see: far brighter than the part in its middle, and gone
+        // outside it.
+        let shone = pixel(&shiny, middle.0, middle.1);
+        assert!(
+            shone[0] > own[0].saturating_add(100),
+            "{how}: {shone:?} over {own:?}"
+        );
+        let beside = pixel(&shiny, outside.0, outside.1);
+        let dull = pixel(&matte, outside.0, outside.1);
+        assert!(
+            (0..3).all(|channel| beside[channel].abs_diff(dull[channel]) <= 1),
+            "{how}: {beside:?} outside the lobe, {dull:?} without it"
+        );
+    }
+}
+
+#[test]
+fn a_baked_specular_picture_is_the_same_on_the_gpu_lit_or_not() {
+    use kerf_compose::Accel;
+
+    if kerf_gpu::shared().is_none() {
+        eprintln!("a baked specular picture on the GPU: no GPU here");
+        return;
+    }
+    let folder = tempfile::tempdir().expect("a folder");
+    // A specular picture far finer than the part's own, in small squares, on a sheet tilted
+    // away: it is read at mip levels of its own, which the part's picture is never read at. The
+    // light is where the tilted sheet throws it back at the camera, a little to one side.
+    let squares = png(128, 128, |x, y| {
+        if (x / 2 + y / 2) % 2 == 0 {
+            [255; 3]
+        } else {
+            [255, 128, 0]
+        }
+    });
+    let shiny = baked_extras(40.0, [0.15, -0.985, 0.174]);
+    baked_sheet(folder.path(), "shiny.glb", &squares, &shiny);
+    baked_sheet(folder.path(), "matte.glb", &squares, "");
+    // A smaller sheet of another file with a lobe of its own, tipped the other way before the
+    // first and clear of it: two meshes in depth are drawn as one, their pictures in one atlas
+    // and their lobes side by side. (Where two meet, the CPU and the GPU part them each in its
+    // own way along the line, specular or none, which is not what is looked at here.)
+    let other = baked_extras(12.0, [-0.15, 0.985, -0.174]);
+    baked_sheet(folder.path(), "other.glb", &baked_halves(), &other);
+    let before = "  track V3 video\n    clip other gen=mesh@1 at=0f dur=48f\n      set file=\"other.glb\" height=0.25 rotate_x=40 x=0.1 z=-0.5\n";
+    let at = Rate::FPS_24.time_of(3);
+    // Half a turn more shows the sheet's other side in the same plane, the lobe still on it.
+    for (how, set, more) in [
+        ("unlit", "rotate_x=-50", ""),
+        ("behind", "rotate_x=130", ""),
+        ("lit", "unlit=false rotate_x=-50", SUN),
+        ("two", "rotate_x=-50", before),
+    ] {
+        let gpu = baked(folder.path(), "shiny.glb", set, more, Accel::Always);
+        assert!(gpu.draws_on_gpu(at, 1.0), "{how} went to the CPU");
+        // A frame given up partway goes to the CPU, which would pass for a match.
+        let drawn = gpu
+            .frame_on_gpu(at, 1.0)
+            .unwrap_or_else(|| panic!("{how} gave up on the GPU"));
+        let reference = baked(folder.path(), "shiny.glb", set, more, Accel::Never).frame(at, 1.0);
+        let matte = baked(folder.path(), "matte.glb", set, more, Accel::Never).frame(at, 1.0);
+        let apart = |a: &Frame, b: &Frame| {
+            let (mut sum, mut off, mut most, mut far) = (0u64, 0u64, 0u8, 0u64);
+            let (a_pixels, b_pixels) = (a.rgba.as_chunks::<4>().0, b.rgba.as_chunks::<4>().0);
+            for (a, b) in a_pixels.iter().zip(b_pixels) {
+                let worst = (0..3).map(|k| a[k].abs_diff(b[k])).max().unwrap_or(0);
+                sum += u64::from(worst);
+                off += u64::from(worst > 2);
+                far += u64::from(worst > 24);
+                most = most.max(worst);
+            }
+            let pixels = f64::from(a.width * a.height);
+            (sum as f64 / pixels, off as f64 / pixels, most, far)
+        };
+        // The lobe is over a good part of the sheet, so there is something to hold to.
+        let (_, _, _, shone) = apart(&reference, &matte);
+        assert!(shone > 1500, "{how}: the lobe is over {shone} pixels");
+        // What the scenes in depth hold to (`depth_gpu`), and what the meshes here do.
+        let (mean, off, most, _) = apart(&drawn, &reference);
+        println!(
+            "baked specular, {how:<6} mean {mean:.4}, off by >2 {:.4}%, most {most}",
+            off * 100.0
+        );
+        assert!(
+            mean <= 0.05 && off <= 0.0005 && most <= 4,
+            "{how}: mean {mean:.4}, {:.4}% off by more than 2, at most {most}",
+            off * 100.0
+        );
+    }
+}
+
+#[test]
+fn a_specular_picture_said_wrong_is_no_specular_and_fails_nothing() {
+    use kerf_compose::Accel;
+
+    let folder = tempfile::tempdir().expect("a folder");
+    let at = Rate::FPS_24.time_of(3);
+    baked_sheet(folder.path(), "matte.glb", &baked_halves(), "");
+    let matte = baked(folder.path(), "matte.glb", "", "", Accel::Never).frame(at, 1.0);
+    assert_eq!(pixel(&matte, 209, 65), BAKED_ALBEDO);
+    // What a material says of its specular picture with `wrong` said of `field`, or with nothing
+    // said of it where `wrong` is empty, and the rest said right. `extras` and `specularImage`
+    // are the whole of what holds the lobe, said as something else.
+    let right = [
+        ("index", "1"),
+        ("gain", "0.8"),
+        ("exponent", "200"),
+        ("direction_world", "[0.2,-0.1,-1.0]"),
+    ];
+    let said = |field: &str, wrong: &str| -> String {
+        let lobe: Vec<String> = right
+            .iter()
+            .map(|(name, value)| (name, if *name == field { wrong } else { value }))
+            .filter(|(_, value)| !value.is_empty())
+            .map(|(name, value)| format!("\"{name}\":{value}"))
+            .collect();
+        match field {
+            "extras" => format!(",\"extras\":{wrong}"),
+            "specularImage" => format!(",\"extras\":{{\"specularImage\":{wrong}}}"),
+            _ => format!(",\"extras\":{{\"specularImage\":{{{}}}}}", lobe.join(",")),
+        }
+    };
+    // Texture 9 is one the file has not, and texture 2 one with no picture.
+    let wrong = [
+        ("extras", "3"),
+        ("extras", "[1]"),
+        ("extras", "null"),
+        ("specularImage", "1"),
+        ("specularImage", "\"1\""),
+        ("specularImage", "{}"),
+        ("index", ""),
+        ("index", "9"),
+        ("index", "2"),
+        ("index", "-1"),
+        ("index", "1.5"),
+        ("index", "\"1\""),
+        ("gain", ""),
+        ("gain", "0"),
+        ("gain", "-0.8"),
+        ("gain", "\"0.8\""),
+        ("gain", "null"),
+        ("exponent", ""),
+        ("exponent", "0"),
+        ("exponent", "-200"),
+        ("exponent", "[200]"),
+        ("direction_world", ""),
+        ("direction_world", "[0,0,0]"),
+        ("direction_world", "[0.2,-1.0]"),
+        ("direction_world", "[0.2,-0.1,-1.0,0]"),
+        ("direction_world", "[\"a\",\"b\",\"c\"]"),
+        ("direction_world", "1"),
+    ];
+    // The GPU's picture too, where there is a GPU: its kernel is given the lobe as it was read,
+    // and has none of the CPU's own care for a lobe that sends nothing.
+    let matte_gpu = kerf_gpu::shared().is_some().then(|| {
+        baked(folder.path(), "matte.glb", "", "", Accel::Always)
+            .frame_on_gpu(at, 1.0)
+            .expect("the GPU draws the sheet")
+    });
+    for (row, (field, wrong)) in wrong.iter().enumerate() {
+        let name = format!("wrong{row}.glb");
+        baked_sheet(folder.path(), &name, &baked_halves(), &said(field, wrong));
+        let drawn = baked(folder.path(), &name, "", "", Accel::Never).frame(at, 1.0);
+        let lit = pixel(&drawn, 209, 65);
+        assert!(drawn == matte, "{field} said as `{wrong}`: {lit:?}");
+        if let Some(matte_gpu) = &matte_gpu {
+            let drawn = baked(folder.path(), &name, "", "", Accel::Always)
+                .frame_on_gpu(at, 1.0)
+                .unwrap_or_else(|| panic!("{field} said as `{wrong}` gave up on the GPU"));
+            let most = drawn
+                .rgba
+                .iter()
+                .zip(&matte_gpu.rgba)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max();
+            let lit = pixel(&drawn, 209, 65);
+            assert!(
+                most <= Some(1),
+                "{field} said as `{wrong}` on the GPU: {lit:?}"
+            );
+        }
+    }
+    // A specular picture that is no picture is none either, and the part's own is still read.
+    let all_right = said("", "");
+    baked_sheet(folder.path(), "unread.glb", b"no picture", &all_right);
+    let unread = baked(folder.path(), "unread.glb", "", "", Accel::Never).frame(at, 1.0);
+    assert!(unread == matte, "{:?}", pixel(&unread, 209, 65));
+    // Said right, the same words make the lobe, so each of those above was turned down for
+    // what was wrong in it.
+    baked_sheet(folder.path(), "right.glb", &baked_halves(), &all_right);
+    let shiny = baked(folder.path(), "right.glb", "", "", Accel::Never).frame(at, 1.0);
+    let lit = pixel(&shiny, 209, 65);
+    assert!(lit[0] > 200, "{lit:?}");
+}
+
 #[test]
 fn declarative_handles_and_unlit_override_without_rewriting_glb() {
     use kerf_compose::Accel;
