@@ -180,7 +180,7 @@ Kerf's built-in Rust 3D/4D geometry, adjoint fitting, tracking, `.kpb` G-buffer,
   - Note: for complex procedural scenes with loops/math/PBR textures or 4D Worlds, prefer `python/kerf` SDK (`look(help=\"python\")`) when Python is available.
 - **`fit`**: Reynolds-Transport 7-DoF rigid or 4D Euler-Lagrange trajectory adjoint fit (`clip`, `matte` or `box`+`inside`/`outside`, `at` or `from`/`to`/`keyframes:1..16`, `allowTiltRoll`, `iterations:5..160`).
 - **`bundle`**: single-batch lossless `.kpb` G-buffer bundle (`out`, `passes`, `width`, `height`, `fps`, `frames`/`at`, `includeBg`, `cleanPlate`) — zero FFmpeg, 16-bit depth.
-- **`trackCamera`**: zero-model GRIC SO(3)/SE(3) moving-camera tracking → `gen=camera@1` keyframes (`from`, `to`, `maxFrames`, `fov`, `excludeBox`, `track`, `clip`, `workWidth`, `backgroundOnly`).
+- **`trackCamera`**: zero-model GRIC SO(3)/SE(3) moving-camera tracking → `gen=camera@1` keyframes (`from`, `to`, `maxFrames`, `fov`, `excludeBox`, `track`, `clip`, `workWidth`, `backgroundOnly`, `splitCuts`).
 - **`preview`** (`auto` permissions): sub-second `POST /v1/preview` neural lookdev (`prompt`, `model`, `still`, `at`, `seconds`, `decode:\"vae\"|\"surrogate\"`, `bgPreserve`, `cleanPlate`, `first`, `refs`, `seed`, `editLambda`, `regionLambdas`, `checkpointSteps`, `forkBranch`, `reentryStep`, `codeOnly`, `memoryBank`, `memoryWrite`, `memoryStrength`, `out`).",
     },
     Topic {

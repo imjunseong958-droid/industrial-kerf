@@ -486,3 +486,158 @@ fn exclude_bbox_ignores_moving_foreground_distractor() {
     assert_eq!(solved.regime, CameraRegime::Static);
     assert!(solved.shot.error < 0.2, "error={}", solved.shot.error);
 }
+
+#[test]
+fn segment_frames_splits_hard_and_flash_cuts_while_preserving_fast_pan_and_strobe() {
+    let (width, height) = (320usize, 180usize);
+    let focal = focal_of_fov(height as f64, REST_FOV);
+    let room = scene::room();
+    let wall = scene::wall();
+    let other = Shot::looking([40.0, 0.0, 0.0], [40.0, 0.0, 10.0], 0.0, 200.0);
+    let white_flash = || (width, height, vec![250u8; width * height * 4]);
+
+    // 1. Hard cut at frame 6 between two distinct 3D scenes -> exactly 2 segments.
+    let mut hard_cut_frames: Vec<(usize, usize, Vec<u8>)> = (0..6)
+        .map(|i| {
+            (
+                width,
+                height,
+                scene::picture(&room, &pan_shot(i as f64 * 1.5, focal), width, height),
+            )
+        })
+        .collect();
+    for i in 0..6 {
+        let wall_shot = Shot::looking(
+            [40.0 + i as f64 * 0.2, 0.0, 0.0],
+            [40.0 + i as f64 * 0.2, 0.0, 10.0],
+            0.0,
+            200.0,
+        );
+        hard_cut_frames.push((
+            width,
+            height,
+            scene::picture(&wall, &wall_shot, width, height),
+        ));
+    }
+    let seg_hard = cuts::segment_frames(&hard_cut_frames);
+    assert_eq!(seg_hard.segments.len(), 2, "{seg_hard:?}");
+    assert_eq!(seg_hard.cut_indices, vec![6]);
+    assert_eq!(seg_hard.segments[0].frames, vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(seg_hard.segments[1].frames, vec![6, 7, 8, 9, 10, 11]);
+
+    // 2. Flash-cut transition (white flash at frame 5 separating room and wall) -> 2 segments,
+    //    flash frame excluded from both.
+    let mut flash_cut_frames: Vec<(usize, usize, Vec<u8>)> = (0..5)
+        .map(|i| {
+            (
+                width,
+                height,
+                scene::picture(&room, &pan_shot(i as f64 * 1.0, focal), width, height),
+            )
+        })
+        .collect();
+    flash_cut_frames.push(white_flash());
+    for _ in 0..5 {
+        flash_cut_frames.push((width, height, scene::picture(&wall, &other, width, height)));
+    }
+    let seg_fc = cuts::segment_frames(&flash_cut_frames);
+    assert_eq!(seg_fc.flash_indices, vec![5], "{seg_fc:?}");
+    assert_eq!(seg_fc.segments.len(), 2, "{seg_fc:?}");
+    assert_eq!(seg_fc.cut_indices, vec![6]);
+    assert!(!seg_fc.segments[0].frames.contains(&5));
+    assert!(!seg_fc.segments[1].frames.contains(&5));
+
+    // 3. Intra-shot strobe flash inside one continuous pan -> flash omitted, STILL 1 shot!
+    let mut strobe_frames: Vec<(usize, usize, Vec<u8>)> = (0..10)
+        .map(|i| {
+            if i == 5 {
+                white_flash()
+            } else {
+                (
+                    width,
+                    height,
+                    scene::picture(&room, &pan_shot(i as f64 * 1.2, focal), width, height),
+                )
+            }
+        })
+        .collect();
+    let seg_strobe = cuts::segment_frames(&strobe_frames);
+    assert_eq!(seg_strobe.flash_indices, vec![5], "{seg_strobe:?}");
+    assert_eq!(
+        seg_strobe.segments.len(),
+        1,
+        "intra-shot strobe must bridge geometrically without splitting: {seg_strobe:?}"
+    );
+    assert!(seg_strobe.cut_indices.is_empty());
+    assert_eq!(
+        seg_strobe.segments[0].frames,
+        vec![0, 1, 2, 3, 4, 6, 7, 8, 9]
+    );
+    strobe_frames.clear();
+
+    // 4. Fast continuous pan (4.5 deg/frame across textured room) -> KLT+homography verifies
+    //    geometric continuity so it is NOT falsely split even with elevated pixel MAD.
+    let fast_pan: Vec<(usize, usize, Vec<u8>)> = (0..8)
+        .map(|i| {
+            (
+                width,
+                height,
+                scene::picture(&room, &pan_shot(i as f64 * 4.5, focal), width, height),
+            )
+        })
+        .collect();
+    let seg_pan = cuts::segment_frames(&fast_pan);
+    assert_eq!(
+        seg_pan.segments.len(),
+        1,
+        "fast continuous pan must not be falsely split: {seg_pan:?}"
+    );
+    assert!(seg_pan.cut_indices.is_empty());
+
+    // 5. Dark-to-dark scene cut (low luma MAD < 0.08, high RGB Bhattacharyya) -> detected!
+    let solid = |r: u8, g: u8, b: u8| -> (usize, usize, Vec<u8>) {
+        let mut buf = vec![0u8; width * height * 4];
+        for px in buf.as_chunks_mut::<4>().0 {
+            px[0] = r;
+            px[1] = g;
+            px[2] = b;
+            px[3] = 255;
+        }
+        (width, height, buf)
+    };
+    let mut dark_cut = Vec::new();
+    for _ in 0..4 {
+        dark_cut.push(solid(10, 15, 65));
+    }
+    for _ in 0..4 {
+        dark_cut.push(solid(68, 12, 10));
+    }
+    let m_dark = cuts::compare_frames(&dark_cut[3], &dark_cut[4]);
+    assert!(
+        m_dark.luma_mad < 0.12,
+        "test fixture should have low luma MAD, got {}",
+        m_dark.luma_mad
+    );
+    assert!(
+        m_dark.is_cut,
+        "dark-to-dark color scene cut must be detected via histogram Bhattacharyya: {m_dark:?}"
+    );
+    let seg_dark = cuts::segment_frames(&dark_cut);
+    assert_eq!(seg_dark.segments.len(), 2, "{seg_dark:?}");
+    assert_eq!(seg_dark.cut_indices, vec![4]);
+
+    // 6. 1-frame pure-white flash right before a bright shot (mean_luma ~0.82) must still be
+    //    classified as a flash (2 shots, NOT 3 shots with a bogus 1-frame static flash shot).
+    let mut bright_flash_cut = Vec::new();
+    for _ in 0..4 {
+        bright_flash_cut.push(solid(40, 50, 75));
+    }
+    bright_flash_cut.push(solid(255, 255, 255));
+    for _ in 0..4 {
+        bright_flash_cut.push(solid(223, 210, 182));
+    }
+    let seg_bf = cuts::segment_frames(&bright_flash_cut);
+    assert_eq!(seg_bf.flash_indices, vec![4], "{seg_bf:?}");
+    assert_eq!(seg_bf.segments.len(), 2, "{seg_bf:?}");
+    assert_eq!(seg_bf.cut_indices, vec![5]);
+}
