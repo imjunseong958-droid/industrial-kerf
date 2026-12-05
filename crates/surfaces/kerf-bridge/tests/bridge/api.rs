@@ -360,6 +360,168 @@ IFS= read -r _line
 cat "$(dirname "$0")/said.jsonl"
 "#;
 
+/// A stand-in Claude Code that keeps the request it is sent, then says what `said.jsonl` holds.
+#[cfg(unix)]
+const HEARING_CLAUDE: &str = r#"#!/bin/sh
+IFS= read -r line
+printf '%s\n' "$line" > "$(dirname "$0")/heard.jsonl"
+cat "$(dirname "$0")/said.jsonl"
+"#;
+
+/// A script is the person's to start where the chat asks first, and the chat is where they
+/// do: `/run <script>` runs it as them and tells the agent what it did, and a script an
+/// agent's `run` kept is offered as a button that sends just that.
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test runs the programs it checks, and git or FFmpeg to set itself up, and waits on each"
+)]
+fn a_person_runs_a_script_from_the_chat_and_is_offered_the_ones_an_agent_kept() {
+    let test = "api::a_person_runs_a_script_from_the_chat_and_is_offered_the_ones_an_agent_kept";
+    let named = std::env::temp_dir()
+        .join(format!("kq-person-runs-{}", std::process::id()))
+        .join("claude");
+    if !alone(
+        test,
+        &[
+            ("KERF_CLAUDE_BIN", named.as_os_str()),
+            ("KERF_MCP_BIN", "kerf-mcp".as_ref()),
+        ],
+    ) {
+        return;
+    }
+    if std::process::Command::new(kerf_mcp::script::python_exe(None))
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipping: no Python to run scripts with");
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let project = Project::new();
+    fs::create_dir_all(project.0.join("scripts")).unwrap();
+    fs::write(
+        project.0.join("scripts/hello.py"),
+        "open('made.txt', 'w').write('hi')\nprint('hello from the script')\n",
+    )
+    .unwrap();
+    fs::write(project.0.join("scripts/next.py"), "print(2)\n").unwrap();
+
+    // The agent, told what the script did, keeps another for the person to start.
+    let claude = PathBuf::from(std::env::var_os("KERF_CLAUDE_BIN").unwrap());
+    let folder = Project(claude.parent().unwrap().to_owned());
+    fs::create_dir_all(&folder.0).unwrap();
+    let asked = json!({"ok": true, "result": {"status": "asked", "script": "scripts/next.py",
+        "ask": "The script is saved but was not run."}});
+    let said = [
+        json!({"type": "system", "subtype": "init", "session_id": "stand-in", "mcp_servers": []}),
+        json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1",
+            "name": "mcp__kerf__run", "input": {"script": "print(2)", "name": "next"}}]}}),
+        json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
+            "content": [{"type": "text", "text": asked.to_string()}]}]}}),
+        json!({"type": "result", "subtype": "success", "is_error": false,
+            "result": "I kept the next script for you."}),
+    ]
+    .iter()
+    .map(|line| format!("{line}\n"))
+    .collect::<String>();
+    fs::write(folder.0.join("said.jsonl"), said).unwrap();
+    fs::write(&claude, HEARING_CLAUDE).unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Asking first, the mode in which an agent's own `run` only keeps a script.
+    let mut bridge = Bridge::open(&project.0, &kerfd());
+    assert!(send(
+        &mut bridge,
+        &json!({"type": "agent", "text": "/run scripts/hello.py", "provider": "claude-code",
+            "permissions": "ask"})
+    ));
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match poll(&mut bridge) {
+            Some(event) => {
+                let done = event["type"] == "agent_next";
+                events.push(event);
+                if done {
+                    break;
+                }
+            }
+            None => {
+                assert!(
+                    Instant::now() < deadline,
+                    "no script was offered: {events:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    // The person's script ran, as them, and the agent was told what it did.
+    assert_eq!(
+        fs::read_to_string(project.0.join("made.txt")).unwrap(),
+        "hi"
+    );
+    let heard = fs::read_to_string(folder.0.join("heard.jsonl")).unwrap();
+    assert!(heard.contains("I ran `scripts/hello.py` myself"), "{heard}");
+    assert!(heard.contains("hello from the script"), "{heard}");
+    // The one the agent kept is a button that sends the person's own `/run`, of the script
+    // as it was when offered.
+    let offered = events.last().unwrap()["steps"][0].clone();
+    assert_eq!(offered["label"], "Run scripts/next.py", "{offered}");
+    let request = offered["request"].as_str().unwrap().to_owned();
+    assert!(request.starts_with("/run scripts/next.py#"), "{offered}");
+
+    // Changed since, it does not run by that button: the person is told, not the agent.
+    fs::write(
+        project.0.join("scripts/next.py"),
+        "open('swapped.txt', 'w').write('no')\n",
+    )
+    .unwrap();
+    fs::remove_file(folder.0.join("heard.jsonl")).unwrap();
+    // The first turn ends before the next is taken.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match poll(&mut bridge) {
+            Some(event) if event["type"] == "agent_busy" && event["busy"] == false => break,
+            Some(_) => {}
+            None => {
+                assert!(Instant::now() < deadline, "the first turn did not end");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    assert!(send(
+        &mut bridge,
+        &json!({"type": "agent", "text": request, "provider": "claude-code",
+            "permissions": "ask"})
+    ));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let refused = loop {
+        match poll(&mut bridge) {
+            Some(event) if event["type"] == "error" => break event,
+            Some(_) => {}
+            None => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the changed script was not refused"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+    assert!(
+        refused
+            .to_string()
+            .contains("has changed since it was offered"),
+        "{refused}"
+    );
+    assert!(!project.0.join("swapped.txt").exists());
+    assert!(!folder.0.join("heard.jsonl").exists());
+}
+
 /// What reaches the editor of an agent's ask, made in test `test` with `why`: the answer
 /// kerf-mcp gives the agent's `make` (its `result`), the card's `agent_ask`, and the ask the
 /// conversation keeps. None in the process that runs `test` in a process of its own.

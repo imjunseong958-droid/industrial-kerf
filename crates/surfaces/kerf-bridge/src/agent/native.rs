@@ -129,7 +129,10 @@ pub(super) fn native_agent(
                     .filter_map(|step| {
                         let label = step["label"].as_str()?.trim();
                         let request = step["request"].as_str()?.trim();
-                        (!label.is_empty() && !request.is_empty()).then(|| NextStep {
+                        // A button is the person's words once pressed: none of an agent's
+                        // may be the ones that start a script as them.
+                        let runs = kerf_mcp::script::asked_by_person(request).is_some();
+                        (!label.is_empty() && !request.is_empty() && !runs).then(|| NextStep {
                             label: label.chars().take(40).collect(),
                             request: request.to_owned(),
                         })

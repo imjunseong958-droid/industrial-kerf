@@ -9415,3 +9415,42 @@ fn run_keeps_a_python_script_and_runs_it_with_the_sdk_only_in_auto() {
         assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{refused}");
     }
 }
+
+/// A script its person started is theirs to stop: it ends when they say, not when its time
+/// is up.
+#[test]
+fn a_script_the_person_runs_stops_when_they_stop_it() {
+    use kerf_mcp::script::{asked_by_person, run_for_person, CancellationToken};
+    if !python_available() {
+        eprintln!("skipping: no Python to run scripts with");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
+    std::fs::write(
+        dir.path().join("scripts/long.py"),
+        "import time\ntime.sleep(120)\n",
+    )
+    .unwrap();
+    let stop = CancellationToken::new();
+    let stopper = stop.clone();
+    let asking = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        stopper.cancel();
+    });
+    let started = Instant::now();
+    let asked = asked_by_person("/run scripts/long.py").expect("a script is asked for");
+    let answer = run_for_person(dir.path(), asked, &stop).unwrap();
+    asking.join().unwrap();
+    assert_eq!(answer["status"], "stopped", "{answer}");
+    assert!(started.elapsed() < Duration::from_secs(60), "{answer}");
+    // What is no script is the agent's to read, not the person's run.
+    for words in [
+        "/run tests",
+        "/running scripts/long.py",
+        "/run",
+        "please /run scripts/long.py",
+    ] {
+        assert_eq!(asked_by_person(words), None, "{words}");
+    }
+}

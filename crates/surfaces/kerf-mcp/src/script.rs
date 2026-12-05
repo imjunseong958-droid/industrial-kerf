@@ -12,16 +12,22 @@
 
 use super::harness::{input, input_schema};
 use super::{KerfMcpRouter, McpCode, McpError, ToolAnnotations};
-use kerf_engine::process::sidecar::output_with_timeout;
+use kerf_engine::error::EngineError;
+use kerf_engine::process::sidecar::output_cancellable;
+pub use kerf_engine::process::sidecar::CancellationToken;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 /// The folder of a project its scripts are kept in.
 const SCRIPTS: &str = "scripts";
@@ -102,58 +108,15 @@ impl KerfMcpRouter {
                 "status": "asked",
                 "script": shown,
                 "ask": format!(
-                    "The script is saved but was not run: a script runs as the person, so it \
-                     needs `auto` permissions. Tell the user they can switch the chat to Auto \
-                     and ask again, or run `kerf run {shown}` in the project folder themself."
+                    "The script is saved but was not run: a script runs as the person, so \
+                     it is theirs to start. Tell the user they can run it by sending \
+                     `{PERSON_RUNS} {shown}` in the chat (you are then given what it did), \
+                     switch the chat to Auto and ask again, or run `kerf run {shown}` in a \
+                     terminal."
                 ),
             }));
         }
-        let timeout = Duration::from_secs(
-            input
-                .timeout_seconds
-                .unwrap_or(DEFAULT_TIMEOUT_SECONDS)
-                .clamp(1, MAX_TIMEOUT_SECONDS),
-        );
-        let started = SystemTime::now();
-        let before = seen(&self.dir);
-        // It runs in the project folder, so it is named from there: the folder itself may be
-        // a relative path, which would be read from inside it otherwise.
-        let project = std::path::absolute(&self.dir).unwrap_or_else(|_| self.dir.clone());
-        let mut command =
-            python_command(Path::new(&shown), &input.args, None, Some(&project), None);
-        command.current_dir(&self.dir);
-        let output = output_with_timeout(&mut command, timeout).map_err(|error| {
-            McpError::new(
-                McpCode::CapabilityUnavailable,
-                format!(
-                    "could not start Python (`{}`): {error}. Install Python 3 or set KERF_PYTHON.",
-                    command.get_program().to_string_lossy()
-                ),
-            )
-        })?;
-        let wrote = wrote(&self.dir, &before, started);
-        let mut answer = json!({"script": shown, "wrote": wrote});
-        match output {
-            Some(output) => {
-                answer["status"] = json!(if output.status.success() {
-                    "ran"
-                } else {
-                    "failed"
-                });
-                answer["exit"] = json!(output.status.code());
-                answer["stdout"] = json!(tail(&output.stdout));
-                answer["stderr"] = json!(tail(&output.stderr));
-            }
-            None => {
-                answer["status"] = json!("timedOut");
-                answer["error"] = json!(format!(
-                    "stopped after {}s; raise `timeoutSeconds` (at most {MAX_TIMEOUT_SECONDS}) \
-                     or do less in one script",
-                    timeout.as_secs()
-                ));
-            }
-        }
-        Ok(answer)
+        execute(&self.dir, &shown, &input.args, input.timeout_seconds, None)
     }
 
     /// Keep `source` as `scripts/<name>.py`, and say where.
@@ -215,6 +178,162 @@ impl KerfMcpRouter {
         fs::write(&path, source).map_err(io)?;
         Ok(path)
     }
+}
+
+/// What a person sends in a chat to run a script themself: `/run scripts/<name>.py`.
+pub const PERSON_RUNS: &str = "/run";
+
+/// A script a person's chat message asks to run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PersonRun<'a> {
+    /// The file, as they named it.
+    pub file: &'a str,
+    /// What the file held when it was offered to them, where the message says
+    /// ([`person_request`]): it runs only if it still holds that.
+    pub held: Option<&'a str>,
+}
+
+/// The script a person's chat message asks to run, when it is `/run <file>.py` and nothing
+/// else. An agent never sends a person's messages, so this is the person's own yes,
+/// whatever mode the chat is in. Any other message, `/run` of something that is no script
+/// among them, is for the agent.
+pub fn asked_by_person(message: &str) -> Option<PersonRun<'_>> {
+    let rest = message.trim().strip_prefix(PERSON_RUNS)?;
+    let named = rest.trim();
+    if !rest.starts_with(char::is_whitespace) || named.contains(char::is_whitespace) {
+        return None;
+    }
+    let (file, held) = match named.rsplit_once('#') {
+        Some((file, held)) => (file, Some(held)),
+        None => (named, None),
+    };
+    file.ends_with(".py").then_some(PersonRun { file, held })
+}
+
+/// What the project's `script` holds, shortly: enough to tell that it has changed.
+fn held(directory: &Path, script: &str) -> Option<String> {
+    let bytes = fs::read(inside(directory, script).ok()?).ok()?;
+    Some(hex::encode(&Sha256::digest(&bytes)[..8]))
+}
+
+/// The message that runs the project's `script` as it is now, for a button offered to the
+/// person: `/run <script>#<what it holds>`. One changed after it was offered does not run
+/// by that button, so what they were shown a name for is what runs.
+pub fn person_request(directory: &Path, script: &str) -> Option<String> {
+    let held = held(directory, script)?;
+    let request = format!("{PERSON_RUNS} {script}#{held}");
+    // A name the message would not be read back from gets no button.
+    (asked_by_person(&request).map(|asked| asked.file) == Some(script)).then_some(request)
+}
+
+/// Run the project's script because its person said to: what `run` answers an agent with,
+/// as it would have had the agent been let to run it. `stop` ends it early.
+pub fn run_for_person(
+    directory: &Path,
+    asked: PersonRun<'_>,
+    stop: &CancellationToken,
+) -> Result<Value, String> {
+    let file = asked.file;
+    let path = inside(directory, file)?;
+    if !path.is_file() {
+        return Err(format!("{file} is not a script in the project"));
+    }
+    if let Some(offered) = asked.held
+        && held(directory, file).as_deref() != Some(offered)
+    {
+        return Err(format!(
+            "{file} has changed since it was offered, so it was not run. Read it, then send \
+             `{PERSON_RUNS} {file}` to run it as it is now."
+        ));
+    }
+    execute(directory, &shown(directory, &path), &[], None, Some(stop))
+        .map_err(|error| error.message)
+}
+
+/// Run the script `shown` names from `directory`, in it, and say what it did.
+fn execute(
+    directory: &Path,
+    shown: &str,
+    args: &[String],
+    timeout_seconds: Option<u64>,
+    stop: Option<&CancellationToken>,
+) -> Result<Value, McpError> {
+    let timeout = Duration::from_secs(
+        timeout_seconds
+            .unwrap_or(DEFAULT_TIMEOUT_SECONDS)
+            .clamp(1, MAX_TIMEOUT_SECONDS),
+    );
+    let started = SystemTime::now();
+    let before = seen(directory);
+    // It runs in the project folder, so it is named from there: the folder itself may be
+    // a relative path, which would be read from inside it otherwise.
+    let project = std::path::absolute(directory).unwrap_or_else(|_| directory.to_path_buf());
+    let mut command = python_command(Path::new(shown), args, None, Some(&project), None);
+    command.current_dir(directory);
+    // It ends when it is done, when its time is up, or when it is stopped: whichever is first.
+    let ending = CancellationToken::new();
+    let done = Arc::new(AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let watch = {
+        let (ending, done, timed_out) = (ending.clone(), done.clone(), timed_out.clone());
+        let stop = stop.cloned();
+        let deadline = Instant::now() + timeout;
+        thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                if stop.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                    return ending.cancel();
+                }
+                if Instant::now() >= deadline {
+                    timed_out.store(true, Ordering::SeqCst);
+                    return ending.cancel();
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        })
+    };
+    let output = output_cancellable(&mut command, &ending);
+    done.store(true, Ordering::SeqCst);
+    let _ = watch.join();
+    let output = match output {
+        Ok(output) => Some(output),
+        Err(EngineError::Cancelled) => None,
+        Err(error) => {
+            return Err(McpError::new(
+                McpCode::CapabilityUnavailable,
+                format!(
+                    "could not start Python (`{}`): {error}. Install Python 3 or set KERF_PYTHON.",
+                    command.get_program().to_string_lossy()
+                ),
+            ))
+        }
+    };
+    let wrote = wrote(directory, &before, started);
+    let mut answer = json!({"script": shown, "wrote": wrote});
+    match output {
+        Some(output) => {
+            answer["status"] = json!(if output.status.success() {
+                "ran"
+            } else {
+                "failed"
+            });
+            answer["exit"] = json!(output.status.code());
+            answer["stdout"] = json!(tail(&output.stdout));
+            answer["stderr"] = json!(tail(&output.stderr));
+        }
+        None if !timed_out.load(Ordering::SeqCst) => {
+            answer["status"] = json!("stopped");
+            answer["error"] = json!("stopped before it ended");
+        }
+        None => {
+            answer["status"] = json!("timedOut");
+            answer["error"] = json!(format!(
+                "stopped after {}s; raise `timeoutSeconds` (at most {MAX_TIMEOUT_SECONDS}) \
+                 or do less in one script",
+                timeout.as_secs()
+            ));
+        }
+    }
+    Ok(answer)
 }
 
 /// FNV-1a of `bytes`, folded to 32 bits: a short name for a script given none, the same for

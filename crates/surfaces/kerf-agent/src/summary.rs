@@ -40,6 +40,8 @@ pub struct ToolResultSummary {
     pub rolls: Option<u32>,
     pub take: Option<u32>,
     pub ask: Option<String>,
+    /// The project's script a `run` kept, and ran or asked the person to run.
+    pub script: Option<String>,
     /// A `render` of the cut itself: whole, at full quality, not a proposal.
     pub deliverable: bool,
 }
@@ -236,6 +238,11 @@ fn collect_result_fields(value: &Value, summary: &mut ToolResultSummary, nodes: 
                         summary.ask = value
                             .as_str()
                             .map(|value| bounded_text(value, MAX_ASK_BYTES))
+                    }
+                    "script" if summary.script.is_none() => {
+                        summary.script = value
+                            .as_str()
+                            .map(|value| bounded_text(value, MAX_AGENT_SUMMARY_TEXT_BYTES))
                     }
                     "deliverable" => summary.deliverable |= value.as_bool() == Some(true),
                     "count" if summary.count.is_none() => {

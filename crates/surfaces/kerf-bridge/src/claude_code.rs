@@ -42,14 +42,35 @@ const WRITING_TOOLS: &str = "Write,Edit";
 /// Its shell, for the mode in which an agent acts on its own.
 const SHELL_TOOLS: &str = "Bash";
 
-/// Claude Code's own tools a turn in `mode` has. A turn runs headless, with nobody to
-/// answer a permission prompt, so a tool is either on and allowed or not there at all:
-/// what a mode does not let through is left out rather than asked for.
+/// Claude Code's own tools a turn in `mode` has: what a mode does not let through is
+/// left out rather than asked for, as a turn runs headless with nobody to answer.
 fn native_tools(mode: Mode) -> String {
     match mode {
         Mode::Ask => READING_TOOLS.to_owned(),
         Mode::AcceptEdits => format!("{READING_TOOLS},{WRITING_TOOLS}"),
         Mode::Auto => format!("{READING_TOOLS},{WRITING_TOOLS},{SHELL_TOOLS}"),
+    }
+}
+
+/// Which of its own tools are allowed outright in `mode`: the web, and the shell where an
+/// agent acts on its own. The file tools are left to Claude Code's own rules, which keep
+/// them to the folder it runs in, the project: it reads there without asking and, once
+/// edits are accepted ([`permission_mode`]), writes there. Anything outside, or one of its
+/// protected folders, would need a yes nobody is there to give, so it is refused. Allowed
+/// by name they would reach every file the person can.
+fn allowed_native_tools(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Ask | Mode::AcceptEdits => "WebSearch,WebFetch",
+        Mode::Auto => "WebSearch,WebFetch,Bash",
+    }
+}
+
+/// Claude Code's own permission mode for a turn in `mode`: its default, or the one that
+/// accepts file edits in the project.
+fn permission_mode(mode: Mode) -> Option<&'static str> {
+    match mode {
+        Mode::Ask => None,
+        Mode::AcceptEdits | Mode::Auto => Some("acceptEdits"),
     }
 }
 /// The most of Claude Code's error output kept for a failed turn.
@@ -64,9 +85,9 @@ editor through the kerf tools. Edits you stage are proposals: the timeline shows
 as they grow and the person accepts or rejects them in Kerf. Build a longer edit in \
 steps: stage the first part with `edit`, check it, then extend the proposal. Author 3D \
 and 4D worlds as Python with the kerf `run` tool. Your own tools are there as the \
-chat's mode allows: reading files and the web always, writing files once edits are \
-accepted, the shell in Auto; one that is missing is the person's to turn on beside the \
-composer. Keep replies short: say what you changed and where.";
+chat's mode allows: reading the project's files and the web always, writing files in the \
+project once edits are accepted, the shell in Auto; one that is missing is the person's \
+to turn on beside the composer. Keep replies short: say what you changed and where.";
 
 pub(crate) struct ClaudeCodeSession {
     claude: PathBuf,
@@ -397,7 +418,7 @@ fn arguments(
     session: Option<&str>,
 ) -> Vec<String> {
     let native = native_tools(mode);
-    let allowed = format!("{KERF_TOOLS},{native}");
+    let allowed = format!("{KERF_TOOLS},{}", allowed_native_tools(mode));
     let mut arguments: Vec<String> = [
         "--print",
         "--input-format",
@@ -409,8 +430,7 @@ fn arguments(
         "--mcp-config",
         mcp_config,
         "--strict-mcp-config",
-        // Of Claude Code's own tools, those the mode lets through, and no
-        // others: each is allowed outright, as no one is there to be asked.
+        // Of Claude Code's own tools, those the mode lets through, and no others.
         "--tools",
         &native,
         "--allowedTools",
@@ -421,6 +441,9 @@ fn arguments(
     .into_iter()
     .map(str::to_owned)
     .collect();
+    if let Some(permission_mode) = permission_mode(mode) {
+        arguments.extend(["--permission-mode".to_owned(), permission_mode.to_owned()]);
+    }
     if let Some(model) = model {
         arguments.extend(["--model".to_owned(), model.to_owned()]);
     }
@@ -1009,30 +1032,48 @@ mod tests {
         };
         assert!(arguments.contains(&"--strict-mcp-config".to_owned()));
         assert_eq!(after("--input-format"), "stream-json");
-        // Asking first: Kerf's tools, and what only reads, the web included.
+        // Asking first: Kerf's tools, and what only reads, the web included. The web is
+        // allowed by name; the file tools never are, which keeps them to the project.
         assert_eq!(after("--tools"), "Read,Glob,Grep,WebSearch,WebFetch");
         assert_eq!(
             after("--allowedTools"),
-            format!("{KERF_TOOLS},Read,Glob,Grep,WebSearch,WebFetch")
+            format!("{KERF_TOOLS},WebSearch,WebFetch")
         );
         assert!(after("--allowedTools").contains("mcp__kerf__run"));
-        // Each mode adds to the one before, and only Auto has a shell.
-        let tools = |mode| {
+        assert!(!arguments.contains(&"--permission-mode".to_owned()));
+        // Each mode adds to the one before: edits in the project once they are accepted,
+        // and a shell only in Auto.
+        let turn = |mode| {
             let arguments = super::arguments("{}", mode, None, None);
-            let index = arguments
-                .iter()
-                .position(|value| value == "--tools")
-                .unwrap();
-            assert!(arguments[index + 3].ends_with(&arguments[index + 1]));
-            arguments[index + 1].clone()
+            let after = |flag: &str| {
+                let index = arguments.iter().position(|value| value == flag)?;
+                Some(arguments[index + 1].clone())
+            };
+            let allowed = after("--allowedTools").unwrap();
+            for tool in ["Read", "Glob", "Grep", "Write", "Edit"] {
+                assert!(!allowed.split(',').any(|name| name == tool), "{allowed}");
+            }
+            (
+                after("--tools").unwrap(),
+                allowed.split(',').any(|name| name == "Bash"),
+                after("--permission-mode"),
+            )
         };
         assert_eq!(
-            tools(Mode::AcceptEdits),
-            "Read,Glob,Grep,WebSearch,WebFetch,Write,Edit"
+            turn(Mode::AcceptEdits),
+            (
+                "Read,Glob,Grep,WebSearch,WebFetch,Write,Edit".to_owned(),
+                false,
+                Some("acceptEdits".to_owned())
+            )
         );
         assert_eq!(
-            tools(Mode::Auto),
-            "Read,Glob,Grep,WebSearch,WebFetch,Write,Edit,Bash"
+            turn(Mode::Auto),
+            (
+                "Read,Glob,Grep,WebSearch,WebFetch,Write,Edit,Bash".to_owned(),
+                true,
+                Some("acceptEdits".to_owned())
+            )
         );
         assert_eq!(after("--model"), "opus");
         assert_eq!(after("--resume"), "s1");
