@@ -365,6 +365,9 @@ pub struct TrackCameraRequest {
 #[derive(Clone, Debug)]
 pub struct TrackCameraPlan {
     pub camera_clip: String,
+    pub camera_clips: Vec<String>,
+    pub shots: usize,
+    pub cuts_detected: usize,
     pub full_script: String,
     pub regime: CameraTrackRegime,
     pub fov_deg: f64,
@@ -428,6 +431,11 @@ pub fn plan_track_camera_in_sequence(
         .map(|(tid, _)| tid.to_owned())
         .unwrap_or_else(|| "V_cam".to_owned());
     let clip_id = next_camera_clip_id(&resolved);
+    let reserved_ids: Vec<String> = resolved
+        .ids()
+        .map(|id| id.as_str().to_owned())
+        .chain(resolved.retired.iter().map(|id| id.as_str().to_owned()))
+        .collect();
 
     let mut spec = CameraTrackSpec {
         from: req
@@ -442,6 +450,8 @@ pub fn plan_track_camera_in_sequence(
         exclude_bbox: req.exclude_bbox,
         track_id,
         clip_id: clip_id.clone(),
+        project_dir: Some(dir.to_path_buf()),
+        reserved_ids,
         ..CameraTrackSpec::default()
     };
     if let Some(m) = req.max_frames {
@@ -469,8 +479,13 @@ pub fn plan_track_camera_in_sequence(
         }
     }
     let res = track_sequence_camera(&bg_only, Some(&seq_id), &spec).map_err(|e| e.to_string())?;
+    let camera_clips: Vec<String> = res.shots.iter().map(|s| s.clip_id.clone()).collect();
+    let first_clip = camera_clips.first().cloned().unwrap_or(clip_id);
     Ok(TrackCameraPlan {
-        camera_clip: clip_id,
+        camera_clip: first_clip,
+        camera_clips,
+        shots: res.shots.len(),
+        cuts_detected: res.cuts_detected,
         full_script: res.script,
         regime: res.regime,
         fov_deg: res.fov_deg,
@@ -554,5 +569,151 @@ mod tests {
             "new camera clip `{}` must exist on `s2`",
             plan2.camera_clip
         );
+    }
+
+    #[test]
+    fn multishot_track_camera_splits_cuts_solves_independently_and_reruns_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Two editorial shots back-to-back on `V_bg` (0..16f and 16..32f) with opposite pan
+        // directions on distinct palettes: Shot 1 pans right (+pan), Shot 2 pans left (-pan).
+        let mut doc = String::from(concat!(
+            "kerf 1\n",
+            "project name=\"multishot_cam\"\n",
+            "sequence s1 rate=24 size=320x180 audio=48000\n",
+            "  track V_bg video\n",
+            "    clip bg1 gen=solid@1 at=0f dur=16f\n",
+            "      set color=#162638\n",
+            "    clip bg2 gen=solid@1 at=16f dur=16f\n",
+            "      set color=#3a1c18\n",
+        ));
+        let cols_a = ["#e05544", "#44cc77", "#eeaa33", "#5588ee"];
+        let cols_b = ["#44ddee", "#dd55bb", "#bbdd44", "#ff8844"];
+        for idx in 0..8usize {
+            let gx = (idx % 4) as f64;
+            let gy = (idx / 4) as f64;
+            let x0 = -0.34 + gx * 0.22;
+            let y0 = -0.22 + gy * 0.44;
+            // Shot 1 (0..16f): scene shifts left => camera pans right (+pan).
+            let x1_a = x0 - 0.08;
+            // Shot 2 (16..32f): scene shifts right => camera pans left (-pan).
+            let x1_b = x0 + 0.08;
+            doc.push_str(&format!(
+                "  track V{idx} video\n\
+                 \x20   clip a{idx} gen=shape@1 at=0f dur=16f\n\
+                 \x20     set kind=rect width=0.09 height=0.12 fill={} x={{0f:{x0:.3} 15f:{x1_a:.3}}} y={y0:.3}\n\
+                 \x20   clip b{idx} gen=shape@1 at=16f dur=16f\n\
+                 \x20     set kind=rect width=0.09 height=0.12 fill={} x={{0f:{x0:.3} 15f:{x1_b:.3}}} y={y0:.3}\n",
+                cols_a[idx % cols_a.len()],
+                cols_b[idx % cols_b.len()],
+            ));
+        }
+
+        let project = kerf_lang::parse_document(&doc, Catalog::builtin())
+            .expect("valid multishot doc")
+            .project;
+        let req = TrackCameraRequest {
+            max_frames: Some(8),
+            fov: Some(40.0),
+            ..TrackCameraRequest::default()
+        };
+
+        let plan1 = plan_track_camera(&project, dir.path(), &req).expect("plan1 succeeds");
+        assert_eq!(plan1.shots, 2, "expected 2 independent shots: {plan1:?}");
+        assert_eq!(plan1.cuts_detected, 1, "{plan1:?}");
+        assert_eq!(plan1.camera_clips.len(), 2, "{plan1:?}");
+
+        let after1 = kerf_lang::apply_script(&project, Catalog::builtin(), &plan1.full_script)
+            .expect("multishot script applies cleanly")
+            .project;
+        let mut cams1: Vec<&kerf_model::Clip> = after1.sequences[0]
+            .tracks
+            .iter()
+            .flat_map(|t| &t.clips)
+            .filter(|c| matches!(&c.content, Content::Generator { fx, .. } if fx == "camera"))
+            .collect();
+        cams1.sort_by_key(|c| c.start);
+        assert_eq!(cams1.len(), 2);
+        // Contiguous, strictly non-overlapping coverage: [0f, 16f) and [16f, 32f).
+        assert_eq!(cams1[0].start, Time::ZERO);
+        assert_eq!(cams1[0].end(), cams1[1].start);
+        assert_eq!(cams1[0].duration, after1.sequences[0].rate.time_of(16));
+        assert_eq!(cams1[1].duration, after1.sequences[0].rate.time_of(16));
+
+        let eval_pan_end = |clip: &kerf_model::Clip| -> f64 {
+            match &clip.content {
+                Content::Generator { params, .. } => params
+                    .get("pan")
+                    .and_then(|p| p.value_at(after1.sequences[0].rate.time_of(14)).as_number())
+                    .unwrap_or(0.0),
+                _ => 0.0,
+            }
+        };
+        let pan1 = eval_pan_end(cams1[0]);
+        let pan2 = eval_pan_end(cams1[1]);
+        assert!(pan1 > 2.0, "shot 1 should pan positive, got {pan1}");
+        assert!(pan2 < -2.0, "shot 2 should pan negative, got {pan2}");
+
+        // Re-running Track Cam on the already-tracked multi-shot sequence must allocate fresh
+        // non-retired clip ids for ALL shots and apply cleanly.
+        let plan2 = plan_track_camera(&after1, dir.path(), &req).expect("plan2 succeeds");
+        assert_eq!(plan2.shots, 2);
+        for id in &plan2.camera_clips {
+            assert!(
+                !plan1.camera_clips.contains(id),
+                "re-run reused prior camera id {id}"
+            );
+        }
+        let after2 = kerf_lang::apply_script(&after1, Catalog::builtin(), &plan2.full_script)
+            .expect("second multishot track applies without id collision")
+            .project;
+        let cams2: Vec<_> = after2.sequences[0]
+            .tracks
+            .iter()
+            .flat_map(|t| &t.clips)
+            .filter(|c| matches!(&c.content, Content::Generator { fx, .. } if fx == "camera"))
+            .collect();
+        assert_eq!(cams2.len(), 2);
+
+        // Regression: a long continuous fast pan (96f @ 24fps) sampled with coarse `max_frames=10`
+        // must stay 1 coherent shot rather than shattering at stride-10 working-res boundaries.
+        let mut fast_doc = String::from(concat!(
+            "kerf 1\n",
+            "project name=\"fast_pan_long\"\n",
+            "sequence s1 rate=24 size=320x180 audio=48000\n",
+            "  track V_bg video\n",
+            "    clip bg gen=solid@1 at=0f dur=96f\n",
+            "      set color=#182432\n",
+        ));
+        for idx in 0..8usize {
+            let gx = (idx % 4) as f64;
+            let gy = (idx / 4) as f64;
+            let x0 = -0.25 + gx * 0.20;
+            let x1 = x0 - 0.35;
+            let y0 = -0.22 + gy * 0.44;
+            fast_doc.push_str(&format!(
+                "  track V{idx} video\n\
+                 \x20   clip sh{idx} gen=shape@1 at=0f dur=96f\n\
+                 \x20     set kind=rect width=0.09 height=0.12 fill={} x={{0f:{x0:.3} 95f:{x1:.3}}} y={y0:.3}\n",
+                cols_a[idx % cols_a.len()],
+            ));
+        }
+        let fast_proj = kerf_lang::parse_document(&fast_doc, Catalog::builtin())
+            .expect("valid fast pan doc")
+            .project;
+        let fast_plan = plan_track_camera(
+            &fast_proj,
+            dir.path(),
+            &TrackCameraRequest {
+                max_frames: Some(10),
+                fov: Some(40.0),
+                ..TrackCameraRequest::default()
+            },
+        )
+        .expect("fast pan tracks cleanly");
+        assert_eq!(
+            fast_plan.shots, 1,
+            "continuous fast pan must not shatter into multiple shots: {fast_plan:?}"
+        );
+        assert_eq!(fast_plan.cuts_detected, 0, "{fast_plan:?}");
     }
 }

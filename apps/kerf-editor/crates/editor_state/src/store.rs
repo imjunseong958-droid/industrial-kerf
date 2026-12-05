@@ -483,6 +483,7 @@ pub struct TrackCameraState {
     pub fov_deg: Option<f64>,
     pub keyframes: Option<usize>,
     pub mean_reproj_px: Option<f64>,
+    pub shots: Option<usize>,
     pub message: Option<String>,
 }
 
@@ -1210,14 +1211,21 @@ impl EditorState {
                 if tc.mean_reproj_px.is_some() {
                     self.track_camera.mean_reproj_px = tc.mean_reproj_px;
                 }
+                if tc.shots.is_some() {
+                    self.track_camera.shots = tc.shots;
+                }
                 self.track_camera.message = tc.message.clone();
                 match tc.status {
                     TrackCameraStatus::Ready => {
                         let id = tc.camera_clip.as_deref().unwrap_or("cam1");
                         let regime = tc.regime.as_deref().unwrap_or("tracked");
+                        let target = match tc.shots {
+                            Some(n) if n > 1 => format!("{n} camera shots"),
+                            _ => format!("camera {id}"),
+                        };
                         let said = match tc.mean_reproj_px {
-                            Some(px) => format!("Tracked camera {id} ({regime} · {px:.2} px)"),
-                            None => format!("Tracked camera {id} ({regime})"),
+                            Some(px) => format!("Tracked {target} ({regime} · {px:.2} px)"),
+                            None => format!("Tracked {target} ({regime})"),
                         };
                         self.notify(&said, false);
                     }

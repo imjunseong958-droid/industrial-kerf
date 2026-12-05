@@ -844,6 +844,8 @@ impl Worker {
                     fov_deg: Some((plan.fov_deg * 100.0).round() / 100.0),
                     keyframes: Some(plan.keyframes),
                     mean_reproj_px: Some((plan.mean_reproj_px * 1000.0).round() / 1000.0),
+                    shots: Some(plan.shots),
+                    cuts_detected: Some(plan.cuts_detected),
                     elapsed_ms: Some((plan.elapsed_ms * 10.0).round() / 10.0),
                     message: None,
                 });

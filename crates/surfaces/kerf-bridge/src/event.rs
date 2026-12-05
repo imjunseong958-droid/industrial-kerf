@@ -1065,6 +1065,10 @@ pub struct TrackCameraEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mean_reproj_px: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub shots: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cuts_detected: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,

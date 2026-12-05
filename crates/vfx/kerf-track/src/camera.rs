@@ -21,6 +21,7 @@
 )]
 
 mod adjust;
+pub mod cuts;
 mod follow;
 mod gric;
 mod math;
@@ -32,6 +33,7 @@ mod tests;
 mod views;
 
 pub use adjust::{adjust_with_loss, se3_left_update, so3_left_jacobian, RobustLoss};
+pub use cuts::{compare_frames, segment_frames, PairMetrics, ShotSegment, ShotSegmentation};
 pub use gric::{solve_with, CameraRegime, RegimeSolve, SolveOptions};
 
 use math::{transposed, Matrix};
