@@ -243,7 +243,9 @@ def _rot_z(rad: float) -> list[list[float]]:
 
 def _mat3_mul(a: Sequence[Sequence[float]], b: Sequence[Sequence[float]]) -> list[list[float]]:
     # Written out: this is most of what reading or writing a pose costs. Each sum starts at
-    # `0.0` and adds in the order `sum()` did, so every bit (the sign of a zero too) is as it was.
+    # `0.0` and adds left to right, which is bit for bit what `sum()` gave before Python 3.12
+    # (the sign of a zero too); from 3.12 `sum()` compensates its rounding, so this form is
+    # also the one that gives the same poses on every interpreter.
     (a0, a1, a2), (b0, b1, b2) = a, b
     return [
         [
@@ -3542,18 +3544,22 @@ class World:
         root = doc_path.parent
         doc_text = doc_path.read_text(encoding="utf-8")
         journal = any(root.glob(".kerf-runtime*"))
+        elsewhere: list[Path] = []
         for file in self._legacy_files:
             try:
                 rel = file.resolve().relative_to(root).as_posix()
             except ValueError:
-                continue  # saved into another directory: the legacy world stays whole where it is
+                # Saved into another directory: the legacy world stays whole where it is, until
+                # a save goes into its own directory.
+                elsewhere.append(file)
+                continue
             if file.suffix == ".glb" and (journal or rel in doc_text):
                 continue
             try:
                 file.unlink()
             except OSError:
                 pass
-        self._legacy_files = []
+        self._legacy_files = elsewhere
 
     def to_edit_script(
         self,
@@ -3825,6 +3831,10 @@ class World:
         root = manifest_path.parent
         doc = json.loads(manifest_path.read_text(encoding="utf-8"))
         legacy_files = [manifest_path]
+        # False once a file the manifest names could not be taken in (no `numpy` for the mesh
+        # arrays, or the file is not there): the legacy files are then all this world has of
+        # it, and a save keeps every one of them.
+        took_all_in = True
         size = (int(doc["size"][0]), int(doc["size"][1]))
         world = cls(
             size=size,
@@ -3841,8 +3851,11 @@ class World:
         for od in doc.get("objects", []):
             oid = _validate_object_id(str(od["id"]))
             pos_w = uvs = tris = cj = cw = None
+            if od.get("mesh_npz") and np is None:
+                took_all_in = False
             if od.get("mesh_npz") and np is not None:
                 npz_p = _safe_child_path(root, str(od["mesh_npz"]))
+                took_all_in = took_all_in and npz_p.is_file()
                 if npz_p.is_file():
                     with np.load(npz_p) as z:
                         pos_w = z["positions_world"]
@@ -3853,11 +3866,13 @@ class World:
             atlas_png = None
             if od.get("atlas_png"):
                 ap = _safe_child_path(root, str(od["atlas_png"]))
+                took_all_in = took_all_in and ap.is_file()
                 if ap.is_file():
                     atlas_png = ap.read_bytes()
             specular_png = None
             if od.get("specular_png"):
                 sp = _safe_child_path(root, str(od["specular_png"]))
+                took_all_in = took_all_in and sp.is_file()
                 if sp.is_file():
                     specular_png = sp.read_bytes()
             glb_path = _safe_child_path(root, str(od["glb"])) if od.get("glb") else None
@@ -3908,7 +3923,7 @@ class World:
                 _atlas_stats=dict(od.get("atlas_stats") or {}),
             )
             world._register_obj(obj)
-        world._legacy_files = legacy_files
+        world._legacy_files = legacy_files if took_all_in else []
         return world
 
     def _file_resolver(self, base_dir: Path) -> Any:

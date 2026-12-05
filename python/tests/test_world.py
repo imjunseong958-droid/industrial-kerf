@@ -1182,6 +1182,19 @@ class LegacyWorldJson(WorldCase):
         self.assertEqual(len(said), 1)
         assert_worlds_equal(source, by_file)
 
+        # A sidecar that is not there was not taken in: then every legacy file stays, for they
+        # are all there is of the world. Saving into another folder removes nothing either.
+        short = self.tmp / "short"
+        shutil.copytree(root, short)
+        next(p for p in sorted((short / "assets").iterdir()) if p.name.endswith("_mesh.npz")).unlink()
+        before = stamp(short)
+        load_recording_warnings(short)[0].save()
+        self.assertEqual({k: v for k, v in stamp(short).items() if k in before}, before)
+        moved = load_recording_warnings(root)[0]
+        moved.save(self.tmp / "elsewhere")
+        self.assertEqual(stamp(root), legacy_files)
+        assert_worlds_equal(source, World.load(self.tmp / "elsewhere"))
+
         kept = self.tmp / "journal"
         shutil.copytree(root, kept)
         (kept / ".kerf-runtime.journal").write_text("", encoding="utf-8")
