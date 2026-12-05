@@ -1160,10 +1160,12 @@ class LegacyWorldJson(WorldCase):
             self.assertIn("world.json", str(caught.exception))
 
     @NEEDS_NUMPY
-    def test_i7_a_legacy_world_loads_with_a_warning_and_save_migrates_it_without_touching_it(self):
+    def test_i7_a_legacy_world_loads_with_a_warning_and_save_migrates_it_and_removes_what_it_took_in(self):
         """I7: a `world.json` world loads whole through the legacy reader with a
-        `DeprecationWarning`; `save()` writes the current layout beside it and neither writes nor
-        deletes a legacy file; from then on `project.kerf` is the world."""
+        `DeprecationWarning`, which touches nothing; `save()` writes the current layout and then
+        removes the manifest, its sidecars and the `.glb`s the document no longer names, so the
+        folder holds the world once; from then on `project.kerf` is the world. Where `kerfd`
+        keeps a journal the old `.glb`s stay, for an earlier revision may name them."""
         source = full_world(self.tmp / "source")
         source.obj("shell").handle(0).translate(0.05, 0.0, 0.0, at=0.5)
         root = self.tmp / "legacy"
@@ -1180,9 +1182,22 @@ class LegacyWorldJson(WorldCase):
         self.assertEqual(len(said), 1)
         assert_worlds_equal(source, by_file)
 
+        kept = self.tmp / "journal"
+        shutil.copytree(root, kept)
+        (kept / ".kerf-runtime.journal").write_text("", encoding="utf-8")
+        load_recording_warnings(kept)[0].save()
+        with_journal = stamp(kept, runtime=True)
+        self.assertEqual(
+            {f for f in legacy_files if f not in with_journal}, {f for f in legacy_files if not f.endswith(".glb")}
+        )
+
         self.assertEqual(loaded.save(), root / "project.kerf")
         after = stamp(root)
-        self.assertEqual({k: v for k, v in after.items() if k in legacy_files}, legacy_files)
+        doc = (root / "project.kerf").read_text(encoding="utf-8")
+        left = {k: v for k, v in after.items() if k in legacy_files}
+        self.assertEqual(left, {k: v for k, v in legacy_files.items() if k in doc})
+        self.assertFalse([f for f in left if not f.endswith(".glb")], "a manifest or sidecar is left")
+        self.assertLess(len(left), sum(f.endswith(".glb") for f in legacy_files))
         written = sorted(set(after) - set(legacy_files))
         self.assertEqual(written[-1], "project.kerf")
         self.assertFalse([f for f in written if f.endswith(LEGACY_SUFFIXES)])

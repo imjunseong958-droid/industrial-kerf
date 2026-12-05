@@ -19,6 +19,7 @@ Core guarantees:
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import math
@@ -164,6 +165,13 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 WORLD_META_ID = "world_meta"
 
 
+@functools.lru_cache(maxsize=4)
+def _doc_rate(doc_text: str, sequence: str) -> float:
+    """The frame rate a document's sequence says (kept for the last few texts: a save that
+    changes nothing asks about the same one again)."""
+    return float(_parse_kerf_doc(doc_text, target_sequence=sequence)["rate"])
+
+
 def _is_anchor_id(clip_id: str) -> bool:
     """Whether a clip id is the world anchor's: `world_meta`, or `world_meta_<n>` where a
     document has deleted that id and so never gives it out again."""
@@ -234,9 +242,16 @@ def _rot_z(rad: float) -> list[list[float]]:
 
 
 def _mat3_mul(a: Sequence[Sequence[float]], b: Sequence[Sequence[float]]) -> list[list[float]]:
+    # Written out: this is most of what reading or writing a pose costs. Each sum starts at
+    # `0.0` and adds in the order `sum()` did, so every bit (the sign of a zero too) is as it was.
+    (a0, a1, a2), (b0, b1, b2) = a, b
     return [
-        [sum(a[r][k] * b[k][c] for k in range(3)) for c in range(3)]
-        for r in range(3)
+        [
+            0.0 + r[0] * b0[0] + r[1] * b1[0] + r[2] * b2[0],
+            0.0 + r[0] * b0[1] + r[1] * b1[1] + r[2] * b2[1],
+            0.0 + r[0] * b0[2] + r[1] * b1[2] + r[2] * b2[2],
+        ]
+        for r in (a0, a1, a2)
     ]
 
 
@@ -1777,6 +1792,11 @@ class World:
         # Clip ids this world wrote to or read from its `project.kerf`, by what they are
         # ("camera" | "light" | "object" | "meta"): what `save()` may replace or retire.
         self._owned_clips: dict[str, str] = {}
+        # The files of the legacy `world.json` this world was read from, until a save has
+        # written all they held into the current layout and removed them.
+        self._legacy_files: list[Path] = []
+        # The last document `_anchor_meta` loaded on trial, and what it loaded as.
+        self._trial_memo: tuple[Any, World] | None = None
         # Asset files each staged proposal created: what `discard_proposal()` may remove.
         self._staged_assets: dict[str, list[str]] = {}
         # Objects a load read from a Kerf object `.glb` (their base is the file's, not the clip's).
@@ -3246,15 +3266,15 @@ class World:
             pre["camera_base_keys"] = [k.to_dict() for k in self.camera._base_keys]
         if self.sh_probe is not None:
             pre["sh_probe"] = self.sh_probe
-        doc_rate = float(_parse_kerf_doc(doc_text, target_sequence=sequence)["rate"])
+        doc_rate = _doc_rate(doc_text, sequence)
         if doc_rate != self.fps:
             pre["fps"] = float(self.fps)
         if (self._dur_frames() - 1) / self.fps != self.duration_s:
             pre["duration_s"] = float(self.duration_s)
         if auto_lights:
-            # Lights written for a world that has none are not the world's. How each reads on
-            # them goes in full beside their ids, so the engine's sheet can tell them from lights
-            # the document has changed since, as a load here does.
+            # Lights written for a world that has none are not the world's. Each goes in full
+            # beside their ids, so the engine's sheet can tell them from lights the document
+            # has changed since, as a load here does.
             pre["auto_lights"] = [lt.id for lt in auto_lights]
             pre["auto_lights_said"] = [
                 {
@@ -3278,14 +3298,31 @@ class World:
         }
         if objects:
             pre["objects"] = {oid: dict(rec) for oid, rec in objects.items()}
-        trial = World._from_doc_text(
-            doc_text,
-            base_dir=self.out_dir,
-            out_dir=self._scratch_dir(),
-            sequence=sequence,
-            resolver=self._trial_resolver(),
-            meta=pre,
-        )
+        # Loading the document on trial is most of what a save costs, and a save that changes
+        # nothing asks for the same load again. What it loads as hangs on the text, on `pre`,
+        # and on the files of objects whose mesh this world does not hold (a `.glb` this world
+        # wrote is named by its content, so the text says it).
+        files = []
+        for obj in self.objects:
+            if not obj._owns_mesh() and obj.glb_path is not None:
+                try:
+                    stat = obj.glb_path.stat()
+                    files.append((obj.id, str(obj.glb_path), stat.st_mtime_ns, stat.st_size))
+                except OSError:
+                    files.append((obj.id, str(obj.glb_path), None, None))
+        key = (doc_text, sequence, str(self.out_dir), json.dumps(pre, sort_keys=True, default=repr), tuple(files))
+        if self._trial_memo is not None and self._trial_memo[0] == key:
+            trial = self._trial_memo[1]
+        else:
+            trial = World._from_doc_text(
+                doc_text,
+                base_dir=self.out_dir,
+                out_dir=self._scratch_dir(),
+                sequence=sequence,
+                resolver=self._trial_resolver(),
+                meta=pre,
+            )
+            self._trial_memo = (key, trial)
         for obj in self.objects:
             got = trial._objects.get(obj.id)
             if got is None:
@@ -3438,7 +3475,11 @@ class World:
 
         A `project.kerf` that holds more than this world (other clips, media, effects, ...) is
         edited in place through `kerf edit` instead of rewritten, which needs the `kerf` binary.
-        Legacy `world.json` files in the directory are neither written nor deleted.
+        A world that was read from a legacy `world.json` is migrated: once the current layout
+        holds it, the manifest and its `.npz` / `.png` sidecars are removed, and so are the
+        `.glb`s it named that the document no longer names, unless `kerfd` keeps a journal in
+        the directory (an earlier revision may still name them). Legacy files of another world
+        are left alone.
         """
         root = Path(directory).resolve() if directory is not None else self.out_dir
         root.mkdir(parents=True, exist_ok=True)
@@ -3476,6 +3517,7 @@ class World:
                 if json.loads(probe.stdout).get("diff"):
                     proj._run_kerf(edit, input_text=script, kerf_bin=kerf_bin)
             self._owned_clips = dict(info["clips"])
+            self._discard_legacy(target)
             return target
 
         name = "Sovereign4DWorld"
@@ -3488,7 +3530,30 @@ class World:
         if old is None or (old != text and self._doc_summary(old) != self._doc_summary(text)):
             _atomic_write_bytes(target, text.encode("utf-8"))
         self._owned_clips = dict(info["clips"])
+        self._discard_legacy(target)
         return target
+
+    def _discard_legacy(self, doc_path: Path) -> None:
+        """Remove the legacy files this world was read from, now that `doc_path` and the `.glb`s
+        it names hold all of it. Only files in the directory just saved into go, and a `.glb`
+        only where the document does not name it and no `kerfd` journal is kept there."""
+        if not self._legacy_files:
+            return
+        root = doc_path.parent
+        doc_text = doc_path.read_text(encoding="utf-8")
+        journal = any(root.glob(".kerf-runtime*"))
+        for file in self._legacy_files:
+            try:
+                rel = file.resolve().relative_to(root).as_posix()
+            except ValueError:
+                continue  # saved into another directory: the legacy world stays whole where it is
+            if file.suffix == ".glb" and (journal or rel in doc_text):
+                continue
+            try:
+                file.unlink()
+            except OSError:
+                pass
+        self._legacy_files = []
 
     def to_edit_script(
         self,
@@ -3753,12 +3818,13 @@ class World:
         warnings.warn(
             f"`{manifest_path}` is a legacy `world.json` world (mesh `.npz` and atlas/specular "
             "`.png` sidecars). It still loads; `World.save()` migrates it to `project.kerf` plus "
-            "content-addressed `.glb` files and leaves the legacy files as they are.",
+            "content-addressed `.glb` files and removes the legacy files it has taken in.",
             DeprecationWarning,
             stacklevel=3,
         )
         root = manifest_path.parent
         doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+        legacy_files = [manifest_path]
         size = (int(doc["size"][0]), int(doc["size"][1]))
         world = cls(
             size=size,
@@ -3795,6 +3861,11 @@ class World:
                 if sp.is_file():
                     specular_png = sp.read_bytes()
             glb_path = _safe_child_path(root, str(od["glb"])) if od.get("glb") else None
+            legacy_files += [
+                _safe_child_path(root, str(od[key]))
+                for key in ("mesh_npz", "atlas_png", "specular_png", "glb")
+                if od.get(key)
+            ]
             handle_deltas: dict[int, list[tuple[float, SE3]]] = {}
             for hk, tr in (od.get("handle_deltas") or {}).items():
                 handle_deltas[int(hk)] = [(float(t), SE3.from_dict(sd)) for t, sd in tr]
@@ -3837,6 +3908,7 @@ class World:
                 _atlas_stats=dict(od.get("atlas_stats") or {}),
             )
             world._register_obj(obj)
+        world._legacy_files = legacy_files
         return world
 
     def _file_resolver(self, base_dir: Path) -> Any:
