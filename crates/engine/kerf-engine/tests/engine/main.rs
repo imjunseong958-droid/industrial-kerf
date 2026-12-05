@@ -17,3 +17,4 @@ mod sound_effects;
 mod sound_place;
 mod speed_ramp;
 mod stands;
+mod world_specular;

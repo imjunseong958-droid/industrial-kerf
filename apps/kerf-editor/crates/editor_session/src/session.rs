@@ -719,18 +719,12 @@ impl Session {
                 && tc.status == kerf_bridge::event::TrackCameraStatus::Ready
             {
                 let timeline = self.timeline();
-                let mut selected: Vec<String> = tc
+                let selected: Vec<String> = tc
                     .camera_clips
                     .iter()
                     .filter(|id| timeline.clip(id).is_some())
                     .cloned()
                     .collect();
-                if selected.is_empty()
-                    && let Some(cam_clip) = tc.camera_clip.as_deref()
-                    && timeline.clip(cam_clip).is_some()
-                {
-                    selected.push(cam_clip.to_owned());
-                }
                 if !selected.is_empty() {
                     self.selection = selected;
                     self.chosen_mask = None;
@@ -1401,6 +1395,20 @@ impl Session {
             x: x.clamp(0.0, 1.0),
             y: y.clamp(0.0, 1.0),
             at: self.state.position.max(0.0),
+        })
+    }
+
+    /// Asks where the joints the `handles` of the skinned mesh clip `clip` move are `at`
+    /// seconds into the program, of the document as it is here: `Event::MeshHandles` answers
+    /// into `state.cage`, naming this question. False when it was not sent.
+    pub fn ask_mesh_handles(&mut self, clip: &str, at: f64) -> bool {
+        if clip.is_empty() || !at.is_finite() || at < 0.0 {
+            return false;
+        }
+        self.send(Command::MeshHandles {
+            clip: clip.to_owned(),
+            at,
+            revision: Some(self.revision()),
         })
     }
 

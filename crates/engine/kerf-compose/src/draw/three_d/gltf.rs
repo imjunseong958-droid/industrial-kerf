@@ -16,6 +16,7 @@
 use std::path::Path;
 
 use kerf_draw::Affine3;
+use kerf_geom::lie::Motor;
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::Value as Json;
@@ -201,69 +202,6 @@ fn is_rigid_se3(a: &Affine3) -> bool {
         && dot3(a.y, a.z).abs() < 1e-3
         && dot3(a.z, a.x).abs() < 1e-3
         && dot3(a.x, cross3(a.y, a.z)) > 0.99
-}
-
-/// Unit dual quaternion `q = r + ε d` representing a rigid body transform in `Spin(3) ⋉ R³`
-/// (Kavan et al., *Geometric Skinning with Approximate Dual Quaternion Blending*, TOG 2008).
-#[derive(Clone, Copy)]
-struct DualQuat {
-    r: [f64; 4],
-    d: [f64; 4],
-}
-
-impl DualQuat {
-    /// Lift a rigid `Affine3` (`R ∈ SO(3)`, translation `t`) to a unit dual quaternion via
-    /// Shepperd's numerically stable rotation-to-quaternion extraction.
-    fn from_rigid(a: &Affine3) -> Self {
-        let (m00, m10, m20) = (a.x[0], a.x[1], a.x[2]);
-        let (m01, m11, m21) = (a.y[0], a.y[1], a.y[2]);
-        let (m02, m12, m22) = (a.z[0], a.z[1], a.z[2]);
-        let tr = m00 + m11 + m22;
-        let raw = if tr > 0.0 {
-            let s = 2.0 * (tr + 1.0).sqrt();
-            [(m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s]
-        } else if m00 > m11 && m00 > m22 {
-            let s = 2.0 * (1.0 + m00 - m11 - m22).max(1e-30).sqrt();
-            [0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s]
-        } else if m11 > m22 {
-            let s = 2.0 * (1.0 + m11 - m00 - m22).max(1e-30).sqrt();
-            [(m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s]
-        } else {
-            let s = 2.0 * (1.0 + m22 - m00 - m11).max(1e-30).sqrt();
-            [(m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s]
-        };
-        let len = dot4(raw, raw).sqrt().max(1e-300);
-        let r = raw.map(|v| v / len);
-        let td = quat_mul([a.t[0], a.t[1], a.t[2], 0.0], r);
-        let d = td.map(|v| 0.5 * v);
-        Self { r, d }
-    }
-
-    /// Normalize a linear blend of dual quaternions back onto the unit `Spin(3) ⋉ R³` manifold
-    /// (enforcing both `||r|| = 1` and Plücker orthogonality `r · d = 0`) and apply it to `(p, n)`
-    /// without any 3×3 matrix inversion.
-    #[inline]
-    fn apply_blended(r: [f64; 4], d: [f64; 4], p: Vector, n: Vector) -> (Vector, Vector) {
-        let len_sq = dot4(r, r);
-        if len_sq <= 1e-12 {
-            return ([p[0], -p[1], -p[2]], [n[0], -n[1], -n[2]]);
-        }
-        let inv_len = 1.0 / len_sq.sqrt();
-        let nr = r.map(|v| v * inv_len);
-        let nd_raw = d.map(|v| v * inv_len);
-        let ortho = dot4(nr, nd_raw);
-        let nd = [0, 1, 2, 3].map(|i| nd_raw[i] - nr[i] * ortho);
-        let rp = quat_rotate(nr, p);
-        let rn = quat_rotate(nr, n);
-        let t = [
-            2.0 * (nr[3] * nd[0] - nd[3] * nr[0] + nr[1] * nd[2] - nr[2] * nd[1]),
-            2.0 * (nr[3] * nd[1] - nd[3] * nr[1] + nr[2] * nd[0] - nr[0] * nd[2]),
-            2.0 * (nr[3] * nd[2] - nd[3] * nr[2] + nr[0] * nd[1] - nr[1] * nd[0]),
-        ];
-        let at = [rp[0] + t[0], rp[1] + t[1], rp[2] + t[2]];
-        // Apply the same glTF (Y-up, Z-toward) -> Kerf (Y-down, Z-away) 180° X-turn as `Placed`.
-        ([at[0], -at[1], -at[2]], [rn[0], -rn[1], -rn[2]])
-    }
 }
 
 fn wrap_time(seconds: f64, length: f64, mode: PastEndMode) -> f64 {
@@ -512,13 +450,20 @@ impl Read {
                     .collect()
             });
             // When every joint in this skin is a proper rigid transform in SE(3), lift to unit
-            // dual quaternions in `Spin(3) ⋉ R³` so multi-bone vertices blend volume-preservingly
-            // with zero per-vertex 3×3 matrix inversion; fall back to exact affine LBS otherwise.
-            let bone_dqs: Option<Vec<DualQuat>> = bones.as_ref().and_then(|bones| {
+            // dual quaternions in `Spin(3) ⋉ R³` (Kavan et al., *Geometric Skinning with
+            // Approximate Dual Quaternion Blending*, TOG 2008) so multi-bone vertices blend
+            // volume-preservingly with zero per-vertex 3×3 matrix inversion; fall back to exact
+            // affine LBS otherwise.
+            let bone_motors: Option<Vec<Motor>> = bones.as_ref().and_then(|bones| {
                 bones
                     .iter()
                     .all(|(affine, _)| is_rigid_se3(affine))
-                    .then(|| bones.iter().map(|(a, _)| DualQuat::from_rigid(a)).collect())
+                    .then(|| {
+                        bones
+                            .iter()
+                            .map(|(a, _)| Motor::from_affine3_unchecked(a))
+                            .collect()
+                    })
             });
             // How much of each morph target it has: as the animation says, or at rest, then
             // overridden by explicit `morphs=` weights (matched by name or numeric index).
@@ -572,36 +517,38 @@ impl Read {
                 {
                     return (bone_placed.point(at), bone_placed.facing(nrm));
                 }
-                if let Some(dqs) = &bone_dqs {
-                    let mut sum_r = [0.0; 4];
-                    let mut sum_d = [0.0; 4];
-                    let mut ref_r: Option<[f64; 4]> = None;
+                if let Some(motors) = &bone_motors {
+                    let mut sum = Motor::ZERO;
+                    // The first bone with any weight says which hemisphere the rest are summed
+                    // in: one on the far side of it goes in as its antipode, the same motion.
+                    let mut pivot: Option<&Motor> = None;
                     let mut all = 0.0;
                     for (joint, weight) in joints.iter().zip(bw) {
                         if weight == 0.0 {
                             continue;
                         }
-                        let Some(&dq) = dqs.get(*joint as usize) else {
+                        let Some(motor) = motors.get(*joint as usize) else {
                             continue;
                         };
                         let w = f64::from(weight);
-                        let sign = match ref_r {
-                            Some(q0) if dot4(q0, dq.r) < 0.0 => -1.0,
+                        let sign = match pivot {
+                            Some(first) if first.rotor_dot(motor) < 0.0 => -1.0,
                             Some(_) => 1.0,
                             None => {
-                                ref_r = Some(dq.r);
+                                pivot = Some(motor);
                                 1.0
                             }
                         };
-                        let sw = w * sign;
                         all += w;
-                        for k in 0..4 {
-                            sum_r[k] += dq.r[k] * sw;
-                            sum_d[k] += dq.d[k] * sw;
-                        }
+                        sum.add_scaled(motor, w * sign);
                     }
                     if all > 1e-9 {
-                        return DualQuat::apply_blended(sum_r, sum_d, at, nrm);
+                        // Weights that leave no motion to speak of leave the corner where the
+                        // file has it.
+                        let (at, nrm) = sum.blend_apply(at, nrm).unwrap_or((at, nrm));
+                        // Apply the same glTF (Y-up, Z-toward) -> Kerf (Y-down, Z-away) 180°
+                        // X-turn as `Placed`.
+                        return ([at[0], -at[1], -at[2]], [nrm[0], -nrm[1], -nrm[2]]);
                     }
                     return (whole.point(at), whole.facing(nrm));
                 }
@@ -669,6 +616,55 @@ impl Read {
             }
         }
         (points, normals)
+    }
+
+    /// Each joint of its skins once, as [`Self::posed_controlled`] has its node under `ctrl`
+    /// (at rest with none): its number in its skin, which a `handles=` entry may name it by,
+    /// what the file calls its node, where its node's origin is, and how far one more of an
+    /// entry's `dx`, of its `dy`, and of its `dz` takes it, in the file's own units. Those are
+    /// in Kerf's axes and the file's units, as `points` are. A handle moves a node within the
+    /// node it is under, so each way is that node's own.
+    pub(super) fn joints_controlled(
+        &self,
+        ctrl: Option<&PoseControl>,
+    ) -> Vec<(usize, String, Vector, [Vector; 3])> {
+        let rig = &self.rig;
+        let places = match ctrl {
+            Some(ctrl) => {
+                let animation = ctrl
+                    .animation
+                    .and_then(|(which, seconds)| Some((self.animations.get(which)?, seconds)));
+                rig.places_controlled(animation, ctrl.past_end, &ctrl.parts, &ctrl.handles)
+            }
+            None => rig.places(None),
+        };
+        // glTF's y is up and its z toward the viewer.
+        let turned = |of: Vector| [of[0], -of[1], -of[2]];
+        let mut listed = vec![false; rig.nodes.len()];
+        let mut joints = Vec::new();
+        for skin in &rig.skins {
+            for (index, &node) in skin.joints.iter().enumerate() {
+                let Some(place) = places.get(node) else {
+                    continue;
+                };
+                if std::mem::replace(&mut listed[node], true) {
+                    continue;
+                }
+                let under = rig.nodes[node]
+                    .parent
+                    .and_then(|parent| places.get(parent))
+                    .copied()
+                    .unwrap_or(Affine3::IDENTITY);
+                // An entry's `dy` and `dz` are Kerf's, the other way to the file's.
+                let ways = [
+                    turned(under.x),
+                    turned(under.y.map(|along| -along)),
+                    turned(under.z.map(|along| -along)),
+                ];
+                joints.push((index, rig.nodes[node].name.clone(), turned(place.t), ways));
+            }
+        }
+        joints
     }
 
     /// Named skeleton joints (or animated nodes) exposed for `parts=` retiming and inspection.
@@ -1506,6 +1502,43 @@ pub(super) struct Part {
     pub double_sided: Option<bool>,
     /// `true` when `extensions.KHR_materials_unlit` is present (1:1 unlit albedo / relief molds).
     pub unlit: bool,
+    /// The specular picture a world bake left with it, where its material says one and the part
+    /// has a picture laid over it, whose places it is read at.
+    pub specular: Option<SpecularMap>,
+}
+
+/// A baked specular picture and the one lobe it shines in, as a world bake fitted them
+/// (`evaluate_rank2_atlas` in `kerf-engine`) and wrote them to `materials[].extras.specularImage`:
+/// the light a place sends its viewer is `gain * S(uv) * max(n.h, 0)^exponent` more than its
+/// color, where `h = unit(v + dir_world)`, `v` is the way from the place to the eye and `n` the
+/// way it faces, turned toward the eye. It is light the shot already had in it, so it is added
+/// to a part's color after any lighting, and no light or shadow of the scene changes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SpecularMap {
+    /// Which of the file's pictures `S` is, and what it does past its edges.
+    pub texture: usize,
+    pub wrap: [Wrap; 2],
+    pub gain: f64,
+    pub exponent: f64,
+    /// The way to the light, a unit long, in the world's axes (x right, y down, z away) and
+    /// not the file's: it is not turned with the file's nodes or with the clip.
+    pub dir_world: Vector,
+}
+
+impl SpecularMap {
+    /// The lobe `told` says, where every number of it can be used: a gain and an exponent
+    /// above nothing, and a direction that has a length. Anything else is no specular.
+    fn lobe(told: &json::SpecularImage) -> Option<(f64, f64, Vector)> {
+        let (gain, exponent, dir) = (told.gain?, told.exponent?, told.direction_world?);
+        let length = dot3(dir, dir).sqrt();
+        let usable = gain.is_finite()
+            && gain > 0.0
+            && exponent.is_finite()
+            && exponent > 0.0
+            && length.is_finite()
+            && length > 1e-9;
+        usable.then(|| (gain, exponent, dir.map(|along| along / length)))
+    }
 }
 
 /// `inner`, and then `outer`.
@@ -1783,7 +1816,30 @@ impl File<'_> {
         read: &mut Vec<(usize, usize)>,
     ) -> Result<Option<Laid>, String> {
         let told = &material.pbr_metallic_roughness.base_color_texture;
-        let Some(texture) = told.index.and_then(|index| self.json.textures.get(index)) else {
+        let Some((texture, wrap)) = self.texture(told.index, out, read)? else {
+            return Ok(None);
+        };
+        let moved = &told.extensions.khr_texture_transform;
+        Ok(Some(Laid {
+            texture,
+            wrap,
+            set: moved.tex_coord.or(told.tex_coord).unwrap_or(0),
+            offset: moved.offset.unwrap_or([0.0; 2]),
+            turn: moved.rotation.unwrap_or(0.0),
+            scale: moved.scale.unwrap_or([1.0; 2]),
+        }))
+    }
+
+    /// The file's texture `index` as a place among `out`'s pictures, its picture read the first
+    /// time it is asked for, and what it does past its edges. None for a texture the file does
+    /// not have, or one with no picture.
+    fn texture(
+        &self,
+        index: Option<usize>,
+        out: &mut Read,
+        read: &mut Vec<(usize, usize)>,
+    ) -> Result<Option<(usize, [Wrap; 2])>, String> {
+        let Some(texture) = index.and_then(|index| self.json.textures.get(index)) else {
             return Ok(None);
         };
         let Some(image) = texture
@@ -1803,18 +1859,33 @@ impl File<'_> {
         let sampler = texture
             .sampler
             .and_then(|sampler| self.json.samplers.get(sampler));
-        let moved = &told.extensions.khr_texture_transform;
-        Ok(Some(Laid {
-            texture: place,
-            wrap: [
-                Wrap::of(sampler.and_then(|sampler| sampler.wrap_s)),
-                Wrap::of(sampler.and_then(|sampler| sampler.wrap_t)),
-            ],
-            set: moved.tex_coord.or(told.tex_coord).unwrap_or(0),
-            offset: moved.offset.unwrap_or([0.0; 2]),
-            turn: moved.rotation.unwrap_or(0.0),
-            scale: moved.scale.unwrap_or([1.0; 2]),
-        }))
+        let wrap = [
+            Wrap::of(sampler.and_then(|sampler| sampler.wrap_s)),
+            Wrap::of(sampler.and_then(|sampler| sampler.wrap_t)),
+        ];
+        Ok(Some((place, wrap)))
+    }
+
+    /// The specular picture a world bake left with `material` (`extras.specularImage`), as a
+    /// place among `out`'s pictures with its lobe. It is something Kerf adds to a file, and so
+    /// one said wrong is none and fails nothing: a number missing or of no use
+    /// ([`SpecularMap::lobe`]), a texture the file does not have, a picture that cannot be read.
+    fn specular_picture(
+        &self,
+        material: &json::Material,
+        out: &mut Read,
+        read: &mut Vec<(usize, usize)>,
+    ) -> Option<SpecularMap> {
+        let told = &material.extras.specular_image;
+        let (gain, exponent, dir_world) = SpecularMap::lobe(told)?;
+        let (texture, wrap) = self.texture(Some(told.index?), out, read).ok()??;
+        Some(SpecularMap {
+            texture,
+            wrap,
+            gain,
+            exponent,
+            dir_world,
+        })
     }
 
     fn indices(&self, index: json::Named) -> Result<Vec<u32>, String> {
@@ -1941,6 +2012,15 @@ impl File<'_> {
             None => None,
         };
         let laid = laid.filter(|_| uvs.is_some());
+        // A baked specular picture is read at the places its part's own picture is, so a part
+        // with no picture laid over it has none.
+        let specular = match (material, &laid) {
+            (Some(material), Some(_)) => {
+                let mut read = self.pictures.borrow_mut();
+                self.specular_picture(material, out, &mut read)
+            }
+            _ => None,
+        };
         // A corner's color is three numbers or, with how clear it is, four.
         let colors: Option<Vec<[f32; 3]>> = match attributes.color {
             None => None,
@@ -2074,6 +2154,7 @@ impl File<'_> {
             emissive,
             double_sided,
             unlit,
+            specular,
         });
         Ok(())
     }
@@ -2568,6 +2649,33 @@ mod json {
         pub double_sided: Option<bool>,
         #[serde(deserialize_with = "object_said")]
         pub extensions: MaterialExtensions,
+        #[serde(deserialize_with = "object_said")]
+        pub extras: MaterialExtras,
+    }
+
+    /// What Kerf writes of a material that glTF has no name for.
+    #[derive(Default, Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    pub(super) struct MaterialExtras {
+        #[serde(deserialize_with = "object_said")]
+        pub specular_image: SpecularImage,
+    }
+
+    /// The specular picture a world bake left with a material, and the numbers of its lobe
+    /// ([`super::SpecularMap`]).
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    pub(super) struct SpecularImage {
+        /// Which of the file's textures it is.
+        #[serde(deserialize_with = "as_said")]
+        pub index: Option<usize>,
+        #[serde(deserialize_with = "as_said")]
+        pub gain: Option<f64>,
+        #[serde(deserialize_with = "as_said")]
+        pub exponent: Option<f64>,
+        /// The way to its light, in the world's axes.
+        #[serde(deserialize_with = "as_said")]
+        pub direction_world: Option<[f64; 3]>,
     }
 
     #[derive(Default, Deserialize)]
@@ -2849,12 +2957,25 @@ mod dqs_tests {
             t: [0.3, -0.2, 0.4],
         };
         assert!(is_rigid_se3(&a0) && is_rigid_se3(&a1));
-        let dq0 = DualQuat::from_rigid(&a0);
-        let dq1 = DualQuat::from_rigid(&a1);
+        let m0 = Motor::from_affine3_unchecked(&a0);
+        let m1 = Motor::from_affine3_unchecked(&a1);
+        // What the skinning loop does with a sum of motors: blend, then glTF's axes to Kerf's.
+        let apply_blended = |sum: &Motor, p: Vector, n: Vector| {
+            let (p, n) = sum.blend_apply(p, n).expect("a sum with a rotor");
+            ([p[0], -p[1], -p[2]], [n[0], -n[1], -n[2]])
+        };
+        // Half of each, the second in the first's hemisphere.
+        let halves = |a: &Motor, b: &Motor| {
+            let sign = if a.rotor_dot(b) < 0.0 { -1.0 } else { 1.0 };
+            let mut sum = Motor::ZERO;
+            sum.add_scaled(a, 0.5);
+            sum.add_scaled(b, 0.5 * sign);
+            sum
+        };
         // Single-bone round-trip matches exact rigid matrix to < 1e-12.
         let p = [0.25, 0.1, 0.0];
         let n = [1.0, 0.0, 0.0];
-        let (p1, n1) = DualQuat::apply_blended(dq1.r, dq1.d, p, n);
+        let (p1, n1) = apply_blended(&m1, p, n);
         let placed1 = Placed::by(a1);
         let ref_p = placed1.point(p);
         let ref_n = placed1.facing(n);
@@ -2863,27 +2984,9 @@ mod dqs_tests {
             assert!((n1[axis] - ref_n[axis]).abs() < 1e-12);
         }
         // 50/50 twist blend preserves exact cylinder radius r = 0.25 (LBS collapses to 0.25*cos(75°)=0.065!).
-        let sign = if dot4(dq0.r, dq1.r) < 0.0 { -1.0 } else { 1.0 };
-        let mut sr = [0.0; 4];
-        let mut sd = [0.0; 4];
-        for k in 0..4 {
-            sr[k] = 0.5 * dq0.r[k] + 0.5 * sign * dq1.r[k];
-            sd[k] = 0.5 * dq0.d[k] + 0.5 * sign * dq1.d[k];
-        }
         let a1_pure = Affine3 { t: [0.0; 3], ..a1 };
-        let dq1_pure = DualQuat::from_rigid(&a1_pure);
-        let sign_p = if dot4(dq0.r, dq1_pure.r) < 0.0 {
-            -1.0
-        } else {
-            1.0
-        };
-        let mut pr = [0.0; 4];
-        let mut pd = [0.0; 4];
-        for k in 0..4 {
-            pr[k] = 0.5 * dq0.r[k] + 0.5 * sign_p * dq1_pure.r[k];
-            pd[k] = 0.5 * dq0.d[k] + 0.5 * sign_p * dq1_pure.d[k];
-        }
-        let (pm, nm) = DualQuat::apply_blended(pr, pd, p, n);
+        let m1_pure = Motor::from_affine3_unchecked(&a1_pure);
+        let (pm, nm) = apply_blended(&halves(&m0, &m1_pure), p, n);
         let radius = pm[0].hypot(pm[2]);
         assert!(
             (radius - 0.25).abs() < 1e-12,
@@ -2896,6 +2999,6 @@ mod dqs_tests {
             ..Affine3::IDENTITY
         };
         assert!(!is_rigid_se3(&scaled));
-        let _ = DualQuat::apply_blended(sr, sd, p, n);
+        let _ = apply_blended(&halves(&m0, &m1), p, n);
     }
 }

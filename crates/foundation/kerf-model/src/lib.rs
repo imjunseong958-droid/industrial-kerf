@@ -8,6 +8,7 @@ pub mod catalog;
 pub mod diag;
 pub mod expr;
 mod features;
+pub mod handles;
 pub mod id;
 pub mod look;
 pub mod making;

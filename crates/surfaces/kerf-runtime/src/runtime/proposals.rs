@@ -416,7 +416,6 @@ impl Runtime {
         }
     }
 
-    /// The person this machine's Git names, who accepts in the editor.
     /// Reject a proposal, every version of it, without changing canonical
     /// project state, revision, or undo/redo history.  Rejection is
     /// represented as a terminal receipt so a repeated request is a
@@ -457,10 +456,11 @@ impl Runtime {
         }
     }
 
-    /// Reject a proposal as a revisioned, idempotent request.  The legacy
-    /// `reject_proposal` method above intentionally remains available to the
-    /// desktop adapter, but clients that supply an actor/key/base revision
-    /// receive the same durable receipt guarantees as apply/undo/redo.
+    /// Reject a proposal as a revisioned, idempotent request: a client that
+    /// supplies an actor, a key and its base revision receives the same
+    /// durable receipt guarantees as apply/undo/redo. A request without
+    /// them runs `reject_proposal` above, which checks no revision and
+    /// keeps no key.
     ///
     /// `base_revision` is the revision the client is at, as for any other
     /// request: it must be the project's, and it is what the receipt keeps.

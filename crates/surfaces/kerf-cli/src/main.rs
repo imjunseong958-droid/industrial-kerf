@@ -108,7 +108,7 @@ struct Args {
     mcp: bool,
 
     /// Generate the project-local agent documentation bundle and exit.
-    #[arg(long = "generate-docs", alias = "docs")]
+    #[arg(long = "generate-docs")]
     generate_docs: bool,
 
     /// Explicitly append a pointer to the generated docs in AGENTS.md.
@@ -208,9 +208,6 @@ enum Command {
         /// The sequence to write, by its id; the first when absent.
         #[arg(long)]
         sequence: Option<String>,
-        /// Read `project.kerf` directly from disk instead of querying `kerfd` (default when `--kerfd` is omitted).
-        #[arg(long)]
-        direct: bool,
     },
     /// Draw a single frame (or G-buffer pass: clay, depth, normals, ids, motion) directly to PNG. No daemon needed.
     Frame(direct::FrameArgs),
@@ -248,7 +245,7 @@ enum Command {
     },
     /// Search or inspect built-in effects, transitions, generators, and clip properties.
     Catalog(direct::CatalogArgs),
-    /// Sovereign 4D World operations: multi-frame projective UV atlas baking, video camera tracking, and matrix sheets.
+    /// Sovereign 4D World operations: multi-frame projective UV atlas baking, video camera tracking, motion-layer segmentation, and matrix sheets.
     World(direct::WorldArgs),
     /// Execute a standard Python authoring script with the `kerf` SDK (`python/kerf`) on `PYTHONPATH`.
     Run(direct::RunArgs),
@@ -434,7 +431,6 @@ fn run() -> Result<()> {
             out,
             format,
             sequence,
-            direct,
         }) => {
             let (project_arg, file): (Option<&Path>, &Path) = match (target.as_deref(), out.as_deref()) {
                 (proj, Some(out_file)) => (proj, out_file),
@@ -451,7 +447,6 @@ fn run() -> Result<()> {
                 project_arg,
                 &directory,
                 args.kerfd.as_deref(),
-                *direct,
                 file,
                 format,
                 sequence.as_deref(),

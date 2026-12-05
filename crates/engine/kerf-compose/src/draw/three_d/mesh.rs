@@ -86,6 +86,8 @@ struct Part {
     /// Declarative clip-level `unlit=auto|true|false` override (`Some(true)` forces 1:1 unlit
     /// footage, `Some(false)` forces Cook–Torrance PBR without rewriting the glTF).
     unlit_override: Option<bool>,
+    /// The specular picture a world bake left with it ([`Mesh::specular_at`]).
+    specular: Option<super::gltf::SpecularMap>,
 }
 
 impl Part {
@@ -195,6 +197,7 @@ impl Mesh {
             double_sided: None,
             unlit_ext: false,
             unlit_override: None,
+            specular: None,
         });
         self
     }
@@ -594,6 +597,7 @@ impl Mesh {
                     double_sided: part.double_sided,
                     unlit_ext: part.unlit,
                     unlit_override,
+                    specular: part.specular,
                 })
                 .collect(),
             file: Some(read.clone()),
@@ -729,6 +733,89 @@ impl Mesh {
     }
 }
 
+/// A mesh as one draw of it sees it, for the specular pictures a world bake left with its parts
+/// ([`super::gltf::SpecularMap`]): its corners and the ways they face in the world, where the
+/// eye is there, and the size of its own picture each triangle reads (`sizes`, as
+/// [`Mesh::own_color`] has them).
+struct BakedSpecular<'a> {
+    mesh: &'a Mesh,
+    points: &'a [Vector],
+    normals: &'a [Vector],
+    eye: Vector,
+    sizes: &'a [f32],
+}
+
+impl BakedSpecular<'_> {
+    /// The light the specular picture of `part` sends the eye from where its `triangle` is
+    /// `shares` of each of its corners: `gain * S(uv) * max(n.h, 0)^exponent`, as the bake that
+    /// made the picture fitted it (`evaluate_rank2_atlas` in `kerf-engine`), `h` halfway
+    /// between the way to the eye and the lobe's way to its light, and `n` the way the place
+    /// faces, turned toward the eye. None where the part has no such picture or the lobe sends
+    /// nothing. It is the shot's own light: what draws the part adds it to the part's color
+    /// after the scene's lights, and as it is where the part takes none (`depth.wgsl`'s
+    /// `raster_lit` does the same).
+    ///
+    /// The picture is read where the part's own is, at the size its own texels ask
+    /// ([`analytical_mip_lod`]); where a triangle has no area on the screen to ask by, at the
+    /// size the part's own picture is read at, the two being one size as a bake writes them.
+    fn at(
+        &self,
+        part: &Part,
+        triangle: usize,
+        shares: [f64; 3],
+        ahead: f32,
+        screen: Option<&OnScreen>,
+    ) -> Option<[f32; 3]> {
+        let specular = part.specular?;
+        let picture = self.mesh.file.as_ref()?.textures.get(specular.texture)?;
+        let corners = self.mesh.tris()[triangle];
+        let mixed = |all: &[Vector]| {
+            let mut sum = [0.0; 3];
+            for (corner, share) in corners.iter().zip(shares) {
+                sum = add(sum, times(all[*corner as usize], share));
+            }
+            sum
+        };
+        let toward_eye = unit(minus(self.eye, mixed(self.points)));
+        let mut facing = unit(mixed(self.normals));
+        if dot(facing, toward_eye) < 0.0 {
+            facing = times(facing, -1.0);
+        }
+        let halfway = add(toward_eye, specular.dir_world);
+        let length = dot(halfway, halfway).sqrt();
+        if length <= 1e-9 {
+            return None;
+        }
+        let toward_half = (dot(facing, halfway) / length).max(0.0);
+        let lobe = (toward_half.powf(specular.exponent) * specular.gain) as f32;
+        if lobe <= 0.0 {
+            return None;
+        }
+        let places = self.mesh.places(triangle);
+        let place = [0, 1].map(|axis| {
+            (0..3)
+                .map(|corner| shares[corner] * places[corner][axis])
+                .sum::<f64>()
+        });
+        let size = screen
+            .and_then(|tri| analytical_mip_lod(tri, places, place, ahead, picture.size()))
+            .unwrap_or_else(|| self.sizes.get(triangle).copied().unwrap_or(0.0));
+        Some(
+            picture
+                .at(place, size, specular.wrap)
+                .map(|channel| channel * lobe),
+        )
+    }
+}
+
+/// `color`, and the baked specular light of the place with it, where it has any.
+fn with_baked(color: [f32; 3], baked: Option<[f32; 3]>) -> [f32; 3] {
+    match baked {
+        Some(more) => [0, 1, 2].map(|channel| color[channel] + more[channel]),
+        None => color,
+    }
+}
+
 /// The box a file's mesh fills at rest: its middle, its size, and how tall it is taken to be.
 fn fit(read: &super::gltf::Read) -> (Vector, Vector, f64) {
     read.fit_bounds()
@@ -762,6 +849,45 @@ pub(in crate::draw) fn holds(clip: &Clip) -> std::result::Result<crate::MeshFile
         morph_targets: read.morph_targets(),
         motion_health: read.motion_health(playing),
     })
+}
+
+/// The joints of the skin of the file of the mesh clip of `plan` as `placement` has the clip
+/// ([`crate::Compositor::mesh_handles`]): each where [`Mesh::of`] has what hangs on it then,
+/// in frame heights, with how far one more of a `handles=` entry's `dx`, `dy`, and `dz` takes
+/// it there.
+pub(in crate::draw) fn handles(
+    scene: &Scene,
+    plan: &ClipPlan,
+    placement: &Placement,
+) -> Vec<crate::MeshHandle> {
+    let clip = &plan.clip;
+    let Some(read) = file_of(clip).and_then(|path| loaded(&path).ok()) else {
+        return Vec::new();
+    };
+    let def = Catalog::builtin().fx("mesh");
+    let at = placement.at();
+    let height = generated(def, clip, "height", at)
+        .and_then(|value| value.as_number())
+        .unwrap_or(0.0)
+        .max(0.0);
+    let ctrl = pose_control(clip, &read, height, at);
+    let (middle, _, tall) = fit(&read);
+    let space = space_at(scene, plan, placement);
+    // Frame heights, where the scene is in pixels.
+    let by = 1.0 / scene.camera.height.max(1.0);
+    // An entry is in frame heights at `scale=1`, which is this space's own unit: what
+    // `pose_control` takes into the file's units, the fit brings back. A mesh of no height is
+    // all at one place, and an entry moves nothing of it.
+    let reach = if height > 1e-12 { 1.0 } else { height / tall };
+    read.joints_controlled(ctrl.as_ref())
+        .into_iter()
+        .map(|(index, name, origin, ways)| crate::MeshHandle {
+            index,
+            name,
+            world: times(space.apply(times(minus(origin, middle), height / tall)), by),
+            axes: ways.map(|way| times(space.apply_vec(way), by * reach)),
+        })
+        .collect()
 }
 
 /// Where camera `which` of the file of the mesh clip of `plan` is as `placement` has the clip,
@@ -825,23 +951,38 @@ fn placed(
         unit(space.apply_vec(seen.right)),
         unit(space.apply_vec(seen.forward)),
     );
-    // As `Scene::at` turns a camera: tilted, then panned, then rolled about its own line.
-    let tilt = (-forward[1]).clamp(-1.0, 1.0).asin();
-    let pan = forward[0].atan2(forward[2]);
-    let level_right = turned([1.0, 0.0, 0.0], tilt, pan);
-    let level_down = cross(forward, level_right);
-    let roll = dot(right, level_down).atan2(dot(right, level_right));
+    let (tilt, pan, roll) = turns_of(right, forward);
     let (wide, tall) = (scene.camera.center.0 * 2.0, scene.camera.height);
     let back = tall / 2.0 / (DEFAULT_FOV.to_radians() / 2.0).tan();
     crate::CameraPlace {
         x: eye[0] / wide,
         y: eye[1] / tall,
         z: (eye[2] + back) / tall,
-        pan: pan.to_degrees(),
-        tilt: tilt.to_degrees(),
-        roll: roll.to_degrees(),
+        pan,
+        tilt,
+        roll,
         fov,
     }
+}
+
+/// How a camera that looks along `forward` with its picture's right along `right` is tilted,
+/// panned, and rolled, in degrees, as `Scene::at` turns a camera: tilted, then panned, then
+/// rolled about its own line. Looking straight up or down, a pan and a roll turn it about the
+/// one line, and it is all pan and no roll: which of the two it is must not hang on what
+/// rounding left of `forward` across and away, which is all there is of it there.
+fn turns_of(right: Vector, forward: Vector) -> (f64, f64, f64) {
+    // It rolls by what of `right` is square to `forward`, and with none of that it is level.
+    let square = minus(right, times(forward, dot(right, forward)));
+    let level = [forward[2], 0.0, -forward[0]];
+    let right = if dot(square, square) > 1e-24 {
+        unit(square)
+    } else if dot(level, level) > 1e-24 {
+        unit(level)
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let down = cross(forward, right);
+    kerf_geom::lie::Quat::from_basis(right, down, forward).to_euler_yxz_deg()
 }
 
 /// The file a `gen=mesh` clip reads its triangles from, when it names one.
@@ -987,42 +1128,30 @@ pub(super) fn static_collider_triangles(clip: &Clip) -> Option<Vec<[Vector; 3]>>
     )
 }
 
-/// Parse space- or semicolon-separated `index_or_name:dx,dy,dz[,rx,ry,rz]` declarative skin/cage
-/// handle overrides from Kerf frame-height units into glTF local coordinates:
+/// The declarative skin/cage handle overrides of a `handles` text, as the model reads one
+/// ([`kerf_model::handles::read`]: `index_or_name:dx,dy,dz[,rx,ry,rz]`, space- or
+/// semicolon-separated, a keyframed one blended to its time before it comes here), from Kerf
+/// frame-height units into glTF local coordinates:
 /// - Translation `(dx, dy, dz)` is scaled by `inv_scale = tall / height` and conjugated `[dx, -dy, -dz]`.
 /// - Rotation `(rx, ry, rz)` (Kerf YXZ Euler degrees) is conjugated via `C * R * C` into glTF
 ///   Y-up quaternion `[qx, -qy, -qz, qw]`.
 fn parse_handles(text: &str, inv_scale: f64) -> Vec<super::gltf::HandleOverride> {
-    text.split(|c: char| c.is_whitespace() || c == ';')
-        .filter_map(|token| {
-            let (target, coords) = token.split_once(':')?;
-            let target = target.trim();
-            if target.is_empty() {
-                return None;
-            }
-            let nums: Vec<f64> = coords
-                .split(',')
-                .map(|s| s.trim().parse::<f64>().ok().filter(|v| v.is_finite()))
-                .collect::<Option<Vec<f64>>>()?;
-            if nums.len() != 3 && nums.len() != 6 {
-                return None;
-            }
-            let delta_trans = [
-                nums[0] * inv_scale,
-                -nums[1] * inv_scale,
-                -nums[2] * inv_scale,
-            ];
-            let delta_rot = if nums.len() == 6 {
-                let q = kerf_geom::lie::Quat::from_euler_yxz_deg(nums[3], nums[4], nums[5]);
-                [q.x, -q.y, -q.z, q.w]
-            } else {
-                [0.0, 0.0, 0.0, 1.0]
+    kerf_model::handles::read(text)
+        .into_iter()
+        .map(|handle| {
+            let [dx, dy, dz] = handle.by;
+            let delta_rot = match handle.turn {
+                Some([rx, ry, rz]) => {
+                    let q = kerf_geom::lie::Quat::from_euler_yxz_deg(rx, ry, rz);
+                    [q.x, -q.y, -q.z, q.w]
+                }
+                None => [0.0, 0.0, 0.0, 1.0],
             };
-            Some(super::gltf::HandleOverride {
-                target: target.to_owned(),
-                delta_trans,
+            super::gltf::HandleOverride {
+                target: handle.target,
+                delta_trans: [dx * inv_scale, -dy * inv_scale, -dz * inv_scale],
                 delta_rot,
-            })
+            }
         })
         .collect()
 }
@@ -2252,6 +2381,13 @@ fn draw_inner(
         sum
     };
 
+    let baked = BakedSpecular {
+        mesh: &mesh,
+        points: &points,
+        normals: &normals,
+        eye: scene.camera.eye,
+        sizes: &sizes,
+    };
     let colored = |triangle: u32, of: [f32; 2], ahead: f32, screen_idx: u32| -> [f32; 3] {
         match &shade {
             Shade::Flat(color) => *color,
@@ -2318,8 +2454,9 @@ fn draw_inner(
                 } else {
                     part.color
                 };
+                let specular = baked.at(part, triangle as usize, shares, ahead, screen_tri);
                 if part.is_unlit(clip_mat) {
-                    return base_color;
+                    return with_baked(base_color, specular);
                 }
                 let mixed = |all: &[Vector]| {
                     let mut sum = [0.0; 3];
@@ -2338,7 +2475,8 @@ fn draw_inner(
                     normal = times(normal, -1.0);
                 }
                 let mat = part.resolved_material(clip_mat);
-                scene.shade_with_material(receiver, mat, base_color, at, normal, true)
+                let lit = scene.shade_with_material(receiver, mat, base_color, at, normal, true);
+                with_baked(lit, specular)
             }
         }
     };
@@ -2637,6 +2775,13 @@ pub(in crate::draw) fn draw_gbuffer(
         }
     });
     let share = 1.0 / (SAMPLES * SAMPLES) as f32;
+    let baked = BakedSpecular {
+        mesh: &mesh,
+        points: &points,
+        normals: &normals,
+        eye: scene.camera.eye,
+        sizes: &sizes,
+    };
     albedo
         .px
         .par_chunks_mut(bw.max(1) * 4)
@@ -2689,7 +2834,12 @@ pub(in crate::draw) fn draw_gbuffer(
                         part.color
                     };
                     let color = if part.is_unlit(clip_mat) {
-                        base_color
+                        // What is not lit is handed over as it is drawn, its baked specular
+                        // light with it. A lit part that has any is not drawn this way
+                        // ([`can_gpu_gbuffer`]): one color cannot be lit and also carry light
+                        // that is not to be lit again.
+                        let specular = baked.at(part, triangle as usize, shares, ahead, screen_tri);
+                        with_baked(base_color, specular)
                     } else if !part.has_albedo
                         && let Some((prev_tri, prev_n, prev_col)) = last_lit
                         && prev_tri == triangle
@@ -2936,6 +3086,13 @@ pub(in crate::draw) fn draw_gbuffer_bins(
             for px in gbuf_px.chunks_mut(4) {
                 px[3] = 1e30;
             }
+            let baked = BakedSpecular {
+                mesh: &mesh,
+                points: &points,
+                normals: &normals,
+                eye: scene.camera.eye,
+                sizes: &sizes,
+            };
             for ly in 0..raw_h {
                 let y = y0 + ly;
                 let row_off = ly * raw_w;
@@ -2991,7 +3148,10 @@ pub(in crate::draw) fn draw_gbuffer_bins(
                             part.color
                         };
                         let color = if part.is_unlit(clip_mat) {
-                            base_color
+                            // As [`draw_gbuffer`] hands it over: with its baked specular light.
+                            let specular =
+                                baked.at(part, triangle as usize, shares, ahead, screen_tri);
+                            with_baked(base_color, specular)
                         } else if !part.has_albedo
                             && let Some((prev_tri, prev_n, prev_col)) = last_lit
                             && prev_tri == triangle
@@ -3287,26 +3447,34 @@ fn merged_gpu_atlas(
     (atlas, atlas_level_base)
 }
 
-/// Projected 3D triangles packed for lock-free GPU 16×16 tile binning (`kerf_gpu::depth::bin_meshes`).
+/// Projected 3D triangles packed for lock-free GPU tile binning (`kerf_gpu::depth::bin_meshes`).
 pub(in crate::draw) struct PackedMeshTris {
     /// Flat `f32` triangle stream (`stride` floats per triangle).
     pub tris: Vec<f32>,
     /// Floats per triangle (`RASTER_STRIDE`, `RASTER_MOTION_STRIDE`, `RASTER_ALBEDO_STRIDE`, or
     /// `RASTER_ALBEDO_MOTION_STRIDE`).
     pub stride: u32,
-    /// Exact upper bound on tile-triangle overlap nodes so `raster_bin` cannot overflow.
+    /// How wide a tile these are binned into, in pixels, as a shift: the one of
+    /// `kerf_gpu::depth::RASTER_TILE_SHIFTS` they draw soonest at
+    /// (`kerf_gpu::depth::raster_tile_shift`).
+    pub tile_shift: u32,
+    /// Exact upper bound on tile-triangle overlap nodes, in tiles that wide, so `raster_bin`
+    /// cannot overflow.
     pub max_nodes: u32,
     /// Optional packed mipmapped albedo textures for textured glTF parts in this batch.
     pub textures: Option<PackedRasterTextures>,
-    /// Per-part PBR material table (`[roughness, metallic, clip_emissive, cel_bands, er, eg, eb, 0]`)
-    /// referenced via 1-based `mat_slot = owns >> 4` in `raster_lit`.
-    pub part_materials: Vec<[f32; 8]>,
+    /// Per-part material table referenced via 1-based `mat_slot = owns >> 4` in `raster_lit`:
+    /// a lit part's own PBR numbers and any part's baked specular picture, laid out as
+    /// [`kerf_gpu::depth::RASTER_MATERIAL_FLOATS`] says.
+    pub part_materials: Vec<[f32; kerf_gpu::depth::RASTER_MATERIAL_FLOATS]>,
 }
 
 /// True when `plan`'s mesh can be shaded faithfully through the CPU-G-buffer -> GPU `shade_gbuffer`
 /// fallback path (which carries a single clip-level material per clip). Meshes carrying per-part
-/// glTF PBR overrides (`metallicFactor`/`roughnessFactor`/`emissiveFactor`) or mixing lit and
-/// unlit parts fall back to full CPU `draw_inner` when GPU texture storage is exceeded.
+/// glTF PBR overrides (`metallicFactor`/`roughnessFactor`/`emissiveFactor`), mixing lit and
+/// unlit parts, or with a lit part that has a baked specular picture (the G-buffer holds one color
+/// a pixel, which the GPU then lights whole) fall back to full CPU `draw_inner` when GPU texture
+/// storage is exceeded.
 pub(in crate::draw) fn can_gpu_gbuffer(scene: &Scene, plan: &ClipPlan, at: Time) -> bool {
     let mesh = Mesh::of(&plan.clip, at);
     if mesh
@@ -3317,6 +3485,13 @@ pub(in crate::draw) fn can_gpu_gbuffer(scene: &Scene, plan: &ClipPlan, at: Time)
         return false;
     }
     let clip_mat = scene.material(&plan.clip.id);
+    if mesh
+        .parts
+        .iter()
+        .any(|p| p.specular.is_some() && !p.is_unlit(clip_mat))
+    {
+        return false;
+    }
     let any_lit = mesh.parts.iter().any(|p| !p.is_unlit(clip_mat));
     let any_unlit = mesh.parts.iter().any(|p| p.is_unlit(clip_mat));
     !(any_lit && any_unlit)
@@ -3351,8 +3526,9 @@ pub(in crate::draw) fn can_gpu_raster(
 /// triangle stream (`RASTER_STRIDE = 24`, `RASTER_MOTION_STRIDE = 36`, `RASTER_ALBEDO_STRIDE = 40`,
 /// or `RASTER_ALBEDO_MOTION_STRIDE = 52`), along with any packed mipmapped glTF albedo textures.
 ///
-/// Invariant: `max_nodes` equals the exact sum of clamped 16×16 tile AABB areas across all
-/// emitted triangles, guaranteeing `raster_bin` never drops a triangle due to pool exhaustion.
+/// Invariant: `max_nodes` equals the exact sum of clamped tile AABB areas across all emitted
+/// triangles, in tiles `1 << tile_shift` pixels wide, guaranteeing `raster_bin` never drops a
+/// triangle due to pool exhaustion.
 pub(in crate::draw) fn pack_gpu_tris(
     scene: &Scene,
     specs: &[(&ClipPlan, Placement, u32)],
@@ -3369,6 +3545,7 @@ pub(in crate::draw) fn pack_gpu_tris(
         return PackedMeshTris {
             tris: Vec::new(),
             stride,
+            tile_shift: kerf_gpu::depth::RASTER_TILE_SHIFTS[0],
             max_nodes: 0,
             textures: None,
             part_materials: Vec::new(),
@@ -3388,38 +3565,6 @@ pub(in crate::draw) fn pack_gpu_tris(
         (true, false) => kerf_gpu::depth::RASTER_ALBEDO_STRIDE,
         (true, true) => kerf_gpu::depth::RASTER_ALBEDO_MOTION_STRIDE,
     };
-
-    // Build compact deduplicated per-part PBR material slots (1-based; 0 = inherit clip material).
-    let mut part_materials: Vec<[f32; 8]> = Vec::new();
-    let mut spec_part_slots: Vec<Vec<(u32, bool)>> = Vec::with_capacity(moments.len());
-    for ((plan, _, _), (mesh, _, _)) in specs.iter().zip(&moments) {
-        let clip_mat = scene.material(&plan.clip.id);
-        let mut slots = Vec::with_capacity(mesh.parts.len());
-        for part in &mesh.parts {
-            let unlit = part.is_unlit(clip_mat);
-            let slot = if !unlit
-                && (part.has_part_override()
-                    || part.double_sided == Some(false)
-                    || part.unlit_override == Some(false))
-            {
-                let entry = part.resolved_material(clip_mat).to_gpu_slot();
-                if let Some(pos) = part_materials.iter().position(|m| {
-                    m.iter()
-                        .zip(&entry)
-                        .all(|(a, b)| a.to_bits() == b.to_bits())
-                }) {
-                    (pos + 1) as u32
-                } else {
-                    part_materials.push(entry);
-                    part_materials.len() as u32
-                }
-            } else {
-                0
-            };
-            slots.push((slot, unlit));
-        }
-        spec_part_slots.push(slots);
-    }
 
     // Collect distinct textured glTF atlases across the batch. Single-glTF scenes share the cached
     // `Arc<GpuTextureAtlas>` directly with zero CPU copy; multi-glTF batches merge cleanly.
@@ -3461,19 +3606,86 @@ pub(in crate::draw) fn pack_gpu_tris(
         }
     };
 
+    // Build compact deduplicated per-part material slots (1-based; 0 = the clip's material and no
+    // baked specular picture). A lit part has one for its own PBR numbers, for being single-sided
+    // or for `unlit=false`; any part, lit or unlit, has one for a baked specular picture, which then
+    // also holds the material the part is lit with (an unlit part's is never read). They come after
+    // the atlases because a specular picture is named by where it lies in them.
+    let mut part_materials: Vec<[f32; kerf_gpu::depth::RASTER_MATERIAL_FLOATS]> = Vec::new();
+    let mut spec_part_slots: Vec<Vec<(u32, bool)>> = Vec::with_capacity(moments.len());
+    for (spec_i, ((plan, _, _), (mesh, _, _))) in specs.iter().zip(&moments).enumerate() {
+        let clip_mat = scene.material(&plan.clip.id);
+        let spec_atlas =
+            spec_atlas_idx[spec_i].map(|idx| (&unique_atlases[idx], atlas_level_base[idx]));
+        let mut slots = Vec::with_capacity(mesh.parts.len());
+        for part in &mesh.parts {
+            let unlit = part.is_unlit(clip_mat);
+            let own = !unlit
+                && (part.has_part_override()
+                    || part.double_sided == Some(false)
+                    || part.unlit_override == Some(false));
+            let in_atlas = part.specular.zip(spec_atlas);
+            let baked = in_atlas.and_then(|(specular, (atlas, level_base))| {
+                let first = atlas.first_levels.get(specular.texture)?;
+                Some([
+                    (level_base + first + 1) as f32,
+                    super::texture::wrap_bits(specular.wrap) as f32,
+                    specular.gain as f32,
+                    specular.exponent as f32,
+                    specular.dir_world[0] as f32,
+                    specular.dir_world[1] as f32,
+                    specular.dir_world[2] as f32,
+                    0.0,
+                ])
+            });
+            let slot = if own || baked.is_some() {
+                let mut entry = [0.0; kerf_gpu::depth::RASTER_MATERIAL_FLOATS];
+                entry[..8].copy_from_slice(&part.resolved_material(clip_mat).to_gpu_slot());
+                if let Some(baked) = baked {
+                    entry[8..].copy_from_slice(&baked);
+                }
+                if let Some(pos) = part_materials.iter().position(|m| {
+                    m.iter()
+                        .zip(&entry)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                }) {
+                    (pos + 1) as u32
+                } else {
+                    part_materials.push(entry);
+                    part_materials.len() as u32
+                }
+            } else {
+                0
+            };
+            slots.push((slot, unlit));
+        }
+        spec_part_slots.push(slots);
+    }
+
     let near = NEAR * scene.camera.height;
     let sub_w = (w * SAMPLES) as f64;
     let sub_h = (h * SAMPLES) as f64;
     let max_sx = (w * SAMPLES - 1) as u32;
     let max_sy = (h * SAMPLES - 1) as u32;
-    let tiles_x = (w as u32).div_ceil(16);
-    let tiles_y = (h as u32).div_ceil(16);
+    // The tiles across and down at each width a tile may have, and a width's shift in subsamples.
+    let tile_grids = kerf_gpu::depth::RASTER_TILE_SHIFTS.map(|shift| {
+        (
+            shift + SAMPLES.trailing_zeros(),
+            (w as u32).div_ceil(1 << shift),
+            (h as u32).div_ceil(1 << shift),
+        )
+    });
+    let no_nodes = [0u64; kerf_gpu::depth::RASTER_TILE_SHIFTS.len()];
+    let summed = |mut a: [u64; 3], b: [u64; 3]| {
+        a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
+        a
+    };
     let own_edge = |(px, py): (f64, f64), (qx, qy): (f64, f64)| {
         let (dx, dy) = (qx - px, qy - py);
         dy < 0.0 || (dy == 0.0 && dx > 0.0)
     };
 
-    let chunks: Vec<(Vec<f32>, u64)> = specs
+    let chunks: Vec<(Vec<f32>, [u64; 3])> = specs
         .par_iter()
         .zip(moments.par_iter())
         .enumerate()
@@ -3538,9 +3750,9 @@ pub(in crate::draw) fn pack_gpu_tris(
                     spec_atlas_idx[spec_i].map(|idx| (&unique_atlases[idx], atlas_level_base[idx]));
                 let part_slots = &spec_part_slots[spec_i];
 
-                let pack_range = |start: usize, tris_slice: &[[u32; 3]]| -> (Vec<f32>, u64) {
+                let pack_range = |start: usize, tris_slice: &[[u32; 3]]| -> (Vec<f32>, [u64; 3]) {
                     let mut out = Vec::with_capacity(tris_slice.len() * stride as usize);
-                    let mut node_budget = 0u64;
+                    let mut node_budget = no_nodes;
                     for (offset, tri) in tris_slice.iter().enumerate() {
                         let tri_i = start + offset;
                         let corners = [0, 1, 2].map(|corner| Cut {
@@ -3695,11 +3907,15 @@ pub(in crate::draw) fn pack_gpu_tris(
                             if sx0 > sx1 || sy0 > sy1 {
                                 continue;
                             }
-                            let tx0 = sx0 >> 5;
-                            let tx1 = (sx1 >> 5).min(tiles_x - 1);
-                            let ty0 = sy0 >> 5;
-                            let ty1 = (sy1 >> 5).min(tiles_y - 1);
-                            node_budget += u64::from(tx1 - tx0 + 1) * u64::from(ty1 - ty0 + 1);
+                            for (budget, (sub_shift, tiles_x, tiles_y)) in
+                                node_budget.iter_mut().zip(tile_grids)
+                            {
+                                let tx0 = sx0 >> sub_shift;
+                                let tx1 = (sx1 >> sub_shift).min(tiles_x - 1);
+                                let ty0 = sy0 >> sub_shift;
+                                let ty1 = (sy1 >> sub_shift).min(tiles_y - 1);
+                                *budget += u64::from(tx1 - tx0 + 1) * u64::from(ty1 - ty0 + 1);
+                            }
 
                             let own0 = own_edge((bx, by), (cx, cy));
                             let own1 = own_edge((cx, cy), (ax, ay));
@@ -3813,13 +4029,15 @@ pub(in crate::draw) fn pack_gpu_tris(
 
                 if par_inner {
                     const CHUNK: usize = 512;
-                    let sub_chunks: Vec<(Vec<f32>, u64)> = mesh_tris
+                    let sub_chunks: Vec<(Vec<f32>, [u64; 3])> = mesh_tris
                         .par_chunks(CHUNK)
                         .enumerate()
                         .map(|(chunk_i, slice)| pack_range(chunk_i * CHUNK, slice))
                         .collect();
                     let total_f: usize = sub_chunks.iter().map(|(v, _)| v.len()).sum();
-                    let total_n: u64 = sub_chunks.iter().map(|(_, n)| *n).sum();
+                    let total_n = sub_chunks
+                        .iter()
+                        .fold(no_nodes, |all, (_, n)| summed(all, *n));
                     let mut out = Vec::with_capacity(total_f);
                     for (sub, _) in sub_chunks {
                         out.extend_from_slice(&sub);
@@ -3833,7 +4051,13 @@ pub(in crate::draw) fn pack_gpu_tris(
         .collect();
 
     let total_floats: usize = chunks.iter().map(|(v, _)| v.len()).sum();
-    let total_nodes: u64 = chunks.iter().map(|(_, n)| *n).sum();
+    let nodes = chunks.iter().fold(no_nodes, |all, (_, n)| summed(all, *n));
+    let tile_shift = kerf_gpu::depth::raster_tile_shift(nodes);
+    let total_nodes = kerf_gpu::depth::RASTER_TILE_SHIFTS
+        .iter()
+        .zip(nodes)
+        .find_map(|(shift, nodes)| (*shift == tile_shift).then_some(nodes))
+        .unwrap_or(0);
     let mut tris = Vec::with_capacity(total_floats);
     for (chunk, _) in chunks {
         tris.extend_from_slice(&chunk);
@@ -3841,6 +4065,7 @@ pub(in crate::draw) fn pack_gpu_tris(
     PackedMeshTris {
         tris,
         stride,
+        tile_shift,
         max_nodes: u32::try_from(total_nodes).unwrap_or(u32::MAX),
         textures,
         part_materials,
@@ -4214,5 +4439,46 @@ mod tests {
             }
         }
         assert!(met > 100 && passed > 100, "{met} {passed}");
+    }
+
+    #[test]
+    fn a_camera_looking_straight_up_or_down_is_all_pan_and_no_roll() {
+        use kerf_geom::lie::Quat;
+        let off = |a: Vector, b: Vector| dot(minus(a, b), minus(a, b)).sqrt();
+        // How far apart two turns are, in degrees, the nearer way round.
+        let apart = |a: f64, b: f64| {
+            let around = (a - b).rem_euclid(360.0);
+            around.min(360.0 - around)
+        };
+        for up in [1.0, -1.0] {
+            for (heading, rolled) in [(0.0, 0.0), (17.0, 0.0), (135.0, 25.0), (-60.0, -140.0)] {
+                // Straight up or down, and short of it by degrees too few for a tilt to tell.
+                for short in [0.0, 1e-9, 1e-7, 1e-5, 1e-3] {
+                    let asked = Quat::from_euler_yxz_deg(up * (90.0 - short), heading, rolled);
+                    let [right, _, forward] = asked.to_basis();
+                    let (tilt, pan, roll) = turns_of(right, forward);
+                    // A camera turned as it says is the camera it was asked of.
+                    let [right_again, _, forward_again] =
+                        Quat::from_euler_yxz_deg(tilt, pan, roll).to_basis();
+                    assert!(
+                        off(right_again, right) < 1e-6 && off(forward_again, forward) < 1e-6,
+                        "{up} {heading} {rolled} {short}: {tilt} {pan} {roll}"
+                    );
+                    // What rounding leaves of where it looks, across and away, does not say
+                    // how much of its turn is pan and how much is roll.
+                    for [across, away] in [[1e-16, 0.0], [0.0, 1e-16], [-1e-16, 1e-16]] {
+                        let rounded = [forward[0] + across, forward[1], forward[2] + away];
+                        let (_, pan_rounded, roll_rounded) = turns_of(right, rounded);
+                        assert!(
+                            apart(pan_rounded, pan) < 1e-5 && apart(roll_rounded, roll) < 1e-5,
+                            "{up} {heading} {rolled} {short}: {pan} {roll} and {pan_rounded} {roll_rounded}"
+                        );
+                    }
+                    if short == 0.0 {
+                        assert_eq!(roll, 0.0, "{up} {heading} {rolled}: {pan}");
+                    }
+                }
+            }
+        }
     }
 }

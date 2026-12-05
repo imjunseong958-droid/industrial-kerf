@@ -137,7 +137,7 @@ pub struct ViewSource {
     pub channels: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sample_rate: Option<u32>,
-    /// The text file another program made its file from.
+    /// The recipe file its steps were written in before the document held them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recipe: Option<String>,
     /// How many steps the document has under it: a media those make. Absent
@@ -477,8 +477,8 @@ impl ViewParam {
     /// What it comes to `at` seconds into its clip, as kerf-model's
     /// `Param::value_at` works it out: one value throughout; before the first
     /// keyframe the first's value and from the last on the last's; between
-    /// two, the first's curve takes numbers and colors to the next, and holds
-    /// anything else. Null for no keyframes.
+    /// two, the first's curve takes numbers, colors and cage handles to the
+    /// next, and holds anything else. Null for no keyframes.
     pub fn value_at(&self, at: f64) -> Value {
         let keys = match self {
             Self::Value(value) => return value.clone(),
@@ -491,6 +491,17 @@ impl ViewParam {
         ) {
             (None, Some(first)) => first.value.clone(),
             (Some(last), None) => last.value.clone(),
+            // A text is its key's own at the key, as the model has it. A color is written as
+            // one here and is none there: it goes on to be blended, as it always was.
+            (Some(left), Some(_))
+                if at == left.at
+                    && left
+                        .value
+                        .as_str()
+                        .is_some_and(|text| Rgba::parse(text).is_none()) =>
+            {
+                left.value.clone()
+            }
             (Some(left), Some(right)) => {
                 let span = right.at - left.at;
                 let t = if span > 0.0 {
@@ -517,9 +528,14 @@ impl From<Value> for ViewParam {
 }
 
 /// `a` `t` of the way to `b`, `t` already eased, by kerf-model's
-/// `Value::interpolate`: numbers and colors move, and anything else holds at
-/// `a`.
+/// `Value::interpolate`: numbers, colors and two keys of cage handles move,
+/// and anything else holds at `a`.
 fn interpolate(a: &Value, b: &Value, t: f64) -> Value {
+    if let (Value::String(from), Value::String(to)) = (a, b)
+        && let Some(blended) = kerf_model::handles::blend_keys(from, to, t)
+    {
+        return Value::String(blended);
+    }
     let model = |value: &Value| match value {
         Value::Number(number) => number.as_f64().map(kerf_model::Value::Number),
         Value::String(text) => Rgba::parse(text).map(kerf_model::Value::Color),

@@ -790,7 +790,6 @@ fn track_camera_bridge_wire_round_trip_and_plan() {
 
     let ev = Event::TrackCamera(TrackCameraEvent {
         status: TrackCameraStatus::Ready,
-        camera_clip: Some("cam1".to_owned()),
         camera_clips: vec!["cam1".to_owned(), "cam2".to_owned(), "cam3".to_owned()],
         regime: Some("pure_rotation".to_owned()),
         fov_deg: Some(40.0),
@@ -805,7 +804,6 @@ fn track_camera_bridge_wire_round_trip_and_plan() {
     let ev_wire = serde_json::to_value(&ev).unwrap();
     assert_eq!(ev_wire["type"], "track_camera");
     assert_eq!(ev_wire["status"], "ready");
-    assert_eq!(ev_wire["cameraClip"], "cam1");
     assert_eq!(
         ev_wire["cameraClips"],
         serde_json::json!(["cam1", "cam2", "cam3"])
@@ -827,7 +825,7 @@ fn track_camera_bridge_wire_round_trip_and_plan() {
         legacy,
         Event::TrackCamera(TrackCameraEvent {
             status: TrackCameraStatus::Ready,
-            camera_clip: Some("cam1".to_owned()),
+            camera_clips: vec!["cam1".to_owned()],
             shots: Some(1),
             ..TrackCameraEvent::default()
         })
@@ -869,7 +867,6 @@ fn track_camera_bridge_wire_round_trip_and_plan() {
         },
     )
     .expect("plan_track_camera succeeds");
-    assert_eq!(plan.camera_clip, "cam1");
     assert_eq!(plan.camera_clips, vec!["cam1"]);
     assert_eq!(plan.shots, 1);
     assert_eq!(plan.shot_groups, 1);

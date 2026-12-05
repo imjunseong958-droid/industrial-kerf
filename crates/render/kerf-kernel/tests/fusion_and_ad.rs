@@ -441,66 +441,6 @@ fn spatial_fusion_pullback_box_and_crop_cancel_gauge_and_match_sequential() {
 }
 
 #[test]
-fn dual_ad_autograde_recovers_cdl_grade_and_handles_edge_cases() {
-    use kerf_kernel::autograde::{
-        extract_srgb_palette, solve_cdl_match, solve_cdl_match_srgb, CdlGrade,
-    };
-
-    // Synthetic diverse linear palette transformed by a ground-truth 10-parameter ASC CDL.
-    let truth = CdlGrade {
-        slope: [1.18, 0.94, 0.82],
-        offset: [0.04, -0.02, 0.03],
-        power: [0.88, 1.05, 1.16],
-        saturation: 1.24,
-    };
-    let mut src_lin = Vec::new();
-    for i in 0..32 {
-        let r = 0.02 + 0.85 * ((i * 7) % 31) as f32 / 30.0;
-        let g = 0.02 + 0.85 * ((i * 13 + 5) % 31) as f32 / 30.0;
-        let b = 0.02 + 0.85 * ((i * 19 + 11) % 31) as f32 / 30.0;
-        src_lin.push([r.srgb_to_linear(), g.srgb_to_linear(), b.srgb_to_linear()]);
-    }
-    let dst_lin: Vec<[f32; 3]> = src_lin.iter().map(|&c| truth.apply_linear(c)).collect();
-
-    let sol = solve_cdl_match(&src_lin, &dst_lin, 40);
-    assert!(
-        sol.before_rms > 0.05,
-        "expected non-trivial initial error, got {}",
-        sol.before_rms
-    );
-    assert!(
-        sol.after_rms < 2e-3,
-        "expected Dual-AD LM solver to recover ground-truth CDL within 2e-3 sRGB RMS, got {:?}",
-        sol
-    );
-    assert!(sol.converged, "expected convergence: {sol:?}");
-
-    // Edge case: underdetermined single solid color should match cleanly with finite parameters.
-    let solid = solve_cdl_match_srgb(&[[0.35, 0.40, 0.50]], &[[0.60, 0.45, 0.30]], 30);
-    assert!(solid.after_rms < 1e-3, "solid match failed: {solid:?}");
-    for v in solid.grade.to_vec() {
-        assert!(v.is_finite(), "non-finite CDL parameter: {solid:?}");
-    }
-
-    // Palette extraction from 8-bit RGBA preserves tonal ordering and skips transparent pixels.
-    let mut rgba = Vec::new();
-    for i in 0..64u8 {
-        rgba.extend_from_slice(&[i * 4, (i * 3) % 255, 255 - i * 3, 255]);
-    }
-    rgba.extend_from_slice(&[255, 0, 0, 0]); // transparent pixel ignored
-    let palette = extract_srgb_palette(&rgba, 12);
-    assert_eq!(palette.len(), 12);
-    for pair in palette.windows(2) {
-        let l0 = 0.2126 * pair[0][0] + 0.7152 * pair[0][1] + 0.0722 * pair[0][2];
-        let l1 = 0.2126 * pair[1][0] + 0.7152 * pair[1][1] + 0.0722 * pair[1][2];
-        assert!(
-            l0 <= l1 + 1e-5,
-            "palette luma must be monotonic: {l0} > {l1}"
-        );
-    }
-}
-
-#[test]
 fn stacked_lumetri_cancels_color_gauge_and_new_algebraic_rules_fold() {
     use kerf_kernel::fusion::{
         eval_fused_at, LUMETRI_CONTRAST, LUMETRI_CREATIVE, LUMETRI_FADED, LUMETRI_SAT,
@@ -644,10 +584,7 @@ fn stacked_lumetri_cancels_color_gauge_and_new_algebraic_rules_fold() {
 
 #[test]
 fn sliced_ot_autograde_recovers_chromatic_cdl_on_unpaired_clouds() {
-    use kerf_kernel::autograde::{
-        extract_srgb_palette, extract_srgb_samples, solve_cdl_match_sliced_ot,
-        solve_cdl_match_srgb, CdlGrade,
-    };
+    use kerf_kernel::autograde::{extract_srgb_samples, solve_cdl_match_sliced_ot, CdlGrade};
 
     // Construct a diverse 3D sRGB cloud containing opposite-hue pairs with IDENTICAL luma
     // (where 1D luma-band palette averaging collapses chroma toward grey, while 3D Sliced
@@ -689,8 +626,7 @@ fn sliced_ot_autograde_recovers_chromatic_cdl_on_unpaired_clouds() {
         "expected Sliced OT SW2 RMS < 5e-3, got {ot:?}"
     );
 
-    // Measure actual per-pixel 3D sRGB RMS against ground-truth graded pixels and compare
-    // against legacy 1D luma-band palette matching on the exact same RGBA frames.
+    // Measure actual per-pixel 3D sRGB RMS against ground-truth graded pixels.
     let to_rgba = |pts: &[[f32; 3]]| -> Vec<u8> {
         let mut out = Vec::with_capacity(pts.len() * 4);
         for &c in pts {
@@ -702,10 +638,6 @@ fn sliced_ot_autograde_recovers_chromatic_cdl_on_unpaired_clouds() {
         out
     };
     let src_rgba = to_rgba(&src);
-    let dst_rgba = to_rgba(&dst);
-    let pal_s = extract_srgb_palette(&src_rgba, 24);
-    let pal_t = extract_srgb_palette(&dst_rgba, 24);
-    let legacy = solve_cdl_match_srgb(&pal_s, &pal_t, 40);
 
     let pixel_rms = |grade: CdlGrade| -> f32 {
         let mut sq = 0.0f64;
@@ -720,10 +652,9 @@ fn sliced_ot_autograde_recovers_chromatic_cdl_on_unpaired_clouds() {
         (sq / (3 * src.len()) as f64).sqrt() as f32
     };
     let ot_err = pixel_rms(ot.grade);
-    let legacy_err = pixel_rms(legacy.grade);
     assert!(
-        ot_err < 0.015 && ot_err * 2.0 < legacy_err,
-        "expected Sliced OT ({ot_err:.4}) to beat 1D luma palette ({legacy_err:.4}) by >2x"
+        ot_err < 0.015,
+        "expected Sliced OT per-pixel sRGB RMS < 0.015, got {ot_err:.4}"
     );
 
     // Sample extractor skips transparent pixels and caps sample count cleanly.

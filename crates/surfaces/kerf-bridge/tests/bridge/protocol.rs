@@ -1000,3 +1000,166 @@ fn select_sequence_switches_active_timeline_over_kerfd() {
     });
     assert_eq!(edited["timeline"]["width"], 1080);
 }
+
+/// A sheet bound to two joints under no node, `bottom` and `top`, as `cage.gltf` in `folder`
+/// with its bytes beside it. It is 0.5 across and 1 up, and each joint is at the left end of
+/// the edge that hangs on it.
+fn caged(folder: &Path) {
+    fn floats(values: &[f32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    }
+    // Where the corners are, the joint each hangs on, how much of it, each joint's way back
+    // from where it is at rest, and the triangles.
+    let mut bytes = floats(&[0.0, -0.5, 0.0, 0.5, -0.5, 0.0, 0.0, 0.5, 0.0, 0.5, 0.5, 0.0]);
+    bytes.extend([0u8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+    bytes.extend(floats(&[1.0, 0.0, 0.0, 0.0].repeat(4)));
+    bytes.extend(floats(&[
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 0.0,
+        1.0, // bottom
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -0.5, 0.0,
+        1.0, // top
+    ]));
+    bytes.extend(
+        [0u16, 1, 3, 0, 3, 2]
+            .iter()
+            .flat_map(|index| index.to_le_bytes()),
+    );
+    fs::create_dir_all(folder).unwrap();
+    fs::write(folder.join("cage.bin"), &bytes).unwrap();
+    let gltf = json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0, 1, 2]}],
+        "nodes": [
+            {"mesh": 0, "skin": 0},
+            {"name": "bottom", "translation": [0.0, -0.5, 0.0]},
+            {"name": "top", "translation": [0.0, 0.5, 0.0]},
+        ],
+        "skins": [{"joints": [1, 2], "inverseBindMatrices": 3}],
+        "meshes": [{"primitives": [{
+            "attributes": {"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2},
+            "indices": 4,
+        }]}],
+        "buffers": [{"uri": "cage.bin", "byteLength": bytes.len()}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 48},
+            {"buffer": 0, "byteOffset": 48, "byteLength": 16},
+            {"buffer": 0, "byteOffset": 64, "byteLength": 64},
+            {"buffer": 0, "byteOffset": 128, "byteLength": 128},
+            {"buffer": 0, "byteOffset": 256, "byteLength": 12},
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5121, "count": 4, "type": "VEC4"},
+            {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC4"},
+            {"bufferView": 3, "componentType": 5126, "count": 2, "type": "MAT4"},
+            {"bufferView": 4, "componentType": 5123, "count": 6, "type": "SCALAR"},
+        ],
+    });
+    fs::write(folder.join("cage.gltf"), gltf.to_string()).unwrap();
+}
+
+/// The cage of a skinned mesh clip is asked for where its `handles` have it: each joint of its
+/// file's skin, as the document poses it at that revision; none for a mesh with no skin, and
+/// for a clip there is none of.
+#[test]
+fn a_skinned_mesh_s_handles_are_answered_as_the_document_poses_them() {
+    let project = Project::new("cagehandles");
+    caged(&project.0.join("assets"));
+    fs::write(
+        project.0.join("project.kerf"),
+        "kerf 1\nproject name=\"Cage\"\n\
+         sequence s1 rate=24 size=320x180 audio=48000\n\
+         \x20 track V1 video\n\
+         \x20   clip cage gen=mesh@1 at=0f dur=48f\n\
+         \x20     set file=\"assets/cage.gltf\" height=0.5 handles=\"1:0.1,-0.05,0\"\n\
+         \x20 track V2 video\n\
+         \x20   clip box gen=mesh@1 at=0f dur=48f\n\
+         \x20     set kind=box width=0.2 height=0.2 length=0.2\n",
+    )
+    .unwrap();
+    let mut editor = Editor::open(&project.0);
+    ready(&mut editor);
+    let opened = editor.state("the project", |snapshot| {
+        snapshot["document"].as_str().unwrap_or("").contains("cage")
+    });
+    // A time before the program is refused, as a seek to one is.
+    assert!(!crate::send(
+        &mut editor.bridge,
+        &json!({"type": "mesh_handles", "clip": "cage", "at": -1.0})
+    ));
+    let asked = |editor: &mut Editor, clip: &str, revision: &Value| {
+        editor
+            .send(json!({"type": "mesh_handles", "clip": clip, "at": 0.25, "revision": revision}));
+        let answer = editor.expect("the handles", |event| {
+            event["type"] == "mesh_handles"
+                && event["clip"] == clip
+                && &event["revision"] == revision
+        });
+        // The question comes back with its answer.
+        assert_eq!(answer["at"], 0.25, "{answer}");
+        answer["handles"].as_array().expect("handles").clone()
+    };
+    let near = |told: &Value, at: [f64; 3]| {
+        (0..3).all(|axis| (told[axis].as_f64().unwrap() - at[axis]).abs() < 1e-9)
+    };
+    // The sheet is 0.5 by 1 about its middle and half the frame tall: its left edge is an
+    // eighth of a frame height left of the frame's middle, and its joints a quarter below
+    // and above. Joint 1 is where its entry takes it from there: 0.1 right and 0.05 up.
+    let handles = asked(&mut editor, "cage", &opened["revision"]);
+    assert_eq!(handles.len(), 2, "{handles:?}");
+    assert_eq!(
+        (&handles[0]["index"], &handles[0]["name"]),
+        (&json!(0), &json!("bottom"))
+    );
+    assert_eq!(
+        (&handles[1]["index"], &handles[1]["name"]),
+        (&json!(1), &json!("top"))
+    );
+    assert!(
+        near(&handles[0]["world"], [-0.125, 0.25, 0.0]),
+        "{handles:?}"
+    );
+    assert!(
+        near(&handles[1]["world"], [-0.025, -0.3, 0.0]),
+        "{handles:?}"
+    );
+    // At `scale=1`, unturned, one more of `dx`, `dy`, `dz` is a frame height right, down, away.
+    for handle in &handles {
+        for (axis, way) in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(near(&handle["axes"][axis], way), "{handle}");
+        }
+    }
+    // A mesh that is of no file has no skin, and a clip there is none of has nothing.
+    assert!(asked(&mut editor, "box", &opened["revision"]).is_empty());
+    assert!(asked(&mut editor, "nothing", &opened["revision"]).is_empty());
+
+    // The document moved on: the answer for its new revision is of its new handles.
+    editor.send(json!({
+        "type": "edit",
+        "ops": [{"op": "set", "clip": "cage",
+                 "props": {"handles": "1:0.1,-0.05,0 bottom:0,0,0.2"}}],
+        "revision": opened["revision"]
+    }));
+    let edited = editor.state("the handles written", |snapshot| {
+        snapshot["document"]
+            .as_str()
+            .unwrap_or("")
+            .contains("bottom:0,0,0.2")
+    });
+    let handles = asked(&mut editor, "cage", &edited["revision"]);
+    assert!(
+        near(&handles[0]["world"], [-0.125, 0.25, 0.2]),
+        "{handles:?}"
+    );
+    assert!(
+        near(&handles[1]["world"], [-0.025, -0.3, 0.0]),
+        "{handles:?}"
+    );
+}

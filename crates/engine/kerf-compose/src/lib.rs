@@ -196,6 +196,22 @@ pub struct CameraPlace {
     pub fov: Option<f64>,
 }
 
+/// One joint of the skin of a `gen=mesh` clip's file, as the clip has it at a moment
+/// ([`Compositor::mesh_handles`]): what a `handles=` entry moves.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshHandle {
+    /// Its number among its skin's joints, which a `handles=` entry may name it by.
+    pub index: usize,
+    /// What the file calls its node: empty where it calls it nothing.
+    pub name: String,
+    /// Where it is in the world of [`Compositor::in_depth`]: frame heights from the frame's
+    /// middle, x right, y down, z away.
+    pub world: [f64; 3],
+    /// How far in that world one more of its entry's `dx`, of its `dy`, and of its `dz` moves
+    /// it, the clip being sized, turned, and parented as it is then.
+    pub axes: [[f64; 3]; 3],
+}
+
 /// Where a camera is in the space of a mesh's file, which is glTF's: x to the right, y up, and
 /// z toward the viewer, in the file's own units. One the file does not hold: a set rebuilt
 /// from a frame was seen from its origin, along its z backward.
@@ -323,6 +339,14 @@ impl Compositor {
     /// What the file of the program's `gen=mesh` clip `clip` holds.
     pub fn mesh_file(&self, clip: &str) -> Result<MeshFile, String> {
         self.drawing.mesh_file(clip)
+    }
+
+    /// The joints of the skin of the file of the program's `gen=mesh` clip `clip` at sequence
+    /// time `at`, each where the clip's `animation` and its `handles` have it then and the clip
+    /// puts it: what its `handles` move. None for a clip that is no mesh of a file, for a file
+    /// with no skin, and outside the clip.
+    pub fn mesh_handles(&self, clip: &str, at: Time) -> Vec<MeshHandle> {
+        self.drawing.mesh_handles(clip, at)
     }
 
     /// Where camera `camera` of the file of the program's mesh clip `clip` is at sequence time

@@ -214,7 +214,7 @@ fn skills_markdown(metadata: &Value, skills: &[Skill]) -> String {
     output.push_str("# Kerf skills\n\n");
     write_metadata_markdown(&mut output, metadata);
     output.push_str(
-        "Skills carry editorial guidance and are part of the agent's instructions. Project skills override user skills, which override bundled skills.\n\n",
+        "Skills carry editorial guidance. The agent's instructions list each by name and purpose; a skill's whole guidance is read on demand with `look` (`skill`) or the resource `kerf://skill/<name>`. Project skills override user skills, which override bundled skills.\n\n",
     );
     output.push_str("## Installed skills\n\n");
     if skills.is_empty() {

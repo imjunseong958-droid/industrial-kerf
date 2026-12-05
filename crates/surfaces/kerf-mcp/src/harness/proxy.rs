@@ -5,7 +5,10 @@
 use super::tools::{AdjointFitInput, ProxyInput};
 use super::{program, program_position, resolve_project_source_path};
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
-use kerf_engine::analysis::adjoint_fit::{fit_clip_rigid_4d, ClipRigid4dSpec, VideoTargetSource};
+use kerf_engine::analysis::adjoint_fit::{
+    fit_clip_cage_4d, fit_clip_rigid_4d, ClipRigid4dSpec, VideoTargetSource,
+};
+use kerf_engine::analysis::cage_fit::handles_text;
 use kerf_engine::analysis::proxy::{
     auto_block_proxy, estimate_sequence_horizon, fit_proxy_track_video, fit_proxy_video,
     lift_ground_track, novel_coverage, select_refs, sequence_fps, silhouette_iou,
@@ -460,20 +463,30 @@ impl KerfMcpRouter {
         let keyframes = fit
             .keyframes
             .unwrap_or_else(|| if to > from { 5 } else { 1 });
-        let res = fit_clip_rigid_4d(
-            &resolved,
-            Some(seq_id),
-            &ClipRigid4dSpec {
-                clip_id: &fit.clip,
-                source,
-                from,
-                to,
-                keyframes,
-                allow_tilt_roll: fit.allow_tilt_roll.unwrap_or(true),
-                iterations: fit.iterations.unwrap_or(45),
-            },
-        )
-        .map_err(engine_error)?;
+        let spec = ClipRigid4dSpec {
+            clip_id: &fit.clip,
+            source,
+            from,
+            to,
+            keyframes,
+            allow_tilt_roll: fit.allow_tilt_roll.unwrap_or(true),
+            iterations: fit.iterations.unwrap_or(45),
+        };
+        // Asked for, a cage is fitted after the pose; unasked, the fit is the rigid one alone.
+        let cage = fit
+            .cage
+            .unwrap_or(false)
+            .then(|| fit_clip_cage_4d(&resolved, Some(seq_id), &spec))
+            .transpose()
+            .map_err(engine_error)?;
+        let rigid;
+        let res = match &cage {
+            Some(cage) => &cage.fit,
+            None => {
+                rigid = fit_clip_rigid_4d(&resolved, Some(seq_id), &spec).map_err(engine_error)?;
+                &rigid
+            }
+        };
 
         let r4 = |v: f64| (v * 10_000.0).round() / 10_000.0 + 0.0;
         let r2 = |v: f64| (v * 100.0).round() / 100.0 + 0.0;
@@ -536,6 +549,33 @@ impl KerfMcpRouter {
                 "script": res.script,
             },
         });
+        if let Some(cage) = &cage {
+            // A residual is how much rigid motion is left in a keyframe's bend, which the pose
+            // is to hold: it says the fit kept its handles and pose apart.
+            let e = |v: f64| format!("{v:.1e}").parse::<f64>().unwrap_or(v);
+            out["fit"]["cage"] = match &cage.no_cage {
+                Some(why) => json!({
+                    "fitted": false,
+                    "why": why,
+                }),
+                None => json!({
+                    "fitted": true,
+                    "handles": cage.handle_names,
+                    "rigidMeanIou": r4(cage.rigid_mean_iou),
+                    "iterations": cage.cage_iterations,
+                    "residual": {
+                        "moved": e(cage.gauge.iter().fold(0.0, |a, g| a.max(g.translation))),
+                        "turned": e(cage.gauge.iter().fold(0.0, |a, g| a.max(g.rotation))),
+                        "sized": e(cage.gauge.iter().fold(0.0, |a, g| a.max(g.dilation.abs()))),
+                    },
+                }),
+            };
+            if let Some(keys) = out["fit"]["keyframes"].as_array_mut() {
+                for (key, handles) in keys.iter_mut().zip(&cage.handles) {
+                    key["handles"] = json!(handles_text(handles));
+                }
+            }
+        }
         if let Some(id) = proposal {
             out["proposal"] = json!(id);
         }

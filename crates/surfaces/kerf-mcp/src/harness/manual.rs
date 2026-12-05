@@ -152,7 +152,7 @@ Zero-model 4D proxy-scene verification, lifting, fitting, reference selection, a
 - `proxy.coverage: true`: probes novel-view 3D set coverage.
 - `proxy.lift`: projects tracked 2D foot/wheel contacts `(frame, u, v, heightShare)` onto `groundY` via projective Gauss-Newton smoothing → returns 3D `set` script.
 - `proxy.fit` (static clip id) / `proxy.fitTrack` (multi-knot spline, `knots: 2..6`) + `matte`: optimizes 3D pose against a matte video.
-- `look(fit={...})`: Reynolds-Transport 7-DoF rigid or 4D Euler-Lagrange trajectory adjoint fit (`clip`, `matte` or `box`+`inside`/`outside`, `at` or `from`/`to`/`keyframes:1..16`, `allowTiltRoll`, `iterations:5..160`).
+- `look(fit={...})`: Reynolds-Transport 7-DoF rigid or 4D Euler-Lagrange trajectory adjoint fit (`clip`, `matte` or `box`+`inside`/`outside`, `at` or `from`/`to`/`keyframes:1..16`, `allowTiltRoll`, `iterations:5..160`, `cage:true` to fit a skinned clip's `handles` too).
 - `proxy.refs` (`1..16`, optional `media`, `clips`): submodular K-frame selection anchored at Frame 0 maximizing 3D surface coverage.
 - `proxy.trustOut` + `matte`: writes epistemic conditioning trust video (`guide_trust`).
 - `render(bundle={...})`: single-batch lossless `.kpb` G-buffer bundle (`out`, `passes`, `width`, `height`, `fps`, `frames`/`at`, `includeBg`, `cleanPlate`) — zero FFmpeg, 16-bit depth.",

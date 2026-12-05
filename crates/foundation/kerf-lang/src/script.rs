@@ -239,7 +239,7 @@ fn execute_expanded(
     })
 }
 
-const COMMANDS: &str = "use, media, step, sequence, track, bus, insert, overwrite, delete, ripple-delete, lift, extract, trim, roll, slip, slide, split, blade, move, set, speed, mask, fx, transition, marker, captions, link, unlink";
+const COMMANDS: &str = "use, media, step, sequence, track, bus, insert, overwrite, delete, ripple-delete, lift, extract, trim, roll, slip, slide, split, blade, move, set, speed, mask, fx, transition, marker, captions, link, unlink, attach, detach";
 
 struct Script<'a, 'c> {
     steps: Steps<'a>,

@@ -460,7 +460,10 @@ fn solved_camera(
     scale: f64,
     result: &mut Value,
 ) {
-    let kept = shot.simplified(TRACK_TOLERANCE_PIXELS);
+    // The camera is written with `geodesic=true`, so between two keyframes it is drawn on the
+    // shortest way in SE(3) from one to the other, and that is the way that must not stray.
+    let aspect = f64::from(sequence.width.max(1)) / f64::from(sequence.height.max(1));
+    let kept = shot.simplified_geodesic_within(TRACK_TOLERANCE_PIXELS, aspect);
     let rounded = |value: f64, places: i32| {
         let by = 10f64.powi(places);
         (value * by).round() / by

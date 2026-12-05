@@ -1,9 +1,11 @@
 .DS_Store
 .cursor/
+.claude/
 .env
 .kerf/config.json
 .kerf/vision.json
 .kerf/cache/
+.kerf/experiments/
 *.mp4
 *.mov
 *.mkv
@@ -15,6 +17,8 @@
 *.srt
 *.vtt
 target/
+__pycache__/
+*.py[cod]
 
 # kerfd state from local runs
 .kerf-runtime.*

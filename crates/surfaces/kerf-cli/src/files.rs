@@ -127,18 +127,17 @@ pub(crate) fn export_format(file: &Path, format: Option<&str>) -> Result<kerf_in
 /// Write a sequence of the project as a timeline file another editor opens, then say what
 /// the file does not carry. The project is not changed.
 ///
-/// Reads `project.kerf` directly from disk unless `--kerfd` was explicitly requested (and
-/// `--direct` was not set), matching `kerf check`, `kerf frame`, and `kerf render`.
+/// Reads `project.kerf` directly from disk unless `--kerfd` was explicitly requested,
+/// matching `kerf check`, `kerf frame`, and `kerf render`.
 pub(crate) fn run_export(
     project: Option<&Path>,
     directory: &Path,
     kerfd: Option<&Path>,
-    direct: bool,
     file: &Path,
     format: kerf_interchange::Format,
     sequence: Option<&str>,
 ) -> Result<()> {
-    let project = if !direct && kerfd.is_some() && project.is_none() {
+    let project = if kerfd.is_some() && project.is_none() {
         let runtime = runtime_for(directory, kerfd)?;
         let state = runtime.get_state().map_err(runtime_error)?;
         in_step(&state)?;

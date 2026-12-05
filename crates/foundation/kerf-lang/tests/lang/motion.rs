@@ -393,3 +393,206 @@ sequence s1 rate=24 start=01:00:00:00 size=1920x1080 audio=48000
         .expect("upserted clip exists");
     assert_eq!(Rate::FPS_24.frames_exact(clip.duration), Some(48));
 }
+
+/// Two meshes as a document prints them: one's handles keyframed, the other's held still.
+const CAGE: &str = r##"kerf 1
+project name="t"
+
+sequence s1 name="" rate=24 size=1280x720 audio=48000 start=00:00:00:00
+  track V1 video
+    clip c1 gen=mesh@1 at=00:00:00:00 dur=00:00:02:00
+      set handles={0f:0:0,0,0 12f:0:0.1,0,0,0,0,10;top:0,0.2,0:ease}
+    clip c2 gen=mesh@1 at=00:00:02:00 dur=00:00:02:00
+      set handles="0:0.1,0,0  top:0,0.2,0 not-a-handle"
+"##;
+
+/// The `handles` of a `gen=mesh` clip, which the document sets.
+fn handles_of<'a>(project: &'a kerf_model::Project, clip: &str) -> &'a kerf_model::Param {
+    match &project.clip(clip).expect("the clip").content {
+        kerf_model::Content::Generator { params, .. } => &params["handles"],
+        _ => panic!("{clip} is not a generator"),
+    }
+}
+
+#[test]
+fn keyed_cage_handles_round_trip_in_a_document_and_a_script() {
+    use kerf_lang::{apply_script, print_ops};
+    use kerf_model::{Interp, Keyframe, Param, Rate, Value};
+
+    let catalog = Catalog::builtin();
+    let once = parse_document(CAGE, catalog).unwrap_or_else(|errors| panic!("{errors:?}"));
+    // Each key is its time, its handles as they are written, and how it leaves for the next.
+    let key = |at: i64, handles: &str, interp| Keyframe {
+        at: Rate::FPS_24.time_of(at),
+        value: Value::Text(handles.to_owned()),
+        interp,
+    };
+    let keyed = Param::Animated(vec![
+        key(0, "0:0,0,0", Interp::Linear),
+        key(12, "0:0.1,0,0,0,0,10;top:0,0.2,0", Interp::Ease),
+    ]);
+    assert_eq!(handles_of(&once.project, "c1"), &keyed);
+    // The document prints as it was written, the handles held still to the byte.
+    let printed = print_document(&once.project, catalog, PrintOptions::default());
+    assert_eq!(printed, CAGE);
+
+    // A script sets them whole, and what it did prints as a script that does it again.
+    let still = CAGE.replace(
+        "handles={0f:0:0,0,0 12f:0:0.1,0,0,0,0,10;top:0,0.2,0:ease}",
+        "kind=box",
+    );
+    let before = parse_document(&still, catalog)
+        .unwrap_or_else(|errors| panic!("{errors:?}"))
+        .project;
+    let set = "set c1 handles={0f:0:0,0,0 12f:0:0.1,0,0,0,0,10;top:0,0.2,0:ease}\n";
+    let applied = apply_script(&before, catalog, set).unwrap_or_else(|why| panic!("{why:?}"));
+    assert_eq!(handles_of(&applied.project, "c1"), &keyed);
+    let replayed = print_ops(&before, catalog, &applied.ops);
+    assert_eq!(replayed, set);
+    let again = apply_script(&before, catalog, &replayed).unwrap_or_else(|why| panic!("{why:?}"));
+    assert_eq!(again.project, applied.project);
+
+    // A key that does not read is refused where it is written, with what it should have been.
+    let keys = "{0f:0:0,0,0 12f:0:0.1,0,0,0,0,10;top:0,0.2,0:ease}";
+    for (wrong, why) in [
+        ("{0f:0:0,0}", "should read id:dx,dy,dz"),
+        ("{0f:0:0,0,0:bounce}", "should read id:dx,dy,dz"),
+        ("{0f:top:ease}", "should read id:dx,dy,dz"),
+        ("{0f:0:0,0,0;0:1,0,0}", "twice"),
+        ("{0f}", "time:handles"),
+        ("{0f:}", "needs a handle"),
+        ("{soon:0:0,0,0}", "not a time"),
+        ("{12f:0:0,0,0 0f:0:0,0,0}", "increasing"),
+        ("{}", "empty keyframe list"),
+    ] {
+        refused(&CAGE.replace(keys, wrong), why);
+        let script = format!("set c1 handles={wrong}\n");
+        let errors = apply_script(&before, catalog, &script).expect_err(wrong);
+        assert!(format!("{errors:?}").contains(why), "{wrong}: {errors:?}");
+    }
+    // No other text takes keys.
+    refused(
+        &CAGE.replace(&format!("handles={keys}"), "animation={0f:walk 12f:run}"),
+        "`animation` cannot be animated",
+    );
+}
+
+mod keyed_handles {
+    use super::*;
+    use kerf_lang::{apply_script, print_ops};
+    use kerf_model::{Interp, Keyframe, Param, Rate, Value};
+    use proptest::prelude::*;
+
+    /// A joint's index or a name, some of them names an interpolation or a curve would have.
+    fn target() -> impl Strategy<Value = String> {
+        prop_oneof![
+            (0u32..30).prop_map(|index| index.to_string()),
+            "[A-Za-z_][A-Za-z0-9_.,#()@%*-]{0,10}",
+            prop::sample::select(vec!["ease", "hold", "linear", "0.5,0,0.5,1", "12f"])
+                .prop_map(str::to_owned),
+        ]
+    }
+
+    /// A number as a person or a program writes one.
+    fn number() -> impl Strategy<Value = String> {
+        prop_oneof![
+            (-2000i32..2000).prop_map(|hundredths| (f64::from(hundredths) / 100.0).to_string()),
+            (-1e6..1e6f64).prop_map(|number| number.to_string()),
+            prop::sample::select(vec![".5", "-0", "+2", "10.", "1e-3", "0.10"])
+                .prop_map(str::to_owned),
+        ]
+    }
+
+    /// One handle, a move or a move and a turn.
+    fn handle() -> impl Strategy<Value = (String, String)> {
+        let numbers = prop_oneof![
+            prop::collection::vec(number(), 3),
+            prop::collection::vec(number(), 6),
+        ];
+        (target(), numbers).prop_map(|(target, numbers)| (target, numbers.join(",")))
+    }
+
+    /// Every way a key leaves for the next, as a document writes it, and whether a linear one
+    /// says so.
+    fn interp() -> impl Strategy<Value = (Interp, bool)> {
+        let ten_thousandths = |low: i32, high: i32| {
+            (low..=high).prop_map(|units| (f64::from(units) / 10_000.0).to_string())
+        };
+        let curve = (
+            ten_thousandths(0, 10_000),
+            ten_thousandths(-20_000, 30_000),
+            ten_thousandths(0, 10_000),
+            ten_thousandths(-20_000, 30_000),
+        )
+            .prop_map(|(x1, y1, x2, y2)| {
+                Interp::parse(&format!("{x1},{y1},{x2},{y2}")).expect("a curve")
+            });
+        (
+            prop_oneof![prop::sample::select(Interp::ALL.to_vec()), curve],
+            any::<bool>(),
+        )
+    }
+
+    /// Keyframed handles as a document writes them, and the keys they are.
+    fn keyed() -> impl Strategy<Value = (String, Param)> {
+        let key = (1i64..30, prop::collection::vec(handle(), 1..5), interp());
+        prop::collection::vec(key, 1..6).prop_map(|keys| {
+            let (mut words, mut frames, mut at) = (Vec::new(), Vec::new(), -1);
+            for (gap, mut handles, (interp, says_linear)) in keys {
+                at += gap;
+                let mut seen = std::collections::HashSet::new();
+                handles.retain(|(target, _)| seen.insert(target.clone()));
+                let handles: Vec<String> = handles
+                    .into_iter()
+                    .map(|(target, numbers)| format!("{target}:{numbers}"))
+                    .collect();
+                let handles = handles.join(";");
+                let mut word = format!("{at}f:{handles}");
+                if interp != Interp::Linear || says_linear {
+                    word = format!("{word}:{}", interp.name());
+                }
+                words.push(word);
+                frames.push(Keyframe {
+                    at: Rate::FPS_24.time_of(at),
+                    value: Value::Text(handles),
+                    interp,
+                });
+            }
+            (format!("{{{}}}", words.join(" ")), Param::Animated(frames))
+        })
+    }
+
+    proptest! {
+        /// Whatever keyed handles a document or a script writes read as the keys they say,
+        /// print, and read back the same; and what is printed prints as itself.
+        #[test]
+        fn any_read_as_written_and_print_as_they_read((written, keys) in keyed()) {
+            let catalog = Catalog::builtin();
+            let document = CAGE.replace(
+                "{0f:0:0,0,0 12f:0:0.1,0,0,0,0,10;top:0,0.2,0:ease}",
+                &written,
+            );
+            let once = parse_document(&document, catalog)
+                .unwrap_or_else(|errors| panic!("{written}: {errors:?}"));
+            prop_assert_eq!(handles_of(&once.project, "c1"), &keys, "{}", written);
+            let printed = print_document(&once.project, catalog, PrintOptions::default());
+            let twice = parse_document(&printed, catalog)
+                .unwrap_or_else(|errors| panic!("{printed}: {errors:?}"));
+            prop_assert_eq!(&once.project, &twice.project, "{}", printed);
+            prop_assert_eq!(
+                print_document(&twice.project, catalog, PrintOptions::default()),
+                printed
+            );
+
+            let before = parse_document(CAGE, catalog).expect("the document").project;
+            let applied = apply_script(&before, catalog, &format!("set c2 handles={written}\n"))
+                .unwrap_or_else(|errors| panic!("{written}: {errors:?}"));
+            prop_assert_eq!(handles_of(&applied.project, "c2"), &keys, "{}", written);
+            let replayed = print_ops(&before, catalog, &applied.ops);
+            let again = apply_script(&before, catalog, &replayed)
+                .unwrap_or_else(|errors| panic!("{replayed}: {errors:?}"));
+            prop_assert_eq!(&again.project, &applied.project, "{}", replayed);
+            prop_assert_eq!(print_ops(&before, catalog, &again.ops), replayed);
+        }
+    }
+}

@@ -29,6 +29,7 @@ use kerf_track::camera::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::analysis::interior_flow::luma_01;
 use crate::error::{EngineError, Result};
 use crate::media::derivatives::DerivativeCache;
 use crate::media::index::cached_media_index;
@@ -203,10 +204,7 @@ fn frame_luma_downsampled(rgba: &[u8], w: usize, h: usize, dw: usize, dh: usize)
         for x in 0..dw {
             let sx = (x * w / dw).min(w.saturating_sub(1));
             let o = (sy * w + sx) * 4;
-            let r = f32::from(rgba[o]);
-            let g = f32::from(rgba[o + 1]);
-            let b = f32::from(rgba[o + 2]);
-            out[y * dw + x] = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+            out[y * dw + x] = luma_01(rgba[o], rgba[o + 1], rgba[o + 2]);
         }
     }
     out
@@ -1846,6 +1844,22 @@ pub fn track_video_file_cameras(
     max_frames: Option<usize>,
     fov_deg: Option<f64>,
 ) -> Result<CameraTrackResult> {
+    let project = single_video_project(video_path)?;
+    let mut spec = CameraTrackSpec {
+        fov: fov_deg,
+        split_cuts,
+        ..CameraTrackSpec::default()
+    };
+    if let Some(mf) = max_frames {
+        spec.max_frames = mf;
+    }
+    track_sequence_camera(&project, Some("s1"), &spec)
+}
+
+/// A project that is one video file and nothing else: sequence `s1`, the file's size and rate,
+/// with the whole of it as its one clip. What reads a video on its own, with no project around
+/// it, draws its frames from this.
+pub(crate) fn single_video_project(video_path: &Path) -> Result<Project> {
     if !video_path.is_file() {
         return Err(EngineError::msg(format!(
             "video file not found: {}",
@@ -1925,22 +1939,12 @@ pub fn track_video_file_cameras(
         markers: Vec::new(),
     };
 
-    let project = Project {
+    Ok(Project {
         name: "track_video".to_owned(),
         media: vec![media],
         sequences: vec![sequence],
         retired: BTreeSet::new(),
-    };
-
-    let mut spec = CameraTrackSpec {
-        fov: fov_deg,
-        split_cuts,
-        ..CameraTrackSpec::default()
-    };
-    if let Some(mf) = max_frames {
-        spec.max_frames = mf;
-    }
-    track_sequence_camera(&project, Some("s1"), &spec)
+    })
 }
 
 #[cfg(test)]

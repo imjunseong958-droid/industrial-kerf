@@ -1,9 +1,11 @@
 //! Painting over the picture what the chosen clip has and what a mask tool
 //! draws: each mask's outline, its name on a tag and the chosen one's
 //! handles; the motion path's curve, its square points and a round one
-//! where the clip is now; the outline being dragged out or the pen's
-//! corners. Focus Region draws its box with the same stroke ([`stroke_over`]).
+//! where the clip is now; a skinned mesh's cage, a round dot at each joint;
+//! the outline being dragged out or the pen's corners. Focus Region draws
+//! its box with the same stroke ([`stroke_over`]).
 
+use super::cage::Cage;
 use super::gizmo::{gizmo_readout, Gizmo3d, GizmoHandle, GizmoPose};
 use super::overlay::{MotionPath, Projective, Pt};
 use super::picture::to_point;
@@ -72,6 +74,10 @@ pub(super) fn paint_overlays(
     }
     if let Some(gizmo) = &shown.gizmo {
         paint_gizmo(window, cx, picture, gizmo, shown.gizmo_active);
+    }
+    // Over the gizmo, as a press takes a joint before it.
+    if let Some(cage) = &shown.cage {
+        paint_cage(window, cx, picture, cage, shown.cage_active);
     }
     let Some(points) = &shown.path else {
         return;
@@ -333,6 +339,58 @@ fn paint_handle(window: &mut Window, center: Point<Pixels>, inverted: bool) {
         edge,
         BorderStyle::Solid,
     ));
+}
+
+/// A skinned mesh's cage: a round dot at each joint in sight, the accent with a white edge
+/// as a handle is. The one a drag has moved is larger and white with the accent's edge, and
+/// says which joint it is on a tag: its node's name, or its number where it has none.
+fn paint_cage(
+    window: &mut Window,
+    cx: &mut App,
+    picture: Bounds<Pixels>,
+    cage: &Cage,
+    active: Option<usize>,
+) {
+    for (which, dot) in cage.dots.iter().enumerate() {
+        let Some(share) = dot.at else {
+            continue;
+        };
+        let center = to_point(share_to_window(picture, share));
+        let held = active == Some(which);
+        let (across, fill, edge) = if held {
+            (
+                over_picture::CAGE_DOT_HELD,
+                over_picture::line(),
+                theme::accent(),
+            )
+        } else {
+            (
+                over_picture::CAGE_DOT,
+                theme::accent(),
+                over_picture::line(),
+            )
+        };
+        let radius = px(across / 2.0);
+        window.paint_quad(quad(
+            Bounds::new(
+                point(center.x - radius, center.y - radius),
+                size(radius * 2.0, radius * 2.0),
+            ),
+            Corners::all(radius),
+            fill,
+            px(1.0),
+            edge,
+            BorderStyle::Solid,
+        ));
+        if held {
+            let said = if dot.name.is_empty() {
+                format!("#{}", dot.index)
+            } else {
+                dot.name.clone()
+            };
+            paint_tag(window, cx, center, &said, true, picture);
+        }
+    }
 }
 
 /// Paints a colored stroke with a dark contrast halo for 3D gizmo axes and yaw ring.

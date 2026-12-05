@@ -14,6 +14,7 @@ use super::views::{self, View};
 use super::{
     angles_of, focal_of_fov, nearest_turn, written, SolvedCamera, SolvedShot, Unsolved, REST_FOV,
 };
+pub(super) use crate::planar::is_plausible_homography;
 use crate::planar::{fit_robustly, Homography};
 use kerf_geom::place::{Camera as KerfCamera, Lens};
 
@@ -51,57 +52,11 @@ pub struct RegimeSolve {
     pub gric_essential: f64,
 }
 
-const IDENTITY_H: Homography = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
-
-fn mul_h(a: &Homography, b: &Homography) -> Homography {
-    let mut out = product(&a.0, &b.0);
-    let s = if out[2][2].abs() > 1e-12 {
-        1.0 / out[2][2]
-    } else {
-        1.0
-    };
-    for row in &mut out {
-        for v in row {
-            *v *= s;
-        }
-    }
-    Homography(out)
-}
-
-/// Whether a planar homography `h` maps the `w × h_px` frame without projective fold-over,
-/// extreme corner shift (`> max_shift`), or implausible area distortion (`[0.25×, 4.0×]`).
-pub(super) fn is_plausible_homography(h: &Homography, w: f64, h_px: f64, max_shift: f64) -> bool {
-    let d = determinant(&h.0);
-    if !d.is_finite() || d <= 1e-4 || d > 1e4 {
-        return false;
-    }
-    let corners = [[0.0, 0.0], [w, 0.0], [w, h_px], [0.0, h_px]];
-    let mut mapped = [[0.0; 2]; 4];
-    for (i, &[x, y]) in corners.iter().enumerate() {
-        let denom = h.0[2][0] * x + h.0[2][1] * y + h.0[2][2];
-        if !denom.is_finite() || denom <= 0.15 {
-            return false;
-        }
-        let q = h.apply([x, y]);
-        if !q[0].is_finite() || !q[1].is_finite() || (q[0] - x).hypot(q[1] - y) > max_shift {
-            return false;
-        }
-        mapped[i] = q;
-    }
-    let area = 0.5
-        * ((mapped[1][0] - mapped[0][0]) * (mapped[2][1] - mapped[0][1])
-            - (mapped[1][1] - mapped[0][1]) * (mapped[2][0] - mapped[0][0])
-            + (mapped[2][0] - mapped[0][0]) * (mapped[3][1] - mapped[0][1])
-            - (mapped[2][1] - mapped[0][1]) * (mapped[3][0] - mapped[0][0]));
-    let orig_area = w * h_px;
-    area > 0.25 * orig_area && area < 4.0 * orig_area
-}
-
 /// Torr's Geometric Robust Information Criterion (GRIC):
 /// `GRIC = sum_i rho(e_i^2) + lambda1 * d * n + lambda2 * k`,
 /// with `rho(e^2) = min(e^2 / sigma^2, lambda3 * (r - d))`, `r = 4`, `lambda1 = ln(4)`,
 /// `lambda2 = ln(4 * n)`, `lambda3 = 2`, `sigma = 1.0 px`.
-pub(super) fn compute_gric(errors_px: &[f64], d: f64, k: f64) -> f64 {
+pub fn compute_gric(errors_px: &[f64], d: f64, k: f64) -> f64 {
     let n = errors_px.len().max(1) as f64;
     let r = 4.0f64;
     let sigma2 = 1.0f64;
@@ -128,19 +83,6 @@ fn homography_sym_error_px(
     } else {
         d1
     }
-}
-
-fn polar_project_so3(m: &Matrix) -> Matrix {
-    let (u, _, v) = svd3(m);
-    let mut r = product(&u, &transposed(&v));
-    if determinant(&r) < 0.0 {
-        let mut u_fix = u;
-        for row in &mut u_fix {
-            row[2] = -row[2];
-        }
-        r = product(&u_fix, &transposed(&v));
-    }
-    r
 }
 
 fn shared_pairs(followed: &Followed, f0: usize, f1: usize) -> Vec<(usize, [f64; 2], [f64; 2])> {
@@ -211,7 +153,7 @@ fn self_calibrate_fov_iac(homs_0_to_t: &[Homography], w: f64, h: f64) -> f64 {
         [0.0, 0.0, 1.0],
     ];
     for hm in homs_0_to_t.iter().skip(1) {
-        let r = polar_project_so3(&product(&k0_inv, &product(&hm.0, &k0)));
+        let r = nearest_rotation(&product(&k0_inv, &product(&hm.0, &k0)));
         let tr = ((r[0][0] + r[1][1] + r[2][2] - 1.0) * 0.5).clamp(-1.0, 1.0);
         max_rot = max_rot.max(tr.acos().to_degrees());
     }
@@ -350,7 +292,7 @@ fn optimize_rotation_so3(
             lambda = (lambda * 8.0).min(1e6);
         }
     }
-    polar_project_so3(&r)
+    nearest_rotation(&r)
 }
 
 /// Evaluate cheirality and median parallax angle on the baseline pair for GRIC parallax gating.
@@ -412,23 +354,23 @@ fn solve_pure_rotation(
             fit_robustly(&p0, &p1, 2.0)
                 .map(|(h, _)| h)
                 .filter(|h| is_plausible_homography(h, wf, hf, max_shift))
-                .unwrap_or(IDENTITY_H)
+                .unwrap_or(Homography::IDENTITY)
         } else {
-            IDENTITY_H
+            Homography::IDENTITY
         };
         step_homs.push(step);
     }
 
     // Build bounded-angle chained homographies for IAC focal self-calibration (stopping before the
     // 90° projective pole where `H[2][2] -> 0`).
-    let mut iac_homs = vec![IDENTITY_H];
-    let mut acc = IDENTITY_H;
+    let mut iac_homs = vec![Homography::IDENTITY];
+    let mut acc = Homography::IDENTITY;
     for step in &step_homs {
         let raw = product(&step.0, &acc.0);
         if raw[2][2] <= 0.35 {
             break;
         }
-        acc = mul_h(step, &acc);
+        acc = step.after(&acc);
         iac_homs.push(acc);
     }
 
@@ -453,7 +395,7 @@ fn solve_pure_rotation(
         } else {
             m
         };
-        let r_step = polar_project_so3(&m);
+        let r_step = nearest_rotation(&m);
         rots[t + 1] = product(&r_step, &rots[t]);
     }
 

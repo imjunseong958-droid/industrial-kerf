@@ -31,6 +31,10 @@ on:
       # Built into kerf-skills, and read by the tests.
       - "skills/**"
       - "fixtures/**"
+      # The Python SDK and the generation service, tested against the kerf
+      # the Linux job builds.
+      - "python/**"
+      - "services/kerf-gen/**"
       - "scripts/smoke-editor-close.sh"
       - ".github/workflows/rust-runtime.yml"
       - ".github/actions/**"
@@ -67,6 +71,7 @@ jobs:
     outputs:
       rust: ${{ steps.paths.outputs.rust }}
       workspace: ${{ steps.paths.outputs.workspace }}
+      linux: ${{ steps.paths.outputs.linux }}
       editor: ${{ steps.paths.outputs.editor }}
     steps:
       # The pull request's merge into main, and that merge's parents, the first
@@ -82,6 +87,7 @@ jobs:
         run: |
           workspace=true
           editor=true
+          python=true
           if [ "$BASE" = main ]; then
             has_diff() {
               status=0
@@ -106,6 +112,18 @@ jobs:
             else
               editor=false
             fi
+            if has_diff python/ services/kerf-gen/; then
+              python=true
+            else
+              python=false
+            fi
+          fi
+          # The Linux job tests the Python SDK and the generation service as
+          # well, against the kerf it builds: a change to those alone runs it,
+          # and none of the other systems' jobs.
+          linux=false
+          if [ "$workspace" = true ] || [ "$python" = true ]; then
+            linux=true
           fi
           rust=false
           if [ "$workspace" = true ] || [ "$editor" = true ]; then
@@ -114,12 +132,13 @@ jobs:
           {
             echo "rust=$rust"
             echo "workspace=$workspace"
+            echo "linux=$linux"
             echo "editor=$editor"
           } | tee -a "$GITHUB_OUTPUT"
 
   linux:
     needs: changes
-    if: ${{ needs.changes.outputs.workspace == 'true' }}
+    if: ${{ needs.changes.outputs.linux == 'true' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     env:
@@ -158,6 +177,33 @@ jobs:
         run: |
           cargo nextest run --workspace --no-fail-fast
           cargo test --workspace --doc
+      # The Python SDK (python/kerf) and the generation service, which the
+      # Rust tests reach only in part, against the kerf and kerfd built above
+      # for the workspace's tests. With NumPy, Pillow and PyTorch installed,
+      # so that no test skips for want of one of them.
+      - name: Test the Python SDK and the generation service
+        env:
+          KERF_BIN: ${{ github.workspace }}/target/debug/kerf
+          KERFD_BIN: ${{ github.workspace }}/target/debug/kerfd
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          test -x "$KERF_BIN" && test -x "$KERFD_BIN"
+          python3 -m venv "$RUNNER_TEMP/kerf-python"
+          python="$RUNNER_TEMP/kerf-python/bin/python"
+          "$python" -m pip install --quiet numpy pillow
+          "$python" -m pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+          "$python" -m unittest discover -s python/tests -t python
+          "$python" -m unittest discover -s services/kerf-gen -t services/kerf-gen
+      # python/kerf/glb.py is written to run on a Python with nothing
+      # installed beside it: here one with no packages at all.
+      - name: Test the glb module on Python alone
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 -m venv --without-pip "$RUNNER_TEMP/kerf-python-bare"
+          python="$RUNNER_TEMP/kerf-python-bare/bin/python"
+          if "$python" -c "import numpy" 2>/dev/null; then echo "NumPy is installed here" >&2; exit 1; fi
+          "$python" -m unittest discover -s python/tests -t python -p "test_glb.py"
       # The real store API keys and the Kerf Cloud token go to, which every
       # other test replaces with one in memory: here the Secret Service,
       # gnome-keyring on a session bus of its own, its login keyring unlocked
@@ -569,7 +615,7 @@ jobs:
             def want($flag): if $flag == "true" then "success" else "skipped" end;
             .changes.result == "success"
               and .deny.result == want(.changes.outputs.rust)
-              and .linux.result == want(.changes.outputs.workspace)
+              and .linux.result == want(.changes.outputs.linux)
               and ."linux-lint".result == want(.changes.outputs.workspace)
               and ."windows-runtime".result == want(.changes.outputs.workspace)
               and ."macos-workspace-1".result == want(.changes.outputs.workspace)

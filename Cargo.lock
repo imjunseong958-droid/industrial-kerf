@@ -2024,6 +2024,8 @@ name = "kerf-model"
 version = "0.1.7"
 dependencies = [
  "kerf-color",
+ "kerf-geom",
+ "proptest",
 ]
 
 [[package]]

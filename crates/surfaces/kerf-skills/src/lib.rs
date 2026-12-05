@@ -170,21 +170,6 @@ pub fn format_skill(skill: &Skill) -> String {
     )
 }
 
-/// Compose a prompt carrying every skill's full body inline (used only when a
-/// caller explicitly opts out of progressive disclosure).
-pub fn compose_system_prompt_full(base: &str, skills: &[Skill]) -> String {
-    if skills.is_empty() {
-        return base.to_owned();
-    }
-    let mut prompt =
-        format!("{base}\n\n# Editorial guidance\n\nApply the guidance that fits the request.");
-    for skill in skills.iter().take(PROMPT_SKILLS) {
-        prompt.push_str("\n\n");
-        prompt.push_str(&format_skill(skill));
-    }
-    prompt
-}
-
 fn bounded_body(body: &str) -> &str {
     if body.len() <= MAX_PROMPT_SKILL_BYTES {
         return body;
@@ -268,7 +253,6 @@ mod tests {
             "Turn-0 skill index unexpectedly large: {} bytes",
             prompt.len()
         );
-        let full = compose_system_prompt_full("base", &skills);
         for skill in &skills {
             assert!(!skill.description.is_empty(), "{}", skill.name);
             assert!(
@@ -289,7 +273,6 @@ mod tests {
             );
             let rendered = format_skill(skill);
             assert!(rendered.contains(&skill.body), "{}", skill.name);
-            assert!(full.contains(&skill.body), "{}", skill.name);
         }
     }
 }
