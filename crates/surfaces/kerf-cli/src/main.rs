@@ -587,6 +587,16 @@ fn run() -> Result<()> {
         eprintln!("{line}")
     })
     .map_err(|error| anyhow!(error))?;
+    kerf_agent::web::add_web_tools(
+        &mut tools,
+        kerf_agent::web::WebOptions {
+            provider: llm.provider,
+            api_key: llm.api_key.clone(),
+            base_url: llm.base_url.clone(),
+            model: llm.model.clone(),
+            hosted: false,
+        },
+    );
     let mut session = AgentSession::new(AgentSessionOptions {
         provider: llm.provider,
         api_mode: llm.api_mode,

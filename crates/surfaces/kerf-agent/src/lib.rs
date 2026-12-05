@@ -19,6 +19,7 @@ mod context;
 mod focus;
 mod provider;
 mod summary;
+pub mod web;
 
 pub use context::ContextBudget;
 pub use focus::{focused_request, Focus, FocusScope};
