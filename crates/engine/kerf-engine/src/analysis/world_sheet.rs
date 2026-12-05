@@ -696,27 +696,16 @@ impl ObjectFile {
 }
 
 /// The handles a clip's `handles` moves, by index: those it names by number or by name
-/// (`index_or_name:dx,dy,dz[,rx,ry,rz]`, as the compositor reads it) whose moves do not come
-/// to nothing.
+/// (as [`kerf_model::handles::read`] reads them, which is how the compositor does) whose moves
+/// do not come to nothing.
 fn handles_moved(text: &str, handles: &[Handle]) -> BTreeSet<u64> {
     let mut moves: BTreeMap<u64, Se3> = BTreeMap::new();
-    for token in text.split(|c: char| c.is_whitespace() || c == ';') {
-        let Some((target, coords)) = token.split_once(':') else {
-            continue;
-        };
-        let target = target.trim().to_lowercase();
-        let Some(coords) = coords
-            .split(',')
-            .map(|number| number.trim().parse::<f64>().ok().filter(|n| n.is_finite()))
-            .collect::<Option<Vec<f64>>>()
-        else {
-            continue;
-        };
-        let (by, turn) = match coords[..] {
-            [dx, dy, dz] => ([dx, dy, dz], Quat::IDENTITY),
-            [dx, dy, dz, rx, ry, rz] => ([dx, dy, dz], Quat::from_euler_yxz_deg(rx, ry, rz)),
-            _ => continue,
-        };
+    for said in kerf_model::handles::read(text) {
+        let target = said.target.trim().to_lowercase();
+        let by = said.by;
+        let turn = said.turn.map_or(Quat::IDENTITY, |[rx, ry, rz]| {
+            Quat::from_euler_yxz_deg(rx, ry, rz)
+        });
         let named = |fits: &dyn Fn(&str) -> bool| -> Vec<u64> {
             handles
                 .iter()
