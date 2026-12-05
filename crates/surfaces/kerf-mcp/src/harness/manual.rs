@@ -89,15 +89,16 @@ Measures 3D clip contacts directly in scene geometry (units: frame heights, +Y d
     },
     Topic {
         name: "track",
-        summary: "Zero-model point tracking, planar corner pinning, object rotoscoping, and 3D camera solve.",
+        summary: "Zero-model point tracking, planar corner pinning, object rotoscoping, 3D camera solve, and GRIC `trackCamera`.",
         body: "\
-# `look(track={...}, from=..., to=...)`
+# `look(track={...}, from=..., to=...)` & `look(trackCamera={...})`
 
-Four zero-model visual trackers over `from`–`to`:
-1. **Point**: `{\"x\": 0.5, \"y\": 0.4, \"clip\": \"n1\"}` — follows a textured corner; with `clip`, returns a `set` script for x/y keyframes (`lostAt` if lost). Parent overlays to a `gen=null@1`.
-2. **Planar surface**: `{\"corners\": [[ul],[ur],[lr],[ll]], \"clip\": \"c2\"}` — tracks a flat screen/sign; returns animated corners, `outline` mask keyframes, and with `clip` a 3D surface placement script.
-3. **Deforming object roto**: `{\"inside\": [[x,y],...], \"outside\": [...], \"box\": [l,t,r,b], \"clip\": \"c1\"}` — returns animated mask `outline` (3rd value per corner = edge softness) or `script` (`mask c add object points=...`). For crowded scenes, prefer a segmentation model step (`generate model=<matte>`).
-4. **3D camera solve**: `{\"camera\": true, \"fov\": 40, \"clip\": \"cam1\"}` — solves moving camera through a static scene (hide moving overlays first); returns `gen=camera@1` `script`, reprojection `fit` (`error`, `worst`, `agreeing`; <1 px holds, >2 px slides), `fov`, `points`, `solved`/`reason`/`lensKnown`.",
+Five zero-model visual trackers:
+1. **Point**: `track: {\"x\": 0.5, \"y\": 0.4, \"clip\": \"n1\"}` — follows a textured corner; with `clip`, returns a `set` script for x/y keyframes (`lostAt` if lost). Parent overlays to a `gen=null@1`.
+2. **Planar surface**: `track: {\"corners\": [[ul],[ur],[lr],[ll]], \"clip\": \"c2\"}` — tracks a flat screen/sign; returns animated corners, `outline` mask keyframes, and with `clip` a 3D surface placement script.
+3. **Deforming object roto**: `track: {\"inside\": [[x,y],...], \"outside\": [...], \"box\": [l,t,r,b], \"clip\": \"c1\"}` — returns animated mask `outline` (3rd value per corner = edge softness) or `script` (`mask c add object points=...`). For crowded scenes, prefer a segmentation model step (`generate model=<matte>`).
+4. **3D camera solve**: `track: {\"camera\": true, \"fov\": 40, \"clip\": \"cam1\"}` — solves moving camera through a static scene (hide moving overlays first); returns `gen=camera@1` `script`, reprojection `fit` (`error`, `worst`, `agreeing`; <1 px holds, >2 px slides), `fov`, `points`, `solved`/`reason`/`lensKnown`.
+5. **GRIC SO(3)/SE(3) moving-camera tracker**: `look(trackCamera={...})` (`from`, `to`, `maxFrames`, `fov`, `excludeBox`, `track`, `clip`, `workWidth`, `backgroundOnly`, `splitCuts`) — strips existing 3D overlays by default on real footage, auto-splits cuts into per-shot `gen=camera@1` keyframes, and reports `regime`/`fovDeg`/`meanReprojPx`/`gricHomography`/`gricEssential`/`cutsDetected`/`cutTimesSecs`/`shots`.",
     },
     Topic {
         name: "mesh",
@@ -140,19 +141,21 @@ Aligns recordings of the same event by audio against the first media:
     },
     Topic {
         name: "proxy",
-        summary: "4D proxy-scene autoBlock, horizon, matte IoU/Chamfer, lift, fit/fitTrack, refs, trustOut.",
+        summary: "4D proxy-scene autoBlock, horizon, matte IoU/Chamfer, lift, fit/fitTrack, adjoint `fit`, refs, trustOut, and `.kpb` `bundle`.",
         body: "\
-# `look(proxy={...})`
+# `look(proxy={...})`, `look(fit={...})`, & `render(bundle={...})`
 
-Zero-model 4D proxy-scene verification, lifting, fitting, and reference selection:
-- `autoBlock`: one-shot video-to-3D sketching (`kind`: `car|human|box|room`, `inside`/`outside`/`box`, `from`/`to`, `groundY`, `smooth`, `knots`, `refine`, `addRoom`, `matteOut`, `trustOut`) — estimates horizon, tracks silhouette, lifts and fits a proxy in one call.
-- `horizon: true` (optional `at`, `focusDepth`): projective horizon / ground-plane estimation.
-- `matte` (+ optional `clips`): silhouette IoU & Chamfer score against a matte video.
-- `coverage: true`: probes novel-view 3D set coverage.
-- `lift`: projects tracked 2D foot/wheel contacts `(frame, u, v, heightShare)` onto `groundY` via projective Gauss-Newton smoothing → returns 3D `set` script.
-- `fit` (static clip id) / `fitTrack` (multi-knot spline, `knots: 2..6`) + `matte`: optimizes 3D pose against a matte video.
-- `refs` (`1..16`, optional `media`, `clips`): submodular K-frame selection anchored at Frame 0 maximizing 3D surface coverage.
-- `trustOut` + `matte`: writes epistemic conditioning trust video (`guide_trust`).",
+Zero-model 4D proxy-scene verification, lifting, fitting, reference selection, and G-buffer bundling:
+- `proxy.autoBlock`: one-shot video-to-3D sketching (`kind`: `car|human|box|room`, `inside`/`outside`/`box`, `from`/`to`, `groundY`, `smooth`, `knots`, `refine`, `addRoom`, `matteOut`, `trustOut`) — estimates horizon, tracks silhouette, lifts and fits a proxy in one call.
+- `proxy.horizon: true` (optional `at`, `focusDepth`): projective horizon / ground-plane estimation.
+- `proxy.matte` (+ optional `clips`): silhouette IoU & Chamfer score against a matte video.
+- `proxy.coverage: true`: probes novel-view 3D set coverage.
+- `proxy.lift`: projects tracked 2D foot/wheel contacts `(frame, u, v, heightShare)` onto `groundY` via projective Gauss-Newton smoothing → returns 3D `set` script.
+- `proxy.fit` (static clip id) / `proxy.fitTrack` (multi-knot spline, `knots: 2..6`) + `matte`: optimizes 3D pose against a matte video.
+- `look(fit={...})`: Reynolds-Transport 7-DoF rigid or 4D Euler-Lagrange trajectory adjoint fit (`clip`, `matte` or `box`+`inside`/`outside`, `at` or `from`/`to`/`keyframes:1..16`, `allowTiltRoll`, `iterations:5..160`).
+- `proxy.refs` (`1..16`, optional `media`, `clips`): submodular K-frame selection anchored at Frame 0 maximizing 3D surface coverage.
+- `proxy.trustOut` + `matte`: writes epistemic conditioning trust video (`guide_trust`).
+- `render(bundle={...})`: single-batch lossless `.kpb` G-buffer bundle (`out`, `passes`, `width`, `height`, `fps`, `frames`/`at`, `includeBg`, `cleanPlate`) — zero FFmpeg, 16-bit depth.",
     },
     Topic {
         name: "direct",
@@ -165,23 +168,6 @@ Physics & cinematography solvers returning ready-to-run `edit` scripts:
 - **SE(3) tracking camera**: `follow: \"<clip>\"` (+ optional `camera`, `offset: [x,y,z]`, `smoothing`, `fov`, `every`).
 - **Frame-0-anchored camera move**: `cameraPath: \"orbit\"|\"crane\"|\"whip\"` (+ optional `degrees`, `rise`, `focusDepth`, `camera`, `fov`, `every`).
 - **Multi-actor CBF avoidance**: `separate: [\"c1\", \"c2\", ...]` (+ optional `radius`, `margin`, `gamma`) → Control Barrier Function collision-free trajectories.",
-    },
-    Topic {
-        name: "synth",
-        summary: "Zero-model 3D/4D `parts` (primitives/SDF/rigs), `place`, `fit`, `bundle`, `trackCamera`, `preview`.",
-        body: "\
-# `synth` Tool Manual
-
-Kerf's built-in Rust 3D/4D geometry, adjoint fitting, tracking, `.kpb` G-buffer, and neural preview tool:
-- **`parts` → `.glb` + `edit` script**: each part supports `name`, `shape`, `pos:[x,y,z]`, `rot:[rx,ry,rz]` (deg), `scale:[sx,sy,sz]`, `color:\"#rrggbb\"`, `parent`, `contact:{on|against, side:\"+x\"|\"-x\"|\"+y\"|\"-y\"|\"+z\"|\"-z\", alignCenter?}`.
-  - Shapes: `box` (`size:[w,h,d]`, `bevel?`), `sphere` (`radius?` or `size`, `segments?`), `cylinder` (`radius?` or `radiusTop`/`radiusBottom`, `height`), `capsule` (`radius`, `height`), `torus` (`majorRadius`, `minorRadius`), `extrude` (`points:[[x,y],...]`, `depth`), `lathe` (`profile:[[r,y],...]`, `segments?`), `loft` (`sections:[{pos, radius?, points?}]`, `capped?`), `heightfield` (`width`, `length`, `terrain:\"hills\"|\"ramp\"|\"stairs\"|\"valley\"`, `amplitude?`, `steps?`, `heights?`), `sdf` (`tree:{op:\"box|sphere|cylinder|capsule|torus|cone|union|smooth_union|subtract|smooth_subtract|intersect|smooth_intersect\", ...}`, `bounds`, `resolution?`), `mesh` (`vertices`, `indices`), `humanoid` (`height?`, `build?`, `preset?`, `pose?`, `keyframes?`), `skeleton` (`template:\"quadruped\"|\"arm\"`, `bones?`, `size?`, `build?`, `preset?`, `pose?`, `keyframes?`).
-  - Camera rests at `z=-1.3737` (`RESTING_FOV=40°`) looking toward `+Z` (`z=0` is the reference frame plane); `groundBase` shifts lowest vertex to `y=0`.
-  - `place`: `{box:[x0,y0,x1,y1], groundY?, rotateY?}` places the compiled mesh onto the ground plane projectively.
-  - Note: for complex procedural scenes with loops/math/PBR textures or 4D Worlds, prefer `python/kerf` SDK (`look(help=\"python\")`) when Python is available.
-- **`fit`**: Reynolds-Transport 7-DoF rigid or 4D Euler-Lagrange trajectory adjoint fit (`clip`, `matte` or `box`+`inside`/`outside`, `at` or `from`/`to`/`keyframes:1..16`, `allowTiltRoll`, `iterations:5..160`).
-- **`bundle`**: single-batch lossless `.kpb` G-buffer bundle (`out`, `passes`, `width`, `height`, `fps`, `frames`/`at`, `includeBg`, `cleanPlate`) — zero FFmpeg, 16-bit depth.
-- **`trackCamera`**: zero-model GRIC SO(3)/SE(3) moving-camera tracking → `gen=camera@1` keyframes (`from`, `to`, `maxFrames`, `fov`, `excludeBox`, `track`, `clip`, `workWidth`, `backgroundOnly`, `splitCuts`).
-- **`preview`** (`auto` permissions): sub-second `POST /v1/preview` neural lookdev (`prompt`, `model`, `still`, `at`, `seconds`, `decode:\"vae\"|\"surrogate\"`, `bgPreserve`, `cleanPlate`, `first`, `refs`, `seed`, `editLambda`, `regionLambdas`, `checkpointSteps`, `forkBranch`, `reentryStep`, `codeOnly`, `memoryBank`, `memoryWrite`, `memoryStrength`, `out`).",
     },
     Topic {
         name: "edit",
@@ -209,14 +195,15 @@ Kerf's built-in Rust 3D/4D geometry, adjoint fitting, tracking, `.kpb` G-buffer,
     },
     Topic {
         name: "steps",
-        summary: "Recipe steps, `make`, `toMake`, `models`, `cast`/`styles`/`brand`, and multi-part shots.",
+        summary: "Recipe steps, `make`, neural `preview`, `toMake`, `models`, `cast`/`styles`/`brand`, and multi-part shots.",
         body: "\
-# Generative Steps & `make` Workflow
+# Generative Steps, `make`, & Neural `preview` Workflow
 
 - `look()` with no arguments reports `unplaced` files, `toMake` media (steps unrun or stale inputs, with `cannot` blockers and `notes`), `cast`, `styles`, `brand` (colors/fonts/tone/words), and `models` (`size`, `rate`, max `seconds`, `reads`, `more`, `guide`).
 - Write steps directly under a media with `edit`: `media add` (at model's size & rate) + `step <media> add …`.
 - For shots longer than a model's `seconds`: split into parts with `render <seq> {d2.mp4} from=<s> seconds=<s>`, continue with `generate … guide={d2.mp4} first={a.mp4} from=<s> out={b.mp4}`, and join with `join {a.mp4} {b.mp4} {out} lap=1`.
-- Call `make(media=\"<id>\"[, why=\"...\", rolls=1..8, wait=true])` once the edit is accepted (fix any `toMake.cannot` first). In `ask` mode it presents a Make card (`asked`); in `auto` mode it runs (`making`) as a `job` to poll/wait/cancel. Remove scratch trial media with `media remove <id>` once inspected.",
+- Call `make(media=\"<id>\"[, why=\"...\", rolls=1..8, wait=true])` once the edit is accepted (fix any `toMake.cannot` first). In `ask` mode it presents a Make card (`asked`); in `auto` mode it runs (`making`) as a `job` to poll/wait/cancel. Remove scratch trial media with `media remove <id>` once inspected.
+- **Fast neural lookdev preview** (`auto` permissions): `make(preview={...}[, sequence=..., proposal=...])` runs synchronous `POST /v1/preview` (`prompt`, `model`, `still`, `at`, `seconds`, `decode:\"vae\"|\"surrogate\"`, `bgPreserve`, `cleanPlate`, `first`, `refs`, `seed`, `editLambda`, `regionLambdas`, `checkpointSteps`, `forkBranch`, `reentryStep`, `codeOnly`, `memoryBank`, `memoryWrite`, `memoryStrength`, `out`).",
     },
     Topic {
         name: "handoff",
@@ -235,8 +222,8 @@ Kerf's built-in Rust 3D/4D geometry, adjoint fitting, tracking, `.kpb` G-buffer,
         body: "\
 # `python/kerf` SDK Dual-Layer Authoring
 
-Use **built-in tools** (`look`, `edit`, `synth`, `render`, `make`) for timeline edits, deterministic inspection, Rust fitting/tracking/preview, and quick changes.
-Use **`python/kerf` SDK** (via `kerf run script.py`) for rich procedural 3D/4D scenes, loops/math, procedural PBR `.glb` (`Scene3D`), and 4D footage worlds (`World`):
+Use **built-in tools** (`look`, `edit`, `render`, `make`) for timeline edits, deterministic inspection, Rust fitting/tracking, `.kpb` bundles, neural preview, and quick changes.
+Use **`python/kerf` SDK** (via `kerf run script.py`) for procedural 3D `.glb` scenes (`Scene3D`), loops/math/PBR textures, and 4D footage world reconstruction (`World`):
 
 ```python
 from kerf import Project, Scene3D, Material, World

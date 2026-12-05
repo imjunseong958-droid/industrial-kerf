@@ -31,7 +31,7 @@ const TOOL_PREFIX: &str = "mcp__kerf__";
 /// across Claude Code versions so Kerf's tools are never blocked by permission
 /// mismatches.
 const ALLOWED_TOOLS: &str =
-    "mcp__kerf,mcp__kerf__*,mcp__kerf__look,mcp__kerf__edit,mcp__kerf__render,mcp__kerf__make,mcp__kerf__synth";
+    "mcp__kerf,mcp__kerf__*,mcp__kerf__look,mcp__kerf__edit,mcp__kerf__render,mcp__kerf__make";
 /// The most of Claude Code's error output kept for a failed turn.
 const MAX_STDERR_BYTES: usize = 4 * 1024;
 /// The context window assumed, in tokens, until a turn's result names the model's.

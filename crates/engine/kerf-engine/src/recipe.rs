@@ -785,16 +785,6 @@ pub fn plan_rolled(
                     ask.shown()
                 )
             }
-            Step::Synth { to, spec, params } => {
-                let src = spec
-                    .as_deref()
-                    .or_else(|| params.get("kind").map(String::as_str))
-                    .unwrap_or("inline JSON");
-                format!(
-                    "Kerf synthesizes procedural 3D asset ({src}) to {}",
-                    place.file_for(take, to).display()
-                )
-            }
         })
         .collect::<Vec<_>>();
     Ok(Plan {
@@ -1296,17 +1286,6 @@ impl Making<'_> {
                     };
                     let command = join_command(&files, &to, *lap, lossless.as_ref());
                     self.supervised(command, "ffmpeg", &mut |_| {})?;
-                }
-                Step::Synth { to, spec, params } => {
-                    let target = self.file_for(to);
-                    on_line(&format!("synthesizing {}", target.display()));
-                    crate::analysis::synth::run_synth_step(
-                        spec.as_deref(),
-                        params,
-                        self.directory,
-                        &target,
-                        None,
-                    )?;
                 }
                 Step::Render { .. } if drawn[index] => {}
                 Step::Render {

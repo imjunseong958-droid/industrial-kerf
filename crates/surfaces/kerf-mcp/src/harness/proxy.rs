@@ -2,13 +2,14 @@
 //! Bilevel continuous pose/scale fitting (`fit_proxy_video`), submodular multi-view reference
 //! frame selection (`select_refs`), and epistemic precision trust video generation (`guide_trust`).
 
-use super::tools::ProxyInput;
+use super::tools::{AdjointFitInput, ProxyInput};
 use super::{program, program_position, resolve_project_source_path};
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
+use kerf_engine::analysis::adjoint_fit::{fit_clip_rigid_4d, ClipRigid4dSpec, VideoTargetSource};
 use kerf_engine::analysis::proxy::{
     auto_block_proxy, estimate_sequence_horizon, fit_proxy_track_video, fit_proxy_video,
     lift_ground_track, novel_coverage, select_refs, sequence_fps, silhouette_iou,
-    write_epistemic_trust_video, AutoBlockSpec, HorizonEstimate, SilhouetteReport,
+    write_epistemic_trust_video, AutoBlockSpec, HorizonEstimate, MaskScore, SilhouetteReport,
     TrackObservation,
 };
 use kerf_model::{Project, Time};
@@ -404,6 +405,132 @@ impl KerfMcpRouter {
             });
         }
 
+        Ok(out)
+    }
+
+    /// Handle `look(fit=...)`: Reynolds-Transport 7-DoF rigid or 4D Euler-Lagrange trajectory adjoint fit.
+    pub(super) fn look_fit(
+        &self,
+        project: &Project,
+        sequence: Option<&str>,
+        revision: u64,
+        proposal: Option<&str>,
+        fit: &AdjointFitInput,
+    ) -> Result<Value, McpError> {
+        let mut resolved = project.clone();
+        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
+        let seq = program(&resolved, sequence)?;
+        let seq_id = seq.id.as_str();
+
+        let matte_buf = fit
+            .matte
+            .as_deref()
+            .map(|m| resolve_matte_path(project, &self.dir, m))
+            .transpose()?;
+        let source = match (&matte_buf, fit.bbox) {
+            (Some(mp), _) => VideoTargetSource::Matte(mp.as_path()),
+            (None, Some(bbox)) => VideoTargetSource::DirectBox {
+                bbox,
+                inside: &fit.inside,
+                outside: &fit.outside,
+            },
+            (None, None) => {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`look.fit` requires either `matte` or direct raw-video `box: [x0, y0, x1, y1]`",
+                ));
+            }
+        };
+        let from = match fit.from.as_deref().or(fit.at.as_deref()) {
+            Some(text) => program_position(project, seq, text)?,
+            None => Time::ZERO,
+        };
+        let to = match fit.to.as_deref() {
+            Some(text) => program_position(project, seq, text)?,
+            None => from,
+        };
+        let keyframes = fit
+            .keyframes
+            .unwrap_or_else(|| if to > from { 5 } else { 1 });
+        let res = fit_clip_rigid_4d(
+            &resolved,
+            Some(seq_id),
+            &ClipRigid4dSpec {
+                clip_id: &fit.clip,
+                source,
+                from,
+                to,
+                keyframes,
+                allow_tilt_roll: fit.allow_tilt_roll.unwrap_or(true),
+                iterations: fit.iterations.unwrap_or(45),
+            },
+        )
+        .map_err(engine_error)?;
+
+        let r4 = |v: f64| (v * 10_000.0).round() / 10_000.0 + 0.0;
+        let r2 = |v: f64| (v * 100.0).round() / 100.0 + 0.0;
+        let mask_json = |s: &MaskScore| {
+            json!({
+                "iou": (s.iou * 10_000.0).round() / 10_000.0,
+                "precision": (s.precision * 10_000.0).round() / 10_000.0,
+                "recall": (s.recall * 10_000.0).round() / 10_000.0,
+                "chamfer": (s.chamfer * 10_000.0).round() / 10_000.0,
+                "centroidOff": (s.centroid_off * 10_000.0).round() / 10_000.0,
+            })
+        };
+        let first_kf = &res.keyframes[0];
+        let kfs_json: Vec<Value> = res
+            .keyframes
+            .iter()
+            .map(|k| {
+                json!({
+                    "atSecs": r4(k.at_secs),
+                    "before": mask_json(&k.before),
+                    "after": mask_json(&k.after),
+                    "pose": {
+                        "x": r4(k.pose.x),
+                        "y": r4(k.pose.y),
+                        "z": r4(k.pose.z),
+                        "scale": r4(k.pose.scale),
+                        "rotateX": r2(k.pose.rotate_x),
+                        "rotateY": r2(k.pose.rotate_y),
+                        "rotation": r2(k.pose.rotation),
+                    },
+                })
+            })
+            .collect();
+
+        let mut out = json!({
+            "sequence": seq_id,
+            "revision": revision,
+            "fit": {
+                "clip": fit.clip,
+                "before": mask_json(&first_kf.before),
+                "after": mask_json(&first_kf.after),
+                "meanBeforeIou": r4(res.mean_before_iou),
+                "meanAfterIou": r4(res.mean_after_iou),
+                "meanAfterChamfer": r4(res.mean_after_chamfer),
+                "motionCarved": res.motion_carved,
+                "homographyStabilized": res.homography_stabilized,
+                "interiorFlowActive": res.interior_flow_active,
+                "recoveries": res.recoveries,
+                "pose": {
+                    "x": r4(first_kf.pose.x),
+                    "y": r4(first_kf.pose.y),
+                    "z": r4(first_kf.pose.z),
+                    "scale": r4(first_kf.pose.scale),
+                    "rotateX": r2(first_kf.pose.rotate_x),
+                    "rotateY": r2(first_kf.pose.rotate_y),
+                    "rotation": r2(first_kf.pose.rotation),
+                },
+                "keyframes": kfs_json,
+                "elapsedMs": res.elapsed_ms,
+                "script": res.script,
+            },
+        });
+        if let Some(id) = proposal {
+            out["proposal"] = json!(id);
+        }
         Ok(out)
     }
 }
