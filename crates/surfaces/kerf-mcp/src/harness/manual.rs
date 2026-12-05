@@ -218,12 +218,12 @@ Physics & cinematography solvers returning ready-to-run `edit` scripts:
     },
     Topic {
         name: "python",
-        summary: "Dual-layer authoring with `python/kerf` SDK (`Scene3D`, `Project`, `World`) & `stage_proposal()`.",
+        summary: "Python authoring with the `kerf` SDK (`Scene3D`, `Project`, `World`) through the `run` tool & `stage_proposal()`.",
         body: "\
-# `python/kerf` SDK Dual-Layer Authoring
+# Python authoring with the `kerf` SDK
 
-Use **built-in tools** (`look`, `edit`, `render`, `make`) for timeline edits, deterministic inspection, Rust fitting/tracking, `.kpb` bundles, neural preview, and quick changes.
-Use **`python/kerf` SDK** (via `kerf run script.py`) for procedural 3D `.glb` scenes (`Scene3D`), loops/math/PBR textures, and 4D footage world reconstruction (`World`):
+Use `look`, `edit`, `render`, `make` for timeline edits, deterministic inspection, Rust fitting/tracking, `.kpb` bundles, neural preview, and quick changes.
+Use the **`run` tool** with the `kerf` SDK for procedural 3D `.glb` scenes (`Scene3D`), loops/math/PBR textures, and 4D footage world reconstruction (`World`). Pass the source as `run(script=..., name=...)`: it is kept as `scripts/<name>.py` and run in the project folder (relative paths are the project's), and the result carries `stdout`/`stderr`, `exit`, and the files it `wrote`. Reuse `name` to revise a script; `run(file=\"scripts/<name>.py\")` runs one again. A script runs only in `auto` mode: otherwise the result is `asked`, the script is saved, and the user decides (they switch the chat to Auto, or run `kerf run scripts/<name>.py` in a terminal).
 
 ```python
 from kerf import Project, Scene3D, Material, World
@@ -243,7 +243,8 @@ receipt = proj.stage_proposal(author=\"python-sdk\")
 script = proj.to_edit_script(existing_doc=open(\"project.kerf\").read())
 ```
 
-- `Project.stage_proposal()` / `World.stage_proposal()` invokes `kerf edit --script - --propose`, compiling into canonical `.kerf` edit operations so untouched user tracks stay intact and changes appear as a reviewable proposal in the editor (`kerf proposals` / `kerf accept` / `kerf reject`).
+- `Project.stage_proposal()` / `World.stage_proposal()` compiles into canonical `.kerf` edit operations so untouched user tracks stay intact and the change appears as a reviewable proposal, exactly as one from `edit` does; `print()` the receipt to read it in the result.
+- `World.save()` writes the `world.json` that `look(world=true)` reads.
 - `Project.save()` writes a standalone `project.kerf` from scratch (for batch/headless creation when no daemon is active).",
     },
 ];

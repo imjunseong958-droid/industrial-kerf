@@ -1,7 +1,9 @@
 //! Kerf chat on the person's own Claude Code.
 //!
 //! Each turn runs the installed, unmodified `claude` CLI headless with this
-//! project's `kerf-mcp` as its only MCP server, passed on the command line:
+//! project's `kerf-mcp` as its only MCP server, passed on the command line,
+//! and with the tools of its own that the chat's permission mode lets it use
+//! ([`native_tools`]):
 //! nothing is written to Claude Code's own configuration, so the server is
 //! there only for the turns Kerf starts. Claude Code signs in through its own
 //! flow and Kerf never sees the account's credentials; the usage counts
@@ -30,8 +32,26 @@ const TOOL_PREFIX: &str = "mcp__kerf__";
 /// Explicit tool allowlist covering prefix, wildcard, and qualified MCP names
 /// across Claude Code versions so Kerf's tools are never blocked by permission
 /// mismatches.
-const ALLOWED_TOOLS: &str =
-    "mcp__kerf,mcp__kerf__*,mcp__kerf__look,mcp__kerf__edit,mcp__kerf__render,mcp__kerf__make";
+const KERF_TOOLS: &str = "mcp__kerf,mcp__kerf__*,mcp__kerf__look,mcp__kerf__edit,\
+                          mcp__kerf__render,mcp__kerf__make,mcp__kerf__run";
+/// Claude Code's own tools that only read: the project's files and the web. Every mode
+/// has them, as every mode has `look`.
+const READING_TOOLS: &str = "Read,Glob,Grep,WebSearch,WebFetch";
+/// Its tools that write files, for the modes in which an agent's edits are accepted.
+const WRITING_TOOLS: &str = "Write,Edit";
+/// Its shell, for the mode in which an agent acts on its own.
+const SHELL_TOOLS: &str = "Bash";
+
+/// Claude Code's own tools a turn in `mode` has. A turn runs headless, with nobody to
+/// answer a permission prompt, so a tool is either on and allowed or not there at all:
+/// what a mode does not let through is left out rather than asked for.
+fn native_tools(mode: Mode) -> String {
+    match mode {
+        Mode::Ask => READING_TOOLS.to_owned(),
+        Mode::AcceptEdits => format!("{READING_TOOLS},{WRITING_TOOLS}"),
+        Mode::Auto => format!("{READING_TOOLS},{WRITING_TOOLS},{SHELL_TOOLS}"),
+    }
+}
 /// The most of Claude Code's error output kept for a failed turn.
 const MAX_STDERR_BYTES: usize = 4 * 1024;
 /// The context window assumed, in tokens, until a turn's result names the model's.
@@ -42,8 +62,11 @@ const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
 const EDITOR_GUIDE: &str = "You are Kerf's chat, working in the person's open Kerf \
 editor through the kerf tools. Edits you stage are proposals: the timeline shows them \
 as they grow and the person accepts or rejects them in Kerf. Build a longer edit in \
-steps: stage the first part with `edit`, check it, then extend the proposal. Keep \
-replies short: say what you changed and where.";
+steps: stage the first part with `edit`, check it, then extend the proposal. Author 3D \
+and 4D worlds as Python with the kerf `run` tool. Your own tools are there as the \
+chat's mode allows: reading files and the web always, writing files once edits are \
+accepted, the shell in Auto; one that is missing is the person's to turn on beside the \
+composer. Keep replies short: say what you changed and where.";
 
 pub(crate) struct ClaudeCodeSession {
     claude: PathBuf,
@@ -113,18 +136,32 @@ impl ClaudeCodeSession {
         self.permissions = mode;
     }
 
+    /// The mode the next turn runs in: the one chosen beside the composer, or the
+    /// person's file's. A file that does not read lets nothing more through.
+    fn mode(&self) -> Mode {
+        self.permissions.unwrap_or_else(|| {
+            kerf_mcp::permissions::Permissions::load()
+                .map(|permissions| permissions.mode)
+                .unwrap_or_default()
+        })
+    }
+
     fn command(&self) -> Command {
+        let mode = self.mode();
         let mut command = Command::new(&self.claude);
         command
             .current_dir(&self.directory)
             .args(arguments(
-                &mcp_config(&self.server, &self.directory, &self.kerfd, self.permissions),
+                // The server is told the mode the turn's own tools were chosen by, so
+                // the two agree for the whole turn whatever becomes of the file.
+                &mcp_config(&self.server, &self.directory, &self.kerfd, Some(mode)),
+                mode,
                 self.model.as_deref(),
                 self.session.as_deref(),
             ))
-            // Keep Kerf's 5 MCP tools eagerly loaded even when external MCP servers
-            // push past Claude Code's tool-search threshold, since built-in
-            // ToolSearch is disabled by `--tools ""`.
+            // Keep Kerf's MCP tools eagerly loaded even when external MCP servers
+            // push past Claude Code's tool-search threshold: its ToolSearch is not
+            // among the tools `--tools` leaves it.
             .env("ENABLE_TOOL_SEARCH", "false")
             // The account Claude Code is signed in to pays for the turn, not
             // a key that happens to be in Kerf's environment.
@@ -353,7 +390,14 @@ fn write_user_message(stdin: &mut ChildStdin, text: &str) -> std::io::Result<()>
 }
 
 /// Claude Code's command line for one turn.
-fn arguments(mcp_config: &str, model: Option<&str>, session: Option<&str>) -> Vec<String> {
+fn arguments(
+    mcp_config: &str,
+    mode: Mode,
+    model: Option<&str>,
+    session: Option<&str>,
+) -> Vec<String> {
+    let native = native_tools(mode);
+    let allowed = format!("{KERF_TOOLS},{native}");
     let mut arguments: Vec<String> = [
         "--print",
         "--input-format",
@@ -365,12 +409,12 @@ fn arguments(mcp_config: &str, model: Option<&str>, session: Option<&str>) -> Ve
         "--mcp-config",
         mcp_config,
         "--strict-mcp-config",
-        // None of Claude Code's own tools: no shell, no file edits; the
-        // project changes only through Kerf's proposals.
+        // Of Claude Code's own tools, those the mode lets through, and no
+        // others: each is allowed outright, as no one is there to be asked.
         "--tools",
-        "",
+        &native,
         "--allowedTools",
-        ALLOWED_TOOLS,
+        &allowed,
         "--append-system-prompt",
         EDITOR_GUIDE,
     ]
@@ -643,7 +687,8 @@ fn each_value_said<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
 struct Stream {
     session: Option<String>,
     /// Tool names by call id, for the results that name only the id.
-    tools: HashMap<String, String>,
+    /// With whether the tool is Kerf's: only its results are read for what Kerf says.
+    tools: HashMap<String, (String, bool)>,
     done: Option<String>,
     failure: Option<String>,
     /// The tokens the latest request read, and the window they are out of.
@@ -709,8 +754,9 @@ impl Stream {
                     let Block::ToolUse { id, name, input } = block else {
                         continue;
                     };
+                    let kerfs = name.starts_with(TOOL_PREFIX);
                     let name = tool_name(&name);
-                    self.tools.insert(id.clone(), name.clone());
+                    self.tools.insert(id.clone(), (name.clone(), kerfs));
                     emit(AgentEvent::ToolCallStarted {
                         id,
                         name,
@@ -728,13 +774,20 @@ impl Stream {
                     else {
                         continue;
                     };
-                    let name = self.tools.get(&id).cloned().unwrap_or_default();
+                    let (name, kerfs) = self.tools.get(&id).cloned().unwrap_or_default();
                     let ok = !is_error;
+                    // What a file or a page says is not Kerf's answer, though it may
+                    // read as one.
+                    let summary = if kerfs {
+                        result_summary(&content, ok)
+                    } else {
+                        ToolResultSummary::default()
+                    };
                     emit(AgentEvent::ToolCallFinished {
                         id,
                         name,
                         ok,
-                        summary: Box::new(result_summary(&content, ok)),
+                        summary: Box::new(summary),
                     });
                 }
             }
@@ -948,19 +1001,42 @@ mod tests {
     }
 
     #[test]
-    fn the_command_line_carries_only_kerfs_server_and_no_built_in_tools() {
-        let arguments = arguments("{}", Some("opus"), Some("s1"));
+    fn the_command_line_carries_only_kerfs_server_and_the_modes_own_tools() {
+        let arguments = arguments("{}", Mode::Ask, Some("opus"), Some("s1"));
         let after = |flag: &str| {
             let index = arguments.iter().position(|value| value == flag).unwrap();
             arguments[index + 1].clone()
         };
         assert!(arguments.contains(&"--strict-mcp-config".to_owned()));
         assert_eq!(after("--input-format"), "stream-json");
-        assert_eq!(after("--tools"), "");
-        assert_eq!(after("--allowedTools"), ALLOWED_TOOLS);
+        // Asking first: Kerf's tools, and what only reads, the web included.
+        assert_eq!(after("--tools"), "Read,Glob,Grep,WebSearch,WebFetch");
+        assert_eq!(
+            after("--allowedTools"),
+            format!("{KERF_TOOLS},Read,Glob,Grep,WebSearch,WebFetch")
+        );
+        assert!(after("--allowedTools").contains("mcp__kerf__run"));
+        // Each mode adds to the one before, and only Auto has a shell.
+        let tools = |mode| {
+            let arguments = super::arguments("{}", mode, None, None);
+            let index = arguments
+                .iter()
+                .position(|value| value == "--tools")
+                .unwrap();
+            assert!(arguments[index + 3].ends_with(&arguments[index + 1]));
+            arguments[index + 1].clone()
+        };
+        assert_eq!(
+            tools(Mode::AcceptEdits),
+            "Read,Glob,Grep,WebSearch,WebFetch,Write,Edit"
+        );
+        assert_eq!(
+            tools(Mode::Auto),
+            "Read,Glob,Grep,WebSearch,WebFetch,Write,Edit,Bash"
+        );
         assert_eq!(after("--model"), "opus");
         assert_eq!(after("--resume"), "s1");
-        let fresh = super::arguments("{}", None, None);
+        let fresh = super::arguments("{}", Mode::Ask, None, None);
         assert!(!fresh.contains(&"--resume".to_owned()) && !fresh.contains(&"--model".to_owned()));
     }
 

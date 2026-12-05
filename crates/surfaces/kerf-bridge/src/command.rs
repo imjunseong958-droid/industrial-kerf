@@ -40,8 +40,8 @@ pub struct AgentSettings {
 pub enum ChatProvider {
     Anthropic,
     Openai,
-    /// The installed Claude Code, signed in on its own, with this project's kerf-mcp as
-    /// its only tools; it needs no key.
+    /// The installed Claude Code, signed in on its own, with this project's kerf-mcp and
+    /// the tools of its own the chat's mode allows; it needs no key.
     ClaudeCode,
 }
 

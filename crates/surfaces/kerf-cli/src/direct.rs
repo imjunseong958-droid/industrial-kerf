@@ -1082,78 +1082,6 @@ fn build_compact_world_sheet(doc: &Value) -> Value {
     })
 }
 
-fn find_python_sdk_dir() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("KERF_PYTHON_SDK") {
-        let p = PathBuf::from(explicit);
-        if p.join("kerf").is_dir() {
-            return Some(kerf_paths::canonicalize(&p).unwrap_or(p));
-        }
-    }
-    if let Some(root) = crate::checkout() {
-        let p = root.join("python");
-        if p.join("kerf").is_dir() {
-            return Some(kerf_paths::canonicalize(&p).unwrap_or(p));
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors().skip(1).take(4) {
-            let p = anc.join("python");
-            if p.join("kerf").is_dir() {
-                return Some(kerf_paths::canonicalize(&p).unwrap_or(p));
-            }
-        }
-    }
-    let cwd = PathBuf::from("python");
-    cwd.join("kerf")
-        .is_dir()
-        .then(|| kerf_paths::canonicalize(&cwd).unwrap_or(cwd))
-}
-
-fn venv_python(venv_root: &Path) -> Option<PathBuf> {
-    for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
-        let cand = venv_root.join(rel);
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
-}
-
-fn find_python_exe(override_bin: Option<&Path>) -> PathBuf {
-    if let Some(p) = override_bin {
-        return p.to_path_buf();
-    }
-    if let Ok(p) = std::env::var("KERF_PYTHON")
-        && !p.trim().is_empty()
-    {
-        return PathBuf::from(p);
-    }
-    if let Ok(venv) = std::env::var("VIRTUAL_ENV")
-        && !venv.trim().is_empty()
-        && let Some(py) = venv_python(Path::new(&venv))
-    {
-        return py;
-    }
-    if let Some(root) = crate::checkout() {
-        for dir in [
-            root.join("venv"),
-            root.join(".venv"),
-            root.parent().map(|p| p.join("venv")).unwrap_or_default(),
-        ] {
-            if !dir.as_os_str().is_empty()
-                && let Some(py) = venv_python(&dir)
-            {
-                return py;
-            }
-        }
-    }
-    if cfg!(windows) {
-        PathBuf::from("python")
-    } else {
-        PathBuf::from("python3")
-    }
-}
-
 pub(crate) fn run_python(
     args: &RunArgs,
     requested_dir: Option<&Path>,
@@ -1162,42 +1090,20 @@ pub(crate) fn run_python(
     if !args.script.is_file() {
         bail!("python script not found: {}", args.script.display());
     }
-    let python = find_python_exe(args.python.as_deref());
-    // Guard relative script names starting with `-` so Python cannot parse them as interpreter flags.
-    let script_arg =
-        if args.script.is_relative() && args.script.to_str().is_some_and(|s| s.starts_with('-')) {
-            Path::new(".").join(&args.script)
-        } else {
-            args.script.clone()
-        };
-    let mut cmd = std::process::Command::new(&python);
-    cmd.arg(&script_arg).args(&args.args);
-
-    if let Some(sdk_dir) = find_python_sdk_dir() {
-        let mut paths = vec![sdk_dir];
-        if let Some(existing) = std::env::var_os("PYTHONPATH") {
-            paths.extend(std::env::split_paths(&existing).filter(|p| !p.as_os_str().is_empty()));
-        }
-        if let Ok(joined) = std::env::join_paths(paths) {
-            cmd.env("PYTHONPATH", joined);
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        cmd.env("KERF_BIN", exe);
-    }
-    if let Some(dir) = requested_dir {
-        cmd.env("KERF_PROJECT_DIR", dir);
-    }
-    if let Some(kerfd) = kerfd {
-        cmd.env("KERFD_BIN", kerfd);
-    }
+    let mut cmd = kerf_mcp::script::python_command(
+        &args.script,
+        &args.args,
+        args.python.as_deref(),
+        requested_dir,
+        kerfd,
+    );
     #[expect(
         clippy::disallowed_methods,
         reason = "`kerf run` executes the user's Python authoring script directly in the foreground terminal with inherited stdio and Ctrl-C"
     )]
     let status = cmd
         .status()
-        .map_err(|e| anyhow!("launching `{}`: {e}", python.display()))?;
+        .map_err(|e| anyhow!("launching `{}`: {e}", cmd.get_program().to_string_lossy()))?;
     if !status.success() {
         bail!("script `{}` exited with {status}", args.script.display());
     }

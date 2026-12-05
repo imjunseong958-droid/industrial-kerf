@@ -302,11 +302,11 @@ fn lists_the_tools_and_the_reference() {
         .into_iter()
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
-    assert_eq!(names, ["look", "edit", "render", "make"]);
+    assert_eq!(names, ["look", "edit", "render", "make", "run"]);
     let agent = router.agent_tools();
     assert_eq!(
         agent.keys().collect::<Vec<_>>(),
-        ["edit", "look", "make", "render"]
+        ["edit", "look", "make", "render", "run"]
     );
     let unknown = error(&router, "synth", json!({}));
     assert_eq!(unknown["code"], "UNKNOWN_TOOL");
@@ -8449,9 +8449,9 @@ fn look_world_reads_compact_matrix_sheet_and_keeps_tool_names_locked() {
     );
     let (dir, router) = open_test_doc(doc);
 
-    // Strict invariant: top-level MCP tool list stays locked to the 4 harness tools.
+    // Strict invariant: top-level MCP tool list stays locked to the 5 harness tools.
     let tool_names: Vec<String> = router.list_tools().into_iter().map(|t| t.name).collect();
-    assert_eq!(tool_names, vec!["look", "edit", "render", "make"]);
+    assert_eq!(tool_names, vec!["look", "edit", "render", "make", "run"]);
     let look_tool = router
         .list_tools()
         .into_iter()
@@ -8581,4 +8581,105 @@ fn look_track_camera_exposes_cross_shot_relocalization_fields() {
         Some(0),
         "{shot}"
     );
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test runs the programs it checks, and git or FFmpeg to set itself up, and waits on each"
+)]
+fn python_available() -> bool {
+    Command::new(kerf_mcp::script::python_exe(None))
+        .arg("--version")
+        .output()
+        .is_ok()
+}
+
+/// An agent with no shell of its own authors 3D by code: `run` keeps its Python script in the
+/// project and runs it with the `kerf` SDK, but only where the person lets an agent act on
+/// its own.
+#[test]
+fn run_keeps_a_python_script_and_runs_it_with_the_sdk_only_in_auto() {
+    use kerf_mcp::permissions::{Mode, Permissions};
+    if !python_available() {
+        eprintln!("skipping: no Python to run scripts with");
+        return;
+    }
+    let (dir, router) = open_test_doc(
+        "kerf 1\nproject name=\"Run\"\nsequence s1 rate=24 size=320x180\n  track V1 video\n    clip bg gen=solid@1 at=0f dur=24f\n",
+    );
+    let script = concat!(
+        "import os, sys\n",
+        "from kerf import Material, Scene3D\n",
+        "scene = Scene3D()\n",
+        "scene.box(size=(1.0, 0.5, 1.0), mat=Material(color=\"#d08040\", roughness=0.4))\n",
+        "scene.save(\"assets/prop.glb\")\n",
+        "assert os.path.isabs(os.environ[\"KERF_PROJECT_DIR\"])\n",
+        "print(\"built\", sys.argv[1])\n",
+    );
+    let call = json!({"script": script, "name": "prop", "args": ["crate"]});
+    let prop = dir.path().join("assets/prop.glb");
+
+    // Asking first: the script is kept for the person, and nothing has run.
+    let asked = ok(&router, "run", call.clone());
+    assert_eq!(asked["status"], "asked", "{asked}");
+    assert_eq!(asked["script"], "scripts/prop.py");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("scripts/prop.py")).unwrap(),
+        script
+    );
+    assert!(!prop.exists(), "a script ran without the person's say");
+
+    // On its own: it runs in the project folder with the SDK, and says what it made.
+    router.set_permissions(Some(Permissions {
+        mode: Mode::Auto,
+        ..Permissions::default()
+    }));
+    let ran = ok(&router, "run", call);
+    assert_eq!(ran["status"], "ran", "{ran}");
+    assert_eq!(ran["exit"], 0);
+    assert_eq!(ran["stdout"].as_str().unwrap().trim(), "built crate");
+    let wrote: Vec<&str> = ran["wrote"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(wrote.contains(&"assets/prop.glb"), "{ran}");
+    assert_eq!(&std::fs::read(&prop).unwrap()[..4], b"glTF");
+
+    // A script that fails says why, for the agent to mend it, and one kept earlier runs again.
+    let failed = ok(
+        &router,
+        "run",
+        json!({"script": "raise SystemExit('no such prop')"}),
+    );
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert!(failed["stderr"].as_str().unwrap().contains("no such prop"));
+    let again = ok(
+        &router,
+        "run",
+        json!({"file": "scripts/prop.py", "args": ["again"]}),
+    );
+    assert_eq!(again["stdout"].as_str().unwrap().trim(), "built again");
+
+    // A script is kept in the project, never where a link in it points.
+    #[cfg(unix)]
+    {
+        let elsewhere = TempDir::new().unwrap();
+        let target = elsewhere.path().join("planted.py");
+        std::os::unix::fs::symlink(&target, dir.path().join("scripts/linked.py")).unwrap();
+        let refused = error(
+            &router,
+            "run",
+            json!({"script": "print(1)", "name": "linked"}),
+        );
+        assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{refused}");
+        assert!(!target.exists());
+    }
+
+    // Only the project's own scripts are run.
+    for outside in ["../prop.py", "/tmp/prop.py"] {
+        let refused = error(&router, "run", json!({"file": outside}));
+        assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{refused}");
+    }
 }

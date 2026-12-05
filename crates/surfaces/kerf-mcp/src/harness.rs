@@ -1,4 +1,4 @@
-//! The agent harness on the kernel: `look`, `edit`, `render`, and `make`.
+//! The agent harness on the kernel: `look`, `edit`, `render`, `make`, and `run`.
 //!
 //! An agent works from two pieces of context: the annotated `.kerf` document
 //! and the language reference. It looks at media and frames, changes the
@@ -48,7 +48,7 @@ static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
 const MAX_INLINE_ARTIFACT_BYTES: usize = 8 * 1024 * 1024;
 
 /// The tools every agent and MCP client uses.
-pub const TOOL_NAMES: &[&str] = &["look", "edit", "render", "make"];
+pub const TOOL_NAMES: &[&str] = &["look", "edit", "render", "make", "run"];
 
 /// As many frames as one tool result carries to a model.
 const MAX_LOOK_FRAMES: usize = kerf_agent::MAX_TOOL_RESULT_IMAGES;
