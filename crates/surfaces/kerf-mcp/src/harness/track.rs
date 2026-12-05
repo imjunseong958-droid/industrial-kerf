@@ -317,11 +317,19 @@ impl KerfMcpRouter {
             .as_deref()
             .map(|raw| program_position(&resolved, seq, raw))
             .transpose()?;
+        let reserved_ids: Vec<String> = resolved
+            .ids()
+            .map(|id| id.as_str().to_owned())
+            .chain(resolved.retired.iter().map(|id| id.as_str().to_owned()))
+            .collect();
         let mut spec = CameraTrackSpec {
             from,
             to,
             fov: tc.fov,
             exclude_bbox: tc.exclude_box,
+            split_cuts: tc.split_cuts.unwrap_or(true),
+            project_dir: Some(self.dir.clone()),
+            reserved_ids,
             ..CameraTrackSpec::default()
         };
         if let Some(m) = tc.max_frames {
@@ -369,22 +377,44 @@ impl KerfMcpRouter {
             track_sequence_camera(&track_project, Some(seq_id), &spec).map_err(engine_error)?;
         let r4 = |v: f64| (v * 10_000.0).round() / 10_000.0 + 0.0;
         let r2 = |v: f64| (v * 100.0).round() / 100.0 + 0.0;
-        let kfs: Vec<Value> = res
-            .keyframes
+        let fmt_kfs = |kfs: &[kerf_engine::analysis::camera_track::CameraKeyframe]| -> Vec<Value> {
+            kfs.iter()
+                .map(|k| {
+                    json!({
+                        "atSecs": r4(k.at_secs),
+                        "x": r4(k.x),
+                        "y": r4(k.y),
+                        "z": r4(k.z),
+                        "pan": r2(k.pan),
+                        "tilt": r2(k.tilt),
+                        "roll": r2(k.roll),
+                        "fov": r2(k.fov),
+                    })
+                })
+                .collect()
+        };
+        let kfs = fmt_kfs(&res.keyframes);
+        let shots_json: Vec<Value> = res
+            .shots
             .iter()
-            .map(|k| {
+            .map(|s| {
                 json!({
-                    "atSecs": r4(k.at_secs),
-                    "x": r4(k.x),
-                    "y": r4(k.y),
-                    "z": r4(k.z),
-                    "pan": r2(k.pan),
-                    "tilt": r2(k.tilt),
-                    "roll": r2(k.roll),
-                    "fov": r2(k.fov),
+                    "index": s.index,
+                    "clipId": s.clip_id,
+                    "startSecs": r4(s.start_secs),
+                    "endSecs": r4(s.end_secs),
+                    "regime": s.regime,
+                    "fovDeg": r2(s.fov_deg),
+                    "keyframes": fmt_kfs(&s.keyframes),
+                    "trackedPoints": s.tracked_points,
+                    "inlierPoints": s.inlier_points,
+                    "meanReprojPx": r4(s.mean_reproj_px),
+                    "gricHomography": r2(s.gric_homography),
+                    "gricEssential": r2(s.gric_essential),
                 })
             })
             .collect();
+        let cut_times: Vec<f64> = res.cut_times_secs.iter().map(|&t| r4(t)).collect();
         let mut out = json!({
             "sequence": seq_id,
             "revision": revision,
@@ -399,6 +429,8 @@ impl KerfMcpRouter {
                 "gricHomography": r2(res.gric_homography),
                 "gricEssential": r2(res.gric_essential),
                 "cutsDetected": res.cuts_detected,
+                "cutTimesSecs": cut_times,
+                "shots": shots_json,
                 "elapsedMs": res.elapsed_ms,
                 "script": res.script,
             },

@@ -703,7 +703,7 @@ pub(crate) struct TrackCameraInput {
     pub(crate) from: Option<String>,
     pub(crate) to: Option<String>,
     #[serde(rename = "maxFrames")]
-    #[schemars(range(min = 3, max = 64))]
+    #[schemars(range(min = 3, max = 240))]
     pub(crate) max_frames: Option<usize>,
     pub(crate) fov: Option<f64>,
     #[serde(rename = "excludeBox")]
@@ -715,6 +715,8 @@ pub(crate) struct TrackCameraInput {
     pub(crate) work_width: Option<u32>,
     #[serde(rename = "backgroundOnly")]
     pub(crate) background_only: Option<bool>,
+    #[serde(rename = "splitCuts")]
+    pub(crate) split_cuts: Option<bool>,
 }
 
 // Synchronous low-latency neural preview (`POST /v1/preview`, requires `auto` permissions).

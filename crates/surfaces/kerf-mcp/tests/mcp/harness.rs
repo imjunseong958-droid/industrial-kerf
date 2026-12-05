@@ -7623,6 +7623,199 @@ fn look_track_camera_strips_3d_overlays_by_default_on_real_footage() {
         (last_pan - 12.0).abs() < 2.0,
         "expected ~12 deg pan from stripped background footage, got {last_pan} ({tc})"
     );
+    assert_eq!(tc["shots"].as_array().map(Vec::len), Some(1), "{tc}");
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test runs the programs it checks, and git or FFmpeg to set itself up, and waits on each"
+)]
+fn look_track_camera_splits_multishot_real_footage_with_and_without_media_index() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg is not installed");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    // Build a 2-shot single-file MP4 (48 frames = 2.0s @ 24fps):
+    //   Shot 1 (0..24f): cool blue room panning +11 deg
+    //   Shot 2 (24..48f): warm amber room panning -11 deg
+    // Notice `maxFrames = 10` is far smaller than 48 frames so cut-first discovery must localize
+    // the cut around 1.0s before allocating per-shot frame budgets.
+    let make_shot_mp4 = |name: &str, bg: &str, pan_to: f64, palette: [&str; 6]| -> PathBuf {
+        let mut doc = format!(
+            "kerf 1\nproject name=\"{name}\"\nsequence s1 rate=24 size=320x180 audio=48000\n  track V_bg video\n    clip bg gen=solid@1 at=0f dur=24f\n      set color={bg}\n"
+        );
+        let coords: [(f64, f64, f64); 10] = [
+            (-0.80, -0.34, 2.2),
+            (-0.20, -0.30, 2.5),
+            (0.45, -0.35, 2.1),
+            (0.90, -0.25, 2.6),
+            (-0.75, 0.25, 2.4),
+            (-0.15, 0.30, 2.0),
+            (0.50, 0.28, 2.7),
+            (0.95, 0.20, 2.3),
+            (-0.45, 0.02, 2.9),
+            (0.25, -0.02, 2.2),
+        ];
+        for (i, (x, y, z)) in coords.iter().enumerate() {
+            let col = palette[i % palette.len()];
+            doc.push_str(&format!(
+                "  track V{i} video\n    clip p{i} gen=mesh@1 at=0f dur=24f\n      set kind=box width=0.20 height=0.20 length=0.20 x={x} y={y} z={z} color={col} rotate_y={}\n",
+                (i as i32 * 37) % 90
+            ));
+        }
+        doc.push_str(&format!(
+            "  track V_cam video\n    clip c_gt gen=camera@1 at=0f dur=24f\n      set fov=40 x=0 y=0 z=0 pan={{0f:0 23f:{pan_to}}} tilt=0 roll=0\n"
+        ));
+        let proj = kerf_lang::parse_document(&doc, kerf_model::Catalog::builtin())
+            .unwrap()
+            .project;
+        let out = dir.path().join(format!("{name}.mp4"));
+        kerf_engine::render::still::write_guide_mp4(
+            &proj,
+            Some("s1"),
+            kerf_compose::Pass::Picture,
+            (320, 180),
+            24,
+            24,
+            &out,
+        )
+        .expect("render shot mp4");
+        out
+    };
+
+    let s1_mp4 = make_shot_mp4(
+        "shot1",
+        "#122640",
+        11.0,
+        [
+            "#e05544", "#44cc77", "#eeaa33", "#5588ee", "#dd55bb", "#44ddee",
+        ],
+    );
+    let s2_mp4 = make_shot_mp4(
+        "shot2",
+        "#dcd0b8",
+        -11.0,
+        [
+            "#882820", "#1e5838", "#203878", "#782868", "#884810", "#184858",
+        ],
+    );
+    let combined_mp4 = dir.path().join("edit.mp4");
+    let concat = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .arg("-i")
+        .arg(&s1_mp4)
+        .arg("-i")
+        .arg(&s2_mp4)
+        .args([
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&combined_mp4)
+        .status()
+        .expect("ffmpeg concat");
+    assert!(concat.success());
+
+    let proj_doc = "kerf 1\nproject name=\"MultiShotReal\"\nmedia m_edit path=\"edit.mp4\" rate=24 dur=48f video=320x180\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip plate media=m_edit src=0f at=0f dur=48f\n";
+    std::fs::write(dir.path().join("project.kerf"), proj_doc).unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+
+    // A. Without pre-cached MediaIndex: visual scan + binary-search localization finds the cut at ~1.0s.
+    let res_vis = ok(
+        &router,
+        "look",
+        json!({"trackCamera": {"maxFrames": 10, "fov": 40.0}}),
+    );
+    let tc_vis = &res_vis["trackCamera"];
+    let shots_vis = tc_vis["shots"].as_array().expect("shots array");
+    assert_eq!(
+        shots_vis.len(),
+        2,
+        "expected 2 shots without cache: {tc_vis}"
+    );
+    assert_eq!(tc_vis["cutsDetected"], 1, "{tc_vis}");
+    let cut_s = tc_vis["cutTimesSecs"][0].as_f64().unwrap();
+    assert!(
+        (cut_s - 1.0).abs() <= 0.1,
+        "expected cut near 1.0s, got {cut_s} ({tc_vis})"
+    );
+    let p0 = shots_vis[0]["keyframes"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["pan"]
+        .as_f64()
+        .unwrap();
+    let p1 = shots_vis[1]["keyframes"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["pan"]
+        .as_f64()
+        .unwrap();
+    assert!((p0 - 11.0).abs() < 3.0, "shot 0 pan={p0} ({tc_vis})");
+    assert!((p1 + 11.0).abs() < 3.0, "shot 1 pan={p1} ({tc_vis})");
+
+    // Verify emitted multi-shot script parses & applies cleanly to the real project.
+    let script = tc_vis["script"].as_str().unwrap();
+    let base_proj = kerf_lang::parse_document(proj_doc, kerf_model::Catalog::builtin())
+        .unwrap()
+        .project;
+    let applied = kerf_lang::apply_script(&base_proj, kerf_model::Catalog::builtin(), script)
+        .expect("multishot MCP script applies cleanly")
+        .project;
+    let cams: Vec<_> = applied.sequences[0]
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .filter(
+            |c| matches!(&c.content, kerf_model::Content::Generator { fx, .. } if fx == "camera"),
+        )
+        .collect();
+    assert_eq!(cams.len(), 2, "{script}");
+
+    // B. Now populate MediaIndex cache and re-run: cached `MediaIndex::cuts` fast path matches cleanly.
+    let cache = kerf_engine::media::derivatives::DerivativeCache::new(dir.path());
+    let index = kerf_engine::media_index(
+        &combined_mp4,
+        &cache,
+        &kerf_engine::CancellationToken::new(),
+    )
+    .expect("index combined mp4");
+    assert!(!index.cuts.is_empty(), "media_index should find the 1s cut");
+    let res_idx = ok(
+        &router,
+        "look",
+        json!({"trackCamera": {"maxFrames": 10, "fov": 40.0}}),
+    );
+    let tc_idx = &res_idx["trackCamera"];
+    assert_eq!(
+        tc_idx["shots"].as_array().map(Vec::len),
+        Some(2),
+        "cached MediaIndex path must produce 2 shots: {tc_idx}"
+    );
+
+    // C. Opting out via `splitCuts: false` keeps legacy single-shot output.
+    let res_single = ok(
+        &router,
+        "look",
+        json!({"trackCamera": {"maxFrames": 10, "fov": 40.0, "splitCuts": false}}),
+    );
+    assert_eq!(
+        res_single["trackCamera"]["shots"].as_array().map(Vec::len),
+        Some(1),
+        "{res_single}"
+    );
 }
 
 #[test]

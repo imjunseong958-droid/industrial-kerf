@@ -795,6 +795,8 @@ fn track_camera_bridge_wire_round_trip_and_plan() {
         fov_deg: Some(40.0),
         keyframes: Some(10),
         mean_reproj_px: Some(0.21),
+        shots: Some(1),
+        cuts_detected: Some(0),
         elapsed_ms: Some(180.0),
         message: None,
     });

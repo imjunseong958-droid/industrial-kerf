@@ -98,7 +98,7 @@ Five zero-model visual trackers:
 2. **Planar surface**: `track: {\"corners\": [[ul],[ur],[lr],[ll]], \"clip\": \"c2\"}` — tracks a flat screen/sign; returns animated corners, `outline` mask keyframes, and with `clip` a 3D surface placement script.
 3. **Deforming object roto**: `track: {\"inside\": [[x,y],...], \"outside\": [...], \"box\": [l,t,r,b], \"clip\": \"c1\"}` — returns animated mask `outline` (3rd value per corner = edge softness) or `script` (`mask c add object points=...`). For crowded scenes, prefer a segmentation model step (`generate model=<matte>`).
 4. **3D camera solve**: `track: {\"camera\": true, \"fov\": 40, \"clip\": \"cam1\"}` — solves moving camera through a static scene (hide moving overlays first); returns `gen=camera@1` `script`, reprojection `fit` (`error`, `worst`, `agreeing`; <1 px holds, >2 px slides), `fov`, `points`, `solved`/`reason`/`lensKnown`.
-5. **GRIC SO(3)/SE(3) moving-camera tracker**: `look(trackCamera={...})` (`from`, `to`, `maxFrames`, `fov`, `excludeBox`, `track`, `clip`, `workWidth`, `backgroundOnly`) — strips existing 3D overlays by default on real footage and emits `gen=camera@1` keyframes plus `regime`/`fovDeg`/`meanReprojPx`/`gricHomography`/`gricEssential`.",
+5. **GRIC SO(3)/SE(3) moving-camera tracker**: `look(trackCamera={...})` (`from`, `to`, `maxFrames`, `fov`, `excludeBox`, `track`, `clip`, `workWidth`, `backgroundOnly`, `splitCuts`) — strips existing 3D overlays by default on real footage, auto-splits cuts into per-shot `gen=camera@1` keyframes, and reports `regime`/`fovDeg`/`meanReprojPx`/`gricHomography`/`gricEssential`/`cutsDetected`/`cutTimesSecs`/`shots`.",
     },
     Topic {
         name: "mesh",
