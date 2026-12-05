@@ -78,8 +78,9 @@ impl KerfMcpRouter {
         let invalid = |why: ShotError| self.no_shot(media, why);
         let guide = kerf_shots::takes::guide(project, media).map_err(invalid)?;
         let takes = kerf_shots::takes::takes(project, &self.dir, media).map_err(invalid)?;
+        let catalog = self.catalog();
         let mut resolved = project.clone();
-        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
         let readings: Vec<kerf_shots::takes::Reading> = takes
             .iter()
             .map(|take| kerf_shots::takes::read(&resolved, &self.dir, media, take, &guide))
@@ -168,10 +169,12 @@ impl KerfMcpRouter {
                 ),
             )
         })?;
+        let catalog = self.catalog();
         let mut resolved = project.clone();
-        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
-        let followed = kerf_engine::analysis::follows::follows(
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
+        let followed = kerf_engine::analysis::follows::follows_with_catalog(
             &resolved,
+            &catalog,
             Some(sequence.id.as_str()),
             &resolve_project_source_path(&self.dir, &media.path),
             media.rate.fps().round().max(1.0) as u32,
@@ -300,10 +303,12 @@ impl KerfMcpRouter {
                 ),
             )
         })?;
+        let catalog = self.catalog();
         let mut resolved = project.clone();
-        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
-        let placed = kerf_engine::analysis::placed::placed(
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
+        let placed = kerf_engine::analysis::placed::placed_with_catalog(
             &resolved,
+            &catalog,
             Some(sequence.id.as_str()),
             &input.clip,
             &resolve_project_source_path(&self.dir, &media.path),

@@ -186,6 +186,8 @@ struct Shared {
     /// The project directory, which relative media paths are resolved
     /// against.
     directory: PathBuf,
+    /// Project-scoped catalog holding built-ins plus this project's `.kerflook`s.
+    catalog: kerf_model::ProjectCatalog,
     /// The project as edited, its media paths resolved.
     model: Mutex<Option<Project>>,
     /// The sequence selected in the editor (`None` means the project's first sequence).
@@ -228,6 +230,10 @@ impl Shared {
             .lock()
             .ok()
             .and_then(|seq| seq.clone())
+    }
+
+    pub(crate) fn catalog(&self) -> Arc<kerf_model::Catalog> {
+        self.catalog.current()
     }
 }
 
@@ -382,7 +388,8 @@ impl Bridge {
         let binary = kerfd_binary.to_path_buf();
         // The project's own looks, for its previews; kerfd reports any that do
         // not read.
-        let _ = kerf_model::look::install_project_looks(&directory);
+        let catalog = kerf_model::ProjectCatalog::new(&directory);
+        let _ = catalog.reload();
         kerf_engine::render::still::install_project_fonts(&directory);
         let (commands, rx) = mpsc::sync_channel(32);
         let (media, media_rx) = mpsc::sync_channel(32);
@@ -394,6 +401,7 @@ impl Bridge {
             closed: AtomicBool::new(false),
             revision: AtomicU64::new(0),
             directory: directory.clone(),
+            catalog,
             model: Mutex::new(None),
             selected_sequence: Mutex::new(None),
             agent: Default::default(),
@@ -629,10 +637,10 @@ impl Bridge {
                 true
             }
             Command::PresetLibrary => {
-                let directory = self.shared.directory.clone();
+                let shared = self.shared.clone();
                 let tx = self.events_tx.clone();
                 self.shared.workers.spawn("bridge:presets", move || {
-                    emit(&tx, presets::library(&directory))
+                    emit(&tx, presets::library(&shared.directory, &shared.catalog()))
                 });
                 true
             }

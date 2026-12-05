@@ -1244,8 +1244,10 @@ impl Making<'_> {
         if said.is_empty() {
             return Ok(Vec::new());
         }
+        let catalog = kerf_model::look::load_project_catalog(self.directory)
+            .unwrap_or_else(|_| kerf_model::Catalog::bundled_arc());
         let mut resolved = self.project.clone();
-        resolved.resolve_paths(kerf_model::Catalog::builtin(), self.directory);
+        resolved.resolve_paths(&catalog, self.directory);
         let range = part_of(&resolved, sequence, *from, *seconds)?;
         let folder = request.parent().unwrap_or(self.directory);
         let mut regions = Vec::new();
@@ -1259,6 +1261,7 @@ impl Making<'_> {
                 &RenderOptions {
                     output: mask.to_string_lossy().into_owned(),
                     project_dir: Some(self.directory.to_path_buf()),
+                    catalog: Some(std::sync::Arc::clone(&catalog)),
                     size: *size,
                     rate: *rate,
                     matte: region.clips,
@@ -1318,6 +1321,8 @@ impl Making<'_> {
                     seconds,
                     ..
                 } => {
+                    let catalog = kerf_model::look::load_project_catalog(self.directory)
+                        .unwrap_or_else(|_| kerf_model::Catalog::bundled_arc());
                     let together = drawn_together(&recipe.steps, index);
                     let opts = together
                         .iter()
@@ -1332,6 +1337,7 @@ impl Making<'_> {
                             RenderOptions {
                                 output: self.file_for(to).to_string_lossy().into_owned(),
                                 project_dir: Some(self.directory.to_path_buf()),
+                                catalog: Some(std::sync::Arc::clone(&catalog)),
                                 size: *size,
                                 rate: *rate,
                                 pass: *pass,
@@ -1345,7 +1351,7 @@ impl Making<'_> {
                         })
                         .collect::<Vec<_>>();
                     let mut resolved = self.project.clone();
-                    resolved.resolve_paths(kerf_model::Catalog::builtin(), self.directory);
+                    resolved.resolve_paths(&catalog, self.directory);
                     let range = part_of(&resolved, sequence, *from, *seconds)?;
                     render_passes_with_cancellation(
                         &resolved,
@@ -1374,8 +1380,10 @@ impl Making<'_> {
                         Vec::new()
                     } else {
                         // Where a clip is is read from the frame, which wants its media.
+                        let catalog = kerf_model::look::load_project_catalog(self.directory)
+                            .unwrap_or_else(|_| kerf_model::Catalog::bundled_arc());
                         let mut resolved = self.project.clone();
-                        resolved.resolve_paths(kerf_model::Catalog::builtin(), self.directory);
+                        resolved.resolve_paths(&catalog, self.directory);
                         on_line("reading where what moves goes");
                         ask.moves
                             .iter()
@@ -1384,7 +1392,7 @@ impl Making<'_> {
                                 // model films.
                                 let only_filmed = Moves::sequence_of(&resolved, clip)
                                     .is_ok_and(|sequence| recipe.only_filmed(&sequence));
-                                Moves::read(&resolved, clip, only_filmed)
+                                Moves::read_with_catalog(&resolved, &catalog, clip, only_filmed)
                             })
                             .collect::<std::result::Result<Vec<_>, _>>()
                             .map_err(EngineError::msg)?

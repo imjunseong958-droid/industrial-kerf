@@ -82,14 +82,16 @@ fn publish_snapshot(
         .and_then(Value::as_str);
     let project_changed =
         prev_doc != Some(state.document.as_str()) || prev_seq != active_seq.as_deref();
+    let catalog = shared.catalog.refresh_or_current();
     if project_changed {
-        // The document may use looks another process added to the project. One that does not
-        // read leaves the catalog as it was, and kerfd reports it.
-        let _ = kerf_model::look::refresh_project_looks(&shared.directory);
-        match kerf_runtime::parse_document(&state.document) {
+        match kerf_runtime::parse_document_with_catalog(&state.document, &catalog) {
             Ok(mut project) => {
                 media::publish_status(shared, tx, &project);
-                kerf_runtime::resolve_media_paths(&mut project, &shared.directory);
+                kerf_runtime::resolve_media_paths_with_catalog(
+                    &mut project,
+                    &catalog,
+                    &shared.directory,
+                );
                 // What new media are, for the bin and the inspector.
                 analysis::media_changed(shared, tx, &project);
                 if let Ok(mut model) = shared.model.lock() {
@@ -108,7 +110,7 @@ fn publish_snapshot(
     emit(
         tx,
         Event::State {
-            snapshot: Box::new(snapshot_of(&state, active_seq.as_deref())),
+            snapshot: Box::new(snapshot_of(&state, &catalog, active_seq.as_deref())),
         },
     );
 }
@@ -118,10 +120,20 @@ fn publish_snapshot(
 /// accepted: `proposalTimelines` by proposal id (an open proposal's earlier versions too,
 /// while they were made on this revision), and `proposalTimeline` for the pending
 /// proposal. The lists a state leaves out while empty are always there.
-fn snapshot_of(state: &StateSnapshot, sequence: Option<&str>) -> Snapshot {
+fn snapshot_of(
+    state: &StateSnapshot,
+    catalog: &kerf_model::Catalog,
+    sequence: Option<&str>,
+) -> Snapshot {
     let proposal_timeline = match &state.pending_proposal {
         Some(kerf_runtime::PendingProposal::Pending { script, .. }) => {
-            kerf_runtime::proposal_timeline_view_for(&state.document, script, sequence).ok()
+            kerf_runtime::proposal_timeline_view_for_with_catalog(
+                &state.document,
+                script,
+                catalog,
+                sequence,
+            )
+            .ok()
         }
         _ => None,
     };
@@ -133,9 +145,12 @@ fn snapshot_of(state: &StateSnapshot, sequence: Option<&str>) -> Snapshot {
         let scripts = std::iter::once((&entry.proposal_id, &entry.script))
             .chain(earlier.map(|version| (&version.proposal_id, &version.script)));
         for (id, script) in scripts {
-            if let Ok(timeline) =
-                kerf_runtime::proposal_timeline_view_for(&state.document, script, sequence)
-            {
+            if let Ok(timeline) = kerf_runtime::proposal_timeline_view_for_with_catalog(
+                &state.document,
+                script,
+                catalog,
+                sequence,
+            ) {
                 proposal_timelines.insert(id.clone(), timeline);
             }
         }
@@ -379,20 +394,13 @@ impl Worker {
             }
             Command::RenderQueue => queue::publish(&self.shared, active_client, &self.tx),
             Command::ExportCaptions(request) => {
-                paperwork::export_captions(active_client, &self.directory, &request, &self.tx)
+                paperwork::export_captions(active_client, &self.shared, &request, &self.tx)
             }
             Command::LookSave {
                 clip,
                 name,
                 replace,
-            } => looks::save_from(
-                active_client,
-                &self.directory,
-                &clip,
-                &name,
-                replace,
-                &self.tx,
-            ),
+            } => looks::save_from(active_client, &self.shared, &clip, &name, replace, &self.tx),
             command => return Some(command),
         };
         match result {
@@ -598,14 +606,16 @@ impl Worker {
         // What follows the state, and the command a refusal names.
         let mut then: Option<Event> = None;
         let mut refusal: Option<CommandName> = None;
+        let catalog = self.shared.catalog.refresh_or_current();
         let opened = active_client
             .get_document(false)
             .and_then(|(revision, text)| {
-                kerf_runtime::parse_document(&text).map(|project| (revision, project))
+                kerf_runtime::parse_document_with_catalog(&text, &catalog)
+                    .map(|project| (revision, project))
             });
         let result = match opened {
             Ok((revision, project)) => {
-                match looks::apply(&self.directory, &project, &clip, &path) {
+                match looks::apply(&self.shared.catalog, &project, &clip, &path) {
                     Ok((ops, event)) => {
                         then = Some(event);
                         refusal = Some(CommandName::LookApply);
@@ -696,10 +706,12 @@ impl Worker {
         use crate::event::{Fit3dEvent, Fit3dStatus};
 
         crate::viewer::three_d::emit_running(&self.tx, spec.clip);
+        let catalog = self.shared.catalog.refresh_or_current();
         let opened = active_client
             .get_document(false)
             .and_then(|(revision, text)| {
-                kerf_runtime::parse_document(&text).map(|project| (revision, project))
+                kerf_runtime::parse_document_with_catalog(&text, &catalog)
+                    .map(|project| (revision, project))
             });
         let (revision, project) = match opened {
             Ok(opened) => opened,
@@ -796,10 +808,12 @@ impl Worker {
         use kerf_engine::analysis::camera_track::CameraTrackRegime;
 
         crate::viewer::three_d::emit_track_camera_running(&self.tx);
+        let catalog = self.shared.catalog.refresh_or_current();
         let opened = active_client
             .get_document(false)
             .and_then(|(revision, text)| {
-                kerf_runtime::parse_document(&text).map(|project| (revision, project))
+                kerf_runtime::parse_document_with_catalog(&text, &catalog)
+                    .map(|project| (revision, project))
             });
         let (revision, project) = match opened {
             Ok(opened) => opened,
@@ -897,10 +911,12 @@ impl Worker {
         clip: String,
         of: String,
     ) -> Option<Result<StateSnapshot, kerf_runtime::RuntimeError>> {
+        let catalog = self.shared.catalog.refresh_or_current();
         let opened = active_client
             .get_document(false)
             .and_then(|(revision, text)| {
-                kerf_runtime::parse_document(&text).map(|project| (revision, project))
+                kerf_runtime::parse_document_with_catalog(&text, &catalog)
+                    .map(|project| (revision, project))
             });
         let (revision, project) = match opened {
             Ok(opened) => opened,
@@ -923,11 +939,12 @@ impl Worker {
 
     /// `preset_save`: the program saved as the project's preset `name`.
     fn preset_save(&self, active_client: &RuntimeClient, name: String, replace: bool) {
+        let catalog = self.shared.catalog.refresh_or_current();
         let saved = active_client
             .get_document(false)
-            .and_then(|(_, text)| kerf_runtime::parse_document(&text))
+            .and_then(|(_, text)| kerf_runtime::parse_document_with_catalog(&text, &catalog))
             .map_err(|error| error.message)
-            .and_then(|project| presets::export_program(&project, Some(&name)))
+            .and_then(|project| presets::export_program(&project, &catalog, Some(&name)))
             .and_then(|document| presets::save(&self.directory, &name, &document, replace));
         match saved {
             Ok(path) => emit(&self.tx, Event::PresetSaved { path }),
@@ -937,11 +954,12 @@ impl Worker {
 
     /// `preset_export`: the program as a preset document, for the editor to write to `path`.
     fn preset_export(&self, active_client: &RuntimeClient, path: String) {
+        let catalog = self.shared.catalog.refresh_or_current();
         match active_client
             .get_document(false)
-            .and_then(|(_, text)| kerf_runtime::parse_document(&text))
+            .and_then(|(_, text)| kerf_runtime::parse_document_with_catalog(&text, &catalog))
         {
-            Ok(project) => match presets::export_program(&project, None) {
+            Ok(project) => match presets::export_program(&project, &catalog, None) {
                 Ok(document) => emit(&self.tx, Event::PresetExport { path, document }),
                 Err(message) => error(&self.tx, message),
             },

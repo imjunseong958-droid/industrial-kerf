@@ -116,8 +116,9 @@ impl KerfMcpRouter {
         let sequence = program(&project, sequence)?;
         let (id, name) = (sequence.id.to_string(), sequence.name.clone());
         // Another editor finds a file by where it is, not by where the project is.
+        let catalog = self.catalog();
         let directory = self.runtime.directory();
-        kerf_runtime::resolve_media_paths(&mut project, directory);
+        kerf_runtime::resolve_media_paths_with_catalog(&mut project, &catalog, directory);
         let output = directory.join("deliveries").join(format!(
             "{}.{}",
             file_stem(&name, &id),

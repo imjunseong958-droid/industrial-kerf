@@ -18,7 +18,7 @@ use crate::store::{
     PROJECT_FILE,
 };
 use crate::{io_error, ErrorCode, ProjectionStatus, RuntimeError};
-use kerf_model::Project;
+use kerf_model::{Catalog, Project, ProjectCatalog};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -31,13 +31,15 @@ impl Runtime {
         let project_path = directory.join(PROJECT_FILE);
         let journal_path = directory.join(JOURNAL_FILE);
         let mut notes = Vec::new();
-        // The project's own looks join the catalog it is edited with; a look
+        // The project's own looks join this runtime's scoped catalog; a look
         // that does not read leaves them all out, and says why.
-        if let Err(error) = kerf_model::look::install_project_looks(directory) {
+        let project_catalog = ProjectCatalog::new(directory);
+        if let Err(error) = project_catalog.reload() {
             notes.push(format!("the project's looks are not loaded: {error}"));
         }
+        let catalog = project_catalog.current();
         kerf_engine::render::still::install_project_fonts(directory);
-        let checkpoint = match load_checkpoint(directory)? {
+        let checkpoint = match load_checkpoint(directory, &catalog)? {
             Loaded::Current(checkpoint) => Some(checkpoint),
             Loaded::Previous => {
                 // State from an older kerfd. Its project.kerf is the last
@@ -71,6 +73,7 @@ impl Runtime {
                 _lock: lock,
                 project_path,
                 journal_path,
+                catalog: project_catalog,
                 state: DurableState {
                     project: Arc::unwrap_or_clone(checkpoint.project),
                     revision: checkpoint.revision,
@@ -106,11 +109,12 @@ impl Runtime {
                 projection_digest: checkpoint.projection_digest,
             }
         } else {
-            let project = load_bootstrap_project(directory)?;
+            let project = load_bootstrap_project(directory, &catalog)?;
             Self {
                 _lock: lock,
                 project_path,
                 journal_path,
+                catalog: project_catalog,
                 state: DurableState {
                     project,
                     revision: 0,
@@ -146,12 +150,12 @@ impl Runtime {
         // arbitrary external edits remain divergent and are preserved.
         let mut recognized_projection = checkpoint_project
             .as_ref()
-            .is_some_and(|project| projection_matches(&runtime.project_path, project));
+            .is_some_and(|project| projection_matches(&runtime.project_path, project, &catalog));
         for record in records {
             runtime.replay_journal_record(record)?;
             if !recognized_projection
                 && checkpoint_project.is_some()
-                && projection_matches(&runtime.project_path, &runtime.state.project)
+                && projection_matches(&runtime.project_path, &runtime.state.project, &catalog)
             {
                 recognized_projection = true;
             }
@@ -167,7 +171,7 @@ impl Runtime {
                 runtime.projection_digest = projection_digest(&runtime.project_path).ok();
             } else {
                 runtime.projection_status =
-                    inspect_projection(&runtime.project_path, &runtime.state.project);
+                    inspect_projection(&runtime.project_path, &runtime.state.project, &catalog);
                 runtime.projection_digest =
                     if runtime.projection_status == ProjectionStatus::Current {
                         projection_digest(&runtime.project_path).ok()
@@ -177,7 +181,7 @@ impl Runtime {
             }
         } else {
             runtime.projection_status =
-                inspect_projection(&runtime.project_path, &runtime.state.project);
+                inspect_projection(&runtime.project_path, &runtime.state.project, &catalog);
         }
 
         if checkpoint_project.is_none() {
@@ -236,14 +240,15 @@ impl Runtime {
         let left = (record.revision != self.state.revision
             && made_on(&self.state.proposals, self.state.revision))
         .then(|| (self.state.revision, Arc::new(self.state.project.clone())));
+        let catalog = self.catalog();
         match record.action {
             JournalAction::Apply => {
                 let change = record.change.as_ref().ok_or_else(|| missing("apply"))?;
                 let script = change.script.clone().ok_or_else(|| missing("apply"))?;
                 // Journaled scripts are canonical `print_ops` output: replay them without macro
                 // expansion and without analysis so literal `${...}` in strings never fails recovery.
-                let edited = Edit::run_canonical_script(&self.state.project, &script)?;
-                verify_change(change, &edited.project, record.sequence)?;
+                let edited = Edit::run_canonical_script(&self.state.project, &catalog, &script)?;
+                verify_change(change, &edited.project, &catalog, record.sequence)?;
                 let before = std::mem::replace(&mut self.state.project, edited.project);
                 self.state.past.push(HistoryEntry {
                     script: edited.script,
@@ -271,7 +276,7 @@ impl Runtime {
                     .as_ref()
                     .ok_or_else(|| missing(direction.name()))?;
                 let (project, past, future, _) = self.stepped(direction);
-                verify_change(change, &project, record.sequence)?;
+                verify_change(change, &project, &catalog, record.sequence)?;
                 self.state.project = project;
                 self.state.past = past;
                 self.state.future = future;
@@ -303,8 +308,8 @@ impl Runtime {
                         "projection import has no document",
                     )
                 })?;
-                let project = kernel::parse(document)?;
-                verify_change(change, &project, record.sequence)?;
+                let project = kernel::parse(document, &catalog)?;
+                verify_change(change, &project, &catalog, record.sequence)?;
                 let project_changed = project != self.state.project;
                 self.state.project = project;
                 self.state.revision = record.revision;
@@ -371,16 +376,22 @@ impl Runtime {
             import_warnings: self.import_warnings.clone(),
             projection_digest: self.projection_digest.clone(),
         };
+        let catalog = self.catalog();
         write_json_atomic(
             &self.project_path.with_file_name(CHECKPOINT_FILE),
-            &checkpoint,
+            &checkpoint.to_wire(&catalog),
         )
     }
 }
 
 /// Fail a replay that does not reproduce the journaled document.
-fn verify_change(change: &Change, project: &Project, sequence: u64) -> Result<(), RuntimeError> {
-    if digest(project) == change.digest {
+fn verify_change(
+    change: &Change,
+    project: &Project,
+    catalog: &Catalog,
+    sequence: u64,
+) -> Result<(), RuntimeError> {
+    if digest(project, catalog) == change.digest {
         Ok(())
     } else {
         Err(RuntimeError::new(
@@ -392,11 +403,11 @@ fn verify_change(change: &Change, project: &Project, sequence: u64) -> Result<()
 
 /// The project of a directory without runtime state: `project.kerf`, else an
 /// empty project.
-fn load_bootstrap_project(directory: &Path) -> Result<Project, RuntimeError> {
+fn load_bootstrap_project(directory: &Path, catalog: &Catalog) -> Result<Project, RuntimeError> {
     let document = directory.join(PROJECT_FILE);
     if !document.is_file() {
         return Ok(kernel::empty_project());
     }
     let text = fs::read_to_string(&document).map_err(io_error)?;
-    kernel::parse(&text)
+    kernel::parse(&text, catalog)
 }

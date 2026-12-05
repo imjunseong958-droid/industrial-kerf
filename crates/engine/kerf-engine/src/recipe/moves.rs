@@ -63,10 +63,19 @@ impl Moves {
         id: &str,
         only_filmed: bool,
     ) -> std::result::Result<Self, String> {
+        Self::read_with_catalog(project, Catalog::bundled(), id, only_filmed)
+    }
+
+    pub fn read_with_catalog(
+        project: &Project,
+        catalog: &Catalog,
+        id: &str,
+        only_filmed: bool,
+    ) -> std::result::Result<Self, String> {
         let sequence = Self::sequence_of(project, id)?;
         let ids = Compositor::new(
             project,
-            Catalog::builtin(),
+            catalog,
             &ComposeOptions {
                 sequence: Some(sequence),
                 pass: Pass::Ids,

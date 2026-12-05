@@ -27,7 +27,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Condvar, Mutex, PoisonError};
+use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -370,6 +370,20 @@ pub struct RenderOptions {
     pub frame_cache: CacheFolder,
     /// Where the stretches encoded are kept, and joined again where nothing in them changed.
     pub section_cache: CacheFolder,
+    /// Project-scoped catalog (with project-local looks) to expand and render with.
+    /// When `None`, loads looks from `project_dir` if set, otherwise uses [`Catalog::bundled_arc`].
+    pub catalog: Option<Arc<kerf_model::Catalog>>,
+}
+
+impl RenderOptions {
+    pub(crate) fn resolved_catalog(&self) -> Arc<kerf_model::Catalog> {
+        self.catalog.clone().unwrap_or_else(|| {
+            self.project_dir
+                .as_deref()
+                .and_then(|dir| kerf_model::look::load_project_catalog(dir).ok())
+                .unwrap_or_else(kerf_model::Catalog::bundled_arc)
+        })
+    }
 }
 
 /// Where a render keeps what it can use again.
@@ -517,6 +531,7 @@ impl Default for RenderOptions {
             only_filmed: false,
             frame_cache: CacheFolder::Default,
             section_cache: CacheFolder::Default,
+            catalog: None,
         }
     }
 }
@@ -988,7 +1003,15 @@ pub fn encoder_available(name: &str) -> bool {
 /// [`render_program`] would render it: the error says what it cannot draw
 /// or mix. Reads no media.
 pub fn renderable(project: &kerf_model::Project, sequence: Option<&str>) -> Result<()> {
-    let catalog = kerf_model::Catalog::builtin();
+    renderable_with_catalog(project, kerf_model::Catalog::bundled(), sequence)
+}
+
+/// [`renderable`] using an explicit project-scoped `catalog`.
+pub fn renderable_with_catalog(
+    project: &kerf_model::Project,
+    catalog: &kerf_model::Catalog,
+    sequence: Option<&str>,
+) -> Result<()> {
     Compositor::new(
         project,
         catalog,
@@ -1069,16 +1092,17 @@ where
 /// with no picture read, drawn or written.
 fn sound_args(
     project: &kerf_model::Project,
+    catalog: &kerf_model::Catalog,
     sequence: Option<&str>,
     range: Option<(Time, Time)>,
     sample_rate: u32,
     output: &Path,
     cancellation: &CancellationToken,
 ) -> Result<Vec<String>> {
-    let heard = crate::render::ramps::with_sound(project, cancellation);
+    let heard = crate::render::ramps::with_sound_with_catalog(project, catalog, cancellation);
     let sound = compile_program(
         &heard,
-        kerf_model::Catalog::builtin(),
+        catalog,
         &ProgramOptions {
             sequence: sequence.map(str::to_owned),
             range,
@@ -1110,12 +1134,34 @@ pub fn render_sound(
     output: &Path,
     cancellation: &CancellationToken,
 ) -> Result<()> {
+    render_sound_with_catalog(
+        project,
+        kerf_model::Catalog::bundled(),
+        sequence,
+        range,
+        sample_rate,
+        output,
+        cancellation,
+    )
+}
+
+/// [`render_sound`] using an explicit project-scoped `catalog`.
+pub fn render_sound_with_catalog(
+    project: &kerf_model::Project,
+    catalog: &kerf_model::Catalog,
+    sequence: Option<&str>,
+    range: Option<(Time, Time)>,
+    sample_rate: u32,
+    output: &Path,
+    cancellation: &CancellationToken,
+) -> Result<()> {
     if cancellation.is_cancelled() {
         return Err(EngineError::Cancelled);
     }
     let mut command = crate::process::ffmpeg::hidden_command(resolve_ffmpeg_bin());
     command.args(sound_args(
         project,
+        catalog,
         sequence,
         range,
         sample_rate,
@@ -1229,10 +1275,11 @@ fn composited_render(
     // The graph mixes the sound; the picture comes from stdin.
     let mut mixed = None;
     let (mut args, duration, own_rate) = if opts.sound {
-        let heard = crate::render::ramps::with_sound(project, cancellation);
+        let catalog = opts.resolved_catalog();
+        let heard = crate::render::ramps::with_sound_with_catalog(project, &catalog, cancellation);
         let sound = compile_program(
             &heard,
-            kerf_model::Catalog::builtin(),
+            &catalog,
             &ProgramOptions {
                 sequence: sequence.map(str::to_owned),
                 range,
@@ -1477,7 +1524,11 @@ where
         .iter()
         .map(|opts| compose_options(sequence, opts))
         .collect();
-    let compositors = Compositor::passes(project, kerf_model::Catalog::builtin(), &options)?;
+    let catalog = opts
+        .first()
+        .map(RenderOptions::resolved_catalog)
+        .unwrap_or_else(kerf_model::Catalog::bundled_arc);
+    let compositors = Compositor::passes(project, &catalog, &options)?;
 
     let can_batch = !opts.iter().any(|o| needs_measuring(project, sequence, o));
     if can_batch {
@@ -2047,11 +2098,8 @@ where
     if cancellation.is_cancelled() {
         return Err(EngineError::Cancelled);
     }
-    let compositor = Compositor::new(
-        project,
-        kerf_model::Catalog::builtin(),
-        &compose_options(sequence, opts),
-    )?;
+    let catalog = opts.resolved_catalog();
+    let compositor = Compositor::new(project, &catalog, &compose_options(sequence, opts))?;
     render_drawn(
         &compositor,
         project,

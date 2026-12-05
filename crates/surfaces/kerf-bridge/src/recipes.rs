@@ -203,7 +203,7 @@ pub(crate) fn carry(
     tx: &Outbox,
 ) {
     let directory = shared.directory.as_path();
-    let answered = project(client)
+    let answered = project(client, shared)
         .map_err(BridgeError::from)
         .and_then(|before| {
             if !confirmed {
@@ -211,7 +211,7 @@ pub(crate) fn carry(
             }
             let carry = kerf_engine::recipe::carry(&before, directory, id)?;
             apply(client, &carry.script)?;
-            let after = project(client)?;
+            let after = project(client, shared)?;
             Ok(carried(&before, &after, directory, id, &carry.recipe)?)
         });
     match answered {
@@ -231,10 +231,11 @@ pub(crate) fn carry(
 }
 
 /// The project as kerfd has it.
-fn project(client: &kerf_runtime::RuntimeClient) -> Result<Project, RuntimeError> {
+fn project(client: &kerf_runtime::RuntimeClient, shared: &Shared) -> Result<Project, RuntimeError> {
+    let catalog = shared.catalog.refresh_or_current();
     client
         .get_document(false)
-        .and_then(|(_, text)| kerf_runtime::parse_document(&text))
+        .and_then(|(_, text)| kerf_runtime::parse_document_with_catalog(&text, &catalog))
 }
 
 /// What cannot be shown or changed of media `id`'s recipe: an `error` that
@@ -256,7 +257,7 @@ fn failed(tx: &Outbox, id: &str, why: impl Into<BridgeError>) {
 /// Answer `recipe` for media `id`: how it is made, as a graph.
 pub(crate) fn get(shared: &Shared, client: &kerf_runtime::RuntimeClient, id: &str, tx: &Outbox) {
     let (models, models_error) = models();
-    match project(client)
+    match project(client, shared)
         .map_err(BridgeError::from)
         .and_then(|project| {
             Ok(event(
@@ -281,7 +282,7 @@ pub(crate) fn edit(
     edit: &Edit,
     tx: &Outbox,
 ) {
-    let project = match project(client) {
+    let project = match project(client, shared) {
         Ok(project) => project,
         Err(why) => return failed(tx, &edit.media, why),
     };
@@ -292,7 +293,7 @@ pub(crate) fn edit(
         .map_err(BridgeError::from)
         .and_then(|changed| Ok(apply(client, &changed.script).map(|()| changed)?));
     let project = match &changed {
-        Ok(changed) if !changed.script.is_empty() => match self::project(client) {
+        Ok(changed) if !changed.script.is_empty() => match self::project(client, shared) {
             Ok(project) => project,
             Err(why) => return failed(tx, &edit.media, why),
         },

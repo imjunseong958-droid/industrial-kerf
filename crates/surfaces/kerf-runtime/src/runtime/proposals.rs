@@ -131,7 +131,8 @@ impl Runtime {
             }
         };
 
-        let edited = edit.run(&self.state.project, &self.facts())?;
+        let catalog = self.catalog();
+        let edited = edit.run(&self.state.project, &catalog, &self.facts())?;
         self.stage_edited(
             request_key,
             fingerprint,
@@ -155,9 +156,10 @@ impl Runtime {
         revised: Option<usize>,
     ) -> Result<StateSnapshot, RuntimeError> {
         let base_revision = self.state.revision;
+        let catalog = self.catalog();
         let document_diff = kerf_lang::diff_text(
-            &kernel::print(&self.state.project),
-            &kernel::print(&edited.project),
+            &kernel::print(&self.state.project, &catalog),
+            &kernel::print(&edited.project, &catalog),
         );
         let proposal_id = format!("proposal-{}", unique_id());
         let source = source.to_owned();
@@ -290,7 +292,8 @@ impl Runtime {
                 ),
             )
         })?;
-        let edited = kernel::forward(base, &self.state.project, script)?;
+        let catalog = self.catalog();
+        let edited = kernel::forward(base, &self.state.project, &catalog, script)?;
         let author = proposal_meta(record).author;
         let source = edited.script.clone();
         self.stage_edited(
@@ -592,7 +595,8 @@ impl Runtime {
         let edit = Edit::Script {
             script: version.script,
         };
-        Ok(edit.run(&self.state.project, &NoFacts)?.project)
+        let catalog = self.catalog();
+        Ok(edit.run(&self.state.project, &catalog, &NoFacts)?.project)
     }
 }
 

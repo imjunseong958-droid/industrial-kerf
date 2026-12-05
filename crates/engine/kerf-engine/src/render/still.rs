@@ -8,12 +8,40 @@ use kerf_model::{Catalog, Project, Time};
 use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 
 /// Render `frame_count` frames of `sequence` in `pass` at `(width, height)` and `fps` to an
 /// ultrafast preview MP4 (`out_path`) using a single FFmpeg sidecar (for low-latency live neural
 /// previews).
 pub fn write_guide_mp4(
     project: &Project,
+    sequence: Option<&str>,
+    pass: kerf_compose::Pass,
+    size: (u32, u32),
+    fps: u32,
+    frame_count: usize,
+    out_path: &Path,
+) -> Result<()> {
+    write_guide_mp4_with_catalog(
+        project,
+        Catalog::bundled(),
+        sequence,
+        pass,
+        size,
+        fps,
+        frame_count,
+        out_path,
+    )
+}
+
+/// [`write_guide_mp4`] using an explicit project-scoped `catalog`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches write_guide_mp4 with an explicit project-scoped catalog"
+)]
+pub fn write_guide_mp4_with_catalog(
+    project: &Project,
+    catalog: &Catalog,
     sequence: Option<&str>,
     pass: kerf_compose::Pass,
     size: (u32, u32),
@@ -30,7 +58,7 @@ pub fn write_guide_mp4(
         .min(1.0);
     let comp = Compositor::new(
         project,
-        Catalog::builtin(),
+        catalog,
         &ComposeOptions {
             sequence: Some(seq.id.to_string()),
             pass,
@@ -215,10 +243,13 @@ pub fn missing_glyph_warnings(project: &Project) -> Vec<String> {
     warnings
 }
 
-/// Parse a `.kerf` document from disk, install its project-local looks and fonts, resolve
-/// relative media and effect file paths against the document's absolute folder, and materialize
-/// any declarative `Step::Synth` 3D assets whose target `.glb` is missing or stale.
-pub fn load_project_document(path: &Path) -> Result<(Project, Vec<kerf_model::Diagnostic>)> {
+/// Parse a `.kerf` document from disk, load its project-local looks into a scoped `Arc<Catalog>`
+/// and register project fonts, resolve relative media and effect file paths against the document's
+/// absolute folder, and materialize any declarative `Step::Synth` 3D assets whose target `.glb` is
+/// missing or stale.
+pub fn load_project_document_with_catalog(
+    path: &Path,
+) -> Result<(Project, Arc<Catalog>, Vec<kerf_model::Diagnostic>)> {
     let abs_path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let text = std::fs::read_to_string(&abs_path)
         .map_err(|error| EngineError::msg(format!("reading {}: {error}", path.display())))?;
@@ -226,15 +257,21 @@ pub fn load_project_document(path: &Path) -> Result<(Project, Vec<kerf_model::Di
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    kerf_model::look::install_project_looks(folder).map_err(EngineError::msg)?;
+    let catalog = kerf_model::look::load_project_catalog(folder).map_err(EngineError::msg)?;
     install_project_fonts(folder);
-    let mut document = kerf_lang::parse_document(&text, Catalog::builtin()).map_err(|errors| {
+    let mut document = kerf_lang::parse_document(&text, &catalog).map_err(|errors| {
         let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
         EngineError::msg(format!("{}: {}", path.display(), lines.join("; ")))
     })?;
-    document.project.resolve_paths(Catalog::builtin(), folder);
+    document.project.resolve_paths(&catalog, folder);
     crate::analysis::synth::materialize_project_synth(&document.project, folder)?;
-    Ok((document.project, document.warnings))
+    Ok((document.project, catalog, document.warnings))
+}
+
+/// [`load_project_document_with_catalog`], discarding the scoped catalog.
+pub fn load_project_document(path: &Path) -> Result<(Project, Vec<kerf_model::Diagnostic>)> {
+    let (project, _, warnings) = load_project_document_with_catalog(path)?;
+    Ok((project, warnings))
 }
 
 /// Options for drawing one or more composited frames of a `.kerf` document and saving the last as PNG.
@@ -332,7 +369,15 @@ fn frame_accel(options: &FrameOptions, multi_sheet: bool) -> kerf_compose::Accel
 /// frames into a contact sheet when `--at` is comma-separated or `options.sheet` is set, write
 /// the output PNG to `options.out`, and return timing and diagnostic metrics as JSON.
 pub fn render_frame_png(project: &Project, options: &FrameOptions) -> Result<serde_json::Value> {
-    let catalog = Catalog::builtin();
+    render_frame_png_with_catalog(project, Catalog::bundled(), options)
+}
+
+/// [`render_frame_png`] using an explicit project-scoped `catalog`.
+pub fn render_frame_png_with_catalog(
+    project: &Project,
+    catalog: &Catalog,
+    options: &FrameOptions,
+) -> Result<serde_json::Value> {
     let hard_edges = options.pass == kerf_model::Pass::Ids || !options.matte.is_empty();
     let tokens: Vec<&str> = options
         .at
@@ -560,9 +605,18 @@ pub fn write_jpegs_from(
 /// What draws the frames of `sequence` (the first when `None`) as a render draws them (captions
 /// burned in, hard edges, settled GPU acceleration, shared open decoders and frame cache).
 pub fn drawer_settled(project: &Project, sequence: Option<&str>) -> Result<Compositor> {
+    drawer_settled_with_catalog(project, Catalog::bundled(), sequence)
+}
+
+/// [`drawer_settled`] using an explicit project-scoped `catalog`.
+pub fn drawer_settled_with_catalog(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: Option<&str>,
+) -> Result<Compositor> {
     Ok(Compositor::new(
         project,
-        Catalog::builtin(),
+        catalog,
         &ComposeOptions {
             sequence: sequence.map(str::to_owned),
             captions: true,
@@ -581,9 +635,18 @@ pub fn drawer_settled(project: &Project, sequence: Option<&str>) -> Result<Compo
 /// run of them costs the more the further it is from one: thirty frames four seconds into a
 /// clip with one keyframe took 22 s that way, and 2.6 s where every frame was one.
 pub fn drawer(project: &Project, sequence: Option<&str>) -> Result<Compositor> {
+    drawer_with_catalog(project, Catalog::bundled(), sequence)
+}
+
+/// [`drawer`] using an explicit project-scoped `catalog`.
+pub fn drawer_with_catalog(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: Option<&str>,
+) -> Result<Compositor> {
     Ok(Compositor::new(
         project,
-        Catalog::builtin(),
+        catalog,
         &ComposeOptions {
             sequence: sequence.map(str::to_owned),
             captions: true,
@@ -604,7 +667,18 @@ pub fn draw_frame(
     at: Time,
     scale: f64,
 ) -> Result<Frame> {
-    Ok(drawer(project, sequence)?.frame(at, scale))
+    draw_frame_with_catalog(project, Catalog::bundled(), sequence, at, scale)
+}
+
+/// [`draw_frame`] using an explicit project-scoped `catalog`.
+pub fn draw_frame_with_catalog(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: Option<&str>,
+    at: Time,
+    scale: f64,
+) -> Result<Frame> {
+    Ok(drawer_with_catalog(project, catalog, sequence)?.frame(at, scale))
 }
 
 /// [`draw_frame`], of an HDR sequence, as the 16-bit signal its master gets rather than what a monitor
@@ -615,7 +689,18 @@ pub fn draw_signal(
     at: Time,
     scale: f64,
 ) -> Result<Frame> {
-    Ok(drawer(project, sequence)?.frame16(at, scale))
+    draw_signal_with_catalog(project, Catalog::bundled(), sequence, at, scale)
+}
+
+/// [`draw_signal`] using an explicit project-scoped `catalog`.
+pub fn draw_signal_with_catalog(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: Option<&str>,
+    at: Time,
+    scale: f64,
+) -> Result<Frame> {
+    Ok(drawer_with_catalog(project, catalog, sequence)?.frame16(at, scale))
 }
 
 /// Magic header for lossless Kerf Pass Bundle v1 (`.kpb`) files carrying aligned multi-pass 3D
@@ -887,6 +972,16 @@ pub fn write_multipass_bundle(
     spec: &MultipassBundleSpec<'_>,
     out_path: &Path,
 ) -> Result<KpbReport> {
+    write_multipass_bundle_with_catalog(project, Catalog::bundled(), spec, out_path)
+}
+
+/// [`write_multipass_bundle`] using an explicit project-scoped `catalog`.
+pub fn write_multipass_bundle_with_catalog(
+    project: &Project,
+    catalog: &Catalog,
+    spec: &MultipassBundleSpec<'_>,
+    out_path: &Path,
+) -> Result<KpbReport> {
     use kerf_compose::{Pass, PassOutput};
     use std::io::BufWriter;
     use std::time::Instant;
@@ -934,7 +1029,7 @@ pub fn write_multipass_bundle(
             _ => PassOutput::Rgba8,
         })
         .collect();
-    let compositors = Compositor::passes(render_proj, Catalog::builtin(), &options)?;
+    let compositors = Compositor::passes(render_proj, catalog, &options)?;
     let comp_refs: Vec<&Compositor> = compositors.iter().collect();
 
     let dw = target_w as usize;
@@ -959,7 +1054,7 @@ pub fn write_multipass_bundle(
     {
         Compositor::new(
             &bg_proj,
-            Catalog::builtin(),
+            catalog,
             &ComposeOptions {
                 sequence: Some(seq_id.to_owned()),
                 pass: Pass::Picture,
@@ -984,7 +1079,7 @@ pub fn write_multipass_bundle(
     let internal_ids_comp = if need_internal_ids {
         Compositor::new(
             zero_decode_proj.as_ref().unwrap_or(project),
-            Catalog::builtin(),
+            catalog,
             &ComposeOptions {
                 sequence: Some(seq_id.to_owned()),
                 pass: Pass::Ids,

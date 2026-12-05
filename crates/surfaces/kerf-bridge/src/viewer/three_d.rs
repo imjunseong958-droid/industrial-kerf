@@ -45,6 +45,18 @@ pub fn pick_clip_at_sequence(
     x_norm: f64,
     y_norm: f64,
 ) -> Result<Option<String>, String> {
+    pick_clip_at_sequence_with_catalog(project, Catalog::bundled(), sequence, at, x_norm, y_norm)
+}
+
+/// [`pick_clip_at_sequence`] using an explicit project-scoped `catalog`.
+pub fn pick_clip_at_sequence_with_catalog(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: Option<&str>,
+    at: f64,
+    x_norm: f64,
+    y_norm: f64,
+) -> Result<Option<String>, String> {
     if !at.is_finite() || at < 0.0 || !x_norm.is_finite() || !y_norm.is_finite() {
         return Err("pick coordinates and time must be finite (at >= 0)".to_owned());
     }
@@ -61,8 +73,7 @@ pub fn pick_clip_at_sequence(
         accel: Accel::Never,
         ..ComposeOptions::default()
     };
-    let compositor =
-        Compositor::new(project, Catalog::builtin(), &options).map_err(|err| err.to_string())?;
+    let compositor = Compositor::new(project, catalog, &options).map_err(|err| err.to_string())?;
     let id_colors = compositor.ids();
     if id_colors.is_empty() {
         return Ok(None);
@@ -127,9 +138,10 @@ pub fn pick_clip_at_sequence(
 pub(crate) fn spawn_pick_clip(shared: Arc<Shared>, tx: Outbox, x: f64, y: f64, at: f64) {
     shared.workers.clone().spawn("bridge:pick3d", move || {
         let project = shared.model.lock().ok().and_then(|m| m.clone());
+        let catalog = shared.catalog();
         let seq = shared.active_sequence();
         let clip = project.as_ref().and_then(|proj| {
-            pick_clip_at_sequence(proj, seq.as_deref(), at, x, y)
+            pick_clip_at_sequence_with_catalog(proj, &catalog, seq.as_deref(), at, x, y)
                 .ok()
                 .flatten()
         });
@@ -223,8 +235,10 @@ pub fn plan_fit_3d_in_sequence(
     }
     let clean_box = [x0, y0, x1, y1];
 
+    let catalog =
+        kerf_model::look::load_project_catalog(dir).unwrap_or_else(|_| Catalog::bundled_arc());
     let mut resolved = project.clone();
-    kerf_runtime::resolve_media_paths(&mut resolved, dir);
+    kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, dir);
     let seq = sequence
         .and_then(|sid| resolved.sequences.iter().find(|s| s.id.as_str() == sid))
         .or_else(|| resolved.sequences.first())
@@ -291,8 +305,8 @@ pub fn plan_fit_3d_in_sequence(
             "set {new_id} kind={kind} width=0.55 height=0.55 length=0.55 z=2.5"
         ));
         let spawn_script = lines.join("\n");
-        let applied = kerf_lang::apply_script(&resolved, Catalog::builtin(), &spawn_script)
-            .map_err(|diags| {
+        let applied =
+            kerf_lang::apply_script(&resolved, &catalog, &spawn_script).map_err(|diags| {
                 diags
                     .into_iter()
                     .map(|d| d.message)
@@ -300,9 +314,11 @@ pub fn plan_fit_3d_in_sequence(
                     .join("; ")
             })?;
         let mut next_proj = applied.project;
-        kerf_runtime::resolve_media_paths(&mut next_proj, dir);
+        kerf_runtime::resolve_media_paths_with_catalog(&mut next_proj, &catalog, dir);
         (new_id, spawn_script, next_proj)
     };
+    let working_project =
+        kerf_model::look::expand(&working_project, &catalog).unwrap_or(working_project);
 
     let res = fit_clip_rigid_4d(
         &working_project,
@@ -409,8 +425,10 @@ pub fn plan_track_camera_in_sequence(
     sequence: Option<&str>,
     req: &TrackCameraRequest,
 ) -> Result<TrackCameraPlan, String> {
+    let catalog =
+        kerf_model::look::load_project_catalog(dir).unwrap_or_else(|_| Catalog::bundled_arc());
     let mut resolved = project.clone();
-    kerf_runtime::resolve_media_paths(&mut resolved, dir);
+    kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, dir);
     let seq = sequence
         .and_then(|sid| resolved.sequences.iter().find(|s| s.id.as_str() == sid))
         .or_else(|| resolved.sequences.first())
@@ -451,6 +469,7 @@ pub fn plan_track_camera_in_sequence(
         track_id,
         clip_id: clip_id.clone(),
         project_dir: Some(dir.to_path_buf()),
+        catalog: Some(catalog),
         reserved_ids,
         ..CameraTrackSpec::default()
     };

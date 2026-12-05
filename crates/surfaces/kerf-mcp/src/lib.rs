@@ -28,8 +28,8 @@ mod text_lint;
 
 pub use making::{kept_ask, MakingAsk, MakingEvent, MakingWatcher};
 pub use presets::{
-    keep_looks, InspectedMade, InspectedSlot, PresetInspection, PresetLook, SlotClip, SlotFit,
-    PRESET_FOLDERS,
+    keep_looks, keep_looks_in, InspectedMade, InspectedSlot, PresetInspection, PresetLook,
+    SlotClip, SlotFit, PRESET_FOLDERS,
 };
 pub use qc::{check, CheckReport, Finding, Rect, Row, RowDef, Severity, Summary};
 pub use qc_full::{check_full, check_full_with, QcLimits, FULL_ROWS};
@@ -254,6 +254,8 @@ impl From<RuntimeError> for McpError {
 pub struct KerfMcpRouter {
     dir: PathBuf,
     runtime: RuntimeClient,
+    /// Project-scoped catalog holding built-ins plus this project's `.kerflook`s.
+    catalog: kerf_model::ProjectCatalog,
     /// Holds kerfd while any copy of a long-lived router lives; see
     /// [`KerfMcpRouter::held`].
     _lease: Option<Arc<RuntimeLease>>,
@@ -319,7 +321,7 @@ impl KerfMcpRouter {
             RuntimeClient::connect_or_spawn(&dir, kerfd_binary).map_err(runtime_error_text)?;
         let skills = load_project_skills(&dir).map_err(|error| error.to_string())?;
         // The project's own looks and fonts, for checking and previewing edits.
-        kerf_model::look::install_project_looks(&dir)?;
+        let catalog = kerf_model::ProjectCatalog::open(&dir)?;
         kerf_engine::render::still::install_project_fonts(&dir);
         let namespace = std::env::var("KERF_MCP_NAMESPACE")
             .unwrap_or_default()
@@ -330,6 +332,7 @@ impl KerfMcpRouter {
             _lease: None,
             dir,
             runtime,
+            catalog,
             skills,
             namespace,
             renders: Arc::default(),
@@ -338,6 +341,17 @@ impl KerfMcpRouter {
             author: Arc::new(Mutex::new(Author::kerf())),
             drawing: Arc::default(),
         })
+    }
+
+    /// Current snapshot of this project's scoped catalog (built-ins plus project `.kerflook`s).
+    pub fn catalog(&self) -> Arc<kerf_model::Catalog> {
+        self.catalog.current()
+    }
+
+    /// Refresh this project's scoped catalog from disk if `.kerf/looks` changed, returning the
+    /// latest valid snapshot.
+    pub fn refreshed_catalog(&self) -> Arc<kerf_model::Catalog> {
+        self.catalog.refresh_or_current()
     }
 
     /// Have `gate` asked before a tool call, a render or a making begins, through this router
@@ -533,7 +547,7 @@ impl KerfMcpRouter {
                     definition.description,
                     definition.input_schema,
                     move |input| {
-                        let _ = kerf_model::look::refresh_project_looks(&router.dir);
+                        let _ = router.catalog.refresh();
                         router
                             .call_base(name, input)
                             .map_err(|error| error.to_string())
@@ -571,8 +585,8 @@ impl KerfMcpRouter {
     /// What the tool `tools/list` presented as `presented_name` answers, or its refusal.
     fn answer(&self, presented_name: &str, arguments: Value) -> Result<Value, McpError> {
         // Looks another process added since, as an applied preset's; one
-        // that does not read leaves the catalog as it was.
-        let _ = kerf_model::look::refresh_project_looks(&self.dir);
+        // that does not read leaves this router's catalog as it was.
+        let _ = self.catalog.refresh();
         let name = if self.namespace.is_empty() {
             presented_name
         } else {
@@ -796,8 +810,8 @@ impl McpServer {
                         }
                     }
                 } else if uri == REFERENCE_URI {
-                    let _ = kerf_model::look::refresh_project_looks(&self.router.dir);
-                    kerf_lang::reference(kerf_model::Catalog::builtin())
+                    let catalog = self.router.catalog.refresh_or_current();
+                    kerf_lang::reference(&catalog)
                 } else if let Some(name) = uri.strip_prefix(SKILL_URI_PREFIX) {
                     let Some(skill) = kerf_skills::find_skill(self.router.skills(), name) else {
                         return Some(json_rpc_error(
@@ -808,7 +822,8 @@ impl McpServer {
                     };
                     kerf_skills::format_skill(skill)
                 } else if let Some(topic) = uri.strip_prefix(MANUAL_URI_PREFIX) {
-                    let Some((_, body)) = harness::manual::lookup(topic) else {
+                    let catalog = self.router.catalog.refresh_or_current();
+                    let Some((_, body)) = harness::manual::lookup(topic, &catalog) else {
                         return Some(json_rpc_error(
                             id,
                             -32002,

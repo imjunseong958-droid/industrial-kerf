@@ -7,7 +7,7 @@ use kerf_engine::media::derivatives::DerivativeCache;
 use kerf_lang::preset::{self, Preset};
 use kerf_lang::Clock;
 use kerf_model::look::Look;
-use kerf_model::{Catalog, Content, Id, Project, Time};
+use kerf_model::{Content, Id, Project, Time};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -69,14 +69,15 @@ impl KerfMcpRouter {
         if document.len() as u64 > MAX_PRESET_BYTES {
             return Err(invalid("preset exceeds 1 MiB"));
         }
-        let preset = preset::parse(&document, Catalog::builtin()).map_err(invalid)?;
+        let catalog = self.catalog();
+        let preset = preset::parse(&document, &catalog).map_err(invalid)?;
         Ok((document, preset))
     }
 
     /// Copy the looks a preset carries that the project lacks into its
     /// looks folder, so what the preset made keeps drawing without it.
     fn keep_looks(&self, looks: &[Look]) -> Result<(), McpError> {
-        write_looks(&self.dir, looks)
+        write_looks_in(&self.catalog, looks)
     }
 
     /// The project's preset files, the shared `presets/` library first,
@@ -177,10 +178,10 @@ impl KerfMcpRouter {
         }
         .ok_or_else(|| invalid("no sequence to save"))?;
         let name = name.unwrap_or(&sequence.name);
-        let document =
-            preset::export(project, Catalog::builtin(), &sequence.id, name).map_err(invalid)?;
+        let catalog = self.catalog();
+        let document = preset::export(project, &catalog, &sequence.id, name).map_err(invalid)?;
         // Verify the exported document before writing; an empty sequence is not a preset.
-        let preset = preset::parse(&document, Catalog::builtin()).map_err(invalid)?;
+        let preset = preset::parse(&document, &catalog).map_err(invalid)?;
         if document.len() as u64 > MAX_PRESET_BYTES {
             return Err(invalid("preset exceeds 1 MiB"));
         }
@@ -314,13 +315,9 @@ impl KerfMcpRouter {
             None => project.sequences.first(),
         }
         .ok_or_else(|| invalid("no target sequence"))?;
+        let catalog = self.catalog();
         let (script, ids) = preset::instantiate_with_ids(
-            project,
-            Catalog::builtin(),
-            &document,
-            &target.id,
-            &bindings,
-            texts,
+            project, &catalog, &document, &target.id, &bindings, texts,
         )
         .map_err(invalid)?;
         self.keep_looks(&preset.looks)?;
@@ -328,23 +325,35 @@ impl KerfMcpRouter {
     }
 }
 
-/// Write the looks a preset carries that Kerf lacks into the looks folder
-/// of the project in `directory` (never over a file already there), so what
-/// the preset made keeps drawing without it.
+/// Write the looks a preset carries that the project lacks into the looks
+/// folder of `directory` (never over a file already there), so what the
+/// preset made keeps drawing without it.
 pub fn keep_looks(directory: &Path, looks: &[Look]) -> Result<(), String> {
-    write_looks(directory, looks).map_err(|error| error.message)
+    let catalog = kerf_model::ProjectCatalog::open(directory)?;
+    keep_looks_in(&catalog, looks)
 }
 
-fn write_looks(directory: &Path, looks: &[Look]) -> Result<(), McpError> {
-    let folder = kerf_model::look::project_looks(directory);
+/// [`keep_looks`] using an existing project-scoped [`kerf_model::ProjectCatalog`],
+/// refreshing it after any new looks are written.
+pub fn keep_looks_in(
+    project_catalog: &kerf_model::ProjectCatalog,
+    looks: &[Look],
+) -> Result<(), String> {
+    write_looks_in(project_catalog, looks).map_err(|error| error.message)
+}
+
+fn write_looks_in(
+    project_catalog: &kerf_model::ProjectCatalog,
+    looks: &[Look],
+) -> Result<(), McpError> {
+    let folder = project_catalog.looks_dir();
+    let current = project_catalog.refresh_or_current();
+    let mut wrote_any = false;
     for look in looks {
-        if Catalog::builtin()
-            .look(look.id.as_str(), look.version)
-            .is_some()
-        {
+        if current.look(look.id.as_str(), look.version).is_some() {
             continue;
         }
-        fs::create_dir_all(&folder).map_err(io_error)?;
+        fs::create_dir_all(folder).map_err(io_error)?;
         let path = folder.join(format!("{}@{}.kerflook", look.id, look.version));
         let mut output = OpenOptions::new()
             .write(true)
@@ -366,8 +375,13 @@ fn write_looks(directory: &Path, looks: &[Look]) -> Result<(), McpError> {
             let _ = fs::remove_file(&path);
             return Err(io_error(error));
         }
+        wrote_any = true;
     }
-    kerf_model::look::refresh_project_looks(directory).map_err(invalid)?;
+    if wrote_any {
+        project_catalog.reload().map_err(invalid)?;
+    } else {
+        project_catalog.refresh().map_err(invalid)?;
+    }
     Ok(())
 }
 

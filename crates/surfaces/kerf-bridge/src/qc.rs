@@ -97,13 +97,14 @@ fn run(
     cancel: &CancellationToken,
 ) -> Result<Event, RuntimeError> {
     let (_, document) = client.get_document(false)?;
-    let mut project = kerf_runtime::parse_document(&document)?;
+    let catalog = shared.catalog.refresh_or_current();
+    let mut project = kerf_runtime::parse_document_with_catalog(&document, &catalog)?;
     if let Some(id) = sequence
         && !project.sequences.iter().any(|candidate| candidate.id == id)
     {
         return Ok(failed(sequence, &format!("no sequence `{id}`")));
     }
-    kerf_runtime::resolve_media_paths(&mut project, &shared.directory);
+    kerf_runtime::resolve_media_paths_with_catalog(&mut project, &catalog, &shared.directory);
     Ok(measure(&project, shared, tx, sequence, cancel))
 }
 

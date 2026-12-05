@@ -96,8 +96,12 @@ impl KerfMcpRouter {
         let seq = program(project, sequence)?;
         let seq_id = seq.id.as_str();
         let fps = sequence_fps(seq.rate);
+        let catalog = self.catalog();
         let mut resolved = project.clone();
-        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
+        if let Ok(expanded) = kerf_model::look::expand(&resolved, &catalog) {
+            resolved = expanded;
+        }
 
         let mut out = json!({
             "sequence": seq_id,

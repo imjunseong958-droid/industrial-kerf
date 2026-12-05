@@ -552,7 +552,7 @@ fn run(cli: Cli) -> Result<()> {
                 bail!("unknown preset `{preset}`: use standard, review, prores_hq or hevc_hdr");
             };
             let pass = kerf_engine::render::still::parse_pass(&pass)?;
-            let document = read_project(&project)?;
+            let (document, catalog) = read_project(&project)?;
             let started = std::time::Instant::now();
             let sound = !no_sound && pass == kerf_model::Pass::Picture && matte.is_empty();
             kerf_engine::render::render_program::<fn(f64)>(
@@ -566,7 +566,8 @@ fn run(cli: Cli) -> Result<()> {
                     pass,
                     matte,
                     sound,
-                    project_dir: project.parent().map(std::path::Path::to_path_buf),
+                    project_dir: Some(project_dir(&project).to_path_buf()),
+                    catalog: Some(catalog),
                     ..kerf_engine::render::RenderOptions::default()
                 },
                 None,
@@ -578,7 +579,7 @@ fn run(cli: Cli) -> Result<()> {
             }))?;
         }
         Commands::Loudness { project, sequence } => {
-            let document = read_project(&project)?;
+            let (document, _) = read_project(&project)?;
             let loudness = kerf_engine::analysis::loudness::measure_program(
                 &document,
                 sequence.as_deref(),
@@ -588,7 +589,7 @@ fn run(cli: Cli) -> Result<()> {
             print_json(&loudness.to_json())?;
         }
         Commands::Qc { project, sequence } => {
-            let document = read_project(&project)?;
+            let (document, _) = read_project(&project)?;
             let qc = kerf_engine::analysis::qc::picture_qc(
                 &document,
                 sequence.as_deref(),
@@ -696,16 +697,21 @@ fn project_dir(document: &std::path::Path) -> &std::path::Path {
         .unwrap_or(std::path::Path::new("."))
 }
 
-fn read_project(path: &std::path::Path) -> Result<kerf_model::Project> {
-    Ok(kerf_engine::render::still::load_project_document(path)?.0)
+fn read_project(
+    path: &std::path::Path,
+) -> Result<(kerf_model::Project, std::sync::Arc<kerf_model::Catalog>)> {
+    let (project, catalog, _) =
+        kerf_engine::render::still::load_project_document_with_catalog(path)?;
+    Ok((project, catalog))
 }
 
 /// Draw frames of a project with the compositor and write the last.
 fn draw_frame(args: &FrameArgs) -> Result<Value> {
     let pass = kerf_engine::render::still::parse_pass(&args.pass)?;
-    let project = read_project(&args.project)?;
-    let value = kerf_engine::render::still::render_frame_png(
+    let (project, catalog) = read_project(&args.project)?;
+    let value = kerf_engine::render::still::render_frame_png_with_catalog(
         &project,
+        &catalog,
         &kerf_engine::render::still::FrameOptions {
             sequence: args.sequence.clone(),
             at: args.at.clone(),

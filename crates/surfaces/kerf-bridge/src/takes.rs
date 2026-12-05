@@ -36,9 +36,15 @@ pub(crate) fn read(
     tx: &Outbox,
 ) {
     let directory = shared.directory.clone();
+    let catalog = shared.catalog.refresh_or_current();
     let asked = client
         .get_document(false)
-        .and_then(|(revision, text)| Ok((revision, kerf_runtime::parse_document(&text)?)))
+        .and_then(|(revision, text)| {
+            Ok((
+                revision,
+                kerf_runtime::parse_document_with_catalog(&text, &catalog)?,
+            ))
+        })
         .map_err(|error| error.message)
         .and_then(|(revision, project)| {
             let guide = kerf_shots::takes::guide(&project, &id)?;
@@ -52,7 +58,7 @@ pub(crate) fn read(
     let tx = tx.clone();
     let shared = shared.clone();
     shared.workers.clone().spawn("bridge:takes", move || {
-        kerf_runtime::resolve_media_paths(&mut project, &directory);
+        kerf_runtime::resolve_media_paths_with_catalog(&mut project, &catalog, &directory);
         read_each(&shared, &project, &id, &takes, &guide, revision, &tx);
     });
 }

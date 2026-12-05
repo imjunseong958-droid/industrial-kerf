@@ -29,12 +29,12 @@ type Indexed = HashMap<Id, Option<Breaks>>;
 /// Findings for every sequence of `project`, whose media paths are
 /// resolved. `facts` knows what transcripts and indexes already made of its
 /// media heard and found; nothing is analysed for a check.
-pub(crate) fn findings(project: &Project, facts: &dyn Facts) -> Vec<Finding> {
+pub(crate) fn findings(project: &Project, catalog: &Catalog, facts: &dyn Facts) -> Vec<Finding> {
     let mut findings = Vec::new();
     let mut indexed = Indexed::new();
     // What is laid over what is read as it is drawn: a look as the keys and effects it stands
     // for. One that does not expand is left as the effect it is, of which nothing is known.
-    let drawn = kerf_model::look::expand(project, Catalog::builtin()).ok();
+    let drawn = kerf_model::look::expand(project, catalog).ok();
     let drawn = drawn.as_ref().unwrap_or(project);
     for sequence in &project.sequences {
         let said = picture(project, sequence, &mut findings);
@@ -2084,7 +2084,7 @@ sequence s1 rate=24 size=1920x1080
             cuts: cuts.to_vec(),
             ..Known::default()
         };
-        findings(&project, &known)
+        findings(&project, Catalog::bundled(), &known)
             .into_iter()
             .map(|finding| (finding.code, finding.message))
             .collect()

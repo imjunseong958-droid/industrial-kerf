@@ -433,6 +433,13 @@ pub(crate) const EMPTY_SEQUENCE: &str = "sequence.empty";
 /// and what an editor would catch in the cut. `project` has its media paths
 /// resolved; `dir` is the project, whose transcripts show where words are.
 pub fn check(project: &Project, dir: &Path) -> CheckReport {
+    let catalog =
+        kerf_model::look::load_project_catalog(dir).unwrap_or_else(|_| Catalog::bundled_arc());
+    check_with_catalog(project, &catalog, dir)
+}
+
+/// [`check`] using an explicit project-scoped `catalog`.
+pub fn check_with_catalog(project: &Project, catalog: &Catalog, dir: &Path) -> CheckReport {
     let mut findings = Vec::new();
     for media in used_media(project) {
         if !Path::new(&media.path).is_file() {
@@ -480,7 +487,8 @@ pub fn check(project: &Project, dir: &Path) -> CheckReport {
             findings.push(finding);
             continue;
         }
-        if let Err(error) = kerf_engine::render::renderable(project, Some(id)) {
+        if let Err(error) = kerf_engine::render::renderable_with_catalog(project, catalog, Some(id))
+        {
             let mut finding = Finding::new(
                 Severity::Error,
                 "unrenderable",
@@ -491,7 +499,7 @@ pub fn check(project: &Project, dir: &Path) -> CheckReport {
             findings.push(finding);
         }
     }
-    for warning in kerf_model::validate(project, Catalog::builtin()) {
+    for warning in kerf_model::validate(project, catalog) {
         findings.push(Finding::new(
             if warning.is_error() {
                 Severity::Error
@@ -503,7 +511,7 @@ pub fn check(project: &Project, dir: &Path) -> CheckReport {
             warning.message,
         ));
     }
-    findings.extend(lint::findings(project, &CachedFacts::new(dir)));
+    findings.extend(lint::findings(project, catalog, &CachedFacts::new(dir)));
     findings.extend(crate::brand::findings(project, dir));
     for finding in &mut findings {
         place(project, finding);

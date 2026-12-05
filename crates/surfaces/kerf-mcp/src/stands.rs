@@ -136,6 +136,7 @@ fn entries(stood: &Stood) -> Vec<Value> {
 /// drawing its guide costs seconds and the making a minute and more.
 pub(crate) fn note(
     project: &Project,
+    catalog: &kerf_model::Catalog,
     sequence: &str,
     (from, seconds): (Option<f64>, Option<f64>),
 ) -> Option<String> {
@@ -162,7 +163,13 @@ pub(crate) fn note(
     let mut frames = vec![first, (first + last) / 2, last];
     frames.dedup();
     let times: Vec<Time> = frames.iter().map(|frame| rate.time_of(*frame)).collect();
-    let standing = kerf_engine::analysis::stands::standing(project, Some(sequence), &times).ok()?;
+    let standing = kerf_engine::analysis::stands::standing_with_catalog(
+        project,
+        catalog,
+        Some(sequence),
+        &times,
+    )
+    .ok()?;
     let mut found = Vec::new();
     for stood in &standing.clips {
         let leaves = stood.runs.iter().any(|run| run.how == How::Air);

@@ -259,12 +259,13 @@ fn write(directory: &Path, relative: &str, text: &str, replace: bool) -> Result<
 pub(crate) fn save(
     directory: &Path,
     project: &Project,
+    catalog: &Catalog,
     clip: &str,
     name: &str,
     replace: bool,
 ) -> Result<Event, String> {
     let found = find_clip(project, clip).ok_or_else(|| format!("no clip `{clip}`"))?;
-    let saved = from_clip(found, name, Catalog::builtin())?;
+    let saved = from_clip(found, name, catalog)?;
     let relative = library_path(name)?;
     write(directory, &relative, &saved.text, replace)?;
     Ok(Event::LookSaved {
@@ -280,16 +281,17 @@ pub(crate) fn save(
 /// {command: look_save}`. Only a lost connection is returned.
 pub(crate) fn save_from(
     client: &kerf_runtime::RuntimeClient,
-    directory: &Path,
+    shared: &crate::Shared,
     clip: &str,
     name: &str,
     replace: bool,
     tx: &Outbox,
 ) -> Result<(), kerf_runtime::RuntimeError> {
     let (_, document) = client.get_document(false)?;
-    let saved = kerf_runtime::parse_document(&document)
+    let catalog = shared.catalog.refresh_or_current();
+    let saved = kerf_runtime::parse_document_with_catalog(&document, &catalog)
         .map_err(|error| error.message)
-        .and_then(|project| save(directory, &project, clip, name, replace));
+        .and_then(|project| save(&shared.directory, &project, &catalog, clip, name, replace));
     match saved {
         Ok(event) => emit(tx, event),
         Err(message) => refused(tx, CommandName::LookSave, &message),
@@ -352,10 +354,10 @@ fn with_version(look: &Look, version: u32) -> Result<Look, String> {
 /// effect will name. A look the catalog already has as it is is not
 /// written again.
 pub(crate) fn keep(
-    directory: &Path,
+    project_catalog: &kerf_model::ProjectCatalog,
     look: Look,
-    catalog: &Catalog,
 ) -> Result<(String, u32), String> {
+    let catalog = project_catalog.refresh_or_current();
     let id = look.id.to_string();
     let look = match catalog.look(&id, look.version) {
         Some(known) if known.same(&look) => return Ok((id, look.version)),
@@ -373,13 +375,13 @@ pub(crate) fn keep(
     if !matches!(look.on, On::Clip | On::Title) {
         return Err(format!("`{id}` is a look for transitions, not clips"));
     }
-    let mut checked = catalog.clone();
+    let mut checked = (*catalog).clone();
     checked.define_look(look.clone())?;
-    let folder = look::project_looks(directory);
-    fs::create_dir_all(&folder).map_err(|error| format!("cannot keep {id}: {error}"))?;
+    let folder = project_catalog.looks_dir();
+    fs::create_dir_all(folder).map_err(|error| format!("cannot keep {id}: {error}"))?;
     let path: PathBuf = folder.join(format!("{id}@{}.{EXTENSION}", look.version));
     write_new(&path, &look.text)?;
-    if let Err(error) = look::refresh_project_looks(directory) {
+    if let Err(error) = project_catalog.reload() {
         // Kept, the look would fail every refresh after this one.
         if let Err(removing) = fs::remove_file(&path) {
             log::warn!(
@@ -387,7 +389,7 @@ pub(crate) fn keep(
                 path.display()
             );
         }
-        if let Err(again) = look::refresh_project_looks(directory) {
+        if let Err(again) = project_catalog.reload() {
             log::warn!("the project's looks did not install again: {again}");
         }
         return Err(error);
@@ -416,14 +418,14 @@ fn write_new(path: &Path, text: &str) -> Result<(), String> {
 /// `look_apply`: the edit that adds the look at `path` to `clip`, and the
 /// `look_applied` event that follows its state.
 pub(crate) fn apply(
-    directory: &Path,
+    project_catalog: &kerf_model::ProjectCatalog,
     project: &Project,
     clip: &str,
     path: &str,
 ) -> Result<(Vec<EditOp>, Event), String> {
     find_clip(project, clip).ok_or_else(|| format!("no clip `{clip}`"))?;
-    let read = read_file(directory, path)?;
-    let (fx, version) = keep(directory, read, Catalog::builtin())?;
+    let read = read_file(project_catalog.project_dir(), path)?;
+    let (fx, version) = keep(project_catalog, read)?;
     let op = EditOp::FxAdd {
         clip: clip.to_owned(),
         fx: fx.clone(),
@@ -463,7 +465,15 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let project = program();
         let event = serde_json::to_value(
-            save(directory.path(), &project, "c1", "Harbor warm", false).unwrap(),
+            save(
+                directory.path(),
+                &project,
+                Catalog::bundled(),
+                "c1",
+                "Harbor warm",
+                false,
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(event["type"], "look_saved");
@@ -473,12 +483,34 @@ mod tests {
         assert!(fs::read_to_string(&file)
             .unwrap()
             .contains("look.harbor_warm"));
-        assert!(save(directory.path(), &project, "c1", "Harbor warm", false)
-            .unwrap_err()
-            .contains("already exists"));
-        save(directory.path(), &project, "c1", "Harbor warm", true).unwrap();
-        assert!(save(directory.path(), &project, "nope", "X", false)
-            .unwrap_err()
-            .contains("no clip"));
+        assert!(save(
+            directory.path(),
+            &project,
+            Catalog::bundled(),
+            "c1",
+            "Harbor warm",
+            false,
+        )
+        .unwrap_err()
+        .contains("already exists"));
+        save(
+            directory.path(),
+            &project,
+            Catalog::bundled(),
+            "c1",
+            "Harbor warm",
+            true,
+        )
+        .unwrap();
+        assert!(save(
+            directory.path(),
+            &project,
+            Catalog::bundled(),
+            "nope",
+            "X",
+            false,
+        )
+        .unwrap_err()
+        .contains("no clip"));
     }
 }

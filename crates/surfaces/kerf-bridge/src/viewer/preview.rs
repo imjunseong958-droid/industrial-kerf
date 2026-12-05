@@ -140,8 +140,9 @@ fn spawn_render(
     shared.workers.clone().spawn("bridge:preview", move || {
         let revision = shared.revision.load(Ordering::SeqCst);
         let result = export(&client, &request, turn, &tx, &shared);
+        let catalog = shared.catalog.refresh_or_current();
         let rendered = result.as_ref().ok().and_then(|(output, document)| {
-            let program = kerf_runtime::parse_document(document).ok()?;
+            let program = kerf_runtime::parse_document_with_catalog(document, &catalog).ok()?;
             let project = rendered_preview(
                 &program,
                 request.sequence.as_deref(),

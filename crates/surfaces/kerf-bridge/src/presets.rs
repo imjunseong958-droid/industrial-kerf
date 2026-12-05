@@ -42,10 +42,10 @@ pub(crate) fn library_files(directory: &Path) -> Vec<PathBuf> {
 
 /// The `preset_library` event for the project in `directory`: the
 /// presets, and the effects presets saved in `presets/looks/`.
-pub(crate) fn library(directory: &Path) -> Event {
+pub(crate) fn library(directory: &Path, catalog: &Catalog) -> Event {
     let presets = library_files(directory)
         .iter()
-        .map(|relative| entry(directory, relative))
+        .map(|relative| entry(directory, relative, catalog))
         .collect();
     Event::PresetLibrary(PresetLibrary {
         directory: directory.join(PRESETS_DIR).to_string_lossy().into_owned(),
@@ -123,9 +123,9 @@ fn looks(directory: &Path) -> Vec<LookEntry> {
 
 /// One library entry: what the preset needs, and who last changed it when
 /// the project is in a repository.
-fn entry(directory: &Path, relative: &Path) -> PresetEntry {
+fn entry(directory: &Path, relative: &Path, catalog: &Catalog) -> PresetEntry {
     let path = relative.to_string_lossy().replace('\\', "/");
-    let mut entry = match read(&directory.join(relative)) {
+    let mut entry = match read_with_catalog(&directory.join(relative), catalog) {
         Ok((_, preset)) => {
             let (slots, texts) = summary(&preset);
             PresetEntry {
@@ -161,8 +161,16 @@ fn entry(directory: &Path, relative: &Path) -> PresetEntry {
     entry
 }
 
-/// A preset file's text and what it reads as.
+/// A preset file's text and what it reads as against [`Catalog::builtin`].
 pub(crate) fn read(path: &Path) -> Result<(String, Preset), String> {
+    read_with_catalog(path, Catalog::builtin())
+}
+
+/// A preset file's text and what it reads as against `catalog`.
+pub(crate) fn read_with_catalog(
+    path: &Path,
+    catalog: &Catalog,
+) -> Result<(String, Preset), String> {
     if path.extension().and_then(|e| e.to_str()) != Some(EXTENSION) {
         return Err("preset files must use the .kerfpreset extension".into());
     }
@@ -176,7 +184,7 @@ pub(crate) fn read(path: &Path) -> Result<(String, Preset), String> {
     if document.len() as u64 > MAX_PRESET_BYTES {
         return Err("preset exceeds 1 MiB".into());
     }
-    let preset = preset::parse(&document, Catalog::builtin())?;
+    let preset = preset::parse(&document, catalog)?;
     Ok((document, preset))
 }
 
@@ -227,7 +235,11 @@ fn clips_using(pattern: &Project, slot: &Id) -> usize {
 
 /// The program (the first sequence) as a preset document named `name`,
 /// else after the sequence, checked to read back.
-pub(crate) fn export_program(project: &Project, name: Option<&str>) -> Result<String, String> {
+pub(crate) fn export_program(
+    project: &Project,
+    catalog: &Catalog,
+    name: Option<&str>,
+) -> Result<String, String> {
     let sequence = project
         .sequences
         .first()
@@ -236,8 +248,8 @@ pub(crate) fn export_program(project: &Project, name: Option<&str>) -> Result<St
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .unwrap_or(&sequence.name);
-    let document = preset::export(project, Catalog::builtin(), &sequence.id, name)?;
-    preset::parse(&document, Catalog::builtin())?;
+    let document = preset::export(project, catalog, &sequence.id, name)?;
+    preset::parse(&document, catalog)?;
     if document.len() as u64 > MAX_PRESET_BYTES {
         return Err("preset exceeds 1 MiB".into());
     }
@@ -308,7 +320,7 @@ mod tests {
     #[test]
     fn saving_names_the_file_after_the_preset_and_never_overwrites() {
         let directory = tempfile::tempdir().unwrap();
-        let document = export_program(&program(), Some("Quick Cut")).unwrap();
+        let document = export_program(&program(), Catalog::bundled(), Some("Quick Cut")).unwrap();
         assert!(
             document.contains("project name=\"Quick Cut\""),
             "{document}"
@@ -320,7 +332,7 @@ mod tests {
             document
         );
 
-        let other = export_program(&program(), Some("Other")).unwrap();
+        let other = export_program(&program(), Catalog::bundled(), Some("Other")).unwrap();
         let refused = save(directory.path(), "Quick Cut", &other, false).unwrap_err();
         assert!(refused.contains("already exists"), "{refused}");
         assert_eq!(

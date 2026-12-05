@@ -7,7 +7,7 @@
 //! `fx <clip> add color.asccdl …` script.
 
 use super::tools::MatchGradeInput;
-use super::{catalog, program, program_position};
+use super::{program, program_position};
 use crate::{KerfMcpRouter, McpCode, McpError};
 use kerf_compose::{Accel, ComposeOptions, Compositor};
 use kerf_kernel::autograde::{extract_srgb_samples, solve_cdl_match_sliced_ot};
@@ -71,13 +71,14 @@ impl KerfMcpRouter {
             ));
         }
 
+        let catalog = self.catalog();
         let mut resolved = project.clone();
-        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
         let scale = (MATCH_WIDTH / f64::from(seq.width.max(1))).clamp(0.1, 1.0);
 
         let compositor = Compositor::new(
             &resolved,
-            catalog(),
+            &catalog,
             &ComposeOptions {
                 sequence: Some(seq.id.to_string()),
                 accel: Accel::Always,
@@ -122,7 +123,7 @@ impl KerfMcpRouter {
             ref_project.sequences.push(ref_seq);
             let ref_comp = Compositor::new(
                 &ref_project,
-                catalog(),
+                &catalog,
                 &ComposeOptions {
                     sequence: Some(target_seq_id.to_string()),
                     accel: Accel::Always,

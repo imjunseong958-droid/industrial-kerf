@@ -7,7 +7,8 @@
 
 use anyhow::{anyhow, bail, Result};
 use kerf_engine::render::still::{
-    load_project_document, parse_pass, render_frame_png, FrameOptions,
+    load_project_document, load_project_document_with_catalog, parse_pass,
+    render_frame_png_with_catalog, FrameOptions,
 };
 use kerf_engine::CancellationToken;
 use kerf_model::{Catalog, Domain, FxDef, FxKind, ParamDef, ParamType};
@@ -201,9 +202,10 @@ fn project_folder(document: &Path) -> &Path {
 pub(crate) fn run_frame(args: &FrameArgs, requested_dir: Option<&Path>) -> Result<()> {
     let path = resolve_document(args.project.as_deref(), requested_dir)?;
     let pass = parse_pass(&args.pass)?;
-    let (project, _) = load_project_document(&path)?;
-    let report = render_frame_png(
+    let (project, catalog, _) = load_project_document_with_catalog(&path)?;
+    let report = render_frame_png_with_catalog(
         &project,
+        &catalog,
         &FrameOptions {
             sequence: args.sequence.clone(),
             at: args.at.clone(),
@@ -230,7 +232,7 @@ pub(crate) fn run_render(args: &RenderArgs, requested_dir: Option<&Path>) -> Res
     };
     let path = resolve_document(args.project.as_deref(), requested_dir)?;
     let pass = parse_pass(&args.pass)?;
-    let (document, _) = load_project_document(&path)?;
+    let (document, catalog, _) = load_project_document_with_catalog(&path)?;
     if let Some(parent) = args.out.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -250,6 +252,7 @@ pub(crate) fn run_render(args: &RenderArgs, requested_dir: Option<&Path>) -> Res
             matte: args.matte.clone(),
             sound,
             project_dir: Some(project_folder(&path).to_path_buf()),
+            catalog: Some(catalog),
             frame_cache: if args.no_cache {
                 kerf_engine::render::CacheFolder::Off
             } else {
@@ -337,7 +340,7 @@ pub(crate) fn run_check(
     let text = std::fs::read_to_string(&path)
         .map_err(|error| anyhow!("reading {}: {error}", path.display()))?;
     let folder = project_folder(&path);
-    kerf_model::look::install_project_looks(folder).map_err(anyhow::Error::msg)?;
+    let catalog = kerf_model::look::load_project_catalog(folder).map_err(anyhow::Error::msg)?;
     kerf_engine::render::still::install_project_fonts(folder);
 
     let mut applied_scripts: Vec<String> = Vec::new();
@@ -346,7 +349,7 @@ pub(crate) fn run_check(
 
     if apply_fixes
         && let Ok((proj, errors, warnings)) =
-            kerf_lang::parse_document_relaxed(&current_text, Catalog::builtin())
+            kerf_lang::parse_document_relaxed(&current_text, &catalog)
     {
         let mut all_diags = errors;
         all_diags.extend(warnings);
@@ -358,7 +361,7 @@ pub(crate) fn run_check(
                 let Some(script) = fix.get("script").and_then(Value::as_str) else {
                     continue;
                 };
-                match kerf_lang::apply_script(&working, Catalog::builtin(), script) {
+                match kerf_lang::apply_script(&working, &catalog, script) {
                     Ok(applied) => {
                         working = applied.project;
                         applied_scripts.push(script.to_owned());
@@ -375,7 +378,7 @@ pub(crate) fn run_check(
             if changed {
                 let updated = kerf_lang::print_document(
                     &working,
-                    Catalog::builtin(),
+                    &catalog,
                     kerf_lang::PrintOptions::default(),
                 );
                 std::fs::write(&path, &updated)?;
@@ -384,10 +387,10 @@ pub(crate) fn run_check(
         }
     }
 
-    match kerf_lang::parse_document(&current_text, Catalog::builtin()) {
+    match kerf_lang::parse_document(&current_text, &catalog) {
         Ok(mut parsed) => {
             let fixes = extract_suggested_scripts(&parsed.warnings);
-            parsed.project.resolve_paths(Catalog::builtin(), folder);
+            parsed.project.resolve_paths(&catalog, folder);
             let missing_media: Vec<Value> = parsed
                 .project
                 .media
@@ -501,7 +504,7 @@ pub(crate) fn run_qc(
 
 pub(crate) fn run_inspect(args: &InspectArgs, requested_dir: Option<&Path>) -> Result<()> {
     let path = resolve_document(args.project.as_deref(), requested_dir)?;
-    let (document, _) = load_project_document(&path)?;
+    let (document, catalog, _) = load_project_document_with_catalog(&path)?;
     let seq = match args.sequence.as_deref() {
         Some(id) => document
             .sequence(id)
@@ -530,8 +533,12 @@ pub(crate) fn run_inspect(args: &InspectArgs, requested_dir: Option<&Path>) -> R
                 rate.time_of(frame_idx)
             }
         };
-        let report =
-            kerf_engine::analysis::shows::inspect_frame(&document, Some(seq.id.as_str()), time)?;
+        let report = kerf_engine::analysis::shows::inspect_frame_with_catalog(
+            &document,
+            &catalog,
+            Some(seq.id.as_str()),
+            time,
+        )?;
         frames.push(report);
     }
     if frames.len() == 1 {
@@ -564,7 +571,7 @@ pub(crate) fn run_edit(
             .map_err(|error| anyhow!("reading {}: {error}", args.script.display()))?
     };
     let folder = project_folder(&path);
-    kerf_model::look::install_project_looks(folder).map_err(anyhow::Error::msg)?;
+    let catalog = kerf_model::look::load_project_catalog(folder).map_err(anyhow::Error::msg)?;
 
     let (runtime, base_revision, before_text) = if args.propose {
         let canonical_doc = folder.join("project.kerf");
@@ -586,7 +593,7 @@ pub(crate) fn run_edit(
         (None, None, text)
     };
 
-    let parsed = kerf_lang::parse_document(&before_text, Catalog::builtin()).map_err(|errs| {
+    let parsed = kerf_lang::parse_document(&before_text, &catalog).map_err(|errs| {
         anyhow!(
             "parsing {}: {}",
             path.display(),
@@ -607,27 +614,23 @@ pub(crate) fn run_edit(
             )
         })?;
     let facts = kerf_runtime::CachedFacts::new(folder);
-    let applied = kerf_lang::apply_script_expanded_with(
-        &parsed.project,
-        Catalog::builtin(),
-        &facts,
-        &expanded,
-    )
-    .map_err(|errs| {
-        anyhow!(
-            "edit script failed: {}",
-            errs.iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; ")
-        )
-    })?;
+    let applied =
+        kerf_lang::apply_script_expanded_with(&parsed.project, &catalog, &facts, &expanded)
+            .map_err(|errs| {
+                anyhow!(
+                    "edit script failed: {}",
+                    errs.iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                )
+            })?;
     let after_text = kerf_lang::print_document(
         &applied.project,
-        Catalog::builtin(),
+        &catalog,
         kerf_lang::PrintOptions::default(),
     );
-    let post_warnings: Vec<String> = kerf_model::validate(&applied.project, Catalog::builtin())
+    let post_warnings: Vec<String> = kerf_model::validate(&applied.project, &catalog)
         .into_iter()
         .filter(|d| d.severity == kerf_model::Severity::Warning)
         .map(|d| d.to_string())

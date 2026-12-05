@@ -19,9 +19,10 @@ impl KerfMcpRouter {
     /// media's steps have yet to make, who and what its shots show, its brand, and the models
     /// set up.
     pub(super) fn overview(&self) -> Result<Value, McpError> {
+        let catalog = self.catalog();
         let (revision, document) = self.runtime.get_document(true)?;
         let state = self.runtime.get_state()?;
-        let project = parse(&document).ok();
+        let project = parse(&document, &catalog).ok();
         let unplaced = project
             .as_ref()
             .map_or_else(Vec::new, |project| self.unplaced(project));
@@ -92,8 +93,9 @@ impl KerfMcpRouter {
 
     /// `look` with no arguments adds this: footage in the project's folder not yet in the document.
     fn unplaced(&self, project: &Project) -> Vec<String> {
+        let catalog = self.catalog();
         let mut resolved = project.clone();
-        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
         let known: Vec<std::path::PathBuf> = resolved
             .media
             .iter()
@@ -156,12 +158,18 @@ impl KerfMcpRouter {
                 let note = match read.iter().find(|(told, _)| *told == part) {
                     Some((_, note)) => note.clone(),
                     None => {
+                        let catalog = self.catalog();
                         let resolved = resolved.get_or_init(|| {
                             let mut resolved = project.clone();
-                            kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
+                            kerf_runtime::resolve_media_paths_with_catalog(
+                                &mut resolved,
+                                &catalog,
+                                &self.dir,
+                            );
                             resolved
                         });
-                        let note = crate::stands::note(resolved, sequence, (*from, *seconds));
+                        let note =
+                            crate::stands::note(resolved, &catalog, sequence, (*from, *seconds));
                         read.push((part, note.clone()));
                         note
                     }
@@ -346,8 +354,9 @@ impl KerfMcpRouter {
         let mut placed: Vec<(PathBuf, String)> = Vec::new();
         let mut taken: Vec<String> = Vec::new();
         if let Some(project) = &project {
+            let catalog = self.catalog();
             let mut resolved = project.clone();
-            kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
+            kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
             placed = resolved
                 .media
                 .iter()

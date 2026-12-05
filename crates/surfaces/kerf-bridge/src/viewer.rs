@@ -297,7 +297,9 @@ impl Player {
         } else {
             shared.active_sequence()
         };
-        let plan = kerf_playback::preview_plan_for(&project, active_seq.as_deref());
+        let catalog = shared.catalog();
+        let plan =
+            kerf_playback::preview_plan_for_with_catalog(&project, &catalog, active_seq.as_deref());
         let message = plan
             .reasons
             .iter()
@@ -379,7 +381,8 @@ impl Player {
                 .with_composited(composited)
                 .with_pass(pass)
                 .with_sequence(active_seq)
-                .with_drawers(shared.drawers.clone()),
+                .with_drawers(shared.drawers.clone())
+                .with_catalog(shared.catalog()),
         ) {
             Ok(session) => {
                 // The new session goes on as the last one was; where it cannot, it plays as it

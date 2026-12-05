@@ -648,10 +648,20 @@ fn plain(number: f64, places: i32) -> String {
 /// of more than [`MOST_FRAMES`]. A mesh's file is read from where the project's paths say,
 /// so resolve them first.
 pub fn standing(project: &Project, sequence: Option<&str>, at: &[Time]) -> Result<Standing> {
+    standing_with_catalog(project, Catalog::bundled(), sequence, at)
+}
+
+/// [`standing`] using an explicit project-scoped `catalog`.
+pub fn standing_with_catalog(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: Option<&str>,
+    at: &[Time],
+) -> Result<Standing> {
     let target = crate::program::program_sequence(project, sequence)?;
     let compositor = Compositor::new(
         project,
-        Catalog::builtin(),
+        catalog,
         &ComposeOptions {
             sequence: Some(target.id.to_string()),
             ..ComposeOptions::default()

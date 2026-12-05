@@ -8,7 +8,7 @@
 use crate::id::Id;
 use crate::value::{Param, Rgba, Value};
 use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ParamType {
@@ -577,12 +577,12 @@ impl Catalog {
         self.mask_props.iter().find(|param| param.name == name)
     }
 
-    /// The catalog this process draws with: the built-in effects, the looks
-    /// bundled with Kerf, and the open project's looks once
-    /// [`Catalog::install_looks`] adds them.
+    /// The built-in effects and the looks bundled with Kerf.
+    ///
+    /// Immutable process-wide baseline; project-local looks are layered onto this
+    /// per project via [`Catalog::with_looks`] and [`crate::look::ProjectCatalog`].
     pub fn builtin() -> &'static Self {
-        let installed = *INSTALLED.read().unwrap_or_else(PoisonError::into_inner);
-        installed.unwrap_or_else(Self::bundled)
+        Self::bundled()
     }
 
     /// The built-in effects and the looks bundled with Kerf.
@@ -591,28 +591,25 @@ impl Catalog {
         BUNDLED.get_or_init(builtin_catalog)
     }
 
-    /// Draw with `looks` (a project's) on top of the bundled catalog from
-    /// now on. A look that does not check, or claims an id and version
-    /// another look has, is an error that names both.
-    pub fn install_looks(looks: Vec<crate::look::Look>) -> Result<(), String> {
+    /// Shared `Arc` view of the bundled catalog, reused across projects with no custom looks.
+    pub fn bundled_arc() -> Arc<Self> {
+        static BUNDLED_ARC: OnceLock<Arc<Catalog>> = OnceLock::new();
+        Arc::clone(BUNDLED_ARC.get_or_init(|| Arc::new(Self::bundled().clone())))
+    }
+
+    /// Build a scoped catalog layering `looks` (a project's local looks) on top of the
+    /// bundled catalog, without mutating any process-global state or leaking memory.
+    /// A look that does not check, or claims an id and version another look has, is an
+    /// error that names both.
+    pub fn with_looks(looks: Vec<crate::look::Look>) -> Result<Arc<Self>, String> {
+        if looks.is_empty() {
+            return Ok(Self::bundled_arc());
+        }
         let mut catalog = Self::bundled().clone();
         for look in looks {
             catalog.define_look(look)?;
         }
-        // Kept for the life of the process: every reader holds `&'static`.
-        // So one is made once for each set of looks, and installing a set
-        // again (a router per command does) reuses it.
-        let mut made = MADE.lock().unwrap_or_else(PoisonError::into_inner);
-        let catalog = match made.iter().find(|made| ***made == catalog) {
-            Some(made) => *made,
-            None => {
-                let catalog: &'static Catalog = Box::leak(Box::new(catalog));
-                made.push(catalog);
-                catalog
-            }
-        };
-        *INSTALLED.write().unwrap_or_else(PoisonError::into_inner) = Some(catalog);
-        Ok(())
+        Ok(Arc::new(catalog))
     }
 
     /// Add a look: it checks against the built-in effects, and lists as an
@@ -663,13 +660,6 @@ impl Catalog {
         self.looks.values()
     }
 }
-
-/// The catalog [`Catalog::install_looks`] made, once it has.
-static INSTALLED: RwLock<Option<&'static Catalog>> = RwLock::new(None);
-
-/// Every catalog [`Catalog::install_looks`] has made, one for each set of
-/// looks installed.
-static MADE: Mutex<Vec<&'static Catalog>> = Mutex::new(Vec::new());
 
 /// The looks bundled with Kerf: ordinary look files.
 const BUNDLED_LOOKS: &[(&str, &str)] = &[

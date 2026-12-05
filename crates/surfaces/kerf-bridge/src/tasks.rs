@@ -580,14 +580,14 @@ fn start_from_preset(
             .map_err(message)?;
         imported.push(media);
     }
-    // Judge which looks Kerf lacks against this project's own, not those of
-    // a project this process opened before.
-    kerf_model::look::install_project_looks(directory)?;
+    // Judge which looks the project lacks against this project's own scoped catalog.
+    let project_catalog = kerf_model::ProjectCatalog::open(directory)?;
     kerf_engine::render::still::install_project_fonts(directory);
-    kerf_mcp::keep_looks(directory, &prepared.preset.looks)?;
+    kerf_mcp::keep_looks_in(&project_catalog, &prepared.preset.looks)?;
+    let catalog = project_catalog.current();
     progress("Applying the preset…");
     let (revision, text) = client.get_document(false).map_err(message)?;
-    let project = kerf_runtime::parse_document(&text).map_err(message)?;
+    let project = kerf_runtime::parse_document_with_catalog(&text, &catalog).map_err(message)?;
     let target = project
         .sequences
         .first()
@@ -611,7 +611,7 @@ fn start_from_preset(
     }
     let script = preset::instantiate(
         &project,
-        Catalog::builtin(),
+        &catalog,
         &prepared.document,
         &target,
         &bindings,

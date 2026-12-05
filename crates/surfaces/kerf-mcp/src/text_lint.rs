@@ -582,6 +582,7 @@ fn steady_moments(clip: &Clip) -> Vec<Time> {
 /// once told not to.
 pub(crate) fn contrast_of(
     project: &Project,
+    catalog: &Catalog,
     sequence: &Sequence,
     range: (Time, Time),
     mut going_on: impl FnMut(f64) -> bool,
@@ -596,7 +597,7 @@ pub(crate) fn contrast_of(
         if !going_on((drawn as f64 / room as f64).min(1.0)) {
             return None;
         }
-        kerf_engine::render::still::draw_frame(shown, Some(id), at, scale)
+        kerf_engine::render::still::draw_frame_with_catalog(shown, catalog, Some(id), at, scale)
             .ok()
             .map(|frame| (frame.width, frame.height, frame.rgba))
     };

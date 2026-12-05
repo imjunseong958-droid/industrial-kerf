@@ -100,10 +100,10 @@ pub struct Showing {
     pub unread: Vec<String>,
 }
 
-fn compositor(project: &Project, sequence: &str) -> Result<Compositor> {
+fn compositor(project: &Project, catalog: &Catalog, sequence: &str) -> Result<Compositor> {
     Ok(Compositor::new(
         project,
-        Catalog::builtin(),
+        catalog,
         &ComposeOptions {
             sequence: Some(sequence.to_owned()),
             pass: Pass::Ids,
@@ -305,9 +305,19 @@ impl<'a> Order<'a> {
 /// at sequence time `at`. Media is read from where the project's paths say,
 /// so resolve them first.
 pub fn showing(project: &Project, sequence: Option<&str>, at: Time) -> Result<Showing> {
+    showing_with_catalog(project, Catalog::bundled(), sequence, at)
+}
+
+/// [`showing`] using an explicit project-scoped `catalog`.
+pub fn showing_with_catalog(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: Option<&str>,
+    at: Time,
+) -> Result<Showing> {
     let target = crate::program::program_sequence(project, sequence)?;
     let id = target.id.to_string();
-    let whole = compositor(project, &id)?;
+    let whole = compositor(project, catalog, &id)?;
     let colors = whole.ids();
     let scale = (HEIGHT / f64::from(target.height.max(1))).min(1.0);
 
@@ -346,13 +356,13 @@ pub fn showing(project: &Project, sequence: Option<&str>, at: Time) -> Result<Sh
         whole
     } else {
         let out = |clip: &kerf_model::Clip| unread.iter().any(|left| left.id == clip.id);
-        compositor(&with_clear(project, &id, out), &id)?
+        compositor(&with_clear(project, &id, out), catalog, &id)?
     };
 
     let one = |(clip, place): &(&kerf_model::Clip, usize)| -> Result<Alone> {
         // The frame with the others clear: they still move what is parented to them.
         let others_clear = with_clear(project, &id, |other| other.id != clip.id);
-        let there = compositor(&others_clear, &id)?.frame(at, scale);
+        let there = compositor(&others_clear, catalog, &id)?.frame(at, scale);
         Ok(Alone::read(&there, *place, &colors[*place].1))
     };
     // Each clip alone is a frame of its own that waits on no other, so they are
@@ -630,6 +640,16 @@ pub fn inspect_frame(
     sequence: Option<&str>,
     at: Time,
 ) -> Result<FrameInspection> {
+    inspect_frame_with_catalog(project, Catalog::bundled(), sequence, at)
+}
+
+/// [`inspect_frame`] using an explicit project-scoped `catalog`.
+pub fn inspect_frame_with_catalog(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: Option<&str>,
+    at: Time,
+) -> Result<FrameInspection> {
     let seq = match sequence {
         Some(id) => project
             .sequence(id)
@@ -639,7 +659,7 @@ pub fn inspect_frame(
             .first()
             .ok_or_else(|| crate::error::EngineError::msg("project has no sequences"))?,
     };
-    let shown = showing(project, Some(seq.id.as_str()), at)?;
+    let shown = showing_with_catalog(project, catalog, Some(seq.id.as_str()), at)?;
     let mut inspection = analyze_showing(seq, &shown, at);
 
     // Propagate 3D `mesh` subjects from active nested `Content::Sequence` clips (depth 1) so
@@ -683,7 +703,9 @@ pub fn inspect_frame(
             } else {
                 raw_child_t.max(Time::ZERO)
             };
-            let Ok(child_shown) = showing(project, Some(child_id.as_str()), child_t) else {
+            let Ok(child_shown) =
+                showing_with_catalog(project, catalog, Some(child_id.as_str()), child_t)
+            else {
                 continue;
             };
             let child_insp = analyze_showing(child_seq, &child_shown, child_t);

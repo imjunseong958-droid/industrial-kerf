@@ -75,9 +75,10 @@ pub(crate) fn make(
     tx: &Outbox,
 ) {
     let directory = shared.directory.as_path();
+    let catalog = shared.catalog.refresh_or_current();
     let planned = client
         .get_document(false)
-        .and_then(|(_, text)| kerf_runtime::parse_document(&text))
+        .and_then(|(_, text)| kerf_runtime::parse_document_with_catalog(&text, &catalog))
         .map_err(BridgeError::from)
         .and_then(|project| {
             let models = kerf_generate::Generator::load()?;
@@ -310,9 +311,10 @@ pub(crate) fn cast(
         })
         .collect();
     // The shots that want making as the cast stands, so a change to it says what it costs.
+    let catalog = shared.catalog.refresh_or_current();
     let to_make: Vec<CastToMake> = client
         .get_document(false)
-        .and_then(|(_, text)| kerf_runtime::parse_document(&text))
+        .and_then(|(_, text)| kerf_runtime::parse_document_with_catalog(&text, &catalog))
         .map(|project| {
             kerf_engine::recipe::shots(&project, directory)
                 .into_iter()

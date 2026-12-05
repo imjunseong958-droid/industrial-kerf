@@ -8,7 +8,7 @@ use super::tools::DirectInput;
 use super::{program, program_position};
 use crate::{KerfMcpRouter, McpCode, McpError};
 use kerf_compose::sequence_world_spec;
-use kerf_model::{Catalog, Clip, Content, Project, Sequence, Time, TrackKind};
+use kerf_model::{Clip, Content, Project, Sequence, Time, TrackKind};
 use kerf_sim::{
     plan_tracking_camera, solve_cbf_avoidance, solve_launch_velocity, ActorTrack, CbfConfig,
     TrajectoryGoal, WorldTimeline,
@@ -111,7 +111,8 @@ impl KerfMcpRouter {
             return separate_actors(seq, revision, req);
         }
 
-        let Some(world) = sequence_world_spec(project, Catalog::builtin(), Some(seq.id.as_str()))
+        let catalog = self.catalog();
+        let Some(world) = sequence_world_spec(project, &catalog, Some(seq.id.as_str()))
             .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?
         else {
             return Err(McpError::new(
@@ -630,7 +631,7 @@ sequence s1 rate=24 size=1280x720 audio=48000
     clip b gen=mesh@1 at=24f dur=24f
       set kind=box three_d=true x={0f:0.4 24f:-0.4} z=2.0
 "#;
-        let project = parse_document(doc, Catalog::builtin())
+        let project = parse_document(doc, kerf_model::Catalog::builtin())
             .expect("parses")
             .project;
         let seq = &project.sequences[0];

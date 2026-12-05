@@ -35,8 +35,9 @@ impl KerfMcpRouter {
             "from": clock.print_position(from),
             "to": clock.print_position(to),
         });
+        let catalog = self.catalog();
         for (side, project, other) in [("before", before, after), ("after", after, before)] {
-            let times = preview_times(project, other, sequence.id.as_str());
+            let times = preview_times(project, other, &catalog, sequence.id.as_str());
             if times.is_empty() {
                 result[side] = json!({"empty": true});
                 continue;
@@ -248,7 +249,7 @@ fn shown_most(clip: &Clip, rate: kerf_model::Rate) -> Time {
 /// [`PREVIEW_FRAMES`] of them at most, in order: the generators' frames, as a
 /// title's first and last frame may show none of it, and the earliest of the
 /// rest.
-fn preview_times(side: &Project, other: &Project, sequence: &str) -> Vec<Time> {
+fn preview_times(side: &Project, other: &Project, catalog: &Catalog, sequence: &str) -> Vec<Time> {
     let Some(sequence) = side.sequence(sequence) else {
         return Vec::new();
     };
@@ -256,7 +257,7 @@ fn preview_times(side: &Project, other: &Project, sequence: &str) -> Vec<Time> {
     let rate = sequence.rate;
     // How much a generator shows is of what is drawn: a look as the keys it
     // stands for. One that does not expand is read as it is.
-    let drawn = kerf_model::look::expand(side, Catalog::builtin()).ok();
+    let drawn = kerf_model::look::expand(side, catalog).ok();
     let drawn = drawn
         .as_ref()
         .and_then(|drawn| drawn.sequence(sequence.id.as_str()));

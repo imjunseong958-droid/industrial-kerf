@@ -44,11 +44,17 @@ pub use kerf_protocol::{
     ViewSequence, ViewSource, ViewSpeedKey, ViewTake, ViewTrack, ViewTrackKind, ViewTransition,
     MAX_PROPOSALS, MAX_RENDER_RANGE_SECONDS,
 };
-pub use kernel::{resolve_media_paths, use_proxies, CachedFacts, RATE_NEEDS_EMPTY};
+pub use kernel::{
+    resolve_media_paths, resolve_media_paths_with_catalog, use_proxies, CachedFacts,
+    RATE_NEEDS_EMPTY,
+};
 pub use render::{render_cancel_path, run_render_job};
-pub use timeline::{clip_properties, fx_catalog_all, timeline_view_for};
+pub use timeline::{
+    clip_properties, fx_catalog_all, fx_catalog_all_with_catalog, timeline_view_for,
+    timeline_view_for_with_catalog,
+};
 
-use kerf_model::Project;
+use kerf_model::{Catalog, Project};
 use runtime::runtime_actor;
 use serde_json::Value;
 use std::path::Path;
@@ -128,7 +134,12 @@ fn unique_id() -> String {
 
 /// Read a `.kerf` document, such as one a render job or a snapshot carries.
 pub fn parse_document(text: &str) -> Result<Project, RuntimeError> {
-    kernel::parse(text)
+    parse_document_with_catalog(text, Catalog::bundled())
+}
+
+/// [`parse_document`] using an explicit project-scoped `catalog`.
+pub fn parse_document_with_catalog(text: &str, catalog: &Catalog) -> Result<Project, RuntimeError> {
+    kernel::parse(text, catalog)
 }
 
 /// The timeline view of `document` as a proposal's `script` would leave it,
@@ -144,12 +155,26 @@ pub fn proposal_timeline_view_for(
     script: &str,
     sequence: Option<&str>,
 ) -> Result<TimelineView, RuntimeError> {
-    let project = kernel::parse(document)?;
+    proposal_timeline_view_for_with_catalog(document, script, Catalog::bundled(), sequence)
+}
+
+/// [`proposal_timeline_view_for`] using an explicit project-scoped `catalog`.
+pub fn proposal_timeline_view_for_with_catalog(
+    document: &str,
+    script: &str,
+    catalog: &Catalog,
+    sequence: Option<&str>,
+) -> Result<TimelineView, RuntimeError> {
+    let project = kernel::parse(document, catalog)?;
     let edited = kernel::Edit::Script {
         script: script.to_string(),
     }
-    .run(&project, &kerf_lang::NoFacts)?;
-    Ok(timeline::timeline_view_for(&edited.project, sequence))
+    .run(&project, catalog, &kerf_lang::NoFacts)?;
+    Ok(timeline::timeline_view_for_with_catalog(
+        &edited.project,
+        catalog,
+        sequence,
+    ))
 }
 
 /// [`proposal_timeline_view`] as JSON, in the same shape as a snapshot's

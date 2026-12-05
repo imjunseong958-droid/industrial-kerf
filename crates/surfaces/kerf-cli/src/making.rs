@@ -5,6 +5,12 @@ use crate::{confirmed, in_step, operation_key, runtime_error, runtime_for};
 use anyhow::{anyhow, bail, Result};
 use std::path::Path;
 
+fn parse_project(directory: &Path, document: &str) -> Result<kerf_model::Project> {
+    let catalog = kerf_model::look::load_project_catalog(directory)
+        .unwrap_or_else(|_| kerf_model::Catalog::bundled_arc());
+    kerf_runtime::parse_document_with_catalog(document, &catalog).map_err(runtime_error)
+}
+
 pub(crate) fn run_make(
     directory: &Path,
     kerfd: Option<&Path>,
@@ -15,7 +21,7 @@ pub(crate) fn run_make(
     let runtime = runtime_for(directory, kerfd)?;
     let state = runtime.get_state().map_err(runtime_error)?;
     in_step(&state)?;
-    let project = kerf_runtime::parse_document(&state.document).map_err(runtime_error)?;
+    let project = parse_project(directory, &state.document)?;
     let models = kerf_generate::Generator::load().map_err(|error| anyhow!(error))?;
     // One making is the recipe as it is written. Several are rolls of it, each with its seeds
     // one on from the last, from the first roll no take of this recipe has had.
@@ -139,7 +145,7 @@ pub(crate) fn run_takes(
     let runtime = runtime_for(directory, kerfd)?;
     let state = runtime.get_state().map_err(runtime_error)?;
     in_step(&state)?;
-    let project = kerf_runtime::parse_document(&state.document).map_err(runtime_error)?;
+    let project = parse_project(directory, &state.document)?;
     let media = project
         .media(id)
         .ok_or_else(|| anyhow!("no media `{id}` in this project"))?;
@@ -178,7 +184,7 @@ pub(crate) fn run_shots(directory: &Path, kerfd: Option<&Path>) -> Result<()> {
     let runtime = runtime_for(directory, kerfd)?;
     let state = runtime.get_state().map_err(runtime_error)?;
     in_step(&state)?;
-    let project = kerf_runtime::parse_document(&state.document).map_err(runtime_error)?;
+    let project = parse_project(directory, &state.document)?;
     let shots = kerf_engine::recipe::shots(&project, directory);
     if shots.is_empty() {
         println!(
@@ -207,7 +213,7 @@ pub(crate) fn run_carry(
     let runtime = runtime_for(directory, kerfd)?;
     let state = runtime.get_state().map_err(runtime_error)?;
     in_step(&state)?;
-    let before = kerf_runtime::parse_document(&state.document).map_err(runtime_error)?;
+    let before = parse_project(directory, &state.document)?;
     let named: Vec<String> = if all {
         before
             .media
@@ -259,7 +265,7 @@ pub(crate) fn run_carry(
             state.revision,
         )
         .map_err(runtime_error)?;
-    let after = kerf_runtime::parse_document(&state.document).map_err(runtime_error)?;
+    let after = parse_project(directory, &state.document)?;
     for (id, recipe) in &carried {
         let held = kerf_engine::recipe::takes::mark_carried(&before, &after, directory, id)
             .map_err(|error| anyhow!(error))?;
