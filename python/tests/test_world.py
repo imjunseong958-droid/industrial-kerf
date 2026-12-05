@@ -9,6 +9,7 @@ with a message saying what is missing.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import hashlib
 import json
 import os
@@ -504,6 +505,26 @@ class WorldCase(unittest.TestCase):
         except FileNotFoundError:
             self.skipTest("no `kerf` binary found: set KERF_BIN or build one with `cargo build -p kerf-cli`")
 
+    def ask_kerfd(self, kerfd_bin: str, operation: str, **fields) -> dict:
+        """What the `kerfd` of this test's folder answers to `operation`, which it must take."""
+        endpoint = subprocess.run(
+            [kerfd_bin, "--dir", str(self.tmp), "--endpoint"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as link:
+            link.settimeout(60)
+            link.connect(endpoint)
+            request = {"protocolVersion": 1, "id": operation, "operation": operation, **fields}
+            link.sendall((json.dumps(request) + "\n").encode("utf-8"))
+            reply = b""
+            while not reply.endswith(b"\n"):
+                chunk = link.recv(65536)
+                if not chunk:
+                    break
+                reply += chunk
+        answer = json.loads(reply)
+        self.assertTrue(answer.get("ok"), f"kerfd refused `{operation}`: {answer}")
+        return answer
+
     def need_kerfd(self) -> tuple[str, str]:
         kerf_bin = self.need_kerf()
         if not hasattr(socket, "AF_UNIX"):
@@ -926,25 +947,7 @@ class Invariants(WorldCase):
         """I6: an accepted proposal's files are never removed, so after an undo the world loads
         as the pre-proposal world from the old `.glb`s, and after a redo as the edited one."""
         kerf_bin, kerfd_bin = self.need_kerfd()
-
-        def ask(operation: str, **fields) -> dict:
-            endpoint = subprocess.run(
-                [kerfd_bin, "--dir", str(self.tmp), "--endpoint"], capture_output=True, text=True, check=True
-            ).stdout.strip()
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as link:
-                link.settimeout(60)
-                link.connect(endpoint)
-                request = {"protocolVersion": 1, "id": operation, "operation": operation, **fields}
-                link.sendall((json.dumps(request) + "\n").encode("utf-8"))
-                reply = b""
-                while not reply.endswith(b"\n"):
-                    chunk = link.recv(65536)
-                    if not chunk:
-                        break
-                    reply += chunk
-            answer = json.loads(reply)
-            self.assertTrue(answer.get("ok"), f"kerfd refused `{operation}`: {answer}")
-            return answer
+        ask = functools.partial(self.ask_kerfd, kerfd_bin)
 
         w = full_world(self.tmp)
         w.save()
@@ -971,6 +974,90 @@ class Invariants(WorldCase):
 
         ask("redo", actor="ui", idempotencyKey="redo-1", baseRevision=undone["state"]["revision"])
         assert_worlds_equal(edited, World.load(self.tmp))
+
+    @NEEDS_NUMPY
+    def test_a_world_built_again_writes_the_lights_it_brings_over_the_ones_it_brought(self):
+        """A script that builds its world afresh on every run and saves it into a document that
+        holds more than the world: the lights the SDK brings for a relightable object are the
+        same clips each time, not more of them."""
+        self.need_kerf()
+
+        def build() -> World:
+            w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
+            w._register_obj(baked("m", 9, handles=0, spec=False)).set_material_mode("relightable_pbr", roughness=0.4)
+            return w
+
+        doc_path = build().save()
+        first = doc_path.read_text(encoding="utf-8")
+        note = '  track T9 video\n    clip note gen=title@1 at=0f dur=24f\n      set text="hi"\n'
+        doc_path.write_text(first.rstrip("\n") + "\n" + note, encoding="utf-8")
+        for _ in range(3):
+            build().save()
+        doc = doc_path.read_text(encoding="utf-8")
+        self.assertIn("clip note ", doc)
+        self.assertEqual(doc.count("gen=light"), first.count("gen=light"))
+        self.assertEqual(World.load(self.tmp).lights, [])
+
+    @NEEDS_NUMPY
+    def test_an_edit_that_brings_its_own_light_stages_again_after_it_was_undone(self):
+        """Making an object relightable in a world with no light has the SDK write a light under
+        an id of its choosing. Undoing the accepted proposal deletes that clip, and a document
+        never gives a deleted id out again: staging the same edit once more still works, the
+        accepted world loads as the edited one with no light of its own, and the engine's sheet
+        is the SDK's."""
+        kerf_bin, kerfd_bin = self.need_kerfd()
+        ask = functools.partial(self.ask_kerfd, kerfd_bin)
+
+        w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
+        w._register_obj(baked("m", 9, handles=0, spec=False))
+        w.save()
+        self.kerf("--dir", str(self.tmp), "--kerfd", kerfd_bin, "proposals")
+        unlit = World.load(self.tmp)
+
+        def stage_and_accept() -> World:
+            edited = World.load(self.tmp)
+            edited.obj("m").set_material_mode("relightable_pbr", roughness=0.4, metallic=0.2)
+            staged = edited.stage_proposal(kerfd=kerfd_bin)
+            self.kerf("--dir", str(self.tmp), "--kerfd", kerfd_bin, "accept", staged["proposalId"], "--yes")
+            return edited
+
+        edited = stage_and_accept()
+        self.assertGreater((self.tmp / "project.kerf").read_text(encoding="utf-8").count("gen=light"), 0)
+        ask("undo", actor="ui", idempotencyKey="undo-1", baseRevision=ask("get_state")["state"]["revision"])
+        assert_worlds_equal(unlit, World.load(self.tmp))
+
+        again = stage_and_accept()
+        assert_worlds_equal(edited, again)
+        loaded = World.load(self.tmp)
+        assert_worlds_equal(edited, loaded)
+        self.assertEqual(loaded.lights, [])
+        sheet = _normal_zeros(json.loads(self.kerf("world", "sheet", str(self.tmp))))
+        self.assertEqual(sheet, _normal_zeros(loaded.matrix_sheet()))
+        self.assertEqual(sheet["lights"], [])
+        first = stamp(self.tmp)
+        loaded.save()
+        self.assertEqual(stamp(self.tmp), first)
+        # A light the SDK wrote is the world's own once the document changes it, however
+        # little: both sheets then list it.
+        changed = self.tmp.with_name(self.tmp.name + "_changed")
+        shutil.copytree(self.tmp, changed, ignore=shutil.ignore_patterns(".kerf*"))
+        self.addCleanup(shutil.rmtree, changed, True)
+        doc = (changed / "project.kerf").read_text(encoding="utf-8")
+        self.assertEqual(doc.count("intensity=1.1 "), 1)
+        (changed / "project.kerf").write_text(doc.replace("intensity=1.1 ", "intensity=1.1004 "), encoding="utf-8")
+        lit = World.load(changed)
+        self.assertEqual(len(lit.lights), 2)
+        self.assertEqual(
+            _normal_zeros(json.loads(self.kerf("world", "sheet", str(changed)))), _normal_zeros(lit.matrix_sheet())
+        )
+        # Drawn unlit again the world needs no light: the SDK switches its own off, and a light
+        # that is switched off is on neither sheet.
+        loaded.obj("m").set_material_mode("unlit_footage")
+        loaded.save()
+        self.assertIn("gen=light", (self.tmp / "project.kerf").read_text(encoding="utf-8"))
+        sheet = _normal_zeros(json.loads(self.kerf("world", "sheet", str(self.tmp))))
+        self.assertEqual(sheet, _normal_zeros(World.load(self.tmp).matrix_sheet()))
+        self.assertEqual(sheet["lights"], [])
 
 
 # -- legacy `world.json` ---------------------------------------------------------------------------
@@ -1160,6 +1247,11 @@ class RoundTrips(WorldCase):
                 root = self.tmp / f"s{seed}"
                 a = random_world(seed, root)
                 a.save()
+                # The clips say every parameter they have a word for: the anchor repeats none.
+                for name in asset_names(root):
+                    if name.startswith("world_"):
+                        said = read_glb(root / "assets" / name).asset_extras["kerf"].get("objects") or {}
+                        self.assertEqual([oid for oid, rec in said.items() if "fields" in rec], [])
                 b = World.load(root)
                 assert_worlds_equal(a, b)
                 first = stamp(root)
@@ -1231,6 +1323,50 @@ class RoundTrips(WorldCase):
         first = stamp(self.tmp)
         World.load(self.tmp).save()
         self.assertEqual(stamp(self.tmp), first)
+
+    @NEEDS_NUMPY
+    def test_what_the_anchor_keeps_for_a_clip_yields_to_an_edit_of_that_clip(self):
+        """A clip drawn unlit, or with no collider, does not say its PBR or physics numbers: the
+        anchor keeps them. Once the document says them, the document is what loads, and a save
+        writes the document's numbers back, not the anchor's. A parameter nobody touched keeps
+        what the anchor holds for it."""
+        rnd = random.Random(5)
+        for case in range(20):
+            with self.subTest(case=case):
+                root = self.tmp / f"e{case}"
+                a = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=root)
+                obj = a._register_obj(baked("m", 9, handles=0, spec=False))
+                kept = [round(rnd.uniform(0.3, 0.9), 5) for _ in range(6)]
+                obj.set_material_mode("unlit_footage", roughness=kept[0], metallic=kept[1], emissive=kept[2])
+                kept[3] = round(kept[3] + 1.0, 5)
+                obj.set_collider("none", mass=kept[3], restitution=kept[4], friction=kept[5])
+                doc_path = a.save()
+                doc = doc_path.read_text(encoding="utf-8")
+                line = set_line(doc, "m")
+                said = [round(rnd.uniform(0.05, 0.25), 3) for _ in range(6)]
+                said[3] = round(said[3] + 5.0, 3)
+                material, physics = rnd.random() < 0.7, rnd.random() < 0.7
+                edited = line
+                if material:
+                    edited = edited.replace("unlit=true", "unlit=false") + f" roughness={said[0]} metallic={said[1]} emissive={said[2]}"
+                if physics:
+                    edited += f" physics=dynamic mass={said[3]} restitution={said[4]} friction={said[5]}"
+                doc_path.write_text(doc.replace(line, edited), encoding="utf-8")
+
+                def numbers(world: World) -> tuple[list, list]:
+                    o = world.obj("m")
+                    return [o.material_mode, o.roughness, o.metallic, o.emissive], [o.physics, o.mass, o.restitution, o.friction]
+
+                want = (
+                    ["relightable_pbr", *said[:3]] if material else ["unlit_footage", *kept[:3]],
+                    ["dynamic", *said[3:]] if physics else ["none", *kept[3:]],
+                )
+                b = World.load(root)
+                self.assertEqual(numbers(b), want)
+                b.save()
+                self.assertEqual(numbers(World.load(root)), want)
+                if material and physics:
+                    self.assertEqual(set_line(doc_path.read_text(encoding="utf-8"), "m"), edited)
 
     @NEEDS_NUMPY
     def test_keyed_handles_made_in_the_document_are_written_back_as_they_are(self):

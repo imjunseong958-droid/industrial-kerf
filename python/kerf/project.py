@@ -847,6 +847,7 @@ def _scan_kerf_ids(doc_text: str) -> dict[str, Any]:
             if parent_tok.startswith('"') and parent_tok.endswith('"') and len(parent_tok) >= 2:
                 parent_tok = parent_tok[1:-1]
             clips[cur_seq][cur_clip] = {
+                "gen": next((p[4:].split("@", 1)[0] for p in parts[2:] if p.startswith("gen=")), ""),
                 "track": cur_track or "",
                 "at": at_tok,
                 "dur": dur_tok,

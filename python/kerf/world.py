@@ -30,7 +30,7 @@ import struct
 import subprocess
 import tempfile
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -162,6 +162,13 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 # Clip id of the world anchor: one disabled mesh clip whose `.glb` holds what neither the
 # clips nor the object `.glb`s can say. No world object may use it.
 WORLD_META_ID = "world_meta"
+
+
+def _is_anchor_id(clip_id: str) -> bool:
+    """Whether a clip id is the world anchor's: `world_meta`, or `world_meta_<n>` where a
+    document has deleted that id and so never gives it out again."""
+    head, _, count = clip_id.partition(WORLD_META_ID + "_")
+    return clip_id == WORLD_META_ID or (head == "" and count.isascii() and count.isdigit())
 _OBJECT_GLB_SCHEMA = "kerf.world.object.v1"
 _WORLD_ANCHOR_SCHEMA = "kerf.world.v2"
 
@@ -1506,7 +1513,7 @@ class WorldObject:
         )
 
         if not self._is_skinned():
-            scene.mesh(pos_g, tris, uvs=uvs, mat=mat, name=self.id, indices_u32=True)
+            scene.mesh(pos_g, tris, uvs=uvs, mat=mat, name=self.id)
             return scene.to_glb_bytes()
 
         handles = self._canonical_handles()
@@ -1526,7 +1533,6 @@ class WorldObject:
             mat=mat,
             name=self.id,
             joint_extras=[{"kerf": {"handle": h}} for h in handles],
-            indices_u32=True,
         )
 
         # `"cage"` channels only for handle tracks that move over time (two or more keys, or one
@@ -1795,8 +1801,8 @@ class World:
         return self._lights[id]
 
     def _register_obj(self, obj: WorldObject) -> WorldObject:
-        if obj.id == WORLD_META_ID:
-            raise ValueError(f"`{WORLD_META_ID}` is reserved for the world anchor clip; give the object another id")
+        if _is_anchor_id(obj.id):
+            raise ValueError(f"`{obj.id}` is reserved for the world anchor clip; give the object another id")
         if obj.id not in self._objects:
             self._object_order.append(obj.id)
         self._objects[obj.id] = obj
@@ -2718,18 +2724,7 @@ class World:
                 ]
             objs_summary.append(entry)
 
-        lights_summary = [
-            {
-                "id": l.id,
-                "kind": l.kind,
-                "pos": [round(v, 3) for v in l.pos],
-                "color": l.color,
-                "intensity": round(l.intensity, 3),
-                "shadow": round(l.shadow, 2),
-                **({"sh_order": 2} if l.kind == "sh" and l.sh_coeffs is not None else {}),
-            }
-            for l in self.lights
-        ]
+        lights_summary = [_light_on_sheet(l) for l in self.lights]
         sheet: dict[str, Any] = {
             "schema": "kerf.world.sheet.v1",
             "size": [self.size[0], self.size[1]],
@@ -2907,11 +2902,13 @@ class World:
         """Build the `Project` of this world and report `{"new_assets", "clips"}`.
 
         `write_assets=False` writes no file: every `.glb` is only named. `live` describes the
-        document the result will be applied to (`{"clips": {id: {"track": ...}}, "tracks": ids}`):
-        a clip already in it stays on its track and a new clip takes a track nothing else uses.
+        document the result will be applied to (`{"clips": {id: {"track": ...}}, "tracks": ids,
+        "retired": ids}`): a clip already in it stays on its track, a new clip takes a track
+        nothing else uses, and a light the SDK names itself takes an id the document can take.
         """
-        if WORLD_META_ID in self._objects:
-            raise ValueError(f"`{WORLD_META_ID}` is reserved for the world anchor clip; give the object another id")
+        for oid in self._objects:
+            if _is_anchor_id(oid):
+                raise ValueError(f"`{oid}` is reserved for the world anchor clip; give the object another id")
         assets_dir = self.out_dir / "assets"
         if write_assets:
             assets_dir.mkdir(parents=True, exist_ok=True)
@@ -2998,6 +2995,25 @@ class World:
         # 2. Lights. If a visible object is `relightable_pbr` and the world has no light, matched
         # SH probe lights are added so a relightable surface is never dark.
         emit_lights, auto_ids = self._lights_to_emit()
+        if auto_ids:
+            # These ids are the SDK's choice, so finding one the document can take is its job
+            # too: an id a document has deleted (an undone proposal's clip, say) is never free
+            # again, and one that a clip of another kind or an object of this world holds is
+            # not a light's. A light clip already there under the id is the one to write again.
+            barred = (
+                set((live or {}).get("retired", ()))
+                | {cid for cid, clip in live_clips.items() if clip.get("gen") != "light"}
+                | set(self._objects)
+            )
+            fresh: list[WorldLight] = []
+            for lt in emit_lights:
+                cand, k = lt.id, 1
+                while cand in barred:
+                    k += 1
+                    cand = f"{lt.id}_{k}"
+                barred.add(cand)
+                fresh.append(lt if cand == lt.id else replace(lt, id=cand))
+            emit_lights, auto_ids = fresh, [lt.id for lt in fresh]
         for idx, lt in enumerate(emit_lights):
             light_props: dict[str, Any] = {"kind": lt.kind, "color": lt.color, "intensity": lt.intensity}
             # The engine does not use where an ambient or SH light is, or its shadow. The clip
@@ -3117,12 +3133,20 @@ class World:
             in_doc = [cid for cid in live_clips if cid in ids] + [cid for cid in ids if cid not in live_clips]
             if in_doc != ids:
                 order[key] = ids
-        meta = self._anchor_meta(proj.to_kerf(), sequence, auto_ids, order)
-        if meta or WORLD_META_ID in live_clips or (self.out_dir / "world.json").is_file():
+        meta = self._anchor_meta(proj.to_kerf(), sequence, emit_lights if auto_ids else [], order)
+        anchor_id = next((cid for cid in live_clips if _is_anchor_id(cid)), None)
+        if meta or anchor_id is not None or (self.out_dir / "world.json").is_file():
             # An id deleted from a document can never be used in it again, so an anchor clip
-            # that is already there stays even when it has nothing left to say. Beside a legacy
-            # `world.json` the anchor is always written: it is what tells a load that the
-            # document, not the manifest, now holds the world.
+            # that is already there stays even when it has nothing left to say, and where the
+            # anchor's id was deleted (a proposal that brought the anchor was undone) the anchor
+            # takes the next one. Beside a legacy `world.json` the anchor is always written: it
+            # is what tells a load that the document, not the manifest, now holds the world.
+            retired = set((live or {}).get("retired", ()))
+            k = 1
+            while anchor_id is None:
+                cand = WORLD_META_ID if k == 1 else f"{WORLD_META_ID}_{k}"
+                anchor_id = None if cand in retired else cand
+                k += 1
             anchor = Scene3D(name="world", asset_extras={"kerf": {"schema": _WORLD_ANCHOR_SCHEMA, **meta}})
             data = anchor.to_glb_bytes()
             anchor_rel = f"assets/world_{hashlib.sha256(data).hexdigest()[:12]}.glb"
@@ -3132,14 +3156,14 @@ class World:
                 if write_assets:
                     _atomic_write_bytes(anchor_path, data)
             seq._place(
-                WORLD_META_ID,
+                anchor_id,
                 "gen=mesh@1",
                 "0f",
                 n_frames,
-                track_for(WORLD_META_ID, "META"),
+                track_for(anchor_id, "META"),
                 props={"file": anchor_rel, "enabled": False},
             )
-            owned[WORLD_META_ID] = "meta"
+            owned[anchor_id] = "meta"
 
         return proj, {"new_assets": new_assets, "clips": owned}
 
@@ -3206,7 +3230,7 @@ class World:
         self,
         doc_text: str,
         sequence: str,
-        auto_light_ids: Sequence[str],
+        auto_lights: Sequence[WorldLight],
         order: dict[str, list[str]] | None = None,
     ) -> dict[str, Any]:
         """What the world anchor must hold: exactly what loading `doc_text` and the object
@@ -3227,8 +3251,25 @@ class World:
             pre["fps"] = float(self.fps)
         if (self._dur_frames() - 1) / self.fps != self.duration_s:
             pre["duration_s"] = float(self.duration_s)
-        if auto_light_ids:
-            pre["auto_lights"] = list(auto_light_ids)
+        if auto_lights:
+            # Lights written for a world that has none are not the world's. How each reads on
+            # them goes in full beside their ids, so the engine's sheet can tell them from lights
+            # the document has changed since, as a load here does.
+            pre["auto_lights"] = [lt.id for lt in auto_lights]
+            pre["auto_lights_said"] = [
+                {
+                    "id": lt.id,
+                    "kind": lt.kind,
+                    "pos": [float(v) for v in lt.pos],
+                    "color": lt.color,
+                    "intensity": float(lt.intensity),
+                    "shadow": float(lt.shadow),
+                    "size": None if lt.size is None else float(lt.size),
+                    "image": lt.image,
+                    "sh_coeffs": None if lt.sh_coeffs is None else [float(v) for v in lt.sh_coeffs],
+                }
+                for lt in auto_lights
+            ]
         pre.update(order or {})
         objects: dict[str, dict[str, Any]] = {
             o.id: {"retime": [float(o.time_scale), float(o.time_offset)]}
@@ -3250,14 +3291,21 @@ class World:
             if got is None:
                 continue
             rec = objects.get(obj.id, {})
+            # Beside each thing the clips could not say goes what they did say (`doc`): a load
+            # takes the anchor's word only while the document still reads that way, so a value
+            # an editor changes in `project.kerf` is not put back by a stale anchor.
+            doc: dict[str, Any] = {}
             if not all(
                 _num_close(getattr(obj, k), getattr(got, k)) for k in ("roughness", "metallic", "emissive")
             ):
                 rec["material"] = {"roughness": obj.roughness, "metallic": obj.metallic, "emissive": obj.emissive}
+                doc["material"] = {k: getattr(got, k) for k in _ANCHOR_SAID_BY["material"]}
             if not all(_num_close(getattr(obj, k), getattr(got, k)) for k in ("mass", "restitution", "friction")):
                 rec["physics"] = {"mass": obj.mass, "restitution": obj.restitution, "friction": obj.friction}
+                doc["physics"] = {k: getattr(got, k) for k in _ANCHOR_SAID_BY["physics"]}
             if obj.parent_id != got.parent_id:
                 rec["parent_id"] = obj.parent_id
+                doc["parent_id"] = got.parent_id
             if obj.id not in trial._glb_loaded:
                 # No Kerf-authored `.glb` holds this object's base: once an edit (or a moving
                 # parent) parts it from the pose the clip shows, only the anchor has it. The
@@ -3276,8 +3324,11 @@ class World:
                 numeric = isinstance(a, (int, float)) and not isinstance(a, bool) and isinstance(b, (int, float))
                 if not (_num_close(a, b) if numeric else a == b):
                     fields[key] = a
+                    doc.setdefault("fields", {})[key] = b
             if fields:
                 rec["fields"] = fields
+            if doc:
+                rec["doc"] = doc
             if rec:
                 objects[obj.id] = rec
         meta = dict(pre)
@@ -3405,10 +3456,14 @@ class World:
                 ) from None
             scan = _scan_kerf_ids(old)
             seq_id = next(
-                (sid for sid, seq_clips in scan["clips"].items() if "cam" in seq_clips or WORLD_META_ID in seq_clips),
+                (sid for sid, seq_clips in scan["clips"].items() if "cam" in seq_clips or any(_is_anchor_id(cid) for cid in seq_clips)),
                 next(iter(scan["clips"]), "main"),
             )
-            live = {"clips": scan["clips"].get(seq_id, {}), "tracks": scan["tracks"].get(seq_id, set())}
+            live = {
+                "clips": scan["clips"].get(seq_id, {}),
+                "tracks": scan["tracks"].get(seq_id, set()),
+                "retired": scan["retired"],
+            }
             proj, info = self._compile("Sovereign4DWorld", seq_id, "W", write_assets=True, live=live)
             delete, disable = self._stale_clips(info["clips"])
             script = proj.to_edit_script(
@@ -3471,7 +3526,11 @@ class World:
     @staticmethod
     def _live_layout(doc_text: str, sequence: str) -> dict[str, Any]:
         scan = _scan_kerf_ids(doc_text)
-        return {"clips": scan["clips"].get(sequence, {}), "tracks": scan["tracks"].get(sequence, set())}
+        return {
+            "clips": scan["clips"].get(sequence, {}),
+            "tracks": scan["tracks"].get(sequence, set()),
+            "retired": scan["retired"],
+        }
 
     def stage_proposal(
         self,
@@ -3664,7 +3723,7 @@ class World:
         clips: dict[str, dict[str, Any]] = parsed["clips"]
         if meta is None:
             meta = {}
-            anchor_file = (clips.get(WORLD_META_ID) or {}).get("props", {}).get("file")
+            anchor_file = next((clips[cid].get("props", {}).get("file") for cid in clips if _is_anchor_id(cid)), None)
             if isinstance(anchor_file, str) and anchor_file.strip():
                 meta = _read_world_anchor(_resolve_doc_file(anchor_file, base_dir))
         doc_rate = float(parsed["rate"] or 30.0)
@@ -3954,7 +4013,7 @@ class World:
         # 2. Sync lights (including native Order-2 `kind=sh` lights with `sh_coeffs`).
         for cid in clip_order:
             centry = clips[cid]
-            if cid == WORLD_META_ID or (centry.get("gen") != "light" and cid not in self._lights):
+            if _is_anchor_id(cid) or (centry.get("gen") != "light" and cid not in self._lights):
                 continue
             if centry.get("gen") == "light":
                 self._owned_clips[cid] = "light"
@@ -4002,7 +4061,7 @@ class World:
         for cid in clip_order:
             centry = clips[cid]
             gen = centry.get("gen")
-            if cid == WORLD_META_ID:
+            if _is_anchor_id(cid):
                 if gen == "mesh":
                     self._owned_clips[cid] = "meta"
                 continue
@@ -4234,23 +4293,40 @@ class World:
             obj = self._objects.get(cid)
             if obj is None or not isinstance(rec, dict):
                 continue
+            # An anchor written before it kept `doc` is taken at its word, as it was then.
+            trusted = "doc" not in rec
+            doc = rec.get("doc")
+            doc = doc if isinstance(doc, dict) else {}
+            # What the clips say now, before the anchor adds anything: each of the anchor's
+            # values is taken only where the document still reads as it did when it was written.
+            says = {key: getattr(obj, key) for key in {*_META_FIELDS, *_ANCHOR_SAID_BY["material"], *_ANCHOR_SAID_BY["physics"]}}
+
+            def unchanged(was: Any) -> bool:
+                return trusted or (
+                    isinstance(was, dict) and all(_same_said(says.get(key), value) for key, value in was.items())
+                )
+
             stash = rec.get("material")
-            if isinstance(stash, dict):
+            if isinstance(stash, dict) and unchanged(doc.get("material")):
                 obj.roughness = None if stash.get("roughness") is None else float(stash["roughness"])
                 obj.metallic = None if stash.get("metallic") is None else float(stash["metallic"])
                 obj.emissive = float(stash.get("emissive", 0.0))
             stash = rec.get("physics")
-            if isinstance(stash, dict):
+            if isinstance(stash, dict) and unchanged(doc.get("physics")):
                 obj.mass = float(stash.get("mass", obj.mass))
                 obj.restitution = float(stash.get("restitution", obj.restitution))
                 obj.friction = float(stash.get("friction", obj.friction))
-            if "parent_id" in rec:
+            if "parent_id" in rec and (trusted or ("parent_id" in doc and obj.parent_id == doc["parent_id"])):
                 obj.parent_id = rec["parent_id"]
             for key in ("mid_world", "bbox_min", "bbox_max"):
                 if key in rec:
                     setattr(obj, key, tuple(float(v) for v in rec[key]))
+            was_fields = doc.get("fields")
             for key, value in (rec.get("fields") or {}).items():
-                if key in _META_FIELDS:
+                if key in _META_FIELDS and (
+                    trusted
+                    or (isinstance(was_fields, dict) and key in was_fields and _same_said(says[key], was_fields[key]))
+                ):
                     setattr(obj, key, value)
         in_doc = [cid for cid in clip_order if cid in self._objects]
         self._object_order = in_doc + [oid for oid in self._object_order if oid not in in_doc]
@@ -4264,8 +4340,11 @@ class World:
         if auto_ids and auto_ids == self._light_order:
             # Lights `to_project` added on its own are not the world's: they are left out again,
             # unless the document has changed them since.
+            # By place, not by id: an automatic light takes another id where its own is not free.
             expect = self._auto_lights()
-            if [a.id for a in expect] == auto_ids and all(_lights_close(self._lights[a.id], a) for a in expect):
+            if len(expect) == len(auto_ids) and all(
+                _lights_close(self._lights[cid], a) for cid, a in zip(auto_ids, expect)
+            ):
                 self._lights.clear()
                 self._light_order.clear()
         self._adopt_loaded_glbs(loaded_glb_ids)
@@ -4385,7 +4464,7 @@ class World:
         for cid, entry in parsed["clips"].items():
             if entry.get("gen") != "mesh":
                 continue
-            if cid == WORLD_META_ID:
+            if _is_anchor_id(cid):
                 return True
             file = _resolve_doc_file(entry["props"].get("file"), doc_path.parent)
             if file is None or not file.is_file():
@@ -4425,6 +4504,19 @@ _META_FIELDS = (
     "title_text", "title_color", "title_size",
 )
 
+# What in the document decides a stash the anchor keeps: the values themselves, and the switch
+# that makes the document leave them out.
+_ANCHOR_SAID_BY = {
+    "material": ("material_mode", "roughness", "metallic", "emissive"),
+    "physics": ("physics", "mass", "restitution", "friction"),
+}
+
+
+def _same_said(a: Any, b: Any) -> bool:
+    """Whether the document says now (`a`) what it said when the anchor was written (`b`)."""
+    numeric = all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (a, b))
+    return _num_close(a, b) if numeric else a == b
+
 
 def _num_close(a: Any, b: Any, tol: float = 5e-5) -> bool:
     """Equal at the precision the `.kerf` text carries (`None` only equals `None`)."""
@@ -4443,6 +4535,19 @@ def _tracks_close(a: Sequence[tuple[float, SE3]], b: Sequence[tuple[float, SE3]]
     return len(a) == len(b) and all(
         abs(ta - tb) <= 1e-6 and _poses_close(pa, pb, 5e-5) for (ta, pa), (tb, pb) in zip(a, b)
     )
+
+
+def _light_on_sheet(light: WorldLight) -> dict[str, Any]:
+    """A light as the compact world sheet says it."""
+    return {
+        "id": light.id,
+        "kind": light.kind,
+        "pos": [round(v, 3) for v in light.pos],
+        "color": light.color,
+        "intensity": round(light.intensity, 3),
+        "shadow": round(light.shadow, 2),
+        **({"sh_order": 2} if light.kind == "sh" and light.sh_coeffs is not None else {}),
+    }
 
 
 def _lights_close(a: WorldLight, b: WorldLight) -> bool:

@@ -3615,6 +3615,17 @@ fn hung_sheet(
     more: &str,
     accel: kerf_compose::Accel,
 ) -> Compositor {
+    shared_sheet(folder, set, more, accel, 1.0)
+}
+
+/// `hung_sheet`, with `share` of each right corner hung on `right` and the rest of it on `left`.
+fn shared_sheet(
+    folder: &std::path::Path,
+    set: &str,
+    more: &str,
+    accel: kerf_compose::Accel,
+    share: f32,
+) -> Compositor {
     let mut file = Writing::default();
     let (points, indices) = file.sheet();
     let joints = file.accessor(
@@ -3623,7 +3634,8 @@ fn hung_sheet(
         4,
         "",
     );
-    let weights = file.floats(4, &[1.0, 0.0, 0.0, 0.0].repeat(4));
+    let (whole, shared) = ([1.0, 0.0, 0.0, 0.0], [share, 1.0 - share, 0.0, 0.0]);
+    let weights = file.floats(4, &[whole, shared, shared, whole].concat());
     file.glb(
         folder,
         "hung.glb",
@@ -3707,6 +3719,69 @@ fn keyframed_handles_bend_a_mesh_as_their_blend_held_still_does() {
     // Eased, a quarter of the way in time is less than a quarter of the way there.
     let early = kerf_model::handles::blend_keys(first, second, 0.15625).expect("two keys");
     assert!(drawn(&turns, 6) == held(&early, 6), "{early}");
+}
+
+/// A corner hung on two bones goes where the blend of their two motions puts it, each by its
+/// weight. For two bones that turn about one axis through one point that is a turn about it
+/// too: with `w` of the corner on a bone turned by `t` and the rest on one at rest, by the
+/// angle whose half has the tangent `w sin(t/2) / (1 - w + w cos(t/2))`. Two bones more than
+/// half a turn apart are blended the short way round, through the half turn.
+#[test]
+fn a_corner_shared_by_two_bones_turns_by_their_blend_the_short_way_round() {
+    use kerf_compose::Accel;
+
+    let folder = tempfile::tempdir().expect("a folder");
+    let drawn = |share: f32, handles: &str| {
+        let set = format!("handles=\"{handles}\"");
+        shared_sheet(folder.path(), &set, "", Accel::Never, share)
+            .frame(Rate::FPS_24.time_of(0), 1.0)
+    };
+    // Pixels that are plainly another colour: an edge that lands a hair elsewhere is not one.
+    let apart = |a: &Frame, b: &Frame| {
+        let differs =
+            |(a, b): &(&[u8; 4], &[u8; 4])| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 64);
+        let (a, b) = (a.rgba.as_chunks::<4>().0, b.rgba.as_chunks::<4>().0);
+        a.iter().zip(b).filter(differs).count()
+    };
+    for (share, turn) in [
+        (0.25_f32, 170.0_f64),
+        (0.75, 170.0),
+        (0.3, -160.0),
+        (0.6, 150.0),
+    ] {
+        let (w, half) = (f64::from(share), (turn / 2.0).to_radians());
+        let blend = 2.0
+            * (w * half.sin())
+                .atan2(1.0 - w + w * half.cos())
+                .to_degrees();
+        let shared = drawn(share, &format!("right:0,0,0,0,0,{turn}"));
+        let turned = drawn(1.0, &format!("right:0,0,0,0,0,{blend:.5}"));
+        let unshared = drawn(1.0, &format!("right:0,0,0,0,0,{turn}"));
+        let by_weight = drawn(1.0, &format!("right:0,0,0,0,0,{:.5}", w * turn));
+        let (off, others) = (
+            apart(&shared, &turned),
+            [apart(&shared, &unshared), apart(&shared, &by_weight)],
+        );
+        assert!(
+            off <= 8,
+            "{share} of {turn}: {off} pixels off a turn of {blend}"
+        );
+        assert!(
+            others[0] > 150 && others[1] > 30,
+            "{share} of {turn}: {others:?} pixels apart from the whole turn and the weighted one"
+        );
+    }
+    let apart_bones = drawn(0.5, "left:0,0,0,0,0,100;right:0,0,0,0,0,-100");
+    let half_turn = drawn(1.0, "left:0,0,0,0,0,100;right:0,0,0,0,0,180");
+    let no_turn = drawn(1.0, "left:0,0,0,0,0,100;right:0,0,0,0,0,0");
+    let (off, other) = (
+        apart(&apart_bones, &half_turn),
+        apart(&apart_bones, &no_turn),
+    );
+    assert!(
+        off <= 8 && other > 150,
+        "{off} pixels off a half turn, {other} off none"
+    );
 }
 
 #[test]

@@ -43,6 +43,16 @@ const DOCUMENT: &str = "project.kerf";
 const LEGACY_MANIFEST: &str = "world.json";
 /// The clip that names the world's anchor file, which is no object of the world.
 const ANCHOR_CLIP: &str = "world_meta";
+
+/// Whether a clip id is the anchor's: `world_meta`, or `world_meta_<n>`, which the SDK takes
+/// where a document has deleted that id (an undone proposal's clip) and never gives it again.
+fn is_anchor(id: &str) -> bool {
+    id == ANCHOR_CLIP
+        || id
+            .strip_prefix(ANCHOR_CLIP)
+            .and_then(|rest| rest.strip_prefix('_'))
+            .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
+}
 /// The schema of the anchor's `asset.extras.kerf`, and of an object file's.
 const ANCHOR_SCHEMA: &str = "kerf.world.v2";
 const OBJECT_SCHEMA: &str = "kerf.world.object.v1";
@@ -242,9 +252,7 @@ impl<'a> World<'a> {
     /// read says nothing here, as `World.load` has it.
     fn is_saved_as_now(&self) -> bool {
         let is_mesh = |clip: &Clip| generator(clip) == Some("mesh");
-        self.clips
-            .get(ANCHOR_CLIP)
-            .is_some_and(|(clip, _)| is_mesh(clip))
+        self.anchor_clip().is_some_and(is_mesh)
             || clips_of(self.sequence).any(|(clip, _)| {
                 is_mesh(clip)
                     && self
@@ -259,15 +267,22 @@ impl<'a> World<'a> {
         let mut objects = Vec::new();
         let mut lights = Vec::new();
         for (clip, shows) in clips_of(self.sequence) {
-            if clip.id == ANCHOR_CLIP {
+            if is_anchor(clip.id.as_str()) {
                 continue;
             }
             if is_object(clip) {
                 objects.push(self.object(clip, shows, &anchor)?);
-            } else if generator(clip) == Some("light") {
-                lights.push(self.light(clip, shows));
+            } else if generator(clip) == Some("light") && shows {
+                // A light that does not show is not one of the world's, as `World.load` has it.
+                lights.push((self.light(clip), self.light_in_full(clip)));
             }
         }
+        let in_full: Vec<&Value> = lights.iter().map(|(_, in_full)| in_full).collect();
+        let lights = if anchor.lit_it_itself(&in_full) {
+            Vec::new()
+        } else {
+            lights.into_iter().map(|(light, _)| light).collect()
+        };
         let mut sheet = Map::new();
         sheet.insert("schema".into(), json!(SCHEMA));
         sheet.insert(
@@ -304,12 +319,15 @@ impl<'a> World<'a> {
         }
     }
 
+    /// The clip that names the anchor file.
+    fn anchor_clip(&self) -> Option<&Clip> {
+        clips_of(self.sequence)
+            .map(|(clip, _)| clip)
+            .find(|clip| is_anchor(clip.id.as_str()))
+    }
+
     fn anchor(&self) -> Result<Anchor> {
-        let Some(file) = self
-            .clips
-            .get(ANCHOR_CLIP)
-            .and_then(|(clip, _)| self.file_of(clip))
-        else {
+        let Some(file) = self.anchor_clip().and_then(|clip| self.file_of(clip)) else {
             return Ok(Anchor::default());
         };
         Ok(match read_glb(&file)? {
@@ -406,7 +424,7 @@ impl<'a> World<'a> {
         })
     }
 
-    fn light(&self, clip: &Clip, shows: bool) -> Value {
+    fn light(&self, clip: &Clip) -> Value {
         let time = clip.time_at(Time::ZERO);
         let kind = words(clip, "kind", time);
         let at = [
@@ -430,11 +448,36 @@ impl<'a> World<'a> {
             light.insert("sh_order".into(), json!(2));
         }
         light.insert("kind".into(), Value::String(kind));
-        // Python's sheet has no light that does not show; a document may.
-        if !shows {
-            light.insert("visible".into(), json!(false));
-        }
         Value::Object(light)
+    }
+
+    /// Everything a light clip says, as the anchor says it of a light the SDK wrote on its own
+    /// (`auto_lights_said`): what the sheet leaves out or rounds is here as it is.
+    fn light_in_full(&self, clip: &Clip) -> Value {
+        let time = clip.time_at(Time::ZERO);
+        let coeffs = words(clip, "sh_coeffs", time);
+        let sh: Option<Vec<f64>> = is_sh9(&coeffs).then(|| {
+            coeffs
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter_map(|number| number.parse().ok())
+                .collect()
+        });
+        let image = words(clip, "image", time);
+        json!({
+            "id": clip.id.as_str(),
+            "kind": words(clip, "kind", time),
+            "pos": [
+                number(clip, "x", time) * self.aspect,
+                number(clip, "y", time),
+                number(clip, "z", time),
+            ],
+            "color": words(clip, "color", time),
+            "intensity": number(clip, "intensity", time),
+            "shadow": number(clip, "shadow", time),
+            "size": param(clip, "size").map(|_| number(clip, "size", time)),
+            "image": (!image.is_empty()).then_some(image),
+            "sh_coeffs": sh,
+        })
     }
 
     /// Where a clip's own numbers put it at sequence time `at`: in the world, or in its
@@ -589,6 +632,29 @@ impl<'a> World<'a> {
     }
 }
 
+/// Whether a light as its clip says it now is the light the anchor says was written: numbers
+/// to within `near`, which is what a document's text keeps of one (`World.load` compares the
+/// same way), and the light probe's coefficients to the six places they are written with.
+fn says_the_same(now: &Value, was: &Value, near: f64) -> bool {
+    match (now, was) {
+        (Value::Number(a), Value::Number(b)) => match (a.as_f64(), b.as_f64()) {
+            (Some(a), Some(b)) => (a - b).abs() <= near,
+            _ => false,
+        },
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| says_the_same(a, b, near))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(key, a)| {
+                    let near = if key == "sh_coeffs" { 2e-6 } else { near };
+                    b.get(key).is_some_and(|b| says_the_same(a, b, near))
+                })
+        }
+        _ => now == was,
+    }
+}
+
 /// What the world's anchor file says in its `asset.extras.kerf`.
 #[derive(Default)]
 struct Anchor {
@@ -601,6 +667,33 @@ impl Anchor {
     /// What it keeps of the object `id`: only what a clip and the object's own file do not say.
     fn object(&self, id: &str) -> Option<&Value> {
         self.says.get("objects")?.get(id)
+    }
+
+    /// Whether `lights`, the document's, are the ones `World.to_project` wrote on its own for a
+    /// world that has an object to light and no light: those are not the world's. The anchor
+    /// names them and says each in full as it was written, so a light the document has changed
+    /// since is the world's again, as `World.load` has it.
+    fn lit_it_itself(&self, lights: &[&Value]) -> bool {
+        let list = |name: &str| self.says.get(name).and_then(Value::as_array);
+        let Some(ids) = list("auto_lights").filter(|ids| !ids.is_empty()) else {
+            return false;
+        };
+        let named = lights.len() == ids.len()
+            && lights
+                .iter()
+                .zip(ids)
+                .all(|(light, id)| light.get("id") == Some(id));
+        named
+            && match list("auto_lights_said") {
+                Some(said) => {
+                    said.len() == lights.len()
+                        && lights
+                            .iter()
+                            .zip(said)
+                            .all(|(now, was)| says_the_same(now, was, 5e-5))
+                }
+                None => true,
+            }
     }
 
     /// The light probe, as the sheet says it.
