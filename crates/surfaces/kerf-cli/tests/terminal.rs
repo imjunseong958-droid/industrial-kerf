@@ -2760,3 +2760,309 @@ fn kerf_world_track_help_and_smoke() {
     assert!(shots[0].get("points_count").is_some(), "res={res}");
     assert!(res["script"].as_str().unwrap().contains("gen=camera@1"));
 }
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "end-to-end CLI test checks ffmpeg availability and runs `kerf world segment`"
+)]
+fn kerf_world_segment_help_and_smoke() {
+    let (stdout, stderr, ok) = kerf_direct(&["world", "segment", "--help"]);
+    assert!(ok, "kerf world segment --help failed: stderr={stderr}");
+    for flag in [
+        "--max-frames",
+        "--max-layers",
+        "--work-width",
+        "--from",
+        "--to",
+        "--out-dir",
+        "--png",
+    ] {
+        assert!(stdout.contains(flag), "expected {flag} in help: {stdout}");
+    }
+
+    // Missing file fails cleanly.
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("nope.mp4");
+    let (_, err_missing, ok_missing) =
+        kerf_direct(&["world", "segment", missing.to_str().unwrap()]);
+    assert!(!ok_missing, "missing video must fail");
+    assert!(
+        err_missing.contains("not found"),
+        "unexpected error: {err_missing}"
+    );
+
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        return;
+    }
+    // A camera pans across a checkered wall a box stands before. A card with detail on it
+    // slides slowly in front, and a box of plain colors crosses faster than the pan. The scene
+    // is drawn with each and without: the pixels of each are the ones that differ.
+    let scene = |card: bool, mover: bool| {
+        let mut doc = String::from(concat!(
+            "kerf 1\n",
+            "project name=\"segment_cli_src\"\n",
+            "sequence s1 rate=24 size=384x216 audio=48000\n",
+            "  track V0 video\n",
+            "    clip bg gen=solid@1 at=0f dur=24f\n",
+            "      set color=#182436\n",
+            "  track V1 video\n",
+            "    clip wall gen=shape@1 at=0f dur=24f\n",
+            "      set kind=rect width=6 height=3 fill_kind=checker fill=#c8b89a fill_2=#3a4a5c fill_cell=0.11 three_d=true z=1.0\n",
+            "  track V2 video\n",
+            "    clip stands gen=mesh@1 at=0f dur=24f\n",
+            "      set kind=box width=0.2 height=0.3 length=0.2 x=0.6 y=-0.2 z=0.8 color=#eeaa33 rotate_y=45\n",
+        ));
+        if card {
+            doc.push_str(concat!(
+                "  track V3 video\n",
+                "    clip card gen=shape@1 at=0f dur=24f\n",
+                "      set kind=rect width=0.75 height=0.4 fill_kind=triangles fill=#e05544 fill_2=#f2e8d0 fill_3=#2a6fdb fill_line=0.03 three_d=true z=0.4 x={0f:-0.4 23f:-0.1} y=-0.22\n",
+            ));
+        }
+        if mover {
+            doc.push_str(concat!(
+                "  track V4 video\n",
+                "    clip mover gen=mesh@1 at=0f dur=24f\n",
+                "      set kind=box width=0.3 height=0.3 length=0.3 x={0f:-0.8 23f:0.8} y=0.26 z=0.3 color=#e05544 rotate_y=30\n",
+            ));
+        }
+        doc.push_str(concat!(
+            "  track V_cam video\n",
+            "    clip cam gen=camera@1 at=0f dur=24f\n",
+            "      set fov=40 pan={0f:-4 23f:4}\n",
+        ));
+        kerf_lang::parse_document(&doc, kerf_model::Catalog::builtin())
+            .unwrap()
+            .project
+    };
+    let whole = scene(true, true);
+    let mp4 = dir.path().join("pan.mp4");
+    kerf_engine::render::still::write_guide_mp4(
+        &whole,
+        Some("s1"),
+        kerf_model::Pass::Picture,
+        (384, 216),
+        24,
+        24,
+        &mp4,
+    )
+    .expect("render smoke mp4");
+
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "--dir",
+        dir.path().to_str().unwrap(),
+        "world",
+        "segment",
+        "pan.mp4",
+        "--out-dir",
+        "layers",
+        "--png",
+    ]);
+    assert!(
+        ok,
+        "kerf world segment failed: stdout={stdout} stderr={stderr}"
+    );
+    let res: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(
+        (res["width"].as_u64(), res["height"].as_u64()),
+        (Some(384), Some(216)),
+        "res={res}"
+    );
+    assert_eq!(res["fps"], 24.0, "res={res}");
+    assert_eq!(res["mode"], "homography_compensated", "res={res}");
+    assert_eq!(res["ref_frame"], 6, "res={res}");
+    let before = res["raw_border_mad"].as_f64().unwrap();
+    let after = res["comp_border_mad"].as_f64().unwrap();
+    assert!(
+        after < 0.5 * before,
+        "taking the pan out leaves the border much less changed: {before} to {after}"
+    );
+    let times: Vec<f64> = res["frame_times_secs"]
+        .as_array()
+        .expect("frame times")
+        .iter()
+        .map(|time| time.as_f64().unwrap())
+        .collect();
+    assert_eq!(times.len(), 12, "res={res}");
+    let layers = res["layers"].as_array().expect("layers");
+    let kinds: Vec<(u64, &str)> = layers
+        .iter()
+        .map(|layer| {
+            (
+                layer["index"].as_u64().unwrap(),
+                layer["kind"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [(0, "background"), (1, "plane"), (255, "residual")],
+        "the wall, the card, and the box no points are followed on: res={res}"
+    );
+    let chain = layers[0]["homographies_to_ref"]
+        .as_array()
+        .expect("homographies");
+    assert_eq!(chain.len(), 12, "res={res}");
+    assert_eq!(
+        chain[6],
+        serde_json::json!([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+        "the reference frame is where it is"
+    );
+    assert_eq!(layers[0]["bboxes"].as_array().expect("boxes").len(), 12);
+    let paths = res["label_paths"].as_array().expect("label paths");
+    assert_eq!(paths.len(), 12, "res={res}");
+
+    let drawer = |project| kerf_engine::render::still::drawer(project, Some("s1")).unwrap();
+    let (whole, no_card, no_mover) = (
+        drawer(&whole),
+        drawer(&scene(false, true)),
+        drawer(&scene(true, false)),
+    );
+    let rate = whole.rate();
+    let differ = |a: &[u8; 4], b: &[u8; 4]| -> bool {
+        (0..3)
+            .map(|channel| u32::from(a[channel].abs_diff(b[channel])))
+            .sum::<u32>()
+            > 24
+    };
+    // How much of what is a thing's or is labelled as it is both.
+    let overlap = |labels: &[u8], is: u8, truth: &[bool]| -> f64 {
+        let (mut both, mut either) = (0usize, 0usize);
+        for (label, truth) in labels.iter().zip(truth) {
+            both += usize::from(*label == is && *truth);
+            either += usize::from(*label == is || *truth);
+        }
+        both as f64 / either.max(1) as f64
+    };
+    let (mut cards, mut movers, mut background) = (Vec::new(), Vec::new(), 0usize);
+    for (n, (time, path)) in times.iter().zip(paths).enumerate() {
+        let path = Path::new(path.as_str().unwrap());
+        assert!(
+            path.is_absolute() && path.parent().unwrap().file_name().unwrap() == "layers",
+            "{} is in --out-dir",
+            path.display()
+        );
+        assert_eq!(
+            path.file_name().unwrap().to_str().unwrap(),
+            format!("labels_{n:04}.u8")
+        );
+        let labels = std::fs::read(path).unwrap();
+        assert_eq!(labels.len(), 384 * 216, "a byte a pixel");
+        assert!(
+            labels.iter().all(|label| matches!(label, 0 | 1 | 255)),
+            "every label is a layer's index"
+        );
+        assert!(
+            std::fs::read(path.with_extension("png"))
+                .unwrap()
+                .starts_with(b"\x89PNG\r\n\x1a\n"),
+            "--png writes a picture beside each label map"
+        );
+        let at = rate.time_of((time * 24.0).round() as i64);
+        let shown = whole.frame(at, 1.0).rgba;
+        let (bare_of_card, bare_of_mover) =
+            (no_card.frame(at, 1.0).rgba, no_mover.frame(at, 1.0).rgba);
+        // The box passes in front of the card: where both differ, the pixel is the box's.
+        let mover: Vec<bool> = shown
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(bare_of_mover.as_chunks::<4>().0)
+            .map(|(shown, bare)| differ(shown, bare))
+            .collect();
+        let card: Vec<bool> = shown
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(bare_of_card.as_chunks::<4>().0)
+            .zip(&mover)
+            .map(|((shown, bare), mover)| differ(shown, bare) && !mover)
+            .collect();
+        cards.push(overlap(&labels, 1, &card));
+        movers.push(overlap(&labels, 255, &mover));
+        background += labels.iter().filter(|label| **label == 0).count();
+    }
+    // Over the frames in which each is whole in the picture and the wall behind it is shown by
+    // others.
+    let card = cards[2..10].iter().sum::<f64>() / 8.0;
+    assert!(
+        card > 0.93,
+        "the card is the layer in front: IoU {card} over the middle frames of {cards:?}"
+    );
+    let mover = movers[2..10].iter().sum::<f64>() / 8.0;
+    assert!(
+        mover > 0.88,
+        "the crossing box is what no layer accounts for: IoU {mover} over the middle frames of {movers:?}"
+    );
+    let share = background as f64 / (12 * 384 * 216) as f64;
+    assert!(
+        (0.83..0.88).contains(&share),
+        "the wall and the box that stands are the background: {share} of the pixels"
+    );
+
+    // A part of the shot, smaller, with no layer asked for but the background's, and no pictures.
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "--dir",
+        dir.path().to_str().unwrap(),
+        "world",
+        "segment",
+        "pan.mp4",
+        "--from",
+        "0.25",
+        "--to",
+        "0.75",
+        "--max-frames",
+        "7",
+        "--max-layers",
+        "1",
+        "--work-width",
+        "256",
+    ]);
+    assert!(
+        ok,
+        "kerf world segment of a part failed: stdout={stdout} stderr={stderr}"
+    );
+    let res: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(
+        (res["width"].as_u64(), res["height"].as_u64()),
+        (Some(256), Some(144)),
+        "res={res}"
+    );
+    assert_eq!(
+        res["frame_times_secs"],
+        serde_json::json!([
+            6.0 / 24.0,
+            8.0 / 24.0,
+            10.0 / 24.0,
+            12.0 / 24.0,
+            14.0 / 24.0,
+            16.0 / 24.0,
+            18.0 / 24.0
+        ]),
+        "seven frames from --from to --to"
+    );
+    let kinds: Vec<&str> = res["layers"]
+        .as_array()
+        .expect("layers")
+        .iter()
+        .map(|layer| layer["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["background", "residual"],
+        "the card is then no layer's: res={res}"
+    );
+    let paths = res["label_paths"].as_array().expect("label paths");
+    assert_eq!(paths.len(), 7, "res={res}");
+    for path in paths {
+        let path = Path::new(path.as_str().unwrap());
+        assert_eq!(
+            path.parent().unwrap().file_name().unwrap(),
+            "pan_segment",
+            "with no --out-dir, a folder named after the video"
+        );
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 256 * 144);
+        assert!(!path.with_extension("png").exists(), "no --png, no picture");
+    }
+}

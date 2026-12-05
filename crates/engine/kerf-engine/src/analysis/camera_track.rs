@@ -1844,6 +1844,22 @@ pub fn track_video_file_cameras(
     max_frames: Option<usize>,
     fov_deg: Option<f64>,
 ) -> Result<CameraTrackResult> {
+    let project = single_video_project(video_path)?;
+    let mut spec = CameraTrackSpec {
+        fov: fov_deg,
+        split_cuts,
+        ..CameraTrackSpec::default()
+    };
+    if let Some(mf) = max_frames {
+        spec.max_frames = mf;
+    }
+    track_sequence_camera(&project, Some("s1"), &spec)
+}
+
+/// A project that is one video file and nothing else: sequence `s1`, the file's size and rate,
+/// with the whole of it as its one clip. What reads a video on its own, with no project around
+/// it, draws its frames from this.
+pub(crate) fn single_video_project(video_path: &Path) -> Result<Project> {
     if !video_path.is_file() {
         return Err(EngineError::msg(format!(
             "video file not found: {}",
@@ -1923,22 +1939,12 @@ pub fn track_video_file_cameras(
         markers: Vec::new(),
     };
 
-    let project = Project {
+    Ok(Project {
         name: "track_video".to_owned(),
         media: vec![media],
         sequences: vec![sequence],
         retired: BTreeSet::new(),
-    };
-
-    let mut spec = CameraTrackSpec {
-        fov: fov_deg,
-        split_cuts,
-        ..CameraTrackSpec::default()
-    };
-    if let Some(mf) = max_frames {
-        spec.max_frames = mf;
-    }
-    track_sequence_camera(&project, Some("s1"), &spec)
+    })
 }
 
 #[cfg(test)]

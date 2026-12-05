@@ -14,6 +14,7 @@ import json
 import os
 import random
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -1302,6 +1303,254 @@ def world_of_titles(out_dir: Path, *, carriage_return: bool) -> tuple[World, dic
     for name, text in said.items():
         w.add_title(name, text)
     return w, said
+
+
+# -- filling depth behind what was cut out ---------------------------------------------------------
+
+
+def _view(height: int, width: int):
+    """Each pixel's ray across and down at depth one, for a lens of focal length 1.2."""
+    ys, xs = np.mgrid[0:height, 0:width]
+    return ((xs + 0.5) / width - 0.5) * (width / height) / 1.2, ((ys + 0.5) / height - 0.5) / 1.2, xs, ys
+
+
+def _holes(xs, ys) -> dict:
+    """Holes in a 192 by 108 picture: one inside it, one over its left edge, one in a corner."""
+    return {
+        "inside": ((xs - 100) / 22.0) ** 2 + ((ys - 50) / 16.0) ** 2 <= 1.0,
+        "edge": (xs / 26.0) ** 2 + ((ys - 60) / 20.0) ** 2 <= 1.0,
+        "corner": (xs >= 192 - 34) & (ys >= 108 - 25),
+    }
+
+
+def _rmse(filled, truth, hole) -> float:
+    return float(np.sqrt(np.mean((filled.astype(np.float64)[hole] - truth[hole]) ** 2)))
+
+
+@NEEDS_NUMPY
+class DepthFill(unittest.TestCase):
+    def test_a_tilted_plane_is_carried_across_a_hole_wherever_the_hole_lies(self):
+        """Inverse depth is affine on a plane, and the fill gives the plane back to the last digits
+        of a float32, also where the hole runs off the picture. A fill that repeats the edge pixel
+        there is out by 7e-3 over the edge and 3e-3 in the corner."""
+        x, y, xs, ys = _view(108, 192)
+        plane = 1.0 / (0.62 + 0.21 * x - 0.13 * y)
+        for name, hole in _holes(xs, ys).items():
+            filled = kw._inpaint_depth_harmonic(plane.astype(np.float32), ~hole)
+            self.assertLess(float(np.abs(filled[hole] - plane[hole]).max()), 1e-6, name)
+
+    def test_the_sweeps_alone_carry_a_plane_across_a_hole_on_the_edge(self):
+        """With the trend taken away the sweeps have the whole plane to carry, and still give it
+        back: past the picture's edge they read the line through the two pixels inside it."""
+        ys, xs = np.mgrid[0:24, 0:30]
+        depth = 1.0 / (0.5 + 0.01 * xs - 0.006 * ys)
+        hole = (xs < 4) & (ys >= 9) & (ys < 15)
+        with mock.patch.object(kw, "_inverse_depth_trend", return_value=np.full(depth.shape, 0.5)):
+            filled = kw._inpaint_depth_harmonic(depth, ~hole, iters=400)
+        self.assertLess(float(np.abs(filled[hole] - depth[hole]).max()), 1e-6)
+
+    def test_a_curved_wall_is_carried_on_curved(self):
+        """A sphere that fills the picture, 0.60 to 0.66 deep. Carrying a plane into the hole is
+        out by 6e-4 over the edge and 2.4e-3 in the corner, and the fill this replaced by 1.2e-3
+        and 1.3e-3."""
+        x, y, xs, ys = _view(108, 192)
+        q = 1.0 + x * x + y * y
+        sphere = (3.2 - np.sqrt(3.2 * 3.2 - q * (3.2 * 3.2 - 2.6 * 2.6))) / q
+        holes = _holes(xs, ys)
+        for name, most in (("inside", 5e-5), ("edge", 1e-4), ("corner", 4e-4)):
+            filled = kw._inpaint_depth_harmonic(sphere.astype(np.float32), ~holes[name])
+            self.assertLess(_rmse(filled, sphere, holes[name]), most, name)
+
+    def test_a_noisy_flat_wall_is_not_bent(self):
+        """A plane under 2% noise, known only in an oval at the middle and filled outwards to the
+        picture's edge. A curved fit follows the noise's curvature out there and is out by 5e-2."""
+        x, y, xs, ys = _view(108, 192)
+        plane = 1.0 / (0.62 + 0.21 * x - 0.13 * y)
+        noisy = plane * (1.0 + 0.02 * np.random.default_rng(11).standard_normal(plane.shape))
+        hole = ~(((xs - 96) / 48.0) ** 2 + ((ys - 54) / 36.0) ** 2 < 1.0)
+        filled = kw._inpaint_depth_harmonic(noisy.astype(np.float32), ~hole)
+        self.assertLess(_rmse(filled, plane, hole), 8e-3)
+
+    def test_valid_pixels_come_back_as_they_went_in_and_the_fill_stays_in_range(self):
+        """Over random pictures and masks: every valid pixel is returned as it was, and every
+        filled one is a finite depth within four times the valid range either way."""
+        rng = np.random.default_rng(1505)
+        for case in range(60):
+            height, width = int(rng.integers(1, 70)), int(rng.integers(1, 70))
+            depth = (0.5 + 3.0 * rng.random((height, width))).astype(np.float32)
+            kind = case % 4
+            if kind == 0:
+                valid = rng.random((height, width)) < rng.choice([0.02, 0.3, 0.7, 0.98])
+            elif kind == 1:  # a box of hole
+                valid = np.ones((height, width), dtype=bool)
+                top, left = int(rng.integers(0, height)), int(rng.integers(0, width))
+                valid[top : top + int(rng.integers(1, 40)), left : left + int(rng.integers(1, 40))] = False
+            elif kind == 2:  # one row or one column known
+                valid = np.zeros((height, width), dtype=bool)
+                if rng.random() < 0.5:
+                    valid[int(rng.integers(0, height))] = True
+                else:
+                    valid[:, int(rng.integers(0, width))] = True
+            else:  # a few pixels known
+                valid = np.zeros((height, width), dtype=bool)
+                for _ in range(int(rng.integers(1, 4))):
+                    valid[int(rng.integers(0, height)), int(rng.integers(0, width))] = True
+            filled = kw._inpaint_depth_harmonic(depth, valid, iters=int(rng.choice([0, 12, 40])))
+            said = f"case {case}: {height}x{width}, {int(valid.sum())} valid"
+            self.assertEqual(filled.shape, depth.shape, said)
+            self.assertTrue(np.array_equal(filled[valid], depth[valid]), said)
+            if valid.any() and not valid.all():
+                nearest, farthest = float(depth[valid].min()), float(depth[valid].max())
+                self.assertTrue(np.all(np.isfinite(filled)), said)
+                self.assertGreaterEqual(float(filled[~valid].min()), nearest / 4.0 * (1.0 - 1e-5), said)
+                self.assertLessEqual(float(filled[~valid].max()), farthest * 4.0 * (1.0 + 1e-5), said)
+
+    def test_masks_with_nothing_to_fill_or_nothing_to_fill_from(self):
+        """All valid or none valid, the depth comes back as it is; from a single valid pixel the
+        whole picture takes its depth."""
+        depth = np.linspace(1.0, 2.0, 35, dtype=np.float32).reshape(5, 7)
+        for valid in (np.ones((5, 7), dtype=bool), np.zeros((5, 7), dtype=bool)):
+            filled = kw._inpaint_depth_harmonic(depth, valid)
+            self.assertTrue(np.array_equal(filled, depth))
+            self.assertIsNot(filled, depth)
+        one = np.zeros((5, 7), dtype=bool)
+        one[3, 2] = True
+        filled = kw._inpaint_depth_harmonic(depth, one)
+        self.assertTrue(np.allclose(filled, depth[3, 2], rtol=1e-6, atol=0.0))
+
+
+# -- what moves in a video -------------------------------------------------------------------------
+
+BOX_RED = (250, 20, 20)
+
+
+def _crossing_video(folder: Path, pan: float) -> tuple[Path, list]:
+    """A second of video, 12 frames of 192 by 108: a wall with detail all over that slides `pan`
+    pixels a frame, as under a camera that pans, and a red box that crosses it 14 pixels a frame:
+    an even number, and the box of even size, so that its edges fall where the video keeps its
+    colors and are as sharp read back as drawn. With it, which pixels of each frame are the box's."""
+    ys, xs = np.mgrid[0:108, 0:192].astype(np.float64)
+
+    def wall(shift: float):
+        def channel(seed: float):
+            def wave(fx: float, fy: float, phase: float):
+                return np.sin(((xs + shift) * fx + ys * fy) * 0.13 + phase + seed)
+
+            value = wave(1.0, 0.31, 0.0) + wave(-0.42, 1.13, 1.1) + 0.7 * wave(2.7, 1.9, 2.3)
+            value += 0.7 * wave(-1.7, 3.1, 0.7) + 0.5 * wave(5.3, -3.7, 4.1) + 0.5 * wave(3.3, 6.1, 5.3)
+            return np.clip(value / 8.8 + 0.5, 0.0, 1.0) * 255.0
+
+        return np.stack([channel(0.0), channel(1.3), channel(2.9)], axis=-1).astype(np.uint8)
+
+    frames, boxes = [], []
+    for n in range(12):
+        box = (xs >= 8 + 14 * n) & (xs < 36 + 14 * n) & (ys >= 40 + 2 * n) & (ys < 64 + 2 * n)
+        frame = wall(pan * n)
+        frame[box] = BOX_RED
+        frames.append(frame)
+        boxes.append(box)
+    video = folder / "crossing.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "192x108", "-framerate", "12"]
+        + ["-i", "-", "-c:v", "mpeg4", "-q:v", "2", "-pix_fmt", "yuv420p", str(video)],
+        input=b"".join(frame.tobytes() for frame in frames),
+        check=True,
+    )
+    return video, boxes
+
+
+def _red(frame):
+    """The pixels of a frame read back from `_crossing_video` that are the box's."""
+    r, g, b = (frame[..., c].astype(np.int32) for c in range(3))
+    return (r > 200) & (g < 80) & (b < 80)
+
+
+def _overlap(a, b) -> float:
+    return float((a & b).sum()) / max(float((a | b).sum()), 1.0)
+
+
+@NEEDS_NUMPY
+class MotionLayers(WorldCase):
+    def need_ffmpeg(self) -> None:
+        if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+            self.skipTest("no `ffmpeg` and `ffprobe` on the path: a video can be neither written nor read")
+
+    def masks_from_video(self, video: Path, **options) -> tuple[list, list | None]:
+        """The frames `World.from_video` reads and the masks it finds for them, as it hands them
+        to `World.from_frames`."""
+        if kw.Image is None:
+            self.skipTest("Pillow is not installed: the frames of a video cannot be read")
+        with mock.patch.object(World, "from_frames", return_value=None) as built:
+            World.from_video(video, **options)
+        (frames,), given = built.call_args
+        return frames, given["masks"]
+
+    def test_segment_video_finds_a_box_that_crosses_a_wall_the_camera_pans_over(self):
+        """The label maps `kerf world segment` writes come back as one array, a frame each, with
+        the layers they index: the wall is the background though it moves, and the box, which has
+        no detail to follow, is what no layer accounts for."""
+        self.need_ffmpeg()
+        self.need_kerf()
+        video, boxes = _crossing_video(self.tmp, pan=3.0)
+        found = kw.segment_video(video, out_dir=self.tmp / "layers")
+        self.assertEqual(found.labels.shape, (12, 108, 192))
+        self.assertEqual(found.labels.dtype, np.uint8)
+        self.assertEqual((found.mode, found.ref_frame, found.fps), ("homography_compensated", 6, 12.0))
+        self.assertEqual(found.frame_times_secs, [n / 12.0 for n in range(12)])
+        kinds = [(layer["index"], layer["kind"]) for layer in found.layers]
+        self.assertEqual(kinds, [(0, "background"), (255, "residual")])
+        self.assertEqual(len(found.layers[0]["homographies_to_ref"]), 12)
+        kept = [self.tmp / "layers" / f"labels_{n:04d}.u8" for n in range(12)]
+        self.assertEqual([Path(p) for p in found.label_paths], kept)
+        self.assertTrue(all(Path(p).stat().st_size == 108 * 192 for p in found.label_paths))
+        for layer in found.layers:
+            share = float(np.mean([found.mask(layer["index"], n).mean() for n in range(12)]))
+            self.assertAlmostEqual(share, layer["area_mean"], places=9)
+        # All of the box in every frame, and with it, in a frame or two, a strip of the wall at
+        # the side the pan leaves behind, which only a frame with the box in front also shows.
+        overlaps = [_overlap(found.mask(255, n), boxes[n]) for n in range(12)]
+        self.assertGreater(min(overlaps), 0.8, overlaps)
+        self.assertGreater(sum(overlaps) / 12, 0.95, overlaps)
+
+        # With no folder to keep them in, the same label maps are read and gone.
+        again = kw.segment_video(video)
+        self.assertTrue(np.array_equal(again.labels, found.labels))
+        self.assertEqual(again.label_paths, [])
+
+        # A part of the video, fewer frames of it, smaller, and no layer but the background's.
+        part = kw.segment_video(video, max_frames=5, max_layers=1, work_width=96, start_s=0.25, end_s=0.75)
+        self.assertEqual(part.labels.shape, (5, 54, 96))
+        self.assertEqual(part.frame_times_secs, [n / 12.0 for n in (3, 5, 6, 8, 9)])
+
+        with self.assertRaises(FileNotFoundError):
+            kw.segment_video(self.tmp / "none.mp4")
+        with self.assertRaisesRegex(RuntimeError, "3 frames or more"):
+            kw.segment_video(video, start_s=0.9, end_s=0.95)
+
+    def test_from_video_cuts_out_what_the_motion_layers_say_moves(self):
+        """Under a camera that pans, every pixel is far from the median of the frames; the motion
+        layers still tell the box from the wall, on the very frames `ffmpeg` sampled."""
+        self.need_ffmpeg()
+        self.need_kerf()
+        video, _ = _crossing_video(self.tmp, pan=3.0)
+        with mock.patch.object(kw, "segment_video", wraps=kw.segment_video) as asked:
+            frames, masks = self.masks_from_video(video, max_frames=6)
+        asked.assert_called_once()
+        self.assertEqual((len(frames), len(masks)), (6, 6))
+        overlaps = [_overlap(mask, _red(frame)) for frame, mask in zip(frames, masks)]
+        self.assertGreater(min(overlaps), 0.8, overlaps)
+
+    def test_from_video_falls_back_on_the_median_of_the_frames(self):
+        """With no `kerf` to ask, what moves is what is far from the median of the frames, which
+        under a camera that stands still is the box."""
+        self.need_ffmpeg()
+        video, _ = _crossing_video(self.tmp, pan=0.0)
+        with mock.patch.object(kw, "_find_kerf_bin", side_effect=FileNotFoundError("no kerf binary")) as looked:
+            frames, masks = self.masks_from_video(video, max_frames=6)
+        looked.assert_called_once()
+        self.assertEqual((len(frames), len(masks)), (6, 6))
+        overlaps = [_overlap(mask, _red(frame)) for frame, mask in zip(frames, masks)]
+        self.assertGreater(min(overlaps), 0.95, overlaps)
 
 
 # -- with the real binaries ------------------------------------------------------------------------

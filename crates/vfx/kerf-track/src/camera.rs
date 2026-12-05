@@ -39,7 +39,7 @@ pub use align::{
     apply_sim3_to_shot, Frame, ShotAlignment,
 };
 pub use cuts::{compare_frames, segment_frames, PairMetrics, ShotSegment, ShotSegmentation};
-pub use gric::{solve_with, CameraRegime, RegimeSolve, SolveOptions};
+pub use gric::{compute_gric, solve_with, CameraRegime, RegimeSolve, SolveOptions};
 
 use kerf_geom::lie::{Quat, Se3};
 use kerf_geom::place::Lens;

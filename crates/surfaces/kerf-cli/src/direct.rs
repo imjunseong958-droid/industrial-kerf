@@ -209,6 +209,32 @@ pub(crate) enum WorldAction {
         /// World directory, or its `.kerf` document. A directory saved before `project.kerf` held the world, or a direct path to its legacy `world.json`, is read from that manifest.
         world: PathBuf,
     },
+    /// Split a video into motion layers: the background as a chain of homographies, each flat thing that moves another way, and the pixels neither accounts for. Writes one raw label map per sampled frame and prints the layers as one line of JSON.
+    Segment {
+        /// Path to a local video file (e.g. `.mp4`, `.mov`).
+        video: PathBuf,
+        /// Number of frames to sample, evenly from `--from` to `--to` (3 to 24).
+        #[arg(long, value_name = "N", default_value_t = 12)]
+        max_frames: usize,
+        /// Most layers to find, the background among them (1 to 8).
+        #[arg(long, value_name = "L", default_value_t = 3)]
+        max_layers: usize,
+        /// Width in pixels the frames are read at and the label maps are written at (64 to 1024, and never wider than the video).
+        #[arg(long, value_name = "PX", default_value_t = 384)]
+        work_width: u32,
+        /// Where in the video to start, in seconds (its first frame when omitted).
+        #[arg(long, value_name = "SECS")]
+        from: Option<f64>,
+        /// Where in the video to end, in seconds (its last frame when omitted).
+        #[arg(long, value_name = "SECS")]
+        to: Option<f64>,
+        /// Folder for the label maps `labels_0000.u8`, `labels_0001.u8`, ...: `width*height` bytes each, 0 for the background, 1 and up for further layers, 255 for unassigned. Defaults to `<video name>_segment` under `--dir`, or under the current directory.
+        #[arg(long, value_name = "DIR")]
+        out_dir: Option<PathBuf>,
+        /// Also write each label map as a grayscale PNG to look at.
+        #[arg(long)]
+        png: bool,
+    },
 }
 
 #[derive(Debug, clap::Args)]
@@ -987,6 +1013,45 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
             };
             let sheet = kerf_engine::analysis::world_sheet::sheet_at(&resolved)?;
             println!("{}", serde_json::to_string(&sheet)?);
+            Ok(())
+        }
+        WorldAction::Segment {
+            video,
+            max_frames,
+            max_layers,
+            work_width,
+            from,
+            to,
+            out_dir,
+            png,
+        } => {
+            let base_dir = requested_dir
+                .map(Path::to_path_buf)
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            // As `world track` reads its video: under `--dir`, unless it is only found from here.
+            let video_path = match requested_dir {
+                Some(dir)
+                    if video.is_relative() && !dir.join(video).is_file() && video.is_file() =>
+                {
+                    std::path::absolute(video).unwrap_or_else(|_| video.clone())
+                }
+                _ => video.clone(),
+            };
+            let spec = kerf_engine::analysis::world_segment::WorldSegmentSpec {
+                video_path,
+                max_frames: *max_frames,
+                max_layers: *max_layers,
+                work_width: *work_width,
+                from: *from,
+                to: *to,
+                out_dir: out_dir.clone(),
+                png: *png,
+            };
+            let report =
+                kerf_engine::analysis::world_segment::segment_video_layers(&spec, &base_dir)
+                    .map_err(|e| anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string(&report)?);
             Ok(())
         }
     }

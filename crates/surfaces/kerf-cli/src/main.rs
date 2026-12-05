@@ -245,7 +245,7 @@ enum Command {
     },
     /// Search or inspect built-in effects, transitions, generators, and clip properties.
     Catalog(direct::CatalogArgs),
-    /// Sovereign 4D World operations: multi-frame projective UV atlas baking, video camera tracking, and matrix sheets.
+    /// Sovereign 4D World operations: multi-frame projective UV atlas baking, video camera tracking, motion-layer segmentation, and matrix sheets.
     World(direct::WorldArgs),
     /// Execute a standard Python authoring script with the `kerf` SDK (`python/kerf`) on `PYTHONPATH`.
     Run(direct::RunArgs),

@@ -2458,6 +2458,10 @@ class World:
         When `track_camera=True`, estimates camera pan/tilt/roll/translation across sampled frames
         and warps frames into a common reference frame before foreground motion segmentation so
         moving-camera videos do not shatter into full-frame motion noise.
+        When `auto_segment_motion=True`, what moves apart from the background is found as motion
+        layers by `kerf world segment` (`segment_video`), which holds under a moving camera, and
+        where `kerf` cannot be run or the frames number fewer than 3 or more than 24, by how far
+        each pixel is from the median of the frames.
         When `estimate_depth=True`, computes a per-frame depth proxy via `kerf.vision`.
         """
         _require_numpy()
@@ -2614,7 +2618,11 @@ class World:
                         in_fov_masks.append(valid_fov)
 
         masks = None
-        if auto_segment_motion and len(aligned_frames) >= 2:
+        layer_masks = _moving_masks_from_layers(vp, frames, fps, sample_fps) if auto_segment_motion else None
+        if layer_masks is not None:
+            if any(m.mean() > 0.005 and m.mean() < 0.75 for m in layer_masks):
+                masks = layer_masks
+        elif auto_segment_motion and len(aligned_frames) >= 2:
             stack = np.stack([f.astype(np.float32) for f in aligned_frames], axis=0)
             if in_fov_masks is not None:
                 fov_stack = np.stack(in_fov_masks, axis=0)
@@ -4888,6 +4896,113 @@ def _parse_kerf_doc(
     }
 
 
+@dataclass
+class MotionSegmentation:
+    """The motion layers `kerf world segment` found in a video: which of its pixels move together.
+
+    `labels[frame, y, x]` is the layer a pixel of a sampled frame belongs to: 0 for the background,
+    1 and up for each flat thing that moves another way, and 255 for a pixel no layer accounts for
+    (something that moves and is not flat, or that has no detail to follow). `layers` describes
+    each as the command prints it: `index`, `kind` (`background`, `plane` or `residual`),
+    `area_mean`, `inliers`, `gric`, `homographies_to_ref` (9 numbers a frame, row by row, from that
+    frame's pixels to those of frame `ref_frame`) and `bboxes`.
+    """
+
+    labels: Any
+    layers: list[dict[str, Any]]
+    frame_times_secs: list[float]
+    fps: float
+    ref_frame: int
+    mode: str
+    label_paths: list[str] = field(default_factory=list)
+
+    def mask(self, layer: int, frame: int) -> Any:
+        """The pixels of sampled frame `frame` that are layer `layer`'s, as a boolean picture."""
+        return self.labels[frame] == layer
+
+
+def segment_video(
+    video_path: str | Path,
+    *,
+    max_frames: int = 12,
+    max_layers: int = 3,
+    out_dir: str | Path | None = None,
+    kerf_bin: str | None = None,
+    work_width: int = 384,
+    start_s: float | None = None,
+    end_s: float | None = None,
+) -> MotionSegmentation:
+    """Split a video into motion layers with `kerf world segment`.
+
+    `max_frames` frames (3 to 24) are sampled evenly from `start_s` to `end_s`, the whole video
+    by default, and read `work_width` pixels wide at most; up to `max_layers` layers are looked
+    for, the background among them. The label maps are kept as `labels_0000.u8` and on in
+    `out_dir` when one is given, and their paths are then in `label_paths`.
+
+    Raises `FileNotFoundError` when the video or the `kerf` binary is missing and `RuntimeError`
+    when the command fails. A thing of one color all over that moves less than its own length
+    while the frames are sampled is not told from the background behind it.
+    """
+    _require_numpy()
+    vp = Path(video_path).resolve()
+    if not vp.is_file():
+        raise FileNotFoundError(f"video not found: {vp}")
+    binary = kerf_bin or _find_kerf_bin()
+    with tempfile.TemporaryDirectory(prefix="kerf_segment_") as scratch:
+        folder = Path(out_dir).resolve() if out_dir is not None else Path(scratch)
+        cmd = [
+            binary, "world", "segment", str(vp),
+            "--max-frames", str(int(max_frames)),
+            "--max-layers", str(int(max_layers)),
+            "--work-width", str(int(work_width)),
+            "--out-dir", str(folder),
+        ]
+        if start_s is not None:
+            cmd += ["--from", repr(float(start_s))]
+        if end_s is not None:
+            cmd += ["--to", repr(float(end_s))]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"`kerf world segment` failed ({proc.returncode}): {proc.stderr.strip()}")
+        report = json.loads(proc.stdout)
+        width, height = int(report["width"]), int(report["height"])
+        labels = np.stack(
+            [np.fromfile(path, dtype=np.uint8).reshape(height, width) for path in report["label_paths"]]
+        )
+    return MotionSegmentation(
+        labels=labels,
+        layers=list(report["layers"]),
+        frame_times_secs=[float(t) for t in report["frame_times_secs"]],
+        fps=float(report["fps"]),
+        ref_frame=int(report["ref_frame"]),
+        mode=str(report["mode"]),
+        label_paths=[str(path) for path in report["label_paths"]] if out_dir is not None else [],
+    )
+
+
+def _moving_masks_from_layers(video: Path, frames: Sequence[Any], fps: float, sample_fps: float) -> list[Any] | None:
+    """For frames `ffmpeg` sampled from `video` with its `fps={sample_fps}` filter, which pixels of
+    each are not the background's, by `kerf world segment`: the layers it finds hold under a
+    moving camera too. None when it cannot be asked or its frames do not line up with these."""
+    count = len(frames)
+    if not 3 <= count <= 24:
+        return None
+    # The filter gives its slot `n` the last source frame before halfway to slot `n + 1`.
+    step = fps / sample_fps
+    first = math.ceil(0.5 * step) - 1
+    last = math.ceil((count - 0.5) * step) - 1
+    try:
+        found = segment_video(video, max_frames=count, start_s=first / fps, end_s=last / fps)
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
+        return None
+    if found.labels.shape[0] != count:
+        return None
+    height, width = frames[0].shape[:2]
+    rows = np.arange(height) * found.labels.shape[1] // height
+    cols = np.arange(width) * found.labels.shape[2] // width
+    return [found.labels[index][rows][:, cols] != 0 for index in range(count)]
+
+
 def _sample_track_report_at_times(
     track_report: dict[str, Any],
     times: Sequence[float],
@@ -5137,67 +5252,197 @@ def _erode_mask_u8(valid: np.ndarray, radius: int = 1) -> np.ndarray:
     return (cur.astype(np.uint8) * 255)
 
 
+_INPAINT_CELLS = 2400
+"""Most cells in the coarse grid `_inpaint_depth_harmonic` solves its trend on."""
+
+_INPAINT_SMOOTHING = 30.0
+"""How strongly that trend is held smooth against following each cell's mean."""
+
+
+def _difference_gram(n: int, order: int) -> np.ndarray:
+    """`DᵀD` for the `order`-th difference `D` of `n` samples in a row; zero when `n <= order`."""
+    d = np.eye(n)
+    for _ in range(order):
+        d = d[1:] - d[:-1]
+    return d.T @ d
+
+
+def _smoothing_spline(mean: np.ndarray, weight: np.ndarray, order: int) -> np.ndarray:
+    """The grid `u` that minimises `Σ weight·(u − mean)² + λ·|Dᵏu|²`, `k = order`: a thin-plate
+    smoothing spline of that order with nothing imposed at the grid's edge. `|Dᵏu|²` sums the
+    squares of every `k`-th difference that fits in the grid, the mixed ones with their binomial
+    weights, so a polynomial below degree `k` costs nothing and is what the grid follows where
+    `weight` is zero: flat for `k = 1`, a plane for `k = 2`, a quadric for `k = 3`.
+
+    The system is banded by grid row, so it is solved a row at a time (block `LDLᵀ`) in a few
+    milliseconds where a dense solve of the same unknowns takes hundreds."""
+    rows, cols = weight.shape
+    if cols > rows:
+        return _smoothing_spline(mean.T, weight.T, order).T
+    along = [_difference_gram(cols, k) for k in range(order + 1)]
+    down = [_difference_gram(rows, k) for k in range(order + 1)]
+    # band[i][a] couples row i + a to row i.
+    band = []
+    for i in range(rows):
+        row = [
+            _INPAINT_SMOOTHING
+            * sum(math.comb(order, k) * down[k][i + a, i] * along[order - k] for k in range(order + 1))
+            for a in range(min(order, rows - 1 - i) + 1)
+        ]
+        row[0] = row[0] + np.diag(weight[i] + 1e-12)
+        band.append(row)
+    z = [weight[i] * mean[i] for i in range(rows)]
+    back = []
+    for i in range(rows):
+        below = band[i][1:]
+        # Only the lower half of the system is kept, so the pivot's two halves must agree: left
+        # to drift apart by rounding, the difference doubles with every row.
+        pivot = 0.5 * (band[i][0] + band[i][0].T)
+        solved = np.linalg.solve(pivot, np.column_stack([b.T for b in below] + [z[i]]))
+        z[i] = solved[:, -1]
+        steps = [solved[:, a * cols : (a + 1) * cols] for a in range(len(below))]
+        back.append(steps)
+        for a, step in enumerate(steps, start=1):
+            z[i + a] = z[i + a] - below[a - 1] @ z[i]
+            for c in range(a, len(below) + 1):
+                band[i + a][c - a] = band[i + a][c - a] - below[c - 1] @ step
+    for i in range(rows - 2, -1, -1):
+        for a, step in enumerate(back[i], start=1):
+            z[i] = z[i] - step @ z[i + a]
+    return np.stack(z)
+
+
+def _fixes_polynomial(cells: np.ndarray, degree: int) -> bool:
+    """Whether values at `cells` settle every polynomial of `degree` in the two grid coordinates."""
+    ys, xs = np.nonzero(cells)
+    y = ys / max(cells.shape[0] - 1, 1) * 2.0 - 1.0
+    x = xs / max(cells.shape[1] - 1, 1) * 2.0 - 1.0
+    terms = [x**i * y**j for i in range(degree + 1) for j in range(degree + 1 - i)]
+    if len(ys) < len(terms):
+        return False
+    sizes = np.linalg.svd(np.stack(terms, axis=1), compute_uv=False)
+    return bool(sizes[-1] > 1e-6 * sizes[0])
+
+
+def _grown(cells: np.ndarray) -> np.ndarray:
+    """`cells` and every cell that touches one, corners included."""
+    rows, cols = cells.shape
+    p = np.pad(cells, 1)
+    out = cells.copy()
+    for dy in range(3):
+        for dx in range(3):
+            out |= p[dy : dy + rows, dx : dx + cols]
+    return out
+
+
+def _inverse_depth_trend(inv_d: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """A smooth field over the whole picture that follows the valid inverse depth at the scale of
+    a coarse grid and carries on across the holes: a smoothing spline through the means of the
+    grid cells that are valid throughout, read back at every pixel.
+
+    The spline's order is chosen by what the data bears out. Order 2 carries a plane into a hole
+    and order 3 a curved surface, which is far closer behind a curved wall and far worse behind a
+    noisy flat one, where it follows curvature that is only noise. So both are first fitted with
+    the data nearest the holes left out, as wide a band of it as the holes are deep, and order 3
+    is used only where it foretold that band better. Data that fixes no plane gets order 1."""
+    h, w = inv_d.shape
+    s = max(1, int(math.ceil(math.sqrt(h * w / _INPAINT_CELLS))))
+    rows, cols = int(math.ceil(h / s)), int(math.ceil(w / s))
+    spare = ((0, rows * s - h), (0, cols * s - w))
+    count = np.pad(valid.astype(np.float64), spare).reshape(rows, s, cols, s).sum(axis=(1, 3))
+    total = np.pad(np.where(valid, inv_d, 0.0), spare).reshape(rows, s, cols, s).sum(axis=(1, 3))
+    mean = total / np.maximum(count, 1.0)
+    # A cell that is partly hole has its mean off its centre, which would tilt the fit, so such
+    # cells count only when no cell is whole.
+    weight = (count >= s * s - 0.5).astype(np.float64)
+    if not weight.any():
+        weight = count / float(s * s)
+    known = weight > 0.0
+
+    order = 1
+    if _fixes_polynomial(known, 1):
+        order = 2
+        reach, seen = 0, known
+        while not seen.all():
+            seen = _grown(seen)
+            reach += 1
+        held, near = np.zeros_like(known), ~known
+        for _ in range(reach):
+            near = _grown(near)
+            if 2 * np.count_nonzero(known & ~near) < np.count_nonzero(known):
+                break
+            held = known & near
+        kept = known & ~held
+        if held.any() and _fixes_polynomial(kept, 2):
+            missed = [
+                float(np.mean((_smoothing_spline(mean, weight * kept, k)[held] - mean[held]) ** 2))
+                for k in (2, 3)
+            ]
+            if missed[1] < missed[0]:
+                order = 3
+    coarse = _smoothing_spline(mean, weight, order)
+
+    # Bilinear between cell centres, and the same line carried on past the outermost centres.
+    yy = (np.arange(h) + 0.5) / s - 0.5
+    xx = (np.arange(w) + 0.5) / s - 0.5
+    y0 = np.clip(np.floor(yy).astype(int), 0, max(rows - 2, 0))
+    x0 = np.clip(np.floor(xx).astype(int), 0, max(cols - 2, 0))
+    y1 = np.minimum(y0 + 1, rows - 1)
+    x1 = np.minimum(x0 + 1, cols - 1)
+    fy = (yy - y0)[:, None]
+    fx = (xx - x0)[None, :]
+    top = coarse[y0]
+    bottom = coarse[y1]
+    return (1.0 - fy) * ((1.0 - fx) * top[:, x0] + fx * top[:, x1]) + fy * (
+        (1.0 - fx) * bottom[:, x0] + fx * bottom[:, x1]
+    )
+
+
 def _inpaint_depth_harmonic(depth: np.ndarray, valid: np.ndarray, iters: int = 40) -> np.ndarray:
-    """Fill masked-out foreground holes in a background depth map in projective inverse-depth
-    (`1/d`, which is affine — hence exactly harmonic `Δ(1/d) = 0` — on any tilted 3D plane)."""
+    """Fill the pixels of `depth` that `valid` leaves out, in inverse depth (`1/d`, which is affine
+    on any tilted plane), and return the rest as they came.
+
+    The fill is a smooth trend through the valid pixels (`_inverse_depth_trend`) plus a correction
+    that takes up what the valid pixels differ from it by at the hole's edge and dies away inwards:
+    `iters` averaging sweeps of that difference from zero, which reach about `sqrt(iters)` pixels
+    into the hole. Past the picture's edge each sweep reads the line through the two pixels inside
+    it, so a hole that runs off the picture is filled on a slope as well as a hole inside it; a
+    repeated edge pixel would flatten it.
+
+    What it cannot know: anything finer than the trend's grid further than the correction
+    reaches, and any step in depth inside a hole. The result is held within a quarter of the
+    smallest and four times the largest valid inverse depth, since a spline can overshoot."""
     if np.all(valid) or not np.any(valid):
         return depth.copy()
-    d_safe = np.maximum(depth.astype(np.float64), 1e-4)
-    inv_d = 1.0 / d_safe
+    inv_d = 1.0 / np.maximum(depth.astype(np.float64), 1e-4)
     h, w = inv_d.shape
     hole = ~valid
-    min_inv = float(np.min(inv_d[valid]))
-    max_inv = float(np.max(inv_d[valid]))
-    lo_inv = min_inv * 0.25
-    hi_inv = max_inv * 4.0
+    lo_inv = float(np.min(inv_d[valid])) * 0.25
+    hi_inv = float(np.max(inv_d[valid])) * 4.0
+    trend = _inverse_depth_trend(inv_d, valid)
 
-    # Prefer fitting a linear inverse-depth plane `1/d = a*u + b*v + c` on valid pixels (biased
-    # toward hole-border pixels when present) so tilted planar walls/floors fill without bow error.
-    seeded = False
-    vy, vx = np.nonzero(valid)
-    if len(vx) >= 6:
-        p_hole = np.pad(hole, 1, mode="constant", constant_values=False)
-        dil = (
-            p_hole[:-2, 1:-1] | p_hole[2:, 1:-1] | p_hole[1:-1, :-2] | p_hole[1:-1, 2:]
-        )
-        border = valid & dil
-        by, bx = np.nonzero(border)
-        if len(bx) >= 6:
-            sy, sx = by, bx
-        else:
-            step = max(1, len(vx) // 1024)
-            sy, sx = vy[::step], vx[::step]
-        us = (sx.astype(np.float64) + 0.5) / max(w, 1)
-        vs = (sy.astype(np.float64) + 0.5) / max(h, 1)
-        A = np.stack([us, vs, np.ones_like(us)], axis=-1)
-        if np.linalg.matrix_rank(A) == 3:
-            coef, *_ = np.linalg.lstsq(A, inv_d[sy, sx], rcond=None)
-            if np.all(np.isfinite(coef)):
-                hy, hx = np.nonzero(hole)
-                hu = (hx.astype(np.float64) + 0.5) / max(w, 1)
-                hv = (hy.astype(np.float64) + 0.5) / max(h, 1)
-                pred = coef[0] * hu + coef[1] * hv + coef[2]
-                inv_d[hy, hx] = np.clip(pred, lo_inv, hi_inv)
-                seeded = True
-
-    if not seeded:
-        try:
-            from scipy.ndimage import distance_transform_edt as _edt
-
-            _, indices = _edt(hole, return_indices=True)
-            inv_d[hole] = inv_d[indices[0][hole], indices[1][hole]]
-        except Exception:
-            inv_d[hole] = float(np.median(inv_d[valid]))
-
-    # Harmonic Laplace relaxation strictly inside the masked hole (exact zero residual on any
-    # tilted 3D plane, smoothly matches non-planar curved boundaries).
-    inv_f32 = inv_d.astype(np.float32)
+    # The correction with one more pixel all round, swept only over the box the hole lies in.
+    p = np.zeros((h + 2, w + 2), dtype=np.float64)
+    p[1:-1, 1:-1] = np.where(valid, inv_d - trend, 0.0)
+    hy, hx = np.nonzero(hole)
+    top, bottom, left, right = int(hy.min()), int(hy.max()) + 1, int(hx.min()), int(hx.max()) + 1
+    box = p[top + 1 : bottom + 1, left + 1 : right + 1]
+    in_box = hole[top:bottom, left:right]
     for _ in range(iters):
-        p = np.pad(inv_f32, 1, mode="edge")
-        avg = 0.25 * (p[:-2, 1:-1] + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:])
-        inv_f32[hole] = avg[hole]
+        p[0] = 2.0 * p[1] - p[2] if h > 1 else p[1]
+        p[-1] = 2.0 * p[-2] - p[-3] if h > 1 else p[-2]
+        p[:, 0] = 2.0 * p[:, 1] - p[:, 2] if w > 1 else p[:, 1]
+        p[:, -1] = 2.0 * p[:, -2] - p[:, -3] if w > 1 else p[:, -2]
+        avg = 0.25 * (
+            p[top:bottom, left + 1 : right + 1]
+            + p[top + 2 : bottom + 2, left + 1 : right + 1]
+            + p[top + 1 : bottom + 1, left:right]
+            + p[top + 1 : bottom + 1, left + 2 : right + 2]
+        )
+        box[in_box] = avg[in_box]
+    filled = np.clip(trend[hole] + p[1:-1, 1:-1][hole], lo_inv, hi_inv)
     out = depth.astype(np.float32).copy()
-    out[hole] = (1.0 / np.maximum(inv_f32[hole], 1e-6)).astype(np.float32)
+    out[hole] = (1.0 / np.maximum(filled, 1e-6)).astype(np.float32)
     return out
 
 

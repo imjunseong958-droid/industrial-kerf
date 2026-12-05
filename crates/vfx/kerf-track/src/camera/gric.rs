@@ -56,7 +56,7 @@ pub struct RegimeSolve {
 /// `GRIC = sum_i rho(e_i^2) + lambda1 * d * n + lambda2 * k`,
 /// with `rho(e^2) = min(e^2 / sigma^2, lambda3 * (r - d))`, `r = 4`, `lambda1 = ln(4)`,
 /// `lambda2 = ln(4 * n)`, `lambda3 = 2`, `sigma = 1.0 px`.
-pub(super) fn compute_gric(errors_px: &[f64], d: f64, k: f64) -> f64 {
+pub fn compute_gric(errors_px: &[f64], d: f64, k: f64) -> f64 {
     let n = errors_px.len().max(1) as f64;
     let r = 4.0f64;
     let sigma2 = 1.0f64;
