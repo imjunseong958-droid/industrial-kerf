@@ -8,7 +8,7 @@ use crate::event::{AgentState, AgentUpdate, ErrorEvent, NextStep, ToolState};
 use crate::wake::Outbox;
 use crate::CommandName;
 use crate::{
-    claude_code, conversations, emit, error, sessions, steps, AgentRequest, AgentSettings,
+    claude_code, codex, conversations, emit, error, sessions, steps, AgentRequest, AgentSettings,
     ChatProvider, Command, Event, Shared,
 };
 use kerf_agent::{AgentEvent, AgentSession};
@@ -28,6 +28,7 @@ use versions::run_versions;
 pub(crate) enum Agent {
     Native(Box<AgentSession>, KerfMcpRouter),
     ClaudeCode(claude_code::ClaudeCodeSession),
+    Codex(codex::CodexSession),
 }
 
 /// What stops an agent's turn.
@@ -35,7 +36,7 @@ pub(crate) enum Agent {
 pub(crate) enum Abort {
     /// Kerf's own loop, which looks at the flag between its steps.
     Native(Arc<AtomicBool>),
-    /// Claude Code, which is stopped as soon as it is asked.
+    /// Claude Code or Codex, which is stopped as soon as it is asked.
     ClaudeCode(claude_code::Abort),
 }
 
@@ -53,6 +54,8 @@ impl Abort {
 pub(crate) enum Steer {
     Native(Arc<Mutex<VecDeque<String>>>),
     ClaudeCode(claude_code::Steer),
+    /// Codex takes one request a turn: what is said meanwhile waits for the next.
+    Codex,
 }
 
 impl Steer {
@@ -70,6 +73,7 @@ impl Steer {
                 true
             }
             Self::ClaudeCode(steer) => steer.send(text),
+            Self::Codex => false,
         }
     }
 
@@ -86,7 +90,7 @@ impl Steer {
                 .unwrap_or_else(PoisonError::into_inner)
                 .drain(..)
                 .collect(),
-            Self::ClaudeCode(_) => Vec::new(),
+            Self::ClaudeCode(_) | Self::Codex => Vec::new(),
         }
     }
 }
@@ -96,6 +100,7 @@ impl Agent {
         match self {
             Self::Native(session, _) => Abort::Native(session.abort_handle()),
             Self::ClaudeCode(session) => Abort::ClaudeCode(session.abort_handle()),
+            Self::Codex(session) => Abort::ClaudeCode(session.abort_handle()),
         }
     }
 
@@ -103,6 +108,7 @@ impl Agent {
         match self {
             Self::Native(session, _) => Steer::Native(session.steer_handle()),
             Self::ClaudeCode(session) => Steer::ClaudeCode(session.steer_handle()),
+            Self::Codex(_) => Steer::Codex,
         }
     }
 
@@ -112,7 +118,7 @@ impl Agent {
     fn context_unit(&self) -> &'static str {
         match self {
             Self::Native(..) => "units",
-            Self::ClaudeCode(_) => "tokens",
+            Self::ClaudeCode(_) | Self::Codex(_) => "tokens",
         }
     }
 
@@ -123,6 +129,7 @@ impl Agent {
         match self {
             Self::Native(_, router) => router.set_permissions(mode.map(chosen_permissions)),
             Self::ClaudeCode(session) => session.set_permissions(mode),
+            Self::Codex(session) => session.set_permissions(mode),
         }
     }
 
@@ -133,6 +140,7 @@ impl Agent {
                 .map(|_| ())
                 .map_err(|error| error.to_string()),
             Self::ClaudeCode(session) => session.run_with_events(text, emit),
+            Self::Codex(session) => session.run_with_events(text, emit),
         }
     }
 }
@@ -162,6 +170,10 @@ fn new_agent(
     if !settings.cloud && settings.provider == Some(ChatProvider::ClaudeCode) {
         return claude_code::ClaudeCodeSession::new(directory, binary, settings.model.clone())
             .map(Agent::ClaudeCode);
+    }
+    if !settings.cloud && settings.provider == Some(ChatProvider::Codex) {
+        return codex::CodexSession::new(directory, binary, settings.model.clone())
+            .map(Agent::Codex);
     }
     native_agent(shared, directory, binary, settings, tx)
         .map(|(session, router)| Agent::Native(Box::new(session), router))
@@ -295,7 +307,7 @@ pub(crate) fn agent_worker(
                 &mut turn_events,
             )
             .map_err(|err| {
-                if opened == sessions::Opened::Restored {
+                if opened == sessions::Opened::Restored && !err.starts_with(RESTORED_FAILED) {
                     format!("{RESTORED_FAILED}{err}")
                 } else {
                     err
@@ -391,7 +403,7 @@ pub(crate) fn agent_worker(
 
 /// How a turn on a session gone on from what was kept fails, so that it is
 /// tried once more on a fresh one.
-const RESTORED_FAILED: &str = "\u{0}restored: ";
+pub(crate) const RESTORED_FAILED: &str = "\u{0}restored: ";
 
 /// A follow-up message sent while a turn was running.
 #[derive(Clone, Debug)]
