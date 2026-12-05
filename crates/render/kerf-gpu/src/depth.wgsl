@@ -15,7 +15,7 @@ struct U {
     to_u: vec4<f32>,
     to_v: vec4<f32>,
     bevel: vec4<f32>,  // how wide its bevel is and how deep the solid, in the pixels the picture is read at; 1 if round; `Plane::stretch`
-    depth_at: vec4<u32>, // depth tile x origin (`first_col`), `part_mat_off`, `part_mat_count`, unused
+    depth_at: vec4<u32>, // depth tile x origin (`first_col`), `part_mat_off`, `part_mat_count`, a raster tile's width in pixels as a shift
 };
 
 struct Light {
@@ -68,6 +68,11 @@ const MOST_STEPS: u32 = 1024u;
 const SIDE_REACH: f32 = 2.0;
 const FAR: f32 = 1e30;
 // `INFINITY` on the CPU, which a kernel cannot be sure to compute with.
+// Whether `raster_lit` reads baked specular pictures. The host builds it a second time with
+// this true, for triangles that have one among their materials (`baked_depth_source` in
+// depth.rs): reading a second picture in the kernel makes every lit pixel of every mesh slower
+// on the MI250, whether or not its part has one (a 1280x720 PBR frame 21 ms to 31 ms).
+const BAKED_SPECULAR: bool = false;
 const NO_DEPTH: f32 = 1e30;
 const TAU: f32 = 6.283185307179586;
 const PI: f32 = 3.141592653589793;
@@ -1388,15 +1393,15 @@ fn raster_lod(first_level: u32, duv_dx: vec2<f32>, duv_dy: vec2<f32>) -> f32 {
 
 // Unified GPU compute 2x2 MSAA 3D mesh rasterizer + direct lighting, hard/soft BVH shadows,
 // environment IBL, and unlit glTF vertex-color / mipmapped albedo textures. Reads lock-free
-// 16x16 tile lists built by `raster_bin.wgsl`, shading flat interior pixels once and
+// tile lists built by `raster_bin.wgsl`, shading flat interior pixels once and
 // multi-mesh silhouettes / textured pixels per subsample.
 @compute @workgroup_size(16, 16)
 fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= u.size.x || id.y >= u.size.y {
         return;
     }
-    let tx = id.x >> 4u;
-    let ty = id.y >> 4u;
+    let tx = id.x >> u.depth_at.w;
+    let ty = id.y >> u.depth_at.w;
     var node = raster_heads[ty * u.size.z + tx];
     if node == 0u {
         put(id.xy, vec4(0.0), NO_DEPTH);
@@ -1621,7 +1626,7 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
             mo = u.depth_at.y + (mat_slot - 1u) * 16u;
         }
         var spec_plus_1 = 0u;
-        if has_slot && has_uv {
+        if BAKED_SPECULAR && has_slot && has_uv {
             spec_plus_1 = u32(raster_tris[mo + 8u] + 0.5);
         }
         var lit = false;

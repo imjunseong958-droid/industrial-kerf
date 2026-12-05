@@ -3447,14 +3447,19 @@ fn merged_gpu_atlas(
     (atlas, atlas_level_base)
 }
 
-/// Projected 3D triangles packed for lock-free GPU 16×16 tile binning (`kerf_gpu::depth::bin_meshes`).
+/// Projected 3D triangles packed for lock-free GPU tile binning (`kerf_gpu::depth::bin_meshes`).
 pub(in crate::draw) struct PackedMeshTris {
     /// Flat `f32` triangle stream (`stride` floats per triangle).
     pub tris: Vec<f32>,
     /// Floats per triangle (`RASTER_STRIDE`, `RASTER_MOTION_STRIDE`, `RASTER_ALBEDO_STRIDE`, or
     /// `RASTER_ALBEDO_MOTION_STRIDE`).
     pub stride: u32,
-    /// Exact upper bound on tile-triangle overlap nodes so `raster_bin` cannot overflow.
+    /// How wide a tile these are binned into, in pixels, as a shift: the one of
+    /// `kerf_gpu::depth::RASTER_TILE_SHIFTS` they draw soonest at
+    /// (`kerf_gpu::depth::raster_tile_shift`).
+    pub tile_shift: u32,
+    /// Exact upper bound on tile-triangle overlap nodes, in tiles that wide, so `raster_bin`
+    /// cannot overflow.
     pub max_nodes: u32,
     /// Optional packed mipmapped albedo textures for textured glTF parts in this batch.
     pub textures: Option<PackedRasterTextures>,
@@ -3521,8 +3526,9 @@ pub(in crate::draw) fn can_gpu_raster(
 /// triangle stream (`RASTER_STRIDE = 24`, `RASTER_MOTION_STRIDE = 36`, `RASTER_ALBEDO_STRIDE = 40`,
 /// or `RASTER_ALBEDO_MOTION_STRIDE = 52`), along with any packed mipmapped glTF albedo textures.
 ///
-/// Invariant: `max_nodes` equals the exact sum of clamped 16×16 tile AABB areas across all
-/// emitted triangles, guaranteeing `raster_bin` never drops a triangle due to pool exhaustion.
+/// Invariant: `max_nodes` equals the exact sum of clamped tile AABB areas across all emitted
+/// triangles, in tiles `1 << tile_shift` pixels wide, guaranteeing `raster_bin` never drops a
+/// triangle due to pool exhaustion.
 pub(in crate::draw) fn pack_gpu_tris(
     scene: &Scene,
     specs: &[(&ClipPlan, Placement, u32)],
@@ -3539,6 +3545,7 @@ pub(in crate::draw) fn pack_gpu_tris(
         return PackedMeshTris {
             tris: Vec::new(),
             stride,
+            tile_shift: kerf_gpu::depth::RASTER_TILE_SHIFTS[0],
             max_nodes: 0,
             textures: None,
             part_materials: Vec::new(),
@@ -3660,14 +3667,25 @@ pub(in crate::draw) fn pack_gpu_tris(
     let sub_h = (h * SAMPLES) as f64;
     let max_sx = (w * SAMPLES - 1) as u32;
     let max_sy = (h * SAMPLES - 1) as u32;
-    let tiles_x = (w as u32).div_ceil(16);
-    let tiles_y = (h as u32).div_ceil(16);
+    // The tiles across and down at each width a tile may have, and a width's shift in subsamples.
+    let tile_grids = kerf_gpu::depth::RASTER_TILE_SHIFTS.map(|shift| {
+        (
+            shift + SAMPLES.trailing_zeros(),
+            (w as u32).div_ceil(1 << shift),
+            (h as u32).div_ceil(1 << shift),
+        )
+    });
+    let no_nodes = [0u64; kerf_gpu::depth::RASTER_TILE_SHIFTS.len()];
+    let summed = |mut a: [u64; 3], b: [u64; 3]| {
+        a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
+        a
+    };
     let own_edge = |(px, py): (f64, f64), (qx, qy): (f64, f64)| {
         let (dx, dy) = (qx - px, qy - py);
         dy < 0.0 || (dy == 0.0 && dx > 0.0)
     };
 
-    let chunks: Vec<(Vec<f32>, u64)> = specs
+    let chunks: Vec<(Vec<f32>, [u64; 3])> = specs
         .par_iter()
         .zip(moments.par_iter())
         .enumerate()
@@ -3732,9 +3750,9 @@ pub(in crate::draw) fn pack_gpu_tris(
                     spec_atlas_idx[spec_i].map(|idx| (&unique_atlases[idx], atlas_level_base[idx]));
                 let part_slots = &spec_part_slots[spec_i];
 
-                let pack_range = |start: usize, tris_slice: &[[u32; 3]]| -> (Vec<f32>, u64) {
+                let pack_range = |start: usize, tris_slice: &[[u32; 3]]| -> (Vec<f32>, [u64; 3]) {
                     let mut out = Vec::with_capacity(tris_slice.len() * stride as usize);
-                    let mut node_budget = 0u64;
+                    let mut node_budget = no_nodes;
                     for (offset, tri) in tris_slice.iter().enumerate() {
                         let tri_i = start + offset;
                         let corners = [0, 1, 2].map(|corner| Cut {
@@ -3889,11 +3907,15 @@ pub(in crate::draw) fn pack_gpu_tris(
                             if sx0 > sx1 || sy0 > sy1 {
                                 continue;
                             }
-                            let tx0 = sx0 >> 5;
-                            let tx1 = (sx1 >> 5).min(tiles_x - 1);
-                            let ty0 = sy0 >> 5;
-                            let ty1 = (sy1 >> 5).min(tiles_y - 1);
-                            node_budget += u64::from(tx1 - tx0 + 1) * u64::from(ty1 - ty0 + 1);
+                            for (budget, (sub_shift, tiles_x, tiles_y)) in
+                                node_budget.iter_mut().zip(tile_grids)
+                            {
+                                let tx0 = sx0 >> sub_shift;
+                                let tx1 = (sx1 >> sub_shift).min(tiles_x - 1);
+                                let ty0 = sy0 >> sub_shift;
+                                let ty1 = (sy1 >> sub_shift).min(tiles_y - 1);
+                                *budget += u64::from(tx1 - tx0 + 1) * u64::from(ty1 - ty0 + 1);
+                            }
 
                             let own0 = own_edge((bx, by), (cx, cy));
                             let own1 = own_edge((cx, cy), (ax, ay));
@@ -4007,13 +4029,15 @@ pub(in crate::draw) fn pack_gpu_tris(
 
                 if par_inner {
                     const CHUNK: usize = 512;
-                    let sub_chunks: Vec<(Vec<f32>, u64)> = mesh_tris
+                    let sub_chunks: Vec<(Vec<f32>, [u64; 3])> = mesh_tris
                         .par_chunks(CHUNK)
                         .enumerate()
                         .map(|(chunk_i, slice)| pack_range(chunk_i * CHUNK, slice))
                         .collect();
                     let total_f: usize = sub_chunks.iter().map(|(v, _)| v.len()).sum();
-                    let total_n: u64 = sub_chunks.iter().map(|(_, n)| *n).sum();
+                    let total_n = sub_chunks
+                        .iter()
+                        .fold(no_nodes, |all, (_, n)| summed(all, *n));
                     let mut out = Vec::with_capacity(total_f);
                     for (sub, _) in sub_chunks {
                         out.extend_from_slice(&sub);
@@ -4027,7 +4051,13 @@ pub(in crate::draw) fn pack_gpu_tris(
         .collect();
 
     let total_floats: usize = chunks.iter().map(|(v, _)| v.len()).sum();
-    let total_nodes: u64 = chunks.iter().map(|(_, n)| *n).sum();
+    let nodes = chunks.iter().fold(no_nodes, |all, (_, n)| summed(all, *n));
+    let tile_shift = kerf_gpu::depth::raster_tile_shift(nodes);
+    let total_nodes = kerf_gpu::depth::RASTER_TILE_SHIFTS
+        .iter()
+        .zip(nodes)
+        .find_map(|(shift, nodes)| (*shift == tile_shift).then_some(nodes))
+        .unwrap_or(0);
     let mut tris = Vec::with_capacity(total_floats);
     for (chunk, _) in chunks {
         tris.extend_from_slice(&chunk);
@@ -4035,6 +4065,7 @@ pub(in crate::draw) fn pack_gpu_tris(
     PackedMeshTris {
         tris,
         stride,
+        tile_shift,
         max_nodes: u32::try_from(total_nodes).unwrap_or(u32::MAX),
         textures,
         part_materials,

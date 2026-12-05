@@ -15,6 +15,37 @@ pub const MOST_LAYERS: usize = 32;
 /// Sentinel `clip` id passed to [`Frame::shade_gbuffer`] when multiple opaque meshes are packed
 /// into one Z-buffered G-buffer (`albedo.a = ((clip_id << 3) | hits) as f32`).
 pub const BATCHED_CLIP: u32 = u32::MAX;
+/// How wide a screen tile of [`Frame::bin_meshes`] may be, in pixels, as shifts: 16, 8 or 4.
+pub const RASTER_TILE_SHIFTS: [u32; 3] = [4, 3, 2];
+/// The most tile-list nodes a tile narrower than 16 pixels is taken for (64 MiB of them), so
+/// that a scene of many wide triangles, which lie in every narrow tile they cover, stays within
+/// what a device binds.
+const MOST_FINE_NODES: u64 = 1 << 23;
+/// What linking one node into its tile's list costs, in steps of a pixel along a list.
+const BIN_STEPS: u64 = 16;
+
+/// The tile width, as a shift, that draws triangles soonest: `nodes` is how many tile-list
+/// nodes they take at each of [`RASTER_TILE_SHIFTS`].
+///
+/// Every pixel of a tile walks the tile's whole list, so a frame walks `nodes * 4^shift` steps
+/// and links `nodes` nodes. Small triangles lie in about one tile each whatever its width, so
+/// narrow tiles divide their walk by up to sixteen (a 500k-triangle mesh at 1280x720: 158M
+/// steps at 16 pixels, 16M at 4); wide triangles gain nothing from them and pay for the nodes.
+/// The picture is the same at every width: a tile only says which triangles a pixel looks at,
+/// and a pixel settles ties by the triangle's own number.
+pub fn raster_tile_shift(nodes: [u64; 3]) -> u32 {
+    let cost = |shift: u32, nodes: u64| nodes.saturating_mul((1u64 << (2 * shift)) + BIN_STEPS);
+    let [widest, narrower @ ..] = RASTER_TILE_SHIFTS;
+    let mut best = (widest, cost(widest, nodes[0]));
+    for (shift, nodes) in narrower.into_iter().zip(&nodes[1..]) {
+        let costs = cost(shift, *nodes);
+        if *nodes <= MOST_FINE_NODES && costs < best.1 {
+            best = (shift, costs);
+        }
+    }
+    best.0
+}
+
 /// Floats per projected triangle in [`Frame::bin_meshes`] for Picture / Ids / Depth / Normals.
 pub const RASTER_STRIDE: u32 = 24;
 /// Floats per projected triangle in [`Frame::bin_meshes`] when next-frame camera-space positions
@@ -99,6 +130,9 @@ pub struct Kernels {
     solid: wgpu::ComputePipeline,
     gbuffer: wgpu::ComputePipeline,
     raster_lit: wgpu::ComputePipeline,
+    raster_lit_layout: wgpu::PipelineLayout,
+    /// `raster_lit` with baked specular pictures read, built the first time triangles have one.
+    raster_lit_baked: OnceLock<wgpu::ComputePipeline>,
     raster_bin_layout: wgpu::BindGroupLayout,
     raster_clear: wgpu::ComputePipeline,
     raster_bin: wgpu::ComputePipeline,
@@ -134,6 +168,16 @@ pub struct Kernels {
 
 /// The WGSL of the kernel that lays layers by their depth: a picture's kernels, whose blending
 /// it does, and its own on the end of them.
+/// `depth.wgsl` as `raster_lit` is built for triangles that have a baked specular picture among
+/// their materials: the same kernels with `BAKED_SPECULAR` true.
+pub(crate) fn baked_depth_source() -> String {
+    include_str!("depth.wgsl").replacen(
+        "const BAKED_SPECULAR: bool = false;",
+        "const BAKED_SPECULAR: bool = true;",
+        1,
+    )
+}
+
 pub(crate) fn by_depth_source() -> String {
     format!(
         "{}{}",
@@ -357,6 +401,8 @@ impl Kernels {
             solid: pipeline(&project, "solid"),
             gbuffer: pipeline(&project, "gbuffer"),
             raster_lit,
+            raster_lit_layout,
+            raster_lit_baked: OnceLock::new(),
             project_layout,
             raster_project_layout,
             raster_read_layout,
@@ -489,7 +535,7 @@ pub struct Environment<'p> {
     pub picture: &'p Picture,
 }
 
-/// GPU-resident lock-free 16×16 tile-binned 3D mesh triangles ready for one or more simultaneous
+/// GPU-resident lock-free tile-binned 3D mesh triangles ready for one or more simultaneous
 /// shading/guide passes ([`Frame::raster_lit`], [`Frame::raster_guide`]).
 #[derive(Clone)]
 pub struct BinnedMeshes {
@@ -499,10 +545,13 @@ pub struct BinnedMeshes {
     textures: Option<wgpu::Buffer>,
     pub size: (u32, u32),
     tiles_x: u32,
+    tile_shift: u32,
     stride: u32,
     max_nodes: u32,
     part_mat_off: u32,
     part_mat_count: u32,
+    /// Whether a material among them has a baked specular picture.
+    baked_specular: bool,
 }
 
 /// Which AI-render guide pass [`Frame::raster_guide`] emits from a [`BinnedMeshes`] tile grid.
@@ -1420,10 +1469,12 @@ impl Frame<'_> {
     }
 
     /// Upload projected 3D triangles (plus optional packed mipmapped glTF albedo textures) and
-    /// build lock-free 16×16 screen-tile linked lists on GPU.
+    /// build lock-free screen-tile linked lists on GPU, a tile `1 << tile_shift` pixels wide
+    /// (one of [`RASTER_TILE_SHIFTS`], as [`raster_tile_shift`] picks): `tiles` is `(tile_shift,
+    /// max_nodes)`.
     ///
     /// `max_nodes` must be at least the sum of `(tx1 - tx0 + 1) * (ty1 - ty0 + 1)` across all
-    /// triangles so `raster_bin` cannot overflow. When `textures` has a non-zero `cache_key`, its
+    /// triangles, in tiles of that width, so `raster_bin` cannot overflow. When `textures` has a non-zero `cache_key`, its
     /// immutable GPU storage buffer is reused across frames from a bounded LRU cache.
     /// `part_materials` go into the same buffer right after the triangles, each laid out as
     /// [`RASTER_MATERIAL_FLOATS`] says.
@@ -1432,15 +1483,17 @@ impl Frame<'_> {
         tris: &[f32],
         stride: u32,
         size: (u32, u32),
-        max_nodes: u32,
+        (tile_shift, max_nodes): (u32, u32),
         textures: Option<(&[u32], u64)>,
         part_materials: &[[f32; RASTER_MATERIAL_FLOATS]],
     ) -> Option<BinnedMeshes> {
         let gpu = self.gpu;
         let kernels = gpu.depth_kernels()?;
         let (w, h) = (size.0.max(1), size.1.max(1));
-        let tiles_x = w.div_ceil(16);
-        let tiles_y = h.div_ceil(16);
+        let [widest, .., narrowest] = RASTER_TILE_SHIFTS;
+        let tile_shift = tile_shift.clamp(narrowest, widest);
+        let tiles_x = w.div_ceil(1 << tile_shift);
+        let tiles_y = h.div_ceil(1 << tile_shift);
         let tile_count = tiles_x * tiles_y;
         let stride = stride.max(RASTER_STRIDE);
         let num_tris = (tris.len() / stride as usize) as u32;
@@ -1499,7 +1552,8 @@ impl Frame<'_> {
         push_whole(
             &mut uniforms,
             &[
-                w, h, tiles_x, tiles_y, num_tris, max_nodes, tile_count, stride,
+                w, h, tiles_x, tiles_y, num_tris, max_nodes, tile_count, stride, tile_shift, 0, 0,
+                0,
             ],
         );
         let u_buf = gpu
@@ -1560,10 +1614,12 @@ impl Frame<'_> {
             textures: tex_buf,
             size: (w, h),
             tiles_x,
+            tile_shift,
             stride,
             max_nodes,
             part_mat_off,
             part_mat_count,
+            baked_specular: part_mat_count > 0 && part_materials.iter().any(|slot| slot[8] > 0.5),
         })
     }
 
@@ -1600,7 +1656,7 @@ impl Frame<'_> {
                 depths.map_or(0, |d| d.first_col),
                 binned.part_mat_off,
                 binned.part_mat_count,
-                0,
+                binned.tile_shift,
             ],
         );
         let u_buf = gpu
@@ -1675,7 +1731,27 @@ impl Frame<'_> {
                 label: Some("kerf-raster-lit"),
                 timestamp_writes: None,
             });
-        pass.set_pipeline(&kernels.raster_lit);
+        pass.set_pipeline(if binned.baked_specular {
+            kernels.raster_lit_baked.get_or_init(|| {
+                let module = gpu
+                    .device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("kerf-depth-baked"),
+                        source: wgpu::ShaderSource::Wgsl(baked_depth_source().into()),
+                    });
+                gpu.device
+                    .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("raster_lit"),
+                        layout: Some(&kernels.raster_lit_layout),
+                        module: &module,
+                        entry_point: Some("raster_lit"),
+                        compilation_options: Default::default(),
+                        cache: None,
+                    })
+            })
+        } else {
+            &kernels.raster_lit
+        });
         pass.set_bind_group(0, &group0, &[]);
         pass.set_bind_group(1, &group1, &[]);
         pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
@@ -1718,7 +1794,7 @@ impl Frame<'_> {
                 ),
                 GuideMode::Clay => (4u32, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, false),
             };
-        let mut uniforms = Vec::with_capacity(112);
+        let mut uniforms = Vec::with_capacity(128);
         push_whole(
             &mut uniforms,
             &[
@@ -1745,6 +1821,7 @@ impl Frame<'_> {
                 binned.max_nodes as f32,
             ],
         );
+        push_whole(&mut uniforms, &[binned.tile_shift, 0, 0, 0]);
         let u_buf = gpu
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
