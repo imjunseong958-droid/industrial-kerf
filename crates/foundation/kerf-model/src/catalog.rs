@@ -1596,9 +1596,7 @@ fn builtin_catalog() -> Catalog {
             ),
         )
         .param(
-            P::toggle("cubic", false).doc(
-                "With `geodesic=true`, evaluate a C² cumulative cubic Hermite spline on SE(3) instead of piecewise geodesics.",
-            ),
+            P::toggle("cubic", false).doc("With `geodesic=true`, use a C² cubic spline on SE(3)."),
         )
         .param(
             P::text("look_at", "").doc(
@@ -1625,9 +1623,8 @@ fn builtin_catalog() -> Catalog {
         ))
         .param(P::text("image", "").doc("With `kind=environment`, the track wrapped all around."))
         .param(
-            P::text("sh_coeffs", "").doc(
-                "With `kind=sh`, 27 linear RGB Order-2 Spherical Harmonics coefficients (r0..r8, g0..g8, b0..b8).",
-            ),
+            P::text("sh_coeffs", "")
+                .doc("With `kind=sh`, 27 linear RGB Order-2 SH coeffs (r0..8, g0..8, b0..8)."),
         )
         .param(P::color("color", Rgba::WHITE))
         .param(P::number("intensity", 1.0).range(0.0, 100.0))
@@ -1696,24 +1693,15 @@ fn builtin_catalog() -> Catalog {
                 .doc("Animatable scale on `morphs`."),
         )
         .param(
-            P::choice("unlit", &["auto", "true", "false"]).doc(
-                "Override shading mode without rebuilding the glTF (`true` = unlit footage, `false` = relightable PBR).",
-            ),
+            P::choice("unlit", &["auto", "true", "false"])
+                .doc("Override shading (`true` unlit, `false` PBR)."),
         )
         .param(
-            P::text("handles", "").doc(
-                "Declarative skin/cage handle overrides (`index_or_name:dx,dy,dz[,rx,ry,rz]`, space-separated) applied before Dual-Quaternion Skinning.",
-            ),
+            P::text("handles", "")
+                .doc("Joint overrides (`id:dx,dy,dz[,rx,ry,rz]`), space-separated."),
         )
-        .param(
-            P::toggle("geodesic", false)
-                .doc("Interpolate mesh pose between keyframes along SE(3) geodesics."),
-        )
-        .param(
-            P::toggle("cubic", false).doc(
-                "With `geodesic=true`, evaluate a C² cumulative cubic Hermite spline on SE(3).",
-            ),
-        ),
+        .param(P::toggle("geodesic", false).doc("SE(3) geodesic pose interpolation."))
+        .param(P::toggle("cubic", false).doc("With `geodesic=true`, C² cubic SE(3) spline.")),
         FxDef::new(
             "null",
             FxKind::Generator,

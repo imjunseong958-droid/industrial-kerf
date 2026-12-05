@@ -3570,6 +3570,10 @@ fn pass_motion_dynamic_physics_runs_on_gpu_with_cpu_parity_and_zoom() {
     );
 
     // 2. Verify GPU `Pass::Motion` runs directly on GPU (zero CPU fallback!) with CPU parity!
+    if kerf_gpu::shared().is_none() {
+        eprintln!("pass_motion_dynamic_physics_runs_on_gpu_with_cpu_parity_and_zoom: no GPU here");
+        return;
+    }
     let gpu_motion_comp = Compositor::new(
         &proj_zoom,
         Catalog::builtin(),
