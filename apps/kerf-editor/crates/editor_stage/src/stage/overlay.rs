@@ -39,6 +39,70 @@ fn is_on(props: &Props, name: &str) -> bool {
         == Some(true)
 }
 
+/// Whether `name` of a clip's `props` is on at `clip_time` (static or keyframed).
+fn bool_at(props: &Props, name: &str, clip_time: f64) -> bool {
+    props
+        .get(name)
+        .and_then(|param| param.value_at(clip_time).as_bool())
+        == Some(true)
+}
+
+/// The string `name` of a clip's `props` evaluates to at `clip_time` (static or keyframed).
+fn string_at(props: &Props, name: &str, clip_time: f64) -> Option<String> {
+    match props.get(name)?.value_at(clip_time) {
+        Value::String(text) => Some(text),
+        _ => None,
+    }
+}
+
+/// A generator clip's numeric parameter at `clip_time`, falling back to its built-in catalog
+/// default (matching `kerf-compose`'s `generated`), then `fallback`.
+fn catalog_number(fx_name: &str, props: &Props, name: &str, clip_time: f64, fallback: f64) -> f64 {
+    if let Some(value) = props.get(name).and_then(|param| param.number_at(clip_time)) {
+        return value;
+    }
+    kerf_model::Catalog::builtin()
+        .fx(fx_name)
+        .and_then(|def| def.find(name))
+        .and_then(|def| def.default.as_number())
+        .unwrap_or(fallback)
+}
+
+type Vector = [f64; 3];
+
+fn vec_add(a: Vector, b: Vector) -> Vector {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn vec_minus(a: Vector, b: Vector) -> Vector {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn vec_times(a: Vector, s: f64) -> Vector {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn vec_dot(a: Vector, b: Vector) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn vec_cross(a: Vector, b: Vector) -> Vector {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn vec_unit(a: Vector) -> Vector {
+    let length = vec_dot(a, a).sqrt();
+    if length > 1e-12 {
+        vec_times(a, 1.0 / length)
+    } else {
+        a
+    }
+}
+
 /// A point: across, then down.
 pub type Pt = (f64, f64);
 
@@ -411,22 +475,378 @@ fn flat_placement(clip: &Clip, scene: &Scene) -> Affine {
         .then_apply(&Affine::scale(scene.picture.0, scene.picture.1))
 }
 
+/// Transform a clip-local world-space displacement vector `delta` by `clip`'s depth parent rig
+/// (`Taken::carried`), matching `kerf-compose`'s `geodesic_mesh_plane` parent carrying.
+pub(super) fn carried_vec_of(
+    timeline: &Timeline,
+    clip: &Clip,
+    position: f64,
+    delta: [f64; 3],
+) -> [f64; 3] {
+    let canvas = canvas_of(timeline);
+    let start = clip.timeline_start;
+    let clip_time = (position - start).clamp(0.0, clip.duration.max(0.0));
+    let taken = taken_by_parents(timeline, clip, canvas, start + clip_time);
+    match taken.carried(canvas, PER_PIXEL, canvas.1) {
+        Some(carried) => carried.apply_vec(delta),
+        None => delta,
+    }
+}
+
+/// Evaluate a shortest $SE(3)$ geodesic (or $C^2$/cubic cumulative Hermite spline when `cubic=true`
+/// and at least 3 distinct keyframe times exist) over the pose channels in `names` (ordered by
+/// easing-curve lookup priority at the left bracket keyframe `t0`).
+fn eval_geodesic_pose(
+    props: &Props,
+    names: &[&str],
+    clip_time: f64,
+    pose_at: impl Fn(f64) -> kerf_geom::lie::Se3,
+) -> Option<kerf_geom::lie::Se3> {
+    if !bool_at(props, "geodesic", clip_time) {
+        return None;
+    }
+    let mut key_times: Vec<f64> = Vec::new();
+    for name in names {
+        if let Some(p) = props.get(*name) {
+            for k in p.keys() {
+                key_times.push(k.at);
+            }
+        }
+    }
+    key_times.sort_by(|a, b| a.total_cmp(b));
+    key_times.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    if key_times.len() < 2 {
+        return None;
+    }
+    let next_idx = key_times.partition_point(|&t| t <= clip_time);
+    let (Some(left_idx), Some(&t1)) = (next_idx.checked_sub(1), key_times.get(next_idx)) else {
+        return None;
+    };
+    let t0 = key_times[left_idx];
+    let span = t1 - t0;
+    if span <= 1e-9 {
+        return None;
+    }
+    let raw_t = ((clip_time - t0) / span).clamp(0.0, 1.0);
+    let mut interp = Interp::Linear;
+    for name in names {
+        if let Some(k) = props
+            .get(*name)
+            .and_then(|p| p.keys().iter().find(|k| (k.at - t0).abs() < 1e-9))
+        {
+            interp = k.interp;
+            break;
+        }
+    }
+    let alpha = interp.curve(raw_t);
+    let cubic = bool_at(props, "cubic", clip_time);
+    let pose = if cubic && key_times.len() >= 3 {
+        let keys: Vec<(f64, kerf_geom::lie::Se3)> =
+            key_times.iter().map(|&kt| (kt, pose_at(kt))).collect();
+        let eval_t = if interp == Interp::Linear {
+            clip_time
+        } else {
+            t0 + alpha * span
+        };
+        kerf_geom::lie::Se3::eval_cubic_spline(&keys, eval_t)
+    } else {
+        pose_at(t0).interpolate(&pose_at(t1), alpha)
+    };
+    Some(pose)
+}
+
+/// Evaluate a `gen=mesh@1` clip's rigid 6-DOF pose along shortest $SE(3)$ geodesics (or cumulative
+/// cubic Hermite spline when `cubic=true` and `>= 3` keyframes), matching `kerf-compose`'s
+/// `geodesic_mesh_plane`.
+pub(super) fn geodesic_mesh_pose(
+    clip: &Clip,
+    canvas: Pt,
+    clip_time: f64,
+) -> Option<kerf_geom::lie::Se3> {
+    if clip.fx.as_deref() != Some("mesh") {
+        return None;
+    }
+    let (cw, ch) = canvas;
+    eval_geodesic_pose(
+        &clip.props,
+        &["rotate_x", "rotate_y", "rotation", "x", "y", "z"],
+        clip_time,
+        |t_clip| {
+            let own = |name: &str| property_at(&clip.props, name, t_clip, 0.0);
+            let rot = kerf_geom::lie::Quat::from_euler_yxz_deg(
+                own("rotate_x"),
+                own("rotate_y"),
+                own("rotation"),
+            );
+            let trans = [own("x") * cw, own("y") * ch, own("z") * ch];
+            kerf_geom::lie::Se3::new(rot, trans)
+        },
+    )
+}
+
 /// Where a clip in depth is in the world, by fractions of its picture,
 /// which `flat` places on the canvas: taken into depth as the compositor
 /// takes it (kerf-geom's `lifted`), held there by its own numbers about
 /// its middle, and then as `carried` has its parents in depth take it.
+/// For `gen=mesh@1` clips with `geodesic=true` (and optional `cubic=true`),
+/// mirrors `kerf-compose`'s `geodesic_mesh_plane`.
 fn in_the_world(clip: &Clip, scene: &Scene, flat: &Affine, carried: Option<&Affine3>) -> Affine3 {
     let canvas = scene.canvas;
+    let center = (canvas.0 / 2.0, canvas.1 / 2.0);
+    if let Some(pose) = geodesic_mesh_pose(clip, canvas, scene.clip_time) {
+        let (base, _) = lifted(flat, (1.0, 1.0), center, [0.0; 3], None);
+        let len_x = vec_dot(base.x, base.x).sqrt().max(1e-9);
+        let len_y = vec_dot(base.y, base.y).sqrt().max(1e-9);
+        let sx_sign = if property_at(&clip.props, "scale_x", scene.clip_time, 1.0) < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        let sy_sign = if property_at(&clip.props, "scale_y", scene.clip_time, 1.0) < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        let [rx, ry, _] = pose.rot.to_basis();
+        let mut across = vec_times(rx, len_x * sx_sign);
+        let mut down = vec_times(ry, len_y * sy_sign);
+        let middle = pose.trans;
+        let mut origin = vec_minus(
+            vec_minus(middle, vec_times(across, 0.5)),
+            vec_times(down, 0.5),
+        );
+        if let Some(carried) = carried {
+            across = carried.apply_vec(across);
+            down = carried.apply_vec(down);
+            origin = carried.apply(origin);
+        }
+        let normal = vec_unit(vec_cross(across, down));
+        return Affine3 {
+            x: across,
+            y: down,
+            z: normal,
+            t: origin,
+        };
+    }
     let [z, pitch, yaw] = depth_at(&clip.props, scene.clip_time);
     let numbers = [z * canvas.1, pitch, yaw];
-    let center = (canvas.0 / 2.0, canvas.1 / 2.0);
     lifted(flat, (1.0, 1.0), center, numbers, carried).0
+}
+
+/// Find an enabled non-caption video clip by `id`, preferring one showing at `at` seconds so
+/// `look_at` and `avoid` keep tracking across clip boundaries identically to `kerf-compose`.
+fn find_clip_for_camera<'a>(timeline: &'a Timeline, id: &str, at: f64) -> Option<&'a Clip> {
+    const SAME_MOMENT: f64 = 1e-9;
+    let eligible = |clip: &&Clip| clip.enabled && clip.kind != "caption" && clip.id == id;
+    let showing = |clip: &&Clip| {
+        clip.timeline_start - SAME_MOMENT <= at
+            && at < clip.timeline_start + clip.duration - SAME_MOMENT
+    };
+    timeline
+        .tracks
+        .iter()
+        .filter(|track| track.kind == TrackKind::Video)
+        .flat_map(|track| &track.clips)
+        .find(|clip| eligible(clip) && showing(clip))
+        .or_else(|| {
+            timeline
+                .tracks
+                .iter()
+                .filter(|track| track.kind == TrackKind::Video)
+                .flat_map(|track| &track.clips)
+                .find(eligible)
+        })
+}
+
+/// Evaluate a `gen=camera@1` clip along shortest $SE(3)$ geodesics (or cumulative cubic Hermite
+/// spline when `cubic=true` and `>= 3` keyframes), converting losslessly via `Se3::to_camera`
+/// (avoiding YXZ Euler gimbal-lock round-trips) and applying any parent rig identically to
+/// `kerf-compose`.
+fn geodesic_camera(
+    clip: &Clip,
+    clip_time: f64,
+    canvas: Pt,
+    fov: f64,
+    rig: Option<&kerf_geom::place::Rigged>,
+) -> Option<Camera> {
+    let lens_at = |t_clip: f64| -> Lens {
+        let own = |name: &str| property_at(&clip.props, name, t_clip, 0.0);
+        let gen_num = |name: &str| catalog_number("camera", &clip.props, name, t_clip, 0.0);
+        let raw_fov = catalog_number("camera", &clip.props, "fov", t_clip, Camera::RESTING_FOV);
+        let fov_at = if raw_fov > 0.0 {
+            raw_fov.clamp(1.0, 170.0)
+        } else {
+            Camera::RESTING_FOV
+        };
+        Lens {
+            at: [own("x"), own("y"), own("z")],
+            tilt: gen_num("tilt"),
+            pan: gen_num("pan"),
+            roll: gen_num("roll"),
+            fov: fov_at,
+        }
+    };
+    let pose = eval_geodesic_pose(
+        &clip.props,
+        &["pan", "tilt", "roll", "x", "y", "z"],
+        clip_time,
+        |kt| kerf_geom::lie::Se3::from_lens(&lens_at(kt), canvas),
+    )?;
+    let (width, height) = canvas;
+    let focal = height / 2.0 / (fov.clamp(1.0, 170.0).to_radians() / 2.0).tan();
+    let mut cam = pose.to_camera(focal, (width / 2.0, height / 2.0), height);
+    if let Some(rig) = rig {
+        cam.eye = rig.point(cam.eye);
+        cam.right = vec_unit(rig.way(cam.right));
+        cam.down = vec_unit(rig.way(cam.down));
+        cam.forward = vec_unit(rig.way(cam.forward));
+    }
+    Some(cam)
+}
+
+/// Apply `look_at`, Toric projective `framing` (`ecu|closeup|mcu|medium|full|wide`), `headroom`,
+/// `frame_x`, and `avoid` safe-zone shifts identically to `kerf-compose`'s `Scene::of_those_showing`.
+fn apply_look_at_and_framing(
+    timeline: &Timeline,
+    clip: &Clip,
+    clip_time: f64,
+    (width, height): Pt,
+    at: f64,
+    lens: &Lens,
+    mut seen_by: Camera,
+) -> Camera {
+    let Some(target_id) = string_at(&clip.props, "look_at", clip_time).and_then(|id| {
+        let trimmed = id.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }) else {
+        return seen_by;
+    };
+    let Some(target_clip) = find_clip_for_camera(timeline, &target_id, at) else {
+        return seen_by;
+    };
+    let t_clip = at - target_clip.timeline_start;
+    let target_own = |name: &str| property_at(&target_clip.props, name, t_clip, 0.0);
+    let local = [
+        target_own("x") * width,
+        target_own("y") * height,
+        target_own("z") * height,
+    ];
+    let target_world = target_clip
+        .parent
+        .as_deref()
+        .is_some_and(|id| !id.is_empty())
+        .then(|| {
+            taken_by_parents(timeline, target_clip, (width, height), at).rigged(
+                (width, height),
+                PER_PIXEL,
+                height,
+            )
+        })
+        .map_or(local, |rig| rig.point(local));
+
+    let framing = string_at(&clip.props, "framing", clip_time);
+    if let Some((sub_frac, desired_fill)) = framing.as_deref().and_then(|f| match f {
+        "ecu" => Some((0.22_f64, 0.72_f64)),
+        "closeup" => Some((0.34_f64, 0.68_f64)),
+        "mcu" => Some((0.50_f64, 0.76_f64)),
+        "medium" => Some((0.65_f64, 0.80_f64)),
+        "full" => Some((1.00_f64, 0.80_f64)),
+        "wide" => Some((1.00_f64, 0.55_f64)),
+        _ => None,
+    }) {
+        let raw_h = if target_clip.fx.as_deref() == Some("mesh") {
+            catalog_number("mesh", &target_clip.props, "height", t_clip, 1.0)
+        } else {
+            1.0
+        };
+        let sc = property_at(&target_clip.props, "scale", t_clip, 1.0).abs();
+        let sc_y = property_at(&target_clip.props, "scale_y", t_clip, 1.0).abs();
+        let world_h = (raw_h * sc * sc_y * height).max(1.0);
+        let mut headroom =
+            catalog_number("camera", &clip.props, "headroom", clip_time, 0.10).clamp(0.0, 0.45);
+        let mut frame_x =
+            catalog_number("camera", &clip.props, "frame_x", clip_time, 0.0).clamp(-0.45, 0.45);
+        let mut bottom_safe = 0.04_f64;
+
+        if let Some(avoid_raw) = string_at(&clip.props, "avoid", clip_time) {
+            for tok in avoid_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                match tok.to_ascii_lowercase().as_str() {
+                    "bottom" => bottom_safe = bottom_safe.max(0.24),
+                    "top" => headroom = headroom.max(0.22),
+                    "left" if frame_x.abs() < 1e-4 => frame_x = 0.16,
+                    "right" if frame_x.abs() < 1e-4 => frame_x = -0.16,
+                    clip_id => {
+                        if let Some(ov_clip) = find_clip_for_camera(timeline, clip_id, at) {
+                            let ov_t = at - ov_clip.timeline_start;
+                            let ov_y = property_at(&ov_clip.props, "y", ov_t, 0.0);
+                            let ov_x = property_at(&ov_clip.props, "x", ov_t, 0.0);
+                            let ov_h = if ov_clip.fx.as_deref() == Some("shape") {
+                                catalog_number("shape", &ov_clip.props, "height", ov_t, 0.14)
+                            } else if ov_clip.fx.as_deref() == Some("title") {
+                                catalog_number("title", &ov_clip.props, "size", ov_t, 0.06) * 1.6
+                            } else {
+                                0.16
+                            };
+                            let cy = (0.5 + ov_y).clamp(0.0, 1.0);
+                            let ov_top = (cy - ov_h * 0.5).clamp(0.0, 1.0);
+                            let ov_bot = (cy + ov_h * 0.5).clamp(0.0, 1.0);
+                            if cy >= 0.55 {
+                                bottom_safe =
+                                    bottom_safe.max((1.0 - ov_top + 0.03).clamp(0.04, 0.45));
+                            } else if cy <= 0.45 {
+                                headroom = headroom.max((ov_bot + 0.03).clamp(0.04, 0.45));
+                            } else if frame_x.abs() < 1e-4 {
+                                frame_x = if ov_x <= 0.0 { 0.20 } else { -0.20 };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let avail_h = (1.0 - headroom - bottom_safe).max(0.22);
+        let f_fill = if sub_frac >= 0.99 || bottom_safe > 0.05 {
+            desired_fill.min(avail_h)
+        } else {
+            desired_fill
+        };
+        let h_sub = sub_frac * world_h;
+        let dist = (seen_by.focal * h_sub / (height.max(1.0) * f_fill)).max(height * 0.08);
+        // World +Y is down: top of subject (head crown) sits at `target_world[1] - 0.5 * world_h`.
+        let y_top = target_world[1] - 0.5 * world_h;
+        let world_frame_h = h_sub / f_fill;
+        let y_aim = y_top + (0.5 - headroom) * world_frame_h;
+        let aim_center = [target_world[0], y_aim, target_world[2]];
+        let dx = seen_by.eye[0] - target_world[0];
+        let dz = seen_by.eye[2] - target_world[2];
+        let horiz_len = (dx * dx + dz * dz).sqrt();
+        let to_eye = if horiz_len > 1e-6 {
+            [dx / horiz_len, 0.0, dz / horiz_len]
+        } else {
+            [0.0, 0.0, -1.0]
+        };
+        let base_forward = vec_times(to_eye, -1.0);
+        let right_raw = vec_cross([0.0, 1.0, 0.0], base_forward);
+        let right_len = vec_dot(right_raw, right_raw).sqrt().max(1e-9);
+        let cam_right = vec_times(right_raw, 1.0 / right_len);
+        let world_frame_w = world_frame_h * (width / height.max(1.0));
+        let shifted_aim = vec_minus(aim_center, vec_times(cam_right, frame_x * world_frame_w));
+        seen_by.eye = vec_add(shifted_aim, vec_times(to_eye, dist));
+        seen_by = seen_by.aimed(shifted_aim, lens.pan, lens.tilt, lens.roll);
+    } else {
+        seen_by = seen_by.aimed(target_world, lens.pan, lens.tilt, lens.roll);
+    }
+    seen_by
 }
 
 /// `timeline`'s topmost camera showing at `at` seconds, or the resting
 /// one, which sees the plane z = 0 as the flat picture: kerf-geom's
 /// `Camera`, of its numbers as they are read here.
-fn camera_at(timeline: &Timeline, canvas: Pt, at: f64) -> Camera {
+pub fn camera_at(timeline: &Timeline, canvas: Pt, at: f64) -> Camera {
     // Times come as seconds in doubles, a hair off the frames they name.
     const SAME_MOMENT: f64 = 1e-9;
     let mut shown: Option<&Clip> = None;
@@ -445,17 +865,16 @@ fn camera_at(timeline: &Timeline, canvas: Pt, at: f64) -> Camera {
         return Camera::of(&Lens::RESTING, canvas, None);
     };
     let clip_time = at - clip.timeline_start;
-    let lens_at = |t_clip: f64| -> Lens {
-        let read = |name: &str, unsaid: f64| property_at(&clip.props, name, t_clip, unsaid);
-        Lens {
-            at: [read("x", 0.0), read("y", 0.0), read("z", 0.0)],
-            tilt: read("tilt", 0.0),
-            pan: read("pan", 0.0),
-            roll: read("roll", 0.0),
-            fov: read("fov", Camera::RESTING_FOV),
-        }
+    let own = |name: &str| property_at(&clip.props, name, clip_time, 0.0);
+    let read =
+        |name: &str, unsaid: f64| catalog_number("camera", &clip.props, name, clip_time, unsaid);
+    let lens = Lens {
+        at: [own("x"), own("y"), own("z")],
+        tilt: read("tilt", 0.0),
+        pan: read("pan", 0.0),
+        roll: read("roll", 0.0),
+        fov: read("fov", Camera::RESTING_FOV),
     };
-    let lens = lens_at(clip_time);
     // A camera with a parent is where the parent takes it, looking as
     // the parent turns it.
     let rigged = clip
@@ -463,49 +882,9 @@ fn camera_at(timeline: &Timeline, canvas: Pt, at: f64) -> Camera {
         .as_deref()
         .is_some_and(|id| !id.is_empty())
         .then(|| taken_by_parents(timeline, clip, canvas, at).rigged(canvas, PER_PIXEL, canvas.1));
-    // Honor `geodesic=true` shortest-path SE(3) interpolation between pose keyframes so 3D gizmos
-    // stay pixel-locked to the compositor's rendered frame.
-    if is_on(&clip.props, "geodesic") {
-        let mut key_times: Vec<f64> = Vec::new();
-        for name in ["x", "y", "z", "pan", "tilt", "roll"] {
-            if let Some(p) = clip.props.get(name) {
-                for k in p.keys() {
-                    key_times.push(k.at);
-                }
-            }
-        }
-        key_times.sort_by(|a, b| a.total_cmp(b));
-        key_times.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
-        if key_times.len() >= 2 {
-            let next_idx = key_times.partition_point(|&t| t <= clip_time);
-            if let (Some(left_idx), Some(&t1)) = (next_idx.checked_sub(1), key_times.get(next_idx))
-            {
-                let t0 = key_times[left_idx];
-                let span = t1 - t0;
-                if span > 1e-9 {
-                    let raw_t = ((clip_time - t0) / span).clamp(0.0, 1.0);
-                    let mut interp = Interp::Linear;
-                    for name in ["pan", "tilt", "roll", "x", "y", "z"] {
-                        if let Some(k) = clip
-                            .props
-                            .get(name)
-                            .and_then(|p| p.keys().iter().find(|k| (k.at - t0).abs() < 1e-9))
-                        {
-                            interp = k.interp;
-                            break;
-                        }
-                    }
-                    let alpha = interp.curve(raw_t);
-                    let p0 = kerf_geom::lie::Se3::from_lens(&lens_at(t0), canvas);
-                    let p1 = kerf_geom::lie::Se3::from_lens(&lens_at(t1), canvas);
-                    let pose = p0.interpolate(&p1, alpha);
-                    let geo_lens = pose.to_lens(canvas, lens.fov);
-                    return Camera::of(&geo_lens, canvas, rigged.as_ref());
-                }
-            }
-        }
-    }
-    Camera::of(&lens, canvas, rigged.as_ref())
+    let seen_by = geodesic_camera(clip, clip_time, canvas, lens.fov, rigged.as_ref())
+        .unwrap_or_else(|| Camera::of(&lens, canvas, rigged.as_ref()));
+    apply_look_at_and_framing(timeline, clip, clip_time, canvas, at, &lens, seen_by)
 }
 
 /// How `timeline`'s camera sees the plane `place` puts in the world at the

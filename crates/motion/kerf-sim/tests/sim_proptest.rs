@@ -12,7 +12,7 @@ use kerf_model::Time;
 use kerf_sim::{
     interpolate_state, plan_tracking_camera, solve_cbf_avoidance, solve_launch_velocity,
     step_world, ActorTrack, CbfConfig, Constraint, ParticleFieldSpec, RigidBody, TrajectoryGoal,
-    WorldSpec, WorldTimeline, DEFAULT_STEP_FLICKS,
+    TriangleMeshCollider, WorldSpec, WorldTimeline, DEFAULT_STEP_FLICKS,
 };
 use proptest::prelude::*;
 
@@ -512,6 +512,407 @@ proptest! {
             "CBF violated clearance: {} (before {})",
             res.min_clearance_after,
             res.min_clearance_before
+        );
+    }
+}
+
+fn build_v_valley_mesh(half_x: f64, half_z: f64, y_bottom: f64, slope: f64) -> Vec<[[f64; 3]; 3]> {
+    // Concave V-shaped trough: y(x) = y_bottom - slope * |x| (+y is down in Kerf).
+    let y_rim = y_bottom - slope * half_x;
+    let bl = [-half_x, y_rim, -half_z];
+    let fl = [-half_x, y_rim, half_z];
+    let bm = [0.0, y_bottom, -half_z];
+    let fm = [0.0, y_bottom, half_z];
+    let br = [half_x, y_rim, -half_z];
+    let fr = [half_x, y_rim, half_z];
+    vec![
+        // Left sloped wall
+        [bl, bm, fm],
+        [bl, fm, fl],
+        // Right sloped wall
+        [bm, br, fr],
+        [bm, fr, fm],
+    ]
+}
+
+fn build_parabolic_bowl_mesh(
+    grid_n: usize,
+    half_extent: f64,
+    y_bottom: f64,
+    curvature: f64,
+) -> Vec<[[f64; 3]; 3]> {
+    let mut tris = Vec::with_capacity(grid_n * grid_n * 2);
+    let pt = |ix: usize, iz: usize| -> [f64; 3] {
+        let x = -half_extent + 2.0 * half_extent * (ix as f64 / grid_n as f64);
+        let z = -half_extent + 2.0 * half_extent * (iz as f64 / grid_n as f64);
+        let y = y_bottom - curvature * (x * x + z * z);
+        [x, y, z]
+    };
+    for ix in 0..grid_n {
+        for iz in 0..grid_n {
+            let p00 = pt(ix, iz);
+            let p10 = pt(ix + 1, iz);
+            let p01 = pt(ix, iz + 1);
+            let p11 = pt(ix + 1, iz + 1);
+            tris.push([p00, p10, p11]);
+            tris.push([p00, p11, p01]);
+        }
+    }
+    tris
+}
+
+#[test]
+fn triangle_mesh_concave_v_valley_catches_and_settles_sphere_and_box() {
+    let slope = 0.65;
+    let y_bottom = 0.8;
+    let tris = build_v_valley_mesh(2.0, 3.0, y_bottom, slope);
+    let valley = RigidBody::static_mesh(tris, 0.4, 0.55);
+
+    let radius = 0.14;
+    let mut sphere = RigidBody::dynamic_sphere([-0.85, -0.25, -0.6], [0.0; 3], radius, 1.0);
+    sphere.restitution = 0.4;
+    sphere.friction = 0.55;
+    sphere.linear_damping = 0.4;
+    sphere.angular_damping = 0.4;
+
+    let half = [0.12, 0.10, 0.14];
+    let mut bx = RigidBody::dynamic_box([0.85, -0.30, 0.6], [0.0; 3], half, 1.4);
+    bx.pose.rot = Quat::exp([0.25, -0.35, 0.2]);
+    bx.restitution = 0.35;
+    bx.friction = 0.6;
+    bx.linear_damping = 0.4;
+    bx.angular_damping = 0.4;
+
+    let spec = WorldSpec {
+        gravity: [0.0, 9.81, 0.0],
+        substeps: 4,
+        step_flicks: DEFAULT_STEP_FLICKS,
+        bodies: vec![sphere, bx, valley],
+        constraints: Vec::new(),
+        particles: None,
+    };
+    let mut state = spec.initial_state();
+    let wall_scale = (1.0 + slope * slope).sqrt();
+    let mut sphere_bounced_inward = false;
+    let mut box_bounced_inward = false;
+
+    for tick in 0..420 {
+        step_world(&spec, &mut state);
+        let sp = &state.bodies[0];
+        let b = &state.bodies[1];
+
+        if sp.twist.v[0] > 0.3 {
+            sphere_bounced_inward = true;
+        }
+        if b.twist.v[0] < -0.3 {
+            box_bounced_inward = true;
+        }
+
+        // Sphere must stay strictly on the inside (above) BOTH sloped walls of the V-valley.
+        let dist_left = (slope * sp.pose.trans[0] - (sp.pose.trans[1] - y_bottom)) / wall_scale;
+        let dist_right = (-slope * sp.pose.trans[0] - (sp.pose.trans[1] - y_bottom)) / wall_scale;
+        assert!(
+            dist_left >= radius - 3e-3 && dist_right >= radius - 3e-3,
+            "tick {tick}: sphere penetrated V-valley wall: pos={:?}, dL={dist_left:.4}, dR={dist_right:.4}",
+            sp.pose.trans
+        );
+
+        // Every OBB corner of the dynamic box must stay above the V-valley surface `y_v(x)`.
+        let [ax, ay, az] = b.pose.rot.to_basis();
+        for sx in [-1.0, 1.0] {
+            for sy in [-1.0, 1.0] {
+                for sz in [-1.0, 1.0] {
+                    let cx = b.pose.trans[0]
+                        + sx * half[0] * ax[0]
+                        + sy * half[1] * ay[0]
+                        + sz * half[2] * az[0];
+                    let cy = b.pose.trans[1]
+                        + sx * half[0] * ax[1]
+                        + sy * half[1] * ay[1]
+                        + sz * half[2] * az[1];
+                    let surface_y = y_bottom - slope * cx.abs();
+                    assert!(
+                        cy <= surface_y + 4e-3,
+                        "tick {tick}: box corner penetrated V-valley: corner=({cx:.3},{cy:.3}), surf_y={surface_y:.3}"
+                    );
+                }
+            }
+        }
+    }
+
+    assert!(
+        sphere_bounced_inward,
+        "sphere must bounce off sloped left wall toward trough"
+    );
+    assert!(
+        box_bounced_inward,
+        "box must bounce off sloped right wall toward trough"
+    );
+
+    let sp = &state.bodies[0];
+    let b = &state.bodies[1];
+    let sp_speed = (sp.twist.v[0].powi(2) + sp.twist.v[1].powi(2) + sp.twist.v[2].powi(2)).sqrt();
+    let b_speed = (b.twist.v[0].powi(2) + b.twist.v[1].powi(2) + b.twist.v[2].powi(2)).sqrt();
+    assert!(
+        sp.pose.trans[0].abs() < 0.08 && sp.pose.trans[1] < y_bottom && sp_speed < 0.15,
+        "sphere did not settle cleanly in V-valley bottom: pos={:?}, speed={sp_speed:.4}",
+        sp.pose.trans
+    );
+    assert!(
+        b.pose.trans[0].abs() < 0.12 && b.pose.trans[1] < y_bottom && b_speed < 0.20,
+        "box did not settle cleanly in V-valley bottom: pos={:?}, speed={b_speed:.4}",
+        b.pose.trans
+    );
+}
+
+#[test]
+fn triangle_mesh_parabolic_bowl_contains_sphere_box_posed_mesh_and_particles() {
+    let y_bottom = 0.9;
+    let curvature = 0.45;
+    let tris = build_parabolic_bowl_mesh(16, 1.5, y_bottom, curvature);
+    assert_eq!(TriangleMeshCollider::new(tris.clone()).len(), 512);
+
+    // 1. Dynamic sphere dropped off-center into curved parabolic bowl.
+    {
+        let bowl = RigidBody::static_mesh(tris.clone(), 0.35, 0.5);
+        let radius = 0.13;
+        let mut sphere = RigidBody::dynamic_sphere([-0.75, -0.1, 0.45], [0.0; 3], radius, 1.0);
+        sphere.restitution = 0.35;
+        sphere.friction = 0.5;
+        sphere.linear_damping = 0.5;
+        sphere.angular_damping = 0.5;
+
+        let spec = WorldSpec {
+            gravity: [0.0, 9.81, 0.0],
+            substeps: 4,
+            step_flicks: DEFAULT_STEP_FLICKS,
+            bodies: vec![sphere, bowl],
+            constraints: Vec::new(),
+            particles: None,
+        };
+        let mut state = spec.initial_state();
+        for tick in 0..420 {
+            step_world(&spec, &mut state);
+            let p = state.bodies[0].pose.trans;
+            let r2 = p[0] * p[0] + p[2] * p[2];
+            let surf_y = y_bottom - curvature * r2;
+            assert!(
+                p[1] <= surf_y + 1e-2,
+                "tick {tick}: sphere fell through parabolic bowl: pos={p:?}, surf_y={surf_y:.4}"
+            );
+        }
+        let p = state.bodies[0].pose.trans;
+        let radial = (p[0] * p[0] + p[2] * p[2]).sqrt();
+        assert!(
+            radial < 0.25 && p[1] > y_bottom - 0.35 && p[1] < y_bottom,
+            "sphere did not settle near parabolic bowl bottom: pos={p:?}, radial={radial:.3}"
+        );
+    }
+
+    // 2. Dynamic rotated box dropped off-center into curved parabolic bowl.
+    {
+        let bowl = RigidBody::static_mesh(tris.clone(), 0.25, 0.6);
+        let half = [0.11, 0.09, 0.13];
+        let mut bx = RigidBody::dynamic_box([0.70, -0.15, -0.40], [0.0; 3], half, 1.5);
+        bx.pose.rot = Quat::exp([0.4, -0.3, 0.5]);
+        bx.restitution = 0.25;
+        bx.friction = 0.6;
+        bx.linear_damping = 0.5;
+        bx.angular_damping = 0.5;
+
+        let spec = WorldSpec {
+            gravity: [0.0, 9.81, 0.0],
+            substeps: 4,
+            step_flicks: DEFAULT_STEP_FLICKS,
+            bodies: vec![bx, bowl],
+            constraints: Vec::new(),
+            particles: None,
+        };
+        let mut state = spec.initial_state();
+        for tick in 0..420 {
+            step_world(&spec, &mut state);
+            let b = &state.bodies[0];
+            let [ax, ay, az] = b.pose.rot.to_basis();
+            for sx in [-1.0, 1.0] {
+                for sy in [-1.0, 1.0] {
+                    for sz in [-1.0, 1.0] {
+                        let cx = b.pose.trans[0]
+                            + sx * half[0] * ax[0]
+                            + sy * half[1] * ay[0]
+                            + sz * half[2] * az[0];
+                        let cy = b.pose.trans[1]
+                            + sx * half[0] * ax[1]
+                            + sy * half[1] * ay[1]
+                            + sz * half[2] * az[1];
+                        let cz = b.pose.trans[2]
+                            + sx * half[0] * ax[2]
+                            + sy * half[1] * ay[2]
+                            + sz * half[2] * az[2];
+                        let surf_y = y_bottom - curvature * (cx * cx + cz * cz);
+                        // Account for tiny chord-sagitta between 16x16 flat facets and smooth parabola.
+                        assert!(
+                            cy <= surf_y + 1.5e-2,
+                            "tick {tick}: box corner fell through bowl: corner=({cx:.3},{cy:.3},{cz:.3}), surf_y={surf_y:.3}"
+                        );
+                    }
+                }
+            }
+        }
+        let p = state.bodies[0].pose.trans;
+        let radial = (p[0] * p[0] + p[2] * p[2]).sqrt();
+        let speed = (state.bodies[0].twist.v[0].powi(2)
+            + state.bodies[0].twist.v[1].powi(2)
+            + state.bodies[0].twist.v[2].powi(2))
+        .sqrt();
+        assert!(
+            radial < 0.35 && p[1] > y_bottom - 0.35 && p[1] < y_bottom && speed < 0.25,
+            "box did not settle cleanly in parabolic bowl: pos={p:?}, radial={radial:.3}, speed={speed:.3}"
+        );
+    }
+
+    // 3. Posed (translated + rotated) static TriangleMesh catching a rolling sphere.
+    {
+        let mut shifted_bowl = RigidBody::static_mesh(tris, 0.4, 0.4);
+        shifted_bowl.pose = Se3::new(
+            Quat::from_axis_angle([0.0, 1.0, 0.0], 0.7),
+            [2.0, 0.5, -1.0],
+        );
+        let mut ball = RigidBody::dynamic_sphere([1.6, 0.3, -1.0], [0.0; 3], 0.12, 1.0);
+        ball.linear_damping = 0.5;
+        ball.angular_damping = 0.5;
+        let spec = WorldSpec {
+            gravity: [0.0, 9.81, 0.0],
+            substeps: 4,
+            step_flicks: DEFAULT_STEP_FLICKS,
+            bodies: vec![ball, shifted_bowl],
+            constraints: Vec::new(),
+            particles: None,
+        };
+        let mut state = spec.initial_state();
+        let mut crossed_center = false;
+        let mut min_radial = f64::INFINITY;
+        for tick in 0..420 {
+            step_world(&spec, &mut state);
+            let p = state.bodies[0].pose.trans;
+            let dx = p[0] - 2.0;
+            let dz = p[2] + 1.0;
+            let radial = (dx * dx + dz * dz).sqrt();
+            min_radial = min_radial.min(radial);
+            if dx > 0.0 {
+                crossed_center = true;
+            }
+            let surf_y = 0.5 + y_bottom - curvature * (dx * dx + dz * dz);
+            assert!(
+                p[1] <= surf_y + 1e-2,
+                "tick {tick}: sphere fell through posed bowl: pos={p:?}, surf_y={surf_y:.4}"
+            );
+        }
+        let p = state.bodies[0].pose.trans;
+        assert!(
+            crossed_center && min_radial < 0.05,
+            "sphere should roll through shifted bowl center (crossed={crossed_center}, min_radial={min_radial:.4})"
+        );
+        assert!(
+            (p[0] - 2.0).abs() < 0.25 && (p[2] + 1.0).abs() < 0.25 && p[1] < 1.4,
+            "posed static TriangleMesh must settle sphere near shifted bowl center (2, ~1.28, -1), got {p:?}"
+        );
+    }
+
+    // 4. Swept particle collision against a thin TriangleMesh horizontal deck (zero tunneling).
+    {
+        let deck_y = 1.0;
+        let deck_tris = vec![
+            [
+                [-5.0, deck_y, -5.0],
+                [5.0, deck_y, -5.0],
+                [5.0, deck_y, 5.0],
+            ],
+            [
+                [-5.0, deck_y, -5.0],
+                [5.0, deck_y, 5.0],
+                [-5.0, deck_y, 5.0],
+            ],
+        ];
+        let deck = RigidBody::static_mesh(deck_tris, 0.8, 0.1);
+        let pf = ParticleFieldSpec {
+            rate: 40.0,
+            life: 2.0,
+            velocity: 4.0,
+            vary: 0.1,
+            direction_deg: 90.0,
+            spread_deg: 20.0,
+            gravity: 9.81,
+            drag: 0.0,
+            bounce: 0.8,
+            floor_y: None,
+            turbulence: 0.0,
+            turbulence_scale: 1.0,
+            origin: [0.0, 0.0],
+            area: [0.5, 0.0],
+            seed: 99,
+        };
+        let spec = WorldSpec {
+            gravity: [0.0, 9.81, 0.0],
+            substeps: 4,
+            step_flicks: DEFAULT_STEP_FLICKS,
+            bodies: vec![deck],
+            constraints: Vec::new(),
+            particles: Some(pf),
+        };
+        let mut state = spec.initial_state();
+        for _ in 0..120 {
+            step_world(&spec, &mut state);
+            for p in &state.particles {
+                assert!(
+                    p.pos[1] <= deck_y + 1e-3,
+                    "particle tunneled through thin TriangleMesh shell: y={} > {deck_y}",
+                    p.pos[1]
+                );
+            }
+        }
+        assert!(
+            !state.particles.is_empty(),
+            "expected active particles bounced above mesh deck"
+        );
+    }
+}
+
+#[test]
+fn elastic_bounce_under_gravity_preserves_height_with_predicted_restitution_velocity() {
+    let mut ball = RigidBody::dynamic_sphere([0.0, -1.0, 0.0], [0.0; 3], 0.1, 1.0);
+    ball.restitution = 1.0;
+    ball.friction = 0.0;
+    let floor = RigidBody::static_plane([0.0, -1.0, 0.0], 0.0);
+    let spec = WorldSpec {
+        gravity: [0.0, 9.81, 0.0],
+        substeps: 4,
+        step_flicks: DEFAULT_STEP_FLICKS,
+        bodies: vec![ball, floor],
+        constraints: Vec::new(),
+        particles: None,
+    };
+    let mut state = spec.initial_state();
+    let mut peaks = Vec::new();
+    let mut prev_vy = 0.0;
+    let mut prev_y = state.bodies[0].pose.trans[1];
+    for _ in 0..360 {
+        step_world(&spec, &mut state);
+        let vy = state.bodies[0].twist.v[1];
+        let y = state.bodies[0].pose.trans[1];
+        if prev_vy < 0.0 && vy >= 0.0 {
+            peaks.push(prev_y);
+        }
+        prev_vy = vy;
+        prev_y = y;
+    }
+    assert!(
+        peaks.len() >= 3,
+        "expected at least 3 elastic bounces in 3s, got {peaks:?}"
+    );
+    for (idx, &peak_y) in peaks.iter().enumerate() {
+        assert!(
+            (peak_y - (-1.0)).abs() < 0.015,
+            "bounce {idx} drifted too far from initial height -1.0: peak_y={peak_y:.5} (peaks={peaks:?})"
         );
     }
 }

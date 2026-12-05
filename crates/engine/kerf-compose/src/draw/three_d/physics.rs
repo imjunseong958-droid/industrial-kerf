@@ -160,34 +160,70 @@ pub(in crate::draw) fn build_sequence_world(
 
             let is_mesh = matches!(plan.source, Source::Mesh);
             let mut body = if is_mesh {
-                let mread = |name: &str| {
-                    generated(mesh_def, clip, name, Time::ZERO)
-                        .and_then(|v| v.as_number())
-                        .unwrap_or(0.25)
-                        .max(1e-3)
-                };
                 let scale = read("scale").abs().max(1e-3);
                 let sx = scale * read("scale_x").abs().max(1e-3);
                 let sy = scale * read("scale_y").abs().max(1e-3);
-                let w = mread("width") * sx;
-                let h = mread("height") * sy;
-                let l = mread("length") * scale;
-                let is_ball = matches!(
-                    generated(mesh_def, clip, "kind", Time::ZERO),
-                    Some(Value::Enum(kind)) if kind == "ball"
-                );
-                let mut b = if is_ball {
-                    let r = w.max(h).max(l) * 0.5;
-                    RigidBody::dynamic_sphere(pose.trans, vel, r, mass)
+                let sz = (sx * sy).sqrt();
+                let static_mesh_body = if mode == PhysicsMode::Static {
+                    super::mesh::static_collider_triangles(clip).and_then(|local_tris| {
+                        const MAX_STATIC_MESH_TRIS: usize = 16_384;
+                        let n = local_tris.len();
+                        let take = n.min(MAX_STATIC_MESH_TRIS);
+                        let mut world_tris = Vec::with_capacity(take);
+                        for i in 0..take {
+                            let idx_tri = if n > MAX_STATIC_MESH_TRIS {
+                                (i * n) / MAX_STATIC_MESH_TRIS
+                            } else {
+                                i
+                            };
+                            let tri = local_tris[idx_tri]
+                                .map(|v| pose.apply_point([v[0] * sx, v[1] * sy, v[2] * sz]));
+                            let finite = tri.iter().flatten().all(|c| c.is_finite());
+                            if !finite {
+                                continue;
+                            }
+                            let e1 = minus(tri[1], tri[0]);
+                            let e2 = minus(tri[2], tri[0]);
+                            let cr = cross(e1, e2);
+                            if dot(cr, cr) > 1e-24 {
+                                world_tris.push(tri);
+                            }
+                        }
+                        (!world_tris.is_empty())
+                            .then(|| RigidBody::static_mesh(world_tris, restitution, friction))
+                    })
                 } else {
-                    RigidBody::dynamic_box(pose.trans, vel, [w * 0.5, h * 0.5, l * 0.5], mass)
+                    None
                 };
-                if mode == PhysicsMode::Static {
-                    b.inv_mass = 0.0;
-                    b.inv_inertia = [0.0; 3];
-                    b.twist = Twist::ZERO;
+                if let Some(mesh_body) = static_mesh_body {
+                    mesh_body
+                } else {
+                    let mread = |name: &str| {
+                        generated(mesh_def, clip, name, Time::ZERO)
+                            .and_then(|v| v.as_number())
+                            .unwrap_or(0.25)
+                            .max(1e-3)
+                    };
+                    let w = mread("width") * sx;
+                    let h = mread("height") * sy;
+                    let l = mread("length") * scale;
+                    let is_ball = matches!(
+                        generated(mesh_def, clip, "kind", Time::ZERO),
+                        Some(Value::Enum(kind)) if kind == "ball"
+                    );
+                    let mut b = if is_ball {
+                        let r = w.max(h).max(l) * 0.5;
+                        RigidBody::dynamic_sphere(pose.trans, vel, r, mass)
+                    } else {
+                        RigidBody::dynamic_box(pose.trans, vel, [w * 0.5, h * 0.5, l * 0.5], mass)
+                    };
+                    if mode == PhysicsMode::Static {
+                        b.inv_mass = 0.0;
+                        b.inv_inertia = [0.0; 3];
+                        b.twist = Twist::ZERO;
+                    }
+                    b
                 }
-                b
             } else {
                 let depth = read("depth").max(0.0);
                 if mode == PhysicsMode::Static && depth <= 1e-6 {
@@ -227,7 +263,10 @@ pub(in crate::draw) fn build_sequence_world(
                 }
             };
 
-            if !matches!(body.collider, kerf_sim::Collider::Plane { .. }) {
+            if !matches!(
+                body.collider,
+                kerf_sim::Collider::Plane { .. } | kerf_sim::Collider::TriangleMesh(_)
+            ) {
                 if is_mesh {
                     body.pose = pose;
                 } else {
@@ -243,6 +282,7 @@ pub(in crate::draw) fn build_sequence_world(
 
             let idx = bodies.len();
             bodies.push(body);
+            let body = &bodies[idx];
             body_by_clip.insert(clip.id.clone(), idx);
             let mut pin_hash: Option<([f64; 3], f64)> = None;
             if mode == PhysicsMode::Dynamic {
@@ -271,7 +311,7 @@ pub(in crate::draw) fn build_sequence_world(
             clip.id.hash(&mut hasher);
             (mode as u8).hash(&mut hasher);
             body.spawn_flicks.hash(&mut hasher);
-            match body.collider {
+            match &body.collider {
                 kerf_sim::Collider::Sphere { radius } => {
                     1u8.hash(&mut hasher);
                     radius.to_bits().hash(&mut hasher);
@@ -288,6 +328,23 @@ pub(in crate::draw) fn build_sequence_world(
                         n.to_bits().hash(&mut hasher);
                     }
                     offset.to_bits().hash(&mut hasher);
+                }
+                kerf_sim::Collider::TriangleMesh(mesh_col) => {
+                    4u8.hash(&mut hasher);
+                    mesh_col.len().hash(&mut hasher);
+                    let (a_min, a_max) = mesh_col.aabb();
+                    for v in a_min.into_iter().chain(a_max) {
+                        v.to_bits().hash(&mut hasher);
+                    }
+                    let tris = mesh_col.triangles();
+                    let step = (tris.len() / 64).max(1);
+                    for tri in tris.iter().step_by(step) {
+                        for v in tri {
+                            for c in v {
+                                c.to_bits().hash(&mut hasher);
+                            }
+                        }
+                    }
                 }
             }
             if let Some((anchor, dist)) = pin_hash {

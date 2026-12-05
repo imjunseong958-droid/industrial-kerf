@@ -641,3 +641,599 @@ fn segment_frames_splits_hard_and_flash_cuts_while_preserving_fast_pan_and_strob
     assert_eq!(seg_bf.segments.len(), 2, "{seg_bf:?}");
     assert_eq!(seg_bf.cut_indices, vec![5]);
 }
+
+#[test]
+fn angles_of_and_turn_of_are_stable_at_gimbal_lock() {
+    use kerf_geom::place::{Camera as KerfCamera, Lens};
+
+    let tilts = [
+        -90.0, -89.999, -89.99, -45.0, 0.0, 45.0, 89.99, 89.999, 90.0,
+    ];
+    let pans = [-165.0, -73.0, 0.0, 37.5, 142.0];
+    let rolls = [-120.0, -35.0, 0.0, 48.0, 155.0];
+
+    let mut max_entry_err = 0.0f64;
+    let mut max_geodesic_deg = 0.0f64;
+    let mut max_gimbal_deg = 0.0f64;
+
+    for &tilt in &tilts {
+        for &pan in &pans {
+            for &roll in &rolls {
+                let cam = SolvedCamera {
+                    frame: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    pan,
+                    tilt,
+                    roll,
+                    fov: REST_FOV,
+                };
+                let turn = turn_of(&cam);
+
+                // Match `kerf_geom::place::Camera::of` basis rows exactly.
+                let kcam = KerfCamera::of(
+                    &Lens {
+                        at: [0.0; 3],
+                        tilt,
+                        pan,
+                        roll,
+                        fov: REST_FOV,
+                    },
+                    (W, H),
+                    None,
+                );
+                let expected = [kcam.right, kcam.down, kcam.forward];
+                for r in 0..3 {
+                    for c in 0..3 {
+                        assert!(
+                            (turn[r][c] - expected[r][c]).abs() < 1e-12,
+                            "turn_of mismatch vs Camera::of at ({pan}, {tilt}, {roll})"
+                        );
+                    }
+                }
+
+                // Exact SO(3) orthogonality and +1 determinant.
+                let rtr = product(&transposed(&turn), &turn);
+                for r in 0..3 {
+                    for c in 0..3 {
+                        let target = if r == c { 1.0 } else { 0.0 };
+                        assert!((rtr[r][c] - target).abs() < 1e-12);
+                    }
+                }
+                assert!((determinant(&turn) - 1.0).abs() < 1e-12);
+
+                // Extract angles via `angles_of` and reconstruct via `turn_of`.
+                let [pan2, tilt2, roll2] = angles_of(&turn);
+                assert!(
+                    pan2.is_finite() && tilt2.is_finite() && roll2.is_finite(),
+                    "non-finite angles at ({pan}, {tilt}, {roll}): [{pan2}, {tilt2}, {roll2}]"
+                );
+                let turn2 = turn_of(&SolvedCamera {
+                    pan: pan2,
+                    tilt: tilt2,
+                    roll: roll2,
+                    ..cam
+                });
+
+                let mut entry_err = 0.0f64;
+                for r in 0..3 {
+                    for c in 0..3 {
+                        entry_err = entry_err.max((turn[r][c] - turn2[r][c]).abs());
+                    }
+                }
+                let q1 = Quat::from_basis(turn[0], turn[1], turn[2]);
+                let q2 = Quat::from_basis(turn2[0], turn2[1], turn2[2]);
+                let ang_deg = length((q1.inverse() * q2).log()).to_degrees();
+
+                max_entry_err = max_entry_err.max(entry_err);
+                max_geodesic_deg = max_geodesic_deg.max(ang_deg);
+                if tilt.abs() >= 89.99 {
+                    max_gimbal_deg = max_gimbal_deg.max(ang_deg);
+                }
+                // At exact ±90°, `asin(1 - eps)` has fundamental precision floor `sqrt(2*eps) ≈ 1.49e-8 rad`
+                // (`8.5e-7 deg`), vs up to 180° rotation loss in unguarded `atan2(0, 0)`.
+                let (entry_lim, ang_lim) = if tilt.abs() >= 89.9999 {
+                    (1e-7, 1e-5)
+                } else {
+                    (1e-10, 1e-8)
+                };
+                assert!(
+                    entry_err < entry_lim && ang_deg < ang_lim,
+                    "round-trip drift at tilt={tilt}, pan={pan}, roll={roll}: entry={entry_err:.3e}, ang={ang_deg:.3e} deg"
+                );
+            }
+        }
+    }
+    eprintln!(
+        "gimbal-lock check: max_entry_err={max_entry_err:.3e}, max_geodesic_deg={max_geodesic_deg:.3e}, max_gimbal_deg={max_gimbal_deg:.3e}"
+    );
+}
+
+#[test]
+fn simplified_geodesic_beats_linear_euler_simplified_on_curved_3d_arc() {
+    use kerf_geom::lie::{Se3, Twist};
+
+    let aspect = W / H;
+    let frames = 60usize;
+
+    // 1. Curved 3D overhead crane/orbit arc with simultaneous 3D translation, sweeping pan,
+    //    steep crane tilt (~75° where linear Euler interpolation suffers strong pan/roll coupling),
+    //    roll, and FOV sweep.
+    let mut cameras = Vec::with_capacity(frames);
+    for i in 0..frames {
+        let u = i as f64 / (frames - 1) as f64;
+        let theta = -1.3 + 2.6 * u;
+        let eye_iso = [
+            1.6 * theta.sin(),
+            -2.9 - 0.6 * (std::f64::consts::PI * u).sin(),
+            1.4 - 1.6 * theta.cos(),
+        ];
+        let target_iso = [0.0, 0.3, 1.4];
+        let forward = unit(minus(target_iso, eye_iso));
+        let level_right = unit(cross([0.0, 1.0, 0.0], forward));
+        let level_down = cross(forward, level_right);
+        let roll_rad = (35.0 * (u * std::f64::consts::TAU * 0.5).sin()).to_radians();
+        let (sr, cr) = roll_rad.sin_cos();
+        let right = add(times(level_right, cr), times(level_down, sr));
+        let down = add(times(level_down, cr), times(level_right, -sr));
+        let pose = Se3::new(Quat::from_basis(right, down, forward), eye_iso);
+        let fov = 46.0 - 10.0 * u;
+        let lens = pose.to_lens((aspect, 1.0), fov);
+        let (pan, roll) = if let Some(prev) = cameras.last() {
+            let prev: &SolvedCamera = prev;
+            (
+                nearest_turn(lens.pan, prev.pan),
+                nearest_turn(lens.roll, prev.roll),
+            )
+        } else {
+            (lens.pan, lens.roll)
+        };
+        cameras.push(SolvedCamera {
+            frame: i,
+            x: lens.at[0],
+            y: lens.at[1],
+            z: lens.at[2],
+            pan,
+            tilt: lens.tilt,
+            roll,
+            fov,
+        });
+    }
+
+    // Populate 3D points visible to the arc so legacy `simplified` exercises its real path.
+    let mut draws = Draws::new(77);
+    let points: Vec<SolvedPoint> = (0..120)
+        .map(|_| SolvedPoint {
+            x: (draws.part() * 1.4) / aspect,
+            y: 0.35 + draws.part() * 1.1,
+            z: 1.4 + draws.part() * 1.4,
+            frame: 0,
+            seen_at: [0.5, 0.5],
+            last_frame: frames - 1,
+        })
+        .collect();
+
+    let shot = SolvedShot {
+        cameras: cameras.clone(),
+        fov: cameras[0].fov,
+        zooms: true,
+        zoom_or_push: false,
+        lens_known: true,
+        points,
+        error: 0.1,
+        worst: 0.3,
+        agreeing: 1.0,
+        width: W,
+        height: H,
+        ended_at: None,
+    };
+
+    let true_poses: Vec<Se3> = cameras
+        .iter()
+        .map(|c| Se3::from_lens(&camera_to_lens(c), (aspect, 1.0)))
+        .collect();
+
+    let budget = 10usize;
+    let geo = shot.simplified_geodesic(budget, aspect);
+    assert_eq!(geo.cameras.len(), budget);
+    assert_eq!(geo.cameras.first().unwrap().frame, 0);
+    assert_eq!(geo.cameras.last().unwrap().frame, frames - 1);
+
+    // Measure max SE(3) pose error when reconstructing every frame via Se3::interpolate on `geo`.
+    let eval_geodesic = |keys: &[SolvedCamera]| -> (f64, f64) {
+        let key_poses: Vec<Se3> = keys
+            .iter()
+            .map(|c| Se3::from_lens(&camera_to_lens(c), (aspect, 1.0)))
+            .collect();
+        let (mut max_trans, mut max_ang) = (0.0f64, 0.0f64);
+        for (idx, truth) in true_poses.iter().enumerate() {
+            let pos = keys.partition_point(|k| k.frame <= idx);
+            let seg = pos.saturating_sub(1).min(keys.len() - 2);
+            let (f0, f1) = (keys[seg].frame, keys[seg + 1].frame);
+            let t = (idx - f0) as f64 / (f1 - f0).max(1) as f64;
+            let interp = key_poses[seg].interpolate(&key_poses[seg + 1], t);
+            max_trans = max_trans.max(length(minus(truth.trans, interp.trans)));
+            max_ang = max_ang.max(length((truth.rot.inverse() * interp.rot).log()).to_degrees());
+        }
+        (max_trans, max_ang)
+    };
+
+    // Match legacy `simplified` to the same (or slightly larger) keyframe budget via tolerance search,
+    // then measure its linear-Euler reconstruction error in SE(3).
+    let mut lo = 0.01f64;
+    let mut hi = 400.0f64;
+    for _ in 0..40 {
+        let mid = 0.5 * (lo + hi);
+        if shot.simplified(mid).len() > budget {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let lin_idx = shot.simplified(hi);
+    assert!(lin_idx.len() <= budget && lin_idx.len() >= 2);
+    let lin_keys: Vec<SolvedCamera> = lin_idx.iter().map(|&i| cameras[i]).collect();
+
+    let eval_linear_euler = |keys: &[SolvedCamera]| -> (f64, f64) {
+        let (mut max_trans, mut max_ang) = (0.0f64, 0.0f64);
+        for (idx, truth) in true_poses.iter().enumerate() {
+            let pos = keys.partition_point(|k| k.frame <= idx);
+            let seg = pos.saturating_sub(1).min(keys.len() - 2);
+            let (a, b) = (&keys[seg], &keys[seg + 1]);
+            let t = (idx - a.frame) as f64 / (b.frame - a.frame).max(1) as f64;
+            let mix = |p: f64, q: f64| p + (q - p) * t;
+            let interp_cam = SolvedCamera {
+                frame: idx,
+                x: mix(a.x, b.x),
+                y: mix(a.y, b.y),
+                z: mix(a.z, b.z),
+                pan: mix(a.pan, b.pan),
+                tilt: mix(a.tilt, b.tilt),
+                roll: mix(a.roll, b.roll),
+                fov: mix(a.fov, b.fov),
+            };
+            let interp = Se3::from_lens(&camera_to_lens(&interp_cam), (aspect, 1.0));
+            max_trans = max_trans.max(length(minus(truth.trans, interp.trans)));
+            max_ang = max_ang.max(length((truth.rot.inverse() * interp.rot).log()).to_degrees());
+        }
+        (max_trans, max_ang)
+    };
+
+    let (geo_trans, geo_ang) = eval_geodesic(&geo.cameras);
+    let (lin_trans, lin_ang) = eval_linear_euler(&lin_keys);
+    eprintln!(
+        "curved 3D arc (budget={budget}): geodesic ({} keys) max_trans={geo_trans:.5} fh, max_ang={geo_ang:.4} deg | linear Euler ({} keys) max_trans={lin_trans:.5} fh, max_ang={lin_ang:.4} deg",
+        geo.cameras.len(),
+        lin_keys.len()
+    );
+    assert!(
+        geo_ang < lin_ang && geo_trans < lin_trans,
+        "expected geodesic simplification to beat linear Euler: geo=({geo_trans:.5}, {geo_ang:.4}) vs lin=({lin_trans:.5}, {lin_ang:.4})"
+    );
+
+    // 2. Exact SE(3) screw motion with zero 3D points: `simplified_geodesic` collapses to exactly
+    //    2 keyframes with machine-precision pose error (whereas linear Euler diverges sharply).
+    let start_pose = Se3::new(
+        Quat::from_euler_yxz_deg(20.0, -35.0, 10.0),
+        [-0.6, -0.2, -1.2],
+    );
+    let twist = Twist::new([0.45, 0.9, -0.55], [0.8, 0.35, 0.5]);
+    let screw_cams: Vec<SolvedCamera> = (0..40)
+        .map(|i| {
+            let u = i as f64 / 39.0;
+            let p = start_pose.compose(&Se3::exp(twist.scale(u)));
+            let lens = p.to_lens((aspect, 1.0), REST_FOV);
+            SolvedCamera {
+                frame: i,
+                x: lens.at[0],
+                y: lens.at[1],
+                z: lens.at[2],
+                pan: lens.pan,
+                tilt: lens.tilt,
+                roll: lens.roll,
+                fov: REST_FOV,
+            }
+        })
+        .collect();
+    let screw_shot = SolvedShot {
+        cameras: screw_cams,
+        points: Vec::new(),
+        ..shot.clone()
+    };
+    let screw_geo = screw_shot.simplified_geodesic(12, aspect);
+    assert_eq!(
+        screw_geo.cameras.len(),
+        2,
+        "exact SE(3) geodesic screw motion must collapse to 2 keyframes"
+    );
+
+    // 3. Edge cases on `max_frames`.
+    assert!(shot.simplified_geodesic(0, aspect).cameras.is_empty());
+    assert_eq!(shot.simplified_geodesic(1, aspect).cameras.len(), 1);
+    assert_eq!(shot.simplified_geodesic(2, aspect).cameras.len(), 2);
+    assert_eq!(shot.simplified_geodesic(100, aspect).cameras.len(), frames);
+}
+
+#[test]
+fn apply_sim3_to_shot_preserves_projection_invariance_and_ransac_recovers_with_outliers() {
+    use kerf_geom::lie::Sim3;
+
+    // 1. Exact projection invariance of `apply_sim3_to_shot` across landscape (16:9) & portrait (9:16).
+    let sims = [
+        Sim3::new(
+            2.37,
+            Quat::from_euler_yxz_deg(31.0, -118.0, 47.0),
+            [1.45, -0.82, 2.91],
+        ),
+        Sim3::new(
+            0.31,
+            Quat::from_euler_yxz_deg(-76.0, 152.0, -123.0),
+            [-3.2, 1.9, -0.75],
+        ),
+    ];
+    let mut worst_px_err = 0.0f64;
+    let mut checked_projections = 0usize;
+
+    for (w, h) in [(1280.0, 720.0), (720.0, 1280.0)] {
+        let aspect = w / h;
+        let cameras: Vec<SolvedCamera> = (0..12)
+            .map(|i| {
+                let u = i as f64 / 11.0;
+                SolvedCamera {
+                    frame: i,
+                    x: -0.4 + 0.8 * u,
+                    y: -0.15 + 0.3 * (u * 3.0).sin(),
+                    z: -0.25 + 0.5 * u,
+                    pan: -22.0 + 44.0 * u,
+                    tilt: -14.0 + 28.0 * u,
+                    roll: -12.0 + 24.0 * (u * 2.0).cos(),
+                    fov: 38.0 + 18.0 * u,
+                }
+            })
+            .collect();
+        let mut draws = Draws::new(1337);
+        let points: Vec<SolvedPoint> = (0..80)
+            .map(|i| SolvedPoint {
+                x: draws.part() * 1.4,
+                y: draws.part() * 1.1,
+                z: 0.4 + (draws.part() + 0.5) * 2.5,
+                frame: 0,
+                seen_at: [0.5, 0.5],
+                last_frame: i % 12,
+            })
+            .collect();
+        let shot = SolvedShot {
+            cameras,
+            fov: 38.0,
+            zooms: true,
+            zoom_or_push: false,
+            lens_known: true,
+            points,
+            error: 0.1,
+            worst: 0.2,
+            agreeing: 1.0,
+            width: w,
+            height: h,
+            ended_at: None,
+        };
+
+        for sim in &sims {
+            let transformed = apply_sim3_to_shot(&shot, sim, aspect);
+            assert_eq!(transformed.cameras.len(), shot.cameras.len());
+            assert_eq!(transformed.points.len(), shot.points.len());
+            for (c0, c1) in shot.cameras.iter().zip(&transformed.cameras) {
+                assert!((c0.fov - c1.fov).abs() < 1e-12);
+                for (p0, p1) in shot.points.iter().zip(&transformed.points) {
+                    match (shot.shows_at(c0, p0), transformed.shows_at(c1, p1)) {
+                        (Some(uv0), Some(uv1)) => {
+                            let err = (uv0[0] - uv1[0]).hypot(uv0[1] - uv1[1]);
+                            worst_px_err = worst_px_err.max(err);
+                            checked_projections += 1;
+                            assert!(
+                                err < 1e-8,
+                                "Sim(3) projection invariance violated: err={err:.3e} px (uv0={uv0:?}, uv1={uv1:?})"
+                            );
+                        }
+                        (None, None) => {}
+                        (a, b) => panic!("cheirality mismatch after Sim(3): {a:?} vs {b:?}"),
+                    }
+                }
+            }
+            // Inverse round-trip restores original 3D points.
+            let back = apply_sim3_to_shot(&transformed, &sim.inverse(), aspect);
+            for (p0, pb) in shot.points.iter().zip(&back.points) {
+                let d = ((p0.x - pb.x) * aspect)
+                    .hypot(p0.y - pb.y)
+                    .hypot(p0.z - pb.z);
+                assert!(d < 1e-9, "Sim(3) inverse point round-trip drift: {d:.3e}");
+            }
+        }
+    }
+    assert!(checked_projections > 2000);
+
+    // 2. `align_correspondences_sim3_ransac` recovery with 35% gross outliers.
+    let mut draws = Draws::new(202612);
+    let n = 60usize;
+    let outliers = 21usize; // 21 / 60 = 35%
+    let src_pts: Vec<[f64; 3]> = (0..n)
+        .map(|_| {
+            [
+                draws.part() * 8.0,
+                draws.part() * 6.0,
+                3.0 + (draws.part() + 0.5) * 7.0,
+            ]
+        })
+        .collect();
+    let true_sim = Sim3::new(2.37, Quat::exp([0.42, -0.85, 0.31]), [1.8, -0.9, 3.2]);
+    let mut dst_pts: Vec<[f64; 3]> = src_pts
+        .iter()
+        .map(|&p| {
+            let q = true_sim.apply_point(p);
+            [
+                q[0] + draws.part() * 0.004,
+                q[1] + draws.part() * 0.004,
+                q[2] + draws.part() * 0.004,
+            ]
+        })
+        .collect();
+    for i in 0..outliers {
+        let idx = (i * n) / outliers;
+        dst_pts[idx] = [
+            dst_pts[idx][0] + 15.0 * (draws.part().signum() + 0.5),
+            dst_pts[idx][1] - 18.0 * (draws.part() + 0.7),
+            dst_pts[idx][2] + 12.0 * (draws.part() - 0.8),
+        ];
+    }
+
+    let aligned = align_correspondences_sim3_ransac(&src_pts, &dst_pts, 0.03, 42)
+        .expect("Sim(3) RANSAC must recover alignment under 35% gross outliers");
+    let aligned_repeat = align_correspondences_sim3_ransac(&src_pts, &dst_pts, 0.03, 42)
+        .expect("deterministic repeat");
+    assert_eq!(aligned, aligned_repeat);
+
+    let scale_rel_err = ((aligned.sim3.scale - true_sim.scale) / true_sim.scale).abs();
+    let rot_err_deg = length((aligned.sim3.rot.inverse() * true_sim.rot).log()).to_degrees();
+    let trans_err = length(minus(aligned.sim3.trans, true_sim.trans));
+    eprintln!(
+        "Sim(3) invariance & RANSAC: max_proj_err={worst_px_err:.3e} px ({checked_projections} checks) | 35%-outlier RANSAC inliers={}/{} rmse={:.4e} scale_rel={scale_rel_err:.4e} rot_err={rot_err_deg:.4e} deg trans_err={trans_err:.4e}",
+        aligned.inliers,
+        n - outliers,
+        aligned.rmse
+    );
+    assert_eq!(aligned.inliers, n - outliers);
+    assert!(scale_rel_err < 1e-3, "scale_rel_err={scale_rel_err}");
+    assert!(rot_err_deg < 0.05, "rot_err_deg={rot_err_deg}");
+    assert!(trans_err < 5e-3, "trans_err={trans_err}");
+    assert!(aligned.rmse < 0.01, "rmse={}", aligned.rmse);
+
+    // 3. Clean rejection (`None`) on mismatched, reflected, collinear, and collapsed-scale inputs.
+    let unrelated_dst: Vec<[f64; 3]> = (0..40)
+        .map(|_| {
+            [
+                draws.part() * 12.0 + 3.0,
+                draws.part() * 10.0 - 2.0,
+                draws.part() * 12.0 + 7.0,
+            ]
+        })
+        .collect();
+    assert_eq!(
+        align_correspondences_sim3_ransac(&src_pts[..40], &unrelated_dst, 0.05, 99),
+        None,
+        "unrelated 3D point clouds must be rejected"
+    );
+
+    let reflected_dst: Vec<[f64; 3]> = src_pts[..30]
+        .iter()
+        .map(|&p| [-p[0] * 1.5 + 1.0, p[1] * 1.5, p[2] * 1.5])
+        .collect();
+    assert_eq!(
+        align_correspondences_sim3_ransac(&src_pts[..30], &reflected_dst, 0.05, 7),
+        None,
+        "reflected (det = -1) point cloud must be rejected"
+    );
+
+    let collinear_src: Vec<[f64; 3]> = (0..12)
+        .map(|i| [i as f64, 2.0 * i as f64, -0.5 * i as f64])
+        .collect();
+    let collinear_dst: Vec<[f64; 3]> = collinear_src
+        .iter()
+        .map(|&p| true_sim.apply_point(p))
+        .collect();
+    assert_eq!(
+        align_correspondences_sim3_ransac(&collinear_src, &collinear_dst, 0.05, 7),
+        None,
+        "collinear point cloud must be rejected"
+    );
+
+    let collapsed_dst: Vec<[f64; 3]> = (0..20)
+        .map(|_| {
+            [
+                draws.part() * 0.01,
+                draws.part() * 0.01,
+                draws.part() * 0.01,
+            ]
+        })
+        .collect();
+    assert_eq!(
+        align_correspondences_sim3_ransac(&src_pts[..20], &collapsed_dst, 0.05, 7),
+        None,
+        "collapsed-scale cluster trap must be rejected"
+    );
+    assert_eq!(
+        align_correspondences_sim3_ransac(&src_pts[..3], &dst_pts[..3], 0.05, 7),
+        None,
+        "fewer than 4 points must be rejected"
+    );
+}
+
+#[test]
+fn align_shots_by_frames_relocalizes_overlapping_room_shots_and_rejects_different_scenes() {
+    use kerf_geom::lie::Se3;
+
+    let (width, height) = (480usize, 270usize);
+    let aspect = width as f64 / height as f64;
+    let focal = 380.0;
+    let room = scene::room();
+    let all_shots = scene::across_the_room(36, focal);
+    let frames: Vec<Frame> = all_shots
+        .iter()
+        .map(|s| (width, height, scene::picture(&room, s, width, height)))
+        .collect();
+
+    // Independently solve two overlapping segments of the same room (frames 0..24 and 12..36),
+    // which therefore live in different monocular scales and coordinate origins.
+    let ref_shot = solve(24, None, |f| Some(frames[f].clone())).expect("ref shot solves");
+    let query_shot = solve(24, None, |f| Some(frames[12 + f].clone())).expect("query shot solves");
+    assert_eq!(ref_shot.cameras.len(), 24);
+    assert_eq!(query_shot.cameras.len(), 24);
+
+    // Align across two distinct overlapping frames (global frame 16 in ref vs global frame 18 in query).
+    let (alignment, aligned_query) =
+        align_shot_to_reference_sim3(&frames[16], &ref_shot, 16, &frames[18], &query_shot, 6)
+            .expect("overlapping room shots must align via Sim(3)");
+
+    let mut max_overlap_ang_deg = 0.0f64;
+    let mut max_overlap_pos_fh = 0.0f64;
+    for k in 0..12 {
+        let p_ref = Se3::from_lens(&camera_to_lens(&ref_shot.cameras[12 + k]), (aspect, 1.0));
+        let p_al = Se3::from_lens(&camera_to_lens(&aligned_query.cameras[k]), (aspect, 1.0));
+        let ang = length((p_ref.rot.inverse() * p_al.rot).log()).to_degrees();
+        let pos = length(minus(p_ref.trans, p_al.trans));
+        max_overlap_ang_deg = max_overlap_ang_deg.max(ang);
+        max_overlap_pos_fh = max_overlap_pos_fh.max(pos);
+    }
+    eprintln!(
+        "cross-shot Sim(3) relocalization: inliers={}, rmse={:.4e} fh, scale={:.4}, overlap max_ang={max_overlap_ang_deg:.3} deg, max_pos={max_overlap_pos_fh:.4} fh",
+        alignment.inliers, alignment.rmse, alignment.sim3.scale
+    );
+    assert!(alignment.inliers >= 8, "inliers={}", alignment.inliers);
+    assert!(
+        max_overlap_ang_deg < 2.5,
+        "aligned overlap rotation error too large: {max_overlap_ang_deg:.3} deg"
+    );
+    assert!(
+        max_overlap_pos_fh < 0.12,
+        "aligned overlap position error too large: {max_overlap_pos_fh:.4} fh"
+    );
+
+    // Genuinely different scene (`scene::wall` with different texture & geometry) must return `None`.
+    let wall = scene::wall();
+    let wall_shots: Vec<Shot> = (0..14)
+        .map(|i| {
+            let t = i as f64 / 13.0;
+            Shot::looking([35.0 + 3.0 * t, -0.5, 0.0], [36.5, 0.0, 10.0], 0.0, 320.0)
+        })
+        .collect();
+    let wall_frames: Vec<Frame> = wall_shots
+        .iter()
+        .map(|s| (width, height, scene::picture(&wall, s, width, height)))
+        .collect();
+    let wall_shot =
+        solve(wall_frames.len(), None, |f| Some(wall_frames[f].clone())).expect("wall shot solves");
+    assert_eq!(
+        align_shots_by_frames(&frames[16], &ref_shot, 16, &wall_frames[4], &wall_shot, 4),
+        None,
+        "alignment between genuinely different scenes must return None"
+    );
+}

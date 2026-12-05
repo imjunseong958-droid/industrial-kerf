@@ -1054,8 +1054,12 @@ pub enum TrackCameraStatus {
 #[serde(default, rename_all = "camelCase")]
 pub struct TrackCameraEvent {
     pub status: TrackCameraStatus,
+    /// First emitted shot camera clip id (kept for backward compatibility alongside `camera_clips`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub camera_clip: Option<String>,
+    /// All emitted shot camera clip ids in chronological order. Left out when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub camera_clips: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub regime: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1066,6 +1070,9 @@ pub struct TrackCameraEvent {
     pub mean_reproj_px: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shots: Option<usize>,
+    /// Count of distinct `shot_group` visual-location ids across emitted shots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shot_groups: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cuts_detected: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]

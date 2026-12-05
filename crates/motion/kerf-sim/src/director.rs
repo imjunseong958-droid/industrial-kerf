@@ -2,10 +2,11 @@
 //! simulator and plans smooth $SE(3)$ camera trajectories tracking simulated entities.
 
 use crate::cache::WorldTimeline;
-use crate::solver::step_world;
-use crate::world::{Collider, Constraint, WorldSpec};
+use crate::solver::{step_substep, step_world, DynBody, SimScalar, SubstepScratch};
+use crate::world::WorldSpec;
 use kerf_geom::lie::{Quat, Se3};
 use kerf_model::Time;
+use std::ops::{Add, Div, Mul, Neg, Sub};
 
 /// A spatiotemporal arrival goal: body `body` should reach `target_pos` at `arrive_at`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -240,7 +241,7 @@ pub fn plan_tracking_camera(
     poses
 }
 
-// ------------------------------------------------------------------ Reverse-Mode Adjoint AD
+// ------------------------------------------------------------------ Exact Tangent-Mode Jet AD
 
 /// Multi-variable continuous control parameters for a dynamic XPBD body (`M = 11` scalar variables):
 /// initial linear velocity `v0`, initial angular velocity `omega0`, world gravity `gravity`,
@@ -277,7 +278,7 @@ impl AdjointControl {
     }
 }
 
-/// Terminal 6-DOF pose + velocity arrival objective for reverse-mode adjoint sensitivity:
+/// Terminal 6-DOF pose + velocity arrival objective for differentiable trajectory sensitivity:
 /// `L = 0.5 * w_pos * ||p_N - target_pos||^2 + 0.5 * w_rot * (1 - (q_N · target_rot)^2) + 0.5 * w_vel * ||v_N - target_vel||^2`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AdjointGoal {
@@ -291,8 +292,8 @@ pub struct AdjointGoal {
     pub w_vel: f64,
 }
 
-/// Exact reverse-mode adjoint gradient `∂L / ∂θ` across all `M = 11` control variables computed in
-/// `O(1)` backward sweep (independent of `M`).
+/// Exact analytical gradient `∂L / ∂θ` across all `M = 11` control variables computed by
+/// propagating a first-order multivariate jet (`Dual11`) directly through `solver::step_substep`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AdjointGradients {
     pub loss: f64,
@@ -316,201 +317,225 @@ pub struct AdjointSolution {
     pub iterations: usize,
 }
 
-#[inline]
-fn v_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+const AD_DIM: usize = 11;
+
+/// First-order truncated multivariate jet in `R[e_0, ..., e_10] / <e_i e_j = 0>`, computing primal
+/// `step_world` trajectory and exact sensitivities across all `M = 11` parameters in a single
+/// forward sweep with `O(1)` memory (no tape allocation).
+#[derive(Clone, Copy, Debug)]
+struct Dual11 {
+    val: f64,
+    dot: [f64; AD_DIM],
 }
 
-#[inline]
-fn v_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn v_scale(a: [f64; 3], s: f64) -> [f64; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-#[inline]
-fn v_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn q_arr(q: Quat) -> [f64; 4] {
-    [q.w, q.x, q.y, q.z]
-}
-
-#[inline]
-fn q_from(a: [f64; 4]) -> Quat {
-    Quat::new(a[0], a[1], a[2], a[3])
-}
-
-#[inline]
-fn q_dot(a: [f64; 4], b: [f64; 4]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
-}
-
-/// Hamilton product `a * b` in `[w, x, y, z]` order.
-#[inline]
-fn q_mul_raw(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
-    [
-        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
-        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
-        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
-        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
-    ]
-}
-
-/// Exact VJP of Hamilton product `u = a * b`: returns `(g_a, g_b)` from `g_u`.
-#[inline]
-fn q_mul_vjp(a: [f64; 4], b: [f64; 4], g_u: [f64; 4]) -> ([f64; 4], [f64; 4]) {
-    let g_a = [
-        g_u[0] * b[0] + g_u[1] * b[1] + g_u[2] * b[2] + g_u[3] * b[3],
-        -g_u[0] * b[1] + g_u[1] * b[0] - g_u[2] * b[3] + g_u[3] * b[2],
-        -g_u[0] * b[2] + g_u[1] * b[3] + g_u[2] * b[0] - g_u[3] * b[1],
-        -g_u[0] * b[3] - g_u[1] * b[2] + g_u[2] * b[1] + g_u[3] * b[0],
-    ];
-    let g_b = [
-        g_u[0] * a[0] + g_u[1] * a[1] + g_u[2] * a[2] + g_u[3] * a[3],
-        -g_u[0] * a[1] + g_u[1] * a[0] + g_u[2] * a[3] - g_u[3] * a[2],
-        -g_u[0] * a[2] - g_u[1] * a[3] + g_u[2] * a[0] + g_u[3] * a[1],
-        -g_u[0] * a[3] + g_u[1] * a[2] - g_u[2] * a[1] + g_u[3] * a[0],
-    ];
-    (g_a, g_b)
-}
-
-/// Exact VJP of unit normalization `y = u / ||u||`.
-#[inline]
-fn q_norm_vjp(u: [f64; 4], g_y: [f64; 4]) -> [f64; 4] {
-    let len = q_dot(u, u).sqrt();
-    if len <= 1e-15 {
-        return [0.0; 4];
+impl Dual11 {
+    #[inline]
+    fn var(val: f64, idx: usize) -> Self {
+        let mut dot = [0.0; AD_DIM];
+        dot[idx] = 1.0;
+        Self { val, dot }
     }
-    let inv = 1.0 / len;
-    let y = [u[0] * inv, u[1] * inv, u[2] * inv, u[3] * inv];
-    let proj = q_dot(g_y, y);
-    [
-        (g_y[0] - proj * y[0]) * inv,
-        (g_y[1] - proj * y[1]) * inv,
-        (g_y[2] - proj * y[2]) * inv,
-        (g_y[3] - proj * y[3]) * inv,
-    ]
 }
 
-/// Exact VJP of `q = Quat::exp(theta)` (matching `kerf_geom::lie::Quat::exp`).
-fn q_exp_vjp(theta: [f64; 3], g_q: [f64; 4]) -> [f64; 3] {
-    let t2 = v_dot(theta, theta);
-    let (c, s_half, dc_dt2, ds_dt2) = if t2 < 1e-10 {
-        (
-            1.0 - t2 / 8.0 + t2 * t2 / 384.0,
-            0.5 - t2 / 48.0 + t2 * t2 / 3840.0,
-            -1.0 / 8.0 + t2 / 192.0,
-            -1.0 / 48.0 + t2 / 1920.0,
-        )
-    } else {
-        let th = t2.sqrt();
-        let half = 0.5 * th;
-        let (sn, cs) = half.sin_cos();
-        let s_h = sn / th;
-        (
-            cs,
-            s_h,
-            -0.25 * sn / th,
-            (0.5 * cs * th - sn) / (2.0 * t2 * th),
-        )
+impl Add for Dual11 {
+    type Output = Self;
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        let mut dot = [0.0; AD_DIM];
+        for k in 0..AD_DIM {
+            dot[k] = self.dot[k] + rhs.dot[k];
+        }
+        Self {
+            val: self.val + rhs.val,
+            dot,
+        }
+    }
+}
+
+impl Sub for Dual11 {
+    type Output = Self;
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        let mut dot = [0.0; AD_DIM];
+        for k in 0..AD_DIM {
+            dot[k] = self.dot[k] - rhs.dot[k];
+        }
+        Self {
+            val: self.val - rhs.val,
+            dot,
+        }
+    }
+}
+
+impl Mul for Dual11 {
+    type Output = Self;
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        let mut dot = [0.0; AD_DIM];
+        for k in 0..AD_DIM {
+            dot[k] = self.val * rhs.dot[k] + self.dot[k] * rhs.val;
+        }
+        Self {
+            val: self.val * rhs.val,
+            dot,
+        }
+    }
+}
+
+impl Div for Dual11 {
+    type Output = Self;
+    #[inline]
+    fn div(self, rhs: Self) -> Self {
+        let q = self.val / rhs.val;
+        let inv_b = 1.0 / rhs.val;
+        let mut dot = [0.0; AD_DIM];
+        for k in 0..AD_DIM {
+            dot[k] = (self.dot[k] - q * rhs.dot[k]) * inv_b;
+        }
+        Self { val: q, dot }
+    }
+}
+
+impl Neg for Dual11 {
+    type Output = Self;
+    #[inline]
+    fn neg(self) -> Self {
+        let mut dot = [0.0; AD_DIM];
+        for k in 0..AD_DIM {
+            dot[k] = -self.dot[k];
+        }
+        Self {
+            val: -self.val,
+            dot,
+        }
+    }
+}
+
+impl SimScalar for Dual11 {
+    const ZERO: Self = Self {
+        val: 0.0,
+        dot: [0.0; AD_DIM],
     };
-    let u = [c, theta[0] * s_half, theta[1] * s_half, theta[2] * s_half];
-    let g_u = q_norm_vjp(u, g_q);
-    let g_t2 =
-        g_u[0] * dc_dt2 + (g_u[1] * theta[0] + g_u[2] * theta[1] + g_u[3] * theta[2]) * ds_dt2;
-    [
-        g_u[1] * s_half + 2.0 * theta[0] * g_t2,
-        g_u[2] * s_half + 2.0 * theta[1] * g_t2,
-        g_u[3] * s_half + 2.0 * theta[2] * g_t2,
-    ]
-}
-
-/// Exact VJP of `omega = Quat::log(q)` (matching `kerf_geom::lie::Quat::log`).
-fn q_log_vjp(q_in: [f64; 4], g_out: [f64; 3]) -> [f64; 4] {
-    let len = q_dot(q_in, q_in).sqrt().max(1e-15);
-    let q = [q_in[0] / len, q_in[1] / len, q_in[2] / len, q_in[3] / len];
-    let sign = if q[0] < 0.0 { -1.0 } else { 1.0 };
-    let w = q[0] * sign;
-    let v = [q[1] * sign, q[2] * sign, q[3] * sign];
-    let vn2 = v_dot(v, v);
-    let vn = vn2.sqrt();
-    let (g_w, g_v) = if vn < 1e-10 {
-        let inv_w = 1.0 / w.max(1e-15);
-        let r2 = vn2 * inv_w * inv_w;
-        let factor = 2.0 * inv_w * (1.0 - r2 / 3.0);
-        let gv_dot_v = v_dot(g_out, v);
-        let df_dw = -2.0 * inv_w * inv_w + 2.0 * vn2 * inv_w.powi(4);
-        let df_dvn2 = -(2.0 / 3.0) * inv_w.powi(3);
-        let gw = gv_dot_v * df_dw;
-        let gv = v_add(v_scale(g_out, factor), v_scale(v, 2.0 * gv_dot_v * df_dvn2));
-        (gw, gv)
-    } else {
-        let theta = 2.0 * vn.atan2(w);
-        let factor = theta / vn;
-        let gv_dot_v = v_dot(g_out, v);
-        let denom = w * w + vn2;
-        let dtheta_dw = -2.0 * vn / denom;
-        let dtheta_dvn = 2.0 * w / denom;
-        let gw = gv_dot_v * (dtheta_dw / vn);
-        let df_dvn = (dtheta_dvn * vn - theta) / vn2;
-        let gv = v_add(v_scale(g_out, factor), v_scale(v, gv_dot_v * df_dvn / vn));
-        (gw, gv)
+    const ONE: Self = Self {
+        val: 1.0,
+        dot: [0.0; AD_DIM],
     };
-    let g_q = [g_w * sign, g_v[0] * sign, g_v[1] * sign, g_v[2] * sign];
-    q_norm_vjp(q_in, g_q)
+
+    #[inline]
+    fn from_f64(v: f64) -> Self {
+        Self {
+            val: v,
+            dot: [0.0; AD_DIM],
+        }
+    }
+
+    #[inline]
+    fn val(self) -> f64 {
+        self.val
+    }
+
+    #[inline]
+    fn scale_f64(self, s: f64) -> Self {
+        let mut dot = [0.0; AD_DIM];
+        for k in 0..AD_DIM {
+            dot[k] = self.dot[k] * s;
+        }
+        Self {
+            val: self.val * s,
+            dot,
+        }
+    }
+
+    #[inline]
+    fn sqrt(self) -> Self {
+        let r = self.val.sqrt();
+        let factor = if r > 0.0 { 0.5 / r } else { 0.0 };
+        let mut dot = [0.0; AD_DIM];
+        for k in 0..AD_DIM {
+            dot[k] = self.dot[k] * factor;
+        }
+        Self { val: r, dot }
+    }
+
+    #[inline]
+    fn sin_cos(self) -> (Self, Self) {
+        let (s, c) = self.val.sin_cos();
+        let mut ds = [0.0; AD_DIM];
+        let mut dc = [0.0; AD_DIM];
+        for k in 0..AD_DIM {
+            ds[k] = c * self.dot[k];
+            dc[k] = -s * self.dot[k];
+        }
+        (Self { val: s, dot: ds }, Self { val: c, dot: dc })
+    }
+
+    #[inline]
+    fn atan2(self, x: Self) -> Self {
+        let val = self.val.atan2(x.val);
+        let r2 = self.val * self.val + x.val * x.val;
+        let inv_r2 = if r2 > 1e-30 { 1.0 / r2 } else { 0.0 };
+        let mut dot = [0.0; AD_DIM];
+        for k in 0..AD_DIM {
+            dot[k] = (x.val * self.dot[k] - self.val * x.dot[k]) * inv_r2;
+        }
+        Self { val, dot }
+    }
+
+    #[inline]
+    fn exp(self) -> Self {
+        let e = self.val.exp();
+        let mut dot = [0.0; AD_DIM];
+        for k in 0..AD_DIM {
+            dot[k] = e * self.dot[k];
+        }
+        Self { val: e, dot }
+    }
+
+    #[inline]
+    fn abs(self) -> Self {
+        if self.val > 0.0 {
+            self
+        } else if self.val < 0.0 {
+            -self
+        } else {
+            Self::ZERO
+        }
+    }
+
+    #[inline]
+    fn clamp_scalar(self, lo: Self, hi: Self) -> Self {
+        if self.val <= lo.val {
+            lo
+        } else if self.val >= hi.val {
+            hi
+        } else {
+            self
+        }
+    }
+
+    #[inline]
+    fn max_f64(self, other: f64) -> Self {
+        if self.val > other {
+            self
+        } else {
+            Self::from_f64(other)
+        }
+    }
+
+    #[inline]
+    fn max_nonneg(self) -> Self {
+        if self.val < 0.0 {
+            Self::ZERO
+        } else {
+            self
+        }
+    }
 }
 
-#[derive(Clone)]
-enum ProjEvent {
-    Distance {
-        ci: usize,
-        a: usize,
-        b: usize,
-        compliance: f64,
-        dlambda: f64,
-        delta_before: [f64; 3],
-    },
-    Pin {
-        ci: usize,
-        body: usize,
-        compliance: f64,
-        dlambda: f64,
-        delta_before: [f64; 3],
-    },
-    PlaneContact {
-        body: usize,
-        normal: [f64; 3],
-    },
-}
-
-#[derive(Clone)]
-struct BounceEvent {
-    body: usize,
-    normal: [f64; 3],
-    restitution: f64,
-    active_bounce: bool,
-}
-
-#[derive(Clone)]
-struct SubstepTape {
-    prev_q: Vec<[f64; 4]>,
-    pred_v: Vec<[f64; 3]>,
-    pred_w: Vec<[f64; 3]>,
-    pred_dq: Vec<[f64; 4]>,
-    pred_q_raw: Vec<[f64; 4]>,
-    proj_q: Vec<[f64; 4]>,
-    events: Vec<ProjEvent>,
-    bounces: Vec<BounceEvent>,
-}
-
-/// Evaluate exact terminal loss and reverse-mode adjoint gradient `∂L / ∂θ` across all `M = 11`
-/// continuous control variables in a single forward + single backward sweep (`O(1)` in `M`).
+/// Evaluate exact terminal loss and analytical gradient `∂L / ∂θ` across all `M = 11` continuous
+/// control variables by executing the exact [`crate::solver::step_world`] substep dynamics in
+/// vectorized forward-mode jet arithmetic (`Dual11`) — including `spawn_flicks` dormancy,
+/// `implicit_gyro_body`, all rigid-body/triangle-mesh contacts, restitution, and Coulomb friction.
 pub fn adjoint_gradients(
     spec: &WorldSpec,
     control: &AdjointControl,
@@ -521,392 +546,101 @@ pub fn adjoint_gradients(
     }
     let mut local_spec = spec.clone();
     control.apply_to(&mut local_spec, goal.body);
-    let mut state = local_spec.initial_state();
     let step_flicks = local_spec.step_flicks.max(1);
     let target_step = (goal.arrive_at.flicks().max(0) / step_flicks) as u64;
     let substeps = local_spec.substeps.max(1);
     let h = local_spec.dt_seconds() / f64::from(substeps);
-    let inv_h = 1.0 / h;
-    let inv_h2 = inv_h * inv_h;
-    let nb = state.bodies.len();
-    let total_subs = target_step as usize * substeps as usize;
-    let mut tape: Vec<SubstepTape> = Vec::with_capacity(total_subs);
 
-    // 1. Forward trajectory pass recording substep tape (identical physics to `step_world`).
-    for _ in 0..total_subs {
-        let prev_p: Vec<[f64; 3]> = state.bodies.iter().map(|b| b.pose.trans).collect();
-        let prev_q: Vec<[f64; 4]> = state.bodies.iter().map(|b| q_arr(b.pose.rot)).collect();
-        let prev_v: Vec<[f64; 3]> = state.bodies.iter().map(|b| b.twist.v).collect();
-        let prev_w: Vec<[f64; 3]> = state.bodies.iter().map(|b| b.twist.omega).collect();
+    let mut bodies: Vec<DynBody<'_, Dual11>> = local_spec
+        .bodies
+        .iter()
+        .map(DynBody::from_rigid_body)
+        .collect();
 
-        let mut pred_v = prev_v.clone();
-        let mut pred_w = prev_w.clone();
-        let mut pred_dq = vec![[1.0, 0.0, 0.0, 0.0]; nb];
-        let mut pred_q_raw = prev_q.clone();
-
-        for (idx, body) in state.bodies.iter_mut().enumerate() {
-            if !body.is_dynamic() {
-                continue;
-            }
-            let lin_damp = (-body.linear_damping.max(0.0) * h).exp();
-            let ang_damp = (-body.angular_damping.max(0.0) * h).exp();
-            body.twist.v = v_scale(
-                v_add(body.twist.v, v_scale(local_spec.gravity, h)),
-                lin_damp,
-            );
-            body.twist.omega = v_scale(body.twist.omega, ang_damp);
-            body.pose.trans = v_add(body.pose.trans, v_scale(body.twist.v, h));
-            let dq = Quat::exp(v_scale(body.twist.omega, h));
-            let q_raw = q_mul_raw(q_arr(dq), prev_q[idx]);
-            body.pose.rot = q_from(q_raw).normalized();
-            pred_v[idx] = body.twist.v;
-            pred_w[idx] = body.twist.omega;
-            pred_dq[idx] = q_arr(dq);
-            pred_q_raw[idx] = q_raw;
-        }
-
-        // XPBD constraint + static sphere-plane contact projections (2 passes matching `step_world`).
-        let mut constraint_lambdas = vec![0.0f64; local_spec.constraints.len()];
-        let mut events = Vec::new();
-        let mut first_plane_contacts: Vec<(usize, [f64; 3], f64)> = Vec::new();
-        for pass in 0..2 {
-            for (ci, constraint) in local_spec.constraints.iter().enumerate() {
-                match *constraint {
-                    Constraint::Distance {
-                        a,
-                        b,
-                        rest_length,
-                        compliance,
-                    } => {
-                        if a >= nb || b >= nb || a == b {
-                            continue;
-                        }
-                        let wa = state.bodies[a].inv_mass;
-                        let wb = state.bodies[b].inv_mass;
-                        let w_sum = wa + wb;
-                        if w_sum <= 0.0 {
-                            continue;
-                        }
-                        let delta = v_sub(state.bodies[b].pose.trans, state.bodies[a].pose.trans);
-                        let dist = v_dot(delta, delta).sqrt();
-                        if dist <= 1e-12 {
-                            continue;
-                        }
-                        let c = dist - rest_length;
-                        let alpha_tilde = compliance.max(0.0) * inv_h2;
-                        let dlambda =
-                            (-c - alpha_tilde * constraint_lambdas[ci]) / (w_sum + alpha_tilde);
-                        constraint_lambdas[ci] += dlambda;
-                        events.push(ProjEvent::Distance {
-                            ci,
-                            a,
-                            b,
-                            compliance,
-                            dlambda,
-                            delta_before: delta,
-                        });
-                        let corr = v_scale(delta, dlambda / dist);
-                        state.bodies[a].pose.trans =
-                            v_sub(state.bodies[a].pose.trans, v_scale(corr, wa));
-                        state.bodies[b].pose.trans =
-                            v_add(state.bodies[b].pose.trans, v_scale(corr, wb));
-                    }
-                    Constraint::Pin {
-                        body,
-                        anchor,
-                        distance,
-                        bilateral,
-                        compliance,
-                    } => {
-                        if body >= nb {
-                            continue;
-                        }
-                        let w = state.bodies[body].inv_mass;
-                        if w <= 0.0 {
-                            continue;
-                        }
-                        let delta = v_sub(state.bodies[body].pose.trans, anchor);
-                        let dist = v_dot(delta, delta).sqrt();
-                        if (!bilateral && dist <= distance) || dist <= 1e-12 {
-                            continue;
-                        }
-                        let c = dist - distance;
-                        let alpha_tilde = compliance.max(0.0) * inv_h2;
-                        let dlambda =
-                            (-c - alpha_tilde * constraint_lambdas[ci]) / (w + alpha_tilde);
-                        constraint_lambdas[ci] += dlambda;
-                        events.push(ProjEvent::Pin {
-                            ci,
-                            body,
-                            compliance,
-                            dlambda,
-                            delta_before: delta,
-                        });
-                        let corr = v_scale(delta, dlambda * w / dist);
-                        state.bodies[body].pose.trans = v_add(state.bodies[body].pose.trans, corr);
-                    }
-                }
-            }
-            // Static sphere-plane contacts (exact match to `step_world` single-body bounce).
-            for i in 0..nb {
-                if !state.bodies[i].is_dynamic() {
-                    continue;
-                }
-                let Collider::Sphere { radius } = state.bodies[i].collider else {
-                    continue;
-                };
-                for j in 0..nb {
-                    if i == j || state.bodies[j].is_dynamic() {
-                        continue;
-                    }
-                    let Collider::Plane { normal, offset } = state.bodies[j].collider else {
-                        continue;
-                    };
-                    let dist = v_dot(state.bodies[i].pose.trans, normal) - offset;
-                    if dist < radius {
-                        let pen = radius - dist;
-                        state.bodies[i].pose.trans =
-                            v_add(state.bodies[i].pose.trans, v_scale(normal, pen));
-                        events.push(ProjEvent::PlaneContact { body: i, normal });
-                        if pass == 0 {
-                            let e = state.bodies[i]
-                                .restitution
-                                .max(state.bodies[j].restitution)
-                                .clamp(0.0, 1.0);
-                            first_plane_contacts.push((i, normal, e));
-                        }
-                    }
-                }
-            }
-        }
-
-        let proj_q: Vec<[f64; 4]> = state.bodies.iter().map(|b| q_arr(b.pose.rot)).collect();
-        for (idx, body) in state.bodies.iter_mut().enumerate() {
-            if !body.is_dynamic() {
-                continue;
-            }
-            body.twist.v = v_scale(v_sub(body.pose.trans, prev_p[idx]), inv_h);
-            let dq = body.pose.rot * q_from(prev_q[idx]).inverse();
-            body.twist.omega = v_scale(dq.log(), inv_h);
-        }
-
-        let mut bounces = Vec::new();
-        for &(i, normal, e) in &first_plane_contacts {
-            let vn_pre = v_dot(prev_v[i], normal);
-            let vn = v_dot(state.bodies[i].twist.v, normal);
-            let active_bounce = vn_pre < -0.15;
-            let target_vn = if active_bounce { -e * vn_pre } else { 0.0 };
-            let dv_n = target_vn - vn;
-            if dv_n > 0.0 {
-                state.bodies[i].twist.v = v_add(state.bodies[i].twist.v, v_scale(normal, dv_n));
-                bounces.push(BounceEvent {
-                    body: i,
-                    normal,
-                    restitution: e,
-                    active_bounce,
-                });
-            }
-        }
-
-        tape.push(SubstepTape {
-            prev_q,
-            pred_v,
-            pred_w,
-            pred_dq,
-            pred_q_raw,
-            proj_q,
-            events,
-            bounces,
-        });
+    // Seed all M = 11 control tangents on `goal.body` and world gravity.
+    {
+        let tb = &mut bodies[goal.body];
+        tb.v = [
+            Dual11::var(control.v0[0], 0),
+            Dual11::var(control.v0[1], 1),
+            Dual11::var(control.v0[2], 2),
+        ];
+        tb.omega = [
+            Dual11::var(control.omega0[0], 3),
+            Dual11::var(control.omega0[1], 4),
+            Dual11::var(control.omega0[2], 5),
+        ];
+        tb.linear_damping = if control.linear_damping < 0.0 {
+            Dual11::ZERO
+        } else {
+            Dual11::var(control.linear_damping, 9)
+        };
+        tb.angular_damping = if control.angular_damping < 0.0 {
+            Dual11::ZERO
+        } else {
+            Dual11::var(control.angular_damping, 10)
+        };
     }
-
-    // 2. Terminal objective & seed adjoint `λ_N = ∂L / ∂x_N`.
-    let fb = &state.bodies[goal.body];
-    let final_pos = fb.pose.trans;
-    let final_rot = fb.pose.rot;
-    let final_vel = fb.twist.v;
-    let dp = v_sub(final_pos, goal.target_pos);
-    let dv = v_sub(final_vel, goal.target_vel);
-    let q_f = q_arr(final_rot);
-    let q_t = q_arr(goal.target_rot.normalized());
-    let qd = q_dot(q_f, q_t);
-    let loss = 0.5 * goal.w_pos * v_dot(dp, dp)
-        + 0.5 * goal.w_rot * (1.0 - qd * qd)
-        + 0.5 * goal.w_vel * v_dot(dv, dv);
-
-    let mut lam_p = vec![[0.0; 3]; nb];
-    let mut lam_q = vec![[0.0; 4]; nb];
-    let mut lam_v = vec![[0.0; 3]; nb];
-    let mut lam_w = vec![[0.0; 3]; nb];
-    lam_p[goal.body] = v_scale(dp, goal.w_pos);
-    let rot_scale = -goal.w_rot * qd;
-    lam_q[goal.body] = [
-        rot_scale * q_t[0],
-        rot_scale * q_t[1],
-        rot_scale * q_t[2],
-        rot_scale * q_t[3],
+    let gravity = [
+        Dual11::var(control.gravity[0], 6),
+        Dual11::var(control.gravity[1], 7),
+        Dual11::var(control.gravity[2], 8),
     ];
-    lam_v[goal.body] = v_scale(dv, goal.w_vel);
 
-    let mut d_gravity = [0.0; 3];
-    let mut d_lin_damp = 0.0;
-    let mut d_ang_damp = 0.0;
-
-    // 3. Single reverse-mode adjoint sweep `k = N-1 ..= 0`.
-    for step in tape.iter().rev() {
-        let mut lam_prev_p = vec![[0.0; 3]; nb];
-        let mut lam_prev_q = vec![[0.0; 4]; nb];
-        let mut lam_prev_v = vec![[0.0; 3]; nb];
-        let mut lam_prev_w = vec![[0.0; 3]; nb];
-
-        // Reverse Step 5: normal bounce impulses.
-        for b in step.bounces.iter().rev() {
-            let g_vn = v_dot(lam_v[b.body], b.normal);
-            lam_v[b.body] = v_sub(lam_v[b.body], v_scale(b.normal, g_vn));
-            if b.active_bounce {
-                lam_prev_v[b.body] =
-                    v_add(lam_prev_v[b.body], v_scale(b.normal, -b.restitution * g_vn));
-            }
+    let mut scratch = SubstepScratch::default();
+    for step in 0..target_step {
+        let step_time_flicks = step as i64 * local_spec.step_flicks;
+        for sub_idx in 0..substeps {
+            let t_sub_flicks = step_time_flicks
+                + ((i64::from(sub_idx) * local_spec.step_flicks) / i64::from(substeps));
+            step_substep(
+                gravity,
+                &local_spec.constraints,
+                &mut bodies,
+                h,
+                t_sub_flicks,
+                &mut scratch,
+            );
         }
-
-        // Reverse Step 4: XPBD velocity recovery `v = (p - prev_p)/h`, `w = log(q * prev_q^{-1})/h`.
-        for i in 0..nb {
-            if !local_spec.bodies[i].is_dynamic() {
-                continue;
-            }
-            let gv = v_scale(lam_v[i], inv_h);
-            lam_p[i] = v_add(lam_p[i], gv);
-            lam_prev_p[i] = v_sub(lam_prev_p[i], gv);
-
-            let gw = v_scale(lam_w[i], inv_h);
-            let q_inv = q_arr(q_from(step.prev_q[i]).inverse());
-            let dq_rec = q_mul_raw(step.proj_q[i], q_inv);
-            let g_dq = q_log_vjp(dq_rec, gw);
-            let (g_q_proj, g_q_inv) = q_mul_vjp(step.proj_q[i], q_inv, g_dq);
-            for c in 0..4 {
-                lam_q[i][c] += g_q_proj[c];
-            }
-            // `q_inv = conjugate(normalized(prev_q))`
-            let g_q_conj = [g_q_inv[0], -g_q_inv[1], -g_q_inv[2], -g_q_inv[3]];
-            let g_prev_qi = q_norm_vjp(step.prev_q[i], g_q_conj);
-            for c in 0..4 {
-                lam_prev_q[i][c] += g_prev_qi[c];
-            }
-        }
-
-        // Reverse Steps 2 & 3: XPBD constraints & contact projections in exact reverse order.
-        let mut lam_c = vec![0.0f64; local_spec.constraints.len()];
-        for ev in step.events.iter().rev() {
-            match *ev {
-                ProjEvent::PlaneContact { body, normal } => {
-                    let gn = v_dot(lam_p[body], normal);
-                    lam_p[body] = v_sub(lam_p[body], v_scale(normal, gn));
-                }
-                ProjEvent::Pin {
-                    ci,
-                    body,
-                    compliance,
-                    dlambda,
-                    delta_before,
-                } => {
-                    let w = local_spec.bodies[body].inv_mass;
-                    let s = compliance.max(0.0) * inv_h2;
-                    let k = 1.0 / (w + s);
-                    let dist2 = v_dot(delta_before, delta_before);
-                    let dist = dist2.sqrt();
-                    let u = v_scale(lam_p[body], w);
-                    let phi = dlambda / dist;
-                    let g_phi = v_dot(u, delta_before);
-                    let g_dlambda = lam_c[ci] + g_phi / dist;
-                    let g_r = -g_phi * dlambda / dist2 - k * g_dlambda;
-                    let g_delta = v_add(v_scale(u, phi), v_scale(delta_before, g_r / dist));
-                    lam_p[body] = v_add(lam_p[body], g_delta);
-                    lam_c[ci] -= k * s * g_dlambda;
-                }
-                ProjEvent::Distance {
-                    ci,
-                    a,
-                    b,
-                    compliance,
-                    dlambda,
-                    delta_before,
-                } => {
-                    let wa = local_spec.bodies[a].inv_mass;
-                    let wb = local_spec.bodies[b].inv_mass;
-                    let s = compliance.max(0.0) * inv_h2;
-                    let k = 1.0 / (wa + wb + s);
-                    let dist2 = v_dot(delta_before, delta_before);
-                    let dist = dist2.sqrt();
-                    let u = v_sub(v_scale(lam_p[b], wb), v_scale(lam_p[a], wa));
-                    let phi = dlambda / dist;
-                    let g_phi = v_dot(u, delta_before);
-                    let g_dlambda = lam_c[ci] + g_phi / dist;
-                    let g_r = -g_phi * dlambda / dist2 - k * g_dlambda;
-                    let g_delta = v_add(v_scale(u, phi), v_scale(delta_before, g_r / dist));
-                    lam_p[a] = v_sub(lam_p[a], g_delta);
-                    lam_p[b] = v_add(lam_p[b], g_delta);
-                    lam_c[ci] -= k * s * g_dlambda;
-                }
-            }
-        }
-
-        // Reverse Step 1: semi-implicit symplectic prediction on SE(3).
-        for i in 0..nb {
-            let body = &local_spec.bodies[i];
-            if !body.is_dynamic() {
-                continue;
-            }
-            let lin_damp = (-body.linear_damping.max(0.0) * h).exp();
-            let ang_damp = (-body.angular_damping.max(0.0) * h).exp();
-
-            // `q_pred = normalize(pred_dq * prev_q)`
-            let g_q_raw = q_norm_vjp(step.pred_q_raw[i], lam_q[i]);
-            let (g_dq, g_prev_q_mul) = q_mul_vjp(step.pred_dq[i], step.prev_q[i], g_q_raw);
-            for c in 0..4 {
-                lam_prev_q[i][c] += g_prev_q_mul[c];
-            }
-            let g_theta = q_exp_vjp(v_scale(step.pred_w[i], h), g_dq);
-            let g_pred_w = v_scale(g_theta, h);
-
-            // `p_pred = prev_p + pred_v * h`
-            lam_prev_p[i] = v_add(lam_prev_p[i], lam_p[i]);
-            let g_pred_v = v_scale(lam_p[i], h);
-
-            // `pred_w = prev_w * ang_damp`
-            lam_prev_w[i] = v_add(lam_prev_w[i], v_scale(g_pred_w, ang_damp));
-            if i == goal.body && body.angular_damping >= 0.0 {
-                d_ang_damp -= h * v_dot(step.pred_w[i], g_pred_w);
-            }
-
-            // `pred_v = (prev_v + gravity * h) * lin_damp`
-            lam_prev_v[i] = v_add(lam_prev_v[i], v_scale(g_pred_v, lin_damp));
-            d_gravity = v_add(d_gravity, v_scale(g_pred_v, h * lin_damp));
-            if i == goal.body && body.linear_damping >= 0.0 {
-                d_lin_damp -= h * v_dot(step.pred_v[i], g_pred_v);
-            }
-        }
-
-        lam_p = lam_prev_p;
-        lam_q = lam_prev_q;
-        lam_v = lam_prev_v;
-        lam_w = lam_prev_w;
     }
+
+    let fb = &bodies[goal.body];
+    let dp = [
+        fb.trans[0] - Dual11::from_f64(goal.target_pos[0]),
+        fb.trans[1] - Dual11::from_f64(goal.target_pos[1]),
+        fb.trans[2] - Dual11::from_f64(goal.target_pos[2]),
+    ];
+    let dv = [
+        fb.v[0] - Dual11::from_f64(goal.target_vel[0]),
+        fb.v[1] - Dual11::from_f64(goal.target_vel[1]),
+        fb.v[2] - Dual11::from_f64(goal.target_vel[2]),
+    ];
+    let qt = goal.target_rot.normalized();
+    let qd = fb.rot.w.scale_f64(qt.w)
+        + fb.rot.x.scale_f64(qt.x)
+        + fb.rot.y.scale_f64(qt.y)
+        + fb.rot.z.scale_f64(qt.z);
+    let dp2 = dp[0] * dp[0] + dp[1] * dp[1] + dp[2] * dp[2];
+    let dv2 = dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2];
+    let loss = dp2.scale_f64(0.5 * goal.w_pos)
+        + (Dual11::ONE - qd * qd).scale_f64(0.5 * goal.w_rot)
+        + dv2.scale_f64(0.5 * goal.w_vel);
 
     Some(AdjointGradients {
-        loss,
-        final_pos,
-        final_rot,
-        final_vel,
-        d_v0: lam_v[goal.body],
-        d_omega0: lam_w[goal.body],
-        d_gravity,
-        d_linear_damping: d_lin_damp,
-        d_angular_damping: d_ang_damp,
+        loss: loss.val,
+        final_pos: [fb.trans[0].val, fb.trans[1].val, fb.trans[2].val],
+        final_rot: fb.rot.to_quat(),
+        final_vel: [fb.v[0].val, fb.v[1].val, fb.v[2].val],
+        d_v0: [loss.dot[0], loss.dot[1], loss.dot[2]],
+        d_omega0: [loss.dot[3], loss.dot[4], loss.dot[5]],
+        d_gravity: [loss.dot[6], loss.dot[7], loss.dot[8]],
+        d_linear_damping: loss.dot[9],
+        d_angular_damping: loss.dot[10],
     })
 }
 
 /// Optimize multi-variable XPBD controls (`v0` + `omega0`, optionally with gravity/drag) using
-/// Barzilai–Borwein / backtracking gradient descent driven by `O(1)` reverse-mode [`adjoint_gradients`].
+/// backtracking gradient descent driven by [`adjoint_gradients`].
 pub fn solve_adjoint_control(
     spec: &WorldSpec,
     goal: &AdjointGoal,
@@ -976,6 +710,22 @@ mod tests {
     use super::*;
     use crate::world::{Constraint, RigidBody, WorldSpec};
     use proptest::prelude::*;
+
+    fn v_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+        [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    }
+
+    fn v_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    }
+
+    fn q_arr(q: Quat) -> [f64; 4] {
+        [q.w, q.x, q.y, q.z]
+    }
+
+    fn q_dot(a: [f64; 4], b: [f64; 4]) -> f64 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+    }
 
     fn eval_loss_via_step_world(
         spec: &WorldSpec,
@@ -1164,12 +914,206 @@ mod tests {
             assert_grad_close(&format!("dist_v0[{k}]"), adj.d_v0[k], fd);
         }
 
-        // Solve simultaneous 6-DOF position + rotation goal via O(1) reverse-mode adjoint optimizer.
+        // Solve simultaneous 6-DOF position + rotation goal via unified differentiable gradients.
         let sol = solve_adjoint_control(&spec, &goal, false, false, 60, 1e-6).unwrap();
         assert!(
             sol.loss < 1e-4,
             "adjoint 6-DOF controller did not converge: loss={:.3e}",
             sol.loss
         );
+    }
+
+    #[test]
+    fn adjoint_gradients_match_fd_on_spinning_non_isotropic_box_with_spawn_flicks_and_floor_contact(
+    ) {
+        let step_flicks = Time::from_seconds(1.0 / 60.0).unwrap().flicks();
+        let spawn_flicks = step_flicks * 6; // dormant for first 0.1s
+
+        let mut bx =
+            RigidBody::dynamic_box([0.0, -1.15, 0.0], [0.8, 0.5, -0.4], [0.2, 0.5, 0.9], 2.4);
+        bx.pose.rot = Quat::exp([0.35, -0.5, 0.25]);
+        bx.twist.omega = [4.0, -3.0, 2.5];
+        bx.restitution = 0.55;
+        bx.friction = 0.45;
+        bx.linear_damping = 0.2;
+        bx.angular_damping = 0.15;
+        bx.spawn_flicks = spawn_flicks;
+
+        let mut floor = RigidBody::static_plane([0.0, -1.0, 0.0], 0.0);
+        floor.restitution = 0.5;
+        floor.friction = 0.4;
+
+        let spec = WorldSpec {
+            gravity: [0.3, 9.81, -0.2],
+            substeps: 4,
+            step_flicks,
+            bodies: vec![bx, floor],
+            constraints: Vec::new(),
+            particles: None,
+        };
+        let ctrl = AdjointControl::from_world(&spec, 0).unwrap();
+        let goal = AdjointGoal {
+            body: 0,
+            arrive_at: Time::from_flicks(step_flicks * 30), // 0.5s: spans dormancy + gyro flight + floor bounce + friction
+            target_pos: [0.4, -0.6, -0.3],
+            target_rot: Quat::exp([-0.2, 0.8, -0.4]),
+            target_vel: [0.2, -1.5, 0.1],
+            w_pos: 1.2,
+            w_rot: 2.0,
+            w_vel: 0.5,
+        };
+
+        // Confirm the box genuinely remained dormant before `spawn_flicks` and genuinely collided
+        // with the floor during the trajectory (so the test exercises all unified dynamics).
+        let mut check_state = spec.initial_state();
+        let mut hit_floor = false;
+        let mut prev_vy = check_state.bodies[0].twist.v[1];
+        for tick in 0..30 {
+            step_world(&spec, &mut check_state);
+            if tick < 6 {
+                assert!(
+                    (check_state.bodies[0].pose.trans[1] - (-1.15)).abs() < 1e-12,
+                    "box moved before spawn_flicks at tick {tick}"
+                );
+            }
+            let vy = check_state.bodies[0].twist.v[1];
+            if tick >= 6 && prev_vy > 0.5 && vy < prev_vy - 0.5 {
+                hit_floor = true;
+            }
+            prev_vy = vy;
+        }
+        assert!(
+            hit_floor,
+            "spinning box must impact floor during rollout to exercise contact+friction gradients"
+        );
+
+        let adj = adjoint_gradients(&spec, &ctrl, &goal).expect("adjoint");
+        let ref_loss = eval_loss_via_step_world(&spec, &ctrl, &goal);
+        assert!(
+            (adj.loss - ref_loss).abs() < 1e-12,
+            "forward rollout loss must match step_world identically: adj={} ref={}",
+            adj.loss,
+            ref_loss
+        );
+
+        let eps = 1e-6;
+        for k in 0..3 {
+            let mut cp = ctrl;
+            let mut cm = ctrl;
+            cp.v0[k] += eps;
+            cm.v0[k] -= eps;
+            let fd = (eval_loss_via_step_world(&spec, &cp, &goal)
+                - eval_loss_via_step_world(&spec, &cm, &goal))
+                / (2.0 * eps);
+            assert_grad_close(&format!("box_v0[{k}]"), adj.d_v0[k], fd);
+
+            let mut cp = ctrl;
+            let mut cm = ctrl;
+            cp.omega0[k] += eps;
+            cm.omega0[k] -= eps;
+            let fd = (eval_loss_via_step_world(&spec, &cp, &goal)
+                - eval_loss_via_step_world(&spec, &cm, &goal))
+                / (2.0 * eps);
+            assert_grad_close(&format!("box_omega0[{k}]"), adj.d_omega0[k], fd);
+
+            let mut cp = ctrl;
+            let mut cm = ctrl;
+            cp.gravity[k] += eps;
+            cm.gravity[k] -= eps;
+            let fd = (eval_loss_via_step_world(&spec, &cp, &goal)
+                - eval_loss_via_step_world(&spec, &cm, &goal))
+                / (2.0 * eps);
+            assert_grad_close(&format!("box_gravity[{k}]"), adj.d_gravity[k], fd);
+        }
+
+        let mut cp = ctrl;
+        let mut cm = ctrl;
+        cp.linear_damping += eps;
+        cm.linear_damping -= eps;
+        let fd_lin = (eval_loss_via_step_world(&spec, &cp, &goal)
+            - eval_loss_via_step_world(&spec, &cm, &goal))
+            / (2.0 * eps);
+        assert_grad_close("box_linear_damping", adj.d_linear_damping, fd_lin);
+
+        let mut cp = ctrl;
+        let mut cm = ctrl;
+        cp.angular_damping += eps;
+        cm.angular_damping -= eps;
+        let fd_ang = (eval_loss_via_step_world(&spec, &cp, &goal)
+            - eval_loss_via_step_world(&spec, &cm, &goal))
+            / (2.0 * eps);
+        assert_grad_close("box_angular_damping", adj.d_angular_damping, fd_ang);
+    }
+
+    #[test]
+    fn adjoint_gradients_match_fd_on_sphere_triangle_mesh_bounce() {
+        // Sloped V-trough mesh: sphere drops onto sloped wall, bounces with friction.
+        let tris = vec![
+            [[-2.0, -0.6, -2.0], [0.0, 0.4, -2.0], [0.0, 0.4, 2.0]],
+            [[-2.0, -0.6, -2.0], [0.0, 0.4, 2.0], [-2.0, -0.6, 2.0]],
+            [[0.0, 0.4, -2.0], [2.0, -0.6, -2.0], [2.0, -0.6, 2.0]],
+            [[0.0, 0.4, -2.0], [2.0, -0.6, 2.0], [0.0, 0.4, 2.0]],
+        ];
+        let ramp = RigidBody::static_mesh(tris, 0.6, 0.35);
+        let mut ball = RigidBody::dynamic_sphere([-0.7, -0.6, 0.1], [0.4, 0.2, -0.1], 0.15, 1.2);
+        ball.restitution = 0.6;
+        ball.friction = 0.35;
+        ball.linear_damping = 0.1;
+        ball.angular_damping = 0.1;
+        ball.twist.omega = [1.0, -0.5, 2.0];
+
+        let step_flicks = Time::from_seconds(1.0 / 60.0).unwrap().flicks();
+        let spec = WorldSpec {
+            gravity: [0.0, 9.81, 0.0],
+            substeps: 4,
+            step_flicks,
+            bodies: vec![ball, ramp],
+            constraints: Vec::new(),
+            particles: None,
+        };
+        let ctrl = AdjointControl::from_world(&spec, 0).unwrap();
+        let goal = AdjointGoal {
+            body: 0,
+            arrive_at: Time::from_flicks(step_flicks * 24),
+            target_pos: [0.2, 0.0, 0.0],
+            target_rot: Quat::exp([0.3, -0.2, 0.5]),
+            target_vel: [0.5, -0.5, 0.0],
+            w_pos: 1.0,
+            w_rot: 1.5,
+            w_vel: 0.4,
+        };
+        let adj = adjoint_gradients(&spec, &ctrl, &goal).expect("adjoint");
+        let ref_loss = eval_loss_via_step_world(&spec, &ctrl, &goal);
+        assert!((adj.loss - ref_loss).abs() < 1e-12);
+
+        let eps = 1e-6;
+        for k in 0..3 {
+            let mut cp = ctrl;
+            let mut cm = ctrl;
+            cp.v0[k] += eps;
+            cm.v0[k] -= eps;
+            let fd = (eval_loss_via_step_world(&spec, &cp, &goal)
+                - eval_loss_via_step_world(&spec, &cm, &goal))
+                / (2.0 * eps);
+            assert_grad_close(&format!("mesh_v0[{k}]"), adj.d_v0[k], fd);
+
+            let mut cp = ctrl;
+            let mut cm = ctrl;
+            cp.omega0[k] += eps;
+            cm.omega0[k] -= eps;
+            let fd = (eval_loss_via_step_world(&spec, &cp, &goal)
+                - eval_loss_via_step_world(&spec, &cm, &goal))
+                / (2.0 * eps);
+            assert_grad_close(&format!("mesh_omega0[{k}]"), adj.d_omega0[k], fd);
+
+            let mut cp = ctrl;
+            let mut cm = ctrl;
+            cp.gravity[k] += eps;
+            cm.gravity[k] -= eps;
+            let fd = (eval_loss_via_step_world(&spec, &cp, &goal)
+                - eval_loss_via_step_world(&spec, &cm, &goal))
+                / (2.0 * eps);
+            assert_grad_close(&format!("mesh_gravity[{k}]"), adj.d_gravity[k], fd);
+        }
     }
 }

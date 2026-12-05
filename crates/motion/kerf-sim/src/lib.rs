@@ -3,8 +3,8 @@
 //! Combines:
 //! - [`world`]: 3D rigid bodies on $SE(3)$ ([`kerf_geom::lie::Se3`]), colliders, XPBD variational
 //!   constraints, and physics-driven particle fields.
-//! - [`solver`]: `flicks`-quantized fixed-step Symplectic + XPBD solver with exact $SE(3)$
-//!   geodesic sub-step interpolation.
+//! - [`solver`]: `flicks`-quantized fixed-step Symplectic + XPBD solver with decoupled
+//!   $SO(3) \times \mathbb{R}^3$ center-of-mass sub-step interpolation.
 //! - [`cache`]: [`WorldTimeline`] temporal checkpoint cache with causal invalidation, guaranteeing
 //!   bit-identical random-access seeking vs sequential stepping.
 //! - [`director`]: inverse goal-constraint shooting solver and smooth $SE(3)$ tracking-camera
@@ -24,6 +24,6 @@ pub use director::{
 };
 pub use solver::{interpolate_state, step_world};
 pub use world::{
-    Collider, Constraint, ParticleFieldSpec, RigidBody, SimParticle, WorldSpec, WorldState,
-    DEFAULT_STEP_FLICKS, MAX_SIM_PARTICLES,
+    Collider, Constraint, ParticleFieldSpec, RigidBody, SimParticle, TriangleMeshCollider,
+    WorldSpec, WorldState, DEFAULT_STEP_FLICKS, MAX_SIM_PARTICLES,
 };

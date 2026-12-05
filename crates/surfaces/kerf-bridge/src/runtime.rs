@@ -805,7 +805,6 @@ impl Worker {
         expected_revision: u64,
     ) -> Option<Answer> {
         use crate::event::{TrackCameraEvent, TrackCameraStatus};
-        use kerf_engine::analysis::camera_track::CameraTrackRegime;
 
         crate::viewer::three_d::emit_track_camera_running(&self.tx);
         let catalog = self.shared.catalog.refresh_or_current();
@@ -846,23 +845,7 @@ impl Worker {
             req,
         ) {
             Ok(plan) => {
-                let regime_str = match plan.regime {
-                    CameraTrackRegime::Static => "static",
-                    CameraTrackRegime::PureRotation => "pure_rotation",
-                    CameraTrackRegime::ParallaxSe3 => "parallax_se3",
-                };
-                let then = Event::TrackCamera(TrackCameraEvent {
-                    status: TrackCameraStatus::Ready,
-                    camera_clip: Some(plan.camera_clip),
-                    regime: Some(regime_str.to_owned()),
-                    fov_deg: Some((plan.fov_deg * 100.0).round() / 100.0),
-                    keyframes: Some(plan.keyframes),
-                    mean_reproj_px: Some((plan.mean_reproj_px * 1000.0).round() / 1000.0),
-                    shots: Some(plan.shots),
-                    cuts_detected: Some(plan.cuts_detected),
-                    elapsed_ms: Some((plan.elapsed_ms * 10.0).round() / 10.0),
-                    message: None,
-                });
+                let then = Event::TrackCamera(plan.to_ready_event());
                 let result = active_client.apply_script_request(
                     "ui",
                     operation,

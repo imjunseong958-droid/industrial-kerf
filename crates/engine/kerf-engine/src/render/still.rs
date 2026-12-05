@@ -937,16 +937,30 @@ fn project_zero_decode_for_3d(project: &Project, seq_id: &str) -> Project {
     clone
 }
 
-/// Build a clean-background projection of `project` by stripping `gen=mesh` clips on `seq_id`
-/// so `"bg"` (`Pass::Picture`) renders untouched original footage without 3D proxies drawn on top.
+/// Whether `clip` is a background environment shell mesh (`gen=mesh` whose id is `"bg_shell"` or
+/// starts with `"bg_shell"`).
+fn is_bg_shell_clip(clip: &kerf_model::Clip) -> bool {
+    matches!(&clip.content, kerf_model::Content::Generator { fx, .. } if fx == "mesh")
+        && (clip.id.as_str() == "bg_shell" || clip.id.as_str().starts_with("bg_shell"))
+}
+
+/// Build a clean-background projection of `project` by stripping foreground `gen=mesh` clips on
+/// `seq_id` (while retaining `bg_shell*` environment shells) so `"bg"` (`Pass::Picture`) renders
+/// untouched original footage or environment geometry without foreground 3D proxies drawn on top.
 fn project_clean_bg_without_3d(project: &Project, seq_id: &str) -> Option<Project> {
     let seq = project.sequences.iter().find(|s| s.id.as_str() == seq_id)?;
-    let has_bg_layer = seq.tracks.iter().any(|t| {
-        t.clips.iter().any(|c| match &c.content {
-            kerf_model::Content::Media { .. } => true,
-            kerf_model::Content::Generator { fx, .. } => fx != "mesh" && fx != "camera",
-            _ => false,
-        })
+    let has_bg_layer = seq.tracks.iter().filter(|t| t.enabled).any(|t| {
+        t.clips
+            .iter()
+            .filter(|c| c.enabled)
+            .any(|c| match &c.content {
+                kerf_model::Content::Media { .. } => true,
+                kerf_model::Content::Generator { fx, .. } => {
+                    is_bg_shell_clip(c)
+                        || !matches!(fx.as_str(), "mesh" | "camera" | "light" | "null" | "signal")
+                }
+                _ => false,
+            })
     });
     if !has_bg_layer {
         return None;
@@ -955,7 +969,8 @@ fn project_clean_bg_without_3d(project: &Project, seq_id: &str) -> Option<Projec
     if let Some(s) = clone.sequences.iter_mut().find(|s| s.id.as_str() == seq_id) {
         for track in &mut s.tracks {
             track.clips.retain(|c| {
-                !matches!(&c.content, kerf_model::Content::Generator { fx, .. } if fx == "mesh")
+                is_bg_shell_clip(c)
+                    || !matches!(&c.content, kerf_model::Content::Generator { fx, .. } if fx == "mesh")
             });
         }
     }
@@ -978,6 +993,18 @@ pub fn write_multipass_bundle_with_catalog(
     project: &Project,
     catalog: &Catalog,
     spec: &MultipassBundleSpec<'_>,
+    out_path: &Path,
+) -> Result<KpbReport> {
+    write_multipass_bundle_from_with_catalog(project, catalog, spec, Time::ZERO, out_path)
+}
+
+/// Internal range-aware entry point for [`write_multipass_bundle_with_catalog`], starting frame
+/// sampling at `start_at` when `spec.still_at` is `None`.
+pub(crate) fn write_multipass_bundle_from_with_catalog(
+    project: &Project,
+    catalog: &Catalog,
+    spec: &MultipassBundleSpec<'_>,
+    start_at: Time,
     out_path: &Path,
 ) -> Result<KpbReport> {
     use kerf_compose::{Pass, PassOutput};
@@ -1093,6 +1120,7 @@ pub fn write_multipass_bundle_with_catalog(
         .as_ref()
         .map(|_| Vec::with_capacity(count * dw * dh * 3));
 
+    let start_secs = start_at.seconds().max(0.0);
     let dur_secs = seq.duration().seconds().max(0.0);
     let seq_frame = 1.0 / seq.rate.fps().max(1.0);
     let max_at = (dur_secs - seq_frame).max(0.0);
@@ -1100,7 +1128,8 @@ pub fn write_multipass_bundle_with_catalog(
     for idx in 0..count {
         let at = match spec.still_at {
             Some(t) => t,
-            None => Time::from_seconds((idx as f64 * step_secs).min(max_at)).unwrap_or(Time::ZERO),
+            None => Time::from_seconds((start_secs + idx as f64 * step_secs).min(max_at))
+                .unwrap_or(start_at),
         };
         let frames = Compositor::draw_passes_as(&comp_refs, &outputs, at, scale);
         for ((fr, &(_, pass)), (out_fmt, dst)) in frames
@@ -1178,7 +1207,7 @@ pub fn write_multipass_bundle_with_catalog(
                                         Some(kerf_model::Value::Enum(k)) | Some(kerf_model::Value::Text(k))
                                             if k == "room"
                                     )
-                                    && c.id.as_str() != "bg_shell"
+                                    && !is_bg_shell_clip(c)
                                     && c.id.as_str() != "room"
                         )
                     })
@@ -1527,6 +1556,79 @@ mod tests {
         );
         // Synthetic mesh-only project without media yields None for clean BG projection.
         assert!(project_clean_bg_without_3d(&project, "s1").is_none());
+    }
+
+    #[test]
+    fn clean_bg_without_3d_retains_bg_shell_and_rejects_light_only_foreground_scene() {
+        // Pure 3D World project with `bg_shell` (+ prefixed `bg_shell_sky`) + `fg_0` + `light`:
+        // must detect a real background layer, retain `bg_shell*` and `light`, and strip `fg_0`.
+        let world_doc = concat!(
+            "kerf 1\n",
+            "project name=\"pure_world\"\n",
+            "sequence s1 rate=16 size=320x192\n",
+            "  track V1 video\n",
+            "    clip bg_shell gen=mesh@1 at=0f dur=8f\n",
+            "      set kind=room height=4.0 z=2.0\n",
+            "  track V1b video\n",
+            "    clip bg_shell_ext gen=mesh@1 at=0f dur=8f\n",
+            "      set kind=box height=2.0 z=6.0\n",
+            "  track V2 video\n",
+            "    clip fg_0 gen=mesh@1 at=0f dur=8f\n",
+            "      set kind=box height=0.6 z=2.0\n",
+            "  track V_light video\n",
+            "    clip key_light gen=light@1 at=0f dur=8f\n",
+            "      set intensity=1.2\n",
+        );
+        let world_proj = kerf_lang::parse_document(world_doc, Catalog::builtin())
+            .expect("valid pure world doc")
+            .project;
+        let clean = project_clean_bg_without_3d(&world_proj, "s1")
+            .expect("pure world project with bg_shell must have a clean background layer");
+        let kept_ids: Vec<&str> = clean.sequences[0]
+            .tracks
+            .iter()
+            .flat_map(|t| &t.clips)
+            .map(|c| c.id.as_str())
+            .collect();
+        assert!(
+            kept_ids.contains(&"bg_shell") && kept_ids.contains(&"bg_shell_ext"),
+            "bg_shell* clips must be retained in clean background: {kept_ids:?}"
+        );
+        assert!(
+            kept_ids.contains(&"key_light"),
+            "light clip must be retained to illuminate bg_shell: {kept_ids:?}"
+        );
+        assert!(
+            !kept_ids.contains(&"fg_0"),
+            "foreground mesh fg_0 must be stripped from clean background: {kept_ids:?}"
+        );
+
+        // Foreground-mesh + light + camera + null + signal ONLY (no media, no bg_shell, no
+        // visual generator) must return None instead of rendering a fake black background.
+        let no_bg_doc = concat!(
+            "kerf 1\n",
+            "project name=\"light_only_fg\"\n",
+            "sequence s1 rate=16 size=320x192\n",
+            "  track V1 video\n",
+            "    clip fg_0 gen=mesh@1 at=0f dur=8f\n",
+            "      set kind=box height=0.6 z=2.0\n",
+            "  track V_light video\n",
+            "    clip key_light gen=light@1 at=0f dur=8f\n",
+            "      set intensity=1.0\n",
+            "  track V_cam video\n",
+            "    clip cam1 gen=camera@1 at=0f dur=8f\n",
+            "  track V_null video\n",
+            "    clip rig1 gen=null@1 at=0f dur=8f\n",
+            "  track V_sig video\n",
+            "    clip sig1 gen=signal@1 at=0f dur=8f\n",
+        );
+        let no_bg_proj = kerf_lang::parse_document(no_bg_doc, Catalog::builtin())
+            .expect("valid light-only fg doc")
+            .project;
+        assert!(
+            project_clean_bg_without_3d(&no_bg_proj, "s1").is_none(),
+            "light/camera/null/signal + foreground mesh only must return None (no fake black bg)"
+        );
     }
 
     #[test]

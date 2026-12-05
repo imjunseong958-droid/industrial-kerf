@@ -69,7 +69,7 @@ SPEC = {
         "coarse_tail": 1.0,
         "multipass_fusion": 0.15,
         "cfg_min_sigma": 0.0,
-        "bg_preserve": False,
+        "bg_preserve": "auto",
         "rg_handoff": True,
         "auto_lighting": True,
         "halo_px": 12,
@@ -1898,6 +1898,32 @@ def _flag(more, name, default=False):
         return val
     if isinstance(val, str):
         return val.strip().lower() in ("1", "true", "yes", "on")
+    return bool(val)
+
+
+def _parse_bg_preserve_mode(more):
+    """Parse `more["bg_preserve"]` into an explicit tri-state: `"auto"` | `True` | `False`.
+
+    - `"auto"` (default in `SPEC["more"]["bg_preserve"]`, also used when omitted or `None`):
+      auto-activates background preservation when an explicit clean-plate `bg` (`guides["bg"]`
+      or KPB `"bg"`) AND `ids` are present, without promoting a composited KPB `"picture"` pass.
+    - `True` (`True`, `"true"`, `"1"`, `"yes"`, `"on"`): activates background preservation and
+      allows falling back to KPB `"picture"` when no explicit clean-plate `"bg"` is supplied.
+    - `False` (`False`, `"false"`, `"0"`, `"no"`, `"off"`): disables both KPB `"picture"`
+      fallback and background preservation even when `"bg"` + `"ids"` are present.
+    """
+    val = more.get("bg_preserve")
+    if val is None:
+        return "auto"
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("", "auto"):
+            return "auto"
+        if s in ("1", "true", "yes", "on"):
+            return True
+        return False
     return bool(val)
 
 
@@ -3761,24 +3787,34 @@ def generate(request, out, report, stopped):
         if guides.get("ids")
         else bundle_passes.get("ids")
     )
+    auto_lighting = _flag(more, "auto_lighting", True)
+    bg_mode = _parse_bg_preserve_mode(more)
     bg_path = guides.get("bg")
-    bg_frames = (
-        read_frames(bg_path, width, height, count)
-        if bg_path
-        else (bundle_passes.get("bg") or (bundle_passes.get("picture") if _flag(more, "bg_preserve", False) else None))
+    need_bg_frames = (bg_mode is not False) or auto_lighting
+    explicit_bg_frames = (
+        (read_frames(bg_path, width, height, count) if bg_path else bundle_passes.get("bg"))
+        if need_bg_frames
+        else None
     )
+    if explicit_bg_frames:
+        bg_frames = explicit_bg_frames
+    elif bg_mode is True:
+        # Only explicit `bg_preserve=True` promotes composited KPB `"picture"` as a background
+        # plate; `"auto"` (omitted) and `False` never silently lock `"picture"`.
+        bg_frames = bundle_passes.get("picture") or None
+    else:
+        bg_frames = None
     orig_mask_frames = (
         read_frames(guides["mask"], width, height, count)
         if guides.get("mask")
         else bundle_passes.get("mask")
     )
     use_bg_preserve = (
-        bg_frames is not None
+        bg_mode is not False
+        and bg_frames is not None
         and ids_frames is not None
-        and _flag(more, "bg_preserve", True)
     )
     rg_handoff = _flag(more, "rg_handoff", True)
-    auto_lighting = _flag(more, "auto_lighting", True)
     halo_px = int(number(more, "halo_px", 12))
     shadow_px = int(number(more, "shadow_px", 14))
 
@@ -3999,6 +4035,7 @@ def generate(request, out, report, stopped):
                 report=report,
                 stopped=stopped,
             )
+            stats["bg_preserve"] = use_bg_preserve
             if lighting is not None:
                 stats["lighting"] = lighting
             _last_stats = stats

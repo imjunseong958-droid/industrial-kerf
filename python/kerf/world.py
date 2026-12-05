@@ -19,10 +19,13 @@ Core guarantees:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
@@ -75,8 +78,90 @@ except ImportError:  # pragma: no cover
     Image = None  # type: ignore[assignment]
 
 from .glb import Material, Scene3D, _encode_png_rgb
-from .project import Project, _find_kerf_bin
+from .project import Project, _find_kerf_bin, _strip_comment_quote_aware
 from .vision import _load_rgb, _resample_f32_bilinear, euclidean_distance_transform
+
+
+def _fmt_compact_float(v: float, decimals: int = 5) -> str:
+    """Format a finite float compactly with no `-0` or trailing zeros."""
+    fv = float(v)
+    if not math.isfinite(fv):
+        raise ValueError(f"non-finite float value: {v!r}")
+    rv = round(fv, decimals)
+    if abs(rv) < 0.5 * (10.0 ** (-decimals)):
+        return "0"
+    if abs(rv - round(rv)) < 1e-9:
+        return str(int(round(rv)))
+    return f"{rv:.{decimals}f}".rstrip("0").rstrip(".")
+
+
+def _parse_sh_coeffs_text(text: str) -> list[float] | None:
+    """Parse 27 comma/whitespace-separated finite Order-2 SH coefficients `[r0..r8, g0..g8, b0..b8]`."""
+    parts = [tok for tok in re.split(r"[,\s]+", text.strip()) if tok]
+    if len(parts) != 27:
+        return None
+    out: list[float] = []
+    for tok in parts:
+        try:
+            fv = float(tok)
+        except ValueError:
+            return None
+        if not math.isfinite(fv):
+            return None
+        out.append(fv)
+    return out
+
+
+def _normalize_sh_coeffs(raw: Any) -> list[float] | None:
+    """Normalize a 27-float list, 3x9 RGB matrix, or comma-separated string into 27 finite floats."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        return _parse_sh_coeffs_text(raw)
+    if isinstance(raw, (list, tuple)):
+        if len(raw) == 3 and all(isinstance(row, (list, tuple)) and len(row) == 9 for row in raw):
+            flat = [float(v) for row in raw for v in row]
+        elif len(raw) == 27:
+            flat = [float(v) for v in raw]
+        else:
+            return None
+        return flat if all(math.isfinite(v) for v in flat) else None
+    return None
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write `data` to `path` via a sibling temp file + `os.replace` so readers never see partial files."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _hash_ndarray(hasher: Any, tag: bytes, arr: Any, dtype_str: str) -> None:
+    """Feed a numpy array into `hasher` with zero copy when already contiguous in canonical dtype."""
+    if arr is None:
+        hasher.update(tag)
+        hasher.update(b"\x00")
+        return
+    dt = np.dtype(dtype_str)
+    if isinstance(arr, np.ndarray) and arr.dtype == dt and arr.flags.c_contiguous:
+        a = arr
+    else:
+        a = np.ascontiguousarray(arr, dtype=dt)
+    hasher.update(tag)
+    hasher.update(b"\x01")
+    hasher.update(struct.pack("<I", a.ndim))
+    for dim in a.shape:
+        hasher.update(struct.pack("<Q", int(dim)))
+    hasher.update(memoryview(a).cast("B"))
 
 KERF_RESTING_FOV_DEG: float = 40.0
 KERF_REST_DIST: float = 0.5 / math.tan(math.radians(KERF_RESTING_FOV_DEG) * 0.5)
@@ -501,16 +586,22 @@ class CameraKey:
         return {"t": round(float(self.t), 5), **{k: round(v, 6) for k, v in self.to_rust_dict().items()}}
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> CameraKey:
+    def from_dict(cls, d: dict[str, Any], *, default_fov: float = KERF_RESTING_FOV_DEG) -> CameraKey:
+        raw_t = d.get("t")
+        if raw_t is None:
+            raw_t = d.get("at_secs")
+        if raw_t is None:
+            raw_t = d.get("atSecs")
+        raw_fov = d.get("fov")
         return cls(
-            t=float(d.get("t", d.get("at_secs", 0.0))),
+            t=float(0.0 if raw_t is None else raw_t),
             x=float(d.get("x", 0.0)),
             y=float(d.get("y", 0.0)),
             z=float(d.get("z", 0.0)),
             pan=float(d.get("pan", 0.0)),
             tilt=float(d.get("tilt", 0.0)),
             roll=float(d.get("roll", 0.0)),
-            fov=float(d.get("fov", KERF_RESTING_FOV_DEG)),
+            fov=float(default_fov if raw_fov is None else raw_fov),
         )
 
 
@@ -546,9 +637,58 @@ class WorldCamera:
         return self._delta_applied
 
     @classmethod
-    def from_track_camera(cls, track_report: dict[str, Any], *, aspect: float = 16.0 / 9.0) -> WorldCamera:
-        raw_keys = track_report.get("keyframes") or track_report.get("keys") or []
-        keys = [CameraKey.from_dict(k) for k in raw_keys] or [CameraKey()]
+    def from_track_camera(
+        cls,
+        track_report: dict[str, Any],
+        *,
+        shot_index: int | None = 0,
+        aspect: float = 16.0 / 9.0,
+    ) -> WorldCamera:
+        """Build a `WorldCamera` from any Kerf camera-tracking report schema:
+        - MCP `look(trackCamera)` envelope (`{"trackCamera": {"shots": [{"keyframes": [{"atSecs": ...}]}]}}`),
+        - Rust `CameraTrackResult` (`kerf world track`: `shots[].keyframes[].at_secs` / `keyframes[].at_secs`),
+        - Flat/legacy `{"keyframes": [{"at_secs" | "atSecs" | "t": ...}]}` or `{"keys": [...]}`.
+        Pass `shot_index=None` to use the top-level combined `keyframes` list across all shots.
+        """
+        if not isinstance(track_report, dict):
+            raise TypeError(f"track_report must be a dict, got {type(track_report).__name__}")
+        payload: dict[str, Any] = track_report
+        for env_key in ("trackCamera", "track_camera"):
+            inner = track_report.get(env_key)
+            if isinstance(inner, dict):
+                payload = inner
+                break
+
+        def _fov_from(d: dict[str, Any]) -> float | None:
+            for fk in ("fov_deg", "fovDeg", "fov"):
+                val = d.get(fk)
+                if val is not None:
+                    fv = float(val)
+                    if math.isfinite(fv) and fv > 0.0:
+                        return fv
+            return None
+
+        default_fov = _fov_from(payload) or KERF_RESTING_FOV_DEG
+        raw_keys: list[dict[str, Any]] = []
+        shots = payload.get("shots")
+        if isinstance(shots, list) and shots and shot_index is not None:
+            idx = int(shot_index)
+            if not (-len(shots) <= idx < len(shots)):
+                raise IndexError(f"shot_index {idx} out of range for {len(shots)} shot(s)")
+            shot = shots[idx]
+            if isinstance(shot, dict):
+                shot_fov = _fov_from(shot)
+                if shot_fov is not None:
+                    default_fov = shot_fov
+                raw_keys = list(shot.get("keyframes") or shot.get("keys") or [])
+            if not raw_keys and idx == 0:
+                raw_keys = list(payload.get("keyframes") or payload.get("keys") or [])
+        else:
+            raw_keys = list(payload.get("keyframes") or payload.get("keys") or [])
+
+        keys = [CameraKey.from_dict(k, default_fov=default_fov) for k in raw_keys if isinstance(k, dict)]
+        if not keys:
+            keys = [CameraKey(fov=default_fov)]
         return cls(keys, aspect=aspect, geodesic=True)
 
     def at(self, t: float) -> CameraKey:
@@ -707,6 +847,8 @@ class HandleRef:
         return self._obj.handles[self._index]
 
     def _apply_delta(self, delta: SE3, at: float | None = None) -> HandleRef:
+        existing = self._obj._handle_deltas.get(self._index)
+        was_animated = bool(existing) and self._obj._is_handle_track_animated(existing)
         track = self._obj._handle_deltas.setdefault(self._index, [])
         if at is None:
             if not track:
@@ -725,7 +867,10 @@ class HandleRef:
                 cur = WorldObject._eval_track(track, tf) if track else SE3.identity()
                 track.append((tf, _compose_direct(delta, cur)))
                 track.sort(key=lambda item: item[0])
-        self._obj._glb_dirty = True
+        now_animated = self._obj._is_handle_track_animated(self._obj._handle_deltas[self._index])
+        # Static single-keyframe edits at t=0 compile to declarative `handles="..."` with zero .glb rebuild.
+        if was_animated or now_animated:
+            self._obj._glb_dirty = True
         return self
 
     def rotate_deg(
@@ -749,6 +894,8 @@ class HandleRef:
         return self._apply_delta(SE3.from_translation(dx, dy, dz), at=at)
 
     def set_se3(self, se3: SE3, *, at: float | None = None) -> HandleRef:
+        existing = self._obj._handle_deltas.get(self._index)
+        was_animated = bool(existing) and self._obj._is_handle_track_animated(existing)
         if at is None:
             self._obj._handle_deltas[self._index] = [(0.0, se3)]
         else:
@@ -760,12 +907,15 @@ class HandleRef:
             track.append((tf, se3))
             track.sort(key=lambda item: item[0])
             self._obj._handle_deltas[self._index] = track
-        self._obj._glb_dirty = True
+        now_animated = self._obj._is_handle_track_animated(self._obj._handle_deltas[self._index])
+        if was_animated or now_animated:
+            self._obj._glb_dirty = True
         return self
 
     def reset(self) -> HandleRef:
-        self._obj._handle_deltas.pop(self._index, None)
-        self._obj._glb_dirty = True
+        prev = self._obj._handle_deltas.pop(self._index, None)
+        if prev and self._obj._is_handle_track_animated(prev):
+            self._obj._glb_dirty = True
         return self
 
 
@@ -774,16 +924,17 @@ class WorldLight:
     """Sovereign 3D light in Kerf's unified world space."""
 
     id: str
-    kind: str = "point"  # "point" | "directional" | "ambient" | "environment"
+    kind: str = "point"  # "point" | "directional" | "ambient" | "environment" | "sh"
     pos: Vec3 = (0.0, -0.5, -0.5)  # world position (point) or shine direction (directional)
     color: str = "#ffffff"
     intensity: float = 1.0
     shadow: float = 0.0
     size: float | None = None
     image: str | None = None
+    sh_coeffs: list[float] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "id": self.id,
             "kind": self.kind,
             "pos": [round(v, 5) for v in self.pos],
@@ -793,6 +944,9 @@ class WorldLight:
             "size": self.size,
             "image": self.image,
         }
+        if self.sh_coeffs is not None:
+            out["sh_coeffs"] = [round(float(v), 6) for v in self.sh_coeffs]
+        return out
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> WorldLight:
@@ -806,6 +960,7 @@ class WorldLight:
             shadow=float(d.get("shadow", 0.0)),
             size=float(d["size"]) if d.get("size") is not None else None,
             image=str(d["image"]) if d.get("image") is not None else None,
+            sh_coeffs=_normalize_sh_coeffs(d.get("sh_coeffs")),
         )
 
 
@@ -846,9 +1001,18 @@ class WorldObject:
     _mesh_uvs: Any = None  # np.ndarray (N, 2) float32
     _mesh_triangles: Any = None  # np.ndarray (T, 3) uint32
     _atlas_png: bytes | None = None
+    _specular_png: bytes | None = None
     _cage_joints: Any = None  # np.ndarray (N, 4) uint16
     _cage_weights: Any = None  # np.ndarray (N, 4) float32
     _glb_dirty: bool = False
+    _mesh_saved_hash: str | None = None
+    _mesh_saved_path: Path | None = None
+    _atlas_saved_hash: str | None = None
+    _atlas_saved_path: Path | None = None
+    _specular_saved_hash: str | None = None
+    _specular_saved_path: Path | None = None
+    _atlas_hash_cache: tuple[bytes, str] | None = field(default=None, repr=False, compare=False)
+    _specular_hash_cache: tuple[bytes, str] | None = field(default=None, repr=False, compare=False)
     _atlas_stats: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -949,21 +1113,20 @@ class WorldObject:
         metallic: float | None = None,
         emissive: float | None = None,
     ) -> WorldObject:
-        """Switch between `'unlit_footage'` (1:1 Zero-Edit Identity) and `'relightable_pbr'`."""
+        """Switch between `'unlit_footage'` (1:1 Zero-Edit Identity) and `'relightable_pbr'`.
+
+        Declarative `.kerf` overrides (`unlit=true|false`, `roughness`, `metallic`, `emissive`)
+        are emitted directly in `World.to_project()`, so no `.glb` rebuild is ever required.
+        """
         if mode not in ("unlit_footage", "relightable_pbr"):
             raise ValueError(f"material_mode must be 'unlit_footage' or 'relightable_pbr', got `{mode}`")
-        if self.material_mode != mode:
-            self.material_mode = mode
-            self._glb_dirty = True
+        self.material_mode = mode
         if roughness is not None:
             self.roughness = max(0.045, min(1.0, float(roughness)))
-            self._glb_dirty = True
         if metallic is not None:
             self.metallic = max(0.0, min(1.0, float(metallic)))
-            self._glb_dirty = True
         if emissive is not None:
             self.emissive = max(0.0, float(emissive))
-            self._glb_dirty = True
         return self
 
     def set_collider(
@@ -987,9 +1150,10 @@ class WorldObject:
         return self
 
     def retime(self, speed: float = 1.0, offset: float = 0.0) -> WorldObject:
+        was_animated = self.has_animated_handle_edits()
         self.time_scale = max(1e-4, float(speed))
         self.time_offset = float(offset)
-        if self.has_active_handle_edits():
+        if was_animated or self.has_animated_handle_edits():
             self._glb_dirty = True
         return self
 
@@ -1006,9 +1170,11 @@ class WorldObject:
         return self
 
     def reset_edits(self) -> WorldObject:
+        was_animated = self.has_animated_handle_edits()
         self.delta_track = [(0.0, SE3.identity())]
         self._handle_deltas.clear()
-        self._glb_dirty = True
+        if was_animated:
+            self._glb_dirty = True
         return self
 
     @staticmethod
@@ -1039,6 +1205,52 @@ class WorldObject:
             t=(base.t[0] + delta.t[0], base.t[1] + delta.t[1], base.t[2] + delta.t[2]),
         )
 
+    def _is_handle_track_animated(self, track: Sequence[tuple[float, SE3]]) -> bool:
+        """Return True iff `track` needs a glTF `"cage"` animation channel (>= 2 distinct keyframes
+        or a single non-identity keyframe at `t > 1e-6`, including after `retime()`)."""
+        if not track or not any(not d.is_identity() for _, d in track):
+            return False
+        distinct_t: list[float] = []
+        for t, _ in track:
+            tf = float(t)
+            if not any(abs(tf - prev) < 1e-6 for prev in distinct_t):
+                distinct_t.append(tf)
+                if len(distinct_t) >= 2:
+                    return True
+        t0 = distinct_t[0]
+        if t0 > 1e-6:
+            return True
+        remapped = max(0.0, (t0 - self.time_offset) / self.time_scale)
+        return remapped > 1e-6
+
+    def has_animated_handle_edits(self) -> bool:
+        return any(self._is_handle_track_animated(tr) for tr in self._handle_deltas.values())
+
+    def static_handle_edits(self) -> list[tuple[int, SE3]]:
+        """Return sorted `(handle_index, se3)` pairs for active single-keyframe `t=0` handle edits."""
+        out: list[tuple[int, SE3]] = []
+        for h_idx in sorted(self._handle_deltas):
+            track = self._handle_deltas[h_idx]
+            if not track or self._is_handle_track_animated(track):
+                continue
+            d0 = track[0][1]
+            if not d0.is_identity():
+                out.append((h_idx, d0))
+        return out
+
+    def format_static_handles(self) -> str:
+        """Format static `t=0` handle edits as `0:dx,dy,dz,rx,ry,rz ...` matching `three_d/mesh.rs::parse_handles`."""
+        tokens: list[str] = []
+        for h_idx, d0 in self.static_handle_edits():
+            rx, ry, rz = d0.to_kerf_euler_deg()
+            dx, dy, dz = d0.t
+            tokens.append(
+                f"{h_idx}:"
+                f"{_fmt_compact_float(dx)},{_fmt_compact_float(dy)},{_fmt_compact_float(dz)},"
+                f"{_fmt_compact_float(rx)},{_fmt_compact_float(ry)},{_fmt_compact_float(rz)}"
+            )
+        return " ".join(tokens)
+
     def has_active_handle_edits(self) -> bool:
         for track in self._handle_deltas.values():
             for _, d in track:
@@ -1049,9 +1261,160 @@ class WorldObject:
     def has_se3_edit(self) -> bool:
         return any(not d.is_identity() for _, d in self.delta_track)
 
+    def _mesh_content_hash(self) -> str | None:
+        if self._mesh_positions_world is None or np is None:
+            return None
+        h = hashlib.sha256()
+        _hash_ndarray(h, b"pos", self._mesh_positions_world, "<f8")
+        _hash_ndarray(h, b"tri", self._mesh_triangles, "<u4")
+        _hash_ndarray(h, b"uv", self._mesh_uvs, "<f4")
+        _hash_ndarray(h, b"cj", self._cage_joints, "<u2")
+        _hash_ndarray(h, b"cw", self._cage_weights, "<f4")
+        return h.hexdigest()
+
+    def _atlas_content_hash(self) -> str | None:
+        raw = self._atlas_png
+        if raw is None:
+            return None
+        cache = self._atlas_hash_cache
+        if cache is not None and cache[0] is raw:
+            return cache[1]
+        digest = hashlib.sha256(raw).hexdigest()
+        self._atlas_hash_cache = (raw, digest)
+        return digest
+
+    def _specular_content_hash(self) -> str | None:
+        raw = self._specular_png
+        if raw is None:
+            return None
+        cache = self._specular_hash_cache
+        if cache is not None and cache[0] is raw:
+            return cache[1]
+        digest = hashlib.sha256(raw).hexdigest()
+        self._specular_hash_cache = (raw, digest)
+        return digest
+
+    def content_hash(
+        self,
+        duration_s: float = 0.0,
+        *,
+        _mesh_hash: str | None = None,
+        _atlas_hash: str | None = None,
+    ) -> str:
+        """Deterministic 12-hex-char SHA-256 prefix of this object's canonical `.glb` payload
+        (geometry, UVs, atlas PNG, cage weights/anchors, and animated-cage deltas only).
+
+        Declarative `.kerf` overrides (`material_mode`/`unlit`, `roughness`, `metallic`, `emissive`,
+        rigid `delta_track`, and static `t=0` handle deltas) are intentionally excluded so toggling
+        them produces zero `.glb` rebuilds and preserves older revisions immutably on disk.
+        """
+        if self._mesh_positions_world is None or self._mesh_triangles is None:
+            if self.glb_path is not None and self.glb_path.is_file():
+                return hashlib.sha256(self.glb_path.read_bytes()).hexdigest()[:12]
+            h = hashlib.sha256()
+            h.update(b"kerf.glb.ref.v1\n")
+            h.update(self.id.encode("utf-8"))
+            h.update(b"\x00")
+            h.update(self.kind.encode("utf-8"))
+            h.update(struct.pack("<4d", *self.mid_world, float(self.tall_world)))
+            return h.hexdigest()[:12]
+
+        h = hashlib.sha256()
+        h.update(b"kerf.glb.v2\n")
+        h.update(struct.pack("<3d", float(self.mid_world[0]), float(self.mid_world[1]), float(self.mid_world[2])))
+        mh = _mesh_hash if _mesh_hash is not None else (self._mesh_content_hash() or "")
+        ah = _atlas_hash if _atlas_hash is not None else (self._atlas_content_hash() or "")
+        h.update(mh.encode("ascii"))
+        h.update(b"|")
+        h.update(ah.encode("ascii"))
+        h.update(b"|")
+        if self.handles and self._cage_joints is not None and self._cage_weights is not None:
+            h.update(struct.pack("<I", len(self.handles)))
+            for ch in self.handles:
+                nb = ch.name.encode("utf-8")
+                # Match `CageHandleInfo.to_dict()` 5-decimal rounding so `save() -> load() -> save()`
+                # always resolves to the exact same content-addressed `.glb` hash.
+                aw = [
+                    0.0 if abs(round(float(v), 5)) < 1e-12 else round(float(v), 5)
+                    for v in ch.anchor_world
+                ]
+                h.update(struct.pack("<II3d", int(ch.index), len(nb), aw[0], aw[1], aw[2]))
+                h.update(nb)
+        animated_items = [
+            (h_idx, self._handle_deltas[h_idx])
+            for h_idx in sorted(self._handle_deltas)
+            if self._is_handle_track_animated(self._handle_deltas[h_idx])
+        ]
+        if animated_items:
+            t_end = round(max(0.05, float(duration_s)), 5)
+            h.update(
+                struct.pack(
+                    "<I3d",
+                    len(animated_items),
+                    t_end,
+                    round(float(self.time_scale), 5),
+                    round(float(self.time_offset), 5),
+                )
+            )
+            for h_idx, track in animated_items:
+                h.update(struct.pack("<II", int(h_idx), len(track)))
+                for ts, d in track:
+                    qx, qy, qz, qw = d.to_gltf_quat_xyzw()
+                    # Canonicalize Spin(3) double cover (q ~ -q), round to 5 decimals matching
+                    # `SE3.to_dict()` round-trip stability, and eliminate -0.0.
+                    if qw < 0.0 or (qw == 0.0 and (qx < 0.0 or (qx == 0.0 and (qy < 0.0 or (qy == 0.0 and qz < 0.0))))):
+                        qx, qy, qz, qw = -qx, -qy, -qz, -qw
+                    vals = [
+                        0.0 if abs(round(float(v), 5)) < 1e-12 else round(float(v), 5)
+                        for v in (ts, d.t[0], d.t[1], d.t[2], qx, qy, qz, qw)
+                    ]
+                    h.update(struct.pack("<8d", *vals))
+        return h.hexdigest()[:12]
+
+    def ensure_glb(
+        self,
+        assets_dir: Path,
+        duration_s: float = 0.0,
+        *,
+        _mesh_hash: str | None = None,
+        _atlas_hash: str | None = None,
+    ) -> Path:
+        """Return the content-addressed immutable `assets/<id>_<hash12>.glb`, building only on cache miss."""
+        if self._mesh_positions_world is not None and self._mesh_triangles is not None:
+            h12 = self.content_hash(duration_s, _mesh_hash=_mesh_hash, _atlas_hash=_atlas_hash)
+            target = assets_dir / f"{self.id}_{h12}.glb"
+            if target.is_file():
+                self.glb_path = target
+                self._glb_dirty = False
+                return target
+            return self.rebuild_glb(target, duration_s)
+
+        if self.glb_path is not None and self.glb_path.is_file():
+            prefix = f"{self.id}_"
+            stem = self.glb_path.stem
+            if (
+                self.glb_path.parent.resolve() == assets_dir.resolve()
+                and stem.startswith(prefix)
+                and len(stem) == len(prefix) + 12
+                and all(ch in "0123456789abcdef" for ch in stem[len(prefix) :])
+            ):
+                self._glb_dirty = False
+                return self.glb_path
+            raw = self.glb_path.read_bytes()
+            h12 = hashlib.sha256(raw).hexdigest()[:12]
+            dst = assets_dir / f"{self.id}_{h12}.glb"
+            if not dst.is_file():
+                _atomic_write_bytes(dst, raw)
+            self.glb_path = dst
+            self._glb_dirty = False
+            return dst
+
+        raise RuntimeError(f"object `{self.id}` has neither mesh arrays nor an existing glb_path")
+
     def rebuild_glb(self, out_path: Path, duration_s: float) -> Path:
-        """Emit (or refresh) this object's binary `.glb` with exact centering, material mode,
-        and Harmonic Cage glTF 2.0 `SKIN` + `"cage"` animation channels."""
+        """Emit (or refresh) this object's binary `.glb` with exact centering, canonical unlit material
+        (overridden declaratively via `unlit`/`roughness`/`metallic`/`emissive` in `.kerf`), and
+        Harmonic Cage glTF 2.0 `SKIN` + `"cage"` animation channels for animated handle tracks."""
         if self._mesh_positions_world is None or self._mesh_triangles is None:
             if self.glb_path is not None and self.glb_path.is_file():
                 return self.glb_path
@@ -1069,13 +1432,16 @@ class WorldObject:
         uv_list = [(float(u[0]), float(u[1])) for u in uvs] if uvs is not None else None
         idx_list = [int(i) for i in tris.reshape(-1)]
 
+        # Fixed canonical material (`unlit=True`, `roughness=1.0`, `metallic=0.0`) keeps `.glb`
+        # bytes immutable across `set_material_mode()` toggles; `three_d/mesh.rs` applies exact
+        # clip-level `unlit=true|false`, `roughness`, `metallic`, and `emissive` overrides at render.
         mat = Material(
             color="#ffffff",
-            roughness=0.72 if self.roughness is None else self.roughness,
-            metallic=0.0 if self.metallic is None else self.metallic,
+            roughness=1.0,
+            metallic=0.0,
             texture=self._atlas_png,
             double_sided=True,
-            unlit=(self.material_mode == "unlit_footage"),
+            unlit=True,
         )
         scene = Scene3D(name=self.id)
 
@@ -1105,14 +1471,14 @@ class WorldObject:
                 name=self.id,
             )
 
-            # Emit unified `"cage"` animation channel whenever any handle has edits,
-            # honoring `retime(speed, offset)` on handle keyframe timestamps too.
-            if self.has_active_handle_edits():
+            # Emit `"cage"` animation channels strictly for multi-keyframe (or `t > 0`) handle tracks;
+            # static `t=0` handle deltas are applied declaratively via `handles="..."` without double-application.
+            if self.has_animated_handle_edits():
                 t_end = max(0.05, float(duration_s))
                 remap_t = lambda ts: max(0.0, (float(ts) - self.time_offset) / self.time_scale)
                 for h_idx, j_node in enumerate(joint_nodes):
                     track = self._handle_deltas.get(h_idx)
-                    if not track:
+                    if not track or not self._is_handle_track_animated(track):
                         continue
                     ax, ay, az = anchors_g[h_idx]
                     if len(track) == 1:
@@ -1145,8 +1511,7 @@ class WorldObject:
         else:
             scene.mesh(pos_g_list, idx_list, uvs=uv_list, mat=mat, name=self.id)
 
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        scene.save(out_path)
+        _atomic_write_bytes(out_path, scene.to_glb_bytes())
         self.glb_path = out_path
         self._glb_dirty = False
         return out_path
@@ -1226,7 +1591,13 @@ class World:
         shadow: float = 0.0,
         size: float | None = None,
         image: str | None = None,
+        sh_coeffs: Sequence[float] | str | None = None,
     ) -> WorldLight:
+        norm_sh: list[float] | None = None
+        if sh_coeffs is not None:
+            norm_sh = _normalize_sh_coeffs(sh_coeffs)
+            if norm_sh is None:
+                raise ValueError("`sh_coeffs` must contain 27 finite floats (flat 27, 3x9 matrix, or string)")
         lt = WorldLight(
             id=id,
             kind=kind,
@@ -1236,6 +1607,7 @@ class World:
             shadow=float(shadow),
             size=size,
             image=image,
+            sh_coeffs=norm_sh,
         )
         if id not in self._lights:
             self._light_order.append(id)
@@ -1304,12 +1676,36 @@ class World:
             token=token,
         )
 
-    def apply_sh_lighting(self, *, shadow: float = 0.35, key_scale: float = 1.0, ambient_scale: float = 1.0) -> World:
-        """Install Kerf `light@1` ambient + directional key lights matching the estimated SH light probe."""
+    def apply_sh_lighting(
+        self,
+        *,
+        shadow: float = 0.35,
+        key_scale: float = 1.0,
+        ambient_scale: float = 1.0,
+        use_sh9: bool = True,
+    ) -> World:
+        """Install Kerf `light@1` lighting matching the estimated SH light probe.
+
+        When `use_sh9=True` and `self.sh_probe` includes a 3x9 Order-2 `sh9_rgb` matrix, emits a
+        single native `kind="sh"` Order-2 Spherical Harmonics light (`id="sh_probe"`). Falls back
+        to ambient + directional key lights when `sh9_rgb` is absent or `use_sh9=False`.
+        """
         if not self.sh_probe:
             self.add_light("sh_amb", kind="ambient", pos=(0.0, 0.0, 0.0), color="#d8e4f5", intensity=0.45)
             self.add_light("sh_key", kind="directional", pos=(0.35, 0.65, 0.65), color="#fff6eb", intensity=1.1, shadow=shadow)
             return self
+        if use_sh9:
+            sh9_flat = _normalize_sh_coeffs(self.sh_probe.get("sh9_rgb"))
+            if sh9_flat is not None:
+                self.add_light(
+                    "sh_probe",
+                    kind="sh",
+                    pos=(0.0, 0.0, 0.0),
+                    color="#ffffff",
+                    intensity=round(float(key_scale), 4),
+                    sh_coeffs=sh9_flat,
+                )
+                return self
         amb = self.sh_probe.get("ambient_rgb", [0.4, 0.4, 0.4])
         amb_max = max(float(amb[0]), float(amb[1]), float(amb[2]), 1e-4)
         amb_hex = _linear_rgb_to_hex([c / amb_max for c in amb])
@@ -1403,8 +1799,11 @@ class World:
         assets_dir = self.out_dir / "assets"
         assets_dir.mkdir(parents=True, exist_ok=True)
         if isinstance(scene, Scene3D):
-            glb_path = assets_dir / f"{id}.glb"
-            scene.save(glb_path)
+            raw_glb = scene.to_glb_bytes()
+            h12 = hashlib.sha256(raw_glb).hexdigest()[:12]
+            glb_path = assets_dir / f"{id}_{h12}.glb"
+            if not glb_path.is_file():
+                _atomic_write_bytes(glb_path, raw_glb)
         else:
             glb_path = Path(scene).resolve()
         h = max(1e-4, float(height))
@@ -1606,7 +2005,7 @@ class World:
             union_fg_masks.append(u_m)
 
         # ------------------------------------------------------------------
-        # 1. Static Background Shell (with foreground-inpainted smooth depth + multi-frame clean plate)
+        # 1. Prepare Static Background Shell & Foreground Dynamic Layer Meshes
         # ------------------------------------------------------------------
         bg_depth_ref = depth_list[ref_idx].copy()
         if np.any(union_fg_masks[ref_idx]):
@@ -1631,47 +2030,23 @@ class World:
             for fi in range(m_frames)
         ]
 
-        bg_bake = _bake_mesh_atlas_and_cage(
-            positions_world=bg_pos_w,
-            uvs=bg_uvs,
-            triangles=bg_tris,
-            rgb_frames=rgb_list,
-            camera_keys=cam_keys,
-            valid_masks=bg_valid_masks,
-            object_poses=None,
-            atlas_size=atlas_size,
-            k_handles=0,
-            estimate_lighting=True,
-            use_rust=use_rust_baker,
-        )
-        world.sh_probe = bg_bake.get("light_probe")
-
-        bg_obj = WorldObject(
-            id="bg_shell",
-            kind="video_shell",
-            mid_world=tuple(bg_bake["mid_world"]),  # type: ignore[arg-type]
-            tall_world=float(bg_bake["tall_world"]),
-            bbox_min=tuple(bg_bake["bbox_min"]),  # type: ignore[arg-type]
-            bbox_max=tuple(bg_bake["bbox_max"]),  # type: ignore[arg-type]
-            material_mode="unlit_footage",
-            _mesh_positions_world=bg_pos_w,
-            _mesh_uvs=bg_uvs,
-            _mesh_triangles=bg_tris,
-            _atlas_png=_encode_png_rgb(bg_bake["atlas_rgb"]),
-            _atlas_stats={
-                "observed_ratio": round(float(bg_bake["observed_ratio"]), 4),
-                "observed_texels": int(bg_bake["observed_texels"]),
-                "filled_texels": int(bg_bake["filled_texels"]),
-            },
-        )
-        bg_obj.rebuild_glb(assets_dir / "bg_shell.glb", world.duration_s)
-        world._register_obj(bg_obj)
-
-        # ------------------------------------------------------------------
-        # 2. Foreground Dynamic Layers (metric mesh + multi-frame UV atlas + Harmonic K-Handle Cage!)
-        # ------------------------------------------------------------------
+        bake_jobs: list[dict[str, Any]] = [
+            {
+                "id": "bg_shell",
+                "positions_world": bg_pos_w,
+                "uvs": bg_uvs,
+                "triangles": bg_tris,
+                "valid_masks": bg_valid_masks,
+                "object_poses": None,
+                "k_handles": 0,
+                "estimate_lighting": True,
+            }
+        ]
+        fg_prepared: list[dict[str, Any]] = []
         for li, layer_masks in enumerate(fg_layers):
-            lid = layer_ids[li] if (layer_ids and li < len(layer_ids)) else f"fg_{li}"
+            lid = _validate_object_id(
+                layer_ids[li] if (layer_ids and li < len(layer_ids)) else f"fg_{li}"
+            )
             # Choose reference frame where this foreground layer has visible pixels.
             l_ref = ref_idx if np.any(layer_masks[ref_idx]) else next(
                 (fi for fi, m in enumerate(layer_masks) if np.any(m)), -1
@@ -1731,33 +2106,95 @@ class World:
                         )
                     )
 
-            fg_valid_masks = [
-                (layer_masks[fi].astype(np.uint8) * 255) for fi in range(m_frames)
-            ]
-
-            fg_bake = _bake_mesh_atlas_and_cage(
-                positions_world=fg_pos_w,
-                uvs=fg_uvs,
-                triangles=fg_tris,
-                rgb_frames=rgb_list,
-                camera_keys=cam_keys,
-                valid_masks=fg_valid_masks,
-                object_poses=rel_poses,
-                atlas_size=atlas_size,
-                k_handles=max(0, int(k_handles)),
-                estimate_lighting=False,
-                use_rust=use_rust_baker,
-            )
-
-            handles = [CageHandleInfo.from_dict(h) for h in (fg_bake.get("handles") or [])]
             # Collapse constant base tracks to a single keyframe for cleaner `.kerf` output.
             if len(base_track) > 1 and all(
                 (base_track[0][1].inverse() @ p).is_identity(tol=1e-5) for _, p in base_track[1:]
             ):
                 base_track = [base_track[0]]
 
+            fg_valid_masks = [
+                (layer_masks[fi].astype(np.uint8) * 255) for fi in range(m_frames)
+            ]
+            bake_jobs.append(
+                {
+                    "id": lid,
+                    "positions_world": fg_pos_w,
+                    "uvs": fg_uvs,
+                    "triangles": fg_tris,
+                    "valid_masks": fg_valid_masks,
+                    "object_poses": rel_poses,
+                    "k_handles": max(0, int(k_handles)),
+                    "estimate_lighting": False,
+                }
+            )
+            fg_prepared.append(
+                {
+                    "id": lid,
+                    "positions_world": fg_pos_w,
+                    "uvs": fg_uvs,
+                    "triangles": fg_tris,
+                    "base_track": base_track,
+                }
+            )
+
+        # ------------------------------------------------------------------
+        # 2. Single-Process Multi-Object Batch Bake (writes shared obs_i.rgb once!)
+        # ------------------------------------------------------------------
+        bake_results = _bake_batch_mesh_atlas_and_cage(
+            rgb_frames=rgb_list,
+            camera_keys=cam_keys,
+            object_jobs=bake_jobs,
+            atlas_size=atlas_size,
+            use_rust=use_rust_baker,
+        )
+
+        def _build_atlas_stats_and_spec(res: dict[str, Any]) -> tuple[dict[str, Any], bytes | None]:
+            stats: dict[str, Any] = {
+                "observed_ratio": round(float(res["observed_ratio"]), 4),
+                "observed_texels": int(res["observed_texels"]),
+                "filled_texels": int(res["filled_texels"]),
+            }
+            spec_png: bytes | None = None
+            spec_gain = res.get("specular_gain")
+            if spec_gain is not None and math.isfinite(float(spec_gain)) and float(spec_gain) > 0.0:
+                stats["specular_gain"] = round(float(spec_gain), 6)
+                spec_dir = res.get("specular_dir_world")
+                if spec_dir is not None and len(spec_dir) == 3:
+                    stats["specular_dir_world"] = [round(float(v), 6) for v in spec_dir]
+                spec_exp = res.get("specular_exponent")
+                if spec_exp is not None and math.isfinite(float(spec_exp)):
+                    stats["specular_exponent"] = round(float(spec_exp), 4)
+                spec_rgb = res.get("specular_rgb")
+                if spec_rgb is not None:
+                    spec_png = _encode_png_rgb(spec_rgb)
+            return stats, spec_png
+
+        bg_bake = bake_results[0]
+        world.sh_probe = bg_bake.get("light_probe")
+        bg_stats, bg_spec_png = _build_atlas_stats_and_spec(bg_bake)
+        bg_obj = WorldObject(
+            id="bg_shell",
+            kind="video_shell",
+            mid_world=tuple(bg_bake["mid_world"]),  # type: ignore[arg-type]
+            tall_world=float(bg_bake["tall_world"]),
+            bbox_min=tuple(bg_bake["bbox_min"]),  # type: ignore[arg-type]
+            bbox_max=tuple(bg_bake["bbox_max"]),  # type: ignore[arg-type]
+            material_mode="unlit_footage",
+            _mesh_positions_world=bg_pos_w,
+            _mesh_uvs=bg_uvs,
+            _mesh_triangles=bg_tris,
+            _atlas_png=_encode_png_rgb(bg_bake["atlas_rgb"]),
+            _specular_png=bg_spec_png,
+            _atlas_stats=bg_stats,
+        )
+        bg_obj.ensure_glb(assets_dir, world.duration_s)
+        world._register_obj(bg_obj)
+
+        for prep, fg_bake in zip(fg_prepared, bake_results[1:]):
+            handles = [CageHandleInfo.from_dict(h) for h in (fg_bake.get("handles") or [])]
+            fg_stats, fg_spec_png = _build_atlas_stats_and_spec(fg_bake)
             fg_obj = WorldObject(
-                id=lid,
+                id=prep["id"],
                 kind="video_layer",
                 mid_world=tuple(fg_bake["mid_world"]),  # type: ignore[arg-type]
                 tall_world=float(fg_bake["tall_world"]),
@@ -1765,20 +2202,17 @@ class World:
                 bbox_max=tuple(fg_bake["bbox_max"]),  # type: ignore[arg-type]
                 material_mode="unlit_footage",
                 handles=handles,
-                base_track=base_track,
-                _mesh_positions_world=fg_pos_w,
-                _mesh_uvs=fg_uvs,
-                _mesh_triangles=fg_tris,
+                base_track=prep["base_track"],
+                _mesh_positions_world=prep["positions_world"],
+                _mesh_uvs=prep["uvs"],
+                _mesh_triangles=prep["triangles"],
                 _atlas_png=_encode_png_rgb(fg_bake["atlas_rgb"]),
+                _specular_png=fg_spec_png,
                 _cage_joints=fg_bake.get("cage_joints"),
                 _cage_weights=fg_bake.get("cage_weights"),
-                _atlas_stats={
-                    "observed_ratio": round(float(fg_bake["observed_ratio"]), 4),
-                    "observed_texels": int(fg_bake["observed_texels"]),
-                    "filled_texels": int(fg_bake["filled_texels"]),
-                },
+                _atlas_stats=fg_stats,
             )
-            fg_obj.rebuild_glb(assets_dir / f"{lid}.glb", world.duration_s)
+            fg_obj.ensure_glb(assets_dir, world.duration_s)
             world._register_obj(fg_obj)
 
         return world
@@ -1862,58 +2296,132 @@ class World:
         if not frames:
             raise ValueError(f"ffmpeg extracted zero video frames from `{vp}`")
 
-        # Optional moving-camera homography/phase-correlation tracking so moving-camera videos
-        # emit real CameraKey trajectories and stabilize background subtraction.
+        # Optional moving-camera tracking: prefer Rust's zero-model GRIC SO(3)/SE(3) multi-shot
+        # tracker (`kerf world track`), falling back cleanly to FFT phase correlation if `kerf` is
+        # unavailable or fails. All frame warps use border-replicated clamping (zero circular roll).
         camera_keys: list[CameraKey] | None = None
         aligned_frames = frames
+        in_fov_masks: list[np.ndarray] | None = None
         if track_camera and len(frames) >= 2:
             h0, w0, _ = frames[0].shape
-            fov_deg = 40.0
-            f_px = (0.5 * h0) / math.tan(math.radians(fov_deg * 0.5))
-            # Estimate cumulative 2D translation via FFT phase correlation (zero external CV deps)
-            # and lift into camera pan/tilt keys; align frames to frame 0 for motion segmentation.
-            cum_dx, cum_dy = [0.0], [0.0]
-            grays = [
-                (0.299 * f[:, :, 0].astype(np.float32)
-                 + 0.587 * f[:, :, 1].astype(np.float32)
-                 + 0.114 * f[:, :, 2].astype(np.float32))
-                for f in frames
-            ]
-            win = np.outer(np.hanning(h0), np.hanning(w0)).astype(np.float32)
-            for fi in range(1, len(grays)):
-                g0 = (grays[fi - 1] - grays[fi - 1].mean()) * win
-                g1 = (grays[fi] - grays[fi].mean()) * win
-                f0 = np.fft.rfft2(g0)
-                f1 = np.fft.rfft2(g1)
-                cps = f0 * np.conj(f1)
-                cps /= np.maximum(np.abs(cps), 1e-8)
-                corr = np.fft.irfft2(cps, s=(h0, w0))
-                py, px = np.unravel_index(int(np.argmax(corr)), corr.shape)
-                dy = float(py if py <= h0 // 2 else py - h0)
-                dx = float(px if px <= w0 // 2 else px - w0)
-                cum_dx.append(cum_dx[-1] + dx)
-                cum_dy.append(cum_dy[-1] + dy)
+            aspect_v = w0 / max(1, h0)
             n_f = len(frames)
-            camera_keys = []
-            aligned_frames = []
-            for fi in range(n_f):
-                t_s = (fi / max(1, n_f - 1)) * dur
-                pan_deg = math.degrees(math.atan2(-cum_dx[fi], f_px))
-                tilt_deg = math.degrees(math.atan2(cum_dy[fi], f_px))
-                camera_keys.append(CameraKey(t=t_s, pan=pan_deg, tilt=tilt_deg, fov=fov_deg))
-                if fi == 0 or (abs(cum_dx[fi]) < 0.5 and abs(cum_dy[fi]) < 0.5):
-                    aligned_frames.append(frames[fi])
-                else:
-                    sh_x = int(round(-cum_dx[fi]))
-                    sh_y = int(round(-cum_dy[fi]))
-                    rolled = np.roll(np.roll(frames[fi], sh_y, axis=0), sh_x, axis=1)
-                    aligned_frames.append(rolled)
+            sample_times = [(fi / max(1, n_f - 1)) * dur for fi in range(n_f)]
+
+            rust_keys: list[CameraKey] | None = None
+            kerf_bin: str | None = None
+            try:
+                kerf_bin = _find_kerf_bin()
+            except FileNotFoundError:
+                kerf_bin = None
+            if kerf_bin is not None:
+                try:
+                    proc = subprocess.run(
+                        [
+                            kerf_bin,
+                            "world",
+                            "track",
+                            str(vp),
+                            "--max-frames",
+                            str(max(3, min(240, n_f))),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if proc.returncode == 0 and proc.stdout.strip():
+                        track_report = json.loads(proc.stdout)
+                        rust_keys = _sample_track_report_at_times(
+                            track_report, sample_times, aspect=aspect_v
+                        )
+                except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError):
+                    rust_keys = None
+
+            if rust_keys is not None and len(rust_keys) == n_f:
+                camera_keys = rust_keys
+                ref_cam = camera_keys[0]
+                aligned_frames = [frames[0]]
+                in_fov_masks = [np.ones((h0, w0), dtype=bool)]
+                for fi in range(1, n_f):
+                    warped, valid_fov = _warp_frame_to_ref(
+                        frames[fi], camera_keys[fi], ref_cam, aspect_v, ref_depth=KERF_REST_DIST
+                    )
+                    aligned_frames.append(warped)
+                    in_fov_masks.append(valid_fov)
+            else:
+                fov_deg = KERF_RESTING_FOV_DEG
+                f_px = (0.5 * h0) / math.tan(math.radians(fov_deg * 0.5))
+                cum_dx, cum_dy = [0.0], [0.0]
+                grays = [
+                    (0.299 * f[:, :, 0].astype(np.float32)
+                     + 0.587 * f[:, :, 1].astype(np.float32)
+                     + 0.114 * f[:, :, 2].astype(np.float32))
+                    for f in frames
+                ]
+                win = np.outer(np.hanning(h0), np.hanning(w0)).astype(np.float32)
+                for fi in range(1, len(grays)):
+                    g0 = (grays[fi - 1] - grays[fi - 1].mean()) * win
+                    g1 = (grays[fi] - grays[fi].mean()) * win
+                    f0 = np.fft.rfft2(g0)
+                    f1 = np.fft.rfft2(g1)
+                    cps = f0 * np.conj(f1)
+                    cps /= np.maximum(np.abs(cps), 1e-8)
+                    corr = np.fft.irfft2(cps, s=(h0, w0))
+                    py, px = np.unravel_index(int(np.argmax(corr)), corr.shape)
+                    dy = float(py if py <= h0 // 2 else py - h0)
+                    dx = float(px if px <= w0 // 2 else px - w0)
+                    cum_dx.append(cum_dx[-1] + dx)
+                    cum_dy.append(cum_dy[-1] + dy)
+                camera_keys = []
+                aligned_frames = []
+                in_fov_masks = []
+                for fi in range(n_f):
+                    t_s = sample_times[fi]
+                    pan_deg = math.degrees(math.atan2(-cum_dx[fi], f_px))
+                    tilt_deg = math.degrees(math.atan2(cum_dy[fi], f_px))
+                    camera_keys.append(CameraKey(t=t_s, pan=pan_deg, tilt=tilt_deg, fov=fov_deg))
+                    if fi == 0 or (abs(cum_dx[fi]) < 0.5 and abs(cum_dy[fi]) < 0.5):
+                        aligned_frames.append(frames[fi])
+                        in_fov_masks.append(np.ones((h0, w0), dtype=bool))
+                    else:
+                        shifted, valid_fov = _shift_frame_border_replicate(
+                            frames[fi], -cum_dx[fi], -cum_dy[fi]
+                        )
+                        aligned_frames.append(shifted)
+                        in_fov_masks.append(valid_fov)
 
         masks = None
         if auto_segment_motion and len(aligned_frames) >= 2:
             stack = np.stack([f.astype(np.float32) for f in aligned_frames], axis=0)
-            med = np.median(stack, axis=0)
-            fg_m = [np.linalg.norm(f.astype(np.float32) - med, axis=-1) > 28.0 for f in aligned_frames]
+            if in_fov_masks is not None:
+                fov_stack = np.stack(in_fov_masks, axis=0)
+                with np.errstate(all="ignore"):
+                    masked_stack = np.where(fov_stack[..., None], stack, np.nan)
+                    med = np.nanmedian(masked_stack, axis=0)
+                fallback_med = np.median(stack, axis=0)
+                med = np.where(np.isfinite(med), med, fallback_med)
+                fg_aligned = [
+                    (np.linalg.norm(f.astype(np.float32) - med, axis=-1) > 28.0) & fov_m
+                    for f, fov_m in zip(aligned_frames, in_fov_masks)
+                ]
+                if camera_keys is not None:
+                    h0, w0, _ = frames[0].shape
+                    aspect_v = w0 / max(1, h0)
+                    ref_cam = camera_keys[0]
+                    fg_m = [
+                        fg_aligned[0],
+                        *[
+                            _warp_mask_to_cam(
+                                fg_aligned[fi], ref_cam, camera_keys[fi], aspect_v, ref_depth=KERF_REST_DIST
+                            )
+                            for fi in range(1, len(fg_aligned))
+                        ],
+                    ]
+                else:
+                    fg_m = fg_aligned
+            else:
+                med = np.median(stack, axis=0)
+                fg_m = [np.linalg.norm(f.astype(np.float32) - med, axis=-1) > 28.0 for f in aligned_frames]
             if any(m.mean() > 0.005 and m.mean() < 0.75 for m in fg_m):
                 masks = fg_m
 
@@ -1987,6 +2495,7 @@ class World:
                 "color": l.color,
                 "intensity": round(l.intensity, 3),
                 "shadow": round(l.shadow, 2),
+                **({"sh_order": 2} if l.kind == "sh" and l.sh_coeffs is not None else {}),
             }
             for l in self.lights
         ]
@@ -2072,6 +2581,7 @@ class World:
                 pans.append(_unwrap_deg(pans[-1], ck.pan))
                 tilts.append(_unwrap_deg(tilts[-1], ck.tilt))
                 rolls.append(_unwrap_deg(rolls[-1], ck.roll))
+            cam_cubic = True if (self.camera.geodesic and len(cam_keys) >= 3) else None
             seq.camera(
                 "cam",
                 at="0f",
@@ -2084,6 +2594,7 @@ class World:
                 roll={k.t: r for k, r in zip(cam_keys, rolls)},
                 fov={k.t: k.fov for k in cam_keys},
                 geodesic=self.camera.geodesic,
+                cubic=cam_cubic,
                 **toric_props,
             )
 
@@ -2100,6 +2611,9 @@ class World:
             tmp.apply_sh_lighting()
             emit_lights = tmp.lights
         for idx, lt in enumerate(emit_lights):
+            sh_str: str | None = None
+            if lt.sh_coeffs is not None and len(lt.sh_coeffs) == 27:
+                sh_str = ",".join(_fmt_compact_float(v, 6) for v in lt.sh_coeffs)
             seq.light(
                 id=lt.id,
                 kind=lt.kind,
@@ -2114,6 +2628,7 @@ class World:
                 shadow=lt.shadow,
                 size=lt.size,
                 image=lt.image,
+                sh_coeffs=sh_str,
             )
 
         # 3. Objects (`video_shell`, `video_layer`, `python_3d`, `title_3d`).
@@ -2213,9 +2728,7 @@ class World:
                     t_clip.parent_to(eff_parent)
                 continue
 
-            target_glb = obj.glb_path or (assets_dir / f"{obj.id}.glb")
-            if obj._glb_dirty or not target_glb.is_file():
-                target_glb = obj.rebuild_glb(target_glb, dur)
+            target_glb = obj.ensure_glb(assets_dir, self.duration_s)
 
             props: dict[str, Any] = {
                 "file": target_glb,
@@ -2229,7 +2742,12 @@ class World:
                 "scale": obj.scale,
                 "opacity": obj.opacity,
                 "three_d": True,
+                "unlit": "true" if obj.material_mode == "unlit_footage" else "false",
             }
+            if len(t_set) >= 2:
+                props["geodesic"] = True
+            if len(t_set) >= 3:
+                props["cubic"] = True
             if obj.material_mode == "relightable_pbr":
                 if obj.roughness is not None:
                     props["roughness"] = obj.roughness
@@ -2237,7 +2755,10 @@ class World:
                     props["metallic"] = obj.metallic
                 if obj.emissive > 0.0:
                     props["emissive"] = obj.emissive
-            if obj.has_active_handle_edits():
+            static_handles_str = obj.format_static_handles()
+            if static_handles_str:
+                props["handles"] = static_handles_str
+            if obj.has_animated_handle_edits():
                 props["animation"] = "cage"
                 props["past_end"] = "hold"
             if obj.physics != "none":
@@ -2258,85 +2779,126 @@ class World:
         return proj
 
     def save(self, directory: str | Path | None = None) -> Path:
-        """Persist the Sovereign 4D World manifest (`world.json`) and binary mesh/atlas/cage assets."""
+        """Persist the Sovereign 4D World manifest (`world.json`) and content-addressed binary assets.
+
+        Unchanged `.glb`, `*_mesh.npz`, `*_atlas.png`, and `*_specular.png` files are never
+        rewritten on disk, and modified `.glb` assets are written under new SHA-256 filenames so
+        prior revisions stay immutable for `kerfd` proposal reject and undo.
+        """
         root = Path(directory).resolve() if directory is not None else self.out_dir
         assets = root / "assets"
-        assets.mkdir(parents=True, exist_ok=True)
+        if not os.path.isdir(assets):
+            assets.mkdir(parents=True, exist_ok=True)
         self.out_dir = root
 
         serialized_objs: list[dict[str, Any]] = []
         for obj in self.objects:
+            mesh_hash = obj._mesh_content_hash()
+            atlas_hash = obj._atlas_content_hash()
+
             glb_rel: str | None = None
             if obj.kind != "title_3d":
-                dst_glb = assets / f"{obj.id}.glb"
-                if obj._mesh_positions_world is not None:
-                    obj.rebuild_glb(dst_glb, self.duration_s)
-                elif obj.glb_path is not None and obj.glb_path.is_file() and obj.glb_path.resolve() != dst_glb.resolve():
-                    shutil.copy2(obj.glb_path, dst_glb)
-                    obj.glb_path = dst_glb
-                if dst_glb.is_file():
-                    glb_rel = f"assets/{obj.id}.glb"
+                if obj._mesh_positions_world is not None or (
+                    obj.glb_path is not None and os.path.isfile(obj.glb_path)
+                ):
+                    dst_glb = obj.ensure_glb(
+                        assets,
+                        self.duration_s,
+                        _mesh_hash=mesh_hash,
+                        _atlas_hash=atlas_hash,
+                    )
+                    if os.path.isfile(dst_glb):
+                        glb_rel = f"assets/{dst_glb.name}"
 
             mesh_npz_rel: str | None = None
             if obj._mesh_positions_world is not None and np is not None:
                 npz_path = assets / f"{obj.id}_mesh.npz"
-                payload: dict[str, Any] = {
-                    "positions_world": np.asarray(obj._mesh_positions_world, dtype=np.float64),
-                    "triangles": np.asarray(obj._mesh_triangles, dtype=np.uint32),
-                }
-                if obj._mesh_uvs is not None:
-                    payload["uvs"] = np.asarray(obj._mesh_uvs, dtype=np.float32)
-                if obj._cage_joints is not None:
-                    payload["cage_joints"] = np.asarray(obj._cage_joints, dtype=np.uint16)
-                if obj._cage_weights is not None:
-                    payload["cage_weights"] = np.asarray(obj._cage_weights, dtype=np.float32)
-                np.savez_compressed(npz_path, **payload)
+                if not (
+                    obj._mesh_saved_hash == mesh_hash
+                    and obj._mesh_saved_path == npz_path
+                    and os.path.isfile(npz_path)
+                ):
+                    payload: dict[str, Any] = {
+                        "positions_world": np.asarray(obj._mesh_positions_world, dtype=np.float64),
+                        "triangles": np.asarray(obj._mesh_triangles, dtype=np.uint32),
+                    }
+                    if obj._mesh_uvs is not None:
+                        payload["uvs"] = np.asarray(obj._mesh_uvs, dtype=np.float32)
+                    if obj._cage_joints is not None:
+                        payload["cage_joints"] = np.asarray(obj._cage_joints, dtype=np.uint16)
+                    if obj._cage_weights is not None:
+                        payload["cage_weights"] = np.asarray(obj._cage_weights, dtype=np.float32)
+                    np.savez_compressed(npz_path, **payload)
+                    obj._mesh_saved_hash = mesh_hash
+                    obj._mesh_saved_path = npz_path
                 mesh_npz_rel = f"assets/{obj.id}_mesh.npz"
 
             atlas_rel: str | None = None
             if obj._atlas_png is not None:
                 atlas_path = assets / f"{obj.id}_atlas.png"
-                atlas_path.write_bytes(obj._atlas_png)
+                if not (
+                    obj._atlas_saved_hash == atlas_hash
+                    and obj._atlas_saved_path == atlas_path
+                    and os.path.isfile(atlas_path)
+                ):
+                    _atomic_write_bytes(atlas_path, obj._atlas_png)
+                    obj._atlas_saved_hash = atlas_hash
+                    obj._atlas_saved_path = atlas_path
                 atlas_rel = f"assets/{obj.id}_atlas.png"
 
-            serialized_objs.append(
-                {
-                    "id": obj.id,
-                    "kind": obj.kind,
-                    "mid_world": list(obj.mid_world),
-                    "tall_world": obj.tall_world,
-                    "bbox_min": list(obj.bbox_min),
-                    "bbox_max": list(obj.bbox_max),
-                    "glb": glb_rel,
-                    "mesh_npz": mesh_npz_rel,
-                    "atlas_png": atlas_rel,
-                    "material_mode": obj.material_mode,
-                    "roughness": obj.roughness,
-                    "metallic": obj.metallic,
-                    "emissive": obj.emissive,
-                    "scale": obj.scale,
-                    "opacity": obj.opacity,
-                    "visible": obj.visible,
-                    "parent_id": obj.parent_id,
-                    "physics": obj.physics,
-                    "mass": obj.mass,
-                    "restitution": obj.restitution,
-                    "friction": obj.friction,
-                    "time_scale": obj.time_scale,
-                    "time_offset": obj.time_offset,
-                    "title_text": obj.title_text,
-                    "title_color": obj.title_color,
-                    "title_size": obj.title_size,
-                    "handles": [h.to_dict() for h in obj.handles],
-                    "base_track": [[t, p.to_dict()] for t, p in obj.base_track],
-                    "delta_track": [[t, p.to_dict()] for t, p in obj.delta_track],
-                    "handle_deltas": {
-                        str(k): [[t, d.to_dict()] for t, d in tr]
-                        for k, tr in obj._handle_deltas.items()
-                    },
-                    "atlas_stats": obj._atlas_stats,
-                }
-            )
+            spec_rel: str | None = None
+            if obj._specular_png is not None:
+                spec_path = assets / f"{obj.id}_specular.png"
+                spec_hash = obj._specular_content_hash()
+                if not (
+                    obj._specular_saved_hash == spec_hash
+                    and obj._specular_saved_path == spec_path
+                    and os.path.isfile(spec_path)
+                ):
+                    _atomic_write_bytes(spec_path, obj._specular_png)
+                    obj._specular_saved_hash = spec_hash
+                    obj._specular_saved_path = spec_path
+                spec_rel = f"assets/{obj.id}_specular.png"
+
+            obj_entry: dict[str, Any] = {
+                "id": obj.id,
+                "kind": obj.kind,
+                "mid_world": list(obj.mid_world),
+                "tall_world": obj.tall_world,
+                "bbox_min": list(obj.bbox_min),
+                "bbox_max": list(obj.bbox_max),
+                "glb": glb_rel,
+                "mesh_npz": mesh_npz_rel,
+                "atlas_png": atlas_rel,
+                "material_mode": obj.material_mode,
+                "roughness": obj.roughness,
+                "metallic": obj.metallic,
+                "emissive": obj.emissive,
+                "scale": obj.scale,
+                "opacity": obj.opacity,
+                "visible": obj.visible,
+                "parent_id": obj.parent_id,
+                "physics": obj.physics,
+                "mass": obj.mass,
+                "restitution": obj.restitution,
+                "friction": obj.friction,
+                "time_scale": obj.time_scale,
+                "time_offset": obj.time_offset,
+                "title_text": obj.title_text,
+                "title_color": obj.title_color,
+                "title_size": obj.title_size,
+                "handles": [h.to_dict() for h in obj.handles],
+                "base_track": [[t, p.to_dict()] for t, p in obj.base_track],
+                "delta_track": [[t, p.to_dict()] for t, p in obj.delta_track],
+                "handle_deltas": {
+                    str(k): [[t, d.to_dict()] for t, d in tr]
+                    for k, tr in obj._handle_deltas.items()
+                },
+                "atlas_stats": obj._atlas_stats,
+            }
+            if spec_rel is not None:
+                obj_entry["specular_png"] = spec_rel
+            serialized_objs.append(obj_entry)
 
         manifest = {
             "schema": "kerf.world.v1",
@@ -2350,7 +2912,7 @@ class World:
             "matrix_sheet": self.matrix_sheet(),
         }
         out_json = root / "world.json"
-        out_json.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        out_json.write_text(json.dumps(manifest, separators=(",", ":")), encoding="utf-8")
         return out_json
 
     def to_edit_script(
@@ -2423,6 +2985,7 @@ class World:
         for od in doc.get("objects", []):
             oid = _validate_object_id(str(od["id"]))
             pos_w = uvs = tris = cj = cw = None
+            npz_loaded_path: Path | None = None
             if od.get("mesh_npz") and np is not None:
                 npz_p = _safe_child_path(root, str(od["mesh_npz"]))
                 if npz_p.is_file():
@@ -2432,11 +2995,21 @@ class World:
                         uvs = z["uvs"] if "uvs" in z else None
                         cj = z["cage_joints"] if "cage_joints" in z else None
                         cw = z["cage_weights"] if "cage_weights" in z else None
+                    npz_loaded_path = npz_p.resolve()
             atlas_png = None
+            atlas_loaded_path: Path | None = None
             if od.get("atlas_png"):
                 ap = _safe_child_path(root, str(od["atlas_png"]))
                 if ap.is_file():
                     atlas_png = ap.read_bytes()
+                    atlas_loaded_path = ap.resolve()
+            specular_png = None
+            specular_loaded_path: Path | None = None
+            if od.get("specular_png"):
+                sp = _safe_child_path(root, str(od["specular_png"]))
+                if sp.is_file():
+                    specular_png = sp.read_bytes()
+                    specular_loaded_path = sp.resolve()
             glb_path = _safe_child_path(root, str(od["glb"])) if od.get("glb") else None
             handle_deltas: dict[int, list[tuple[float, SE3]]] = {}
             for hk, tr in (od.get("handle_deltas") or {}).items():
@@ -2474,12 +3047,1000 @@ class World:
                 _mesh_uvs=uvs,
                 _mesh_triangles=tris,
                 _atlas_png=atlas_png,
+                _specular_png=specular_png,
                 _cage_joints=cj,
                 _cage_weights=cw,
                 _atlas_stats=dict(od.get("atlas_stats") or {}),
             )
+            if npz_loaded_path is not None:
+                obj._mesh_saved_hash = obj._mesh_content_hash()
+                obj._mesh_saved_path = npz_loaded_path
+            if atlas_loaded_path is not None:
+                obj._atlas_saved_hash = obj._atlas_content_hash()
+                obj._atlas_saved_path = atlas_loaded_path
+            if specular_loaded_path is not None:
+                obj._specular_saved_hash = obj._specular_content_hash()
+                obj._specular_saved_path = specular_loaded_path
             world._register_obj(obj)
         return world
+
+    def sync_from_project(
+        self,
+        project_path: str | Path,
+        *,
+        sequence: str | None = None,
+    ) -> World:
+        """Reverse-sync Editor/MCP edits from a `.kerf` document (or edit script) back into this `World`.
+
+        Parses `clip ... gen=camera|mesh|light|title` blocks and `set [<id>] ...` lines and updates
+        camera keys, SH/standard lights, object poses (handling parent-local inverse conversion),
+        material mode (`unlit`), PBR scalars (`roughness`/`metallic`/`emissive`), and static
+        declarative `handles` without triggering `.glb` rebuilds.
+        """
+        p = Path(project_path).resolve()
+        if p.is_dir():
+            p = p / "project.kerf"
+        if not p.is_file():
+            raise FileNotFoundError(f"project file not found: {p}")
+        base_dir = p.parent
+        parsed = _parse_kerf_doc(
+            p.read_text(encoding="utf-8"),
+            default_fps=self.fps,
+            target_sequence=sequence,
+        )
+        doc_size = parsed["size"]
+        doc_aspect = (
+            (doc_size[0] / max(1, doc_size[1])) if doc_size is not None else self.aspect
+        )
+        clips: dict[str, dict[str, Any]] = parsed["clips"]
+        clip_order: list[str] = parsed["clip_order"]
+
+        # 1. Sync camera clip (`cam` preferred, else first `gen=camera`).
+        cam_cid: str | None = None
+        if "cam" in clips and clips["cam"].get("gen") in ("camera", None):
+            cam_cid = "cam"
+        else:
+            for cid in clip_order:
+                if clips[cid].get("gen") == "camera":
+                    cam_cid = cid
+                    break
+        if cam_cid is not None:
+            cprops = clips[cam_cid]["props"]
+            if "geodesic" in cprops:
+                gv = cprops["geodesic"]
+                self.camera.geodesic = gv if isinstance(gv, bool) else str(gv).lower() == "true"
+            if "look_at" in cprops:
+                lv = str(cprops["look_at"]).strip()
+                self.camera.toric_target = lv or None
+            if "framing" in cprops:
+                fv = str(cprops["framing"]).strip()
+                self.camera.toric_framing = None if (not fv or fv == "none") else fv
+            if "headroom" in cprops:
+                self.camera.toric_headroom = _eval_kf_float(cprops["headroom"], 0.0, 0.10)
+            if "frame_x" in cprops:
+                self.camera.toric_screen_x = _eval_kf_float(cprops["frame_x"], 0.0, 0.0)
+            if "avoid" in cprops:
+                av = str(cprops["avoid"]).strip()
+                self.camera.toric_avoid = av or None
+
+            cam_pose_keys = ("x", "y", "z", "pan", "tilt", "roll", "fov")
+            if any(k in cprops for k in cam_pose_keys):
+                cam_ts = _collect_kf_times(cprops, cam_pose_keys)
+                new_cam_keys: list[CameraKey] = []
+                for t_val in cam_ts:
+                    ref = self.camera.at(t_val)
+                    new_cam_keys.append(
+                        CameraKey(
+                            t=t_val,
+                            x=_eval_kf_float(cprops["x"], t_val, ref.x) if "x" in cprops else ref.x,
+                            y=_eval_kf_float(cprops["y"], t_val, ref.y) if "y" in cprops else ref.y,
+                            z=_eval_kf_float(cprops["z"], t_val, ref.z) if "z" in cprops else ref.z,
+                            pan=_eval_kf_float(cprops["pan"], t_val, ref.pan) if "pan" in cprops else ref.pan,
+                            tilt=_eval_kf_float(cprops["tilt"], t_val, ref.tilt) if "tilt" in cprops else ref.tilt,
+                            roll=_eval_kf_float(cprops["roll"], t_val, ref.roll) if "roll" in cprops else ref.roll,
+                            fov=_eval_kf_float(cprops["fov"], t_val, ref.fov) if "fov" in cprops else ref.fov,
+                        )
+                    )
+                self.camera._effective_keys = new_cam_keys
+                base_k = self.camera._base_keys
+                same_as_base = len(base_k) == len(new_cam_keys) and all(
+                    abs(a.t - b.t) < 1e-4
+                    and abs(a.x - b.x) < 1e-5
+                    and abs(a.y - b.y) < 1e-5
+                    and abs(a.z - b.z) < 1e-5
+                    and abs(a.pan - b.pan) < 1e-4
+                    and abs(a.tilt - b.tilt) < 1e-4
+                    and abs(a.roll - b.roll) < 1e-4
+                    and abs(a.fov - b.fov) < 1e-4
+                    for a, b in zip(base_k, new_cam_keys)
+                )
+                self.camera._delta_applied = not same_as_base
+
+        # 2. Sync lights (including native Order-2 `kind=sh` lights with `sh_coeffs`).
+        for cid in clip_order:
+            centry = clips[cid]
+            if centry.get("gen") != "light" and cid not in self._lights:
+                continue
+            lprops = centry["props"]
+            prev_lt = self._lights.get(cid)
+            lkind = str(lprops.get("kind", prev_lt.kind if prev_lt else "point"))
+            prev_pos = prev_lt.pos if prev_lt else (0.0, 0.0, 0.0)
+            lx = _eval_kf_float(lprops["x"], 0.0, prev_pos[0] / doc_aspect) * doc_aspect if "x" in lprops else prev_pos[0]
+            ly = _eval_kf_float(lprops["y"], 0.0, prev_pos[1]) if "y" in lprops else prev_pos[1]
+            lz = _eval_kf_float(lprops["z"], 0.0, prev_pos[2]) if "z" in lprops else prev_pos[2]
+            lcolor = str(lprops.get("color", prev_lt.color if prev_lt else "#ffffff"))
+            lint = _eval_kf_float(lprops["intensity"], 0.0, prev_lt.intensity if prev_lt else 1.0) if "intensity" in lprops else (prev_lt.intensity if prev_lt else 1.0)
+            lshadow = _eval_kf_float(lprops["shadow"], 0.0, prev_lt.shadow if prev_lt else 0.0) if "shadow" in lprops else (prev_lt.shadow if prev_lt else 0.0)
+            lsize = _eval_kf_float(lprops["size"], 0.0) if "size" in lprops else (prev_lt.size if prev_lt else None)
+            limg = (str(lprops["image"]) or None) if "image" in lprops else (prev_lt.image if prev_lt else None)
+            if "sh_coeffs" in lprops:
+                lsh = _normalize_sh_coeffs(lprops["sh_coeffs"])
+            elif lkind == "sh" and prev_lt is not None:
+                lsh = prev_lt.sh_coeffs
+            else:
+                lsh = None
+            lt = WorldLight(
+                id=cid,
+                kind=lkind,
+                pos=(lx, ly, lz),
+                color=lcolor,
+                intensity=lint,
+                shadow=lshadow,
+                size=lsize,
+                image=limg,
+                sh_coeffs=lsh,
+            )
+            if cid not in self._lights:
+                self._light_order.append(cid)
+            self._lights[cid] = lt
+
+        # 3. Sync objects (`gen=mesh`, `gen=title`, and `set <existing_id>` edits).
+        obj_cids: list[str] = []
+        for cid in clip_order:
+            centry = clips[cid]
+            gen = centry.get("gen")
+            if gen in ("mesh", "title") or cid in self._objects:
+                if cid == cam_cid or (gen is None and cid in self._lights):
+                    continue
+                obj_cids.append(cid)
+
+        # Ensure new objects exist and parent links are applied before pose resolution.
+        new_obj_ids: set[str] = set()
+        for cid in obj_cids:
+            centry = clips[cid]
+            oprops = centry["props"]
+            gen = centry.get("gen")
+            if cid not in self._objects:
+                if not _SAFE_OBJ_ID_RE.match(cid) or ".." in cid:
+                    continue
+                if gen == "title":
+                    obj = WorldObject(
+                        id=cid,
+                        kind="title_3d",
+                        title_text=str(oprops.get("text", cid)),
+                        title_color=str(oprops.get("color", "#ffffff")),
+                        title_size=_eval_kf_float(oprops.get("size", 0.075), 0.0, 0.075),
+                    )
+                else:
+                    raw_file = oprops.get("file")
+                    glb_p: Path | None = None
+                    if isinstance(raw_file, str) and raw_file.strip():
+                        fp = Path(raw_file)
+                        glb_p = fp if fp.is_absolute() else (base_dir / fp).resolve()
+                    tall = max(1e-4, _eval_kf_float(oprops.get("height", 0.25), 0.0, 0.25))
+                    half = 0.5 * tall
+                    unlit_raw = oprops.get("unlit")
+                    mat_mode = (
+                        "unlit_footage"
+                        if (unlit_raw is True or str(unlit_raw).lower() == "true")
+                        else "relightable_pbr"
+                    )
+                    obj = WorldObject(
+                        id=cid,
+                        kind="python_3d",
+                        tall_world=tall,
+                        bbox_min=(-half, -half, -half),
+                        bbox_max=(half, half, half),
+                        glb_path=glb_p,
+                        material_mode=mat_mode,
+                        roughness=None,
+                        metallic=None,
+                    )
+                self._register_obj(obj)
+                new_obj_ids.add(cid)
+            obj = self._objects[cid]
+            parent_val = centry.get("parent")
+            if "parent" in oprops:
+                parent_val = str(oprops["parent"]).strip()
+            if parent_val is not None:
+                obj.parent_id = None if (not parent_val or parent_val == "none") else str(parent_val)
+
+        # Topologically sort objects (parents before children) so parent-local poses un-nest cleanly.
+        ordered_cids: list[str] = []
+        visited: set[str] = set()
+        visiting: set[str] = set()
+        cid_set = set(obj_cids)
+
+        def _visit(cid: str) -> None:
+            if cid in visited or cid in visiting or cid not in self._objects:
+                return
+            visiting.add(cid)
+            pid = self._objects[cid].parent_id
+            if pid and pid in cid_set and pid not in visited:
+                _visit(pid)
+            visiting.remove(cid)
+            visited.add(cid)
+            ordered_cids.append(cid)
+
+        for cid in obj_cids:
+            _visit(cid)
+
+        pose_keys = ("x", "y", "z", "rotate_x", "rotate_y", "rotation")
+        for cid in ordered_cids:
+            obj = self._objects[cid]
+            centry = clips[cid]
+            oprops = centry["props"]
+            is_full_clip = bool(centry.get("is_full_clip"))
+
+            if "unlit" in oprops:
+                uv = oprops["unlit"]
+                if uv is True or str(uv).lower() == "true":
+                    obj.material_mode = "unlit_footage"
+                elif uv is False or str(uv).lower() == "false":
+                    obj.material_mode = "relightable_pbr"
+            if "roughness" in oprops:
+                obj.roughness = max(0.045, min(1.0, _eval_kf_float(oprops["roughness"], 0.0, 0.72)))
+            if "metallic" in oprops:
+                obj.metallic = max(0.0, min(1.0, _eval_kf_float(oprops["metallic"], 0.0, 0.0)))
+            if "emissive" in oprops:
+                obj.emissive = max(0.0, _eval_kf_float(oprops["emissive"], 0.0, 0.0))
+            if "scale" in oprops:
+                obj.scale = max(1e-4, _eval_kf_float(oprops["scale"], 0.0, obj.scale))
+            if "opacity" in oprops:
+                obj.opacity = _eval_kf_float(oprops["opacity"], 0.0, obj.opacity)
+            if "height" in oprops:
+                obj.tall_world = max(1e-4, _eval_kf_float(oprops["height"], 0.0, obj.tall_world))
+            if "physics" in oprops:
+                pm = str(oprops["physics"]).strip().lower()
+                if pm in ("none", "static", "dynamic"):
+                    obj.physics = pm
+            if "mass" in oprops:
+                obj.mass = max(0.01, _eval_kf_float(oprops["mass"], 0.0, obj.mass))
+            if "restitution" in oprops:
+                obj.restitution = max(0.0, min(1.0, _eval_kf_float(oprops["restitution"], 0.0, obj.restitution)))
+            if "friction" in oprops:
+                obj.friction = max(0.0, min(2.0, _eval_kf_float(oprops["friction"], 0.0, obj.friction)))
+            if "file" in oprops and isinstance(oprops["file"], str) and oprops["file"].strip():
+                fp = Path(oprops["file"])
+                resolved_fp = fp if fp.is_absolute() else (base_dir / fp).resolve()
+                if resolved_fp.is_file() or obj.glb_path is None:
+                    obj.glb_path = resolved_fp
+            if obj.kind == "title_3d":
+                if "text" in oprops:
+                    obj.title_text = str(oprops["text"])
+                if "color" in oprops:
+                    obj.title_color = str(oprops["color"])
+                if "size" in oprops:
+                    obj.title_size = _eval_kf_float(oprops["size"], 0.0, obj.title_size)
+
+            if "handles" in oprops:
+                raw_h = str(oprops["handles"])
+                parsed_h = _parse_handles_str(raw_h, obj.handles)
+                # Remove prior static handles; keep any animated tracks untouched unless overridden.
+                for hk in list(obj._handle_deltas):
+                    if not obj._is_handle_track_animated(obj._handle_deltas[hk]):
+                        del obj._handle_deltas[hk]
+                for h_idx, h_se3 in parsed_h.items():
+                    if not h_se3.is_identity():
+                        obj._handle_deltas[h_idx] = [(0.0, h_se3)]
+            elif is_full_clip:
+                # Full `clip` block explicitly omitting `handles=` clears stale static overrides.
+                for hk in list(obj._handle_deltas):
+                    if not obj._is_handle_track_animated(obj._handle_deltas[hk]):
+                        del obj._handle_deltas[hk]
+
+            if any(k in oprops for k in pose_keys):
+                parent_obj = self._objects.get(obj.parent_id) if obj.parent_id else None
+                ts = _collect_kf_times(oprops, pose_keys)
+                world_poses: list[tuple[float, SE3]] = []
+                for t_val in ts:
+                    cur_w = obj.effective_pose_at(t_val)
+                    cur_local = (
+                        parent_obj.effective_pose_at(t_val).inverse() @ cur_w
+                        if parent_obj is not None
+                        else cur_w
+                    )
+                    cur_rx, cur_ry, cur_rz = cur_local.to_kerf_euler_deg()
+                    lx = (
+                        _eval_kf_float(oprops["x"], t_val, cur_local.t[0] / doc_aspect) * doc_aspect
+                        if "x" in oprops
+                        else cur_local.t[0]
+                    )
+                    ly = _eval_kf_float(oprops["y"], t_val, cur_local.t[1]) if "y" in oprops else cur_local.t[1]
+                    lz = _eval_kf_float(oprops["z"], t_val, cur_local.t[2]) if "z" in oprops else cur_local.t[2]
+                    lrx = _eval_kf_float(oprops["rotate_x"], t_val, cur_rx) if "rotate_x" in oprops else cur_rx
+                    lry = _eval_kf_float(oprops["rotate_y"], t_val, cur_ry) if "rotate_y" in oprops else cur_ry
+                    lrz = _eval_kf_float(oprops["rotation"], t_val, cur_rz) if "rotation" in oprops else cur_rz
+                    local_pose = SE3.from_kerf_euler_deg(lrx, lry, lrz, (lx, ly, lz))
+                    w_pose = (parent_obj.effective_pose_at(t_val) @ local_pose) if parent_obj is not None else local_pose
+                    world_poses.append((t_val, w_pose))
+
+                if cid in new_obj_ids:
+                    obj.base_track = world_poses
+                    obj.delta_track = [(0.0, SE3.identity())]
+                    p0 = world_poses[0][1].t
+                    obj.mid_world = p0
+                    half = 0.5 * obj.tall_world
+                    obj.bbox_min = (p0[0] - half, p0[1] - half, p0[2] - half)
+                    obj.bbox_max = (p0[0] + half, p0[1] + half, p0[2] + half)
+                else:
+                    new_deltas: list[tuple[float, SE3]] = []
+                    for t_val, w_pose in world_poses:
+                        t_src = t_val * obj.time_scale + obj.time_offset
+                        base = obj._eval_track(obj.base_track, t_src)
+                        R_d = _mat3_mul(w_pose.R, _mat3_t(base.R))
+                        delta = SE3(
+                            R=(
+                                (R_d[0][0], R_d[0][1], R_d[0][2]),
+                                (R_d[1][0], R_d[1][1], R_d[1][2]),
+                                (R_d[2][0], R_d[2][1], R_d[2][2]),
+                            ),
+                            t=(w_pose.t[0] - base.t[0], w_pose.t[1] - base.t[1], w_pose.t[2] - base.t[2]),
+                        )
+                        new_deltas.append((t_val, delta))
+                    if len(new_deltas) > 1 and all(
+                        (new_deltas[0][1].inverse() @ d).is_identity(tol=1e-5) for _, d in new_deltas[1:]
+                    ):
+                        new_deltas = [(0.0, new_deltas[0][1])]
+                    obj.delta_track = new_deltas
+
+        return self
+
+    @classmethod
+    def from_project(
+        cls,
+        project_path: str | Path,
+        *,
+        world_dir: str | Path | None = None,
+        sequence: str | None = None,
+    ) -> World:
+        """Load a `World` synced with `project.kerf` (attaching to a sibling or explicit `world.json` if present)."""
+        p = Path(project_path).resolve()
+        if p.is_dir():
+            p = p / "project.kerf"
+        if not p.is_file():
+            raise FileNotFoundError(f"project file not found: {p}")
+        if world_dir is not None:
+            wd = Path(world_dir).resolve()
+            wj = wd / "world.json" if wd.is_dir() else wd
+            out_dir = wd if wd.is_dir() else wd.parent
+        else:
+            wj = p.parent / "world.json"
+            out_dir = p.parent
+        if wj.is_file():
+            return cls.load(wj).sync_from_project(p, sequence=sequence)
+        parsed = _parse_kerf_doc(
+            p.read_text(encoding="utf-8"),
+            default_fps=30.0,
+            target_sequence=sequence,
+        )
+        size = parsed["size"] or (1280, 720)
+        fps = parsed["rate"] or 30.0
+        dur = parsed["duration_s"] if (parsed["duration_s"] and parsed["duration_s"] > 0.0) else 2.0
+        world = cls(size=size, fps=fps, duration_s=dur, out_dir=out_dir)
+        return world.sync_from_project(p, sequence=sequence)
+
+
+# ---------------------------------------------------------------------------
+# Reverse-Sync `.kerf` Parser, Camera Track Sampling & Border-Replicated Warps
+# ---------------------------------------------------------------------------
+
+_TIMECODE_KF_RE = re.compile(r"^(\d{1,2}:\d{2}:\d{2}[:;]\d{1,3}):(.*)$")
+
+
+def _split_kerf_kv_tokens(line: str) -> list[str]:
+    """Split a `.kerf` line into tokens keeping `"..."` quotes and `{...}` keyframe maps intact."""
+    tokens: list[str] = []
+    cur: list[str] = []
+    in_quote = False
+    esc = False
+    brace_depth = 0
+    for ch in line:
+        if in_quote:
+            cur.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_quote = False
+            continue
+        if ch == '"':
+            in_quote = True
+            cur.append(ch)
+        elif ch == "{":
+            brace_depth += 1
+            cur.append(ch)
+        elif ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+            cur.append(ch)
+        elif ch.isspace() and brace_depth == 0:
+            if cur:
+                tokens.append("".join(cur))
+                cur.clear()
+        else:
+            cur.append(ch)
+    if cur:
+        tokens.append("".join(cur))
+    return tokens
+
+
+def _unquote_kerf(tok: str) -> str:
+    """Strip surrounding double quotes and unescape standard `.kerf` escape sequences."""
+    s = tok.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        inner = s[1:-1]
+        out: list[str] = []
+        i = 0
+        n = len(inner)
+        while i < n:
+            ch = inner[i]
+            if ch == "\\" and i + 1 < n:
+                nxt = inner[i + 1]
+                if nxt == "n":
+                    out.append("\n")
+                elif nxt == "r":
+                    out.append("\r")
+                elif nxt == "t":
+                    out.append("\t")
+                else:
+                    out.append(nxt)
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+        return "".join(out)
+    return s
+
+
+def _parse_time_secs(tok: str, rate: float) -> float | None:
+    """Parse a Kerf time token (`0f`, `1.5s`, `250ms`, `00:00:01:12`) to seconds."""
+    t = tok.strip()
+    if not t:
+        return None
+    r = rate if (math.isfinite(rate) and rate > 0.0) else 30.0
+    if t.endswith("ms"):
+        try:
+            v = float(t[:-2]) * 1e-3
+            return v if math.isfinite(v) else None
+        except ValueError:
+            return None
+    if t.endswith("s"):
+        try:
+            v = float(t[:-1])
+            return v if math.isfinite(v) else None
+        except ValueError:
+            return None
+    if t.endswith("f"):
+        try:
+            v = float(t[:-1]) / r
+            return v if math.isfinite(v) else None
+        except ValueError:
+            return None
+    tc = t.replace(";", ":").split(":")
+    if len(tc) == 4 and all(p.isdigit() for p in tc):
+        hh, mm, ss, ff = (int(p) for p in tc)
+        return float(hh * 3600 + mm * 60 + ss) + float(ff) / r
+    try:
+        v = float(t)
+        return v if math.isfinite(v) else None
+    except ValueError:
+        return None
+
+
+def _parse_scalar_token(raw: str) -> Any:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return _unquote_kerf(s)
+    if s == "true":
+        return True
+    if s == "false":
+        return False
+    try:
+        fv = float(s)
+        if math.isfinite(fv):
+            return fv
+    except ValueError:
+        pass
+    return s
+
+
+def _parse_kerf_param_value(raw: str, rate: float) -> Any:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == "{" and s[-1] == "}":
+        inner = s[1:-1].strip()
+        if not inner:
+            return {}
+        kf_map: dict[float, Any] = {}
+        for entry in _split_kerf_kv_tokens(inner):
+            m = _TIMECODE_KF_RE.match(entry)
+            if m is not None:
+                t_tok, rest = m.group(1), m.group(2)
+            elif ":" in entry:
+                t_tok, rest = entry.split(":", 1)
+            else:
+                continue
+            t_sec = _parse_time_secs(t_tok, rate)
+            if t_sec is None:
+                continue
+            rest_s = rest.strip()
+            if rest_s.startswith('"'):
+                # Extract quoted string before any trailing `:easing` tag.
+                esc = False
+                end_q = -1
+                for idx in range(1, len(rest_s)):
+                    ch = rest_s[idx]
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == '"':
+                        end_q = idx
+                        break
+                val_tok = rest_s[: end_q + 1] if end_q > 0 else rest_s
+            else:
+                val_tok = rest_s.split(":", 1)[0]
+            kf_map[t_sec] = _parse_scalar_token(val_tok)
+        return kf_map
+    return _parse_scalar_token(s)
+
+
+def _collect_kf_times(props: dict[str, Any], keys: Sequence[str]) -> list[float]:
+    times: list[float] = []
+    for k in keys:
+        v = props.get(k)
+        if isinstance(v, dict):
+            for t in v:
+                tf = float(t)
+                if not any(abs(tf - prev) < 1e-6 for prev in times):
+                    times.append(tf)
+    if not times:
+        return [0.0]
+    times.sort()
+    return times
+
+
+def _eval_kf_float(val: Any, t: float, default: float = 0.0) -> float:
+    if isinstance(val, bool):
+        return 1.0 if val else 0.0
+    if isinstance(val, (int, float)):
+        fv = float(val)
+        return fv if math.isfinite(fv) else default
+    if isinstance(val, dict) and val:
+        items = sorted((float(kt), kv) for kt, kv in val.items())
+        if len(items) == 1 or t <= items[0][0]:
+            return _eval_kf_float(items[0][1], t, default)
+        if t >= items[-1][0]:
+            return _eval_kf_float(items[-1][1], t, default)
+        for i in range(len(items) - 1):
+            t0, v0 = items[i]
+            t1, v1 = items[i + 1]
+            if t0 <= t <= t1:
+                a = (t - t0) / max(t1 - t0, 1e-9)
+                f0 = _eval_kf_float(v0, t0, default)
+                f1 = _eval_kf_float(v1, t1, default)
+                return f0 + (f1 - f0) * a
+        return _eval_kf_float(items[-1][1], t, default)
+    try:
+        fv = float(val)
+        return fv if math.isfinite(fv) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_handles_str(text: str, known_handles: Sequence[CageHandleInfo]) -> dict[int, SE3]:
+    """Parse `handles="index_or_name:dx,dy,dz[,rx,ry,rz] ..."` matching `three_d/mesh.rs::parse_handles`."""
+    out: dict[int, SE3] = {}
+    for tok in re.split(r"[\s;]+", text.strip()):
+        if not tok or ":" not in tok:
+            continue
+        target, coords = tok.split(":", 1)
+        target = target.strip()
+        if not target:
+            continue
+        raw_nums = [s.strip() for s in coords.split(",")]
+        if len(raw_nums) not in (3, 6):
+            continue
+        try:
+            nums = [float(s) for s in raw_nums]
+        except ValueError:
+            continue
+        if not all(math.isfinite(v) for v in nums):
+            continue
+        dx, dy, dz = nums[0], nums[1], nums[2]
+        rx, ry, rz = (nums[3], nums[4], nums[5]) if len(nums) == 6 else (0.0, 0.0, 0.0)
+        delta = SE3.from_kerf_euler_deg(rx, ry, rz, (dx, dy, dz))
+
+        matched: list[int] = []
+        if target.isdigit():
+            matched.append(int(target))
+        else:
+            needle = target.lower()
+            matched = [h.index for h in known_handles if h.name.lower() == needle]
+            if not matched:
+                matched = [h.index for h in known_handles if needle in h.name.lower()]
+        for h_idx in matched:
+            prev = out.get(h_idx)
+            out[h_idx] = _compose_direct(delta, prev) if prev is not None else delta
+    return out
+
+
+def _parse_kerf_doc(
+    doc_text: str,
+    *,
+    default_fps: float = 30.0,
+    target_sequence: str | None = None,
+) -> dict[str, Any]:
+    """Parse canonical `project.kerf` documents and/or `set <id> ...` edit scripts."""
+    rate: float = float(default_fps)
+    size: tuple[int, int] | None = None
+    max_end_s: float = 0.0
+    clips: dict[str, dict[str, Any]] = {}
+    clip_order: list[str] = []
+    cur_seq: str | None = None
+    active_seq: str | None = target_sequence
+    cur_clip: str | None = None
+
+    def _in_target_seq() -> bool:
+        if cur_seq is None:
+            return True
+        if active_seq is None:
+            return True
+        return cur_seq == active_seq
+
+    def _ensure_clip(cid: str, *, gen: str | None = None, is_full: bool = False) -> dict[str, Any]:
+        if cid not in clips:
+            clips[cid] = {
+                "id": cid,
+                "gen": gen,
+                "parent": None,
+                "props": {},
+                "is_full_clip": is_full,
+            }
+            clip_order.append(cid)
+        else:
+            if gen is not None:
+                clips[cid]["gen"] = gen
+            if is_full:
+                clips[cid]["is_full_clip"] = True
+        return clips[cid]
+
+    def _apply_kv_tokens(target: dict[str, Any], tokens: Sequence[str], *, skip_meta: bool = False) -> None:
+        meta_keys = {"gen", "at", "dur", "on", "as", "name", "parent", "media", "seq", "src"}
+        for tok in tokens:
+            if "=" not in tok:
+                continue
+            k, raw_v = tok.split("=", 1)
+            k = k.strip()
+            if not k:
+                continue
+            if k == "parent":
+                target["parent"] = _unquote_kerf(raw_v)
+                target["props"]["parent"] = _unquote_kerf(raw_v)
+                continue
+            if skip_meta and k in meta_keys:
+                continue
+            target["props"][k] = _parse_kerf_param_value(raw_v, rate)
+
+    for raw in doc_text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        code = _strip_comment_quote_aware(stripped)
+        parts = _split_kerf_kv_tokens(code)
+        if not parts:
+            continue
+        head = parts[0]
+
+        if head == "sequence" and len(parts) >= 2:
+            seq_idx = 2 if (parts[1] == "add" and len(parts) >= 3) else 1
+            cur_seq = parts[seq_idx]
+            cur_clip = None
+            if active_seq is None:
+                active_seq = cur_seq
+            if _in_target_seq():
+                for tok in parts[seq_idx + 1 :]:
+                    if tok.startswith("rate="):
+                        try:
+                            rv = float(_unquote_kerf(tok[5:]))
+                            if math.isfinite(rv) and rv > 0.0:
+                                rate = rv
+                        except ValueError:
+                            pass
+                    elif tok.startswith("size="):
+                        sz = _unquote_kerf(tok[5:]).lower().split("x")
+                        if len(sz) == 2 and sz[0].isdigit() and sz[1].isdigit():
+                            w_i, h_i = int(sz[0]), int(sz[1])
+                            if w_i > 0 and h_i > 0:
+                                size = (w_i, h_i)
+        elif head == "use" and len(parts) >= 2:
+            cur_seq = parts[1]
+            cur_clip = None
+            if active_seq is None:
+                active_seq = cur_seq
+        elif head == "track":
+            cur_clip = None
+        elif head == "clip" and len(parts) >= 2:
+            cur_clip = None
+            if not _in_target_seq():
+                continue
+            cid = parts[1]
+            gen_base: str | None = None
+            at_s = 0.0
+            dur_s = 0.0
+            for tok in parts[2:]:
+                if tok.startswith("gen="):
+                    gen_base = _unquote_kerf(tok[4:]).split("@", 1)[0]
+                elif tok.startswith("at="):
+                    parsed_t = _parse_time_secs(_unquote_kerf(tok[3:]), rate)
+                    if parsed_t is not None:
+                        at_s = parsed_t
+                elif tok.startswith("dur="):
+                    parsed_d = _parse_time_secs(_unquote_kerf(tok[4:]), rate)
+                    if parsed_d is not None:
+                        dur_s = parsed_d
+            max_end_s = max(max_end_s, at_s + dur_s)
+            entry = _ensure_clip(cid, gen=gen_base, is_full=True)
+            _apply_kv_tokens(entry, parts[2:], skip_meta=True)
+            cur_clip = cid
+        elif head == "overwrite" and len(parts) >= 2:
+            cur_clip = None
+            if not _in_target_seq():
+                continue
+            cid_opt: str | None = None
+            gen_base = None
+            for tok in parts[1:]:
+                if tok.startswith("as="):
+                    cid_opt = _unquote_kerf(tok[3:])
+                elif tok.startswith("gen="):
+                    gen_base = _unquote_kerf(tok[4:]).split("@", 1)[0]
+            if cid_opt:
+                entry = _ensure_clip(cid_opt, gen=gen_base, is_full=True)
+                _apply_kv_tokens(entry, parts[1:], skip_meta=True)
+                cur_clip = cid_opt
+        elif head == "set" and len(parts) >= 2:
+            if not _in_target_seq():
+                continue
+            if "=" not in parts[1]:
+                # Top-level edit syntax: `set <clip_id> k=v ...`
+                target_id = parts[1]
+                entry = _ensure_clip(target_id, is_full=False)
+                _apply_kv_tokens(entry, parts[2:])
+            elif cur_clip is not None and cur_clip in clips:
+                # Indented clip-block syntax: `set k=v ...`
+                _apply_kv_tokens(clips[cur_clip], parts[1:])
+        elif head in ("transition", "media", "retired", "project", "kerf"):
+            cur_clip = None
+
+    return {
+        "rate": rate,
+        "size": size,
+        "duration_s": max_end_s,
+        "clips": clips,
+        "clip_order": clip_order,
+    }
+
+
+def _sample_track_report_at_times(
+    track_report: dict[str, Any],
+    times: Sequence[float],
+    *,
+    aspect: float,
+) -> list[CameraKey]:
+    """Interpolate a single- or multi-shot `CameraTrackResult` / MCP `trackCamera` report at `times`."""
+    payload: dict[str, Any] = track_report
+    for env_key in ("trackCamera", "track_camera"):
+        inner = track_report.get(env_key)
+        if isinstance(inner, dict):
+            payload = inner
+            break
+    shots = payload.get("shots")
+    if isinstance(shots, list) and len(shots) >= 2:
+        shot_spans: list[tuple[float, float, WorldCamera]] = []
+        for si, s in enumerate(shots):
+            if not isinstance(s, dict):
+                continue
+            cam_s = WorldCamera.from_track_camera(payload, shot_index=si, aspect=aspect)
+            ks = cam_s.keys
+            s_start = float(s.get("start_secs", s.get("startSecs", ks[0].t)))
+            s_end = float(s.get("end_secs", s.get("endSecs", ks[-1].t)))
+            shot_spans.append((s_start, s_end, cam_s))
+        if shot_spans:
+            out: list[CameraKey] = []
+            for t_s in times:
+                chosen = shot_spans[0][2]
+                best_dist = float("inf")
+                for s_start, s_end, cam_s in shot_spans:
+                    if s_start - 1e-6 <= t_s <= s_end + 1e-6:
+                        chosen = cam_s
+                        best_dist = 0.0
+                        break
+                    dist = (s_start - t_s) if t_s < s_start else (t_s - s_end)
+                    if dist < best_dist:
+                        best_dist = dist
+                        chosen = cam_s
+                ck = chosen.at(t_s)
+                out.append(CameraKey(
+                    t=float(t_s), x=ck.x, y=ck.y, z=ck.z,
+                    pan=ck.pan, tilt=ck.tilt, roll=ck.roll, fov=ck.fov,
+                ))
+            return out
+
+    cam = WorldCamera.from_track_camera(track_report, shot_index=0, aspect=aspect)
+    out = []
+    for t_s in times:
+        ck = cam.at(t_s)
+        out.append(CameraKey(
+            t=float(t_s), x=ck.x, y=ck.y, z=ck.z,
+            pan=ck.pan, tilt=ck.tilt, roll=ck.roll, fov=ck.fov,
+        ))
+    return out
+
+
+def _bilinear_sample_rgb_border_replicate(
+    frame: np.ndarray,
+    sx: np.ndarray,
+    sy: np.ndarray,
+) -> np.ndarray:
+    """Bilinearly sample `(H, W, 3)` uint8 image with border-replicated edge clamping (no wrap)."""
+    h, w, _ = frame.shape
+    cx = np.clip(sx, 0.0, float(max(0, w - 1)))
+    cy = np.clip(sy, 0.0, float(max(0, h - 1)))
+    x0 = np.floor(cx).astype(np.int32)
+    y0 = np.floor(cy).astype(np.int32)
+    x1 = np.minimum(x0 + 1, max(0, w - 1))
+    y1 = np.minimum(y0 + 1, max(0, h - 1))
+    wx = (cx - x0)[..., None].astype(np.float32)
+    wy = (cy - y0)[..., None].astype(np.float32)
+    f32 = frame.astype(np.float32)
+    top = f32[y0, x0] * (1.0 - wx) + f32[y0, x1] * wx
+    bot = f32[y1, x0] * (1.0 - wx) + f32[y1, x1] * wx
+    return np.clip(np.rint(top * (1.0 - wy) + bot * wy), 0.0, 255.0).astype(np.uint8)
+
+
+def _shift_frame_border_replicate(
+    frame: np.ndarray,
+    shift_x: float,
+    shift_y: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Translate `frame` by `(shift_x, shift_y)` pixels using border replication (never `np.roll`)."""
+    h, w, _ = frame.shape
+    xs = (np.arange(w, dtype=np.float64) - float(shift_x))[None, :]
+    ys = (np.arange(h, dtype=np.float64) - float(shift_y))[:, None]
+    in_fov = (xs >= 0.0) & (xs <= max(0, w - 1)) & (ys >= 0.0) & (ys <= max(0, h - 1))
+    sx = np.broadcast_to(xs, (h, w))
+    sy = np.broadcast_to(ys, (h, w))
+    return _bilinear_sample_rgb_border_replicate(frame, sx, sy), np.broadcast_to(in_fov, (h, w)).copy()
+
+
+def _projective_warp_coords(
+    dst_cam: CameraKey,
+    src_cam: CameraKey,
+    w: int,
+    h: int,
+    aspect: float,
+    ref_depth: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute source pixel `(sx, sy)` and `in_fov` mask mapping `dst_cam` pixels through `ref_depth` into `src_cam`."""
+    u = ((np.arange(w, dtype=np.float64) + 0.5) / max(1, w))[None, :]
+    v = ((np.arange(h, dtype=np.float64) + 0.5) / max(1, h))[:, None]
+    e0, r0, d0, f0, foc0 = dst_cam.basis(aspect)
+    rx = ((u - 0.5) * aspect) / max(foc0, 1e-9)
+    ry = (v - 0.5) / max(foc0, 1e-9)
+    px = e0[0] + ref_depth * (f0[0] + rx * r0[0] + ry * d0[0])
+    py = e0[1] + ref_depth * (f0[1] + rx * r0[1] + ry * d0[1])
+    pz = e0[2] + ref_depth * (f0[2] + rx * r0[2] + ry * d0[2])
+
+    e1, r1, d1, f1, foc1 = src_cam.basis(aspect)
+    dx = px - e1[0]
+    dy = py - e1[1]
+    dz = pz - e1[2]
+    ahead = dx * f1[0] + dy * f1[1] + dz * f1[2]
+    valid_z = ahead > 1e-6
+    inv_a = 1.0 / np.where(valid_z, ahead, 1.0)
+    u1 = 0.5 + (foc1 / max(aspect, 1e-9)) * (dx * r1[0] + dy * r1[1] + dz * r1[2]) * inv_a
+    v1 = 0.5 + foc1 * (dx * d1[0] + dy * d1[1] + dz * d1[2]) * inv_a
+    in_fov = valid_z & (u1 >= 0.0) & (u1 <= 1.0) & (v1 >= 0.0) & (v1 <= 1.0)
+    sx = np.where(valid_z, u1 * w - 0.5, 0.0)
+    sy = np.where(valid_z, v1 * h - 0.5, 0.0)
+    return sx, sy, in_fov
+
+
+def _warp_frame_to_ref(
+    frame: np.ndarray,
+    src_cam: CameraKey,
+    ref_cam: CameraKey,
+    aspect: float,
+    *,
+    ref_depth: float = KERF_REST_DIST,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Warp `frame` (taken by `src_cam`) into `ref_cam` view with border-replicated clamping."""
+    h, w, _ = frame.shape
+    if (
+        abs(src_cam.x - ref_cam.x) < 1e-7
+        and abs(src_cam.y - ref_cam.y) < 1e-7
+        and abs(src_cam.z - ref_cam.z) < 1e-7
+        and abs(src_cam.pan - ref_cam.pan) < 1e-6
+        and abs(src_cam.tilt - ref_cam.tilt) < 1e-6
+        and abs(src_cam.roll - ref_cam.roll) < 1e-6
+        and abs(src_cam.fov - ref_cam.fov) < 1e-6
+    ):
+        return frame, np.ones((h, w), dtype=bool)
+    sx, sy, in_fov = _projective_warp_coords(ref_cam, src_cam, w, h, aspect, ref_depth)
+    return _bilinear_sample_rgb_border_replicate(frame, sx, sy), in_fov
+
+
+def _warp_mask_to_cam(
+    mask_ref: np.ndarray,
+    ref_cam: CameraKey,
+    dst_cam: CameraKey,
+    aspect: float,
+    *,
+    ref_depth: float = KERF_REST_DIST,
+) -> np.ndarray:
+    """Warp a boolean foreground mask from `ref_cam` back into `dst_cam` pixel coordinates."""
+    h, w = mask_ref.shape
+    if (
+        abs(dst_cam.x - ref_cam.x) < 1e-7
+        and abs(dst_cam.y - ref_cam.y) < 1e-7
+        and abs(dst_cam.z - ref_cam.z) < 1e-7
+        and abs(dst_cam.pan - ref_cam.pan) < 1e-6
+        and abs(dst_cam.tilt - ref_cam.tilt) < 1e-6
+        and abs(dst_cam.roll - ref_cam.roll) < 1e-6
+        and abs(dst_cam.fov - ref_cam.fov) < 1e-6
+    ):
+        return mask_ref
+    sx, sy, in_fov = _projective_warp_coords(dst_cam, ref_cam, w, h, aspect, ref_depth)
+    ix = np.clip(np.rint(sx).astype(np.int32), 0, max(0, w - 1))
+    iy = np.clip(np.rint(sy).astype(np.int32), 0, max(0, h - 1))
+    return mask_ref[iy, ix] & in_fov
+
+
+def _fit_inverse_depth_plane(inv_depth: np.ndarray, valid: np.ndarray) -> tuple[float, float]:
+    """Fit `inv_depth(u, v) = a*u + b*v + c` in pixel-center UV via border-weighted centered OLS."""
+    h, w = inv_depth.shape
+    if h < 1 or w < 1 or int(np.count_nonzero(valid)) < 3:
+        return (0.0, 0.0)
+    step_y = max(1, h // 48)
+    step_x = max(1, w // 48)
+    sample_mask = np.zeros((h, w), dtype=bool)
+    sample_mask[::step_y, ::step_x] = True
+    # Always include the outer border ring (slightly higher weight) so wings stay anchored on edges.
+    border_mask = np.zeros((h, w), dtype=bool)
+    bx = max(1, w // 16)
+    by = max(1, h // 16)
+    border_mask[:by, ::max(1, step_x // 2)] = True
+    border_mask[max(0, h - by) :, ::max(1, step_x // 2)] = True
+    border_mask[::max(1, step_y // 2), :bx] = True
+    border_mask[::max(1, step_y // 2), max(0, w - bx) :] = True
+    sel = (sample_mask | border_mask) & valid
+    ys, xs = np.nonzero(sel)
+    if len(xs) < 3:
+        ys, xs = np.nonzero(valid)
+        if len(xs) < 3:
+            return (0.0, 0.0)
+    du = (xs.astype(np.float64) + 0.5) / w - 0.5
+    dv = (ys.astype(np.float64) + 0.5) / h - 0.5
+    vals = inv_depth[ys, xs].astype(np.float64)
+    sw = np.where(border_mask[ys, xs], math.sqrt(2.0), 1.0)
+    A = np.stack([du * sw, dv * sw, sw], axis=1)
+    b_vec = vals * sw
+    coef, _, _, _ = np.linalg.lstsq(A, b_vec, rcond=1e-12)
+    a_val = float(coef[0]) if w >= 2 else 0.0
+    b_val = float(coef[1]) if h >= 2 else 0.0
+    if not (math.isfinite(a_val) and math.isfinite(b_val)):
+        return (0.0, 0.0)
+    return (a_val, b_val)
 
 
 # ---------------------------------------------------------------------------
@@ -2520,24 +4081,66 @@ def _erode_mask_u8(valid: np.ndarray, radius: int = 1) -> np.ndarray:
 
 
 def _inpaint_depth_harmonic(depth: np.ndarray, valid: np.ndarray, iters: int = 40) -> np.ndarray:
-    """Fill masked-out foreground holes in a background depth map smoothly via nearest-seed + Laplace SOR."""
+    """Fill masked-out foreground holes in a background depth map in projective inverse-depth
+    (`1/d`, which is affine — hence exactly harmonic `Δ(1/d) = 0` — on any tilted 3D plane)."""
     if np.all(valid) or not np.any(valid):
         return depth.copy()
-    out = depth.astype(np.float32).copy()
-    # Initialize hole with nearest valid background depth via EDT or median fallback.
-    try:
-        from scipy.ndimage import distance_transform_edt as _edt
-
-        _, indices = _edt(~valid, return_indices=True)
-        out[~valid] = depth[indices[0][~valid], indices[1][~valid]]
-    except Exception:
-        out[~valid] = float(np.median(depth[valid]))
-    # Smooth Jacobi/Laplace relaxation strictly inside the masked hole.
+    d_safe = np.maximum(depth.astype(np.float64), 1e-4)
+    inv_d = 1.0 / d_safe
+    h, w = inv_d.shape
     hole = ~valid
+    min_inv = float(np.min(inv_d[valid]))
+    max_inv = float(np.max(inv_d[valid]))
+    lo_inv = min_inv * 0.25
+    hi_inv = max_inv * 4.0
+
+    # Prefer fitting a linear inverse-depth plane `1/d = a*u + b*v + c` on valid pixels (biased
+    # toward hole-border pixels when present) so tilted planar walls/floors fill without bow error.
+    seeded = False
+    vy, vx = np.nonzero(valid)
+    if len(vx) >= 6:
+        p_hole = np.pad(hole, 1, mode="constant", constant_values=False)
+        dil = (
+            p_hole[:-2, 1:-1] | p_hole[2:, 1:-1] | p_hole[1:-1, :-2] | p_hole[1:-1, 2:]
+        )
+        border = valid & dil
+        by, bx = np.nonzero(border)
+        if len(bx) >= 6:
+            sy, sx = by, bx
+        else:
+            step = max(1, len(vx) // 1024)
+            sy, sx = vy[::step], vx[::step]
+        us = (sx.astype(np.float64) + 0.5) / max(w, 1)
+        vs = (sy.astype(np.float64) + 0.5) / max(h, 1)
+        A = np.stack([us, vs, np.ones_like(us)], axis=-1)
+        if np.linalg.matrix_rank(A) == 3:
+            coef, *_ = np.linalg.lstsq(A, inv_d[sy, sx], rcond=None)
+            if np.all(np.isfinite(coef)):
+                hy, hx = np.nonzero(hole)
+                hu = (hx.astype(np.float64) + 0.5) / max(w, 1)
+                hv = (hy.astype(np.float64) + 0.5) / max(h, 1)
+                pred = coef[0] * hu + coef[1] * hv + coef[2]
+                inv_d[hy, hx] = np.clip(pred, lo_inv, hi_inv)
+                seeded = True
+
+    if not seeded:
+        try:
+            from scipy.ndimage import distance_transform_edt as _edt
+
+            _, indices = _edt(hole, return_indices=True)
+            inv_d[hole] = inv_d[indices[0][hole], indices[1][hole]]
+        except Exception:
+            inv_d[hole] = float(np.median(inv_d[valid]))
+
+    # Harmonic Laplace relaxation strictly inside the masked hole (exact zero residual on any
+    # tilted 3D plane, smoothly matches non-planar curved boundaries).
+    inv_f32 = inv_d.astype(np.float32)
     for _ in range(iters):
-        p = np.pad(out, 1, mode="edge")
+        p = np.pad(inv_f32, 1, mode="edge")
         avg = 0.25 * (p[:-2, 1:-1] + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:])
-        out[hole] = avg[hole]
+        inv_f32[hole] = avg[hole]
+    out = depth.astype(np.float32).copy()
+    out[hole] = (1.0 / np.maximum(inv_f32[hole], 1e-6)).astype(np.float32)
     return out
 
 
@@ -2661,21 +4264,53 @@ def _build_depth_sheet_mesh(
     else:
         u0, u1, v0, v1 = uv_bounds if uv_bounds is not None else (0.0, 1.0, 0.0, 1.0)
         if u0 == 0.0 and u1 == 1.0 and v0 == 0.0 and v1 == 1.0:
-            d_grid = _resample_f32_bilinear(depth.astype(np.float32), gh + 1, gw + 1)
+            d_grid_f64 = _resample_f32_bilinear(depth.astype(np.float32), gh + 1, gw + 1).astype(np.float64)
         else:
-            # Sample depth at clamped `(u, v) in [0, 1]^2` for panoramic multi-frame frustum edges.
-            us_s = np.clip(np.linspace(u0, u1, gw + 1, dtype=np.float32), 0.0, 1.0) * max(0, w_img - 1)
-            vs_s = np.clip(np.linspace(v0, v1, gh + 1, dtype=np.float32), 0.0, 1.0) * max(0, h_img - 1)
-            x0s = np.floor(us_s).astype(np.int32)
-            y0s = np.floor(vs_s).astype(np.int32)
-            x1s = np.minimum(x0s + 1, w_img - 1)
-            y1s = np.minimum(y0s + 1, h_img - 1)
-            wx = (us_s - x0s)[None, :]
-            wy = (vs_s - y0s)[:, None]
-            d32 = depth.astype(np.float32)
-            top = d32[y0s[:, None], x0s[None, :]] * (1.0 - wx) + d32[y0s[:, None], x1s[None, :]] * wx
-            bot = d32[y1s[:, None], x0s[None, :]] * (1.0 - wx) + d32[y1s[:, None], x1s[None, :]] * wx
-            d_grid = (top * (1.0 - wy) + bot * wy).astype(np.float32)
+            # Exact projective planar inverse-depth extrapolation outside `[0, 1]^2`:
+            # any flat 3D plane satisfies exact affine inverse depth `1/ahead(u, v) = a*u + b*v + c`
+            # in normalized camera UV with pixel centers `u = (x + 0.5)/W`, `v = (y + 0.5)/H`.
+            # Evaluating `1/d(u, v) = 1/d(u_c, v_c) + a*(u - u_c) + b*(v - v_c)` preserves exact
+            # observed depth inside the frustum, keeps C^0 continuity on non-planar scenes, and
+            # reproduces any tilted 3D plane across panoramic wings to floating-point precision.
+            d_src = np.asarray(depth, dtype=np.float64)
+            valid_d = np.isfinite(d_src) & (d_src > 1e-6)
+            if np.any(valid_d):
+                min_d = float(np.min(d_src[valid_d]))
+                max_d = float(np.max(d_src[valid_d]))
+                med_d = float(np.median(d_src[valid_d]))
+            else:
+                min_d = max_d = med_d = float(KERF_REST_DIST)
+            d_clean = np.where(valid_d, d_src, med_d)
+            inv_src = 1.0 / np.maximum(d_clean, 1e-6)
+
+            a_slope, b_slope = _fit_inverse_depth_plane(inv_src, valid_d)
+
+            us_1d = np.linspace(u0, u1, gw + 1, dtype=np.float64)
+            vs_1d = np.linspace(v0, v1, gh + 1, dtype=np.float64)
+            u_lo = 0.5 / w_img if w_img >= 2 else 0.5
+            u_hi = 1.0 - 0.5 / w_img if w_img >= 2 else 0.5
+            v_lo = 0.5 / h_img if h_img >= 2 else 0.5
+            v_hi = 1.0 - 0.5 / h_img if h_img >= 2 else 0.5
+            uc_1d = np.clip(us_1d, u_lo, u_hi)
+            vc_1d = np.clip(vs_1d, v_lo, v_hi)
+
+            fx = np.clip(uc_1d * w_img - 0.5, 0.0, float(max(0, w_img - 1)))
+            fy = np.clip(vc_1d * h_img - 0.5, 0.0, float(max(0, h_img - 1)))
+            x0s = np.floor(fx).astype(np.int32)
+            y0s = np.floor(fy).astype(np.int32)
+            x1s = np.minimum(x0s + 1, max(0, w_img - 1))
+            y1s = np.minimum(y0s + 1, max(0, h_img - 1))
+            wx = (fx - x0s)[None, :]
+            wy = (fy - y0s)[:, None]
+            top = inv_src[y0s[:, None], x0s[None, :]] * (1.0 - wx) + inv_src[y0s[:, None], x1s[None, :]] * wx
+            bot = inv_src[y1s[:, None], x0s[None, :]] * (1.0 - wx) + inv_src[y1s[:, None], x1s[None, :]] * wx
+            inv_clamped = top * (1.0 - wy) + bot * wy
+
+            inv_ext = inv_clamped + (a_slope * (us_1d - uc_1d))[None, :] + (b_slope * (vs_1d - vc_1d))[:, None]
+            d_min_safe = max(1e-4, 0.25 * min_d)
+            d_max_safe = max(d_min_safe * 1.01, 4.0 * max_d)
+            inv_ext = np.clip(inv_ext, 1.0 / d_max_safe, 1.0 / d_min_safe)
+            d_grid_f64 = 1.0 / inv_ext
         cell_active = np.ones((gh, gw), dtype=bool)
         edt_norm = np.zeros((gh + 1, gw + 1), dtype=np.float32)
 
@@ -2692,7 +4327,7 @@ def _build_depth_sheet_mesh(
     dir_y = forward[1] + rx * right[1] + ry * down[1]
     dir_z = forward[2] + rx * right[2] + ry * down[2]
 
-    d64 = d_grid.astype(np.float64)
+    d64 = d_grid.astype(np.float64) if mask is not None else d_grid_f64
     px = eye[0] + d64 * dir_x
     py = eye[1] + d64 * dir_y
     pz = eye[2] + d64 * dir_z
@@ -2819,6 +4454,244 @@ def _bake_mesh_atlas_and_cage(
     )
 
 
+def _parse_rust_bake_report(
+    report: dict[str, Any],
+    *,
+    atlas_p: Path,
+    spec_p: Path,
+    joints_p: Path,
+    weights_p: Path,
+    n_verts: int,
+    aw: int,
+    ah: int,
+    k_handles: int,
+) -> dict[str, Any]:
+    atlas_rgb = np.frombuffer(atlas_p.read_bytes(), dtype=np.uint8).reshape((ah, aw, 3)).copy()
+    cage_joints = None
+    cage_weights = None
+    if k_handles > 0 and joints_p.is_file() and weights_p.is_file():
+        cage_joints = np.frombuffer(joints_p.read_bytes(), dtype="<u2").reshape((n_verts, 4)).copy()
+        cage_weights = np.frombuffer(weights_p.read_bytes(), dtype="<f4").reshape((n_verts, 4)).copy()
+
+    spec_gain = report.get("specular_gain")
+    spec_dir = report.get("specular_dir_world")
+    spec_exp = report.get("specular_exponent")
+    spec_rgb = None
+    spec_report_path = report.get("out_specular_rgb_path")
+    cand_spec = Path(spec_report_path) if spec_report_path else spec_p
+    if (
+        spec_gain is not None
+        and float(spec_gain) > 0.0
+        and cand_spec.is_file()
+    ):
+        raw_spec = cand_spec.read_bytes()
+        if len(raw_spec) == ah * aw * 3:
+            spec_rgb = np.frombuffer(raw_spec, dtype=np.uint8).reshape((ah, aw, 3)).copy()
+
+    out: dict[str, Any] = {
+        "id": report.get("id"),
+        "atlas_rgb": atlas_rgb,
+        "mid_world": report["mid_world"],
+        "tall_world": report["tall_world"],
+        "bbox_min": report["bbox_min"],
+        "bbox_max": report["bbox_max"],
+        "observed_ratio": report["observed_ratio"],
+        "observed_texels": report["observed_texels"],
+        "filled_texels": report["filled_texels"],
+        "handles": report.get("handles"),
+        "cage_joints": cage_joints,
+        "cage_weights": cage_weights,
+        "light_probe": report.get("light_probe"),
+    }
+    if spec_gain is not None and float(spec_gain) > 0.0:
+        out["specular_gain"] = float(spec_gain)
+        if spec_dir is not None:
+            out["specular_dir_world"] = [float(v) for v in spec_dir]
+        if spec_exp is not None:
+            out["specular_exponent"] = float(spec_exp)
+        if spec_rgb is not None:
+            out["specular_rgb"] = spec_rgb
+    return out
+
+
+def _bake_batch_mesh_atlas_and_cage(
+    *,
+    rgb_frames: list[np.ndarray],
+    camera_keys: list[CameraKey],
+    object_jobs: list[dict[str, Any]],
+    atlas_size: tuple[int, int],
+    use_rust: bool = True,
+) -> list[dict[str, Any]]:
+    """Bake `[bg_shell, fg_0, fg_1, ...]` in a single `kerf world bake` batch call (shared frames)."""
+    if not object_jobs:
+        return []
+    kerf_bin: str | None = None
+    if use_rust:
+        try:
+            kerf_bin = _find_kerf_bin()
+        except FileNotFoundError:
+            kerf_bin = None
+
+    if kerf_bin is not None:
+        return _bake_batch_via_rust_cli(
+            kerf_bin=kerf_bin,
+            rgb_frames=rgb_frames,
+            camera_keys=camera_keys,
+            object_jobs=object_jobs,
+            atlas_size=atlas_size,
+        )
+
+    return [
+        _bake_numpy_fallback(
+            positions_world=job["positions_world"],
+            uvs=job["uvs"],
+            triangles=job["triangles"],
+            rgb_frames=rgb_frames,
+            camera_keys=camera_keys,
+            valid_masks=job["valid_masks"],
+            atlas_size=atlas_size,
+            k_handles=int(job.get("k_handles", 0)),
+        )
+        for job in object_jobs
+    ]
+
+
+def _bake_batch_via_rust_cli(
+    *,
+    kerf_bin: str,
+    rgb_frames: list[np.ndarray],
+    camera_keys: list[CameraKey],
+    object_jobs: list[dict[str, Any]],
+    atlas_size: tuple[int, int],
+) -> list[dict[str, Any]]:
+    """Write shared `obs_i.rgb` files ONCE and invoke `kerf world bake <batch_spec.json>` ONCE."""
+    aw, ah = int(atlas_size[0]), int(atlas_size[1])
+    with tempfile.TemporaryDirectory(prefix="kerf_world_batch_bake_") as td:
+        tmp = Path(td)
+        obs_specs: list[dict[str, Any]] = []
+        for fi, (rgb, ck) in enumerate(zip(rgb_frames, camera_keys)):
+            h, w, _ = rgb.shape
+            rgb_p = tmp / f"obs_{fi}.rgb"
+            rgb_p.write_bytes(np.ascontiguousarray(rgb, dtype=np.uint8).tobytes())
+            obs_specs.append(
+                {
+                    "width": int(w),
+                    "height": int(h),
+                    "rgb_path": str(rgb_p),
+                    "camera": ck.to_rust_dict(),
+                }
+            )
+
+        obj_specs: list[dict[str, Any]] = []
+        io_paths: list[tuple[Path, Path, Path, Path, int, int]] = []
+        for oi, job in enumerate(object_jobs):
+            pos_w = job["positions_world"]
+            uvs = job["uvs"]
+            tris = job["triangles"]
+            vmasks: list[np.ndarray | None] = job["valid_masks"]
+            oposes: list[SE3] | None = job.get("object_poses")
+            k_handles = int(job.get("k_handles", 0))
+            estimate_lighting = bool(job.get("estimate_lighting", False))
+
+            pos_p = tmp / f"obj_{oi}_pos.f64"
+            uv_p = tmp / f"obj_{oi}_uv.f32"
+            tri_p = tmp / f"obj_{oi}_tri.u32"
+            atlas_p = tmp / f"obj_{oi}_atlas.rgb"
+            spec_p = tmp / f"obj_{oi}_specular.rgb"
+            joints_p = tmp / f"obj_{oi}_joints.u16"
+            weights_p = tmp / f"obj_{oi}_weights.f32"
+            pos_p.write_bytes(np.ascontiguousarray(pos_w, dtype="<f8").tobytes())
+            uv_p.write_bytes(np.ascontiguousarray(uvs, dtype="<f4").tobytes())
+            tri_p.write_bytes(np.ascontiguousarray(tris, dtype="<u4").tobytes())
+
+            ospec: dict[str, Any] = {
+                "id": str(job.get("id", f"obj_{oi}")),
+                "positions_f64_path": str(pos_p),
+                "uvs_f32_path": str(uv_p),
+                "triangles_u32_path": str(tri_p),
+                "atlas_width": aw,
+                "atlas_height": ah,
+                "out_atlas_rgb_path": str(atlas_p),
+                "out_specular_rgb_path": str(spec_p),
+                "estimate_lighting": estimate_lighting,
+            }
+            if any(vm is not None for vm in vmasks):
+                mask_paths: list[str | None] = []
+                for fi, vm in enumerate(vmasks):
+                    if vm is None:
+                        mask_paths.append(None)
+                    else:
+                        mp = tmp / f"obj_{oi}_mask_{fi}.u8"
+                        mp.write_bytes(np.ascontiguousarray(vm, dtype=np.uint8).tobytes())
+                        mask_paths.append(str(mp))
+                ospec["valid_mask_paths"] = mask_paths
+            if oposes is not None and any(not p.is_identity() for p in oposes):
+                ospec["object_poses"] = [
+                    (None if p.is_identity() else p.to_rigid_pose_dict()) for p in oposes
+                ]
+            if k_handles > 0:
+                ospec["k_handles"] = k_handles
+                ospec["out_cage_joints_path"] = str(joints_p)
+                ospec["out_cage_weights_path"] = str(weights_p)
+
+            obj_specs.append(ospec)
+            io_paths.append((atlas_p, spec_p, joints_p, weights_p, len(pos_w), k_handles))
+
+        batch_spec = {"observations": obs_specs, "objects": obj_specs}
+        spec_p_json = tmp / "batch_spec.json"
+        spec_p_json.write_text(json.dumps(batch_spec), encoding="utf-8")
+        proc = subprocess.run(
+            [kerf_bin, "world", "bake", str(spec_p_json)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err_txt = proc.stderr.strip()
+            # Compatibility fallback only when running against a pre-batch `kerf` binary that
+            # rejects `WorldBakeBatchSpec` for lacking top-level `positions_f64_path`.
+            if "positions_f64_path" in err_txt and "WorldBakeSpec requires" in err_txt:
+                return [
+                    _bake_via_rust_cli(
+                        kerf_bin=kerf_bin,
+                        positions_world=job["positions_world"],
+                        uvs=job["uvs"],
+                        triangles=job["triangles"],
+                        rgb_frames=rgb_frames,
+                        camera_keys=camera_keys,
+                        valid_masks=job["valid_masks"],
+                        object_poses=job.get("object_poses"),
+                        atlas_size=atlas_size,
+                        k_handles=int(job.get("k_handles", 0)),
+                        estimate_lighting=bool(job.get("estimate_lighting", False)),
+                    )
+                    for job in object_jobs
+                ]
+            raise RuntimeError(f"`kerf world bake` batch failed ({proc.returncode}): {err_txt}")
+
+        batch_report = json.loads(proc.stdout)
+        reports = batch_report.get("objects")
+        if not isinstance(reports, list) or len(reports) != len(object_jobs):
+            raise RuntimeError(
+                f"`kerf world bake` batch returned {0 if not isinstance(reports, list) else len(reports)} "
+                f"report(s), expected {len(object_jobs)}"
+            )
+        return [
+            _parse_rust_bake_report(
+                rep,
+                atlas_p=atlas_p,
+                spec_p=spec_p,
+                joints_p=joints_p,
+                weights_p=weights_p,
+                n_verts=n_verts,
+                aw=aw,
+                ah=ah,
+                k_handles=k_handles,
+            )
+            for rep, (atlas_p, spec_p, joints_p, weights_p, n_verts, k_handles) in zip(reports, io_paths)
+        ]
+
+
 def _bake_via_rust_cli(
     *,
     kerf_bin: str,
@@ -2840,6 +4713,7 @@ def _bake_via_rust_cli(
         uv_p = tmp / "uv.f32"
         tri_p = tmp / "tri.u32"
         atlas_p = tmp / "atlas.rgb"
+        spec_p = tmp / "specular.rgb"
         pos_p.write_bytes(np.ascontiguousarray(positions_world, dtype="<f8").tobytes())
         uv_p.write_bytes(np.ascontiguousarray(uvs, dtype="<f4").tobytes())
         tri_p.write_bytes(np.ascontiguousarray(triangles, dtype="<u4").tobytes())
@@ -2871,6 +4745,7 @@ def _bake_via_rust_cli(
             "atlas_width": aw,
             "atlas_height": ah,
             "out_atlas_rgb_path": str(atlas_p),
+            "out_specular_rgb_path": str(spec_p),
             "estimate_lighting": bool(estimate_lighting),
         }
         joints_p = tmp / "joints.u16"
@@ -2880,10 +4755,10 @@ def _bake_via_rust_cli(
             spec["out_cage_joints_path"] = str(joints_p)
             spec["out_cage_weights_path"] = str(weights_p)
 
-        spec_p = tmp / "spec.json"
-        spec_p.write_text(json.dumps(spec), encoding="utf-8")
+        spec_p_json = tmp / "spec.json"
+        spec_p_json.write_text(json.dumps(spec), encoding="utf-8")
         proc = subprocess.run(
-            [kerf_bin, "world", "bake", str(spec_p)],
+            [kerf_bin, "world", "bake", str(spec_p_json)],
             capture_output=True,
             text=True,
             check=False,
@@ -2891,28 +4766,17 @@ def _bake_via_rust_cli(
         if proc.returncode != 0:
             raise RuntimeError(f"`kerf world bake` failed ({proc.returncode}): {proc.stderr.strip()}")
         report = json.loads(proc.stdout)
-        atlas_rgb = np.frombuffer(atlas_p.read_bytes(), dtype=np.uint8).reshape((ah, aw, 3)).copy()
-        cage_joints = None
-        cage_weights = None
-        if k_handles > 0 and joints_p.is_file() and weights_p.is_file():
-            n_v = len(positions_world)
-            cage_joints = np.frombuffer(joints_p.read_bytes(), dtype="<u2").reshape((n_v, 4)).copy()
-            cage_weights = np.frombuffer(weights_p.read_bytes(), dtype="<f4").reshape((n_v, 4)).copy()
-
-        return {
-            "atlas_rgb": atlas_rgb,
-            "mid_world": report["mid_world"],
-            "tall_world": report["tall_world"],
-            "bbox_min": report["bbox_min"],
-            "bbox_max": report["bbox_max"],
-            "observed_ratio": report["observed_ratio"],
-            "observed_texels": report["observed_texels"],
-            "filled_texels": report["filled_texels"],
-            "handles": report.get("handles"),
-            "cage_joints": cage_joints,
-            "cage_weights": cage_weights,
-            "light_probe": report.get("light_probe"),
-        }
+        return _parse_rust_bake_report(
+            report,
+            atlas_p=atlas_p,
+            spec_p=spec_p,
+            joints_p=joints_p,
+            weights_p=weights_p,
+            n_verts=len(positions_world),
+            aw=aw,
+            ah=ah,
+            k_handles=k_handles,
+        )
 
 
 def _spatial_handle_tag(d: Sequence[float]) -> str:

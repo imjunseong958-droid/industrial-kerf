@@ -127,8 +127,9 @@ fn is_generator(clip: &Clip, id: &str) -> bool {
     matches!(&clip.content, Content::Generator { fx, .. } if fx == id)
 }
 
-/// Evaluate a `gen=camera@1` clip along shortest $SE(3)$ geodesics between bracketing keyframe
-/// timestamps when `geodesic=true` is enabled.
+/// Evaluate a `gen=camera@1` clip along shortest $SE(3)$ geodesics (or a $C^2$ cumulative cubic
+/// Hermite spline when `cubic=true` and `key_times.len() >= 3`) between keyframe timestamps when
+/// `geodesic=true` is enabled.
 fn geodesic_camera(
     clip: &Clip,
     def: Option<&FxDef>,
@@ -217,7 +218,7 @@ fn geodesic_camera(
         let fov_at = {
             let v = gen_num("fov");
             if v > 0.0 {
-                v
+                v.clamp(1.0, 170.0)
             } else {
                 Camera::RESTING_FOV
             }
@@ -230,10 +231,29 @@ fn geodesic_camera(
             fov: fov_at,
         }
     };
-    let p0 = kerf_geom::lie::Se3::from_lens(&lens_at(t0), (width, height));
-    let p1 = kerf_geom::lie::Se3::from_lens(&lens_at(t1), (width, height));
-    let pose = p0.interpolate(&p1, alpha);
-    let focal = height / 2.0 / (fov.clamp(1.0, 179.0).to_radians() / 2.0).tan();
+    let cubic = matches!(generated(def, clip, "cubic", at), Some(Value::Bool(true)));
+    let pose = if cubic && key_times.len() >= 3 {
+        let keys: Vec<(f64, kerf_geom::lie::Se3)> = key_times
+            .iter()
+            .map(|&kt| {
+                (
+                    kt.seconds(),
+                    kerf_geom::lie::Se3::from_lens(&lens_at(kt), (width, height)),
+                )
+            })
+            .collect();
+        let eval_t = if interp == kerf_model::Interp::Linear {
+            clip_time.seconds()
+        } else {
+            t0.seconds() + alpha * (t1 - t0).seconds()
+        };
+        kerf_geom::lie::Se3::eval_cubic_spline(&keys, eval_t)
+    } else {
+        let p0 = kerf_geom::lie::Se3::from_lens(&lens_at(t0), (width, height));
+        let p1 = kerf_geom::lie::Se3::from_lens(&lens_at(t1), (width, height));
+        p0.interpolate(&p1, alpha)
+    };
+    let focal = height / 2.0 / (fov.clamp(1.0, 170.0).to_radians() / 2.0).tan();
     let mut cam = pose.to_camera(focal, (width / 2.0, height / 2.0), height);
     if let Some(rig) = rig {
         cam.eye = rig.point(cam.eye);
@@ -242,6 +262,179 @@ fn geodesic_camera(
         cam.forward = unit(rig.way(cam.forward));
     }
     Some(cam)
+}
+
+/// Evaluate a `gen=mesh@1` clip's rigid 6-DOF pose along shortest $SE(3)$ geodesics (or a $C^2$
+/// cumulative cubic Hermite spline when `cubic=true` and `key_times.len() >= 3`) when
+/// `geodesic=true` is enabled.
+fn geodesic_mesh_plane(
+    scene: &Scene,
+    clip: &Clip,
+    size: (f64, f64),
+    placement: &Placement,
+) -> Option<Plane> {
+    if !is_generator(clip, "mesh") {
+        return None;
+    }
+    let def = Catalog::builtin().fx("mesh");
+    let at = placement.at();
+    if !matches!(
+        generated(def, clip, "geodesic", at),
+        Some(Value::Bool(true))
+    ) {
+        return None;
+    }
+    let time = placement.time();
+    let mut key_times: Vec<Time> = Vec::new();
+    for name in ["x", "y", "z", "rotate_x", "rotate_y", "rotation"] {
+        if let Param::Animated(keys) = param(clip, name) {
+            for k in keys {
+                key_times.push(k.at);
+            }
+        }
+    }
+    key_times.sort_unstable();
+    key_times.dedup();
+    if key_times.len() < 2 {
+        return None;
+    }
+    let next_idx = key_times.partition_point(|&t| t <= time);
+    let (Some(left_idx), Some(&t1)) = (next_idx.checked_sub(1), key_times.get(next_idx)) else {
+        return None;
+    };
+    let t0 = key_times[left_idx];
+    let span = (t1 - t0).flicks() as f64;
+    if span <= 0.0 {
+        return None;
+    }
+    let raw_t = ((time - t0).flicks() as f64 / span).clamp(0.0, 1.0);
+    let mut interp = kerf_model::Interp::Linear;
+    for name in ["rotate_x", "rotate_y", "rotation", "x", "y", "z"] {
+        if let Param::Animated(keys) = param(clip, name)
+            && let Some(k) = keys.iter().find(|k| k.at == t0)
+        {
+            interp = k.interp;
+            break;
+        }
+    }
+    let alpha = interp.curve(raw_t);
+    let (cw, ch) = (scene.camera.center.0 * 2.0, scene.camera.height);
+    let pose_at = |t_clip: Time| -> kerf_geom::lie::Se3 {
+        let own = |name: &str| number(&param(clip, name).value_at(t_clip));
+        let rot = kerf_geom::lie::Quat::from_euler_yxz_deg(
+            own("rotate_x"),
+            own("rotate_y"),
+            own("rotation"),
+        );
+        let trans = [own("x") * cw, own("y") * ch, own("z") * ch];
+        kerf_geom::lie::Se3::new(rot, trans)
+    };
+    let cubic = matches!(generated(def, clip, "cubic", at), Some(Value::Bool(true)));
+    let pose = if cubic && key_times.len() >= 3 {
+        let keys: Vec<(f64, kerf_geom::lie::Se3)> = key_times
+            .iter()
+            .map(|&kt| (kt.seconds(), pose_at(kt)))
+            .collect();
+        let eval_t = if interp == kerf_model::Interp::Linear {
+            time.seconds()
+        } else {
+            t0.seconds() + alpha * (t1 - t0).seconds()
+        };
+        kerf_geom::lie::Se3::eval_cubic_spline(&keys, eval_t)
+    } else {
+        pose_at(t0).interpolate(&pose_at(t1), alpha)
+    };
+    let (base, _) = lifted(
+        &placement.to_output,
+        size,
+        scene.camera.center,
+        [0.0; 3],
+        None,
+    );
+    let len_x = dot(base.x, base.x).sqrt().max(1e-9);
+    let len_y = dot(base.y, base.y).sqrt().max(1e-9);
+    let sx_sign = if number(&param(clip, "scale_x").value_at(time)) < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    let sy_sign = if number(&param(clip, "scale_y").value_at(time)) < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    let [rx, ry, _] = pose.rot.to_basis();
+    let mut across = times(rx, len_x * sx_sign);
+    let mut down = times(ry, len_y * sy_sign);
+    let mut middle = pose.trans;
+    let mut origin = minus(
+        minus(middle, times(across, size.0 / 2.0)),
+        times(down, size.1 / 2.0),
+    );
+    if let Some(carried) = scene.carried.get(&clip.id) {
+        across = carried.apply_vec(across);
+        down = carried.apply_vec(down);
+        middle = carried.apply(middle);
+        origin = carried.apply(origin);
+    }
+    let perpendicular = cross(across, down);
+    Some(Plane {
+        origin,
+        across,
+        down,
+        perpendicular,
+        area: dot(perpendicular, perpendicular),
+        normal: unit(perpendicular),
+        middle,
+    })
+}
+
+/// Parse 27 finite linear RGB Order-2 Spherical Harmonics coefficients `[r0..r8, g0..g8, b0..b8]`
+/// separated by commas and/or whitespace.
+fn parse_sh_coeffs(text: &str) -> Option<[[f32; 9]; 3]> {
+    let vals: Vec<f32> = text
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<f32>().ok().filter(|v| v.is_finite()))
+        .collect::<Option<Vec<f32>>>()?;
+    if vals.len() != 27 {
+        return None;
+    }
+    let mut out = [[0.0f32; 9]; 3];
+    for c in 0..3 {
+        out[c].copy_from_slice(&vals[c * 9..(c + 1) * 9]);
+    }
+    Some(out)
+}
+
+/// Evaluate real Order-2 Spherical Harmonics irradiance `max(E(n), 0)` for unit world normal
+/// `n = [nx, ny, nz]`.
+///
+/// Uses the exact unnormalized 9-term polynomial basis matching standard Ramamoorthi–Hanrahan
+/// least-squares SH normal equations (shared identically by `kerf-gpu/src/depth.wgsl::sh_eval`,
+/// `world_atlas.rs`, and `python/kerf/world.py`):
+/// `B(n) = [1.0, ny, nz, nx, nx*ny, ny*nz, 3*nz*nz - 1.0, nx*nz, nx*nx - ny*ny]`.
+#[inline]
+fn eval_sh_order2(coeffs: &[[f32; 9]; 3], normal: Vector) -> [f32; 3] {
+    let (x, y, z) = (normal[0] as f32, normal[1] as f32, normal[2] as f32);
+    let basis = [
+        1.0,
+        y,
+        z,
+        x,
+        x * y,
+        y * z,
+        3.0 * z * z - 1.0,
+        x * z,
+        x * x - y * y,
+    ];
+    [0, 1, 2].map(|c| {
+        let mut acc = 0.0f32;
+        for k in 0..9 {
+            acc += coeffs[c][k] * basis[k];
+        }
+        acc.max(0.0)
+    })
 }
 
 /// A light on the scene, with how much what is in its way takes of it, from 0 to 1, and how wide it
@@ -255,6 +448,12 @@ enum Light {
     /// All around, from what shows on a track, once it is read: its color, the track, and what comes
     /// of it from each way.
     Environment([f32; 3], String, Option<Irradiance>),
+    /// Order-2 real Spherical Harmonics environment light (`tint` = linear `color * intensity`,
+    /// `coeffs` = `[[r0..r8], [g0..g8], [b0..b8]]` over basis `[1, ny, nz, nx, nx*ny, ny*nz, 3*nz*nz - 1, nx*nz, nx*nx - ny*ny]`).
+    Sh {
+        tint: [f32; 3],
+        coeffs: [[f32; 9]; 3],
+    },
 }
 
 /// How much light comes to a surface facing each way, from a picture wrapped all around it as a
@@ -585,10 +784,21 @@ impl Scene {
                         Some(Value::Text(track)) if !track.is_empty() => Some(track),
                         _ => None,
                     };
+                    let sh_text = match generated(def, clip, "sh_coeffs", at) {
+                        Some(Value::Text(text)) if !text.trim().is_empty() => Some(text),
+                        _ => None,
+                    };
                     lights.push(match generated(def, clip, "kind", at) {
                         Some(Value::Enum(kind)) if kind == "ambient" => Light::Ambient(color),
                         Some(Value::Enum(kind)) if kind == "environment" => match image {
                             Some(track) => Light::Environment(color, track, None),
+                            None => Light::Ambient(color),
+                        },
+                        Some(Value::Enum(kind)) if kind == "sh" => match sh_text {
+                            Some(text) => Light::Sh {
+                                tint: color,
+                                coeffs: parse_sh_coeffs(&text).unwrap_or([[0.0; 9]; 3]),
+                            },
                             None => Light::Ambient(color),
                         },
                         Some(Value::Enum(kind)) if kind == "directional" => {
@@ -984,11 +1194,6 @@ impl Scene {
         )
     }
 
-    /// Whether the scene has XPBD rigid-body kinematic state requiring analytical twist motion.
-    pub(super) fn has_simulated(&self) -> bool {
-        !self.simulated.is_empty()
-    }
-
     /// How near what is `ahead` along the camera's way is, as a depth pass says it, from 1 at the
     /// camera toward 0 far away: a half where a clip at `z=0` stands before a camera left where it
     /// is. It goes by one over the distance, as a model that reads depth is given it, and by no
@@ -1357,6 +1562,13 @@ impl Scene {
                         sum[c] += (k_d_ibl[c] * diff_env[c] + r_spec_ibl[c] * spec_env) * color[c];
                     }
                 }
+                Light::Sh { tint, coeffs } => {
+                    let diff_sh = eval_sh_order2(coeffs, n);
+                    let spec_sh = eval_sh_order2(coeffs, refl);
+                    for c in 0..3 {
+                        sum[c] += (k_d_ibl[c] * diff_sh[c] + r_spec_ibl[c] * spec_sh[c]) * tint[c];
+                    }
+                }
                 Light::Point(place, color, shadow, radius) => {
                     let to = minus(*place, at);
                     let way = unit(to);
@@ -1467,6 +1679,15 @@ impl Scene {
                     let seen = outside || dot(minus(self.camera.eye, at), normal) >= 0.0;
                     let light = table.toward(if seen { normal } else { times(normal, -1.0) });
                     for ((sum, light), color) in sum.iter_mut().zip(light).zip(color) {
+                        *sum += light * color;
+                    }
+                    continue;
+                }
+                Light::Sh { tint, coeffs } => {
+                    let seen = outside || dot(minus(self.camera.eye, at), normal) >= 0.0;
+                    let n = if seen { normal } else { times(normal, -1.0) };
+                    let diff_sh = eval_sh_order2(coeffs, n);
+                    for ((sum, light), color) in sum.iter_mut().zip(diff_sh).zip(tint) {
                         *sum += light * color;
                     }
                     continue;
@@ -1763,6 +1984,9 @@ impl Plane {
                 middle,
             };
         }
+        if let Some(plane) = geodesic_mesh_plane(scene, clip, size, placement) {
+            return plane;
+        }
         let read = |name: &str| number(&param(clip, name).value_at(time));
         let numbers = [
             read("z") * scene.camera.height,
@@ -1963,10 +2187,12 @@ impl Scene {
     /// How this scene is seen and lit, for the GPU: its world from the eye, in 32 bits.
     pub(super) fn seen(&self) -> kerf_gpu::depth::Seen {
         use kerf_gpu::depth::{Light as GpuLight, LightKind};
+        let mut sh_lights = Vec::new();
         let lights = self
             .lights
             .iter()
-            .map(|light| match light {
+            .enumerate()
+            .map(|(index, light)| match light {
                 Light::Ambient(color) => GpuLight {
                     kind: LightKind::Ambient,
                     place: [0.0; 3],
@@ -1995,6 +2221,16 @@ impl Scene {
                     shadow: 0.0,
                     wide: 0.0,
                 },
+                Light::Sh { tint, coeffs } => {
+                    sh_lights.push((index, *coeffs));
+                    GpuLight {
+                        kind: LightKind::Sh,
+                        place: [0.0; 3],
+                        color: *tint,
+                        shadow: 0.0,
+                        wide: 0.0,
+                    }
+                }
             })
             .collect();
         kerf_gpu::depth::Seen {
@@ -2011,6 +2247,7 @@ impl Scene {
                 .collect(),
             share: share() as f32,
             materials: Vec::new(),
+            sh_lights,
         }
     }
 

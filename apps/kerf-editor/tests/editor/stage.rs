@@ -14,7 +14,7 @@ use kerf_editor::focus::{
 use kerf_editor::model::{Clip, Snapshot, SnapshotShow, Timeline};
 use kerf_editor::session::{fitted_size, resample_bgra};
 use kerf_editor::stage::overlay::{
-    canvas_of, dragged, drawn, follow_point, mask_add, mask_names, mask_set, masks_of,
+    camera_at, canvas_of, dragged, drawn, follow_point, mask_add, mask_names, mask_set, masks_of,
     new_mask_name, overlap_at, parse_path, path_holds, path_of, path_text, placement, property_at,
     sampled, sampled_point_for, start_path, with_point_on, Affine, MotionPath, Outline, Overlap,
     Projective, Props, Pt, DRAW_LEAST, SAMPLED_STEPS,
@@ -2802,4 +2802,680 @@ fn finish_scopes_bin_sdr_and_16bit_hdr_pq_signals() {
         (nits - 1000.0).abs() < 25.0,
         "expected ~1000 nit peak for PQ 0.7518, got {nits}"
     );
+}
+
+#[test]
+fn track_camera_multishot_state_and_notice_summary() {
+    let mut state = EditorState::default();
+    state.apply(&event(json!({
+        "type": "track_camera",
+        "status": "ready",
+        "cameraClip": "cam1",
+        "cameraClips": ["cam1", "cam2", "cam3"],
+        "regime": "parallax_se3",
+        "fovDeg": 38.5,
+        "keyframes": 18,
+        "meanReprojPx": 0.31,
+        "shots": 3,
+        "shotGroups": 2,
+        "cutsDetected": 2
+    })));
+    assert!(!state.track_camera.running);
+    assert_eq!(state.track_camera.camera_clip.as_deref(), Some("cam1"));
+    assert_eq!(
+        state.track_camera.camera_clips,
+        vec!["cam1", "cam2", "cam3"]
+    );
+    assert_eq!(state.track_camera.shots, Some(3));
+    assert_eq!(state.track_camera.shot_groups, Some(2));
+    assert_eq!(
+        state.notices.last().map(|n| n.text.as_str()),
+        Some("Tracked 3 camera shots · 2 groups (parallax_se3 · 0.31 px)")
+    );
+
+    // Running event retains last telemetry until the next Ready result arrives.
+    state.apply(&event(json!({
+        "type": "track_camera",
+        "status": "running"
+    })));
+    assert!(state.track_camera.running);
+    assert_eq!(
+        state.track_camera.camera_clips,
+        vec!["cam1", "cam2", "cam3"]
+    );
+    assert_eq!(state.track_camera.shot_groups, Some(2));
+
+    // Two shots relocalized into one unified visual-location group use singular "1 group".
+    state.apply(&event(json!({
+        "type": "track_camera",
+        "status": "ready",
+        "cameraClips": ["cam4", "cam5"],
+        "regime": "pure_rotation",
+        "shots": 2,
+        "shotGroups": 1
+    })));
+    assert_eq!(state.track_camera.camera_clip.as_deref(), Some("cam4"));
+    assert_eq!(state.track_camera.camera_clips, vec!["cam4", "cam5"]);
+    assert_eq!(state.track_camera.shot_groups, Some(1));
+    assert_eq!(
+        state.notices.last().map(|n| n.text.as_str()),
+        Some("Tracked 2 camera shots · 1 group (pure_rotation)")
+    );
+
+    // Legacy single-shot payload without `cameraClips`/`shots`/`shotGroups` clears stale counts.
+    state.apply(&event(json!({
+        "type": "track_camera",
+        "status": "ready",
+        "cameraClip": "cam6",
+        "regime": "static",
+        "meanReprojPx": 0.05
+    })));
+    assert_eq!(state.track_camera.camera_clip.as_deref(), Some("cam6"));
+    assert_eq!(state.track_camera.camera_clips, vec!["cam6"]);
+    assert_eq!(state.track_camera.shots, None);
+    assert_eq!(state.track_camera.shot_groups, None);
+    assert_eq!(
+        state.notices.last().map(|n| n.text.as_str()),
+        Some("Tracked camera cam6 (static · 0.05 px)")
+    );
+}
+
+#[test]
+fn three_d_camera_overlay_lossless_geodesic_cubic_and_look_at_framing() {
+    use kerf_editor::model::TimelineShow;
+
+    let canvas = (1280.0_f64, 720.0_f64);
+    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let norm3 = |a: [f64; 3]| dot3(a, a).sqrt();
+    let sub3 = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let assert_orthonormal = |r: [f64; 3], d: [f64; 3], f: [f64; 3], label: &str| {
+        assert!((norm3(r) - 1.0).abs() < 1e-12, "{label}: |right|");
+        assert!((norm3(d) - 1.0).abs() < 1e-12, "{label}: |down|");
+        assert!((norm3(f) - 1.0).abs() < 1e-12, "{label}: |forward|");
+        assert!(dot3(r, d).abs() < 1e-12, "{label}: right.down");
+        assert!(dot3(r, f).abs() < 1e-12, "{label}: right.forward");
+        assert!(dot3(d, f).abs() < 1e-12, "{label}: down.forward");
+    };
+
+    // 1. Lossless `pose.to_camera` near gimbal lock (tilt = 89.999998 deg, cos_tilt < 1e-7, roll = 90 deg)
+    //    plus FOV clamping to [1, 170] and parent `null` rig transform.
+    //    A lossy `to_lens` -> `Camera::of` round-trip drops azimuth into `roll` and mis-aims
+    //    `forward` by ~4.9e-8 here.
+    let tilt_deg = 89.999998_f64;
+    let gimbal_tl = Timeline::from_value(&json!({
+        "id": "s1",
+        "width": 1280,
+        "height": 720,
+        "fps": 24,
+        "tracks": [{
+            "id": "V1",
+            "kind": "video",
+            "enabled": true,
+            "clips": [
+                {
+                    "id": "rig",
+                    "kind": "generator",
+                    "fx": "null",
+                    "enabled": true,
+                    "timelineStart": 0.0,
+                    "duration": 2.0,
+                    "props": {"x": 0.1, "y": -0.05, "z": 0.4, "rotate_y": 25.0, "rotation": 15.0}
+                },
+                {
+                    "id": "cam_free",
+                    "kind": "generator",
+                    "fx": "camera",
+                    "enabled": true,
+                    "timelineStart": 0.0,
+                    "duration": 2.0,
+                    "props": {
+                        "geodesic": true,
+                        "tilt": [
+                            {"frame": 0, "at": 0.0, "value": tilt_deg, "interp": "linear"},
+                            {"frame": 24, "at": 1.0, "value": tilt_deg, "interp": "linear"}
+                        ],
+                        "pan": 0.0,
+                        "roll": 90.0,
+                        "fov": [
+                            {"frame": 0, "at": 0.0, "value": 0.2, "interp": "linear"},
+                            {"frame": 24, "at": 1.0, "value": 210.0, "interp": "linear"}
+                        ]
+                    }
+                }
+            ]
+        }]
+    }));
+    let cam_lo = camera_at(&gimbal_tl, canvas, 0.0);
+    let expected_fwd = [
+        0.0,
+        -tilt_deg.to_radians().sin(),
+        tilt_deg.to_radians().cos(),
+    ];
+    assert!(
+        norm3(sub3(cam_lo.forward, expected_fwd)) < 1e-12,
+        "lossless to_camera must preserve forward at gimbal lock: got {:?}, expected {:?}",
+        cam_lo.forward,
+        expected_fwd
+    );
+    assert_orthonormal(cam_lo.right, cam_lo.down, cam_lo.forward, "gimbal");
+    let expected_focal_min = canvas.1 / 2.0 / (1.0_f64.to_radians() / 2.0).tan();
+    assert!((cam_lo.focal - expected_focal_min).abs() < 1e-6);
+    let cam_hi = camera_at(&gimbal_tl, canvas, 0.99);
+    let expected_focal_max = canvas.1 / 2.0 / (170.0_f64.to_radians() / 2.0).tan();
+    assert!((cam_hi.focal - expected_focal_max).abs() < 1e-6);
+
+    let rigged_tl = Timeline::from_value(&json!({
+        "id": "s1",
+        "width": 1280,
+        "height": 720,
+        "fps": 24,
+        "tracks": [{
+            "id": "V1",
+            "kind": "video",
+            "enabled": true,
+            "clips": [
+                {
+                    "id": "rig",
+                    "kind": "generator",
+                    "fx": "null",
+                    "enabled": true,
+                    "timelineStart": 0.0,
+                    "duration": 2.0,
+                    "props": {"x": 0.1, "y": -0.05, "z": 0.4, "rotate_y": 25.0, "rotation": 15.0}
+                },
+                {
+                    "id": "cam_rigged",
+                    "kind": "generator",
+                    "fx": "camera",
+                    "parent": "rig",
+                    "enabled": true,
+                    "timelineStart": 0.0,
+                    "duration": 2.0,
+                    "props": {
+                        "geodesic": true,
+                        "pan": [
+                            {"frame": 0, "at": 0.0, "value": -10.0, "interp": "linear"},
+                            {"frame": 24, "at": 1.0, "value": 20.0, "interp": "linear"}
+                        ]
+                    }
+                }
+            ]
+        }]
+    }));
+    let cam_rig = camera_at(&rigged_tl, canvas, 0.5);
+    assert_orthonormal(cam_rig.right, cam_rig.down, cam_rig.forward, "rigged");
+    assert!(norm3(sub3(cam_rig.eye, cam_lo.eye)) > 10.0);
+
+    // 2. `cubic=true` cumulative cubic Hermite spline on SE(3): exact keyframe interpolation,
+    //    distinct interior path vs piecewise geodesic, C^1 twist continuity across interior key,
+    //    and eased time reparameterization parity.
+    let mk_cam_spline = |cubic: bool, interp0: &str| {
+        Timeline::from_value(&json!({
+            "id": "s1",
+            "width": 1280,
+            "height": 720,
+            "fps": 24,
+            "tracks": [{
+                "id": "V1",
+                "kind": "video",
+                "enabled": true,
+                "clips": [{
+                    "id": "cam1",
+                    "kind": "generator",
+                    "fx": "camera",
+                    "enabled": true,
+                    "timelineStart": 0.0,
+                    "duration": 3.0,
+                    "props": {
+                        "geodesic": true,
+                        "cubic": cubic,
+                        "fov": 45.0,
+                        "x": [
+                            {"frame": 0, "at": 0.0, "value": -0.3, "interp": interp0},
+                            {"frame": 24, "at": 1.0, "value": 0.0, "interp": "linear"},
+                            {"frame": 48, "at": 2.0, "value": 0.4, "interp": "linear"}
+                        ],
+                        "y": [
+                            {"frame": 0, "at": 0.0, "value": 0.0, "interp": interp0},
+                            {"frame": 24, "at": 1.0, "value": -0.25, "interp": "linear"},
+                            {"frame": 48, "at": 2.0, "value": 0.15, "interp": "linear"}
+                        ],
+                        "z": [
+                            {"frame": 0, "at": 0.0, "value": 0.0, "interp": interp0},
+                            {"frame": 24, "at": 1.0, "value": 0.6, "interp": "linear"},
+                            {"frame": 48, "at": 2.0, "value": -0.2, "interp": "linear"}
+                        ],
+                        "pan": [
+                            {"frame": 0, "at": 0.0, "value": -35.0, "interp": interp0},
+                            {"frame": 24, "at": 1.0, "value": 5.0, "interp": "linear"},
+                            {"frame": 48, "at": 2.0, "value": 45.0, "interp": "linear"}
+                        ],
+                        "tilt": [
+                            {"frame": 0, "at": 0.0, "value": 15.0, "interp": interp0},
+                            {"frame": 24, "at": 1.0, "value": -22.0, "interp": "linear"},
+                            {"frame": 48, "at": 2.0, "value": 18.0, "interp": "linear"}
+                        ],
+                        "roll": [
+                            {"frame": 0, "at": 0.0, "value": -15.0, "interp": interp0},
+                            {"frame": 24, "at": 1.0, "value": 12.0, "interp": "linear"},
+                            {"frame": 48, "at": 2.0, "value": -10.0, "interp": "linear"}
+                        ]
+                    }
+                }]
+            }]
+        }))
+    };
+    let tl_geo = mk_cam_spline(false, "linear");
+    let tl_cub = mk_cam_spline(true, "linear");
+    let tl_cub_ease = mk_cam_spline(true, "ease");
+
+    for kt in [0.0, 1.0, 2.0] {
+        let g = camera_at(&tl_geo, canvas, kt);
+        let c = camera_at(&tl_cub, canvas, kt);
+        assert!(norm3(sub3(g.eye, c.eye)) < 1e-10, "keyframe t={kt} eye");
+        assert!(
+            norm3(sub3(g.forward, c.forward)) < 1e-12,
+            "keyframe t={kt} fwd"
+        );
+        assert_orthonormal(c.right, c.down, c.forward, "cubic keyframe");
+    }
+    let mid_geo = camera_at(&tl_geo, canvas, 0.5);
+    let mid_cub = camera_at(&tl_cub, canvas, 0.5);
+    assert!(
+        norm3(sub3(mid_geo.eye, mid_cub.eye)) > 5.0,
+        "cubic=true must depart from piecewise geodesic on curved 3-key path"
+    );
+    assert!(norm3(sub3(mid_geo.forward, mid_cub.forward)) > 0.01);
+
+    // Check C^1 continuity of eye velocity and forward angular rate across interior keyframe t=1.0.
+    let h = 1e-4_f64;
+    let vel_jump = |tl: &Timeline| -> (f64, f64) {
+        let cm = camera_at(tl, canvas, 1.0 - h);
+        let c0 = camera_at(tl, canvas, 1.0);
+        let cp = camera_at(tl, canvas, 1.0 + h);
+        let vl = sub3(c0.eye, cm.eye).map(|v| v / h);
+        let vr = sub3(cp.eye, c0.eye).map(|v| v / h);
+        let fl = sub3(c0.forward, cm.forward).map(|v| v / h);
+        let fr = sub3(cp.forward, c0.forward).map(|v| v / h);
+        (norm3(sub3(vr, vl)), norm3(sub3(fr, fl)))
+    };
+    let (geo_dv, geo_df) = vel_jump(&tl_geo);
+    let (cub_dv, cub_df) = vel_jump(&tl_cub);
+    assert!(
+        geo_dv > 50.0 && geo_df > 0.2,
+        "expected corner on piecewise geodesic"
+    );
+    assert!(
+        cub_dv < 0.25 && cub_df < 2e-3,
+        "cubic=true must be C^1 continuous across interior keyframe: dv={cub_dv}, df={cub_df}"
+    );
+
+    // Eased reparameterization matches linear spline sampled at `t0 + Interp::Ease.curve(raw_t) * span`.
+    let raw_t = 0.35;
+    let eased_t = kerf_editor::model::Interp::Ease.curve(raw_t);
+    let c_eased = camera_at(&tl_cub_ease, canvas, raw_t);
+    let c_ref = camera_at(&tl_cub, canvas, eased_t);
+    assert!(norm3(sub3(c_eased.eye, c_ref.eye)) < 1e-10);
+    assert!(norm3(sub3(c_eased.forward, c_ref.forward)) < 1e-12);
+
+    // 3. `look_at` aiming (plain, rigged target, pan/tilt/roll offset, geodesic eye, past target end).
+    let look_tl = Timeline::from_value(&json!({
+        "id": "s1",
+        "width": 1280,
+        "height": 720,
+        "fps": 24,
+        "tracks": [{
+            "id": "V1",
+            "kind": "video",
+            "enabled": true,
+            "clips": [
+                {
+                    "id": "n1",
+                    "kind": "generator",
+                    "fx": "null",
+                    "enabled": true,
+                    "timelineStart": 0.0,
+                    "duration": 4.0,
+                    "props": {"x": 0.08, "y": 0.04, "z": 0.5, "rotate_y": 20.0}
+                },
+                {
+                    "id": "m1",
+                    "kind": "generator",
+                    "fx": "mesh",
+                    "parent": "n1",
+                    "enabled": true,
+                    "timelineStart": 0.0,
+                    "duration": 2.0,
+                    "props": {"x": 0.25, "y": -0.18, "z": 2.2, "height": 1.6, "scale": 1.0}
+                },
+                {
+                    "id": "cam1",
+                    "kind": "generator",
+                    "fx": "camera",
+                    "enabled": true,
+                    "timelineStart": 0.0,
+                    "duration": 4.0,
+                    "props": {
+                        "geodesic": true,
+                        "look_at": "m1",
+                        "x": [
+                            {"frame": 0, "at": 0.0, "value": -0.35, "interp": "linear"},
+                            {"frame": 48, "at": 2.0, "value": 0.30, "interp": "linear"}
+                        ],
+                        "y": 0.12,
+                        "z": -0.4,
+                        "fov": 42.0
+                    }
+                }
+            ]
+        }]
+    }));
+    let g_aim = gizmo_for_clip(&look_tl, "m1", 0.75, None).expect("aimed gizmo");
+    assert!(
+        (g_aim.origin.0 - 0.5).abs() < 1e-9 && (g_aim.origin.1 - 0.5).abs() < 1e-9,
+        "look_at must center rigged target on canvas: got {:?}",
+        g_aim.origin
+    );
+    // Past target's clip end (t = 3.0 > 2.0), camera still aims at `m1`'s clamped pose.
+    let cam_after = camera_at(&look_tl, canvas, 3.0);
+    assert!(cam_after.forward[0].abs() > 0.01);
+
+    // 4. Toric projective `framing` across all 6 shot scales + headroom + frame_x + `avoid`.
+    let presets = [
+        ("ecu", 0.22_f64, 0.72_f64),
+        ("closeup", 0.34, 0.68),
+        ("mcu", 0.50, 0.76),
+        ("medium", 0.65, 0.80),
+        ("full", 1.00, 0.80),
+        ("wide", 1.00, 0.55),
+    ];
+    let (mh, mscale, msy) = (1.6_f64, 1.25_f64, 0.9_f64);
+    let world_h = mh * mscale * msy * canvas.1;
+    let target_world = [0.2 * canvas.0, 0.1 * canvas.1, 3.0 * canvas.1];
+    let headroom = 0.12_f64;
+    let frame_x = 0.15_f64;
+    for (preset, sub_frac, desired_fill) in presets {
+        let tl = Timeline::from_value(&json!({
+            "id": "s1",
+            "width": 1280,
+            "height": 720,
+            "fps": 24,
+            "tracks": [{
+                "id": "V1",
+                "kind": "video",
+                "enabled": true,
+                "clips": [
+                    {
+                        "id": "m1",
+                        "kind": "generator",
+                        "fx": "mesh",
+                        "enabled": true,
+                        "timelineStart": 0.0,
+                        "duration": 2.0,
+                        "props": {"x": 0.2, "y": 0.1, "z": 3.0, "height": mh, "scale": mscale, "scale_y": msy}
+                    },
+                    {
+                        "id": "cam1",
+                        "kind": "generator",
+                        "fx": "camera",
+                        "enabled": true,
+                        "timelineStart": 0.0,
+                        "duration": 2.0,
+                        "props": {
+                            "x": -0.4,
+                            "z": 0.0,
+                            "fov": 38.0,
+                            "look_at": "m1",
+                            "framing": preset,
+                            "headroom": headroom,
+                            "frame_x": frame_x
+                        }
+                    }
+                ]
+            }]
+        }));
+        let cam = camera_at(&tl, canvas, 0.5);
+        let y_top = target_world[1] - 0.5 * world_h;
+        let crown_px = cam
+            .on_screen([target_world[0], y_top, target_world[2]])
+            .expect("crown visible");
+        let sub_bot_px = cam
+            .on_screen([target_world[0], y_top + sub_frac * world_h, target_world[2]])
+            .expect("sub-region bottom visible");
+        let avail_h = (1.0 - headroom - 0.04).max(0.22);
+        let f_fill = if sub_frac >= 0.99 {
+            desired_fill.min(avail_h)
+        } else {
+            desired_fill
+        };
+        assert!(
+            (crown_px.0 - (0.5 + frame_x) * canvas.0).abs() < 1e-6,
+            "{preset}: crown x got {}, expected {}",
+            crown_px.0,
+            (0.5 + frame_x) * canvas.0
+        );
+        assert!(
+            (crown_px.1 - headroom * canvas.1).abs() < 1e-6,
+            "{preset}: crown y got {}, expected {}",
+            crown_px.1,
+            headroom * canvas.1
+        );
+        assert!(
+            (sub_bot_px.1 - (headroom + f_fill) * canvas.1).abs() < 1e-6,
+            "{preset}: bottom y got {}, expected {}",
+            sub_bot_px.1,
+            (headroom + f_fill) * canvas.1
+        );
+        let gz = gizmo_for_clip(&tl, "m1", 0.5, None).expect("framed gizmo");
+        assert!(
+            (gz.origin.0 - (0.5 + frame_x)).abs() < 1e-6,
+            "{preset}: gizmo x"
+        );
+    }
+
+    // Catalog default mesh height (0.25) + `avoid` safe-zone ("bottom", "left", and a `title` clip).
+    let avoid_tl = Timeline::from_value(&json!({
+        "id": "s1",
+        "width": 1280,
+        "height": 720,
+        "fps": 24,
+        "tracks": [{
+            "id": "V1",
+            "kind": "video",
+            "enabled": true,
+            "clips": [
+                {
+                    "id": "m1",
+                    "kind": "generator",
+                    "fx": "mesh",
+                    "enabled": true,
+                    "timelineStart": 0.0,
+                    "duration": 2.0,
+                    "props": {"z": 2.0}
+                },
+                {
+                    "id": "lower",
+                    "kind": "generator",
+                    "fx": "title",
+                    "enabled": true,
+                    "timelineStart": 0.0,
+                    "duration": 2.0,
+                    "props": {"y": 0.32}
+                },
+                {
+                    "id": "cam1",
+                    "kind": "generator",
+                    "fx": "camera",
+                    "enabled": true,
+                    "timelineStart": 0.0,
+                    "duration": 2.0,
+                    "props": {
+                        "look_at": "m1",
+                        "framing": "full",
+                        "avoid": "left, lower"
+                    }
+                }
+            ]
+        }]
+    }));
+    let cam_avoid = camera_at(&avoid_tl, canvas, 0.5);
+    // Title default size is 0.08 -> ov_h = 0.128, cy = 0.82, ov_top = 0.756 -> bottom_safe = 0.274.
+    // Default headroom = 0.10 -> avail_h = 0.626 -> f_fill = 0.626; avoid="left" -> frame_x = 0.16.
+    // Default mesh height = 0.25 -> world_h = 0.25 * 720 = 180 px.
+    let def_world_h = 0.25 * canvas.1;
+    let crown_avoid = cam_avoid
+        .on_screen([0.0, -0.5 * def_world_h, 2.0 * canvas.1])
+        .unwrap();
+    let feet_avoid = cam_avoid
+        .on_screen([0.0, 0.5 * def_world_h, 2.0 * canvas.1])
+        .unwrap();
+    assert!((crown_avoid.0 - 0.66 * canvas.0).abs() < 1e-6);
+    assert!((crown_avoid.1 - 0.10 * canvas.1).abs() < 1e-6);
+    let expected_bottom_safe = 1.0 - (0.82 - 0.08 * 1.6 * 0.5) + 0.03;
+    let expected_fill = 1.0 - 0.10 - expected_bottom_safe;
+    assert!((feet_avoid.1 - (0.10 + expected_fill) * canvas.1).abs() < 1e-6);
+
+    // 5. `gen=mesh@1` `geodesic=true` + `cubic=true` gizmo pose & Jacobian drag (with depth parent).
+    let mk_mesh_tl = |geodesic: bool, cubic: bool| {
+        Timeline::from_value(&json!({
+            "id": "s1",
+            "width": 1280,
+            "height": 720,
+            "fps": 24,
+            "tracks": [{
+                "id": "V1",
+                "kind": "video",
+                "enabled": true,
+                "clips": [
+                    {
+                        "id": "rig",
+                        "kind": "generator",
+                        "fx": "null",
+                        "enabled": true,
+                        "timelineStart": 0.0,
+                        "duration": 3.0,
+                        "props": {"z": 0.5, "rotate_y": 20.0}
+                    },
+                    {
+                        "id": "m1",
+                        "kind": "generator",
+                        "fx": "mesh",
+                        "parent": "rig",
+                        "enabled": true,
+                        "timelineStart": 0.0,
+                        "duration": 3.0,
+                        "props": {
+                            "geodesic": geodesic,
+                            "cubic": cubic,
+                            "x": [
+                                {"frame": 0, "at": 0.0, "value": -0.35, "interp": "linear"},
+                                {"frame": 24, "at": 1.0, "value": 0.05, "interp": "linear"},
+                                {"frame": 48, "at": 2.0, "value": 0.40, "interp": "linear"}
+                            ],
+                            "y": [
+                                {"frame": 0, "at": 0.0, "value": 0.10, "interp": "linear"},
+                                {"frame": 24, "at": 1.0, "value": -0.20, "interp": "linear"},
+                                {"frame": 48, "at": 2.0, "value": 0.15, "interp": "linear"}
+                            ],
+                            "z": [
+                                {"frame": 0, "at": 0.0, "value": 1.8, "interp": "linear"},
+                                {"frame": 24, "at": 1.0, "value": 2.6, "interp": "linear"},
+                                {"frame": 48, "at": 2.0, "value": 2.0, "interp": "linear"}
+                            ],
+                            "rotate_y": [
+                                {"frame": 0, "at": 0.0, "value": -60.0, "interp": "linear"},
+                                {"frame": 24, "at": 1.0, "value": 30.0, "interp": "linear"},
+                                {"frame": 48, "at": 2.0, "value": 115.0, "interp": "linear"}
+                            ],
+                            "rotate_x": [
+                                {"frame": 0, "at": 0.0, "value": 0.0, "interp": "linear"},
+                                {"frame": 24, "at": 1.0, "value": 28.0, "interp": "linear"},
+                                {"frame": 48, "at": 2.0, "value": -18.0, "interp": "linear"}
+                            ]
+                        }
+                    }
+                ]
+            }]
+        }))
+    };
+    let m_euler_tl = mk_mesh_tl(false, false);
+    let m_euler = gizmo_for_clip(&m_euler_tl, "m1", 0.5, None).unwrap();
+    let m_geo_tl = mk_mesh_tl(true, false);
+    let m_cub_tl = mk_mesh_tl(true, true);
+    let m_geo = gizmo_for_clip(&m_geo_tl, "m1", 0.5, None).unwrap();
+    let m_cub = gizmo_for_clip(&m_cub_tl, "m1", 0.5, None).unwrap();
+    let px_dist = |a: Pt, b: Pt| ((a.0 - b.0) * canvas.0).hypot((a.1 - b.1) * canvas.1);
+    assert!(
+        px_dist(m_euler.origin, m_geo.origin) > 10.0,
+        "geodesic=true mesh gizmo must reflect SE(3) screw coupling: euler={:?}, geo={:?}",
+        m_euler.origin,
+        m_geo.origin
+    );
+    assert!(
+        px_dist(m_geo.origin, m_cub.origin) > 2.5,
+        "cubic=true mesh gizmo must differ from piecewise geodesic in interior: geo={:?}, cub={:?}, px={}",
+        m_geo.origin,
+        m_cub.origin,
+        px_dist(m_geo.origin, m_cub.origin)
+    );
+    // Exact keyframe interpolation across Euler, geodesic, and cubic at t=0.0, 1.0, 2.0.
+    for kt in [0.0, 1.0, 2.0] {
+        let ke = gizmo_for_clip(&m_euler_tl, "m1", kt, None).unwrap();
+        let kg = gizmo_for_clip(&m_geo_tl, "m1", kt, None).unwrap();
+        let kc = gizmo_for_clip(&m_cub_tl, "m1", kt, None).unwrap();
+        assert!(px_dist(ke.origin, kg.origin) < 1e-8, "mesh key t={kt} geo");
+        assert!(px_dist(kg.origin, kc.origin) < 1e-8, "mesh key t={kt} cub");
+    }
+    // C^1 screen-space velocity continuity across t=1.0 on cubic=true mesh vs sharp corner on geodesic.
+    let mh_step = 1e-4;
+    let mesh_kink = |tl: &Timeline| -> f64 {
+        let ml = gizmo_for_clip(tl, "m1", 1.0 - mh_step, None)
+            .unwrap()
+            .origin;
+        let m0 = gizmo_for_clip(tl, "m1", 1.0, None).unwrap().origin;
+        let mr = gizmo_for_clip(tl, "m1", 1.0 + mh_step, None)
+            .unwrap()
+            .origin;
+        let dvx = (mr.0 - m0.0) / mh_step - (m0.0 - ml.0) / mh_step;
+        let dvy = (mr.1 - m0.1) / mh_step - (m0.1 - ml.1) / mh_step;
+        dvx.hypot(dvy)
+    };
+    let geo_kink = mesh_kink(&m_geo_tl);
+    let cub_kink = mesh_kink(&m_cub_tl);
+    assert!(
+        geo_kink > 0.05,
+        "expected corner on piecewise geodesic mesh: {geo_kink}"
+    );
+    assert!(cub_kink < 1e-3, "mesh cubic gizmo not C^1: {cub_kink}");
+    // Exact Moore-Penrose Jacobian drag invariant on active cubic geodesic mesh with parent rig.
+    let picture = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(720.0)));
+    let to_win = |p: Pt| (p.0 * 1280.0, p.1 * 720.0);
+    let mo = to_win(m_cub.origin);
+    let dragged_x = apply_gizmo_drag(
+        &m_cub,
+        picture,
+        GizmoHandle::AxisX,
+        m_cub.pose,
+        mo,
+        to_win(m_cub.tip_x),
+    );
+    assert!((dragged_x.x - (m_cub.pose.x + m_cub.step_x)).abs() < 1e-4);
+    let dragged_y = apply_gizmo_drag(
+        &m_cub,
+        picture,
+        GizmoHandle::AxisY,
+        m_cub.pose,
+        mo,
+        to_win(m_cub.tip_y),
+    );
+    assert!((dragged_y.y - (m_cub.pose.y - m_cub.step_y)).abs() < 1e-4);
+    let dragged_z = apply_gizmo_drag(
+        &m_cub,
+        picture,
+        GizmoHandle::AxisZ,
+        m_cub.pose,
+        mo,
+        to_win(m_cub.tip_z),
+    );
+    assert!((dragged_z.z - (m_cub.pose.z + m_cub.step_z)).abs() < 1e-4);
 }

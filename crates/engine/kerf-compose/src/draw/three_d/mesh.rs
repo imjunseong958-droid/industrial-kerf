@@ -83,6 +83,9 @@ struct Part {
     double_sided: Option<bool>,
     /// `true` when glTF `KHR_materials_unlit` is present.
     unlit_ext: bool,
+    /// Declarative clip-level `unlit=auto|true|false` override (`Some(true)` forces 1:1 unlit
+    /// footage, `Some(false)` forces Cook–Torrance PBR without rewriting the glTF).
+    unlit_override: Option<bool>,
 }
 
 impl Part {
@@ -91,15 +94,24 @@ impl Part {
         self.metallic.is_some() || self.roughness.is_some() || self.emissive.is_some()
     }
 
-    /// Backward-compatible unlit rule:
-    /// - `KHR_materials_unlit` is always unlit (1:1 video relief molds / baked scans).
-    /// - Legacy textured/vertex-colored glTFs with NO explicit PBR factors on a legacy clip remain
-    ///   unlit (preserving baked scans and existing tests).
-    /// - Any glTF authoring `metallicFactor`/`roughnessFactor`/`emissiveFactor` or any clip with
-    ///   explicit PBR/cel props shades through Cook–Torrance GGX PBR.
+    /// Backward-compatible unlit rule with declarative `unlit=auto|true|false` override:
+    /// - `unlit=true` always forces 1:1 unlit albedo (no lighting).
+    /// - `unlit=false` always enables relightable Cook–Torrance PBR (even on `KHR_materials_unlit`).
+    /// - `unlit=auto` (`None`):
+    ///   - `KHR_materials_unlit` is unlit (1:1 video relief molds / baked scans).
+    ///   - Legacy textured/vertex-colored glTFs with NO explicit PBR factors on a legacy clip remain
+    ///     unlit (preserving baked scans and existing tests).
+    ///   - Any glTF authoring `metallicFactor`/`roughnessFactor`/`emissiveFactor` or any clip with
+    ///     explicit PBR/cel props shades through Cook–Torrance GGX PBR.
     #[inline]
     fn is_unlit(&self, clip_mat: Material) -> bool {
-        self.unlit_ext || (self.has_albedo && !self.has_part_override() && clip_mat.is_legacy())
+        match self.unlit_override {
+            Some(forced) => forced,
+            None => {
+                self.unlit_ext
+                    || (self.has_albedo && !self.has_part_override() && clip_mat.is_legacy())
+            }
+        }
     }
 
     /// Resolve final per-part PBR material combining glTF factors with clip-level overrides.
@@ -121,7 +133,9 @@ impl Part {
             clip_emissive: clip_mat.emissive,
             cel_bands: clip_mat.cel_bands,
             emissive_rgb: self.emissive.unwrap_or([0.0; 3]),
-            explicit_pbr: self.has_part_override() || !clip_mat.is_legacy(),
+            explicit_pbr: self.has_part_override()
+                || !clip_mat.is_legacy()
+                || self.unlit_override == Some(false),
             single_sided: self.double_sided == Some(false),
         }
     }
@@ -180,6 +194,7 @@ impl Mesh {
             emissive: None,
             double_sided: None,
             unlit_ext: false,
+            unlit_override: None,
         });
         self
     }
@@ -542,6 +557,7 @@ impl Mesh {
         height: f64,
         color: [f32; 3],
         ctrl: Option<&super::gltf::PoseControl>,
+        unlit_override: Option<bool>,
     ) -> Self {
         let (middle, _, tall) = fit(read);
         let (mut points, normals) = match ctrl {
@@ -577,6 +593,7 @@ impl Mesh {
                     emissive: part.emissive,
                     double_sided: part.double_sided,
                     unlit_ext: part.unlit,
+                    unlit_override,
                 })
                 .collect(),
             file: Some(read.clone()),
@@ -598,17 +615,18 @@ impl Mesh {
             _ => Rgba::WHITE,
         };
         let [r, g, b, _] = premultiplied(Rgba { a: 255, ..color });
+        let unlit_override = unlit_override_of(clip, at);
         if let Some(path) = file_of(clip) {
             // A file that cannot be read was said when the sequence was planned.
             return match loaded(&path) {
                 Ok(read) => {
-                    let ctrl = pose_control(clip, &read, at);
-                    Self::fitted(&read, size[1], [r, g, b], ctrl.as_ref())
+                    let ctrl = pose_control(clip, &read, size[1], at);
+                    Self::fitted(&read, size[1], [r, g, b], ctrl.as_ref(), unlit_override)
                 }
                 Err(_) => Self::new(),
             };
         }
-        match generated(def, clip, "kind", at) {
+        let mut mesh = match generated(def, clip, "kind", at) {
             Some(Value::Enum(kind)) if kind == "ball" => Self::a_ball(size, [r, g, b]),
             Some(Value::Enum(kind)) if kind == "cylinder" => Self::a_cylinder(size, [r, g, b]),
             Some(Value::Enum(kind)) if kind == "car" => Self::a_car(size, [r, g, b]),
@@ -618,7 +636,13 @@ impl Mesh {
                 Self::a_human(size, [r, g, b], phase, arm_mul, leg_mul)
             }
             _ => Self::a_box(size, [r, g, b]),
+        };
+        if let Some(forced) = unlit_override {
+            for part in &mut mesh.parts {
+                part.unlit_override = Some(forced);
+            }
         }
+        mesh
     }
 
     /// Whether its surface closes round it: a file's mesh none of whose edges is open, and a
@@ -653,8 +677,17 @@ impl Mesh {
     }
 
     /// The color of `part` where its `triangle` is `shares` of each of its corners: its picture
-    /// there, at the size `sizes` has for the triangle, times its corners' colors and its own.
-    fn own_color(&self, part: &Part, triangle: usize, shares: [f64; 3], sizes: &[f32]) -> [f32; 3] {
+    /// there, at the analytical per-pixel mip LOD (falling back to `sizes[triangle]` when
+    /// degenerate), times its corners' colors and its own.
+    fn own_color(
+        &self,
+        part: &Part,
+        triangle: usize,
+        shares: [f64; 3],
+        ahead: f32,
+        screen: Option<&OnScreen>,
+        sizes: &[f32],
+    ) -> [f32; 3] {
         let Some(file) = &self.file else {
             return part.color;
         };
@@ -674,8 +707,11 @@ impl Mesh {
                     .map(|corner| shares[corner] * places[corner][axis])
                     .sum::<f64>()
             });
-            let size = sizes.get(triangle).copied().unwrap_or(0.0);
-            let read = file.textures[texture].at(place, size, wrap);
+            let tex = &file.textures[texture];
+            let size = screen
+                .and_then(|tri| analytical_mip_lod(tri, places, place, ahead, tex.size()))
+                .unwrap_or_else(|| sizes.get(triangle).copied().unwrap_or(0.0));
+            let read = tex.at(place, size, wrap);
             for (color, read) in color.iter_mut().zip(read) {
                 *color *= read;
             }
@@ -913,12 +949,92 @@ fn parse_kv_pairs(text: &str) -> Vec<(String, f64)> {
         .collect()
 }
 
+/// Declarative `unlit=auto|true|false` shading override on a `gen=mesh@1` clip.
+fn unlit_override_of(clip: &Clip, at: Time) -> Option<bool> {
+    let def = Catalog::builtin().fx("mesh");
+    match generated(def, clip, "unlit", at) {
+        Some(Value::Enum(mode)) if mode == "true" => Some(true),
+        Some(Value::Enum(mode)) if mode == "false" => Some(false),
+        Some(Value::Bool(b)) => Some(b),
+        _ => None,
+    }
+}
+
+/// Fitted rest-pose triangles (in Kerf frame-height local coordinates) for static `gen=mesh@1`
+/// clips backed by a `.glb`/`.gltf` file or a non-primitive procedural mesh (`room`, `car`,
+/// `human`, `cylinder`). Returns `None` for primitive `box`/`ball` meshes so their analytical
+/// box/sphere colliders stay untouched.
+pub(super) fn static_collider_triangles(clip: &Clip) -> Option<Vec<[Vector; 3]>> {
+    if file_of(clip).is_none() {
+        let def = Catalog::builtin().fx("mesh");
+        let is_primitive = matches!(
+            generated(def, clip, "kind", clip.start),
+            Some(Value::Enum(kind)) if kind == "box" || kind == "ball"
+        );
+        if is_primitive {
+            return None;
+        }
+    }
+    let mesh = Mesh::of(clip, clip.start);
+    let tris = mesh.tris();
+    if tris.is_empty() {
+        return None;
+    }
+    Some(
+        tris.iter()
+            .map(|tri| tri.map(|corner| mesh.points[corner as usize]))
+            .collect(),
+    )
+}
+
+/// Parse space- or semicolon-separated `index_or_name:dx,dy,dz[,rx,ry,rz]` declarative skin/cage
+/// handle overrides from Kerf frame-height units into glTF local coordinates:
+/// - Translation `(dx, dy, dz)` is scaled by `inv_scale = tall / height` and conjugated `[dx, -dy, -dz]`.
+/// - Rotation `(rx, ry, rz)` (Kerf YXZ Euler degrees) is conjugated via `C * R * C` into glTF
+///   Y-up quaternion `[qx, -qy, -qz, qw]`.
+fn parse_handles(text: &str, inv_scale: f64) -> Vec<super::gltf::HandleOverride> {
+    text.split(|c: char| c.is_whitespace() || c == ';')
+        .filter_map(|token| {
+            let (target, coords) = token.split_once(':')?;
+            let target = target.trim();
+            if target.is_empty() {
+                return None;
+            }
+            let nums: Vec<f64> = coords
+                .split(',')
+                .map(|s| s.trim().parse::<f64>().ok().filter(|v| v.is_finite()))
+                .collect::<Option<Vec<f64>>>()?;
+            if nums.len() != 3 && nums.len() != 6 {
+                return None;
+            }
+            let delta_trans = [
+                nums[0] * inv_scale,
+                -nums[1] * inv_scale,
+                -nums[2] * inv_scale,
+            ];
+            let delta_rot = if nums.len() == 6 {
+                let q = kerf_geom::lie::Quat::from_euler_yxz_deg(nums[3], nums[4], nums[5]);
+                [q.x, -q.y, -q.z, q.w]
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            };
+            Some(super::gltf::HandleOverride {
+                target: target.to_owned(),
+                delta_trans,
+                delta_rot,
+            })
+        })
+        .collect()
+}
+
 /// Full 4D pose control for a `gen=mesh` clip at sequence time `at`: active animation with
-/// unclamped elapsed seconds, `past_end` policy, per-part clock multipliers, and scaled morph
-/// target weight overrides. Returns `None` when the clip plays no animation and overrides no morphs.
+/// unclamped elapsed seconds, `past_end` policy, per-part clock multipliers, scaled morph target
+/// weight overrides, and declarative skin/cage handle overrides. Returns `None` when the clip
+/// plays no animation and overrides neither morphs nor handles.
 fn pose_control(
     clip: &Clip,
     read: &super::gltf::Read,
+    height: f64,
     at: Time,
 ) -> Option<super::gltf::PoseControl> {
     let def = Catalog::builtin().fx("mesh");
@@ -937,7 +1053,15 @@ fn pose_control(
             .collect(),
         _ => Vec::new(),
     };
-    if which.is_none() && morphs.is_empty() {
+    let handles = match generated(def, clip, "handles", at) {
+        Some(Value::Text(text)) if !text.trim().is_empty() => {
+            let (_, _, tall) = fit(read);
+            let inv_scale = if height > 1e-12 { tall / height } else { 1.0 };
+            parse_handles(&text, inv_scale)
+        }
+        _ => Vec::new(),
+    };
+    if which.is_none() && morphs.is_empty() && handles.is_empty() {
         return None;
     }
     let raw_seconds = match &clip.content {
@@ -962,6 +1086,7 @@ fn pose_control(
         past_end,
         parts,
         morphs,
+        handles,
     })
 }
 
@@ -1079,6 +1204,64 @@ fn reach(corners: &OnScreen, (across, down): (usize, usize)) -> Option<[usize; 4
     Some([left, right, top, bottom])
 }
 
+/// Exact per-pixel perspective-correct screen-space UV Jacobian mipmap LOD matching
+/// `kerf-gpu/src/depth.wgsl::raster_lit` (`1 output pixel = SAMPLES = 2.0 subpixel units`).
+fn analytical_mip_lod(
+    screen: &OnScreen,
+    tri_uvs: [[f64; 2]; 3],
+    uv: [f64; 2],
+    ahead: f32,
+    tex_size: (usize, usize),
+) -> Option<f32> {
+    let [(ax, ay, a), (mut bx, mut by, mut b), (mut cx, mut cy, mut c)] = *screen;
+    let mut area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    if !area.is_finite() || area.abs() <= 1e-12 || ahead <= 0.0 {
+        return None;
+    }
+    if area < 0.0 {
+        std::mem::swap(&mut bx, &mut cx);
+        std::mem::swap(&mut by, &mut cy);
+        std::mem::swap(&mut b, &mut c);
+        area = -area;
+    }
+    let mix_uv = |of: [f64; 3]| -> [f64; 2] {
+        [
+            tri_uvs[0][0] * of[0] + tri_uvs[1][0] * of[1] + tri_uvs[2][0] * of[2],
+            tri_uvs[0][1] * of[0] + tri_uvs[1][1] * of[1] + tri_uvs[2][1] * of[2],
+        ]
+    };
+    let uv0 = mix_uv(a.of);
+    let uv1 = mix_uv(b.of);
+    let uv2 = mix_uv(c.of);
+    let iz0 = 1.0 / a.seen[2];
+    let iz1 = 1.0 / b.seen[2];
+    let iz2 = 1.0 / c.seen[2];
+    let inv_s_px = (SAMPLES as f64 * f64::from(ahead)) / area;
+    let du0 = [uv0[0] - uv[0], uv0[1] - uv[1]];
+    let du1 = [uv1[0] - uv[0], uv1[1] - uv[1]];
+    let du2 = [uv2[0] - uv[0], uv2[1] - uv[1]];
+    let d0x = (by - cy) * iz0;
+    let d1x = (cy - ay) * iz1;
+    let d2x = (ay - by) * iz2;
+    let duv_dx = [
+        (du0[0] * d0x + du1[0] * d1x + du2[0] * d2x) * inv_s_px,
+        (du0[1] * d0x + du1[1] * d1x + du2[1] * d2x) * inv_s_px,
+    ];
+    let d0y = (cx - bx) * iz0;
+    let d1y = (ax - cx) * iz1;
+    let d2y = (bx - ax) * iz2;
+    let duv_dy = [
+        (du0[0] * d0y + du1[0] * d1y + du2[0] * d2y) * inv_s_px,
+        (du0[1] * d0y + du1[1] * d1y + du2[1] * d2y) * inv_s_px,
+    ];
+    let (tw, th) = (tex_size.0 as f64, tex_size.1 as f64);
+    let len_x = (duv_dx[0] * tw).hypot(duv_dx[1] * th);
+    let len_y = (duv_dy[0] * tw).hypot(duv_dy[1] * th);
+    let rho = len_x.max(len_y);
+    let lod = rho.max(1.0).log2() as f32;
+    lod.is_finite().then_some(lod)
+}
+
 /// What is nearest at each place read: its triangle, how far ahead it is, and how much of the
 /// triangle's first two corners it is. It holds only the places its triangles reach, whole
 /// pixels of them: a mesh is seldom all over the frame, and nothing is nearest anywhere else.
@@ -1090,6 +1273,9 @@ struct Nearest {
     /// How many places are read across the frame and down it.
     frame: (usize, usize),
     triangle: Vec<u32>,
+    /// Index into `on_screen` for exact per-pixel analytical UV derivatives (only allocated for
+    /// textured meshes).
+    screen_tri: Vec<u32>,
     ahead: Vec<f32>,
     of: Vec<[f32; 2]>,
 }
@@ -1100,6 +1286,7 @@ impl Nearest {
     fn over(
         triangles: &[(u32, OnScreen)],
         (w, h): (usize, usize),
+        track_screen_tri: bool,
     ) -> (Self, std::ops::Range<usize>, std::ops::Range<usize>) {
         let frame = (w * SAMPLES, h * SAMPLES);
         let mut reached: Option<[usize; 4]> = None;
@@ -1123,6 +1310,11 @@ impl Nearest {
             across,
             frame,
             triangle: vec![NONE; across * down],
+            screen_tri: if track_screen_tri {
+                vec![NONE; across * down]
+            } else {
+                Vec::new()
+            },
             ahead: vec![f32::INFINITY; across * down],
             of: vec![[0.0; 2]; across * down],
         };
@@ -1158,28 +1350,37 @@ impl Nearest {
             }
         }
         let (left, top, across, frame) = (self.left, self.top, self.across, self.frame);
+        let screen_chunks: Vec<Option<&mut [u32]>> = if self.screen_tri.is_empty() {
+            (0..bands).map(|_| None).collect()
+        } else {
+            self.screen_tri.chunks_mut(per_band).map(Some).collect()
+        };
         self.triangle
             .par_chunks_mut(per_band)
             .zip(self.ahead.par_chunks_mut(per_band))
             .zip(self.of.par_chunks_mut(per_band))
+            .zip(screen_chunks.into_par_iter())
             .zip(reaching)
             .enumerate()
-            .for_each(|(band, (((triangle, ahead), of), reaching))| {
-                let from = top + band * BAND;
-                let mut band = Band {
-                    left,
-                    across,
-                    rows: from..from + triangle.len() / across,
-                    frame,
-                    triangle,
-                    ahead,
-                    of,
-                };
-                for which in reaching {
-                    let (index, corners) = triangles[which as usize];
-                    band.take(index, corners);
-                }
-            });
+            .for_each(
+                |(band, ((((triangle, ahead), of), screen_tri), reaching))| {
+                    let from = top + band * BAND;
+                    let mut band = Band {
+                        left,
+                        across,
+                        rows: from..from + triangle.len() / across,
+                        frame,
+                        triangle,
+                        screen_tri,
+                        ahead,
+                        of,
+                    };
+                    for which in reaching {
+                        let (index, corners) = triangles[which as usize];
+                        band.take(index, which, corners);
+                    }
+                },
+            );
     }
 }
 
@@ -1191,6 +1392,7 @@ struct Band<'a> {
     rows: std::ops::Range<usize>,
     frame: (usize, usize),
     triangle: &'a mut [u32],
+    screen_tri: Option<&'a mut [u32]>,
     ahead: &'a mut [f32],
     of: &'a mut [[f32; 2]],
 }
@@ -1198,7 +1400,7 @@ struct Band<'a> {
 impl Band<'_> {
     /// The triangle `corners` on the screen, each a place and how far ahead it is, kept where it is
     /// the nearest yet, in the rows held here.
-    fn take(&mut self, index: u32, corners: OnScreen) {
+    fn take(&mut self, index: u32, screen_idx: u32, corners: OnScreen) {
         let Some([left, right, top, bottom]) = reach(&corners, self.frame) else {
             return;
         };
@@ -1257,6 +1459,9 @@ impl Band<'_> {
                         as f32
                 });
                 self.triangle[at] = index;
+                if let Some(screen_tri) = self.screen_tri.as_deref_mut() {
+                    screen_tri[at] = screen_idx;
+                }
                 self.ahead[at] = ahead;
                 self.of[at] = of;
             }
@@ -2000,19 +2205,25 @@ fn draw_inner(
         }
     }
 
-    let (mut nearest, columns, rows) = Nearest::over(&on_screen, (w, h));
+    let (mut nearest, columns, rows) = Nearest::over(&on_screen, (w, h), pictured);
     nearest.take_all(&on_screen);
 
-    // Analytical instantaneous optical flow via `kerf_geom::lie::screen_velocity` for simulated
-    // rigid-body meshes without skeletal vertex deformation (avoids rebuilding the mesh at t + dt).
-    let analytical_motion: Option<(kerf_geom::lie::Twist, Vector, Vector, Vector, f64)> =
+    // Analytical instantaneous optical flow via `kerf_geom::lie::screen_velocity_with_zoom` for
+    // simulated rigid-body meshes without skeletal vertex deformation (avoids rebuilding the mesh
+    // at t + dt while preserving exact camera zoom `df/dt`).
+    let analytical_motion: Option<(kerf_geom::lie::Twist, f64, Vector, Vector, Vector, f64)> =
         match &shade {
             Shade::Moving(next, _, _, dt) if mesh.file.is_none() => {
                 scene.simulated.get(&plan.clip.id).map(|&(pose, twist)| {
                     let cam_twist = scene.camera_twist(next, *dt);
+                    let focal_dot = if *dt > 1e-12 {
+                        (next.camera.focal - scene.camera.focal) / *dt
+                    } else {
+                        0.0
+                    };
                     let center_px = times(pose.trans, scene.camera.height);
                     let vel_px = times(twist.v, scene.camera.height);
-                    (cam_twist, center_px, vel_px, twist.omega, *dt)
+                    (cam_twist, focal_dot, center_px, vel_px, twist.omega, *dt)
                 })
             }
             _ => None,
@@ -2041,23 +2252,30 @@ fn draw_inner(
         sum
     };
 
-    let colored = |triangle: u32, of: [f32; 2], ahead: f32| -> [f32; 3] {
+    let colored = |triangle: u32, of: [f32; 2], ahead: f32, screen_idx: u32| -> [f32; 3] {
         match &shade {
             Shade::Flat(color) => *color,
             Shade::Moving(_, _, height, _) => {
-                let moved =
-                    if let Some((cam_twist, center_px, vel_px, omega, dt)) = analytical_motion {
-                        let world_p = place(triangle, of, &points);
-                        let world_v = add(vel_px, cross(omega, minus(world_p, center_px)));
-                        kerf_geom::lie::screen_velocity(&scene.camera, cam_twist, world_p, world_v)
-                            .map(|(du, dv)| (du * dt, dv * dt))
-                    } else {
-                        then.as_ref().and_then(|(next, later)| {
-                            let from = scene.on_screen(place(triangle, of, &points))?;
-                            let to = next.on_screen(place(triangle, of, later))?;
-                            Some((to.0 - from.0, to.1 - from.1))
-                        })
-                    };
+                let moved = if let Some((cam_twist, focal_dot, center_px, vel_px, omega, dt)) =
+                    analytical_motion
+                {
+                    let world_p = place(triangle, of, &points);
+                    let world_v = add(vel_px, cross(omega, minus(world_p, center_px)));
+                    kerf_geom::lie::screen_velocity_with_zoom(
+                        &scene.camera,
+                        cam_twist,
+                        focal_dot,
+                        world_p,
+                        world_v,
+                    )
+                    .map(|(du, dv)| (du * dt, dv * dt))
+                } else {
+                    then.as_ref().and_then(|(next, later)| {
+                        let from = scene.on_screen(place(triangle, of, &points))?;
+                        let to = next.on_screen(place(triangle, of, later))?;
+                        Some((to.0 - from.0, to.1 - from.1))
+                    })
+                };
                 motion_color(moved.unwrap_or((0.0, 0.0)), *height)
             }
             Shade::Near => [kerf_draw::color::to_linear(scene.nearness(f64::from(ahead))); 3],
@@ -2092,8 +2310,11 @@ fn draw_inner(
                     return [1.0; 3];
                 };
                 let clip_mat = scene.material(receiver);
+                let screen_tri = (screen_idx != NONE)
+                    .then(|| on_screen.get(screen_idx as usize).map(|(_, s)| s))
+                    .flatten();
                 let base_color = if part.has_albedo {
-                    mesh.own_color(part, triangle as usize, shares, &sizes)
+                    mesh.own_color(part, triangle as usize, shares, ahead, screen_tri, &sizes)
                 } else {
                     part.color
                 };
@@ -2176,9 +2397,10 @@ fn draw_inner(
                                 .part_of(triangle as usize)
                                 .is_some_and(|p| p.has_albedo),
                         };
+                        let screen_idx = nearest.screen_tri.get(at).copied().unwrap_or(NONE);
                         let color = match last {
                             Some((lit, color)) if lit == triangle && once => color,
-                            _ => colored(triangle, nearest.of[at], ahead),
+                            _ => colored(triangle, nearest.of[at], ahead, screen_idx),
                         };
                         last = Some((triangle, color));
                         for (sum, channel) in sum.iter_mut().zip(color) {
@@ -2232,9 +2454,10 @@ fn draw_inner(
                                 .part_of(triangle as usize)
                                 .is_some_and(|p| p.has_albedo),
                         };
+                        let screen_idx = nearest.screen_tri.get(at).copied().unwrap_or(NONE);
                         let color = match last {
                             Some((lit, color)) if lit == triangle && once => color,
-                            _ => colored(triangle, nearest.of[at], ahead),
+                            _ => colored(triangle, nearest.of[at], ahead, screen_idx),
                         };
                         last = Some((triangle, color));
                         for (sum, channel) in sum.iter_mut().zip(color) {
@@ -2391,7 +2614,7 @@ pub(in crate::draw) fn draw_gbuffer(
         }
     }
 
-    let (mut nearest, columns, rows) = Nearest::over(&on_screen, (w, h));
+    let (mut nearest, columns, rows) = Nearest::over(&on_screen, (w, h), pictured);
     if columns.is_empty() || rows.is_empty() {
         return None;
     }
@@ -2454,8 +2677,14 @@ pub(in crate::draw) fn draw_gbuffer(
                         continue;
                     };
                     let clip_mat = scene.material(&plan.clip.id);
+                    let screen_tri = nearest
+                        .screen_tri
+                        .get(at)
+                        .copied()
+                        .filter(|&si| si != NONE)
+                        .and_then(|si| on_screen.get(si as usize).map(|(_, s)| s));
                     let base_color = if part.has_albedo {
-                        mesh.own_color(part, triangle as usize, shares, &sizes)
+                        mesh.own_color(part, triangle as usize, shares, ahead, screen_tri, &sizes)
                     } else {
                         part.color
                     };
@@ -2692,7 +2921,7 @@ pub(in crate::draw) fn draw_gbuffer_bins(
                     }
                 }
             }
-            let (mut nearest, columns, rows) = Nearest::over(&on_screen, (w, h));
+            let (mut nearest, columns, rows) = Nearest::over(&on_screen, (w, h), pictured);
             if columns.is_empty() || rows.is_empty() {
                 return None;
             }
@@ -2743,8 +2972,21 @@ pub(in crate::draw) fn draw_gbuffer_bins(
                             continue;
                         };
                         let clip_mat = scene.material(&plan.clip.id);
+                        let screen_tri = nearest
+                            .screen_tri
+                            .get(at)
+                            .copied()
+                            .filter(|&si| si != NONE)
+                            .and_then(|si| on_screen.get(si as usize).map(|(_, s)| s));
                         let base_color = if part.has_albedo {
-                            mesh.own_color(part, triangle as usize, shares, &sizes)
+                            mesh.own_color(
+                                part,
+                                triangle as usize,
+                                shares,
+                                ahead,
+                                screen_tri,
+                                &sizes,
+                            )
                         } else {
                             part.color
                         };
@@ -3067,7 +3309,11 @@ pub(in crate::draw) struct PackedMeshTris {
 /// unlit parts fall back to full CPU `draw_inner` when GPU texture storage is exceeded.
 pub(in crate::draw) fn can_gpu_gbuffer(scene: &Scene, plan: &ClipPlan, at: Time) -> bool {
     let mesh = Mesh::of(&plan.clip, at);
-    if mesh.parts.iter().any(Part::has_part_override) {
+    if mesh
+        .parts
+        .iter()
+        .any(|p| p.has_part_override() || p.unlit_override == Some(false))
+    {
         return false;
     }
     let clip_mat = scene.material(&plan.clip.id);
@@ -3151,7 +3397,11 @@ pub(in crate::draw) fn pack_gpu_tris(
         let mut slots = Vec::with_capacity(mesh.parts.len());
         for part in &mesh.parts {
             let unlit = part.is_unlit(clip_mat);
-            let slot = if !unlit && (part.has_part_override() || part.double_sided == Some(false)) {
+            let slot = if !unlit
+                && (part.has_part_override()
+                    || part.double_sided == Some(false)
+                    || part.unlit_override == Some(false))
+            {
                 let entry = part.resolved_material(clip_mat).to_gpu_slot();
                 if let Some(pos) = part_materials.iter().position(|m| {
                     m.iter()

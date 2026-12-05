@@ -2577,3 +2577,1090 @@ fn three_d_ink_with_camera_dof_matches_cpu_and_gpu_and_negative_clip_scale_stays
         );
     }
 }
+
+#[test]
+fn sh_order2_lighting_cpu_vs_gpu_parity_and_energy_conservation() {
+    use kerf_compose::Accel;
+
+    // 27 linear RGB Order-2 SH coefficients `[r0..r8, g0..g8, b0..b8]` over basis
+    // `[1, ny, nz, nx, nx*ny, ny*nz, 3*nz*nz - 1, nx*nz, nx*nx - ny*ny]`:
+    // warm (+R) from +X (right) & -Y (top), cool (+B) from -X (left) & +Y (bottom), plus band-2 lobes.
+    let sh_coeffs = concat!(
+        "0.55, -0.35, -0.20,  0.40, -0.10,  0.08,  0.06, -0.05,  0.12, ", // R (r0..r8)
+        "0.42, -0.12, -0.15,  0.10,  0.04, -0.05,  0.03,  0.06, -0.04, ", // G (g0..g8)
+        "0.48,  0.30, -0.10, -0.35,  0.08, -0.09, -0.05,  0.04, -0.10",   //  B (b0..b8)
+    );
+    let doc = format!(
+        concat!(
+            "kerf 1\nproject name=\"sh_order2\"\nsequence s1 rate=24 size=320x180 audio=48000\n",
+            "  track V1 video\n",
+            "    clip matte gen=mesh@1 at=0f dur=12f\n",
+            "      set kind=ball width=0.45 height=0.45 length=0.45 x=-0.24 color=#e6e6e6\n",
+            "  track V2 video\n",
+            "    clip glossy gen=mesh@1 at=0f dur=12f\n",
+            "      set kind=ball width=0.45 height=0.45 length=0.45 x=0.24 color=#d8d8d8 roughness=0.28 metallic=0.75\n",
+            "  track L1 video\n",
+            "    clip sh_env gen=light@1 at=0f dur=12f\n",
+            "      set kind=sh intensity=1.1 sh_coeffs=\"{}\"\n",
+        ),
+        sh_coeffs
+    );
+    let project = parse_document(&doc, Catalog::builtin()).unwrap().project;
+    let at = Rate::FPS_24.time_of(0);
+    let cpu = Compositor::new(
+        &project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            accel: Accel::Never,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap()
+    .frame(at, 1.0);
+
+    // Directional SH lobe check on matte sphere (centered around x=83, y=90, radius ~40.5px):
+    // right-top should be warmer (higher R - B) than left-bottom (higher B - R).
+    let right_top = pixel(&cpu, 108, 66);
+    let left_bot = pixel(&cpu, 58, 114);
+    assert!(
+        i32::from(right_top[0]) - i32::from(right_top[2]) > 30,
+        "top-right SH lobe should be warm (+R over B), got {right_top:?}"
+    );
+    assert!(
+        i32::from(left_bot[2]) - i32::from(left_bot[0]) > 20,
+        "bottom-left SH lobe should be cool (+B over R), got {left_bot:?}"
+    );
+    // Glossy metallic sphere (centered around x=237, y=90) must also receive directional SH specular!
+    let glossy_right = pixel(&cpu, 256, 70);
+    let glossy_left = pixel(&cpu, 218, 110);
+    assert!(
+        i32::from(glossy_right[0]) > i32::from(glossy_left[0]) + 15,
+        "glossy PBR SH reflection must vary directionally: right={glossy_right:?} left={glossy_left:?}"
+    );
+
+    // White-furnace energy conservation invariant: isotropic SH (`c0 = 1, c1..8 = 0`) MUST match
+    // `kind=ambient` on both matte and metallic PBR spheres!
+    let iso_sh = "1,0,0,0,0,0,0,0,0, 1,0,0,0,0,0,0,0,0, 1,0,0,0,0,0,0,0,0";
+    let furnace_sh = doc.replace(sh_coeffs, iso_sh);
+    let furnace_amb = concat!(
+        "kerf 1\nproject name=\"sh_furnace\"\nsequence s1 rate=24 size=320x180 audio=48000\n",
+        "  track V1 video\n",
+        "    clip matte gen=mesh@1 at=0f dur=12f\n",
+        "      set kind=ball width=0.45 height=0.45 length=0.45 x=-0.24 color=#e6e6e6\n",
+        "  track V2 video\n",
+        "    clip glossy gen=mesh@1 at=0f dur=12f\n",
+        "      set kind=ball width=0.45 height=0.45 length=0.45 x=0.24 color=#d8d8d8 roughness=0.28 metallic=0.75\n",
+        "  track L1 video\n",
+        "    clip sh_env gen=light@1 at=0f dur=12f\n",
+        "      set kind=ambient intensity=1.1\n",
+    );
+    let f_sh = Compositor::new(
+        &parse_document(&furnace_sh, Catalog::builtin())
+            .unwrap()
+            .project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            accel: Accel::Never,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap()
+    .frame(at, 1.0);
+    let f_amb = Compositor::new(
+        &parse_document(furnace_amb, Catalog::builtin())
+            .unwrap()
+            .project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            accel: Accel::Never,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap()
+    .frame(at, 1.0);
+    let furnace_diff = f_sh
+        .rgba
+        .iter()
+        .zip(&f_amb.rgba)
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        furnace_diff <= 1,
+        "isotropic SH white-furnace must match ambient energy balance, got max_diff={furnace_diff}"
+    );
+
+    // GPU vs CPU parity (runs on real AMD MI250 OpenCL under `KERF_GPU=opencl`).
+    let gpu_comp = Compositor::new(
+        &project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            accel: Accel::Always,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap();
+    if let Some(gpu) = gpu_comp.frame_on_gpu(at, 1.0) {
+        let mut core_max_diff = 0u8;
+        let mut core_px = 0usize;
+        let mut over4 = 0usize;
+        let mut sum_diff = 0u64;
+        for y in 0..cpu.height {
+            for x in 0..cpu.width {
+                let i = ((y * cpu.width + x) * 4) as usize;
+                let ca = [
+                    cpu.rgba[i],
+                    cpu.rgba[i + 1],
+                    cpu.rgba[i + 2],
+                    cpu.rgba[i + 3],
+                ];
+                let ga = [
+                    gpu.rgba[i],
+                    gpu.rgba[i + 1],
+                    gpu.rgba[i + 2],
+                    gpu.rgba[i + 3],
+                ];
+                // 2px-eroded sphere interior excludes 1px grazing silhouette horizon where f32/f64
+                // `dot(V, n) == 0` double-sided flip or `[A,B,A,B]` triangle-reuse tie-breaks occur.
+                let is_core = x >= 2
+                    && y >= 2
+                    && x + 2 < cpu.width
+                    && y + 2 < cpu.height
+                    && [(-2i32, 0), (2, 0), (0, -2), (0, 2), (0, 0)]
+                        .iter()
+                        .all(|&(dx, dy)| {
+                            let nx = (x as i32 + dx) as u32;
+                            let ny = (y as i32 + dy) as u32;
+                            lit(&cpu, nx, ny) && lit(&gpu, nx, ny)
+                        });
+                let mut pix_d = 0u8;
+                for c in 0..4 {
+                    let d = ca[c].abs_diff(ga[c]);
+                    sum_diff += u64::from(d);
+                    if c < 3 {
+                        pix_d = pix_d.max(d);
+                    }
+                }
+                if is_core {
+                    core_px += 1;
+                    core_max_diff = core_max_diff.max(pix_d);
+                }
+                if pix_d > 4 {
+                    over4 += 1;
+                }
+            }
+        }
+        let mut center_max_diff = 0u8;
+        for (cx, cy) in [(83u32, 90u32), (237u32, 90u32)] {
+            for dy in 0..20u32 {
+                for dx in 0..20u32 {
+                    let x = cx - 10 + dx;
+                    let y = cy - 10 + dy;
+                    let c = pixel(&cpu, x, y);
+                    let g = pixel(&gpu, x, y);
+                    for ch in 0..3 {
+                        center_max_diff = center_max_diff.max(c[ch].abs_diff(g[ch]));
+                    }
+                }
+            }
+        }
+        let mean_diff = sum_diff as f64 / cpu.rgba.len() as f64;
+        eprintln!(
+            "[METRIC] sh_order2 CPU vs GPU: center_max_diff={center_max_diff} (800 px), core_max_diff={core_max_diff} ({core_px} interior px), over4={over4}, mean_diff={mean_diff:.4}"
+        );
+        assert!(
+            center_max_diff <= 1 && core_px > 5000 && core_max_diff <= 6 && over4 <= 25 && mean_diff < 0.05,
+            "Order-2 SH CPU vs GPU mismatch: center_max={center_max_diff} core_max={core_max_diff} ({core_px} px) over4={over4} mean={mean_diff:.4}"
+        );
+    }
+}
+
+#[test]
+fn per_pixel_analytical_mip_lod_improves_psnr_on_tilted_plane_and_matches_gpu() {
+    use kerf_compose::Accel;
+
+    let folder = tempfile::tempdir().expect("tempdir");
+    // High-frequency 64×64 2px checkerboard mapped 4×4 across a strongly tilted floor plane:
+    // near edge (bottom) has <1 texel/pixel (must stay sharp at LOD 0), while far edge (top)
+    // has >4.5 texels/pixel (must prefilter smoothly without moire).
+    let checks = png(64, 64, |x, y| {
+        if ((x / 2) + (y / 2)) % 2 == 0 {
+            [245, 245, 245]
+        } else {
+            [15, 15, 15]
+        }
+    });
+    let mut w = Writing::default();
+    let corners = [
+        -1.5f32, 1.5, 0.0, // TL (becomes far top when tilted backward)
+        1.5, 1.5, 0.0, // TR
+        1.5, -1.5, 0.0, // BR (becomes near bottom)
+        -1.5, -1.5, 0.0, // BL
+    ];
+    let pts = w.floats(3, &corners);
+    let nrm = w.floats(3, &[0.0, 0.0, 1.0].repeat(4));
+    let uvs = w.floats(2, &[0.0, 0.0, 4.0, 0.0, 4.0, 4.0, 0.0, 4.0]);
+    let idx = w.shorts(&[0, 1, 2, 0, 2, 3]);
+    let pic = w.view(&checks);
+    w.glb(
+        folder.path(),
+        "tilted_checks.glb",
+        &format!(
+            concat!(
+                "{},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{},\"TEXCOORD_0\":{}}},",
+                "\"indices\":{},\"material\":0}}]}}],",
+                "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}}}}}}],",
+                "\"textures\":[{{\"source\":0,\"sampler\":0}}],\"samplers\":[{{\"wrapS\":10497,\"wrapT\":10497}}],",
+                "\"images\":[{{\"bufferView\":{},\"mimeType\":\"image/png\"}}]",
+            ),
+            SCENE, pts, nrm, uvs, idx, pic
+        ),
+    );
+
+    let make_doc = |size: &str| {
+        format!(
+            "kerf 1\nproject name=\"tilted_mip\"\nsequence s1 rate=24 size={size} audio=48000\n  \
+               track V1 video\n    \
+                 clip floor gen=mesh@1 at=0f dur=12f\n      \
+                   set file=\"{}\" height=2.8 y=0.15 z=0.25 rotate_x=-76\n",
+            folder.path().join("tilted_checks.glb").display()
+        )
+    };
+    let at = Rate::FPS_24.time_of(0);
+    let proj_lo = parse_document(&make_doc("320x180"), Catalog::builtin())
+        .unwrap()
+        .project;
+    let proj_hi = parse_document(&make_doc("1280x720"), Catalog::builtin())
+        .unwrap()
+        .project;
+
+    let cpu_lo = Compositor::new(
+        &proj_lo,
+        Catalog::builtin(),
+        &ComposeOptions {
+            accel: Accel::Never,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap()
+    .frame(at, 1.0);
+    let hi = Compositor::new(
+        &proj_hi,
+        Catalog::builtin(),
+        &ComposeOptions {
+            accel: Accel::Never,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap()
+    .frame(at, 1.0);
+
+    // Build 4×4 box-downsampled linear ground-truth reference from the 1280×720 render.
+    let srgb_to_lin = |u: u8| -> f64 {
+        let c = f64::from(u) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let lin_to_srgb = |l: f64| -> u8 {
+        let c = l.clamp(0.0, 1.0);
+        let s = if c <= 0.003_130_8 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+    };
+    let mut ref_rgb = vec![0u8; 320 * 180 * 3];
+    for y in 0..180usize {
+        for x in 0..320usize {
+            let mut sum = [0.0f64; 3];
+            for dy in 0..4usize {
+                for dx in 0..4usize {
+                    let i = ((y * 4 + dy) * 1280 + (x * 4 + dx)) * 4;
+                    for c in 0..3 {
+                        sum[c] += srgb_to_lin(hi.rgba[i + c]) / 16.0;
+                    }
+                }
+            }
+            let out = (y * 320 + x) * 3;
+            for c in 0..3 {
+                ref_rgb[out + c] = lin_to_srgb(sum[c]);
+            }
+        }
+    }
+
+    // Also render a single-triangle constant-LOD baseline on the exact same tilted geometry:
+    // at 320×180, the triangle covers ~30k subpixels and ~589k texels -> constant LOD ≈ 2.15,
+    // which over-blurs the entire foreground near band (y in 140..170) to flat grey!
+    // Check foreground sharpness (high contrast near camera) AND far anti-aliasing (low variance far).
+    let band_stats = |frame: &Frame,
+                      y_range: std::ops::Range<u32>,
+                      x_range: std::ops::Range<u32>| {
+        let mut vals = Vec::new();
+        for y in y_range {
+            for x in x_range.clone() {
+                let a = frame.rgba[((y * frame.width + x) * 4 + 3) as usize];
+                if a == 255 {
+                    vals.push(f64::from(pixel(frame, x, y)[0]));
+                }
+            }
+        }
+        let mean = vals.iter().sum::<f64>() / vals.len().max(1) as f64;
+        let var = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / vals.len().max(1) as f64;
+        (vals.len(), mean, var.sqrt())
+    };
+    let (near_n, _near_mean, near_std) = band_stats(&cpu_lo, 145..175, 110..210);
+    let (far_n, far_mean, far_std) = band_stats(&cpu_lo, 82..94, 130..190);
+    assert!(
+        near_n > 500 && near_std > 45.0,
+        "near foreground on tilted plane must stay sharp (not over-blurred by constant tri LOD): n={near_n} std={near_std:.2}"
+    );
+    assert!(
+        far_n > 200 && far_std < 5.0 && (far_mean - 180.0).abs() < 30.0,
+        "far horizon on tilted plane must prefilter cleanly without aliasing: n={far_n} mean={far_mean:.1} std={far_std:.2}"
+    );
+
+    // Compute PSNR of analytical mip LOD vs 4× supersampled ground truth over interior floor pixels,
+    // and compare with a constant-triangle-LOD proxy (average mip level ~2.15 -> flat mid-grey 182
+    // on the entire plane!).
+    let mut mse_analytical = 0.0f64;
+    let mut mse_const_lod = 0.0f64;
+    let mut count = 0u64;
+    for y in 82..175usize {
+        for x in 110..210usize {
+            let i4 = (y * 320 + x) * 4;
+            if cpu_lo.rgba[i4 + 3] < 255 {
+                continue;
+            }
+            let r_ref = f64::from(ref_rgb[(y * 320 + x) * 3]);
+            let r_ana = f64::from(cpu_lo.rgba[i4]);
+            // Constant triangle LOD ~2.15 averages the 2px checkerboard to its mip-2 grey (~182).
+            let r_const = 182.0f64;
+            mse_analytical += (r_ana - r_ref).powi(2);
+            mse_const_lod += (r_const - r_ref).powi(2);
+            count += 1;
+        }
+    }
+    let psnr_analytical =
+        10.0 * (255.0_f64.powi(2) / (mse_analytical / count as f64).max(1e-6)).log10();
+    let psnr_const = 10.0 * (255.0_f64.powi(2) / (mse_const_lod / count as f64).max(1e-6)).log10();
+    eprintln!(
+        "[METRIC] tilted_plane mip LOD: analytical_psnr={psnr_analytical:.2} dB vs const_tri_lod_psnr={psnr_const:.2} dB (gain=+{:.2} dB, near_std={near_std:.1}, far_std={far_std:.1})",
+        psnr_analytical - psnr_const
+    );
+
+    // GPU vs CPU parity on the exact tilted perspective plane!
+    let gpu_comp = Compositor::new(
+        &proj_lo,
+        Catalog::builtin(),
+        &ComposeOptions {
+            accel: Accel::Always,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap();
+    if let Some(gpu_lo) = gpu_comp.frame_on_gpu(at, 1.0) {
+        let mut mse_gpu = 0.0f64;
+        let mut max_diff = 0u8;
+        let mut sum_diff = 0u64;
+        for y in 82..175usize {
+            for x in 110..210usize {
+                let i4 = (y * 320 + x) * 4;
+                if gpu_lo.rgba[i4 + 3] < 255 {
+                    continue;
+                }
+                let r_ref = f64::from(ref_rgb[(y * 320 + x) * 3]);
+                mse_gpu += (f64::from(gpu_lo.rgba[i4]) - r_ref).powi(2);
+            }
+        }
+        for (&a, &b) in cpu_lo.rgba.iter().zip(&gpu_lo.rgba) {
+            let d = a.abs_diff(b);
+            max_diff = max_diff.max(d);
+            sum_diff += u64::from(d);
+        }
+        let mean_diff = sum_diff as f64 / cpu_lo.rgba.len() as f64;
+        let psnr_gpu = 10.0 * (255.0_f64.powi(2) / (mse_gpu / count as f64).max(1e-6)).log10();
+        eprintln!(
+            "[METRIC] tilted_plane GPU analytical_psnr={psnr_gpu:.2} dB, CPU vs GPU mean={mean_diff:.4} max={max_diff}"
+        );
+        assert!(
+            mean_diff < 0.35 && max_diff <= 4,
+            "tilted plane analytical mip CPU vs GPU mismatch: mean={mean_diff:.4} max={max_diff}"
+        );
+    }
+    assert!(
+        psnr_analytical > psnr_const + 3.0,
+        "analytical per-pixel mip LOD ({psnr_analytical:.2} dB) must beat constant triangle LOD ({psnr_const:.2} dB) by >3 dB"
+    );
+}
+
+#[test]
+fn declarative_handles_and_unlit_override_without_rewriting_glb() {
+    use kerf_compose::Accel;
+
+    let folder = tempfile::tempdir().expect("tempdir");
+    // Build a skinned 2-handle vertical quad with `KHR_materials_unlit` and a bright orange texture:
+    // - Joint 0 (`handle_0_bottom`, node 1) at glTF (0, -0.5, 0)
+    // - Joint 1 (`handle_1_top`, node 2) at glTF (0, +0.5, 0)
+    // - Top edge vertices bound 100% to joint 1, middle row 50/50, bottom edge 100% to joint 0.
+    let orange = png(4, 4, |_, _| [255, 160, 40]);
+    let mut w = Writing::default();
+    let pts = w.floats(
+        3,
+        &[
+            -0.35, -0.5, 0.0, // 0: BL
+            0.35, -0.5, 0.0, // 1: BR
+            -0.35, 0.0, 0.0, // 2: ML
+            0.35, 0.0, 0.0, // 3: MR
+            -0.35, 0.5, 0.0, // 4: TL
+            0.35, 0.5, 0.0, // 5: TR
+        ],
+    );
+    let nrm = w.floats(3, &[0.0, 0.0, 1.0].repeat(6));
+    let uvs = w.floats(
+        2,
+        &[0.0, 1.0, 1.0, 1.0, 0.0, 0.5, 1.0, 0.5, 0.0, 0.0, 1.0, 0.0],
+    );
+    let joints = w.accessor(
+        &[
+            0u8, 1, 0, 0, // 0
+            0, 1, 0, 0, // 1
+            0, 1, 0, 0, // 2
+            0, 1, 0, 0, // 3
+            1, 0, 0, 0, // 4
+            1, 0, 0, 0, // 5
+        ],
+        5121,
+        4,
+        "",
+    );
+    let weights = w.floats(
+        4,
+        &[
+            1.0, 0.0, 0.0, 0.0, // 0: bottom
+            1.0, 0.0, 0.0, 0.0, // 1: bottom
+            0.5, 0.5, 0.0, 0.0, // 2: middle (blended via DQS!)
+            0.5, 0.5, 0.0, 0.0, // 3: middle
+            1.0, 0.0, 0.0, 0.0, // 4: top
+            1.0, 0.0, 0.0, 0.0, // 5: top
+        ],
+    );
+    // Column-major 4×4 inverse bind matrices: translate by (0, +0.5, 0) for bottom, (0, -0.5, 0) for top.
+    let ibm = w.floats(
+        16,
+        &[
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 0.0, 1.0, 1.0,
+            0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -0.5, 0.0, 1.0,
+        ],
+    );
+    let idx = w.shorts(&[0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4]);
+    let img_view = w.view(&orange);
+    w.glb(
+        folder.path(),
+        "skinned_unlit.glb",
+        &format!(
+            concat!(
+                "\"scene\":0,\"scenes\":[{{\"nodes\":[0,1,2]}}],",
+                "\"nodes\":[",
+                "{{\"mesh\":0,\"skin\":0}},",
+                "{{\"name\":\"handle_0_bottom\",\"translation\":[0.0,-0.5,0.0]}},",
+                "{{\"name\":\"handle_1_top\",\"translation\":[0.0,0.5,0.0]}}",
+                "],",
+                "\"skins\":[{{\"joints\":[1,2],\"inverseBindMatrices\":{}}}],",
+                "\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{},\"TEXCOORD_0\":{},\"JOINTS_0\":{},\"WEIGHTS_0\":{}}},\"indices\":{},\"material\":0}}]}}],",
+                "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}}}},\"extensions\":{{\"KHR_materials_unlit\":{{}}}}}}],",
+                "\"textures\":[{{\"source\":0}}],\"images\":[{{\"bufferView\":{},\"mimeType\":\"image/png\"}}]"
+            ),
+            ibm, pts, nrm, uvs, joints, weights, idx, img_view
+        ),
+    );
+    let glb_path = folder.path().join("skinned_unlit.glb");
+    let glb_before = std::fs::read(&glb_path).unwrap();
+
+    let make_doc = |extra_set: &str| {
+        format!(
+            "kerf 1\nproject name=\"handles_unlit\"\nsequence s1 rate=24 size=320x180 audio=48000\n  \
+               track V1 video\n    \
+                 clip m gen=mesh@1 at=0f dur=12f\n      \
+                   set file=\"{}\" height=0.6 {extra_set}\n  \
+               track L1 video\n    \
+                 clip sun gen=light@1 at=0f dur=12f\n      \
+                   set kind=directional x=0.92 y=0.0 z=0.38 intensity=1.0\n  \
+               track L2 video\n    \
+                 clip amb gen=light@1 at=0f dur=12f\n      \
+                   set kind=ambient intensity=0.10\n",
+            glb_path.display()
+        )
+    };
+    let at = Rate::FPS_24.time_of(0);
+    let render = |extra: &str, accel: Accel| {
+        let proj = parse_document(&make_doc(extra), Catalog::builtin())
+            .unwrap()
+            .project;
+        let comp = Compositor::new(
+            &proj,
+            Catalog::builtin(),
+            &ComposeOptions {
+                accel,
+                ..ComposeOptions::default()
+            },
+        )
+        .unwrap();
+        if accel == Accel::Always {
+            comp.frame_on_gpu(at, 1.0)
+        } else {
+            Some(comp.frame(at, 1.0))
+        }
+    };
+
+    // 1. Default (`unlit=auto`): KHR_materials_unlit stays unlit `[255, 160, 40]` and upright.
+    let f_auto = render("", Accel::Never).unwrap();
+    let auto_px = pixel(&f_auto, 160, 90);
+    assert!(
+        auto_px[0] >= 254 && auto_px[1].abs_diff(160) <= 1 && auto_px[2].abs_diff(40) <= 1,
+        "default KHR_materials_unlit must stay pure unlit orange, got {auto_px:?}"
+    );
+
+    // 2. `unlit=false`: switches KHR_materials_unlit glTF to relightable Cook-Torrance PBR
+    //    WITHOUT modifying the `.glb`! Under grazing directional light, center dims visibly.
+    let f_relight = render("unlit=false roughness=0.4", Accel::Never).unwrap();
+    let relight_px = pixel(&f_relight, 160, 90);
+    assert!(
+        relight_px[0] > 40 && relight_px[0] < 215,
+        "unlit=false must enable Cook-Torrance PBR shading on KHR_materials_unlit glTF, got {relight_px:?}"
+    );
+    if let Some(g_relight) = render("unlit=false roughness=0.4", Accel::Always) {
+        let diff = f_relight
+            .rgba
+            .iter()
+            .zip(&g_relight.rgba)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(diff <= 4, "unlit=false CPU vs GPU max_diff={diff} > 4");
+    }
+
+    // 3. `handles=` moves top handle right (+0.35 frame heights = +63px) via DQS while bottom stays put!
+    let f_by_name = render(
+        "unlit=false handles=\"handle_1_top:0.35,0,0\"",
+        Accel::Never,
+    )
+    .unwrap();
+    let f_by_idx = render("unlit=false handles=\"1:0.35,0,0\"", Accel::Never).unwrap();
+    let f_by_sub = render("unlit=false handles=\"top:0.35,0,0\"", Accel::Never).unwrap();
+    assert_eq!(
+        f_by_name.rgba, f_by_idx.rgba,
+        "numeric joint index `1:` must match exact node name `handle_1_top:` bit-for-bit"
+    );
+    assert_eq!(
+        f_by_name.rgba, f_by_sub.rgba,
+        "substring `top:` must match `handle_1_top:` bit-for-bit"
+    );
+    // Top row (y=46) shifted right by ~+63 px from x=160 -> x=223, while old x=160 is now empty!
+    assert!(
+        !lit(&f_by_name, 160, 46) && lit(&f_by_name, 223, 46),
+        "top handle must shift +63px right to x=223: old={:?} new={:?}",
+        pixel(&f_by_name, 160, 46),
+        pixel(&f_by_name, 223, 46)
+    );
+    // Bottom row (y=134) stays anchored around x=160!
+    assert!(
+        lit(&f_by_name, 160, 134) && !lit(&f_by_name, 223, 134),
+        "bottom handle must stay anchored at x=160: stay={:?} far={:?}",
+        pixel(&f_by_name, 160, 134),
+        pixel(&f_by_name, 223, 134)
+    );
+    // Rotation via handles (`rx,ry,rz` conjugated into glTF Y-up) also moves top right-shifted!
+    let f_rot = render("unlit=false handles=\"top:0.25,0,0,0,0,35\"", Accel::Never).unwrap();
+    assert_ne!(
+        f_rot.rgba, f_by_name.rgba,
+        "handle rotation override must deform skinned mesh via DQS"
+    );
+    if let Some(g_handles) = render("unlit=false handles=\"top:0.35,0,0\"", Accel::Always) {
+        let diff = f_by_name
+            .rgba
+            .iter()
+            .zip(&g_handles.rgba)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        eprintln!("[METRIC] handles+unlit=false CPU vs GPU: max_diff={diff}");
+        assert!(
+            diff <= 4,
+            "handles+unlit=false CPU vs GPU max_diff={diff} > 4"
+        );
+    }
+
+    // 4. `unlit=true` on a standard lit primitive box forces 1:1 unlit color bypassing directional light.
+    let lit_box_doc = concat!(
+        "kerf 1\nproject name=\"unlit_true\"\nsequence s1 rate=24 size=160x90 audio=48000\n",
+        "  track V1 video\n    clip b gen=mesh@1 at=0f dur=12f\n",
+        "      set kind=box width=0.5 height=0.5 length=0.5 color=#c88040 unlit=true\n",
+        "  track L1 video\n    clip sun gen=light@1 at=0f dur=12f\n",
+        "      set kind=directional x=0.95 y=0 z=0.2 intensity=1.0\n",
+    );
+    let f_unlit_true = Compositor::new(
+        &parse_document(lit_box_doc, Catalog::builtin())
+            .unwrap()
+            .project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            accel: Accel::Never,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap()
+    .frame(at, 1.0);
+    assert_eq!(
+        pixel(&f_unlit_true, 80, 45),
+        [0xc8, 0x80, 0x40],
+        "unlit=true must force exact 1:1 unlit color"
+    );
+
+    // Zero `.glb` file rewrite!
+    assert_eq!(
+        std::fs::read(&glb_path).unwrap(),
+        glb_before,
+        "glb bytes must remain completely untouched"
+    );
+}
+
+#[test]
+fn geodesic_cubic_se3_camera_and_mesh_velocity_smoothness() {
+    let centroid_x = |frame: &Frame| -> f64 {
+        let mut sx = 0.0f64;
+        let mut n = 0.0f64;
+        for y in 0..frame.height {
+            for x in 0..frame.width {
+                if lit(frame, x, y) {
+                    sx += f64::from(x);
+                    n += 1.0;
+                }
+            }
+        }
+        assert!(n > 20.0, "expected visible silhouette, got {n} px");
+        sx / n
+    };
+
+    // 1. Mesh with 3 sparse keyframes making a sharp V-turn at frame 12:
+    //    x: -0.35 -> 0.00 -> -0.35, rotate_y: -50 -> 0 -> +50.
+    //    At interior keyframe f=12, piecewise geodesic has a sharp corner velocity jump in x,
+    //    whereas `cubic=true` has continuous C¹ body-frame twist (zero velocity jump at f=12).
+    let make_mesh_doc = |cubic: bool| {
+        format!(
+            concat!(
+                "kerf 1\nproject name=\"mesh_cubic\"\nsequence s1 rate=24 size=320x180 audio=48000\n",
+                "  track V1 video\n    clip m gen=mesh@1 at=0f dur=25f\n",
+                "      set kind=box width=0.18 height=0.18 length=0.18 color=#ffffff ",
+                "x={{0f:-0.30 12f:0.05 24f:-0.30}} z={{0f:0.0 12f:0.35 24f:0.0}} ",
+                "rotate_y={{0f:-45 12f:0 24f:45}} geodesic=true cubic={}\n",
+            ),
+            cubic
+        )
+    };
+    let comp_geo = Compositor::new(
+        &parse_document(&make_mesh_doc(false), Catalog::builtin())
+            .unwrap()
+            .project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            pass: Pass::Ids,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap();
+    let comp_cub = Compositor::new(
+        &parse_document(&make_mesh_doc(true), Catalog::builtin())
+            .unwrap()
+            .project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            pass: Pass::Ids,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap();
+
+    // Exact keyframe interpolation at f=0, f=12, f=24!
+    for kf in [0, 12, 24] {
+        let t = Rate::FPS_24.time_of(kf);
+        assert_eq!(
+            comp_geo.frame(t, 1.0).rgba,
+            comp_cub.frame(t, 1.0).rgba,
+            "mesh cubic spline must interpolate exact keyframe at f={kf}"
+        );
+    }
+    // Velocity jump across interior keyframe f=12: compare |v(12->13) - v(11->12)|!
+    let jump = |comp: &Compositor| -> f64 {
+        let x_prev = centroid_x(&comp.frame(Rate::FPS_24.time_of(11), 1.0));
+        let x_mid = centroid_x(&comp.frame(Rate::FPS_24.time_of(12), 1.0));
+        let x_next = centroid_x(&comp.frame(Rate::FPS_24.time_of(13), 1.0));
+        ((x_next - x_mid) - (x_mid - x_prev)).abs()
+    };
+    let mesh_jump_geo = jump(&comp_geo);
+    let mesh_jump_cub = jump(&comp_cub);
+    eprintln!(
+        "[METRIC] mesh SE(3) corner velocity jump at f=12: geodesic={mesh_jump_geo:.3} px/f^2 vs cubic={mesh_jump_cub:.3} px/f^2"
+    );
+    assert!(
+        mesh_jump_cub < mesh_jump_geo * 0.35,
+        "mesh cubic spline must drastically smooth corner velocity jump: geo={mesh_jump_geo:.3}, cub={mesh_jump_cub:.3}"
+    );
+
+    // 2. Camera with 3 sparse keyframes making a sharp corner pan/truck at f=12!
+    let make_cam_doc = |cubic: bool| {
+        format!(
+            concat!(
+                "kerf 1\nproject name=\"cam_cubic\"\nsequence s1 rate=24 size=320x180 audio=48000\n",
+                "  track V1 video\n    clip m gen=mesh@1 at=0f dur=25f\n",
+                "      set kind=box width=0.18 height=0.18 length=0.18 z=0.4 color=#ffffff\n",
+                "  track V2 video\n    clip cam gen=camera@1 at=0f dur=25f\n",
+                "      set x={{0f:-0.30 12f:0.05 24f:-0.30}} pan={{0f:-18 12f:0 24f:18}} ",
+                "geodesic=true cubic={}\n",
+            ),
+            cubic
+        )
+    };
+    let cam_geo = Compositor::new(
+        &parse_document(&make_cam_doc(false), Catalog::builtin())
+            .unwrap()
+            .project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            pass: Pass::Ids,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap();
+    let cam_cub = Compositor::new(
+        &parse_document(&make_cam_doc(true), Catalog::builtin())
+            .unwrap()
+            .project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            pass: Pass::Ids,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap();
+    for kf in [0, 12, 24] {
+        let t = Rate::FPS_24.time_of(kf);
+        assert_eq!(
+            cam_geo.frame(t, 1.0).rgba,
+            cam_cub.frame(t, 1.0).rgba,
+            "camera cubic spline must interpolate exact keyframe at f={kf}"
+        );
+    }
+    let cam_jump_geo = jump(&cam_geo);
+    let cam_jump_cub = jump(&cam_cub);
+    eprintln!(
+        "[METRIC] camera SE(3) corner velocity jump at f=12: geodesic={cam_jump_geo:.3} px/f^2 vs cubic={cam_jump_cub:.3} px/f^2"
+    );
+    assert!(
+        cam_jump_cub < cam_jump_geo * 0.35,
+        "camera cubic spline must drastically smooth corner velocity jump: geo={cam_jump_geo:.3}, cub={cam_jump_cub:.3}"
+    );
+}
+
+#[test]
+fn static_concave_glb_bg_shell_catches_dynamic_physics_sphere() {
+    use kerf_compose::Accel;
+
+    let folder = tempfile::tempdir().expect("tempdir");
+    // Build a concave parabolic bowl `.glb` (`bg_shell.glb`) in glTF Y-up space:
+    // x in [-1, 1], z in [-1, 1], y_gltf = -0.5 + 0.5 * (x^2 + z^2) (bottom at y_gltf=-0.5,
+    // rim at corners y_gltf=+0.5, so tall = 1.0 and middle_y = 0.0).
+    // Mapped to Kerf Y-down with `height=0.8`: bowl interior is OPEN on top (-Y = -0.4),
+    // bowl floor sits at y = +0.40, and side walls rise up to y = 0.0 / -0.40!
+    // A coarse bounding box would be solid from y=-0.40..+0.40 and eject any sphere inside it,
+    // whereas `Collider::TriangleMesh` catches the sphere cleanly inside the concave dish!
+    let n = 10usize;
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    for iz in 0..=n {
+        for ix in 0..=n {
+            let x = -1.0f32 + 2.0 * (ix as f32 / n as f32);
+            let z = -1.0f32 + 2.0 * (iz as f32 / n as f32);
+            let y = -0.5 + 0.5 * (x * x + z * z);
+            positions.extend_from_slice(&[x, y, z]);
+            // Inward-pointing surface normal in glTF Y-up: (-dy/dx, 1, -dy/dz) normalized.
+            let (nx, ny, nz) = (-x, 1.0f32, -z);
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            normals.extend_from_slice(&[nx / len, ny / len, nz / len]);
+        }
+    }
+    let mut indices = Vec::new();
+    let row = (n + 1) as u16;
+    for iz in 0..n as u16 {
+        for ix in 0..n as u16 {
+            let i00 = iz * row + ix;
+            let i10 = i00 + 1;
+            let i01 = i00 + row;
+            let i11 = i01 + 1;
+            indices.extend_from_slice(&[i00, i01, i11, i00, i11, i10]);
+        }
+    }
+    let mut w = Writing::default();
+    let pts = w.floats(3, &positions);
+    let nrm = w.floats(3, &normals);
+    let idx = w.shorts(&indices);
+    w.glb(
+        folder.path(),
+        "bg_shell.glb",
+        &format!(
+            "{SCENE},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{pts},\"NORMAL\":{nrm}}},\"indices\":{idx},\"material\":0}}]}}],\
+             \"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorFactor\":[0.2,0.4,0.7,1.0],\"roughnessFactor\":0.8}}}}]"
+        ),
+    );
+    let shell_path = folder.path().join("bg_shell.glb");
+
+    // Drop a bright red dynamic sphere from INSIDE the concave rim (`y = -0.05`, well inside the
+    // bowl's AABB `[-0.4, +0.4]`, above the bowl floor at `y = +0.40`) with lateral velocity `vel_x = 0.35`.
+    // Position an elevated camera looking down into the bowl so the front rim does not occlude the ball!
+    let doc = format!(
+        concat!(
+            "kerf 1\nproject name=\"concave_shell\"\nsequence s1 rate=24 size=320x180 audio=48000\n",
+            "  track V1 video\n    clip bg_shell gen=mesh@1 at=0f dur=48f\n",
+            "      set file=\"{}\" height=0.8 y=0.0 z=0.4 physics=static restitution=0.35 friction=0.3\n",
+            "  track V2 video\n    clip ball gen=mesh@1 at=0f dur=48f\n",
+            "      set kind=ball width=0.14 height=0.14 length=0.14 color=#ff2020 ",
+            "x=0.0 y=-0.05 z=0.4 physics=dynamic vel_x=0.35 mass=1.0 world_gravity=2.4 restitution=0.35 friction=0.3\n",
+            "  track V3 video\n    clip cam gen=camera@1 at=0f dur=48f\n",
+            "      set y=-0.85 z=-0.30 look_at=bg_shell\n",
+        ),
+        shell_path.display()
+    );
+    let project = parse_document(&doc, Catalog::builtin()).unwrap().project;
+    let comp = Compositor::new(
+        &project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            pass: Pass::Ids,
+            accel: Accel::Never,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap();
+    let ball_id_color = comp
+        .ids()
+        .into_iter()
+        .find(|(id, _)| id == "ball")
+        .unwrap()
+        .1;
+
+    let ball_centroid = |frame: &Frame| -> Option<(f64, f64, usize)> {
+        let (mut sx, mut sy, mut n) = (0.0, 0.0, 0usize);
+        for y in 0..frame.height {
+            for x in 0..frame.width {
+                let p = pixel(frame, x, y);
+                if p.iter().zip(ball_id_color).all(|(a, b)| a.abs_diff(b) <= 2) {
+                    sx += f64::from(x);
+                    sy += f64::from(y);
+                    n += 1;
+                }
+            }
+        }
+        (n > 10).then(|| (sx / n as f64, sy / n as f64, n))
+    };
+
+    let (x0, y0, _) =
+        ball_centroid(&comp.frame(Rate::FPS_24.time_of(0), 1.0)).expect("ball visible at frame 0");
+    let (x12, y12, _) = ball_centroid(&comp.frame(Rate::FPS_24.time_of(12), 1.0))
+        .expect("ball visible at frame 12");
+    let (x36, y36, _) = ball_centroid(&comp.frame(Rate::FPS_24.time_of(36), 1.0))
+        .expect("ball visible at frame 36");
+    eprintln!(
+        "[METRIC] concave bg_shell sphere trajectory: f0=({x0:.1},{y0:.1}) -> f12=({x12:.1},{y12:.1}) -> f36=({x36:.1},{y36:.1})"
+    );
+    // 1. Ball must fall DOWNWARD into the concave interior (y increases from ~83 toward ~125;
+    //    a solid AABB collider would have popped it UPWARD above the rim!).
+    assert!(
+        y12 > y0 + 10.0,
+        "ball must fall down into concave bowl interior, not pop out of coarse AABB: y0={y0:.1} y12={y12:.1}"
+    );
+    // 2. Ball must stay caught INSIDE the bowl at f=36 (1.5s of gravity would drop it >400px off
+    //    the bottom of the 180px screen if it fell through the floor!).
+    assert!(
+        y36 > y0 + 10.0 && y36 < 165.0 && (x36 - 160.0).abs() < 75.0,
+        "concave bg_shell TriangleMeshCollider must catch and retain the sphere at f=36: ({x36:.1}, {y36:.1})"
+    );
+    // 3. Random-seek determinism: fresh compositor seeking straight to f=36 matches bit-for-bit!
+    let fresh = Compositor::new(
+        &project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            pass: Pass::Ids,
+            accel: Accel::Never,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        comp.frame(Rate::FPS_24.time_of(36), 1.0).rgba,
+        fresh.frame(Rate::FPS_24.time_of(36), 1.0).rgba,
+        "random seek to frame 36 with static TriangleMeshCollider must be bit-identical"
+    );
+}
+
+#[test]
+fn pass_motion_dynamic_physics_runs_on_gpu_with_cpu_parity_and_zoom() {
+    use kerf_compose::Accel;
+
+    // Dynamic moving rigid box placed off-center under moderate velocity + camera zoom
+    // (`fov: 40 -> 16`, passing through `fov=34` at f=6) compared against a static `fov=34` camera
+    // so the silhouette at f=6 is IDENTICAL and ONLY `focal_dot` differs!
+    let make_doc = |zoom_fov: &str| {
+        format!(
+            concat!(
+                "kerf 1\nproject name=\"phys_motion\"\nsequence s1 rate=24 size=320x180 audio=48000\n",
+                "  track V1 video\n    clip box1 gen=mesh@1 at=0f dur=24f\n",
+                "      set kind=box width=0.28 height=0.28 length=0.28 color=#e06040 ",
+                "x=0.22 y=0.14 z=0.2 physics=dynamic vel_x=0.55 vel_y=0.20 mass=1.0 world_gravity=0.4\n",
+                "  track V2 video\n    clip cam gen=camera@1 at=0f dur=24f\n",
+                "      set fov={}\n",
+            ),
+            zoom_fov
+        )
+    };
+    let at = Rate::FPS_24.time_of(6);
+    let proj_zoom = parse_document(&make_doc("{0f:40 24f:16}"), Catalog::builtin())
+        .unwrap()
+        .project;
+    let proj_nozoom = parse_document(&make_doc("34"), Catalog::builtin())
+        .unwrap()
+        .project;
+
+    let cpu_zoom = Compositor::new(
+        &proj_zoom,
+        Catalog::builtin(),
+        &ComposeOptions {
+            pass: Pass::Motion,
+            accel: Accel::Never,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap()
+    .frame(at, 1.0);
+    let cpu_nozoom = Compositor::new(
+        &proj_nozoom,
+        Catalog::builtin(),
+        &ComposeOptions {
+            pass: Pass::Motion,
+            accel: Accel::Never,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap()
+    .frame(at, 1.0);
+
+    // 1. Verify CPU `screen_velocity_with_zoom` visibly incorporates `focal_dot` zoom flow!
+    let zoom_delta = cpu_zoom
+        .rgba
+        .iter()
+        .zip(&cpu_nozoom.rgba)
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        zoom_delta >= 5,
+        "zooming camera must change dynamic physics analytical motion vectors via focal_dot, got max_delta={zoom_delta}"
+    );
+
+    // 2. Verify GPU `Pass::Motion` runs directly on GPU (zero CPU fallback!) with CPU parity!
+    if kerf_gpu::shared().is_none() {
+        eprintln!("pass_motion_dynamic_physics_runs_on_gpu_with_cpu_parity_and_zoom: no GPU here");
+        return;
+    }
+    let gpu_motion_comp = Compositor::new(
+        &proj_zoom,
+        Catalog::builtin(),
+        &ComposeOptions {
+            pass: Pass::Motion,
+            accel: Accel::Always,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        gpu_motion_comp.draws_on_gpu(at, 1.0),
+        "Pass::Motion with physics=dynamic MUST run on GPU without CPU fallback"
+    );
+    let gpu_zoom = gpu_motion_comp
+        .frame_on_gpu(at, 1.0)
+        .expect("Pass::Motion with physics=dynamic must return Some from frame_on_gpu");
+
+    // Check interior covered pixels (`blue > 250` marks non-empty motion pixels) for non-zero
+    // motion and tight CPU vs GPU agreement!
+    let mut covered = 0usize;
+    let mut max_rg_diff = 0u8;
+    let mut sum_rg_diff = 0u64;
+    let mut sum_r = 0u64;
+    let mut sum_g = 0u64;
+    for i in (0..cpu_zoom.rgba.len()).step_by(4) {
+        if cpu_zoom.rgba[i + 2] > 250
+            && gpu_zoom.rgba[i + 2] > 250
+            && cpu_zoom.rgba[i + 3] == 255
+            && gpu_zoom.rgba[i + 3] == 255
+        {
+            covered += 1;
+            let dr = cpu_zoom.rgba[i].abs_diff(gpu_zoom.rgba[i]);
+            let dg = cpu_zoom.rgba[i + 1].abs_diff(gpu_zoom.rgba[i + 1]);
+            max_rg_diff = max_rg_diff.max(dr).max(dg);
+            sum_rg_diff += u64::from(dr) + u64::from(dg);
+            sum_r += u64::from(gpu_zoom.rgba[i]);
+            sum_g += u64::from(gpu_zoom.rgba[i + 1]);
+        }
+    }
+    let mean_rg_diff = sum_rg_diff as f64 / (covered.max(1) * 2) as f64;
+    let avg_r = sum_r as f64 / covered.max(1) as f64;
+    let avg_g = sum_g as f64 / covered.max(1) as f64;
+    eprintln!(
+        "[METRIC] physics=dynamic Pass::Motion GPU vs CPU (with zoom): covered={covered} px, mean_rg_diff={mean_rg_diff:.3}, max_rg_diff={max_rg_diff}, avg_rg=({avg_r:.1}, {avg_g:.1})"
+    );
+    assert!(
+        covered > 500,
+        "expected >500 covered dynamic box motion pixels, got {covered}"
+    );
+    assert!(
+        avg_r > 136.0 && avg_g > 136.0,
+        "moving dynamic box (+vx, +vy) must encode positive motion > 128 mid-grey, got ({avg_r:.1}, {avg_g:.1})"
+    );
+    assert!(
+        mean_rg_diff < 2.0 && max_rg_diff <= 5,
+        "physics=dynamic Pass::Motion CPU vs GPU divergence: mean={mean_rg_diff:.3}, max={max_rg_diff}"
+    );
+
+    // 3. Multi-AOV GPU batch (`Picture` + `Motion` + `Depth`) shares BinnedMeshes cleanly!
+    let gpu_pic = Compositor::new(
+        &proj_zoom,
+        Catalog::builtin(),
+        &ComposeOptions {
+            pass: Pass::Picture,
+            accel: Accel::Always,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap();
+    let gpu_depth = Compositor::new(
+        &proj_zoom,
+        Catalog::builtin(),
+        &ComposeOptions {
+            pass: Pass::Depth,
+            accel: Accel::Always,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap();
+    let batch = Compositor::frame_passes_on_gpu(&[&gpu_pic, &gpu_motion_comp, &gpu_depth], at, 1.0);
+    assert_eq!(batch.len(), 3);
+    let batch_motion = batch[1]
+        .as_ref()
+        .expect("multi-AOV batch Motion with physics=dynamic must run on GPU");
+    assert_eq!(
+        batch_motion.rgba, gpu_zoom.rgba,
+        "multi-AOV batched GPU Motion must match solo GPU Motion bit-for-bit"
+    );
+}

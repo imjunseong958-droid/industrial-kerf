@@ -1745,6 +1745,189 @@ class ProxyVfxTest(unittest.TestCase):
                 pass
             self.assertFalse(os.path.exists(world_json), "stage_proposal(dry_run=True) must not mutate world.json")
 
+    def test_wan_vace_bg_preserve_default_consistency_and_explicit_false(self):
+        """Verify `bg_preserve` tri-state semantics (`"auto"` | `True` | `False`) across
+        `SPEC["more"]["bg_preserve"]`, KPB `"picture"` fallback, and `use_bg_preserve`:
+        1) Omitting `bg_preserve` and passing `SPEC["more"]["bg_preserve"]` (`"auto"`) behave
+           identically on both clean-plate `bg`+`ids` bundles and `picture`+`ids`-only bundles.
+        2) Explicit `bg_preserve=False` / `"false"` disables BOTH the `"picture"` fallback and
+           `use_bg_preserve` even when clean-plate `"bg"` + `"ids"` are present.
+        3) Explicit `bg_preserve=True` / `"true"` enables KPB `"picture"` fallback when no
+           clean-plate `"bg"` pass was packed."""
+        try:
+            import struct
+            import numpy as np
+            from PIL import Image
+        except ImportError:
+            self.skipTest("numpy/PIL not installed in this Python")
+
+        from unittest import mock
+
+        self.assertEqual(wan_vace.SPEC["more"]["bg_preserve"], "auto")
+        self.assertEqual(wan_vace._parse_bg_preserve_mode({}), "auto")
+        self.assertEqual(wan_vace._parse_bg_preserve_mode({"bg_preserve": "auto"}), "auto")
+        self.assertEqual(wan_vace._parse_bg_preserve_mode({"bg_preserve": None}), "auto")
+        self.assertIs(wan_vace._parse_bg_preserve_mode({"bg_preserve": True}), True)
+        self.assertIs(wan_vace._parse_bg_preserve_mode({"bg_preserve": "true"}), True)
+        self.assertIs(wan_vace._parse_bg_preserve_mode({"bg_preserve": False}), False)
+        self.assertIs(wan_vace._parse_bg_preserve_mode({"bg_preserve": "false"}), False)
+
+        bw, bh, bf = 32, 16, 1
+        clay_buf = np.full((bf, bh, bw, 3), 180, dtype=np.uint8)
+        depth_buf = np.full((bf, bh, bw), 42000, dtype=np.uint16)
+        normals_buf = np.full((bf, bh, bw, 3), [128, 128, 255], dtype=np.uint8)
+        ids_buf = np.zeros((bf, bh, bw, 3), dtype=np.uint8)
+        ids_buf[:, :, :] = [15, 25, 35]
+        ids_buf[:, 4:12, 10:22] = [220, 80, 40]
+        bg_buf = np.full((bf, bh, bw, 3), [25, 95, 165], dtype=np.uint8)
+        pic_buf = np.full((bf, bh, bw, 3), [200, 60, 40], dtype=np.uint8)
+
+        def write_kpb(path, extra_passes):
+            entries = [
+                (b"clay", 3, 1, clay_buf.tobytes()),
+                (b"depth", 1, 2, depth_buf.tobytes()),
+                (b"normals", 3, 1, normals_buf.tobytes()),
+                (b"ids", 3, 1, ids_buf.tobytes()),
+                *extra_passes,
+            ]
+            with open(path, "wb") as f:
+                f.write(b"KPB1")
+                f.write(struct.pack("<IIIII", bw, bh, bf, 16, len(entries)))
+                for name_b, ch, bpc, data_b in entries:
+                    f.write(bytes([len(name_b)]) + name_b + bytes([ch, bpc]))
+                    f.write(struct.pack("<Q", len(data_b)))
+                for _, _, _, data_b in entries:
+                    f.write(data_b)
+
+        class DummyHandle:
+            def remove(self):
+                pass
+
+        class DummyTransformer:
+            def __init__(self):
+                self.config = type("Cfg", (), {"patch_size": (1, 2, 2), "vace_layers": [0, 1]})()
+                self.vace_blocks = []
+
+            def register_forward_pre_hook(self, fn, with_kwargs=True):
+                return DummyHandle()
+
+        class DummyPipe:
+            def __init__(self):
+                self.transformer = DummyTransformer()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kpb_bg = os.path.join(tmp, "bundle_bg.kpb")
+            kpb_pic = os.path.join(tmp, "bundle_pic.kpb")
+            kpb_both = os.path.join(tmp, "bundle_both.kpb")
+            write_kpb(kpb_bg, [(b"bg", 3, 1, bg_buf.tobytes())])
+            write_kpb(kpb_pic, [(b"picture", 3, 1, pic_buf.tobytes())])
+            write_kpb(kpb_both, [(b"bg", 3, 1, bg_buf.tobytes()), (b"picture", 3, 1, pic_buf.tobytes())])
+
+            guide_bg_png = os.path.join(tmp, "guide_bg.png")
+            Image.fromarray(bg_buf[0], mode="RGB").save(guide_bg_png, format="PNG")
+
+            captured = []
+            lighting_calls = []
+
+            def fake_run_vace_cached(pipe, **kwargs):
+                captured.append(kwargs)
+                return np.full((kwargs["count"], kwargs["height"], kwargs["width"], 3), 0.5, dtype=np.float32), {
+                    "warm_started": False,
+                    "decode_mode": kwargs["decode_mode"],
+                }
+
+            orig_est_lighting = wan_vace.estimate_scene_lighting_sh
+
+            def spy_est_lighting(bg_frames, *args, **kwargs):
+                lighting_calls.append(bg_frames)
+                return orig_est_lighting(bg_frames, *args, **kwargs)
+
+            def run_case(bundle_path, more, guides_extra=None):
+                captured.clear()
+                lighting_calls.clear()
+                out_png = os.path.join(tmp, f"out_{len(more)}_{id(more)}.png")
+                guides = {"bundle": bundle_path}
+                if guides_extra:
+                    guides.update(guides_extra)
+                wan_vace.generate(
+                    {
+                        "prompt": "test",
+                        "guides": guides,
+                        "size": [bw, bh],
+                        "seed": 7,
+                        "more": {"preview": "true", **more},
+                    },
+                    out_png,
+                    lambda *_: None,
+                    lambda: False,
+                )
+                return captured[-1], wan_vace.last_stats(), list(lighting_calls)
+
+            pipe = DummyPipe()
+            with (
+                mock.patch.object(wan_vace, "prepare", return_value=pipe),
+                mock.patch.object(wan_vace, "_encode_prompt_cached", return_value=("pe", "npe")),
+                mock.patch.object(wan_vace, "_run_vace_cached", side_effect=fake_run_vace_cached),
+                mock.patch.object(wan_vace, "estimate_scene_lighting_sh", side_effect=spy_est_lighting),
+            ):
+                # 1. Clean-plate KPB (`bg` + `ids`): omitted == SPEC default `"auto"` == enabled;
+                #    explicit `False` / `"false"` disables background preservation cleanly.
+                call_omit_bg, stats_omit_bg, _ = run_case(kpb_bg, {})
+                call_auto_bg, stats_auto_bg, _ = run_case(kpb_bg, {"bg_preserve": wan_vace.SPEC["more"]["bg_preserve"]})
+                self.assertIsNotNone(call_omit_bg["bg_frames"])
+                self.assertIsNotNone(call_omit_bg["soft_masks"])
+                self.assertTrue(stats_omit_bg["bg_preserve"])
+                self.assertIsNotNone(call_auto_bg["bg_frames"])
+                self.assertIsNotNone(call_auto_bg["soft_masks"])
+                self.assertTrue(stats_auto_bg["bg_preserve"])
+
+                for explicit_false in (False, "false", "0"):
+                    call_f, stats_f, _ = run_case(kpb_bg, {"bg_preserve": explicit_false})
+                    self.assertIsNone(call_f["bg_frames"])
+                    self.assertIsNone(call_f["soft_masks"])
+                    self.assertFalse(stats_f["bg_preserve"])
+
+                # 2. Composited-only KPB (`picture` + `ids`, no clean-plate `bg`):
+                #    omitted and `"auto"` do NOT silently lock `picture`; explicit `False` also
+                #    blocks `picture` fallback; explicit `True` / `"true"` opts into `picture`.
+                for mode_off in ({}, {"bg_preserve": "auto"}, {"bg_preserve": False}, {"bg_preserve": "false"}):
+                    call_p, stats_p, light_p = run_case(kpb_pic, mode_off)
+                    self.assertIsNone(call_p["bg_frames"], f"mode {mode_off} must not promote KPB picture")
+                    self.assertIsNone(call_p["soft_masks"])
+                    self.assertFalse(stats_p["bg_preserve"])
+                    self.assertEqual(light_p, [], f"mode {mode_off} must not feed KPB picture into bg_frames")
+
+                for explicit_true in (True, "true"):
+                    call_t, stats_t, _ = run_case(kpb_pic, {"bg_preserve": explicit_true})
+                    self.assertIsNotNone(call_t["bg_frames"])
+                    self.assertIsNotNone(call_t["soft_masks"])
+                    self.assertTrue(stats_t["bg_preserve"])
+                    px = np.asarray(call_t["bg_frames"][0], dtype=np.uint8)
+                    self.assertEqual(tuple(px[0, 0].tolist()), (200, 60, 40))
+
+                # 3. Both `bg` and `picture` present: explicit `bg` wins when enabled, and explicit
+                #    `bg_preserve=False` disables both paths cleanly.
+                call_both_t, stats_both_t, _ = run_case(kpb_both, {"bg_preserve": True})
+                self.assertTrue(stats_both_t["bg_preserve"])
+                self.assertEqual(tuple(np.asarray(call_both_t["bg_frames"][0])[0, 0].tolist()), (25, 95, 165))
+
+                call_both_f, stats_both_f, _ = run_case(kpb_both, {"bg_preserve": False})
+                self.assertFalse(stats_both_f["bg_preserve"])
+                self.assertIsNone(call_both_f["bg_frames"])
+                self.assertIsNone(call_both_f["soft_masks"])
+
+                # 4. Separate `guides["bg"]` + `bg_preserve=False` + `auto_lighting=False` skips
+                #    reading `guides["bg"]` completely and disables preservation.
+                with mock.patch.object(wan_vace, "read_frames", wraps=wan_vace.read_frames) as spy_read:
+                    call_g_f, stats_g_f, _ = run_case(
+                        kpb_pic,
+                        {"bg_preserve": "false", "auto_lighting": "false"},
+                        guides_extra={"bg": guide_bg_png},
+                    )
+                    self.assertFalse(stats_g_f["bg_preserve"])
+                    self.assertIsNone(call_g_f["bg_frames"])
+                    self.assertEqual(spy_read.call_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1872,3 +1872,305 @@ print(json.dumps({"ok": True, "p1": p1["proposalId"], "p2_v2": p2_v2["proposalId
     let res: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(res["ok"], true, "res={res}");
 }
+
+#[test]
+fn kerf_world_bake_batch_two_objects_shares_observations() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = 24u32;
+    let h = 24u32;
+    let positions = vec![
+        [-0.5, -0.5, 0.0],
+        [0.5, -0.5, 0.0],
+        [-0.5, 0.5, 0.0],
+        [0.5, 0.5, 0.0],
+    ];
+    let uvs = vec![[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+    let triangles = vec![[0u32, 2, 3], [0, 3, 1]];
+
+    // Shared RGB frames: left half warm orange (for obj_a), right half cool teal (for obj_b).
+    let mut rgb = vec![0u8; (w * h * 3) as usize];
+    let mut mask_a = vec![0u8; (w * h) as usize];
+    let mut mask_b = vec![0u8; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let p = (y * w + x) as usize;
+            if x < w / 2 {
+                rgb[p * 3..p * 3 + 3].copy_from_slice(&[210, 120, 40]);
+                mask_a[p] = 255;
+            } else {
+                rgb[p * 3..p * 3 + 3].copy_from_slice(&[40, 180, 190]);
+                mask_b[p] = 255;
+            }
+        }
+    }
+
+    let atlas_a = dir.path().join("atlas_a.rgb");
+    let atlas_b = dir.path().join("atlas_b.rgb");
+    let batch_path = dir.path().join("batch_bake.json");
+    let spec = serde_json::json!({
+        "observations": [
+            {
+                "width": w,
+                "height": h,
+                "rgb_u8": rgb,
+                "camera": { "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0 }
+            }
+        ],
+        "objects": [
+            {
+                "id": "bg_shell",
+                "positions": positions,
+                "uvs": uvs,
+                "triangles": triangles,
+                "valid_masks": [mask_a],
+                "atlas_width": w,
+                "atlas_height": h,
+                "out_atlas_rgb_path": "atlas_a.rgb"
+            },
+            {
+                "id": "fg_0",
+                "positions": positions,
+                "uvs": uvs,
+                "triangles": triangles,
+                "valid_masks": [mask_b],
+                "atlas_width": w,
+                "atlas_height": h,
+                "out_atlas_rgb_path": "atlas_b.rgb"
+            }
+        ]
+    });
+    std::fs::write(&batch_path, serde_json::to_string(&spec).unwrap()).unwrap();
+
+    // Passing `--out-atlas` alongside a batch spec must be rejected rather than silently ignored.
+    let (_, err_flag, ok_flag) = kerf_direct(&[
+        "world",
+        "bake",
+        batch_path.to_str().unwrap(),
+        "--out-atlas",
+        atlas_a.to_str().unwrap(),
+    ]);
+    assert!(
+        !ok_flag && err_flag.contains("--out-atlas"),
+        "expected --out-atlas rejection on batch spec, got stderr={err_flag}"
+    );
+
+    let (stdout, stderr, ok) = kerf_direct(&["world", "bake", batch_path.to_str().unwrap()]);
+    assert!(
+        ok,
+        "batch kerf world bake failed: stdout={stdout} stderr={stderr}"
+    );
+    let rep: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let objs = rep["objects"].as_array().expect("batch objects array");
+    assert_eq!(objs.len(), 2, "rep={rep}");
+    assert_eq!(objs[0]["id"], "bg_shell");
+    assert_eq!(objs[1]["id"], "fg_0");
+    assert!(objs[0]["observed_ratio"].as_f64().unwrap() > 0.35);
+    assert!(objs[1]["observed_ratio"].as_f64().unwrap() > 0.35);
+
+    let bytes_a = std::fs::read(&atlas_a).unwrap();
+    let bytes_b = std::fs::read(&atlas_b).unwrap();
+    assert_eq!(bytes_a.len(), (w * h * 3) as usize);
+    assert_eq!(bytes_b.len(), (w * h * 3) as usize);
+    // Inpainted single-color regions must stay distinct (orange vs teal).
+    assert!(
+        bytes_a[0] > 180 && bytes_a[2] < 70,
+        "atlas_a={:?}",
+        &bytes_a[..3]
+    );
+    assert!(
+        bytes_b[0] < 70 && bytes_b[2] > 160,
+        "atlas_b={:?}",
+        &bytes_b[..3]
+    );
+}
+
+#[test]
+fn kerf_bundle_writes_valid_kpb1_multi_pass_and_still() {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("project.kerf");
+    std::fs::write(
+        &doc,
+        concat!(
+            "kerf 1\n",
+            "project name=\"bundle_cli\"\n",
+            "sequence s1 rate=24 size=320x180 audio=48000\n",
+            "  track V1 video\n",
+            "    clip bg gen=solid@1 at=0f dur=24f\n",
+            "      set color=#223344\n",
+            "  track V2 video\n",
+            "    clip cube gen=mesh@1 at=0f dur=24f\n",
+            "      set kind=box width=0.5 height=0.5 length=0.5 x={0f:-0.2 23f:0.2} y=0 z=2.0 color=#dd5533\n",
+        ),
+    )
+    .unwrap();
+
+    // 1. Default passes (`clay,depth,normals,ids,motion`) + default `include_bg=true` -> includes `bg`.
+    let multi_out = dir.path().join("out/passes.kpb");
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "bundle",
+        doc.to_str().unwrap(),
+        "--out",
+        multi_out.to_str().unwrap(),
+        "--size",
+        "160x96",
+        "--fps",
+        "16",
+        "--frames",
+        "4",
+    ]);
+    assert!(ok, "kerf bundle failed: stdout={stdout} stderr={stderr}");
+    let rep: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(rep["width"], 160);
+    assert_eq!(rep["height"], 96);
+    assert_eq!(rep["fps"], 16);
+    assert_eq!(rep["frames"], 4);
+    assert!(rep["bytes"].as_u64().unwrap() > 0);
+    let raw = std::fs::read(&multi_out).unwrap();
+    assert_eq!(&raw[..4], b"KPB1", "expected KPB1 magic header");
+    let decoded = kerf_engine::render::still::read_multipass_bundle(&multi_out).unwrap();
+    assert_eq!(
+        (decoded.width, decoded.height, decoded.frames, decoded.fps),
+        (160, 96, 4, 16)
+    );
+    let names: Vec<&str> = decoded.passes.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["clay", "depth", "normals", "ids", "motion", "bg"],
+        "unexpected default bundle passes: {names:?}"
+    );
+
+    // 2. `--include-bg=false` + explicit `--passes` + `--still --at 6f`.
+    let still_out = dir.path().join("still.kpb");
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "bundle",
+        doc.to_str().unwrap(),
+        "--out",
+        still_out.to_str().unwrap(),
+        "--size",
+        "128x72",
+        "--still",
+        "--at",
+        "6f",
+        "--passes",
+        "clay,depth,ids",
+        "--include-bg=false",
+    ]);
+    assert!(
+        ok,
+        "kerf bundle --still failed: stdout={stdout} stderr={stderr}"
+    );
+    let decoded_still = kerf_engine::render::still::read_multipass_bundle(&still_out).unwrap();
+    assert_eq!(decoded_still.frames, 1);
+    let still_names: Vec<&str> = decoded_still
+        .passes
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(still_names, vec!["clay", "depth", "ids"]);
+
+    // 3. Explicit bare `--include-bg` flag before positional project arg parses cleanly.
+    let explicit_bg_out = dir.path().join("explicit_bg.kpb");
+    let (_, stderr, ok) = kerf_direct(&[
+        "bundle",
+        "--include-bg",
+        doc.to_str().unwrap(),
+        "--out",
+        explicit_bg_out.to_str().unwrap(),
+        "--size",
+        "128x72",
+        "--still",
+        "--passes",
+        "clay",
+    ]);
+    assert!(ok, "bare --include-bg failed: stderr={stderr}");
+    let decoded_bg = kerf_engine::render::still::read_multipass_bundle(&explicit_bg_out).unwrap();
+    let bg_names: Vec<&str> = decoded_bg.passes.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(bg_names, vec!["clay", "bg"]);
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "end-to-end CLI test checks ffmpeg availability and runs `kerf world track`"
+)]
+fn kerf_world_track_help_and_smoke() {
+    let (stdout, stderr, ok) = kerf_direct(&["world", "track", "--help"]);
+    assert!(ok, "kerf world track --help failed: stderr={stderr}");
+    assert!(
+        stdout.contains("--no-split-cuts")
+            && stdout.contains("--max-frames")
+            && stdout.contains("--fov"),
+        "expected track flags in help: {stdout}"
+    );
+
+    // Missing file fails cleanly.
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("nope.mp4");
+    let (_, err_missing, ok_missing) = kerf_direct(&["world", "track", missing.to_str().unwrap()]);
+    assert!(!ok_missing, "missing video must fail");
+    assert!(
+        err_missing.contains("not found"),
+        "unexpected error: {err_missing}"
+    );
+
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        return;
+    }
+    let scene_doc = concat!(
+        "kerf 1\n",
+        "project name=\"track_cli_src\"\n",
+        "sequence s1 rate=24 size=240x136 audio=48000\n",
+        "  track V0 video\n",
+        "    clip bg gen=solid@1 at=0f dur=12f\n",
+        "      set color=#182436\n",
+        "  track V1 video\n",
+        "    clip b1 gen=mesh@1 at=0f dur=12f\n",
+        "      set kind=box width=0.25 height=0.25 length=0.25 x=-0.5 y=-0.2 z=2.1 color=#e05544 rotate_y=20\n",
+        "  track V2 video\n",
+        "    clip b2 gen=mesh@1 at=0f dur=12f\n",
+        "      set kind=box width=0.25 height=0.25 length=0.25 x=0.45 y=0.2 z=2.3 color=#44cc77 rotate_y=45\n",
+        "  track V3 video\n",
+        "    clip b3 gen=mesh@1 at=0f dur=12f\n",
+        "      set kind=box width=0.25 height=0.25 length=0.25 x=0.0 y=-0.25 z=2.5 color=#eeaa33 rotate_y=65\n",
+        "  track V_cam video\n",
+        "    clip cam gen=camera@1 at=0f dur=12f\n",
+        "      set fov=40 pan={0f:0 11f:8}\n",
+    );
+    let proj = kerf_lang::parse_document(scene_doc, kerf_model::Catalog::builtin())
+        .unwrap()
+        .project;
+    let mp4 = dir.path().join("pan.mp4");
+    kerf_engine::render::still::write_guide_mp4(
+        &proj,
+        Some("s1"),
+        kerf_model::Pass::Picture,
+        (240, 136),
+        24,
+        12,
+        &mp4,
+    )
+    .expect("render smoke mp4");
+
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "--dir",
+        dir.path().to_str().unwrap(),
+        "world",
+        "track",
+        "pan.mp4",
+        "--no-split-cuts",
+        "--max-frames",
+        "8",
+        "--fov",
+        "40",
+    ]);
+    assert!(
+        ok,
+        "kerf world track failed: stdout={stdout} stderr={stderr}"
+    );
+    let res: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let shots = res["shots"].as_array().expect("shots array");
+    assert_eq!(shots.len(), 1, "res={res}");
+    assert!(shots[0].get("shot_group").is_some(), "res={res}");
+    assert!(shots[0].get("points_count").is_some(), "res={res}");
+    assert!(res["script"].as_str().unwrap().contains("gen=camera@1"));
+}

@@ -136,15 +136,55 @@ def refuse_request(request, models, store):
     return None
 
 
+class _JobMeta:
+    """Thread-safe sidecar metadata attached to a completed job before terminal state publish."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._items = {}
+
+    def set(self, job_id, meta):
+        with self._lock:
+            self._items[job_id] = dict(meta)
+
+    def get(self, job_id):
+        with self._lock:
+            item = self._items.get(job_id)
+            return None if item is None else dict(item)
+
+
+def _persist_prompt_sidecar(store, out):
+    """Persist `{out}.prompt.json` in `store` before temporary workdir cleanup.
+
+    Returns `{"prompt_id": <sha256>, "prompt_meta": <parsed_json>}` (omitting `prompt_meta`
+    if the sidecar is not valid JSON), or `None` when no non-empty sidecar was emitted.
+    """
+    sidecar = f"{out}.prompt.json"
+    if not os.path.isfile(sidecar) or os.path.getsize(sidecar) == 0:
+        return None
+    prompt_meta = None
+    try:
+        with open(sidecar, "r", encoding="utf-8") as file:
+            prompt_meta = json.load(file)
+    except (OSError, ValueError):
+        prompt_meta = None
+    prompt_id = store.keep(sidecar)
+    info = {"prompt_id": prompt_id}
+    if prompt_meta is not None:
+        info["prompt_meta"] = prompt_meta
+    return info
+
+
 class Worker(threading.Thread):
     """Runs the requests one at a time, as they came."""
 
-    def __init__(self, jobs, models, store, gpu_lock):
+    def __init__(self, jobs, models, store, gpu_lock, job_meta=None):
         super().__init__(daemon=True, name="kerf-gen worker")
         self.jobs = jobs
         self.models = models
         self.store = store
         self.gpu_lock = gpu_lock
+        self.job_meta = _JobMeta() if job_meta is None else job_meta
         self.stopping = threading.Event()
 
     def run(self):
@@ -171,7 +211,13 @@ class Worker(threading.Thread):
                 raise Stopped()
             if not os.path.isfile(out) or os.path.getsize(out) == 0:
                 raise RuntimeError("the model ended and wrote nothing")
-            self.jobs.done(job.id, self.store.keep(out))
+            out_sha = self.store.keep(out)
+            sidecar_info = _persist_prompt_sidecar(self.store, out)
+            if sidecar_info is not None:
+                # Publish sidecar metadata before transitioning the job to DONE so concurrent
+                # readers never observe a terminal response missing sidecar fields.
+                self.job_meta.set(job.id, sidecar_info)
+            self.jobs.done(job.id, out_sha)
         except Stopped:
             self.jobs.cancelled(job.id)
         except Exception as error:  # A model's failure is the request's, not the server's.
@@ -191,6 +237,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
     models = None
     store = None
     gpu_lock = None
+    job_meta = None
+
+    def _job_state(self, job_id, state):
+        if state is None:
+            return None
+        if state.get("state") == jobs_module.DONE and self.job_meta is not None:
+            extra = self.job_meta.get(job_id)
+            if extra:
+                merged = dict(state)
+                merged.update(extra)
+                return merged
+        return state
 
     def log_message(self, form, *args):
         # To stderr, as the standard library's server logs: stdout says only where it listens.
@@ -283,7 +341,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send_file(found.group(1))
         found = GENERATION_PATH.match(self.path)
         if found:
-            state = self.jobs.state(found.group(1))
+            job_id = found.group(1)
+            state = self._job_state(job_id, self.jobs.state(job_id))
             if state is None:
                 return self.refuse(404, "no such request")
             return self.answer(200, state)
@@ -394,7 +453,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         found = CANCEL_PATH.match(self.path)
         if found:
             self.drain()
-            state = self.jobs.cancel(found.group(1))
+            job_id = found.group(1)
+            state = self._job_state(job_id, self.jobs.cancel(job_id))
             if state is None:
                 return self.refuse(404, "no such request")
             return self.answer(200, state)
@@ -444,10 +504,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not os.path.isfile(out) or os.path.getsize(out) == 0:
                 return self.refuse(500, "the model ended and wrote nothing")
             sha256 = self.store.keep(out)
+            sidecar_info = _persist_prompt_sidecar(self.store, out)
             elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
             payload = {"out": sha256, "elapsed_ms": elapsed_ms}
             if stats:
                 payload["stats"] = stats
+            if sidecar_info is not None:
+                payload.update(sidecar_info)
             return self.answer(200, payload)
         except Exception as error:
             traceback.print_exc()
@@ -485,13 +548,21 @@ def make_server(data, listen, models):
     jobs = jobs_module.Jobs()
     store = Store(data)
     gpu_lock = threading.Lock()
+    job_meta = _JobMeta()
     handler = type(
         "Bound",
         (Handler,),
-        {"keys": keys, "jobs": jobs, "models": models, "store": store, "gpu_lock": gpu_lock},
+        {
+            "keys": keys,
+            "jobs": jobs,
+            "models": models,
+            "store": store,
+            "gpu_lock": gpu_lock,
+            "job_meta": job_meta,
+        },
     )
     server = Server((host or "127.0.0.1", int(port)), handler)
-    worker = Worker(jobs, models, store, gpu_lock)
+    worker = Worker(jobs, models, store, gpu_lock, job_meta=job_meta)
     worker.start()
     server.worker = worker
     return server

@@ -328,6 +328,46 @@ impl Affine3 {
             t: turn(self.t),
         }
     }
+    /// Determinant of the 3×3 linear part whose columns are `(x, y, z)`.
+    pub fn determinant(&self) -> f64 {
+        let [x0, x1, x2] = self.x;
+        let [y0, y1, y2] = self.y;
+        let [z0, z1, z2] = self.z;
+        x0 * (y1 * z2 - y2 * z1) + x1 * (y2 * z0 - y0 * z2) + x2 * (y0 * z1 - y1 * z0)
+    }
+    /// Exact inverse of this 3D affine transform via the 3×3 determinant and adjugate of the
+    /// linear columns `(x, y, z)` and translation `-A^{-1} t`. Returns `None` when
+    /// `|det| <= 1e-15` or any result component is non-finite.
+    pub fn inverse(&self) -> Option<Affine3> {
+        let [x0, x1, x2] = self.x;
+        let [y0, y1, y2] = self.y;
+        let [z0, z1, z2] = self.z;
+        // Rows of adj(A): r0 = y × z, r1 = z × x, r2 = x × y.
+        let r0 = [y1 * z2 - y2 * z1, y2 * z0 - y0 * z2, y0 * z1 - y1 * z0];
+        let r1 = [z1 * x2 - z2 * x1, z2 * x0 - z0 * x2, z0 * x1 - z1 * x0];
+        let r2 = [x1 * y2 - x2 * y1, x2 * y0 - x0 * y2, x0 * y1 - x1 * y0];
+        let det = x0 * r0[0] + x1 * r0[1] + x2 * r0[2];
+        if !det.is_finite() || det.abs() <= 1e-15 {
+            return None;
+        }
+        let inv_det = 1.0 / det;
+        let linear = Affine3 {
+            x: [r0[0] * inv_det, r1[0] * inv_det, r2[0] * inv_det],
+            y: [r0[1] * inv_det, r1[1] * inv_det, r2[1] * inv_det],
+            z: [r0[2] * inv_det, r1[2] * inv_det, r2[2] * inv_det],
+            t: [0.0; 3],
+        };
+        let t = linear.apply_vec(self.t);
+        let inv = Affine3 {
+            t: [-t[0], -t[1], -t[2]],
+            ..linear
+        };
+        let all_finite = [inv.x, inv.y, inv.z, inv.t]
+            .into_iter()
+            .flatten()
+            .all(f64::is_finite);
+        all_finite.then_some(inv)
+    }
 }
 
 /// An axis-aligned extent by its corners (min inclusive, max exclusive for pixel

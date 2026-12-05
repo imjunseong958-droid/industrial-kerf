@@ -2222,11 +2222,7 @@ fn sequence_camera_and_size(
         let cam = AdjointCamera::from_scene_camera(sc, fit_w as usize, fit_h as usize);
         return Ok((cam, fit_w, fit_h, fps));
     }
-    let fov = seq
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .find(|c| matches!(&c.content, kerf_model::Content::Generator { fx, .. } if fx == "camera"))
+    let fov = crate::analysis::proxy::active_camera_clip(seq, at)
         .and_then(|c| {
             if let kerf_model::Content::Generator { params, .. } = &c.content {
                 params.get("fov")?.value_at(c.time_at(at)).as_number()
@@ -2329,7 +2325,46 @@ struct KeyframeObservation {
     luma: Vec<f32>,
 }
 
-fn build_interior_pairs(obs: &[KeyframeObservation]) -> Vec<Option<InteriorMotionPair>> {
+/// Collect shot-cut timestamps inside `(from, to]` from enabled `gen=camera@1` clip `start` and
+/// `end()` boundaries in `seq`, excluding the sequence end itself.
+fn collect_camera_shot_cuts(
+    seq: &kerf_model::Sequence,
+    from: kerf_model::Time,
+    to: kerf_model::Time,
+) -> Vec<kerf_model::Time> {
+    let seq_end = seq.duration();
+    let mut cuts = Vec::new();
+    for track in seq.tracks.iter().filter(|t| t.enabled) {
+        for clip in track.clips.iter().filter(|c| {
+            c.enabled
+                && matches!(&c.content, kerf_model::Content::Generator { fx, .. } if fx == "camera")
+        }) {
+            for boundary in [clip.start, clip.end()] {
+                if boundary > from && boundary <= to && boundary < seq_end {
+                    cuts.push(boundary);
+                }
+            }
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts
+}
+
+/// Whether consecutive keyframes `t_prev < t_cur` straddle any shot-cut boundary in `cuts`
+/// (half-open clip spans `[start, end)` mean a cut at `c` separates `t_prev < c` from `c <= t_cur`).
+fn straddles_shot_cut(
+    t_prev: kerf_model::Time,
+    t_cur: kerf_model::Time,
+    cuts: &[kerf_model::Time],
+) -> bool {
+    cuts.iter().any(|&c| t_prev < c && c <= t_cur)
+}
+
+fn build_interior_pairs(
+    obs: &[KeyframeObservation],
+    cut_before: &[bool],
+) -> Vec<Option<InteriorMotionPair>> {
     use rayon::prelude::*;
     if obs.len() < 2 {
         return vec![None; obs.len()];
@@ -2339,6 +2374,9 @@ fn build_interior_pairs(obs: &[KeyframeObservation]) -> Vec<Option<InteriorMotio
     let rest: Vec<Option<InteriorMotionPair>> = (1..obs.len())
         .into_par_iter()
         .map(|k| {
+            if cut_before.get(k).copied().unwrap_or(false) {
+                return None;
+            }
             let prev = &obs[k - 1];
             let cur = &obs[k];
             let (w, h) = (cur.cam.width, cur.cam.height);
@@ -2889,6 +2927,157 @@ pub struct AdjointRigid4dResult {
     pub script: String,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal 4D solver grouping mesh, per-keyframe observations, cut gates, and fit knobs"
+)]
+fn solve_rigid_4d_observations(
+    fit_mesh: &LocalMesh,
+    clip_id: &str,
+    clip_height: f64,
+    obs: &[KeyframeObservation],
+    cut_before: &[bool],
+    init_poses: &[RigidPose7],
+    allow_tilt_roll: bool,
+    iterations: usize,
+) -> (Vec<RigidPose7>, Vec<MaskScore>, Vec<MaskScore>, bool) {
+    let interior_pairs = build_interior_pairs(obs, cut_before);
+    let interior_flow_active = interior_pairs.iter().any(Option::is_some);
+
+    let k_n = obs.len();
+    let mut poses: Vec<RigidPose7> = Vec::with_capacity(k_n);
+    let mut befores: Vec<MaskScore> = Vec::with_capacity(k_n);
+    let mut afters: Vec<MaskScore> = Vec::with_capacity(k_n);
+
+    // 1. Warm-continuation forward sweep: frame 0 and any keyframe immediately after a shot cut
+    //    reset cleanly with full multi-yaw basin search (never warm-starting across a cut);
+    //    intra-shot frames warm-start from `poses[k-1]`.
+    let pass1_tail_iters = if k_n >= 3 {
+        (iterations / 3).clamp(10, 18)
+    } else {
+        (iterations * 2 / 3).max(18)
+    };
+    for (k, ob) in obs.iter().enumerate() {
+        let starts_shot = k == 0 || cut_before.get(k).copied().unwrap_or(false);
+        let seed = if starts_shot {
+            init_poses[k]
+        } else {
+            poses[k - 1]
+        };
+        let iters = if starts_shot {
+            iterations
+        } else {
+            pass1_tail_iters
+        };
+        let int_state = if !starts_shot && let Some(ref pair) = interior_pairs[k] {
+            let (pw, _) =
+                pose_mesh_7dof(fit_mesh, clip_height, obs[k - 1].cam.aspect(), poses[k - 1]);
+            Some(InteriorPrevState::build(
+                &pw,
+                &fit_mesh.triangles,
+                &obs[k - 1].cam,
+                pair,
+                0.20,
+                0.04,
+            ))
+        } else {
+            None
+        };
+        let anchor = if starts_shot {
+            RigidTemporalAnchor {
+                multi_yaw: true,
+                ..RigidTemporalAnchor::default()
+            }
+        } else {
+            RigidTemporalAnchor {
+                prev: Some(poses[k - 1].to_array()),
+                next: None,
+                lambda_v: 0.06,
+                lambda_a: 0.0,
+                multi_yaw: false,
+                interior: int_state.as_ref(),
+            }
+        };
+        let res = fit_rigid_adjoint_inner(
+            fit_mesh,
+            &ob.cam,
+            &ob.target,
+            &RigidFitOptions {
+                clip_id,
+                clip_height,
+                init: seed,
+                iterations: iters,
+                allow_tilt_roll,
+            },
+            anchor,
+        );
+        poses.push(res.pose);
+        befores.push(res.before);
+        afters.push(res.after);
+    }
+
+    // 2. Coupled 4D Discrete Euler-Lagrange refinement pass in parallel across all keyframes
+    //    (deterministic time-symmetric Jacobi sweep over the Pass-1 snapshot), with all temporal
+    //    smoothness (`lambda_v`, `lambda_a`) and interior-flow couplings severed across shot cuts.
+    if k_n >= 3 {
+        use rayon::prelude::*;
+        let refine_iters = (iterations * 2 / 3).clamp(18, 40);
+        let snap = poses.clone();
+        let refined: Vec<(RigidPose7, MaskScore)> = (0..k_n)
+            .into_par_iter()
+            .map(|k| {
+                let has_prev = k > 0 && !cut_before.get(k).copied().unwrap_or(false);
+                let has_next = k + 1 < k_n && !cut_before.get(k + 1).copied().unwrap_or(false);
+                let prev = has_prev.then(|| snap[k - 1].to_array());
+                let next = has_next.then(|| snap[k + 1].to_array());
+                let lambda_v = if has_prev || has_next { 0.05 } else { 0.0 };
+                let lambda_a = if has_prev && has_next { 0.03 } else { 0.0 };
+                let int_state = if has_prev && let Some(ref pair) = interior_pairs[k] {
+                    let (pw, _) =
+                        pose_mesh_7dof(fit_mesh, clip_height, obs[k - 1].cam.aspect(), snap[k - 1]);
+                    Some(InteriorPrevState::build(
+                        &pw,
+                        &fit_mesh.triangles,
+                        &obs[k - 1].cam,
+                        pair,
+                        0.16,
+                        0.03,
+                    ))
+                } else {
+                    None
+                };
+                let res = fit_rigid_adjoint_inner(
+                    fit_mesh,
+                    &obs[k].cam,
+                    &obs[k].target,
+                    &RigidFitOptions {
+                        clip_id,
+                        clip_height,
+                        init: snap[k],
+                        iterations: refine_iters,
+                        allow_tilt_roll,
+                    },
+                    RigidTemporalAnchor {
+                        prev,
+                        next,
+                        lambda_v,
+                        lambda_a,
+                        multi_yaw: false,
+                        interior: int_state.as_ref(),
+                    },
+                );
+                (res.pose, res.after)
+            })
+            .collect();
+        for (k, (p, a)) in refined.into_iter().enumerate() {
+            poses[k] = p;
+            afters[k] = a;
+        }
+    }
+
+    (poses, befores, afters, interior_flow_active)
+}
+
 /// Fit an existing `gen=mesh@1` clip across 1..=16 keyframes using zero-model direct tracking (or
 /// matte) + per-keyframe 3D cameras + Reynolds-Transport 7-DoF adjoints + visible-surface interior
 /// flow/photometric pullback coupled by 4D Discrete Euler-Lagrange action regularization.
@@ -2930,154 +3119,47 @@ pub fn fit_clip_rigid_4d(
     )?;
 
     let t = clip.time_at(spec.from);
-    let prop_num = |name: &str, default: f64| {
-        clip.props
-            .get(name)
-            .and_then(|p| p.value_at(t).as_number())
-            .unwrap_or(default)
-    };
     let (clip_height, local_mesh) = load_clip_local_mesh(clip, t)?;
 
-    let init0 = RigidPose7 {
-        x: prop_num("x", 0.0),
-        y: prop_num("y", 0.0),
-        z: prop_num("z", 1.8).max(0.25),
-        scale: prop_num("scale", 1.0).max(0.05),
-        rotate_x: prop_num("rotate_x", 0.0),
-        rotate_y: prop_num("rotate_y", 0.0),
-        rotation: prop_num("rotation", 0.0),
+    let init_pose_at = |at: kerf_model::Time| {
+        let ct = clip.time_at(at);
+        let prop_num = |name: &str, default: f64| {
+            clip.props
+                .get(name)
+                .and_then(|p| p.value_at(ct).as_number())
+                .unwrap_or(default)
+        };
+        RigidPose7 {
+            x: prop_num("x", 0.0),
+            y: prop_num("y", 0.0),
+            z: prop_num("z", 1.8).max(0.25),
+            scale: prop_num("scale", 1.0).max(0.05),
+            rotate_x: prop_num("rotate_x", 0.0),
+            rotate_y: prop_num("rotate_y", 0.0),
+            rotation: prop_num("rotation", 0.0),
+        }
     };
+    let init_poses: Vec<RigidPose7> = obs.iter().map(|ob| init_pose_at(ob.at)).collect();
+
+    let shot_cuts = collect_camera_shot_cuts(seq, spec.from, spec.to);
+    let cut_before: Vec<bool> = (0..obs.len())
+        .map(|k| k > 0 && straddles_shot_cut(obs[k - 1].at, obs[k].at, &shot_cuts))
+        .collect();
 
     let lod_holder =
         (local_mesh.triangles.len() > 1_800).then(|| local_mesh.decimate_for_fit(1_800));
     let fit_mesh = lod_holder.as_ref().unwrap_or(&local_mesh);
-    let interior_pairs = build_interior_pairs(&obs);
-    let interior_flow_active = interior_pairs.iter().any(Option::is_some);
-
     let k_n = obs.len();
-    let mut poses: Vec<RigidPose7> = Vec::with_capacity(k_n);
-    let mut befores: Vec<MaskScore> = Vec::with_capacity(k_n);
-    let mut afters: Vec<MaskScore> = Vec::with_capacity(k_n);
-
-    // 1. Warm-continuation forward sweep: frame 0 uses full multi-yaw basin search; subsequent
-    //    frames warm-start from `poses[k-1]` (using a fast coarse continuation when `k_n >= 3`
-    //    and shifting the bulk of iterations into the Rayon-parallel coupled 4D pass below).
-    let pass1_tail_iters = if k_n >= 3 {
-        (spec.iterations / 3).clamp(10, 18)
-    } else {
-        (spec.iterations * 2 / 3).max(18)
-    };
-    for (k, ob) in obs.iter().enumerate() {
-        let seed = if k == 0 { init0 } else { poses[k - 1] };
-        let iters = if k == 0 {
-            spec.iterations
-        } else {
-            pass1_tail_iters
-        };
-        let int_state = if k > 0
-            && let Some(ref pair) = interior_pairs[k]
-        {
-            let (pw, _) =
-                pose_mesh_7dof(fit_mesh, clip_height, obs[k - 1].cam.aspect(), poses[k - 1]);
-            Some(InteriorPrevState::build(
-                &pw,
-                &fit_mesh.triangles,
-                &obs[k - 1].cam,
-                pair,
-                0.20,
-                0.04,
-            ))
-        } else {
-            None
-        };
-        let anchor = if k == 0 {
-            RigidTemporalAnchor {
-                multi_yaw: true,
-                ..RigidTemporalAnchor::default()
-            }
-        } else {
-            RigidTemporalAnchor {
-                prev: Some(poses[k - 1].to_array()),
-                next: None,
-                lambda_v: 0.06,
-                lambda_a: 0.0,
-                multi_yaw: false,
-                interior: int_state.as_ref(),
-            }
-        };
-        let res = fit_rigid_adjoint_inner(
-            fit_mesh,
-            &ob.cam,
-            &ob.target,
-            &RigidFitOptions {
-                clip_id: spec.clip_id,
-                clip_height,
-                init: seed,
-                iterations: iters,
-                allow_tilt_roll: spec.allow_tilt_roll,
-            },
-            anchor,
-        );
-        poses.push(res.pose);
-        befores.push(res.before);
-        afters.push(res.after);
-    }
-
-    // 2. Coupled 4D Discrete Euler-Lagrange refinement pass in parallel across all keyframes
-    //    (deterministic time-symmetric Jacobi sweep over the Pass-1 snapshot).
-    if k_n >= 3 {
-        use rayon::prelude::*;
-        let refine_iters = (spec.iterations * 2 / 3).clamp(18, 40);
-        let snap = poses.clone();
-        let refined: Vec<(RigidPose7, MaskScore)> = (0..k_n)
-            .into_par_iter()
-            .map(|k| {
-                let prev = k.checked_sub(1).map(|i| snap[i].to_array());
-                let next = (k + 1 < k_n).then(|| snap[k + 1].to_array());
-                let int_state = if k > 0
-                    && let Some(ref pair) = interior_pairs[k]
-                {
-                    let (pw, _) =
-                        pose_mesh_7dof(fit_mesh, clip_height, obs[k - 1].cam.aspect(), snap[k - 1]);
-                    Some(InteriorPrevState::build(
-                        &pw,
-                        &fit_mesh.triangles,
-                        &obs[k - 1].cam,
-                        pair,
-                        0.16,
-                        0.03,
-                    ))
-                } else {
-                    None
-                };
-                let res = fit_rigid_adjoint_inner(
-                    fit_mesh,
-                    &obs[k].cam,
-                    &obs[k].target,
-                    &RigidFitOptions {
-                        clip_id: spec.clip_id,
-                        clip_height,
-                        init: snap[k],
-                        iterations: refine_iters,
-                        allow_tilt_roll: spec.allow_tilt_roll,
-                    },
-                    RigidTemporalAnchor {
-                        prev,
-                        next,
-                        lambda_v: 0.05,
-                        lambda_a: 0.03,
-                        multi_yaw: false,
-                        interior: int_state.as_ref(),
-                    },
-                );
-                (res.pose, res.after)
-            })
-            .collect();
-        for (k, (p, a)) in refined.into_iter().enumerate() {
-            poses[k] = p;
-            afters[k] = a;
-        }
-    }
+    let (poses, befores, afters, interior_flow_active) = solve_rigid_4d_observations(
+        fit_mesh,
+        spec.clip_id,
+        clip_height,
+        &obs,
+        &cut_before,
+        &init_poses,
+        spec.allow_tilt_roll,
+        spec.iterations,
+    );
 
     let r4 = |x: f64| (x * 10_000.0).round() / 10_000.0 + 0.0;
     let r2 = |x: f64| (x * 100.0).round() / 100.0 + 0.0;
@@ -3193,6 +3275,186 @@ mod tests {
         assert!(
             inner < 0.0 && outer > 0.0 && (inner + outer).abs() < 1e-6,
             "zero level-set must sit symmetrically on pixel boundary: inner={inner}, outer={outer}"
+        );
+    }
+
+    #[test]
+    fn shot_boundary_cut_gating_prevents_cross_cut_temporal_smear_and_uses_active_camera() {
+        // Multi-shot sequence: Shot 1 (`cam1` [0f, 12f), fov=35), Shot 2 (`cam2` [12f, 24f), fov=65).
+        let doc = concat!(
+            "kerf 1\n",
+            "project name=\"adjoint_cut_gate\"\n",
+            "sequence s1 rate=24 size=320x180 audio=48000\n",
+            "  track V1 video\n",
+            "    clip hero gen=mesh@1 at=0f dur=24f\n",
+            "      set kind=box height=0.55 x=0 y=0 z=2.0\n",
+            "  track V_cam video\n",
+            "    clip cam1 gen=camera@1 at=0f dur=12f\n",
+            "      set fov=35\n",
+            "    clip cam2 gen=camera@1 at=12f dur=12f\n",
+            "      set fov=65\n",
+        );
+        let proj = kerf_lang::parse_document(doc, kerf_model::Catalog::builtin())
+            .expect("valid multi-shot doc")
+            .project;
+        let seq = proj.sequence("s1").expect("sequence s1");
+
+        // 1. Verify `sequence_camera_and_size` selects active Shot-2 camera (not time-blind Shot 1).
+        let (cam1, fw, fh, _) =
+            sequence_camera_and_size(&proj, Some("s1"), seq.rate.time_of(2)).unwrap();
+        let (cam2, _, _, _) =
+            sequence_camera_and_size(&proj, Some("s1"), seq.rate.time_of(16)).unwrap();
+        assert!(
+            cam1.focal_px > cam2.focal_px * 1.4,
+            "Shot 1 (fov=35) must have substantially larger focal length than Shot 2 (fov=65): f1={}, f2={}",
+            cam1.focal_px,
+            cam2.focal_px
+        );
+
+        // 2. Verify `collect_camera_shot_cuts` extracts exact cut at 12f inside [0f, 24f].
+        let cuts = collect_camera_shot_cuts(seq, kerf_model::Time::ZERO, seq.duration());
+        assert_eq!(cuts, vec![seq.rate.time_of(12)]);
+
+        // 3. Build 6-keyframe two-shot synthetic observations:
+        //    Shot 1 (frames 2, 6, 10): hero sits at x = -0.35
+        //    --- shot cut at 12f ---
+        //    Shot 2 (frames 14, 18, 22): hero sits at x = +0.35
+        let clip = &seq.tracks[0].clips[0];
+        let (clip_height, local_mesh) = load_clip_local_mesh(clip, kerf_model::Time::ZERO).unwrap();
+        let (w, h) = (fw as usize, fh as usize);
+        let cam_rest = AdjointCamera::resting(w, h, 40.0);
+
+        let make_obs = |frame_idx: i64, true_x: f64, luma_phase: f32| -> KeyframeObservation {
+            let pose = RigidPose7 {
+                x: true_x,
+                y: 0.0,
+                z: 2.0,
+                scale: 1.0,
+                rotate_x: 0.0,
+                rotate_y: 15.0,
+                rotation: 0.0,
+            };
+            let (world_v, _) = pose_mesh_7dof(&local_mesh, clip_height, cam_rest.aspect(), pose);
+            let zbuf = rasterize_zbuf(&world_v, &local_mesh.triangles, &cam_rest);
+            let fg: Vec<bool> = zbuf.iter().map(|z| z.is_finite()).collect();
+            let mask = BinaryMask {
+                width: w,
+                height: h,
+                fg,
+            };
+            let mut luma = vec![0.15f32; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    if mask.fg[y * w + x] {
+                        let gx = (x as f32 * 0.25 + luma_phase).sin() * 0.3 + 0.55;
+                        let gy = (y as f32 * 0.25).cos() * 0.2;
+                        luma[y * w + x] = (gx + gy).clamp(0.05, 0.95);
+                    }
+                }
+            }
+            KeyframeObservation {
+                at: seq.rate.time_of(frame_idx),
+                cam: cam_rest,
+                target: TargetSdf::from_mask(&mask),
+                luma,
+            }
+        };
+
+        let obs = vec![
+            make_obs(2, -0.35, 0.0),
+            make_obs(6, -0.35, 0.05),
+            make_obs(10, -0.35, 0.10),
+            make_obs(14, 0.35, 2.0),
+            make_obs(18, 0.35, 2.05),
+            make_obs(22, 0.35, 2.10),
+        ];
+        let cut_before: Vec<bool> = (0..obs.len())
+            .map(|k| k > 0 && straddles_shot_cut(obs[k - 1].at, obs[k].at, &cuts))
+            .collect();
+        assert_eq!(cut_before, vec![false, false, false, true, false, false]);
+
+        // Verify `build_interior_pairs` skips the cross-cut optical flow pair at k=3.
+        let pairs_gated = build_interior_pairs(&obs, &cut_before);
+        assert!(
+            pairs_gated[3].is_none(),
+            "cross-cut interior optical flow pair must be skipped at cut boundary k=3"
+        );
+        assert!(
+            pairs_gated[1].is_some() && pairs_gated[4].is_some(),
+            "intra-shot interior optical flow pairs must remain active"
+        );
+
+        let neutral_init = RigidPose7 {
+            x: 0.0,
+            y: 0.0,
+            z: 2.0,
+            scale: 1.0,
+            rotate_x: 0.0,
+            rotate_y: 15.0,
+            rotation: 0.0,
+        };
+        let init_all = vec![neutral_init; obs.len()];
+
+        // Solve full 6-keyframe sequence WITH shot-cut gating vs Shot 2 solved standalone.
+        let (poses_gated, _, _, _) = solve_rigid_4d_observations(
+            &local_mesh,
+            "hero",
+            clip_height,
+            &obs,
+            &cut_before,
+            &init_all,
+            false,
+            24,
+        );
+        let (poses_shot2_only, _, _, _) = solve_rigid_4d_observations(
+            &local_mesh,
+            "hero",
+            clip_height,
+            &obs[3..6],
+            &[false, false, false],
+            &init_all[3..6],
+            false,
+            24,
+        );
+        for i in 0..3 {
+            let a = poses_gated[3 + i].to_array();
+            let b = poses_shot2_only[i].to_array();
+            let max_diff = a
+                .iter()
+                .zip(&b)
+                .map(|(u, v)| (u - v).abs())
+                .fold(0.0f64, f64::max);
+            assert!(
+                max_diff < 1e-12,
+                "cut-gated Shot 2 keyframe {i} must equal standalone Shot 2 with zero cross-cut leakage: max_diff={max_diff:.3e}"
+            );
+        }
+
+        // Control: WITHOUT cut gating, Shot 1 (-0.35) measurably smears/pulls Shot 2's boundary
+        // keyframe (k=3) and Shot 1's last keyframe (k=2) toward each other!
+        let (poses_ungated, _, _, _) = solve_rigid_4d_observations(
+            &local_mesh,
+            "hero",
+            clip_height,
+            &obs,
+            &[false; 6],
+            &init_all,
+            false,
+            24,
+        );
+        let gated_err_k3 = (poses_gated[3].x - 0.35).abs();
+        let ungated_err_k3 = (poses_ungated[3].x - 0.35).abs();
+        let smear_delta = (poses_gated[3].x - poses_ungated[3].x).abs()
+            + (poses_gated[2].x - poses_ungated[2].x).abs();
+        assert!(
+            gated_err_k3 < 0.05 && smear_delta > 0.03,
+            "cut gating must eliminate cross-cut smear: gated_x2={:.4}, ungated_x2={:.4}, gated_x3={:.4} (err={:.4}), ungated_x3={:.4} (err={:.4})",
+            poses_gated[2].x,
+            poses_ungated[2].x,
+            poses_gated[3].x,
+            gated_err_k3,
+            poses_ungated[3].x,
+            ungated_err_k3
         );
     }
 }

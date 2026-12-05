@@ -32,12 +32,13 @@ _EXPR_OP_OR_CALL_RE = re.compile(r"[+\-*/]|[A-Za-z_][A-Za-z0-9_]*\(")
 # are never misclassified as bare Kerf math expressions.
 _QUOTED_PROPS = frozenset({
     "text", "name", "font", "caption", "note", "file", "path", "prompt", "negative", "avoid",
+    "handles", "sh_coeffs",
 })
 # Non-numeric string/enum/id parameters that should never be treated as math expressions.
 _LITERAL_PROPS = _QUOTED_PROPS | frozenset({
     "style", "id", "color", "fill", "stroke", "align", "kind", "mat", "animation", "past_end",
     "physics", "framing", "look_at", "parent", "image", "preset", "region_lambdas", "session",
-    "fork_branch", "memory_bank", "checkpoint_steps", "pose",
+    "fork_branch", "memory_bank", "checkpoint_steps", "pose", "unlit",
 })
 
 
@@ -293,6 +294,10 @@ class Sequence:
         dur: str | int | float = "48f",
         track: str = "V2",
         parent: ClipRef | str | None = None,
+        unlit: str | bool | None = None,
+        handles: str | None = None,
+        geodesic: bool | None = None,
+        cubic: bool | None = None,
         **props: Any,
     ) -> ClipRef:
         p = dict(props)
@@ -300,6 +305,20 @@ class Sequence:
             p["file"] = Path(file)
         if kind is not None:
             p["kind"] = kind
+        if unlit is not None:
+            if isinstance(unlit, bool):
+                p["unlit"] = "true" if unlit else "false"
+            else:
+                mode = str(unlit).strip().lower()
+                if mode not in ("auto", "true", "false"):
+                    raise ValueError(f"mesh `unlit` must be 'auto', 'true', or 'false', got {unlit!r}")
+                p["unlit"] = mode
+        if handles is not None:
+            p["handles"] = str(handles)
+        if geodesic is not None:
+            p["geodesic"] = bool(geodesic)
+        if cubic is not None:
+            p["cubic"] = bool(cubic)
         p.setdefault("three_d", True)
         return self._place(id or self._next_id("mesh"), "gen=mesh@1", at, dur, track, parent=parent, props=p)
 
@@ -432,11 +451,17 @@ class Sequence:
         track: str = "CAM",
         look_at: ClipRef | str | None = None,
         parent: ClipRef | str | None = None,
+        geodesic: bool | None = None,
+        cubic: bool | None = None,
         **props: Any,
     ) -> ClipRef:
         p = dict(props)
         if look_at is not None:
             p["look_at"] = look_at.id if isinstance(look_at, ClipRef) else str(look_at)
+        if geodesic is not None:
+            p["geodesic"] = bool(geodesic)
+        if cubic is not None:
+            p["cubic"] = bool(cubic)
         cam_id = id if id is not None else ("cam" if "cam" not in self._project._used_ids else self._next_id("cam"))
         return self._place(
             cam_id, "gen=camera@1", at, dur, track, track_name="Camera", parent=parent, props=p
@@ -458,13 +483,15 @@ class Sequence:
         shadow: float = 0.0,
         size: float | None = None,
         image: str | None = None,
+        sh_coeffs: str | list[float] | tuple[float, ...] | None = None,
+        **props: Any,
     ) -> ClipRef:
         p: dict[str, Any] = {
             "kind": kind,
             "color": color,
             "intensity": intensity,
         }
-        if kind != "ambient":
+        if kind not in ("ambient", "sh"):
             p["x"] = x
             p["y"] = y
             p["z"] = z
@@ -474,6 +501,16 @@ class Sequence:
             p["size"] = size
         if image is not None:
             p["image"] = image
+        if sh_coeffs is not None:
+            if isinstance(sh_coeffs, str):
+                p["sh_coeffs"] = sh_coeffs
+            else:
+                vals = [float(v) for v in sh_coeffs]
+                if len(vals) != 27:
+                    raise ValueError(f"light `sh_coeffs` expects 27 floats, got {len(vals)}")
+                p["sh_coeffs"] = ",".join(_fmt_num(v) for v in vals)
+        if props:
+            p.update(props)
         return self._place(id or self._next_id("lgt"), "gen=light@1", at, dur, track, props=p)
 
     def light_rig(
@@ -1030,9 +1067,13 @@ class Project:
         return target
 
     def _run_kerf(
-        self, args: list[str], *, input_text: str | None = None
+        self,
+        args: list[str],
+        *,
+        input_text: str | None = None,
+        kerf_bin: str | Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        kerf = _find_kerf_bin()
+        kerf = str(kerf_bin) if kerf_bin is not None else _find_kerf_bin()
         proc = subprocess.run(
             [kerf, *args], input=input_text, capture_output=True, text=True
         )
@@ -1186,6 +1227,56 @@ class Project:
             cmd.append("--no-cache")
         self._run_kerf(cmd)
         return out_p
+
+    def export_bundle(
+        self,
+        out_path: str | Path,
+        *,
+        sequence: str | None = None,
+        size: tuple[int, int] | str | None = None,
+        fps: int | float | None = None,
+        frames: int | None = None,
+        at: str | int | float | None = None,
+        still: bool = False,
+        passes: str | list[str] | tuple[str, ...] | None = None,
+        include_bg: bool = True,
+        clean_plate: bool = False,
+        kerf_bin: str | Path | None = None,
+        path: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Export a Kerf Pass Bundle (`.kpb`) via `kerf bundle` and return the parsed `KpbReport` JSON."""
+        doc = self.save(path)
+        out_p = Path(out_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        cmd = ["bundle", str(doc), "--out", str(out_p)]
+        if sequence:
+            cmd.extend(["--sequence", str(sequence)])
+        if size is not None:
+            if isinstance(size, str):
+                cmd.extend(["--size", size])
+            else:
+                cmd.extend(["--size", f"{int(size[0])}x{int(size[1])}"])
+        if fps is not None:
+            cmd.extend(["--fps", _fmt_num(fps)])
+        if frames is not None:
+            cmd.extend(["--frames", str(int(frames))])
+        if at is not None:
+            cmd.extend(["--at", _fmt_time(at, float(self.rate))])
+        if still:
+            cmd.append("--still")
+        if passes is not None:
+            if isinstance(passes, str):
+                passes_csv = passes.strip()
+            else:
+                passes_csv = ",".join(str(p).strip() for p in passes if str(p).strip())
+            if passes_csv:
+                cmd.extend(["--passes", passes_csv])
+        if include_bg:
+            cmd.append("--include-bg")
+        if clean_plate:
+            cmd.append("--clean-plate")
+        res = self._run_kerf(cmd, kerf_bin=kerf_bin)
+        return json.loads(res.stdout)
 
     @staticmethod
     def register_instance(

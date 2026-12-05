@@ -36,6 +36,18 @@ pub(super) enum PastEndMode {
     Rest,
 }
 
+/// Declarative skin/cage handle override applied to a matching skin joint before Dual-Quaternion
+/// Skinning (`Spin(3) ⋉ R³`).
+#[derive(Clone, Debug)]
+pub(super) struct HandleOverride {
+    /// Skin joint index (e.g. `"0"`) or exact/substring node name (e.g. `"handle_0_top"` / `"top"`).
+    pub target: String,
+    /// Local translation offset in glTF coordinates (`[dx, -dy, -dz] * (tall / height)`).
+    pub delta_trans: Vector,
+    /// Local rotation offset as a unit glTF quaternion `[x, y, z, w]` (conjugated from Kerf YXZ).
+    pub delta_rot: [f64; 4],
+}
+
 /// 4D animation & deformation overrides evaluated on a glTF rig at one moment.
 #[derive(Clone, Debug, Default)]
 pub(super) struct PoseControl {
@@ -46,6 +58,8 @@ pub(super) struct PoseControl {
     pub parts: Vec<(String, f64)>,
     /// Morph target weight overrides (`squash=0.8` or `0=0.5`), already scaled by `morph_weight`.
     pub morphs: Vec<(String, f64)>,
+    /// Declarative skin/cage handle overrides applied to matching skin joints before DQS.
+    pub handles: Vec<HandleOverride>,
 }
 
 /// Semantic skeleton group inferred from a glTF node's name (supports SMPL, CoMotion, Mixamo,
@@ -284,7 +298,7 @@ pub(super) struct Read {
     closed: std::sync::OnceLock<bool>,
     /// Cached rest-pose bounding box `(middle, size, tall)` computed once on demand.
     fit_bounds: std::sync::OnceLock<(Vector, Vector, f64)>,
-    /// Packed mipmapped RGB8 texture atlas for GPU albedo rasterization, built lazily once.
+    /// Packed mipmapped RGBA8 texture atlas for GPU albedo rasterization, built lazily once.
     gpu_textures: std::sync::OnceLock<std::sync::Arc<GpuTextureAtlas>>,
 }
 
@@ -294,7 +308,7 @@ pub(in crate::draw) struct GpuTextureAtlas {
     pub first_levels: Vec<u32>,
     /// Number of `u32` words occupied by mip-level metadata at the start of `words`.
     pub meta_words: usize,
-    /// Combined `[meta_shifted..., packed_rgb8_texels...]` ready for GPU upload.
+    /// Combined `[meta_shifted..., packed_rgba8_texels...]` ready for GPU upload.
     pub words: Vec<u32>,
     /// Monotonic non-zero cache key for GPU buffer reuse across frames.
     pub cache_key: u64,
@@ -465,18 +479,19 @@ impl Read {
             past_end: PastEndMode::Hold,
             parts: Vec::new(),
             morphs: Vec::new(),
+            handles: Vec::new(),
         })
     }
 
     /// Evaluate the mesh under full 4D [`PoseControl`]: per-part animation clocks with $SE(3)$
     /// mechanical-connection root lifting, kinematic extrapolation / rest deceleration past end,
-    /// and morph target weight overrides.
+    /// declarative skin/cage handle overrides, and morph target weight overrides.
     pub(super) fn posed_controlled(&self, ctrl: &PoseControl) -> (Vec<Vector>, Vec<Vector>) {
         let rig = &self.rig;
         let animation = ctrl
             .animation
             .and_then(|(which, seconds)| Some((self.animations.get(which)?, seconds)));
-        let places = rig.places_controlled(animation, ctrl.past_end, &ctrl.parts);
+        let places = rig.places_controlled(animation, ctrl.past_end, &ctrl.parts, &ctrl.handles);
         let mut points = Vec::with_capacity(rig.points.len());
         let mut normals = Vec::with_capacity(rig.points.len());
         for run in &rig.runs {
@@ -1046,16 +1061,19 @@ struct Rig {
 impl Rig {
     /// Where each node is in the file's world: at rest, or with an animation some seconds in.
     fn places(&self, animation: Option<(&Animation, f64)>) -> Vec<Affine3> {
-        self.places_controlled(animation, PastEndMode::Hold, &[])
+        self.places_controlled(animation, PastEndMode::Hold, &[], &[])
     }
 
     /// Evaluate all node world transforms under per-part time-warping, $SE(3)$ mechanical-
-    /// connection root lifting, and kinematic extrapolation / deceleration past animation end.
+    /// connection root lifting, kinematic extrapolation / deceleration past animation end, and
+    /// declarative skin/cage handle overrides (applied directly to matching joint local transforms
+    /// before Dual-Quaternion Skinning).
     fn places_controlled(
         &self,
         animation: Option<(&Animation, f64)>,
         past_end: PastEndMode,
         parts: &[(String, f64)],
+        handles: &[HandleOverride],
     ) -> Vec<Affine3> {
         let mut told: Vec<Told> = self.nodes.iter().map(|node| node.told).collect();
         let mut moved = vec![false; told.len()];
@@ -1319,12 +1337,101 @@ impl Rig {
                 }
             }
         }
+        // Apply declarative `handles=` overrides to matching skin joint local transforms before
+        // hierarchy composition and Dual-Quaternion Skinning.
+        let mut matrix_override: Vec<Option<Affine3>> = Vec::new();
+        if !handles.is_empty() {
+            let candidates: Vec<(usize, usize)> = if self.skins.is_empty() {
+                (0..self.nodes.len()).map(|i| (i, i)).collect()
+            } else {
+                self.skins
+                    .iter()
+                    .flat_map(|skin| {
+                        skin.joints
+                            .iter()
+                            .enumerate()
+                            .filter(|&(_, &node_idx)| node_idx < self.nodes.len())
+                            .map(|(joint_idx, &node_idx)| (joint_idx, node_idx))
+                    })
+                    .collect()
+            };
+            let mut matched: Vec<usize> = Vec::new();
+            for handle in handles {
+                matched.clear();
+                if let Ok(idx) = handle.target.parse::<usize>() {
+                    for &(joint_idx, node_idx) in &candidates {
+                        if joint_idx == idx {
+                            matched.push(node_idx);
+                        }
+                    }
+                } else {
+                    let needle = handle.target.to_ascii_lowercase();
+                    for &(_, node_idx) in &candidates {
+                        if self.nodes[node_idx].name.eq_ignore_ascii_case(&needle) {
+                            matched.push(node_idx);
+                        }
+                    }
+                    if matched.is_empty() && !needle.is_empty() {
+                        for &(_, node_idx) in &candidates {
+                            if self.nodes[node_idx]
+                                .name
+                                .to_ascii_lowercase()
+                                .contains(&needle)
+                            {
+                                matched.push(node_idx);
+                            }
+                        }
+                    }
+                }
+                matched.sort_unstable();
+                matched.dedup();
+                for &node_idx in &matched {
+                    if self.nodes[node_idx].matrix.is_some() && !moved[node_idx] {
+                        if matrix_override.is_empty() {
+                            matrix_override.resize(told.len(), None);
+                        }
+                        let base = matrix_override[node_idx]
+                            .unwrap_or_else(|| self.nodes[node_idx].matrix.unwrap());
+                        let rot = Told {
+                            moved: [0.0; 3],
+                            turned: handle.delta_rot,
+                            sized: [1.0; 3],
+                        }
+                        .place();
+                        matrix_override[node_idx] = Some(Affine3 {
+                            x: rot.apply_vec(base.x),
+                            y: rot.apply_vec(base.y),
+                            z: rot.apply_vec(base.z),
+                            t: [
+                                base.t[0] + handle.delta_trans[0],
+                                base.t[1] + handle.delta_trans[1],
+                                base.t[2] + handle.delta_trans[2],
+                            ],
+                        });
+                    } else {
+                        told[node_idx].moved = [
+                            told[node_idx].moved[0] + handle.delta_trans[0],
+                            told[node_idx].moved[1] + handle.delta_trans[1],
+                            told[node_idx].moved[2] + handle.delta_trans[2],
+                        ];
+                        let q = quat_mul(handle.delta_rot, told[node_idx].turned);
+                        let q_len = dot4(q, q).sqrt().max(1e-300);
+                        told[node_idx].turned = q.map(|v| v / q_len);
+                        moved[node_idx] = true;
+                    }
+                }
+            }
+        }
         let mut places = vec![Affine3::IDENTITY; told.len()];
         for index in &self.order {
             let node = &self.nodes[*index];
-            let own = match node.matrix {
-                Some(matrix) if !moved[*index] => matrix,
-                _ => told[*index].place(),
+            let own = if let Some(m) = matrix_override.get(*index).and_then(|o| *o) {
+                m
+            } else {
+                match node.matrix {
+                    Some(matrix) if !moved[*index] => matrix,
+                    _ => told[*index].place(),
+                }
             };
             places[*index] = match node.parent {
                 Some(parent) => then(&places[parent], &own),

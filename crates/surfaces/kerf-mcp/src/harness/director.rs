@@ -284,8 +284,13 @@ fn plan_camera(
         .iter()
         .flat_map(|t| &t.clips)
         .any(|c| c.id.as_str() == cam_id);
+    let spline_flags = if frames.len() >= 3 {
+        "geodesic=true cubic=true"
+    } else {
+        "geodesic=true"
+    };
     let set_line = format!(
-        "set {cam_id} x={} y={} z={} pan={} tilt={} roll={} fov={}",
+        "set {cam_id} {spline_flags} x={} y={} z={} pan={} tilt={} roll={} fov={}",
         format_keys(&xs),
         format_keys(&ys),
         format_keys(&zs),
@@ -314,6 +319,47 @@ fn plan_camera(
     }))
 }
 
+/// Find the topmost enabled `gen=camera@1` clip on an enabled video track whose
+/// `[start, end)` covers `at`, matching `kerf-compose`'s `Scene::at` selection rule.
+fn active_camera_at(seq: &Sequence, at: Time) -> Option<&Clip> {
+    let is_camera = |c: &Clip| {
+        c.enabled && matches!(&c.content, Content::Generator { fx, .. } if fx == "camera")
+    };
+    for track in seq
+        .tracks
+        .iter()
+        .rev()
+        .filter(|t| t.enabled && t.kind == TrackKind::Video)
+    {
+        for clip in track.clips.iter().rev().filter(|c| is_camera(c)) {
+            if clip.start <= at && at < clip.end() {
+                return Some(clip);
+            }
+        }
+    }
+    None
+}
+
+fn fresh_camera_id(seq: &Sequence) -> String {
+    let taken = |name: &str| {
+        seq.tracks
+            .iter()
+            .flat_map(|t| &t.clips)
+            .any(|c| c.id.as_str() == name)
+    };
+    if !taken("cam") {
+        return "cam".to_owned();
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("cam{n}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 /// Generate a smooth Frame-0-anchored $SE(3)$ camera trajectory (`orbit`, `crane`, or `whip`)
 /// whose Frame 0 pose matches the sequence's Frame-0 camera identically so appearance conditioning
 /// from `first=footage.mp4@0f` holds with zero first-frame jump.
@@ -331,15 +377,24 @@ fn plan_camera_path(
     }
 
     let aspect = f64::from(seq.width.max(1)) / f64::from(seq.height.max(1));
-    let existing_cam = seq
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .find(|c| matches!(&c.content, Content::Generator { fx, .. } if fx == "camera"));
+    let named_cam = req.camera.as_deref().and_then(|id| {
+        seq.tracks
+            .iter()
+            .rev()
+            .filter(|t| t.enabled && t.kind == TrackKind::Video)
+            .flat_map(|t| t.clips.iter().rev())
+            .find(|c| {
+                c.enabled
+                    && c.id.as_str() == id
+                    && matches!(&c.content, Content::Generator { fx, .. } if fx == "camera")
+            })
+    });
+    let target_start = named_cam.map_or(Time::ZERO, |c| c.start);
+    let existing_cam = named_cam.or_else(|| active_camera_at(seq, target_start));
 
     let (bx, by, bz, bpan, btilt, broll, base_fov) = match existing_cam {
         Some(cam) => {
-            let ct = cam.time_at(Time::ZERO);
+            let ct = cam.time_at(target_start);
             (
                 clip_num_at(cam, "x", ct, 0.0),
                 clip_num_at(cam, "y", ct, 0.0),
@@ -360,17 +415,32 @@ fn plan_camera_path(
             kerf_geom::place::Camera::RESTING_FOV,
         ),
     };
+    let cam_id: String = req
+        .camera
+        .clone()
+        .or_else(|| existing_cam.map(|c| c.id.as_str().to_owned()))
+        .unwrap_or_else(|| fresh_camera_id(seq));
+    let target_clip_dur = seq
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .find(|c| c.id.as_str() == cam_id)
+        .map(|c| c.duration);
+    let has_cam = target_clip_dur.is_some();
     let fov = req.fov.unwrap_or(base_fov).clamp(5.0, 150.0);
     let focus_depth = req.focus_depth.unwrap_or(2.0).clamp(0.3, 50.0);
     let every = i64::from(req.every.unwrap_or(2).max(1));
-    let total_frames = ((seq.duration().seconds() * seq.rate.fps()).round() as i64).max(1);
+    let span_dur = target_clip_dur.unwrap_or_else(|| seq.duration());
+    let total_frames = ((span_dur.seconds() * seq.rate.fps()).round() as i64).max(1);
 
     let mut frames: Vec<i64> = (0..=total_frames).step_by(every as usize).collect();
     if frames.last().copied() != Some(total_frames) {
         frames.push(total_frames);
     }
 
-    let z_rest = 0.5 / (fov.to_radians() / 2.0).tan();
+    // Match `kerf_geom::place::Camera::of`: the eye always rests at `-distance(RESTING_FOV)`
+    // regardless of the lens `fov`, keeping the `z = 0` plane invariant for non-40° cameras.
+    let z_rest = 0.5 / (kerf_geom::place::Camera::RESTING_FOV.to_radians() * 0.5).tan();
     let rad_pan = bpan.to_radians();
     let rad_tilt = btilt.to_radians();
     let fwd0 = [
@@ -464,16 +534,6 @@ fn plan_camera_path(
         rolls.push((frame, roll));
     }
 
-    let cam_id = req
-        .camera
-        .as_deref()
-        .or_else(|| existing_cam.map(|c| c.id.as_str()))
-        .unwrap_or("cam");
-    let has_cam = seq
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .any(|c| c.id.as_str() == cam_id);
     let set_line = format!(
         "set {cam_id} geodesic=true x={} y={} z={} pan={} tilt={} roll={} fov={}",
         format_keys(&xs),
