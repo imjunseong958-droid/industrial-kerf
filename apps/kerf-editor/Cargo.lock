@@ -3698,6 +3698,7 @@ name = "kerf-agent"
 version = "0.1.7"
 dependencies = [
  "base64 0.23.1",
+ "encoding_rs",
  "kerf-skills",
  "serde",
  "serde_json",

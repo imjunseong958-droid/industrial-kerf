@@ -171,6 +171,7 @@ pub(super) fn native_agent(
         &mut tools,
         kerf_agent::web::WebOptions {
             provider,
+            api_mode,
             api_key: Some(api_key.clone()),
             base_url: base_url.clone(),
             model: model.clone(),

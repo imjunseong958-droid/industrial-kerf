@@ -12,6 +12,7 @@ kerf-skills = { path = "../../surfaces/kerf-skills" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 ureq = { workspace = true, features = ["json"] }
+encoding_rs = "0.8"
 
 [dev-dependencies]
 proptest.workspace = true

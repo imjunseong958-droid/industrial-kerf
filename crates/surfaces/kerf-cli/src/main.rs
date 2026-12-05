@@ -591,6 +591,7 @@ fn run() -> Result<()> {
         &mut tools,
         kerf_agent::web::WebOptions {
             provider: llm.provider,
+            api_mode: llm.api_mode,
             api_key: llm.api_key.clone(),
             base_url: llm.base_url.clone(),
             model: llm.model.clone(),
