@@ -1205,6 +1205,26 @@ class RoundTrips(WorldCase):
         World.load(self.tmp).save()
         self.assertEqual(stamp(self.tmp), first)
 
+    def test_a_title_keeps_every_character_of_its_text(self):
+        """A title's text loads as it was said, whatever characters it holds: those a document
+        escapes, and those Python calls line breaks but a `.kerf` document does not."""
+        w, said = world_of_titles(self.tmp, carriage_return=True)
+        w.save()
+        self.assertEqual({o.id: o.title_text for o in World.load(self.tmp).objects}, said)
+
+
+def world_of_titles(out_dir: Path, *, carriage_return: bool) -> tuple[World, dict[str, str]]:
+    """A world of titles, one for each character a document's text could trip on, and what each
+    says by its id."""
+    marks = ['"', "\\", "\n", "\t", "#", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
+    if carriage_return:
+        marks.append("\r")
+    said = {f"t{i}": f"a{mark}b {mark}" for i, mark in enumerate(marks)}
+    w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=out_dir)
+    for name, text in said.items():
+        w.add_title(name, text)
+    return w, said
+
 
 # -- with the real binaries ------------------------------------------------------------------------
 
@@ -1221,6 +1241,17 @@ def _normal_zeros(value):
 
 
 class WithKerf(WorldCase):
+    def test_the_engine_reads_a_title_of_any_characters(self):
+        """The document of such titles is one the engine takes, which ends a line at a newline
+        alone. All but a carriage return: the SDK writes that as `\\r`, as it did before the
+        document held the world, and the engine knows no such escape."""
+        self.need_kerf()
+        w, said = world_of_titles(self.tmp, carriage_return=False)
+        w.save()
+        self.assertTrue(json.loads(self.kerf("check", str(self.tmp)))["ok"])
+        sheet = json.loads(self.kerf("world", "sheet", str(self.tmp)))
+        self.assertEqual([o["id"] for o in sheet["objects"]], list(said))
+
     @NEEDS_NUMPY
     def test_kerf_world_sheet_of_a_saved_world_is_its_matrix_sheet(self):
         """`kerf world sheet <dir>`, computed by the engine from `project.kerf` and the `.glb`

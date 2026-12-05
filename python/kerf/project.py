@@ -753,8 +753,10 @@ def _split_kerf_tokens(line: str, *, groups: bool = False) -> list[str]:
 
 def _kerf_lines(doc_text: str, *, groups: bool = False) -> Iterator[tuple[str, list[str]]]:
     """The lines of a `.kerf` document or edit script that say something, each as `(code, tokens)`:
-    the line without its indent and comment, and that split by `_split_kerf_tokens`."""
-    for raw in doc_text.splitlines():
+    the line without its indent and comment, and that split by `_split_kerf_tokens`. A line ends at
+    a newline and nowhere else, as the engine has it: `str.splitlines()` would also cut at a form
+    feed or a U+2028 inside a quoted text, and lose the clip that holds it."""
+    for raw in doc_text.split("\n"):
         code = _strip_comment_quote_aware(raw.strip())
         parts = _split_kerf_tokens(code, groups=groups)
         if parts:
