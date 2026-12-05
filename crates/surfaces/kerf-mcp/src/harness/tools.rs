@@ -257,7 +257,7 @@ pub(super) struct LookInput {
     /// Zero-model GRIC SO(3)/SE(3) moving-camera tracker → `gen=camera@1` keyframes. See `help: "track"`.
     #[serde(rename = "trackCamera")]
     pub(super) track_camera: Option<TrackCameraInput>,
-    /// Read the project's compact `< 4 KB` Sovereign 4D World Matrix Sheet (`world.json`, `kerf.world.sheet.v1`). Use alone with `true`.
+    /// Read the project's compact `< 4 KB` Sovereign 4D World Matrix Sheet (`kerf.world.sheet.v1`, from `project.kerf` + `.glb` extras). Use alone with `true`.
     #[serde(default)]
     pub(super) world: Option<bool>,
 }

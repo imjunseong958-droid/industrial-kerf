@@ -20,7 +20,14 @@ const MAX_FOUND_PROPERTIES: usize = 6;
 
 impl KerfMcpRouter {
     pub(crate) fn look(&self, arguments: Value) -> Result<Value, McpError> {
-        let arguments = strip_top_level_nulls(arguments);
+        let mut arguments = strip_top_level_nulls(arguments);
+        // `world: false` asks for nothing, and is read as `world` not given: it is not an
+        // argument another is no longer used alone beside.
+        if let Some(given) = arguments.as_object_mut()
+            && given.get("world") == Some(&Value::Bool(false))
+        {
+            given.remove("world");
+        }
         let preset_only = arguments.as_object().is_some_and(|o| o.len() == 1);
         let beside_eye = arguments.as_object().is_some_and(|given| {
             given.keys().all(|name| {
@@ -464,26 +471,16 @@ impl KerfMcpRouter {
         shown
     }
 
-    /// Read the project's compact `< 4 KB` Sovereign 4D World Matrix Sheet (`<project_dir>/world.json`),
-    /// returning `{"exists": false}` when no saved world exists yet.
+    /// The project's compact `< 4 KB` Sovereign 4D World Matrix Sheet, as `kerf world sheet`
+    /// prints it for the project's folder and from the same reading
+    /// ([`kerf_engine::analysis::world_sheet`]): of the document's camera, lights, meshes and 3D
+    /// titles and the `.glb` files they name, or of a legacy `world.json` where the document
+    /// does not hold the world. `{"exists": false}` where the folder holds no world.
     fn look_world(&self) -> Result<Value, McpError> {
-        let path = self.dir.join("world.json");
-        let raw = match std::fs::read_to_string(&path) {
-            Ok(raw) => raw,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(json!({ "exists": false }));
-            }
-            Err(err) => {
-                return Err(McpError::new(
-                    McpCode::HandlerFailed,
-                    format!("reading world.json: {err}"),
-                ));
-            }
-        };
-        let doc: Value = serde_json::from_str(&raw).map_err(|err| {
-            McpError::new(McpCode::HandlerFailed, format!("parsing world.json: {err}"))
-        })?;
-        Ok(build_compact_world_sheet(&doc))
+        let (_, project) = self.project_at(None)?;
+        let sheet = kerf_engine::analysis::world_sheet::sheet_of(&project, &self.dir)
+            .map_err(engine_error)?;
+        Ok(sheet.unwrap_or_else(|| json!({ "exists": false })))
     }
 
     /// Load a bundled or project playbook on demand, or list all skills when `name` is empty.
@@ -981,88 +978,4 @@ fn find_properties(words: &str) -> Vec<Value> {
         .take(MAX_FOUND_PROPERTIES)
         .map(|(_, param)| json!({"id": param.name, "reference": kerf_lang::property_reference(param)}))
         .collect()
-}
-
-fn round3(v: f64) -> f64 {
-    (v * 1000.0).round() / 1000.0
-}
-
-fn compact_vec3(v: Option<&Value>) -> Value {
-    match v.and_then(Value::as_array) {
-        Some(arr) if arr.len() >= 3 => json!([
-            round3(arr[0].as_f64().unwrap_or(0.0)),
-            round3(arr[1].as_f64().unwrap_or(0.0)),
-            round3(arr[2].as_f64().unwrap_or(0.0)),
-        ]),
-        _ => json!([0.0, 0.0, 0.0]),
-    }
-}
-
-/// Build the compact `kerf.world.sheet.v1` Matrix Sheet matching `kerf world sheet`.
-fn build_compact_world_sheet(doc: &Value) -> Value {
-    if let Some(sheet) = doc.get("matrix_sheet").filter(|v| v.is_object()) {
-        return sheet.clone();
-    }
-    let objects: Vec<Value> = doc
-        .get("objects")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .map(|o| {
-                    let handles: Vec<Value> = o
-                        .get("handles")
-                        .and_then(Value::as_array)
-                        .map(|hs| {
-                            hs.iter()
-                                .map(|h| {
-                                    json!({
-                                        "i": h.get("index").and_then(Value::as_u64).unwrap_or(0),
-                                        "name": h.get("name").and_then(Value::as_str).unwrap_or(""),
-                                        "at": compact_vec3(h.get("anchor_world")),
-                                    })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    json!({
-                        "id": o.get("id").and_then(Value::as_str).unwrap_or(""),
-                        "kind": o.get("kind").and_then(Value::as_str).unwrap_or("mesh"),
-                        "origin": compact_vec3(o.get("mid_world")),
-                        "height": round3(o.get("tall_world").and_then(Value::as_f64).unwrap_or(1.0)),
-                        "material": o.get("material_mode").and_then(Value::as_str).unwrap_or("unlit_footage"),
-                        "physics": o.get("physics").and_then(Value::as_str).unwrap_or("none"),
-                        "handles": handles,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let lights: Vec<Value> = doc
-        .get("lights")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .map(|l| {
-                    json!({
-                        "id": l.get("id").and_then(Value::as_str).unwrap_or(""),
-                        "kind": l.get("kind").and_then(Value::as_str).unwrap_or("point"),
-                        "color": l.get("color").and_then(Value::as_str).unwrap_or("#ffffff"),
-                        "intensity": round3(l.get("intensity").and_then(Value::as_f64).unwrap_or(1.0)),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    json!({
-        "schema": "kerf.world.sheet.v1",
-        "size": doc.get("size").cloned().unwrap_or_else(|| json!([1280, 720])),
-        "fps": doc.get("fps").cloned().unwrap_or_else(|| json!(30.0)),
-        "duration_s": doc.get("duration_s").cloned().unwrap_or_else(|| json!(2.0)),
-        "camera": {
-            "keys": doc.get("camera").and_then(|c| c.get("keys")).and_then(Value::as_array).map_or(0, Vec::len),
-            "delta_applied": doc.get("camera").and_then(|c| c.get("delta_applied")).and_then(Value::as_bool).unwrap_or(false),
-        },
-        "objects": objects,
-        "lights": lights,
-    })
 }

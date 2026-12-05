@@ -1555,6 +1555,449 @@ fn kerf_world_bake_and_sheet_cli_roundtrip() {
     assert_eq!(sheet["objects"][0]["id"], "bg_shell");
 }
 
+/// Write a `.glb` holding `json` and a dummy binary chunk, as `World.save()` writes one less
+/// its geometry: 12 bytes of header, the JSON chunk, the BIN chunk.
+fn write_glb(path: &Path, json: &serde_json::Value) {
+    let mut json = serde_json::to_vec(json).unwrap();
+    json.resize(json.len().next_multiple_of(4), b' ');
+    let binary = [0xABu8; 64];
+    let total = 12 + 8 + json.len() + 8 + binary.len();
+    let mut bytes = Vec::with_capacity(total);
+    bytes.extend_from_slice(b"glTF");
+    bytes.extend_from_slice(&2u32.to_le_bytes());
+    bytes.extend_from_slice(&(total as u32).to_le_bytes());
+    bytes.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(b"JSON");
+    bytes.extend_from_slice(&json);
+    bytes.extend_from_slice(&(binary.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(b"BIN\0");
+    bytes.extend_from_slice(&binary);
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// A saved 4D World as `World.save()` leaves one, written by hand: `project.kerf` and the
+/// `.glb` files its clips name, each fact in one place. A 16:9 world of two seconds with a
+/// camera moved off its base keys, an SH light and a point light, a baked shell with one
+/// handle moved by the clip, a baked layer moved off its track with one handle animated in its
+/// file, a hidden layer still on its track, a child in the layer's frame, a 3D title moved off
+/// the track the anchor keeps for it, a `Scene3D` cube whose file says nothing of Kerf's, and
+/// a mesh whose file is gone. Positions are what Python prints for the world x of the comment
+/// beside each (`x / aspect` to five decimals).
+fn write_world(dir: &Path) {
+    let assets = dir.join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    let pose = |t: [f64; 3]| serde_json::json!({"t": t, "euler_deg": [0, 0, 0], "q": [0, 0, 0, 1]});
+    let handle = |index: u32, name: &str, at: [f64; 3]| {
+        serde_json::json!({"name": name, "extras": {"kerf": {"handle": {
+            "index": index, "name": name, "vertex_index": index * 7, "anchor_world": at,
+        }}}})
+    };
+    write_glb(
+        &assets.join("bg_shell_0123456789ab.glb"),
+        &serde_json::json!({
+            "asset": {"version": "2.0", "extras": {"kerf": {
+                "schema": "kerf.world.object.v1", "kind": "video_shell",
+                "mid_world": [0, 0, 0.5], "tall_world": 1.35,
+                "bbox_min": [-1.2, -0.675, 0.4], "bbox_max": [1.2, 0.675, 0.9],
+                "base_track": [[0.0, pose([0.0, 0.0, 0.5])]],
+                "atlas_stats": {"observed_ratio": 0.93},
+            }}},
+            "nodes": [
+                {"name": "bg_shell", "mesh": 0, "skin": 0},
+                handle(0, "handle_0_top", [0.0, -0.6, 0.5]),
+                handle(1, "handle_1_left", [-1.1, 0.0, 0.52345]),
+            ],
+        }),
+    );
+    write_glb(
+        &assets.join("hero_0123456789ab.glb"),
+        &serde_json::json!({
+            "asset": {"version": "2.0", "extras": {"kerf": {
+                "schema": "kerf.world.object.v1", "kind": "video_layer",
+                "mid_world": [0.3, -0.1, 2.2], "tall_world": 0.6543,
+                "base_track": [[0.0, pose([0.3, -0.1, 2.2])], [1.0, pose([0.4, -0.1, 2.2])]],
+                "handle_tracks": {"0": [[0.0, pose([0.0, 0.0, 0.0])], [1.0, pose([0.0, 0.02, 0.0])]]},
+            }}},
+            "nodes": [
+                {"name": "hero"},
+                handle(0, "handle_0_head", [0.3, -0.4, 2.2]),
+                handle(1, "handle_1_feet", [0.3, 0.2, 2.2]),
+            ],
+        }),
+    );
+    write_glb(
+        &assets.join("prop_0123456789ab.glb"),
+        &serde_json::json!({
+            "asset": {"version": "2.0", "extras": {"kerf": {
+                "schema": "kerf.world.object.v1", "kind": "video_layer",
+                "mid_world": [0.35, 0.1, 1.5], "tall_world": 0.3,
+                "base_track": [[0.0, pose([0.35, 0.1, 1.5])]],
+            }}},
+            "nodes": [{"name": "prop"}],
+        }),
+    );
+    // As `add_scene3d` writes a `Scene3D`: a glTF with nothing of Kerf's in its extras.
+    write_glb(
+        &assets.join("cube_0123456789ab.glb"),
+        &serde_json::json!({
+            "asset": {"version": "2.0", "generator": "Scene3D"},
+            "nodes": [{"name": "cube", "mesh": 0}],
+        }),
+    );
+    write_glb(
+        &assets.join("world_0123456789ab.glb"),
+        &serde_json::json!({
+            "asset": {"version": "2.0", "extras": {"kerf": {
+                "schema": "kerf.world.v2",
+                "camera_base_keys": [
+                    {"t": 0.0, "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0},
+                    {"t": 1.0, "x": 0.05, "y": 0.0, "z": 0.0, "pan": 5.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0},
+                ],
+                "sh_probe": {
+                    "ambient_rgb": [0.4, 0.5, 0.6],
+                    "key_shine_dir": [0.1, 0.7, 0.7],
+                    "key_intensity": 1.3,
+                },
+                "objects": {"ttl": {"base_track": [[0.0, {
+                    "t": [0.1, -0.25, 0.2], "euler_deg": [0, 15, 0], "q": [0, 0.1305262, 0, 0.9914449],
+                }]]}},
+            }}},
+        }),
+    );
+    std::fs::write(
+        dir.join("project.kerf"),
+        concat!(
+            "kerf 1\n",
+            "project name=\"world\"\n",
+            "sequence main rate=30 size=1280x720 audio=48000\n",
+            "  track CAM video\n",
+            "    clip cam gen=camera@1 at=0f dur=61f\n",
+            "      set x={0s:0.05625 1s:0.1} y=0 z=0 pan={0s:3 1s:8} tilt=0 roll=0 fov=40 geodesic=true\n",
+            "  track L1 video\n",
+            "    clip sh_probe gen=light@1 at=0f dur=61f\n",
+            "      set kind=sh color=#ffffff intensity=1 sh_coeffs=\"0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8\"\n",
+            "  track L2 video\n",
+            // World x -0.6.
+            "    clip key gen=light@1 at=0f dur=61f\n",
+            "      set kind=point color=#fff6eb intensity=1.2 x=-0.3375 y=-0.5 z=-0.5 shadow=0.3\n",
+            "  track V1 video\n",
+            "    clip bg_shell gen=mesh@1 at=0f dur=61f\n",
+            "      set file=\"assets/bg_shell_0123456789ab.glb\" height=1.35 x=0 y=0 z=0.5 rotate_x=0 rotate_y=0 rotation=0 three_d=true unlit=true handles=\"1:0.01,0,0,0,0,0\"\n",
+            "  track V2 video\n",
+            // World x 0.35 and then 0.45: its track's 0.3 and 0.4, moved 0.05 and turned 5.
+            "    clip hero gen=mesh@1 at=0f dur=61f\n",
+            "      set file=\"assets/hero_0123456789ab.glb\" height=0.6543 x={0s:0.19687 1s:0.25313} y={0s:-0.1 1s:-0.1} z={0s:2.2 1s:2.2} rotate_x={0s:0 1s:0} rotate_y={0s:5 1s:5} rotation={0s:0 1s:0} three_d=true unlit=false geodesic=true animation=cage past_end=hold physics=dynamic\n",
+            "  track V3 video\n",
+            // World x 0.35, where its track has it: five decimals put it 9e-6 off, which is no edit.
+            "    clip prop gen=mesh@1 at=0f dur=61f enabled=false\n",
+            "      set file=\"assets/prop_0123456789ab.glb\" height=0.3 x=0.19687 y=0.1 z=1.5 three_d=true unlit=true\n",
+            "  track V4 video\n",
+            // In hero's frame: 0.1 right of it, 0.2 above, 0.3 behind, turned 45.
+            "    clip child gen=mesh@1 at=0f dur=61f parent=hero\n",
+            "      set file=\"assets/cube_0123456789ab.glb\" height=0.2 x=0.05625 y=-0.2 z=0.3 rotate_y=45 three_d=true unlit=false\n",
+            "  track V5 video\n",
+            // World x 0.1.
+            "    clip ttl gen=title@1 at=0f dur=61f\n",
+            "      set text=\"Hello\" three_d=true x=0.05625 y=-0.3 z=0.2 rotate_y=15 size=0.075\n",
+            "  track V6 video\n",
+            // World x 0.3; a y that rounds as Python rounds a half, to the even digit.
+            "    clip cube gen=mesh@1 at=0f dur=61f\n",
+            "      set file=\"assets/cube_0123456789ab.glb\" height=0.4 x=0.16875 y=-0.0625 z=0.5 rotate_x=10 rotate_y=20 rotation=30 three_d=true unlit=false\n",
+            "  track V7 video\n",
+            "    clip ghost gen=mesh@1 at=0f dur=61f\n",
+            "      set file=\"assets/ghost_0123456789ab.glb\" height=0.25 z=1 three_d=true unlit=true\n",
+            "  track META video\n",
+            "    clip world_meta gen=mesh@1 at=0f dur=61f enabled=false\n",
+            "      set file=\"assets/world_0123456789ab.glb\"\n",
+        ),
+    )
+    .unwrap();
+}
+
+/// The sheet of [`write_world`]'s world: the numbers `World.matrix_sheet()` gives for it.
+fn world_sheet() -> serde_json::Value {
+    serde_json::json!({
+        "schema": "kerf.world.sheet.v1",
+        "size": [1280, 720],
+        "fps": 30.0,
+        "duration_s": 2.0,
+        "camera": {
+            "keys": 2,
+            "delta_applied": true,
+            "t0": {"x": 0.056, "y": 0.0, "z": 0.0, "pan": 3.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0},
+        },
+        "lights": [
+            {"id": "sh_probe", "kind": "sh", "pos": [0.0, 0.0, 0.0], "color": "#ffffff", "intensity": 1.0, "shadow": 0.0, "sh_order": 2},
+            {"id": "key", "kind": "point", "pos": [-0.6, -0.5, -0.5], "color": "#fff6eb", "intensity": 1.2, "shadow": 0.3},
+        ],
+        "objects": [
+            {
+                "id": "bg_shell", "kind": "video_shell", "visible": true,
+                "origin": [0.0, 0.0, 0.5], "rot_deg": [0.0, 0.0, 0.0], "height": 1.35,
+                "material": "unlit_footage", "physics": "none",
+                "handles": [
+                    {"i": 0, "name": "handle_0_top", "at": [0.0, -0.6, 0.5]},
+                    {"i": 1, "name": "handle_1_left", "at": [-1.1, 0.0, 0.523], "edited": true},
+                ],
+            },
+            {
+                "id": "hero", "kind": "video_layer", "visible": true,
+                "origin": [0.35, -0.1, 2.2], "rot_deg": [0.0, 5.0, 0.0], "height": 0.654,
+                "material": "relightable_pbr", "physics": "dynamic",
+                "se3_delta": [0.05, 0.0, 0.0],
+                "handles": [
+                    {"i": 0, "name": "handle_0_head", "at": [0.3, -0.4, 2.2], "edited": true},
+                    {"i": 1, "name": "handle_1_feet", "at": [0.3, 0.2, 2.2]},
+                ],
+            },
+            {
+                "id": "prop", "kind": "video_layer", "visible": false,
+                "origin": [0.35, 0.1, 1.5], "rot_deg": [0.0, 0.0, 0.0], "height": 0.3,
+                "material": "unlit_footage", "physics": "none",
+            },
+            {
+                "id": "child", "kind": "python_3d", "visible": true, "parent": "hero",
+                "origin": [0.476, -0.3, 2.49], "rot_deg": [0.0, 50.0, 0.0], "height": 0.2,
+                "material": "relightable_pbr", "physics": "none",
+            },
+            {
+                "id": "ttl", "kind": "title_3d", "visible": true,
+                "origin": [0.1, -0.3, 0.2], "rot_deg": [0.0, 15.0, 0.0], "height": 0.075,
+                "material": "unlit_footage", "physics": "none",
+                "se3_delta": [0.0, -0.05, 0.0],
+            },
+            {
+                "id": "cube", "kind": "python_3d", "visible": true,
+                "origin": [0.3, -0.062, 0.5], "rot_deg": [10.0, 20.0, 30.0], "height": 0.4,
+                "material": "relightable_pbr", "physics": "none",
+            },
+            {
+                "id": "ghost", "kind": "python_3d", "visible": true, "missing": true,
+                "origin": [0.0, 0.0, 1.0], "rot_deg": [0.0, 0.0, 0.0], "height": 0.25,
+                "material": "unlit_footage", "physics": "none",
+            },
+        ],
+        "sh_probe": {"ambient_rgb": [0.4, 0.5, 0.6], "key_shine_dir": [0.1, 0.7, 0.7], "key_intensity": 1.3},
+    })
+}
+
+/// `kerf world sheet <path>`: the sheet it printed, or what it said as it failed.
+fn kerf_world_sheet(path: &Path) -> Result<serde_json::Value, String> {
+    let (stdout, stderr, ok) = kerf_direct(&["world", "sheet", path.to_str().unwrap()]);
+    if !ok {
+        return Err(stderr);
+    }
+    assert!(
+        stdout.len() < 4096,
+        "matrix sheet exceeded 4 KB: {}",
+        stdout.len()
+    );
+    Ok(serde_json::from_str(stdout.trim()).unwrap())
+}
+
+#[test]
+fn kerf_world_sheet_is_computed_from_project_kerf_and_glb_extras() {
+    let dir = tempfile::tempdir().unwrap();
+    write_world(dir.path());
+    // A manifest left from before the document held the world is not read beside one that does.
+    std::fs::write(
+        dir.path().join("world.json"),
+        r#"{"schema":"kerf.world.v1","matrix_sheet":{"schema":"kerf.world.sheet.v1","objects":[{"id":"stale"}]}}"#,
+    )
+    .unwrap();
+
+    let sheet = kerf_world_sheet(dir.path()).unwrap();
+    assert_eq!(sheet, world_sheet());
+    // The document itself names the same world as its folder does.
+    let by_document = kerf_world_sheet(&dir.path().join("project.kerf")).unwrap();
+    assert_eq!(by_document, sheet);
+}
+
+#[test]
+fn kerf_world_sheet_marks_a_missing_glb_and_refuses_a_malformed_one() {
+    let dir = tempfile::tempdir().unwrap();
+    write_world(dir.path());
+    let assets = dir.path().join("assets");
+
+    // Without its anchor the world is still read, less what only the anchor says: the camera's
+    // base keys, the probe, and the track the title is held to.
+    std::fs::remove_file(assets.join("world_0123456789ab.glb")).unwrap();
+    let sheet = kerf_world_sheet(dir.path()).unwrap();
+    let mut expected = world_sheet();
+    expected["anchor_missing"] = serde_json::json!(true);
+    expected["camera"]["delta_applied"] = serde_json::json!(false);
+    expected.as_object_mut().unwrap().remove("sh_probe");
+    let title = expected["objects"][4].as_object_mut().unwrap();
+    assert_eq!(title["id"], "ttl");
+    title.remove("se3_delta");
+    assert_eq!(sheet, expected);
+
+    // An object's file that is gone leaves the object in the sheet, from its clip alone.
+    std::fs::remove_file(assets.join("hero_0123456789ab.glb")).unwrap();
+    let sheet = kerf_world_sheet(dir.path()).unwrap();
+    assert_eq!(
+        sheet["objects"][1],
+        serde_json::json!({
+            "id": "hero", "kind": "python_3d", "visible": true, "missing": true,
+            "origin": [0.35, -0.1, 2.2], "rot_deg": [0.0, 5.0, 0.0], "height": 0.654,
+            "material": "relightable_pbr", "physics": "dynamic",
+        })
+    );
+
+    // A file cut off in its geometry is no `.glb`: the sheet is refused, and says which file.
+    let shell = assets.join("bg_shell_0123456789ab.glb");
+    let whole = std::fs::read(&shell).unwrap();
+    std::fs::write(&shell, &whole[..whole.len() - 8]).unwrap();
+    let refused = kerf_world_sheet(dir.path()).expect_err("a cut-off .glb was read");
+    assert!(
+        refused.contains("bg_shell_0123456789ab.glb") && refused.contains("cut short"),
+        "{refused}"
+    );
+    // And so is one that is not a `.glb` at all.
+    std::fs::write(
+        &shell,
+        b"<html>not found</html>, as a failed download leaves",
+    )
+    .unwrap();
+    let refused = kerf_world_sheet(dir.path()).expect_err("a web page was read as a .glb");
+    assert!(
+        refused.contains("bg_shell_0123456789ab.glb") && refused.contains("glTF"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn kerf_world_sheet_falls_back_to_a_legacy_world_json() {
+    let manifest = serde_json::json!({
+        "schema": "kerf.world.v1",
+        "size": [640, 360],
+        "fps": 30.0,
+        "duration_s": 2.0,
+        "camera": { "keys": [{ "t": 0.0, "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0 }] },
+        "objects": [{ "id": "bg_shell", "kind": "video_shell", "mid_world": [0.0625, 0.0, 0.5], "tall_world": 1.35, "material_mode": "unlit_footage", "physics": "none", "handles": [] }],
+        "lights": []
+    });
+    // The sheet a manifest has always given: no `visible`, no `t0`, a half rounded up.
+    let legacy = serde_json::json!({
+        "schema": "kerf.world.sheet.v1",
+        "size": [640, 360],
+        "fps": 30.0,
+        "duration_s": 2.0,
+        "camera": {"keys": 1, "delta_applied": false},
+        "objects": [{
+            "id": "bg_shell", "kind": "video_shell", "origin": [0.063, 0.0, 0.5], "height": 1.35,
+            "material": "unlit_footage", "physics": "none", "handles": [],
+        }],
+        "lights": [],
+    });
+
+    // A folder whose document holds no world, beside a manifest from before: the manifest's.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("project.kerf"), DOCUMENT).unwrap();
+    let manifest_path = dir.path().join("world.json");
+    std::fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
+    assert_eq!(kerf_world_sheet(dir.path()).unwrap(), legacy);
+    assert_eq!(
+        kerf_world_sheet(&dir.path().join("project.kerf")).unwrap(),
+        legacy
+    );
+
+    // A document that the SDK of before wrote from the manifest, beside it: it has the
+    // world's clips, but names no anchor and no object file of a world, and holds less than
+    // the manifest does. The manifest's, until a save writes the document as worlds are now.
+    let before = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(before.path().join("assets")).unwrap();
+    write_glb(
+        &before.path().join("assets/bg_shell.glb"),
+        &serde_json::json!({"asset": {"version": "2.0"}, "nodes": [{"name": "bg_shell", "mesh": 0}]}),
+    );
+    let written_before = concat!(
+        "kerf 1\n",
+        "project name=\"world\"\n",
+        "sequence main rate=30 size=640x360 audio=48000\n",
+        "  track CAM video\n",
+        "    clip cam gen=camera@1 at=0f dur=60f\n",
+        "      set x=0 y=0 z=0 pan=0 tilt=0 roll=0 fov=40\n",
+        "  track V1 video\n",
+        "    clip bg_shell gen=mesh@1 at=0f dur=60f\n",
+        "      set file=\"assets/bg_shell.glb\" height=1.35 x=0.0625 y=0 z=0.5 three_d=true unlit=true\n",
+    );
+    std::fs::write(before.path().join("project.kerf"), written_before).unwrap();
+    std::fs::write(
+        before.path().join("world.json"),
+        serde_json::to_string(&manifest).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(kerf_world_sheet(before.path()).unwrap(), legacy);
+    assert_eq!(
+        kerf_world_sheet(&before.path().join("project.kerf")).unwrap(),
+        legacy
+    );
+    // Once the document names an anchor, as a save leaves it, the document is the world.
+    std::fs::write(
+        before.path().join("project.kerf"),
+        format!(
+            "{written_before}  track META video\n    clip world_meta gen=mesh@1 at=0f dur=60f enabled=false\n      set file=\"assets/world_none.glb\"\n"
+        ),
+    )
+    .unwrap();
+    let saved = kerf_world_sheet(before.path()).unwrap();
+    assert_eq!(saved["objects"][0]["visible"], true, "{saved}");
+    assert_eq!(saved["anchor_missing"], true, "{saved}");
+
+    // A manifest named itself is read whatever is beside it, even a document with a world.
+    let both = tempfile::tempdir().unwrap();
+    write_world(both.path());
+    let named = both.path().join("world.json");
+    std::fs::write(&named, serde_json::to_string(&manifest).unwrap()).unwrap();
+    assert_eq!(kerf_world_sheet(&named).unwrap(), legacy);
+    assert_eq!(kerf_world_sheet(both.path()).unwrap(), world_sheet());
+
+    // Neither: refused, naming both things it looked for.
+    std::fs::remove_file(&manifest_path).unwrap();
+    let refused = kerf_world_sheet(dir.path()).expect_err("a folder with no world gave a sheet");
+    assert!(
+        refused.contains("project.kerf") && refused.contains("world.json"),
+        "{refused}"
+    );
+    let nowhere = dir.path().join("no_such_world");
+    let refused = kerf_world_sheet(&nowhere).expect_err("a path that is not there gave a sheet");
+    assert!(refused.contains("no_such_world"), "{refused}");
+}
+
+#[test]
+fn kerf_world_sheet_and_mcp_look_world_give_the_same_sheet() {
+    let Some(kerfd) = kerfd() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    write_world(dir.path());
+    let router = kerf_mcp::KerfMcpRouter::new(dir.path(), Some(&kerfd)).unwrap();
+    let looked = router.call("look", serde_json::json!({"world": true}));
+    assert_eq!(looked["ok"], true, "{looked}");
+    let printed = kerf_world_sheet(dir.path()).unwrap();
+    assert_eq!(looked["result"], printed);
+    assert_eq!(printed, world_sheet());
+
+    // And the same of a folder whose world is still a legacy manifest.
+    let legacy = tempfile::tempdir().unwrap();
+    std::fs::write(legacy.path().join("project.kerf"), DOCUMENT).unwrap();
+    std::fs::write(
+        legacy.path().join("world.json"),
+        r#"{"schema":"kerf.world.v1","size":[640,360],"objects":[{"id":"bg","mid_world":[0.1,0.2,0.3]}]}"#,
+    )
+    .unwrap();
+    let router = kerf_mcp::KerfMcpRouter::new(legacy.path(), Some(&kerfd)).unwrap();
+    let looked = router.call("look", serde_json::json!({"world": true}));
+    assert_eq!(looked["ok"], true, "{looked}");
+    let printed = kerf_world_sheet(legacy.path()).unwrap();
+    assert_eq!(looked["result"], printed);
+    assert_eq!(
+        printed["objects"][0]["origin"],
+        serde_json::json!([0.1, 0.2, 0.3])
+    );
+}
+
 #[test]
 fn kerf_run_sovereign_4d_world_zero_edit_and_edits() {
     let dir = tempfile::tempdir().unwrap();

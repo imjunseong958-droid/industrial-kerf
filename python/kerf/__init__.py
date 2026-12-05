@@ -7,8 +7,10 @@ by Kerf's native `wgpu` engine.
 """
 
 from .glb import (
+    GlbDocument,
     Material,
     Scene3D,
+    read_glb,
     tex_checker,
     tex_concrete,
     tex_gradient,
@@ -40,6 +42,7 @@ __all__ = [
     "CageHandleInfo",
     "CameraKey",
     "ClipRef",
+    "GlbDocument",
     "HandleRef",
     "Material",
     "Project",
@@ -55,6 +58,7 @@ __all__ = [
     "extract_foreground_mask",
     "extract_instance_crop",
     "mold_frame_to_glb",
+    "read_glb",
     "tex_checker",
     "tex_concrete",
     "tex_gradient",
