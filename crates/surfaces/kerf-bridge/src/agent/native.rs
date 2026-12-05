@@ -148,28 +148,43 @@ pub(super) fn native_agent(
             },
         ),
     );
+    let model = settings
+        .model
+        .clone()
+        .filter(|model| !model.trim().is_empty())
+        .or_else(|| std::env::var("KERF_MODEL").ok());
+    let hosted = cloud.is_some();
+    let base_url = cloud
+        .map(|(url, _)| url)
+        .or_else(|| settings.base_url.clone())
+        .filter(|url| !url.trim().is_empty())
+        .or_else(|| {
+            std::env::var(if provider == ProviderName::Openai {
+                "OPENAI_BASE_URL"
+            } else {
+                "ANTHROPIC_BASE_URL"
+            })
+            .ok()
+        });
+    // The web, as Claude Code and Codex have it in the chat.
+    kerf_agent::web::add_web_tools(
+        &mut tools,
+        kerf_agent::web::WebOptions {
+            provider,
+            api_mode,
+            api_key: Some(api_key.clone()),
+            base_url: base_url.clone(),
+            model: model.clone(),
+            hosted,
+        },
+    );
     let session = AgentSession::new(AgentSessionOptions {
         provider,
         api_mode,
         reasoning_effort,
         api_key: Some(api_key),
-        model: settings
-            .model
-            .clone()
-            .filter(|model| !model.trim().is_empty())
-            .or_else(|| std::env::var("KERF_MODEL").ok()),
-        base_url: cloud
-            .map(|(url, _)| url)
-            .or_else(|| settings.base_url.clone())
-            .filter(|url| !url.trim().is_empty())
-            .or_else(|| {
-                std::env::var(if provider == ProviderName::Openai {
-                    "OPENAI_BASE_URL"
-                } else {
-                    "ANTHROPIC_BASE_URL"
-                })
-                .ok()
-            }),
+        model,
+        base_url,
         system_prompt: Some(format!(
             "{}\n\n{EDITOR_GUIDE}",
             router.agent_system_prompt()
