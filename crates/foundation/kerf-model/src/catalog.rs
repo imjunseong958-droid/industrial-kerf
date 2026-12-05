@@ -1596,6 +1596,11 @@ fn builtin_catalog() -> Catalog {
             ),
         )
         .param(
+            P::toggle("cubic", false).doc(
+                "With `geodesic=true`, evaluate a C² cumulative cubic Hermite spline on SE(3) instead of piecewise geodesics.",
+            ),
+        )
+        .param(
             P::text("look_at", "").doc(
                 "Clip id in depth to aim the camera at; `pan`, `tilt`, and `roll` offset from that line of sight.",
             ),
@@ -1614,8 +1619,16 @@ fn builtin_catalog() -> Catalog {
             "Lights `three_d` clips: `x`, `y`, and `z` are where a point light is, or which way a directional one shines. With none showing, they show as they are.",
         )
         .category("Utility")
-        .param(P::choice("kind", &["point", "ambient", "directional", "environment"]))
+        .param(P::choice(
+            "kind",
+            &["point", "ambient", "directional", "environment", "sh"],
+        ))
         .param(P::text("image", "").doc("With `kind=environment`, the track wrapped all around."))
+        .param(
+            P::text("sh_coeffs", "").doc(
+                "With `kind=sh`, 27 linear RGB Order-2 Spherical Harmonics coefficients (r0..r8, g0..g8, b0..b8).",
+            ),
+        )
         .param(P::color("color", Rgba::WHITE))
         .param(P::number("intensity", 1.0).range(0.0, 100.0))
         .param(
@@ -1681,6 +1694,25 @@ fn builtin_catalog() -> Catalog {
             P::number("morph_weight", 1.0)
                 .range(-4.0, 4.0)
                 .doc("Animatable scale on `morphs`."),
+        )
+        .param(
+            P::choice("unlit", &["auto", "true", "false"]).doc(
+                "Override shading mode without rebuilding the glTF (`true` = unlit footage, `false` = relightable PBR).",
+            ),
+        )
+        .param(
+            P::text("handles", "").doc(
+                "Declarative skin/cage handle overrides (`index_or_name:dx,dy,dz[,rx,ry,rz]`, space-separated) applied before Dual-Quaternion Skinning.",
+            ),
+        )
+        .param(
+            P::toggle("geodesic", false)
+                .doc("Interpolate mesh pose between keyframes along SE(3) geodesics."),
+        )
+        .param(
+            P::toggle("cubic", false).doc(
+                "With `geodesic=true`, evaluate a C² cumulative cubic Hermite spline on SE(3).",
+            ),
         ),
         FxDef::new(
             "null",

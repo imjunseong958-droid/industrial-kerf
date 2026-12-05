@@ -216,6 +216,8 @@ enum Command {
     Frame(direct::FrameArgs),
     /// Render a sequence (or G-buffer pass) directly to a video file. No daemon needed.
     Render(direct::RenderArgs),
+    /// Render multiple G-buffer passes (clay, depth, normals, ids, motion, bg) in one zero-FFmpeg batch to a lossless `.kpb` bundle. No daemon needed.
+    Bundle(direct::BundleArgs),
     /// Parse and validate a `.kerf` document without starting kerfd, printing structured JSON.
     Check {
         /// `.kerf` document or project directory (defaults to `--dir` or `.`).
@@ -246,7 +248,7 @@ enum Command {
     },
     /// Search or inspect built-in effects, transitions, generators, and clip properties.
     Catalog(direct::CatalogArgs),
-    /// Sovereign 4D World operations: multi-frame projective UV atlas baking, harmonic cages, and matrix sheets.
+    /// Sovereign 4D World operations: multi-frame projective UV atlas baking, video camera tracking, and matrix sheets.
     World(direct::WorldArgs),
     /// Execute a standard Python authoring script with the `kerf` SDK (`python/kerf`) on `PYTHONPATH`.
     Run(direct::RunArgs),
@@ -457,6 +459,7 @@ fn run() -> Result<()> {
         }
         Some(Command::Frame(frame)) => return direct::run_frame(frame, requested.as_deref()),
         Some(Command::Render(render)) => return direct::run_render(render, requested.as_deref()),
+        Some(Command::Bundle(bundle)) => return direct::run_bundle(bundle, requested.as_deref()),
         Some(Command::Check { project, fix }) => {
             return direct::run_check(project.as_deref(), requested.as_deref(), *fix);
         }

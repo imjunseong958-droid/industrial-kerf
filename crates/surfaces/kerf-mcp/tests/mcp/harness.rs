@@ -8210,3 +8210,375 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     stop.store(true, Ordering::Relaxed);
     let _ = server_thread.join();
 }
+
+#[test]
+fn director_camera_path_z_rest_invariant_at_fov_60_and_multishot_selection() {
+    // 1. Non-40° FOV (60°): every orbit keyframe evaluated through `kerf_geom::place::Camera::of`
+    //    must keep the exact world focus point `(0, 0, focus_depth * height)` centered along
+    //    `cam.forward` (fails by > 0.5 frame heights if `z_rest` wrongly uses `fov` instead of
+    //    `Camera::RESTING_FOV`).
+    let doc_fov60 = concat!(
+        "kerf 1\n",
+        "project name=\"fov60\"\n",
+        "sequence s1 rate=24 size=1280x720 audio=48000\n",
+        "  track V1 video\n",
+        "    clip bg gen=solid@1 at=0f dur=24f\n",
+        "  track V2 video\n",
+        "    clip cam gen=camera@1 at=0f dur=24f\n",
+        "      set x=0 y=0 z=0 pan=0 tilt=0 roll=0 fov=60\n",
+    );
+    let (_d1, router1) = open_test_doc(doc_fov60);
+    let focus_depth = 2.0_f64;
+    let out = ok(
+        &router1,
+        "look",
+        json!({"direct": {"cameraPath": "orbit", "degrees": 90.0, "focusDepth": focus_depth, "every": 6}}),
+    );
+    assert_eq!(out["fov"], 60.0, "{out}");
+    let script = out["script"].as_str().unwrap();
+    let base_proj = kerf_lang::parse_document(doc_fov60, kerf_model::Catalog::builtin())
+        .unwrap()
+        .project;
+    let applied = kerf_lang::apply_script(&base_proj, kerf_model::Catalog::builtin(), script)
+        .expect("orbit script applies")
+        .project;
+    let seq = &applied.sequences[0];
+    let cam_clip = seq.tracks[1].clip("cam").expect("cam clip");
+    let (w, h) = (1280.0_f64, 720.0_f64);
+    let target_world = [0.0, 0.0, focus_depth * h];
+    let read_num = |name: &str, t: kerf_model::Time| -> f64 {
+        if let Some(p) = cam_clip.props.get(name)
+            && let Some(v) = p.value_at(t).as_number()
+        {
+            return v;
+        }
+        if let kerf_model::Content::Generator { params, .. } = &cam_clip.content
+            && let Some(p) = params.get(name)
+            && let Some(v) = p.value_at(t).as_number()
+        {
+            return v;
+        }
+        0.0
+    };
+    for kf in [0_i64, 6, 12, 18, 24] {
+        let t = seq.rate.time_of(kf);
+        let lens = kerf_geom::place::Lens {
+            at: [read_num("x", t), read_num("y", t), read_num("z", t)],
+            pan: read_num("pan", t),
+            tilt: read_num("tilt", t),
+            roll: read_num("roll", t),
+            fov: read_num("fov", t),
+        };
+        let cam = kerf_geom::place::Camera::of(&lens, (w, h), None);
+        let to_target = [
+            target_world[0] - cam.eye[0],
+            target_world[1] - cam.eye[1],
+            target_world[2] - cam.eye[2],
+        ];
+        let dist = (to_target[0].powi(2) + to_target[1].powi(2) + to_target[2].powi(2)).sqrt();
+        let right_err = (to_target[0] * cam.right[0]
+            + to_target[1] * cam.right[1]
+            + to_target[2] * cam.right[2])
+            .abs()
+            / h;
+        let down_err =
+            (to_target[0] * cam.down[0] + to_target[1] * cam.down[1] + to_target[2] * cam.down[2])
+                .abs()
+                / h;
+        assert!(
+            right_err < 2e-3 && down_err < 2e-3,
+            "frame {kf} drifted off world focus_depth={focus_depth} (right_err={right_err:.5}, down_err={down_err:.5}, z={:.4})",
+            lens.at[2]
+        );
+        let expected_radius =
+            focus_depth + 0.5 / (kerf_geom::place::Camera::RESTING_FOV.to_radians() * 0.5).tan();
+        assert!(
+            ((dist / h) - expected_radius).abs() < 2e-3,
+            "frame {kf} orbit radius mismatch: got {:.5}, expected {expected_radius:.5}",
+            dist / h
+        );
+    }
+
+    // 2. Multi-shot & layered camera selection:
+    //    - V2 holds shot-2 camera (`at=24f dur=24f`, pan=-30) BEFORE V3/V4 in track order.
+    //    - V3 holds lower Frame-0 camera (`pan=5`).
+    //    - V4 holds topmost enabled Frame-0 camera (`pan=22`).
+    //    - V5 holds disabled Frame-0 camera (`pan=88`).
+    //    - V6 holds camera on a disabled track (`pan=99`).
+    let doc_multi = concat!(
+        "kerf 1\n",
+        "project name=\"multishot_cam\"\n",
+        "sequence s1 rate=24 size=320x180 audio=48000\n",
+        "  track V1 video\n",
+        "    clip bg gen=solid@1 at=0f dur=48f\n",
+        "  track V2 video\n",
+        "    clip cam_shot2 gen=camera@1 at=24f dur=24f\n",
+        "      set pan=-30 fov=52\n",
+        "  track V3 video\n",
+        "    clip cam_low gen=camera@1 at=0f dur=24f\n",
+        "      set pan=5 fov=40\n",
+        "  track V4 video\n",
+        "    clip cam_top gen=camera@1 at=0f dur=24f\n",
+        "      set pan=22 fov=48\n",
+        "  track V5 video\n",
+        "    clip cam_off gen=camera@1 at=0f dur=24f enabled=false\n",
+        "      set pan=88 fov=70\n",
+        "  track V6 video enabled=false\n",
+        "    clip cam_track_off gen=camera@1 at=0f dur=24f\n",
+        "      set pan=99 fov=75\n",
+    );
+    let (_d2, router2) = open_test_doc(doc_multi);
+    let chosen = ok(
+        &router2,
+        "look",
+        json!({"direct": {"cameraPath": "orbit", "degrees": 30.0, "every": 12}}),
+    );
+    assert_eq!(chosen["camera"], "cam_top", "{chosen}");
+    assert_eq!(chosen["frame0Pose"]["pan"], 22.0, "{chosen}");
+    assert_eq!(chosen["fov"], 48.0, "{chosen}");
+    let chosen_script = chosen["script"].as_str().unwrap();
+    assert!(
+        chosen_script.contains("24f:") && !chosen_script.contains("48f:"),
+        "shot-1 camera script must stay clip-local to 24f: {chosen_script}"
+    );
+
+    // Explicit `camera: "cam_shot2"` anchors at shot 2's start time with clip-local keys 0f..=24f.
+    let shot2 = ok(
+        &router2,
+        "look",
+        json!({"direct": {"cameraPath": "orbit", "camera": "cam_shot2", "degrees": 20.0, "every": 12}}),
+    );
+    assert_eq!(shot2["camera"], "cam_shot2", "{shot2}");
+    assert_eq!(shot2["frame0Pose"]["pan"], -30.0, "{shot2}");
+    assert_eq!(shot2["fov"], 52.0, "{shot2}");
+    let shot2_script = shot2["script"].as_str().unwrap();
+    assert!(
+        shot2_script.starts_with("set cam_shot2 ") && !shot2_script.contains("48f:"),
+        "{shot2_script}"
+    );
+
+    // 3. When NO enabled camera overlaps Frame 0, fall back cleanly to resting defaults (pan=0, fov=40)
+    //    and spawn a fresh camera clip at `at=0f`.
+    let doc_late = concat!(
+        "kerf 1\n",
+        "project name=\"late_cam\"\n",
+        "sequence s1 rate=24 size=320x180 audio=48000\n",
+        "  track V1 video\n",
+        "    clip bg gen=solid@1 at=0f dur=48f\n",
+        "  track V2 video\n",
+        "    clip cam gen=camera@1 at=24f dur=24f\n",
+        "      set pan=45 fov=65\n",
+    );
+    let (_d3, router3) = open_test_doc(doc_late);
+    let fallback = ok(
+        &router3,
+        "look",
+        json!({"direct": {"cameraPath": "orbit", "degrees": 15.0, "every": 24}}),
+    );
+    assert_eq!(fallback["frame0Pose"]["pan"], 0.0, "{fallback}");
+    assert_eq!(fallback["fov"], 40.0, "{fallback}");
+    assert_eq!(
+        fallback["camera"], "cam2",
+        "must not clobber late `cam`: {fallback}"
+    );
+    assert!(
+        fallback["script"]
+            .as_str()
+            .unwrap()
+            .contains("overwrite gen=camera@1 at=0f dur=48f"),
+        "{fallback}"
+    );
+}
+
+#[test]
+fn director_plan_camera_emits_geodesic_and_cubic_flags() {
+    let doc = concat!(
+        "kerf 1\n",
+        "project name=\"follow_se3\"\n",
+        "sequence s1 rate=24 size=320x180 audio=48000\n",
+        "  track V1 video\n",
+        "    clip ball gen=mesh@1 at=0f dur=24f\n",
+        "      set kind=ball width=0.25 height=0.25 length=0.25 x=-0.3 y=0 z=2.0 physics=dynamic vel_x=0.6 vel_y=-0.2\n",
+    );
+    let (_dir, router) = open_test_doc(doc);
+    router.set_permissions(Some(kerf_mcp::permissions::Permissions {
+        mode: kerf_mcp::permissions::Mode::Auto,
+        ..kerf_mcp::permissions::Permissions::default()
+    }));
+
+    // >= 3 keyframes: emits both `geodesic=true` and `cubic=true`.
+    let spline = ok(
+        &router,
+        "look",
+        json!({"direct": {"follow": "ball", "camera": "cam", "every": 6}}),
+    );
+    assert!(spline["frames"].as_u64().unwrap() >= 3, "{spline}");
+    let spline_script = spline["script"].as_str().unwrap();
+    assert!(
+        spline_script.contains("geodesic=true") && spline_script.contains("cubic=true"),
+        "expected geodesic=true cubic=true for >=3 keyframes: {spline_script}"
+    );
+
+    // 2 keyframes (`every: 24` on a 24f sequence -> [0, 24]): emits `geodesic=true` without `cubic=true`.
+    let pair = ok(
+        &router,
+        "look",
+        json!({"direct": {"follow": "ball", "camera": "cam", "every": 24}}),
+    );
+    assert_eq!(pair["frames"], 2, "{pair}");
+    let pair_script = pair["script"].as_str().unwrap();
+    assert!(
+        pair_script.contains("geodesic=true") && !pair_script.contains("cubic=true"),
+        "expected geodesic=true without cubic=true for 2 keyframes: {pair_script}"
+    );
+
+    // Spline script parses and applies cleanly through `edit`.
+    let applied = ok(&router, "edit", json!({"script": spline_script}));
+    assert_eq!(applied["status"], "accepted", "{applied}");
+    assert_eq!(applied["check"]["valid"], true, "{applied}");
+}
+
+#[test]
+fn look_world_reads_compact_matrix_sheet_and_keeps_tool_names_locked() {
+    let doc = concat!(
+        "kerf 1\n",
+        "project name=\"world_look\"\n",
+        "sequence s1 rate=24 size=320x180 audio=48000\n",
+        "  track V1 video\n",
+        "    clip bg gen=solid@1 at=0f dur=24f\n",
+    );
+    let (dir, router) = open_test_doc(doc);
+
+    // Strict invariant: top-level MCP tool list stays locked to the 4 harness tools.
+    let tool_names: Vec<String> = router.list_tools().into_iter().map(|t| t.name).collect();
+    assert_eq!(tool_names, vec!["look", "edit", "render", "make"]);
+    let look_tool = router
+        .list_tools()
+        .into_iter()
+        .find(|t| t.name == "look")
+        .unwrap();
+    assert_eq!(
+        look_tool.input_schema["properties"]["world"]["type"],
+        json!("boolean")
+    );
+
+    // Absent world.json -> clean structured `{"exists": false}`.
+    let absent = ok(&router, "look", json!({"world": true}));
+    assert_eq!(absent, json!({"exists": false}));
+
+    // Combining `world: true` with another argument is refused cleanly.
+    let bad = error(&router, "look", json!({"world": true, "at": ["0f"]}));
+    assert_eq!(bad["code"], "INVALID_ARGUMENTS", "{bad}");
+
+    // Synthesized `kerf.world.sheet.v1` when `world.json` has no precomputed `matrix_sheet`.
+    let world_doc = json!({
+        "schema": "kerf.world.v1",
+        "size": [640, 360],
+        "fps": 24.0,
+        "duration_s": 2.0,
+        "camera": {
+            "delta_applied": true,
+            "keys": [
+                { "t": 0.0, "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0 },
+                { "t": 1.0, "x": 0.1, "y": 0.0, "z": 0.0, "pan": 5.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0 }
+            ]
+        },
+        "objects": [{
+            "id": "hero_car",
+            "kind": "video_object",
+            "mid_world": [0.12345, -0.05, 2.2],
+            "tall_world": 0.6543,
+            "material_mode": "pbr",
+            "physics": "dynamic",
+            "handles": [{ "index": 0, "name": "roof", "anchor_world": [0.1, -0.35, 2.2] }]
+        }],
+        "lights": [{
+            "id": "sun",
+            "kind": "directional",
+            "color": "#fff2dd",
+            "intensity": 1.75
+        }]
+    });
+    std::fs::write(
+        dir.path().join("world.json"),
+        serde_json::to_string(&world_doc).unwrap(),
+    )
+    .unwrap();
+    let sheet = ok(&router, "look", json!({"world": true}));
+    let serialized = serde_json::to_string(&sheet).unwrap();
+    assert!(serialized.len() < 4096, "sheet exceeded 4 KB: {serialized}");
+    assert_eq!(sheet["schema"], "kerf.world.sheet.v1");
+    assert_eq!(sheet["camera"]["keys"], 2);
+    assert_eq!(sheet["camera"]["delta_applied"], true);
+    assert_eq!(sheet["objects"][0]["id"], "hero_car");
+    assert_eq!(sheet["objects"][0]["origin"], json!([0.123, -0.05, 2.2]));
+    assert_eq!(sheet["objects"][0]["handles"][0]["name"], "roof");
+    assert_eq!(sheet["lights"][0]["id"], "sun");
+
+    // Precomputed `matrix_sheet` is passed through verbatim.
+    let pre = json!({
+        "schema": "kerf.world.v1",
+        "matrix_sheet": {
+            "schema": "kerf.world.sheet.v1",
+            "size": [1280, 720],
+            "fps": 30.0,
+            "duration_s": 4.0,
+            "camera": { "keys": 1, "delta_applied": false },
+            "objects": [{ "id": "bg_shell" }],
+            "lights": []
+        }
+    });
+    std::fs::write(
+        dir.path().join("world.json"),
+        serde_json::to_string(&pre).unwrap(),
+    )
+    .unwrap();
+    let pre_sheet = ok(&router, "look", json!({"world": true}));
+    assert_eq!(pre_sheet, pre["matrix_sheet"]);
+}
+
+#[test]
+fn look_track_camera_exposes_cross_shot_relocalization_fields() {
+    let mut doc = String::from(
+        "kerf 1\nproject name=\"RelocFields\"\nsequence s1 rate=24 size=240x136 audio=48000\n  track V_bg video\n    clip bg gen=solid@1 at=0f dur=12f\n      set color=#182436\n",
+    );
+    let props = [
+        (-0.6, -0.25, 2.1, "#e05544"),
+        (-0.1, -0.20, 2.4, "#44cc77"),
+        (0.45, -0.28, 2.2, "#eeaa33"),
+        (-0.5, 0.25, 2.3, "#5588ee"),
+        (0.15, 0.22, 2.0, "#dd55bb"),
+        (0.6, 0.20, 2.5, "#44ddee"),
+    ];
+    for (i, (x, y, z, col)) in props.iter().enumerate() {
+        doc.push_str(&format!(
+            "  track V{i} video\n    clip p{i} gen=mesh@1 at=0f dur=12f\n      set kind=box width=0.22 height=0.22 length=0.22 x={x} y={y} z={z} color={col} rotate_y={}\n",
+            (i * 29) % 90
+        ));
+    }
+    doc.push_str(
+        "  track V_cam video\n    clip c_gt gen=camera@1 at=0f dur=12f\n      set fov=40 pan={0f:0 11f:8}\n",
+    );
+    let (_dir, router) = open_test_doc(&doc);
+    let res = ok(
+        &router,
+        "look",
+        json!({"trackCamera": {"maxFrames": 6, "fov": 40.0}}),
+    );
+    let shot = &res["trackCamera"]["shots"].as_array().expect("shots array")[0];
+    assert!(
+        shot.get("pointsCount").and_then(Value::as_u64).is_some(),
+        "{shot}"
+    );
+    assert_eq!(
+        shot.get("shotGroup").and_then(Value::as_u64),
+        Some(0),
+        "{shot}"
+    );
+    assert!(shot.get("alignedToShot").is_some(), "{shot}");
+    assert_eq!(
+        shot.get("alignmentInliers").and_then(Value::as_u64),
+        Some(0),
+        "{shot}"
+    );
+}

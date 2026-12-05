@@ -395,6 +395,10 @@ pub enum LightKind {
     Point = 1,
     Directional = 2,
     Environment = 3,
+    /// Order-2 real Spherical Harmonics light with 27 linear RGB coefficients `[r0..r8, g0..g8, b0..b8]`
+    /// evaluated against the unnormalized polynomial basis
+    /// `[1, ny, nz, nx, nx*ny, ny*nz, 3*nz*nz - 1, nx*nz, nx*nx - ny*ny]`.
+    Sh = 4,
 }
 
 /// A light, with the world measured from the eye.
@@ -426,6 +430,9 @@ pub struct Seen {
     pub share: f32,
     /// Per-clip PBR material parameters indexed by `clip_id`: `[roughness, metallic, emissive, 0.0]`.
     pub materials: Vec<[f32; 4]>,
+    /// Order-2 Spherical Harmonics payloads `(light_index, [[r0..r8], [g0..g8], [b0..b8]])` for
+    /// `LightKind::Sh` entries in `lights`, packed into `floats` with zero WGSL struct changes.
+    pub sh_lights: Vec<(usize, [[f32; 9]; 3])>,
 }
 
 /// A plane in the world, measured from the eye.
@@ -958,6 +965,17 @@ impl Frame<'_> {
         let mat_count = seen.materials.len() as u32;
         float_at += u64::from(mat_count) * 4;
 
+        let sh_float_start = float_at;
+        let mut sh_offsets: Vec<(usize, u32)> = Vec::with_capacity(seen.sh_lights.len());
+        let mut sh_floats: Vec<f32> = Vec::with_capacity(seen.sh_lights.len() * 27);
+        for &(light_idx, coeffs) in &seen.sh_lights {
+            sh_offsets.push((light_idx, float_at as u32));
+            for ch in coeffs {
+                sh_floats.extend_from_slice(&ch);
+            }
+            float_at += 27;
+        }
+
         let most = gpu.device.limits().max_storage_buffer_binding_size;
         if float_at * 4 > most || table_at * 4 > most {
             return None;
@@ -973,6 +991,13 @@ impl Frame<'_> {
                 &floats,
                 mat_float_start * 4,
                 bytemuck::cast_slice(&seen.materials),
+            );
+        }
+        if !sh_floats.is_empty() {
+            gpu.queue.write_buffer(
+                &floats,
+                sh_float_start * 4,
+                bytemuck::cast_slice(&sh_floats),
             );
         }
         if !mesh_tables.is_empty() {
@@ -1051,21 +1076,37 @@ impl Frame<'_> {
         for (index, light) in seen.lights.iter().enumerate() {
             push_way(&mut scene, light.place, light.shadow);
             push_way(&mut scene, light.color, light.wide);
-            let table = environments
-                .iter()
-                .position(|environment| environment.light == index);
-            // Unconvolved radiance sits at `place * cells * 2`; diffuse irradiance sits at `+ cells`.
-            let rad_at = table.map_or(0, |place| place as u64 * cells * 2);
-            let at = table.map_or(0, |place| place as u64 * cells * 2 + cells);
-            push_whole(
-                &mut scene,
-                &[
-                    light.kind as u32,
-                    at as u32,
-                    u32::from(table.is_some()),
-                    rad_at as u32,
-                ],
-            );
+            if light.kind == LightKind::Sh {
+                let sh_at = sh_offsets
+                    .iter()
+                    .find(|&&(li, _)| li == index)
+                    .map(|&(_, off)| off);
+                push_whole(
+                    &mut scene,
+                    &[
+                        light.kind as u32,
+                        sh_at.unwrap_or(0),
+                        u32::from(sh_at.is_some()),
+                        0,
+                    ],
+                );
+            } else {
+                let table = environments
+                    .iter()
+                    .position(|environment| environment.light == index);
+                // Unconvolved radiance sits at `place * cells * 2`; diffuse irradiance sits at `+ cells`.
+                let rad_at = table.map_or(0, |place| place as u64 * cells * 2);
+                let at = table.map_or(0, |place| place as u64 * cells * 2 + cells);
+                push_whole(
+                    &mut scene,
+                    &[
+                        light.kind as u32,
+                        at as u32,
+                        u32::from(table.is_some()),
+                        rad_at as u32,
+                    ],
+                );
+            }
         }
         if seen.lights.is_empty() {
             scene.resize(scene.len() + 48, 0);

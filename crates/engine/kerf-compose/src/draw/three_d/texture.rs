@@ -2,9 +2,9 @@
 //!
 //! A picture in a glTF file is a PNG or a JPEG (or a WebP, by an extension), in the file's bytes
 //! or beside it. libav decodes it from its bytes, with no container to open. It is kept as it
-//! was written, eight bits a channel, with each smaller size of it made once by halving in linear
-//! light, so that a part far from the camera reads a size near its own and does not shimmer as
-//! it moves. Its alpha is not kept: a mesh in a guide has no holes.
+//! was written, eight bits a channel (sRGB RGB + linear alpha), with each smaller size of it made
+//! once by halving in linear light, so that a part far from the camera reads a size near its own
+//! and does not shimmer as it moves.
 
 use ffmpeg_next as ffmpeg;
 
@@ -64,33 +64,69 @@ pub(super) fn wrap_bits(wrap: [Wrap; 2]) -> u32 {
 struct Level {
     width: usize,
     height: usize,
-    /// Red, green, and blue, encoded as the file had them.
-    px: Vec<[u8; 3]>,
+    /// Red, green, blue (sRGB u8 as the file had them), and linear alpha (u8).
+    px: Vec<[u8; 4]>,
 }
 
 impl Level {
     fn linear(&self, x: usize, y: usize) -> [f32; 3] {
         let table = kerf_draw::color::decode_table();
-        self.px[y * self.width + x].map(|channel| table[channel as usize])
+        let p = self.px[y * self.width + x];
+        [
+            table[p[0] as usize],
+            table[p[1] as usize],
+            table[p[2] as usize],
+        ]
     }
 
     /// Half the size, each texel the mean of the four it covers, in linear light.
+    ///
+    /// Fully opaque 2×2 quads (`a == 255`) execute exact unweighted linear RGB averaging (bit-
+    /// identical to RGB-only mipmaps); partially transparent quads use linear-alpha premultiplied
+    /// averaging so transparent neighbors do not bleed dark fringes into cut-out silhouettes.
     fn halved(&self) -> Self {
         let (width, height) = ((self.width / 2).max(1), (self.height / 2).max(1));
         let mut px = Vec::with_capacity(width * height);
         for y in 0..height {
             for x in 0..width {
-                let mut sum = [0.0f32; 3];
-                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                    let texel = self.linear(
+                let coords = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| {
+                    (
                         (x * 2 + dx).min(self.width - 1),
                         (y * 2 + dy).min(self.height - 1),
-                    );
-                    for (sum, channel) in sum.iter_mut().zip(texel) {
-                        *sum += channel * 0.25;
+                    )
+                });
+                let alphas = coords.map(|(cx, cy)| self.px[cy * self.width + cx][3]);
+                if alphas == [255, 255, 255, 255] {
+                    let mut sum = [0.0f32; 3];
+                    for (cx, cy) in coords {
+                        let texel = self.linear(cx, cy);
+                        for (sum, channel) in sum.iter_mut().zip(texel) {
+                            *sum += channel * 0.25;
+                        }
                     }
+                    let [r, g, b] = sum.map(kerf_draw::color::encode);
+                    px.push([r, g, b, 255]);
+                } else {
+                    let mut premul = [0.0f32; 3];
+                    let mut plain = [0.0f32; 3];
+                    let mut sum_a = 0.0f32;
+                    for ((cx, cy), a_u8) in coords.into_iter().zip(alphas) {
+                        let texel = self.linear(cx, cy);
+                        let a = f32::from(a_u8) * (1.0 / 255.0);
+                        sum_a += a * 0.25;
+                        for c in 0..3 {
+                            premul[c] += texel[c] * a * 0.25;
+                            plain[c] += texel[c] * 0.25;
+                        }
+                    }
+                    let rgb = if sum_a > 1e-6 {
+                        premul.map(|v| kerf_draw::color::encode(v / sum_a))
+                    } else {
+                        plain.map(kerf_draw::color::encode)
+                    };
+                    let a_out = (sum_a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    px.push([rgb[0], rgb[1], rgb[2], a_out]);
                 }
-                px.push(sum.map(kerf_draw::color::encode));
             }
         }
         Self { width, height, px }
@@ -135,12 +171,7 @@ impl Texture {
         let mut level = Level {
             width,
             height,
-            px: rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|texel| [texel[0], texel[1], texel[2]])
-                .collect(),
+            px: rgba.as_chunks::<4>().0.to_vec(),
         };
         while level.width > WIDEST || level.height > WIDEST {
             level = level.halved();
@@ -162,8 +193,8 @@ impl Texture {
     }
 
     /// Append this texture's mipmap pyramid descriptors (`[rel_texel_off, w, h, max_level]`)
-    /// into `meta` and packed RGB8 texels (`r | (g << 8) | (b << 16)`) into `texels`, returning
-    /// the entry index of mip level 0.
+    /// into `meta` and packed RGBA8 texels (`r | (g << 8) | (b << 16) | (a << 24)`) into
+    /// `texels`, returning the entry index of mip level 0.
     pub(super) fn append_packed(&self, meta: &mut Vec<u32>, texels: &mut Vec<u32>) -> u32 {
         let first_level = (meta.len() / 4) as u32;
         let max_level = self.levels.len().saturating_sub(1) as u32;
@@ -171,8 +202,13 @@ impl Texture {
             let rel_off = texels.len() as u32;
             meta.extend_from_slice(&[rel_off, level.width as u32, level.height as u32, max_level]);
             texels.reserve(level.px.len());
-            for &[r, g, b] in &level.px {
-                texels.push(u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16));
+            for &[r, g, b, a] in &level.px {
+                texels.push(
+                    u32::from(r)
+                        | (u32::from(g) << 8)
+                        | (u32::from(b) << 16)
+                        | (u32::from(a) << 24),
+                );
             }
         }
         first_level
@@ -247,4 +283,64 @@ fn decoded(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
         rgba.extend_from_slice(&data[row * stride..row * stride + width * 4]);
     }
     Ok((width, height, rgba))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alpha_is_preserved_in_packed_atlas_and_halved_without_dark_bleed() {
+        // 2×2 RGBA texture: two fully opaque red texels + two fully transparent black texels.
+        // Premultiplied linear averaging must keep mip 1 pure red with 50% alpha (`~128`),
+        // not dark maroon from averaging transparent black into RGB!
+        let rgba: Vec<u8> = vec![
+            255, 0, 0, 255, // (0, 0) opaque red
+            255, 0, 0, 255, // (1, 0) opaque red
+            0, 0, 0, 0, // (0, 1) transparent black
+            0, 0, 0, 0, // (1, 1) transparent black
+        ];
+        let tex = Texture::of(2, 2, &rgba);
+        assert_eq!(tex.levels.len(), 2);
+        let mut meta = Vec::new();
+        let mut texels = Vec::new();
+        let first = tex.append_packed(&mut meta, &mut texels);
+        assert_eq!(first, 0);
+        // 4 base texels + 1 mip-1 texel = 5 u32 words (zero extra bytes over RGB8).
+        assert_eq!(texels.len(), 5);
+        // Base texels carry exact alpha in top byte.
+        assert_eq!(texels[0] >> 24, 255);
+        assert_eq!(texels[2] >> 24, 0);
+        // Mip 1 texel has half alpha (~128) and retains bright red (>250), zero dark fringe!
+        let mip1 = texels[4];
+        let (r1, g1, b1, a1) = (
+            (mip1 & 255) as u8,
+            ((mip1 >> 8) & 255) as u8,
+            ((mip1 >> 16) & 255) as u8,
+            (mip1 >> 24) as u8,
+        );
+        assert!(r1 >= 254 && g1 == 0 && b1 == 0, "mip1 RGB=({r1},{g1},{b1})");
+        assert!(a1.abs_diff(128) <= 1, "mip1 alpha={a1}");
+
+        // Opaque (a == 255) texture produces exact bit-identical RGB8 mip average with a=255.
+        let opaque: Vec<u8> = vec![
+            200, 100, 50, 255, 40, 220, 10, 255, 100, 60, 180, 255, 255, 0, 120, 255,
+        ];
+        let tex_op = Texture::of(2, 2, &opaque);
+        let mut m2 = Vec::new();
+        let mut t2 = Vec::new();
+        tex_op.append_packed(&mut m2, &mut t2);
+        let table = kerf_draw::color::decode_table();
+        let expected_rgb = [0, 1, 2].map(|c| {
+            let avg = (0..4)
+                .map(|i| table[opaque[i * 4 + c] as usize] * 0.25)
+                .sum::<f32>();
+            kerf_draw::color::encode(avg)
+        });
+        let expected_word = u32::from(expected_rgb[0])
+            | (u32::from(expected_rgb[1]) << 8)
+            | (u32::from(expected_rgb[2]) << 16)
+            | (255u32 << 24);
+        assert_eq!(t2[4], expected_word);
+    }
 }

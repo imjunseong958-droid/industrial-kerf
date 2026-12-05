@@ -58,6 +58,9 @@ impl GizmoPose {
         out.props
             .insert("rotate_y".into(), json!(self.rotate_y).into());
         out.props.insert("scale".into(), json!(self.scale).into());
+        // Evaluate explicit static probe/drag poses directly without residual `rotate_x`/`rotation`
+        // keyframes triggering geodesic screw interpolation.
+        out.props.insert("geodesic".into(), json!(false).into());
         out
     }
 }
@@ -112,9 +115,27 @@ pub fn gizmo_for_clip(
         return None;
     }
     let clip_time = (position - clip.timeline_start).clamp(0.0, clip.duration.max(0.0));
-    let pose = override_pose.unwrap_or_else(|| GizmoPose::from_clip(clip, clip_time));
-    let probe_clip = pose.applied_to(clip);
-    let (center, _, camera, canvas) = overlay::world_frame_of(timeline, &probe_clip, position)?;
+    let canvas_hint = overlay::canvas_of(timeline);
+    let active_geodesic = overlay::geodesic_mesh_pose(clip, canvas_hint, clip_time);
+    let pose = override_pose.unwrap_or_else(|| match active_geodesic {
+        Some(se3) => {
+            let (_, rotate_y, _) = se3.rot.to_euler_yxz_deg();
+            GizmoPose {
+                x: se3.trans[0] / canvas_hint.0.max(1e-9),
+                y: se3.trans[1] / canvas_hint.1.max(1e-9),
+                z: se3.trans[2] / canvas_hint.1.max(1e-9),
+                rotate_y,
+                scale: overlay::property_at(&clip.props, "scale", clip_time, 1.0),
+            }
+        }
+        None => GizmoPose::from_clip(clip, clip_time),
+    });
+    let (center, _, camera, canvas) = if override_pose.is_none() {
+        overlay::world_frame_of(timeline, clip, position)?
+    } else {
+        let probe_clip = pose.applied_to(clip);
+        overlay::world_frame_of(timeline, &probe_clip, position)?
+    };
     let origin_px = camera.on_screen(center)?;
     let origin = to_share(origin_px, canvas);
 
@@ -163,44 +184,44 @@ pub fn gizmo_for_clip(
         }
     };
 
-    let raw_tip_x = project_probe(
-        timeline,
-        clip,
-        position,
-        GizmoPose {
-            x: pose.x + step_x,
-            ..pose
-        },
-    )
-    .map(|(p, _)| p)
-    .unwrap_or((origin.0 + 0.08, origin.1));
+    let probe_tip = |dx: f64, dy: f64, dz: f64, fallback: Pt| -> Pt {
+        if active_geodesic.is_some() && override_pose.is_none() {
+            let local_delta = [dx * canvas.0, dy * canvas.1, dz * canvas.1];
+            let world_delta = overlay::carried_vec_of(timeline, clip, position, local_delta);
+            let shifted = [
+                center[0] + world_delta[0],
+                center[1] + world_delta[1],
+                center[2] + world_delta[2],
+            ];
+            camera
+                .on_screen(shifted)
+                .map(|p| to_share(p, canvas))
+                .unwrap_or(fallback)
+        } else {
+            project_probe(
+                timeline,
+                clip,
+                position,
+                GizmoPose {
+                    x: pose.x + dx,
+                    y: pose.y + dy,
+                    z: pose.z + dz,
+                    ..pose
+                },
+            )
+            .map(|(p, _)| p)
+            .unwrap_or(fallback)
+        }
+    };
+
+    let raw_tip_x = probe_tip(step_x, 0.0, 0.0, (origin.0 + 0.08, origin.1));
     let (tip_x, step_x) = normalize_arm(raw_tip_x, step_x, (1.0, 0.0));
 
     // Visual +Y green arrow points UP on screen (`y - step_y` in Kerf's +Y-down coordinates).
-    let raw_tip_y = project_probe(
-        timeline,
-        clip,
-        position,
-        GizmoPose {
-            y: pose.y - step_y,
-            ..pose
-        },
-    )
-    .map(|(p, _)| p)
-    .unwrap_or((origin.0, origin.1 - 0.12));
+    let raw_tip_y = probe_tip(0.0, -step_y, 0.0, (origin.0, origin.1 - 0.12));
     let (tip_y, step_y) = normalize_arm(raw_tip_y, step_y, (0.0, -1.0));
 
-    let raw_tip_z = project_probe(
-        timeline,
-        clip,
-        position,
-        GizmoPose {
-            z: pose.z + step_z,
-            ..pose
-        },
-    )
-    .map(|(p, _)| p)
-    .unwrap_or((origin.0 - 0.04, origin.1 + 0.04));
+    let raw_tip_z = probe_tip(0.0, 0.0, step_z, (origin.0 - 0.04, origin.1 + 0.04));
     let (tip_z, step_z) = normalize_arm(raw_tip_z, step_z, (-0.707, 0.707));
 
     // Projected horizontal 3D yaw ring in world XZ around `center` at radius `0.78 * world_arm`.

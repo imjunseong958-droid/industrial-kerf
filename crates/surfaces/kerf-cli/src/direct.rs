@@ -1,5 +1,5 @@
-//! Direct, zero-daemon project commands on the `kerf` CLI: `frame`, `render`, `check`,
-//! `loudness`, `qc`, and `catalog`.
+//! Direct, zero-daemon project commands on the `kerf` CLI: `frame`, `render`, `bundle`,
+//! `check`, `loudness`, `qc`, `world`, and `catalog`.
 //!
 //! Each command works on either a `.kerf` file directly or a project folder containing
 //! `project.kerf` (defaulting to `--dir`, `KERF_PROJECT_DIR`, or the current directory) without
@@ -8,7 +8,8 @@
 use anyhow::{anyhow, bail, Result};
 use kerf_engine::render::still::{
     load_project_document, load_project_document_with_catalog, parse_pass,
-    render_frame_png_with_catalog, FrameOptions,
+    render_frame_png_with_catalog, write_multipass_bundle_with_catalog, FrameOptions,
+    MultipassBundleSpec,
 };
 use kerf_engine::CancellationToken;
 use kerf_model::{Catalog, Domain, FxDef, FxKind, ParamDef, ParamType};
@@ -82,6 +83,48 @@ pub(crate) struct RenderArgs {
 }
 
 #[derive(Debug, clap::Args)]
+pub(crate) struct BundleArgs {
+    /// `.kerf` document or project directory (defaults to `--dir` or `.`).
+    pub(crate) project: Option<PathBuf>,
+    /// Output lossless `.kpb` Kerf Pass Bundle path.
+    #[arg(long)]
+    pub(crate) out: PathBuf,
+    /// Sequence id to render; the first sequence when omitted.
+    #[arg(long)]
+    pub(crate) sequence: Option<String>,
+    /// Output dimensions `<W>x<H>` (defaults to sequence size).
+    #[arg(long, value_name = "WxH")]
+    pub(crate) size: Option<String>,
+    /// Frame rate for multi-frame bundle sampling (defaults to sequence rate).
+    #[arg(long, value_name = "N")]
+    pub(crate) fps: Option<u32>,
+    /// Number of frames to pack starting at `0f` (defaults to sequence duration at `--fps`).
+    #[arg(long, value_name = "N")]
+    pub(crate) frames: Option<usize>,
+    /// Sequence timestamp for a 1-frame still bundle (e.g. `0f`, `1.5s`, or anchor).
+    #[arg(long, value_name = "TIME")]
+    pub(crate) at: Option<String>,
+    /// Pack a 1-frame still bundle (at `--at`, or `0f` when omitted).
+    #[arg(long)]
+    pub(crate) still: bool,
+    /// Comma-separated G-buffer passes to pack (default: `clay,depth,normals,ids,motion`).
+    #[arg(long, value_name = "csv")]
+    pub(crate) passes: Option<String>,
+    /// Pack a clean `"bg"` pass when 2D/media or `bg_shell` layers exist alongside 3D clips (default: true; pass `--include-bg=false` to disable).
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        default_value_t = true,
+        require_equals = true,
+    )]
+    pub(crate) include_bg: bool,
+    /// Run zero-model PGL(3) clean-plate reconstruction + harmonic PDE fill on `"bg"` and pack foreground erasure `"mask"`.
+    #[arg(long)]
+    pub(crate) clean_plate: bool,
+}
+
+#[derive(Debug, clap::Args)]
 pub(crate) struct CatalogArgs {
     /// Exact catalog id (e.g. `color.lumetri`, `particles`, `neon-wipe`) or search keyword.
     pub(crate) query: Option<String>,
@@ -137,13 +180,27 @@ pub(crate) struct WorldArgs {
 
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum WorldAction {
-    /// Bake a multi-frame projective UV atlas, harmonic K-handle cage, and SH light probe from a JSON spec.
+    /// Bake a multi-frame projective UV atlas, harmonic K-handle cage, and SH light probe from a single (`WorldBakeSpec`) or multi-object batch (`WorldBakeBatchSpec`) JSON spec.
     Bake {
-        /// Path to a `WorldBakeSpec` JSON file (or `-` to read from stdin).
+        /// Path to a `WorldBakeSpec` or `WorldBakeBatchSpec` JSON file (or `-` to read from stdin).
         spec: PathBuf,
-        /// Optional output raw RGB atlas path (overrides `out_atlas_rgb_path` in the spec).
+        /// Optional output raw RGB atlas path (single-object specs only; overrides `out_atlas_rgb_path`).
         #[arg(long)]
         out_atlas: Option<PathBuf>,
+    },
+    /// Track moving-camera SE(3)/SO(3) poses (with automatic cut splitting and cross-shot Sim(3) relocalization) from a standalone video file.
+    Track {
+        /// Path to a local video file (e.g. `.mp4`, `.mov`).
+        video: PathBuf,
+        /// Disable automatic scene-cut splitting and track the video as a single shot.
+        #[arg(long)]
+        no_split_cuts: bool,
+        /// Maximum number of frames to sample per solve.
+        #[arg(long, value_name = "N")]
+        max_frames: Option<usize>,
+        /// Fixed vertical field of view in degrees (auto-estimated when omitted).
+        #[arg(long, value_name = "DEG")]
+        fov: Option<f64>,
     },
     /// Print the compact `< 4 KB` Sovereign 4D World Matrix Sheet for a saved `world.json` or world directory.
     Sheet {
@@ -266,6 +323,122 @@ pub(crate) fn run_render(args: &RenderArgs, requested_dir: Option<&Path>) -> Res
             "seconds": (started.elapsed().as_secs_f64() * 100.0).round() / 100.0,
         }))?
     );
+    Ok(())
+}
+
+fn parse_size(raw: &str) -> Result<(u32, u32)> {
+    let trimmed = raw.trim();
+    let Some((w_s, h_s)) = trimmed.split_once('x').or_else(|| trimmed.split_once('X')) else {
+        bail!("invalid --size `{raw}`: expected <W>x<H>, e.g. 640x360");
+    };
+    let w: u32 = w_s
+        .trim()
+        .parse()
+        .map_err(|_| anyhow!("invalid width in --size `{raw}`"))?;
+    let h: u32 = h_s
+        .trim()
+        .parse()
+        .map_err(|_| anyhow!("invalid height in --size `{raw}`"))?;
+    if w == 0 || h == 0 {
+        bail!("--size dimensions must be positive, got `{raw}`");
+    }
+    Ok((w, h))
+}
+
+pub(crate) fn run_bundle(args: &BundleArgs, requested_dir: Option<&Path>) -> Result<()> {
+    let path = resolve_document(args.project.as_deref(), requested_dir)?;
+    let (project, catalog, _) = load_project_document_with_catalog(&path)?;
+    let seq = match args.sequence.as_deref() {
+        Some(id) => project
+            .sequence(id)
+            .ok_or_else(|| anyhow!("sequence `{id}` not found"))?,
+        None => project
+            .sequences
+            .first()
+            .ok_or_else(|| anyhow!("project has no sequences"))?,
+    };
+    let size = match args.size.as_deref() {
+        Some(raw) => parse_size(raw)?,
+        None => (seq.width, seq.height),
+    };
+    let fps = match args.fps {
+        Some(0) => bail!("--fps must be >= 1"),
+        Some(n) => n,
+        None => (seq.rate.fps().round() as u32).max(1),
+    };
+    let frame_count = match args.frames {
+        Some(0) => bail!("--frames must be >= 1"),
+        Some(n) => n,
+        None => ((seq.duration().seconds() * f64::from(fps)).round() as usize).max(1),
+    };
+    let still_at = match (args.at.as_deref(), args.still) {
+        (Some(tok), _) => {
+            let t = match kerf_lang::sequence_position(&project, seq, tok) {
+                Ok(pos) => pos,
+                Err(_) => {
+                    let frame_idx = kerf_engine::render::still::parse_at_token(tok, seq.rate)?;
+                    seq.rate.time_of(frame_idx)
+                }
+            };
+            Some(t)
+        }
+        (None, true) => Some(kerf_model::Time::ZERO),
+        (None, false) => None,
+    };
+    let raw_passes = args
+        .passes
+        .as_deref()
+        .unwrap_or("clay,depth,normals,ids,motion");
+    let mut pass_specs: Vec<(&'static str, kerf_model::Pass)> = Vec::new();
+    for tok in raw_passes
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let pass = parse_pass(tok)?;
+        pass_specs.push((pass.name(), pass));
+    }
+    if pass_specs.is_empty() {
+        bail!("--passes cannot be empty");
+    }
+    if let Some(parent) = args.out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let report = write_multipass_bundle_with_catalog(
+        &project,
+        &catalog,
+        &MultipassBundleSpec {
+            sequence: Some(seq.id.as_str()),
+            passes: &pass_specs,
+            size,
+            fps,
+            frame_count,
+            still_at,
+            include_clean_bg: args.include_bg,
+            clean_plate: args.clean_plate,
+        },
+        &args.out,
+    )?;
+    let mut payload = json!({
+        "out": args.out,
+        "sequence": seq.id.as_str(),
+        "width": report.width,
+        "height": report.height,
+        "frames": report.frames,
+        "fps": report.fps,
+        "passes": report.passes,
+        "bytes": report.bytes,
+        "elapsed_ms": report.elapsed_ms,
+    });
+    if let Some(gr) = report.clean_plate_ghost_reduction {
+        payload["clean_plate_ghost_reduction"] = json!(gr);
+    }
+    if let Some(ip) = report.clean_plate_inpainted_fraction {
+        payload["clean_plate_inpainted_fraction"] = json!(ip);
+    }
+    println!("{}", serde_json::to_string(&payload)?);
     Ok(())
 }
 
@@ -727,8 +900,30 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
                     .unwrap_or_else(|| PathBuf::from("."));
                 (raw, base)
             };
+            let doc: Value = serde_json::from_str(&raw)
+                .map_err(|e| anyhow!("parsing WorldBakeSpec JSON: {e}"))?;
+            if doc
+                .as_object()
+                .and_then(|obj| obj.get("objects"))
+                .is_some_and(Value::is_array)
+            {
+                if out_atlas.is_some() {
+                    bail!(
+                        "`--out-atlas` is only supported for single-object WorldBakeSpec; set `out_atlas_rgb_path` per object in a batch spec"
+                    );
+                }
+                let batch: kerf_engine::analysis::world_atlas::WorldBakeBatchSpec =
+                    serde_json::from_value(doc)
+                        .map_err(|e| anyhow!("parsing WorldBakeBatchSpec JSON: {e}"))?;
+                let report = kerf_engine::analysis::world_atlas::run_world_bake_batch_spec(
+                    &batch, &base_dir,
+                )
+                .map_err(|e| anyhow!("{e}"))?;
+                println!("{}", serde_json::to_string(&report)?);
+                return Ok(());
+            }
             let mut parsed: kerf_engine::analysis::world_atlas::WorldBakeSpec =
-                serde_json::from_str(&raw)
+                serde_json::from_value(doc)
                     .map_err(|e| anyhow!("parsing WorldBakeSpec JSON: {e}"))?;
             if let Some(out) = out_atlas {
                 let candidate = if out.is_absolute() {
@@ -745,6 +940,39 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
                 kerf_engine::analysis::world_atlas::run_world_bake_spec(&parsed, &base_dir)
                     .map_err(|e| anyhow!("{e}"))?;
             println!("{}", serde_json::to_string(&report)?);
+            Ok(())
+        }
+        WorldAction::Track {
+            video,
+            no_split_cuts,
+            max_frames,
+            fov,
+        } => {
+            if let Some(deg) = fov
+                && (!deg.is_finite() || !(1.0..=170.0).contains(deg))
+            {
+                bail!("--fov must be between 1 and 170 degrees, got {deg}");
+            }
+            let resolved = if video.is_absolute() {
+                video.clone()
+            } else if let Some(dir) = requested_dir {
+                let under_dir = dir.join(video);
+                if under_dir.is_file() || !video.is_file() {
+                    under_dir
+                } else {
+                    video.clone()
+                }
+            } else {
+                video.clone()
+            };
+            let result = kerf_engine::analysis::camera_track::track_video_file_cameras(
+                &resolved,
+                !*no_split_cuts,
+                *max_frames,
+                *fov,
+            )
+            .map_err(|e| anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string(&result)?);
             Ok(())
         }
         WorldAction::Sheet { world } => {

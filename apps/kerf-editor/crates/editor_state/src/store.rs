@@ -479,11 +479,15 @@ pub struct Fit3dState {
 pub struct TrackCameraState {
     pub running: bool,
     pub camera_clip: Option<String>,
+    /// All emitted shot camera clip ids in chronological order.
+    pub camera_clips: Vec<String>,
     pub regime: Option<String>,
     pub fov_deg: Option<f64>,
     pub keyframes: Option<usize>,
     pub mean_reproj_px: Option<f64>,
     pub shots: Option<usize>,
+    /// Distinct visual-location `shot_group` count across emitted shots.
+    pub shot_groups: Option<usize>,
     pub message: Option<String>,
 }
 
@@ -1196,8 +1200,15 @@ impl EditorState {
             Event::TrackCamera(tc) => {
                 use kerf_bridge::event::TrackCameraStatus;
                 self.track_camera.running = tc.status == TrackCameraStatus::Running;
-                if tc.camera_clip.is_some() {
-                    self.track_camera.camera_clip = tc.camera_clip.clone();
+                if !tc.camera_clips.is_empty() {
+                    self.track_camera.camera_clips = tc.camera_clips.clone();
+                    self.track_camera.camera_clip = tc
+                        .camera_clip
+                        .clone()
+                        .or_else(|| tc.camera_clips.first().cloned());
+                } else if let Some(ref clip) = tc.camera_clip {
+                    self.track_camera.camera_clip = Some(clip.clone());
+                    self.track_camera.camera_clips = vec![clip.clone()];
                 }
                 if tc.regime.is_some() {
                     self.track_camera.regime = tc.regime.clone();
@@ -1211,17 +1222,37 @@ impl EditorState {
                 if tc.mean_reproj_px.is_some() {
                     self.track_camera.mean_reproj_px = tc.mean_reproj_px;
                 }
-                if tc.shots.is_some() {
+                if tc.status == TrackCameraStatus::Ready {
                     self.track_camera.shots = tc.shots;
+                    self.track_camera.shot_groups = tc.shot_groups;
+                } else {
+                    if tc.shots.is_some() {
+                        self.track_camera.shots = tc.shots;
+                    }
+                    if tc.shot_groups.is_some() {
+                        self.track_camera.shot_groups = tc.shot_groups;
+                    }
                 }
                 self.track_camera.message = tc.message.clone();
                 match tc.status {
                     TrackCameraStatus::Ready => {
-                        let id = tc.camera_clip.as_deref().unwrap_or("cam1");
+                        let id = tc
+                            .camera_clip
+                            .as_deref()
+                            .or_else(|| tc.camera_clips.first().map(String::as_str))
+                            .unwrap_or("cam1");
                         let regime = tc.regime.as_deref().unwrap_or("tracked");
-                        let target = match tc.shots {
-                            Some(n) if n > 1 => format!("{n} camera shots"),
-                            _ => format!("camera {id}"),
+                        let shot_count = tc.shots.unwrap_or(tc.camera_clips.len());
+                        let target = if shot_count > 1 {
+                            match tc.shot_groups {
+                                Some(1) => format!("{shot_count} camera shots · 1 group"),
+                                Some(groups) if groups > 1 => {
+                                    format!("{shot_count} camera shots · {groups} groups")
+                                }
+                                _ => format!("{shot_count} camera shots"),
+                            }
+                        } else {
+                            format!("camera {id}")
                         };
                         let said = match tc.mean_reproj_px {
                             Some(px) => format!("Tracked {target} ({regime} · {px:.2} px)"),

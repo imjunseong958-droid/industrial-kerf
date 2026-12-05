@@ -717,12 +717,25 @@ impl Session {
             }
             if let Event::TrackCamera(tc) = &*event
                 && tc.status == kerf_bridge::event::TrackCameraStatus::Ready
-                && let Some(cam_clip) = tc.camera_clip.as_deref()
-                && self.timeline().clip(cam_clip).is_some()
             {
-                self.selection = vec![cam_clip.to_owned()];
-                self.chosen_mask = None;
-                changed = true;
+                let timeline = self.timeline();
+                let mut selected: Vec<String> = tc
+                    .camera_clips
+                    .iter()
+                    .filter(|id| timeline.clip(id).is_some())
+                    .cloned()
+                    .collect();
+                if selected.is_empty()
+                    && let Some(cam_clip) = tc.camera_clip.as_deref()
+                    && timeline.clip(cam_clip).is_some()
+                {
+                    selected.push(cam_clip.to_owned());
+                }
+                if !selected.is_empty() {
+                    self.selection = selected;
+                    self.chosen_mask = None;
+                    changed = true;
+                }
             }
             match &change {
                 Change::Snapshot => {

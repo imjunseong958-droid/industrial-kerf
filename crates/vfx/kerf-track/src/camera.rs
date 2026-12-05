@@ -21,6 +21,7 @@
 )]
 
 mod adjust;
+pub mod align;
 pub mod cuts;
 mod follow;
 mod gric;
@@ -33,11 +34,17 @@ mod tests;
 mod views;
 
 pub use adjust::{adjust_with_loss, se3_left_update, so3_left_jacobian, RobustLoss};
+pub use align::{
+    align_correspondences_sim3_ransac, align_shot_to_reference_sim3, align_shots_by_frames,
+    apply_sim3_to_shot, Frame, ShotAlignment,
+};
 pub use cuts::{compare_frames, segment_frames, PairMetrics, ShotSegment, ShotSegmentation};
 pub use gric::{solve_with, CameraRegime, RegimeSolve, SolveOptions};
 
+use kerf_geom::lie::{Quat, Se3};
+use kerf_geom::place::Lens;
 use math::{transposed, Matrix};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BinaryHeap};
 
 use follow::Followed;
 
@@ -174,15 +181,24 @@ fn fov_of_focal(height: f64, focal: f64) -> f64 {
     (2.0 * (height / 2.0 / focal).atan()).to_degrees()
 }
 
-/// A camera's pan, tilt, and roll in degrees, as the compositor turns one: `turn`'s rows are its
-/// right, its down, and its forward, in the world.
+/// A camera's pan, tilt, and roll in degrees, as the compositor turns one: `turn` is world-to-camera
+/// ($R_{cw}$), so its rows `[turn[0], turn[1], turn[2]]` are the columns `(right, down, forward)` of
+/// the world-from-camera basis $R_{wc} = R_{cw}^T$. Delegates to [`Quat::from_basis`] and
+/// [`Quat::to_euler_yxz_deg`] so nadir/zenith gimbal lock (`tilt = ±90°`) stays exact.
 fn angles_of(turn: &Matrix) -> [f64; 3] {
-    let forward = turn[2];
-    [
-        forward[0].atan2(forward[2]).to_degrees(),
-        (-forward[1]).clamp(-1.0, 1.0).asin().to_degrees(),
-        turn[0][1].atan2(turn[1][1]).to_degrees(),
-    ]
+    let (tilt, pan, roll) = Quat::from_basis(turn[0], turn[1], turn[2]).to_euler_yxz_deg();
+    [pan, tilt, roll]
+}
+
+/// Convert a [`SolvedCamera`] into a [`Lens`] in Kerf's document coordinates.
+pub(super) fn camera_to_lens(camera: &SolvedCamera) -> Lens {
+    Lens {
+        at: [camera.x, camera.y, camera.z],
+        tilt: camera.tilt,
+        pan: camera.pan,
+        roll: camera.roll,
+        fov: camera.fov,
+    }
 }
 
 /// `angle` by whole turns to wherever is nearest `near`.
@@ -360,6 +376,152 @@ impl SolvedShot {
         (0..count).filter(|index| keep[*index]).collect()
     }
 
+    /// Decimate camera keyframes down to at most `max_frames` using exact left-invariant $SE(3)$
+    /// geodesic chord error ([`Se3::interpolate`]) in isotropic frame-height coordinates
+    /// `(aspect, 1.0)`.
+    ///
+    /// Unlike [`Self::simplified`], which linearly interpolates Euler angles and projects solved 3D
+    /// points, this evaluates translation chord error (in frame heights, converted to visual ray
+    /// angle on `z = 0`), bi-invariant $SO(3)$ geodesic rotation error (in degrees), and vertical
+    /// FOV error (in degrees), avoiding gimbal-lock drift and working even when `points` is empty.
+    pub fn simplified_geodesic(&self, max_frames: usize, aspect: f64) -> Self {
+        if max_frames == 0 {
+            return Self {
+                cameras: Vec::new(),
+                ..self.clone()
+            };
+        }
+        let count = self.cameras.len();
+        if count <= max_frames {
+            return self.clone();
+        }
+        if max_frames == 1 {
+            return Self {
+                cameras: vec![self.cameras[0]],
+                ..self.clone()
+            };
+        }
+
+        let aspect = if aspect.is_finite() && aspect > 1e-9 {
+            aspect
+        } else {
+            (self.width / self.height.max(1e-9)).max(1e-9)
+        };
+        let rest_dist = focal_of_fov(1.0, REST_FOV);
+        let poses: Vec<Se3> = self
+            .cameras
+            .iter()
+            .map(|cam| Se3::from_lens(&camera_to_lens(cam), (aspect, 1.0)))
+            .collect();
+
+        #[derive(Clone, Copy)]
+        struct GeodesicSpan {
+            error: f64,
+            split: usize,
+            low: usize,
+            high: usize,
+        }
+
+        impl PartialEq for GeodesicSpan {
+            fn eq(&self, other: &Self) -> bool {
+                self.error.to_bits() == other.error.to_bits()
+                    && self.split == other.split
+                    && self.low == other.low
+                    && self.high == other.high
+            }
+        }
+        impl Eq for GeodesicSpan {}
+        impl PartialOrd for GeodesicSpan {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for GeodesicSpan {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                self.error
+                    .total_cmp(&other.error)
+                    .then_with(|| other.low.cmp(&self.low))
+                    .then_with(|| other.split.cmp(&self.split))
+                    .then_with(|| other.high.cmp(&self.high))
+            }
+        }
+
+        let worst_in_span = |low: usize, high: usize| -> Option<GeodesicSpan> {
+            if high <= low + 1 {
+                return None;
+            }
+            let a = &self.cameras[low];
+            let b = &self.cameras[high];
+            let frame_span = b.frame.saturating_sub(a.frame);
+            let mut best_err = -1.0f64;
+            let mut best_idx = low + 1;
+            for index in (low + 1)..high {
+                let cam = &self.cameras[index];
+                let t = if frame_span > 0 {
+                    cam.frame.saturating_sub(a.frame) as f64 / frame_span as f64
+                } else {
+                    (index - low) as f64 / (high - low) as f64
+                };
+                let interp = poses[low].interpolate(&poses[high], t);
+                let interp_fov = a.fov + (b.fov - a.fov) * t;
+                let trans_err_fh = math::length(math::minus(poses[index].trans, interp.trans));
+                let trans_err_deg = (trans_err_fh / rest_dist).to_degrees();
+                let ang_err_deg =
+                    math::length((poses[index].rot.inverse() * interp.rot).log()).to_degrees();
+                let fov_err_deg = 0.5 * (cam.fov - interp_fov).abs();
+                let err = trans_err_deg + ang_err_deg + fov_err_deg;
+                if err > best_err {
+                    best_err = err;
+                    best_idx = index;
+                }
+            }
+            Some(GeodesicSpan {
+                error: best_err,
+                split: best_idx,
+                low,
+                high,
+            })
+        };
+
+        let mut keep = vec![false; count];
+        keep[0] = true;
+        keep[count - 1] = true;
+        let mut kept = 2usize;
+
+        let mut heap = BinaryHeap::new();
+        if let Some(span) = worst_in_span(0, count - 1) {
+            heap.push(span);
+        }
+
+        while kept < max_frames {
+            let Some(span) = heap.pop() else {
+                break;
+            };
+            if span.error <= 1e-12 {
+                break;
+            }
+            keep[span.split] = true;
+            kept += 1;
+            if let Some(left) = worst_in_span(span.low, span.split) {
+                heap.push(left);
+            }
+            if let Some(right) = worst_in_span(span.split, span.high) {
+                heap.push(right);
+            }
+        }
+
+        let cameras = self
+            .cameras
+            .iter()
+            .enumerate()
+            .filter_map(|(i, cam)| keep[i].then_some(*cam))
+            .collect();
+        Self {
+            cameras,
+            ..self.clone()
+        }
+    }
+
     /// Up to `most` of the points it found, the longest seen of them in each part of the frame they
     /// show in first, for choosing one to pin something to.
     pub fn spread_points(&self, most: usize) -> Vec<SolvedPoint> {
@@ -381,15 +543,8 @@ impl SolvedShot {
 }
 
 /// How `gen=camera@1` turns: about y by `pan`, about x by `tilt`, and about its own line by `roll`.
-/// The rows are its right, its down, and its forward.
+/// Returns $R_{cw} = R_{wc}^T$, whose rows `[right, down, forward]` equal the basis columns of
+/// [`Quat::from_euler_yxz_deg`].
 fn turn_of(camera: &SolvedCamera) -> Matrix {
-    let (sp, cp) = camera.tilt.to_radians().sin_cos();
-    let (sy, cy) = camera.pan.to_radians().sin_cos();
-    let (sr, cr) = camera.roll.to_radians().sin_cos();
-    let level_right = [cy, 0.0, -sy];
-    let level_down = [sy * sp, cp, cy * sp];
-    let forward = [sy * cp, -sp, cy * cp];
-    let right = math::add(math::times(level_right, cr), math::times(level_down, sr));
-    let down = math::add(math::times(level_down, cr), math::times(level_right, -sr));
-    [right, down, forward]
+    Quat::from_euler_yxz_deg(camera.tilt, camera.pan, camera.roll).to_basis()
 }

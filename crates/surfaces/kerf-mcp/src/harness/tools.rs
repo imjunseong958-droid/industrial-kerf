@@ -24,7 +24,7 @@ const GUIDE: &str = "You edit video in Kerf. A project is a `.kerf` text documen
 (`clay`/`depth`/`relative`/`normals`/`motion`/`ids`), numeric scopes, loudness, speech `cuts`, \
 `shows`/`stands`, `eye`, `track`, GRIC `trackCamera`, 7-DoF/4D adjoint `fit`, `sync`, `mesh`, \
 shot `graph`/`takes`/`follows`/`placed`/`held`, `proxy` (`autoBlock`), `direct`, `matchGrade`, \
-effects/fonts/presets, plus on-demand `skill` playbooks and `help` manuals.
+4D `world` sheet, effects/fonts/presets, plus on-demand `skill` playbooks and `help` manuals.
 - `edit`: run one edit script atomically as a reviewable proposal (returns diff, check findings, \
 `snapped` edge/speech adjustments, and before/after preview sheets). Supports `extend`, `revise`, \
 `forward`, `restoreTake`, `carry`, `cast`, `scopes`, and `.kerfpreset` save/apply.
@@ -257,6 +257,9 @@ pub(super) struct LookInput {
     /// Zero-model GRIC SO(3)/SE(3) moving-camera tracker → `gen=camera@1` keyframes. See `help: "track"`.
     #[serde(rename = "trackCamera")]
     pub(super) track_camera: Option<TrackCameraInput>,
+    /// Read the project's compact `< 4 KB` Sovereign 4D World Matrix Sheet (`world.json`, `kerf.world.sheet.v1`). Use alone with `true`.
+    #[serde(default)]
+    pub(super) world: Option<bool>,
 }
 
 /// What `cuts` or `eye` is given: `true`, or an object that says more of what is asked

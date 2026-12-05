@@ -10,7 +10,7 @@
 //!    forward-backward tracking + RANSAC planar homography inlier survival) so fast continuous
 //!    camera pans and zooms are not falsely split as cuts.
 
-use super::math::determinant;
+use super::gric::is_plausible_homography;
 use crate::planar::{corners_inside, fit_robustly, Homography};
 use crate::pyramid;
 use kerf_raster::klt::{track, LkOpts};
@@ -150,34 +150,6 @@ pub fn is_flash_luma(mean_luma: f64, ref_luma: f64) -> bool {
         || (mean_luma < 0.03 && ref_luma - mean_luma > 0.18)
 }
 
-fn plausible_homography(h: &Homography, w: f64, h_px: f64) -> bool {
-    let d = determinant(&h.0);
-    if !d.is_finite() || d <= 1e-4 || d > 1e4 {
-        return false;
-    }
-    let max_shift = w.hypot(h_px) * 0.65;
-    let corners = [[0.0, 0.0], [w, 0.0], [w, h_px], [0.0, h_px]];
-    let mut mapped = [[0.0; 2]; 4];
-    for (i, &[x, y]) in corners.iter().enumerate() {
-        let denom = h.0[2][0] * x + h.0[2][1] * y + h.0[2][2];
-        if !denom.is_finite() || denom <= 0.15 {
-            return false;
-        }
-        let q = h.apply([x, y]);
-        if !q[0].is_finite() || !q[1].is_finite() || (q[0] - x).hypot(q[1] - y) > max_shift {
-            return false;
-        }
-        mapped[i] = q;
-    }
-    let area = 0.5
-        * ((mapped[1][0] - mapped[0][0]) * (mapped[2][1] - mapped[0][1])
-            - (mapped[1][1] - mapped[0][1]) * (mapped[2][0] - mapped[0][0])
-            + (mapped[2][0] - mapped[0][0]) * (mapped[3][1] - mapped[0][1])
-            - (mapped[2][1] - mapped[0][1]) * (mapped[3][0] - mapped[0][0]));
-    let orig_area = w * h_px;
-    area > 0.25 * orig_area && area < 4.0 * orig_area
-}
-
 struct GeoContinuity {
     klt_survival: f64,
     homography_inliers: usize,
@@ -279,9 +251,10 @@ fn geometric_continuity(
     }
     let klt_survival = from_pts.len() as f64 / seeded.len() as f64;
     let tol = (wf.max(hf) * 0.01).clamp(2.0, 4.0);
+    let max_shift = wf.hypot(hf) * 0.65;
     let (homography_inliers, warped_rgb_mad) = if from_pts.len() >= 8 {
         match fit_robustly(&from_pts, &to_pts, tol) {
-            Some((hm, inliers)) if plausible_homography(&hm, wf, hf) => {
+            Some((hm, inliers)) if is_plausible_homography(&hm, wf, hf, max_shift) => {
                 let n_in = inliers.into_iter().filter(|&ok| ok).count();
                 let w_mad = warped_rgb_mad(*w, *h, rgba_a, rgba_b, &hm);
                 (n_in, w_mad)

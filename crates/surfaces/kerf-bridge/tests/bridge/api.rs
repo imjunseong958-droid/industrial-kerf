@@ -791,20 +791,47 @@ fn track_camera_bridge_wire_round_trip_and_plan() {
     let ev = Event::TrackCamera(TrackCameraEvent {
         status: TrackCameraStatus::Ready,
         camera_clip: Some("cam1".to_owned()),
+        camera_clips: vec!["cam1".to_owned(), "cam2".to_owned(), "cam3".to_owned()],
         regime: Some("pure_rotation".to_owned()),
         fov_deg: Some(40.0),
         keyframes: Some(10),
         mean_reproj_px: Some(0.21),
-        shots: Some(1),
-        cuts_detected: Some(0),
+        shots: Some(3),
+        shot_groups: Some(2),
+        cuts_detected: Some(2),
         elapsed_ms: Some(180.0),
         message: None,
     });
     let ev_wire = serde_json::to_value(&ev).unwrap();
     assert_eq!(ev_wire["type"], "track_camera");
     assert_eq!(ev_wire["status"], "ready");
+    assert_eq!(ev_wire["cameraClip"], "cam1");
+    assert_eq!(
+        ev_wire["cameraClips"],
+        serde_json::json!(["cam1", "cam2", "cam3"])
+    );
+    assert_eq!(ev_wire["shots"], 3);
+    assert_eq!(ev_wire["shotGroups"], 2);
     let ev_back: Event = serde_json::from_value(ev_wire).unwrap();
     assert_eq!(ev_back, ev);
+
+    // Legacy payloads without `cameraClips` / `shotGroups` remain readable.
+    let legacy: Event = serde_json::from_value(serde_json::json!({
+        "type": "track_camera",
+        "status": "ready",
+        "cameraClip": "cam1",
+        "shots": 1
+    }))
+    .unwrap();
+    assert_eq!(
+        legacy,
+        Event::TrackCamera(TrackCameraEvent {
+            status: TrackCameraStatus::Ready,
+            camera_clip: Some("cam1".to_owned()),
+            shots: Some(1),
+            ..TrackCameraEvent::default()
+        })
+    );
 
     // 2. End-to-end `plan_track_camera` on a panning 2D scene (grid of shapes panning left-to-right
     //    via horizontal slide simulates pure-rotation camera pan cleanly without mesh stripping).
@@ -843,6 +870,9 @@ fn track_camera_bridge_wire_round_trip_and_plan() {
     )
     .expect("plan_track_camera succeeds");
     assert_eq!(plan.camera_clip, "cam1");
+    assert_eq!(plan.camera_clips, vec!["cam1"]);
+    assert_eq!(plan.shots, 1);
+    assert_eq!(plan.shot_groups, 1);
     assert_eq!(plan.regime, CameraTrackRegime::PureRotation);
     assert!(
         plan.mean_reproj_px < 1.0,

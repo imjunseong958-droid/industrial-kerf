@@ -1,12 +1,18 @@
-//! Unified 3D rigid-body kinematics on the Lie group $SE(3)$ and its Lie algebra $\mathfrak{se}(3)$.
+//! Unified 3D rigid-body and similarity kinematics on the Lie groups $SE(3)$, $\mathrm{Sim}(3)$,
+//! and the 3D Projective Geometric Algebra even subalgebra $\mathbb{R}_{3,0,1}^+$ ([`Motor`]).
 //!
 //! Kerf's world coordinates are right-handed: `x` runs right, `y` runs down, and `z` runs away
 //! from the viewer (`x × y = z`). This module provides:
 //! - [`Quat`]: unit quaternions on $SU(2) \to SO(3)$ with $\exp/\log$ and shortest-arc `slerp`.
 //! - [`Twist`]: 6-DOF spatial/body velocity $\xi = (\omega, v) \in \mathfrak{se}(3)$.
-//! - [`Se3`]: rigid poses with closed-form Rodrigues $\exp/\log$, geodesic interpolation, Adjoint
-//!   action $\mathrm{Ad}_T$, lossless bridges to [`Affine3`], [`Camera`], and [`Lens`], and
-//!   analytical screen-space optical flow ([`screen_velocity`]).
+//! - [`Se3`]: rigid poses with closed-form Rodrigues $\exp/\log$, geodesic interpolation,
+//!   Kim–Kim–Shin cumulative cubic Hermite spline interpolation, Adjoint action $\mathrm{Ad}_T$,
+//!   lossless bridges to [`Affine3`], [`Camera`], and [`Lens`], and analytical screen-space
+//!   optical flow with zoom ([`screen_velocity_with_zoom`], [`screen_velocity`]).
+//! - [`Sim3`] and [`Sim3Twist`]: 7-DOF similarity group with exact closed-form $\exp/\log$,
+//!   left-invariant geodesic interpolation, and Umeyama closed-form 3D point-cloud alignment.
+//! - [`Motor`]: 3D PGA even subalgebra $\mathbb{R}_{3,0,1}^+ \cong \mathrm{Spin}(3)\ltimes\mathbb{R}^3$
+//!   with exact $SE(3)$ isomorphism and Plücker-renormalized motor blending (DLB).
 //! - [`Ray3`] and [`Plane3`]: exact ray-plane and plane-plane geometric primitives.
 
 use crate::place::{Camera, Lens};
@@ -371,7 +377,7 @@ impl Neg for Twist {
 }
 
 /// Apply the $SO(3)$ left Jacobian $V(\omega)$ to `v`.
-fn left_jacobian_apply(omega: Vector, v: Vector) -> Vector {
+pub fn left_jacobian_apply(omega: Vector, v: Vector) -> Vector {
     let theta2 = dot(omega, omega);
     let (a, b) = if theta2 < 1e-8 {
         (
@@ -391,7 +397,7 @@ fn left_jacobian_apply(omega: Vector, v: Vector) -> Vector {
 }
 
 /// Apply the inverse $SO(3)$ left Jacobian $V(\omega)^{-1}$ to `t`.
-fn left_jacobian_inv_apply(omega: Vector, t: Vector) -> Vector {
+pub fn left_jacobian_inv_apply(omega: Vector, t: Vector) -> Vector {
     let theta2 = dot(omega, omega);
     let c = if theta2 < 1e-8 {
         1.0 / 12.0 + theta2 / 720.0 + theta2 * theta2 / 30_240.0
@@ -486,6 +492,106 @@ impl Se3 {
     pub fn interpolate(&self, other: &Self, t: f64) -> Self {
         let delta = self.inverse().compose(other).log();
         self.compose(&Self::exp(delta.scale(t)))
+    }
+
+    /// Cumulative cubic Hermite interpolation on $SE(3)$ (Kim–Kim–Shin / Crouch–Silva Leite)
+    /// between `self` (body-frame tangent twist `v0` in units/s) and `other` (body-frame tangent
+    /// twist `v1` in units/s) over a segment of duration `dt` at normalized parameter `u` in `[0, 1]`.
+    ///
+    /// Uses cumulative Bernstein basis functions $\tilde{\beta}_1(u) = 1 - (1 - u)^3$,
+    /// $\tilde{\beta}_2(u) = 3u^2 - 2u^3$, $\tilde{\beta}_3(u) = u^3$, guaranteeing exact endpoint
+    /// interpolation, exact endpoint body-frame twists $v_0, v_1$, and exact $SE(3)$ left-invariance.
+    pub fn interpolate_cubic(&self, v0: Twist, other: &Self, v1: Twist, dt: f64, u: f64) -> Self {
+        if !dt.is_finite() || dt <= 1e-12 {
+            return self.interpolate(other, u);
+        }
+        let w1 = v0.scale(dt / 3.0);
+        let w3 = v1.scale(dt / 3.0);
+        let rel = self.inverse().compose(other);
+        let w2 = Self::exp(-w1).compose(&rel).compose(&Self::exp(-w3)).log();
+        let one_minus_u = 1.0 - u;
+        let u2 = u * u;
+        let u3 = u2 * u;
+        let b1 = 1.0 - one_minus_u * one_minus_u * one_minus_u;
+        let b2 = 3.0 * u2 - 2.0 * u3;
+        let b3 = u3;
+        self.compose(&Self::exp(w1.scale(b1)))
+            .compose(&Self::exp(w2.scale(b2)))
+            .compose(&Self::exp(w3.scale(b3)))
+    }
+
+    /// Evaluate a cumulative cubic Hermite spline on $SE(3)$ through time-sorted keyframes
+    /// `keys: &[(f64, Se3)]` at time `t`.
+    ///
+    /// - Empty `keys` returns [`Self::IDENTITY`]; 1 key returns that pose; `t` outside the time
+    ///   range clamps to the boundary pose; 2 keys reduces identically to [`Self::interpolate`].
+    /// - For $\ge 3$ keys, interior body-frame tangent twists $\xi_i$ are the time-weighted
+    ///   Catmull–Rom average of adjacent chord twists (reducing to $\frac{1}{2}(\xi_i^- + \xi_i^+)$
+    ///   on uniform intervals) and boundary twists equal their adjacent chord twist, giving exact
+    ///   keyframe interpolation, $C^1$ body-frame twist continuity across all interior keyframes,
+    ///   and exact $SE(3)$ left-invariance.
+    pub fn eval_cubic_spline(keys: &[(f64, Self)], t: f64) -> Self {
+        let Some(&(first_t, first_pose)) = keys.first() else {
+            return Self::IDENTITY;
+        };
+        let Some(&(last_t, last_pose)) = keys.last() else {
+            return first_pose;
+        };
+        if keys.len() == 1 || !t.is_finite() || t <= first_t {
+            return first_pose;
+        }
+        if t >= last_t {
+            return last_pose;
+        }
+        if keys.len() == 2 {
+            let dt = last_t - first_t;
+            if dt <= 1e-12 {
+                return first_pose;
+            }
+            return first_pose.interpolate(&last_pose, (t - first_t) / dt);
+        }
+
+        let idx = keys.partition_point(|&(kt, _)| kt <= t);
+        let seg = idx.saturating_sub(1).min(keys.len() - 2);
+        let (t0, p0) = keys[seg];
+        let (t1, p1) = keys[seg + 1];
+        let dt = t1 - t0;
+        if dt <= 1e-12 {
+            return p0;
+        }
+
+        let chord = |a: usize, b: usize| -> Option<(f64, Twist)> {
+            let span = keys[b].0 - keys[a].0;
+            if span > 1e-12 {
+                let delta = keys[a].1.inverse().compose(&keys[b].1).log();
+                Some((span, delta.scale(1.0 / span)))
+            } else {
+                None
+            }
+        };
+
+        let last_idx = keys.len() - 1;
+        let tangent = |k: usize| -> Twist {
+            if k == 0 {
+                chord(0, 1).map_or(Twist::ZERO, |(_, xi)| xi)
+            } else if k == last_idx {
+                chord(last_idx - 1, last_idx).map_or(Twist::ZERO, |(_, xi)| xi)
+            } else {
+                match (chord(k - 1, k), chord(k, k + 1)) {
+                    (Some((dt_l, xi_l)), Some((dt_r, xi_r))) => {
+                        let inv_sum = 1.0 / (dt_l + dt_r);
+                        xi_l.scale(dt_r * inv_sum) + xi_r.scale(dt_l * inv_sum)
+                    }
+                    (Some((_, xi)), None) | (None, Some((_, xi))) => xi,
+                    (None, None) => Twist::ZERO,
+                }
+            }
+        };
+
+        let v0 = tangent(seg);
+        let v1 = tangent(seg + 1);
+        let u = (t - t0) / dt;
+        p0.interpolate_cubic(v0, &p1, v1, dt, u)
     }
 
     /// Adjoint action $\mathrm{Ad}_T(\xi)$ mapping a twist in the child frame to the parent frame:
@@ -609,14 +715,691 @@ impl Mul for Se3 {
     }
 }
 
+/// 7-DOF Lie algebra element $\xi = (\omega, v, \sigma) \in \mathfrak{sim}(3)$: angular velocity
+/// `omega` (rad/s), linear velocity `v` (world units/s), and log-scale velocity `sigma`
+/// ($\dot{s}/s$).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Sim3Twist {
+    pub omega: Vector,
+    pub v: Vector,
+    pub sigma: f64,
+}
+
+impl Sim3Twist {
+    pub const ZERO: Self = Self {
+        omega: [0.0; 3],
+        v: [0.0; 3],
+        sigma: 0.0,
+    };
+
+    pub const fn new(omega: Vector, v: Vector, sigma: f64) -> Self {
+        Self { omega, v, sigma }
+    }
+
+    #[inline]
+    pub fn scale(self, s: f64) -> Self {
+        Self {
+            omega: scale(self.omega, s),
+            v: scale(self.v, s),
+            sigma: self.sigma * s,
+        }
+    }
+}
+
+impl Add for Sim3Twist {
+    type Output = Self;
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        Self {
+            omega: add(self.omega, rhs.omega),
+            v: add(self.v, rhs.v),
+            sigma: self.sigma + rhs.sigma,
+        }
+    }
+}
+
+impl Sub for Sim3Twist {
+    type Output = Self;
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        Self {
+            omega: sub(self.omega, rhs.omega),
+            v: sub(self.v, rhs.v),
+            sigma: self.sigma - rhs.sigma,
+        }
+    }
+}
+
+impl Neg for Sim3Twist {
+    type Output = Self;
+    #[inline]
+    fn neg(self) -> Self {
+        Self {
+            omega: scale(self.omega, -1.0),
+            v: scale(self.v, -1.0),
+            sigma: -self.sigma,
+        }
+    }
+}
+
+/// Exact coefficients `(c0, c1, c2)` of the $\mathrm{Sim}(3)$ translation Jacobian
+/// $W(\sigma, \omega) = \int_0^1 e^{(\sigma I + [\omega]_\times) s} ds = c_0 I + c_1 [\omega]_\times + c_2 [\omega]_\times^2$.
+///
+/// Uses the exact 14-term commutative power series inside $\sqrt{\sigma^2 + \|\omega\|^2} < 0.05$
+/// (error $< 10^{-28}$) and the algebraic cancellation-free closed form outside.
+fn sim3_w_coeffs(sigma: f64, theta2: f64) -> (f64, f64, f64) {
+    let r2 = sigma * sigma + theta2;
+    if r2 < 2.5e-3 {
+        let mut c0 = 1.0;
+        let mut c1 = 0.0;
+        let mut c2 = 0.0;
+        let (mut p0, mut p1, mut p2) = (1.0, 0.0, 0.0);
+        for k in 1..=14 {
+            let inv_denom = 1.0 / ((k + 1) as f64);
+            let n0 = (sigma * p0) * inv_denom;
+            let n1 = (sigma * p1 + p0 - theta2 * p2) * inv_denom;
+            let n2 = (sigma * p2 + p1) * inv_denom;
+            p0 = n0;
+            p1 = n1;
+            p2 = n2;
+            c0 += p0;
+            c1 += p1;
+            c2 += p2;
+        }
+        return (c0, c1, c2);
+    }
+
+    let e_sig = sigma.exp();
+    let exp_m1 = sigma.exp_m1();
+    let c0 = if sigma.abs() < 1e-6 {
+        1.0 + sigma * (0.5 + sigma * (1.0 / 6.0 + sigma * (1.0 / 24.0 + sigma / 120.0)))
+    } else {
+        exp_m1 / sigma
+    };
+    let (sinc, cosc) = if theta2 < 1e-8 {
+        (
+            1.0 - theta2 / 6.0 + theta2 * theta2 / 120.0,
+            0.5 - theta2 / 24.0 + theta2 * theta2 / 720.0,
+        )
+    } else {
+        let theta = theta2.sqrt();
+        let sin_half = (0.5 * theta).sin();
+        (theta.sin() / theta, 2.0 * sin_half * sin_half / theta2)
+    };
+    let inv_r2 = 1.0 / r2;
+    // 1 - e^sigma * cos(theta) = -(e^sigma - 1) + e^sigma * (1 - cos(theta)).
+    let one_minus_e_cos = -exp_m1 + e_sig * (theta2 * cosc);
+    let c1 = (one_minus_e_cos + sigma * e_sig * sinc) * inv_r2;
+    let c2 = (c0 + sigma * e_sig * cosc - e_sig * sinc) * inv_r2;
+    (c0, c1, c2)
+}
+
+/// Exact inverse coefficients `(d0, d1, d2)` of $W(\sigma, \omega)^{-1}$ in the algebra
+/// $\mathrm{span}\{I, [\omega]_\times, [\omega]_\times^2\}$.
+fn sim3_w_inv_coeffs(sigma: f64, theta2: f64) -> (f64, f64, f64) {
+    let (c0, c1, c2) = sim3_w_coeffs(sigma, theta2);
+    let m = c0.abs().max(c1.abs()).max(c2.abs()).max(1e-300);
+    let sc0 = c0 / m;
+    let sc1 = c1 / m;
+    let sc2 = c2 / m;
+    let a = sc0 - theta2 * sc2;
+    let delta = a * a + theta2 * sc1 * sc1;
+    let d0 = 1.0 / c0;
+    let d1 = -sc1 / (m * delta);
+    let d2 = (sc1 * sc1 - a * sc2) / (m * sc0 * delta);
+    (d0, d1, d2)
+}
+
+#[inline]
+fn apply_rodrigues_poly(omega: Vector, v: Vector, c0: f64, c1: f64, c2: f64) -> Vector {
+    let w_x_v = cross(omega, v);
+    let w_x_w_x_v = cross(omega, w_x_v);
+    add(add(scale(v, c0), scale(w_x_v, c1)), scale(w_x_w_x_v, c2))
+}
+
+/// Deterministic cyclic Jacobi eigendecomposition of a 3×3 real symmetric matrix `m`.
+/// Returns `(eigenvalues, eigenvectors)` where column `c` of `eigenvectors` (`v[row][c]`)
+/// is the unit eigenvector for `eigenvalues[c]`.
+fn jacobi_eigen_sym3(mut m: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    const PAIRS: [(usize, usize, usize); 3] = [(0, 1, 2), (0, 2, 1), (1, 2, 0)];
+    for _ in 0..50 {
+        let mut max_off = 0.0f64;
+        for &(p, q, r) in &PAIRS {
+            let mpq = m[p][q];
+            max_off = max_off.max(mpq.abs());
+            let scale_pq = (m[p][p].abs() + m[q][q].abs()).max(1e-300);
+            if mpq.abs() <= 1e-15 * scale_pq {
+                continue;
+            }
+            let tau = (m[q][q] - m[p][p]) / (2.0 * mpq);
+            let t = if tau >= 0.0 {
+                1.0 / (tau + tau.hypot(1.0))
+            } else {
+                -1.0 / (-tau + tau.hypot(1.0))
+            };
+            let c = 1.0 / t.hypot(1.0);
+            let s = t * c;
+
+            let mpp = m[p][p];
+            let mqq = m[q][q];
+            let mrp = m[r][p];
+            let mrq = m[r][q];
+            m[p][p] = mpp - t * mpq;
+            m[q][q] = mqq + t * mpq;
+            m[p][q] = 0.0;
+            m[q][p] = 0.0;
+            let new_rp = c * mrp - s * mrq;
+            let new_rq = s * mrp + c * mrq;
+            m[r][p] = new_rp;
+            m[p][r] = new_rp;
+            m[r][q] = new_rq;
+            m[q][r] = new_rq;
+
+            for row in &mut v {
+                let vp = row[p];
+                let vq = row[q];
+                row[p] = c * vp - s * vq;
+                row[q] = s * vp + c * vq;
+            }
+        }
+        let diag_scale = (m[0][0].abs() + m[1][1].abs() + m[2][2].abs()).max(1e-300);
+        if max_off <= 1e-15 * diag_scale {
+            break;
+        }
+    }
+    ([m[0][0], m[1][1], m[2][2]], v)
+}
+
+/// A 3D similarity transform $S = (s, R, t) \in \mathrm{Sim}(3)$ with uniform positive scale
+/// `scale > 0`, acting on points as $p \mapsto s R p + t$.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Sim3 {
+    pub scale: f64,
+    pub rot: Quat,
+    pub trans: Vector,
+}
+
+impl Default for Sim3 {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Sim3 {
+    pub const IDENTITY: Self = Self {
+        scale: 1.0,
+        rot: Quat::IDENTITY,
+        trans: [0.0; 3],
+    };
+
+    pub const fn new(scale: f64, rot: Quat, trans: Vector) -> Self {
+        Self { scale, rot, trans }
+    }
+
+    /// Embed a rigid [`Se3`] pose into $\mathrm{Sim}(3)$ with unit scale.
+    pub const fn from_se3(pose: &Se3) -> Self {
+        Self {
+            scale: 1.0,
+            rot: pose.rot,
+            trans: pose.trans,
+        }
+    }
+
+    /// Project to [`Se3`] by dropping the uniform scale factor.
+    pub const fn to_se3(&self) -> Se3 {
+        Se3 {
+            rot: self.rot,
+            trans: self.trans,
+        }
+    }
+
+    /// Group product `self * rhs`: apply `rhs` first, then `self`.
+    #[inline]
+    pub fn compose(&self, rhs: &Self) -> Self {
+        Self {
+            scale: self.scale * rhs.scale,
+            rot: (self.rot * rhs.rot).normalized(),
+            trans: add(
+                scale(self.rot.rotate_vec(rhs.trans), self.scale),
+                self.trans,
+            ),
+        }
+    }
+
+    /// Group inverse $S^{-1} = (s^{-1}, R^T, -s^{-1} R^T t)$.
+    #[inline]
+    pub fn inverse(&self) -> Self {
+        let inv_scale = 1.0 / self.scale.max(1e-300);
+        let inv_rot = self.rot.inverse();
+        Self {
+            scale: inv_scale,
+            rot: inv_rot,
+            trans: scale(inv_rot.rotate_vec(self.trans), -inv_scale),
+        }
+    }
+
+    /// Transform a 3D point: $s R p + t$.
+    #[inline]
+    pub fn apply_point(&self, p: Vector) -> Vector {
+        add(scale(self.rot.rotate_vec(p), self.scale), self.trans)
+    }
+
+    /// Transform a 3D direction vector: $s R v$.
+    #[inline]
+    pub fn apply_vec(&self, v: Vector) -> Vector {
+        scale(self.rot.rotate_vec(v), self.scale)
+    }
+
+    /// Lossless conversion to Kerf's [`Affine3`].
+    pub fn to_affine3(&self) -> Affine3 {
+        let [x, y, z] = self.rot.to_basis();
+        Affine3 {
+            x: scale(x, self.scale),
+            y: scale(y, self.scale),
+            z: scale(z, self.scale),
+            t: self.trans,
+        }
+    }
+
+    /// Extract a [`Sim3`] from an [`Affine3`] when its linear part is a right-handed orthogonal
+    /// similarity with uniform positive scale (`R^T R = s^2 I`, `det > 0`) within `1e-4`.
+    pub fn try_from_affine3(a: &Affine3) -> Option<Self> {
+        let all_finite = [a.x, a.y, a.z, a.t]
+            .into_iter()
+            .flatten()
+            .all(f64::is_finite);
+        if !all_finite {
+            return None;
+        }
+        let nx = norm(a.x);
+        let ny = norm(a.y);
+        let nz = norm(a.z);
+        if nx <= 1e-12 || ny <= 1e-12 || nz <= 1e-12 {
+            return None;
+        }
+        let s = (nx + ny + nz) / 3.0;
+        let eps = 1e-4;
+        if (nx - s).abs() > eps * s || (ny - s).abs() > eps * s || (nz - s).abs() > eps * s {
+            return None;
+        }
+        let ux = scale(a.x, 1.0 / nx);
+        let uy = scale(a.y, 1.0 / ny);
+        let uz = scale(a.z, 1.0 / nz);
+        if dot(ux, uy).abs() > eps || dot(uy, uz).abs() > eps || dot(uz, ux).abs() > eps {
+            return None;
+        }
+        let det = dot(cross(ux, uy), uz);
+        if (det - 1.0).abs() > eps {
+            return None;
+        }
+        Some(Self {
+            scale: s,
+            rot: Quat::from_basis(ux, uy, uz),
+            trans: a.t,
+        })
+    }
+
+    /// Exponential map $\exp: \mathfrak{sim}(3) \to \mathrm{Sim}(3)$.
+    pub fn exp(twist: Sim3Twist) -> Self {
+        let theta2 = dot(twist.omega, twist.omega);
+        let (c0, c1, c2) = sim3_w_coeffs(twist.sigma, theta2);
+        Self {
+            scale: twist.sigma.exp(),
+            rot: Quat::exp(twist.omega),
+            trans: apply_rodrigues_poly(twist.omega, twist.v, c0, c1, c2),
+        }
+    }
+
+    /// Logarithm map $\log: \mathrm{Sim}(3) \to \mathfrak{sim}(3)$.
+    pub fn log(&self) -> Sim3Twist {
+        let sigma = self.scale.max(1e-300).ln();
+        let omega = self.rot.log();
+        let theta2 = dot(omega, omega);
+        let (d0, d1, d2) = sim3_w_inv_coeffs(sigma, theta2);
+        let v = apply_rodrigues_poly(omega, self.trans, d0, d1, d2);
+        Sim3Twist { omega, v, sigma }
+    }
+
+    /// Left-invariant geodesic interpolation on $\mathrm{Sim}(3)$.
+    pub fn interpolate(&self, other: &Self, t: f64) -> Self {
+        let delta = self.inverse().compose(other).log();
+        self.compose(&Self::exp(delta.scale(t)))
+    }
+
+    /// Exact Umeyama (1991) closed-form least-squares 3D-to-3D similarity transform minimizing
+    /// $\sum_i \|s R p_i + t - q_i\|^2$ over $s > 0, R \in SO(3), t \in \mathbb{R}^3$.
+    ///
+    /// Returns `None` if `src.len() != dst.len()`, fewer than 3 points are provided, the source
+    /// points are degenerate or collinear (rank $< 2$), or the optimal scale is non-positive.
+    pub fn align_points(src: &[Vector], dst: &[Vector]) -> Option<Self> {
+        let n = src.len();
+        if n != dst.len() || n < 3 {
+            return None;
+        }
+        let inv_n = 1.0 / (n as f64);
+
+        let mut mu_p = [0.0; 3];
+        let mut mu_q = [0.0; 3];
+        for (&p, &q) in src.iter().zip(dst.iter()) {
+            for k in 0..3 {
+                if !p[k].is_finite() || !q[k].is_finite() {
+                    return None;
+                }
+                mu_p[k] += p[k];
+                mu_q[k] += q[k];
+            }
+        }
+        mu_p = scale(mu_p, inv_n);
+        mu_q = scale(mu_q, inv_n);
+
+        // Cross-covariance Sigma = (1/n) sum (q_i - mu_q)(p_i - mu_p)^T and source variance.
+        let mut sigma_p2 = 0.0;
+        let mut cov = [[0.0; 3]; 3];
+        for (&p, &q) in src.iter().zip(dst.iter()) {
+            let dp = sub(p, mu_p);
+            let dq = sub(q, mu_q);
+            sigma_p2 += dot(dp, dp);
+            for a in 0..3 {
+                for b in 0..3 {
+                    cov[a][b] += dq[a] * dp[b];
+                }
+            }
+        }
+        sigma_p2 *= inv_n;
+        if !sigma_p2.is_finite() || sigma_p2 <= 1e-30 {
+            return None;
+        }
+        for row in &mut cov {
+            for entry in row.iter_mut() {
+                *entry *= inv_n;
+            }
+        }
+
+        // Right singular vectors via symmetric Jacobi eigendecomposition of Sigma^T * Sigma.
+        let mut ata = [[0.0; 3]; 3];
+        for a in 0..3 {
+            for b in 0..3 {
+                ata[a][b] = cov[0][a] * cov[0][b] + cov[1][a] * cov[1][b] + cov[2][a] * cov[2][b];
+            }
+        }
+        let (eigvals, v_mat) = jacobi_eigen_sym3(ata);
+
+        // Sort eigenvalues descending.
+        let mut idx = [0usize, 1, 2];
+        if eigvals[idx[0]] < eigvals[idx[1]] {
+            idx.swap(0, 1);
+        }
+        if eigvals[idx[1]] < eigvals[idx[2]] {
+            idx.swap(1, 2);
+        }
+        if eigvals[idx[0]] < eigvals[idx[1]] {
+            idx.swap(0, 1);
+        }
+
+        let col_of = |c: usize| -> Vector { [v_mat[0][c], v_mat[1][c], v_mat[2][c]] };
+        let v0 = col_of(idx[0]);
+        let v1 = col_of(idx[1]);
+        let mut v2 = col_of(idx[2]);
+        if dot(cross(v0, v1), v2) < 0.0 {
+            v2 = scale(v2, -1.0);
+        }
+
+        let cov_mul = |x: Vector| -> Vector {
+            [
+                cov[0][0] * x[0] + cov[0][1] * x[1] + cov[0][2] * x[2],
+                cov[1][0] * x[0] + cov[1][1] * x[1] + cov[1][2] * x[2],
+                cov[2][0] * x[0] + cov[2][1] * x[1] + cov[2][2] * x[2],
+            ]
+        };
+
+        let sv0 = cov_mul(v0);
+        let s0 = norm(sv0);
+        if !s0.is_finite() || s0 <= 1e-30 {
+            return None;
+        }
+        let u0 = scale(sv0, 1.0 / s0);
+
+        let sv1 = cov_mul(v1);
+        let sv1_orth = sub(sv1, scale(u0, dot(u0, sv1)));
+        let s1 = norm(sv1_orth);
+        if !s1.is_finite() || s1 <= 1e-12 * s0 {
+            return None;
+        }
+        let u1 = scale(sv1_orth, 1.0 / s1);
+        // Completing u2 = u0 x u1 enforces det(U) = +1 and automatically applies Umeyama's
+        // S = diag(1, 1, -1) reflection guard on the smallest singular value while staying exact
+        // for coplanar (rank-2) point sets.
+        let u2 = cross(u0, u1);
+
+        let u_cols = [u0, u1, u2];
+        let v_cols = [v0, v1, v2];
+        let mut r_mat = [[0.0; 3]; 3];
+        let mut trace_r_cov_t = 0.0;
+        for i in 0..3 {
+            for j in 0..3 {
+                let rij = u_cols[0][i] * v_cols[0][j]
+                    + u_cols[1][i] * v_cols[1][j]
+                    + u_cols[2][i] * v_cols[2][j];
+                r_mat[i][j] = rij;
+                trace_r_cov_t += rij * cov[i][j];
+            }
+        }
+
+        let opt_scale = trace_r_cov_t / sigma_p2;
+        if !opt_scale.is_finite() || opt_scale <= 1e-15 {
+            return None;
+        }
+
+        let rx = [r_mat[0][0], r_mat[1][0], r_mat[2][0]];
+        let ry = [r_mat[0][1], r_mat[1][1], r_mat[2][1]];
+        let rz = [r_mat[0][2], r_mat[1][2], r_mat[2][2]];
+        let rot = Quat::from_basis(rx, ry, rz);
+        let trans = sub(mu_q, scale(rot.rotate_vec(mu_p), opt_scale));
+        Some(Self {
+            scale: opt_scale,
+            rot,
+            trans,
+        })
+    }
+}
+
+impl Mul for Sim3 {
+    type Output = Self;
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        self.compose(&rhs)
+    }
+}
+
+/// 3D Projective Geometric Algebra (PGA) motor in the even subalgebra
+/// $\mathbb{R}_{3,0,1}^+ \cong \mathrm{Spin}(3) \ltimes \mathbb{R}^3$ (equivalently a unit dual
+/// quaternion $M = r + \varepsilon d$ with $\varepsilon = e_{0123}$, $\varepsilon^2 = 0$).
+///
+/// Component ordering matches [`Quat`]:
+/// - `r = [w, x, y, z]` encodes the real rotor $w + x(-e_{23}) + y(-e_{31}) + z(-e_{12})$.
+/// - `d = [w, x, y, z]` encodes the ideal/dual part $w\,e_{0123} + x\,e_{01} + y\,e_{02} + z\,e_{03}$,
+///   with $d = \frac{1}{2} t_q r$ for translation $t_q = (0, t_x, t_y, t_z)$.
+///
+/// Unit motors satisfy $\|r\| = 1$ and the Plücker condition $r \cdot d = 0$.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Motor {
+    pub r: [f64; 4],
+    pub d: [f64; 4],
+}
+
+impl Default for Motor {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Motor {
+    pub const IDENTITY: Self = Self {
+        r: [1.0, 0.0, 0.0, 0.0],
+        d: [0.0; 4],
+    };
+
+    /// Convert a rigid [`Se3`] pose $(R, t)$ into a unit PGA motor $M = (1 + \frac{1}{2}\varepsilon t_q) q_R$.
+    pub fn from_se3(pose: &Se3) -> Self {
+        let r = pose.rot.normalized();
+        let t_q = Quat::new(0.0, pose.trans[0], pose.trans[1], pose.trans[2]);
+        let d = t_q * r;
+        Self {
+            r: [r.w, r.x, r.y, r.z],
+            d: [0.5 * d.w, 0.5 * d.x, 0.5 * d.y, 0.5 * d.z],
+        }
+    }
+
+    /// Convert this PGA motor back to an [`Se3`] pose (normalizing first).
+    pub fn to_se3(&self) -> Se3 {
+        let m = self.normalized();
+        let r = Quat::new(m.r[0], m.r[1], m.r[2], m.r[3]);
+        let d = Quat::new(m.d[0], m.d[1], m.d[2], m.d[3]);
+        let t = d * r.conjugate();
+        Se3 {
+            rot: r,
+            trans: [2.0 * t.x, 2.0 * t.y, 2.0 * t.z],
+        }
+    }
+
+    /// Extract a unit [`Motor`] from a rigid [`Affine3`] (delegates to [`Se3::try_from_affine3`]).
+    pub fn from_rigid_affine3(a: &Affine3) -> Option<Self> {
+        Se3::try_from_affine3(a).map(|pose| Self::from_se3(&pose))
+    }
+
+    /// Geometric product `self * rhs` in $\mathbb{R}_{3,0,1}^+$ (apply `rhs` first, then `self`).
+    #[inline]
+    pub fn compose(&self, rhs: &Self) -> Self {
+        let r1 = Quat::new(self.r[0], self.r[1], self.r[2], self.r[3]);
+        let d1 = Quat::new(self.d[0], self.d[1], self.d[2], self.d[3]);
+        let r2 = Quat::new(rhs.r[0], rhs.r[1], rhs.r[2], rhs.r[3]);
+        let d2 = Quat::new(rhs.d[0], rhs.d[1], rhs.d[2], rhs.d[3]);
+        let r = r1 * r2;
+        let a = r1 * d2;
+        let b = d1 * r2;
+        Self {
+            r: [r.w, r.x, r.y, r.z],
+            d: [a.w + b.w, a.x + b.x, a.y + b.y, a.z + b.z],
+        }
+        .normalized()
+    }
+
+    /// PGA reversion $\tilde{M}$ (negates all grade-2 bivectors while preserving grade-0 scalar and
+    /// grade-4 pseudoscalar; equals the group inverse $M^{-1}$ for unit motors).
+    #[inline]
+    pub const fn reverse(&self) -> Self {
+        Self {
+            r: [self.r[0], -self.r[1], -self.r[2], -self.r[3]],
+            d: [self.d[0], -self.d[1], -self.d[2], -self.d[3]],
+        }
+    }
+
+    /// Study-norm renormalization: enforces $\|r\| = 1$ and the Plücker condition $r \cdot d = 0$.
+    /// Returns [`Self::IDENTITY`] for degenerate zero/non-finite motors.
+    pub fn normalized(&self) -> Self {
+        let r_len_sq = self.r[0] * self.r[0]
+            + self.r[1] * self.r[1]
+            + self.r[2] * self.r[2]
+            + self.r[3] * self.r[3];
+        let r_len = r_len_sq.sqrt();
+        if !r_len.is_finite() || r_len <= 1e-15 {
+            return Self::IDENTITY;
+        }
+        let inv = 1.0 / r_len;
+        let r = [
+            self.r[0] * inv,
+            self.r[1] * inv,
+            self.r[2] * inv,
+            self.r[3] * inv,
+        ];
+        let d_scaled = [
+            self.d[0] * inv,
+            self.d[1] * inv,
+            self.d[2] * inv,
+            self.d[3] * inv,
+        ];
+        let rd = r[0] * d_scaled[0] + r[1] * d_scaled[1] + r[2] * d_scaled[2] + r[3] * d_scaled[3];
+        if !rd.is_finite() {
+            return Self::IDENTITY;
+        }
+        let d = [
+            d_scaled[0] - rd * r[0],
+            d_scaled[1] - rd * r[1],
+            d_scaled[2] - rd * r[2],
+            d_scaled[3] - rd * r[3],
+        ];
+        Self { r, d }
+    }
+
+    /// Transform a 3D point via the PGA sandwich product $M P \tilde{M}$.
+    #[inline]
+    pub fn apply_point(&self, p: Vector) -> Vector {
+        let m = self.normalized();
+        let r = Quat::new(m.r[0], m.r[1], m.r[2], m.r[3]);
+        let d = Quat::new(m.d[0], m.d[1], m.d[2], m.d[3]);
+        let t = d * r.conjugate();
+        add(r.rotate_vec(p), [2.0 * t.x, 2.0 * t.y, 2.0 * t.z])
+    }
+
+    /// Transform a 3D direction vector (ideal point at infinity): rotates by `r` only.
+    #[inline]
+    pub fn apply_vec(&self, v: Vector) -> Vector {
+        let m = self.normalized();
+        Quat::new(m.r[0], m.r[1], m.r[2], m.r[3]).rotate_vec(v)
+    }
+
+    /// Normalized linear blend (DLB / PGA motor blending) with antipodal sign alignment and
+    /// Study-norm / Plücker renormalization. Always yields a rigid $SE(3)$ isometry, preventing
+    /// candy-wrapper volume collapse even under $180^\circ$ twist.
+    pub fn blend_normalized(weighted: &[(Self, f64)]) -> Self {
+        let Some((ref_motor, _)) = weighted
+            .iter()
+            .filter(|(_, w)| w.is_finite() && *w != 0.0)
+            .max_by(|(_, wa), (_, wb)| wa.abs().total_cmp(&wb.abs()))
+        else {
+            return Self::IDENTITY;
+        };
+        let ref_r = ref_motor.normalized().r;
+        let mut acc_r = [0.0; 4];
+        let mut acc_d = [0.0; 4];
+        for &(m, w) in weighted {
+            if !w.is_finite() || w == 0.0 {
+                continue;
+            }
+            let unit = m.normalized();
+            let align = unit.r[0] * ref_r[0]
+                + unit.r[1] * ref_r[1]
+                + unit.r[2] * ref_r[2]
+                + unit.r[3] * ref_r[3];
+            let signed_w = if align < 0.0 { -w } else { w };
+            for k in 0..4 {
+                acc_r[k] += signed_w * unit.r[k];
+                acc_d[k] += signed_w * unit.d[k];
+            }
+        }
+        Self { r: acc_r, d: acc_d }.normalized()
+    }
+}
+
+impl Mul for Motor {
+    type Output = Self;
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        self.compose(&rhs)
+    }
+}
+
 /// Analytical instantaneous screen-space velocity `(du/dt, dv/dt)` in pixels/second of a 3D world
 /// point `world_point` moving at `world_vel` when viewed by `camera` whose world pose evolves
-/// under the spatial twist `cam_twist` (`T_cam(dt) = exp(cam_twist * dt) * T_cam`).
+/// under the spatial twist `cam_twist` (`T_cam(dt) = exp(cam_twist * dt) * T_cam`) while its
+/// focal length changes at rate `focal_dot` (`df/dt`, pixels/second).
 ///
 /// Returns `None` if `world_point` is at or behind the camera plane (`ahead <= 1e-9`).
-pub fn screen_velocity(
+pub fn screen_velocity_with_zoom(
     camera: &Camera,
     cam_twist: Twist,
+    focal_dot: f64,
     world_point: Vector,
     world_vel: Vector,
 ) -> Option<(f64, f64)> {
@@ -631,11 +1414,27 @@ pub fn screen_velocity(
     let dqx = dot(v_rel, camera.right);
     let dqy = dot(v_rel, camera.down);
     let dqz = dot(v_rel, camera.forward);
-    let inv_qz2 = 1.0 / (qz * qz);
+    let inv_qz = 1.0 / qz;
+    let inv_qz2 = inv_qz * inv_qz;
     Some((
-        camera.focal * (dqx * qz - qx * dqz) * inv_qz2,
-        camera.focal * (dqy * qz - qy * dqz) * inv_qz2,
+        camera.focal * (dqx * qz - qx * dqz) * inv_qz2 + focal_dot * qx * inv_qz,
+        camera.focal * (dqy * qz - qy * dqz) * inv_qz2 + focal_dot * qy * inv_qz,
     ))
+}
+
+/// Analytical instantaneous screen-space velocity `(du/dt, dv/dt)` in pixels/second of a 3D world
+/// point `world_point` moving at `world_vel` when viewed by `camera` whose world pose evolves
+/// under the spatial twist `cam_twist` (`T_cam(dt) = exp(cam_twist * dt) * T_cam`).
+///
+/// Delegates to [`screen_velocity_with_zoom`] with `focal_dot = 0.0`.
+/// Returns `None` if `world_point` is at or behind the camera plane (`ahead <= 1e-9`).
+pub fn screen_velocity(
+    camera: &Camera,
+    cam_twist: Twist,
+    world_point: Vector,
+    world_vel: Vector,
+) -> Option<(f64, f64)> {
+    screen_velocity_with_zoom(camera, cam_twist, 0.0, world_point, world_vel)
 }
 
 /// A 3D ray `origin + t * dir`.

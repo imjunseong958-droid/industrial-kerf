@@ -383,6 +383,7 @@ pub struct TrackCameraPlan {
     pub camera_clip: String,
     pub camera_clips: Vec<String>,
     pub shots: usize,
+    pub shot_groups: usize,
     pub cuts_detected: usize,
     pub full_script: String,
     pub regime: CameraTrackRegime,
@@ -390,6 +391,50 @@ pub struct TrackCameraPlan {
     pub keyframes: usize,
     pub mean_reproj_px: f64,
     pub elapsed_ms: f64,
+}
+
+impl TrackCameraPlan {
+    /// Convert this solved plan into its `TrackCameraStatus::Ready` bridge event payload.
+    pub fn to_ready_event(&self) -> TrackCameraEvent {
+        let regime_str = match self.regime {
+            CameraTrackRegime::Static => "static",
+            CameraTrackRegime::PureRotation => "pure_rotation",
+            CameraTrackRegime::ParallaxSe3 => "parallax_se3",
+        };
+        TrackCameraEvent {
+            status: TrackCameraStatus::Ready,
+            camera_clip: Some(self.camera_clip.clone()),
+            camera_clips: self.camera_clips.clone(),
+            regime: Some(regime_str.to_owned()),
+            fov_deg: Some((self.fov_deg * 100.0).round() / 100.0),
+            keyframes: Some(self.keyframes),
+            mean_reproj_px: Some((self.mean_reproj_px * 1000.0).round() / 1000.0),
+            shots: Some(self.shots),
+            shot_groups: Some(self.shot_groups),
+            cuts_detected: Some(self.cuts_detected),
+            elapsed_ms: Some((self.elapsed_ms * 10.0).round() / 10.0),
+            message: None,
+        }
+    }
+}
+
+fn summarize_shots(
+    shots: &[kerf_engine::analysis::camera_track::CameraShotResult],
+) -> (Vec<String>, usize) {
+    let mut ordered: Vec<&kerf_engine::analysis::camera_track::CameraShotResult> =
+        shots.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.start_secs
+            .total_cmp(&b.start_secs)
+            .then_with(|| a.index.cmp(&b.index))
+    });
+    let camera_clips = ordered.iter().map(|s| s.clip_id.clone()).collect();
+    let shot_groups = ordered
+        .iter()
+        .map(|s| s.shot_group)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    (camera_clips, shot_groups)
 }
 
 fn next_camera_clip_id(project: &Project) -> String {
@@ -498,12 +543,13 @@ pub fn plan_track_camera_in_sequence(
         }
     }
     let res = track_sequence_camera(&bg_only, Some(&seq_id), &spec).map_err(|e| e.to_string())?;
-    let camera_clips: Vec<String> = res.shots.iter().map(|s| s.clip_id.clone()).collect();
+    let (camera_clips, shot_groups) = summarize_shots(&res.shots);
     let first_clip = camera_clips.first().cloned().unwrap_or(clip_id);
     Ok(TrackCameraPlan {
         camera_clip: first_clip,
         camera_clips,
         shots: res.shots.len(),
+        shot_groups,
         cuts_detected: res.cuts_detected,
         full_script: res.script,
         regime: res.regime,
@@ -640,6 +686,21 @@ mod tests {
         assert_eq!(plan1.shots, 2, "expected 2 independent shots: {plan1:?}");
         assert_eq!(plan1.cuts_detected, 1, "{plan1:?}");
         assert_eq!(plan1.camera_clips.len(), 2, "{plan1:?}");
+        assert_eq!(plan1.camera_clip, plan1.camera_clips[0], "{plan1:?}");
+        assert!(
+            (1..=plan1.shots).contains(&plan1.shot_groups),
+            "expected distinct shot_groups in 1..={}, got {}",
+            plan1.shots,
+            plan1.shot_groups
+        );
+        let ready_ev = plan1.to_ready_event();
+        assert_eq!(
+            ready_ev.camera_clip.as_deref(),
+            Some(plan1.camera_clip.as_str())
+        );
+        assert_eq!(ready_ev.camera_clips, plan1.camera_clips);
+        assert_eq!(ready_ev.shots, Some(2));
+        assert_eq!(ready_ev.shot_groups, Some(plan1.shot_groups));
 
         let after1 = kerf_lang::apply_script(&project, Catalog::builtin(), &plan1.full_script)
             .expect("multishot script applies cleanly")
@@ -734,5 +795,85 @@ mod tests {
             "continuous fast pan must not shatter into multiple shots: {fast_plan:?}"
         );
         assert_eq!(fast_plan.cuts_detected, 0, "{fast_plan:?}");
+        assert_eq!(fast_plan.camera_clips, vec![fast_plan.camera_clip.clone()]);
+        assert_eq!(fast_plan.shot_groups, 1);
+    }
+
+    #[test]
+    fn summarize_shots_orders_chronologically_and_counts_distinct_groups() {
+        use kerf_engine::analysis::camera_track::CameraShotResult;
+
+        let mk =
+            |index: usize, clip_id: &str, start_secs: f64, shot_group: usize| CameraShotResult {
+                index,
+                clip_id: clip_id.to_owned(),
+                start_secs,
+                end_secs: start_secs + 1.0,
+                regime: CameraTrackRegime::ParallaxSe3,
+                fov_deg: 40.0,
+                keyframes: Vec::new(),
+                tracked_points: 16,
+                inlier_points: 14,
+                mean_reproj_px: 0.25,
+                gric_homography: 120.0,
+                gric_essential: 80.0,
+                points_count: 14,
+                shot_group,
+                aligned_to_shot: (shot_group == 0 && index > 0).then_some(0),
+                alignment_inliers: if shot_group == 0 && index > 0 { 12 } else { 0 },
+            };
+        // A-B-A cutback supplied out of order: 3 shots sharing 2 distinct visual-location groups.
+        let shots = vec![
+            mk(2, "cam3", 2.0, 0),
+            mk(0, "cam1", 0.0, 0),
+            mk(1, "cam2", 1.0, 1),
+        ];
+        let (clips, groups) = summarize_shots(&shots);
+        assert_eq!(clips, vec!["cam1", "cam2", "cam3"]);
+        assert_eq!(groups, 2);
+
+        let plan = TrackCameraPlan {
+            camera_clip: clips[0].clone(),
+            camera_clips: clips.clone(),
+            shots: shots.len(),
+            shot_groups: groups,
+            cuts_detected: 2,
+            full_script: String::new(),
+            regime: CameraTrackRegime::ParallaxSe3,
+            fov_deg: 41.236,
+            keyframes: 15,
+            mean_reproj_px: 0.2468,
+            elapsed_ms: 42.34,
+        };
+        let ev = plan.to_ready_event();
+        assert_eq!(ev.status, TrackCameraStatus::Ready);
+        assert_eq!(ev.camera_clip.as_deref(), Some("cam1"));
+        assert_eq!(ev.camera_clips, vec!["cam1", "cam2", "cam3"]);
+        assert_eq!(ev.shots, Some(3));
+        assert_eq!(ev.shot_groups, Some(2));
+        assert_eq!(ev.cuts_detected, Some(2));
+        assert_eq!(ev.regime.as_deref(), Some("parallax_se3"));
+        assert_eq!(ev.fov_deg, Some(41.24));
+        assert_eq!(ev.mean_reproj_px, Some(0.247));
+        assert_eq!(ev.elapsed_ms, Some(42.3));
+
+        let wire = serde_json::to_value(Event::TrackCamera(ev.clone())).unwrap();
+        assert_eq!(wire["cameraClip"], "cam1");
+        assert_eq!(
+            wire["cameraClips"],
+            serde_json::json!(["cam1", "cam2", "cam3"])
+        );
+        assert_eq!(wire["shotGroups"], 2);
+        let decoded: Event = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded, Event::TrackCamera(ev));
+
+        // Running event omits empty `cameraClips` and `None` `shotGroups`.
+        let running_wire = serde_json::to_value(Event::TrackCamera(TrackCameraEvent {
+            status: TrackCameraStatus::Running,
+            ..TrackCameraEvent::default()
+        }))
+        .unwrap();
+        assert!(running_wire.get("cameraClips").is_none());
+        assert!(running_wire.get("shotGroups").is_none());
     }
 }

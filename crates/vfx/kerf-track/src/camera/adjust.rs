@@ -88,19 +88,11 @@ impl RobustLoss {
 /// Exact closed-form `SO(3)` left Jacobian `V(ω) = I + ((1 - cos θ)/θ²)[ω]× + ((θ - sin θ)/θ³)[ω]×²`
 /// used by the Lie group `SE(3)` exponential map `exp(ξ̂) = [exp([ω]×), V(ω) ρ; 0, 1]`.
 pub fn so3_left_jacobian(omega: Vector) -> Matrix {
-    let k = skew(omega);
-    let k2 = product(&k, &k);
-    let theta2 = dot(omega, omega);
-    let (a, b) = if theta2 < 1e-12 {
-        (0.5 - theta2 / 24.0, (1.0 / 6.0) - theta2 / 120.0)
-    } else {
-        let theta = theta2.sqrt();
-        (
-            (1.0 - theta.cos()) / theta2,
-            (theta - theta.sin()) / (theta2 * theta),
-        )
-    };
-    plus_scaled(&plus_scaled(&IDENTITY, &k, a), &k2, b)
+    from_columns(
+        kerf_geom::lie::left_jacobian_apply(omega, [1.0, 0.0, 0.0]),
+        kerf_geom::lie::left_jacobian_apply(omega, [0.0, 1.0, 0.0]),
+        kerf_geom::lie::left_jacobian_apply(omega, [0.0, 0.0, 1.0]),
+    )
 }
 
 /// Exact Lie-group `SE(3)` left-perturbation update `T' = exp(ξ̂) · T` for `ξ = (ω, ρ) ∈ se(3)`:
@@ -109,9 +101,11 @@ pub fn se3_left_update(view: &View, xi: [f64; 6]) -> View {
     let omega = [xi[0], xi[1], xi[2]];
     let rho = [xi[3], xi[4], xi[5]];
     let dr = rotation(omega);
-    let v = so3_left_jacobian(omega);
     let new_turn = product(&dr, &view.turn);
-    let new_shift = add(apply(&dr, view.shift()), apply(&v, rho));
+    let new_shift = add(
+        apply(&dr, view.shift()),
+        kerf_geom::lie::left_jacobian_apply(omega, rho),
+    );
     View::from_shift(new_turn, new_shift)
 }
 
@@ -901,5 +895,39 @@ mod tests {
             inlier_rmse < 0.05,
             "Cauchy SE(3) BA failed to reject gross outliers: inlier_rmse={inlier_rmse:.4}"
         );
+    }
+
+    #[test]
+    fn lie_left_jacobian_and_exp_match_kerf_geom_sign_convention() {
+        let omegas = [
+            [0.0, 0.0, 0.0],
+            [1e-10, -2e-10, 3e-10],
+            [1e-5, 2e-5, -1.5e-5],
+            [0.3, -0.5, 0.4],
+            [-1.2, 0.8, -1.5],
+        ];
+        let rho = [0.7, -1.3, 2.1];
+        for omega in omegas {
+            let v_mat = so3_left_jacobian(omega);
+            let via_mat = apply(&v_mat, rho);
+            let via_lie = kerf_geom::lie::left_jacobian_apply(omega, rho);
+            let roundtrip = kerf_geom::lie::left_jacobian_inv_apply(omega, via_mat);
+            assert!(
+                length(minus(via_mat, via_lie)) < 1e-14,
+                "left Jacobian mismatch for {omega:?}"
+            );
+            assert!(
+                length(minus(roundtrip, rho)) < 1e-13,
+                "left Jacobian inverse mismatch for {omega:?}"
+            );
+
+            // Verify exact sign convention: `exp([ω]×) v == Quat::exp(ω).rotate_vec(v)`.
+            let r_mat = apply(&rotation(omega), rho);
+            let r_quat = kerf_geom::lie::Quat::exp(omega).rotate_vec(rho);
+            assert!(
+                length(minus(r_mat, r_quat)) < 1e-13,
+                "SO(3) exp sign mismatch for {omega:?}: mat={r_mat:?} quat={r_quat:?}"
+            );
+        }
     }
 }

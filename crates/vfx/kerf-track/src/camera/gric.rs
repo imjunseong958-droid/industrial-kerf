@@ -68,7 +68,9 @@ fn mul_h(a: &Homography, b: &Homography) -> Homography {
     Homography(out)
 }
 
-fn is_plausible_homography(h: &Homography, w: f64, h_px: f64, max_shift: f64) -> bool {
+/// Whether a planar homography `h` maps the `w × h_px` frame without projective fold-over,
+/// extreme corner shift (`> max_shift`), or implausible area distortion (`[0.25×, 4.0×]`).
+pub(super) fn is_plausible_homography(h: &Homography, w: f64, h_px: f64, max_shift: f64) -> bool {
     let d = determinant(&h.0);
     if !d.is_finite() || d <= 1e-4 || d > 1e4 {
         return false;

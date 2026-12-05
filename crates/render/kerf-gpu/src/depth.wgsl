@@ -77,6 +77,7 @@ const DOWN: i32 = 16;
 const AMBIENT: u32 = 0u;
 const POINT: u32 = 1u;
 const DIRECTIONAL: u32 = 2u;
+const SH: u32 = 4u;
 
 const TAKES_NOTHING: f32 = 0.0;
 const TAKES_SOME: f32 = 1.0;
@@ -773,6 +774,55 @@ fn table_toward(start: u32, normal: vec3<f32>) -> vec3<f32> {
     return mix(top, bottom, lower_part);
 }
 
+// Order-2 real Spherical Harmonics irradiance `E(n)` for unit world normal `normal = (x, y, z)`.
+// Exact unnormalized 9-term polynomial basis matching `three_d.rs::eval_sh_order2`,
+// `world_atlas.rs`, and `python/kerf/world.py`:
+// `B(n) = [1.0, ny, nz, nx, nx*ny, ny*nz, 3*nz*nz - 1.0, nx*nz, nx*nx - ny*ny]`.
+fn sh_eval(off: u32, normal: vec3<f32>) -> vec3<f32> {
+    let x = normal.x;
+    let y = normal.y;
+    let z = normal.z;
+    let b0 = 1.0;
+    let b1 = y;
+    let b2 = z;
+    let b3 = x;
+    let b4 = x * y;
+    let b5 = y * z;
+    let b6 = 3.0 * z * z - 1.0;
+    let b7 = x * z;
+    let b8 = x * x - y * y;
+    let r = floats[off] * b0
+        + floats[off + 1u] * b1
+        + floats[off + 2u] * b2
+        + floats[off + 3u] * b3
+        + floats[off + 4u] * b4
+        + floats[off + 5u] * b5
+        + floats[off + 6u] * b6
+        + floats[off + 7u] * b7
+        + floats[off + 8u] * b8;
+    let g_off = off + 9u;
+    let g = floats[g_off] * b0
+        + floats[g_off + 1u] * b1
+        + floats[g_off + 2u] * b2
+        + floats[g_off + 3u] * b3
+        + floats[g_off + 4u] * b4
+        + floats[g_off + 5u] * b5
+        + floats[g_off + 6u] * b6
+        + floats[g_off + 7u] * b7
+        + floats[g_off + 8u] * b8;
+    let b_off = off + 18u;
+    let b = floats[b_off] * b0
+        + floats[b_off + 1u] * b1
+        + floats[b_off + 2u] * b2
+        + floats[b_off + 3u] * b3
+        + floats[b_off + 4u] * b4
+        + floats[b_off + 5u] * b5
+        + floats[b_off + 6u] * b6
+        + floats[b_off + 7u] * b7
+        + floats[b_off + 8u] * b8;
+    return max(vec3<f32>(r, g, b), vec3<f32>(0.0));
+}
+
 // Per-clip PBR material `[roughness, metallic, emissive, 0.0]`, defaulting to legacy matte.
 fn clip_material(clip_id: u32) -> vec4<f32> {
     if clip_id < scene.tlas.w {
@@ -928,6 +978,17 @@ fn shade_with(
                 let raw_scale = n_dot_l * through;
                 let scale = select(raw_scale, cel_quantize(raw_scale, mat.w), mat.w >= 1.5);
                 sum += (diff + spec) * color * scale;
+            }
+        } else if kind == SH {
+            if scene.lights[index].what.z != 0u {
+                let sh_off = scene.lights[index].what.y;
+                let diff_sh = sh_eval(sh_off, n) * color;
+                if legacy {
+                    sum += albedo * diff_sh;
+                } else {
+                    let spec_sh = sh_eval(sh_off, refl) * color;
+                    sum += k_d_ibl * diff_sh + r_spec_ibl * spec_sh;
+                }
             }
         } else if scene.lights[index].what.z != 0u {
             let table_idx = scene.lights[index].what.y;
@@ -1482,13 +1543,49 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
             col = vc0 * b0 + vc1 * b1 + vc2 * b2;
             let tex_plus_1 = u32(raster_tris[base + 18u] + 0.5);
             if tex_plus_1 > 0u {
+                let tex_first = tex_plus_1 - 1u;
                 let uv0 = vec2(raster_tris[ab + 9u], raster_tris[ab + 10u]);
                 let uv1 = vec2(raster_tris[ab + 11u], raster_tris[ab + 12u]);
                 let uv2 = vec2(raster_tris[ab + 13u], raster_tris[ab + 14u]);
                 let uv = uv0 * b0 + uv1 * b1 + uv2 * b2;
-                let lod = raster_tris[ab + 15u];
+                // Per-pixel analytical perspective-correct screen-space UV Jacobian:
+                // vertex coordinates are in 2x2 MSAA subpixels (1 full output pixel = 2.0 units)
+                // and `s_sum = area / ahead`, so `duv/dpx = (2.0 * ahead / area) * sum_i (ds_i/dsx)(uv_i - uv)`.
+                var lod = raster_tris[ab + 15u];
+                let area_tri = raster_tris[base + 22u];
+                if area_tri > 1e-12 && best_z[s] > 0.0 {
+                    let ax_t = raster_tris[base];
+                    let ay_t = raster_tris[base + 1u];
+                    let iz0_t = raster_tris[base + 2u];
+                    let bx_t = raster_tris[base + 3u];
+                    let by_t = raster_tris[base + 4u];
+                    let iz1_t = raster_tris[base + 5u];
+                    let cx_t = raster_tris[base + 6u];
+                    let cy_t = raster_tris[base + 7u];
+                    let iz2_t = raster_tris[base + 8u];
+                    let inv_s_px = (2.0 * best_z[s]) / area_tri;
+                    let du0 = uv0 - uv;
+                    let du1 = uv1 - uv;
+                    let du2 = uv2 - uv;
+                    let duv_dx = (
+                        du0 * ((by_t - cy_t) * iz0_t)
+                        + du1 * ((cy_t - ay_t) * iz1_t)
+                        + du2 * ((ay_t - by_t) * iz2_t)
+                    ) * inv_s_px;
+                    let duv_dy = (
+                        du0 * ((cx_t - bx_t) * iz0_t)
+                        + du1 * ((ax_t - cx_t) * iz1_t)
+                        + du2 * ((bx_t - ax_t) * iz2_t)
+                    ) * inv_s_px;
+                    let tex_size = vec2<f32>(
+                        f32(raster_tex[tex_first * 4u + 1u]),
+                        f32(raster_tex[tex_first * 4u + 2u]),
+                    );
+                    let rho = max(length(duv_dx * tex_size), length(duv_dy * tex_size));
+                    lod = log2(max(rho, 1.0));
+                }
                 let wrap_bits = u32(raster_tris[base + 19u] + 0.5);
-                col = col * raster_sample_tex(tex_plus_1 - 1u, uv, lod, wrap_bits);
+                col = col * raster_sample_tex(tex_first, uv, lod, wrap_bits);
             }
         } else {
             col = vec3(

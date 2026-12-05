@@ -2,6 +2,7 @@
 import hashlib
 import http.client
 import json
+import os
 import tempfile
 import threading
 import time
@@ -96,6 +97,147 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.ask("GET", path)[1], {"state": "cancelled"})
         # Asked again, it is as it was.
         self.assertEqual(self.ask("POST", f"{path}/cancel")[1], {"state": "cancelled"})
+
+    def test_prompt_json_sidecar_is_preserved_in_store_and_returned_on_job_and_preview(self):
+        class PlainModel:
+            SPEC = {
+                "about": "writes only out, no sidecar",
+                "size": [64, 64],
+                "rate": 16.0,
+                "seconds": 1.0,
+                "reads": [],
+                "more": {},
+            }
+
+            @staticmethod
+            def generate(request, out, report, stopped):
+                with open(out, "wb") as f:
+                    f.write(b"plain-output-bytes")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            token = keys.add(tmp, "sidecar-test")
+            httpd = server.make_server(
+                tmp,
+                "127.0.0.1:0",
+                {"proxy-vfx": models.load("proxy-vfx"), "plain": PlainModel},
+            )
+            port = httpd.server_address[1]
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+
+            def call(method, path, body=None, parse_json=True):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                headers = {"Authorization": f"Bearer {token}"}
+                if isinstance(body, (dict, list)):
+                    body = json.dumps(body).encode("utf-8")
+                conn.request(method, path, body=body, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                conn.close()
+                if not parse_json:
+                    return resp.status, raw
+                return resp.status, (json.loads(raw) if raw else None)
+
+            try:
+                # 1. Batch job (`POST /v1/generations`) with `proxy-vfx` emits `{out}.prompt.json`.
+                status, created = call(
+                    "POST",
+                    "/v1/generations",
+                    self.request(
+                        model="proxy-vfx",
+                        prompt="abduct the crate",
+                        seconds=2.0,
+                        seed=11,
+                        out="abduct.glb",
+                        more={"op": "abduct", "start": 0.4, "duration": 1.2, "strength": 1.0},
+                    ),
+                )
+                self.assertEqual(status, 201)
+                job_id = created["id"]
+                job_path = f"/v1/generations/{job_id}"
+
+                deadline = time.monotonic() + 15
+                state = None
+                while time.monotonic() < deadline:
+                    status, state = call("GET", job_path)
+                    self.assertEqual(status, 200)
+                    if state["state"] in ("done", "failed", "cancelled"):
+                        break
+                    time.sleep(0.02)
+
+                self.assertEqual(state["state"], "done")
+                self.assertIn("out", state)
+                self.assertIn("prompt_id", state)
+                self.assertIn("prompt_meta", state)
+
+                # Work directory was cleaned up, yet both primary output and sidecar persist in Store.
+                work_dir = os.path.join(tmp, "work", job_id)
+                deadline_rm = time.monotonic() + 5
+                while os.path.exists(work_dir) and time.monotonic() < deadline_rm:
+                    time.sleep(0.01)
+                self.assertFalse(os.path.exists(work_dir))
+
+                status, glb_bytes = call("GET", f"/v1/files/{state['out']}", parse_json=False)
+                self.assertEqual(status, 200)
+                self.assertEqual(glb_bytes[:4], b"glTF")
+
+                self.assertEqual(call("HEAD", f"/v1/files/{state['prompt_id']}", parse_json=False)[0], 200)
+                status, sidecar_bytes = call("GET", f"/v1/files/{state['prompt_id']}", parse_json=False)
+                self.assertEqual(status, 200)
+                self.assertEqual(hashlib.sha256(sidecar_bytes).hexdigest(), state["prompt_id"])
+                sidecar_json = json.loads(sidecar_bytes.decode("utf-8"))
+                self.assertEqual(sidecar_json, state["prompt_meta"])
+                self.assertEqual(sidecar_json["operator"], "abduct")
+                self.assertEqual(sidecar_json["regime"]["name"], "full_abduction")
+                self.assertIn("abduct", sidecar_json["prompt"].lower())
+
+                # Terminal immutability: cancel after completion returns the identical DONE payload.
+                status, after_cancel = call("POST", f"{job_path}/cancel")
+                self.assertEqual(status, 200)
+                self.assertEqual(after_cancel, state)
+
+                # 2. Synchronous preview (`POST /v1/preview`) also preserves the `.prompt.json` sidecar.
+                status, preview = call(
+                    "POST",
+                    "/v1/preview",
+                    self.request(
+                        model="proxy-vfx",
+                        prompt="abduct preview",
+                        seconds=2.0,
+                        seed=12,
+                        out="preview.glb",
+                        more={"op": "abduct", "start": 0.4, "duration": 1.2, "strength": 0.5},
+                    ),
+                )
+                self.assertEqual(status, 200)
+                self.assertIn("prompt_id", preview)
+                self.assertIn("prompt_meta", preview)
+                self.assertEqual(preview["prompt_meta"]["regime"]["name"], "abort_and_release")
+                status, prev_sidecar = call("GET", f"/v1/files/{preview['prompt_id']}", parse_json=False)
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(prev_sidecar.decode("utf-8")), preview["prompt_meta"])
+
+                # 3. Models without a `.prompt.json` sidecar keep exact backwards-compatible DONE shape.
+                status, plain_created = call(
+                    "POST",
+                    "/v1/generations",
+                    self.request(model="plain", out="plain.bin"),
+                )
+                self.assertEqual(status, 201)
+                plain_path = f"/v1/generations/{plain_created['id']}"
+                deadline = time.monotonic() + 10
+                plain_state = None
+                while time.monotonic() < deadline:
+                    _, plain_state = call("GET", plain_path)
+                    if plain_state["state"] in ("done", "failed", "cancelled"):
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(set(plain_state.keys()), {"state", "out"})
+                self.assertEqual(plain_state["state"], "done")
+            finally:
+                httpd.shutdown()
+                httpd.worker.stopping.set()
+                httpd.server_close()
 
 
 if __name__ == "__main__":

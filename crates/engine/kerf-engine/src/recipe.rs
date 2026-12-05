@@ -1293,6 +1293,7 @@ impl Making<'_> {
                 Step::Render { .. } if drawn[index] => {}
                 Step::Render {
                     sequence,
+                    to,
                     size,
                     rate,
                     only_filmed,
@@ -1302,46 +1303,123 @@ impl Making<'_> {
                 } => {
                     let catalog = kerf_model::look::load_project_catalog(self.directory)
                         .unwrap_or_else(|_| kerf_model::Catalog::bundled_arc());
-                    let together = drawn_together(&recipe.steps, index);
-                    let opts = together
-                        .iter()
-                        .map(|at| {
-                            let Step::Render {
-                                to, pass, matte, ..
-                            } = &recipe.steps[*at]
-                            else {
-                                unreachable!("only render steps are drawn together");
-                            };
-                            drawn[*at] = true;
-                            RenderOptions {
-                                output: self.file_for(to).to_string_lossy().into_owned(),
-                                project_dir: Some(self.directory.to_path_buf()),
-                                catalog: Some(std::sync::Arc::clone(&catalog)),
-                                size: *size,
-                                rate: *rate,
-                                pass: *pass,
-                                matte: matte.iter().cloned().collect(),
-                                only_filmed: *only_filmed,
-                                // What a step makes is for a model to follow, or a shot of its
-                                // own: a picture, with no sound.
-                                sound: false,
-                                ..RenderOptions::default()
+                    let target_path = self.file_for(to);
+                    if is_kpb_path(&target_path) {
+                        if self.cancellation.is_cancelled() {
+                            return Err(EngineError::Cancelled);
+                        }
+                        drawn[index] = true;
+                        let mut resolved = self.project.clone();
+                        resolved.resolve_paths(&catalog, self.directory);
+                        let range = part_of(&resolved, sequence, *from, *seconds)?;
+                        if *only_filmed
+                            && let Some(seq_mut) = resolved
+                                .sequences
+                                .iter_mut()
+                                .find(|s| s.id == sequence.as_str())
+                        {
+                            *seq_mut = seq_mut.only_filmed();
+                        }
+                        let seq = crate::program::program_sequence(&resolved, Some(sequence))?;
+                        let out_size = size.unwrap_or((seq.width, seq.height));
+                        let fps = rate
+                            .map(|r| r.fps())
+                            .unwrap_or_else(|| seq.rate.fps())
+                            .round()
+                            .clamp(1.0, 240.0) as u32;
+                        let (start_at, span_secs) = match range {
+                            Some((start, end)) => {
+                                (start, (end.seconds() - start.seconds()).max(0.0))
                             }
-                        })
-                        .collect::<Vec<_>>();
-                    let mut resolved = self.project.clone();
-                    resolved.resolve_paths(&catalog, self.directory);
-                    let range = part_of(&resolved, sequence, *from, *seconds)?;
-                    render_passes_with_cancellation(
-                        &resolved,
-                        Some(sequence),
-                        range,
-                        &opts,
-                        self.cancellation,
-                        Some(|done: f64| {
-                            on_line(&format!("rendering {sequence}: {:.0}%", done * 100.0));
-                        }),
-                    )?;
+                            None => (kerf_model::Time::ZERO, seq.duration().seconds().max(0.0)),
+                        };
+                        let frame_count = ((span_secs * f64::from(fps)).round() as usize).max(1);
+                        const KPB_PASSES: &[(&str, Pass)] = &[
+                            ("clay", Pass::Clay),
+                            ("depth", Pass::Depth),
+                            ("normals", Pass::Normals),
+                            ("ids", Pass::Ids),
+                            ("motion", Pass::Motion),
+                        ];
+                        let spec = crate::render::still::MultipassBundleSpec {
+                            sequence: Some(sequence),
+                            passes: KPB_PASSES,
+                            size: out_size,
+                            fps,
+                            frame_count,
+                            still_at: None,
+                            include_clean_bg: true,
+                            clean_plate: true,
+                        };
+                        on_line(&format!("rendering {sequence}: 0%"));
+                        let report = if start_at == kerf_model::Time::ZERO {
+                            crate::render::still::write_multipass_bundle_with_catalog(
+                                &resolved,
+                                &catalog,
+                                &spec,
+                                &target_path,
+                            )?
+                        } else {
+                            crate::render::still::write_multipass_bundle_from_with_catalog(
+                                &resolved,
+                                &catalog,
+                                &spec,
+                                start_at,
+                                &target_path,
+                            )?
+                        };
+                        on_line(&format!(
+                            "rendering {sequence}: 100% ({} frames, {} passes, {} bytes)",
+                            report.frames,
+                            report.passes.len(),
+                            report.bytes
+                        ));
+                    } else {
+                        let together = drawn_together(&recipe.steps, index);
+                        let opts = together
+                            .iter()
+                            .filter_map(|at| {
+                                let Step::Render {
+                                    to, pass, matte, ..
+                                } = &recipe.steps[*at]
+                                else {
+                                    unreachable!("only render steps are drawn together");
+                                };
+                                let path = self.file_for(to);
+                                if is_kpb_path(&path) {
+                                    return None;
+                                }
+                                drawn[*at] = true;
+                                Some(RenderOptions {
+                                    output: path.to_string_lossy().into_owned(),
+                                    project_dir: Some(self.directory.to_path_buf()),
+                                    catalog: Some(std::sync::Arc::clone(&catalog)),
+                                    size: *size,
+                                    rate: *rate,
+                                    pass: *pass,
+                                    matte: matte.iter().cloned().collect(),
+                                    only_filmed: *only_filmed,
+                                    // What a step makes is for a model to follow, or a shot of its
+                                    // own: a picture, with no sound.
+                                    sound: false,
+                                    ..RenderOptions::default()
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        let mut resolved = self.project.clone();
+                        resolved.resolve_paths(&catalog, self.directory);
+                        let range = part_of(&resolved, sequence, *from, *seconds)?;
+                        render_passes_with_cancellation(
+                            &resolved,
+                            Some(sequence),
+                            range,
+                            &opts,
+                            self.cancellation,
+                            Some(|done: f64| {
+                                on_line(&format!("rendering {sequence}: {:.0}%", done * 100.0));
+                            }),
+                        )?;
+                    }
                 }
                 Step::Generate(ask) => {
                     let request =
@@ -1498,6 +1576,13 @@ fn request_file(working: &Path, steps: &[Step], index: usize) -> PathBuf {
     } else {
         working.join(model::REQUEST_FILE)
     }
+}
+
+/// Whether `file` is named as a lossless Kerf Pass Bundle (`.kpb`, case-insensitive).
+fn is_kpb_path(file: &Path) -> bool {
+    file.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("kpb"))
 }
 
 /// Whether `file` is named as a picture in motion is.
@@ -1744,3 +1829,141 @@ pub fn words(line: &str) -> std::result::Result<Vec<String>, String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod kpb_tests {
+    use super::model::{Catalog as ModelCatalog, CatalogModel, Generation, Generator};
+    use super::*;
+
+    struct CopyGuideGenerator {
+        catalog: ModelCatalog,
+    }
+
+    impl CopyGuideGenerator {
+        fn new() -> Self {
+            Self {
+                catalog: ModelCatalog {
+                    models: vec![CatalogModel {
+                        provider: "stub".to_owned(),
+                        name: "stub".to_owned(),
+                        spec: None,
+                        by: "kpb test".to_owned(),
+                    }],
+                    ..ModelCatalog::default()
+                },
+            }
+        }
+    }
+
+    impl Generator for CopyGuideGenerator {
+        fn catalog(&self) -> &ModelCatalog {
+            &self.catalog
+        }
+
+        fn generate(&self, generation: &Generation, _: &mut dyn FnMut(&str)) -> Result<()> {
+            let guide = generation
+                .request
+                .guide
+                .as_deref()
+                .ok_or_else(|| EngineError::msg("expected guide path in request"))?;
+            std::fs::copy(guide, &generation.request.out)?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn render_step_targeting_kpb_emits_valid_lossless_kpb1_bundle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let directory = dir.path();
+
+        // 1. Intermediate `render s1 {passes.kpb}` step feeding a `generate` step.
+        let doc = concat!(
+            "kerf 1\n",
+            "project name=\"kpb_recipe\"\n",
+            "media m1 path=\"shots/rendered.kpb\" rate=16 dur=8f video=160x96\n",
+            "  render s1 {passes.kpb} size=160x96 rate=16\n",
+            "  generate model=stub prompt=\"test\" guide={passes.kpb}\n",
+            "sequence s1 rate=16 size=320x192 audio=48000\n",
+            "  track V1 video\n",
+            "    clip bg_shell gen=mesh@1 at=0f dur=8f\n",
+            "      set kind=room height=4.0 z=2.0\n",
+            "  track V2 video\n",
+            "    clip fg_0 gen=mesh@1 at=0f dur=8f\n",
+            "      set kind=box height=0.6 x={0f:-0.15 7f:0.15} y=0 z=2.0 rotate_y=25\n",
+        );
+        let project = kerf_lang::parse_document(doc, kerf_model::Catalog::builtin())
+            .expect("valid recipe doc")
+            .project;
+        let generator = CopyGuideGenerator::new();
+        let token = CancellationToken::new();
+        let p = plan(&project, directory, "m1", &generator).expect("plan succeeds");
+        let mut lines = Vec::new();
+        let made = make(&project, directory, &p, &generator, &token, |line| {
+            lines.push(line.to_owned());
+        })
+        .expect("make succeeds without FFmpeg");
+
+        assert_eq!(made.take, 1);
+        let work_kpb = directory.join("shots/rendered.takes/001.work/passes.kpb");
+        assert!(work_kpb.is_file(), "working passes.kpb must exist");
+        let raw = std::fs::read(&work_kpb).expect("read passes.kpb");
+        assert!(
+            raw.starts_with(b"KPB1"),
+            "output must start with KPB1 magic"
+        );
+
+        let bundle = crate::render::still::read_multipass_bundle(&work_kpb)
+            .expect("passes.kpb must decode as valid KPB1 bundle");
+        assert_eq!(
+            (bundle.width, bundle.height, bundle.frames, bundle.fps),
+            (160, 96, 8, 16)
+        );
+        let names: Vec<&str> = bundle.passes.iter().map(|p| p.name.as_str()).collect();
+        for required in ["clay", "depth", "normals", "ids", "motion", "bg"] {
+            assert!(
+                names.contains(&required),
+                "KPB1 bundle missing pass `{required}`: {names:?}"
+            );
+        }
+        let depth = bundle.passes.iter().find(|p| p.name == "depth").unwrap();
+        assert_eq!((depth.channels, depth.bytes_per_channel), (1, 2));
+
+        // Take record & freshness caching must work cleanly on the produced take.
+        let mut updated_proj = project.clone();
+        updated_proj.media[0].path = made.stored.clone();
+        let recorded =
+            takes(&updated_proj, directory, updated_proj.media("m1").unwrap()).expect("takes");
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].chosen && recorded[0].changed.is_empty());
+
+        // 2. Direct `render s1 {out}` with uppercase `.KPB` extension + `from`/`seconds` sub-range.
+        let doc_sub = concat!(
+            "kerf 1\n",
+            "project name=\"kpb_subrange\"\n",
+            "media m2 path=\"shots/sub.KPB\" rate=16 dur=4f video=128x64\n",
+            "  render s1 {out} size=128x64 rate=16 from=0.25 seconds=0.25\n",
+            "sequence s1 rate=16 size=320x192 audio=48000\n",
+            "  track V1 video\n",
+            "    clip fg_0 gen=mesh@1 at=0f dur=8f\n",
+            "      set kind=box height=0.6 x={0f:-0.2 7f:0.2} y=0 z=2.0\n",
+        );
+        let proj_sub = kerf_lang::parse_document(doc_sub, kerf_model::Catalog::builtin())
+            .expect("valid subrange kpb doc")
+            .project;
+        let p2 = plan(&proj_sub, directory, "m2", &generator).expect("plan m2");
+        let made2 = make(&proj_sub, directory, &p2, &generator, &token, |_| {})
+            .expect("make direct .KPB subrange");
+        let out_kpb = directory.join(&made2.stored);
+        let sub_bundle = crate::render::still::read_multipass_bundle(&out_kpb)
+            .expect("direct .KPB bundle decodes");
+        assert_eq!(
+            (
+                sub_bundle.width,
+                sub_bundle.height,
+                sub_bundle.frames,
+                sub_bundle.fps
+            ),
+            (128, 64, 4, 16)
+        );
+    }
+}

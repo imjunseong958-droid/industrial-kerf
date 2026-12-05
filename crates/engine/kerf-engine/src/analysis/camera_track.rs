@@ -17,11 +17,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use kerf_compose::{ComposeOptions, Compositor, Pass};
-use kerf_model::{Catalog, Clip, Content, Project, Sequence, Time, Track, TrackKind};
+use kerf_model::{
+    Catalog, Clip, ColorSpace, Content, Id, Media, Project, Rate, Sequence, Speed, Time, Track,
+    TrackKind,
+};
 use kerf_track::camera::{
     self,
     cuts::{compare_frames, segment_frames, ShotSegment},
-    CameraRegime, SolveOptions, SolvedCamera,
+    CameraRegime, Frame, ShotAlignment, SolveOptions, SolvedCamera, SolvedShot,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -39,6 +42,9 @@ const MAX_TOTAL_WORK_FRAMES: usize = 720;
 const CUT_SCAN_WIDTH: f64 = 160.0;
 /// Maximum coarse probe frames per editorial interval before bisection.
 const MAX_COARSE_SCAN_FRAMES: usize = 120;
+/// Maximum distinct shot-group representatives retained for cross-shot $\mathrm{Sim}(3)$
+/// visual relocalization to keep multi-location edits bounded in runtime.
+const MAX_RELOCALIZE_GROUPS: usize = 4;
 
 /// Physical camera motion regime selected automatically via Torr's GRIC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +152,21 @@ pub struct CameraShotResult {
     pub mean_reproj_px: f64,
     pub gric_homography: f64,
     pub gric_essential: f64,
+    /// Number of triangulated 3D sparse points recovered for this shot.
+    #[serde(default)]
+    pub points_count: usize,
+    /// Visual-location group id (`0, 1, ...`); shots sharing a `shot_group` live in the same
+    /// unified $\mathrm{Sim}(3)$ world gauge.
+    #[serde(default)]
+    pub shot_group: usize,
+    /// Representative shot index this shot was aligned into via cross-shot $\mathrm{Sim}(3)$
+    /// relocalization, if any.
+    #[serde(default)]
+    pub aligned_to_shot: Option<usize>,
+    /// Number of verified 3D $\mathrm{Sim}(3)$ inliers supporting cross-shot alignment (`0`
+    /// for group representatives or unaligned shots).
+    #[serde(default)]
+    pub alignment_inliers: usize,
 }
 
 /// Complete output of zero-model camera tracking (single-shot or multi-shot).
@@ -191,6 +212,13 @@ fn frame_luma_downsampled(rgba: &[u8], w: usize, h: usize, dw: usize, dh: usize)
     out
 }
 
+struct DenseFallbackSolve {
+    keyframes: Vec<CameraKeyframe>,
+    tracked_points: usize,
+    inlier_points: usize,
+    mean_reproj_px: f64,
+}
+
 /// Robust Huber-IRLS 2D similarity `(tx, ty, zoom_alpha)` fallback over dense optical flow when
 /// epipolar feature tracking collapses to `Static` on pure-zoom or stepped-frame anime footage.
 fn fallback_dense_2d_zoom_pan(
@@ -198,7 +226,7 @@ fn fallback_dense_2d_zoom_pan(
     timestamps_secs: &[f64],
     base_fov: f64,
     exclude_bbox: Option<[f64; 4]>,
-) -> Option<Vec<CameraKeyframe>> {
+) -> Option<DenseFallbackSolve> {
     let n = frames.len();
     if n < 3 {
         return None;
@@ -214,6 +242,12 @@ fn fallback_dense_2d_zoom_pan(
     let cy = 0.5 * dh as f64;
     let half_tan0 = (0.5 * base_fov.to_radians()).tan().max(1e-4);
     let f_px = 0.5 * dh as f64 / half_tan0;
+    // Anchor frame-0 eye at `z_world = -f_norm` so the `z = 0` plane fills the frame for any
+    // `base_fov != 40°` (matching `gric.rs` and `static_fallback_shot`).
+    let rest_dist = 0.5 / (KERF_RESTING_FOV_DEG.to_radians() * 0.5).tan();
+    let f_norm = 0.5 / half_tan0;
+    let z_origin = rest_dist - f_norm;
+    let scale_to_work = h as f64 / dh.max(1) as f64;
 
     let mut cum_log_scale = 0.0f64;
     let mut cum_pan_deg = 0.0f64;
@@ -223,7 +257,7 @@ fn fallback_dense_2d_zoom_pan(
         at_secs: timestamps_secs[0],
         x: 0.0,
         y: 0.0,
-        z: 0.0,
+        z: z_origin,
         pan: 0.0,
         tilt: 0.0,
         roll: 0.0,
@@ -231,7 +265,7 @@ fn fallback_dense_2d_zoom_pan(
     });
 
     // Compute per-pair pyramidal dense optical flow + Huber-IRLS 2D similarity in parallel.
-    let deltas: Vec<(f64, f64, f64)> = (1..n)
+    let deltas: Vec<(f64, f64, f64, usize, usize, f64)> = (1..n)
         .into_par_iter()
         .map(|k| {
             let flow = crate::analysis::interior_flow::compute_dense_flow_pyr(
@@ -265,7 +299,7 @@ fn fallback_dense_2d_zoom_pan(
                 }
             }
             if samples.len() < 24 {
-                return (0.0, 0.0, 0.0);
+                return (0.0, 0.0, 0.0, 0, 0, 0.0);
             }
             // 4-step Huber IRLS solving `u ≈ tx + alpha * rx`, `v ≈ ty + alpha * ry`.
             let (mut tx, mut ty, mut alpha) = (0.0f64, 0.0f64, 0.0f64);
@@ -299,12 +333,48 @@ fn fallback_dense_2d_zoom_pan(
                     ty = (b1 - a12 * alpha) / a00;
                 }
             }
-            (tx, ty, alpha)
+            let mut inliers = 0usize;
+            let mut inlier_err_sum = 0.0f64;
+            let mut all_err_sum = 0.0f64;
+            for &(rx, ry, ux, vy) in &samples {
+                let r_down = (ux - (tx + alpha * rx)).hypot(vy - (ty + alpha * ry));
+                let r_work = r_down * scale_to_work;
+                all_err_sum += r_work;
+                if r_down <= 1.5 {
+                    inliers += 1;
+                    inlier_err_sum += r_work;
+                }
+            }
+            let err_sum = if inliers > 0 {
+                inlier_err_sum
+            } else {
+                all_err_sum
+            };
+            (tx, ty, alpha, samples.len(), inliers, err_sum)
         })
         .collect();
 
-    for (idx, &(tx, ty, alpha)) in deltas.iter().enumerate() {
+    let mut total_samples = 0usize;
+    let mut total_inliers = 0usize;
+    let mut total_err_sum = 0.0f64;
+    let mut total_err_cnt = 0usize;
+    let mut valid_pairs = 0usize;
+
+    for (idx, &(tx, ty, alpha, pair_samples, pair_inliers, pair_err_sum)) in
+        deltas.iter().enumerate()
+    {
         let k = idx + 1;
+        if pair_samples > 0 {
+            valid_pairs += 1;
+            total_samples += pair_samples;
+            total_inliers += pair_inliers;
+            total_err_sum += pair_err_sum;
+            total_err_cnt += if pair_inliers > 0 {
+                pair_inliers
+            } else {
+                pair_samples
+            };
+        }
         // Background image shifting right (+tx) means camera panned left (-pan);
         // background expanding outward (+alpha) means camera zoomed in (smaller fov).
         // Use current instantaneous focal length `f_px * scale` so zoom does not bias pan/tilt.
@@ -318,7 +388,7 @@ fn fallback_dense_2d_zoom_pan(
             at_secs: timestamps_secs[k],
             x: 0.0,
             y: 0.0,
-            z: 0.0,
+            z: z_origin,
             pan: cum_pan_deg,
             tilt: cum_tilt_deg,
             roll: 0.0,
@@ -335,7 +405,19 @@ fn fallback_dense_2d_zoom_pan(
         .map(|k| k.pan.abs().max(k.tilt.abs()))
         .fold(0.0f64, f64::max);
     if max_zoom >= 2.2 || max_rot >= 1.8 {
-        Some(kfs)
+        let tracked_points = total_samples / valid_pairs.max(1);
+        let inlier_points = total_inliers / valid_pairs.max(1);
+        let mean_reproj_px = if total_err_cnt > 0 {
+            total_err_sum / total_err_cnt as f64
+        } else {
+            0.0
+        };
+        Some(DenseFallbackSolve {
+            keyframes: kfs,
+            tracked_points,
+            inlier_points,
+            mean_reproj_px,
+        })
     } else {
         None
     }
@@ -528,6 +610,11 @@ struct SolvedShotUnit {
     mean_reproj_px: f64,
     gric_homography: f64,
     gric_essential: f64,
+    solved_shot: Option<SolvedShot>,
+    points_count: usize,
+    shot_group: usize,
+    aligned_to_shot: Option<usize>,
+    alignment_inliers: usize,
 }
 
 fn static_fallback_shot(timestamps_secs: &[f64], fov: Option<f64>) -> SolvedShotUnit {
@@ -557,6 +644,11 @@ fn static_fallback_shot(timestamps_secs: &[f64], fov: Option<f64>) -> SolvedShot
         mean_reproj_px: 0.0,
         gric_homography: 0.0,
         gric_essential: 0.0,
+        solved_shot: None,
+        points_count: 0,
+        shot_group: 0,
+        aligned_to_shot: None,
+        alignment_inliers: 0,
     }
 }
 
@@ -600,24 +692,185 @@ fn solve_coherent_shot(
             "camera tracker produced no valid keyframes",
         ));
     }
+    let fov_deg = solved.shot.fov;
+    let mut tracked_points = solved.tracked_points;
+    let mut inlier_points = solved.inlier_points;
+    let mut mean_reproj_px = solved.shot.error;
+    let mut points_count = solved.shot.points.len();
+    let mut solved_shot = Some(solved.shot);
+
     if regime == CameraTrackRegime::Static
-        && let Some(fallback_kfs) =
-            fallback_dense_2d_zoom_pan(frames, timestamps_secs, solved.shot.fov, spec.exclude_bbox)
+        && let Some(fallback) =
+            fallback_dense_2d_zoom_pan(frames, timestamps_secs, fov_deg, spec.exclude_bbox)
     {
         regime = CameraTrackRegime::PureRotation;
-        keyframes = fallback_kfs;
+        keyframes = fallback.keyframes;
+        tracked_points = fallback.tracked_points;
+        inlier_points = fallback.inlier_points;
+        mean_reproj_px = fallback.mean_reproj_px;
+        points_count = 0;
+        solved_shot = None;
     }
 
     Ok(SolvedShotUnit {
         regime,
-        fov_deg: solved.shot.fov,
+        fov_deg,
         keyframes,
-        tracked_points: solved.tracked_points,
-        inlier_points: solved.inlier_points,
-        mean_reproj_px: solved.shot.error,
+        tracked_points,
+        inlier_points,
+        mean_reproj_px,
         gric_homography: solved.gric_homography,
         gric_essential: solved.gric_essential,
+        solved_shot,
+        points_count,
+        shot_group: 0,
+        aligned_to_shot: None,
+        alignment_inliers: 0,
     })
+}
+
+/// Choose the representative solved frame index inside `shot` maximizing the number of active
+/// triangulated 3D points (breaking ties toward the middle of `shot.cameras`).
+fn pick_representative_frame_idx(shot: &SolvedShot, frame_count: usize) -> Option<usize> {
+    if shot.cameras.is_empty() || frame_count == 0 {
+        return None;
+    }
+    let mid = shot.cameras.len() / 2;
+    shot.cameras
+        .iter()
+        .enumerate()
+        .filter(|(_, cam)| cam.frame < frame_count)
+        .max_by(|(ia, ca), (ib, cb)| {
+            let vis = |f: usize| {
+                shot.points
+                    .iter()
+                    .filter(|p| p.frame <= f && f <= p.last_frame)
+                    .count()
+            };
+            vis(ca.frame)
+                .cmp(&vis(cb.frame))
+                .then_with(|| ib.abs_diff(mid).cmp(&ia.abs_diff(mid)))
+        })
+        .map(|(_, cam)| cam.frame)
+}
+
+/// Cross-shot $\mathrm{Sim}(3)$ visual relocalization across independently solved shots:
+/// maintains up to [`MAX_RELOCALIZE_GROUPS`] distinct location group representatives (the first
+/// shot of each group) and aligns returning shots into their group's unified 3D world gauge via
+/// [`camera::align_shots_by_frames`] and [`camera::apply_sim3_to_shot`].
+fn relocalize_shots_sim3(
+    units: &mut [SolvedShotUnit],
+    shot_frames: &[&[Frame]],
+    shot_times: &[&[f64]],
+) {
+    if units.len() < 2 {
+        return;
+    }
+
+    struct ShotGroupRep<'a> {
+        group_id: usize,
+        rep_shot_idx: usize,
+        shot: SolvedShot,
+        rep_frame: &'a Frame,
+        rep_frame_idx: usize,
+    }
+
+    let mut groups: Vec<ShotGroupRep<'_>> = Vec::with_capacity(MAX_RELOCALIZE_GROUPS);
+    let mut next_group_id = 0usize;
+
+    for j in 0..units.len() {
+        if j == 0 {
+            units[0].shot_group = 0;
+            units[0].aligned_to_shot = None;
+            units[0].alignment_inliers = 0;
+            next_group_id = 1;
+            if let Some(ref shot) = units[0].solved_shot
+                && !shot.points.is_empty()
+                && let Some(rep_idx) = pick_representative_frame_idx(shot, shot_frames[0].len())
+            {
+                groups.push(ShotGroupRep {
+                    group_id: 0,
+                    rep_shot_idx: 0,
+                    shot: shot.clone(),
+                    rep_frame: &shot_frames[0][rep_idx],
+                    rep_frame_idx: rep_idx,
+                });
+            }
+            continue;
+        }
+
+        let mut matched: Option<(usize, usize, ShotAlignment)> = None;
+        let query_rep_idx = units[j]
+            .solved_shot
+            .as_ref()
+            .filter(|s| !s.points.is_empty())
+            .and_then(|s| pick_representative_frame_idx(s, shot_frames[j].len()));
+
+        if let (Some(q_shot), Some(qf_idx)) = (units[j].solved_shot.as_ref(), query_rep_idx) {
+            let q_frame = &shot_frames[j][qf_idx];
+            for rep in &groups {
+                if let Some(align) = camera::align_shots_by_frames(
+                    rep.rep_frame,
+                    &rep.shot,
+                    rep.rep_frame_idx,
+                    q_frame,
+                    q_shot,
+                    qf_idx,
+                ) {
+                    let better = matched.as_ref().is_none_or(|(_, _, best)| {
+                        align.inliers > best.inliers
+                            || (align.inliers == best.inliers && align.rmse < best.rmse)
+                    });
+                    if better {
+                        matched = Some((rep.group_id, rep.rep_shot_idx, align));
+                    }
+                }
+            }
+
+            if let Some((group_id, rep_shot_idx, align)) = matched {
+                let aspect = (q_shot.width / q_shot.height.max(1e-9)).max(1e-6);
+                let aligned = camera::apply_sim3_to_shot(q_shot, &align.sim3, aspect);
+                let new_kfs: Vec<CameraKeyframe> = aligned
+                    .cameras
+                    .iter()
+                    .filter_map(|cam| {
+                        let &ts = shot_times[j].get(cam.frame)?;
+                        Some(keyframe_from_solved(ts, cam))
+                    })
+                    .collect();
+                if !new_kfs.is_empty() {
+                    units[j].keyframes = new_kfs;
+                    units[j].points_count = aligned.points.len();
+                    units[j].solved_shot = Some(aligned);
+                    units[j].shot_group = group_id;
+                    units[j].aligned_to_shot = Some(rep_shot_idx);
+                    units[j].alignment_inliers = align.inliers;
+                    continue;
+                }
+            }
+
+            let gid = next_group_id;
+            next_group_id += 1;
+            units[j].shot_group = gid;
+            units[j].aligned_to_shot = None;
+            units[j].alignment_inliers = 0;
+            if groups.len() < MAX_RELOCALIZE_GROUPS {
+                groups.push(ShotGroupRep {
+                    group_id: gid,
+                    rep_shot_idx: j,
+                    shot: q_shot.clone(),
+                    rep_frame: q_frame,
+                    rep_frame_idx: qf_idx,
+                });
+            }
+        } else {
+            let gid = next_group_id;
+            next_group_id += 1;
+            units[j].shot_group = gid;
+            units[j].aligned_to_shot = None;
+            units[j].alignment_inliers = 0;
+        }
+    }
 }
 
 /// Assemble the aggregate [`CameraTrackResult`] from one or more solved shots.
@@ -778,15 +1031,20 @@ pub fn track_camera_frames(
     let multi = chosen_segments.len() > 1;
     let frame_dt = 1.0 / fps.max(1.0);
 
-    // Solve all coherent segments independently in parallel.
-    let solved_units: Vec<Result<SolvedShotUnit>> = chosen_segments
-        .par_iter()
+    // Extract per-segment decoded frames + timestamps and solve all coherent segments in parallel.
+    let seg_inputs: Vec<(Vec<Frame>, Vec<f64>)> = chosen_segments
+        .iter()
         .map(|seg| {
-            let sub_frames: Vec<(usize, usize, Vec<u8>)> =
+            let sub_frames: Vec<Frame> =
                 seg.frames.iter().map(|&idx| frames[idx].clone()).collect();
             let sub_times: Vec<f64> = seg.frames.iter().map(|&idx| timestamps_secs[idx]).collect();
-            solve_coherent_shot(&sub_frames, &sub_times, spec)
+            (sub_frames, sub_times)
         })
+        .collect();
+
+    let solved_units: Vec<Result<SolvedShotUnit>> = seg_inputs
+        .par_iter()
+        .map(|(sub_frames, sub_times)| solve_coherent_shot(sub_frames, sub_times, spec))
         .collect();
 
     let any_ok = solved_units.iter().any(Result::is_ok);
@@ -795,6 +1053,23 @@ pub fn track_camera_frames(
             .into_iter()
             .find_map(Result::err)
             .unwrap_or_else(|| EngineError::msg("camera tracking failed for all shots")));
+    }
+
+    let mut units: Vec<SolvedShotUnit> = Vec::with_capacity(chosen_segments.len());
+    for ((_, sub_times), unit_res) in seg_inputs.iter().zip(solved_units) {
+        let unit = match unit_res {
+            Ok(u) => u,
+            Err(_) if multi => static_fallback_shot(sub_times, spec.fov),
+            Err(err) => return Err(err),
+        };
+        units.push(unit);
+    }
+
+    // Cross-shot Sim(3) visual relocalization into unified per-location world gauges.
+    if units.len() >= 2 {
+        let frame_slices: Vec<&[Frame]> = seg_inputs.iter().map(|(f, _)| f.as_slice()).collect();
+        let time_slices: Vec<&[f64]> = seg_inputs.iter().map(|(_, t)| t.as_slice()).collect();
+        relocalize_shots_sim3(&mut units, &frame_slices, &time_slices);
     }
 
     let mut shots = Vec::with_capacity(chosen_segments.len());
@@ -810,13 +1085,7 @@ pub fn track_camera_frames(
         })
         .collect();
 
-    for (idx, (seg, unit_res)) in chosen_segments.into_iter().zip(solved_units).enumerate() {
-        let sub_times: Vec<f64> = seg.frames.iter().map(|&fi| timestamps_secs[fi]).collect();
-        let unit = match unit_res {
-            Ok(u) => u,
-            Err(_) if multi => static_fallback_shot(&sub_times, spec.fov),
-            Err(err) => return Err(err),
-        };
+    for (idx, ((_, sub_times), unit)) in seg_inputs.iter().zip(units).enumerate() {
         let start_secs = shot_starts[idx];
         let end_secs = if let Some(&next_start) = shot_starts.get(idx + 1) {
             next_start.max(start_secs + frame_dt)
@@ -841,6 +1110,10 @@ pub fn track_camera_frames(
             mean_reproj_px: unit.mean_reproj_px,
             gric_homography: unit.gric_homography,
             gric_essential: unit.gric_essential,
+            points_count: unit.points_count,
+            shot_group: unit.shot_group,
+            aligned_to_shot: unit.aligned_to_shot,
+            alignment_inliers: unit.alignment_inliers,
         });
     }
 
@@ -1493,18 +1766,34 @@ pub fn track_sequence_camera(
             .unwrap_or_else(|| EngineError::msg("camera tracking failed for all shots")));
     }
 
+    let mut units: Vec<SolvedShotUnit> = Vec::with_capacity(decoded_shots.len());
+    for (dec, unit_res) in decoded_shots.iter().zip(solved_units) {
+        let unit = match unit_res {
+            Ok(u) => u,
+            Err(_) if multi => static_fallback_shot(&dec.timestamps, spec.fov),
+            Err(err) => return Err(err),
+        };
+        units.push(unit);
+    }
+
+    // 4. Cross-shot Sim(3) visual relocalization into unified per-location world gauges.
+    if units.len() >= 2 {
+        let frame_slices: Vec<&[Frame]> =
+            decoded_shots.iter().map(|d| d.frames.as_slice()).collect();
+        let time_slices: Vec<&[f64]> = decoded_shots
+            .iter()
+            .map(|d| d.timestamps.as_slice())
+            .collect();
+        relocalize_shots_sim3(&mut units, &frame_slices, &time_slices);
+    }
+
     let mut reserved: HashSet<String> = spec.reserved_ids.iter().cloned().collect();
     reserved.extend(project.ids().map(|id| id.as_str().to_owned()));
     reserved.extend(project.retired.iter().map(|id| id.as_str().to_owned()));
     let clip_ids = allocate_shot_clip_ids(&spec.clip_id, decoded_shots.len(), &reserved);
 
     let mut shots = Vec::with_capacity(decoded_shots.len());
-    for (idx, (dec, unit_res)) in decoded_shots.into_iter().zip(solved_units).enumerate() {
-        let unit = match unit_res {
-            Ok(u) => u,
-            Err(_) if multi => static_fallback_shot(&dec.timestamps, spec.fov),
-            Err(err) => return Err(err),
-        };
+    for (idx, (dec, unit)) in decoded_shots.into_iter().zip(units).enumerate() {
         shots.push(CameraShotResult {
             index: idx,
             clip_id: clip_ids[idx].clone(),
@@ -1518,6 +1807,10 @@ pub fn track_sequence_camera(
             mean_reproj_px: unit.mean_reproj_px,
             gric_homography: unit.gric_homography,
             gric_essential: unit.gric_essential,
+            points_count: unit.points_count,
+            shot_group: unit.shot_group,
+            aligned_to_shot: unit.aligned_to_shot,
+            alignment_inliers: unit.alignment_inliers,
         });
     }
 
@@ -1541,4 +1834,403 @@ pub fn track_sequence_camera(
         res.script = format!("use {seq_id}\n{}", res.script);
     }
     Ok(res)
+}
+
+/// Standalone camera tracker for a single video file on disk: probes `video_path` via
+/// [`crate::media::probe::info`], constructs an in-memory 1-clip [`Project`], and runs the full
+/// multi-shot GRIC + cross-shot $\mathrm{Sim}(3)$ relocalization tracker
+/// ([`track_sequence_camera`]).
+pub fn track_video_file_cameras(
+    video_path: &Path,
+    split_cuts: bool,
+    max_frames: Option<usize>,
+    fov_deg: Option<f64>,
+) -> Result<CameraTrackResult> {
+    if !video_path.is_file() {
+        return Err(EngineError::msg(format!(
+            "video file not found: {}",
+            video_path.display()
+        )));
+    }
+    let abs_path = std::path::absolute(video_path).unwrap_or_else(|_| video_path.to_path_buf());
+    let path_str = abs_path.to_string_lossy().into_owned();
+    let probed = crate::media::probe::info(&path_str)?;
+
+    let width = probed
+        .width
+        .filter(|&w| w > 0)
+        .ok_or_else(|| EngineError::msg(format!("video stream has no width: {path_str}")))?;
+    let height = probed
+        .height
+        .filter(|&h| h > 0)
+        .ok_or_else(|| EngineError::msg(format!("video stream has no height: {path_str}")))?;
+    let fps = probed
+        .fps
+        .filter(|&f| f.is_finite() && f > 0.0)
+        .unwrap_or(24.0);
+    let rate = Rate::from_fps(fps).unwrap_or_else(|_| {
+        let rounded = fps.round().clamp(1.0, 240.0) as u32;
+        Rate::new(rounded, 1).unwrap_or(Rate::FPS_24)
+    });
+    let dur_secs = probed
+        .duration
+        .filter(|&d| d.is_finite() && d > 0.0)
+        .ok_or_else(|| EngineError::msg(format!("video file has no duration: {path_str}")))?;
+    let duration = Time::from_seconds(dur_secs).unwrap_or_else(|| rate.time_of(1));
+
+    let media_id = Id::new("m1").expect("valid media id");
+    let seq_id = Id::new("s1").expect("valid sequence id");
+    let track_id = Id::new("V1").expect("valid track id");
+    let clip_id = Id::new("c1").expect("valid clip id");
+
+    let media = Media {
+        id: media_id.clone(),
+        path: path_str,
+        rate,
+        drop_frame: false,
+        start: Time::ZERO,
+        duration,
+        video: Some(probed.video_info(width, height)),
+        audio: None,
+        reel: None,
+        recipe: None,
+        steps: Vec::new(),
+        sync: None,
+    };
+
+    let mut track = Track::new(track_id, TrackKind::Video);
+    track.clips.push(Clip::new(
+        clip_id,
+        Content::Media {
+            media: media_id,
+            source_in: Time::ZERO,
+            speed: Speed::ONE,
+        },
+        Time::ZERO,
+        duration,
+    ));
+
+    let sequence = Sequence {
+        id: seq_id,
+        name: "track".to_owned(),
+        rate,
+        drop_frame: false,
+        width,
+        height,
+        sample_rate: 48_000,
+        color: ColorSpace::Rec709,
+        start: Time::ZERO,
+        buses: Vec::new(),
+        tracks: vec![track],
+        markers: Vec::new(),
+    };
+
+    let project = Project {
+        name: "track_video".to_owned(),
+        media: vec![media],
+        sequences: vec![sequence],
+        retired: BTreeSet::new(),
+    };
+
+    let mut spec = CameraTrackSpec {
+        fov: fov_deg,
+        split_cuts,
+        ..CameraTrackSpec::default()
+    };
+    if let Some(mf) = max_frames {
+        spec.max_frames = mf;
+    }
+    track_sequence_camera(&project, Some("s1"), &spec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kerf_geom::lie::Se3;
+    use kerf_geom::place::Lens;
+    use kerf_track::camera::scene::{self, Shot};
+
+    fn render_textured_zoom_frames(w: usize, h: usize, n: usize) -> Vec<Frame> {
+        let cx = 0.5 * w as f64;
+        let cy = 0.5 * h as f64;
+        (0..n)
+            .map(|k| {
+                // Smooth optical zoom-in (~3% per step) + slight rightward shift.
+                let scale = 1.0 + 0.032 * k as f64;
+                let shift_x = 1.2 * k as f64;
+                let mut rgba = vec![0u8; w * h * 4];
+                for y in 0..h {
+                    for x in 0..w {
+                        let u = (x as f64 - cx - shift_x) / scale + cx;
+                        let v = (y as f64 - cy) / scale + cy;
+                        // Rich multi-frequency procedural texture for reliable dense optical flow.
+                        let s1 = (u * 0.19).sin() * (v * 0.17).cos();
+                        let s2 = ((u + v) * 0.11).sin();
+                        let s3 = ((u - 0.7 * v) * 0.23).cos();
+                        let lum = (128.0 + 55.0 * s1 + 35.0 * s2 + 25.0 * s3).clamp(8.0, 247.0);
+                        let r = (lum * 0.95).clamp(0.0, 255.0) as u8;
+                        let g = (lum * 1.02).clamp(0.0, 255.0) as u8;
+                        let b = (lum * 0.88 + 14.0).clamp(0.0, 255.0) as u8;
+                        let o = (y * w + x) * 4;
+                        rgba[o] = r;
+                        rgba[o + 1] = g;
+                        rgba[o + 2] = b;
+                        rgba[o + 3] = 255;
+                    }
+                }
+                (w, h, rgba)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fallback_dense_2d_zoom_pan_sets_exact_z_origin_for_non_40_fov_and_updates_metrics() {
+        let frames = render_textured_zoom_frames(192, 108, 8);
+        let times: Vec<f64> = (0..8).map(|i| i as f64 / 24.0).collect();
+        let rest_dist = 0.5 / (KERF_RESTING_FOV_DEG.to_radians() * 0.5).tan();
+
+        for base_fov in [60.0f64, 25.0f64] {
+            let f_norm = 0.5 / (base_fov.to_radians() * 0.5).tan();
+            let expected_z = rest_dist - f_norm;
+            assert!(
+                expected_z.abs() > 0.4,
+                "test FOV {base_fov} must produce non-zero z_origin={expected_z}"
+            );
+
+            let fb = fallback_dense_2d_zoom_pan(&frames, &times, base_fov, None)
+                .expect("dense 2D zoom/pan fallback must trigger on zooming textured frames");
+            assert_eq!(fb.keyframes.len(), frames.len());
+            for (i, kf) in fb.keyframes.iter().enumerate() {
+                assert!(
+                    (kf.z - expected_z).abs() < 1e-12,
+                    "fov={base_fov} keyframe {i} z={} must equal rest_dist - f_norm = {expected_z}",
+                    kf.z
+                );
+            }
+            assert!(
+                fb.keyframes.last().unwrap().fov < base_fov - 2.0,
+                "zoom-in frames must shrink fov from {base_fov}: got {}",
+                fb.keyframes.last().unwrap().fov
+            );
+            assert!(
+                fb.tracked_points >= 24
+                    && fb.inlier_points > 0
+                    && fb.inlier_points <= fb.tracked_points,
+                "fallback must populate clean tracked/inlier metrics: tracked={}, inliers={}",
+                fb.tracked_points,
+                fb.inlier_points
+            );
+            assert!(
+                fb.mean_reproj_px.is_finite() && fb.mean_reproj_px < 4.0,
+                "fallback mean_reproj_px must be clean and finite: {}",
+                fb.mean_reproj_px
+            );
+        }
+    }
+
+    #[test]
+    fn cross_shot_sim3_relocalization_unifies_revisited_scene_and_separates_distinct_scene() {
+        let (width, height) = (320usize, 180usize);
+        let aspect = width as f64 / height as f64;
+        let focal = 250.0;
+
+        // Shot 0: Scene A (textured 3D room, frames 0..18)
+        // Shot 1: Scene B (distinct textured wall, 12 frames)
+        // Shot 2: Scene A revisited (overlapping room trajectory, frames 4..22)
+        let room = scene::room();
+        let all_room = scene::across_the_room(26, focal);
+        let room_frames: Vec<Frame> = all_room
+            .iter()
+            .map(|s| (width, height, scene::picture(&room, s, width, height)))
+            .collect();
+
+        let wall = scene::wall();
+        let wall_frames: Vec<Frame> = (0..12)
+            .map(|i| {
+                let t = i as f64 / 11.0;
+                let s = Shot::looking([35.0 + 3.0 * t, -0.5, 0.0], [36.5, 0.0, 10.0], 0.0, 220.0);
+                (width, height, scene::picture(&wall, &s, width, height))
+            })
+            .collect();
+
+        let mut combined: Vec<Frame> = Vec::new();
+        combined.extend(room_frames[0..18].iter().cloned());
+        combined.extend(wall_frames.iter().cloned());
+        combined.extend(room_frames[4..22].iter().cloned());
+        let times: Vec<f64> = (0..combined.len()).map(|i| i as f64 / 24.0).collect();
+
+        let spec = CameraTrackSpec {
+            split_cuts: true,
+            ..CameraTrackSpec::default()
+        };
+        let result = track_camera_frames(&combined, &times, 24.0, &spec, true)
+            .expect("multi-shot track_camera_frames succeeds");
+
+        assert_eq!(
+            result.shots.len(),
+            3,
+            "expected 3 shots (Room A -> Wall B -> Room A'), got {}",
+            result.shots.len()
+        );
+        let s0 = &result.shots[0];
+        let s1 = &result.shots[1];
+        let s2 = &result.shots[2];
+
+        assert_eq!(s0.shot_group, 0);
+        assert_eq!(s0.aligned_to_shot, None);
+        assert!(
+            s0.points_count > 0,
+            "Shot 0 must retain triangulated 3D point count"
+        );
+
+        // Distinct Scene B (wall) must NOT falsely merge into Group 0.
+        assert_eq!(s1.shot_group, 1, "Wall shot must get its own shot_group");
+        assert_eq!(s1.aligned_to_shot, None);
+        assert_eq!(s1.alignment_inliers, 0);
+
+        // Returning Scene A' (Shot 2) must visually relocalize into Group 0 (Shot 0).
+        assert_eq!(
+            s2.shot_group, 0,
+            "Revisited room Shot 2 must relocalize into Shot 0's group (got group {}, inliers {})",
+            s2.shot_group, s2.alignment_inliers
+        );
+        assert_eq!(s2.aligned_to_shot, Some(0));
+        assert!(
+            s2.alignment_inliers >= 5,
+            "Expected >= 5 verified Sim(3) inliers, got {}",
+            s2.alignment_inliers
+        );
+
+        // Verify unified world gauge quantitatively on overlapping frames: Shot 0 index `4 + k`
+        // and Shot 2 index `k` correspond to the exact same room camera viewpoints!
+        let to_se3 = |kf: &CameraKeyframe| {
+            Se3::from_lens(
+                &Lens {
+                    at: [kf.x, kf.y, kf.z],
+                    tilt: kf.tilt,
+                    pan: kf.pan,
+                    roll: kf.roll,
+                    fov: kf.fov,
+                },
+                (aspect, 1.0),
+            )
+        };
+        let overlap = s0.keyframes.len().saturating_sub(4).min(s2.keyframes.len());
+        assert!(
+            overlap >= 6,
+            "expected >= 6 overlapping room frames, got {overlap}"
+        );
+        let mut max_ang_deg = 0.0f64;
+        let mut max_pos_fh = 0.0f64;
+        for k in 0..overlap {
+            let p0 = to_se3(&s0.keyframes[4 + k]);
+            let p2 = to_se3(&s2.keyframes[k]);
+            let w = (p0.rot.inverse() * p2.rot).log();
+            let ang_deg = (w[0] * w[0] + w[1] * w[1] + w[2] * w[2])
+                .sqrt()
+                .to_degrees();
+            let dx = p0.trans[0] - p2.trans[0];
+            let dy = p0.trans[1] - p2.trans[1];
+            let dz = p0.trans[2] - p2.trans[2];
+            let pos = (dx * dx + dy * dy + dz * dz).sqrt();
+            max_ang_deg = max_ang_deg.max(ang_deg);
+            max_pos_fh = max_pos_fh.max(pos);
+        }
+        assert!(
+            max_ang_deg < 3.0 && max_pos_fh < 0.15,
+            "Sim(3)-aligned Shot 2 must agree with Shot 0 in unified world gauge: max_ang={max_ang_deg:.3} deg, max_pos={max_pos_fh:.4} fh"
+        );
+
+        // Backward compatibility: legacy JSON omitting new `#[serde(default)]` fields deserializes cleanly.
+        let legacy_json = r#"{
+            "index": 0,
+            "clip_id": "cam1",
+            "start_secs": 0.0,
+            "end_secs": 1.0,
+            "regime": "static",
+            "fov_deg": 40.0,
+            "keyframes": [],
+            "tracked_points": 0,
+            "inlier_points": 0,
+            "mean_reproj_px": 0.0,
+            "gric_homography": 0.0,
+            "gric_essential": 0.0
+        }"#;
+        let parsed: CameraShotResult = serde_json::from_str(legacy_json)
+            .expect("legacy CameraShotResult JSON must deserialize");
+        assert_eq!(parsed.points_count, 0);
+        assert_eq!(parsed.shot_group, 0);
+        assert_eq!(parsed.aligned_to_shot, None);
+        assert_eq!(parsed.alignment_inliers, 0);
+    }
+
+    #[test]
+    fn track_video_file_cameras_probes_and_tracks_standalone_mp4() {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mp4 = dir.path().join("room_shot.mp4");
+        let (width, height, n) = (320usize, 180usize, 14usize);
+        let room = scene::room();
+        let shots = scene::across_the_room(n, 250.0);
+
+        let mut cmd =
+            crate::process::ffmpeg::hidden_command(crate::process::ffmpeg::resolve_ffmpeg_bin());
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            &format!("{width}x{height}"),
+            "-r",
+            "24",
+            "-i",
+            "-",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "16",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&mp4)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+        let mut child =
+            kerf_sidecar::Sidecar::start_uncancellable(&mut cmd).expect("spawn ffmpeg sidecar");
+        {
+            let mut stdin = child.stdin.take().expect("ffmpeg stdin");
+            for s in &shots {
+                let rgba = scene::picture(&room, s, width, height);
+                stdin.write_all(&rgba).expect("write raw frame");
+            }
+        }
+        let status = child.wait().expect("ffmpeg wait");
+        assert!(status.success(), "ffmpeg synthetic room mp4 encode failed");
+
+        let res = track_video_file_cameras(&mp4, true, Some(14), None)
+            .expect("track_video_file_cameras succeeds on real MP4");
+        assert_eq!(res.shots.len(), 1);
+        assert_eq!(res.shots[0].regime, CameraTrackRegime::ParallaxSe3);
+        assert!(
+            res.shots[0].points_count > 0 && res.keyframes.len() >= 6,
+            "expected triangulated 3D points and keyframes: points={}, kfs={}",
+            res.shots[0].points_count,
+            res.keyframes.len()
+        );
+        assert!(res.script.contains("gen=camera@1"));
+        assert!(
+            track_video_file_cameras(&dir.path().join("missing.mp4"), true, None, None).is_err(),
+            "missing video file must return an error"
+        );
+    }
 }

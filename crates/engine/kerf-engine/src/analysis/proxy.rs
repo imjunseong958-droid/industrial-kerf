@@ -485,6 +485,198 @@ fn static_num(clip: &Clip, key: &str, at: Time, default: f64) -> f64 {
     default
 }
 
+fn static_bool(clip: &Clip, key: &str, at: Time) -> bool {
+    if let Some(p) = clip.props.get(key)
+        && let Value::Bool(b) = p.value_at(at)
+    {
+        return b;
+    }
+    if let Content::Generator { params, .. } = &clip.content
+        && let Some(p) = params.get(key)
+        && let Value::Bool(b) = p.value_at(at)
+    {
+        return b;
+    }
+    false
+}
+
+/// Find the topmost enabled `gen=camera@1` clip whose `[c.start, c.end())` contains `at`, falling
+/// back cleanly to the nearest enabled camera clip only when `at` lands at exact sequence end.
+pub(crate) fn active_camera_clip(seq: &Sequence, at: Time) -> Option<&Clip> {
+    let is_camera =
+        |c: &Clip| matches!(&c.content, Content::Generator { fx, .. } if fx == "camera");
+
+    // Tracks are ordered bottom-to-top in `seq.tracks`, so reverse iteration selects the topmost
+    // enabled camera clip covering `at`, matching `kerf-compose`'s scene builder.
+    for track in seq.tracks.iter().rev().filter(|t| t.enabled) {
+        for clip in track
+            .clips
+            .iter()
+            .rev()
+            .filter(|c| c.enabled && is_camera(c))
+        {
+            if at >= clip.start && at < clip.end() {
+                return Some(clip);
+            }
+        }
+    }
+
+    let seq_end = seq.duration();
+    if seq_end > Time::ZERO && at == seq_end {
+        let mut best: Option<(i64, &Clip)> = None;
+        for track in seq.tracks.iter().rev().filter(|t| t.enabled) {
+            for clip in track
+                .clips
+                .iter()
+                .rev()
+                .filter(|c| c.enabled && is_camera(c))
+            {
+                let dist = if at < clip.start {
+                    clip.start.flicks() - at.flicks()
+                } else if at >= clip.end() {
+                    at.flicks() - clip.end().flicks()
+                } else {
+                    0
+                };
+                if best.is_none_or(|(best_d, _)| dist < best_d) {
+                    best = Some((dist, clip));
+                }
+            }
+        }
+        return best.map(|(_, c)| c);
+    }
+
+    None
+}
+
+/// Evaluate a `gen=camera@1` clip into isotropic frame-height $SE(3)$ world pose + vertical FOV,
+/// honoring `geodesic=true` shortest-arc $SE(3)$ geodesics and `cubic=true` cumulative cubic
+/// Hermite splines ([`kerf_geom::lie::Se3::eval_cubic_spline`]) identically to `kerf-compose`.
+fn eval_camera_clip_se3(clip: &Clip, at: Time, aspect: f64) -> (kerf_geom::lie::Se3, f64) {
+    let ct = clip.time_at(at);
+    let lens_at = |t_clip: Time| -> kerf_geom::place::Lens {
+        kerf_geom::place::Lens {
+            at: [
+                static_num(clip, "x", t_clip, 0.0),
+                static_num(clip, "y", t_clip, 0.0),
+                static_num(clip, "z", t_clip, 0.0),
+            ],
+            tilt: static_num(clip, "tilt", t_clip, 0.0),
+            pan: static_num(clip, "pan", t_clip, 0.0),
+            roll: static_num(clip, "roll", t_clip, 0.0),
+            fov: static_num(clip, "fov", t_clip, kerf_geom::place::Camera::RESTING_FOV)
+                .clamp(1.0, 170.0),
+        }
+    };
+    let cur_lens = lens_at(ct);
+    let fov = cur_lens.fov;
+
+    if static_bool(clip, "geodesic", ct) {
+        let mut key_times: Vec<Time> = Vec::new();
+        let mut collect_keys = |p: &Param| {
+            if let Param::Animated(keys) = p {
+                for k in keys {
+                    key_times.push(k.at);
+                }
+            }
+        };
+        for name in ["x", "y", "z"] {
+            if let Some(p) = clip.props.get(name) {
+                collect_keys(p);
+            }
+        }
+        if let Content::Generator { params, .. } = &clip.content {
+            for name in ["x", "y", "z", "pan", "tilt", "roll"] {
+                if let Some(p) = params.get(name) {
+                    collect_keys(p);
+                }
+            }
+        }
+        key_times.sort_unstable();
+        key_times.dedup();
+        if key_times.len() >= 2 {
+            let next_idx = key_times.partition_point(|&t| t <= ct);
+            if let (Some(left_idx), Some(&t1)) = (next_idx.checked_sub(1), key_times.get(next_idx))
+            {
+                let t0 = key_times[left_idx];
+                let span = (t1 - t0).flicks() as f64;
+                if span > 0.0 {
+                    let raw_t = ((ct - t0).flicks() as f64 / span).clamp(0.0, 1.0);
+                    let mut interp = Interp::Linear;
+                    'find_interp: {
+                        if let Content::Generator { params, .. } = &clip.content {
+                            for name in ["pan", "tilt", "roll"] {
+                                if let Some(Param::Animated(keys)) = params.get(name)
+                                    && let Some(k) = keys.iter().find(|k| k.at == t0)
+                                {
+                                    interp = k.interp;
+                                    break 'find_interp;
+                                }
+                            }
+                        }
+                        for name in ["x", "y", "z"] {
+                            if let Some(Param::Animated(keys)) = clip.props.get(name)
+                                && let Some(k) = keys.iter().find(|k| k.at == t0)
+                            {
+                                interp = k.interp;
+                                break 'find_interp;
+                            }
+                        }
+                    }
+                    let alpha = interp.curve(raw_t);
+                    let cubic = static_bool(clip, "cubic", ct);
+                    let pose = if cubic && key_times.len() >= 3 {
+                        let keys: Vec<(f64, kerf_geom::lie::Se3)> = key_times
+                            .iter()
+                            .map(|&kt| {
+                                (
+                                    kt.seconds(),
+                                    kerf_geom::lie::Se3::from_lens(&lens_at(kt), (aspect, 1.0)),
+                                )
+                            })
+                            .collect();
+                        let eval_t = if interp == Interp::Linear {
+                            ct.seconds()
+                        } else {
+                            t0.seconds() + alpha * (t1 - t0).seconds()
+                        };
+                        kerf_geom::lie::Se3::eval_cubic_spline(&keys, eval_t)
+                    } else {
+                        let p0 = kerf_geom::lie::Se3::from_lens(&lens_at(t0), (aspect, 1.0));
+                        let p1 = kerf_geom::lie::Se3::from_lens(&lens_at(t1), (aspect, 1.0));
+                        p0.interpolate(&p1, alpha)
+                    };
+                    return (pose, fov);
+                }
+            }
+        }
+    }
+
+    (
+        kerf_geom::lie::Se3::from_lens(&cur_lens, (aspect, 1.0)),
+        fov,
+    )
+}
+
+fn eval_active_camera_se3(seq: &Sequence, at: Time, aspect: f64) -> (kerf_geom::lie::Se3, f64) {
+    match active_camera_clip(seq, at) {
+        Some(cam) => eval_camera_clip_se3(cam, at, aspect),
+        None => {
+            let resting = kerf_geom::place::Lens {
+                at: [0.0, 0.0, 0.0],
+                tilt: 0.0,
+                pan: 0.0,
+                roll: 0.0,
+                fov: kerf_geom::place::Camera::RESTING_FOV,
+            };
+            (
+                kerf_geom::lie::Se3::from_lens(&resting, (aspect, 1.0)),
+                kerf_geom::place::Camera::RESTING_FOV,
+            )
+        }
+    }
+}
+
 /// Build a cloned project whose active camera at `at` is replaced by a perturbed novel camera
 /// orbiting `(yaw_deg, rise_y)` around the focus point `focus_z` ahead of the original camera.
 fn project_with_perturbed_camera(
@@ -499,48 +691,17 @@ fn project_with_perturbed_camera(
     let seq = cloned.sequences.iter_mut().find(|s| s.id == seq_id)?;
     let aspect = f64::from(seq.width.max(1)) / f64::from(seq.height.max(1));
 
-    // Read base camera pose at `at`, or default resting camera at origin.
-    let existing_cam = seq
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .find(|c| matches!(&c.content, Content::Generator { fx, .. } if fx == "camera"))
-        .cloned();
-    let (bx, by, bz, bpan, btilt, broll, bfov) = match &existing_cam {
-        Some(cam) => {
-            let ct = cam.time_at(at);
-            (
-                static_num(cam, "x", ct, 0.0),
-                static_num(cam, "y", ct, 0.0),
-                static_num(cam, "z", ct, 0.0),
-                static_num(cam, "pan", ct, 0.0),
-                static_num(cam, "tilt", ct, 0.0),
-                static_num(cam, "roll", ct, 0.0),
-                static_num(cam, "fov", ct, kerf_geom::place::Camera::RESTING_FOV),
-            )
-        }
-        None => (
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            kerf_geom::place::Camera::RESTING_FOV,
-        ),
-    };
+    // Read active camera pose at `at` (respecting time span, topmost enabled track, geodesic,
+    // and cubic spline interpolation), or default resting camera at origin.
+    let (base_pose, bfov) = eval_active_camera_se3(seq, at, aspect);
+    let base_lens = base_pose.to_lens((aspect, 1.0), bfov);
+    let broll = base_lens.roll;
 
     // In Kerf world coordinates (frame heights), a camera at `z = 0` ALWAYS rests at
     // `z_world = -z_rest` anchored to `RESTING_FOV = 40°` (~1.3737), independent of `bfov`.
     let z_rest = 0.5 / (kerf_geom::place::Camera::RESTING_FOV.to_radians() / 2.0).tan();
-    let rad_pan = bpan.to_radians();
-    let rad_tilt = btilt.to_radians();
-    let fwd = [
-        rad_pan.sin() * rad_tilt.cos(),
-        -rad_tilt.sin(),
-        rad_pan.cos() * rad_tilt.cos(),
-    ];
-    let eye_h = [bx * aspect, by, bz - z_rest];
+    let [_, _, fwd] = base_pose.rot.to_basis();
+    let eye_h = base_pose.trans;
     let radius = (focus_z - eye_h[2]).max(0.3);
     let target = [
         eye_h[0] + fwd[0] * radius,
@@ -1092,39 +1253,9 @@ pub struct RefSelection {
 
 /// Camera world basis `(right, down, forward)` for `sequence` at time `at`.
 fn camera_basis_at(seq: &Sequence, at: Time) -> ([f64; 3], [f64; 3], [f64; 3]) {
-    let cam = seq
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .find(|c| matches!(&c.content, Content::Generator { fx, .. } if fx == "camera"));
-    let (pan, tilt, roll) = match cam {
-        Some(c) => {
-            let ct = c.time_at(at);
-            (
-                static_num(c, "pan", ct, 0.0).to_radians(),
-                static_num(c, "tilt", ct, 0.0).to_radians(),
-                static_num(c, "roll", ct, 0.0).to_radians(),
-            )
-        }
-        None => (0.0, 0.0, 0.0),
-    };
-    // Kerf camera: yaw (pan right around +Y), pitch (tilt up around +X), roll (clockwise around +Z).
-    let (sp, cp) = pan.sin_cos();
-    let (st, ct) = tilt.sin_cos();
-    let (sr, cr) = roll.sin_cos();
-    let fwd = [sp * ct, -st, cp * ct];
-    let r0 = [cp, 0.0, -sp];
-    let d0 = [sp * st, ct, cp * st];
-    let right = [
-        r0[0] * cr + d0[0] * sr,
-        r0[1] * cr + d0[1] * sr,
-        r0[2] * cr + d0[2] * sr,
-    ];
-    let down = [
-        d0[0] * cr - r0[0] * sr,
-        d0[1] * cr - r0[1] * sr,
-        d0[2] * cr - r0[2] * sr,
-    ];
+    let aspect = f64::from(seq.width.max(1)) / f64::from(seq.height.max(1));
+    let (pose, _) = eval_active_camera_se3(seq, at, aspect);
+    let [right, down, fwd] = pose.rot.to_basis();
     (right, down, fwd)
 }
 
@@ -1653,28 +1784,10 @@ pub fn smooth_whittaker(y: &[f64], w: &[f64], lambda: f64) -> Vec<f64> {
 
 fn camera_pose_at(seq: &Sequence, at: Time) -> ([f64; 3], [f64; 3], [f64; 3], [f64; 3], f64) {
     let aspect = f64::from(seq.width.max(1)) / f64::from(seq.height.max(1));
-    let cam = seq
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .find(|c| matches!(&c.content, Content::Generator { fx, .. } if fx == "camera"));
-    let (bx, by, bz, bfov) = match cam {
-        Some(c) => {
-            let ct = c.time_at(at);
-            (
-                static_num(c, "x", ct, 0.0),
-                static_num(c, "y", ct, 0.0),
-                static_num(c, "z", ct, 0.0),
-                static_num(c, "fov", ct, kerf_geom::place::Camera::RESTING_FOV).clamp(5.0, 170.0),
-            )
-        }
-        None => (0.0, 0.0, 0.0, kerf_geom::place::Camera::RESTING_FOV),
-    };
-    let z_rest = 0.5 / (kerf_geom::place::Camera::RESTING_FOV.to_radians() / 2.0).tan();
-    let focal_norm = 0.5 / (bfov.to_radians() / 2.0).tan();
-    let eye = [bx * aspect, by, bz - z_rest];
-    let (right, down, fwd) = camera_basis_at(seq, at);
-    (eye, right, down, fwd, focal_norm)
+    let (pose, bfov) = eval_active_camera_se3(seq, at, aspect);
+    let focal_norm = 0.5 / (bfov.clamp(5.0, 170.0).to_radians() / 2.0).tan();
+    let [right, down, fwd] = pose.rot.to_basis();
+    (pose.trans, right, down, fwd, focal_norm)
 }
 
 fn rms_accel_2d(pts: &[[f64; 2]], dt: f64) -> f64 {
@@ -2719,19 +2832,14 @@ pub fn estimate_sequence_horizon(
         },
     )?;
     let frame = comp.frame(at, scale);
-    let fov = seq
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .find(|c| matches!(&c.content, Content::Generator { fx, .. } if fx == "camera"))
-        .map_or(kerf_geom::place::Camera::RESTING_FOV, |c| {
-            static_num(
-                c,
-                "fov",
-                c.time_at(at),
-                kerf_geom::place::Camera::RESTING_FOV,
-            )
-        });
+    let fov = active_camera_clip(seq, at).map_or(kerf_geom::place::Camera::RESTING_FOV, |c| {
+        static_num(
+            c,
+            "fov",
+            c.time_at(at),
+            kerf_geom::place::Camera::RESTING_FOV,
+        )
+    });
     Ok(estimate_horizon_from_rgba(
         frame.width as usize,
         frame.height as usize,
@@ -3350,12 +3458,8 @@ pub fn auto_block_proxy(
     };
 
     // 2. Estimate projective horizon on Frame 0.
-    let fov = seq
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .find(|c| matches!(&c.content, Content::Generator { fx, .. } if fx == "camera"))
-        .map_or(kerf_geom::place::Camera::RESTING_FOV, |c| {
+    let fov =
+        active_camera_clip(seq, spec.from).map_or(kerf_geom::place::Camera::RESTING_FOV, |c| {
             static_num(
                 c,
                 "fov",
@@ -4127,6 +4231,190 @@ mod tests {
         assert!(
             (final_cx - 0.75).abs() < 0.08,
             "final recovered center {final_cx:.3} should match true position 0.75"
+        );
+    }
+
+    #[test]
+    fn multishot_active_camera_selection_and_geodesic_cubic_evaluation() {
+        // Two-shot sequence: Shot 1 (`cam1` [0f, 16f), pan=0 looking +Z), Shot 2 (`cam2` [16f, 32f),
+        // pan=90 looking +X). Place a 3D card facing -X directly ahead of Shot 2's camera!
+        let doc = concat!(
+            "kerf 1\n",
+            "project name=\"multishot_cam\"\n",
+            "sequence s1 rate=16 size=320x180 audio=48000\n",
+            "  track V1 video\n",
+            "    clip card_x gen=solid@1 at=0f dur=32f\n",
+            "      set color=#4080a0 three_d=true x=1.5 y=0 z=-1.3737 rotate_y=90 scale=2.5\n",
+            "  track V_cam video\n",
+            "    clip cam1 gen=camera@1 at=0f dur=16f\n",
+            "      set pan=0 tilt=0 roll=0\n",
+            "    clip cam2 gen=camera@1 at=16f dur=16f\n",
+            "      set pan=90 tilt=0 roll=0\n",
+        );
+        let proj = parse_document(doc, Catalog::builtin()).unwrap().project;
+        let seq = proj.sequence("s1").unwrap();
+
+        let t_shot1 = seq.rate.time_of(4);
+        let t_shot2 = seq.rate.time_of(20);
+        let t_end = seq.duration();
+
+        assert_eq!(
+            active_camera_clip(seq, t_shot1).unwrap().id.as_str(),
+            "cam1"
+        );
+        assert_eq!(
+            active_camera_clip(seq, t_shot2).unwrap().id.as_str(),
+            "cam2"
+        );
+        assert_eq!(active_camera_clip(seq, t_end).unwrap().id.as_str(), "cam2");
+
+        let (_, _, fwd1) = camera_basis_at(seq, t_shot1);
+        let (_, _, fwd2) = camera_basis_at(seq, t_shot2);
+        assert!(
+            (fwd1[2] - 1.0).abs() < 1e-6 && fwd1[0].abs() < 1e-6,
+            "Shot 1 camera must face +Z: {fwd1:?}"
+        );
+        assert!(
+            (fwd2[0] - 1.0).abs() < 1e-6 && fwd2[2].abs() < 1e-6,
+            "Shot 2 camera must face +X (pan=90): {fwd2:?}"
+        );
+
+        // `novel_coverage` at Shot 2 must evaluate Shot 2's camera (`pan=90`, seeing `card_x`),
+        // whereas Shot 1 (`pan=0`) sees empty void along +Z.
+        let cov1 = novel_coverage(&proj, Some("s1"), t_shot1, 2.0).unwrap();
+        let cov2 = novel_coverage(&proj, Some("s1"), t_shot2, 2.0).unwrap();
+        let orig1 = cov1.views.iter().find(|v| v.name == "original").unwrap();
+        let orig2 = cov2.views.iter().find(|v| v.name == "original").unwrap();
+        assert!(
+            orig1.covered < 0.05,
+            "Shot 1 (pan=0) should not see card along +X: {orig1:?}"
+        );
+        assert!(
+            orig2.covered > 0.50,
+            "Shot 2 (pan=90) must see card along +X via active_camera_clip: {orig2:?}"
+        );
+
+        // Topmost enabled camera track overrides lower track, while disabled override is ignored.
+        let mut stacked = proj.clone();
+        let mut cam_top = Clip::new(
+            Id::new("cam_top").unwrap(),
+            Content::Generator {
+                fx: Id::new("camera").unwrap(),
+                version: 1,
+                params: [("pan".to_owned(), Param::Static(Value::Number(-90.0)))]
+                    .into_iter()
+                    .collect(),
+            },
+            seq.rate.time_of(16),
+            seq.rate.time_of(16),
+        );
+        let mut top_track = Track::new(Id::new("V_cam_top").unwrap(), TrackKind::Video);
+        top_track.clips.push(cam_top.clone());
+        stacked.sequences[0].tracks.push(top_track);
+        assert_eq!(
+            active_camera_clip(&stacked.sequences[0], t_shot2)
+                .unwrap()
+                .id
+                .as_str(),
+            "cam_top"
+        );
+        cam_top.enabled = false;
+        stacked.sequences[0].tracks.last_mut().unwrap().clips[0] = cam_top;
+        assert_eq!(
+            active_camera_clip(&stacked.sequences[0], t_shot2)
+                .unwrap()
+                .id
+                .as_str(),
+            "cam2"
+        );
+
+        // Verify `geodesic=true` and `cubic=true` match `Se3::eval_cubic_spline` exactly and
+        // differ from linear Euler / piecewise geodesic on a 3-keyframe corner turn.
+        let make_spline_seq = |geodesic: bool, cubic: bool| {
+            let doc = format!(
+                "kerf 1\nproject name=\"cam_spline\"\nsequence s1 rate=24 size=320x180 audio=48000\n  track V_cam video\n    clip cam1 gen=camera@1 at=0f dur=24f\n      set pan={{0f:-45 12f:0 24f:45}} tilt={{0f:0 12f:35 24f:0}} x={{0f:-0.4 12f:0 24f:0.4}} geodesic={geodesic} cubic={cubic}\n"
+            );
+            parse_document(&doc, Catalog::builtin()).unwrap().project
+        };
+        let p_euler = make_spline_seq(false, false);
+        let p_geo = make_spline_seq(true, false);
+        let p_cub = make_spline_seq(true, true);
+        let s_euler = p_euler.sequence("s1").unwrap();
+        let s_geo = p_geo.sequence("s1").unwrap();
+        let s_cub = p_cub.sequence("s1").unwrap();
+        let t_probe = s_cub.rate.time_of(6);
+        let aspect = 320.0 / 180.0;
+
+        let (_, _, f_euler) = camera_basis_at(s_euler, t_probe);
+        let (pose_geo, _) = eval_active_camera_se3(s_geo, t_probe, aspect);
+        let (pose_cub, _) = eval_active_camera_se3(s_cub, t_probe, aspect);
+        let [_, _, f_geo] = pose_geo.rot.to_basis();
+        let [_, _, f_cub] = pose_cub.rot.to_basis();
+
+        // Compare against direct `Se3::eval_cubic_spline` reference on the 3 keyframe poses.
+        let keys = [
+            (
+                0.0,
+                kerf_geom::lie::Se3::from_lens(
+                    &kerf_geom::place::Lens {
+                        at: [-0.4, 0.0, 0.0],
+                        tilt: 0.0,
+                        pan: -45.0,
+                        roll: 0.0,
+                        fov: kerf_geom::place::Camera::RESTING_FOV,
+                    },
+                    (aspect, 1.0),
+                ),
+            ),
+            (
+                0.5,
+                kerf_geom::lie::Se3::from_lens(
+                    &kerf_geom::place::Lens {
+                        at: [0.0, 0.0, 0.0],
+                        tilt: 35.0,
+                        pan: 0.0,
+                        roll: 0.0,
+                        fov: kerf_geom::place::Camera::RESTING_FOV,
+                    },
+                    (aspect, 1.0),
+                ),
+            ),
+            (
+                1.0,
+                kerf_geom::lie::Se3::from_lens(
+                    &kerf_geom::place::Lens {
+                        at: [0.4, 0.0, 0.0],
+                        tilt: 0.0,
+                        pan: 45.0,
+                        roll: 0.0,
+                        fov: kerf_geom::place::Camera::RESTING_FOV,
+                    },
+                    (aspect, 1.0),
+                ),
+            ),
+        ];
+        let expected_cub = kerf_geom::lie::Se3::eval_cubic_spline(&keys, t_probe.seconds());
+        let [_, _, expected_fwd] = expected_cub.rot.to_basis();
+        let diff_cub = (f_cub[0] - expected_fwd[0])
+            .hypot(f_cub[1] - expected_fwd[1])
+            .hypot(f_cub[2] - expected_fwd[2]);
+        let diff_geo_vs_cub = (f_geo[0] - f_cub[0])
+            .hypot(f_geo[1] - f_cub[1])
+            .hypot(f_geo[2] - f_cub[2]);
+        let diff_euler_vs_geo = (f_euler[0] - f_geo[0])
+            .hypot(f_euler[1] - f_geo[1])
+            .hypot(f_euler[2] - f_geo[2]);
+        assert!(
+            diff_cub < 1e-12,
+            "cubic=true camera must match Se3::eval_cubic_spline exactly: diff={diff_cub:.3e}"
+        );
+        assert!(
+            diff_geo_vs_cub > 1e-3,
+            "cubic=true must differ from piecewise geodesic at non-collinear corner: diff={diff_geo_vs_cub:.3e}"
+        );
+        assert!(
+            diff_euler_vs_geo > 1e-3,
+            "geodesic=true must differ from Euler interpolation: diff={diff_euler_vs_geo:.3e}"
         );
     }
 }

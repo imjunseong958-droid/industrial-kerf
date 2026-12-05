@@ -2112,8 +2112,8 @@ impl Drawing {
     /// - `Pass::Picture`: via the GPU compute 3D rasterizer (`raster_lit`) for solids/flat glTFs or
     ///   the tight-cropped G-buffer kernel (`gbuffer`) for textured glTFs, including GPU masks,
     ///   reveal wipes, and GPU-capable post-raster effects.
-    /// - AI guide passes (`Ids`, `Depth`, `Relative`, `Normals`, and non-simulated `Motion`):
-    ///   directly via the GPU compute 3D rasterizer (`raster_guide`).
+    /// - AI guide passes (`Ids`, `Depth`, `Relative`, `Normals`, `Clay`, and `Motion`, including
+    ///   `physics=dynamic` rigid bodies): directly via the GPU compute 3D rasterizer (`raster_guide`).
     fn gpu_mesh_gbuffer_eligible(
         &self,
         sequence: &SequencePlan,
@@ -2132,14 +2132,18 @@ impl Drawing {
                 self.gpu_ops(sequence, plan, time, at, scale, &shape)
                     .is_some()
             }
-            Pass::Ids | Pass::Depth | Pass::Relative | Pass::Normals | Pass::Clay => true,
-            Pass::Motion => sequence.physics.is_none(),
+            Pass::Ids
+            | Pass::Depth
+            | Pass::Relative
+            | Pass::Normals
+            | Pass::Clay
+            | Pass::Motion => true,
         }
     }
 
     /// Rasterize one or more GPU-rasterizable 3D meshes in a single lock-free 16×16 tile-binned
     /// 2×2 MSAA compute pass for the active `self.pass` (`Picture`, `Ids`, `Depth`, `Relative`,
-    /// `Normals`, or non-simulated `Motion`).
+    /// `Normals`, `Clay`, or `Motion`).
     #[expect(
         clippy::too_many_arguments,
         reason = "GPU mesh rasterization threads frame, sequence, depth scene, mesh specs, timing, size, and optional depth target"
@@ -2158,10 +2162,8 @@ impl Drawing {
         let canvas_usize = (size.0 as usize, size.1 as usize);
         let bin_step = if self.pass == Pass::Motion {
             Some(self.step)
-        } else if !depth.scene.has_simulated() {
-            depth.multi.as_deref().and_then(|cache| cache.motion_step)
         } else {
-            None
+            depth.multi.as_deref().and_then(|cache| cache.motion_step)
         };
         let cache_key = depth.multi.as_ref().map(|_| {
             (
@@ -2395,8 +2397,7 @@ impl Drawing {
             .flatten();
         let max_storage = frame.gpu().max_storage_buffer_binding_size();
         let use_gpu_raster =
-            three_d::mesh::can_gpu_raster(plan, time, self.pass == Pass::Picture, max_storage)
-                && (self.pass != Pass::Motion || !depth.scene.has_simulated());
+            three_d::mesh::can_gpu_raster(plan, time, self.pass == Pass::Picture, max_storage);
         let drawn = if use_gpu_raster {
             let Some(drawn) = self.gpu_raster_meshes(
                 frame,
@@ -2491,17 +2492,8 @@ impl Drawing {
 
     /// True when a `Source::Mesh` clip can be merged into a single unified GPU 3D raster pass (or
     /// occlusion-exact G-buffer bin) alongside other opaque normal-blended meshes in a crossing run.
-    fn gpu_mesh_batchable(
-        &self,
-        sequence: &SequencePlan,
-        shown: &Shown,
-        depth: &Depth,
-        at: Time,
-    ) -> bool {
+    fn gpu_mesh_batchable(&self, sequence: &SequencePlan, shown: &Shown, at: Time) -> bool {
         if self.pass == Pass::Picture && self.hard {
-            return false;
-        }
-        if self.pass == Pass::Motion && depth.scene.has_simulated() {
             return false;
         }
         let plan = &shown.plan;
@@ -2560,7 +2552,7 @@ impl Drawing {
         let active_run: &[&Shown] = if !depth.scene.has_aperture()
             && run
                 .iter()
-                .filter(|shown| self.gpu_mesh_batchable(sequence, shown, depth, at))
+                .filter(|shown| self.gpu_mesh_batchable(sequence, shown, at))
                 .count()
                 >= 2
         {
@@ -2569,7 +2561,7 @@ impl Drawing {
             let require_fit = self.pass == Pass::Picture;
             let max_storage = frame.gpu().max_storage_buffer_binding_size();
             for &shown in run {
-                if self.gpu_mesh_batchable(sequence, shown, depth, at) {
+                if self.gpu_mesh_batchable(sequence, shown, at) {
                     let placement = sequence.placement(&shown.plan, at).scaled(scale);
                     let clip_id = depth.number(&shown.plan.clip.id);
                     if three_d::mesh::can_gpu_raster(

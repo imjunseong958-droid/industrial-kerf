@@ -414,6 +414,10 @@ impl KerfMcpRouter {
                     "meanReprojPx": r4(s.mean_reproj_px),
                     "gricHomography": r2(s.gric_homography),
                     "gricEssential": r2(s.gric_essential),
+                    "pointsCount": s.points_count,
+                    "shotGroup": s.shot_group,
+                    "alignedToShot": s.aligned_to_shot,
+                    "alignmentInliers": s.alignment_inliers,
                 })
             })
             .collect();
