@@ -523,14 +523,68 @@ fn extract_suggested_scripts(diags: &[kerf_model::Diagnostic]) -> Vec<Value> {
     fixes
 }
 
+/// `project` as the engine reads it, for a program that would otherwise read the text
+/// itself: each sequence's timeline view (the one the editor draws from), the media as
+/// written and the retired ids.
+fn document_view(project: &kerf_model::Project, catalog: &kerf_model::Catalog) -> Value {
+    let sequences: Vec<Value> = project
+        .sequences
+        .iter()
+        .map(|sequence| {
+            let view = kerf_runtime::timeline_view_for_with_catalog(
+                project,
+                catalog,
+                Some(sequence.id.as_str()),
+            );
+            json!({
+                "id": sequence.id.as_str(),
+                "rate": view.rate,
+                "fps": view.fps,
+                "dropFrame": view.drop_frame,
+                "width": sequence.width,
+                "height": sequence.height,
+                "start": view.start,
+                "duration": view.duration,
+                "tracks": view.tracks,
+            })
+        })
+        .collect();
+    json!({
+        "media": project
+            .media
+            .iter()
+            .map(|media| json!({"id": media.id.as_str(), "path": media.path}))
+            .collect::<Vec<_>>(),
+        "retired": project.retired.iter().map(kerf_model::Id::as_str).collect::<Vec<_>>(),
+        "sequences": sequences,
+    })
+}
+
 pub(crate) fn run_check(
     project: Option<&Path>,
     requested_dir: Option<&Path>,
     apply_fixes: bool,
+    view: bool,
 ) -> Result<()> {
-    let path = resolve_document(project, requested_dir)?;
-    let text = std::fs::read_to_string(&path)
-        .map_err(|error| anyhow!("reading {}: {error}", path.display()))?;
+    // `-` is the document on stdin, for a program that holds one it has not written.
+    let piped = project == Some(Path::new("-"));
+    if piped && apply_fixes {
+        bail!("--fix writes the document back, and one read from stdin has no file");
+    }
+    let path = if piped {
+        // Where the document would be in its folder, in full as a document on disk is named.
+        let named = requested_dir.unwrap_or(Path::new(".")).join("project.kerf");
+        std::path::absolute(&named).unwrap_or(named)
+    } else {
+        resolve_document(project, requested_dir)?
+    };
+    let text = if piped {
+        std::io::read_to_string(std::io::stdin())
+            .map_err(|error| anyhow!("reading the document from stdin: {error}"))?
+    } else {
+        std::fs::read_to_string(&path)
+            .map_err(|error| anyhow!("reading {}: {error}", path.display()))?
+    };
     let folder = project_folder(&path);
     let catalog = kerf_model::look::load_project_catalog(folder).map_err(anyhow::Error::msg)?;
     kerf_engine::render::still::install_project_fonts(folder);
@@ -582,6 +636,8 @@ pub(crate) fn run_check(
     match kerf_lang::parse_document(&current_text, &catalog) {
         Ok(mut parsed) => {
             let fixes = extract_suggested_scripts(&parsed.warnings);
+            // As the document writes it: before its paths are made the folder's.
+            let read = view.then(|| document_view(&parsed.project, &catalog));
             parsed.project.resolve_paths(&catalog, folder);
             let missing_media: Vec<Value> = parsed
                 .project
@@ -626,6 +682,9 @@ pub(crate) fn run_check(
             });
             if !failed_fixes.is_empty() {
                 out["failed_fixes"] = json!(failed_fixes);
+            }
+            if let Some(read) = read {
+                out["view"] = read;
             }
             println!("{}", serde_json::to_string(&out)?);
             Ok(())

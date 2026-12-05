@@ -589,6 +589,41 @@ proptest! {
         let _forwarded = bring_forward(base, &project, catalog, &script);
     }
 
+    /// A name of any characters, the ones a document escapes among them (a carriage return
+    /// too, which a tool that turns line ends about would otherwise change), is the name
+    /// read back, from the escapes a person writes and from the document Kerf prints.
+    #[test]
+    fn a_text_of_any_characters_is_read_back_as_it_was_written(
+        name in prop::collection::vec(
+            prop_oneof![
+                prop::sample::select(vec!['"', '\\', '\n', '\t', '\r', '#', ' ', 'n', 'r', 't']),
+                any::<char>(),
+            ],
+            1..12,
+        )
+        .prop_map(String::from_iter),
+    ) {
+        let catalog = Catalog::builtin();
+        let written: String = name
+            .chars()
+            .map(|c| match c {
+                '"' => "\\\"".to_owned(),
+                '\\' => "\\\\".to_owned(),
+                '\n' => "\\n".to_owned(),
+                '\t' => "\\t".to_owned(),
+                '\r' => "\\r".to_owned(),
+                c => c.to_string(),
+            })
+            .collect();
+        let text = format!("kerf 1\nproject name=\"{written}\"\n");
+        let read = parse_document(&text, catalog).expect("the document reads").project;
+        prop_assert_eq!(&read.name, &name);
+        let printed = print_document(&read, catalog, PrintOptions::default());
+        prop_assert!(!printed.contains('\r'), "a carriage return is printed as its escape");
+        let again = parse_document(&printed, catalog).expect("the printed document reads").project;
+        prop_assert_eq!(&again.name, &name);
+    }
+
     #[test]
     fn reading_any_preset_never_panics(text in text(presets)) {
         let catalog = Catalog::builtin();

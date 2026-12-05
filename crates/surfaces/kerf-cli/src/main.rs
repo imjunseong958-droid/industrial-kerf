@@ -217,11 +217,18 @@ enum Command {
     Bundle(direct::BundleArgs),
     /// Parse and validate a `.kerf` document without starting kerfd, printing structured JSON.
     Check {
-        /// `.kerf` document or project directory (defaults to `--dir` or `.`).
+        /// `.kerf` document or project directory (defaults to `--dir` or `.`), or `-` for a
+        /// document on stdin, read as the `project.kerf` of `--dir`.
         project: Option<PathBuf>,
         /// Automatically apply safe deterministic fixes (e.g., degenerate pattern units) and re-check.
         #[arg(long)]
         fix: bool,
+        /// Also print the document as the engine reads it (`view`): every sequence's tracks
+        /// and clips with their times in seconds and frames and their parameters' values
+        /// and keyframes, the media and the retired ids. `-` as the document reads it from
+        /// stdin, with `--dir` as its project folder.
+        #[arg(long)]
+        view: bool,
     },
     /// Inspect screen-space bounding boxes, off-frame clipping, headroom, and text-face collisions at `--at` (JSON, no daemon needed).
     Inspect(direct::InspectArgs),
@@ -455,8 +462,8 @@ fn run() -> Result<()> {
         Some(Command::Frame(frame)) => return direct::run_frame(frame, requested.as_deref()),
         Some(Command::Render(render)) => return direct::run_render(render, requested.as_deref()),
         Some(Command::Bundle(bundle)) => return direct::run_bundle(bundle, requested.as_deref()),
-        Some(Command::Check { project, fix }) => {
-            return direct::run_check(project.as_deref(), requested.as_deref(), *fix);
+        Some(Command::Check { project, fix, view }) => {
+            return direct::run_check(project.as_deref(), requested.as_deref(), *fix, *view);
         }
         Some(Command::Inspect(inspect)) => {
             return direct::run_inspect(inspect, requested.as_deref());

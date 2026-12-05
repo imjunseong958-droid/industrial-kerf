@@ -170,6 +170,8 @@ pub fn quote(text: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
+            // Written out, so a tool that turns line ends about leaves the text as it was.
+            '\r' => out.push_str("\\r"),
             c => out.push(c),
         }
     }
