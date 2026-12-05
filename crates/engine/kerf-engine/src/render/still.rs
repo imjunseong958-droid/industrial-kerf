@@ -215,9 +215,8 @@ pub fn missing_glyph_warnings(project: &Project) -> Vec<String> {
     warnings
 }
 
-/// Parse a `.kerf` document from disk, install its project-local looks and fonts, resolve
-/// relative media and effect file paths against the document's absolute folder, and materialize
-/// any declarative `Step::Synth` 3D assets whose target `.glb` is missing or stale.
+/// Parse a `.kerf` document from disk, install its project-local looks and fonts, and resolve
+/// relative media and effect file paths against the document's absolute folder.
 pub fn load_project_document(path: &Path) -> Result<(Project, Vec<kerf_model::Diagnostic>)> {
     let abs_path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let text = std::fs::read_to_string(&abs_path)
@@ -233,7 +232,6 @@ pub fn load_project_document(path: &Path) -> Result<(Project, Vec<kerf_model::Di
         EngineError::msg(format!("{}: {}", path.display(), lines.join("; ")))
     })?;
     document.project.resolve_paths(Catalog::builtin(), folder);
-    crate::analysis::synth::materialize_project_synth(&document.project, folder)?;
     Ok((document.project, document.warnings))
 }
 

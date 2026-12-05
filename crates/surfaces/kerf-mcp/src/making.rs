@@ -289,11 +289,17 @@ struct MakeInput {
     /// With `media`: sequential takes (1–8, incrementing seeds). Only when asked for options.
     #[schemars(range(min = 1, max = 8))]
     rolls: Option<u32>,
+    /// Fast synchronous neural lookdev preview (`POST /v1/preview`, `still` or clip, `auto` permissions).
+    preview: Option<super::harness::PreviewInput>,
+    /// With `preview`: sequence id (default: first sequence).
+    sequence: Option<String>,
+    /// With `preview`: pending proposal id to preview.
+    proposal: Option<String>,
 }
 
 pub(super) fn metadata() -> (&'static str, Value, super::ToolAnnotations) {
     (
-        "Run a media's generation steps (or poll/cancel a `job`). In `ask` mode asks the user (`asked`); in `auto` mode runs (`making`). Fix `look`'s `toMake.cannot` first; see `look(help=\"steps\")`.",
+        "Run a media's generation steps (or poll/cancel a `job`), or run a synchronous neural lookdev `preview` (`auto` mode). In `ask` mode asks the user (`asked`); in `auto` mode runs (`making`). Fix `look`'s `toMake.cannot` first; see `look(help=\"steps\")`.",
         super::harness::input_schema::<MakeInput>(),
         super::ToolAnnotations {
             read_only_hint: Some(false),
@@ -306,6 +312,27 @@ pub(super) fn metadata() -> (&'static str, Value, super::ToolAnnotations) {
 impl KerfMcpRouter {
     pub(super) fn make(&self, arguments: Value) -> Result<Value, McpError> {
         let input: MakeInput = super::harness::input(arguments)?;
+        if let Some(ref pv) = input.preview {
+            if input.media.is_some()
+                || input.job.is_some()
+                || input.why.is_some()
+                || input.rolls.is_some()
+                || input.wait
+                || input.cancel
+            {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`preview` runs a synchronous neural lookdev preview; use alone or with `sequence`/`proposal`",
+                ));
+            }
+            return self.make_preview(input.sequence.as_deref(), input.proposal.as_deref(), pv);
+        }
+        if input.sequence.is_some() || input.proposal.is_some() {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                "`sequence` and `proposal` go with `preview`",
+            ));
+        }
         match (&input.media, &input.job) {
             (None, Some(job)) => {
                 if input.why.is_some() || input.rolls.is_some() {
@@ -718,7 +745,7 @@ impl KerfMcpRouter {
     }
 
     /// Check whether this session's permissions allow running a generation call (such as
-    /// `synth.preview`) without asking. When `reserve` is true, consumes one slot of the
+    /// `make.preview`) without asking. When `reserve` is true, consumes one slot of the
     /// session's `makes` allowance.
     pub(crate) fn authorize_preview(&self, reserve: bool) -> Result<(), McpError> {
         let permissions = self.permissions().map_err(|error| {

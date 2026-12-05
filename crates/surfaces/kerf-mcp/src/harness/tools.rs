@@ -22,25 +22,26 @@ const GUIDE: &str = "You edit video in Kerf. A project is a `.kerf` text documen
 ## Tools (built-in kernel)
 - `look`: read project state, footage index/transcript/contact sheets/frames, G-buffer passes \
 (`clay`/`depth`/`relative`/`normals`/`motion`/`ids`), numeric scopes, loudness, speech `cuts`, \
-`shows`/`stands`, `eye`, `track`, `sync`, `mesh`, shot `graph`/`takes`/`follows`/`placed`/`held`, \
-`proxy` (`autoBlock`), `direct`, `matchGrade`, effects/fonts/presets, plus on-demand `skill` playbooks and \
-`help` manuals.
+`shows`/`stands`, `eye`, `track`, GRIC `trackCamera`, 7-DoF/4D adjoint `fit`, `sync`, `mesh`, \
+shot `graph`/`takes`/`follows`/`placed`/`held`, `proxy` (`autoBlock`), `direct`, `matchGrade`, \
+effects/fonts/presets, plus on-demand `skill` playbooks and `help` manuals.
 - `edit`: run one edit script atomically as a reviewable proposal (returns diff, check findings, \
 `snapped` edge/speech adjustments, and before/after preview sheets). Supports `extend`, `revise`, \
 `forward`, `restoreTake`, `carry`, `cast`, `scopes`, and `.kerfpreset` save/apply.
-- `synth`: zero-model Rust 3D/4D `parts`→`.glb`, projective `place`, 7-DoF/4D adjoint `fit`, \
-lossless `.kpb` `bundle`, GRIC `trackCamera`, and sub-second neural `preview` (`auto` mode).
-- `make`: run a media's generation steps (or poll/cancel `job`); fix `toMake.cannot` first.
-- `render`: render draft/full video or export `.otio`/`.fcpxml` timeline `handoff`.
+- `make`: run a media's generation steps (or poll/cancel `job`), or run a synchronous neural \
+lookdev `preview` (`auto` mode); fix `toMake.cannot` first.
+- `render`: render draft/full video, export `.otio`/`.fcpxml` timeline `handoff`, or write a \
+lossless `.kpb` multi-pass G-buffer `bundle`.
 
 ## Dual-layer authoring & on-demand manuals
 - Use built-in tools for timeline editing, deterministic inspection/QC, Rust fitting/tracking, \
-and proposals. When shell/Python is available for complex procedural 3D/4D scenes or loops, \
-use `python/kerf` (`Scene3D`, `Project`, `World`) via `kerf run` and stage non-destructively \
-with `Project.stage_proposal()` / `World.stage_proposal()` (`look(help=\"python\")`).
+G-buffer bundles, neural preview, and proposals. Author procedural 3D `.glb` assets and 4D \
+reconstructed footage worlds in Python with `python/kerf` (`Scene3D`, `Project`, `World`) via \
+`kerf run` and stage non-destructively with `Project.stage_proposal()` / `World.stage_proposal()` \
+(`look(help=\"python\")`).
 - Detailed field glossaries live on demand in `look(help=\"<topic>\")` (or `kerf://manual/<topic>`): \
 `cuts`, `eye`, `scopes`, `shows`, `stands`, `track`, `mesh`, `sync`, `takes`, `proxy`, `direct`, \
-`synth`, `edit`, `presets`, `steps`, `handoff`, `python`, `reference`.
+`edit`, `presets`, `steps`, `handoff`, `python`, `reference`.
 - Load matching editorial playbooks on demand via `look(skill=\"<name>\")` (or `kerf://skill/<name>`).
 
 ## Editorial standards
@@ -86,17 +87,8 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
             },
         ),
         "render" => (
-            "Render a sequence (or `from`–`to` range, or `proposal`) to video as an async `job`, or export `.otio`/`.fcpxml` via `handoff` (`look(help=\"handoff\")`).",
+            "Render a sequence (or `from`–`to` range, or `proposal`) to video as an async `job`, write a lossless `.kpb` G-buffer `bundle`, or export `.otio`/`.fcpxml` via `handoff` (`look(help=\"handoff\")`).",
             input_schema::<RenderInput>(),
-            ToolAnnotations {
-                read_only_hint: Some(false),
-                destructive_hint: Some(false),
-                idempotent_hint: Some(false),
-            },
-        ),
-        "synth" => (
-            "Zero-model 3D/4D `parts`→`.glb` compiler (`place`), 7-DoF/4D adjoint `fit`, lossless `.kpb` G-buffer `bundle`, GRIC `trackCamera`, and fast neural `preview` (`auto` mode). Full specs: `look(help=\"synth\")`.",
-            input_schema::<SynthInput>(),
             ToolAnnotations {
                 read_only_hint: Some(false),
                 destructive_hint: Some(false),
@@ -149,12 +141,6 @@ fn true_or_object(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": ["boolean", "object"]})
 }
 
-/// OpenAI-compatible array-of-objects schema for polymorphic JSON lists (`parts`, `bones`),
-/// avoiding `schemars`'s boolean `"items": true` subschema for `Vec<serde_json::Value>`.
-fn object_array(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"type": "array", "items": {"type": "object"}})
-}
-
 // On a type that derives `JsonSchema`, a doc comment is what an agent is shown: on a field,
 // its description in the input schema, and on the type, the description of a field of that
 // type that has none of its own. What is said of these for the code alone is a plain comment.
@@ -164,7 +150,7 @@ fn object_array(_: &mut SchemaGenerator) -> Schema {
 pub(super) struct LookInput {
     /// Load a full editorial playbook by exact name (or `""` to list all). Use alone.
     pub(super) skill: Option<String>,
-    /// Load a detailed tool/workflow manual (`cuts`, `eye`, `scopes`, `shows`, `stands`, `track`, `mesh`, `sync`, `takes`, `proxy`, `direct`, `synth`, `edit`, `presets`, `steps`, `handoff`, `python`, `reference`; `""` lists topics). Use alone.
+    /// Load a detailed tool/workflow manual (`cuts`, `eye`, `scopes`, `shows`, `stands`, `track`, `mesh`, `sync`, `takes`, `proxy`, `direct`, `edit`, `presets`, `steps`, `handoff`, `python`, `reference`; `""` lists topics). Use alone.
     pub(super) help: Option<String>,
     /// Inspect a `.kerfpreset` file (slots, `fits`, `made`). Use alone; see `help: "presets"`.
     pub(super) preset: Option<String>,
@@ -266,6 +252,11 @@ pub(super) struct LookInput {
     /// Differentiable ASC CDL auto-grade solver (`clip`, `targetAt`/`targetMedia`) → `fx color.asccdl` script.
     #[serde(rename = "matchGrade")]
     pub(super) match_grade: Option<MatchGradeInput>,
+    /// Reynolds-Transport 7-DoF rigid or 4D trajectory adjoint fit (`clip` against `matte` or raw-video `box`). See `help: "proxy"`.
+    pub(super) fit: Option<AdjointFitInput>,
+    /// Zero-model GRIC SO(3)/SE(3) moving-camera tracker → `gen=camera@1` keyframes. See `help: "track"`.
+    #[serde(rename = "trackCamera")]
+    pub(super) track_camera: Option<TrackCameraInput>,
 }
 
 /// What `cuts` or `eye` is given: `true`, or an object that says more of what is asked
@@ -654,27 +645,15 @@ pub(super) struct RenderInput {
     /// Export timeline file (`otio` or `fcpxml`) to `deliveries/` instead of rendering; report `notCarried`.
     #[schemars(extend("enum" = kerf_interchange::Format::ALL.map(kerf_interchange::Format::name)))]
     pub(super) handoff: Option<String>,
-}
-
-// Projective placement from 2D bbox `[x0, y0, x1, y1]` (0..=1) on groundY.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(transform = fields_unsaid)]
-pub(crate) struct SynthPlaceInput {
-    #[serde(rename = "box")]
-    #[schemars(with = "Vec<f64>")]
-    pub(crate) bbox: [f64; 4],
-    #[serde(rename = "groundY")]
-    pub(crate) ground_y: Option<f64>,
-    #[serde(rename = "rotateY")]
-    pub(crate) rotate_y: Option<f64>,
+    /// Single-batch lossless `.kpb` G-buffer bundle (`out`, `passes`, `includeBg`, `cleanPlate`) instead of video rendering.
+    pub(super) bundle: Option<BundleInput>,
 }
 
 // Reynolds-Transport 7-DoF rigid or 4D Euler-Lagrange trajectory adjoint fit.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
-pub(crate) struct SynthFitInput {
+pub(crate) struct AdjointFitInput {
     pub(crate) clip: String,
     pub(crate) matte: Option<String>,
     #[serde(rename = "box")]
@@ -701,7 +680,7 @@ pub(crate) struct SynthFitInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
-pub(crate) struct SynthBundleInput {
+pub(crate) struct BundleInput {
     pub(crate) out: String,
     #[serde(default)]
     pub(crate) passes: Vec<String>,
@@ -720,7 +699,7 @@ pub(crate) struct SynthBundleInput {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
-pub(crate) struct SynthTrackCameraInput {
+pub(crate) struct TrackCameraInput {
     pub(crate) from: Option<String>,
     pub(crate) to: Option<String>,
     #[serde(rename = "maxFrames")]
@@ -742,7 +721,7 @@ pub(crate) struct SynthTrackCameraInput {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
-pub(crate) struct SynthPreviewInput {
+pub(crate) struct PreviewInput {
     pub(crate) prompt: Option<String>,
     pub(crate) model: Option<String>,
     pub(crate) still: Option<bool>,
@@ -777,48 +756,6 @@ pub(crate) struct SynthPreviewInput {
     #[serde(rename = "memoryStrength")]
     pub(crate) memory_strength: Option<f64>,
     pub(crate) out: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SynthInput {
-    /// Output `.glb` path (default `"assets/synth.glb"`).
-    pub(crate) out: Option<String>,
-    /// Declarative 3D parts (`box`, `sphere`, `cylinder`, `capsule`, `torus`, `extrude`, `lathe`, `loft`, `heightfield`, `sdf`, `mesh`, `humanoid`, `skeleton`) compiled to `.glb` + `edit` script (`look(help="synth")`).
-    #[serde(default)]
-    #[schemars(schema_with = "object_array")]
-    pub(crate) parts: Vec<Value>,
-    /// Shift lowest vertex to `y = 0` (default `true`).
-    #[serde(rename = "groundBase")]
-    pub(crate) ground_base: Option<bool>,
-    /// Center assembly X/Z around 0 (default `false`).
-    #[serde(rename = "centerXz")]
-    pub(crate) center_xz: Option<bool>,
-    /// Clip id in emitted `edit` script (default `"s3d1"`).
-    pub(crate) clip: Option<String>,
-    /// Track id in emitted `edit` script (default `"V_3d"`).
-    pub(crate) track: Option<String>,
-    /// Clip `height` in frame heights (default `0.55`).
-    pub(crate) height: Option<f64>,
-    /// Clip start position (default `"0f"`).
-    pub(crate) at: Option<String>,
-    /// Clip duration (default `"5s"`).
-    pub(crate) dur: Option<String>,
-    /// Projective 2D `box` placement onto `groundY`.
-    pub(crate) place: Option<SynthPlaceInput>,
-    /// 7-DoF rigid or 4D trajectory adjoint fit (`clip` against `matte` or raw-video `box`).
-    pub(crate) fit: Option<SynthFitInput>,
-    /// Single-batch lossless `.kpb` G-buffer bundle (`out`, `passes`, `includeBg`, `cleanPlate`).
-    pub(crate) bundle: Option<SynthBundleInput>,
-    /// Zero-model GRIC SO(3)/SE(3) moving-camera tracker → `gen=camera@1` keyframes.
-    #[serde(rename = "trackCamera")]
-    pub(crate) track_camera: Option<SynthTrackCameraInput>,
-    /// Fast neural lookdev preview (`POST /v1/preview`, `still` or clip, `auto` permissions).
-    pub(crate) preview: Option<SynthPreviewInput>,
-    #[schemars(description = SEQUENCE)]
-    pub(crate) sequence: Option<String>,
-    #[schemars(description = PROPOSAL)]
-    pub(crate) proposal: Option<String>,
 }
 
 /// A list of strings, or a single string taken as a one-element list, or null as empty.

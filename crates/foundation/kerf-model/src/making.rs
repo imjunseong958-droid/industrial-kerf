@@ -630,14 +630,6 @@ pub enum Step {
         to: String,
         lap: u32,
     },
-    /// A procedural 3D / Smooth-CSG SDF / articulated rig compiled directly to `.glb` (`to`,
-    /// defaulting to `{out}`) from an inline parametric recipe (`kind=character ...`), an inline
-    /// JSON `spec` (`json="..."`), or a project-relative JSON file (`spec="assets/rig.json"`).
-    Synth {
-        to: String,
-        spec: Option<String>,
-        params: BTreeMap<String, String>,
-    },
 }
 
 /// What a name a step holds is of: a sequence, a clip, or a file of the project.
@@ -649,14 +641,14 @@ pub enum Named {
 }
 
 /// The words a step starts with.
-pub const VERBS: [&str; 4] = ["render", "generate", "join", "synth"];
+pub const VERBS: [&str; 3] = ["render", "generate", "join"];
 
 /// How each kind of step is written, for an error that says so.
-pub const SHAPES: &str = "`render <sequence> {name} [size=WxH] [rate=<fps>] [pass=ids|depth|relative|normals|motion|clay] [matte=<clip>] [only=filmed] [from=<seconds>] [seconds=<seconds>]`, `generate model=<name> prompt=\"…\" …`, `join {part} {part} … {name} [lap=<frames>]`, or `synth [{name}] [spec=<file.json> | json=<spec> | kind=<preset> <key>=<value> …]`";
+pub const SHAPES: &str = "`render <sequence> {name} [size=WxH] [rate=<fps>] [pass=ids|depth|relative|normals|motion|clay] [matte=<clip>] [only=filmed] [from=<seconds>] [seconds=<seconds>]`, `generate model=<name> prompt=\"…\" …`, or `join {part} {part} … {name} [lap=<frames>]`";
 
 impl Step {
     /// Read a step from its words, the first of which says what it is: `render`,
-    /// `generate`, `join`, or `synth`. `made` holds the files the steps before it make. What is
+    /// `generate`, or `join`. `made` holds the files the steps before it make. What is
     /// wrong is said as a line of text says it.
     pub fn parse(words: &[String], made: &[String]) -> Result<Self, String> {
         let Some((verb, words)) = words.split_first() else {
@@ -690,10 +682,9 @@ impl Step {
             "generate" if !words.is_empty() => {
                 Ok(Self::Generate(Box::new(Ask::parse(words, made)?)))
             }
-            "synth" if !words.is_empty() => synthesized(words),
-            "render" | "generate" | "join" | "synth" => Err(format!("`{verb}` is {SHAPES}")),
+            "render" | "generate" | "join" => Err(format!("`{verb}` is {SHAPES}")),
             other => Err(format!(
-                "`{other}` is not a step; one is `render`, `generate`, `join`, or `synth`"
+                "`{other}` is not a step; one is `render`, `generate`, or `join`"
             )),
         }
     }
@@ -752,26 +743,13 @@ impl Step {
                 }
                 words
             }
-            Self::Synth { to, spec, params } => {
-                let mut words = vec!["synth".to_owned()];
-                if to != OUT {
-                    words.push(format!("{{{to}}}"));
-                }
-                if let Some(file) = spec {
-                    words.push(format!("spec={file}"));
-                }
-                for (key, value) in params {
-                    words.push(format!("{key}={value}"));
-                }
-                words
-            }
         }
     }
 
     /// The file it makes, by the name it has in braces: `out` for the media's own.
     pub fn makes(&self) -> &str {
         match self {
-            Self::Render { to, .. } | Self::Join { to, .. } | Self::Synth { to, .. } => to,
+            Self::Render { to, .. } | Self::Join { to, .. } => to,
             Self::Generate(ask) => &ask.out,
         }
     }
@@ -788,10 +766,6 @@ impl Step {
                 .chain(matte.iter().map(|clip| (Named::Clip, clip.as_str())))
                 .collect(),
             Self::Join { .. } => Vec::new(),
-            Self::Synth { spec, .. } => spec
-                .as_deref()
-                .map(|file| vec![(Named::File, file)])
-                .unwrap_or_default(),
             Self::Generate(ask) => ask
                 .sources()
                 .filter_map(|source| source.file().map(|file| (Named::File, file)))
@@ -823,11 +797,6 @@ impl Step {
                 }
             }
             Self::Join { .. } => {}
-            Self::Synth { spec, .. } => {
-                if let Some(file) = spec {
-                    one(Named::File, file);
-                }
-            }
             Self::Generate(ask) => {
                 let Ask {
                     guide,
@@ -860,7 +829,7 @@ impl Step {
     /// The files earlier steps made that it reads, by the names they have in braces.
     pub fn reads(&self) -> Vec<&str> {
         match self {
-            Self::Render { .. } | Self::Synth { .. } => Vec::new(),
+            Self::Render { .. } => Vec::new(),
             Self::Join { parts, .. } => parts.iter().map(String::as_str).collect(),
             Self::Generate(ask) => ask.sources().filter_map(Source::made).collect(),
         }
@@ -969,68 +938,6 @@ fn joined(words: &[String], made: &[String]) -> Result<(Vec<String>, String, u32
         ));
     }
     Ok((names, to, lap))
-}
-
-/// Parse the words after `synth`: optional `{name}` output (defaults to `{out}`), optional
-/// `spec=<file.json>`, and key=value parameters (`kind=`, `json=`, `height=`, `hair=`, ...).
-fn synthesized(words: &[String]) -> Result<Step, String> {
-    let mut to = OUT.to_owned();
-    let mut has_to = false;
-    let mut spec = None;
-    let mut params = BTreeMap::new();
-    for word in words {
-        if let Some(name) = whole(word) {
-            if has_to {
-                return Err(format!(
-                    "`synth` takes at most one output name, not `{{{name}}}` too"
-                ));
-            }
-            to = name;
-            has_to = true;
-            continue;
-        }
-        let Some((key, value)) = word.split_once('=') else {
-            return Err(format!(
-                "`{word}` is not valid for `synth`: write `synth [{{out}}] spec=<file.json>` or `synth [{{out}}] kind=<preset> <key>=<value> ...`"
-            ));
-        };
-        if key.is_empty() {
-            return Err(format!("`{word}` is missing a parameter name before `=`"));
-        }
-        if key == "out" {
-            if has_to {
-                return Err(format!(
-                    "`synth` takes at most one output name, not `out={value}` too"
-                ));
-            }
-            let Some(name) = whole(value) else {
-                return Err(format!(
-                    "`out={value}` must name a file in braces, such as `out={{out}}`"
-                ));
-            };
-            to = name;
-            has_to = true;
-        } else if key == "spec" {
-            if spec.is_some() {
-                return Err("`synth` takes `spec=` at most once".to_owned());
-            }
-            if value.is_empty() {
-                return Err("`spec=` needs a JSON file path".to_owned());
-            }
-            spec = Some(value.to_owned());
-        } else if params.contains_key(key) {
-            return Err(format!("`synth` takes `{key}=` at most once"));
-        } else {
-            params.insert(key.to_owned(), value.to_owned());
-        }
-    }
-    if spec.is_none() && !params.contains_key("json") && !params.contains_key("kind") {
-        return Err(
-            "`synth` needs `spec=<file.json>`, `json=\"...\"`, or `kind=<character|chair|humanoid|...>`"
-                .to_owned(),
-        );
-    }
-    Ok(Step::Synth { to, spec, params })
 }
 
 fn drawn_at(words: &[String]) -> Result<Drawn, String> {
@@ -1288,29 +1195,7 @@ mod tests {
         assert!(bad_anchor.contains("@first"), "{bad_anchor}");
         let refused = read(&[&["render", "s2", "{guide.mp4}", "only=sign"]]).unwrap_err();
         assert!(refused.contains("`only=filmed`"), "{refused}");
-        // Declarative `synth` step round-trips both inline preset params and external `spec=`.
-        let synth_inline = read(&[&[
-            "synth",
-            "{out}",
-            "kind=character",
-            "hair=#9a6b52",
-            "style=ponytail",
-        ]])
-        .unwrap();
-        assert_eq!(
-            synth_inline[0].words(),
-            words(&["synth", "hair=#9a6b52", "kind=character", "style=ponytail",])
-        );
-        assert_eq!(
-            Step::parse(&synth_inline[0].words(), &[]).as_ref(),
-            Ok(&synth_inline[0])
-        );
-        assert!(synth_inline[0].reads().is_empty());
-        let synth_spec = read(&[&["synth", "{rig.glb}", "spec=specs/hero.json"]]).unwrap();
-        assert_eq!(
-            synth_spec[0].words(),
-            words(&["synth", "{rig.glb}", "spec=specs/hero.json"])
-        );
-        assert_eq!(synth_spec[0].reads(), Vec::<&str>::new());
+        let refused_synth = read(&[&["synth", "{out}", "kind=character"]]).unwrap_err();
+        assert!(refused_synth.contains("is not a step"), "{refused_synth}");
     }
 }

@@ -302,12 +302,14 @@ fn lists_the_tools_and_the_reference() {
         .into_iter()
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
-    assert_eq!(names, ["look", "edit", "render", "make", "synth"]);
+    assert_eq!(names, ["look", "edit", "render", "make"]);
     let agent = router.agent_tools();
     assert_eq!(
         agent.keys().collect::<Vec<_>>(),
-        ["edit", "look", "make", "render", "synth"]
+        ["edit", "look", "make", "render"]
     );
+    let unknown = error(&router, "synth", json!({}));
+    assert_eq!(unknown["code"], "UNKNOWN_TOOL");
     let server = McpServer::new(router);
     let initialized = server
         .handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
@@ -349,6 +351,7 @@ fn turn0_uses_progressive_disclosure_and_serves_skills_and_manuals_on_demand() {
     assert!(topics.iter().any(|t| t["topic"] == "cuts"));
     assert!(topics.iter().any(|t| t["topic"] == "python"));
     assert!(topics.iter().any(|t| t["topic"] == "reference"));
+    assert!(topics.iter().all(|t| t["topic"] != "synth"));
     let cuts_doc = ok(&router, "look", json!({"help": "cuts"}));
     assert!(cuts_doc["body"].as_str().unwrap().contains("fadesInSound"));
     let full_ref = ok(&router, "look", json!({"help": "reference"}));
@@ -6510,234 +6513,15 @@ fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_spectral_render(
 }
 
 #[test]
-fn synth_builtin_tool_compiles_sdf_contacts_rig_and_renders_all_dense_passes() {
-    use kerf_compose::{ComposeOptions, Compositor, Pass};
-    use kerf_engine::analysis::synth::read_glb_geometry;
-    use kerf_lang::parse_document;
-    use kerf_model::{Catalog, Time};
-
-    let dir = TempDir::new().unwrap();
-    std::fs::write(
-        dir.path().join("project.kerf"),
-        "kerf 1\nproject name=\"synth_test\"\nsequence s1 rate=24 size=640x360 audio=48000\n  track V1 video\n",
-    )
-    .unwrap();
-    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
-    let router = router_on(dir.path(), Some(&kerfd));
-
-    // 1. Synthesize a multi-part procedural assembly: Smooth-CSG SDF arched block, 2D extrude,
-    //    lathe vase sitting via gauge-invariant `contact: { on: "table" }`, and stairs heightfield.
-    let prop_res = ok(
-        &router,
-        "synth",
-        json!({
-            "out": "assets/study_set.glb",
-            "clip": "set1",
-            "track": "V_set",
-            "height": 0.7,
-            "place": { "box": [0.22, 0.25, 0.78, 0.88], "groundY": 0.44, "rotateY": -12.0 },
-            "parts": [
-                {
-                    "name": "stairs",
-                    "shape": "heightfield",
-                    "width": 2.4,
-                    "length": 1.6,
-                    "rows": 12,
-                    "cols": 12,
-                    "terrain": "stairs",
-                    "amplitude": 0.45,
-                    "steps": 4,
-                    "color": "#7c8490"
-                },
-                {
-                    "name": "table",
-                    "shape": "box",
-                    "size": [1.1, 0.1, 0.7],
-                    "pos": [0.0, 0.7, 0.0],
-                    "color": "#a47a52"
-                },
-                {
-                    "name": "vase",
-                    "shape": "lathe",
-                    "profile": [[0.14, 0.0], [0.20, 0.16], [0.10, 0.34], [0.13, 0.42]],
-                    "segments": 18,
-                    "pos": [0.2, 0.0, 0.0],
-                    "contact": { "on": "table", "alignCenter": true },
-                    "color": "#d8dee9"
-                },
-                {
-                    "name": "arch",
-                    "shape": "sdf",
-                    "resolution": 18,
-                    "bounds": [[-0.65, -0.55, -0.30], [0.65, 0.55, 0.30]],
-                    "pos": [-0.3, 0.0, -0.35],
-                    "contact": { "on": "table", "alignCenter": false },
-                    "tree": {
-                        "op": "smooth_subtract",
-                        "k": 0.04,
-                        "base": { "op": "box", "size": [0.95, 0.85, 0.28], "radius": 0.04 },
-                        "cut": { "op": "cylinder", "radius": 0.24, "height": 0.6, "pos": [0.0, -0.1, 0.0], "rot": [90.0, 0.0, 0.0] }
-                    },
-                    "color": "#9ca6b8"
-                },
-                {
-                    "name": "bracket",
-                    "shape": "extrude",
-                    "points": [[-0.18, 0.0], [0.18, 0.0], [0.18, 0.08], [0.04, 0.08], [0.04, 0.26], [-0.18, 0.26]],
-                    "depth": 0.12,
-                    "contact": { "against": "table", "side": "+x", "alignCenter": false },
-                    "color": "#5e81ac"
-                }
-            ]
-        }),
-    );
-    let synth = &prop_res["synth"];
-    assert_eq!(synth["parts"].as_u64(), Some(5), "{prop_res}");
-    assert!(synth["triangles"].as_u64().unwrap() > 400, "{prop_res}");
-    assert!(synth["placed"]["z"].as_f64().is_some(), "{prop_res}");
-    let glb_path = dir.path().join("assets/study_set.glb");
-    assert!(glb_path.is_file());
-    let (decoded_pts, decoded_tris) = read_glb_geometry(&glb_path).unwrap();
-    assert_eq!(
-        decoded_tris.len(),
-        synth["triangles"].as_u64().unwrap() as usize
-    );
-    assert!(!decoded_pts.is_empty());
-
-    // 2. Synthesize a 17-joint skinned articulated humanoid rig with keyframed animation.
-    let rig_res = ok(
-        &router,
-        "synth",
-        json!({
-            "out": "assets/actor_wave.glb",
-            "clip": "actor1",
-            "track": "V_actor",
-            "height": 0.65,
-            "parts": [{
-                "name": "actor",
-                "shape": "humanoid",
-                "height": 1.75,
-                "preset": "wave",
-                "pose": { "head": [0.0, -18.0, 0.0] },
-                "keyframes": [
-                    { "time": 0.0, "preset": "wave" },
-                    { "time": 1.0, "preset": "reach", "rootPos": [0.15, 0.0, 0.0] }
-                ],
-                "color": "#d0d7e2"
-            }]
-        }),
-    );
-    let rig = &rig_res["synth"];
-    assert_eq!(rig["joints"].as_u64(), Some(17), "{rig_res}");
-    assert!(
-        rig["animationSeconds"].as_f64().unwrap() >= 0.99,
-        "{rig_res}"
-    );
-    assert!(
-        rig["script"]
-            .as_str()
-            .unwrap()
-            .contains("animation=\"Action\""),
-        "{rig_res}"
-    );
-
-    // 3. Stage & accept both generated scripts into a real kerfd project, inspect bones via `look.mesh`,
-    //    and render ALL 5 dense AI guide passes (`Clay`, `Depth`, `Normals`, `Ids`, `Motion`).
-    let combined_script = format!(
-        "{}\n{}",
-        synth["script"].as_str().unwrap(),
-        rig["script"].as_str().unwrap(),
-    );
-    let (rev0, _) = router.runtime().get_document(false).unwrap();
-    let staged = ok(&router, "edit", json!({"script": combined_script}));
-    let proposal_id = staged["proposal"].as_str().unwrap();
-    router
-        .runtime()
-        .accept_proposal(proposal_id, "ui", "accept-synth", rev0)
-        .unwrap();
-
-    let mesh_info = ok(&router, "look", json!({"mesh": {"clip": "actor1"}}));
-    let bones = mesh_info["bones"]
-        .as_array()
-        .unwrap_or_else(|| panic!("expected top-level bones array: {mesh_info}"));
-    assert_eq!(bones.len(), 17, "expected 17 humanoid bones: {mesh_info}");
-    assert!(
-        !mesh_info["animations"].as_array().unwrap().is_empty(),
-        "expected compiled glTF Action animation: {mesh_info}"
-    );
-
-    let (_, doc_text) = router.runtime().get_document(false).unwrap();
-    let mut project = parse_document(&doc_text, Catalog::builtin())
-        .unwrap()
-        .project;
-    kerf_runtime::resolve_media_paths(&mut project, dir.path());
-
-    for pass in [
-        Pass::Clay,
-        Pass::Depth,
-        Pass::Normals,
-        Pass::Ids,
-        Pass::Motion,
-    ] {
-        let comp = Compositor::new(
-            &project,
-            Catalog::builtin(),
-            &ComposeOptions {
-                pass,
-                hard_edges: pass == Pass::Ids,
-                ..ComposeOptions::default()
-            },
-        )
-        .unwrap();
-        let fr = comp.frame(Time::from_seconds(0.25).unwrap(), 0.25);
-        let non_black = fr
-            .rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|px| px[0] > 4 || px[1] > 4 || px[2] > 4)
-            .count();
-        assert!(
-            non_black > 50,
-            "synthesized 3D+rig scene must render dense coverage in pass {pass:?} (got {non_black} lit pixels)"
-        );
-    }
-}
-
-#[test]
-fn synth_reynolds_adjoint_gradient_matches_fd_and_solves_7dof_and_20dof_pose() {
+fn reynolds_adjoint_gradient_matches_fd_and_solves_7dof_pose() {
     use kerf_engine::analysis::adjoint_fit::{
         eval_reynolds_adjoint, fit_rigid_adjoint, pose_mesh_7dof, AdjointCamera, LocalMesh,
         RigidFitOptions, RigidPose7, TargetSdf,
     };
-    use kerf_engine::analysis::synth::{compile_scene, PartShape, SynthPartSpec, SynthSceneSpec};
 
     // 1. Mechanical mathematical invariant: analytical Reynolds-Transport boundary-integral gradient
     //    matches central finite differences across translations, scale, pitch, yaw, and roll.
-    let box_scene = compile_scene(&SynthSceneSpec {
-        parts: vec![SynthPartSpec {
-            name: "b".to_owned(),
-            shape: PartShape::Box {
-                size: [0.9, 1.4, 0.6],
-                bevel: 0.0,
-            },
-            pos: [0.0; 3],
-            rot: [0.0; 3],
-            scale: [1.0; 3],
-            color: None,
-            parent: None,
-            bone: None,
-            hidden: false,
-            contact: None,
-            roughness: None,
-            metallic: None,
-            emissive: None,
-        }],
-        ground_base: true,
-        center_xz: true,
-    })
-    .unwrap();
-    let local_box = LocalMesh::from_compiled(&box_scene).unwrap();
+    let local_box = LocalMesh::proxy("box", 0.9, 1.4, 0.6).unwrap();
     let cam = AdjointCamera::resting(160, 120, 39.597_75);
     let gt_pose = RigidPose7 {
         x: 0.10,
@@ -6832,41 +6616,35 @@ fn synth_reynolds_adjoint_gradient_matches_fd_and_solves_7dof_and_20dof_pose() {
 }
 
 #[test]
-fn synth_4d_direct_fit_multi_yaw_censored_crop_and_kpb_bundle() {
+fn adjoint_4d_direct_fit_multi_yaw_censored_crop_and_kpb_bundle() {
     use kerf_engine::analysis::adjoint_fit::{
         fit_rigid_adjoint, pose_mesh_7dof, AdjointCamera, BorderCensor, LocalMesh, RigidFitOptions,
         RigidPose7, TargetSdf,
     };
     use kerf_engine::analysis::proxy::BinaryMask;
-    use kerf_engine::analysis::synth::{compile_scene, PartShape, SynthPartSpec, SynthSceneSpec};
     use kerf_engine::render::still::read_multipass_bundle;
 
-    // 1. Multi-yaw basin rescue + projective gauge fixing on a thin extruded sail initialized
+    // 1. Multi-yaw basin rescue + projective gauge fixing on a thin triangular sail initialized
     //    edge-on (90 deg off). Without 8-way yaw screening, edge-on local minima trap IoU < 0.2.
-    let sail_scene = compile_scene(&SynthSceneSpec {
-        parts: vec![SynthPartSpec {
-            name: "sail".to_owned(),
-            shape: PartShape::Extrude {
-                points: vec![[0.0, 0.0], [0.0, 1.0], [0.55, 0.05]],
-                depth: 0.04,
-            },
-            pos: [0.0; 3],
-            rot: [0.0, 90.0, 0.0],
-            scale: [1.0; 3],
-            color: None,
-            parent: None,
-            bone: None,
-            hidden: false,
-            contact: None,
-            roughness: None,
-            metallic: None,
-            emissive: None,
-        }],
-        ground_base: true,
-        center_xz: true,
-    })
-    .unwrap();
-    let mesh = LocalMesh::from_compiled(&sail_scene).unwrap();
+    let sail_pts: [[f64; 3]; 6] = [
+        [-0.02, 0.0, 0.0],
+        [-0.02, -1.0, 0.0],
+        [-0.02, -0.05, 0.55],
+        [0.02, 0.0, 0.0],
+        [0.02, -1.0, 0.0],
+        [0.02, -0.05, 0.55],
+    ];
+    let sail_tris: [[u32; 3]; 8] = [
+        [0, 1, 2],
+        [3, 5, 4],
+        [0, 3, 4],
+        [0, 4, 1],
+        [1, 4, 5],
+        [1, 5, 2],
+        [2, 5, 3],
+        [2, 3, 0],
+    ];
+    let mesh = LocalMesh::from_kerf_tris(&sail_pts, &sail_tris).unwrap();
     let cam = AdjointCamera::resting(160, 96, 40.0);
     let gt = RigidPose7 {
         x: 0.08,
@@ -6944,14 +6722,13 @@ fn synth_4d_direct_fit_multi_yaw_censored_crop_and_kpb_bundle() {
         "expected bottom crop: {censor:?}"
     );
 
-    // 3. Built-in `synth` end-to-end: default +Z placement, per-part closed check, and
-    //    single-batch `.kpb` bundle.
+    // 3. Relocated `look(fit=...)` 4D adjoint fit and `render(bundle=...)` single-batch `.kpb` bundle.
     let dir = TempDir::new().unwrap();
     std::fs::write(
         dir.path().join("project.kerf"),
         concat!(
             "kerf 1\n",
-            "project name=\"synth_4d\"\n",
+            "project name=\"adjoint_4d\"\n",
             "sequence s1 rate=16 size=320x192\n",
             "  track V_bg video\n",
             "    clip bg gen=solid@1 at=0f dur=9f\n",
@@ -6965,39 +6742,46 @@ fn synth_4d_direct_fit_multi_yaw_censored_crop_and_kpb_bundle() {
     let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
     let router = router_on(dir.path(), Some(&kerfd));
 
-    // Check default +Z placement and watertight per-part `closed=true` on contacting parts.
-    let build_res = ok(
-        &router,
-        "synth",
-        json!({
-            "out": "assets/col.glb",
-            "clip": "col1",
-            "parts": [
-                {"name": "base", "shape": "box", "size": [1.0, 0.2, 1.0]},
-                {"name": "shaft", "shape": "lathe", "profile": [[0.2, 0.0], [0.16, 1.2], [0.22, 1.3]], "contact": {"on": "base"}}
-            ]
-        }),
-    );
-    assert_eq!(build_res["synth"]["closed"], json!(true), "{build_res}");
-    assert!(
-        build_res["synth"]["script"]
-            .as_str()
-            .unwrap()
-            .contains("z=2.5"),
-        "default synth script without `place` must set positive +Z: {build_res}"
-    );
-
     let edit_res = ok(
         &router,
         "edit",
-        json!({"script": build_res["synth"]["script"].as_str().unwrap()}),
+        json!({
+            "script": concat!(
+                "track add V_3d video\n",
+                "overwrite gen=mesh@1 at=0f dur=9f on=V_3d as=col1\n",
+                "set col1 kind=box height=0.55 x=0.0 y=0.0 z=2.5\n",
+            )
+        }),
     );
     let prop_id = edit_res["proposal"].as_str().unwrap().to_owned();
 
-    // Single-pass lossless KPB1 G-buffer bundle on the proposed 4D scene.
+    // Relocated `look(fit=...)` runs 7-DoF rigid adjoint fitting on the proposed clip.
+    let fit_res = ok(
+        &router,
+        "look",
+        json!({
+            "proposal": prop_id,
+            "fit": {
+                "clip": "col1",
+                "box": [0.28, 0.20, 0.56, 0.78],
+                "at": "0f",
+                "iterations": 20
+            }
+        }),
+    );
+    assert_eq!(fit_res["fit"]["clip"], json!("col1"), "{fit_res}");
+    assert!(
+        fit_res["fit"]["script"]
+            .as_str()
+            .unwrap()
+            .starts_with("set col1 "),
+        "{fit_res}"
+    );
+
+    // Single-pass lossless KPB1 G-buffer bundle on the proposed 4D scene via `render(bundle=...)`.
     let bun_res = ok(
         &router,
-        "synth",
+        "render",
         json!({
             "proposal": prop_id,
             "bundle": {
@@ -7015,16 +6799,12 @@ fn synth_4d_direct_fit_multi_yaw_censored_crop_and_kpb_bundle() {
 }
 
 #[test]
-fn synth_proxy_lod_and_skeleton_synthesis() {
+fn adjoint_proxy_lod_preserves_rigid_fit_accuracy() {
     use kerf_engine::analysis::adjoint_fit::{
         eval_reynolds_adjoint, fit_rigid_adjoint, pose_mesh_7dof, AdjointCamera, LocalMesh,
         RigidFitOptions, RigidPose7, TargetSdf,
     };
     use kerf_engine::analysis::proxy::BinaryMask;
-    use kerf_engine::analysis::synth::{
-        compile_scene, resolve_skeleton_bones, PartShape, SdfNode, SkeletonBoneSpec, SynthPartSpec,
-        SynthSceneSpec,
-    };
 
     let cam = AdjointCamera::resting(160, 96, 40.0);
     let dummy = TargetSdf::from_mask(&BinaryMask {
@@ -7033,45 +6813,33 @@ fn synth_proxy_lod_and_skeleton_synthesis() {
         fg: vec![false; 160 * 96],
     });
 
-    // 1. Rossignac-Borrel Proxy LOD decimation preserves rigid fitting accuracy on high-poly SDF.
-    let hi_sdf = compile_scene(&SynthSceneSpec {
-        parts: vec![SynthPartSpec {
-            name: "hi_blob".to_owned(),
-            shape: PartShape::Sdf {
-                tree: SdfNode::SmoothUnion {
-                    k: 0.12,
-                    children: vec![
-                        SdfNode::Capsule {
-                            a: [-0.35, 0.35, 0.0],
-                            b: [0.35, 0.35, 0.0],
-                            radius: 0.16,
-                        },
-                        SdfNode::Sphere {
-                            radius: 0.16,
-                            pos: [0.42, 0.52, 0.0],
-                        },
-                    ],
-                },
-                bounds: [[-0.7, 0.0, -0.3], [0.7, 0.8, 0.3]],
-                resolution: Some(32),
-            },
-            pos: [0.0; 3],
-            rot: [0.0; 3],
-            scale: [1.0; 3],
-            color: None,
-            parent: None,
-            bone: None,
-            hidden: false,
-            contact: None,
-            roughness: None,
-            metallic: None,
-            emissive: None,
-        }],
-        ground_base: true,
-        center_xz: true,
-    })
-    .unwrap();
-    let hi_mesh = LocalMesh::from_compiled(&hi_sdf).unwrap();
+    // Rossignac-Borrel Proxy LOD decimation preserves rigid fitting accuracy on high-poly meshes.
+    let (segs, rings) = (44usize, 36usize);
+    let mut pts = Vec::with_capacity((segs + 1) * (rings + 1));
+    let mut tris = Vec::with_capacity(segs * rings * 2);
+    for r in 0..=rings {
+        let phi = std::f64::consts::PI * (r as f64) / (rings as f64);
+        let (sp, cp) = phi.sin_cos();
+        for s in 0..=segs {
+            let theta = std::f64::consts::TAU * (s as f64) / (segs as f64);
+            let (st, ct) = theta.sin_cos();
+            pts.push([0.65 * sp * ct, -0.40 * cp, 0.28 * sp * st]);
+        }
+    }
+    let stride = (segs + 1) as u32;
+    for r in 0..rings as u32 {
+        for s in 0..segs as u32 {
+            let a = r * stride + s;
+            let b = a + stride;
+            if r > 0 {
+                tris.push([a, b, a + 1]);
+            }
+            if r + 1 < rings as u32 {
+                tris.push([a + 1, b, b + 1]);
+            }
+        }
+    }
+    let hi_mesh = LocalMesh::from_kerf_tris(&pts, &tris).unwrap();
     assert!(
         hi_mesh.triangles.len() > 2500,
         "expected >2500 tris before LOD, got {}",
@@ -7119,69 +6887,10 @@ fn synth_proxy_lod_and_skeleton_synthesis() {
         "LOD-accelerated rigid adjoint fit must reach >0.85 IoU (got {:.3})",
         r_fit.after.iou
     );
-
-    // 3. Reject cyclic bone graphs cleanly (tree acyclicity invariant).
-    let cyclic = vec![
-        SkeletonBoneSpec {
-            name: "a".into(),
-            parent: Some("b".into()),
-            offset: [0.0; 3],
-            tip: None,
-            radius: None,
-            radius_end: None,
-            radii: None,
-            extras: Vec::new(),
-            dof: Vec::new(),
-        },
-        SkeletonBoneSpec {
-            name: "b".into(),
-            parent: Some("a".into()),
-            offset: [0.0; 3],
-            tip: None,
-            radius: None,
-            radius_end: None,
-            radii: None,
-            extras: Vec::new(),
-            dof: Vec::new(),
-        },
-    ];
-    assert!(resolve_skeleton_bones(None, 1.0, 1.0, &cyclic).is_err());
-
-    // 3. End-to-end MCP `synth` with `shape: "skeleton"` (`arm`).
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("project.kerf"),
-        concat!(
-            "kerf 1\n",
-            "project name=\"synth_skel_4d\"\n",
-            "sequence s1 rate=16 size=320x192\n",
-            "  track V_bg video\n",
-            "    clip bg gen=solid@1 at=0f dur=9f\n",
-            "      set color=#182028\n",
-        ),
-    )
-    .unwrap();
-    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
-    let router = router_on(dir.path(), Some(&kerfd));
-
-    // Compile built-in 6-joint robot arm articulated chain.
-    let arm_res = ok(
-        &router,
-        "synth",
-        json!({
-            "out": "assets/arm.glb",
-            "clip": "arm1",
-            "parts": [
-                {"name": "arm", "shape": "skeleton", "template": "arm", "preset": "reach"}
-            ]
-        }),
-    );
-    assert_eq!(arm_res["synth"]["joints"], json!(6), "{arm_res}");
-    assert_eq!(arm_res["synth"]["closed"], json!(true), "{arm_res}");
 }
 
 #[test]
-fn synth_moving_camera_pgl3_homography_and_interior_flow_adjoint() {
+fn moving_camera_pgl3_homography_and_interior_flow_adjoint() {
     use kerf_engine::analysis::adjoint_fit::{
         fit_rigid_adjoint_with_interior, pose_mesh_7dof, rasterize_zbuf, AdjointCamera, LocalMesh,
         RigidFitOptions, RigidPose7, TargetSdf,
@@ -7191,7 +6900,6 @@ fn synth_moving_camera_pgl3_homography_and_interior_flow_adjoint() {
         eval_interior_motion_adjoint, InteriorMotionPair, InteriorPrevState,
     };
     use kerf_engine::analysis::proxy::BinaryMask;
-    use kerf_engine::analysis::synth::{compile_scene, PartShape, SynthPartSpec, SynthSceneSpec};
 
     // 1. Track 5A: PGL(3) homography stabilization collapses moving-camera border MAD while
     //    preserving the moving foreground subject (zero ML).
@@ -7346,30 +7054,7 @@ fn synth_moving_camera_pgl3_homography_and_interior_flow_adjoint() {
         160,
         90,
     );
-    let box_scene = compile_scene(&SynthSceneSpec {
-        parts: vec![SynthPartSpec {
-            name: "cube".to_owned(),
-            shape: PartShape::Box {
-                size: [0.6, 0.8, 0.5],
-                bevel: 0.04,
-            },
-            pos: [0.0; 3],
-            rot: [0.0; 3],
-            scale: [1.0; 3],
-            color: None,
-            parent: None,
-            bone: None,
-            hidden: false,
-            contact: None,
-            roughness: None,
-            metallic: None,
-            emissive: None,
-        }],
-        ground_base: true,
-        center_xz: true,
-    })
-    .unwrap();
-    let box_mesh = LocalMesh::from_compiled(&box_scene).unwrap();
+    let box_mesh = LocalMesh::proxy("box", 0.6, 0.8, 0.5).unwrap();
     let gt_box = RigidPose7 {
         x: 0.06,
         y: 0.02,
@@ -7419,33 +7104,7 @@ fn synth_moving_camera_pgl3_homography_and_interior_flow_adjoint() {
     //    +28 deg silhouette-invariant textured cylinder spin (`err < 4 deg`), and `mask_iou=1.0`
     //    self-occluding interior arm swing recovery.
     let cam = AdjointCamera::resting(140, 100, 40.0);
-    let cyl_scene = compile_scene(&SynthSceneSpec {
-        parts: vec![SynthPartSpec {
-            name: "cyl".to_owned(),
-            shape: PartShape::Cylinder {
-                radius: Some(0.35),
-                radius_top: None,
-                radius_bottom: None,
-                height: 0.85,
-                segments: Some(24),
-            },
-            pos: [0.0; 3],
-            rot: [0.0; 3],
-            scale: [1.0; 3],
-            color: None,
-            parent: None,
-            bone: None,
-            hidden: false,
-            contact: None,
-            roughness: None,
-            metallic: None,
-            emissive: None,
-        }],
-        ground_base: true,
-        center_xz: true,
-    })
-    .unwrap();
-    let cyl_mesh = LocalMesh::from_compiled(&cyl_scene).unwrap();
+    let cyl_mesh = LocalMesh::proxy("cylinder", 0.70, 0.85, 0.70).unwrap();
     let p0 = RigidPose7 {
         x: 0.0,
         y: 0.0,
@@ -7533,7 +7192,7 @@ fn synth_moving_camera_pgl3_homography_and_interior_flow_adjoint() {
 }
 
 #[test]
-fn synth_bundle_clean_plate_and_camera_tracker_zero_model() {
+fn render_bundle_clean_plate_and_look_track_camera_zero_model() {
     use kerf_engine::render::still::read_multipass_bundle;
 
     let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
@@ -7547,7 +7206,7 @@ fn synth_bundle_clean_plate_and_camera_tracker_zero_model() {
         (dir, router)
     };
 
-    // 1. Track 10: `synth.bundle` with `cleanPlate: true` erases a moving subject from `"bg"`
+    // 1. Track 10: `render.bundle` with `cleanPlate: true` erases a moving subject from `"bg"`
     //    and appends a 1-channel `"mask"` pass while keeping untouched exterior pixels bit-exact.
     let cp_doc = concat!(
         "kerf 1\n",
@@ -7566,7 +7225,7 @@ fn synth_bundle_clean_plate_and_camera_tracker_zero_model() {
     let (dir_cp, router_cp) = open_doc(cp_doc);
     let raw_out = ok(
         &router_cp,
-        "synth",
+        "render",
         json!({
             "bundle": {
                 "out": "passes/raw.kpb",
@@ -7583,7 +7242,7 @@ fn synth_bundle_clean_plate_and_camera_tracker_zero_model() {
     assert_eq!(raw_out["bundle"]["passes"], json!(["clay", "ids", "bg"]));
     let cp_out = ok(
         &router_cp,
-        "synth",
+        "render",
         json!({
             "bundle": {
                 "out": "passes/clean.kpb",
@@ -7639,7 +7298,7 @@ fn synth_bundle_clean_plate_and_camera_tracker_zero_model() {
     // Top-left untouched background corner must remain bit-exact verbatim.
     assert_eq!(&raw_bg.data[0..30], &cln_bg.data[0..30]);
 
-    // 2. Track 11: `synth.trackCamera` recovers both PureRotation and ParallaxSe3 trajectories
+    // 2. Track 11: `look.trackCamera` recovers both PureRotation and ParallaxSe3 trajectories
     //    via GRIC model selection and emits a valid `.kerf` edit script.
     let make_scene = |cam_set: &str| -> String {
         let mut s = String::from(
@@ -7676,7 +7335,7 @@ fn synth_bundle_clean_plate_and_camera_tracker_zero_model() {
     let (_dir_rot, router_rot) = open_doc(&rot_doc);
     let rot_res = ok(
         &router_rot,
-        "synth",
+        "look",
         json!({
             "trackCamera": {
                 "maxFrames": 10,
@@ -7716,7 +7375,7 @@ fn synth_bundle_clean_plate_and_camera_tracker_zero_model() {
     let (_dir_par, router_par) = open_doc(&par_doc);
     let par_res = ok(
         &router_par,
-        "synth",
+        "look",
         json!({
             "trackCamera": {
                 "maxFrames": 10,
@@ -7811,8 +7470,14 @@ fn tool_schemas_are_openai_compatible_and_advertise_3d_4d_features() {
         assert_no_boolean_items(&resp_schema, &format!("openai_responses.{}", tool.name));
     }
 
+    assert!(
+        tools.iter().all(|t| t.name != "synth"),
+        "legacy `synth` tool must not be exposed"
+    );
+
     let look = tools.iter().find(|t| t.name == "look").unwrap();
-    let pass_enum = look.input_schema["properties"]["pass"]["enum"]
+    let look_props = &look.input_schema["properties"];
+    let pass_enum = look_props["pass"]["enum"]
         .as_array()
         .expect("look.pass enum");
     for expected in [
@@ -7823,25 +7488,18 @@ fn tool_schemas_are_openai_compatible_and_advertise_3d_4d_features() {
             "look.pass missing `{expected}`: {pass_enum:?}"
         );
     }
+    assert!(look_props["fit"]["properties"]["clip"].is_object());
+    assert!(look_props["trackCamera"]["properties"]["backgroundOnly"].is_object());
 
-    let synth = tools.iter().find(|t| t.name == "synth").unwrap();
-    let props = &synth.input_schema["properties"];
-    assert_eq!(props["parts"]["type"], "array");
-    assert_eq!(props["parts"]["items"]["type"], "object");
-    assert!(props.get("fitPose").is_none());
-    assert!(props["bundle"]["properties"]["cleanPlate"].is_object());
-    assert!(props["trackCamera"]["properties"]["backgroundOnly"].is_object());
-    assert!(props["preview"]["properties"]["still"].is_object());
-    assert!(props["preview"]["properties"]["bgPreserve"].is_object());
-    assert!(props["preview"]["properties"]["cleanPlate"].is_object());
-    assert!(props["preview"]["properties"]["decode"].is_object());
-    assert!(
-        !props["parts"]["description"]
-            .as_str()
-            .unwrap_or_default()
-            .is_empty(),
-        "synth.parts must carry a non-empty schema description"
-    );
+    let render = tools.iter().find(|t| t.name == "render").unwrap();
+    assert!(render.input_schema["properties"]["bundle"]["properties"]["cleanPlate"].is_object());
+
+    let make = tools.iter().find(|t| t.name == "make").unwrap();
+    let preview_props = &make.input_schema["properties"]["preview"]["properties"];
+    assert!(preview_props["still"].is_object());
+    assert!(preview_props["bgPreserve"].is_object());
+    assert!(preview_props["cleanPlate"].is_object());
+    assert!(preview_props["decode"].is_object());
 }
 
 #[test]
@@ -7895,7 +7553,7 @@ fn look_pass_renders_gbuffer_frames_and_sheets_and_validates_combinations() {
 }
 
 #[test]
-fn synth_track_camera_strips_3d_overlays_by_default_on_real_footage() {
+fn look_track_camera_strips_3d_overlays_by_default_on_real_footage() {
     if !ffmpeg_available() {
         eprintln!("skipping: ffmpeg is not installed");
         return;
@@ -7953,7 +7611,7 @@ fn synth_track_camera_strips_3d_overlays_by_default_on_real_footage() {
     // recovering the ~12 deg pan cleanly from `plate.mp4`.
     let stripped = ok(
         &router,
-        "synth",
+        "look",
         json!({"trackCamera": {"maxFrames": 8, "fov": 40.0}}),
     );
     let tc = &stripped["trackCamera"];
@@ -7968,9 +7626,9 @@ fn synth_track_camera_strips_3d_overlays_by_default_on_real_footage() {
 }
 
 #[test]
-fn synth_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
+fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     if !crate::alone(
-        "harness::synth_preview_gates_permissions_uploads_kpb_and_returns_inline_images",
+        "harness::make_preview_gates_permissions_uploads_kpb_and_returns_inline_images",
     ) {
         return;
     }
@@ -8196,7 +7854,7 @@ fn synth_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
     let router = KerfMcpRouter::new(dir.path(), Some(&kerfd)).unwrap();
 
-    // Invariant 1: Ask and AcceptEdits modes MUST refuse `synth.preview` before contacting the server.
+    // Invariant 1: Ask and AcceptEdits modes MUST refuse `make.preview` before contacting the server.
     for blocked_mode in [Mode::Ask, Mode::AcceptEdits] {
         router.set_permissions(Some(Permissions {
             mode: blocked_mode,
@@ -8204,7 +7862,7 @@ fn synth_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
             ..Permissions::default()
         }));
         let resp = router.call(
-            "synth",
+            "make",
             json!({"preview": {"prompt": "cinematic steel box"}}),
         );
         assert_eq!(
@@ -8215,6 +7873,14 @@ fn synth_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     }
     assert_eq!(preview_hits.load(Ordering::SeqCst), 0);
 
+    // Combining `preview` with `media` is refused cleanly before hitting any model.
+    let mixed = error(
+        &router,
+        "make",
+        json!({"media": "plate", "preview": {"prompt": "conflict"}}),
+    );
+    assert_eq!(mixed["code"], "INVALID_ARGUMENTS", "{mixed}");
+
     // Invariant 2: Auto mode with `makes: 1` runs 1 still preview, uploads a real KPB1 bundle,
     // returns an inline PNG image, saves to `out`, and blocks the 2nd call when quota is reached.
     router.set_permissions(Some(Permissions {
@@ -8224,7 +7890,7 @@ fn synth_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     }));
     let still_res = ok(
         &router,
-        "synth",
+        "make",
         json!({
             "preview": {
                 "prompt": "brushed titanium cube in studio light",
@@ -8270,7 +7936,7 @@ fn synth_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     }
 
     // Quota exhaustion: 2nd preview with `makes: 1` MUST be refused without hitting `/v1/preview`.
-    let quota_resp = router.call("synth", json!({"preview": {"prompt": "second"}}));
+    let quota_resp = router.call("make", json!({"preview": {"prompt": "second"}}));
     assert_eq!(quota_resp["ok"], false, "{quota_resp}");
     assert_eq!(quota_resp["error"]["code"], "PERMISSIONS", "{quota_resp}");
     assert_eq!(preview_hits.load(Ordering::SeqCst), 1);
@@ -8284,7 +7950,7 @@ fn synth_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     }));
     let clip_res = ok(
         &router,
-        "synth",
+        "make",
         json!({
             "preview": {
                 "prompt": "moving titanium cube",
@@ -8331,7 +7997,7 @@ fn synth_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     assert_eq!(req1["more"]["memory_strength"], "0.4200", "{req1}");
     let bad_lam = error(
         &router,
-        "synth",
+        "make",
         json!({"preview": {"prompt": "bad", "editLambda": 1.5}}),
     );
     assert_eq!(bad_lam["code"], "INVALID_ARGUMENTS", "{bad_lam}");

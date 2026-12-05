@@ -1,11 +1,13 @@
 //! `look` with `track`: where a point, a surface, or an object of the program's picture goes,
 //! or where the camera went, as keyframes and the line that sets a clip to follow it.
 
-use super::tools::LookInput;
+use super::tools::{LookInput, TrackCameraInput};
 use super::{program, program_position, SCOPE_WIDTH};
-use crate::{KerfMcpRouter, McpCode, McpError};
-use kerf_model::{Clip, Project, Sequence};
+use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
+use kerf_engine::analysis::camera_track::{track_sequence_camera, CameraTrackSpec};
+use kerf_model::{Clip, Content, Project, Sequence, TrackKind};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 
 /// The most frames one `track` follows.
 const MAX_TRACK_FRAMES: i64 = kerf_shots::tracks::MOST_FRAMES;
@@ -289,6 +291,122 @@ impl KerfMcpRouter {
             result["script"] = json!(format!("set {} x={x} y={y}", clip.id));
         }
         Ok(result)
+    }
+
+    /// Handle `look(trackCamera=...)`: zero-model GRIC SO(3)/SE(3) moving-camera tracking.
+    pub(super) fn look_track_camera(
+        &self,
+        project: &Project,
+        sequence: Option<&str>,
+        revision: u64,
+        proposal: Option<&str>,
+        tc: &TrackCameraInput,
+    ) -> Result<Value, McpError> {
+        let mut resolved = project.clone();
+        kerf_runtime::resolve_media_paths(&mut resolved, &self.dir);
+        let seq = program(&resolved, sequence)?;
+        let seq_id = seq.id.as_str();
+
+        let from = tc
+            .from
+            .as_deref()
+            .map(|raw| program_position(&resolved, seq, raw))
+            .transpose()?;
+        let to = tc
+            .to
+            .as_deref()
+            .map(|raw| program_position(&resolved, seq, raw))
+            .transpose()?;
+        let mut spec = CameraTrackSpec {
+            from,
+            to,
+            fov: tc.fov,
+            exclude_bbox: tc.exclude_box,
+            ..CameraTrackSpec::default()
+        };
+        if let Some(m) = tc.max_frames {
+            spec.max_frames = m;
+        }
+        if let Some(ref tr) = tc.track {
+            spec.track_id = tr.clone();
+        }
+        if let Some(ref cl) = tc.clip {
+            spec.clip_id = cl.clone();
+        }
+        if let Some(ww) = tc.work_width {
+            spec.work_width = ww;
+        }
+        // Strip existing `gen=mesh` / `gen=camera` overlays on real-footage sequences so
+        // camera visual odometry tracks the untouched background plate (matching the editor's
+        // Track Cam button), while preserving synthetic pure-3D sequences by default.
+        let has_video_media = seq.tracks.iter().any(|track| {
+            track.kind == TrackKind::Video
+                && track.clips.iter().any(|clip| {
+                    matches!(&clip.content, Content::Media { media, .. }
+                        if resolved.media(media.as_str()).is_some_and(|m| m.video.is_some()))
+                })
+        });
+        let bg_only = tc.background_only.unwrap_or(has_video_media);
+        let track_project: Cow<'_, Project> = if bg_only {
+            let mut stripped = resolved.clone();
+            if let Some(s) = stripped
+                .sequences
+                .iter_mut()
+                .find(|s| s.id.as_str() == seq_id)
+            {
+                for track in &mut s.tracks {
+                    track.clips.retain(|c| {
+                        !matches!(&c.content, Content::Generator { fx, .. }
+                            if fx == "mesh" || fx == "camera")
+                    });
+                }
+            }
+            Cow::Owned(stripped)
+        } else {
+            Cow::Borrowed(&resolved)
+        };
+        let res =
+            track_sequence_camera(&track_project, Some(seq_id), &spec).map_err(engine_error)?;
+        let r4 = |v: f64| (v * 10_000.0).round() / 10_000.0 + 0.0;
+        let r2 = |v: f64| (v * 100.0).round() / 100.0 + 0.0;
+        let kfs: Vec<Value> = res
+            .keyframes
+            .iter()
+            .map(|k| {
+                json!({
+                    "atSecs": r4(k.at_secs),
+                    "x": r4(k.x),
+                    "y": r4(k.y),
+                    "z": r4(k.z),
+                    "pan": r2(k.pan),
+                    "tilt": r2(k.tilt),
+                    "roll": r2(k.roll),
+                    "fov": r2(k.fov),
+                })
+            })
+            .collect();
+        let mut out = json!({
+            "sequence": seq_id,
+            "revision": revision,
+            "trackCamera": {
+                "regime": res.regime,
+                "fovDeg": r2(res.fov_deg),
+                "backgroundOnly": bg_only,
+                "keyframes": kfs,
+                "trackedPoints": res.tracked_points,
+                "inlierPoints": res.inlier_points,
+                "meanReprojPx": r4(res.mean_reproj_px),
+                "gricHomography": r2(res.gric_homography),
+                "gricEssential": r2(res.gric_essential),
+                "cutsDetected": res.cuts_detected,
+                "elapsedMs": res.elapsed_ms,
+                "script": res.script,
+            },
+        });
+        if let Some(id) = proposal {
+            out["proposal"] = json!(id);
+        }
+        Ok(out)
     }
 }
 

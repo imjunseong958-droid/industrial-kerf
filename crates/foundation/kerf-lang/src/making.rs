@@ -119,7 +119,7 @@ pub(crate) fn names(line: &Line, from: usize) -> Result<Option<Vec<(String, Stri
             _ => Err(line.error(
                 arg.column,
                 format!(
-                    "`{word}` is not `<name>=<value>`: set names on the step, as `seed=8`, or write it whole, starting with `render`, `generate`, `join`, or `synth`"
+                    "`{word}` is not `<name>=<value>`: set names on the step, as `seed=8`, or write it whole, starting with `render`, `generate`, or `join`"
                 ),
             )),
         })
@@ -144,13 +144,6 @@ pub(crate) fn with_names(
     let first = match step {
         Step::Render { .. } => 3,
         Step::Generate(_) => 1,
-        Step::Synth { to, .. } => {
-            if to == kerf_model::making::OUT {
-                1
-            } else {
-                2
-            }
-        }
         Step::Join { .. } => words
             .iter()
             .position(|word| named(word))
