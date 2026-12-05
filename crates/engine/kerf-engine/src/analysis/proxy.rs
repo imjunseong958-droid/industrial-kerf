@@ -25,6 +25,7 @@ use kerf_model::{
     Catalog, Clip, Content, Id, Interp, Keyframe, Param, Project, Rate, Sequence, Time, Track,
     TrackKind, Value,
 };
+use kerf_track::roto::matting::squared_distance_1d;
 
 /// Small-frame height used for fast silhouette & coverage analysis.
 const ANALYSIS_HEIGHT: f64 = 180.0;
@@ -128,58 +129,14 @@ impl BinaryMask {
     }
 }
 
-/// Exact 1D squared Euclidean Distance Transform via the Felzenszwalb-Huttenlocher lower envelope
-/// algorithm in $O(n)$ time.
-fn edt_1d(f: &[f64], out: &mut [f64], v: &mut [usize], z: &mut [f64]) {
-    let n = f.len();
-    if n == 0 {
-        return;
-    }
-    let mut k = 0usize;
-    v[0] = 0;
-    z[0] = f64::NEG_INFINITY;
-    z[1] = f64::INFINITY;
-    for q in 1..n {
-        let fq = f[q];
-        if !fq.is_finite() {
-            continue;
-        }
-        loop {
-            let vk = v[k];
-            let s = ((fq + (q * q) as f64) - (f[vk] + (vk * vk) as f64))
-                / (2.0 * (q as f64 - vk as f64));
-            if s <= z[k] {
-                if k == 0 {
-                    v[0] = q;
-                    break;
-                }
-                k -= 1;
-            } else {
-                k += 1;
-                v[k] = q;
-                z[k] = s;
-                z[k + 1] = f64::INFINITY;
-                break;
-            }
-        }
-    }
-    k = 0;
-    for (q, slot) in out.iter_mut().enumerate().take(n) {
-        while z[k + 1] < q as f64 {
-            k += 1;
-        }
-        let d = q as f64 - v[k] as f64;
-        *slot = d * d + f[v[k]];
-    }
-}
-
-/// Exact 2D Euclidean Distance Transform of a binary feature grid (`true` = distance 0) in $O(W H)$.
+/// Exact 2D Euclidean Distance Transform of a binary feature grid (`true` = distance 0) in $O(W H)$
+/// (Felzenszwalb-Huttenlocher: the lower envelope of parabolas down every column, then along
+/// every row).
 pub fn euclidean_dt(width: usize, height: usize, features: &[bool]) -> Vec<f64> {
     let inf = 1e18;
     let mut tmp = vec![inf; width * height];
     let max_dim = width.max(height).max(1);
     let mut col_in = vec![0.0; height];
-    let mut col_out = vec![0.0; height];
     let mut v = vec![0usize; max_dim];
     let mut z = vec![0.0; max_dim + 1];
 
@@ -195,23 +152,20 @@ pub fn euclidean_dt(width: usize, height: usize, features: &[bool]) -> Vec<f64> 
             }
         }
         if any {
-            edt_1d(&col_in, &mut col_out, &mut v, &mut z);
-            for y in 0..height {
-                tmp[y * width + x] = col_out[y];
-            }
+            squared_distance_1d(&col_in, &mut v, &mut z, |y, squared| {
+                tmp[y * width + x] = squared;
+            });
         }
     }
 
     // Pass 2: rows.
-    let mut row_out = vec![0.0; width];
     let mut dist = vec![inf; width * height];
     for y in 0..height {
         let row = &tmp[y * width..(y + 1) * width];
         if row.iter().any(|&val| val < inf * 0.5) {
-            edt_1d(row, &mut row_out, &mut v, &mut z);
-            for x in 0..width {
-                dist[y * width + x] = row_out[x].max(0.0).sqrt();
-            }
+            squared_distance_1d(row, &mut v, &mut z, |x, squared| {
+                dist[y * width + x] = squared.max(0.0).sqrt();
+            });
         }
     }
     dist

@@ -56,6 +56,17 @@ fn norm(a: Vector) -> f64 {
     dot(a, a).sqrt()
 }
 
+/// `a · b` of two `[w, x, y, z]` quadruples, summed vector part first and scalar part last.
+///
+/// That is the order the glTF skinning loop summed in when it held its own `[x, y, z, w]` dual
+/// quaternions. [`Motor`] keeps it, so that the hemisphere a bone's rotor is found in (a dot
+/// within rounding of zero, at a half turn) and every corner a skin places are bit for bit what
+/// they were.
+#[inline]
+fn dot4(a: [f64; 4], b: [f64; 4]) -> f64 {
+    a[1] * b[1] + a[2] * b[2] + a[3] * b[3] + a[0] * b[0]
+}
+
 /// Unit quaternion `[w, x, y, z]` representing a 3D rotation in $SO(3)$.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Quat {
@@ -232,12 +243,18 @@ impl Quat {
     /// Construct a unit quaternion from right-handed orthonormal basis columns `(x, y, z)` using
     /// Shepperd's numerically stable extraction.
     pub fn from_basis(x: Vector, y: Vector, z: Vector) -> Self {
+        Self::shepperd(x, y, z).normalized()
+    }
+
+    /// Shepperd's extraction from basis columns `(x, y, z)`, not yet brought to unit length: a
+    /// basis that is not quite orthonormal gives a quaternion that is not quite unit.
+    fn shepperd(x: Vector, y: Vector, z: Vector) -> Self {
         // Matrix entries R[row][col] where columns are x, y, z.
         let (m00, m10, m20) = (x[0], x[1], x[2]);
         let (m01, m11, m21) = (y[0], y[1], y[2]);
         let (m02, m12, m22) = (z[0], z[1], z[2]);
         let trace = m00 + m11 + m22;
-        let q = if trace > 0.0 {
+        if trace > 0.0 {
             let s = (trace + 1.0).max(1e-18).sqrt() * 2.0;
             Self::new(0.25 * s, (m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s)
         } else if m00 > m11 && m00 > m22 {
@@ -249,8 +266,7 @@ impl Quat {
         } else {
             let s = (1.0 + m22 - m00 - m11).max(1e-18).sqrt() * 2.0;
             Self::new((m10 - m01) / s, (m02 + m20) / s, (m12 + m21) / s, 0.25 * s)
-        };
-        q.normalized()
+        }
     }
 
     /// Kerf's camera Euler convention: `Ry(pan) * Rx(tilt) * Rz(roll)` in degrees.
@@ -1240,10 +1256,16 @@ impl Motor {
         d: [0.0; 4],
     };
 
-    /// Convert a rigid [`Se3`] pose $(R, t)$ into a unit PGA motor $M = (1 + \frac{1}{2}\varepsilon t_q) q_R$.
-    pub fn from_se3(pose: &Se3) -> Self {
-        let r = pose.rot.normalized();
-        let t_q = Quat::new(0.0, pose.trans[0], pose.trans[1], pose.trans[2]);
+    /// The zero of the algebra, which is no motor: what a weighted sum of motors
+    /// ([`Self::add_scaled`]) starts from.
+    pub const ZERO: Self = Self {
+        r: [0.0; 4],
+        d: [0.0; 4],
+    };
+
+    /// The motor $(1 + \frac{1}{2}\varepsilon t_q)\, r$ of a unit rotor `r` and a translation.
+    fn lifted(r: Quat, trans: Vector) -> Self {
+        let t_q = Quat::new(0.0, trans[0], trans[1], trans[2]);
         let d = t_q * r;
         Self {
             r: [r.w, r.x, r.y, r.z],
@@ -1251,21 +1273,39 @@ impl Motor {
         }
     }
 
+    /// Convert a rigid [`Se3`] pose $(R, t)$ into a unit PGA motor $M = (1 + \frac{1}{2}\varepsilon t_q) q_R$.
+    pub fn from_se3(pose: &Se3) -> Self {
+        Self::lifted(pose.rot.normalized(), pose.trans)
+    }
+
     /// Convert this PGA motor back to an [`Se3`] pose (normalizing first).
     pub fn to_se3(&self) -> Se3 {
         let m = self.normalized();
-        let r = Quat::new(m.r[0], m.r[1], m.r[2], m.r[3]);
-        let d = Quat::new(m.d[0], m.d[1], m.d[2], m.d[3]);
-        let t = d * r.conjugate();
         Se3 {
-            rot: r,
-            trans: [2.0 * t.x, 2.0 * t.y, 2.0 * t.z],
+            rot: m.rotor(),
+            trans: m.translation(),
         }
     }
 
     /// Extract a unit [`Motor`] from a rigid [`Affine3`] (delegates to [`Se3::try_from_affine3`]).
     pub fn from_rigid_affine3(a: &Affine3) -> Option<Self> {
         Se3::try_from_affine3(a).map(|pose| Self::from_se3(&pose))
+    }
+
+    /// The motor of an [`Affine3`] that its caller has already judged rigid, by a rule of the
+    /// caller's own. Nothing is judged here, where [`Self::from_rigid_affine3`] refuses what is
+    /// off orthonormal by `1e-5`: a linear part that is a little off is read as the rotation
+    /// Shepperd's extraction finds in it.
+    ///
+    /// The rotor is divided through by its length, vector part summed first ([`dot4`]), and not
+    /// multiplied by a reciprocal as [`Quat::normalized`] does: the rounding of the glTF skinning
+    /// loop this lifts bones for, kept so that what it places is bit for bit what it was.
+    pub fn from_affine3_unchecked(a: &Affine3) -> Self {
+        let q = Quat::shepperd(a.x, a.y, a.z);
+        let raw = [q.w, q.x, q.y, q.z];
+        let len = dot4(raw, raw).sqrt().max(1e-300);
+        let [w, x, y, z] = raw.map(|v| v / len);
+        Self::lifted(Quat::new(w, x, y, z), a.t)
     }
 
     /// Geometric product `self * rhs` in $\mathbb{R}_{3,0,1}^+$ (apply `rhs` first, then `self`).
@@ -1298,55 +1338,96 @@ impl Motor {
     /// Study-norm renormalization: enforces $\|r\| = 1$ and the Plücker condition $r \cdot d = 0$.
     /// Returns [`Self::IDENTITY`] for degenerate zero/non-finite motors.
     pub fn normalized(&self) -> Self {
-        let r_len_sq = self.r[0] * self.r[0]
-            + self.r[1] * self.r[1]
-            + self.r[2] * self.r[2]
-            + self.r[3] * self.r[3];
-        let r_len = r_len_sq.sqrt();
+        let r_len = dot4(self.r, self.r).sqrt();
         if !r_len.is_finite() || r_len <= 1e-15 {
             return Self::IDENTITY;
         }
-        let inv = 1.0 / r_len;
-        let r = [
-            self.r[0] * inv,
-            self.r[1] * inv,
-            self.r[2] * inv,
-            self.r[3] * inv,
-        ];
-        let d_scaled = [
-            self.d[0] * inv,
-            self.d[1] * inv,
-            self.d[2] * inv,
-            self.d[3] * inv,
-        ];
-        let rd = r[0] * d_scaled[0] + r[1] * d_scaled[1] + r[2] * d_scaled[2] + r[3] * d_scaled[3];
+        let (unit, rd) = self.over_length(1.0 / r_len);
         if !rd.is_finite() {
             return Self::IDENTITY;
         }
-        let d = [
-            d_scaled[0] - rd * r[0],
-            d_scaled[1] - rd * r[1],
-            d_scaled[2] - rd * r[2],
-            d_scaled[3] - rd * r[3],
-        ];
-        Self { r, d }
+        unit
+    }
+
+    /// This motor with its rotor's length divided out (`inv` is one over it) and what of `d`
+    /// lay along `r` taken out of it (the Plücker condition), with how much that was.
+    #[inline]
+    fn over_length(&self, inv: f64) -> (Self, f64) {
+        let r = self.r.map(|v| v * inv);
+        let d_scaled = self.d.map(|v| v * inv);
+        let rd = dot4(r, d_scaled);
+        let d = [0, 1, 2, 3].map(|k| d_scaled[k] - rd * r[k]);
+        (Self { r, d }, rd)
+    }
+
+    /// The rotor of a motor, as a [`Quat`].
+    #[inline]
+    const fn rotor(&self) -> Quat {
+        Quat::new(self.r[0], self.r[1], self.r[2], self.r[3])
+    }
+
+    /// How far a unit motor moves the origin: the vector part of $2\, d\, \tilde{r}$.
+    #[inline]
+    fn translation(&self) -> Vector {
+        let (r, d) = (self.r, self.d);
+        [
+            2.0 * (r[0] * d[1] - d[0] * r[1] + r[2] * d[3] - r[3] * d[2]),
+            2.0 * (r[0] * d[2] - d[0] * r[2] + r[3] * d[1] - r[1] * d[3]),
+            2.0 * (r[0] * d[3] - d[0] * r[3] + r[1] * d[2] - r[2] * d[1]),
+        ]
     }
 
     /// Transform a 3D point via the PGA sandwich product $M P \tilde{M}$.
     #[inline]
     pub fn apply_point(&self, p: Vector) -> Vector {
         let m = self.normalized();
-        let r = Quat::new(m.r[0], m.r[1], m.r[2], m.r[3]);
-        let d = Quat::new(m.d[0], m.d[1], m.d[2], m.d[3]);
-        let t = d * r.conjugate();
-        add(r.rotate_vec(p), [2.0 * t.x, 2.0 * t.y, 2.0 * t.z])
+        add(m.rotor().rotate_vec(p), m.translation())
     }
 
     /// Transform a 3D direction vector (ideal point at infinity): rotates by `r` only.
     #[inline]
     pub fn apply_vec(&self, v: Vector) -> Vector {
-        let m = self.normalized();
-        Quat::new(m.r[0], m.r[1], m.r[2], m.r[3]).rotate_vec(v)
+        self.normalized().rotor().rotate_vec(v)
+    }
+
+    /// The dot of the two rotors, `self.r · other.r`. Below zero, `other` lies in the other
+    /// hemisphere of the double cover: it and `-other` are one motion, and it is `-other` that
+    /// blends with `self` the short way round.
+    #[inline]
+    pub fn rotor_dot(&self, other: &Self) -> f64 {
+        dot4(self.r, other.r)
+    }
+
+    /// Adds `weight` of `other` to a weighted sum of motors, part by part. A caller that keeps
+    /// its terms in one hemisphere ([`Self::rotor_dot`]) gives a term on the far side a weight
+    /// of the other sign. The sum is no motion until it is brought back to a unit motor
+    /// ([`Self::blend_apply`], [`Self::normalized`]).
+    #[inline]
+    pub fn add_scaled(&mut self, other: &Self, weight: f64) {
+        for k in 0..4 {
+            self.r[k] += other.r[k] * weight;
+            self.d[k] += other.d[k] * weight;
+        }
+    }
+
+    /// Where a weighted sum of motors ([`Self::add_scaled`]) takes the point `p`, and which way
+    /// it turns the direction `n`: the sum brought back to a unit motor (the Study-norm and
+    /// Plücker renormalization of [`Self::normalized`]) and applied once to both.
+    ///
+    /// `None` where the sum's rotor is too short to say a motion (`‖r‖² <= 1e-12`): weights that
+    /// come to all but nothing. `self` and `-self` are one motion, and give the same answer.
+    #[inline]
+    pub fn blend_apply(&self, p: Vector, n: Vector) -> Option<(Vector, Vector)> {
+        let len_sq = dot4(self.r, self.r);
+        if len_sq <= 1e-12 {
+            return None;
+        }
+        let (unit, _) = self.over_length(1.0 / len_sq.sqrt());
+        let rotor = unit.rotor();
+        Some((
+            add(rotor.rotate_vec(p), unit.translation()),
+            rotor.rotate_vec(n),
+        ))
     }
 
     /// Normalized linear blend (DLB / PGA motor blending) with antipodal sign alignment and
@@ -1360,25 +1441,17 @@ impl Motor {
         else {
             return Self::IDENTITY;
         };
-        let ref_r = ref_motor.normalized().r;
-        let mut acc_r = [0.0; 4];
-        let mut acc_d = [0.0; 4];
+        let pivot = ref_motor.normalized();
+        let mut sum = Self::ZERO;
         for &(m, w) in weighted {
             if !w.is_finite() || w == 0.0 {
                 continue;
             }
             let unit = m.normalized();
-            let align = unit.r[0] * ref_r[0]
-                + unit.r[1] * ref_r[1]
-                + unit.r[2] * ref_r[2]
-                + unit.r[3] * ref_r[3];
-            let signed_w = if align < 0.0 { -w } else { w };
-            for k in 0..4 {
-                acc_r[k] += signed_w * unit.r[k];
-                acc_d[k] += signed_w * unit.d[k];
-            }
+            let signed_w = if unit.rotor_dot(&pivot) < 0.0 { -w } else { w };
+            sum.add_scaled(&unit, signed_w);
         }
-        Self { r: acc_r, d: acc_d }.normalized()
+        sum.normalized()
     }
 }
 

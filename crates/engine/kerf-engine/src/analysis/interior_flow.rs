@@ -225,14 +225,27 @@ pub struct InteriorAdjointEval {
     pub mean_flow_err_px: f64,
 }
 
-/// Convert packed RGBA8 buffer to `[0, 1]` Rec.601 luma.
+/// The luma weights of the analysis trackers (the homography and clean-plate pyramids, interior
+/// flow, the dense zoom/pan fallback): Rec.601, on purpose. The rest of Kerf weighs light by
+/// Rec.709; these weigh 8-bit code values only to find and follow texture. Rec.709 was measured
+/// here and tracks no better: every test still passed, but the moving-camera border residual
+/// rose from 0.586 to 0.608 and the dense fallback's reprojection error from 0.1918 to 0.1922 px.
+const ANALYSIS_LUMA_REC601: [f32; 3] = [0.299, 0.587, 0.114];
+
+/// The analysis luma of one 8-bit pixel, in `[0, 1]`: the one definition of it
+/// ([`ANALYSIS_LUMA_REC601`]).
+#[inline]
+pub(crate) fn luma_01(r: u8, g: u8, b: u8) -> f32 {
+    let [wr, wg, wb] = ANALYSIS_LUMA_REC601;
+    (wr * f32::from(r) + wg * f32::from(g) + wb * f32::from(b)) / 255.0
+}
+
+/// Convert packed RGBA8 buffer to `[0, 1]` Rec.601 luma ([`luma_01`]).
 pub fn rgba_to_luma_01(rgba: &[u8]) -> Vec<f32> {
     rgba.as_chunks::<4>()
         .0
         .iter()
-        .map(|px| {
-            (0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2])) / 255.0
-        })
+        .map(|px| luma_01(px[0], px[1], px[2]))
         .collect()
 }
 

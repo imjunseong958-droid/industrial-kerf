@@ -2079,39 +2079,7 @@ pub fn local_mesh_from_gltf_tris(
         .iter()
         .map(|p| [f64::from(p[0]), -f64::from(p[1]), -f64::from(p[2])])
         .collect();
-    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for p in &raw {
-        for ax in 0..3 {
-            lo[ax] = lo[ax].min(p[ax]);
-            hi[ax] = hi[ax].max(p[ax]);
-        }
-    }
-    let mid = [
-        0.5 * (lo[0] + hi[0]),
-        0.5 * (lo[1] + hi[1]),
-        0.5 * (lo[2] + hi[2]),
-    ];
-    let size = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
-    let tall = if size[1] > 1e-12 {
-        size[1]
-    } else {
-        size[0].max(size[2]).max(1e-12)
-    };
-    let points: Vec<[f64; 3]> = raw
-        .into_iter()
-        .map(|p| {
-            [
-                (p[0] - mid[0]) / tall,
-                (p[1] - mid[1]) / tall,
-                (p[2] - mid[2]) / tall,
-            ]
-        })
-        .collect();
-    Ok(LocalMesh {
-        vertex_joint: vec![0; points.len()],
-        points,
-        triangles: indices.to_vec(),
-    })
+    LocalMesh::from_kerf_tris(&raw, indices)
 }
 
 /// Compute the normalized `[x0, y0, x1, y1]` bounding box of a binary mask (`None` if empty).

@@ -18,10 +18,7 @@ pub mod world;
 
 pub use avoid::{solve_cbf_avoidance, ActorTrack, AvoidanceResult, CbfConfig};
 pub use cache::WorldTimeline;
-pub use director::{
-    adjoint_gradients, plan_tracking_camera, solve_adjoint_control, solve_launch_velocity,
-    AdjointControl, AdjointGoal, AdjointGradients, AdjointSolution, LaunchSolution, TrajectoryGoal,
-};
+pub use director::{plan_tracking_camera, solve_launch_velocity, LaunchSolution, TrajectoryGoal};
 pub use solver::{interpolate_state, step_world};
 pub use world::{
     Collider, Constraint, ParticleFieldSpec, RigidBody, SimParticle, TriangleMeshCollider,

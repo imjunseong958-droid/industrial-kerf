@@ -29,6 +29,7 @@ use kerf_track::camera::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::analysis::interior_flow::luma_01;
 use crate::error::{EngineError, Result};
 use crate::media::derivatives::DerivativeCache;
 use crate::media::index::cached_media_index;
@@ -203,10 +204,7 @@ fn frame_luma_downsampled(rgba: &[u8], w: usize, h: usize, dw: usize, dh: usize)
         for x in 0..dw {
             let sx = (x * w / dw).min(w.saturating_sub(1));
             let o = (sy * w + sx) * 4;
-            let r = f32::from(rgba[o]);
-            let g = f32::from(rgba[o + 1]);
-            let b = f32::from(rgba[o + 2]);
-            out[y * dw + x] = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+            out[y * dw + x] = luma_01(rgba[o], rgba[o + 1], rgba[o + 2]);
         }
     }
     out

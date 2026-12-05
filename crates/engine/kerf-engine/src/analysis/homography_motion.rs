@@ -11,6 +11,7 @@
 //! post-compensation border-MAD drop so high-parallax shots are never falsely carved.
 
 use crate::analysis::adjoint_fit::fg_bbox_norm;
+use crate::analysis::interior_flow::{luma_01, rgba_to_luma_01};
 use kerf_raster::klt::{track as klt_track, GrayPyramid, LkOpts};
 use kerf_raster::plane::Plane;
 use kerf_track::planar::{corners_inside, fit_robustly, is_plausible_homography, Homography};
@@ -40,16 +41,6 @@ pub struct MotionEnvelope {
     /// Homographies mapping each decoded frame into the central reference frame (`Identity` for
     /// `Static`).
     pub homographies_to_ref: Vec<Homography>,
-}
-
-pub(crate) fn rgba_to_luma_f32(rgba: &[u8]) -> Vec<f32> {
-    rgba.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|px| {
-            (0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2])) / 255.0
-        })
-        .collect()
 }
 
 fn luma_pyramid(luma: Vec<f32>, w: usize, h: usize) -> GrayPyramid {
@@ -294,7 +285,7 @@ pub fn compute_motion_envelope(
     // 2. Moving / panning / handheld camera: PGL(3) homography-stabilized background mosaic.
     let pyramids: Vec<GrayPyramid> = decoded
         .par_iter()
-        .map(|(_, _, rgba)| luma_pyramid(rgba_to_luma_f32(rgba), w, h))
+        .map(|(_, _, rgba)| luma_pyramid(rgba_to_luma_01(rgba), w, h))
         .collect();
 
     // Estimate consecutive pairwise homographies ΔH_{i -> i+1} in parallel across CPU cores.
@@ -560,9 +551,7 @@ fn rgb_to_luma_f32(rgb: &[u8]) -> Vec<f32> {
     rgb.as_chunks::<3>()
         .0
         .iter()
-        .map(|px| {
-            (0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2])) / 255.0
-        })
+        .map(|px| luma_01(px[0], px[1], px[2]))
         .collect()
 }
 
