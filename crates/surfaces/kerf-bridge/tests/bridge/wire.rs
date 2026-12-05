@@ -68,6 +68,18 @@ fn an_event_this_build_does_not_know_reads_as_one_to_ignore() {
 }
 
 #[test]
+fn a_snapshot_reads_past_what_an_older_kerfd_wrote_that_nothing_here_reads() {
+    // `reviewRevision`: what a kerfd with review notes wrote, and a journal's receipt may still
+    // carry. The snapshot reads as it does without it.
+    let plain = json!({"type": "state", "snapshot": {"document": "kerf 1\n", "revision": 4}});
+    let mut older = plain.clone();
+    older["snapshot"]["reviewRevision"] = json!(7);
+    let read: Event = serde_json::from_value(older).unwrap();
+    assert_eq!(read, serde_json::from_value::<Event>(plain).unwrap());
+    assert!(matches!(&read, Event::State { snapshot } if snapshot.revision == 4));
+}
+
+#[test]
 fn a_definition_this_build_cannot_read_is_left_out_and_the_timeline_still_reads() {
     let number =
         json!({"name": "x", "type": "number", "default": 0.0, "animatable": true, "doc": ""});

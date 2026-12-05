@@ -1,5 +1,6 @@
 use super::*;
 use crate::doc::parse_document;
+use std::collections::BTreeSet;
 
 const BASE: &str = r#"kerf 1
 project name="t"
@@ -40,6 +41,41 @@ fn errors_name_the_failing_line_and_change_nothing() {
     assert!(error.message.contains("unknown command `zoom`"));
     let error = fails(&project, "trim c1 sideways -1f");
     assert_eq!(error.span.unwrap().column, 9);
+}
+
+/// The commands the reference documents: the first word of each line of its script blocks
+/// that is not a note under another, and of each `·` alternative on it.
+fn documented_commands(reference: &str) -> BTreeSet<&str> {
+    reference
+        .split("```")
+        .skip(1)
+        .step_by(2)
+        .flat_map(str::lines)
+        .filter(|line| !line.starts_with(' '))
+        .flat_map(|line| line.split('·'))
+        .filter_map(|form| form.split_whitespace().next())
+        .flat_map(|word| word.split('|'))
+        .collect()
+}
+
+#[test]
+fn an_unknown_command_is_answered_with_the_commands_the_reference_documents() {
+    let project = base();
+    let message = fails(&project, "zoom c1").message;
+    let listed: BTreeSet<&str> = message
+        .split_once("commands are ")
+        .expect("the commands, listed")
+        .1
+        .split(", ")
+        .collect();
+    let reference = crate::reference::reference(Catalog::builtin());
+    assert_eq!(listed, documented_commands(&reference));
+    // Each is one a script takes: alone it is refused for what it lacks, not as unknown.
+    for command in listed {
+        let unknown = apply_script(&project, Catalog::builtin(), command)
+            .is_err_and(|errors| errors.iter().any(|e| e.message.contains("unknown command")));
+        assert!(!unknown, "{command}");
+    }
 }
 
 #[test]

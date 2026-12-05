@@ -220,7 +220,12 @@ the project's repository.
 
 Agents edit the same `.kerf` document people do. Their context is the language
 reference, generated from the feature catalog, and the current document,
-annotated with each clip's end and source out. The built-in agent reads the
+annotated with each clip's end and source out. An agent's instructions hold the
+reference's short form: the edit script grammar, the clip properties, and the
+core effects, transitions, and generators, with the rest of the catalog counted
+by category. The whole reference, each tool's manual, and each skill's guidance
+are read when the work needs them, so what every request starts with stays
+short. The built-in agent reads the
 document again before every model request, so it always sees the current
 revision and the state of its proposal. There is no tool discovery; four
 tools cover the work (with procedural 3D `.glb` scenes and 4D footage world
@@ -229,7 +234,7 @@ reconstruction authored in Python via `python/kerf` and `kerf run`):
 | Tool | Purpose |
 |---|---|
 | `look` | No arguments: the annotated document and proposal state, `toMake`, the media that have yet to be made from their steps or whose steps read something that changed since, by name, `cast` and `styles`, who and what the project's shots show and how they look, `brand`, its colors, fonts, and words, and `models`, the models a recipe can ask, each with what it takes (the size and rate of its guide, its longest shot, the files it reads). `media`: that media's index, and the takes its recipe has made — where it is used, scene cuts, pauses, loudest moments, sound onsets, and tempo, and with `transcript: true` what is said (`words: true` times each word). `sheet: N`: a contact sheet of N frames over `from`–`to`, of `media` or the sequence, as one image. `at`: up to eight full-size frames — source frames of `media`, or program frames of the sequence (optional `pass` for G-buffers `clay`/`depth`/`relative`/`normals`/`motion`/`ids`). `transcript: true` without `media`: what the sequence says as it plays. `cuts: true`: whether each cut of the sequence's sound is in a pause or goes through a word or a sound, by each media's own levels, and the pauses and repeated words it still plays. `scopes: true` with `at`: what scopes read there, as numbers, for grading by measuring. `track`: follow a point, surface, object, or camera over `from`–`to`, with a line to make a clip follow it; `trackCamera`: zero-model GRIC SO(3)/SE(3) moving-camera tracker; `fit`: Reynolds-Transport boundary-integral 7-DoF/4D rigid adjoint fitting. `sequence` picks a sequence other than the first. `proposal`: the same, as a pending proposal would make the project. `effects`: the catalog entries for a look or moment ("neon glow", "zoom hit"), best first, each with when to use it; `effect`: one entry's parameters; `skill`/`help`: on-demand editorial playbooks and tool manuals. |
-| `edit` | Run an edit script. It becomes a proposal, returned with the document diff, check findings, and a before/after preview: the frames either side of each cut it made or moved, the middle of a clip it changed in place, and the frame that shows most of a title, shape, particles or solid it added or changed. `extend` runs the script on top of a pending proposal and makes the two one proposal; `revise` replaces it; `forward`, alone, brings a proposal the project changed under onto the project as it is, as its next version, or is refused by the name of the clip that changed |
+| `edit` | Run an edit script. It becomes a proposal, returned with the document diff, check findings, and a before/after preview: the frames either side of each cut it made or moved, the middle of a clip it changed in place, and the frame that shows most of a title, shape, particles or solid it added or changed. `extend` runs the script on top of a pending proposal and makes the two one proposal; `revise` replaces it; `forward`, alone, brings a proposal the project changed under onto the project as it is, as its next version, or is refused by the name of the clip that changed. |
 | `render` | Render the sequence (or another `sequence`), or `from`–`to`, as a draft or full-quality file — of the project, or of a pending `proposal`; `job` reads progress, `cancel` stops it; `handoff` exports `.otio`/`.fcpxml`; `bundle` writes a lossless `.kpb` multi-pass G-buffer bundle. |
 | `make` | Run the recipe steps (`render`, `generate`, `join`) under a media to produce a new take; `wait` blocks until finished, `job`/`cancel` inspect or stop it; `preview` (`auto` mode) runs a synchronous neural lookdev preview (`POST /v1/preview`). |
 
@@ -297,8 +302,10 @@ down to a length you name, pauses first and whole sentences last; and
 `wait-speedup` plays the waits of a screen recording fast where the screen
 shows something going on, and cuts them where it does not. Bundled skills
 are compiled into `kerf-skills`; user (`~/.kerf/skills`) and project
-(`.kerf/skills`) skills override them by name. Every skill's guidance is
-part of the agent's instructions; `kerf --skills` lists them.
+(`.kerf/skills`) skills override them by name. An agent's instructions
+list the skills, sixteen at most, each by its name and what it is for; the
+agent reads a skill's guidance before the work it fits, with `look` and
+`skill`, or as the resource `kerf://skill/<name>`. `kerf --skills` lists them.
 
 The built-in agent keeps its whole transcript and sends it to the provider
 append-only, so the system prompt and everything already sent stay the same
@@ -324,8 +331,10 @@ The allowance conservatively charges text by UTF-8 bytes plus overhead and
 reserves 4096 units per image; it is not an exact vendor token count. Choose
 an allowance below the selected model's context window, leaving room for
 output and reasoning. A context-limit response causes one retry with half
-the allowance, and a provider that refuses earlier thinking blocks causes
-one retry without them; neither re-executes tools. A user request or fixed
+the allowance, or, where the system prompt and the tools would leave the
+conversation under 8192 units of that half, with half of what the allowance
+has above them; a provider that refuses earlier thinking blocks causes
+one retry without them. Neither re-executes tools. A user request or fixed
 catalog that cannot fit produces an explicit error instead of silent
 truncation.
 
@@ -466,11 +475,14 @@ process environment. The generated configuration has this shape:
 }
 ```
 
-`kerf-mcp` serves the agent tools above — `look`, `edit`, and `render`. The
-server instructions carry the language reference and editorial guidance;
-`look` with no arguments, or the resource `kerf://document`, returns the
-annotated document, and `kerf://reference` the reference. Frames and previews
-arrive as MCP image content, as JPEG. An `edit` from an external client is a proposal
+`kerf-mcp` serves the agent tools above — `look`, `edit`, `render`, and `make`.
+The server instructions carry the short form of the language reference and the
+list of skills; `look` with no arguments, or the resource `kerf://document`,
+returns the annotated document, and `kerf://reference` the whole reference.
+`kerf://skill/<name>` is a skill's guidance and `kerf://manual/<topic>` a
+tool's manual, as `look` with `skill` or `help` returns them. Frames and previews
+arrive as MCP image content, as JPEG, and the frames of a `make` preview as PNG.
+An `edit` from an external client is a proposal
 like any other: the project and revision stay unchanged until a person
 accepts it in the editor. `KERF_MCP_NAMESPACE` prefixes the tool names (for
 example `kerf.look`).
@@ -521,7 +533,9 @@ that is no dissolve arrives as one.
 |---|---|---|
 | Opens in | DaVinci Resolve; Premiere Pro, which takes OpenTimelineIO in its recent releases and no FCPXML | Final Cut Pro; DaVinci Resolve (17.4 and later read version 1.9) |
 | Tracks | As they are | None in the format: the first video track is the primary storyline, the rest connected clips in lanes |
+| Track lock and mute | Neither | No lock; a muted sound track's clips are written disabled |
 | Frame size | Not in the format (kept for Kerf's own reading) | Carried |
+| Drop-frame timecode | Not in the format (kept for Kerf's own reading) | Carried |
 | Transitions | Each as a dissolve | On the first video track, as a cross dissolve; elsewhere a cut |
 | Speed | One forward speed a clip (`LinearTimeWarp`) | One forward speed a clip (`timeMap`) |
 | Markers | With their colors and notes | With their notes, without colors |

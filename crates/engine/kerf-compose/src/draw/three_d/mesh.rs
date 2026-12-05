@@ -825,23 +825,38 @@ fn placed(
         unit(space.apply_vec(seen.right)),
         unit(space.apply_vec(seen.forward)),
     );
-    // As `Scene::at` turns a camera: tilted, then panned, then rolled about its own line.
-    let tilt = (-forward[1]).clamp(-1.0, 1.0).asin();
-    let pan = forward[0].atan2(forward[2]);
-    let level_right = turned([1.0, 0.0, 0.0], tilt, pan);
-    let level_down = cross(forward, level_right);
-    let roll = dot(right, level_down).atan2(dot(right, level_right));
+    let (tilt, pan, roll) = turns_of(right, forward);
     let (wide, tall) = (scene.camera.center.0 * 2.0, scene.camera.height);
     let back = tall / 2.0 / (DEFAULT_FOV.to_radians() / 2.0).tan();
     crate::CameraPlace {
         x: eye[0] / wide,
         y: eye[1] / tall,
         z: (eye[2] + back) / tall,
-        pan: pan.to_degrees(),
-        tilt: tilt.to_degrees(),
-        roll: roll.to_degrees(),
+        pan,
+        tilt,
+        roll,
         fov,
     }
+}
+
+/// How a camera that looks along `forward` with its picture's right along `right` is tilted,
+/// panned, and rolled, in degrees, as `Scene::at` turns a camera: tilted, then panned, then
+/// rolled about its own line. Looking straight up or down, a pan and a roll turn it about the
+/// one line, and it is all pan and no roll: which of the two it is must not hang on what
+/// rounding left of `forward` across and away, which is all there is of it there.
+fn turns_of(right: Vector, forward: Vector) -> (f64, f64, f64) {
+    // It rolls by what of `right` is square to `forward`, and with none of that it is level.
+    let square = minus(right, times(forward, dot(right, forward)));
+    let level = [forward[2], 0.0, -forward[0]];
+    let right = if dot(square, square) > 1e-24 {
+        unit(square)
+    } else if dot(level, level) > 1e-24 {
+        unit(level)
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let down = cross(forward, right);
+    kerf_geom::lie::Quat::from_basis(right, down, forward).to_euler_yxz_deg()
 }
 
 /// The file a `gen=mesh` clip reads its triangles from, when it names one.
@@ -4214,5 +4229,46 @@ mod tests {
             }
         }
         assert!(met > 100 && passed > 100, "{met} {passed}");
+    }
+
+    #[test]
+    fn a_camera_looking_straight_up_or_down_is_all_pan_and_no_roll() {
+        use kerf_geom::lie::Quat;
+        let off = |a: Vector, b: Vector| dot(minus(a, b), minus(a, b)).sqrt();
+        // How far apart two turns are, in degrees, the nearer way round.
+        let apart = |a: f64, b: f64| {
+            let around = (a - b).rem_euclid(360.0);
+            around.min(360.0 - around)
+        };
+        for up in [1.0, -1.0] {
+            for (heading, rolled) in [(0.0, 0.0), (17.0, 0.0), (135.0, 25.0), (-60.0, -140.0)] {
+                // Straight up or down, and short of it by degrees too few for a tilt to tell.
+                for short in [0.0, 1e-9, 1e-7, 1e-5, 1e-3] {
+                    let asked = Quat::from_euler_yxz_deg(up * (90.0 - short), heading, rolled);
+                    let [right, _, forward] = asked.to_basis();
+                    let (tilt, pan, roll) = turns_of(right, forward);
+                    // A camera turned as it says is the camera it was asked of.
+                    let [right_again, _, forward_again] =
+                        Quat::from_euler_yxz_deg(tilt, pan, roll).to_basis();
+                    assert!(
+                        off(right_again, right) < 1e-6 && off(forward_again, forward) < 1e-6,
+                        "{up} {heading} {rolled} {short}: {tilt} {pan} {roll}"
+                    );
+                    // What rounding leaves of where it looks, across and away, does not say
+                    // how much of its turn is pan and how much is roll.
+                    for [across, away] in [[1e-16, 0.0], [0.0, 1e-16], [-1e-16, 1e-16]] {
+                        let rounded = [forward[0] + across, forward[1], forward[2] + away];
+                        let (_, pan_rounded, roll_rounded) = turns_of(right, rounded);
+                        assert!(
+                            apart(pan_rounded, pan) < 1e-5 && apart(roll_rounded, roll) < 1e-5,
+                            "{up} {heading} {rolled} {short}: {pan} {roll} and {pan_rounded} {roll_rounded}"
+                        );
+                    }
+                    if short == 0.0 {
+                        assert_eq!(roll, 0.0, "{up} {heading} {rolled}: {pan}");
+                    }
+                }
+            }
+        }
     }
 }

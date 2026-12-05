@@ -269,7 +269,8 @@ pub enum AsDecoded<'a> {
     },
     /// As [`Frame::yuv`] takes it.
     Yuv(Yuv<'a>),
-    /// As [`Frame::yuv16`] takes it.
+    /// A decoded frame as its planes, taken into linear light by its `InputTransform`, as
+    /// [`Frame::rgba16`] takes the same frame made into 16-bit RGBA.
     Yuv16(Yuv<'a>, &'a InputTransform),
 }
 
@@ -1833,12 +1834,6 @@ impl<'a> Frame<'a> {
     /// [`Self::rgba8`] takes the same frame made into RGBA.
     pub fn yuv(&mut self, yuv: &Yuv<'_>) -> Picture {
         self.taken(None, AsDecoded::Yuv(*yuv))
-    }
-
-    /// A decoded frame as its planes, taken into linear light by `input`, as [`Self::rgba16`] takes
-    /// the same frame made into 16-bit RGBA.
-    pub fn yuv16(&mut self, yuv: &Yuv<'_>, input: &InputTransform) -> Picture {
-        self.taken(None, AsDecoded::Yuv16(*yuv, input))
     }
 
     /// The picture of the frame of footage that `holder` holds, which `of` reads from it. More

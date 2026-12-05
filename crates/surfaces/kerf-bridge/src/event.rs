@@ -481,9 +481,6 @@ pub struct Snapshot {
     pub import_warnings: Vec<String>,
     #[serde(deserialize_with = "proposals")]
     pub proposals: Vec<ProposalEntry>,
-    /// Never set now; kept so old journal records still read. Left out when 0.
-    #[serde(skip_serializing_if = "is_zero")]
-    pub review_revision: u64,
     /// When the current revision was made, ISO 8601. Left out when kerfd did not say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision_time: Option<String>,
@@ -544,16 +541,11 @@ impl Default for Snapshot {
             projection_status: ProjectionStatus::Current,
             import_warnings: Vec::new(),
             proposals: Vec::new(),
-            review_revision: 0,
             revision_time: None,
             proposal_timeline: None,
             proposal_timelines: BTreeMap::new(),
         }
     }
-}
-
-fn is_zero(value: &u64) -> bool {
-    *value == 0
 }
 
 /// How the connection to kerfd stands. Read back, `connected` is `ready`, `failed` and

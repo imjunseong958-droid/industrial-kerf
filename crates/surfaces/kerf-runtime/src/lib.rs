@@ -56,7 +56,6 @@ pub use timeline::{
 
 use kerf_model::{Catalog, Project};
 use runtime::runtime_actor;
-use serde_json::Value;
 use std::path::Path;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
@@ -175,10 +174,4 @@ pub fn proposal_timeline_view_for_with_catalog(
         catalog,
         sequence,
     ))
-}
-
-/// [`proposal_timeline_view`] as JSON, in the same shape as a snapshot's
-/// `timeline`.
-pub fn proposal_timeline(document: &str, script: &str) -> Result<Value, RuntimeError> {
-    proposal_timeline_view(document, script).map(|view| timeline::to_json(&view))
 }

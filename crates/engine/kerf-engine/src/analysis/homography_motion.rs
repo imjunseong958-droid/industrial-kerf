@@ -10,9 +10,10 @@
 //! drift, build a parallel temporal-median background mosaic, and gate activation on a strict
 //! post-compensation border-MAD drop so high-parallax shots are never falsely carved.
 
+use crate::analysis::adjoint_fit::fg_bbox_norm;
 use kerf_raster::klt::{track as klt_track, GrayPyramid, LkOpts};
 use kerf_raster::plane::Plane;
-use kerf_track::planar::{corners_inside, fit_robustly, Homography};
+use kerf_track::planar::{corners_inside, fit_robustly, is_plausible_homography, Homography};
 use rayon::prelude::*;
 
 /// Whether motion-background separation ran directly on a stationary camera or after
@@ -39,77 +40,6 @@ pub struct MotionEnvelope {
     /// Homographies mapping each decoded frame into the central reference frame (`Identity` for
     /// `Static`).
     pub homographies_to_ref: Vec<Homography>,
-}
-
-pub(crate) const IDENTITY_H: Homography =
-    Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
-
-#[inline]
-pub(crate) fn mul_h(a: &Homography, b: &Homography) -> Homography {
-    let mut out = [[0.0f64; 3]; 3];
-    for r in 0..3 {
-        for c in 0..3 {
-            out[r][c] = a.0[r][0] * b.0[0][c] + a.0[r][1] * b.0[1][c] + a.0[r][2] * b.0[2][c];
-        }
-    }
-    let s = if out[2][2].abs() > 1e-12 {
-        1.0 / out[2][2]
-    } else {
-        1.0
-    };
-    for row in &mut out {
-        for v in row {
-            *v *= s;
-        }
-    }
-    Homography(out)
-}
-
-#[inline]
-fn det3(m: &[[f64; 3]; 3]) -> f64 {
-    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
-}
-
-/// Verify that `h` is a physically plausible inter-frame background homography (positive
-/// determinant, no horizon fold across the image corners, bounded displacement).
-pub(crate) fn is_plausible_homography(
-    h: &Homography,
-    w: usize,
-    h_px: usize,
-    max_shift: f64,
-) -> bool {
-    let d = det3(&h.0);
-    if !d.is_finite() || d <= 1e-4 || d > 1e4 {
-        return false;
-    }
-    let wf = w as f64;
-    let hf = h_px as f64;
-    let corners = [[0.0, 0.0], [wf, 0.0], [wf, hf], [0.0, hf]];
-    let mut mapped = [[0.0; 2]; 4];
-    for (i, &[x, y]) in corners.iter().enumerate() {
-        let denom = h.0[2][0] * x + h.0[2][1] * y + h.0[2][2];
-        if !denom.is_finite() || denom <= 0.15 {
-            return false;
-        }
-        let q = h.apply([x, y]);
-        if !q[0].is_finite() || !q[1].is_finite() {
-            return false;
-        }
-        if (q[0] - x).hypot(q[1] - y) > max_shift {
-            return false;
-        }
-        mapped[i] = q;
-    }
-    // Preserve positive quad orientation (no projective reflection / fold).
-    let area = 0.5
-        * ((mapped[1][0] - mapped[0][0]) * (mapped[2][1] - mapped[0][1])
-            - (mapped[1][1] - mapped[0][1]) * (mapped[2][0] - mapped[0][0])
-            + (mapped[2][0] - mapped[0][0]) * (mapped[3][1] - mapped[0][1])
-            - (mapped[2][1] - mapped[0][1]) * (mapped[3][0] - mapped[0][0]));
-    let orig_area = wf * hf;
-    area > 0.25 * orig_area && area < 4.0 * orig_area
 }
 
 pub(crate) fn rgba_to_luma_f32(rgba: &[u8]) -> Vec<f32> {
@@ -225,7 +155,7 @@ fn estimate_pair_homography(
         return None;
     }
     let max_shift = 0.40 * (w.max(h) as f64);
-    if !is_plausible_homography(&hom, w, h, max_shift) {
+    if !is_plausible_homography(&hom, w as f64, h as f64, max_shift) {
         return None;
     }
     Some(hom)
@@ -357,7 +287,7 @@ pub fn compute_motion_envelope(
             comp_border_mad: raw_border_mad,
             env,
             per_frame,
-            homographies_to_ref: vec![IDENTITY_H; n],
+            homographies_to_ref: vec![Homography::IDENTITY; n],
         });
     }
 
@@ -378,14 +308,14 @@ pub fn compute_motion_envelope(
 
     // Compose homographies into central reference frame `ref_idx = n / 2` to halve chain drift.
     let ref_idx = n / 2;
-    let mut h_to_ref = vec![IDENTITY_H; n];
+    let mut h_to_ref = vec![Homography::IDENTITY; n];
     for i in (0..ref_idx).rev() {
         let step = pair_homs[i]?;
-        h_to_ref[i] = mul_h(&h_to_ref[i + 1], &step);
+        h_to_ref[i] = h_to_ref[i + 1].after(&step);
     }
     for i in (ref_idx + 1)..n {
         let step_inv = pair_homs[i - 1]?.inverse()?;
-        h_to_ref[i] = mul_h(&h_to_ref[i - 1], &step_inv);
+        h_to_ref[i] = h_to_ref[i - 1].after(&step_inv);
     }
     let mut h_from_ref = Vec::with_capacity(n);
     for hom in &h_to_ref {
@@ -511,7 +441,7 @@ pub fn compute_motion_envelope(
                 if j == i {
                     continue;
                 }
-                let h_i_to_j = mul_h(&h_from_ref[j], &h_to_ref[i]);
+                let h_i_to_j = h_from_ref[j].after(&h_to_ref[i]);
                 for y in 0..h {
                     let yf = y as f64;
                     let row = y * w;
@@ -734,35 +664,6 @@ fn feather_mask_alpha(mask: &[bool], w: usize, h: usize, radius: usize) -> Vec<f
         cur = next;
     }
     alpha
-}
-
-fn mask_normalized_bbox(mask: &[bool], w: usize, h: usize) -> [f64; 4] {
-    let mut min_x = w;
-    let mut min_y = h;
-    let mut max_x = 0usize;
-    let mut max_y = 0usize;
-    let mut any = false;
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            if mask[row + x] {
-                any = true;
-                min_x = min_x.min(x);
-                min_y = min_y.min(y);
-                max_x = max_x.max(x);
-                max_y = max_y.max(y);
-            }
-        }
-    }
-    if !any {
-        return [0.0, 0.0, 0.0, 0.0];
-    }
-    [
-        min_x as f64 / w as f64,
-        min_y as f64 / h as f64,
-        (max_x + 1) as f64 / w as f64,
-        (max_y + 1) as f64 / h as f64,
-    ]
 }
 
 /// Fill persistent `known == false` holes in `mosaic` (`mw * mh * 3` float RGB) via:
@@ -1125,7 +1026,7 @@ pub fn reconstruct_clean_plate_rgb(
             *u |= m;
         }
     }
-    let static_bbox = mask_normalized_bbox(&static_union_hint, width, height);
+    let static_bbox = fg_bbox_norm(&static_union_hint, width, height).unwrap_or([0.0; 4]);
     let mut border_sum = 0.0f64;
     let mut border_cnt = 0usize;
     let margin_x = (width / 10).max(4);
@@ -1175,8 +1076,8 @@ pub fn reconstruct_clean_plate_rgb(
 
     // Estimate PGL(3) homographies when the camera is moving; otherwise keep exact identity.
     let mut mode = MotionBackgroundMode::Static;
-    let mut h_to_ref = vec![IDENTITY_H; n];
-    let mut h_from_ref = vec![IDENTITY_H; n];
+    let mut h_to_ref = vec![Homography::IDENTITY; n];
+    let mut h_from_ref = vec![Homography::IDENTITY; n];
 
     if raw_border_mad >= 5.5 {
         let pyramids: Vec<GrayPyramid> = frames_rgb
@@ -1187,7 +1088,7 @@ pub fn reconstruct_clean_plate_rgb(
             .into_par_iter()
             .map(|i| {
                 let bbox = if valid_occ_hints.is_some() {
-                    mask_normalized_bbox(&seed_exclude[i], width, height)
+                    fg_bbox_norm(&seed_exclude[i], width, height).unwrap_or([0.0; 4])
                 } else {
                     static_bbox
                 };
@@ -1197,11 +1098,11 @@ pub fn reconstruct_clean_plate_rgb(
 
         if pair_homs.iter().all(Option::is_some) {
             let ref_idx = n / 2;
-            let mut cand_to_ref = vec![IDENTITY_H; n];
+            let mut cand_to_ref = vec![Homography::IDENTITY; n];
             let mut ok = true;
             for i in (0..ref_idx).rev() {
                 if let Some(step) = pair_homs[i] {
-                    cand_to_ref[i] = mul_h(&cand_to_ref[i + 1], &step);
+                    cand_to_ref[i] = cand_to_ref[i + 1].after(&step);
                 } else {
                     ok = false;
                     break;
@@ -1209,7 +1110,7 @@ pub fn reconstruct_clean_plate_rgb(
             }
             for i in (ref_idx + 1)..n {
                 if let Some(step_inv) = pair_homs[i - 1].and_then(|h| h.inverse()) {
-                    cand_to_ref[i] = mul_h(&cand_to_ref[i - 1], &step_inv);
+                    cand_to_ref[i] = cand_to_ref[i - 1].after(&step_inv);
                 } else {
                     ok = false;
                     break;
@@ -1642,7 +1543,7 @@ pub fn reconstruct_clean_plate_rgb(
     let mut clean_temp_sum = 0.0f64;
     let mut temp_cnt = 0usize;
     for t in 0..(n - 1) {
-        let h_t_to_next = mul_h(&h_from_ref[t + 1], &h_to_ref[t]);
+        let h_t_to_next = h_from_ref[t + 1].after(&h_to_ref[t]);
         for y in (0..height).step_by(2) {
             let row = y * width;
             for x in (0..width).step_by(2) {

@@ -1502,11 +1502,6 @@ impl Plane3 {
         dot(sub(point, self.origin), self.normal)
     }
 
-    #[inline]
-    pub fn project_point(&self, point: Vector) -> Vector {
-        sub(point, scale(self.normal, self.signed_distance(point)))
-    }
-
     /// Line of intersection of two non-parallel planes, returned as a unit-direction [`Ray3`].
     pub fn intersect_plane(&self, other: &Self) -> Option<Ray3> {
         let dir = cross(self.normal, other.normal);

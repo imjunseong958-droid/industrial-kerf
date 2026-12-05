@@ -168,7 +168,6 @@ fn snapshot_of(
         projection_status: state.projection_status.clone(),
         import_warnings: state.import_warnings.clone(),
         proposals: state.proposals.clone(),
-        review_revision: state.review_revision,
         revision_time: state.revision_time.clone(),
         proposal_timeline,
         proposal_timelines,

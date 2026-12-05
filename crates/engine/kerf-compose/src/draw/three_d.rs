@@ -45,7 +45,7 @@
 //! numbers are read, and what those sums place is drawn.
 
 use super::*;
-use kerf_geom::place::{lifted, turned};
+use kerf_geom::place::lifted;
 
 mod gltf;
 pub(super) mod mesh;

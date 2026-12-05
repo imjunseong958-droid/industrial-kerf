@@ -9,6 +9,10 @@
 //! making runs here, on a thread of this process, as a job the agent reads
 //! and can stop, and the media becomes the new take once it is made: an
 //! edit undo takes back, and a take kept beside the ones before it.
+//!
+//! With `preview` it instead asks the generation server for a quick look at a
+//! sequence or a waiting proposal and answers in the same call. That calls the
+//! person's model, so it too runs only where they let an agent make on its own.
 
 use super::{Begins, KerfMcpRouter, McpCode, McpError};
 use crate::harness::operation_key;

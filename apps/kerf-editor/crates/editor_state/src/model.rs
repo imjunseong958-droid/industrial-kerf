@@ -385,19 +385,10 @@ pub trait SnapshotShow {
 impl SnapshotShow for Snapshot {
     fn from_value(value: &Value) -> Self {
         let mut fields = value.as_object().cloned().unwrap_or_default();
-        // Two things this reader takes that the bridge's type refuses: the
-        // texts among import warnings that hold something else, and the
-        // proposal's timeline under its old name, which counts where the
-        // new one holds no timeline (the type takes the two names as one
-        // field said twice).
+        // One thing this reader takes that the bridge's type refuses: the
+        // texts among import warnings that hold something else.
         if let Some(Value::Array(warnings)) = fields.get_mut("importWarnings") {
             warnings.retain(Value::is_string);
-        }
-        if let Some(old) = fields.remove("pendingTimeline")
-            && old.is_object()
-            && !fields.get("proposalTimeline").is_some_and(Value::is_object)
-        {
-            fields.insert("proposalTimeline".into(), old);
         }
         // Each field as the bridge's reader reads it (its proposals and
         // timelines leniently already), kept only while the snapshot still

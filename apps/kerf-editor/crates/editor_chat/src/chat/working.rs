@@ -22,8 +22,6 @@ use std::time::{Duration, Instant};
 
 /// A footage tile's size (`theme::layout`).
 pub use editor_ui::theme::layout::FOOTAGE_TILE;
-/// The drafting dots' beat (`theme::motion`).
-pub use editor_ui::theme::motion::DRAFT_BEAT;
 /// The most footage tiles that gather.
 pub const FOOTAGE_MOST: usize = 8;
 
@@ -41,15 +39,6 @@ pub fn work_clock(seconds: f64) -> String {
         0
     };
     format!("{}:{:02}", whole / 60, whole % 60)
-}
-
-/// Which of the three drafting dots is lit `elapsed` into the pulse; None
-/// under Reduce Motion, when all three hold still.
-pub fn draft_dot(elapsed: Duration, reduced: bool) -> Option<usize> {
-    if reduced {
-        return None;
-    }
-    Some((elapsed.as_millis() / DRAFT_BEAT.as_millis().max(1)) as usize % 3)
 }
 
 /// Semantic icon for a finished tool step line, shared by the live work log

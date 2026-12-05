@@ -1877,6 +1877,11 @@ class ProxyVfxTest(unittest.TestCase):
                 self.assertIsNotNone(call_omit_bg["bg_frames"])
                 self.assertIsNotNone(call_omit_bg["soft_masks"])
                 self.assertTrue(stats_omit_bg["bg_preserve"])
+                # `stats["lighting"]` is in the normals pass's camera space, and is read beside
+                # Kerf's own `kind=sh` lights, whose `sh_coeffs` are ordered and oriented
+                # otherwise: it carries a direction and no `sh_coeffs`.
+                self.assertEqual(len(stats_omit_bg["lighting"]["light_dir"]), 3)
+                self.assertNotIn("sh_coeffs", stats_omit_bg["lighting"])
                 self.assertIsNotNone(call_auto_bg["bg_frames"])
                 self.assertIsNotNone(call_auto_bg["soft_masks"])
                 self.assertTrue(stats_auto_bg["bg_preserve"])

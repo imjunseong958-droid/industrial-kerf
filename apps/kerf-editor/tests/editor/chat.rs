@@ -7,14 +7,14 @@ use kerf_editor::ask::{place, scope_choices, scope_words, GAP, HEIGHT, WIDTH};
 use kerf_editor::changes::{clip_changes, signed_frames};
 use kerf_editor::chat::{
     access_reason, card_picture_size, card_turns, check_suggestions, clock_time, colour_change,
-    cut_frames, describe_script_line, draft_dot, effect_label, finishing, join_queued,
-    length_badge, media_stem, model_choices, model_label, next_permissions, permission_look,
-    permission_words, pin_order, previewing, recent_conversations, refusal, request_before,
-    rim_point, say_permissions, script_seconds, script_summary, script_words, settled_age,
+    cut_frames, describe_script_line, effect_label, finishing, join_queued, length_badge,
+    media_stem, model_choices, model_label, next_permissions, permission_look, permission_words,
+    pin_order, previewing, recent_conversations, refusal, request_before, rim_point,
+    say_permissions, script_seconds, script_summary, script_words, settled_age,
     settled_age_changes, settled_words, shown_frame, signed_seconds, spans, strays_note,
     timecode_position, timecode_seconds, try_asking, work_clock, work_length, worked_headline,
     ProposalBook, Queued, Span, CARD_DONE, CARD_MARKS_AFTER, CARD_PICTURE_TALLEST,
-    CARD_PICTURE_WIDEST, DRAFT_BEAT, MODE_HOLD,
+    CARD_PICTURE_WIDEST, MODE_HOLD,
 };
 use kerf_editor::model::{
     timecode, ConversationSummary, Proposal, ProposalFreshness, ProposalStatus, Snapshot,
@@ -484,15 +484,6 @@ fn a_long_turn_says_its_hours_and_never_less_than_a_second() {
     );
     assert_eq!(work_clock(7.9), "0:07");
     assert_eq!(work_clock(760.0), "12:40");
-}
-
-#[test]
-fn the_drafting_dots_light_in_turn_and_hold_still_under_reduce_motion() {
-    assert_eq!(draft_dot(Duration::ZERO, false), Some(0));
-    assert_eq!(draft_dot(DRAFT_BEAT, false), Some(1));
-    assert_eq!(draft_dot(DRAFT_BEAT * 2, false), Some(2));
-    assert_eq!(draft_dot(DRAFT_BEAT * 3, false), Some(0));
-    assert_eq!(draft_dot(DRAFT_BEAT * 5, true), None);
 }
 
 #[test]
