@@ -1764,6 +1764,7 @@ dependencies = [
  "kerf-runtime",
  "kerf-skills",
  "mimalloc",
+ "png",
  "serde_json",
  "tempfile",
 ]
@@ -1880,6 +1881,7 @@ dependencies = [
  "kerf-track",
  "log",
  "mimalloc",
+ "png",
  "rayon",
  "regex",
  "serde",

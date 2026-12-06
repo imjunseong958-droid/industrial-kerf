@@ -195,11 +195,14 @@ jobs:
           "$python" -m unittest discover -s sdk/python/tests -t sdk/python
           "$python" -m unittest discover -s services/kerf-gen -t services/kerf-gen
       # sdk/python/kerf/glb.py is written to run on a Python with nothing
-      # installed beside it: here one with no packages at all.
+      # installed beside it: here one with no packages at all. The scene is
+      # put together by the kerf built above, which is all it needs.
       - name: Test the glb module on Python alone
         env:
+          KERF_BIN: ${{ github.workspace }}/target/debug/kerf
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
+          test -x "$KERF_BIN"
           python3 -m venv --without-pip "$RUNNER_TEMP/kerf-python-bare"
           python="$RUNNER_TEMP/kerf-python-bare/bin/python"
           if "$python" -c "import numpy" 2>/dev/null; then echo "NumPy is installed here" >&2; exit 1; fi
