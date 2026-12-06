@@ -1,10 +1,10 @@
 """Direct 1:1 Video/Image -> Textured 3D Relief Mold, Beat/Cut Analysis, and DriveBlox Crops.
 
-Provides fast pure-CPU (`numpy` + `PIL`) vision primitives so frontier VLMs can:
-1. Mold any real video frame or masked subject into a **1:1 pixel-faithful 2.5D/3D `.glb` mesh**
-   in <40ms via exact $O(N)$ separable Felzenszwalb-Huttenlocher Euclidean Distance Transform
-   ellipsoidal inflation ($z = h \\sqrt{d / d_{\\max}}$) or an external depth map.
-2. Read a video's beats, onsets, cuts and white flashes from the engine (`kerf index`).
+What is worked out of a picture here is worked out by the engine; this module hands it the
+pixels (`numpy` + `PIL`) and writes what comes back:
+1. Mold any real video frame or masked subject into a **1:1 pixel-faithful 2.5D/3D `.glb` mesh**,
+   its relief rounded from a mask or taken from a depth map (`kerf picture`).
+2. Read a video's beats, onsets, cuts and white flashes (`kerf index`).
 3. Extract clean DriveBlox instance reference crops for `InstanceMemoryBank` registration.
 """
 
@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import math
+import tempfile
 import warnings
 from pathlib import Path
 from typing import Any
@@ -48,116 +49,41 @@ def _load_rgb(frame: str | Path | object) -> Any:
     return arr[..., :3].astype(np.uint8)
 
 
-def _edt_1d(f: Any) -> Any:
-    """Exact $O(N)$ Felzenszwalb-Huttenlocher 1D squared Euclidean distance transform."""
-    n = f.shape[0]
-    if n == 0:
-        return np.empty(0, dtype=np.float64)
-    v = np.zeros(n, dtype=np.int32)
-    z = np.empty(n + 1, dtype=np.float64)
-    k = 0
-    v[0] = 0
-    z[0] = -1e18
-    z[1] = 1e18
-    for q in range(1, n):
-        fq = float(f[q])
-        while True:
-            vk = int(v[k])
-            s = ((fq + q * q) - (float(f[vk]) + vk * vk)) / (2.0 * (q - vk))
-            if s <= z[k]:
-                k -= 1
-            else:
-                break
-        k += 1
-        v[k] = q
-        z[k] = s
-        z[k + 1] = 1e18
-    out = np.empty(n, dtype=np.float64)
-    k = 0
-    for q in range(n):
-        while z[k + 1] < q:
-            k += 1
-        d = q - int(v[k])
-        out[q] = d * d + float(f[v[k]])
-    return out
+def _asked_of_the_engine(
+    op: str,
+    rgb: Any,
+    planes: dict[str, Any],
+    outs: dict[str, tuple[str, Any]],
+    **asked: Any,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """What `kerf picture` makes of `rgb` for one `op`: its report, and each file of `outs`
+    (a spec key to the file's name and NumPy dtype) read back. `planes` are grey pictures
+    passed beside it, a spec key to a 2D array of bytes or `float32`."""
+    if rgb.ndim != 3 or rgb.shape[2] != 3:
+        raise ValueError(f"a frame is grey or has three colours or more, got shape {rgb.shape}")
+    h, w, _ = rgb.shape
+    with tempfile.TemporaryDirectory(prefix="kerf_picture_") as td:
+        tmp = Path(td)
+        np.ascontiguousarray(rgb, dtype=np.uint8).tofile(tmp / "rgb.u8")
+        spec: dict[str, Any] = {"op": op, "rgb_path": "rgb.u8", "width": w, "height": h, **asked}
+        for key, plane in planes.items():
+            name = f"{key}.bin"
+            np.ascontiguousarray(plane).tofile(tmp / name)
+            spec[key] = {"path": name, "width": plane.shape[1], "height": plane.shape[0]}
+        for key, (name, _dtype) in outs.items():
+            spec[key] = name
+        spec_p = tmp / "picture.json"
+        spec_p.write_text(json.dumps(spec), encoding="utf-8")
+        said = json.loads(_kerf_ran(_find_kerf_bin(), ["picture", str(spec_p)]).stdout)
+        return said, {key: np.fromfile(tmp / name, dtype=dtype) for key, (name, dtype) in outs.items()}
 
 
-try:
-    from scipy.ndimage import distance_transform_edt as _scipy_edt
-except ImportError:  # pragma: no cover
-    _scipy_edt = None  # type: ignore[assignment]
-
-
-def euclidean_distance_transform(mask: Any) -> Any:
-    """Exact 2D Euclidean Distance Transform to nearest False pixel in $O(H W)$ time.
-
-    Pads a 1-pixel False frame outside the image border so masks touching the frame edge
-    or all-True masks still round off smoothly toward zero at the perimeter.
-    Uses `scipy.ndimage.distance_transform_edt` when installed (C-speed exact EDT) and falls
-    back to pure-Python separable Felzenszwalb-Huttenlocher otherwise.
-    """
-    _require_vision_deps()
-    m = np.asarray(mask, dtype=bool)
-    if m.ndim != 2:
-        raise ValueError(f"euclidean_distance_transform expects a 2D mask, got shape {m.shape}")
-    h, w = m.shape
-    if h == 0 or w == 0:
-        return np.empty((h, w), dtype=np.float64)
-    padded = np.pad(m, 1, mode="constant", constant_values=False)
-    if _scipy_edt is not None:
-        return np.asarray(_scipy_edt(padded)[1:-1, 1:-1], dtype=np.float64)
-    ph, pw = padded.shape
-    inf = float(ph * ph + pw * pw + 1)
-    f = np.where(padded, inf, 0.0)
-    tmp = np.empty_like(f)
-    for y in range(ph):
-        tmp[y] = _edt_1d(f[y])
-    out = np.empty_like(f)
-    for x in range(pw):
-        out[:, x] = _edt_1d(tmp[:, x])
-    return np.sqrt(np.maximum(out[1:-1, 1:-1], 0.0))
-
-
-def _largest_component(mask: np.ndarray, work_max: int = 160) -> np.ndarray:
-    """Keep only the largest 4-connected True region (drops detached corner watermarks/specks)."""
-    if not np.any(mask):
-        return mask
-    h, w = mask.shape
-    scale = min(1.0, work_max / max(h, w))
-    sw, sh = max(2, int(round(w * scale))), max(2, int(round(h * scale)))
-    small = (
-        np.asarray(
-            Image.fromarray(mask.astype(np.uint8) * 255, mode="L").resize((sw, sh), Image.NEAREST)
-        )
-        > 127
-    )
-    visited = np.zeros_like(small, dtype=bool)
-    best_pixels: list[tuple[int, int]] = []
-    for sy in range(sh):
-        for sx in range(sw):
-            if not small[sy, sx] or visited[sy, sx]:
-                continue
-            stack = [(sy, sx)]
-            visited[sy, sx] = True
-            comp: list[tuple[int, int]] = []
-            while stack:
-                cy, cx = stack.pop()
-                comp.append((cy, cx))
-                for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
-                    if 0 <= ny < sh and 0 <= nx < sw and small[ny, nx] and not visited[ny, nx]:
-                        visited[ny, nx] = True
-                        stack.append((ny, nx))
-            if len(comp) > len(best_pixels):
-                best_pixels = comp
-    if not best_pixels:
-        return mask
-    keep_small = np.zeros((sh, sw), dtype=np.uint8)
-    for cy, cx in best_pixels:
-        keep_small[cy, cx] = 255
-    keep_up = (
-        np.asarray(Image.fromarray(keep_small, mode="L").resize((w, h), Image.NEAREST)) > 127
-    )
-    return mask & keep_up
+def _mask_plane(mask: Any) -> Any:
+    """A mask as the engine reads one: a 2D array of bytes, 255 where it is on."""
+    m = np.asarray(mask) > 0
+    if m.ndim != 2 or m.size == 0:
+        raise ValueError(f"a mask is a 2D array with pixels in it, got shape {m.shape}")
+    return m.astype(np.uint8) * 255
 
 
 def extract_foreground_mask(
@@ -167,40 +93,22 @@ def extract_foreground_mask(
     threshold: float = 34.0,
     keep_largest: bool = False,
 ) -> np.ndarray:
-    """Fast border-color foreground segmentation returning a boolean `(H, W)` mask."""
-    rgb = _load_rgb(frame).astype(np.float32)
+    """What of a frame is not the colour of its border, as a boolean `(H, W)` mask, found by
+    the engine (`kerf picture`). `keep_largest` keeps only the largest piece."""
+    rgb = _load_rgb(frame)
     h, w, _ = rgb.shape
-    m_y = max(2, int(h * border_frac))
-    m_x = max(2, int(w * border_frac))
-    border = np.concatenate(
-        [
-            rgb[:m_y, :, :].reshape(-1, 3),
-            rgb[h - m_y :, :, :].reshape(-1, 3),
-            rgb[:, :m_x, :].reshape(-1, 3),
-            rgb[:, w - m_x :, :].reshape(-1, 3),
-        ],
-        axis=0,
+    if not (math.isfinite(border_frac) and math.isfinite(threshold)):
+        raise ValueError("`border_frac` and `threshold` are finite numbers")
+    _said, read = _asked_of_the_engine(
+        "mask",
+        rgb,
+        {},
+        {"out": ("mask.u8", np.uint8)},
+        border_frac=float(border_frac),
+        threshold=float(threshold),
+        keep_largest=bool(keep_largest),
     )
-    bg_med = np.median(border, axis=0)
-    dist = np.linalg.norm(rgb - bg_med[None, None, :], axis=-1)
-    mask = dist > float(threshold)
-    # 3x3 majority smoothing to suppress isolated noise speckles without losing silhouette crispness.
-    pad = np.pad(mask.astype(np.uint8), 1, mode="edge")
-    acc = (
-        pad[:-2, :-2]
-        + pad[:-2, 1:-1]
-        + pad[:-2, 2:]
-        + pad[1:-1, :-2]
-        + pad[1:-1, 1:-1]
-        + pad[1:-1, 2:]
-        + pad[2:, :-2]
-        + pad[2:, 1:-1]
-        + pad[2:, 2:]
-    )
-    cleaned = acc >= 5
-    if keep_largest:
-        cleaned = _largest_component(cleaned)
-    return cleaned
+    return read["out"].reshape(h, w) > 0
 
 
 def _resample_f32_bilinear(arr: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
@@ -227,47 +135,14 @@ def estimate_depth_proxy(
     *,
     mask: Any | None = None,
 ) -> np.ndarray:
-    """Fast pure-CPU normalized `[0, 1]` closeness proxy (`1.0` = closest foreground, `0.0` = far sky).
-
-    Fuses a vertical ground-plane perspective prior with local focus-energy sharpness and (when
-    `mask` is supplied) exact Euclidean Distance Transform foreground inflation so foreground
-    subjects cleanly separate in front of the background in 3D space without external ML weights.
-    """
-    _require_vision_deps()
-    rgb = _load_rgb(frame).astype(np.float32) / 255.0
+    """A guess of how near each pixel of a frame is, `float32` in `[0, 1]` (`1.0` nearest),
+    made by the engine (`kerf picture`) from the frame alone: lower in the frame and sharper
+    is nearer, and what `mask` covers stands in front of the rest, rounded toward its middle."""
+    rgb = _load_rgb(frame)
     h, w, _ = rgb.shape
-    luma = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
-
-    # 1. Vertical perspective prior (top sky far = 0, bottom ground near = 1).
-    y_grad = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
-    bg_depth = np.broadcast_to(y_grad, (h, w)).copy()
-
-    # 2. Local focus/sharpness cue (high-frequency Laplacian energy blurred via small downsample).
-    pad = np.pad(luma, 1, mode="edge")
-    lap = np.abs(
-        4.0 * luma - pad[:-2, 1:-1] - pad[2:, 1:-1] - pad[1:-1, :-2] - pad[1:-1, 2:]
-    )
-    sw, sh = max(4, w // 12), max(4, h // 12)
-    sharp_coarse = np.asarray(
-        Image.fromarray(np.clip(lap * 4.0 * 255.0, 0, 255).astype(np.uint8), mode="L")
-        .resize((sw, sh), Image.BILINEAR)
-        .resize((w, h), Image.BILINEAR),
-        dtype=np.float32,
-    ) / 255.0
-    proxy = np.clip(0.70 * bg_depth + 0.30 * sharp_coarse, 0.0, 1.0)
-
-    if mask is not None:
-        m = np.asarray(mask) > 0
-        if m.shape != (h, w):
-            m = _resample_f32_bilinear(m.astype(np.float32), h, w) >= 0.35
-        if np.any(m):
-            edt = euclidean_distance_transform(m).astype(np.float32)
-            emax = float(edt.max())
-            fg_relief = np.sqrt(np.maximum(edt, 0.0) / max(emax, 1e-6)) if emax > 1e-6 else m.astype(np.float32)
-            # Keep background strictly behind foreground ([0.0..0.48]) and foreground in [0.55..1.0].
-            proxy = np.where(m, 0.55 + 0.45 * fg_relief, 0.48 * proxy)
-
-    return np.clip(proxy, 0.0, 1.0).astype(np.float32)
+    planes = {} if mask is None else {"mask": _mask_plane(mask)}
+    _said, read = _asked_of_the_engine("nearness", rgb, planes, {"out": ("near.f32", "<f4")})
+    return read["out"].reshape(h, w).astype(np.float32)
 
 
 def mold_frame_to_glb(
@@ -287,14 +162,17 @@ def mold_frame_to_glb(
 ) -> dict[str, Any]:
     """Mold a video frame (or masked subject) into a 1:1 textured 2.5D/3D `.glb` relief mesh.
 
+    The mesh is the engine's (`kerf picture`); the frame is its texture.
+
     - Preserves **1:1 original pixels** via embedded PNG `baseColorTexture` with exact UV alignment.
     - When `unlit=True` (default), emits `KHR_materials_unlit` so every line, eye, and highlight
       renders identically to the input frame even while a 3D camera orbits around it.
-    - When `mask` is supplied (and no `depth_map`), inflates a smooth ellipsoidal relief
-      $z(x, y) = \\text{relief} \\cdot \\sqrt{\\text{EDT}(x, y) / \\max \\text{EDT}}$ and trims
-      background triangles cleanly.
-    - When neither `mask` nor `depth_map` is given, builds a smooth luminance + radial depth relief
-      of the entire frame (full-scene 2.5D parallax backdrop).
+    - When `mask` is supplied (and no `depth_map`), the relief is rounded: highest where the
+      mask is deepest, and the triangles outside the mask are left out.
+    - With a `depth_map` (more being nearer), the relief follows it.
+    - When neither `mask` nor `depth_map` is given, the whole frame is a gentle bowl with its
+      brightness as a fine relief (a 2.5D parallax backdrop).
+    - `grid_w` and `grid_h` are from 4 to 4096 cells, and at most 1,048,576 together.
     """
     rgb = _load_rgb(frame)
     h_img, w_img, _ = rgb.shape
@@ -311,142 +189,34 @@ def mold_frame_to_glb(
         tex_img = Image.fromarray(rgb, mode="RGB")
     png_bytes = _encode_png_rgb(tex_img)
 
-    gw = max(4, int(grid_w))
-    gh = max(4, int(grid_h))
-
+    if not math.isfinite(relief):
+        raise ValueError("`relief` is a finite number")
+    planes: dict[str, Any] = {}
     if mask is not None:
-        m_full = np.asarray(mask) > 0
-        # Bilinear-interpolated float32 coverage at the relief grid vertices.
-        m_cov = _resample_f32_bilinear(m_full.astype(np.float32), gh + 1, gw + 1)
-        m_grid = m_cov >= 0.35
-    else:
-        m_full = None
-        m_grid = np.ones((gh + 1, gw + 1), dtype=bool)
-
+        planes["mask"] = _mask_plane(mask)
     if depth_map is not None:
-        d_arr = np.asarray(depth_map, dtype=np.float32)
-        finite = np.isfinite(d_arr)
-        if m_full is not None:
-            m_for_d = (
-                m_full
-                if m_full.shape == d_arr.shape
-                else (_resample_f32_bilinear(m_full.astype(np.float32), d_arr.shape[0], d_arr.shape[1]) >= 0.35)
-            )
-            stats_mask = finite & m_for_d
-            if not np.any(stats_mask):
-                stats_mask = finite
-        else:
-            stats_mask = finite
-        if np.any(stats_mask):
-            d_min, d_max = float(np.min(d_arr[stats_mask])), float(np.max(d_arr[stats_mask]))
-            d_clean = np.where(finite, d_arr, d_min).astype(np.float32)
-            d_norm = np.clip((d_clean - d_min) / max(d_max - d_min, 1e-6), 0.0, 1.0)
-        else:
-            d_norm = np.zeros_like(d_arr, dtype=np.float32)
-        z_grid = _resample_f32_bilinear(d_norm, gh + 1, gw + 1) * float(relief)
-        z_grid *= m_grid.astype(np.float32)
-    elif mask is not None:
-        # Compute exact EDT on full/capped mask before downsampling to preserve thin features.
-        assert m_full is not None
-        edt_src = m_full
-        if max(edt_src.shape) > 512:
-            sc_e = 512.0 / max(edt_src.shape)
-            eh, ew = max(4, int(round(edt_src.shape[0] * sc_e))), max(4, int(round(edt_src.shape[1] * sc_e)))
-            edt_src = _resample_f32_bilinear(edt_src.astype(np.float32), eh, ew) >= 0.35
-        edt_hi = euclidean_distance_transform(edt_src)
-        edt = _resample_f32_bilinear(edt_hi.astype(np.float32), gh + 1, gw + 1) * m_grid.astype(np.float32)
-        d_max = float(edt.max())
-        if d_max > 1e-6:
-            z_grid = np.sqrt(np.maximum(edt, 0.0) / d_max).astype(np.float32) * float(relief)
-        else:
-            z_grid = np.zeros((gh + 1, gw + 1), dtype=np.float32)
-    else:
-        # Full-frame 2.5D scene relief: gentle foreground bowl + subtle luma micro-relief.
-        luma_img = Image.fromarray(rgb, mode="RGB").convert("L").resize((gw + 1, gh + 1), Image.BILINEAR)
-        luma = np.asarray(luma_img, dtype=np.float32) / 255.0
-        yy = np.linspace(-1.0, 1.0, gh + 1, dtype=np.float32)[:, None]
-        xx = np.linspace(-1.0, 1.0, gw + 1, dtype=np.float32)[None, :]
-        center_bump = np.clip(1.0 - 0.35 * (xx * xx + yy * yy), 0.0, 1.0)
-        z_grid = (0.65 * center_bump + 0.35 * luma) * float(relief)
-
-    # Build front grid vertices: height = 1.0 (-0.5..+0.5 in Y), width = aspect (-aspect/2..+aspect/2).
-    row = gw + 1
-    front_tris: list[tuple[int, int, int]] = []
-    for iy in range(gh):
-        for ix in range(gw):
-            c_in = (
-                int(m_grid[iy, ix])
-                + int(m_grid[iy, ix + 1])
-                + int(m_grid[iy + 1, ix])
-                + int(m_grid[iy + 1, ix + 1])
-            )
-            if c_in < 3:
-                continue
-            a = iy * row + ix
-            b = a + 1
-            c = a + row
-            d = c + 1
-            # Outward +Z (CCW viewed from +Z)
-            front_tris.append((a, c, d))
-            front_tris.append((a, d, b))
-
-    if not front_tris:
+        depth = np.asarray(depth_map, dtype="<f4")
+        if depth.ndim != 2 or depth.size == 0:
+            raise ValueError(f"a depth map is a 2D array with pixels in it, got shape {depth.shape}")
+        planes["depth"] = depth
+    said, read = _asked_of_the_engine(
+        "mold",
+        rgb,
+        planes,
+        {
+            "out_positions": ("positions.f64", "<f8"),
+            "out_uvs": ("uvs.f64", "<f8"),
+            "out_indices": ("indices.u32", "<u4"),
+        },
+        relief=float(relief),
+        grid=[max(4, int(grid_w)), max(4, int(grid_h))],
+        solid_back=bool(solid_back),
+    )
+    if not said["triangles"]:
         raise ValueError("mask excluded all grid cells; lower threshold or pass mask=None")
-
-    # Compact vertices so glTF `POSITION` min/max and Kerf `fit_bounds()` tightly bound the subject.
-    used_grid_ids = sorted({idx for tri in front_tris for idx in tri})
-    remap = {gid: new_i for new_i, gid in enumerate(used_grid_ids)}
-    positions: list[tuple[float, float, float]] = []
-    uvs: list[tuple[float, float]] = []
-    for gid in used_grid_ids:
-        iy, ix = divmod(gid, row)
-        u = ix / gw
-        v = iy / gh
-        x = (u - 0.5) * aspect
-        y = 0.5 - v
-        positions.append((x, y, float(z_grid[iy, ix])))
-        uvs.append((u, v))
-
-    indices: list[int] = []
-    for i0, i1, i2 in front_tris:
-        indices.extend((remap[i0], remap[i1], remap[i2]))
-
-    # Closed watertight back shell + perimeter side-wall skirt when `solid_back` and non-zero relief.
-    emit_solid = bool(solid_back) and float(relief) > 1e-6
-    if emit_solid:
-        front_n = len(positions)
-        for gid in used_grid_ids:
-            iy, ix = divmod(gid, row)
-            u = ix / gw
-            v = iy / gh
-            x = (u - 0.5) * aspect
-            y = 0.5 - v
-            positions.append((x, y, -float(z_grid[iy, ix]) * 0.65))
-            uvs.append((u, v))
-        # Back shell (outward -Z, reversed winding)
-        for i0, i1, i2 in front_tris:
-            b0, b1, b2 = front_n + remap[i0], front_n + remap[i1], front_n + remap[i2]
-            indices.extend((b0, b2, b1))
-        # Stitch every directed boundary half-edge `(u -> v)` whose twin `(v -> u)` is absent
-        # using dedicated perimeter vertices so front/back shell normals never bleed into the rim.
-        edge_set: set[tuple[int, int]] = set()
-        for i0, i1, i2 in front_tris:
-            r0, r1, r2 = remap[i0], remap[i1], remap[i2]
-            edge_set.add((r0, r1))
-            edge_set.add((r1, r2))
-            edge_set.add((r2, r0))
-        for u_idx, v_idx in sorted(edge_set):
-            if (v_idx, u_idx) not in edge_set:
-                ub, vb = front_n + u_idx, front_n + v_idx
-                pu_f, pv_f = positions[u_idx], positions[v_idx]
-                pu_b, pv_b = positions[ub], positions[vb]
-                # Skip degenerate zero-thickness rim quads when z == 0 on both endpoints.
-                if abs(pu_f[2] - pu_b[2]) < 1e-6 and abs(pv_f[2] - pv_b[2]) < 1e-6:
-                    continue
-                base = len(positions)
-                positions.extend((pu_f, pu_b, pv_b, pv_f))
-                uvs.extend((uvs[u_idx], uvs[ub], uvs[vb], uvs[v_idx]))
-                indices.extend((base, base + 1, base + 2, base, base + 2, base + 3))
+    positions = [tuple(p) for p in read["out_positions"].reshape(-1, 3).tolist()]
+    uvs = [tuple(uv) for uv in read["out_uvs"].reshape(-1, 2).tolist()]
+    indices = read["out_indices"].tolist()
 
     scene = Scene3D(name="video_mold")
     mat = Material(
@@ -454,7 +224,7 @@ def mold_frame_to_glb(
         roughness=roughness,
         metallic=metallic,
         texture=png_bytes,
-        double_sided=not emit_solid,
+        double_sided=not said["closed"],
         unlit=unlit,
     )
     scene.mesh(positions, indices, uvs=uvs, mat=mat, name="relief")

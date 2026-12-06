@@ -175,7 +175,7 @@ pub(super) fn linspace(start: f64, stop: f64, n: usize) -> Vec<f64> {
 
 /// `a`, `iw` by `ih`, read at `ow` by `oh` places from corner to corner, between its pixels
 /// in proportion.
-fn resampled(a: &[f32], iw: usize, ih: usize, ow: usize, oh: usize) -> Vec<f32> {
+pub(super) fn resampled(a: &[f32], iw: usize, ih: usize, ow: usize, oh: usize) -> Vec<f32> {
     if iw == ow && ih == oh {
         return a.to_vec();
     }

@@ -1684,6 +1684,11 @@ class ProxyVfxTest(unittest.TestCase):
         radial_dot = (pts[:, 0] * nrm[:, 0] + pts[:, 2] * nrm[:, 2]).mean()
         self.assertGreater(float(radial_dot), 0.35, f"descending-Y lathe normals flipped inward: {radial_dot}")
 
+        from kerf.project import _find_kerf_bin
+        try:
+            _find_kerf_bin()
+        except FileNotFoundError:
+            self.skipTest("no `kerf` binary found: set KERF_BIN or build one with `cargo build -p kerf-cli`")
         # 3. vision.py: estimate_depth_proxy separates foreground mask; extract_instance_crop upscales small crops.
         rgb = np.full((64, 96, 3), (40, 80, 140), dtype=np.uint8)
         fg_m = np.zeros((64, 96), dtype=bool)
@@ -1711,11 +1716,6 @@ class ProxyVfxTest(unittest.TestCase):
 
         # 4. world.py: disjoint 2-chart UV packing, parent-child relative transform, dry_run no disk mutation, Toric framing.
         depth_uni = np.full((64, 96), 2.0, dtype=np.float32)
-        from kerf.project import _find_kerf_bin
-        try:
-            _find_kerf_bin()
-        except FileNotFoundError:
-            self.skipTest("no `kerf` binary found: set KERF_BIN or build one with `cargo build -p kerf-cli`")
         with tempfile.TemporaryDirectory() as tmp:
             sheet = World.from_frames(
                 [rgb], [depth_uni], [CameraKey()], masks=[fg_m], fg_grid=(16, 12), atlas_size=(64, 64), out_dir=tmp
