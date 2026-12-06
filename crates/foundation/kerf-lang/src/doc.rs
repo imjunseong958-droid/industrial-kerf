@@ -63,6 +63,127 @@ pub struct PrintOptions {
     pub annotate: bool,
 }
 
+/// A clip's keyed parameter as its document writes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Written {
+    pub sequence: String,
+    pub clip: String,
+    pub param: String,
+    /// The `{…}` group, character for character.
+    pub text: String,
+}
+
+/// Every keyed parameter a document's clips hold, on the `set` lines under each, as it is
+/// written: a parsed document says what its keys come to (`24f` and `1s`
+/// are one time at 24 frames a second), and a program that writes a document back unchanged
+/// needs the words. Nothing for a text that does not lex.
+pub fn keyed_as_written(text: &str) -> Vec<Written> {
+    let Ok(lines) = lex(text) else {
+        return Vec::new();
+    };
+    let sources: Vec<&str> = text.lines().collect();
+    let word = |arg: Option<&Arg>| match arg {
+        Some(Arg {
+            key: None,
+            value: Atom::Word(word),
+            ..
+        }) => Some(word.clone()),
+        _ => None,
+    };
+    let mut written = Vec::new();
+    let (mut sequence, mut clip): (Option<String>, Option<String>) = (None, None);
+    for line in &lines {
+        let head = word(line.args.first());
+        let mut keyed = false;
+        match (line.depth, head.as_deref()) {
+            (0, head) => {
+                sequence = (head == Some("sequence"))
+                    .then(|| word(line.args.get(1)))
+                    .flatten();
+                clip = None;
+            }
+            (1, _) => clip = None,
+            (2, head) => {
+                clip = (head == Some("clip"))
+                    .then(|| word(line.args.get(1)))
+                    .flatten();
+            }
+            (3, Some("set")) => keyed = clip.is_some(),
+            _ => {}
+        }
+        let (Some(sequence), Some(clip), true) = (&sequence, &clip, keyed) else {
+            continue;
+        };
+        let source: Vec<char> = sources
+            .get(line.number - 1)
+            .map(|raw| raw.trim_end_matches('\r').chars().collect())
+            .unwrap_or_default();
+        for arg in &line.args {
+            let (Some(param), Atom::Group(_)) = (&arg.key, &arg.value) else {
+                continue;
+            };
+            // The key, its `=`, and then the group up to the brace that closes it: a group
+            // holds no brace of its own.
+            let open = arg.column - 1 + param.chars().count() + 1;
+            let Some(close) = (open..source.len()).find(|at| source[*at] == '}') else {
+                continue;
+            };
+            written.push(Written {
+                sequence: sequence.clone(),
+                clip: clip.clone(),
+                param: param.clone(),
+                text: source[open..=close].iter().collect(),
+            });
+        }
+    }
+    written
+}
+
+/// What a document holds as far as it can be read, and everything wrong with it: a line
+/// that says what cannot be is left at the word that does, and the lines after it are read
+/// on. For a program that would mend a document, or go on from one that needs mending;
+/// nothing renders from what this gives. `Err` only for a text whose lines or opening
+/// (`kerf`, `project`, the sequences' own lines) do not read at all.
+pub fn parse_document_as_far_as_read(
+    text: &str,
+    catalog: &Catalog,
+) -> Result<(Project, Vec<Diagnostic>), Vec<Diagnostic>> {
+    let lines = lex(text)?;
+    let mut parser = Parser {
+        catalog,
+        project: Project::default(),
+        lines: HashMap::new(),
+        errors: Vec::new(),
+        following: Vec::new(),
+        unread: HashSet::new(),
+        lenient: true,
+        opens: false,
+    };
+    parser.headers(&lines);
+    if !parser.opens {
+        return Err(parser.errors);
+    }
+    parser.bodies(&lines);
+    parser.follow();
+    let mut errors = std::mem::take(&mut parser.errors);
+    errors.extend(
+        validate(&parser.project, catalog)
+            .into_iter()
+            .filter(Diagnostic::is_error)
+            .map(|diagnostic| {
+                match diagnostic
+                    .entity
+                    .as_ref()
+                    .and_then(|id| parser.lines.get(id))
+                {
+                    Some(line) => diagnostic.at(*line, 1),
+                    None => diagnostic,
+                }
+            }),
+    );
+    Ok((parser.project, errors))
+}
+
 /// Parse a document and run validation, returning the parsed [`Project`] alongside validation
 /// errors and warnings (only syntax/lex errors return `Err`). Useful for `--fix` tooling that
 /// needs to apply deterministic fixes (such as `transition.handles`) to a syntactically valid
@@ -78,6 +199,9 @@ pub fn parse_document_relaxed(
         lines: HashMap::new(),
         errors: Vec::new(),
         following: Vec::new(),
+        unread: HashSet::new(),
+        lenient: false,
+        opens: false,
     };
     parser.headers(&lines);
     if parser.errors.is_empty() {
@@ -123,6 +247,14 @@ struct Parser<'c> {
     /// The clips that say where they are by another, each with how long after that one
     /// starts it does: placed once every clip is read ([`Parser::follow`]).
     following: Vec<Following>,
+    /// The lines of the sequences and media whose own line did not read, so there is none
+    /// of either for the lines under them to belong to.
+    unread: HashSet<usize>,
+    /// Reading on past what does not read ([`parse_document_as_far_as_read`]): the lines
+    /// under a track or a clip that did not read belong to none, not to the one before.
+    lenient: bool,
+    /// The text opens as a document does, with `kerf` and the version this reader knows.
+    opens: bool,
 }
 
 /// A clip whose line says `at=<clip>.start` and an amount.
@@ -199,7 +331,7 @@ impl Parser<'_> {
             return;
         }
         match &first.args[1].value {
-            Atom::Word(version) if version == &VERSION.to_string() => {}
+            Atom::Word(version) if version == &VERSION.to_string() => self.opens = true,
             _ => self.errors.push(first.error(
                 first.args[1].column,
                 format!("this reader understands `kerf {VERSION}`"),
@@ -220,6 +352,7 @@ impl Parser<'_> {
                 )),
             };
             if let Err(error) = step {
+                self.unread.insert(line.number);
                 self.errors.push(error);
             }
         }
@@ -270,8 +403,10 @@ impl Parser<'_> {
         for line in &lines[1..] {
             let result = match (line.depth, keyword(line)) {
                 (0, "sequence") => {
-                    sequence = Some(sequence_count);
-                    sequence_count += 1;
+                    sequence = (!self.unread.contains(&line.number)).then(|| {
+                        sequence_count += 1;
+                        sequence_count - 1
+                    });
                     media = None;
                     track = None;
                     clip = None;
@@ -280,8 +415,10 @@ impl Parser<'_> {
                 }
                 (0, "media") => {
                     sequence = None;
-                    media = Some(media_count);
-                    media_count += 1;
+                    media = (!self.unread.contains(&line.number)).then(|| {
+                        media_count += 1;
+                        media_count - 1
+                    });
                     made.clear();
                     Ok(())
                 }
@@ -313,6 +450,9 @@ impl Parser<'_> {
                     )),
                     Some(s) => {
                         clip = None;
+                        if self.lenient {
+                            (track, bus) = (None, None);
+                        }
                         match word {
                             "track" => self.track_line(s, line).map(|t| {
                                 track = Some(t);
@@ -339,6 +479,9 @@ impl Parser<'_> {
                     _ => Err(line.error(1, "fx lines belong under a clip or a bus")),
                 },
                 (2, word) => {
+                    if self.lenient {
+                        clip = None;
+                    }
                     match (sequence, track) {
                         (Some(s), Some(t)) => match word {
                             "clip" => self.clip_line(s, t, line).map(|c| clip = Some(c)),

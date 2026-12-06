@@ -99,12 +99,10 @@ from .project import (
     _spoken_for,
     KerfError,
     _fmt_num,
-    DocumentError,
-    EngineUnavailable,
     _is_document,
     _kerf_lines,
     _KeyedText,
-    _read_document,
+    _read_document_lenient,
     _scan_kerf_ids,
     _split_kerf_tokens,
 )
@@ -4819,41 +4817,19 @@ def _parse_kerf_doc(
     clips: `rate`, `size`, `clips` (each with `gen`, `parent`, `props`, `at_s`, `dur_s`,
     `track_enabled`) and `clip_order`.
 
-    A document is read by the engine ([`_read_document`]): its own parser is the one that
-    knows the grammar. An edit script has no document under it for the engine to read it
-    onto, and is walked here.
+    A document is read by the engine ([`_read_document_lenient`]): its own parser is the one
+    that knows the grammar, and with no `kerf` that answers there is no reading one. An edit
+    script has no document under it for the engine to read it onto, and is walked here.
     """
-    if _is_document(doc_text):
-        try:
-            view = _read_document(doc_text, str(folder) if folder is not None else None)
-        except (FileNotFoundError, EngineUnavailable, OSError):
-            # No `kerf` binary that answers here: the lines are walked as an edit script's
-            # are, which reads what this SDK writes but not all the engine's grammar.
-            return _parse_kerf_script(doc_text, default_fps=default_fps, target_sequence=target_sequence)
-        except DocumentError as refused:
-            # Walked all the same, as it was before the engine read documents, so a world can
-            # still be loaded from, or saved over, a document that needs mending. What the
-            # engine says of it is passed on: it will not render until that is put right.
-            warnings.warn(f"{refused}; read line by line instead", stacklevel=2)
-            return _parse_kerf_script(doc_text, default_fps=default_fps, target_sequence=target_sequence)
-        parsed = _clips_of_view(view, doc_text, default_fps=default_fps, target_sequence=target_sequence)
-        keyed = [cid for cid, clip in parsed["clips"].items() if clip["props"].get("handles") is _KEYED_HANDLES]
-        if keyed:
-            # Cage handles keyed over time are text the world writes back as it was written
-            # (`24f`, not the `1s` the engine would print), so that text is taken as it stands.
-            written = _parse_kerf_script(doc_text, default_fps=default_fps, target_sequence=target_sequence)
-            for cid in keyed:
-                raw = written["clips"].get(cid, {}).get("props", {}).get("handles")
-                if isinstance(raw, _KeyedText):
-                    parsed["clips"][cid]["props"]["handles"] = raw
-                else:
-                    del parsed["clips"][cid]["props"]["handles"]
-        return parsed
-    return _parse_kerf_script(doc_text, default_fps=default_fps, target_sequence=target_sequence)
-
-
-_KEYED_HANDLES = object()
-"""Stands in [`_clips_of_view`] for cage handles keyed over time, until their text is read."""
+    if not _is_document(doc_text):
+        return _parse_kerf_script(doc_text, default_fps=default_fps, target_sequence=target_sequence)
+    view, refused = _read_document_lenient(doc_text, str(folder) if folder is not None else None)
+    if refused is not None:
+        # Read all the same, so a world can still be loaded from, or saved over, a document
+        # that needs mending. What the engine says of it is passed on: it will not render
+        # until that is put right.
+        warnings.warn(f"{refused}; read as it stands", stacklevel=2)
+    return _clips_of_view(view, doc_text, default_fps=default_fps, target_sequence=target_sequence)
 
 
 def _written_rate(sequence: dict[str, Any], doc_text: str) -> float:
@@ -4899,7 +4875,12 @@ def _clips_of_view(
                 if not isinstance(value, list):
                     props[name] = value
                 elif name == "handles":
-                    props[name] = _KEYED_HANDLES
+                    # Cage handles keyed over time are text the world writes back as it was
+                    # written (`24f`, not the `1s` the engine would print), so that text is
+                    # taken as the document has it.
+                    written = (clip.get("written") or {}).get("handles")
+                    if written is not None:
+                        props[name] = _KeyedText(written)
                 else:
                     # Whole frames of the sequence, which is what the world keys on.
                     props[name] = {key["frame"] / rate: key["value"] for key in value}
