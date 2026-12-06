@@ -876,7 +876,7 @@ fn numbers<const N: usize>(value: &Value) -> Option<[f64; N]> {
     Some(numbers)
 }
 
-/// A pose as `SE3.to_dict()` writes one: its move `t`, and its turn as the quaternion `q`
+/// A pose as a world's files hold one: its move `t`, and its turn as the quaternion `q`
 /// (x, y, z, w) or else as `euler_deg`.
 fn pose_of(value: &Value) -> Option<Se3> {
     let said = value.as_object()?;

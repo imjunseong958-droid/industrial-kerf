@@ -606,14 +606,6 @@ class SE3:
             "t": [self.t[0], self.t[1], self.t[2]],
         }
 
-    def to_dict(self) -> dict[str, Any]:
-        rx, ry, rz = self.to_kerf_euler_deg()
-        return {
-            "t": [round(self.t[0], 6), round(self.t[1], 6), round(self.t[2], 6)],
-            "euler_deg": [round(rx, 5), round(ry, 5), round(rz, 5)],
-            "q": [round(v, 7) for v in self.to_quat_xyzw()],
-        }
-
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> SE3:
         t = d.get("t", [0.0, 0.0, 0.0])
@@ -640,10 +632,10 @@ def _canon_euler(pose: SE3) -> Vec3:
 
 
 def _canon_pose_dict(pose: SE3) -> dict[str, Any]:
-    """`SE3.to_dict()` in canonical form: writing, reading and writing again gives the same dict.
-
-    Same keys and precision as `SE3.to_dict()`; `q` is the quaternion of the rounded Euler triple,
-    so the three fields always describe one rotation.
+    """A pose as a world's files hold one: its move `t` at 6 decimals, its turn as `euler_deg`
+    at 5 and as the quaternion `q` (x, y, z, w) at 7. Writing, reading and writing again gives
+    the same dict; `q` is the quaternion of the rounded Euler triple, so the three fields
+    always describe one rotation.
     """
     e = _canon_euler(pose)
     q = SE3.from_kerf_euler_deg(e[0], e[1], e[2]).to_quat_xyzw()
@@ -655,7 +647,7 @@ def _canon_pose_dict(pose: SE3) -> dict[str, Any]:
 
 
 def _pose_from_canon(d: dict[str, Any]) -> SE3:
-    """Read a pose dict written by `_canon_pose_dict` (or by `SE3.to_dict()`)."""
+    """Read a pose dict written by `_canon_pose_dict`, or one with only `t` and `q`."""
     if "euler_deg" in d:
         eu = d["euler_deg"]
         return SE3.from_kerf_euler_deg(float(eu[0]), float(eu[1]), float(eu[2]), d.get("t", [0.0, 0.0, 0.0]))
@@ -954,27 +946,6 @@ class WorldCamera:
         self._delta_applied = True
         return self
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "aspect": self.aspect,
-            "geodesic": self.geodesic,
-            "delta_applied": self._delta_applied,
-            "base_keys": [k.to_dict() for k in self._base_keys],
-            "keys": [k.to_dict() for k in self._effective_keys],
-        }
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> WorldCamera:
-        aspect = float(d.get("aspect", 16.0 / 9.0))
-        base = [CameraKey.from_dict(k) for k in d.get("base_keys", d.get("keys", []))] or [CameraKey()]
-        cam = cls(base, aspect=aspect, geodesic=bool(d.get("geodesic", True)))
-        if "keys" in d and d["keys"]:
-            eff = [CameraKey.from_dict(k) for k in d["keys"]]
-            eff.sort(key=lambda k: k.t)
-            cam._effective_keys = eff
-        cam._delta_applied = bool(d.get("delta_applied", False))
-        return cam
-
 
 # ---------------------------------------------------------------------------
 # Harmonic Handle Control & Sovereign World Objects
@@ -987,14 +958,6 @@ class CageHandleInfo:
     name: str
     vertex_index: int
     anchor_world: Vec3
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "index": self.index,
-            "name": self.name,
-            "vertex_index": self.vertex_index,
-            "anchor_world": [round(v, 5) for v in self.anchor_world],
-        }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> CageHandleInfo:
@@ -1105,35 +1068,6 @@ class WorldLight:
     image: str | None = None
     sh_coeffs: list[float] | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "id": self.id,
-            "kind": self.kind,
-            "pos": [round(v, 5) for v in self.pos],
-            "color": self.color,
-            "intensity": round(float(self.intensity), 4),
-            "shadow": round(float(self.shadow), 4),
-            "size": self.size,
-            "image": self.image,
-        }
-        if self.sh_coeffs is not None:
-            out["sh_coeffs"] = [round(float(v), 6) for v in self.sh_coeffs]
-        return out
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> WorldLight:
-        pos = d.get("pos", [0.0, -0.5, -0.5])
-        return cls(
-            id=str(d["id"]),
-            kind=str(d.get("kind", "point")),
-            pos=(float(pos[0]), float(pos[1]), float(pos[2])),
-            color=str(d.get("color", "#ffffff")),
-            intensity=float(d.get("intensity", 1.0)),
-            shadow=float(d.get("shadow", 0.0)),
-            size=float(d["size"]) if d.get("size") is not None else None,
-            image=str(d["image"]) if d.get("image") is not None else None,
-            sh_coeffs=_normalize_sh_coeffs(d.get("sh_coeffs")),
-        )
 
 
 @dataclass
