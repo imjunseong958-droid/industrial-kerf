@@ -17,8 +17,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub use kerf_sidecar::{
-    forward_termination_signals, output, output_with_timeout, stop_on_termination,
-    CancellationToken, Sidecar, StopOnTermination, Stopper, GRACE,
+    end_as_terminated, forward_termination_signals, output, output_with_timeout,
+    stop_on_termination, CancellationToken, Sidecar, StopOnTermination, Stopper, GRACE,
 };
 
 use crate::error::{EngineError, Result};

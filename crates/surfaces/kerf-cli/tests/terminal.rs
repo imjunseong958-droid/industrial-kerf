@@ -1021,10 +1021,11 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
             "world-frames",
             "world-build-sizes",
             "world-cage",
-            "scene"
+            "scene",
+            "worker"
         ])
     );
-    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\", \"world-cage\", \"scene\")".to_owned());
+    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\", \"world-cage\", \"scene\", \"worker\")".to_owned());
 }
 
 #[test]

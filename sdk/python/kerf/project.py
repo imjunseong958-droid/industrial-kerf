@@ -8,7 +8,9 @@ deterministic, SHA-256 cacheable, and Git-mergeable.
 
 from __future__ import annotations
 
+import atexit
 import base64
+import contextlib
 import functools
 import io
 import json
@@ -18,6 +20,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import warnings
@@ -191,12 +194,140 @@ def _checked_contract(kerf_bin: str, _stamp: int) -> None:
     _contract.check(kerf_bin)
 
 
+class _Worker:
+    """One `kerf worker`: a `kerf` that stays, and answers a command a line.
+
+    Starting `kerf` costs some 15 ms, more than most of what is asked of it, so a script's
+    commands go to one that is already running. It ends when this process does, however
+    that happens: its input closes, and it ends a command it is in the middle of.
+    """
+
+    def __init__(self, kerf: str) -> None:
+        self.proc = subprocess.Popen(
+            [kerf, "--errors", "json", "worker"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def ran(self, args: list[str]) -> dict | None:
+        """What the worker answers to `args`, or None where it gave no answer: it is gone."""
+        try:
+            request = json.dumps({"args": [str(a) for a in args], "cwd": os.getcwd()})
+            self.proc.stdin.write(request.encode("utf-8") + b"\n")
+            self.proc.stdin.flush()
+            answer = json.loads(self.proc.stdout.readline().decode("utf-8"))
+        except (OSError, ValueError):
+            return None
+        return answer if isinstance(answer, dict) else None
+
+    def close(self) -> None:
+        for pipe in (self.proc.stdin, self.proc.stdout):
+            with contextlib.suppress(OSError):
+                pipe.close()
+        try:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+
+
+class _Workers:
+    """The workers at rest, each of a `kerf` and the surroundings it was started in. A
+    thread takes one for a command and gives it back, so threads run side by side, each
+    with a worker to itself, as the processes they used to start did."""
+
+    # More than this at rest are closed: a burst of threads does not leave a crowd behind.
+    KEPT = 4
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._idle: dict[tuple, list[_Worker]] = {}
+
+    @staticmethod
+    def _key(kerf: str) -> tuple:
+        try:
+            stamp = os.stat(kerf).st_mtime_ns
+        except OSError:
+            stamp = 0
+        # A worker has the surroundings it was started in: one started before they changed
+        # is not asked.
+        return (kerf, stamp, hash(frozenset(os.environ.items())))
+
+    def ran(self, kerf: str, args: list[str]) -> subprocess.CompletedProcess[str] | None:
+        """`kerf args` as a worker ran it, or None where the command is to be started by
+        itself: the worker does not run it, or gave no answer."""
+        key = self._key(kerf)
+        with self._lock:
+            stale = [k for k in self._idle if k != key and k[0] == kerf]
+            gone = [w for k in stale for w in self._idle.pop(k)]
+            at_rest = self._idle.get(key)
+            worker = at_rest.pop() if at_rest else None
+        for old in gone:
+            old.close()
+        if worker is None:
+            try:
+                worker = _Worker(kerf)
+            except OSError:
+                return None
+        answer = worker.ran(args)
+        if answer is None or not ("code" in answer or answer.get("unsupported")):
+            worker.close()
+            return None
+        with self._lock:
+            at_rest = self._idle.setdefault(key, [])
+            keep = len(at_rest) < self.KEPT
+            if keep:
+                at_rest.append(worker)
+        if not keep:
+            worker.close()
+        if answer.get("unsupported"):
+            return None
+        return subprocess.CompletedProcess(
+            [kerf, "--errors", "json", *args],
+            int(answer["code"]),
+            str(answer.get("stdout", "")),
+            str(answer.get("stderr", "")),
+        )
+
+    def close(self) -> None:
+        with self._lock:
+            workers = [w for at_rest in self._idle.values() for w in at_rest]
+            self._idle.clear()
+        for worker in workers:
+            worker.close()
+
+    def forget(self) -> None:
+        """In a process forked from this one: the workers are its parent's."""
+        self._lock = threading.Lock()
+        for at_rest in self._idle.values():
+            for worker in at_rest:
+                for pipe in (worker.proc.stdin, worker.proc.stdout):
+                    with contextlib.suppress(OSError):
+                        pipe.close()
+        self._idle = {}
+
+
+_workers = _Workers()
+atexit.register(_workers.close)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_workers.forget)
+
+
 def _kerf_ran(kerf: str, args: list[str], *, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
     """`kerf args`, run: what it printed, or `KerfError` with the engine's code where it
-    failed. A failure is asked for as JSON, whose code says which failure it is."""
-    proc = subprocess.run(
-        [kerf, "--errors", "json", *args], input=input_text, capture_output=True, text=True
-    )
+    failed. A failure is asked for as JSON, whose code says which failure it is.
+
+    A command with no input is asked of a worker (`_Worker`), and started by itself where
+    the worker does not run it or is gone. `KERF_WORKER=0` starts every command by itself.
+    """
+    proc = None
+    if input_text is None and os.environ.get("KERF_WORKER", "1") != "0":
+        proc = _workers.ran(kerf, args)
+    if proc is None:
+        proc = subprocess.run(
+            [kerf, "--errors", "json", *args], input=input_text, capture_output=True, text=True
+        )
     if proc.returncode != 0:
         error = _contract.error_of(proc.stderr)
         if error is not None:

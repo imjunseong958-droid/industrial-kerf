@@ -19,6 +19,7 @@ mod making;
 mod media;
 mod proposals;
 mod sharing;
+mod worker;
 
 use agent::{finish_renders, print_skills, run_prompt, run_repl};
 use anyhow::{anyhow, bail, Context, Result};
@@ -59,7 +60,7 @@ const CLI_CONTRACT: u32 = 1;
 /// What this `kerf` has that the first of its contract did not, each by a name: a program
 /// that relies on one looks for it here, where the contract's version, which additions do
 /// not move, cannot tell it. A name is never taken back within a contract's version.
-const FEATURES: [&str; 10] = [
+const FEATURES: [&str; 11] = [
     // `--errors json`: a failure as one last line of stderr, with its code.
     "errors-json",
     // `--json` on `proposals`, `accept` and `reject`.
@@ -86,6 +87,8 @@ const FEATURES: [&str; 10] = [
     "world-cage",
     // `kerf scene <spec>`: a scene's `.glb` and its textures made by the engine.
     "scene",
+    // `kerf worker`: commands asked for a line at a time and answered by one process.
+    "worker",
 ];
 
 /// What `kerf contract` prints.
@@ -354,6 +357,9 @@ enum Command {
     /// its world files name, and the `features` added since that version of its commands.
     /// What a script or an SDK checks before relying on it.
     Contract,
+    /// Answer commands written to the input a line at a time, each `{"args": [...], "cwd": "..."}`, with a line of JSON: what the command printed and the code it ended with, or `{"unsupported": true}` for one that has to be started by itself. Ends when its input does. What the Python SDK runs its commands through.
+    #[command(hide = true)]
+    Worker,
     /// Inspect or clear Kerf's disk frame and section render caches.
     Cache {
         #[command(subcommand)]
@@ -639,6 +645,7 @@ fn run() -> Result<()> {
             println!("{}", contract());
             return Ok(());
         }
+        Some(Command::Worker) => return worker::run(),
         None => {}
     }
 
