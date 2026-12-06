@@ -3083,6 +3083,10 @@ fn kerf_scene_makes_a_texture_from_its_numbers() {
 /// answered run by itself, a failure among them does not stop it, a command it does not
 /// run it says so of, and it ends when its input does.
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test starts the worker it speaks to, and waits for it to end"
+)]
 fn kerf_worker_answers_commands_as_they_answer_by_themselves() {
     use std::io::{BufRead, Write};
     let dir = tempfile::tempdir().unwrap();
