@@ -157,7 +157,7 @@ enum Cut<'a> {
 }
 
 /// `n` values from `start` to `stop`, both ends among them.
-fn linspace(start: f64, stop: f64, n: usize) -> Vec<f64> {
+pub(super) fn linspace(start: f64, stop: f64, n: usize) -> Vec<f64> {
     if n == 1 {
         return vec![start];
     }
@@ -238,7 +238,7 @@ fn squared_distance_1d(f: &[f64], out: &mut [f64], v: &mut [usize], z: &mut [f64
 
 /// How far each pixel of `mask` is from the nearest pixel outside it, in pixels, the
 /// picture's surround being outside: a mask that touches the edge still falls to zero there.
-fn distance_inside(mask: &[bool], w: usize, h: usize) -> Vec<f64> {
+pub(super) fn distance_inside(mask: &[bool], w: usize, h: usize) -> Vec<f64> {
     let (pw, ph) = (w + 2, h + 2);
     let far = (ph * ph + pw * pw + 1) as f64;
     let mut f = vec![0.0f64; pw * ph];

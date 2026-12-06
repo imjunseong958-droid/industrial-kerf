@@ -2362,9 +2362,11 @@ class World:
         engine's tracker tells a camera that moves past a flat scene from one that only turns;
         without it the two look alike and such a shot is solved as a turn.
 
-        When `track_camera=True`, estimates camera pan/tilt/roll/translation across sampled frames
-        and warps frames into a common reference frame before foreground motion segmentation so
-        moving-camera videos do not shatter into full-frame motion noise.
+        When `track_camera=True`, the engine's tracker solves the camera (`kerf world track`), and
+        the frames are carried into one view before what moves is looked for, so that a camera
+        that turns does not make every pixel a mover. Where the tracker gives no camera, a
+        warning says so and the world is built as from a camera that stands still.
+        What moves and how far things are is the engine's to say (`kerf world observe`).
         When `auto_segment_motion=True`, what moves apart from the background is found as motion
         layers by `kerf world segment` (`segment_video`), which holds under a moving camera, and
         where the frames number fewer than 3 or more than 24, by how far
@@ -2377,7 +2379,7 @@ class World:
         detail to match, and the sheet it makes stretches across the edge of a near thing).
         Where the camera travels and something does move, no depth is estimated, and a warning
         says so. Under a camera that stays or only turns the frames hold no depth, and a guess
-        from each picture alone is used (`kerf.vision`), which is not the scene's own.
+        from each picture alone is used, which is not the scene's own.
         """
         if fov is not None:
             fov = float(fov)
@@ -2500,18 +2502,10 @@ class World:
         if not frames:
             raise ValueError(f"ffmpeg extracted zero video frames from `{vp}`")
 
-        # Optional moving-camera tracking: prefer Rust's zero-model GRIC SO(3)/SE(3) multi-shot
-        # tracker (`kerf world track`), falling back to FFT phase correlation if the tracker
-        # fails. All frame warps use border-replicated clamping (zero circular roll).
+        # The camera, where it is asked for, is the engine's to solve (`kerf world track`).
         camera_keys: list[CameraKey] | None = None
-        aligned_frames = frames
-        in_fov_masks: list[np.ndarray] | None = None
         if track_camera and len(frames) >= 2:
             h0, w0, _ = frames[0].shape
-            aspect_v = w0 / max(1, h0)
-            n_f = len(frames)
-
-            rust_keys: list[CameraKey] | None = None
             engine_said = ""
             try:
                 proc = _kerf_ran(
@@ -2521,177 +2515,50 @@ class World:
                         "track",
                         str(vp),
                         "--max-frames",
-                        str(max(3, min(240, n_f))),
+                        str(max(3, min(240, len(frames)))),
                         *(["--fov", _fmt_num(float(fov))] if fov is not None else []),
                     ],
                 )
                 if proc.stdout.strip():
-                    track_report = json.loads(proc.stdout)
-                    rust_keys = _sample_track_report_at_times(
-                        track_report, sample_times, aspect=aspect_v
+                    camera_keys = _sample_track_report_at_times(
+                        json.loads(proc.stdout), sample_times, aspect=w0 / max(1, h0)
                     )
                 else:
                     engine_said = "it printed nothing"
             except KerfError as failed:
-                rust_keys = None
                 engine_said = failed.message
             except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError) as failed:
-                rust_keys = None
                 engine_said = str(failed)
-
-            if rust_keys is not None and len(rust_keys) == n_f:
-                camera_keys = rust_keys
-                ref_cam = camera_keys[0]
-                aligned_frames = [frames[0]]
-                in_fov_masks = [np.ones((h0, w0), dtype=bool)]
-                for fi in range(1, n_f):
-                    warped, valid_fov = _warp_frame_to_ref(
-                        frames[fi], camera_keys[fi], ref_cam, aspect_v, ref_depth=KERF_REST_DIST
-                    )
-                    aligned_frames.append(warped)
-                    in_fov_masks.append(valid_fov)
-            else:
-                # Said, not done quietly: what follows only measures how far the picture slid,
-                # which is no camera solve, and a script should know which of the two it got.
+            if camera_keys is not None and len(camera_keys) != len(frames):
+                camera_keys = None
+            if camera_keys is None:
+                # Said, not done quietly: a script should know it has no camera.
                 warnings.warn(
                     "the engine's camera tracker gave no camera for this video "
-                    f"({engine_said or 'its keys did not cover the sampled frames'}); the camera "
-                    "is a pan and tilt estimated from how far the picture slid, with no move",
+                    f"({engine_said or 'its keys did not cover the sampled frames'}); the world "
+                    "is built as from a camera that stands still",
                     stacklevel=2,
                 )
-                fov_deg = KERF_RESTING_FOV_DEG if fov is None else float(fov)
-                f_px = (0.5 * h0) / math.tan(math.radians(fov_deg * 0.5))
-                cum_dx, cum_dy = [0.0], [0.0]
-                grays = [
-                    (0.299 * f[:, :, 0].astype(np.float32)
-                     + 0.587 * f[:, :, 1].astype(np.float32)
-                     + 0.114 * f[:, :, 2].astype(np.float32))
-                    for f in frames
-                ]
-                win = np.outer(np.hanning(h0), np.hanning(w0)).astype(np.float32)
-                for fi in range(1, len(grays)):
-                    g0 = (grays[fi - 1] - grays[fi - 1].mean()) * win
-                    g1 = (grays[fi] - grays[fi].mean()) * win
-                    f0 = np.fft.rfft2(g0)
-                    f1 = np.fft.rfft2(g1)
-                    cps = f0 * np.conj(f1)
-                    cps /= np.maximum(np.abs(cps), 1e-8)
-                    corr = np.fft.irfft2(cps, s=(h0, w0))
-                    py, px = np.unravel_index(int(np.argmax(corr)), corr.shape)
-                    dy = float(py if py <= h0 // 2 else py - h0)
-                    dx = float(px if px <= w0 // 2 else px - w0)
-                    cum_dx.append(cum_dx[-1] + dx)
-                    cum_dy.append(cum_dy[-1] + dy)
-                camera_keys = []
-                aligned_frames = []
-                in_fov_masks = []
-                for fi in range(n_f):
-                    t_s = sample_times[fi]
-                    pan_deg = math.degrees(math.atan2(-cum_dx[fi], f_px))
-                    tilt_deg = math.degrees(math.atan2(cum_dy[fi], f_px))
-                    camera_keys.append(CameraKey(t=t_s, pan=pan_deg, tilt=tilt_deg, fov=fov_deg))
-                    if fi == 0 or (abs(cum_dx[fi]) < 0.5 and abs(cum_dy[fi]) < 0.5):
-                        aligned_frames.append(frames[fi])
-                        in_fov_masks.append(np.ones((h0, w0), dtype=bool))
-                    else:
-                        shifted, valid_fov = _shift_frame_border_replicate(
-                            frames[fi], -cum_dx[fi], -cum_dy[fi]
-                        )
-                        aligned_frames.append(shifted)
-                        in_fov_masks.append(valid_fov)
 
-        # A camera that travels shows near things sliding past far ones, which is no motion of
-        # theirs: what the frames say of depth is read first, and with it which pixels no depth
-        # accounts for.
-        swept = None
-        if (
-            (auto_segment_motion or estimate_depth)
-            and camera_keys is not None
-            and len(frames) >= 3
-            and _camera_travel(camera_keys, frames[0].shape[1] / max(1, frames[0].shape[0])) > _TRAVEL_FOR_DEPTH
-        ):
-            swept = _swept_depths(frames, camera_keys, frames[0].shape[1] / max(1, frames[0].shape[0]))
-
-        masks = None
+        # What moves and how far things are is the engine's to say (`kerf world observe`).
         layer_masks = (
             _moving_masks_from_layers(vp, frames, fps, indices, in_video)
             if (auto_segment_motion and on_the_beat)
             else None
         )
-        if layer_masks is not None and swept is not None:
-            layer_masks = [mask & moved for mask, (_, _, moved) in zip(layer_masks, swept)]
-            if not _moves_on_its_own([m.mean() for m in layer_masks]):
-                layer_masks = [np.zeros_like(mask) for mask in layer_masks]
-        if layer_masks is not None:
-            if any(m.mean() > 0.005 and m.mean() < 0.75 for m in layer_masks):
-                masks = layer_masks
-        elif auto_segment_motion and len(aligned_frames) >= 2:
-            stack = np.stack([f.astype(np.float32) for f in aligned_frames], axis=0)
-            if in_fov_masks is not None:
-                fov_stack = np.stack(in_fov_masks, axis=0)
-                with np.errstate(all="ignore"):
-                    masked_stack = np.where(fov_stack[..., None], stack, np.nan)
-                    med = np.nanmedian(masked_stack, axis=0)
-                fallback_med = np.median(stack, axis=0)
-                med = np.where(np.isfinite(med), med, fallback_med)
-                fg_aligned = [
-                    (np.linalg.norm(f.astype(np.float32) - med, axis=-1) > 28.0) & fov_m
-                    for f, fov_m in zip(aligned_frames, in_fov_masks)
-                ]
-                if camera_keys is not None:
-                    h0, w0, _ = frames[0].shape
-                    aspect_v = w0 / max(1, h0)
-                    ref_cam = camera_keys[0]
-                    fg_m = [
-                        fg_aligned[0],
-                        *[
-                            _warp_mask_to_cam(
-                                fg_aligned[fi], ref_cam, camera_keys[fi], aspect_v, ref_depth=KERF_REST_DIST
-                            )
-                            for fi in range(1, len(fg_aligned))
-                        ],
-                    ]
-                else:
-                    fg_m = fg_aligned
-            else:
-                med = np.median(stack, axis=0)
-                fg_m = [np.linalg.norm(f.astype(np.float32) - med, axis=-1) > 28.0 for f in aligned_frames]
-            if swept is not None:
-                fg_m = [mask & moved for mask, (_, _, moved) in zip(fg_m, swept)]
-                if not _moves_on_its_own([m.mean() for m in fg_m]):
-                    fg_m = [np.zeros_like(mask) for mask in fg_m]
-            if any(m.mean() > 0.005 and m.mean() < 0.75 for m in fg_m):
-                masks = fg_m
-
-        depths = None
-        # Where no layers were looked for, the sweep still says whether something moves.
-        still = masks is None and (
-            swept is None or not _moves_on_its_own([moved.mean() for _, _, moved in swept])
+        masks, depths, depth_from = _observed_by_engine(
+            frames,
+            camera_keys,
+            layer_masks,
+            find_movers=bool(auto_segment_motion),
+            estimate_depth=bool(estimate_depth),
         )
-        if estimate_depth and swept is not None and still:
-            # Measured, where the camera's travel lets it be: each frame's depth as the other
-            # frames bear it out, and a smooth fill where the picture has nothing to match.
-            depths = [
-                _inpaint_depth_harmonic(depth, known) if (known.any() and not known.all()) else depth
-                for depth, known, _ in swept
-            ]
-        elif estimate_depth and swept is not None:
-            # Something moves on its own under a camera that travels. The frames agree on no
-            # depth for it, and a depth guessed from one picture cannot stand beside a camera
-            # that was solved: the world is left flat, each layer in front of the background.
+        if depth_from == "flat_under_motion":
             warnings.warn(
                 "depth is not estimated for this video: its camera travels and something in it "
                 "moves on its own, which the frames give no depth for; the world is flat layers",
                 stacklevel=2,
             )
-        elif estimate_depth:
-            from . import vision as _vision
-            depths = []
-            for fi, fr in enumerate(frames):
-                m_fi = masks[fi] if (masks is not None and fi < len(masks)) else None
-                d_norm = _vision.estimate_depth_proxy(fr, mask=m_fi)
-                # Map normalized [0..1] depth proxy to Kerf world Z range [1.1, 3.2] frame heights.
-                depths.append(1.1 + 2.1 * (1.0 - np.clip(d_norm, 0.0, 1.0)).astype(np.float32))
 
         return cls.from_frames(
             frames,
@@ -5291,109 +5158,6 @@ def segment_video(
     )
 
 
-_MOST_COMPARED = 7
-"""How many other frames a frame is compared with for its depth."""
-
-_TRAVEL_FOR_DEPTH = 0.01 * KERF_REST_DIST
-"""How far a camera has to travel over the sampled frames, in frame heights, before the frames
-are asked for depth: a hundredth of the distance its resting frame is seen from, under which
-nothing nearer than far away slides a pixel."""
-
-
-def _camera_travel(keys: Sequence[CameraKey], aspect: float) -> float:
-    """The farthest any of the cameras is from the first, in frame heights. A key's `x` is in
-    frame widths, which `aspect` turns into heights."""
-    first = keys[0]
-    return max(
-        math.dist((key.x * aspect, key.y, key.z), (first.x * aspect, first.y, first.z)) for key in keys
-    )
-
-
-def _moves_on_its_own(shares: Sequence[float]) -> bool:
-    """Whether what a plane sweep could match at no depth, as a share of each frame, is
-    something moving. The first and last frames have every other frame to one side of them,
-    so what a near thing hides there is matched in none and reads as moved; what moves on its
-    own does so in most frames. Fewer than half is the camera's travel, not a mover."""
-    return 2 * sum(share > 0.005 for share in shares) > len(shares)
-
-
-def _swept_depths(
-    frames: Sequence[Any],
-    keys: Sequence[CameraKey],
-    aspect: float,
-    *,
-    work_width: int = 160,
-    steps: int = 48,
-) -> list[tuple[Any, Any, Any]]:
-    """Each frame's depth as the other frames bear it out, for cameras that are known and travel:
-    a plane sweep (Collins 1996). For every frame, `(depth, known, moved)` at the frame's size:
-    `depth` ahead of its camera in frame heights, `known` where the picture has detail enough
-    for the frames to tell one depth from another, and `moved` where they agree at no depth,
-    which is what moves on its own or is hidden in the other frames.
-
-    A plane facing the frame's camera is tried at `steps` depths, even in `1/depth` from far
-    (6 resting distances) to near (0.3). At each the other frames are carried onto it and compared;
-    the nearer half of them is what counts (Kang and Szeliski 2001), so that a pixel hidden in
-    some frames is still matched in the others, over a 5 by 5 window. The frames are compared
-    with their longer side `work_width` pixels: the depth sheet they become is coarser than that.
-    """
-    height, width = frames[0].shape[:2]
-    # The longer side is `work_width`: an upright picture is not compared at more pixels.
-    shrink = min(1.0, float(work_width) / max(width, height))
-    work_w = max(16, round(width * shrink))
-    work_h = max(9, round(height * shrink))
-    small = [
-        np.asarray(Image.fromarray(frame).resize((work_w, work_h), Image.BILINEAR), dtype=np.uint8)
-        for frame in frames
-    ]
-    inverse = np.linspace(1.0 / (6.0 * KERF_REST_DIST), 1.0 / (0.3 * KERF_REST_DIST), steps)
-    count = len(frames)
-    out = []
-    for i in range(count):
-        mine = small[i].astype(np.float32)
-        cost = np.empty((steps, work_h, work_w), dtype=np.float32)
-        # At most `_MOST_COMPARED` of the other frames, evenly from all of them: more add
-        # little that these do not show, and the work grows with each.
-        others = [j for j in range(count) if j != i]
-        others = [others[at] for at in _even_frames(len(others), min(_MOST_COMPARED, len(others)))]
-        half = max(1, (len(others) + 1) // 2)
-        for step, per_depth in enumerate(inverse):
-            errors = []
-            for j in others:
-                sx, sy, seen = _projective_warp_coords(keys[i], keys[j], work_w, work_h, aspect, 1.0 / per_depth)
-                carried = _bilinear_sample_rgb_border_replicate(small[j], sx, sy).astype(np.float32)
-                error = np.abs(carried - mine).mean(axis=-1)
-                error[~seen] = np.inf
-                errors.append(error)
-            nearest = np.sort(np.stack(errors), axis=0)[:half]
-            agreed = np.isfinite(nearest)
-            total = np.where(agreed, nearest, 0.0).sum(axis=0)
-            cost[step] = np.where(agreed.any(axis=0), total / np.maximum(agreed.sum(axis=0), 1), 255.0)
-        padded = np.pad(cost, ((0, 0), (2, 2), (2, 2)), mode="edge")
-        summed = np.pad(np.cumsum(np.cumsum(padded, axis=1), axis=2), ((0, 0), (1, 0), (1, 0)))
-        window = (summed[:, 5:, 5:] - summed[:, :-5, 5:] - summed[:, 5:, :-5] + summed[:, :-5, :-5]) / 25.0
-        best = window.min(axis=0)
-        depth = (1.0 / inverse[window.argmin(axis=0)]).astype(np.float32)
-        # Levels of 0..255: detail enough that the depths differ by more than the picture's
-        # noise, and a best match still worse than a moving edge blurs to.
-        known = (window.max(axis=0) - best) > 4.0
-        # A pixel no other frame shows at any depth (254 and up) is unseen, not moving.
-        moved = (best > 24.0) & (best < 254.0)
-
-        def full(picture: Any, how: int) -> Any:
-            return np.asarray(Image.fromarray(picture).resize((width, height), how))
-
-        out.append(
-            (
-                full(depth, Image.BILINEAR).astype(np.float32),
-                full(known.astype(np.uint8) * 255, Image.NEAREST) > 0,
-                # Spread a little past where it was found: a mover's own edge is part of it.
-                full(moved.astype(np.uint8) * 255, Image.BILINEAR) > 48,
-            )
-        )
-    return out
-
-
 def _even_frames(in_video: int, count: int) -> list[int]:
     """`count` frames of a video of `in_video`, by number, from its first to its last and as
     evenly between as whole frames allow: the frames `kerf world segment` reads for the same
@@ -5499,127 +5263,8 @@ def _sample_track_report_at_times(
     return out
 
 
-def _bilinear_sample_rgb_border_replicate(
-    frame: np.ndarray,
-    sx: np.ndarray,
-    sy: np.ndarray,
-) -> np.ndarray:
-    """Bilinearly sample `(H, W, 3)` uint8 image with border-replicated edge clamping (no wrap)."""
-    h, w, _ = frame.shape
-    cx = np.clip(sx, 0.0, float(max(0, w - 1)))
-    cy = np.clip(sy, 0.0, float(max(0, h - 1)))
-    x0 = np.floor(cx).astype(np.int32)
-    y0 = np.floor(cy).astype(np.int32)
-    x1 = np.minimum(x0 + 1, max(0, w - 1))
-    y1 = np.minimum(y0 + 1, max(0, h - 1))
-    wx = (cx - x0)[..., None].astype(np.float32)
-    wy = (cy - y0)[..., None].astype(np.float32)
-    f32 = frame.astype(np.float32)
-    top = f32[y0, x0] * (1.0 - wx) + f32[y0, x1] * wx
-    bot = f32[y1, x0] * (1.0 - wx) + f32[y1, x1] * wx
-    return np.clip(np.rint(top * (1.0 - wy) + bot * wy), 0.0, 255.0).astype(np.uint8)
-
-
-def _shift_frame_border_replicate(
-    frame: np.ndarray,
-    shift_x: float,
-    shift_y: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Translate `frame` by `(shift_x, shift_y)` pixels using border replication (never `np.roll`)."""
-    h, w, _ = frame.shape
-    xs = (np.arange(w, dtype=np.float64) - float(shift_x))[None, :]
-    ys = (np.arange(h, dtype=np.float64) - float(shift_y))[:, None]
-    in_fov = (xs >= 0.0) & (xs <= max(0, w - 1)) & (ys >= 0.0) & (ys <= max(0, h - 1))
-    sx = np.broadcast_to(xs, (h, w))
-    sy = np.broadcast_to(ys, (h, w))
-    return _bilinear_sample_rgb_border_replicate(frame, sx, sy), np.broadcast_to(in_fov, (h, w)).copy()
-
-
-def _projective_warp_coords(
-    dst_cam: CameraKey,
-    src_cam: CameraKey,
-    w: int,
-    h: int,
-    aspect: float,
-    ref_depth: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute source pixel `(sx, sy)` and `in_fov` mask mapping `dst_cam` pixels through `ref_depth` into `src_cam`."""
-    u = ((np.arange(w, dtype=np.float64) + 0.5) / max(1, w))[None, :]
-    v = ((np.arange(h, dtype=np.float64) + 0.5) / max(1, h))[:, None]
-    e0, r0, d0, f0, foc0 = dst_cam.basis(aspect)
-    rx = ((u - 0.5) * aspect) / max(foc0, 1e-9)
-    ry = (v - 0.5) / max(foc0, 1e-9)
-    px = e0[0] + ref_depth * (f0[0] + rx * r0[0] + ry * d0[0])
-    py = e0[1] + ref_depth * (f0[1] + rx * r0[1] + ry * d0[1])
-    pz = e0[2] + ref_depth * (f0[2] + rx * r0[2] + ry * d0[2])
-
-    e1, r1, d1, f1, foc1 = src_cam.basis(aspect)
-    dx = px - e1[0]
-    dy = py - e1[1]
-    dz = pz - e1[2]
-    ahead = dx * f1[0] + dy * f1[1] + dz * f1[2]
-    valid_z = ahead > 1e-6
-    inv_a = 1.0 / np.where(valid_z, ahead, 1.0)
-    u1 = 0.5 + (foc1 / max(aspect, 1e-9)) * (dx * r1[0] + dy * r1[1] + dz * r1[2]) * inv_a
-    v1 = 0.5 + foc1 * (dx * d1[0] + dy * d1[1] + dz * d1[2]) * inv_a
-    in_fov = valid_z & (u1 >= 0.0) & (u1 <= 1.0) & (v1 >= 0.0) & (v1 <= 1.0)
-    sx = np.where(valid_z, u1 * w - 0.5, 0.0)
-    sy = np.where(valid_z, v1 * h - 0.5, 0.0)
-    return sx, sy, in_fov
-
-
-def _warp_frame_to_ref(
-    frame: np.ndarray,
-    src_cam: CameraKey,
-    ref_cam: CameraKey,
-    aspect: float,
-    *,
-    ref_depth: float = KERF_REST_DIST,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Warp `frame` (taken by `src_cam`) into `ref_cam` view with border-replicated clamping."""
-    h, w, _ = frame.shape
-    if (
-        abs(src_cam.x - ref_cam.x) < 1e-7
-        and abs(src_cam.y - ref_cam.y) < 1e-7
-        and abs(src_cam.z - ref_cam.z) < 1e-7
-        and abs(src_cam.pan - ref_cam.pan) < 1e-6
-        and abs(src_cam.tilt - ref_cam.tilt) < 1e-6
-        and abs(src_cam.roll - ref_cam.roll) < 1e-6
-        and abs(src_cam.fov - ref_cam.fov) < 1e-6
-    ):
-        return frame, np.ones((h, w), dtype=bool)
-    sx, sy, in_fov = _projective_warp_coords(ref_cam, src_cam, w, h, aspect, ref_depth)
-    return _bilinear_sample_rgb_border_replicate(frame, sx, sy), in_fov
-
-
-def _warp_mask_to_cam(
-    mask_ref: np.ndarray,
-    ref_cam: CameraKey,
-    dst_cam: CameraKey,
-    aspect: float,
-    *,
-    ref_depth: float = KERF_REST_DIST,
-) -> np.ndarray:
-    """Warp a boolean foreground mask from `ref_cam` back into `dst_cam` pixel coordinates."""
-    h, w = mask_ref.shape
-    if (
-        abs(dst_cam.x - ref_cam.x) < 1e-7
-        and abs(dst_cam.y - ref_cam.y) < 1e-7
-        and abs(dst_cam.z - ref_cam.z) < 1e-7
-        and abs(dst_cam.pan - ref_cam.pan) < 1e-6
-        and abs(dst_cam.tilt - ref_cam.tilt) < 1e-6
-        and abs(dst_cam.roll - ref_cam.roll) < 1e-6
-        and abs(dst_cam.fov - ref_cam.fov) < 1e-6
-    ):
-        return mask_ref
-    sx, sy, in_fov = _projective_warp_coords(dst_cam, ref_cam, w, h, aspect, ref_depth)
-    ix = np.clip(np.rint(sx).astype(np.int32), 0, max(0, w - 1))
-    iy = np.clip(np.rint(sy).astype(np.int32), 0, max(0, h - 1))
-    return mask_ref[iy, ix] & in_fov
-
-
 # ---------------------------------------------------------------------------
-# What the engine makes: filled depths (`kerf world fill-depth`) and built worlds (`kerf world build`)
+# What the engine makes: what a video's frames show (`kerf world observe`) and built worlds (`kerf world build`)
 # ---------------------------------------------------------------------------
 
 
@@ -5632,6 +5277,61 @@ def _linear_rgb_to_hex(rgb: Sequence[float]) -> str:
     return f"#{vals[0]:02x}{vals[1]:02x}{vals[2]:02x}"
 
 
+def _observed_by_engine(
+    frames: Sequence[Any],
+    camera_keys: Sequence[CameraKey] | None,
+    layer_masks: Sequence[Any] | None,
+    *,
+    find_movers: bool,
+    estimate_depth: bool,
+) -> tuple[list[Any] | None, list[Any] | None, str]:
+    """What `kerf world observe` says of a video's frames: what moves in each (or None), each
+    one's depth ahead of its camera in frame heights (or None), and where the depths are from
+    (`none`, `measured`, `guessed`, or `flat_under_motion` where none can be given)."""
+    if not (find_movers or estimate_depth) and layer_masks is None:
+        return None, None, "none"
+    height, width = frames[0].shape[:2]
+    with tempfile.TemporaryDirectory(prefix="kerf_world_observe_") as td:
+        tmp = Path(td)
+        seen: list[dict[str, Any]] = []
+        for fi, frame in enumerate(frames):
+            rgb_p = tmp / f"frame_{fi}.rgb"
+            rgb_p.write_bytes(np.ascontiguousarray(frame, dtype=np.uint8).tobytes())
+            one: dict[str, Any] = {"rgb_path": str(rgb_p)}
+            if camera_keys is not None:
+                one["camera"] = camera_keys[fi].to_rust_dict()
+            seen.append(one)
+        spec: dict[str, Any] = {
+            "width": int(width),
+            "height": int(height),
+            "frames": seen,
+            "find_movers": find_movers,
+            "estimate_depth": estimate_depth,
+            "out_dir": str(tmp / "out"),
+        }
+        if layer_masks is not None:
+            spec["layer_mask_paths"] = []
+            for fi, mask in enumerate(layer_masks):
+                mask_p = tmp / f"layers_{fi}.u8"
+                mask_p.write_bytes(np.ascontiguousarray(mask, dtype=np.uint8).tobytes())
+                spec["layer_mask_paths"].append(str(mask_p))
+        spec_p = tmp / "observe.json"
+        spec_p.write_text(json.dumps(spec), encoding="utf-8")
+        said = json.loads(_kerf_ran(_find_kerf_bin(), ["world", "observe", str(spec_p)]).stdout)
+
+        def read(paths: Any, dtype: str) -> list[Any] | None:
+            if paths is None:
+                return None
+            return [np.frombuffer(Path(p).read_bytes(), dtype=dtype).reshape((height, width)).copy() for p in paths]
+
+        masks = read(said.get("mask_paths"), "u1")
+        return (
+            [mask > 0 for mask in masks] if masks is not None else None,
+            read(said.get("depth_paths"), "<f4"),
+            str(said["depth"]),
+        )
+
+
 def _coerce_mask(mask: Any, h: int, w: int) -> np.ndarray:
     arr = np.asarray(mask)
     if arr.ndim == 3:
@@ -5640,28 +5340,6 @@ def _coerce_mask(mask: Any, h: int, w: int) -> np.ndarray:
     if m.shape != (h, w):
         m = _resample_f32_bilinear(m.astype(np.float32), h, w) >= 0.5
     return m.astype(bool)
-
-
-def _inpaint_depth_harmonic(depth: np.ndarray, valid: np.ndarray, iters: int = 40) -> np.ndarray:
-    """Fill the pixels of `depth` that `valid` leaves out, and return the rest as they came: the
-    engine's fill (`kerf world fill-depth`), in inverse depth, so that a tilted wall is carried
-    across a hole as the wall it is. `iters` is how many sweeps its correction at a hole's edge
-    takes. Nothing is computed here."""
-    if np.all(valid) or not np.any(valid):
-        return depth.copy()
-    given = np.ascontiguousarray(depth, dtype="<f4")
-    h, w = given.shape
-    with tempfile.TemporaryDirectory(prefix="kerf-depth-") as folder:
-        at = Path(folder)
-        (at / "depth.f32").write_bytes(given.tobytes())
-        (at / "valid.u8").write_bytes(np.ascontiguousarray(valid, dtype=np.uint8).tobytes())
-        _kerf_ran(
-            _find_kerf_bin(),
-            ["world", "fill-depth", "--depth", str(at / "depth.f32"), "--valid", str(at / "valid.u8")]
-            + ["--size", f"{w}x{h}", "--sweeps", str(int(iters)), "--out", str(at / "filled.f32")],
-        )
-        filled = np.frombuffer((at / "filled.f32").read_bytes(), dtype="<f4").reshape(h, w)
-    return filled.astype(np.float32)
 
 
 def _read_built(made: dict[str, Any], aw: int, ah: int) -> dict[str, Any]:
