@@ -1019,10 +1019,11 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
             "world-observe",
             "picture",
             "world-frames",
-            "world-build-sizes"
+            "world-build-sizes",
+            "world-cage"
         ])
     );
-    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\")".to_owned());
+    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\", \"world-cage\")".to_owned());
 }
 
 #[test]
@@ -2734,6 +2735,103 @@ print(json.dumps({"ok": True, "p1": p1["proposalId"], "p2_v2": p2_v2["proposalId
     );
     let res: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(res["ok"], true, "res={res}");
+}
+
+/// `kerf world cage`: a world object's vertices come out about its middle with `y` up and
+/// `z` towards the viewer, its cage's joints rest where its handles are, bound so that a
+/// vertex at rest stays where it is, and a handle moved after the start is animated from
+/// rest to there.
+#[test]
+fn kerf_world_cage_puts_an_object_and_its_handles_in_its_files_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let mid = [0.5f64, -0.25, 2.0];
+    let world = [[0.5f64, -0.25, 2.0], [1.5, 0.75, 1.0], [-0.25, 0.0, 2.5]];
+    let raw: Vec<u8> = world
+        .iter()
+        .flatten()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    std::fs::write(dir.path().join("p.f64"), raw).unwrap();
+    // A quarter turn about the axis away from the viewer, with a shift, half a second in.
+    let spec = serde_json::json!({
+        "mid_world": mid, "positions_f64_path": "p.f64",
+        "anchors_world": [[1.5, 0.75, 1.0], [0.5, -0.25, 2.0]],
+        "tracks": [{ "handle": 1, "keys": [{
+            "at": 0.5, "r": [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            "t": [0.1, 0.2, 0.3],
+        }]}],
+        "duration": 2.0, "out_dir": "out",
+    });
+    let spec_path = dir.path().join("cage.json");
+    std::fs::write(&spec_path, spec.to_string()).unwrap();
+    let (stdout, stderr, ok) = kerf_direct(&["world", "cage", spec_path.to_str().unwrap()]);
+    assert!(
+        ok,
+        "kerf world cage failed: stdout={stdout} stderr={stderr}"
+    );
+    let said: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+
+    let floats = |key: &str| -> Vec<f32> {
+        std::fs::read(said[key].as_str().unwrap())
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect()
+    };
+    assert_eq!(said["vertex_count"], 3);
+    assert_eq!(
+        floats("positions_path"),
+        [0.0, 0.0, 0.0, 1.0, -1.0, 1.0, -0.75, -0.25, -0.5]
+    );
+    assert_eq!(
+        said["anchors"],
+        serde_json::json!([[1.0, -1.0, 1.0], [0.0, 0.0, 0.0]])
+    );
+    // Bound to a joint and carried by it at rest, a vertex is where it was.
+    let bind = floats("inverse_bind_path");
+    assert_eq!(bind.len(), 2 * 16);
+    let vertex = [0.25f32, 0.5, -0.75];
+    for joint in 0..2 {
+        let m = &bind[joint * 16..joint * 16 + 16];
+        for row in 0..3 {
+            let bound: f32 = (0..3)
+                .map(|col| m[col * 4 + row] * vertex[col])
+                .sum::<f32>()
+                + m[12 + row];
+            let anchor = said["anchors"][joint][row].as_f64().unwrap() as f32;
+            assert_eq!(bound + anchor, vertex[row], "joint {joint} row {row}");
+        }
+    }
+    // Only the handle that moves is animated: from rest, to its key, held to the end.
+    let channels = said["channels"].as_array().unwrap();
+    assert_eq!(channels.len(), 1, "{said}");
+    let c = &channels[0];
+    assert_eq!(c["handle"], 1);
+    assert_eq!(c["times"], serde_json::json!([0.0, 0.5, 2.0]));
+    assert_eq!(c["translations"][0], serde_json::json!([0.0, 0.0, 0.0]));
+    assert_eq!(c["translations"][1], serde_json::json!([0.1, -0.2, -0.3]));
+    assert_eq!(c["translations"][2], c["translations"][1]);
+    let q = |key: usize, i: usize| c["rotations"][key][i].as_f64().unwrap();
+    assert!(
+        q(0, 3) == 1.0 && (0..3).all(|i| q(0, i) == 0.0),
+        "at rest: {c}"
+    );
+    // The world's turn about `z` is the file's turn the other way about its own `z`.
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    assert!(q(1, 0).abs() < 1e-12 && q(1, 1).abs() < 1e-12, "{c}");
+    assert!(
+        (q(1, 2) + half).abs() < 1e-12 && (q(1, 3) - half).abs() < 1e-12,
+        "{c}"
+    );
+
+    // A track of a handle there is no anchor for is refused.
+    let mut wrong = spec.clone();
+    wrong["tracks"][0]["handle"] = 2.into();
+    std::fs::write(&spec_path, wrong.to_string()).unwrap();
+    let (_, stderr, ok) = kerf_direct(&["world", "cage", spec_path.to_str().unwrap()]);
+    assert!(!ok && stderr.contains("2 anchors"), "{stderr}");
 }
 
 /// `kerf world build`: a disc that slides right over a flat background, with no depth

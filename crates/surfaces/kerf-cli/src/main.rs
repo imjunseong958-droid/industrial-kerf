@@ -47,8 +47,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// The version of what `kerf`'s commands take and print for a program to read: their names
 /// and flags, and the JSON they write (`check --view`, `edit`, `inspect`, `bundle`, `world
-/// track`, `world segment`, `world frames`, `world bake`, `world build`, `world observe`, `world sheet`,
-/// `index`, `picture`).
+/// track`, `world segment`, `world frames`, `world bake`, `world build`, `world cage`,
+/// `world observe`, `world sheet`, `index`, `picture`).
 ///
 /// It goes up when what is already there changes its meaning: a command or flag renamed or
 /// taken away, a field of that JSON renamed, retyped or taken away. Adding a command, a
@@ -59,7 +59,7 @@ const CLI_CONTRACT: u32 = 1;
 /// What this `kerf` has that the first of its contract did not, each by a name: a program
 /// that relies on one looks for it here, where the contract's version, which additions do
 /// not move, cannot tell it. A name is never taken back within a contract's version.
-const FEATURES: [&str; 8] = [
+const FEATURES: [&str; 9] = [
     // `--errors json`: a failure as one last line of stderr, with its code.
     "errors-json",
     // `--json` on `proposals`, `accept` and `reject`.
@@ -81,6 +81,9 @@ const FEATURES: [&str; 8] = [
     // `kerf world build` reading frames, depths (`depth_size`) and masks (`mask_sizes`) at
     // their own sizes and fitting them to the first frame's.
     "world-build-sizes",
+    // `kerf world cage <spec>`: a world object's vertices in its `.glb`'s frame, its cage's
+    // joints and bind matrices, and the keys its handles move by.
+    "world-cage",
 ];
 
 /// What `kerf contract` prints.

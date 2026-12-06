@@ -33,6 +33,7 @@ pub mod transcription;
 pub mod unheard;
 pub mod world_atlas;
 pub mod world_build;
+pub mod world_cage;
 pub mod world_depth;
 pub mod world_frames;
 pub mod world_observe;

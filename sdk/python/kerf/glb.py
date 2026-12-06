@@ -958,6 +958,7 @@ class Scene3D:
         joints: Sequence[tuple[int, int, int, int]],
         weights: Sequence[tuple[float, float, float, float]],
         joint_anchors: Sequence[Vec3],
+        inverse_bind_matrices: Sequence[Sequence[float]] | None = None,
         joint_names: Sequence[str] | None = None,
         normals: Sequence[Vec3] | None = None,
         uvs: Sequence[tuple[float, float]] | None = None,
@@ -973,6 +974,9 @@ class Scene3D:
         Each joint `k` rests at `joint_anchors[k]` with exact `inverseBindMatrices[k] = T(-anchor_k)`
         so at rest (`animation=None` or identity joint deltas) every vertex stays bit-identically at
         `positions[v]`. Returns `(mesh_node_idx, joint_node_indices)`.
+
+        `inverse_bind_matrices`, where given, are those matrices already worked out: one
+        column-major row of 16 for each joint.
 
         The arrays may be nested sequences or NumPy arrays. `joint_extras[k]` becomes joint node
         `k`'s glTF `extras`, `extras` the mesh node's.
@@ -1009,6 +1013,10 @@ class Scene3D:
                         raise ValueError(
                             f"skinned_mesh vertex {vi} joint index {ji} out of range [0, {n_joints - 1}]"
                         )
+        if inverse_bind_matrices is not None and len(inverse_bind_matrices) != n_joints:
+            raise ValueError(
+                f"inverse_bind_matrices length {len(inverse_bind_matrices)} != joint_anchors length {n_joints}"
+            )
         if joint_names is not None and len(joint_names) != n_joints:
             raise ValueError(f"joint_names length {len(joint_names)} != joint_anchors length {n_joints}")
         if joint_extras is not None and len(joint_extras) != n_joints:
@@ -1042,6 +1050,9 @@ class Scene3D:
                 name=jname, pos=(ax, ay, az), extras=joint_extras[k] if joint_extras is not None else None
             )
             joint_nodes.append(jn)
+            if inverse_bind_matrices is not None:
+                inv_bind_mats.append([float(v) for v in inverse_bind_matrices[k]])
+                continue
             # Column-major T(-anchor) so `T(anchor) * T(-anchor) = I` at bind pose.
             inv_bind_mats.append(
                 [

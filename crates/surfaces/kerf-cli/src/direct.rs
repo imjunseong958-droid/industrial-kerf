@@ -201,6 +201,11 @@ pub(crate) enum WorldAction {
         /// Path to a `WorldObserveSpec` JSON file; the paths in it are from its folder.
         spec: PathBuf,
     },
+    /// Work out what a world object's `.glb` holds in numbers: its vertices in the file's frame, where its cage's joints rest, the matrices that bind its skin to them, and the keys its handles move by. Reads a `WorldCageSpec` and answers a `WorldCageReport`, both JSON.
+    Cage {
+        /// Path to a `WorldCageSpec` JSON file; the paths in it are from its folder.
+        spec: PathBuf,
+    },
     /// Fill the holes of a depth map from what is around them, in inverse depth: a tilted wall is carried across a hole as the wall it is.
     FillDepth {
         /// The depth map: `width*height` little-endian 32-bit floats, a row after a row.
@@ -1192,6 +1197,22 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
             let report =
                 kerf_engine::analysis::world_observe::run_world_observe_spec(&parsed, &base)
                     .map_err(|e| anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string(&report)?);
+            Ok(())
+        }
+        WorldAction::Cage { spec } => {
+            let raw = std::fs::read_to_string(spec)
+                .map_err(|e| anyhow!("reading {}: {e}", spec.display()))?;
+            let abs = std::path::absolute(spec).unwrap_or_else(|_| spec.clone());
+            let base = abs
+                .parent()
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+            let parsed: kerf_engine::analysis::world_cage::WorldCageSpec =
+                serde_json::from_str(&raw).map_err(|e| {
+                    crate::coded("USAGE", format!("parsing WorldCageSpec JSON: {e}"))
+                })?;
+            let report = kerf_engine::analysis::world_cage::run_world_cage_spec(&parsed, &base)
+                .map_err(|e| anyhow!("{e}"))?;
             println!("{}", serde_json::to_string(&report)?);
             Ok(())
         }

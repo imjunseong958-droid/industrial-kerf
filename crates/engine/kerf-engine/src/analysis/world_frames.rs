@@ -470,7 +470,7 @@ fn about(k: &Mat3, k2: &Mat3, a: f64, b: f64) -> Mat3 {
 }
 
 /// Shepperd's rotation matrix to unit quaternion `(x, y, z, w)`.
-fn quaternion_of(r: &Mat3) -> [f64; 4] {
+pub(crate) fn quaternion_of(r: &Mat3) -> [f64; 4] {
     let trace = r[0][0] + r[1][1] + r[2][2];
     let root = |under: f64| (if under > 1e-18 { under } else { 1e-18 }).sqrt() * 2.0;
     let q = if trace > 0.0 {
