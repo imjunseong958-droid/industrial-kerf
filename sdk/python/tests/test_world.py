@@ -1495,9 +1495,20 @@ def _rmse(filled, truth, hole) -> float:
 
 @NEEDS_NUMPY
 class DepthFill(WorldCase):
-    def setUp(self) -> None:
-        super().setUp()
-        self.need_kerf()
+    def fill(self, depth, valid, iters: int = 40):
+        """`depth` with what `valid` leaves out filled, by `kerf world fill-depth`."""
+        (self.tmp / "depth.f32").write_bytes(np.ascontiguousarray(depth, dtype="<f4").tobytes())
+        (self.tmp / "valid.u8").write_bytes(np.ascontiguousarray(valid, dtype=np.uint8).tobytes())
+        height, width = depth.shape
+        subprocess.run(
+            [
+                self.need_kerf(), "world", "fill-depth", "--depth", str(self.tmp / "depth.f32"),
+                "--valid", str(self.tmp / "valid.u8"), "--size", f"{width}x{height}",
+                "--sweeps", str(iters), "--out", str(self.tmp / "filled.f32"),
+            ],
+            check=True,
+        )
+        return np.frombuffer((self.tmp / "filled.f32").read_bytes(), dtype="<f4").reshape(depth.shape)
 
     def test_a_tilted_plane_is_carried_across_a_hole_wherever_the_hole_lies(self):
         """Inverse depth is affine on a plane, and the fill gives the plane back to the last digits
@@ -1506,7 +1517,7 @@ class DepthFill(WorldCase):
         x, y, xs, ys = _view(108, 192)
         plane = 1.0 / (0.62 + 0.21 * x - 0.13 * y)
         for name, hole in _holes(xs, ys).items():
-            filled = kw._inpaint_depth_harmonic(plane.astype(np.float32), ~hole)
+            filled = self.fill(plane.astype(np.float32), ~hole)
             self.assertLess(float(np.abs(filled[hole] - plane[hole]).max()), 1e-6, name)
 
     def test_a_curved_wall_is_carried_on_curved(self):
@@ -1518,7 +1529,7 @@ class DepthFill(WorldCase):
         sphere = (3.2 - np.sqrt(3.2 * 3.2 - q * (3.2 * 3.2 - 2.6 * 2.6))) / q
         holes = _holes(xs, ys)
         for name, most in (("inside", 5e-5), ("edge", 1e-4), ("corner", 4e-4)):
-            filled = kw._inpaint_depth_harmonic(sphere.astype(np.float32), ~holes[name])
+            filled = self.fill(sphere.astype(np.float32), ~holes[name])
             self.assertLess(_rmse(filled, sphere, holes[name]), most, name)
 
     def test_a_noisy_flat_wall_is_not_bent(self):
@@ -1528,7 +1539,7 @@ class DepthFill(WorldCase):
         plane = 1.0 / (0.62 + 0.21 * x - 0.13 * y)
         noisy = plane * (1.0 + 0.02 * np.random.default_rng(11).standard_normal(plane.shape))
         hole = ~(((xs - 96) / 48.0) ** 2 + ((ys - 54) / 36.0) ** 2 < 1.0)
-        filled = kw._inpaint_depth_harmonic(noisy.astype(np.float32), ~hole)
+        filled = self.fill(noisy.astype(np.float32), ~hole)
         self.assertLess(_rmse(filled, plane, hole), 8e-3)
 
     def test_valid_pixels_come_back_as_they_went_in_and_the_fill_stays_in_range(self):
@@ -1555,7 +1566,7 @@ class DepthFill(WorldCase):
                 valid = np.zeros((height, width), dtype=bool)
                 for _ in range(int(rng.integers(1, 4))):
                     valid[int(rng.integers(0, height)), int(rng.integers(0, width))] = True
-            filled = kw._inpaint_depth_harmonic(depth, valid, iters=int(rng.choice([0, 12, 40])))
+            filled = self.fill(depth, valid, iters=int(rng.choice([0, 12, 40])))
             said = f"case {case}: {height}x{width}, {int(valid.sum())} valid"
             self.assertEqual(filled.shape, depth.shape, said)
             self.assertTrue(np.array_equal(filled[valid], depth[valid]), said)
@@ -1570,12 +1581,11 @@ class DepthFill(WorldCase):
         whole picture takes its depth."""
         depth = np.linspace(1.0, 2.0, 35, dtype=np.float32).reshape(5, 7)
         for valid in (np.ones((5, 7), dtype=bool), np.zeros((5, 7), dtype=bool)):
-            filled = kw._inpaint_depth_harmonic(depth, valid)
+            filled = self.fill(depth, valid)
             self.assertTrue(np.array_equal(filled, depth))
-            self.assertIsNot(filled, depth)
         one = np.zeros((5, 7), dtype=bool)
         one[3, 2] = True
-        filled = kw._inpaint_depth_harmonic(depth, one)
+        filled = self.fill(depth, one)
         self.assertTrue(np.allclose(filled, depth[3, 2], rtol=1e-6, atol=0.0))
 
 
@@ -1699,6 +1709,28 @@ class MotionLayers(WorldCase):
         self.assertEqual((len(frames), len(masks)), (6, 6))
         overlaps = [_overlap(mask, _red(frame)) for frame, mask in zip(frames, masks)]
         self.assertGreater(min(overlaps), 0.8, overlaps)
+
+    def test_a_camera_the_tracker_cannot_give_is_said_and_the_world_has_none(self):
+        """Asked to track a camera the engine's tracker fails on, `from_video` warns of it and
+        hands on no camera: the world is built as from one that stands still."""
+        self.need_ffmpeg()
+        self.need_kerf()
+        if kw.Image is None:
+            self.skipTest("Pillow is not installed: the frames of a video cannot be read")
+        video, _ = _crossing_video(self.tmp, pan=0.0)
+        ran = kw._kerf_ran
+
+        def no_tracker(kerf_bin, args, *more, **named):
+            if list(args[:2]) == ["world", "track"]:
+                raise kerf.KerfError("kerf: the tracker is out", message="the tracker is out")
+            return ran(kerf_bin, args, *more, **named)
+
+        with mock.patch.object(kw, "_kerf_ran", side_effect=no_tracker), mock.patch.object(
+            World, "from_frames", return_value=None
+        ) as built, self.assertWarnsRegex(UserWarning, "gave no camera.*tracker is out.*stands still"):
+            World.from_video(video, max_frames=6, track_camera=True)
+        self.assertIsNone(built.call_args.kwargs["camera_keys"])
+        self.assertEqual(len(built.call_args.kwargs["masks"]), 6)
 
     def test_from_video_falls_back_on_the_median_of_the_frames(self):
         """Where the engine gives no motion layers, what moves is what is far from the median of

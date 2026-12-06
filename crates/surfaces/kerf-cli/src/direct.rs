@@ -196,6 +196,11 @@ pub(crate) enum WorldAction {
         /// Path to a `WorldBuildSpec` JSON file; the paths in it are from its folder.
         spec: PathBuf,
     },
+    /// Say what a video's frames show before a world is built from them: what moves in front of the background, and how far things are. Reads a `WorldObserveSpec` and answers a `WorldObserveReport`, both JSON.
+    Observe {
+        /// Path to a `WorldObserveSpec` JSON file; the paths in it are from its folder.
+        spec: PathBuf,
+    },
     /// Fill the holes of a depth map from what is around them, in inverse depth: a tilted wall is carried across a hole as the wall it is.
     FillDepth {
         /// The depth map: `width*height` little-endian 32-bit floats, a row after a row.
@@ -1129,6 +1134,23 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
                 })?;
             let report = kerf_engine::analysis::world_build::run_world_build_spec(&parsed, &base)
                 .map_err(|e| anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string(&report)?);
+            Ok(())
+        }
+        WorldAction::Observe { spec } => {
+            let raw = std::fs::read_to_string(spec)
+                .map_err(|e| anyhow!("reading {}: {e}", spec.display()))?;
+            let abs = std::path::absolute(spec).unwrap_or_else(|_| spec.clone());
+            let base = abs
+                .parent()
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+            let parsed: kerf_engine::analysis::world_observe::WorldObserveSpec =
+                serde_json::from_str(&raw).map_err(|e| {
+                    crate::coded("USAGE", format!("parsing WorldObserveSpec JSON: {e}"))
+                })?;
+            let report =
+                kerf_engine::analysis::world_observe::run_world_observe_spec(&parsed, &base)
+                    .map_err(|e| anyhow!("{e}"))?;
             println!("{}", serde_json::to_string(&report)?);
             Ok(())
         }

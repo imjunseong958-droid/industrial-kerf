@@ -1011,9 +1011,15 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
     // What the package relies on of this contract's additions, this `kerf` has.
     assert_eq!(
         said["features"],
-        serde_json::json!(["errors-json", "proposals-json", "index", "world-build"])
+        serde_json::json!([
+            "errors-json",
+            "proposals-json",
+            "index",
+            "world-build",
+            "world-observe"
+        ])
     );
-    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\")".to_owned());
+    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\")".to_owned());
 }
 
 #[test]
@@ -2836,6 +2842,181 @@ fn kerf_world_build_makes_a_shell_and_a_moving_layer_in_front_of_it() {
         let (_, stderr, ok) = kerf_direct(&["world", "build", spec_path.to_str().unwrap()]);
         assert!(!ok && !stderr.contains("panicked"), "{key}: {stderr}");
     }
+}
+
+/// `kerf world observe`: under a camera that stands still, a disc that crosses a wall is what
+/// moves, in the frames that show it there; asked for depth with nothing to measure it by,
+/// it guesses one that puts the disc in front of the wall.
+#[test]
+fn kerf_world_observe_finds_what_moves_and_guesses_it_nearer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (64usize, 48usize);
+    let on = |frame: usize, x: usize, y: usize| {
+        (x as f64 - (12.0 + 10.0 * frame as f64)).powi(2) + (y as f64 - 24.0).powi(2) < 49.0
+    };
+    let mut frames = Vec::new();
+    for frame in 0..5 {
+        let mut rgb = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let colour = if on(frame, x, y) {
+                    [220, 40, 30]
+                } else {
+                    [30, 60, 160]
+                };
+                rgb[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&colour);
+            }
+        }
+        std::fs::write(dir.path().join(format!("f{frame}.rgb")), rgb).unwrap();
+        frames.push(serde_json::json!({ "rgb_path": format!("f{frame}.rgb") }));
+    }
+    let spec = serde_json::json!({
+        "width": w, "height": h, "frames": frames,
+        "find_movers": true, "estimate_depth": true, "out_dir": "out",
+    });
+    let spec_path = dir.path().join("observe.json");
+    std::fs::write(&spec_path, spec.to_string()).unwrap();
+    let (stdout, stderr, ok) = kerf_direct(&["world", "observe", spec_path.to_str().unwrap()]);
+    assert!(
+        ok,
+        "kerf world observe failed: stdout={stdout} stderr={stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(report["depth"], "guessed", "{report}");
+    for frame in 0..5 {
+        let mask = std::fs::read(report["mask_paths"][frame].as_str().unwrap()).unwrap();
+        let wrong = (0..w * h)
+            .filter(|p| (mask[*p] != 0) != on(frame, p % w, p / w))
+            .count();
+        assert_eq!(wrong, 0, "frame {frame}: the mask is the disc");
+        let depth: Vec<f32> = std::fs::read(report["depth_paths"][frame].as_str().unwrap())
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        let mean = |disc: bool| {
+            let of: Vec<f32> = (0..w * h)
+                .filter(|p| on(frame, p % w, p / w) == disc)
+                .map(|p| depth[p])
+                .collect();
+            of.iter().sum::<f32>() / of.len() as f32
+        };
+        assert!(
+            mean(true) < mean(false) - 0.5,
+            "frame {frame}: {} {}",
+            mean(true),
+            mean(false)
+        );
+    }
+
+    // Asked for nothing, it says nothing moves and gives no depth.
+    let mut idle = spec.clone();
+    idle["find_movers"] = false.into();
+    idle["estimate_depth"] = false.into();
+    std::fs::write(&spec_path, idle.to_string()).unwrap();
+    let (stdout, _, ok) = kerf_direct(&["world", "observe", spec_path.to_str().unwrap()]);
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert!(
+        ok && report["depth"] == "none" && report.get("mask_paths").is_none(),
+        "{report}"
+    );
+}
+
+/// `kerf world observe` under a camera that travels: a wall with detail all over, at the
+/// resting distance, slides across the picture as the camera moves sideways, and its depth
+/// is measured from the frames. With a patch that goes its own way across the wall no depth
+/// is given, and that is said. Cameras for some of the frames only are refused.
+#[test]
+fn kerf_world_observe_measures_depth_where_the_camera_travels_and_nothing_else_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (96usize, 54usize);
+    // A wall of soft waves of grey, by where on the wall they are.
+    let wall = |x: i64, y: i64| -> u8 {
+        let (x, y) = (x as f64, y as f64);
+        (128.0 + 60.0 * (x * 0.35 + y * 0.21).sin() + 50.0 * (x * 0.11 - y * 0.4 + 1.0).sin()) as u8
+    };
+    let write = |mover: bool| -> serde_json::Value {
+        let mut frames = Vec::new();
+        for frame in 0..5usize {
+            // A camera `x` frame widths to the right sees a wall at the resting distance
+            // slid `x` widths to the left.
+            let slid = 2 * frame as i64;
+            let mut rgb = vec![0u8; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let patch = mover
+                        && (x as i64 - 10 - 14 * frame as i64).abs() < 8
+                        && (y as i64 - 27).abs() < 8;
+                    let colour = if patch {
+                        [230, 30, 30]
+                    } else {
+                        [wall(x as i64 + slid, y as i64); 3]
+                    };
+                    rgb[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&colour);
+                }
+            }
+            std::fs::write(dir.path().join(format!("t{frame}.rgb")), rgb).unwrap();
+            frames.push(serde_json::json!({
+                "rgb_path": format!("t{frame}.rgb"),
+                "camera": { "x": slid as f64 / w as f64 },
+            }));
+        }
+        serde_json::json!({
+            "width": w, "height": h, "frames": frames,
+            "find_movers": true, "estimate_depth": true, "out_dir": "out",
+        })
+    };
+    let spec_path = dir.path().join("observe.json");
+    let observe = |spec: &serde_json::Value| {
+        std::fs::write(&spec_path, spec.to_string()).unwrap();
+        kerf_direct(&["world", "observe", spec_path.to_str().unwrap()])
+    };
+
+    let still = write(false);
+    let (stdout, stderr, ok) = observe(&still);
+    assert!(
+        ok,
+        "kerf world observe failed: stdout={stdout} stderr={stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(report["depth"], "measured", "{report}");
+    assert!(
+        report.get("mask_paths").is_none(),
+        "nothing moves: {report}"
+    );
+    let resting = 0.5 / 20f64.to_radians().tan();
+    let mut depth: Vec<f32> = std::fs::read(report["depth_paths"][2].as_str().unwrap())
+        .unwrap()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    depth.sort_by(f32::total_cmp);
+    let middle = f64::from(depth[depth.len() / 2]);
+    assert!(
+        (middle / resting - 1.0).abs() < 0.1,
+        "{middle} for a wall {resting} away"
+    );
+
+    let (stdout, stderr, ok) = observe(&write(true));
+    assert!(
+        ok,
+        "kerf world observe failed: stdout={stdout} stderr={stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(report["depth"], "flat_under_motion", "{report}");
+    assert!(report.get("depth_paths").is_none(), "{report}");
+
+    let mut some = still.clone();
+    some["frames"][3].as_object_mut().unwrap().remove("camera");
+    let (_, stderr, ok) = observe(&some);
+    assert!(
+        !ok && stderr.contains("camera") && !stderr.contains("panicked"),
+        "{stderr}"
+    );
 }
 
 /// `kerf world fill-depth` given a size no map has, or files that are not of the size

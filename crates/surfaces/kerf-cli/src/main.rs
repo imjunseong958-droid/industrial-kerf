@@ -47,7 +47,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// The version of what `kerf`'s commands take and print for a program to read: their names
 /// and flags, and the JSON they write (`check --view`, `edit`, `inspect`, `bundle`, `world
-/// track`, `world segment`, `world bake`, `world build`, `world sheet`).
+/// track`, `world segment`, `world bake`, `world build`, `world observe`, `world sheet`).
 ///
 /// It goes up when what is already there changes its meaning: a command or flag renamed or
 /// taken away, a field of that JSON renamed, retyped or taken away. Adding a command, a
@@ -58,7 +58,7 @@ const CLI_CONTRACT: u32 = 1;
 /// What this `kerf` has that the first of its contract did not, each by a name: a program
 /// that relies on one looks for it here, where the contract's version, which additions do
 /// not move, cannot tell it. A name is never taken back within a contract's version.
-const FEATURES: [&str; 4] = [
+const FEATURES: [&str; 5] = [
     // `--errors json`: a failure as one last line of stderr, with its code.
     "errors-json",
     // `--json` on `proposals`, `accept` and `reject`.
@@ -68,6 +68,8 @@ const FEATURES: [&str; 4] = [
     // `kerf world build <spec>` and `kerf world fill-depth`: a world's meshes, tracks and
     // filled depths made by the engine.
     "world-build",
+    // `kerf world observe <spec>`: what moves in a video's frames and how far things are.
+    "world-observe",
 ];
 
 /// What `kerf contract` prints.
