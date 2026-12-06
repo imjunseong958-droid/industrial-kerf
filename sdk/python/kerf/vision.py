@@ -4,8 +4,7 @@ Provides fast pure-CPU (`numpy` + `PIL`) vision primitives so frontier VLMs can:
 1. Mold any real video frame or masked subject into a **1:1 pixel-faithful 2.5D/3D `.glb` mesh**
    in <40ms via exact $O(N)$ separable Felzenszwalb-Huttenlocher Euclidean Distance Transform
    ellipsoidal inflation ($z = h \\sqrt{d / d_{\\max}}$) or an external depth map.
-2. Detect musical beats/onsets and hard video cuts/white flashes directly via `ffmpeg` + FFT
-   spectral flux.
+2. Read a video's beats, onsets, cuts and white flashes from the engine (`kerf index`).
 3. Extract clean DriveBlox instance reference crops for `InstanceMemoryBank` registration.
 """
 
@@ -13,7 +12,7 @@ from __future__ import annotations
 
 import json
 import math
-import subprocess
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +27,7 @@ except ImportError:  # pragma: no cover
     Image = None  # type: ignore[assignment]
 
 from .glb import Material, Scene3D, _encode_png_rgb
+from .project import _find_kerf_bin, _kerf_ran
 
 
 def _require_vision_deps() -> None:
@@ -519,156 +519,50 @@ def extract_instance_crop(
 def analyze_video_beats_and_cuts(
     video_path: str | Path,
     *,
-    cut_threshold: float = 28.0,
+    cut_threshold: float | None = None,
     flash_luma: float = 228.0,
 ) -> dict[str, Any]:
-    """Analyze a video's audio onsets/BPM and hard cuts/white flashes via `ffmpeg` + `numpy`."""
-    _require_vision_deps()
+    """A video's cuts, white flashes, onsets, beats and tempo, as the engine reads them
+    (`kerf index`): nothing is computed here, and no `numpy` is needed.
+
+    `flash_luma` is the mean grey, of 255, a frame is a flash at or above. The engine finds
+    cuts by its own scene detection, so `cut_threshold` is no longer read.
+
+    Times are in seconds. Beside what this always gave (`bpm`, `onsets_s`, `cuts_s`,
+    `flashes_s`), the engine's beat grid and drum hits are there: `beats_s`, `kicks_s`,
+    `snares_s`, the pauses in the sound as `pauses_s`, and `tempo_confidence` (0 to 1; 0
+    with no steady tempo, when `bpm` is 0 too).
+    """
     vp = Path(video_path).resolve()
     if not vp.is_file():
         raise FileNotFoundError(f"video not found: {vp}")
-
-    # 1. Probe basic metadata via ffprobe
-    probe = subprocess.run(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-print_format",
-            "json",
-            "-show_streams",
-            "-show_format",
-            str(vp),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    info = json.loads(probe.stdout)
-    duration = float(info.get("format", {}).get("duration", 0.0) or 0.0)
-    fps = 30.0
-    got_video_fps = False
-    has_audio = False
-    for st in info.get("streams", []):
-        ctype = st.get("codec_type")
-        if ctype == "video" and not got_video_fps:
-            # Skip embedded album art / attached_pic streams so primary video fps is kept.
-            if int((st.get("disposition") or {}).get("attached_pic", 0)):
-                continue
-            for rate_key in ("avg_frame_rate", "r_frame_rate"):
-                num_s, _, den_s = str(st.get(rate_key, "0/1")).partition("/")
-                try:
-                    num_f = float(num_s)
-                    den_f = float(den_s) if den_s else 1.0
-                except ValueError:
-                    continue
-                if den_f > 0.0 and num_f > 0.0:
-                    fps = num_f / den_f
-                    got_video_fps = True
-                    break
-        elif ctype == "audio":
-            has_audio = True
-
-    # 2. Extract tiny 64x36 grayscale strip for blazing-fast cut & white-flash detection
-    vw, vh = 64, 36
-    vid_proc = subprocess.run(
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-i",
-            str(vp),
-            "-vf",
-            f"scale={vw}:{vh}",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "gray",
-            "-",
-        ],
-        capture_output=True,
-        check=True,
-    )
-    raw_v = np.frombuffer(vid_proc.stdout, dtype=np.uint8)
-    n_frames = len(raw_v) // (vw * vh)
-    frames = raw_v[: n_frames * vw * vh].reshape(n_frames, vh, vw).astype(np.float32)
-    cuts_sec: list[float] = []
-    flashes_sec: list[float] = []
-    if n_frames >= 1:
-        means = np.mean(frames, axis=(1, 2))
-        for fi in range(n_frames):
-            if means[fi] >= flash_luma:
-                flashes_sec.append(round(fi / fps, 3))
-    if n_frames > 1:
-        diffs = np.mean(np.abs(frames[1:] - frames[:-1]), axis=(1, 2))
-        for fi, d in enumerate(diffs, start=1):
-            if d >= cut_threshold:
-                cuts_sec.append(round(fi / fps, 3))
-
-    # 3. Audio spectral-flux onset & tempo estimation (16kHz mono float32 PCM)
-    onsets_sec: list[float] = []
-    bpm = 0.0
-    if has_audio:
-        sr = 16000
-        aud_proc = subprocess.run(
-            [
-                "ffmpeg",
-                "-v",
-                "error",
-                "-i",
-                str(vp),
-                "-vn",
-                "-ac",
-                "1",
-                "-ar",
-                str(sr),
-                "-f",
-                "f32le",
-                "-",
-            ],
-            capture_output=True,
-            check=True,
+    if cut_threshold is not None:
+        warnings.warn(
+            "`cut_threshold` is no longer read: the engine finds cuts by its own scene detection",
+            DeprecationWarning,
+            stacklevel=2,
         )
-        pcm = np.frombuffer(aud_proc.stdout, dtype=np.float32)
-        hop = 256
-        win = 512
-        n_hops = max(0, (len(pcm) - win) // hop)
-        if n_hops > 4:
-            hann = np.hanning(win).astype(np.float32)
-            # Zero-copy strided STFT view avoiding dense `(n_hops, 512)` index allocation.
-            frames_win = np.lib.stride_tricks.sliding_window_view(pcm, win)[::hop][:n_hops]
-            spec = np.abs(np.fft.rfft(frames_win * hann[None, :], axis=1))
-            flux = np.maximum(spec[1:] - spec[:-1], 0.0).sum(axis=1)
-            med = float(np.median(flux))
-            std = float(np.std(flux))
-            if std > 1e-6:
-                thr = med + 1.35 * std
-                min_gap = max(1, int(round(0.18 * sr / hop)))
-                last_p = -min_gap
-                for i in range(1, len(flux) - 1):
-                    if flux[i] > thr and flux[i] >= flux[i - 1] and flux[i] >= flux[i + 1]:
-                        if i - last_p >= min_gap:
-                            onsets_sec.append(round((i + 1) * hop / sr, 3))
-                            last_p = i
-                # Autocorrelation tempo estimate in [70, 200] BPM (skip silent/flat signals).
-                f_zero = flux - flux.mean()
-                ac = np.correlate(f_zero, f_zero, mode="full")[len(f_zero) - 1 :]
-                lo_lag = max(1, int(round((60.0 / 200.0) * sr / hop)))
-                hi_lag = min(len(ac) - 1, int(round((60.0 / 70.0) * sr / hop)))
-                if hi_lag > lo_lag:
-                    win_ac = ac[lo_lag : hi_lag + 1]
-                    rel_idx = int(np.argmax(win_ac))
-                    if float(win_ac[rel_idx]) > 1e-9:
-                        best_lag = lo_lag + rel_idx
-                        bpm = round(60.0 / (best_lag * hop / sr), 1)
+    ran = _kerf_ran(_find_kerf_bin(), ["index", str(vp), f"--flash-luma={float(flash_luma)!r}"])
+    said = json.loads(ran.stdout)
+    duration = float(said.get("duration") or 0.0)
+    fps = float(said.get("rate") or 0.0)
+    tempo = said.get("tempo") or {}
+
+    def seconds(times: Any) -> list[float]:
+        return [round(float(t), 3) for t in times or []]
 
     return {
         "video": str(vp),
         "duration_s": round(duration, 3),
         "fps": round(fps, 3),
-        "frames": n_frames,
-        "bpm": bpm,
-        "onsets_s": onsets_sec,
-        "cuts_s": cuts_sec,
-        "flashes_s": flashes_sec,
+        "frames": int(round(duration * fps)),
+        "bpm": round(float(tempo.get("bpm") or 0.0), 1),
+        "tempo_confidence": round(float(tempo.get("confidence") or 0.0), 3),
+        "onsets_s": seconds(said.get("onsets")),
+        "beats_s": seconds(said.get("beats")),
+        "kicks_s": seconds(said.get("kicks")),
+        "snares_s": seconds(said.get("snares")),
+        "cuts_s": seconds(said.get("cuts")),
+        "flashes_s": seconds(said.get("flashes")),
+        "pauses_s": [[round(float(a), 3), round(float(b), 3)] for a, b in said.get("pauses") or []],
     }

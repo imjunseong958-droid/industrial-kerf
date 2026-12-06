@@ -178,6 +178,13 @@ impl DerivativeCache {
         }
     }
 
+    /// A cache kept in `root` itself, for what is derived with no project to keep it in.
+    pub fn at(root: impl AsRef<Path>) -> Self {
+        Self {
+            root: root.as_ref().to_owned(),
+        }
+    }
+
     /// Build an entry keyed by a source's current identity and normalized options.
     pub fn source_entry(&self, source: &Path, kind: &str, options: &Value) -> Result<CacheEntry> {
         let identity = SourceIdentity::from_path(source)?;

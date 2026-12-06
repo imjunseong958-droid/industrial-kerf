@@ -1011,9 +1011,9 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
     // What the package relies on of this contract's additions, this `kerf` has.
     assert_eq!(
         said["features"],
-        serde_json::json!(["errors-json", "proposals-json"])
+        serde_json::json!(["errors-json", "proposals-json", "index"])
     );
-    says("REQUIRES = (\"errors-json\", \"proposals-json\")".to_owned());
+    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\")".to_owned());
 }
 
 #[test]
@@ -1486,6 +1486,35 @@ fn direct_export_and_missing_glyph_check_work_without_kerfd() {
     let loud_json: serde_json::Value =
         serde_json::from_str(stdout.trim()).expect("valid loudness JSON");
     assert!(loud_json["integrated"].is_number(), "{loud_json}");
+
+    // `kerf index` reads a media file with no project: a tone with no picture has its length,
+    // no cuts, and no flashes to look for; a file that is not there is said by its code.
+    let (stdout, stderr, ok) = kerf_direct_in(
+        Some(direct_dir.path()),
+        &[
+            "--dir",
+            ".",
+            "index",
+            "media/tone.wav",
+            "--flash-luma",
+            "200",
+        ],
+    );
+    assert!(ok, "`kerf index` failed: stderr={stderr}");
+    let index: serde_json::Value = serde_json::from_str(stdout.trim()).expect("one line of JSON");
+    assert_eq!(index["duration"], 0.5, "{index}");
+    assert_eq!(index["cuts"], serde_json::json!([]), "{index}");
+    assert_eq!(index["flashes"], serde_json::json!([]), "{index}");
+    assert_eq!(index["rate"], serde_json::Value::Null, "{index}");
+    for list in ["pauses", "peaks", "onsets", "beats", "kicks", "snares"] {
+        assert!(index[list].is_array(), "{list}: {index}");
+    }
+    let (_, stderr, ok) = kerf_direct_in(
+        Some(direct_dir.path()),
+        &["--errors", "json", "index", "media/none.wav"],
+    );
+    assert!(!ok);
+    assert!(stderr.contains("\"code\":\"MEDIA_NOT_FOUND\""), "{stderr}");
 
     // `kerf render --no-cache --no-sound` and `kerf cache clean`.
     let out_mp4 = direct_dir.path().join("out/no_cache.mp4");

@@ -24,7 +24,8 @@ pub use analysis::transcription::{
 pub use analysis::unheard::{unheard_speech, Unheard};
 pub use error::{EngineError, Result};
 pub use media::index::{
-    cached_media_index, cached_media_sound, media_index, small_grey_frames, MediaIndex, Peak, Tempo,
+    bright_frames, cached_media_index, cached_media_sound, media_index, small_grey_frames,
+    MediaIndex, Peak, Tempo,
 };
 pub use media::probe::{
     cached_exact_frames, cached_filmstrip, cached_waveform, cached_waveform_range,

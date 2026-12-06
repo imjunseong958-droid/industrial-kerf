@@ -58,11 +58,13 @@ const CLI_CONTRACT: u32 = 1;
 /// What this `kerf` has that the first of its contract did not, each by a name: a program
 /// that relies on one looks for it here, where the contract's version, which additions do
 /// not move, cannot tell it. A name is never taken back within a contract's version.
-const FEATURES: [&str; 2] = [
+const FEATURES: [&str; 3] = [
     // `--errors json`: a failure as one last line of stderr, with its code.
     "errors-json",
     // `--json` on `proposals`, `accept` and `reject`.
     "proposals-json",
+    // `kerf index <media>`: a media file's cuts, sound and beats, as JSON.
+    "index",
 ];
 
 /// What `kerf contract` prints.
@@ -293,6 +295,14 @@ enum Command {
         /// Sequence id to measure; the first sequence when omitted.
         #[arg(long)]
         sequence: Option<String>,
+    },
+    /// Read a media file, as one line of JSON: where its picture cuts, where its sound pauses, its loudest moments, the onsets of its sound, its tempo and beats, and with `--flash-luma` the frames that are bright all over. No project or daemon needed.
+    Index {
+        /// The media file.
+        media: PathBuf,
+        /// Also list the frames whose mean grey, of 255, is this or more.
+        #[arg(long, value_name = "0-255")]
+        flash_luma: Option<f64>,
     },
     /// Run broadcast Picture QC (gamut, luma levels, flashing, black frames) without starting kerfd.
     Qc {
@@ -573,6 +583,9 @@ fn run() -> Result<()> {
                 sequence.as_deref(),
                 requested.as_deref(),
             );
+        }
+        Some(Command::Index { media, flash_luma }) => {
+            return direct::run_index(media, *flash_luma, requested.as_deref());
         }
         Some(Command::Qc { project, sequence }) => {
             return direct::run_qc(
