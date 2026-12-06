@@ -57,15 +57,16 @@ def _asked_of_the_engine(
     **asked: Any,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """What `kerf picture` makes of `rgb` for one `op`: its report, and each file of `outs`
-    (a spec key to the file's name and NumPy dtype) read back. `planes` are grey pictures
-    passed beside it, a spec key to a 2D array of bytes or `float32`."""
-    if rgb.ndim != 3 or rgb.shape[2] != 3:
-        raise ValueError(f"a frame is grey or has three colours or more, got shape {rgb.shape}")
-    h, w, _ = rgb.shape
+    (a spec key to the file's name and NumPy dtype) read back. `planes` are pictures passed
+    beside it or, with no `rgb`, in its place: a spec key to an array of bytes or `float32`."""
     with tempfile.TemporaryDirectory(prefix="kerf_picture_") as td:
         tmp = Path(td)
-        np.ascontiguousarray(rgb, dtype=np.uint8).tofile(tmp / "rgb.u8")
-        spec: dict[str, Any] = {"op": op, "rgb_path": "rgb.u8", "width": w, "height": h, **asked}
+        spec: dict[str, Any] = {"op": op, **asked}
+        if rgb is not None:
+            if rgb.ndim != 3 or rgb.shape[2] != 3:
+                raise ValueError(f"a frame is grey or has three colours or more, got shape {rgb.shape}")
+            np.ascontiguousarray(rgb, dtype=np.uint8).tofile(tmp / "rgb.u8")
+            spec.update(rgb_path="rgb.u8", width=rgb.shape[1], height=rgb.shape[0])
         for key, plane in planes.items():
             name = f"{key}.bin"
             np.ascontiguousarray(plane).tofile(tmp / name)
@@ -111,23 +112,49 @@ def extract_foreground_mask(
     return read["out"].reshape(h, w) > 0
 
 
+def _resized(what: str, plane: Any, out_h: int, out_w: int, dtype: Any, **asked: Any) -> Any:
+    """`plane` at `out_h` by `out_w`, resized by the engine (`kerf picture`) as `what` it holds
+    is: `rgb`, `depth` or `mask`."""
+    if out_h < 1 or out_w < 1 or plane.shape[0] < 1 or plane.shape[1] < 1:
+        raise ValueError(f"nothing of shape {plane.shape[:2]} is resized to {(out_h, out_w)}")
+    _said, read = _asked_of_the_engine(
+        "resize",
+        None,
+        {"src": plane},
+        {"out": ("out.bin", dtype)},
+        what=what,
+        width=int(out_w),
+        height=int(out_h),
+        **asked,
+    )
+    return read["out"].reshape((out_h, out_w) + plane.shape[2:])
+
+
 def _resample_f32_bilinear(arr: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
-    """Exact float32 bilinear resampling without 8-bit uint8 depth quantization."""
-    a = np.asarray(arr, dtype=np.float32)
-    ih, iw = a.shape
-    if ih == out_h and iw == out_w:
-        return a.copy()
-    ys = np.linspace(0.0, max(0, ih - 1), out_h, dtype=np.float32)
-    xs = np.linspace(0.0, max(0, iw - 1), out_w, dtype=np.float32)
-    y0 = np.floor(ys).astype(np.int32)
-    x0 = np.floor(xs).astype(np.int32)
-    y1 = np.minimum(y0 + 1, ih - 1)
-    x1 = np.minimum(x0 + 1, iw - 1)
-    wy = (ys - y0)[:, None]
-    wx = (xs - x0)[None, :]
-    top = a[y0[:, None], x0[None, :]] * (1.0 - wx) + a[y0[:, None], x1[None, :]] * wx
-    bot = a[y1[:, None], x0[None, :]] * (1.0 - wx) + a[y1[:, None], x1[None, :]] * wx
-    return (top * (1.0 - wy) + bot * wy).astype(np.float32)
+    """`arr` as `float32` at another size, read between its values from corner to corner."""
+    a = np.asarray(arr, dtype="<f4")
+    if a.ndim != 2:
+        raise ValueError(f"a depth is a 2D array, got shape {a.shape}")
+    if a.shape == (out_h, out_w):
+        return a.astype(np.float32)
+    return _resized("depth", a, out_h, out_w, "<f4").astype(np.float32)
+
+
+def _resized_mask(mask: Any, out_h: int, out_w: int, covered: float) -> Any:
+    """A boolean mask at another size: on where the mask covers `covered` of a place or more."""
+    m = np.asarray(mask, dtype=bool)
+    if m.ndim != 2:
+        raise ValueError(f"a mask is a 2D array, got shape {m.shape}")
+    if m.shape == (out_h, out_w):
+        return m
+    return _resized("mask", m.astype(np.uint8) * 255, out_h, out_w, np.uint8, covered=covered) > 0
+
+
+def _resized_rgb(rgb: Any, out_h: int, out_w: int) -> Any:
+    """An RGB picture of bytes at another size, kept sharp."""
+    if rgb.shape[:2] == (out_h, out_w):
+        return rgb
+    return _resized("rgb", np.asarray(rgb, dtype=np.uint8), out_h, out_w, np.uint8)
 
 
 def estimate_depth_proxy(
@@ -181,9 +208,9 @@ def mold_frame_to_glb(
     # Downscale texture cleanly if larger than `tex_max_dim` to keep `.glb` compact & fast.
     if max(w_img, h_img) > tex_max_dim:
         sc = tex_max_dim / max(w_img, h_img)
-        tex_img = Image.fromarray(rgb, mode="RGB").resize(
-            (max(2, int(round(w_img * sc))), max(2, int(round(h_img * sc)))),
-            Image.LANCZOS,
+        tex_img = Image.fromarray(
+            _resized_rgb(rgb, max(2, int(round(h_img * sc))), max(2, int(round(w_img * sc)))),
+            mode="RGB",
         )
     else:
         tex_img = Image.fromarray(rgb, mode="RGB")
@@ -247,43 +274,31 @@ def extract_instance_crop(
     size: int = 256,
     pad_frac: float = 0.08,
 ) -> Any:
-    """Tight-crop and square-pad an instance for DriveBlox `InstanceMemoryBank` registration."""
+    """Tight-crop and square-pad an instance for DriveBlox `InstanceMemoryBank` registration:
+    what `mask` covers of the frame with a margin of `pad_frac`, as large as fits a square of
+    `size` pixels (1 to 8192), on the colour of its own border. Cut by the engine
+    (`kerf picture`)."""
     _require_vision_deps()
     rgb = _load_rgb(frame)
     h, w, _ = rgb.shape
+    size = int(size)
+    if not math.isfinite(pad_frac):
+        raise ValueError("`pad_frac` is a finite number")
+    planes: dict[str, Any] = {}
     if mask is not None:
         m = np.asarray(mask) > 0
         if m.ndim != 2 or m.shape != (h, w):
             raise ValueError(f"mask shape {m.shape} does not match frame size {(h, w)}")
-        if np.any(m):
-            ys, xs = np.nonzero(m)
-            y0, y1 = int(ys.min()), int(ys.max()) + 1
-            x0, x1 = int(xs.min()), int(xs.max()) + 1
-            px = int(round((x1 - x0) * pad_frac))
-            py = int(round((y1 - y0) * pad_frac))
-            x0, x1 = max(0, x0 - px), min(w, x1 + px)
-            y0, y1 = max(0, y0 - py), min(h, y1 + py)
-            crop = rgb[y0:y1, x0:x1]
-        else:
-            crop = rgb
-    else:
-        crop = rgb
-    im = Image.fromarray(crop, mode="RGB")
-    # Scale proportionally so the longest side fills `size` (upscaling small crops cleanly too).
-    scale = float(size) / max(1, max(im.width, im.height))
-    nw = max(1, min(size, int(round(im.width * scale))))
-    nh = max(1, min(size, int(round(im.height * scale))))
-    if (nw, nh) != im.size:
-        im = im.resize((nw, nh), Image.LANCZOS)
-    # Pad with border-median color rather than harsh black so VAE attention stays clean.
-    c_arr = np.asarray(im, dtype=np.uint8)
-    border_px = np.concatenate(
-        [c_arr[0, :, :], c_arr[-1, :, :], c_arr[:, 0, :], c_arr[:, -1, :]], axis=0
+        planes["mask"] = m.astype(np.uint8) * 255
+    _said, read = _asked_of_the_engine(
+        "crop",
+        rgb,
+        planes,
+        {"out": ("crop.u8", np.uint8)},
+        size=size,
+        pad_frac=float(pad_frac),
     )
-    pad_rgb = tuple(int(round(v)) for v in np.median(border_px, axis=0))
-    canvas = Image.new("RGB", (size, size), pad_rgb)
-    canvas.paste(im, ((size - im.width) // 2, (size - im.height) // 2))
-    return canvas
+    return Image.fromarray(read["out"].reshape(size, size, 3), mode="RGB")
 
 
 def analyze_video_beats_and_cuts(

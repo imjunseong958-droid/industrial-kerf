@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::world_build::{distance_inside, linspace, resampled};
-use crate::analysis::world_observe::{nearness_guessed, resized_bytes, resized_nearest};
+use crate::analysis::world_observe::{
+    nearness_guessed, resized_bytes, resized_bytes_by, resized_nearest, Between,
+};
 use crate::error::{EngineError, Result};
 
 /// The longer side of the picture the largest piece of a mask is found on, in pixels.
@@ -64,6 +66,35 @@ pub enum PictureSpec {
         /// Where it is written: `width * height` little-endian `f32`.
         out: PathBuf,
     },
+    /// A picture, depth or mask at another size.
+    Resize {
+        what: Resized,
+        src: Plane,
+        width: u32,
+        height: u32,
+        /// For a mask, how much of a place the mask covers for the place to be on.
+        #[serde(default = "half")]
+        covered: f32,
+        /// Where it is written, as `src` is: for a mask, bytes of 0 or 255.
+        out: PathBuf,
+    },
+    /// What a mask covers of a picture, with a margin, as large as fits a square of `size`
+    /// and in its middle, the rest of the square the colour of the cut's own border.
+    Crop {
+        rgb_path: PathBuf,
+        width: u32,
+        height: u32,
+        /// Of the picture's size: bytes, 0 where it is off. With none, or none of it on, the
+        /// whole picture.
+        #[serde(default)]
+        mask: Option<Plane>,
+        /// The square's side, in pixels.
+        size: u32,
+        /// The margin, of what the mask covers each way.
+        pad_frac: f64,
+        /// Where the square is written: `size * size * 3` bytes.
+        out: PathBuf,
+    },
     /// The picture as a sheet in relief, a frame high and as wide as the picture is.
     Mold {
         rgb_path: PathBuf,
@@ -93,6 +124,18 @@ pub enum PictureSpec {
     },
 }
 
+/// What a plane holds and how it is read at another size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resized {
+    /// Three bytes a pixel, kept sharp.
+    Rgb,
+    /// A little-endian `f32` a pixel, read from corner to corner between its pixels.
+    Depth,
+    /// A byte a pixel, 0 where the mask is off; on where `covered` of a place or more is.
+    Mask,
+}
+
 /// What `kerf picture` answers.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PictureReport {
@@ -104,6 +147,84 @@ pub struct PictureReport {
     /// Whether the relief was closed behind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed: Option<bool>,
+}
+
+fn half() -> f32 {
+    0.5
+}
+
+/// The most pixels a picture, mask or depth `kerf picture` reads or makes has.
+const MOST_PIXELS: usize = 1 << 27;
+
+/// The largest square `kerf picture` cuts, a side.
+const MOST_SQUARE: usize = 8192;
+
+/// What `mask` covers of a picture, `pad_frac` of it wider each way, resized to fit a square
+/// of `size` and set in its middle on the colour in the middle of the cut's border.
+fn cropped(
+    rgb: &[u8],
+    (w, h): (usize, usize),
+    mask: Option<&[bool]>,
+    size: usize,
+    pad_frac: f64,
+) -> Vec<u8> {
+    let (mut x0, mut x1, mut y0, mut y1) = (0, w, 0, h);
+    if let Some(mask) = mask.filter(|m| m.iter().any(|on| *on)) {
+        let on = |x: usize, y: usize| mask[y * w + x];
+        let cols: Vec<usize> = (0..w).filter(|x| (0..h).any(|y| on(*x, y))).collect();
+        let rows: Vec<usize> = (0..h).filter(|y| (0..w).any(|x| on(x, *y))).collect();
+        let (left, right) = (cols[0], cols[cols.len() - 1] + 1);
+        let (top, bottom) = (rows[0], rows[rows.len() - 1] + 1);
+        // No margin reaches past the picture, whatever is asked.
+        let most = (w + h) as f64;
+        let margin = |span: usize| {
+            (span as f64 * pad_frac)
+                .round_ties_even()
+                .clamp(-most, most) as i64
+        };
+        let (px, py) = (margin(right - left), margin(bottom - top));
+        x0 = (left as i64 - px).max(0) as usize;
+        x1 = (right as i64 + px).clamp(0, w as i64) as usize;
+        y0 = (top as i64 - py).max(0) as usize;
+        y1 = (bottom as i64 + py).clamp(0, h as i64) as usize;
+    }
+    // A margin below nothing may leave nothing: then there is only the border's colour, black.
+    let (cw, ch) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+    let mut square = vec![0u8; size * size * 3];
+    if cw == 0 || ch == 0 {
+        return square;
+    }
+    let mut cut = Vec::with_capacity(cw * ch * 3);
+    for y in y0..y1 {
+        cut.extend_from_slice(&rgb[(y * w + x0) * 3..(y * w + x1) * 3]);
+    }
+    let scale = size as f64 / cw.max(ch) as f64;
+    let fit = |n: usize| ((n as f64 * scale).round_ties_even() as usize).clamp(1, size);
+    let (nw, nh) = (fit(cw), fit(ch));
+    let cut = resized_bytes_by(&cut, (cw, ch), (nw, nh), 3, Between::Lanczos);
+    let mut ground = [0u8; 3];
+    for (c, colour) in ground.iter_mut().enumerate() {
+        let at = |x: usize, y: usize| f64::from(cut[(y * nw + x) * 3 + c]);
+        let mut border: Vec<f64> = (0..nw)
+            .map(|x| at(x, 0))
+            .chain((0..nw).map(|x| at(x, nh - 1)))
+            .chain((0..nh).map(|y| at(0, y)))
+            .chain((0..nh).map(|y| at(nw - 1, y)))
+            .collect();
+        border.sort_by(f64::total_cmp);
+        let n = border.len();
+        let middle = f64::midpoint(border[(n - 1) / 2], border[n / 2]);
+        *colour = middle.round_ties_even() as u8;
+    }
+    for pixel in square.as_chunks_mut::<3>().0 {
+        *pixel = ground;
+    }
+    let (left, top) = ((size - nw) / 2, (size - nh) / 2);
+    for y in 0..nh {
+        let to = ((top + y) * size + left) * 3;
+        square[to..to + nw * 3].copy_from_slice(&cut[y * nw * 3..(y + 1) * nw * 3]);
+    }
+    square
 }
 
 /// The middle of some values; the mean of the two middle ones of an even number.
@@ -485,9 +606,8 @@ pub fn run_picture_spec(spec: &PictureSpec, base_dir: &Path) -> Result<PictureRe
     };
     let sized = |width: u32, height: u32| -> Result<(usize, usize)> {
         let (w, h) = (width as usize, height as usize);
-        // Counted in bytes below, at most eight to each of a pixel's three colours.
         w.checked_mul(h)
-            .filter(|n| *n > 0 && n.checked_mul(24).is_some())
+            .filter(|n| *n > 0 && *n <= MOST_PIXELS)
             .map(|_| (w, h))
             .ok_or_else(|| EngineError::msg("a picture, mask or depth has no pixels, or too many"))
     };
@@ -566,6 +686,84 @@ pub fn run_picture_spec(spec: &PictureSpec, base_dir: &Path) -> Result<PictureRe
                 .transpose()?;
             let near = nearness_guessed(&rgb, (w, h), mask.as_deref());
             write(out, near.iter().flat_map(|v| v.to_le_bytes()).collect())?;
+            Ok(PictureReport::default())
+        }
+        PictureSpec::Resize {
+            what,
+            src,
+            width,
+            height,
+            covered,
+            out,
+        } => {
+            let (sw, sh) = sized(src.width, src.height)?;
+            let (w, h) = sized(*width, *height)?;
+            let floats = |raw: &[u8]| -> Vec<f32> {
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect()
+            };
+            let made: Vec<u8> = match what {
+                Resized::Rgb => resized_bytes_by(
+                    &read(&src.path, sw * sh * 3, "picture")?,
+                    (sw, sh),
+                    (w, h),
+                    3,
+                    Between::Lanczos,
+                ),
+                Resized::Depth => {
+                    let depth = floats(&read(&src.path, sw * sh * 4, "depth")?);
+                    resampled(&depth, sw, sh, w, h)
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect()
+                }
+                Resized::Mask => {
+                    let cover: Vec<f32> = read(&src.path, sw * sh, "mask")?
+                        .iter()
+                        .map(|b| f32::from(u8::from(*b != 0)))
+                        .collect();
+                    resampled(&cover, sw, sh, w, h)
+                        .iter()
+                        .map(|c| u8::from(*c >= *covered) * 255)
+                        .collect()
+                }
+            };
+            write(out, made)?;
+            Ok(PictureReport::default())
+        }
+        PictureSpec::Crop {
+            rgb_path,
+            width,
+            height,
+            mask,
+            size,
+            pad_frac,
+            out,
+        } => {
+            let (w, h) = sized(*width, *height)?;
+            let size = *size as usize;
+            if size == 0 || size > MOST_SQUARE {
+                return Err(EngineError::msg(format!(
+                    "`size` is from 1 to {MOST_SQUARE} pixels"
+                )));
+            }
+            let rgb = read(rgb_path, w * h * 3, "picture")?;
+            let mask: Option<Vec<bool>> = mask
+                .as_ref()
+                .map(|m| -> Result<Vec<bool>> {
+                    if (m.width, m.height) != (*width, *height) {
+                        return Err(EngineError::msg("the mask is not of the picture's size"));
+                    }
+                    Ok(read(&m.path, w * h, "mask")?
+                        .iter()
+                        .map(|b| *b != 0)
+                        .collect())
+                })
+                .transpose()?;
+            write(out, cropped(&rgb, (w, h), mask.as_deref(), size, *pad_frac))?;
             Ok(PictureReport::default())
         }
         PictureSpec::Mold {

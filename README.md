@@ -322,11 +322,14 @@ The Python package's `analyze_video_beats_and_cuts` is this command.
 
 `kerf picture <spec.json>` works on one picture, with no project, as the spec's
 `op` asks: `mask` writes what is not the colour of the picture's border,
-`nearness` a guess of how near each pixel is, and `mold` the picture as a
-relief mesh (its corners, where each is in the picture, and its triangles).
+`nearness` a guess of how near each pixel is, `mold` the picture as a
+relief mesh (its corners, where each is in the picture, and its triangles),
+`resize` a picture, depth or mask at another size, and `crop` what a mask
+covers of a picture, fitted in a square.
 Pictures go in and come out as raw bytes in files the spec names, from the
 spec's own folder. The Python package's `extract_foreground_mask`,
-`estimate_depth_proxy` and `mold_frame_to_glb` are this command.
+`estimate_depth_proxy`, `mold_frame_to_glb` and `extract_instance_crop` are
+this command, and so is every resize of a frame, a depth or a mask it does.
 
 When media is imported, `kerfd` indexes it in the background — one FFmpeg
 pass for scene cuts and a loudness envelope, a hundredth of a second at a
