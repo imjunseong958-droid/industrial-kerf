@@ -98,7 +98,23 @@ pub fn sheet_at(path: &Path) -> Result<Value> {
             .unwrap_or_else(|| Path::new("."));
         (folder, Some(path.to_path_buf()))
     } else {
-        let beside = path.parent().map(of_before).unwrap_or_default();
+        // Only the manifest itself is one: a path that is not there says nothing of its folder.
+        let named = path.is_file()
+            && path
+                .file_name()
+                .is_some_and(|name| name == MANIFEST_OF_BEFORE);
+        let beside = path
+            .parent()
+            .filter(|_| named)
+            .map(|folder| {
+                if folder.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    folder
+                }
+            })
+            .map(of_before)
+            .unwrap_or_default();
         return Err(EngineError::msg(format!(
             "no 4D world at {}: it is not a world's folder or a `.kerf` document{beside}",
             path.display()

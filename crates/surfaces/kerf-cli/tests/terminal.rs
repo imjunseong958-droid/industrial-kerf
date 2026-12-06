@@ -2404,6 +2404,9 @@ fn kerf_world_sheet_reads_no_world_json_and_says_what_to_do_with_one() {
     write_world(both.path());
     std::fs::write(both.path().join("world.json"), manifest).unwrap();
     assert_eq!(kerf_world_sheet(both.path()).unwrap(), world_sheet());
+    // And a path that is not there says nothing of the manifest beside it.
+    let refused = kerf_world_sheet(&both.path().join("typo")).expect_err("no such path");
+    assert!(!refused.contains("world.json"), "{refused}");
 
     // A folder with neither is refused with no word of a manifest.
     std::fs::remove_file(&manifest_path).unwrap();

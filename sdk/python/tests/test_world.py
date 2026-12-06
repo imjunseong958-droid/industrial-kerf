@@ -1084,6 +1084,10 @@ class WorldJsonOfBefore(WorldCase):
         for asked in (self.tmp, manifest):
             with self.assertRaisesRegex(FileNotFoundError, r"world\.json.*no longer read"):
                 World.load(asked)
+        # A path that is not there says nothing of the manifest beside it.
+        with self.assertRaises(FileNotFoundError) as caught:
+            World.load(self.tmp / "typo")
+        self.assertNotIn("world.json", str(caught.exception))
         self.assertEqual(sorted(f.name for f in self.tmp.iterdir()), ["world.json"])
 
         self.need_kerf()
@@ -1092,6 +1096,11 @@ class WorldJsonOfBefore(WorldCase):
         saved.save()
         self.assertTrue(manifest.is_file())
         self.assertEqual([o.id for o in World.load(self.tmp).objects], ["ttl"])
+        # Nor is a manifest taken as the place of a world read from a document: a folder is,
+        # there yet or not.
+        with self.assertRaisesRegex(FileNotFoundError, r"world\.json.*no longer read"):
+            World.from_project(self.tmp, world_dir=manifest)
+        self.assertEqual(World.from_project(self.tmp, world_dir=self.tmp / "new").out_dir, self.tmp / "new")
 
 
 # -- round trips -----------------------------------------------------------------------------------

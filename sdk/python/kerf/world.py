@@ -3580,15 +3580,8 @@ class World:
         doc = p / "project.kerf" if p.is_dir() else p
         if doc.suffix == ".kerf" and doc.is_file():
             return cls._load_project(doc)
-        before = (p if p.is_dir() else p.parent) / "world.json"
         raise FileNotFoundError(
-            f"no world at `{p}`: expected a directory holding `project.kerf`, or that file"
-            + (
-                f". The `{before.name}` there is a world saved before its document held it, which is no "
-                "longer read: load and save it once with the Kerf it was made with"
-                if before.is_file()
-                else ""
-            )
+            f"no world at `{p}`: expected a directory holding `project.kerf`, or that file" + _of_before(p)
         )
 
     @classmethod
@@ -4269,9 +4262,22 @@ class World:
             raise FileNotFoundError(f"project file not found: {p}")
         out_dir = p.parent
         if world_dir is not None:
-            wd = Path(world_dir).resolve()
-            out_dir = wd if wd.is_dir() else wd.parent
+            out_dir = Path(world_dir).resolve()
+            if out_dir.is_file():
+                raise FileNotFoundError(f"`{out_dir}` is not a folder to save a world into" + _of_before(out_dir))
         return cls._load_project(p, sequence=sequence, out_dir=out_dir)
+
+
+def _of_before(path: Path) -> str:
+    """What to do with the `world.json` manifest a world was saved as before its document held
+    it, for the error of a folder that has one or of the manifest itself. Nothing otherwise."""
+    manifest = path / "world.json" if path.is_dir() else path
+    if manifest.name != "world.json" or not manifest.is_file():
+        return ""
+    return (
+        f". The `{manifest.name}` there is a world saved before its document held it, which is no "
+        "longer read: load and save it once with the Kerf it was made with"
+    )
 
 
 # Parameters the world writes on its clips. Only these are reset when a clip stops setting them,
