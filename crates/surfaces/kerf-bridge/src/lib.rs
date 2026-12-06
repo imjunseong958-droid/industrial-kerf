@@ -83,7 +83,8 @@
 #![forbid(unsafe_code)]
 
 /// The version of the bridge's wire: its commands and events as JSON
-/// (`fixtures/protocol/bridge-v1` holds one of each, as this version writes them).
+/// (`fixtures/protocol/bridge-v1` holds each of them, and each value a field of theirs
+/// takes from a closed list, as this version writes them).
 ///
 /// It goes up when what is already written changes its meaning: a command or event renamed
 /// or taken away, a field renamed, retyped or newly required, or a new value given to a

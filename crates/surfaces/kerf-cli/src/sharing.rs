@@ -1,7 +1,7 @@
 //! `kerf new` and `kerf sync`: a project folder made, and its edits shared through Git.
 
 use crate::{binary_name, discover_kerfd, operation_key, runtime_error, NewArgs};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use kerf_collab::git::{self, Pushed};
 use kerf_collab::scaffold::{self, Created};
 use kerf_model::Catalog;
@@ -65,8 +65,9 @@ pub(crate) fn run_sync(
     let (_, report) = runtime
         .collab_integrate("ui", &operation_key("sync"), message)
         .map_err(|error| match error.code {
-            ErrorCode::ProjectionDiverged => anyhow!(
-                "project.kerf was changed outside Kerf; `kerf load` takes it as the project, or open the project in the editor and choose Load from Disk or Keep Editor Version, then sync"
+            ErrorCode::ProjectionDiverged => crate::coded(
+                ErrorCode::ProjectionDiverged,
+                "project.kerf was changed outside Kerf; `kerf load` takes it as the project, or open the project in the editor and choose Load from Disk or Keep Editor Version, then sync",
             ),
             _ => runtime_error(error),
         })?;

@@ -30,6 +30,11 @@ WORLD_OBJECT_SCHEMA = "kerf.world.object.v1"
 WORLD_SHEET_SCHEMA = "kerf.world.sheet.v1"
 """What a world's matrix sheet names itself by."""
 
+REQUIRES = ("errors-json", "proposals-json")
+"""What this package relies on that a `kerf` of this contract's version may be too early to
+have, by the names `kerf contract` lists as `features`: failures as JSON (`--errors json`),
+and proposals read and answered as JSON (`--json`)."""
+
 SCHEMAS = (WORLD_ANCHOR_SCHEMA, WORLD_OBJECT_SCHEMA, WORLD_SHEET_SCHEMA)
 """Every schema this package writes or reads by name."""
 
@@ -39,10 +44,48 @@ class EngineUnavailable(RuntimeError):
     before what was asked of it (`kerf contract`, `kerf check --view`)."""
 
 
+class KerfError(RuntimeError):
+    """A `kerf` command that failed. `code` is what a program decides by: kerfd's own code
+    where the failure is a refusal of kerfd's or of reaching it (`RUNTIME_UNAVAILABLE`,
+    `IPC_CONNECT_ERROR`, `REVISION_CONFLICT`, ...), and `FAILED` for any other. `message` is
+    the engine's words, `engine_unreachable` whether kerfd could not be started or reached
+    (rather than refused what was asked), and `expected_revision` and `actual_revision` are
+    given where the project had moved on."""
+
+    def __init__(
+        self,
+        said: str,
+        *,
+        code: str = "FAILED",
+        message: str = "",
+        engine_unreachable: bool = False,
+        expected_revision: int | None = None,
+        actual_revision: int | None = None,
+    ) -> None:
+        super().__init__(said)
+        self.code = code
+        self.message = message or said
+        self.engine_unreachable = engine_unreachable
+        self.expected_revision = expected_revision
+        self.actual_revision = actual_revision
+
+
+def error_of(stderr: str) -> dict[str, Any] | None:
+    """What `kerf --errors json` wrote of a failure: the `error` of the last line of its
+    stderr, or `None` where that is no such line."""
+    lines = [line for line in stderr.splitlines() if line.strip()]
+    try:
+        said = json.loads(lines[-1]) if lines else None
+    except ValueError:
+        return None
+    error = said.get("error") if isinstance(said, dict) else None
+    return error if isinstance(error, dict) and isinstance(error.get("code"), str) else None
+
+
 class ContractMismatch(RuntimeError):
     """The `kerf` found says it speaks something other than this SDK was written against:
-    another version of the command contract, or without a schema this package writes. Its
-    message names both sides."""
+    another version of the command contract, or without a feature or a schema this package
+    relies on. Its message names both sides."""
 
 
 def engine_contract(kerf_bin: str) -> dict[str, Any]:
@@ -90,6 +133,14 @@ def check(kerf_bin: str) -> dict[str, Any]:
             f"{theirs} speaks version {said.get('cli')} of the command contract, and this SDK "
             f"({__version__}) version {CLI_CONTRACT}. Use the `kerf` this SDK came with, or "
             "set KERF_BIN to it."
+        )
+    has = said.get("features")
+    lacking = [name for name in REQUIRES if not isinstance(has, list) or name not in has]
+    if lacking:
+        raise ContractMismatch(
+            f"{theirs} is without {', '.join(lacking)}, which this SDK ({__version__}) relies "
+            "on: it is an earlier one of the same contract. Use the `kerf` this SDK came "
+            "with, or set KERF_BIN to it."
         )
     known = said.get("schemas")
     missing = [name for name in SCHEMAS if not isinstance(known, list) or name not in known]

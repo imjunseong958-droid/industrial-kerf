@@ -191,6 +191,29 @@ def _checked_contract(kerf_bin: str, _stamp: int) -> None:
     _contract.check(kerf_bin)
 
 
+def _kerf_ran(kerf: str, args: list[str], *, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    """`kerf args`, run: what it printed, or `KerfError` with the engine's code where it
+    failed. A failure is asked for as JSON, whose code says which failure it is."""
+    proc = subprocess.run(
+        [kerf, "--errors", "json", *args], input=input_text, capture_output=True, text=True
+    )
+    if proc.returncode != 0:
+        error = _contract.error_of(proc.stderr)
+        if error is not None:
+            detail = "\n".join(s for s in (str(error.get("message", "")), proc.stdout.strip()) if s)
+        else:
+            detail = "\n".join(s for s in (proc.stderr.strip(), proc.stdout.strip()) if s)
+        raise KerfError(
+            f"`kerf {' '.join(args)}` failed (code {proc.returncode}):\n{detail}",
+            code=str(error["code"]) if error is not None else "FAILED",
+            message=str(error.get("message", "")) if error is not None else detail,
+            engine_unreachable=bool(error.get("unreachable")) if error is not None else False,
+            expected_revision=error.get("expectedRevision") if error is not None else None,
+            actual_revision=error.get("actualRevision") if error is not None else None,
+        )
+    return proc
+
+
 def _locate_kerf_bin() -> str:
     env_bin = os.environ.get("KERF_BIN")
     if env_bin and Path(env_bin).is_file():
@@ -219,6 +242,7 @@ class DocumentError(ValueError):
 
 
 EngineUnavailable = _contract.EngineUnavailable
+KerfError = _contract.KerfError
 
 
 @functools.lru_cache(maxsize=8)
@@ -1312,15 +1336,7 @@ class Project:
         kerf_bin: str | Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
         kerf = _spoken_for(kerf_bin) if kerf_bin is not None else _find_kerf_bin()
-        proc = subprocess.run(
-            [kerf, *args], input=input_text, capture_output=True, text=True
-        )
-        if proc.returncode != 0:
-            detail = "\n".join(s for s in (proc.stderr.strip(), proc.stdout.strip()) if s)
-            raise RuntimeError(
-                f"`kerf {' '.join(args)}` failed (code {proc.returncode}):\n{detail}"
-            )
-        return proc
+        return _kerf_ran(kerf, args, input_text=input_text)
 
     def stage_proposal(
         self,
@@ -1373,17 +1389,10 @@ class Project:
         try:
             res = self._run_kerf(cmd, input_text=script)
             return json.loads(res.stdout)
-        except RuntimeError as err:
-            if not fallback_direct:
-                raise
-            # Only fall back to direct edit when `kerfd` itself is unavailable/unreachable;
-            # never silently bypass script validation, retired-ID, or revision divergence errors.
-            msg = str(err).lower()
-            is_daemon_unavailable = (
-                any(k in msg for k in ("kerfd", "connect", "refused", "socket", "daemon", "timed out", "no such file"))
-                and not any(k in msg for k in ("diverged", "script.", "id.", "param.", "unknown ", "revision"))
-            )
-            if not is_daemon_unavailable:
+        except KerfError as err:
+            # Only where `kerfd` itself could not be started or reached, which its code says:
+            # a refusal of the script, of an id or of a project that has moved on is raised.
+            if not (fallback_direct and err.engine_unreachable):
                 raise
             direct_cmd = ["edit", str(target), "--script", "-"]
             if dry_run:

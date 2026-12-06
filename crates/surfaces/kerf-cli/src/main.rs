@@ -55,6 +55,16 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// and refuses a `kerf` of another, rather than misread it.
 const CLI_CONTRACT: u32 = 1;
 
+/// What this `kerf` has that the first of its contract did not, each by a name: a program
+/// that relies on one looks for it here, where the contract's version, which additions do
+/// not move, cannot tell it. A name is never taken back within a contract's version.
+const FEATURES: [&str; 2] = [
+    // `--errors json`: a failure as one last line of stderr, with its code.
+    "errors-json",
+    // `--json` on `proposals`, `accept` and `reject`.
+    "proposals-json",
+];
+
 /// What `kerf contract` prints.
 fn contract() -> serde_json::Value {
     use kerf_engine::analysis::world_sheet;
@@ -68,6 +78,7 @@ fn contract() -> serde_json::Value {
             world_sheet::OBJECT_SCHEMA,
             world_sheet::SCHEMA,
         ],
+        "features": FEATURES,
     })
 }
 
@@ -116,6 +127,11 @@ struct Args {
     /// Explicit kerfd sidecar path.
     #[arg(long, global = true)]
     kerfd: Option<PathBuf>,
+
+    /// How a failure is said on stderr: `text` for a person, or `json` for a program, which
+    /// then reads one last line, `{"error": {"code", "message"}}`, and decides by the code.
+    #[arg(long, global = true, value_enum, default_value_t)]
+    errors: ErrorFormat,
 
     /// Execute one instruction and exit.
     #[arg(short = 'p', long = "prompt")]
@@ -205,6 +221,10 @@ enum Command {
     Proposals {
         /// A waiting proposal's id.
         proposal: Option<String>,
+        /// Print JSON: `{"revision", "proposals": [...]}`, or `{"revision", "proposal"}` for
+        /// the one named, each proposal as kerfd holds it.
+        #[arg(long)]
+        json: bool,
     },
     /// Accept a proposal: the one waiting, or the one named. The project becomes what it proposed.
     Accept {
@@ -213,11 +233,17 @@ enum Command {
         /// Accept it without asking first.
         #[arg(long)]
         yes: bool,
+        /// Print JSON, `{"accepted", "revision"}`, and accept without asking, as `--yes`.
+        #[arg(long)]
+        json: bool,
     },
     /// Reject a proposal: the one waiting, or the one named. The project stays as it is.
     Reject {
         /// The proposal's id, where more than one waits.
         proposal: Option<String>,
+        /// Print JSON: `{"rejected", "revision"}`.
+        #[arg(long)]
+        json: bool,
     },
     /// Write a sequence as a timeline file another editor opens, and list what the file
     /// does not carry: .otio for DaVinci Resolve and Premiere Pro, .fcpxml for Final Cut
@@ -283,8 +309,9 @@ enum Command {
     /// Execute a standard Python authoring script with the `kerf` SDK (`python/kerf`) on `PYTHONPATH`.
     Run(direct::RunArgs),
     /// Print, as one line of JSON, what this `kerf` speaks: its version, the version of
-    /// what its commands print (`cli`), kerfd's protocol (`ipc`), MCP's (`mcp`), and the
-    /// schemas its world files name. What a script or an SDK checks before relying on it.
+    /// what its commands print (`cli`), kerfd's protocol (`ipc`), MCP's (`mcp`), the schemas
+    /// its world files name, and the `features` added since that version of its commands.
+    /// What a script or an SDK checks before relying on it.
     Contract,
     /// Inspect or clear Kerf's disk frame and section render caches.
     Cache {
@@ -394,13 +421,41 @@ fn main() {
     // on a thread of its own.
     kerf_engine::render::settle_gpu("kerf");
     if let Err(error) = ran {
-        eprintln!("kerf: {error:#}");
+        match ERRORS.get().copied().unwrap_or_default() {
+            ErrorFormat::Text => eprintln!("kerf: {error:#}"),
+            ErrorFormat::Json => eprintln!("{}", error_json(&error)),
+        }
         std::process::exit(1);
     }
 }
 
+/// Whether the command line asks for failures as JSON, read before the line itself is: a
+/// line that does not read is a failure too, and is said as it asks.
+fn asks_for_json_errors(words: &[std::ffi::OsString]) -> bool {
+    let words: Vec<&str> = words.iter().filter_map(|word| word.to_str()).collect();
+    words.contains(&"--errors=json")
+        || words
+            .windows(2)
+            .any(|pair| pair[0] == "--errors" && pair[1] == "json")
+}
+
 fn run() -> Result<()> {
-    let args = Args::parse();
+    let args = match Args::try_parse() {
+        Ok(args) => args,
+        Err(unread) => {
+            let words: Vec<_> = env::args_os().collect();
+            // `--help` and `--version` are no failure, and are printed as they are.
+            if unread.use_stderr() && asks_for_json_errors(&words) {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({ "error": { "code": "USAGE", "message": unread.to_string() } })
+                );
+                std::process::exit(2);
+            }
+            unread.exit();
+        }
+    };
+    let _ = ERRORS.set(args.errors);
     let requested = requested_project(&args, env::var_os("KERF_PROJECT_DIR"));
     let current = || PathBuf::from(".");
 
@@ -432,13 +487,22 @@ fn run() -> Result<()> {
             let directory = resolve_directory(&requested.unwrap_or_else(current))?;
             return run_load(&directory, args.kerfd.as_deref(), *yes);
         }
-        Some(Command::Proposals { proposal }) => {
+        Some(Command::Proposals { proposal, json }) => {
             let directory = resolve_directory(&requested.unwrap_or_else(current))?;
-            return run_proposals(&directory, args.kerfd.as_deref(), proposal.as_deref());
+            return run_proposals(
+                &directory,
+                args.kerfd.as_deref(),
+                proposal.as_deref(),
+                *json,
+            );
         }
-        Some(Command::Accept { proposal, yes }) => {
+        Some(Command::Accept {
+            proposal,
+            yes,
+            json,
+        }) => {
             let directory = resolve_directory(&requested.unwrap_or_else(current))?;
-            let answer = if *yes {
+            let answer = if *yes || *json {
                 Answer::Accept
             } else {
                 Answer::AcceptAsked
@@ -448,15 +512,17 @@ fn run() -> Result<()> {
                 args.kerfd.as_deref(),
                 proposal.as_deref(),
                 answer,
+                *json,
             );
         }
-        Some(Command::Reject { proposal }) => {
+        Some(Command::Reject { proposal, json }) => {
             let directory = resolve_directory(&requested.unwrap_or_else(current))?;
             return run_answer(
                 &directory,
                 args.kerfd.as_deref(),
                 proposal.as_deref(),
                 Answer::Reject,
+                *json,
             );
         }
         Some(Command::Preset { action }) => {
@@ -728,9 +794,10 @@ fn runtime_for(directory: &Path, kerfd: Option<&Path>) -> Result<RuntimeClient> 
 /// anything runs, so a making is not paid for and then lost.
 pub(crate) fn in_step(state: &kerf_runtime::StateSnapshot) -> Result<()> {
     if state.projection_status == ProjectionStatus::Diverged {
-        bail!(
-            "project.kerf was changed outside Kerf, so the project Kerf has is not the one the file says; `kerf load` takes the file as the project (the editor's Load from Disk), and Keep Editor Version there puts back what Kerf has"
-        );
+        return Err(coded(
+            kerf_runtime::ErrorCode::ProjectionDiverged,
+            "project.kerf was changed outside Kerf, so the project Kerf has is not the one the file says; `kerf load` takes the file as the project (the editor's Load from Disk), and Keep Editor Version there puts back what Kerf has",
+        ));
     }
     Ok(())
 }
@@ -782,9 +849,97 @@ fn print_snapshot(runtime: &RuntimeClient, label: &str) {
     }
 }
 
-fn runtime_error(error: kerf_runtime::RuntimeError) -> anyhow::Error {
-    anyhow!("{}: {}", error.code, error.message)
+/// A refusal of kerfd's, kept as what it is under the words it is said in: `--errors json`
+/// gives its code for a program to decide by, where the message is for a person.
+#[derive(Debug)]
+struct Refused(kerf_runtime::RuntimeError);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.0.code, self.0.message)
+    }
 }
+
+impl std::error::Error for Refused {}
+
+fn runtime_error(error: kerf_runtime::RuntimeError) -> anyhow::Error {
+    anyhow::Error::new(Refused(error))
+}
+
+/// A failure this program says in words of its own, with the code it is told by under
+/// them: what kerfd would have called it, or a tool's own name for it.
+#[derive(Debug)]
+struct Coded {
+    code: String,
+    said: String,
+}
+
+impl std::fmt::Display for Coded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.said)
+    }
+}
+
+impl std::error::Error for Coded {}
+
+/// `said`, as a failure of `code`.
+pub(crate) fn coded(code: impl std::fmt::Display, said: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(Coded {
+        code: code.to_string(),
+        said: said.into(),
+    })
+}
+
+/// How a failure is said on stderr.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+enum ErrorFormat {
+    /// `kerf: ` and the words, for a person.
+    #[default]
+    Text,
+    /// One line of JSON, last on stderr: `{"error": {"code", "message"}}`, with
+    /// `unreachable: true` where kerfd could not be started or reached, and
+    /// `expectedRevision` and `actualRevision` where kerfd gave them.
+    Json,
+}
+
+/// The code of a failure that is no refusal of kerfd's.
+const FAILED: &str = "FAILED";
+
+/// A failure as `--errors json` writes it. `code` is kerfd's own where the failure is a
+/// refusal of kerfd's or of reaching it (`IPC_CONNECT_ERROR`, `REVISION_CONFLICT`, ...),
+/// a tool's own where a tool refused (`INVALID_PRESET`, ...), `USAGE` for a command line
+/// that does not read, and `FAILED` for every other.
+fn error_json(error: &anyhow::Error) -> serde_json::Value {
+    let refused = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<Refused>());
+    let coded = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<Coded>());
+    let code = match (refused, coded) {
+        (Some(refused), _) => refused.0.code.to_string(),
+        (None, Some(coded)) => coded.code.clone(),
+        (None, None) => FAILED.to_owned(),
+    };
+    // The words without the code they open with, which has a field of its own.
+    let message = format!("{error:#}").replacen(&format!("{code}: "), "", 1);
+    let mut said = serde_json::json!({ "code": code, "message": message });
+    if let Some(Refused(refused)) = refused {
+        if refused.is_transport() {
+            said["unreachable"] = true.into();
+        }
+        if let Some(expected) = refused.expected_revision {
+            said["expectedRevision"] = expected.into();
+        }
+        if let Some(actual) = refused.actual_revision {
+            said["actualRevision"] = actual.into();
+        }
+    }
+    serde_json::json!({ "error": said })
+}
+
+/// How this run says a failure, once its arguments are read.
+static ERRORS: std::sync::OnceLock<ErrorFormat> = std::sync::OnceLock::new();
 
 fn operation_key(kind: &str) -> String {
     let timestamp = SystemTime::now()

@@ -53,6 +53,128 @@ fn kerf(directory: &Path, kerfd: &Path, words: &[&str]) -> (String, String, bool
     )
 }
 
+/// What a program does where a person reads: proposals listed, shown and answered as JSON,
+/// and a failure as one last line of stderr whose code says which failure it is.
+#[test]
+fn a_program_reads_proposals_and_failures_as_json() {
+    let Some(kerfd) = kerfd() else {
+        return;
+    };
+    let json = |text: &str| -> serde_json::Value {
+        let last = text.trim_end().lines().last().unwrap_or_default();
+        serde_json::from_str(last).unwrap_or_else(|error| panic!("{error}: {text}"))
+    };
+
+    // No kerfd to start: the code is kerfd's own for that, and it is said to be unreachable.
+    let nowhere = tempfile::tempdir().unwrap();
+    std::fs::write(nowhere.path().join("project.kerf"), DOCUMENT).unwrap();
+    let (_, said, ok) = kerf(
+        nowhere.path(),
+        &nowhere.path().join("no-kerfd"),
+        &["--errors", "json", "proposals"],
+    );
+    assert!(!ok);
+    let error = &json(&said)["error"];
+    assert_eq!(error["code"], "RUNTIME_UNAVAILABLE", "{said}");
+    assert_eq!(error["unreachable"], true, "{said}");
+    assert!(
+        error["message"].as_str().unwrap().contains("no-kerfd"),
+        "{said}"
+    );
+
+    let folder = tempfile::tempdir().unwrap();
+    let directory = folder.path();
+    std::fs::write(directory.join("project.kerf"), DOCUMENT).unwrap();
+    let runtime = RuntimeClient::connect_or_spawn(directory, Some(&kerfd)).unwrap();
+    let _held = runtime.hold();
+    let run = |words: &[&str]| kerf(directory, &kerfd, words);
+
+    let (listed, said, ok) = run(&["proposals", "--json"]);
+    assert!(ok, "{said}");
+    assert_eq!(
+        json(&listed),
+        serde_json::json!({"revision": 0, "proposals": []})
+    );
+    // A failure that is no refusal of kerfd's: said as a person is told it, under `FAILED`,
+    // with nothing on stdout, and as text where JSON was not asked for.
+    let (out, said, ok) = run(&["--errors", "json", "accept", "--json"]);
+    assert!(!ok);
+    assert_eq!(out, "");
+    assert_eq!(
+        json(&said),
+        serde_json::json!({"error": {"code": "FAILED", "message": "no proposal is waiting"}})
+    );
+    let (_, said, ok) = run(&["accept", "--json"]);
+    assert!(!ok);
+    assert_eq!(said, "kerf: no proposal is waiting\n");
+    // A command line that does not read is a failure too, said the same way.
+    let (out, said, ok) = run(&["--errors", "json", "proposals", "--no-such-flag"]);
+    assert!(!ok);
+    assert_eq!(out, "");
+    let unread = &json(&said)["error"];
+    assert_eq!(unread["code"], "USAGE", "{said}");
+    assert!(
+        unread["message"]
+            .as_str()
+            .unwrap()
+            .contains("--no-such-flag"),
+        "{said}"
+    );
+    // A tool's refusal keeps the tool's own code.
+    let (_, said, ok) = run(&["--errors", "json", "preset", "show", "not-a-preset.txt"]);
+    assert!(!ok);
+    assert_eq!(json(&said)["error"]["code"], "INVALID_PRESET", "{said}");
+
+    let staged = runtime
+        .stage_script_proposal("one", 0, "set c1 opacity=0.5", None)
+        .unwrap();
+    let first = staged.proposals[0].proposal_id.clone();
+    let (listed, _, ok) = run(&["proposals", "--json"]);
+    assert!(ok);
+    let listed = json(&listed);
+    assert_eq!(listed["proposals"].as_array().unwrap().len(), 1, "{listed}");
+    let waiting = &listed["proposals"][0];
+    assert_eq!(waiting["proposalId"], first.as_str());
+    assert_eq!(waiting["script"], "set c1 opacity=0.5\n");
+    assert_eq!(waiting["baseRevision"], 0);
+    assert!(
+        waiting["documentDiff"]
+            .as_str()
+            .unwrap()
+            .contains("+      set opacity=0.5"),
+        "{waiting}"
+    );
+    let (shown, _, ok) = run(&["proposals", &first, "--json"]);
+    assert!(ok);
+    assert_eq!(
+        json(&shown),
+        serde_json::json!({"revision": 0, "proposal": waiting})
+    );
+
+    let (rejected, said, ok) = run(&["reject", &first, "--json"]);
+    assert!(ok, "{said}");
+    assert_eq!(
+        json(&rejected),
+        serde_json::json!({"rejected": first, "revision": 0})
+    );
+    let staged = runtime
+        .stage_script_proposal("two", 0, "set c1 opacity=0.25", None)
+        .unwrap();
+    let second = staged.proposals[0].proposal_id.clone();
+    // Nobody is asked: a program that says `--json` has said yes.
+    let (accepted, said, ok) = run(&["accept", "--json"]);
+    assert!(ok, "{said}");
+    assert_eq!(
+        accepted.lines().count(),
+        1,
+        "only the answer is printed: {accepted}"
+    );
+    assert_eq!(
+        json(&accepted),
+        serde_json::json!({"accepted": second, "revision": 1})
+    );
+}
+
 #[test]
 fn proposals_are_listed_accepted_and_rejected_from_a_terminal() {
     let Some(kerfd) = kerfd() else {
@@ -886,6 +1008,12 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
     for schema in schemas {
         says(format!("\"{schema}\""));
     }
+    // What the package relies on of this contract's additions, this `kerf` has.
+    assert_eq!(
+        said["features"],
+        serde_json::json!(["errors-json", "proposals-json"])
+    );
+    says("REQUIRES = (\"errors-json\", \"proposals-json\")".to_owned());
 }
 
 #[test]

@@ -5,29 +5,54 @@
 {"type":"preview_exit"}
 {"bgPreserve":false,"decode":"fast","enabled":true,"model":"shot","playhead":1.5,"prompt":"a rainy street at night","reference":"refs/street.png","seconds":2.0,"still":true,"type":"neural_preview"}
 {"pass":"depth","type":"viewer_pass"}
+{"pass":"picture","type":"viewer_pass"}
+{"pass":"clay","type":"viewer_pass"}
+{"pass":"normals","type":"viewer_pass"}
+{"pass":"ids","type":"viewer_pass"}
+{"pass":"motion","type":"viewer_pass"}
 {"at":1.5,"type":"pick_clip","x":0.25,"y":0.75}
 {"at":0.25,"clip":"cage","revision":7,"type":"mesh_handles"}
 {"box":[0.1,0.2,0.6,0.8],"clip":"ball","from":0.5,"keyframes":12,"mesh":"meshes/ball.glb","revision":7,"to":3.5,"type":"fit_3d"}
 {"excludeBox":[0.1,0.2,0.6,0.8],"fov":50.0,"from":0.5,"maxFrames":48,"revision":7,"to":3.5,"type":"track_camera"}
 {"mediaOnly":true,"path":"/work/footage/street.mp4","type":"import"}
 {"ops":[{"clip":"footage","edge":"out","frames":-12,"op":"trim","ripple":true},{"clip":"footage","enabled":false,"index":1,"op":"fx-set","params":{"exposure":0.3,"saturation":null,"tint":{"keys":[{"at":0,"interp":"linear","value":0.0},{"at":48,"interp":"linear","value":0.2}]}}}],"revision":7,"type":"edit"}
+{"ops":[{"clip":"footage","edge":"in","frames":6,"op":"trim","ripple":false},{"alone":true,"clip":"footage","frames":-4,"op":"roll"},{"clip":"footage","frames":8,"op":"slip"},{"clip":"footage","frames":-8,"op":"slide"},{"clip":"footage","frames":24,"op":"move","track":"V2"}],"revision":7,"type":"edit"}
+{"ops":[{"at":48,"clip":"footage","op":"split","tail":"footage-2"},{"at":72,"op":"blade","sequence":"s1","tracks":["V1","A1"]},{"clips":["word"],"op":"delete"},{"clips":["sound"],"op":"ripple-delete"},{"clips":["footage-2"],"op":"extract"},{"from":24,"op":"lift","sequence":"s1","to":48,"tracks":["V1"]}],"revision":7,"type":"edit"}
+{"ops":[{"angle":"cam-b","caption":"A rainy street","clip":"footage","enabled":true,"name":"Street","op":"set","parent":"word","props":{"opacity":0.9,"x":{"keys":[{"at":0,"interp":"hold","value":0.0},{"at":12,"interp":"ease-in","value":0.1},{"at":24,"interp":"ease-out","value":0.2},{"at":36,"interp":"ease","value":0.3},{"at":48,"interp":"0.25,0.1,0.25,1","value":0.4}]},"y":null},"retime":"blend"},{"clip":"footage","op":"speed","speed":"2"},{"clip":"sound","op":"speed","ramp":[{"at":0,"interp":"ease","speed":"1"},{"at":48,"speed":"1/2"}]}],"revision":7,"type":"edit"}
+{"ops":[{"clip":"footage","fx":"blur.gaussian","index":0,"op":"fx-add","params":{"radius":12.0}},{"clip":"footage","index":0,"op":"fx-move","to":1},{"clip":"footage","index":1,"op":"fx-flatten"},{"clip":"footage","index":0,"op":"fx-remove"}],"revision":7,"type":"edit"}
+{"ops":[{"align":"center","frames":12,"from":"footage","fx":"dissolve","id":"t1","op":"transition-add","params":{"curve":"smooth"},"to":"footage-2"},{"align":"start","frames":24,"id":"t1","op":"transition-set","params":{"curve":null}},{"id":"t1","op":"transition-remove"}],"revision":7,"type":"edit"}
+{"ops":[{"id":"music","name":"Music","op":"bus-add","sequence":"s1","to":"master"},{"bus":"music","name":"Score","op":"bus-set","params":{"gain":-3.0},"sequence":"s1","to":"master"},{"bus":"music","fx":"audio.eq","index":0,"op":"bus-fx-add","params":{"lowCut":80.0},"sequence":"s1"},{"bus":"music","enabled":false,"index":0,"op":"bus-fx-set","params":{"lowCut":120.0},"sequence":"s1"},{"bus":"music","index":0,"op":"bus-fx-remove","sequence":"s1"},{"bus":"music","op":"bus-remove","sequence":"s1"}],"revision":7,"type":"edit"}
+{"ops":[{"clip":"footage","ellipse":[0.3,0.2,0.7,0.8],"index":0,"inverted":false,"mode":"add","name":"face","op":"mask-add","params":{"feather":4.0}},{"clip":"footage","op":"mask-add","rect":[0.1,0.1,0.9,0.9]},{"clip":"footage","closed":true,"inverted":true,"mode":"subtract","name":"face","op":"mask-set","params":{"feather":{"keys":[{"at":0,"interp":"linear","value":4.0},{"at":48,"interp":"linear","value":12.0}]}},"points":[[0.3,0.2],[0.7,0.2],[0.5,0.8]],"soft":[0.0,0.5,0.0]},{"clip":"footage","name":"face","op":"mask-remove"}],"revision":7,"type":"edit"}
+{"ops":[{"at":96,"frames":48,"ids":["b-roll","b-roll-sound"],"media":"m1","mode":"ripple","op":"insert","sequence":"s1","sourceIn":24,"tracks":["V1","A1"]},{"at":0,"frames":48,"generator":{"fx":"title","params":{"color":"#e08030","text":"Hello"}},"ids":["card"],"mode":"replace","op":"overwrite","sequence":"s1","sourceIn":0,"tracks":["V2"]}],"revision":7,"type":"edit"}
+{"ops":[{"at":48,"color":"red","frames":12,"id":"mk1","name":"Beat","note":"cut here","op":"add-marker","sequence":"s1"},{"at":60,"color":"blue","frames":6,"marker":"mk1","name":"Downbeat","note":"cut on this","op":"set-marker"},{"id":"mk1","op":"remove-marker"}],"revision":7,"type":"edit"}
+{"ops":[{"clips":["footage","sound"],"op":"link"},{"clips":["footage","sound"],"op":"unlink"},{"clips":["word"],"op":"attach","to":"footage"},{"clips":["word"],"op":"detach"}],"revision":7,"type":"edit"}
+{"ops":[{"id":"V3","kind":"video","name":"Titles","op":"add-track","sequence":"s1"},{"bus":"music","enabled":true,"locked":false,"muted":true,"name":"Dialogue","op":"set-track","role":"dialogue","sequence":"s1","syncLocked":false,"track":"A1"},{"op":"remove-track","sequence":"s1","track":"V3"}],"revision":7,"type":"edit"}
+{"ops":[{"color":"rec709","height":1080,"id":"s2","name":"Teaser","op":"add-sequence","rate":{"den":1001,"num":24000},"sampleRate":48000,"start":"01:00:00:00","width":1920},{"height":1920,"name":"Social","op":"add-sequence","rate":"30","width":1080},{"color":"rec2100-pq","height":2160,"name":"Teaser UHD","op":"set-sequence","rate":23.976,"sampleRate":96000,"sequence":"s2","start":"00:59:50:00","width":3840},{"op":"remove-sequence","sequence":"s2"}],"revision":7,"type":"edit"}
 {"revision":7,"type":"undo"}
 {"revision":7,"type":"redo"}
 {"proposalId":"proposal-18eae86a5c33e398-0","revision":7,"type":"accept"}
 {"proposalId":"proposal-18eae86a5c33e398-0","revision":7,"type":"reject"}
 {"proposalId":"proposal-18eae86a5c33e398-0","revision":7,"type":"forward"}
 {"apiKey":"sk-example-0000","apiMode":"responses","at":2.5,"baseUrl":"https://models.example.com/v1","cloud":true,"conversation":"c-2026-11-24-064904","focus":{"clip":"footage","fromFrame":48,"scope":"clip","toFrame":120},"mcpConfigVersion":3,"mcpEnabled":true,"model":"example-large","permissions":"accept-edits","provider":"openai","text":"Tighten the first cut by half a second","type":"agent"}
+{"apiKey":"sk-example-0000","at":2.5,"cloud":false,"conversation":"c-2026-11-24-064904","focus":{"clip":null,"fromFrame":48,"scope":"range","toFrame":120},"mcpConfigVersion":0,"mcpEnabled":false,"model":"example-small","permissions":"ask","provider":"anthropic","text":"Cut the pause out of this range","type":"agent"}
+{"cloud":false,"focus":{"clip":"footage","fromFrame":0,"scope":"sequence","toFrame":96},"mcpConfigVersion":3,"mcpEnabled":true,"permissions":"auto","provider":"claude-code","text":"Make the whole cut land on the beat","type":"agent"}
+{"cloud":false,"mcpConfigVersion":0,"mcpEnabled":false,"provider":"codex","text":"Add a title card","type":"agent"}
 {"at":2.5,"focus":{"clip":"footage","fromFrame":48,"scope":"clip","toFrame":120},"text":"Keep the music as it is","type":"agent_steer"}
 {"apiKey":"sk-example-0000","apiMode":"responses","baseUrl":"https://models.example.com/v1","cloud":true,"count":2,"mcpConfigVersion":3,"mcpEnabled":true,"model":"example-large","provider":"openai","text":"Give the opening more energy","type":"agent_versions"}
+{"apiKey":"sk-example-0000","apiMode":"chat","baseUrl":"https://models.example.com/v1","cloud":false,"count":3,"mcpConfigVersion":0,"mcpEnabled":false,"model":"example-large","provider":"openai","text":"Give the opening more energy","type":"agent_versions"}
 {"type":"abort"}
 {"type":"play"}
 {"type":"pause"}
 {"position":2.5,"scrub":true,"type":"seek"}
 {"type":"volume","value":0.5}
 {"codec":"prores_hq","name":"Final cut","output":"deliveries/","quality":"master","sequence":"s1","type":"export"}
+{"codec":"h264","quality":"preview","type":"export"}
+{"codec":"hevc","output":"deliveries/full.mp4","quality":"full","type":"export"}
+{"codec":"hevc_hdr","name":"Review copy","quality":"review","sequence":"s1","type":"export"}
 {"jobId":"render-18eae86a5c33e398-1","type":"export_cancel"}
 {"type":"render_queue"}
 {"format":"srt","path":"deliveries/final.srt","sequence":"s1","track":"S1","type":"export_captions"}
+{"format":"vtt","path":"deliveries/final.vtt","sequence":"s1","track":"S1","type":"export_captions"}
 {"sequence":"s1","type":"loudness"}
 {"sequence":"s1","time":1.5,"type":"scope_signal"}
 {"media":"m1","type":"media_info"}
@@ -47,9 +72,19 @@
 {"media":"shot","type":"media_make_cancel"}
 {"media":"shot","type":"recipe_get"}
 {"add":"guide","key":"prompt","line":2,"media":"shot","nth":1,"remove":true,"restore":2,"text":"kerf-recipe 1\ngenerate model=video prompt=\"a basketball\" out={a.mp4}\n","type":"recipe_edit","value":"a basketball","was":"kerf-recipe 1\ngenerate model=video prompt=\"a ball\" out={a.mp4}\n"}
+{"key":"prompt","line":2,"media":"shot","nth":0,"remove":false,"type":"recipe_edit","value":"a basketball","was":"kerf-recipe 1\ngenerate model=video prompt=\"a ball\" out={a.mp4}\n"}
+{"key":"seed","line":2,"media":"shot","nth":0,"remove":false,"type":"recipe_edit","was":"kerf-recipe 1\ngenerate model=video prompt=\"a ball\" out={a.mp4}\n"}
+{"key":"","line":0,"media":"shot","nth":0,"remove":false,"text":"kerf-recipe 1\ngenerate model=video prompt=\"a basketball\" out={a.mp4}\n","type":"recipe_edit","was":"kerf-recipe 1\ngenerate model=video prompt=\"a ball\" out={a.mp4}\n"}
+{"add":"guide","key":"","line":0,"media":"shot","nth":0,"remove":false,"type":"recipe_edit","was":"kerf-recipe 1\ngenerate model=video prompt=\"a ball\" out={a.mp4}\n"}
+{"add":"model","key":"","line":0,"media":"shot","nth":0,"remove":false,"type":"recipe_edit","was":"kerf-recipe 1\ngenerate model=video prompt=\"a ball\" out={a.mp4}\n"}
+{"add":"join","key":"","line":0,"media":"shot","nth":0,"remove":false,"type":"recipe_edit","was":"kerf-recipe 1\ngenerate model=video prompt=\"a ball\" out={a.mp4}\n"}
+{"key":"","line":2,"media":"shot","nth":0,"remove":true,"type":"recipe_edit","was":"kerf-recipe 1\ngenerate model=video prompt=\"a ball\" out={a.mp4}\n"}
+{"key":"","line":0,"media":"shot","nth":0,"remove":false,"restore":2,"type":"recipe_edit","was":"kerf-recipe 1\ngenerate model=video prompt=\"a ball\" out={a.mp4}\n"}
 {"clip":"bounce","of":"said","type":"signal_from_sound"}
 {"clip":"ball","of":"matte","type":"shot_picture"}
+{"clip":"ball","of":"moves","type":"shot_picture"}
 {"clip":"ball","of":"matte","outside":[[0.1,0.9]],"points":[[0.42,0.3],[0.5,0.35]],"type":"shot_follow"}
+{"clip":"ball","of":"moves","outside":[],"points":[[0.42,0.3]],"type":"shot_follow"}
 {"media":"shot","type":"takes_read"}
 {"type":"models"}
 {"type":"projection_import"}
@@ -64,6 +99,10 @@
 {"type":"collab_consolidate"}
 {"at":1.5,"clip":"footage","effects":["color.basic",{"fx":"blur.gaussian","key":"blur-12","params":{"radius":12.0}}],"key":"browser","type":"effect_previews","width":320}
 {"action":"archive","archived":false,"id":"c-2026-11-24-064904","type":"conversations"}
+{"action":"list","type":"conversations"}
+{"action":"open","id":"c-2026-11-24-064904","type":"conversations"}
+{"action":"rename","id":"c-2026-11-24-064904","title":"Tighten the opening","type":"conversations"}
+{"action":"delete","id":"c-2026-11-24-064904","type":"conversations"}
 {"sequence":"s1","type":"check"}
 {"tracks":["A1","A2"],"type":"solo"}
 {"token":"kc_example_0000","type":"cloud_sign_in"}
