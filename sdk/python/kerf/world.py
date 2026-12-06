@@ -1403,20 +1403,9 @@ class WorldObject:
         return bool(self.handles) and self._cage_joints is not None and self._cage_weights is not None
 
     def _positions_gltf(self) -> Any:
-        """Vertex positions as the `.glb` stores them, if they were worked out for these
-        vertices about this middle already: float32 in the centered glTF frame,
-        `P_g = [x - mid_x, -(y - mid_y), -(z - mid_z)]`. The engine works them out
-        (`_glb_numbers`)."""
-        mid = (float(self.mid_world[0]), float(self.mid_world[1]), float(self.mid_world[2]))
-        src = self._gltf_source
-        if (
-            self._mesh_positions_gltf is not None
-            and src is not None
-            and src[0] is self._mesh_positions_world
-            and src[1] == mid
-        ):
-            return self._mesh_positions_gltf
-        return None
+        """Vertex positions as the `.glb` stores them: float32 in the centered glTF frame,
+        `P_g = [x - mid_x, -(y - mid_y), -(z - mid_z)]`, worked out by the engine."""
+        return self._glb_numbers(None, {}, 0.0)["positions"]
 
     def _glb_numbers(
         self,
@@ -1426,23 +1415,36 @@ class WorldObject:
     ) -> dict[str, Any]:
         """What the `.glb` holds in numbers, worked out by the engine (`kerf world cage`):
         `positions` in the file's frame and, of a cage with `handles`, the joints' `anchors`,
-        their `inverse_bind` matrices and the `channels` its `tracks` animate them by."""
+        their `inverse_bind` matrices and the `channels` its `tracks` animate them by.
+
+        The positions are kept for as long as the vertices and the middle they were worked
+        out from stay the same."""
         mid = (float(self.mid_world[0]), float(self.mid_world[1]), float(self.mid_world[2]))
-        pos_g = self._positions_gltf()
+        src = self._gltf_source
+        pos_g = None
+        if (
+            self._mesh_positions_gltf is not None
+            and src is not None
+            and src[0] is self._mesh_positions_world
+            and src[1] == mid
+        ):
+            pos_g = self._mesh_positions_gltf
+        world = None
+        if pos_g is None:
+            world = np.asarray(self._mesh_positions_world, dtype=np.float64)
+            if world.ndim != 2 or world.shape[1] != 3:
+                raise ValueError(f"an object's vertices are an (N, 3) array, got shape {world.shape}")
         if pos_g is not None and handles is None:
             return {"positions": pos_g}
         with tempfile.TemporaryDirectory(prefix="kerf_cage_") as tmp_s:
             tmp = Path(tmp_s)
             spec: dict[str, Any] = {"mid_world": list(mid), "out_dir": str(tmp / "out")}
-            if pos_g is None:
-                world = np.asarray(self._mesh_positions_world, dtype=np.float64)
-                if world.ndim != 2 or world.shape[1] != 3:
-                    raise ValueError(f"an object's vertices are an (N, 3) array, got shape {world.shape}")
+            if world is not None:
                 (tmp / "positions.f64").write_bytes(np.ascontiguousarray(world, dtype="<f8").tobytes())
                 spec["positions_f64_path"] = str(tmp / "positions.f64")
             if handles is not None:
                 spec["anchors_world"] = [[float(v) for v in h["anchor_world"]] for h in handles]
-                spec["tracks"] = [
+                moving = [
                     {
                         "handle": int(h_idx),
                         "keys": [
@@ -1457,9 +1459,12 @@ class WorldObject:
                     for h_idx, track in sorted(tracks.items())
                     if track
                 ]
-                spec["time_offset"] = float(self.time_offset)
-                spec["time_scale"] = float(self.time_scale)
-                spec["duration"] = float(duration_s)
+                if moving:
+                    # Only moving handles are timed.
+                    spec["tracks"] = moving
+                    spec["time_offset"] = float(self.time_offset)
+                    spec["time_scale"] = float(self.time_scale)
+                    spec["duration"] = max(0.05, float(duration_s))
             spec_p = tmp / "cage.json"
             spec_p.write_text(json.dumps(spec, allow_nan=False), encoding="utf-8")
             said = json.loads(_kerf_ran(_find_kerf_bin(), ["world", "cage", str(spec_p)]).stdout)

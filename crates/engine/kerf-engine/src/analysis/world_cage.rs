@@ -207,14 +207,17 @@ pub fn run_world_cage_spec(spec: &WorldCageSpec, base_dir: &Path) -> Result<Worl
         spec.anchors_world.iter().flatten().all(|v| v.is_finite()),
         "an anchor is not finite",
     )?;
-    said(
-        spec.time_scale.is_finite() && spec.time_scale != 0.0,
-        "time_scale is a finite number other than zero",
-    )?;
-    said(
-        spec.time_offset.is_finite() && spec.duration.is_finite(),
-        "time_offset and duration are finite",
-    )?;
+    if !spec.tracks.is_empty() {
+        // Only moving handles are timed: a cage at rest is built whatever its clip's time is.
+        said(
+            spec.time_scale.is_finite() && spec.time_scale != 0.0,
+            "time_scale is zero or not finite",
+        )?;
+        said(
+            spec.time_offset.is_finite() && spec.duration.is_finite(),
+            "time_offset or duration is not finite",
+        )?;
+    }
     said(
         spec.positions_f64_path.is_some() || !spec.anchors_world.is_empty(),
         "neither vertices nor a cage's anchors are given",
@@ -230,7 +233,7 @@ pub fn run_world_cage_spec(spec: &WorldCageSpec, base_dir: &Path) -> Result<Worl
         }
         if before.is_some_and(|b| track.handle <= b) {
             return Err(EngineError::msg(
-                "tracks are in the order of their handles, one for each".to_owned(),
+                "tracks are not in the order of their handles, one for each".to_owned(),
             ));
         }
         before = Some(track.handle);
@@ -253,7 +256,7 @@ pub fn run_world_cage_spec(spec: &WorldCageSpec, base_dir: &Path) -> Result<Worl
         let path = base_dir.join(given);
         let raw = std::fs::read(&path)
             .map_err(|e| EngineError::msg(format!("reading vertices {}: {e}", path.display())))?;
-        if raw.is_empty() || !raw.len().is_multiple_of(24) {
+        if !raw.len().is_multiple_of(24) {
             return Err(EngineError::msg(format!(
                 "vertices {} are {} bytes, not 24 for each",
                 path.display(),
@@ -287,7 +290,7 @@ pub fn run_world_cage_spec(spec: &WorldCageSpec, base_dir: &Path) -> Result<Worl
             .collect();
         Some(write("inverse_bind.f32", &bytes)?)
     };
-    let channels = spec
+    let channels: Vec<CageChannel> = spec
         .tracks
         .iter()
         .map(|track| {
@@ -301,6 +304,18 @@ pub fn run_world_cage_spec(spec: &WorldCageSpec, base_dir: &Path) -> Result<Worl
             )
         })
         .collect();
+    for c in &channels {
+        // What JSON has no number for would be answered as `null`.
+        let finite = c.times.iter().all(|v| v.is_finite())
+            && c.translations.iter().flatten().all(|v| v.is_finite())
+            && c.rotations.iter().flatten().all(|v| v.is_finite());
+        if !finite {
+            return Err(EngineError::msg(format!(
+                "the keys of handle {} are not finite numbers in the clip's time",
+                c.handle
+            )));
+        }
+    }
     Ok(WorldCageReport {
         positions_path,
         vertex_count,
