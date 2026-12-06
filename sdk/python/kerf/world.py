@@ -386,6 +386,13 @@ class SE3:
     Axes: `+X` right, `+Y` down, `+Z` away from viewer (units of frame height `H = 1.0`).
     Matches `kerf-geom::lie::Se3` and `kerf-compose` `lifted()` Euler factorization
     `R = Ry(ry) * Rx(rx) * Rz(rz)`.
+
+    This arithmetic stays in Python on purpose, though the engine does the SDK's heavy
+    computing: one pose takes microseconds here, and asking `kerf` for it means starting a
+    process (about 15 ms), thousands of times slower. A script composes, inverts and
+    interpolates poses one at a time as it steers a world, so they are worked out where the
+    script runs. What is computed in bulk (a track sampled at many times, a cage's keys) goes
+    to the engine in one run: `kerf world track --sample-at`, `kerf world cage`.
     """
 
     R: tuple[Vec3, Vec3, Vec3] = (

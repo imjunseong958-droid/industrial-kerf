@@ -1020,10 +1020,11 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
             "picture",
             "world-frames",
             "world-build-sizes",
-            "world-cage"
+            "world-cage",
+            "scene"
         ])
     );
-    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\", \"world-cage\")".to_owned());
+    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\", \"world-cage\", \"scene\")".to_owned());
 }
 
 #[test]
@@ -2832,6 +2833,249 @@ fn kerf_world_cage_puts_an_object_and_its_handles_in_its_files_frame() {
     std::fs::write(&spec_path, wrong.to_string()).unwrap();
     let (_, stderr, ok) = kerf_direct(&["world", "cage", spec_path.to_str().unwrap()]);
     assert!(!ok && stderr.contains("2 anchors"), "{stderr}");
+}
+
+/// `kerf scene`, asked to build: a box in a group, a triangle given as numbers and a
+/// keyframed slide come out as one `.glb` that holds them as they were described.
+#[test]
+fn kerf_scene_builds_the_glb_a_script_described() {
+    const EXTRAS: &str = r#"{"a":2,"big":123456789012345678901234567890}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let bytes_of =
+        |values: &[f64]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    std::fs::write(
+        dir.path().join("p.bin"),
+        bytes_of(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+    )
+    .unwrap();
+    let corners: Vec<u8> = [0u32, 1, 2].iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(dir.path().join("i.bin"), corners).unwrap();
+    let node = |name: &str, pos: [f64; 3]| serde_json::json!({ "name": name, "pos": pos });
+    let material = |color: serde_json::Value| {
+        serde_json::json!({
+            "color": color, "roughness": 0.4, "metallic": 0.0, "emissive_strength": 1.0,
+            "double_sided": false, "unlit": false,
+        })
+    };
+    let mut crate_node = node("crate", [0.0, 0.0, 0.0]);
+    crate_node["parent"] = 0.into();
+    let spec = serde_json::json!({
+        "op": "build", "name": "yard", "out": "yard.glb",
+        // Extras are JSON text, which goes in the file to the letter.
+        "asset_extras": EXTRAS,
+        "ops": [
+            { "op": "group", "node": node("g", [1.0, 2.0, 3.0]) },
+            { "op": "shape", "shape": { "kind": "box", "size": [2.0, 1.0, 4.0], "uv_scale": [1.0, 1.0] },
+              "node": crate_node, "material": material(serde_json::json!({ "hex": [255, 0, 0, 255] })) },
+            { "op": "mesh", "positions": "p.bin", "indices": "i.bin", "indices_u32": false,
+              "node": node("tri", [0.0, 0.0, 0.0]),
+              "material": material(serde_json::json!({ "numbers": [0.25, 0.5, 0.75] })) },
+            { "op": "animate", "node": 1, "times": [0.0, 1.0], "name": "slide",
+              "translations": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]] },
+        ],
+    });
+    let spec_path = dir.path().join("scene.json");
+    std::fs::write(&spec_path, spec.to_string()).unwrap();
+    let (stdout, stderr, ok) = kerf_direct(&["scene", spec_path.to_str().unwrap()]);
+    assert!(ok, "kerf scene failed: stdout={stdout} stderr={stderr}");
+    let said: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(
+        (&said["nodes"], &said["meshes"]),
+        (&3.into(), &2.into()),
+        "{said}"
+    );
+
+    // The file: a header, the description as JSON, then the numbers.
+    let glb = std::fs::read(said["out"].as_str().unwrap()).unwrap();
+    assert_eq!(said["bytes"], glb.len());
+    let word = |at: usize| u32::from_le_bytes(glb[at..at + 4].try_into().unwrap()) as usize;
+    assert_eq!((&glb[..4], word(4), word(8)), (&b"glTF"[..], 2, glb.len()));
+    assert_eq!(&glb[16..20], b"JSON");
+    let gltf: serde_json::Value = serde_json::from_slice(&glb[20..20 + word(12)]).unwrap();
+    let bin = &glb[20 + word(12) + 8..];
+    let json = std::str::from_utf8(&glb[20..20 + word(12)]).unwrap();
+    assert!(json.contains(&format!("\"extras\":{EXTRAS}")), "{json}");
+    let floats = |accessor: &serde_json::Value| -> Vec<f32> {
+        let a = &gltf["accessors"][accessor.as_u64().unwrap() as usize];
+        let view = &gltf["bufferViews"][a["bufferView"].as_u64().unwrap() as usize];
+        let from = view["byteOffset"].as_u64().unwrap_or(0) as usize;
+        let per = match a["type"].as_str().unwrap() {
+            "SCALAR" => 1,
+            "VEC3" => 3,
+            other => panic!("{other}"),
+        };
+        let many = a["count"].as_u64().unwrap() as usize * per;
+        bin[from..from + many * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect()
+    };
+
+    let names: Vec<&str> = gltf["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["g", "crate", "tri"]);
+    assert_eq!(
+        gltf["nodes"][0]["translation"],
+        serde_json::json!([1.0, 2.0, 3.0])
+    );
+    assert_eq!(gltf["nodes"][0]["children"], serde_json::json!([1]));
+    assert_eq!(gltf["scenes"][0]["nodes"], serde_json::json!([0, 2]));
+
+    // The box: four corners to a face, as wide, tall and deep as asked, about its middle.
+    let crate_mesh = &gltf["meshes"][gltf["nodes"][1]["mesh"].as_u64().unwrap() as usize];
+    let part = &crate_mesh["primitives"][0];
+    let at = &gltf["accessors"][part["attributes"]["POSITION"].as_u64().unwrap() as usize];
+    assert_eq!(at["count"], 24);
+    assert_eq!(at["min"], serde_json::json!([-1.0, -0.5, -2.0]));
+    assert_eq!(at["max"], serde_json::json!([1.0, 0.5, 2.0]));
+    assert_eq!(
+        gltf["accessors"][part["indices"].as_u64().unwrap() as usize]["count"],
+        36
+    );
+    let red = &gltf["materials"][part["material"].as_u64().unwrap() as usize];
+    assert_eq!(
+        red["pbrMetallicRoughness"]["baseColorFactor"],
+        serde_json::json!([1.0, 0.0, 0.0, 1.0])
+    );
+    assert_eq!(red["pbrMetallicRoughness"]["roughnessFactor"], 0.4);
+
+    // The triangle came without normals: it is given the one its face has.
+    let tri = &gltf["meshes"][gltf["nodes"][2]["mesh"].as_u64().unwrap() as usize]["primitives"][0];
+    assert_eq!(
+        floats(&tri["attributes"]["POSITION"]),
+        [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    );
+    assert_eq!(
+        floats(&tri["attributes"]["NORMAL"]),
+        [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]
+    );
+    // A colour given as numbers is what the eye sees; the file holds the light it stands for.
+    let grey = gltf["materials"][tri["material"].as_u64().unwrap() as usize]
+        ["pbrMetallicRoughness"]["baseColorFactor"][1]
+        .as_f64()
+        .unwrap();
+    assert!((grey - 0.214_041_14).abs() < 1e-6, "{grey}");
+
+    // The slide moves the box, from where it is to a unit along `x`, over a second.
+    let slide = &gltf["animations"][0];
+    assert_eq!(slide["name"], "slide");
+    assert_eq!(
+        slide["channels"][0]["target"],
+        serde_json::json!({ "node": 1, "path": "translation" })
+    );
+    let sampler = &slide["samplers"][0];
+    assert_eq!(floats(&sampler["input"]), [0.0, 1.0]);
+    assert_eq!(floats(&sampler["output"]), [0.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+
+    // A triangle with a corner there is no vertex for is refused, and no file is left half made.
+    std::fs::write(
+        dir.path().join("i.bin"),
+        [0u32, 1, 3]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    )
+    .unwrap();
+    std::fs::remove_file(dir.path().join("yard.glb")).unwrap();
+    let (_, stderr, ok) = kerf_direct(&["scene", spec_path.to_str().unwrap()]);
+    assert!(!ok && stderr.contains("3 vertices"), "{stderr}");
+    assert!(!dir.path().join("yard.glb").exists());
+
+    // So is a shape cut finer than any file could hold, before anything is laid out for it.
+    let mut fine = spec.clone();
+    fine["ops"] = serde_json::json!([{
+        "op": "shape", "node": {}, "material": material(serde_json::json!({ "hex": [0, 0, 0, 255] })),
+        "shape": { "kind": "sphere", "radius": 1.0, "rings": 100_000, "segments": 100_000 },
+    }]);
+    std::fs::write(&spec_path, fine.to_string()).unwrap();
+    let (_, stderr, ok) = kerf_direct(&["scene", spec_path.to_str().unwrap()]);
+    assert!(!ok && stderr.contains("100000 by 100000"), "{stderr}");
+
+    // And a texture that is not a PNG.
+    std::fs::write(dir.path().join("t.png"), b"not a png").unwrap();
+    fine["ops"] = serde_json::json!([{ "op": "texture", "path": "t.png" }]);
+    std::fs::write(&spec_path, fine.to_string()).unwrap();
+    let (_, stderr, ok) = kerf_direct(&["scene", spec_path.to_str().unwrap()]);
+    assert!(!ok && stderr.contains("not a PNG"), "{stderr}");
+    assert!(!dir.path().join("yard.glb").exists());
+}
+
+/// `kerf scene`, asked for a texture: a checkerboard of the two colours is written as a PNG
+/// of the size asked, its cells the size the count makes them; one with grain is the same
+/// picture for the same seed and another for another.
+#[test]
+fn kerf_scene_makes_a_texture_from_its_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = |spec: serde_json::Value| -> (u32, u32, Vec<u8>) {
+        let spec_path = dir.path().join("texture.json");
+        std::fs::write(&spec_path, spec.to_string()).unwrap();
+        let (stdout, stderr, ok) = kerf_direct(&["scene", spec_path.to_str().unwrap()]);
+        assert!(ok, "kerf scene failed: stdout={stdout} stderr={stderr}");
+        let said: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+        let file = std::fs::File::open(said["out"].as_str().unwrap()).unwrap();
+        let mut reader = png::Decoder::new(std::io::BufReader::new(file))
+            .read_info()
+            .unwrap();
+        let mut pixels = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        assert_eq!(info.color_type, png::ColorType::Rgb);
+        assert_eq!(
+            (&said["width"], &said["height"]),
+            (&info.width.into(), &info.height.into())
+        );
+        pixels.truncate(info.buffer_size());
+        (info.width, info.height, pixels)
+    };
+
+    let (a, b) = ([232u8, 234, 240], [44u8, 49, 64]);
+    let (w, h, pixels) = made(serde_json::json!({
+        "op": "texture", "kind": "checker", "width": 8, "height": 4, "out": "c.png",
+        "a": a, "b": b, "cells": 2,
+    }));
+    assert_eq!((w, h), (8, 4));
+    for y in 0..4 {
+        for x in 0..8 {
+            let at = (y * 8 + x) * 3;
+            let wanted = if (x / 4 + y / 2) % 2 == 0 { a } else { b };
+            assert_eq!(pixels[at..at + 3], wanted, "pixel {x},{y}");
+        }
+    }
+
+    let wood = |seed: u64| {
+        made(serde_json::json!({
+            "op": "texture", "kind": "wood", "width": 32, "height": 32, "out": "w.png",
+            "base": [150, 110, 70], "grain": [90, 60, 35], "planks": 4, "seed": seed,
+        }))
+        .2
+    };
+    let first = wood(7);
+    assert_eq!(first, wood(7));
+    assert_ne!(first, wood(8));
+
+    // A texture with no pixels is refused.
+    let spec_path = dir.path().join("texture.json");
+    let none = serde_json::json!({
+        "op": "texture", "kind": "checker", "width": 0, "height": 4, "out": "n.png",
+        "a": a, "b": b, "cells": 2,
+    });
+    std::fs::write(&spec_path, none.to_string()).unwrap();
+    let (_, stderr, ok) = kerf_direct(&["scene", spec_path.to_str().unwrap()]);
+    assert!(!ok && stderr.contains("0 by 4"), "{stderr}");
+    assert!(!dir.path().join("n.png").exists());
+
+    // So is one of more cells than it could have pixels to show them with.
+    let mut many = none.clone();
+    many["width"] = 8.into();
+    many["cells"] = i64::MAX.into();
+    std::fs::write(&spec_path, many.to_string()).unwrap();
+    let (_, stderr, ok) = kerf_direct(&["scene", spec_path.to_str().unwrap()]);
+    assert!(!ok && stderr.contains("cells"), "{stderr}");
 }
 
 /// `kerf world build`: a disc that slides right over a flat background, with no depth
