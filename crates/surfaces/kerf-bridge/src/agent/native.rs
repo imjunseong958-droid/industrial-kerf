@@ -14,9 +14,9 @@ use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::backend::{Backend, Capabilities, ProviderRef};
-use super::{chosen_permissions, Abort, Steer};
+use super::chosen_permissions;
 use kerf_agent::AgentEvent;
+use kerf_backends::{Abort, Backend, Capabilities, ProviderRef, Steer};
 use kerf_mcp::permissions::Mode;
 
 pub(super) fn native_agent(

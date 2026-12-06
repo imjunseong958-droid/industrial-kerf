@@ -16,6 +16,7 @@
 //! [`PreviewStatus::Other`]) is never sent.
 
 use crate::{CommandName, ShotOf};
+use kerf_agent::as_said;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -1806,13 +1807,6 @@ fn texts<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::E
                 .collect()
         })
         .unwrap_or_default())
-}
-
-/// A field as said, or its default when what was said is not of its type.
-pub(crate) fn as_said<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
-    deserializer: D,
-) -> Result<T, D::Error> {
-    Ok(serde_json::from_value(Value::deserialize(deserializer)?).unwrap_or_default())
 }
 
 /// A list, each item read on its own as [`as_said`] reads a field: one said otherwise is

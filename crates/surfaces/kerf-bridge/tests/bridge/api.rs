@@ -6,7 +6,7 @@
 
 use crate::{poll, send};
 use kerf_bridge::{serve_mcp, Bridge, SERVE_MCP};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1277,4 +1277,203 @@ fn track_camera_bridge_wire_round_trip_and_plan() {
         "shapes sliding left must yield a camera going right, got {x}"
     );
     assert!(pan.abs() < 0.5, "and not one that turns, got {pan}");
+}
+
+/// The `kerf-bridge` program on a project, with what it writes read a line at a time.
+struct Served {
+    program: std::process::Child,
+    input: Option<std::process::ChildStdin>,
+    lines: std::sync::mpsc::Receiver<Value>,
+}
+
+impl Served {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test runs the program it checks, and ends it itself"
+    )]
+    fn on(project: &Project) -> Self {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+        let mut program = Command::new(env!("CARGO_BIN_EXE_kerf-bridge"))
+            .arg("--dir")
+            .arg(&project.0)
+            .arg("--kerfd")
+            .arg(kerfd())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("kerf-bridge starts");
+        let input = program.stdin.take();
+        let output = std::io::BufReader::new(program.stdout.take().expect("its stdout"));
+        let (said, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in output.lines().map_while(Result::ok) {
+                let line = serde_json::from_str(&line).expect("each line it writes is JSON");
+                if said.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            program,
+            input,
+            lines,
+        }
+    }
+
+    fn say(&mut self, line: &str) {
+        use std::io::Write;
+        let input = self.input.as_mut().expect("its stdin");
+        writeln!(input, "{line}").expect("it takes a line");
+        input.flush().expect("it takes a line");
+    }
+
+    /// The next line it writes that `wanted` holds of, with those passed over on the way.
+    fn next(&mut self, wanted: impl Fn(&Value) -> bool) -> (Value, Vec<Value>) {
+        let mut passed = Vec::new();
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(Duration::from_secs(60))
+                .unwrap_or_else(|_| panic!("the line never came; it wrote {passed:?}"));
+            if wanted(&line) {
+                return (line, passed);
+            }
+            passed.push(line);
+        }
+    }
+
+    /// Its exit status once it has ended, which it does soon.
+    fn ended(&mut self) -> Option<i32> {
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(status) = self.program.try_wait().expect("it is this test's") {
+                return status.code();
+            }
+            assert!(Instant::now() < until, "kerf-bridge did not end");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Its exit status once its input has ended.
+    fn ends(mut self) -> Option<i32> {
+        drop(self.input.take());
+        self.ended()
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        let _ = self.program.kill();
+        let _ = self.program.wait();
+    }
+}
+
+/// Another program holds a project through the bridge with nothing but lines of JSON: it is
+/// told the wire's version before anything else, its commands are taken as the editor's
+/// are, the events come numbered with none missing, and a line that is no command, or a
+/// command the bridge will not take, is answered by its number and its own id while the
+/// rest goes on.
+#[test]
+fn the_bridge_is_served_to_another_program_as_lines_of_json() {
+    let project = Project::new();
+    let mut served = Served::on(&project);
+
+    let (hello, before) = served.next(|_| true);
+    assert_eq!(before, Vec::<Value>::new());
+    assert_eq!(
+        hello,
+        json!({ "hello": { "wire": kerf_bridge::WIRE_VERSION, "kerf": env!("CARGO_PKG_VERSION") } })
+    );
+
+    served.say(r#"{"hello":{"wire":1}}"#);
+    served.say("not json");
+    served.say(r#"{"id":"a","command":{"type":"no_such_command"}}"#);
+    served.say(r#"{"id":5,"command":{"type":"seek","position":-1.0,"scrub":false}}"#);
+    // One it takes: the project holds no such proposal, and says so.
+    served.say(
+        r#"{"command":{"type":"preview","proposalId":"proposal-none","start":0.0,"duration":1.0}}"#,
+    );
+    // And a line that is not text at all is answered as any other that does not read.
+    {
+        use std::io::Write;
+        let input = served.input.as_mut().expect("its stdin");
+        input.write_all(b"\xff\xfe\n").expect("it takes a line");
+        input.flush().expect("it takes a line");
+    }
+    served.say(r#"{"id":[1],"command":{"type":"refresh"},"more":1}"#);
+
+    let mut seen = Vec::new();
+    let (unreadable, passed) = served.next(|line| line["error"]["line"] == 2);
+    seen.extend(passed);
+    assert_eq!(unreadable["error"]["code"], "UNREADABLE");
+    assert_eq!(unreadable["error"].get("id"), None);
+    let (unknown, passed) = served.next(|line| line["error"]["line"] == 3);
+    seen.extend(passed);
+    assert_eq!(unknown["error"]["code"], "UNREADABLE");
+    assert_eq!(unknown["error"]["id"], "a");
+    let (refused, passed) = served.next(|line| line["error"]["line"] == 4);
+    seen.extend(passed);
+    assert_eq!(refused["error"]["code"], "REFUSED");
+    assert_eq!(refused["error"]["id"], 5);
+
+    let (bytes, passed) = served.next(|line| line["error"]["line"] == 6);
+    seen.extend(passed);
+    assert_eq!(bytes["error"]["code"], "UNREADABLE");
+    let (more, passed) = served.next(|line| line["error"]["line"] == 7);
+    seen.extend(passed);
+    assert_eq!(more["error"]["code"], "UNREADABLE");
+    assert_eq!(more["error"]["id"], json!([1]));
+
+    // The project is there to read, as the editor reads it (a `state` with its document),
+    // and the command that was taken is answered by an event of the project's.
+    let has = |seen: &[Value], wanted: &dyn Fn(&Value) -> bool| {
+        seen.iter().any(|line| wanted(&line["event"]))
+    };
+    let state = |event: &Value| event["snapshot"]["document"].is_string();
+    let answered = |event: &Value| {
+        event["type"] == "error"
+            && event["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("proposal-none"))
+    };
+    while !(has(&seen, &state) && has(&seen, &answered)) {
+        let (line, passed) = served.next(|line| line.get("event").is_some());
+        assert_eq!(passed, Vec::<Value>::new(), "every error was read above");
+        seen.push(line);
+    }
+    let numbers: Vec<u64> = seen
+        .iter()
+        .filter_map(|line| line.get("seq").and_then(Value::as_u64))
+        .collect();
+    assert_eq!(numbers, (1..=numbers.len() as u64).collect::<Vec<_>>());
+    for line in &seen {
+        let event = line.get("event").expect("what is not an error is an event");
+        let read: kerf_bridge::Event =
+            serde_json::from_value(event.clone()).expect("an event reads as one");
+        assert!(!matches!(read, kerf_bridge::Event::Unknown), "{event}");
+    }
+    assert_eq!(served.ends(), Some(0));
+}
+
+/// A program written against another version of the wire is told so and the bridge ends,
+/// rather than going on being misread.
+#[test]
+fn a_program_of_another_wire_version_is_told_so_and_the_bridge_ends() {
+    let project = Project::new();
+    let mut served = Served::on(&project);
+    let theirs = kerf_bridge::WIRE_VERSION + 1;
+    served.say(&format!(r#"{{"id":1,"hello":{{"wire":{theirs}}}}}"#));
+    let (mismatch, _) = served.next(|line| line.get("error").is_some());
+    assert_eq!(mismatch["error"]["code"], "WIRE_MISMATCH");
+    assert_eq!(mismatch["error"]["id"], 1);
+    // It ends of its own accord, its input still open.
+    assert_eq!(served.ended(), Some(1));
+
+    // And a folder that is not there is not made into a project.
+    let missing = project.0.join("no-such-project");
+    let mut served = Served::on(&Project(missing.clone()));
+    assert_eq!(served.ended(), Some(1));
+    assert!(!missing.exists());
 }

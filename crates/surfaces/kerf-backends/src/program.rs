@@ -14,7 +14,7 @@ use std::thread;
 /// asked to end (SIGTERM to their process group on Unix), and what is left
 /// of them after [`GRACE`] is killed.
 #[derive(Clone, Default)]
-pub(crate) struct Abort(Arc<Mutex<Stopping>>);
+pub struct Abort(Arc<Mutex<Stopping>>);
 
 #[derive(Default)]
 struct Stopping {
@@ -26,7 +26,7 @@ struct Stopping {
 
 impl Abort {
     /// Stop the turn running, without waiting for it to end.
-    pub(crate) fn abort(&self) {
+    pub fn abort(&self) {
         let mut stopping = self.stopping();
         stopping.asked = true;
         if let Some(program) = stopping.running.take() {

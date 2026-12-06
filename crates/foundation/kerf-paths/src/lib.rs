@@ -5,13 +5,16 @@
 //! itself. Windows sets no `HOME`, so a place that reads it alone finds none of them there,
 //! and each place that read it for itself had to be taught so on its own. The cache and crash
 //! folders are found by their system's own rules, which name `HOME` only off Windows.
+//!
+//! And two things asked of any path: what it is in full ([`canonicalize`]), and where a
+//! program named as a person names one is ([`program_path`]).
 
 mod canonical;
 
 pub use canonical::canonicalize;
 
-use std::ffi::OsString;
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 
 /// The person's home folder: `HOME`, else `USERPROFILE`, which is what Windows sets. `None`
 /// when neither names one.
@@ -129,6 +132,26 @@ fn kerf_dir_on(
                 .map(|folder| folder.join("kerf"))
         }
     }
+}
+
+/// Where `program` is, as an absolute path: a bare name is looked up on
+/// `paths` (a `PATH` value), and a relative path is read against the
+/// working directory. `None` when there is no such file.
+pub fn program_path(program: &Path, paths: Option<&OsStr>) -> Option<PathBuf> {
+    let bare = !program.is_absolute()
+        && program
+            .parent()
+            .is_some_and(|parent| parent.as_os_str().is_empty());
+    let found = if bare {
+        std::env::split_paths(paths?)
+            .map(|folder| folder.join(program))
+            .find(|path| path.is_file())?
+    } else {
+        program.to_owned()
+    };
+    std::path::absolute(found)
+        .ok()
+        .filter(|path| path.is_file())
 }
 
 #[cfg(test)]

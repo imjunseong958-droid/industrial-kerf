@@ -21,10 +21,9 @@
 //! `codex exec` takes one request and ends: a message sent while a turn runs is not heard
 //! by it, and becomes the next turn.
 
-use crate::agent;
-use crate::agent::backend::{Backend, Capabilities, Driver, ProviderRef};
-use crate::agent::program::{result_summary_of, Abort};
-use crate::agent::server::{find_kerf_mcp, McpProgram};
+use crate::program::{result_summary_of, Abort};
+use crate::server::{find_kerf_mcp, McpProgram};
+use crate::{Backend, Capabilities, Driver, ProviderRef};
 use kerf_agent::{summarize_targets, AgentEvent, ToolResultSummary};
 use kerf_engine::process::sidecar::Sidecar;
 use kerf_mcp::permissions::{Mode, MODE_VARIABLE};
@@ -35,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 
-use crate::agent::server::{self, NAME as SERVER};
+use crate::server::{self, NAME as SERVER};
 /// The most of Codex's error output kept for a failed turn.
 const MAX_STDERR_BYTES: usize = 4 * 1024;
 
@@ -56,7 +55,8 @@ and 4D worlds as Python with the kerf `run` tool. Your own tools are held to wha
 chat's mode allows: you read the project and the web always and write files in the project \
 once edits are accepted. Keep replies short: say what you changed and where.";
 
-pub(crate) struct CodexSession {
+/// A chat on the person's own Codex: one conversation, a turn at a time.
+pub struct CodexSession {
     codex: PathBuf,
     directory: PathBuf,
     server: McpProgram,
@@ -70,11 +70,7 @@ pub(crate) struct CodexSession {
 }
 
 impl CodexSession {
-    pub(crate) fn new(
-        directory: &Path,
-        kerfd: &Path,
-        model: Option<String>,
-    ) -> Result<Self, String> {
+    pub fn new(directory: &Path, kerfd: &Path, model: Option<String>) -> Result<Self, String> {
         let codex = find_codex().ok_or(
             "Codex isn't installed. Install it (npm install -g @openai/codex), sign in by \
              running `codex` once in a terminal, then try again.",
@@ -181,7 +177,7 @@ impl CodexSession {
             self.session = None;
             return Err(format!(
                 "{}{}",
-                crate::agent::RESTORED_FAILED,
+                crate::RESTORED_FAILED,
                 failed_turn(
                     stream
                         .failure
@@ -655,12 +651,12 @@ impl Backend for CodexSession {
         }
     }
 
-    fn abort_handle(&self) -> agent::Abort {
-        agent::Abort::Sidecar(Self::abort_handle(self))
+    fn abort_handle(&self) -> crate::Abort {
+        crate::Abort::Sidecar(Self::abort_handle(self))
     }
 
-    fn steer_handle(&self) -> agent::Steer {
-        agent::Steer::NextTurn
+    fn steer_handle(&self) -> crate::Steer {
+        crate::Steer::NextTurn
     }
 
     fn set_permissions(&mut self, mode: Option<Mode>) {

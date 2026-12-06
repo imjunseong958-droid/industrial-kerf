@@ -2,17 +2,13 @@
 //! and what its events tell the editor.
 //!
 //! Which agent it is, is [`backend`]'s to say: Kerf's own loop on a model API ([`native`]),
-//! or a program of the person's own run headless beside the bridge ([`claude_code`],
-//! [`codex`]). Each is a file here that answers [`Backend`]. Kerf's own calls the tools of
-//! `kerf-mcp` in this process; a program is handed `kerf-mcp` as its MCP server ([`server`])
-//! and reaches Kerf through that alone. What such programs share is in [`program`].
+//! or a program of the person's own run headless beside the bridge (`kerf-backends`' Claude
+//! Code and Codex). Each answers [`Backend`]. Kerf's own calls the tools of `kerf-mcp` in
+//! this process; a program is handed `kerf-mcp` as its MCP server and reaches Kerf through
+//! that alone.
 
 mod backend;
-mod claude_code;
-mod codex;
 mod native;
-pub(crate) mod program;
-pub(crate) mod server;
 mod versions;
 
 use crate::event::{AgentState, AgentUpdate, ErrorEvent, NextStep, ToolState};
@@ -22,9 +18,9 @@ use crate::{
     conversations, emit, error, sessions, steps, AgentRequest, AgentSettings, Command, Event,
     Shared,
 };
-use backend::Backend;
-pub(crate) use backend::ProviderRef;
 use kerf_agent::AgentEvent;
+pub(crate) use kerf_backends::ProviderRef;
+use kerf_backends::{Abort, Backend, Steer, RESTORED_FAILED};
 use kerf_mcp::permissions::{Mode, Permissions};
 use kerf_runtime::RuntimeClient;
 use std::collections::VecDeque;
@@ -36,76 +32,6 @@ use versions::run_versions;
 
 /// The agent behind a chat, whichever it is: what it is to the bridge is [`Backend`].
 pub(crate) type Agent = Box<dyn Backend>;
-
-/// What stops an agent's turn.
-#[derive(Clone)]
-pub(crate) enum Abort {
-    /// A flag a loop of Kerf's own looks at between its steps.
-    Flag(Arc<AtomicBool>),
-    /// A program run beside the bridge, which is stopped as soon as it is asked.
-    Sidecar(program::Abort),
-}
-
-impl Abort {
-    fn abort(&self) {
-        match self {
-            Self::Flag(abort) => abort.store(true, Ordering::SeqCst),
-            Self::Sidecar(abort) => abort.abort(),
-        }
-    }
-}
-
-/// What takes something said while an agent's turn runs, by what becomes of it.
-#[derive(Clone)]
-pub(crate) enum Steer {
-    /// Taken between the agent's steps: the agent says so itself when it reads it
-    /// ([`AgentEvent::Steered`]), and gives back what it never read.
-    BetweenSteps(Arc<Mutex<VecDeque<String>>>),
-    /// Written straight into the running turn, which says nothing of having read it: the
-    /// bridge says it was sent.
-    Live(claude_code::Steer),
-    /// Not taken: it waits and is the next turn.
-    NextTurn,
-}
-
-impl Steer {
-    /// Whether what is sent is in the turn from then on with nothing said of it by the
-    /// agent, so that the bridge says it was sent.
-    fn said_by_bridge(&self) -> bool {
-        matches!(self, Self::Live(_))
-    }
-
-    fn send(&self, text: &str) -> bool {
-        match self {
-            Self::BetweenSteps(queue) => {
-                queue
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push_back(text.to_owned());
-                true
-            }
-            Self::Live(steer) => steer.send(text),
-            Self::NextTurn => false,
-        }
-    }
-
-    fn close(&self) {
-        if let Self::Live(steer) = self {
-            steer.close();
-        }
-    }
-
-    fn drain_unconsumed(&self) -> Vec<String> {
-        match self {
-            Self::BetweenSteps(queue) => queue
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .drain(..)
-                .collect(),
-            Self::Live(_) | Self::NextTurn => Vec::new(),
-        }
-    }
-}
 
 /// The person's permissions with the mode they chose in the editor in place
 /// of their file's: how many makings run on their own stays the file's say.
@@ -337,10 +263,6 @@ pub(crate) fn agent_worker(
         let _ = commands.send(Command::Refresh);
     }
 }
-
-/// How a turn on a session gone on from what was kept fails, so that it is
-/// tried once more on a fresh one.
-pub(crate) const RESTORED_FAILED: &str = "\u{0}restored: ";
 
 /// A follow-up message sent while a turn was running.
 #[derive(Clone, Debug)]

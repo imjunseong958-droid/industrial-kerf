@@ -41,6 +41,7 @@ members = [
     "crates/surfaces/kerf-runtime",
     "crates/surfaces/kerf-agent",
     "crates/surfaces/kerf-mcp",
+    "crates/surfaces/kerf-backends",
     "crates/surfaces/kerf-skills",
     "crates/surfaces/kerf-commands",
     "crates/surfaces/kerf-cli",
