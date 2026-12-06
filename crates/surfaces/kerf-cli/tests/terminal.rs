@@ -1016,10 +1016,11 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
             "proposals-json",
             "index",
             "world-build",
-            "world-observe"
+            "world-observe",
+            "picture"
         ])
     );
-    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\")".to_owned());
+    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\")".to_owned());
 }
 
 #[test]
@@ -2842,6 +2843,166 @@ fn kerf_world_build_makes_a_shell_and_a_moving_layer_in_front_of_it() {
         let (_, stderr, ok) = kerf_direct(&["world", "build", spec_path.to_str().unwrap()]);
         assert!(!ok && !stderr.contains("panicked"), "{key}: {stderr}");
     }
+}
+
+/// `kerf picture` finds what in a picture is not its border's colour, and with only the
+/// largest piece asked for leaves a speck out; guesses what the mask covers nearer than the
+/// rest; and molds it into a closed relief no wider than the mask, as high as was asked.
+#[test]
+fn kerf_picture_masks_a_disc_puts_it_in_front_and_molds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (64usize, 48usize);
+    // Off the middle, so a picture read mirrored or upside down is not the same one.
+    let from_disc = |x: f64, y: f64| ((x - 24.0).powi(2) + (y - 20.0).powi(2)).sqrt();
+    let disc = |x: usize, y: usize| from_disc(x as f64, y as f64) < 12.0;
+    let speck = |x: usize, y: usize| (4..8).contains(&x) && (38..42).contains(&y);
+    let mut rgb = vec![0u8; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let colour = if disc(x, y) || speck(x, y) {
+                [220, 40, 30]
+            } else {
+                [30, 60, 160]
+            };
+            rgb[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&colour);
+        }
+    }
+    std::fs::write(dir.path().join("p.rgb"), rgb).unwrap();
+    let spec_path = dir.path().join("picture.json");
+    let asked = |spec: serde_json::Value| -> serde_json::Value {
+        std::fs::write(&spec_path, spec.to_string()).unwrap();
+        let (stdout, stderr, ok) = kerf_direct(&["picture", spec_path.to_str().unwrap()]);
+        assert!(ok, "kerf picture failed: stdout={stdout} stderr={stderr}");
+        serde_json::from_str(stdout.trim()).unwrap()
+    };
+    let mask_of = |keep_largest: bool| -> Vec<u8> {
+        asked(serde_json::json!({
+            "op": "mask", "rgb_path": "p.rgb", "width": w, "height": h,
+            "border_frac": 0.06, "threshold": 34.0, "keep_largest": keep_largest,
+            "out": "mask.u8",
+        }));
+        std::fs::read(dir.path().join("mask.u8")).unwrap()
+    };
+    let every = mask_of(false);
+    let largest = mask_of(true);
+    assert_eq!(largest.len(), w * h);
+    for p in 0..w * h {
+        let (x, y) = (p % w, p / w);
+        // The mask is smoothed, so the outermost pixel of a shape may fall either way.
+        let well_inside = from_disc(x as f64, y as f64) < 10.0;
+        let well_outside = from_disc(x as f64, y as f64) > 14.0;
+        if well_inside {
+            assert!(largest[p] != 0 && every[p] != 0, "the disc at {x},{y}");
+        }
+        if well_outside {
+            assert_eq!(largest[p], 0, "nothing but the disc at {x},{y}");
+            let by_the_speck = (3..9).contains(&x) && (37..43).contains(&y);
+            assert!(
+                every[p] == 0 || by_the_speck,
+                "only disc and speck at {x},{y}"
+            );
+        }
+    }
+    assert!(
+        (5..7).all(|x| (39..41).all(|y| every[y * w + x] != 0)),
+        "the speck is in the mask of every piece"
+    );
+
+    asked(serde_json::json!({
+        "op": "nearness", "rgb_path": "p.rgb", "width": w, "height": h,
+        "mask": { "path": "mask.u8", "width": w, "height": h }, "out": "near.f32",
+    }));
+    let near: Vec<f32> = std::fs::read(dir.path().join("near.f32"))
+        .unwrap()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    assert_eq!(near.len(), w * h);
+    let nearest_behind = (0..w * h)
+        .filter(|p| largest[*p] == 0)
+        .map(|p| near[p])
+        .fold(0.0f32, f32::max);
+    let farthest_in_front = (0..w * h)
+        .filter(|p| largest[*p] != 0)
+        .map(|p| near[p])
+        .fold(1.0f32, f32::min);
+    assert!(
+        nearest_behind < farthest_in_front && near.iter().all(|v| (0.0..=1.0).contains(v)),
+        "{nearest_behind} {farthest_in_front}"
+    );
+
+    let mold = |mask: &str| {
+        asked(serde_json::json!({
+            "op": "mold", "rgb_path": "p.rgb", "width": w, "height": h,
+            "mask": { "path": mask, "width": w, "height": h },
+            "relief": 0.2, "grid": [32, 24], "solid_back": true,
+            "out_positions": "pos.f64", "out_uvs": "uv.f64", "out_indices": "tri.u32",
+        }))
+    };
+    let report = mold("mask.u8");
+    let floats = |name: &str| -> Vec<f64> {
+        std::fs::read(dir.path().join(name))
+            .unwrap()
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| f64::from_le_bytes(*b))
+            .collect()
+    };
+    let (positions, uvs) = (floats("pos.f64"), floats("uv.f64"));
+    let indices: Vec<u32> = std::fs::read(dir.path().join("tri.u32"))
+        .unwrap()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
+        .collect();
+    let vertices = report["vertices"].as_u64().unwrap() as usize;
+    assert_eq!(report["closed"], true, "{report}");
+    assert_eq!(positions.len(), vertices * 3);
+    assert_eq!(uvs.len(), vertices * 2);
+    assert_eq!(
+        indices.len() as u64,
+        report["triangles"].as_u64().unwrap() * 3
+    );
+    assert!(!indices.is_empty() && indices.iter().all(|i| (*i as usize) < vertices));
+    // Every corner is where its place in the picture says, and none is off the disc by more
+    // than a cell of the grid, two pixels wide.
+    let mut highest = f64::MIN;
+    for (corner, uv) in positions.chunks(3).zip(uvs.chunks(2)) {
+        assert!(
+            from_disc(uv[0] * 64.0, uv[1] * 48.0) < 12.0 + 3.0,
+            "{corner:?} {uv:?}"
+        );
+        assert!((corner[0] - (uv[0] - 0.5) * 64.0 / 48.0).abs() < 1e-12);
+        assert!((corner[1] - (0.5 - uv[1])).abs() < 1e-12);
+        highest = highest.max(corner[2]);
+    }
+    assert!((highest - 0.2).abs() < 1e-6, "{highest}");
+    let lowest = positions.chunks(3).map(|c| c[2]).fold(f64::MAX, f64::min);
+    assert!(
+        lowest < -0.02 && lowest > -0.2,
+        "the back is behind the picture, and shallower than the front: {lowest}"
+    );
+
+    // A mask with nothing in it leaves no triangle.
+    std::fs::write(dir.path().join("none.u8"), vec![0u8; w * h]).unwrap();
+    assert_eq!(mold("none.u8")["triangles"], 0);
+
+    // A picture file not of the size said is refused.
+    std::fs::write(
+        &spec_path,
+        serde_json::json!({
+            "op": "mask", "rgb_path": "p.rgb", "width": w + 1, "height": h,
+            "border_frac": 0.06, "threshold": 34.0, "out": "mask.u8",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (_, stderr, ok) = kerf_direct(&["picture", spec_path.to_str().unwrap()]);
+    assert!(!ok && stderr.contains("bytes"), "{stderr}");
 }
 
 /// `kerf world observe`: under a camera that stands still, a disc that crosses a wall is what

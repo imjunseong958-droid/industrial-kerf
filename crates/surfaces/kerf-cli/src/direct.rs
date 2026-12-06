@@ -768,6 +768,22 @@ pub(crate) fn run_loudness(
 /// The folder of Kerf's cache that keeps what is derived of a file with no project.
 const DERIVED_WITH_NO_PROJECT: &str = "derived";
 
+/// `kerf picture <spec.json>`: what the engine makes of one picture, as one line of JSON.
+pub(crate) fn run_picture(spec: &Path) -> Result<()> {
+    let raw =
+        std::fs::read_to_string(spec).map_err(|e| anyhow!("reading {}: {e}", spec.display()))?;
+    let abs = std::path::absolute(spec).unwrap_or_else(|_| spec.to_path_buf());
+    let base = abs
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let parsed: kerf_engine::analysis::picture::PictureSpec = serde_json::from_str(&raw)
+        .map_err(|e| crate::coded("USAGE", format!("parsing PictureSpec JSON: {e}")))?;
+    let report = kerf_engine::analysis::picture::run_picture_spec(&parsed, &base)
+        .map_err(|e| anyhow!("{e}"))?;
+    println!("{}", serde_json::to_string(&report)?);
+    Ok(())
+}
+
 /// No picture has more frames a second than this: a rate above it is a clock's.
 const MOST_FRAMES_A_SECOND: f64 = 1000.0;
 

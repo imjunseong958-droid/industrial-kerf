@@ -104,6 +104,9 @@ fn resting_distance() -> f64 {
 }
 
 // -- Pictures resized as Pillow resizes them --------------------------------------------------
+//
+// Across first, then down. Pillow turns that order for a picture more than a hundred times
+// taller than wide, so one that thin may come out a grey level apart from Pillow's.
 
 /// For each place of the smaller or larger line, the first source pixel it reads and what
 /// each one it reads counts for: a triangle as wide as the two pixels around it, or as the
@@ -140,7 +143,7 @@ fn triangle_weights(from: usize, to: usize) -> Vec<(usize, Vec<f64>)> {
 
 /// A picture of bytes, `channels` to a pixel, resized between its pixels in proportion,
 /// across and then down, in the whole numbers Pillow counts in.
-fn resized_bytes(
+pub(super) fn resized_bytes(
     src: &[u8],
     (w, h): (usize, usize),
     (ow, oh): (usize, usize),
@@ -242,7 +245,11 @@ fn resized_f32(src: &[f32], (w, h): (usize, usize), (ow, oh): (usize, usize)) ->
 }
 
 /// A picture of one byte a pixel, resized by taking the pixel each place falls in.
-fn resized_nearest(src: &[u8], (w, h): (usize, usize), (ow, oh): (usize, usize)) -> Vec<u8> {
+pub(super) fn resized_nearest(
+    src: &[u8],
+    (w, h): (usize, usize),
+    (ow, oh): (usize, usize),
+) -> Vec<u8> {
     if (w, h) == (ow, oh) {
         return src.to_vec();
     }
@@ -618,7 +625,11 @@ fn far_from_the_median(
 /// How near each pixel of a picture looks, 0 (far) to 1 (near), with nothing to measure it
 /// by: lower in the picture is nearer, sharper is nearer, and what `mask` covers is in front
 /// of what it does not, rounded toward its middle.
-fn nearness_guessed(rgb: &[u8], (w, h): (usize, usize), mask: Option<&[bool]>) -> Vec<f32> {
+pub(super) fn nearness_guessed(
+    rgb: &[u8],
+    (w, h): (usize, usize),
+    mask: Option<&[bool]>,
+) -> Vec<f32> {
     let luma: Vec<f32> = rgb
         .as_chunks::<3>()
         .0

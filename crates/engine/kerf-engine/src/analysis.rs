@@ -22,6 +22,7 @@ pub mod follows;
 pub mod homography_motion;
 pub mod interior_flow;
 pub mod loudness;
+pub mod picture;
 pub mod placed;
 pub mod proxy;
 pub mod qc;

@@ -320,6 +320,14 @@ What it derives is kept in the project's cache with `--dir`, else in Kerf's
 own, which `kerf cache clean` empties.
 The Python package's `analyze_video_beats_and_cuts` is this command.
 
+`kerf picture <spec.json>` works on one picture, with no project, as the spec's
+`op` asks: `mask` writes what is not the colour of the picture's border,
+`nearness` a guess of how near each pixel is, and `mold` the picture as a
+relief mesh (its corners, where each is in the picture, and its triangles).
+Pictures go in and come out as raw bytes in files the spec names, from the
+spec's own folder. The Python package's `extract_foreground_mask`,
+`estimate_depth_proxy` and `mold_frame_to_glb` are this command.
+
 When media is imported, `kerfd` indexes it in the background — one FFmpeg
 pass for scene cuts and a loudness envelope, a hundredth of a second at a
 time, from which pauses, loudest moments, onsets, and tempo are found and
