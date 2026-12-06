@@ -338,6 +338,54 @@ proptest! {
         }
     }
 
+    /// A motion made in two steps is the motion made in one, to the last digits a float
+    /// has, at every angle down to the smallest: the numbers a small turn is written with
+    /// lose none of their digits.
+    #[test]
+    fn a_motion_made_in_two_steps_is_the_motion_made_in_one(
+        axis in small_vec(1.0).prop_filter("an axis", |a| {
+            let n = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+            n > 0.1 && n <= 1.0
+        }),
+        angle_exp in -7.0..0.4_f64,
+        v in small_vec(5.0),
+        s_exp in -6.0..0.0_f64,
+    ) {
+        let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        let angle = 10f64.powf(angle_exp) / n;
+        let xi = Twist::new([axis[0] * angle, axis[1] * angle, axis[2] * angle], v);
+        let s = 10f64.powf(s_exp);
+        let two = Se3::exp(xi.scale(s)).compose(&Se3::exp(xi.scale(1.0 - s)));
+        let one = Se3::exp(xi);
+        prop_assert!(se3_close(&two, &one, 1e-13), "{two:?} vs {one:?}");
+        let back = one.log();
+        prop_assert!(vec_close(back.omega, xi.omega, 1e-13), "{back:?} vs {xi:?}");
+        prop_assert!(vec_close(back.v, xi.v, 1e-13), "{back:?} vs {xi:?}");
+    }
+
+    /// Tilt, pan and roll are read back as the same turn, to the last digits a float has,
+    /// close to straight up or down (at it, the two of them are one: `kerf-compose` holds
+    /// what is read there).
+    #[test]
+    fn tilt_pan_and_roll_are_read_back_as_the_same_turn_close_to_the_pole(
+        off_exp in -5.0..0.0_f64,
+        up in any::<bool>(),
+        pan in -180.0..180.0_f64,
+        roll in -180.0..180.0_f64,
+    ) {
+        let off = 10f64.powf(off_exp);
+        let tilt = if up { 90.0 - off } else { off - 90.0 };
+        let turn = Quat::from_euler_yxz_deg(tilt, pan, roll);
+        let (t, p, r) = turn.to_euler_yxz_deg();
+        let back = Quat::from_euler_yxz_deg(t, p, r);
+        for (was, is) in turn.to_basis().into_iter().zip(back.to_basis()) {
+            prop_assert!(
+                vec_close(was, is, 1e-13),
+                "{tilt} {pan} {roll} read as {t} {p} {r}"
+            );
+        }
+    }
+
     #[test]
     fn se3_cubic_spline_invariants(
         p0 in se3_strategy(),

@@ -18,6 +18,7 @@
 use crate::place::{Camera, Lens};
 use crate::Affine3;
 use serde::{Deserialize, Serialize};
+use std::f64::consts::FRAC_PI_2;
 use std::ops::{Add, Mul, Neg, Sub};
 
 type Vector = [f64; 3];
@@ -283,18 +284,31 @@ impl Quat {
         // forward = [sin(pan)*cos(tilt), -sin(tilt), cos(pan)*cos(tilt)]
         // Check: Rx(tilt) * [0,0,1] = [0, -sin(tilt), cos(tilt)], then Ry(pan) maps that to
         // [sin(pan)*cos(tilt), -sin(tilt), cos(pan)*cos(tilt)].
-        let sin_tilt = (-forward[1]).clamp(-1.0, 1.0);
-        let tilt = sin_tilt.asin();
-        let cos_tilt = tilt.cos();
-        let (pan, roll) = if cos_tilt.abs() > 1e-7 {
-            let pan = forward[0].atan2(forward[2]);
-            let roll = right[1].atan2(down[1]);
-            (pan, roll)
+        // The tilt from its sine and its cosine both, which is exact close to the pole, where
+        // the arcsine of the sine alone has lost half its digits.
+        let cos_tilt = right[1].hypot(down[1]);
+        let tilt = if cos_tilt <= 1e-14 {
+            FRAC_PI_2.copysign(-forward[1])
         } else {
-            // Gimbal lock: set roll = 0 and solve pan from right vector.
-            let pan = (-right[2]).atan2(right[0]);
-            (pan, 0.0)
+            (-forward[1]).atan2(cos_tilt)
         };
+        if cos_tilt <= 1e-7 {
+            // At the pole pan and roll turn about one axis, and the pan is given all of it.
+            // So it is this close to the pole too, where which of the two a turn is would
+            // hang on what rounding left of `forward`: the turn read back is then off by
+            // as much as the tilt is short of the pole, which is under 6e-6 of a degree.
+            let pan = (-right[2]).atan2(right[0]);
+            return (tilt.to_degrees(), pan.to_degrees(), 0.0);
+        }
+        let pan = forward[0].atan2(forward[2]);
+        // The roll is what is left of the turn once the tilt and the pan are undone, so the
+        // three together are the turn to the last digit: near the pole the pan alone is not
+        // known that well, and the roll makes up what it is off by.
+        let (sin_pan, cos_pan) = pan.sin_cos();
+        let (sin_tilt, cos_of_tilt) = tilt.sin_cos();
+        let roll = (cos_of_tilt * right[1] + sin_tilt * (sin_pan * right[0] + cos_pan * right[2]))
+            .atan2(cos_pan * right[0] - sin_pan * right[2])
+            + 0.0;
         (tilt.to_degrees(), pan.to_degrees(), roll.to_degrees())
     }
 }
@@ -392,39 +406,75 @@ impl Neg for Twist {
     }
 }
 
+// The numbers a turn by an angle `th` is written with, and the one its inverse needs, each
+// as accurate as a float is at every angle. Written as they stand in a textbook
+// (`(1 - cos th) / th^2`, `(th - sin th) / th^3`, `(1 - (th/2) cot(th/2)) / th^2`) they take
+// the difference of two nearly equal numbers at a small angle and lose most of their digits:
+// so the first is written as a square, which has no difference in it, and the other two are
+// summed as series below half a radian, to as many terms as are exact to the last digit
+// there.
+// The Python package's `world.py` does the same.
+
+/// `(1 - cos(th)) / th^2`, as `2 sin^2(th/2) / th^2`.
+fn cosc(theta2: f64) -> f64 {
+    if theta2 < 1e-10 {
+        return 0.5 - theta2 / 24.0 + theta2 * theta2 / 720.0;
+    }
+    let half = 0.5 * theta2.sqrt();
+    let s = half.sin() / half;
+    0.5 * s * s
+}
+
+/// `(th - sin(th)) / th^3`.
+fn sincc(theta2: f64) -> f64 {
+    if theta2 < 0.25 {
+        return 1.0 / 6.0
+            + theta2
+                * (-1.0 / 120.0
+                    + theta2
+                        * (1.0 / 5040.0
+                            + theta2
+                                * (-1.0 / 362_880.0
+                                    + theta2 * (1.0 / 39_916_800.0 - theta2 / 6_227_020_800.0))));
+    }
+    let theta = theta2.sqrt();
+    (theta - theta.sin()) / (theta2 * theta)
+}
+
+/// `(1 - (th/2) cot(th/2)) / th^2`.
+fn cotc(theta2: f64) -> f64 {
+    if theta2 < 0.25 {
+        let h2 = 0.25 * theta2;
+        return 1.0 / 12.0
+            + h2 * (1.0 / 180.0
+                + h2 * (1.0 / 1890.0
+                    + h2 * (1.0 / 18_900.0
+                        + h2 * (1.0 / 187_110.0
+                            + h2 * (691.0 / 1_277_025_750.0
+                                + h2 * (1.0 / 18_243_225.0
+                                    + h2 * (3617.0 / 651_283_132_500.0)))))));
+    }
+    let half = 0.5 * theta2.sqrt();
+    (1.0 - half * half.cos() / half.sin()) / theta2
+}
+
 /// Apply the $SO(3)$ left Jacobian $V(\omega)$ to `v`.
 pub fn left_jacobian_apply(omega: Vector, v: Vector) -> Vector {
     let theta2 = dot(omega, omega);
-    let (a, b) = if theta2 < 1e-8 {
-        (
-            0.5 - theta2 / 24.0 + theta2 * theta2 / 720.0,
-            1.0 / 6.0 - theta2 / 120.0 + theta2 * theta2 / 5040.0,
-        )
-    } else {
-        let theta = theta2.sqrt();
-        (
-            (1.0 - theta.cos()) / theta2,
-            (theta - theta.sin()) / (theta2 * theta),
-        )
-    };
     let w_x_v = cross(omega, v);
     let w_x_w_x_v = cross(omega, w_x_v);
-    add(add(v, scale(w_x_v, a)), scale(w_x_w_x_v, b))
+    add(
+        add(v, scale(w_x_v, cosc(theta2))),
+        scale(w_x_w_x_v, sincc(theta2)),
+    )
 }
 
 /// Apply the inverse $SO(3)$ left Jacobian $V(\omega)^{-1}$ to `t`.
 pub fn left_jacobian_inv_apply(omega: Vector, t: Vector) -> Vector {
     let theta2 = dot(omega, omega);
-    let c = if theta2 < 1e-8 {
-        1.0 / 12.0 + theta2 / 720.0 + theta2 * theta2 / 30_240.0
-    } else {
-        let theta = theta2.sqrt();
-        let half = 0.5 * theta;
-        (1.0 - half * (half.cos() / half.sin())) / theta2
-    };
     let w_x_t = cross(omega, t);
     let w_x_w_x_t = cross(omega, w_x_t);
-    add(sub(t, scale(w_x_t, 0.5)), scale(w_x_w_x_t, c))
+    add(sub(t, scale(w_x_t, 0.5)), scale(w_x_w_x_t, cotc(theta2)))
 }
 
 /// A 3D rigid-body pose $T = (R, t) \in SE(3)$ acting on points as $p \mapsto R p + t$.

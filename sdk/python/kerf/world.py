@@ -293,16 +293,69 @@ def _skew(w: Sequence[float]) -> list[list[float]]:
     ]
 
 
+# The three numbers a turn by an angle `th` is written with, and the one its inverse needs,
+# each as accurate as a float is at every angle. Written as they stand in a textbook
+# (`(1 - cos th) / th^2`, `(th - sin th) / th^3`, `(1 - (th/2) cot(th/2)) / th^2`) they take
+# the difference of two nearly equal numbers at a small angle and lose most of their digits:
+# so the first is written as a square, which has no difference in it, and the other two are
+# summed as series below half a radian, to as many terms as are exact to the last digit there.
+# `kerf-geom`'s `lie.rs` does the same.
+def _sinc(th2: float) -> float:
+    """`sin(th) / th`."""
+    if th2 < 1e-10:
+        return 1.0 - th2 / 6.0 + (th2 * th2) / 120.0
+    th = math.sqrt(th2)
+    return math.sin(th) / th
+
+
+def _cosc(th2: float) -> float:
+    """`(1 - cos(th)) / th^2`, as `2 sin^2(th/2) / th^2`."""
+    if th2 < 1e-10:
+        return 0.5 - th2 / 24.0 + (th2 * th2) / 720.0
+    half = 0.5 * math.sqrt(th2)
+    s = math.sin(half) / half
+    return 0.5 * s * s
+
+
+def _sincc(th2: float) -> float:
+    """`(th - sin(th)) / th^3`."""
+    if th2 < 0.25:
+        return 1.0 / 6.0 + th2 * (
+            -1.0 / 120.0 + th2 * (1.0 / 5040.0 + th2 * (-1.0 / 362880.0 + th2 * (1.0 / 39916800.0 - th2 / 6227020800.0)))
+        )
+    th = math.sqrt(th2)
+    return (th - math.sin(th)) / (th2 * th)
+
+
+def _cotc(th2: float) -> float:
+    """`(1 - (th/2) cot(th/2)) / th^2`."""
+    if th2 < 0.25:
+        h2 = 0.25 * th2
+        return 1.0 / 12.0 + h2 * (
+            1.0 / 180.0
+            + h2
+            * (
+                1.0 / 1890.0
+                + h2
+                * (
+                    1.0 / 18900.0
+                    + h2
+                    * (
+                        1.0 / 187110.0
+                        + h2 * (691.0 / 1277025750.0 + h2 * (1.0 / 18243225.0 + h2 * (3617.0 / 651283132500.0)))
+                    )
+                )
+            )
+        )
+    half = 0.5 * math.sqrt(th2)
+    return (1.0 - half * math.cos(half) / math.sin(half)) / th2
+
+
 def _so3_exp(omega: Sequence[float]) -> list[list[float]]:
     wx, wy, wz = float(omega[0]), float(omega[1]), float(omega[2])
     th2 = wx * wx + wy * wy + wz * wz
-    if th2 < 1e-10:
-        a = 1.0 - th2 / 6.0 + (th2 * th2) / 120.0
-        b = 0.5 - th2 / 24.0 + (th2 * th2) / 720.0
-    else:
-        th = math.sqrt(th2)
-        a = math.sin(th) / th
-        b = (1.0 - math.cos(th)) / th2
+    a = _sinc(th2)
+    b = _cosc(th2)
     K = _skew((wx, wy, wz))
     K2 = _mat3_mul(K, K)
     return [
@@ -312,31 +365,22 @@ def _so3_exp(omega: Sequence[float]) -> list[list[float]]:
 
 
 def _so3_log(R: Sequence[Sequence[float]]) -> Vec3:
-    tr = R[0][0] + R[1][1] + R[2][2]
-    cos_th = max(-1.0, min(1.0, 0.5 * (tr - 1.0)))
-    th = math.acos(cos_th)
-    if th < 1e-7:
-        return (
-            0.5 * (R[2][1] - R[1][2]),
-            0.5 * (R[0][2] - R[2][0]),
-            0.5 * (R[1][0] - R[0][1]),
-        )
-    if math.pi - th < 1e-4:
-        # Near pi: extract unit axis robustly from quaternion.
-        qx, qy, qz, qw = _mat3_to_quat_xyzw(R)
-        vlen = math.sqrt(qx * qx + qy * qy + qz * qz)
-        if vlen < 1e-12:
-            return (0.0, 0.0, 0.0)
-        sign = -1.0 if qw < 0.0 else 1.0
-        ang = 2.0 * math.atan2(vlen, abs(qw))
-        s = sign * ang / vlen
-        return (qx * s, qy * s, qz * s)
-    s = th / (2.0 * math.sin(th))
-    return (
-        (R[2][1] - R[1][2]) * s,
-        (R[0][2] - R[2][0]) * s,
-        (R[1][0] - R[0][1]) * s,
-    )
+    """The turn `R` is, as its axis times its angle, of at most half a turn.
+
+    Read from the quaternion of `R`, whose angle is an arctangent of two lengths: exact at
+    every angle, where the arccosine of the trace loses half its digits near no turn and
+    near half a turn. `kerf-geom`'s `Quat::log` reads it the same way.
+    """
+    qx, qy, qz, qw = _mat3_to_quat_xyzw(R)
+    if qw < 0.0:
+        qx, qy, qz, qw = -qx, -qy, -qz, -qw
+    vlen = math.sqrt(qx * qx + qy * qy + qz * qz)
+    if vlen < 1e-10:
+        ratio = vlen / qw
+        s = 2.0 / qw * (1.0 - ratio * ratio / 3.0)
+    else:
+        s = 2.0 * math.atan2(vlen, qw) / vlen
+    return (qx * s, qy * s, qz * s)
 
 
 def _mat3_to_quat_xyzw(R: Sequence[Sequence[float]]) -> tuple[float, float, float, float]:
@@ -480,15 +524,34 @@ class SE3:
 
     def to_kerf_euler_deg(self) -> Vec3:
         """Extract `(rx, ry, rz)` in degrees matching `R = Ry(ry) * Rx(rx) * Rz(rz)`."""
-        sin_rx = max(-1.0, min(1.0, -self.R[1][2]))
-        rx = math.asin(sin_rx)
-        cos_rx = math.cos(rx)
-        if abs(cos_rx) > 1e-7:
-            ry = math.atan2(self.R[0][2], self.R[2][2])
-            rz = math.atan2(self.R[1][0], self.R[1][1])
+        # The tilt from its sine and its cosine both, which is exact close to the pole, where the
+        # arcsine of the sine alone has lost half its digits.
+        cos_rx = math.hypot(self.R[1][0], self.R[1][1])
+        length = math.hypot(cos_rx, self.R[1][2])
+        if cos_rx <= 1e-14 * length:
+            rx = math.copysign(0.5 * math.pi, -self.R[1][2])
         else:
+            rx = math.atan2(-self.R[1][2], cos_rx)
+        if cos_rx <= 1e-7 * length:
+            # At the pole pan and roll turn about one axis, and the pan is given all of it.
+            # So it is this close to the pole too, where which of the two a turn is would
+            # hang on what rounding left of the matrix: the turn read back is then off by as
+            # much as the tilt is short of the pole, which is under 6e-6 of a degree.
+            # `kerf-geom`'s `Quat::to_euler_yxz_deg` draws the same line.
             ry = math.atan2(-self.R[2][0], self.R[0][0])
-            rz = 0.0
+            return (math.degrees(rx), math.degrees(ry), 0.0)
+        ry = math.atan2(self.R[0][2], self.R[2][2])
+        # The roll is what is left of the turn once the tilt and the pan are undone, so the
+        # three together are the turn to the last digit: near the pole the pan alone is not
+        # known that well, and the roll makes up what it is off by.
+        sin_ry, cos_ry = math.sin(ry), math.cos(ry)
+        rz = (
+            math.atan2(
+                math.cos(rx) * self.R[1][0] + math.sin(rx) * (sin_ry * self.R[0][0] + cos_ry * self.R[2][0]),
+                cos_ry * self.R[0][0] - sin_ry * self.R[2][0],
+            )
+            + 0.0
+        )
         return (math.degrees(rx), math.degrees(ry), math.degrees(rz))
 
     def to_quat_xyzw(self) -> tuple[float, float, float, float]:
@@ -515,13 +578,8 @@ class SE3:
         wx, wy, wz = float(omega[0]), float(omega[1]), float(omega[2])
         th2 = wx * wx + wy * wy + wz * wz
         R = _so3_exp((wx, wy, wz))
-        if th2 < 1e-10:
-            c1 = 0.5 - th2 / 24.0 + (th2 * th2) / 720.0
-            c2 = 1.0 / 6.0 - th2 / 120.0 + (th2 * th2) / 5040.0
-        else:
-            th = math.sqrt(th2)
-            c1 = (1.0 - math.cos(th)) / th2
-            c2 = (th - math.sin(th)) / (th2 * th)
+        c1 = _cosc(th2)
+        c2 = _sincc(th2)
         K = _skew((wx, wy, wz))
         K2 = _mat3_mul(K, K)
         V = [[(1.0 if r == c else 0.0) + c1 * K[r][c] + c2 * K2[r][c] for c in range(3)] for r in range(3)]
@@ -536,12 +594,7 @@ class SE3:
         omega = _so3_log(self.R)
         wx, wy, wz = omega
         th2 = wx * wx + wy * wy + wz * wz
-        if th2 < 1e-10:
-            c2 = 1.0 / 12.0 + th2 / 720.0
-        else:
-            th = math.sqrt(th2)
-            half = 0.5 * th
-            c2 = (1.0 - th * math.cos(half) / (2.0 * math.sin(half))) / th2
+        c2 = _cotc(th2)
         K = _skew(omega)
         K2 = _mat3_mul(K, K)
         Vinv = [[(1.0 if r == c else 0.0) - 0.5 * K[r][c] + c2 * K2[r][c] for c in range(3)] for r in range(3)]
