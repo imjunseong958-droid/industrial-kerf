@@ -176,6 +176,8 @@ pub struct WorldSegmentSpec {
     /// Where to start and end in the video, in seconds: its whole length when absent.
     pub from: Option<f64>,
     pub to: Option<f64>,
+    /// The rate the sampled frames are numbered at in the answer: the video's own when absent.
+    pub frame_rate: Option<f64>,
     /// The folder the label maps go to: `<video name>_segment` when absent.
     pub out_dir: Option<PathBuf>,
     /// Write each label map as a PNG as well, to look at.
@@ -191,6 +193,7 @@ impl Default for WorldSegmentSpec {
             work_width: 384,
             from: None,
             to: None,
+            frame_rate: None,
             out_dir: None,
             png: false,
         }
@@ -207,7 +210,8 @@ pub struct WorldSegmentReport {
     pub fps: f64,
     /// When in the video each sampled frame is.
     pub frame_times_secs: Vec<f64>,
-    /// Each sampled frame's number in the video.
+    /// Each sampled frame's number in the video: the frame its time is nearest at the rate
+    /// asked for, or at the video's own.
     pub frame_numbers: Vec<i64>,
     pub ref_frame: usize,
     pub mode: SegmentMode,
@@ -1251,6 +1255,21 @@ pub fn segment_video_layers(
     let scale =
         (f64::from(spec.work_width.clamp(64, 1024)) / f64::from(sequence.width.max(1))).min(1.0);
     let frame_times_secs: Vec<f64> = indices.iter().map(|index| *index as f64 / fps).collect();
+    if spec
+        .frame_rate
+        .is_some_and(|rate| !rate.is_finite() || rate <= 0.0)
+    {
+        return Err(EngineError::msg(
+            "--frame-rate is a rate in frames a second, above zero",
+        ));
+    }
+    let frame_numbers: Vec<i64> = match spec.frame_rate {
+        Some(rate) => frame_times_secs
+            .iter()
+            .map(|secs| (secs * rate).round_ties_even() as i64)
+            .collect(),
+        None => indices.clone(),
+    };
     let frames: Vec<Rgba> = frame_times_secs
         .iter()
         .map(|secs| {
@@ -1286,7 +1305,7 @@ pub fn segment_video_layers(
         height: found.height,
         fps,
         frame_times_secs,
-        frame_numbers: indices,
+        frame_numbers,
         ref_frame: found.ref_frame,
         mode: found.mode,
         raw_border_mad: found.raw_border_mad,

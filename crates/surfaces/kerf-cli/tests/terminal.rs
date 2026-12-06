@@ -3799,6 +3799,8 @@ fn kerf_world_track_help_and_smoke() {
     // Asked for the camera at the frames' times, the track says it at each: its own key at
     // a key's time, and between two keys a camera between theirs.
     let asked: Vec<String> = times.iter().map(|t| format!("{t:?}")).collect();
+    let times_file = dir.path().join("times.txt");
+    std::fs::write(&times_file, format!("{},0.1\n", asked.join(","))).unwrap();
     let (stdout, stderr, ok) = kerf_direct(&[
         "--dir",
         dir.path().to_str().unwrap(),
@@ -3810,7 +3812,7 @@ fn kerf_world_track_help_and_smoke() {
         "8",
         "--fov",
         "40",
-        &format!("--sample-at={},0.1", asked.join(",")),
+        &format!("--sample-at=@{}", times_file.display()),
         "--frame-size",
         "240x136",
     ]);
@@ -3984,6 +3986,16 @@ fn kerf_world_segment_help_and_smoke() {
         .map(|time| time.as_f64().unwrap())
         .collect();
     assert_eq!(times.len(), 12, "res={res}");
+    // Numbered at the video's own rate where none is asked for.
+    let numbers: Vec<i64> = times
+        .iter()
+        .map(|time| (time * 24.0).round() as i64)
+        .collect();
+    assert_eq!(
+        res["frame_numbers"],
+        serde_json::json!(numbers),
+        "res={res}"
+    );
     let layers = res["layers"].as_array().expect("layers");
     let kinds: Vec<(u64, &str)> = layers
         .iter()
@@ -4117,6 +4129,8 @@ fn kerf_world_segment_help_and_smoke() {
         "1",
         "--work-width",
         "256",
+        "--frame-rate",
+        "12",
     ]);
     assert!(
         ok,
@@ -4128,10 +4142,11 @@ fn kerf_world_segment_help_and_smoke() {
         (Some(256), Some(144)),
         "res={res}"
     );
-    // Each sampled frame by its number in the video, as well as by its time.
+    // Each sampled frame by its number as well as by its time, at the rate asked for: half
+    // the video's 24 frames a second here.
     assert_eq!(
         res["frame_numbers"],
-        serde_json::json!([6, 8, 10, 12, 14, 16, 18])
+        serde_json::json!([3, 4, 5, 6, 7, 8, 9])
     );
     assert_eq!(
         res["frame_times_secs"],

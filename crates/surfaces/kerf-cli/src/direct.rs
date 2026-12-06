@@ -232,15 +232,14 @@ pub(crate) enum WorldAction {
         /// Fixed vertical field of view in degrees (auto-estimated when omitted).
         #[arg(long, value_name = "DEG")]
         fov: Option<f64>,
-        /// Times in seconds, with commas between, to say the camera at as well: the answer's `sampled` has a camera for each, on the shortest way between the two keys around it. Needs `--frame-size`.
+        /// Times in seconds, with commas between, to say the camera at as well, or `@` and a file that holds them: the answer's `sampled` has a camera for each, on the shortest way between the two keys around it. Needs `--frame-size`.
         #[arg(
             long,
-            value_name = "SECS,...",
-            value_delimiter = ',',
-            allow_negative_numbers = true,
+            value_name = "SECS,...|@FILE",
+            allow_hyphen_values = true,
             requires = "frame_size"
         )]
-        sample_at: Option<Vec<f64>>,
+        sample_at: Option<String>,
         /// The size in pixels of the frames the `--sample-at` cameras are for, as `WIDTHxHEIGHT`.
         #[arg(long, value_name = "WxH")]
         frame_size: Option<String>,
@@ -280,6 +279,9 @@ pub(crate) enum WorldAction {
         /// Where in the video to end, in seconds (its last frame when omitted).
         #[arg(long, value_name = "SECS")]
         to: Option<f64>,
+        /// The rate, in frames a second, the answer's `frame_numbers` count the sampled frames at (the video's own when omitted).
+        #[arg(long, value_name = "FPS")]
+        frame_rate: Option<f64>,
         /// Folder for the label maps `labels_0000.u8`, `labels_0001.u8`, ...: `width*height` bytes each, 0 for the background, 1 and up for further layers, 255 for unassigned. Defaults to `<video name>_segment` under `--dir`, or under the current directory.
         #[arg(long, value_name = "DIR")]
         out_dir: Option<PathBuf>,
@@ -1256,15 +1258,27 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
                 }
                 None => None,
             };
-            if sample_at
-                .as_deref()
-                .is_some_and(|times| times.iter().any(|t| !t.is_finite()))
-            {
-                return Err(crate::coded(
-                    "USAGE",
-                    "--sample-at is times in seconds, with commas between",
-                ));
-            }
+            let sample_at: Option<Vec<f64>> = match sample_at {
+                None => None,
+                Some(asked) => {
+                    let listed = match asked.strip_prefix('@') {
+                        Some(file) => std::fs::read_to_string(file)
+                            .map_err(|e| anyhow!("reading {file}: {e}"))?,
+                        None => asked.clone(),
+                    };
+                    let times: Option<Vec<f64>> = listed
+                        .split(|c: char| c == ',' || c.is_whitespace())
+                        .filter(|word| !word.is_empty())
+                        .map(|word| word.parse::<f64>().ok().filter(|t| t.is_finite()))
+                        .collect();
+                    Some(times.ok_or_else(|| {
+                        crate::coded(
+                            "USAGE",
+                            "--sample-at is times in seconds, with commas between",
+                        )
+                    })?)
+                }
+            };
             if let Some(deg) = fov
                 && (!deg.is_finite() || !(1.0..=170.0).contains(deg))
             {
@@ -1290,7 +1304,7 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
             )
             .map_err(|e| anyhow!("{e}"))?;
             let mut said = serde_json::to_value(&result)?;
-            if let (Some(times), Some(aspect)) = (sample_at, aspect) {
+            if let (Some(times), Some(aspect)) = (&sample_at, aspect) {
                 said["sampled"] = serde_json::to_value(
                     kerf_engine::analysis::world_frames::sample_track(&result, times, aspect),
                 )?;
@@ -1347,6 +1361,7 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
             work_width,
             from,
             to,
+            frame_rate,
             out_dir,
             png,
         } => {
@@ -1370,6 +1385,7 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
                 work_width: *work_width,
                 from: *from,
                 to: *to,
+                frame_rate: *frame_rate,
                 out_dir: out_dir.clone(),
                 png: *png,
             };

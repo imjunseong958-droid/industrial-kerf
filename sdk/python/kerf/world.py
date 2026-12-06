@@ -2413,6 +2413,9 @@ class World:
             camera_keys: list[CameraKey] | None = None
             if track_camera and len(frames) >= 2:
                 engine_said = ""
+                # In a file: a long video's times are more than a command line holds.
+                times_p = tmp / "sample_times.txt"
+                times_p.write_text(",".join(repr(t) for t in sample_times), encoding="utf-8")
                 try:
                     proc = _kerf_ran(
                         kerf_bin,
@@ -2423,7 +2426,7 @@ class World:
                             "--max-frames",
                             str(max(3, min(240, len(frames)))),
                             *(["--fov", _fmt_num(float(fov))] if fov is not None else []),
-                            "--sample-at=" + ",".join(repr(t) for t in sample_times),
+                            f"--sample-at=@{times_p}",
                             "--frame-size",
                             f"{width}x{height}",
                         ],
@@ -2453,7 +2456,7 @@ class World:
             # What moves and how far things are is the engine's to say (`kerf world observe`),
             # from the motion layers of the frames where they can be found for them.
             layer_labels = (
-                _layer_labels_of(vp, read.get("layers"), tmp / "layers") if auto_segment_motion else None
+                _layer_labels_of(vp, read.get("layers"), fps, tmp / "layers") if auto_segment_motion else None
             )
             masks, depths, depth_from = _observed_by_engine(
                 frame_paths,
@@ -5023,13 +5026,15 @@ def segment_video(
     work_width: int = 384,
     start_s: float | None = None,
     end_s: float | None = None,
+    frame_rate: float | None = None,
 ) -> MotionSegmentation:
     """Split a video into motion layers with `kerf world segment`.
 
     `max_frames` frames (3 to 24) are sampled evenly from `start_s` to `end_s`, the whole video
     by default, and read `work_width` pixels wide at most; up to `max_layers` layers are looked
     for, the background among them. The label maps are kept as `labels_0000.u8` and on in
-    `out_dir` when one is given, and their paths are then in `label_paths`.
+    `out_dir` when one is given, and their paths are then in `label_paths`. `frame_numbers` counts
+    the sampled frames at `frame_rate` frames a second, the video's own by default.
 
     Raises `FileNotFoundError` when the video or the `kerf` binary is missing and `RuntimeError`
     when the command fails. A thing of one color all over that moves less than its own length
@@ -5053,6 +5058,8 @@ def segment_video(
             cmd += ["--from", repr(float(start_s))]
         if end_s is not None:
             cmd += ["--to", repr(float(end_s))]
+        if frame_rate is not None:
+            cmd += ["--frame-rate", repr(float(frame_rate))]
         proc = _kerf_ran(binary, cmd)
         report = json.loads(proc.stdout)
         width, height = int(report["width"]), int(report["height"])
@@ -5071,10 +5078,10 @@ def segment_video(
     )
 
 
-def _layer_labels_of(video: Path, layers: dict[str, Any] | None, folder: Path) -> dict[str, Any] | None:
+def _layer_labels_of(video: Path, layers: dict[str, Any] | None, fps: float, folder: Path) -> dict[str, Any] | None:
     """The label maps of the frames read of `video`, as `kerf world observe` takes them: found
-    by `kerf world segment` on the frames `kerf world frames` named for it (`layers`), which
-    hold under a moving camera too, and kept in `folder`. None where no frames were named, it
+    by `kerf world segment` on the frames `kerf world frames` named for it (`layers`, numbered
+    at `fps`), which hold under a moving camera too, and kept in `folder`. None where no frames were named, it
     cannot be asked, or its frames are not those."""
     if layers is None:
         return None
@@ -5085,6 +5092,7 @@ def _layer_labels_of(video: Path, layers: dict[str, Any] | None, folder: Path) -
             start_s=float(layers["from_secs"]),
             end_s=float(layers["to_secs"]),
             out_dir=folder,
+            frame_rate=fps,
         )
     except _contract.ContractMismatch:
         raise
