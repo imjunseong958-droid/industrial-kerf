@@ -95,7 +95,9 @@ from .glb import GlbDocument, Material, Scene3D, _encode_png_rgb, read_glb
 from .project import (
     Project,
     _find_kerf_bin,
+    _kerf_ran,
     _spoken_for,
+    KerfError,
     _fmt_num,
     DocumentError,
     EngineUnavailable,
@@ -2687,9 +2689,9 @@ class World:
                 engine_said = str(silent)
             if kerf_bin is not None:
                 try:
-                    proc = subprocess.run(
+                    proc = _kerf_ran(
+                        kerf_bin,
                         [
-                            kerf_bin,
                             "world",
                             "track",
                             str(vp),
@@ -2697,17 +2699,17 @@ class World:
                             str(max(3, min(240, n_f))),
                             *(["--fov", _fmt_num(float(fov))] if fov is not None else []),
                         ],
-                        capture_output=True,
-                        text=True,
-                        check=False,
                     )
-                    if proc.returncode == 0 and proc.stdout.strip():
+                    if proc.stdout.strip():
                         track_report = json.loads(proc.stdout)
                         rust_keys = _sample_track_report_at_times(
                             track_report, sample_times, aspect=aspect_v
                         )
                     else:
-                        engine_said = proc.stderr.strip() or f"exit code {proc.returncode}"
+                        engine_said = "it printed nothing"
+                except KerfError as failed:
+                    rust_keys = None
+                    engine_said = failed.message
                 except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError) as failed:
                     rust_keys = None
                     engine_said = str(failed)
@@ -3879,19 +3881,20 @@ class World:
         if kerfd_bin:
             base_cmd += ["--kerfd", kerfd_bin]
         runner = Project("discard", dir=root)
-        res = runner._run_kerf([*base_cmd, "reject", proposal_id])
-        if not res.stdout.strip().startswith(f"rejected {proposal_id}"):
+        res = runner._run_kerf([*base_cmd, "reject", proposal_id, "--json"])
+        # An id is long, and enough of its start or end to be one proposal's names it too.
+        rejected = json.loads(res.stdout).get("rejected")
+        if not (isinstance(rejected, str) and (rejected.startswith(proposal_id) or rejected.endswith(proposal_id))):
             raise RuntimeError(f"`kerf reject {proposal_id}` did not confirm the rejection: {res.stdout.strip()!r}")
 
         referenced = ""
         target = root / "project.kerf"
         if target.is_file():
             referenced += target.read_text(encoding="utf-8")
-        listing = runner._run_kerf([*base_cmd, "proposals"]).stdout
-        for line in listing.splitlines():
-            waiting = line.split()[0] if line.strip() else ""
-            if waiting.startswith("proposal-"):
-                referenced += runner._run_kerf([*base_cmd, "proposals", waiting]).stdout
+        # What the proposals still waiting would run: a file one of them names is kept.
+        listing = json.loads(runner._run_kerf([*base_cmd, "proposals", "--json"]).stdout)
+        for waiting in listing["proposals"]:
+            referenced += f"{waiting.get('script', '')}\n{waiting.get('source', '')}\n{waiting.get('documentDiff', '')}\n"
         removed: list[str] = []
         kept: list[str] = []
         root_res = root.resolve()
@@ -5438,7 +5441,7 @@ def segment_video(
     with tempfile.TemporaryDirectory(prefix="kerf_segment_") as scratch:
         folder = Path(out_dir).resolve() if out_dir is not None else Path(scratch)
         cmd = [
-            binary, "world", "segment", str(vp),
+            "world", "segment", str(vp),
             "--max-frames", str(int(max_frames)),
             "--max-layers", str(int(max_layers)),
             "--work-width", str(int(work_width)),
@@ -5448,9 +5451,7 @@ def segment_video(
             cmd += ["--from", repr(float(start_s))]
         if end_s is not None:
             cmd += ["--to", repr(float(end_s))]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(f"`kerf world segment` failed ({proc.returncode}): {proc.stderr.strip()}")
+        proc = _kerf_ran(binary, cmd)
         report = json.loads(proc.stdout)
         width, height = int(report["width"]), int(report["height"])
         labels = np.stack(
@@ -6559,14 +6560,7 @@ def _bake_batch_via_rust_cli(
         batch_spec = {"observations": obs_specs, "objects": obj_specs}
         spec_p_json = tmp / "batch_spec.json"
         spec_p_json.write_text(json.dumps(batch_spec), encoding="utf-8")
-        proc = subprocess.run(
-            [kerf_bin, "world", "bake", str(spec_p_json)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"`kerf world bake` batch failed ({proc.returncode}): {proc.stderr.strip()}")
+        proc = _kerf_ran(kerf_bin, ["world", "bake", str(spec_p_json)])
 
         batch_report = json.loads(proc.stdout)
         reports = batch_report.get("objects")

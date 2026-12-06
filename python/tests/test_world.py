@@ -2100,18 +2100,28 @@ class EngineContract(WorldCase):
         self.assertEqual(said["cli"], kerf.CLI_CONTRACT)
         for schema in kerf.contract.SCHEMAS:
             self.assertIn(schema, said["schemas"])
+        for feature in kerf.contract.REQUIRES:
+            self.assertIn(feature, said["features"])
 
     @unittest.skipIf(os.name == "nt", "the stand-in `kerf` is a script with a `#!` line")
     def test_a_kerf_of_another_contract_is_refused_before_it_is_run(self) -> None:
-        """A `kerf` that speaks another version of the commands and one that lacks a schema
-        this package writes are refused by name; one from before `kerf contract` is no engine
+        """A `kerf` that speaks another version of the commands, one that lacks a schema this
+        package writes and one too early to have what it relies on are refused by name; one from before `kerf contract` is no engine
         to ask, as one that is missing. No command of any is run."""
         ran = self.tmp / "ran"
         (self.tmp / "project.kerf").write_text('kerf 1\nproject name="p"\n')
-        theirs = {"kerf": "9.9.9", "cli": kerf.CLI_CONTRACT, "ipc": 1, "mcp": "x", "schemas": list(kerf.contract.SCHEMAS)}
+        theirs = {
+            "kerf": "9.9.9",
+            "cli": kerf.CLI_CONTRACT,
+            "ipc": 1,
+            "mcp": "x",
+            "schemas": list(kerf.contract.SCHEMAS),
+            "features": list(kerf.contract.REQUIRES),
+        }
         for name, said, expected, refusal in (
             ("newer", {**theirs, "cli": kerf.CLI_CONTRACT + 1}, "command contract", kerf.ContractMismatch),
             ("lacking", {**theirs, "schemas": ["kerf.world.v2"]}, "kerf.world.sheet.v1", kerf.ContractMismatch),
+            ("early", {**theirs, "features": ["errors-json"]}, "proposals-json", kerf.ContractMismatch),
             ("older", None, "older than this SDK", kerf.EngineUnavailable),
         ):
             stand_in = self.tmp / f"kerf_{name}"
@@ -2128,6 +2138,35 @@ class EngineContract(WorldCase):
             self.assertIn(expected, str(refused.exception), name)
             self.assertIn(str(stand_in), str(refused.exception), name)
         self.assertFalse(ran.exists())
+
+
+class CodedFailures(WorldCase):
+    def test_a_failed_command_says_which_failure_it_is_and_only_an_unreachable_kerfd_is_gone_around(self) -> None:
+        """A `kerf` command that fails raises with the engine's own code. `fallback_direct`
+        goes by it: with no kerfd to start, the edit is applied to the document itself, and
+        without the fallback that same failure is raised, said to be the engine out of reach."""
+        self.need_kerf()
+        project = kerf.Project("coded", dir=self.tmp)
+        sequence = project.sequence("s1", rate=24, size=(320, 180))
+        sequence.shape("mark", dur="12f", width=0.2, height=0.2, fill="#30d060")
+        no_kerfd = str(self.tmp / "no-kerfd")
+
+        with self.assertRaises(kerf.KerfError) as refused:
+            project.stage_proposal(kerfd=no_kerfd)
+        self.assertEqual(refused.exception.code, "RUNTIME_UNAVAILABLE")
+        self.assertTrue(refused.exception.engine_unreachable)
+        self.assertIn("no-kerfd", refused.exception.message)
+
+        applied = project.stage_proposal(kerfd=no_kerfd, fallback_direct=True)
+        self.assertTrue(applied["ok"], applied)
+        self.assertIn("clip mark", (self.tmp / "project.kerf").read_text(encoding="utf-8"))
+
+        # A failure that is the document's own, not the engine being away: its code says so.
+        with self.assertRaises(kerf.KerfError) as failed:
+            project._run_kerf(["inspect", str(self.tmp / "none.kerf"), "--at", "0"])
+        self.assertEqual(failed.exception.code, "FAILED")
+        self.assertFalse(failed.exception.engine_unreachable)
+        self.assertIn("none.kerf", failed.exception.message)
 
 
 class ReadProject(WorldCase):

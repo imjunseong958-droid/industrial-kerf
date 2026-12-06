@@ -22,6 +22,7 @@ use proptest::option;
 use proptest::prelude::*;
 use proptest::sample::select;
 use serde_json::{json, Value as Json};
+use std::collections::BTreeSet;
 
 /// One event of each kind (and of each status the session gave) the editor was sent in a
 /// recorded session, as it got them, with the recording machine's paths and names made
@@ -1293,12 +1294,15 @@ fn select_sequence_and_media_index_drum_fields_round_trip() {
 }
 
 /// The wire as files, for an editor written in any language to be built against: one command
-/// of each kind as the bridge reads it, every field said and none at its default. A wire that
+/// of each kind as the bridge reads it, every field said and none at its default, and then
+/// more of a kind that holds something said in more ways than one (an edit's `op`, a
+/// conversation's `action`, who answers a request), so that each way is in a line. A wire that
 /// is no longer read as these files say is another version, whose files go in a `bridge-vN`
 /// folder of their own beside this one.
 const COMMANDS: &str = include_str!("../../../../../fixtures/protocol/bridge-v1/commands.jsonl");
 
-/// One event of each kind as the bridge writes it, beside [`COMMANDS`] and kept as they are.
+/// One event of each kind as the bridge writes it, and then more of a kind for each status,
+/// stage or shape it comes in, beside [`COMMANDS`] and kept as they are.
 const EVENTS: &str = include_str!("../../../../../fixtures/protocol/bridge-v1/events.jsonl");
 
 /// What an `error` may say it is about that is no command: nothing sends one.
@@ -1319,10 +1323,11 @@ fn kind_of(line: &str) -> String {
         .to_owned()
 }
 
-/// The kinds that are in `kinds` more than once.
-fn repeated(kinds: &[String]) -> Vec<&String> {
-    let mut seen = std::collections::BTreeSet::new();
-    kinds.iter().filter(|kind| !seen.insert(*kind)).collect()
+/// The lines that are in a file more than once: a kind may have several, each saying something
+/// the others do not.
+fn repeated(lines: &str) -> Vec<&str> {
+    let mut seen = BTreeSet::new();
+    lines.lines().filter(|line| !seen.insert(*line)).collect()
 }
 
 /// A field renamed, retyped, added or taken out of a command changes what one of these lines
@@ -1345,10 +1350,11 @@ fn each_command_of_the_wire_as_filed_reads_as_its_kind_and_writes_the_same_text(
         kinds.push(kind);
     }
     assert!(differ.is_empty(), "{}", differ.join("\n\n"));
-    assert!(repeated(&kinds).is_empty(), "{:?}", repeated(&kinds));
+    assert!(repeated(COMMANDS).is_empty(), "{:?}", repeated(COMMANDS));
 
     let mut filed = kinds;
     filed.sort();
+    filed.dedup();
     let mut named: Vec<String> = kerf_bridge::CommandName::NAMES
         .iter()
         .filter(|name| !NOT_COMMANDS.contains(name))
@@ -1385,7 +1391,7 @@ fn each_event_of_the_wire_as_filed_reads_as_its_kind_and_writes_the_same_text() 
         kinds.push(kind_of(line));
     }
     assert!(differ.is_empty(), "{}", differ.join("\n\n"));
-    assert!(repeated(&kinds).is_empty(), "{:?}", repeated(&kinds));
+    assert!(repeated(EVENTS).is_empty(), "{:?}", repeated(EVENTS));
 
     // Every kind there is has a line, and each line is of the kind it says.
     for line in EVENTS.lines() {
@@ -1394,6 +1400,7 @@ fn each_event_of_the_wire_as_filed_reads_as_its_kind_and_writes_the_same_text() 
     }
     let mut filed = kinds;
     filed.sort();
+    filed.dedup();
     let mut every: Vec<String> = EVENT_KINDS.iter().map(|kind| (*kind).to_owned()).collect();
     every.sort();
     assert_eq!(filed, every);
@@ -1527,3 +1534,1017 @@ const EVENT_KINDS: &[&str] = &[
     "collab_sync",
     "collab_pull_request",
 ];
+
+// ------------------------------------------------- what a command or an event holds
+
+/// The names the wire has for what a type holds, written once: as the list the files are held
+/// to, and as a `match` with an arm for each, which gives a value its name. What is added to
+/// the type does not compile here until it has an arm, and its arm is a name the files have no
+/// line for until one is filed. `never` holds what only a reader makes and nothing sends, which
+/// needs no line.
+macro_rules! wire_names {
+    (
+        $(#[$about:meta])*
+        fn $name:ident($Held:ty) in $NAMES:ident {
+            $($value:pat => $said:literal,)+
+        }
+        $(never { $($unsent:pat => $unsaid:literal,)+ })?
+    ) => {
+        $(#[$about])*
+        const $NAMES: &[&str] = &[$($said),+];
+
+        #[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]
+        fn $name(value: &$Held) -> &'static str {
+            match value {
+                $($value => $said,)+
+                $($($unsent => $unsaid,)+)?
+            }
+        }
+    };
+}
+
+/// How a value's name is said where it is filed.
+#[derive(Clone, Copy)]
+enum Said {
+    /// The value is its name, as text.
+    Itself,
+    /// The value is an object, and its name is under this key.
+    Under(&'static str),
+    /// Nothing names it: what it reads as is told by its shape alone.
+    Shape,
+}
+
+/// What a line of the files has at `path`: keys from the top with a dot between them, where
+/// `*` is each item of a list or each value of an object, and `**` is what is there and all
+/// that is under it. An empty path is the line itself.
+fn at<'a>(line: &'a Json, path: &str) -> Vec<&'a Json> {
+    fn each(value: &Json) -> Vec<&Json> {
+        match value {
+            Json::Array(items) => items.iter().collect(),
+            Json::Object(fields) => fields.values().collect(),
+            _ => Vec::new(),
+        }
+    }
+    fn under(value: &Json) -> Vec<&Json> {
+        let mut all = vec![value];
+        for inner in each(value) {
+            all.extend(under(inner));
+        }
+        all
+    }
+    let mut found = vec![line];
+    for key in path.split('.').filter(|key| !key.is_empty()) {
+        found = found
+            .into_iter()
+            .flat_map(|value| match key {
+                "*" => each(value),
+                "**" => under(value),
+                key => value.get(key).into_iter().collect(),
+            })
+            .collect();
+    }
+    found
+}
+
+/// What the lines of `lines` have at `places`, each the kind of line and the path in it.
+fn filed_at(lines: &str, places: &[(&str, &str)]) -> Vec<Json> {
+    let mut found = Vec::new();
+    for line in lines.lines() {
+        let line: Json = serde_json::from_str(line).unwrap();
+        for (kind, path) in places {
+            if line["type"] == *kind {
+                found.extend(at(&line, path).into_iter().cloned());
+            }
+        }
+    }
+    found
+}
+
+/// The texts the lines of `lines` have at `places`; a `null` there is nothing said.
+fn texts_at(lines: &str, places: &[(&str, &str)]) -> BTreeSet<String> {
+    filed_at(lines, places)
+        .iter()
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            value
+                .as_str()
+                .unwrap_or_else(|| panic!("{places:?} holds {value}, which is no text"))
+                .to_owned()
+        })
+        .collect()
+}
+
+/// Hold the files to `names`: each is filed at one of `places`. Text kept as text, with no
+/// type whose values the compiler could count, is held to its list this way too.
+fn every_name_is_filed(what: &str, lines: &str, places: &[(&str, &str)], names: &[&str]) {
+    let filed = texts_at(lines, places);
+    let missing: Vec<&&str> = names
+        .iter()
+        .filter(|name| !filed.contains(**name))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "no line has {what} {missing:?} at {places:?}: file one for each"
+    );
+}
+
+/// Hold the files to a type: each value filed at `places` reads as one, by the name it is
+/// said by, and every name of `names` is filed there. Where a value has a name, a `null` in
+/// its place is nothing said; where its shape alone tells it, `null` is a shape too.
+fn every_value_is_filed<T>(
+    what: &str,
+    lines: &str,
+    places: &[(&str, &str)],
+    said: Said,
+    read: impl Fn(&Json) -> Option<T>,
+    name: impl Fn(&T) -> &'static str,
+    names: &[&str],
+) {
+    let mut filed = BTreeSet::new();
+    for value in filed_at(lines, places) {
+        if value.is_null() && !matches!(said, Said::Shape) {
+            continue;
+        }
+        let read = read(&value).unwrap_or_else(|| panic!("{value} does not read as {what}"));
+        let name = name(&read);
+        match said {
+            Said::Itself => assert_eq!(value, name, "{what} is read as another than it says"),
+            Said::Under(key) => assert_eq!(value[key], name, "{what} of {value}"),
+            Said::Shape => {}
+        }
+        filed.insert(name);
+    }
+    let missing: Vec<&&str> = names
+        .iter()
+        .filter(|name| !filed.contains(**name))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "no line has {what} {missing:?} at {places:?}: file one for each"
+    );
+}
+
+/// A value read as serde reads it.
+fn as_read<T: serde::de::DeserializeOwned>(value: &Json) -> Option<T> {
+    serde_json::from_value(value.clone()).ok()
+}
+
+/// How a key moves toward the next, by the name a key says, or as a curve's four numbers.
+fn interp_read(value: &Json) -> Option<Interp> {
+    Interp::parse(value.as_str()?)
+}
+
+wire_names! {
+    fn conversations_action_name(kerf_bridge::ConversationsRequest) in CONVERSATIONS_ACTIONS {
+        kerf_bridge::ConversationsRequest::List => "list",
+        kerf_bridge::ConversationsRequest::Open { .. } => "open",
+        kerf_bridge::ConversationsRequest::Archive { .. } => "archive",
+        kerf_bridge::ConversationsRequest::Rename { .. } => "rename",
+        kerf_bridge::ConversationsRequest::Delete { .. } => "delete",
+    }
+}
+
+wire_names! {
+    fn shot_of_name(ShotOf) in SHOT_OFS {
+        ShotOf::Moves => "moves",
+        ShotOf::Matte => "matte",
+    }
+}
+
+wire_names! {
+    fn edit_op_name(EditOp) in EDIT_OPS {
+        EditOp::Trim { .. } => "trim",
+        EditOp::Roll { .. } => "roll",
+        EditOp::Slip { .. } => "slip",
+        EditOp::Slide { .. } => "slide",
+        EditOp::Move { .. } => "move",
+        EditOp::Split { .. } => "split",
+        EditOp::Blade { .. } => "blade",
+        EditOp::Delete { .. } => "delete",
+        EditOp::RippleDelete { .. } => "ripple-delete",
+        EditOp::Extract { .. } => "extract",
+        EditOp::Lift { .. } => "lift",
+        EditOp::Set { .. } => "set",
+        EditOp::Speed { .. } => "speed",
+        EditOp::FxAdd { .. } => "fx-add",
+        EditOp::FxSet { .. } => "fx-set",
+        EditOp::FxRemove { .. } => "fx-remove",
+        EditOp::FxMove { .. } => "fx-move",
+        EditOp::FxFlatten { .. } => "fx-flatten",
+        EditOp::TransitionAdd { .. } => "transition-add",
+        EditOp::TransitionSet { .. } => "transition-set",
+        EditOp::TransitionRemove { .. } => "transition-remove",
+        EditOp::BusAdd { .. } => "bus-add",
+        EditOp::BusSet { .. } => "bus-set",
+        EditOp::BusRemove { .. } => "bus-remove",
+        EditOp::BusFxAdd { .. } => "bus-fx-add",
+        EditOp::BusFxSet { .. } => "bus-fx-set",
+        EditOp::BusFxRemove { .. } => "bus-fx-remove",
+        EditOp::MaskAdd { .. } => "mask-add",
+        EditOp::MaskSet { .. } => "mask-set",
+        EditOp::MaskRemove { .. } => "mask-remove",
+        EditOp::Insert { .. } => "insert",
+        EditOp::Overwrite { .. } => "overwrite",
+        EditOp::AddMarker { .. } => "add-marker",
+        EditOp::SetMarker { .. } => "set-marker",
+        EditOp::RemoveMarker { .. } => "remove-marker",
+        EditOp::Link { .. } => "link",
+        EditOp::Unlink { .. } => "unlink",
+        EditOp::Attach { .. } => "attach",
+        EditOp::Detach { .. } => "detach",
+        EditOp::SetTrack { .. } => "set-track",
+        EditOp::AddTrack { .. } => "add-track",
+        EditOp::RemoveTrack { .. } => "remove-track",
+        EditOp::AddSequence { .. } => "add-sequence",
+        EditOp::SetSequence { .. } => "set-sequence",
+        EditOp::RemoveSequence { .. } => "remove-sequence",
+    }
+}
+
+wire_names! {
+    fn trim_side_name(TrimSide) in TRIM_SIDES {
+        TrimSide::In => "in",
+        TrimSide::Out => "out",
+    }
+}
+
+wire_names! {
+    /// What an edit sets a parameter to, which nothing names: `null`, `{"keys": [...]}`, or
+    /// the value itself.
+    fn edit_param_name(EditParam) in EDIT_PARAMS {
+        EditParam::Default => "default",
+        EditParam::Keyed(_) => "keyed",
+        EditParam::Value(_) => "value",
+    }
+}
+
+wire_names! {
+    /// A frame rate, which nothing names: `{"num", "den"}`, text, or a number.
+    fn rate_spec_name(kerf_bridge::RateSpec) in RATE_SPECS {
+        kerf_bridge::RateSpec::Fraction { .. } => "fraction",
+        kerf_bridge::RateSpec::Text(_) => "text",
+        kerf_bridge::RateSpec::Fps(_) => "fps",
+    }
+}
+
+wire_names! {
+    /// A curve has no name: it is said as its four numbers.
+    fn interp_name(Interp) in INTERPS {
+        Interp::Linear => "linear",
+        Interp::Hold => "hold",
+        Interp::EaseIn => "ease-in",
+        Interp::EaseOut => "ease-out",
+        Interp::Ease => "ease",
+        Interp::Bezier(_) => "a curve",
+    }
+}
+
+wire_names! {
+    fn chat_provider_name(kerf_bridge::ChatProvider) in CHAT_PROVIDERS {
+        kerf_bridge::ChatProvider::Anthropic => "anthropic",
+        kerf_bridge::ChatProvider::Openai => "openai",
+        kerf_bridge::ChatProvider::ClaudeCode => "claude-code",
+        kerf_bridge::ChatProvider::Codex => "codex",
+    }
+}
+
+wire_names! {
+    fn api_mode_name(kerf_bridge::OpenAiApiMode) in API_MODES {
+        kerf_bridge::OpenAiApiMode::Chat => "chat",
+        kerf_bridge::OpenAiApiMode::Responses => "responses",
+    }
+}
+
+wire_names! {
+    fn chat_mode_name(Mode) in CHAT_MODES {
+        Mode::Ask => "ask",
+        Mode::AcceptEdits => "accept-edits",
+        Mode::Auto => "auto",
+    }
+}
+
+wire_names! {
+    fn focus_scope_name(kerf_bridge::FocusScope) in FOCUS_SCOPES {
+        kerf_bridge::FocusScope::Clip => "clip",
+        kerf_bridge::FocusScope::Range => "range",
+        kerf_bridge::FocusScope::Sequence => "sequence",
+    }
+}
+
+wire_names! {
+    /// An entry of `effects`, which nothing names: an id, or an object with it.
+    fn preview_effect_name(kerf_bridge::PreviewEffect) in PREVIEW_EFFECTS {
+        kerf_bridge::PreviewEffect::Id(_) => "id",
+        kerf_bridge::PreviewEffect::Params { .. } => "params",
+    }
+}
+
+/// The passes the viewer draws, which the wire keeps as text: each is filed, and is the name
+/// the bridge has for it.
+const VIEWER_PASSES: &[&str] = &["picture", "clay", "depth", "normals", "ids", "motion"];
+
+/// What the wire keeps as text and the bridge reads as one of a few words, with no type for
+/// the compiler to count: the lines are held to these lists, and the lists to nothing.
+const CAPTION_FORMATS: &[&str] = &["srt", "vtt"];
+const CAST_KINDS: &[&str] = &["cast", "style"];
+const RECIPE_STEPS: &[&str] = &["guide", "model", "join"];
+const CONTEXT_UNITS: &[&str] = &["units", "tokens"];
+
+/// A value renamed inside a command, or one added to what a command holds, is one the file has
+/// no line for.
+#[test]
+fn each_value_a_command_of_the_wire_holds_is_filed() {
+    every_value_is_filed(
+        "a conversations action",
+        COMMANDS,
+        &[("conversations", "")],
+        Said::Under("action"),
+        as_read,
+        conversations_action_name,
+        CONVERSATIONS_ACTIONS,
+    );
+    // Both commands that read a clip from footage say what for, and each says both.
+    for place in [("shot_picture", "of"), ("shot_follow", "of")] {
+        every_value_is_filed(
+            "of",
+            COMMANDS,
+            &[place],
+            Said::Itself,
+            as_read,
+            shot_of_name,
+            SHOT_OFS,
+        );
+    }
+    every_value_is_filed(
+        "an edit's op",
+        COMMANDS,
+        &[("edit", "ops.*")],
+        Said::Under("op"),
+        as_read,
+        edit_op_name,
+        EDIT_OPS,
+    );
+    every_value_is_filed(
+        "a trim's edge",
+        COMMANDS,
+        &[("edit", "ops.*.edge")],
+        Said::Itself,
+        as_read,
+        trim_side_name,
+        TRIM_SIDES,
+    );
+    every_value_is_filed(
+        "an edit's parameter",
+        COMMANDS,
+        &[
+            ("edit", "ops.*.params.*"),
+            ("edit", "ops.*.props.*"),
+            ("edit", "ops.*.generator.params.*"),
+        ],
+        Said::Shape,
+        as_read,
+        edit_param_name,
+        EDIT_PARAMS,
+    );
+    every_value_is_filed(
+        "a sequence's rate",
+        COMMANDS,
+        &[("edit", "ops.*.rate")],
+        Said::Shape,
+        as_read,
+        rate_spec_name,
+        RATE_SPECS,
+    );
+    every_value_is_filed(
+        "a key's interp",
+        COMMANDS,
+        &[("edit", "ops.**.interp")],
+        Said::Shape,
+        interp_read,
+        interp_name,
+        INTERPS,
+    );
+    every_value_is_filed(
+        "a provider",
+        COMMANDS,
+        &[("agent", "provider"), ("agent_versions", "provider")],
+        Said::Itself,
+        as_read,
+        chat_provider_name,
+        CHAT_PROVIDERS,
+    );
+    every_value_is_filed(
+        "an apiMode",
+        COMMANDS,
+        &[("agent", "apiMode"), ("agent_versions", "apiMode")],
+        Said::Itself,
+        as_read,
+        api_mode_name,
+        API_MODES,
+    );
+    every_value_is_filed(
+        "a chat's permissions",
+        COMMANDS,
+        &[("agent", "permissions")],
+        Said::Itself,
+        |value| Mode::named(value.as_str()?),
+        chat_mode_name,
+        CHAT_MODES,
+    );
+    every_value_is_filed(
+        "a focus's scope",
+        COMMANDS,
+        &[("agent", "focus.scope"), ("agent_steer", "focus.scope")],
+        Said::Itself,
+        as_read,
+        focus_scope_name,
+        FOCUS_SCOPES,
+    );
+    every_value_is_filed(
+        "an effect to preview",
+        COMMANDS,
+        &[("effect_previews", "effects.*")],
+        Said::Shape,
+        as_read,
+        preview_effect_name,
+        PREVIEW_EFFECTS,
+    );
+    every_name_is_filed(
+        "the quality",
+        COMMANDS,
+        &[("export", "quality")],
+        RenderQuality::NAMES,
+    );
+    every_name_is_filed(
+        "the codec",
+        COMMANDS,
+        &[("export", "codec")],
+        RenderCodec::NAMES,
+    );
+
+    let passes = [("viewer_pass", "pass")];
+    every_name_is_filed("the pass", COMMANDS, &passes, VIEWER_PASSES);
+    for pass in texts_at(COMMANDS, &passes) {
+        assert_eq!(kerf_bridge::parse_viewer_pass(&pass).0, pass);
+    }
+    every_name_is_filed(
+        "the captions format",
+        COMMANDS,
+        &[("export_captions", "format")],
+        CAPTION_FORMATS,
+    );
+    every_name_is_filed(
+        "the cast kind",
+        COMMANDS,
+        &[("cast_set", "entries.*.kind")],
+        CAST_KINDS,
+    );
+    every_name_is_filed(
+        "the step to add",
+        COMMANDS,
+        &[("recipe_edit", "add")],
+        RECIPE_STEPS,
+    );
+}
+
+wire_names! {
+    fn connection_status_name(ConnectionStatus) in CONNECTION_STATUSES {
+        ConnectionStatus::Connecting => "connecting",
+        ConnectionStatus::Ready => "ready",
+        ConnectionStatus::Disconnected => "disconnected",
+    }
+}
+
+wire_names! {
+    fn agent_update_name(AgentUpdate) in AGENT_UPDATES {
+        AgentUpdate::Delta { .. } => "delta",
+        AgentUpdate::Thinking { .. } => "thinking",
+        AgentUpdate::Steered { .. } => "steered",
+        AgentUpdate::Status { .. } => "status",
+        AgentUpdate::Tool { .. } => "tool",
+        AgentUpdate::Done { .. } => "done",
+    }
+    never {
+        AgentUpdate::Other { .. } => "",
+    }
+}
+
+wire_names! {
+    fn tool_state_name(ToolState) in TOOL_STATES {
+        ToolState::Running => "running",
+        ToolState::Done => "done",
+        ToolState::Failed => "failed",
+    }
+}
+
+wire_names! {
+    fn agent_state_name(AgentState) in AGENT_STATES {
+        AgentState::Running => "running",
+        AgentState::AwaitingReview => "awaiting_review",
+        AgentState::Aborted => "aborted",
+        AgentState::Completed => "completed",
+        AgentState::Failed => "failed",
+    }
+}
+
+wire_names! {
+    fn version_state_name(kerf_bridge::event::VersionState) in VERSION_STATES {
+        kerf_bridge::event::VersionState::Running { .. } => "running",
+        kerf_bridge::event::VersionState::Done { .. } => "done",
+        kerf_bridge::event::VersionState::Failed { .. } => "failed",
+        kerf_bridge::event::VersionState::Stopped { .. } => "stopped",
+    }
+}
+
+wire_names! {
+    fn preview_status_name(PreviewStatus) in PREVIEW_STATUSES {
+        PreviewStatus::Ready => "ready",
+        PreviewStatus::Live => "live",
+        PreviewStatus::Required => "required",
+        PreviewStatus::Unavailable => "unavailable",
+        PreviewStatus::Running => "running",
+        PreviewStatus::Completed => "completed",
+        PreviewStatus::Failed => "failed",
+        PreviewStatus::Stopped => "stopped",
+        PreviewStatus::Exited => "exited",
+    }
+    never {
+        PreviewStatus::Other => "",
+    }
+}
+
+wire_names! {
+    fn neural_preview_status_name(kerf_bridge::event::NeuralPreviewStatus) in NEURAL_PREVIEW_STATUSES {
+        kerf_bridge::event::NeuralPreviewStatus::Off => "off",
+        kerf_bridge::event::NeuralPreviewStatus::Rendering => "rendering",
+        kerf_bridge::event::NeuralPreviewStatus::Ready => "ready",
+        kerf_bridge::event::NeuralPreviewStatus::Error => "error",
+    }
+    never {
+        kerf_bridge::event::NeuralPreviewStatus::Other => "",
+    }
+}
+
+wire_names! {
+    fn fit_3d_status_name(kerf_bridge::event::Fit3dStatus) in FIT_3D_STATUSES {
+        kerf_bridge::event::Fit3dStatus::Idle => "idle",
+        kerf_bridge::event::Fit3dStatus::Running => "running",
+        kerf_bridge::event::Fit3dStatus::Ready => "ready",
+        kerf_bridge::event::Fit3dStatus::Error => "error",
+    }
+}
+
+wire_names! {
+    fn track_camera_status_name(TrackCameraStatus) in TRACK_CAMERA_STATUSES {
+        TrackCameraStatus::Idle => "idle",
+        TrackCameraStatus::Running => "running",
+        TrackCameraStatus::Ready => "ready",
+        TrackCameraStatus::Error => "error",
+    }
+}
+
+wire_names! {
+    fn check_status_name(Check) in CHECK_STATUSES {
+        Check::Running { .. } => "running",
+        Check::Done { .. } => "done",
+        Check::Failed { .. } => "failed",
+    }
+}
+
+wire_names! {
+    fn severity_name(kerf_bridge::event::Severity) in SEVERITIES {
+        kerf_bridge::event::Severity::Error => "error",
+        kerf_bridge::event::Severity::Warning => "warning",
+        kerf_bridge::event::Severity::Info => "info",
+    }
+}
+
+wire_names! {
+    /// An `export`, which nothing names: a captions file has `kind`, and a render has none.
+    fn export_shape_name(Export) in EXPORTS {
+        Export::Captions(_) => "captions",
+        Export::Render(_) => "render",
+    }
+}
+
+wire_names! {
+    fn export_status_name(ExportStatus) in EXPORT_STATUSES {
+        ExportStatus::Queued => "queued",
+        ExportStatus::Running => "running",
+        ExportStatus::Completed => "completed",
+        ExportStatus::Failed => "failed",
+        ExportStatus::Cancelled => "cancelled",
+    }
+}
+
+wire_names! {
+    fn loudness_status_name(LoudnessEvent) in LOUDNESS_STATUSES {
+        LoudnessEvent::Running { .. } => "running",
+        LoudnessEvent::Ready(_) => "ready",
+        LoudnessEvent::Failed { .. } => "failed",
+    }
+}
+
+wire_names! {
+    fn signal_status_name(kerf_bridge::event::SignalStatus) in SIGNAL_STATUSES {
+        kerf_bridge::event::SignalStatus::Hdr => "hdr",
+        kerf_bridge::event::SignalStatus::Sdr => "sdr",
+    }
+}
+
+wire_names! {
+    fn cloud_access_name(CloudAccess) in CLOUD_ACCESSES {
+        CloudAccess::Ready => "ready",
+        CloudAccess::Unavailable => "unavailable",
+        CloudAccess::SignedOut => "signedOut",
+        CloudAccess::Unreachable => "unreachable",
+        CloudAccess::NotIncluded => "notIncluded",
+        CloudAccess::OutOfCredits => "outOfCredits",
+    }
+}
+
+wire_names! {
+    fn collab_stage_name(CollabSync) in COLLAB_STAGES {
+        CollabSync::Committing => "committing",
+        CollabSync::Fetching => "fetching",
+        CollabSync::Merging => "merging",
+        CollabSync::Pushing => "pushing",
+        CollabSync::Downloading => "downloading",
+        CollabSync::Done { .. } => "done",
+        CollabSync::Failed { .. } => "failed",
+    }
+}
+
+wire_names! {
+    fn kept_name(Kept) in KEPTS {
+        Kept::Ours => "ours",
+        Kept::Theirs => "theirs",
+    }
+}
+
+wire_names! {
+    fn node_kind_name(kerf_bridge::event::graph::What) in NODE_KINDS {
+        kerf_bridge::event::graph::What::Sequence(_) => "sequence",
+        kerf_bridge::event::graph::What::Render(_) => "render",
+        kerf_bridge::event::graph::What::Model(_) => "model",
+        kerf_bridge::event::graph::What::Join(_) => "join",
+        kerf_bridge::event::graph::What::File(_) => "file",
+        kerf_bridge::event::graph::What::Signal(_) => "signal",
+        kerf_bridge::event::graph::What::Moves(_) => "moves",
+        kerf_bridge::event::graph::What::Cast(_) => "cast",
+        kerf_bridge::event::graph::What::Style(_) => "style",
+        kerf_bridge::event::graph::What::Takes(_) => "takes",
+    }
+}
+
+wire_names! {
+    fn gives_name(kerf_bridge::event::graph::Gives) in GIVES {
+        kerf_bridge::event::graph::Gives::Video => "video",
+        kerf_bridge::event::graph::Gives::Image => "image",
+        kerf_bridge::event::graph::Gives::Signal => "signal",
+        kerf_bridge::event::graph::Gives::Path => "path",
+        kerf_bridge::event::graph::Gives::Words => "words",
+        kerf_bridge::event::graph::Gives::File => "file",
+    }
+}
+
+wire_names! {
+    fn pending_proposal_name(kerf_bridge::event::PendingProposal) in PENDING_PROPOSALS {
+        kerf_bridge::event::PendingProposal::Pending { .. } => "pending",
+        kerf_bridge::event::PendingProposal::Accepted { .. } => "accepted",
+        kerf_bridge::event::PendingProposal::Rejected { .. } => "rejected",
+    }
+}
+
+wire_names! {
+    fn freshness_name(kerf_bridge::event::ProposalFreshness) in FRESHNESSES {
+        kerf_bridge::event::ProposalFreshness::Current => "current",
+        kerf_bridge::event::ProposalFreshness::Stale => "stale",
+    }
+}
+
+wire_names! {
+    fn track_kind_name(kerf_bridge::event::ViewTrackKind) in TRACK_KINDS {
+        kerf_bridge::event::ViewTrackKind::Video => "video",
+        kerf_bridge::event::ViewTrackKind::Audio => "audio",
+        kerf_bridge::event::ViewTrackKind::Subtitle => "subtitle",
+    }
+}
+
+wire_names! {
+    /// A parameter as a timeline has it, which nothing names: its keys, or its one value.
+    fn view_param_name(kerf_bridge::event::ViewParam) in VIEW_PARAMS {
+        kerf_bridge::event::ViewParam::Keyed(_) => "keyed",
+        kerf_bridge::event::ViewParam::Value(_) => "value",
+    }
+}
+
+/// A value renamed inside an event, or one added to what an event holds (a status, a stage, a
+/// kind of agent update), is one the file has no line for.
+#[test]
+fn each_value_an_event_of_the_wire_holds_is_filed() {
+    every_value_is_filed(
+        "a connection's status",
+        EVENTS,
+        &[("connection", "status")],
+        Said::Itself,
+        as_read,
+        connection_status_name,
+        CONNECTION_STATUSES,
+    );
+    every_value_is_filed(
+        "an agent update",
+        EVENTS,
+        &[("agent", "")],
+        Said::Under("kind"),
+        as_read,
+        agent_update_name,
+        AGENT_UPDATES,
+    );
+    every_value_is_filed(
+        "a tool's state",
+        EVENTS,
+        &[("agent", "state")],
+        Said::Itself,
+        as_read,
+        tool_state_name,
+        TOOL_STATES,
+    );
+    every_value_is_filed(
+        "an agent's state",
+        EVENTS,
+        &[("agent_state", "state")],
+        Said::Itself,
+        as_read,
+        agent_state_name,
+        AGENT_STATES,
+    );
+    every_value_is_filed(
+        "a version's state",
+        EVENTS,
+        &[("agent_version", "")],
+        Said::Under("state"),
+        as_read,
+        version_state_name,
+        VERSION_STATES,
+    );
+    every_value_is_filed(
+        "a preview's status",
+        EVENTS,
+        &[("preview", "status")],
+        Said::Itself,
+        as_read,
+        preview_status_name,
+        PREVIEW_STATUSES,
+    );
+    every_value_is_filed(
+        "a neural preview's status",
+        EVENTS,
+        &[("neural_preview", "status")],
+        Said::Itself,
+        as_read,
+        neural_preview_status_name,
+        NEURAL_PREVIEW_STATUSES,
+    );
+    every_value_is_filed(
+        "a fit's status",
+        EVENTS,
+        &[("fit_3d", "status")],
+        Said::Itself,
+        as_read,
+        fit_3d_status_name,
+        FIT_3D_STATUSES,
+    );
+    every_value_is_filed(
+        "a camera track's status",
+        EVENTS,
+        &[("track_camera", "status")],
+        Said::Itself,
+        as_read,
+        track_camera_status_name,
+        TRACK_CAMERA_STATUSES,
+    );
+    every_value_is_filed(
+        "a check",
+        EVENTS,
+        &[("check", "")],
+        Said::Under("status"),
+        as_read,
+        check_status_name,
+        CHECK_STATUSES,
+    );
+    every_value_is_filed(
+        "a finding's severity",
+        EVENTS,
+        &[("check", "findings.*.severity")],
+        Said::Itself,
+        as_read,
+        severity_name,
+        SEVERITIES,
+    );
+    every_value_is_filed(
+        "an export",
+        EVENTS,
+        &[("export", "")],
+        Said::Shape,
+        as_read,
+        export_shape_name,
+        EXPORTS,
+    );
+    every_value_is_filed(
+        "an export's status",
+        EVENTS,
+        &[("export", "status")],
+        Said::Itself,
+        as_read,
+        export_status_name,
+        EXPORT_STATUSES,
+    );
+    every_value_is_filed(
+        "a loudness",
+        EVENTS,
+        &[("loudness", "")],
+        Said::Under("status"),
+        as_read,
+        loudness_status_name,
+        LOUDNESS_STATUSES,
+    );
+    every_value_is_filed(
+        "a signal's status",
+        EVENTS,
+        &[("scope_signal", "status")],
+        Said::Itself,
+        as_read,
+        signal_status_name,
+        SIGNAL_STATUSES,
+    );
+    every_value_is_filed(
+        "a cloud account's access",
+        EVENTS,
+        &[("cloud", "access")],
+        Said::Itself,
+        as_read,
+        cloud_access_name,
+        CLOUD_ACCESSES,
+    );
+    every_value_is_filed(
+        "a sync's stage",
+        EVENTS,
+        &[("collab_sync", "")],
+        Said::Under("stage"),
+        as_read,
+        collab_stage_name,
+        COLLAB_STAGES,
+    );
+    every_value_is_filed(
+        "whose side a conflict kept",
+        EVENTS,
+        &[("collab_sync", "report.conflicts.*.kept")],
+        Said::Itself,
+        as_read,
+        kept_name,
+        KEPTS,
+    );
+    every_value_is_filed(
+        "a recipe node's kind",
+        EVENTS,
+        &[("recipe", "nodes.*")],
+        Said::Under("kind"),
+        as_read,
+        node_kind_name,
+        NODE_KINDS,
+    );
+    every_value_is_filed(
+        "what a recipe's node or edge gives",
+        EVENTS,
+        &[("recipe", "nodes.*.gives"), ("recipe", "edges.*.gives")],
+        Said::Itself,
+        as_read,
+        gives_name,
+        GIVES,
+    );
+    // Each event that says what a clip was read from footage for says both.
+    for place in [
+        ("shot_picture", "of"),
+        ("shot_followed", "of"),
+        ("error", "of"),
+    ] {
+        every_value_is_filed(
+            "of",
+            EVENTS,
+            &[place],
+            Said::Itself,
+            as_read,
+            shot_of_name,
+            SHOT_OFS,
+        );
+    }
+    every_value_is_filed(
+        "the pending proposal",
+        EVENTS,
+        &[("state", "snapshot.pendingProposal")],
+        Said::Under("status"),
+        as_read,
+        pending_proposal_name,
+        PENDING_PROPOSALS,
+    );
+    every_value_is_filed(
+        "a proposal's freshness",
+        EVENTS,
+        &[("state", "snapshot.proposals.*.freshness")],
+        Said::Itself,
+        as_read,
+        freshness_name,
+        FRESHNESSES,
+    );
+    every_value_is_filed(
+        "a track's type",
+        EVENTS,
+        &[("state", "snapshot.**.tracks.*.type")],
+        Said::Itself,
+        as_read,
+        track_kind_name,
+        TRACK_KINDS,
+    );
+    every_value_is_filed(
+        "a timeline's parameter",
+        EVENTS,
+        &[
+            ("state", "snapshot.**.clips.*.props.*"),
+            ("state", "snapshot.**.effects.*.params.*"),
+            ("state", "snapshot.**.masks.*.params.*"),
+        ],
+        Said::Shape,
+        as_read,
+        view_param_name,
+        VIEW_PARAMS,
+    );
+    every_value_is_filed(
+        "a key's interp",
+        EVENTS,
+        &[("state", "snapshot.**.interp")],
+        Said::Shape,
+        interp_read,
+        interp_name,
+        INTERPS,
+    );
+
+    // What kerfd names and a newer one may name otherwise: the names this build has.
+    every_name_is_filed(
+        "the projection's status",
+        EVENTS,
+        &[("state", "snapshot.projectionStatus")],
+        kerf_bridge::event::ProjectionStatus::NAMES,
+    );
+    every_name_is_filed(
+        "a proposal's status",
+        EVENTS,
+        &[("state", "snapshot.proposals.*.status")],
+        kerf_bridge::event::ProposalStatus::NAMES,
+    );
+    every_name_is_filed(
+        "an author's kind",
+        EVENTS,
+        &[("state", "snapshot.proposals.*.author.kind")],
+        kerf_bridge::event::AuthorKind::NAMES,
+    );
+    every_name_is_filed(
+        "a render job's status",
+        EVENTS,
+        &[("render_queue", "jobs.*.status")],
+        RenderStatus::NAMES,
+    );
+    for places in [
+        [("export", "quality")],
+        [("render_queue", "jobs.*.quality")],
+    ] {
+        every_name_is_filed("the quality", EVENTS, &places, RenderQuality::NAMES);
+    }
+    for places in [[("export", "codec")], [("render_queue", "jobs.*.codec")]] {
+        every_name_is_filed("the codec", EVENTS, &places, RenderCodec::NAMES);
+    }
+
+    let passes = [("viewer_pass", "pass")];
+    every_name_is_filed("the pass", EVENTS, &passes, VIEWER_PASSES);
+    for pass in texts_at(EVENTS, &passes) {
+        assert_eq!(kerf_bridge::parse_viewer_pass(&pass).0, pass);
+    }
+    every_name_is_filed(
+        "the cast kind",
+        EVENTS,
+        &[("cast", "entries.*.kind")],
+        CAST_KINDS,
+    );
+    every_name_is_filed(
+        "the context's unit",
+        EVENTS,
+        &[("agent_context", "unit")],
+        CONTEXT_UNITS,
+    );
+    every_name_is_filed(
+        "the captions format",
+        EVENTS,
+        &[("export", "format")],
+        CAPTION_FORMATS,
+    );
+}

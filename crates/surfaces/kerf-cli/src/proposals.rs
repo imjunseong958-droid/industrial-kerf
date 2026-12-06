@@ -2,7 +2,7 @@
 //! terminal with no editor open.
 
 use crate::{confirmed, in_step, operation_key, runtime_error, runtime_for};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use kerf_model::Catalog;
 use kerf_runtime::ProjectionStatus;
 use std::fs;
@@ -21,8 +21,12 @@ pub(crate) fn run_load(directory: &Path, kerfd: Option<&Path>, yes: bool) -> Res
     // Read here first, so what is wrong with it is said with its lines and nothing is asked.
     let catalog = kerf_model::look::load_project_catalog(directory)
         .unwrap_or_else(|_| Catalog::bundled_arc());
-    let project = kerf_runtime::parse_document_with_catalog(&text, &catalog)
-        .map_err(|error| anyhow!("{} does not read: {}", file.display(), error.message))?;
+    let project = kerf_runtime::parse_document_with_catalog(&text, &catalog).map_err(|error| {
+        crate::coded(
+            &error.code,
+            format!("{} does not read: {}", file.display(), error.message),
+        )
+    })?;
     let printed = kerf_lang::print_document(&project, &catalog, kerf_lang::PrintOptions::default());
     let changes = kerf_lang::diff_text(&state.document, &printed);
     if changes.is_empty() && state.projection_status == ProjectionStatus::Current {
@@ -159,13 +163,28 @@ pub(crate) fn run_proposals(
     directory: &Path,
     kerfd: Option<&Path>,
     id: Option<&str>,
+    json: bool,
 ) -> Result<()> {
     let runtime = runtime_for(directory, kerfd)?;
     let state = runtime.get_state().map_err(runtime_error)?;
     let waiting = waiting(&state);
     if let Some(id) = id {
         let proposal = chosen(&waiting, Some(id), state.revision, "proposals")?;
-        println!("{}", proposal_shown(proposal, state.revision));
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({ "revision": state.revision, "proposal": proposal })
+            );
+        } else {
+            println!("{}", proposal_shown(proposal, state.revision));
+        }
+        return Ok(());
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({ "revision": state.revision, "proposals": waiting })
+        );
         return Ok(());
     }
     if waiting.is_empty() {
@@ -194,6 +213,7 @@ pub(crate) fn run_answer(
     kerfd: Option<&Path>,
     id: Option<&str>,
     answer: Answer,
+    json: bool,
 ) -> Result<()> {
     let runtime = runtime_for(directory, kerfd)?;
     let state = runtime.get_state().map_err(runtime_error)?;
@@ -210,19 +230,35 @@ pub(crate) fn run_answer(
         runtime
             .reject_proposal_request(&id, "ui", &operation_key("reject"), state.revision)
             .map_err(runtime_error)?;
-        println!(
-            "rejected {id}; the project is as it was (revision {})",
-            state.revision
-        );
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({ "rejected": id, "revision": state.revision })
+            );
+        } else {
+            println!(
+                "rejected {id}; the project is as it was (revision {})",
+                state.revision
+            );
+        }
         return Ok(());
     }
-    println!("{}", proposal_shown(proposal, state.revision));
+    if !json {
+        println!("{}", proposal_shown(proposal, state.revision));
+    }
     if answer == Answer::AcceptAsked && !confirmed("Accept it?") {
         bail!("not accepted; `kerf accept {id} --yes` accepts it without asking");
     }
     let accepted = runtime
         .accept_proposal(&id, "ui", &operation_key("accept"), state.revision)
         .map_err(runtime_error)?;
-    println!("accepted {id} (revision {})", accepted.revision);
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({ "accepted": id, "revision": accepted.revision })
+        );
+    } else {
+        println!("accepted {id} (revision {})", accepted.revision);
+    }
     Ok(())
 }

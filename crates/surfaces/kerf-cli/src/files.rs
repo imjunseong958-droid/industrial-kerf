@@ -15,13 +15,11 @@ pub(crate) fn run_preset(
     let router = open_router(directory, kerfd)?;
     let response = router.call(tool, arguments);
     if response["ok"] != true {
-        bail!(
-            "{}: {}",
-            response["error"]["code"].as_str().unwrap_or("PRESET_ERROR"),
-            response["error"]["message"]
-                .as_str()
-                .unwrap_or("preset operation failed")
-        );
+        let code = response["error"]["code"].as_str().unwrap_or("PRESET_ERROR");
+        let message = response["error"]["message"]
+            .as_str()
+            .unwrap_or("preset operation failed");
+        return Err(crate::coded(code, format!("{code}: {message}")));
     }
     let mut result = response["result"].clone();
     // Images remain available in the editor and MCP response; the terminal

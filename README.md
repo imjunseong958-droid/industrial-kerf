@@ -200,6 +200,17 @@ which writes a sequence for another editor ([Interchange](#interchange)). The ed
 configuration as the terminal agent. `--kerfd PATH` selects an explicit
 daemon; the `KERFD_BIN` environment variable does the same.
 
+For a program rather than a person: `kerf contract` prints, as one line of
+JSON, the version of `kerf` and of what it speaks (its commands' output, kerfd's
+protocol, MCP, the world schemas, and by name the `features` added since);
+`kerf proposals`, `kerf accept` and
+`kerf reject` print JSON with `--json`; and `--errors json` on any command
+writes a failure as one last line of stderr, `{"error": {"code", "message"}}`,
+where `code` is kerfd's own (`RUNTIME_UNAVAILABLE`, `REVISION_CONFLICT`, ...),
+a tool's own, `USAGE` for a command line that does not read (exit 2), or
+`FAILED`, and `unreachable` is true where kerfd could not be started or
+reached. The Python package reads these and nothing a person is shown.
+
 `--mcp` lists the native catalog and any servers configured in
 `~/.kerf/mcp.json` or `<project>/.kerf/mcp.json`. `--mcp-tools` (or
 `KERF_ENABLE_MCP=1`) attaches those inbound stdio servers through `mcp_search`,
