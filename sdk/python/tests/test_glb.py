@@ -17,7 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 import kerf.glb as kg
-from kerf import GlbDocument, Material, Scene3D, read_glb
+from kerf import GlbDocument, KerfError, Material, Scene3D, read_glb
 
 
 def _f32(value: float) -> float:
@@ -462,6 +462,34 @@ class Faces(unittest.TestCase):
                 with self.subTest(change=index, stdlib=stdlib), mock.patch.object(kg, "_FORCE_STDLIB", stdlib):
                     with self.assertRaises(ValueError):
                         broken(change).meshes()
+
+class GlbByWorkerOrAlone(unittest.TestCase):
+    def test_a_scene_is_the_same_bytes_whether_a_worker_builds_it_or_a_kerf_started_for_it(self):
+        """`KERF_WORKER=0` starts `kerf` for every command; without it one that stays answers them."""
+        scenes = [_random_scene(seed)[0] for seed in range(6)]
+        by_worker = [scene.to_glb_bytes() for scene in scenes]
+        with mock.patch.dict("os.environ", {"KERF_WORKER": "0"}):
+            alone = [scene.to_glb_bytes() for scene in scenes]
+        self.assertEqual(by_worker, alone)
+        # And once more by the worker, which the commands started alone did not disturb.
+        self.assertEqual([scene.to_glb_bytes() for scene in scenes], alone)
+
+    def test_a_refused_scene_is_refused_alike_and_the_next_is_built(self):
+        def refusal() -> tuple[str, str]:
+            scene = Scene3D("s")
+            scene.cone(0.0, 1.0)  # no triangles
+            with self.assertRaises(KerfError) as raised:
+                scene.to_glb_bytes()
+            return raised.exception.code, raised.exception.message
+
+        by_worker = refusal()
+        with mock.patch.dict("os.environ", {"KERF_WORKER": "0"}):
+            alone = refusal()
+        self.assertEqual(by_worker, alone)
+        scene = Scene3D("s")
+        scene.box()
+        self.assertEqual(read_glb(scene.to_glb_bytes()).json["nodes"][0]["mesh"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

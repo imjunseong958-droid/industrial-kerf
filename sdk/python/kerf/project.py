@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import warnings
@@ -239,6 +240,10 @@ class _Workers:
 
     # More than this at rest are closed: a burst of threads does not leave a crowd behind.
     KEPT = 4
+    # A worker that took longer than this over a command is closed after it: what it holds
+    # of the memory a large piece of work took goes back, and starting the next costs
+    # little beside such work.
+    LONG_S = 1.0
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -261,8 +266,13 @@ class _Workers:
         with self._lock:
             stale = [k for k in self._idle if k != key and k[0] == kerf]
             gone = [w for k in stale for w in self._idle.pop(k)]
-            at_rest = self._idle.get(key)
-            worker = at_rest.pop() if at_rest else None
+            at_rest = self._idle.get(key, [])
+            worker = None
+            while at_rest and worker is None:
+                worker = at_rest.pop()
+                if worker.proc.poll() is not None:  # it ended while at rest
+                    gone.append(worker)
+                    worker = None
         for old in gone:
             old.close()
         if worker is None:
@@ -270,13 +280,15 @@ class _Workers:
                 worker = _Worker(kerf)
             except OSError:
                 return None
+        began = time.monotonic()
         answer = worker.ran(args)
+        long = time.monotonic() - began > self.LONG_S
         if answer is None or not ("code" in answer or answer.get("unsupported")):
             worker.close()
             return None
         with self._lock:
             at_rest = self._idle.setdefault(key, [])
-            keep = len(at_rest) < self.KEPT
+            keep = not long and len(at_rest) < self.KEPT
             if keep:
                 at_rest.append(worker)
         if not keep:
