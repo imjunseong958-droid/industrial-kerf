@@ -1174,6 +1174,24 @@ set color=#00ff00\n";
         (&1.into(), &2.into())
     );
     assert_eq!(clips[1]["written"]["opacity"], "{0f:0   1f:1}");
+    // What is under a line that does not read belongs to nothing, not to the line before
+    // it; and a media that does not read leaves the sequences as they are.
+    let (stdout, _stderr, ok) = kerf_direct_reading(
+        "kerf 1\nproject name=\"view\"\nmedia m1 path=\"a.mp4\" rate=24\nsequence s0 rate=none size=1x1\n  track V1 video\n    clip z gen=solid@1 at=0f dur=1f\nsequence s1 rate=24 size=320x180\n  track V1 video\n    clip c1 gen=solid@1 at=0f dur=2f\n      set opacity={0f:0 1f:1}\n    clip c2 gen=solid@1 at=2f\n      set opacity={0f:0.5 1f:0.25}\n  track V9 nothing\n    clip c3 gen=solid@1 at=0f dur=2f\n",
+        &["check", "-", "--view", "--dir", dir.path().to_str().unwrap()],
+    );
+    assert!(!ok);
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let sequences = report["view"]["sequences"].as_array().unwrap();
+    assert_eq!(sequences.len(), 1, "{report}");
+    assert_eq!(sequences[0]["id"], "s1");
+    let tracks = sequences[0]["tracks"].as_array().unwrap();
+    assert_eq!(tracks.len(), 1, "{report}");
+    let clips = tracks[0]["clips"].as_array().unwrap();
+    assert_eq!(clips.len(), 1, "{report}");
+    assert_eq!(clips[0]["id"], "c1");
+    assert_eq!(clips[0]["props"]["opacity"][1]["value"], 1.0);
+    assert_eq!(clips[0]["written"]["opacity"], "{0f:0 1f:1}");
     let (stdout, _stderr, ok) = kerf_direct_reading(
         "kerf 1\nproject name=\"view\"\nsequence s1 rate=24 size=320x180\n  track V1 video\n     clip c1 gen=solid@1 at=0f dur=1f\n",
         &["check", "-", "--view", "--dir", dir.path().to_str().unwrap()],

@@ -155,9 +155,12 @@ pub fn parse_document_as_far_as_read(
         lines: HashMap::new(),
         errors: Vec::new(),
         following: Vec::new(),
+        unread: HashSet::new(),
+        lenient: true,
+        opens: false,
     };
     parser.headers(&lines);
-    if !parser.errors.is_empty() {
+    if !parser.opens {
         return Err(parser.errors);
     }
     parser.bodies(&lines);
@@ -196,6 +199,9 @@ pub fn parse_document_relaxed(
         lines: HashMap::new(),
         errors: Vec::new(),
         following: Vec::new(),
+        unread: HashSet::new(),
+        lenient: false,
+        opens: false,
     };
     parser.headers(&lines);
     if parser.errors.is_empty() {
@@ -241,6 +247,14 @@ struct Parser<'c> {
     /// The clips that say where they are by another, each with how long after that one
     /// starts it does: placed once every clip is read ([`Parser::follow`]).
     following: Vec<Following>,
+    /// The lines of the sequences and media whose own line did not read, so there is none
+    /// of either for the lines under them to belong to.
+    unread: HashSet<usize>,
+    /// Reading on past what does not read ([`parse_document_as_far_as_read`]): the lines
+    /// under a track or a clip that did not read belong to none, not to the one before.
+    lenient: bool,
+    /// The text opens as a document does, with `kerf` and the version this reader knows.
+    opens: bool,
 }
 
 /// A clip whose line says `at=<clip>.start` and an amount.
@@ -317,7 +331,7 @@ impl Parser<'_> {
             return;
         }
         match &first.args[1].value {
-            Atom::Word(version) if version == &VERSION.to_string() => {}
+            Atom::Word(version) if version == &VERSION.to_string() => self.opens = true,
             _ => self.errors.push(first.error(
                 first.args[1].column,
                 format!("this reader understands `kerf {VERSION}`"),
@@ -338,6 +352,7 @@ impl Parser<'_> {
                 )),
             };
             if let Err(error) = step {
+                self.unread.insert(line.number);
                 self.errors.push(error);
             }
         }
@@ -388,8 +403,10 @@ impl Parser<'_> {
         for line in &lines[1..] {
             let result = match (line.depth, keyword(line)) {
                 (0, "sequence") => {
-                    sequence = Some(sequence_count);
-                    sequence_count += 1;
+                    sequence = (!self.unread.contains(&line.number)).then(|| {
+                        sequence_count += 1;
+                        sequence_count - 1
+                    });
                     media = None;
                     track = None;
                     clip = None;
@@ -398,8 +415,10 @@ impl Parser<'_> {
                 }
                 (0, "media") => {
                     sequence = None;
-                    media = Some(media_count);
-                    media_count += 1;
+                    media = (!self.unread.contains(&line.number)).then(|| {
+                        media_count += 1;
+                        media_count - 1
+                    });
                     made.clear();
                     Ok(())
                 }
@@ -431,6 +450,9 @@ impl Parser<'_> {
                     )),
                     Some(s) => {
                         clip = None;
+                        if self.lenient {
+                            (track, bus) = (None, None);
+                        }
                         match word {
                             "track" => self.track_line(s, line).map(|t| {
                                 track = Some(t);
@@ -457,6 +479,9 @@ impl Parser<'_> {
                     _ => Err(line.error(1, "fx lines belong under a clip or a bus")),
                 },
                 (2, word) => {
+                    if self.lenient {
+                        clip = None;
+                    }
                     match (sequence, track) {
                         (Some(s), Some(t)) => match word {
                             "clip" => self.clip_line(s, t, line).map(|c| clip = Some(c)),

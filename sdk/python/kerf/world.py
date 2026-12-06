@@ -99,8 +99,6 @@ from .project import (
     _spoken_for,
     KerfError,
     _fmt_num,
-    DocumentError,
-    EngineUnavailable,
     _is_document,
     _kerf_lines,
     _KeyedText,
@@ -4827,7 +4825,9 @@ def _clips_of_view(
                     # Cage handles keyed over time are text the world writes back as it was
                     # written (`24f`, not the `1s` the engine would print), so that text is
                     # taken as the document has it.
-                    props[name] = _KeyedText(clip["written"]["handles"])
+                    written = (clip.get("written") or {}).get("handles")
+                    if written is not None:
+                        props[name] = _KeyedText(written)
                 else:
                     # Whole frames of the sequence, which is what the world keys on.
                     props[name] = {key["frame"] / rate: key["value"] for key in value}
