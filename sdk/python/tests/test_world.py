@@ -1960,6 +1960,24 @@ class WithKerf(WorldCase):
             w.sync_from_project(self.tmp)
         self.assertEqual([(k.t, k.x) for k in w.camera.keys], [(0.0, 0.0), (0.5, 2.0)])
 
+    def test_an_edit_script_is_run_by_the_engine_and_sets_only_what_it_sets(self):
+        """An edit script is the engine's to read: what its macros and times come to is what the
+        engine makes of them, on this world as it is now, saved or not. Only what the script
+        sets is taken, and a script the engine refuses changes nothing and says why."""
+        self.need_kerf()
+        w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp / "w")
+        w.camera = WorldCamera([CameraKey(t=0.0, x=0.0, y=0.25, z=-2.0)], aspect=w.aspect)
+        script = self.tmp / "edit.kerf"
+        script.write_text("use main\nlet far = 3\nset cam x={0f:0 0.5s:${far}:ease}\n", encoding="utf-8")
+        w.sync_from_project(script)
+        self.assertEqual([(k.t, k.x, k.y, k.z) for k in w.camera.keys], [(0.0, 0.0, 0.25, -2.0), (0.5, 3.0, 0.25, -2.0)])
+        self.assertFalse((self.tmp / "w" / "project.kerf").exists())
+
+        script.write_text("use main\nset cam x=9\nset nobody x=1\n", encoding="utf-8")
+        with self.assertRaisesRegex(kerf.KerfError, "nobody"):
+            w.sync_from_project(script)
+        self.assertEqual([k.x for k in w.camera.keys], [0.0, 3.0])
+
     def test_a_world_at_a_rate_near_an_ntsc_one_keeps_its_frames_through_a_save(self):
         """A world's rate is the one its document writes: at 23.98, which the engine counts as
         24000/1001, a key thousands of frames in loads on the frame it was saved on."""

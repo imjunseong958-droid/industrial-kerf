@@ -60,7 +60,7 @@ const CLI_CONTRACT: u32 = 1;
 /// What this `kerf` has that the first of its contract did not, each by a name: a program
 /// that relies on one looks for it here, where the contract's version, which additions do
 /// not move, cannot tell it. A name is never taken back within a contract's version.
-const FEATURES: [&str; 12] = [
+const FEATURES: [&str; 13] = [
     // `--errors json`: a failure as one last line of stderr, with its code.
     "errors-json",
     // `--json` on `proposals`, `accept` and `reject`.
@@ -92,6 +92,9 @@ const FEATURES: [&str; 12] = [
     // `kerf check --view`: a clip's keyed parameters as the document writes them
     // (`written`), and the view of a document that is refused for what it says.
     "view-written",
+    // `kerf edit --view`: the document a script leaves as the engine reads it, and what
+    // the script set of each clip.
+    "edit-view",
 ];
 
 /// What `kerf contract` prints.
