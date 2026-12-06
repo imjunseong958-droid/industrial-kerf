@@ -474,8 +474,7 @@ impl KerfMcpRouter {
     /// The project's compact `< 4 KB` Sovereign 4D World Matrix Sheet, as `kerf world sheet`
     /// prints it for the project's folder and from the same reading
     /// ([`kerf_engine::analysis::world_sheet`]): of the document's camera, lights, meshes and 3D
-    /// titles and the `.glb` files they name, or of a legacy `world.json` where the document
-    /// does not hold the world. `{"exists": false}` where the folder holds no world.
+    /// titles and the `.glb` files they name. `{"exists": false}` where the folder holds no world.
     fn look_world(&self) -> Result<Value, McpError> {
         let (_, project) = self.project_at(None)?;
         let sheet = kerf_engine::analysis::world_sheet::sheet_of(&project, &self.dir)

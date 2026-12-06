@@ -1063,207 +1063,35 @@ class Invariants(WorldCase):
         self.assertEqual(sheet["lights"], [])
 
 
-# -- legacy `world.json` ---------------------------------------------------------------------------
+# -- a world saved before its document held it ------------------------------------------------------
 
 
-def write_legacy(world: World, root: Path) -> None:
-    """Write `world` the way `World.save()` wrote one before `project.kerf` held it: a
-    `world.json` manifest (schema `kerf.world.v1`) with `*_mesh.npz`, `*_atlas.png` and
-    `*_specular.png` beside a `.glb` per mesh object."""
-    assets = root / "assets"
-    assets.mkdir(parents=True, exist_ok=True)
-    objects = []
-    for obj in world.objects:
-        entry = {
-            "id": obj.id,
-            "kind": obj.kind,
-            "mid_world": list(obj.mid_world),
-            "tall_world": obj.tall_world,
-            "bbox_min": list(obj.bbox_min),
-            "bbox_max": list(obj.bbox_max),
-            "glb": None,
-            "mesh_npz": None,
-            "atlas_png": None,
-            "material_mode": obj.material_mode,
-            "roughness": obj.roughness,
-            "metallic": obj.metallic,
-            "emissive": obj.emissive,
-            "scale": obj.scale,
-            "opacity": obj.opacity,
-            "visible": obj.visible,
-            "parent_id": obj.parent_id,
-            "physics": obj.physics,
-            "mass": obj.mass,
-            "restitution": obj.restitution,
-            "friction": obj.friction,
-            "time_scale": obj.time_scale,
-            "time_offset": obj.time_offset,
-            "title_text": obj.title_text,
-            "title_color": obj.title_color,
-            "title_size": obj.title_size,
-            "handles": [h.to_dict() for h in obj.handles],
-            "base_track": [[t, p.to_dict()] for t, p in obj.base_track],
-            "delta_track": [[t, p.to_dict()] for t, p in obj.delta_track],
-            "handle_deltas": {str(k): [[t, d.to_dict()] for t, d in tr] for k, tr in obj._handle_deltas.items()},
-            "atlas_stats": obj._atlas_stats,
-        }
-        if obj.kind != "title_3d" and obj._mesh_positions_world is None:
-            # A `Scene3D`'s file was named by the SHA-256 of its bytes then as now.
-            data = obj.glb_path.read_bytes()
-            entry["glb"] = f"assets/{obj.id}_{hashlib.sha256(data).hexdigest()[:12]}.glb"
-            (root / entry["glb"]).write_bytes(data)
-        elif obj.kind != "title_3d":
-            # A baked object's was named by a hash of its arrays; no reader of the manifest opens it.
-            entry["glb"] = f"assets/{obj.id}_0123456789ab.glb"
-            (root / entry["glb"]).write_bytes(triangle().to_glb_bytes())
-            arrays = {
-                "positions_world": np.asarray(obj._mesh_positions_world, dtype=np.float64),
-                "triangles": np.asarray(obj._mesh_triangles, dtype=np.uint32),
-                "uvs": np.asarray(obj._mesh_uvs, dtype=np.float32),
-            }
-            if obj._cage_joints is not None:
-                arrays["cage_joints"] = np.asarray(obj._cage_joints, dtype=np.uint16)
-                arrays["cage_weights"] = np.asarray(obj._cage_weights, dtype=np.float32)
-            np.savez_compressed(assets / f"{obj.id}_mesh.npz", **arrays)
-            entry["mesh_npz"] = f"assets/{obj.id}_mesh.npz"
-            (assets / f"{obj.id}_atlas.png").write_bytes(obj._atlas_png)
-            entry["atlas_png"] = f"assets/{obj.id}_atlas.png"
-            if obj._specular_png is not None:
-                (assets / f"{obj.id}_specular.png").write_bytes(obj._specular_png)
-                entry["specular_png"] = f"assets/{obj.id}_specular.png"
-        objects.append(entry)
-    manifest = {
-        "schema": "kerf.world.v1",
-        "size": list(world.size),
-        "fps": world.fps,
-        "duration_s": world.duration_s,
-        "camera": world.camera.to_dict(),
-        "lights": [lt.to_dict() for lt in world.lights],
-        "sh_probe": world.sh_probe,
-        "objects": objects,
-        "matrix_sheet": world.matrix_sheet(),
-    }
-    (root / "world.json").write_text(json.dumps(manifest, separators=(",", ":")), encoding="utf-8")
-
-
-def load_recording_warnings(path: Path) -> tuple[World, list[warnings.WarningMessage]]:
-    with warnings.catch_warnings(record=True) as seen:
-        warnings.simplefilter("always")
-        world = World.load(path)
-    return world, [w for w in seen if issubclass(w.category, DeprecationWarning)]
-
-
-class LegacyWorldJson(WorldCase):
-    def test_i7_a_folder_with_no_world_says_which_two_files_it_looked_for(self):
-        """I7: with neither `project.kerf` nor `world.json`, `load` raises `FileNotFoundError` naming both."""
+class WorldJsonOfBefore(WorldCase):
+    def test_a_folder_with_no_world_says_what_it_looked_for(self):
+        """With no `project.kerf`, `load` raises `FileNotFoundError` naming it."""
         for missing in (self.tmp, self.tmp / "nowhere"):
             with self.assertRaises(FileNotFoundError) as caught:
                 World.load(missing)
             self.assertIn("project.kerf", str(caught.exception))
-            self.assertIn("world.json", str(caught.exception))
+            self.assertNotIn("world.json", str(caught.exception))
 
-    @NEEDS_NUMPY
-    def test_i7_a_legacy_world_loads_with_a_warning_and_save_migrates_it_and_removes_what_it_took_in(self):
-        """I7: a `world.json` world loads whole through the legacy reader with a
-        `DeprecationWarning`, which touches nothing; `save()` writes the current layout and then
-        removes the manifest, its sidecars and the `.glb`s the document no longer names, so the
-        folder holds the world once; from then on `project.kerf` is the world. Where `kerfd`
-        keeps a journal the old `.glb`s stay, for an earlier revision may name them."""
-        source = full_world(self.tmp / "source")
-        source.obj("shell").handle(0).translate(0.05, 0.0, 0.0, at=0.5)
-        root = self.tmp / "legacy"
-        write_legacy(source, root)
-        legacy_files = stamp(root)
+    def test_a_world_json_is_not_read_and_the_refusal_says_what_to_do_with_it(self):
+        """A `world.json` manifest is what a world was saved as before its document held it.
+        It is not read, by its folder or by its own name, and nothing of it is touched; a
+        document beside it is the world, whatever the manifest says."""
+        manifest = self.tmp / "world.json"
+        manifest.write_text('{"schema":"kerf.world.v1","size":[320,180],"camera":{},"objects":[]}', encoding="utf-8")
+        for asked in (self.tmp, manifest):
+            with self.assertRaisesRegex(FileNotFoundError, r"world\.json.*no longer read"):
+                World.load(asked)
+        self.assertEqual(sorted(f.name for f in self.tmp.iterdir()), ["world.json"])
 
-        loaded, said = load_recording_warnings(root)
-        self.assertEqual(len(said), 1)
-        self.assertRegex(str(said[0].message), r"legacy.*save\(\)` migrates")
-        self.assertEqual(said[0].filename, __file__)
-        assert_worlds_equal(source, loaded)
-        self.assertEqual(stamp(root), legacy_files)  # reading is read-only
-        by_file, said = load_recording_warnings(root / "world.json")
-        self.assertEqual(len(said), 1)
-        assert_worlds_equal(source, by_file)
-
-        # A sidecar that is not there was not taken in: then every legacy file stays, for they
-        # are all there is of the world. Saving into another folder removes nothing either.
-        short = self.tmp / "short"
-        shutil.copytree(root, short)
-        next(p for p in sorted((short / "assets").iterdir()) if p.name.endswith("_mesh.npz")).unlink()
-        before = stamp(short)
-        load_recording_warnings(short)[0].save()
-        self.assertEqual({k: v for k, v in stamp(short).items() if k in before}, before)
-        moved = load_recording_warnings(root)[0]
-        moved.save(self.tmp / "elsewhere")
-        self.assertEqual(stamp(root), legacy_files)
-        assert_worlds_equal(source, World.load(self.tmp / "elsewhere"))
-
-        kept = self.tmp / "journal"
-        shutil.copytree(root, kept)
-        (kept / ".kerf-runtime.journal").write_text("", encoding="utf-8")
-        load_recording_warnings(kept)[0].save()
-        with_journal = stamp(kept, runtime=True)
-        self.assertEqual(
-            {f for f in legacy_files if f not in with_journal}, {f for f in legacy_files if not f.endswith(".glb")}
-        )
-
-        self.assertEqual(loaded.save(), root / "project.kerf")
-        after = stamp(root)
-        doc = (root / "project.kerf").read_text(encoding="utf-8")
-        left = {k: v for k, v in after.items() if k in legacy_files}
-        self.assertEqual(left, {k: v for k, v in legacy_files.items() if k in doc})
-        self.assertFalse([f for f in left if not f.endswith(".glb")], "a manifest or sidecar is left")
-        self.assertLess(len(left), sum(f.endswith(".glb") for f in legacy_files))
-        written = sorted(set(after) - set(legacy_files))
-        self.assertEqual(written[-1], "project.kerf")
-        self.assertFalse([f for f in written if f.endswith(LEGACY_SUFFIXES)])
-        self.assertEqual(sorted(f.split("/")[1].split("_")[0] for f in written[:-1]), ["actor", "ghost", "shell", "world"])
-
-        migrated, said = load_recording_warnings(root)
-        self.assertEqual(said, [])
-        assert_worlds_equal(source, migrated)
-        # The manifest is stale from here on: the document wins, whatever the manifest says.
-        migrated.obj("actor").offset_se3(dx=0.3)
-        migrated.save()
-        (root / "world.json").write_text('{"schema":"kerf.world.v1","size":[1,1],"camera":{},"objects":[]}', encoding="utf-8")
-        current, said = load_recording_warnings(root)
-        self.assertEqual(said, [])
-        assert_worlds_equal(migrated, current)
-
-    def test_i7_a_document_an_earlier_sdk_wrote_beside_the_manifest_does_not_hide_the_manifest(self):
-        """I7: `to_project().save()` of an earlier SDK wrote a `project.kerf` next to
-        `world.json` that leaves out hidden objects and everything a clip cannot say; the
-        manifest is still the world there, until `save()` has written the current layout."""
-        root = self.tmp
-        source = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp / "source")
-        source.add_scene3d("seen", triangle(), pos=(0.2, 0.0, 0.3), height=0.3)
-        source.add_scene3d("unseen", triangle(), pos=(-0.2, 0.0, 0.3), height=0.3).hide()
-        source.add_title("ttl", "Hi")
-        write_legacy(source, root)
-        (root / "project.kerf").write_text(
-            'kerf 1\nproject name="Old"\n\nsequence main rate=24 size=320x180 audio=48000\n'
-            "  track CAM video\n    clip cam gen=camera@1 at=0f dur=1.0417s\n      set x=0 y=0 z=0 fov=40\n"
-            "  track V1 video\n    clip seen gen=mesh@1 at=0f dur=1.0417s\n"
-            f'      set height=0.3 x=0.1125 y=0 z=0.3 three_d=true file="{source.obj("seen").glb_path}" unlit=false\n',
-            encoding="utf-8",
-        )
-        loaded, said = load_recording_warnings(root)
-        self.assertEqual(len(said), 1)
-        self.assertEqual([(o.id, o.visible) for o in loaded.objects], [("seen", True), ("unseen", False), ("ttl", True)])
-        assert_worlds_equal(source, loaded)
-
-        # Nothing in this world needs the anchor. It is written all the same: it is what says
-        # that the document now holds the world, so the next load reads the document.
-        loaded.save()
-        self.assertIn("clip world_meta", (root / "project.kerf").read_text(encoding="utf-8"))
-        migrated, said = load_recording_warnings(root)
-        self.assertEqual(said, [])
-        assert_worlds_equal(source, migrated)
-        migrated.obj("seen").hide()
-        migrated.save()
-        current, said = load_recording_warnings(root)
-        self.assertEqual(said, [])
-        self.assertEqual([(o.id, o.visible) for o in current.objects], [("seen", False), ("unseen", False), ("ttl", True)])
+        self.need_kerf()
+        saved = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
+        saved.add_title("ttl", "Hi")
+        saved.save()
+        self.assertTrue(manifest.is_file())
+        self.assertEqual([o.id for o in World.load(self.tmp).objects], ["ttl"])
 
 
 # -- round trips -----------------------------------------------------------------------------------

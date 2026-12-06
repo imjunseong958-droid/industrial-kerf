@@ -2050,20 +2050,7 @@ fn kerf_world_bake_and_sheet_cli_roundtrip() {
     // Verify `kerf world sheet` reads a saved world directory and stays compact (< 4 KB).
     let world_dir = dir.path().join("w_saved");
     std::fs::create_dir_all(&world_dir).unwrap();
-    let world_doc = serde_json::json!({
-        "schema": "kerf.world.v1",
-        "size": [640, 360],
-        "fps": 30.0,
-        "duration_s": 2.0,
-        "camera": { "keys": [{ "t": 0.0, "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0 }] },
-        "objects": [{ "id": "bg_shell", "kind": "video_shell", "mid_world": [0.0, 0.0, 0.5], "tall_world": 1.35, "material_mode": "unlit_footage", "physics": "none", "handles": [] }],
-        "lights": []
-    });
-    std::fs::write(
-        world_dir.join("world.json"),
-        serde_json::to_string(&world_doc).unwrap(),
-    )
-    .unwrap();
+    write_world(&world_dir);
     let (sh_out, sh_err, sh_ok) = kerf_direct(&["world", "sheet", world_dir.to_str().unwrap()]);
     assert!(
         sh_ok,
@@ -2075,8 +2062,7 @@ fn kerf_world_bake_and_sheet_cli_roundtrip() {
         sh_out.len()
     );
     let sheet: serde_json::Value = serde_json::from_str(sh_out.trim()).unwrap();
-    assert_eq!(sheet["schema"], "kerf.world.sheet.v1");
-    assert_eq!(sheet["objects"][0]["id"], "bg_shell");
+    assert_eq!(sheet, world_sheet());
 }
 
 /// Write a `.glb` holding `json` and a dummy binary chunk, as `World.save()` writes one less
@@ -2390,98 +2376,40 @@ fn kerf_world_sheet_marks_a_missing_glb_and_refuses_a_malformed_one() {
     );
 }
 
+/// A `world.json` manifest, which a world was saved as before its document held it, is not
+/// read: a folder whose world is one has no world, and is told what to do with it.
 #[test]
-fn kerf_world_sheet_falls_back_to_a_legacy_world_json() {
-    let manifest = serde_json::json!({
-        "schema": "kerf.world.v1",
-        "size": [640, 360],
-        "fps": 30.0,
-        "duration_s": 2.0,
-        "camera": { "keys": [{ "t": 0.0, "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0 }] },
-        "objects": [{ "id": "bg_shell", "kind": "video_shell", "mid_world": [0.0625, 0.0, 0.5], "tall_world": 1.35, "material_mode": "unlit_footage", "physics": "none", "handles": [] }],
-        "lights": []
-    });
-    // The sheet a manifest has always given: no `visible`, no `t0`, a half rounded up.
-    let legacy = serde_json::json!({
-        "schema": "kerf.world.sheet.v1",
-        "size": [640, 360],
-        "fps": 30.0,
-        "duration_s": 2.0,
-        "camera": {"keys": 1, "delta_applied": false},
-        "objects": [{
-            "id": "bg_shell", "kind": "video_shell", "origin": [0.063, 0.0, 0.5], "height": 1.35,
-            "material": "unlit_footage", "physics": "none", "handles": [],
-        }],
-        "lights": [],
-    });
-
-    // A folder whose document holds no world, beside a manifest from before: the manifest's.
+fn kerf_world_sheet_reads_no_world_json_and_says_what_to_do_with_one() {
+    let manifest = r#"{"schema":"kerf.world.v1","size":[640,360],"objects":[{"id":"bg_shell","mid_world":[0.1,0.2,0.3]}]}"#;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("project.kerf"), DOCUMENT).unwrap();
     let manifest_path = dir.path().join("world.json");
-    std::fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
-    assert_eq!(kerf_world_sheet(dir.path()).unwrap(), legacy);
-    assert_eq!(
-        kerf_world_sheet(&dir.path().join("project.kerf")).unwrap(),
-        legacy
-    );
+    std::fs::write(&manifest_path, manifest).unwrap();
+    for asked in [
+        dir.path().to_path_buf(),
+        dir.path().join("project.kerf"),
+        manifest_path.clone(),
+    ] {
+        let refused = kerf_world_sheet(&asked).expect_err("a manifest of before gave a sheet");
+        assert!(
+            refused.contains("no 4D world")
+                && refused.contains("world.json")
+                && refused.contains("no longer read"),
+            "{refused}"
+        );
+    }
 
-    // A document that the SDK of before wrote from the manifest, beside it: it has the
-    // world's clips, but names no anchor and no object file of a world, and holds less than
-    // the manifest does. The manifest's, until a save writes the document as worlds are now.
-    let before = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(before.path().join("assets")).unwrap();
-    write_glb(
-        &before.path().join("assets/bg_shell.glb"),
-        &serde_json::json!({"asset": {"version": "2.0"}, "nodes": [{"name": "bg_shell", "mesh": 0}]}),
-    );
-    let written_before = concat!(
-        "kerf 1\n",
-        "project name=\"world\"\n",
-        "sequence main rate=30 size=640x360 audio=48000\n",
-        "  track CAM video\n",
-        "    clip cam gen=camera@1 at=0f dur=60f\n",
-        "      set x=0 y=0 z=0 pan=0 tilt=0 roll=0 fov=40\n",
-        "  track V1 video\n",
-        "    clip bg_shell gen=mesh@1 at=0f dur=60f\n",
-        "      set file=\"assets/bg_shell.glb\" height=1.35 x=0.0625 y=0 z=0.5 three_d=true unlit=true\n",
-    );
-    std::fs::write(before.path().join("project.kerf"), written_before).unwrap();
-    std::fs::write(
-        before.path().join("world.json"),
-        serde_json::to_string(&manifest).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(kerf_world_sheet(before.path()).unwrap(), legacy);
-    assert_eq!(
-        kerf_world_sheet(&before.path().join("project.kerf")).unwrap(),
-        legacy
-    );
-    // Once the document names an anchor, as a save leaves it, the document is the world.
-    std::fs::write(
-        before.path().join("project.kerf"),
-        format!(
-            "{written_before}  track META video\n    clip world_meta gen=mesh@1 at=0f dur=60f enabled=false\n      set file=\"assets/world_none.glb\"\n"
-        ),
-    )
-    .unwrap();
-    let saved = kerf_world_sheet(before.path()).unwrap();
-    assert_eq!(saved["objects"][0]["visible"], true, "{saved}");
-    assert_eq!(saved["anchor_missing"], true, "{saved}");
-
-    // A manifest named itself is read whatever is beside it, even a document with a world.
+    // A document with the world's clips is the world, whatever manifest is beside it.
     let both = tempfile::tempdir().unwrap();
     write_world(both.path());
-    let named = both.path().join("world.json");
-    std::fs::write(&named, serde_json::to_string(&manifest).unwrap()).unwrap();
-    assert_eq!(kerf_world_sheet(&named).unwrap(), legacy);
+    std::fs::write(both.path().join("world.json"), manifest).unwrap();
     assert_eq!(kerf_world_sheet(both.path()).unwrap(), world_sheet());
 
-    // Neither: refused, naming both things it looked for.
+    // A folder with neither is refused with no word of a manifest.
     std::fs::remove_file(&manifest_path).unwrap();
     let refused = kerf_world_sheet(dir.path()).expect_err("a folder with no world gave a sheet");
     assert!(
-        refused.contains("project.kerf") && refused.contains("world.json"),
+        refused.contains("project.kerf") && !refused.contains("world.json"),
         "{refused}"
     );
     let nowhere = dir.path().join("no_such_world");
@@ -2503,23 +2431,19 @@ fn kerf_world_sheet_and_mcp_look_world_give_the_same_sheet() {
     assert_eq!(looked["result"], printed);
     assert_eq!(printed, world_sheet());
 
-    // And the same of a folder whose world is still a legacy manifest.
-    let legacy = tempfile::tempdir().unwrap();
-    std::fs::write(legacy.path().join("project.kerf"), DOCUMENT).unwrap();
+    // A folder whose world is still a manifest of before holds no world for either.
+    let before = tempfile::tempdir().unwrap();
+    std::fs::write(before.path().join("project.kerf"), DOCUMENT).unwrap();
     std::fs::write(
-        legacy.path().join("world.json"),
+        before.path().join("world.json"),
         r#"{"schema":"kerf.world.v1","size":[640,360],"objects":[{"id":"bg","mid_world":[0.1,0.2,0.3]}]}"#,
     )
     .unwrap();
-    let router = kerf_mcp::KerfMcpRouter::new(legacy.path(), Some(&kerfd)).unwrap();
+    let router = kerf_mcp::KerfMcpRouter::new(before.path(), Some(&kerfd)).unwrap();
     let looked = router.call("look", serde_json::json!({"world": true}));
     assert_eq!(looked["ok"], true, "{looked}");
-    let printed = kerf_world_sheet(legacy.path()).unwrap();
-    assert_eq!(looked["result"], printed);
-    assert_eq!(
-        printed["objects"][0]["origin"],
-        serde_json::json!([0.1, 0.2, 0.3])
-    );
+    assert_eq!(looked["result"], serde_json::json!({"exists": false}));
+    kerf_world_sheet(before.path()).expect_err("a manifest of before gave a sheet");
 }
 
 #[test]
