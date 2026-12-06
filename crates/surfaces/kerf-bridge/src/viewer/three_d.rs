@@ -711,8 +711,8 @@ mod tests {
     #[test]
     fn multishot_track_camera_splits_cuts_solves_independently_and_reruns_cleanly() {
         let dir = tempfile::tempdir().expect("tempdir");
-        // Two editorial shots back-to-back on `V_bg` (0..16f and 16..32f) with opposite pan
-        // directions on distinct palettes: Shot 1 pans right (+pan), Shot 2 pans left (-pan).
+        // Two editorial shots back-to-back on `V_bg` (0..16f and 16..32f) going opposite ways
+        // on distinct palettes: the camera of shot 1 goes right (+x), that of shot 2 left (-x).
         let mut doc = String::from(concat!(
             "kerf 1\n",
             "project name=\"multishot_cam\"\n",
@@ -730,9 +730,9 @@ mod tests {
             let gy = (idx / 4) as f64;
             let x0 = -0.34 + gx * 0.22;
             let y0 = -0.22 + gy * 0.44;
-            // Shot 1 (0..16f): scene shifts left => camera pans right (+pan).
+            // Shot 1 (0..16f): scene shifts left => camera goes right (+x).
             let x1_a = x0 - 0.08;
-            // Shot 2 (16..32f): scene shifts right => camera pans left (-pan).
+            // Shot 2 (16..32f): scene shifts right => camera goes left (-x).
             let x1_b = x0 + 0.08;
             doc.push_str(&format!(
                 "  track V{idx} video\n\
@@ -786,19 +786,35 @@ mod tests {
         assert_eq!(cams1[0].duration, after1.sequences[0].rate.time_of(16));
         assert_eq!(cams1[1].duration, after1.sequences[0].rate.time_of(16));
 
-        let eval_pan_end = |clip: &kerf_model::Clip| -> f64 {
-            match &clip.content {
-                Content::Generator { params, .. } => params
-                    .get("pan")
-                    .and_then(|p| p.value_at(after1.sequences[0].rate.time_of(14)).as_number())
-                    .unwrap_or(0.0),
-                _ => 0.0,
-            }
+        // How far a camera's `name` went over its shot: where it is, among the clip's own
+        // properties, or how it is turned, among the camera's.
+        let went = |clip: &kerf_model::Clip, name: &str| -> f64 {
+            let Content::Generator { params, .. } = &clip.content else {
+                return 0.0;
+            };
+            let rate = after1.sequences[0].rate;
+            let at = |frame: i64| {
+                clip.props
+                    .get(name)
+                    .or_else(|| params.get(name))
+                    .and_then(|p| p.value_at(rate.time_of(frame)).as_number())
+                    .unwrap_or(0.0)
+            };
+            at(14) - at(0)
         };
-        let pan1 = eval_pan_end(cams1[0]);
-        let pan2 = eval_pan_end(cams1[1]);
-        assert!(pan1 > 2.0, "shot 1 should pan positive, got {pan1}");
-        assert!(pan2 < -2.0, "shot 2 should pan negative, got {pan2}");
+        // Flat shapes that slide as one, through a lens that is named: a camera going
+        // sideways past them, not one that turns, which would bend their spacing.
+        let (x1, x2) = (went(cams1[0], "x"), went(cams1[1], "x"));
+        assert!(x1 > 0.02, "shot 1 should go right, got {x1}");
+        assert!(x2 < -0.02, "shot 2 should go left, got {x2}");
+        for (shot, cam) in cams1.iter().enumerate() {
+            let pan = went(cam, "pan");
+            assert!(
+                pan.abs() < 0.5,
+                "shot {} should not turn, got {pan}",
+                shot + 1
+            );
+        }
 
         // Re-running Track Cam on the already-tracked multi-shot sequence must allocate fresh
         // non-retired clip ids for ALL shots and apply cleanly.

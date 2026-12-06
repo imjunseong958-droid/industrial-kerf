@@ -19,7 +19,7 @@ from .glb import (
     tex_water,
     tex_wood,
 )
-from .project import ClipRef, Project, Sequence
+from .project import ClipRef, DocumentError, EngineUnavailable, Project, Sequence, read_project
 from .vision import (
     analyze_video_beats_and_cuts,
     estimate_depth_proxy,
@@ -42,6 +42,8 @@ __all__ = [
     "CageHandleInfo",
     "CameraKey",
     "ClipRef",
+    "DocumentError",
+    "EngineUnavailable",
     "GlbDocument",
     "HandleRef",
     "Material",
@@ -59,6 +61,7 @@ __all__ = [
     "extract_instance_crop",
     "mold_frame_to_glb",
     "read_glb",
+    "read_project",
     "tex_checker",
     "tex_concrete",
     "tex_gradient",

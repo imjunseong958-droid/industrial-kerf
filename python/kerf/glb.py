@@ -702,6 +702,31 @@ def _coerce_material(
     return Material(color=mat, double_sided=bool(double_sided) if double_sided is not None else False)
 
 
+def _flat_triangles(indices):
+    """Triangle indices as one flat run, from that or from one row of three per triangle.
+
+    A `(T, 3)` array of faces is how NumPy, trimesh and Blender hand a mesh over; a flat list
+    is how glTF stores it. Either is taken, and anything else is said to be neither.
+    """
+    shape = getattr(indices, "shape", None)
+    if shape is not None:
+        if len(shape) == 1:
+            return indices
+        if len(shape) == 2 and shape[1] == 3:
+            return indices.reshape(-1)
+        raise ValueError(f"triangle indices are a flat run or one row of 3 per triangle, not an array of shape {tuple(shape)}")
+    def is_row(row) -> bool:
+        if isinstance(row, (list, tuple)):
+            return True
+        return getattr(row, "ndim", None) == 1
+
+    if len(indices) > 0 and any(is_row(row) for row in indices):
+        if not all(is_row(row) and len(row) == 3 for row in indices):
+            raise ValueError("triangle indices given as rows must have 3 in every row")
+        return [i for row in indices for i in row]
+    return indices
+
+
 def _index_range(indices) -> tuple[int, int]:
     """`(min, max)` of a non-empty index list or array."""
     xp = _np()
@@ -890,9 +915,11 @@ class Scene3D:
     ) -> int:
         """Add an arbitrary indexed triangle mesh (right-handed CCW front faces).
 
-        The arrays may be nested sequences or NumPy arrays (`indices` flat). `indices_u32` always
+        The arrays may be nested sequences or NumPy arrays; `indices` is a flat run or one row of
+        three per triangle (a `(T, 3)` array of faces). `indices_u32` always
         stores 32-bit indices; otherwise 16-bit ones are used when they fit.
         """
+        indices = _flat_triangles(indices)
         positions, indices, normals, uvs, colors = (_plain(v) for v in (positions, indices, normals, uvs, colors))
         if len(positions) == 0 or len(indices) == 0:
             raise ValueError("mesh requires non-empty positions and indices")
@@ -950,6 +977,7 @@ class Scene3D:
         The arrays may be nested sequences or NumPy arrays. `joint_extras[k]` becomes joint node
         `k`'s glTF `extras`, `extras` the mesh node's.
         """
+        indices = _flat_triangles(indices)
         positions, indices, joints, weights, normals, uvs, colors = (
             _plain(v) for v in (positions, indices, joints, weights, normals, uvs, colors)
         )
@@ -2036,6 +2064,75 @@ class GlbDocument:
         if arity == 1:
             return list(flat)
         return [flat[i : i + arity] for i in range(0, count * arity, arity)]
+
+    def meshes(self) -> list[dict]:
+        """Every triangle primitive a node shows, as arrays to compute on.
+
+        One entry per primitive of each node that has a mesh: `node` (its index), `name`,
+        `material` (index, or None), `positions` `(N, 3)`, `triangles` `(T, 3)`, and `normals`,
+        `uvs`, `colors` where the file has them (None otherwise). Positions are the mesh's own,
+        before its node's transform, which is in `json["nodes"][node]`. A primitive with no
+        indices is read as its vertices in order; one that is not triangles is left out. With
+        NumPy the arrays are read-only views of the file: `.copy()` one to change it.
+        """
+        xp = _np()
+        found: list[dict] = []
+        nodes = self.json.get("nodes")
+        for node_index, node in enumerate(nodes if isinstance(nodes, list) else []):
+            if "mesh" not in node:
+                continue
+            where = f"nodes[{node_index}]'s mesh"
+            mesh = self._item("meshes", node["mesh"])
+            primitives = mesh.get("primitives", [])
+            if not isinstance(primitives, list):
+                raise ValueError(f"malformed GLB: the primitives of {where} are not a list")
+            for primitive in primitives:
+                attributes = primitive.get("attributes") if isinstance(primitive, dict) else None
+                if not isinstance(attributes, dict):
+                    raise ValueError(f"malformed GLB: a primitive of {where} has no attributes")
+                if primitive.get("mode", 4) != 4 or "POSITION" not in attributes:
+                    continue
+
+                def read(key: str, kind: str):
+                    if key not in attributes:
+                        return None
+                    if self._item("accessors", attributes[key]).get("type") != kind:
+                        raise ValueError(f"malformed GLB: {key} of {where} is not {kind}")
+                    return self.accessor(attributes[key])
+
+                positions = read("POSITION", "VEC3")
+                count = len(positions)
+                if "indices" in primitive:
+                    declared = self._item("accessors", primitive["indices"])
+                    if declared.get("type") != "SCALAR" or declared.get("componentType") not in (5121, 5123, 5125):
+                        raise ValueError(f"malformed GLB: the indices of {where} are not unsigned integers")
+                    flat = self.accessor(primitive["indices"])
+                    if len(flat) > 0 and int(max(flat) if xp is None else flat.max()) >= count:
+                        raise ValueError(f"malformed GLB: the indices of {where} reach past its {count} vertices")
+                elif xp is not None:
+                    flat = xp.arange(count, dtype=xp.uint32)
+                    flat.setflags(write=False)
+                else:
+                    flat = list(range(count))
+                if len(flat) % 3 != 0:
+                    raise ValueError(f"malformed GLB: a triangle primitive of {where} has {len(flat)} indices")
+                if xp is not None:
+                    triangles = flat.reshape(-1, 3)
+                else:
+                    triangles = [tuple(flat[i : i + 3]) for i in range(0, len(flat), 3)]
+                found.append(
+                    {
+                        "node": node_index,
+                        "name": node.get("name", mesh.get("name")),
+                        "material": primitive.get("material"),
+                        "positions": positions,
+                        "triangles": triangles,
+                        "normals": read("NORMAL", "VEC3"),
+                        "uvs": read("TEXCOORD_0", "VEC2"),
+                        "colors": self.accessor(attributes["COLOR_0"]) if "COLOR_0" in attributes else None,
+                    }
+                )
+        return found
 
     def image_bytes(self, index: int) -> bytes:
         """The encoded bytes (PNG, JPEG, ...) of the embedded `images[index]`."""

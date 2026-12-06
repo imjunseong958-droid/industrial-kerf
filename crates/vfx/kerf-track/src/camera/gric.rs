@@ -416,7 +416,10 @@ fn solve_pure_rotation(
                 world_rays[tid] = Some(unit(sum));
             }
         }
-        for (t, rot) in rots.iter_mut().enumerate().take(n).skip(1) {
+        // Every frame is fitted, the first among them: the rays are the mean of what all the
+        // frames saw, and a first frame held still while the others follow that mean is left
+        // a step apart from them wherever the points do not quite fit a turn.
+        for (t, rot) in rots.iter_mut().enumerate().take(n) {
             let mut rays_t = Vec::new();
             let mut obs_t = Vec::new();
             for (tid, path) in followed.paths.iter().enumerate() {
@@ -434,6 +437,16 @@ fn solve_pure_rotation(
                 *rot = optimize_rotation_so3(rot, &rays_t, &obs_t, f_px, cx, cy);
             }
         }
+    }
+
+    // The world is the first frame's: what is left of its fit is taken out of every frame and
+    // of the rays alike, which changes nothing any frame sees.
+    let first = rots[0];
+    for rot in &mut rots {
+        *rot = product(rot, &transposed(&first));
+    }
+    for ray in world_rays.iter_mut().flatten() {
+        *ray = apply(&first, *ray);
     }
 
     // Exact Kerf camera coordinates: frame-0 eye sits at z_world = -focal so z = 0 fills frame,
@@ -541,6 +554,55 @@ fn solve_pure_rotation(
     }
 }
 
+/// How far apart, as a share of the middle one, the singular values of a lens-free homography
+/// must be for the camera to have moved: what a camera going a fiftieth of the way to the plane
+/// gives, and many times what the noise of followed points does.
+const MOVED_FROM: f64 = 0.02;
+/// How far off the lens a person names may be, as a share of its focal length: a turn seen
+/// through a lens taken for a quarter longer or shorter than it is must still read as a turn.
+const LENS_OFF_BY: f64 = 0.25;
+/// How many focal lengths are tried across that range.
+const LENSES_TRIED: usize = 25;
+
+/// Whether the homography `h` between two frames, seen through a lens of focal length about
+/// `focal` around `(cx, cy)`, is of a camera that moved past a plane rather than one that only
+/// turned.
+///
+/// Without the lens it is `R + t nᵀ / d` (the turn, the move, and the plane's normal and
+/// distance), up to scale. Its middle singular value is that scale, and all three are equal
+/// exactly when `t` is nothing (Faugeras and Lustman, 1988): their spread is the move as a
+/// share of the plane's distance.
+///
+/// A turn through the wrong lens spreads them as well, the more the further it turns, so the
+/// lens named is not taken at its word: the camera moved only if no lens within
+/// [`LENS_OFF_BY`] of it makes the homography a turn. A move keeps its spread across those
+/// lenses, where a turn loses it at its own.
+fn moved_past_a_plane(h: &Homography, focal: f64, cx: f64, cy: f64) -> bool {
+    let spread_through = |focal: f64| {
+        let k: Matrix = [[focal, 0.0, cx], [0.0, focal, cy], [0.0, 0.0, 1.0]];
+        let k_inv: Matrix = [
+            [1.0 / focal, 0.0, -cx / focal],
+            [0.0, 1.0 / focal, -cy / focal],
+            [0.0, 0.0, 1.0],
+        ];
+        let (_, mut values, _) = svd3(&product(&k_inv, &product(&h.0, &k)));
+        values.sort_by(|a, b| b.total_cmp(a));
+        let [most, middle, least] = values;
+        if middle > 1e-12 {
+            (most - least) / middle
+        } else {
+            0.0
+        }
+    };
+    let (shortest, longest) = (1.0 - LENS_OFF_BY, 1.0 + LENS_OFF_BY);
+    (0..LENSES_TRIED).all(|step| {
+        let along = step as f64 / (LENSES_TRIED - 1) as f64;
+        // Evenly by ratio, as a lens is off by a share of itself.
+        let by = shortest * (longest / shortest).powf(along);
+        spread_through(focal * by) > MOVED_FROM
+    })
+}
+
 /// Solve camera motion with Torr's GRIC regime selection (`Static` / `PureRotation` / `ParallaxSe3`).
 ///
 /// When `opts.allow_degenerate` is `false`, this behaves identically to [`super::solve`] (strict
@@ -563,13 +625,21 @@ pub fn solve_with(
         },
         frame,
     );
+    solve_followed_with(&followed, opts)
+}
+
+/// [`solve_with`], of what was followed already.
+pub(super) fn solve_followed_with(
+    followed: &Followed,
+    opts: SolveOptions,
+) -> Result<RegimeSolve, Unsolved> {
     if followed.frames < 3 {
         return Err(Unsolved::TooShort);
     }
     if !opts.allow_degenerate {
         let known = opts.fov.map(|fov| focal_of_fov(followed.height, fov));
-        let solved = reconstruct::solve(&followed, known)?;
-        let shot = written(&followed, &solved).ok_or(Unsolved::DoesNotFit)?;
+        let solved = reconstruct::solve(followed, known)?;
+        let shot = written(followed, &solved).ok_or(Unsolved::DoesNotFit)?;
         let tracked_points = followed.paths.len();
         let inlier_points = shot.points.len();
         return Ok(RegimeSolve {
@@ -595,7 +665,7 @@ pub fn solve_with(
     let mut best_base_frame = n - 1;
     let mut best_base_score = -1.0f64;
     for t in 1..n {
-        let pairs = shared_pairs(&followed, 0, t);
+        let pairs = shared_pairs(followed, 0, t);
         if pairs.len() < 12 {
             continue;
         }
@@ -669,12 +739,16 @@ pub fn solve_with(
     }
 
     // 2. Torr's GRIC model selection between planar Homography H (d=2, k=8) and Essential E (d=3, k=5).
-    let base_pairs = shared_pairs(&followed, 0, best_base_frame);
+    let base_pairs = shared_pairs(followed, 0, best_base_frame);
     let p0_base: Vec<[f64; 2]> = base_pairs.iter().map(|&(_, a, _)| a).collect();
     let pb_base: Vec<[f64; 2]> = base_pairs.iter().map(|&(_, _, b)| b).collect();
     let f_init = focal_of_fov(hf, init_fov);
 
+    let mut flat_and_moved = false;
     let (gric_h, p75_h_err) = if let Some((h_mat, _)) = fit_robustly(&p0_base, &pb_base, 2.0) {
+        if let Some(fov) = opts.fov {
+            flat_and_moved = moved_past_a_plane(&h_mat, focal_of_fov(hf, fov), cx, cy);
+        }
         let h_inv = h_mat.inverse();
         let mut errs: Vec<f64> = p0_base
             .iter()
@@ -714,15 +788,17 @@ pub fn solve_with(
         (f64::INFINITY, false)
     };
 
-    let prefer_parallax = gric_e < gric_h && p75_h_err > 1.8 && parallax_ok;
+    // A flat scene fits a homography however the camera went, so the homography winning does
+    // not say the camera only turned: with the lens known, the homography itself says which.
+    let prefer_parallax = (gric_e < gric_h && p75_h_err > 1.8 && parallax_ok) || flat_and_moved;
 
     // 3A. ParallaxSe3: delegate directly to `reconstruct::solve` + `written` (which uses exact
     //     SO(3) left Jacobian V(w) `adjust::se3_left_update`, Huber-IRLS LM BA, exact non-40°
     //     Z origin `(eye[2] + rest) / height`, and ±180° `nearest_turn` unwrapping).
     if prefer_parallax {
         let known = opts.fov.map(|fov| focal_of_fov(hf, fov));
-        if let Ok(solved) = reconstruct::solve(&followed, known)
-            && let Some(shot) = written(&followed, &solved)
+        if let Ok(solved) = reconstruct::solve(followed, known)
+            && let Some(shot) = written(followed, &solved)
             && shot.cameras.len() >= 3
             && shot.error < 4.0
         {
@@ -739,5 +815,5 @@ pub fn solve_with(
     }
 
     // 3B. PureRotation: chained homographies + IAC FOV self-calibration + SO(3) ray BA.
-    Ok(solve_pure_rotation(&followed, opts.fov, gric_h, gric_e))
+    Ok(solve_pure_rotation(followed, opts.fov, gric_h, gric_e))
 }

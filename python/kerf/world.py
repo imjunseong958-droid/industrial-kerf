@@ -2490,10 +2490,15 @@ class World:
         auto_segment_motion: bool = True,
         estimate_depth: bool = False,
         track_camera: bool = False,
+        fov: float | None = None,
         k_handles: int = 6,
         atlas_size: tuple[int, int] = (512, 512),
     ) -> World:
         """Extract a Sovereign 4D World directly from a video file via `ffmpeg` frame sampling.
+
+        `fov` is the lens's vertical field of view in degrees, where it is known. With it the
+        engine's tracker tells a camera that moves past a flat scene from one that only turns;
+        without it the two look alike and such a shot is solved as a turn.
 
         When `track_camera=True`, estimates camera pan/tilt/roll/translation across sampled frames
         and warps frames into a common reference frame before foreground motion segmentation so
@@ -2504,6 +2509,11 @@ class World:
         each pixel is from the median of the frames.
         When `estimate_depth=True`, computes a per-frame depth proxy via `kerf.vision`.
         """
+        if fov is not None:
+            fov = float(fov)
+            # What the engine's tracker takes for a lens.
+            if not (math.isfinite(fov) and 1.0 <= fov <= 170.0):
+                raise ValueError(f"`fov` is a vertical field of view from 1 to 170 degrees, not {fov}")
         _require_numpy()
         vp = Path(video_path).resolve()
         if not vp.is_file():
@@ -2576,6 +2586,7 @@ class World:
             sample_times = [(fi / max(1, n_f - 1)) * dur for fi in range(n_f)]
 
             rust_keys: list[CameraKey] | None = None
+            engine_said = ""
             kerf_bin: str | None = None
             try:
                 kerf_bin = _find_kerf_bin()
@@ -2591,6 +2602,7 @@ class World:
                             str(vp),
                             "--max-frames",
                             str(max(3, min(240, n_f))),
+                            *(["--fov", _fmt_num(float(fov))] if fov is not None else []),
                         ],
                         capture_output=True,
                         text=True,
@@ -2601,8 +2613,13 @@ class World:
                         rust_keys = _sample_track_report_at_times(
                             track_report, sample_times, aspect=aspect_v
                         )
-                except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError):
+                    else:
+                        engine_said = proc.stderr.strip() or f"exit code {proc.returncode}"
+                except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError) as failed:
                     rust_keys = None
+                    engine_said = str(failed)
+            else:
+                engine_said = "no `kerf` binary was found"
 
             if rust_keys is not None and len(rust_keys) == n_f:
                 camera_keys = rust_keys
@@ -2616,7 +2633,15 @@ class World:
                     aligned_frames.append(warped)
                     in_fov_masks.append(valid_fov)
             else:
-                fov_deg = KERF_RESTING_FOV_DEG
+                # Said, not done quietly: what follows only measures how far the picture slid,
+                # which is no camera solve, and a script should know which of the two it got.
+                warnings.warn(
+                    "the engine's camera tracker gave no camera for this video "
+                    f"({engine_said or 'its keys did not cover the sampled frames'}); the camera "
+                    "is a pan and tilt estimated from how far the picture slid, with no move",
+                    stacklevel=2,
+                )
+                fov_deg = KERF_RESTING_FOV_DEG if fov is None else float(fov)
                 f_px = (0.5 * h0) / math.tan(math.radians(fov_deg * 0.5))
                 cum_dx, cum_dy = [0.0], [0.0]
                 grays = [

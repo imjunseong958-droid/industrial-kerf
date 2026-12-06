@@ -403,5 +403,65 @@ class GlbNumpyAndStdlibAgree(unittest.TestCase):
             self.assertEqual(from_arrays, build(False))
 
 
+class Faces(unittest.TestCase):
+    def test_faces_given_as_rows_are_the_mesh_given_flat_and_read_back_as_rows(self):
+        """A mesh is handed over as rows of three (NumPy, trimesh, Blender) or flat (glTF): the
+        file is the same, and `meshes()` gives back the faces that went in."""
+        for seed in range(20):
+            with self.subTest(seed=seed):
+                rnd = random.Random(seed)
+                count = rnd.randrange(3, 40)
+                positions = [tuple(_f32(rnd.uniform(-2, 2)) for _ in range(3)) for _ in range(count)]
+                rows = [tuple(rnd.randrange(count) for _ in range(3)) for _ in range(rnd.randrange(1, 30))]
+                flat = [i for row in rows for i in row]
+
+                def build(indices) -> bytes:
+                    scene = Scene3D("faces")
+                    scene.mesh(positions, indices, name="part")
+                    return scene.to_glb_bytes()
+
+                written = build(rows)
+                self.assertEqual(written, build(flat))
+                if kg.np is not None:
+                    self.assertEqual(written, build(kg.np.array(rows, dtype=kg.np.uint32)))
+                # Read with NumPy and without: the same faces either way.
+                for stdlib in (False, True):
+                    with mock.patch.object(kg, "_FORCE_STDLIB", stdlib):
+                        self.assertEqual(written, build(rows))
+                        (part,) = read_glb(written).meshes()
+                    self.assertEqual(part["name"], "part")
+                    self.assertEqual(_rows(part["triangles"]), [list(row) for row in rows])
+                    self.assertEqual(_rows(part["positions"]), [list(p) for p in positions])
+        for neither in ([(0, 1, 2, 3)], [(0, 1, 2), 3, 1, 2], [(0, 1), (2, 3)]):
+            with self.assertRaises(ValueError, msg=neither):
+                Scene3D("bad").mesh([(0, 0, 0)] * 4, neither)
+
+    def test_meshes_of_a_file_that_does_not_hold_together_raise_nothing_but_value_error(self):
+        """`meshes()` keeps the reader's word: what is wrong with a file is a `ValueError`."""
+        scene = Scene3D("whole")
+        scene.mesh([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [0, 1, 2])
+        whole = read_glb(scene.to_glb_bytes())
+
+        def broken(change) -> GlbDocument:
+            gltf = copy.deepcopy(whole.json)
+            change(gltf)
+            return GlbDocument(gltf, whole.bin)
+
+        primitive = lambda g: g["meshes"][0]["primitives"][0]  # noqa: E731
+        changes = [
+            lambda g: g["meshes"][0].update(primitives=5),
+            lambda g: g["meshes"][0].update(primitives=[3]),
+            lambda g: primitive(g).update(attributes="POSITION"),
+            # The indices named as the positions, and the positions as the indices.
+            lambda g: primitive(g)["attributes"].update(POSITION=primitive(g)["indices"]),
+            lambda g: primitive(g).update(indices=primitive(g)["attributes"]["POSITION"]),
+            lambda g: g["accessors"][primitive(g)["attributes"]["POSITION"]].update(count=2),
+        ]
+        for index, change in enumerate(changes):
+            for stdlib in (False, True):
+                with self.subTest(change=index, stdlib=stdlib), mock.patch.object(kg, "_FORCE_STDLIB", stdlib):
+                    with self.assertRaises(ValueError):
+                        broken(change).meshes()
+
 if __name__ == "__main__":
     unittest.main()

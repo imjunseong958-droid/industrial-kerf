@@ -26,6 +26,7 @@ import zlib
 from pathlib import Path
 from unittest import mock
 
+import kerf
 import kerf.world as kw
 from kerf import SE3, CageHandleInfo, CameraKey, Scene3D, World, WorldCamera, WorldObject, read_glb
 from kerf.project import _find_kerf_bin
@@ -1983,6 +1984,67 @@ class WithKerf(WorldCase):
         vacated = (np.abs((gx - 0.35) / 0.07) <= 1.0) & (np.abs((gy - 0.52) / 0.14) <= 1.0)
         self.assertGreater(psnr(moved[vacated], background[vacated].astype(np.float64)), 36.0)  # the clean plate behind it
 
+
+class ReadProject(WorldCase):
+    def test_a_script_reads_back_the_clips_it_wrote_as_the_engine_counts_them(self):
+        """A script computes on the project it is run in: what a `Project` writes,
+        `read_project` gives back as data, in the engine's whole frames."""
+        self.need_kerf()
+        rnd = random.Random(7)
+        project = kerf.Project("read", dir=self.tmp)
+        seq = project.sequence("main", rate=24, size=(320, 180))
+        wrote = {}
+        at = 0
+        for index in range(12):
+            dur = rnd.randrange(1, 90)
+            wrote[f"t{index}"] = (at, dur)
+            seq.title(f"line {index}", f"t{index}", track="V1", at=f"{at}f", dur=f"{dur}f")
+            at += dur
+        project.save()
+        for source in (self.tmp, self.tmp / "project.kerf"):
+            (main,) = kerf.read_project(source)["sequences"]
+            self.assertEqual((main["width"], main["height"], main["fps"]), (320, 180, 24.0))
+            read = {clip["id"]: (clip["startFrame"], clip["durationFrames"]) for track in main["tracks"] for clip in track["clips"]}
+            self.assertEqual(read, wrote)
+        (self.tmp / "project.kerf").write_text("kerf 1\nnot a document\n", encoding="utf-8")
+        with self.assertRaises(kerf.DocumentError):
+            kerf.read_project(self.tmp)
+        with self.assertRaises(FileNotFoundError):
+            kerf.read_project(self.tmp / "nowhere")
+
+@NEEDS_NUMPY
+class KnownLens(WorldCase):
+    def test_a_slide_past_a_wall_is_a_move_once_the_lens_is_known(self):
+        """A wall sliding across the picture is a camera turning or a camera moving: with the
+        lens given, `from_video` hands it to the engine's tracker, which tells them apart."""
+        self.need_kerf()
+        if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+            self.skipTest("no `ffmpeg` and `ffprobe` on the path: a video can be neither written nor read")
+        if kw.Image is None:
+            self.skipTest("Pillow is not installed: the frames of a video cannot be read")
+        rng = np.random.default_rng(3)
+        wall = np.kron(rng.integers(0, 256, (30, 70, 3), dtype=np.uint8), np.ones((6, 6, 1), np.uint8))
+        frames = [wall[:, 4 * n : 4 * n + 320] for n in range(16)]
+        video = self.tmp / "slide.mp4"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "320x180", "-framerate", "12"]
+            + ["-i", "-", "-c:v", "mpeg4", "-q:v", "2", "-pix_fmt", "yuv420p", str(video)],
+            input=b"".join(np.ascontiguousarray(frame).tobytes() for frame in frames),
+            check=True,
+        )
+        ends = {}
+        for name, fov in (("known", 40.0), ("unknown", None)):
+            world = World.from_video(
+                video, max_frames=8, out_dir=self.tmp / name, track_camera=True, fov=fov, auto_segment_motion=False
+            )
+            ends[name] = world.camera.keys[-1]
+        for no_lens in (0, -10, 200, float("nan")):
+            with self.assertRaises(ValueError, msg=no_lens):
+                World.from_video(video, out_dir=self.tmp / "refused", track_camera=True, fov=no_lens)
+        self.assertGreater(abs(ends["known"].x), 0.05)
+        self.assertLess(abs(ends["known"].pan), 0.5)
+        self.assertEqual(ends["unknown"].x, 0.0)
+        self.assertGreater(abs(ends["unknown"].pan), 2.0)
 
 if __name__ == "__main__":
     unittest.main()
