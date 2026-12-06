@@ -3371,10 +3371,7 @@ class World:
                     f"rewritten, and that needs the `kerf` binary: {err}"
                 ) from None
             scan = _scan_kerf_ids(old)
-            seq_id = next(
-                (sid for sid, seq_clips in scan["clips"].items() if "cam" in seq_clips or any(_is_anchor_id(cid) for cid in seq_clips)),
-                next(iter(scan["clips"]), "main"),
-            )
+            seq_id = _world_sequence(old)
             live = {
                 "clips": scan["clips"].get(seq_id, {}),
                 "tracks": scan["tracks"].get(seq_id, set()),
@@ -3826,7 +3823,8 @@ class World:
     ) -> World:
         """Reverse-sync Editor/MCP edits from a `.kerf` document (or edit script) back into this `World`.
 
-        Parses `clip ... gen=camera|mesh|light|title` blocks and `set [<id>] ...` lines and updates
+        The engine reads the document, or runs the script on this world's document, and what
+        its `clip ... gen=camera|mesh|light|title` blocks or `set <id> ...` lines say updates
         camera keys, SH/standard lights, object poses (handling parent-local inverse conversion),
         visibility (`enabled=false`), material mode (`unlit`), PBR scalars
         (`roughness`/`metallic`/`emissive`), and static declarative `handles` without triggering
@@ -3850,15 +3848,26 @@ class World:
         """What an edit script sets of this world's clips ([`_sets_of_script`]). The engine
         runs it on the document this world is saved in where that holds more than the world,
         whose other clips the script may name, and else on the document the world would be
-        saved as now, which has every clip of it whether or not it was saved yet."""
+        saved as now, which has every clip of it whether or not it was saved yet. Either
+        way the sequence is the one the world is in, unless `sequence` names another."""
         saved = self.out_dir / "project.kerf" if self.out_dir is not None else None
-        if saved is not None and saved.is_file() and not self._doc_is_only_this_world(saved.read_text(encoding="utf-8")):
-            return _sets_of_script(script_text, saved, default_fps=self.fps, target_sequence=sequence)
-        proj, _info = self._compile("Sovereign4DWorld", "main", "V", write_assets=False)
+        saved_text = saved.read_text(encoding="utf-8") if saved is not None and saved.is_file() else None
+        own = sequence or (_world_sequence(saved_text) if saved_text is not None else None) or "main"
+        if saved is not None and saved_text is not None and not self._doc_is_only_this_world(saved_text):
+            try:
+                return _sets_of_script(script_text, saved, default_fps=self.fps, target_sequence=own)
+            except KerfError as refused:
+                raise KerfError(
+                    f"{refused}\nThe script was run on {saved}, which holds more than this world: "
+                    "what of the world is not saved there yet is not there for a script to set.",
+                    code=refused.code,
+                    message=refused.message,
+                ) from refused
+        proj, _info = self._compile("Sovereign4DWorld", own, "V", write_assets=False)
         with tempfile.TemporaryDirectory(prefix="kerf-script-") as folder:
             base = Path(folder) / "project.kerf"
             base.write_text(proj.to_kerf(), encoding="utf-8")
-            return _sets_of_script(script_text, base, default_fps=self.fps, target_sequence=sequence)
+            return _sets_of_script(script_text, base, default_fps=self.fps, target_sequence=own)
 
     def _sync_parsed(
         self,
@@ -4614,7 +4623,6 @@ def _read_world_anchor(file: Path | None) -> dict[str, Any]:
 # Reverse-Sync `.kerf` Parser, Camera Track Sampling & Border-Replicated Warps
 # ---------------------------------------------------------------------------
 
-_TIMECODE_KF_RE = re.compile(r"^(\d{1,2}:\d{2}:\d{2}[:;]\d{1,3}):(.*)$")
 
 
 def _unquote_kerf(tok: str) -> str:
@@ -4747,6 +4755,16 @@ def _parse_kerf_doc(
     return _clips_of_view(view, doc_text, default_fps=default_fps, target_sequence=target_sequence)
 
 
+def _world_sequence(doc_text: str) -> str:
+    """The sequence of a document a world is in: the one with its camera or its anchor, else
+    the first, and `main` in a document with none."""
+    clips = _scan_kerf_ids(doc_text)["clips"]
+    return next(
+        (sid for sid, seq_clips in clips.items() if "cam" in seq_clips or any(_is_anchor_id(cid) for cid in seq_clips)),
+        next(iter(clips), "main"),
+    )
+
+
 def _sets_of_script(
     script_text: str,
     base_doc: Path,
@@ -4793,13 +4811,17 @@ def _sets_of_script(
             clip.update({**full, "props": {**clip["props"], **full["props"]}})
             continue
         written = entry.get("written") or {}
+        cleared = set(entry.get("cleared") or [])
+        # What the script put back to unsaid, as `reset=` names it to [`World._sync_parsed`].
+        unsaid = {name.strip() for name in str(clip["props"].pop("reset", "")).split(",") if name.strip()}
         for name in entry.get("params") or []:
+            unsaid.discard(name)
             if name == "parent":
-                clip["parent"] = full["parent"]
-                if full["parent"] is not None:
-                    clip["props"]["parent"] = full["parent"]
-                else:
-                    clip["props"].pop("parent", None)
+                # No parent is said as an empty one: none at all is a parent left as it was.
+                clip["parent"] = clip["props"]["parent"] = full["parent"] if full["parent"] is not None else ""
+            elif name in cleared:
+                clip["props"].pop(name, None)
+                unsaid.add(name)
             elif name == "enabled":
                 clip["props"]["enabled"] = enabled.get(cid, True)
             elif name == "handles" and name in written:
@@ -4807,6 +4829,8 @@ def _sets_of_script(
                 clip["props"][name] = _KeyedText(written[name])
             elif name in full["props"]:
                 clip["props"][name] = full["props"][name]
+        if unsaid:
+            clip["props"]["reset"] = ",".join(sorted(unsaid))
     return {**after, "clips": clips, "clip_order": clip_order}
 
 

@@ -147,9 +147,9 @@ fn groups_as_written(line: &Line, source: &str) -> Vec<(String, String)> {
 }
 
 /// Every keyed parameter the `set <clip> …` lines of a script set, as the script writes it:
-/// the clip, the parameter and its `{…}` group. For a script whose macros are already
-/// expanded; nothing for one that does not lex.
-pub fn keyed_as_a_script_writes(script: &str) -> Vec<(String, String, String)> {
+/// the line, the clip, the parameter and its `{…}` group. For a script whose macros are
+/// already expanded; nothing for one that does not lex.
+pub fn keyed_as_a_script_writes(script: &str) -> Vec<(usize, String, String, String)> {
     let Ok(lines) = lex(script) else {
         return Vec::new();
     };
@@ -168,13 +168,13 @@ pub fn keyed_as_a_script_writes(script: &str) -> Vec<(String, String, String)> {
         else {
             continue;
         };
-        if line.depth != 0 || head != "set" {
+        if head != "set" {
             continue;
         }
         written.extend(
             groups_as_written(line, sources.get(line.number - 1).copied().unwrap_or(""))
                 .into_iter()
-                .map(|(param, text)| (clip.clone(), param, text)),
+                .map(|(param, text)| (line.number, clip.clone(), param, text)),
         );
     }
     written
