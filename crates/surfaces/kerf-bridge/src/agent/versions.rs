@@ -1,7 +1,7 @@
 //! Versions of one request: several agents at once, each making its own version of it as a
 //! proposal in a conversation of its own, to compare.
 
-use super::{new_agent, staged_proposal};
+use super::{backend, staged_proposal};
 use crate::event::{AgentVersion, VersionState};
 use crate::wake::Outbox;
 use crate::{conversations, emit, error, AgentRequest, Command, Event, Shared};
@@ -121,7 +121,7 @@ fn run_version(
     let mut proposal: Option<String> = None;
     let mut stopped = false;
     let result = (|| {
-        let mut session = new_agent(shared, directory, binary, &request.settings, tx)?;
+        let mut session = backend::open(shared, directory, binary, &request.settings, tx)?;
         shared.agent.version_runs(session.abort_handle());
         session.run_with_events(&version_prompt(&request.text, index, count), &mut |event| {
             match event {

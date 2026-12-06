@@ -19,6 +19,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 import warnings
@@ -1983,6 +1984,43 @@ class WithKerf(WorldCase):
         self.assertGreater(changed, 1500, "the accepted edit does not show in the frame")
         vacated = (np.abs((gx - 0.35) / 0.07) <= 1.0) & (np.abs((gy - 0.52) / 0.14) <= 1.0)
         self.assertGreater(psnr(moved[vacated], background[vacated].astype(np.float64)), 36.0)  # the clean plate behind it
+
+
+class EngineContract(WorldCase):
+    def test_the_kerf_found_speaks_what_this_package_was_written_against(self) -> None:
+        said = kerf.engine_contract(self.need_kerf())
+        self.assertEqual(said["kerf"], kerf.__version__)
+        self.assertEqual(said["cli"], kerf.CLI_CONTRACT)
+        for schema in kerf.contract.SCHEMAS:
+            self.assertIn(schema, said["schemas"])
+
+    @unittest.skipIf(os.name == "nt", "the stand-in `kerf` is a script with a `#!` line")
+    def test_a_kerf_of_another_contract_is_refused_before_it_is_run(self) -> None:
+        """A `kerf` that speaks another version of the commands and one that lacks a schema
+        this package writes are refused by name; one from before `kerf contract` is no engine
+        to ask, as one that is missing. No command of any is run."""
+        ran = self.tmp / "ran"
+        (self.tmp / "project.kerf").write_text('kerf 1\nproject name="p"\n')
+        theirs = {"kerf": "9.9.9", "cli": kerf.CLI_CONTRACT, "ipc": 1, "mcp": "x", "schemas": list(kerf.contract.SCHEMAS)}
+        for name, said, expected, refusal in (
+            ("newer", {**theirs, "cli": kerf.CLI_CONTRACT + 1}, "command contract", kerf.ContractMismatch),
+            ("lacking", {**theirs, "schemas": ["kerf.world.v2"]}, "kerf.world.sheet.v1", kerf.ContractMismatch),
+            ("older", None, "older than this SDK", kerf.EngineUnavailable),
+        ):
+            stand_in = self.tmp / f"kerf_{name}"
+            answer = "sys.exit(2)" if said is None else f"print({json.dumps(json.dumps(said))})"
+            stand_in.write_text(
+                f"#!{sys.executable}\nimport sys\n"
+                f"if sys.argv[1:] == ['contract']:\n    {answer}\n"
+                f"else:\n    open({str(ran)!r}, 'w').close()\n"
+            )
+            stand_in.chmod(0o755)
+            with mock.patch.dict(os.environ, {"KERF_BIN": str(stand_in)}):
+                with self.assertRaises(refusal) as refused:
+                    kerf.read_project(self.tmp)
+            self.assertIn(expected, str(refused.exception), name)
+            self.assertIn(str(stand_in), str(refused.exception), name)
+        self.assertFalse(ran.exists())
 
 
 class ReadProject(WorldCase):

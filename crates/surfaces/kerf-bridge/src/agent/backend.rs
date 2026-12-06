@@ -5,13 +5,18 @@
 //! backend can do ([`Capabilities`]) and what it hands the bridge to stop and steer it by,
 //! and not asked of it by name where a turn is run: a new backend answers these and nothing
 //! else is taught about it.
+//!
+//! A new one is a file beside this one that answers [`Backend`], a [`Driver`] if it keeps
+//! sessions of its own, and a line in [`open`]: the one place a backend is chosen by name.
 
-use super::{chosen_permissions, Abort, Steer};
-use crate::{claude_code, codex};
-use kerf_agent::{AgentEvent, AgentSession};
+use super::native::native_agent;
+use super::{claude_code, codex, Abort, Agent, Steer};
+use crate::wake::Outbox;
+use crate::{AgentSettings, ChatProvider, Shared};
+use kerf_agent::AgentEvent;
 use kerf_mcp::permissions::Mode;
-use kerf_mcp::KerfMcpRouter;
 use std::path::Path;
+use std::sync::Arc;
 
 /// What a backend can do, for the bridge to go by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,7 +28,7 @@ pub(crate) struct Capabilities {
 
 /// Which program a session kept by a conversation is of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Driver {
+pub(super) enum Driver {
     ClaudeCode,
     Codex,
 }
@@ -68,11 +73,17 @@ impl ProviderRef {
         }
     }
 
-    fn of(driver: Driver, id: Option<&str>) -> Option<Self> {
+    /// The session `driver` named `id`, where it named one.
+    pub(super) fn of(driver: Driver, id: Option<&str>) -> Option<Self> {
         id.map(|id| Self {
             driver,
             id: id.to_owned(),
         })
+    }
+
+    /// The session's id, where it is `driver`'s: a backend goes on from its own alone.
+    pub(super) fn id_of(&self, driver: Driver) -> Option<&str> {
+        (self.driver == driver).then_some(self.id.as_str())
     }
 }
 
@@ -107,135 +118,32 @@ pub(crate) trait Backend {
     fn keep(&self, transcript: Option<&Path>) -> Result<Option<ProviderRef>, String>;
 }
 
-/// Kerf's own loop on a model API, with the router its tools run on.
-pub(super) struct Native(pub(super) Box<AgentSession>, pub(super) KerfMcpRouter);
-
-impl Backend for Native {
-    fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            context_unit: "units",
-        }
-    }
-
-    fn abort_handle(&self) -> Abort {
-        Abort::Flag(self.0.abort_handle())
-    }
-
-    fn steer_handle(&self) -> Steer {
-        Steer::BetweenSteps(self.0.steer_handle())
-    }
-
-    fn set_permissions(&mut self, mode: Option<Mode>) {
-        self.1.set_permissions(mode.map(chosen_permissions));
-    }
-
-    fn run_with_events(
-        &mut self,
-        text: &str,
-        emit: &mut dyn FnMut(AgentEvent),
-    ) -> Result<(), String> {
-        self.0
-            .run_with_events(text, emit)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    }
-
-    fn restore(&mut self, _kept: Option<&ProviderRef>, transcript: Option<&Path>) -> bool {
-        transcript.is_some_and(|path| path.is_file() && self.0.restore(path).is_ok())
-    }
-
-    fn keep(&self, transcript: Option<&Path>) -> Result<Option<ProviderRef>, String> {
-        if self.0.message_count() > 0
-            && let Some(path) = transcript
-        {
-            self.0.keep(path).map_err(|error| error.to_string())?;
-        }
-        Ok(None)
-    }
-}
-
-impl Backend for claude_code::ClaudeCodeSession {
-    fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            context_unit: "tokens",
-        }
-    }
-
-    fn abort_handle(&self) -> Abort {
-        Abort::Sidecar(claude_code::ClaudeCodeSession::abort_handle(self))
-    }
-
-    fn steer_handle(&self) -> Steer {
-        Steer::Live(claude_code::ClaudeCodeSession::steer_handle(self))
-    }
-
-    fn set_permissions(&mut self, mode: Option<Mode>) {
-        claude_code::ClaudeCodeSession::set_permissions(self, mode);
-    }
-
-    fn run_with_events(
-        &mut self,
-        text: &str,
-        emit: &mut dyn FnMut(AgentEvent),
-    ) -> Result<(), String> {
-        claude_code::ClaudeCodeSession::run_with_events(self, text, emit)
-    }
-
-    fn restore(&mut self, kept: Option<&ProviderRef>, _transcript: Option<&Path>) -> bool {
-        match kept.filter(|kept| kept.driver == Driver::ClaudeCode) {
-            Some(kept) => {
-                self.resume(kept.id.clone());
-                true
-            }
-            None => false,
-        }
-    }
-
-    fn keep(&self, _transcript: Option<&Path>) -> Result<Option<ProviderRef>, String> {
-        Ok(ProviderRef::of(Driver::ClaudeCode, self.session()))
-    }
-}
-
-impl Backend for codex::CodexSession {
-    fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            context_unit: "tokens",
-        }
-    }
-
-    fn abort_handle(&self) -> Abort {
-        Abort::Sidecar(codex::CodexSession::abort_handle(self))
-    }
-
-    fn steer_handle(&self) -> Steer {
-        Steer::NextTurn
-    }
-
-    fn set_permissions(&mut self, mode: Option<Mode>) {
-        codex::CodexSession::set_permissions(self, mode);
-    }
-
-    fn run_with_events(
-        &mut self,
-        text: &str,
-        emit: &mut dyn FnMut(AgentEvent),
-    ) -> Result<(), String> {
-        codex::CodexSession::run_with_events(self, text, emit)
-    }
-
-    fn restore(&mut self, kept: Option<&ProviderRef>, _transcript: Option<&Path>) -> bool {
-        match kept.filter(|kept| kept.driver == Driver::Codex) {
-            Some(kept) => {
-                self.resume(kept.id.clone());
-                true
-            }
-            None => false,
-        }
-    }
-
-    fn keep(&self, _transcript: Option<&Path>) -> Result<Option<ProviderRef>, String> {
-        Ok(ProviderRef::of(Driver::Codex, self.session()))
-    }
+/// The agent `settings` asks for, opened on the project in `directory`: the one place a
+/// backend is chosen by name. Kerf's own is the one for a chat on Kerf's cloud, and for a
+/// provider that is no program of the person's own.
+pub(super) fn open(
+    shared: &Arc<Shared>,
+    directory: &Path,
+    binary: &Path,
+    settings: &AgentSettings,
+    tx: &Outbox,
+) -> Result<Agent, String> {
+    let own = |provider| !settings.cloud && settings.provider == Some(provider);
+    Ok(if own(ChatProvider::ClaudeCode) {
+        Box::new(claude_code::ClaudeCodeSession::new(
+            directory,
+            binary,
+            settings.model.clone(),
+        )?)
+    } else if own(ChatProvider::Codex) {
+        Box::new(codex::CodexSession::new(
+            directory,
+            binary,
+            settings.model.clone(),
+        )?)
+    } else {
+        Box::new(native_agent(shared, directory, binary, settings, tx)?)
+    })
 }
 
 #[cfg(test)]

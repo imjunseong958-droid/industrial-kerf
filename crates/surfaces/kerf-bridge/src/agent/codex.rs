@@ -21,6 +21,8 @@
 //! `codex exec` takes one request and ends: a message sent while a turn runs is not heard
 //! by it, and becomes the next turn.
 
+use crate::agent;
+use crate::agent::backend::{Backend, Capabilities, Driver, ProviderRef};
 use crate::agent::program::{result_summary_of, Abort};
 use crate::agent::server::{find_kerf_mcp, McpProgram};
 use kerf_agent::{summarize_targets, AgentEvent, ToolResultSummary};
@@ -643,6 +645,49 @@ fn find_codex() -> Option<PathBuf> {
         .iter()
         .flat_map(|folder| names.iter().map(move |name| folder.join(name)))
         .find(|path| path.is_file())
+}
+
+/// What this backend is to the bridge.
+impl Backend for CodexSession {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            context_unit: "tokens",
+        }
+    }
+
+    fn abort_handle(&self) -> agent::Abort {
+        agent::Abort::Sidecar(Self::abort_handle(self))
+    }
+
+    fn steer_handle(&self) -> agent::Steer {
+        agent::Steer::NextTurn
+    }
+
+    fn set_permissions(&mut self, mode: Option<Mode>) {
+        Self::set_permissions(self, mode);
+    }
+
+    fn run_with_events(
+        &mut self,
+        text: &str,
+        emit: &mut dyn FnMut(AgentEvent),
+    ) -> Result<(), String> {
+        Self::run_with_events(self, text, emit)
+    }
+
+    fn restore(&mut self, kept: Option<&ProviderRef>, _transcript: Option<&Path>) -> bool {
+        match kept.and_then(|kept| kept.id_of(Driver::Codex)) {
+            Some(id) => {
+                self.resume(id.to_owned());
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn keep(&self, _transcript: Option<&Path>) -> Result<Option<ProviderRef>, String> {
+        Ok(ProviderRef::of(Driver::Codex, self.session()))
+    }
 }
 
 #[cfg(test)]

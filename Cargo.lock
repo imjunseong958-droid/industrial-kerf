@@ -1747,6 +1747,7 @@ dependencies = [
  "kerf-mcp",
  "kerf-model",
  "kerf-paths",
+ "kerf-protocol",
  "kerf-runtime",
  "kerf-skills",
  "mimalloc",

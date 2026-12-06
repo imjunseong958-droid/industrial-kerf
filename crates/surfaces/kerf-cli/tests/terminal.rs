@@ -851,6 +851,43 @@ fn kerf_direct(words: &[&str]) -> (String, String, bool) {
     kerf_direct_in(None, words)
 }
 
+/// What a program asks before it relies on a `kerf`: its version and the versions of what
+/// it speaks, on one line. The Python package the program carries is of that version and
+/// written against that contract, so the two cannot drift apart unnoticed.
+#[test]
+fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
+    let (stdout, stderr, ok) = kerf_direct(&["contract"]);
+    assert!(ok, "kerf contract failed: stderr={stderr} stdout={stdout}");
+    assert_eq!(stdout.trim().lines().count(), 1, "{stdout}");
+    let said: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(said["kerf"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(said["cli"], 1);
+    assert_eq!(said["ipc"], 1);
+    assert_eq!(said["mcp"], "2024-11-05");
+    let schemas: Vec<&str> = said["schemas"]
+        .as_array()
+        .expect("schemas")
+        .iter()
+        .map(|schema| schema.as_str().expect("a name"))
+        .collect();
+    assert_eq!(
+        schemas,
+        [
+            "kerf.world.v2",
+            "kerf.world.object.v1",
+            "kerf.world.sheet.v1"
+        ]
+    );
+
+    let package = include_str!("../../../../python/kerf/contract.py");
+    let says = |line: String| assert!(package.contains(&line), "contract.py lacks `{line}`");
+    says(format!("__version__ = \"{}\"", env!("CARGO_PKG_VERSION")));
+    says(format!("CLI_CONTRACT = {}", said["cli"]));
+    for schema in schemas {
+        says(format!("\"{schema}\""));
+    }
+}
+
 #[test]
 fn direct_check_and_catalog_work_without_kerfd() {
     let dir = tempfile::tempdir().unwrap();
@@ -2833,6 +2870,18 @@ fn kerf_world_track_help_and_smoke() {
     assert!(shots[0].get("shot_group").is_some(), "res={res}");
     assert!(shots[0].get("points_count").is_some(), "res={res}");
     assert!(res["script"].as_str().unwrap().contains("gen=camera@1"));
+    // What the Python SDK reads of a track (`World.from_video(track_camera=True)`): each
+    // shot's span, and each key's time and camera, by these names and as numbers.
+    for span in ["start_secs", "end_secs"] {
+        assert!(shots[0][span].is_number(), "{span}: res={res}");
+    }
+    let keys = shots[0]["keyframes"].as_array().expect("keyframes");
+    assert!(keys.len() >= 2, "res={res}");
+    for key in keys {
+        for field in ["at_secs", "x", "y", "z", "pan", "tilt", "roll", "fov"] {
+            assert!(key[field].is_number(), "{field}: key={key}");
+        }
+    }
 }
 
 #[test]

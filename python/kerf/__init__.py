@@ -19,6 +19,7 @@ from .glb import (
     tex_water,
     tex_wood,
 )
+from .contract import CLI_CONTRACT, ContractMismatch, __version__, engine_contract
 from .project import ClipRef, DocumentError, EngineUnavailable, Project, Sequence, read_project
 from .vision import (
     analyze_video_beats_and_cuts,
@@ -39,9 +40,13 @@ from .world import (
 )
 
 __all__ = [
+    "__version__",
+    "engine_contract",
     "CageHandleInfo",
     "CameraKey",
+    "CLI_CONTRACT",
     "ClipRef",
+    "ContractMismatch",
     "DocumentError",
     "EngineUnavailable",
     "GlbDocument",

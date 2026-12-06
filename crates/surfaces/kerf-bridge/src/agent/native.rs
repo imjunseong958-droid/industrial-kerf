@@ -11,7 +11,13 @@ use kerf_agent::{
 use kerf_mcp::inbound;
 use kerf_mcp::KerfMcpRouter;
 use serde_json::json;
+use std::path::Path;
 use std::sync::Arc;
+
+use super::backend::{Backend, Capabilities, ProviderRef};
+use super::{chosen_permissions, Abort, Steer};
+use kerf_agent::AgentEvent;
+use kerf_mcp::permissions::Mode;
 
 pub(super) fn native_agent(
     shared: &Arc<Shared>,
@@ -19,7 +25,7 @@ pub(super) fn native_agent(
     binary: &std::path::Path,
     settings: &AgentSettings,
     tx: &Outbox,
-) -> Result<(AgentSession, KerfMcpRouter), String> {
+) -> Result<Native, String> {
     // Kerf Cloud speaks the Anthropic Messages protocol with the account token.
     let cloud = if settings.cloud {
         let store = kerf_cloud::Store::default_path()
@@ -193,7 +199,7 @@ pub(super) fn native_agent(
         context: Some(router.agent_context()),
         ..Default::default()
     });
-    Ok((session, router))
+    Ok(Native(Box::new(session), router))
 }
 
 /// The most next steps the editor shows at once.
@@ -225,6 +231,53 @@ fn mcp_connection_status(line: &str) -> &'static str {
          rather than from you. Untrack it (git rm --cached .kerf/mcp.json) to use its servers."
     } else {
         "MCP server unavailable; skipped. Check its local command and configuration."
+    }
+}
+
+/// Kerf's own loop on a model API, with the router its tools run on.
+pub(super) struct Native(Box<AgentSession>, KerfMcpRouter);
+
+impl Backend for Native {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            context_unit: "units",
+        }
+    }
+
+    fn abort_handle(&self) -> Abort {
+        Abort::Flag(self.0.abort_handle())
+    }
+
+    fn steer_handle(&self) -> Steer {
+        Steer::BetweenSteps(self.0.steer_handle())
+    }
+
+    fn set_permissions(&mut self, mode: Option<Mode>) {
+        self.1.set_permissions(mode.map(chosen_permissions));
+    }
+
+    fn run_with_events(
+        &mut self,
+        text: &str,
+        emit: &mut dyn FnMut(AgentEvent),
+    ) -> Result<(), String> {
+        self.0
+            .run_with_events(text, emit)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    fn restore(&mut self, _kept: Option<&ProviderRef>, transcript: Option<&Path>) -> bool {
+        transcript.is_some_and(|path| path.is_file() && self.0.restore(path).is_ok())
+    }
+
+    fn keep(&self, transcript: Option<&Path>) -> Result<Option<ProviderRef>, String> {
+        if self.0.message_count() > 0
+            && let Some(path) = transcript
+        {
+            self.0.keep(path).map_err(|error| error.to_string())?;
+        }
+        Ok(None)
     }
 }
 

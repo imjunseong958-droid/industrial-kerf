@@ -1291,3 +1291,239 @@ fn select_sequence_and_media_index_drum_fields_round_trip() {
         other => panic!("expected MediaIndex, got {other:?}"),
     }
 }
+
+/// The wire as files, for an editor written in any language to be built against: one command
+/// of each kind as the bridge reads it, every field said and none at its default. A wire that
+/// is no longer read as these files say is another version, whose files go in a `bridge-vN`
+/// folder of their own beside this one.
+const COMMANDS: &str = include_str!("../../../../../fixtures/protocol/bridge-v1/commands.jsonl");
+
+/// One event of each kind as the bridge writes it, beside [`COMMANDS`] and kept as they are.
+const EVENTS: &str = include_str!("../../../../../fixtures/protocol/bridge-v1/events.jsonl");
+
+/// What an `error` may say it is about that is no command: nothing sends one.
+const NOT_COMMANDS: [&str; 3] = ["conversation", "recipe", "cast"];
+
+/// Commands the files have no line for, each with why.
+const NEVER_ON_THE_WIRE: [(&str, &str); 1] = [(
+    "reload",
+    "the bridge's own workers send it, and it is never read from or written as JSON",
+)];
+
+/// The `type` a line of the files names.
+fn kind_of(line: &str) -> String {
+    let value: Json = serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {line}"));
+    value["type"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no type: {line}"))
+        .to_owned()
+}
+
+/// The kinds that are in `kinds` more than once.
+fn repeated(kinds: &[String]) -> Vec<&String> {
+    let mut seen = std::collections::BTreeSet::new();
+    kinds.iter().filter(|kind| !seen.insert(*kind)).collect()
+}
+
+/// A field renamed, retyped, added or taken out of a command changes what one of these lines
+/// reads as or writes back, and a command added or renamed is one the file has no line for.
+#[test]
+fn each_command_of_the_wire_as_filed_reads_as_its_kind_and_writes_the_same_text() {
+    // A bump means a new `bridge-vN` folder: these files stay as version 1 was.
+    assert_eq!(kerf_bridge::WIRE_VERSION, 1);
+    let mut kinds = Vec::new();
+    let mut differ = Vec::new();
+    for line in COMMANDS.lines() {
+        let kind = kind_of(line);
+        let command: Command =
+            serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {line}"));
+        assert_eq!(command.kind(), kind, "{line}");
+        let written = serde_json::to_string(&serde_json::to_value(&command).unwrap()).unwrap();
+        if written != line {
+            differ.push(format!("filed:   {line}\nwritten: {written}"));
+        }
+        kinds.push(kind);
+    }
+    assert!(differ.is_empty(), "{}", differ.join("\n\n"));
+    assert!(repeated(&kinds).is_empty(), "{:?}", repeated(&kinds));
+
+    let mut filed = kinds;
+    filed.sort();
+    let mut named: Vec<String> = kerf_bridge::CommandName::NAMES
+        .iter()
+        .filter(|name| !NOT_COMMANDS.contains(name))
+        .filter(|name| NEVER_ON_THE_WIRE.iter().all(|(never, _)| never != *name))
+        .map(|name| (*name).to_owned())
+        .collect();
+    named.sort();
+    assert_eq!(filed, named);
+
+    for (name, why) in NEVER_ON_THE_WIRE {
+        assert!(
+            serde_json::from_value::<Command>(json!({"type": name})).is_err(),
+            "`{name}` reads, though {why}"
+        );
+    }
+}
+
+/// A field renamed, retyped, added or taken out of an event changes what one of these lines
+/// reads as or writes back, and an event added or renamed is one the file has no line for.
+#[test]
+fn each_event_of_the_wire_as_filed_reads_as_its_kind_and_writes_the_same_text() {
+    // A bump means a new `bridge-vN` folder: these files stay as version 1 was.
+    assert_eq!(kerf_bridge::WIRE_VERSION, 1);
+    let mut kinds = Vec::new();
+    let mut differ = Vec::new();
+    for line in EVENTS.lines() {
+        let event: Event =
+            serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {line}"));
+        assert_ne!(event, Event::Unknown, "{line}");
+        let written = serde_json::to_string(&serde_json::to_value(&event).unwrap()).unwrap();
+        if written != line {
+            differ.push(format!("filed:   {line}\nwritten: {written}"));
+        }
+        kinds.push(kind_of(line));
+    }
+    assert!(differ.is_empty(), "{}", differ.join("\n\n"));
+    assert!(repeated(&kinds).is_empty(), "{:?}", repeated(&kinds));
+
+    // Every kind there is has a line, and each line is of the kind it says.
+    for line in EVENTS.lines() {
+        let event: Event = serde_json::from_str(line).unwrap();
+        assert_eq!(event_kind(&event), Some(kind_of(line).as_str()), "{line}");
+    }
+    let mut filed = kinds;
+    filed.sort();
+    let mut every: Vec<String> = EVENT_KINDS.iter().map(|kind| (*kind).to_owned()).collect();
+    every.sort();
+    assert_eq!(filed, every);
+}
+
+/// An event's kind as the wire names it, each written out: an event added to the bridge
+/// does not compile here until it is given its name, and then has no line in the file until
+/// it is given one.
+fn event_kind(event: &Event) -> Option<&'static str> {
+    Some(match event {
+        Event::State { .. } => "state",
+        Event::Connection { .. } => "connection",
+        Event::Error(_) => "error",
+        Event::Agent(_) => "agent",
+        Event::AgentBusy { .. } => "agent_busy",
+        Event::AgentState { .. } => "agent_state",
+        Event::AgentNext { .. } => "agent_next",
+        Event::AgentFocus { .. } => "agent_focus",
+        Event::AgentContext { .. } => "agent_context",
+        Event::AgentAsk { .. } => "agent_ask",
+        Event::AgentVersion(_) => "agent_version",
+        Event::Models { .. } => "models",
+        Event::Conversations { .. } => "conversations",
+        Event::Conversation(_) => "conversation",
+        Event::Clock { .. } => "clock",
+        Event::Playback { .. } => "playback",
+        Event::Caption { .. } => "caption",
+        Event::Meter(_) => "meter",
+        Event::ViewerReset => "viewer_reset",
+        Event::ViewerPass { .. } => "viewer_pass",
+        Event::PickedClip { .. } => "picked_clip",
+        Event::MeshHandles { .. } => "mesh_handles",
+        Event::Fit3d(_) => "fit_3d",
+        Event::TrackCamera(_) => "track_camera",
+        Event::Preview(_) => "preview",
+        Event::NeuralPreview(_) => "neural_preview",
+        Event::EffectPreview(_) => "effect_preview",
+        Event::Check(_) => "check",
+        Event::Export(_) => "export",
+        Event::RenderQueue { .. } => "render_queue",
+        Event::Loudness(_) => "loudness",
+        Event::MediaInfo { .. } => "media_info",
+        Event::MediaIndex(_) => "media_index",
+        Event::ScopeSignal { .. } => "scope_signal",
+        Event::LookSaved { .. } => "look_saved",
+        Event::LookApplied { .. } => "look_applied",
+        Event::Cloud(_) => "cloud",
+        Event::PresetExport { .. } => "preset_export",
+        Event::PresetInspect { .. } => "preset_inspect",
+        Event::PresetApplied { .. } => "preset_applied",
+        Event::PresetLibrary(_) => "preset_library",
+        Event::PresetSaved { .. } => "preset_saved",
+        Event::MediaStatus(_) => "media_status",
+        Event::MediaMakePlan(_) => "media_make_plan",
+        Event::MediaMaking { .. } => "media_making",
+        Event::MediaMade { .. } => "media_made",
+        Event::MediaMakeCancelled { .. } => "media_make_cancelled",
+        Event::MediaCarryPlan { .. } => "media_carry_plan",
+        Event::MediaCarried { .. } => "media_carried",
+        Event::Recipe(_) => "recipe",
+        Event::ShotPicture { .. } => "shot_picture",
+        Event::ShotFollowed { .. } => "shot_followed",
+        Event::TakeRead(_) => "take_read",
+        Event::TakesRead(_) => "takes_read",
+        Event::Cast(_) => "cast",
+        Event::Collab { .. } => "collab",
+        Event::CollabSync(_) => "collab_sync",
+        Event::CollabPullRequest { .. } => "collab_pull_request",
+        Event::Unknown => return None,
+    })
+}
+
+/// Every kind of event there is: [`event_kind`] is held to it by the test below.
+const EVENT_KINDS: &[&str] = &[
+    "state",
+    "connection",
+    "error",
+    "agent",
+    "agent_busy",
+    "agent_state",
+    "agent_next",
+    "agent_focus",
+    "agent_context",
+    "agent_ask",
+    "agent_version",
+    "models",
+    "conversations",
+    "conversation",
+    "clock",
+    "playback",
+    "caption",
+    "meter",
+    "viewer_reset",
+    "viewer_pass",
+    "picked_clip",
+    "mesh_handles",
+    "fit_3d",
+    "track_camera",
+    "preview",
+    "neural_preview",
+    "effect_preview",
+    "check",
+    "export",
+    "render_queue",
+    "loudness",
+    "media_info",
+    "media_index",
+    "scope_signal",
+    "look_saved",
+    "look_applied",
+    "cloud",
+    "preset_export",
+    "preset_inspect",
+    "preset_applied",
+    "preset_library",
+    "preset_saved",
+    "media_status",
+    "media_make_plan",
+    "media_making",
+    "media_made",
+    "media_make_cancelled",
+    "media_carry_plan",
+    "media_carried",
+    "recipe",
+    "shot_picture",
+    "shot_followed",
+    "take_read",
+    "takes_read",
+    "cast",
+    "collab",
+    "collab_sync",
+    "collab_pull_request",
+];
