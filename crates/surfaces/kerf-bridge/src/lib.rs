@@ -392,6 +392,31 @@ fn cloud_status(tx: &Outbox, command: Option<Command>) {
     );
 }
 
+/// Why the bridge did not take a command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// It cannot be taken as it is, whenever it is sent: a seek before 0, an agent turn
+    /// that says nothing.
+    Invalid,
+    /// It cannot be taken now, for what the bridge is doing: an agent turn while one runs,
+    /// something said to a turn that takes nothing more. Sent again once that is over, it
+    /// may be taken.
+    Busy,
+    /// Its bounded queue is full. Sent again in a moment, it is taken.
+    Full,
+    /// The worker that would do it is gone, and takes nothing more.
+    Gone,
+}
+
+/// Whether a bounded queue took what it was sent.
+fn room<T>(sent: Result<(), std::sync::mpsc::TrySendError<T>>) -> Result<(), Refused> {
+    use std::sync::mpsc::TrySendError;
+    sent.map_err(|refused| match refused {
+        TrySendError::Full(_) => Refused::Full,
+        TrySendError::Disconnected(_) => Refused::Gone,
+    })
+}
+
 impl Bridge {
     /// Open the project in `project_directory` and start the workers behind it, without
     /// waiting for project I/O: kerfd (`kerfd_binary`, started when none runs for the
@@ -502,13 +527,18 @@ impl Bridge {
     }
 
     /// Queue a command (see [`Command`] for every command). `false` means it was refused: it
-    /// cannot be taken as it is, or its bounded queue is full. Show an error then; an edit is
-    /// never dropped silently. Never blocks.
+    /// cannot be taken as it is or for what the bridge is doing, or its bounded queue is full. Show an error then; an edit is
+    /// never dropped silently. Never blocks. [`Bridge::offer`] says which it was.
     pub fn send(&mut self, command: Command) -> bool {
+        self.offer(command).is_ok()
+    }
+
+    /// [`Bridge::send`], saying why a command was not taken ([`Refused`]). Never blocks.
+    pub fn offer(&mut self, command: Command) -> Result<(), Refused> {
         match command {
             Command::Seek { position, scrub } => {
                 if !position.is_finite() || position < 0.0 {
-                    return false;
+                    return Err(Refused::Invalid);
                 }
                 self.shared.neural.set_playhead(position);
                 // The worker holds this only to take the seek out, and a seek
@@ -522,19 +552,19 @@ impl Bridge {
                         if !scrub {
                             viewer::neural::refresh_if_still_seek(&self.shared, &self.events_tx);
                         }
-                        true
+                        Ok(())
                     }
-                    _ => false,
+                    _ => Err(Refused::Busy),
                 }
             }
             Command::Play
             | Command::Pause
             | Command::Volume { .. }
             | Command::Solo { .. }
-            | Command::ViewerPass { .. } => self.media.try_send(command).is_ok(),
+            | Command::ViewerPass { .. } => room(self.media.try_send(command)),
             Command::PickClip { x, y, at } => {
                 if !x.is_finite() || !y.is_finite() || !at.is_finite() || at < 0.0 {
-                    return false;
+                    return Err(Refused::Invalid);
                 }
                 viewer::three_d::spawn_pick_clip(
                     self.shared.clone(),
@@ -543,11 +573,11 @@ impl Bridge {
                     y,
                     at,
                 );
-                true
+                Ok(())
             }
             Command::MeshHandles { clip, at, revision } => {
                 if !at.is_finite() || at < 0.0 {
-                    return false;
+                    return Err(Refused::Invalid);
                 }
                 viewer::three_d::spawn_mesh_handles(
                     self.shared.clone(),
@@ -556,9 +586,14 @@ impl Bridge {
                     at,
                     revision,
                 );
-                true
+                Ok(())
             }
-            Command::Abort => self.shared.agent.try_stop(),
+            Command::Abort => self
+                .shared
+                .agent
+                .try_stop()
+                .then_some(())
+                .ok_or(Refused::Busy),
             Command::EffectPreviews(request) => {
                 let generation = self.shared.effect_previews.fetch_add(1, Ordering::SeqCst) + 1;
                 let shared = self.shared.clone();
@@ -568,12 +603,12 @@ impl Bridge {
                         error(&tx, message);
                     }
                 });
-                true
+                Ok(())
             }
             Command::Check { sequence } => {
                 let seq = sequence.or_else(|| self.shared.active_sequence());
                 qc::spawn(self.shared.clone(), self.events_tx.clone(), seq);
-                true
+                Ok(())
             }
             // Not queued behind the runtime worker: a making is stopped when it is asked.
             // What it says waits for room in the event queue on a thread of its own, never on
@@ -584,57 +619,59 @@ impl Bridge {
                 self.shared.workers.spawn("bridge:unmake", move || {
                     media::cancel_make(&shared, &media, &tx)
                 });
-                true
+                Ok(())
             }
             Command::Models => {
                 let tx = self.events_tx.clone();
                 self.shared
                     .workers
                     .spawn("bridge:models", move || emit(&tx, models_event()));
-                true
+                Ok(())
             }
             Command::Loudness { sequence } => {
                 let seq = sequence.or_else(|| self.shared.active_sequence());
                 analysis::loudness(self.shared.clone(), self.events_tx.clone(), seq);
-                true
+                Ok(())
             }
             Command::ScopeSignal { time, sequence } => {
                 let seq = sequence.or_else(|| self.shared.active_sequence());
                 analysis::scope_signal(self.shared.clone(), self.events_tx.clone(), time, seq);
-                true
+                Ok(())
             }
             Command::MediaInfo { media } => {
                 analysis::media_info(self.shared.clone(), self.events_tx.clone(), media);
-                true
+                Ok(())
             }
             Command::MediaIndex { media } => {
                 analysis::media_index(self.shared.clone(), self.events_tx.clone(), media);
-                true
+                Ok(())
             }
             Command::CloudSignIn { .. } | Command::CloudSignOut | Command::CloudRefresh => {
                 let tx = self.events_tx.clone();
                 self.shared
                     .workers
                     .spawn("bridge:cloud", move || cloud_status(&tx, Some(command)));
-                true
+                Ok(())
             }
             // A preview is counted as it is sent, and a stop or an exit acts
             // here rather than behind the runtime worker's queue: it stops the
             // previews sent before it, wherever they have got to.
             Command::Preview { .. } => {
                 let commands = &self.commands;
-                self.shared
-                    .preview
-                    .turns
-                    .send(|| commands.try_send(command).is_ok())
+                let mut sent = Ok(());
+                self.shared.preview.turns.send(|| {
+                    sent = room(commands.try_send(command));
+                    sent.is_ok()
+                });
+                sent
             }
             Command::PreviewStop => {
                 stop_preview(&self.shared, &self.events_tx);
-                true
+                Ok(())
             }
             Command::PreviewExit => {
                 exit_preview(&self.shared, &self.events_tx);
-                true
+                Ok(())
             }
             Command::NeuralPreview {
                 enabled,
@@ -662,7 +699,7 @@ impl Bridge {
                         bg_preserve,
                     },
                 );
-                true
+                Ok(())
             }
             Command::PresetLibrary => {
                 let shared = self.shared.clone();
@@ -670,7 +707,7 @@ impl Bridge {
                 self.shared.workers.spawn("bridge:presets", move || {
                     emit(&tx, presets::library(&shared.directory, &shared.catalog()))
                 });
-                true
+                Ok(())
             }
             Command::CollabStatus
             | Command::CollabSync { .. }
@@ -679,7 +716,7 @@ impl Bridge {
             | Command::CollabBranch { .. }
             | Command::CollabPullRequest { .. }
             | Command::CollabPublish { .. }
-            | Command::CollabConsolidate => self.collab.try_send(command).is_ok(),
+            | Command::CollabConsolidate => room(self.collab.try_send(command)),
             Command::Agent {
                 text,
                 focus,
@@ -688,39 +725,40 @@ impl Bridge {
                 permissions,
                 settings,
             } => {
-                if text.trim().is_empty() || !self.shared.agent.begin() {
-                    return false;
+                if text.trim().is_empty() {
+                    return Err(Refused::Invalid);
+                }
+                if !self.shared.agent.begin() {
+                    return Err(Refused::Busy);
                 }
                 let turn = Some((text.clone(), conversation, at));
                 let text = match &focus {
                     Some(focus) => kerf_agent::focused_request(&text, focus),
                     None => text,
                 };
-                if self
-                    .prompts
-                    .try_send(AgentRequest {
-                        text,
-                        settings,
-                        versions: 0,
-                        turn,
-                        permissions,
-                    })
-                    .is_err()
-                {
+                let sent = room(self.prompts.try_send(AgentRequest {
+                    text,
+                    settings,
+                    versions: 0,
+                    turn,
+                    permissions,
+                }));
+                if sent.is_err() {
                     self.shared.agent.end();
-                    false
-                } else {
-                    true
                 }
+                sent
             }
             Command::AgentSteer { text, focus, at } => {
+                if text.trim().is_empty() {
+                    return Err(Refused::Invalid);
+                }
                 let focused = match &focus {
                     Some(focus) => kerf_agent::focused_request(&text, focus),
                     None => text.clone(),
                 };
                 match self.shared.agent.steer(text, focused, at, &self.events_tx) {
-                    agent::SteerOutcome::Refused => false,
-                    agent::SteerOutcome::EmittedLive => true,
+                    agent::SteerOutcome::Refused => Err(Refused::Busy),
+                    agent::SteerOutcome::EmittedLive => Ok(()),
                     agent::SteerOutcome::SentLive { prompt, at } => {
                         let tx = self.events_tx.clone();
                         self.shared.workers.spawn("bridge:steer", move || {
@@ -729,9 +767,9 @@ impl Bridge {
                                 Event::Agent(event::AgentUpdate::Steered { text: prompt, at }),
                             );
                         });
-                        true
+                        Ok(())
                     }
-                    agent::SteerOutcome::Queued => true,
+                    agent::SteerOutcome::Queued => Ok(()),
                 }
             }
             Command::AgentVersions {
@@ -739,28 +777,26 @@ impl Bridge {
                 count,
                 settings,
             } => {
-                if text.trim().is_empty() || count == 0 || !self.shared.agent.begin() {
-                    return false;
+                if text.trim().is_empty() || count == 0 {
+                    return Err(Refused::Invalid);
                 }
-                if self
-                    .prompts
-                    .try_send(AgentRequest {
-                        text,
-                        settings,
-                        versions: count,
-                        turn: None,
-                        permissions: None,
-                    })
-                    .is_err()
-                {
+                if !self.shared.agent.begin() {
+                    return Err(Refused::Busy);
+                }
+                let sent = room(self.prompts.try_send(AgentRequest {
+                    text,
+                    settings,
+                    versions: count,
+                    turn: None,
+                    permissions: None,
+                }));
+                if sent.is_err() {
                     self.shared.agent.end();
-                    false
-                } else {
-                    true
                 }
+                sent
             }
-            Command::Conversations(request) => self.conversations.try_send(request).is_ok(),
-            _ => self.commands.try_send(command).is_ok(),
+            Command::Conversations(request) => room(self.conversations.try_send(request)),
+            _ => room(self.commands.try_send(command)),
         }
     }
 

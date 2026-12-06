@@ -20,17 +20,28 @@
 //!
 //! ```text
 //! {"seq":1,"event":{"type":"connection",...}}   an event, as `Event` writes it
+//! {"taken":{"id":7,"line":2}}                   a command that gave an `id` was taken
 //! {"error":{"code":"UNREADABLE","message":"...","line":3}}
 //! ```
 //!
 //! `seq` counts the events written from 1, so a reader knows it has read every line there
-//! was. An `error` here is about a line, not about the project (those are `error` events):
-//! `UNREADABLE` for a line that is no `hello` and no command this bridge knows, `REFUSED`
-//! for a command the bridge did not take, because it cannot be taken as it is or because
-//! there is no room for it now (the bridge takes commands without waiting, as it does the
-//! editor's, so one sent again later may be taken), and `WIRE_MISMATCH` for a `hello` of
-//! another version, after which the bridge ends. It carries the line's number, and its `id`
-//! where the line said one.
+//! was. `taken` says a command is the bridge's to do; what it did is said by the events
+//! that follow, as it is to the editor. Commands are taken in the order they came, but for
+//! those that stop or move what is running (`abort`, `preview_stop`, `preview_exit`,
+//! `media_make_cancel`, `seek`, `play`, `pause`), which are taken as they are read, ahead
+//! of any that wait for room. An `error` here is about a line, not about the project
+//! (those are `error` events), and carries the line's number, and its `id` where the line
+//! said one:
+//!
+//! - `UNREADABLE`: the line is no `hello` and no command this bridge knows.
+//! - `INVALID`: the command cannot be taken as it is, whenever it is sent (a seek before 0).
+//! - `BUSY`: it cannot be taken now, for what the bridge is doing (an agent turn while one
+//!   runs). Sent again once that is over, it may be.
+//! - `FULL`: there has been no room for it. A command waits for room, those after it
+//!   behind it, so this is said only of a bridge that takes nothing for half a minute, or
+//!   of one with thousands of commands waiting.
+//! - `GONE`: what would do it has stopped, and takes nothing more.
+//! - `WIRE_MISMATCH`: a `hello` of another version, after which the bridge ends.
 //!
 //! A `hello` in is for a program that would rather be turned away than misread; one that
 //! reads the first line out and checks it itself need send none.
@@ -40,16 +51,17 @@
 //! frames and the scopes' are pixels, kept beside the events for a window in this process
 //! ([`Bridge::frame`], [`Bridge::signal`]), and are not on this wire.
 //!
-//! The bridge ends when its input does, at once: a command is answered by the events that
-//! follow it and by nothing else, so a program keeps its input open until it has read what
-//! it waited for.
+//! The bridge ends when its input does, once the commands it has read are taken or
+//! refused: it does not wait for what they do, which is said by events, so a program keeps
+//! its input open until it has read what it waited for.
 
-use crate::{Bridge, Command, WIRE_VERSION};
+use crate::{Bridge, Command, Refused, WIRE_VERSION};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What the bridge says first, and all `--wire` says: the wire's version and Kerf's.
 pub fn hello() -> Value {
@@ -116,21 +128,31 @@ pub fn serve(
     let mut served = Served {
         line: 0,
         seq: 0,
+        waiting: VecDeque::new(),
         output,
     };
+    let mut over = None;
     let ended = loop {
-        wake.wait_blocking();
-        let over = loop {
+        if served.waiting.is_empty() {
+            wake.wait_blocking();
+        } else {
+            // No bell rings as a queue gets room: look again in a moment.
+            std::thread::sleep(LOOKS_AGAIN);
+        }
+        // Every line there is is read, so that what acts at once is not kept behind a
+        // command that waits for room.
+        while over.is_none() {
             match read.try_recv() {
                 Ok(line) => {
                     if let Err(ended) = served.take(&mut bridge, &line) {
-                        break Some(Err(ended));
+                        over = Some(Err(ended));
                     }
                 }
-                Err(TryRecvError::Empty) => break None,
-                Err(TryRecvError::Disconnected) => break Some(Ok(())),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => over = Some(Ok(())),
             }
-        };
+        }
+        served.offer_waiting(&mut bridge);
         // Pixels are not on this wire: taken so that none is held for a reader that never
         // comes.
         let _ = bridge.frame();
@@ -148,8 +170,11 @@ pub fn serve(
             )
             .is_ok();
         }
-        if let Some(ended) = over {
-            break ended;
+        match over {
+            Some(Err(ended)) => break Err(ended),
+            // What was read is offered before the bridge ends.
+            Some(Ok(())) if served.waiting.is_empty() => break Ok(()),
+            _ => {}
         }
         if !heard {
             break Ok(());
@@ -161,10 +186,46 @@ pub fn serve(
     ended
 }
 
+/// How long a command waits for room in its queue before it is refused as `FULL`: longer
+/// than kerfd takes to start on a slow machine, which is when a queue is full for longest.
+const WAITS_FOR_ROOM: Duration = Duration::from_secs(30);
+
+/// How often a command waiting for room is offered again.
+const LOOKS_AGAIN: Duration = Duration::from_millis(2);
+
+/// How many commands wait behind one that waits for room before the next is refused.
+const WAITING_AT_MOST: usize = 4096;
+
+/// A command read and not yet taken.
+struct Held {
+    id: Option<Value>,
+    line: u64,
+    command: Command,
+    /// When it was first found to have no room.
+    since: Option<Instant>,
+}
+
 struct Served<W> {
     line: u64,
     seq: u64,
+    /// The commands not yet taken, in the order they came.
+    waiting: VecDeque<Held>,
     output: W,
+}
+
+/// Whether `command` is one the bridge does as it is sent, behind no queue of work: what
+/// stops or moves what is running. It is not kept behind a command that waits for room.
+fn acts_at_once(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Abort
+            | Command::PreviewStop
+            | Command::PreviewExit
+            | Command::MediaMakeCancel { .. }
+            | Command::Seek { .. }
+            | Command::Play
+            | Command::Pause
+    )
 }
 
 impl<W: Write> Served<W> {
@@ -205,13 +266,23 @@ impl<W: Write> Served<W> {
             }
             (None, Some(command)) => match serde_json::from_value::<Command>(command) {
                 Ok(command) => {
-                    if !bridge.send(command) {
-                        self.refuse(
-                            id,
-                            "REFUSED",
-                            "the bridge did not take the command: it cannot be taken as it \
-                             is, or there is no room for it now",
-                        );
+                    let held = Held {
+                        id,
+                        line: self.line,
+                        command,
+                        since: None,
+                    };
+                    if acts_at_once(&held.command) {
+                        if let Err(refused) = self.offer(bridge, &held) {
+                            self.refused(held, refused);
+                        }
+                    } else if self.waiting.len() < WAITING_AT_MOST {
+                        self.waiting.push_back(held);
+                        // With room it is taken now, so that what is said of the lines
+                        // comes in the lines' order.
+                        self.offer_waiting(bridge);
+                    } else {
+                        self.refused(held, Refused::Full);
                     }
                 }
                 Err(error) => self.refuse(id, "UNREADABLE", &error.to_string()),
@@ -221,8 +292,56 @@ impl<W: Write> Served<W> {
         Ok(())
     }
 
+    /// Offer `held` to the bridge: taken, it is acknowledged where it gave an `id`.
+    fn offer(&mut self, bridge: &mut Bridge, held: &Held) -> Result<(), Refused> {
+        bridge.offer(held.command.clone())?;
+        if let Some(id) = &held.id {
+            let taken = json!({ "taken": { "id": id, "line": held.line } });
+            let _ = said(&mut self.output, &taken);
+        }
+        Ok(())
+    }
+
+    /// Offer the commands that wait, in their order, up to the first there is no room for
+    /// yet: that one goes on waiting, for a while, and the rest behind it.
+    fn offer_waiting(&mut self, bridge: &mut Bridge) {
+        while let Some(mut held) = self.waiting.pop_front() {
+            match self.offer(bridge, &held) {
+                Ok(()) => {}
+                Err(Refused::Full)
+                    if held.since.get_or_insert_with(Instant::now).elapsed() < WAITS_FOR_ROOM =>
+                {
+                    self.waiting.push_front(held);
+                    return;
+                }
+                Err(refused) => self.refused(held, refused),
+            }
+        }
+    }
+
+    /// Say that `held` was not taken, and why.
+    fn refused(&mut self, held: Held, refused: Refused) {
+        let (code, message) = match refused {
+            Refused::Invalid => ("INVALID", "the command cannot be taken as it is"),
+            Refused::Busy => (
+                "BUSY",
+                "the bridge cannot take the command now, for what it is doing",
+            ),
+            Refused::Full => ("FULL", "the bridge has had no room for the command"),
+            Refused::Gone => (
+                "GONE",
+                "what would do the command has stopped; open the project again",
+            ),
+        };
+        self.refuse_line(held.id, held.line, code, message);
+    }
+
     fn refuse(&mut self, id: Option<Value>, code: &str, message: &str) {
-        let mut error = json!({ "code": code, "message": message, "line": self.line });
+        self.refuse_line(id, self.line, code, message);
+    }
+
+    fn refuse_line(&mut self, id: Option<Value>, line: u64, code: &str, message: &str) {
+        let mut error = json!({ "code": code, "message": message, "line": line });
         if let Some(id) = id {
             error["id"] = id;
         }
