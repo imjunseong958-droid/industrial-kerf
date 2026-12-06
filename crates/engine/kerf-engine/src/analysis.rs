@@ -34,6 +34,7 @@ pub mod unheard;
 pub mod world_atlas;
 pub mod world_build;
 pub mod world_depth;
+pub mod world_frames;
 pub mod world_observe;
 pub mod world_segment;
 pub mod world_sheet;

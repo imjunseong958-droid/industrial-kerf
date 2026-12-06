@@ -2389,167 +2389,83 @@ class World:
             raise FileNotFoundError(f"video not found: {vp}")
         # The world is the engine's to build: with none to run, that is said before any work.
         kerf_bin = _find_kerf_bin()
-        probe = subprocess.run(
-            [
-                "ffprobe", "-v", "error", "-select_streams", "v:0",
-                "-count_frames",
-                "-show_entries", "stream=width,height,r_frame_rate,duration,nb_read_frames:format=duration",
-                "-of", "json", str(vp),
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        probe_data = json.loads(probe.stdout)
-        streams = probe_data.get("streams") or []
-        if not streams:
-            raise ValueError(f"no video stream found in `{vp}`")
-        info = streams[0]
-        raw_rate = str(info.get("r_frame_rate", "30/1"))
-        num_s, _, den_s = raw_rate.partition("/")
-        try:
-            num_f = float(num_s)
-            den_f = float(den_s or 1.0)
-            fps = (num_f / den_f) if (den_f > 0.0 and num_f > 0.0) else 30.0
-        except ValueError:
-            fps = 30.0
-        if not math.isfinite(fps) or fps <= 0.0:
-            fps = 30.0
-
-        def _parse_pos_float(val: Any) -> float | None:
-            try:
-                fv = float(val)
-                return fv if (math.isfinite(fv) and fv > 0.0) else None
-            except (TypeError, ValueError):
-                return None
-
-        dur = (
-            _parse_pos_float(info.get("duration"))
-            or _parse_pos_float((probe_data.get("format") or {}).get("duration"))
-            or 2.0
-        )
-        # The frames read are frames of the video, named by their number: each is the world's
-        # at the very time the video shows it, and the world is as long as the video is.
-        try:
-            in_video = int(info.get("nb_read_frames"))
-        except (TypeError, ValueError):
-            in_video = 0
-        if in_video < 1:
-            in_video = max(1, round(dur * fps))
-        indices = _frames_to_read(in_video, max(1, int(max_frames)))
-
         with tempfile.TemporaryDirectory(prefix="kerf_vid_frames_") as td:
-            pattern = str(Path(td) / "f_%04d.png")
-            # In groups: the filter's parser takes no more than a hundred terms in a row.
-            picked = "+".join(
-                "(" + "+".join(f"eq(n\\,{index})" for index in indices[at : at + 40]) + ")"
-                for at in range(0, len(indices), 40)
-            )
-            read = subprocess.run(
-                [
-                    "ffmpeg", "-hide_banner", "-nostats", "-loglevel", "info", "-y", "-i", str(vp),
-                    # Each frame's own time is said as it passes (`showinfo`); then they are
-                    # retimed a second apart and written one a second, so that none is written
-                    # twice to fill a gap, or dropped, whatever the video's own timing.
-                    "-vf", f"select={picked},showinfo,setpts=N/TB",
-                    "-r", "1", "-frames:v", str(len(indices)),
-                    pattern,
-                ],
-                capture_output=True,
-                text=True,
-                errors="replace",
-            )
-            if read.returncode != 0:
-                raise subprocess.CalledProcessError(read.returncode, read.args, read.stdout, read.stderr)
-            frame_paths = sorted(Path(td).glob("f_*.png"))
-            frames = [_load_rgb(p) for p in frame_paths]
-        shown = [float(t) for t in re.findall(r"Parsed_showinfo[^\n]*?pts_time:\s*(-?[0-9.]+)", read.stderr)]
-        # Fewer frames than were asked for: the video holds fewer than were counted, and
-        # the ones read are the first of those asked for.
-        whole = len(frames) == len(indices)
-        indices = indices[: len(frames)]
-        if len(shown) == len(frames):
-            # A video cut without re-encoding can open on frames from before its start, whose
-            # times run up to and past those of the frames that follow. A player shows none of
-            # them: a frame stays only if every frame after it is later than it is.
-            kept, soonest = [], math.inf
-            for at in range(len(frames) - 1, -1, -1):
-                if shown[at] < soonest:
-                    kept.append(at)
-                    soonest = shown[at]
-            kept.reverse()
-            if len(kept) < len(frames):
-                whole = False
-                frames = [frames[at] for at in kept]
-                indices = [indices[at] for at in kept]
-                shown = [shown[at] for at in kept]
-        if len(shown) == len(frames) and frames:
-            sample_times = [t - shown[0] for t in shown]
-        else:
-            sample_times = [index / fps for index in indices]
-        # Whether each frame is shown when its number says, as the engine counts a video's
-        # frames: not so in a video whose frames are not evenly timed, whose layers are then
-        # not looked for by number.
-        on_the_beat = whole and all(abs(t - index / fps) < 0.5 / fps for t, index in zip(sample_times, indices))
-        if frames:
-            # The world ends on the video's last frame: at that frame's own time where it was
-            # read, and a frame short of the video's length where it was not.
-            to_the_end = whole and indices[-1] == in_video - 1
-            dur = sample_times[-1] if to_the_end else max(sample_times[-1], dur - 1.0 / fps)
-        if not frames:
-            raise ValueError(f"ffmpeg extracted zero video frames from `{vp}`")
-
-        # The camera, where it is asked for, is the engine's to solve (`kerf world track`).
-        camera_keys: list[CameraKey] | None = None
-        if track_camera and len(frames) >= 2:
-            h0, w0, _ = frames[0].shape
-            engine_said = ""
-            try:
-                proc = _kerf_ran(
+            tmp = Path(td)
+            # Which frames are read, when the video shows each and how long the world lasts
+            # is the engine's to say (`kerf world frames`): the frames read are frames of the
+            # video, each the world's at the very time the video shows it.
+            read = json.loads(
+                _kerf_ran(
                     kerf_bin,
-                    [
-                        "world",
-                        "track",
-                        str(vp),
-                        "--max-frames",
-                        str(max(3, min(240, len(frames)))),
-                        *(["--fov", _fmt_num(float(fov))] if fov is not None else []),
-                    ],
-                )
-                if proc.stdout.strip():
-                    camera_keys = _sample_track_report_at_times(
-                        json.loads(proc.stdout), sample_times, aspect=w0 / max(1, h0)
-                    )
-                else:
-                    engine_said = "it printed nothing"
-            except KerfError as failed:
-                engine_said = failed.message
-            except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError) as failed:
-                engine_said = str(failed)
-            if camera_keys is not None and len(camera_keys) != len(frames):
-                camera_keys = None
-            if camera_keys is None:
-                # Said, not done quietly: a script should know it has no camera.
-                warnings.warn(
-                    "the engine's camera tracker gave no camera for this video "
-                    f"({engine_said or 'its keys did not cover the sampled frames'}); the world "
-                    "is built as from a camera that stands still",
-                    stacklevel=2,
-                )
+                    ["world", "frames", str(vp), "--max-frames", str(max(1, int(max_frames))), "--out-dir", str(tmp / "frames")],
+                ).stdout
+            )
+            width, height = int(read["width"]), int(read["height"])
+            fps, dur = float(read["fps"]), float(read["duration_secs"])
+            sample_times = [float(t) for t in read["times_secs"]]
+            frame_paths = [str(path) for path in read["frame_paths"]]
+            frames = [
+                np.fromfile(path, dtype=np.uint8).reshape((height, width, 3)) for path in frame_paths
+            ]
 
-        # What moves and how far things are is the engine's to say (`kerf world observe`).
-        layer_masks = (
-            _moving_masks_from_layers(vp, frames, fps, indices, in_video)
-            if (auto_segment_motion and on_the_beat)
-            else None
-        )
-        masks, depths, depth_from = _observed_by_engine(
-            frames,
-            camera_keys,
-            layer_masks,
-            find_movers=bool(auto_segment_motion),
-            estimate_depth=bool(estimate_depth),
-        )
+            # The camera, where it is asked for, is the engine's to solve, and to say at the
+            # times of the frames (`kerf world track --sample-at`).
+            camera_keys: list[CameraKey] | None = None
+            if track_camera and len(frames) >= 2:
+                engine_said = ""
+                # In a file: a long video's times are more than a command line holds.
+                times_p = tmp / "sample_times.txt"
+                times_p.write_text(",".join(repr(t) for t in sample_times), encoding="utf-8")
+                try:
+                    proc = _kerf_ran(
+                        kerf_bin,
+                        [
+                            "world",
+                            "track",
+                            str(vp),
+                            "--max-frames",
+                            str(max(3, min(240, len(frames)))),
+                            *(["--fov", _fmt_num(float(fov))] if fov is not None else []),
+                            f"--sample-at=@{times_p}",
+                            "--frame-size",
+                            f"{width}x{height}",
+                        ],
+                    )
+                    if proc.stdout.strip():
+                        camera_keys = [
+                            CameraKey(**{name: float(key[name]) for name in ("t", "x", "y", "z", "pan", "tilt", "roll", "fov")})
+                            for key in json.loads(proc.stdout)["sampled"]
+                        ]
+                    else:
+                        engine_said = "it printed nothing"
+                except KerfError as failed:
+                    engine_said = failed.message
+                except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError) as failed:
+                    engine_said = str(failed)
+                if camera_keys is not None and len(camera_keys) != len(frames):
+                    camera_keys = None
+                if camera_keys is None:
+                    # Said, not done quietly: a script should know it has no camera.
+                    warnings.warn(
+                        "the engine's camera tracker gave no camera for this video "
+                        f"({engine_said or 'its keys did not cover the sampled frames'}); the world "
+                        "is built as from a camera that stands still",
+                        stacklevel=2,
+                    )
+
+            # What moves and how far things are is the engine's to say (`kerf world observe`),
+            # from the motion layers of the frames where they can be found for them.
+            layer_labels = (
+                _layer_labels_of(vp, read.get("layers"), fps, tmp / "layers") if auto_segment_motion else None
+            )
+            masks, depths, depth_from = _observed_by_engine(
+                frame_paths,
+                (width, height),
+                camera_keys,
+                layer_labels,
+                find_movers=bool(auto_segment_motion),
+                estimate_depth=bool(estimate_depth),
+            )
         if depth_from == "flat_under_motion":
             warnings.warn(
                 "depth is not estimated for this video: its camera travels and something in it "
@@ -5092,6 +5008,8 @@ class MotionSegmentation:
     ref_frame: int
     mode: str
     label_paths: list[str] = field(default_factory=list)
+    frame_numbers: list[int] = field(default_factory=list)
+    """Each sampled frame's number in the video."""
 
     def mask(self, layer: int, frame: int) -> Any:
         """The pixels of sampled frame `frame` that are layer `layer`'s, as a boolean picture."""
@@ -5108,13 +5026,15 @@ def segment_video(
     work_width: int = 384,
     start_s: float | None = None,
     end_s: float | None = None,
+    frame_rate: float | None = None,
 ) -> MotionSegmentation:
     """Split a video into motion layers with `kerf world segment`.
 
     `max_frames` frames (3 to 24) are sampled evenly from `start_s` to `end_s`, the whole video
     by default, and read `work_width` pixels wide at most; up to `max_layers` layers are looked
     for, the background among them. The label maps are kept as `labels_0000.u8` and on in
-    `out_dir` when one is given, and their paths are then in `label_paths`.
+    `out_dir` when one is given, and their paths are then in `label_paths`. `frame_numbers` counts
+    the sampled frames at `frame_rate` frames a second, the video's own by default.
 
     Raises `FileNotFoundError` when the video or the `kerf` binary is missing and `RuntimeError`
     when the command fails. A thing of one color all over that moves less than its own length
@@ -5138,6 +5058,8 @@ def segment_video(
             cmd += ["--from", repr(float(start_s))]
         if end_s is not None:
             cmd += ["--to", repr(float(end_s))]
+        if frame_rate is not None:
+            cmd += ["--frame-rate", repr(float(frame_rate))]
         proc = _kerf_ran(binary, cmd)
         report = json.loads(proc.stdout)
         width, height = int(report["width"]), int(report["height"])
@@ -5152,112 +5074,37 @@ def segment_video(
         ref_frame=int(report["ref_frame"]),
         mode=str(report["mode"]),
         label_paths=[str(path) for path in report["label_paths"]] if out_dir is not None else [],
+        frame_numbers=[int(n) for n in report["frame_numbers"]],
     )
 
 
-def _even_frames(in_video: int, count: int) -> list[int]:
-    """`count` frames of a video of `in_video`, by number, from its first to its last and as
-    evenly between as whole frames allow: the frames `kerf world segment` reads for the same
-    count over the same span."""
-    if count <= 1 or in_video <= 1:
-        return [0]
-    last = in_video - 1
-    return [(last * k + (count - 1) // 2) // (count - 1) for k in range(count)]
-
-
-_MOST_LAYER_FRAMES = 24
-"""The most frames `kerf world segment` reads at once."""
-
-
-def _frames_to_read(in_video: int, count: int) -> list[int]:
-    """`count` frames of a video of `in_video`, by number, from its first to its last: taken
-    evenly from among the frames the motion layers are found on (`_even_frames` of up to
-    `_MOST_LAYER_FRAMES`), so that every frame read has its layers, found with the frames
-    between to go by."""
-    dense = _even_frames(in_video, min(_MOST_LAYER_FRAMES, in_video))
-    if count > len(dense):
-        # More than the layers are found on: these have none, and are spread as they are.
-        return _even_frames(in_video, min(count, in_video))
-    return [dense[at] for at in _even_frames(len(dense), count)]
-
-
-def _moving_masks_from_layers(video: Path, frames: Sequence[Any], fps: float, indices: Sequence[int], in_video: int) -> list[Any] | None:
-    """For frames number `indices` of `video` (`_frames_to_read`), which pixels of each are not
-    the background's, by `kerf world segment`: the layers it finds hold under a moving camera
-    too. None when it cannot be asked or its frames do not line up with these."""
-    dense = _even_frames(in_video, min(_MOST_LAYER_FRAMES, in_video))
-    if len(frames) != len(indices) or len(dense) < 3 or not set(indices) <= set(dense):
+def _layer_labels_of(video: Path, layers: dict[str, Any] | None, fps: float, folder: Path) -> dict[str, Any] | None:
+    """The label maps of the frames read of `video`, as `kerf world observe` takes them: found
+    by `kerf world segment` on the frames `kerf world frames` named for it (`layers`, numbered
+    at `fps`), which hold under a moving camera too, and kept in `folder`. None where no frames were named, it
+    cannot be asked, or its frames are not those."""
+    if layers is None:
         return None
     try:
-        found = segment_video(video, max_frames=len(dense), start_s=dense[0] / fps, end_s=dense[-1] / fps)
+        found = segment_video(
+            video,
+            max_frames=len(layers["frame_numbers"]),
+            start_s=float(layers["from_secs"]),
+            end_s=float(layers["to_secs"]),
+            out_dir=folder,
+            frame_rate=fps,
+        )
     except _contract.ContractMismatch:
         raise
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
         return None
-    if [round(t * fps) for t in found.frame_times_secs] != dense:
+    if found.frame_numbers != list(layers["frame_numbers"]) or len(found.label_paths) != len(found.frame_numbers):
         return None
-    at = [dense.index(index) for index in indices]
-    height, width = frames[0].shape[:2]
-    rows = np.arange(height) * found.labels.shape[1] // height
-    cols = np.arange(width) * found.labels.shape[2] // width
-    return [found.labels[index][rows][:, cols] != 0 for index in at]
-
-
-
-def _sample_track_report_at_times(
-    track_report: dict[str, Any],
-    times: Sequence[float],
-    *,
-    aspect: float,
-) -> list[CameraKey]:
-    """Interpolate a single- or multi-shot `CameraTrackResult` / MCP `trackCamera` report at `times`."""
-    payload: dict[str, Any] = track_report
-    for env_key in ("trackCamera", "track_camera"):
-        inner = track_report.get(env_key)
-        if isinstance(inner, dict):
-            payload = inner
-            break
-    shots = payload.get("shots")
-    if isinstance(shots, list) and len(shots) >= 2:
-        shot_spans: list[tuple[float, float, WorldCamera]] = []
-        for si, s in enumerate(shots):
-            if not isinstance(s, dict):
-                continue
-            cam_s = WorldCamera.from_track_camera(payload, shot_index=si, aspect=aspect)
-            ks = cam_s.keys
-            s_start = float(s.get("start_secs", s.get("startSecs", ks[0].t)))
-            s_end = float(s.get("end_secs", s.get("endSecs", ks[-1].t)))
-            shot_spans.append((s_start, s_end, cam_s))
-        if shot_spans:
-            out: list[CameraKey] = []
-            for t_s in times:
-                chosen = shot_spans[0][2]
-                best_dist = float("inf")
-                for s_start, s_end, cam_s in shot_spans:
-                    if s_start - 1e-6 <= t_s <= s_end + 1e-6:
-                        chosen = cam_s
-                        best_dist = 0.0
-                        break
-                    dist = (s_start - t_s) if t_s < s_start else (t_s - s_end)
-                    if dist < best_dist:
-                        best_dist = dist
-                        chosen = cam_s
-                ck = chosen.at(t_s)
-                out.append(CameraKey(
-                    t=float(t_s), x=ck.x, y=ck.y, z=ck.z,
-                    pan=ck.pan, tilt=ck.tilt, roll=ck.roll, fov=ck.fov,
-                ))
-            return out
-
-    cam = WorldCamera.from_track_camera(track_report, shot_index=0, aspect=aspect)
-    out = []
-    for t_s in times:
-        ck = cam.at(t_s)
-        out.append(CameraKey(
-            t=float(t_s), x=ck.x, y=ck.y, z=ck.z,
-            pan=ck.pan, tilt=ck.tilt, roll=ck.roll, fov=ck.fov,
-        ))
-    return out
+    return {
+        "width": int(found.labels.shape[2]),
+        "height": int(found.labels.shape[1]),
+        "paths": [found.label_paths[at] for at in layers["at"]],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -5275,25 +5122,26 @@ def _linear_rgb_to_hex(rgb: Sequence[float]) -> str:
 
 
 def _observed_by_engine(
-    frames: Sequence[Any],
+    frame_paths: Sequence[str],
+    size: tuple[int, int],
     camera_keys: Sequence[CameraKey] | None,
-    layer_masks: Sequence[Any] | None,
+    layer_labels: dict[str, Any] | None,
     *,
     find_movers: bool,
     estimate_depth: bool,
 ) -> tuple[list[Any] | None, list[Any] | None, str]:
-    """What `kerf world observe` says of a video's frames: what moves in each (or None), each
-    one's depth ahead of its camera in frame heights (or None), and where the depths are from
-    (`none`, `measured`, `guessed`, or `flat_under_motion` where none can be given)."""
-    if not (find_movers or estimate_depth) and layer_masks is None:
+    """What `kerf world observe` says of a video's frames, each a file of raw RGB `size` large:
+    what moves in each (or None), each one's depth ahead of its camera in frame heights (or
+    None), and where the depths are from (`none`, `measured`, `guessed`, or `flat_under_motion`
+    where none can be given). `layer_labels` is their motion layers' label maps, at a size of
+    their own, where those were found."""
+    if not (find_movers or estimate_depth) and layer_labels is None:
         return None, None, "none"
-    height, width = frames[0].shape[:2]
+    width, height = size
     with tempfile.TemporaryDirectory(prefix="kerf_world_observe_") as td:
         tmp = Path(td)
         seen: list[dict[str, Any]] = []
-        for fi, frame in enumerate(frames):
-            rgb_p = tmp / f"frame_{fi}.rgb"
-            rgb_p.write_bytes(np.ascontiguousarray(frame, dtype=np.uint8).tobytes())
+        for fi, rgb_p in enumerate(frame_paths):
             one: dict[str, Any] = {"rgb_path": str(rgb_p)}
             if camera_keys is not None:
                 one["camera"] = camera_keys[fi].to_rust_dict()
@@ -5306,12 +5154,8 @@ def _observed_by_engine(
             "estimate_depth": estimate_depth,
             "out_dir": str(tmp / "out"),
         }
-        if layer_masks is not None:
-            spec["layer_mask_paths"] = []
-            for fi, mask in enumerate(layer_masks):
-                mask_p = tmp / f"layers_{fi}.u8"
-                mask_p.write_bytes(np.ascontiguousarray(mask, dtype=np.uint8).tobytes())
-                spec["layer_mask_paths"].append(str(mask_p))
+        if layer_labels is not None:
+            spec["layer_labels"] = layer_labels
         spec_p = tmp / "observe.json"
         spec_p.write_text(json.dumps(spec), encoding="utf-8")
         said = json.loads(_kerf_ran(_find_kerf_bin(), ["world", "observe", str(spec_p)]).stdout)

@@ -60,6 +60,11 @@ pub struct WorldObserveSpec {
     /// (`kerf world segment`): `width * height` bytes a frame, 0 for the background.
     #[serde(default)]
     pub layer_mask_paths: Option<Vec<PathBuf>>,
+    /// The same as the label maps `kerf world segment` wrote, at the size it wrote them:
+    /// what is not label 0 is not the background, and each is read at the frames' size here.
+    /// Instead of `layer_mask_paths`.
+    #[serde(default)]
+    pub layer_labels: Option<LayerLabels>,
     /// Whether to look for what moves.
     #[serde(default)]
     pub find_movers: bool,
@@ -68,6 +73,26 @@ pub struct WorldObserveSpec {
     pub estimate_depth: bool,
     /// The folder the masks and depths are written into.
     pub out_dir: PathBuf,
+}
+
+/// A label map for each frame, at a size of their own.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LayerLabels {
+    pub width: u32,
+    pub height: u32,
+    /// `width * height` bytes a frame, a layer's index a pixel.
+    pub paths: Vec<PathBuf>,
+}
+
+/// Which pixels of a frame `(w, h)` are not the background's by a label map `(lw, lh)`: each
+/// pixel reads the label at its own share of the way across and down.
+fn not_background(labels: &[u8], (lw, lh): (usize, usize), (w, h): (usize, usize)) -> Vec<bool> {
+    let mut mask = Vec::with_capacity(w * h);
+    for y in 0..h {
+        let row = &labels[(y * lh / h) * lw..][..lw];
+        mask.extend((0..w).map(|x| row[x * lw / w] != 0));
+    }
+    mask
 }
 
 /// Where a world's depths came from.
@@ -789,15 +814,26 @@ pub fn run_world_observe_spec(
     let cams: Option<Vec<Camera>> = keys
         .as_ref()
         .map(|keys| keys.iter().map(|k| k.to_kerf_camera(aspect)).collect());
-    let layers: Option<Vec<Vec<bool>>> = match &spec.layer_mask_paths {
-        None => None,
-        Some(paths) if paths.len() != count => {
+    let layers: Option<Vec<Vec<bool>>> = match (&spec.layer_mask_paths, &spec.layer_labels) {
+        (None, None) => None,
+        (Some(_), Some(_)) => {
+            return Err(EngineError::msg(
+                "the layers are given as masks or as label maps, not as both",
+            ));
+        }
+        (Some(paths), None) if paths.len() != count => {
             return Err(EngineError::msg(format!(
                 "{} layer masks for {count} frames",
                 paths.len()
             )));
         }
-        Some(paths) => Some(
+        (None, Some(labels)) if labels.paths.len() != count => {
+            return Err(EngineError::msg(format!(
+                "{} label maps for {count} frames",
+                labels.paths.len()
+            )));
+        }
+        (Some(paths), None) => Some(
             paths
                 .iter()
                 .map(|p| {
@@ -808,6 +844,24 @@ pub fn run_world_observe_spec(
                 })
                 .collect::<Result<_>>()?,
         ),
+        (None, Some(labels)) => {
+            let size = (labels.width as usize, labels.height as usize);
+            let cells = size
+                .0
+                .checked_mul(size.1)
+                .filter(|cells| *cells > 0)
+                .ok_or_else(|| EngineError::msg("a label map has no pixels, or too many"))?;
+            Some(
+                labels
+                    .paths
+                    .iter()
+                    .map(|p| {
+                        let map = read_exact(&from(p), cells, "label map")?;
+                        Ok(not_background(&map, size, (w, h)))
+                    })
+                    .collect::<Result<_>>()?,
+            )
+        }
     };
 
     // A camera that travels shows near things sliding past far ones, which is no motion of

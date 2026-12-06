@@ -1017,10 +1017,11 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
             "index",
             "world-build",
             "world-observe",
-            "picture"
+            "picture",
+            "world-frames"
         ])
     );
-    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\")".to_owned());
+    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\")".to_owned());
 }
 
 #[test]
@@ -3218,6 +3219,52 @@ fn kerf_world_observe_finds_what_moves_and_guesses_it_nearer() {
         );
     }
 
+    // Given the frames' motion layers as label maps half their size, what moves is what the
+    // labels say is not the background, each pixel reading the label at its own place.
+    let (lw, lh) = (w / 2, h / 2);
+    let label_at = |frame: usize, x: usize, y: usize| -> u8 {
+        if !on(frame, x * 2, y * 2) {
+            0
+        } else if x.is_multiple_of(2) {
+            255
+        } else {
+            1
+        }
+    };
+    let mut label_paths = Vec::new();
+    for frame in 0..5 {
+        let labels: Vec<u8> = (0..lw * lh)
+            .map(|p| label_at(frame, p % lw, p / lw))
+            .collect();
+        std::fs::write(dir.path().join(format!("labels{frame}.u8")), labels).unwrap();
+        label_paths.push(format!("labels{frame}.u8"));
+    }
+    let mut labelled = spec.clone();
+    labelled["estimate_depth"] = false.into();
+    labelled["layer_labels"] =
+        serde_json::json!({ "width": lw, "height": lh, "paths": label_paths });
+    std::fs::write(&spec_path, labelled.to_string()).unwrap();
+    let (stdout, stderr, ok) = kerf_direct(&["world", "observe", spec_path.to_str().unwrap()]);
+    assert!(
+        ok,
+        "kerf world observe failed: stdout={stdout} stderr={stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    for frame in 0..5 {
+        let mask = std::fs::read(report["mask_paths"][frame].as_str().unwrap()).unwrap();
+        let wrong = (0..w * h)
+            .filter(|p| (mask[*p] != 0) != (label_at(frame, (p % w) / 2, (p / w) / 2) != 0))
+            .count();
+        assert_eq!(wrong, 0, "frame {frame}: the mask is the labels' own");
+    }
+    labelled["layer_labels"]["paths"] = serde_json::json!(["labels0.u8"]);
+    std::fs::write(&spec_path, labelled.to_string()).unwrap();
+    let (_, stderr, ok) = kerf_direct(&["world", "observe", spec_path.to_str().unwrap()]);
+    assert!(
+        !ok && stderr.contains("1 label maps for 5 frames"),
+        "{stderr}"
+    );
+
     // Asked for nothing, it says nothing moves and gives no depth.
     let mut idle = spec.clone();
     idle["find_movers"] = false.into();
@@ -3682,6 +3729,137 @@ fn kerf_world_track_help_and_smoke() {
             assert!(key[field].is_number(), "{field}: key={key}");
         }
     }
+    assert!(res.get("sampled").is_none(), "res={res}");
+
+    // The frames a world is made from, as `kerf world frames` reads them: from the video's
+    // first to its last, each a file of raw RGB, at the times the video shows them.
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "--dir",
+        dir.path().to_str().unwrap(),
+        "world",
+        "frames",
+        "pan.mp4",
+        "--max-frames",
+        "5",
+        "--out-dir",
+        "read",
+    ]);
+    assert!(
+        ok,
+        "kerf world frames failed: stdout={stdout} stderr={stderr}"
+    );
+    let read: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(
+        (read["width"].as_u64(), read["height"].as_u64()),
+        (Some(240), Some(136))
+    );
+    assert_eq!(
+        (read["fps"].as_f64(), read["frames_in_video"].as_u64()),
+        (Some(24.0), Some(12))
+    );
+    let numbers: Vec<u64> = read["frame_numbers"]
+        .as_array()
+        .expect("frame numbers")
+        .iter()
+        .map(|n| n.as_u64().unwrap())
+        .collect();
+    assert_eq!(
+        (numbers.len(), numbers[0], numbers[4]),
+        (5, 0, 11),
+        "{read}"
+    );
+    assert!(numbers.windows(2).all(|pair| pair[0] < pair[1]), "{read}");
+    let times: Vec<f64> = read["times_secs"]
+        .as_array()
+        .expect("times")
+        .iter()
+        .map(|t| t.as_f64().unwrap())
+        .collect();
+    for (time, number) in times.iter().zip(&numbers) {
+        assert!((time - *number as f64 / 24.0).abs() < 1e-3, "{read}");
+    }
+    assert_eq!(read["on_the_beat"], true);
+    assert!((read["duration_secs"].as_f64().unwrap() - 11.0 / 24.0).abs() < 1e-3);
+    let paths = read["frame_paths"].as_array().expect("frame paths");
+    assert_eq!(paths.len(), 5);
+    let frames: Vec<Vec<u8>> = paths
+        .iter()
+        .map(|path| std::fs::read(path.as_str().unwrap()).unwrap())
+        .collect();
+    assert!(frames.iter().all(|frame| frame.len() == 240 * 136 * 3));
+    // The camera pans: the last frame is not the first.
+    assert_ne!(frames[0], frames[4]);
+    // Every frame read is one of those the motion layers are to be found on.
+    let layers = &read["layers"];
+    let among = layers["frame_numbers"].as_array().expect("layer frames");
+    for (number, at) in numbers.iter().zip(layers["at"].as_array().expect("at")) {
+        assert_eq!(among[at.as_u64().unwrap() as usize].as_u64(), Some(*number));
+    }
+
+    // Asked for the camera at the frames' times, the track says it at each: its own key at
+    // a key's time, and between two keys a camera between theirs.
+    let asked: Vec<String> = times.iter().map(|t| format!("{t:?}")).collect();
+    let times_file = dir.path().join("times.txt");
+    std::fs::write(&times_file, format!("{},0.1\n", asked.join(","))).unwrap();
+    let (stdout, stderr, ok) = kerf_direct(&[
+        "--dir",
+        dir.path().to_str().unwrap(),
+        "world",
+        "track",
+        "pan.mp4",
+        "--no-split-cuts",
+        "--max-frames",
+        "8",
+        "--fov",
+        "40",
+        &format!("--sample-at=@{}", times_file.display()),
+        "--frame-size",
+        "240x136",
+    ]);
+    assert!(
+        ok,
+        "kerf world track --sample-at failed: stdout={stdout} stderr={stderr}"
+    );
+    let res: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let keys = res["shots"][0]["keyframes"].as_array().expect("keyframes");
+    let sampled = res["sampled"].as_array().expect("sampled");
+    assert_eq!(sampled.len(), 6, "res={res}");
+    for (key, time) in sampled.iter().zip(&times) {
+        assert_eq!(key["t"].as_f64(), Some(*time));
+    }
+    for field in ["x", "y", "z", "pan", "tilt", "roll", "fov"] {
+        assert_eq!(sampled[0][field], keys[0][field], "{field}: res={res}");
+        // The last frame's time is said to a millionth of a second, a hair before its key's.
+        let (last, key) = (&sampled[4][field], &keys[keys.len() - 1][field]);
+        assert!(
+            (last.as_f64().unwrap() - key.as_f64().unwrap()).abs() < 1e-3,
+            "{field}: res={res}"
+        );
+    }
+    let around: Vec<f64> = keys
+        .windows(2)
+        .find(|pair| {
+            pair[0]["at_secs"].as_f64() <= Some(0.1) && Some(0.1) <= pair[1]["at_secs"].as_f64()
+        })
+        .expect("keys around a tenth of a second")
+        .iter()
+        .map(|key| key["pan"].as_f64().unwrap())
+        .collect();
+    let pan = sampled[5]["pan"].as_f64().unwrap();
+    assert!(
+        around[0].min(around[1]) - 1e-9 <= pan && pan <= around[0].max(around[1]) + 1e-9,
+        "res={res}"
+    );
+
+    let (_, stderr, ok) = kerf_direct(&[
+        "--dir",
+        dir.path().to_str().unwrap(),
+        "world",
+        "track",
+        "pan.mp4",
+        "--sample-at=0,1",
+    ]);
+    assert!(!ok && stderr.contains("--frame-size"), "{stderr}");
 }
 
 #[test]
@@ -3808,6 +3986,16 @@ fn kerf_world_segment_help_and_smoke() {
         .map(|time| time.as_f64().unwrap())
         .collect();
     assert_eq!(times.len(), 12, "res={res}");
+    // Numbered at the video's own rate where none is asked for.
+    let numbers: Vec<i64> = times
+        .iter()
+        .map(|time| (time * 24.0).round() as i64)
+        .collect();
+    assert_eq!(
+        res["frame_numbers"],
+        serde_json::json!(numbers),
+        "res={res}"
+    );
     let layers = res["layers"].as_array().expect("layers");
     let kinds: Vec<(u64, &str)> = layers
         .iter()
@@ -3941,6 +4129,8 @@ fn kerf_world_segment_help_and_smoke() {
         "1",
         "--work-width",
         "256",
+        "--frame-rate",
+        "12",
     ]);
     assert!(
         ok,
@@ -3951,6 +4141,12 @@ fn kerf_world_segment_help_and_smoke() {
         (res["width"].as_u64(), res["height"].as_u64()),
         (Some(256), Some(144)),
         "res={res}"
+    );
+    // Each sampled frame by its number as well as by its time, at the rate asked for: half
+    // the video's 24 frames a second here.
+    assert_eq!(
+        res["frame_numbers"],
+        serde_json::json!([3, 4, 5, 6, 7, 8, 9])
     );
     assert_eq!(
         res["frame_times_secs"],
