@@ -2839,6 +2839,7 @@ fn kerf_world_cage_puts_an_object_and_its_handles_in_its_files_frame() {
 /// keyframed slide come out as one `.glb` that holds them as they were described.
 #[test]
 fn kerf_scene_builds_the_glb_a_script_described() {
+    const EXTRAS: &str = r#"{"a":2,"big":123456789012345678901234567890}"#;
     let dir = tempfile::tempdir().unwrap();
     let bytes_of =
         |values: &[f64]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
@@ -2860,7 +2861,8 @@ fn kerf_scene_builds_the_glb_a_script_described() {
     crate_node["parent"] = 0.into();
     let spec = serde_json::json!({
         "op": "build", "name": "yard", "out": "yard.glb",
-        "asset_extras": { "b": 1, "a": 2 },
+        // Extras are JSON text, which goes in the file to the letter.
+        "asset_extras": EXTRAS,
         "ops": [
             { "op": "group", "node": node("g", [1.0, 2.0, 3.0]) },
             { "op": "shape", "shape": { "kind": "box", "size": [2.0, 1.0, 4.0], "uv_scale": [1.0, 1.0] },
@@ -2891,10 +2893,8 @@ fn kerf_scene_builds_the_glb_a_script_described() {
     assert_eq!(&glb[16..20], b"JSON");
     let gltf: serde_json::Value = serde_json::from_slice(&glb[20..20 + word(12)]).unwrap();
     let bin = &glb[20 + word(12) + 8..];
-    assert_eq!(
-        gltf["asset"]["extras"],
-        serde_json::json!({ "a": 2, "b": 1 })
-    );
+    let json = std::str::from_utf8(&glb[20..20 + word(12)]).unwrap();
+    assert!(json.contains(&format!("\"extras\":{EXTRAS}")), "{json}");
     let floats = |accessor: &serde_json::Value| -> Vec<f32> {
         let a = &gltf["accessors"][accessor.as_u64().unwrap() as usize];
         let view = &gltf["bufferViews"][a["bufferView"].as_u64().unwrap() as usize];
@@ -2986,6 +2986,24 @@ fn kerf_scene_builds_the_glb_a_script_described() {
     let (_, stderr, ok) = kerf_direct(&["scene", spec_path.to_str().unwrap()]);
     assert!(!ok && stderr.contains("3 vertices"), "{stderr}");
     assert!(!dir.path().join("yard.glb").exists());
+
+    // So is a shape cut finer than any file could hold, before anything is laid out for it.
+    let mut fine = spec.clone();
+    fine["ops"] = serde_json::json!([{
+        "op": "shape", "node": {}, "material": material(serde_json::json!({ "hex": [0, 0, 0, 255] })),
+        "shape": { "kind": "sphere", "radius": 1.0, "rings": 100_000, "segments": 100_000 },
+    }]);
+    std::fs::write(&spec_path, fine.to_string()).unwrap();
+    let (_, stderr, ok) = kerf_direct(&["scene", spec_path.to_str().unwrap()]);
+    assert!(!ok && stderr.contains("100000 by 100000"), "{stderr}");
+
+    // And a texture that is not a PNG.
+    std::fs::write(dir.path().join("t.png"), b"not a png").unwrap();
+    fine["ops"] = serde_json::json!([{ "op": "texture", "path": "t.png" }]);
+    std::fs::write(&spec_path, fine.to_string()).unwrap();
+    let (_, stderr, ok) = kerf_direct(&["scene", spec_path.to_str().unwrap()]);
+    assert!(!ok && stderr.contains("not a PNG"), "{stderr}");
+    assert!(!dir.path().join("yard.glb").exists());
 }
 
 /// `kerf scene`, asked for a texture: a checkerboard of the two colours is written as a PNG
@@ -3047,9 +3065,17 @@ fn kerf_scene_makes_a_texture_from_its_numbers() {
         "a": a, "b": b, "cells": 2,
     });
     std::fs::write(&spec_path, none.to_string()).unwrap();
-    let (_, _, ok) = kerf_direct(&["scene", spec_path.to_str().unwrap()]);
-    assert!(!ok);
+    let (_, stderr, ok) = kerf_direct(&["scene", spec_path.to_str().unwrap()]);
+    assert!(!ok && stderr.contains("0 by 4"), "{stderr}");
     assert!(!dir.path().join("n.png").exists());
+
+    // So is one of more cells than it could have pixels to show them with.
+    let mut many = none.clone();
+    many["width"] = 8.into();
+    many["cells"] = i64::MAX.into();
+    std::fs::write(&spec_path, many.to_string()).unwrap();
+    let (_, stderr, ok) = kerf_direct(&["scene", spec_path.to_str().unwrap()]);
+    assert!(!ok && stderr.contains("cells"), "{stderr}");
 }
 
 /// `kerf world build`: a disc that slides right over a flat background, with no depth

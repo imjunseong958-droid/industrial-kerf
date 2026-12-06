@@ -213,14 +213,12 @@ pub struct SceneReport {
     pub meshes: usize,
 }
 
-/// Extras as they go in the file: the JSON object a spec gives as text, kept to the letter.
+/// Extras as they go in the file: the JSON a spec gives as text, kept to the letter.
 /// The one who writes the spec chooses its notation, down to the digits of a number, which
 /// reading it here and writing it again would not keep.
 fn extras_of(text: &str) -> Result<Json> {
-    let is_object = text.trim_start().starts_with('{')
-        && serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok();
-    if !is_object {
-        return refuse(format!("extras are not a JSON object: {text}"));
+    if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() {
+        return refuse(format!("extras are not JSON: {text}"));
     }
     Ok(Json::Raw(text.trim().to_owned()))
 }
@@ -341,7 +339,7 @@ impl Bin {
 }
 
 fn srgb_to_linear(c: f64) -> f64 {
-    let c = c.clamp(0.0, 1.0);
+    let c = c.clamp(0.0, 1.0) + 0.0;
     if c <= 0.04045 {
         c / 12.92
     } else {
@@ -359,7 +357,7 @@ impl Colour {
                     srgb_to_linear(r),
                     srgb_to_linear(g),
                     srgb_to_linear(b),
-                    a.clamp(0.0, 1.0),
+                    a.clamp(0.0, 1.0) + 0.0,
                 ])
             }
             Self::Numbers(values) => {
@@ -379,7 +377,7 @@ impl Colour {
                     srgb_to_linear(rgb[0]),
                     srgb_to_linear(rgb[1]),
                     srgb_to_linear(rgb[2]),
-                    a.clamp(0.0, 1.0),
+                    a.clamp(0.0, 1.0) + 0.0,
                 ])
             }
         }
@@ -400,7 +398,8 @@ fn rounded(value: f64, places: usize) -> String {
 }
 
 fn clamped(value: f64, least: f64, most: f64) -> f64 {
-    value.min(most).max(least)
+    // Nought comes out as plain nought, whichever sign it went in with.
+    value.min(most).max(least) + 0.0
 }
 
 /// Unit quaternion `(x, y, z, w)` of a turn about `x`, then `y`, then `z`, in degrees.
@@ -680,6 +679,9 @@ impl Scene {
         skin: Option<(&[u8], &[f64])>,
         material: usize,
     ) -> Result<usize> {
+        if arrays.positions.is_empty() || arrays.indices.is_empty() {
+            return refuse("a mesh has no triangles");
+        }
         let flat: Vec<f64> = arrays.positions.iter().flatten().copied().collect();
         let normals = match &arrays.normals {
             Some(given) => given.clone(),
@@ -770,6 +772,11 @@ impl Scene {
             let mut m = [0.0f32; 16];
             (m[0], m[5], m[10], m[15]) = (1.0, 1.0, 1.0, 1.0);
             (m[12], m[13], m[14]) = (-anchor[0] as f32, -anchor[1] as f32, -anchor[2] as f32);
+            if m[12..15].iter().any(|v| !v.is_finite()) {
+                return refuse(format!(
+                    "joint {k} is anchored further off than a file can say"
+                ));
+            }
             matrices.extend(m.iter().flat_map(|v| v.to_le_bytes()));
         }
         let matrices = inverse_bind.unwrap_or(matrices);
@@ -1079,7 +1086,7 @@ impl Scene {
         Ok(())
     }
 
-    fn into_glb(self, name: &str, asset_extras: Option<&str>) -> Vec<u8> {
+    fn into_glb(self, name: &str, asset_extras: Option<Json>) -> Vec<u8> {
         let mut scene = Json::Object(vec![("name".to_owned(), Json::text(name))]);
         if !self.roots.is_empty() {
             scene.set("nodes", Json::ints(&self.roots));
@@ -1092,7 +1099,7 @@ impl Scene {
             ),
         ]);
         if let Some(extras) = asset_extras {
-            asset.set("extras", Json::Raw(extras.to_owned()));
+            asset.set("extras", extras);
         }
         let mut gltf = Json::Object(vec![
             ("asset".to_owned(), asset),
@@ -1173,7 +1180,10 @@ pub fn scene_glb(spec: &SceneSpec, base_dir: &Path) -> Result<Vec<u8>> {
     for op in &spec.ops {
         scene.apply(op, base_dir)?;
     }
-    Ok(scene.into_glb(&spec.name, spec.asset_extras.as_deref()))
+    Ok(scene.into_glb(
+        &spec.name,
+        spec.asset_extras.as_deref().map(extras_of).transpose()?,
+    ))
 }
 
 /// Run a [`SceneSpec`] whose paths are from `base_dir`, and write its file.
@@ -1183,7 +1193,10 @@ pub fn run_scene_spec(spec: &SceneSpec, base_dir: &Path) -> Result<SceneReport> 
         scene.apply(op, base_dir)?;
     }
     let (nodes, meshes) = (scene.nodes.len(), scene.meshes.len());
-    let glb = scene.into_glb(&spec.name, spec.asset_extras.as_deref());
+    let glb = scene.into_glb(
+        &spec.name,
+        spec.asset_extras.as_deref().map(extras_of).transpose()?,
+    );
     let out = base_dir.join(&spec.out);
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent)

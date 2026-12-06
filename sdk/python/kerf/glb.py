@@ -26,6 +26,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import struct
 import tempfile
 from dataclasses import dataclass, field, replace
@@ -85,6 +86,12 @@ def _canonical_extras(value, where: str):
     if hasattr(value, "tolist"):  # NumPy scalar or array
         return _canonical_extras(value.tolist(), where)
     raise TypeError(f"{where}: extras value {value!r} is not JSON")
+
+
+def _extras_text(value, where: str) -> str:
+    """Extras as the engine is given them: the JSON text that goes in the file as it is, so a
+    number keeps the digits Python writes for it and an integer of any size stays one."""
+    return json.dumps(_canonical_extras(value, where), separators=(",", ":"))
 
 
 def _colour_spec(color: str | Sequence[float]) -> dict:
@@ -166,6 +173,8 @@ def tex_image(source: bytes | str | Path | object) -> bytes:
 
 def _texture_by_engine(kind: str, w: int, h: int, **made_with) -> bytes:
     """The PNG of a texture the engine makes (`kerf scene`, op `texture`)."""
+    if int(w) < 1 or int(h) < 1:
+        raise ValueError(f"a texture is at least one pixel a side, got {w} by {h}")
     with tempfile.TemporaryDirectory(prefix="kerf_tex_") as tmp_s:
         tmp = Path(tmp_s)
         spec = {"op": "texture", "kind": kind, "width": int(w), "height": int(h), "out": "out.png", **made_with}
@@ -197,6 +206,8 @@ def tex_concrete(
     seed: int = 0,
 ) -> bytes:
     """Procedural concrete / asphalt / stone texture with multi-scale grain and optional joints."""
+    if float(speck) < 0.0:
+        raise ValueError(f"speck is not negative, got {speck}")
     return _texture_by_engine(
         "concrete", w, h, base=_parse_rgb_u8(base), speck=float(speck), tiles=int(tiles), seed=_seed(seed)
     )
@@ -254,8 +265,11 @@ def tex_gradient(
     return _texture_by_engine("gradient", w, h, **made_with)
 
 
-def _seed(seed: int) -> int:
-    """A seed as the engine takes one: a whole number of 64 bits, not negative."""
+def _seed(seed: int | None) -> int:
+    """A seed as the engine takes one: a whole number of 64 bits, not negative. With none
+    given, one drawn afresh: a different texture each time."""
+    if seed is None:
+        return int.from_bytes(os.urandom(8), "little")
     seed = int(seed)
     if seed < 0:
         raise ValueError(f"a seed is not negative, got {seed}")
@@ -424,6 +438,8 @@ class Scene3D:
         return f"f{len(self._files) - 1}.bin"
 
     def _register_texture(self, png_bytes: bytes) -> int:
+        if png_bytes[:8] != b"\x89PNG\r\n\x1a\n":
+            raise ValueError("a texture is the bytes of a PNG (`tex_image` makes one of another picture)")
         digest = hashlib.sha256(png_bytes).digest()
         if digest in self._texture_of:
             return self._texture_of[digest]
@@ -451,7 +467,7 @@ class Scene3D:
             {
                 "op": "node_extras",
                 "node": node_idx,
-                "extras": None if extras is None else _canonical_extras(extras, "node extras"),
+                "extras": None if extras is None else _extras_text(extras, "node extras"),
             }
         )
 
@@ -470,11 +486,13 @@ class Scene3D:
         if mat.alpha is not None:
             spec["alpha"] = float(mat.alpha)
         if mat.alpha_mode:
+            if str(mat.alpha_mode).upper() not in ("OPAQUE", "MASK", "BLEND"):
+                raise ValueError(f"alpha_mode is OPAQUE, MASK or BLEND, got {mat.alpha_mode!r}")
             spec["alpha_mode"] = str(mat.alpha_mode)
         if mat.alpha_cutoff is not None:
             spec["alpha_cutoff"] = float(mat.alpha_cutoff)
         if mat.extras is not None:
-            spec["extras"] = _canonical_extras(mat.extras, "Material.extras")
+            spec["extras"] = _extras_text(mat.extras, "Material.extras")
         if mat.texture is not None:
             spec["texture"] = self._register_texture(mat.texture)
         return spec
@@ -489,9 +507,9 @@ class Scene3D:
     ) -> dict:
         spec: dict = {"pos": _vec3(pos), "rot": _vec3(rot), "scale": list(_coerce_scale(scale))}
         if name:
-            spec["name"] = name
+            spec["name"] = str(name)
         if extras is not None:
-            spec["extras"] = _canonical_extras(extras, "node extras")
+            spec["extras"] = _extras_text(extras, "node extras")
         if self._parent_stack:
             spec["parent"] = self._parent_stack[-1]
         return spec
@@ -695,7 +713,7 @@ class Scene3D:
             op["joint_names"] = names
         if joint_extras is not None:
             op["joint_extras"] = [
-                None if e is None else _canonical_extras(e, "node extras") for e in joint_extras
+                None if e is None else _extras_text(e, "node extras") for e in joint_extras
             ]
         op["node"] = self._node_spec(name, extras=extras)
         self._ops.append(op)
@@ -1043,8 +1061,14 @@ class Scene3D:
         """
         spec: dict = {"op": "build", "name": str(self.name), "ops": self._ops, "out": "scene.glb"}
         if self.asset_extras is not None:
-            spec["asset_extras"] = _canonical_extras(self.asset_extras, "asset extras")
-        text = json.dumps(spec, allow_nan=False)
+            spec["asset_extras"] = _extras_text(self.asset_extras, "asset extras")
+        try:
+            text = json.dumps(spec, allow_nan=False)
+        except ValueError as not_finite:
+            raise ValueError(
+                "the scene holds a number that is not finite (a NaN or an infinity in a "
+                "position, a rotation, a scale, a colour, a material or an animation)"
+            ) from not_finite
         with tempfile.TemporaryDirectory(prefix="kerf_scene_") as tmp_s:
             tmp = Path(tmp_s)
             for at, data in enumerate(self._files):
