@@ -1026,10 +1026,11 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
             "view-written",
             "edit-view",
             "scene-png",
-            "view-lines"
+            "view-lines",
+            "view-between"
         ])
     );
-    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\", \"world-cage\", \"scene\", \"worker\", \"view-written\", \"edit-view\", \"scene-png\", \"view-lines\")".to_owned());
+    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\", \"world-cage\", \"scene\", \"worker\", \"view-written\", \"edit-view\", \"scene-png\", \"view-lines\", \"view-between\")".to_owned());
 }
 
 #[test]
@@ -1085,6 +1086,34 @@ fn direct_check_and_catalog_work_without_kerfd() {
             .iter()
             .any(|p| p["name"] == "scale"),
         "expected scale property in catalog"
+    );
+}
+
+/// A clip's keyed numbers are told on each other's frames too: where one has no key of its
+/// own and another has, the view says what its curve comes to there, a held key its own
+/// value and a straight one the way between.
+#[test]
+fn a_keyed_number_is_told_on_the_frames_of_its_clips_other_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let document = "kerf 1\nproject name=\"keys\"\n\n\
+sequence s1 rate=30 size=320x180\n  track V1 video\n    \
+clip c1 gen=solid@1 at=0f dur=90f\n      \
+set x={0f:1:hold 60f:3} y={0f:0 30f:0.5 60f:0} opacity={0f:0 60f:1}\n";
+    let (stdout, stderr, ok) = kerf_direct_reading(
+        document,
+        &[
+            "check",
+            "-",
+            "--view",
+            "--dir",
+            dir.path().to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "stderr={stderr} stdout={stdout}");
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(
+        report["view"]["sequences"][0]["tracks"][0]["clips"][0]["between"],
+        serde_json::json!({"x": [[30, 1.0]], "opacity": [[30, 0.5]]})
     );
 }
 
@@ -1155,6 +1184,8 @@ set color=#00ff00\n";
         serde_json::json!({"opacity": "{0f:0 706305600fl:1:ease}"})
     );
     assert!(clips[1].get("written").is_none(), "{}", clips[1]);
+    // The opacity has the only keys of its clip, so nothing is between them.
+    assert!(clips[0].get("between").is_none(), "{}", clips[0]);
     // And each line's words as the lexer takes them, a `{…}` group saying nothing, for what
     // the view leaves unsaid of a line.
     let lines = view["lines"].as_array().unwrap();

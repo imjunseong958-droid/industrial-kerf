@@ -4563,13 +4563,25 @@ def _text_num(value: float) -> float:
     return float(_fmt_num(float(value)))
 
 
+class _Keys(dict):
+    """A parameter's keys as `{seconds: value}`, with what the engine says the parameter
+    comes to on the frames where another parameter of its clip has a key and it has none
+    (`between`, by frame): its curve's own value there, which a straight line between two
+    keys that ease or hold is not."""
+
+    between: dict[int, float]
+
+
 def _kf_at_frame(val: Any, frame: int, fps: float, default: float) -> float:
     """A parameter's number on `frame`: a key's own number when one sits on that frame, else
-    the value between keys."""
+    the value between keys, the engine's where it gave one."""
     if isinstance(val, dict):
         for kt, kv in val.items():
             if max(0, _frame_of(float(kt), fps)) == frame:
                 return _eval_kf_float(kv, 0.0, default)
+        between = getattr(val, "between", None)
+        if between and frame in between:
+            return between[frame]
     return _eval_kf_float(val, frame / fps, default)
 
 
@@ -4894,7 +4906,9 @@ def _clips_of_view(
                         props[name] = _KeyedText(written)
                 else:
                     # Whole frames of the sequence, which is what the world keys on.
-                    props[name] = {key["frame"] / rate: key["value"] for key in value}
+                    keys = _Keys({key["frame"] / rate: key["value"] for key in value})
+                    keys.between = {int(frame): float(said) for frame, said in (clip.get("between") or {}).get(name, [])}
+                    props[name] = keys
             parent = clip.get("parent")
             if parent is not None:
                 props["parent"] = parent

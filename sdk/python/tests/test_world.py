@@ -1978,6 +1978,18 @@ class WithKerf(WorldCase):
             w.sync_from_project(script)
         self.assertEqual([k.x for k in w.camera.keys], [0.0, 3.0])
 
+    def test_a_key_between_two_of_another_number_is_what_the_engines_curve_comes_to(self):
+        """A camera keyed on x at frames 0 and 24 and on y at 0, 12 and 24 has a key at frame
+        12, and its x there is what the curve from the first key comes to: held, the first
+        key's own value, where a straight line would be half way."""
+        self.need_kerf()
+        w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp / "w")
+        w.camera = WorldCamera([CameraKey(t=0.0, x=0.0, y=0.0, z=-2.0)], aspect=w.aspect)
+        script = self.tmp / "edit.kerf"
+        script.write_text("use main\nset cam x={0f:1:hold 24f:3} y={0f:0 12f:0.5 24f:0}\n", encoding="utf-8")
+        w.sync_from_project(script)
+        self.assertEqual([(k.t, k.x, k.y) for k in w.camera.keys], [(0.0, 1.0, 0.0), (0.5, 1.0, 0.5), (1.0, 3.0, 0.0)])
+
     @NEEDS_NUMPY
     def test_an_edit_script_unsays_what_it_resets_and_is_run_in_the_worlds_own_sequence(self):
         """What a script puts back to unsaid (`reset=`, an empty `parent=`) is unsaid in the
