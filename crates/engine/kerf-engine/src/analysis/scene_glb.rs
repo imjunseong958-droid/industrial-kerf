@@ -1,0 +1,1173 @@
+//! A 3D scene written as a binary glTF 2.0 file (`.glb`): what `kerf scene build` does.
+//!
+//! A script says what the scene holds — nodes, shapes, meshes of its own, materials,
+//! textures, skins, animations — in the order it adds them, and this makes the meshes,
+//! the normals, the buffers and the file. The file is a pure function of the spec: no
+//! timestamps, and the JSON in the order and the notation the Python SDK wrote it in.
+
+pub mod json;
+pub mod shapes;
+pub mod textures;
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use self::json::Json;
+use self::shapes::{Geometry, Shape, V3};
+use crate::error::{EngineError, Result};
+
+const ARRAY_BUFFER: usize = 34962;
+const ELEMENT_ARRAY_BUFFER: usize = 34963;
+const FLOAT: usize = 5126;
+const UNSIGNED_SHORT: usize = 5123;
+const UNSIGNED_INT: usize = 5125;
+
+/// A colour as a script gave it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Colour {
+    /// The four bytes of `#rrggbbaa`.
+    Hex([u8; 4]),
+    /// sRGB `(r, g, b[, a])`, each from 0 to 1 or from 0 to 255.
+    Numbers(Vec<f64>),
+}
+
+/// A surface, as glTF's metallic-roughness model has it.
+#[derive(Clone, Debug, Deserialize)]
+pub struct MaterialSpec {
+    pub color: Colour,
+    pub roughness: f64,
+    pub metallic: f64,
+    #[serde(default)]
+    pub emissive: Option<Colour>,
+    pub emissive_strength: f64,
+    /// Which texture colours it, by its place among the scene's textures.
+    #[serde(default)]
+    pub texture: Option<usize>,
+    pub double_sided: bool,
+    pub unlit: bool,
+    #[serde(default)]
+    pub alpha: Option<f64>,
+    #[serde(default)]
+    pub alpha_mode: Option<String>,
+    #[serde(default)]
+    pub alpha_cutoff: Option<f64>,
+    #[serde(default)]
+    pub extras: Option<serde_json::Value>,
+}
+
+/// Where a node is and what it is called.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NodeSpec {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub pos: V3,
+    /// Turned about `x`, then `y`, then `z`, in degrees.
+    #[serde(default)]
+    pub rot: V3,
+    #[serde(default = "ones")]
+    pub scale: V3,
+    #[serde(default)]
+    pub extras: Option<serde_json::Value>,
+    /// The node it is a child of, by its place among the scene's nodes.
+    #[serde(default)]
+    pub parent: Option<usize>,
+}
+
+fn ones() -> V3 {
+    [1.0, 1.0, 1.0]
+}
+
+/// A mesh a script made itself, its arrays in files of little-endian numbers.
+#[derive(Clone, Debug, Deserialize)]
+pub struct MeshArrays {
+    /// Three 64-bit floats for each vertex.
+    pub positions: PathBuf,
+    /// One 32-bit unsigned integer for each corner of each triangle.
+    pub indices: PathBuf,
+    /// Three 64-bit floats for each vertex; worked out from the faces where left out.
+    #[serde(default)]
+    pub normals: Option<PathBuf>,
+    /// Two 64-bit floats for each vertex.
+    #[serde(default)]
+    pub uvs: Option<PathBuf>,
+    /// Three 64-bit floats for each vertex.
+    #[serde(default)]
+    pub colors: Option<PathBuf>,
+    /// Indices of 32 bits even where 16 would hold them.
+    #[serde(default)]
+    pub indices_u32: bool,
+}
+
+/// One thing a script added to its scene.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Op {
+    /// An embedded PNG: the next of the scene's textures.
+    Texture { path: PathBuf },
+    /// A node with no mesh, for others to be children of.
+    Group { node: NodeSpec },
+    Shape {
+        shape: Shape,
+        node: NodeSpec,
+        material: MaterialSpec,
+    },
+    Mesh {
+        #[serde(flatten)]
+        arrays: MeshArrays,
+        node: NodeSpec,
+        material: MaterialSpec,
+    },
+    /// A mesh bound to joints: a node for each joint, then the mesh's own.
+    SkinnedMesh {
+        #[serde(flatten)]
+        arrays: MeshArrays,
+        /// Four 16-bit unsigned integers for each vertex.
+        joints: PathBuf,
+        /// Four 64-bit floats for each vertex.
+        weights: PathBuf,
+        joint_anchors: Vec<V3>,
+        /// A column-major 4x4 matrix of 32-bit floats for each joint; the shift by minus
+        /// its anchor where left out.
+        #[serde(default)]
+        inverse_bind: Option<PathBuf>,
+        #[serde(default)]
+        joint_names: Option<Vec<String>>,
+        #[serde(default)]
+        joint_extras: Option<Vec<Option<serde_json::Value>>>,
+        node: NodeSpec,
+        material: MaterialSpec,
+    },
+    /// A bridge truss: a group node, then a node for each of its bars.
+    Truss {
+        node: NodeSpec,
+        start: V3,
+        end: V3,
+        height: f64,
+        width: f64,
+        bays: i64,
+        bar_radius: f64,
+        material: MaterialSpec,
+    },
+    Animate {
+        node: usize,
+        times: Vec<f64>,
+        #[serde(default)]
+        translations: Option<Vec<V3>>,
+        #[serde(default)]
+        rotations_deg: Option<Vec<V3>>,
+        #[serde(default)]
+        rotations_quat: Option<Vec<[f64; 4]>>,
+        #[serde(default)]
+        scales: Option<Vec<V3>>,
+        name: String,
+    },
+    /// Set a node's extras, or with none take them away.
+    NodeExtras {
+        node: usize,
+        #[serde(default)]
+        extras: Option<serde_json::Value>,
+    },
+}
+
+/// What `kerf scene build` reads.
+#[derive(Clone, Debug, Deserialize)]
+pub struct SceneSpec {
+    pub name: String,
+    #[serde(default)]
+    pub asset_extras: Option<serde_json::Value>,
+    #[serde(default)]
+    pub ops: Vec<Op>,
+    /// The `.glb` to write.
+    pub out: PathBuf,
+}
+
+/// What `kerf scene` reads: a scene to build, or a texture to make.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum SceneRequest {
+    Build(SceneSpec),
+    Texture(textures::TextureSpec),
+}
+
+/// Run a [`SceneRequest`] whose paths are from `base_dir`; the answer as one line of JSON.
+pub fn run_scene_request(request: &SceneRequest, base_dir: &Path) -> Result<String> {
+    let said = match request {
+        SceneRequest::Build(spec) => serde_json::to_string(&run_scene_spec(spec, base_dir)?),
+        SceneRequest::Texture(spec) => {
+            serde_json::to_string(&textures::run_texture_spec(spec, base_dir)?)
+        }
+    };
+    said.map_err(|e| EngineError::msg(format!("writing the answer: {e}")))
+}
+
+/// What `kerf scene build` answers.
+#[derive(Clone, Debug, Serialize)]
+pub struct SceneReport {
+    pub out: PathBuf,
+    pub bytes: usize,
+    pub nodes: usize,
+    pub meshes: usize,
+}
+
+fn refuse<T>(what: impl Into<String>) -> Result<T> {
+    Err(EngineError::msg(what.into()))
+}
+
+/// The buffer of a `.glb`, each run of bytes in it starting on a multiple of four.
+#[derive(Default)]
+struct Bin {
+    buf: Vec<u8>,
+    views: Vec<Json>,
+    accessors: Vec<Json>,
+}
+
+impl Bin {
+    fn align(&mut self) {
+        while !self.buf.len().is_multiple_of(4) {
+            self.buf.push(0);
+        }
+    }
+
+    fn bytes(&mut self, data: &[u8], target: Option<usize>) -> usize {
+        self.align();
+        let offset = self.buf.len();
+        self.buf.extend_from_slice(data);
+        self.align();
+        let mut view = Json::Object(vec![
+            ("buffer".to_owned(), Json::Int(0)),
+            ("byteOffset".to_owned(), Json::int(offset)),
+            ("byteLength".to_owned(), Json::int(data.len())),
+        ]);
+        if let Some(target) = target {
+            view.set("target", Json::int(target));
+        }
+        self.views.push(view);
+        self.views.len() - 1
+    }
+
+    fn accessor(&mut self, view: usize, component: usize, count: usize, kind: &str) -> usize {
+        self.accessors.push(Json::Object(vec![
+            ("bufferView".to_owned(), Json::int(view)),
+            ("componentType".to_owned(), Json::int(component)),
+            ("count".to_owned(), Json::int(count)),
+            ("type".to_owned(), Json::text(kind)),
+        ]));
+        self.accessors.len() - 1
+    }
+
+    /// Vectors of `arity` numbers as 32-bit floats; with `bounds`, the least and the most
+    /// of each of their numbers as they were given.
+    fn floats(
+        &mut self,
+        values: &[f64],
+        arity: usize,
+        bounds: bool,
+        target: Option<usize>,
+        what: &str,
+    ) -> Result<usize> {
+        let mut raw = Vec::with_capacity(values.len() * 4);
+        for v in values {
+            let narrow = *v as f32;
+            if v.is_finite() && !narrow.is_finite() {
+                return refuse(format!("{what} hold a number too large for a 32-bit float"));
+            }
+            raw.extend_from_slice(&narrow.to_le_bytes());
+        }
+        let count = values.len() / arity;
+        let view = self.bytes(&raw, target);
+        let kind = ["", "SCALAR", "VEC2", "VEC3", "VEC4"][arity];
+        let at = self.accessor(view, FLOAT, count, kind);
+        if bounds && count > 0 {
+            if values.iter().any(|v| !v.is_finite()) {
+                return refuse(format!("{what} hold a number that is not finite"));
+            }
+            let of = |pick: fn(f64, f64) -> f64| -> Vec<f64> {
+                (0..arity)
+                    .map(|c| {
+                        let mut found = values[c];
+                        for row in values.chunks(arity).skip(1) {
+                            found = pick(found, row[c]);
+                        }
+                        // A zero bound is written as `0.0` whichever zero came first.
+                        found + 0.0
+                    })
+                    .collect()
+            };
+            let least = of(|a, b| if b < a { b } else { a });
+            let most = of(|a, b| if b > a { b } else { a });
+            self.accessors[at].set("min", Json::floats(&least));
+            self.accessors[at].set("max", Json::floats(&most));
+        }
+        Ok(at)
+    }
+
+    /// Triangle corners, as 16-bit integers where they fit and `wide` does not ask for 32.
+    fn indices(&mut self, indices: &[u32], wide: bool) -> usize {
+        let least = indices.iter().copied().min().unwrap_or(0);
+        let most = indices.iter().copied().max().unwrap_or(0);
+        // 65535 is kept for a restart of the primitive, so it is not an index of 16 bits.
+        let wide = wide || most >= 65535;
+        let raw: Vec<u8> = if wide {
+            indices.iter().flat_map(|i| i.to_le_bytes()).collect()
+        } else {
+            indices
+                .iter()
+                .flat_map(|i| (*i as u16).to_le_bytes())
+                .collect()
+        };
+        let view = self.bytes(&raw, Some(ELEMENT_ARRAY_BUFFER));
+        let component = if wide { UNSIGNED_INT } else { UNSIGNED_SHORT };
+        let at = self.accessor(view, component, indices.len(), "SCALAR");
+        self.accessors[at].set("min", Json::ints(&[least as usize]));
+        self.accessors[at].set("max", Json::ints(&[most as usize]));
+        at
+    }
+}
+
+fn srgb_to_linear(c: f64) -> f64 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+impl Colour {
+    /// Linear red, green and blue, and the alpha as given.
+    fn linear(&self) -> Result<[f64; 4]> {
+        match self {
+            Self::Hex(bytes) => {
+                let [r, g, b, a] = bytes.map(|v| f64::from(v) / 255.0);
+                Ok([
+                    srgb_to_linear(r),
+                    srgb_to_linear(g),
+                    srgb_to_linear(b),
+                    a.clamp(0.0, 1.0),
+                ])
+            }
+            Self::Numbers(values) => {
+                if values.len() < 3 {
+                    return refuse("a colour has fewer than three numbers");
+                }
+                let mut rgb = [values[0], values[1], values[2]];
+                if rgb.iter().any(|v| *v > 1.0) {
+                    rgb = rgb.map(|v| v / 255.0);
+                }
+                let a = match values.get(3) {
+                    Some(a) if *a > 1.0 => a / 255.0,
+                    Some(a) => *a,
+                    None => 1.0,
+                };
+                Ok([
+                    srgb_to_linear(rgb[0]),
+                    srgb_to_linear(rgb[1]),
+                    srgb_to_linear(rgb[2]),
+                    a.clamp(0.0, 1.0),
+                ])
+            }
+        }
+    }
+}
+
+/// `value` to `places` decimals, for telling two materials apart: one zero for both.
+fn rounded(value: f64, places: usize) -> String {
+    let text = format!("{value:.places$}");
+    if text
+        .trim_start_matches('-')
+        .chars()
+        .all(|c| c == '0' || c == '.')
+    {
+        return text.trim_start_matches('-').to_owned();
+    }
+    text
+}
+
+fn clamped(value: f64, least: f64, most: f64) -> f64 {
+    value.min(most).max(least)
+}
+
+/// Unit quaternion `(x, y, z, w)` of a turn about `x`, then `y`, then `z`, in degrees.
+fn quaternion_of_euler(rot: V3) -> [f64; 4] {
+    let (hx, hy, hz) = (
+        rot[0].to_radians() * 0.5,
+        rot[1].to_radians() * 0.5,
+        rot[2].to_radians() * 0.5,
+    );
+    let (cx, sx) = (hx.cos(), hx.sin());
+    let (cy, sy) = (hy.cos(), hy.sin());
+    let (cz, sz) = (hz.cos(), hz.sin());
+    [
+        sx * cy * cz - cx * sy * sz,
+        cx * sy * cz + sx * cy * sz,
+        cx * cy * sz - sx * sy * cz,
+        cx * cy * cz + sx * sy * sz,
+    ]
+}
+
+#[derive(Default)]
+struct Scene {
+    bin: Bin,
+    nodes: Vec<Json>,
+    roots: Vec<usize>,
+    meshes: Vec<Json>,
+    materials: Vec<Json>,
+    material_of: HashMap<String, usize>,
+    textures: Vec<Json>,
+    images: Vec<Json>,
+    skins: Vec<Json>,
+    animations: Vec<Json>,
+    extensions: BTreeSet<&'static str>,
+}
+
+/// The arrays of a mesh, read.
+struct Arrays {
+    positions: Vec<V3>,
+    indices: Vec<u32>,
+    normals: Option<Vec<f64>>,
+    uvs: Option<Vec<f64>>,
+    colors: Option<Vec<f64>>,
+    wide: bool,
+}
+
+fn read_f64(path: &Path, what: &str) -> Result<Vec<f64>> {
+    let raw = std::fs::read(path)
+        .map_err(|e| EngineError::msg(format!("reading {what} {}: {e}", path.display())))?;
+    let (numbers, rest) = raw.as_chunks::<8>();
+    if !rest.is_empty() {
+        return refuse(format!("{what} {} are not 64-bit floats", path.display()));
+    }
+    Ok(numbers.iter().map(|b| f64::from_le_bytes(*b)).collect())
+}
+
+fn read_per_vertex(path: &Path, arity: usize, vertices: usize, what: &str) -> Result<Vec<f64>> {
+    let values = read_f64(path, what)?;
+    if values.len() != vertices * arity {
+        return refuse(format!(
+            "{what} {} hold {} numbers, not {arity} for each of {vertices} vertices",
+            path.display(),
+            values.len()
+        ));
+    }
+    Ok(values)
+}
+
+impl Arrays {
+    fn read(arrays: &MeshArrays, base: &Path) -> Result<Self> {
+        let flat = read_f64(&base.join(&arrays.positions), "positions")?;
+        let (rows, rest) = flat.as_chunks::<3>();
+        if rows.is_empty() || !rest.is_empty() {
+            return refuse("a mesh's positions are not three numbers for each of some vertices");
+        }
+        let positions = rows.to_vec();
+        let path = base.join(&arrays.indices);
+        let raw = std::fs::read(&path)
+            .map_err(|e| EngineError::msg(format!("reading indices {}: {e}", path.display())))?;
+        let (words, rest) = raw.as_chunks::<4>();
+        if words.is_empty() || !rest.is_empty() || !words.len().is_multiple_of(3) {
+            return refuse("a mesh's indices are not three for each of some triangles");
+        }
+        let indices: Vec<u32> = words.iter().map(|b| u32::from_le_bytes(*b)).collect();
+        if indices.iter().any(|i| *i as usize >= positions.len()) {
+            return refuse(format!(
+                "a mesh's indices reach past its {} vertices",
+                positions.len()
+            ));
+        }
+        let per_vertex = |path: &Option<PathBuf>, arity: usize, what: &str| {
+            path.as_ref()
+                .map(|p| read_per_vertex(&base.join(p), arity, positions.len(), what))
+                .transpose()
+        };
+        Ok(Self {
+            normals: per_vertex(&arrays.normals, 3, "normals")?,
+            uvs: per_vertex(&arrays.uvs, 2, "uvs")?,
+            colors: per_vertex(&arrays.colors, 3, "colors")?,
+            wide: arrays.indices_u32,
+            positions,
+            indices,
+        })
+    }
+
+    fn of(geometry: Geometry) -> Self {
+        Self {
+            normals: Some(geometry.normals.into_iter().flatten().collect()),
+            uvs: Some(geometry.uvs.into_iter().flatten().collect()),
+            colors: None,
+            wide: false,
+            positions: geometry.positions,
+            indices: geometry.indices,
+        }
+    }
+}
+
+impl Scene {
+    fn texture(&mut self, png: &[u8]) {
+        let view = self.bin.bytes(png, None);
+        self.images.push(Json::Object(vec![
+            ("bufferView".to_owned(), Json::int(view)),
+            ("mimeType".to_owned(), Json::text("image/png")),
+        ]));
+        self.textures.push(Json::Object(vec![
+            ("source".to_owned(), Json::int(self.images.len() - 1)),
+            ("sampler".to_owned(), Json::Int(0)),
+        ]));
+    }
+
+    /// The place of `spec` among the scene's materials: the one already there that it is
+    /// the same as, or a new one.
+    fn material(&mut self, spec: &MaterialSpec) -> Result<usize> {
+        let mut rgba = spec.color.linear()?;
+        if let Some(alpha) = spec.alpha {
+            rgba[3] = clamped(alpha, 0.0, 1.0);
+        }
+        let emissive = spec.emissive.as_ref().map(Colour::linear).transpose()?;
+        let roughness = clamped(spec.roughness, 0.045, 1.0);
+        let metallic = clamped(spec.metallic, 0.0, 1.0);
+        let strength = if spec.emissive_strength > 0.0 {
+            spec.emissive_strength
+        } else {
+            0.0
+        };
+        let mode = spec
+            .alpha_mode
+            .as_deref()
+            .filter(|m| !m.is_empty())
+            .map(str::to_uppercase);
+        if let Some(texture) = spec.texture
+            && texture >= self.textures.len()
+        {
+            return refuse(format!(
+                "a material is coloured by texture {texture}, and there are {}",
+                self.textures.len()
+            ));
+        }
+        let extras = spec.extras.as_ref().map(Json::sorted);
+        let key = format!(
+            "{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}",
+            rgba.map(|v| rounded(v, 5)).join(","),
+            rounded(roughness, 4),
+            rounded(metallic, 4),
+            emissive.map_or("-".to_owned(), |e| [e[0], e[1], e[2]]
+                .map(|v| rounded(v, 5))
+                .join(",")),
+            rounded(strength, 4),
+            spec.texture,
+            spec.double_sided,
+            spec.unlit,
+            mode.clone()
+                .unwrap_or_else(|| if rgba[3] < 0.999 { "BLEND" } else { "OPAQUE" }.to_owned()),
+            spec.alpha_cutoff.map_or("-".to_owned(), |c| rounded(c, 4)),
+            extras.as_ref().map_or("-".to_owned(), Json::to_text),
+        );
+        if let Some(at) = self.material_of.get(&key) {
+            return Ok(*at);
+        }
+        let mut pbr = Json::Object(vec![
+            ("baseColorFactor".to_owned(), Json::floats(&rgba)),
+            ("metallicFactor".to_owned(), Json::Float(metallic)),
+            ("roughnessFactor".to_owned(), Json::Float(roughness)),
+        ]);
+        if let Some(texture) = spec.texture {
+            pbr.set(
+                "baseColorTexture",
+                Json::Object(vec![("index".to_owned(), Json::int(texture))]),
+            );
+        }
+        let mut entry = Json::Object(vec![
+            ("pbrMetallicRoughness".to_owned(), pbr),
+            ("doubleSided".to_owned(), Json::Bool(spec.double_sided)),
+        ]);
+        let mode = mode.or_else(|| (rgba[3] < 0.999).then(|| "BLEND".to_owned()));
+        if let Some(mode) = mode.filter(|m| m != "OPAQUE") {
+            entry.set("alphaMode", Json::text(&mode));
+            if let (true, Some(cutoff)) = (mode == "MASK", spec.alpha_cutoff) {
+                entry.set("alphaCutoff", Json::Float(clamped(cutoff, 0.0, 1.0)));
+            }
+        }
+        let mut extensions = Json::object();
+        if let Some(e) = emissive {
+            entry.set("emissiveFactor", Json::floats(&e[..3]));
+            if spec.emissive_strength != 1.0 {
+                extensions.set(
+                    "KHR_materials_emissive_strength",
+                    Json::Object(vec![("emissiveStrength".to_owned(), Json::Float(strength))]),
+                );
+                self.extensions.insert("KHR_materials_emissive_strength");
+            }
+        }
+        if spec.unlit {
+            extensions.set("KHR_materials_unlit", Json::object());
+            self.extensions.insert("KHR_materials_unlit");
+        }
+        if extensions != Json::object() {
+            entry.set("extensions", extensions);
+        }
+        if let Some(extras) = extras {
+            entry.set("extras", extras);
+        }
+        self.materials.push(entry);
+        self.material_of.insert(key, self.materials.len() - 1);
+        Ok(self.materials.len() - 1)
+    }
+
+    fn node(&mut self, spec: &NodeSpec, mesh: Option<usize>) -> Result<usize> {
+        let mut node = Json::object();
+        if let Some(name) = spec.name.as_deref().filter(|n| !n.is_empty()) {
+            node.set("name", Json::text(name));
+        }
+        if let Some(mesh) = mesh {
+            node.set("mesh", Json::int(mesh));
+        }
+        if spec.pos.iter().any(|v| v.abs() > 1e-9) {
+            node.set("translation", Json::floats(&spec.pos));
+        }
+        if spec.rot.iter().any(|v| v.abs() > 1e-9) {
+            node.set("rotation", Json::floats(&quaternion_of_euler(spec.rot)));
+        }
+        if spec.scale.iter().any(|v| (v - 1.0).abs() > 1e-9) {
+            node.set("scale", Json::floats(&spec.scale));
+        }
+        if let Some(extras) = &spec.extras {
+            node.set("extras", Json::sorted(extras));
+        }
+        let at = self.nodes.len();
+        match spec.parent {
+            Some(parent) => {
+                let Some(parent) = self.nodes.get_mut(parent) else {
+                    return refuse(format!("a node is a child of node {parent}, not yet made"));
+                };
+                if parent.get("children").is_none() {
+                    parent.set("children", Json::List(Vec::new()));
+                }
+                if let Some(Json::List(children)) = parent.get_mut("children") {
+                    children.push(Json::int(at));
+                }
+            }
+            None => self.roots.push(at),
+        }
+        self.nodes.push(node);
+        Ok(at)
+    }
+
+    /// The attributes of a mesh's one primitive, pushed in the order a `.glb` has them.
+    fn primitive(
+        &mut self,
+        arrays: &Arrays,
+        skin: Option<(&[u8], &[f64])>,
+        material: usize,
+    ) -> Result<usize> {
+        let flat: Vec<f64> = arrays.positions.iter().flatten().copied().collect();
+        let normals = match &arrays.normals {
+            Some(given) => given.clone(),
+            None => shapes::vertex_normals(&arrays.positions, &arrays.indices)
+                .into_iter()
+                .flatten()
+                .collect(),
+        };
+        let buffer = Some(ARRAY_BUFFER);
+        let position = self.bin.floats(&flat, 3, true, buffer, "positions")?;
+        let normal = self.bin.floats(&normals, 3, false, buffer, "normals")?;
+        let indices = self.bin.indices(&arrays.indices, arrays.wide);
+        let mut attributes = Json::Object(vec![
+            ("POSITION".to_owned(), Json::int(position)),
+            ("NORMAL".to_owned(), Json::int(normal)),
+        ]);
+        if let Some((joints, weights)) = skin {
+            let view = self.bin.bytes(joints, buffer);
+            let at = self
+                .bin
+                .accessor(view, UNSIGNED_SHORT, joints.len() / 8, "VEC4");
+            attributes.set("JOINTS_0", Json::int(at));
+            let at = self.bin.floats(weights, 4, false, buffer, "weights")?;
+            attributes.set("WEIGHTS_0", Json::int(at));
+        }
+        if let Some(uvs) = &arrays.uvs {
+            let at = self.bin.floats(uvs, 2, false, buffer, "uvs")?;
+            attributes.set("TEXCOORD_0", Json::int(at));
+        }
+        if let Some(colors) = &arrays.colors {
+            let at = self.bin.floats(colors, 3, false, buffer, "colors")?;
+            attributes.set("COLOR_0", Json::int(at));
+        }
+        Ok(self.mesh_of(attributes, indices, material))
+    }
+
+    fn mesh_of(&mut self, attributes: Json, indices: usize, material: usize) -> usize {
+        self.meshes.push(Json::Object(vec![(
+            "primitives".to_owned(),
+            Json::List(vec![Json::Object(vec![
+                ("attributes".to_owned(), attributes),
+                ("indices".to_owned(), Json::int(indices)),
+                ("material".to_owned(), Json::int(material)),
+            ])]),
+        )]));
+        self.meshes.len() - 1
+    }
+
+    fn mesh(&mut self, arrays: &Arrays, node: &NodeSpec, material: &MaterialSpec) -> Result<usize> {
+        let material = self.material(material)?;
+        let mesh = self.primitive(arrays, None, material)?;
+        self.node(node, Some(mesh))
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "the parts of one skinned mesh")]
+    fn skinned(
+        &mut self,
+        arrays: &Arrays,
+        joints: &[u8],
+        weights: &[f64],
+        anchors: &[V3],
+        inverse_bind: Option<Vec<u8>>,
+        names: Option<&[String]>,
+        extras: Option<&[Option<serde_json::Value>]>,
+        node: &NodeSpec,
+        material: &MaterialSpec,
+    ) -> Result<()> {
+        let material = self.material(material)?;
+        // Built before its joints are: its attributes come first in the buffer.
+        let mesh_attributes = self.primitive(arrays, Some((joints, weights)), material)?;
+        let mut joint_nodes = Vec::with_capacity(anchors.len());
+        let mut matrices = Vec::with_capacity(anchors.len() * 64);
+        for (k, anchor) in anchors.iter().enumerate() {
+            let name = match names {
+                Some(names) => names[k].clone(),
+                None => format!("handle_{k}"),
+            };
+            let joint = NodeSpec {
+                name: Some(name),
+                pos: *anchor,
+                rot: [0.0; 3],
+                scale: ones(),
+                extras: extras.and_then(|e| e[k].clone()),
+                parent: node.parent,
+            };
+            joint_nodes.push(self.node(&joint, None)?);
+            // The shift by minus the anchor, column-major: a joint at rest undoes it.
+            let mut m = [0.0f32; 16];
+            (m[0], m[5], m[10], m[15]) = (1.0, 1.0, 1.0, 1.0);
+            (m[12], m[13], m[14]) = (-anchor[0] as f32, -anchor[1] as f32, -anchor[2] as f32);
+            matrices.extend(m.iter().flat_map(|v| v.to_le_bytes()));
+        }
+        let matrices = inverse_bind.unwrap_or(matrices);
+        // Bind matrices are no vertex attribute, and their view says no target.
+        let view = self.bin.bytes(&matrices, None);
+        let bind = self.bin.accessor(view, FLOAT, anchors.len(), "MAT4");
+        self.skins.push(Json::Object(vec![
+            ("joints".to_owned(), Json::ints(&joint_nodes)),
+            ("inverseBindMatrices".to_owned(), Json::int(bind)),
+        ]));
+        let skin = self.skins.len() - 1;
+        let mesh_node = NodeSpec {
+            pos: [0.0; 3],
+            rot: [0.0; 3],
+            scale: ones(),
+            ..node.clone()
+        };
+        let at = self.node(&mesh_node, Some(mesh_attributes))?;
+        self.nodes[at].set("skin", Json::int(skin));
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "the channels of one node")]
+    fn animate(
+        &mut self,
+        node: usize,
+        times: &[f64],
+        translations: Option<&[V3]>,
+        rotations_deg: Option<&[V3]>,
+        rotations_quat: Option<&[[f64; 4]]>,
+        scales: Option<&[V3]>,
+        name: &str,
+    ) -> Result<()> {
+        if translations.is_none()
+            && rotations_deg.is_none()
+            && rotations_quat.is_none()
+            && scales.is_none()
+        {
+            return Ok(());
+        }
+        if node >= self.nodes.len() {
+            return refuse(format!("node {node} is animated, and there is none"));
+        }
+        let keys = times.len();
+        let lengths = [
+            translations.map(<[V3]>::len),
+            rotations_deg.map(<[V3]>::len),
+            rotations_quat.map(<[[f64; 4]]>::len),
+            scales.map(<[V3]>::len),
+        ];
+        if keys == 0 || lengths.iter().flatten().any(|n| *n != keys) {
+            return refuse("an animation has not one value for each of its times");
+        }
+        let input = self
+            .bin
+            .floats(times, 1, true, None, "an animation's times")?;
+        let mut samplers = Vec::new();
+        let mut channels: Vec<(usize, &str)> = Vec::new();
+        let mut channel = |samplers: &mut Vec<Json>, output: usize, path: &'static str| {
+            samplers.push(Json::Object(vec![
+                ("input".to_owned(), Json::int(input)),
+                ("output".to_owned(), Json::int(output)),
+                ("interpolation".to_owned(), Json::text("LINEAR")),
+            ]));
+            channels.push((samplers.len() - 1, path));
+        };
+        let flat3 = |rows: &[V3]| -> Vec<f64> { rows.iter().flatten().copied().collect() };
+        if let Some(rows) = translations {
+            let output = self
+                .bin
+                .floats(&flat3(rows), 3, false, None, "translations")?;
+            channel(&mut samplers, output, "translation");
+        }
+        let raw: Option<Vec<[f64; 4]>> = match (rotations_deg, rotations_quat) {
+            (Some(deg), _) => Some(deg.iter().map(|r| quaternion_of_euler(*r)).collect()),
+            (None, Some(quat)) => Some(quat.to_vec()),
+            (None, None) => None,
+        };
+        if let Some(raw) = raw {
+            let mut quats: Vec<[f64; 4]> = Vec::with_capacity(raw.len());
+            for q in raw {
+                let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+                let mut q = if n > 1e-12 {
+                    q.map(|v| v / n)
+                } else {
+                    [0.0, 0.0, 0.0, 1.0]
+                };
+                // Of the two quaternions of one turn, the one nearer the key before: a
+                // player then turns the short way between them.
+                if let Some(prev) = quats.last()
+                    && prev[0] * q[0] + prev[1] * q[1] + prev[2] * q[2] + prev[3] * q[3] < 0.0
+                {
+                    q = q.map(|v| -v);
+                }
+                quats.push(q);
+            }
+            let flat: Vec<f64> = quats.iter().flatten().copied().collect();
+            let output = self.bin.floats(&flat, 4, false, None, "rotations")?;
+            channel(&mut samplers, output, "rotation");
+        }
+        if let Some(rows) = scales {
+            let output = self.bin.floats(&flat3(rows), 3, false, None, "scales")?;
+            channel(&mut samplers, output, "scale");
+        }
+        let target = |path: &str| {
+            Json::Object(vec![
+                ("node".to_owned(), Json::int(node)),
+                ("path".to_owned(), Json::text(path)),
+            ])
+        };
+        let made = |base: usize| -> Vec<Json> {
+            channels
+                .iter()
+                .map(|(sampler, path)| {
+                    Json::Object(vec![
+                        ("sampler".to_owned(), Json::int(base + sampler)),
+                        ("target".to_owned(), target(path)),
+                    ])
+                })
+                .collect()
+        };
+        let existing = self
+            .animations
+            .iter_mut()
+            .find(|a| a.get("name") == Some(&Json::text(name)));
+        match existing {
+            Some(animation) => {
+                let base = match animation.get("samplers") {
+                    Some(Json::List(list)) => list.len(),
+                    _ => 0,
+                };
+                if let Some(Json::List(list)) = animation.get_mut("samplers") {
+                    list.extend(samplers);
+                }
+                // One channel for a node's path: a new one takes the place of the old.
+                let taken: Vec<Json> = channels.iter().map(|(_, path)| target(path)).collect();
+                if let Some(Json::List(list)) = animation.get_mut("channels") {
+                    list.retain(|c| c.get("target").is_none_or(|t| !taken.contains(t)));
+                    list.extend(made(base));
+                }
+            }
+            None => self.animations.push(Json::Object(vec![
+                ("name".to_owned(), Json::text(name)),
+                ("channels".to_owned(), Json::List(made(0))),
+                ("samplers".to_owned(), Json::List(samplers)),
+            ])),
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, op: &Op, base: &Path) -> Result<()> {
+        match op {
+            Op::Texture { path } => {
+                let path = base.join(path);
+                let png = std::fs::read(&path).map_err(|e| {
+                    EngineError::msg(format!("reading texture {}: {e}", path.display()))
+                })?;
+                self.texture(&png);
+            }
+            Op::Group { node } => {
+                self.node(node, None)?;
+            }
+            Op::Shape {
+                shape,
+                node,
+                material,
+            } => {
+                let geometry = shape.geometry().map_err(EngineError::msg)?;
+                self.mesh(&Arrays::of(geometry), node, material)?;
+            }
+            Op::Mesh {
+                arrays,
+                node,
+                material,
+            } => {
+                self.mesh(&Arrays::read(arrays, base)?, node, material)?;
+            }
+            Op::SkinnedMesh {
+                arrays,
+                joints,
+                weights,
+                joint_anchors,
+                inverse_bind,
+                joint_names,
+                joint_extras,
+                node,
+                material,
+            } => {
+                let arrays = Arrays::read(arrays, base)?;
+                let vertices = arrays.positions.len();
+                let count = joint_anchors.len();
+                let path = base.join(joints);
+                let joints = std::fs::read(&path).map_err(|e| {
+                    EngineError::msg(format!("reading joints {}: {e}", path.display()))
+                })?;
+                if joints.len() != vertices * 8 {
+                    return refuse(format!(
+                        "joints are {} bytes, not 8 for each of {vertices} vertices",
+                        joints.len()
+                    ));
+                }
+                let (each, _) = joints.as_chunks::<2>();
+                if count == 0
+                    || each
+                        .iter()
+                        .any(|j| u16::from_le_bytes(*j) as usize >= count)
+                {
+                    return refuse(format!(
+                        "a vertex is bound to a joint past the {count} there are"
+                    ));
+                }
+                let weights = read_per_vertex(&base.join(weights), 4, vertices, "weights")?;
+                let named = |n: usize| n == count;
+                if !joint_names.as_ref().is_none_or(|n| named(n.len()))
+                    || !joint_extras.as_ref().is_none_or(|e| named(e.len()))
+                {
+                    return refuse(format!(
+                        "not one name and one extras for each of {count} joints"
+                    ));
+                }
+                let inverse_bind = match inverse_bind {
+                    Some(path) => {
+                        let path = base.join(path);
+                        let raw = std::fs::read(&path).map_err(|e| {
+                            EngineError::msg(format!("reading {}: {e}", path.display()))
+                        })?;
+                        if raw.len() != count * 64 {
+                            return refuse(format!(
+                                "bind matrices are {} bytes, not 64 for each of {count} joints",
+                                raw.len()
+                            ));
+                        }
+                        Some(raw)
+                    }
+                    None => None,
+                };
+                self.skinned(
+                    &arrays,
+                    &joints,
+                    &weights,
+                    joint_anchors,
+                    inverse_bind,
+                    joint_names.as_deref(),
+                    joint_extras.as_deref(),
+                    node,
+                    material,
+                )?;
+            }
+            Op::Truss {
+                node,
+                start,
+                end,
+                height,
+                width,
+                bays,
+                bar_radius,
+                material,
+            } => {
+                let bars = shapes::truss_bars(*start, *end, *height, *width, *bays, *bar_radius)
+                    .map_err(EngineError::msg)?;
+                let group = self.node(node, None)?;
+                let inside = NodeSpec {
+                    parent: Some(group),
+                    scale: ones(),
+                    ..NodeSpec::default()
+                };
+                for (ends, radius) in bars {
+                    let geometry = shapes::bar(ends, radius).map_err(EngineError::msg)?;
+                    self.mesh(&Arrays::of(geometry), &inside, material)?;
+                }
+            }
+            Op::Animate {
+                node,
+                times,
+                translations,
+                rotations_deg,
+                rotations_quat,
+                scales,
+                name,
+            } => self.animate(
+                *node,
+                times,
+                translations.as_deref(),
+                rotations_deg.as_deref(),
+                rotations_quat.as_deref(),
+                scales.as_deref(),
+                name,
+            )?,
+            Op::NodeExtras { node, extras } => {
+                let Some(node) = self.nodes.get_mut(*node) else {
+                    return refuse(format!("node {node} is given extras, and there is none"));
+                };
+                match extras {
+                    Some(extras) => node.set("extras", Json::sorted(extras)),
+                    None => node.remove("extras"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn into_glb(self, name: &str, asset_extras: Option<&serde_json::Value>) -> Vec<u8> {
+        let mut scene = Json::Object(vec![("name".to_owned(), Json::text(name))]);
+        if !self.roots.is_empty() {
+            scene.set("nodes", Json::ints(&self.roots));
+        }
+        let mut asset = Json::Object(vec![
+            ("version".to_owned(), Json::text("2.0")),
+            (
+                "generator".to_owned(),
+                Json::text("industrial-kerf-python-sdk"),
+            ),
+        ]);
+        if let Some(extras) = asset_extras {
+            asset.set("extras", Json::sorted(extras));
+        }
+        let mut gltf = Json::Object(vec![
+            ("asset".to_owned(), asset),
+            ("scene".to_owned(), Json::Int(0)),
+            ("scenes".to_owned(), Json::List(vec![scene])),
+        ]);
+        let mut list = |key: &str, items: Vec<Json>| {
+            if !items.is_empty() {
+                gltf.set(key, Json::List(items));
+            }
+        };
+        list("nodes", self.nodes);
+        list("meshes", self.meshes);
+        list("materials", self.materials);
+        list("skins", self.skins);
+        if !self.bin.buf.is_empty() {
+            list(
+                "buffers",
+                vec![Json::Object(vec![(
+                    "byteLength".to_owned(),
+                    Json::int(self.bin.buf.len()),
+                )])],
+            );
+        }
+        list("bufferViews", self.bin.views);
+        list("accessors", self.bin.accessors);
+        if !self.textures.is_empty() {
+            list("textures", self.textures);
+            list("images", self.images);
+            list(
+                "samplers",
+                vec![Json::Object(vec![
+                    ("magFilter".to_owned(), Json::Int(9729)),
+                    ("minFilter".to_owned(), Json::Int(9987)),
+                    ("wrapS".to_owned(), Json::Int(10497)),
+                    ("wrapT".to_owned(), Json::Int(10497)),
+                ])],
+            );
+        }
+        list("animations", self.animations);
+        list(
+            "extensionsUsed",
+            self.extensions.iter().map(|e| Json::text(e)).collect(),
+        );
+        encode_glb(&gltf, &self.bin.buf)
+    }
+}
+
+/// The container of a glTF JSON object and its buffer, each padded to a multiple of four.
+fn encode_glb(gltf: &Json, bin: &[u8]) -> Vec<u8> {
+    const MAGIC: u32 = 0x4654_6C67;
+    const JSON: u32 = 0x4E4F_534A;
+    const BIN: u32 = 0x004E_4942;
+    let mut json = gltf.to_text().into_bytes();
+    while !json.len().is_multiple_of(4) {
+        json.push(b' ');
+    }
+    let padded = bin.len().next_multiple_of(4);
+    let total = 12 + 8 + json.len() + if bin.is_empty() { 0 } else { 8 + padded };
+    let mut out = Vec::with_capacity(total);
+    for word in [MAGIC, 2, total as u32, json.len() as u32, JSON] {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out.extend_from_slice(&json);
+    if !bin.is_empty() {
+        for word in [padded as u32, BIN] {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out.extend_from_slice(bin);
+        out.resize(total, 0);
+    }
+    out
+}
+
+/// The `.glb` of a scene whose spec's paths are from `base_dir`.
+pub fn scene_glb(spec: &SceneSpec, base_dir: &Path) -> Result<Vec<u8>> {
+    let mut scene = Scene::default();
+    for op in &spec.ops {
+        scene.apply(op, base_dir)?;
+    }
+    Ok(scene.into_glb(&spec.name, spec.asset_extras.as_ref()))
+}
+
+/// Run a [`SceneSpec`] whose paths are from `base_dir`, and write its file.
+pub fn run_scene_spec(spec: &SceneSpec, base_dir: &Path) -> Result<SceneReport> {
+    let mut scene = Scene::default();
+    for op in &spec.ops {
+        scene.apply(op, base_dir)?;
+    }
+    let (nodes, meshes) = (scene.nodes.len(), scene.meshes.len());
+    let glb = scene.into_glb(&spec.name, spec.asset_extras.as_ref());
+    let out = base_dir.join(&spec.out);
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| EngineError::msg(format!("making {}: {e}", parent.display())))?;
+    }
+    std::fs::write(&out, &glb)
+        .map_err(|e| EngineError::msg(format!("writing {}: {e}", out.display())))?;
+    Ok(SceneReport {
+        out,
+        bytes: glb.len(),
+        nodes,
+        meshes,
+    })
+}

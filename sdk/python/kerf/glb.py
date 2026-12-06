@@ -1,19 +1,22 @@
-"""Pure-Python glTF 2.0 (.glb) procedural PBR 3D scene & texture builder.
+"""glTF 2.0 (`.glb`) 3D scenes and textures, said in Python and made by the engine.
 
-Generates compact, valid binary `.glb` assets directly from standard Python with:
+A script says what a scene holds and `kerf` makes the file (`kerf scene`):
 - Full glTF 2.0 PBR materials (`baseColorFactor`, embedded PNG `baseColorTexture`,
   `metallicFactor`, `roughnessFactor`, `emissiveFactor` + `KHR_materials_emissive_strength`,
   `doubleSided`, and `KHR_materials_unlit` for 1:1 unlit video/photo relief molds).
 - Outward-wound right-handed Y-up primitives (`box`, `beveled_box`, `cylinder`, `cone`,
-  `sphere`, `torus`, `plane`, `quad`, `tube`, `lathe`, `truss_beam`, and raw `mesh`).
+  `sphere`, `torus`, `plane`, `quad`, `tube`, `lathe`, `truss_span`, and raw `mesh`).
 - Hierarchical node groups and glTF keyframe animations.
-- Fast procedural PBR textures (`tex_wood`, `tex_concrete`, `tex_checker`, `tex_stripes`,
-  `tex_water`, `tex_gradient`, `tex_image`) via `numpy` + `PIL`.
+- Procedural PBR textures (`tex_wood`, `tex_concrete`, `tex_checker`, `tex_stripes`,
+  `tex_water`, `tex_gradient`), and `tex_image` for a picture of one's own.
 - glTF 2.0 `extras` on the asset, nodes and materials, plus auxiliary embedded images
   (`Scene3D.add_texture`), and `read_glb` to read all of it back.
 
-The writer is a pure function of what the scene was given: no timestamps, a fixed JSON key
-order, and the same bytes whether NumPy is installed (fast `tobytes()` packing) or not.
+`Scene3D` and `Material` only record: the meshes, normals, buffers, textures and the file
+are the engine's work, so this module needs a `kerf` and nothing else installed (NumPy,
+where there is one, only hands arrays over faster). The file is a pure function of what the
+scene was given: no timestamps, a fixed JSON key order, and the same bytes with NumPy or
+without. `read_glb` and `tex_image` of a PNG need no engine.
 """
 
 from __future__ import annotations
@@ -24,9 +27,12 @@ import io
 import json
 import math
 import struct
+import tempfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterable, Sequence
+
+from .project import _find_kerf_bin, _kerf_ran
 
 try:
     import numpy as np
@@ -81,13 +87,9 @@ def _canonical_extras(value, where: str):
     raise TypeError(f"{where}: extras value {value!r} is not JSON")
 
 
-def _srgb_to_linear(c: float) -> float:
-    c = max(0.0, min(1.0, float(c)))
-    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
-
-
-def _parse_color_linear_rgba(color: str | Sequence[float]) -> tuple[float, float, float, float]:
-    """Convert `#rrggbb[aa]` or sRGB `(r, g, b[, a])` to linear RGBA."""
+def _colour_spec(color: str | Sequence[float]) -> dict:
+    """A colour as the engine is told it: the four bytes of `#rgb[a]` / `#rrggbb[aa]`, or the
+    sRGB numbers `(r, g, b[, a])` given. The engine makes it linear."""
     if isinstance(color, str):
         s = color.strip().lstrip("#")
         if len(s) == 3:
@@ -98,25 +100,11 @@ def _parse_color_linear_rgba(color: str | Sequence[float]) -> tuple[float, float
             s = s + "ff"
         if len(s) < 8:
             raise ValueError(f"invalid hex color `{color}`")
-        r = int(s[0:2], 16) / 255.0
-        g = int(s[2:4], 16) / 255.0
-        b = int(s[4:6], 16) / 255.0
-        a = int(s[6:8], 16) / 255.0
-        return (_srgb_to_linear(r), _srgb_to_linear(g), _srgb_to_linear(b), max(0.0, min(1.0, a)))
+        return {"hex": [int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16), int(s[6:8], 16)]}
     vals = [float(x) for x in color[:4]]
-    rgb = vals[:3]
-    if any(v > 1.0 for v in rgb):
-        rgb = [v / 255.0 for v in rgb]
-    a = 1.0
-    if len(vals) >= 4:
-        a = vals[3] / 255.0 if vals[3] > 1.0 else vals[3]
-    return (_srgb_to_linear(rgb[0]), _srgb_to_linear(rgb[1]), _srgb_to_linear(rgb[2]), max(0.0, min(1.0, a)))
-
-
-def _parse_color_linear(color: str | Sequence[float]) -> tuple[float, float, float]:
-    """Convert `#rrggbb` or sRGB `(r, g, b)` (in `[0, 1]` or `[0, 255]`) to linear RGB."""
-    r, g, b, _ = _parse_color_linear_rgba(color)
-    return (r, g, b)
+    if len(vals) < 3:
+        raise ValueError(f"a color has three numbers or four, got {len(vals)}")
+    return {"numbers": vals}
 
 
 def _parse_rgb_u8(color: str | Sequence[float]) -> tuple[int, int, int]:
@@ -176,9 +164,14 @@ def tex_image(source: bytes | str | Path | object) -> bytes:
     return _encode_png_rgb(source)
 
 
-def _require_numpy() -> None:
-    if np is None or Image is None:
-        raise RuntimeError("Procedural texture generators require `numpy` and `Pillow`")
+def _texture_by_engine(kind: str, w: int, h: int, **made_with) -> bytes:
+    """The PNG of a texture the engine makes (`kerf scene`, op `texture`)."""
+    with tempfile.TemporaryDirectory(prefix="kerf_tex_") as tmp_s:
+        tmp = Path(tmp_s)
+        spec = {"op": "texture", "kind": kind, "width": int(w), "height": int(h), "out": "out.png", **made_with}
+        (tmp / "texture.json").write_text(json.dumps(spec, allow_nan=False), encoding="utf-8")
+        _kerf_ran(_find_kerf_bin(), ["scene", str(tmp / "texture.json")])
+        return (tmp / "out.png").read_bytes()
 
 
 def tex_wood(
@@ -190,27 +183,9 @@ def tex_wood(
     seed: int = 0,
 ) -> bytes:
     """Procedural PBR wood plank texture with longitudinal grain streaks & plank tone variation."""
-    _require_numpy()
-    rng = np.random.default_rng(seed)
-    c0 = np.array(_parse_rgb_u8(base), dtype=np.float32)
-    c1 = np.array(_parse_rgb_u8(grain), dtype=np.float32)
-    y = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
-    x = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
-    plank_idx = np.floor(x * max(1, planks)).astype(np.int32) % max(1, planks)
-    plank_tone = rng.uniform(0.86, 1.12, size=max(1, planks)).astype(np.float32)[plank_idx]
-    plank_phase = rng.uniform(0.0, 6.283, size=max(1, planks)).astype(np.float32)[plank_idx]
-    ring = np.sin((x * max(1, planks) * 9.0 + np.sin(y * 7.5 + plank_phase) * 0.55) * math.pi)
-    fine = np.sin((x * max(1, planks) * 34.0 + y * 2.0 + plank_phase) * math.pi) * 0.25
-    t = np.clip(0.5 + 0.35 * ring + fine, 0.0, 1.0)
-    rgb = (c0 * (1.0 - t[..., None]) + c1 * t[..., None]) * plank_tone[..., None]
-    # Crisp dark plank seams
-    seam_x = (x[0] * max(1, planks)) % 1.0
-    seam = (seam_x < 0.025) | (seam_x > 0.975)
-    rgb[:, seam] *= 0.42
-    # Cross joints staggered per plank
-    joint_y = (y * 2.0 + (plank_idx % 2) * 0.5) % 1.0
-    rgb[joint_y < 0.012] *= 0.50
-    return _encode_png_rgb(np.clip(rgb, 0, 255).astype(np.uint8))
+    return _texture_by_engine(
+        "wood", w, h, base=_parse_rgb_u8(base), grain=_parse_rgb_u8(grain), planks=int(planks), seed=_seed(seed)
+    )
 
 
 def tex_concrete(
@@ -222,25 +197,9 @@ def tex_concrete(
     seed: int = 0,
 ) -> bytes:
     """Procedural concrete / asphalt / stone texture with multi-scale grain and optional joints."""
-    _require_numpy()
-    rng = np.random.default_rng(seed)
-    c0 = np.array(_parse_rgb_u8(base), dtype=np.float32)
-    fine = rng.normal(0.0, speck, size=(h, w, 1)).astype(np.float32)
-    coarse_small = rng.normal(0.0, speck * 0.7, size=(max(4, h // 8), max(4, w // 8))).astype(
-        np.float32
+    return _texture_by_engine(
+        "concrete", w, h, base=_parse_rgb_u8(base), speck=float(speck), tiles=int(tiles), seed=_seed(seed)
     )
-    coarse_img = Image.fromarray(
-        np.clip((coarse_small + 0.5) * 255.0, 0, 255).astype(np.uint8), mode="L"
-    ).resize((w, h), Image.BILINEAR)
-    coarse = (np.asarray(coarse_img, dtype=np.float32) / 255.0 - 0.5)[..., None]
-    rgb = c0 * (1.0 + fine + coarse)
-    if tiles > 0:
-        y = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
-        x = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
-        gx = (x * tiles) % 1.0
-        gy = (y * tiles) % 1.0
-        rgb[(gx < 0.02) | (gy < 0.02)] *= 0.65
-    return _encode_png_rgb(np.clip(rgb, 0, 255).astype(np.uint8))
 
 
 def tex_checker(
@@ -251,14 +210,7 @@ def tex_checker(
     cells: int = 8,
 ) -> bytes:
     """Crisp procedural checkerboard texture."""
-    _require_numpy()
-    ca = np.array(_parse_rgb_u8(a), dtype=np.uint8)
-    cb = np.array(_parse_rgb_u8(b), dtype=np.uint8)
-    yi = (np.arange(h) * cells // h)[:, None]
-    xi = (np.arange(w) * cells // w)[None, :]
-    mask = ((xi + yi) & 1) == 0
-    rgb = np.where(mask[..., None], ca, cb)
-    return _encode_png_rgb(rgb)
+    return _texture_by_engine("checker", w, h, a=_parse_rgb_u8(a), b=_parse_rgb_u8(b), cells=int(cells))
 
 
 def tex_stripes(
@@ -270,17 +222,9 @@ def tex_stripes(
     vertical: bool = False,
 ) -> bytes:
     """Procedural stripe texture (road markings, wallpapers, awnings, banners)."""
-    _require_numpy()
-    ca = np.array(_parse_rgb_u8(a), dtype=np.uint8)
-    cb = np.array(_parse_rgb_u8(b), dtype=np.uint8)
-    if vertical:
-        idx = (np.arange(w) * bands // w)[None, :]
-        mask = np.broadcast_to((idx & 1) == 0, (h, w))
-    else:
-        idx = (np.arange(h) * bands // h)[:, None]
-        mask = np.broadcast_to((idx & 1) == 0, (h, w))
-    rgb = np.where(mask[..., None], ca, cb)
-    return _encode_png_rgb(rgb)
+    return _texture_by_engine(
+        "stripes", w, h, a=_parse_rgb_u8(a), b=_parse_rgb_u8(b), bands=int(bands), vertical=bool(vertical)
+    )
 
 
 def tex_water(
@@ -291,20 +235,9 @@ def tex_water(
     seed: int = 0,
 ) -> bytes:
     """Procedural rippling water texture for rivers, bays, and pools."""
-    _require_numpy()
-    rng = np.random.default_rng(seed)
-    c0 = np.array(_parse_rgb_u8(deep), dtype=np.float32)
-    c1 = np.array(_parse_rgb_u8(highlight), dtype=np.float32)
-    y = np.linspace(0.0, 2.0 * math.pi, h, dtype=np.float32)[:, None]
-    x = np.linspace(0.0, 2.0 * math.pi, w, dtype=np.float32)[None, :]
-    wave = (
-        0.45 * np.sin(y * 14.0 + np.sin(x * 3.0) * 1.4)
-        + 0.30 * np.sin(y * 23.0 - x * 4.0 + 1.1)
-        + 0.25 * np.sin(y * 37.0 + x * 7.0 + 2.3)
+    return _texture_by_engine(
+        "water", w, h, deep=_parse_rgb_u8(deep), highlight=_parse_rgb_u8(highlight), seed=_seed(seed)
     )
-    shimmer = np.clip(0.45 + 0.45 * wave + rng.normal(0.0, 0.04, size=(h, w)), 0.0, 1.0)
-    rgb = c0 * (1.0 - shimmer[..., None]) + c1 * shimmer[..., None]
-    return _encode_png_rgb(np.clip(rgb, 0, 255).astype(np.uint8))
 
 
 def tex_gradient(
@@ -315,21 +248,18 @@ def tex_gradient(
     horizon: str | Sequence[float] | None = None,
 ) -> bytes:
     """Vertical gradient texture (skies, walls, environment panoramas)."""
-    _require_numpy()
-    ct = np.array(_parse_rgb_u8(top), dtype=np.float32)
-    cb = np.array(_parse_rgb_u8(bottom), dtype=np.float32)
-    t = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None, None]
-    if horizon is None:
-        col = ct * (1.0 - t) + cb * t
-    else:
-        ch = np.array(_parse_rgb_u8(horizon), dtype=np.float32)
-        upper = ct * (1.0 - np.clip(t * 2.0, 0.0, 1.0)) + ch * np.clip(t * 2.0, 0.0, 1.0)
-        lower = ch * (1.0 - np.clip((t - 0.5) * 2.0, 0.0, 1.0)) + cb * np.clip(
-            (t - 0.5) * 2.0, 0.0, 1.0
-        )
-        col = np.where(t <= 0.5, upper, lower)
-    rgb = np.broadcast_to(col, (h, w, 3))
-    return _encode_png_rgb(np.clip(rgb, 0, 255).astype(np.uint8))
+    made_with = {"top": _parse_rgb_u8(top), "bottom": _parse_rgb_u8(bottom)}
+    if horizon is not None:
+        made_with["horizon"] = _parse_rgb_u8(horizon)
+    return _texture_by_engine("gradient", w, h, **made_with)
+
+
+def _seed(seed: int) -> int:
+    """A seed as the engine takes one: a whole number of 64 bits, not negative."""
+    seed = int(seed)
+    if seed < 0:
+        raise ValueError(f"a seed is not negative, got {seed}")
+    return seed & 0xFFFFFFFFFFFFFFFF
 
 
 @dataclass(frozen=True)
@@ -349,344 +279,6 @@ class Material:
     alpha_cutoff: float | None = None
     # Written as the glTF material's `extras` (plain JSON; keys are sorted when written).
     extras: dict | None = field(default=None, hash=False)
-
-    def _effective_rgba(self) -> tuple[float, float, float, float]:
-        r, g, b, a = _parse_color_linear_rgba(self.color)
-        if self.alpha is not None:
-            a = max(0.0, min(1.0, float(self.alpha)))
-        return (r, g, b, a)
-
-    def _key(self) -> tuple:
-        c = self._effective_rgba()
-        em = _parse_color_linear(self.emissive) if self.emissive is not None else None
-        tex_h = hashlib.sha256(self.texture).digest() if self.texture is not None else None
-        am = self.alpha_mode.upper() if self.alpha_mode else ("BLEND" if c[3] < 0.999 else "OPAQUE")
-        ac = round(float(self.alpha_cutoff), 4) if self.alpha_cutoff is not None else None
-        return (
-            tuple(round(v, 5) for v in c),
-            round(max(0.045, min(1.0, float(self.roughness))), 4),
-            round(max(0.0, min(1.0, float(self.metallic))), 4),
-            tuple(round(v, 5) for v in em) if em is not None else None,
-            round(max(0.0, float(self.emissive_strength)), 4),
-            tex_h,
-            bool(self.double_sided),
-            bool(self.unlit),
-            am,
-            ac,
-            json.dumps(_canonical_extras(self.extras, "Material.extras"), separators=(",", ":"), allow_nan=False)
-            if self.extras is not None
-            else None,
-        )
-
-
-def _euler_xyz_to_quat(rx_deg: float, ry_deg: float, rz_deg: float) -> tuple[float, float, float, float]:
-    """Euler XYZ degrees -> unit quaternion `(x, y, z, w)` matching glTF node rotation."""
-    hx = math.radians(rx_deg) * 0.5
-    hy = math.radians(ry_deg) * 0.5
-    hz = math.radians(rz_deg) * 0.5
-    cx, sx = math.cos(hx), math.sin(hx)
-    cy, sy = math.cos(hy), math.sin(hy)
-    cz, sz = math.cos(hz), math.sin(hz)
-    # q = qz * qy * qx
-    x = sx * cy * cz - cx * sy * sz
-    y = cx * sy * cz + sx * cy * sz
-    z = cx * cy * sz - sx * sy * cz
-    w = cx * cy * cz + sx * sy * sz
-    return (x, y, z, w)
-
-
-def _normalize3(v: Vec3) -> Vec3:
-    l = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
-    if l < 1e-12:
-        return (0.0, 1.0, 0.0)
-    return (v[0] / l, v[1] / l, v[2] / l)
-
-
-def _cross3(a: Vec3, b: Vec3) -> Vec3:
-    return (
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    )
-
-
-def _sub3(a: Vec3, b: Vec3) -> Vec3:
-    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
-
-
-def _add3(a: Vec3, b: Vec3) -> Vec3:
-    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
-
-
-def _scale3(a: Vec3, s: float) -> Vec3:
-    return (a[0] * s, a[1] * s, a[2] * s)
-
-
-def _compute_vertex_normals_numpy(xp, positions, indices):
-    """`_compute_vertex_normals` in NumPy, or None when the input is not plain numeric arrays.
-
-    Every float64 operation is done in the order the loop below does it (`bincount` adds a
-    vertex's triangles one after another, as the loop does), so both give the same bytes.
-    """
-    try:
-        p = xp.asarray(positions, dtype=xp.float64)
-        idx = xp.asarray(indices)
-    except (TypeError, ValueError):
-        return None
-    if p.ndim != 2 or p.shape[1] < 3 or idx.ndim != 1 or idx.dtype.kind not in "iu" or len(p) == 0:
-        return None
-    n_tri = idx.size // 3
-    if n_tri == 0 or int(idx.min()) < 0 or int(idx.max()) >= len(p):
-        return None
-    tri = idx[: n_tri * 3].astype(xp.intp).reshape(-1, 3)
-    p0 = p[tri[:, 0], :3]
-    a = p[tri[:, 1], :3] - p0
-    b = p[tri[:, 2], :3] - p0
-    cross = (
-        a[:, 1] * b[:, 2] - a[:, 2] * b[:, 1],
-        a[:, 2] * b[:, 0] - a[:, 0] * b[:, 2],
-        a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0],
-    )
-    flat = tri.reshape(-1)
-    acc = xp.empty((len(p), 3), dtype=xp.float64)
-    for c in range(3):
-        acc[:, c] = xp.bincount(flat, weights=xp.repeat(cross[c], 3), minlength=len(p))
-    length = xp.sqrt(acc[:, 0] * acc[:, 0] + acc[:, 1] * acc[:, 1] + acc[:, 2] * acc[:, 2])
-    flat_face = length < 1e-12
-    with xp.errstate(divide="ignore", invalid="ignore"):
-        out = acc / length[:, None]
-    out[flat_face] = (0.0, 1.0, 0.0)
-    return out
-
-
-def _compute_vertex_normals(
-    positions: Sequence[Vec3], indices: Sequence[int]
-) -> Sequence[Vec3]:
-    xp = _np()
-    if xp is not None:
-        fast = _compute_vertex_normals_numpy(xp, positions, indices)
-        if fast is not None:
-            return fast
-    positions = _plain(positions)
-    indices = _plain(indices)
-    acc = [[0.0, 0.0, 0.0] for _ in range(len(positions))]
-    for i in range(0, len(indices) - 2, 3):
-        i0, i1, i2 = indices[i], indices[i + 1], indices[i + 2]
-        p0, p1, p2 = positions[i0], positions[i1], positions[i2]
-        n = _cross3(_sub3(p1, p0), _sub3(p2, p0))
-        for idx in (i0, i1, i2):
-            acc[idx][0] += n[0]
-            acc[idx][1] += n[1]
-            acc[idx][2] += n[2]
-    return [_normalize3((a[0], a[1], a[2])) for a in acc]
-
-
-class _BinBuilder:
-    """Append-only 4-byte-aligned glTF binary buffer builder."""
-
-    def __init__(self) -> None:
-        self.buf = bytearray()
-        self.views: list[dict] = []
-        self.accessors: list[dict] = []
-
-    def _align4(self) -> None:
-        rem = len(self.buf) & 3
-        if rem:
-            self.buf.extend(b"\x00" * (4 - rem))
-
-    def push_bytes(self, data: bytes, target: int | None = None) -> int:
-        self._align4()
-        offset = len(self.buf)
-        self.buf.extend(data)
-        self._align4()
-        view: dict = {"buffer": 0, "byteOffset": offset, "byteLength": len(data)}
-        if target is not None:
-            view["target"] = target
-        self.views.append(view)
-        return len(self.views) - 1
-
-    @staticmethod
-    def _pack_f32_numpy(values, arity: int, with_bounds: bool):
-        """`(bytes, count, bounds)` through NumPy, or None to leave the input to `_pack_f32_stdlib`."""
-        xp = _np()
-        if xp is None:
-            return None
-        try:
-            arr = xp.asarray(values)
-        except (TypeError, ValueError):
-            return None
-        if arr.dtype.kind not in "fiu" or arr.size == 0:
-            return None
-        if arity == 1:
-            if arr.ndim != 1:
-                return None
-        elif arr.ndim != 2 or arr.shape[1] < arity:
-            return None
-        else:
-            arr = arr[:, :arity]
-        with xp.errstate(over="ignore", invalid="ignore"):
-            packed = xp.ascontiguousarray(arr, dtype="<f4")
-        if not bool(xp.isfinite(packed).all()):
-            return None  # the stdlib packer decides what a non-finite or too-large value does
-        bounds = None
-        if with_bounds:
-            # Bounds are taken from the values as given (not the rounded f32), as the stdlib path does.
-            lo = arr.min(axis=0)
-            hi = arr.max(axis=0)
-            if arity == 1:
-                bounds = ([float(lo) + 0.0], [float(hi) + 0.0])
-            else:
-                bounds = ([float(v) + 0.0 for v in lo], [float(v) + 0.0 for v in hi])
-        return packed.tobytes(), int(arr.shape[0]), bounds
-
-    @staticmethod
-    def _pack_f32_stdlib(values, arity: int, with_bounds: bool):
-        values = _plain(values)
-        if arity == 1:
-            flat = [float(v) for v in values]
-            count = len(flat)
-        else:
-            flat = []
-            count = len(values)
-            for row in values:
-                for c in range(arity):
-                    flat.append(float(row[c]))
-        raw = struct.pack(f"<{len(flat)}f", *flat) if flat else b""
-        bounds = None
-        if with_bounds and count > 0:
-            # `+ 0.0` writes a negative zero bound as `0.0` whichever of the two zeros came first.
-            if arity == 1:
-                bounds = ([min(flat) + 0.0], [max(flat) + 0.0])
-            else:
-                bounds = (
-                    [min(flat[c::arity]) + 0.0 for c in range(arity)],
-                    [max(flat[c::arity]) + 0.0 for c in range(arity)],
-                )
-        return raw, count, bounds
-
-    def push_f32_vec(
-        self,
-        values: Sequence[Sequence[float]] | Sequence[float],
-        arity: int,
-        with_bounds: bool = False,
-        target: int | None = None,
-    ) -> int:
-        """Append float32 scalars or vectors; `values` may be nested sequences or a NumPy array."""
-        packed = self._pack_f32_numpy(values, arity, with_bounds)
-        if packed is None:
-            packed = self._pack_f32_stdlib(values, arity, with_bounds)
-        raw, count, bounds = packed
-        bv = self.push_bytes(raw, target=target)
-        type_name = {1: "SCALAR", 2: "VEC2", 3: "VEC3", 4: "VEC4"}[arity]
-        acc: dict = {
-            "bufferView": bv,
-            "componentType": 5126,
-            "count": count,
-            "type": type_name,
-        }
-        if bounds is not None:
-            acc["min"] = bounds[0]
-            acc["max"] = bounds[1]
-        self.accessors.append(acc)
-        return len(self.accessors) - 1
-
-    def push_indices(self, indices: Sequence[int], force_u32: bool = False) -> int:
-        """Append triangle indices as u16 when they fit (u32 otherwise, or always with `force_u32`)."""
-        raw = None
-        xp = _np()
-        if xp is not None:
-            try:
-                arr = xp.asarray(indices)
-            except (TypeError, ValueError):
-                arr = None
-            if arr is not None and arr.ndim == 1 and arr.dtype.kind in "iu" and arr.size > 0:
-                lo, hi = int(arr.min()), int(arr.max())
-                if lo >= 0 and hi <= 0xFFFFFFFF:
-                    count, min_idx, max_idx = int(arr.size), lo, hi
-                    # glTF 2.0 §3.7.2.1 reserves 65535 (`0xFFFF`) for primitive restart in UNSIGNED_SHORT.
-                    comp = 5125 if (force_u32 or max_idx >= 65535) else 5123
-                    raw = arr.astype("<u4" if comp == 5125 else "<u2").tobytes()
-        if raw is None:
-            indices = _plain(indices)
-            count = len(indices)
-            min_idx = int(min(indices)) if count > 0 else 0
-            max_idx = int(max(indices)) if count > 0 else 0
-            if force_u32 or max_idx >= 65535:
-                raw = struct.pack(f"<{count}I", *indices) if count else b""
-                comp = 5125
-            else:
-                raw = struct.pack(f"<{count}H", *indices) if count else b""
-                comp = 5123
-        bv = self.push_bytes(raw, target=34963)
-        self.accessors.append(
-            {
-                "bufferView": bv,
-                "componentType": comp,
-                "count": count,
-                "type": "SCALAR",
-                "min": [min_idx],
-                "max": [max_idx],
-            }
-        )
-        return len(self.accessors) - 1
-
-    def push_u16_vec4(self, values: Sequence[Sequence[int]], target: int | None = 34962) -> int:
-        raw = None
-        xp = _np()
-        if xp is not None:
-            try:
-                arr = xp.asarray(values)
-            except (TypeError, ValueError):
-                arr = None
-            if (
-                arr is not None
-                and arr.ndim == 2
-                and arr.shape[1] >= 4
-                and arr.dtype.kind in "iu"
-                and arr.size > 0
-                and int(arr.min()) >= 0
-                and int(arr.max()) <= 0xFFFF
-            ):
-                count = int(arr.shape[0])
-                raw = xp.ascontiguousarray(arr[:, :4], dtype="<u2").tobytes()
-        if raw is None:
-            values = _plain(values)
-            count = len(values)
-            flat: list[int] = []
-            for row in values:
-                flat.extend((int(row[0]), int(row[1]), int(row[2]), int(row[3])))
-            raw = struct.pack(f"<{len(flat)}H", *flat) if flat else b""
-        bv = self.push_bytes(raw, target=target)
-        self.accessors.append(
-            {
-                "bufferView": bv,
-                "componentType": 5123,
-                "count": count,
-                "type": "VEC4",
-            }
-        )
-        return len(self.accessors) - 1
-
-    def push_mat4_f32(self, matrices: Sequence[Sequence[float]]) -> int:
-        """Push column-major 4x4 float32 matrices (glTF `MAT4`, e.g., `inverseBindMatrices`)."""
-        count = len(matrices)
-        flat: list[float] = []
-        for m in matrices:
-            if len(m) != 16:
-                raise ValueError(f"MAT4 entry requires 16 floats, got {len(m)}")
-            flat.extend(float(v) for v in m)
-        raw = struct.pack(f"<{len(flat)}f", *flat) if flat else b""
-        # glTF 2.0 §3.7.3.1: inverseBindMatrices bufferViews must omit `target`.
-        bv = self.push_bytes(raw, target=None)
-        self.accessors.append(
-            {
-                "bufferView": bv,
-                "componentType": 5126,
-                "count": count,
-                "type": "MAT4",
-            }
-        )
-        return len(self.accessors) - 1
 
 
 def _coerce_material(
@@ -744,8 +336,71 @@ def _coerce_scale(scale: float | Sequence[float]) -> Vec3:
     return (float(scale[0]), float(scale[1]), float(scale[2]))
 
 
+def _f64_rows(values, arity: int) -> bytes:
+    """Rows of `arity` numbers (the first `arity` of each) as little-endian 64-bit floats: how
+    a scene's arrays go to the engine, which keeps every digit they were given with."""
+    xp = _np()
+    if xp is not None:
+        try:
+            arr = xp.asarray(values)
+        except (TypeError, ValueError):
+            arr = None
+        if arr is not None and arr.dtype.kind in "fiu" and arr.ndim == 2 and arr.shape[1] >= arity:
+            return xp.ascontiguousarray(arr[:, :arity], dtype="<f8").tobytes()
+    values = _plain(values)
+    flat = [float(row[c]) for row in values for c in range(arity)]
+    return struct.pack(f"<{len(flat)}d", *flat) if flat else b""
+
+
+def _u32_run(indices) -> bytes:
+    """Triangle indices as little-endian 32-bit unsigned integers."""
+    xp = _np()
+    if xp is not None:
+        try:
+            arr = xp.asarray(indices)
+        except (TypeError, ValueError):
+            arr = None
+        if arr is not None and arr.ndim == 1 and arr.dtype.kind in "iu" and arr.size > 0:
+            return arr.astype("<u4").tobytes()
+    indices = _plain(indices)
+    return struct.pack(f"<{len(indices)}I", *indices)
+
+
+def _u16_rows4(values) -> bytes:
+    """Rows of four joint indices as little-endian 16-bit unsigned integers."""
+    xp = _np()
+    if xp is not None:
+        try:
+            arr = xp.asarray(values)
+        except (TypeError, ValueError):
+            arr = None
+        if (
+            arr is not None
+            and arr.ndim == 2
+            and arr.shape[1] >= 4
+            and arr.dtype.kind in "iu"
+            and arr.size > 0
+            and int(arr.min()) >= 0
+            and int(arr.max()) <= 0xFFFF
+        ):
+            return xp.ascontiguousarray(arr[:, :4], dtype="<u2").tobytes()
+    values = _plain(values)
+    flat: list[int] = []
+    for row in values:
+        flat.extend((int(row[0]), int(row[1]), int(row[2]), int(row[3])))
+    return struct.pack(f"<{len(flat)}H", *flat) if flat else b""
+
+
+def _vec3(v) -> list[float]:
+    return [float(v[0]), float(v[1]), float(v[2])]
+
+
 class Scene3D:
-    """Declarative pure-Python 3D scene graph that compiles to binary glTF 2.0 (`.glb`).
+    """Declarative 3D scene graph that the engine compiles to binary glTF 2.0 (`.glb`).
+
+    A scene is a record of what was added to it, in order: nothing is computed here. The
+    engine makes the meshes, the normals, the buffers and the file when the scene is written
+    (`to_glb_bytes`, `save`), in one run of `kerf scene`.
 
     Coordinate system follows glTF 2.0 standard: `+X` right, `+Y` up, `+Z` toward viewer.
     """
@@ -754,32 +409,27 @@ class Scene3D:
         self.name = name
         # Written as the glTF `asset.extras` (plain JSON; keys are sorted when written).
         self.asset_extras: dict | None = asset_extras
-        self._bin = _BinBuilder()
+        self._ops: list[dict] = []
+        # The arrays and images the ops name, as the bytes of the files the engine reads.
+        self._files: list[bytes] = []
+        # One entry per node, in the file's order: its `name`, and its `mesh` where it has one.
         self._nodes: list[dict] = []
-        self._root_nodes: list[int] = []
         self._parent_stack: list[int] = []
-        self._meshes: list[dict] = []
-        self._materials: list[dict] = []
-        self._material_cache: dict[tuple, int] = {}
-        self._textures: list[dict] = []
-        self._images: list[dict] = []
-        self._image_cache: dict[bytes, int] = {}
-        self._skins: list[dict] = []
-        self._animations: list[dict] = []
+        self._mesh_count = 0
+        self._texture_of: dict[bytes, int] = {}
         self._node_by_name: dict[str, int] = {}
-        self._extensions_used: set[str] = set()
+
+    def _file(self, data: bytes) -> str:
+        self._files.append(data)
+        return f"f{len(self._files) - 1}.bin"
 
     def _register_texture(self, png_bytes: bytes) -> int:
         digest = hashlib.sha256(png_bytes).digest()
-        if digest in self._image_cache:
-            return self._image_cache[digest]
-        bv = self._bin.push_bytes(png_bytes)
-        img_idx = len(self._images)
-        self._images.append({"bufferView": bv, "mimeType": "image/png"})
-        tex_idx = len(self._textures)
-        self._textures.append({"source": img_idx, "sampler": 0})
-        self._image_cache[digest] = tex_idx
-        return tex_idx
+        if digest in self._texture_of:
+            return self._texture_of[digest]
+        self._ops.append({"op": "texture", "path": self._file(png_bytes)})
+        self._texture_of[digest] = len(self._texture_of)
+        return self._texture_of[digest]
 
     def add_texture(self, png_bytes: bytes) -> int:
         """Embed a PNG as an image + texture and return the TEXTURE index.
@@ -797,87 +447,67 @@ class Scene3D:
         node_idx = self._node_by_name[node] if isinstance(node, str) else int(node)
         if node_idx < 0 or node_idx >= len(self._nodes):
             raise IndexError(f"set_node_extras index {node_idx} out of range [0, {len(self._nodes) - 1}]")
-        if extras is None:
-            self._nodes[node_idx].pop("extras", None)
-        else:
-            self._nodes[node_idx]["extras"] = _canonical_extras(extras, "node extras")
+        self._ops.append(
+            {
+                "op": "node_extras",
+                "node": node_idx,
+                "extras": None if extras is None else _canonical_extras(extras, "node extras"),
+            }
+        )
 
-    def _register_material(self, mat: Material) -> int:
-        key = mat._key()
-        if key in self._material_cache:
-            return self._material_cache[key]
-        r, g, b, a = mat._effective_rgba()
-        pbr: dict = {
-            "baseColorFactor": [r, g, b, a],
-            "metallicFactor": max(0.0, min(1.0, float(mat.metallic))),
-            "roughnessFactor": max(0.045, min(1.0, float(mat.roughness))),
+    def _material_spec(self, mat: Material) -> dict:
+        """A material as the engine is told it; its texture embedded where it is new."""
+        spec: dict = {
+            "color": _colour_spec(mat.color),
+            "roughness": float(mat.roughness),
+            "metallic": float(mat.metallic),
+            "emissive_strength": float(mat.emissive_strength),
+            "double_sided": bool(mat.double_sided),
+            "unlit": bool(mat.unlit),
         }
-        if mat.texture is not None:
-            tex_idx = self._register_texture(mat.texture)
-            pbr["baseColorTexture"] = {"index": tex_idx}
-        entry: dict = {
-            "pbrMetallicRoughness": pbr,
-            "doubleSided": bool(mat.double_sided),
-        }
-        eff_alpha_mode = mat.alpha_mode.upper() if mat.alpha_mode else ("BLEND" if a < 0.999 else None)
-        if eff_alpha_mode and eff_alpha_mode != "OPAQUE":
-            entry["alphaMode"] = eff_alpha_mode
-            if eff_alpha_mode == "MASK" and mat.alpha_cutoff is not None:
-                entry["alphaCutoff"] = max(0.0, min(1.0, float(mat.alpha_cutoff)))
-        exts: dict = {}
         if mat.emissive is not None:
-            er, eg, eb = _parse_color_linear(mat.emissive)
-            entry["emissiveFactor"] = [er, eg, eb]
-            if mat.emissive_strength != 1.0:
-                exts["KHR_materials_emissive_strength"] = {
-                    "emissiveStrength": max(0.0, float(mat.emissive_strength))
-                }
-                self._extensions_used.add("KHR_materials_emissive_strength")
-        if mat.unlit:
-            exts["KHR_materials_unlit"] = {}
-            self._extensions_used.add("KHR_materials_unlit")
-        if exts:
-            entry["extensions"] = exts
+            spec["emissive"] = _colour_spec(mat.emissive)
+        if mat.alpha is not None:
+            spec["alpha"] = float(mat.alpha)
+        if mat.alpha_mode:
+            spec["alpha_mode"] = str(mat.alpha_mode)
+        if mat.alpha_cutoff is not None:
+            spec["alpha_cutoff"] = float(mat.alpha_cutoff)
         if mat.extras is not None:
-            entry["extras"] = _canonical_extras(mat.extras, "Material.extras")
-        idx = len(self._materials)
-        self._materials.append(entry)
-        self._material_cache[key] = idx
-        return idx
+            spec["extras"] = _canonical_extras(mat.extras, "Material.extras")
+        if mat.texture is not None:
+            spec["texture"] = self._register_texture(mat.texture)
+        return spec
 
-    def _add_node(
+    def _node_spec(
         self,
         name: str | None = None,
         pos: Vec3 = (0.0, 0.0, 0.0),
         rot: Vec3 = (0.0, 0.0, 0.0),
         scale: float | Vec3 = (1.0, 1.0, 1.0),
-        mesh_idx: int | None = None,
         extras: dict | None = None,
-    ) -> int:
+    ) -> dict:
+        spec: dict = {"pos": _vec3(pos), "rot": _vec3(rot), "scale": list(_coerce_scale(scale))}
+        if name:
+            spec["name"] = name
+        if extras is not None:
+            spec["extras"] = _canonical_extras(extras, "node extras")
+        if self._parent_stack:
+            spec["parent"] = self._parent_stack[-1]
+        return spec
+
+    def _new_node(self, name: str | None = None, mesh: bool = False) -> int:
+        """Count the node an op makes, as the engine will number it."""
         node: dict = {}
         if name:
             node["name"] = name
-        if mesh_idx is not None:
-            node["mesh"] = mesh_idx
-        if any(abs(v) > 1e-9 for v in pos):
-            node["translation"] = [float(pos[0]), float(pos[1]), float(pos[2])]
-        if any(abs(v) > 1e-9 for v in rot):
-            qx, qy, qz, qw = _euler_xyz_to_quat(rot[0], rot[1], rot[2])
-            node["rotation"] = [qx, qy, qz, qw]
-        sc = _coerce_scale(scale)
-        if any(abs(v - 1.0) > 1e-9 for v in sc):
-            node["scale"] = [sc[0], sc[1], sc[2]]
-        if extras is not None:
-            node["extras"] = _canonical_extras(extras, "node extras")
+        if mesh:
+            node["mesh"] = self._mesh_count
+            self._mesh_count += 1
         idx = len(self._nodes)
         self._nodes.append(node)
         if name:
             self._node_by_name[name] = idx
-        if self._parent_stack:
-            parent = self._nodes[self._parent_stack[-1]]
-            parent.setdefault("children", []).append(idx)
-        else:
-            self._root_nodes.append(idx)
         return idx
 
     @contextlib.contextmanager
@@ -890,12 +520,47 @@ class Scene3D:
         extras: dict | None = None,
     ):
         """Context manager grouping child geometry under a shared transform node."""
-        idx = self._add_node(name=name, pos=pos, rot=rot, scale=scale, extras=extras)
+        self._ops.append({"op": "group", "node": self._node_spec(name, pos, rot, scale, extras)})
+        idx = self._new_node(name)
         self._parent_stack.append(idx)
         try:
             yield idx
         finally:
             self._parent_stack.pop()
+
+    def _checked_mesh(self, what: str, positions, indices, normals, uvs, colors):
+        """A mesh's arrays as plain rows, having said what does not hold together in them."""
+        indices = _flat_triangles(indices)
+        positions, indices, normals, uvs, colors = (_plain(v) for v in (positions, indices, normals, uvs, colors))
+        if len(positions) == 0 or len(indices) == 0:
+            raise ValueError(f"{what} requires non-empty positions and indices")
+        if len(indices) % 3 != 0:
+            raise ValueError(f"triangle mesh indices must be a multiple of 3, got {len(indices)}")
+        n_pos = len(positions)
+        lo_idx, hi_idx = _index_range(indices)
+        if lo_idx < 0 or hi_idx >= n_pos:
+            raise ValueError(f"mesh indices out of range [0, {n_pos - 1}]")
+        if normals is not None and len(normals) != n_pos:
+            raise ValueError(f"normals length {len(normals)} != positions length {n_pos}")
+        if uvs is not None and len(uvs) != n_pos:
+            raise ValueError(f"uvs length {len(uvs)} != positions length {n_pos}")
+        if colors is not None and len(colors) != n_pos:
+            raise ValueError(f"colors length {len(colors)} != positions length {n_pos}")
+        return positions, indices, normals, uvs, colors
+
+    def _mesh_arrays(self, positions, indices, normals, uvs, colors, indices_u32: bool) -> dict:
+        arrays: dict = {
+            "positions": self._file(_f64_rows(positions, 3)),
+            "indices": self._file(_u32_run(indices)),
+            "indices_u32": bool(indices_u32),
+        }
+        if normals is not None:
+            arrays["normals"] = self._file(_f64_rows(normals, 3))
+        if uvs is not None:
+            arrays["uvs"] = self._file(_f64_rows(uvs, 2))
+        if colors is not None:
+            arrays["colors"] = self._file(_f64_rows(colors, 3))
+        return arrays
 
     def mesh(
         self,
@@ -917,38 +582,20 @@ class Scene3D:
 
         The arrays may be nested sequences or NumPy arrays; `indices` is a flat run or one row of
         three per triangle (a `(T, 3)` array of faces). `indices_u32` always
-        stores 32-bit indices; otherwise 16-bit ones are used when they fit.
+        stores 32-bit indices; otherwise 16-bit ones are used when they fit. Normals left out
+        are worked out from the faces.
         """
-        indices = _flat_triangles(indices)
-        positions, indices, normals, uvs, colors = (_plain(v) for v in (positions, indices, normals, uvs, colors))
-        if len(positions) == 0 or len(indices) == 0:
-            raise ValueError("mesh requires non-empty positions and indices")
-        if len(indices) % 3 != 0:
-            raise ValueError(f"triangle mesh indices must be a multiple of 3, got {len(indices)}")
-        n_pos = len(positions)
-        lo_idx, hi_idx = _index_range(indices)
-        if lo_idx < 0 or hi_idx >= n_pos:
-            raise ValueError(f"mesh indices out of range [0, {n_pos - 1}]")
-        if normals is not None and len(normals) != n_pos:
-            raise ValueError(f"normals length {len(normals)} != positions length {n_pos}")
-        if uvs is not None and len(uvs) != n_pos:
-            raise ValueError(f"uvs length {len(uvs)} != positions length {n_pos}")
-        if colors is not None and len(colors) != n_pos:
-            raise ValueError(f"colors length {len(colors)} != positions length {n_pos}")
-        material = _coerce_material(mat)
-        mat_idx = self._register_material(material)
-        nrm = normals if normals is not None else _compute_vertex_normals(positions, indices)
-        pos_acc = self._bin.push_f32_vec(positions, 3, with_bounds=True, target=34962)
-        nrm_acc = self._bin.push_f32_vec(nrm, 3, target=34962)
-        idx_acc = self._bin.push_indices(indices, force_u32=indices_u32)
-        attrs: dict = {"POSITION": pos_acc, "NORMAL": nrm_acc}
-        if uvs is not None:
-            attrs["TEXCOORD_0"] = self._bin.push_f32_vec(uvs, 2, target=34962)
-        if colors is not None:
-            attrs["COLOR_0"] = self._bin.push_f32_vec(colors, 3, target=34962)
-        mesh_idx = len(self._meshes)
-        self._meshes.append({"primitives": [{"attributes": attrs, "indices": idx_acc, "material": mat_idx}]})
-        return self._add_node(name=name, pos=pos, rot=rot, scale=scale, mesh_idx=mesh_idx, extras=extras)
+        positions, indices, normals, uvs, colors = self._checked_mesh("mesh", positions, indices, normals, uvs, colors)
+        material = self._material_spec(_coerce_material(mat))
+        self._ops.append(
+            {
+                "op": "mesh",
+                **self._mesh_arrays(positions, indices, normals, uvs, colors, indices_u32),
+                "node": self._node_spec(name, pos, rot, scale, extras),
+                "material": material,
+            }
+        )
+        return self._new_node(name, mesh=True)
 
     def skinned_mesh(
         self,
@@ -990,10 +637,16 @@ class Scene3D:
             raise ValueError("skinned_mesh requires non-empty positions and indices")
         if len(indices) % 3 != 0:
             raise ValueError(f"triangle mesh indices must be a multiple of 3, got {len(indices)}")
+        lo_idx, hi_idx = _index_range(indices)
+        if lo_idx < 0 or hi_idx >= n_pos:
+            raise ValueError(f"mesh indices out of range [0, {n_pos - 1}]")
         if len(joints) != n_pos or len(weights) != n_pos:
             raise ValueError(
                 f"joints ({len(joints)}) and weights ({len(weights)}) must match positions ({n_pos})"
             )
+        for label, rows in (("normals", normals), ("uvs", uvs), ("colors", colors)):
+            if rows is not None and len(rows) != n_pos:
+                raise ValueError(f"{label} length {len(rows)} != positions length {n_pos}")
         n_joints = len(joint_anchors)
         if n_joints == 0:
             raise ValueError("skinned_mesh requires at least one joint anchor")
@@ -1013,64 +666,57 @@ class Scene3D:
                         raise ValueError(
                             f"skinned_mesh vertex {vi} joint index {ji} out of range [0, {n_joints - 1}]"
                         )
-        if inverse_bind_matrices is not None and len(inverse_bind_matrices) != n_joints:
-            raise ValueError(
-                f"inverse_bind_matrices length {len(inverse_bind_matrices)} != joint_anchors length {n_joints}"
-            )
         if joint_names is not None and len(joint_names) != n_joints:
             raise ValueError(f"joint_names length {len(joint_names)} != joint_anchors length {n_joints}")
         if joint_extras is not None and len(joint_extras) != n_joints:
             raise ValueError(f"joint_extras length {len(joint_extras)} != joint_anchors length {n_joints}")
+        if inverse_bind_matrices is not None and len(inverse_bind_matrices) != n_joints:
+            raise ValueError(
+                f"inverse_bind_matrices length {len(inverse_bind_matrices)} != joint_anchors length {n_joints}"
+            )
 
-        material = _coerce_material(mat)
-        mat_idx = self._register_material(material)
-        nrm = normals if normals is not None else _compute_vertex_normals(positions, indices)
-        pos_acc = self._bin.push_f32_vec(positions, 3, with_bounds=True, target=34962)
-        nrm_acc = self._bin.push_f32_vec(nrm, 3, target=34962)
-        idx_acc = self._bin.push_indices(indices, force_u32=indices_u32)
-        joints_acc = self._bin.push_u16_vec4(joints, target=34962)
-        weights_acc = self._bin.push_f32_vec(weights, 4, target=34962)
-        attrs: dict = {
-            "POSITION": pos_acc,
-            "NORMAL": nrm_acc,
-            "JOINTS_0": joints_acc,
-            "WEIGHTS_0": weights_acc,
+        op: dict = {
+            "op": "skinned_mesh",
+            "material": self._material_spec(_coerce_material(mat)),
+            **self._mesh_arrays(positions, indices, normals, uvs, colors, indices_u32),
+            "joints": self._file(_u16_rows4(joints)),
+            "weights": self._file(_f64_rows(weights, 4)),
+            "joint_anchors": [_vec3(anchor) for anchor in joint_anchors],
         }
-        if uvs is not None:
-            attrs["TEXCOORD_0"] = self._bin.push_f32_vec(uvs, 2, target=34962)
-        if colors is not None:
-            attrs["COLOR_0"] = self._bin.push_f32_vec(colors, 3, target=34962)
+        if inverse_bind_matrices is not None:
+            flat: list[float] = []
+            for m in inverse_bind_matrices:
+                if len(m) != 16:
+                    raise ValueError(f"MAT4 entry requires 16 floats, got {len(m)}")
+                flat.extend(float(v) for v in m)
+            op["inverse_bind"] = self._file(struct.pack(f"<{len(flat)}f", *flat))
+        names = [str(n) for n in joint_names] if joint_names is not None else [f"handle_{k}" for k in range(n_joints)]
+        if joint_names is not None:
+            op["joint_names"] = names
+        if joint_extras is not None:
+            op["joint_extras"] = [
+                None if e is None else _canonical_extras(e, "node extras") for e in joint_extras
+            ]
+        op["node"] = self._node_spec(name, extras=extras)
+        self._ops.append(op)
+        joint_nodes = [self._new_node(jname) for jname in names]
+        return (self._new_node(name, mesh=True), joint_nodes)
 
-        joint_nodes: list[int] = []
-        inv_bind_mats: list[list[float]] = []
-        for k, anchor in enumerate(joint_anchors):
-            ax, ay, az = float(anchor[0]), float(anchor[1]), float(anchor[2])
-            jname = joint_names[k] if joint_names is not None else f"handle_{k}"
-            jn = self._add_node(
-                name=jname, pos=(ax, ay, az), extras=joint_extras[k] if joint_extras is not None else None
-            )
-            joint_nodes.append(jn)
-            if inverse_bind_matrices is not None:
-                inv_bind_mats.append([float(v) for v in inverse_bind_matrices[k]])
-                continue
-            # Column-major T(-anchor) so `T(anchor) * T(-anchor) = I` at bind pose.
-            inv_bind_mats.append(
-                [
-                    1.0, 0.0, 0.0, 0.0,
-                    0.0, 1.0, 0.0, 0.0,
-                    0.0, 0.0, 1.0, 0.0,
-                    -ax, -ay, -az, 1.0,
-                ]
-            )
-        ibm_acc = self._bin.push_mat4_f32(inv_bind_mats)
-        skin_idx = len(self._skins)
-        self._skins.append({"joints": joint_nodes, "inverseBindMatrices": ibm_acc})
-
-        mesh_idx = len(self._meshes)
-        self._meshes.append({"primitives": [{"attributes": attrs, "indices": idx_acc, "material": mat_idx}]})
-        mesh_node = self._add_node(name=name, mesh_idx=mesh_idx, extras=extras)
-        self._nodes[mesh_node]["skin"] = skin_idx
-        return (mesh_node, joint_nodes)
+    def _shape(
+        self,
+        shape: dict,
+        mat: Material,
+        name: str | None,
+        pos: Vec3 = (0.0, 0.0, 0.0),
+        rot: Vec3 = (0.0, 0.0, 0.0),
+        scale: float | Vec3 = (1.0, 1.0, 1.0),
+    ) -> int:
+        """Ask the engine for a shape it makes the mesh of."""
+        material = self._material_spec(mat)
+        self._ops.append(
+            {"op": "shape", "shape": shape, "node": self._node_spec(name, pos, rot, scale), "material": material}
+        )
+        return self._new_node(name, mesh=True)
 
     def box(
         self,
@@ -1084,43 +730,8 @@ class Scene3D:
         name: str | None = None,
     ) -> int:
         """Closed outward-wound axis-aligned box with per-face normals and UVs."""
-        hx, hy, hz = size[0] * 0.5, size[1] * 0.5, size[2] * 0.5
-        us, vs = uv_scale
-        faces = [
-            # +Z front
-            ((-hx, hy, hz), (-hx, -hy, hz), (hx, -hy, hz), (hx, hy, hz), (0.0, 0.0, 1.0)),
-            # -Z back
-            ((hx, hy, -hz), (hx, -hy, -hz), (-hx, -hy, -hz), (-hx, hy, -hz), (0.0, 0.0, -1.0)),
-            # +X right
-            ((hx, hy, hz), (hx, -hy, hz), (hx, -hy, -hz), (hx, hy, -hz), (1.0, 0.0, 0.0)),
-            # -X left
-            ((-hx, hy, -hz), (-hx, -hy, -hz), (-hx, -hy, hz), (-hx, hy, hz), (-1.0, 0.0, 0.0)),
-            # +Y top
-            ((-hx, hy, -hz), (-hx, hy, hz), (hx, hy, hz), (hx, hy, -hz), (0.0, 1.0, 0.0)),
-            # -Y bottom
-            ((-hx, -hy, hz), (-hx, -hy, -hz), (hx, -hy, -hz), (hx, -hy, hz), (0.0, -1.0, 0.0)),
-        ]
-        positions: list[Vec3] = []
-        normals: list[Vec3] = []
-        uvs: list[tuple[float, float]] = []
-        indices: list[int] = []
-        for a, b, c, d, n in faces:
-            base = len(positions)
-            positions.extend((a, b, c, d))
-            normals.extend((n, n, n, n))
-            uvs.extend(((0.0, 0.0), (0.0, vs), (us, vs), (us, 0.0)))
-            indices.extend((base, base + 1, base + 2, base, base + 2, base + 3))
-        return self.mesh(
-            positions,
-            indices,
-            normals=normals,
-            uvs=uvs,
-            mat=_coerce_material(mat),
-            pos=pos,
-            rot=rot,
-            scale=scale,
-            name=name,
-        )
+        shape = {"kind": "box", "size": _vec3(size), "uv_scale": [float(uv_scale[0]), float(uv_scale[1])]}
+        return self._shape(shape, _coerce_material(mat), name, pos, rot, scale)
 
     def beveled_box(
         self,
@@ -1137,85 +748,8 @@ class Scene3D:
         sx, sy, sz = abs(float(size[0])), abs(float(size[1])), abs(float(size[2]))
         if sx < 1e-6 or sy < 1e-6 or sz < 1e-6:
             raise ValueError(f"beveled_box requires positive extents, got {size}")
-        b = max(0.0, min(float(bevel), min(sx, sy, sz) * 0.45))
-        if b < 1e-5:
-            return self.box((sx, sy, sz), pos=pos, rot=rot, scale=scale, mat=mat, name=name)
-        hx, hy, hz = sx * 0.5, sy * 0.5, sz * 0.5
-        ix, iy, iz = hx - b, hy - b, hz - b
-        # Build flat-normal core faces + separate bevel strips and corner chamfers so flat box
-        # faces keep crisp planar normals while every chamfer edge catches GGX specular highlights.
-        positions: list[Vec3] = []
-        normals: list[Vec3] = []
-        uvs: list[tuple[float, float]] = []
-        indices: list[int] = []
-
-        def _add_quad(a: Vec3, b_pt: Vec3, c: Vec3, d: Vec3, n: Vec3) -> None:
-            base = len(positions)
-            nrm = _normalize3(n)
-            positions.extend((a, b_pt, c, d))
-            normals.extend((nrm, nrm, nrm, nrm))
-            uvs.extend(((0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, 0.0)))
-            indices.extend((base, base + 1, base + 2, base, base + 2, base + 3))
-
-        def _add_tri(a: Vec3, b_pt: Vec3, c: Vec3, n: Vec3) -> None:
-            base = len(positions)
-            nrm = _normalize3(n)
-            positions.extend((a, b_pt, c))
-            normals.extend((nrm, nrm, nrm))
-            uvs.extend(((0.0, 0.0), (0.5, 1.0), (1.0, 0.0)))
-            indices.extend((base, base + 1, base + 2))
-
-        # 6 flat inset faces (exact outward axis normals)
-        _add_quad((-ix, iy, hz), (-ix, -iy, hz), (ix, -iy, hz), (ix, iy, hz), (0.0, 0.0, 1.0))
-        _add_quad((ix, iy, -hz), (ix, -iy, -hz), (-ix, -iy, -hz), (-ix, iy, -hz), (0.0, 0.0, -1.0))
-        _add_quad((hx, iy, iz), (hx, -iy, iz), (hx, -iy, -iz), (hx, iy, -iz), (1.0, 0.0, 0.0))
-        _add_quad((-hx, iy, -iz), (-hx, -iy, -iz), (-hx, -iy, iz), (-hx, iy, iz), (-1.0, 0.0, 0.0))
-        _add_quad((-ix, hy, -iz), (-ix, hy, iz), (ix, hy, iz), (ix, hy, -iz), (0.0, 1.0, 0.0))
-        _add_quad((-ix, -hy, iz), (-ix, -hy, -iz), (ix, -hy, -iz), (ix, -hy, iz), (0.0, -1.0, 0.0))
-
-        # 4 vertical edge chamfers (±X, ±Z)
-        _add_quad((ix, iy, hz), (ix, -iy, hz), (hx, -iy, iz), (hx, iy, iz), (1.0, 0.0, 1.0))
-        _add_quad((hx, iy, -iz), (hx, -iy, -iz), (ix, -iy, -hz), (ix, iy, -hz), (1.0, 0.0, -1.0))
-        _add_quad((-ix, iy, -hz), (-ix, -iy, -hz), (-hx, -iy, -iz), (-hx, iy, -iz), (-1.0, 0.0, -1.0))
-        _add_quad((-hx, iy, iz), (-hx, -iy, iz), (-ix, -iy, hz), (-ix, iy, hz), (-1.0, 0.0, 1.0))
-
-        # 4 top edge chamfers (+Y with ±Z, ±X)
-        _add_quad((-ix, hy, iz), (-ix, iy, hz), (ix, iy, hz), (ix, hy, iz), (0.0, 1.0, 1.0))
-        _add_quad((ix, hy, -iz), (ix, iy, -hz), (-ix, iy, -hz), (-ix, hy, -iz), (0.0, 1.0, -1.0))
-        _add_quad((ix, hy, iz), (hx, iy, iz), (hx, iy, -iz), (ix, hy, -iz), (1.0, 1.0, 0.0))
-        _add_quad((-ix, hy, -iz), (-hx, iy, -iz), (-hx, iy, iz), (-ix, hy, iz), (-1.0, 1.0, 0.0))
-
-        # 4 bottom edge chamfers (-Y with ±Z, ±X)
-        _add_quad((-ix, -iy, hz), (-ix, -hy, iz), (ix, -hy, iz), (ix, -iy, hz), (0.0, -1.0, 1.0))
-        _add_quad((ix, -iy, -hz), (ix, -hy, -iz), (-ix, -hy, -iz), (-ix, -iy, -hz), (0.0, -1.0, -1.0))
-        _add_quad((hx, -iy, iz), (ix, -hy, iz), (ix, -hy, -iz), (hx, -iy, -iz), (1.0, -1.0, 0.0))
-        _add_quad((-hx, -iy, -iz), (-ix, -hy, -iz), (-ix, -hy, iz), (-hx, -iy, iz), (-1.0, -1.0, 0.0))
-
-        # 8 triangular corner bevels (±X, ±Y, ±Z), outward-wound CCW
-        for sx_s in (-1.0, 1.0):
-            for sy_s in (-1.0, 1.0):
-                for sz_s in (-1.0, 1.0):
-                    p_x = (sx_s * hx, sy_s * iy, sz_s * iz)
-                    p_y = (sx_s * ix, sy_s * hy, sz_s * iz)
-                    p_z = (sx_s * ix, sy_s * iy, sz_s * hz)
-                    n_c = (sx_s, sy_s, sz_s)
-                    cr = _cross3(_sub3(p_y, p_x), _sub3(p_z, p_x))
-                    if cr[0] * n_c[0] + cr[1] * n_c[1] + cr[2] * n_c[2] >= 0.0:
-                        _add_tri(p_x, p_y, p_z, n_c)
-                    else:
-                        _add_tri(p_x, p_z, p_y, n_c)
-
-        return self.mesh(
-            positions,
-            indices,
-            normals=normals,
-            uvs=uvs,
-            mat=_coerce_material(mat),
-            pos=pos,
-            rot=rot,
-            scale=scale,
-            name=name,
-        )
+        shape = {"kind": "beveled_box", "size": [sx, sy, sz], "bevel": float(bevel)}
+        return self._shape(shape, _coerce_material(mat), name, pos, rot, scale)
 
     def plane(
         self,
@@ -1231,41 +765,14 @@ class Scene3D:
         name: str | None = None,
     ) -> int:
         """Horizontal XZ surface facing `+Y` (floor, ground, lane, road, water)."""
-        nx, nz = max(1, int(subdivs[0])), max(1, int(subdivs[1]))
-        us, vs = uv_scale
-        positions: list[Vec3] = []
-        normals: list[Vec3] = []
-        uvs: list[tuple[float, float]] = []
-        indices: list[int] = []
-        for iz in range(nz + 1):
-            fz = iz / nz
-            z = (fz - 0.5) * depth
-            for ix in range(nx + 1):
-                fx = ix / nx
-                x = (fx - 0.5) * width
-                positions.append((x, 0.0, z))
-                normals.append((0.0, 1.0, 0.0))
-                uvs.append((fx * us, fz * vs))
-        row = nx + 1
-        for iz in range(nz):
-            for ix in range(nx):
-                a = iz * row + ix
-                b = a + 1
-                c = a + row
-                d = c + 1
-                # Outward +Y (CCW viewed from +Y)
-                indices.extend((a, c, d, a, d, b))
-        return self.mesh(
-            positions,
-            indices,
-            normals=normals,
-            uvs=uvs,
-            mat=_coerce_material(mat, double_sided=True),
-            pos=pos,
-            rot=rot,
-            scale=scale,
-            name=name,
-        )
+        shape = {
+            "kind": "plane",
+            "width": float(width),
+            "depth": float(depth),
+            "subdivs": [int(subdivs[0]), int(subdivs[1])],
+            "uv_scale": [float(uv_scale[0]), float(uv_scale[1])],
+        }
+        return self._shape(shape, _coerce_material(mat, double_sided=True), name, pos, rot, scale)
 
     def quad(
         self,
@@ -1280,23 +787,13 @@ class Scene3D:
         name: str | None = None,
     ) -> int:
         """Vertical XY quad facing `+Z` (wall, screen, poster, backdrop)."""
-        hx, hy = width * 0.5, height * 0.5
-        us, vs = uv_scale
-        positions = [(-hx, hy, 0.0), (-hx, -hy, 0.0), (hx, -hy, 0.0), (hx, hy, 0.0)]
-        normals = [(0.0, 0.0, 1.0)] * 4
-        uvs = [(0.0, 0.0), (0.0, vs), (us, vs), (us, 0.0)]
-        indices = [0, 1, 2, 0, 2, 3]
-        return self.mesh(
-            positions,
-            indices,
-            normals=normals,
-            uvs=uvs,
-            mat=_coerce_material(mat, double_sided=True),
-            pos=pos,
-            rot=rot,
-            scale=scale,
-            name=name,
-        )
+        shape = {
+            "kind": "quad",
+            "width": float(width),
+            "height": float(height),
+            "uv_scale": [float(uv_scale[0]), float(uv_scale[1])],
+        }
+        return self._shape(shape, _coerce_material(mat, double_sided=True), name, pos, rot, scale)
 
     def sphere(
         self,
@@ -1311,47 +808,8 @@ class Scene3D:
         name: str | None = None,
     ) -> int:
         """Smooth UV sphere with outward analytical normals."""
-        rings = max(4, rings)
-        segments = max(6, segments)
-        positions: list[Vec3] = []
-        normals: list[Vec3] = []
-        uvs: list[tuple[float, float]] = []
-        indices: list[int] = []
-        for r in range(rings + 1):
-            v = r / rings
-            phi = v * math.pi
-            sp, cp = math.sin(phi), math.cos(phi)
-            for s in range(segments + 1):
-                u = s / segments
-                theta = u * math.tau
-                nx = sp * math.sin(theta)
-                ny = cp
-                nz = sp * math.cos(theta)
-                positions.append((nx * radius, ny * radius, nz * radius))
-                normals.append((nx, ny, nz))
-                uvs.append((u, v))
-        row = segments + 1
-        for r in range(rings):
-            for s in range(segments):
-                a = r * row + s
-                b = a + 1
-                c = a + row
-                d = c + 1
-                if r > 0:
-                    indices.extend((a, c, b))
-                if r < rings - 1:
-                    indices.extend((b, c, d))
-        return self.mesh(
-            positions,
-            indices,
-            normals=normals,
-            uvs=uvs,
-            mat=_coerce_material(mat),
-            pos=pos,
-            rot=rot,
-            scale=scale,
-            name=name,
-        )
+        shape = {"kind": "sphere", "radius": float(radius), "rings": int(rings), "segments": int(segments)}
+        return self._shape(shape, _coerce_material(mat), name, pos, rot, scale)
 
     def cylinder(
         self,
@@ -1368,75 +826,15 @@ class Scene3D:
         name: str | None = None,
     ) -> int:
         """Cylinder / frustum along Y with smooth side normals and flat caps."""
-        rb = float(radius)
-        rt = rb if radius_top is None else float(radius_top)
-        hy = height * 0.5
-        segs = max(6, segments)
-        slope = (rb - rt) / max(height, 1e-6)
-        positions: list[Vec3] = []
-        normals: list[Vec3] = []
-        uvs: list[tuple[float, float]] = []
-        indices: list[int] = []
-        for s in range(segs + 1):
-            u = s / segs
-            th = u * math.tau
-            sx, cz = math.sin(th), math.cos(th)
-            n = _normalize3((sx, slope, cz))
-            positions.append((sx * rt, hy, cz * rt))
-            normals.append(n)
-            uvs.append((u, 0.0))
-            positions.append((sx * rb, -hy, cz * rb))
-            normals.append(n)
-            uvs.append((u, 1.0))
-        for s in range(segs):
-            a = s * 2
-            b = a + 1
-            c = a + 2
-            d = a + 3
-            if rb > 1e-6:
-                indices.extend((a, b, d))
-            if rt > 1e-6:
-                indices.extend((a, d, c))
-        if capped:
-            if rt > 1e-6:
-                tc = len(positions)
-                positions.append((0.0, hy, 0.0))
-                normals.append((0.0, 1.0, 0.0))
-                uvs.append((0.5, 0.5))
-                ring_start = len(positions)
-                for s in range(segs):
-                    th = (s / segs) * math.tau
-                    sx, cz = math.sin(th), math.cos(th)
-                    positions.append((sx * rt, hy, cz * rt))
-                    normals.append((0.0, 1.0, 0.0))
-                    uvs.append((0.5 + 0.5 * sx, 0.5 + 0.5 * cz))
-                for s in range(segs):
-                    indices.extend((tc, ring_start + s, ring_start + (s + 1) % segs))
-            if rb > 1e-6:
-                bc = len(positions)
-                positions.append((0.0, -hy, 0.0))
-                normals.append((0.0, -1.0, 0.0))
-                uvs.append((0.5, 0.5))
-                ring_start = len(positions)
-                for s in range(segs):
-                    th = (s / segs) * math.tau
-                    sx, cz = math.sin(th), math.cos(th)
-                    positions.append((sx * rb, -hy, cz * rb))
-                    normals.append((0.0, -1.0, 0.0))
-                    uvs.append((0.5 + 0.5 * sx, 0.5 + 0.5 * cz))
-                for s in range(segs):
-                    indices.extend((bc, ring_start + (s + 1) % segs, ring_start + s))
-        return self.mesh(
-            positions,
-            indices,
-            normals=normals,
-            uvs=uvs,
-            mat=_coerce_material(mat),
-            pos=pos,
-            rot=rot,
-            scale=scale,
-            name=name,
-        )
+        shape = {
+            "kind": "cylinder",
+            "radius": float(radius),
+            "height": float(height),
+            "radius_top": None if radius_top is None else float(radius_top),
+            "segments": int(segments),
+            "capped": bool(capped),
+        }
+        return self._shape(shape, _coerce_material(mat), name, pos, rot, scale)
 
     def cone(
         self,
@@ -1477,43 +875,14 @@ class Scene3D:
         name: str | None = None,
     ) -> int:
         """Torus lying in the XZ plane (around Y axis)."""
-        major_segs = max(3, int(major_segs))
-        minor_segs = max(3, int(minor_segs))
-        positions: list[Vec3] = []
-        normals: list[Vec3] = []
-        uvs: list[tuple[float, float]] = []
-        indices: list[int] = []
-        for i in range(major_segs + 1):
-            u = i / major_segs
-            phi = u * math.tau
-            cp, sp = math.cos(phi), math.sin(phi)
-            for j in range(minor_segs + 1):
-                v = j / minor_segs
-                th = v * math.tau
-                ct, st = math.cos(th), math.sin(th)
-                r = major + minor * ct
-                positions.append((r * cp, minor * st, r * sp))
-                normals.append((ct * cp, st, ct * sp))
-                uvs.append((u, v))
-        row = minor_segs + 1
-        for i in range(major_segs):
-            for j in range(minor_segs):
-                a = i * row + j
-                b = a + 1
-                c = a + row
-                d = c + 1
-                indices.extend((a, b, d, a, d, c))
-        return self.mesh(
-            positions,
-            indices,
-            normals=normals,
-            uvs=uvs,
-            mat=_coerce_material(mat),
-            pos=pos,
-            rot=rot,
-            scale=scale,
-            name=name,
-        )
+        shape = {
+            "kind": "torus",
+            "major": float(major),
+            "minor": float(minor),
+            "major_segs": int(major_segs),
+            "minor_segs": int(minor_segs),
+        }
+        return self._shape(shape, _coerce_material(mat), name, pos, rot, scale)
 
     def lathe(
         self,
@@ -1529,59 +898,12 @@ class Scene3D:
         """Revolve a 2D `(radius, y)` profile (bottom-to-top) around the Y axis (bowling pins, lamps, vases)."""
         if len(profile_ry) < 2:
             raise ValueError("lathe profile requires at least 2 (radius, y) points")
-        segs = max(6, segments)
-        positions: list[Vec3] = []
-        normals: list[Vec3] = []
-        uvs: list[tuple[float, float]] = []
-        indices: list[int] = []
-        n_p = len(profile_ry)
-        prof = [(max(1e-5, float(r)), float(y)) for r, y in profile_ry]
-        # Normalize descending-Y profiles to ascending bottom-to-top so outward normals and CCW
-        # winding are always outward-facing regardless of input profile order.
-        if prof[-1][1] < prof[0][1]:
-            prof.reverse()
-        # Analytical smooth outward normals welded seamlessly across the u=0/u=1 UV seam.
-        ring_slopes: list[tuple[float, float]] = []
-        for j in range(n_p):
-            j0 = max(0, j - 1)
-            j1 = min(n_p - 1, j + 1)
-            dr = prof[j1][0] - prof[j0][0]
-            dy = prof[j1][1] - prof[j0][1]
-            ln = math.hypot(dr, dy)
-            if ln < 1e-12:
-                ring_slopes.append((1.0, 0.0))
-            else:
-                # Outward normal for ascending y profile is (dy, -dr) normalized.
-                ring_slopes.append((dy / ln, -dr / ln))
-        for j, (r, y) in enumerate(prof):
-            v = j / (n_p - 1)
-            nr, ny = ring_slopes[j]
-            for i in range(segs + 1):
-                u = i / segs
-                th = u * math.tau
-                st, ct = math.sin(th), math.cos(th)
-                positions.append((r * st, y, r * ct))
-                normals.append(_normalize3((nr * st, ny, nr * ct)))
-                uvs.append((u, 1.0 - v))
-        row = segs + 1
-        for j in range(n_p - 1):
-            for i in range(segs):
-                a = j * row + i
-                b = a + 1
-                c = a + row
-                d = c + 1
-                indices.extend((a, b, d, a, d, c))
-        return self.mesh(
-            positions,
-            indices,
-            normals=normals,
-            uvs=uvs,
-            mat=_coerce_material(mat),
-            pos=pos,
-            rot=rot,
-            scale=scale,
-            name=name,
-        )
+        shape = {
+            "kind": "lathe",
+            "profile": [[float(r), float(y)] for r, y in profile_ry],
+            "segments": int(segments),
+        }
+        return self._shape(shape, _coerce_material(mat), name, pos, rot, scale)
 
     def tube(
         self,
@@ -1604,93 +926,14 @@ class Scene3D:
                 raise ValueError(
                     f"tube radius sequence length {len(radii)} != points length {len(points)}"
                 )
-        segs = max(4, int(segments))
-        tangents: list[Vec3] = []
-        for i in range(len(points)):
-            if i == 0:
-                t = _normalize3(_sub3(points[1], points[0]))
-            elif i == len(points) - 1:
-                t = _normalize3(_sub3(points[-1], points[-2]))
-            else:
-                t = _normalize3(_sub3(points[i + 1], points[i - 1]))
-            tangents.append(t)
-        # Initial normal orthogonal to tangents[0]
-        ref = (0.0, 1.0, 0.0) if abs(tangents[0][1]) < 0.9 else (1.0, 0.0, 0.0)
-        u_vec = _normalize3(_cross3(ref, tangents[0]))
-        v_vec = _normalize3(_cross3(tangents[0], u_vec))
-        positions: list[Vec3] = []
-        normals: list[Vec3] = []
-        uvs: list[tuple[float, float]] = []
-        indices: list[int] = []
-        for i, (pt, t, rad) in enumerate(zip(points, tangents, radii)):
-            if i > 0:
-                # Minimal-rotation Bishop parallel transport via Rodrigues rotation (never collapses
-                # even when `t` swings onto the previous `u_vec` axis).
-                t_prev = tangents[i - 1]
-                axis = _cross3(t_prev, t)
-                sin_a = math.sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2])
-                cos_a = max(-1.0, min(1.0, t_prev[0] * t[0] + t_prev[1] * t[1] + t_prev[2] * t[2]))
-                if sin_a > 1e-8:
-                    k_ax = (axis[0] / sin_a, axis[1] / sin_a, axis[2] / sin_a)
-                    k_dot_u = k_ax[0] * u_vec[0] + k_ax[1] * u_vec[1] + k_ax[2] * u_vec[2]
-                    k_x_u = _cross3(k_ax, u_vec)
-                    u_rot = (
-                        u_vec[0] * cos_a + k_x_u[0] * sin_a + k_ax[0] * k_dot_u * (1.0 - cos_a),
-                        u_vec[1] * cos_a + k_x_u[1] * sin_a + k_ax[1] * k_dot_u * (1.0 - cos_a),
-                        u_vec[2] * cos_a + k_x_u[2] * sin_a + k_ax[2] * k_dot_u * (1.0 - cos_a),
-                    )
-                    proj = u_rot[0] * t[0] + u_rot[1] * t[1] + u_rot[2] * t[2]
-                    u_vec = _normalize3(_sub3(u_rot, _scale3(t, proj)))
-                elif cos_a < 0.0:
-                    # 180-degree reversal: flip `u_vec` smoothly around an orthogonal axis.
-                    u_vec = _scale3(u_vec, -1.0)
-                v_vec = _normalize3(_cross3(t, u_vec))
-            v_coord = i / (len(points) - 1)
-            for s in range(segs + 1):
-                u_coord = s / segs
-                th = u_coord * math.tau
-                ct, st = math.cos(th), math.sin(th)
-                n = _normalize3(_add3(_scale3(u_vec, ct), _scale3(v_vec, st)))
-                positions.append(_add3(pt, _scale3(n, rad)))
-                normals.append(n)
-                uvs.append((u_coord, v_coord))
-        row = segs + 1
-        for i in range(len(points) - 1):
-            for s in range(segs):
-                a = i * row + s
-                b = a + 1
-                c = a + row
-                d = c + 1
-                indices.extend((a, b, d, a, d, c))
-        if capped:
-            # Separate flat-normal cap vertices so end-caps don't inherit radial side normals.
-            n0 = _scale3(tangents[0], -1.0)
-            c0 = len(positions)
-            positions.append(points[0])
-            normals.append(n0)
-            uvs.append((0.5, 0.5))
-            ring0 = len(positions)
-            for s in range(segs):
-                positions.append(positions[s])
-                normals.append(n0)
-                uvs.append((0.5, 0.5))
-            for s in range(segs):
-                indices.extend((c0, ring0 + (s + 1) % segs, ring0 + s))
-
-            n1 = tangents[-1]
-            c1 = len(positions)
-            base = (len(points) - 1) * row
-            positions.append(points[-1])
-            normals.append(n1)
-            uvs.append((0.5, 0.5))
-            ring1 = len(positions)
-            for s in range(segs):
-                positions.append(positions[base + s])
-                normals.append(n1)
-                uvs.append((0.5, 0.5))
-            for s in range(segs):
-                indices.extend((c1, ring1 + s, ring1 + (s + 1) % segs))
-        return self.mesh(positions, indices, normals=normals, uvs=uvs, mat=_coerce_material(mat), name=name)
+        shape = {
+            "kind": "tube",
+            "points": [_vec3(p) for p in points],
+            "radii": radii,
+            "segments": int(segments),
+            "capped": bool(capped),
+        }
+        return self._shape(shape, _coerce_material(mat), name)
 
     def strut(
         self,
@@ -1718,55 +961,29 @@ class Scene3D:
         name: str | None = None,
     ) -> int:
         """Build a 3D Warren/Pratt steel bridge truss span in a single grouped node."""
-        dx, dy, dz = _sub3(end, start)
-        span = math.sqrt(dx * dx + dy * dy + dz * dz)
-        if span < 1e-6:
+        start, end = _vec3(start), _vec3(end)
+        if math.dist(start, end) < 1e-6:
             raise ValueError("truss_span requires distinct `start` and `end` points")
-        fwd = (dx / span, dy / span, dz / span)
-        ref_up = (0.0, 1.0, 0.0) if abs(fwd[1]) < 0.99 else (0.0, 0.0, 1.0)
-        side = _normalize3(_cross3(fwd, ref_up))
-        up = _normalize3(_cross3(side, fwd))
-        hw = width * 0.5
-        bays = max(1, bays)
-        with self.group(name=name or "truss_span") as gid:
-            for sgn in (-1.0, 1.0):
-                off = _scale3(side, sgn * hw)
-                b0 = _add3(start, off)
-                b1 = _add3(end, off)
-                t0 = _add3(b0, _scale3(up, height))
-                t1 = _add3(b1, _scale3(up, height))
-                # Top & bottom chords
-                self.strut(b0, b1, radius=bar_radius * 1.2, mat=mat)
-                self.strut(t0, t1, radius=bar_radius * 1.2, mat=mat)
-                for i in range(bays + 1):
-                    f = i / bays
-                    bp = _add3(b0, _scale3(fwd, span * f))
-                    tp = _add3(bp, _scale3(up, height))
-                    self.strut(bp, tp, radius=bar_radius, mat=mat)
-                    if i < bays:
-                        bp_n = _add3(b0, _scale3(fwd, span * (i + 1) / bays))
-                        tp_n = _add3(bp_n, _scale3(up, height))
-                        if i % 2 == 0:
-                            self.strut(bp, tp_n, radius=bar_radius * 0.85, mat=mat)
-                        else:
-                            self.strut(tp, bp_n, radius=bar_radius * 0.85, mat=mat)
-            # Cross-bracing deck & top struts
-            for i in range(bays + 1):
-                f = i / bays
-                mid_b = _add3(start, _scale3(fwd, span * f))
-                mid_t = _add3(mid_b, _scale3(up, height))
-                self.strut(
-                    _add3(mid_b, _scale3(side, -hw)),
-                    _add3(mid_b, _scale3(side, hw)),
-                    radius=bar_radius * 0.9,
-                    mat=mat,
-                )
-                self.strut(
-                    _add3(mid_t, _scale3(side, -hw)),
-                    _add3(mid_t, _scale3(side, hw)),
-                    radius=bar_radius * 0.8,
-                    mat=mat,
-                )
+        bays = max(1, int(bays))
+        group_name = name or "truss_span"
+        self._ops.append(
+            {
+                "op": "truss",
+                "node": self._node_spec(group_name),
+                "start": start,
+                "end": end,
+                "height": float(height),
+                "width": float(width),
+                "bays": bays,
+                "bar_radius": float(bar_radius),
+                "material": self._material_spec(_coerce_material(mat)),
+            }
+        )
+        gid = self._new_node(group_name)
+        # Two sides of two chords, a post at each bay's end and a diagonal across each bay;
+        # then a deck strut and a top strut at each bay's end.
+        for _bar in range(2 * (2 + (bays + 1) + bays) + 2 * (bays + 1)):
+            self._new_node(mesh=True)
         return gid
 
     def animate_node(
@@ -1808,97 +1025,33 @@ class Scene3D:
         node_idx = self._node_by_name[node] if isinstance(node, str) else int(node)
         if node_idx < 0 or node_idx >= len(self._nodes):
             raise IndexError(f"animate_node index {node_idx} out of range [0, {len(self._nodes) - 1}]")
-        time_acc = self._bin.push_f32_vec(t_list, 1, with_bounds=True)
-        channels: list[dict] = []
-        samplers: list[dict] = []
-        if translations is not None:
-            out_acc = self._bin.push_f32_vec(translations, 3)
-            samplers.append({"input": time_acc, "output": out_acc, "interpolation": "LINEAR"})
-            channels.append({"sampler": len(samplers) - 1, "target": {"node": node_idx, "path": "translation"}})
-        if rotations_deg is not None or rotations_quat is not None:
-            quats: list[tuple[float, float, float, float]] = []
-            raw_quats = (
-                [_euler_xyz_to_quat(r[0], r[1], r[2]) for r in rotations_deg]
-                if rotations_deg is not None
-                else [(float(q[0]), float(q[1]), float(q[2]), float(q[3])) for q in rotations_quat]  # type: ignore[union-attr]
-            )
-            for q in raw_quats:
-                n = math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
-                if n > 1e-12:
-                    q = (q[0] / n, q[1] / n, q[2] / n, q[3] / n)
-                else:
-                    q = (0.0, 0.0, 0.0, 1.0)
-                # Enforce double-cover hemisphere continuity on S^3 so glTF SLERP never takes
-                # the long 360-degree reverse arc across 180-degree rotation boundaries.
-                if quats:
-                    prev = quats[-1]
-                    if prev[0] * q[0] + prev[1] * q[1] + prev[2] * q[2] + prev[3] * q[3] < 0.0:
-                        q = (-q[0], -q[1], -q[2], -q[3])
-                quats.append(q)
-            out_acc = self._bin.push_f32_vec(quats, 4)
-            samplers.append({"input": time_acc, "output": out_acc, "interpolation": "LINEAR"})
-            channels.append({"sampler": len(samplers) - 1, "target": {"node": node_idx, "path": "rotation"}})
-        if scales is not None:
-            out_acc = self._bin.push_f32_vec(scales, 3)
-            samplers.append({"input": time_acc, "output": out_acc, "interpolation": "LINEAR"})
-            channels.append({"sampler": len(samplers) - 1, "target": {"node": node_idx, "path": "scale"}})
-        if channels:
-            existing = next((a for a in self._animations if a.get("name") == name), None)
-            if existing is not None:
-                base = len(existing["samplers"])
-                existing["samplers"].extend(samplers)
-                # glTF 2.0 §3.7.3.1 forbids two channels in the same animation targeting the same
-                # `(node, path)`; replace any prior channel with the same target cleanly.
-                new_targets = {(ch["target"]["node"], ch["target"]["path"]) for ch in channels}
-                existing["channels"] = [
-                    ch
-                    for ch in existing["channels"]
-                    if (ch["target"]["node"], ch["target"]["path"]) not in new_targets
-                ]
-                for ch in channels:
-                    existing["channels"].append({"sampler": base + ch["sampler"], "target": ch["target"]})
-            else:
-                self._animations.append({"name": name, "channels": channels, "samplers": samplers})
+        op: dict = {"op": "animate", "node": node_idx, "times": t_list, "name": str(name)}
+        for label, seq, arity in (
+            ("translations", translations, 3),
+            ("rotations_deg", rotations_deg, 3),
+            ("rotations_quat", rotations_quat, 4),
+            ("scales", scales, 3),
+        ):
+            if seq is not None:
+                op[label] = [[float(row[c]) for c in range(arity)] for row in _plain(seq)]
+        self._ops.append(op)
 
     def to_glb_bytes(self) -> bytes:
-        """Serialize the scene to a valid binary glTF 2.0 (`.glb`) byte buffer."""
-        scene_obj: dict = {"name": self.name}
-        if self._root_nodes:
-            scene_obj["nodes"] = list(self._root_nodes)
-        asset: dict = {"version": "2.0", "generator": "industrial-kerf-python-sdk"}
-        if self.asset_extras is not None:
-            asset["extras"] = _canonical_extras(self.asset_extras, "asset extras")
-        gltf: dict = {
-            "asset": asset,
-            "scene": 0,
-            "scenes": [scene_obj],
-        }
-        if self._nodes:
-            gltf["nodes"] = self._nodes
-        if self._meshes:
-            gltf["meshes"] = self._meshes
-        if self._materials:
-            gltf["materials"] = self._materials
-        if self._skins:
-            gltf["skins"] = self._skins
-        if len(self._bin.buf) > 0:
-            gltf["buffers"] = [{"byteLength": len(self._bin.buf)}]
-        if self._bin.views:
-            gltf["bufferViews"] = self._bin.views
-        if self._bin.accessors:
-            gltf["accessors"] = self._bin.accessors
-        if self._textures:
-            gltf["textures"] = self._textures
-            gltf["images"] = self._images
-            gltf["samplers"] = [
-                {"magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497}
-            ]
-        if self._animations:
-            gltf["animations"] = self._animations
-        if self._extensions_used:
-            gltf["extensionsUsed"] = sorted(self._extensions_used)
+        """Serialize the scene to a valid binary glTF 2.0 (`.glb`) byte buffer.
 
-        return _encode_glb(gltf, bytes(self._bin.buf))
+        The engine builds it, in one run of `kerf scene`: the same bytes for the same scene.
+        """
+        spec: dict = {"op": "build", "name": str(self.name), "ops": self._ops, "out": "scene.glb"}
+        if self.asset_extras is not None:
+            spec["asset_extras"] = _canonical_extras(self.asset_extras, "asset extras")
+        text = json.dumps(spec, allow_nan=False)
+        with tempfile.TemporaryDirectory(prefix="kerf_scene_") as tmp_s:
+            tmp = Path(tmp_s)
+            for at, data in enumerate(self._files):
+                (tmp / f"f{at}.bin").write_bytes(data)
+            (tmp / "scene.json").write_text(text, encoding="utf-8")
+            _kerf_ran(_find_kerf_bin(), ["scene", str(tmp / "scene.json")])
+            return (tmp / "scene.glb").read_bytes()
 
     def save(self, path: str | Path) -> Path:
         """Write binary `.glb` to disk and return the resolved `Path`."""
