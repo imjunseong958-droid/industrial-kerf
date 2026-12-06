@@ -1022,10 +1022,11 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
             "world-build-sizes",
             "world-cage",
             "scene",
-            "worker"
+            "worker",
+            "view-written"
         ])
     );
-    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\", \"world-cage\", \"scene\", \"worker\")".to_owned());
+    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\", \"world-cage\", \"scene\", \"worker\", \"view-written\")".to_owned());
 }
 
 #[test]
@@ -1145,14 +1146,42 @@ set color=#00ff00\n";
         })
         .collect();
     assert_eq!(said, [(0, 0.0, "linear"), (30, 1.0, "ease")]);
+    // The keys are there as the document writes them too, for a program that writes it back.
+    assert_eq!(
+        clips[0]["written"],
+        serde_json::json!({"opacity": "{0f:0 706305600fl:1:ease}"})
+    );
+    assert!(clips[1].get("written").is_none(), "{}", clips[1]);
 
-    // Nothing is written from the input, and a document that does not read has no view.
+    // Nothing is written from the input. A document that says what cannot be fails the
+    // check and is read all the same, beside why; one that is not written as a document
+    // has no view.
     assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
     let (stdout, _stderr, ok) = kerf_direct_reading(
-        "kerf 1\nproject name=\"view\"\nsequence s1 rate=24 size=320x180\n  track V1 video\n    clip c1 gen=nothing@1 at=0f dur=1f\n",
+        "kerf 1\nproject name=\"view\"\nsequence s1 rate=24 size=320x180\n  track V1 video\n    clip c1 gen=nothing@1 at=0f dur=1f\n    clip c2 gen=solid@1 at=1f dur=2f\n      set opacity={0f:0   1f:1}  # as written\n",
         &["check", "-", "--view", "--dir", dir.path().to_str().unwrap()],
     );
-    assert!(!ok, "a document that does not read fails the check");
+    assert!(!ok, "a document that says what cannot be fails the check");
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["errors"][0]["code"], "fx.unknown", "{report}");
+    let clips = report["view"]["sequences"][0]["tracks"][0]["clips"]
+        .as_array()
+        .unwrap();
+    assert_eq!(clips[0]["id"], "c1");
+    assert_eq!(
+        (&clips[1]["startFrame"], &clips[1]["durationFrames"]),
+        (&1.into(), &2.into())
+    );
+    assert_eq!(clips[1]["written"]["opacity"], "{0f:0   1f:1}");
+    let (stdout, _stderr, ok) = kerf_direct_reading(
+        "kerf 1\nproject name=\"view\"\nsequence s1 rate=24 size=320x180\n  track V1 video\n     clip c1 gen=solid@1 at=0f dur=1f\n",
+        &["check", "-", "--view", "--dir", dir.path().to_str().unwrap()],
+    );
+    assert!(
+        !ok,
+        "a text that is not written as a document fails the check"
+    );
     let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(report["ok"], false);
     assert!(report.get("view").is_none(), "{report}");

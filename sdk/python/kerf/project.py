@@ -446,16 +446,20 @@ KerfError = _contract.KerfError
 
 
 @functools.lru_cache(maxsize=8)
-def _read_document(doc_text: str, folder: str | None = None) -> dict[str, Any]:
-    """A `.kerf` document as the engine reads it (`kerf check --view`): its media, retired ids
-    and, for each sequence, the rate, size and tracks with every clip's times in seconds and
-    frames and its parameters' values and keyframes.
+def _read_document_lenient(doc_text: str, folder: str | None = None) -> tuple[dict[str, Any], str | None]:
+    """A `.kerf` document as the engine reads it (`kerf check --view`), and what the engine
+    refuses it for, if it does: its media, retired ids and, for each sequence, the rate, size
+    and tracks with every clip's times in seconds and frames and its parameters' values and
+    keyframes (and, as `written`, its keyed parameters as the document writes them).
 
     The engine's parser is the one reader of a document. Its grammar (indentation, timecodes
     at a sequence's origin and at NTSC rates, flicks, expressions, a clip that follows
-    another) is not written a second time here, where it would come to differ. `folder` is
-    the project's, for the looks it adds to the catalog. Kept for the last few texts: a save
-    asks about the same document more than once.
+    another) is not written a second time here, where it would come to differ. A document
+    that is written as one and says what cannot be (a clip past its media's end, an id used
+    twice) is read all the same, for a world to be loaded from it and saved over it; one that
+    is not written as a document raises `DocumentError`. `folder` is the project's, for the
+    looks it adds to the catalog. Kept for the last few texts: a save asks about the same
+    document more than once.
     """
     with tempfile.TemporaryDirectory(prefix="kerf-read-") as empty:
         proc = subprocess.run(
@@ -475,12 +479,24 @@ def _read_document(doc_text: str, folder: str | None = None) -> dict[str, Any]:
         raise EngineUnavailable(
             f"`kerf check --view` gave no answer (code {proc.returncode}): {stderr.strip()}"
         ) from None
-    if not said.get("ok") or "view" not in said:
+    refused = None
+    if not said.get("ok"):
         errors = "; ".join(
             f"line {e.get('line')}: {e.get('message')}" for e in said.get("errors", [])
         )
-        raise DocumentError(f"the engine does not take this document: {errors or stderr.strip()}")
-    return said["view"]
+        refused = f"the engine does not take this document: {errors or stderr.strip()}"
+    if "view" not in said:
+        raise DocumentError(refused or f"`kerf check --view` gave no view: {stderr.strip()}")
+    return said["view"], refused
+
+
+def _read_document(doc_text: str, folder: str | None = None) -> dict[str, Any]:
+    """A `.kerf` document the engine takes, as it reads it ([`_read_document_lenient`]).
+    Raises `DocumentError` for one it does not."""
+    view, refused = _read_document_lenient(doc_text, folder)
+    if refused is not None:
+        raise DocumentError(refused)
+    return view
 
 
 def read_project(path: str | Path | None = None) -> dict[str, Any]:

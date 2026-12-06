@@ -60,7 +60,7 @@ const CLI_CONTRACT: u32 = 1;
 /// What this `kerf` has that the first of its contract did not, each by a name: a program
 /// that relies on one looks for it here, where the contract's version, which additions do
 /// not move, cannot tell it. A name is never taken back within a contract's version.
-const FEATURES: [&str; 11] = [
+const FEATURES: [&str; 12] = [
     // `--errors json`: a failure as one last line of stderr, with its code.
     "errors-json",
     // `--json` on `proposals`, `accept` and `reject`.
@@ -89,6 +89,9 @@ const FEATURES: [&str; 11] = [
     "scene",
     // `kerf worker`: commands asked for a line at a time and answered by one process.
     "worker",
+    // `kerf check --view`: a clip's keyed parameters as the document writes them
+    // (`written`), and the view of a document that is refused for what it says.
+    "view-written",
 ];
 
 /// What `kerf contract` prints.
@@ -303,8 +306,10 @@ enum Command {
         fix: bool,
         /// Also print the document as the engine reads it (`view`): every sequence's tracks
         /// and clips with their times in seconds and frames and their parameters' values
-        /// and keyframes, the media and the retired ids. `-` as the document reads it from
-        /// stdin, with `--dir` as its project folder.
+        /// and keyframes (and the keyframes as they are written), the media and the retired
+        /// ids. A document that is refused for what it says, not for how it is written, is
+        /// read too, beside its errors. `-` as the document reads it from stdin, with `--dir`
+        /// as its project folder.
         #[arg(long)]
         view: bool,
     },

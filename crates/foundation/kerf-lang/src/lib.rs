@@ -23,7 +23,8 @@ pub use captions::{
 };
 pub use diff::diff_text;
 pub use doc::{
-    parse_document, parse_document_relaxed, print_document, Document, PrintOptions, VERSION,
+    keyed_as_written, parse_document, parse_document_as_far_as_read, parse_document_relaxed,
+    print_document, Document, PrintOptions, Written, VERSION,
 };
 pub use facts::{
     airs, Barred, Breaks, Facts, NoFacts, Place, Snap, Snaps, Speech, BEAT, WORD_SLACK,

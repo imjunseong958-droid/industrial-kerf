@@ -2199,6 +2199,24 @@ class EngineContract(WorldCase):
             self.assertIn(str(stand_in), str(refused.exception), name)
         self.assertFalse(ran.exists())
 
+    def test_a_document_is_not_read_with_no_engine_to_read_it(self):
+        """The engine is the one reader of a document: with a `kerf` that gives no answer a
+        world is not synced from one by some other reading of its lines, and says so."""
+        (self.tmp / "project.kerf").write_text(
+            'kerf 1\nproject name="p"\n\nsequence main rate=24 size=320x180\n  track CAM video\n'
+            "    clip cam gen=camera@1 at=0f dur=24f\n      set x={0f:0 12f:2}\n",
+            encoding="utf-8",
+        )
+        stand_in = self.tmp / "kerf_silent"
+        stand_in.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(2)\n")
+        stand_in.chmod(0o755)
+        w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
+        before = [(k.t, k.x) for k in w.camera.keys]
+        with mock.patch.dict(os.environ, {"KERF_BIN": str(stand_in)}):
+            with self.assertRaises(kerf.EngineUnavailable):
+                w.sync_from_project(self.tmp)
+        self.assertEqual([(k.t, k.x) for k in w.camera.keys], before)
+
 
 class CodedFailures(WorldCase):
     def test_a_failed_command_says_which_failure_it_is_and_only_an_unreachable_kerfd_is_gone_around(self) -> None:

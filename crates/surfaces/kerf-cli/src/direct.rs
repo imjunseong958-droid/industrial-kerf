@@ -584,8 +584,14 @@ fn extract_suggested_scripts(diags: &[kerf_model::Diagnostic]) -> Vec<Value> {
 
 /// `project` as the engine reads it, for a program that would otherwise read the text
 /// itself: each sequence's timeline view (the one the editor draws from), the media as
-/// written and the retired ids.
-fn document_view(project: &kerf_model::Project, catalog: &kerf_model::Catalog) -> Value {
+/// written and the retired ids. A clip's keyed parameters are also there as `text` writes
+/// them (`written`), for a program that writes the document back.
+fn document_view(
+    project: &kerf_model::Project,
+    catalog: &kerf_model::Catalog,
+    text: &str,
+) -> Value {
+    let written = kerf_lang::keyed_as_written(text);
     let sequences: Vec<Value> = project
         .sequences
         .iter()
@@ -595,6 +601,24 @@ fn document_view(project: &kerf_model::Project, catalog: &kerf_model::Catalog) -
                 catalog,
                 Some(sequence.id.as_str()),
             );
+            let mut tracks = json!(view.tracks);
+            for clip in tracks
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+                .filter_map(|track| track.get_mut("clips")?.as_array_mut())
+                .flatten()
+            {
+                let id = clip["id"].as_str().unwrap_or_default().to_owned();
+                let as_written: serde_json::Map<String, Value> = written
+                    .iter()
+                    .filter(|w| w.sequence == sequence.id.as_str() && w.clip == id)
+                    .map(|w| (w.param.clone(), json!(w.text)))
+                    .collect();
+                if !as_written.is_empty() {
+                    clip["written"] = Value::Object(as_written);
+                }
+            }
             json!({
                 "id": sequence.id.as_str(),
                 "rate": view.rate,
@@ -604,7 +628,7 @@ fn document_view(project: &kerf_model::Project, catalog: &kerf_model::Catalog) -
                 "height": sequence.height,
                 "start": view.start,
                 "duration": view.duration,
-                "tracks": view.tracks,
+                "tracks": tracks,
             })
         })
         .collect();
@@ -696,7 +720,7 @@ pub(crate) fn run_check(
         Ok(mut parsed) => {
             let fixes = extract_suggested_scripts(&parsed.warnings);
             // As the document writes it: before its paths are made the folder's.
-            let read = view.then(|| document_view(&parsed.project, &catalog));
+            let read = view.then(|| document_view(&parsed.project, &catalog, &current_text));
             parsed.project.resolve_paths(&catalog, folder);
             let missing_media: Vec<Value> = parsed
                 .project
@@ -771,6 +795,14 @@ pub(crate) fn run_check(
             });
             if !failed_fixes.is_empty() {
                 out["failed_fixes"] = json!(failed_fixes);
+            }
+            // A document that is written as one and says what cannot be is still read, for
+            // a program that would mend it: what it holds, beside why it is not taken.
+            if view
+                && let Ok((project, _)) =
+                    kerf_lang::parse_document_as_far_as_read(&current_text, &catalog)
+            {
+                out["view"] = document_view(&project, &catalog, &current_text);
             }
             crate::say!("{}", serde_json::to_string(&out)?);
             bail!("{} validation error(s) in {}", errors.len(), path.display());
