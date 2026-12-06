@@ -36,7 +36,8 @@ mimalloc.workspace = true
 rayon.workspace = true
 regex = "1"
 serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
+# Specs carry numbers that are read back to the bit (`kerf world cage`, `world track`).
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
 thiserror.workspace = true
 

@@ -1404,22 +1404,81 @@ class WorldObject:
 
     def _positions_gltf(self) -> Any:
         """Vertex positions as the `.glb` stores them: float32 in the centered glTF frame,
-        `P_g = [x - mid_x, -(y - mid_y), -(z - mid_z)]`."""
+        `P_g = [x - mid_x, -(y - mid_y), -(z - mid_z)]`, worked out by the engine."""
+        return self._glb_numbers(None, {}, 0.0)["positions"]
+
+    def _glb_numbers(
+        self,
+        handles: Sequence[dict[str, Any]] | None,
+        tracks: dict[int, list[tuple[float, SE3]]],
+        duration_s: float,
+    ) -> dict[str, Any]:
+        """What the `.glb` holds in numbers, worked out by the engine (`kerf world cage`):
+        `positions` in the file's frame and, of a cage with `handles`, the joints' `anchors`,
+        their `inverse_bind` matrices and the `channels` its `tracks` animate them by.
+
+        The positions are kept for as long as the vertices and the middle they were worked
+        out from stay the same."""
         mid = (float(self.mid_world[0]), float(self.mid_world[1]), float(self.mid_world[2]))
         src = self._gltf_source
+        pos_g = None
         if (
             self._mesh_positions_gltf is not None
             and src is not None
             and src[0] is self._mesh_positions_world
             and src[1] == mid
         ):
-            return self._mesh_positions_gltf
-        rel = np.asarray(self._mesh_positions_world, dtype=np.float64) - np.array(mid, dtype=np.float64)[None, :]
-        pos_g = np.ascontiguousarray(np.stack([rel[:, 0], -rel[:, 1], -rel[:, 2]], axis=-1), dtype="<f4")
-        pos_g.setflags(write=False)
-        self._mesh_positions_gltf = pos_g
-        self._gltf_source = (self._mesh_positions_world, mid)
-        return pos_g
+            pos_g = self._mesh_positions_gltf
+        world = None
+        if pos_g is None:
+            world = np.asarray(self._mesh_positions_world, dtype=np.float64)
+            if world.ndim != 2 or world.shape[1] != 3:
+                raise ValueError(f"an object's vertices are an (N, 3) array, got shape {world.shape}")
+        if pos_g is not None and handles is None:
+            return {"positions": pos_g}
+        with tempfile.TemporaryDirectory(prefix="kerf_cage_") as tmp_s:
+            tmp = Path(tmp_s)
+            spec: dict[str, Any] = {"mid_world": list(mid), "out_dir": str(tmp / "out")}
+            if world is not None:
+                (tmp / "positions.f64").write_bytes(np.ascontiguousarray(world, dtype="<f8").tobytes())
+                spec["positions_f64_path"] = str(tmp / "positions.f64")
+            if handles is not None:
+                spec["anchors_world"] = [[float(v) for v in h["anchor_world"]] for h in handles]
+                moving = [
+                    {
+                        "handle": int(h_idx),
+                        "keys": [
+                            {
+                                "at": float(ts),
+                                "r": [[float(v) for v in row] for row in d.R],
+                                "t": [float(v) for v in d.t],
+                            }
+                            for ts, d in track
+                        ],
+                    }
+                    for h_idx, track in sorted(tracks.items())
+                    if track
+                ]
+                if moving:
+                    # Only moving handles are timed.
+                    spec["tracks"] = moving
+                    spec["time_offset"] = float(self.time_offset)
+                    spec["time_scale"] = float(self.time_scale)
+                    spec["duration"] = max(0.05, float(duration_s))
+            spec_p = tmp / "cage.json"
+            spec_p.write_text(json.dumps(spec, allow_nan=False), encoding="utf-8")
+            said = json.loads(_kerf_ran(_find_kerf_bin(), ["world", "cage", str(spec_p)]).stdout)
+            if pos_g is None:
+                pos_g = np.fromfile(said["positions_path"], dtype="<f4").reshape(-1, 3)
+                pos_g.setflags(write=False)
+                self._mesh_positions_gltf = pos_g
+                self._gltf_source = (self._mesh_positions_world, mid)
+            numbers: dict[str, Any] = {"positions": pos_g}
+            if handles is not None:
+                numbers["anchors"] = [(float(a[0]), float(a[1]), float(a[2])) for a in said["anchors"]]
+                numbers["inverse_bind"] = np.fromfile(said["inverse_bind_path"], dtype="<f4").reshape(-1, 16)
+                numbers["channels"] = {int(c["handle"]): c for c in said["channels"]}
+            return numbers
 
     def _canonical_handles(self) -> list[dict[str, Any]]:
         return [
@@ -1507,11 +1566,13 @@ class WorldObject:
         if self._glb_tall_world is None:
             self._glb_tall_world = float(self.tall_world)
         mid = (float(self.mid_world[0]), float(self.mid_world[1]), float(self.mid_world[2]))
-        pos_g = self._positions_gltf()
         tris = np.ascontiguousarray(self._mesh_triangles, dtype="<u4").reshape(-1)
         uvs = np.ascontiguousarray(self._mesh_uvs, dtype="<f4") if self._mesh_uvs is not None else None
 
         tracks = self._canonical_handle_tracks()
+        handles = self._canonical_handles() if self._is_skinned() else None
+        numbers = self._glb_numbers(handles, tracks, duration_s)
+        pos_g = numbers["positions"]
         kerf_extras: dict[str, Any] = {
             "schema": _OBJECT_GLB_SCHEMA,
             "kind": self.kind,
@@ -1545,22 +1606,18 @@ class WorldObject:
             extras=mat_extras,
         )
 
-        if not self._is_skinned():
+        if handles is None:
             scene.mesh(pos_g, tris, uvs=uvs, mat=mat, name=self.id)
             return scene.to_glb_bytes()
 
-        handles = self._canonical_handles()
         # The same rounded anchors give the extras, the joint translations and the bind matrices.
-        anchors_g: list[Vec3] = [
-            (h["anchor_world"][0] - mid[0], -(h["anchor_world"][1] - mid[1]), -(h["anchor_world"][2] - mid[2]))
-            for h in handles
-        ]
         _mesh_node, joint_nodes = scene.skinned_mesh(
             pos_g,
             tris,
             joints=np.ascontiguousarray(self._cage_joints, dtype="<u2"),
             weights=np.ascontiguousarray(self._cage_weights, dtype="<f4"),
-            joint_anchors=anchors_g,
+            joint_anchors=numbers["anchors"],
+            inverse_bind_matrices=numbers["inverse_bind"],
             joint_names=[h["name"] for h in handles],
             uvs=uvs,
             mat=mat,
@@ -1570,36 +1627,15 @@ class WorldObject:
 
         # `"cage"` channels only for handle tracks that move over time (two or more keys, or one
         # key after t=0); a single key at t=0 is the clip's declarative `handles="..."`.
-        t_end = max(0.05, float(duration_s))
         for h_idx, j_node in enumerate(joint_nodes):
-            track = tracks.get(h_idx)
-            if not track:
+            channel = numbers["channels"].get(h_idx)
+            if channel is None:
                 continue
-            ax, ay, az = anchors_g[h_idx]
-            remapped = [max(0.0, (float(ts) - self.time_offset) / self.time_scale) for ts, _ in track]
-            if len(track) == 1:
-                t0, d0 = remapped[0], track[0][1]
-                if t0 > 1e-6:
-                    times = [0.0, t0] if t0 >= t_end else [0.0, t0, t_end]
-                    deltas = [SE3.identity(), d0] if t0 >= t_end else [SE3.identity(), d0, d0]
-                else:
-                    times = [0.0, t_end]
-                    deltas = [d0, d0]
-            else:
-                times = remapped
-                deltas = [d for _, d in track]
-                # Keep timestamps strictly increasing after clamping to >= 0.
-                for ti in range(1, len(times)):
-                    if times[ti] <= times[ti - 1]:
-                        times[ti] = times[ti - 1] + 1e-4
-                if times[0] > 1e-6:
-                    times = [0.0, *times]
-                    deltas = [SE3.identity(), *deltas]
             scene.animate_node(
                 j_node,
-                times,
-                translations=[(ax + d.t[0], ay - d.t[1], az - d.t[2]) for d in deltas],
-                rotations_quat=[d.to_gltf_quat_xyzw() for d in deltas],
+                channel["times"],
+                translations=channel["translations"],
+                rotations_quat=channel["rotations"],
                 name="cage",
             )
         return scene.to_glb_bytes()
