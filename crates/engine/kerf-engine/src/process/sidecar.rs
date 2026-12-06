@@ -11,29 +11,18 @@
 //! any other.
 
 use std::io::{BufRead, BufReader, Read};
-use std::process::{ChildStderr, Command, ExitStatus, Output, Stdio};
-use std::sync::mpsc;
+use std::process::{ChildStderr, Command, Output, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub use kerf_sidecar::{
-    end_as_terminated, forward_termination_signals, output, output_with_timeout,
-    stop_on_termination, CancellationToken, Sidecar, StopOnTermination, Stopper, GRACE,
+    append_bounded, end_as_terminated, forward_termination_signals, output, output_with_timeout,
+    stop_on_termination, CancellationToken, Finished, Sidecar, StopOnTermination, Stopper, GRACE,
 };
 
 use crate::error::{EngineError, Result};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
-/// How long what a cancelled sidecar said on its way out is read for, once it has ended.
-const LAST_WORDS: Duration = Duration::from_millis(500);
-const STDERR_QUEUE_CAPACITY: usize = 128;
-const MAX_STDERR_TAIL_BYTES: usize = 16 * 1024;
-
-/// How a sidecar exited, with the end of what it wrote to stderr.
-pub struct Finished {
-    pub status: ExitStatus,
-    pub stderr: String,
-}
 
 /// Run `command` to completion with stdin and stdout closed, passing each
 /// stderr line to `on_line` as it arrives. When `cancellation` is
@@ -45,116 +34,23 @@ pub fn run(
     cancellation: &CancellationToken,
     on_line: impl FnMut(&str),
 ) -> Result<Finished> {
-    run_within(command, cancellation, GRACE, on_line)
+    Ok(kerf_sidecar::run(command, cancellation, on_line)?)
 }
 
 /// [`run`], with `grace` for a cancelled child to end in.
+#[cfg(all(test, unix))]
 fn run_within(
-    mut command: Command,
+    command: Command,
     cancellation: &CancellationToken,
     grace: Duration,
-    mut on_line: impl FnMut(&str),
+    on_line: impl FnMut(&str),
 ) -> Result<Finished> {
-    if cancellation.is_cancelled() {
-        return Err(EngineError::Cancelled);
-    }
-    let program = command.get_program().to_string_lossy().into_owned();
-    let mut sidecar = Sidecar::start(
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped()),
-    )
-    .map_err(|error| EngineError::msg(format!("{program} could not start: {error}")))?;
-    let Some(stderr) = sidecar.stderr.take() else {
-        sidecar.kill();
-        return Err(EngineError::msg(format!("{program} stderr is unavailable")));
-    };
-    let stopper = sidecar.stopper();
-    let (sender, receiver) = mpsc::sync_channel::<String>(STDERR_QUEUE_CAPACITY);
-    let reader = thread::spawn(move || {
-        for line in BufReader::new(stderr)
-            .lines()
-            .map_while(std::io::Result::ok)
-        {
-            if sender.send(line).is_err() {
-                break;
-            }
-        }
-    });
-
-    let mut tail = String::new();
-    // What it has said, waiting up to `wait` for it to say something: lines are taken as they
-    // come, or a sidecar that says more than the queue holds in a poll waits on its stderr.
-    let mut drain = |tail: &mut String, wait: Duration| {
-        let first = match receiver.recv_timeout(wait) {
-            Ok(line) => Some(line),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            // Its stderr is closed, perhaps while it runs on: there is nothing to wait for.
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                thread::sleep(wait);
-                None
-            }
-        };
-        for line in first.into_iter().chain(receiver.try_iter()) {
-            append_bounded(tail, &line);
-            on_line(&line);
-        }
-    };
-    let outcome = loop {
-        drain(&mut tail, Duration::ZERO);
-        if cancellation.is_cancelled() {
-            // Asked first, so that it can undo what it has under way and say so. It is
-            // not reaped while it is waited for: its group stays its own to signal.
-            let asked = Instant::now();
-            stopper.ask_to_end();
-            while asked.elapsed() < grace && !stopper.has_ended() {
-                drain(&mut tail, POLL_INTERVAL);
-            }
-            // What it said on its way out may not have been read from its stderr yet: it is,
-            // to the end. Its stderr closes once nothing of its group is left writing to it:
-            // waited for before what is left of it is killed, when it ended by itself, and after.
-            // A moment each, in case something outside its group holds the pipe open.
-            let mut read_out = || {
-                let since = Instant::now();
-                while !reader.is_finished() && since.elapsed() < LAST_WORDS {
-                    drain(&mut tail, POLL_INTERVAL);
-                }
-                drain(&mut tail, Duration::ZERO);
-            };
-            if stopper.has_ended() {
-                read_out();
-            }
-            sidecar.kill();
-            read_out();
-            break Err(EngineError::Cancelled);
-        }
-        match sidecar.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) => drain(&mut tail, POLL_INTERVAL),
-            Err(error) => {
-                sidecar.kill();
-                break Err(error.into());
-            }
-        }
-    };
-    // The reader ends once the child's stderr closes; keep draining so a
-    // full queue cannot block it. Something the child started outside its
-    // process group can hold stderr open long after it, so a run that
-    // killed it does not wait: the reader stops on its own once stderr
-    // closes or the queue is dropped.
-    if outcome.is_ok() {
-        while !reader.is_finished() {
-            drain(&mut tail, POLL_INTERVAL);
-        }
-        // It only forwards lines: what it sent is drained below, whether or not it panicked.
-        let _ = reader.join();
-        drain(&mut tail, Duration::ZERO);
-    }
-    outcome.map(|status| Finished {
-        status,
-        stderr: tail,
-    })
+    Ok(kerf_sidecar::run_within(
+        command,
+        cancellation,
+        grace,
+        on_line,
+    )?)
 }
 
 /// [`output`] of a run that `cancellation` stops: when it is asked for, the child is asked to
@@ -221,22 +117,10 @@ pub(crate) fn drain_stderr(pipe: Option<ChildStderr>) -> thread::JoinHandle<Stri
     })
 }
 
-/// Append `line` to `tail`, keeping only the last `MAX_STDERR_TAIL_BYTES`.
-pub(crate) fn append_bounded(tail: &mut String, line: &str) {
-    tail.push_str(line);
-    tail.push('\n');
-    if tail.len() > MAX_STDERR_TAIL_BYTES {
-        let mut start = tail.len() - MAX_STDERR_TAIL_BYTES;
-        while !tail.is_char_boundary(start) {
-            start += 1;
-        }
-        tail.drain(..start);
-    }
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
     use std::time::Instant;
 
     /// Run a shell that starts `sleep` in the background, reports its own
@@ -446,6 +330,8 @@ mod tests {
 mod windows_tests {
     use super::*;
     use std::io::Write;
+    use std::sync::mpsc;
+    use std::time::Instant;
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,

@@ -23,8 +23,8 @@ kerf-backends = { path = "../../surfaces/kerf-backends" }
 kerf-cloud = { path = "../../surfaces/kerf-cloud" }
 kerf-collab = { path = "../../edit/kerf-collab" }
 kerf-commands = { path = "../../surfaces/kerf-commands" }
-kerf-mcp = { path = "../../surfaces/kerf-mcp" }
-kerf-engine = { path = "../../engine/kerf-engine" }
+kerf-mcp = { path = "../../surfaces/kerf-mcp", default-features = false }
+kerf-engine = { path = "../../engine/kerf-engine", default-features = false }
 # What reaches the person's models: the providers of their generation.json.
 kerf-generate = { path = "../../surfaces/kerf-generate" }
 # A shot's graph, read and changed as an agent's tools read and change it.

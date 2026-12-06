@@ -25,8 +25,8 @@ use crate::program::{result_summary_of, Abort};
 use crate::server::{find_kerf_mcp, McpProgram};
 use crate::{Backend, Capabilities, Driver, ProviderRef};
 use kerf_agent::{summarize_targets, AgentEvent, ToolResultSummary};
-use kerf_engine::process::sidecar::Sidecar;
-use kerf_mcp::permissions::{Mode, MODE_VARIABLE};
+use kerf_protocol::permissions::{Mode, Permissions, MODE_VARIABLE};
+use kerf_sidecar::Sidecar;
 use serde::Deserialize;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -113,7 +113,7 @@ impl CodexSession {
     /// person's file's. A file that does not read lets nothing more through.
     fn mode(&self) -> Mode {
         self.permissions.unwrap_or_else(|| {
-            kerf_mcp::permissions::Permissions::load()
+            Permissions::load()
                 .map(|permissions| permissions.mode)
                 .unwrap_or_default()
         })

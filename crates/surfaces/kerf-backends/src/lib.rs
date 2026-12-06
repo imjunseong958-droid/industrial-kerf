@@ -17,7 +17,7 @@ pub mod program;
 pub mod server;
 
 use kerf_agent::AgentEvent;
-use kerf_mcp::permissions::Mode;
+use kerf_protocol::permissions::Mode;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};

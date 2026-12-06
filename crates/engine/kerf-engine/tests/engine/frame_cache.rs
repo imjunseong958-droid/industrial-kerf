@@ -113,6 +113,7 @@ fn rendering_again_reads_what_was_drawn() {
 /// Every variable Kerf's cache folder is found by, set to nothing, names no folder: a render keeps no
 /// frames and no stretches in the folder it was started from.
 #[test]
+#[cfg(feature = "cli")]
 #[expect(
     clippy::disallowed_methods,
     reason = "a test runs the programs it checks, and git or FFmpeg to set itself up, and waits on each"

@@ -15,8 +15,17 @@ impl<F: Fn(&Generation) -> Result<()>> Generator for Models<F> {
         &self.catalog
     }
 
-    fn generate(&self, generation: &Generation, _: &mut dyn FnMut(&str)) -> Result<()> {
-        (self.make)(generation)
+    fn generate(
+        &self,
+        generation: &Generation,
+        _: &mut dyn FnMut(&str),
+    ) -> kerf_engine::recipe::model::HostResult<()> {
+        (self.make)(generation).map_err(|error| match error {
+            kerf_engine::EngineError::Cancelled => {
+                kerf_engine::recipe::model::GenerateError::Cancelled
+            }
+            other => kerf_engine::recipe::model::GenerateError::msg(other.to_string()),
+        })
     }
 }
 

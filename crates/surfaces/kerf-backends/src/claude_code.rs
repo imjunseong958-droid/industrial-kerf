@@ -12,8 +12,8 @@
 //! run again with `--serve-mcp`.
 
 use kerf_agent::{as_said, summarize_targets, AgentEvent, ToolResultSummary};
-use kerf_engine::process::sidecar::Sidecar;
-use kerf_mcp::permissions::{Mode, MODE_VARIABLE};
+use kerf_protocol::permissions::{Mode, Permissions, MODE_VARIABLE};
+use kerf_sidecar::Sidecar;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
@@ -156,7 +156,7 @@ impl ClaudeCodeSession {
     /// person's file's. A file that does not read lets nothing more through.
     fn mode(&self) -> Mode {
         self.permissions.unwrap_or_else(|| {
-            kerf_mcp::permissions::Permissions::load()
+            Permissions::load()
                 .map(|permissions| permissions.mode)
                 .unwrap_or_default()
         })

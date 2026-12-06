@@ -543,6 +543,7 @@ fn titles_solids_and_nested_sequences_take_effects() {
 }
 
 #[test]
+#[cfg(feature = "cli")]
 #[expect(
     clippy::disallowed_methods,
     reason = "integration test invokes kerf-engine binary directly and checks its output"

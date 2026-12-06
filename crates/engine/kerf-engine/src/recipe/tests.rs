@@ -1,5 +1,5 @@
 #[cfg(unix)]
-use super::model::{Catalog, CatalogModel, Generation, Generator};
+use super::model::{Catalog, CatalogModel, GenerateError, Generation, Generator, HostResult};
 use super::*;
 #[cfg(unix)]
 use kerf_model::Project;
@@ -70,8 +70,11 @@ impl<F: Fn(&Generation) -> Result<()>> Generator for Closure<F> {
         &self.catalog
     }
 
-    fn generate(&self, generation: &Generation, _: &mut dyn FnMut(&str)) -> Result<()> {
-        (self.make)(generation)
+    fn generate(&self, generation: &Generation, _: &mut dyn FnMut(&str)) -> HostResult<()> {
+        (self.make)(generation).map_err(|error| match error {
+            EngineError::Cancelled => GenerateError::Cancelled,
+            other => GenerateError::msg(other.to_string()),
+        })
     }
 }
 
@@ -101,7 +104,7 @@ fn a_model_is_found_by_its_name_or_with_its_providers_where_two_have_it() {
     );
     assert!(matches!(
         catalog.find("dawn"),
-        Err(EngineError::NoModel { name, .. }) if name == "dawn"
+        Err(GenerateError::NoModel { name, .. }) if name == "dawn"
     ));
     assert_eq!(catalog.names(), ["pod/wan-vace", "farm/wan-vace", "still"]);
 }

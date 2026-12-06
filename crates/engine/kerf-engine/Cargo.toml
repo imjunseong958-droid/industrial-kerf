@@ -6,6 +6,10 @@ license.workspace = true
 publish.workspace = true
 description = "Kerf media engine: probe, encode, compile, render, proxy, and transcription"
 
+[features]
+default = ["cli"]
+cli = ["dep:anyhow", "dep:clap", "dep:mimalloc"]
+
 [lib]
 name = "kerf_engine"
 path = "src/lib.rs"
@@ -13,10 +17,11 @@ path = "src/lib.rs"
 [[bin]]
 name = "kerf-engine"
 path = "src/bin/kerf-engine.rs"
+required-features = ["cli"]
 
 [dependencies]
-anyhow.workspace = true
-clap = { workspace = true, features = ["derive"] }
+anyhow = { workspace = true, optional = true }
+clap = { workspace = true, features = ["derive"], optional = true }
 kerf-color = { path = "../../foundation/kerf-color" }
 kerf-compose = { path = "../../engine/kerf-compose" }
 # What a model is asked, as the Kerf generation API says it.
@@ -32,7 +37,7 @@ kerf-text = { path = "../../foundation/kerf-text" }
 kerf-track = { path = "../../vfx/kerf-track" }
 hex.workspace = true
 log.workspace = true
-mimalloc.workspace = true
+mimalloc = { workspace = true, optional = true }
 rayon.workspace = true
 # Textures a scene script asks for are written as PNG (`kerf scene`).
 png = "0.18"

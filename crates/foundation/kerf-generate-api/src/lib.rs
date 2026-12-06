@@ -24,6 +24,9 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fmt;
 
+pub mod host;
+pub use host::{Catalog, CatalogModel, GenerateError, Generation, Generator, HostResult};
+
 /// The version a request says it is.
 pub const REQUEST_VERSION: u32 = 1;
 

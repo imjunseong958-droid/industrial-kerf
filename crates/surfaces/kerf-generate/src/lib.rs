@@ -4,7 +4,7 @@
 //! a chat's provider is set up: a server that speaks the Kerf generation API, reached with an API
 //! key ([`endpoint`]), or a program on their own computer ([`command`]). A [`Generator`] is
 //! that file read, with the models each provider reaches; the engine is handed it as its
-//! [`kerf_engine::recipe::model::Generator`] and knows nothing of either.
+//! [`kerf_generate_api::Generator`] and knows nothing of either.
 //!
 //! A model is named by its name alone where one provider has it, and as `<provider>/<model>`
 //! where two do (`model=pod/wan-vace`).
@@ -13,8 +13,7 @@ pub mod command;
 pub mod endpoint;
 pub mod settings;
 
-use kerf_engine::error::{EngineError, Result};
-use kerf_engine::recipe::model::{Catalog, CatalogModel, Generation};
+use kerf_generate_api::{Catalog, CatalogModel, GenerateError, Generation, HostResult as Result};
 use settings::{ProviderSettings, Settings};
 use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock};
@@ -67,7 +66,7 @@ impl Generator {
     /// with the provider; a server that cannot be reached is not wrong, and is said by
     /// [`Generator::unreached`].
     pub fn read(file: &Path) -> Result<Self> {
-        let settings = Settings::read(file).map_err(EngineError::msg)?;
+        let settings = Settings::read(file).map_err(GenerateError::msg)?;
         let mut models = Vec::new();
         let mut unreached = Vec::new();
         for (provider, said) in settings.providers() {
@@ -238,7 +237,7 @@ fn note(file: &Path, unreached: &[(String, String)]) -> Option<String> {
     (!said.is_empty()).then(|| said.join("; "))
 }
 
-impl kerf_engine::recipe::model::Generator for Generator {
+impl kerf_generate_api::Generator for Generator {
     fn catalog(&self) -> &Catalog {
         &self.catalog
     }

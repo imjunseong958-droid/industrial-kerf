@@ -13,9 +13,10 @@
 //! `out` is written. A project cannot name a program: the file that does is the person's,
 //! outside any project.
 
-use kerf_engine::error::{EngineError, Result};
-use kerf_engine::process::sidecar;
-use kerf_engine::recipe::model::{GenerateRequest, Generation, ModelSpec};
+use kerf_generate_api::{
+    GenerateError, GenerateRequest, Generation, HostResult as Result, ModelSpec,
+};
+use kerf_sidecar as sidecar;
 use serde_json::Value;
 use std::path::Path;
 
@@ -57,7 +58,7 @@ pub(crate) fn generate(
     if finished.status.success() {
         Ok(())
     } else {
-        Err(EngineError::msg(format!(
+        Err(GenerateError::msg(format!(
             "{} failed ({}): {}",
             words[0],
             finished.status,
@@ -161,7 +162,7 @@ pub fn command_for(
                 match named {
                     Some((name, tail)) => {
                         let value = filled(name).ok_or_else(|| {
-                            EngineError::msg(format!(
+                            GenerateError::msg(format!(
                                 "model `{model}`'s program is handed `{{{name}}}`, and the step gives none: add `{}` to its step",
                                 match name {
                                     "out" => "out={<name>}".to_owned(),
@@ -172,7 +173,7 @@ pub fn command_for(
                             ))
                         })?;
                         if word.len() == name.len() + 2 && value.starts_with('-') {
-                            return Err(EngineError::msg(format!(
+                            return Err(GenerateError::msg(format!(
                                 "`{name}={value}` would read as an option of model `{model}`'s program, which its owner did not write: a value does not start with `-`"
                             )));
                         }

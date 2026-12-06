@@ -1,9 +1,9 @@
 //! Kerf's MCP server as the programs run as a chat's agent are told of it: its name,
 //! the program that serves it, and its tools by name. The tools themselves are
-//! `kerf_mcp::harness::TOOL_NAMES`; nothing here or in a backend lists them again.
+//! `kerf_protocol::TOOL_NAMES`; nothing here or in a backend lists them again.
 
-use kerf_mcp::harness::TOOL_NAMES;
 use kerf_paths::program_path;
+use kerf_protocol::TOOL_NAMES;
 use std::path::{Path, PathBuf};
 
 /// The name the server goes by in a program's configuration.

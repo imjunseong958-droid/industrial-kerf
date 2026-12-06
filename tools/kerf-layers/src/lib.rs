@@ -275,6 +275,177 @@ pub fn violations(crates: &BTreeMap<String, (String, String)>) -> Vec<String> {
     found
 }
 
+/// Heavy dependencies that lightweight crates (`foundation/*`, `kerf-backends`, `kerf-generate`,
+/// `kerf-gpu`) must never pull through `[dependencies]` or `[build-dependencies]`.
+const FOUNDATION_FORBIDDEN: &[&str] = &[
+    "ffmpeg-next",
+    "wgpu",
+    "opencl3",
+    "naga",
+    "gpui",
+    "cpal",
+    "clap",
+    "mimalloc",
+    "ureq",
+];
+
+const BACKENDS_FORBIDDEN: &[&str] = &[
+    "kerf-engine",
+    "kerf-mcp",
+    "kerf-compose",
+    "kerf-runtime",
+    "kerf-shots",
+    "kerf-gpu",
+    "kerf-draw",
+    "ffmpeg-next",
+    "wgpu",
+    "opencl3",
+    "naga",
+    "cpal",
+    "clap",
+    "mimalloc",
+];
+
+const GENERATE_FORBIDDEN: &[&str] = &[
+    "kerf-engine",
+    "kerf-compose",
+    "kerf-runtime",
+    "kerf-shots",
+    "kerf-gpu",
+    "kerf-draw",
+    "ffmpeg-next",
+    "wgpu",
+    "opencl3",
+    "naga",
+    "cpal",
+    "clap",
+    "mimalloc",
+];
+
+/// Direct `[dependencies]` and `[build-dependencies]` (including under `[target.*]`) of a
+/// manifest, returning `(declared_key, real_package_name, raw_toml_value)`.
+fn direct_dependencies(manifest: &Table) -> Vec<(String, String, Value)> {
+    let for_one_target = manifest
+        .get("target")
+        .and_then(Value::as_table)
+        .into_iter()
+        .flat_map(|targets| targets.values().filter_map(Value::as_table));
+    let mut found = Vec::new();
+    for table in std::iter::once(manifest).chain(for_one_target) {
+        for kind in ["dependencies", "build-dependencies"] {
+            if let Some(deps) = table.get(kind).and_then(Value::as_table) {
+                for (key, value) in deps {
+                    let package = value
+                        .get("package")
+                        .and_then(Value::as_str)
+                        .unwrap_or(key.as_str())
+                        .to_owned();
+                    found.push((key.clone(), package, value.clone()));
+                }
+            }
+        }
+    }
+    found
+}
+
+fn declared_features(value: &Value) -> Vec<&str> {
+    value
+        .get("features")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+fn forwards_feature(manifest: &Table, dep_key: &str, feature: &str) -> bool {
+    let direct = format!("{dep_key}/{feature}");
+    let weak = format!("{dep_key}?/{feature}");
+    manifest
+        .get("features")
+        .and_then(Value::as_table)
+        .into_iter()
+        .flat_map(Table::values)
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|entry| entry == direct || entry == weak)
+}
+
+/// Every break of the heavy-dependency isolation rule, in words.
+pub fn heavy_dep_violations(crates: &BTreeMap<String, (String, String)>) -> Vec<String> {
+    let mut found = Vec::new();
+    for (name, (folder, manifest_text)) in crates {
+        let Ok(manifest) = manifest_text.parse::<Table>() else {
+            continue;
+        };
+        let deps = direct_dependencies(&manifest);
+        let forbidden: &[&str] = if folder == "foundation" {
+            FOUNDATION_FORBIDDEN
+        } else if name == "kerf-backends" {
+            BACKENDS_FORBIDDEN
+        } else if name == "kerf-generate" {
+            GENERATE_FORBIDDEN
+        } else {
+            &[]
+        };
+        for (key, dep, value) in &deps {
+            if forbidden.contains(&dep.as_str()) {
+                found.push(format!(
+                    "{name} ({folder}) may not depend on heavy crate `{dep}`"
+                ));
+            }
+            if name == "kerf-gpu" {
+                if dep == "kerf-text" {
+                    found.push("kerf-gpu may not depend on `kerf-text`".to_owned());
+                }
+                if dep == "kerf-draw" {
+                    if value.get("default-features").and_then(Value::as_bool) != Some(false) {
+                        found.push(
+                            "kerf-gpu must take `kerf-draw` with `default-features = false` so it does not pull `kerf-text`"
+                                .to_owned(),
+                        );
+                    }
+                    if declared_features(value).contains(&"text")
+                        || forwards_feature(&manifest, key, "text")
+                    {
+                        found.push(
+                            "kerf-gpu may not enable `kerf-draw`'s `text` feature".to_owned(),
+                        );
+                    }
+                }
+            }
+            if dep == "kerf-engine" {
+                if value.get("default-features").and_then(Value::as_bool) != Some(false) {
+                    found.push(format!(
+                        "{name} must take `kerf-engine` with `default-features = false` so it does not pull `clap`/`mimalloc`"
+                    ));
+                }
+                if declared_features(value).contains(&"cli")
+                    || forwards_feature(&manifest, key, "cli")
+                {
+                    found.push(format!(
+                        "{name} may not enable `kerf-engine`'s `cli` feature"
+                    ));
+                }
+            }
+            if dep == "kerf-mcp" {
+                if value.get("default-features").and_then(Value::as_bool) != Some(false) {
+                    found.push(format!(
+                        "{name} must take `kerf-mcp` with `default-features = false` so it does not pull `mimalloc`"
+                    ));
+                }
+                if declared_features(value).contains(&"bin")
+                    || forwards_feature(&manifest, key, "bin")
+                {
+                    found.push(format!("{name} may not enable `kerf-mcp`'s `bin` feature"));
+                }
+            }
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,6 +456,7 @@ mod tests {
         let crates = workspace(&root.join("crates")).expect("the crates folder reads");
         assert!(crates.len() > 20, "found {} crates", crates.len());
         let mut found = violations(&crates);
+        found.extend(heavy_dep_violations(&crates));
         let rows = SURFACES.iter().copied().flatten();
         for name in rows.clone() {
             if !matches!(crates.get(*name), Some((folder, _)) if folder == "surfaces") {
@@ -514,6 +686,64 @@ mod tests {
         assert!(
             found[0].starts_with("kerf-model's manifest does not read"),
             "{found:?}"
+        );
+    }
+
+    #[test]
+    fn heavy_dep_isolation_rejects_forbidden_crates() {
+        let crates = BTreeMap::from([
+            (
+                "kerf-protocol".to_owned(),
+                (
+                    "foundation".to_owned(),
+                    "[dependencies]\nff = { package = \"ffmpeg-next\", version = \"9\" }\n"
+                        .to_owned(),
+                ),
+            ),
+            (
+                "kerf-backends".to_owned(),
+                (
+                    "surfaces".to_owned(),
+                    "[dependencies]\nkerf-engine = { path = \"../../engine/kerf-engine\", default-features = false }\n"
+                        .to_owned(),
+                ),
+            ),
+            (
+                "kerf-generate".to_owned(),
+                (
+                    "surfaces".to_owned(),
+                    "[build-dependencies]\nkerf-compose = { path = \"../../engine/kerf-compose\" }\n"
+                        .to_owned(),
+                ),
+            ),
+            (
+                "kerf-gpu".to_owned(),
+                (
+                    "render".to_owned(),
+                    "[dependencies]\ndraw = { package = \"kerf-draw\", path = \"../kerf-draw\", default-features = false }\nkerf-text = { path = \"../../foundation/kerf-text\" }\n[features]\nweird = [\"draw/text\"]\n"
+                        .to_owned(),
+                ),
+            ),
+            (
+                "kerf-runtime".to_owned(),
+                (
+                    "surfaces".to_owned(),
+                    "[dependencies]\nkerf-engine = { path = \"../../engine/kerf-engine\" }\n"
+                        .to_owned(),
+                ),
+            ),
+        ]);
+        let found = heavy_dep_violations(&crates);
+        assert_eq!(
+            found,
+            [
+                "kerf-backends (surfaces) may not depend on heavy crate `kerf-engine`",
+                "kerf-generate (surfaces) may not depend on heavy crate `kerf-compose`",
+                "kerf-gpu may not enable `kerf-draw`'s `text` feature",
+                "kerf-gpu may not depend on `kerf-text`",
+                "kerf-protocol (foundation) may not depend on heavy crate `ffmpeg-next`",
+                "kerf-runtime must take `kerf-engine` with `default-features = false` so it does not pull `clap`/`mimalloc`",
+            ]
         );
     }
 }

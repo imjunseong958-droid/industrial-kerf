@@ -1860,12 +1860,14 @@ mod kpb_tests {
             &self.catalog
         }
 
-        fn generate(&self, generation: &Generation, _: &mut dyn FnMut(&str)) -> Result<()> {
-            let guide = generation
-                .request
-                .guide
-                .as_deref()
-                .ok_or_else(|| EngineError::msg("expected guide path in request"))?;
+        fn generate(
+            &self,
+            generation: &Generation,
+            _: &mut dyn FnMut(&str),
+        ) -> crate::recipe::model::HostResult<()> {
+            let guide = generation.request.guide.as_deref().ok_or_else(|| {
+                crate::recipe::model::GenerateError::msg("expected guide path in request")
+            })?;
             std::fs::copy(guide, &generation.request.out)?;
             Ok(())
         }
