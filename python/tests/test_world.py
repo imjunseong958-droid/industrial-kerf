@@ -1717,6 +1717,113 @@ class MotionLayers(WorldCase):
         overlaps = [_overlap(mask, _red(frame)) for frame, mask in zip(frames, masks)]
         self.assertGreater(min(overlaps), 0.95, overlaps)
 
+    def test_the_frames_read_are_the_videos_own_at_the_times_it_shows_them(self):
+        """However many frames are asked for, those read are frames of the video from its first
+        to its last, each at its own time: a bar that is one pixel further right in each frame
+        is, in every frame read, where that frame's time puts it. A video whose frames are not
+        evenly timed is as long as it plays, not as its frame count would have it."""
+        self.need_ffmpeg()
+        if kw.Image is None:
+            self.skipTest("Pillow is not installed: the frames of a video cannot be read")
+        frames = np.zeros((130, 90, 160, 3), dtype=np.uint8)
+        for n in range(130):
+            frames[n, :, 10 + n : 14 + n] = 255
+        video = self.tmp / "bar.mp4"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "160x90", "-framerate", "10"]
+            + ["-i", "-", "-c:v", "mpeg4", "-q:v", "2", "-pix_fmt", "yuv420p", str(video)],
+            input=frames.tobytes(),
+            check=True,
+        )
+
+        def read(path: Path, asked: int) -> tuple[list[int], float]:
+            with mock.patch.object(World, "from_frames", return_value=None) as built:
+                World.from_video(path, max_frames=asked, auto_segment_motion=False)
+            (got,), given = built.call_args
+            bars = [int(np.argmax(frame[45, :, 0].astype(int) > 128)) - 10 for frame in got]
+            return bars, given["duration_s"]
+
+        for asked in (1, 2, 8, 120, 500):
+            bars, lasts = read(video, asked)
+            self.assertEqual(len(bars), min(asked, 130))
+            self.assertEqual(bars, sorted(set(bars)))
+            self.assertEqual((bars[0], bars[-1]), (0, 129) if asked > 1 else (0, 0))
+            self.assertAlmostEqual(lasts, 12.9, places=6)
+
+        # Only every third frame kept after the first twenty: 56 frames, the last at 12.7 s.
+        uneven = self.tmp / "uneven.mp4"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-i", str(video), "-vf", "select='lt(n,20)+not(mod(n-1,3))'"]
+            + ["-fps_mode", "vfr", "-c:v", "mpeg4", "-q:v", "2", str(uneven)],
+            check=True,
+        )
+        bars, lasts = read(uneven, 8)
+        self.assertEqual(bars, sorted(set(bars)))
+        self.assertEqual((len(bars), bars[0], bars[-1]), (8, 0, 127))
+        self.assertAlmostEqual(lasts, 12.7, places=2)
+
+    def test_a_world_from_a_video_plays_it_back_frame_for_frame(self):
+        """A world made from a video and changed in nothing shows what the video shows: it has
+        the video's frames and no more, and the box that crosses the wall is in each where the
+        video has it, whole and in front of the wall it covers."""
+        self.need_ffmpeg()
+        self.need_kerf()
+        if kw.Image is None:
+            self.skipTest("Pillow is not installed: the frames of a video cannot be read")
+        video, boxes = _crossing_video(self.tmp, pan=0.0)
+        world = World.from_video(video, max_frames=6, out_dir=self.tmp / "world")
+        document = world.save()
+        self.assertEqual(world.matrix_sheet()["duration_s"], round(11 / 12.0, 3))
+        self.assertEqual(json.loads(self.kerf("check", str(document)))["sequences"][0]["duration_s"], 1.0)
+        overlaps = []
+        for n in range(12):
+            drawn = self.tmp / f"drawn_{n}.png"
+            self.kerf("frame", str(document), "--at", f"{n}f", "--out", str(drawn))
+            overlaps.append(_overlap(_red(np.asarray(kw.Image.open(drawn).convert("RGB"))), boxes[n]))
+        self.assertGreater(min(overlaps), 0.7, overlaps)
+
+    def test_a_still_set_the_camera_travels_past_is_not_cut_into_movers(self):
+        """A box and a ball standing on a floor slide across the picture at their own speeds when
+        the camera travels past them, and move in nothing: the world has no layer for them. Asked
+        for depth, it measures it from the frames, and drawn again unchanged is nearer the video
+        than the flat world is."""
+        self.need_ffmpeg()
+        self.need_kerf()
+        if kw.Image is None:
+            self.skipTest("Pillow is not installed: the frames of a video cannot be read")
+        shot = self.tmp / "shot"
+        scene = Scene3D("set")
+        scene.plane(6, 6, mat=kerf.Material(color="#ffffff", texture=kerf.tex_checker()), pos=(0, -1, 0))
+        scene.box((1, 1, 1), mat=kerf.Material(color="#d04030"), pos=(-1.5, -0.5, 0))
+        scene.sphere(0.6, mat=kerf.Material(color="#3060d0"), pos=(1.5, -0.4, 0))
+        scene.save(shot / "set.glb")
+        project = kerf.Project("shot", dir=shot)
+        sequence = project.sequence("s1", rate=24, size=(320, 180))
+        sequence.mesh("set1", file="set.glb", track="V1", dur="24f", height=1.2, z=3.0)
+        sequence.light("key", x=-1.0, y=-1.5, z=1.0, intensity=1.5, dur="24f")
+        sequence.camera("cam", dur="24f", x={0: -0.4, 23: 0.4}, fov=40)
+        project.save()
+        video = self.tmp / "shot.mp4"
+        self.kerf("render", str(shot / "project.kerf"), "--out", str(video))
+
+        def frames_of(path: Path) -> list:
+            folder = Path(tempfile.mkdtemp(dir=self.tmp))
+            subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), str(folder / "%03d.png")], check=True)
+            return [np.asarray(kw.Image.open(p).convert("RGB"), dtype=np.float64) for p in sorted(folder.glob("*.png"))]
+
+        def unlike_the_video(name: str, **how) -> float:
+            world = World.from_video(video, out_dir=self.tmp / name, track_camera=True, fov=40, **how)
+            self.assertEqual([o["kind"] for o in world.matrix_sheet()["objects"]], ["video_shell"])
+            again = self.tmp / f"{name}.mp4"
+            self.kerf("render", str(world.save()), "--out", str(again))
+            ours, theirs = frames_of(again), frames_of(video)
+            self.assertEqual(len(ours), len(theirs))
+            return float(np.mean([np.mean((a - b) ** 2) for a, b in zip(ours, theirs)]))
+
+        flat = unlike_the_video("flat")
+        measured = unlike_the_video("measured", estimate_depth=True)
+        self.assertLess(measured, 0.6 * flat, (measured, flat))
+
 
 # -- with the real binaries ------------------------------------------------------------------------
 
@@ -2011,6 +2118,24 @@ class ReadProject(WorldCase):
             kerf.read_project(self.tmp)
         with self.assertRaises(FileNotFoundError):
             kerf.read_project(self.tmp / "nowhere")
+
+class SavedAsWritten(WorldCase):
+    def test_saving_says_what_the_engine_would_refuse(self):
+        """`Project.save` writes whatever it was given, and a property a clip does not have is
+        only found when the document is drawn. Saving says so then and there, and says nothing
+        of a document the engine takes."""
+        self.need_kerf()
+        project = kerf.Project("said", dir=self.tmp)
+        sequence = project.sequence("s1", rate=24, size=(320, 180))
+        sequence.shape("mark", dur="12f", width=0.2, height=0.2, fill="#30d060")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            project.save()
+        sequence.shape("wrong", dur="12f", colour="#30d060")
+        with self.assertWarnsRegex(UserWarning, "colour"):
+            written = project.save()
+        self.assertIn("colour", written.read_text(encoding="utf-8"))
+
 
 @NEEDS_NUMPY
 class KnownLens(WorldCase):

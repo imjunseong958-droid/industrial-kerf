@@ -9,6 +9,11 @@
 //!
 //! `surfaces` is the one folder whose crates keep an order among themselves
 //! as well ([`SURFACES`]): it holds kerfd, and the programs built on kerfd.
+//!
+//! The editor, a workspace of its own outside `crates`, is held to one door
+//! ([`EDITOR_MAY_NAME`]): the bridge. What it shows and what it asks for pass
+//! through `kerf-bridge`'s commands and events, so the window could be written
+//! again, in this language or another, against those alone.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -157,6 +162,65 @@ pub fn workspace(crates: &Path) -> std::io::Result<BTreeMap<String, (String, Str
     Ok(found)
 }
 
+/// The crates of `surfaces`, `engine` and the domains the editor may name: the bridge, which
+/// is its one way to the engine, and `kerf-generate`, for the person's own file of models and
+/// keys that Settings edits. Any crate of `foundation` it may name as well: what a point, a
+/// clip or a folder is, not what is done with them.
+pub const EDITOR_MAY_NAME: [&str; 2] = ["kerf-bridge", "kerf-generate"];
+
+/// Every crate under `crates` the editor's workspace names that it may not
+/// ([`EDITOR_MAY_NAME`]), in words. `manifest` is `apps/kerf-editor/Cargo.toml`, whose
+/// `[workspace.dependencies]` is where the editor's crates take Kerf's from.
+pub fn editor_violations(manifest: &str) -> Result<Vec<String>, toml::de::Error> {
+    let manifest: Table = manifest.parse()?;
+    // Every table a manifest names crates in: the workspace's, the package's own of each
+    // kind, and those kinds again under each `[target.<which>]`.
+    let kinds = ["dependencies", "dev-dependencies", "build-dependencies"];
+    let own = |table: &Table| -> Vec<Table> {
+        kinds
+            .iter()
+            .filter_map(|kind| table.get(*kind).and_then(Value::as_table).cloned())
+            .collect()
+    };
+    let mut named = own(&manifest);
+    if let Some(workspace) = manifest.get("workspace").and_then(Value::as_table) {
+        named.extend(own(workspace));
+    }
+    if let Some(targets) = manifest.get("target").and_then(Value::as_table) {
+        for target in targets.values().filter_map(Value::as_table) {
+            named.extend(own(target));
+        }
+    }
+    let mut found = Vec::new();
+    for dependency in named.iter().flat_map(Table::values) {
+        let Some(path) = dependency.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        // From `apps/kerf-editor`: only a path into `crates/<folder>/<name>` is Kerf's.
+        // A folder gone into and come out of again (`crates/../crates`) is no part of it.
+        let mut parts: Vec<&str> = Vec::new();
+        for part in path
+            .split(['/', '\\'])
+            .filter(|part| !matches!(*part, "" | "."))
+        {
+            if part == ".." && parts.last().is_some_and(|last| *last != "..") {
+                parts.pop();
+            } else {
+                parts.push(part);
+            }
+        }
+        let ["..", "..", "crates", folder, name] = parts.as_slice() else {
+            continue;
+        };
+        if *folder != "foundation" && !EDITOR_MAY_NAME.contains(name) {
+            found.push(format!(
+                "the editor may not depend on {name} ({folder}): it reaches the engine through kerf-bridge"
+            ));
+        }
+    }
+    Ok(found)
+}
+
 /// Every break of the rule, in words.
 pub fn violations(crates: &BTreeMap<String, (String, String)>) -> Vec<String> {
     let mut found = Vec::new();
@@ -237,6 +301,67 @@ mod tests {
             ));
         }
         assert!(found.is_empty(), "{}", found.join("\n"));
+    }
+
+    #[test]
+    fn the_editor_reaches_the_engine_through_the_bridge_alone() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let manifest = fs::read_to_string(root.join("apps/kerf-editor/Cargo.toml"))
+            .expect("the editor's manifest reads");
+        let named = path_dependencies(&manifest).expect("the editor's manifest reads");
+        assert!(
+            named.iter().any(|path| path.ends_with("kerf-bridge"))
+                || manifest.contains("crates/surfaces/kerf-bridge"),
+            "the editor's manifest no longer names the bridge where this test looks"
+        );
+        let mut found = editor_violations(&manifest).expect("the editor's manifest reads");
+        // Its own crates take Kerf's from that manifest, where the rule reads them: one that
+        // named a path of its own would be past it.
+        let members = workspace(&root.join("apps/kerf-editor")).expect("the editor's crates read");
+        assert!(members.len() > 5, "found {} editor crates", members.len());
+        for (name, (_, member)) in &members {
+            for path in path_dependencies(member).expect("an editor crate's manifest reads") {
+                if path
+                    .split(['/', '\\'])
+                    .any(|part| part == "surfaces" || part == "engine")
+                    || path.contains("../../../..")
+                {
+                    found.push(format!(
+                        "{name} names {path} itself; the editor's manifest gives Kerf's crates"
+                    ));
+                }
+            }
+        }
+        assert!(found.is_empty(), "{}", found.join("\n"));
+
+        let reaching_past = r#"
+            [workspace.dependencies]
+            gpui = "0.2"
+            editor_ui = { path = "crates/editor_ui" }
+            kerf-bridge = { path = "../../crates/surfaces/kerf-bridge" }
+            kerf-model = { path = "../../crates/foundation/kerf-model" }
+            kerf-compose = { path = "../../crates/engine/kerf-compose" }
+
+            [dependencies]
+            kerf-mcp = { path = "../../crates/surfaces/kerf-mcp" }
+
+            [dev-dependencies]
+            kerf-track = { path = "../../crates/../crates/vfx/kerf-track" }
+
+            [target.'cfg(unix)'.build-dependencies]
+            kerf-engine = { path = "../../crates/engine/kerf-engine" }
+        "#;
+        let mut found = editor_violations(reaching_past).expect("the manifest reads");
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "the editor may not depend on kerf-compose (engine): it reaches the engine through kerf-bridge",
+                "the editor may not depend on kerf-engine (engine): it reaches the engine through kerf-bridge",
+                "the editor may not depend on kerf-mcp (surfaces): it reaches the engine through kerf-bridge",
+                "the editor may not depend on kerf-track (vfx): it reaches the engine through kerf-bridge",
+            ]
+        );
     }
 
     #[test]
