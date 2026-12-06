@@ -232,6 +232,29 @@ pub(crate) enum WorldAction {
         /// Fixed vertical field of view in degrees (auto-estimated when omitted).
         #[arg(long, value_name = "DEG")]
         fov: Option<f64>,
+        /// Times in seconds, with commas between, to say the camera at as well: the answer's `sampled` has a camera for each, on the shortest way between the two keys around it. Needs `--frame-size`.
+        #[arg(
+            long,
+            value_name = "SECS,...",
+            value_delimiter = ',',
+            allow_negative_numbers = true,
+            requires = "frame_size"
+        )]
+        sample_at: Option<Vec<f64>>,
+        /// The size in pixels of the frames the `--sample-at` cameras are for, as `WIDTHxHEIGHT`.
+        #[arg(long, value_name = "WxH")]
+        frame_size: Option<String>,
+    },
+    /// Read frames of a video for a world to be made from: up to `--max-frames` of them from its first to its last, each as raw RGB in a file, and as one line of JSON their numbers in the video, the times it shows them at, how long it plays, and the frames to look for motion layers on (`world segment`).
+    Frames {
+        /// Path to a local video file (e.g. `.mp4`, `.mov`).
+        video: PathBuf,
+        /// The most frames to read.
+        #[arg(long, value_name = "N", default_value_t = 8)]
+        max_frames: usize,
+        /// Folder for the frames `f_0001.rgb`, `f_0002.rgb`, ...: `width*height*3` bytes each, a row after a row.
+        #[arg(long, value_name = "DIR")]
+        out_dir: PathBuf,
     },
     /// Print the compact `< 4 KB` Sovereign 4D World Matrix Sheet (`kerf.world.sheet.v1`), computed from a world's `project.kerf` and the `.glb` files its clips name.
     Sheet {
@@ -1221,7 +1244,27 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
             no_split_cuts,
             max_frames,
             fov,
+            sample_at,
+            frame_size,
         } => {
+            let aspect = match frame_size {
+                Some(size) => {
+                    let (w, h) = parse_size(size).map_err(|_| {
+                        crate::coded("USAGE", "--frame-size is WIDTHxHEIGHT, in pixels")
+                    })?;
+                    Some(f64::from(w) / f64::from(h))
+                }
+                None => None,
+            };
+            if sample_at
+                .as_deref()
+                .is_some_and(|times| times.iter().any(|t| !t.is_finite()))
+            {
+                return Err(crate::coded(
+                    "USAGE",
+                    "--sample-at is times in seconds, with commas between",
+                ));
+            }
             if let Some(deg) = fov
                 && (!deg.is_finite() || !(1.0..=170.0).contains(deg))
             {
@@ -1246,7 +1289,43 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
                 *fov,
             )
             .map_err(|e| anyhow!("{e}"))?;
-            println!("{}", serde_json::to_string(&result)?);
+            let mut said = serde_json::to_value(&result)?;
+            if let (Some(times), Some(aspect)) = (sample_at, aspect) {
+                said["sampled"] = serde_json::to_value(
+                    kerf_engine::analysis::world_frames::sample_track(&result, times, aspect),
+                )?;
+            }
+            println!("{}", serde_json::to_string(&said)?);
+            Ok(())
+        }
+        WorldAction::Frames {
+            video,
+            max_frames,
+            out_dir,
+        } => {
+            let base_dir = requested_dir
+                .map(Path::to_path_buf)
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            // As `world track` reads its video: under `--dir`, unless it is only found from here.
+            let video_path = match requested_dir {
+                Some(dir)
+                    if video.is_relative() && !dir.join(video).is_file() && video.is_file() =>
+                {
+                    std::path::absolute(video).unwrap_or_else(|_| video.clone())
+                }
+                _ => video.clone(),
+            };
+            let report = kerf_engine::analysis::world_frames::read_video_frames(
+                &kerf_engine::analysis::world_frames::WorldFramesSpec {
+                    video_path,
+                    max_frames: *max_frames,
+                    out_dir: out_dir.clone(),
+                },
+                &base_dir,
+            )
+            .map_err(|e| anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string(&report)?);
             Ok(())
         }
         WorldAction::Sheet { world } => {

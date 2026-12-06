@@ -56,8 +56,8 @@ pub const UNASSIGNED: u8 = 255;
 
 /// The fewest and the most frames a shot is read from: fewer than three cannot say which of two
 /// pictures of a place is the one in front, and the work grows with the square of them.
-const FEWEST_FRAMES: usize = 3;
-const MOST_FRAMES: usize = 24;
+pub(crate) const FEWEST_FRAMES: usize = 3;
+pub(crate) const MOST_FRAMES: usize = 24;
 /// The most layers that can be asked for, the background among them.
 const MOST_LAYERS: usize = 8;
 /// How many points to keep following.
@@ -207,6 +207,8 @@ pub struct WorldSegmentReport {
     pub fps: f64,
     /// When in the video each sampled frame is.
     pub frame_times_secs: Vec<f64>,
+    /// Each sampled frame's number in the video.
+    pub frame_numbers: Vec<i64>,
     pub ref_frame: usize,
     pub mode: SegmentMode,
     pub raw_border_mad: f64,
@@ -1284,6 +1286,7 @@ pub fn segment_video_layers(
         height: found.height,
         fps,
         frame_times_secs,
+        frame_numbers: indices,
         ref_frame: found.ref_frame,
         mode: found.mode,
         raw_border_mad: found.raw_border_mad,

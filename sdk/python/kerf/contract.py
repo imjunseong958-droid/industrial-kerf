@@ -30,13 +30,14 @@ WORLD_OBJECT_SCHEMA = "kerf.world.object.v1"
 WORLD_SHEET_SCHEMA = "kerf.world.sheet.v1"
 """What a world's matrix sheet names itself by."""
 
-REQUIRES = ("errors-json", "proposals-json", "index", "world-build", "world-observe", "picture")
+REQUIRES = ("errors-json", "proposals-json", "index", "world-build", "world-observe", "picture", "world-frames")
 """What this package relies on that a `kerf` of this contract's version may be too early to
 have, by the names `kerf contract` lists as `features`: failures as JSON (`--errors json`),
 proposals read and answered as JSON (`--json`), a media file read by the engine
 (`kerf index`), a world's meshes and tracks made by it (`kerf world build`), what a
-video's frames show (`kerf world observe`), and one picture's foreground, nearness and relief
-mesh (`kerf picture`)."""
+video's frames show (`kerf world observe`), one picture's foreground, nearness and relief
+mesh (`kerf picture`), and the frames of a video read for a world with the camera at their
+times (`kerf world frames`, `kerf world track --sample-at`)."""
 
 SCHEMAS = (WORLD_ANCHOR_SCHEMA, WORLD_OBJECT_SCHEMA, WORLD_SHEET_SCHEMA)
 """Every schema this package writes or reads by name."""
