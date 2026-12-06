@@ -18,6 +18,7 @@
 use crate::place::{Camera, Lens};
 use crate::Affine3;
 use serde::{Deserialize, Serialize};
+use std::f64::consts::FRAC_PI_2;
 use std::ops::{Add, Mul, Neg, Sub};
 
 type Vector = [f64; 3];
@@ -283,22 +284,29 @@ impl Quat {
         // forward = [sin(pan)*cos(tilt), -sin(tilt), cos(pan)*cos(tilt)]
         // Check: Rx(tilt) * [0,0,1] = [0, -sin(tilt), cos(tilt)], then Ry(pan) maps that to
         // [sin(pan)*cos(tilt), -sin(tilt), cos(pan)*cos(tilt)].
-        // The tilt from its sine and its cosine both, which is exact up to the pole, where
+        // The tilt from its sine and its cosine both, which is exact close to the pole, where
         // the arcsine of the sine alone has lost half its digits.
         let cos_tilt = right[1].hypot(down[1]);
-        let tilt = (-forward[1]).atan2(cos_tilt);
-        let pan = if cos_tilt > 1e-14 {
-            forward[0].atan2(forward[2])
+        let tilt = if cos_tilt <= 1e-14 {
+            FRAC_PI_2.copysign(-forward[1])
         } else {
-            // At the pole itself pan and roll turn about one axis, and the pan is given all
-            // of it. Only there: a hair off it the two are still told apart.
-            (-right[2]).atan2(right[0])
+            (-forward[1]).atan2(cos_tilt)
         };
+        if cos_tilt <= 1e-7 {
+            // At the pole pan and roll turn about one axis, and the pan is given all of it.
+            // So it is this close to the pole too, where which of the two a turn is would
+            // hang on what rounding left of `forward`: the turn read back is then off by
+            // as much as the tilt is short of the pole, which is under 6e-6 of a degree.
+            let pan = (-right[2]).atan2(right[0]);
+            return (tilt.to_degrees(), pan.to_degrees(), 0.0);
+        }
+        let pan = forward[0].atan2(forward[2]);
         // The roll is what is left of the turn once the tilt and the pan are undone, so the
-        // three together are the turn to the last digit, however close to the pole: near it
-        // the pan alone is not known that well, and the roll makes up what it is off by.
+        // three together are the turn to the last digit: near the pole the pan alone is not
+        // known that well, and the roll makes up what it is off by.
         let (sin_pan, cos_pan) = pan.sin_cos();
-        let roll = (cos_tilt * right[1] + tilt.sin() * (sin_pan * right[0] + cos_pan * right[2]))
+        let (sin_tilt, cos_of_tilt) = tilt.sin_cos();
+        let roll = (cos_of_tilt * right[1] + sin_tilt * (sin_pan * right[0] + cos_pan * right[2]))
             .atan2(cos_pan * right[0] - sin_pan * right[2])
             + 0.0;
         (tilt.to_degrees(), pan.to_degrees(), roll.to_degrees())
@@ -403,7 +411,8 @@ impl Neg for Twist {
 // (`(1 - cos th) / th^2`, `(th - sin th) / th^3`, `(1 - (th/2) cot(th/2)) / th^2`) they take
 // the difference of two nearly equal numbers at a small angle and lose most of their digits:
 // so the first is written as a square, which has no difference in it, and the other two are
-// summed as series below half a radian, where six terms are exact to the last digit.
+// summed as series below half a radian, to as many terms as are exact to the last digit
+// there.
 // The Python package's `world.py` does the same.
 
 /// `(1 - cos(th)) / th^2`, as `2 sin^2(th/2) / th^2`.
@@ -440,7 +449,10 @@ fn cotc(theta2: f64) -> f64 {
             + h2 * (1.0 / 180.0
                 + h2 * (1.0 / 1890.0
                     + h2 * (1.0 / 18_900.0
-                        + h2 * (1.0 / 187_110.0 + h2 * (691.0 / 1_277_025_750.0)))));
+                        + h2 * (1.0 / 187_110.0
+                            + h2 * (691.0 / 1_277_025_750.0
+                                + h2 * (1.0 / 18_243_225.0
+                                    + h2 * (3617.0 / 651_283_132_500.0)))))));
     }
     let half = 0.5 * theta2.sqrt();
     (1.0 - half * half.cos() / half.sin()) / theta2

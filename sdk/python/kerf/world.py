@@ -298,7 +298,7 @@ def _skew(w: Sequence[float]) -> list[list[float]]:
 # (`(1 - cos th) / th^2`, `(th - sin th) / th^3`, `(1 - (th/2) cot(th/2)) / th^2`) they take
 # the difference of two nearly equal numbers at a small angle and lose most of their digits:
 # so the first is written as a square, which has no difference in it, and the other two are
-# summed as series below half a radian, where six terms are exact to the last digit.
+# summed as series below half a radian, to as many terms as are exact to the last digit there.
 # `kerf-geom`'s `lie.rs` does the same.
 def _sinc(th2: float) -> float:
     """`sin(th) / th`."""
@@ -332,7 +332,20 @@ def _cotc(th2: float) -> float:
     if th2 < 0.25:
         h2 = 0.25 * th2
         return 1.0 / 12.0 + h2 * (
-            1.0 / 180.0 + h2 * (1.0 / 1890.0 + h2 * (1.0 / 18900.0 + h2 * (1.0 / 187110.0 + h2 * (691.0 / 1277025750.0))))
+            1.0 / 180.0
+            + h2
+            * (
+                1.0 / 1890.0
+                + h2
+                * (
+                    1.0 / 18900.0
+                    + h2
+                    * (
+                        1.0 / 187110.0
+                        + h2 * (691.0 / 1277025750.0 + h2 * (1.0 / 18243225.0 + h2 * (3617.0 / 651283132500.0)))
+                    )
+                )
+            )
         )
     half = 0.5 * math.sqrt(th2)
     return (1.0 - half * math.cos(half) / math.sin(half)) / th2
@@ -511,24 +524,34 @@ class SE3:
 
     def to_kerf_euler_deg(self) -> Vec3:
         """Extract `(rx, ry, rz)` in degrees matching `R = Ry(ry) * Rx(rx) * Rz(rz)`."""
-        # The tilt from its sine and its cosine both, which is exact up to the pole, where the
+        # The tilt from its sine and its cosine both, which is exact close to the pole, where the
         # arcsine of the sine alone has lost half its digits.
         cos_rx = math.hypot(self.R[1][0], self.R[1][1])
-        rx = math.atan2(-self.R[1][2], cos_rx)
-        if cos_rx > 1e-14:
-            ry = math.atan2(self.R[0][2], self.R[2][2])
+        length = math.hypot(cos_rx, self.R[1][2])
+        if cos_rx <= 1e-14 * length:
+            rx = math.copysign(0.5 * math.pi, -self.R[1][2])
         else:
-            # At the pole itself pan and roll turn about one axis, and the pan is given all
-            # of it. Only there: a hair off it the two are still told apart.
+            rx = math.atan2(-self.R[1][2], cos_rx)
+        if cos_rx <= 1e-7 * length:
+            # At the pole pan and roll turn about one axis, and the pan is given all of it.
+            # So it is this close to the pole too, where which of the two a turn is would
+            # hang on what rounding left of the matrix: the turn read back is then off by as
+            # much as the tilt is short of the pole, which is under 6e-6 of a degree.
+            # `kerf-geom`'s `Quat::to_euler_yxz_deg` draws the same line.
             ry = math.atan2(-self.R[2][0], self.R[0][0])
+            return (math.degrees(rx), math.degrees(ry), 0.0)
+        ry = math.atan2(self.R[0][2], self.R[2][2])
         # The roll is what is left of the turn once the tilt and the pan are undone, so the
-        # three together are the turn to the last digit, however close to the pole: near
-        # it the pan alone is not known that well, and the roll makes up what it is off by.
+        # three together are the turn to the last digit: near the pole the pan alone is not
+        # known that well, and the roll makes up what it is off by.
         sin_ry, cos_ry = math.sin(ry), math.cos(ry)
-        rz = math.atan2(
-            cos_rx * self.R[1][0] + math.sin(rx) * (sin_ry * self.R[0][0] + cos_ry * self.R[2][0]),
-            cos_ry * self.R[0][0] - sin_ry * self.R[2][0],
-        ) + 0.0
+        rz = (
+            math.atan2(
+                math.cos(rx) * self.R[1][0] + math.sin(rx) * (sin_ry * self.R[0][0] + cos_ry * self.R[2][0]),
+                cos_ry * self.R[0][0] - sin_ry * self.R[2][0],
+            )
+            + 0.0
+        )
         return (math.degrees(rx), math.degrees(ry), math.degrees(rz))
 
     def to_quat_xyzw(self) -> tuple[float, float, float, float]:
