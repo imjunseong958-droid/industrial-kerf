@@ -1097,8 +1097,9 @@ fn a_keyed_number_is_told_on_the_frames_of_its_clips_other_keys() {
     let dir = tempfile::tempdir().unwrap();
     let document = "kerf 1\nproject name=\"keys\"\n\n\
 sequence s1 rate=30 size=320x180\n  track V1 video\n    \
-clip c1 gen=solid@1 at=0f dur=90f\n      \
-set x={0f:1:hold 60f:3} y={0f:0 30f:0.5 60f:0} opacity={0f:0 60f:1}\n";
+clip c1 gen=solid@1 at=10f dur=90f\n      \
+set x={0f:1:hold 60f:3} y={0f:0 30f:0.5 60f:0} opacity={0f:0 60f:1} \
+scale={0f:0:ease-in 60f:4} rotation={0f:0 716184000fl:9}\n";
     let (stdout, stderr, ok) = kerf_direct_reading(
         document,
         &[
@@ -1113,7 +1114,14 @@ set x={0f:1:hold 60f:3} y={0f:0 30f:0.5 60f:0} opacity={0f:0 60f:1}\n";
     let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(
         report["view"]["sequences"][0]["tracks"][0]["clips"][0]["between"],
-        serde_json::json!({"x": [[30, 1.0]], "opacity": [[30, 0.5]]})
+        serde_json::json!({
+            "x": [[30, 1.0]],
+            "opacity": [[30, 0.5]],
+            // An eased key leaves slowly: a quarter of the way at the half. And that is the
+            // frame's own value, though the rotation's key there is written a little past it.
+            "scale": [[30, 1.0]],
+            "rotation": [[60, 9.0]],
+        })
     );
 }
 

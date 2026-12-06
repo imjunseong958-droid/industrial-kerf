@@ -4570,6 +4570,7 @@ class _Keys(dict):
     keys that ease or hold is not."""
 
     between: dict[int, float]
+    rate: float
 
 
 def _kf_at_frame(val: Any, frame: int, fps: float, default: float) -> float:
@@ -4579,8 +4580,9 @@ def _kf_at_frame(val: Any, frame: int, fps: float, default: float) -> float:
         for kt, kv in val.items():
             if max(0, _frame_of(float(kt), fps)) == frame:
                 return _eval_kf_float(kv, 0.0, default)
+        # The engine's frames are the document's: a world at another rate counts its own.
         between = getattr(val, "between", None)
-        if between and frame in between:
+        if between and frame in between and abs(val.rate - fps) <= 1e-9 * fps:
             return between[frame]
     return _eval_kf_float(val, frame / fps, default)
 
@@ -4908,6 +4910,7 @@ def _clips_of_view(
                     # Whole frames of the sequence, which is what the world keys on.
                     keys = _Keys({key["frame"] / rate: key["value"] for key in value})
                     keys.between = {int(frame): float(said) for frame, said in (clip.get("between") or {}).get(name, [])}
+                    keys.rate = float(rate)
                     props[name] = keys
             parent = clip.get("parent")
             if parent is not None:
