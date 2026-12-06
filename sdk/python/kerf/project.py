@@ -28,7 +28,7 @@ import warnings
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable
 
 from . import contract as _contract
 
@@ -1051,183 +1051,82 @@ class Sequence:
         return lines
 
 
-def _strip_comment_quote_aware(line: str) -> str:
-    """Strip a trailing `#` comment from a `.kerf` line without truncating `#` inside `"..."` quotes."""
-    in_quote = False
-    esc = False
-    for idx, ch in enumerate(line):
-        if in_quote:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_quote = False
-            continue
-        if ch == '"':
-            in_quote = True
-        elif ch == "#" and (idx == 0 or line[idx - 1].isspace()):
-            return line[:idx].rstrip()
-    return line.rstrip()
-
-
-def _split_kerf_tokens(line: str, *, groups: bool = False) -> list[str]:
-    """Split a `.kerf` line into whitespace-delimited tokens while keeping quoted substrings intact.
-
-    With `groups`, a `{...}` keyframe map stays one token as well, spaces and all. A reader that
-    takes only ids and parameter names leaves it off and sees a map split at its spaces, which
-    changes nothing it reads on a line the engine accepts: a map there holds neither `=` nor `"`.
-    """
-    tokens: list[str] = []
-    cur: list[str] = []
-    in_quote = False
-    esc = False
-    brace_depth = 0
-    for ch in line:
-        if in_quote:
-            cur.append(ch)
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_quote = False
-            continue
-        if ch == '"':
-            in_quote = True
-            cur.append(ch)
-        elif groups and ch == "{":
-            brace_depth += 1
-            cur.append(ch)
-        elif groups and ch == "}":
-            brace_depth = max(0, brace_depth - 1)
-            cur.append(ch)
-        elif ch.isspace() and brace_depth == 0:
-            if cur:
-                tokens.append("".join(cur))
-                cur.clear()
-        else:
-            cur.append(ch)
-    if cur:
-        tokens.append("".join(cur))
-    return tokens
-
-
-def _kerf_lines(doc_text: str, *, groups: bool = False) -> Iterator[tuple[str, list[str]]]:
-    """The lines of a `.kerf` document or edit script that say something, each as `(code, tokens)`:
-    the line without its indent and comment, and that split by `_split_kerf_tokens`. A line ends at
-    a newline and nowhere else, as the engine has it: `str.splitlines()` would also cut at a form
-    feed or a U+2028 inside a quoted text, and lose the clip that holds it."""
-    for raw in doc_text.split("\n"):
-        code = _strip_comment_quote_aware(raw.strip())
-        parts = _split_kerf_tokens(code, groups=groups)
-        if parts:
-            yield code, parts
-
-
-def _parse_time_frames(tok: str, rate: float) -> int | None:
-    """Convert a Kerf time token (`48f`, `2s`, `00:00:02:00`) to integer frames at `rate`."""
+def _parse_time_frames(tok: str, fps: float, origin: int = 0) -> int | None:
+    """A time this package was given (`48f`, `2s`, `01:00:02:00`) as a frame of its sequence,
+    counted from the sequence's start as the engine's view counts a live clip's: a count of
+    frames or seconds is from that start already, and a timecode is the clock's, `origin`
+    frames past it. None for what is neither, and for a drop-frame timecode (`;`), which only
+    the engine counts."""
     t = tok.strip()
     if not t:
         return None
-    if t.endswith("f"):
+    if t.endswith("f") and not t.endswith("fl"):
         try:
             return int(round(float(t[:-1])))
         except ValueError:
             return None
     if t.endswith("s"):
         try:
-            return int(round(float(t[:-1]) * rate))
+            return int(round(float(t[:-1]) * fps))
         except ValueError:
             return None
-    tc = t.replace(";", ":").split(":")
+    tc = t.split(":")
     if len(tc) == 4 and all(p.isdigit() for p in tc):
         h, m, s, f = (int(p) for p in tc)
-        return int(round((h * 3600 + m * 60 + s) * rate)) + f
+        # A timecode counts whole frames a second: 30 of them at 29.97.
+        return (h * 3600 + m * 60 + s) * int(round(fps)) + f - origin
     return None
 
 
-def _scan_kerf_ids(doc_text: str) -> dict[str, Any]:
-    """Extract existing media, sequence, track, clip, transition, and retired IDs.
+def _scan_kerf_ids(doc_text: str, folder: str | Path | None = None) -> dict[str, Any]:
+    """The media, sequence, track, clip, transition and retired ids of a document, as the
+    engine reads it (`_read_document_lenient`: a document it refuses is told as far as it
+    reads). An empty text holds none and asks no engine.
 
-    Each clip records its placement, fx stack, whether it is enabled, its parent, and the names
-    of the parameters it sets.
+    Each clip records its track, its first frame and its length in frames from its sequence's
+    start, its fx stack, whether it is enabled, its parent, and the names of the parameters
+    it sets. Each sequence records its frames a second and the frame its clock starts at.
     """
-    media: dict[str, str] = {}
-    media_paths: dict[str, str] = {}
-    sequences: set[str] = set()
-    tracks: dict[str, set[str]] = {}
-    clips: dict[str, dict[str, dict[str, Any]]] = {}
-    transitions: dict[str, set[str]] = {}
-    retired: set[str] = set()
-    cur_seq: str | None = None
-    cur_track: str | None = None
-    cur_clip: str | None = None
-    for code, parts in _kerf_lines(doc_text):
-        head = parts[0]
-        if head == "media" and len(parts) >= 2:
-            media[parts[1]] = code
-            path_tok = next((p for p in parts[2:] if p.startswith("path=")), "")
-            media_paths[parts[1]] = path_tok
-            cur_clip = None
-        elif head == "retired":
-            retired.update(parts[1:])
-            cur_clip = None
-        elif head == "project":
-            # The canonical document keeps retired ids on the project line: `retired=a,b`.
-            for tok in parts[1:]:
-                if tok.startswith("retired="):
-                    retired.update(p for p in tok[len("retired=") :].split(",") if p)
-            cur_clip = None
-        elif head == "sequence" and len(parts) >= 2:
-            cur_seq = parts[1]
-            cur_track = None
-            cur_clip = None
-            sequences.add(cur_seq)
-            tracks.setdefault(cur_seq, set())
-            clips.setdefault(cur_seq, {})
-            transitions.setdefault(cur_seq, set())
-        elif head == "track" and len(parts) >= 2 and cur_seq is not None:
-            cur_track = parts[1]
-            cur_clip = None
-            tracks[cur_seq].add(cur_track)
-        elif head == "clip" and len(parts) >= 2 and cur_seq is not None:
-            cur_clip = parts[1]
-            at_tok = next((p[3:] for p in parts[2:] if p.startswith("at=")), "")
-            dur_tok = next((p[4:] for p in parts[2:] if p.startswith("dur=")), "")
-            parent_tok = next((p[7:] for p in parts[2:] if p.startswith("parent=")), "")
-            if parent_tok.startswith('"') and parent_tok.endswith('"') and len(parent_tok) >= 2:
-                parent_tok = parent_tok[1:-1]
-            clips[cur_seq][cur_clip] = {
-                "gen": next((p[4:].split("@", 1)[0] for p in parts[2:] if p.startswith("gen=")), ""),
-                "track": cur_track or "",
-                "at": at_tok,
-                "dur": dur_tok,
-                "fx_ids": [],
-                "enabled": "enabled=false" not in parts[2:],
-                "parent": parent_tok or None,
-                "props": [],
-            }
-        elif head == "set" and cur_seq is not None and cur_clip is not None:
-            known = clips[cur_seq][cur_clip]["props"]
-            for tok in parts[1:]:
-                key = tok.split("=", 1)[0]
-                if "=" in tok and key and key not in known:
-                    known.append(key)
-        elif head == "fx" and len(parts) >= 2 and cur_seq is not None and cur_clip is not None:
-            clips[cur_seq][cur_clip]["fx_ids"].append(parts[1])
-        elif head == "transition" and len(parts) >= 2 and cur_seq is not None:
-            cur_clip = None
-            transitions[cur_seq].add(parts[1])
-    return {
-        "media": media,
-        "media_paths": media_paths,
-        "sequences": sequences,
-        "tracks": tracks,
-        "clips": clips,
-        "transitions": transitions,
-        "retired": retired,
+    scan: dict[str, Any] = {
+        "media": {},
+        "sequences": set(),
+        "tracks": {},
+        "clips": {},
+        "transitions": {},
+        "retired": set(),
+        "clocks": {},
     }
+    if not doc_text.strip():
+        return scan
+    view, _refused = _read_document_lenient(doc_text, str(folder) if folder is not None else None)
+    scan["media"] = {str(m["id"]): str(m.get("path", "")) for m in view.get("media") or []}
+    scan["retired"] = {str(r) for r in view.get("retired") or []}
+    for seq in view.get("sequences") or []:
+        sid = str(seq["id"])
+        fps = float(seq["fps"])
+        scan["sequences"].add(sid)
+        scan["clocks"][sid] = (fps, int(round(float(seq.get("start") or 0.0) * fps)))
+        tracks = scan["tracks"].setdefault(sid, set())
+        clips = scan["clips"].setdefault(sid, {})
+        transitions = scan["transitions"].setdefault(sid, set())
+        for track in seq.get("tracks") or []:
+            tid = str(track["id"])
+            tracks.add(tid)
+            transitions.update(str(t["id"]) for t in track.get("transitions") or [])
+            for clip in track.get("clips") or []:
+                names = list(clip.get("props") or {})
+                names += [name for name in clip.get("written") or {} if name not in names]
+                clips[str(clip["id"])] = {
+                    "gen": str(clip.get("fx") or "") if clip.get("kind") == "generator" else "",
+                    "track": tid,
+                    "at": int(clip["startFrame"]),
+                    "dur": int(clip["durationFrames"]),
+                    "fx_ids": [f"{fx['fx']}@{fx['version']}" for fx in clip.get("effects") or []],
+                    "enabled": bool(clip.get("enabled", True)),
+                    "parent": clip.get("parent") or None,
+                    "props": names,
+                }
+    return scan
 
 
 class Project:
@@ -1250,6 +1149,7 @@ class Project:
         self.audio_hz = audio_hz
         self._media: list[str] = []
         self._media_specs: list[tuple[str, str]] = []
+        self._media_paths: dict[str, str] = {}
         self._sequences: dict[str, Sequence] = {}
         self._seq_order: list[str] = []
         self._auto_idx: int = 0
@@ -1286,6 +1186,7 @@ class Project:
             tail += f" audio={audio}"
         self._media.append(f"media {id} {tail}")
         self._media_specs.append((id, tail))
+        self._media_paths[id] = str(path)
         return id
 
     def sequence(
@@ -1344,20 +1245,21 @@ class Project:
         `disable_clips` live clip ids to switch off; ids that are not live, or that this project
         places, are skipped.
         """
+        folder: Path | None = None
         if isinstance(existing_doc, Path):
             doc_text = existing_doc.read_text(encoding="utf-8") if existing_doc.is_file() else ""
+            folder = existing_doc.parent
         elif isinstance(existing_doc, str):
             doc_text = existing_doc
         else:
             doc_text = ""
-        existing = _scan_kerf_ids(doc_text)
+        existing = _scan_kerf_ids(doc_text, folder)
         retired_ids: set[str] = existing["retired"]
         lines: list[str] = []
 
         for mid, tail in self._media_specs:
-            path_tok = next((tok for tok in _split_kerf_tokens(tail) if tok.startswith("path=")), "")
             if mid in existing["media"]:
-                if existing["media_paths"].get(mid, "") != path_tok:
+                if existing["media"][mid] != self._media_paths[mid]:
                     lines.append(f"media replace {mid} {tail}")
             else:
                 if mid in retired_ids:
@@ -1393,26 +1295,20 @@ class Project:
 
             parent_links: list[tuple[str, str]] = []
             rate_f = float(seq.rate)
+            # A live sequence's frames are counted on the clock its document gives it.
+            fps, origin = existing["clocks"].get(sid, (rate_f, 0))
             for tid in seq._track_order:
                 for clip in seq._tracks[tid].clips:
                     live = known_clips.get(clip.id) if replace_clips else None
                     if live is not None:
                         # In-place Lens reconciliation: Kerf permanently retires deleted IDs,
                         # so live clips update via `move`/`trim`/`set`/`fx set|add` without reuse.
-                        cur_at = _parse_time_frames(live["at"], rate_f)
-                        cur_dur = _parse_time_frames(live["dur"], rate_f)
-                        tgt_at = _parse_time_frames(clip.at, rate_f)
-                        tgt_dur = _parse_time_frames(clip.dur, rate_f)
-                        if live["track"] != clip.track or (
-                            cur_at is not None and tgt_at is not None and cur_at != tgt_at
-                        ):
+                        cur_at, cur_dur = live["at"], live["dur"]
+                        tgt_at = _parse_time_frames(clip.at, fps, origin)
+                        tgt_dur = _parse_time_frames(clip.dur, fps)
+                        if live["track"] != clip.track or (tgt_at is not None and cur_at != tgt_at):
                             lines.append(f"move {clip.id} on={clip.track} at={clip.at}")
-                        if (
-                            cur_dur is not None
-                            and tgt_dur is not None
-                            and tgt_at is not None
-                            and cur_dur != tgt_dur
-                        ):
+                        if tgt_dur is not None and tgt_at is not None and cur_dur != tgt_dur:
                             lines.append(f"trim {clip.id} out to={tgt_at + tgt_dur}f")
                         set_parts: list[str] = []
                         if clip.name:

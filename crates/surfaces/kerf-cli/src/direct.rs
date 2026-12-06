@@ -647,6 +647,8 @@ fn document_view(
             .collect::<Vec<_>>(),
         "retired": project.retired.iter().map(kerf_model::Id::as_str).collect::<Vec<_>>(),
         "sequences": sequences,
+        // Each line's words as `[key, said]`, for what the view above leaves unsaid.
+        "lines": kerf_lang::words_as_lexed(text),
     })
 }
 

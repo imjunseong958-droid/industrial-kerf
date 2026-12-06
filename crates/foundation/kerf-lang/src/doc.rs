@@ -73,6 +73,31 @@ pub struct Written {
     pub text: String,
 }
 
+/// Every line of a text as the lexer takes it apart: each of its words with the key it is
+/// given under, if any, and what it says, which is nothing for a `{…}` group. For a program
+/// that asks what a document names without a second reading of how one is written. Nothing
+/// for a text that does not lex.
+pub fn words_as_lexed(text: &str) -> Vec<Vec<(Option<String>, Option<String>)>> {
+    let Ok(lines) = lex(text) else {
+        return Vec::new();
+    };
+    lines
+        .into_iter()
+        .map(|line| {
+            line.args
+                .into_iter()
+                .map(|arg| {
+                    let said = match arg.value {
+                        Atom::Word(word) | Atom::Str(word) => Some(word),
+                        Atom::Group(_) => None,
+                    };
+                    (arg.key, said)
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// Every keyed parameter a document's clips hold, on the `set` lines under each, as it is
 /// written: a parsed document says what its keys come to (`24f` and `1s`
 /// are one time at 24 frames a second), and a program that writes a document back unchanged

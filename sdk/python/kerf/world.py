@@ -93,13 +93,13 @@ from . import contract as _contract
 from .glb import GlbDocument, Material, Scene3D, _encode_png_rgb, read_glb
 from .project import (
     Project,
+    DocumentError,
     _find_kerf_bin,
     _kerf_ran,
     _spoken_for,
     KerfError,
     _fmt_num,
     _is_document,
-    _kerf_lines,
     _KeyedText,
     _read_document_lenient,
     _scan_kerf_ids,
@@ -3256,39 +3256,46 @@ class World:
         then loses nothing. Media, effects, transitions, retired ids, other sequences, clips of
         other ids, and parameters the world does not manage all make the answer False."""
         known = set(self._owned_clips) | {o.id for o in self.objects} | set(self._light_order) | {"cam", WORLD_META_ID}
+        if not doc_text.strip():
+            return True
+        try:
+            view, _refused = _read_document_lenient(doc_text)
+        except DocumentError:
+            # Not written as a document: nothing of it is this world's to write over.
+            return False
         sequences = 0
         gen: str | None = None
-        for _code, parts in _kerf_lines(doc_text, groups=True):
-            head = parts[0]
+        # The engine's own reading of each line, as `[key, said]` words.
+        for words in view.get("lines") or []:
+            head = words[0][1] if words and words[0][0] is None else None
+            keys = [key for key, _said in words[1:] if key is not None]
+            bare = [said for key, said in words[1:] if key is None]
             if head == "kerf":
                 continue
             if head == "project":
-                if any(not tok.startswith("name=") for tok in parts[1:]):
+                if any(key != "name" for key in keys):
                     return False
             elif head == "sequence":
                 sequences += 1
-                if sequences > 1 or any(
-                    tok.split("=", 1)[0] not in ("name", "rate", "size", "audio", "start") for tok in parts[2:]
-                ):
+                if sequences > 1 or any(key not in ("name", "rate", "size", "audio", "start") for key in keys):
                     return False
             elif head == "track":
-                if len(parts) < 3 or parts[2] != "video" or any(not tok.startswith("name=") for tok in parts[3:]):
+                if bare[1:2] != ["video"] or any(key != "name" for key in keys):
                     return False
             elif head == "clip":
-                if len(parts) < 3 or parts[1] not in known:
+                if not bare or bare[0] not in known:
                     return False
                 gen = None
-                for tok in parts[2:]:
-                    key = tok.split("=", 1)[0]
+                for key, said in words[1:]:
                     if key == "gen":
-                        gen = tok[4:].split("@", 1)[0]
-                    elif key not in ("at", "dur", "enabled", "parent"):
+                        gen = (said or "").split("@", 1)[0]
+                    elif key not in (None, "at", "dur", "enabled", "parent"):
                         return False
                 if gen not in ("camera", "light", "mesh", "title"):
                     return False
             elif head == "set":
                 allowed = _WORLD_PROPS_BY_GEN.get(gen or "", frozenset())
-                if any(tok.split("=", 1)[0] not in allowed for tok in parts[1:]):
+                if bare or any(key not in allowed for key in keys):
                     return False
             else:
                 return False
@@ -4834,16 +4841,15 @@ def _sets_of_script(
     return {**after, "clips": clips, "clip_order": clip_order}
 
 
-def _written_rate(sequence: dict[str, Any], doc_text: str) -> float:
+def _written_rate(sequence: dict[str, Any], view: dict[str, Any]) -> float:
     """A sequence's rate as its document writes it, which is the rate a world is made at and
     writes back: `29.97` stays 29.97 and `23.98` 23.98, though the engine counts the frames
     of both at an NTSC fraction and says so in its view. A rate written as a fraction, or
     not found on the sequence's line, is the engine's."""
-    for _code, parts in _kerf_lines(doc_text):
-        if parts[0] == "sequence" and len(parts) >= 2 and parts[1] == sequence["id"]:
-            written = next((tok[len("rate=") :] for tok in parts[2:] if tok.startswith("rate=")), "")
+    for words in view.get("lines") or []:
+        if [said for key, said in words[:2] if key is None] == ["sequence", sequence["id"]]:
             try:
-                rate = float(written)
+                rate = float(next((said for key, said in words if key == "rate"), None) or "")
             except ValueError:
                 break
             if math.isfinite(rate) and rate > 0.0:
@@ -4867,7 +4873,7 @@ def _clips_of_view(
         chosen = sequences[0]
     if chosen is None:
         return {"rate": float(default_fps), "size": None, "duration_s": 0.0, "clips": {}, "clip_order": []}
-    rate = _written_rate(chosen, doc_text)
+    rate = _written_rate(chosen, view)
     clips: dict[str, dict[str, Any]] = {}
     clip_order: list[str] = []
     for track in chosen.get("tracks", []):
