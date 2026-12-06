@@ -104,31 +104,57 @@ fn resting_distance() -> f64 {
 }
 
 // -- Pictures resized as Pillow resizes them --------------------------------------------------
-//
-// Across first, then down. Pillow turns that order for a picture more than a hundred times
-// taller than wide, so one that thin may come out a grey level apart from Pillow's.
+
+/// What a pixel counts for by how far it is from the place being made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Between {
+    /// In proportion to how near it is, of the two pixels around the place (Pillow's
+    /// `BILINEAR`).
+    Triangle,
+    /// By a windowed sinc over the three pixels each side, which keeps edges sharp (Pillow's
+    /// `LANCZOS`).
+    Lanczos,
+}
+
+impl Between {
+    /// How many pixels each side count.
+    fn reach(self) -> f64 {
+        match self {
+            Self::Triangle => 1.0,
+            Self::Lanczos => 3.0,
+        }
+    }
+
+    fn weight(self, away: f64) -> f64 {
+        let sinc = |x: f64| {
+            if x == 0.0 {
+                1.0
+            } else {
+                (x * std::f64::consts::PI).sin() / (x * std::f64::consts::PI)
+            }
+        };
+        match self {
+            Self::Triangle if away.abs() < 1.0 => 1.0 - away.abs(),
+            Self::Lanczos if (-3.0..3.0).contains(&away) => sinc(away) * sinc(away / 3.0),
+            _ => 0.0,
+        }
+    }
+}
 
 /// For each place of the smaller or larger line, the first source pixel it reads and what
-/// each one it reads counts for: a triangle as wide as the two pixels around it, or as the
-/// pixels it covers when the line shrinks.
-fn triangle_weights(from: usize, to: usize) -> Vec<(usize, Vec<f64>)> {
+/// each one it reads counts for: `between`'s shape over the pixels around the place, as wide
+/// again as the pixels the place covers when the line shrinks.
+fn weights_between(from: usize, to: usize, between: Between) -> Vec<(usize, Vec<f64>)> {
     let scale = from as f64 / to as f64;
-    let spread = scale.max(1.0);
-    let narrow = 1.0 / spread;
+    let narrow = 1.0 / scale.max(1.0);
+    let spread = between.reach() * scale.max(1.0);
     (0..to)
         .map(|at| {
             let centre = (at as f64 + 0.5) * scale;
             let first = ((centre - spread + 0.5) as i64).max(0) as usize;
             let past = ((centre + spread + 0.5) as i64).clamp(0, from as i64) as usize;
             let mut weights: Vec<f64> = (first..past)
-                .map(|x| {
-                    let away = ((x as f64 - centre + 0.5) * narrow).abs();
-                    if away < 1.0 {
-                        1.0 - away
-                    } else {
-                        0.0
-                    }
-                })
+                .map(|x| between.weight((x as f64 - centre + 0.5) * narrow))
                 .collect();
             let all: f64 = weights.iter().sum();
             if all != 0.0 {
@@ -141,20 +167,35 @@ fn triangle_weights(from: usize, to: usize) -> Vec<(usize, Vec<f64>)> {
         .collect()
 }
 
-/// A picture of bytes, `channels` to a pixel, resized between its pixels in proportion,
-/// across and then down, in the whole numbers Pillow counts in.
+/// A picture of bytes, `channels` to a pixel, resized between its pixels in proportion, in
+/// the whole numbers Pillow counts in.
 pub(super) fn resized_bytes(
+    src: &[u8],
+    size: (usize, usize),
+    to: (usize, usize),
+    channels: usize,
+) -> Vec<u8> {
+    resized_bytes_by(src, size, to, channels, Between::Triangle)
+}
+
+/// Whether a picture is resized down before across, as Pillow does one more than a hundred
+/// times taller than wide that is getting shorter: the thin way last is the less work.
+fn down_first((w, h): (usize, usize), oh: usize) -> bool {
+    h > w.saturating_mul(100) && oh < h
+}
+
+/// A picture of bytes, `channels` to a pixel, resized by `between` one way and then the
+/// other, in the whole numbers Pillow counts in.
+pub(super) fn resized_bytes_by(
     src: &[u8],
     (w, h): (usize, usize),
     (ow, oh): (usize, usize),
     channels: usize,
+    between: Between,
 ) -> Vec<u8> {
     const BITS: u32 = 22;
-    if (w, h) == (ow, oh) {
-        return src.to_vec();
-    }
-    let whole = |weights: Vec<(usize, Vec<f64>)>| -> Vec<(usize, Vec<i32>)> {
-        weights
+    let whole = |from: usize, to: usize| -> Vec<(usize, Vec<i32>)> {
+        weights_between(from, to, between)
             .into_iter()
             .map(|(first, each)| {
                 let each = each
@@ -169,79 +210,95 @@ pub(super) fn resized_bytes(
             .collect()
     };
     let settle = |sum: i32| (sum >> BITS).clamp(0, 255) as u8;
-    let (mut now, mut now_w) = (src.to_vec(), w);
-    if ow != w {
-        let across = whole(triangle_weights(w, ow));
-        let mut next = vec![0u8; ow * h * channels];
-        for y in 0..h {
-            for (x, (first, each)) in across.iter().enumerate() {
+    // `now` is `nw` wide and `nh` high.
+    let across = |now: Vec<u8>, nw: usize, nh: usize| -> Vec<u8> {
+        if ow == nw {
+            return now;
+        }
+        let weights = whole(nw, ow);
+        let mut next = vec![0u8; ow * nh * channels];
+        for y in 0..nh {
+            for (x, (first, each)) in weights.iter().enumerate() {
                 for c in 0..channels {
                     let mut sum = 1i32 << (BITS - 1);
                     for (k, weight) in each.iter().enumerate() {
-                        sum += i32::from(now[(y * w + first + k) * channels + c]) * weight;
+                        sum += i32::from(now[(y * nw + first + k) * channels + c]) * weight;
                     }
                     next[(y * ow + x) * channels + c] = settle(sum);
                 }
             }
         }
-        (now, now_w) = (next, ow);
-    }
-    if oh != h {
-        let down = whole(triangle_weights(h, oh));
-        let mut next = vec![0u8; now_w * oh * channels];
-        for (y, (first, each)) in down.iter().enumerate() {
-            for x in 0..now_w {
+        next
+    };
+    let down = |now: Vec<u8>, nw: usize, nh: usize| -> Vec<u8> {
+        if oh == nh {
+            return now;
+        }
+        let weights = whole(nh, oh);
+        let mut next = vec![0u8; nw * oh * channels];
+        for (y, (first, each)) in weights.iter().enumerate() {
+            for x in 0..nw {
                 for c in 0..channels {
                     let mut sum = 1i32 << (BITS - 1);
                     for (k, weight) in each.iter().enumerate() {
-                        sum += i32::from(now[((first + k) * now_w + x) * channels + c]) * weight;
+                        sum += i32::from(now[((first + k) * nw + x) * channels + c]) * weight;
                     }
-                    next[(y * now_w + x) * channels + c] = settle(sum);
+                    next[(y * nw + x) * channels + c] = settle(sum);
                 }
             }
         }
-        now = next;
+        next
+    };
+    if down_first((w, h), oh) {
+        across(down(src.to_vec(), w, h), w, oh)
+    } else {
+        down(across(src.to_vec(), w, h), ow, h)
     }
-    now
 }
 
 /// A picture of one `f32` a pixel, resized between its pixels in proportion.
 fn resized_f32(src: &[f32], (w, h): (usize, usize), (ow, oh): (usize, usize)) -> Vec<f32> {
-    if (w, h) == (ow, oh) {
-        return src.to_vec();
-    }
-    let (mut now, mut now_w) = (src.to_vec(), w);
-    if ow != w {
-        let across = triangle_weights(w, ow);
-        let mut next = vec![0f32; ow * h];
-        for y in 0..h {
-            for (x, (first, each)) in across.iter().enumerate() {
+    let across = |now: Vec<f32>, nw: usize, nh: usize| -> Vec<f32> {
+        if ow == nw {
+            return now;
+        }
+        let weights = weights_between(nw, ow, Between::Triangle);
+        let mut next = vec![0f32; ow * nh];
+        for y in 0..nh {
+            for (x, (first, each)) in weights.iter().enumerate() {
                 let sum: f64 = each
                     .iter()
                     .enumerate()
-                    .map(|(k, weight)| f64::from(now[y * w + first + k]) * weight)
+                    .map(|(k, weight)| f64::from(now[y * nw + first + k]) * weight)
                     .sum();
                 next[y * ow + x] = sum as f32;
             }
         }
-        (now, now_w) = (next, ow);
-    }
-    if oh != h {
-        let down = triangle_weights(h, oh);
-        let mut next = vec![0f32; now_w * oh];
-        for (y, (first, each)) in down.iter().enumerate() {
-            for x in 0..now_w {
+        next
+    };
+    let down = |now: Vec<f32>, nw: usize, nh: usize| -> Vec<f32> {
+        if oh == nh {
+            return now;
+        }
+        let weights = weights_between(nh, oh, Between::Triangle);
+        let mut next = vec![0f32; nw * oh];
+        for (y, (first, each)) in weights.iter().enumerate() {
+            for x in 0..nw {
                 let sum: f64 = each
                     .iter()
                     .enumerate()
-                    .map(|(k, weight)| f64::from(now[(first + k) * now_w + x]) * weight)
+                    .map(|(k, weight)| f64::from(now[(first + k) * nw + x]) * weight)
                     .sum();
-                next[y * now_w + x] = sum as f32;
+                next[y * nw + x] = sum as f32;
             }
         }
-        now = next;
+        next
+    };
+    if down_first((w, h), oh) {
+        across(down(src.to_vec(), w, h), w, oh)
+    } else {
+        down(across(src.to_vec(), w, h), ow, h)
     }
-    now
 }
 
 /// A picture of one byte a pixel, resized by taking the pixel each place falls in.

@@ -71,7 +71,8 @@ const FEATURES: [&str; 6] = [
     "world-build",
     // `kerf world observe <spec>`: what moves in a video's frames and how far things are.
     "world-observe",
-    // `kerf picture <spec>`: a picture's foreground, its guessed nearness, and a relief mesh.
+    // `kerf picture <spec>`: a picture's foreground, its guessed nearness, a relief mesh of
+    // it, and pictures resized and cropped.
     "picture",
 ];
 
@@ -312,7 +313,7 @@ enum Command {
         #[arg(long, value_name = "0-255")]
         flash_luma: Option<f64>,
     },
-    /// Work on one picture as a JSON spec asks, by its `op`: `mask` (what is not the border's colour), `nearness` (a guess of how near each pixel is) or `mold` (a relief mesh of it). Pictures are raw bytes in files the spec names; paths are from the spec's folder. No project or daemon needed.
+    /// Work on one picture as a JSON spec asks, by its `op`: `mask` (what is not the border's colour), `nearness` (a guess of how near each pixel is), `mold` (a relief mesh of it), `resize` (a picture, depth or mask at another size) or `crop` (what a mask covers, fitted in a square). Pictures are raw bytes in files the spec names; paths are from the spec's folder. No project or daemon needed.
     Picture {
         /// The JSON spec.
         spec: PathBuf,

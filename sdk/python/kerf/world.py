@@ -108,7 +108,7 @@ from .project import (
     _scan_kerf_ids,
     _split_kerf_tokens,
 )
-from .vision import _load_rgb, _resample_f32_bilinear
+from .vision import _load_rgb, _resample_f32_bilinear, _resized_mask, _resized_rgb
 
 
 def _fmt_compact_float(v: float, decimals: int = 5) -> str:
@@ -2173,10 +2173,7 @@ class World:
         rgb_list: list[np.ndarray] = [rgb_raw[0]]
         for im in rgb_raw[1:]:
             if im.shape[0] != h_img or im.shape[1] != w_img:
-                im = np.asarray(
-                    Image.fromarray(im, mode="RGB").resize((w_img, h_img), Image.LANCZOS),
-                    dtype=np.uint8,
-                )
+                im = _resized_rgb(im, h_img, w_img)
             rgb_list.append(im)
         m_frames = len(rgb_list)
         aspect = w_img / max(1, h_img)
@@ -5336,10 +5333,7 @@ def _coerce_mask(mask: Any, h: int, w: int) -> np.ndarray:
     arr = np.asarray(mask)
     if arr.ndim == 3:
         arr = arr[..., 0]
-    m = arr > 0
-    if m.shape != (h, w):
-        m = _resample_f32_bilinear(m.astype(np.float32), h, w) >= 0.5
-    return m.astype(bool)
+    return _resized_mask(arr > 0, h, w, 0.5).astype(bool)
 
 
 def _read_built(made: dict[str, Any], aw: int, ah: int) -> dict[str, Any]:

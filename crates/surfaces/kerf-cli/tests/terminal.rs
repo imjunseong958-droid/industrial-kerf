@@ -3005,6 +3005,152 @@ fn kerf_picture_masks_a_disc_puts_it_in_front_and_molds_it() {
     assert!(!ok && stderr.contains("bytes"), "{stderr}");
 }
 
+/// `kerf picture` resizes a mask, a depth and a picture each as it is read, and cuts what a
+/// mask covers into the middle of a square whose ground is the colour around the cut.
+#[test]
+fn kerf_picture_resizes_and_crops() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec_path = dir.path().join("picture.json");
+    let asked = |spec: serde_json::Value| {
+        std::fs::write(&spec_path, spec.to_string()).unwrap();
+        let (stdout, stderr, ok) = kerf_direct(&["picture", spec_path.to_str().unwrap()]);
+        assert!(ok, "kerf picture failed: stdout={stdout} stderr={stderr}");
+    };
+    let resized_at = |what: &str,
+                      src: Vec<u8>,
+                      from: (usize, usize),
+                      to: (usize, usize),
+                      covered: Option<f64>| {
+        std::fs::write(dir.path().join("src.bin"), src).unwrap();
+        let mut spec = serde_json::json!({
+            "op": "resize", "what": what,
+            "src": { "path": "src.bin", "width": from.0, "height": from.1 },
+            "width": to.0, "height": to.1, "out": "out.bin",
+        });
+        if let Some(covered) = covered {
+            spec["covered"] = covered.into();
+        }
+        asked(spec);
+        std::fs::read(dir.path().join("out.bin")).unwrap()
+    };
+    let resized = |what: &str, src: Vec<u8>, from: (usize, usize), to: (usize, usize)| {
+        resized_at(what, src, from, to, None)
+    };
+
+    // A mask on over its left half is on over its left half at twice the size.
+    let mask: Vec<u8> = (0..16).map(|p| if p % 4 < 2 { 1 } else { 0 }).collect();
+    let larger = resized("mask", mask.clone(), (4, 4), (8, 8));
+    assert_eq!(larger.len(), 64);
+    for (p, on) in larger.iter().enumerate() {
+        assert_eq!(*on, if p % 8 < 4 { 255 } else { 0 }, "at {p}");
+    }
+    // The fourth column is five sevenths under the mask: off, where four fifths is asked.
+    let stricter = resized_at("mask", mask, (4, 4), (8, 8), Some(0.8));
+    for (p, on) in stricter.iter().enumerate() {
+        assert_eq!(*on, if p % 8 < 3 { 255 } else { 0 }, "at {p}");
+    }
+
+    // A depth is read between its values, end to end.
+    let depth: Vec<u8> = [0f32, 1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let longer: Vec<f32> = resized("depth", depth, (2, 1), (5, 1))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    assert_eq!(longer, [0.0, 0.25, 0.5, 0.75, 1.0]);
+
+    // A picture of two colours keeps each at its own side, at half the size.
+    let (red, blue) = ([220u8, 40, 30], [30u8, 60, 160]);
+    let halves: Vec<u8> = (0..64)
+        .flat_map(|p| if p % 8 < 4 { red } else { blue })
+        .collect();
+    let smaller = resized("rgb", halves, (8, 8), (4, 4));
+    assert_eq!(smaller.len(), 4 * 4 * 3);
+    let near =
+        |pixel: &[u8], colour: [u8; 3]| pixel.iter().zip(colour).all(|(a, b)| a.abs_diff(b) <= 12);
+    for row in smaller.chunks(12) {
+        assert!(near(&row[0..3], red) && near(&row[9..12], blue), "{row:?}");
+    }
+
+    // An edge stays sharp in a picture made larger: it overshoots a little each side, which
+    // no mean of the pixels around a place does.
+    let edge: Vec<u8> = (0..8)
+        .flat_map(|x| if x < 4 { [100u8; 3] } else { [150u8; 3] })
+        .collect();
+    let sharp = resized("rgb", edge, (8, 1), (32, 1));
+    assert!(
+        sharp.iter().any(|v| *v < 100) && sharp.iter().any(|v| *v > 150),
+        "{sharp:?}"
+    );
+    assert_eq!((sharp[0], sharp[31 * 3]), (100, 150));
+
+    // A red upright bar on blue, cut with half its size around it: the square's ground is
+    // the blue around the bar, and the bar is in its middle, off the picture's own middle.
+    let (w, h) = (40usize, 30usize);
+    let bar = |x: usize, y: usize| (10..20).contains(&x) && (5..25).contains(&y);
+    let mut rgb = Vec::new();
+    let mut mask = Vec::new();
+    for p in 0..w * h {
+        rgb.extend_from_slice(if bar(p % w, p / w) { &red } else { &blue });
+        mask.push(u8::from(bar(p % w, p / w)) * 255);
+    }
+    std::fs::write(dir.path().join("p.rgb"), rgb).unwrap();
+    std::fs::write(dir.path().join("m.u8"), mask).unwrap();
+    asked(serde_json::json!({
+        "op": "crop", "rgb_path": "p.rgb", "width": w, "height": h,
+        "mask": { "path": "m.u8", "width": w, "height": h },
+        "size": 32, "pad_frac": 0.5, "out": "crop.u8",
+    }));
+    let square = std::fs::read(dir.path().join("crop.u8")).unwrap();
+    assert_eq!(square.len(), 32 * 32 * 3);
+    let at = |x: usize, y: usize| &square[(y * 32 + x) * 3..(y * 32 + x) * 3 + 3];
+    for (x, y) in [(0, 0), (31, 0), (0, 31), (31, 31), (1, 16), (30, 16)] {
+        assert_eq!(at(x, y), blue, "the ground at {x},{y}");
+    }
+    assert!(
+        near(at(16, 16), red),
+        "the bar in the middle: {:?}",
+        at(16, 16)
+    );
+    assert!(
+        near(at(16, 8), red) && near(at(16, 24), red) && near(at(16, 1), blue),
+        "the bar is upright, with blue over it"
+    );
+    assert!(
+        near(at(7, 16), blue) && near(at(24, 16), blue),
+        "blue beside the bar"
+    );
+
+    // A wide cut with no margin sits in the square's middle from top to bottom too, and a
+    // margin too large to count is the whole picture's.
+    let wide: Vec<u8> = (0..w * h)
+        .map(|p| u8::from((4..36).contains(&(p % w)) && (10..20).contains(&(p / w))) * 255)
+        .collect();
+    std::fs::write(dir.path().join("m.u8"), wide).unwrap();
+    let crop = |pad_frac: f64| {
+        asked(serde_json::json!({
+            "op": "crop", "rgb_path": "p.rgb", "width": w, "height": h,
+            "mask": { "path": "m.u8", "width": w, "height": h },
+            "size": 32, "pad_frac": pad_frac, "out": "crop.u8",
+        }));
+        std::fs::read(dir.path().join("crop.u8")).unwrap()
+    };
+    let square = crop(0.0);
+    let at = |x: usize, y: usize| &square[(y * 32 + x) * 3..(y * 32 + x) * 3 + 3];
+    for y in (0..11).chain(21..32) {
+        assert_eq!(at(10, y), blue, "the ground at row {y}");
+    }
+    assert_eq!(at(10, 16), red, "the bar, six pixels into the cut");
+    assert_eq!(at(2, 16), blue);
+    let all = crop(1e300);
+    let at = |x: usize, y: usize| &all[(y * 32 + x) * 3..(y * 32 + x) * 3 + 3];
+    assert!(
+        near(at(12, 16), red) && near(at(26, 16), blue),
+        "the whole picture"
+    );
+}
+
 /// `kerf world observe`: under a camera that stands still, a disc that crosses a wall is what
 /// moves, in the frames that show it there; asked for depth with nothing to measure it by,
 /// it guesses one that puts the disc in front of the wall.
