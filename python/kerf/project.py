@@ -20,6 +20,7 @@ import subprocess
 import tempfile
 import urllib.error
 import urllib.parse
+import warnings
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1260,10 +1261,22 @@ class Project:
         return "\n".join(lines) + ("\n" if lines else "")
 
     def save(self, path: str | Path | None = None) -> Path:
-        """Write `project.kerf` to disk."""
+        """Write `project.kerf` to disk.
+
+        The file is written whatever it says. Where a `kerf` is found to read it, what the
+        engine does not take of it (a property a clip does not have, a value out of range) is
+        said in a warning: it would not render as written.
+        """
         target = Path(path) if path is not None else (self.dir / "project.kerf")
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(self.to_kerf(), encoding="utf-8")
+        text = self.to_kerf()
+        target.write_text(text, encoding="utf-8")
+        try:
+            _read_document(text, str(target.parent))
+        except DocumentError as refused:
+            warnings.warn(f"{target} is written, and the engine does not take it: {refused}", stacklevel=2)
+        except (FileNotFoundError, EngineUnavailable, OSError):
+            pass
         return target
 
     def _run_kerf(
