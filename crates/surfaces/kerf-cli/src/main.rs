@@ -60,7 +60,7 @@ const CLI_CONTRACT: u32 = 1;
 /// What this `kerf` has that the first of its contract did not, each by a name: a program
 /// that relies on one looks for it here, where the contract's version, which additions do
 /// not move, cannot tell it. A name is never taken back within a contract's version.
-const FEATURES: [&str; 13] = [
+const FEATURES: [&str; 14] = [
     // `--errors json`: a failure as one last line of stderr, with its code.
     "errors-json",
     // `--json` on `proposals`, `accept` and `reject`.
@@ -95,6 +95,8 @@ const FEATURES: [&str; 13] = [
     // `kerf edit --view`: the document a script leaves as the engine reads it, and what
     // the script set of each clip.
     "edit-view",
+    // `kerf scene` with `op: "png"`: a picture's raw bytes written as a PNG.
+    "scene-png",
 ];
 
 /// What `kerf contract` prints.
@@ -341,7 +343,7 @@ enum Command {
         /// The JSON spec.
         spec: PathBuf,
     },
-    /// Make what a 3D scene script asks for, as a JSON spec says by its `op`: `build` (a `.glb` of its nodes, shapes, meshes, materials, textures, skins and animations, in the order they were added) or `texture` (a PNG of wood, concrete, a checkerboard, stripes, water or a gradient). Arrays are raw numbers in files the spec names; paths are from the spec's folder. No project or daemon needed.
+    /// Make what a 3D scene script asks for, as a JSON spec says by its `op`: `build` (a `.glb` of its nodes, shapes, meshes, materials, textures, skins and animations, in the order they were added), `texture` (a PNG of wood, concrete, a checkerboard, stripes, water or a gradient) or `png` (a picture's raw RGB bytes as a PNG). Arrays are raw numbers in files the spec names; paths are from the spec's folder. No project or daemon needed.
     Scene {
         /// The JSON spec.
         spec: PathBuf,

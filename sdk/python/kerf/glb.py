@@ -137,16 +137,29 @@ def _parse_rgb_u8(color: str | Sequence[float]) -> tuple[int, int, int]:
 
 
 def _encode_png_rgb(arr_u8) -> bytes:
-    """Encode a `(H, W, 3)` uint8 numpy array (or PIL Image) into PNG bytes."""
-    if Image is None:
-        raise RuntimeError("Pillow (`PIL`) is required to encode embedded glTF PNG textures")
-    if isinstance(arr_u8, Image.Image):
-        img = arr_u8.convert("RGB")
+    """A `(H, W, 3)` uint8 numpy array (or PIL Image) as PNG bytes, written by the engine
+    (`kerf scene`, op `png`): the bytes of a picture are the same whichever Pillow is
+    installed, or none."""
+    if Image is not None and isinstance(arr_u8, Image.Image):
+        # A Pillow picture gives its own bytes: NumPy is only for an array.
+        picture = arr_u8.convert("RGB")
+        (width, height), pixels = picture.size, picture.tobytes()
     else:
-        img = Image.fromarray(np.asarray(arr_u8, dtype=np.uint8), mode="RGB")
-    buf = io.BytesIO()
-    img.save(buf, format="PNG", compress_level=3)
-    return buf.getvalue()
+        if np is None:
+            raise RuntimeError("`numpy` is required to hand an array of pixels to the engine")
+        rgb = np.ascontiguousarray(np.asarray(arr_u8, dtype=np.uint8))
+        if rgb.ndim != 3 or rgb.shape[2] != 3:
+            raise ValueError(f"a picture is rows of pixels of three colours, not of shape {rgb.shape}")
+        (height, width), pixels = rgb.shape[:2], rgb.tobytes()
+    if width < 1 or height < 1:
+        raise ValueError(f"a picture of {width} by {height} has no pixels")
+    with tempfile.TemporaryDirectory(prefix="kerf_png_") as tmp_s:
+        tmp = Path(tmp_s)
+        (tmp / "rgb.bin").write_bytes(pixels)
+        spec = {"op": "png", "rgb_path": "rgb.bin", "width": int(width), "height": int(height), "out": "out.png"}
+        (tmp / "png.json").write_text(json.dumps(spec), encoding="utf-8")
+        _kerf_ran(_find_kerf_bin(), ["scene", str(tmp / "png.json")])
+        return (tmp / "out.png").read_bytes()
 
 
 def tex_image(source: bytes | str | Path | object) -> bytes:
