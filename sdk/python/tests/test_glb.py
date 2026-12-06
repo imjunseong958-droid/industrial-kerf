@@ -358,11 +358,43 @@ class GlbAuxiliaryImages(unittest.TestCase):
             scene.add_texture("not bytes")
 
 
-@unittest.skipIf(kg.np is None, "NumPy is not installed: there is no fast path to compare with the stdlib one")
+def _png_rows(png: bytes) -> tuple[int, int, bytes]:
+    """An 8-bit RGB PNG's width, height and pixels, read with the standard library alone."""
+    width, height = struct.unpack(">II", png[16:24])
+    packed, at = b"", 8
+    while at < len(png):
+        (size,), kind = struct.unpack(">I", png[at : at + 4]), png[at + 4 : at + 8]
+        if kind == b"IDAT":
+            packed += png[at + 8 : at + 8 + size]
+        at += 12 + size
+    raw, stride, out = zlib.decompress(packed), width * 3, bytearray()
+    before = bytearray(stride)
+    for row in range(height):
+        kind, line = raw[row * (stride + 1)], bytearray(raw[row * (stride + 1) + 1 : (row + 1) * (stride + 1)])
+        for i in range(stride):
+            left = line[i - 3] if i >= 3 else 0
+            up, corner = before[i], before[i - 3] if i >= 3 else 0
+            if kind == 1:
+                add = left
+            elif kind == 2:
+                add = up
+            elif kind == 3:
+                add = (left + up) // 2
+            elif kind == 4:
+                near = left + up - corner
+                add = min((left, up, corner), key=lambda v: abs(near - v))
+            else:
+                add = 0
+            line[i] = (line[i] + add) & 255
+        out += line
+        before = line
+    return width, height, bytes(out)
+
+
 class PicturesAsPng(unittest.TestCase):
-    def test_pixels_become_a_png_of_their_size_with_no_pillow_installed(self):
-        """An array of pixels is written as a PNG by the engine: of the array's size, the same
-        bytes each time, and no different where Pillow is not installed."""
+    def test_pixels_become_a_png_that_reads_back_as_them_with_no_pillow_installed(self):
+        """An array of pixels is written as a PNG by the engine: it reads back as the array,
+        the same bytes each time, and no different where Pillow is not installed."""
         try:
             import numpy as np
         except ImportError:
@@ -370,13 +402,29 @@ class PicturesAsPng(unittest.TestCase):
         pixels = (np.arange(5 * 9 * 3, dtype=np.uint32) * 2654435761 >> 13).astype(np.uint8).reshape(5, 9, 3)
         made = kg.tex_image(pixels)
         self.assertEqual(made[:8], b"\x89PNG\r\n\x1a\n")
-        self.assertEqual(struct.unpack(">II", made[16:24]), (9, 5))
+        self.assertEqual(_png_rows(made), (9, 5, pixels.tobytes()))
+        # Rows and columns that are not side by side in memory are the picture all the same.
+        turned = pixels[::-1, ::2]
+        self.assertEqual(_png_rows(kg.tex_image(turned)), (5, 5, np.ascontiguousarray(turned).tobytes()))
         with mock.patch.object(kg, "Image", None):
             self.assertEqual(kg.tex_image(pixels), made)
         with self.assertRaises(ValueError):
             kg.tex_image(pixels[:, :, :2])
 
+    def test_a_pillow_picture_becomes_a_png_with_no_numpy_installed(self):
+        """A picture Pillow holds needs no NumPy to be written."""
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("needs Pillow")
+        picture = Image.new("RGB", (4, 3), (10, 200, 30))
+        picture.putpixel((1, 2), (255, 0, 7))
+        with mock.patch.object(kg, "np", None):
+            made = kg.tex_image(picture)
+        self.assertEqual(_png_rows(made), (4, 3, picture.tobytes()))
 
+
+@unittest.skipIf(kg.np is None, "NumPy is not installed: there is no fast path to compare with the stdlib one")
 class GlbNumpyAndStdlibAgree(unittest.TestCase):
     def test_both_packers_write_the_same_bytes_and_read_the_same_values(self):
         """The NumPy fast path is an optimisation only: every byte equals the stdlib path's."""

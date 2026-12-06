@@ -141,16 +141,22 @@ def _encode_png_rgb(arr_u8) -> bytes:
     (`kerf scene`, op `png`): the bytes of a picture are the same whichever Pillow is
     installed, or none."""
     if Image is not None and isinstance(arr_u8, Image.Image):
-        arr_u8 = arr_u8.convert("RGB")
-    if np is None:
-        raise RuntimeError("`numpy` is required to hand a picture's pixels to the engine")
-    rgb = np.ascontiguousarray(np.asarray(arr_u8, dtype=np.uint8))
-    if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.shape[0] < 1 or rgb.shape[1] < 1:
-        raise ValueError(f"a picture is rows of pixels of three colours, not of shape {rgb.shape}")
+        # A Pillow picture gives its own bytes: NumPy is only for an array.
+        picture = arr_u8.convert("RGB")
+        (width, height), pixels = picture.size, picture.tobytes()
+    else:
+        if np is None:
+            raise RuntimeError("`numpy` is required to hand an array of pixels to the engine")
+        rgb = np.ascontiguousarray(np.asarray(arr_u8, dtype=np.uint8))
+        if rgb.ndim != 3 or rgb.shape[2] != 3:
+            raise ValueError(f"a picture is rows of pixels of three colours, not of shape {rgb.shape}")
+        (height, width), pixels = rgb.shape[:2], rgb.tobytes()
+    if width < 1 or height < 1:
+        raise ValueError(f"a picture of {width} by {height} has no pixels")
     with tempfile.TemporaryDirectory(prefix="kerf_png_") as tmp_s:
         tmp = Path(tmp_s)
-        (tmp / "rgb.bin").write_bytes(rgb.tobytes())
-        spec = {"op": "png", "rgb_path": "rgb.bin", "width": int(rgb.shape[1]), "height": int(rgb.shape[0]), "out": "out.png"}
+        (tmp / "rgb.bin").write_bytes(pixels)
+        spec = {"op": "png", "rgb_path": "rgb.bin", "width": int(width), "height": int(height), "out": "out.png"}
         (tmp / "png.json").write_text(json.dumps(spec), encoding="utf-8")
         _kerf_ran(_find_kerf_bin(), ["scene", str(tmp / "png.json")])
         return (tmp / "out.png").read_bytes()
