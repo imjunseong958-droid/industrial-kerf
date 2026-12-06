@@ -99,7 +99,8 @@ const FEATURES: [&str; 16] = [
     "scene-png",
     // `kerf check --view` with `lines`: each line's words as the lexer takes them.
     "view-lines",
-    // `kerf check --view` with `between`: a keyed number on the frames of its clip's other keys.
+    // `kerf check --view` with `poseKeys`: a clip's pose numbers keyed frame by frame, on
+    // the frames of `--view-fps` where a sequence has another rate.
     "view-pose-keys",
 ];
 

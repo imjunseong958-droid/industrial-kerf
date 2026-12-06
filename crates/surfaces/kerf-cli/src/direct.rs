@@ -616,7 +616,8 @@ fn pose_names(
 ///
 /// Frames are the sequence's, or with `fps` those of that rate: a key is then on the frame
 /// nearest it (a half going to the later one), where two keys meet the first's value and
-/// the last's easing stand, and a frame is `frame / fps` seconds.
+/// the last's easing stand, and a frame is `frame / fps` seconds. A number that is not
+/// part of the one path (a camera's `fov`) keeps its own easing on it.
 fn pose_keys(
     clip: &kerf_protocol::ViewClip,
     rate: kerf_model::Rate,
@@ -625,7 +626,7 @@ fn pose_keys(
     use kerf_model::{Interp, Keyframe, Param, Time};
     let (lead, others) = pose_names(clip);
     let frame_of = |key: &kerf_protocol::ViewKey| match fps {
-        Some(fps) => ((key.at * fps + 0.5).floor() as i64).max(0),
+        Some(fps) => (key.at * fps + 0.5).floor() as i64,
         None => key.frame,
     };
     let time_of = |frame: i64| match fps {
@@ -649,26 +650,10 @@ fn pose_keys(
         clip.props.get("geodesic").and_then(|param| param.value()),
         Some(Value::Bool(true))
     );
-    // The easing a clip on one path takes from `frame`.
-    let leading = |frame: i64| {
-        lead.iter()
-            .find_map(|name| {
-                let (_, keys) = keyed.iter().find(|(keyed, _)| keyed == name)?;
-                keys.iter().rev().find(|key| frame_of(key) == frame)
-            })
-            .map_or(Interp::Linear, |key| key.interp)
-    };
-    let mut said = serde_json::Map::new();
-    for (name, keys) in &keyed {
-        let mut own: std::collections::BTreeMap<i64, (f64, Interp)> = Default::default();
-        for key in *keys {
-            let value = key.value.as_f64()?;
-            own.entry(frame_of(key))
-                .and_modify(|(_, interp)| *interp = key.interp)
-                .or_insert((value, key.interp));
-        }
-        // Its keys where this reading puts them, one to a frame, and then cut at the frames
-        // of the others.
+    // Keys one to a frame, told on every frame of the clip's pose: the value the keys come
+    // to there, and the easing from there once their curves are cut at the frames they had
+    // no key on. The value is the uncut curve's, which a cut only draws to four places.
+    let on_frames = |own: &std::collections::BTreeMap<i64, (f64, Interp)>| {
         let placed: Vec<Keyframe> = own
             .iter()
             .map(|(frame, (value, interp))| {
@@ -679,30 +664,60 @@ fn pose_keys(
                 })
             })
             .collect::<Option<_>>()?;
-        let cuts: Vec<Time> = frames
+        let times: Vec<Time> = frames
             .iter()
-            .filter(|frame| !own.contains_key(frame))
             .map(|frame| time_of(*frame))
             .collect::<Option<_>>()?;
-        let Param::Animated(all) = Param::Animated(placed).keyed_at(&cuts) else {
+        let uncut = Param::Animated(placed);
+        let Param::Animated(cut) = uncut.keyed_at(&times) else {
             return None;
         };
-        let mut all = all;
-        all.sort_by_key(|key| key.at);
+        times
+            .iter()
+            .map(|at| {
+                let easing = cut.iter().find(|key| key.at == *at)?.interp;
+                Some((uncut.value_at(*at).as_number()?, easing))
+            })
+            .collect::<Option<Vec<(f64, Interp)>>>()
+    };
+    let keys_by_frame = |keys: &[kerf_protocol::ViewKey]| {
+        let mut own: std::collections::BTreeMap<i64, (f64, Interp)> = Default::default();
+        for key in keys {
+            // Where two keys meet on a frame the first's value and the last's easing stand.
+            own.entry(frame_of(key))
+                .and_modify(|(_, interp)| *interp = key.interp)
+                .or_insert((key.value.as_f64().unwrap_or_default(), key.interp));
+        }
+        own
+    };
+    // A clip on one path eases all of `lead` alike from a key: as the first of them with a
+    // key on that frame says. Those easings are a curve of their own, cut like any other
+    // where only another parameter has a key.
+    let leading = one_path
+        .then(|| {
+            let mut own: std::collections::BTreeMap<i64, (f64, Interp)> = Default::default();
+            for name in lead.iter().rev() {
+                if let Some((_, keys)) = keyed.iter().find(|(keyed, _)| keyed == name) {
+                    for (frame, (_, interp)) in keys_by_frame(keys) {
+                        own.insert(frame, (0.0, interp));
+                    }
+                }
+            }
+            (!own.is_empty()).then(|| on_frames(&own)).flatten()
+        })
+        .flatten();
+    let mut said = serde_json::Map::new();
+    for (name, keys) in &keyed {
+        let told = on_frames(&keys_by_frame(keys))?;
         let listed: Vec<Value> = frames
             .iter()
-            .zip(&all)
-            .map(|(frame, key)| {
-                let interp = if one_path {
-                    leading(*frame)
-                } else {
-                    key.interp
+            .zip(told.iter().enumerate())
+            .map(|(frame, (index, (value, interp)))| {
+                let interp = match &leading {
+                    Some(leading) if lead.contains(name) => leading[index].1,
+                    _ => *interp,
                 };
-                json!([
-                    frame,
-                    key.value.as_number().unwrap_or_default(),
-                    interp.name()
-                ])
+                json!([frame, value, interp.name()])
             })
             .collect();
         said.insert((*name).to_owned(), Value::Array(listed));
@@ -735,8 +750,8 @@ fn document_view(
             // A rate a program holds as a number is the sequence's where the document's own
             // words for that number come to it: `29.97` is 30000/1001.
             let pose_fps = pose_fps.filter(|fps| {
-                fps.is_finite()
-                    && *fps > 0.0
+                // Up to the fastest rate a sequence may have, where two frames are two times.
+                kerf_model::Rate::from_fps(*fps).is_ok()
                     && kerf_model::Rate::parse(&fps.to_string()).ok() != Some(sequence.rate)
             });
             let pose: std::collections::HashMap<&str, Value> = view

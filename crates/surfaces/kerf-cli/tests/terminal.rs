@@ -1133,6 +1133,27 @@ z={0f:0:ease-in 60f:4} rotation={0f:0 716184000fl:9}\n";
             ],
         })
     );
+    // Cut more than once, a curve is still told where it was itself: each value is the
+    // written curve's, however many keys the others add to it.
+    let (stdout, stderr, ok) = kerf_direct_reading(
+        &document.replace("opacity={0f:0 60f:1}", "rotate_x={15f:0 45f:1}"),
+        &[
+            "check",
+            "-",
+            "--view",
+            "--dir",
+            dir.path().to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "stderr={stderr} stdout={stdout}");
+    let cut: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let z: Vec<(i64, f64)> = cut["view"]["sequences"][0]["tracks"][0]["clips"][0]["poseKeys"]["z"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| (key[0].as_i64().unwrap(), key[1].as_f64().unwrap()))
+        .collect();
+    assert_eq!(z, [(0, 0.0), (15, 0.25), (30, 1.0), (45, 2.25), (60, 4.0)]);
     // On the frames of a world at another rate where it asks: 24 to the second for 30.
     let (stdout, stderr, ok) = kerf_direct_reading(
         document,
