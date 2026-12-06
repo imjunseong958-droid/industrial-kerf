@@ -354,7 +354,7 @@ pub(crate) fn run_frame(args: &FrameArgs, requested_dir: Option<&Path>) -> Resul
             out: args.out.clone(),
         },
     )?;
-    println!("{}", serde_json::to_string(&report)?);
+    crate::say!("{}", serde_json::to_string(&report)?);
     Ok(())
 }
 
@@ -402,7 +402,7 @@ pub(crate) fn run_render(args: &RenderArgs, requested_dir: Option<&Path>) -> Res
         },
         None,
     )?;
-    println!(
+    crate::say!(
         "{}",
         serde_json::to_string(&json!({
             "out": args.out,
@@ -525,7 +525,7 @@ pub(crate) fn run_bundle(args: &BundleArgs, requested_dir: Option<&Path>) -> Res
     if let Some(ip) = report.clean_plate_inpainted_fraction {
         payload["clean_plate_inpainted_fraction"] = json!(ip);
     }
-    println!("{}", serde_json::to_string(&payload)?);
+    crate::say!("{}", serde_json::to_string(&payload)?);
     Ok(())
 }
 
@@ -745,7 +745,7 @@ pub(crate) fn run_check(
             if let Some(read) = read {
                 out["view"] = read;
             }
-            println!("{}", serde_json::to_string(&out)?);
+            crate::say!("{}", serde_json::to_string(&out)?);
             Ok(())
         }
         Err(errors) => {
@@ -772,7 +772,7 @@ pub(crate) fn run_check(
             if !failed_fixes.is_empty() {
                 out["failed_fixes"] = json!(failed_fixes);
             }
-            println!("{}", serde_json::to_string(&out)?);
+            crate::say!("{}", serde_json::to_string(&out)?);
             bail!("{} validation error(s) in {}", errors.len(), path.display());
         }
     }
@@ -791,7 +791,7 @@ pub(crate) fn run_loudness(
         project_folder(&path),
         &CancellationToken::new(),
     )?;
-    println!("{}", serde_json::to_string(&loudness.to_json())?);
+    crate::say!("{}", serde_json::to_string(&loudness.to_json())?);
     Ok(())
 }
 
@@ -810,7 +810,7 @@ pub(crate) fn run_picture(spec: &Path) -> Result<()> {
         .map_err(|e| crate::coded("USAGE", format!("parsing PictureSpec JSON: {e}")))?;
     let report = kerf_engine::analysis::picture::run_picture_spec(&parsed, &base)
         .map_err(|e| anyhow!("{e}"))?;
-    println!("{}", serde_json::to_string(&report)?);
+    crate::say!("{}", serde_json::to_string(&report)?);
     Ok(())
 }
 
@@ -826,7 +826,7 @@ pub(crate) fn run_scene(spec: &Path) -> Result<()> {
         .map_err(|e| crate::coded("USAGE", format!("parsing the scene spec's JSON: {e}")))?;
     let said = kerf_engine::analysis::scene_glb::run_scene_request(&parsed, &base)
         .map_err(|e| anyhow!("{e}"))?;
-    println!("{said}");
+    crate::say!("{said}");
     Ok(())
 }
 
@@ -886,7 +886,7 @@ pub(crate) fn run_index(
             None => serde_json::json!([]),
         };
     }
-    println!("{}", serde_json::to_string(&said)?);
+    crate::say!("{}", serde_json::to_string(&said)?);
     Ok(())
 }
 
@@ -903,7 +903,7 @@ pub(crate) fn run_qc(
         project_folder(&path),
         &CancellationToken::new(),
     )?;
-    println!("{}", serde_json::to_string(&qc)?);
+    crate::say!("{}", serde_json::to_string(&qc)?);
     Ok(())
 }
 
@@ -947,9 +947,9 @@ pub(crate) fn run_inspect(args: &InspectArgs, requested_dir: Option<&Path>) -> R
         frames.push(report);
     }
     if frames.len() == 1 {
-        println!("{}", serde_json::to_string_pretty(&frames[0])?);
+        crate::say!("{}", serde_json::to_string_pretty(&frames[0])?);
     } else {
-        println!(
+        crate::say!(
             "{}",
             serde_json::to_string_pretty(&json!({ "frames": frames }))?
         );
@@ -1115,7 +1115,7 @@ pub(crate) fn run_edit(
     if args.show_expanded {
         payload["expanded"] = json!(expanded);
     }
-    println!("{}", serde_json::to_string_pretty(&payload)?);
+    crate::say!("{}", serde_json::to_string_pretty(&payload)?);
     Ok(())
 }
 
@@ -1160,7 +1160,7 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
                     &batch, &base_dir,
                 )
                 .map_err(|e| anyhow!("{e}"))?;
-                println!("{}", serde_json::to_string(&report)?);
+                crate::say!("{}", serde_json::to_string(&report)?);
                 return Ok(());
             }
             let mut parsed: kerf_engine::analysis::world_atlas::WorldBakeSpec =
@@ -1180,7 +1180,7 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
             let report =
                 kerf_engine::analysis::world_atlas::run_world_bake_spec(&parsed, &base_dir)
                     .map_err(|e| anyhow!("{e}"))?;
-            println!("{}", serde_json::to_string(&report)?);
+            crate::say!("{}", serde_json::to_string(&report)?);
             Ok(())
         }
         WorldAction::Build { spec } => {
@@ -1196,7 +1196,7 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
                 })?;
             let report = kerf_engine::analysis::world_build::run_world_build_spec(&parsed, &base)
                 .map_err(|e| anyhow!("{e}"))?;
-            println!("{}", serde_json::to_string(&report)?);
+            crate::say!("{}", serde_json::to_string(&report)?);
             Ok(())
         }
         WorldAction::Observe { spec } => {
@@ -1213,7 +1213,7 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
             let report =
                 kerf_engine::analysis::world_observe::run_world_observe_spec(&parsed, &base)
                     .map_err(|e| anyhow!("{e}"))?;
-            println!("{}", serde_json::to_string(&report)?);
+            crate::say!("{}", serde_json::to_string(&report)?);
             Ok(())
         }
         WorldAction::Cage { spec } => {
@@ -1229,7 +1229,7 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
                 })?;
             let report = kerf_engine::analysis::world_cage::run_world_cage_spec(&parsed, &base)
                 .map_err(|e| anyhow!("{e}"))?;
-            println!("{}", serde_json::to_string(&report)?);
+            crate::say!("{}", serde_json::to_string(&report)?);
             Ok(())
         }
         WorldAction::FillDepth {
@@ -1346,7 +1346,7 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
                     kerf_engine::analysis::world_frames::sample_track(&result, times, aspect),
                 )?;
             }
-            println!("{}", serde_json::to_string(&said)?);
+            crate::say!("{}", serde_json::to_string(&said)?);
             Ok(())
         }
         WorldAction::Frames {
@@ -1376,7 +1376,7 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
                 &base_dir,
             )
             .map_err(|e| anyhow!("{e}"))?;
-            println!("{}", serde_json::to_string(&report)?);
+            crate::say!("{}", serde_json::to_string(&report)?);
             Ok(())
         }
         WorldAction::Sheet { world } => {
@@ -1388,7 +1388,7 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
                 world.clone()
             };
             let sheet = kerf_engine::analysis::world_sheet::sheet_at(&resolved)?;
-            println!("{}", serde_json::to_string(&sheet)?);
+            crate::say!("{}", serde_json::to_string(&sheet)?);
             Ok(())
         }
         WorldAction::Segment {
@@ -1429,7 +1429,7 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
             let report =
                 kerf_engine::analysis::world_segment::segment_video_layers(&spec, &base_dir)
                     .map_err(|e| anyhow!("{e}"))?;
-            println!("{}", serde_json::to_string(&report)?);
+            crate::say!("{}", serde_json::to_string(&report)?);
             Ok(())
         }
     }
@@ -1499,7 +1499,7 @@ pub(crate) fn run_catalog(args: &CatalogArgs) -> Result<()> {
             })
             .collect();
         if args.json {
-            println!(
+            crate::say!(
                 "{}",
                 serde_json::to_string_pretty(
                     &matched
@@ -1510,7 +1510,7 @@ pub(crate) fn run_catalog(args: &CatalogArgs) -> Result<()> {
             );
         } else {
             for (n, s, d) in matched {
-                println!("{n:10} {s}\n           {d}");
+                crate::say!("{n:10} {s}\n           {d}");
             }
         }
         return Ok(());
@@ -1534,10 +1534,10 @@ pub(crate) fn run_catalog(args: &CatalogArgs) -> Result<()> {
                 .iter()
                 .map(|(domain, p)| param_json(p, Some(domain)))
                 .collect();
-            println!("{}", serde_json::to_string_pretty(&entries)?);
+            crate::say!("{}", serde_json::to_string_pretty(&entries)?);
         } else {
             for (domain, p) in props {
-                println!("{domain:5} {:18} {}", p.name, describe_param(p));
+                crate::say!("{domain:5} {:18} {}", p.name, describe_param(p));
             }
         }
         return Ok(());
@@ -1552,7 +1552,7 @@ pub(crate) fn run_catalog(args: &CatalogArgs) -> Result<()> {
         && kind_filter.is_none_or(|k| k == def.kind.name())
     {
         if args.json {
-            println!("{}", serde_json::to_string_pretty(&fx_json(def, true))?);
+            crate::say!("{}", serde_json::to_string_pretty(&fx_json(def, true))?);
         } else {
             print_fx_detail(def);
         }
@@ -1574,12 +1574,12 @@ pub(crate) fn run_catalog(args: &CatalogArgs) -> Result<()> {
     if args.json {
         let detailed = matches.len() <= 8;
         let entries: Vec<Value> = matches.iter().map(|fx| fx_json(fx, detailed)).collect();
-        println!("{}", serde_json::to_string_pretty(&entries)?);
+        crate::say!("{}", serde_json::to_string_pretty(&entries)?);
     } else if matches.len() == 1 {
         print_fx_detail(matches[0]);
     } else {
         for fx in &matches {
-            println!(
+            crate::say!(
                 "{:10} {:30} {:18} {}",
                 fx.kind.name(),
                 format!("{}@{}", fx.id, fx.version),
@@ -1588,7 +1588,7 @@ pub(crate) fn run_catalog(args: &CatalogArgs) -> Result<()> {
             );
         }
         if matches.is_empty() {
-            println!("no catalog entries matched");
+            crate::say!("no catalog entries matched");
         }
     }
     Ok(())
@@ -1672,18 +1672,18 @@ fn print_fx_detail(def: &FxDef) {
         FxKind::Transition => "transition",
         FxKind::Generator => "generator",
     };
-    println!("{}@{} ({kind_word}, {})", def.id, def.version, def.category);
+    crate::say!("{}@{} ({kind_word}, {})", def.id, def.version, def.category);
     if !def.doc.is_empty() {
-        println!("  {}", def.doc);
+        crate::say!("  {}", def.doc);
     }
     for p in &def.params {
-        println!("  {:24} {}", p.name, describe_param(p));
+        crate::say!("  {:24} {}", p.name, describe_param(p));
     }
 }
 
 pub(crate) fn run_cache_clean() -> Result<()> {
     let Some(root) = kerf_paths::cache_dir() else {
-        println!(
+        crate::say!(
             "{}",
             serde_json::to_string(&json!({
                 "cache_dir": null,
@@ -1724,7 +1724,7 @@ pub(crate) fn run_cache_clean() -> Result<()> {
             let _ = std::fs::remove_dir(&d);
         }
     }
-    println!(
+    crate::say!(
         "{}",
         serde_json::to_string(&json!({
             "cache_dir": root,

@@ -8,7 +8,9 @@ deterministic, SHA-256 cacheable, and Git-mergeable.
 
 from __future__ import annotations
 
+import atexit
 import base64
+import contextlib
 import functools
 import io
 import json
@@ -18,6 +20,8 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.parse
 import warnings
@@ -191,12 +195,208 @@ def _checked_contract(kerf_bin: str, _stamp: int) -> None:
     _contract.check(kerf_bin)
 
 
+class _Worker:
+    """One `kerf worker`: a `kerf` that stays, and answers a command a line.
+
+    Starting `kerf` costs some 15 ms, more than most of what is asked of it, so a script's
+    commands go to one that is already running. It ends when this process does, however
+    that happens: its input closes, and it ends a command it is in the middle of.
+    """
+
+    def __init__(self, kerf: str) -> None:
+        self.proc = subprocess.Popen(
+            [kerf, "--errors", "json", "worker"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def asked(self, request: bytes) -> bool:
+        """Whether the worker was written `request`: not one that has ended."""
+        try:
+            self.proc.stdin.write(request)
+            self.proc.stdin.flush()
+        except (OSError, ValueError):
+            return False
+        return True
+
+    def answer(self) -> dict | None:
+        """The worker's answer to what it was asked, or None where it ended without one."""
+        try:
+            answer = json.loads(self.proc.stdout.readline().decode("utf-8"))
+        except (OSError, ValueError):
+            return None
+        return answer if isinstance(answer, dict) else None
+
+    def close(self) -> None:
+        self.drop()
+        try:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+
+    def drop(self) -> None:
+        """Let go of the worker's pipes, which ends it where no other process holds them."""
+        for pipe in (self.proc.stdin, self.proc.stdout):
+            with contextlib.suppress(OSError):
+                pipe.close()
+
+
+class _Workers:
+    """The workers of this process, each of a `kerf` and the surroundings it was started
+    in. A thread takes one at rest for a command and gives it back, so threads run side by
+    side, each with a worker to itself, as the processes they used to start did."""
+
+    # More than this at rest are closed: a burst of threads does not leave a crowd behind.
+    KEPT = 4
+    # A worker that took longer than this over a command is closed after it: what it holds
+    # of the memory a large piece of work took goes back, and starting the next costs
+    # little beside such work.
+    LONG_S = 1.0
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._idle: dict[tuple, list[_Worker]] = {}
+        # Every worker there is, at rest or at work: a process forked from this one lets
+        # go of them all.
+        self._all: set[_Worker] = set()
+
+    @staticmethod
+    def _key(kerf: str) -> tuple | None:
+        try:
+            stamp = os.stat(kerf).st_mtime_ns
+        except OSError:
+            stamp = 0
+        # A worker has the surroundings it was started in: one started before they changed
+        # is not asked.
+        try:
+            surroundings = hash(frozenset(os.environ.items()))
+        except (KeyError, RuntimeError):  # another thread is changing them
+            return None
+        return (kerf, stamp, surroundings)
+
+    def _closed(self, worker: _Worker) -> None:
+        with self._lock:
+            self._all.discard(worker)
+        worker.close()
+
+    def ran(self, kerf: str, args: list[str]) -> subprocess.CompletedProcess[str] | None:
+        """`kerf args` as a worker ran it, or None where the command is to be started by
+        itself: the worker does not run it, or there is none to ask."""
+        key = self._key(kerf)
+        try:
+            # What a worker is written is UTF-8: a folder or a word that is not goes to
+            # a `kerf` of its own, as the system's own bytes.
+            request = json.dumps({"args": [str(a) for a in args], "cwd": os.getcwd()}, ensure_ascii=False)
+            request = request.encode("utf-8") + b"\n"
+        except (UnicodeError, OSError):
+            return None
+        if key is None:
+            return None
+        with self._lock:
+            stale = [k for k in self._idle if k != key and k[0] == kerf]
+            gone = [w for k in stale for w in self._idle.pop(k)]
+            at_rest = self._idle.get(key, [])
+            worker = None
+            while at_rest and worker is None:
+                worker = at_rest.pop()
+                if worker.proc.poll() is not None:  # it ended while at rest
+                    gone.append(worker)
+                    worker = None
+        for old in gone:
+            self._closed(old)
+        answer = None
+        long = False
+        try:
+            # A worker that ended while at rest is not one that was asked: another is.
+            for _ in range(2):
+                if worker is None:
+                    try:
+                        worker = _Worker(kerf)
+                    except OSError:
+                        return None
+                    with self._lock:
+                        self._all.add(worker)
+                if worker.asked(request):
+                    break
+                self._closed(worker)
+                worker = None
+            else:
+                return None
+            began = time.monotonic()
+            answer = worker.answer()
+            long = time.monotonic() - began > self.LONG_S
+        finally:
+            # Whatever stopped this (an interrupt among them), no worker is left with an
+            # answer nobody read.
+            usable = answer is not None and ("code" in answer or answer.get("unsupported"))
+            keep = False
+            if worker is not None and usable and not long:
+                with self._lock:
+                    at_rest = self._idle.setdefault(key, [])
+                    keep = len(at_rest) < self.KEPT
+                    if keep:
+                        at_rest.append(worker)
+            if worker is not None and not keep:
+                self._closed(worker)
+        if not usable:
+            # It was asked, and ended in the middle: the command is not run again, for
+            # what it had done by then is done. As a `kerf` that ended so says it.
+            code = worker.proc.returncode
+            return subprocess.CompletedProcess(
+                [kerf, "--errors", "json", *args],
+                code if code else 1,
+                "",
+                f"the kerf worker ended before it answered (code {code})",
+            )
+        if answer.get("unsupported"):
+            return None
+        return subprocess.CompletedProcess(
+            [kerf, "--errors", "json", *args],
+            int(answer["code"]),
+            str(answer.get("stdout", "")),
+            str(answer.get("stderr", "")),
+        )
+
+    def close(self) -> None:
+        with self._lock:
+            workers = list(self._all)
+            self._idle.clear()
+            self._all.clear()
+        for worker in workers:
+            worker.close()
+
+    def forget(self) -> None:
+        """In a process forked from this one: the workers are its parent's, those at work
+        too, and it lets go of their pipes so that each ends when the parent does."""
+        for worker in self._all:
+            worker.drop()
+        self._lock = threading.Lock()
+        self._idle = {}
+        self._all = set()
+
+
+_workers = _Workers()
+atexit.register(_workers.close)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_workers.forget)
+
+
 def _kerf_ran(kerf: str, args: list[str], *, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
     """`kerf args`, run: what it printed, or `KerfError` with the engine's code where it
-    failed. A failure is asked for as JSON, whose code says which failure it is."""
-    proc = subprocess.run(
-        [kerf, "--errors", "json", *args], input=input_text, capture_output=True, text=True
-    )
+    failed. A failure is asked for as JSON, whose code says which failure it is.
+
+    A command with no input is asked of a worker (`_Worker`), and started by itself where
+    the worker does not run it or is gone. `KERF_WORKER=0` starts every command by itself.
+    """
+    proc = None
+    if input_text is None and os.environ.get("KERF_WORKER", "1") != "0":
+        proc = _workers.ran(kerf, args)
+    if proc is None:
+        proc = subprocess.run(
+            [kerf, "--errors", "json", *args], input=input_text, capture_output=True, text=True
+        )
     if proc.returncode != 0:
         error = _contract.error_of(proc.stderr)
         if error is not None:
