@@ -123,7 +123,7 @@ pub use viewer::three_d::{
 mod wake;
 mod workers;
 
-pub use claude_code::SERVE_MCP;
+pub use agent::server::SERVE_MCP;
 pub use command::{AgentSettings, ChatProvider, Command, CommandName, UnnamedCommand};
 pub use conversations::Request as ConversationsRequest;
 pub use event::{Event, Snapshot};
@@ -131,6 +131,7 @@ pub use kerf_agent::{Focus, FocusScope, OpenAiApiMode};
 pub use kerf_collab::git::Tools as GitTools;
 pub use kerf_collab::scaffold::Created as CreatedProject;
 pub use kerf_collab::scaffold::GitHubRepository;
+pub use kerf_mcp::permissions::Mode;
 pub use kerf_playback::drawing_settled;
 pub use kerf_runtime::{
     EditKey, EditOp, EditParam, GeneratorSpec, MaskOutline, RateSpec, SpeedKeySpec, TrimSide,
@@ -152,9 +153,8 @@ pub use updates::UpdateCheck;
 pub use wake::Wake;
 pub use workers::Workers;
 
-use agent::{agent_worker, permission_mode, Agent};
+use agent::{agent_worker, Agent};
 use event::{CloudAccess, CloudStatus, ErrorEvent};
-use kerf_mcp::permissions::Mode;
 use kerf_model::Project;
 use runtime::runtime_worker;
 use std::path::{Path, PathBuf};
@@ -689,7 +689,7 @@ impl Bridge {
                         settings,
                         versions: 0,
                         turn,
-                        permissions: permission_mode(permissions.as_deref()),
+                        permissions,
                     })
                     .is_err()
                 {

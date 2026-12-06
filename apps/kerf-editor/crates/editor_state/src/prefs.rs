@@ -229,11 +229,12 @@ impl Permissions {
         }
     }
 
-    pub fn wire(self) -> &'static str {
+    /// The mode the bridge is asked for: its names for the three, not a copy of them.
+    pub fn mode(self) -> kerf_bridge::Mode {
         match self {
-            Permissions::Ask => "ask",
-            Permissions::AcceptEdits => "accept-edits",
-            Permissions::Auto => "auto",
+            Permissions::Ask => kerf_bridge::Mode::Ask,
+            Permissions::AcceptEdits => kerf_bridge::Mode::AcceptEdits,
+            Permissions::Auto => kerf_bridge::Mode::Auto,
         }
     }
 }

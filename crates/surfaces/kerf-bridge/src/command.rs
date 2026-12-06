@@ -4,6 +4,7 @@
 
 use crate::{conversations, media, paperwork, previews, queue, recipes, tracks};
 use kerf_agent::{OpenAiApiMode, ProviderName};
+use kerf_mcp::permissions::Mode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -278,8 +279,8 @@ pub enum Command {
         /// What Kerf may do without asking, as chosen in the editor: `ask`,
         /// `accept-edits` or `auto`. None is the person's own file's say; a name that is
         /// none of them asks.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        permissions: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "mode_named")]
+        permissions: Option<Mode>,
         #[serde(flatten)]
         settings: AgentSettings,
     },
@@ -789,5 +790,30 @@ kerf_runtime::named! {
         Recipe = "recipe",
         /// Reading or saving the cast.
         Cast = "cast",
+    }
+}
+
+/// A chat's mode on the wire, by the name the person's own file gives it
+/// ([`Mode::name`]). A name that is none of them asks, never lets more through.
+mod mode_named {
+    use super::Mode;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    #[expect(
+        clippy::ref_option,
+        reason = "serde's `with` hands a field over by reference"
+    )]
+    pub(super) fn serialize<S: Serializer>(mode: &Option<Mode>, to: S) -> Result<S::Ok, S::Error> {
+        match mode {
+            Some(mode) => to.serialize_str(mode.name()),
+            None => to.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        from: D,
+    ) -> Result<Option<Mode>, D::Error> {
+        let name = Option::<String>::deserialize(from)?;
+        Ok(name.map(|name| Mode::named(&name).unwrap_or(Mode::Ask)))
     }
 }

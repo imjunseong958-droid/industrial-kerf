@@ -13,7 +13,8 @@ use kerf_bridge::event::{
     TrackCameraEvent, TrackCameraStatus, ViewParamDef,
 };
 use kerf_bridge::{
-    Command, EditKey, EditOp, EditParam, Event, GeneratorSpec, MaskOutline, ShotOf, TrimSide,
+    AgentSettings, Command, EditKey, EditOp, EditParam, Event, GeneratorSpec, MaskOutline, Mode,
+    ShotOf, TrimSide,
 };
 use kerf_model::{Content, Interp, Param, Rgba, Time, Value};
 use proptest::collection::{btree_map, vec};
@@ -146,6 +147,36 @@ proptest! {
         prop_assert_eq!(value["type"].as_str(), Some(command.kind()));
         prop_assert_eq!(&read, &command);
         prop_assert_eq!(serde_json::to_string(&read).unwrap(), written);
+    }
+
+    /// The editor asks for a chat's mode by the name the person's own file gives it: each of
+    /// the three is written as that name and read back as itself, a turn that names none
+    /// leaves it to the file, and a name that is none of them asks, never lets more through.
+    #[test]
+    fn a_chat_turn_names_its_mode_as_the_file_does_and_any_other_name_asks(name in "[a-z-]{0,14}") {
+        let read = |turn: Json| match serde_json::from_value(turn) {
+            Ok(Command::Agent { permissions, .. }) => permissions,
+            other => panic!("not a chat turn: {other:?}"),
+        };
+        let turn =
+            |permissions: Json| read(json!({"type": "agent", "text": "cut it", "permissions": permissions}));
+        for mode in [Mode::Ask, Mode::AcceptEdits, Mode::Auto] {
+            prop_assert_eq!(turn(json!(mode.name())), Some(mode));
+            let written = serde_json::to_value(Command::Agent {
+                text: "cut it".into(),
+                focus: None,
+                conversation: None,
+                at: None,
+                permissions: Some(mode),
+                settings: AgentSettings::default(),
+            })
+            .unwrap();
+            prop_assert_eq!(&written["permissions"], &json!(mode.name()));
+        }
+        prop_assert_eq!(turn(Json::Null), None);
+        prop_assert_eq!(read(json!({"type": "agent", "text": "cut it"})), None);
+        prop_assume!(!["ask", "accept-edits", "auto"].contains(&name.as_str()));
+        prop_assert_eq!(turn(json!(name)), Some(Mode::Ask));
     }
 
     /// `track_camera` names its fields as the other commands name theirs (`maxFrames`,

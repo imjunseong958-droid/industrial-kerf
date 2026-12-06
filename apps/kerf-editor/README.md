@@ -85,7 +85,7 @@ beside itself, in the installed app on macOS, or in `target/debug` and `target/r
 - `--serve-mcp --dir <project>` opens no window: it serves Kerf's tools over MCP on stdin
   and stdout, as `kerf-mcp` does. Claude Code and Codex, as the editor's chat providers, are
   given the editor to run this way where no `kerf-mcp` is found (`kerf-bridge`'s
-  `claude_code.rs`).
+  `agent/server.rs`).
 
 Off macOS, an editor started for `kerf://` links alone hands them to the editor already
 open, through a link inbox (a socket in the runtime folder, else a port named in the
