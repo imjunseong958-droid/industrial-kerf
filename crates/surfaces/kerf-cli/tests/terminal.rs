@@ -1025,10 +1025,11 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
             "worker",
             "view-written",
             "edit-view",
-            "scene-png"
+            "scene-png",
+            "view-lines"
         ])
     );
-    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\", \"world-cage\", \"scene\", \"worker\", \"view-written\", \"edit-view\", \"scene-png\")".to_owned());
+    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\", \"world-cage\", \"scene\", \"worker\", \"view-written\", \"edit-view\", \"scene-png\", \"view-lines\")".to_owned());
 }
 
 #[test]
@@ -1154,6 +1155,18 @@ set color=#00ff00\n";
         serde_json::json!({"opacity": "{0f:0 706305600fl:1:ease}"})
     );
     assert!(clips[1].get("written").is_none(), "{}", clips[1]);
+    // And each line's words as the lexer takes them, a `{…}` group saying nothing, for what
+    // the view leaves unsaid of a line.
+    let lines = view["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 8, "{}", view["lines"]);
+    assert_eq!(
+        lines[1],
+        serde_json::json!([[null, "project"], ["name", "view"], ["retired", "old1"]])
+    );
+    assert_eq!(
+        lines[5],
+        serde_json::json!([[null, "set"], ["color", "#ff0000"], ["opacity", null]])
+    );
 
     // Nothing is written from the input. A document that says what cannot be fails the
     // check and is read all the same, beside why; one that is not written as a document

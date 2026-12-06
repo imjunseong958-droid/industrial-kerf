@@ -2037,6 +2037,55 @@ class WithKerf(WorldCase):
         self.assertEqual(rust, _normal_zeros(w.matrix_sheet()))
         self.assertEqual(rust, _normal_zeros(World.load(self.tmp).matrix_sheet()))
 
+    def test_an_edit_script_leaves_each_live_clip_where_the_project_asks_whatever_the_clock(self):
+        """A project's edit script over a live document moves and trims a clip to the frames
+        the project's own document gives it, counted as the engine counts them: at a rate
+        near an NTSC one past the first minute, on a sequence that starts at an hour, for a
+        second that ends on half a frame and for a drop-frame timecode. A clip already there
+        is not moved."""
+        self.need_kerf()
+
+        def placed(text):
+            said = json.loads(self.kerf("check", "-", "--view", input_text=text).split("\n", 1)[0])
+            return {
+                clip["id"]: (track["id"], clip["startFrame"], clip["durationFrames"])
+                for seq in said["view"]["sequences"]
+                for track in seq["tracks"]
+                for clip in track["clips"]
+            }
+
+        def project(rate, times):
+            made = kerf.Project("p", rate=rate, size=(320, 180))
+            seq = made.sequence("main")
+            seq.track("V1")
+            for n, (at, dur) in enumerate(times):
+                seq.title(text=f"c{n}", track="V1", at=at, dur=dur, id=f"c{n}")
+            return made
+
+        cases = [
+            (23.98, [(0, 24), (1500, 30), (4000, 48)], [(0, 24), (1502, 31), (4000, 48)]),
+            (29.97, [(0, 30), ("00:02:00;04", "1s")], [(0, 30), ("00:03:00;06", "2s")]),
+            (25, [(0.1, 10.5), (20.0, 0.5)], [(0.1, 10.5), (20.0, 0.5)]),
+            (30, [(0.15, 0.75), (2.0, 0.35)], [(0.15, 0.35), (2.0, 0.75)]),
+        ]
+        for rate, before, after in cases:
+            live = project(rate, before).to_kerf()
+            asked = project(rate, after)
+            folder = self.tmp / f"at{rate}"
+            folder.mkdir()
+            for spelled in ("the package's", "the engine's"):
+                with self.subTest(rate=rate, document=spelled):
+                    doc = folder / "project.kerf"
+                    doc.write_text(live, encoding="utf-8")
+                    if spelled == "the engine's":
+                        # Written back by the engine, in timecodes; one starting at an hour too.
+                        self.kerf("edit", str(doc), "--script", "-", input_text='set c0 text="c0"\n')
+                    script = asked.to_edit_script(existing_doc=doc)
+                    if before == after:
+                        self.assertNotRegex(script, r"(?m)^(move|trim) ")
+                    self.kerf("edit", str(doc), "--script", "-", input_text=script)
+                    self.assertEqual(placed(doc.read_text(encoding="utf-8")), placed(asked.to_kerf()))
+
     @NEEDS_NUMPY
     def test_saving_into_a_document_that_holds_more_edits_it_in_place(self):
         """A `project.kerf` with other content is never rewritten whole: the world's clips are
