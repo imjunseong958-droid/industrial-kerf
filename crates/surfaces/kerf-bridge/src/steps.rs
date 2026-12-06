@@ -2,10 +2,9 @@
 //! "Read main.rs" and then "Edited main.rs": said as it starts, and said
 //! again, in its place, once it ends.
 
-use kerf_agent::{AgentTargetSummary, ToolResultSummary};
+use kerf_agent::{status, AgentTargetSummary, ToolResultSummary};
 
-/// The prefix Claude Code gives the tools of the `kerf` server.
-const MCP_PREFIX: &str = "mcp__kerf__";
+use crate::agent::server::CLAUDE_PREFIX as MCP_PREFIX;
 /// The most targets a line names before it says how many more.
 const NAMED: usize = 3;
 /// The longest reason a failed line gives, in characters.
@@ -99,12 +98,12 @@ pub(crate) fn finished(
             .unwrap_or_default();
         return format!("{verb} failed{reason}");
     }
-    let status = summary.status.as_deref().unwrap_or_default();
+    let said_status = summary.status.as_deref().unwrap_or_default();
     let media = summary.media.as_deref().unwrap_or("a media");
     match tool {
         "look" => said("Looked at", &about, "Looked at the project"),
-        "edit" => match status {
-            "awaiting_review" => said("Proposed a change to", &about, "Proposed a change"),
+        "edit" => match said_status {
+            status::AWAITING_REVIEW => said("Proposed a change to", &about, "Proposed a change"),
             "accepted" => said("Changed", &about, "Changed the cut"),
             _ => said("Edited", &about, "Edited the cut"),
         },
@@ -114,7 +113,7 @@ pub(crate) fn finished(
                 .first()
                 .and_then(|path| std::path::Path::new(path).file_name())
                 .map(|name| name.to_string_lossy().into_owned());
-            let done = matches!(status, "completed" | "done" | "succeeded");
+            let done = matches!(said_status, "completed" | "done" | "succeeded");
             match (done, file) {
                 (true, Some(file)) => format!("Rendered {file}"),
                 (true, None) => "Rendered".to_owned(),
@@ -122,8 +121,8 @@ pub(crate) fn finished(
                 (false, None) => "Started a render".to_owned(),
             }
         }
-        "make" => match status {
-            "asked" => format!("Asked to make {media}"),
+        "make" => match said_status {
+            status::ASKED => format!("Asked to make {media}"),
             "making" => format!("Making {media}"),
             "made" => match summary.take {
                 Some(take) => format!("Made take {take} of {media}"),
@@ -132,8 +131,8 @@ pub(crate) fn finished(
             "stopped" => format!("Stopped making {media}"),
             _ => format!("Checked the making of {media}"),
         },
-        "run" => match status {
-            "asked" => "Saved a script for you to run".to_owned(),
+        "run" => match said_status {
+            status::ASKED => "Saved a script for you to run".to_owned(),
             "failed" => "The script stopped with an error".to_owned(),
             "timedOut" => "The script ran out of time".to_owned(),
             _ => "Ran a script".to_owned(),

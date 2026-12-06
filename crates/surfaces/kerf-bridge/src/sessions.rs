@@ -10,6 +10,7 @@
 //! Claude Code as its own session's id, which the conversation's file holds
 //! and `--resume` takes.
 
+use crate::agent::ProviderRef;
 use crate::conversations::{self, Store};
 use crate::{Agent, AgentSettings};
 use std::path::{Path, PathBuf};
@@ -36,16 +37,6 @@ struct Open {
     settings: AgentSettings,
     agent: Agent,
     used: u64,
-}
-
-/// Whether `id` reads as a session's id (Claude Code's and Codex's are UUIDs) and not as
-/// anything else a command line takes.
-fn session_id(id: &str) -> bool {
-    id.len() <= 128
-        && id.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 pub(crate) struct Sessions {
@@ -132,30 +123,12 @@ impl Sessions {
             .load(conversation)
             .and_then(|kept| kept.claude_session)
             .filter(|id| !self.forgotten.contains(id))
-            // The file is the project's, which may be another's: an id goes on a command
-            // line, where one that reads as a flag would be taken for one.
-            .filter(|id| session_id(id.strip_prefix(CODEX).unwrap_or(id)));
-        match agent {
-            Agent::Native(session, _) => match self.transcript(conversation) {
-                Some(path) if path.is_file() && session.restore(&path).is_ok() => Opened::Restored,
-                _ => Opened::New,
-            },
-            Agent::ClaudeCode(session) => match kept.filter(|id| !id.starts_with(CODEX)) {
-                Some(id) => {
-                    session.resume(id);
-                    Opened::Restored
-                }
-                None => Opened::New,
-            },
-            Agent::Codex(session) => {
-                match kept.and_then(|id| id.strip_prefix(CODEX).map(str::to_owned)) {
-                    Some(id) => {
-                        session.resume(id);
-                        Opened::Restored
-                    }
-                    None => Opened::New,
-                }
-            }
+            .and_then(|id| ProviderRef::read(&id));
+        let transcript = self.transcript(conversation);
+        if agent.restore(kept.as_ref(), transcript.as_deref()) {
+            Opened::Restored
+        } else {
+            Opened::New
         }
     }
 
@@ -195,29 +168,20 @@ impl Sessions {
     fn keep(&self, open: &Open) -> Option<String> {
         // A conversation deleted meanwhile is not written again.
         self.store.load(&open.conversation)?;
-        match &open.agent {
-            Agent::Native(session, _) => {
-                if session.message_count() > 0
-                    && let Some(path) = self.transcript(&open.conversation)
-                    && let Err(error) = session.keep(&path)
-                {
-                    log::warn!(
-                        "conversation {} goes on afresh next time: its transcript was \
-                                 not kept: {error}",
-                        open.conversation
-                    );
-                }
+        let transcript = self.transcript(&open.conversation);
+        match open.agent.keep(transcript.as_deref()) {
+            Ok(kept) => kept.map(|kept| kept.written()),
+            Err(error) => {
+                log::warn!(
+                    "conversation {} goes on afresh next time: its transcript was \
+                             not kept: {error}",
+                    open.conversation
+                );
                 None
             }
-            Agent::ClaudeCode(session) => session.session().map(str::to_owned),
-            Agent::Codex(session) => session.session().map(|id| format!("{CODEX}{id}")),
         }
     }
 }
-
-/// What begins the id kept of a Codex thread, in the place a Claude Code session's is kept:
-/// a conversation goes on with the one it was had with, and afresh with the other.
-const CODEX: &str = "codex:";
 
 /// Where a project's agent transcripts are kept.
 pub(crate) fn transcripts(project: &Path) -> PathBuf {

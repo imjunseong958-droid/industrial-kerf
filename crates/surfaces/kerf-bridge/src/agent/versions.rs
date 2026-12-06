@@ -123,9 +123,8 @@ fn run_version(
     let result = (|| {
         let mut session = new_agent(shared, directory, binary, &request.settings, tx)?;
         shared.agent.version_runs(session.abort_handle());
-        session.run_with_events(
-            &version_prompt(&request.text, index, count),
-            |event| match event {
+        session.run_with_events(&version_prompt(&request.text, index, count), &mut |event| {
+            match event {
                 AgentEvent::ToolCallStarted { name, .. } => emit(
                     tx,
                     Event::AgentVersion(AgentVersion {
@@ -171,8 +170,8 @@ fn run_version(
                 | AgentEvent::Steered { .. }
                 | AgentEvent::TurnStarted { .. }
                 | AgentEvent::Context { .. } => {}
-            },
-        )?;
+            }
+        })?;
         Ok::<_, String>(())
     })();
     let outcome = match &result {

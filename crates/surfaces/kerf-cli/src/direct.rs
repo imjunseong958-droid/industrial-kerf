@@ -927,7 +927,7 @@ pub(crate) fn run_edit(
             json!({
                 "ok": true,
                 "mode": "proposal",
-                "status": "awaiting_review",
+                "status": kerf_agent::status::AWAITING_REVIEW,
                 "path": path,
                 "dry_run": false,
                 "proposalId": entry.proposal_id,

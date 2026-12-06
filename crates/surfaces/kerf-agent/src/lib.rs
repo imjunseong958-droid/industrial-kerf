@@ -29,6 +29,7 @@ pub use provider::{
     OpenAiResponsesProvider, ProviderChunk, ProviderError, ProviderRequest, UreqHttpClient,
     DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, DEFAULT_RESPONSES_MODEL,
 };
+pub use summary::status;
 pub use summary::{
     summarize_targets, summarize_tool_result, AgentTargetSummary, ToolResultSummary,
 };
