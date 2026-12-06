@@ -55,7 +55,7 @@ pub struct MaterialSpec {
     #[serde(default)]
     pub alpha_cutoff: Option<f64>,
     #[serde(default)]
-    pub extras: Option<serde_json::Value>,
+    pub extras: Option<String>,
 }
 
 /// Where a node is and what it is called.
@@ -71,7 +71,7 @@ pub struct NodeSpec {
     #[serde(default = "ones")]
     pub scale: V3,
     #[serde(default)]
-    pub extras: Option<serde_json::Value>,
+    pub extras: Option<String>,
     /// The node it is a child of, by its place among the scene's nodes.
     #[serde(default)]
     pub parent: Option<usize>,
@@ -137,7 +137,7 @@ pub enum Op {
         #[serde(default)]
         joint_names: Option<Vec<String>>,
         #[serde(default)]
-        joint_extras: Option<Vec<Option<serde_json::Value>>>,
+        joint_extras: Option<Vec<Option<String>>>,
         node: NodeSpec,
         material: MaterialSpec,
     },
@@ -169,7 +169,7 @@ pub enum Op {
     NodeExtras {
         node: usize,
         #[serde(default)]
-        extras: Option<serde_json::Value>,
+        extras: Option<String>,
     },
 }
 
@@ -178,7 +178,7 @@ pub enum Op {
 pub struct SceneSpec {
     pub name: String,
     #[serde(default)]
-    pub asset_extras: Option<serde_json::Value>,
+    pub asset_extras: Option<String>,
     #[serde(default)]
     pub ops: Vec<Op>,
     /// The `.glb` to write.
@@ -211,6 +211,18 @@ pub struct SceneReport {
     pub bytes: usize,
     pub nodes: usize,
     pub meshes: usize,
+}
+
+/// Extras as they go in the file: the JSON object a spec gives as text, kept to the letter.
+/// The one who writes the spec chooses its notation, down to the digits of a number, which
+/// reading it here and writing it again would not keep.
+fn extras_of(text: &str) -> Result<Json> {
+    let is_object = text.trim_start().starts_with('{')
+        && serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok();
+    if !is_object {
+        return refuse(format!("extras are not a JSON object: {text}"));
+    }
+    Ok(Json::Raw(text.trim().to_owned()))
 }
 
 fn refuse<T>(what: impl Into<String>) -> Result<T> {
@@ -538,6 +550,13 @@ impl Scene {
             .as_deref()
             .filter(|m| !m.is_empty())
             .map(str::to_uppercase);
+        if let Some(mode) = &mode
+            && !["OPAQUE", "MASK", "BLEND"].contains(&mode.as_str())
+        {
+            return refuse(format!(
+                "a material's alpha mode is {mode}: not opaque, mask or blend"
+            ));
+        }
         if let Some(texture) = spec.texture
             && texture >= self.textures.len()
         {
@@ -546,7 +565,7 @@ impl Scene {
                 self.textures.len()
             ));
         }
-        let extras = spec.extras.as_ref().map(Json::sorted);
+        let extras = spec.extras.as_deref().map(extras_of).transpose()?;
         let key = format!(
             "{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}",
             rgba.map(|v| rounded(v, 5)).join(","),
@@ -633,7 +652,7 @@ impl Scene {
             node.set("scale", Json::floats(&spec.scale));
         }
         if let Some(extras) = &spec.extras {
-            node.set("extras", Json::sorted(extras));
+            node.set("extras", extras_of(extras)?);
         }
         let at = self.nodes.len();
         match spec.parent {
@@ -724,7 +743,7 @@ impl Scene {
         anchors: &[V3],
         inverse_bind: Option<Vec<u8>>,
         names: Option<&[String]>,
-        extras: Option<&[Option<serde_json::Value>]>,
+        extras: Option<&[Option<String>]>,
         node: &NodeSpec,
         material: &MaterialSpec,
     ) -> Result<()> {
@@ -803,6 +822,11 @@ impl Scene {
         ];
         if keys == 0 || lengths.iter().flatten().any(|n| *n != keys) {
             return refuse("an animation has not one value for each of its times");
+        }
+        if times[0] < 0.0 || times.windows(2).any(|pair| pair[1] < pair[0]) {
+            return refuse(
+                "an animation's times do not start at nought or later and go on from there",
+            );
         }
         let input = self
             .bin
@@ -908,6 +932,9 @@ impl Scene {
                 let png = std::fs::read(&path).map_err(|e| {
                     EngineError::msg(format!("reading texture {}: {e}", path.display()))
                 })?;
+                if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    return refuse(format!("texture {} is not a PNG", path.display()));
+                }
                 self.texture(&png);
             }
             Op::Group { node } => {
@@ -1044,7 +1071,7 @@ impl Scene {
                     return refuse(format!("node {node} is given extras, and there is none"));
                 };
                 match extras {
-                    Some(extras) => node.set("extras", Json::sorted(extras)),
+                    Some(extras) => node.set("extras", extras_of(extras)?),
                     None => node.remove("extras"),
                 }
             }
@@ -1052,7 +1079,7 @@ impl Scene {
         Ok(())
     }
 
-    fn into_glb(self, name: &str, asset_extras: Option<&serde_json::Value>) -> Vec<u8> {
+    fn into_glb(self, name: &str, asset_extras: Option<&str>) -> Vec<u8> {
         let mut scene = Json::Object(vec![("name".to_owned(), Json::text(name))]);
         if !self.roots.is_empty() {
             scene.set("nodes", Json::ints(&self.roots));
@@ -1065,7 +1092,7 @@ impl Scene {
             ),
         ]);
         if let Some(extras) = asset_extras {
-            asset.set("extras", Json::sorted(extras));
+            asset.set("extras", Json::Raw(extras.to_owned()));
         }
         let mut gltf = Json::Object(vec![
             ("asset".to_owned(), asset),
@@ -1146,7 +1173,7 @@ pub fn scene_glb(spec: &SceneSpec, base_dir: &Path) -> Result<Vec<u8>> {
     for op in &spec.ops {
         scene.apply(op, base_dir)?;
     }
-    Ok(scene.into_glb(&spec.name, spec.asset_extras.as_ref()))
+    Ok(scene.into_glb(&spec.name, spec.asset_extras.as_deref()))
 }
 
 /// Run a [`SceneSpec`] whose paths are from `base_dir`, and write its file.
@@ -1156,7 +1183,7 @@ pub fn run_scene_spec(spec: &SceneSpec, base_dir: &Path) -> Result<SceneReport> 
         scene.apply(op, base_dir)?;
     }
     let (nodes, meshes) = (scene.nodes.len(), scene.meshes.len());
-    let glb = scene.into_glb(&spec.name, spec.asset_extras.as_ref());
+    let glb = scene.into_glb(&spec.name, spec.asset_extras.as_deref());
     let out = base_dir.join(&spec.out);
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent)

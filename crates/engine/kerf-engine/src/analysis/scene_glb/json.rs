@@ -12,6 +12,8 @@ pub enum Json {
     Text(String),
     List(Vec<Json>),
     Object(Vec<(String, Json)>),
+    /// JSON as it was given, written as it is.
+    Raw(String),
 }
 
 impl Json {
@@ -66,34 +68,6 @@ impl Json {
         }
     }
 
-    /// What a spec carried as `extras`, with the keys of every object sorted: equal extras
-    /// make equal bytes whatever order they were written in.
-    pub fn sorted(value: &serde_json::Value) -> Self {
-        match value {
-            serde_json::Value::Null => Self::Null,
-            serde_json::Value::Bool(b) => Self::Bool(*b),
-            serde_json::Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    Self::Int(i128::from(i))
-                } else if let Some(u) = n.as_u64() {
-                    Self::Int(i128::from(u))
-                } else {
-                    Self::Float(n.as_f64().unwrap_or(0.0))
-                }
-            }
-            serde_json::Value::String(s) => Self::Text(s.clone()),
-            serde_json::Value::Array(items) => Self::List(items.iter().map(Self::sorted).collect()),
-            serde_json::Value::Object(map) => {
-                let mut entries: Vec<(String, Json)> = map
-                    .iter()
-                    .map(|(k, v)| (k.clone(), Self::sorted(v)))
-                    .collect();
-                entries.sort_by(|a, b| a.0.cmp(&b.0));
-                Self::Object(entries)
-            }
-        }
-    }
-
     pub fn write(&self, out: &mut String) {
         match self {
             Self::Null => out.push_str("null"),
@@ -101,6 +75,7 @@ impl Json {
             Self::Int(i) => out.push_str(&i.to_string()),
             Self::Float(f) => out.push_str(&float_repr(*f)),
             Self::Text(s) => write_text(s, out),
+            Self::Raw(json) => out.push_str(json),
             Self::List(items) => {
                 out.push('[');
                 for (i, item) in items.iter().enumerate() {
@@ -176,7 +151,10 @@ pub fn float_repr(value: f64) -> String {
         Some(rest) => ("-", rest),
         None => ("", mantissa),
     };
-    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let mut digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    if digits.len() == 17 {
+        digits = even_at_a_tie(value.abs(), digits);
+    }
     let mut out = String::from(sign);
     if (-4..16).contains(&exponent) {
         if exponent < 0 {
@@ -208,6 +186,33 @@ pub fn float_repr(value: f64) -> String {
     out
 }
 
+/// The seventeen digits of `value`, where it lies exactly halfway between two numbers of
+/// seventeen digits that both read back as it: Python writes the one whose last digit is
+/// even, Rust the one above.
+fn even_at_a_tie(value: f64, digits: String) -> String {
+    // A number halfway between two of seventeen digits has eighteen, the last a five, and
+    // is written out in full by asking for more than any `f64` has.
+    let exact = format!("{value:.800e}");
+    let all: String = exact
+        .split_once('e')
+        .map_or("", |(m, _)| m)
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
+    let halfway = all.as_bytes().get(17) == Some(&b'5') && all[18..].bytes().all(|d| d == b'0');
+    let below = &all[..17];
+    let even = (below.as_bytes()[16] - b'0').is_multiple_of(2);
+    if halfway && even && digits != below {
+        let exponent = format!("{value:e}");
+        let exponent = exponent.split_once('e').map_or("0", |(_, e)| e);
+        let read_back = format!("{}.{}e{exponent}", &below[..1], &below[1..]).parse::<f64>();
+        if read_back == Ok(value) {
+            return below.to_owned();
+        }
+    }
+    digits
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,6 +235,14 @@ mod tests {
             (0.30000000000000004, "0.30000000000000004"),
         ] {
             assert_eq!(float_repr(value), said);
+        }
+        // Halfway between two numbers of seventeen digits, the even one.
+        for (value, said) in [
+            ("-1113178120592002.25", "-1113178120592002.2"),
+            ("111659285584252.125", "111659285584252.12"),
+            ("1113178120592002.75", "1113178120592002.8"),
+        ] {
+            assert_eq!(float_repr(value.parse().unwrap()), said);
         }
     }
 

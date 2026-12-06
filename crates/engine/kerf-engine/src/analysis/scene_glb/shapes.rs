@@ -118,9 +118,55 @@ fn at_least(count: i64, least: i64) -> usize {
     count.max(least) as usize
 }
 
+/// The most vertices one shape is made of: beyond it a count in a spec is a mistake, and
+/// is refused before anything is laid out for it.
+const MOST_VERTICES: i64 = 1 << 24;
+
+/// Whether a shape whose vertices lie in rows of these counts is no more than
+/// [`MOST_VERTICES`], or what to say of it.
+fn few_enough(what: &str, counts: &[i64]) -> Result<(), String> {
+    let many = counts.iter().fold(1i64, |many, count| {
+        many.saturating_mul((*count).max(1).saturating_add(1))
+    });
+    if many > MOST_VERTICES {
+        return Err(format!(
+            "{what} divided into {} would have more than {MOST_VERTICES} vertices",
+            counts
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(" by ")
+        ));
+    }
+    Ok(())
+}
+
 impl Shape {
     /// The mesh of this shape, or why there is none.
     pub fn geometry(&self) -> Result<Geometry, String> {
+        match self {
+            Self::Plane { subdivs, .. } => few_enough("a plane", subdivs)?,
+            Self::Sphere {
+                rings, segments, ..
+            } => few_enough("a sphere", &[*rings, *segments])?,
+            Self::Cylinder { segments, .. } => few_enough("a cylinder", &[*segments, 4])?,
+            Self::Torus {
+                major_segs,
+                minor_segs,
+                ..
+            } => {
+                few_enough("a torus", &[*major_segs, *minor_segs])?;
+            }
+            Self::Lathe { profile, segments } => {
+                few_enough("a lathe", &[profile.len() as i64, *segments])?;
+            }
+            Self::Tube {
+                points, segments, ..
+            } => {
+                few_enough("a tube", &[points.len() as i64 + 2, *segments])?;
+            }
+            Self::Box { .. } | Self::BeveledBox { .. } | Self::Quad { .. } => {}
+        }
         match self {
             Self::Box { size, uv_scale } => Ok(a_box(*size, *uv_scale)),
             Self::BeveledBox { size, bevel } => beveled_box(*size, *bevel),
@@ -754,6 +800,8 @@ pub fn truss_bars(
     let side = normalized(cross(fwd, ref_up));
     let up = normalized(cross(side, fwd));
     let hw = width * 0.5;
+    // Eight bars or so to a bay, each a capped tube of eight sides.
+    few_enough("a truss", &[bays, 512])?;
     let bays = bays.max(1);
     let mut bars = Vec::new();
     for sgn in [-1.0, 1.0] {

@@ -327,6 +327,18 @@ pub fn run_texture_spec(spec: &TextureSpec, base_dir: &Path) -> Result<TextureRe
     {
         return Err(EngineError::msg("speck is not finite".to_owned()));
     }
+    let (what, count) = match &spec.texture {
+        Texture::Wood { planks, .. } => ("planks", *planks),
+        Texture::Concrete { tiles, .. } => ("tiles", *tiles),
+        Texture::Checker { cells, .. } => ("cells", *cells),
+        Texture::Stripes { bands, .. } => ("bands", *bands),
+        Texture::Water { .. } | Texture::Gradient { .. } => ("", 0),
+    };
+    if count.unsigned_abs() > u64::from(MOST_PIXELS_A_SIDE) {
+        return Err(EngineError::msg(format!(
+            "a texture of {count} {what} has more of them than the {MOST_PIXELS_A_SIDE} pixels a side can be"
+        )));
+    }
     let pixels = spec
         .texture
         .pixels(spec.width as usize, spec.height as usize);
