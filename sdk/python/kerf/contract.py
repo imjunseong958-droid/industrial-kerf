@@ -30,11 +30,12 @@ WORLD_OBJECT_SCHEMA = "kerf.world.object.v1"
 WORLD_SHEET_SCHEMA = "kerf.world.sheet.v1"
 """What a world's matrix sheet names itself by."""
 
-REQUIRES = ("errors-json", "proposals-json", "index")
+REQUIRES = ("errors-json", "proposals-json", "index", "world-build")
 """What this package relies on that a `kerf` of this contract's version may be too early to
 have, by the names `kerf contract` lists as `features`: failures as JSON (`--errors json`),
-proposals read and answered as JSON (`--json`), and a media file read by the engine
-(`kerf index`)."""
+proposals read and answered as JSON (`--json`), a media file read by the engine
+(`kerf index`), and a world's meshes, tracks and depths made by it (`kerf world build`,
+`kerf world fill-depth`)."""
 
 SCHEMAS = (WORLD_ANCHOR_SCHEMA, WORLD_OBJECT_SCHEMA, WORLD_SHEET_SCHEMA)
 """Every schema this package writes or reads by name."""

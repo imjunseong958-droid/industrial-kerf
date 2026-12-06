@@ -1642,7 +1642,7 @@ class ProxyVfxTest(unittest.TestCase):
         if py_root not in sys.path:
             sys.path.insert(0, py_root)
         from kerf import Material, Project, Scene3D, World, estimate_depth_proxy, extract_instance_crop, mold_frame_to_glb
-        from kerf.world import SE3, _build_depth_sheet_mesh, CameraKey
+        from kerf.world import SE3, CameraKey
 
         # 1. project.py quotes literal parenthesized titles & generates unique IDs across sequences.
         p = Project("multi_seq_test")
@@ -1711,9 +1711,16 @@ class ProxyVfxTest(unittest.TestCase):
 
         # 4. world.py: disjoint 2-chart UV packing, parent-child relative transform, dry_run no disk mutation, Toric framing.
         depth_uni = np.full((64, 96), 2.0, dtype=np.float32)
-        pos_w, uvs_w, _ = _build_depth_sheet_mesh(
-            depth_uni, CameraKey(), 96 / 64, grid_w=16, grid_h=12, mask=fg_m, solid_back=True
-        )
+        from kerf.project import _find_kerf_bin
+        try:
+            _find_kerf_bin()
+        except FileNotFoundError:
+            self.skipTest("no `kerf` binary found: set KERF_BIN or build one with `cargo build -p kerf-cli`")
+        with tempfile.TemporaryDirectory() as tmp:
+            sheet = World.from_frames(
+                [rgb], [depth_uni], [CameraKey()], masks=[fg_m], fg_grid=(16, 12), atlas_size=(64, 64), out_dir=tmp
+            )
+            uvs_w = sheet.obj("fg_0")._mesh_uvs
         n_half = len(uvs_w) // 2
         self.assertLessEqual(float(uvs_w[:n_half, 0].max()), 0.49)
         self.assertGreaterEqual(float(uvs_w[n_half:, 0].min()), 0.51)

@@ -191,6 +191,29 @@ pub(crate) enum WorldAction {
         #[arg(long)]
         out_atlas: Option<PathBuf>,
     },
+    /// Build a world from frames: the background as a shell, each masked layer as a body in front of it with its track, and every atlas baked. Reads a `WorldBuildSpec` and answers a `WorldBuildReport`, both JSON.
+    Build {
+        /// Path to a `WorldBuildSpec` JSON file; the paths in it are from its folder.
+        spec: PathBuf,
+    },
+    /// Fill the holes of a depth map from what is around them, in inverse depth: a tilted wall is carried across a hole as the wall it is.
+    FillDepth {
+        /// The depth map: `width*height` little-endian 32-bit floats, a row after a row.
+        #[arg(long)]
+        depth: PathBuf,
+        /// Which pixels are known: `width*height` bytes, 0 for a hole.
+        #[arg(long)]
+        valid: PathBuf,
+        /// The map's size in pixels, as `WIDTHxHEIGHT`.
+        #[arg(long, value_name = "WxH")]
+        size: String,
+        /// Averaging sweeps of the correction at a hole's edge, which reaches about their square root in pixels.
+        #[arg(long, value_name = "N", default_value_t = 40)]
+        sweeps: usize,
+        /// Where the filled map is written, as it was read.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Track moving-camera SE(3)/SO(3) poses (with automatic cut splitting and cross-shot Sim(3) relocalization) from a standalone video file.
     Track {
         /// Path to a local video file (e.g. `.mp4`, `.mov`).
@@ -1091,6 +1114,68 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
                 kerf_engine::analysis::world_atlas::run_world_bake_spec(&parsed, &base_dir)
                     .map_err(|e| anyhow!("{e}"))?;
             println!("{}", serde_json::to_string(&report)?);
+            Ok(())
+        }
+        WorldAction::Build { spec } => {
+            let raw = std::fs::read_to_string(spec)
+                .map_err(|e| anyhow!("reading {}: {e}", spec.display()))?;
+            let abs = std::path::absolute(spec).unwrap_or_else(|_| spec.clone());
+            let base = abs
+                .parent()
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+            let parsed: kerf_engine::analysis::world_build::WorldBuildSpec =
+                serde_json::from_str(&raw).map_err(|e| {
+                    crate::coded("USAGE", format!("parsing WorldBuildSpec JSON: {e}"))
+                })?;
+            let report = kerf_engine::analysis::world_build::run_world_build_spec(&parsed, &base)
+                .map_err(|e| anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string(&report)?);
+            Ok(())
+        }
+        WorldAction::FillDepth {
+            depth,
+            valid,
+            size,
+            sweeps,
+            out,
+        } => {
+            let (width, height) = size
+                .split_once('x')
+                .and_then(|(w, h)| Some((w.parse::<usize>().ok()?, h.parse::<usize>().ok()?)))
+                .filter(|(w, h)| *w > 0 && *h > 0)
+                .ok_or_else(|| crate::coded("USAGE", "--size is WIDTHxHEIGHT, in pixels"))?;
+            let pixels = width
+                .checked_mul(height)
+                .filter(|pixels| pixels.checked_mul(4).is_some())
+                .ok_or_else(|| crate::coded("USAGE", "--size is more pixels than a map has"))?;
+            let read = |path: &Path, each: usize| -> Result<Vec<u8>> {
+                let bytes =
+                    std::fs::read(path).map_err(|e| anyhow!("reading {}: {e}", path.display()))?;
+                if bytes.len() != pixels * each {
+                    return Err(crate::coded(
+                        "USAGE",
+                        format!(
+                            "{} holds {} bytes, and {width}x{height} is {}",
+                            path.display(),
+                            bytes.len(),
+                            pixels * each
+                        ),
+                    ));
+                }
+                Ok(bytes)
+            };
+            let depth: Vec<f32> = read(depth, 4)?
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| f32::from_le_bytes(*bytes))
+                .collect();
+            let valid: Vec<bool> = read(valid, 1)?.iter().map(|known| *known != 0).collect();
+            let filled = kerf_engine::analysis::world_depth::fill_depth(
+                &depth, &valid, width, height, *sweeps,
+            );
+            let bytes: Vec<u8> = filled.iter().flat_map(|d| d.to_le_bytes()).collect();
+            std::fs::write(out, bytes).map_err(|e| anyhow!("writing {}: {e}", out.display()))?;
             Ok(())
         }
         WorldAction::Track {
