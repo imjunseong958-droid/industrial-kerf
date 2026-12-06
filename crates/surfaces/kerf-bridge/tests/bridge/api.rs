@@ -1330,12 +1330,15 @@ impl Served {
     }
 
     /// The next line it writes that `wanted` holds of, with those passed over on the way.
+    /// It comes within a minute, however many others do.
     fn next(&mut self, wanted: impl Fn(&Value) -> bool) -> (Value, Vec<Value>) {
+        let until = Instant::now() + Duration::from_secs(60);
         let mut passed = Vec::new();
         loop {
+            let left = until.saturating_duration_since(Instant::now());
             let line = self
                 .lines
-                .recv_timeout(Duration::from_secs(60))
+                .recv_timeout(left)
                 .unwrap_or_else(|_| panic!("the line never came; it wrote {passed:?}"));
             if wanted(&line) {
                 return (line, passed);
@@ -1391,9 +1394,9 @@ fn the_bridge_is_served_to_another_program_as_lines_of_json() {
     served.say("not json");
     served.say(r#"{"id":"a","command":{"type":"no_such_command"}}"#);
     served.say(r#"{"id":5,"command":{"type":"seek","position":-1.0,"scrub":false}}"#);
-    // One it takes: the project holds no such proposal, and says so.
+    // One it takes, and says it has: the project holds no such proposal, and says so.
     served.say(
-        r#"{"command":{"type":"preview","proposalId":"proposal-none","start":0.0,"duration":1.0}}"#,
+        r#"{"id":"p","command":{"type":"preview","proposalId":"proposal-none","start":0.0,"duration":1.0}}"#,
     );
     // And a line that is not text at all is answered as any other that does not read.
     {
@@ -1415,9 +1418,12 @@ fn the_bridge_is_served_to_another_program_as_lines_of_json() {
     assert_eq!(unknown["error"]["id"], "a");
     let (refused, passed) = served.next(|line| line["error"]["line"] == 4);
     seen.extend(passed);
-    assert_eq!(refused["error"]["code"], "REFUSED");
+    assert_eq!(refused["error"]["code"], "INVALID");
     assert_eq!(refused["error"]["id"], 5);
 
+    let (taken, passed) = served.next(|line| line.get("taken").is_some());
+    seen.extend(passed);
+    assert_eq!(taken, json!({ "taken": { "id": "p", "line": 5 } }));
     let (bytes, passed) = served.next(|line| line["error"]["line"] == 6);
     seen.extend(passed);
     assert_eq!(bytes["error"]["code"], "UNREADABLE");
@@ -1438,7 +1444,9 @@ fn the_bridge_is_served_to_another_program_as_lines_of_json() {
                 .as_str()
                 .is_some_and(|message| message.contains("proposal-none"))
     };
+    let until = Instant::now() + Duration::from_secs(60);
     while !(has(&seen, &state) && has(&seen, &answered)) {
+        assert!(Instant::now() < until, "no state or no answer in {seen:?}");
         let (line, passed) = served.next(|line| line.get("event").is_some());
         assert_eq!(passed, Vec::<Value>::new(), "every error was read above");
         seen.push(line);
@@ -1476,4 +1484,28 @@ fn a_program_of_another_wire_version_is_told_so_and_the_bridge_ends() {
     let mut served = Served::on(&Project(missing.clone()));
     assert_eq!(served.ended(), Some(1));
     assert!(!missing.exists());
+}
+
+/// More commands at once than the bridge's queues hold are all taken, in the order they
+/// came: one that finds no room waits for it, and none is refused or passed by another.
+#[test]
+fn a_burst_of_commands_to_the_served_bridge_is_taken_whole_and_in_order() {
+    let project = Project::new();
+    let mut served = Served::on(&project);
+    const BURST: u64 = 200;
+    let mut burst = String::new();
+    for id in 0..BURST {
+        burst.push_str(&format!(r#"{{"id":{id},"command":{{"type":"refresh"}}}}"#));
+        burst.push('\n');
+    }
+    served.say(burst.trim_end());
+    let mut taken = Vec::new();
+    while taken.len() < BURST as usize {
+        let (line, _) =
+            served.next(|line| line.get("event").is_none() && line.get("hello").is_none());
+        assert_eq!(line.get("error"), None, "none is refused");
+        taken.push(line["taken"]["id"].as_u64().expect("an id"));
+    }
+    assert_eq!(taken, (0..BURST).collect::<Vec<_>>());
+    assert_eq!(served.ends(), Some(0));
 }

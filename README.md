@@ -218,14 +218,20 @@ stdin and stdout. Its first line says what it speaks,
 `{"hello": {"wire": 1, "kerf": "..."}}`, which `kerf-bridge --wire` prints
 alone; then `{"command": {...}}` lines go in (with an `id` of the sender's, if
 it wants what is said of that line named) and `{"seq": n, "event": {...}}`
-lines come out, numbered from 1. A line the bridge does not take is answered
+lines come out, numbered from 1. A command that gave an `id` is acknowledged
+with `{"taken": {"id", "line"}}` once it is the bridge's to do; one sent while
+a queue is full waits for room, those after it behind it, except what stops
+or moves what is running (`abort`, `seek`, `play`, `pause`, ...), which is
+taken as it is read. A line the bridge does not take is answered
 `{"error": {"code", "message", "line", "id"}}`: `UNREADABLE` for one that is
-no command, `REFUSED` for a command that cannot be taken as it is or that
-there is no room for now (send it again later). A program may send
-`{"hello": {"wire": n}}` itself: one of another version ends the bridge with
-`WIRE_MISMATCH`. A command is answered by the events that follow it and
-nothing else, and the bridge ends at once when its input does, so keep the
-input open until what you waited for has come. `fixtures/protocol/bridge-v1`
+no command, `INVALID` for a command that cannot be taken as it is, `BUSY` for
+one that cannot be taken now (an agent turn while one runs), `FULL` for one
+there was no room for in half a minute, `GONE` when what would do it has
+stopped. A program may send `{"hello": {"wire": n}}` itself: one of another
+version ends the bridge with `WIRE_MISMATCH`. A command is answered by the
+events that follow it, and the bridge ends when its input does without
+waiting for them, so keep the input open until what you waited for has come.
+`fixtures/protocol/bridge-v1`
 holds every command and event of version 1. Frames are not on this wire:
 `kerf frame` and `kerf render` draw them.
 
