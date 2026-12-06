@@ -1154,6 +1154,29 @@ z={0f:0:ease-in 60f:4} rotation={0f:0 716184000fl:9}\n";
         .map(|key| (key[0].as_i64().unwrap(), key[1].as_f64().unwrap()))
         .collect();
     assert_eq!(z, [(0, 0.0), (15, 0.25), (30, 1.0), (45, 2.25), (60, 4.0)]);
+    // A clip that ends before a key of its pose has one on its last frame too, where the
+    // curve is by then: a world keeps an object's keys within its clip.
+    let (stdout, stderr, ok) = kerf_direct_reading(
+        &document.replace("dur=90f", "dur=45f"),
+        &[
+            "check",
+            "-",
+            "--view",
+            "--dir",
+            dir.path().to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "stderr={stderr} stdout={stdout}");
+    let short: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(
+        short["view"]["sequences"][0]["tracks"][0]["clips"][0]["poseKeys"]["y"],
+        serde_json::json!([
+            [0, 0.0, "linear"],
+            [30, 0.5, "linear"],
+            [44, 0.26666666666666666, "linear"],
+            [60, 0.0, "linear"]
+        ])
+    );
     // On the frames of a world at another rate where it asks: 24 to the second for 30.
     let (stdout, stderr, ok) = kerf_direct_reading(
         document,

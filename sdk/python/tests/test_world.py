@@ -1845,6 +1845,43 @@ class WithKerf(WorldCase):
                 [(k.t, k.x, k.y) for k in w.camera.keys], [(0.0, 0.0, 0.0), (0.5, 1.0, 0.5), (1.0, 4.0, 0.0)], fps
             )
 
+    def test_a_world_saves_each_key_with_the_easing_its_document_gave_it(self):
+        """A camera and a title whose keys ease and hold are saved as they were read: each key
+        with its easing, the camera on no one path it was not on, a key the title's clip ends
+        before told on its last frame as the curve has it there, and the text the same when
+        what was saved is loaded and saved again."""
+        self.need_kerf()
+        src = self.tmp / "src"
+        src.mkdir()
+        (src / "project.kerf").write_text(
+            'kerf 1\nproject name="p"\n\nsequence main rate=24 size=320x180\n  track CAM video\n'
+            "    clip cam gen=camera@1 at=0f dur=48f\n"
+            "      set x={0f:0:ease-in 24f:4:hold 47f:0} y=0 z=-3 pan=0 tilt=0 roll=0 fov=40\n"
+            "  track T video\n    clip t1 gen=title@1 at=0f dur=48f\n"
+            '      set text="hi" three_d=true x={0f:0:ease 24f:0.2:hold 48f:0} y={0f:0:ease-in 48f:1} z=0\n',
+            encoding="utf-8",
+        )
+        out = self.tmp / "out"
+        World.load(src).save(out)
+        saved = (out / "project.kerf").read_text(encoding="utf-8")
+        self.assertIn("x={0f:0:ease-in 24f:4:hold 47f:0} ", saved)
+        self.assertNotIn("geodesic=true", saved)
+        self.assertNotIn("cubic=true", saved)
+        # Held, the title's x is still 0.2 on its clip's last frame; its y is its own curve's
+        # value there, (47/48) squared.
+        self.assertIn("x={0f:0:ease 24f:0.2:hold 47f:0.2:hold} ", saved)
+        self.assertRegex(saved, r" y=\{0f:0:[0-9.,]+ 24f:0\.25:[0-9.,]+ 47f:0\.95877[:}]")
+        World.load(out).save(out)
+        self.assertEqual((out / "project.kerf").read_text(encoding="utf-8"), saved)
+        # A key on a frame the camera had none on cuts the curves it does not say: those are
+        # then straight, as the world draws them, and not eased over a part of what they were.
+        w = World.load(out)
+        script = self.tmp / "edit.kerf"
+        script.write_text("use main\nset cam y={0f:0 10f:1}\n", encoding="utf-8")
+        w.sync_from_project(script)
+        w.save(out)
+        self.assertRegex((out / "project.kerf").read_text(encoding="utf-8"), r" x=\{0f:0 10f:[0-9.]+ 24f:4 47f:0\} ")
+
     @NEEDS_NUMPY
     def test_an_edit_script_unsays_what_it_resets_and_is_run_in_the_worlds_own_sequence(self):
         """What a script puts back to unsaid (`reset=`, an empty `parent=`) is unsaid in the
