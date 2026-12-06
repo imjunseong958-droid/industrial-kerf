@@ -370,13 +370,19 @@ fn probe_identity(src: &str) -> Option<(u64, Option<SystemTime>)> {
     Some((meta.len(), meta.modified().ok()))
 }
 
+/// What a file's facts are kept under: its whole path, so that the same few words read
+/// from another folder, by a process that moves between them, name another file.
+fn cache_key(src: &str) -> String {
+    std::path::absolute(src).map_or_else(|_| src.to_owned(), |p| p.to_string_lossy().into_owned())
+}
+
 pub fn info(src: &str) -> Result<ProbeInfo> {
     let identity = probe_identity(src);
     if let Some((len, modified)) = identity {
         let cache = probe_cache()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = cache.get(src)
+        if let Some(entry) = cache.get(&cache_key(src))
             && entry.len == len
             && entry.modified == modified
         {
@@ -401,7 +407,7 @@ pub fn info(src: &str) -> Result<ProbeInfo> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         cache.insert(
-            src.to_string(),
+            cache_key(src),
             ProbeCacheEntry {
                 len,
                 modified,
@@ -743,7 +749,7 @@ pub fn media_info(src: &str) -> Result<MediaInfo> {
         let cache = media_info_cache()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = cache.get(src)
+        if let Some(entry) = cache.get(&cache_key(src))
             && entry.len == len
             && entry.modified == modified
         {
@@ -768,7 +774,7 @@ pub fn media_info(src: &str) -> Result<MediaInfo> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(
-                src.to_string(),
+                cache_key(src),
                 MediaInfoCacheEntry {
                     len,
                     modified,

@@ -1021,10 +1021,11 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
             "world-frames",
             "world-build-sizes",
             "world-cage",
-            "scene"
+            "scene",
+            "worker"
         ])
     );
-    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\", \"world-cage\", \"scene\")".to_owned());
+    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\", \"world-cage\", \"scene\", \"worker\")".to_owned());
 }
 
 #[test]
@@ -3076,6 +3077,99 @@ fn kerf_scene_makes_a_texture_from_its_numbers() {
     std::fs::write(&spec_path, many.to_string()).unwrap();
     let (_, stderr, ok) = kerf_direct(&["scene", spec_path.to_str().unwrap()]);
     assert!(!ok && stderr.contains("cells"), "{stderr}");
+}
+
+/// `kerf worker` answers the commands written to it one after another as each would have
+/// answered run by itself, a failure among them does not stop it, a command it does not
+/// run it says so of, and it ends when its input does.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test starts the worker it speaks to, and waits for it to end"
+)]
+fn kerf_worker_answers_commands_as_they_answer_by_themselves() {
+    use std::io::{BufRead, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let texture = |out: &str, width: u32| {
+        serde_json::json!({
+            "op": "texture", "kind": "checker", "width": width, "height": 4, "out": out,
+            "a": [1, 2, 3], "b": [4, 5, 6], "cells": 2,
+        })
+        .to_string()
+    };
+    std::fs::write(dir.path().join("good.json"), texture("by_worker.png", 8)).unwrap();
+    std::fs::write(dir.path().join("alone.json"), texture("alone.png", 8)).unwrap();
+    std::fs::write(dir.path().join("bad.json"), texture("bad.png", 0)).unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_kerf"))
+        .args(["--errors", "json", "worker"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("kerf runs");
+    let mut to_worker = worker.stdin.take().unwrap();
+    let mut from_worker = std::io::BufReader::new(worker.stdout.take().unwrap());
+    let mut ask = |args: &[&str], cwd: Option<&Path>| -> serde_json::Value {
+        let mut request = serde_json::json!({ "args": args });
+        if let Some(cwd) = cwd {
+            request["cwd"] = cwd.to_str().unwrap().into();
+        }
+        writeln!(to_worker, "{request}").unwrap();
+        to_worker.flush().unwrap();
+        let mut line = String::new();
+        from_worker.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}"))
+    };
+
+    let (alone, _, ok) = kerf_direct(&["scene", &path("alone.json")]);
+    assert!(ok);
+    let good = ask(&["scene", &path("good.json")], None);
+    assert_eq!(good["code"], 0, "{good}");
+    assert_eq!(
+        good["stdout"]
+            .as_str()
+            .unwrap()
+            .replace("by_worker.png", "alone.png"),
+        alone
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("by_worker.png")).unwrap(),
+        std::fs::read(dir.path().join("alone.png")).unwrap()
+    );
+
+    // A failure is the failure the command has by itself, and the worker goes on.
+    let (_, alone_stderr, ok) = kerf_direct(&["--errors", "json", "scene", &path("bad.json")]);
+    assert!(!ok);
+    let bad = ask(&["scene", &path("bad.json")], None);
+    assert_eq!(bad["code"], 1, "{bad}");
+    assert_eq!(bad["stderr"].as_str().unwrap(), alone_stderr.trim());
+    let unread = ask(&["scene"], None);
+    assert_eq!(unread["code"], 2, "{unread}");
+    assert!(
+        unread["stderr"].as_str().unwrap().contains("USAGE"),
+        "{unread}"
+    );
+
+    // A command that reads its input, or is not one of the engine's own, is left to be
+    // started by itself.
+    for words in [&["check", "-"][..], &["contract"], &["world", "bake", "-"]] {
+        assert_eq!(ask(words, None), serde_json::json!({ "unsupported": true }));
+    }
+
+    // A path that is not whole is from the folder the request names.
+    let again = ask(&["scene", "good.json"], Some(dir.path()));
+    assert_eq!(again["code"], 0, "{again}");
+    assert_eq!(again["stdout"], good["stdout"]);
+
+    // And one that names no folder is from the folder the worker was started in, not from
+    // the last one named.
+    let nowhere = ask(&["scene", "good.json"], None);
+    assert_eq!(nowhere["code"], 1, "{nowhere}");
+
+    drop(to_worker);
+    assert!(worker.wait().unwrap().success());
 }
 
 /// `kerf world build`: a disc that slides right over a flat background, with no depth

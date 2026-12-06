@@ -1,0 +1,178 @@
+//! `kerf worker`: the commands a script asks for one after another, answered by one process.
+//!
+//! Starting `kerf` costs more than most of what the Python SDK asks of it, so the SDK starts
+//! one worker and writes it a line for each command: `{"args": [...], "cwd": "..."}`. The
+//! worker answers each with a line: `{"code": 0, "stdout": "..."}` as the command run by
+//! itself would have printed, `{"code": 1, "stderr": "..."}` with the failure as `--errors
+//! json` writes it, or `{"unsupported": true}` for a command it does not run (one that reads
+//! its input, talks to kerfd or takes over the terminal), which the SDK then starts by
+//! itself as before.
+//!
+//! The worker ends when its input does: a script that ends, however it ends, closes it.
+//! A command it is in the middle of then is ended as SIGTERM ends it, and one it has read
+//! and not begun is not run: who asks keeps the input open until the answer is read.
+
+use std::cell::RefCell;
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+
+use anyhow::Result;
+use clap::Parser;
+
+use crate::direct::WorldAction;
+use crate::{direct, error_json, requested_project, Args, Command};
+
+thread_local! {
+    /// What the command being answered has said, while a worker answers one.
+    static SAID: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Say a line of a command's output: to the terminal, or to the worker's answer.
+pub(crate) fn say(line: &str) {
+    let kept = SAID.with(|said| match said.borrow_mut().as_mut() {
+        Some(said) => {
+            said.push_str(line);
+            said.push('\n');
+            true
+        }
+        None => false,
+    });
+    if !kept {
+        println!("{line}");
+    }
+}
+
+/// `println!`, for a command a worker may answer.
+#[macro_export]
+macro_rules! say {
+    ($($arg:tt)*) => {
+        $crate::worker::say(&format!($($arg)*))
+    };
+}
+
+/// Whether a command is being answered: its input ending then ends the command.
+static BUSY: AtomicBool = AtomicBool::new(false);
+/// Whether the input has ended: no command is begun after it has.
+static GONE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn run() -> Result<()> {
+    let (lines, requests) = mpsc::channel::<String>();
+    std::thread::Builder::new()
+        .name("kerf-worker-input".into())
+        .spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                if lines.send(line).is_err() {
+                    return;
+                }
+            }
+            // The script is gone. Nobody reads the answer to what is being run. Said before
+            // it is asked whether a command runs, as the loop says a command runs before
+            // it asks this: one of the two sees the other.
+            GONE.store(true, Ordering::SeqCst);
+            if BUSY.load(Ordering::SeqCst) {
+                kerf_engine::process::sidecar::end_as_terminated();
+            }
+        })?;
+    let mut out = std::io::stdout().lock();
+    let started_in = std::env::current_dir().ok();
+    for line in requests {
+        if line.trim().is_empty() {
+            continue;
+        }
+        BUSY.store(true, Ordering::SeqCst);
+        if GONE.load(Ordering::SeqCst) {
+            break;
+        }
+        // A request that names no folder is of the one the worker was started in.
+        if let Some(started_in) = &started_in {
+            let _ = std::env::set_current_dir(started_in);
+        }
+        let answered = std::panic::catch_unwind(|| answer(&line));
+        BUSY.store(false, Ordering::SeqCst);
+        SAID.with(|said| said.borrow_mut().take());
+        let Ok(answer) = answered else {
+            // What a panic left behind is not to be built on: the script starts another.
+            writeln!(
+                out,
+                "{}",
+                serde_json::json!({ "code": 101, "stderr": "kerf panicked" })
+            )?;
+            out.flush()?;
+            std::process::exit(101);
+        };
+        writeln!(out, "{answer}")?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
+fn answer(line: &str) -> serde_json::Value {
+    let request: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
+    let Some(asked) = request["args"].as_array() else {
+        return failure(
+            2,
+            &serde_json::json!({
+                "error": { "code": "USAGE", "message": "a worker's request has no `args`" }
+            }),
+        );
+    };
+    let asked = asked
+        .iter()
+        .map(|word| word.as_str().unwrap_or_default().to_owned());
+    let cwd = request["cwd"].as_str().map(PathBuf::from);
+    let words = std::iter::once("kerf".to_owned()).chain(asked);
+    let args = match Args::try_parse_from(words) {
+        Ok(args) => args,
+        Err(unread) if unread.use_stderr() => {
+            return failure(
+                2,
+                &serde_json::json!({
+                    "error": { "code": "USAGE", "message": unread.to_string() }
+                }),
+            )
+        }
+        // `--help` and `--version`.
+        Err(_) => return serde_json::json!({ "unsupported": true }),
+    };
+    let requested = requested_project(&args, std::env::var_os("KERF_PROJECT_DIR"));
+    let command: Box<dyn FnOnce() -> Result<()> + '_> = match &args.command {
+        Some(Command::Scene { spec }) => Box::new(|| direct::run_scene(spec)),
+        Some(Command::Picture { spec }) => Box::new(|| direct::run_picture(spec)),
+        Some(Command::Index { media, flash_luma }) => {
+            Box::new(|| direct::run_index(media, *flash_luma, requested.as_deref()))
+        }
+        // A world's `bake` may read its spec from the input, which here is the requests'.
+        Some(Command::World(world)) if !matches!(world.action, WorldAction::Bake { .. }) => {
+            Box::new(|| direct::run_world(world, requested.as_deref()))
+        }
+        _ => return serde_json::json!({ "unsupported": true }),
+    };
+    if let Some(cwd) = &cwd
+        && let Err(error) = std::env::set_current_dir(cwd)
+    {
+        return failure(
+            1,
+            &error_json(&anyhow::anyhow!("entering {}: {error}", cwd.display())),
+        );
+    }
+    SAID.with(|said| *said.borrow_mut() = Some(String::new()));
+    let ran = command();
+    let said = SAID
+        .with(|said| said.borrow_mut().take())
+        .unwrap_or_default();
+    match ran {
+        Ok(()) => serde_json::json!({ "code": 0, "stdout": said }),
+        Err(error) => {
+            let mut answer = failure(1, &error_json(&error));
+            answer["stdout"] = said.into();
+            answer
+        }
+    }
+}
+
+fn failure(code: i32, error: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "code": code, "stderr": error.to_string() })
+}
