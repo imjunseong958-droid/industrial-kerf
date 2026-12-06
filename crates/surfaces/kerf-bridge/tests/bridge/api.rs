@@ -1199,8 +1199,9 @@ fn track_camera_bridge_wire_round_trip_and_plan() {
         })
     );
 
-    // 2. End-to-end `plan_track_camera` on a panning 2D scene (grid of shapes panning left-to-right
-    //    via horizontal slide simulates pure-rotation camera pan cleanly without mesh stripping).
+    // 2. End-to-end `plan_track_camera` on a 2D scene: a grid of flat shapes sliding as one,
+    //    through a lens that is named, which is a camera going sideways past them and not one
+    //    that turns (a turn would bend their spacing).
     let mut doc = String::from(
         "kerf 1\nsequence s1 size=320x180 rate=24\n  track V_bg video\n    clip bg gen=solid@1 at=0f dur=1s\n      set color=#182430\n",
     );
@@ -1238,7 +1239,7 @@ fn track_camera_bridge_wire_round_trip_and_plan() {
     assert_eq!(plan.camera_clips, vec!["cam1"]);
     assert_eq!(plan.shots, 1);
     assert_eq!(plan.shot_groups, 1);
-    assert_eq!(plan.regime, CameraTrackRegime::PureRotation);
+    assert_eq!(plan.regime, CameraTrackRegime::ParallaxSe3);
     assert!(
         plan.mean_reproj_px < 1.0,
         "expected sub-pixel reprojection, got {}",
@@ -1253,18 +1254,27 @@ fn track_camera_bridge_wire_round_trip_and_plan() {
         .flat_map(|t| &t.clips)
         .find(|c| c.id.as_str() == "cam1")
         .expect("applied script must add tracked camera clip cam1");
-    let pan_end = match &cam_clip.content {
-        kerf_model::Content::Generator { params, .. } => params
-            .get("pan")
-            .and_then(|p| {
-                p.value_at(kerf_model::Time::from_seconds(0.9).unwrap())
-                    .as_number()
-            })
-            .unwrap_or(0.0),
-        _ => 0.0,
+    let kerf_model::Content::Generator { params, .. } = &cam_clip.content else {
+        panic!("cam1 is a camera");
     };
+    let went = |name: &str| {
+        let at = |seconds: f64| {
+            cam_clip
+                .props
+                .get(name)
+                .or_else(|| params.get(name))
+                .and_then(|p| {
+                    p.value_at(kerf_model::Time::from_seconds(seconds).unwrap())
+                        .as_number()
+                })
+                .unwrap_or(0.0)
+        };
+        at(0.9) - at(0.0)
+    };
+    let (x, pan) = (went("x"), went("pan"));
     assert!(
-        pan_end > 1.5,
-        "shapes sliding left must yield positive camera pan (> +1.5 deg), got {pan_end}"
+        x > 0.02,
+        "shapes sliding left must yield a camera going right, got {x}"
     );
+    assert!(pan.abs() < 0.5, "and not one that turns, got {pan}");
 }
