@@ -99,8 +99,9 @@ const FEATURES: [&str; 16] = [
     "scene-png",
     // `kerf check --view` with `lines`: each line's words as the lexer takes them.
     "view-lines",
-    // `kerf check --view` with `between`: a keyed number on the frames of its clip's other keys.
-    "view-between",
+    // `kerf check --view` with `poseKeys`: a clip's pose numbers keyed frame by frame, on
+    // the frames of `--view-fps` where a sequence has another rate.
+    "view-pose-keys",
 ];
 
 /// What `kerf contract` prints.
@@ -321,6 +322,10 @@ enum Command {
         /// as its project folder.
         #[arg(long)]
         view: bool,
+        /// With `--view`: tell each clip's pose keys (`poseKeys`) on the frames of this rate
+        /// where a sequence has another, for a program that counts its own frames.
+        #[arg(long, requires = "view")]
+        view_fps: Option<f64>,
     },
     /// Inspect screen-space bounding boxes, off-frame clipping, headroom, and text-face collisions at `--at` (JSON, no daemon needed).
     Inspect(direct::InspectArgs),
@@ -619,8 +624,19 @@ fn run() -> Result<()> {
         Some(Command::Frame(frame)) => return direct::run_frame(frame, requested.as_deref()),
         Some(Command::Render(render)) => return direct::run_render(render, requested.as_deref()),
         Some(Command::Bundle(bundle)) => return direct::run_bundle(bundle, requested.as_deref()),
-        Some(Command::Check { project, fix, view }) => {
-            return direct::run_check(project.as_deref(), requested.as_deref(), *fix, *view);
+        Some(Command::Check {
+            project,
+            fix,
+            view,
+            view_fps,
+        }) => {
+            return direct::run_check(
+                project.as_deref(),
+                requested.as_deref(),
+                *fix,
+                *view,
+                *view_fps,
+            );
         }
         Some(Command::Inspect(inspect)) => {
             return direct::run_inspect(inspect, requested.as_deref());

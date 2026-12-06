@@ -1027,10 +1027,10 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
             "edit-view",
             "scene-png",
             "view-lines",
-            "view-between"
+            "view-pose-keys"
         ])
     );
-    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\", \"world-cage\", \"scene\", \"worker\", \"view-written\", \"edit-view\", \"scene-png\", \"view-lines\", \"view-between\")".to_owned());
+    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\", \"world-cage\", \"scene\", \"worker\", \"view-written\", \"edit-view\", \"scene-png\", \"view-lines\", \"view-pose-keys\")".to_owned());
 }
 
 #[test]
@@ -1089,9 +1089,10 @@ fn direct_check_and_catalog_work_without_kerfd() {
     );
 }
 
-/// A clip's keyed numbers are told on each other's frames too: where one has no key of its
-/// own and another has, the view says what its curve comes to there, a held key its own
-/// value and a straight one the way between.
+/// A clip's keyed pose numbers are told on each other's frames too: where one has no key of
+/// its own and another has, the view says what its curve comes to there and how it eases
+/// on from there, a held key its own value and a straight one the way between. A world that
+/// counts frames at another rate is told them on its own.
 #[test]
 fn a_keyed_number_is_told_on_the_frames_of_its_clips_other_keys() {
     let dir = tempfile::tempdir().unwrap();
@@ -1099,7 +1100,7 @@ fn a_keyed_number_is_told_on_the_frames_of_its_clips_other_keys() {
 sequence s1 rate=30 size=320x180\n  track V1 video\n    \
 clip c1 gen=solid@1 at=10f dur=90f\n      \
 set x={0f:1:hold 60f:3} y={0f:0 30f:0.5 60f:0} opacity={0f:0 60f:1} \
-scale={0f:0:ease-in 60f:4} rotation={0f:0 716184000fl:9}\n";
+z={0f:0:ease-in 60f:4} rotation={0f:0 716184000fl:9}\n";
     let (stdout, stderr, ok) = kerf_direct_reading(
         document,
         &[
@@ -1112,16 +1113,67 @@ scale={0f:0:ease-in 60f:4} rotation={0f:0 716184000fl:9}\n";
     );
     assert!(ok, "stderr={stderr} stdout={stdout}");
     let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    // The sequence's own frames, where no other rate is asked for.
+    assert!(report["view"]["sequences"][0].get("poseFps").is_none());
     assert_eq!(
-        report["view"]["sequences"][0]["tracks"][0]["clips"][0]["between"],
+        report["view"]["sequences"][0]["tracks"][0]["clips"][0]["poseKeys"],
         serde_json::json!({
-            "x": [[30, 1.0]],
-            "opacity": [[30, 0.5]],
-            // An eased key leaves slowly: a quarter of the way at the half. And that is the
-            // frame's own value, though the rotation's key there is written a little past it.
-            "scale": [[30, 1.0]],
-            "rotation": [[60, 9.0]],
+            // A key the number did not have is where its curve was, and a held one holds on.
+            "x": [[0, 1.0, "hold"], [30, 1.0, "hold"], [60, 3.0, "linear"]],
+            "y": [[0, 0.0, "linear"], [30, 0.5, "linear"], [60, 0.0, "linear"]],
+            // A key written a little past a frame is that frame's, and past its last key a
+            // number stays.
+            "rotation": [[0, 0.0, "linear"], [30, 9.0, "linear"], [60, 9.0, "linear"]],
+            // An eased key leaves slowly, a quarter of the way at the half, and its curve is
+            // cut there in two that draw it.
+            "z": [
+                [0, 0.0, "0.3333,0,0.6667,0.3333"],
+                [30, 1.0, "0.3334,0.2222,0.6667,0.5555"],
+                [60, 4.0, "linear"]
+            ],
         })
+    );
+    // Cut more than once, a curve is still told where it was itself: each value is the
+    // written curve's, however many keys the others add to it.
+    let (stdout, stderr, ok) = kerf_direct_reading(
+        &document.replace("opacity={0f:0 60f:1}", "rotate_x={15f:0 45f:1}"),
+        &[
+            "check",
+            "-",
+            "--view",
+            "--dir",
+            dir.path().to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "stderr={stderr} stdout={stdout}");
+    let cut: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let z: Vec<(i64, f64)> = cut["view"]["sequences"][0]["tracks"][0]["clips"][0]["poseKeys"]["z"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| (key[0].as_i64().unwrap(), key[1].as_f64().unwrap()))
+        .collect();
+    assert_eq!(z, [(0, 0.0), (15, 0.25), (30, 1.0), (45, 2.25), (60, 4.0)]);
+    // On the frames of a world at another rate where it asks: 24 to the second for 30.
+    let (stdout, stderr, ok) = kerf_direct_reading(
+        document,
+        &[
+            "check",
+            "-",
+            "--view",
+            "--view-fps",
+            "24",
+            "--dir",
+            dir.path().to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "stderr={stderr} stdout={stdout}");
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let sequence = &report["view"]["sequences"][0];
+    assert_eq!(sequence["poseFps"], 24.0);
+    assert_eq!(
+        sequence["tracks"][0]["clips"][0]["poseKeys"]["y"],
+        serde_json::json!([[0, 0.0, "linear"], [24, 0.5, "linear"], [48, 0.0, "linear"]])
     );
 }
 
@@ -1192,8 +1244,8 @@ set color=#00ff00\n";
         serde_json::json!({"opacity": "{0f:0 706305600fl:1:ease}"})
     );
     assert!(clips[1].get("written").is_none(), "{}", clips[1]);
-    // The opacity has the only keys of its clip, so nothing is between them.
-    assert!(clips[0].get("between").is_none(), "{}", clips[0]);
+    // The opacity places nothing, so the clip has no pose keys.
+    assert!(clips[0].get("poseKeys").is_none(), "{}", clips[0]);
     // And each line's words as the lexer takes them, a `{…}` group saying nothing, for what
     // the view leaves unsaid of a line.
     let lines = view["lines"].as_array().unwrap();

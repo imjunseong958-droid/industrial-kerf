@@ -3611,7 +3611,9 @@ class World:
             raise FileNotFoundError(f"project file not found: {p}")
         text = p.read_text(encoding="utf-8")
         if _is_document(text):
-            parsed = _parse_kerf_doc(text, default_fps=self.fps, target_sequence=sequence, folder=p.parent)
+            parsed = _parse_kerf_doc(
+                text, default_fps=self.fps, target_sequence=sequence, folder=p.parent, frames_fps=self.fps
+            )
         else:
             parsed = self._sets_of_script(text, sequence)
         self._sync_parsed(parsed, base_dir=p.parent, fresh=False)
@@ -4305,28 +4307,20 @@ def _text_num(value: float) -> float:
     return float(_fmt_num(float(value)))
 
 
-class _Keys(dict):
-    """A parameter's keys as `{seconds: value}`, with what the engine says the parameter
-    comes to on the frames where another parameter of its clip has a key and it has none
-    (`between`, by frame): its curve's own value there, which a straight line between two
-    keys that ease or hold is not."""
-
-    between: dict[int, float]
-    rate: float
-
-
 def _kf_at_frame(val: Any, frame: int, fps: float, default: float) -> float:
-    """A parameter's number on `frame`: a key's own number when one sits on that frame, else
-    the value between keys, the engine's where it gave one."""
-    if isinstance(val, dict):
-        for kt, kv in val.items():
-            if max(0, _frame_of(float(kt), fps)) == frame:
+    """A parameter's number on `frame`: its key there. The engine keys every pose number of a
+    clip on each frame one of them has a key, so there is one; a number keyed by other means
+    stays, between two keys, as the earlier one left it."""
+    if isinstance(val, dict) and val:
+        said = None
+        for kt, kv in sorted((float(kt), kv) for kt, kv in val.items()):
+            at = max(0, _frame_of(kt, fps))
+            if at == frame:
                 return _eval_kf_float(kv, 0.0, default)
-        # The engine's frames are the document's: a world at another rate counts its own.
-        between = getattr(val, "between", None)
-        if between and frame in between and abs(val.rate - fps) <= 1e-9 * fps:
-            return between[frame]
-    return _eval_kf_float(val, frame / fps, default)
+            if at < frame or said is None:
+                said = kv
+        return _eval_kf_float(said, 0.0, default)
+    return _eval_kf_float(val, 0.0, default)
 
 
 def _delta_between(target: SE3, base: SE3) -> SE3:
@@ -4435,26 +4429,15 @@ def _collect_kf_times(props: dict[str, Any], keys: Sequence[str]) -> list[float]
 
 
 def _eval_kf_float(val: Any, t: float, default: float = 0.0) -> float:
+    """A parameter's number as its clip starts: its own, or its first key's. `t` is not read:
+    what a keyed number comes to at a time is the engine's to say."""
     if isinstance(val, bool):
         return 1.0 if val else 0.0
     if isinstance(val, (int, float)):
         fv = float(val)
         return fv if math.isfinite(fv) else default
     if isinstance(val, dict) and val:
-        items = sorted((float(kt), kv) for kt, kv in val.items())
-        if len(items) == 1 or t <= items[0][0]:
-            return _eval_kf_float(items[0][1], t, default)
-        if t >= items[-1][0]:
-            return _eval_kf_float(items[-1][1], t, default)
-        for i in range(len(items) - 1):
-            t0, v0 = items[i]
-            t1, v1 = items[i + 1]
-            if t0 <= t <= t1:
-                a = (t - t0) / max(t1 - t0, 1e-9)
-                f0 = _eval_kf_float(v0, t0, default)
-                f1 = _eval_kf_float(v1, t1, default)
-                return f0 + (f1 - f0) * a
-        return _eval_kf_float(items[-1][1], t, default)
+        return _eval_kf_float(min((float(kt), kv) for kt, kv in val.items())[1], t, default)
     try:
         fv = float(val)
         return fv if math.isfinite(fv) else default
@@ -4505,14 +4488,17 @@ def _parse_kerf_doc(
     default_fps: float = 30.0,
     target_sequence: str | None = None,
     folder: str | Path | None = None,
+    frames_fps: float | None = None,
 ) -> dict[str, Any]:
     """What a `project.kerf` document says of a sequence's clips: `rate`, `size`, `clips`
     (each with `gen`, `parent`, `props`, `at_s`, `dur_s`, `track_enabled`) and `clip_order`.
+    `frames_fps` is the rate of the world that reads it, where it has one already: the pose
+    keys of a sequence at another rate are then told on that world's frames.
 
     It is read by the engine ([`_read_document_lenient`]): its own parser is the one that
     knows the grammar, and with no `kerf` that answers there is no reading one.
     """
-    view, refused = _read_document_lenient(doc_text, str(folder) if folder is not None else None)
+    view, refused = _read_document_lenient(doc_text, str(folder) if folder is not None else None, frames_fps)
     if refused is not None:
         # Read all the same, so a world can still be loaded from, or saved over, a document
         # that needs mending. What the engine says of it is passed on: it will not render
@@ -4550,7 +4536,7 @@ def _sets_of_script(
     """
     proc = _kerf_ran(
         _find_kerf_bin(),
-        ["edit", str(base_doc), "--script", "-", "--dry-run", "--view"],
+        ["edit", str(base_doc), "--script", "-", "--dry-run", "--view", "--view-fps", repr(float(default_fps))],
         input_text=script_text,
     )
     said = json.loads(proc.stdout)
@@ -4633,11 +4619,13 @@ def _clips_of_view(
     if chosen is None:
         return {"rate": float(default_fps), "size": None, "duration_s": 0.0, "clips": {}, "clip_order": []}
     rate = _written_rate(chosen, view)
+    pose_rate = float(chosen.get("poseFps") or rate)
     clips: dict[str, dict[str, Any]] = {}
     clip_order: list[str] = []
     for track in chosen.get("tracks", []):
         for clip in track.get("clips", []):
             props: dict[str, Any] = {}
+            pose = clip.get("poseKeys") or {}
             for name, value in (clip.get("props") or {}).items():
                 if not isinstance(value, list):
                     props[name] = value
@@ -4648,12 +4636,13 @@ def _clips_of_view(
                     written = (clip.get("written") or {}).get("handles")
                     if written is not None:
                         props[name] = _KeyedText(written)
+                elif name in pose:
+                    # A pose number, keyed by the engine on every frame its clip's pose has a
+                    # key: the world's own frames where it said so, else the sequence's.
+                    props[name] = {frame / pose_rate: said for frame, said, _easing in pose[name]}
                 else:
                     # Whole frames of the sequence, which is what the world keys on.
-                    keys = _Keys({key["frame"] / rate: key["value"] for key in value})
-                    keys.between = {int(frame): float(said) for frame, said in (clip.get("between") or {}).get(name, [])}
-                    keys.rate = float(rate)
-                    props[name] = keys
+                    props[name] = {key["frame"] / rate: key["value"] for key in value}
             parent = clip.get("parent")
             if parent is not None:
                 props["parent"] = parent
