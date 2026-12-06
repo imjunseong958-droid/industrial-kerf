@@ -9,7 +9,8 @@
 //! itself as before.
 //!
 //! The worker ends when its input does: a script that ends, however it ends, closes it.
-//! Should that happen in the middle of a command, the command is ended as SIGTERM ends it.
+//! A command it is in the middle of then is ended as SIGTERM ends it, and one it has read
+//! and not begun is not run: who asks keeps the input open until the answer is read.
 
 use std::cell::RefCell;
 use std::io::{BufRead, Write};
@@ -53,6 +54,8 @@ macro_rules! say {
 
 /// Whether a command is being answered: its input ending then ends the command.
 static BUSY: AtomicBool = AtomicBool::new(false);
+/// Whether the input has ended: no command is begun after it has.
+static GONE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn run() -> Result<()> {
     let (lines, requests) = mpsc::channel::<String>();
@@ -65,17 +68,28 @@ pub(crate) fn run() -> Result<()> {
                     return;
                 }
             }
-            // The script is gone. Nobody reads the answer to what is being run.
+            // The script is gone. Nobody reads the answer to what is being run. Said before
+            // it is asked whether a command runs, as the loop says a command runs before
+            // it asks this: one of the two sees the other.
+            GONE.store(true, Ordering::SeqCst);
             if BUSY.load(Ordering::SeqCst) {
                 kerf_engine::process::sidecar::end_as_terminated();
             }
         })?;
     let mut out = std::io::stdout().lock();
+    let started_in = std::env::current_dir().ok();
     for line in requests {
         if line.trim().is_empty() {
             continue;
         }
         BUSY.store(true, Ordering::SeqCst);
+        if GONE.load(Ordering::SeqCst) {
+            break;
+        }
+        // A request that names no folder is of the one the worker was started in.
+        if let Some(started_in) = &started_in {
+            let _ = std::env::set_current_dir(started_in);
+        }
         let answered = std::panic::catch_unwind(|| answer(&line));
         BUSY.store(false, Ordering::SeqCst);
         SAID.with(|said| said.borrow_mut().take());

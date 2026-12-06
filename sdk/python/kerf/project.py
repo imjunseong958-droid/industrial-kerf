@@ -211,32 +211,42 @@ class _Worker:
             stderr=subprocess.DEVNULL,
         )
 
-    def ran(self, args: list[str]) -> dict | None:
-        """What the worker answers to `args`, or None where it gave no answer: it is gone."""
+    def asked(self, request: bytes) -> bool:
+        """Whether the worker was written `request`: not one that has ended."""
         try:
-            request = json.dumps({"args": [str(a) for a in args], "cwd": os.getcwd()})
-            self.proc.stdin.write(request.encode("utf-8") + b"\n")
+            self.proc.stdin.write(request)
             self.proc.stdin.flush()
+        except (OSError, ValueError):
+            return False
+        return True
+
+    def answer(self) -> dict | None:
+        """The worker's answer to what it was asked, or None where it ended without one."""
+        try:
             answer = json.loads(self.proc.stdout.readline().decode("utf-8"))
         except (OSError, ValueError):
             return None
         return answer if isinstance(answer, dict) else None
 
     def close(self) -> None:
-        for pipe in (self.proc.stdin, self.proc.stdout):
-            with contextlib.suppress(OSError):
-                pipe.close()
+        self.drop()
         try:
             self.proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait()
 
+    def drop(self) -> None:
+        """Let go of the worker's pipes, which ends it where no other process holds them."""
+        for pipe in (self.proc.stdin, self.proc.stdout):
+            with contextlib.suppress(OSError):
+                pipe.close()
+
 
 class _Workers:
-    """The workers at rest, each of a `kerf` and the surroundings it was started in. A
-    thread takes one for a command and gives it back, so threads run side by side, each
-    with a worker to itself, as the processes they used to start did."""
+    """The workers of this process, each of a `kerf` and the surroundings it was started
+    in. A thread takes one at rest for a command and gives it back, so threads run side by
+    side, each with a worker to itself, as the processes they used to start did."""
 
     # More than this at rest are closed: a burst of threads does not leave a crowd behind.
     KEPT = 4
@@ -248,21 +258,42 @@ class _Workers:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._idle: dict[tuple, list[_Worker]] = {}
+        # Every worker there is, at rest or at work: a process forked from this one lets
+        # go of them all.
+        self._all: set[_Worker] = set()
 
     @staticmethod
-    def _key(kerf: str) -> tuple:
+    def _key(kerf: str) -> tuple | None:
         try:
             stamp = os.stat(kerf).st_mtime_ns
         except OSError:
             stamp = 0
         # A worker has the surroundings it was started in: one started before they changed
         # is not asked.
-        return (kerf, stamp, hash(frozenset(os.environ.items())))
+        try:
+            surroundings = hash(frozenset(os.environ.items()))
+        except (KeyError, RuntimeError):  # another thread is changing them
+            return None
+        return (kerf, stamp, surroundings)
+
+    def _closed(self, worker: _Worker) -> None:
+        with self._lock:
+            self._all.discard(worker)
+        worker.close()
 
     def ran(self, kerf: str, args: list[str]) -> subprocess.CompletedProcess[str] | None:
         """`kerf args` as a worker ran it, or None where the command is to be started by
-        itself: the worker does not run it, or gave no answer."""
+        itself: the worker does not run it, or there is none to ask."""
         key = self._key(kerf)
+        try:
+            # What a worker is written is UTF-8: a folder or a word that is not goes to
+            # a `kerf` of its own, as the system's own bytes.
+            request = json.dumps({"args": [str(a) for a in args], "cwd": os.getcwd()}, ensure_ascii=False)
+            request = request.encode("utf-8") + b"\n"
+        except (UnicodeError, OSError):
+            return None
+        if key is None:
+            return None
         with self._lock:
             stale = [k for k in self._idle if k != key and k[0] == kerf]
             gone = [w for k in stale for w in self._idle.pop(k)]
@@ -274,25 +305,51 @@ class _Workers:
                     gone.append(worker)
                     worker = None
         for old in gone:
-            old.close()
-        if worker is None:
-            try:
-                worker = _Worker(kerf)
-            except OSError:
+            self._closed(old)
+        answer = None
+        long = False
+        try:
+            # A worker that ended while at rest is not one that was asked: another is.
+            for _ in range(2):
+                if worker is None:
+                    try:
+                        worker = _Worker(kerf)
+                    except OSError:
+                        return None
+                    with self._lock:
+                        self._all.add(worker)
+                if worker.asked(request):
+                    break
+                self._closed(worker)
+                worker = None
+            else:
                 return None
-        began = time.monotonic()
-        answer = worker.ran(args)
-        long = time.monotonic() - began > self.LONG_S
-        if answer is None or not ("code" in answer or answer.get("unsupported")):
-            worker.close()
-            return None
-        with self._lock:
-            at_rest = self._idle.setdefault(key, [])
-            keep = not long and len(at_rest) < self.KEPT
-            if keep:
-                at_rest.append(worker)
-        if not keep:
-            worker.close()
+            began = time.monotonic()
+            answer = worker.answer()
+            long = time.monotonic() - began > self.LONG_S
+        finally:
+            # Whatever stopped this (an interrupt among them), no worker is left with an
+            # answer nobody read.
+            usable = answer is not None and ("code" in answer or answer.get("unsupported"))
+            keep = False
+            if worker is not None and usable and not long:
+                with self._lock:
+                    at_rest = self._idle.setdefault(key, [])
+                    keep = len(at_rest) < self.KEPT
+                    if keep:
+                        at_rest.append(worker)
+            if worker is not None and not keep:
+                self._closed(worker)
+        if not usable:
+            # It was asked, and ended in the middle: the command is not run again, for
+            # what it had done by then is done. As a `kerf` that ended so says it.
+            code = worker.proc.returncode
+            return subprocess.CompletedProcess(
+                [kerf, "--errors", "json", *args],
+                code if code else 1,
+                "",
+                f"the kerf worker ended before it answered (code {code})",
+            )
         if answer.get("unsupported"):
             return None
         return subprocess.CompletedProcess(
@@ -304,20 +361,20 @@ class _Workers:
 
     def close(self) -> None:
         with self._lock:
-            workers = [w for at_rest in self._idle.values() for w in at_rest]
+            workers = list(self._all)
             self._idle.clear()
+            self._all.clear()
         for worker in workers:
             worker.close()
 
     def forget(self) -> None:
-        """In a process forked from this one: the workers are its parent's."""
+        """In a process forked from this one: the workers are its parent's, those at work
+        too, and it lets go of their pipes so that each ends when the parent does."""
+        for worker in self._all:
+            worker.drop()
         self._lock = threading.Lock()
-        for at_rest in self._idle.values():
-            for worker in at_rest:
-                for pipe in (worker.proc.stdin, worker.proc.stdout):
-                    with contextlib.suppress(OSError):
-                        pipe.close()
         self._idle = {}
+        self._all = set()
 
 
 _workers = _Workers()

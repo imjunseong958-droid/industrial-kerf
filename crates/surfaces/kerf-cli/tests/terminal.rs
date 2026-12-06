@@ -3163,6 +3163,11 @@ fn kerf_worker_answers_commands_as_they_answer_by_themselves() {
     assert_eq!(again["code"], 0, "{again}");
     assert_eq!(again["stdout"], good["stdout"]);
 
+    // And one that names no folder is from the folder the worker was started in, not from
+    // the last one named.
+    let nowhere = ask(&["scene", "good.json"], None);
+    assert_eq!(nowhere["code"], 1, "{nowhere}");
+
     drop(to_worker);
     assert!(worker.wait().unwrap().success());
 }
