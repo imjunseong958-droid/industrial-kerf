@@ -48,7 +48,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// The version of what `kerf`'s commands take and print for a program to read: their names
 /// and flags, and the JSON they write (`check --view`, `edit`, `inspect`, `bundle`, `world
 /// track`, `world segment`, `world frames`, `world bake`, `world build`, `world cage`,
-/// `world observe`, `world sheet`, `index`, `picture`).
+/// `world observe`, `world sheet`, `index`, `picture`, `scene`).
 ///
 /// It goes up when what is already there changes its meaning: a command or flag renamed or
 /// taken away, a field of that JSON renamed, retyped or taken away. Adding a command, a
@@ -59,7 +59,7 @@ const CLI_CONTRACT: u32 = 1;
 /// What this `kerf` has that the first of its contract did not, each by a name: a program
 /// that relies on one looks for it here, where the contract's version, which additions do
 /// not move, cannot tell it. A name is never taken back within a contract's version.
-const FEATURES: [&str; 9] = [
+const FEATURES: [&str; 10] = [
     // `--errors json`: a failure as one last line of stderr, with its code.
     "errors-json",
     // `--json` on `proposals`, `accept` and `reject`.
@@ -84,6 +84,8 @@ const FEATURES: [&str; 9] = [
     // `kerf world cage <spec>`: a world object's vertices in its `.glb`'s frame, its cage's
     // joints and bind matrices, and the keys its handles move by.
     "world-cage",
+    // `kerf scene <spec>`: a scene's `.glb` and its textures made by the engine.
+    "scene",
 ];
 
 /// What `kerf contract` prints.
@@ -325,6 +327,11 @@ enum Command {
     },
     /// Work on one picture as a JSON spec asks, by its `op`: `mask` (what is not the border's colour), `nearness` (a guess of how near each pixel is), `mold` (a relief mesh of it), `resize` (a picture, depth or mask at another size) or `crop` (what a mask covers, fitted in a square). Pictures are raw bytes in files the spec names; paths are from the spec's folder. No project or daemon needed.
     Picture {
+        /// The JSON spec.
+        spec: PathBuf,
+    },
+    /// Make what a 3D scene script asks for, as a JSON spec says by its `op`: `build` (a `.glb` of its nodes, shapes, meshes, materials, textures, skins and animations, in the order they were added) or `texture` (a PNG of wood, concrete, a checkerboard, stripes, water or a gradient). Arrays are raw numbers in files the spec names; paths are from the spec's folder. No project or daemon needed.
+    Scene {
         /// The JSON spec.
         spec: PathBuf,
     },
@@ -612,6 +619,7 @@ fn run() -> Result<()> {
             return direct::run_index(media, *flash_luma, requested.as_deref());
         }
         Some(Command::Picture { spec }) => return direct::run_picture(spec),
+        Some(Command::Scene { spec }) => return direct::run_scene(spec),
         Some(Command::Qc { project, sequence }) => {
             return direct::run_qc(
                 project.as_deref(),

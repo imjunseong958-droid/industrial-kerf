@@ -814,6 +814,22 @@ pub(crate) fn run_picture(spec: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `kerf scene <spec>`: a 3D scene's `.glb`, or a texture for one, as the spec's `op` asks.
+pub(crate) fn run_scene(spec: &Path) -> Result<()> {
+    let raw =
+        std::fs::read_to_string(spec).map_err(|e| anyhow!("reading {}: {e}", spec.display()))?;
+    let abs = std::path::absolute(spec).unwrap_or_else(|_| spec.to_path_buf());
+    let base = abs
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let parsed: kerf_engine::analysis::scene_glb::SceneRequest = serde_json::from_str(&raw)
+        .map_err(|e| crate::coded("USAGE", format!("parsing the scene spec's JSON: {e}")))?;
+    let said = kerf_engine::analysis::scene_glb::run_scene_request(&parsed, &base)
+        .map_err(|e| anyhow!("{e}"))?;
+    println!("{said}");
+    Ok(())
+}
+
 /// No picture has more frames a second than this: a rate above it is a clock's.
 const MOST_FRAMES_A_SECOND: f64 = 1000.0;
 

@@ -34,6 +34,8 @@ hex.workspace = true
 log.workspace = true
 mimalloc.workspace = true
 rayon.workspace = true
+# Textures a scene script asks for are written as PNG (`kerf scene`).
+png = "0.18"
 regex = "1"
 serde = { workspace = true, features = ["derive"] }
 # Specs carry numbers that are read back to the bit (`kerf world cage`, `world track`).

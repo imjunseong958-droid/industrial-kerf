@@ -26,6 +26,7 @@ pub mod picture;
 pub mod placed;
 pub mod proxy;
 pub mod qc;
+pub mod scene_glb;
 pub mod shows;
 pub mod stands;
 pub mod sync;
