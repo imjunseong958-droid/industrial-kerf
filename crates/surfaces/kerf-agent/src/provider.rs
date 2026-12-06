@@ -17,6 +17,7 @@ mod anthropic;
 mod chat;
 mod responses;
 mod said;
+pub use said::as_said;
 mod transcript;
 
 use transcript::Block;

@@ -3,7 +3,7 @@
 //! Each turn runs the installed, unmodified `claude` CLI headless with this
 //! project's `kerf-mcp` as its only MCP server, passed on the command line,
 //! and with the tools of its own that the chat's permission mode lets it use
-//! ([`native_tools`]):
+//! (`native_tools`):
 //! nothing is written to Claude Code's own configuration, so the server is
 //! there only for the turns Kerf starts. Claude Code signs in through its own
 //! flow and Kerf never sees the account's credentials; the usage counts
@@ -11,8 +11,7 @@
 //! Where no `kerf-mcp` program is found the editor is the server instead,
 //! run again with `--serve-mcp`.
 
-use crate::event::as_said;
-use kerf_agent::{summarize_targets, AgentEvent, ToolResultSummary};
+use kerf_agent::{as_said, summarize_targets, AgentEvent, ToolResultSummary};
 use kerf_engine::process::sidecar::Sidecar;
 use kerf_mcp::permissions::{Mode, MODE_VARIABLE};
 use serde::de::DeserializeOwned;
@@ -25,12 +24,11 @@ use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
-use crate::agent;
-use crate::agent::backend::{Backend, Capabilities, Driver, ProviderRef};
-use crate::agent::program::{result_summary_of, Abort};
-use crate::agent::server::{
+use crate::program::{result_summary_of, Abort};
+use crate::server::{
     self, find_kerf_mcp, McpProgram, CLAUDE_PREFIX as TOOL_PREFIX, NAME as SERVER,
 };
+use crate::{Backend, Capabilities, Driver, ProviderRef};
 
 /// Claude Code's own tools that only read: the project's files and the web. Every mode
 /// has them, as every mode has `look`.
@@ -89,7 +87,8 @@ chat's mode allows: reading the project's files and the web always, writing file
 project once edits are accepted, the shell in Auto; one that is missing is the person's \
 to turn on beside the composer. Keep replies short: say what you changed and where.";
 
-pub(crate) struct ClaudeCodeSession {
+/// A chat on the person's own Claude Code: one conversation, a turn at a time.
+pub struct ClaudeCodeSession {
     claude: PathBuf,
     directory: PathBuf,
     server: McpProgram,
@@ -106,11 +105,7 @@ pub(crate) struct ClaudeCodeSession {
 }
 
 impl ClaudeCodeSession {
-    pub(crate) fn new(
-        directory: &Path,
-        kerfd: &Path,
-        model: Option<String>,
-    ) -> Result<Self, String> {
+    pub fn new(directory: &Path, kerfd: &Path, model: Option<String>) -> Result<Self, String> {
         let claude = find_claude().ok_or(
             "Claude Code isn't installed. Install it (https://code.claude.com), sign in by \
              running `claude` once in a terminal, then try again.",
@@ -303,7 +298,7 @@ impl ClaudeCodeSession {
 
 /// Live stdin handle for steering an active `--input-format stream-json` turn.
 #[derive(Clone, Default)]
-pub(crate) struct Steer(Arc<Mutex<Option<ChildStdin>>>);
+pub struct Steer(Arc<Mutex<Option<ChildStdin>>>);
 
 impl Steer {
     fn attach(&self, stdin: ChildStdin) {
@@ -864,12 +859,12 @@ impl Backend for ClaudeCodeSession {
         }
     }
 
-    fn abort_handle(&self) -> agent::Abort {
-        agent::Abort::Sidecar(Self::abort_handle(self))
+    fn abort_handle(&self) -> crate::Abort {
+        crate::Abort::Sidecar(Self::abort_handle(self))
     }
 
-    fn steer_handle(&self) -> agent::Steer {
-        agent::Steer::Live(Self::steer_handle(self))
+    fn steer_handle(&self) -> crate::Steer {
+        crate::Steer::Live(Self::steer_handle(self))
     }
 
     fn set_permissions(&mut self, mode: Option<Mode>) {

@@ -211,6 +211,24 @@ a tool's own, `USAGE` for a command line that does not read (exit 2), or
 `FAILED`, and `unreachable` is true where kerfd could not be started or
 reached. The Python package reads these and nothing a person is shown.
 
+For a window or a program that holds a project as the editor does:
+`kerf-bridge --dir <project>` (`cargo build -p kerf-bridge`; the folder must
+be there) serves the editor's own commands and events as lines of JSON on
+stdin and stdout. Its first line says what it speaks,
+`{"hello": {"wire": 1, "kerf": "..."}}`, which `kerf-bridge --wire` prints
+alone; then `{"command": {...}}` lines go in (with an `id` of the sender's, if
+it wants what is said of that line named) and `{"seq": n, "event": {...}}`
+lines come out, numbered from 1. A line the bridge does not take is answered
+`{"error": {"code", "message", "line", "id"}}`: `UNREADABLE` for one that is
+no command, `REFUSED` for a command that cannot be taken as it is or that
+there is no room for now (send it again later). A program may send
+`{"hello": {"wire": n}}` itself: one of another version ends the bridge with
+`WIRE_MISMATCH`. A command is answered by the events that follow it and
+nothing else, and the bridge ends at once when its input does, so keep the
+input open until what you waited for has come. `fixtures/protocol/bridge-v1`
+holds every command and event of version 1. Frames are not on this wire:
+`kerf frame` and `kerf render` draw them.
+
 `--mcp` lists the native catalog and any servers configured in
 `~/.kerf/mcp.json` or `<project>/.kerf/mcp.json`. `--mcp-tools` (or
 `KERF_ENABLE_MCP=1`) attaches those inbound stdio servers through `mcp_search`,

@@ -42,12 +42,14 @@ pub fn allowed(from: &str, to: &str) -> bool {
 ///
 /// kerfd and the services come first and know none of the others, so that none of them comes
 /// to need what is built on it. Then what is built on one or two of them, then the MCP server,
-/// which gathers those, and last the editor's bridge and the `kerf` command, which gather
-/// them all: no other crate of `surfaces` is built on those two.
-pub const SURFACES: [&[&str]; 4] = [
+/// which gathers those, then the agent programs that reach Kerf through that server, and
+/// last the editor's bridge and the `kerf` command, which gather them all: no other crate of
+/// `surfaces` is built on those two.
+pub const SURFACES: [&[&str]; 5] = [
     &["kerf-cloud", "kerf-generate", "kerf-runtime", "kerf-skills"],
     &["kerf-agent", "kerf-commands", "kerf-shots"],
     &["kerf-mcp"],
+    &["kerf-backends"],
     &["kerf-bridge", "kerf-cli"],
 ];
 

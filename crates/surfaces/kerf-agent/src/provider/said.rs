@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 /// A field as said, or its default when what was said is not of its type.
-pub(super) fn as_said<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
+pub fn as_said<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
     deserializer: D,
 ) -> Result<T, D::Error> {
     Ok(serde_json::from_value(Value::deserialize(deserializer)?).unwrap_or_default())

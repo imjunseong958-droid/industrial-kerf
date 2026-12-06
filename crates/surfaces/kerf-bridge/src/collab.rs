@@ -11,7 +11,6 @@ use kerf_collab::git::{self, CollabError};
 use kerf_collab::scaffold::{self, GitHubRepository, MEDIA_DIR, PRESETS_DIR};
 use kerf_runtime::{ErrorCode, RuntimeClient, RuntimeError, StateSnapshot};
 use serde_json::Value;
-use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
@@ -136,27 +135,7 @@ fn merge_driver(binary: &Path) -> Option<PathBuf> {
     let program = std::env::var_os("KERF_MERGE_DRIVER")
         .map(PathBuf::from)
         .unwrap_or_else(|| binary.to_owned());
-    program_path(&program, std::env::var_os("PATH").as_deref())
-}
-
-/// Where `program` is, as an absolute path: a bare name is looked up on
-/// `paths` (a `PATH` value), and a relative path is read against the
-/// working directory. `None` when there is no such file.
-pub(crate) fn program_path(program: &Path, paths: Option<&OsStr>) -> Option<PathBuf> {
-    let bare = !program.is_absolute()
-        && program
-            .parent()
-            .is_some_and(|parent| parent.as_os_str().is_empty());
-    let found = if bare {
-        std::env::split_paths(paths?)
-            .map(|folder| folder.join(program))
-            .find(|path| path.is_file())?
-    } else {
-        program.to_owned()
-    };
-    std::path::absolute(found)
-        .ok()
-        .filter(|path| path.is_file())
+    kerf_paths::program_path(&program, std::env::var_os("PATH").as_deref())
 }
 
 /// The collaboration worker's state; see [`run`].

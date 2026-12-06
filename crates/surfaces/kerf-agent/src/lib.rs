@@ -23,6 +23,7 @@ pub mod web;
 
 pub use context::ContextBudget;
 pub use focus::{focused_request, Focus, FocusScope};
+pub use provider::as_said;
 pub use provider::{
     to_openai_messages, to_openai_responses_input, to_openai_responses_tool, to_openai_tool,
     AnthropicProvider, JsonHttpClient, LivePiece, LlmProvider, NormalizedTool, OpenAiProvider,

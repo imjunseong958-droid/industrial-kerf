@@ -116,6 +116,7 @@ mod queue;
 mod recipes;
 mod runtime;
 mod secrets;
+mod serve;
 mod sessions;
 mod standalone;
 mod steps;
@@ -135,11 +136,11 @@ pub use viewer::three_d::{
 mod wake;
 mod workers;
 
-pub use agent::server::SERVE_MCP;
 pub use command::{AgentSettings, ChatProvider, Command, CommandName, UnnamedCommand};
 pub use conversations::Request as ConversationsRequest;
 pub use event::{Event, Snapshot};
 pub use kerf_agent::{Focus, FocusScope, OpenAiApiMode};
+pub use kerf_backends::server::SERVE_MCP;
 pub use kerf_collab::git::Tools as GitTools;
 pub use kerf_collab::scaffold::Created as CreatedProject;
 pub use kerf_collab::scaffold::GitHubRepository;
@@ -153,6 +154,7 @@ pub use paperwork::CaptionsRequest;
 pub use previews::{PreviewEffect, Request as EffectPreviewsRequest};
 pub use queue::ExportRequest;
 pub use recipes::Edit as RecipeEdit;
+pub use serve::{hello, serve, serve_stdio, Ended};
 pub use standalone::{
     about, clip_properties, commands_catalog, commands_run, commands_states, crash_install,
     crash_reports, ffmpeg_bin, forward_termination_signals, fx_catalog_all, keychain_off,

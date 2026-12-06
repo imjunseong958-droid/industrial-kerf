@@ -32,6 +32,12 @@ impl Wake {
         // Never closed: this end holds the bell as well.
         let _ = self.heard.recv().await;
     }
+
+    /// [`Wake::wait`] for a thread that has nothing else to do meanwhile: it sleeps until
+    /// the bell has rung.
+    pub fn wait_blocking(&self) {
+        let _ = self.heard.recv_blocking();
+    }
 }
 
 /// The workers' end of the bridge's event queue: each event put on it rings the

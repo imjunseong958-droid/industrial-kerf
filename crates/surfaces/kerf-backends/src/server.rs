@@ -2,15 +2,15 @@
 //! the program that serves it, and its tools by name. The tools themselves are
 //! `kerf_mcp::harness::TOOL_NAMES`; nothing here or in a backend lists them again.
 
-use crate::collab::program_path;
 use kerf_mcp::harness::TOOL_NAMES;
+use kerf_paths::program_path;
 use std::path::{Path, PathBuf};
 
 /// The name the server goes by in a program's configuration.
 pub(crate) const NAME: &str = "kerf";
 
 /// What Claude Code puts before the name of each of the server's tools.
-pub(crate) const CLAUDE_PREFIX: &str = "mcp__kerf__";
+pub const CLAUDE_PREFIX: &str = "mcp__kerf__";
 
 /// Every way Claude Code's versions name the server's tools for `--allowedTools`: the
 /// server, a wildcard, and each tool by its qualified name, so that none is held back by
@@ -48,7 +48,7 @@ impl McpProgram {
 }
 
 /// The editor's argument that has it serve Kerf's tools as `kerf-mcp` does, without a window:
-/// `kerf-editor --serve-mcp --dir <project>`, which [`serve_mcp`](crate::serve_mcp) answers.
+/// `kerf-editor --serve-mcp --dir <project>`, which `kerf-bridge`'s `serve_mcp` answers.
 pub const SERVE_MCP: &str = "--serve-mcp";
 
 /// `KERF_MCP_BIN`, then `kerf-mcp` beside kerfd, then beside this program, then the editor

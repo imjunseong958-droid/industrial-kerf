@@ -18,6 +18,8 @@ kerf-paths = { path = "../../foundation/kerf-paths" }
 kerf-runtime = { path = "../../surfaces/kerf-runtime" }
 kerf-playback = { path = "../../engine/kerf-playback" }
 kerf-agent = { path = "../../surfaces/kerf-agent" }
+# What an agent behind a chat answers, and the agent CLIs that do.
+kerf-backends = { path = "../../surfaces/kerf-backends" }
 kerf-cloud = { path = "../../surfaces/kerf-cloud" }
 kerf-collab = { path = "../../edit/kerf-collab" }
 kerf-commands = { path = "../../surfaces/kerf-commands" }

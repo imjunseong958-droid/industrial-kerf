@@ -2,7 +2,7 @@
 //! and a preset file hold, and tasks that make, clone, or check projects on
 //! a worker thread while the GUI polls them.
 
-use crate::collab::{git_text, program_path};
+use crate::collab::git_text;
 use crate::event::{PresetMade, PresetSlot};
 use crate::{key, media, presets};
 use kerf_collab::git;
@@ -12,6 +12,7 @@ use kerf_engine::ProbeInfo;
 use kerf_lang::preset::{self, Binding, Preset};
 use kerf_lang::Clock;
 use kerf_model::{AudioInfo, Catalog, Id, Media, Rate, Time};
+use kerf_paths::program_path;
 use kerf_runtime::RuntimeClient;
 use serde::Deserialize;
 use serde_json::Value;
@@ -519,7 +520,7 @@ fn prepare(request: &PresetRequest) -> Result<Prepared, String> {
 
 /// The kerfd for a task: the one it names, else `KERFD_BIN`, else the
 /// `kerfd` beside this program, else one on the `PATH`.
-fn kerfd_binary(named: Option<&Path>) -> Result<PathBuf, String> {
+pub(crate) fn kerfd_binary(named: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(path) = named.filter(|path| !path.as_os_str().is_empty()) {
         return Ok(path.to_owned());
     }

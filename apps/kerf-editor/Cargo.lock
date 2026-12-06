@@ -3706,12 +3706,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "kerf-backends"
+version = "0.1.7"
+dependencies = [
+ "kerf-agent",
+ "kerf-engine",
+ "kerf-mcp",
+ "kerf-paths",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "kerf-bridge"
 version = "0.1.7"
 dependencies = [
  "async-channel 2.5.0",
  "base64 0.23.1",
  "kerf-agent",
+ "kerf-backends",
  "kerf-cloud",
  "kerf-collab",
  "kerf-color",
