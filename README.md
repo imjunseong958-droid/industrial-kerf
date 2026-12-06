@@ -310,6 +310,12 @@ menu has Attach to Its Shot, its shot being the clip of the first video track
 where it starts, and Detach; a line joins a follower to the clip it follows,
 and while a clip is dragged what it would take along moves with it.
 
+`kerf index <media>` prints that index for any file, with no project: one line
+of JSON with its `cuts`, `pauses`, `peaks`, `onsets`, `tempo`, `beats`,
+`kicks` and `snares` in seconds, its `duration` and `rate`, and with
+`--flash-luma <0-255>` the frames that are that bright all over (`flashes`).
+The Python package's `analyze_video_beats_and_cuts` is this command.
+
 When media is imported, `kerfd` indexes it in the background — one FFmpeg
 pass for scene cuts and a loudness envelope, a hundredth of a second at a
 time, from which pauses, loudest moments, onsets, and tempo are found and

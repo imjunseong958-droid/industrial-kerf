@@ -1841,6 +1841,37 @@ def _normal_zeros(value):
 
 
 class WithKerf(WorldCase):
+    def test_a_videos_cuts_flashes_and_beats_are_the_engines_reading(self):
+        """`analyze_video_beats_and_cuts` computes nothing itself: it gives what `kerf index`
+        reads of the file. A clip that cuts to white for three frames at two seconds, under a
+        click every half second, has its cuts on either side of the white, the three white
+        frames as its flashes, and an onset at each click."""
+        self.need_kerf()
+        if shutil.which("ffmpeg") is None:
+            self.skipTest("no `ffmpeg` on the path: a video cannot be written")
+        clip = self.tmp / "clip.mp4"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y"]
+            + ["-f", "lavfi", "-i", "color=c=0x203040:s=320x180:r=30:d=2"]
+            + ["-f", "lavfi", "-i", "color=c=white:s=320x180:r=30:d=0.1"]
+            + ["-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=1.9"]
+            + ["-f", "lavfi", "-i", "sine=f=1000:d=4:sample_rate=48000,volume='if(lt(mod(t,0.5),0.05),1,0)':eval=frame"]
+            + ["-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]", "-map", "[v]", "-map", "3:a"]
+            + ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(clip)],
+            check=True,
+        )
+        read = kerf.analyze_video_beats_and_cuts(clip, flash_luma=228.0)
+        said = json.loads(self.kerf("index", str(clip), "--flash-luma", "228"))
+        for ours, theirs in (("cuts_s", "cuts"), ("flashes_s", "flashes"), ("onsets_s", "onsets"), ("beats_s", "beats")):
+            self.assertEqual(read[ours], [round(t, 3) for t in said[theirs]], ours)
+        self.assertEqual(read["cuts_s"], [2.0, 2.1])
+        self.assertEqual(read["flashes_s"], [2.0, 2.033, 2.067])
+        self.assertEqual(len(read["onsets_s"]), 8)
+        for click, onset in zip([0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5], read["onsets_s"]):
+            self.assertAlmostEqual(onset, click, delta=0.03)
+        self.assertEqual((read["duration_s"], read["fps"], read["frames"]), (4.0, 30.0, 120))
+        self.assertGreater(read["bpm"], 0.0)
+
     def test_the_engine_reads_a_title_of_any_characters(self):
         """The document of such titles is one the engine takes, which ends a line at a newline
         alone, a carriage return among them: the SDK writes that as `\\r`, an escape the engine

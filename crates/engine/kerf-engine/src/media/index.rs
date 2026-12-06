@@ -257,6 +257,23 @@ pub fn small_grey_frames(
     frames_with(resolve_ffmpeg_bin(), src, rate, size, ("gray", 1), each)
 }
 
+/// The size the picture is read at to find its bright frames: the mean of a frame is what
+/// is asked, and it is the same at any size.
+const BRIGHT_SIZE: (u32, u32) = (64, 36);
+
+/// When the picture of `src` is bright all over: the seconds of each frame, read at `rate`
+/// a second, whose mean grey is `luma` (of 255) or more. A white flash, a fade to white.
+pub fn bright_frames(src: &Path, rate: u32, luma: f64) -> Result<Vec<f64>> {
+    let mut bright = Vec::new();
+    small_grey_frames(src, rate.max(1), BRIGHT_SIZE, |at, grey| {
+        let sum: u64 = grey.iter().map(|level| u64::from(*level)).sum();
+        if sum as f64 / grey.len() as f64 >= luma {
+            bright.push(at);
+        }
+    })?;
+    Ok(bright)
+}
+
 /// As [`small_grey_frames`], in color: four bytes a pixel, red, green, blue, and alpha.
 pub fn small_color_frames(
     src: &Path,

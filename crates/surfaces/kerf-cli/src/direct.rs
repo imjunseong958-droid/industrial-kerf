@@ -736,6 +736,55 @@ pub(crate) fn run_loudness(
     Ok(())
 }
 
+/// `kerf index <media>`: what the engine reads of a media file by itself, as one line of JSON.
+/// What it makes is kept in the project's cache (`--dir`), or in Kerf's own with no project.
+pub(crate) fn run_index(
+    media: &Path,
+    flash_luma: Option<f64>,
+    requested_dir: Option<&Path>,
+) -> Result<()> {
+    if !media.is_file() {
+        return Err(crate::coded(
+            "MEDIA_NOT_FOUND",
+            format!("{} is no file", media.display()),
+        ));
+    }
+    if flash_luma.is_some_and(|luma| !(0.0..=255.0).contains(&luma)) {
+        return Err(crate::coded("USAGE", "--flash-luma is from 0 to 255"));
+    }
+    let kept = match requested_dir {
+        Some(directory) => directory.to_owned(),
+        None => kerf_paths::cache_dir().unwrap_or_else(std::env::temp_dir),
+    };
+    let cache = kerf_engine::media::derivatives::DerivativeCache::new(kept);
+    let probe = kerf_engine::info(&media.to_string_lossy())?;
+    let index = kerf_engine::media_index(media, &cache, &CancellationToken::new())?;
+    let mut said = serde_json::to_value(&index)?;
+    // Every list is there to read, an empty one included.
+    for list in ["beats", "kicks", "snares"] {
+        if said.get(list).is_none() {
+            said[list] = serde_json::json!([]);
+        }
+    }
+    said["media"] = serde_json::json!(kerf_paths::canonicalize(media)?);
+    said["duration"] = serde_json::json!(probe.duration);
+    said["rate"] = serde_json::json!(probe.fps);
+    if let Some(luma) = flash_luma {
+        said["flashes"] = match probe
+            .fps
+            .filter(|rate| probe.width.is_some() && *rate > 0.0)
+        {
+            Some(rate) => {
+                let rate = rate.round().max(1.0) as u32;
+                serde_json::json!(kerf_engine::bright_frames(media, rate, luma)?)
+            }
+            None => serde_json::json!([]),
+        };
+    }
+    println!("{}", serde_json::to_string(&said)?);
+    Ok(())
+}
+
 pub(crate) fn run_qc(
     project: Option<&Path>,
     sequence: Option<&str>,
