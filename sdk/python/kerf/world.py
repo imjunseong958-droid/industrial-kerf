@@ -108,7 +108,7 @@ from .project import (
     _scan_kerf_ids,
     _split_kerf_tokens,
 )
-from .vision import _load_rgb, _resample_f32_bilinear, euclidean_distance_transform
+from .vision import _load_rgb, _resample_f32_bilinear
 
 
 def _fmt_compact_float(v: float, decimals: int = 5) -> str:
@@ -2139,9 +2139,11 @@ class World:
         ref_frame: int = 0,
         default_depth: float = KERF_REST_DIST,
         fg_relief: float = 0.06,
-        use_rust_baker: bool = True,
     ) -> World:
         """Build a Sovereign 4D World from observed video frames, depths, cameras, and optional layer masks.
+
+        The meshes, each layer's track and the atlases are made by the engine (`kerf world
+        build`), so a `kerf` must be found: `EngineUnavailable` or `FileNotFoundError` otherwise.
 
         Args:
             frames: Sequence of `M` RGB frames (`(H, W, 3)` uint8, PIL Images, or paths).
@@ -2151,8 +2153,8 @@ class World:
             masks: Optional foreground object masks:
                 - Either a single layer's masks `[mask_frame_0, ..., mask_frame_{M-1}]` (each `(H, W)` bool/u8),
                 - Or multiple layers `[[layer0_f0, ...], [layer1_f0, ...]]`.
-                Foreground footprints are automatically excluded from the background shell's depth
-                field (harmonically inpainted) AND its multi-frame UV atlas (`valid_mask = ~union_fg`),
+                Foreground footprints are excluded from the background shell's depth field (filled
+                from what is around them) and, grown by two pixels, from its multi-frame UV atlas,
                 producing a clean disoccluded background shell + independently controllable skinned
                 foreground 3D objects!
             layer_tracks: Optional per-foreground-layer world SE(3) poses per frame `[T_0, ..., T_{M-1}]`
@@ -2202,22 +2204,19 @@ class World:
                 ]
 
         # Normalize depth maps (forward depth `ahead > 0` in Kerf frame heights).
-        depth_list: list[np.ndarray] = []
-        if depths is None:
-            for _ in range(m_frames):
-                depth_list.append(np.full((h_img, w_img), float(default_depth), dtype=np.float32))
-        else:
+        # What is not a depth in them (not finite, or not ahead) the engine makes the middle one.
+        depth_list: list[np.ndarray] | None = None
+        if depths is not None:
             if len(depths) != m_frames:
                 raise ValueError(f"depths length {len(depths)} != frames length {m_frames}")
+            depth_list = []
             for d in depths:
                 arr = np.asarray(d, dtype=np.float32)
                 if arr.ndim == 3:
                     arr = arr[..., 0]
                 if arr.shape != (h_img, w_img):
                     arr = _resample_f32_bilinear(arr, h_img, w_img)
-                finite = np.isfinite(arr) & (arr > 1e-3)
-                fill_v = float(np.median(arr[finite])) if np.any(finite) else float(default_depth)
-                depth_list.append(np.where(finite, arr, fill_v).astype(np.float32))
+                depth_list.append(arr)
 
         # Normalize foreground masks into `list[list[np.ndarray]]` of shape `(n_layers, m_frames, H, W)`.
         fg_layers: list[list[np.ndarray]] = []
@@ -2262,178 +2261,31 @@ class World:
         assets_dir = world.out_dir / "assets"
         assets_dir.mkdir(parents=True, exist_ok=True)
 
-        # Build union foreground mask per frame so the background shell gets a clean uncontaminated plate!
-        union_fg_masks: list[np.ndarray] = []
-        for fi in range(m_frames):
-            u_m = np.zeros((h_img, w_img), dtype=bool)
-            for layer in fg_layers:
-                u_m |= layer[fi]
-            union_fg_masks.append(u_m)
-
-        # ------------------------------------------------------------------
-        # 1. Prepare Static Background Shell & Foreground Dynamic Layer Meshes
-        # ------------------------------------------------------------------
-        bg_depth_ref = depth_list[ref_idx].copy()
-        if np.any(union_fg_masks[ref_idx]):
-            # Smoothly fill background depth behind foreground masks so moving foreground objects
-            # reveals a clean geometric background surface without stretched depth cliffs.
-            bg_depth_ref = _inpaint_depth_harmonic(bg_depth_ref, ~union_fg_masks[ref_idx])
-
-        bg_uv_bounds = _compute_union_frustum_bounds(
-            cam_keys, depth_list, ref_idx, aspect
-        )
-        bg_pos_w, bg_uvs, bg_tris = _build_depth_sheet_mesh(
-            bg_depth_ref,
-            cam_keys[ref_idx],
-            aspect,
-            grid_w=bg_grid[0],
-            grid_h=bg_grid[1],
-            mask=None,
-            uv_bounds=bg_uv_bounds,
-        )
-        bg_valid_masks = [
-            _erode_mask_u8(~union_fg_masks[fi], radius=2) if np.any(union_fg_masks[fi]) else None
-            for fi in range(m_frames)
-        ]
-
-        bake_jobs: list[dict[str, Any]] = [
-            {
-                "id": "bg_shell",
-                "positions_world": bg_pos_w,
-                "uvs": bg_uvs,
-                "triangles": bg_tris,
-                "valid_masks": bg_valid_masks,
-                "object_poses": None,
-                "k_handles": 0,
-                "estimate_lighting": True,
-            }
-        ]
-        # With no depth measured, the background and what moves in front of it would lie on one
-        # plane, and the layer's back, `fg_relief` deep, behind the background that it hides.
-        # A layer is in front of what it covers: it is brought toward each frame's camera along
-        # that camera's own rays, which leaves every pixel of it where the frame has it.
-        if depths is None:
-            # By the usual share, or by as much as clears the layer's own back if that is more.
-            fg_depth_list = [
-                depth
-                * np.float32(
-                    min(_NEARER_THAN_BEHIND, max(0.5, 1.0 - 1.5 * float(fg_relief) / max(float(np.mean(depth)), 1e-6)))
-                )
-                for depth in depth_list
-            ]
-        else:
-            fg_depth_list = depth_list
-        fg_prepared: list[dict[str, Any]] = []
+        # The background's shell, each layer's body and track, and every atlas are the
+        # engine's: `kerf world build`.
+        layers: list[dict[str, Any]] = []
         for li, layer_masks in enumerate(fg_layers):
             lid = _validate_object_id(
                 layer_ids[li] if (layer_ids and li < len(layer_ids)) else f"fg_{li}"
             )
-            # The layer's shape is taken from the frame that shows the most of it: all of it
-            # inside the frame if any frame has it so, and the reference frame among equals.
-            l_ref = _fullest_frame(layer_masks, ref_idx)
-            if l_ref < 0:
-                continue
-            # A layer the caller gave poses for is where those poses put it.
-            placed = bool(layer_tracks and lid in layer_tracks)
-            layer_depths = depth_list if placed else fg_depth_list
-
-            fg_pos_w, fg_uvs, fg_tris = _build_depth_sheet_mesh(
-                layer_depths[l_ref],
-                cam_keys[l_ref],
-                aspect,
-                grid_w=fg_grid[0],
-                grid_h=fg_grid[1],
-                mask=layer_masks[l_ref],
-                solid_back=True,
-                back_thickness=fg_relief,
-            )
-            if len(fg_tris) == 0:
-                continue
-
-            # Determine per-frame rigid object trajectory (relative to reference frame mesh).
-            ref_mid = 0.5 * (fg_pos_w.min(axis=0) + fg_pos_w.max(axis=0))
+            poses = None
             if layer_tracks and lid in layer_tracks:
-                abs_poses = list(layer_tracks[lid])
-                if len(abs_poses) != m_frames:
-                    raise ValueError(f"layer_tracks[{lid!r}] length {len(abs_poses)} != {m_frames}")
-                ref_pose = abs_poses[l_ref]
-                ref_inv = ref_pose.inverse()
-                rel_poses = [p @ ref_inv for p in abs_poses]
-                base_track = [
-                    (cam_keys[fi].t, SE3(R=rel_poses[fi].R, t=rel_poses[fi].transform_point(ref_mid)))
-                    for fi in range(m_frames)
-                ]
-            else:
-                # Estimate rigid translation track from masked 3D centroid in each frame!
-                rel_poses = []
-                base_track = []
-                ref_c = _masked_3d_centroid(layer_depths[l_ref], layer_masks[l_ref], cam_keys[l_ref], aspect)
-                if ref_c is None:
-                    ref_c = (float(ref_mid[0]), float(ref_mid[1]), float(ref_mid[2]))
-                centroids = [
-                    _masked_3d_centroid(layer_depths[fi], layer_masks[fi], cam_keys[fi], aspect)
-                    for fi in range(m_frames)
-                ]
-                centroids = _whole_centroids(centroids, layer_masks, [key.t for key in cam_keys])
-                for fi in range(m_frames):
-                    c_fi = centroids[fi]
-                    if c_fi is None:
-                        rel_t = (0.0, 0.0, 0.0)
-                    else:
-                        rel_t = (c_fi[0] - ref_c[0], c_fi[1] - ref_c[1], c_fi[2] - ref_c[2])
-                    rel_pose = SE3.from_translation(*rel_t)
-                    rel_poses.append(rel_pose)
-                    base_track.append(
-                        (
-                            cam_keys[fi].t,
-                            SE3.from_translation(
-                                float(ref_mid[0]) + rel_t[0],
-                                float(ref_mid[1]) + rel_t[1],
-                                float(ref_mid[2]) + rel_t[2],
-                            ),
-                        )
-                    )
-
-            # Collapse constant base tracks to a single keyframe for cleaner `.kerf` output.
-            if len(base_track) > 1 and all(
-                (base_track[0][1].inverse() @ p).is_identity(tol=1e-5) for _, p in base_track[1:]
-            ):
-                base_track = [base_track[0]]
-
-            fg_valid_masks = [
-                (layer_masks[fi].astype(np.uint8) * 255) for fi in range(m_frames)
-            ]
-            bake_jobs.append(
-                {
-                    "id": lid,
-                    "positions_world": fg_pos_w,
-                    "uvs": fg_uvs,
-                    "triangles": fg_tris,
-                    "valid_masks": fg_valid_masks,
-                    "object_poses": rel_poses,
-                    "k_handles": max(0, int(k_handles)),
-                    "estimate_lighting": False,
-                }
-            )
-            fg_prepared.append(
-                {
-                    "id": lid,
-                    "positions_world": fg_pos_w,
-                    "uvs": fg_uvs,
-                    "triangles": fg_tris,
-                    "base_track": base_track,
-                }
-            )
-
-        # ------------------------------------------------------------------
-        # 2. Single-Process Multi-Object Batch Bake (writes shared obs_i.rgb once!)
-        # ------------------------------------------------------------------
-        bake_results = _bake_batch_mesh_atlas_and_cage(
+                poses = list(layer_tracks[lid])
+                if len(poses) != m_frames:
+                    raise ValueError(f"layer_tracks[{lid!r}] length {len(poses)} != {m_frames}")
+            layers.append({"id": lid, "masks": layer_masks, "poses": poses})
+        built = _build_in_engine(
             rgb_frames=rgb_list,
             camera_keys=cam_keys,
-            object_jobs=bake_jobs,
+            depths=depth_list,
+            layers=layers,
+            ref_frame=ref_idx,
+            default_depth=float(default_depth),
+            fg_relief=float(fg_relief),
+            bg_grid=bg_grid,
+            fg_grid=fg_grid,
             atlas_size=atlas_size,
-            use_rust=use_rust_baker,
+            k_handles=max(0, int(k_handles)),
         )
 
         def _build_atlas_stats_and_spec(res: dict[str, Any]) -> tuple[dict[str, Any], bytes | None]:
@@ -2458,51 +2310,31 @@ class World:
                     spec_png = _encode_png_rgb(spec_rgb)
             return stats, spec_png
 
-        bg_bake = bake_results[0]
-        world.sh_probe = bg_bake.get("light_probe")
-        bg_stats, bg_spec_png = _build_atlas_stats_and_spec(bg_bake)
-        bg_obj = WorldObject(
-            id="bg_shell",
-            kind="video_shell",
-            mid_world=tuple(bg_bake["mid_world"]),  # type: ignore[arg-type]
-            tall_world=float(bg_bake["tall_world"]),
-            bbox_min=tuple(bg_bake["bbox_min"]),  # type: ignore[arg-type]
-            bbox_max=tuple(bg_bake["bbox_max"]),  # type: ignore[arg-type]
-            material_mode="unlit_footage",
-            _mesh_positions_world=bg_pos_w,
-            _mesh_uvs=bg_uvs,
-            _mesh_triangles=bg_tris,
-            _atlas_png=_encode_png_rgb(bg_bake["atlas_rgb"]),
-            _specular_png=bg_spec_png,
-            _atlas_stats=bg_stats,
-        )
-        bg_obj.ensure_glb(assets_dir, world.duration_s)
-        world._register_obj(bg_obj)
-
-        for prep, fg_bake in zip(fg_prepared, bake_results[1:]):
-            handles = [CageHandleInfo.from_dict(h) for h in (fg_bake.get("handles") or [])]
-            fg_stats, fg_spec_png = _build_atlas_stats_and_spec(fg_bake)
-            fg_obj = WorldObject(
-                id=prep["id"],
-                kind="video_layer",
-                mid_world=tuple(fg_bake["mid_world"]),  # type: ignore[arg-type]
-                tall_world=float(fg_bake["tall_world"]),
-                bbox_min=tuple(fg_bake["bbox_min"]),  # type: ignore[arg-type]
-                bbox_max=tuple(fg_bake["bbox_max"]),  # type: ignore[arg-type]
+        world.sh_probe = built[0].get("light_probe")
+        for at, made in enumerate(built):
+            stats, spec_png = _build_atlas_stats_and_spec(made)
+            layer = at > 0
+            obj = WorldObject(
+                id=str(made["id"]),
+                kind="video_layer" if layer else "video_shell",
+                mid_world=tuple(made["mid_world"]),  # type: ignore[arg-type]
+                tall_world=float(made["tall_world"]),
+                bbox_min=tuple(made["bbox_min"]),  # type: ignore[arg-type]
+                bbox_max=tuple(made["bbox_max"]),  # type: ignore[arg-type]
                 material_mode="unlit_footage",
-                handles=handles,
-                base_track=prep["base_track"],
-                _mesh_positions_world=prep["positions_world"],
-                _mesh_uvs=prep["uvs"],
-                _mesh_triangles=prep["triangles"],
-                _atlas_png=_encode_png_rgb(fg_bake["atlas_rgb"]),
-                _specular_png=fg_spec_png,
-                _cage_joints=fg_bake.get("cage_joints"),
-                _cage_weights=fg_bake.get("cage_weights"),
-                _atlas_stats=fg_stats,
+                handles=[CageHandleInfo.from_dict(h) for h in (made.get("handles") or [])] if layer else [],
+                base_track=made["track"] if layer else [],
+                _mesh_positions_world=made["positions_world"],
+                _mesh_uvs=made["uvs"],
+                _mesh_triangles=made["triangles"],
+                _atlas_png=_encode_png_rgb(made["atlas_rgb"]),
+                _specular_png=spec_png,
+                _cage_joints=made.get("cage_joints") if layer else None,
+                _cage_weights=made.get("cage_weights") if layer else None,
+                _atlas_stats=stats,
             )
-            fg_obj.ensure_glb(assets_dir, world.duration_s)
-            world._register_obj(fg_obj)
+            obj.ensure_glb(assets_dir, world.duration_s)
+            world._register_obj(obj)
 
         return world
 
@@ -2535,7 +2367,7 @@ class World:
         moving-camera videos do not shatter into full-frame motion noise.
         When `auto_segment_motion=True`, what moves apart from the background is found as motion
         layers by `kerf world segment` (`segment_video`), which holds under a moving camera, and
-        where `kerf` cannot be run or the frames number fewer than 3 or more than 24, by how far
+        where the frames number fewer than 3 or more than 24, by how far
         each pixel is from the median of the frames. Under a camera that was solved as
         travelling, a still thing that slides past what is behind it is no mover: only what no
         depth accounts for is cut out. What moves along the camera's own line of travel cannot
@@ -2556,6 +2388,8 @@ class World:
         vp = Path(video_path).resolve()
         if not vp.is_file():
             raise FileNotFoundError(f"video not found: {vp}")
+        # The world is the engine's to build: with none to run, that is said before any work.
+        kerf_bin = _find_kerf_bin()
         probe = subprocess.run(
             [
                 "ffprobe", "-v", "error", "-select_streams", "v:0",
@@ -2667,8 +2501,8 @@ class World:
             raise ValueError(f"ffmpeg extracted zero video frames from `{vp}`")
 
         # Optional moving-camera tracking: prefer Rust's zero-model GRIC SO(3)/SE(3) multi-shot
-        # tracker (`kerf world track`), falling back cleanly to FFT phase correlation if `kerf` is
-        # unavailable or fails. All frame warps use border-replicated clamping (zero circular roll).
+        # tracker (`kerf world track`), falling back to FFT phase correlation if the tracker
+        # fails. All frame warps use border-replicated clamping (zero circular roll).
         camera_keys: list[CameraKey] | None = None
         aligned_frames = frames
         in_fov_masks: list[np.ndarray] | None = None
@@ -2679,42 +2513,31 @@ class World:
 
             rust_keys: list[CameraKey] | None = None
             engine_said = ""
-            kerf_bin: str | None = None
             try:
-                kerf_bin = _find_kerf_bin()
-            except FileNotFoundError:
-                kerf_bin = None
-            except EngineUnavailable as silent:
-                kerf_bin = None
-                engine_said = str(silent)
-            if kerf_bin is not None:
-                try:
-                    proc = _kerf_ran(
-                        kerf_bin,
-                        [
-                            "world",
-                            "track",
-                            str(vp),
-                            "--max-frames",
-                            str(max(3, min(240, n_f))),
-                            *(["--fov", _fmt_num(float(fov))] if fov is not None else []),
-                        ],
+                proc = _kerf_ran(
+                    kerf_bin,
+                    [
+                        "world",
+                        "track",
+                        str(vp),
+                        "--max-frames",
+                        str(max(3, min(240, n_f))),
+                        *(["--fov", _fmt_num(float(fov))] if fov is not None else []),
+                    ],
+                )
+                if proc.stdout.strip():
+                    track_report = json.loads(proc.stdout)
+                    rust_keys = _sample_track_report_at_times(
+                        track_report, sample_times, aspect=aspect_v
                     )
-                    if proc.stdout.strip():
-                        track_report = json.loads(proc.stdout)
-                        rust_keys = _sample_track_report_at_times(
-                            track_report, sample_times, aspect=aspect_v
-                        )
-                    else:
-                        engine_said = "it printed nothing"
-                except KerfError as failed:
-                    rust_keys = None
-                    engine_said = failed.message
-                except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError) as failed:
-                    rust_keys = None
-                    engine_said = str(failed)
-            else:
-                engine_said = engine_said or "no `kerf` binary was found"
+                else:
+                    engine_said = "it printed nothing"
+            except KerfError as failed:
+                rust_keys = None
+                engine_said = failed.message
+            except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError) as failed:
+                rust_keys = None
+                engine_said = str(failed)
 
             if rust_keys is not None and len(rust_keys) == n_f:
                 camera_keys = rust_keys
@@ -5468,11 +5291,6 @@ def segment_video(
     )
 
 
-_NEARER_THAN_BEHIND = 0.93
-"""How much nearer its camera a layer is put than what it covers, where nothing measures the
-gap: far enough that its back, 0.06 frame heights deep by default at the resting distance of
-1.37, clears what is behind it."""
-
 _MOST_COMPARED = 7
 """How many other frames a frame is compared with for its depth."""
 
@@ -5574,51 +5392,6 @@ def _swept_depths(
             )
         )
     return out
-
-
-def _runs_off(mask: Any) -> bool:
-    """Whether a mask reaches the edge of its frame, so that the frame may show only part of it."""
-    return bool(mask[0].any() or mask[-1].any() or mask[:, 0].any() or mask[:, -1].any())
-
-
-def _whole_centroids(centroids: Sequence[Any], masks: Sequence[Any], times: Sequence[float]) -> list[Any]:
-    """A layer's centre in each frame, with the frames that cut it off at the frame's edge put
-    right. The middle of the part still in the frame is not the middle of the thing, so where
-    two frames or more show all of it, its centre in a frame that does not is carried on in a
-    straight line from the two such frames nearest in time."""
-    whole = [
-        index for index, (centre, mask) in enumerate(zip(centroids, masks))
-        if centre is not None and not _runs_off(mask)
-    ]
-    if len(whole) < 2:
-        return list(centroids)
-    # Cut off, not merely touching the edge: it shows a good deal less than the whole frames do.
-    usual = float(np.median([np.count_nonzero(masks[index]) for index in whole]))
-    out = list(centroids)
-    for index, centre in enumerate(centroids):
-        if index in whole or centre is None or np.count_nonzero(masks[index]) > 0.85 * usual:
-            continue
-        a, b = sorted(whole, key=lambda other: abs(times[other] - times[index]))[:2]
-        span = times[b] - times[a]
-        if abs(span) < 1e-9:
-            continue
-        along = (times[index] - times[a]) / span
-        out[index] = tuple(centroids[a][k] + along * (centroids[b][k] - centroids[a][k]) for k in range(3))
-    return out
-
-
-def _fullest_frame(masks: Sequence[Any], preferred: int) -> int:
-    """The frame whose mask shows the most of a layer: one that does not run off the frame's
-    edge before one that does, then the largest, then `preferred`. -1 when no frame shows any."""
-    best, best_key = -1, None
-    for index, mask in enumerate(masks):
-        area = int(np.count_nonzero(mask))
-        if area == 0:
-            continue
-        key = (not _runs_off(mask), area, index == preferred)
-        if best_key is None or key > best_key:
-            best, best_key = index, key
-    return best
 
 
 def _even_frames(in_video: int, count: int) -> list[int]:
@@ -5845,45 +5618,8 @@ def _warp_mask_to_cam(
     return mask_ref[iy, ix] & in_fov
 
 
-def _fit_inverse_depth_plane(inv_depth: np.ndarray, valid: np.ndarray) -> tuple[float, float]:
-    """Fit `inv_depth(u, v) = a*u + b*v + c` in pixel-center UV via border-weighted centered OLS."""
-    h, w = inv_depth.shape
-    if h < 1 or w < 1 or int(np.count_nonzero(valid)) < 3:
-        return (0.0, 0.0)
-    step_y = max(1, h // 48)
-    step_x = max(1, w // 48)
-    sample_mask = np.zeros((h, w), dtype=bool)
-    sample_mask[::step_y, ::step_x] = True
-    # Always include the outer border ring (slightly higher weight) so wings stay anchored on edges.
-    border_mask = np.zeros((h, w), dtype=bool)
-    bx = max(1, w // 16)
-    by = max(1, h // 16)
-    border_mask[:by, ::max(1, step_x // 2)] = True
-    border_mask[max(0, h - by) :, ::max(1, step_x // 2)] = True
-    border_mask[::max(1, step_y // 2), :bx] = True
-    border_mask[::max(1, step_y // 2), max(0, w - bx) :] = True
-    sel = (sample_mask | border_mask) & valid
-    ys, xs = np.nonzero(sel)
-    if len(xs) < 3:
-        ys, xs = np.nonzero(valid)
-        if len(xs) < 3:
-            return (0.0, 0.0)
-    du = (xs.astype(np.float64) + 0.5) / w - 0.5
-    dv = (ys.astype(np.float64) + 0.5) / h - 0.5
-    vals = inv_depth[ys, xs].astype(np.float64)
-    sw = np.where(border_mask[ys, xs], math.sqrt(2.0), 1.0)
-    A = np.stack([du * sw, dv * sw, sw], axis=1)
-    b_vec = vals * sw
-    coef, _, _, _ = np.linalg.lstsq(A, b_vec, rcond=1e-12)
-    a_val = float(coef[0]) if w >= 2 else 0.0
-    b_val = float(coef[1]) if h >= 2 else 0.0
-    if not (math.isfinite(a_val) and math.isfinite(b_val)):
-        return (0.0, 0.0)
-    return (a_val, b_val)
-
-
 # ---------------------------------------------------------------------------
-# Geometry & Baking Internals (Rust `kerf world bake` accelerator + NumPy fallback)
+# What the engine makes: filled depths (`kerf world fill-depth`) and built worlds (`kerf world build`)
 # ---------------------------------------------------------------------------
 
 
@@ -5906,511 +5642,38 @@ def _coerce_mask(mask: Any, h: int, w: int) -> np.ndarray:
     return m.astype(bool)
 
 
-def _erode_mask_u8(valid: np.ndarray, radius: int = 1) -> np.ndarray:
-    """Erode a boolean validity mask by `radius` pixels (prevents foreground fringe bleed onto bg)."""
-    cur = valid.astype(bool)
-    for _ in range(max(0, radius)):
-        p = np.pad(cur, 1, mode="edge")
-        cur = (
-            p[:-2, :-2] & p[:-2, 1:-1] & p[:-2, 2:]
-            & p[1:-1, :-2] & p[1:-1, 1:-1] & p[1:-1, 2:]
-            & p[2:, :-2] & p[2:, 1:-1] & p[2:, 2:]
-        )
-    return (cur.astype(np.uint8) * 255)
-
-
-_INPAINT_CELLS = 2400
-"""Most cells in the coarse grid `_inpaint_depth_harmonic` solves its trend on."""
-
-_INPAINT_SMOOTHING = 30.0
-"""How strongly that trend is held smooth against following each cell's mean."""
-
-
-def _difference_gram(n: int, order: int) -> np.ndarray:
-    """`DᵀD` for the `order`-th difference `D` of `n` samples in a row; zero when `n <= order`."""
-    d = np.eye(n)
-    for _ in range(order):
-        d = d[1:] - d[:-1]
-    return d.T @ d
-
-
-def _smoothing_spline(mean: np.ndarray, weight: np.ndarray, order: int) -> np.ndarray:
-    """The grid `u` that minimises `Σ weight·(u − mean)² + λ·|Dᵏu|²`, `k = order`: a thin-plate
-    smoothing spline of that order with nothing imposed at the grid's edge. `|Dᵏu|²` sums the
-    squares of every `k`-th difference that fits in the grid, the mixed ones with their binomial
-    weights, so a polynomial below degree `k` costs nothing and is what the grid follows where
-    `weight` is zero: flat for `k = 1`, a plane for `k = 2`, a quadric for `k = 3`.
-
-    The system is banded by grid row, so it is solved a row at a time (block `LDLᵀ`) in a few
-    milliseconds where a dense solve of the same unknowns takes hundreds."""
-    rows, cols = weight.shape
-    if cols > rows:
-        return _smoothing_spline(mean.T, weight.T, order).T
-    along = [_difference_gram(cols, k) for k in range(order + 1)]
-    down = [_difference_gram(rows, k) for k in range(order + 1)]
-    # band[i][a] couples row i + a to row i.
-    band = []
-    for i in range(rows):
-        row = [
-            _INPAINT_SMOOTHING
-            * sum(math.comb(order, k) * down[k][i + a, i] * along[order - k] for k in range(order + 1))
-            for a in range(min(order, rows - 1 - i) + 1)
-        ]
-        row[0] = row[0] + np.diag(weight[i] + 1e-12)
-        band.append(row)
-    z = [weight[i] * mean[i] for i in range(rows)]
-    back = []
-    for i in range(rows):
-        below = band[i][1:]
-        # Only the lower half of the system is kept, so the pivot's two halves must agree: left
-        # to drift apart by rounding, the difference doubles with every row.
-        pivot = 0.5 * (band[i][0] + band[i][0].T)
-        solved = np.linalg.solve(pivot, np.column_stack([b.T for b in below] + [z[i]]))
-        z[i] = solved[:, -1]
-        steps = [solved[:, a * cols : (a + 1) * cols] for a in range(len(below))]
-        back.append(steps)
-        for a, step in enumerate(steps, start=1):
-            z[i + a] = z[i + a] - below[a - 1] @ z[i]
-            for c in range(a, len(below) + 1):
-                band[i + a][c - a] = band[i + a][c - a] - below[c - 1] @ step
-    for i in range(rows - 2, -1, -1):
-        for a, step in enumerate(back[i], start=1):
-            z[i] = z[i] - step @ z[i + a]
-    return np.stack(z)
-
-
-def _fixes_polynomial(cells: np.ndarray, degree: int) -> bool:
-    """Whether values at `cells` settle every polynomial of `degree` in the two grid coordinates."""
-    ys, xs = np.nonzero(cells)
-    y = ys / max(cells.shape[0] - 1, 1) * 2.0 - 1.0
-    x = xs / max(cells.shape[1] - 1, 1) * 2.0 - 1.0
-    terms = [x**i * y**j for i in range(degree + 1) for j in range(degree + 1 - i)]
-    if len(ys) < len(terms):
-        return False
-    sizes = np.linalg.svd(np.stack(terms, axis=1), compute_uv=False)
-    return bool(sizes[-1] > 1e-6 * sizes[0])
-
-
-def _grown(cells: np.ndarray) -> np.ndarray:
-    """`cells` and every cell that touches one, corners included."""
-    rows, cols = cells.shape
-    p = np.pad(cells, 1)
-    out = cells.copy()
-    for dy in range(3):
-        for dx in range(3):
-            out |= p[dy : dy + rows, dx : dx + cols]
-    return out
-
-
-def _inverse_depth_trend(inv_d: np.ndarray, valid: np.ndarray) -> np.ndarray:
-    """A smooth field over the whole picture that follows the valid inverse depth at the scale of
-    a coarse grid and carries on across the holes: a smoothing spline through the means of the
-    grid cells that are valid throughout, read back at every pixel.
-
-    The spline's order is chosen by what the data bears out. Order 2 carries a plane into a hole
-    and order 3 a curved surface, which is far closer behind a curved wall and far worse behind a
-    noisy flat one, where it follows curvature that is only noise. So both are first fitted with
-    the data nearest the holes left out, as wide a band of it as the holes are deep, and order 3
-    is used only where it foretold that band better. Data that fixes no plane gets order 1."""
-    h, w = inv_d.shape
-    s = max(1, int(math.ceil(math.sqrt(h * w / _INPAINT_CELLS))))
-    rows, cols = int(math.ceil(h / s)), int(math.ceil(w / s))
-    spare = ((0, rows * s - h), (0, cols * s - w))
-    count = np.pad(valid.astype(np.float64), spare).reshape(rows, s, cols, s).sum(axis=(1, 3))
-    total = np.pad(np.where(valid, inv_d, 0.0), spare).reshape(rows, s, cols, s).sum(axis=(1, 3))
-    mean = total / np.maximum(count, 1.0)
-    # A cell that is partly hole has its mean off its centre, which would tilt the fit, so such
-    # cells count only when no cell is whole.
-    weight = (count >= s * s - 0.5).astype(np.float64)
-    if not weight.any():
-        weight = count / float(s * s)
-    known = weight > 0.0
-
-    order = 1
-    if _fixes_polynomial(known, 1):
-        order = 2
-        reach, seen = 0, known
-        while not seen.all():
-            seen = _grown(seen)
-            reach += 1
-        held, near = np.zeros_like(known), ~known
-        for _ in range(reach):
-            near = _grown(near)
-            if 2 * np.count_nonzero(known & ~near) < np.count_nonzero(known):
-                break
-            held = known & near
-        kept = known & ~held
-        if held.any() and _fixes_polynomial(kept, 2):
-            missed = [
-                float(np.mean((_smoothing_spline(mean, weight * kept, k)[held] - mean[held]) ** 2))
-                for k in (2, 3)
-            ]
-            if missed[1] < missed[0]:
-                order = 3
-    coarse = _smoothing_spline(mean, weight, order)
-
-    # Bilinear between cell centres, and the same line carried on past the outermost centres.
-    yy = (np.arange(h) + 0.5) / s - 0.5
-    xx = (np.arange(w) + 0.5) / s - 0.5
-    y0 = np.clip(np.floor(yy).astype(int), 0, max(rows - 2, 0))
-    x0 = np.clip(np.floor(xx).astype(int), 0, max(cols - 2, 0))
-    y1 = np.minimum(y0 + 1, rows - 1)
-    x1 = np.minimum(x0 + 1, cols - 1)
-    fy = (yy - y0)[:, None]
-    fx = (xx - x0)[None, :]
-    top = coarse[y0]
-    bottom = coarse[y1]
-    return (1.0 - fy) * ((1.0 - fx) * top[:, x0] + fx * top[:, x1]) + fy * (
-        (1.0 - fx) * bottom[:, x0] + fx * bottom[:, x1]
-    )
-
-
 def _inpaint_depth_harmonic(depth: np.ndarray, valid: np.ndarray, iters: int = 40) -> np.ndarray:
-    """Fill the pixels of `depth` that `valid` leaves out, in inverse depth (`1/d`, which is affine
-    on any tilted plane), and return the rest as they came.
-
-    The fill is a smooth trend through the valid pixels (`_inverse_depth_trend`) plus a correction
-    that takes up what the valid pixels differ from it by at the hole's edge and dies away inwards:
-    `iters` averaging sweeps of that difference from zero, which reach about `sqrt(iters)` pixels
-    into the hole. Past the picture's edge each sweep reads the line through the two pixels inside
-    it, so a hole that runs off the picture is filled on a slope as well as a hole inside it; a
-    repeated edge pixel would flatten it.
-
-    What it cannot know: anything finer than the trend's grid further than the correction
-    reaches, and any step in depth inside a hole. The result is held within a quarter of the
-    smallest and four times the largest valid inverse depth, since a spline can overshoot."""
+    """Fill the pixels of `depth` that `valid` leaves out, and return the rest as they came: the
+    engine's fill (`kerf world fill-depth`), in inverse depth, so that a tilted wall is carried
+    across a hole as the wall it is. `iters` is how many sweeps its correction at a hole's edge
+    takes. Nothing is computed here."""
     if np.all(valid) or not np.any(valid):
         return depth.copy()
-    inv_d = 1.0 / np.maximum(depth.astype(np.float64), 1e-4)
-    h, w = inv_d.shape
-    hole = ~valid
-    lo_inv = float(np.min(inv_d[valid])) * 0.25
-    hi_inv = float(np.max(inv_d[valid])) * 4.0
-    trend = _inverse_depth_trend(inv_d, valid)
-
-    # The correction with one more pixel all round, swept only over the box the hole lies in.
-    p = np.zeros((h + 2, w + 2), dtype=np.float64)
-    p[1:-1, 1:-1] = np.where(valid, inv_d - trend, 0.0)
-    hy, hx = np.nonzero(hole)
-    top, bottom, left, right = int(hy.min()), int(hy.max()) + 1, int(hx.min()), int(hx.max()) + 1
-    box = p[top + 1 : bottom + 1, left + 1 : right + 1]
-    in_box = hole[top:bottom, left:right]
-    for _ in range(iters):
-        p[0] = 2.0 * p[1] - p[2] if h > 1 else p[1]
-        p[-1] = 2.0 * p[-2] - p[-3] if h > 1 else p[-2]
-        p[:, 0] = 2.0 * p[:, 1] - p[:, 2] if w > 1 else p[:, 1]
-        p[:, -1] = 2.0 * p[:, -2] - p[:, -3] if w > 1 else p[:, -2]
-        avg = 0.25 * (
-            p[top:bottom, left + 1 : right + 1]
-            + p[top + 2 : bottom + 2, left + 1 : right + 1]
-            + p[top + 1 : bottom + 1, left:right]
-            + p[top + 1 : bottom + 1, left + 2 : right + 2]
+    given = np.ascontiguousarray(depth, dtype="<f4")
+    h, w = given.shape
+    with tempfile.TemporaryDirectory(prefix="kerf-depth-") as folder:
+        at = Path(folder)
+        (at / "depth.f32").write_bytes(given.tobytes())
+        (at / "valid.u8").write_bytes(np.ascontiguousarray(valid, dtype=np.uint8).tobytes())
+        _kerf_ran(
+            _find_kerf_bin(),
+            ["world", "fill-depth", "--depth", str(at / "depth.f32"), "--valid", str(at / "valid.u8")]
+            + ["--size", f"{w}x{h}", "--sweeps", str(int(iters)), "--out", str(at / "filled.f32")],
         )
-        box[in_box] = avg[in_box]
-    filled = np.clip(trend[hole] + p[1:-1, 1:-1][hole], lo_inv, hi_inv)
-    out = depth.astype(np.float32).copy()
-    out[hole] = (1.0 / np.maximum(filled, 1e-6)).astype(np.float32)
-    return out
+        filled = np.frombuffer((at / "filled.f32").read_bytes(), dtype="<f4").reshape(h, w)
+    return filled.astype(np.float32)
 
 
-def _masked_3d_centroid(
-    depth: np.ndarray,
-    mask: np.ndarray,
-    cam: CameraKey,
-    aspect: float,
-) -> Vec3 | None:
-    ys, xs = np.nonzero(mask)
-    if len(xs) == 0:
-        return None
-    h, w = depth.shape
-    step = max(1, len(xs) // 512)
-    xs_s = xs[::step]
-    ys_s = ys[::step]
-    us = (xs_s.astype(np.float64) + 0.5) / w
-    vs = (ys_s.astype(np.float64) + 0.5) / h
-    ds = depth[ys_s, xs_s].astype(np.float64)
-    eye, right, down, forward, focal = cam.basis(aspect)
-    rx = ((us - 0.5) * aspect) / max(focal, 1e-9)
-    ry = (vs - 0.5) / max(focal, 1e-9)
-    px = eye[0] + ds * (forward[0] + rx * right[0] + ry * down[0])
-    py = eye[1] + ds * (forward[1] + rx * right[1] + ry * down[1])
-    pz = eye[2] + ds * (forward[2] + rx * right[2] + ry * down[2])
-    return (float(np.mean(px)), float(np.mean(py)), float(np.mean(pz)))
-
-
-def _compute_union_frustum_bounds(
-    cam_keys: Sequence[CameraKey],
-    depths: Sequence[np.ndarray],
-    ref_idx: int,
-    aspect: float,
-) -> tuple[float, float, float, float]:
-    """Expand background shell frustum `(u0, u1, v0, v1)` in `ref_idx` camera space to cover
-    panning/tilting/dollying camera frames cleanly across a multi-frame sweep."""
-    u0, u1, v0, v1 = 0.0, 1.0, 0.0, 1.0
-    if len(cam_keys) <= 1:
-        return (u0, u1, v0, v1)
-    ref_cam = cam_keys[ref_idx]
-    for fi, ck in enumerate(cam_keys):
-        if fi == ref_idx:
-            continue
-        dep = depths[fi]
-        h, w = dep.shape
-        corners = [
-            (0.0, 0.0, float(dep[0, 0])),
-            (1.0, 0.0, float(dep[0, w - 1])),
-            (0.0, 1.0, float(dep[h - 1, 0])),
-            (1.0, 1.0, float(dep[h - 1, w - 1])),
-            (0.5, 0.0, float(dep[0, w // 2])),
-            (0.5, 1.0, float(dep[h - 1, w // 2])),
-            (0.0, 0.5, float(dep[h // 2, 0])),
-            (1.0, 0.5, float(dep[h // 2, w - 1])),
-        ]
-        for cu, cv, cd in corners:
-            pw = ck.unproject(cu, cv, cd, aspect)
-            proj = ref_cam.project(pw, aspect)
-            if proj is not None:
-                ru, rv, _ = proj
-                u0 = min(u0, ru)
-                u1 = max(u1, ru)
-                v0 = min(v0, rv)
-                v1 = max(v1, rv)
-    return (
-        max(-0.6, u0),
-        min(1.6, u1),
-        max(-0.6, v0),
-        min(1.6, v1),
-    )
-
-
-def _build_depth_sheet_mesh(
-    depth: np.ndarray,
-    cam: CameraKey,
-    aspect: float,
-    *,
-    grid_w: int,
-    grid_h: int,
-    mask: np.ndarray | None = None,
-    solid_back: bool = False,
-    back_thickness: float = 0.05,
-    uv_bounds: tuple[float, float, float, float] | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Unproject a depth map (and optional foreground mask) into exact Kerf metric world coordinates."""
-    gw = max(4, int(grid_w))
-    gh = max(4, int(grid_h))
-    h_img, w_img = depth.shape
-
-    if mask is not None:
-        ys, xs = np.nonzero(mask)
-        if len(xs) == 0:
-            return (np.zeros((0, 3), dtype=np.float64), np.zeros((0, 2), dtype=np.float32), np.zeros((0, 3), dtype=np.uint32))
-        x0 = int(xs.min())
-        x1 = int(xs.max())
-        y0 = int(ys.min())
-        y1 = int(ys.max())
-        u0, u1 = x0 / w_img, (x1 + 1) / w_img
-        v0, v1 = y0 / h_img, (y1 + 1) / h_img
-        depth_crop = depth[y0 : y1 + 1, x0 : x1 + 1]
-        mask_crop = mask[y0 : y1 + 1, x0 : x1 + 1]
-        # Evaluate coverage at cell centers so silhouette edges stay subpixel-tight with zero erosion.
-        cell_cov = _resample_f32_bilinear(mask_crop.astype(np.float32), gh, gw)
-        cell_active = cell_cov >= 0.45
-        if not np.any(cell_active):
-            cell_active = cell_cov > 0.0
-        m_cov = _resample_f32_bilinear(mask_crop.astype(np.float32), gh + 1, gw + 1)
-        m_grid = m_cov >= 0.25
-        # Sample depth cleanly inside the mask (nearest-inpaint masked-out corners so silhouette
-        # vertices never interpolate background depth onto the foreground object!).
-        fg_depth_clean = _inpaint_depth_harmonic(depth_crop, mask_crop, iters=12)
-        d_grid = _resample_f32_bilinear(fg_depth_clean.astype(np.float32), gh + 1, gw + 1)
-        # Mild EDT back inflation when creating a solid volumetric foreground shell.
-        edt_norm = np.zeros((gh + 1, gw + 1), dtype=np.float32)
-        if solid_back:
-            edt_raw = euclidean_distance_transform(mask_crop)
-            edt_g = _resample_f32_bilinear(edt_raw.astype(np.float32), gh + 1, gw + 1) * m_grid.astype(np.float32)
-            emax = float(edt_g.max())
-            if emax > 1e-6:
-                edt_norm = np.sqrt(np.maximum(edt_g, 0.0) / emax).astype(np.float32)
-    else:
-        u0, u1, v0, v1 = uv_bounds if uv_bounds is not None else (0.0, 1.0, 0.0, 1.0)
-        if u0 == 0.0 and u1 == 1.0 and v0 == 0.0 and v1 == 1.0:
-            d_grid_f64 = _resample_f32_bilinear(depth.astype(np.float32), gh + 1, gw + 1).astype(np.float64)
-        else:
-            # Exact projective planar inverse-depth extrapolation outside `[0, 1]^2`:
-            # any flat 3D plane satisfies exact affine inverse depth `1/ahead(u, v) = a*u + b*v + c`
-            # in normalized camera UV with pixel centers `u = (x + 0.5)/W`, `v = (y + 0.5)/H`.
-            # Evaluating `1/d(u, v) = 1/d(u_c, v_c) + a*(u - u_c) + b*(v - v_c)` preserves exact
-            # observed depth inside the frustum, keeps C^0 continuity on non-planar scenes, and
-            # reproduces any tilted 3D plane across panoramic wings to floating-point precision.
-            d_src = np.asarray(depth, dtype=np.float64)
-            valid_d = np.isfinite(d_src) & (d_src > 1e-6)
-            if np.any(valid_d):
-                min_d = float(np.min(d_src[valid_d]))
-                max_d = float(np.max(d_src[valid_d]))
-                med_d = float(np.median(d_src[valid_d]))
-            else:
-                min_d = max_d = med_d = float(KERF_REST_DIST)
-            d_clean = np.where(valid_d, d_src, med_d)
-            inv_src = 1.0 / np.maximum(d_clean, 1e-6)
-
-            a_slope, b_slope = _fit_inverse_depth_plane(inv_src, valid_d)
-
-            us_1d = np.linspace(u0, u1, gw + 1, dtype=np.float64)
-            vs_1d = np.linspace(v0, v1, gh + 1, dtype=np.float64)
-            u_lo = 0.5 / w_img if w_img >= 2 else 0.5
-            u_hi = 1.0 - 0.5 / w_img if w_img >= 2 else 0.5
-            v_lo = 0.5 / h_img if h_img >= 2 else 0.5
-            v_hi = 1.0 - 0.5 / h_img if h_img >= 2 else 0.5
-            uc_1d = np.clip(us_1d, u_lo, u_hi)
-            vc_1d = np.clip(vs_1d, v_lo, v_hi)
-
-            fx = np.clip(uc_1d * w_img - 0.5, 0.0, float(max(0, w_img - 1)))
-            fy = np.clip(vc_1d * h_img - 0.5, 0.0, float(max(0, h_img - 1)))
-            x0s = np.floor(fx).astype(np.int32)
-            y0s = np.floor(fy).astype(np.int32)
-            x1s = np.minimum(x0s + 1, max(0, w_img - 1))
-            y1s = np.minimum(y0s + 1, max(0, h_img - 1))
-            wx = (fx - x0s)[None, :]
-            wy = (fy - y0s)[:, None]
-            top = inv_src[y0s[:, None], x0s[None, :]] * (1.0 - wx) + inv_src[y0s[:, None], x1s[None, :]] * wx
-            bot = inv_src[y1s[:, None], x0s[None, :]] * (1.0 - wx) + inv_src[y1s[:, None], x1s[None, :]] * wx
-            inv_clamped = top * (1.0 - wy) + bot * wy
-
-            inv_ext = inv_clamped + (a_slope * (us_1d - uc_1d))[None, :] + (b_slope * (vs_1d - vc_1d))[:, None]
-            d_min_safe = max(1e-4, 0.25 * min_d)
-            d_max_safe = max(d_min_safe * 1.01, 4.0 * max_d)
-            inv_ext = np.clip(inv_ext, 1.0 / d_max_safe, 1.0 / d_min_safe)
-            d_grid_f64 = 1.0 / inv_ext
-        cell_active = np.ones((gh, gw), dtype=bool)
-        edt_norm = np.zeros((gh + 1, gw + 1), dtype=np.float32)
-
-    us = np.linspace(u0, u1, gw + 1, dtype=np.float64)[None, :]
-    vs = np.linspace(v0, v1, gh + 1, dtype=np.float64)[:, None]
-    # Local chart UVs span [0, 1]^2 cleanly so foreground objects use 100% of their atlas resolution!
-    lu = np.linspace(0.0, 1.0, gw + 1, dtype=np.float32)[None, :]
-    lv = np.linspace(0.0, 1.0, gh + 1, dtype=np.float32)[:, None]
-
-    eye, right, down, forward, focal = cam.basis(aspect)
-    rx = ((us - 0.5) * aspect) / max(focal, 1e-9)
-    ry = (vs - 0.5) / max(focal, 1e-9)
-    dir_x = forward[0] + rx * right[0] + ry * down[0]
-    dir_y = forward[1] + rx * right[1] + ry * down[1]
-    dir_z = forward[2] + rx * right[2] + ry * down[2]
-
-    d64 = d_grid.astype(np.float64) if mask is not None else d_grid_f64
-    px = eye[0] + d64 * dir_x
-    py = eye[1] + d64 * dir_y
-    pz = eye[2] + d64 * dir_z
-
-    vert_used = np.zeros((gh + 1, gw + 1), dtype=bool)
-    vert_used[:-1, :-1] |= cell_active
-    vert_used[:-1, 1:] |= cell_active
-    vert_used[1:, :-1] |= cell_active
-    vert_used[1:, 1:] |= cell_active
-
-    vert_id = np.full((gh + 1, gw + 1), -1, dtype=np.int32)
-    used_ys, used_xs = np.nonzero(vert_used)
-    n_front = len(used_ys)
-    vert_id[used_ys, used_xs] = np.arange(n_front, dtype=np.int32)
-
-    front_pos = np.stack([px[used_ys, used_xs], py[used_ys, used_xs], pz[used_ys, used_xs]], axis=-1)
-    front_uv = np.stack([np.broadcast_to(lu, (gh + 1, gw + 1))[used_ys, used_xs], np.broadcast_to(lv, (gh + 1, gw + 1))[used_ys, used_xs]], axis=-1)
-
-    cy, cx = np.nonzero(cell_active)
-    a = vert_id[cy, cx]
-    b = vert_id[cy, cx + 1]
-    c = vert_id[cy + 1, cx]
-    d = vert_id[cy + 1, cx + 1]
-    # Outward CCW winding facing camera (`-Z` in Kerf, `+Z` in glTF): `(a, c, d)` and `(a, d, b)`.
-    front_tris = np.concatenate(
-        [np.stack([a, c, d], axis=-1), np.stack([a, d, b], axis=-1)], axis=0
-    ).astype(np.uint32)
-
-    if not solid_back or mask is None:
-        return (front_pos, front_uv, front_tris)
-
-    # Extrude back surface strictly along camera `forward` (zero perspective flare past the
-    # front silhouette!) with smooth EDT pillow inflation so orbiting reveals a solid 3D body.
-    # Pack front & back into TWO DISJOINT UV charts ([0.01..0.48] vs [0.52..0.99] in U) with
-    # gutter padding so multi-view UV baking observes front & back faces independently without
-    # first-writer-wins UV collision!
-    thick = float(back_thickness) * (0.12 + 0.88 * edt_norm.astype(np.float64))
-    bpx = px + thick * forward[0]
-    bpy = py + thick * forward[1]
-    bpz = pz + thick * forward[2]
-    back_pos = np.stack([bpx[used_ys, used_xs], bpy[used_ys, used_xs], bpz[used_ys, used_xs]], axis=-1)
-    front_uv_packed = np.stack(
-        [0.01 + front_uv[:, 0] * 0.47, 0.01 + front_uv[:, 1] * 0.98], axis=-1
-    )
-    back_uv_packed = np.stack(
-        [0.52 + front_uv[:, 0] * 0.47, 0.01 + front_uv[:, 1] * 0.98], axis=-1
-    )
-    back_tris = np.concatenate(
-        [np.stack([a + n_front, d + n_front, c + n_front], axis=-1), np.stack([a + n_front, b + n_front, d + n_front], axis=-1)],
-        axis=0,
-    ).astype(np.uint32)
-
-    # Stitch boundary edges of `cell_active` so front & back form a closed shell.
-    rim_tris: list[tuple[int, int, int]] = []
-    for y_i, x_i in zip(cy.tolist(), cx.tolist()):
-        va = int(vert_id[y_i, x_i])
-        vb = int(vert_id[y_i, x_i + 1])
-        vc = int(vert_id[y_i + 1, x_i])
-        vd = int(vert_id[y_i + 1, x_i + 1])
-        if y_i == 0 or not cell_active[y_i - 1, x_i]:
-            rim_tris.extend([(va, vb, vb + n_front), (va, vb + n_front, va + n_front)])
-        if y_i == gh - 1 or not cell_active[y_i + 1, x_i]:
-            rim_tris.extend([(vd, vc, vc + n_front), (vd, vc + n_front, vd + n_front)])
-        if x_i == 0 or not cell_active[y_i, x_i - 1]:
-            rim_tris.extend([(vc, va, va + n_front), (vc, va + n_front, vc + n_front)])
-        if x_i == gw - 1 or not cell_active[y_i, x_i + 1]:
-            rim_tris.extend([(vb, vd, vd + n_front), (vb, vd + n_front, vb + n_front)])
-
-    all_pos = np.concatenate([front_pos, back_pos], axis=0)
-    all_uv = np.concatenate([front_uv_packed, back_uv_packed], axis=0)
-    if rim_tris:
-        all_tris = np.concatenate([front_tris, back_tris, np.asarray(rim_tris, dtype=np.uint32)], axis=0)
-    else:
-        all_tris = np.concatenate([front_tris, back_tris], axis=0)
-    return (all_pos, all_uv, all_tris)
-
-
-def _parse_rust_bake_report(
-    report: dict[str, Any],
-    *,
-    atlas_p: Path,
-    spec_p: Path,
-    joints_p: Path,
-    weights_p: Path,
-    n_verts: int,
-    aw: int,
-    ah: int,
-    k_handles: int,
-) -> dict[str, Any]:
-    atlas_rgb = np.frombuffer(atlas_p.read_bytes(), dtype=np.uint8).reshape((ah, aw, 3)).copy()
-    cage_joints = None
-    cage_weights = None
-    if k_handles > 0 and joints_p.is_file() and weights_p.is_file():
-        cage_joints = np.frombuffer(joints_p.read_bytes(), dtype="<u2").reshape((n_verts, 4)).copy()
-        cage_weights = np.frombuffer(weights_p.read_bytes(), dtype="<f4").reshape((n_verts, 4)).copy()
-
-    spec_gain = report.get("specular_gain")
-    spec_dir = report.get("specular_dir_world")
-    spec_exp = report.get("specular_exponent")
-    spec_rgb = None
-    spec_report_path = report.get("out_specular_rgb_path")
-    cand_spec = Path(spec_report_path) if spec_report_path else spec_p
-    if (
-        spec_gain is not None
-        and float(spec_gain) > 0.0
-        and cand_spec.is_file()
-    ):
-        raw_spec = cand_spec.read_bytes()
-        if len(raw_spec) == ah * aw * 3:
-            spec_rgb = np.frombuffer(raw_spec, dtype=np.uint8).reshape((ah, aw, 3)).copy()
-
+def _read_built(made: dict[str, Any], aw: int, ah: int) -> dict[str, Any]:
+    """One object of a `kerf world build` report, with the files it names read."""
+    report = made["bake"]
+    positions = np.frombuffer(Path(made["positions_f64_path"]).read_bytes(), dtype="<f8").reshape((-1, 3)).copy()
     out: dict[str, Any] = {
-        "id": report.get("id"),
-        "atlas_rgb": atlas_rgb,
+        "id": report["id"],
+        "positions_world": positions,
+        "uvs": np.frombuffer(Path(made["uvs_f32_path"]).read_bytes(), dtype="<f4").reshape((-1, 2)).copy(),
+        "triangles": np.frombuffer(Path(made["triangles_u32_path"]).read_bytes(), dtype="<u4").reshape((-1, 3)).copy(),
+        "atlas_rgb": np.frombuffer(Path(report["out_atlas_rgb_path"]).read_bytes(), dtype=np.uint8).reshape((ah, aw, 3)).copy(),
         "mid_world": report["mid_world"],
         "tall_world": report["tall_world"],
         "bbox_min": report["bbox_min"],
@@ -6419,301 +5682,103 @@ def _parse_rust_bake_report(
         "observed_texels": report["observed_texels"],
         "filled_texels": report["filled_texels"],
         "handles": report.get("handles"),
-        "cage_joints": cage_joints,
-        "cage_weights": cage_weights,
+        "cage_joints": None,
+        "cage_weights": None,
         "light_probe": report.get("light_probe"),
+        "track": [
+            (
+                float(key["at"]),
+                SE3(
+                    R=tuple(tuple(float(v) for v in row) for row in key["pose"]["r"]),  # type: ignore[arg-type]
+                    t=tuple(float(v) for v in key["pose"]["t"]),  # type: ignore[arg-type]
+                ),
+            )
+            for key in made["track"]
+        ],
     }
-    if spec_gain is not None and float(spec_gain) > 0.0:
-        out["specular_gain"] = float(spec_gain)
-        if spec_dir is not None:
-            out["specular_dir_world"] = [float(v) for v in spec_dir]
-        if spec_exp is not None:
-            out["specular_exponent"] = float(spec_exp)
-        if spec_rgb is not None:
-            out["specular_rgb"] = spec_rgb
+    joints, weights = made.get("cage_joints_path"), made.get("cage_weights_path")
+    if joints and weights and Path(joints).is_file() and Path(weights).is_file():
+        out["cage_joints"] = np.frombuffer(Path(joints).read_bytes(), dtype="<u2").reshape((len(positions), 4)).copy()
+        out["cage_weights"] = np.frombuffer(Path(weights).read_bytes(), dtype="<f4").reshape((len(positions), 4)).copy()
+    gain = report.get("specular_gain")
+    if gain is not None and float(gain) > 0.0:
+        out["specular_gain"] = float(gain)
+        if report.get("specular_dir_world") is not None:
+            out["specular_dir_world"] = [float(v) for v in report["specular_dir_world"]]
+        if report.get("specular_exponent") is not None:
+            out["specular_exponent"] = float(report["specular_exponent"])
+        lobe = report.get("out_specular_rgb_path")
+        if lobe and Path(lobe).is_file():
+            raw = Path(lobe).read_bytes()
+            if len(raw) == ah * aw * 3:
+                out["specular_rgb"] = np.frombuffer(raw, dtype=np.uint8).reshape((ah, aw, 3)).copy()
     return out
 
 
-def _bake_batch_mesh_atlas_and_cage(
+def _build_in_engine(
     *,
     rgb_frames: list[np.ndarray],
     camera_keys: list[CameraKey],
-    object_jobs: list[dict[str, Any]],
+    depths: list[np.ndarray] | None,
+    layers: list[dict[str, Any]],
+    ref_frame: int,
+    default_depth: float,
+    fg_relief: float,
+    bg_grid: tuple[int, int],
+    fg_grid: tuple[int, int],
     atlas_size: tuple[int, int],
-    use_rust: bool = True,
+    k_handles: int,
 ) -> list[dict[str, Any]]:
-    """Bake `[bg_shell, fg_0, fg_1, ...]` in a single `kerf world bake` batch call (shared frames)."""
-    if not object_jobs:
-        return []
-    kerf_bin: str | None = None
-    if use_rust:
-        try:
-            kerf_bin = _find_kerf_bin()
-        except (FileNotFoundError, EngineUnavailable):
-            kerf_bin = None
-
-    if kerf_bin is not None:
-        return _bake_batch_via_rust_cli(
-            kerf_bin=kerf_bin,
-            rgb_frames=rgb_frames,
-            camera_keys=camera_keys,
-            object_jobs=object_jobs,
-            atlas_size=atlas_size,
-        )
-
-    return [
-        _bake_numpy_fallback(
-            positions_world=job["positions_world"],
-            uvs=job["uvs"],
-            triangles=job["triangles"],
-            rgb_frames=rgb_frames,
-            camera_keys=camera_keys,
-            valid_masks=job["valid_masks"],
-            atlas_size=atlas_size,
-            k_handles=int(job.get("k_handles", 0)),
-        )
-        for job in object_jobs
-    ]
-
-
-def _bake_batch_via_rust_cli(
-    *,
-    kerf_bin: str,
-    rgb_frames: list[np.ndarray],
-    camera_keys: list[CameraKey],
-    object_jobs: list[dict[str, Any]],
-    atlas_size: tuple[int, int],
-) -> list[dict[str, Any]]:
-    """Write shared `obs_i.rgb` files ONCE and invoke `kerf world bake <batch_spec.json>` ONCE."""
+    """A world's objects as `kerf world build` makes them from frames: the background first,
+    then each layer that any frame shows, each with its mesh, its track and its baked atlas."""
     aw, ah = int(atlas_size[0]), int(atlas_size[1])
-    with tempfile.TemporaryDirectory(prefix="kerf_world_batch_bake_") as td:
+    with tempfile.TemporaryDirectory(prefix="kerf_world_build_") as td:
         tmp = Path(td)
-        obs_specs: list[dict[str, Any]] = []
-        for fi, (rgb, ck) in enumerate(zip(rgb_frames, camera_keys)):
+        observations: list[dict[str, Any]] = []
+        for fi, (rgb, key) in enumerate(zip(rgb_frames, camera_keys)):
             h, w, _ = rgb.shape
             rgb_p = tmp / f"obs_{fi}.rgb"
             rgb_p.write_bytes(np.ascontiguousarray(rgb, dtype=np.uint8).tobytes())
-            obs_specs.append(
+            seen: dict[str, Any] = {
+                "width": int(w),
+                "height": int(h),
+                "rgb_path": str(rgb_p),
+                "camera": key.to_rust_dict(),
+                "at": float(key.t),
+            }
+            if depths is not None:
+                depth_p = tmp / f"obs_{fi}.depth.f32"
+                depth_p.write_bytes(np.ascontiguousarray(depths[fi], dtype="<f4").tobytes())
+                seen["depth_f32_path"] = str(depth_p)
+            observations.append(seen)
+        layer_specs: list[dict[str, Any]] = []
+        for li, layer in enumerate(layers):
+            mask_paths: list[str] = []
+            for fi, mask in enumerate(layer["masks"]):
+                mask_p = tmp / f"layer_{li}_mask_{fi}.u8"
+                mask_p.write_bytes(np.ascontiguousarray(mask, dtype=np.uint8).tobytes())
+                mask_paths.append(str(mask_p))
+            spec: dict[str, Any] = {"id": layer["id"], "mask_paths": mask_paths}
+            if layer["poses"] is not None:
+                spec["poses"] = [pose.to_rigid_pose_dict() for pose in layer["poses"]]
+            layer_specs.append(spec)
+        spec_p = tmp / "build.json"
+        spec_p.write_text(
+            json.dumps(
                 {
-                    "width": int(w),
-                    "height": int(h),
-                    "rgb_path": str(rgb_p),
-                    "camera": ck.to_rust_dict(),
+                    "observations": observations,
+                    "layers": layer_specs,
+                    "ref_frame": int(ref_frame),
+                    "default_depth": default_depth,
+                    "fg_relief": fg_relief,
+                    "bg_grid": [max(4, int(bg_grid[0])), max(4, int(bg_grid[1]))],
+                    "fg_grid": [max(4, int(fg_grid[0])), max(4, int(fg_grid[1]))],
+                    "atlas": [aw, ah],
+                    "k_handles": int(k_handles),
+                    "out_dir": str(tmp / "out"),
                 }
-            )
-
-        obj_specs: list[dict[str, Any]] = []
-        io_paths: list[tuple[Path, Path, Path, Path, int, int]] = []
-        for oi, job in enumerate(object_jobs):
-            pos_w = job["positions_world"]
-            uvs = job["uvs"]
-            tris = job["triangles"]
-            vmasks: list[np.ndarray | None] = job["valid_masks"]
-            oposes: list[SE3] | None = job.get("object_poses")
-            k_handles = int(job.get("k_handles", 0))
-            estimate_lighting = bool(job.get("estimate_lighting", False))
-
-            pos_p = tmp / f"obj_{oi}_pos.f64"
-            uv_p = tmp / f"obj_{oi}_uv.f32"
-            tri_p = tmp / f"obj_{oi}_tri.u32"
-            atlas_p = tmp / f"obj_{oi}_atlas.rgb"
-            spec_p = tmp / f"obj_{oi}_specular.rgb"
-            joints_p = tmp / f"obj_{oi}_joints.u16"
-            weights_p = tmp / f"obj_{oi}_weights.f32"
-            pos_p.write_bytes(np.ascontiguousarray(pos_w, dtype="<f8").tobytes())
-            uv_p.write_bytes(np.ascontiguousarray(uvs, dtype="<f4").tobytes())
-            tri_p.write_bytes(np.ascontiguousarray(tris, dtype="<u4").tobytes())
-
-            ospec: dict[str, Any] = {
-                "id": str(job.get("id", f"obj_{oi}")),
-                "positions_f64_path": str(pos_p),
-                "uvs_f32_path": str(uv_p),
-                "triangles_u32_path": str(tri_p),
-                "atlas_width": aw,
-                "atlas_height": ah,
-                "out_atlas_rgb_path": str(atlas_p),
-                "out_specular_rgb_path": str(spec_p),
-                "estimate_lighting": estimate_lighting,
-            }
-            if any(vm is not None for vm in vmasks):
-                mask_paths: list[str | None] = []
-                for fi, vm in enumerate(vmasks):
-                    if vm is None:
-                        mask_paths.append(None)
-                    else:
-                        mp = tmp / f"obj_{oi}_mask_{fi}.u8"
-                        mp.write_bytes(np.ascontiguousarray(vm, dtype=np.uint8).tobytes())
-                        mask_paths.append(str(mp))
-                ospec["valid_mask_paths"] = mask_paths
-            if oposes is not None and any(not p.is_identity() for p in oposes):
-                ospec["object_poses"] = [
-                    (None if p.is_identity() else p.to_rigid_pose_dict()) for p in oposes
-                ]
-            if k_handles > 0:
-                ospec["k_handles"] = k_handles
-                ospec["out_cage_joints_path"] = str(joints_p)
-                ospec["out_cage_weights_path"] = str(weights_p)
-
-            obj_specs.append(ospec)
-            io_paths.append((atlas_p, spec_p, joints_p, weights_p, len(pos_w), k_handles))
-
-        batch_spec = {"observations": obs_specs, "objects": obj_specs}
-        spec_p_json = tmp / "batch_spec.json"
-        spec_p_json.write_text(json.dumps(batch_spec), encoding="utf-8")
-        proc = _kerf_ran(kerf_bin, ["world", "bake", str(spec_p_json)])
-
-        batch_report = json.loads(proc.stdout)
-        reports = batch_report.get("objects")
-        if not isinstance(reports, list) or len(reports) != len(object_jobs):
-            raise RuntimeError(
-                f"`kerf world bake` batch returned {0 if not isinstance(reports, list) else len(reports)} "
-                f"report(s), expected {len(object_jobs)}"
-            )
-        return [
-            _parse_rust_bake_report(
-                rep,
-                atlas_p=atlas_p,
-                spec_p=spec_p,
-                joints_p=joints_p,
-                weights_p=weights_p,
-                n_verts=n_verts,
-                aw=aw,
-                ah=ah,
-                k_handles=k_handles,
-            )
-            for rep, (atlas_p, spec_p, joints_p, weights_p, n_verts, k_handles) in zip(reports, io_paths)
-        ]
-
-
-def _spatial_handle_tag(d: Sequence[float]) -> str:
-    ax, ay, az = abs(d[0]), abs(d[1]), abs(d[2])
-    if max(ax, ay, az) < 1e-5:
-        return "center"
-    if ay >= ax and ay >= az:
-        return "top" if d[1] < 0.0 else "bottom"
-    if ax >= ay and ax >= az:
-        return "left" if d[0] < 0.0 else "right"
-    return "front" if d[2] < 0.0 else "back"
-
-
-def _bake_numpy_fallback(
-    *,
-    positions_world: np.ndarray,
-    uvs: np.ndarray,
-    triangles: np.ndarray,
-    rgb_frames: list[np.ndarray],
-    camera_keys: list[CameraKey],
-    valid_masks: list[np.ndarray | None],
-    atlas_size: tuple[int, int],
-    k_handles: int,
-) -> dict[str, Any]:
-    """Pure-NumPy fallback when the compiled `kerf` binary is not present on PATH."""
-    aw, ah = int(atlas_size[0]), int(atlas_size[1])
-    if len(positions_world) == 0:
-        return {
-            "atlas_rgb": np.zeros((ah, aw, 3), dtype=np.uint8),
-            "mid_world": [0.0, 0.0, 0.0],
-            "tall_world": 1.0,
-            "bbox_min": [0.0, 0.0, 0.0],
-            "bbox_max": [0.0, 0.0, 0.0],
-            "observed_ratio": 0.0,
-            "observed_texels": 0,
-            "filled_texels": 0,
-            "handles": None,
-            "cage_joints": None,
-            "cage_weights": None,
-            "light_probe": None,
-        }
-    lo = positions_world.min(axis=0)
-    hi = positions_world.max(axis=0)
-    mid = 0.5 * (lo + hi)
-    size = hi - lo
-    tall = float(size[1]) if size[1] > 1e-12 else float(max(size[0], size[2], 1e-6))
-
-    # Pick the first frame with non-empty valid_mask (handles non-frame-0 foregrounds) and for
-    # clean-plate backgrounds with holes, fuse valid pixels across frames before filling holes.
-    ref_idx = 0
-    for fi, vm in enumerate(valid_masks):
-        if vm is not None and np.any(vm > 0):
-            ref_idx = fi
-            break
-    src_rgb = rgb_frames[ref_idx].copy()
-    vm_ref = valid_masks[ref_idx] if ref_idx < len(valid_masks) else None
-    if vm_ref is not None and np.any(vm_ref > 0) and not np.all(vm_ref > 0):
-        cov = float((vm_ref > 0).mean())
-        if cov > 0.55 and len(rgb_frames) > 1:
-            # Background shell with foreground cutout holes: fuse valid pixels from all frames.
-            acc = np.zeros(src_rgb.shape, dtype=np.float32)
-            cnt = np.zeros(src_rgb.shape[:2], dtype=np.float32)
-            for fr, vm in zip(rgb_frames, valid_masks):
-                ok = (vm > 0) if vm is not None else np.ones(src_rgb.shape[:2], dtype=bool)
-                acc[ok] += fr[ok].astype(np.float32)
-                cnt[ok] += 1.0
-            valid_any = cnt > 0
-            filled = src_rgb.copy()
-            filled[valid_any] = np.clip(acc[valid_any] / cnt[valid_any, None], 0, 255).astype(np.uint8)
-            if not np.all(valid_any) and np.any(valid_any):
-                mean_bg = filled[valid_any].mean(axis=0).astype(np.uint8)
-                filled[~valid_any] = mean_bg
-            src_rgb = filled
-        else:
-            ys, xs = np.nonzero(vm_ref > 0)
-            if len(xs) > 0:
-                src_rgb = src_rgb[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
-    ref_img = Image.fromarray(src_rgb, mode="RGB").resize((aw, ah), Image.LANCZOS)
-    atlas_rgb = np.asarray(ref_img, dtype=np.uint8)
-
-    handles = None
-    cage_joints = None
-    cage_weights = None
-    if k_handles > 0 and len(positions_world) > 0:
-        n = len(positions_world)
-        k = min(k_handles, n)
-        c = positions_world.mean(axis=0)
-        h_verts = [int(np.argmax(np.sum((positions_world - c) ** 2, axis=1)))]
-        min_d2 = np.sum((positions_world - positions_world[h_verts[0]]) ** 2, axis=1)
-        while len(h_verts) < k:
-            nv = int(np.argmax(min_d2))
-            if min_d2[nv] <= 1e-18 or nv in h_verts:
-                break
-            h_verts.append(nv)
-            min_d2 = np.minimum(min_d2, np.sum((positions_world - positions_world[nv]) ** 2, axis=1))
-        d2_all = np.stack([np.sum((positions_world - positions_world[hv]) ** 2, axis=1) for hv in h_verts], axis=1)
-        min_row = np.maximum(d2_all.min(axis=1, keepdims=True), 1e-12)
-        inv_w = 1.0 / np.maximum(d2_all / min_row, 1.0)
-        inv_w /= np.maximum(inv_w.sum(axis=1, keepdims=True), 1e-12)
-        order = np.argsort(-inv_w, axis=1)[:, :4]
-        top_w = np.take_along_axis(inv_w, order, axis=1)
-        top_w /= np.maximum(top_w.sum(axis=1, keepdims=True), 1e-12)
-        cage_joints = np.zeros((n, 4), dtype=np.uint16)
-        cage_weights = np.zeros((n, 4), dtype=np.float32)
-        m_c = order.shape[1]
-        cage_joints[:, :m_c] = order.astype(np.uint16)
-        cage_weights[:, :m_c] = top_w.astype(np.float32)
-        for hi_idx, hv in enumerate(h_verts):
-            cage_joints[hv] = [hi_idx, 0, 0, 0]
-            cage_weights[hv] = [1.0, 0.0, 0.0, 0.0]
-        handles = [
-            {
-                "index": idx,
-                "name": f"handle_{idx}_{_spatial_handle_tag(positions_world[hv] - c)}",
-                "vertex_index": hv,
-                "anchor_world": [float(v) for v in positions_world[hv]],
-            }
-            for idx, hv in enumerate(h_verts)
-        ]
-
-    return {
-        "atlas_rgb": atlas_rgb,
-        "mid_world": [float(v) for v in mid],
-        "tall_world": tall,
-        "bbox_min": [float(v) for v in lo],
-        "bbox_max": [float(v) for v in hi],
-        "observed_ratio": 1.0,
-        "observed_texels": aw * ah,
-        "filled_texels": 0,
-        "handles": handles,
-        "cage_joints": cage_joints,
-        "cage_weights": cage_weights,
-        "light_probe": None,
-    }
+            ),
+            encoding="utf-8",
+        )
+        proc = _kerf_ran(_find_kerf_bin(), ["world", "build", str(spec_p)])
+        return [_read_built(made, aw, ah) for made in json.loads(proc.stdout)["objects"]]

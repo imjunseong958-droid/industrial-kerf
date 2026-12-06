@@ -1494,7 +1494,11 @@ def _rmse(filled, truth, hole) -> float:
 
 
 @NEEDS_NUMPY
-class DepthFill(unittest.TestCase):
+class DepthFill(WorldCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.need_kerf()
+
     def test_a_tilted_plane_is_carried_across_a_hole_wherever_the_hole_lies(self):
         """Inverse depth is affine on a plane, and the fill gives the plane back to the last digits
         of a float32, also where the hole runs off the picture. A fill that repeats the edge pixel
@@ -1504,16 +1508,6 @@ class DepthFill(unittest.TestCase):
         for name, hole in _holes(xs, ys).items():
             filled = kw._inpaint_depth_harmonic(plane.astype(np.float32), ~hole)
             self.assertLess(float(np.abs(filled[hole] - plane[hole]).max()), 1e-6, name)
-
-    def test_the_sweeps_alone_carry_a_plane_across_a_hole_on_the_edge(self):
-        """With the trend taken away the sweeps have the whole plane to carry, and still give it
-        back: past the picture's edge they read the line through the two pixels inside it."""
-        ys, xs = np.mgrid[0:24, 0:30]
-        depth = 1.0 / (0.5 + 0.01 * xs - 0.006 * ys)
-        hole = (xs < 4) & (ys >= 9) & (ys < 15)
-        with mock.patch.object(kw, "_inverse_depth_trend", return_value=np.full(depth.shape, 0.5)):
-            filled = kw._inpaint_depth_harmonic(depth, ~hole, iters=400)
-        self.assertLess(float(np.abs(filled[hole] - depth[hole]).max()), 1e-6)
 
     def test_a_curved_wall_is_carried_on_curved(self):
         """A sphere that fills the picture, 0.60 to 0.66 deep. Carrying a plane into the hole is
@@ -1707,13 +1701,14 @@ class MotionLayers(WorldCase):
         self.assertGreater(min(overlaps), 0.8, overlaps)
 
     def test_from_video_falls_back_on_the_median_of_the_frames(self):
-        """With no `kerf` to ask, what moves is what is far from the median of the frames, which
-        under a camera that stands still is the box."""
+        """Where the engine gives no motion layers, what moves is what is far from the median of
+        the frames, which under a camera that stands still is the box."""
         self.need_ffmpeg()
+        self.need_kerf()
         video, _ = _crossing_video(self.tmp, pan=0.0)
-        with mock.patch.object(kw, "_find_kerf_bin", side_effect=FileNotFoundError("no kerf binary")) as looked:
+        with mock.patch.object(kw, "segment_video", side_effect=RuntimeError("no layers")) as asked:
             frames, masks = self.masks_from_video(video, max_frames=6)
-        looked.assert_called_once()
+        asked.assert_called_once()
         self.assertEqual((len(frames), len(masks)), (6, 6))
         overlaps = [_overlap(mask, _red(frame)) for frame, mask in zip(frames, masks)]
         self.assertGreater(min(overlaps), 0.95, overlaps)

@@ -1011,9 +1011,9 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
     // What the package relies on of this contract's additions, this `kerf` has.
     assert_eq!(
         said["features"],
-        serde_json::json!(["errors-json", "proposals-json", "index"])
+        serde_json::json!(["errors-json", "proposals-json", "index", "world-build"])
     );
-    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\")".to_owned());
+    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\")".to_owned());
 }
 
 #[test]
@@ -2725,6 +2725,161 @@ print(json.dumps({"ok": True, "p1": p1["proposalId"], "p2_v2": p2_v2["proposalId
     );
     let res: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(res["ok"], true, "res={res}");
+}
+
+/// `kerf world build`: a disc that slides right over a flat background, with no depth
+/// measured, comes out as the background's shell and the disc as a body in front of it that
+/// moves right; the files it names hold the meshes it counts.
+#[test]
+fn kerf_world_build_makes_a_shell_and_a_moving_layer_in_front_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (64usize, 48usize);
+    let mut observations = Vec::new();
+    let mut mask_paths = Vec::new();
+    for (frame, centre) in [20.0f64, 40.0].into_iter().enumerate() {
+        let mut rgb = vec![0u8; w * h * 3];
+        let mut mask = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let p = y * w + x;
+                let on = (x as f64 - centre).powi(2) + (y as f64 - 24.0).powi(2) < 64.0;
+                let colour = if on { [220, 40, 30] } else { [30, 60, 160] };
+                rgb[p * 3..p * 3 + 3].copy_from_slice(&colour);
+                mask[p] = u8::from(on) * 255;
+            }
+        }
+        std::fs::write(dir.path().join(format!("f{frame}.rgb")), rgb).unwrap();
+        std::fs::write(dir.path().join(format!("m{frame}.u8")), mask).unwrap();
+        observations.push(serde_json::json!({
+            "width": w, "height": h, "rgb_path": format!("f{frame}.rgb"),
+            "camera": {}, "at": frame as f64 * 0.5,
+        }));
+        mask_paths.push(format!("m{frame}.u8"));
+    }
+    let spec = serde_json::json!({
+        "observations": observations,
+        "layers": [
+            { "id": "disc", "mask_paths": mask_paths },
+            { "id": "never_seen", "mask_paths": ["empty.u8", "empty.u8"] },
+        ],
+        "default_depth": 1.4, "fg_relief": 0.06,
+        "bg_grid": [12, 8], "fg_grid": [8, 8], "atlas": [32, 32], "k_handles": 2,
+        "out_dir": "out",
+    });
+    std::fs::write(dir.path().join("empty.u8"), vec![0u8; w * h]).unwrap();
+    let spec_path = dir.path().join("build.json");
+    std::fs::write(&spec_path, spec.to_string()).unwrap();
+
+    let (stdout, stderr, ok) = kerf_direct(&["world", "build", spec_path.to_str().unwrap()]);
+    assert!(
+        ok,
+        "kerf world build failed: stdout={stdout} stderr={stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let objects = report["objects"].as_array().expect("objects");
+    let ids: Vec<&str> = objects
+        .iter()
+        .map(|o| o["bake"]["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        ["bg_shell", "disc"],
+        "a layer no frame shows is left out"
+    );
+    for object in objects {
+        let count = |key: &str, each: u64| {
+            std::fs::metadata(object[key].as_str().unwrap())
+                .unwrap()
+                .len()
+                / each
+        };
+        let vertices = object["bake"]["vertex_count"].as_u64().unwrap();
+        assert_eq!(count("positions_f64_path", 24), vertices);
+        assert_eq!(count("uvs_f32_path", 8), vertices);
+        assert_eq!(
+            count("triangles_u32_path", 12),
+            object["bake"]["triangle_count"].as_u64().unwrap()
+        );
+    }
+    let (shell, disc) = (&objects[0], &objects[1]);
+    assert!(shell["track"].as_array().unwrap().is_empty());
+    assert_eq!(shell["bake"]["vertex_count"], 13 * 9);
+    // The disc: twenty pixels right in half a second, at the same height and depth.
+    let keys = disc["track"].as_array().unwrap();
+    assert_eq!(keys.len(), 2, "{disc}");
+    assert_eq!(keys[1]["at"], 0.5);
+    let at = |key: usize, axis: usize| keys[key]["pose"]["t"][axis].as_f64().unwrap();
+    assert!(at(1, 0) - at(0, 0) > 0.2, "it moves right: {keys:?}");
+    assert!((at(1, 1) - at(0, 1)).abs() < 1e-6 && (at(1, 2) - at(0, 2)).abs() < 1e-6);
+    // In front of the background it covers, back and all.
+    let far = |o: &serde_json::Value, bound: &str| o["bake"][bound][2].as_f64().unwrap();
+    assert!(far(disc, "bbox_max") < far(shell, "bbox_min"), "{report}");
+    assert_eq!(disc["bake"]["handles"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        std::fs::metadata(disc["cage_joints_path"].as_str().unwrap())
+            .unwrap()
+            .len(),
+        disc["bake"]["vertex_count"].as_u64().unwrap() * 8
+    );
+
+    // Two layers of one name, or a grid no picture has cells for, are refused and not built.
+    for (key, value) in [
+        (
+            "layers",
+            serde_json::json!([spec["layers"][0], spec["layers"][0]]),
+        ),
+        ("fg_grid", serde_json::json!([4294967296u64, 4294967296u64])),
+    ] {
+        let mut bad = spec.clone();
+        bad[key] = value;
+        std::fs::write(&spec_path, bad.to_string()).unwrap();
+        let (_, stderr, ok) = kerf_direct(&["world", "build", spec_path.to_str().unwrap()]);
+        assert!(!ok && !stderr.contains("panicked"), "{key}: {stderr}");
+    }
+}
+
+/// `kerf world fill-depth` given a size no map has, or files that are not of the size
+/// given, says so as a usage error and does not crash.
+#[test]
+fn kerf_world_fill_depth_refuses_a_size_its_files_are_not_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty.u8");
+    std::fs::write(&empty, [0u8; 4]).unwrap();
+    // A size no map has is a usage error, not a crash.
+    let (_, stderr, ok) = kerf_direct(&[
+        "world",
+        "fill-depth",
+        "--size",
+        "4294967296x4294967296",
+        "--depth",
+        empty.to_str().unwrap(),
+        "--valid",
+        empty.to_str().unwrap(),
+        "--out",
+        dir.path().join("filled.f32").to_str().unwrap(),
+    ]);
+    assert!(
+        !ok && stderr.contains("--size") && !stderr.contains("panicked"),
+        "{stderr}"
+    );
+    let (_, stderr, ok) = kerf_direct(&[
+        "--errors",
+        "json",
+        "world",
+        "fill-depth",
+        "--size",
+        "2x2",
+        "--depth",
+        empty.to_str().unwrap(),
+        "--valid",
+        empty.to_str().unwrap(),
+        "--out",
+        dir.path().join("filled.f32").to_str().unwrap(),
+    ]);
+    assert!(
+        !ok && stderr.contains("\"USAGE\"") && stderr.contains("16"),
+        "{stderr}"
+    );
 }
 
 #[test]
