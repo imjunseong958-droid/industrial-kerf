@@ -1,7 +1,9 @@
 //! The agent behind the chat: Kerf's own loop on a model API, or Claude Code, run a turn
 //! at a time on the session kept for its conversation, and what its events tell the editor.
 
+mod backend;
 mod native;
+pub(crate) mod server;
 mod versions;
 
 use crate::event::{AgentState, AgentUpdate, ErrorEvent, NextStep, ToolState};
@@ -11,9 +13,10 @@ use crate::{
     claude_code, codex, conversations, emit, error, sessions, steps, AgentRequest, AgentSettings,
     ChatProvider, Command, Event, Shared,
 };
-use kerf_agent::{AgentEvent, AgentSession};
+use backend::Backend;
+pub(crate) use backend::ProviderRef;
+use kerf_agent::AgentEvent;
 use kerf_mcp::permissions::{Mode, Permissions};
-use kerf_mcp::KerfMcpRouter;
 use kerf_runtime::RuntimeClient;
 use native::native_agent;
 use std::collections::VecDeque;
@@ -23,124 +26,75 @@ use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use versions::run_versions;
 
-/// The agent behind a chat: Kerf's own loop on a model API, with the router
-/// its tools run on, or Claude Code.
-pub(crate) enum Agent {
-    Native(Box<AgentSession>, KerfMcpRouter),
-    ClaudeCode(claude_code::ClaudeCodeSession),
-    Codex(codex::CodexSession),
-}
+/// The agent behind a chat, whichever it is: what it is to the bridge is [`Backend`].
+pub(crate) type Agent = Box<dyn Backend>;
 
 /// What stops an agent's turn.
 #[derive(Clone)]
 pub(crate) enum Abort {
-    /// Kerf's own loop, which looks at the flag between its steps.
-    Native(Arc<AtomicBool>),
-    /// Claude Code or Codex, which is stopped as soon as it is asked.
-    ClaudeCode(claude_code::Abort),
+    /// A flag a loop of Kerf's own looks at between its steps.
+    Flag(Arc<AtomicBool>),
+    /// A program run beside the bridge, which is stopped as soon as it is asked.
+    Sidecar(claude_code::Abort),
 }
 
 impl Abort {
     fn abort(&self) {
         match self {
-            Self::Native(abort) => abort.store(true, Ordering::SeqCst),
-            Self::ClaudeCode(abort) => abort.abort(),
+            Self::Flag(abort) => abort.store(true, Ordering::SeqCst),
+            Self::Sidecar(abort) => abort.abort(),
         }
     }
 }
 
-/// What injects mid-turn follow-up messages into a running agent.
+/// What takes something said while an agent's turn runs, by what becomes of it.
 #[derive(Clone)]
 pub(crate) enum Steer {
-    Native(Arc<Mutex<VecDeque<String>>>),
-    ClaudeCode(claude_code::Steer),
-    /// Codex takes one request a turn: what is said meanwhile waits for the next.
-    Codex,
+    /// Taken between the agent's steps: the agent says so itself when it reads it
+    /// ([`AgentEvent::Steered`]), and gives back what it never read.
+    BetweenSteps(Arc<Mutex<VecDeque<String>>>),
+    /// Written straight into the running turn, which says nothing of having read it: the
+    /// bridge says it was sent.
+    Live(claude_code::Steer),
+    /// Not taken: it waits and is the next turn.
+    NextTurn,
 }
 
 impl Steer {
-    fn is_claude(&self) -> bool {
-        matches!(self, Self::ClaudeCode(_))
+    /// Whether what is sent is in the turn from then on with nothing said of it by the
+    /// agent, so that the bridge says it was sent.
+    fn said_by_bridge(&self) -> bool {
+        matches!(self, Self::Live(_))
     }
 
     fn send(&self, text: &str) -> bool {
         match self {
-            Self::Native(queue) => {
+            Self::BetweenSteps(queue) => {
                 queue
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push_back(text.to_owned());
                 true
             }
-            Self::ClaudeCode(steer) => steer.send(text),
-            Self::Codex => false,
+            Self::Live(steer) => steer.send(text),
+            Self::NextTurn => false,
         }
     }
 
     fn close(&self) {
-        if let Self::ClaudeCode(steer) = self {
+        if let Self::Live(steer) = self {
             steer.close();
         }
     }
 
     fn drain_unconsumed(&self) -> Vec<String> {
         match self {
-            Self::Native(queue) => queue
+            Self::BetweenSteps(queue) => queue
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .drain(..)
                 .collect(),
-            Self::ClaudeCode(_) | Self::Codex => Vec::new(),
-        }
-    }
-}
-
-impl Agent {
-    fn abort_handle(&self) -> Abort {
-        match self {
-            Self::Native(session, _) => Abort::Native(session.abort_handle()),
-            Self::ClaudeCode(session) => Abort::ClaudeCode(session.abort_handle()),
-            Self::Codex(session) => Abort::ClaudeCode(session.abort_handle()),
-        }
-    }
-
-    fn steer_handle(&self) -> Steer {
-        match self {
-            Self::Native(session, _) => Steer::Native(session.steer_handle()),
-            Self::ClaudeCode(session) => Steer::ClaudeCode(session.steer_handle()),
-            Self::Codex(_) => Steer::Codex,
-        }
-    }
-
-    /// What its context is counted in: the model's tokens on Claude Code,
-    /// which says how many a request read, or Kerf's own measure of its
-    /// input allowance.
-    fn context_unit(&self) -> &'static str {
-        match self {
-            Self::Native(..) => "units",
-            Self::ClaudeCode(_) | Self::Codex(_) => "tokens",
-        }
-    }
-
-    /// What the next turn may do without asking: the mode the person chose
-    /// in the editor, or their own file's with none. The session goes on, so
-    /// a change of mode keeps what the agent knows of the conversation.
-    fn set_permissions(&mut self, mode: Option<Mode>) {
-        match self {
-            Self::Native(_, router) => router.set_permissions(mode.map(chosen_permissions)),
-            Self::ClaudeCode(session) => session.set_permissions(mode),
-            Self::Codex(session) => session.set_permissions(mode),
-        }
-    }
-
-    fn run_with_events(&mut self, text: &str, emit: impl FnMut(AgentEvent)) -> Result<(), String> {
-        match self {
-            Self::Native(session, _) => session
-                .run_with_events(text, emit)
-                .map(|_| ())
-                .map_err(|error| error.to_string()),
-            Self::ClaudeCode(session) => session.run_with_events(text, emit),
-            Self::Codex(session) => session.run_with_events(text, emit),
+            Self::Live(_) | Self::NextTurn => Vec::new(),
         }
     }
 }
@@ -167,16 +121,23 @@ fn new_agent(
     settings: &AgentSettings,
     tx: &Outbox,
 ) -> Result<Agent, String> {
-    if !settings.cloud && settings.provider == Some(ChatProvider::ClaudeCode) {
-        return claude_code::ClaudeCodeSession::new(directory, binary, settings.model.clone())
-            .map(Agent::ClaudeCode);
-    }
-    if !settings.cloud && settings.provider == Some(ChatProvider::Codex) {
-        return codex::CodexSession::new(directory, binary, settings.model.clone())
-            .map(Agent::Codex);
-    }
-    native_agent(shared, directory, binary, settings, tx)
-        .map(|(session, router)| Agent::Native(Box::new(session), router))
+    let own = |provider| !settings.cloud && settings.provider == Some(provider);
+    Ok(if own(ChatProvider::ClaudeCode) {
+        Box::new(claude_code::ClaudeCodeSession::new(
+            directory,
+            binary,
+            settings.model.clone(),
+        )?)
+    } else if own(ChatProvider::Codex) {
+        Box::new(codex::CodexSession::new(
+            directory,
+            binary,
+            settings.model.clone(),
+        )?)
+    } else {
+        let (session, router) = native_agent(shared, directory, binary, settings, tx)?;
+        Box::new(backend::Native(Box::new(session), router))
+    })
 }
 
 /// Where a tool call is working, for the timeline and picture to follow.
@@ -190,7 +151,7 @@ fn focus_event(name: &str, targets: &kerf_agent::AgentTargetSummary) -> Option<E
 
 /// Whether a finished tool call changed what the timeline shows.
 fn staged_proposal(summary: &kerf_agent::ToolResultSummary) -> bool {
-    summary.proposal.is_some() || summary.status.as_deref() == Some("awaiting_review")
+    summary.proposal.is_some() || summary.awaiting_review()
 }
 
 pub(crate) fn agent_worker(
@@ -504,9 +465,9 @@ impl Turns {
         };
         if let Some(live) = &steering.live {
             if live.send(&text) {
-                let is_claude = live.is_claude();
+                let said_by_bridge = live.said_by_bridge();
                 steering.in_turn.push_back(entry);
-                if is_claude {
+                if said_by_bridge {
                     if events
                         .try_send(Event::Agent(AgentUpdate::Steered {
                             text: prompt.clone(),
@@ -542,7 +503,7 @@ impl Turns {
         let early: Vec<PendingSteer> = steering.early.drain(..).collect();
         for entry in early {
             if steer.send(&entry.text) {
-                if steer.is_claude() {
+                if steer.said_by_bridge() {
                     sent_live.push((entry.prompt.clone(), entry.at));
                 }
                 steering.in_turn.push_back(entry);
@@ -592,7 +553,7 @@ impl Turns {
         }
         let mut claude_steers = Vec::new();
         if let Some(live) = &live {
-            if live.is_claude() {
+            if live.said_by_bridge() {
                 for entry in steering.in_turn.drain(..) {
                     claude_steers.push((entry.prompt, entry.at));
                 }
@@ -804,7 +765,7 @@ impl TurnEvents<'_> {
                 ok,
                 summary,
             } => {
-                if summary.status.as_deref() == Some("awaiting_review") {
+                if summary.awaiting_review() {
                     emit(
                         tx,
                         Event::AgentState {
@@ -842,7 +803,7 @@ impl TurnEvents<'_> {
                 // A script the person is asked to run: a button for it once the turn ends.
                 if ok
                     && steps::tool_name(&name) == "run"
-                    && summary.status.as_deref() == Some("asked")
+                    && summary.asked()
                     && let Some(script) = summary.script.clone()
                     && !self.scripts_asked.contains(&script)
                 {
@@ -851,8 +812,8 @@ impl TurnEvents<'_> {
                 // A making the person is asked to run: a card with Make. What the card shows
                 // is the ask's parts as kerf-mcp kept them, for the ask the agent was answered
                 // with; the agent's words are not read back for them.
-                if let (Some("asked"), Some(media), Some(said)) =
-                    (summary.status.as_deref(), &summary.media, &summary.ask)
+                if let (true, Some(media), Some(said)) =
+                    (summary.asked(), &summary.media, &summary.ask)
                 {
                     let parts = kerf_mcp::kept_ask(self.directory, media, said);
                     if parts.is_none() {
@@ -981,7 +942,7 @@ fn run_turn(
     events: &mut TurnEvents<'_>,
 ) -> Result<(), String> {
     agent.set_permissions(request.permissions);
-    let unit = agent.context_unit();
+    let unit = agent.capabilities().context_unit;
     // `/run <script>` is the person starting a script themself: it runs here, as them, and
     // the agent is told what it did in place of the words.
     // The person's own words are read for it: what they focus on is added to them only
@@ -1007,7 +968,7 @@ fn run_turn(
             Event::Agent(AgentUpdate::Steered { text: prompt, at }),
         );
     }
-    agent.run_with_events(&text, |event| events.hear(event, unit))?;
+    agent.run_with_events(&text, &mut |event| events.hear(event, unit))?;
     // What `run` kept for the person to start: a button each, which sends what they would.
     // Each runs the script as it is now: one changed after this does not run by its button.
     let steps: Vec<NextStep> = events

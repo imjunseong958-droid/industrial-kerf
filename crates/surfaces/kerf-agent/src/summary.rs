@@ -20,6 +20,16 @@ pub struct AgentTargetSummary {
     pub times: Vec<String>,
 }
 
+/// The `status` of a tool result that waits on the person. The tool that answers with one,
+/// the agent that reads it and what shows it to the person all name it from here, so that
+/// what one writes is what another looks for.
+pub mod status {
+    /// An edit staged as a proposal, for the person to accept or reject.
+    pub const AWAITING_REVIEW: &str = "awaiting_review";
+    /// A making or a script kept for the person to start themself.
+    pub const ASKED: &str = "asked";
+}
+
 /// Bounded, human-facing metadata extracted from a tool result. The canonical
 /// result remains in the agent conversation; this summary is the only result
 /// shape exposed through desktop event transport.
@@ -297,6 +307,16 @@ fn compact_error(error: &str) -> String {
 }
 
 impl ToolResultSummary {
+    /// Whether the call staged a proposal that waits for the person's answer.
+    pub fn awaiting_review(&self) -> bool {
+        self.status.as_deref() == Some(status::AWAITING_REVIEW)
+    }
+
+    /// Whether the call kept something for the person to start themself.
+    pub fn asked(&self) -> bool {
+        self.status.as_deref() == Some(status::ASKED)
+    }
+
     pub(crate) fn from_error(error: &str) -> Self {
         Self {
             error: Some(compact_error(error)),

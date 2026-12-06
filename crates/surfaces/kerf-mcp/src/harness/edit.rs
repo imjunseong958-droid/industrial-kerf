@@ -162,7 +162,7 @@ impl KerfMcpRouter {
         // What a person would be asked to make, with what would refuse it: a recipe the edit
         // names is mended here, not after someone has tried to run it. A making is asked of
         // the project, so while this waits for review it says that the proposal comes first.
-        let waiting = result["status"] == "awaiting_review";
+        let waiting = result["status"] == kerf_agent::status::AWAITING_REVIEW;
         let to_make = self.to_make(&applied.project, waiting);
         if !to_make.is_empty() {
             result["toMake"] = json!(to_make);
@@ -463,7 +463,7 @@ impl KerfMcpRouter {
             "supersedes": staged.supersedes,
             "author": staged.author.name,
             "baseRevision": revision,
-            "status": "awaiting_review",
+            "status": kerf_agent::status::AWAITING_REVIEW,
             "script": staged.script,
             "diff": staged.document_diff,
             "check": check,

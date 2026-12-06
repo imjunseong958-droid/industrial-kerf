@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_MAKES: u32 = 5;
 
 /// The variable that names a mode in place of the file's: the editor sets it
-/// for the `kerf-mcp` a chat turn on Claude Code starts.
+/// for the `kerf-mcp` a chat turn on another program (Claude Code, Codex) starts.
 pub const MODE_VARIABLE: &str = "KERF_AGENT_PERMISSIONS";
 
 /// What an agent may do without a person saying yes.
@@ -65,6 +65,39 @@ impl Mode {
             "accept-edits" => Some(Self::AcceptEdits),
             "auto" => Some(Self::Auto),
             _ => None,
+        }
+    }
+}
+
+/// What a mode lets the tools an agent brings with it do. Kerf's own tools hold to a mode
+/// themselves; a program run as the chat's agent (Claude Code, Codex) has tools of its own,
+/// and each such program is started with these two answers, in whatever way it is told
+/// them: by which tools it is given, or by the sandbox it runs in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnTools {
+    /// Whether it writes files in the project. It reads there in every mode.
+    pub writes_project: bool,
+    /// Whether it acts on its own beyond the project's files: runs programs as the person,
+    /// with the network and whatever else they have.
+    pub acts_alone: bool,
+}
+
+impl Mode {
+    /// What the tools an agent brings with it may do in this mode.
+    pub fn own_tools(self) -> OwnTools {
+        match self {
+            Self::Ask => OwnTools {
+                writes_project: false,
+                acts_alone: false,
+            },
+            Self::AcceptEdits => OwnTools {
+                writes_project: true,
+                acts_alone: false,
+            },
+            Self::Auto => OwnTools {
+                writes_project: true,
+                acts_alone: true,
+            },
         }
     }
 }

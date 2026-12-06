@@ -32,15 +32,21 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 
-/// The name the server goes by in Codex's configuration.
-const SERVER: &str = "kerf";
+use crate::agent::server::{self, NAME as SERVER};
 /// The most of Codex's error output kept for a failed turn.
 const MAX_STDERR_BYTES: usize = 4 * 1024;
 
 /// What Codex is told about working in the editor, beyond the instructions `kerf-mcp`
 /// gives every client.
-const EDITOR_GUIDE: &str = "You are Kerf's chat, working in the person's open Kerf editor \
-through the kerf MCP tools (look, edit, render, make, run). Edits you stage are proposals: \
+fn editor_guide() -> String {
+    format!(
+        "You are Kerf's chat, working in the person's open Kerf editor \
+through the kerf MCP tools ({}). {EDITOR_GUIDE}",
+        server::tools_said()
+    )
+}
+
+const EDITOR_GUIDE: &str = "Edits you stage are proposals: \
 the timeline shows them as they grow and the person accepts or rejects them in Kerf. Change \
 the project only through the kerf tools, never by writing project.kerf yourself. Author 3D \
 and 4D worlds as Python with the kerf `run` tool. Your own tools are held to what the \
@@ -243,9 +249,10 @@ fn read(
 /// Codex's sandbox for a turn in `mode`: it reads everywhere its own rules allow and writes
 /// nowhere, or writes in the folder it runs in, the project.
 fn sandbox(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Ask => "read-only",
-        Mode::AcceptEdits | Mode::Auto => "workspace-write",
+    if mode.own_tools().writes_project {
+        "workspace-write"
+    } else {
+        "read-only"
     }
 }
 
@@ -318,7 +325,7 @@ fn arguments(
         "web_search=\"live\"".to_owned(),
         // Its commands get the few variables a shell needs, not Kerf's keys.
         "shell_environment_policy.inherit=\"core\"".to_owned(),
-        format!("developer_instructions={}", toml(EDITOR_GUIDE)),
+        format!("developer_instructions={}", toml(&editor_guide())),
         format!(
             "mcp_servers.{SERVER}.command={}",
             toml(&server.program.to_string_lossy())
@@ -347,7 +354,7 @@ fn arguments(
         format!("mcp_servers.{SERVER}.default_tools_approval_mode=\"approve\""),
     ];
     let mut overrides = overrides.to_vec();
-    if mode != Mode::Auto {
+    if !mode.own_tools().acts_alone {
         // Accepting edits is the project and no more, whatever the person's own Codex
         // settings add for their terminal: no other folder, no network.
         overrides

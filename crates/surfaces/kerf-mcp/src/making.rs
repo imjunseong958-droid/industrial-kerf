@@ -466,7 +466,7 @@ impl KerfMcpRouter {
             // are kept for an editor to show.
             let text = ask.text();
             keep_ask(&self.dir, &ask, &text);
-            answer["status"] = json!("asked");
+            answer["status"] = json!(kerf_agent::status::ASKED);
             answer["ask"] = json!(text);
             answer["make"] = json!(if rolls > 1 {
                 format!(

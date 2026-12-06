@@ -26,14 +26,8 @@ use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-/// The name the server goes by in Claude Code; its tools are `mcp__kerf__*`.
-const SERVER: &str = "kerf";
-const TOOL_PREFIX: &str = "mcp__kerf__";
-/// Explicit tool allowlist covering prefix, wildcard, and qualified MCP names
-/// across Claude Code versions so Kerf's tools are never blocked by permission
-/// mismatches.
-const KERF_TOOLS: &str = "mcp__kerf,mcp__kerf__*,mcp__kerf__look,mcp__kerf__edit,\
-                          mcp__kerf__render,mcp__kerf__make,mcp__kerf__run";
+use crate::agent::server::{self, CLAUDE_PREFIX as TOOL_PREFIX, NAME as SERVER};
+
 /// Claude Code's own tools that only read: the project's files and the web. Every mode
 /// has them, as every mode has `look`.
 const READING_TOOLS: &str = "Read,Glob,Grep,WebSearch,WebFetch";
@@ -45,11 +39,15 @@ const SHELL_TOOLS: &str = "Bash";
 /// Claude Code's own tools a turn in `mode` has: what a mode does not let through is
 /// left out rather than asked for, as a turn runs headless with nobody to answer.
 fn native_tools(mode: Mode) -> String {
-    match mode {
-        Mode::Ask => READING_TOOLS.to_owned(),
-        Mode::AcceptEdits => format!("{READING_TOOLS},{WRITING_TOOLS}"),
-        Mode::Auto => format!("{READING_TOOLS},{WRITING_TOOLS},{SHELL_TOOLS}"),
+    let may = mode.own_tools();
+    let mut tools = vec![READING_TOOLS];
+    if may.writes_project {
+        tools.push(WRITING_TOOLS);
     }
+    if may.acts_alone {
+        tools.push(SHELL_TOOLS);
+    }
+    tools.join(",")
 }
 
 /// Which of its own tools are allowed outright in `mode`: the web, and the shell where an
@@ -59,19 +57,17 @@ fn native_tools(mode: Mode) -> String {
 /// protected folders, would need a yes nobody is there to give, so it is refused. Allowed
 /// by name they would reach every file the person can.
 fn allowed_native_tools(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Ask | Mode::AcceptEdits => "WebSearch,WebFetch",
-        Mode::Auto => "WebSearch,WebFetch,Bash",
+    if mode.own_tools().acts_alone {
+        "WebSearch,WebFetch,Bash"
+    } else {
+        "WebSearch,WebFetch"
     }
 }
 
 /// Claude Code's own permission mode for a turn in `mode`: its default, or the one that
 /// accepts file edits in the project.
 fn permission_mode(mode: Mode) -> Option<&'static str> {
-    match mode {
-        Mode::Ask => None,
-        Mode::AcceptEdits | Mode::Auto => Some("acceptEdits"),
-    }
+    mode.own_tools().writes_project.then_some("acceptEdits")
 }
 /// The most of Claude Code's error output kept for a failed turn.
 const MAX_STDERR_BYTES: usize = 4 * 1024;
@@ -418,7 +414,11 @@ fn arguments(
     session: Option<&str>,
 ) -> Vec<String> {
     let native = native_tools(mode);
-    let allowed = format!("{KERF_TOOLS},{}", allowed_native_tools(mode));
+    let allowed = format!(
+        "{},{}",
+        server::claude_allowlist(),
+        allowed_native_tools(mode)
+    );
     let mut arguments: Vec<String> = [
         "--print",
         "--input-format",
@@ -1053,7 +1053,8 @@ mod tests {
         assert_eq!(after("--tools"), "Read,Glob,Grep,WebSearch,WebFetch");
         assert_eq!(
             after("--allowedTools"),
-            format!("{KERF_TOOLS},WebSearch,WebFetch")
+            "mcp__kerf,mcp__kerf__*,mcp__kerf__look,mcp__kerf__edit,mcp__kerf__render,\
+             mcp__kerf__make,mcp__kerf__run,WebSearch,WebFetch"
         );
         assert!(after("--allowedTools").contains("mcp__kerf__run"));
         assert!(!arguments.contains(&"--permission-mode".to_owned()));

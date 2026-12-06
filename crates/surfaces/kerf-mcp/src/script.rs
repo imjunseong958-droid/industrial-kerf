@@ -105,7 +105,7 @@ impl KerfMcpRouter {
         })?;
         if permissions.mode != crate::permissions::Mode::Auto {
             return Ok(json!({
-                "status": "asked",
+                "status": kerf_agent::status::ASKED,
                 "script": shown,
                 "ask": format!(
                     "The script is saved but was not run: a script runs as the person, so \
