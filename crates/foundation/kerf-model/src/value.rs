@@ -405,6 +405,32 @@ impl Param {
         }));
         (Self::Animated(left), Self::Animated(right))
     }
+
+    /// The same motion with a keyframe at each of `times` too, for a program that keys several
+    /// parameters on the same frames: a curve a new keyframe falls on is cut there as
+    /// [`Self::split`] cuts one. One value throughout, or an expression, is as it was.
+    pub fn keyed_at(&self, times: &[Time]) -> Self {
+        let mut out = self.clone();
+        for &at in times {
+            let Self::Animated(keys) = &out else {
+                return out;
+            };
+            if keys.iter().any(|key| key.at == at) {
+                continue;
+            }
+            let (Self::Animated(mut keys), Self::Animated(after)) = out.split(at) else {
+                return out;
+            };
+            // Each half ends on the cut: the later half's key is the one that goes on from it.
+            keys.pop();
+            keys.extend(after.into_iter().map(|key| Keyframe {
+                at: key.at + at,
+                ..key
+            }));
+            out = Self::Animated(keys);
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -568,6 +594,47 @@ mod tests {
                 let was = text(param.value_at(frames(cut + at)));
                 let is = text(tail.value_at(frames(at)));
                 prop_assert!(same_pose(&was, &is), "tail at {}: {} became {}", at, was, is);
+            }
+        }
+    }
+
+    proptest! {
+        /// Keyed on more frames, a number has a key on each of them and moves as it did: where
+        /// it was before on every frame, to what cutting a curve keeps of it.
+        #[test]
+        fn a_number_keyed_on_more_frames_moves_as_before(
+            keys in proptest::collection::btree_map(
+                0i64..12,
+                (-100i32..100, 0usize..9),
+                1..5,
+            ),
+            more in proptest::collection::btree_set(-2i64..14, 0..6),
+        ) {
+            let eases = [
+                "linear", "hold", "ease", "ease-in", "ease-out",
+                "0.2,0.8,0.4,1", "0.7,0,0.3,1", "0.42,0,0.58,1", "0.3,1.3,0.7,0.9",
+            ];
+            let param = Param::Animated(
+                keys.iter()
+                    .map(|(at, (tenths, ease))| Keyframe {
+                        at: frames(at * 8),
+                        value: Value::Number(f64::from(*tenths) / 10.0),
+                        interp: curve(eases[*ease]),
+                    })
+                    .collect(),
+            );
+            let times: Vec<Time> = more.iter().map(|at| frames(at * 8 + 3)).collect();
+            let keyed = param.keyed_at(&times);
+            let Param::Animated(all) = &keyed else { unreachable!() };
+            prop_assert_eq!(all.len(), keys.len() + times.len());
+            prop_assert!(all.windows(2).all(|pair| pair[0].at < pair[1].at));
+            for at in &times {
+                prop_assert!(all.iter().any(|key| key.at == *at));
+            }
+            for at in -20..120 {
+                let was = param.value_at(frames(at)).as_number().unwrap();
+                let is = keyed.value_at(frames(at)).as_number().unwrap();
+                prop_assert!((was - is).abs() < 4e-2, "at {}: {} became {}", at, was, is);
             }
         }
     }

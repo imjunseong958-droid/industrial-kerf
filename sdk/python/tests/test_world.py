@@ -1827,6 +1827,24 @@ class WithKerf(WorldCase):
         w.sync_from_project(script)
         self.assertEqual([(k.t, k.x, k.y) for k in w.camera.keys], [(0.0, 0.0, 0.0), (0.5, 1.0, 0.5), (1.0, 4.0, 0.0)])
 
+    def test_a_world_at_another_rate_than_its_document_has_the_engines_curve_between_keys(self):
+        """A world that counts 30 frames to the second reads a document written at 24: the
+        camera's key half a second in is on the world's frame 15, and its x there is what the
+        document's eased curve comes to, a quarter of the way, as it is for a world at 24."""
+        self.need_kerf()
+        (self.tmp / "project.kerf").write_text(
+            'kerf 1\nproject name="p"\n\nsequence main rate=24 size=320x180\n  track CAM video\n'
+            "    clip cam gen=camera@1 at=0f dur=48f\n"
+            "      set x={0f:0:ease-in 24f:4} y={0f:0 12f:0.5 24f:0} z=-3\n",
+            encoding="utf-8",
+        )
+        for fps in (24.0, 30.0):
+            w = World(size=(320, 180), fps=fps, duration_s=2.0, out_dir=self.tmp / f"w{fps}")
+            w.sync_from_project(self.tmp)
+            self.assertEqual(
+                [(k.t, k.x, k.y) for k in w.camera.keys], [(0.0, 0.0, 0.0), (0.5, 1.0, 0.5), (1.0, 4.0, 0.0)], fps
+            )
+
     @NEEDS_NUMPY
     def test_an_edit_script_unsays_what_it_resets_and_is_run_in_the_worlds_own_sequence(self):
         """What a script puts back to unsaid (`reset=`, an empty `parent=`) is unsaid in the

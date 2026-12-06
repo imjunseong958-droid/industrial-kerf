@@ -171,6 +171,10 @@ pub(crate) struct EditArgs {
     /// wrote them (`written`).
     #[arg(long)]
     pub(crate) view: bool,
+    /// With `--view`: tell each clip's pose keys (`poseKeys`) on the frames of this rate
+    /// where a sequence has another, for a program that counts its own frames.
+    #[arg(long, requires = "view")]
+    pub(crate) view_fps: Option<f64>,
     /// Stage the edit script as a reviewable `kerfd` proposal instead of modifying `project.kerf` directly.
     #[arg(long)]
     pub(crate) propose: bool,
@@ -589,53 +593,134 @@ fn extract_suggested_scripts(diags: &[kerf_model::Diagnostic]) -> Vec<Value> {
     fixes
 }
 
-/// What each keyed number of a clip comes to on the frames where another of its parameters
-/// has a key and it has none, as `{parameter: [[frame, value], …]}`: a program that reads a
-/// clip key by key (a pose from its x, y and turn) has the curve's own value there, and not
-/// a straight line of its own between two keys that ease. None for a clip whose keyed
-/// numbers all have their keys on the same frames. A frame is `1 / fps` seconds: a key
-/// written between two frames names its frame, and the value told is the frame's.
-fn between_keys(
-    props: &std::collections::BTreeMap<String, kerf_protocol::ViewParam>,
-    fps: f64,
+/// The parameters that place a clip, in the order a clip that moves along one path
+/// (`geodesic=true`) looks to them for how it eases from a key, and then those keyed on the
+/// same frames with them.
+fn pose_names(
+    clip: &kerf_protocol::ViewClip,
+) -> (&'static [&'static str], &'static [&'static str]) {
+    if clip.kind == "generator" && clip.fx.as_deref() == Some("camera") {
+        (&["pan", "tilt", "roll", "x", "y", "z"], &["fov"])
+    } else {
+        (&["rotate_x", "rotate_y", "rotation", "x", "y", "z"], &[])
+    }
+}
+
+/// A clip's keyed pose numbers, each with a key on every frame where any of them has one, as
+/// `{parameter: [[frame, value, easing], …]}`: for a program that keeps a pose per frame (a
+/// world) and writes each back as it read it. A key a parameter did not have is where its
+/// curve was at that frame, and the curve is cut there in two that draw it as before
+/// ([`kerf_model::Param::keyed_at`]). A clip on one path eases every number alike, as the
+/// first of `lead` with a key on the frame says, and that is the easing told for all of
+/// them. None for a clip with no keyed pose number.
+///
+/// Frames are the sequence's, or with `fps` those of that rate: a key is then on the frame
+/// nearest it (a half going to the later one), where two keys meet the first's value and
+/// the last's easing stand, and a frame is `frame / fps` seconds.
+fn pose_keys(
+    clip: &kerf_protocol::ViewClip,
+    rate: kerf_model::Rate,
+    fps: Option<f64>,
 ) -> Option<Value> {
-    let keyed: Vec<(&String, &kerf_protocol::ViewParam)> = props
+    use kerf_model::{Interp, Keyframe, Param, Time};
+    let (lead, others) = pose_names(clip);
+    let frame_of = |key: &kerf_protocol::ViewKey| match fps {
+        Some(fps) => ((key.at * fps + 0.5).floor() as i64).max(0),
+        None => key.frame,
+    };
+    let time_of = |frame: i64| match fps {
+        Some(fps) => Time::from_seconds(frame as f64 / fps),
+        None => Some(rate.time_of(frame)),
+    };
+    let keyed: Vec<(&str, &[kerf_protocol::ViewKey])> = lead
         .iter()
-        .filter(|(_, param)| !param.keys().is_empty())
+        .chain(others)
+        .filter_map(|name| Some((*name, clip.props.get(*name)?.keys())))
+        .filter(|(_, keys)| !keys.is_empty() && keys.iter().all(|key| key.value.is_number()))
         .collect();
+    if keyed.is_empty() {
+        return None;
+    }
     let frames: std::collections::BTreeSet<i64> = keyed
         .iter()
-        .flat_map(|(_, param)| param.keys().iter().map(|key| key.frame))
+        .flat_map(|(_, keys)| keys.iter().map(frame_of))
         .collect();
-    let between: serde_json::Map<String, Value> = keyed
-        .iter()
-        .filter(|(_, param)| param.keys().iter().all(|key| key.value.is_number()))
-        .filter_map(|(name, param)| {
-            let own: std::collections::BTreeSet<i64> =
-                param.keys().iter().map(|key| key.frame).collect();
-            let values: Vec<Value> = frames
-                .iter()
-                .filter(|frame| !own.contains(frame))
-                .filter_map(|frame| {
-                    // A number too large to be one is left unsaid.
-                    let value = param.value_at(*frame as f64 / fps).as_f64()?;
-                    Some(json!([frame, value]))
+    let one_path = matches!(
+        clip.props.get("geodesic").and_then(|param| param.value()),
+        Some(Value::Bool(true))
+    );
+    // The easing a clip on one path takes from `frame`.
+    let leading = |frame: i64| {
+        lead.iter()
+            .find_map(|name| {
+                let (_, keys) = keyed.iter().find(|(keyed, _)| keyed == name)?;
+                keys.iter().rev().find(|key| frame_of(key) == frame)
+            })
+            .map_or(Interp::Linear, |key| key.interp)
+    };
+    let mut said = serde_json::Map::new();
+    for (name, keys) in &keyed {
+        let mut own: std::collections::BTreeMap<i64, (f64, Interp)> = Default::default();
+        for key in *keys {
+            let value = key.value.as_f64()?;
+            own.entry(frame_of(key))
+                .and_modify(|(_, interp)| *interp = key.interp)
+                .or_insert((value, key.interp));
+        }
+        // Its keys where this reading puts them, one to a frame, and then cut at the frames
+        // of the others.
+        let placed: Vec<Keyframe> = own
+            .iter()
+            .map(|(frame, (value, interp))| {
+                Some(Keyframe {
+                    at: time_of(*frame)?,
+                    value: kerf_model::Value::Number(*value),
+                    interp: *interp,
                 })
-                .collect();
-            (!values.is_empty()).then(|| ((*name).clone(), Value::Array(values)))
-        })
-        .collect();
-    (!between.is_empty()).then_some(Value::Object(between))
+            })
+            .collect::<Option<_>>()?;
+        let cuts: Vec<Time> = frames
+            .iter()
+            .filter(|frame| !own.contains_key(frame))
+            .map(|frame| time_of(*frame))
+            .collect::<Option<_>>()?;
+        let Param::Animated(all) = Param::Animated(placed).keyed_at(&cuts) else {
+            return None;
+        };
+        let mut all = all;
+        all.sort_by_key(|key| key.at);
+        let listed: Vec<Value> = frames
+            .iter()
+            .zip(&all)
+            .map(|(frame, key)| {
+                let interp = if one_path {
+                    leading(*frame)
+                } else {
+                    key.interp
+                };
+                json!([
+                    frame,
+                    key.value.as_number().unwrap_or_default(),
+                    interp.name()
+                ])
+            })
+            .collect();
+        said.insert((*name).to_owned(), Value::Array(listed));
+    }
+    Some(Value::Object(said))
 }
 
 /// `project` as the engine reads it, for a program that would otherwise read the text
 /// itself: each sequence's timeline view (the one the editor draws from), the media as
 /// written and the retired ids. A clip's keyed parameters are also there as `text` writes
-/// them (`written`), for a program that writes the document back.
+/// them (`written`), for a program that writes the document back, and its pose numbers
+/// keyed frame by frame (`poseKeys`, [`pose_keys`]): on the sequence's frames, or on those
+/// of `pose_fps` in a sequence of another rate, which then says so (`poseFps`).
 fn document_view(
     project: &kerf_model::Project,
     catalog: &kerf_model::Catalog,
     text: &str,
+    pose_fps: Option<f64>,
 ) -> Value {
     let written = kerf_lang::keyed_as_written(text);
     let sequences: Vec<Value> = project
@@ -647,11 +732,20 @@ fn document_view(
                 catalog,
                 Some(sequence.id.as_str()),
             );
-            let between: std::collections::HashMap<&str, Value> = view
+            // A rate a program holds as a number is the sequence's where the document's own
+            // words for that number come to it: `29.97` is 30000/1001.
+            let pose_fps = pose_fps.filter(|fps| {
+                fps.is_finite()
+                    && *fps > 0.0
+                    && kerf_model::Rate::parse(&fps.to_string()).ok() != Some(sequence.rate)
+            });
+            let pose: std::collections::HashMap<&str, Value> = view
                 .tracks
                 .iter()
                 .flat_map(|track| &track.clips)
-                .filter_map(|clip| Some((clip.id.as_str(), between_keys(&clip.props, view.fps)?)))
+                .filter_map(|clip| {
+                    Some((clip.id.as_str(), pose_keys(clip, sequence.rate, pose_fps)?))
+                })
                 .collect();
             let mut tracks = json!(view.tracks);
             for clip in tracks
@@ -662,8 +756,8 @@ fn document_view(
                 .flatten()
             {
                 let id = clip["id"].as_str().unwrap_or_default().to_owned();
-                if let Some(between) = between.get(id.as_str()) {
-                    clip["between"] = between.clone();
+                if let Some(pose) = pose.get(id.as_str()) {
+                    clip["poseKeys"] = pose.clone();
                 }
                 let as_written: serde_json::Map<String, Value> = written
                     .iter()
@@ -674,7 +768,7 @@ fn document_view(
                     clip["written"] = Value::Object(as_written);
                 }
             }
-            json!({
+            let mut said = json!({
                 "id": sequence.id.as_str(),
                 "rate": view.rate,
                 "fps": view.fps,
@@ -684,7 +778,11 @@ fn document_view(
                 "start": view.start,
                 "duration": view.duration,
                 "tracks": tracks,
-            })
+            });
+            if let Some(fps) = pose_fps {
+                said["poseFps"] = json!(fps);
+            }
+            said
         })
         .collect();
     json!({
@@ -705,6 +803,7 @@ pub(crate) fn run_check(
     requested_dir: Option<&Path>,
     apply_fixes: bool,
     view: bool,
+    view_fps: Option<f64>,
 ) -> Result<()> {
     // `-` is the document on stdin, for a program that holds one it has not written.
     let piped = project == Some(Path::new("-"));
@@ -777,7 +876,8 @@ pub(crate) fn run_check(
         Ok(mut parsed) => {
             let fixes = extract_suggested_scripts(&parsed.warnings);
             // As the document writes it: before its paths are made the folder's.
-            let read = view.then(|| document_view(&parsed.project, &catalog, &current_text));
+            let read =
+                view.then(|| document_view(&parsed.project, &catalog, &current_text, view_fps));
             parsed.project.resolve_paths(&catalog, folder);
             let missing_media: Vec<Value> = parsed
                 .project
@@ -859,7 +959,7 @@ pub(crate) fn run_check(
                 && let Ok((project, _)) =
                     kerf_lang::parse_document_as_far_as_read(&current_text, &catalog)
             {
-                out["view"] = document_view(&project, &catalog, &current_text);
+                out["view"] = document_view(&project, &catalog, &current_text, view_fps);
             }
             crate::say!("{}", serde_json::to_string(&out)?);
             bail!("{} validation error(s) in {}", errors.len(), path.display());
@@ -1257,7 +1357,7 @@ pub(crate) fn run_edit(
         payload["expanded"] = json!(expanded);
     }
     if args.view {
-        payload["view"] = document_view(&applied.project, &catalog, &after_text);
+        payload["view"] = document_view(&applied.project, &catalog, &after_text, args.view_fps);
         payload["sets"] = json!(script_sets(&applied, &expanded));
     }
     crate::say!("{}", serde_json::to_string_pretty(&payload)?);
