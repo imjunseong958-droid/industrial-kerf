@@ -11,10 +11,9 @@
 //! Where no `kerf-mcp` program is found the editor is the server instead,
 //! run again with `--serve-mcp`.
 
-use crate::collab::program_path;
 use crate::event::as_said;
-use kerf_agent::{summarize_targets, summarize_tool_result, AgentEvent, ToolResultSummary};
-use kerf_engine::process::sidecar::{Sidecar, Stopper, GRACE};
+use kerf_agent::{summarize_targets, AgentEvent, ToolResultSummary};
+use kerf_engine::process::sidecar::Sidecar;
 use kerf_mcp::permissions::{Mode, MODE_VARIABLE};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
@@ -23,10 +22,13 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
-use crate::agent::server::{self, CLAUDE_PREFIX as TOOL_PREFIX, NAME as SERVER};
+use crate::agent::program::{result_summary_of, Abort};
+use crate::agent::server::{
+    self, find_kerf_mcp, McpProgram, CLAUDE_PREFIX as TOOL_PREFIX, NAME as SERVER,
+};
 
 /// Claude Code's own tools that only read: the project's files and the web. Every mode
 /// has them, as every mode has `look`.
@@ -294,71 +296,6 @@ impl ClaudeCodeSession {
         }
         self.steer.close();
         Ok((stream, errors))
-    }
-}
-
-/// What stops a session's turns. The turn running is stopped as soon as it
-/// is asked, as a cancelled sidecar is: Claude Code and what it started are
-/// asked to end (SIGTERM to their process group on Unix), and what is left
-/// of them after [`GRACE`] is killed.
-#[derive(Clone, Default)]
-pub(crate) struct Abort(Arc<Mutex<Stopping>>);
-
-#[derive(Default)]
-struct Stopping {
-    /// The turn was asked to stop.
-    asked: bool,
-    /// Claude Code, while it runs the turn.
-    running: Option<Stopper>,
-}
-
-impl Abort {
-    /// Stop the turn running, without waiting for it to end.
-    pub(crate) fn abort(&self) {
-        let mut stopping = self.stopping();
-        stopping.asked = true;
-        if let Some(claude) = stopping.running.take() {
-            stop(claude);
-        }
-    }
-
-    fn stopping(&self) -> MutexGuard<'_, Stopping> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// A turn begins: what was asked of the one before is over.
-    pub(crate) fn begin(&self) {
-        *self.stopping() = Stopping::default();
-    }
-
-    /// Claude Code has started the turn: stopped at once if it was asked to
-    /// stop while it started.
-    pub(crate) fn runs(&self, claude: Stopper) {
-        let mut stopping = self.stopping();
-        if stopping.asked {
-            stop(claude);
-        } else {
-            stopping.running = Some(claude);
-        }
-    }
-
-    /// The turn is over; whether it was asked to stop.
-    pub(crate) fn over(&self) -> bool {
-        let mut stopping = self.stopping();
-        stopping.running = None;
-        stopping.asked
-    }
-}
-
-/// Ask Claude Code and what it started to end, and kill what is left of
-/// them after [`GRACE`], on a thread of its own: whoever asked does not wait.
-fn stop(claude: Stopper) {
-    claude.ask_to_end();
-    let waiting = thread::Builder::new()
-        .name("kerf-claude-code-stop".into())
-        .spawn(move || claude.kill_after(GRACE));
-    if waiting.is_err() {
-        claude.kill();
     }
 }
 
@@ -869,23 +806,6 @@ fn result_summary(content: &ResultContent, ok: bool) -> ToolResultSummary {
     result_summary_of(&texts, ok)
 }
 
-/// What Kerf's answer says, from the text blocks of a tool's result.
-pub(crate) fn result_summary_of(texts: &[&str], ok: bool) -> ToolResultSummary {
-    let values: Vec<Value> = texts
-        .iter()
-        .map(|text| {
-            serde_json::from_str(text).unwrap_or_else(|_| {
-                if ok {
-                    Value::Null
-                } else {
-                    json!({"error": text})
-                }
-            })
-        })
-        .collect();
-    summarize_tool_result(&Value::Array(values))
-}
-
 fn failed_turn(code: Option<i32>, errors: &str) -> String {
     let errors = errors.trim();
     let lower = errors.to_lowercase();
@@ -932,76 +852,6 @@ fn find_claude() -> Option<PathBuf> {
     candidates.push(PathBuf::from("/opt/homebrew/bin").join(name));
     candidates.push(PathBuf::from("/usr/local/bin").join(name));
     candidates.into_iter().find(|path| path.is_file())
-}
-
-/// The program that serves Kerf's tools over MCP, and what it is given before `--dir`.
-pub(crate) struct McpProgram {
-    pub(crate) program: PathBuf,
-    pub(crate) args: &'static [&'static str],
-}
-
-impl McpProgram {
-    /// The program `path` names, given nothing before `--dir`.
-    #[cfg(test)]
-    pub(crate) fn named(path: &str) -> Self {
-        Self {
-            program: path.into(),
-            args: &[],
-        }
-    }
-}
-
-/// The editor's argument that has it serve Kerf's tools as `kerf-mcp` does, without a window:
-/// `kerf-editor --serve-mcp --dir <project>`, which [`serve_mcp`](crate::serve_mcp) answers.
-pub const SERVE_MCP: &str = "--serve-mcp";
-
-/// `KERF_MCP_BIN`, then `kerf-mcp` beside kerfd, then beside this program, then the editor
-/// itself, which serves the same tools: a `kerf-mcp` that was never built, or that is not
-/// where kerfd is, does not keep Claude Code from them.
-pub(crate) fn find_kerf_mcp(kerfd: &Path) -> Option<McpProgram> {
-    let program = std::env::current_exe().ok();
-    mcp_program(
-        std::env::var_os("KERF_MCP_BIN").map(PathBuf::from),
-        program_path(kerfd, std::env::var_os("PATH").as_deref()).as_deref(),
-        program.as_deref(),
-    )
-}
-
-fn mcp_program(
-    named: Option<PathBuf>,
-    kerfd: Option<&Path>,
-    program: Option<&Path>,
-) -> Option<McpProgram> {
-    if let Some(named) = named.filter(|path| !path.as_os_str().is_empty()) {
-        return Some(McpProgram {
-            program: named,
-            args: &[],
-        });
-    }
-    let name = if cfg!(windows) {
-        "kerf-mcp.exe"
-    } else {
-        "kerf-mcp"
-    };
-    let beside = [kerfd, program]
-        .into_iter()
-        .flatten()
-        .filter_map(|path| Some(path.parent()?.join(name)))
-        .find(|path| path.is_file());
-    if let Some(beside) = beside {
-        return Some(McpProgram {
-            program: beside,
-            args: &[],
-        });
-    }
-    // Only the editor reads the argument: a test's program, or another that loads this
-    // library, is not one to run as a server.
-    let editor =
-        program.filter(|path| path.file_stem().is_some_and(|stem| stem == "kerf-editor"))?;
-    Some(McpProgram {
-        program: editor.to_owned(),
-        args: &[SERVE_MCP],
-    })
 }
 
 #[cfg(test)]

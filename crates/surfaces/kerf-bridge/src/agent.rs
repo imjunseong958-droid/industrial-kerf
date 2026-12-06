@@ -3,6 +3,7 @@
 
 mod backend;
 mod native;
+pub(crate) mod program;
 pub(crate) mod server;
 mod versions;
 
@@ -35,7 +36,7 @@ pub(crate) enum Abort {
     /// A flag a loop of Kerf's own looks at between its steps.
     Flag(Arc<AtomicBool>),
     /// A program run beside the bridge, which is stopped as soon as it is asked.
-    Sidecar(claude_code::Abort),
+    Sidecar(program::Abort),
 }
 
 impl Abort {
@@ -106,12 +107,6 @@ fn chosen_permissions(mode: Mode) -> Permissions {
         mode,
         ..Permissions::load().unwrap_or_default()
     }
-}
-
-/// The mode a request names: `ask`, `accept-edits` or `auto`. A name that is
-/// none of them asks, never lets more through.
-pub(crate) fn permission_mode(name: Option<&str>) -> Option<Mode> {
-    name.map(|name| Mode::named(name).unwrap_or(Mode::Ask))
 }
 
 fn new_agent(

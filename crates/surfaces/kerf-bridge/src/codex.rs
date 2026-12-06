@@ -21,7 +21,8 @@
 //! `codex exec` takes one request and ends: a message sent while a turn runs is not heard
 //! by it, and becomes the next turn.
 
-use crate::claude_code::{find_kerf_mcp, result_summary_of, Abort, McpProgram};
+use crate::agent::program::{result_summary_of, Abort};
+use crate::agent::server::{find_kerf_mcp, McpProgram};
 use kerf_agent::{summarize_targets, AgentEvent, ToolResultSummary};
 use kerf_engine::process::sidecar::Sidecar;
 use kerf_mcp::permissions::{Mode, MODE_VARIABLE};

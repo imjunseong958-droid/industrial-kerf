@@ -2250,7 +2250,7 @@ impl Session {
             focus: Some(focus.clone()),
             conversation: self.conversation.clone(),
             at: stamp.filter(|at| at.is_finite()),
-            permissions: Some(self.prefs.permissions.wire().to_owned()),
+            permissions: Some(self.prefs.permissions.mode()),
             settings: self.agent_settings(),
         };
         let sent = self.send(command);
