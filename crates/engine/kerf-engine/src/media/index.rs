@@ -254,23 +254,40 @@ pub fn small_grey_frames(
     size: (u32, u32),
     each: impl FnMut(f64, &[u8]),
 ) -> Result<()> {
-    frames_with(resolve_ffmpeg_bin(), src, rate, size, ("gray", 1), each)
+    frames_with(
+        resolve_ffmpeg_bin(),
+        src,
+        Some(rate),
+        size,
+        ("gray", 1),
+        each,
+    )
 }
 
 /// The size the picture is read at to find its bright frames: the mean of a frame is what
 /// is asked, and it is the same at any size.
 const BRIGHT_SIZE: (u32, u32) = (64, 36);
 
-/// When the picture of `src` is bright all over: the seconds of each frame, read at `rate`
-/// a second, whose mean grey is `luma` (of 255) or more. A white flash, a fade to white.
-pub fn bright_frames(src: &Path, rate: u32, luma: f64) -> Result<Vec<f64>> {
+/// When the picture of `src` is bright all over: the seconds of each of its frames whose
+/// mean grey is `luma` (of 255) or more, a frame being `1 / rate` seconds after the one
+/// before it. A white flash, a fade to white. Every frame of the file is read once, as it
+/// was decoded, so a flash of one frame is one time.
+pub fn bright_frames(src: &Path, rate: f64, luma: f64) -> Result<Vec<f64>> {
     let mut bright = Vec::new();
-    small_grey_frames(src, rate.max(1), BRIGHT_SIZE, |at, grey| {
+    let read = |frame: f64, grey: &[u8]| {
         let sum: u64 = grey.iter().map(|level| u64::from(*level)).sum();
         if sum as f64 / grey.len() as f64 >= luma {
-            bright.push(at);
+            bright.push(frame / rate);
         }
-    })?;
+    };
+    frames_with(
+        resolve_ffmpeg_bin(),
+        src,
+        None,
+        BRIGHT_SIZE,
+        ("gray", 1),
+        read,
+    )?;
     Ok(bright)
 }
 
@@ -281,7 +298,14 @@ pub fn small_color_frames(
     size: (u32, u32),
     each: impl FnMut(f64, &[u8]),
 ) -> Result<()> {
-    frames_with(resolve_ffmpeg_bin(), src, rate, size, ("rgba", 4), each)
+    frames_with(
+        resolve_ffmpeg_bin(),
+        src,
+        Some(rate),
+        size,
+        ("rgba", 4),
+        each,
+    )
 }
 
 /// One frame of the picture of `src`, the first at or after `seconds` in, as `width` by `height`
@@ -324,11 +348,17 @@ pub fn small_color_frame(src: &Path, seconds: f64, (width, height): (u32, u32)) 
 fn frames_with(
     ffmpeg: &str,
     src: &Path,
-    rate: u32,
+    rate: Option<u32>,
     (width, height): (u32, u32),
     (format, bytes): (&str, usize),
     mut each: impl FnMut(f64, &[u8]),
 ) -> Result<()> {
+    // At a rate, FFmpeg makes that many frames a second of the file's own; at none, each of
+    // the file's own frames comes once, as it was decoded.
+    let (resampled, as_decoded): (String, &[&str]) = match rate {
+        Some(rate) => (format!("fps={rate},"), &[]),
+        None => (String::new(), &["-fps_mode", "passthrough"]),
+    };
     // It decodes the whole of the file: a sidecar, ended with the work whichever way that ends.
     // No token reaches it, so a held Ctrl-C reaches it instead.
     let mut child = sidecar::Sidecar::start_uncancellable(
@@ -337,7 +367,8 @@ fn frames_with(
             .args(["-hide_banner", "-loglevel", "error", "-i"])
             .arg(src)
             .args(["-map", "0:v:0", "-vf"])
-            .arg(format!("fps={rate},scale={width}:{height},format={format}"))
+            .arg(format!("{resampled}scale={width}:{height},format={format}"))
+            .args(as_decoded)
             .args(["-f", "rawvideo", "-"])
             // Not this process's own: in a process group of its own, FFmpeg reading a terminal
             // there would be stopped.
@@ -353,7 +384,8 @@ fn frames_with(
     let mut grey = vec![0u8; (width * height) as usize * bytes];
     let mut frame = 0u64;
     while std::io::Read::read_exact(&mut stdout, &mut grey).is_ok() {
-        each(frame as f64 / f64::from(rate), &grey);
+        // With no rate asked for, which frame it is, counted from 0.
+        each(frame as f64 / rate.map_or(1.0, f64::from), &grey);
         frame += 1;
     }
     drop(stdout);
@@ -921,7 +953,7 @@ mod tests {
             let result = frames_with(
                 &ffmpeg,
                 Path::new("in.mp4"),
-                2,
+                Some(2),
                 (4, 2),
                 ("gray", 1),
                 |_, _| frames += 1,

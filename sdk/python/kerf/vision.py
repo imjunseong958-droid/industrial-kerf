@@ -542,7 +542,7 @@ def analyze_video_beats_and_cuts(
             DeprecationWarning,
             stacklevel=2,
         )
-    ran = _kerf_ran(_find_kerf_bin(), ["index", str(vp), "--flash-luma", repr(float(flash_luma))])
+    ran = _kerf_ran(_find_kerf_bin(), ["index", str(vp), f"--flash-luma={float(flash_luma)!r}"])
     said = json.loads(ran.stdout)
     duration = float(said.get("duration") or 0.0)
     fps = float(said.get("rate") or 0.0)

@@ -8,6 +8,7 @@
 //! instead of writing the file; `run` passes `--kerfd` on to the Python script it runs.
 
 use anyhow::{anyhow, bail, Result};
+use kerf_engine::media::derivatives::DerivativeCache;
 use kerf_engine::render::still::{
     load_project_document, load_project_document_with_catalog, parse_pass,
     render_frame_png_with_catalog, write_multipass_bundle_with_catalog, FrameOptions,
@@ -736,6 +737,12 @@ pub(crate) fn run_loudness(
     Ok(())
 }
 
+/// The folder of Kerf's cache that keeps what is derived of a file with no project.
+const DERIVED_WITH_NO_PROJECT: &str = "derived";
+
+/// No picture has more frames a second than this: a rate above it is a clock's.
+const MOST_FRAMES_A_SECOND: f64 = 1000.0;
+
 /// `kerf index <media>`: what the engine reads of a media file by itself, as one line of JSON.
 /// What it makes is kept in the project's cache (`--dir`), or in Kerf's own with no project.
 pub(crate) fn run_index(
@@ -752,11 +759,21 @@ pub(crate) fn run_index(
     if flash_luma.is_some_and(|luma| !(0.0..=255.0).contains(&luma)) {
         return Err(crate::coded("USAGE", "--flash-luma is from 0 to 255"));
     }
-    let kept = match requested_dir {
-        Some(directory) => directory.to_owned(),
-        None => kerf_paths::cache_dir().unwrap_or_else(std::env::temp_dir),
+    // In the project's cache with a project, else in Kerf's own (`kerf cache clean` empties it).
+    let cache = match requested_dir {
+        Some(directory) if directory.is_dir() => DerivativeCache::new(directory),
+        Some(directory) => {
+            return Err(crate::coded(
+                "USAGE",
+                format!("--dir {} is no folder", directory.display()),
+            ));
+        }
+        None => DerivativeCache::at(
+            kerf_paths::cache_dir()
+                .unwrap_or_else(|| std::env::temp_dir().join("kerf"))
+                .join(DERIVED_WITH_NO_PROJECT),
+        ),
     };
-    let cache = kerf_engine::media::derivatives::DerivativeCache::new(kept);
     let probe = kerf_engine::info(&media.to_string_lossy())?;
     let index = kerf_engine::media_index(media, &cache, &CancellationToken::new())?;
     let mut said = serde_json::to_value(&index)?;
@@ -768,16 +785,14 @@ pub(crate) fn run_index(
     }
     said["media"] = serde_json::json!(kerf_paths::canonicalize(media)?);
     said["duration"] = serde_json::json!(probe.duration);
-    said["rate"] = serde_json::json!(probe.fps);
+    // A picture that is a cover on a sound file has a clock's rate and no frames a second.
+    let rate = probe
+        .fps
+        .filter(|rate| probe.width.is_some() && *rate > 0.0 && *rate <= MOST_FRAMES_A_SECOND);
+    said["rate"] = serde_json::json!(rate);
     if let Some(luma) = flash_luma {
-        said["flashes"] = match probe
-            .fps
-            .filter(|rate| probe.width.is_some() && *rate > 0.0)
-        {
-            Some(rate) => {
-                let rate = rate.round().max(1.0) as u32;
-                serde_json::json!(kerf_engine::bright_frames(media, rate, luma)?)
-            }
+        said["flashes"] = match rate {
+            Some(rate) => serde_json::json!(kerf_engine::bright_frames(media, rate, luma)?),
             None => serde_json::json!([]),
         };
     }
@@ -1425,7 +1440,7 @@ pub(crate) fn run_cache_clean() -> Result<()> {
     };
     let mut removed_files = 0u64;
     let mut removed_bytes = 0u64;
-    for sub in ["frames", "sections"] {
+    for sub in ["frames", "sections", DERIVED_WITH_NO_PROJECT] {
         let dir = root.join(sub);
         if !dir.exists() {
             continue;

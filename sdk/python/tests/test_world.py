@@ -1860,8 +1860,10 @@ class WithKerf(WorldCase):
             + ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(clip)],
             check=True,
         )
-        read = kerf.analyze_video_beats_and_cuts(clip, flash_luma=228.0)
-        said = json.loads(self.kerf("index", str(clip), "--flash-luma", "228"))
+        # What the engine keeps of the clip, it keeps in this test's folder.
+        with mock.patch.dict(os.environ, {"KERF_PROJECT_DIR": str(self.tmp)}):
+            read = kerf.analyze_video_beats_and_cuts(clip, flash_luma=228.0)
+            said = json.loads(self.kerf("index", str(clip), "--flash-luma", "228"))
         for ours, theirs in (("cuts_s", "cuts"), ("flashes_s", "flashes"), ("onsets_s", "onsets"), ("beats_s", "beats")):
             self.assertEqual(read[ours], [round(t, 3) for t in said[theirs]], ours)
         self.assertEqual(read["cuts_s"], [2.0, 2.1])

@@ -311,9 +311,13 @@ where it starts, and Detach; a line joins a follower to the clip it follows,
 and while a clip is dragged what it would take along moves with it.
 
 `kerf index <media>` prints that index for any file, with no project: one line
-of JSON with its `cuts`, `pauses`, `peaks`, `onsets`, `tempo`, `beats`,
-`kicks` and `snares` in seconds, its `duration` and `rate`, and with
+of JSON with its `cuts`, `pauses` (each a start and an end), `onsets`, `beats`,
+`kicks` and `snares` in seconds, its `peaks` (`at`, `level`), its `tempo`
+(`bpm`, `first`, `confidence`, or null with no steady one), its `duration` and
+its `rate` in frames a second (null with no picture), and with
 `--flash-luma <0-255>` the frames that are that bright all over (`flashes`).
+What it derives is kept in the project's cache with `--dir`, else in Kerf's
+own, which `kerf cache clean` empties.
 The Python package's `analyze_video_beats_and_cuts` is this command.
 
 When media is imported, `kerfd` indexes it in the background — one FFmpeg

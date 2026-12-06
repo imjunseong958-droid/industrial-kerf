@@ -1491,13 +1491,21 @@ fn direct_export_and_missing_glyph_check_work_without_kerfd() {
     // no cuts, and no flashes to look for; a file that is not there is said by its code.
     let (stdout, stderr, ok) = kerf_direct_in(
         Some(direct_dir.path()),
-        &["index", "media/tone.wav", "--flash-luma", "200"],
+        &[
+            "--dir",
+            ".",
+            "index",
+            "media/tone.wav",
+            "--flash-luma",
+            "200",
+        ],
     );
     assert!(ok, "`kerf index` failed: stderr={stderr}");
     let index: serde_json::Value = serde_json::from_str(stdout.trim()).expect("one line of JSON");
     assert_eq!(index["duration"], 0.5, "{index}");
     assert_eq!(index["cuts"], serde_json::json!([]), "{index}");
     assert_eq!(index["flashes"], serde_json::json!([]), "{index}");
+    assert_eq!(index["rate"], serde_json::Value::Null, "{index}");
     for list in ["pauses", "peaks", "onsets", "beats", "kicks", "snares"] {
         assert!(index[list].is_array(), "{list}: {index}");
     }
