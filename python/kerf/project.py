@@ -234,6 +234,31 @@ def _read_document(doc_text: str, folder: str | None = None) -> dict[str, Any]:
     return said["view"]
 
 
+def read_project(path: str | Path | None = None) -> dict[str, Any]:
+    """The project's document as the engine reads it, as data to compute on.
+
+    `path` is a `.kerf` file or a project folder (its `project.kerf`); with none it is the
+    project a script was run in (`KERF_PROJECT_DIR`, else the current folder). The answer has
+    `media` (`id`, `path`), `retired` ids and `sequences`, each with its `rate`, `fps`,
+    `width`, `height`, `start`, `duration` and `tracks` of clips with their times in seconds
+    and frames and their parameters' values and keyframes.
+
+    Raises `FileNotFoundError` when there is no document there, `DocumentError` with the
+    engine's own words for one it does not take, and `EngineUnavailable` when no `kerf`
+    answers.
+    """
+    target = Path(path if path is not None else os.environ.get("KERF_PROJECT_DIR") or ".")
+    if target.is_dir():
+        target = target / "project.kerf"
+    # A file some editors save opens with a byte-order mark, which is no part of the document.
+    text = target.read_text(encoding="utf-8-sig")
+    try:
+        _find_kerf_bin()
+    except FileNotFoundError as missing:
+        raise EngineUnavailable(str(missing)) from None
+    return json.loads(json.dumps(_read_document(text, str(target.resolve().parent))))
+
+
 def _is_document(text: str) -> bool:
     """Whether `text` is a whole document (it opens with its `kerf <version>` line) and not
     an edit script."""

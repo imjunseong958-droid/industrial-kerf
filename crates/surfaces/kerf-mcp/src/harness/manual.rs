@@ -244,6 +244,9 @@ script = proj.to_edit_script(existing_doc=open(\"project.kerf\").read())
 ```
 
 - `Project.stage_proposal()` / `World.stage_proposal()` compiles into canonical `.kerf` edit operations so untouched user tracks stay intact and the change appears as a reviewable proposal, exactly as one from `edit` does; `print()` the receipt to read it in the result.
+- Two spaces meet here. A `.glb` is glTF's: `+Y` up, `+Z` toward the viewer, any unit. The timeline is Kerf's: `+X` right, `+Y` down, `+Z` away, in frame heights. A mesh clip does not place a file's coordinates in the world: it centres the file's box and scales it to the clip's `height`, then puts that at the clip's `x`/`y`/`z`. So build a model about its own middle at any size, and place and size it with the clip.
+- `World.from_video(video, track_camera=True, fov=<degrees>)` solves the camera with the engine's tracker. Give `fov` when the lens is known: without it a camera moving past a flat scene cannot be told from one that turns, and is solved as a turn.
+- Read before you compute: `kerf.read_project()` is the project's document as the engine reads it (sequences, tracks, clips in whole frames, parameters with keyframes), and `read_glb(path).meshes()` gives each mesh of a `.glb` as NumPy `positions` `(N, 3)` and `triangles` `(T, 3)` (with `normals`, `uvs`, `colors`). `Scene3D.mesh(positions, triangles)` takes the same arrays back, so a mesh can be read, changed with NumPy (`.copy()` an array first: what is read is a read-only view of the file) and written again.
 - `World.save()` writes the `world.json` that `look(world=true)` reads.
 - `Project.save()` writes a standalone `project.kerf` from scratch (for batch/headless creation when no daemon is active).",
     },

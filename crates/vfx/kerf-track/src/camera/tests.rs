@@ -1230,3 +1230,93 @@ fn align_shots_by_frames_relocalizes_overlapping_room_shots_and_rejects_differen
         "alignment between genuinely different scenes must return None"
     );
 }
+
+/// A camera going sideways past a wall it faces, and one that only pans across it.
+fn wall_shots(frames: usize, focal: f64, slides: bool) -> (Vec<Vector>, Vec<Shot>) {
+    let mut draws = Draws::new(41);
+    let wall: Vec<Vector> = (0..400)
+        .map(|_| [draws.part() * 14.0, draws.part() * 8.0, 12.0])
+        .collect();
+    let shots = (0..frames)
+        .map(|frame| {
+            let t = frame as f64 / (frames - 1) as f64;
+            if slides {
+                let place = [1.6 * t, 0.0, 0.0];
+                Shot::looking(place, add(place, [0.0, 0.0, 1.0]), 0.0, focal)
+            } else {
+                pan_shot(8.0 * t, focal)
+            }
+        })
+        .collect();
+    (wall, shots)
+}
+
+#[test]
+fn a_camera_sliding_past_a_wall_is_not_taken_for_one_that_pans() {
+    let focal = 1000.0;
+    let known = SolveOptions {
+        fov: Some(fov_of(focal, H)),
+        exclude_bbox: None,
+        allow_degenerate: true,
+    };
+    // A wall fits a homography either way: with the lens known, which it was is told apart.
+    let (wall, slides) = wall_shots(30, focal, true);
+    let slid = gric::solve_followed_with(&paths_of(&wall, &slides, 0.1, 5), known).expect("solves");
+    assert_eq!(slid.regime, CameraRegime::ParallaxSe3);
+    let (way, turned) = way_off(&slid.shot, &slides);
+    assert!(way < 0.05 && turned < 0.5, "{way} {turned}");
+
+    let (wall, pans) = wall_shots(30, focal, false);
+    let panned = gric::solve_followed_with(&paths_of(&wall, &pans, 0.1, 5), known).expect("solves");
+    assert_eq!(panned.regime, CameraRegime::PureRotation);
+    let (_, turned) = way_off(&panned.shot, &pans);
+    assert!(turned < 0.1, "{turned}");
+
+    // A person's lens is near, not exact: a wide pan through one named a tenth off is still
+    // a pan, and a slide still a slide.
+    let wide: Vec<Shot> = (0..30)
+        .map(|frame| pan_shot(40.0 * frame as f64 / 29.0, focal))
+        .collect();
+    let around = scattered(600, 9, [6.0, 0.0, 12.0], [30.0, 8.0, 6.0]);
+    for off in [0.9, 0.95, 1.05, 1.1] {
+        let near = SolveOptions {
+            fov: Some(fov_of(focal * off, H)),
+            ..known
+        };
+        let panned =
+            gric::solve_followed_with(&paths_of(&around, &wide, 0.3, 5), near).expect("solves");
+        assert_eq!(
+            panned.regime,
+            CameraRegime::PureRotation,
+            "lens off by {off}"
+        );
+        let (wall, slides) = wall_shots(30, focal, true);
+        let slid =
+            gric::solve_followed_with(&paths_of(&wall, &slides, 0.1, 5), near).expect("solves");
+        assert_eq!(slid.regime, CameraRegime::ParallaxSe3, "lens off by {off}");
+    }
+}
+
+#[test]
+fn a_camera_solved_as_turning_starts_in_step_with_its_later_frames() {
+    // With the lens unknown a slide past a wall is solved as a turn, which fits it only
+    // roughly: the first frame must not be left a step apart from the frames that follow.
+    let (wall, slides) = wall_shots(30, 1000.0, true);
+    let solved = gric::solve_followed_with(
+        &paths_of(&wall, &slides, 0.1, 5),
+        SolveOptions {
+            fov: None,
+            exclude_bbox: None,
+            allow_degenerate: true,
+        },
+    )
+    .expect("solves");
+    assert_eq!(solved.regime, CameraRegime::PureRotation);
+    let pans: Vec<f64> = solved.shot.cameras.iter().map(|c| c.pan).collect();
+    assert_eq!(pans[0], 0.0);
+    let steps: Vec<f64> = pans.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
+    let mut sorted = steps.clone();
+    sorted.sort_by(f64::total_cmp);
+    let usual = sorted[sorted.len() / 2];
+    assert!(steps[0] < 2.0 * usual, "first {} usual {usual}", steps[0]);
+}
