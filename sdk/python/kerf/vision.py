@@ -112,49 +112,24 @@ def extract_foreground_mask(
     return read["out"].reshape(h, w) > 0
 
 
-def _resized(what: str, plane: Any, out_h: int, out_w: int, dtype: Any, **asked: Any) -> Any:
-    """`plane` at `out_h` by `out_w`, resized by the engine (`kerf picture`) as `what` it holds
-    is: `rgb`, `depth` or `mask`."""
+def _resized_rgb(rgb: Any, out_h: int, out_w: int) -> Any:
+    """An RGB picture of bytes at another size, resized by the engine (`kerf picture`) and
+    kept sharp."""
+    if rgb.shape[:2] == (out_h, out_w):
+        return rgb
+    plane = np.asarray(rgb, dtype=np.uint8)
     if out_h < 1 or out_w < 1 or plane.shape[0] < 1 or plane.shape[1] < 1:
         raise ValueError(f"nothing of shape {plane.shape[:2]} is resized to {(out_h, out_w)}")
     _said, read = _asked_of_the_engine(
         "resize",
         None,
         {"src": plane},
-        {"out": ("out.bin", dtype)},
-        what=what,
+        {"out": ("out.bin", np.uint8)},
+        what="rgb",
         width=int(out_w),
         height=int(out_h),
-        **asked,
     )
     return read["out"].reshape((out_h, out_w) + plane.shape[2:])
-
-
-def _resample_f32_bilinear(arr: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
-    """`arr` as `float32` at another size, read between its values from corner to corner."""
-    a = np.asarray(arr, dtype="<f4")
-    if a.ndim != 2:
-        raise ValueError(f"a depth is a 2D array, got shape {a.shape}")
-    if a.shape == (out_h, out_w):
-        return a.astype(np.float32)
-    return _resized("depth", a, out_h, out_w, "<f4").astype(np.float32)
-
-
-def _resized_mask(mask: Any, out_h: int, out_w: int, covered: float) -> Any:
-    """A boolean mask at another size: on where the mask covers `covered` of a place or more."""
-    m = np.asarray(mask, dtype=bool)
-    if m.ndim != 2:
-        raise ValueError(f"a mask is a 2D array, got shape {m.shape}")
-    if m.shape == (out_h, out_w):
-        return m
-    return _resized("mask", m.astype(np.uint8) * 255, out_h, out_w, np.uint8, covered=covered) > 0
-
-
-def _resized_rgb(rgb: Any, out_h: int, out_w: int) -> Any:
-    """An RGB picture of bytes at another size, kept sharp."""
-    if rgb.shape[:2] == (out_h, out_w):
-        return rgb
-    return _resized("rgb", np.asarray(rgb, dtype=np.uint8), out_h, out_w, np.uint8)
 
 
 def estimate_depth_proxy(

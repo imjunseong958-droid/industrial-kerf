@@ -15,6 +15,7 @@ use crate::analysis::world_atlas::{
     RigidFramePose, WorldBakeBatchSpec, WorldBakeObjectSpec, WorldBakeReport, WorldCameraKey,
 };
 use crate::analysis::world_depth::fill_depth;
+use crate::analysis::world_observe::{resized_bytes_by, Between};
 use crate::error::{EngineError, Result};
 
 /// The background's name among a world's objects.
@@ -51,9 +52,14 @@ const CUT_OFF_BELOW: f64 = 0.85;
 /// The most cells a grid has along a side.
 const MOST_CELLS: usize = 4096;
 
+/// A mask read at another size than its own is on where it covers this much of a pixel.
+const MASK_COVERS: f32 = 0.5;
+
 /// One frame of what a world is built from.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BuildObservation {
+    /// The frame's own size. The world has the first frame's; a frame of another size is
+    /// resized to that, kept sharp.
     pub width: u32,
     pub height: u32,
     /// Raw `u8` RGB bytes, `width * height * 3`.
@@ -62,18 +68,26 @@ pub struct BuildObservation {
     /// When the frame is, in seconds.
     #[serde(default)]
     pub at: f64,
-    /// How far ahead of the camera each pixel is, in frame heights: `width * height`
-    /// little-endian `f32`. Either every frame has one or none has.
+    /// How far ahead of the camera each pixel is, in frame heights: little-endian `f32`, a
+    /// row after a row. Either every frame has one or none has.
     #[serde(default)]
     pub depth_f32_path: Option<PathBuf>,
+    /// The depth's own size, `[width, height]`, where it is not the world's: it is read at
+    /// the world's from corner to corner, between its values.
+    #[serde(default)]
+    pub depth_size: Option<[u32; 2]>,
 }
 
 /// One layer in front of the background.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BuildLayer {
     pub id: String,
-    /// The layer's mask in each frame: `width * height` bytes, 0 where it is not.
+    /// The layer's mask in each frame: a byte a pixel, 0 where it is not.
     pub mask_paths: Vec<PathBuf>,
+    /// Each mask's own size, `[width, height]`, where they are not all the world's: a mask
+    /// of another size is on where it covers half of a pixel or more.
+    #[serde(default)]
+    pub mask_sizes: Option<Vec<[u32; 2]>>,
     /// Where the layer is in each frame, if that is known; found from its masks otherwise.
     #[serde(default)]
     pub poses: Option<Vec<RigidFramePose>>,
@@ -882,7 +896,7 @@ fn read_exact(path: &Path, bytes: usize, what: &str) -> Result<Vec<u8>> {
         .map_err(|e| EngineError::msg(format!("reading {what} {}: {e}", path.display())))?;
     if raw.len() != bytes {
         return Err(EngineError::msg(format!(
-            "{what} {} is {} bytes, not the {bytes} its frame has",
+            "{what} {} is {} bytes, not the {bytes} its size has",
             path.display(),
             raw.len()
         )));
@@ -946,17 +960,29 @@ pub fn run_world_build_spec(spec: &WorldBuildSpec, base_dir: &Path) -> Result<Wo
     if w == 0 || h == 0 {
         return Err(EngineError::msg("a frame has no pixels"));
     }
-    if spec
-        .observations
-        .iter()
-        .any(|o| (o.width as usize, o.height as usize) != (w, h))
-    {
-        return Err(EngineError::msg("the frames are not all of one size"));
-    }
     let pixels = w
         .checked_mul(h)
         .filter(|n| n.checked_mul(8).is_some())
         .ok_or_else(|| EngineError::msg("a frame is too large"))?;
+    // What comes at a size of its own, in pixels, if it has any and not too many.
+    let sized = |size: [u32; 2], what: &str| -> Result<(usize, usize)> {
+        let (sw, sh) = (size[0] as usize, size[1] as usize);
+        sw.checked_mul(sh)
+            .filter(|n| *n > 0 && n.checked_mul(8).is_some())
+            .map(|_| (sw, sh))
+            .ok_or_else(|| EngineError::msg(format!("a {what} has no pixels, or too many")))
+    };
+    // A frame of another size than the world's, at the world's.
+    let mut resized_frames: Vec<Option<Vec<u8>>> = Vec::with_capacity(frames);
+    for o in &spec.observations {
+        let own = sized([o.width, o.height], "frame")?;
+        resized_frames.push(if own == (w, h) {
+            None
+        } else {
+            let rgb = read_exact(&from(&o.rgb_path), own.0 * own.1 * 3, "frame")?;
+            Some(resized_bytes_by(&rgb, own, (w, h), 3, Between::Lanczos))
+        });
+    }
     for (name, value) in [
         ("default_depth", spec.default_depth),
         ("fg_relief", spec.fg_relief),
@@ -990,13 +1016,18 @@ pub fn run_world_build_spec(spec: &WorldBuildSpec, base_dir: &Path) -> Result<Wo
             depths.push(vec![spec.default_depth as f32; pixels]);
             continue;
         };
-        let raw = read_exact(&from(path), pixels * 4, "depth")?;
-        let mut depth: Vec<f32> = raw
+        let own = match o.depth_size {
+            Some(size) => sized(size, "depth")?,
+            None => (w, h),
+        };
+        let raw = read_exact(&from(path), own.0 * own.1 * 4, "depth")?;
+        let depth: Vec<f32> = raw
             .as_chunks::<4>()
             .0
             .iter()
             .map(|b| f32::from_le_bytes(*b))
             .collect();
+        let mut depth = resampled(&depth, own.0, own.1, w, h);
         let good = |d: f32| d.is_finite() && d > 1e-3;
         let mut known: Vec<f32> = depth.iter().copied().filter(|d| good(*d)).collect();
         let fill = if known.is_empty() {
@@ -1036,10 +1067,31 @@ pub fn run_world_build_spec(spec: &WorldBuildSpec, base_dir: &Path) -> Result<Wo
                 poses.len()
             )));
         }
+        if let Some(sizes) = &layer.mask_sizes
+            && sizes.len() != frames
+        {
+            return Err(EngineError::msg(format!(
+                "layer `{}` has {} mask sizes for {frames} frames",
+                layer.id,
+                sizes.len()
+            )));
+        }
         let mut masks = Vec::with_capacity(frames);
-        for path in &layer.mask_paths {
-            let raw = read_exact(&from(path), pixels, "mask")?;
-            masks.push(raw.iter().map(|b| *b != 0).collect::<Vec<bool>>());
+        for (frame, path) in layer.mask_paths.iter().enumerate() {
+            let own = match &layer.mask_sizes {
+                Some(sizes) => sized(sizes[frame], "mask")?,
+                None => (w, h),
+            };
+            let raw = read_exact(&from(path), own.0 * own.1, "mask")?;
+            masks.push(if own == (w, h) {
+                raw.iter().map(|b| *b != 0).collect::<Vec<bool>>()
+            } else {
+                let cover: Vec<f32> = raw.iter().map(|b| f32::from(u8::from(*b != 0))).collect();
+                resampled(&cover, own.0, own.1, w, h)
+                    .iter()
+                    .map(|c| *c >= MASK_COVERS)
+                    .collect()
+            });
         }
         layers.push(masks);
     }
@@ -1284,11 +1336,12 @@ pub fn run_world_build_spec(spec: &WorldBuildSpec, base_dir: &Path) -> Result<Wo
         observations: spec
             .observations
             .iter()
-            .map(|o| ObservationSpec {
-                width: o.width,
-                height: o.height,
-                rgb_u8: None,
-                rgb_path: Some(from(&o.rgb_path)),
+            .zip(resized_frames)
+            .map(|(o, resized)| ObservationSpec {
+                width: first.width,
+                height: first.height,
+                rgb_path: resized.is_none().then(|| from(&o.rgb_path)),
+                rgb_u8: resized,
                 camera: o.camera,
                 object_pose: None,
                 valid_mask: None,
