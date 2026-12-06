@@ -2774,8 +2774,10 @@ fn kerf_world_cage_puts_an_object_and_its_handles_in_its_files_frame() {
     let floats = |key: &str| -> Vec<f32> {
         std::fs::read(said[key].as_str().unwrap())
             .unwrap()
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect()
     };
     assert_eq!(said["vertex_count"], 3);
