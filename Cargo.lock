@@ -1764,6 +1764,7 @@ dependencies = [
  "kerf-runtime",
  "kerf-skills",
  "mimalloc",
+ "png",
  "serde_json",
  "tempfile",
 ]
