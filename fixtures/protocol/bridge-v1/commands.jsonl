@@ -1,0 +1,72 @@
+{"type":"refresh"}
+{"type":"reconnect"}
+{"duration":4.0,"proposalId":"proposal-18eae86a5c33e398-0","start":1.5,"type":"preview"}
+{"type":"preview_stop"}
+{"type":"preview_exit"}
+{"bgPreserve":false,"decode":"fast","enabled":true,"model":"shot","playhead":1.5,"prompt":"a rainy street at night","reference":"refs/street.png","seconds":2.0,"still":true,"type":"neural_preview"}
+{"pass":"depth","type":"viewer_pass"}
+{"at":1.5,"type":"pick_clip","x":0.25,"y":0.75}
+{"at":0.25,"clip":"cage","revision":7,"type":"mesh_handles"}
+{"box":[0.1,0.2,0.6,0.8],"clip":"ball","from":0.5,"keyframes":12,"mesh":"meshes/ball.glb","revision":7,"to":3.5,"type":"fit_3d"}
+{"excludeBox":[0.1,0.2,0.6,0.8],"fov":50.0,"from":0.5,"maxFrames":48,"revision":7,"to":3.5,"type":"track_camera"}
+{"mediaOnly":true,"path":"/work/footage/street.mp4","type":"import"}
+{"ops":[{"clip":"footage","edge":"out","frames":-12,"op":"trim","ripple":true},{"clip":"footage","enabled":false,"index":1,"op":"fx-set","params":{"exposure":0.3,"saturation":null,"tint":{"keys":[{"at":0,"interp":"linear","value":0.0},{"at":48,"interp":"linear","value":0.2}]}}}],"revision":7,"type":"edit"}
+{"revision":7,"type":"undo"}
+{"revision":7,"type":"redo"}
+{"proposalId":"proposal-18eae86a5c33e398-0","revision":7,"type":"accept"}
+{"proposalId":"proposal-18eae86a5c33e398-0","revision":7,"type":"reject"}
+{"proposalId":"proposal-18eae86a5c33e398-0","revision":7,"type":"forward"}
+{"apiKey":"sk-example-0000","apiMode":"responses","at":2.5,"baseUrl":"https://models.example.com/v1","cloud":true,"conversation":"c-2026-11-24-064904","focus":{"clip":"footage","fromFrame":48,"scope":"clip","toFrame":120},"mcpConfigVersion":3,"mcpEnabled":true,"model":"example-large","permissions":"accept-edits","provider":"openai","text":"Tighten the first cut by half a second","type":"agent"}
+{"at":2.5,"focus":{"clip":"footage","fromFrame":48,"scope":"clip","toFrame":120},"text":"Keep the music as it is","type":"agent_steer"}
+{"apiKey":"sk-example-0000","apiMode":"responses","baseUrl":"https://models.example.com/v1","cloud":true,"count":2,"mcpConfigVersion":3,"mcpEnabled":true,"model":"example-large","provider":"openai","text":"Give the opening more energy","type":"agent_versions"}
+{"type":"abort"}
+{"type":"play"}
+{"type":"pause"}
+{"position":2.5,"scrub":true,"type":"seek"}
+{"type":"volume","value":0.5}
+{"codec":"prores_hq","name":"Final cut","output":"deliveries/","quality":"master","sequence":"s1","type":"export"}
+{"jobId":"render-18eae86a5c33e398-1","type":"export_cancel"}
+{"type":"render_queue"}
+{"format":"srt","path":"deliveries/final.srt","sequence":"s1","track":"S1","type":"export_captions"}
+{"sequence":"s1","type":"loudness"}
+{"sequence":"s1","time":1.5,"type":"scope_signal"}
+{"media":"m1","type":"media_info"}
+{"media":"m1","type":"media_index"}
+{"clip":"footage","name":"Warm dusk","replace":true,"type":"look_save"}
+{"clip":"footage","path":"presets/looks/Warm dusk.kerflook","type":"look_apply"}
+{"path":"/work/film/presets/Two Cuts.kerfpreset","type":"preset_export"}
+{"path":"/work/film/presets/Two Cuts.kerfpreset","type":"preset_inspect"}
+{"bindings":{"slot1":"walk","slot2":"talk"},"path":"/work/film/presets/Two Cuts.kerfpreset","revision":7,"texts":{"t1":"Hello","t2":"Goodbye"},"type":"preset_apply"}
+{"type":"preset_library"}
+{"name":"Two Cuts","replace":true,"type":"preset_save"}
+{"media":"m1","path":"/work/footage/street-graded.mp4","type":"media_replace"}
+{"confirmed":true,"media":"shot","rolls":4,"type":"media_make"}
+{"type":"cast_get"}
+{"entries":[{"kind":"cast","name":"Ada","refs":["refs/ada.png"],"words":"an old keeper in a wool coat"},{"kind":"style","name":"film","refs":["refs/grain.png"],"words":"shot on 35mm"}],"type":"cast_set"}
+{"confirmed":true,"media":"shot","type":"media_carry"}
+{"media":"shot","type":"media_make_cancel"}
+{"media":"shot","type":"recipe_get"}
+{"add":"guide","key":"prompt","line":2,"media":"shot","nth":1,"remove":true,"restore":2,"text":"kerf-recipe 1\ngenerate model=video prompt=\"a basketball\" out={a.mp4}\n","type":"recipe_edit","value":"a basketball","was":"kerf-recipe 1\ngenerate model=video prompt=\"a ball\" out={a.mp4}\n"}
+{"clip":"bounce","of":"said","type":"signal_from_sound"}
+{"clip":"ball","of":"matte","type":"shot_picture"}
+{"clip":"ball","of":"matte","outside":[[0.1,0.9]],"points":[[0.42,0.3],[0.5,0.35]],"type":"shot_follow"}
+{"media":"shot","type":"takes_read"}
+{"type":"models"}
+{"type":"projection_import"}
+{"type":"projection_repair"}
+{"type":"collab_status"}
+{"message":"Tightened the opening","type":"collab_sync"}
+{"enabled":true,"interval":30.0,"type":"collab_live"}
+{"message":"Tightened the opening","type":"collab_commit"}
+{"create":true,"name":"editor/color","type":"collab_branch"}
+{"body":"Warmer skin tones in the second scene.","title":"Color pass","type":"collab_pull_request"}
+{"github":{"name":"film","private":false},"remote":"git@example.com:studio/film.git","type":"collab_publish"}
+{"type":"collab_consolidate"}
+{"at":1.5,"clip":"footage","effects":["color.basic",{"fx":"blur.gaussian","key":"blur-12","params":{"radius":12.0}}],"key":"browser","type":"effect_previews","width":320}
+{"action":"archive","archived":false,"id":"c-2026-11-24-064904","type":"conversations"}
+{"sequence":"s1","type":"check"}
+{"tracks":["A1","A2"],"type":"solo"}
+{"token":"kc_example_0000","type":"cloud_sign_in"}
+{"type":"cloud_sign_out"}
+{"type":"cloud_refresh"}
+{"sequence":"s2","type":"select_sequence"}

@@ -36,7 +36,8 @@ use serde_json::{json, Map, Value};
 
 use crate::error::{EngineError, Result};
 
-const SCHEMA: &str = "kerf.world.sheet.v1";
+/// The schema a world's matrix sheet names itself by.
+pub const SCHEMA: &str = "kerf.world.sheet.v1";
 /// The document of a world's folder.
 const DOCUMENT: &str = "project.kerf";
 /// The manifest a world was saved as before its document held it.
@@ -54,8 +55,9 @@ fn is_anchor(id: &str) -> bool {
             .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
 }
 /// The schema of the anchor's `asset.extras.kerf`, and of an object file's.
-const ANCHOR_SCHEMA: &str = "kerf.world.v2";
-const OBJECT_SCHEMA: &str = "kerf.world.object.v1";
+pub const ANCHOR_SCHEMA: &str = "kerf.world.v2";
+/// The schema of an object file's `asset.extras.kerf`.
+pub const OBJECT_SCHEMA: &str = "kerf.world.object.v1";
 
 /// A camera's numbers, as its clip and the anchor's keys name them.
 const LENS: [&str; 7] = ["x", "y", "z", "pan", "tilt", "roll", "fov"];

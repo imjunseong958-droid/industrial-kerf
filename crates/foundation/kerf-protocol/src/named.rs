@@ -53,6 +53,9 @@ macro_rules! named {
         }
 
         impl $Value {
+            /// Every name this build has a value for, in the order they are written here.
+            pub const NAMES: &'static [&'static str] = &[$($name,)+];
+
             /// Its name, as it is written.
             pub fn as_str(&self) -> &str {
                 match self {

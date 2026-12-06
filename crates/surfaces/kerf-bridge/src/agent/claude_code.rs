@@ -25,6 +25,8 @@ use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
+use crate::agent;
+use crate::agent::backend::{Backend, Capabilities, Driver, ProviderRef};
 use crate::agent::program::{result_summary_of, Abort};
 use crate::agent::server::{
     self, find_kerf_mcp, McpProgram, CLAUDE_PREFIX as TOOL_PREFIX, NAME as SERVER,
@@ -852,6 +854,49 @@ fn find_claude() -> Option<PathBuf> {
     candidates.push(PathBuf::from("/opt/homebrew/bin").join(name));
     candidates.push(PathBuf::from("/usr/local/bin").join(name));
     candidates.into_iter().find(|path| path.is_file())
+}
+
+/// What this backend is to the bridge.
+impl Backend for ClaudeCodeSession {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            context_unit: "tokens",
+        }
+    }
+
+    fn abort_handle(&self) -> agent::Abort {
+        agent::Abort::Sidecar(Self::abort_handle(self))
+    }
+
+    fn steer_handle(&self) -> agent::Steer {
+        agent::Steer::Live(Self::steer_handle(self))
+    }
+
+    fn set_permissions(&mut self, mode: Option<Mode>) {
+        Self::set_permissions(self, mode);
+    }
+
+    fn run_with_events(
+        &mut self,
+        text: &str,
+        emit: &mut dyn FnMut(AgentEvent),
+    ) -> Result<(), String> {
+        Self::run_with_events(self, text, emit)
+    }
+
+    fn restore(&mut self, kept: Option<&ProviderRef>, _transcript: Option<&Path>) -> bool {
+        match kept.and_then(|kept| kept.id_of(Driver::ClaudeCode)) {
+            Some(id) => {
+                self.resume(id.to_owned());
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn keep(&self, _transcript: Option<&Path>) -> Result<Option<ProviderRef>, String> {
+        Ok(ProviderRef::of(Driver::ClaudeCode, self.session()))
+    }
 }
 
 #[cfg(test)]

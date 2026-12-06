@@ -1,0 +1,22 @@
+# The `kerf` package as Python's tools know it. A Kerf program carries the package itself
+# and puts it on a script's path, so nothing need be installed to use it; this is for an
+# editor's completion and for `pip install -e python` in a checkout.
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kerf"
+description = "Author, read and edit Kerf projects, 3D scenes and worlds from Python."
+requires-python = ">=3.10"
+dynamic = ["version"]
+
+[project.optional-dependencies]
+# Worlds from frames and video (`World.from_video`), and reading meshes as arrays.
+world = ["numpy", "pillow"]
+
+[tool.setuptools]
+packages = ["kerf"]
+
+[tool.setuptools.dynamic]
+version = { attr = "kerf.contract.__version__" }

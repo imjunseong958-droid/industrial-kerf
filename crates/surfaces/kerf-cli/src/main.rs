@@ -45,6 +45,32 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// The version of what `kerf`'s commands take and print for a program to read: their names
+/// and flags, and the JSON they write (`check --view`, `edit`, `inspect`, `bundle`, `world
+/// track`, `world segment`, `world bake`, `world sheet`).
+///
+/// It goes up when what is already there changes its meaning: a command or flag renamed or
+/// taken away, a field of that JSON renamed, retyped or taken away. Adding a command, a
+/// flag or a field does not move it. The Python SDK names the one it was written against
+/// and refuses a `kerf` of another, rather than misread it.
+const CLI_CONTRACT: u32 = 1;
+
+/// What `kerf contract` prints.
+fn contract() -> serde_json::Value {
+    use kerf_engine::analysis::world_sheet;
+    serde_json::json!({
+        "kerf": env!("CARGO_PKG_VERSION"),
+        "cli": CLI_CONTRACT,
+        "ipc": kerf_protocol::RequestEnvelope::PROTOCOL_VERSION,
+        "mcp": kerf_mcp::docs::MCP_PROTOCOL_VERSION,
+        "schemas": [
+            world_sheet::ANCHOR_SCHEMA,
+            world_sheet::OBJECT_SCHEMA,
+            world_sheet::SCHEMA,
+        ],
+    })
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "kerf",
@@ -256,6 +282,10 @@ enum Command {
     World(direct::WorldArgs),
     /// Execute a standard Python authoring script with the `kerf` SDK (`python/kerf`) on `PYTHONPATH`.
     Run(direct::RunArgs),
+    /// Print, as one line of JSON, what this `kerf` speaks: its version, the version of
+    /// what its commands print (`cli`), kerfd's protocol (`ipc`), MCP's (`mcp`), and the
+    /// schemas its world files name. What a script or an SDK checks before relying on it.
+    Contract,
     /// Inspect or clear Kerf's disk frame and section render caches.
     Cache {
         #[command(subcommand)]
@@ -493,6 +523,10 @@ fn run() -> Result<()> {
         Some(Command::Cache {
             action: CacheAction::Clean,
         }) => return direct::run_cache_clean(),
+        Some(Command::Contract) => {
+            println!("{}", contract());
+            return Ok(());
+        }
         None => {}
     }
 

@@ -90,10 +90,12 @@ try:
 except ImportError:  # pragma: no cover
     Image = None  # type: ignore[assignment]
 
+from . import contract as _contract
 from .glb import GlbDocument, Material, Scene3D, _encode_png_rgb, read_glb
 from .project import (
     Project,
     _find_kerf_bin,
+    _spoken_for,
     _fmt_num,
     DocumentError,
     EngineUnavailable,
@@ -189,8 +191,8 @@ def _is_anchor_id(clip_id: str) -> bool:
     document has deleted that id and so never gives it out again."""
     head, _, count = clip_id.partition(WORLD_META_ID + "_")
     return clip_id == WORLD_META_ID or (head == "" and count.isascii() and count.isdigit())
-_OBJECT_GLB_SCHEMA = "kerf.world.object.v1"
-_WORLD_ANCHOR_SCHEMA = "kerf.world.v2"
+_OBJECT_GLB_SCHEMA = _contract.WORLD_OBJECT_SCHEMA
+_WORLD_ANCHOR_SCHEMA = _contract.WORLD_ANCHOR_SCHEMA
 
 
 def _rz(value: float, digits: int) -> float:
@@ -2680,6 +2682,9 @@ class World:
                 kerf_bin = _find_kerf_bin()
             except FileNotFoundError:
                 kerf_bin = None
+            except EngineUnavailable as silent:
+                kerf_bin = None
+                engine_said = str(silent)
             if kerf_bin is not None:
                 try:
                     proc = subprocess.run(
@@ -2707,7 +2712,7 @@ class World:
                     rust_keys = None
                     engine_said = str(failed)
             else:
-                engine_said = "no `kerf` binary was found"
+                engine_said = engine_said or "no `kerf` binary was found"
 
             if rust_keys is not None and len(rust_keys) == n_f:
                 camera_keys = rust_keys
@@ -2917,7 +2922,7 @@ class World:
 
         lights_summary = [_light_on_sheet(l) for l in self.lights]
         sheet: dict[str, Any] = {
-            "schema": "kerf.world.sheet.v1",
+            "schema": _contract.WORLD_SHEET_SCHEMA,
             "size": [self.size[0], self.size[1]],
             "fps": round(self.fps, 3),
             "duration_s": round(self.duration_s, 3),
@@ -5429,7 +5434,7 @@ def segment_video(
     vp = Path(video_path).resolve()
     if not vp.is_file():
         raise FileNotFoundError(f"video not found: {vp}")
-    binary = kerf_bin or _find_kerf_bin()
+    binary = _spoken_for(kerf_bin) if kerf_bin else _find_kerf_bin()
     with tempfile.TemporaryDirectory(prefix="kerf_segment_") as scratch:
         folder = Path(out_dir).resolve() if out_dir is not None else Path(scratch)
         cmd = [
@@ -5650,6 +5655,8 @@ def _moving_masks_from_layers(video: Path, frames: Sequence[Any], fps: float, in
         return None
     try:
         found = segment_video(video, max_frames=len(dense), start_s=dense[0] / fps, end_s=dense[-1] / fps)
+    except _contract.ContractMismatch:
+        raise
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
         return None
     if [round(t * fps) for t in found.frame_times_secs] != dense:
@@ -6441,7 +6448,7 @@ def _bake_batch_mesh_atlas_and_cage(
     if use_rust:
         try:
             kerf_bin = _find_kerf_bin()
-        except FileNotFoundError:
+        except (FileNotFoundError, EngineUnavailable):
             kerf_bin = None
 
     if kerf_bin is not None:

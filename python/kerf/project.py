@@ -26,6 +26,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+from . import contract as _contract
+
 _HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 _SAFE_BANK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _EXPR_CHARS_RE = re.compile(r"^[0-9A-Za-z_+\-*/.,%() \t]+$")
@@ -166,6 +168,30 @@ def _fmt_value(v: Any, rate: float = 30.0, *, key: str | None = None) -> str:
 
 
 def _find_kerf_bin() -> str:
+    """The `kerf` to run, known to speak what this SDK was written against:
+    `FileNotFoundError` where there is none, `EngineUnavailable` where the one found gives
+    no answer, and `ContractMismatch` where it answers with another contract."""
+    return _spoken_for(_locate_kerf_bin())
+
+
+def _spoken_for(kerf_bin: str | Path) -> str:
+    """`kerf_bin`, the caller's own or the one found, having asked it what it speaks."""
+    found = str(kerf_bin)
+    try:
+        stamp = os.stat(found).st_mtime_ns
+    except OSError:
+        stamp = 0
+    _checked_contract(found, stamp)
+    return found
+
+
+@functools.lru_cache(maxsize=8)
+def _checked_contract(kerf_bin: str, _stamp: int) -> None:
+    """Asked once of each `kerf`, and again of one that was built anew."""
+    _contract.check(kerf_bin)
+
+
+def _locate_kerf_bin() -> str:
     env_bin = os.environ.get("KERF_BIN")
     if env_bin and Path(env_bin).is_file():
         return env_bin
@@ -192,9 +218,7 @@ class DocumentError(ValueError):
     """A `.kerf` document the engine does not take, with what it says of it."""
 
 
-class EngineUnavailable(RuntimeError):
-    """The `kerf` binary found here gave no answer about a document: it does not start, or it
-    is one from before `kerf check --view`."""
+EngineUnavailable = _contract.EngineUnavailable
 
 
 @functools.lru_cache(maxsize=8)
@@ -245,8 +269,9 @@ def read_project(path: str | Path | None = None) -> dict[str, Any]:
     and frames and their parameters' values and keyframes.
 
     Raises `FileNotFoundError` when there is no document there, `DocumentError` with the
-    engine's own words for one it does not take, and `EngineUnavailable` when no `kerf`
-    answers.
+    engine's own words for one it does not take, `EngineUnavailable` when no `kerf`
+    answers, and `ContractMismatch` when the one found speaks another contract than this
+    package was written against.
     """
     target = Path(path if path is not None else os.environ.get("KERF_PROJECT_DIR") or ".")
     if target.is_dir():
@@ -1286,7 +1311,7 @@ class Project:
         input_text: str | None = None,
         kerf_bin: str | Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        kerf = str(kerf_bin) if kerf_bin is not None else _find_kerf_bin()
+        kerf = _spoken_for(kerf_bin) if kerf_bin is not None else _find_kerf_bin()
         proc = subprocess.run(
             [kerf, *args], input=input_text, capture_output=True, text=True
         )

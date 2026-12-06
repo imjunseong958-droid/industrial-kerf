@@ -1,7 +1,15 @@
-//! The agent behind the chat: Kerf's own loop on a model API, or Claude Code, run a turn
-//! at a time on the session kept for its conversation, and what its events tell the editor.
+//! The agent behind the chat, run a turn at a time on the session kept for its conversation,
+//! and what its events tell the editor.
+//!
+//! Which agent it is, is [`backend`]'s to say: Kerf's own loop on a model API ([`native`]),
+//! or a program of the person's own run headless beside the bridge ([`claude_code`],
+//! [`codex`]). Each is a file here that answers [`Backend`]. Kerf's own calls the tools of
+//! `kerf-mcp` in this process; a program is handed `kerf-mcp` as its MCP server ([`server`])
+//! and reaches Kerf through that alone. What such programs share is in [`program`].
 
 mod backend;
+mod claude_code;
+mod codex;
 mod native;
 pub(crate) mod program;
 pub(crate) mod server;
@@ -11,15 +19,14 @@ use crate::event::{AgentState, AgentUpdate, ErrorEvent, NextStep, ToolState};
 use crate::wake::Outbox;
 use crate::CommandName;
 use crate::{
-    claude_code, codex, conversations, emit, error, sessions, steps, AgentRequest, AgentSettings,
-    ChatProvider, Command, Event, Shared,
+    conversations, emit, error, sessions, steps, AgentRequest, AgentSettings, Command, Event,
+    Shared,
 };
 use backend::Backend;
 pub(crate) use backend::ProviderRef;
 use kerf_agent::AgentEvent;
 use kerf_mcp::permissions::{Mode, Permissions};
 use kerf_runtime::RuntimeClient;
-use native::native_agent;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -107,32 +114,6 @@ fn chosen_permissions(mode: Mode) -> Permissions {
         mode,
         ..Permissions::load().unwrap_or_default()
     }
-}
-
-fn new_agent(
-    shared: &Arc<Shared>,
-    directory: &std::path::Path,
-    binary: &std::path::Path,
-    settings: &AgentSettings,
-    tx: &Outbox,
-) -> Result<Agent, String> {
-    let own = |provider| !settings.cloud && settings.provider == Some(provider);
-    Ok(if own(ChatProvider::ClaudeCode) {
-        Box::new(claude_code::ClaudeCodeSession::new(
-            directory,
-            binary,
-            settings.model.clone(),
-        )?)
-    } else if own(ChatProvider::Codex) {
-        Box::new(codex::CodexSession::new(
-            directory,
-            binary,
-            settings.model.clone(),
-        )?)
-    } else {
-        let (session, router) = native_agent(shared, directory, binary, settings, tx)?;
-        Box::new(backend::Native(Box::new(session), router))
-    })
 }
 
 /// Where a tool call is working, for the timeline and picture to follow.
@@ -234,7 +215,7 @@ pub(crate) fn agent_worker(
             aborted: false,
             scripts_asked: Vec::new(),
         };
-        let open = || new_agent(&shared, &directory, &binary, &request.settings, &tx);
+        let open = || backend::open(&shared, &directory, &binary, &request.settings, &tx);
         let mut result = (|| {
             let (current, opened) = match &conversation {
                 Some(id) => sessions.get(id, &request.settings, open)?,

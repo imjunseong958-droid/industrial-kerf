@@ -82,11 +82,22 @@
 // No unsafe code in the library; the workspace's `deny` would let an item allow it, this does not.
 #![forbid(unsafe_code)]
 
+/// The version of the bridge's wire: its commands and events as JSON
+/// (`fixtures/protocol/bridge-v1` holds one of each, as this version writes them).
+///
+/// It goes up when what is already written changes its meaning: a command or event renamed
+/// or taken away, a field renamed, retyped or newly required, or a new value given to a
+/// field whose values are a closed list (a status, a stage), which an older reader cannot
+/// read the event of. Adding a command, an event, a kind of agent update or a field does
+/// not move it: a reader passes over an event, an agent update or a field it does not know
+/// ([`Event::Unknown`]), and a new command is refused by an older bridge as any command it
+/// cannot read is. So a window written against version 1 goes on working with every bridge
+/// that still says 1, in this language or another.
+pub const WIRE_VERSION: u32 = 1;
+
 mod agent;
 mod analysis;
-mod claude_code;
 mod cloud_session;
-mod codex;
 mod collab;
 mod command;
 mod conversations;
