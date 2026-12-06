@@ -1051,31 +1051,35 @@ class Sequence:
         return lines
 
 
-def _parse_time_frames(tok: str, fps: float, origin: int = 0) -> int | None:
-    """A time this package was given (`48f`, `2s`, `01:00:02:00`) as a frame of its sequence,
-    counted from the sequence's start as the engine's view counts a live clip's: a count of
-    frames or seconds is from that start already, and a timecode is the clock's, `origin`
-    frames past it. None for what is neither, and for a drop-frame timecode (`;`), which only
-    the engine counts."""
-    t = tok.strip()
-    if not t:
-        return None
-    if t.endswith("f") and not t.endswith("fl"):
-        try:
-            return int(round(float(t[:-1])))
-        except ValueError:
-            return None
-    if t.endswith("s"):
-        try:
-            return int(round(float(t[:-1]) * fps))
-        except ValueError:
-            return None
-    tc = t.split(":")
-    if len(tc) == 4 and all(p.isdigit() for p in tc):
-        h, m, s, f = (int(p) for p in tc)
-        # A timecode counts whole frames a second: 30 of them at 29.97.
-        return (h * 3600 + m * 60 + s) * int(round(fps)) + f - origin
-    return None
+def _frames_on_clock(
+    clock: list[tuple[str, str]], times: list[tuple[str, str]], folder: str | Path | None = None
+) -> list[tuple[int | None, int | None]]:
+    """Each `(at, dur)` this package was given (`48f`, `2.5s`, `01:00:02:00`, `00:01:00;02`) as
+    the first frame and the length in frames the engine counts them as, on a sequence whose
+    line gives it `clock` (its `rate`, `start` and the rest), the frames from the sequence's
+    start as its view counts a live clip's. The engine counts them, in a document of one
+    clip a pair: how a second rounds to a frame and what a drop-frame timecode skips are not
+    written a second time here. None for a time the engine does not read.
+    """
+    if not times:
+        return []
+
+    def word(said: str) -> str:
+        return said if said and not any(ch.isspace() or ch in '"#{}' for ch in said) else _quote(said)
+
+    lines = ["kerf 1", 'project name="times"', "sequence s " + " ".join(f"{k}={word(v)}" for k, v in clock)]
+    for n, (at, dur) in enumerate(times):
+        lines += [f"  track t{n} video", f"    clip k{n} gen=solid@1 at={at} dur={dur}"]
+    try:
+        view, _refused = _read_document_lenient("\n".join(lines) + "\n", str(folder) if folder is not None else None)
+    except DocumentError:
+        return [(None, None)] * len(times)
+    counted: dict[str, tuple[int, int]] = {}
+    for seq in view.get("sequences") or []:
+        for track in seq.get("tracks") or []:
+            for clip in track.get("clips") or []:
+                counted[str(clip["id"])] = (int(clip["startFrame"]), int(clip["durationFrames"]))
+    return [counted.get(f"k{n}", (None, None)) for n in range(len(times))]
 
 
 def _scan_kerf_ids(doc_text: str, folder: str | Path | None = None) -> dict[str, Any]:
@@ -1085,7 +1089,7 @@ def _scan_kerf_ids(doc_text: str, folder: str | Path | None = None) -> dict[str,
 
     Each clip records its track, its first frame and its length in frames from its sequence's
     start, its fx stack, whether it is enabled, its parent, and the names of the parameters
-    it sets. Each sequence records its frames a second and the frame its clock starts at.
+    it sets. Each sequence records its clock: what its line gives it but its name.
     """
     scan: dict[str, Any] = {
         "media": {},
@@ -1103,9 +1107,7 @@ def _scan_kerf_ids(doc_text: str, folder: str | Path | None = None) -> dict[str,
     scan["retired"] = {str(r) for r in view.get("retired") or []}
     for seq in view.get("sequences") or []:
         sid = str(seq["id"])
-        fps = float(seq["fps"])
         scan["sequences"].add(sid)
-        scan["clocks"][sid] = (fps, int(round(float(seq.get("start") or 0.0) * fps)))
         tracks = scan["tracks"].setdefault(sid, set())
         clips = scan["clips"].setdefault(sid, {})
         transitions = scan["transitions"].setdefault(sid, set())
@@ -1126,6 +1128,12 @@ def _scan_kerf_ids(doc_text: str, folder: str | Path | None = None) -> dict[str,
                     "parent": clip.get("parent") or None,
                     "props": names,
                 }
+    for words in view.get("lines") or []:
+        bare = [said for key, said in words if key is None]
+        if bare[:1] == ["sequence"] and len(bare) > 1 and bare[1] in scan["sequences"]:
+            scan["clocks"].setdefault(
+                bare[1], [(key, said) for key, said in words if key not in (None, "name") and said is not None]
+            )
     return scan
 
 
@@ -1229,6 +1237,7 @@ class Project:
         exact: bool | Iterable[str] = False,
         delete_clips: Iterable[str] = (),
         disable_clips: Iterable[str] = (),
+        folder: str | Path | None = None,
     ) -> str:
         """Compile this project into a non-destructive `.kerf` edit script.
 
@@ -1244,11 +1253,13 @@ class Project:
         `delete_clips` lists live clip ids to delete (a deleted id is retired for good) and
         `disable_clips` live clip ids to switch off; ids that are not live, or that this project
         places, are skipped.
+
+        A document that is there is read by the engine (the `kerf` binary), with the looks of
+        its project's `folder`: its file's own, or the one given beside a document's text.
         """
-        folder: Path | None = None
         if isinstance(existing_doc, Path):
             doc_text = existing_doc.read_text(encoding="utf-8") if existing_doc.is_file() else ""
-            folder = existing_doc.parent
+            folder = existing_doc.parent if folder is None else folder
         elif isinstance(existing_doc, str):
             doc_text = existing_doc
         else:
@@ -1295,8 +1306,20 @@ class Project:
 
             parent_links: list[tuple[str, str]] = []
             rate_f = float(seq.rate)
-            # A live sequence's frames are counted on the clock its document gives it.
-            fps, origin = existing["clocks"].get(sid, (rate_f, 0))
+            # What this project asks of each live clip, in frames of the clock its document
+            # gives the sequence, which is how the engine's view counts where the clip is.
+            asked = [
+                clip
+                for tid in seq._track_order
+                for clip in seq._tracks[tid].clips
+                if replace_clips and clip.id in known_clips
+            ]
+            frames = dict(
+                zip(
+                    (clip.id for clip in asked),
+                    _frames_on_clock(existing["clocks"].get(sid, []), [(c.at, c.dur) for c in asked], folder),
+                )
+            )
             for tid in seq._track_order:
                 for clip in seq._tracks[tid].clips:
                     live = known_clips.get(clip.id) if replace_clips else None
@@ -1304,8 +1327,7 @@ class Project:
                         # In-place Lens reconciliation: Kerf permanently retires deleted IDs,
                         # so live clips update via `move`/`trim`/`set`/`fx set|add` without reuse.
                         cur_at, cur_dur = live["at"], live["dur"]
-                        tgt_at = _parse_time_frames(clip.at, fps, origin)
-                        tgt_dur = _parse_time_frames(clip.dur, fps)
+                        tgt_at, tgt_dur = frames[clip.id]
                         if live["track"] != clip.track or (tgt_at is not None and cur_at != tgt_at):
                             lines.append(f"move {clip.id} on={clip.track} at={clip.at}")
                         if tgt_dur is not None and tgt_at is not None and cur_dur != tgt_dur:
@@ -1480,6 +1502,7 @@ class Project:
         existing_doc = target.read_text(encoding="utf-8")
         script = self.to_edit_script(
             existing_doc=existing_doc,
+            folder=target.parent,
             replace_clips=replace_clips,
             exact=exact,
             delete_clips=delete_clips,

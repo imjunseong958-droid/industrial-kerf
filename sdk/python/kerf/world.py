@@ -3251,7 +3251,7 @@ class World:
 
     # -- saving --------------------------------------------------------------------------------
 
-    def _doc_is_only_this_world(self, doc_text: str) -> bool:
+    def _doc_is_only_this_world(self, doc_text: str, folder: Path | None = None) -> bool:
         """True when `project.kerf` holds nothing but clips this world wrote: rewriting it whole
         then loses nothing. Media, effects, transitions, retired ids, other sequences, clips of
         other ids, and parameters the world does not manage all make the answer False."""
@@ -3259,7 +3259,7 @@ class World:
         if not doc_text.strip():
             return True
         try:
-            view, _refused = _read_document_lenient(doc_text)
+            view, _refused = _read_document_lenient(doc_text, str(folder) if folder is not None else None)
         except DocumentError:
             # Not written as a document: nothing of it is this world's to write over.
             return False
@@ -3369,7 +3369,7 @@ class World:
         target = root / "project.kerf"
         old = target.read_text(encoding="utf-8") if target.is_file() else None
 
-        if old is not None and not self._doc_is_only_this_world(old):
+        if old is not None and not self._doc_is_only_this_world(old, root):
             try:
                 kerf_bin = _find_kerf_bin()
             except FileNotFoundError as err:
@@ -3377,8 +3377,8 @@ class World:
                     f"`{target}` holds more than this world, so it is edited in place rather than "
                     f"rewritten, and that needs the `kerf` binary: {err}"
                 ) from None
-            scan = _scan_kerf_ids(old)
-            seq_id = _world_sequence(old)
+            scan = _scan_kerf_ids(old, root)
+            seq_id = _world_sequence(old, root)
             live = {
                 "clips": scan["clips"].get(seq_id, {}),
                 "tracks": scan["tracks"].get(seq_id, set()),
@@ -3387,7 +3387,7 @@ class World:
             proj, info = self._compile("Sovereign4DWorld", seq_id, "W", write_assets=True, live=live)
             delete, disable = self._stale_clips(info["clips"])
             script = proj.to_edit_script(
-                existing_doc=old, exact=_WORLD_CLIP_PROPS, delete_clips=delete, disable_clips=disable
+                existing_doc=old, exact=_WORLD_CLIP_PROPS, delete_clips=delete, disable_clips=disable, folder=root
             )
             if script.strip():
                 edit = ["edit", str(target), "--script", "-"]
@@ -3453,8 +3453,10 @@ class World:
         does not write `project.kerf`.
         """
         doc_text = self._doc_text(existing_doc)
+        # The folder of a document's file has the looks its project adds to the catalog.
+        folder = existing_doc.parent if isinstance(existing_doc, Path) else None
         proj, info = self._compile(
-            name, sequence, track_prefix, write_assets=True, live=self._live_layout(doc_text, sequence)
+            name, sequence, track_prefix, write_assets=True, live=self._live_layout(doc_text, sequence, folder)
         )
         delete, disable = self._stale_clips(info["clips"])
         return proj.to_edit_script(
@@ -3463,6 +3465,7 @@ class World:
             exact=_WORLD_CLIP_PROPS,
             delete_clips=delete,
             disable_clips=disable,
+            folder=folder,
         )
 
     @staticmethod
@@ -3472,8 +3475,8 @@ class World:
         return existing_doc if isinstance(existing_doc, str) else ""
 
     @staticmethod
-    def _live_layout(doc_text: str, sequence: str) -> dict[str, Any]:
-        scan = _scan_kerf_ids(doc_text)
+    def _live_layout(doc_text: str, sequence: str, folder: Path | None = None) -> dict[str, Any]:
+        scan = _scan_kerf_ids(doc_text, folder)
         return {
             "clips": scan["clips"].get(sequence, {}),
             "tracks": scan["tracks"].get(sequence, set()),
@@ -3512,7 +3515,7 @@ class World:
         self.out_dir = root
         try:
             proj, info = self._compile(
-                name, sequence, track_prefix, write_assets=not dry_run, live=self._live_layout(doc_text, sequence)
+                name, sequence, track_prefix, write_assets=not dry_run, live=self._live_layout(doc_text, sequence, root)
             )
         finally:
             if dry_run:
@@ -3525,7 +3528,7 @@ class World:
             "disable_clips": disable,
         }
         if dry_run:
-            script = proj.to_edit_script(existing_doc=doc_text, **edit_kwargs)
+            script = proj.to_edit_script(existing_doc=doc_text, folder=root, **edit_kwargs)
             if not script.strip():
                 return {"ok": True, "mode": "noop", "ops": 0, "diff": "", "dry_run": True, "new_assets": []}
             if target.is_file():
@@ -3859,8 +3862,8 @@ class World:
         way the sequence is the one the world is in, unless `sequence` names another."""
         saved = self.out_dir / "project.kerf" if self.out_dir is not None else None
         saved_text = saved.read_text(encoding="utf-8") if saved is not None and saved.is_file() else None
-        own = sequence or (_world_sequence(saved_text) if saved_text is not None else None) or "main"
-        if saved is not None and saved_text is not None and not self._doc_is_only_this_world(saved_text):
+        own = sequence or (_world_sequence(saved_text, saved.parent) if saved_text is not None else None) or "main"
+        if saved is not None and saved_text is not None and not self._doc_is_only_this_world(saved_text, saved.parent):
             try:
                 return _sets_of_script(script_text, saved, default_fps=self.fps, target_sequence=own)
             except KerfError as refused:
@@ -4762,10 +4765,10 @@ def _parse_kerf_doc(
     return _clips_of_view(view, doc_text, default_fps=default_fps, target_sequence=target_sequence)
 
 
-def _world_sequence(doc_text: str) -> str:
+def _world_sequence(doc_text: str, folder: Path | None = None) -> str:
     """The sequence of a document a world is in: the one with its camera or its anchor, else
     the first, and `main` in a document with none."""
-    clips = _scan_kerf_ids(doc_text)["clips"]
+    clips = _scan_kerf_ids(doc_text, folder)["clips"]
     return next(
         (sid for sid, seq_clips in clips.items() if "cam" in seq_clips or any(_is_anchor_id(cid) for cid in seq_clips)),
         next(iter(clips), "main"),
