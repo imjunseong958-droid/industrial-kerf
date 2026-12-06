@@ -1018,10 +1018,11 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
             "world-build",
             "world-observe",
             "picture",
-            "world-frames"
+            "world-frames",
+            "world-build-sizes"
         ])
     );
-    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\")".to_owned());
+    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\")".to_owned());
 }
 
 #[test]
@@ -2829,6 +2830,81 @@ fn kerf_world_build_makes_a_shell_and_a_moving_layer_in_front_of_it() {
             .len(),
         disc["bake"]["vertex_count"].as_u64().unwrap() * 8
     );
+
+    // A frame twice the size of the first, with its mask at that size and a depth smaller
+    // than either, is read at the world's size: the world the same pictures make at one
+    // size, the disc where it was.
+    let twice = |plane: &[u8], each: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(plane.len() * 4);
+        for y in 0..h * 2 {
+            for x in 0..w * 2 {
+                let p = ((y / 2) * w + x / 2) * each;
+                out.extend_from_slice(&plane[p..p + each]);
+            }
+        }
+        out
+    };
+    let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap();
+    std::fs::write(dir.path().join("f1_twice.rgb"), twice(&read("f1.rgb"), 3)).unwrap();
+    std::fs::write(dir.path().join("m1_twice.u8"), twice(&read("m1.u8"), 1)).unwrap();
+    let flat =
+        |cells: usize| -> Vec<u8> { (0..cells).flat_map(|_| 1.4f32.to_le_bytes()).collect() };
+    std::fs::write(dir.path().join("flat.f32"), flat(w * h)).unwrap();
+    std::fs::write(dir.path().join("flat_small.f32"), flat(8 * 6)).unwrap();
+    let built = |spec: &serde_json::Value| -> serde_json::Value {
+        std::fs::write(&spec_path, spec.to_string()).unwrap();
+        let (stdout, stderr, ok) = kerf_direct(&["world", "build", spec_path.to_str().unwrap()]);
+        assert!(
+            ok,
+            "kerf world build failed: stdout={stdout} stderr={stderr}"
+        );
+        serde_json::from_str(stdout.trim()).unwrap()
+    };
+    let mut one_size = spec.clone();
+    one_size["layers"] = serde_json::json!([{ "id": "disc", "mask_paths": ["m0.u8", "m1.u8"] }]);
+    for frame in 0..2 {
+        one_size["observations"][frame]["depth_f32_path"] = "flat.f32".into();
+    }
+    let mut mixed = one_size.clone();
+    mixed["observations"][1]["width"] = (w * 2).into();
+    mixed["observations"][1]["height"] = (h * 2).into();
+    mixed["observations"][1]["rgb_path"] = "f1_twice.rgb".into();
+    for frame in 0..2 {
+        mixed["observations"][frame]["depth_f32_path"] = "flat_small.f32".into();
+        mixed["observations"][frame]["depth_size"] = serde_json::json!([8, 6]);
+    }
+    mixed["layers"][0]["mask_paths"][1] = "m1_twice.u8".into();
+    mixed["layers"][0]["mask_sizes"] = serde_json::json!([[w, h], [w * 2, h * 2]]);
+    let (same, resized) = (built(&one_size), built(&mixed));
+    for (a, b) in [(&same, &resized)] {
+        assert_eq!(a["objects"][1]["bake"]["id"], "disc", "{a}");
+        assert_eq!(b["objects"][1]["bake"]["id"], "disc", "{b}");
+        assert_eq!(
+            a["objects"][0]["bake"]["vertex_count"],
+            b["objects"][0]["bake"]["vertex_count"]
+        );
+        for (key, axis) in [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)] {
+            let t = |r: &serde_json::Value| {
+                r["objects"][1]["track"][key]["pose"]["t"][axis]
+                    .as_f64()
+                    .unwrap()
+            };
+            assert!(
+                (t(a) - t(b)).abs() < 0.02,
+                "{key} {axis}: {} {}",
+                t(a),
+                t(b)
+            );
+        }
+    }
+    // Without its size said, a mask of another size is not the frame's.
+    mixed["layers"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("mask_sizes");
+    std::fs::write(&spec_path, mixed.to_string()).unwrap();
+    let (_, stderr, ok) = kerf_direct(&["world", "build", spec_path.to_str().unwrap()]);
+    assert!(!ok && stderr.contains("bytes"), "{stderr}");
 
     // Two layers of one name, or a grid no picture has cells for, are refused and not built.
     for (key, value) in [
