@@ -45,15 +45,6 @@ def _validate_object_id(oid: str) -> str:
     return oid
 
 
-def _safe_child_path(root: Path, rel: str) -> Path:
-    """Resolve `root / rel` and verify it stays strictly within `root` (prevents path traversal)."""
-    root_res = root.resolve()
-    cand = (root_res / rel).resolve()
-    if not cand.is_relative_to(root_res):
-        raise ValueError(f"manifest asset path `{rel}` escapes world directory `{root_res}`")
-    return cand
-
-
 def _compose_direct(delta: SE3, base: SE3) -> SE3:
     """Object-centered direct-product composition in $SO(3) \\times \\mathbb{R}^3$:
     `R_eff = delta.R @ base.R`, `t_eff = base.t + delta.t`."""
@@ -615,14 +606,6 @@ class SE3:
             "t": [self.t[0], self.t[1], self.t[2]],
         }
 
-    def to_dict(self) -> dict[str, Any]:
-        rx, ry, rz = self.to_kerf_euler_deg()
-        return {
-            "t": [round(self.t[0], 6), round(self.t[1], 6), round(self.t[2], 6)],
-            "euler_deg": [round(rx, 5), round(ry, 5), round(rz, 5)],
-            "q": [round(v, 7) for v in self.to_quat_xyzw()],
-        }
-
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> SE3:
         t = d.get("t", [0.0, 0.0, 0.0])
@@ -649,10 +632,10 @@ def _canon_euler(pose: SE3) -> Vec3:
 
 
 def _canon_pose_dict(pose: SE3) -> dict[str, Any]:
-    """`SE3.to_dict()` in canonical form: writing, reading and writing again gives the same dict.
-
-    Same keys and precision as `SE3.to_dict()`; `q` is the quaternion of the rounded Euler triple,
-    so the three fields always describe one rotation.
+    """A pose as a world's files hold one: its move `t` at 6 decimals, its turn as `euler_deg`
+    at 5 and as the quaternion `q` (x, y, z, w) at 7. Writing, reading and writing again gives
+    the same dict; `q` is the quaternion of the rounded Euler triple, so the three fields
+    always describe one rotation.
     """
     e = _canon_euler(pose)
     q = SE3.from_kerf_euler_deg(e[0], e[1], e[2]).to_quat_xyzw()
@@ -664,7 +647,7 @@ def _canon_pose_dict(pose: SE3) -> dict[str, Any]:
 
 
 def _pose_from_canon(d: dict[str, Any]) -> SE3:
-    """Read a pose dict written by `_canon_pose_dict` (or by `SE3.to_dict()`)."""
+    """Read a pose dict written by `_canon_pose_dict`, or one with only `t` and `q`."""
     if "euler_deg" in d:
         eu = d["euler_deg"]
         return SE3.from_kerf_euler_deg(float(eu[0]), float(eu[1]), float(eu[2]), d.get("t", [0.0, 0.0, 0.0]))
@@ -963,27 +946,6 @@ class WorldCamera:
         self._delta_applied = True
         return self
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "aspect": self.aspect,
-            "geodesic": self.geodesic,
-            "delta_applied": self._delta_applied,
-            "base_keys": [k.to_dict() for k in self._base_keys],
-            "keys": [k.to_dict() for k in self._effective_keys],
-        }
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> WorldCamera:
-        aspect = float(d.get("aspect", 16.0 / 9.0))
-        base = [CameraKey.from_dict(k) for k in d.get("base_keys", d.get("keys", []))] or [CameraKey()]
-        cam = cls(base, aspect=aspect, geodesic=bool(d.get("geodesic", True)))
-        if "keys" in d and d["keys"]:
-            eff = [CameraKey.from_dict(k) for k in d["keys"]]
-            eff.sort(key=lambda k: k.t)
-            cam._effective_keys = eff
-        cam._delta_applied = bool(d.get("delta_applied", False))
-        return cam
-
 
 # ---------------------------------------------------------------------------
 # Harmonic Handle Control & Sovereign World Objects
@@ -996,14 +958,6 @@ class CageHandleInfo:
     name: str
     vertex_index: int
     anchor_world: Vec3
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "index": self.index,
-            "name": self.name,
-            "vertex_index": self.vertex_index,
-            "anchor_world": [round(v, 5) for v in self.anchor_world],
-        }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> CageHandleInfo:
@@ -1114,35 +1068,6 @@ class WorldLight:
     image: str | None = None
     sh_coeffs: list[float] | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "id": self.id,
-            "kind": self.kind,
-            "pos": [round(v, 5) for v in self.pos],
-            "color": self.color,
-            "intensity": round(float(self.intensity), 4),
-            "shadow": round(float(self.shadow), 4),
-            "size": self.size,
-            "image": self.image,
-        }
-        if self.sh_coeffs is not None:
-            out["sh_coeffs"] = [round(float(v), 6) for v in self.sh_coeffs]
-        return out
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> WorldLight:
-        pos = d.get("pos", [0.0, -0.5, -0.5])
-        return cls(
-            id=str(d["id"]),
-            kind=str(d.get("kind", "point")),
-            pos=(float(pos[0]), float(pos[1]), float(pos[2])),
-            color=str(d.get("color", "#ffffff")),
-            intensity=float(d.get("intensity", 1.0)),
-            shadow=float(d.get("shadow", 0.0)),
-            size=float(d["size"]) if d.get("size") is not None else None,
-            image=str(d["image"]) if d.get("image") is not None else None,
-            sh_coeffs=_normalize_sh_coeffs(d.get("sh_coeffs")),
-        )
 
 
 @dataclass
@@ -1902,9 +1827,6 @@ class World:
         # Clip ids this world wrote to or read from its `project.kerf`, by what they are
         # ("camera" | "light" | "object" | "meta"): what `save()` may replace or retire.
         self._owned_clips: dict[str, str] = {}
-        # The files of the legacy `world.json` this world was read from, until a save has
-        # written all they held into the current layout and removed them.
-        self._legacy_files: list[Path] = []
         # The last document `_anchor_meta` loaded on trial, and what it loaded as.
         self._trial_memo: tuple[Any, World] | None = None
         # Asset files each staged proposal created: what `discard_proposal()` may remove.
@@ -3030,12 +2952,11 @@ class World:
                 order[key] = ids
         meta = self._anchor_meta(proj.to_kerf(), sequence, emit_lights if auto_ids else [], order)
         anchor_id = next((cid for cid in live_clips if _is_anchor_id(cid)), None)
-        if meta or anchor_id is not None or (self.out_dir / "world.json").is_file():
+        if meta or anchor_id is not None:
             # An id deleted from a document can never be used in it again, so an anchor clip
             # that is already there stays even when it has nothing left to say, and where the
             # anchor's id was deleted (a proposal that brought the anchor was undone) the anchor
-            # takes the next one. Beside a legacy `world.json` the anchor is always written: it
-            # is what tells a load that the document, not the manifest, now holds the world.
+            # takes the next one.
             retired = set((live or {}).get("retired", ()))
             k = 1
             while anchor_id is None:
@@ -3357,11 +3278,6 @@ class World:
 
         A `project.kerf` that holds more than this world (other clips, media, effects, ...) is
         edited in place through `kerf edit` instead of rewritten, which needs the `kerf` binary.
-        A world that was read from a legacy `world.json` is migrated: once the current layout
-        holds it, the manifest and its `.npz` / `.png` sidecars are removed, and so are the
-        `.glb`s it named that the document no longer names, unless `kerfd` keeps a journal in
-        the directory (an earlier revision may still name them). Legacy files of another world
-        are left alone.
         """
         root = Path(directory).resolve() if directory is not None else self.out_dir
         root.mkdir(parents=True, exist_ok=True)
@@ -3396,7 +3312,6 @@ class World:
                 if json.loads(probe.stdout).get("diff"):
                     proj._run_kerf(edit, input_text=script, kerf_bin=kerf_bin)
             self._owned_clips = dict(info["clips"])
-            self._discard_legacy(target)
             return target
 
         name = "Sovereign4DWorld"
@@ -3409,34 +3324,7 @@ class World:
         if old is None or (old != text and self._doc_summary(old) != self._doc_summary(text)):
             _atomic_write_bytes(target, text.encode("utf-8"))
         self._owned_clips = dict(info["clips"])
-        self._discard_legacy(target)
         return target
-
-    def _discard_legacy(self, doc_path: Path) -> None:
-        """Remove the legacy files this world was read from, now that `doc_path` and the `.glb`s
-        it names hold all of it. Only files in the directory just saved into go, and a `.glb`
-        only where the document does not name it and no `kerfd` journal is kept there."""
-        if not self._legacy_files:
-            return
-        root = doc_path.parent
-        doc_text = doc_path.read_text(encoding="utf-8")
-        journal = any(root.glob(".kerf-runtime*"))
-        elsewhere: list[Path] = []
-        for file in self._legacy_files:
-            try:
-                rel = file.resolve().relative_to(root).as_posix()
-            except ValueError:
-                # Saved into another directory: the legacy world stays whole where it is, until
-                # a save goes into its own directory.
-                elsewhere.append(file)
-                continue
-            if file.suffix == ".glb" and (journal or rel in doc_text):
-                continue
-            try:
-                file.unlink()
-            except OSError:
-                pass
-        self._legacy_files = elsewhere
 
     def to_edit_script(
         self,
@@ -3617,35 +3505,18 @@ class World:
 
     @classmethod
     def load(cls, path: str | Path) -> World:
-        """Load a saved Sovereign 4D World from its directory.
+        """Load a saved Sovereign 4D World from its directory, or from the `project.kerf` in it.
 
-        `<dir>/project.kerf` and the `.glb` files it names are the world, and a stale
-        `world.json` beside it is ignored. A directory whose world is still a legacy `world.json`
-        (schema `kerf.world.v1`, with its `*_mesh.npz` / `*_atlas.png` / `*_specular.png` files)
-        is read through the legacy reader with a `DeprecationWarning`; `save()` then writes the
-        current layout next to it. That is a directory with no `project.kerf`, or with one that
-        an earlier SDK wrote beside the manifest (`to_project().save()`): such a document names
-        no world anchor and no Kerf object `.glb`, and holds less than the manifest does.
-        `path` may also name a `project.kerf` or a legacy `world.json` file.
+        `<dir>/project.kerf` and the `.glb` files it names are the world. A `world.json`
+        manifest, which a world was saved as before its document held it, is not read.
         """
         p = Path(path).resolve()
-        if p.is_dir():
-            doc, legacy = p / "project.kerf", p / "world.json"
-            if doc.is_file() and not (legacy.is_file() and not cls._doc_has_world_layout(doc)):
-                return cls._load_project(doc)
-            if legacy.is_file():
-                return cls._load_legacy(legacy)
-            raise FileNotFoundError(f"no world in `{p}`: neither `{doc.name}` nor a legacy `{legacy.name}` is there")
-        if p.suffix == ".kerf":
-            if not p.is_file():
-                raise FileNotFoundError(f"project file not found: {p}")
-            return cls._load_project(p)
-        if not p.is_file():
-            raise FileNotFoundError(
-                f"no world at `{p}`: expected a directory holding `project.kerf` (or a legacy "
-                "`world.json`), or the path of one of those files"
-            )
-        return cls._load_legacy(p)
+        doc = p / "project.kerf" if p.is_dir() else p
+        if doc.suffix == ".kerf" and doc.is_file():
+            return cls._load_project(doc)
+        raise FileNotFoundError(
+            f"no world at `{p}`: expected a directory holding `project.kerf`, or that file" + _of_before(p)
+        )
 
     @classmethod
     def _load_project(cls, doc_path: Path, *, sequence: str | None = None, out_dir: Path | None = None) -> World:
@@ -3697,114 +3568,6 @@ class World:
         if base_keys:
             world.camera = WorldCamera([CameraKey.from_dict(k) for k in base_keys], aspect=world.aspect)
         world._sync_parsed(parsed, base_dir=base_dir, fresh=True, meta=meta, resolver=resolver)
-        return world
-
-    @classmethod
-    def _load_legacy(cls, manifest_path: Path) -> World:
-        """Read a legacy `world.json` (schema `kerf.world.v1`) with its sidecar files. Read-only."""
-        warnings.warn(
-            f"`{manifest_path}` is a legacy `world.json` world (mesh `.npz` and atlas/specular "
-            "`.png` sidecars). It still loads; `World.save()` migrates it to `project.kerf` plus "
-            "content-addressed `.glb` files and removes the legacy files it has taken in.",
-            DeprecationWarning,
-            stacklevel=3,
-        )
-        root = manifest_path.parent
-        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-        legacy_files = [manifest_path]
-        # False once a file the manifest names could not be taken in (no `numpy` for the mesh
-        # arrays, or the file is not there): the legacy files are then all this world has of
-        # it, and a save keeps every one of them.
-        took_all_in = True
-        size = (int(doc["size"][0]), int(doc["size"][1]))
-        world = cls(
-            size=size,
-            fps=float(doc.get("fps", 30.0)),
-            duration_s=float(doc.get("duration_s", 2.0)),
-            out_dir=root,
-            camera=WorldCamera.from_dict(doc["camera"]),
-        )
-        world.sh_probe = doc.get("sh_probe")
-        for ld in doc.get("lights", []):
-            lt = WorldLight.from_dict(ld)
-            world._lights[lt.id] = lt
-            world._light_order.append(lt.id)
-        for od in doc.get("objects", []):
-            oid = _validate_object_id(str(od["id"]))
-            pos_w = uvs = tris = cj = cw = None
-            if od.get("mesh_npz") and np is None:
-                took_all_in = False
-            if od.get("mesh_npz") and np is not None:
-                npz_p = _safe_child_path(root, str(od["mesh_npz"]))
-                took_all_in = took_all_in and npz_p.is_file()
-                if npz_p.is_file():
-                    with np.load(npz_p) as z:
-                        pos_w = z["positions_world"]
-                        tris = z["triangles"]
-                        uvs = z["uvs"] if "uvs" in z else None
-                        cj = z["cage_joints"] if "cage_joints" in z else None
-                        cw = z["cage_weights"] if "cage_weights" in z else None
-            atlas_png = None
-            if od.get("atlas_png"):
-                ap = _safe_child_path(root, str(od["atlas_png"]))
-                took_all_in = took_all_in and ap.is_file()
-                if ap.is_file():
-                    atlas_png = ap.read_bytes()
-            specular_png = None
-            if od.get("specular_png"):
-                sp = _safe_child_path(root, str(od["specular_png"]))
-                took_all_in = took_all_in and sp.is_file()
-                if sp.is_file():
-                    specular_png = sp.read_bytes()
-            glb_path = _safe_child_path(root, str(od["glb"])) if od.get("glb") else None
-            legacy_files += [
-                _safe_child_path(root, str(od[key]))
-                for key in ("mesh_npz", "atlas_png", "specular_png", "glb")
-                if od.get(key)
-            ]
-            handle_deltas: dict[int, list[tuple[float, SE3]]] = {}
-            for hk, tr in (od.get("handle_deltas") or {}).items():
-                handle_deltas[int(hk)] = [(float(t), SE3.from_dict(sd)) for t, sd in tr]
-            obj = WorldObject(
-                id=oid,
-                kind=str(od["kind"]),
-                mid_world=tuple(float(v) for v in od["mid_world"]),  # type: ignore[arg-type]
-                tall_world=float(od["tall_world"]),
-                bbox_min=tuple(float(v) for v in od["bbox_min"]),  # type: ignore[arg-type]
-                bbox_max=tuple(float(v) for v in od["bbox_max"]),  # type: ignore[arg-type]
-                glb_path=glb_path,
-                material_mode=str(od.get("material_mode", "unlit_footage")),
-                roughness=None if od.get("roughness") is None else float(od["roughness"]),
-                metallic=None if od.get("metallic") is None else float(od["metallic"]),
-                emissive=float(od.get("emissive", 0.0)),
-                scale=float(od.get("scale", 1.0)),
-                opacity=float(od.get("opacity", 1.0)),
-                visible=bool(od.get("visible", True)),
-                parent_id=od.get("parent_id"),
-                physics=str(od.get("physics", "none")),
-                mass=float(od.get("mass", 1.0)),
-                restitution=float(od.get("restitution", 0.4)),
-                friction=float(od.get("friction", 0.35)),
-                time_scale=float(od.get("time_scale", 1.0)),
-                time_offset=float(od.get("time_offset", 0.0)),
-                title_text=od.get("title_text"),
-                title_color=str(od.get("title_color", "#ffffff")),
-                title_size=float(od.get("title_size", 0.08)),
-                handles=[CageHandleInfo.from_dict(h) for h in od.get("handles", [])],
-                base_track=[(float(t), SE3.from_dict(sd)) for t, sd in od.get("base_track", [])],
-                delta_track=[(float(t), SE3.from_dict(sd)) for t, sd in od.get("delta_track", [])],
-                _handle_deltas=handle_deltas,
-                _mesh_positions_world=pos_w,
-                _mesh_uvs=uvs,
-                _mesh_triangles=tris,
-                _atlas_png=atlas_png,
-                _specular_png=specular_png,
-                _cage_joints=cj,
-                _cage_weights=cw,
-                _atlas_stats=dict(od.get("atlas_stats") or {}),
-            )
-            world._register_obj(obj)
-        world._legacy_files = legacy_files if took_all_in else []
         return world
 
     def _file_resolver(self, base_dir: Path) -> Any:
@@ -4424,52 +4187,31 @@ class World:
         world_dir: str | Path | None = None,
         sequence: str | None = None,
     ) -> World:
-        """Load a `World` from a `project.kerf` and the `.glb` files it names.
-
-        A legacy `world.json` is attached (read, then synced with the project) when `world_dir`
-        names one, or when one sits beside a project that has nothing of the current layout in
-        it (no `world_meta` clip and no Kerf object `.glb`).
-        """
+        """Load a `World` from a `project.kerf` and the `.glb` files it names. `world_dir` is
+        the folder the world is saved into from then on, where that is not the document's."""
         p = Path(project_path).resolve()
         if p.is_dir():
             p = p / "project.kerf"
         if not p.is_file():
             raise FileNotFoundError(f"project file not found: {p}")
         out_dir = p.parent
-        legacy: Path | None = None
         if world_dir is not None:
-            wd = Path(world_dir).resolve()
-            wj = wd / "world.json" if wd.is_dir() else wd
-            out_dir = wd if wd.is_dir() else wd.parent
-            if wj.is_file() and wj.suffix == ".json":
-                legacy = wj
-        else:
-            sibling = p.parent / "world.json"
-            if sibling.is_file() and not cls._doc_has_world_layout(p):
-                legacy = sibling
-        if legacy is not None:
-            return cls._load_legacy(legacy).sync_from_project(p, sequence=sequence)
+            out_dir = Path(world_dir).resolve()
+            if out_dir.is_file():
+                raise FileNotFoundError(f"`{out_dir}` is not a folder to save a world into" + _of_before(out_dir))
         return cls._load_project(p, sequence=sequence, out_dir=out_dir)
 
-    @staticmethod
-    def _doc_has_world_layout(doc_path: Path) -> bool:
-        """True when the project names a world anchor or a Kerf object `.glb`."""
-        parsed = _parse_kerf_doc(doc_path.read_text(encoding="utf-8"), folder=doc_path.parent)
-        for cid, entry in parsed["clips"].items():
-            if entry.get("gen") != "mesh":
-                continue
-            if _is_anchor_id(cid):
-                return True
-            file = _resolve_doc_file(entry["props"].get("file"), doc_path.parent)
-            if file is None or not file.is_file():
-                continue
-            try:
-                kerf = (read_glb(file).asset_extras or {}).get("kerf")
-            except (OSError, ValueError):
-                continue
-            if isinstance(kerf, dict) and kerf.get("schema") == _OBJECT_GLB_SCHEMA:
-                return True
-        return False
+
+def _of_before(path: Path) -> str:
+    """What to do with the `world.json` manifest a world was saved as before its document held
+    it, for the error of a folder that has one or of the manifest itself. Nothing otherwise."""
+    manifest = path / "world.json" if path.is_dir() else path
+    if manifest.name != "world.json" or not manifest.is_file():
+        return ""
+    return (
+        f". The `{manifest.name}` there is a world saved before its document held it, which is no "
+        "longer read: load and save it once with the Kerf it was made with"
+    )
 
 
 # Parameters the world writes on its clips. Only these are reset when a clip stops setting them,

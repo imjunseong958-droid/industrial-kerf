@@ -269,7 +269,7 @@ pub(crate) enum WorldAction {
     },
     /// Print the compact `< 4 KB` Sovereign 4D World Matrix Sheet (`kerf.world.sheet.v1`), computed from a world's `project.kerf` and the `.glb` files its clips name.
     Sheet {
-        /// World directory, or its `.kerf` document. A directory saved before `project.kerf` held the world, or a direct path to its legacy `world.json`, is read from that manifest.
+        /// World directory, or its `.kerf` document.
         world: PathBuf,
     },
     /// Split a video into motion layers: the background as a chain of homographies, each flat thing that moves another way, and the pixels neither accounts for. Writes one raw label map per sampled frame and prints the layers as one line of JSON.

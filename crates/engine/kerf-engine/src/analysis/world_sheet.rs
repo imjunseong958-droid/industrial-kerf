@@ -16,13 +16,6 @@
 //! away; a document's `x` is in frame widths, so a light's and an object's is multiplied by the
 //! frame's aspect, and a camera's is not. An object is where its showing parents carry it, as
 //! the compositor carries it: a parent that does not show carries nothing.
-//!
-//! A folder saved before the document held the world has a `world.json` manifest instead. Its
-//! sheet is read from that, as it always was, wherever the document has no camera, light, mesh
-//! or 3D title, and wherever the document beside it is one that SDK of before wrote from the
-//! manifest: it names no anchor and no object file of a world, and holds less than the
-//! manifest does (no hidden object, no kind, no solved track). `World.load` reads the same of
-//! the two, and a `World.save()` leaves a document that is read from then on.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
@@ -40,8 +33,18 @@ use crate::error::{EngineError, Result};
 pub const SCHEMA: &str = "kerf.world.sheet.v1";
 /// The document of a world's folder.
 const DOCUMENT: &str = "project.kerf";
-/// The manifest a world was saved as before its document held it.
-const LEGACY_MANIFEST: &str = "world.json";
+/// The manifest a world was saved as before its document held it, which is no longer read.
+const MANIFEST_OF_BEFORE: &str = "world.json";
+
+/// What to do with a folder whose world is still a manifest of before, for the error that
+/// finds no world there. Nothing where the folder has none.
+fn of_before(folder: &Path) -> &'static str {
+    if folder.join(MANIFEST_OF_BEFORE).is_file() {
+        ": the `world.json` there is a world saved before its document held it, which is no longer read; load and save it once with the Kerf it was made with"
+    } else {
+        ""
+    }
+}
 /// The clip that names the world's anchor file, which is no object of the world.
 const ANCHOR_CLIP: &str = "world_meta";
 
@@ -79,8 +82,7 @@ type LensKey = (f64, [f64; 7]);
 /// A track of poses, each with its time in seconds, in order.
 type Track = Vec<(f64, Se3)>;
 
-/// The sheet of the world `path` names: a world's folder, its `.kerf` document, or the
-/// `world.json` manifest of a world saved before its document held it.
+/// The sheet of the world `path` names: a world's folder or its `.kerf` document.
 pub fn sheet_at(path: &Path) -> Result<Value> {
     let (folder, document) = if path.is_dir() {
         let document = path.join(DOCUMENT);
@@ -95,11 +97,26 @@ pub fn sheet_at(path: &Path) -> Result<Value> {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         (folder, Some(path.to_path_buf()))
-    } else if path.is_file() {
-        return manifest_sheet(path);
     } else {
+        // Only the manifest itself is one: a path that is not there says nothing of its folder.
+        let named = path.is_file()
+            && path
+                .file_name()
+                .is_some_and(|name| name == MANIFEST_OF_BEFORE);
+        let beside = path
+            .parent()
+            .filter(|_| named)
+            .map(|folder| {
+                if folder.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    folder
+                }
+            })
+            .map(of_before)
+            .unwrap_or_default();
         return Err(EngineError::msg(format!(
-            "no 4D world at {}: it is not a world's folder, a `.kerf` document, or a legacy `{LEGACY_MANIFEST}`",
+            "no 4D world at {}: it is not a world's folder or a `.kerf` document{beside}",
             path.display()
         )));
     };
@@ -107,36 +124,28 @@ pub fn sheet_at(path: &Path) -> Result<Value> {
         Some(document) => Some(crate::render::still::load_project_document(document)?.0),
         None => None,
     };
-    sheet_in(project.as_ref(), folder)?.ok_or_else(|| {
+    let sheet = match &project {
+        Some(project) => sheet_of(project, folder)?,
+        None => None,
+    };
+    sheet.ok_or_else(|| {
         EngineError::msg(format!(
-            "no 4D world in {}: looked for a `{DOCUMENT}` with a camera, light, mesh or 3D title clip, then for a legacy `{LEGACY_MANIFEST}`",
-            folder.display()
+            "no 4D world in {}: looked for a `{DOCUMENT}` with a camera, light, mesh or 3D title clip{}",
+            folder.display(),
+            of_before(folder)
         ))
     })
 }
 
 /// The sheet of the world in `folder`, whose document is `project`. None where the folder
-/// holds no world: neither a camera, light, mesh or 3D title in the document's first
-/// sequence, nor a legacy `world.json`.
+/// holds no world: no camera, light, mesh or 3D title in the document's first sequence.
 pub fn sheet_of(project: &Project, folder: &Path) -> Result<Option<Value>> {
-    sheet_in(Some(project), folder)
-}
-
-/// The one place that says which of a folder's two forms is its world: the document where it
-/// has world clips, and only otherwise the manifest of before. Beside a manifest, a document
-/// is the world only where it is saved as worlds are now (see [`World::is_saved_as_now`]).
-fn sheet_in(project: Option<&Project>, folder: &Path) -> Result<Option<Value>> {
-    let manifest = Some(folder.join(LEGACY_MANIFEST)).filter(|manifest| manifest.is_file());
-    let world = project
-        .and_then(|project| project.sequences.first())
+    project
+        .sequences
+        .first()
         .filter(|sequence| clips_of(sequence).any(|(clip, _)| is_world_clip(clip)))
-        .map(|sequence| World::of(sequence, folder))
-        .filter(|world| manifest.is_none() || world.is_saved_as_now());
-    match (world, manifest) {
-        (Some(world), _) => world.sheet().map(Some),
-        (None, Some(manifest)) => manifest_sheet(&manifest).map(Some),
-        (None, None) => Ok(None),
-    }
+        .map(|sequence| World::of(sequence, folder).sheet())
+        .transpose()
 }
 
 /// Every clip of `sequence` in the document's order, with whether it shows: enabled, on an
@@ -246,22 +255,6 @@ impl<'a> World<'a> {
                 .map(|(clip, shows)| (clip.id.as_str(), (clip, shows)))
                 .collect(),
         }
-    }
-
-    /// Whether the document holds the world as `World.save()` writes one now: it names the
-    /// anchor, or a mesh of it names a file that says it is a world's object. The document
-    /// that an SDK of before wrote beside its `world.json` does neither. A file that cannot be
-    /// read says nothing here, as `World.load` has it.
-    fn is_saved_as_now(&self) -> bool {
-        let is_mesh = |clip: &Clip| generator(clip) == Some("mesh");
-        self.anchor_clip().is_some_and(is_mesh)
-            || clips_of(self.sequence).any(|(clip, _)| {
-                is_mesh(clip)
-                    && self
-                        .file_of(clip)
-                        .and_then(|file| read_glb(&file).ok().flatten())
-                        .is_some_and(|gltf| gltf.kerf(OBJECT_SCHEMA).is_some())
-            })
     }
 
     fn sheet(&self) -> Result<Value> {
@@ -883,7 +876,7 @@ fn numbers<const N: usize>(value: &Value) -> Option<[f64; N]> {
     Some(numbers)
 }
 
-/// A pose as `SE3.to_dict()` writes one: its move `t`, and its turn as the quaternion `q`
+/// A pose as a world's files hold one: its move `t`, and its turn as the quaternion `q`
 /// (x, y, z, w) or else as `euler_deg`.
 fn pose_of(value: &Value) -> Option<Se3> {
     let said = value.as_object()?;
@@ -1069,102 +1062,6 @@ fn json_chunk(file: &mut impl Read, length: u64) -> std::result::Result<Vec<u8>,
     file.read_exact(&mut json)
         .map_err(|error| format!("its JSON chunk: {error}"))?;
     Ok(json)
-}
-
-/// The sheet of a legacy `world.json` manifest at `path`.
-fn manifest_sheet(path: &Path) -> Result<Value> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|error| EngineError::msg(format!("reading {}: {error}", path.display())))?;
-    let manifest: Value = serde_json::from_str(&raw)
-        .map_err(|error| EngineError::msg(format!("parsing {}: {error}", path.display())))?;
-    Ok(build_compact_world_sheet(&manifest))
-}
-
-/// A legacy manifest's numbers, rounded as its sheet always rounded them: a half away from
-/// nothing, where [`rounded`] has it as Python does.
-fn round3(v: f64) -> f64 {
-    (v * 1000.0).round() / 1000.0
-}
-
-fn compact_vec3(v: Option<&Value>) -> Value {
-    match v.and_then(Value::as_array) {
-        Some(arr) if arr.len() >= 3 => json!([
-            round3(arr[0].as_f64().unwrap_or(0.0)),
-            round3(arr[1].as_f64().unwrap_or(0.0)),
-            round3(arr[2].as_f64().unwrap_or(0.0)),
-        ]),
-        _ => json!([0.0, 0.0, 0.0]),
-    }
-}
-
-/// The sheet of a legacy `world.json` manifest: the one it holds where it holds one
-/// (`matrix_sheet`), and otherwise one made of what it says.
-fn build_compact_world_sheet(doc: &Value) -> Value {
-    if let Some(sheet) = doc.get("matrix_sheet").filter(|v| v.is_object()) {
-        return sheet.clone();
-    }
-    let objects: Vec<Value> = doc
-        .get("objects")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .map(|o| {
-                    let handles: Vec<Value> = o
-                        .get("handles")
-                        .and_then(Value::as_array)
-                        .map(|hs| {
-                            hs.iter()
-                                .map(|h| {
-                                    json!({
-                                        "i": h.get("index").and_then(Value::as_u64).unwrap_or(0),
-                                        "name": h.get("name").and_then(Value::as_str).unwrap_or(""),
-                                        "at": compact_vec3(h.get("anchor_world")),
-                                    })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    json!({
-                        "id": o.get("id").and_then(Value::as_str).unwrap_or(""),
-                        "kind": o.get("kind").and_then(Value::as_str).unwrap_or("mesh"),
-                        "origin": compact_vec3(o.get("mid_world")),
-                        "height": round3(o.get("tall_world").and_then(Value::as_f64).unwrap_or(1.0)),
-                        "material": o.get("material_mode").and_then(Value::as_str).unwrap_or("unlit_footage"),
-                        "physics": o.get("physics").and_then(Value::as_str).unwrap_or("none"),
-                        "handles": handles,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let lights: Vec<Value> = doc
-        .get("lights")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .map(|l| {
-                    json!({
-                        "id": l.get("id").and_then(Value::as_str).unwrap_or(""),
-                        "kind": l.get("kind").and_then(Value::as_str).unwrap_or("point"),
-                        "color": l.get("color").and_then(Value::as_str).unwrap_or("#ffffff"),
-                        "intensity": round3(l.get("intensity").and_then(Value::as_f64).unwrap_or(1.0)),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    json!({
-        "schema": SCHEMA,
-        "size": doc.get("size").cloned().unwrap_or_else(|| json!([1280, 720])),
-        "fps": doc.get("fps").cloned().unwrap_or_else(|| json!(30.0)),
-        "duration_s": doc.get("duration_s").cloned().unwrap_or_else(|| json!(2.0)),
-        "camera": {
-            "keys": doc.get("camera").and_then(|c| c.get("keys")).and_then(Value::as_array).map_or(0, Vec::len),
-            "delta_applied": doc.get("camera").and_then(|c| c.get("delta_applied")).and_then(Value::as_bool).unwrap_or(false),
-        },
-        "objects": objects,
-        "lights": lights,
-    })
 }
 
 #[cfg(test)]

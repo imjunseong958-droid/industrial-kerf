@@ -9028,7 +9028,7 @@ fn look_world_reads_compact_matrix_sheet_and_keeps_tool_names_locked() {
         json!("boolean")
     );
 
-    // Absent world.json -> clean structured `{"exists": false}`.
+    // No world in the folder -> clean structured `{"exists": false}`.
     let absent = ok(&router, "look", json!({"world": true}));
     assert_eq!(absent, json!({"exists": false}));
 
@@ -9036,71 +9036,17 @@ fn look_world_reads_compact_matrix_sheet_and_keeps_tool_names_locked() {
     let bad = error(&router, "look", json!({"world": true, "at": ["0f"]}));
     assert_eq!(bad["code"], "INVALID_ARGUMENTS", "{bad}");
 
-    // Synthesized `kerf.world.sheet.v1` when `world.json` has no precomputed `matrix_sheet`.
-    let world_doc = json!({
-        "schema": "kerf.world.v1",
-        "size": [640, 360],
-        "fps": 24.0,
-        "duration_s": 2.0,
-        "camera": {
-            "delta_applied": true,
-            "keys": [
-                { "t": 0.0, "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0 },
-                { "t": 1.0, "x": 0.1, "y": 0.0, "z": 0.0, "pan": 5.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0 }
-            ]
-        },
-        "objects": [{
-            "id": "hero_car",
-            "kind": "video_object",
-            "mid_world": [0.12345, -0.05, 2.2],
-            "tall_world": 0.6543,
-            "material_mode": "pbr",
-            "physics": "dynamic",
-            "handles": [{ "index": 0, "name": "roof", "anchor_world": [0.1, -0.35, 2.2] }]
-        }],
-        "lights": [{
-            "id": "sun",
-            "kind": "directional",
-            "color": "#fff2dd",
-            "intensity": 1.75
-        }]
-    });
+    // A `world.json` manifest, which a world was saved as before its document held it, is
+    // not read: the folder still holds no world.
     std::fs::write(
         dir.path().join("world.json"),
-        serde_json::to_string(&world_doc).unwrap(),
+        r#"{"schema":"kerf.world.v1","matrix_sheet":{"schema":"kerf.world.sheet.v1","objects":[{"id":"bg_shell"}]}}"#,
     )
     .unwrap();
-    let sheet = ok(&router, "look", json!({"world": true}));
-    let serialized = serde_json::to_string(&sheet).unwrap();
-    assert!(serialized.len() < 4096, "sheet exceeded 4 KB: {serialized}");
-    assert_eq!(sheet["schema"], "kerf.world.sheet.v1");
-    assert_eq!(sheet["camera"]["keys"], 2);
-    assert_eq!(sheet["camera"]["delta_applied"], true);
-    assert_eq!(sheet["objects"][0]["id"], "hero_car");
-    assert_eq!(sheet["objects"][0]["origin"], json!([0.123, -0.05, 2.2]));
-    assert_eq!(sheet["objects"][0]["handles"][0]["name"], "roof");
-    assert_eq!(sheet["lights"][0]["id"], "sun");
-
-    // Precomputed `matrix_sheet` is passed through verbatim.
-    let pre = json!({
-        "schema": "kerf.world.v1",
-        "matrix_sheet": {
-            "schema": "kerf.world.sheet.v1",
-            "size": [1280, 720],
-            "fps": 30.0,
-            "duration_s": 4.0,
-            "camera": { "keys": 1, "delta_applied": false },
-            "objects": [{ "id": "bg_shell" }],
-            "lights": []
-        }
-    });
-    std::fs::write(
-        dir.path().join("world.json"),
-        serde_json::to_string(&pre).unwrap(),
-    )
-    .unwrap();
-    let pre_sheet = ok(&router, "look", json!({"world": true}));
-    assert_eq!(pre_sheet, pre["matrix_sheet"]);
+    assert_eq!(
+        ok(&router, "look", json!({"world": true})),
+        json!({"exists": false})
+    );
 }
 
 /// Write a `.glb` of `json` and, where there is any, the `binary` its buffer is.
