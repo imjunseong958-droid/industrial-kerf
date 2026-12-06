@@ -589,6 +589,45 @@ fn extract_suggested_scripts(diags: &[kerf_model::Diagnostic]) -> Vec<Value> {
     fixes
 }
 
+/// What each keyed number of a clip comes to on the frames where another of its parameters
+/// has a key and it has none, as `{parameter: [[frame, value], …]}`: a program that reads a
+/// clip key by key (a pose from its x, y and turn) has the curve's own value there, and not
+/// a straight line of its own between two keys that ease. None for a clip whose keyed
+/// numbers all have their keys on the same frames. A frame is `1 / fps` seconds: a key
+/// written between two frames names its frame, and the value told is the frame's.
+fn between_keys(
+    props: &std::collections::BTreeMap<String, kerf_protocol::ViewParam>,
+    fps: f64,
+) -> Option<Value> {
+    let keyed: Vec<(&String, &kerf_protocol::ViewParam)> = props
+        .iter()
+        .filter(|(_, param)| !param.keys().is_empty())
+        .collect();
+    let frames: std::collections::BTreeSet<i64> = keyed
+        .iter()
+        .flat_map(|(_, param)| param.keys().iter().map(|key| key.frame))
+        .collect();
+    let between: serde_json::Map<String, Value> = keyed
+        .iter()
+        .filter(|(_, param)| param.keys().iter().all(|key| key.value.is_number()))
+        .filter_map(|(name, param)| {
+            let own: std::collections::BTreeSet<i64> =
+                param.keys().iter().map(|key| key.frame).collect();
+            let values: Vec<Value> = frames
+                .iter()
+                .filter(|frame| !own.contains(frame))
+                .filter_map(|frame| {
+                    // A number too large to be one is left unsaid.
+                    let value = param.value_at(*frame as f64 / fps).as_f64()?;
+                    Some(json!([frame, value]))
+                })
+                .collect();
+            (!values.is_empty()).then(|| ((*name).clone(), Value::Array(values)))
+        })
+        .collect();
+    (!between.is_empty()).then_some(Value::Object(between))
+}
+
 /// `project` as the engine reads it, for a program that would otherwise read the text
 /// itself: each sequence's timeline view (the one the editor draws from), the media as
 /// written and the retired ids. A clip's keyed parameters are also there as `text` writes
@@ -608,6 +647,12 @@ fn document_view(
                 catalog,
                 Some(sequence.id.as_str()),
             );
+            let between: std::collections::HashMap<&str, Value> = view
+                .tracks
+                .iter()
+                .flat_map(|track| &track.clips)
+                .filter_map(|clip| Some((clip.id.as_str(), between_keys(&clip.props, view.fps)?)))
+                .collect();
             let mut tracks = json!(view.tracks);
             for clip in tracks
                 .as_array_mut()
@@ -617,6 +662,9 @@ fn document_view(
                 .flatten()
             {
                 let id = clip["id"].as_str().unwrap_or_default().to_owned();
+                if let Some(between) = between.get(id.as_str()) {
+                    clip["between"] = between.clone();
+                }
                 let as_written: serde_json::Map<String, Value> = written
                     .iter()
                     .filter(|w| w.sequence == sequence.id.as_str() && w.clip == id)
