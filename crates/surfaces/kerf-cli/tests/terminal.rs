@@ -3161,7 +3161,9 @@ fn kerf_worker_answers_commands_as_they_answer_by_themselves() {
     // A path that is not whole is from the folder the request names.
     let again = ask(&["scene", "good.json"], Some(dir.path()));
     assert_eq!(again["code"], 0, "{again}");
-    assert_eq!(again["stdout"], good["stdout"]);
+    let (alone_there, _, ok) = kerf_direct_in(Some(dir.path()), &["scene", "good.json"]);
+    assert!(ok);
+    assert_eq!(again["stdout"].as_str().unwrap(), alone_there);
 
     // And one that names no folder is from the folder the worker was started in, not from
     // the last one named.
