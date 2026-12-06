@@ -533,6 +533,17 @@ pub fn forward_termination_signals() {
     }
 }
 
+/// End this process as SIGTERM would, for a process whose owner has gone without sending
+/// one: the running sidecars are told to end, and the process ends, unless work named by
+/// [`stop_on_termination`] is stopped in its place, which then ends by itself.
+pub fn end_as_terminated() {
+    #[cfg(unix)]
+    if !pass_on(libc::SIGTERM) {
+        return;
+    }
+    std::process::exit(1);
+}
+
 /// The work that the first termination signal stops in place of ending this
 /// process, while a [`StopOnTermination`] holds it.
 #[cfg(unix)]
