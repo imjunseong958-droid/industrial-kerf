@@ -12,6 +12,7 @@ import dataclasses
 import functools
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -2307,6 +2308,55 @@ class KnownLens(WorldCase):
         self.assertLess(abs(ends["known"].pan), 0.5)
         self.assertEqual(ends["unknown"].x, 0.0)
         self.assertGreater(abs(ends["unknown"].pan), 2.0)
+
+class PoseNumbers(unittest.TestCase):
+    """A pose's numbers are right to the last digits a float has, at every angle: the small
+    ones, the ones close to half a turn, and a tilt close to straight up or down."""
+
+    TIGHT = 1e-12
+
+    def _unit(self, rng: random.Random) -> tuple[float, float, float]:
+        while True:
+            v = (rng.uniform(-1, 1), rng.uniform(-1, 1), rng.uniform(-1, 1))
+            n = sum(x * x for x in v) ** 0.5
+            if 0.1 < n <= 1.0:
+                return (v[0] / n, v[1] / n, v[2] / n)
+
+    def test_a_motion_made_in_two_steps_is_the_motion_made_in_one(self):
+        rng = random.Random(7)
+        for case in range(400):
+            axis = self._unit(rng)
+            angle = 10.0 ** rng.uniform(-7.0, 0.4)
+            omega = tuple(a * angle for a in axis)
+            v = (rng.uniform(-5, 5), rng.uniform(-5, 5), rng.uniform(-5, 5))
+            s = 10.0 ** rng.uniform(-6.0, 0.0)
+            part = lambda k: SE3.exp([k * w for w in omega], [k * x for x in v])  # noqa: E731
+            with self.subTest(case=case, angle=angle, s=s):
+                self.assertTrue(_pose_close(part(s) @ part(1.0 - s), part(1.0), self.TIGHT))
+
+    def test_a_turn_is_read_back_from_its_pose_at_every_angle(self):
+        rng = random.Random(11)
+        angles = [10.0 ** rng.uniform(-9.0, 0.0) for _ in range(150)]
+        angles += [math.pi - 10.0 ** rng.uniform(-7.0, -1.0) for _ in range(150)]
+        for case, angle in enumerate(angles):
+            axis = self._unit(rng)
+            omega = tuple(a * angle for a in axis)
+            v = (rng.uniform(-5, 5), rng.uniform(-5, 5), rng.uniform(-5, 5))
+            got_omega, got_v = SE3.exp(omega, v).log()
+            with self.subTest(case=case, angle=angle):
+                for want, got in zip((*omega, *v), (*got_omega, *got_v)):
+                    self.assertLessEqual(abs(want - got), self.TIGHT * (1.0 + abs(want)))
+
+    def test_tilt_pan_and_roll_are_read_back_as_the_same_turn_up_to_the_pole(self):
+        rng = random.Random(13)
+        for case in range(400):
+            off = 0.0 if case % 8 == 0 else 10.0 ** rng.uniform(-13.0, 0.0)
+            tilt = rng.choice((-1.0, 1.0)) * (90.0 - off)
+            pose = SE3.from_kerf_euler_deg(tilt, rng.uniform(-180, 180), rng.uniform(-180, 180), (0, 0, 0))
+            back = SE3.from_kerf_euler_deg(*pose.to_kerf_euler_deg(), (0, 0, 0))
+            with self.subTest(case=case, tilt=tilt):
+                self.assertTrue(_pose_close(pose, back, self.TIGHT))
+
 
 if __name__ == "__main__":
     unittest.main()
