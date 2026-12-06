@@ -896,7 +896,7 @@ fn read_exact(path: &Path, bytes: usize, what: &str) -> Result<Vec<u8>> {
         .map_err(|e| EngineError::msg(format!("reading {what} {}: {e}", path.display())))?;
     if raw.len() != bytes {
         return Err(EngineError::msg(format!(
-            "{what} {} is {} bytes, not the {bytes} its frame has",
+            "{what} {} is {} bytes, not the {bytes} its size has",
             path.display(),
             raw.len()
         )));

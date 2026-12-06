@@ -2173,6 +2173,9 @@ class World:
         rgb_list = [_load_rgb(f) for f in frames]
         h_img, w_img, _ = rgb_list[0].shape
         m_frames = len(rgb_list)
+        for later in rgb_list[1:]:
+            if later.size == 0:
+                raise ValueError(f"a frame of shape {later.shape} has no pixels")
         aspect = w_img / max(1, h_img)
 
         dur = float(duration_s) if duration_s is not None else max(1.0 / fps, (m_frames - 1) / fps if m_frames > 1 else 2.0)
@@ -2210,6 +2213,8 @@ class World:
                     arr = arr[..., 0]
                 if arr.ndim != 2:
                     raise ValueError(f"a depth is a 2D array, got shape {arr.shape}")
+                if arr.size == 0:
+                    raise ValueError(f"a depth of shape {arr.shape} has no pixels")
                 depth_list.append(arr)
 
         # Normalize foreground masks into `list[list[np.ndarray]]` of shape `(n_layers, m_frames, H, W)`.
@@ -5177,6 +5182,8 @@ def _coerce_mask(mask: Any) -> np.ndarray:
         arr = arr[..., 0]
     if arr.ndim != 2:
         raise ValueError(f"a mask is a 2D array, got shape {arr.shape}")
+    if arr.size == 0:
+        raise ValueError(f"a mask of shape {arr.shape} has no pixels")
     return arr > 0
 
 
