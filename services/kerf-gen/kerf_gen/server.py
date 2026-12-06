@@ -37,7 +37,7 @@ class _PayloadTooLarge(ValueError):
 
 
 # What a request's `out` may be called: a name, whose extension says what file is wanted.
-OUT_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
+OUT_NAME = re.compile(r"\A[A-Za-z0-9._-]{1,200}\Z")
 
 
 def created(job_id):
@@ -122,7 +122,7 @@ def refuse_request(request, models, store):
     if request.get("model") not in models:
         return f"no model `{request.get('model')}` here: the models are {', '.join(sorted(models))}"
     out = request.get("out")
-    if not isinstance(out, str) or not OUT_NAME.match(out):
+    if not isinstance(out, str) or out in (".", "..") or not OUT_NAME.match(out):
         return "`out` is a file's name, such as out.mp4"
     try:
         named = files_of(request)

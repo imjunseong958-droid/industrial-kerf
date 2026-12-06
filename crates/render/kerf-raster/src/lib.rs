@@ -20,7 +20,6 @@ pub mod blur;
 pub mod flow;
 pub mod klt;
 pub mod plane;
-pub mod warp;
 use rayon::prelude::*;
 
 pub use blur::{box_blur, directional_blur, gaussian_blur, radial_blur};

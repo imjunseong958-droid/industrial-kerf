@@ -120,65 +120,82 @@ fn run_version(
     );
     let mut proposal: Option<String> = None;
     let mut stopped = false;
+    let mut kept_session: Option<String> = None;
     let result = (|| {
         let mut session = backend::open(shared, directory, binary, &request.settings, tx)?;
+        // Competing versions must stage separate proposals to compare rather than
+        // auto-accepting over each other even when `~/.kerf/agent.json` is `auto`.
+        session.set_permissions(Some(kerf_mcp::permissions::Mode::Ask));
         shared.agent.version_runs(session.abort_handle());
-        session.run_with_events(&version_prompt(&request.text, index, count), &mut |event| {
-            match event {
-                AgentEvent::ToolCallStarted { name, .. } => emit(
-                    tx,
-                    Event::AgentVersion(AgentVersion {
-                        key: key.to_owned(),
-                        state: VersionState::Running {
-                            title: None,
-                            conversation: None,
-                            status: Some(name),
-                        },
-                    }),
-                ),
-                AgentEvent::ToolCallFinished {
-                    name, ok, summary, ..
-                } => {
-                    turn.step_with_ok(
-                        &format!(
-                            "{name} · {}{}",
-                            if ok { "done" } else { "failed" },
-                            summary
-                                .status
-                                .as_ref()
-                                .map(|status| format!(" · {status}"))
-                                .unwrap_or_default(),
-                        ),
-                        ok,
-                    );
-                    if staged_proposal(&summary) {
-                        if let Some(id) = &summary.proposal {
-                            proposal = Some(id.clone());
+        let run_result =
+            session.run_with_events(&version_prompt(&request.text, index, count), &mut |event| {
+                match event {
+                    AgentEvent::ToolCallStarted { name, .. } => emit(
+                        tx,
+                        Event::AgentVersion(AgentVersion {
+                            key: key.to_owned(),
+                            state: VersionState::Running {
+                                title: None,
+                                conversation: None,
+                                status: Some(name),
+                            },
+                        }),
+                    ),
+                    AgentEvent::ToolCallFinished {
+                        name, ok, summary, ..
+                    } => {
+                        turn.step_with_ok(
+                            &format!(
+                                "{name} · {}{}",
+                                if ok { "done" } else { "failed" },
+                                summary
+                                    .status
+                                    .as_ref()
+                                    .map(|status| format!(" · {status}"))
+                                    .unwrap_or_default(),
+                            ),
+                            ok,
+                        );
+                        if staged_proposal(&summary) {
+                            if let Some(id) = &summary.proposal {
+                                proposal = Some(id.clone());
+                            }
+                            // A full queue refreshes anyway: the runtime worker republishes a
+                            // changed state on its own soon.
+                            let _ = commands.try_send(Command::Refresh);
                         }
-                        // A full queue refreshes anyway: the runtime worker republishes a
-                        // changed state on its own soon.
-                        let _ = commands.try_send(Command::Refresh);
                     }
+                    AgentEvent::Done { text } => turn.done(&text),
+                    AgentEvent::Aborted => {
+                        stopped = true;
+                        turn.stopped();
+                    }
+                    AgentEvent::TextDelta(_)
+                    | AgentEvent::ThinkingDelta(_)
+                    | AgentEvent::Steered { .. }
+                    | AgentEvent::TurnStarted { .. }
+                    | AgentEvent::Context { .. } => {}
                 }
-                AgentEvent::Done { text } => turn.done(&text),
-                AgentEvent::Aborted => {
-                    stopped = true;
-                    turn.stopped();
-                }
-                AgentEvent::TextDelta(_)
-                | AgentEvent::ThinkingDelta(_)
-                | AgentEvent::Steered { .. }
-                | AgentEvent::TurnStarted { .. }
-                | AgentEvent::Context { .. } => {}
+            });
+        let transcript =
+            crate::sessions::transcripts(directory).join(format!("{}.json", turn.id()));
+        match session.keep(Some(&transcript)) {
+            Ok(kept) => kept_session = kept.map(|kept| kept.written()),
+            Err(err) => {
+                log::warn!(
+                    "version conversation {} goes on afresh next time: its transcript was not kept: {err}",
+                    turn.id()
+                );
             }
-        })?;
+        }
+        run_result?;
         Ok::<_, String>(())
     })();
     let outcome = match &result {
         Ok(()) => conversations::Outcome::Done(String::new()),
         Err(err) => conversations::Outcome::Failed(err.clone()),
     };
-    if let Err(err) = turn.finish(&store, outcome, proposal.clone(), None, tx) {
+    if let Err(err) = turn.finish(&store, outcome, proposal.clone(), kept_session, tx) {
         error(tx, format!("Kerf's reply was not kept: {err}"));
     }
     match result {
