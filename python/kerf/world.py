@@ -2306,20 +2306,37 @@ class World:
                 "estimate_lighting": True,
             }
         ]
+        # With no depth measured, the background and what moves in front of it would lie on one
+        # plane, and the layer's back, `fg_relief` deep, behind the background that it hides.
+        # A layer is in front of what it covers: it is brought toward each frame's camera along
+        # that camera's own rays, which leaves every pixel of it where the frame has it.
+        if depths is None:
+            # By the usual share, or by as much as clears the layer's own back if that is more.
+            fg_depth_list = [
+                depth
+                * np.float32(
+                    min(_NEARER_THAN_BEHIND, max(0.5, 1.0 - 1.5 * float(fg_relief) / max(float(np.mean(depth)), 1e-6)))
+                )
+                for depth in depth_list
+            ]
+        else:
+            fg_depth_list = depth_list
         fg_prepared: list[dict[str, Any]] = []
         for li, layer_masks in enumerate(fg_layers):
             lid = _validate_object_id(
                 layer_ids[li] if (layer_ids and li < len(layer_ids)) else f"fg_{li}"
             )
-            # Choose reference frame where this foreground layer has visible pixels.
-            l_ref = ref_idx if np.any(layer_masks[ref_idx]) else next(
-                (fi for fi, m in enumerate(layer_masks) if np.any(m)), -1
-            )
+            # The layer's shape is taken from the frame that shows the most of it: all of it
+            # inside the frame if any frame has it so, and the reference frame among equals.
+            l_ref = _fullest_frame(layer_masks, ref_idx)
             if l_ref < 0:
                 continue
+            # A layer the caller gave poses for is where those poses put it.
+            placed = bool(layer_tracks and lid in layer_tracks)
+            layer_depths = depth_list if placed else fg_depth_list
 
             fg_pos_w, fg_uvs, fg_tris = _build_depth_sheet_mesh(
-                depth_list[l_ref],
+                layer_depths[l_ref],
                 cam_keys[l_ref],
                 aspect,
                 grid_w=fg_grid[0],
@@ -2348,11 +2365,16 @@ class World:
                 # Estimate rigid translation track from masked 3D centroid in each frame!
                 rel_poses = []
                 base_track = []
-                ref_c = _masked_3d_centroid(depth_list[l_ref], layer_masks[l_ref], cam_keys[l_ref], aspect)
+                ref_c = _masked_3d_centroid(layer_depths[l_ref], layer_masks[l_ref], cam_keys[l_ref], aspect)
                 if ref_c is None:
                     ref_c = (float(ref_mid[0]), float(ref_mid[1]), float(ref_mid[2]))
+                centroids = [
+                    _masked_3d_centroid(layer_depths[fi], layer_masks[fi], cam_keys[fi], aspect)
+                    for fi in range(m_frames)
+                ]
+                centroids = _whole_centroids(centroids, layer_masks, [key.t for key in cam_keys])
                 for fi in range(m_frames):
-                    c_fi = _masked_3d_centroid(depth_list[fi], layer_masks[fi], cam_keys[fi], aspect)
+                    c_fi = centroids[fi]
                     if c_fi is None:
                         rel_t = (0.0, 0.0, 0.0)
                     else:
@@ -2498,6 +2520,10 @@ class World:
     ) -> World:
         """Extract a Sovereign 4D World directly from a video file via `ffmpeg` frame sampling.
 
+        `max_frames` frames are read, from the video's first to its last, each at the time the
+        video shows it; the world has the video's frames and no more, so drawn again unchanged
+        it plays the video back.
+
         `fov` is the lens's vertical field of view in degrees, where it is known. With it the
         engine's tracker tells a camera that moves past a flat scene from one that only turns;
         without it the two look alike and such a shot is solved as a turn.
@@ -2508,8 +2534,16 @@ class World:
         When `auto_segment_motion=True`, what moves apart from the background is found as motion
         layers by `kerf world segment` (`segment_video`), which holds under a moving camera, and
         where `kerf` cannot be run or the frames number fewer than 3 or more than 24, by how far
-        each pixel is from the median of the frames.
-        When `estimate_depth=True`, computes a per-frame depth proxy via `kerf.vision`.
+        each pixel is from the median of the frames. Under a camera that was solved as
+        travelling, a still thing that slides past what is behind it is no mover: only what no
+        depth accounts for is cut out. What moves along the camera's own line of travel cannot
+        be told from a still thing nearer or farther, and is left in the background.
+        When `estimate_depth=True`, the depth of each frame is measured from the others where the
+        camera was solved as travelling and nothing moves on its own (a plane sweep; it needs
+        detail to match, and the sheet it makes stretches across the edge of a near thing).
+        Where the camera travels and something does move, no depth is estimated, and a warning
+        says so. Under a camera that stays or only turns the frames hold no depth, and a guess
+        from each picture alone is used (`kerf.vision`), which is not the scene's own.
         """
         if fov is not None:
             fov = float(fov)
@@ -2523,7 +2557,8 @@ class World:
         probe = subprocess.run(
             [
                 "ffprobe", "-v", "error", "-select_streams", "v:0",
-                "-show_entries", "stream=width,height,r_frame_rate,duration:format=duration",
+                "-count_frames",
+                "-show_entries", "stream=width,height,r_frame_rate,duration,nb_read_frames:format=duration",
                 "-of", "json", str(vp),
             ],
             capture_output=True,
@@ -2558,20 +2593,74 @@ class World:
             or _parse_pos_float((probe_data.get("format") or {}).get("duration"))
             or 2.0
         )
-        sample_fps = max(0.5, min(fps, max_frames / max(dur, 0.2)))
+        # The frames read are frames of the video, named by their number: each is the world's
+        # at the very time the video shows it, and the world is as long as the video is.
+        try:
+            in_video = int(info.get("nb_read_frames"))
+        except (TypeError, ValueError):
+            in_video = 0
+        if in_video < 1:
+            in_video = max(1, round(dur * fps))
+        indices = _frames_to_read(in_video, max(1, int(max_frames)))
 
         with tempfile.TemporaryDirectory(prefix="kerf_vid_frames_") as td:
             pattern = str(Path(td) / "f_%04d.png")
-            subprocess.run(
+            # In groups: the filter's parser takes no more than a hundred terms in a row.
+            picked = "+".join(
+                "(" + "+".join(f"eq(n\\,{index})" for index in indices[at : at + 40]) + ")"
+                for at in range(0, len(indices), 40)
+            )
+            read = subprocess.run(
                 [
-                    "ffmpeg", "-v", "error", "-y", "-i", str(vp),
-                    "-vf", f"fps={sample_fps:.4f}", "-frames:v", str(max(1, max_frames)),
+                    "ffmpeg", "-hide_banner", "-nostats", "-loglevel", "info", "-y", "-i", str(vp),
+                    # Each frame's own time is said as it passes (`showinfo`); then they are
+                    # retimed a second apart and written one a second, so that none is written
+                    # twice to fill a gap, or dropped, whatever the video's own timing.
+                    "-vf", f"select={picked},showinfo,setpts=N/TB",
+                    "-r", "1", "-frames:v", str(len(indices)),
                     pattern,
                 ],
-                check=True,
+                capture_output=True,
+                text=True,
+                errors="replace",
             )
+            if read.returncode != 0:
+                raise subprocess.CalledProcessError(read.returncode, read.args, read.stdout, read.stderr)
             frame_paths = sorted(Path(td).glob("f_*.png"))
             frames = [_load_rgb(p) for p in frame_paths]
+        shown = [float(t) for t in re.findall(r"Parsed_showinfo[^\n]*?pts_time:\s*(-?[0-9.]+)", read.stderr)]
+        # Fewer frames than were asked for: the video holds fewer than were counted, and
+        # the ones read are the first of those asked for.
+        whole = len(frames) == len(indices)
+        indices = indices[: len(frames)]
+        if len(shown) == len(frames):
+            # A video cut without re-encoding can open on frames from before its start, whose
+            # times run up to and past those of the frames that follow. A player shows none of
+            # them: a frame stays only if every frame after it is later than it is.
+            kept, soonest = [], math.inf
+            for at in range(len(frames) - 1, -1, -1):
+                if shown[at] < soonest:
+                    kept.append(at)
+                    soonest = shown[at]
+            kept.reverse()
+            if len(kept) < len(frames):
+                whole = False
+                frames = [frames[at] for at in kept]
+                indices = [indices[at] for at in kept]
+                shown = [shown[at] for at in kept]
+        if len(shown) == len(frames) and frames:
+            sample_times = [t - shown[0] for t in shown]
+        else:
+            sample_times = [index / fps for index in indices]
+        # Whether each frame is shown when its number says, as the engine counts a video's
+        # frames: not so in a video whose frames are not evenly timed, whose layers are then
+        # not looked for by number.
+        on_the_beat = whole and all(abs(t - index / fps) < 0.5 / fps for t, index in zip(sample_times, indices))
+        if frames:
+            # The world ends on the video's last frame: at that frame's own time where it was
+            # read, and a frame short of the video's length where it was not.
+            to_the_end = whole and indices[-1] == in_video - 1
+            dur = sample_times[-1] if to_the_end else max(sample_times[-1], dur - 1.0 / fps)
         if not frames:
             raise ValueError(f"ffmpeg extracted zero video frames from `{vp}`")
 
@@ -2585,7 +2674,6 @@ class World:
             h0, w0, _ = frames[0].shape
             aspect_v = w0 / max(1, h0)
             n_f = len(frames)
-            sample_times = [(fi / max(1, n_f - 1)) * dur for fi in range(n_f)]
 
             rust_keys: list[CameraKey] | None = None
             engine_said = ""
@@ -2687,8 +2775,28 @@ class World:
                         aligned_frames.append(shifted)
                         in_fov_masks.append(valid_fov)
 
+        # A camera that travels shows near things sliding past far ones, which is no motion of
+        # theirs: what the frames say of depth is read first, and with it which pixels no depth
+        # accounts for.
+        swept = None
+        if (
+            (auto_segment_motion or estimate_depth)
+            and camera_keys is not None
+            and len(frames) >= 3
+            and _camera_travel(camera_keys, frames[0].shape[1] / max(1, frames[0].shape[0])) > _TRAVEL_FOR_DEPTH
+        ):
+            swept = _swept_depths(frames, camera_keys, frames[0].shape[1] / max(1, frames[0].shape[0]))
+
         masks = None
-        layer_masks = _moving_masks_from_layers(vp, frames, fps, sample_fps) if auto_segment_motion else None
+        layer_masks = (
+            _moving_masks_from_layers(vp, frames, fps, indices, in_video)
+            if (auto_segment_motion and on_the_beat)
+            else None
+        )
+        if layer_masks is not None and swept is not None:
+            layer_masks = [mask & moved for mask, (_, _, moved) in zip(layer_masks, swept)]
+            if not _moves_on_its_own([m.mean() for m in layer_masks]):
+                layer_masks = [np.zeros_like(mask) for mask in layer_masks]
         if layer_masks is not None:
             if any(m.mean() > 0.005 and m.mean() < 0.75 for m in layer_masks):
                 masks = layer_masks
@@ -2723,11 +2831,35 @@ class World:
             else:
                 med = np.median(stack, axis=0)
                 fg_m = [np.linalg.norm(f.astype(np.float32) - med, axis=-1) > 28.0 for f in aligned_frames]
+            if swept is not None:
+                fg_m = [mask & moved for mask, (_, _, moved) in zip(fg_m, swept)]
+                if not _moves_on_its_own([m.mean() for m in fg_m]):
+                    fg_m = [np.zeros_like(mask) for mask in fg_m]
             if any(m.mean() > 0.005 and m.mean() < 0.75 for m in fg_m):
                 masks = fg_m
 
         depths = None
-        if estimate_depth:
+        # Where no layers were looked for, the sweep still says whether something moves.
+        still = masks is None and (
+            swept is None or not _moves_on_its_own([moved.mean() for _, _, moved in swept])
+        )
+        if estimate_depth and swept is not None and still:
+            # Measured, where the camera's travel lets it be: each frame's depth as the other
+            # frames bear it out, and a smooth fill where the picture has nothing to match.
+            depths = [
+                _inpaint_depth_harmonic(depth, known) if (known.any() and not known.all()) else depth
+                for depth, known, _ in swept
+            ]
+        elif estimate_depth and swept is not None:
+            # Something moves on its own under a camera that travels. The frames agree on no
+            # depth for it, and a depth guessed from one picture cannot stand beside a camera
+            # that was solved: the world is left flat, each layer in front of the background.
+            warnings.warn(
+                "depth is not estimated for this video: its camera travels and something in it "
+                "moves on its own, which the frames give no depth for; the world is flat layers",
+                stacklevel=2,
+            )
+        elif estimate_depth:
             from . import vision as _vision
             depths = []
             for fi, fr in enumerate(frames):
@@ -5335,29 +5467,206 @@ def segment_video(
     )
 
 
-def _moving_masks_from_layers(video: Path, frames: Sequence[Any], fps: float, sample_fps: float) -> list[Any] | None:
-    """For frames `ffmpeg` sampled from `video` with its `fps={sample_fps}` filter, which pixels of
-    each are not the background's, by `kerf world segment`: the layers it finds hold under a
-    moving camera too. None when it cannot be asked or its frames do not line up with these."""
+_NEARER_THAN_BEHIND = 0.93
+"""How much nearer its camera a layer is put than what it covers, where nothing measures the
+gap: far enough that its back, 0.06 frame heights deep by default at the resting distance of
+1.37, clears what is behind it."""
+
+_MOST_COMPARED = 7
+"""How many other frames a frame is compared with for its depth."""
+
+_TRAVEL_FOR_DEPTH = 0.01 * KERF_REST_DIST
+"""How far a camera has to travel over the sampled frames, in frame heights, before the frames
+are asked for depth: a hundredth of the distance its resting frame is seen from, under which
+nothing nearer than far away slides a pixel."""
+
+
+def _camera_travel(keys: Sequence[CameraKey], aspect: float) -> float:
+    """The farthest any of the cameras is from the first, in frame heights. A key's `x` is in
+    frame widths, which `aspect` turns into heights."""
+    first = keys[0]
+    return max(
+        math.dist((key.x * aspect, key.y, key.z), (first.x * aspect, first.y, first.z)) for key in keys
+    )
+
+
+def _moves_on_its_own(shares: Sequence[float]) -> bool:
+    """Whether what a plane sweep could match at no depth, as a share of each frame, is
+    something moving. The first and last frames have every other frame to one side of them,
+    so what a near thing hides there is matched in none and reads as moved; what moves on its
+    own does so in most frames. Fewer than half is the camera's travel, not a mover."""
+    return 2 * sum(share > 0.005 for share in shares) > len(shares)
+
+
+def _swept_depths(
+    frames: Sequence[Any],
+    keys: Sequence[CameraKey],
+    aspect: float,
+    *,
+    work_width: int = 160,
+    steps: int = 48,
+) -> list[tuple[Any, Any, Any]]:
+    """Each frame's depth as the other frames bear it out, for cameras that are known and travel:
+    a plane sweep (Collins 1996). For every frame, `(depth, known, moved)` at the frame's size:
+    `depth` ahead of its camera in frame heights, `known` where the picture has detail enough
+    for the frames to tell one depth from another, and `moved` where they agree at no depth,
+    which is what moves on its own or is hidden in the other frames.
+
+    A plane facing the frame's camera is tried at `steps` depths, even in `1/depth` from far
+    (6 resting distances) to near (0.3). At each the other frames are carried onto it and compared;
+    the nearer half of them is what counts (Kang and Szeliski 2001), so that a pixel hidden in
+    some frames is still matched in the others, over a 5 by 5 window. The frames are compared
+    with their longer side `work_width` pixels: the depth sheet they become is coarser than that.
+    """
+    height, width = frames[0].shape[:2]
+    # The longer side is `work_width`: an upright picture is not compared at more pixels.
+    shrink = min(1.0, float(work_width) / max(width, height))
+    work_w = max(16, round(width * shrink))
+    work_h = max(9, round(height * shrink))
+    small = [
+        np.asarray(Image.fromarray(frame).resize((work_w, work_h), Image.BILINEAR), dtype=np.uint8)
+        for frame in frames
+    ]
+    inverse = np.linspace(1.0 / (6.0 * KERF_REST_DIST), 1.0 / (0.3 * KERF_REST_DIST), steps)
     count = len(frames)
-    if not 3 <= count <= 24:
+    out = []
+    for i in range(count):
+        mine = small[i].astype(np.float32)
+        cost = np.empty((steps, work_h, work_w), dtype=np.float32)
+        # At most `_MOST_COMPARED` of the other frames, evenly from all of them: more add
+        # little that these do not show, and the work grows with each.
+        others = [j for j in range(count) if j != i]
+        others = [others[at] for at in _even_frames(len(others), min(_MOST_COMPARED, len(others)))]
+        half = max(1, (len(others) + 1) // 2)
+        for step, per_depth in enumerate(inverse):
+            errors = []
+            for j in others:
+                sx, sy, seen = _projective_warp_coords(keys[i], keys[j], work_w, work_h, aspect, 1.0 / per_depth)
+                carried = _bilinear_sample_rgb_border_replicate(small[j], sx, sy).astype(np.float32)
+                error = np.abs(carried - mine).mean(axis=-1)
+                error[~seen] = np.inf
+                errors.append(error)
+            nearest = np.sort(np.stack(errors), axis=0)[:half]
+            agreed = np.isfinite(nearest)
+            total = np.where(agreed, nearest, 0.0).sum(axis=0)
+            cost[step] = np.where(agreed.any(axis=0), total / np.maximum(agreed.sum(axis=0), 1), 255.0)
+        padded = np.pad(cost, ((0, 0), (2, 2), (2, 2)), mode="edge")
+        summed = np.pad(np.cumsum(np.cumsum(padded, axis=1), axis=2), ((0, 0), (1, 0), (1, 0)))
+        window = (summed[:, 5:, 5:] - summed[:, :-5, 5:] - summed[:, 5:, :-5] + summed[:, :-5, :-5]) / 25.0
+        best = window.min(axis=0)
+        depth = (1.0 / inverse[window.argmin(axis=0)]).astype(np.float32)
+        # Levels of 0..255: detail enough that the depths differ by more than the picture's
+        # noise, and a best match still worse than a moving edge blurs to.
+        known = (window.max(axis=0) - best) > 4.0
+        # A pixel no other frame shows at any depth (254 and up) is unseen, not moving.
+        moved = (best > 24.0) & (best < 254.0)
+
+        def full(picture: Any, how: int) -> Any:
+            return np.asarray(Image.fromarray(picture).resize((width, height), how))
+
+        out.append(
+            (
+                full(depth, Image.BILINEAR).astype(np.float32),
+                full(known.astype(np.uint8) * 255, Image.NEAREST) > 0,
+                # Spread a little past where it was found: a mover's own edge is part of it.
+                full(moved.astype(np.uint8) * 255, Image.BILINEAR) > 48,
+            )
+        )
+    return out
+
+
+def _runs_off(mask: Any) -> bool:
+    """Whether a mask reaches the edge of its frame, so that the frame may show only part of it."""
+    return bool(mask[0].any() or mask[-1].any() or mask[:, 0].any() or mask[:, -1].any())
+
+
+def _whole_centroids(centroids: Sequence[Any], masks: Sequence[Any], times: Sequence[float]) -> list[Any]:
+    """A layer's centre in each frame, with the frames that cut it off at the frame's edge put
+    right. The middle of the part still in the frame is not the middle of the thing, so where
+    two frames or more show all of it, its centre in a frame that does not is carried on in a
+    straight line from the two such frames nearest in time."""
+    whole = [
+        index for index, (centre, mask) in enumerate(zip(centroids, masks))
+        if centre is not None and not _runs_off(mask)
+    ]
+    if len(whole) < 2:
+        return list(centroids)
+    # Cut off, not merely touching the edge: it shows a good deal less than the whole frames do.
+    usual = float(np.median([np.count_nonzero(masks[index]) for index in whole]))
+    out = list(centroids)
+    for index, centre in enumerate(centroids):
+        if index in whole or centre is None or np.count_nonzero(masks[index]) > 0.85 * usual:
+            continue
+        a, b = sorted(whole, key=lambda other: abs(times[other] - times[index]))[:2]
+        span = times[b] - times[a]
+        if abs(span) < 1e-9:
+            continue
+        along = (times[index] - times[a]) / span
+        out[index] = tuple(centroids[a][k] + along * (centroids[b][k] - centroids[a][k]) for k in range(3))
+    return out
+
+
+def _fullest_frame(masks: Sequence[Any], preferred: int) -> int:
+    """The frame whose mask shows the most of a layer: one that does not run off the frame's
+    edge before one that does, then the largest, then `preferred`. -1 when no frame shows any."""
+    best, best_key = -1, None
+    for index, mask in enumerate(masks):
+        area = int(np.count_nonzero(mask))
+        if area == 0:
+            continue
+        key = (not _runs_off(mask), area, index == preferred)
+        if best_key is None or key > best_key:
+            best, best_key = index, key
+    return best
+
+
+def _even_frames(in_video: int, count: int) -> list[int]:
+    """`count` frames of a video of `in_video`, by number, from its first to its last and as
+    evenly between as whole frames allow: the frames `kerf world segment` reads for the same
+    count over the same span."""
+    if count <= 1 or in_video <= 1:
+        return [0]
+    last = in_video - 1
+    return [(last * k + (count - 1) // 2) // (count - 1) for k in range(count)]
+
+
+_MOST_LAYER_FRAMES = 24
+"""The most frames `kerf world segment` reads at once."""
+
+
+def _frames_to_read(in_video: int, count: int) -> list[int]:
+    """`count` frames of a video of `in_video`, by number, from its first to its last: taken
+    evenly from among the frames the motion layers are found on (`_even_frames` of up to
+    `_MOST_LAYER_FRAMES`), so that every frame read has its layers, found with the frames
+    between to go by."""
+    dense = _even_frames(in_video, min(_MOST_LAYER_FRAMES, in_video))
+    if count > len(dense):
+        # More than the layers are found on: these have none, and are spread as they are.
+        return _even_frames(in_video, min(count, in_video))
+    return [dense[at] for at in _even_frames(len(dense), count)]
+
+
+def _moving_masks_from_layers(video: Path, frames: Sequence[Any], fps: float, indices: Sequence[int], in_video: int) -> list[Any] | None:
+    """For frames number `indices` of `video` (`_frames_to_read`), which pixels of each are not
+    the background's, by `kerf world segment`: the layers it finds hold under a moving camera
+    too. None when it cannot be asked or its frames do not line up with these."""
+    dense = _even_frames(in_video, min(_MOST_LAYER_FRAMES, in_video))
+    if len(frames) != len(indices) or len(dense) < 3 or not set(indices) <= set(dense):
         return None
-    # The filter gives its slot `n` the last source frame before halfway to slot `n + 1`.
-    step = fps / sample_fps
-    first = math.ceil(0.5 * step) - 1
-    last = math.ceil((count - 0.5) * step) - 1
     try:
-        found = segment_video(video, max_frames=count, start_s=first / fps, end_s=last / fps)
+        found = segment_video(video, max_frames=len(dense), start_s=dense[0] / fps, end_s=dense[-1] / fps)
     except _contract.ContractMismatch:
         raise
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
         return None
-    if found.labels.shape[0] != count:
+    if [round(t * fps) for t in found.frame_times_secs] != dense:
         return None
+    at = [dense.index(index) for index in indices]
     height, width = frames[0].shape[:2]
     rows = np.arange(height) * found.labels.shape[1] // height
     cols = np.arange(width) * found.labels.shape[2] // width
-    return [found.labels[index][rows][:, cols] != 0 for index in range(count)]
+    return [found.labels[index][rows][:, cols] != 0 for index in at]
+
 
 
 def _sample_track_report_at_times(
