@@ -1661,7 +1661,7 @@ class ProxyVfxTest(unittest.TestCase):
         self.assertIn('text="(a+b)"', ir)
         # Retired IDs in existing document raise cleanly instead of producing failing scripts.
         with self.assertRaises(ValueError):
-            p.to_edit_script(existing_doc="kerf 1\nproject name=\"x\"\nretired t_paren\n")
+            p.to_edit_script(existing_doc="kerf 1\nproject name=\"x\" retired=t_paren\n")
 
         # 2. glb.py descending-Y lathe emits outward normals & Material supports alphaMode BLEND.
         sc = Scene3D()
