@@ -617,7 +617,8 @@ fn pose_names(
 /// Frames are the sequence's, or with `fps` those of that rate: a key is then on the frame
 /// nearest it (a half going to the later one), where two keys meet the first's value and
 /// the last's easing stand, and a frame is `frame / fps` seconds. A number that is not
-/// part of the one path (a camera's `fov`) keeps its own easing on it.
+/// part of the one path (a camera's `fov`) keeps its own easing on it. A clip that is not
+/// a camera with a key before its first frame or past its last has one on that frame too.
 fn pose_keys(
     clip: &kerf_protocol::ViewClip,
     rate: kerf_model::Rate,
@@ -642,10 +643,24 @@ fn pose_keys(
     if keyed.is_empty() {
         return None;
     }
-    let frames: std::collections::BTreeSet<i64> = keyed
+    let mut frames: std::collections::BTreeSet<i64> = keyed
         .iter()
         .flat_map(|(_, keys)| keys.iter().map(frame_of))
         .collect();
+    // A world keeps an object's keys within its clip: one past either end is told on the
+    // clip's first or last frame too, where its curve is then.
+    if others.is_empty() {
+        let last = match fps {
+            Some(fps) => (clip.duration * fps).round() as i64 - 1,
+            None => clip.duration_frames - 1,
+        };
+        if last >= 0 && frames.iter().any(|frame| *frame > last) {
+            frames.insert(last);
+        }
+        if frames.iter().any(|frame| *frame < 0) {
+            frames.insert(0);
+        }
+    }
     let one_path = matches!(
         clip.props.get("geodesic").and_then(|param| param.value()),
         Some(Value::Bool(true))

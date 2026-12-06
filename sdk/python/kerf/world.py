@@ -685,6 +685,10 @@ class CameraKey:
     tilt: float = 0.0
     roll: float = 0.0
     fov: float = KERF_RESTING_FOV_DEG
+    # How each number eases on from this key, by its name, where its document says other than
+    # a straight line (`{"x": "ease-in"}`): written back as it was read. It is the document's
+    # word for the engine, and `WorldCamera.at` does not read it.
+    easing: dict[str, str] | None = field(default=None, compare=False, repr=False)
 
     def basis(self, aspect: float) -> tuple[Vec3, Vec3, Vec3, Vec3, float]:
         """Exact `(eye, right, down, forward, focal)` matching `kerf_geom::place::Camera::of`."""
@@ -943,6 +947,7 @@ class WorldCamera:
             pose = SE3(R=rot.R, t=eye)
             out.append(CameraKey.from_se3(pose, self.aspect, fov=fov, t=f * duration))
         self._effective_keys = out
+        self.geodesic = True
         self._delta_applied = True
         return self
 
@@ -1127,6 +1132,10 @@ class WorldObject:
     _glb_tall_world: float | None = field(default=None, repr=False, compare=False)
     # `(state key, hash12, bytes or None, file or None)` of the last `.glb` built or loaded.
     _glb_memo: Any = field(default=None, repr=False, compare=False)
+    # How each pose number of the object's clip eases on from a frame it keys, by frame and
+    # then by name, where its document says other than a straight line: written back as it
+    # was read.
+    _pose_easing: dict[int, dict[str, str]] = field(default_factory=dict, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _validate_object_id(self.id)
@@ -1181,6 +1190,8 @@ class WorldObject:
         if not math.isfinite(t_world) or t_world < 0.0:
             raise ValueError(f"keyframe time `at` must be finite and >= 0, got {at!r}")
         target = SE3.from_kerf_euler_deg(rx, ry, rz, (x, y, z))
+        # A pose set here is a new motion: it does not ease as the document's did.
+        self._pose_easing = {}
         t_src = t_world * self.time_scale + self.time_offset
         base = self._eval_track(self.base_track, t_src)
         # Solve object-centered direct product:
@@ -1264,6 +1275,7 @@ class WorldObject:
 
     def retime(self, speed: float = 1.0, offset: float = 0.0) -> WorldObject:
         was_animated = self.has_animated_handle_edits()
+        self._pose_easing = {}
         self.time_scale = max(1e-4, float(speed))
         self.time_offset = float(offset)
         if was_animated or self.has_animated_handle_edits():
@@ -1284,6 +1296,7 @@ class WorldObject:
 
     def reset_edits(self) -> WorldObject:
         was_animated = self.has_animated_handle_edits()
+        self._pose_easing = {}
         self.delta_track = [(0.0, SE3.identity())]
         self._handle_deltas.clear()
         self._keyed_handles = None
@@ -2677,8 +2690,18 @@ class World:
         rec = self._emit(obj, cache)
         if len(rec["frames"]) == 1:
             return dict(zip(_POSE_KEYS, rec["local"][0]))
+        # A moving mesh is written on one path (`geodesic`), where the engine eases the pose
+        # as the first of its numbers says: all of them say what any of them was read to. A
+        # title's numbers each keep their own.
+        one_path = obj.kind != "title_3d"
+
+        def keyed(key: str, frame: int, number: float) -> Any:
+            eased = obj._pose_easing.get(frame, {})
+            easing = next((eased[n] for n in _OBJECT_PATH_KEYS if n in eased), None) if one_path else eased.get(key)
+            return number if easing is None else (number, easing)
+
         return {
-            key: {frame: nums[i] for frame, nums in zip(rec["frames"], rec["local"])}
+            key: {frame: keyed(key, frame, nums[i]) for frame, nums in zip(rec["frames"], rec["local"])}
             for i, key in enumerate(_POSE_KEYS)
         }
 
@@ -2791,18 +2814,32 @@ class World:
                 tilts.append(_continue_deg(tilts[-1], ck.tilt))
                 rolls.append(_continue_deg(rolls[-1], ck.roll))
             cam_cubic = True if (self.camera.geodesic and len(cam_keys) >= 3) else None
+
+            def keyed(name: str, numbers: Sequence[float]) -> dict[int, Any]:
+                """A camera number's keys, each with the easing its document gave it. On one
+                path (`geodesic`) the engine eases the pose as the first of its numbers
+                says, so all of them say what any of them was read to."""
+                out: dict[int, Any] = {}
+                for f, k, number in zip(cam_frames, cam_keys, numbers):
+                    eased = k.easing or {}
+                    easing = eased.get(name)
+                    if self.camera.geodesic and name != "fov":
+                        easing = next((eased[n] for n in _CAMERA_PATH_KEYS if n in eased), None)
+                    out[f] = number if easing is None else (number, easing)
+                return out
+
             seq.camera(
                 "cam",
                 at="0f",
                 dur=n_frames,
                 track=cam_track,
-                x={f: k.x for f, k in zip(cam_frames, cam_keys)},
-                y={f: k.y for f, k in zip(cam_frames, cam_keys)},
-                z={f: k.z for f, k in zip(cam_frames, cam_keys)},
-                pan={f: p for f, p in zip(cam_frames, pans)},
-                tilt={f: ti for f, ti in zip(cam_frames, tilts)},
-                roll={f: r for f, r in zip(cam_frames, rolls)},
-                fov={f: k.fov for f, k in zip(cam_frames, cam_keys)},
+                x=keyed("x", [k.x for k in cam_keys]),
+                y=keyed("y", [k.y for k in cam_keys]),
+                z=keyed("z", [k.z for k in cam_keys]),
+                pan=keyed("pan", pans),
+                tilt=keyed("tilt", tilts),
+                roll=keyed("roll", rolls),
+                fov=keyed("fov", [k.fov for k in cam_keys]),
                 geodesic=self.camera.geodesic,
                 cubic=cam_cubic,
                 **toric_props,
@@ -3700,6 +3737,10 @@ class World:
             if "geodesic" in cprops:
                 gv = cprops["geodesic"]
                 self.camera.geodesic = gv if isinstance(gv, bool) else str(gv).lower() == "true"
+            elif "geodesic" in cleared or (whole and any(isinstance(cprops.get(k), dict) for k in _CAMERA_KEYS)):
+                # A camera clip that moves and does not say it is on one path moves each
+                # number on its own curve. One that stays says nothing either way.
+                self.camera.geodesic = False
             if "look_at" in cprops:
                 lv = str(cprops["look_at"]).strip()
                 self.camera.toric_target = lv or None
@@ -3724,16 +3765,29 @@ class World:
             elif whole or "avoid" in cleared:
                 self.camera.toric_avoid = None
 
-            cam_pose_keys = ("x", "y", "z", "pan", "tilt", "roll", "fov")
+            cam_pose_keys = _CAMERA_KEYS
             if any(k in cprops for k in cam_pose_keys):
                 cam_frames = sorted({max(0, _frame_of(t, fps)) for t in _collect_kf_times(cprops, cam_pose_keys)})
                 new_cam_keys: list[CameraKey] = []
+                eased_before = {
+                    max(0, _frame_of(k.t, fps)): k.easing or {} for k in self.camera._effective_keys
+                }
+                # What the document does not say keeps the easing it had, while the keys stay
+                # on the frames they were on: a key on a new frame cuts the curves of the
+                # numbers it does not say, and those are then straight, as a world draws them.
+                keeps = not whole and sorted(eased_before) == cam_frames
                 for frame in cam_frames:
                     t_val = frame / fps
                     ref = self.camera.at(t_val)
+                    easing = {k: e for k, e in eased_before.get(frame, {}).items() if k not in cprops and keeps}
+                    for key in cam_pose_keys:
+                        said_easing = _easing_at_frame(cprops.get(key), frame, fps)
+                        if said_easing is not None:
+                            easing[key] = said_easing
                     new_cam_keys.append(
                         CameraKey(
                             t=t_val,
+                            easing=easing or None,
                             **{
                                 key: (
                                     _kf_at_frame(cprops[key], frame, fps, getattr(ref, key))
@@ -3767,6 +3821,10 @@ class World:
                         for a, b in zip(base_k, new_cam_keys)
                     )
                     self.camera._delta_applied = not same_as_base
+                    if same_as_base:
+                        # The same keys, eased as the document now says.
+                        for base_key, key in zip(base_k, new_cam_keys):
+                            base_key.easing = dict(key.easing) if key.easing else None
             self._owned_clips[cam_cid] = "camera"
 
         # 2. Sync lights (including native Order-2 `kind=sh` lights with `sh_coeffs`).
@@ -3992,6 +4050,9 @@ class World:
                     if not obj._is_handle_track_animated(obj._handle_deltas[hk]):
                         del obj._handle_deltas[hk]
 
+            if is_full_clip:
+                # A whole clip says all of its easing again.
+                obj._pose_easing = {}
             if any(k in oprops for k in _POSE_KEYS):
                 pid = composed.get(cid)
                 parent_obj = self._objects.get(pid) if pid else None
@@ -3999,7 +4060,23 @@ class World:
                 cur_track = self._emit(obj)["world"]
                 frames = sorted({max(0, _frame_of(t, fps)) for t in _collect_kf_times(oprops, _POSE_KEYS)})
                 world_poses: list[tuple[int, SE3]] = []
+                # What the document does not say keeps the easing it had, while the keys stay
+                # on the frames they were on (see the camera's).
+                if frames != [int(f) for f, _ in cur_track]:
+                    obj._pose_easing = {}
+                # A mesh is saved on one path, where one easing takes all of its pose on: a
+                # whole clip that eases each number on its own has none to give it.
+                on_one_path = obj.kind == "title_3d" or not is_full_clip or oprops.get("geodesic") is True
                 for frame in frames:
+                    eased = {k: e for k, e in obj._pose_easing.get(frame, {}).items() if k not in oprops}
+                    for k in _POSE_KEYS if on_one_path else ():
+                        said_easing = _easing_at_frame(oprops.get(k), frame, fps)
+                        if said_easing is not None:
+                            eased[k] = said_easing
+                    if eased:
+                        obj._pose_easing[frame] = eased
+                    else:
+                        obj._pose_easing.pop(frame, None)
                     parent_w = WorldObject._eval_track(parent_track, float(frame)) if parent_track is not None else None
                     cur_w = WorldObject._eval_track(cur_track, float(frame))
                     cur_local = (parent_w.inverse() @ cur_w) if parent_w is not None else cur_w
@@ -4307,6 +4384,30 @@ def _text_num(value: float) -> float:
     return float(_fmt_num(float(value)))
 
 
+# The numbers of a clip on one path (`geodesic=true`), in the order the engine looks to them
+# for how the pose eases on from a key.
+_CAMERA_KEYS = ("x", "y", "z", "pan", "tilt", "roll", "fov")
+_CAMERA_PATH_KEYS = ("pan", "tilt", "roll", "x", "y", "z")
+_OBJECT_PATH_KEYS = ("rotate_x", "rotate_y", "rotation", "x", "y", "z")
+
+
+class _Eased(dict):
+    """A pose number's keys as `{seconds: value}`, with how each eases on to the next as the
+    engine says it (`easing`, by the same seconds)."""
+
+    easing: dict[float, str]
+
+
+def _easing_at_frame(val: Any, frame: int, fps: float) -> str | None:
+    """How a keyed pose number eases on from its key on `frame`, where that is not a straight
+    line: the last such key's, as the engine has it where two fall on one frame."""
+    said = None
+    for kt, easing in sorted(getattr(val, "easing", {}).items()):
+        if max(0, _frame_of(kt, fps)) == frame:
+            said = easing
+    return None if said in (None, "linear") else said
+
+
 def _kf_at_frame(val: Any, frame: int, fps: float, default: float) -> float:
     """A parameter's number on `frame`: its key there. The engine keys every pose number of a
     clip on each frame one of them has a key, so there is one; a number keyed by other means
@@ -4315,9 +4416,9 @@ def _kf_at_frame(val: Any, frame: int, fps: float, default: float) -> float:
         said = None
         for kt, kv in sorted((float(kt), kv) for kt, kv in val.items()):
             at = max(0, _frame_of(kt, fps))
-            if at == frame:
-                return _eval_kf_float(kv, 0.0, default)
-            if at < frame or said is None:
+            # Keys before the clip all count as its first frame: the last of them is the one
+            # on it.
+            if at <= frame or said is None:
                 said = kv
         return _eval_kf_float(said, 0.0, default)
     return _eval_kf_float(val, 0.0, default)
@@ -4639,7 +4740,9 @@ def _clips_of_view(
                 elif name in pose:
                     # A pose number, keyed by the engine on every frame its clip's pose has a
                     # key: the world's own frames where it said so, else the sequence's.
-                    props[name] = {frame / pose_rate: said for frame, said, _easing in pose[name]}
+                    keys = _Eased({frame / pose_rate: said for frame, said, _easing in pose[name]})
+                    keys.easing = {frame / pose_rate: easing for frame, _said, easing in pose[name]}
+                    props[name] = keys
                 else:
                     # Whole frames of the sequence, which is what the world keys on.
                     props[name] = {key["frame"] / rate: key["value"] for key in value}
