@@ -108,7 +108,7 @@ from .project import (
     _scan_kerf_ids,
     _split_kerf_tokens,
 )
-from .vision import _load_rgb, _resample_f32_bilinear, _resized_mask, _resized_rgb
+from .vision import _load_rgb
 
 
 def _fmt_compact_float(v: float, decimals: int = 5) -> str:
@@ -2168,13 +2168,10 @@ class World:
         fps = float(fps)
         if not math.isfinite(fps) or fps <= 0.0:
             raise ValueError(f"World.from_frames requires finite fps > 0, got {fps!r}")
-        rgb_raw = [_load_rgb(f) for f in frames]
-        h_img, w_img, _ = rgb_raw[0].shape
-        rgb_list: list[np.ndarray] = [rgb_raw[0]]
-        for im in rgb_raw[1:]:
-            if im.shape[0] != h_img or im.shape[1] != w_img:
-                im = _resized_rgb(im, h_img, w_img)
-            rgb_list.append(im)
+        # The world has the first frame's size. A frame, depth or mask of another size goes to
+        # the engine as it is, and is read at the world's there (`kerf world build`).
+        rgb_list = [_load_rgb(f) for f in frames]
+        h_img, w_img, _ = rgb_list[0].shape
         m_frames = len(rgb_list)
         aspect = w_img / max(1, h_img)
 
@@ -2211,8 +2208,8 @@ class World:
                 arr = np.asarray(d, dtype=np.float32)
                 if arr.ndim == 3:
                     arr = arr[..., 0]
-                if arr.shape != (h_img, w_img):
-                    arr = _resample_f32_bilinear(arr, h_img, w_img)
+                if arr.ndim != 2:
+                    raise ValueError(f"a depth is a 2D array, got shape {arr.shape}")
                 depth_list.append(arr)
 
         # Normalize foreground masks into `list[list[np.ndarray]]` of shape `(n_layers, m_frames, H, W)`.
@@ -2222,11 +2219,11 @@ class World:
                 for layer_arr in masks:
                     if len(layer_arr) != m_frames:
                         raise ValueError(f"mask layer length {len(layer_arr)} != frames length {m_frames}")
-                    fg_layers.append([_coerce_mask(m, h_img, w_img) for m in layer_arr])
+                    fg_layers.append([_coerce_mask(m) for m in layer_arr])
             elif isinstance(masks, np.ndarray) and masks.ndim == 3:
                 if len(masks) != m_frames:
                     raise ValueError(f"masks length {len(masks)} != frames length {m_frames}")
-                fg_layers.append([_coerce_mask(m, h_img, w_img) for m in masks])
+                fg_layers.append([_coerce_mask(m) for m in masks])
             elif len(masks) > 0:
                 first = masks[0]
                 is_multi_layer = (
@@ -2241,11 +2238,11 @@ class World:
                     for layer_m in masks:
                         if len(layer_m) != m_frames:
                             raise ValueError(f"mask layer length {len(layer_m)} != frames length {m_frames}")
-                        fg_layers.append([_coerce_mask(m, h_img, w_img) for m in layer_m])
+                        fg_layers.append([_coerce_mask(m) for m in layer_m])
                 else:
                     if len(masks) != m_frames:
                         raise ValueError(f"masks length {len(masks)} != frames length {m_frames}")
-                    fg_layers.append([_coerce_mask(m, h_img, w_img) for m in masks])
+                    fg_layers.append([_coerce_mask(m) for m in masks])
 
         ref_idx = max(0, min(m_frames - 1, int(ref_frame)))
         world = cls(
@@ -5173,11 +5170,14 @@ def _observed_by_engine(
         )
 
 
-def _coerce_mask(mask: Any, h: int, w: int) -> np.ndarray:
+def _coerce_mask(mask: Any) -> np.ndarray:
+    """A layer's mask in one frame as a boolean picture, at its own size."""
     arr = np.asarray(mask)
     if arr.ndim == 3:
         arr = arr[..., 0]
-    return _resized_mask(arr > 0, h, w, 0.5).astype(bool)
+    if arr.ndim != 2:
+        raise ValueError(f"a mask is a 2D array, got shape {arr.shape}")
+    return arr > 0
 
 
 def _read_built(made: dict[str, Any], aw: int, ah: int) -> dict[str, Any]:
@@ -5266,6 +5266,7 @@ def _build_in_engine(
                 depth_p = tmp / f"obs_{fi}.depth.f32"
                 depth_p.write_bytes(np.ascontiguousarray(depths[fi], dtype="<f4").tobytes())
                 seen["depth_f32_path"] = str(depth_p)
+                seen["depth_size"] = [int(depths[fi].shape[1]), int(depths[fi].shape[0])]
             observations.append(seen)
         layer_specs: list[dict[str, Any]] = []
         for li, layer in enumerate(layers):
@@ -5274,7 +5275,11 @@ def _build_in_engine(
                 mask_p = tmp / f"layer_{li}_mask_{fi}.u8"
                 mask_p.write_bytes(np.ascontiguousarray(mask, dtype=np.uint8).tobytes())
                 mask_paths.append(str(mask_p))
-            spec: dict[str, Any] = {"id": layer["id"], "mask_paths": mask_paths}
+            spec: dict[str, Any] = {
+                "id": layer["id"],
+                "mask_paths": mask_paths,
+                "mask_sizes": [[int(mask.shape[1]), int(mask.shape[0])] for mask in layer["masks"]],
+            }
             if layer["poses"] is not None:
                 spec["poses"] = [pose.to_rigid_pose_dict() for pose in layer["poses"]]
             layer_specs.append(spec)

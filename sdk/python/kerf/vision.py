@@ -130,26 +130,6 @@ def _resized(what: str, plane: Any, out_h: int, out_w: int, dtype: Any, **asked:
     return read["out"].reshape((out_h, out_w) + plane.shape[2:])
 
 
-def _resample_f32_bilinear(arr: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
-    """`arr` as `float32` at another size, read between its values from corner to corner."""
-    a = np.asarray(arr, dtype="<f4")
-    if a.ndim != 2:
-        raise ValueError(f"a depth is a 2D array, got shape {a.shape}")
-    if a.shape == (out_h, out_w):
-        return a.astype(np.float32)
-    return _resized("depth", a, out_h, out_w, "<f4").astype(np.float32)
-
-
-def _resized_mask(mask: Any, out_h: int, out_w: int, covered: float) -> Any:
-    """A boolean mask at another size: on where the mask covers `covered` of a place or more."""
-    m = np.asarray(mask, dtype=bool)
-    if m.ndim != 2:
-        raise ValueError(f"a mask is a 2D array, got shape {m.shape}")
-    if m.shape == (out_h, out_w):
-        return m
-    return _resized("mask", m.astype(np.uint8) * 255, out_h, out_w, np.uint8, covered=covered) > 0
-
-
 def _resized_rgb(rgb: Any, out_h: int, out_w: int) -> Any:
     """An RGB picture of bytes at another size, kept sharp."""
     if rgb.shape[:2] == (out_h, out_w):
