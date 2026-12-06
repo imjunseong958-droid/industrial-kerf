@@ -137,16 +137,23 @@ def _parse_rgb_u8(color: str | Sequence[float]) -> tuple[int, int, int]:
 
 
 def _encode_png_rgb(arr_u8) -> bytes:
-    """Encode a `(H, W, 3)` uint8 numpy array (or PIL Image) into PNG bytes."""
-    if Image is None:
-        raise RuntimeError("Pillow (`PIL`) is required to encode embedded glTF PNG textures")
-    if isinstance(arr_u8, Image.Image):
-        img = arr_u8.convert("RGB")
-    else:
-        img = Image.fromarray(np.asarray(arr_u8, dtype=np.uint8), mode="RGB")
-    buf = io.BytesIO()
-    img.save(buf, format="PNG", compress_level=3)
-    return buf.getvalue()
+    """A `(H, W, 3)` uint8 numpy array (or PIL Image) as PNG bytes, written by the engine
+    (`kerf scene`, op `png`): the bytes of a picture are the same whichever Pillow is
+    installed, or none."""
+    if Image is not None and isinstance(arr_u8, Image.Image):
+        arr_u8 = arr_u8.convert("RGB")
+    if np is None:
+        raise RuntimeError("`numpy` is required to hand a picture's pixels to the engine")
+    rgb = np.ascontiguousarray(np.asarray(arr_u8, dtype=np.uint8))
+    if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.shape[0] < 1 or rgb.shape[1] < 1:
+        raise ValueError(f"a picture is rows of pixels of three colours, not of shape {rgb.shape}")
+    with tempfile.TemporaryDirectory(prefix="kerf_png_") as tmp_s:
+        tmp = Path(tmp_s)
+        (tmp / "rgb.bin").write_bytes(rgb.tobytes())
+        spec = {"op": "png", "rgb_path": "rgb.bin", "width": int(rgb.shape[1]), "height": int(rgb.shape[0]), "out": "out.png"}
+        (tmp / "png.json").write_text(json.dumps(spec), encoding="utf-8")
+        _kerf_ran(_find_kerf_bin(), ["scene", str(tmp / "png.json")])
+        return (tmp / "out.png").read_bytes()
 
 
 def tex_image(source: bytes | str | Path | object) -> bytes:

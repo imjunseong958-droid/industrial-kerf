@@ -359,6 +359,24 @@ class GlbAuxiliaryImages(unittest.TestCase):
 
 
 @unittest.skipIf(kg.np is None, "NumPy is not installed: there is no fast path to compare with the stdlib one")
+class PicturesAsPng(unittest.TestCase):
+    def test_pixels_become_a_png_of_their_size_with_no_pillow_installed(self):
+        """An array of pixels is written as a PNG by the engine: of the array's size, the same
+        bytes each time, and no different where Pillow is not installed."""
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("needs NumPy")
+        pixels = (np.arange(5 * 9 * 3, dtype=np.uint32) * 2654435761 >> 13).astype(np.uint8).reshape(5, 9, 3)
+        made = kg.tex_image(pixels)
+        self.assertEqual(made[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(struct.unpack(">II", made[16:24]), (9, 5))
+        with mock.patch.object(kg, "Image", None):
+            self.assertEqual(kg.tex_image(pixels), made)
+        with self.assertRaises(ValueError):
+            kg.tex_image(pixels[:, :, :2])
+
+
 class GlbNumpyAndStdlibAgree(unittest.TestCase):
     def test_both_packers_write_the_same_bytes_and_read_the_same_values(self):
         """The NumPy fast path is an optimisation only: every byte equals the stdlib path's."""

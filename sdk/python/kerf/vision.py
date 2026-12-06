@@ -183,13 +183,8 @@ def mold_frame_to_glb(
     # Downscale texture cleanly if larger than `tex_max_dim` to keep `.glb` compact & fast.
     if max(w_img, h_img) > tex_max_dim:
         sc = tex_max_dim / max(w_img, h_img)
-        tex_img = Image.fromarray(
-            _resized_rgb(rgb, max(2, int(round(h_img * sc))), max(2, int(round(w_img * sc)))),
-            mode="RGB",
-        )
-    else:
-        tex_img = Image.fromarray(rgb, mode="RGB")
-    png_bytes = _encode_png_rgb(tex_img)
+        rgb = _resized_rgb(rgb, max(2, int(round(h_img * sc))), max(2, int(round(w_img * sc))))
+    png_bytes = _encode_png_rgb(rgb)
 
     if not math.isfinite(relief):
         raise ValueError("`relief` is a finite number")

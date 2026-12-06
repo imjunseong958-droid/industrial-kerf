@@ -1024,10 +1024,11 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
             "scene",
             "worker",
             "view-written",
-            "edit-view"
+            "edit-view",
+            "scene-png"
         ])
     );
-    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\", \"world-cage\", \"scene\", \"worker\", \"view-written\", \"edit-view\")".to_owned());
+    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\", \"world-cage\", \"scene\", \"worker\", \"view-written\", \"edit-view\", \"scene-png\")".to_owned());
 }
 
 #[test]
@@ -3125,6 +3126,47 @@ fn kerf_scene_makes_a_texture_from_its_numbers() {
     std::fs::write(&spec_path, many.to_string()).unwrap();
     let (_, stderr, ok) = kerf_direct(&["scene", spec_path.to_str().unwrap()]);
     assert!(!ok && stderr.contains("cells"), "{stderr}");
+}
+
+/// `kerf scene` with `op: "png"` writes a picture's raw bytes as a PNG that reads back as
+/// those bytes, and refuses a file that is not of the size said.
+#[test]
+fn kerf_scene_writes_a_pictures_bytes_as_a_png_that_reads_back_as_them() {
+    let dir = tempfile::tempdir().unwrap();
+    for (width, height) in [(1u32, 1u32), (7, 3), (64, 33)] {
+        // Every byte value, in no order a filter would flatten.
+        let rgb: Vec<u8> = (0..width * height * 3)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        std::fs::write(dir.path().join("rgb.bin"), &rgb).unwrap();
+        let spec = serde_json::json!({
+            "op": "png", "rgb_path": "rgb.bin", "width": width, "height": height, "out": "out.png",
+        });
+        let spec_path = dir.path().join("png.json");
+        std::fs::write(&spec_path, spec.to_string()).unwrap();
+        let (stdout, stderr, ok) = kerf_direct(&["scene", spec_path.to_str().unwrap()]);
+        assert!(ok, "kerf scene failed: stdout={stdout} stderr={stderr}");
+        let file = std::fs::File::open(dir.path().join("out.png")).unwrap();
+        let mut reader = png::Decoder::new(std::io::BufReader::new(file))
+            .read_info()
+            .unwrap();
+        let mut pixels = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        pixels.truncate(info.buffer_size());
+        assert_eq!(
+            (info.width, info.height, info.color_type),
+            (width, height, png::ColorType::Rgb)
+        );
+        assert_eq!(pixels, rgb);
+    }
+    let spec = serde_json::json!({
+        "op": "png", "rgb_path": "rgb.bin", "width": 64, "height": 34, "out": "wrong.png",
+    });
+    let spec_path = dir.path().join("wrong.json");
+    std::fs::write(&spec_path, spec.to_string()).unwrap();
+    let (_, stderr, ok) = kerf_direct(&["scene", spec_path.to_str().unwrap()]);
+    assert!(!ok && stderr.contains("6528"), "{stderr}");
+    assert!(!dir.path().join("wrong.png").exists());
 }
 
 /// `kerf edit --dry-run --view` says what a script set and what the document then holds,

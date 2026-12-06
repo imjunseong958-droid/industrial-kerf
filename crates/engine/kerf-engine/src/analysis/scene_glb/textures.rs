@@ -313,6 +313,58 @@ pub fn png_of(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// What `kerf scene` reads with `op: "png"`: a picture's raw bytes to write as a PNG.
+#[derive(Clone, Debug, Deserialize)]
+pub struct PngSpec {
+    /// Raw `u8` RGB bytes, a row after a row: `width * height * 3`.
+    pub rgb_path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    /// Where the PNG is written.
+    pub out: PathBuf,
+}
+
+/// Run a [`PngSpec`] whose paths are from `base_dir`, and write its PNG.
+pub fn run_png_spec(spec: &PngSpec, base_dir: &Path) -> Result<TextureReport> {
+    let side = 1..=MOST_PIXELS_A_SIDE;
+    if !side.contains(&spec.width) || !side.contains(&spec.height) {
+        return Err(EngineError::msg(format!(
+            "a picture of {} by {} is not from 1 to {MOST_PIXELS_A_SIDE} pixels a side",
+            spec.width, spec.height
+        )));
+    }
+    let from = base_dir.join(&spec.rgb_path);
+    let reading = |e: std::io::Error| EngineError::msg(format!("reading {}: {e}", from.display()));
+    let wants = u64::from(spec.width) * u64::from(spec.height) * 3;
+    // Asked of the file before it is read: one that is no picture may have no end.
+    let has = std::fs::metadata(&from).map_err(reading)?.len();
+    if has != wants {
+        return Err(EngineError::msg(format!(
+            "{} is {has} bytes, not the {wants} a picture of {} by {} has",
+            from.display(),
+            spec.width,
+            spec.height
+        )));
+    }
+    let rgb = std::fs::read(&from).map_err(reading)?;
+    if rgb.len() as u64 != wants {
+        return Err(EngineError::msg(format!(
+            "{} changed while it was read",
+            from.display()
+        )));
+    }
+    let png = png_of(&rgb, spec.width, spec.height)?;
+    let out = base_dir.join(&spec.out);
+    std::fs::write(&out, &png)
+        .map_err(|e| EngineError::msg(format!("writing {}: {e}", out.display())))?;
+    Ok(TextureReport {
+        out,
+        width: spec.width,
+        height: spec.height,
+        bytes: png.len(),
+    })
+}
+
 /// Run a [`TextureSpec`] whose `out` is from `base_dir`, and write its PNG.
 pub fn run_texture_spec(spec: &TextureSpec, base_dir: &Path) -> Result<TextureReport> {
     let side = 1..=MOST_PIXELS_A_SIDE;

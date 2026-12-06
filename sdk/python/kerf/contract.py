@@ -30,7 +30,7 @@ WORLD_OBJECT_SCHEMA = "kerf.world.object.v1"
 WORLD_SHEET_SCHEMA = "kerf.world.sheet.v1"
 """What a world's matrix sheet names itself by."""
 
-REQUIRES = ("errors-json", "proposals-json", "index", "world-build", "world-observe", "picture", "world-frames", "world-build-sizes", "world-cage", "scene", "worker", "view-written", "edit-view")
+REQUIRES = ("errors-json", "proposals-json", "index", "world-build", "world-observe", "picture", "world-frames", "world-build-sizes", "world-cage", "scene", "worker", "view-written", "edit-view", "scene-png")
 """What this package relies on that a `kerf` of this contract's version may be too early to
 have, by the names `kerf contract` lists as `features`: failures as JSON (`--errors json`),
 proposals read and answered as JSON (`--json`), a media file read by the engine
@@ -41,8 +41,9 @@ times (`kerf world frames`, `kerf world track --sample-at`), a world built from 
 depths and masks at their own sizes (`depth_size`, `mask_sizes`), the numbers of a world
 object's `.glb` (`kerf world cage`), a scene's `.glb` and textures (`kerf scene`),
 commands answered by one process that stays (`kerf worker`), a document's keyed
-parameters as it writes them, read even where it is refused (`kerf check --view`), and
-what an edit script sets, as the engine runs it (`kerf edit --view`)."""
+parameters as it writes them, read even where it is refused (`kerf check --view`),
+what an edit script sets, as the engine runs it (`kerf edit --view`), and a picture's
+pixels written as a PNG (`kerf scene`, op `png`)."""
 
 SCHEMAS = (WORLD_ANCHOR_SCHEMA, WORLD_OBJECT_SCHEMA, WORLD_SHEET_SCHEMA)
 """Every schema this package writes or reads by name."""
