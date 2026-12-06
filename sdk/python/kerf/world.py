@@ -26,7 +26,6 @@ import math
 import os
 import re
 import secrets
-import shutil
 import struct
 import subprocess
 import tempfile
@@ -104,7 +103,6 @@ from .project import (
     _KeyedText,
     _read_document_lenient,
     _scan_kerf_ids,
-    _split_kerf_tokens,
 )
 from .vision import _load_rgb
 
@@ -3373,10 +3371,7 @@ class World:
                     f"rewritten, and that needs the `kerf` binary: {err}"
                 ) from None
             scan = _scan_kerf_ids(old)
-            seq_id = next(
-                (sid for sid, seq_clips in scan["clips"].items() if "cam" in seq_clips or any(_is_anchor_id(cid) for cid in seq_clips)),
-                next(iter(scan["clips"]), "main"),
-            )
+            seq_id = _world_sequence(old)
             live = {
                 "clips": scan["clips"].get(seq_id, {}),
                 "tracks": scan["tracks"].get(seq_id, set()),
@@ -3828,7 +3823,8 @@ class World:
     ) -> World:
         """Reverse-sync Editor/MCP edits from a `.kerf` document (or edit script) back into this `World`.
 
-        Parses `clip ... gen=camera|mesh|light|title` blocks and `set [<id>] ...` lines and updates
+        The engine reads the document, or runs the script on this world's document, and what
+        its `clip ... gen=camera|mesh|light|title` blocks or `set <id> ...` lines say updates
         camera keys, SH/standard lights, object poses (handling parent-local inverse conversion),
         visibility (`enabled=false`), material mode (`unlit`), PBR scalars
         (`roughness`/`metallic`/`emissive`), and static declarative `handles` without triggering
@@ -3840,14 +3836,38 @@ class World:
             p = p / "project.kerf"
         if not p.is_file():
             raise FileNotFoundError(f"project file not found: {p}")
-        parsed = _parse_kerf_doc(
-            p.read_text(encoding="utf-8"),
-            default_fps=self.fps,
-            target_sequence=sequence,
-            folder=p.parent,
-        )
+        text = p.read_text(encoding="utf-8")
+        if _is_document(text):
+            parsed = _parse_kerf_doc(text, default_fps=self.fps, target_sequence=sequence, folder=p.parent)
+        else:
+            parsed = self._sets_of_script(text, sequence)
         self._sync_parsed(parsed, base_dir=p.parent, fresh=False)
         return self
+
+    def _sets_of_script(self, script_text: str, sequence: str | None) -> dict[str, Any]:
+        """What an edit script sets of this world's clips ([`_sets_of_script`]). The engine
+        runs it on the document this world is saved in where that holds more than the world,
+        whose other clips the script may name, and else on the document the world would be
+        saved as now, which has every clip of it whether or not it was saved yet. Either
+        way the sequence is the one the world is in, unless `sequence` names another."""
+        saved = self.out_dir / "project.kerf" if self.out_dir is not None else None
+        saved_text = saved.read_text(encoding="utf-8") if saved is not None and saved.is_file() else None
+        own = sequence or (_world_sequence(saved_text) if saved_text is not None else None) or "main"
+        if saved is not None and saved_text is not None and not self._doc_is_only_this_world(saved_text):
+            try:
+                return _sets_of_script(script_text, saved, default_fps=self.fps, target_sequence=own)
+            except KerfError as refused:
+                raise KerfError(
+                    f"{refused}\nThe script was run on {saved}, which holds more than this world: "
+                    "what of the world is not saved there yet is not there for a script to set.",
+                    code=refused.code,
+                    message=refused.message,
+                ) from refused
+        proj, _info = self._compile("Sovereign4DWorld", own, "V", write_assets=False)
+        with tempfile.TemporaryDirectory(prefix="kerf-script-") as folder:
+            base = Path(folder) / "project.kerf"
+            base.write_text(proj.to_kerf(), encoding="utf-8")
+            return _sets_of_script(script_text, base, default_fps=self.fps, target_sequence=own)
 
     def _sync_parsed(
         self,
@@ -4603,7 +4623,6 @@ def _read_world_anchor(file: Path | None) -> dict[str, Any]:
 # Reverse-Sync `.kerf` Parser, Camera Track Sampling & Border-Replicated Warps
 # ---------------------------------------------------------------------------
 
-_TIMECODE_KF_RE = re.compile(r"^(\d{1,2}:\d{2}:\d{2}[:;]\d{1,3}):(.*)$")
 
 
 def _unquote_kerf(tok: str) -> str:
@@ -4632,98 +4651,6 @@ def _unquote_kerf(tok: str) -> str:
                 i += 1
         return "".join(out)
     return s
-
-
-def _parse_time_secs(tok: str, rate: float) -> float | None:
-    """Parse a Kerf time token (`0f`, `1.5s`, `250ms`, `00:00:01:12`) to seconds."""
-    t = tok.strip()
-    if not t:
-        return None
-    r = rate if (math.isfinite(rate) and rate > 0.0) else 30.0
-    if t.endswith("ms"):
-        try:
-            v = float(t[:-2]) * 1e-3
-            return v if math.isfinite(v) else None
-        except ValueError:
-            return None
-    if t.endswith("s"):
-        try:
-            v = float(t[:-1])
-            return v if math.isfinite(v) else None
-        except ValueError:
-            return None
-    if t.endswith("f"):
-        try:
-            v = float(t[:-1]) / r
-            return v if math.isfinite(v) else None
-        except ValueError:
-            return None
-    tc = t.replace(";", ":").split(":")
-    if len(tc) == 4 and all(p.isdigit() for p in tc):
-        hh, mm, ss, ff = (int(p) for p in tc)
-        return float(hh * 3600 + mm * 60 + ss) + float(ff) / r
-    try:
-        v = float(t)
-        return v if math.isfinite(v) else None
-    except ValueError:
-        return None
-
-
-def _parse_scalar_token(raw: str) -> Any:
-    s = raw.strip()
-    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
-        return _unquote_kerf(s)
-    if s == "true":
-        return True
-    if s == "false":
-        return False
-    try:
-        fv = float(s)
-        if math.isfinite(fv):
-            return fv
-    except ValueError:
-        pass
-    return s
-
-
-def _parse_kerf_param_value(raw: str, rate: float) -> Any:
-    s = raw.strip()
-    if len(s) >= 2 and s[0] == "{" and s[-1] == "}":
-        inner = s[1:-1].strip()
-        if not inner:
-            return {}
-        kf_map: dict[float, Any] = {}
-        for entry in _split_kerf_tokens(inner, groups=True):
-            m = _TIMECODE_KF_RE.match(entry)
-            if m is not None:
-                t_tok, rest = m.group(1), m.group(2)
-            elif ":" in entry:
-                t_tok, rest = entry.split(":", 1)
-            else:
-                continue
-            t_sec = _parse_time_secs(t_tok, rate)
-            if t_sec is None:
-                continue
-            rest_s = rest.strip()
-            if rest_s.startswith('"'):
-                # Extract quoted string before any trailing `:easing` tag.
-                esc = False
-                end_q = -1
-                for idx in range(1, len(rest_s)):
-                    ch = rest_s[idx]
-                    if esc:
-                        esc = False
-                    elif ch == "\\":
-                        esc = True
-                    elif ch == '"':
-                        end_q = idx
-                        break
-                val_tok = rest_s[: end_q + 1] if end_q > 0 else rest_s
-            else:
-                val_tok = rest_s.split(":", 1)[0]
-            kf_map[t_sec] = _parse_scalar_token(val_tok)
-        return kf_map
-    return _parse_scalar_token(s)
 
 
 def _collect_kf_times(props: dict[str, Any], keys: Sequence[str]) -> list[float]:
@@ -4813,16 +4740,12 @@ def _parse_kerf_doc(
     target_sequence: str | None = None,
     folder: str | Path | None = None,
 ) -> dict[str, Any]:
-    """What a `project.kerf` document, or a `set <id> ...` edit script, says of a sequence's
-    clips: `rate`, `size`, `clips` (each with `gen`, `parent`, `props`, `at_s`, `dur_s`,
-    `track_enabled`) and `clip_order`.
+    """What a `project.kerf` document says of a sequence's clips: `rate`, `size`, `clips`
+    (each with `gen`, `parent`, `props`, `at_s`, `dur_s`, `track_enabled`) and `clip_order`.
 
-    A document is read by the engine ([`_read_document_lenient`]): its own parser is the one
-    that knows the grammar, and with no `kerf` that answers there is no reading one. An edit
-    script has no document under it for the engine to read it onto, and is walked here.
+    It is read by the engine ([`_read_document_lenient`]): its own parser is the one that
+    knows the grammar, and with no `kerf` that answers there is no reading one.
     """
-    if not _is_document(doc_text):
-        return _parse_kerf_script(doc_text, default_fps=default_fps, target_sequence=target_sequence)
     view, refused = _read_document_lenient(doc_text, str(folder) if folder is not None else None)
     if refused is not None:
         # Read all the same, so a world can still be loaded from, or saved over, a document
@@ -4830,6 +4753,85 @@ def _parse_kerf_doc(
         # until that is put right.
         warnings.warn(f"{refused}; read as it stands", stacklevel=2)
     return _clips_of_view(view, doc_text, default_fps=default_fps, target_sequence=target_sequence)
+
+
+def _world_sequence(doc_text: str) -> str:
+    """The sequence of a document a world is in: the one with its camera or its anchor, else
+    the first, and `main` in a document with none."""
+    clips = _scan_kerf_ids(doc_text)["clips"]
+    return next(
+        (sid for sid, seq_clips in clips.items() if "cam" in seq_clips or any(_is_anchor_id(cid) for cid in seq_clips)),
+        next(iter(clips), "main"),
+    )
+
+
+def _sets_of_script(
+    script_text: str,
+    base_doc: Path,
+    *,
+    default_fps: float,
+    target_sequence: str | None,
+) -> dict[str, Any]:
+    """What an edit script (`set <id> ...`, `overwrite ... as=<id>`, with its macros) sets of
+    a sequence's clips, in the form [`_parse_kerf_doc`] gives: a clip the script puts there is
+    whole, and of one it only sets, only what it set is there.
+
+    The engine runs the script on `base_doc` without writing it (`kerf edit --dry-run
+    --view`) and says what the script set and what the document then holds: a script is
+    words for the engine, and what they come to (a time, an expression, a macro's lines) is
+    not worked out a second time here. Raises `KerfError` for a script the engine does not
+    take, with its words for it.
+    """
+    proc = _kerf_ran(
+        _find_kerf_bin(),
+        ["edit", str(base_doc), "--script", "-", "--dry-run", "--view"],
+        input_text=script_text,
+    )
+    said = json.loads(proc.stdout)
+    base_text = base_doc.read_text(encoding="utf-8")
+    after = _clips_of_view(said["view"], base_text, default_fps=default_fps, target_sequence=target_sequence)
+    enabled = {
+        clip["id"]: bool(clip.get("enabled", True))
+        for sequence in said["view"].get("sequences") or []
+        for track in sequence.get("tracks", [])
+        for clip in track.get("clips", [])
+    }
+    clips: dict[str, dict[str, Any]] = {}
+    clip_order: list[str] = []
+    for entry in said.get("sets") or []:
+        cid = entry["clip"]
+        full = after["clips"].get(cid)
+        if full is None:
+            continue  # of another sequence, or taken off again further down the script
+        if cid not in clips:
+            clip_order.append(cid)
+            clips[cid] = {"id": cid, "gen": None, "parent": None, "props": {}, "is_full_clip": False}
+        clip = clips[cid]
+        if entry.get("whole"):
+            clip.update({**full, "props": {**clip["props"], **full["props"]}})
+            continue
+        written = entry.get("written") or {}
+        cleared = set(entry.get("cleared") or [])
+        # What the script put back to unsaid, as `reset=` names it to [`World._sync_parsed`].
+        unsaid = {name.strip() for name in str(clip["props"].pop("reset", "")).split(",") if name.strip()}
+        for name in entry.get("params") or []:
+            unsaid.discard(name)
+            if name == "parent":
+                # No parent is said as an empty one: none at all is a parent left as it was.
+                clip["parent"] = clip["props"]["parent"] = full["parent"] if full["parent"] is not None else ""
+            elif name in cleared:
+                clip["props"].pop(name, None)
+                unsaid.add(name)
+            elif name == "enabled":
+                clip["props"]["enabled"] = enabled.get(cid, True)
+            elif name == "handles" and name in written:
+                # Keyed cage handles are kept as the script writes them, as a document's are.
+                clip["props"][name] = _KeyedText(written[name])
+            elif name in full["props"]:
+                clip["props"][name] = full["props"][name]
+        if unsaid:
+            clip["props"]["reset"] = ",".join(sorted(unsaid))
+    return {**after, "clips": clips, "clip_order": clip_order}
 
 
 def _written_rate(sequence: dict[str, Any], doc_text: str) -> float:
@@ -4904,165 +4906,6 @@ def _clips_of_view(
         "rate": rate,
         "size": (int(chosen["width"]), int(chosen["height"])),
         "duration_s": float(chosen.get("duration") or 0.0),
-        "clips": clips,
-        "clip_order": clip_order,
-    }
-
-
-def _parse_kerf_script(
-    doc_text: str,
-    *,
-    default_fps: float = 30.0,
-    target_sequence: str | None = None,
-) -> dict[str, Any]:
-    """Walk an edit script's (`set <id> ...`, `clip`, `overwrite`) lines for what it sets."""
-    rate: float = float(default_fps)
-    size: tuple[int, int] | None = None
-    max_end_s: float = 0.0
-    clips: dict[str, dict[str, Any]] = {}
-    clip_order: list[str] = []
-    cur_seq: str | None = None
-    active_seq: str | None = target_sequence
-    cur_clip: str | None = None
-    track_enabled = True
-
-    def _in_target_seq() -> bool:
-        if cur_seq is None:
-            return True
-        if active_seq is None:
-            return True
-        return cur_seq == active_seq
-
-    def _ensure_clip(cid: str, *, gen: str | None = None, is_full: bool = False) -> dict[str, Any]:
-        if cid not in clips:
-            clips[cid] = {
-                "id": cid,
-                "gen": gen,
-                "parent": None,
-                "props": {},
-                "is_full_clip": is_full,
-            }
-            clip_order.append(cid)
-        else:
-            if gen is not None:
-                clips[cid]["gen"] = gen
-            if is_full:
-                clips[cid]["is_full_clip"] = True
-        return clips[cid]
-
-    def _apply_kv_tokens(target: dict[str, Any], tokens: Sequence[str], *, skip_meta: bool = False) -> None:
-        meta_keys = {"gen", "at", "dur", "on", "as", "name", "parent", "media", "seq", "src"}
-        for tok in tokens:
-            if "=" not in tok:
-                continue
-            k, raw_v = tok.split("=", 1)
-            k = k.strip()
-            if not k:
-                continue
-            if k == "parent":
-                target["parent"] = _unquote_kerf(raw_v)
-                target["props"]["parent"] = _unquote_kerf(raw_v)
-                continue
-            if skip_meta and k in meta_keys:
-                continue
-            if k == "handles" and raw_v.startswith("{") and raw_v.endswith("}"):
-                # A key of cage handles holds handles text (`12f:0:0.1,0,0;top:0,0.2,0:ease`),
-                # which is no number to read: the group stays as it is written.
-                target["props"][k] = _KeyedText(raw_v)
-                continue
-            target["props"][k] = _parse_kerf_param_value(raw_v, rate)
-
-    for _code, parts in _kerf_lines(doc_text, groups=True):
-        head = parts[0]
-
-        if head == "sequence" and len(parts) >= 2:
-            seq_idx = 2 if (parts[1] == "add" and len(parts) >= 3) else 1
-            cur_seq = parts[seq_idx]
-            cur_clip = None
-            if active_seq is None:
-                active_seq = cur_seq
-            if _in_target_seq():
-                for tok in parts[seq_idx + 1 :]:
-                    if tok.startswith("rate="):
-                        try:
-                            rv = float(_unquote_kerf(tok[5:]))
-                            if math.isfinite(rv) and rv > 0.0:
-                                rate = rv
-                        except ValueError:
-                            pass
-                    elif tok.startswith("size="):
-                        sz = _unquote_kerf(tok[5:]).lower().split("x")
-                        if len(sz) == 2 and sz[0].isdigit() and sz[1].isdigit():
-                            w_i, h_i = int(sz[0]), int(sz[1])
-                            if w_i > 0 and h_i > 0:
-                                size = (w_i, h_i)
-        elif head == "use" and len(parts) >= 2:
-            cur_seq = parts[1]
-            cur_clip = None
-            if active_seq is None:
-                active_seq = cur_seq
-        elif head == "track":
-            cur_clip = None
-            track_enabled = "enabled=false" not in parts[1:]
-        elif head == "clip" and len(parts) >= 2:
-            cur_clip = None
-            if not _in_target_seq():
-                continue
-            cid = parts[1]
-            gen_base: str | None = None
-            at_s = 0.0
-            dur_s = 0.0
-            for tok in parts[2:]:
-                if tok.startswith("gen="):
-                    gen_base = _unquote_kerf(tok[4:]).split("@", 1)[0]
-                elif tok.startswith("at="):
-                    parsed_t = _parse_time_secs(_unquote_kerf(tok[3:]), rate)
-                    if parsed_t is not None:
-                        at_s = parsed_t
-                elif tok.startswith("dur="):
-                    parsed_d = _parse_time_secs(_unquote_kerf(tok[4:]), rate)
-                    if parsed_d is not None:
-                        dur_s = parsed_d
-            max_end_s = max(max_end_s, at_s + dur_s)
-            entry = _ensure_clip(cid, gen=gen_base, is_full=True)
-            entry["at_s"] = at_s
-            entry["dur_s"] = dur_s
-            entry["track_enabled"] = track_enabled
-            _apply_kv_tokens(entry, parts[2:], skip_meta=True)
-            cur_clip = cid
-        elif head == "overwrite" and len(parts) >= 2:
-            cur_clip = None
-            if not _in_target_seq():
-                continue
-            cid_opt: str | None = None
-            gen_base = None
-            for tok in parts[1:]:
-                if tok.startswith("as="):
-                    cid_opt = _unquote_kerf(tok[3:])
-                elif tok.startswith("gen="):
-                    gen_base = _unquote_kerf(tok[4:]).split("@", 1)[0]
-            if cid_opt:
-                entry = _ensure_clip(cid_opt, gen=gen_base, is_full=True)
-                _apply_kv_tokens(entry, parts[1:], skip_meta=True)
-                cur_clip = cid_opt
-        elif head == "set" and len(parts) >= 2:
-            if not _in_target_seq():
-                continue
-            if "=" not in parts[1]:
-                # Top-level edit syntax: `set <clip_id> k=v ...`
-                target_id = parts[1]
-                entry = _ensure_clip(target_id, is_full=False)
-                _apply_kv_tokens(entry, parts[2:])
-            elif cur_clip is not None and cur_clip in clips:
-                # Indented clip-block syntax: `set k=v ...`
-                _apply_kv_tokens(clips[cur_clip], parts[1:])
-        elif head in ("transition", "media", "retired", "project", "kerf"):
-            cur_clip = None
-
-    return {
-        "rate": rate,
-        "size": size,
-        "duration_s": max_end_s,
         "clips": clips,
         "clip_order": clip_order,
     }

@@ -45,6 +45,8 @@ use std::rc::Rc;
 pub struct Applied {
     pub project: Project,
     pub ops: Vec<Op>,
+    /// The line of the script, with its macros expanded, that each of `ops` came of.
+    pub lines: Vec<usize>,
     pub report: Report,
     /// Each edge `snap=` moved, in the order the script moved them: how
     /// far it went, into what, and between which words where a transcript
@@ -85,10 +87,15 @@ pub fn apply_script_expanded_with(
         lines,
         snapped,
     } = execute_expanded(project, catalog, facts, expanded)?;
+    let of_line: Vec<usize> = lines
+        .iter()
+        .flat_map(|(line, ops)| std::iter::repeat_n(*line, ops.len()))
+        .collect();
     let ops: Vec<Op> = lines.into_iter().flat_map(|(_, ops)| ops).collect();
     Ok(Applied {
         project,
         ops,
+        lines: of_line,
         report,
         snapped,
     })

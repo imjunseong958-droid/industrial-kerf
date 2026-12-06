@@ -114,27 +114,68 @@ pub fn keyed_as_written(text: &str) -> Vec<Written> {
         let (Some(sequence), Some(clip), true) = (&sequence, &clip, keyed) else {
             continue;
         };
-        let source: Vec<char> = sources
-            .get(line.number - 1)
-            .map(|raw| raw.trim_end_matches('\r').chars().collect())
-            .unwrap_or_default();
-        for arg in &line.args {
+        written.extend(
+            groups_as_written(line, sources.get(line.number - 1).copied().unwrap_or(""))
+                .into_iter()
+                .map(|(param, text)| Written {
+                    sequence: sequence.clone(),
+                    clip: clip.clone(),
+                    param,
+                    text,
+                }),
+        );
+    }
+    written
+}
+
+/// Each `key={…}` of `line`, with the group as `source` (the line's own text) writes it.
+fn groups_as_written(line: &Line, source: &str) -> Vec<(String, String)> {
+    let source: Vec<char> = source.trim_end_matches('\r').chars().collect();
+    line.args
+        .iter()
+        .filter_map(|arg| {
             let (Some(param), Atom::Group(_)) = (&arg.key, &arg.value) else {
-                continue;
+                return None;
             };
             // The key, its `=`, and then the group up to the brace that closes it: a group
             // holds no brace of its own.
             let open = arg.column - 1 + param.chars().count() + 1;
-            let Some(close) = (open..source.len()).find(|at| source[*at] == '}') else {
-                continue;
-            };
-            written.push(Written {
-                sequence: sequence.clone(),
-                clip: clip.clone(),
-                param: param.clone(),
-                text: source[open..=close].iter().collect(),
-            });
+            let close = (open..source.len()).find(|at| source[*at] == '}')?;
+            Some((param.clone(), source[open..=close].iter().collect()))
+        })
+        .collect()
+}
+
+/// Every keyed parameter the `set <clip> …` lines of a script set, as the script writes it:
+/// the line, the clip, the parameter and its `{…}` group. For a script whose macros are
+/// already expanded; nothing for one that does not lex.
+pub fn keyed_as_a_script_writes(script: &str) -> Vec<(usize, String, String, String)> {
+    let Ok(lines) = lex(script) else {
+        return Vec::new();
+    };
+    let sources: Vec<&str> = script.lines().collect();
+    let mut written = Vec::new();
+    for line in &lines {
+        let [Arg {
+            key: None,
+            value: Atom::Word(head),
+            ..
+        }, Arg {
+            key: None,
+            value: Atom::Word(clip),
+            ..
+        }, ..] = line.args.as_slice()
+        else {
+            continue;
+        };
+        if head != "set" {
+            continue;
         }
+        written.extend(
+            groups_as_written(line, sources.get(line.number - 1).copied().unwrap_or(""))
+                .into_iter()
+                .map(|(param, text)| (line.number, clip.clone(), param, text)),
+        );
     }
     written
 }

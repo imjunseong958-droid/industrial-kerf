@@ -164,6 +164,13 @@ pub(crate) struct EditArgs {
     /// Include the macro-expanded canonical script in the JSON output.
     #[arg(long)]
     pub(crate) show_expanded: bool,
+    /// Also print the document the script leaves, as the engine reads it (`view`, as
+    /// `kerf check --view` gives it), and what the script set (`sets`): each clip it set
+    /// something of with the names of what it set and of what it put back to unsaid
+    /// (`cleared`), or `whole` for one it put there, and the keyed values it wrote as it
+    /// wrote them (`written`).
+    #[arg(long)]
+    pub(crate) view: bool,
     /// Stage the edit script as a reviewable `kerfd` proposal instead of modifying `project.kerf` directly.
     #[arg(long)]
     pub(crate) propose: bool,
@@ -989,6 +996,58 @@ pub(crate) fn run_inspect(args: &InspectArgs, requested_dir: Option<&Path>) -> R
     Ok(())
 }
 
+/// What a script's operations set of clips, in the order it did: for each `set`, the clip,
+/// the names of what was set, which of those were put back to what they are unsaid
+/// (`cleared`), and the keyed values as that line of `expanded` writes them; for each clip
+/// put on the timeline under an id, that it is there `whole`.
+fn script_sets(applied: &kerf_lang::Applied, expanded: &str) -> Vec<Value> {
+    use kerf_model::{ClipChange, Op};
+    let written = kerf_lang::keyed_as_a_script_writes(expanded);
+    let mut sets = Vec::new();
+    for (op, line) in applied.ops.iter().zip(&applied.lines) {
+        match op {
+            Op::Insert { targets, .. } | Op::Overwrite { targets, .. } => {
+                sets.extend(
+                    targets
+                        .iter()
+                        .filter_map(|(_, clip)| clip.id.as_ref())
+                        .map(|id| json!({"clip": id.as_str(), "whole": true})),
+                );
+            }
+            Op::Set { clip, changes } => {
+                let (mut names, mut cleared) = (Vec::new(), Vec::new());
+                for change in changes {
+                    let (name, unsaid) = match change {
+                        ClipChange::Param(name, value) => (name.as_str(), value.is_none()),
+                        ClipChange::Enabled(_) => ("enabled", false),
+                        ClipChange::Parent(parent) => ("parent", parent.is_none()),
+                        _ => continue,
+                    };
+                    names.push(name);
+                    if unsaid {
+                        cleared.push(name);
+                    }
+                }
+                let as_written: serde_json::Map<String, Value> = written
+                    .iter()
+                    .filter(|(at, of, param, _)| {
+                        at == line && of == clip.as_str() && names.contains(&param.as_str())
+                    })
+                    .map(|(_, _, param, text)| (param.clone(), json!(text)))
+                    .collect();
+                sets.push(json!({
+                    "clip": clip.as_str(),
+                    "params": names,
+                    "cleared": cleared,
+                    "written": as_written,
+                }));
+            }
+            _ => {}
+        }
+    }
+    sets
+}
+
 pub(crate) fn run_edit(
     args: &EditArgs,
     requested_dir: Option<&Path>,
@@ -1146,6 +1205,10 @@ pub(crate) fn run_edit(
     };
     if args.show_expanded {
         payload["expanded"] = json!(expanded);
+    }
+    if args.view {
+        payload["view"] = document_view(&applied.project, &catalog, &after_text);
+        payload["sets"] = json!(script_sets(&applied, &expanded));
     }
     crate::say!("{}", serde_json::to_string_pretty(&payload)?);
     Ok(())

@@ -1023,10 +1023,11 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
             "world-cage",
             "scene",
             "worker",
-            "view-written"
+            "view-written",
+            "edit-view"
         ])
     );
-    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\", \"world-cage\", \"scene\", \"worker\", \"view-written\")".to_owned());
+    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\", \"world-cage\", \"scene\", \"worker\", \"view-written\", \"edit-view\")".to_owned());
 }
 
 #[test]
@@ -3124,6 +3125,67 @@ fn kerf_scene_makes_a_texture_from_its_numbers() {
     std::fs::write(&spec_path, many.to_string()).unwrap();
     let (_, stderr, ok) = kerf_direct(&["scene", spec_path.to_str().unwrap()]);
     assert!(!ok && stderr.contains("cells"), "{stderr}");
+}
+
+/// `kerf edit --dry-run --view` says what a script set and what the document then holds,
+/// and writes nothing: each clip it set something of with the names of what it set and the
+/// keyed values as the script writes them, and each clip it put there as whole.
+#[test]
+fn an_edit_script_is_run_and_what_it_set_is_said_beside_the_document_it_leaves() {
+    let dir = tempfile::tempdir().unwrap();
+    let document = "kerf 1\nproject name=\"p\"\n\nsequence main rate=24 size=320x180\n  track CAM video\n    clip cam gen=camera@1 at=0f dur=24f\n      set x={0f:0 12f:2}\n  track V1 video\n    clip m gen=mesh@1 at=0f dur=24f\n";
+    let path = dir.path().join("project.kerf");
+    std::fs::write(&path, document).unwrap();
+    // A value keyed and then said outright is as it was last said, and one set in a loop's
+    // body is as that line writes it.
+    let script = "use main\nlet far = 4\nset cam pan=3 x={0f:1   0.5s:${far}:ease}\nset cam x=7\nfor c in [cam]\n  set ${c} z={0f:-2 1s:-3}\nend\nset cam reset=pan\nset m enabled=false\noverwrite gen=solid@1 at=30f dur=10f on=V1 as=sol color=#ff0000\n";
+    let (stdout, stderr, ok) = kerf_direct_reading(
+        script,
+        &[
+            "edit",
+            path.to_str().unwrap(),
+            "--script",
+            "-",
+            "--dry-run",
+            "--view",
+        ],
+    );
+    assert!(ok, "stderr={stderr} stdout={stdout}");
+    let said: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        said["sets"],
+        serde_json::json!([
+            {"clip": "cam", "params": ["pan", "x"], "cleared": [], "written": {"x": "{0f:1   0.5s:4:ease}"}},
+            {"clip": "cam", "params": ["x"], "cleared": [], "written": {}},
+            {"clip": "cam", "params": ["z"], "cleared": [], "written": {"z": "{0f:-2 1s:-3}"}},
+            {"clip": "cam", "params": ["pan"], "cleared": ["pan"], "written": {}},
+            {"clip": "m", "params": ["enabled"], "cleared": [], "written": {}},
+            {"clip": "sol", "whole": true},
+        ])
+    );
+    let tracks = said["view"]["sequences"][0]["tracks"].as_array().unwrap();
+    let cam = &tracks[0]["clips"][0];
+    assert!(cam["props"].get("pan").is_none(), "{cam}");
+    assert_eq!(cam["props"]["x"], 7.0);
+    let keys: Vec<_> = cam["props"]["z"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| {
+            (
+                key["frame"].as_i64().unwrap(),
+                key["value"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(keys, [(0, -2.0), (24, -3.0)]);
+    let on_v1 = tracks[1]["clips"].as_array().unwrap();
+    assert_eq!(on_v1[0]["enabled"], false);
+    assert_eq!(
+        (&on_v1[1]["id"], &on_v1[1]["startFrame"]),
+        (&"sol".into(), &30.into())
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), document);
 }
 
 /// `kerf worker` answers the commands written to it one after another as each would have

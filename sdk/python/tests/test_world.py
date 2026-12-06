@@ -1960,6 +1960,56 @@ class WithKerf(WorldCase):
             w.sync_from_project(self.tmp)
         self.assertEqual([(k.t, k.x) for k in w.camera.keys], [(0.0, 0.0), (0.5, 2.0)])
 
+    def test_an_edit_script_is_run_by_the_engine_and_sets_only_what_it_sets(self):
+        """An edit script is the engine's to read: what its macros and times come to is what the
+        engine makes of them, on this world as it is now, saved or not. Only what the script
+        sets is taken, and a script the engine refuses changes nothing and says why."""
+        self.need_kerf()
+        w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp / "w")
+        w.camera = WorldCamera([CameraKey(t=0.0, x=0.0, y=0.25, z=-2.0)], aspect=w.aspect)
+        script = self.tmp / "edit.kerf"
+        script.write_text("use main\nlet far = 3\nset cam x={0f:0 0.5s:${far}:ease}\n", encoding="utf-8")
+        w.sync_from_project(script)
+        self.assertEqual([(k.t, k.x, k.y, k.z) for k in w.camera.keys], [(0.0, 0.0, 0.25, -2.0), (0.5, 3.0, 0.25, -2.0)])
+        self.assertFalse((self.tmp / "w" / "project.kerf").exists())
+
+        script.write_text("use main\nset cam x=9\nset nobody x=1\n", encoding="utf-8")
+        with self.assertRaisesRegex(kerf.KerfError, "nobody"):
+            w.sync_from_project(script)
+        self.assertEqual([k.x for k in w.camera.keys], [0.0, 3.0])
+
+    @NEEDS_NUMPY
+    def test_an_edit_script_unsays_what_it_resets_and_is_run_in_the_worlds_own_sequence(self):
+        """What a script puts back to unsaid (`reset=`, an empty `parent=`) is unsaid in the
+        world, what it says twice is as it was last said, and a world whose document names its
+        sequence otherwise is synced from a script that uses that name."""
+        self.need_kerf()
+        root = self.tmp / "w"
+        w = full_world(root)
+        w.save()
+        self.assertEqual(w.obj("prop").parent_id, "actor")
+        self.assertNotEqual(w.obj("shell").format_static_handles(), "")
+        script = self.tmp / "edit.kerf"
+        script.write_text('use main\nset shell reset=handles\nset prop parent=""\n', encoding="utf-8")
+        w.sync_from_project(script)
+        self.assertEqual(w.obj("shell").format_static_handles(), "")
+        self.assertIsNone(w.obj("prop").parent_id)
+
+        script.write_text(
+            'use main\nset shell handles={0f:0:0.1,0,0 12f:0:0.2,0,0}\nset shell handles="0:0.05,0,0"\n', encoding="utf-8"
+        )
+        w.sync_from_project(script)
+        self.assertEqual(w.obj("shell").format_static_handles(), "0:0.05,0,0,0,0,0")
+
+        elsewhere = self.tmp / "shot"
+        shutil.copytree(root, elsewhere)
+        doc = elsewhere / "project.kerf"
+        doc.write_text(doc.read_text(encoding="utf-8").replace("sequence main", "sequence shot"), encoding="utf-8")
+        there = World.load(elsewhere)
+        script.write_text("use shot\nset cam pan=33\n", encoding="utf-8")
+        there.sync_from_project(script)
+        self.assertEqual({k.pan for k in there.camera.keys}, {33.0})
+
     def test_a_world_at_a_rate_near_an_ntsc_one_keeps_its_frames_through_a_save(self):
         """A world's rate is the one its document writes: at 23.98, which the engine counts as
         24000/1001, a key thousands of frames in loads on the frame it was saved on."""
