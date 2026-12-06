@@ -265,7 +265,7 @@ tools cover the work:
 | `edit` | Run an edit script. It becomes a proposal, returned with the document diff, check findings, and a before/after preview: the frames either side of each cut it made or moved, the middle of a clip it changed in place, and the frame that shows most of a title, shape, particles or solid it added or changed. `extend` runs the script on top of a pending proposal and makes the two one proposal; `revise` replaces it; `forward`, alone, brings a proposal the project changed under onto the project as it is, as its next version, or is refused by the name of the clip that changed. |
 | `render` | Render the sequence (or another `sequence`), or `from`–`to`, as a draft or full-quality file — of the project, or of a pending `proposal`; `job` reads progress, `cancel` stops it; `handoff` exports `.otio`/`.fcpxml`; `bundle` writes a lossless `.kpb` multi-pass G-buffer bundle. |
 | `make` | Run the recipe steps (`render`, `generate`, `join`) under a media to produce a new take; `wait` blocks until finished, `job`/`cancel` inspect or stop it; `preview` (`auto` mode) runs a synchronous neural lookdev preview (`POST /v1/preview`). |
-| `run` | Run a Python authoring script with the `kerf` SDK (`python/kerf`: `Scene3D` for procedural `.glb` scenes, `World` for 4D footage worlds, `Project.stage_proposal()` for timeline changes as a proposal). The source is kept as `scripts/<name>.py` and run in the project folder; the answer has its exit status, the end of what it printed, and the files it wrote. A script is a program run as the person, so it runs only in `auto`; otherwise it is saved and the person is asked. `kerf run <script.py>` runs one from a terminal. The SDK is carried in the program, so an installed Kerf needs only Python 3 (with NumPy and Pillow for textures, vision and worlds); `KERF_PYTHON_SDK` names another copy. |
+| `run` | Run a Python authoring script with the `kerf` SDK (`sdk/python/kerf`: `Scene3D` for procedural `.glb` scenes, `World` for 4D footage worlds, `Project.stage_proposal()` for timeline changes as a proposal). The source is kept as `scripts/<name>.py` and run in the project folder; the answer has its exit status, the end of what it printed, and the files it wrote. A script is a program run as the person, so it runs only in `auto`; otherwise it is saved and the person is asked. `kerf run <script.py>` runs one from a terminal. The SDK is carried in the program, so an installed Kerf needs only Python 3 (with NumPy and Pillow for textures, vision and worlds); `KERF_PYTHON_SDK` names another copy. |
 
 An edit's check findings include what an editor would catch, as warnings:
 black stretches with nothing on screen, picture that leaves the frame's
@@ -598,14 +598,14 @@ CI runs these on Linux, and also runs the workspace's clippy on Windows, for cod
 Windows compiles: a clean run on Linux or macOS can still meet a warning there. The
 Rust release is the one `rust-toolchain.toml` names, which rustup installs on first use.
 
-The Python SDK (`python/kerf`) and `services/kerf-gen` have tests of their own. CI runs
+The Python SDK (`sdk/python/kerf`) and `services/kerf-gen` have tests of their own. CI runs
 them on Linux against the `kerf` and `kerfd` the workspace's tests built, in a Python
 with NumPy, Pillow and PyTorch (without one of them, the tests that need it skip), and
-runs `python/tests/test_glb.py` once more in a Python with nothing installed, which
-`python/kerf/glb.py` has to run on:
+runs `sdk/python/tests/test_glb.py` once more in a Python with nothing installed, which
+`sdk/python/kerf/glb.py` has to run on:
 
 ```bash
-KERF_BIN="$PWD/target/debug/kerf" KERFD_BIN="$PWD/target/debug/kerfd" python3 -m unittest discover -s python/tests -t python
+KERF_BIN="$PWD/target/debug/kerf" KERFD_BIN="$PWD/target/debug/kerfd" python3 -m unittest discover -s sdk/python/tests -t sdk/python
 python3 -m unittest discover -s services/kerf-gen -t services/kerf-gen
 ```
 

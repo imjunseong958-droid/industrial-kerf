@@ -1,6 +1,6 @@
 # The `kerf` package as Python's tools know it. A Kerf program carries the package itself
 # and puts it on a script's path, so nothing need be installed to use it; this is for an
-# editor's completion and for `pip install -e python` in a checkout.
+# editor's completion and for `pip install -e sdk/python` in a checkout.
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"

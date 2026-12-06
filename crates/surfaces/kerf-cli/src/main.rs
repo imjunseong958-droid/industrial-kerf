@@ -306,7 +306,7 @@ enum Command {
     Catalog(direct::CatalogArgs),
     /// Sovereign 4D World operations: multi-frame projective UV atlas baking, video camera tracking, motion-layer segmentation, and matrix sheets.
     World(direct::WorldArgs),
-    /// Execute a standard Python authoring script with the `kerf` SDK (`python/kerf`) on `PYTHONPATH`.
+    /// Execute a standard Python authoring script with the `kerf` SDK (`sdk/python/kerf`) on `PYTHONPATH`.
     Run(direct::RunArgs),
     /// Print, as one line of JSON, what this `kerf` speaks: its version, the version of
     /// what its commands print (`cli`), kerfd's protocol (`ipc`), MCP's (`mcp`), the schemas

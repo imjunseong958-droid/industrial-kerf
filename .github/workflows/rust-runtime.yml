@@ -33,7 +33,7 @@ on:
       - "fixtures/**"
       # The Python SDK and the generation service, tested against the kerf
       # the Linux job builds.
-      - "python/**"
+      - "sdk/python/**"
       - "services/kerf-gen/**"
       - "scripts/smoke-editor-close.sh"
       - ".github/workflows/rust-runtime.yml"
@@ -112,7 +112,7 @@ jobs:
             else
               editor=false
             fi
-            if has_diff python/ services/kerf-gen/; then
+            if has_diff sdk/python/ services/kerf-gen/; then
               python=true
             else
               python=false
@@ -177,7 +177,7 @@ jobs:
         run: |
           cargo nextest run --workspace --no-fail-fast
           cargo test --workspace --doc
-      # The Python SDK (python/kerf) and the generation service, which the
+      # The Python SDK (sdk/python/kerf) and the generation service, which the
       # Rust tests reach only in part, against the kerf and kerfd built above
       # for the workspace's tests. With NumPy, Pillow and PyTorch installed,
       # so that no test skips for want of one of them.
@@ -192,9 +192,9 @@ jobs:
           python="$RUNNER_TEMP/kerf-python/bin/python"
           "$python" -m pip install --quiet numpy pillow
           "$python" -m pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
-          "$python" -m unittest discover -s python/tests -t python
+          "$python" -m unittest discover -s sdk/python/tests -t sdk/python
           "$python" -m unittest discover -s services/kerf-gen -t services/kerf-gen
-      # python/kerf/glb.py is written to run on a Python with nothing
+      # sdk/python/kerf/glb.py is written to run on a Python with nothing
       # installed beside it: here one with no packages at all.
       - name: Test the glb module on Python alone
         env:
@@ -203,7 +203,7 @@ jobs:
           python3 -m venv --without-pip "$RUNNER_TEMP/kerf-python-bare"
           python="$RUNNER_TEMP/kerf-python-bare/bin/python"
           if "$python" -c "import numpy" 2>/dev/null; then echo "NumPy is installed here" >&2; exit 1; fi
-          "$python" -m unittest discover -s python/tests -t python -p "test_glb.py"
+          "$python" -m unittest discover -s sdk/python/tests -t sdk/python -p "test_glb.py"
       # The real store API keys and the Kerf Cloud token go to, which every
       # other test replaces with one in memory: here the Secret Service,
       # gnome-keyring on a session bus of its own, its login keyring unlocked

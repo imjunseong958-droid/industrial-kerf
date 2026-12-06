@@ -781,7 +781,7 @@ fn table_toward(start: u32, normal: vec3<f32>) -> vec3<f32> {
 
 // Order-2 real Spherical Harmonics irradiance `E(n)` for unit world normal `normal = (x, y, z)`.
 // Exact unnormalized 9-term polynomial basis matching `three_d.rs::eval_sh_order2`,
-// `world_atlas.rs`, and `python/kerf/world.py`:
+// `world_atlas.rs`, and `sdk/python/kerf/world.py`:
 // `B(n) = [1.0, ny, nz, nx, nx*ny, ny*nz, 3*nz*nz - 1.0, nx*nz, nx*nx - ny*ny]`.
 fn sh_eval(off: u32, normal: vec3<f32>) -> vec3<f32> {
     let x = normal.x;

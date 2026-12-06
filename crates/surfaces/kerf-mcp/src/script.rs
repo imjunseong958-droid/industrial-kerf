@@ -448,33 +448,36 @@ fn wrote(directory: &Path, before: &Seen, started: SystemTime) -> Vec<String> {
 }
 
 /// The checkout this crate was built in (`crates/surfaces/kerf-mcp`, three below it), whose
-/// `python/` holds the SDK when Kerf is run from source.
+/// `sdk/python/` holds the SDK when Kerf is run from source.
 fn checkout() -> Option<&'static Path> {
     Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3)
 }
 
 /// The `kerf` Python package, carried in the program: an installed Kerf has no checkout
 /// beside it, and a package no installer remembered to copy is one a script cannot import.
-/// A test holds this list to the files of `python/kerf`.
+/// A test holds this list to the files of `sdk/python/kerf`.
 const SDK_FILES: &[(&str, &str)] = &[
     (
         "__init__.py",
-        include_str!("../../../../python/kerf/__init__.py"),
+        include_str!("../../../../sdk/python/kerf/__init__.py"),
     ),
     (
         "contract.py",
-        include_str!("../../../../python/kerf/contract.py"),
+        include_str!("../../../../sdk/python/kerf/contract.py"),
     ),
-    ("glb.py", include_str!("../../../../python/kerf/glb.py")),
+    ("glb.py", include_str!("../../../../sdk/python/kerf/glb.py")),
     (
         "project.py",
-        include_str!("../../../../python/kerf/project.py"),
+        include_str!("../../../../sdk/python/kerf/project.py"),
     ),
     (
         "vision.py",
-        include_str!("../../../../python/kerf/vision.py"),
+        include_str!("../../../../sdk/python/kerf/vision.py"),
     ),
-    ("world.py", include_str!("../../../../python/kerf/world.py")),
+    (
+        "world.py",
+        include_str!("../../../../sdk/python/kerf/world.py"),
+    ),
 ];
 
 /// The folder in `cache` that holds the carried package, written there once for each
@@ -538,8 +541,8 @@ fn carried_sdk_in(cache: &Path) -> Option<PathBuf> {
 }
 
 /// The folder that holds the `kerf` Python package: `KERF_PYTHON_SDK`, the checkout's
-/// `python/` when Kerf is run from source, one beside or above the running program, the
-/// package the program carries (written to Kerf's cache folder), or `./python`.
+/// `sdk/python/` when Kerf is run from source, one beside or above the running program, the
+/// package the program carries (written to Kerf's cache folder), or `./sdk/python`.
 pub fn python_sdk_dir() -> Option<PathBuf> {
     let holds = |folder: PathBuf| {
         folder
@@ -552,12 +555,12 @@ pub fn python_sdk_dir() -> Option<PathBuf> {
     {
         return Some(found);
     }
-    if let Some(found) = checkout().and_then(|root| holds(root.join("python"))) {
+    if let Some(found) = checkout().and_then(|root| holds(root.join("sdk/python"))) {
         return Some(found);
     }
     if let Ok(exe) = std::env::current_exe() {
         for above in exe.ancestors().skip(1).take(4) {
-            if let Some(found) = holds(above.join("python")) {
+            if let Some(found) = holds(above.join("sdk/python")) {
                 return Some(found);
             }
         }
@@ -565,7 +568,7 @@ pub fn python_sdk_dir() -> Option<PathBuf> {
     if let Some(found) = kerf_paths::cache_dir().and_then(|cache| carried_sdk_in(&cache)) {
         return Some(found);
     }
-    holds(PathBuf::from("python"))
+    holds(PathBuf::from("sdk/python"))
 }
 
 fn venv_python(venv: &Path) -> Option<PathBuf> {
@@ -675,7 +678,7 @@ mod tests {
     use super::*;
 
     /// An installed Kerf has only what the program carries: it is the whole of
-    /// `python/kerf`, file for file, so a module added there is carried too.
+    /// `sdk/python/kerf`, file for file, so a module added there is carried too.
     #[test]
     fn the_program_carries_the_whole_python_package() {
         let cache = tempfile::tempdir().expect("a folder");
@@ -691,7 +694,7 @@ mod tests {
                 })
                 .collect()
         };
-        let source = checkout().expect("the checkout").join("python/kerf");
+        let source = checkout().expect("the checkout").join("sdk/python/kerf");
         assert_eq!(read(&carried.join("kerf")), read(&source));
         // A module changed in the cache is put back as carried, whoever asks and however
         // many at once, and nothing of the writing is left beside it.
