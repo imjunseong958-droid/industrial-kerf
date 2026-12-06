@@ -3,7 +3,7 @@
 //! Expands compact layout constructs (`let`, bounded `for ... end`, `grid`, `pills ... end`)
 //! into flat, canonical Kerf edit operations before execution, keeping `project.kerf` purely
 //! declarative, Git-mergeable, SHA-256 cacheable, and bidirectionally editable in the GUI.
-//! High-level procedural scenes and lighting rigs live in the standard Python SDK (`python/kerf`).
+//! High-level procedural scenes and lighting rigs live in the standard Python SDK (`sdk/python/kerf`).
 //!
 //! When supplied with the current [`Project`] via [`expand_script_for`], layout macros perform
 //! **idempotent Lens reconciliation**: clips that already exist under deterministic provenance IDs

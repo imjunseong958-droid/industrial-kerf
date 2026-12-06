@@ -11,7 +11,7 @@
 //! holds (`kerf.world.v2`). Only the header and the JSON chunk of a `.glb` are read: its
 //! geometry may be tens of megabytes, and none of it is in the sheet.
 //!
-//! The numbers are those `World.matrix_sheet()` of `python/kerf/world.py` gives for the same
+//! The numbers are those `World.matrix_sheet()` of `sdk/python/kerf/world.py` gives for the same
 //! world, rounded as Python rounds them. Places are in frame heights, x right, y down and z
 //! away; a document's `x` is in frame widths, so a light's and an object's is multiplied by the
 //! frame's aspect, and a camera's is not. An object is where its showing parents carry it, as

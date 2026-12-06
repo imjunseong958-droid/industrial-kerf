@@ -1562,7 +1562,7 @@ class ProxyVfxTest(unittest.TestCase):
 
         # 4. read_glb_mesh applies node translation/scale transforms (not raw local vertices).
         import sys
-        py_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "python"))
+        py_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "sdk", "python"))
         if py_root not in sys.path:
             sys.path.insert(0, py_root)
         from kerf.glb import Scene3D
@@ -1638,7 +1638,7 @@ class ProxyVfxTest(unittest.TestCase):
         import numpy as np
         from PIL import Image
 
-        py_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "python"))
+        py_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "sdk", "python"))
         if py_root not in sys.path:
             sys.path.insert(0, py_root)
         from kerf import Material, Project, Scene3D, World, estimate_depth_proxy, extract_instance_crop, mold_frame_to_glb

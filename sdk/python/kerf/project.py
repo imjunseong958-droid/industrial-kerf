@@ -219,7 +219,7 @@ def _locate_kerf_bin() -> str:
     if env_bin and Path(env_bin).is_file():
         return env_bin
     # Check workspace target directories before falling back to PATH.
-    here = Path(__file__).resolve().parents[2]
+    here = Path(__file__).resolve().parents[3]
     for rel in (
         "target/release/kerf",
         "target/release/kerf.exe",

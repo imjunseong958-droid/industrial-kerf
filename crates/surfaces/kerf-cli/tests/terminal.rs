@@ -1001,7 +1001,7 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
         ]
     );
 
-    let package = include_str!("../../../../python/kerf/contract.py");
+    let package = include_str!("../../../../sdk/python/kerf/contract.py");
     let says = |line: String| assert!(package.contains(&line), "contract.py lacks `{line}`");
     says(format!("__version__ = \"{}\"", env!("CARGO_PKG_VERSION")));
     says(format!("CLI_CONTRACT = {}", said["cli"]));
@@ -1369,7 +1369,7 @@ fn keyframed_handles_set_from_a_terminal_bend_a_mesh_frame_by_frame() {
 fn direct_export_and_missing_glyph_check_work_without_kerfd() {
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. Legacy `kerf synth` subcommand has been removed (3D assets are authored via `python/kerf`).
+    // 1. Legacy `kerf synth` subcommand has been removed (3D assets are authored via `sdk/python/kerf`).
     let (_, _, synth_ok) = kerf_direct(&["help", "synth"]);
     assert!(!synth_ok, "removed `kerf synth` subcommand must fail");
 
