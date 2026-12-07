@@ -254,10 +254,12 @@ pub(super) struct LookInput {
     /// Differentiable ASC CDL auto-grade solver (`clip`, `targetAt`/`targetMedia`) → `fx color.asccdl` script.
     #[serde(rename = "matchGrade")]
     pub(super) match_grade: Option<MatchGradeInput>,
-    /// Closed-form L5 camera sensor & optical PSF matcher (`clip`, `targetAt`/`targetMedia`) → `blur.gaussian@1`/`blur.unsharp@2`/`noise.addgrain@1` script. See `help: "stability"`.
+    /// L5 optical PSF & grain matcher (`clip`, `targetAt`/`targetMedia`) → `fx` script. See `help: "stability"`.
     #[serde(rename = "matchSensor")]
     pub(super) match_sensor: Option<MatchSensorInput>,
-    /// Physics-grounded temporal stability audit (`true` or `{"maxFrames", "compensateCamera", "regions"}`) over `from`–`to`: Watson TCSF flicker, Lagrangian L2 global/local shimmer, cuts, excursions. See `help: "stability"`.
+    /// Temporal stability audit (`true` or `{"maxFrames"?, "compensateCamera"?, "regions"?}`) over `from`–`to`. See `help: "stability"`.
+    #[serde(default)]
+    #[schemars(schema_with = "true_or_object")]
     pub(super) flicker: Option<Toggle<FlickerWith>>,
     /// Reynolds-Transport 7-DoF rigid or 4D trajectory adjoint fit (`clip` against `matte` or raw-video `box`). See `help: "proxy"`.
     pub(super) fit: Option<AdjointFitInput>,
@@ -470,32 +472,23 @@ pub(crate) struct MatchGradeInput {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(crate) struct MatchSensorInput {
-    /// Clip id to match optical PSF, sharpening, and sensor grain for.
     pub(crate) clip: String,
-    /// Sequence position of `clip` to sample (default: clip midpoint).
     pub(crate) at: Option<String>,
-    /// Sequence position of the reference footage frame to match.
     #[serde(rename = "targetAt")]
     pub(crate) target_at: Option<String>,
-    /// Reference media id whose sensor noise and edge PSF to match.
     #[serde(rename = "targetMedia")]
     pub(crate) target_media: Option<String>,
-    /// Stage the generated optical/grain `fx` script immediately as a proposal.
     #[serde(default)]
     pub(crate) stage: bool,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FlickerWith {
-    /// Maximum frames to analyze over `from`–`to` (`3..=480`, default `120`).
     #[serde(rename = "maxFrames")]
-    #[schemars(range(min = 3, max = 480))]
     pub(crate) max_frames: Option<usize>,
-    /// Compensate rigid camera pans via residual-gated PGL(3) homographies (default `true`).
     #[serde(rename = "compensateCamera")]
     pub(crate) compensate_camera: Option<bool>,
-    /// Include horizontal thirds (`top`/`middle`/`bottom`) breakdown (default `true`).
     pub(crate) regions: Option<bool>,
 }
 
