@@ -3,9 +3,10 @@
 //! keychain, the project launcher, the command registry and the catalog.
 
 use crate::event::{ViewFxDef, ViewParamDef};
+use crate::registry;
 use crate::tasks::{PresetCheck, ProjectInfo};
-use crate::updates::UpdateCheck;
-use crate::{secrets, tasks, updates, SERVE_MCP};
+use crate::{secrets, tasks, Command, SERVE_MCP};
+pub use kerf_cloud::updates::UpdateCheck;
 pub use kerf_runtime::crash::Report as CrashReport;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -39,7 +40,7 @@ pub fn about() -> About {
 /// (`KERF_UPDATE_CHECK=off` asks nothing). It asks the network and may block for up to
 /// 10 s, so call it off the UI thread.
 pub fn update_check() -> Result<UpdateCheck, String> {
-    updates::check()
+    kerf_cloud::updates::check()
 }
 
 // ---- FFmpeg -----------------------------------------------------------------------
@@ -63,7 +64,7 @@ pub fn ffmpeg_bin() -> &'static str {
 pub fn serve_mcp(args: &[String]) -> Option<i32> {
     let directory = served_directory(args)?;
     kerf_engine::process::sidecar::forward_termination_signals();
-    let kerfd = std::env::var_os("KERFD_BIN").map(PathBuf::from);
+    let kerfd = kerf_paths::find_kerfd(None);
     Some(
         match directory.and_then(|directory| kerf_mcp::serve_stdio(&directory, kerfd.as_deref())) {
             Ok(()) => 0,
@@ -159,22 +160,26 @@ pub fn preset_inspect(path: &Path, files: &[PathBuf]) -> Result<PresetCheck, Str
 
 // ---- command registry ----------------------------------------------------------
 
-fn command_context(value: &Value) -> kerf_commands::Context {
+fn command_context(value: &Value) -> registry::Context {
     serde_json::from_value(value.clone()).unwrap_or_default()
 }
 
-/// The command registry (kerf-commands), with shortcuts in the keymap `keymap` names (such
-/// as `premiere`; an unknown one is the default): `{keymap, keymaps, menus, commands}`.
-/// Synchronous and pure, as the other registry functions are, so it can be called before a
-/// bridge exists.
+/// The command registry, with shortcuts in the keymap `keymap` names (such as `premiere`; an
+/// unknown one is the default): `{keymap, keymaps, menus, commands}`. Synchronous and pure, as
+/// the other registry functions are, so it can be called before a bridge exists.
 pub fn commands_catalog(keymap: &str) -> Value {
-    kerf_commands::catalog(keymap)
+    registry::catalog(keymap)
 }
 
 /// `{commandId: reason or null}`: why each command is unavailable in the editor's JSON
 /// `context`, or null when it is available.
 pub fn commands_states(context: &Value) -> Value {
-    kerf_commands::states(&command_context(context))
+    registry::states(&command_context(context))
+}
+
+/// Resolve an engine command directly into a typed [`Command`] without a JSON round-trip.
+pub fn commands_resolve(id: &str, context: &Value, params: &Value) -> Result<Command, String> {
+    registry::run(id, &command_context(context), params)
 }
 
 /// Resolve `{command, params, context}` to `{request}`, the command for
@@ -182,7 +187,7 @@ pub fn commands_states(context: &Value) -> Value {
 pub fn commands_run(invocation: &Value) -> Value {
     let id = invocation["command"].as_str().unwrap_or_default();
     let context = command_context(&invocation["context"]);
-    match kerf_commands::run(id, &context, &invocation["params"]) {
+    match registry::run(id, &context, &invocation["params"]) {
         Ok(request) => json!({"request": request}),
         Err(error) => json!({"error": error}),
     }

@@ -2,7 +2,7 @@
 //! and what its events tell the editor.
 //!
 //! Which agent it is, is [`backend`]'s to say: Kerf's own loop on a model API ([`native`]),
-//! or a program of the person's own run headless beside the bridge (`kerf-backends`' Claude
+//! or a program of the person's own run headless beside the bridge (`kerf-providers`' Claude
 //! Code and Codex). Each answers [`Backend`]. Kerf's own calls the tools of `kerf-mcp` in
 //! this process; a program is handed `kerf-mcp` as its MCP server and reaches Kerf through
 //! that alone.
@@ -18,10 +18,9 @@ use crate::{
     conversations, emit, error, sessions, steps, AgentRequest, AgentSettings, Command, Event,
     Shared,
 };
-use kerf_agent::AgentEvent;
-pub(crate) use kerf_backends::ProviderRef;
-use kerf_backends::{Abort, Backend, Steer, RESTORED_FAILED};
-use kerf_mcp::permissions::{Mode, Permissions};
+use kerf_protocol::permissions::{Mode, Permissions};
+pub(crate) use kerf_providers::ProviderRef;
+use kerf_providers::{Abort, AgentEvent, Backend, BackendError, Steer};
 use kerf_runtime::RuntimeClient;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -43,7 +42,7 @@ fn chosen_permissions(mode: Mode) -> Permissions {
 }
 
 /// Where a tool call is working, for the timeline and picture to follow.
-fn focus_event(name: &str, targets: &kerf_agent::AgentTargetSummary) -> Option<Event> {
+fn focus_event(name: &str, targets: &kerf_providers::AgentTargetSummary) -> Option<Event> {
     (!targets.times.is_empty() || !targets.clips.is_empty()).then(|| Event::AgentFocus {
         tool: name.to_owned(),
         times: targets.times.clone(),
@@ -52,7 +51,7 @@ fn focus_event(name: &str, targets: &kerf_agent::AgentTargetSummary) -> Option<E
 }
 
 /// Whether a finished tool call changed what the timeline shows.
-fn staged_proposal(summary: &kerf_agent::ToolResultSummary) -> bool {
+fn staged_proposal(summary: &kerf_providers::ToolResultSummary) -> bool {
     summary.proposal.is_some() || summary.awaiting_review()
 }
 
@@ -142,17 +141,24 @@ pub(crate) fn agent_worker(
             scripts_asked: Vec::new(),
         };
         let open = || backend::open(&shared, &directory, &binary, &request.settings, &tx);
-        let mut result = (|| {
+        let mut result: Result<(), BackendError> = (|| {
             let (current, opened) = match &conversation {
-                Some(id) => sessions.get(id, &request.settings, open)?,
+                Some(id) => sessions
+                    .get(id, &request.settings, open)
+                    .map_err(BackendError::TurnFailed)?,
                 None => {
                     let fresh = loose
                         .as_ref()
                         .is_none_or(|(settings, _)| settings != &request.settings);
                     if fresh {
-                        loose = Some((request.settings.clone(), open()?));
+                        loose = Some((
+                            request.settings.clone(),
+                            open().map_err(BackendError::TurnFailed)?,
+                        ));
                     }
-                    let (_, agent) = loose.as_mut().ok_or("Agent session unavailable")?;
+                    let (_, agent) = loose.as_mut().ok_or_else(|| {
+                        BackendError::TurnFailed("Agent session unavailable".into())
+                    })?;
                     let opened = if fresh {
                         sessions::Opened::New
                     } else {
@@ -169,24 +175,23 @@ pub(crate) fn agent_worker(
                 &shared,
                 &mut turn_events,
             )
-            .map_err(|err| {
-                if opened == sessions::Opened::Restored && !err.starts_with(RESTORED_FAILED) {
-                    format!("{RESTORED_FAILED}{err}")
-                } else {
-                    err
+            .map_err(|err| match err {
+                BackendError::TurnFailed(msg) if opened == sessions::Opened::Restored => {
+                    BackendError::RestoredSessionLost(msg)
                 }
+                other => other,
             })
         })();
-        // A kept session that no longer goes on (Claude Code forgot it, or its
+        // A kept session that no longer goes on (the backend forgot it, or its
         // transcript would not run): the conversation starts its agent afresh,
         // hearing what was said, once, if nothing of the turn was heard yet.
-        if let (Err(err), Some(id)) = (&result, &conversation)
-            && err.starts_with(RESTORED_FAILED)
+        if let (Err(BackendError::RestoredSessionLost(_)), Some(id)) = (&result, &conversation)
             && !turn_events.heard
         {
             sessions.forget(id);
             result = sessions
                 .get(id, &request.settings, open)
+                .map_err(BackendError::TurnFailed)
                 .and_then(|(current, opened)| {
                     run_turn(
                         current,
@@ -198,15 +203,11 @@ pub(crate) fn agent_worker(
                     )
                 });
         }
-        let result = result.map_err(|err| {
-            err.strip_prefix(RESTORED_FAILED)
-                .map(str::to_owned)
-                .unwrap_or(err)
-        });
+        let result: Result<(), String> = result.map_err(|err| err.to_string());
         let aborted = turn_events.aborted;
         drop(turn_events);
         let failed = result.is_err();
-        let (claude_steers, next_steer) = shared
+        let (live_steers, next_steer) = shared
             .agent
             .finish_turn(aborted, failed || shared.closed.load(Ordering::Relaxed));
         let outcome = match &result {
@@ -232,16 +233,16 @@ pub(crate) fn agent_worker(
             );
         }
         // What the session knows, kept for the next launch.
-        let claude_session = conversation.as_deref().and_then(|id| sessions.kept(id));
+        let provider_session = conversation.as_deref().and_then(|id| sessions.kept(id));
         if let Some((client, mut turn, before)) = kept {
-            for (prompt, at) in claude_steers {
+            for (prompt, at) in live_steers {
                 turn.steered(&prompt, at);
             }
             let proposal = client
                 .get_state()
                 .ok()
                 .and_then(|state| conversations::staged_proposal(&before, &state));
-            if let Err(err) = turn.finish(&store, outcome, proposal, claude_session, &tx) {
+            if let Err(err) = turn.finish(&store, outcome, proposal, provider_session, &tx) {
                 error(&tx, format!("Kerf's reply was not kept: {err}"));
             }
         }
@@ -449,11 +450,11 @@ impl Turns {
             steering.followups.clear();
             return (Vec::new(), None);
         }
-        let mut claude_steers = Vec::new();
+        let mut live_steers = Vec::new();
         if let Some(live) = &live {
             if live.said_by_bridge() {
                 for entry in steering.in_turn.drain(..) {
-                    claude_steers.push((entry.prompt, entry.at));
+                    live_steers.push((entry.prompt, entry.at));
                 }
             } else {
                 let unconsumed = live.drain_unconsumed().len();
@@ -472,10 +473,10 @@ impl Turns {
         }
         if stop_followups {
             steering.followups.clear();
-            return (claude_steers, None);
+            return (live_steers, None);
         }
         let next = combine_followups(&mut steering.followups);
-        (claude_steers, next)
+        (live_steers, next)
     }
 
     /// One more agent is making a version: `abort` stops it.
@@ -582,7 +583,7 @@ struct TurnEvents<'a> {
     shared: &'a Shared,
     conversation: Option<String>,
     turn: Option<&'a mut conversations::Turn>,
-    running: std::collections::HashMap<String, kerf_agent::AgentTargetSummary>,
+    running: std::collections::HashMap<String, kerf_providers::AgentTargetSummary>,
     /// Whether anything of the turn has been heard yet.
     heard: bool,
     /// Whether the turn was stopped by the user.
@@ -816,7 +817,7 @@ fn person_ran(
             id,
             name: "run".to_owned(),
             ok,
-            summary: Box::new(kerf_agent::summarize_tool_result(&answer)),
+            summary: Box::new(kerf_providers::summarize_tool_result(&answer)),
         },
         unit,
     );
@@ -838,7 +839,7 @@ fn run_turn(
     earlier: Option<&str>,
     shared: &Shared,
     events: &mut TurnEvents<'_>,
-) -> Result<(), String> {
+) -> Result<(), BackendError> {
     agent.set_permissions(request.permissions);
     let unit = agent.capabilities().context_unit;
     // `/run <script>` is the person starting a script themself: it runs here, as them, and
@@ -849,8 +850,8 @@ fn run_turn(
         .turn
         .as_ref()
         .map_or(request.text.as_str(), |(prompt, ..)| prompt.as_str());
-    let asked = match kerf_mcp::script::asked_by_person(said) {
-        Some(asked) => person_ran(asked, events, unit)?,
+    let asked = match kerf_tools::script::asked_by_person(said) {
+        Some(asked) => person_ran(asked, events, unit).map_err(BackendError::TurnFailed)?,
         None => request.text.clone(),
     };
     let text = match (opened, earlier) {

@@ -1,4 +1,4 @@
-//! Editor actions come from one registry (`kerf-commands`): each command's
+//! Editor actions come from one registry (`kerf-bridge`): each command's
 //! id, label, menu and shortcuts in the chosen keymap. The window binds the
 //! shortcuts to [`RunCommand`] and carries the command out by its id;
 //! engine commands it does not carry out itself resolve to the bridge

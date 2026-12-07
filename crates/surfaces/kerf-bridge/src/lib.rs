@@ -49,7 +49,7 @@
 //!
 //! These are synchronous, and can be called before a bridge exists:
 //!
-//! - The command registry (kerf-commands), pure: [`commands_catalog`], [`commands_states`],
+//! - The command registry (`registry`), pure: [`commands_catalog`], [`commands_states`],
 //!   [`commands_run`].
 //! - The catalog: [`fx_catalog_all`], [`clip_properties`].
 //! - [`about`]; [`update_check`], which asks the network: call it off the UI thread.
@@ -114,6 +114,7 @@ mod previews;
 mod qc;
 mod queue;
 mod recipes;
+mod registry;
 mod runtime;
 mod secrets;
 mod serve;
@@ -126,7 +127,6 @@ mod tasks;
 mod tests_support;
 mod tools;
 mod tracks;
-mod updates;
 mod viewer;
 pub use viewer::parse_viewer_pass;
 pub use viewer::three_d::{
@@ -139,13 +139,13 @@ mod workers;
 pub use command::{AgentSettings, ChatProvider, Command, CommandName, UnnamedCommand};
 pub use conversations::Request as ConversationsRequest;
 pub use event::{Event, Snapshot};
-pub use kerf_agent::{Focus, FocusScope, OpenAiApiMode};
-pub use kerf_backends::server::SERVE_MCP;
 pub use kerf_collab::git::Tools as GitTools;
 pub use kerf_collab::scaffold::Created as CreatedProject;
 pub use kerf_collab::scaffold::GitHubRepository;
-pub use kerf_mcp::permissions::Mode;
 pub use kerf_playback::drawing_settled;
+pub use kerf_protocol::permissions::Mode;
+pub use kerf_providers::server::SERVE_MCP;
+pub use kerf_providers::{Focus, FocusScope, OpenAiApiMode};
 pub use kerf_runtime::{
     EditKey, EditOp, EditParam, GeneratorSpec, MaskOutline, RateSpec, SpeedKeySpec, TrimSide,
 };
@@ -156,14 +156,13 @@ pub use queue::ExportRequest;
 pub use recipes::Edit as RecipeEdit;
 pub use serve::{hello, serve, serve_stdio, Ended};
 pub use standalone::{
-    about, clip_properties, commands_catalog, commands_run, commands_states, crash_install,
-    crash_reports, ffmpeg_bin, forward_termination_signals, fx_catalog_all, keychain_off,
-    preset_inspect, project_inspect, secret, serve_mcp, update_check, About, CrashReport,
-    CrashReports, REPOSITORY,
+    about, clip_properties, commands_catalog, commands_resolve, commands_run, commands_states,
+    crash_install, crash_reports, ffmpeg_bin, forward_termination_signals, fx_catalog_all,
+    keychain_off, preset_inspect, project_inspect, secret, serve_mcp, update_check, About,
+    CrashReport, CrashReports, UpdateCheck, REPOSITORY,
 };
 pub use tasks::{CheckedFile, PresetCheck, ProjectInfo, Task, TaskDone, TaskStatus};
 pub use tracks::{Follow as ShotFollow, Of as ShotOf};
-pub use updates::UpdateCheck;
 pub use wake::Wake;
 pub use workers::Workers;
 
@@ -736,7 +735,7 @@ impl Bridge {
                 }
                 let turn = Some((text.clone(), conversation, at));
                 let text = match &focus {
-                    Some(focus) => kerf_agent::focused_request(&text, focus),
+                    Some(focus) => kerf_providers::focused_request(&text, focus),
                     None => text,
                 };
                 let sent = room(self.prompts.try_send(AgentRequest {
@@ -756,7 +755,7 @@ impl Bridge {
                     return Err(Refused::Invalid);
                 }
                 let focused = match &focus {
-                    Some(focus) => kerf_agent::focused_request(&text, focus),
+                    Some(focus) => kerf_providers::focused_request(&text, focus),
                     None => text.clone(),
                 };
                 match self.shared.agent.steer(text, focused, at, &self.events_tx) {
@@ -919,7 +918,7 @@ mod tests {
 
     use serde_json::json;
 
-    /// The registry (kerf-commands) and the bridge agree: each request the registry sends for
+    /// The command registry and the bridge agree: each request the registry sends for
     /// an engine command reads as a bridge command, as `bridge.h` documented it once.
     #[test]
     fn every_engine_request_is_a_bridge_command() {

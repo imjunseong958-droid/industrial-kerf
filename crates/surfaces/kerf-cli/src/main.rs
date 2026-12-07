@@ -26,10 +26,11 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use editor::{editor_project, run_gui};
 use files::{export_format, run_export, run_preset};
-use kerf_agent::{AgentSession, AgentSessionOptions};
 use kerf_collab::scaffold::{GitHubRepository, NewProject, Template};
-use kerf_mcp::{docs::add_agents_pointer, inbound, load_project_skills, KerfMcpRouter};
+use kerf_mcp::inbound;
+use kerf_providers::{AgentSession, AgentSessionOptions};
 use kerf_runtime::{ProjectionStatus, RuntimeClient};
+use kerf_tools::{docs::add_agents_pointer, load_project_skills, KerfMcpRouter};
 use llm::resolve_llm;
 use making::{run_carry, run_make, run_shots, run_takes};
 use media::import_media;
@@ -111,7 +112,7 @@ fn contract() -> serde_json::Value {
         "kerf": env!("CARGO_PKG_VERSION"),
         "cli": CLI_CONTRACT,
         "ipc": kerf_protocol::RequestEnvelope::PROTOCOL_VERSION,
-        "mcp": kerf_mcp::docs::MCP_PROTOCOL_VERSION,
+        "mcp": kerf_tools::docs::MCP_PROTOCOL_VERSION,
         "schemas": [
             world_sheet::ANCHOR_SCHEMA,
             world_sheet::OBJECT_SCHEMA,
@@ -777,9 +778,9 @@ fn run() -> Result<()> {
         eprintln!("{line}")
     })
     .map_err(|error| anyhow!(error))?;
-    kerf_agent::web::add_web_tools(
+    kerf_providers::web::add_web_tools(
         &mut tools,
-        kerf_agent::web::WebOptions {
+        kerf_providers::web::WebOptions {
             provider: llm.provider,
             api_mode: llm.api_mode,
             api_key: llm.api_key.clone(),
@@ -863,10 +864,7 @@ fn confirmed(question: &str) -> bool {
 
 /// A connection to the project's kerfd, started if it is not running.
 fn runtime_for(directory: &Path, kerfd: Option<&Path>) -> Result<RuntimeClient> {
-    let kerfd = kerfd
-        .map(Path::to_path_buf)
-        .or_else(discover_kerfd)
-        .unwrap_or_else(|| PathBuf::from(binary_name("kerfd")));
+    let kerfd = kerf_paths::find_kerfd_or_default(kerfd);
     Ok(RuntimeClient::connect_or_spawn(directory, Some(&kerfd))
         .map_err(runtime_error)?
         .with_request_timeout(Duration::from_secs(60)))
@@ -886,7 +884,7 @@ pub(crate) fn in_step(state: &kerf_runtime::StateSnapshot) -> Result<()> {
 }
 
 fn open_router(directory: &Path, kerfd: Option<&Path>) -> Result<KerfMcpRouter> {
-    let kerfd = kerfd.map(Path::to_path_buf).or_else(discover_kerfd);
+    let kerfd = kerf_paths::find_kerfd(kerfd);
     KerfMcpRouter::new(directory, kerfd.as_deref()).map_err(|error| anyhow!(error))
 }
 
@@ -897,27 +895,8 @@ fn checkout() -> Option<&'static Path> {
     Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3)
 }
 
-fn discover_kerfd() -> Option<PathBuf> {
-    if let Some(path) = env::var_os("KERFD_BIN") {
-        return Some(path.into());
-    }
-    let current = env::current_exe().ok();
-    let root = checkout()?;
-    let mut candidates = Vec::new();
-    if let Some(parent) = current.as_deref().and_then(Path::parent) {
-        candidates.push(parent.join(binary_name("kerfd")));
-    }
-    candidates.push(root.join("target/debug").join(binary_name("kerfd")));
-    candidates.push(root.join("target/release").join(binary_name("kerfd")));
-    candidates.into_iter().find(|path| path.is_file())
-}
-
 fn binary_name(name: &str) -> String {
-    if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.to_owned()
-    }
+    kerf_paths::binary_name(name)
 }
 
 fn print_snapshot(runtime: &RuntimeClient, label: &str) {

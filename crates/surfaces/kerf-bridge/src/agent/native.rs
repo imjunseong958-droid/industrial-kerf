@@ -2,22 +2,21 @@
 //! tools it has (Kerf's, the person's MCP servers' and `suggest`), and what it is told of
 //! the editor.
 
+use super::chosen_permissions;
 use crate::event::{AgentUpdate, NextStep};
 use crate::wake::Outbox;
 use crate::{cloud_session, emit, media, secrets, AgentSettings, ChatProvider, Event, Shared};
-use kerf_agent::{
-    AgentSession, AgentSessionOptions, AgentTool, OpenAiApiMode, ProviderName, ReasoningEffort,
-};
 use kerf_mcp::inbound;
-use kerf_mcp::KerfMcpRouter;
+use kerf_protocol::permissions::Mode;
+use kerf_providers::config::{resolve_llm, LlmOverrides};
+use kerf_providers::{
+    Abort, AgentEvent, AgentSession, AgentSessionOptions, AgentTool, Backend, BackendError,
+    Capabilities, ProviderName, ProviderRef, Steer,
+};
+use kerf_tools::KerfMcpRouter;
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
-
-use super::chosen_permissions;
-use kerf_agent::AgentEvent;
-use kerf_backends::{Abort, Backend, Capabilities, ProviderRef, Steer};
-use kerf_mcp::permissions::Mode;
 
 pub(super) fn native_agent(
     shared: &Arc<Shared>,
@@ -35,54 +34,39 @@ pub(super) fn native_agent(
     } else {
         None
     };
-    let provider = if cloud.is_some() {
-        ProviderName::Anthropic
-    } else if let Some(provider) = settings.provider.and_then(ChatProvider::api) {
-        provider
-    } else {
-        match std::env::var("KERF_PROVIDER").ok().as_deref() {
-            Some(name) => {
-                ProviderName::parse(name).ok_or("KERF_PROVIDER must be openai or anthropic")?
-            }
-            None if settings
-                .api_key
-                .as_deref()
-                .is_some_and(|key| !key.trim().is_empty()) =>
-            {
-                // A key entered in the UI without an explicit provider defaults to
-                // OpenAI, matching the existing environment fallback.
-                ProviderName::Openai
-            }
-            None if std::env::var_os("OPENAI_API_KEY").is_some() => ProviderName::Openai,
-            _ => ProviderName::Anthropic,
-        }
-    };
-    let key_name = if provider == ProviderName::Openai {
-        "OPENAI_API_KEY"
-    } else {
-        "ANTHROPIC_API_KEY"
-    };
-    let api_key = cloud
-        .as_ref()
-        .map(|(_, token)| token.clone())
-        .or_else(|| settings.api_key.clone())
-        .filter(|key| !key.trim().is_empty())
-        .or_else(|| std::env::var(key_name).ok())
-        .filter(|key| !key.trim().is_empty())
-        .ok_or_else(|| format!("Add an API key in Settings ▸ Chat or set {key_name}"))?;
-    let api_mode = match settings.api_mode {
-        Some(mode) => mode,
-        None => match std::env::var("OPENAI_API_MODE") {
-            Ok(name) => {
-                OpenAiApiMode::parse(&name).ok_or("OPENAI_API_MODE must be chat or responses")?
-            }
-            Err(_) => OpenAiApiMode::Chat,
+    let hosted = cloud.is_some();
+    let cfg = resolve_llm(&LlmOverrides {
+        provider: if hosted {
+            Some(ProviderName::Anthropic.name().to_owned())
+        } else {
+            settings
+                .provider
+                .and_then(ChatProvider::api)
+                .map(|p| p.name().to_owned())
         },
-    };
-    let reasoning_effort = std::env::var("OPENAI_REASONING_EFFORT")
-        .ok()
-        .map(|value| ReasoningEffort::parse(&value).ok_or("Invalid OPENAI_REASONING_EFFORT"))
-        .transpose()?;
+        api_mode: settings.api_mode.map(|mode| mode.name().to_owned()),
+        reasoning_effort: None,
+        api_key: cloud
+            .as_ref()
+            .map(|(_, token)| token.clone())
+            .or_else(|| settings.api_key.clone()),
+        base_url: cloud
+            .as_ref()
+            .map(|(url, _)| url.clone())
+            .or_else(|| settings.base_url.clone()),
+        model: settings.model.clone(),
+        read_user_config: false,
+        explicit_key_defaults_to_openai: true,
+    })?;
+    let key_name = cfg.key_env();
+    let api_key = cfg
+        .api_key
+        .ok_or_else(|| format!("Add an API key in Settings ▸ Chat or set {key_name}"))?;
+    let provider = cfg.provider;
+    let api_mode = cfg.api_mode;
+    let reasoning_effort = cfg.reasoning_effort;
+    let model = cfg.model;
+    let base_url = cfg.base_url;
     // The editor's own lease covers it too, but an agent session holds
     // kerfd for as long as it lives wherever it runs.
     let router = KerfMcpRouter::new(directory, Some(binary))?.held();
@@ -154,28 +138,10 @@ pub(super) fn native_agent(
             },
         ),
     );
-    let model = settings
-        .model
-        .clone()
-        .filter(|model| !model.trim().is_empty())
-        .or_else(|| std::env::var("KERF_MODEL").ok());
-    let hosted = cloud.is_some();
-    let base_url = cloud
-        .map(|(url, _)| url)
-        .or_else(|| settings.base_url.clone())
-        .filter(|url| !url.trim().is_empty())
-        .or_else(|| {
-            std::env::var(if provider == ProviderName::Openai {
-                "OPENAI_BASE_URL"
-            } else {
-                "ANTHROPIC_BASE_URL"
-            })
-            .ok()
-        });
     // The web, as Claude Code and Codex have it in the chat.
-    kerf_agent::web::add_web_tools(
+    kerf_providers::web::add_web_tools(
         &mut tools,
-        kerf_agent::web::WebOptions {
+        kerf_providers::web::WebOptions {
             provider,
             api_mode,
             api_key: Some(api_key.clone()),
@@ -260,11 +226,11 @@ impl Backend for Native {
         &mut self,
         text: &str,
         emit: &mut dyn FnMut(AgentEvent),
-    ) -> Result<(), String> {
+    ) -> Result<(), BackendError> {
         self.0
             .run_with_events(text, emit)
             .map(|_| ())
-            .map_err(|error| error.to_string())
+            .map_err(|error| BackendError::TurnFailed(error.to_string()))
     }
 
     fn restore(&mut self, _kept: Option<&ProviderRef>, transcript: Option<&Path>) -> bool {

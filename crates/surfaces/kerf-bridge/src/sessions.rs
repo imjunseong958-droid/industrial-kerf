@@ -121,7 +121,7 @@ impl Sessions {
         let kept = self
             .store
             .load(conversation)
-            .and_then(|kept| kept.claude_session)
+            .and_then(|kept| kept.provider_session)
             .filter(|id| !self.forgotten.contains(id))
             .and_then(|id| ProviderRef::read(&id));
         let transcript = self.transcript(conversation);
@@ -139,7 +139,7 @@ impl Sessions {
         if let Some(id) = self
             .store
             .load(conversation)
-            .and_then(|kept| kept.claude_session)
+            .and_then(|kept| kept.provider_session)
             && !self.forgotten.contains(&id)
         {
             self.forgotten.push(id);

@@ -1334,7 +1334,7 @@ pub(crate) fn run_edit(
             })
         } else {
             let author =
-                kerf_mcp::client_author(Some(args.author.as_deref().unwrap_or("kerf-cli")));
+                kerf_tools::client_author(Some(args.author.as_deref().unwrap_or("kerf-cli")));
             let staged = runtime
                 .stage_script_proposal_by(
                     &crate::operation_key("cli-edit"),
@@ -1352,7 +1352,7 @@ pub(crate) fn run_edit(
             json!({
                 "ok": true,
                 "mode": "proposal",
-                "status": kerf_agent::status::AWAITING_REVIEW,
+                "status": kerf_providers::status::AWAITING_REVIEW,
                 "path": path,
                 "dry_run": false,
                 "proposalId": entry.proposal_id,
@@ -1718,7 +1718,7 @@ pub(crate) fn run_python(
     if !args.script.is_file() {
         bail!("python script not found: {}", args.script.display());
     }
-    let mut cmd = kerf_mcp::script::python_command(
+    let mut cmd = kerf_tools::script::python_command(
         &args.script,
         &args.args,
         args.python.as_deref(),

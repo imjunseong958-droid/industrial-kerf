@@ -2,9 +2,9 @@
 //! "Read main.rs" and then "Edited main.rs": said as it starts, and said
 //! again, in its place, once it ends.
 
-use kerf_agent::{status, AgentTargetSummary, ToolResultSummary};
+use kerf_providers::{status, AgentTargetSummary, ToolResultSummary};
 
-use kerf_backends::server::CLAUDE_PREFIX as MCP_PREFIX;
+use kerf_providers::server::CLAUDE_PREFIX as MCP_PREFIX;
 /// The most targets a line names before it says how many more.
 const NAMED: usize = 3;
 /// The longest reason a failed line gives, in characters.

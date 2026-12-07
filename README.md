@@ -87,7 +87,7 @@ drawing honors, with HDR and log tone mapped for an SDR picture. The effect
 catalog's tables are generated; after changing the effects, run
 `UPDATE_CATALOG=1 cargo test -p kerf-fx`.
 
-Every editor action is declared once, in `kerf-commands`, with its shortcuts in
+Every editor action is declared once, in `kerf-bridge::registry`, with its shortcuts in
 the Kerf, Premiere Pro, and Final Cut Pro keymaps and the reason it may be
 unavailable, so the menus, the shortcuts, and the toolbar cannot disagree.
 

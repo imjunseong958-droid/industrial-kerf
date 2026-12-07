@@ -3,8 +3,8 @@
 //! Each variant says what it does, what answers it, and when it is refused.
 
 use crate::{conversations, media, paperwork, previews, queue, recipes, tracks};
-use kerf_agent::{OpenAiApiMode, ProviderName};
 use kerf_mcp::permissions::Mode;
+use kerf_providers::{OpenAiApiMode, ProviderName};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -148,14 +148,14 @@ pub enum Command {
         pass: String,
     },
     /// O(1) pixel picking in the stage viewport at normalized coordinates `(x, y)` (`0..1`) and
-    /// playhead `at` seconds via Kerf's hard-edged `Pass::Ids` pass: answers [`Event::PickedClip`].
+    /// playhead `at` seconds via Kerf's hard-edged `Pass::Ids` pass: answers [`crate::Event::PickedClip`].
     PickClip {
         x: f64,
         y: f64,
         at: f64,
     },
     /// Where the joints a skinned `gen=mesh` clip's `handles` move are at `at` seconds, as its
-    /// `animation` and its `handles` have them then: answers [`Event::MeshHandles`], with
+    /// `animation` and its `handles` have them then: answers [`crate::Event::MeshHandles`], with
     /// `clip`, `at`, and `revision` as they are here, so that what asked can tell which of its
     /// questions is answered. `revision` is the document's as the asker has it.
     MeshHandles {
@@ -219,7 +219,11 @@ pub enum Command {
     Import {
         path: String,
         /// Add it to the project's media without cutting it into the program.
-        #[serde(default, rename = "mediaOnly")]
+        #[serde(
+            default,
+            rename = "mediaOnly",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
         media_only: bool,
     },
     /// Typed edits on the model, applied atomically on `revision`: the `state`, or an
@@ -269,7 +273,7 @@ pub enum Command {
         text: String,
         /// The clip, range, or playhead the request is about, in sequence frames.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        focus: Option<kerf_agent::Focus>,
+        focus: Option<kerf_providers::Focus>,
         /// The conversation the turn goes on in; none starts a new one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conversation: Option<String>,
@@ -292,7 +296,7 @@ pub enum Command {
         text: String,
         /// The clip, range, or playhead the follow-up is about, in sequence frames.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        focus: Option<kerf_agent::Focus>,
+        focus: Option<kerf_providers::Focus>,
         /// Where the playhead was when it was sent, in seconds.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<f64>,

@@ -42,11 +42,15 @@ pub(crate) struct Conversation {
     pub archived: bool,
     #[serde(default)]
     pub items: Vec<Item>,
-    /// Claude Code's own session for this conversation, which a later turn
+    /// An external provider's own session/thread id for this conversation, which a later turn
     /// resumes; Kerf's own agent keeps its transcript beside it instead
     /// (`sessions.rs`). Never sent to the editor.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claude_session: Option<String>,
+    #[serde(
+        default,
+        alias = "claudeSession",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider_session: Option<String>,
 }
 
 /// One line of a conversation: the person's request (`you`) or Kerf's answer
@@ -269,7 +273,7 @@ impl Store {
             updated: now,
             archived: false,
             items: Vec::new(),
-            claude_session: None,
+            provider_session: None,
         }
     }
 
@@ -641,7 +645,7 @@ impl Turn {
         store: &Store,
         outcome: Outcome,
         proposal: Option<String>,
-        claude_session: Option<String>,
+        provider_session: Option<String>,
         tx: &Outbox,
     ) -> Result<(), String> {
         let (text, failed) = match outcome {
@@ -696,8 +700,8 @@ impl Turn {
             asks: std::mem::take(&mut self.asks),
             ..Item::default()
         });
-        if claude_session.is_some() {
-            self.conversation.claude_session = claude_session;
+        if provider_session.is_some() {
+            self.conversation.provider_session = provider_session;
         }
         self.conversation.updated = now;
         store.save(&self.conversation)?;
@@ -731,4 +735,25 @@ pub(crate) fn staged_proposal(
         .filter(|entry| entry.is_pending())
         .find(|entry| !before.contains(&entry.proposal_id))
         .map(|entry| entry.proposal_id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_provider_session_field_deserializes_into_provider_session() {
+        let legacy = serde_json::json!({
+            "id": "conv-1",
+            "title": "Test",
+            "created": "2026-01-01T00:00:00Z",
+            "updated": "2026-01-01T00:00:00Z",
+            "claudeSession": "codex:thread-123"
+        });
+        let parsed: Conversation = serde_json::from_value(legacy).expect("legacy conversation");
+        assert_eq!(parsed.provider_session.as_deref(), Some("codex:thread-123"));
+        let serialized = serde_json::to_value(&parsed).expect("serialize");
+        assert_eq!(serialized["providerSession"], "codex:thread-123");
+        assert!(serialized.get("claudeSession").is_none());
+    }
 }

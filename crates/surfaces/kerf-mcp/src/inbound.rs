@@ -5,8 +5,8 @@
 //! servers, keeps their tool catalog behind `mcp_search`, and routes
 //! `mcp_call` without exposing every external schema to the model at once.
 
-use kerf_agent::{AgentTool, ToolMap};
-use kerf_engine::process::sidecar::{Sidecar, GRACE};
+use kerf_providers::{AgentTool, ToolMap};
+use kerf_sidecar::{Sidecar, GRACE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;

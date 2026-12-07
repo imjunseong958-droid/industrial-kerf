@@ -260,7 +260,7 @@ impl Keymap {
         }
     }
 
-    /// The name kerf-commands' catalog takes.
+    /// The name the command registry catalog takes.
     pub fn wire(self) -> &'static str {
         match self {
             Keymap::Kerf => "kerf",

@@ -3,10 +3,10 @@
 
 use crate::llm::{resolve_llm, LlmConfig};
 use crate::media::import_media;
-use crate::{binary_name, checkout, discover_kerfd, Args};
+use crate::{binary_name, checkout, Args};
 use anyhow::{anyhow, bail, Context, Result};
-use kerf_agent::ProviderName;
 use kerf_collab::git;
+use kerf_providers::ProviderName;
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -18,7 +18,11 @@ pub(crate) fn editor_project(args: &Args, requested: Option<PathBuf>) -> Option<
 }
 
 pub(crate) fn run_gui(args: &Args, directory: Option<&Path>) -> Result<()> {
-    let agent = gui_agent_env(&resolve_llm(args)?);
+    let keep_editor_provider = args.provider.is_none()
+        && env::var("KERF_PROVIDER")
+            .ok()
+            .is_some_and(|value| kerf_providers::config::is_editor_only_provider(&value));
+    let agent = gui_agent_env(&resolve_llm(args)?, keep_editor_provider);
 
     if let (Some(media), Some(directory)) = (args.media.as_deref(), directory) {
         let path = import_media(directory, args.kerfd.as_deref(), media)?;
@@ -26,11 +30,7 @@ pub(crate) fn run_gui(args: &Args, directory: Option<&Path>) -> Result<()> {
     }
 
     let editor = discover_editor()?;
-    let kerfd = args
-        .kerfd
-        .clone()
-        .or_else(discover_kerfd)
-        .unwrap_or_else(|| PathBuf::from(binary_name("kerfd")));
+    let kerfd = kerf_paths::find_kerfd_or_default(args.kerfd.as_deref());
     #[expect(
         clippy::disallowed_methods,
         reason = "the editor is the program the person asked to run: it stays in the terminal's group, ends with its Ctrl-C, and runs its own sidecars"
@@ -68,8 +68,11 @@ fn editor_command(editor: &Path, project: Option<&Path>, kerfd: &Path) -> std::p
 
 /// What the editor's own agent reads from its environment, as `llm` has it:
 /// the editor is started with these set.
-fn gui_agent_env(llm: &LlmConfig) -> Vec<(&'static str, String)> {
-    let mut env = vec![("KERF_PROVIDER", llm.provider.name().to_owned())];
+fn gui_agent_env(llm: &LlmConfig, keep_editor_provider: bool) -> Vec<(&'static str, String)> {
+    let mut env = Vec::new();
+    if !keep_editor_provider {
+        env.push(("KERF_PROVIDER", llm.provider.name().to_owned()));
+    }
     if let Some(api_key) = llm.api_key.as_deref() {
         let key_name = match llm.provider {
             ProviderName::Anthropic => "ANTHROPIC_API_KEY",
@@ -81,7 +84,11 @@ fn gui_agent_env(llm: &LlmConfig) -> Vec<(&'static str, String)> {
         env.push(("KERF_MODEL", model.to_owned()));
     }
     if let Some(base_url) = llm.base_url.as_deref() {
-        env.push(("OPENAI_BASE_URL", base_url.to_owned()));
+        let base_var = match llm.provider {
+            ProviderName::Anthropic => "ANTHROPIC_BASE_URL",
+            ProviderName::Openai => "OPENAI_BASE_URL",
+        };
+        env.push((base_var, base_url.to_owned()));
     }
     env.push(("OPENAI_API_MODE", llm.api_mode.name().to_owned()));
     if let Some(reasoning_effort) = llm.reasoning_effort {

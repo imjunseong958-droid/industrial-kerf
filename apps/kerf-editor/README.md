@@ -79,7 +79,7 @@ beside itself, in the installed app on macOS, or in `target/debug` and `target/r
   `--graph-node <id>` chosen in it.
 - `--serve-mcp --dir <project>` opens no window: it serves Kerf's tools over MCP on stdin
   and stdout, as `kerf-mcp` does. Claude Code and Codex, as the editor's chat providers, are
-  given the editor to run this way where no `kerf-mcp` is found (`kerf-backends`'
+  given the editor to run this way where no `kerf-mcp` is found (`kerf-providers`'
   `server.rs`).
 
 Off macOS, an editor started for `kerf://` links alone hands them to the editor already

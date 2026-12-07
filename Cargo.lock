@@ -1943,6 +1943,7 @@ dependencies = [
  "image",
  "kerf-bridge",
  "kerf-generate",
+ "kerf-paths",
  "kerf-sidecar",
  "log",
  "serde_json",
@@ -3701,43 +3702,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "kerf-agent"
-version = "0.1.7"
-dependencies = [
- "base64 0.23.1",
- "encoding_rs",
- "kerf-skills",
- "proptest",
- "serde",
- "serde_json",
- "ureq",
-]
-
-[[package]]
-name = "kerf-backends"
-version = "0.1.7"
-dependencies = [
- "kerf-agent",
- "kerf-paths",
- "kerf-protocol",
- "kerf-sidecar",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "kerf-bridge"
 version = "0.1.7"
 dependencies = [
  "async-channel 2.5.0",
  "base64 0.23.1",
  "hex",
- "kerf-agent",
- "kerf-backends",
  "kerf-cloud",
  "kerf-collab",
  "kerf-color",
- "kerf-commands",
  "kerf-compose",
  "kerf-core",
  "kerf-engine",
@@ -3747,9 +3720,13 @@ dependencies = [
  "kerf-model",
  "kerf-paths",
  "kerf-playback",
+ "kerf-protocol",
+ "kerf-providers",
+ "kerf-qc",
  "kerf-runtime",
  "kerf-secrets",
  "kerf-shots",
+ "kerf-tools",
  "log",
  "proptest",
  "serde",
@@ -3757,7 +3734,6 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
- "ureq",
  "windows-sys 0.61.2",
 ]
 
@@ -3767,7 +3743,6 @@ version = "0.1.7"
 dependencies = [
  "anyhow",
  "clap",
- "kerf-agent",
  "kerf-collab",
  "kerf-engine",
  "kerf-generate",
@@ -3777,8 +3752,10 @@ dependencies = [
  "kerf-model",
  "kerf-paths",
  "kerf-protocol",
+ "kerf-providers",
  "kerf-runtime",
  "kerf-skills",
+ "kerf-tools",
  "mimalloc",
  "png 0.18.1",
  "serde_json",
@@ -3815,16 +3792,6 @@ name = "kerf-color"
 version = "0.1.7"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "kerf-commands"
-version = "0.1.7"
-dependencies = [
- "kerf-cloud",
- "kerf-protocol",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -4073,29 +4040,25 @@ version = "0.1.7"
 dependencies = [
  "base64 0.23.1",
  "hex",
- "kerf-agent",
- "kerf-color",
  "kerf-compose",
  "kerf-engine",
  "kerf-generate",
  "kerf-geom",
- "kerf-interchange",
- "kerf-kernel",
  "kerf-lang",
  "kerf-model",
  "kerf-paths",
  "kerf-protocol",
+ "kerf-providers",
+ "kerf-qc",
  "kerf-runtime",
- "kerf-scopes",
  "kerf-shots",
- "kerf-sim",
+ "kerf-sidecar",
  "kerf-skills",
  "kerf-text",
+ "kerf-tools",
  "kerf-track",
  "libc",
- "log",
  "mimalloc",
- "schemars",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4150,6 +4113,39 @@ version = "0.1.7"
 dependencies = [
  "kerf-model",
  "kerf-paths",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "kerf-providers"
+version = "0.1.7"
+dependencies = [
+ "base64 0.23.1",
+ "encoding_rs",
+ "kerf-paths",
+ "kerf-protocol",
+ "kerf-sidecar",
+ "kerf-skills",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "ureq",
+]
+
+[[package]]
+name = "kerf-qc"
+version = "0.1.7"
+dependencies = [
+ "kerf-compose",
+ "kerf-engine",
+ "kerf-lang",
+ "kerf-model",
+ "kerf-runtime",
+ "kerf-text",
+ "log",
  "serde",
  "serde_json",
  "tempfile",
@@ -4262,6 +4258,40 @@ dependencies = [
  "unicode-bidi",
  "unicode-linebreak",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "kerf-tools"
+version = "0.1.7"
+dependencies = [
+ "base64 0.23.1",
+ "hex",
+ "kerf-color",
+ "kerf-compose",
+ "kerf-engine",
+ "kerf-generate",
+ "kerf-geom",
+ "kerf-interchange",
+ "kerf-kernel",
+ "kerf-lang",
+ "kerf-model",
+ "kerf-paths",
+ "kerf-protocol",
+ "kerf-providers",
+ "kerf-qc",
+ "kerf-runtime",
+ "kerf-scopes",
+ "kerf-shots",
+ "kerf-sim",
+ "kerf-skills",
+ "kerf-text",
+ "kerf-track",
+ "log",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]

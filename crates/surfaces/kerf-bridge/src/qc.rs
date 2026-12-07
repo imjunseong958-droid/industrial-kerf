@@ -1,5 +1,5 @@
 //! `check {sequence?}`: Kerf's full QC pass over the project
-//! (`kerf_mcp::check_full_with`: the document checks, plus the programme
+//! (`kerf_qc::check_full_with`: the document checks, plus the programme
 //! measured for R128 loudness and picture levels), reported to the
 //! editor's Preflight as rows and findings.
 
@@ -8,7 +8,7 @@ use crate::wake::Outbox;
 use crate::CommandName;
 use crate::{emit, Shared};
 use kerf_engine::{CancellationToken, EngineError};
-use kerf_mcp::{CheckReport, QcLimits, FULL_ROWS};
+use kerf_qc::{CheckReport, QcLimits, FULL_ROWS};
 use kerf_runtime::{RuntimeClient, RuntimeError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -128,7 +128,7 @@ fn measure(
     // Progress goes out in whole percents, so a long check sends at most
     // a hundred of them.
     let mut sent = 0;
-    let report = kerf_mcp::check_full_with(
+    let report = kerf_qc::check_full_with(
         project,
         sequence,
         &shared.directory,

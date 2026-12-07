@@ -1,13 +1,13 @@
 //! `kerf new` and `kerf sync`: a project folder made, and its edits shared through Git.
 
-use crate::{binary_name, discover_kerfd, operation_key, runtime_error, NewArgs};
+use crate::{operation_key, runtime_error, NewArgs};
 use anyhow::{bail, Context, Result};
 use kerf_collab::git::{self, Pushed};
 use kerf_collab::scaffold::{self, Created};
 use kerf_model::Catalog;
 use kerf_runtime::{ErrorCode, RuntimeClient};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 pub(crate) fn run_new(new: &NewArgs) -> Result<()> {
@@ -54,10 +54,7 @@ pub(crate) fn run_sync(
     // commit is quick.
     git::stage(directory).context("stage")?;
     let fetched = git::fetch(directory).context("fetch")?;
-    let kerfd = kerfd
-        .map(Path::to_path_buf)
-        .or_else(discover_kerfd)
-        .unwrap_or_else(|| PathBuf::from(binary_name("kerfd")));
+    let kerfd = kerf_paths::find_kerfd_or_default(kerfd);
     // A merge runs inside kerfd; give it longer than an edit.
     let runtime = RuntimeClient::connect_or_spawn(directory, Some(&kerfd))
         .map_err(runtime_error)?

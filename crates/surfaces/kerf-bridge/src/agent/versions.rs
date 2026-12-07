@@ -5,7 +5,7 @@ use super::{backend, staged_proposal};
 use crate::event::{AgentVersion, VersionState};
 use crate::wake::Outbox;
 use crate::{conversations, emit, error, AgentRequest, Command, Event, Shared};
-use kerf_agent::AgentEvent;
+use kerf_providers::AgentEvent;
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::thread;
@@ -188,7 +188,7 @@ fn run_version(
                 );
             }
         }
-        run_result?;
+        run_result.map_err(|err| err.to_string())?;
         Ok::<_, String>(())
     })();
     let outcome = match &result {
