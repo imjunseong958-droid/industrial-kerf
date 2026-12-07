@@ -15,14 +15,14 @@ Use this workflow when an edit needs 3D consistency that 2D compositing or direc
 - Built-in `gen=mesh@1` proxies: `kind=room`, `car`, `human` (`animation="walk"|"run"`, `parts="arms=... legs=..."`), `box`/`ball`/`cylinder`, or any `.glb`. Manual lift: `look` (`proxy: {"lift": {"clip": "<id>", "points": [...], "groundY": 0.55}}`).
 - **Procedural 3D `.glb` & 4D world reconstruction (`sdk/python/kerf`)**: author custom procedural PBR `.glb` assets (`Scene3D`, `Material`) or topology-agnostic footage-reconstructed 4D worlds with harmonic cages & SH lighting (`World.from_video` / `World.from_frames` → `kerf world build`) via the `run` tool (`run(script=...)`; `kerf run script.py` in a terminal) and stage non-destructively with `stage_proposal()` (`look(help="python")`).
 
-## 2. Verify and numerically fit before editing
+## 2. Verify and numerically fit before editing (layered gates)
 
-Place roughly, then solve mechanically:
+Accept each layer before advancing to the next (whole-frame overlap hides local errors):
 
-- Grounding: `look` with `stands` and run its `script`.
-- **4D adjoint fit**: call `look` with `fit: {"clip": "<id>", "box": [x0,y0,x1,y1], "from": "0f", "to": "24f", "keyframes": 5}` (or `"matte": "<matte>"`) for 7-DoF Euler-Lagrange trajectory fitting (`box`/`ball`/`cylinder`/`car`/`human`/`.glb`). Camera rests at `z=-1.3737` (`RESTING_FOV=40°`) looking `+Z` (`z=0` is the frame plane).
+- **L0/L1 Camera & grounding**: verify horizon/camera solve, then run `look` with `stands` and apply its grounding `script` before refining pose.
+- **L2 Silhouette & coverage**: call `look` with `fit: {"clip": "<id>", "box": [x0,y0,x1,y1], "from": "0f", "to": "24f", "keyframes": 5}` (or `"matte": "<matte>"`) for 7-DoF Euler-Lagrange trajectory fitting (`box`/`ball`/`cylinder`/`car`/`human`/`.glb`). Camera rests at `z=-1.3737` (`RESTING_FOV=40°`) looking `+Z` (`z=0` is the frame plane).
 - **Toric framing**: `gen=camera@1` supports `look_at=<clip> framing=ecu|closeup|mcu|medium|full|wide headroom=... frame_x=... avoid=bottom|<clip_id> geodesic=true`.
-- Inspect G-buffer passes: `look` (`pass: "clay"|"depth"|"relative"|"normals"|"motion"|"ids"`). Before orbit/crane, check `look` (`proxy: {"coverage": true, "focusDepth": <z>}`); if `minCovered < 0.75`, add back/side geometry.
+- Inspect G-buffer passes: `look` (`pass: "clay"|"depth"|"relative"|"normals"|"motion"|"ids"`) and `shows` at start/mid/end frames (check frame margins and occlusions). Before orbit/crane, check `look` (`proxy: {"coverage": true, "focusDepth": <z>}`); if `minCovered < 0.75`, add back/side geometry so novel views never expose empty backs.
 
 ## 3. Edit cleanly in 4D
 
@@ -31,7 +31,7 @@ Place roughly, then solve mechanically:
 - **Multi-actor avoidance**: `look` (`direct: {"separate": ["a1", "a2", ...]}`) for CBF separation with Frame 0 locked.
 - **Parametric 3D VFX**: parametrize by `START`, `DURATION`, `STRENGTH` via scene queries; verify at 4 settings (`default`, `START+delta`, `STRENGTH=0.5`, both).
 
-## 4. Select multi-view references and render
+## 4. Select multi-view references, render, and pass L5 stability QC
 
 - Complementary appearance frames: `look` (`proxy: {"refs": 4, "media": "<src>"}`) returns Frame-0-anchored `recipeArgs`.
 - Multi-pass conditioning: use `guide_trust=guides/trust.mp4` with `trust_mode="spectral_rms"` or a lossless `.kpb` bundle (`render` `bundle: {"out": "assets/passes.kpb", "includeBg": true, "cleanPlate": true}` — 16-bit depth + `"bg"` + clean-plate `"mask"` when `frames >= 3`). `wan-vace` accepts `guide=assets/passes.kpb` with `bg_preserve`, `auto_lighting`, `window_frames`, `color_lock`, DriveBlox `memory_bank`/`memory_strength`, and 4D λ-control (`edit_lambda`, `region_lambdas="#rrggbb=0.8"`, `checkpoint_steps="8,16"`, `fork_branch`, `reentry_step`, `code_only`).
@@ -39,4 +39,6 @@ Place roughly, then solve mechanically:
 - Wire steps:
   1. `step <shot> add render <proxy-seq> {clay.mp4} size=<W>x<H> rate=<R> pass=clay`, or with `{passes.kpb}` and no `pass=` to draw the lossless bundle in the making. A step is `render`, `generate`, or `join`: the `render` tool's `bundle` is a tool argument, not a step.
   2. `step <shot> add generate model=<renderer> prompt="<appearance + edited action>" guide={clay.mp4} first=<src>@0f ref=<src>@<f1>f ... [guide_trust=guides/trust.mp4] [bg_preserve=true] [auto_lighting=true] seconds=<S> seed=<N>` (`guide={passes.kpb}` for step 1's bundle, `guide=assets/passes.kpb` for one the `render` tool wrote).
-- Run `make` after accepting, then inspect the take (`media` + `sheet`, and `follows`/`placed`).
+- **L5 finish & temporal stability gate**:
+  - For CG/3D inserts over real footage, pair `look(matchGrade=...)` (color/tone) with `look(matchSensor=...)` (optical PSF blur/unsharp + Poisson–Gaussian film grain) so synthetic edges and clean flat regions match the camera sensor.
+  - After accepting `make`, inspect the take (`media` + `sheet`, `follows`/`placed`, and `look(flicker=true)` over the shot range). If `verdict` reports `global_flicker`, `local_shimmer`, or `isolated_glitches`, tighten `color_lock`/`guide_trust` or re-roll the seed before delivering.
