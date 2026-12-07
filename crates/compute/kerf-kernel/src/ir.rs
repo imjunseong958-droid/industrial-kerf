@@ -48,6 +48,7 @@ pub(crate) enum Op {
     Cos(u32),
     Tan(u32),
     Atan2(u32, u32),
+    Hash21(u32, u32),
     Floor(u32),
     Fract(u32),
     RemEuclid(u32, u32),
@@ -60,7 +61,7 @@ pub(crate) enum Op {
         row: u16,
     },
     /// Bilinear clamped 2D image/AOV sample on slot `tex` (`0=src/a`, `1=aux/b`, `2=depth`,
-    /// `3=normal`, `4=velocity`) at normalized UV `(u, v)`, extracting `channel` in `0..4`.
+    /// `3=normal`, `4=velocity`, `5=ids`) at normalized UV `(u, v)`, extracting `channel` in `0..4`.
     Sample2D {
         tex: u8,
         u: u32,
@@ -98,6 +99,7 @@ enum OpKey {
     Cos(u32),
     Tan(u32),
     Atan2(u32, u32),
+    Hash21(u32, u32),
     Floor(u32),
     Fract(u32),
     RemEuclid(u32, u32),
@@ -140,6 +142,7 @@ fn op_key(op: &Op) -> OpKey {
         Op::Cos(a) => OpKey::Cos(*a),
         Op::Tan(a) => OpKey::Tan(*a),
         Op::Atan2(a, b) => OpKey::Atan2(*a, *b),
+        Op::Hash21(a, b) => OpKey::Hash21(*a, *b),
         Op::Floor(a) => OpKey::Floor(*a),
         Op::Fract(a) => OpKey::Fract(*a),
         Op::RemEuclid(a, b) => OpKey::RemEuclid(*a, *b),
@@ -274,6 +277,7 @@ impl Graph {
                 | Op::Pow(a, b)
                 | Op::Atan2(a, b)
                 | Op::RemEuclid(a, b)
+                | Op::Hash21(a, b)
                 | Op::Sample2D { u: a, v: b, .. } => {
                     stack.push(*a);
                     stack.push(*b);
@@ -299,7 +303,12 @@ impl Graph {
     fn is_non_negative(&self, id: u32) -> bool {
         match &self.nodes[id as usize] {
             Op::Lit(v) => *v >= 0.0,
-            Op::Abs(_) | Op::Sqrt(_) | Op::Hypot(_, _) | Op::Exp(_) | Op::Fract(_) => true,
+            Op::Abs(_)
+            | Op::Sqrt(_)
+            | Op::Hypot(_, _)
+            | Op::Exp(_)
+            | Op::Fract(_)
+            | Op::Hash21(_, _) => true,
             Op::Max(a, b) => self.is_non_negative(*a) || self.is_non_negative(*b),
             Op::Min(a, b) => self.is_non_negative(*a) && self.is_non_negative(*b),
             Op::Add(a, b) | Op::Mul(a, b) | Op::Div(a, b) => {
@@ -826,6 +835,15 @@ impl Graph {
         self.intern_node(Op::RemEuclid(a, b))
     }
 
+    fn hash21(&mut self, a: u32, b: u32) -> Sym {
+        self.stats.raw_ops += 1;
+        if let (Some(x), Some(y)) = (self.as_lit(a), self.as_lit(b)) {
+            self.stats.folded_constants += 1;
+            return self.lit(crate::hash21_bits(x, y));
+        }
+        self.intern_node(Op::Hash21(a, b))
+    }
+
     fn linear_to_srgb(&mut self, a: u32) -> Sym {
         self.stats.raw_ops += 1;
         if let Some(x) = self.as_lit(a) {
@@ -938,6 +956,7 @@ impl Graph {
                 Op::Floor(a) => vals[*a as usize].floor(),
                 Op::Fract(a) => vals[*a as usize].fract(),
                 Op::RemEuclid(a, b) => vals[*a as usize].rem_euclid(vals[*b as usize]),
+                Op::Hash21(a, b) => vals[*a as usize].hash21(vals[*b as usize]),
                 Op::LinearToSrgb(a) => vals[*a as usize].linear_to_srgb(),
                 Op::LinearToSrgbExact(a) => vals[*a as usize].linear_to_srgb_exact(),
                 Op::SrgbToLinear(a) => vals[*a as usize].srgb_to_linear(),
@@ -1019,6 +1038,7 @@ impl Graph {
                     let (sa, sb) = (atom(*a), atom(*b));
                     format!("{sa} - {sb} * floor({sa} / {sb})")
                 }
+                Op::Hash21(a, b) => format!("khash21({}, {})", atom(*a), atom(*b)),
                 Op::LinearToSrgb(a) | Op::LinearToSrgbExact(a) => {
                     format!("lin_to_srgb({})", atom(*a))
                 }
@@ -1170,6 +1190,9 @@ impl Num for Sym {
     }
     fn rem_euclid(self, by: Self) -> Self {
         ACTIVE.with(|cell| cell.borrow_mut().rem_euclid(self.0, by.0))
+    }
+    fn hash21(self, y: Self) -> Self {
+        ACTIVE.with(|cell| cell.borrow_mut().hash21(self.0, y.0))
     }
     fn linear_to_srgb(self) -> Self {
         ACTIVE.with(|cell| cell.borrow_mut().linear_to_srgb(self.0))

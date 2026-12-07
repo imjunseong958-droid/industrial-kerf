@@ -2218,18 +2218,9 @@ impl Lowerer<'_> {
             "hash21" => {
                 check_arity(name, &vals, 1, pos)?;
                 let [x, y] = vals[0].as_f2(pos, "`hash21`")?;
-                // Deterministic sin-free polynomial hash (Dave Hoskins): avoids CPU/GPU
-                // transcendental ULP amplification from `sin(...) * 43758.547`.
-                let k = Sym::lit(0.1031);
-                let px = (x * k).fract();
-                let py = (y * k).fract();
-                let pz = px;
-                let c = Sym::lit(33.33);
-                let d = px * (py + c) + py * (pz + c) + pz * (px + c);
-                let qx = px + d;
-                let qy = py + d;
-                let qz = pz + d;
-                Ok(Val::F1(((qx + qy) * qz).fract()))
+                // Deterministic bit-exact integer lattice hash: zero FMA/transcendental drift
+                // across x86_64/ARM64 CPU, Vulkan, Apple Metal, and DX12.
+                Ok(Val::F1(x.hash21(y)))
             }
             _ => Err(CompileError {
                 position: pos,

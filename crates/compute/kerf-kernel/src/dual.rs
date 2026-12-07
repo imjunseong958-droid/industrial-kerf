@@ -259,6 +259,11 @@ impl Num for Dual {
     }
 
     #[inline(always)]
+    fn hash21(self, y: Self) -> Self {
+        Self::constant(crate::hash21_bits(self.value, y.value))
+    }
+
+    #[inline(always)]
     fn floor(self) -> Self {
         Self {
             value: self.value.floor(),

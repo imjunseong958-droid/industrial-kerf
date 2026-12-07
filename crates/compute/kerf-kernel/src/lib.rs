@@ -14,6 +14,28 @@ pub mod stdlib;
 use std::cell::{Cell, RefCell};
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
+/// Bit-exact cross-architecture integer lattice hash in `[0, 1)`, matching WGSL `khash21`
+/// identically across CPU (`x86_64`/`aarch64`), Vulkan, Apple Metal, and DX12.
+#[inline(always)]
+pub(crate) fn hash21_bits(x: f32, y: f32) -> f32 {
+    let xi = if x.is_finite() {
+        (x + 1e-4).floor() as i32 as u32
+    } else {
+        0
+    };
+    let yi = if y.is_finite() {
+        (y + 1e-4).floor() as i32 as u32
+    } else {
+        0
+    };
+    let mut h = xi
+        .wrapping_mul(374_761_393)
+        .wrapping_add(yi.wrapping_mul(668_265_263));
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h ^= h >> 16;
+    ((h >> 8) as f32) * (1.0 / 16_777_216.0)
+}
+
 /// What a kernel does with a number.
 pub trait Num:
     Copy
@@ -40,6 +62,8 @@ pub trait Num:
     fn cos(self) -> Self;
     fn tan(self) -> Self;
     fn atan2(self, x: Self) -> Self;
+    /// Deterministic bit-exact integer lattice hash in `[0, 1)`, invariant across CPU/Vulkan/Metal/DX12.
+    fn hash21(self, y: Self) -> Self;
     fn floor(self) -> Self;
     fn fract(self) -> Self;
     /// What is left of this once `by`, which is above 0, is taken from it as often as it goes.
@@ -151,6 +175,10 @@ impl Num for f32 {
     #[inline(always)]
     fn atan2(self, x: f32) -> f32 {
         f32::atan2(self, x)
+    }
+    #[inline(always)]
+    fn hash21(self, y: f32) -> f32 {
+        hash21_bits(self, y)
     }
     #[inline(always)]
     fn floor(self) -> f32 {
@@ -313,6 +341,9 @@ impl Num for Traced {
     }
     fn atan2(self, x: Traced) -> Traced {
         Traced::of(&format!("atan2({}, {})", self.name(), x.name()))
+    }
+    fn hash21(self, y: Traced) -> Traced {
+        Traced::of(&format!("khash21({}, {})", self.name(), y.name()))
     }
     fn floor(self) -> Traced {
         Traced::of(&format!("floor({})", self.name()))

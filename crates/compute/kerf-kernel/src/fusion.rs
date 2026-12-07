@@ -1533,6 +1533,15 @@ fn kpow(x: f32, y: f32) -> f32 {
     }
     return pow(x, y);
 }
+
+fn khash21(x: f32, y: f32) -> f32 {
+    let xi = bitcast<u32>(i32(floor(x + 1e-4)));
+    let yi = bitcast<u32>(i32(floor(y + 1e-4)));
+    var h = xi * 374761393u + yi * 668265263u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h = h ^ (h >> 16u);
+    return f32(h >> 8u) * (1.0 / 16777216.0);
+}
 "#;
 
 pub(crate) const FUSED_LUT1D_HELPERS: &str = r#"fn sample_lut1d_r(v: f32, row: i32) -> f32 {

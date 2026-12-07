@@ -1894,6 +1894,7 @@ enum ScalarNode {
     Cos(EClassId),
     Tan(EClassId),
     Atan2(EClassId, EClassId),
+    Hash21(EClassId, EClassId),
     Floor(EClassId),
     Fract(EClassId),
     RemEuclid(EClassId, EClassId),
@@ -1944,6 +1945,7 @@ impl ENode for ScalarNode {
             | Self::Div(a, b)
             | Self::Pow(a, b)
             | Self::Atan2(a, b)
+            | Self::Hash21(a, b)
             | Self::RemEuclid(a, b)
             | Self::Sample2D(_, a, b, _) => {
                 *a = f(*a);
@@ -1986,6 +1988,7 @@ impl ENode for ScalarNode {
             | Self::Hypot(a, b)
             | Self::Pow(a, b)
             | Self::Atan2(a, b)
+            | Self::Hash21(a, b)
             | Self::RemEuclid(a, b)
             | Self::Sample2D(_, a, b, _) => {
                 f(a);
@@ -2121,6 +2124,9 @@ pub(crate) fn saturate_ir_graph(
             IrOp::Tan(a) => ScalarNode::Tan(id_map[*a as usize].unwrap()),
             IrOp::Atan2(a, b) => {
                 ScalarNode::Atan2(id_map[*a as usize].unwrap(), id_map[*b as usize].unwrap())
+            }
+            IrOp::Hash21(a, b) => {
+                ScalarNode::Hash21(id_map[*a as usize].unwrap(), id_map[*b as usize].unwrap())
             }
             IrOp::Floor(a) => ScalarNode::Floor(id_map[*a as usize].unwrap()),
             IrOp::Fract(a) => ScalarNode::Fract(id_map[*a as usize].unwrap()),
@@ -2482,6 +2488,7 @@ pub(crate) fn saturate_ir_graph(
             ScalarNode::Sin(a) | ScalarNode::Cos(a) => Some(c(a)? + 10),
             ScalarNode::Tan(a) => Some(c(a)? + 12),
             ScalarNode::Atan2(a, b) => Some(c(a)? + c(b)? + 14),
+            ScalarNode::Hash21(a, b) => Some(c(a)? + c(b)? + 8),
             ScalarNode::PowConst(a, _)
             | ScalarNode::Exp(a)
             | ScalarNode::Ln(a)
@@ -2532,6 +2539,7 @@ pub(crate) fn saturate_ir_graph(
                 ScalarNode::Cos(a) => IrOp::Cos(self.emit(a)?.0),
                 ScalarNode::Tan(a) => IrOp::Tan(self.emit(a)?.0),
                 ScalarNode::Atan2(a, b) => IrOp::Atan2(self.emit(a)?.0, self.emit(b)?.0),
+                ScalarNode::Hash21(a, b) => IrOp::Hash21(self.emit(a)?.0, self.emit(b)?.0),
                 ScalarNode::Floor(a) => IrOp::Floor(self.emit(a)?.0),
                 ScalarNode::Fract(a) => IrOp::Fract(self.emit(a)?.0),
                 ScalarNode::RemEuclid(a, b) => IrOp::RemEuclid(self.emit(a)?.0, self.emit(b)?.0),

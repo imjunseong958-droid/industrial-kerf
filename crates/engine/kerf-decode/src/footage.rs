@@ -233,6 +233,42 @@ impl DecoderPool {
         .ok()
     }
 
+    /// Frame `index` of a clip at `size`: raw 10/12-bit planar YUV when `yuv_of` supports it
+    /// natively at `size` (bypassing `libswscale`'s 10-bit scaling/dither bias so CPU matches
+    /// `planes.wgsl`), or else straight RGBA (16-bit when `clip.deep`, else 8-bit) via
+    /// [`Decoder::picture`].
+    fn picture_or_yuv16(
+        &self,
+        clip: &ClipSource,
+        index: i64,
+        size: (u32, u32),
+    ) -> Option<Arc<frame::Video>> {
+        let (loan, mut decoder) = match self.checkout(clip, index) {
+            Ok(checked_out) => checked_out,
+            Err(problem) => {
+                lock(&self.problems).insert(clip.path.clone(), problem);
+                return None;
+            }
+        };
+        let read = decoder.shown(index).cloned().and_then(|shown| {
+            if !clip.alpha
+                && (shown.width(), shown.height()) == size
+                && yuv_of(&shown).is_some_and(|yuv| yuv.bits > 8)
+            {
+                Ok(shown)
+            } else {
+                decoder
+                    .picture(index, size, clip.deep.is_some())
+                    .map(Arc::new)
+            }
+        });
+        self.give_back(loan, decoder);
+        read.inspect_err(|problem| {
+            lock(&self.problems).insert(clip.path.clone(), problem.clone());
+        })
+        .ok()
+    }
+
     /// A decoder for `clip`'s file, lent with a token to give it back by:
     /// the free one that reads on to `index` soonest; else, after it, one
     /// being read to just before `index`; else one that seeks, or a new
@@ -390,16 +426,51 @@ impl Pictures {
         if let Some(picture) = lock(&self.cache).get(&key) {
             return Some(picture);
         }
-        let rgba = self.pool.picture(clip, frame, size)?;
-        let (w, h) = (rgba.width() as usize, rgba.height() as usize);
-        let picture = Arc::new(match clip.deep {
-            Some(input) => {
-                Picture::from_rgba16(rgba.data(0), (w, h), rgba.stride(0), clip.alpha, |code| {
-                    input.convert(code)
-                })
-            }
-            None => Picture::from_rgba8(rgba.data(0), w, h, rgba.stride(0), clip.alpha),
-        });
+        let decoded = self.pool.picture_or_yuv16(clip, frame, size)?;
+        let picture = Arc::new(
+            if let Some(yuv) = yuv_of(&decoded).filter(|yuv| yuv.bits > 8) {
+                let planes = kerf_raster::Yuv16Planes {
+                    planes: yuv.planes,
+                    strides: [
+                        yuv.strides[0] as usize,
+                        yuv.strides[1] as usize,
+                        yuv.strides[2] as usize,
+                    ],
+                    size: (yuv.size.0 as usize, yuv.size.1 as usize),
+                    chroma_shift: yuv.chroma_shift,
+                    bits: yuv.bits as u8,
+                    matrix: yuv.matrix,
+                    full_range: yuv.full_range,
+                };
+                match clip.deep {
+                    Some(input) => Picture::from_yuv16(planes, |code| input.convert(code)),
+                    None => {
+                        let decode = kerf_raster::transfer::decode_table();
+                        Picture::from_yuv16(planes, |code| {
+                            [
+                                decode[((code[0] * 255.0).round() as usize).min(255)],
+                                decode[((code[1] * 255.0).round() as usize).min(255)],
+                                decode[((code[2] * 255.0).round() as usize).min(255)],
+                            ]
+                        })
+                    }
+                }
+            } else {
+                let (w, h) = (decoded.width() as usize, decoded.height() as usize);
+                match clip.deep {
+                    Some(input) => Picture::from_rgba16(
+                        decoded.data(0),
+                        (w, h),
+                        decoded.stride(0),
+                        clip.alpha,
+                        |code| input.convert(code),
+                    ),
+                    None => {
+                        Picture::from_rgba8(decoded.data(0), w, h, decoded.stride(0), clip.alpha)
+                    }
+                }
+            },
+        );
         lock(&self.cache).insert(key, picture.clone());
         Some(picture)
     }
