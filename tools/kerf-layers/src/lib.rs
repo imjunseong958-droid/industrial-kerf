@@ -41,8 +41,9 @@ pub fn allowed(from: &str, to: &str) -> bool {
 
 /// The tier/domain slot of a crate inside `crates/compute/`.
 ///
-/// Base crates provide shared primitives (`Base(0)` → `Base(1)`); domain crates may depend on
-/// base crates and on lower-ranked crates within their own domain, never across peer domains.
+/// Base crates provide shared primitives (`Base(0)` → `Base(1)` → `Base(2)`); domain crates may
+/// depend on base crates and on lower-ranked crates within their own domain, never across peer
+/// domains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComputeSlot {
     Base(u8),
@@ -51,13 +52,15 @@ pub enum ComputeSlot {
 
 /// Every crate under `crates/compute/` mapped to its [`ComputeSlot`].
 pub const COMPUTE_SLOTS: &[(&str, ComputeSlot)] = &[
-    // Base tier 0: leaf compute primitives (independent of each other).
-    ("kerf-kernel", ComputeSlot::Base(0)),
+    // Base tier 0: shared pixel buffer & raster primitives (pure CPU, no heavy deps).
     ("kerf-raster", ComputeSlot::Base(0)),
-    ("kerf-draw", ComputeSlot::Base(0)),
-    ("kerf-gpu-cl", ComputeSlot::Base(0)),
-    // Base tier 1: GPU runtime built on Base(0).
-    ("kerf-gpu", ComputeSlot::Base(1)),
+    // Base tier 1: independent compute foundations built on Base(0) (cannot depend on each other,
+    // so `kerf-draw` stays isolated from `kerf-gpu-cl` and `kerf-kernel`).
+    ("kerf-draw", ComputeSlot::Base(1)),
+    ("kerf-kernel", ComputeSlot::Base(1)),
+    ("kerf-gpu-cl", ComputeSlot::Base(1)),
+    // Base tier 2: GPU runtime built on Base(0..=1).
+    ("kerf-gpu", ComputeSlot::Base(2)),
     // Isolated domains: may depend on Base(*) and lower rank in the same domain only.
     (
         "kerf-raster-fx",

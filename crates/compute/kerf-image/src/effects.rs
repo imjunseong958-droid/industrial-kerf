@@ -3,13 +3,10 @@
 use crate::fill::{dilate, fill_frames, membrane_fill, opaque_fill, patch_fill};
 use crate::stroke::{clone_stroke, find_source, heal_stroke, Stroke};
 use crate::warp::warp;
-use kerf_draw::color::{to_encoded, to_linear};
 use kerf_draw::effect::{EffectRun, PictureEffect};
 use kerf_draw::mask;
 use kerf_draw::Image;
 use kerf_model::{parse_moves, parse_points, Effect, MaskMode, Time};
-use kerf_raster::Image as Raster;
-use rayon::prelude::*;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -342,12 +339,12 @@ impl PictureEffect for Fill {
             {
                 return pixels;
             }
-            let source = encoded(picture);
+            let source = picture.to_srgb_encoded();
             let filled = match method.as_deref() {
                 Some("smooth") => membrane_fill(&source, &hole),
                 _ => patch_fill(&source, &hole, None, patch, run.seed),
             };
-            linear_in_hole(&opaque_fill(filled, &hole), &hole)
+            opaque_fill(filled, &hole).linear_pixels_in_mask(&hole)
         });
         let holes = picture
             .px
@@ -401,7 +398,7 @@ fn fill_run(
         }
         if frame == here {
             place = Some(pictures.len());
-            sources.push(encoded(picture));
+            sources.push(picture.to_srgb_encoded());
             holes.push(hole_here.to_vec());
             pictures.push(picture.clone());
             continue;
@@ -414,12 +411,12 @@ fn fill_run(
         }
         let Some(hole) = hole(&other, effect, run, time) else {
             // Nothing to fill there: it shows all the scene, for others to read from.
-            sources.push(encoded(&other));
+            sources.push(other.to_srgb_encoded());
             holes.push(vec![false; other.w * other.h]);
             pictures.push(other);
             continue;
         };
-        sources.push(encoded(&other));
+        sources.push(other.to_srgb_encoded());
         holes.push(hole);
         pictures.push(other);
     }
@@ -427,7 +424,7 @@ fn fill_run(
     let filled = fill_frames(&sources, &holes, patch, run.seed);
     let mut here_pixels = None;
     for (index, (fill, hole)) in filled.iter().zip(&holes).enumerate() {
-        let pixels = linear_in_hole(fill, hole);
+        let pixels = fill.linear_pixels_in_mask(hole);
         if index == place {
             here_pixels = Some(pixels);
         } else if hole.contains(&true) {
@@ -486,15 +483,7 @@ fn keep_shared(key: u64, pixels: Arc<Vec<[f32; 4]>>) {
 
 /// Everything a fill's result depends on, in one number.
 fn fill_key(picture: &Image, hole: &[bool], method: &str, patch: usize, seed: u32) -> u64 {
-    let rows: Vec<u64> = picture
-        .px
-        .par_chunks(picture.w.max(1) * 4)
-        .map(|row| {
-            row.iter().fold(0xCBF2_9CE4_8422_2325, |hash: u64, value| {
-                (hash ^ u64::from(value.to_bits())).wrapping_mul(0x0000_0100_0000_01B3)
-            })
-        })
-        .collect();
+    let rows = picture.row_hashes();
     let mut hash = DefaultHasher::new();
     (picture.w, picture.h, rows, hole, method, patch, seed).hash(&mut hash);
     hash.finish()
@@ -521,45 +510,4 @@ fn hole(picture: &Image, effect: &Effect, run: &EffectRun, at: Time) -> Option<V
     }
     let grow = (run.number(effect, "expand").max(0.0) * per_source).round() as usize;
     Some(dilate(&hole, picture.w, picture.h, grow))
-}
-
-/// A picture as patches compare best: premultiplied, sRGB-encoded.
-fn encoded(picture: &Image) -> Raster {
-    let data = picture
-        .px
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|pixel| {
-            let a = pixel[3];
-            if a <= 1e-6 {
-                return [0.0; 4];
-            }
-            let channel = |value: f32| to_encoded(value / a) * a;
-            [channel(pixel[0]), channel(pixel[1]), channel(pixel[2]), a]
-        })
-        .collect();
-    Raster {
-        width: picture.w as u32,
-        height: picture.h as u32,
-        data,
-    }
-}
-
-/// The pixels of `filled` in the hole, in order, back in linear light.
-fn linear_in_hole(filled: &Raster, hole: &[bool]) -> Vec<[f32; 4]> {
-    filled
-        .data
-        .iter()
-        .zip(hole)
-        .filter(|(_, hole)| **hole)
-        .map(|(value, _)| {
-            let a = value[3];
-            if a <= 1e-6 {
-                return [0.0; 4];
-            }
-            let channel = |value: f32| to_linear(value / a) * a;
-            [channel(value[0]), channel(value[1]), channel(value[2]), a]
-        })
-        .collect()
 }

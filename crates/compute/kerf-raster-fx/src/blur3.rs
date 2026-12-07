@@ -66,7 +66,7 @@ fn cc_radial_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
             };
             let n = ((span * quality / 50.0).ceil() as usize).clamp(1, 256);
             if n <= 1 {
-                *o = src.get(x as i64, y as i64);
+                *o = src.get_or_clear(x as isize, y as isize);
                 continue;
             }
             let mut acc = [0.0f32; 4];
@@ -100,7 +100,7 @@ fn cc_radial_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
                         (c.0 + dx * co - dy * s, c.1 + dx * s + dy * co, w)
                     }
                 };
-                let q = src.sample_bilinear(sx, sy);
+                let q = src.sample_bilinear_f64(sx, sy);
                 for k in 0..4 {
                     acc[k] += q[k] * w;
                 }

@@ -68,7 +68,7 @@ fn advanced_spill(ctx: &EffectCtx, mut b: Buf) -> Buf {
         // Dominant key primary: the channel with the largest total excess over the other two.
         let ex = b
             .img
-            .data
+            .pixels()
             .par_iter()
             .map(|px| {
                 let (c, a) = unpremul(*px);
@@ -161,7 +161,7 @@ fn key_cleaner(ctx: &EffectCtx, mut b: Buf) -> Buf {
         None
     };
     b.img
-        .data
+        .pixels_mut()
         .par_iter_mut()
         .zip(a.data.par_iter())
         .enumerate()
@@ -171,7 +171,7 @@ fn key_cleaner(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 && a0 > 1e-4
                 && a0 < 0.999
             {
-                let (ec, ea) = unpremul(e.data[i]);
+                let (ec, ea) = unpremul(e.pixels()[i]);
                 if ea > 1e-4 {
                     let t = strength * (1.0 - a0);
                     c = [0, 1, 2].map(|k| c[k] + (ec[k] - c[k]) * t);

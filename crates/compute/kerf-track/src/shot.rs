@@ -36,20 +36,20 @@ pub struct Small {
 impl Small {
     /// `width` by `height` of bytes.
     pub fn of(width: u32, height: u32, grey: &[u8]) -> Self {
+        let mut px = Vec::with_capacity(grey.len() * 4);
+        for &value in grey {
+            let v = f32::from(value) / 255.0;
+            px.extend_from_slice(&[v, v, v, 1.0]);
+        }
         Self {
             width,
             height,
-            image: Image {
-                width,
-                height,
-                data: grey
-                    .iter()
-                    .map(|value| {
-                        let value = f32::from(*value) / 255.0;
-                        [value, value, value, 1.0]
-                    })
-                    .collect(),
-            },
+            image: Image::from_px_with(
+                width as usize,
+                height as usize,
+                px,
+                kerf_raster::ColorEncoding::SrgbEncoded,
+            ),
         }
     }
 
@@ -57,9 +57,10 @@ impl Small {
         let tile = TILE as usize;
         let (w, h) = (self.width as usize, self.height as usize);
         let (mut sum, mut square, mut count) = (0.0f32, 0.0f32, 0.0f32);
+        let px = self.image.pixels();
         for y in row * tile..((row + 1) * tile).min(h) {
             for x in column * tile..((column + 1) * tile).min(w) {
-                let value = self.image.data[y * w + x][0];
+                let value = px[y * w + x][0];
                 sum += value;
                 square += value * value;
                 count += 1.0;

@@ -177,11 +177,11 @@ pub(crate) fn blur_plane(plane: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f
     if sigma <= 0.3 {
         return plane.to_vec();
     }
-    let mut im = Image {
+    let mut im = Image::from_px(
         w,
         h,
-        px: plane.iter().flat_map(|&v| [v, 0.0, 0.0, 0.0]).collect(),
-    };
+        plane.iter().flat_map(|&v| [v, 0.0, 0.0, 0.0]).collect(),
+    );
     crate::video::effects::gaussian(&mut im, sigma, sigma, false);
     im.px.as_chunks::<4>().0.iter().map(|p| p[0]).collect()
 }

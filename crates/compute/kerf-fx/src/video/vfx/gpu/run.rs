@@ -393,11 +393,7 @@ fn kept_numbers<'s>(
             (&stage.unmult, None, numbers)
         }
         KeptColor::Curves { curved, table } => {
-            let table = Image {
-                w: KEPT_CURVE_STEPS + 1,
-                h: 4,
-                px: table.clone(),
-            };
+            let table = Image::from_px(KEPT_CURVE_STEPS + 1, 4, table.clone());
             let numbers = U {
                 a: [*curved, 0, 0, 0],
                 ..U::default()
@@ -433,11 +429,7 @@ fn kept_numbers<'s>(
             (&stage.hue_saturation, Some(table), numbers)
         }
         KeptColor::SelectiveColor { take, relative } => {
-            let table = Image {
-                w: 9,
-                h: 1,
-                px: take.iter().flatten().copied().collect(),
-            };
+            let table = Image::from_px(9, 1, take.iter().flatten().copied().collect());
             let numbers = U {
                 a: [u32::from(*relative), 0, 0, 0],
                 ..U::default()

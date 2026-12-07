@@ -26,7 +26,7 @@ fn spec(
 }
 
 fn matte_view(b: &mut Buf) {
-    b.img.data.par_iter_mut().for_each(|px| {
+    b.img.pixels_mut().par_iter_mut().for_each(|px| {
         let a = px[3].clamp(0.0, 1.0);
         *px = [a, a, a, 1.0];
     });

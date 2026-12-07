@@ -371,11 +371,11 @@ impl Picture {
             .iter()
             .map(|p| [p[0], p[1], p[2]].map(|v| f32::from(v) / 255.0))
             .collect();
-        let image = Image {
-            width: width as u32,
-            height: height as u32,
-            data: rgb.iter().map(|c| [c[0], c[1], c[2], 1.0]).collect(),
-        };
+        let mut px = Vec::with_capacity(rgb.len() * 4);
+        for c in &rgb {
+            px.extend_from_slice(&[c[0], c[1], c[2], 1.0]);
+        }
+        let image = Image::from_px_with(width, height, px, kerf_raster::ColorEncoding::SrgbEncoded);
         Self {
             width,
             height,
@@ -777,19 +777,17 @@ fn band_of((w, h): (usize, usize), moved: [i64; 2]) -> f64 {
 
 /// A picture's pixels moved by `by`, its edge carrying on past it.
 fn shifted_image(image: &Image, by: [i64; 2]) -> Image {
-    let (w, h) = (image.width as i64, image.height as i64);
-    let data = (0..h)
-        .flat_map(|y| (0..w).map(move |x| (x, y)))
-        .map(|(x, y)| {
-            let (fx, fy) = ((x - by[0]).clamp(0, w - 1), (y - by[1]).clamp(0, h - 1));
-            image.data[(fy * w + fx) as usize]
-        })
-        .collect();
-    Image {
-        width: image.width,
-        height: image.height,
-        data,
+    let (w, h) = (image.w as i64, image.h as i64);
+    let src_px = image.pixels();
+    let mut px = Vec::with_capacity(image.w * image.h * 4);
+    for y in 0..h {
+        let fy = (y - by[1]).clamp(0, h - 1);
+        for x in 0..w {
+            let fx = (x - by[0]).clamp(0, w - 1);
+            px.extend_from_slice(&src_px[(fy * w + fx) as usize]);
+        }
     }
+    Image::from_px_with(image.w, image.h, px, image.encoding)
 }
 
 /// How unlike what the flow says it came from a frame's pixels may be, on average under the matte, the

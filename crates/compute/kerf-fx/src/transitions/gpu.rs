@@ -218,11 +218,13 @@ impl Kernel {
                     w,
                     h,
                     px: Vec::new(),
+                    encoding: kerf_draw::ColorEncoding::Linear,
                 },
                 Image {
                     w,
                     h,
                     px: Vec::new(),
+                    encoding: kerf_draw::ColorEncoding::Linear,
                 },
             );
             let t = Tx {

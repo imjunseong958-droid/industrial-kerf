@@ -15,6 +15,7 @@ text = ["dep:kerf-text"]
 kerf-model = { path = "../../core/kerf-model" }
 kerf-color = { path = "../../core/kerf-color" }
 kerf-geom = { path = "../../core/kerf-geom" }
+kerf-raster = { path = "../kerf-raster" }
 kerf-text = { path = "../../core/kerf-text", optional = true }
 rayon.workspace = true
 

@@ -56,13 +56,13 @@ struct Plane {
 impl Plane {
     fn luma(img: &Image) -> Plane {
         let d = img
-            .data
+            .pixels()
             .par_iter()
             .map(|p| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2] + 0.25 * p[3])
             .collect();
         Plane {
-            w: img.width as usize,
-            h: img.height as usize,
+            w: img.w,
+            h: img.h,
             d,
         }
     }
@@ -112,24 +112,18 @@ pub fn block_flow_window(a: &Image, b: &Image, tile: u32, window: u32, radius: i
     let win = window.max(4) as i64;
     // Window origin relative to the tile origin.
     let wo = bs as i64 / 2 - win / 2;
-    let (w, h) = (a.width as usize, a.height as usize);
+    let (w, h) = (a.w, a.h);
     let cols = w.div_ceil(bs).max(1);
     let rows = h.div_ceil(bs).max(1);
     let mut flow = Flow {
-        width: a.width,
-        height: a.height,
+        width: a.width(),
+        height: a.height(),
         block: bs as u32,
         cols,
         rows,
         v: vec![[0.0; 2]; cols * rows],
     };
-    if a.width != b.width
-        || a.height != b.height
-        || w < bs
-        || h < bs
-        || (w as i64) < win
-        || (h as i64) < win
-    {
+    if a.w != b.w || a.h != b.h || w < bs || h < bs || (w as i64) < win || (h as i64) < win {
         return flow;
     }
     // Pyramids (level 0 = full resolution); stop while blocks still fit.
@@ -249,13 +243,17 @@ pub fn block_flow_window(a: &Image, b: &Image, tile: u32, window: u32, radius: i
 
 /// A cross-fade of two frames: `a·(1 − w) + b·w`.
 pub fn mix(a: &Image, b: &Image, w: f32) -> Image {
-    if a.width != b.width || a.height != b.height {
+    if a.w != b.w || a.h != b.h {
         return if w < 0.5 { a.clone() } else { b.clone() };
     }
+    debug_assert_eq!(
+        a.encoding, b.encoding,
+        "flow::mix requires matching ColorEncoding"
+    );
     let mut out = a.clone();
-    out.data
+    out.pixels_mut()
         .par_iter_mut()
-        .zip(b.data.par_iter())
+        .zip(b.pixels().par_iter())
         .for_each(|(p, q)| {
             for c in 0..4 {
                 p[c] += (q[c] - p[c]) * w;
@@ -278,14 +276,21 @@ pub fn mix_rgba_slices(a: &[f32], b: &[f32], w: f32) -> Vec<f32> {
 /// The frame a fraction `w` of the way from `a` to `b`, each moved along the motion between them
 /// before they are cross-faded.
 pub fn interpolate(a: &Image, b: &Image, w: f32) -> Image {
-    if a.width != b.width || a.height != b.height {
+    if a.w != b.w || a.h != b.h {
         return mix(a, b, w);
     }
+    debug_assert_eq!(
+        a.encoding, b.encoding,
+        "flow::interpolate requires matching ColorEncoding"
+    );
+    if a.is_empty() {
+        return Image::with_encoding(a.w, a.h, a.encoding);
+    }
     let flow = block_flow(a, b, 8, 6);
-    let mut out = Image::new(a.width, a.height);
-    let width = a.width as usize;
+    let mut out = Image::with_encoding(a.w, a.h, a.encoding);
+    let width = a.w;
     let along = f64::from(w);
-    out.data
+    out.pixels_mut()
         .par_chunks_mut(width)
         .enumerate()
         .for_each(|(y, row)| {
@@ -294,9 +299,9 @@ pub fn interpolate(a: &Image, b: &Image, w: f32) -> Image {
                 let cx = x as f64 + 0.5;
                 let f = flow.at(cx, cy);
                 let (fx, fy) = (f64::from(f[0]), f64::from(f[1]));
-                let pa = a.sample_bilinear_clamped(cx - along * fx, cy - along * fy);
+                let pa = a.sample_bilinear_clamped_f64(cx - along * fx, cy - along * fy);
                 let pb =
-                    b.sample_bilinear_clamped(cx + (1.0 - along) * fx, cy + (1.0 - along) * fy);
+                    b.sample_bilinear_clamped_f64(cx + (1.0 - along) * fx, cy + (1.0 - along) * fy);
                 for c in 0..4 {
                     px[c] = pa[c] + (pb[c] - pa[c]) * w;
                 }
@@ -311,7 +316,7 @@ mod tests {
     use crate::hash_noise;
 
     fn textured(w: u32, h: u32, dx: i64, dy: i64) -> Image {
-        let mut image = Image::new(w, h);
+        let mut image = Image::new(w as usize, h as usize);
         for y in 0..h {
             for x in 0..w {
                 let (fx, fy) = (i64::from(x) - dx, i64::from(y) - dy);

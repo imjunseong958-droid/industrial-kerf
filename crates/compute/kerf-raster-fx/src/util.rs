@@ -25,9 +25,9 @@ impl Plane {
     /// Build from an image by mapping every (premultiplied) pixel.
     pub fn from_image(img: &Image, f: impl Fn(Px) -> f32 + Sync) -> Plane {
         Plane {
-            w: img.width as usize,
-            h: img.height as usize,
-            data: img.data.par_iter().map(|&p| f(p)).collect(),
+            w: img.w,
+            h: img.h,
+            data: img.pixels().par_iter().map(|&p| f(p)).collect(),
         }
     }
     pub fn alpha(img: &Image) -> Plane {
@@ -300,10 +300,13 @@ pub fn split(img: &Image) -> [Plane; 4] {
 /// Join four planes into an image.
 pub fn join(ch: &[Plane; 4]) -> Image {
     let (w, h) = (ch[0].w, ch[0].h);
-    let mut img = Image::new(w as u32, h as u32);
-    img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
-        *px = [ch[0].data[i], ch[1].data[i], ch[2].data[i], ch[3].data[i]];
-    });
+    let mut img = Image::new_encoded(w, h);
+    img.pixels_mut()
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(i, px)| {
+            *px = [ch[0].data[i], ch[1].data[i], ch[2].data[i], ch[3].data[i]];
+        });
     img
 }
 
@@ -357,7 +360,7 @@ pub fn map_xy(img: &mut Image, f: impl Fn(usize, usize, Px) -> Px + Sync) {
 
 /// Build a new image of size `w`×`h` from `f(x, y)` (row-parallel).
 pub fn gen_image(w: u32, h: u32, f: impl Fn(usize, usize) -> Px + Sync) -> Image {
-    let mut img = Image::new(w, h);
+    let mut img = Image::new_encoded(w as usize, h as usize);
     map_xy(&mut img, |x, y, _| f(x, y));
     img
 }
@@ -366,7 +369,7 @@ pub fn gen_image(w: u32, h: u32, f: impl Fn(usize, usize) -> Px + Sync) -> Image
 /// transparent take their colour from a small blur of the surroundings.
 pub fn set_alpha(img: &mut Image, new_a: &Plane) {
     let needs_fill = img
-        .data
+        .pixels()
         .par_iter()
         .zip(new_a.data.par_iter())
         .any(|(p, &a)| p[3] <= 1e-4 && a > 1e-4);
@@ -376,7 +379,7 @@ pub fn set_alpha(img: &mut Image, new_a: &Plane) {
     } else {
         None
     };
-    img.data
+    img.pixels_mut()
         .par_iter_mut()
         .zip(new_a.data.par_iter())
         .enumerate()
@@ -386,7 +389,7 @@ pub fn set_alpha(img: &mut Image, new_a: &Plane) {
             let c = if a > 1e-4 {
                 c
             } else if let Some(f) = &fill {
-                unpremul(f.data[i]).0
+                unpremul(f.pixels()[i]).0
             } else {
                 c
             };
@@ -399,15 +402,15 @@ pub fn set_alpha(img: &mut Image, new_a: &Plane) {
 #[inline]
 pub fn sample(img: &Image, x: f64, y: f64, clamp: bool) -> Px {
     if clamp {
-        img.sample_bilinear_clamped(x, y)
+        img.sample_bilinear_clamped_f64(x, y)
     } else {
-        img.sample_bilinear(x, y)
+        img.sample_bilinear_f64(x, y)
     }
 }
 
 /// Inverse-mapped warp: each output pixel samples the source at `f(x, y)` (pixel centres +0.5).
 pub fn remap(src: &Image, clamp: bool, f: impl Fn(f64, f64) -> Option<(f64, f64)> + Sync) -> Image {
-    let mut out = Image::new(src.width, src.height);
+    let mut out = Image::with_encoding(src.w, src.h, src.encoding);
     out.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
             *px = match f(x as f64 + 0.5, y as f64 + 0.5) {

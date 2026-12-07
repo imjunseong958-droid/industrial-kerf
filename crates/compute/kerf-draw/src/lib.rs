@@ -35,5 +35,5 @@ pub mod text;
 pub mod wipe;
 
 pub use blend::Blend;
-pub use image::{Image, Landing};
+pub use image::{ColorEncoding, FrameBuffer, Image, Landing};
 pub use kerf_geom::{Affine, Affine3, Rect, Vec2};

@@ -84,7 +84,7 @@ fn bicubic(img: &Image, x: f64, y: f64) -> Px {
     let mut o = [0.0f64; 4];
     for (j, wyj) in wy.iter().enumerate() {
         for (i, wxi) in wx.iter().enumerate() {
-            let p = img.get_clamped(x0 as i64 - 1 + i as i64, y0 as i64 - 1 + j as i64);
+            let p = img.get_clamped(x0 as isize - 1 + i as isize, y0 as isize - 1 + j as isize);
             let w = wxi * wyj;
             for c in 0..4 {
                 o[c] += p[c] as f64 * w;
@@ -120,19 +120,19 @@ fn upscale(ctx: &EffectCtx, mut b: Buf) -> Buf {
         if !bilinear_alpha {
             return p;
         }
-        let a = img.sample_bilinear_clamped(x, y)[3];
+        let a = img.sample_bilinear_clamped_f64(x, y)[3];
         let k = if p[3] > 1e-6 { a / p[3] } else { 0.0 };
         [p[0] * k, p[1] * k, p[2] * k, a]
     };
     let mut out = if ctx.adjustment {
         // Scale in place about the layer centre.
         let c = b.to_px(lc);
-        let mut o = Image::new(src.width, src.height);
+        let mut o = Image::with_encoding(src.w, src.h, src.encoding);
         o.rows_mut().for_each(|(y, row)| {
             for (x, px) in row.iter_mut().enumerate() {
                 let sx = c.0 + (x as f64 + 0.5 - c.0) / k;
                 let sy = c.1 + (y as f64 + 0.5 - c.1) / k;
-                *px = if sx < 0.0 || sy < 0.0 || sx > src.width as f64 || sy > src.height as f64 {
+                *px = if sx < 0.0 || sy < 0.0 || sx > src.w as f64 || sy > src.h as f64 {
                     [0.0; 4]
                 } else {
                     up(&src, sx, sy)
@@ -141,10 +141,10 @@ fn upscale(ctx: &EffectCtx, mut b: Buf) -> Buf {
         });
         o
     } else {
-        let w = ((src.width as f64 * k).round() as u32).clamp(1, 16384);
-        let h = ((src.height as f64 * k).round() as u32).clamp(1, 16384);
-        let (kx, ky) = (w as f64 / src.width as f64, h as f64 / src.height as f64);
-        let mut o = Image::new(w, h);
+        let w = ((src.w as f64 * k).round() as usize).clamp(1, 16384);
+        let h = ((src.h as f64 * k).round() as usize).clamp(1, 16384);
+        let (kx, ky) = (w as f64 / src.w as f64, h as f64 / src.h as f64);
+        let mut o = Image::with_encoding(w, h, src.encoding);
         o.rows_mut().for_each(|(y, row)| {
             for (x, px) in row.iter_mut().enumerate() {
                 *px = up(&src, (x as f64 + 0.5) / kx, (y as f64 + 0.5) / ky);
@@ -160,9 +160,9 @@ fn upscale(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if detail > 0.0 {
         let sigma = 0.6 * k;
         let blur = kerf_raster::gaussian_blur(&out, sigma, sigma, true);
-        out.data
+        out.pixels_mut()
             .par_iter_mut()
-            .zip(blur.data.par_iter())
+            .zip(blur.pixels().par_iter())
             .for_each(|(p, q)| {
                 let a = p[3];
                 for c in 0..3 {

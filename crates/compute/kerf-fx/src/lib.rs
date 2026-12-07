@@ -344,9 +344,9 @@ impl RasterStack {
             );
             kerf_draw::mask::coverage(&flat, width as usize, height as usize)
         };
-        let mut image = Image::new(width, height);
+        let mut image = Image::new_encoded(width as usize, height as usize);
         for (index, (pixel, bytes)) in image
-            .data
+            .pixels_mut()
             .iter_mut()
             .zip(rgba.as_chunks::<4>().0.iter())
             .enumerate()
@@ -498,14 +498,15 @@ fn over_black(rgba: &mut [u8]) {
 
 fn write_back(buf: &Buf, rgba: &mut [u8], width: u32, height: u32, scale: f64) {
     let ratio = buf.scale / scale;
-    let (source_width, source_height) = (i64::from(buf.img.width), i64::from(buf.img.height));
+    let (source_width, source_height) = (buf.img.w as i64, buf.img.h as i64);
+    let src_px = buf.img.pixels();
     for y in 0..height {
         let row = ((f64::from(y) * ratio) + buf.offset[1]).round() as i64;
         for x in 0..width {
             let column = ((f64::from(x) * ratio) + buf.offset[0]).round() as i64;
             let pixel = if (0..source_width).contains(&column) && (0..source_height).contains(&row)
             {
-                buf.img.data[(row * source_width + column) as usize]
+                src_px[(row * source_width + column) as usize]
             } else {
                 [0.0; 4]
             };

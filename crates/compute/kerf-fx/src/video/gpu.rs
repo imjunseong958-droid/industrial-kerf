@@ -1126,7 +1126,7 @@ fn kept_lut_picture(frame: &mut Frame<'static>, ops: &[PixelOp]) -> Option<Pictu
         v.to_bits().hash(&mut hasher);
     }
     let key = format!("kerf-fx:lut1d:{w}x{h}:{:016x}", hasher.finish());
-    Some(frame.image_kept(&key, || kerf_draw::Image { w, h, px }))
+    Some(frame.image_kept(&key, || kerf_draw::Image::from_px(w, h, px)))
 }
 
 /// Bit-exact structural + parameter fingerprint of a `PipelineStage` list used as a collision-free

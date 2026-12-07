@@ -91,7 +91,7 @@ fn lumetri_table(curves: &[Option<Vec<f32>>; 9], first: usize, lut: Option<&Lut>
             }
         }
     }
-    Image { w, h: h.max(1), px }
+    Image::from_px(w, h.max(1), px)
 }
 
 impl Lumetri {

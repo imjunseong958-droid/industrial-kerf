@@ -42,10 +42,11 @@ fn edge_preserving(src: &Image, r: f64, range: f32, hard: bool) -> Image {
     let stride = ((r / 6.0).ceil() as i64).max(1);
     let sig_s2 = 2.0 * (r / 2.0).max(0.5).powi(2);
     let sig_r2 = 2.0 * range.max(1e-3).powi(2);
-    let mut out = Image::new(src.width, src.height);
+    let mut out = Image::with_encoding(src.w, src.h, src.encoding);
+    let src_px = src.pixels();
     out.rows_mut().for_each(|(y, row)| {
         for (x, o) in row.iter_mut().enumerate() {
-            let c = src.data[y * src.width as usize + x];
+            let c = src_px[y * src.w + x];
             let cl = plum(c);
             let mut acc = [0.0f32; 4];
             let mut wsum = 0.0f32;
@@ -55,7 +56,7 @@ fn edge_preserving(src: &Image, r: f64, range: f32, hard: bool) -> Image {
                 while dx <= ri {
                     let d2 = (dx * dx + dy * dy) as f64;
                     if d2 <= r * r + 0.5 {
-                        let q = src.get_clamped(x as i64 + dx, y as i64 + dy);
+                        let q = src.get_clamped(x as isize + dx as isize, y as isize + dy as isize);
                         let w = if hard {
                             if (plum(q) - cl).abs() <= range {
                                 1.0

@@ -10,4 +10,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+kerf-color = { path = "../../core/kerf-color" }
+kerf-geom = { path = "../../core/kerf-geom" }
 rayon.workspace = true

@@ -26,7 +26,7 @@ fn picture(w: usize, h: usize) -> Image {
             px.extend_from_slice(&[c[0] * a, c[1] * a, c[2] * a, a]);
         }
     }
-    Image { w, h, px }
+    Image::from_px(w, h, px)
 }
 
 fn context(seconds: f64) -> FxCtx<'static> {

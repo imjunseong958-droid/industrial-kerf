@@ -791,11 +791,7 @@ fn gpu_effects_match_cpu_exactly() {
         return;
     };
     let (w, h) = (67usize, 41usize);
-    let image = Image {
-        w,
-        h,
-        px: picture(w as u32, h as u32),
-    };
+    let image = Image::from_px(w, h, picture(w as u32, h as u32));
     let mut failures = Vec::new();
     for (id, params, steps) in cases() {
         let e = effect(id, &params);
@@ -827,11 +823,7 @@ fn gpu_effect_chains_match_cpu() {
         return;
     };
     let (w, h) = (96usize, 54usize);
-    let image = Image {
-        w,
-        h,
-        px: picture(w as u32, h as u32),
-    };
+    let image = Image::from_px(w, h, picture(w as u32, h as u32));
     let chains: Vec<Vec<EffectInstance>> = vec![
         vec![
             effect(
@@ -942,11 +934,7 @@ fn fused_pointwise_chains_match_cpu_on_gpu() {
         return;
     };
     let (w, h) = (96usize, 54usize);
-    let image = Image {
-        w,
-        h,
-        px: picture(w as u32, h as u32),
-    };
+    let image = Image::from_px(w, h, picture(w as u32, h as u32));
     let chains: Vec<Vec<EffectInstance>> = vec![
         vec![
             effect(
@@ -1072,11 +1060,7 @@ fn spatial_fused_chains_translate_to_opencl_and_match_cpu_on_gpu() {
         return;
     };
     let (w, h) = (96usize, 54usize);
-    let image = Image {
-        w,
-        h,
-        px: picture(w as u32, h as u32),
-    };
+    let image = Image::from_px(w, h, picture(w as u32, h as u32));
     let chains: Vec<(&str, Vec<EffectInstance>)> = vec![
         (
             "resample (crop zoom) + grade",
@@ -1290,11 +1274,7 @@ fn strip_parallel_box_blur_matches_cpu_across_strips() {
         return;
     };
     let (w, h) = (257usize, 149usize);
-    let image = Image {
-        w,
-        h,
-        px: picture(w as u32, h as u32),
-    };
+    let image = Image::from_px(w, h, picture(w as u32, h as u32));
     let cases: &[(&str, FxOp)] = &[
         (
             "horizontal-only repeat=false",
@@ -1416,11 +1396,7 @@ fn egraph_wave2_opencl_lowering_gpu_parity_and_lru_cache() {
     // 2. Real GPU parity (AMD MI250 OpenCL & llvmpipe software) for fiber-bundle E-Graph folding:
     //    (a) `[LinearGain, Homography1, LinearGain2, Homography2, Gamma, Levels, Curves, AscCdl(sat=1)]`
     let (w, h) = (96usize, 54usize);
-    let image = Image {
-        w,
-        h,
-        px: picture(w as u32, h as u32),
-    };
+    let image = Image::from_px(w, h, picture(w as u32, h as u32));
     let src_px: Vec<[f32; 4]> = image.px.as_chunks::<4>().0.to_vec();
 
     let curve_lut = Arc::new(ToneLut1D::from_fn(|x, ch| {
@@ -1585,11 +1561,7 @@ fn wave4_fused_homography_ewa_and_vfx_ewa_match_cpu_and_opencl_lower() {
     };
 
     let (w, h) = (96usize, 64usize);
-    let image = Image {
-        w,
-        h,
-        px: picture(w as u32, h as u32),
-    };
+    let image = Image::from_px(w, h, picture(w as u32, h as u32));
     let src_px: Vec<[f32; 4]> = image.px.as_chunks::<4>().0.to_vec();
 
     // 2. Fused anisotropic projective `HomographyEwa` + `Gamma` matches CPU `eval_spatial_fused`.
@@ -2028,11 +2000,7 @@ fn color_basic_fuses_into_grade_chains_and_crop_minification_uses_gpu_ewa() {
         eprintln!("no GPU; skipping GPU parity check");
         return;
     };
-    let image = Image {
-        w,
-        h,
-        px: picture(w as u32, h as u32),
-    };
+    let image = Image::from_px(w, h, picture(w as u32, h as u32));
     let mut cpu_basic = image.clone();
     cpu_basic.map_encoded(|rgb| corr.apply(rgb));
     let cx0 = cx(Tick::ZERO, 1.0);
