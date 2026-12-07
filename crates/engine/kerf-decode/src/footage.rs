@@ -373,11 +373,11 @@ impl Pictures {
                         to_pic.clone()
                     }
                 } else {
-                    Arc::new(Picture {
-                        w: from_pic.w,
-                        h: from_pic.h,
-                        px: kerf_raster::flow::mix_rgba_slices(&from_pic.px, &to_pic.px, along),
-                    })
+                    Arc::new(Picture::from_px(
+                        from_pic.w,
+                        from_pic.h,
+                        kerf_raster::flow::mix_rgba_slices(&from_pic.px, &to_pic.px, along),
+                    ))
                 }
             }
         };

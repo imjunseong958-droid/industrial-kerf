@@ -38,7 +38,7 @@ pub use value::{ParamUi, Value};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-pub use kerf_raster::Image;
+pub use kerf_raster::{ColorEncoding, FrameBuffer, Image};
 pub use noise::GrainLook;
 /// The box passes a Gaussian blur is made of here, for a kernel that makes the same ones.
 pub use util::box_radii;
@@ -133,17 +133,23 @@ impl Buf {
             self.offset,
             self.scale,
             size,
-            self.img.width,
-            self.img.height,
+            self.img.width(),
+            self.img.height(),
         ) else {
             return;
         };
-        let src = std::mem::replace(&mut self.img, Image::new(w, h));
-        let (sw, sh) = (src.width as usize, src.height as usize);
+        let encoding = self.img.encoding;
+        let src = std::mem::replace(
+            &mut self.img,
+            Image::with_encoding(w as usize, h as usize, encoding),
+        );
+        let (sw, sh) = (src.w, src.h);
+        let src_px = src.pixels();
+        let dst_px = self.img.pixels_mut();
         for y in 0..sh {
             let s = y * sw;
             let d = (y + dy as usize) * w as usize + dx as usize;
-            self.img.data[d..d + sw].copy_from_slice(&src.data[s..s + sw]);
+            dst_px[d..d + sw].copy_from_slice(&src_px[s..s + sw]);
         }
         self.offset[0] += dx as f64;
         self.offset[1] += dy as f64;
@@ -392,7 +398,7 @@ pub(crate) fn run_fx(
     env: EffectEnv,
 ) -> Buf {
     let s = find(id).unwrap_or_else(|| panic!("no effect {id}"));
-    let size = [img.width as f64, img.height as f64];
+    let size = [img.w as f64, img.h as f64];
     let mut params = Params {
         values: s
             .params
@@ -407,7 +413,7 @@ pub(crate) fn run_fx(
     let ctx = EffectCtx {
         params: &params,
         time,
-        layer_size: [img.width as f64, img.height as f64],
+        layer_size: [img.w as f64, img.h as f64],
         seed: 1,
         adjustment: false,
         env,
@@ -431,7 +437,7 @@ mod tests {
     /// keeps alpha in range.
     #[test]
     fn all_effects_run_with_defaults() {
-        let mut img = Image::new(48, 32);
+        let mut img = Image::new_encoded(48, 32);
         for y in 0..32 {
             for x in 0..48 {
                 let a = if (8..40).contains(&x) && (6..26).contains(&y) {
@@ -470,7 +476,7 @@ mod tests {
             assert!(!out.img.is_empty(), "{}", s.id);
             assert!(
                 out.img
-                    .data
+                    .pixels()
                     .iter()
                     .all(|p| p[3].is_finite() && p[3] >= -1e-4 && p[3] <= 1.0001),
                 "{} alpha out of range",

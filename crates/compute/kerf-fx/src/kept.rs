@@ -9,11 +9,11 @@
 //! them and decoded after.
 
 use crate::{spec, value_at};
-use kerf_draw::color::{to_encoded, to_linear};
 use kerf_draw::effect::EffectHost as Host;
 use kerf_model::{Effect, Mask, Param, Time, Value};
 use kerf_raster_fx::{
-    Buf, EffectCtx, EffectEnv, EffectHost, Image, LayerPixels, ParamUi, Params, Value as FxValue,
+    Buf, EffectCtx, EffectEnv, EffectHost, FrameBuffer, LayerPixels, ParamUi, Params,
+    Value as FxValue,
 };
 
 /// The kept effects, by Kerf id.
@@ -650,13 +650,23 @@ pub fn apply(picture: &mut kerf_draw::Image, effect: &Effect, run: &Run) {
             ..EffectEnv::default()
         },
     };
+    let (orig_w, orig_h) = (picture.w, picture.h);
     let buf = Buf {
-        img: encoded(picture),
+        img: std::mem::take(picture).into_srgb_encoded(),
         offset: [0.0; 2],
         scale: per_source,
     };
     let buf = kerf_raster_fx::apply(spec, &ctx, buf);
-    decode_into(&buf, picture, per_source);
+    let ratio = buf.scale / per_source;
+    if buf.offset == [0.0, 0.0]
+        && (ratio - 1.0).abs() < 1e-12
+        && (buf.img.w, buf.img.h) == (orig_w, orig_h)
+    {
+        *picture = buf.img.into_linear_clamped();
+    } else {
+        *picture = FrameBuffer::new(orig_w, orig_h);
+        buf.img.decode_srgb_into_linear(picture, buf.offset, ratio);
+    }
 }
 
 fn text(param: Option<&Param>) -> Option<String> {
@@ -665,62 +675,6 @@ fn text(param: Option<&Param>) -> Option<String> {
             Some(text.clone())
         }
         _ => None,
-    }
-}
-
-/// Kerf's picture as EffectCraft's: premultiplied, sRGB-encoded.
-fn encoded(picture: &kerf_draw::Image) -> Image {
-    let mut image = Image::new(picture.w as u32, picture.h as u32);
-    for (pixel, linear) in image
-        .data
-        .iter_mut()
-        .zip(picture.px.as_chunks::<4>().0.iter())
-    {
-        let alpha = linear[3];
-        *pixel = if alpha <= 1e-6 {
-            [0.0; 4]
-        } else {
-            let channel = |c: f32| to_encoded((c / alpha).max(0.0)) * alpha;
-            [
-                channel(linear[0]),
-                channel(linear[1]),
-                channel(linear[2]),
-                alpha,
-            ]
-        };
-    }
-    image
-}
-
-/// EffectCraft's buffer back over the picture it came from. An effect may
-/// grow the buffer or move its origin; the picture keeps its rectangle.
-fn decode_into(buf: &Buf, picture: &mut kerf_draw::Image, per_source: f64) {
-    let ratio = buf.scale / per_source;
-    let (bw, bh) = (i64::from(buf.img.width), i64::from(buf.img.height));
-    let width = picture.w;
-    for (index, out) in picture.px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let (x, y) = ((index % width) as f64, (index / width) as f64);
-        let column = (x * ratio + buf.offset[0]).round() as i64;
-        let row = (y * ratio + buf.offset[1]).round() as i64;
-        let pixel = if (0..bw).contains(&column) && (0..bh).contains(&row) {
-            buf.img.data[(row * bw + column) as usize]
-        } else {
-            [0.0; 4]
-        };
-        let alpha = pixel[3].clamp(0.0, 1.0);
-        let channel = |c: f32| {
-            if alpha <= 1e-6 {
-                0.0
-            } else {
-                to_linear((c / alpha).max(0.0)) * alpha
-            }
-        };
-        out.copy_from_slice(&[
-            channel(pixel[0]),
-            channel(pixel[1]),
-            channel(pixel[2]),
-            alpha,
-        ]);
     }
 }
 
@@ -746,7 +700,7 @@ impl EffectHost for Adapter<'_> {
             .host
             .picture_at(Time::from_seconds(layer_time)?, effects)?;
         Some(Buf {
-            img: encoded(&picture),
+            img: picture.into_srgb_encoded(),
             offset: [0.0; 2],
             scale: self.per_source,
         })
@@ -776,7 +730,7 @@ mod tests {
                 px.extend_from_slice(&[c[0] * a, c[1] * a, c[2] * a, a]);
             }
         }
-        let image = kerf_draw::Image { w, h, px };
+        let image = kerf_draw::Image::from_px(w, h, px);
         let number = |value: f64| kerf_model::Param::Static(Value::Number(value));
         let flag = |on: bool| kerf_model::Param::Static(Value::Bool(on));
         let choice = |name: &str| kerf_model::Param::Static(Value::Enum(name.into()));
@@ -889,7 +843,7 @@ mod tests {
                 px.extend_from_slice(&[u * a, v * a, (1.0 - u) * a, a]);
             }
         }
-        let image = kerf_draw::Image { w, h, px };
+        let image = kerf_draw::Image::from_px(w, h, px);
         let number = |value: f64| kerf_model::Param::Static(Value::Number(value));
         let choice = |name: &str| kerf_model::Param::Static(Value::Enum(name.into()));
         let choker = |params: Vec<(&str, kerf_model::Param)>| {
@@ -983,7 +937,7 @@ mod tests {
                 ]);
             }
         }
-        let image = kerf_draw::Image { w, h, px };
+        let image = kerf_draw::Image::from_px(w, h, px);
         let number = |value: f64| kerf_model::Param::Static(Value::Number(value));
         let cleaner = |params: Vec<(&str, kerf_model::Param)>| {
             let mut effect = Effect {
@@ -1078,7 +1032,7 @@ mod tests {
                 px.extend_from_slice(&[c[0] * a, c[1] * a, c[2] * a, a]);
             }
         }
-        let image = kerf_draw::Image { w, h, px };
+        let image = kerf_draw::Image::from_px(w, h, px);
         let number = |value: f64| kerf_model::Param::Static(Value::Number(value));
         for (kind, amount, center) in [
             ("straight-zoom", 40.0, (0.5, 0.5)),
@@ -1149,7 +1103,7 @@ mod tests {
                 px.extend_from_slice(&[u * a, v * a, (1.0 - u) * a, a]);
             }
         }
-        let image = kerf_draw::Image { w, h, px };
+        let image = kerf_draw::Image::from_px(w, h, px);
         let number = |name: &str, value: f64| {
             (
                 name.to_owned(),
@@ -1268,7 +1222,7 @@ mod tests {
                 px.extend_from_slice(&[c[0] * a, c[1] * a, c[2] * a, a]);
             }
         }
-        kerf_draw::Image { w, h, px }
+        kerf_draw::Image::from_px(w, h, px)
     }
 
     /// The color effects with kernels, each way they can be set: an id and what a document says of it.
@@ -1687,15 +1641,15 @@ mod tests {
             else {
                 panic!("{id} has no kernel");
             };
-            let mut twin = encoded(&image);
+            let mut twin = image.to_srgb_encoded();
             match &*kept {
                 KeptColor::PhotoFilter(told) => {
-                    for px in &mut twin.data {
+                    for px in twin.pixels_mut() {
                         *px = kerf_kernel::photo_filter(*px, told);
                     }
                 }
                 KeptColor::Unmult(told) => {
-                    for px in &mut twin.data {
+                    for px in twin.pixels_mut() {
                         *px = kerf_kernel::unmult(*px, told);
                     }
                 }
@@ -1703,13 +1657,8 @@ mod tests {
                 KeptColor::Through => {}
                 _ => continue,
             }
-            let twin = Buf {
-                img: twin,
-                offset: [0.0; 2],
-                scale: 1.0,
-            };
             let mut drawn = image.clone();
-            decode_into(&twin, &mut drawn, 1.0);
+            twin.decode_srgb_into_linear(&mut drawn, [0.0; 2], 1.0);
             let mut cpu = image.clone();
             apply(&mut cpu, &effect, &run());
             // (equal rather than the same bits: a zero may come out with another sign)

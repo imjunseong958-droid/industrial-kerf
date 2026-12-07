@@ -1194,11 +1194,7 @@ fn apply_resample(img: &mut Image, r: &Resample) {
             for p in dst_px {
                 px.extend_from_slice(&p);
             }
-            *img = Image {
-                w: img.w,
-                h: img.h,
-                px,
-            };
+            *img = Image::from_px(img.w, img.h, px);
             return;
         }
         (Some(inv), _, false) => resample_cpu(img, inv, r.rect),

@@ -1378,7 +1378,7 @@ mod lumetri_cpu_parity_tests {
                 px.extend_from_slice(&[c[0] * a, c[1] * a, c[2] * a, a]);
             }
         }
-        Image { w, h, px }
+        Image::from_px(w, h, px)
     }
 
     fn effect(params: &[(&str, ParamValue)]) -> EffectInstance {
@@ -1597,11 +1597,7 @@ mod lumetri_cpu_parity_tests {
                 ("vignette_amount", fl(-3.0)),
                 ("vignette_roundness", fl(roundness)),
             ]);
-            let grey = Image {
-                w,
-                h,
-                px: [0.5, 0.5, 0.5, 1.0].repeat(w * h),
-            };
+            let grey = Image::from_px(w, h, [0.5, 0.5, 0.5, 1.0].repeat(w * h));
             let mut cpu = grey.clone();
             lumetri(&mut cpu, &e, &cx);
             let mut op_img = grey;

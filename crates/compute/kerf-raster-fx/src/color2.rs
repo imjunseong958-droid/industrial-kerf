@@ -34,7 +34,7 @@ fn pct() -> ParamUi {
 
 /// Map straight colour + alpha of every pixel (row-parallel).
 fn map_ca(img: &mut Image, f: impl Fn([f32; 3], f32) -> ([f32; 3], f32) + Sync) {
-    img.data.par_iter_mut().for_each(|px| {
+    img.pixels_mut().par_iter_mut().for_each(|px| {
         let (c, a) = unpremul(*px);
         if a <= 0.0 && px[0] == 0.0 && px[1] == 0.0 && px[2] == 0.0 {
             // Fully transparent: only alpha transforms can change it.
@@ -283,7 +283,7 @@ const BINS: usize = 1024;
 
 /// Alpha-weighted histograms of straight R, G, B and luminance.
 fn histograms(img: &Image) -> [Vec<f64>; 4] {
-    img.data
+    img.pixels()
         .par_chunks(4096)
         .map(|chunk| {
             let mut h: [Vec<f64>; 4] = std::array::from_fn(|_| vec![0.0; BINS]);
@@ -435,7 +435,7 @@ pub fn auto_correct_settings(
     let mut gam = [1.0f32; 3];
     if kind == 2 && ctx.params.b("snapNeutralMidtones") {
         let mut sums = [0.0f64; 4];
-        for px in &img.data {
+        for px in img.pixels() {
             let (c, a) = unpremul(*px);
             if a > 1e-4 {
                 for k in 0..3 {
@@ -516,27 +516,31 @@ fn shadow_highlight(ctx: &EffectCtx, mut b: Buf) -> Buf {
     } else {
         gauss_plane(&luma, h_r, h_r)
     };
-    b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
-        let (c, a) = unpremul(*px);
-        if a <= 0.0 {
-            return;
-        }
-        let ws = (1.0 - base_s.data[i] / s_tw).clamp(0.0, 1.0).powi(2);
-        let wh = ((base_h.data[i] - (1.0 - h_tw)) / h_tw)
-            .clamp(0.0, 1.0)
-            .powi(2);
-        let gain = (1.0 + s_amt * ws * 2.0) * (1.0 - h_amt * wh * 0.5);
-        let l = luma709(c[0], c[1], c[2]);
-        let nl = l * gain;
-        let sat = gain.max(1e-3).powf(cc);
-        let mut o = c.map(|v| nl + (v - l) * sat);
-        if mc != 0.0 {
-            let shift = (0.5 + (nl - 0.5) * (1.0 + mc)) - nl;
-            o = o.map(|v| v + shift);
-        }
-        let o = lerp3(o.map(|v| v.max(0.0)), c, blend);
-        *px = premul(o, a);
-    });
+    b.img
+        .pixels_mut()
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(i, px)| {
+            let (c, a) = unpremul(*px);
+            if a <= 0.0 {
+                return;
+            }
+            let ws = (1.0 - base_s.data[i] / s_tw).clamp(0.0, 1.0).powi(2);
+            let wh = ((base_h.data[i] - (1.0 - h_tw)) / h_tw)
+                .clamp(0.0, 1.0)
+                .powi(2);
+            let gain = (1.0 + s_amt * ws * 2.0) * (1.0 - h_amt * wh * 0.5);
+            let l = luma709(c[0], c[1], c[2]);
+            let nl = l * gain;
+            let sat = gain.max(1e-3).powf(cc);
+            let mut o = c.map(|v| nl + (v - l) * sat);
+            if mc != 0.0 {
+                let shift = (0.5 + (nl - 0.5) * (1.0 + mc)) - nl;
+                o = o.map(|v| v + shift);
+            }
+            let o = lerp3(o.map(|v| v.max(0.0)), c, blend);
+            *px = premul(o, a);
+        });
     // Black / White Clip: the adjusted image's extremes (ignoring those fractions of pixels)
     // are mapped back onto the original's, so lifting shadows or recovering highlights doesn't
     // flatten the ends of the tonal range.

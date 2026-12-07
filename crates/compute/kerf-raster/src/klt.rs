@@ -28,19 +28,20 @@ pub struct GrayPyramid {
 /// alpha is ignored: tracking looks at the visible pixels).
 pub fn luma_plane(img: &Image, factor: usize) -> Plane {
     let f = factor.max(1);
-    let w = (img.width as usize).div_ceil(f).max(1);
-    let h = (img.height as usize).div_ceil(f).max(1);
+    let w = img.w.div_ceil(f).max(1);
+    let h = img.h.div_ceil(f).max(1);
     let mut p = Plane::new(w, h, 1);
     if img.is_empty() {
         return p;
     }
+    let src_px = img.pixels();
     p.data.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         for (x, o) in row.iter_mut().enumerate() {
             let mut s = 0.0f32;
             let mut n = 0.0f32;
-            for yy in y * f..((y + 1) * f).min(img.height as usize) {
-                for xx in x * f..((x + 1) * f).min(img.width as usize) {
-                    let px = img.data[yy * img.width as usize + xx];
+            for yy in y * f..((y + 1) * f).min(img.h) {
+                for xx in x * f..((x + 1) * f).min(img.w) {
+                    let px = src_px[yy * img.w + xx];
                     s += 0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2];
                     n += 1.0;
                 }

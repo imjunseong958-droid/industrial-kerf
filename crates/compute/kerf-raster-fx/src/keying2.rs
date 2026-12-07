@@ -55,7 +55,7 @@ fn unmult(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let soft = pr.f("softness").clamp(0.0, 100.0) as f32 / 100.0;
     let decon = pr.b("removeColorMatting");
     let clip = pr.b("clipHdrResults");
-    b.img.data.par_iter_mut().for_each(|px| {
+    b.img.pixels_mut().par_iter_mut().for_each(|px| {
         let (c, a0) = unpremul(*px);
         // Distance from the background colour, and where the ramp starts on that scale.
         let (d, start) = if white {

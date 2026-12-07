@@ -415,11 +415,11 @@ pub(crate) fn preview_compose(ctx: &EffectCtx, b: &mut Buf, orig: &Image) {
     let (x0, x1, y0, y1) = (c.0 - hw, c.0 + hw, c.1 - hh, c.1 + hh);
     let show = ctx.params.b("previewRegion/showBox");
     let col = ctx.params.color("previewRegion/boxColor");
-    let w = b.img.width as usize;
+    let w = b.img.w;
     b.img
-        .data
+        .pixels_mut()
         .par_iter_mut()
-        .zip(orig.data.par_iter())
+        .zip(orig.pixels().par_iter())
         .enumerate()
         .for_each(|(i, (px, o))| {
             let (x, y) = ((i % w) as f64 + 0.5, (i / w) as f64 + 0.5);
@@ -441,18 +441,19 @@ pub(crate) fn preview_compose(ctx: &EffectCtx, b: &mut Buf, orig: &Image) {
 /// Boxes (x, y, size in buffer px) where grain is sampled: the flattest of a grid of
 /// candidate boxes (real grain shows best where the picture has no detail).
 pub(crate) fn sample_boxes(img: &Image, count: usize, size: usize) -> Vec<(usize, usize, usize)> {
-    let (w, h) = (img.width as usize, img.height as usize);
+    let (w, h) = (img.w, img.h);
     let size = size.clamp(3, w.min(h).max(3));
     if w < size || h < size || count == 0 {
         return vec![];
     }
     let low = Plane::luma(img);
+    let img_px = img.pixels();
     let step = (size / 2).max(1);
     let rows: Vec<usize> = (0..=h - size).step_by(step).collect();
     let mut cands: Vec<(f32, usize, usize)> = rows
         .par_iter()
         .flat_map_iter(|&y| {
-            let (low, img) = (&low, &img);
+            let low = &low;
             (0..=w - size).step_by(step).filter_map(move |x| {
                 // Variance of the picture inside the box (the flattest boxes hold the least detail).
                 let (mut s, mut sq, mut n, mut opaque) = (0.0f32, 0.0f32, 0.0f32, true);
@@ -462,7 +463,7 @@ pub(crate) fn sample_boxes(img: &Image, count: usize, size: usize) -> Vec<(usize
                         s += v;
                         sq += v * v;
                         n += 1.0;
-                        opaque &= img.data[yy * w + xx][3] > 0.5;
+                        opaque &= img_px[yy * w + xx][3] > 0.5;
                     }
                 }
                 opaque.then(|| (sq / n - (s / n).powi(2), x, y))
@@ -511,31 +512,35 @@ fn add_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
         return b;
     }
     let orig = b.img.clone();
-    let (w, h) = (b.img.width as usize, b.img.height as usize);
+    let (w, h) = (b.img.w, b.img.h);
     let planes = look.planes(w, h, look.size * b.scale as f32, b.scale, 101);
     let amp = look.intensity * 0.25;
-    b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
-        let (c, a) = unpremul(*px);
-        let weight = look.weight(c);
-        if view == 1 {
-            // Blending Matte: where (and how strongly) the grain applies.
-            let v = weight.clamp(0.0, 1.0);
-            *px = [v, v, v, 1.0];
-            return;
-        }
-        if a <= 0.0 {
-            return;
-        }
-        let raw = if look.mono {
-            [planes[0].data[i]; 3]
-        } else {
-            [planes[0].data[i], planes[1].data[i], planes[2].data[i]]
-        };
-        let g = look.color(raw);
-        let o =
-            [0, 1, 2].map(|k| look.blend(c[k], g[k] * amp * look.channel_intensity[k] * weight));
-        *px = premul(o, a);
-    });
+    b.img
+        .pixels_mut()
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(i, px)| {
+            let (c, a) = unpremul(*px);
+            let weight = look.weight(c);
+            if view == 1 {
+                // Blending Matte: where (and how strongly) the grain applies.
+                let v = weight.clamp(0.0, 1.0);
+                *px = [v, v, v, 1.0];
+                return;
+            }
+            if a <= 0.0 {
+                return;
+            }
+            let raw = if look.mono {
+                [planes[0].data[i]; 3]
+            } else {
+                [planes[0].data[i], planes[1].data[i], planes[2].data[i]]
+            };
+            let g = look.color(raw);
+            let o = [0, 1, 2]
+                .map(|k| look.blend(c[k], g[k] * amp * look.channel_intensity[k] * weight));
+            *px = premul(o, a);
+        });
     if view == 0 {
         preview_compose(ctx, &mut b, &orig);
     }
@@ -554,19 +559,19 @@ fn quant(v: f32) -> u16 {
 /// Per-channel median over a (2r+1)² window of the premultiplied channels (values quantised to
 /// 512 levels in 0..1, edges repeated).
 pub(crate) fn median_image(img: &Image, r: usize) -> Image {
-    let (w, h) = (img.width as usize, img.height as usize);
+    let (w, h) = (img.w, img.h);
     if r == 0 || w == 0 || h == 0 {
         return img.clone();
     }
     let q: Vec<[u16; 4]> = img
-        .data
+        .pixels()
         .par_iter()
         .map(|p| [quant(p[0]), quant(p[1]), quant(p[2]), quant(p[3])])
         .collect();
     let n = (2 * r + 1) * (2 * r + 1);
     let half = n / 2;
     let ri = r as i64;
-    let mut out = Image::new(img.width, img.height);
+    let mut out = Image::with_encoding(w, h, img.encoding);
     out.rows_mut().for_each(|(y, row)| {
         let mut hist = vec![0u32; NB * 4];
         let mut med = [0usize; 4];
@@ -653,9 +658,9 @@ fn dust_scratches(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let on_alpha = ctx.params.b("operateOnAlpha");
     let m = median_image(&b.img, r);
     b.img
-        .data
+        .pixels_mut()
         .par_iter_mut()
-        .zip(m.data.par_iter())
+        .zip(m.pixels().par_iter())
         .for_each(|(o, &mv)| {
             let cand = median_px(*o, mv, on_alpha);
             let diff = (0..4)
@@ -740,7 +745,8 @@ fn grain_level(img: &Image, boxes: &[(usize, usize, usize)]) -> f32 {
 fn grain_std_in(img: &Image, boxes: &[(usize, usize, usize)]) -> f32 {
     /// As far as a Gaussian of 1.5 pixels reads: three boxes of no more than 3 pixels' radius.
     const AROUND: usize = 9;
-    let (w, h) = (img.width as usize, img.height as usize);
+    let (w, h) = (img.w, img.h);
+    let img_px = img.pixels();
     let mut seen = vec![false; w * h];
     let mut sums = [(0.0f64, 0.0f64, 0.0f64); 3];
     for &(x, y, s) in boxes {
@@ -749,7 +755,7 @@ fn grain_std_in(img: &Image, boxes: &[(usize, usize, usize)]) -> f32 {
         let (cw, chh) = (x1 - x0, y1 - y0);
         let straight: Vec<([f32; 3], f32)> = (y0..y1)
             .flat_map(|yy| (x0..x1).map(move |xx| (xx, yy)))
-            .map(|(xx, yy)| unpremul(img.data[yy * w + xx]))
+            .map(|(xx, yy)| unpremul(img_px[yy * w + xx]))
             .collect();
         for (k, sum) in sums.iter_mut().enumerate() {
             let plane = Plane {
@@ -800,7 +806,7 @@ fn remove_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
     }
     if view == 2 {
         b.img
-            .data
+            .pixels_mut()
             .iter_mut()
             .for_each(|p| *p = [1.0, 1.0, 1.0, 1.0]);
         return b;
@@ -818,7 +824,7 @@ fn remove_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let host = ctx.env.host;
         let at = |t: f64| {
             host.and_then(|h| h.self_at(t, ctx.env.effect_index))
-                .filter(|o| o.img.width == b.img.width && o.img.height == b.img.height)
+                .filter(|o| o.img.w == b.img.w && o.img.h == b.img.h)
         };
         let (prev, next) = (at(ctx.time - 1.0 / fps), at(ctx.time + 1.0 / fps));
         let k = (pr
@@ -834,24 +840,28 @@ fn remove_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
             .clamp(0.0, 1.0) as f32;
         let thr = 0.02 + (1.0 - sens) * 0.2;
         if prev.is_some() || next.is_some() {
-            b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
-                let mut acc = *px;
-                let mut n = 1.0;
-                for o in [&prev, &next].into_iter().flatten() {
-                    let q = o.img.data[i];
-                    let d = (0..3).map(|c| (q[c] - px[c]).abs()).fold(0.0f32, f32::max);
-                    if d < thr {
-                        let wgt = 1.0 - d / thr;
-                        for c in 0..4 {
-                            acc[c] += q[c] * wgt;
+            b.img
+                .pixels_mut()
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(i, px)| {
+                    let mut acc = *px;
+                    let mut n = 1.0;
+                    for o in [&prev, &next].into_iter().flatten() {
+                        let q = o.img.pixels()[i];
+                        let d = (0..3).map(|c| (q[c] - px[c]).abs()).fold(0.0f32, f32::max);
+                        if d < thr {
+                            let wgt = 1.0 - d / thr;
+                            for c in 0..4 {
+                                acc[c] += q[c] * wgt;
+                            }
+                            n += wgt;
                         }
-                        n += wgt;
                     }
-                }
-                for c in 0..4 {
-                    px[c] += (acc[c] / n - px[c]) * k;
-                }
-            });
+                    for c in 0..4 {
+                        px[c] += (acc[c] / n - px[c]) * k;
+                    }
+                });
         }
         if amt <= 0.0 && um_amount <= 0.0 {
             if let Some(before) = &before {
@@ -870,11 +880,12 @@ fn remove_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let texture = (pr.f("fineTuning/texture") as f32).clamp(0.0, 1.0);
     let r = (2.0 * b.scale).round().max(1.0) as usize;
     let eps = (0.02 * amt * level).powi(2);
+    let encoding = b.img.encoding;
     let mut ch = split(&b.img);
     // Only Texture reads the planes as they came. The picture is in them now, and a 4K picture is
     // 133 MB that the filter below can use.
     let orig = (amt > 0.0 && texture > 0.0).then(|| ch.clone());
-    b.img.data = Vec::new();
+    b.img.px = Vec::new();
     if amt > 0.0 {
         // Multichannel: all channels are guided by the luminance (correlated noise model);
         // Single Channel: each channel guides itself.
@@ -920,7 +931,8 @@ fn remove_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
         }
     }
     let mut out = join(&ch);
-    out.data.par_iter_mut().for_each(|p| {
+    out.encoding = encoding;
+    out.pixels_mut().par_iter_mut().for_each(|p| {
         let a = p[3];
         for c in 0..3 {
             p[c] = p[c].clamp(0.0, a.max(0.0));
@@ -1117,7 +1129,7 @@ mod tests {
         let ctx = EffectCtx {
             params: &params,
             time,
-            layer_size: [img.width as f64, img.height as f64],
+            layer_size: [img.w as f64, img.h as f64],
             seed: 3,
             adjustment: false,
             env: Default::default(),
@@ -1134,13 +1146,18 @@ mod tests {
     }
 
     fn gray(w: u32, h: u32, v: f32) -> Image {
-        Image::filled(w, h, [v, v, v, 1.0])
+        Image::filled_with(
+            w as usize,
+            h as usize,
+            [v, v, v, 1.0],
+            crate::ColorEncoding::SrgbEncoded,
+        )
     }
 
     #[test]
     fn median_matches_brute_force() {
         let (w, h) = (9u32, 7u32);
-        let mut img = Image::new(w, h);
+        let mut img = Image::new_encoded(w as usize, h as usize);
         for y in 0..h {
             for x in 0..w {
                 let v = |k: u32| ((x * 37 + y * 101 + k * 13) % 511) as f32 / 511.0;
@@ -1149,18 +1166,18 @@ mod tests {
         }
         for r in 1..3usize {
             let m = median_image(&img, r);
-            for y in 0..h as i64 {
-                for x in 0..w as i64 {
+            for y in 0..h as isize {
+                for x in 0..w as isize {
                     for c in 0..4 {
                         let mut vals: Vec<f32> = vec![];
-                        for dy in -(r as i64)..=r as i64 {
-                            for dx in -(r as i64)..=r as i64 {
+                        for dy in -(r as isize)..=r as isize {
+                            for dx in -(r as isize)..=r as isize {
                                 vals.push(img.get_clamped(x + dx, y + dy)[c]);
                             }
                         }
                         vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
                         let want = vals[vals.len() / 2];
-                        let got = m.data[y as usize * w as usize + x as usize][c];
+                        let got = m.pixels()[y as usize * w as usize + x as usize][c];
                         assert!(
                             (want - got).abs() < 1e-4,
                             "r={r} ({x},{y}) c={c}: {want} vs {got}"
@@ -1192,7 +1209,7 @@ mod tests {
         };
         let mut img = gray(size(16), size(20), 0.0);
         for (px, rgb) in img
-            .data
+            .pixels_mut()
             .iter_mut()
             .zip(decoded.stdout.as_chunks::<6>().0.iter())
         {
@@ -1216,7 +1233,7 @@ mod tests {
             eprintln!("KERF_REAL_FOOTAGE is not set");
             return;
         }
-        let (w, h) = (frames[0].width as usize, frames[0].height as usize);
+        let (w, h) = (frames[0].w, frames[0].h);
         let mut truth = gray(w as u32, h as u32, 0.0);
         // What nothing crosses: no frame further from the median than noise goes, in the sky and
         // skyline, the tires and the wall.
@@ -1225,10 +1242,10 @@ mod tests {
             let (x, y) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
             let mut spread = 0.0f32;
             for c in 0..3 {
-                let mut values: Vec<f32> = frames.iter().map(|f| f.data[i][c]).collect();
+                let mut values: Vec<f32> = frames.iter().map(|f| f.pixels()[i][c]).collect();
                 values.sort_by(f32::total_cmp);
                 let median = (values[11] + values[12]) / 2.0;
-                truth.data[i][c] = median;
+                truth.pixels_mut()[i][c] = median;
                 spread = spread.max(
                     values
                         .iter()
@@ -1241,9 +1258,11 @@ mod tests {
         }
         let error = |img: &Image, region: &dyn Fn(usize) -> bool| {
             let (mut se, mut n) = (0.0f64, 0.0f64);
+            let img_px = img.pixels();
+            let truth_px = truth.pixels();
             for i in (0..w * h).filter(|&i| still[i] && region(i)) {
                 for c in 0..3 {
-                    se += f64::from(img.data[i][c] - truth.data[i][c]).powi(2);
+                    se += f64::from(img_px[i][c] - truth_px[i][c]).powi(2);
                 }
                 n += 3.0;
             }
@@ -1252,18 +1271,17 @@ mod tests {
         // The fine detail of the green: what noise adds and a filter takes away.
         let detail = |img: &Image, region: &dyn Fn(usize) -> bool| {
             let (mut sum, mut n) = (0.0f64, 0.0f64);
+            let img_px = img.pixels();
             for y in 1..h - 1 {
                 for x in 1..w - 1 {
                     let i = y * w + x;
                     if !still[i] || !region(i) {
                         continue;
                     }
-                    let around = (img.data[i - 1][1]
-                        + img.data[i + 1][1]
-                        + img.data[i - w][1]
-                        + img.data[i + w][1])
-                        / 4.0;
-                    sum += f64::from(img.data[i][1] - around).powi(2);
+                    let around =
+                        (img_px[i - 1][1] + img_px[i + 1][1] + img_px[i - w][1] + img_px[i + w][1])
+                            / 4.0;
+                    sum += f64::from(img_px[i][1] - around).powi(2);
                     n += 1.0;
                 }
             }

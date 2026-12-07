@@ -141,10 +141,10 @@ pub(crate) fn membrane_core(data: &mut [[f32; 4]], known: &[bool], w: usize, h: 
 /// Membrane fill: `img` with the `hole` pixels replaced by the harmonic interpolation of their
 /// border.
 pub fn membrane_fill(img: &Image, hole: &[bool]) -> Image {
-    let (w, h) = (img.width as usize, img.height as usize);
+    let (w, h) = (img.w, img.h);
     let mut out = img.clone();
     let known: Vec<bool> = hole.iter().map(|h| !*h).collect();
-    membrane_core(&mut out.data, &known, w, h);
+    membrane_core(out.pixels_mut(), &known, w, h);
     out
 }
 
@@ -526,7 +526,7 @@ fn patch_fill_by(
     seed: u32,
     plan: fn(usize, usize, usize, usize, usize) -> Effort,
 ) -> Image {
-    let (w, h) = (img.width as usize, img.height as usize);
+    let (w, h) = (img.w, img.h);
     if !hole.iter().any(|b| *b) || w == 0 || h == 0 {
         return img.clone();
     }
@@ -534,14 +534,15 @@ fn patch_fill_by(
     let fine = Level {
         w,
         h,
-        img: img.data.clone(),
+        img: img.pixels().to_vec(),
         hole: hole.to_vec(),
     };
     if let Some(init) = init {
         let mut l = fine;
+        let init_px = init.pixels();
         for (i, v) in l.img.iter_mut().enumerate() {
             if l.hole[i] {
-                *v = init.data[i];
+                *v = init_px[i];
             }
         }
         let mut nnf = vec![];
@@ -550,11 +551,7 @@ fn patch_fill_by(
             sweeps: 4,
         };
         pm_level(&mut l, &mut nnf, refine, patch, seed);
-        return Image {
-            width: img.width,
-            height: img.height,
-            data: l.img,
-        };
+        return Image::from_pixels(w, h, &l.img, img.encoding);
     }
     // Pyramid: stop while the image is still a few patches across.
     let mut levels = vec![fine];
@@ -638,11 +635,7 @@ fn patch_fill_by(
         );
     }
     let l = levels.swap_remove(0);
-    Image {
-        width: img.width,
-        height: img.height,
-        data: l.img,
-    }
+    Image::from_pixels(w, h, &l.img, img.encoding)
 }
 
 /// Block flow from `a` to `b` with the tiles that touch either hole replaced by the membrane
@@ -652,7 +645,7 @@ fn completed_flow(a: &Image, b: &Image, hole_a: &[bool], hole_b: &[bool]) -> Flo
     if f.v.is_empty() {
         return f;
     }
-    let (w, bs) = (a.width as usize, f.block as usize);
+    let (w, bs) = (a.w, f.block as usize);
     let mut known = vec![true; f.v.len()];
     for (i, k) in known.iter_mut().enumerate() {
         let (c, r) = (i % f.cols, i / f.cols);
@@ -663,7 +656,7 @@ fn completed_flow(a: &Image, b: &Image, hole_a: &[bool], hole_b: &[bool]) -> Flo
         );
         let (x1, y1) = (
             ((c + 1) * bs + bs / 2).min(w),
-            ((r + 1) * bs + bs / 2).min(a.height as usize),
+            ((r + 1) * bs + bs / 2).min(a.h),
         );
         'tile: for y in y0..y1 {
             for x in x0..x1 {
@@ -700,7 +693,7 @@ fn trace(
     max: usize,
 ) -> Option<([f32; 4], usize)> {
     let n = frames.len();
-    let (w, h) = (frames[0].width as f64, frames[0].height as f64);
+    let (w, h) = (frames[0].w as f64, frames[0].h as f64);
     let (mut px, mut py) = (x, y);
     let mut k = t as i64;
     for d in 1..=max {
@@ -733,7 +726,7 @@ fn trace(
                 )
             });
         if ok {
-            return Some((frames[k as usize].sample_bilinear_clamped(px, py), d));
+            return Some((frames[k as usize].sample_bilinear_clamped_f64(px, py), d));
         }
     }
     None
@@ -748,7 +741,7 @@ pub fn fill_frames(frames: &[Image], holes: &[Vec<bool>], patch: usize, seed: u3
     if n == 0 {
         return Vec::new();
     }
-    let (w, h) = (frames[0].width as usize, frames[0].height as usize);
+    let (w, h) = (frames[0].w, frames[0].h);
     // Flows between membrane-filled neighbours, completed inside the holes.
     let pre: Vec<Image> = frames
         .par_iter()
@@ -790,8 +783,9 @@ pub fn fill_frames(frames: &[Image], holes: &[Vec<bool>], patch: usize, seed: u3
                     Some((i, color))
                 })
                 .collect();
+            let img_px = image.pixels_mut();
             for (i, color) in filled {
-                image.data[i] = color;
+                img_px[i] = color;
                 left[i] = false;
             }
             (image, left)
@@ -810,10 +804,11 @@ pub fn fill_frames(frames: &[Image], holes: &[Vec<bool>], patch: usize, seed: u3
             continue;
         };
         let mut warped = image.clone();
+        let warped_px = warped.pixels_mut();
         for i in (0..w * h).filter(|&i| left[i]) {
             let (x, y) = ((i % w) as f64 + 0.5, (i / w) as f64 + 0.5);
             let v = bwd[t - 1].at(x, y);
-            warped.data[i] = previous.sample_bilinear_clamped(x + v[0] as f64, y + v[1] as f64);
+            warped_px[i] = previous.sample_bilinear_clamped_f64(x + v[0] as f64, y + v[1] as f64);
         }
         out.push(patch_fill(image, left, Some(&warped), patch, seed));
     }
@@ -825,7 +820,7 @@ pub fn fill_frames(frames: &[Image], holes: &[Vec<bool>], patch: usize, seed: u3
 
 /// Filled pixels are opaque.
 pub fn opaque_fill(mut img: Image, hole: &[bool]) -> Image {
-    for (p, hl) in img.data.iter_mut().zip(hole) {
+    for (p, hl) in img.pixels_mut().iter_mut().zip(hole) {
         if *hl && p[3] > 1e-6 {
             let a = p[3];
             *p = [p[0] / a, p[1] / a, p[2] / a, 1.0];
@@ -843,12 +838,13 @@ mod tests {
     /// `None`), for values in 0…1.
     pub fn psnr(a: &Image, b: &Image, region: Option<&[bool]>) -> f64 {
         let (mut se, mut n) = (0.0f64, 0.0f64);
-        for i in 0..a.data.len().min(b.data.len()) {
+        let (a_px, b_px) = (a.pixels(), b.pixels());
+        for i in 0..a_px.len().min(b_px.len()) {
             if region.is_some_and(|r| !r[i]) {
                 continue;
             }
             for c in 0..3 {
-                let d = (a.data[i][c] - b.data[i][c]) as f64;
+                let d = (a_px[i][c] - b_px[i][c]) as f64;
                 se += d * d;
             }
             n += 3.0;
@@ -861,7 +857,7 @@ mod tests {
 
     /// A textured background (periodic stripes + blocky noise), shifted by `dx`.
     fn background(w: u32, h: u32, dx: f32) -> Image {
-        let mut img = Image::new(w, h);
+        let mut img = Image::new_encoded(w as usize, h as usize);
         for y in 0..h {
             for x in 0..w {
                 let fx = x as f32 + dx;
@@ -879,7 +875,7 @@ mod tests {
 
     fn cut(img: &Image, hole: &[bool]) -> Image {
         let mut o = img.clone();
-        for (p, h) in o.data.iter_mut().zip(hole) {
+        for (p, h) in o.pixels_mut().iter_mut().zip(hole) {
             if *h {
                 *p = [0.0; 4];
             }
@@ -909,26 +905,27 @@ mod tests {
         // Known pixels are untouched.
         for i in 0..hole.len() {
             if !hole[i] {
-                assert_eq!(pm.data[i], gt.data[i]);
+                assert_eq!(pm.pixels()[i], gt.pixels()[i]);
             }
         }
     }
 
     /// The energy of each pixel off the mean of its neighbours: what a vote averages away.
     fn fine_detail(img: &Image, region: impl Fn(usize) -> bool) -> f64 {
-        let (w, h) = (img.width as usize, img.height as usize);
+        let (w, h) = (img.w, img.h);
+        let img_px = img.pixels();
         let (mut sum, mut n) = (0.0, 0.0);
         for y in 1..h - 1 {
             for x in 1..w - 1 {
                 if !region(y * w + x) {
                     continue;
                 }
-                let around = (img.data[y * w + x - 1][1]
-                    + img.data[y * w + x + 1][1]
-                    + img.data[(y - 1) * w + x][1]
-                    + img.data[(y + 1) * w + x][1])
+                let around = (img_px[y * w + x - 1][1]
+                    + img_px[y * w + x + 1][1]
+                    + img_px[(y - 1) * w + x][1]
+                    + img_px[(y + 1) * w + x][1])
                     / 4.0;
-                sum += f64::from(img.data[y * w + x][1] - around).powi(2);
+                sum += f64::from(img_px[y * w + x][1] - around).powi(2);
                 n += 1.0;
             }
         }
@@ -954,9 +951,9 @@ mod tests {
         let size = |at: usize| {
             u32::from_be_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
         };
-        let mut img = Image::new(size(16), size(20));
+        let mut img = Image::new_encoded(size(16) as usize, size(20) as usize);
         for (px, rgb) in img
-            .data
+            .pixels_mut()
             .iter_mut()
             .zip(decoded.stdout.as_chunks::<6>().0.iter())
         {
@@ -981,7 +978,7 @@ mod tests {
                 eprintln!("KERF_REAL_FOOTAGE is not set");
                 return;
             };
-            let (w, h) = (truth.width as usize, truth.height as usize);
+            let (w, h) = (truth.w, truth.h);
             for (name, [x0, y0, x1, y1]) in [
                 ("tires", [0.70, 0.70, 0.80, 0.88]),
                 ("skyline", [0.40, 0.30, 0.50, 0.45]),
@@ -1015,7 +1012,7 @@ mod tests {
                     detail(&kerf) * 100.0,
                     detail(&searched) * 100.0,
                     detail(&truth) * 100.0,
-                    if kerf.data == searched.data { "the same bytes" } else { "copied below the search" },
+                    if kerf.pixels() == searched.pixels() { "the same bytes" } else { "copied below the search" },
                 );
                 // As close as the search, and keeping at least what it keeps.
                 assert!(

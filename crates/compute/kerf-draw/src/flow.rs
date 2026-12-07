@@ -657,6 +657,7 @@ mod tests {
             w: 32,
             h: 24,
             px: vec![0.0; 7],
+            encoding: crate::ColorEncoding::Linear,
         };
         assert_eq!(interpolate(&broken, &a, 0.5).w, 32);
         // end points and non-finite weights

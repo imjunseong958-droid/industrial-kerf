@@ -121,7 +121,7 @@ fn box_v_into(src: &[Px], out: &mut [Px], w: usize, h: usize, r: usize, repeat: 
 
 /// Run horizontal passes with radii `rx` then vertical passes with radii `ry`.
 fn box_passes(img: &Image, rx: &[usize], ry: &[usize], repeat: bool) -> Image {
-    let (w, h) = (img.width as usize, img.height as usize);
+    let (w, h) = (img.w, img.h);
     let passes: Vec<(bool, usize)> = rx
         .iter()
         .map(|&r| (false, r))
@@ -131,14 +131,14 @@ fn box_passes(img: &Image, rx: &[usize], ry: &[usize], repeat: bool) -> Image {
     if passes.is_empty() || w == 0 || h == 0 {
         return img.clone();
     }
-    let mut a = Image::new(img.width, img.height);
-    let mut b = Image::new(img.width, img.height);
+    let mut a = Image::with_encoding(w, h, img.encoding);
+    let mut b = Image::with_encoding(w, h, img.encoding);
     for (i, &(vertical, r)) in passes.iter().enumerate() {
-        let src: &[Px] = if i == 0 { &img.data } else { &a.data };
+        let src: &[Px] = if i == 0 { img.pixels() } else { a.pixels() };
         if vertical {
-            box_v_into(src, &mut b.data, w, h, r, repeat);
+            box_v_into(src, b.pixels_mut(), w, h, r, repeat);
         } else {
-            box_h_into(src, &mut b.data, w, r, repeat);
+            box_h_into(src, b.pixels_mut(), w, r, repeat);
         }
         std::mem::swap(&mut a, &mut b);
     }
@@ -197,13 +197,13 @@ pub fn directional_blur(img: &Image, angle_deg: f64, length: f64) -> Image {
     let a = angle_deg.to_radians();
     let (dx, dy) = (a.sin(), -a.cos());
     let n = (length.ceil() as usize * 2 + 1).clamp(3, 257);
-    let mut out = Image::new(img.width, img.height);
+    let mut out = Image::with_encoding(img.w, img.h, img.encoding);
     out.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
             let mut acc = [0.0f32; 4];
             for i in 0..n {
                 let t = (i as f64 / (n - 1) as f64 - 0.5) * length;
-                let p = img.sample_bilinear(x as f64 + 0.5 + dx * t, y as f64 + 0.5 + dy * t);
+                let p = img.sample_bilinear_f64(x as f64 + 0.5 + dx * t, y as f64 + 0.5 + dy * t);
                 for c in 0..4 {
                     acc[c] += p[c];
                 }
@@ -220,7 +220,7 @@ pub fn radial_blur(img: &Image, center: (f64, f64), amount: f64, zoom: bool) -> 
         return img.clone();
     }
     let n = 32usize;
-    let mut out = Image::new(img.width, img.height);
+    let mut out = Image::with_encoding(img.w, img.h, img.encoding);
     out.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
             let (vx, vy) = (x as f64 + 0.5 - center.0, y as f64 + 0.5 - center.1);
@@ -234,7 +234,7 @@ pub fn radial_blur(img: &Image, center: (f64, f64), amount: f64, zoom: bool) -> 
                     let (s, c) = (t * amount).to_radians().sin_cos();
                     (center.0 + vx * c - vy * s, center.1 + vx * s + vy * c)
                 };
-                let p = img.sample_bilinear(sx, sy);
+                let p = img.sample_bilinear_f64(sx, sy);
                 for ch in 0..4 {
                     acc[ch] += p[ch];
                 }
@@ -254,24 +254,24 @@ mod tests {
         let mut img = Image::new(64, 64);
         img.set(32, 32, [1.0; 4]);
         let b = gaussian_blur(&img, 4.0, 4.0, false);
-        let sum: f32 = b.data.iter().map(|p| p[3]).sum();
+        let sum: f32 = b.pixels().iter().map(|p| p[3]).sum();
         assert!((sum - 1.0).abs() < 1e-3, "{sum}");
         assert!(b.get(32, 32)[3] < 0.05);
     }
 
     /// Direct (windowed sum) box filter along x or y: the definition the passes must match.
     fn box_ref(img: &Image, r: usize, vertical: bool, repeat: bool) -> Image {
-        let mut out = Image::new(img.width, img.height);
-        let (w, h) = (img.width as i64, img.height as i64);
+        let mut out = Image::with_encoding(img.w, img.h, img.encoding);
+        let (w, h) = (img.w as isize, img.h as isize);
         for y in 0..h {
             for x in 0..w {
                 let mut acc = [0.0f64; 4];
-                for k in -(r as i64)..=(r as i64) {
+                for k in -(r as isize)..=(r as isize) {
                     let (sx, sy) = if vertical { (x, y + k) } else { (x + k, y) };
                     let p = if repeat {
                         img.get_clamped(sx, sy)
                     } else {
-                        img.get(sx, sy)
+                        img.get_or_clear(sx, sy)
                     };
                     for c in 0..4 {
                         acc[c] += p[c] as f64;
@@ -306,7 +306,7 @@ mod tests {
                 for r in [ry, ry / 2] {
                     slow = box_ref(&slow, r, true, repeat);
                 }
-                for (i, (p, q)) in fast.data.iter().zip(&slow.data).enumerate() {
+                for (i, (p, q)) in fast.pixels().iter().zip(slow.pixels()).enumerate() {
                     for c in 0..4 {
                         assert!(
                             (p[c] - q[c]).abs() < 1e-4,

@@ -34,6 +34,7 @@ pub mod motion;
 pub mod pass;
 pub mod pyramid;
 
+pub use kerf_draw::{ColorEncoding, FrameBuffer};
 pub use wgpu;
 
 /// What is kept from frame to frame in textures. At 4K a title's picture is 133 MB, and what it takes to
@@ -2190,9 +2191,15 @@ impl<'a> Frame<'a> {
     ///
     /// Allocates a fresh pooled `WORKING_USAGE` texture (bypassing `self.working`, so no earlier
     /// command in `self.encoder` has touched it) and uploads directly via `queue.write_texture`,
-    /// avoiding a staging texture and full-frame VRAM-to-VRAM copy.
-    pub fn image(&mut self, image: &Image) -> Picture {
-        let (w, h) = (image.w as u32, image.h as u32);
+    /// avoiding a staging texture and full-frame VRAM-to-VRAM copy. Linear [`FrameBuffer`]s upload
+    /// zero-copy; [`ColorEncoding::SrgbEncoded`] buffers are decoded to linear light first so GPU
+    /// textures always uphold their linear-light invariant.
+    pub fn image(&mut self, image: &FrameBuffer) -> Picture {
+        let linear: std::borrow::Cow<'_, FrameBuffer> = match image.encoding {
+            ColorEncoding::Linear => std::borrow::Cow::Borrowed(image),
+            ColorEncoding::SrgbEncoded => std::borrow::Cow::Owned(image.to_linear()),
+        };
+        let (w, h) = (linear.w as u32, linear.h as u32);
         let key = (w, h, WORKING_FORMAT, WORKING_USAGE);
         let texture = self.gpu.texture(key);
         self.gpu.queue.write_texture(
@@ -2202,7 +2209,7 @@ impl<'a> Frame<'a> {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            bytemuck::cast_slice(&image.px),
+            bytemuck::cast_slice(&linear.px),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(w * 16),
@@ -2228,12 +2235,12 @@ impl<'a> Frame<'a> {
 
     /// The picture `make` draws, and that `key` says all that goes into. From the second frame to ask
     /// for it, it stays in a texture of its own and is neither drawn nor sent up again.
-    pub fn image_kept(&mut self, key: &str, make: impl FnOnce() -> Image) -> Picture {
+    pub fn image_kept(&mut self, key: &str, make: impl FnOnce() -> FrameBuffer) -> Picture {
         let gpu = self.gpu;
         if let Some(Kept::Picture(picture)) = gpu.kept().get(key) {
             return picture;
         }
-        let image = make();
+        let image = make().into_linear();
         let (w, h) = (image.w as u32, image.h as u32);
         let bytes = image.w * image.h * 16;
         if !gpu.kept().wants(key, bytes) {
@@ -3279,6 +3286,13 @@ impl<'a> Frame<'a> {
             out
         })?;
         Some(rows)
+    }
+
+    /// Submit the frame and read `picture` back as a linear-light [`FrameBuffer`].
+    pub fn read_framebuffer(self, picture: &Picture) -> Option<FrameBuffer> {
+        let (w, h) = (picture.w as usize, picture.h as usize);
+        let px = self.read_floats(picture)?;
+        Some(FrameBuffer::from_px(w, h, px))
     }
 
     fn encode_finish_grey16(
@@ -4505,11 +4519,7 @@ mod tests {
             return;
         };
         let (w, h) = (160usize, 112usize);
-        let white = Image {
-            w,
-            h,
-            px: vec![1.0f32; w * h * 4],
-        };
+        let white = FrameBuffer::from_px(w, h, vec![1.0f32; w * h * 4]);
 
         // 1. Analytic GPU wipe (full-frame and sub-rect `within`) vs CPU `wipe::coverage_within`.
         for (within, angle, softness, progress) in [
@@ -5638,5 +5648,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn framebuffer_upload_respects_encoding_and_reads_back_linear() {
+        let Some(gpu) = shared() else {
+            return;
+        };
+        let linear = test_picture(32, 24, 1.7);
+        let encoded = linear.to_srgb_encoded();
+        assert_eq!(encoded.encoding, ColorEncoding::SrgbEncoded);
+        let expected_linear = encoded.to_linear();
+
+        let mut f1 = gpu.frame();
+        let p_enc = f1.image(&encoded);
+        let got_enc = f1.read_framebuffer(&p_enc).expect("read encoded upload");
+        assert_eq!(got_enc.encoding, ColorEncoding::Linear);
+        assert_eq!((got_enc.w, got_enc.h), (32, 24));
+        assert_close(&got_enc.px, &expected_linear.px, 1e-6, "srgb upload");
+
+        let mut f2 = gpu.frame();
+        let p_lin = f2.image(&linear);
+        let got_lin = f2.read_framebuffer(&p_lin).expect("read linear upload");
+        assert_eq!(got_lin.encoding, ColorEncoding::Linear);
+        assert_eq!(got_lin, linear);
     }
 }

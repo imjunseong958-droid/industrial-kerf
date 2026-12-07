@@ -87,7 +87,7 @@ fn measure(
     detail: f64,
 ) -> Option<Flow> {
     use kerf_raster::klt::{analysis_factor, track, GrayPyramid, LkOpts};
-    let factor = analysis_factor(cur.width, cur.height, if detailed { 640 } else { 320 });
+    let factor = analysis_factor(cur.width(), cur.height(), if detailed { 640 } else { 320 });
     let pc = GrayPyramid::from_image(cur, factor, 4);
     let (w, h) = (pc.width(), pc.height());
     let base = if detailed { 24.0 } else { 12.0 };
@@ -185,18 +185,14 @@ fn measure(
 }
 
 fn same_grid(nb: Buf, b: &Buf) -> Image {
-    if nb.img.width == b.img.width
-        && nb.img.height == b.img.height
-        && nb.offset == b.offset
-        && nb.scale == b.scale
-    {
+    if nb.img.w == b.img.w && nb.img.h == b.img.h && nb.offset == b.offset && nb.scale == b.scale {
         return nb.img;
     }
     let k = nb.scale / b.scale.max(1e-9);
-    crate::util::gen_image(b.img.width, b.img.height, |x, y| {
+    crate::util::gen_image(b.img.width(), b.img.height(), |x, y| {
         let lx = (x as f64 + 0.5 - b.offset[0]) * k + nb.offset[0];
         let ly = (y as f64 + 0.5 - b.offset[1]) * k + nb.offset[1];
-        nb.img.sample_bilinear(lx, ly)
+        nb.img.sample_bilinear_f64(lx, ly)
     })
 }
 
@@ -230,7 +226,7 @@ fn rolling_shutter(ctx: &EffectCtx, mut b: Buf) -> Buf {
     };
     let dir = ctx.params.e("scanDirection");
     let src = b.img.clone();
-    let (w, h) = (b.img.width as f64, b.img.height as f64);
+    let (w, h) = (b.img.w as f64, b.img.h as f64);
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
             let (fx, fy) = (x as f64 + 0.5, y as f64 + 0.5);
@@ -242,7 +238,7 @@ fn rolling_shutter(ctx: &EffectCtx, mut b: Buf) -> Buf {
             };
             let tau = rate * (s - 0.5);
             let v = flow.at(fx, fy);
-            *px = src.sample_bilinear_clamped(fx + v[0] * tau, fy + v[1] * tau);
+            *px = src.sample_bilinear_clamped_f64(fx + v[0] * tau, fy + v[1] * tau);
         }
     });
     b
@@ -383,7 +379,7 @@ mod tests {
                 t,
                 env,
             );
-            assert_eq!(out.img.data, again.img.data);
+            assert_eq!(out.img.pixels(), again.img.pixels());
         }
         // Pixel Motion Detail changes how many vectors Pixel Motion measures (and still repairs).
         let detail = |d: f64| {
@@ -401,7 +397,7 @@ mod tests {
             .img
         };
         let (fine, coarse) = (detail(100.0), detail(0.0));
-        assert_ne!(fine.data, coarse.data);
+        assert_ne!(fine.pixels(), coarse.pixels());
         assert!(err(&fine) < err(&skewed) * 0.5 && err(&coarse) < err(&skewed) * 0.5);
         let none = run_fx(
             "ec.distort.rollingshutterrepair",
@@ -410,6 +406,6 @@ mod tests {
             t,
             EffectEnv::default(),
         );
-        assert_eq!(none.img.data, skewed.data);
+        assert_eq!(none.img.pixels(), skewed.pixels());
     }
 }
