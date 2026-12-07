@@ -87,9 +87,9 @@ fn printed_operations_replay_to_the_same_project() {
 insert media=m1 src=00:02:00:00 dur=36f at=01:00:02:00 on=V1,A1 as=c3,a3 opacity=0.8 name="cutaway"
 slip c3 +6f
 split c2 at=01:00:08:00 as=c2b
-fx c3 add color.basic saturation=1.2
+fx c3 add kernel.fx p0=1.2
 set c3 scale={0f:1 24f:1.2:ease} reset=opacity
-transition add from=c1 to=c3 fx=dip dur=6f align=start color=#ffffff
+transition add from=c1 to=c3 fx=kernel.transition dur=6f align=start c0=#ffffff
 marker add at=01:00:01:00 dur=12f name="note" note="check \"sync\""
 extract from=01:00:09:00 to=01:00:09:12
 track add V2 video before=V1 name="Overlay"
@@ -174,11 +174,7 @@ end
 
     // 2. Simulate a human GUI edit adding an effect on `sub_1_txt`, then re-run `grid` and `pills`
     //    with updated style/text + `prune=true` in place!
-    let p2 = run(
-        &p1,
-        "use main\nfx sub_1_txt add color.basic exposure=0.25\n",
-    )
-    .project;
+    let p2 = run(&p1, "use main\nfx sub_1_txt add kernel.fx p0=0.25\n").project;
     let p3 = run(
         &p2,
         r#"
@@ -222,8 +218,8 @@ fn batched_multi_line_script_matches_line_by_line_and_attributes_validation_erro
         "overwrite gen=shape@1 at=g1.end dur=24f on=V2 as=g2 fill=#5588bb",
         "set g0 opacity=0.8",
         "set g1 opacity=0.7 parent=g0",
-        "fx g2 add color.basic exposure=0.25",
-        "transition add from=g0 to=g1 fx=dissolve dur=6f",
+        "fx g2 add kernel.fx p0=0.25",
+        "transition add from=g0 to=g1 fx=kernel.transition dur=6f",
         "marker add at=g1.start as=mk1 name=\"cut\"",
         "delete g2",
         "set g0 scale=1.1",

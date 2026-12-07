@@ -1042,7 +1042,8 @@ impl Graph {
                             1 => "sample_2d_aux",
                             2 => "sample_2d_depth",
                             3 => "sample_2d_normal",
-                            _ => "sample_2d_velocity",
+                            4 => "sample_2d_velocity",
+                            _ => "sample_2d_ids",
                         };
                         body.push_str(indent);
                         body.push_str(&format!(

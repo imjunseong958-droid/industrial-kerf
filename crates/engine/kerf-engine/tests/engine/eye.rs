@@ -499,28 +499,27 @@ fn a_clip_made_smaller_and_moved_on_the_program_is_read_where_it_is_put() {
     assert!(deep.contains("`c2`") && deep.contains("in depth"), "{deep}");
     let clear = with_second_clip("      set opacity=0\n", "").unwrap_err();
     assert!(clear.contains("`c2` is clear where it starts"), "{clear}");
-    // An effect that may move the picture is named; a grade is read through.
-    let flipped = with_second_clip("      fx distort.lens@2 curvature=20\n", "x=0.2").unwrap_err();
-    assert!(
-        flipped.contains("`c2` has `distort.lens` on it"),
-        "{flipped}"
-    );
-    let graded = with_second_clip("      fx color.basic@1 exposure=0.3\n", "x=0.2")
-        .unwrap()
-        .guide;
-    assert!(boxes_near(graded.into, [0.6, 0.4, 0.8, 0.6]), "{graded:?}");
-    // A look is the keys and effects it stands for. One that pushes in has the box as
-    // much larger as the clip ends; one that shakes blurs as it goes, and is read through.
-    let pushed = "    clip c1 media=m1 at=0f dur=48f\n      fx look.slow-push@1 amount=0.5 length=47f\n    clip c2 media=m2 at=48f dur=48f\n      fx look.shake@1 hit=24f\n";
-    let look = read(&Scene {
+    // An effect that may move or cut the picture is named.
+    let flipped = with_second_clip(
+        "      fx kernel.fx@1 stdlib=\"optics.lens_distort\" p0=0.2\n",
+        "x=0.2",
+    )
+    .unwrap_err();
+    assert!(flipped.contains("`c2` has `kernel.fx` on it"), "{flipped}");
+    // Keyframed scale pushes in so the box is larger as the clip ends.
+    let pushed = "    clip c1 media=m1 at=0f dur=48f\n      set scale={0f:1 47f:1.5}\n    clip c2 media=m2 at=48f dur=48f\n";
+    let scaled = read(&Scene {
         clips: pushed,
         ..Scene::default()
     })
     .guide;
-    assert!(boxes_near(look.out, [0.35, 0.35, 0.65, 0.65]), "{look:?}");
     assert!(
-        boxes_near(look.into, [0.4, 0.4, 0.6, 0.6]) && near(look.size, 1.0 / 1.5),
-        "{look:?}"
+        boxes_near(scaled.out, [0.35, 0.35, 0.65, 0.65]),
+        "{scaled:?}"
+    );
+    assert!(
+        boxes_near(scaled.into, [0.4, 0.4, 0.6, 0.6]) && near(scaled.size, 1.0 / 1.5),
+        "{scaled:?}"
     );
 }
 
@@ -648,7 +647,7 @@ fn only_where_one_clip_ends_as_the_next_starts_is_a_cut() {
         "    clip c3 media=m1 at=96f dur=24f\n",
         "    clip c4 media=m2 src=6f at=120f dur=24f\n",
         "    clip c5 media=m1 at=144f dur=24f enabled=false\n",
-        "    transition x1 from=c3 to=c4 fx=dissolve@1 dur=6f\n",
+        "    transition x1 from=c3 to=c4 fx=kernel.transition@1 dur=6f stdlib=\"transition.dissolve\"\n",
         "  track V2 video\n",
         "    clip t1 gen=title@1 at=40f dur=20f\n      set text=\"Over\"\n",
         "    clip cam gen=camera@1 at=60f dur=30f\n",
@@ -678,7 +677,10 @@ fn only_where_one_clip_ends_as_the_next_starts_is_a_cut() {
     assert_eq!(found.cuts[0].under, ["t1"]);
     assert!(found.cuts[1].under.is_empty());
     assert_eq!(found.cuts[2].under, ["u2"]);
-    assert_eq!(found.cuts[2].transition.as_deref(), Some("dissolve"));
+    assert_eq!(
+        found.cuts[2].transition.as_deref(),
+        Some("kernel.transition")
+    );
     assert!(found.cuts.iter().all(|cut| cut.read.is_ok()), "{found:?}");
     // Within a range, the cuts that start in it.
     let range = (Rate::FPS_24.time_of(100), Rate::FPS_24.time_of(120));

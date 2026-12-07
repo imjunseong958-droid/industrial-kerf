@@ -93,7 +93,7 @@ fn clips_appended_on_both_sides_under_one_id_are_both_kept() {
                 C2_END,
                 "dur=00:00:03:00\n    \
                  clip c3 media=m1 src=00:00:20:00 at=01:00:07:00 dur=00:00:02:00 link=L2\n    \
-                 transition t1 from=c2 to=c3 fx=dissolve@1 dur=00:00:00:12\n",
+                 transition t1 from=c2 to=c3 fx=kernel.transition@1 dur=00:00:00:12\n",
             ),
             (
                 A1_END,
@@ -110,7 +110,7 @@ fn clips_appended_on_both_sides_under_one_id_are_both_kept() {
                 "dur=00:00:03:00\n    \
                  clip c3 media=m1 src=00:00:30:00 at=01:00:09:00 dur=00:00:02:00 link=L2\n    \
                  clip c4 media=m2 src=00:02:00:00 at=01:00:11:00 dur=00:00:02:00\n    \
-                 transition t1 from=c3 to=c4 fx=dissolve@1 dur=00:00:00:12\n",
+                 transition t1 from=c3 to=c4 fx=kernel.transition@1 dur=00:00:00:12\n",
             ),
             (
                 A1_END,
@@ -135,8 +135,8 @@ sequence s1 name="Main" rate=24 size=1920x1080 audio=48000 start=01:00:00:00
     clip c3 media=m1 src=00:00:20:00 at=01:00:07:00 dur=00:00:02:00 link=L2
     clip c5 media=m1 src=00:00:30:00 at=01:00:09:00 dur=00:00:02:00 link=L3
     clip c4 media=m2 src=00:02:00:00 at=01:00:11:00 dur=00:00:02:00
-    transition t1 from=c2 to=c3 fx=dissolve@1 dur=00:00:00:12
-    transition t2 from=c5 to=c4 fx=dissolve@1 dur=00:00:00:12
+    transition t1 from=c2 to=c3 fx=kernel.transition@1 dur=00:00:00:12
+    transition t2 from=c5 to=c4 fx=kernel.transition@1 dur=00:00:00:12
   track A1 audio
     clip a1 media=m1 src=00:00:10:00 at=01:00:00:00 dur=00:00:04:00 link=L1
     clip a2 media=m1 src=00:00:20:00 at=01:00:07:00 dur=00:00:02:00 link=L2
@@ -292,7 +292,7 @@ fn clips_overlapping_after_the_merge_move_theirs_to_a_free_track() {
             "dur=00:00:03:00\n    \
              clip c3 media=m2 src=00:02:00:00 at=01:00:07:00 dur=00:00:02:00\n    \
              clip c4 media=m2 src=00:03:00:00 at=01:00:09:00 dur=00:00:02:00\n    \
-             transition t1 from=c3 to=c4 fx=dissolve@1 dur=00:00:00:12\n",
+             transition t1 from=c3 to=c4 fx=kernel.transition@1 dur=00:00:00:12\n",
         )],
     );
     let merged = merge(BASE, &ours, &theirs);
@@ -307,7 +307,7 @@ fn clips_overlapping_after_the_merge_move_theirs_to_a_free_track() {
                  track V2 video\n    \
                  clip c5 media=m2 src=00:02:00:00 at=01:00:07:00 dur=00:00:02:00\n    \
                  clip c4 media=m2 src=00:03:00:00 at=01:00:09:00 dur=00:00:02:00\n    \
-                 transition t1 from=c5 to=c4 fx=dissolve@1 dur=00:00:00:12\n",
+                 transition t1 from=c5 to=c4 fx=kernel.transition@1 dur=00:00:00:12\n",
             )]
         )
     );
@@ -323,6 +323,18 @@ fn clips_overlapping_after_the_merge_move_theirs_to_a_free_track() {
 
 #[test]
 fn tracks_added_on_both_sides_merge_or_get_a_fresh_id() {
+    let mut catalog = Catalog::builtin().clone();
+    catalog
+        .define(
+            kerf_model::FxDef::new(
+                "test.matte",
+                kerf_model::FxKind::Effect,
+                kerf_model::Domain::Video,
+                "Test track reference.",
+            )
+            .param(kerf_model::ParamDef::track("matte")),
+        )
+        .unwrap();
     let ours = edit(
         BASE,
         &[
@@ -343,7 +355,7 @@ fn tracks_added_on_both_sides_merge_or_get_a_fresh_id() {
         &[
             (
                 "link=L1\n    clip c2",
-                "link=L1\n      fx key.trackmatte@1 matte=V2\n    clip c2",
+                "link=L1\n      fx test.matte@1 matte=V2\n    clip c2",
             ),
             (
                 "  track A1 audio\n",
@@ -357,7 +369,8 @@ fn tracks_added_on_both_sides_merge_or_get_a_fresh_id() {
             ),
         ],
     );
-    let merged = merge(BASE, &ours, &theirs);
+    let merged =
+        merge_documents(BASE, &ours, &theirs, &catalog).unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(
         merged.text,
         r#"kerf 1
@@ -369,7 +382,7 @@ media m2 path="b.mov" rate=24 dur=00:10:00:00 video=1920x1080 audio=2ch@48000
 sequence s1 name="Main" rate=24 size=1920x1080 audio=48000 start=01:00:00:00
   track V1 video
     clip c1 media=m1 src=00:00:10:00 at=01:00:00:00 dur=00:00:04:00 link=L1
-      fx key.trackmatte@1 matte=V3
+      fx test.matte@1 matte=V3
     clip c2 media=m2 src=00:01:00:00 at=01:00:04:00 dur=00:00:03:00
   track V2 video
     clip c3 gen=solid@1 at=01:00:00:00 dur=00:00:02:00
@@ -391,7 +404,19 @@ sequence s1 name="Main" rate=24 size=1920x1080 audio=48000 start=01:00:00:00
 }
 
 #[test]
-fn a_renamed_marker_takes_the_looks_that_land_on_it_along() {
+fn a_renamed_marker_takes_time_params_that_land_on_it_along() {
+    let mut catalog = Catalog::builtin().clone();
+    catalog
+        .define(
+            kerf_model::FxDef::new(
+                "test.hit",
+                kerf_model::FxKind::Effect,
+                kerf_model::Domain::Video,
+                "Test time reference.",
+            )
+            .param(kerf_model::ParamDef::time("hit", 0.0)),
+        )
+        .unwrap();
     let beat = "name=\"beat\"\n";
     let ours = edit(
         BASE,
@@ -403,20 +428,21 @@ fn a_renamed_marker_takes_the_looks_that_land_on_it_along() {
     let theirs = edit(
         BASE,
         &[
-            (C2_END, "dur=00:00:03:00\n      fx look.flash@1 hit=mk2\n"),
+            (C2_END, "dur=00:00:03:00\n      fx test.hit@1 hit=mk2\n"),
             (
                 beat,
                 "name=\"beat\"\n  marker mk2 at=01:00:05:00 name=\"theirs\"\n",
             ),
         ],
     );
-    let merged = merge(BASE, &ours, &theirs);
+    let merged =
+        merge_documents(BASE, &ours, &theirs, &catalog).unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(
         merged.text,
         edit(
             BASE,
             &[
-                (C2_END, "dur=00:00:03:00\n      fx look.flash@1 hit=mk3\n"),
+                (C2_END, "dur=00:00:03:00\n      fx test.hit@1 hit=mk3\n"),
                 (
                     beat,
                     "name=\"beat\"\n  marker mk2 at=01:00:03:00 name=\"ours\"\n  \
@@ -618,6 +644,18 @@ fn a_sequence_one_side_removed_comes_back_whole_for_a_clip_the_other_nests_it_in
 
 #[test]
 fn a_track_one_side_removed_comes_back_whole_for_an_effect_the_other_reads_it_with() {
+    let mut catalog = Catalog::builtin().clone();
+    catalog
+        .define(
+            kerf_model::FxDef::new(
+                "test.matte",
+                kerf_model::FxKind::Effect,
+                kerf_model::Domain::Video,
+                "Test track reference.",
+            )
+            .param(kerf_model::ParamDef::track("matte")),
+        )
+        .unwrap();
     let base = edit(
         BASE,
         &[(
@@ -628,10 +666,11 @@ fn a_track_one_side_removed_comes_back_whole_for_an_effect_the_other_reads_it_wi
     );
     let matte = (
         "link=L1\n    clip c2",
-        "link=L1\n      fx key.trackmatte@1 matte=V2\n    clip c2",
+        "link=L1\n      fx test.matte@1 matte=V2\n    clip c2",
     );
     let theirs = edit(&base, &[matte]);
-    let merged = merge(&base, BASE, &theirs);
+    let merged =
+        merge_documents(&base, BASE, &theirs, &catalog).unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(merged.text, theirs);
     assert_eq!(
         merged.conflicts,
@@ -706,7 +745,7 @@ fn a_clip_both_sides_added_alike_keeps_its_link_group() {
 fn a_second_transition_on_one_cut_is_dropped() {
     let transition = |id: &str, frames: &str| {
         let line = format!(
-            "dur=00:00:03:00\n    transition {id} from=c1 to=c2 fx=dissolve@1 dur=00:00:00:{frames}\n"
+            "dur=00:00:03:00\n    transition {id} from=c1 to=c2 fx=kernel.transition@1 dur=00:00:00:{frames}\n"
         );
         edit(BASE, &[(C2_END, &line)])
     };

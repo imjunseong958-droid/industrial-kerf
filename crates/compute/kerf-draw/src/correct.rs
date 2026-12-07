@@ -198,17 +198,17 @@ fn vibrance([r, g, b]: [f32; 3], intensity: f32) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kerf_model::Catalog;
 
     fn correction(values: &[(&str, f64)]) -> Correction {
-        let def = Catalog::builtin().fx("color.basic").unwrap();
         Correction::new(&|name| {
             values
                 .iter()
                 .find(|(set, _)| *set == name)
                 .map(|(_, value)| *value)
-                .or_else(|| def.find(name).and_then(|param| param.default.as_number()))
-                .unwrap_or(0.0)
+                .unwrap_or(match name {
+                    "contrast" | "saturation" | "gamma" | "mix" => 1.0,
+                    _ => 0.0,
+                })
         })
     }
 

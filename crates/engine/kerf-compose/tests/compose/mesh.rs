@@ -450,7 +450,8 @@ fn a_mesh_takes_effects_and_masks_on_its_picture_as_the_camera_sees_it() {
     let [red, ..] = pixel(&plain, 160, 90);
     assert!(red > 150, "{red}");
     // An effect is done to what is drawn of it: its colors inverted, and not the black about it.
-    let turned = frame(&thing("      fx channel.invert@2\n"), Pass::Picture);
+    let invert = "      fx kernel.fx@1 code=\"vec4((vec3(1.0) - clamp(color.xyz, vec3(0.0), vec3(1.0))) * step(0.001, color.w), color.w)\"\n";
+    let turned = frame(&thing(invert), Pass::Picture);
     let [r, g, _] = pixel(&turned, 160, 90);
     assert!(g > r, "{r} {g}");
     assert_eq!(pixel(&turned, 10, 10), [0, 0, 0]);
@@ -471,11 +472,7 @@ fn a_mesh_takes_effects_and_masks_on_its_picture_as_the_camera_sees_it() {
             "  track V2 video\n    clip wall gen=solid@1 at=0f dur=24f\n      set color=#0000ff three_d=true scale=0.3 z=-0.2\n"
         )
     };
-    let [.., blue] = pixel(
-        &frame(&behind("      fx channel.invert@2\n"), Pass::Picture),
-        160,
-        90,
-    );
+    let [.., blue] = pixel(&frame(&behind(invert), Pass::Picture), 160, 90);
     assert!(blue > 150, "{blue}");
 }
 

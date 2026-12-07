@@ -270,7 +270,6 @@ fn op_line(project: &Project, steps: Option<&Steps<'_>>, catalog: &Catalog, op: 
         ),
         Op::MaskRemove { clip, name } => format!("mask {clip} remove {name}"),
         Op::FxRemove { clip, index } => format!("fx {clip} remove {}", index + 1),
-        Op::FxFlatten { clip, index } => format!("fx {clip} flatten {}", index + 1),
         Op::FxMove { clip, index, to } => format!("fx {clip} move {} to={}", index + 1, to + 1),
         Op::AddTransition {
             id,

@@ -194,7 +194,7 @@ pub(crate) fn write_atomic(directory: &Path, path: &Path, text: &str) -> Result<
 /// The project kerfd has, and its program sequence (or `sequence`).
 fn project(client: &RuntimeClient, shared: &crate::Shared) -> Result<Project, RuntimeError> {
     let (_, document) = client.get_document(false)?;
-    let catalog = shared.catalog.refresh_or_current();
+    let catalog = shared.catalog();
     kerf_runtime::parse_document_with_catalog(&document, &catalog)
 }
 

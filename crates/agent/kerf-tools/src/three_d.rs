@@ -410,10 +410,9 @@ pub fn plan_fit_3d_in_sequence(
     }
     let clean_box = [x0, y0, x1, y1];
 
-    let catalog =
-        kerf_model::look::load_project_catalog(dir).unwrap_or_else(|_| Catalog::bundled_arc());
+    let catalog = Catalog::builtin();
     let mut resolved = project.clone();
-    kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, dir);
+    kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, catalog, dir);
     let seq = sequence
         .and_then(|sid| resolved.sequences.iter().find(|s| s.id.as_str() == sid))
         .or_else(|| resolved.sequences.first())
@@ -481,7 +480,7 @@ pub fn plan_fit_3d_in_sequence(
         ));
         let spawn_script = lines.join("\n");
         let applied =
-            kerf_lang::apply_script(&resolved, &catalog, &spawn_script).map_err(|diags| {
+            kerf_lang::apply_script(&resolved, catalog, &spawn_script).map_err(|diags| {
                 diags
                     .into_iter()
                     .map(|d| d.message)
@@ -489,11 +488,9 @@ pub fn plan_fit_3d_in_sequence(
                     .join("; ")
             })?;
         let mut next_proj = applied.project;
-        kerf_runtime::resolve_media_paths_with_catalog(&mut next_proj, &catalog, dir);
+        kerf_runtime::resolve_media_paths_with_catalog(&mut next_proj, catalog, dir);
         (new_id, spawn_script, next_proj)
     };
-    let working_project =
-        kerf_model::look::expand(&working_project, &catalog).unwrap_or(working_project);
 
     let res = fit_clip_rigid_4d(
         &working_project,

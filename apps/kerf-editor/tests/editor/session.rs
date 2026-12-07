@@ -2494,42 +2494,17 @@ fn activity_says_what_an_export_made_and_keeps_nothing_empty() {
 }
 
 #[test]
-fn state_tracks_preset_library_looks_and_scope_signal_status() {
+fn state_tracks_scope_signal_status() {
     use kerf_bridge::event::SignalStatus;
 
     let mut state = EditorState::default();
-    assert!(state.looks.is_empty());
     assert_eq!(state.scope_status, None);
 
     state.apply(&event(json!({
         "type": "preset_library",
         "directory": "presets",
-        "presets": [],
-        "looks": [
-            {"path": "presets/looks/Noir.kerflook", "name": "Noir", "id": "look.noir", "version": 1, "effects": 2}
-        ]
+        "presets": []
     })));
-    assert_eq!(state.looks.len(), 1);
-    assert_eq!(state.looks[0].name, "Noir");
-    assert_eq!(state.looks[0].effects, Some(2));
-
-    state.apply(&event(json!({
-        "type": "look_saved",
-        "path": "presets/looks/Noir.kerflook",
-        "id": "look.noir",
-        "version": 1,
-        "effects": 2
-    })));
-    assert!(state.notices.last().unwrap().text.contains("look.noir"));
-
-    state.apply(&event(json!({
-        "type": "look_applied",
-        "path": "presets/looks/Noir.kerflook",
-        "clip": "c1",
-        "fx": "look.noir",
-        "version": 1
-    })));
-    assert!(state.notices.last().unwrap().text.contains("look.noir"));
 
     state.apply(&event(json!({"type": "scope_signal", "status": "hdr"})));
     assert_eq!(state.scope_status, Some(SignalStatus::Hdr));

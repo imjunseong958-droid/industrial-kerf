@@ -108,7 +108,7 @@ fn center(frame: &Frame) -> [u8; 3] {
 }
 
 /// Lifts a dim ramp to the whole range, which shows what levels it really holds.
-const LIFT: &str = "      fx color.levels in_white=48\n";
+const LIFT: &str = "      fx kernel.fx@1 code=\"let s = lin_to_srgb(clamp(color.xyz, vec3(0.0), vec3(1.0))); vec4(srgb_to_lin(clamp(s * (255.0 / 48.0), vec3(0.0), vec3(1.0))), color.w)\"\n";
 
 #[test]
 fn ten_bits_keep_the_levels_a_grade_stretches() {
@@ -221,7 +221,7 @@ fn the_gpu_draws_deep_footage_as_the_cpu_does() {
         (
             &ten,
             " bits=10",
-            "      set scale=0.8\n      fx color.lumetri exposure=0.5\n",
+            "      set scale=0.8\n      fx kernel.fx@1 stdlib=\"grade.basic\" p0=0.5\n",
         ),
         (&hlg, " bits=10 color=rec2100-hlg", "      set scale=0.9\n"),
         (
@@ -321,7 +321,7 @@ fn a_file_encoded_with_the_bt2020_matrix_decodes_with_it() {
 fn a_sixteen_bit_frame_holds_what_an_eight_bit_one_rounds_off() {
     let dir = tempfile::tempdir().expect("a folder");
     let ten = ramp(dir.path(), "ten.mov", "yuv422p10le", "prores_ks");
-    let document = document(&ten, " bits=10", "      fx color.levels in_white=48\n");
+    let document = document(&ten, " bits=10", LIFT);
     for accel in [Accel::Never, Accel::Always] {
         let compositor = compositor(&document, accel);
         let (eight, sixteen) = (compositor.frame(at(6), 1.0), compositor.frame16(at(6), 1.0));

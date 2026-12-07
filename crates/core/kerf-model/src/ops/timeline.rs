@@ -1,7 +1,7 @@
 //! Edits that place, remove, cut, move, and link clips, and the primitives they and the trims
 //! are built from: splitting clips, and opening, closing, and clearing time on tracks.
 
-use super::{fail, keep_looks, Editor, NewClip, Outcome};
+use super::{fail, Editor, NewClip, Outcome};
 use crate::id::Id;
 use crate::model::{Clip, ClipAt};
 use crate::time::Time;
@@ -27,7 +27,6 @@ impl Editor<'_> {
         }
         let mut tails_by_group: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
         let mut tails = Vec::with_capacity(members.len());
-        let (rate, catalog) = (self.project.sequences[s].rate, self.catalog);
         for (t, id) in members {
             let tail_id = match &named {
                 Some((clip, tail)) if clip == id => tail.clone(),
@@ -45,7 +44,6 @@ impl Editor<'_> {
             let track = &mut self.project.sequences[s].tracks[*t];
             let offset = at - track.clips[c].start;
             let mut tail = track.clips[c].split_off(offset, tail_id.clone());
-            keep_looks(&mut tail, offset, rate, catalog);
             if let Some(group) = tail.link.take() {
                 tails_by_group
                     .entry(group)
@@ -291,7 +289,6 @@ impl Editor<'_> {
         if !inside.is_empty() {
             self.split_all(s, &inside, to, None);
         }
-        let (rate, catalog) = (self.project.sequences[s].rate, self.catalog);
         for &t in tracks {
             let clips = &self.project.sequences[s].tracks[t].clips;
             let overlapping: Vec<Id> = if self.sorted_non_overlapping {
@@ -329,7 +326,6 @@ impl Editor<'_> {
                 } else {
                     let clip = &mut self.project.sequences[s].tracks[t].clips[c];
                     clip.move_head(to - clip_start);
-                    keep_looks(clip, to - clip_start, rate, catalog);
                     self.mark_clip_layout_changed(&id);
                 }
             }

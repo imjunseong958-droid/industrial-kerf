@@ -70,6 +70,7 @@ fn all_stdlib_kernels_compile_emit_wgsl_and_evaluate_finitely() {
             depth: Some(ImageView::new(&depth, w, h)),
             normal: Some(ImageView::new(&normal, w, h)),
             velocity: Some(ImageView::new(&velocity, w, h)),
+            ids: Some(ImageView::new(&color, w, h)),
             uniforms: &uniforms,
         };
         let img = compiled.eval_image(&ctx);
@@ -131,6 +132,7 @@ fn operator_monoid_fusion_matches_sequential_and_cancels_color_gauge() {
         depth: None,
         normal: None,
         velocity: None,
+        ids: None,
         uniforms: &u0,
     });
     let img1 = c1.eval_image(&EvalContext {
@@ -139,6 +141,7 @@ fn operator_monoid_fusion_matches_sequential_and_cancels_color_gauge() {
         depth: None,
         normal: None,
         velocity: None,
+        ids: None,
         uniforms: &u1,
     });
     let seq_out = c2.eval_image(&EvalContext {
@@ -147,6 +150,7 @@ fn operator_monoid_fusion_matches_sequential_and_cancels_color_gauge() {
         depth: None,
         normal: None,
         velocity: None,
+        ids: None,
         uniforms: &u2,
     });
 
@@ -169,6 +173,7 @@ fn operator_monoid_fusion_matches_sequential_and_cancels_color_gauge() {
         depth: None,
         normal: None,
         velocity: None,
+        ids: None,
         uniforms: &u_fused,
     });
 
@@ -217,6 +222,7 @@ fn dual_ad_matches_finite_differences_across_spatial_aov_and_transition_kernels(
             depth: None,
             normal: None,
             velocity: None,
+            ids: None,
             uniforms: &u_base,
         },
         11,
@@ -237,6 +243,7 @@ fn dual_ad_matches_finite_differences_across_spatial_aov_and_transition_kernels(
             depth: None,
             normal: None,
             velocity: None,
+            ids: None,
             uniforms: &u_plus,
         },
         11,
@@ -249,6 +256,7 @@ fn dual_ad_matches_finite_differences_across_spatial_aov_and_transition_kernels(
             depth: None,
             normal: None,
             velocity: None,
+            ids: None,
             uniforms: &u_minus,
         },
         11,
@@ -279,6 +287,7 @@ fn dual_ad_matches_finite_differences_across_spatial_aov_and_transition_kernels(
             depth: Some(ImageView::new(&depth, w, h)),
             normal: None,
             velocity: None,
+            ids: None,
             uniforms: &u_fog,
         },
         14,
@@ -298,6 +307,7 @@ fn dual_ad_matches_finite_differences_across_spatial_aov_and_transition_kernels(
             depth: Some(ImageView::new(&depth, w, h)),
             normal: None,
             velocity: None,
+            ids: None,
             uniforms: &u_fp,
         },
         14,
@@ -310,6 +320,7 @@ fn dual_ad_matches_finite_differences_across_spatial_aov_and_transition_kernels(
             depth: Some(ImageView::new(&depth, w, h)),
             normal: None,
             velocity: None,
+            ids: None,
             uniforms: &u_fm,
         },
         14,
@@ -344,6 +355,7 @@ fn dual_ad_matches_finite_differences_across_spatial_aov_and_transition_kernels(
             depth: None,
             normal: None,
             velocity: None,
+            ids: None,
             uniforms: &u_mid,
         },
         18,
@@ -367,6 +379,7 @@ fn dual_ad_matches_finite_differences_across_spatial_aov_and_transition_kernels(
             depth: None,
             normal: None,
             velocity: None,
+            ids: None,
             uniforms: &u_up,
         },
         18,
@@ -379,6 +392,7 @@ fn dual_ad_matches_finite_differences_across_spatial_aov_and_transition_kernels(
             depth: None,
             normal: None,
             velocity: None,
+            ids: None,
             uniforms: &u_dn,
         },
         18,
@@ -430,6 +444,7 @@ fn parser_and_numeric_edge_cases() {
         depth: None,
         normal: None,
         velocity: None,
+        ids: None,
         uniforms: &uniforms,
     };
     assert_eq!(p_if.eval_pixel(&ctx, 0, 0), [1.0, 0.0, 0.0, 1.0]);

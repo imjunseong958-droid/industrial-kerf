@@ -1206,22 +1206,15 @@ fn effect_reference(catalog: &kerf_model::Catalog, id: &str) -> Result<Value, Mc
     };
     let id = id.as_str();
     let fx = catalog.fx(id).ok_or_else(|| {
-        let message = match kerf_model::catalog::retired(id) {
-            Some(_) => kerf_model::catalog::unknown("effect", id),
-            None => {
-                let names = catalog
-                    .all()
-                    .map(|fx| fx.id.as_str())
-                    .chain(clip_properties().map(|param| param.name.as_str()));
-                match kerf_model::catalog::nearest(id, names) {
-                    Some(near) => {
-                        format!("no effect `{id}` in the catalog; did you mean `{near}`?")
-                    }
-                    None => format!(
-                        "no effect `{id}` in the catalog; `effects` finds one by what it does"
-                    ),
-                }
+        let names = catalog
+            .all()
+            .map(|fx| fx.id.as_str())
+            .chain(clip_properties().map(|param| param.name.as_str()));
+        let message = match kerf_model::catalog::nearest(id, names) {
+            Some(near) => {
+                format!("no effect `{id}` in the catalog; did you mean `{near}`?")
             }
+            None => format!("no effect `{id}` in the catalog; `effects` finds one by what it does"),
         };
         McpError::new(McpCode::InvalidArguments, message)
     })?;
@@ -1302,7 +1295,7 @@ fn find_fx(
 fn clip_properties() -> impl Iterator<Item = &'static kerf_model::ParamDef> {
     [kerf_model::Domain::Video, kerf_model::Domain::Audio]
         .into_iter()
-        .flat_map(|domain| kerf_model::Catalog::bundled().props(domain).iter())
+        .flat_map(|domain| kerf_model::Catalog::builtin().props(domain).iter())
 }
 
 /// The clip properties whose name or guidance match `words`, best first: what no effect does, such as a

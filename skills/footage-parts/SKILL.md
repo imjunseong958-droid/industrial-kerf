@@ -50,13 +50,12 @@ description: Change a part of filmed footage with the models set up, cutting a t
 - A matte does not cover a thing's shadow or reflection. Where the footage
   shows one, give the line that takes out `reach=`, in pixels, as far as it
   goes from the thing; without it the shadow stays where the thing was.
-- A thing is a layer by its matte, in the document: the footage on a low
-  track, the same footage on a track over it, shown through a third (`fx
-  <clip> add key.trackmatte@1 matte=<track> composite=matte-luma`), and on
-  the third the matte's media, the track turned off (`track set <track>
-  enabled=false`). The three clips are at one `at` for one `dur`, each
-  frame of the matte over its own of the footage. What is put between the
-  two of the footage stands behind the thing.
+- A thing can be isolated either by clip masks (`mask`), by luminance keying
+  (`fx <clip> add kernel.fx@1 stdlib="matte.luma"` on the clip's own luminance
+  with `p0=low p1=high p2=invert`), or in a 3D scene via exact `Pass::Ids`
+  isolation on `gen=camera@1` (`fx <cam> add kernel.fx@1 stdlib="optics.id_isolate"`).
+  Keep the background plate on a lower track and place anything meant to stand
+  behind the subject on a track between the plate and the foreground layer.
 - A layer that is moved, resized, or left out shows what was behind it, and
   the footage under it still has the thing there. Do not leave that: make a
   plate, the footage with the thing taken out, and once it is made put it

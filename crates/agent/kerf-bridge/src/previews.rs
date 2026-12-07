@@ -493,7 +493,7 @@ pub(crate) fn run(
     let found = find_clip(&project, &request.clip);
     let width = request.width.clamp(16, MAX_WIDTH) & !1;
     let mut picture: Option<Option<Picture>> = None;
-    let catalog = shared.catalog.refresh_or_current();
+    let catalog = shared.catalog();
     for entry in &request.effects {
         if shared.closed.load(Ordering::SeqCst)
             || shared.effect_previews.load(Ordering::SeqCst) != generation

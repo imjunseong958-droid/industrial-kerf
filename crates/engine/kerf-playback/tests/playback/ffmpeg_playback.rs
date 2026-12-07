@@ -354,14 +354,14 @@ fn raster_effects_play_live_inside_the_letterbox() {
         .status()
         .expect("run ffmpeg fixture");
     assert!(status.success(), "fixture ffmpeg process failed");
-    // A wide picture in a square sequence, lightened to white.
+    // A wide picture in a square sequence, lightened to white via kernel.fx@1.
     let text = format!(
         "kerf 1\nproject name=\"Live effects\"\n\
          media source-a path=\"{}\" rate=10 dur=4f video=64x36\n\
          sequence s1 rate=10 size=64x64 audio=48000\n\
          \x20 track video-1 video\n\
          \x20   clip clip-a media=source-a src=0f at=0f dur=4f\n\
-         \x20     fx color.huesaturation lightness=100\n",
+         \x20     fx kernel.fx@1 code=\"let m = step(0.05, luma(color.xyz)); vec4(mix(color.xyz, vec3(1.0), m), color.w)\"\n",
         source.display()
     );
     let project = kerf_lang::parse_document(&text, kerf_model::Catalog::builtin())
@@ -369,13 +369,14 @@ fn raster_effects_play_live_inside_the_letterbox() {
         .project;
     assert_eq!(
         kerf_playback::preview_plan(&project).mode,
-        kerf_core::preview::PreviewMode::NativeExact
+        kerf_core::preview::PreviewMode::Composited
     );
-    let session = PlaybackSession::open(
+    let session = crate::Composited::open(
         project,
         PlaybackConfig::default()
             .with_audio_enabled(false)
-            .with_frame_size(64, 64),
+            .with_frame_size(64, 64)
+            .with_composited(true),
     )
     .expect("open playback session");
     session.play().expect("play");
@@ -580,30 +581,27 @@ fn masked_clips_play_live_as_the_compositor_draws_them() {
         }
         (most, total as f64 / (left.len() / 4 * 3) as f64)
     };
-    // Every shape, mode, and setting, an animated feather, and an effect
-    // after the masks.
-    for (masks, effects) in [
+    // Every shape, mode, and setting, including an animated feather, runs live
+    // on native playback; adding `kernel.fx@1` routes through composited playback.
+    for (masks, effects, expected_mode) in [
         (
             "\x20     mask k1 ellipse=0.45,0.5,0.35,0.42 feather={0f:2 10f:12} expansion=3\n\
              \x20     mask k2 points=\"0.1,0.1 0.9,0.2 0.6,0.9\" mode=subtract opacity=0.7\n\
              \x20     mask k3 rect=0.2,0.1,0.95,0.8 mode=intersect inverted=true feather=4\n",
             "",
+            kerf_core::preview::PreviewMode::NativeExact,
         ),
         (
             "\x20     mask k1 rect=0.15,0.2,0.8,0.85 mode=subtract expansion=-2 feather=6\n\
              \x20     mask k2 ellipse=0.5,0.5,0.2,0.3 opacity=0.6\n\
              \x20     mask k3 points=\"0.5,0 1,1 0,1\" mode=none\n",
-            "\x20     fx color.curves rgb=\"0,0 0.3,1 1,1\"\n",
+            "\x20     fx kernel.fx@1 code=\"let a = color.w; let rgb = color.xyz / max(a, 1e-5); vec4(min(rgb * 3.33, vec3(1.0)) * a, a)\"\n",
+            kerf_core::preview::PreviewMode::Composited,
         ),
     ] {
         let masked = project(masks, effects);
         let plan = kerf_playback::preview_plan(&masked);
-        assert_eq!(
-            plan.mode,
-            kerf_core::preview::PreviewMode::NativeExact,
-            "{:?}",
-            plan.reasons
-        );
+        assert_eq!(plan.mode, expected_mode, "{:?}", plan.reasons);
         // The masks clear a good part of the picture.
         let whole = drawn(&project("", effects), 1.0);
         let cut = whole
@@ -615,18 +613,31 @@ fn masked_clips_play_live_as_the_compositor_draws_them() {
             .filter(|(whole, masked)| (0..3).any(|c| whole[c].abs_diff(masked[c]) > 32))
             .count();
         assert!(cut > 96 * 54 / 5, "{effects:?}: {cut}");
-        // Live playback clears the same part, edges and feathers included,
+        // Playback clears the same part, edges and feathers included,
         // at full size and at the half a smaller viewer plays.
         for (width, height, scale) in [(96, 54, 1.0), (48, 27, 0.5)] {
-            let session = PlaybackSession::open(
-                masked.clone(),
-                PlaybackConfig::default()
-                    .with_audio_enabled(false)
-                    .with_frame_size(width, height),
-            )
-            .expect("open playback session");
-            session.seek(0.5).expect("seek");
-            let live = next_frame(&session, |time| (time - 0.5).abs() < 1e-6);
+            let live = if expected_mode == kerf_core::preview::PreviewMode::Composited {
+                let session = crate::Composited::open(
+                    masked.clone(),
+                    PlaybackConfig::default()
+                        .with_audio_enabled(false)
+                        .with_frame_size(width, height)
+                        .with_composited(true),
+                )
+                .expect("open playback session");
+                session.seek(0.5).expect("seek");
+                next_frame(&session, |time| (time - 0.5).abs() < 1e-6)
+            } else {
+                let session = PlaybackSession::open(
+                    masked.clone(),
+                    PlaybackConfig::default()
+                        .with_audio_enabled(false)
+                        .with_frame_size(width, height),
+                )
+                .expect("open playback session");
+                session.seek(0.5).expect("seek");
+                next_frame(&session, |time| (time - 0.5).abs() < 1e-6)
+            };
             let drawn = drawn(&masked, scale);
             assert_eq!((live.width, live.height), (drawn.width, drawn.height));
             let (most, mean) = difference(&live.pixels, &drawn.rgba);

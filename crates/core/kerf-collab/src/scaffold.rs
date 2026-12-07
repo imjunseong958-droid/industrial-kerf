@@ -48,7 +48,7 @@ project.kerf.tmp
 /// the document held steps still has stays text.
 pub fn gitattributes(lfs: bool) -> String {
     let mut text = String::from(
-        "*.kerf merge=kerf\n*.kerflook text eol=lf\n*.kerfpreset text eol=lf\n\
+        "*.kerf merge=kerf\n*.kerfpreset text eol=lf\n\
          *.kerfrecipe text eol=lf\n",
     );
     if lfs {

@@ -15,7 +15,7 @@ use crate::{
     RenderJob, RenderRange, RuntimeError, RuntimeRequest, RuntimeResponse, StartRenderOptions,
     StateSnapshot,
 };
-use kerf_model::{Catalog, Project, ProjectCatalog};
+use kerf_model::{Catalog, Project};
 use kerf_protocol::SOURCE_VERSION;
 use projection::{collab_error, merge_driver, Undo};
 use proposals::{bound_bases, freshness_at, made_on, proposal_entry};
@@ -157,8 +157,6 @@ struct Runtime {
     _lock: RuntimeLock,
     project_path: PathBuf,
     journal_path: PathBuf,
-    /// Project-scoped catalog holding built-ins plus this project's `.kerflook`s.
-    catalog: ProjectCatalog,
     /// What a commit replaces as one unit.
     state: DurableState,
     import_warnings: Vec<String>,
@@ -208,21 +206,9 @@ fn truncate_after_checkpoint(journal: &Path) {
 // The reducer is private to the actor; the public surface is
 // `RuntimeHandle`.
 impl Runtime {
-    /// Current project-scoped catalog snapshot.
+    /// Built-in catalog snapshot.
     fn catalog(&self) -> Arc<Catalog> {
-        self.catalog.current()
-    }
-
-    /// Reload the looks beside the project when they changed since they
-    /// were last loaded. One that does not read leaves this runtime's
-    /// catalog as it was, and edits that use it say so.
-    fn refresh_looks(&self) {
-        if let Err(error) = self.catalog.refresh() {
-            log::warn!(
-                "{}: the project's looks were not loaded again: {error}",
-                self.directory().display()
-            );
-        }
+        Catalog::builtin_arc()
     }
 
     pub fn snapshot(&self) -> StateSnapshot {
@@ -476,9 +462,6 @@ impl Runtime {
     }
 
     fn execute(&mut self, request: RuntimeRequest) -> Result<RuntimeResponse, RuntimeError> {
-        // Looks another process added, as an applied preset's, join the
-        // catalog edits are checked with before checking project.kerf.
-        self.refresh_looks();
         self.refresh_projection_status();
         match request {
             RuntimeRequest::GetState { sequence } => {

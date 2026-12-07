@@ -980,7 +980,7 @@ class Sequence:
         to_clip: ClipRef | str,
         *,
         id: str | None = None,
-        fx: str = "dissolve@1",
+        fx: str = "kernel.transition@1",
         dur: str | int | float = "12f",
         align: str = "center",
         track: str | None = None,

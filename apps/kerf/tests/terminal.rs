@@ -1063,17 +1063,17 @@ fn direct_check_and_catalog_work_without_kerfd() {
     );
 
     // Catalog lookup by exact id and by property kind.
-    let (stdout, stderr, ok) = kerf_direct(&["catalog", "color.basic", "--json"]);
-    assert!(ok, "kerf catalog color.basic failed: {stderr}");
+    let (stdout, stderr, ok) = kerf_direct(&["catalog", "kernel.fx", "--json"]);
+    assert!(ok, "kerf catalog kernel.fx failed: {stderr}");
     let fx: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(fx["id"], "color.basic");
+    assert_eq!(fx["id"], "kernel.fx");
     assert!(
         fx["params"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|p| p["name"] == "exposure"),
-        "expected exposure param in color.basic: {fx}"
+            .any(|p| p["name"] == "mix"),
+        "expected mix param in kernel.fx: {fx}"
     );
 
     let (stdout, stderr, ok) = kerf_direct(&["catalog", "--kind", "prop", "--json"]);
@@ -1753,7 +1753,7 @@ fn agentic_dsl_inspect_framing_auto_handles_and_edit_macros() {
         "  track V1 video\n",
         "    clip sc1 seq=s_char src=0f at=0f dur=24f\n",
         "    clip sc2 seq=s_next src=0f at=24f dur=24f\n",
-        "    transition t1 from=sc1 to=sc2 fx=dissolve@1 dur=6f align=center\n",
+        "    transition t1 from=sc1 to=sc2 fx=kernel.transition@1 dur=6f align=center\n",
     );
     std::fs::write(&doc_path, doc_v1).unwrap();
 
@@ -1998,7 +1998,7 @@ proj = kerf.Project("PySdkTest", dir=proj_dir, rate=24, size=(320, 180))
 seq = proj.sequence("main")
 bg1 = seq.shape("bg1", width=2.2, height=1.1, fill="#161b2a", track="V1", at="0f", dur="12f")
 bg2 = seq.shape("bg2", width=2.2, height=1.1, fill="#1e2438", track="V1", at="12f", dur="12f")
-seq.transition(bg1, bg2, fx="dissolve@1", dur="6f")
+seq.transition(bg1, bg2, fx="kernel.transition@1", dur="6f")
 hero = seq.mesh("hero", file=glb_path, height=1.2, z=1.4, track="V2", dur="24f")
 if has_vision_deps:
     seq.mesh("mold", file=mold_glb, height=0.5, x=0.35, z=1.0, track="V3", dur="24f")
@@ -2744,7 +2744,7 @@ fn python_sdk_stages_non_destructive_proposals_and_reconciles_live_clips_in_plac
     let project_kerf = dir.path().join("project.kerf");
     std::fs::write(
         &project_kerf,
-        "kerf 1\nproject name=\"UserEdit\"\nsequence s1 rate=24 size=320x180\n  track V1 video\n    clip user_bg gen=solid@1 at=0f dur=48f\n      set color=#112233\n      fx color.basic@1 exposure=0.25\n  track V_title video\n    clip user_title gen=title@1 at=0f dur=24f\n      set text=\"Keep Me\"\n",
+        "kerf 1\nproject name=\"UserEdit\"\nsequence s1 rate=24 size=320x180\n  track V1 video\n    clip user_bg gen=solid@1 at=0f dur=48f\n      set color=#112233\n      fx kernel.fx@1 p0=0.25\n  track V_title video\n    clip user_title gen=title@1 at=0f dur=24f\n      set text=\"Keep Me\"\n",
     )
     .unwrap();
 
@@ -2767,7 +2767,7 @@ scene.save(glb_path)
 proj = kerf.Project("UserEdit", dir=proj_dir, rate=24, size=(320, 180))
 seq = proj.sequence("s1", rate=24, size=(320, 180))
 cube = seq.mesh("cube1", file="assets/cube.glb", track="V_3d", at="0f", dur="48f", y=0.1, z=2.0)
-cube.fx("color.basic@1", saturation=1.1)
+cube.fx("kernel.fx@1", mix=0.8)
 seq.camera("cam1", at="0f", dur="48f", track="CAM", look_at=cube)
 
 # 1. Dry-run stages nothing.
@@ -2783,13 +2783,13 @@ assert p1["version"] == 1 and p1["proposalId"]
 # 3. Accept v1 via kerf CLI and confirm untouched user clips survive.
 proj._run_kerf(["--dir", str(proj_dir), "--kerfd", os.environ["KERFD_BIN"], "accept", "--yes"])
 doc_after_v1 = (proj_dir / "project.kerf").read_text(encoding="utf-8")
-assert "clip user_bg" in doc_after_v1 and "exposure=0.25" in doc_after_v1
+assert "clip user_bg" in doc_after_v1 and "p0=0.25" in doc_after_v1
 assert "clip user_title" in doc_after_v1 and "Keep Me" in doc_after_v1
 assert "clip cube1" in doc_after_v1 and "clip cam1" in doc_after_v1
 
 # 4. Mutate ALREADY-ACCEPTED clip and re-stage -> must reconcile in-place without id.retired or dup fx!
 cube.set(y=0.35)
-cube._node.effects[0] = ("color.basic@1", {"saturation": 1.35})
+cube._node.effects[0] = ("kernel.fx@1", {"mix": 0.65})
 p2 = proj.stage_proposal(author="python-sdk")
 assert p2["ok"] is True and p2["version"] == 1
 
@@ -2800,7 +2800,7 @@ assert p2_v2["ok"] is True and p2_v2["version"] == 2 and p2_v2["supersedes"] == 
 proj._run_kerf(["--dir", str(proj_dir), "--kerfd", os.environ["KERFD_BIN"], "accept", "--yes"])
 doc_after_v2 = (proj_dir / "project.kerf").read_text(encoding="utf-8")
 assert doc_after_v2.count("clip cube1 ") == 1
-assert doc_after_v2.count("saturation=1.35") == 1
+assert doc_after_v2.count("mix=0.65") == 1
 assert "y=0.15" in doc_after_v2
 assert "clip user_bg" in doc_after_v2 and "Keep Me" in doc_after_v2
 

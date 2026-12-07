@@ -441,12 +441,11 @@ fn sequence_hash(project: &Project, directory: &Path, id: &str, only_filmed: boo
         .filter(|candidate| media.contains(candidate.id.as_str()))
         .cloned()
         .collect();
-    let catalog = kerf_model::look::load_project_catalog(directory)
-        .unwrap_or_else(|_| kerf_model::Catalog::bundled_arc());
+    let catalog = kerf_model::Catalog::builtin();
     let mut hasher = Sha256::new();
     hasher.update(kerf_lang::print_document(
         &part,
-        &catalog,
+        catalog,
         kerf_lang::PrintOptions::default(),
     ));
     for played in &part.media {

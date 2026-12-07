@@ -142,9 +142,6 @@ pub fn compile_program(
     catalog: &Catalog,
     options: &ProgramOptions,
 ) -> Result<CompiledProgram> {
-    // Looks draw as the built-ins they stand for.
-    let expanded = kerf_model::look::expand(project, catalog).map_err(ProgramError::Invalid)?;
-    let project = &expanded;
     let sequence = program_sequence(project, options.sequence.as_deref())?;
     let (from, to) = match options.range {
         Some((from, to)) => {
@@ -381,13 +378,7 @@ impl<'a> Graph<'a> {
             let (before, after) = transition.split_at_cut(rate);
             let (start, end) = (cut - before, cut + after);
             let reveal = match transition.fx.as_str() {
-                "dip" => {
-                    let middle = start + Time::from_flicks((end - start).flicks() / 2);
-                    shown[from].to = middle;
-                    shown[to].from = middle;
-                    continue;
-                }
-                "dissolve" | "wipe" => Reveal::Picture,
+                "kernel.transition" => Reveal::Picture,
                 "crossfade" => Reveal::Crossfade {
                     equal_power: self.choice(&transition.params, "crossfade", "curve")
                         == "equal-power",

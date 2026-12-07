@@ -1,6 +1,6 @@
 //! The clip's effects: a card each, folded to its head or open on its
-//! parameters, switched off or removed; Look save/apply from `presets/looks/`;
-//! and Add Effect…, the list of effects with live `EffectPreviews` thumbnails.
+//! parameters, switched off or removed; and Add Effect…, the list of effects
+//! with live `EffectPreviews` thumbnails.
 
 use super::catalog::catalog;
 use super::clip::{name_id, Field, Inspected, Target};
@@ -13,8 +13,8 @@ use editor_ui::motion;
 use editor_ui::theme::{self, height, radius, space, text};
 use editor_ui::ui;
 use gpui::{
-    div, img, prelude::*, px, AnimationExt, AnyElement, ClickEvent, Context, DismissEvent, Div,
-    Entity, Focusable, ImageSource, ObjectFit, Stateful, Subscription, Window,
+    div, img, prelude::*, px, AnimationExt, AnyElement, ClickEvent, Context, Div, Entity,
+    Focusable, ImageSource, ObjectFit, Stateful, Subscription, Window,
 };
 use kerf_bridge::event::{EffectPreview, ViewEffect};
 use kerf_bridge::{Command, EditOp, EffectPreviewsRequest, PreviewEffect};
@@ -92,7 +92,6 @@ impl InspectorView {
         );
         search.read(cx).focus(window);
         self.addings_opened += 1;
-        self.look_menu = None;
         self.adding = Some(Adding {
             search,
             opened: self.addings_opened,
@@ -183,96 +182,7 @@ impl InspectorView {
         self.close_adding(window, cx);
     }
 
-    /// Opens the inline Look name input to save the current clip's effect stack (`Command::LookSave`).
-    fn open_save_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving_look.is_some() {
-            self.saving_look = None;
-            cx.notify();
-            return;
-        }
-        self.look_menu = None;
-        let input =
-            cx.new(|cx| TextInput::new(cx, "Look name (Enter to save)").with_style(text::CONTROL));
-        let sub = cx.subscribe_in(
-            &input,
-            window,
-            |this, input, event: &InputEvent, window, cx| match event {
-                InputEvent::Submit => {
-                    let name = input.read(cx).text().trim().to_owned();
-                    let clip_id = this.clip.clone();
-                    this.saving_look = None;
-                    window.blur();
-                    if !name.is_empty()
-                        && let Some(clip_id) = clip_id
-                    {
-                        this.session.update(cx, |session, cx| {
-                            session.save_look(clip_id, name, false);
-                            cx.notify();
-                        });
-                    }
-                    cx.notify();
-                }
-                InputEvent::Cancel => {
-                    this.saving_look = None;
-                    window.blur();
-                    cx.notify();
-                }
-                InputEvent::Changed => {}
-            },
-        );
-        input.read(cx).focus(window);
-        self.saving_look = Some((input, sub));
-        cx.notify();
-    }
-
-    /// Opens or closes the saved Looks picker menu (`Command::LookApply`).
-    fn toggle_look_menu(&mut self, clip_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.look_menu.take().is_some() {
-            cx.notify();
-            return;
-        }
-        self.saving_look = None;
-        let looks = self.session.read(cx).state.looks.clone();
-        if looks.is_empty() {
-            return;
-        }
-        let this = cx.entity().downgrade();
-        let items: Vec<ui::MenuItem> = looks
-            .into_iter()
-            .filter(|look| look.error.is_none())
-            .map(|look| {
-                let this = this.clone();
-                let clip_id = clip_id.clone();
-                let path = look.path.clone();
-                let label = match look.effects {
-                    Some(count) if count > 0 => format!("{} ({count})", look.name),
-                    _ => look.name,
-                };
-                ui::MenuItem::new(label).on_choose(move |_, cx| {
-                    let _ = this.update(cx, |view, cx| {
-                        view.look_menu = None;
-                        view.session.update(cx, |session, cx| {
-                            session.apply_look(clip_id.clone(), path.clone());
-                            cx.notify();
-                        });
-                        cx.notify();
-                    });
-                })
-            })
-            .collect();
-        if items.is_empty() {
-            return;
-        }
-        let menu = cx.new(|cx| ui::Menu::new(items, window, cx).width(180.0).from_keys());
-        let sub = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
-            this.look_menu = None;
-            cx.notify();
-        });
-        self.look_menu = Some((menu, sub));
-        cx.notify();
-    }
-
-    /// The section: Add Effect…, Save/Apply Look, and a card for each effect in the stack.
+    /// The section: Add Effect… and a card for each effect in the stack.
     pub(super) fn effects_section(
         &self,
         clip: &Inspected,
@@ -280,76 +190,17 @@ impl InspectorView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         clip.domain.as_deref()?;
-        let has_looks = !self.session.read(cx).state.looks.is_empty();
-        let can_save = !clip.effects.is_empty();
-        let clip_for_menu = clip.id.clone();
-
-        let mut actions = div().relative().flex().items_center().gap(px(space::S2));
-        if has_looks {
-            actions = actions.child(
-                ui::button("apply-look", "Looks ▾")
-                    .small()
-                    .ghost()
-                    .tooltip("Apply a saved Look preset to this clip")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.toggle_look_menu(clip_for_menu.clone(), window, cx)
-                    })),
-            );
-        }
-        if can_save {
-            actions = actions.child(
-                ui::button("save-look", "Save Look")
-                    .small()
-                    .ghost()
-                    .tooltip("Save this clip's effects stack to presets/looks/")
-                    .on_click(cx.listener(|this, _, window, cx| this.open_save_look(window, cx))),
-            );
-        }
-        actions = actions.child(
-            ui::button("add-effect", "Add Effect…")
-                .small()
-                .ghost()
-                .icon(Icon::Plus)
-                .on_click(cx.listener(|this, _, window, cx| this.open_adding(window, cx))),
-        );
-        if let Some((menu, _)) = &self.look_menu {
-            actions = actions.child(
-                div()
-                    .absolute()
-                    .top(px(height::H28))
-                    .right_0()
-                    .child(menu.clone()),
-            );
-        }
+        let add = ui::button("add-effect", "Add Effect…")
+            .small()
+            .ghost()
+            .icon(Icon::Plus)
+            .on_click(cx.listener(|this, _, window, cx| this.open_adding(window, cx)));
 
         let mut section = div().flex().flex_col().child(section_head(
             "Effects".to_owned(),
             Some(clip.effects.len()),
-            Some(actions.into_any_element()),
+            Some(add.into_any_element()),
         ));
-
-        if let Some((input, _)) = &self.saving_look {
-            let focused = input.focus_handle(cx).is_focused(window);
-            section = section.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S6))
-                    .px(px(space::S12))
-                    .pb(px(space::S6))
-                    .child(field_frame(input, focused, height::H24).flex_1())
-                    .child(
-                        ui::icon_button("cancel-save-look", Icon::Close)
-                            .size(height::H20)
-                            .tooltip("Cancel")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.saving_look = None;
-                                window.blur();
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
 
         if clip.effects.is_empty() {
             section = section.child(note("None yet.".to_owned()));

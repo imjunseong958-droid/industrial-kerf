@@ -355,32 +355,22 @@ impl Area {
     }
 }
 
-/// Where a definition's code came from, for the places that still run
-/// effects their own way: the graph, playback of plain cuts, and the editor's
-/// previews. The compositor does not ask: it finds every effect by id
-/// (`kerf_draw::effect::PictureEffect`).
+/// Where a definition's code runs: the graph (audio/generators) or Kerf's unified
+/// programmable kernel engine (`kernel.fx` / `kernel.transition`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Engine {
-    /// Lowered into the render graph.
+    /// Lowered into the render graph or compositor generator path.
     #[default]
     Graph,
-    /// Run on the clip's source pixels before the clip is placed, as a
-    /// raster effect from EffectCraft.
-    Raster,
-    /// Drawn by Kerf's own renderer alone (`kerf-fx`), as the transitions
-    /// carried from FilmCraft are.
+    /// Executed by Kerf's unified programmable kernel runtime (`kerf-kernel` / GPU).
     Kerf,
-    /// A look (`crate::look`), expanded into built-ins before drawing.
-    Look,
 }
 
 impl Engine {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Graph => "graph",
-            Self::Raster => "raster",
             Self::Kerf => "kerf",
-            Self::Look => "look",
         }
     }
 }
@@ -390,12 +380,12 @@ pub struct FxDef {
     pub id: Id,
     pub kind: FxKind,
     pub domain: Domain,
-    /// Where the definition is listed, such as `Color Correction`.
+    /// Where the definition is listed, such as `Kernel`.
     pub category: String,
     pub engine: Engine,
     pub params: Vec<ParamDef>,
     pub doc: String,
-    /// The version documents name it by (`blur.gaussian@1`). It goes up
+    /// The version documents name it by (`kernel.fx@1`). It goes up
     /// when the same parameters draw a different picture.
     pub version: u32,
     /// The oldest version whose documents it still reads; they are drawn
@@ -453,26 +443,19 @@ impl FxDef {
                 _ => Area::Motion,
             };
         }
-        if self.id.as_str().starts_with("look.grade.") {
-            return Area::Color;
-        }
         match self.id.as_str().split('.').next().unwrap_or_default() {
             "color" | "channel" => Area::Color,
             "image" => Area::Image,
-            "blur" | "distort" | "key" | "light" | "matte" | "noise" | "stylize" | "time"
-            | "vr" => Area::Vfx,
-            "generate" | "look" | "mesh" | "perspective" | "shape" | "text" | "transform" => {
-                Area::Motion
-            }
+            "kernel" | "blur" | "distort" | "key" | "light" | "matte" | "noise" | "stylize"
+            | "time" | "vr" => Area::Vfx,
+            "generate" | "mesh" | "perspective" | "shape" | "text" | "transform" => Area::Motion,
             _ => Area::Edit,
         }
     }
 
     pub fn new(id: &str, kind: FxKind, domain: Domain, doc: &str) -> Self {
         Self {
-            id: Id::new(id).expect(
-                "definitions are made from the bundled tables and from looks, whose ids are valid",
-            ),
+            id: Id::new(id).expect("built-in catalog definitions have valid ids"),
             kind,
             domain,
             category: String::new(),
@@ -526,8 +509,6 @@ impl FxDef {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Catalog {
     fx: BTreeMap<Id, FxDef>,
-    /// The looks defined, by id and version.
-    looks: BTreeMap<(Id, u32), crate::look::Look>,
     video_props: Vec<ParamDef>,
     audio_props: Vec<ParamDef>,
     mask_props: Vec<ParamDef>,
@@ -537,7 +518,6 @@ impl Catalog {
     pub fn new(video_props: Vec<ParamDef>, audio_props: Vec<ParamDef>) -> Self {
         Self {
             fx: BTreeMap::new(),
-            looks: BTreeMap::new(),
             video_props,
             audio_props,
             mask_props: mask_props(),
@@ -593,230 +573,28 @@ impl Catalog {
         self.mask_props.iter().find(|param| param.name == name)
     }
 
-    /// The built-in effects and the looks bundled with Kerf.
-    ///
-    /// Immutable process-wide baseline; project-local looks are layered onto this
-    /// per project via [`Catalog::with_looks`] and [`crate::look::ProjectCatalog`].
+    /// The built-in feature catalog.
     pub fn builtin() -> &'static Self {
-        Self::bundled()
+        static BUILTIN: OnceLock<Catalog> = OnceLock::new();
+        BUILTIN.get_or_init(builtin_catalog)
     }
 
-    /// The built-in effects and the looks bundled with Kerf.
+    /// Shared `Arc` view of the built-in catalog.
+    pub fn builtin_arc() -> Arc<Self> {
+        static BUILTIN_ARC: OnceLock<Arc<Catalog>> = OnceLock::new();
+        Arc::clone(BUILTIN_ARC.get_or_init(|| Arc::new(Self::builtin().clone())))
+    }
+
+    /// Alias for [`Catalog::builtin`].
     pub fn bundled() -> &'static Self {
-        static BUNDLED: OnceLock<Catalog> = OnceLock::new();
-        BUNDLED.get_or_init(builtin_catalog)
+        Self::builtin()
     }
 
-    /// Shared `Arc` view of the bundled catalog, reused across projects with no custom looks.
+    /// Alias for [`Catalog::builtin_arc`].
     pub fn bundled_arc() -> Arc<Self> {
-        static BUNDLED_ARC: OnceLock<Arc<Catalog>> = OnceLock::new();
-        Arc::clone(BUNDLED_ARC.get_or_init(|| Arc::new(Self::bundled().clone())))
-    }
-
-    /// Build a scoped catalog layering `looks` (a project's local looks) on top of the
-    /// bundled catalog, without mutating any process-global state or leaking memory.
-    /// A look that does not check, or claims an id and version another look has, is an
-    /// error that names both.
-    pub fn with_looks(looks: Vec<crate::look::Look>) -> Result<Arc<Self>, String> {
-        if looks.is_empty() {
-            return Ok(Self::bundled_arc());
-        }
-        let mut catalog = Self::bundled().clone();
-        for look in looks {
-            catalog.define_look(look)?;
-        }
-        Ok(Arc::new(catalog))
-    }
-
-    /// Add a look: it checks against the built-in effects, and lists as an
-    /// effect or transition of its own. Versions of one look sit side by
-    /// side; the catalog lists the newest.
-    pub fn define_look(&mut self, look: crate::look::Look) -> Result<(), String> {
-        look.check(self).map_err(|error| error.to_string())?;
-        let key = (look.id.clone(), look.version);
-        if let Some(other) = self.looks.get(&key) {
-            return Err(format!(
-                "`{}@{}` is defined twice: in {} and in {}",
-                look.id, look.version, other.source, look.source
-            ));
-        }
-        match self.fx.get(&look.id) {
-            Some(def) if def.engine != Engine::Look => {
-                return Err(format!(
-                    "{}: `{}` is a built-in effect",
-                    look.source, look.id
-                ));
-            }
-            Some(def) => {
-                let oldest = def.reads_from.min(look.version);
-                if look.version > def.version {
-                    let mut newest = look.def(self);
-                    newest.reads_from = oldest;
-                    self.fx.insert(look.id.clone(), newest);
-                } else if let Some(def) = self.fx.get_mut(&look.id) {
-                    def.reads_from = oldest;
-                }
-            }
-            None => {
-                self.fx.insert(look.id.clone(), look.def(self));
-            }
-        }
-        self.looks.insert(key, look);
-        Ok(())
-    }
-
-    /// The look `id` at `version`, if it is one.
-    pub fn look(&self, id: &str, version: u32) -> Option<&crate::look::Look> {
-        let id = Id::new(id).ok()?;
-        self.looks.get(&(id, version))
-    }
-
-    /// Every look defined, every version.
-    pub fn looks(&self) -> impl Iterator<Item = &crate::look::Look> {
-        self.looks.values()
+        Self::builtin_arc()
     }
 }
-
-/// The looks bundled with Kerf: ordinary look files.
-const BUNDLED_LOOKS: &[(&str, &str)] = &[
-    (
-        "grade-teal-warm.kerflook",
-        include_str!("../looks/grade-teal-warm.kerflook"),
-    ),
-    (
-        "grade-night-exterior.kerflook",
-        include_str!("../looks/grade-night-exterior.kerflook"),
-    ),
-    (
-        "grade-golden-dusk.kerflook",
-        include_str!("../looks/grade-golden-dusk.kerflook"),
-    ),
-    (
-        "grade-steel-blue.kerflook",
-        include_str!("../looks/grade-steel-blue.kerflook"),
-    ),
-    (
-        "grade-hard-sun.kerflook",
-        include_str!("../looks/grade-hard-sun.kerflook"),
-    ),
-    (
-        "grade-faded-print.kerflook",
-        include_str!("../looks/grade-faded-print.kerflook"),
-    ),
-    (
-        "grade-silver-retention.kerflook",
-        include_str!("../looks/grade-silver-retention.kerflook"),
-    ),
-    (
-        "grade-cross-processed.kerflook",
-        include_str!("../looks/grade-cross-processed.kerflook"),
-    ),
-    (
-        "grade-warm-negative.kerflook",
-        include_str!("../looks/grade-warm-negative.kerflook"),
-    ),
-    (
-        "grade-neutral-mono.kerflook",
-        include_str!("../looks/grade-neutral-mono.kerflook"),
-    ),
-    (
-        "grade-hard-mono.kerflook",
-        include_str!("../looks/grade-hard-mono.kerflook"),
-    ),
-    (
-        "grade-sepia.kerflook",
-        include_str!("../looks/grade-sepia.kerflook"),
-    ),
-    (
-        "grade-cold-mono.kerflook",
-        include_str!("../looks/grade-cold-mono.kerflook"),
-    ),
-    (
-        "grade-lift-shadows.kerflook",
-        include_str!("../looks/grade-lift-shadows.kerflook"),
-    ),
-    (
-        "grade-protect-highlights.kerflook",
-        include_str!("../looks/grade-protect-highlights.kerflook"),
-    ),
-    (
-        "grade-half-saturation.kerflook",
-        include_str!("../looks/grade-half-saturation.kerflook"),
-    ),
-    (
-        "grade-boost-vibrance.kerflook",
-        include_str!("../looks/grade-boost-vibrance.kerflook"),
-    ),
-    (
-        "grade-legal-range.kerflook",
-        include_str!("../looks/grade-legal-range.kerflook"),
-    ),
-    ("film.kerflook", include_str!("../looks/film.kerflook")),
-    (
-        "flash-cut.kerflook",
-        include_str!("../looks/flash-cut.kerflook"),
-    ),
-    ("flash.kerflook", include_str!("../looks/flash.kerflook")),
-    ("noir.kerflook", include_str!("../looks/noir.kerflook")),
-    ("pop-in.kerflook", include_str!("../looks/pop-in.kerflook")),
-    ("shake.kerflook", include_str!("../looks/shake.kerflook")),
-    (
-        "slow-push.kerflook",
-        include_str!("../looks/slow-push.kerflook"),
-    ),
-    ("whip.kerflook", include_str!("../looks/whip.kerflook")),
-    ("whip-2.kerflook", include_str!("../looks/whip-2.kerflook")),
-    ("wobble.kerflook", include_str!("../looks/wobble.kerflook")),
-    (
-        "zoom-pulse.kerflook",
-        include_str!("../looks/zoom-pulse.kerflook"),
-    ),
-    (
-        "zoom-through.kerflook",
-        include_str!("../looks/zoom-through.kerflook"),
-    ),
-    (
-        "zoom-through@2.kerflook",
-        include_str!("../looks/zoom-through@2.kerflook"),
-    ),
-    (
-        "flip-motion.kerflook",
-        include_str!("../looks/flip-motion.kerflook"),
-    ),
-    (
-        "spin-3d.kerflook",
-        include_str!("../looks/spin-3d.kerflook"),
-    ),
-    (
-        "spinback-3d.kerflook",
-        include_str!("../looks/spinback-3d.kerflook"),
-    ),
-    (
-        "pop-motion.kerflook",
-        include_str!("../looks/pop-motion.kerflook"),
-    ),
-    (
-        "pull-motion.kerflook",
-        include_str!("../looks/pull-motion.kerflook"),
-    ),
-    (
-        "spin-motion.kerflook",
-        include_str!("../looks/spin-motion.kerflook"),
-    ),
-    (
-        "spring-motion.kerflook",
-        include_str!("../looks/spring-motion.kerflook"),
-    ),
-    (
-        "travel-motion.kerflook",
-        include_str!("../looks/travel-motion.kerflook"),
-    ),
-    (
-        "stretch.kerflook",
-        include_str!("../looks/stretch.kerflook"),
-    ),
-    ("frame.kerflook", include_str!("../looks/frame.kerflook")),
-];
 
 fn mask_props() -> Vec<ParamDef> {
     vec![
@@ -1023,91 +801,23 @@ fn builtin_catalog() -> Catalog {
     ];
     let mut catalog = Catalog::new(video_props, audio_props);
     let definitions = [
-        FxDef::new(
-            "color.basic",
-            FxKind::Effect,
-            Domain::Video,
-            "Primary color correction.",
-        )
-        .category("Color Correction")
-        .param(P::number("exposure", 0.0).range(-3.0, 3.0).unit("stops"))
-        .param(P::number("contrast", 1.0).range(0.0, 4.0))
-        .param(P::number("brightness", 0.0).range(-1.0, 1.0))
-        .param(P::number("saturation", 1.0).range(0.0, 4.0))
-        .param(
-            P::number("temperature", 0.0)
-                .range(-1000.0, 1000.0)
-                .unit("K"),
-        )
-        .param(P::number("tint", 0.0).range(-1.0, 1.0))
-        .param(P::number("gamma", 1.0).range(0.1, 10.0))
-        .param(P::number("highlights", 0.0).range(-1.0, 1.0))
-        .param(P::number("shadows", 0.0).range(-1.0, 1.0))
-        .param(P::number("vibrance", 0.0).range(-1.0, 1.0))
-        .param(
-            P::number("mix", 1.0)
-                .range(0.0, 1.0)
-                .doc("Blend with the uncorrected image."),
-        ),
-        FxDef::new(
-            "blur.gaussian",
-            FxKind::Effect,
-            Domain::Video,
-            "Gaussian blur.",
-        )
-        .category("Blur & Sharpen")
-        .param(P::number("radius", 4.0).range(0.0, 500.0).unit("px")),
-        {
-            let mut bloom = FxDef::new(
-                "stylize.bloom",
-                FxKind::Effect,
-                Domain::Video,
-                "Physically-based multiscale HDR optical bloom with veiling glare, Karis firefly suppression, and optional anamorphic lens streak.",
-            )
-            .category("Stylize")
-            .param(
-                P::number("threshold", 0.85)
-                    .range(0.0, 10.0)
-                    .doc("Linear HDR luminance threshold above which highlights bloom."),
-            )
-            .param(
-                P::number("knee", 0.5)
-                    .range(0.0, 1.0)
-                    .doc("Soft-knee transition width around `threshold`."),
-            )
-            .param(
-                P::number("intensity", 0.8)
-                    .range(0.0, 5.0)
-                    .doc("Additive bloom gain."),
-            )
-            .param(
-                P::number("radius", 24.0)
-                    .range(0.0, 200.0)
-                    .unit("px")
-                    .doc("Base optical halo spread in pixels."),
-            )
-            .param(
-                P::number("scatter", 0.65)
-                    .range(0.0, 0.95)
-                    .doc("Veiling-glare multi-octave decay controlling core-to-skirt ratio."),
-            )
-            .param(
-                P::number("anamorphic", 0.0)
-                    .range(0.0, 1.0)
-                    .doc("Horizontal cinema lens streak stretch (0 = circular, 1 = wide streak)."),
-            )
-            .param(P::color("tint", Rgba::WHITE).doc("Optical bloom chromatic tint."));
-            bloom.engine = Engine::Kerf;
-            bloom
-        },
         {
             let mut kfx = FxDef::new(
                 "kernel.fx",
                 FxKind::Effect,
                 Domain::Video,
-                "Programmable pure kernel (CPU/GPU/AD E-Graph fused). Write Kerf Kernel DSL in `code` or pick a standard-library kernel in `stdlib` (e.g. `optics.depth_fog`, `optics.chromatic`, `optics.velocity_blur`, `grade.filmic`). On a `gen=camera` clip, reads 3D scene `depth`, `normal`, and `velocity` AOVs directly.",
+                "Programmable unified kernel (CPU/GPU/AD E-Graph fused). Pick an operator with `op` (`map`, `blur`, `unsharp`, `bloom`, `bokeh`, `sdf_outline`) and write Kerf Kernel DSL in `code` or pick a standard-library kernel in `stdlib` (e.g. `optics.depth_fog`, `optics.chromatic`, `optics.velocity_blur`, `grade.filmic`). On a `gen=camera` clip, reads 3D scene `depth`, `normal`, `velocity`, and `ids` AOVs directly.",
             )
             .category("Kernel")
+            .param(
+                P::choice(
+                    "op",
+                    &["map", "blur", "unsharp", "bloom", "bokeh", "sdf_outline"],
+                )
+                .doc(
+                    "Unified 5-operator basis: `map` (E-Graph-fused pure Kernel DSL reading color+depth+normal+velocity+ids), `blur` (multiscale Dual-Kawase pyramid blur), `unsharp` (pyramid unsharp mask), `bloom` (multiscale HDR anamorphic bloom), `bokeh` (SVD low-rank polygonal optical bokeh), `sdf_outline` (JFA distance-field outline).",
+                ),
+            )
             .param(
                 P::text("stdlib", "")
                     .doc("Standard-library kernel id (e.g. `optics.depth_fog`, `optics.chromatic`, `grade.filmic`). Ignored when `code` is non-empty."),
@@ -1135,7 +845,7 @@ fn builtin_catalog() -> Catalog {
                 "kernel.transition",
                 FxKind::Transition,
                 Domain::Video,
-                "Programmable binary transition mixing outgoing `a` and incoming `b` by progress `u` (0..1) via inline `code` or `stdlib` (e.g. `transition.radial_wave`, `transition.luma_wipe`, `transition.whip_blur`).",
+                "Programmable binary transition mixing outgoing `a` and incoming `b` by progress `u` (0..1) via inline `code` or `stdlib` (e.g. `transition.dissolve`, `transition.radial_wave`, `transition.luma_wipe`, `transition.whip_blur`).",
             )
             .category("Kernel")
             .param(
@@ -1264,36 +974,6 @@ fn builtin_catalog() -> Catalog {
                 .doc("How large the room sounds."),
         )
         .param(P::number("mix", 0.3).range(0.0, 1.0)),
-        FxDef::new(
-            "dissolve",
-            FxKind::Transition,
-            Domain::Video,
-            "Cross dissolve.",
-        )
-        .category("Transition"),
-        FxDef::new(
-            "dip",
-            FxKind::Transition,
-            Domain::Video,
-            "Fade through a color.",
-        )
-        .category("Transition")
-        .param(P::color("color", Rgba::BLACK)),
-        {
-            let mut stack = FxDef::new(
-                crate::look::STACK,
-                FxKind::Transition,
-                Domain::Video,
-                "Both clips show across the cut, the incoming one over the outgoing: what a look's transition draws on.",
-            )
-            .category("Transition");
-            stack.engine = Engine::Kerf;
-            stack
-        },
-        FxDef::new("wipe", FxKind::Transition, Domain::Video, "Linear wipe.")
-            .category("Transition")
-            .param(P::number("angle", 0.0).range(0.0, 360.0).unit("degrees"))
-            .param(P::number("softness", 0.0).range(0.0, 1.0)),
         FxDef::new(
             "crossfade",
             FxKind::Transition,
@@ -1798,54 +1478,12 @@ fn builtin_catalog() -> Catalog {
                 .doc("0 is none of it and 1 all of it; keyframe it."),
         ),
     ];
-    for definition in definitions
-        .into_iter()
-        .chain(table_definitions(RASTER_EFFECTS, Engine::Raster))
-        .chain(table_definitions(TRANSITIONS, Engine::Kerf))
-        .chain(table_definitions(EFFECTS, Engine::Kerf))
-        .chain(table_definitions(IMAGE_EFFECTS, Engine::Kerf))
-    {
+    for definition in definitions {
         catalog
             .define(definition)
             .expect("compiled-in definitions: a clash fails any test that builds this catalog");
     }
-    for (name, text) in BUNDLED_LOOKS {
-        let look = crate::look::read(text, name).unwrap_or_else(|error| panic!("{error}"));
-        catalog
-            .define_look(look)
-            .unwrap_or_else(|error| panic!("{error}"));
-    }
     catalog
-}
-
-/// The raster effects Kerf carries from EffectCraft, generated by `kerf-fx`.
-const RASTER_EFFECTS: &str = include_str!("raster_effects.tsv");
-
-/// The transitions Kerf's renderer draws, carried from FilmCraft.
-const TRANSITIONS: &str = include_str!("transitions.tsv");
-
-/// The video effects Kerf's renderer draws, carried from FilmCraft and
-/// generated by `kerf-fx`.
-const EFFECTS: &str = include_str!("effects.tsv");
-
-/// The image area's effects, drawn by `crates/compute/kerf-image`.
-const IMAGE_EFFECTS: &str = include_str!("image_effects.tsv");
-
-/// Effects and transitions Kerf no longer has: EffectCraft's that were
-/// never carried, and those cut since.
-const RETIRED: &str = include_str!("retired.tsv");
-
-/// What to use instead of `id`, an effect or transition Kerf no longer
-/// has: a catalog reference (`blur.gaussian@1`), words, or
-/// nothing (`""`). `None` for an id Kerf never had.
-pub fn retired(id: &str) -> Option<&'static str> {
-    RETIRED
-        .lines()
-        .filter(|line| !line.starts_with('#'))
-        .find_map(|line| {
-            let (retired, instead) = line.split_once('\t').unwrap_or((line, ""));
-            (retired == id).then_some(instead)
-        })
 }
 
 /// The name in `names` nearest `wanted`, if a slip of a letter or two could have made it.
@@ -1972,133 +1610,24 @@ fn edits_between(first: &str, second: &str) -> usize {
     row[second.len()]
 }
 
-/// Why `id` names no `kind` (`effect`, `transition`) in the catalog: it is
-/// unknown, or retired, with what to use instead.
+/// Why `id` names no `kind` (`effect`, `transition`, `generator`) in the catalog.
 pub fn unknown(kind: &str, id: &str) -> String {
-    match retired(id) {
-        None => {
-            let wanted = match kind {
-                "effect" => Some(FxKind::Effect),
-                "transition" => Some(FxKind::Transition),
-                "generator" => Some(FxKind::Generator),
-                _ => None,
-            };
-            let names = Catalog::builtin()
-                .all()
-                .filter(|fx| wanted.is_none_or(|kind| fx.kind == kind))
-                .map(|fx| fx.id.as_str());
-            match nearest(id, names) {
-                Some(near) => format!("unknown {kind} `{id}`; did you mean `{near}`?"),
-                None => format!(
-                    "unknown {kind} `{id}`; `look` with `effects` finds one by what it does"
-                ),
-            }
-        }
-        Some("") => format!("Kerf no longer has the {kind} `{id}`"),
-        Some(instead) if instead.contains(' ') => {
-            format!("Kerf no longer has the {kind} `{id}`; use {instead} instead")
-        }
-        Some(instead) => {
-            format!("Kerf no longer has the {kind} `{id}`; use `{instead}` instead")
-        }
+    let wanted = match kind {
+        "effect" => Some(FxKind::Effect),
+        "transition" => Some(FxKind::Transition),
+        "generator" => Some(FxKind::Generator),
+        _ => None,
+    };
+    let names = Catalog::builtin()
+        .all()
+        .filter(|fx| wanted.is_none_or(|kind| fx.kind == kind))
+        .map(|fx| fx.id.as_str());
+    match nearest(id, names) {
+        Some(near) => format!("unknown {kind} `{id}`; did you mean `{near}`?"),
+        None => format!(
+            "unknown {kind} `{id}`; use `kernel.fx@1` for video effects, `kernel.transition@1` for video transitions, or call `look` with `effects` to list what is available"
+        ),
     }
-}
-
-/// Read a definition table: an `effect` or `transition` line (id,
-/// category, name, when to use it, the version when it is not 1, and the
-/// oldest version it still reads when that is not the version itself) per
-/// definition, then a tab-indented line per parameter (type, name, default,
-/// `min..max`, `option|option`, or a file's `extension|extension`, unit,
-/// label). `#` lines are comments.
-/// Every definition is drawn by `engine`.
-fn table_definitions(text: &str, engine: Engine) -> Vec<FxDef> {
-    let mut definitions: Vec<FxDef> = Vec::new();
-    for line in text
-        .lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-    {
-        let fields: Vec<&str> = line.split('\t').collect();
-        let kind = match fields[0] {
-            "effect" => Some(FxKind::Effect),
-            "transition" => Some(FxKind::Transition),
-            _ => None,
-        };
-        if let Some(kind) = kind {
-            let doc = match fields.get(4).filter(|guidance| !guidance.is_empty()) {
-                Some(guidance) => format!("{}: {guidance}", fields[3]),
-                None => format!("{}.", fields[3]),
-            };
-            let mut def = FxDef::new(fields[1], kind, Domain::Video, &doc).category(fields[2]);
-            if let Some(version) = fields.get(5) {
-                // A version that replaced another definition under the id, or
-                // that draws the same parameters differently and still reads
-                // the documents of the older ones.
-                let version = version
-                    .parse()
-                    .expect("the bundled tables write versions as whole numbers");
-                let oldest = fields.get(6).map_or(version, |oldest| {
-                    oldest
-                        .parse()
-                        .expect("the bundled tables write versions as whole numbers")
-                });
-                def = def.version(version, oldest);
-            }
-            def.engine = engine;
-            definitions.push(def);
-            continue;
-        }
-        let [_, ty, name, default, constraint, unit, label] = fields[..] else {
-            panic!("malformed raster parameter line `{line}`");
-        };
-        let param = match ty {
-            "number" => {
-                let param = ParamDef::number(name, parse_number(default));
-                match constraint.split_once("..") {
-                    Some((min, max)) => param.range(parse_number(min), parse_number(max)),
-                    None => param,
-                }
-            }
-            "bool" => ParamDef::toggle(name, default == "true"),
-            "text" => ParamDef::text(name, default),
-            "track" => ParamDef::track(name),
-            "sound" => ParamDef::sound(name),
-            "mask" => ParamDef::mask(name),
-            "points" => ParamDef::points(name),
-            "moves" => ParamDef::moves(name),
-            "file" => {
-                let mut param = ParamDef::file(name, &constraint.split('|').collect::<Vec<_>>());
-                param.default = Value::Text(default.to_owned());
-                param
-            }
-            "color" => ParamDef::color(
-                name,
-                Rgba::parse(default).expect("the bundled tables write colors as #rrggbb[aa]"),
-            ),
-            "enum" => {
-                let options: Vec<&str> = constraint.split('|').collect();
-                let mut param = ParamDef::choice(name, &options);
-                param.default = Value::Enum(default.to_owned());
-                param
-            }
-            other => panic!("unknown raster parameter type `{other}`"),
-        };
-        let param = if unit.is_empty() {
-            param
-        } else {
-            param.unit(unit)
-        };
-        definitions
-            .last_mut()
-            .expect("in the bundled tables, a parameter line follows its effect's")
-            .params
-            .push(param.doc(label));
-    }
-    definitions
-}
-
-fn parse_number(text: &str) -> f64 {
-    text.parse()
-        .unwrap_or_else(|_| panic!("`{text}` is not a number"))
 }
 
 #[cfg(test)]
@@ -2119,47 +1648,32 @@ mod tests {
     }
 
     #[test]
-    fn retired_ids_say_what_replaced_them() {
+    fn kernel_fx_has_unified_operator_basis_and_unknown_suggests_nearest() {
         let catalog = Catalog::builtin();
-        for line in RETIRED.lines().filter(|line| !line.starts_with('#')) {
-            let (id, instead) = line.split_once('\t').unwrap_or((line, ""));
-            assert!(catalog.fx(id).is_none(), "{id} is retired and listed");
-            if let Some((replacement, version)) =
-                instead.split_once('@').filter(|_| !instead.contains(' '))
-            {
-                let def = catalog
-                    .fx(replacement)
-                    .unwrap_or_else(|| panic!("{id}: {replacement}"));
-                assert_eq!(version, def.version.to_string(), "{id}");
-            }
-        }
+        let kfx = catalog.fx("kernel.fx").expect("kernel.fx exists");
+        assert_eq!(kfx.engine, Engine::Kerf);
+        let op = kfx.find("op").expect("kernel.fx has op param");
         assert_eq!(
-            unknown("effect", "stylize.glow"),
-            "Kerf no longer has the effect `stylize.glow`; use the prompt and references of the shot's recipe instead"
+            op.ty,
+            ParamType::Enum(vec![
+                "map".into(),
+                "blur".into(),
+                "unsharp".into(),
+                "bloom".into(),
+                "bokeh".into(),
+                "sdf_outline".into(),
+            ])
         );
-        // One cut since, whose work a clip's own properties do.
+        assert!(catalog.fx("kernel.transition").is_some());
+        assert!(catalog.fx("color.basic").is_none());
+        assert!(catalog.fx("dissolve").is_none());
         assert_eq!(
-            unknown("effect", "transform.spin"),
-            "Kerf no longer has the effect `transform.spin`; use keyframes on the clip's `rotation` instead"
-        );
-        assert_eq!(
-            unknown("effect", "stylize.emboss"),
-            "Kerf no longer has the effect `stylize.emboss`"
-        );
-        // One cut for being how a shot looks, a look made of such, and one a plain blur does.
-        for id in ["light.glint", "look.vhs"] {
-            assert_eq!(
-                unknown("effect", id),
-                format!("Kerf no longer has the effect `{id}`; use the prompt and references of the shot's recipe instead")
-            );
-        }
-        assert_eq!(
-            unknown("effect", "blur.camera"),
-            "Kerf no longer has the effect `blur.camera`; use `blur.gaussian@1` instead"
+            unknown("effect", "kernel.f"),
+            "unknown effect `kernel.f`; did you mean `kernel.fx`?"
         );
         assert_eq!(
             unknown("effect", "nope"),
-            "unknown effect `nope`; `look` with `effects` finds one by what it does"
+            "unknown effect `nope`; use `kernel.fx@1` for video effects, `kernel.transition@1` for video transitions, or call `look` with `effects` to list what is available"
         );
     }
 }

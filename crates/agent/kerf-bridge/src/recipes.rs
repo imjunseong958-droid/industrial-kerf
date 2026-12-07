@@ -232,7 +232,7 @@ pub(crate) fn carry(
 
 /// The project as kerfd has it.
 fn project(client: &kerf_runtime::RuntimeClient, shared: &Shared) -> Result<Project, RuntimeError> {
-    let catalog = shared.catalog.refresh_or_current();
+    let catalog = shared.catalog();
     client
         .get_document(false)
         .and_then(|(_, text)| kerf_runtime::parse_document_with_catalog(&text, &catalog))

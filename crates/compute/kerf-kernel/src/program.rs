@@ -43,6 +43,7 @@ pub const TEX_AUX: u8 = 1;
 pub const TEX_DEPTH: u8 = 2;
 pub const TEX_NORMAL: u8 = 3;
 pub const TEX_VELOCITY: u8 = 4;
+pub const TEX_IDS: u8 = 5;
 
 /// Bitmask of inputs read by a compiled kernel program.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -64,6 +65,8 @@ impl InputMask {
     pub const VELOCITY: Self = Self(1 << 5);
     /// Reads `audio` or `onset` reactive uniforms.
     pub const AUDIO: Self = Self(1 << 6);
+    /// Reads 3D scene `ids` (exact object/clip ID matte) AOV.
+    pub const IDS: Self = Self(1 << 7);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -75,11 +78,11 @@ impl InputMask {
         (self.0 & flag.0) == flag.0
     }
 
-    /// True if the program reads any 3D camera AOV (`depth`, `normal`, or `velocity`) and
-    /// therefore requires the 7-binding AOV GPU layout.
+    /// True if the program reads any 3D camera AOV (`depth`, `normal`, `velocity`, or `ids`) and
+    /// therefore requires the 8-binding AOV GPU layout.
     #[inline]
     pub const fn needs_aov_layout(self) -> bool {
-        (self.0 & (Self::DEPTH.0 | Self::NORMAL.0 | Self::VELOCITY.0)) != 0
+        (self.0 & (Self::DEPTH.0 | Self::NORMAL.0 | Self::VELOCITY.0 | Self::IDS.0)) != 0
     }
 
     /// True if the program is purely pointwise in `color` (does not call `sample(color, ...)` at
@@ -246,8 +249,18 @@ impl<'a> ImageView<'a> {
         } else {
             0.0
         };
-        let fx = u.clamp(N::lit(0.0), N::lit(1.0)) * N::lit(wf) - N::lit(0.5);
-        let fy = v.clamp(N::lit(0.0), N::lit(1.0)) * N::lit(hf) - N::lit(0.5);
+        let u_clean = if uv_val.0.is_finite() {
+            u.clamp(N::lit(0.0), N::lit(1.0))
+        } else {
+            N::lit(0.0)
+        };
+        let v_clean = if uv_val.1.is_finite() {
+            v.clamp(N::lit(0.0), N::lit(1.0))
+        } else {
+            N::lit(0.0)
+        };
+        let fx = u_clean * N::lit(wf) - N::lit(0.5);
+        let fy = v_clean * N::lit(hf) - N::lit(0.5);
         let fx_v = u_s * wf - 0.5;
         let fy_v = v_s * hf - 0.5;
         let x0 = fx_v.floor() as isize;
@@ -283,6 +296,7 @@ pub struct EvalContext<'a> {
     pub depth: Option<ImageView<'a>>,
     pub normal: Option<ImageView<'a>>,
     pub velocity: Option<ImageView<'a>>,
+    pub ids: Option<ImageView<'a>>,
     pub uniforms: &'a ProgramUniforms,
 }
 
@@ -575,7 +589,8 @@ impl CompiledProgram {
             wgsl.push_str(
                 "@group(0) @binding(4) var aov_depth: texture_2d<f32>;\n\
                  @group(0) @binding(5) var aov_normal: texture_2d<f32>;\n\
-                 @group(0) @binding(6) var aov_velocity: texture_2d<f32>;\n",
+                 @group(0) @binding(6) var aov_velocity: texture_2d<f32>;\n\
+                 @group(0) @binding(7) var aov_ids: texture_2d<f32>;\n",
             );
         }
         wgsl.push_str(FUSED_HELPERS);
@@ -665,6 +680,9 @@ fn sample_2d_aux(u_in: f32, v_in: f32) -> vec4<f32> {
 const SAMPLE_2D_HELPERS_AOV: &str = r#"
 fn sample_2d_depth(u_in: f32, v_in: f32) -> vec4<f32> {
     let dims = textureDimensions(aov_depth);
+    if dims.x <= 1u && dims.y <= 1u {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
     let wf = f32(dims.x);
     let hf = f32(dims.y);
     let fx = clamp(u_in, 0.0, 1.0) * wf - 0.5;
@@ -735,6 +753,32 @@ fn sample_2d_velocity(u_in: f32, v_in: f32) -> vec4<f32> {
     let p10 = textureLoad(aov_velocity, vec2<i32>(cx1, cy0), 0);
     let p01 = textureLoad(aov_velocity, vec2<i32>(cx0, cy1), 0);
     let p11 = textureLoad(aov_velocity, vec2<i32>(cx1, cy1), 0);
+    return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
+}
+
+fn sample_2d_ids(u_in: f32, v_in: f32) -> vec4<f32> {
+    let dims = textureDimensions(aov_ids);
+    if dims.x <= 1u && dims.y <= 1u {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    let wf = f32(dims.x);
+    let hf = f32(dims.y);
+    let fx = clamp(u_in, 0.0, 1.0) * wf - 0.5;
+    let fy = clamp(v_in, 0.0, 1.0) * hf - 0.5;
+    let x0 = i32(floor(fx));
+    let y0 = i32(floor(fy));
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let mx = i32(dims.x) - 1;
+    let my = i32(dims.y) - 1;
+    let cx0 = clamp(x0, 0, mx);
+    let cy0 = clamp(y0, 0, my);
+    let cx1 = clamp(x0 + 1, 0, mx);
+    let cy1 = clamp(y0 + 1, 0, my);
+    let p00 = textureLoad(aov_ids, vec2<i32>(cx0, cy0), 0);
+    let p10 = textureLoad(aov_ids, vec2<i32>(cx1, cy0), 0);
+    let p01 = textureLoad(aov_ids, vec2<i32>(cx0, cy1), 0);
+    let p11 = textureLoad(aov_ids, vec2<i32>(cx1, cy1), 0);
     return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
 }
 "#;
@@ -838,6 +882,7 @@ fn sample_ctx_f32(ctx: &EvalContext<'_>, tex: u8, u: f32, v: f32) -> [f32; 4] {
         TEX_DEPTH => ctx.depth,
         TEX_NORMAL => ctx.normal,
         TEX_VELOCITY => ctx.velocity,
+        TEX_IDS => ctx.ids,
         _ => None,
     };
     match view {
@@ -853,6 +898,7 @@ fn sample_ctx_dual(ctx: &EvalContext<'_>, tex: u8, u: Dual, v: Dual) -> [Dual; 4
         TEX_DEPTH => ctx.depth,
         TEX_NORMAL => ctx.normal,
         TEX_VELOCITY => ctx.velocity,
+        TEX_IDS => ctx.ids,
         _ => None,
     };
     match view {
@@ -1900,7 +1946,7 @@ impl Lowerer<'_> {
                 _ => {
                     return Err(CompileError {
                         position: pos,
-                        message: "first argument to `sample` must be an image handle (`color`, `a`, `b`, `depth`, `normal`, `velocity`)".into(),
+                        message: "first argument to `sample` must be an image handle (`color`, `a`, `b`, `depth`, `normal`, `velocity`, `ids`)".into(),
                     });
                 }
             };
@@ -1910,6 +1956,7 @@ impl Lowerer<'_> {
                 "depth" => (TEX_DEPTH, InputMask::DEPTH),
                 "normal" => (TEX_NORMAL, InputMask::NORMAL),
                 "velocity" => (TEX_VELOCITY, InputMask::VELOCITY),
+                "ids" => (TEX_IDS, InputMask::IDS),
                 other => {
                     return Err(CompileError {
                         position: pos,
@@ -1922,9 +1969,21 @@ impl Lowerer<'_> {
             return Ok(Val::F4(Graph::sample_2d(slot, uv[0], uv[1])));
         }
 
-        // Convenience AOV decoders: `depth(uv)`, `normal(uv)`, `velocity(uv)`
+        // Convenience AOV decoders: `depth(uv)`, `normal(uv)`, `velocity(uv)`, `ids(uv)`
         // Kerf's `Pass::Depth`, `Pass::Normals`, and `Pass::Motion` store `srgb_to_linear(encoded)`
-        // in the linear working buffer so 8/16-bit PNG output lands at exact encoded values.
+        // premultiplied by coverage in the linear working buffer.
+        if name == "ids" {
+            if args.len() != 1 {
+                return Err(CompileError {
+                    position: pos,
+                    message: "`ids(uv)` expects 1 argument".into(),
+                });
+            }
+            self.mask = self.mask.union(InputMask::IDS);
+            let uv = self.lower_expr(&args[0])?.as_f2(pos, "`ids` uv")?;
+            let px = Graph::sample_2d(TEX_IDS, uv[0], uv[1]);
+            return Ok(Val::F4(px));
+        }
         if name == "depth" {
             if args.len() != 1 {
                 return Err(CompileError {
@@ -1935,7 +1994,11 @@ impl Lowerer<'_> {
             self.mask = self.mask.union(InputMask::DEPTH);
             let uv = self.lower_expr(&args[0])?.as_f2(pos, "`depth` uv")?;
             let px = Graph::sample_2d(TEX_DEPTH, uv[0], uv[1]);
-            return Ok(Val::F1(px[0].max(Sym::lit(0.0)).linear_to_srgb()));
+            let zero = Sym::lit(0.0);
+            let one = Sym::lit(1.0);
+            let cov = px[3].clamp(zero, one);
+            let straight = (px[0] / cov.max(Sym::lit(1e-6))).max(zero);
+            return Ok(Val::F1(straight.linear_to_srgb() * cov));
         }
         if name == "normal" {
             if args.len() != 1 {
@@ -1951,9 +2014,10 @@ impl Lowerer<'_> {
             let one = Sym::lit(1.0);
             let two = Sym::lit(2.0);
             let cov = px[3].clamp(zero, one);
-            let nx = px[0].max(zero).linear_to_srgb() * two - one;
-            let ny = px[1].max(zero).linear_to_srgb() * two - one;
-            let nz = px[2].max(zero).linear_to_srgb() * two - one;
+            let inv_cov = cov.max(Sym::lit(1e-6));
+            let nx = (px[0] / inv_cov).max(zero).linear_to_srgb() * two - one;
+            let ny = (px[1] / inv_cov).max(zero).linear_to_srgb() * two - one;
+            let nz = (px[2] / inv_cov).max(zero).linear_to_srgb() * two - one;
             return Ok(Val::F3([nx * cov, ny * cov, (one - cov) + nz * cov]));
         }
         if name == "velocity" {
@@ -2154,8 +2218,18 @@ impl Lowerer<'_> {
             "hash21" => {
                 check_arity(name, &vals, 1, pos)?;
                 let [x, y] = vals[0].as_f2(pos, "`hash21`")?;
-                let d = x * Sym::lit(12.9898) + y * Sym::lit(78.233);
-                Ok(Val::F1((d.sin() * Sym::lit(43_758.547)).fract()))
+                // Deterministic sin-free polynomial hash (Dave Hoskins): avoids CPU/GPU
+                // transcendental ULP amplification from `sin(...) * 43758.547`.
+                let k = Sym::lit(0.1031);
+                let px = (x * k).fract();
+                let py = (y * k).fract();
+                let pz = px;
+                let c = Sym::lit(33.33);
+                let d = px * (py + c) + py * (pz + c) + pz * (px + c);
+                let qx = px + d;
+                let qy = py + d;
+                let qz = pz + d;
+                Ok(Val::F1(((qx + qy) * qz).fract()))
             }
             _ => Err(CompileError {
                 position: pos,

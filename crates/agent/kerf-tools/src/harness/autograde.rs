@@ -4,7 +4,7 @@
 //! media), extracts stratified opaque sRGB pixel clouds, solves for the optimal 10-parameter
 //! ASC CDL grade via `kerf_kernel::autograde::solve_cdl_match_sliced_ot` (3D Sliced Wasserstein
 //! Optimal Transport + `Dual` forward-mode AD + Levenberg-Marquardt), and returns a ready-to-apply
-//! `fx <clip> add color.asccdl …` script.
+//! `fx <clip> add kernel.fx@1 stdlib="grade.cdl" …` script.
 
 use super::tools::MatchGradeInput;
 use super::{program, program_position};
@@ -148,8 +148,21 @@ impl KerfMcpRouter {
             (compositor.frame(target_time, scale), at_str.to_owned())
         };
 
-        let src_samples = extract_srgb_samples(&src_frame.rgba, MATCH_SAMPLES);
-        let dst_samples = extract_srgb_samples(&dst_frame.rgba, MATCH_SAMPLES);
+        let srgb_to_linear = |c: f32| {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let src_samples: Vec<[f32; 3]> = extract_srgb_samples(&src_frame.rgba, MATCH_SAMPLES)
+            .into_iter()
+            .map(|rgb| rgb.map(srgb_to_linear))
+            .collect();
+        let dst_samples: Vec<[f32; 3]> = extract_srgb_samples(&dst_frame.rgba, MATCH_SAMPLES)
+            .into_iter()
+            .map(|rgb| rgb.map(srgb_to_linear))
+            .collect();
         if src_samples.is_empty() || dst_samples.is_empty() {
             return Err(McpError::new(
                 McpCode::RenderFailed,
@@ -159,20 +172,44 @@ impl KerfMcpRouter {
 
         let sol = solve_cdl_match_sliced_ot(&src_samples, &dst_samples, 40);
         let g = sol.grade;
-        let script = format!(
-            "fx {} add color.asccdl r_slope={} r_offset={} r_power={} g_slope={} g_offset={} g_power={} b_slope={} b_offset={} b_power={} saturation={}",
-            req.clip,
-            round4(g.slope[0]),
-            round4(g.offset[0]),
-            round4(g.power[0]),
-            round4(g.slope[1]),
-            round4(g.offset[1]),
-            round4(g.power[1]),
-            round4(g.slope[2]),
-            round4(g.offset[2]),
-            round4(g.power[2]),
-            round4(g.saturation),
-        );
+        let power_spread = (g.power[0] - g.power[1])
+            .abs()
+            .max((g.power[1] - g.power[2]).abs())
+            .max((g.power[0] - g.power[2]).abs());
+        let script = if power_spread <= 0.002 {
+            let power = (g.power[0] + g.power[1] + g.power[2]) / 3.0;
+            format!(
+                "fx {} add kernel.fx@1 stdlib=\"grade.cdl\" p0={} p1={} p2={} p3={} p4={} p5={} p6={} p7={}",
+                req.clip,
+                round4(g.slope[0]),
+                round4(g.slope[1]),
+                round4(g.slope[2]),
+                round4(g.offset[0]),
+                round4(g.offset[1]),
+                round4(g.offset[2]),
+                round4(power),
+                round4(g.saturation),
+            )
+        } else {
+            // Preserve all 10 ASC CDL degrees of freedom (including per-channel RGB power):
+            // both stages are `op=map` so Kerf's E-Graph fuses them into a single GPU pass.
+            format!(
+                "fx {} add kernel.fx@1 stdlib=\"grade.cdl\" p0={} p1={} p2={} p3={} p4={} p5={} p6=1 p7=1\n\
+                 fx {} add kernel.fx@1 code=\"let a = color.w; let rgb = color.xyz / max(a, 1e-5); let p = pow(max(rgb, vec3(0.0)), vec3({}, {}, {})); vec4(clamp(mix(vec3(luma(p)), p, {}), vec3(0.0), vec3(1.0)) * a, a)\"",
+                req.clip,
+                round4(g.slope[0]),
+                round4(g.slope[1]),
+                round4(g.slope[2]),
+                round4(g.offset[0]),
+                round4(g.offset[1]),
+                round4(g.offset[2]),
+                req.clip,
+                round4(g.power[0]),
+                round4(g.power[1]),
+                round4(g.power[2]),
+                round4(g.saturation),
+            )
+        };
 
         Ok(json!({
             "sequence": seq.id.to_string(),

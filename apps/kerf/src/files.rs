@@ -1,4 +1,4 @@
-//! `kerf preset` and `kerf export`: looks and programs kept as files, and a sequence written as a
+//! `kerf preset` and `kerf export`: presets and programs kept as files, and a sequence written as a
 //! timeline file another editor opens.
 
 use crate::{in_step, open_router, runtime_error, runtime_for, PresetAction};
@@ -139,12 +139,11 @@ pub(crate) fn run_export(
         let runtime = runtime_for(directory, kerfd)?;
         let state = runtime.get_state().map_err(runtime_error)?;
         in_step(&state)?;
-        let catalog = kerf_model::look::load_project_catalog(runtime.directory())
-            .unwrap_or_else(|_| kerf_model::Catalog::bundled_arc());
-        let mut project = kerf_runtime::parse_document_with_catalog(&state.document, &catalog)
+        let catalog = kerf_model::Catalog::builtin();
+        let mut project = kerf_runtime::parse_document_with_catalog(&state.document, catalog)
             .map_err(runtime_error)?;
         // Another editor finds a file by where it is, not by where the project is.
-        kerf_runtime::resolve_media_paths_with_catalog(&mut project, &catalog, runtime.directory());
+        kerf_runtime::resolve_media_paths_with_catalog(&mut project, catalog, runtime.directory());
         project
     } else {
         let doc_path = crate::direct::resolve_document(project, Some(directory))?;

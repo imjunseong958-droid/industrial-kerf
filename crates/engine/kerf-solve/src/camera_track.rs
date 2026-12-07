@@ -1541,12 +1541,7 @@ pub fn track_sequence_camera(
     let work_scale = (f64::from(work_w) / f64::from(seq.width.max(1))).min(1.0);
     let scan_scale = (CUT_SCAN_WIDTH / f64::from(seq.width.max(1))).min(work_scale);
 
-    let catalog = spec.catalog.clone().unwrap_or_else(|| {
-        spec.project_dir
-            .as_deref()
-            .and_then(|dir| kerf_model::look::load_project_catalog(dir).ok())
-            .unwrap_or_else(Catalog::bundled_arc)
-    });
+    let catalog = spec.catalog.clone().unwrap_or_else(Catalog::builtin_arc);
     let comp = Compositor::new(
         project,
         &catalog,

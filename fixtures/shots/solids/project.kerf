@@ -689,9 +689,9 @@ sequence film name="Bolt goes to the Moon" rate=16 size=832x480 audio=48000 star
     clip shot4 media=f4 src=00:00:00:08 at=00:00:14:00 dur=00:00:04:08
     clip shot5 media=f5 src=00:00:00:08 at=00:00:18:08 dur=00:00:04:00
     clip shot6 media=f6 src=00:00:00:04 at=00:00:22:08 dur=00:00:04:13
-    transition t1 from=card to=shot1 fx=dissolve@1 dur=00:00:00:08
-    transition t2 from=shot2 to=shot3 fx=dissolve@1 dur=00:00:00:08
-    transition t3 from=shot5 to=shot6 fx=dissolve@1 dur=00:00:00:08
+    transition t1 from=card to=shot1 fx=kernel.transition@1 dur=00:00:00:08
+    transition t2 from=shot2 to=shot3 fx=kernel.transition@1 dur=00:00:00:08
+    transition t3 from=shot5 to=shot6 fx=kernel.transition@1 dur=00:00:00:08
   track V2 video
     clip title_en gen=title@1 at=00:00:00:04 dur=00:00:02:04
       set y=-0.06 text="BOLT GOES TO THE MOON" reveal={0f:0 14f:1} reveal_by=word from_y=0.04 size=0.11 color=#ffd24a

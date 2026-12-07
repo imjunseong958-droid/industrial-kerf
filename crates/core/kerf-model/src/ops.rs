@@ -328,12 +328,6 @@ pub enum Op {
         clip: Id,
         index: usize,
     },
-    /// Replace the look at `index` among the clip's effects with what it
-    /// expands to, for hand tuning.
-    FxFlatten {
-        clip: Id,
-        index: usize,
-    },
     FxMove {
         clip: Id,
         index: usize,
@@ -1336,7 +1330,6 @@ impl Editor<'_> {
                 params,
             } => self.fx_set(clip, *index, *enabled, params),
             Op::FxRemove { clip, index } => self.fx_remove(clip, *index),
-            Op::FxFlatten { clip, index } => self.fx_flatten(clip, *index),
             Op::FxMove { clip, index, to } => self.fx_move(clip, *index, *to),
             Op::MaskAdd { clip, mask, index } => self.mask_add(clip, mask, *index),
             Op::MaskSet {
@@ -1714,18 +1707,5 @@ fn remove_vec_member(map: &mut HashMap<Id, Vec<Id>>, key: &Id, member: &Id) {
     };
     if empty {
         map.remove(key);
-    }
-}
-
-/// Keep each look of `clip` on the moment of its picture it was on, once the clip's first frame
-/// has come `delta` later in it: a zoom pulse's `hit` on a split's second part, or on a clip whose
-/// head was trimmed, is where its frame still is, as keyframes are ([`Look::shift_moments`]).
-///
-/// [`Look::shift_moments`]: crate::look::Look::shift_moments
-fn keep_looks(clip: &mut Clip, delta: Time, rate: Rate, catalog: &Catalog) {
-    for effect in &mut clip.effects {
-        if let Some(look) = catalog.look(effect.fx.as_str(), effect.version) {
-            look.shift_moments(&mut effect.params, delta, rate);
-        }
     }
 }

@@ -9,31 +9,25 @@
 //!   flipped, rotated about its anchor, and moved onto the canvas with its
 //!   opacity and blend mode. Opaque media left where fitting puts it is
 //!   letterboxed with black, as the graph pads it.
-//! - A dissolve fades the incoming clip in over the outgoing one, a wipe
-//!   reveals it along its front, and a dip fades a solid through. The
-//!   transitions carried from FilmCraft (`kerf_fx::transitions`) mix the
-//!   two clips' pictures, each drawn as it shows there, across the cut.
+//! - Video transitions (`kernel.transition@1`) mix the two clips' pictures,
+//!   each drawn as it shows there, across the cut via Kerf's unified kernel
+//!   runtime (`kerf-kernel`).
 //! - Titles are text centered on a transparent canvas, solids a color, and
 //!   an adjustment layer applies its effects to the picture beneath it.
-//! - A clip's effects run on its picture in order, after its masks, each
-//!   found by its id and run the same way (`crate::domains`), and read the
-//!   clip's other frames, the sequence's other tracks, and its sound tracks
-//!   as they need.
+//! - A clip's effects (`kernel.fx@1`) run on its picture in order, after its
+//!   masks, via Kerf's unified programmable kernel runtime (`crate::domains`).
 
 use crate::footage::{frame_count, ClipSource, Pictures};
 use crate::{domains, frames};
 use crate::{Accel, ComposeError, ComposeOptions, Frame, Pass, PassOutput};
-use kerf_color::{HdrOutput, WorkingSpace};
+use kerf_color::HdrOutput;
 use kerf_core::program::{canvas, program_sequence};
 use kerf_draw::blend::{composite, composite_placed, composite_placed_ewa, composite_smeared};
-use kerf_draw::effect::{EffectHost, EffectRun, Files};
+use kerf_draw::effect::Files;
 use kerf_draw::source::{premultiplied, PictureSource, SourceRun};
 use kerf_draw::text::{self, Justify, Text};
-use kerf_draw::{mask, wipe, Affine, Affine3, Blend, Image, Rect, Vec2};
-use kerf_fx::transitions::{apply_filmed, apply_scaled, split_filmed, Fx, Side};
-use kerf_fx::video::{self, catalog::Headroom};
+use kerf_draw::{mask, Affine, Affine3, Blend, Image, Rect, Vec2};
 use kerf_geom::place::{fitted, Camera, Geometry, Lens, Parent, Taken};
-use kerf_model::time::format_timecode;
 use kerf_model::{
     Catalog, Clip, Content, Domain, Effect, FxDef, Id, Media, MotionPath, Param, ParamType, Params,
     PastEnd, Project, Rate, Rgba, Sequence, Time, TimeMap, Track, TrackKind, Value,
@@ -89,8 +83,6 @@ pub fn sequence_world_spec(
     catalog: &Catalog,
     sequence: Option<&str>,
 ) -> Result<Option<SequenceWorldSpec>> {
-    let expanded = kerf_model::look::expand(project, catalog).map_err(ComposeError::Invalid)?;
-    let project = &expanded;
     let top = program_sequence(project, sequence)
         .map_err(|error| ComposeError::Invalid(error.to_string()))?;
     let mut builder = Builder {
@@ -132,8 +124,6 @@ pub(crate) struct Drawing {
     accel: Accel,
     keep_frames: bool,
     disk: Option<std::sync::Arc<crate::disk::DiskFrames>>,
-    /// The files the program's effects name, read once.
-    files: Files,
     /// What is drawn of the program.
     pass: Pass,
     /// The colors of the clips a matte is of, as an ids pass writes them: none where no matte
@@ -171,9 +161,6 @@ impl Drawing {
                 true => options.pass,
             },
         );
-        // Looks draw as the built-ins they stand for.
-        let expanded = kerf_model::look::expand(project, catalog).map_err(ComposeError::Invalid)?;
-        let project = &expanded;
         let top = program_sequence(project, sequence)
             .map_err(|error| ComposeError::Invalid(error.to_string()))?;
         let mut builder = Builder {
@@ -190,7 +177,7 @@ impl Drawing {
         builder.sequences.push(None);
         let plan = builder.sequence(top)?;
         builder.sequences[0] = Some(plan);
-        let files = files_named(&builder.effects)?;
+        let _files = files_named(&builder.effects)?;
         let mut sequences: Vec<SequencePlan> = builder
             .sequences
             .into_iter()
@@ -217,7 +204,6 @@ impl Drawing {
             accel: options.accel,
             keep_frames: options.keep_frames,
             disk: options.frame_folder.as_deref().map(crate::disk::open),
-            files,
             pass,
             matte,
             hard: options.hard_edges && pass == Pass::Ids,
@@ -310,6 +296,13 @@ impl Drawing {
     #[inline]
     pub(super) fn current_pass(&self) -> Pass {
         PASS_OVERRIDE.with(|slot| slot.get()).unwrap_or(self.pass)
+    }
+
+    /// Whether hard-edged unblended IDs are active (either primary `Pass::Ids` with `hard_edges`
+    /// or a camera `Pass::Ids` AOV sub-pass).
+    #[inline]
+    pub(super) fn is_hard(&self) -> bool {
+        self.hard || PASS_OVERRIDE.with(|slot| slot.get() == Some(Pass::Ids))
     }
 
     /// Run `body` with `pass` active on this thread, restoring any previous override on exit/panic.

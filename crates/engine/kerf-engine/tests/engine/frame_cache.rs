@@ -74,7 +74,7 @@ fn rendering_again_reads_what_was_drawn() {
     assert!(made.success());
     let project = parse_document(
         &format!(
-            "kerf 1\nproject name=\"t\"\nmedia m path=\"{}\" rate=24 dur=24f video=320x180\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip c1 media=m src=0f at=0f dur=12f\n      fx color.lumetri@2 exposure=0.5\n      fx blur.unsharp@2\n    clip c2 media=m src=12f at=12f dur=12f\n      fx color.lumetri@2 exposure=0.2\n      fx blur.unsharp@2\n",
+            "kerf 1\nproject name=\"t\"\nmedia m path=\"{}\" rate=24 dur=24f video=320x180\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip c1 media=m src=0f at=0f dur=12f\n      fx kernel.fx@1 stdlib=\"grade.exposure\" p0=0.5\n      fx kernel.fx@1 op=unsharp p0=0.5 p1=1.0\n    clip c2 media=m src=12f at=12f dur=12f\n      fx kernel.fx@1 stdlib=\"grade.exposure\" p0=0.2\n      fx kernel.fx@1 op=unsharp p0=0.5 p1=1.0\n",
             source.display()
         ),
         Catalog::builtin(),
@@ -100,7 +100,7 @@ fn rendering_again_reads_what_was_drawn() {
     assert_eq!(after.writes, stats.writes, "{after:?}");
     assert_eq!(frames(&first), frames(&second));
     // A small edit to the second clip draws only it.
-    let edited = apply_script(&project, Catalog::builtin(), "fx c2 set 1 exposure=0.3")
+    let edited = apply_script(&project, Catalog::builtin(), "fx c2 set 1 p0=0.3")
         .expect("edits")
         .project;
     render(&edited, &third, &folder);

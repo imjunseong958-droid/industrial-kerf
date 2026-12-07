@@ -684,7 +684,7 @@ pub struct ViewFxDef {
     /// doc less the periods it ends with.
     pub name: String,
     pub doc: String,
-    /// What draws it: `graph`, `raster`, `kerf`, or `look`.
+    /// What draws it: `graph` or `kerf`.
     pub engine: String,
     pub params: Vec<ViewParamDef>,
     /// What it works on: `video` or `audio`.

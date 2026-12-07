@@ -18,7 +18,7 @@ use crate::store::{
     PROJECT_FILE,
 };
 use crate::{io_error, ErrorCode, ProjectionStatus, RuntimeError};
-use kerf_model::{Catalog, Project, ProjectCatalog};
+use kerf_model::{Catalog, Project};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -31,15 +31,9 @@ impl Runtime {
         let project_path = directory.join(PROJECT_FILE);
         let journal_path = directory.join(JOURNAL_FILE);
         let mut notes = Vec::new();
-        // The project's own looks join this runtime's scoped catalog; a look
-        // that does not read leaves them all out, and says why.
-        let project_catalog = ProjectCatalog::new(directory);
-        if let Err(error) = project_catalog.reload() {
-            notes.push(format!("the project's looks are not loaded: {error}"));
-        }
-        let catalog = project_catalog.current();
+        let catalog = Catalog::builtin();
         kerf_engine::render::still::install_project_fonts(directory);
-        let checkpoint = match load_checkpoint(directory, &catalog)? {
+        let checkpoint = match load_checkpoint(directory, catalog)? {
             Loaded::Current(checkpoint) => Some(checkpoint),
             Loaded::Previous => {
                 // State from an older kerfd. Its project.kerf is the last
@@ -73,7 +67,6 @@ impl Runtime {
                 _lock: lock,
                 project_path,
                 journal_path,
-                catalog: project_catalog,
                 state: DurableState {
                     project: Arc::unwrap_or_clone(checkpoint.project),
                     revision: checkpoint.revision,
@@ -109,12 +102,11 @@ impl Runtime {
                 projection_digest: checkpoint.projection_digest,
             }
         } else {
-            let project = load_bootstrap_project(directory, &catalog)?;
+            let project = load_bootstrap_project(directory, catalog)?;
             Self {
                 _lock: lock,
                 project_path,
                 journal_path,
-                catalog: project_catalog,
                 state: DurableState {
                     project,
                     revision: 0,
@@ -150,12 +142,12 @@ impl Runtime {
         // arbitrary external edits remain divergent and are preserved.
         let mut recognized_projection = checkpoint_project
             .as_ref()
-            .is_some_and(|project| projection_matches(&runtime.project_path, project, &catalog));
+            .is_some_and(|project| projection_matches(&runtime.project_path, project, catalog));
         for record in records {
             runtime.replay_journal_record(record)?;
             if !recognized_projection
                 && checkpoint_project.is_some()
-                && projection_matches(&runtime.project_path, &runtime.state.project, &catalog)
+                && projection_matches(&runtime.project_path, &runtime.state.project, catalog)
             {
                 recognized_projection = true;
             }
@@ -171,7 +163,7 @@ impl Runtime {
                 runtime.projection_digest = projection_digest(&runtime.project_path).ok();
             } else {
                 runtime.projection_status =
-                    inspect_projection(&runtime.project_path, &runtime.state.project, &catalog);
+                    inspect_projection(&runtime.project_path, &runtime.state.project, catalog);
                 runtime.projection_digest =
                     if runtime.projection_status == ProjectionStatus::Current {
                         projection_digest(&runtime.project_path).ok()
@@ -181,7 +173,7 @@ impl Runtime {
             }
         } else {
             runtime.projection_status =
-                inspect_projection(&runtime.project_path, &runtime.state.project, &catalog);
+                inspect_projection(&runtime.project_path, &runtime.state.project, catalog);
         }
 
         if checkpoint_project.is_none() {

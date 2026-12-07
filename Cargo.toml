@@ -15,18 +15,15 @@ members = [
     "crates/core/kerf-oracle",
     "crates/core/kerf-interchange",
     "crates/core/kerf-collab",
-    # compute (Layer 1: CPU/GPU kernels, rasterizers, physics, tracking, effects, scopes, image)
+    # compute (Layer 1: CPU/GPU kernels, rasterizers, physics, tracking, motion, scopes)
     "crates/compute/kerf-kernel",
     "crates/compute/kerf-raster",
     "crates/compute/kerf-draw",
     "crates/compute/kerf-gpu-cl",
     "crates/compute/kerf-sim",
     "crates/compute/kerf-gpu",
-    "crates/compute/kerf-raster-fx",
-    "crates/compute/kerf-fx",
     "crates/compute/kerf-motion",
     "crates/compute/kerf-track",
-    "crates/compute/kerf-image",
     "crates/compute/kerf-scopes",
     # engine (Layer 2: 4D world, decode, media, compositor, playback, render, recipe, 4D solvers, facade)
     "crates/engine/kerf-media",
@@ -183,25 +180,19 @@ opt-level = 0
 debug = 1
 incremental = true
 
-# EffectCraft's pixel loops stay optimized in debug builds, as EffectCraft
-# builds them: effects and previews stay interactive, and the effects' golden
-# hashes (pinned from optimized float code) hold.
+# Core pixel, kernel, and geometry loops stay optimized in debug builds so interactive
+# previews and CPU/GPU parity tests stay fast.
 [profile.dev.package.kerf-raster]
 opt-level = 3
 
-[profile.dev.package.kerf-raster-fx]
-opt-level = 3
+[profile.dev.package.kerf-kernel]
+opt-level = 2
 
 # A camera solve is many small bundle adjustments, which take minutes unoptimized.
 [profile.dev.package.kerf-track]
 opt-level = 3
 
-# FilmCraft's CPU renderer, effects/transitions, and XPBD world solver run
-# per-pixel and per-substep loops during live preview and CPU/GPU parity tests.
 [profile.dev.package.kerf-draw]
-opt-level = 2
-
-[profile.dev.package.kerf-fx]
 opt-level = 2
 
 [profile.dev.package.kerf-sim]
@@ -211,7 +202,4 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.kerf-compose]
-opt-level = 2
-
-[profile.dev.package.kerf-kernel]
 opt-level = 2

@@ -59,7 +59,7 @@ vec4(rr, gg, bb, aa)
 let z = depth(uv);
 let far = clamp(1.0 - z - p1, 0.0, 1.0);
 let fog = 1.0 - exp(-far * max(p0, 0.0) * 3.0);
-let col = mix(color.xyz, c0.xyz, fog);
+let col = mix(color.xyz, c0.xyz * color.w, fog);
 vec4(col, color.w)
 "#,
     },
@@ -120,7 +120,7 @@ let nc = normal(uv);
 let nx = length(normal(uv + vec2(step_uv.x, 0.0)) - nc);
 let ny = length(normal(uv + vec2(0.0, step_uv.y)) - nc);
 let edge = smoothstep(p0 * 0.5, p0 * 1.5, zx + zy + (nx + ny) * 0.18);
-vec4(mix(color.xyz, c0.xyz, edge), color.w)
+vec4(mix(color.xyz, c0.xyz * color.w, edge), color.w)
 "#,
     },
     StdlibKernel {
@@ -186,13 +186,15 @@ vec4(mix(vec3(y), c, max(p1, 0.0)), color.w)
         summary: "ACES-inspired filmic shoulder tone curve with shadow lift and contrast (p0=exposure, p1=contrast, p2=saturation).",
         defaults: [0.0, 1.1, 1.05, 0.0, 0.0, 0.0, 0.0, 0.0],
         code: r#"
-let x = max(color.xyz * pow(2.0, p0), vec3(0.0));
+let a = color.w;
+let rgb = color.xyz / max(a, 1e-5);
+let x = max(rgb * pow(2.0, p0), vec3(0.0));
 let aces = (x * (x * 2.51 + vec3(0.03))) / (x * (x * 2.43 + vec3(0.59)) + vec3(0.14));
 let s = lin_to_srgb(clamp(aces, vec3(0.0), vec3(1.0)));
 let ctr = clamp((s - vec3(0.5)) * max(p1, 0.1) + vec3(0.5), vec3(0.0), vec3(1.0));
 let lin = srgb_to_lin(ctr);
 let y = luma(lin);
-vec4(mix(vec3(y), lin, max(p2, 0.0)), color.w)
+vec4(mix(vec3(y), lin, max(p2, 0.0)) * a, a)
 "#,
     },
     StdlibKernel {
@@ -226,11 +228,13 @@ vec4(color.xyz * falloff, color.w)
         summary: "High-contrast silver-gelatin monochrome with subtle film grain (p0=contrast, p1=grain).",
         defaults: [1.25, 0.03, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         code: r#"
-let y = lin_to_srgb(clamp(luma(color.xyz), 0.0, 1.0));
+let a = color.w;
+let rgb = color.xyz / max(a, 1e-5);
+let y = lin_to_srgb(clamp(luma(rgb), 0.0, 1.0));
 let g = (hash21(uv * 512.0 + vec2(time * 13.7, time * 7.3)) - 0.5) * p1;
 let c = clamp((y - 0.5) * max(p0, 0.1) + 0.5 + g, 0.0, 1.0);
 let lin = srgb_to_lin(c);
-vec4(vec3(lin), color.w)
+vec4(vec3(lin) * a, a)
 "#,
     },
     StdlibKernel {
@@ -239,8 +243,10 @@ vec4(vec3(lin), color.w)
         summary: "Luminance duotone mapping between c1 (shadows) and c0 (highlights) (p0=contrast).",
         defaults: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         code: r#"
-let y = clamp(pow(max(luma(color.xyz), 0.0), max(p0, 0.1)), 0.0, 1.0);
-vec4(mix(c1.xyz, c0.xyz, y), color.w)
+let a = color.w;
+let rgb = color.xyz / max(a, 1e-5);
+let y = clamp(pow(max(luma(rgb), 0.0), max(p0, 0.1)), 0.0, 1.0);
+vec4(mix(c1.xyz, c0.xyz, y) * a, a)
 "#,
     },
     StdlibKernel {
@@ -408,6 +414,135 @@ let m = smoothstep(u - s, u + s, n);
 let rim = exp(-pow((n - u) / (s * 0.6), 2.0)) * sin(u * pi);
 let base = mix(cb, ca, m);
 vec4(base.xyz + c0.xyz * (rim * 1.8), base.w)
+"#,
+    },
+    StdlibKernel {
+        id: "optics.id_isolate",
+        kind: StdlibKind::Optics,
+        summary: "Exact O(1) 3D object/clip matte isolation via the camera Pass::Ids AOV (c0=target_id_color, p0=tolerance, p1=desat_bg, p2=dim_bg).",
+        defaults: [0.08, 0.85, 0.35, 0.0, 0.0, 0.0, 0.0, 0.0],
+        code: r#"
+let id_px = ids(uv);
+let id_rgb = id_px.xyz / max(id_px.w, 1e-5);
+let dist = length(id_rgb - c0.xyz);
+let tol = max(p0, 0.01);
+let matte = (1.0 - smoothstep(tol * 0.5, tol * 1.5, dist)) * step(0.5, id_px.w);
+let lum = vec3(luma(color.xyz));
+let bg = mix(color.xyz, lum, clamp(p1, 0.0, 1.0)) * clamp(1.0 - p2, 0.0, 1.0);
+vec4(mix(bg, color.xyz, matte), color.w)
+"#,
+    },
+    StdlibKernel {
+        id: "grade.cdl",
+        kind: StdlibKind::Effect,
+        summary: "Exact ASC CDL primary grade for matchGrade (p0..p2=slope RGB, p3..p5=offset RGB, p6=power, p7=saturation).",
+        defaults: [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0],
+        code: r#"
+let a = color.w;
+let rgb = color.xyz / max(a, 1e-5);
+let sloped = clamp(rgb * vec3(p0, p1, p2) + vec3(p3, p4, p5), vec3(0.0), vec3(1.0));
+let powered = pow(sloped, vec3(max(p6, 0.05)));
+let lum = vec3(luma(powered));
+let out_rgb = clamp(mix(lum, powered, max(p7, 0.0)), vec3(0.0), vec3(1.0));
+vec4(out_rgb * a, a)
+"#,
+    },
+    StdlibKernel {
+        id: "grade.basic",
+        kind: StdlibKind::Effect,
+        summary: "Linear-light primary grade (p0=exposure_ev, p1=contrast, p2=saturation, p3=temp, p4=tint).",
+        defaults: [0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        code: r#"
+let a = color.w;
+let rgb = color.xyz / max(a, 1e-5);
+let gain = pow(2.0, clamp(p0, -8.0, 8.0));
+let wb = vec3(1.0 + p3 * 0.25, 1.0 + p4 * 0.2, 1.0 - p3 * 0.25);
+let lit = max(rgb * gain * wb, vec3(0.0));
+let pivot = vec3(0.18);
+let contrasted = max((lit - pivot) * max(p1, 0.0) + pivot, vec3(0.0));
+let lum = vec3(luma(contrasted));
+vec4(mix(lum, contrasted, max(p2, 0.0)) * a, a)
+"#,
+    },
+    StdlibKernel {
+        id: "grade.film_grain",
+        kind: StdlibKind::Effect,
+        summary: "Deterministic display-sRGB film grain calibrated for matchSensor (p0=amplitude, p1=size_px, p2=monochrome, p3=shadows, p4=midtones, p5=highlights).",
+        defaults: [0.04, 1.0, 0.6, 1.0, 1.0, 1.0, 0.0, 0.0],
+        code: r#"
+let g = px / max(p1, 1.0);
+let i = floor(g);
+let f = g - i;
+let u = f * f * (vec2(3.0, 3.0) - f * 2.0);
+let tseed = floor(time * 24.0) * 13.37;
+let o00 = vec2(0.0, 0.0);
+let o10 = vec2(1.0, 0.0);
+let o01 = vec2(0.0, 1.0);
+let o11 = vec2(1.0, 1.0);
+let sr = vec2(tseed, 1.7);
+let sg = vec2(tseed + 7.1, 3.3);
+let sb = vec2(tseed + 19.3, 9.1);
+let nr = mix(mix(hash21(i + o00 + sr), hash21(i + o10 + sr), u.x), mix(hash21(i + o01 + sr), hash21(i + o11 + sr), u.x), u.y) - 0.5;
+let ng = mix(mix(hash21(i + o00 + sg), hash21(i + o10 + sg), u.x), mix(hash21(i + o01 + sg), hash21(i + o11 + sg), u.x), u.y) - 0.5;
+let nb = mix(mix(hash21(i + o00 + sb), hash21(i + o10 + sb), u.x), mix(hash21(i + o01 + sb), hash21(i + o11 + sb), u.x), u.y) - 0.5;
+let mono = (nr + ng + nb) / 3.0;
+let sat = 1.0 - clamp(p2, 0.0, 1.0);
+let n_rgb = mix(vec3(mono), vec3(nr, ng, nb), sat);
+let a = color.w;
+let rgb = color.xyz / max(a, 1e-5);
+let srgb = pow(max(rgb, vec3(0.0)), vec3(1.0 / 2.2));
+let lum = clamp(luma(srgb), 0.0, 1.0);
+let sh = 1.0 - smoothstep(0.0, 0.5, lum);
+let hi = smoothstep(0.5, 1.0, lum);
+let weight = p3 * sh + p4 * (1.0 - sh - hi) + p5 * hi;
+let noisy = clamp(srgb + n_rgb * (max(p0, 0.0) * weight), vec3(0.0), vec3(1.0));
+vec4(pow(noisy, vec3(2.2)) * a, a)
+"#,
+    },
+    StdlibKernel {
+        id: "transition.dip",
+        kind: StdlibKind::Transition,
+        summary: "Dip through solid color between a and b (c0=dip_color).",
+        defaults: [0.0; 8],
+        code: r#"
+let ca = sample(a, uv);
+let cb = sample(b, uv);
+let dip_col = vec4(c0.xyz, 1.0);
+if u < 0.5 {
+    mix(ca, dip_col, clamp(u * 2.0, 0.0, 1.0))
+} else {
+    mix(dip_col, cb, clamp((u - 0.5) * 2.0, 0.0, 1.0))
+}
+"#,
+    },
+    StdlibKernel {
+        id: "transition.wipe",
+        kind: StdlibKind::Transition,
+        summary: "Angled soft linear wipe from a to b (p0=angle_deg, p1=softness).",
+        defaults: [0.0, 0.04, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        code: r#"
+let rad = p0 * (pi / 180.0);
+let dir = vec2(cos(rad), sin(rad));
+let proj = dot(uv - vec2(0.5, 0.5), dir) + 0.5;
+let s = max(p1, 0.002);
+let m = smoothstep(u - s, u + s, proj);
+mix(sample(b, uv), sample(a, uv), m)
+"#,
+    },
+    StdlibKernel {
+        id: "matte.luma",
+        kind: StdlibKind::Effect,
+        summary: "Luminance matte keyer modulating premultiplied RGBA by smoothstepped luma (p0=low, p1=high, p2=invert).",
+        defaults: [0.05, 0.95, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        code: r#"
+let a = color.w;
+let rgb = color.xyz / max(a, 1e-5);
+let lum = luma(rgb);
+let lo = clamp(p0, 0.0, 0.99);
+let hi = max(lo + 0.01, clamp(p1, 0.01, 1.0));
+let raw_m = smoothstep(lo, hi, lum);
+let m = mix(raw_m, 1.0 - raw_m, clamp(p2, 0.0, 1.0));
+vec4(color.xyz * m, a * m)
 "#,
     },
 ];

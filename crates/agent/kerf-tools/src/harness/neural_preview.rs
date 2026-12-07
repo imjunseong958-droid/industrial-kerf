@@ -100,9 +100,6 @@ impl KerfMcpRouter {
         let (revision, project) = self.project_at(proposal)?;
         let mut resolved = project.clone();
         kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
-        if let Ok(expanded) = kerf_model::look::expand(&resolved, &catalog) {
-            resolved = expanded;
-        }
         let explicit_spec = if pv.media.is_some() && sequence.is_none() {
             Some(
                 preview_shot_spec(&resolved, None, pv.media.as_deref())

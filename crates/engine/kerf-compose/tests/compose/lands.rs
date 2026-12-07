@@ -140,8 +140,8 @@ fn a_landing_says_which_frame_shows_and_what_is_done_to_it() {
             "    clip c1 media=m src=6f at=0f dur=6f speed=2\n",
             "      set crop_l=0.1 crop_b=0.25 opacity={0f:1 5f:0.5}\n",
             "      mask k1 rect=0.1,0.1,0.9,0.9\n",
-            "      fx color.basic@1 exposure=0.3\n",
-            "      fx look.shake@1 hit=0f\n",
+            "      fx kernel.fx@1 stdlib=\"grade.basic\" p0=0.3\n",
+            "      fx kernel.fx@1 op=blur p0=4\n",
             "    clip c2 media=m at=6f dur=6f\n",
             "      set three_d=true\n",
             "    clip c3 gen=solid@1 at=12f dur=6f\n",
@@ -157,8 +157,7 @@ fn a_landing_says_which_frame_shows_and_what_is_done_to_it() {
         (later.opacity - 0.5).abs() < 1e-9 && later.masked,
         "{later:?}"
     );
-    // A look is the effects it stands for.
-    assert_eq!(later.effects, ["color.basic", "blur.directional"]);
+    assert_eq!(later.effects, ["kernel.fx", "kernel.fx"]);
     // What does not show then, what a camera places, and what is no footage are refused.
     assert!(compositor
         .lands("c1", at(6))
@@ -187,7 +186,7 @@ fn a_landing_is_read_past_a_clips_ends_where_a_transition_draws_it() {
             "  track V1 video\n",
             "    clip c1 media=m src=0f at=0f dur=8f\n",
             "    clip c2 media=m src=12f at=8f dur=8f\n",
-            "    transition t1 from=c1 to=c2 fx=dissolve@1 dur=4f\n",
+            "    transition t1 from=c1 to=c2 fx=kernel.transition@1 dur=4f\n",
         ),
     );
     let at = |frame: i64| Rate::FPS_24.time_of(frame);

@@ -185,25 +185,15 @@ impl Drawing {
             mut to_output,
             mut crop,
             per_source,
-            mut frame,
+            frame,
         } = self.input(sequence, plan, at, scale, (w, h), reach)?;
         if !plan.effects.is_empty() {
             let placed = Placed {
                 sequence,
                 at,
                 scale,
-                to_output,
-                per_source,
-                env: true,
-                reach,
             };
-            self.effects(
-                Arc::make_mut(&mut picture),
-                plan,
-                time,
-                &placed,
-                plan.effects.len(),
-            );
+            self.effects(Arc::make_mut(&mut picture), plan, time, &placed);
         }
         let tall = frame.map_or(f64::from(plan.size.1) * per_source, |frame| frame.h);
         if let Some((width, color, mode)) = border(plan, time, tall) {
@@ -214,26 +204,8 @@ impl Drawing {
             picture = Arc::new(framed);
             to_output = to_output.then_apply(&Affine::translate(-pad, -pad));
             crop = Some(card);
-            // A wipe goes across the card.
-            frame = Some(card);
         }
-        let reveal = shown
-            .reveal
-            .map(|(reveal, start, end)| (reveal, progress(at, start, end)));
-        if let Some((Reveal::Wipe { angle, softness }, progress)) = reveal {
-            // Across its frame, wherever that is in its picture.
-            let (pw, ph) = (picture.w, picture.h);
-            let covered = match frame {
-                Some(frame) => wipe::coverage_within(pw, ph, frame, angle, softness, progress),
-                None => wipe::coverage(pw, ph, angle, softness, progress),
-            };
-            Arc::make_mut(&mut picture).mul_coverage(&covered);
-        }
-        let fade = match reveal {
-            Some((Reveal::Dissolve, progress)) => progress,
-            _ => 1.0,
-        };
-        let opacity = (number(&param(clip, "opacity").value_at(time)) * fade) as f32;
+        let opacity = number(&param(clip, "opacity").value_at(time)) as f32;
         Some(Ready {
             picture,
             placement: Placement::of(plan, at, to_output),

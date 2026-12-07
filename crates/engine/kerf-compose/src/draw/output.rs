@@ -615,15 +615,6 @@ impl Drawing {
         }
     }
 
-    /// What effects are told the picture is.
-    pub(crate) fn working(&self) -> WorkingSpace {
-        match &self.hdr {
-            Some(output) if output.pq => WorkingSpace::Rec2100Pq,
-            Some(_) => WorkingSpace::Rec2100Hlg,
-            None => WorkingSpace::Rec709,
-        }
-    }
-
     pub(super) fn draw_frame(&self, at: Time, scale: f64) -> Frame {
         if scale >= 1.0
             && self.hdr.is_none()
@@ -862,10 +853,6 @@ impl Drawing {
                 self.hash_shown(hash, plan, shown, at)?;
                 hash_pairs(hash, track, place, at);
             }
-            for dip in track.dips.iter().filter(|dip| dip.shows(at)) {
-                (dip.color.r, dip.color.g, dip.color.b, dip.color.a).hash(hash);
-                progress(at, dip.from, dip.to).to_bits().hash(hash);
-            }
         }
         if self.captions {
             for caption in plan.captions.iter().filter(|caption| caption.shows(at)) {
@@ -876,7 +863,7 @@ impl Drawing {
     }
 
     /// Hash everything clip `shown` of sequence `plan` at its time `at` draws from, but for the
-    /// transitions that mix it: the clip, its parents, how it enters, and a sequence it nests.
+    /// transitions that mix it: the clip, its parents, and a sequence it nests.
     fn hash_shown(
         &self,
         hash: &mut DefaultHasher,
@@ -897,10 +884,6 @@ impl Drawing {
         }
         if clip.reads_sequence_time {
             at.flicks().hash(hash);
-        }
-        if let Some((reveal, start, end)) = shown.reveal {
-            format!("{reveal:?}").hash(hash);
-            progress(at, start, end).to_bits().hash(hash);
         }
         if let Source::Nested {
             sequence: nested,
@@ -926,12 +909,8 @@ impl Drawing {
             .tracks
             .iter()
             .filter(|track| track.shows)
-            .flat_map(|track| {
-                let shown = track.shown.iter().filter(|shown| shown.shows(at)).map(Some);
-                let dips = track.dips.iter().filter(|dip| dip.shows(at)).map(|_| None);
-                shown.chain(dips)
-            });
-        let shown = showing.next()??;
+            .flat_map(|track| track.shown.iter().filter(|shown| shown.shows(at)));
+        let shown = showing.next()?;
         if showing.next().is_some() || !shown.plan.plain {
             return None;
         }

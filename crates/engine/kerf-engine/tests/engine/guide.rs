@@ -310,7 +310,7 @@ sequence s2 rate=24 size=640x360 audio=48000
       mask k1 ellipse=0.5,0.5,0.4,0.4 feather=40
     clip spark gen=solid@1 at=6f dur=6f
       set color=#ffcc00 scale=0.25 x=-0.25 y=-0.2 rotation=20
-    transition t1 from=glow to=spark fx=dissolve@1 dur=4f
+    transition t1 from=glow to=spark fx=kernel.transition@1 dur=4f stdlib=\"transition.dissolve\"
   track V7 video
     clip sun gen=light@1 at=0f dur=12f
       set kind=directional x=0.3 y=0.6 z=1 shadow=0.8

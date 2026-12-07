@@ -126,8 +126,7 @@ pub fn read(project: &Project, directory: &Path, id: &str, take: &Take, guide: &
         .media(id)
         .map_or(24, |media| media.rate.fps().round().max(1.0) as u32);
     let file = directory.join(&take.stored);
-    let catalog = kerf_model::look::load_project_catalog(directory)
-        .unwrap_or_else(|_| kerf_model::Catalog::bundled_arc());
+    let catalog = kerf_model::Catalog::builtin();
     let mut sum = 0.0;
     let clips: Vec<ClipReading> = guide
         .clips
@@ -135,7 +134,7 @@ pub fn read(project: &Project, directory: &Path, id: &str, take: &Take, guide: &
         .map(|clip| {
             match kerf_engine::analysis::placed::placed_with_catalog(
                 project,
-                &catalog,
+                catalog,
                 Some(&guide.sequence),
                 clip,
                 &file,

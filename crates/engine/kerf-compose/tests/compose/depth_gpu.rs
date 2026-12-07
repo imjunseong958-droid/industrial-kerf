@@ -438,7 +438,7 @@ fn a_light_all_around_holds_to_the_cpu() {
 fn what_goes_into_a_clip_in_depth_holds_to_the_cpu() {
     holds(
         "effect and mask on a clip in depth",
-        "  track V1 video\n    clip a gen=solid@1 at=0f dur=24f\n      set color=#ffffff three_d=true scale=0.7 rotate_y=30\n      fx color.basic exposure=-0.5\n      mask m ellipse=0.5,0.5,0.3,0.4 feather=8\n  track V2 video\n    clip l gen=light@1 at=0f dur=24f\n      set x=0.2 z=-0.5 shadow=1\n",
+        "  track V1 video\n    clip a gen=solid@1 at=0f dur=24f\n      set color=#ffffff three_d=true scale=0.7 rotate_y=30\n      fx kernel.fx@1 stdlib=\"grade.basic\" p0=-0.5\n      mask m ellipse=0.5,0.5,0.3,0.4 feather=8\n  track V2 video\n    clip l gen=light@1 at=0f dur=24f\n      set x=0.2 z=-0.5 shadow=1\n",
     );
     holds(
         "a sequence drawn in depth, itself in depth",
@@ -638,7 +638,7 @@ fn batched_meshes_masked_meshes_and_many_crossing_layers_hold_to_the_cpu() {
         "  track V2 video\n    clip b gen=mesh@1 at=0f dur=24f\n",
         "      set kind=ball width=0.5 height=0.5 length=0.5 color=#ff6040 z=0.8\n",
         "      mask m ellipse=0.5,0.5,0.22,0.22 feather=4\n",
-        "      fx color.basic exposure=0.4\n",
+        "      fx kernel.fx@1 stdlib=\"grade.basic\" p0=0.4\n",
         "  track V3 video\n    clip l gen=light@1 at=0f dur=24f\n",
         "      set kind=directional x=0.3 y=0.8 z=0.6 shadow=0.9\n",
     );
@@ -1032,7 +1032,7 @@ fn pbr_metallic_roughness_emissive_holds_to_the_cpu_and_conserves_white_furnace_
 
 #[test]
 fn multiscale_anamorphic_hdr_bloom_and_edf_outline_border_hold_to_the_cpu() {
-    // 1. HDR emissive 3D scene -> adjustment layer `stylize.bloom@1` (circular & anamorphic streak).
+    // 1. HDR emissive 3D scene -> adjustment layer `kernel.fx@1 op=bloom` (circular & anamorphic streak).
     let bloom_base = concat!(
         "  track V1 video\n",
         "    clip bg gen=solid@1 at=0f dur=24f\n",
@@ -1044,15 +1044,13 @@ fn multiscale_anamorphic_hdr_bloom_and_edf_outline_border_hold_to_the_cpu() {
         "    clip adj gen=adjustment@1 at=0f dur=24f\n",
     );
     holds(
-        "stylize.bloom circular veiling glare",
-        &format!(
-            "{bloom_base}      fx stylize.bloom@1 threshold=0.8 knee=0.4 intensity=1.1 radius=28 scatter=0.7 anamorphic=0.0\n"
-        ),
+        "kernel.fx op=bloom circular veiling glare",
+        &format!("{bloom_base}      fx kernel.fx@1 op=bloom p0=0.8 p1=0.4 p2=1.1 p3=28 p4=0.0\n"),
     );
     holds(
-        "stylize.bloom anamorphic tinted streak",
+        "kernel.fx op=bloom anamorphic tinted streak",
         &format!(
-            "{bloom_base}      fx stylize.bloom@1 threshold=0.75 knee=0.45 intensity=1.2 radius=32 scatter=0.65 anamorphic=0.85 tint=#66e0ff\n"
+            "{bloom_base}      fx kernel.fx@1 op=bloom p0=0.75 p1=0.45 p2=1.2 p3=32 p4=0.85 c0=#66e0ff\n"
         ),
     );
 
@@ -1136,7 +1134,7 @@ fn multiscale_anamorphic_hdr_bloom_and_edf_outline_border_hold_to_the_cpu() {
         "      set kind=ellipse width=0.004 height=0.004 fill=#ffffff three_d=true z=0.1 emissive=15.0\n",
         "  track V3 video\n",
         "    clip adj gen=adjustment@1 at=0f dur=24f\n",
-        "      fx stylize.bloom@1 threshold=0.8 knee=0.5 intensity=1.0 radius=32 scatter=0.68 anamorphic=0.75 tint=#66e0ff\n",
+        "      fx kernel.fx@1 op=bloom p0=0.8 p1=0.5 p2=1.0 p3=32 p4=0.75 c0=#66e0ff\n",
     );
     let project = parse_document(firefly_doc, Catalog::builtin())
         .unwrap()
@@ -1162,7 +1160,9 @@ fn multiscale_anamorphic_hdr_bloom_and_edf_outline_border_hold_to_the_cpu() {
         out.rgba[center] > 200 && out.rgba[streak + 2] > out.rgba[streak],
         "expected bright core and cyan horizontal anamorphic streak"
     );
-    eprintln!("[bench] 1080p HDR emissive=15 + anamorphic stylize.bloom@1 GPU frame = {ms:.1} ms");
+    eprintln!(
+        "[bench] 1080p HDR emissive=15 + anamorphic kernel.fx@1 op=bloom GPU frame = {ms:.1} ms"
+    );
 }
 
 #[test]

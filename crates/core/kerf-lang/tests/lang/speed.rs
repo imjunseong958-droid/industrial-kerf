@@ -123,7 +123,7 @@ fn buses_run_from_a_script_and_print_back_as_they_ran() {
         "track set A1 bus=nowhere",
         "track set V1 bus=x",
         "bus add x\nbus add y to=x\nbus set x to=y",
-        "bus add x\nbus fx x add color.basic@1",
+        "bus add x\nbus fx x add kernel.fx@1",
         "bus add x\nbus fx x set 4 enabled=false",
     ] {
         assert!(

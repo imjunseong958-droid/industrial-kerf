@@ -28,8 +28,8 @@ pub use kerf_collab::git::{Status as GitStatus, User as GitUser};
 pub use kerf_engine::{Loudness, MediaInfo, Peak, Tempo};
 pub use kerf_mcp::harness::ListedModel;
 pub use kerf_mcp::{
-    Finding, InspectedMade, InspectedSlot, PresetInspection, PresetLook, Rect, Row, Severity,
-    SlotClip, SlotFit, Summary as CheckSummary,
+    Finding, InspectedMade, InspectedSlot, PresetInspection, Rect, Row, Severity, SlotClip,
+    SlotFit, Summary as CheckSummary,
 };
 pub use kerf_shots::takes::ClipReading;
 
@@ -274,33 +274,6 @@ pub enum Event {
     /// Whether the sequence `scope_signal` was asked of has an HDR signal to draw: sent
     /// when that changes.
     ScopeSignal { status: SignalStatus },
-    /// A look saved from a clip: its file (relative to the project), id (`look.<name>`),
-    /// version, how many effects it holds, and what a look cannot carry (looks, sound
-    /// effects, parameters naming a mask or a track).
-    LookSaved {
-        #[serde(default)]
-        path: String,
-        #[serde(default)]
-        id: String,
-        #[serde(default)]
-        version: u32,
-        #[serde(default)]
-        effects: usize,
-        #[serde(default)]
-        skipped: Vec<String>,
-    },
-    /// A look put on a clip, after the state that has it: the look asked for, the clip, and
-    /// the effect id and version it is in the project.
-    LookApplied {
-        #[serde(default)]
-        path: String,
-        #[serde(default)]
-        clip: String,
-        #[serde(default)]
-        fx: String,
-        #[serde(default)]
-        version: u32,
-    },
     /// The Kerf Cloud account: at startup, and for each cloud command.
     Cloud(CloudStatus),
 
@@ -592,7 +565,7 @@ pub struct ErrorEvent {
     /// (`STEPS_NOT_CARRIED`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<ErrorCode>,
-    /// The command refused, by its `type` (`export`, `media_make`, `look_save`, ...), or
+    /// The command refused, by its `type` (`export`, `media_make`, `fx_add`, ...), or
     /// what it is about (`agent`, `conversation`, `recipe`, `workflow`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<CommandName>,
@@ -1390,15 +1363,13 @@ pub enum SignalStatus {
 
 // ---------------------------------------------------------------- presets
 
-/// The project's preset library: the folder new presets go in, the presets (`presets/`,
-/// then `.kerf/presets` and the project folder, each in name order), and the effects
-/// presets in `presets/looks/`.
+/// The project's preset library: the folder new presets go in, and the presets (`presets/`,
+/// then `.kerf/presets` and the project folder, each in name order).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PresetLibrary {
     pub directory: String,
     pub presets: Vec<PresetEntry>,
-    pub looks: Vec<LookEntry>,
 }
 
 /// A preset of the library: its file relative to the project, its name, its media slots
@@ -1443,28 +1414,6 @@ pub struct PresetMade {
     pub of: Option<String>,
     pub steps: Vec<String>,
     pub clips: usize,
-}
-
-/// A look of the library: its file, name, id, version and how many effects it holds; or,
-/// for one that does not read, its file's stem and the `error`. Who last changed it and
-/// when come from Git, both or neither.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LookEntry {
-    pub path: String,
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub version: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub effects: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub author: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub updated: Option<String>,
 }
 
 // ---------------------------------------------------------------- cloud

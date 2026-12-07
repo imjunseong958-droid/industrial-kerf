@@ -327,7 +327,7 @@ fn lists_the_tools_and_the_reference() {
     assert!(reference["result"]["contents"][0]["text"]
         .as_str()
         .unwrap()
-        .contains("`color.basic@1`"));
+        .contains("`kernel.fx@1`"));
 }
 
 #[test]
@@ -358,7 +358,7 @@ fn turn0_uses_progressive_disclosure_and_serves_skills_and_manuals_on_demand() {
     assert!(full_ref["body"]
         .as_str()
         .unwrap()
-        .contains("`blur.bilateral`"));
+        .contains("`kernel.transition@1`"));
     let bad_help = error(&router, "look", json!({"help": "no-such-topic"}));
     assert_eq!(bad_help["code"], "INVALID_ARGUMENTS");
 
@@ -1318,22 +1318,21 @@ sequence s3 rate=30 size=1280x720
         // Grown three times, the picture is 1440 pixels across a frame of 480, and the proxy
         // has 960.
         ("set c1 scale=3", "proxy", "media"),
-        // And a lens may grow it, and a transition of FilmCraft's.
-        ("fx c1 add distort.lens", "proxy", "media"),
+        // And a kernel effect may warp or grow it.
         (
-            "split c1 at=1s as=c2\ntransition add from=c1 to=c2 fx=cross-zoom dur=10f",
+            "fx c1 add kernel.fx@1 stdlib=\"optics.lens_distort\"",
             "proxy",
             "media",
         ),
-        // A dissolve draws each picture where it lands, past its clip's ends too.
+        // A transition draws each picture where it lands, past its clip's ends too.
         (
-            "split c1 at=1s as=c2\ntransition add from=c1 to=c2 fx=dissolve dur=10f",
+            "split c1 at=1s as=c2\ntransition add from=c1 to=c2 fx=kernel.transition@1 dur=10f",
             "proxy",
             "proxy",
         ),
         // Where it is drawn only past its end, after the cut, `d1` is as grown as ever.
         (
-            "transition add from=d1 to=d2 fx=dissolve dur=10f align=start",
+            "transition add from=d1 to=d2 fx=kernel.transition@1 dur=10f align=start",
             "nothing",
             "media",
         ),
@@ -2071,7 +2070,7 @@ fn scopes_read_the_program_and_what_a_proposal_would_make_of_it() {
     let edit = ok(
         &router,
         "edit",
-        json!({"script": "fx c1 add color.basic saturation=0"}),
+        json!({"script": "fx c1 add kernel.fx@1 stdlib=\"grade.basic\" p2=0"}),
     );
     let proposal = edit["proposal"]["id"]
         .as_str()
@@ -2097,7 +2096,7 @@ fn scopes_read_the_program_and_what_a_proposal_would_make_of_it() {
     let graded = ok(
         &router,
         "edit",
-        json!({"revise": proposal, "script": "fx c1 add color.basic saturation=0", "scopes": ["1s"]}),
+        json!({"revise": proposal, "script": "fx c1 add kernel.fx@1 stdlib=\"grade.basic\" p2=0", "scopes": ["1s"]}),
     );
     assert_eq!(graded["scopes"][0]["at"], "1s", "{graded}");
     assert_eq!(graded["scopes"][0]["scopes"], after, "{graded}");
@@ -2106,7 +2105,7 @@ fn scopes_read_the_program_and_what_a_proposal_would_make_of_it() {
     let off = ok(
         &router,
         "edit",
-        json!({"revise": graded["proposal"], "script": "fx c1 add color.basic saturation=0", "scopes": ["99s"]}),
+        json!({"revise": graded["proposal"], "script": "fx c1 add kernel.fx@1 stdlib=\"grade.basic\" p2=0", "scopes": ["99s"]}),
     );
     assert!(
         off["scopes"]["unavailable"]
@@ -2268,7 +2267,7 @@ fn look_follows_a_surface_and_gives_lines_that_pin_and_mask_to_it() {
     ok(
         &router,
         "edit",
-        json!({"extend": proposal, "script": format!("{script}\nmask plate add k1 points={outline} mode=none\nfx plate add image.fill@1 path=k1 method=smooth")}),
+        json!({"extend": proposal, "script": format!("{script}\nmask plate add k1 points={outline} mode=none")}),
     );
     for refused in [
         json!({"track": {"corners": corners, "x": 0.5, "y": 0.5}, "from": "0f", "to": "2f"}),
@@ -2334,7 +2333,7 @@ fn look_reads_an_hdr_sequences_scopes_by_its_signal() {
     let extended = ok(
         &router,
         "edit",
-        json!({"extend": proposal, "script": "fx w add color.lumetri exposure=1"}),
+        json!({"extend": proposal, "script": "fx w add kernel.fx@1 stdlib=\"grade.exposure\" p0=1"}),
     );
     let proposal = extended["proposal"]
         .as_str()
@@ -2992,71 +2991,52 @@ fn look_says_when_no_one_offset_lines_two_recordings_up() {
 }
 
 #[test]
-fn raster_effects_are_looked_up_checked_and_previewed() {
+fn kernel_effects_are_looked_up_checked_and_previewed() {
     let Some((_directory, router)) = router() else {
         return;
     };
-    let hue = ok(&router, "look", json!({"effect": "color.huesaturation"}));
-    assert_eq!(hue["engine"], "raster");
-    assert_eq!(hue["category"], "Color Correction");
+    let kfx = ok(&router, "look", json!({"effect": "kernel.fx"}));
+    assert_eq!(kfx["engine"], "kerf", "{kfx}");
+    assert_eq!(kfx["category"], "Kernel", "{kfx}");
     assert!(
-        hue["reference"]
-            .as_str()
-            .unwrap()
-            .contains("`saturation=0` (-100..100"),
-        "{hue}"
+        kfx["reference"].as_str().unwrap().contains("`stdlib"),
+        "{kfx}"
     );
-    // FilmCraft's effects are Kerf's renderer's.
-    let invert = ok(&router, "look", json!({"effect": "channel.invert"}));
-    assert_eq!(invert["engine"], "kerf", "{invert}");
-    assert!(
-        invert["reference"]
-            .as_str()
-            .unwrap()
-            .contains("`blend=0` (0..100"),
-        "{invert}"
-    );
+    assert_eq!(ok(&router, "look", json!({"effect": "kernel.fx@1"})), kfx);
     assert_eq!(
-        error(&router, "look", json!({"effect": "channel.nothing"}))["code"],
+        error(&router, "look", json!({"effect": "kernel.nothing"}))["code"],
         "INVALID_ARGUMENTS"
     );
-    // Effects are found by the look wanted, each saying when to use it.
-    let found = ok(&router, "look", json!({"effects": "film grain"}));
-    let doc = found["effects"][0]["doc"].as_str().unwrap();
-    assert!(doc.contains("Film") && doc.contains("grain"), "{found}");
-    let retro = ok(&router, "look", json!({"effects": "retro tv transition"}));
-    assert_eq!(retro["effects"][0]["id"], "tv-power", "{retro}");
-    // An effect EffectCraft had says what replaced it.
-    let gone = error(&router, "look", json!({"effect": "stylize.glow"}));
-    assert!(
-        gone.to_string().contains("the prompt and references"),
-        "{gone}"
+    // Effects and transitions are found by keyword search.
+    let found = ok(&router, "look", json!({"effects": "kernel blur"}));
+    assert_eq!(found["effects"][0]["id"], "kernel.fx", "{found}");
+    let tr_found = ok(&router, "look", json!({"effects": "transition dissolve"}));
+    assert_eq!(
+        tr_found["effects"][0]["id"], "kernel.transition",
+        "{tr_found}"
     );
-    // A video editor's transitions are found by the moment too.
-    let whip = ok(&router, "look", json!({"effects": "whip pan travel"}));
-    assert_eq!(whip["effects"][0]["id"], "whip", "{whip}");
-    let push = ok(&router, "look", json!({"effect": "push"}));
-    assert_eq!(push["engine"], "kerf", "{push}");
-    // The reference names each with its version, and so may the one asking.
-    assert_eq!(ok(&router, "look", json!({"effect": "push@1"})), push);
-    let pop = ok(&router, "look", json!({"effect": "look.pop-in@1"}));
-    assert_eq!(pop["effect"], "look.pop-in", "{pop}");
-    let newer = message(&error(&router, "look", json!({"effect": "push@9"})));
+    let ktr = ok(&router, "look", json!({"effect": "kernel.transition"}));
+    assert_eq!(ktr["engine"], "kerf", "{ktr}");
+    assert_eq!(
+        ok(&router, "look", json!({"effect": "kernel.transition@1"})),
+        ktr
+    );
+    let newer = message(&error(&router, "look", json!({"effect": "kernel.fx@9"})));
     assert!(newer.contains("newer than this Kerf"), "{newer}");
-    let bad = message(&error(&router, "look", json!({"effect": "push@x"})));
+    let bad = message(&error(&router, "look", json!({"effect": "kernel.fx@x"})));
     assert!(bad.contains("whole version"), "{bad}");
     assert!(
-        push["reference"]
+        ktr["reference"]
             .as_str()
             .unwrap()
-            .contains("`direction=from-west`"),
-        "{push}"
+            .contains("transition.dissolve"),
+        "{ktr}"
     );
 
     let proposal = ok(
         &router,
         "edit",
-        json!({"script": "fx c1 add stylize.mosaic\n"}),
+        json!({"script": "fx c1 add kernel.fx@1 stdlib=\"grade.filmic\"\n"}),
     );
     assert_eq!(proposal["check"]["valid"], true, "{proposal}");
     assert!(
@@ -4050,10 +4030,10 @@ fn a_refused_edit_says_what_to_do() {
     assert!(audio.contains("track add A7 audio"), "{audio}");
     let generator = refused("overwrite gen=solidd at=0f dur=24f on=V1");
     assert!(generator.contains("`solid`"), "{generator}");
-    let transition = refused("transition add from=c1 to=c1 fx=dissolvee dur=4f");
-    assert!(transition.contains("`dissolve`"), "{transition}");
-    let effect = refused("fx c1 add blur.gausian");
-    assert!(effect.contains("`blur.gaussian`"), "{effect}");
+    let transition = refused("transition add from=c1 to=c1 fx=kernel.transitio dur=4f");
+    assert!(transition.contains("`kernel.transition`"), "{transition}");
+    let effect = refused("fx c1 add kernel.f");
+    assert!(effect.contains("`kernel.fx`"), "{effect}");
     let nothing_near = refused("fx c1 add zzzzzz");
     assert!(
         nothing_near.contains("`look` with `effects`"),
@@ -4429,9 +4409,9 @@ fn the_check_says_what_does_nothing() {
 fn look_says_who_draws_a_frame_and_what_it_costs() {
     let Some((_directory, router)) = router_with(
         "    clip c1 media=m1 at=00:00:00:00 dur=00:00:02:00
-      fx color.basic@1 exposure=0.2
+      fx kernel.fx@1 stdlib=\"grade.exposure\" p0=0.2
     clip c2 media=m1 src=00:00:02:00 at=00:00:02:00 dur=00:00:02:00
-      fx noise.removegrain@1
+      fx kernel.fx@1 op=blur p0=2.0
 ",
     ) else {
         return;
@@ -4449,12 +4429,8 @@ fn look_says_who_draws_a_frame_and_what_it_costs() {
     }
     if rows[0]["draws"] == "gpu" {
         assert_eq!(rows[0]["because"], json!([]), "{row}", row = rows[0]);
-        assert_eq!(rows[1]["draws"], "cpu", "{}", rows[1]);
-        let because = rows[1]["because"].to_string();
-        assert!(
-            because.contains("c2") && because.contains("noise.removegrain"),
-            "{because}"
-        );
+        assert_eq!(rows[1]["draws"], "gpu", "{}", rows[1]);
+        assert_eq!(rows[1]["because"], json!([]), "{row}", row = rows[1]);
     } else {
         // A machine with no GPU says that.
         assert!(
@@ -5818,7 +5794,7 @@ sequence s1 rate=24 size=320x180 audio=48000
   track V1 video
     clip ref_clip gen=shape@1 at=0f dur=24f
       set width=2 height=2 fill_kind=corners fill=#1e3a5f fill_2=#c86030 fill_3=#2a8050 fill_4=#d8c8a0
-      fx color.asccdl r_slope=1.22 g_slope=0.96 b_slope=0.78 r_offset=0.05 g_offset=-0.02 b_offset=-0.03 r_power=0.92 g_power=1.04 b_power=1.15 saturation=1.25
+      fx kernel.fx@1 stdlib=\"grade.cdl\" p0=1.22 p1=0.96 p2=0.78 p3=0.05 p4=-0.02 p5=-0.03 p6=1.04 p7=1.25
     clip raw_clip gen=shape@1 at=24f dur=24f
       set width=2 height=2 fill_kind=corners fill=#1e3a5f fill_2=#c86030 fill_3=#2a8050 fill_4=#d8c8a0
 ",
@@ -5848,7 +5824,7 @@ sequence s1 rate=24 size=320x180 audio=48000
     );
     let script = matched["script"].as_str().unwrap();
     assert!(
-        script.starts_with("fx raw_clip add color.asccdl "),
+        script.starts_with("fx raw_clip add kernel.fx@1 stdlib=\"grade.cdl\" "),
         "{script}"
     );
 
@@ -5944,7 +5920,7 @@ sequence s1 rate=24 size=160x90 audio=48000
         &router,
         "edit",
         json!({
-            "script": "delete bright\ntrim dark out to=24f\nfx dark add color.brightnesscontrast@2 brightness={0f:-20 1f:20 2f:-20 3f:20 4f:-20 5f:20 6f:-20 7f:20 8f:-20 9f:20 10f:-20 11f:20 12f:-20 13f:20 14f:-20 15f:20 16f:-20 17f:20 18f:-20 19f:20 20f:-20 21f:20 22f:-20 23f:20}"
+            "script": "delete bright\ntrim dark out to=24f\nfx dark add kernel.fx@1 stdlib=\"grade.exposure\" p0={0f:-0.6 1f:0.6 2f:-0.6 3f:0.6 4f:-0.6 5f:0.6 6f:-0.6 7f:0.6 8f:-0.6 9f:0.6 10f:-0.6 11f:0.6 12f:-0.6 13f:0.6 14f:-0.6 15f:0.6 16f:-0.6 17f:0.6 18f:-0.6 19f:0.6 20f:-0.6 21f:0.6 22f:-0.6 23f:0.6}"
         }),
     );
     assert_eq!(applied["status"], "accepted", "{applied}");
@@ -5969,7 +5945,7 @@ sequence s1 rate=24 size=160x90 audio=48000
         &router,
         "edit",
         json!({
-            "script": "fx dark remove color.brightnesscontrast\nfx dark add noise.addgrain@1 tweaking/intensity=1.0 tweaking/size=1.0 color/monochromatic=true application/blendingMode=add animation/animationSpeed=1"
+            "script": "fx dark remove kernel.fx\nfx dark add kernel.fx@1 stdlib=\"grade.film_grain\" p0=0.35 p1=1.0 p2=1.0"
         }),
     );
     assert_eq!(shimmer_edit["status"], "accepted", "{shimmer_edit}");
@@ -5997,8 +5973,8 @@ sequence s1 rate=24 size=160x90 audio=48000
 #[test]
 fn match_sensor_solves_psf_and_grain_and_closes_compositor_gap() {
     let dir = tempfile::tempdir().unwrap();
-    // `ref_clip` (0..24f) simulates filmed footage: optical blur (radius=3.0 => sigma=1.5 px) +
-    // sensor grain (`noise.addgrain@1`). `cg_clip` (24..48f) is clean synthetic CG of the same shape.
+    // `ref_clip` (0..24f) simulates filmed footage: optical blur (sigma=1.5 px) +
+    // sensor grain (`grade.film_grain`). `cg_clip` (24..48f) is clean synthetic CG of the same shape.
     std::fs::write(
         dir.path().join("project.kerf"),
         "kerf 1
@@ -6012,8 +5988,8 @@ sequence s1 rate=24 size=320x240 audio=48000
   track V2 video
     clip ref_clip gen=shape@1 at=0f dur=24f
       set width=0.55 height=0.85 rotation=12 fill=#c8c8c8
-      fx blur.gaussian@1 radius=3.0
-      fx noise.addgrain@1 tweaking/intensity=0.45 tweaking/size=1.0 color/saturation=0.8 application/blendingMode=add
+      fx kernel.fx@1 op=blur p0=1.5
+      fx kernel.fx@1 stdlib=\"grade.film_grain\" p0=0.12 p1=1.0 p2=0.2
     clip cg_clip gen=shape@1 at=24f dur=24f
       set width=0.55 height=0.85 rotation=12 fill=#c8c8c8
 ",
@@ -6042,7 +6018,7 @@ sequence s1 rate=24 size=320x240 audio=48000
         &router,
         "edit",
         json!({
-            "script": "fx bg_ref add noise.addgrain@1 tweaking/intensity=0.45 tweaking/size=1.0 color/saturation=0.8 application/blendingMode=add"
+            "script": "fx bg_ref add kernel.fx@1 stdlib=\"grade.film_grain\" p0=0.12 p1=1.0 p2=0.2"
         }),
     );
     assert_eq!(prep["status"], "accepted", "{prep}");
@@ -6054,12 +6030,12 @@ sequence s1 rate=24 size=320x240 audio=48000
     );
     let script = before["script"].as_str().unwrap();
     assert!(
-        script.contains("fx cg_clip add blur.gaussian@1 radius="),
-        "expected blur.gaussian@1 in sensor match script: {before}"
+        script.contains("fx cg_clip add kernel.fx@1 op=blur p0="),
+        "expected kernel.fx@1 op=blur in sensor match script: {before}"
     );
     assert!(
-        script.contains("fx cg_clip add noise.addgrain@1"),
-        "expected noise.addgrain@1 in sensor match script: {before}"
+        script.contains("fx cg_clip add kernel.fx@1 stdlib=\"grade.film_grain\" p0="),
+        "expected kernel.fx@1 stdlib=\"grade.film_grain\" in sensor match script: {before}"
     );
     let src_noise_before = before["source"]["lumaHighpassU8"].as_f64().unwrap();
     let dst_noise = before["targetFingerprint"]["lumaHighpassU8"]
@@ -6081,7 +6057,7 @@ sequence s1 rate=24 size=320x240 audio=48000
     // Apply the solved optical + grain stack to both cg_clip and bg_cg (for full-frame sensor check).
     let bg_grain_line = script
         .lines()
-        .find(|l| l.contains("noise.addgrain@1"))
+        .find(|l| l.contains("grade.film_grain"))
         .unwrap()
         .replace("fx cg_clip ", "fx bg_cg ");
     let full_script = format!("{script}\n{bg_grain_line}");

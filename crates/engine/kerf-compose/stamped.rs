@@ -6,7 +6,7 @@
 /// `kerf-compose` actually draws with are named here, so edits to unrelated crates such as
 /// `kerf-lang`, `kerf-protocol`, `kerf-secrets`, or `kerf-generate-api` do not change the
 /// stamp and force a cascading rebuild.
-const STAMPED_FOLDERS: [&str; 18] = [
+const STAMPED_FOLDERS: [&str; 15] = [
     "../../core/kerf-color/src",
     "../../core/kerf-geom/src",
     "../../core/kerf-model/src",
@@ -19,10 +19,7 @@ const STAMPED_FOLDERS: [&str; 18] = [
     "../../compute/kerf-gpu-cl/src",
     "../../compute/kerf-sim/src",
     "../../compute/kerf-gpu/src",
-    "../../compute/kerf-raster-fx/src",
-    "../../compute/kerf-fx/src",
     "../../compute/kerf-motion/src",
-    "../../compute/kerf-image/src",
     "../kerf-decode/src",
     "src",
 ];

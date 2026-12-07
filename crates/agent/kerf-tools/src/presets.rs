@@ -1,12 +1,10 @@
 //! File adapters for portable Kerf presets. Applying one still goes through the
-//! harness's normal edit proposal, checks, and before/after preview; the looks
-//! it carries join the project's.
+//! harness's normal edit proposal, checks, and before/after preview.
 
 use crate::{KerfMcpRouter, McpCode, McpError};
 use kerf_engine::media::derivatives::DerivativeCache;
 use kerf_lang::preset::{self, Preset};
 use kerf_lang::Clock;
-use kerf_model::look::Look;
 use kerf_model::{Content, Id, Project, Time};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -74,12 +72,6 @@ impl KerfMcpRouter {
         Ok((document, preset))
     }
 
-    /// Copy the looks a preset carries that the project lacks into its
-    /// looks folder, so what the preset made keeps drawing without it.
-    fn keep_looks(&self, looks: &[Look]) -> Result<(), McpError> {
-        write_looks_in(&self.catalog, looks)
-    }
-
     /// The project's preset files, the shared `presets/` library first,
     /// each folder in name order.
     pub(super) fn list_presets(&self) -> Result<Value, McpError> {
@@ -144,15 +136,6 @@ impl KerfMcpRouter {
                     .collect(),
             })
             .collect();
-        let looks = preset
-            .looks
-            .iter()
-            .map(|look| PresetLook {
-                id: look.id.as_str().to_owned(),
-                version: look.version,
-                name: look.name.clone(),
-            })
-            .collect();
         Ok(PresetInspection {
             preset: file.to_owned(),
             name: pattern.name.clone(),
@@ -161,7 +144,6 @@ impl KerfMcpRouter {
             slots,
             made: made_media(pattern),
             text_slots: preset::text_slots(pattern),
-            looks,
         })
     }
 
@@ -208,14 +190,9 @@ impl KerfMcpRouter {
             let _ = fs::remove_file(&path);
             return Err(io_error(error));
         }
-        let looks: Vec<_> = preset
-            .looks
-            .iter()
-            .map(|look| format!("{}@{}", look.id, look.version))
-            .collect();
         Ok(json!({"status": "saved", "preset": file, "name": name,
             "slots": preset::slots(&preset.pattern).count(),
-            "made": preset::made(&preset.pattern).count(), "looks": looks}))
+            "made": preset::made(&preset.pattern).count()}))
     }
 
     /// The script that applies a preset, and the id each thing of its
@@ -320,69 +297,8 @@ impl KerfMcpRouter {
             project, &catalog, &document, &target.id, &bindings, texts,
         )
         .map_err(invalid)?;
-        self.keep_looks(&preset.looks)?;
         Ok((script, ids))
     }
-}
-
-/// Write the looks a preset carries that the project lacks into the looks
-/// folder of `directory` (never over a file already there), so what the
-/// preset made keeps drawing without it.
-pub fn keep_looks(directory: &Path, looks: &[Look]) -> Result<(), String> {
-    let catalog = kerf_model::ProjectCatalog::open(directory)?;
-    keep_looks_in(&catalog, looks)
-}
-
-/// [`keep_looks`] using an existing project-scoped [`kerf_model::ProjectCatalog`],
-/// refreshing it after any new looks are written.
-pub fn keep_looks_in(
-    project_catalog: &kerf_model::ProjectCatalog,
-    looks: &[Look],
-) -> Result<(), String> {
-    write_looks_in(project_catalog, looks).map_err(|error| error.message)
-}
-
-fn write_looks_in(
-    project_catalog: &kerf_model::ProjectCatalog,
-    looks: &[Look],
-) -> Result<(), McpError> {
-    let folder = project_catalog.looks_dir();
-    let current = project_catalog.refresh_or_current();
-    let mut wrote_any = false;
-    for look in looks {
-        if current.look(look.id.as_str(), look.version).is_some() {
-            continue;
-        }
-        fs::create_dir_all(folder).map_err(io_error)?;
-        let path = folder.join(format!("{}@{}.kerflook", look.id, look.version));
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|error| {
-                invalid(format!(
-                    "cannot keep `{}@{}` as {}: {error}",
-                    look.id,
-                    look.version,
-                    path.display()
-                ))
-            })?;
-        if let Err(error) = output
-            .write_all(look.text.as_bytes())
-            .and_then(|_| output.sync_all())
-        {
-            // The write's error is the one to report; this only tidies the half-written file.
-            let _ = fs::remove_file(&path);
-            return Err(io_error(error));
-        }
-        wrote_any = true;
-    }
-    if wrote_any {
-        project_catalog.reload().map_err(invalid)?;
-    } else {
-        project_catalog.refresh().map_err(invalid)?;
-    }
-    Ok(())
 }
 
 /// The media the preset makes whose steps read the file at `path`.
@@ -438,8 +354,8 @@ fn slot_clips(pattern: &Project, slot: &Id) -> Vec<SlotClip> {
 
 /// What a preset file holds, as `look` at a `preset` says it: the file as
 /// asked, the pattern's name, the document itself and the id of its first
-/// sequence; its media slots, the media it makes from steps (`made`), its
-/// text slots (each clip's text, by clip id) and the looks it carries.
+/// sequence; its media slots, the media it makes from steps (`made`), and its
+/// text slots (each clip's text, by clip id).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PresetInspection {
@@ -450,7 +366,6 @@ pub struct PresetInspection {
     pub slots: Vec<InspectedSlot>,
     pub made: Vec<InspectedMade>,
     pub text_slots: BTreeMap<String, String>,
-    pub looks: Vec<PresetLook>,
 }
 
 /// A media slot of a preset: which streams it needs and how long (as a
@@ -503,13 +418,4 @@ pub struct InspectedMade {
     pub of: Option<String>,
     pub steps: Vec<String>,
     pub clips: Vec<SlotClip>,
-}
-
-/// A look a preset carries.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PresetLook {
-    pub id: String,
-    pub version: u32,
-    pub name: String,
 }

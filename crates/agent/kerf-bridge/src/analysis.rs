@@ -278,7 +278,7 @@ fn measure(shared: &Shared, tx: &Outbox, sequence: Option<&str>) -> Event {
     {
         return event.clone();
     }
-    let catalog = shared.catalog.refresh_or_current();
+    let catalog = shared.catalog();
     let mut project = match kerf_runtime::parse_document_with_catalog(&document, &catalog) {
         Ok(project) => project,
         Err(error) => return failed(&error.message, Some(revision)),

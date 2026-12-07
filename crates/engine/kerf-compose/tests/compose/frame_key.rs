@@ -68,7 +68,7 @@ const TWO: &str = "  track V1 video\n    clip c1 media=m src=0f at=0f dur=12f\n 
 #[test]
 fn an_edit_leaves_the_frames_it_does_not_touch() {
     let media = Media::new();
-    let edited = format!("{TWO}      fx color.tint@2 amount=40\n");
+    let edited = format!("{TWO}      fx kernel.fx@1 stdlib=\"grade.basic\" p0=0.4\n");
     // Frame 3 shows `c1`, which did not change; frame 15 shows `c2`, which did.
     assert_eq!(media.key(TWO, 3), media.key(&edited, 3));
     assert_ne!(media.key(TWO, 15), media.key(&edited, 15));
@@ -85,7 +85,7 @@ fn what_changes_the_picture_changes_the_number() {
         format!("{clip}      set scale=0.5\n"),
         format!("{clip}      set blend=screen\n"),
         format!("{clip}      mask k1 rect=0.1,0.1,0.9,0.9\n"),
-        format!("{clip}      fx blur.gaussian@1 radius=4\n"),
+        format!("{clip}      fx kernel.fx@1 op=blur p0=4\n"),
         "  track V1 video\n    clip c1 media=m src=2f at=0f dur=24f\n".to_owned(),
         "  track V1 video\n    clip c9 media=m src=0f at=0f dur=24f\n".to_owned(),
     ] {
@@ -109,23 +109,13 @@ fn what_changes_the_picture_changes_the_number() {
 #[test]
 fn what_the_document_does_not_hold_is_never_kept() {
     let media = Media::new();
-    let matte = "  track V1 video\n    clip c1 media=m src=0f at=0f dur=24f\n      fx key.trackmatte matte=V2\n  track V2 video\n    clip c2 media=m src=0f at=0f dur=24f\n";
-    assert_eq!(media.key(matte, 6), None);
-    let compositor = media.compositor(matte, true);
+    let env_light = "  track V1 video\n    clip c1 media=m src=0f at=0f dur=24f\n      set three_d=true\n  track V2 video enabled=false\n    clip c2 media=m src=0f at=0f dur=24f\n  track V3 video\n    clip l1 gen=light@1 at=0f dur=24f\n      set kind=environment image=V2\n";
+    assert_eq!(media.key(env_light, 6), None);
+    let compositor = media.compositor(env_light, true);
     let at = Rate::FPS_24.time_of(6);
     let frame = compositor.frame(at, 1.0);
     assert!(!frame.rgba.is_empty());
     assert!(!compositor.is_kept(at, 1.0));
-}
-
-#[test]
-fn burn_ins_count_where_they_are_on_the_sequence() {
-    let media = Media::new();
-    let burned =
-        "  track V1 video\n    clip c1 media=m src=0f at=0f dur=12f\n      fx text.timecode\n";
-    let later =
-        "  track V1 video\n    clip c1 media=m src=0f at=24f dur=12f\n      fx text.timecode\n";
-    assert_ne!(media.key(burned, 5), media.key(later, 29));
 }
 
 #[test]

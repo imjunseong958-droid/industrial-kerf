@@ -28,8 +28,8 @@ sequence s1 name="Main Edit" rate=23.976 size=1920x1080 audio=48000 start=01:00:
     clip c4 media=m1 src=14:23:10:00 at=01:00:13:12 dur=00:00:02:00
     clip t8 gen=title@1 at=01:00:15:12 dur=00:00:01:00
       set text="The End"
-    transition t1 from=c1 to=c2 fx=dissolve@1 dur=00:00:00:12
-    transition t2 from=c4 to=t8 fx=dissolve@1 dur=00:00:00:08 align=end
+    transition t1 from=c1 to=c2 fx=kernel.transition@1 dur=00:00:00:12
+    transition t2 from=c4 to=t8 fx=kernel.transition@1 dur=00:00:00:08 align=end
   track V2 video role=titles
     clip t9 gen=title@1 at=01:00:01:00 dur=00:00:02:00 name="Lower third"
       set text="Day One"

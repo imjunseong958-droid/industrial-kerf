@@ -1317,26 +1317,42 @@ fn a_transition_leaves_clear_the_side_of_it_a_model_films() {
         )
     };
     let filmed = " filmed=true";
-    // A push, halfway: the blue has come in over the left half and the red is going out over
-    // the right. What a model films of the two is the take's, and the other is drawn.
+    // A horizontal wipe, halfway: the blue has come in over the left half and the red is going out
+    // over the right. What a model films of the two is the take's, and the other is drawn.
     let halves = |red: &str, blue: &str| {
-        let frame = over("push@2 motion_blur=0", 24, red, blue);
+        let frame = over(
+            "kernel.transition@1 stdlib=\"transition.wipe\" p0=0 p1=0.002",
+            24,
+            red,
+            blue,
+        );
         (pixel(&frame, 80, 90), pixel(&frame, 240, 90))
     };
     assert_eq!(halves("", ""), (BLUE, RED));
     assert_eq!(halves(filmed, ""), (BLUE, GREEN));
     assert_eq!(halves("", filmed), (GREEN, RED));
     assert_eq!(halves(filmed, filmed), (GREEN, GREEN));
-    // A split opens the red over the blue, so that early on the red is still at the corners:
+    // An iris opens the blue from the center, so early on the red is still at the corners:
     // whichever lies over the other, each is whose it is.
-    let corner = |red: &str, blue: &str| pixel(&over("split@2", 19, red, blue), 5, 5);
+    let corner = |red: &str, blue: &str| {
+        pixel(
+            &over(
+                "kernel.transition@1 stdlib=\"transition.iris_reveal\" p0=0.005",
+                19,
+                red,
+                blue,
+            ),
+            5,
+            5,
+        )
+    };
     assert_eq!(corner("", ""), RED);
     assert_eq!(corner(filmed, ""), GREEN);
     assert_eq!(corner("", filmed), RED);
-    // A dissolve through a blur, halfway from the red Kerf draws to what a model films: half
-    // the red and half the take, as the same dissolve of the red and a green clip is.
+    // A dissolve halfway from the red Kerf draws to what a model films: half the red and half the
+    // take, as the same dissolve of the red and a green clip is.
     let middle = |fx: &str, blue: &str| pixel(&over(fx, 24, "", blue), 160, 90);
-    let half = middle("blur-dissolve@1", filmed);
+    let half = middle("kernel.transition@1 stdlib=\"transition.dissolve\"", filmed);
     assert!(
         half[0].abs_diff(188) <= 3 && half[1].abs_diff(188) <= 3 && half[2] <= 3,
         "{half:?}"
@@ -1344,11 +1360,10 @@ fn a_transition_leaves_clear_the_side_of_it_a_model_films() {
 }
 
 #[test]
-fn a_transition_that_goes_by_what_a_model_films_is_a_dissolve_beside_it() {
+fn a_transition_with_a_filmed_side_matches_replacing_that_side_with_the_take() {
     const RED: &str = "color=#ff0000";
     const BLUE: &str = "color=#0000ff";
     const FILMED: &str = " filmed=true";
-    // The two clips of `over_take`, red then blue, and which of them a model films.
     let clips = |filmed_a: bool| {
         let filmed = |is: bool| if is { FILMED } else { "" };
         (
@@ -1356,7 +1371,6 @@ fn a_transition_that_goes_by_what_a_model_films_is_a_dissolve_beside_it() {
             format!("{BLUE}{}", filmed(!filmed_a)),
         )
     };
-    // How far apart two frames are at most, in any channel of any pixel.
     let apart = |x: &Frame, y: &Frame| {
         x.rgba
             .iter()
@@ -1365,17 +1379,47 @@ fn a_transition_that_goes_by_what_a_model_films_is_a_dissolve_beside_it() {
             .max()
             .unwrap_or(0)
     };
-    // Where a transition takes the filmed clip's picture as a share of it, the take shows in
-    // its place by that share: as the same transition draws it with that clip the take's green.
-    // A burn and a luma fade go by how bright the red is, here Kerf's; a border, a light, and a
-    // picture collapsing to a line are Kerf's.
     for (fx, at, filmed_a) in [
-        ("burn-alpha@1", 22, false),
-        ("luma-fade@1", 24, false),
-        ("iris-round@1 border_width=12", 24, true),
-        ("iris-round@1 border_width=12", 24, false),
-        ("light-leak@1", 27, false),
-        ("tv-power@1", 21, true),
+        (
+            "kernel.transition@1 stdlib=\"transition.dissolve\"",
+            24,
+            true,
+        ),
+        (
+            "kernel.transition@1 stdlib=\"transition.dissolve\"",
+            24,
+            false,
+        ),
+        (
+            "kernel.transition@1 stdlib=\"transition.wipe\" p0=0 p1=0.04",
+            24,
+            true,
+        ),
+        (
+            "kernel.transition@1 stdlib=\"transition.wipe\" p0=0 p1=0.04",
+            24,
+            false,
+        ),
+        (
+            "kernel.transition@1 stdlib=\"transition.iris_reveal\" p0=0.08",
+            24,
+            true,
+        ),
+        (
+            "kernel.transition@1 stdlib=\"transition.iris_reveal\" p0=0.08",
+            24,
+            false,
+        ),
+        (
+            "kernel.transition@1 stdlib=\"transition.radial_wave\"",
+            24,
+            true,
+        ),
+        (
+            "kernel.transition@1 stdlib=\"transition.radial_wave\"",
+            24,
+            false,
+        ),
     ] {
         let (a, b) = clips(filmed_a);
         let (green_a, green_b) = match filmed_a {
@@ -1386,23 +1430,6 @@ fn a_transition_that_goes_by_what_a_model_films_is_a_dissolve_beside_it() {
             &over_take(fx, at, &a, &b),
             &over_take(fx, at, &green_a, &green_b),
         );
-        assert!(
-            off <= 2,
-            "{fx} at {at}, red filmed {filmed_a}: off by {off}"
-        );
-    }
-    // Where it goes by what that picture shows, which the take is not, it is a plain dissolve
-    // of the two: as Kerf's own `dissolve` draws them. So a burn shows nothing but the blue
-    // and the take, and a ray and a luma fade half of each at the cut.
-    for (fx, at, filmed_a) in [
-        ("burn-alpha@1", 27, true),
-        ("ray@1", 24, true),
-        ("ray@1", 24, false),
-        ("luma-fade@1", 24, true),
-    ] {
-        let (a, b) = clips(filmed_a);
-        let mixed = over_take(fx, at, &a, &b);
-        let off = apart(&mixed, &over_take("dissolve", at, &a, &b));
         assert!(
             off <= 2,
             "{fx} at {at}, red filmed {filmed_a}: off by {off}"

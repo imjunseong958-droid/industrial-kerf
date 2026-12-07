@@ -163,7 +163,7 @@ impl StageView {
                     clip,
                     at,
                     effects: vec![PreviewEffect::Params {
-                        fx: "color.basic".into(),
+                        fx: "kernel.fx".into(),
                         params: serde_json::Map::new(),
                         key: Some(format!("reel-before:{key}")),
                     }],

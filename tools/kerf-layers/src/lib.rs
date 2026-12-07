@@ -63,20 +63,6 @@ pub const COMPUTE_SLOTS: &[(&str, ComputeSlot)] = &[
     ("kerf-gpu", ComputeSlot::Base(2)),
     // Isolated domains: may depend on Base(*) and lower rank in the same domain only.
     (
-        "kerf-raster-fx",
-        ComputeSlot::Domain {
-            domain: "effects",
-            rank: 0,
-        },
-    ),
-    (
-        "kerf-fx",
-        ComputeSlot::Domain {
-            domain: "effects",
-            rank: 1,
-        },
-    ),
-    (
         "kerf-sim",
         ComputeSlot::Domain {
             domain: "motion",
@@ -94,13 +80,6 @@ pub const COMPUTE_SLOTS: &[(&str, ComputeSlot)] = &[
         "kerf-track",
         ComputeSlot::Domain {
             domain: "vfx",
-            rank: 0,
-        },
-    ),
-    (
-        "kerf-image",
-        ComputeSlot::Domain {
-            domain: "image",
             rank: 0,
         },
     ),
@@ -591,7 +570,6 @@ const WORLD_FORBIDDEN: &[&str] = &[
     "kerf-decode",
     "kerf-gpu",
     "kerf-gpu-cl",
-    "kerf-fx",
     "kerf-draw",
 ];
 
@@ -608,7 +586,6 @@ const MEDIA_FORBIDDEN: &[&str] = &[
     "kerf-compose",
     "kerf-gpu",
     "kerf-gpu-cl",
-    "kerf-fx",
     "kerf-draw",
 ];
 
@@ -622,10 +599,8 @@ const DECODE_FORBIDDEN: &[&str] = &[
     "wgpu",
     "opencl3",
     "naga",
-    "kerf-fx",
     "kerf-gpu",
     "kerf-gpu-cl",
-    "kerf-raster-fx",
     "kerf-kernel",
 ];
 
@@ -1019,8 +994,8 @@ mod tests {
             [target.'cfg(windows)'.dev-dependencies]
             kerf-gpu = { path = "../../compute/kerf-gpu" }
 
-            [target.'cfg(unix)'.dependencies.kerf-fx]
-            path = "../../compute/kerf-fx"
+            [target.'cfg(unix)'.dependencies.kerf-kernel]
+            path = "../../compute/kerf-kernel"
         "#;
         let mut found = path_dependencies(manifest).expect("the manifest reads");
         found.sort();
@@ -1028,8 +1003,8 @@ mod tests {
             found,
             [
                 "../../compute/kerf-draw",
-                "../../compute/kerf-fx",
                 "../../compute/kerf-gpu",
+                "../../compute/kerf-kernel",
                 "../../core/kerf-model",
                 "../../engine/kerf-engine",
                 "vendor/inside",
@@ -1073,8 +1048,6 @@ mod tests {
         let crates = BTreeMap::from([
             krate("kerf-draw", "compute", &[]),
             krate("kerf-gpu", "compute", &["../kerf-draw", "../kerf-sim"]),
-            krate("kerf-raster-fx", "compute", &[]),
-            krate("kerf-fx", "compute", &["../kerf-raster-fx", "../kerf-gpu"]),
             // Illegal cross-domain edge: motion depending on vfx (while motion -> sim is legal).
             krate("kerf-track", "compute", &["../kerf-draw"]),
             krate("kerf-motion", "compute", &["../kerf-sim", "../kerf-track"]),
@@ -1260,7 +1233,7 @@ mod tests {
                 "kerf-world".to_owned(),
                 (
                     "engine".to_owned(),
-                    "[dependencies]\nkerf-fx = { path = \"../../compute/kerf-fx\" }\n".to_owned(),
+                    "[dependencies]\nkerf-gpu = { path = \"../../compute/kerf-gpu\" }\n".to_owned(),
                 ),
             ),
             (
@@ -1299,7 +1272,7 @@ mod tests {
                 "kerf-protocol (core) may not depend on heavy crate `ffmpeg-next`",
                 "kerf-providers (agent) may not depend on heavy crate `kerf-engine`",
                 "kerf-runtime must take `kerf-engine` with `default-features = false` so it does not pull `clap`/`mimalloc`",
-                "kerf-world (engine) may not depend on heavy crate `kerf-fx`",
+                "kerf-world (engine) may not depend on heavy crate `kerf-gpu`",
             ]
         );
     }

@@ -7,9 +7,19 @@ use editor_state::changes::ClipChange;
 use editor_state::model::{ClipShow, Timeline, TimelineShow, ViewEffect};
 use serde_json::Value;
 
-/// Whether an effect is a colour one, by its id.
-fn is_colour_effect(fx: &str) -> bool {
-    let id = fx.to_lowercase();
+/// Whether an effect is a colour one, by its id or `kernel.fx` `stdlib` parameter.
+fn is_colour_effect(effect: &ViewEffect) -> bool {
+    let id = effect.fx.to_lowercase();
+    if id == "kernel.fx" || id.starts_with("kernel.fx@") {
+        let stdlib = effect
+            .params
+            .get("stdlib")
+            .and_then(|p| p.value())
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        return stdlib.starts_with("grade.") || stdlib.contains("cdl");
+    }
     id.starts_with("color.")
         || id.starts_with("colour.")
         || [
@@ -25,8 +35,8 @@ fn is_colour_effect(fx: &str) -> bool {
         .any(|word| id.contains(word))
 }
 
-/// An effect's or a parameter's id as a card says it: "color.white_balance"
-/// is "White balance".
+/// An effect's or a parameter's id as a card says it: "grade.basic"
+/// is "Basic".
 pub fn effect_label(id: &str) -> String {
     let name = id.rsplit('.').next().unwrap_or(id).replace('_', " ");
     let mut chars = name.chars();
@@ -68,8 +78,8 @@ fn param_value(value: &Value) -> Option<String> {
 }
 
 /// A clip's colour change, said on its card in a line of its own when it
-/// is all the proposal changes: "B003_C011 · Hue vs hue", and what it sets
-/// ("Hue −9, Sat −6"). None for anything else.
+/// is all the proposal changes: "B003_C011 · Basic", and what it sets
+/// ("P0 0.5, P1 1.1"). None for anything else.
 pub fn colour_change(
     program: &Timeline,
     proposed: &Timeline,
@@ -105,13 +115,20 @@ pub fn colour_change(
         if old.is_some() && old_params == new_params {
             continue;
         }
-        if !is_colour_effect(fx) {
+        if !is_colour_effect(effect) {
             return None;
         }
-        let title = format!("{} · {}", change.name, effect_label(fx));
+        let label_id = new_params
+            .get("stdlib")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fx);
+        let title = format!("{} · {}", change.name, effect_label(label_id));
         let params = new_params
             .iter()
-            .filter(|(key, value)| old.is_none() || old_params.get(*key) != Some(*value))
+            .filter(|(key, value)| {
+                *key != "stdlib" && (old.is_none() || old_params.get(*key) != Some(*value))
+            })
             .filter_map(|(key, value)| {
                 param_value(value).map(|value| format!("{} {value}", effect_label(key)))
             })
@@ -385,7 +402,14 @@ pub fn describe_script_line(
             }
         }
         "fx" if words.len() >= 3 => {
-            let effect = word(3).rsplit('.').next().unwrap_or_default().to_owned();
+            let effect = word(3)
+                .split('@')
+                .next()
+                .unwrap_or_default()
+                .rsplit('.')
+                .next()
+                .unwrap_or_default()
+                .to_owned();
             let name = clip_name(&subject);
             let description = match word(2).as_str() {
                 "add" => format!("Add {effect} to {name}"),
@@ -405,7 +429,13 @@ pub fn describe_script_line(
         }
         "transition" => {
             let kind = script_value(&words, "fx");
-            let kind = kind.rsplit('.').next().unwrap_or_default();
+            let kind = kind
+                .split('@')
+                .next()
+                .unwrap_or_default()
+                .rsplit('.')
+                .next()
+                .unwrap_or_default();
             let description = if kind.is_empty() {
                 "Add a transition".to_owned()
             } else {

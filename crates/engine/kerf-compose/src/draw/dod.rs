@@ -224,11 +224,8 @@ pub(super) fn affine_backward_box(
 
 /// Forward projective image of `b` through a `3×3` homography `H`: `\mathrm{AABB}(H(B))`.
 /// Conservatively returns `fallback` if any corner crosses or approaches the horizon (`w <= 1e-5`).
-pub(super) fn homography_forward_box(
-    h: &[[f64; 3]; 3],
-    b: PixelBox,
-    fallback: PixelBox,
-) -> PixelBox {
+#[cfg(test)]
+fn homography_forward_box(h: &[[f64; 3]; 3], b: PixelBox, fallback: PixelBox) -> PixelBox {
     if b.is_empty() {
         return PixelBox::EMPTY;
     }
@@ -262,7 +259,8 @@ pub(super) fn homography_forward_box(
 
 /// Backward pull of `r` through a `3×3` homography `H`: `\mathrm{AABB}(H^{-1}(R))` dilated by
 /// `pad` pixels, or `fallback` when `H` is singular or crosses the horizon.
-pub(super) fn homography_backward_box(
+#[cfg(test)]
+fn homography_backward_box(
     h: &[[f64; 3]; 3],
     r: PixelBox,
     fallback: PixelBox,
@@ -271,7 +269,7 @@ pub(super) fn homography_backward_box(
     if r.is_empty() {
         return PixelBox::EMPTY;
     }
-    let Some(inv) = invert_3x3(h) else {
+    let Some(inv) = kerf_geom::mat4::invert_3x3(h) else {
         return fallback;
     };
     let pulled = homography_forward_box(&inv, r, fallback);
@@ -280,10 +278,6 @@ pub(super) fn homography_backward_box(
     } else {
         pulled.dilate(pad, pad)
     }
-}
-
-fn invert_3x3(m: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
-    kerf_geom::mat4::invert_3x3(m)
 }
 
 /// Exact conservative pixel DoD of cutting [`MaskSpec`]s inside `frame`.
@@ -390,110 +384,63 @@ pub(super) fn mask_specs_dod(specs: &[MaskSpec], frame: PixelBox) -> PixelBox {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum DomainOp {
     /// Transparency-preserving (`f(0) = 0`), shift-invariant pointwise op: `F(B) = B, B(R) = R`.
+    #[cfg(test)]
     Pointwise,
     /// Transparency-preserving, shift-invariant local stencil:
     /// `F(B) = B ⊕ [-rx, rx] × [-ry, ry]`, `B(R) = R ⊕ [-rx, rx] × [-ry, ry]`.
+    #[cfg(test)]
     Stencil { rx: i32, ry: i32, repeat_edge: bool },
-    /// Axis-aligned rectangular crop `C`: `F(B) = B ∩ C, B(R) = R ∩ C`.
-    Crop(PixelBox),
-    /// Track Matte Key (`key.trackmatte`):
-    /// - `reverse = false`: `DoD(A ⊙ M) = DoD(A) ∩ M`, `B(R) = R ∩ M`.
-    /// - `reverse = true`: conservatively promotes `DoD = FullFrame`.
-    TrackMatte {
-        matte_in_clip: PixelBox,
-        reverse: bool,
-    },
-    /// Affine or projective homography `to_dst` (`src -> dst`) with optional output destination
-    /// clip `dst_clip`: `F(B) = AABB(H(B)) ∩ dst_clip`, `B(R) = AABB(H^{-1}(R ∩ dst_clip))`.
-    Projective {
-        to_dst: [[f64; 3]; 3],
-        dst_clip: Option<PixelBox>,
-    },
     /// Conservative full-frame promotion: breaks transparency preservation or requires full-frame
     /// coordinates / histograms.
     FullFrame,
 }
 
 impl DomainOp {
-    /// Construct a [`DomainOp::Projective`] from an inverse affine (`dst -> src`) and output rect.
-    pub fn from_inverse_affine(inv: Option<Affine>, rect: [u32; 4]) -> Self {
-        let clip = PixelBox::new(
-            rect[0] as i32,
-            rect[2] as i32,
-            rect[1] as i32,
-            rect[3] as i32,
-        );
-        let Some(fwd) = inv.and_then(|m| m.inverse()) else {
-            return Self::Crop(PixelBox::EMPTY);
-        };
-        Self::Projective {
-            to_dst: [
-                [fwd.a, fwd.c, fwd.e],
-                [fwd.b, fwd.d, fwd.f],
-                [0.0, 0.0, 1.0],
-            ],
-            dst_clip: Some(clip),
-        }
-    }
-
     /// Forward DoD operator `\mathcal{F}_f(B)` clamped to `frame`.
     pub fn forward(&self, b: PixelBox, frame: PixelBox) -> PixelBox {
         match *self {
+            #[cfg(test)]
             Self::Pointwise => b.clamp_to(frame),
+            #[cfg(test)]
             Self::Stencil { rx, ry, .. } => b.dilate(rx, ry).clamp_to(frame),
-            Self::Crop(c) => b.intersect(c).clamp_to(frame),
-            Self::TrackMatte {
-                matte_in_clip,
-                reverse,
-            } => {
-                if reverse {
-                    frame
-                } else {
-                    b.intersect(matte_in_clip).clamp_to(frame)
-                }
+            Self::FullFrame => {
+                let _ = b;
+                frame
             }
-            Self::Projective { to_dst, dst_clip } => {
-                let mapped = homography_forward_box(&to_dst, b, frame);
-                let clipped = dst_clip.map_or(mapped, |c| mapped.intersect(c));
-                clipped.clamp_to(frame)
-            }
-            Self::FullFrame => frame,
         }
     }
 
     /// Backward pull RoI operator `\mathcal{B}_f(R)` clamped to `frame`.
     pub fn backward(&self, r: PixelBox, frame: PixelBox) -> PixelBox {
         match *self {
+            #[cfg(test)]
             Self::Pointwise => r.clamp_to(frame),
+            #[cfg(test)]
             Self::Stencil { rx, ry, .. } => r.dilate(rx, ry).clamp_to(frame),
-            Self::Crop(c) => r.intersect(c).clamp_to(frame),
-            Self::TrackMatte {
-                matte_in_clip,
-                reverse,
-            } => {
-                if reverse {
-                    frame
-                } else {
-                    r.intersect(matte_in_clip).clamp_to(frame)
-                }
+            Self::FullFrame => {
+                let _ = r;
+                frame
             }
-            Self::Projective { to_dst, dst_clip } => {
-                let r = dst_clip.map_or(r, |c| r.intersect(c));
-                homography_backward_box(&to_dst, r, frame, 1).clamp_to(frame)
-            }
-            Self::FullFrame => frame,
         }
     }
 
     /// Whether this op can safely run inside a shifted tight-RoI working buffer.
     pub const fn supports_tight_buffer(&self) -> bool {
-        matches!(
-            self,
-            Self::Pointwise
-                | Self::Stencil { .. }
-                | Self::Crop(_)
-                | Self::TrackMatte { reverse: false, .. }
-        )
+        match self {
+            #[cfg(test)]
+            Self::Pointwise | Self::Stencil { .. } => true,
+            Self::FullFrame => false,
+        }
+    }
+
+    pub const fn is_repeat_stencil(&self) -> bool {
+        match self {
+            #[cfg(test)]
+            Self::Stencil {
+                repeat_edge: true, ..
+            } => true,
+            _ => false,
+        }
     }
 }
 
@@ -599,13 +546,7 @@ pub(super) fn solve_clip_domain_with(
         if !op.supports_tight_buffer() {
             can_tight = false;
         }
-        if matches!(
-            op,
-            DomainOp::Stencil {
-                repeat_edge: true,
-                ..
-            }
-        ) {
+        if op.is_repeat_stencil() {
             has_repeat_stencil = true;
         }
         cur = op.forward(cur, frame);
@@ -759,48 +700,6 @@ mod tests {
         assert!(work.area() * 100 < frame.area());
         assert!(work.x0 <= 1775 && work.x1 >= 2065);
         assert!(work.y0 <= 995 && work.y1 >= 1165);
-    }
-
-    #[test]
-    fn non_reversed_trackmatte_intersects_dod_while_reversed_promotes_full_frame() {
-        let frame = PixelBox::from_size(3840, 2160);
-        let matte = PixelBox::new(400, 300, 720, 460);
-
-        let normal = solve_clip_domain(
-            frame,
-            frame,
-            &[DomainOp::TrackMatte {
-                matte_in_clip: matte,
-                reverse: false,
-            }],
-            None,
-            &Affine::IDENTITY,
-            frame,
-        );
-        assert!(!normal.culled);
-        assert_eq!(normal.dods[1], matte);
-        let work = normal
-            .tight_work_box
-            .expect("non-reversed trackmatte shrinks 4K DoD");
-        assert!(work.area() * 50 < frame.area());
-
-        let reversed = solve_clip_domain(
-            frame,
-            PixelBox::new(100, 100, 250, 200),
-            &[DomainOp::TrackMatte {
-                matte_in_clip: matte,
-                reverse: true,
-            }],
-            None,
-            &Affine::IDENTITY,
-            frame,
-        );
-        assert!(!reversed.culled);
-        assert_eq!(reversed.dods[1], frame);
-        assert!(
-            reversed.tight_work_box.is_none(),
-            "reversed trackmatte must conservatively promote to FullFrame"
-        );
     }
 
     #[test]

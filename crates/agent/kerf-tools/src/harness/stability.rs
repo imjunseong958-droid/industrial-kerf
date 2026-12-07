@@ -109,8 +109,8 @@ impl KerfMcpRouter {
 
     /// Handle `look` with `matchSensor`: measure source clip & target footage sensor fingerprints
     /// at native 1:1 pixel scale (multiscale noise, Poisson–Gaussian NLF, Gaussian-ACF correlation
-    /// length, slanted-edge PSF & overshoot) and emit a calibrated `blur.gaussian@1` /
-    /// `blur.unsharp@2` / `noise.addgrain@1` script.
+    /// length, slanted-edge PSF & overshoot) and emit a calibrated `kernel.fx@1`
+    /// (`op=blur`, `op=unsharp`, `stdlib="grade.film_grain"`) script.
     pub(crate) fn match_sensor_clip(
         &self,
         project: &Project,

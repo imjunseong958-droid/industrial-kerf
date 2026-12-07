@@ -757,7 +757,6 @@ impl Session {
                     // The jobs kerfd has, this window's or another's, finished
                     // ones among them (Finish's Deliver page, the toolbar).
                     self.send(Command::RenderQueue);
-                    self.send(Command::PresetLibrary);
                     // Live Sync as it was left for this project.
                     if self
                         .project
@@ -797,9 +796,6 @@ impl Session {
             self.conversation = self.state.chosen.clone();
             if same {
                 continue;
-            }
-            if matches!(*event, Event::LookSaved { .. }) {
-                self.send(Command::PresetLibrary);
             }
             match change {
                 Change::Clock => ticked = true,
@@ -1191,20 +1187,6 @@ impl Session {
         let time = self.state.position.max(0.0);
         let sequence = self.state.snapshot.timeline.sequence.clone();
         self.send(Command::ScopeSignal { time, sequence })
-    }
-
-    /// Save a clip's enabled picture effects as a reusable look in `presets/looks/`.
-    pub fn save_look(&mut self, clip: String, name: String, replace: bool) -> bool {
-        self.send(Command::LookSave {
-            clip,
-            name,
-            replace,
-        })
-    }
-
-    /// Apply a saved look file from `presets/looks/` onto `clip`.
-    pub fn apply_look(&mut self, clip: String, path: String) -> bool {
-        self.send(Command::LookApply { clip, path })
     }
 
     pub fn undo(&mut self) {

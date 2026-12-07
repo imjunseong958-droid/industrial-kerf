@@ -8,14 +8,8 @@ use kerf_draw::source::PictureSource;
 
 /// The effect with the catalog id `id`.
 pub(crate) fn effect(id: &str) -> Option<&'static dyn PictureEffect> {
-    if id == crate::draw::kernel::KERNEL_FX {
-        return Some(&crate::draw::kernel::KERNEL_EFFECT);
-    }
-    kerf_image::EFFECTS
-        .iter()
-        .find(|effect| effect.id() == id)
-        .copied()
-        .or_else(|| kerf_fx::picture::effect(id))
+    (id == crate::draw::kernel::KERNEL_FX)
+        .then_some(&crate::draw::kernel::KERNEL_EFFECT as &'static dyn PictureEffect)
 }
 
 /// The generator a crate draws with the catalog id `id`. A solid, a title,
@@ -49,8 +43,6 @@ mod tests {
 
     fn all() -> impl Iterator<Item = &'static dyn PictureEffect> {
         std::iter::once(&crate::draw::kernel::KERNEL_EFFECT as &'static dyn PictureEffect)
-            .chain(kerf_image::EFFECTS.iter().copied())
-            .chain(kerf_fx::picture::effects())
     }
 
     #[test]
@@ -64,10 +56,9 @@ mod tests {
         let count = ids.len();
         ids.dedup();
         assert_eq!(ids.len(), count, "two crates have an effect of one id");
-        // A look is other effects by the time it is drawn, and an outline is part of its shape.
+        // An outline is part of its shape.
         let drawn = catalog.all().filter(|def| {
             (def.kind, def.domain) == (FxKind::Effect, Domain::Video)
-                && catalog.looks().all(|look| look.id != def.id)
                 && def.id.as_str() != SHAPE_OUTLINE
         });
         for def in drawn {

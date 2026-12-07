@@ -20,8 +20,7 @@ pub mod three_d;
 
 pub use making::{kept_ask, MakingAsk, MakingEvent, MakingWatcher};
 pub use presets::{
-    keep_looks, keep_looks_in, InspectedMade, InspectedSlot, PresetInspection, PresetLook,
-    SlotClip, SlotFit, PRESET_FOLDERS,
+    InspectedMade, InspectedSlot, PresetInspection, SlotClip, SlotFit, PRESET_FOLDERS,
 };
 
 use kerf_providers::{AgentTool, ToolMap};
@@ -243,8 +242,6 @@ impl From<RuntimeError> for McpError {
 pub struct KerfMcpRouter {
     dir: PathBuf,
     runtime: RuntimeClient,
-    /// Project-scoped catalog holding built-ins plus this project's `.kerflook`s.
-    catalog: kerf_model::ProjectCatalog,
     /// Holds kerfd while any copy of a long-lived router lives; see
     /// [`KerfMcpRouter::held`].
     _lease: Option<Arc<RuntimeLease>>,
@@ -312,8 +309,6 @@ impl KerfMcpRouter {
         let runtime =
             RuntimeClient::connect_or_spawn(&dir, kerfd_binary).map_err(runtime_error_text)?;
         let skills = load_project_skills(&dir).map_err(|error| error.to_string())?;
-        // The project's own looks and fonts, for checking and previewing edits.
-        let catalog = kerf_model::ProjectCatalog::open(&dir)?;
         kerf_engine::render::still::install_project_fonts(&dir);
         let namespace = std::env::var("KERF_MCP_NAMESPACE")
             .unwrap_or_default()
@@ -324,7 +319,6 @@ impl KerfMcpRouter {
             _lease: None,
             dir,
             runtime,
-            catalog,
             skills,
             namespace,
             renders: Arc::default(),
@@ -344,15 +338,14 @@ impl KerfMcpRouter {
         next
     }
 
-    /// Current snapshot of this project's scoped catalog (built-ins plus project `.kerflook`s).
+    /// Built-in catalog snapshot.
     pub fn catalog(&self) -> Arc<kerf_model::Catalog> {
-        self.catalog.current()
+        kerf_model::Catalog::builtin_arc()
     }
 
-    /// Refresh this project's scoped catalog from disk if `.kerf/looks` changed, returning the
-    /// latest valid snapshot.
+    /// Built-in catalog snapshot.
     pub fn refreshed_catalog(&self) -> Arc<kerf_model::Catalog> {
-        self.catalog.refresh_or_current()
+        kerf_model::Catalog::builtin_arc()
     }
 
     /// Have `gate` asked before a tool call, a render or a making begins, through this router
@@ -555,7 +548,6 @@ impl KerfMcpRouter {
                                 .to_string());
                         }
                         let scoped = router.with_cancellation(token);
-                        let _ = scoped.catalog.refresh();
                         scoped
                             .call_base(name, input)
                             .map_err(|error| error.to_string())
@@ -592,9 +584,6 @@ impl KerfMcpRouter {
 
     /// What the tool `tools/list` presented as `presented_name` answers, or its refusal.
     fn answer(&self, presented_name: &str, arguments: Value) -> Result<Value, McpError> {
-        // Looks another process added since, as an applied preset's; one
-        // that does not read leaves this router's catalog as it was.
-        let _ = self.catalog.refresh();
         let name = if self.namespace.is_empty() {
             presented_name
         } else {

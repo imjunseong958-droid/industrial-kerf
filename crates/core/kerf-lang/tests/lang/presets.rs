@@ -9,9 +9,9 @@ sequence s1 name="Edit" rate=30 size=1080x1920 start=01:00:00:00
   track V1 video name="Picture"
     clip c1 media=m1 src=01:00:10:00 at=01:00:00:00 dur=2s link=L1 name="Opening"
       set scale={0f:1 30f:1.2:ease}
-      fx color.basic@1 saturation=0.8 enabled=false
+      fx kernel.fx@1 p0=0.8 enabled=false
     clip c2 media=m1 src=01:00:30:00 at=01:00:02:00 dur=2s speed=2 link=L2 name="Detail"
-    transition t1 from=c1 to=c2 fx=dissolve@1 dur=12f
+    transition t1 from=c1 to=c2 fx=kernel.transition@1 dur=12f
   track A1 audio muted=true role=music sync=off
     clip a1 media=m1 src=01:00:10:00 at=01:00:00:00 dur=2s link=L1
       set gain=-3
@@ -339,7 +339,7 @@ sequence child rate=30 size=320x180
   track V1 video
     clip first media=m src=10s at=0f dur=2s speed=-1
     clip second media=m src=20s at=2s dur=2s speed=-1
-    transition fade from=first to=second fx=dissolve@1 dur=12f
+    transition fade from=first to=second fx=kernel.transition@1 dur=12f
 sequence unused rate=30 size=320x180
 "#,
     );
@@ -397,7 +397,7 @@ sequence s rate={rate} size=320x180
   track V1 video
     clip a media=m src=3000f at=0f dur=90f speed={speed}
     clip b media=m src=9000f at=90f dur=90f speed={speed}
-    transition t from=a to=b fx=dissolve@1 dur={frames}f align={align}
+    transition t from=a to=b fx=kernel.transition@1 dur={frames}f align={align}
 "#
                     ));
                     preset::export(&original, Catalog::builtin(), &Id::new("s").unwrap(), "P")
@@ -431,31 +431,13 @@ fn latest_start_is_the_last_whole_frame_that_fills_the_slot() {
     assert_eq!(preset::latest_start(slot, &media), None);
 }
 
-const MINE: &str = r#"kerf-look 1
-# A look of this project's own.
-look look.test.mine version=1 name="Mine" category="Test" on=clip
-  doc "Nudges the picture at a hit."
-  param hit time default=0f
-set x={$hit:0 $hit+2f:0.1 $hit+4f:0}
-"#;
-
-/// A catalog with a project look beside the bundled ones.
-fn with_mine() -> Catalog {
-    let mut catalog = Catalog::builtin().clone();
-    catalog
-        .define_look(kerf_model::look::read(MINE, "mine.kerflook").unwrap())
-        .unwrap();
-    catalog
-}
-
 const BEATS: &str = r#"kerf 1
 project name="Beats"
 media m1 path="/private/song.mov" rate=30 dur=60s video=1920x1080 audio=2ch@48000
 sequence s1 name="Beats" rate=30 size=1080x1920
   track V1 video
     clip c1 media=m1 src=0f at=0f dur=4s
-      fx look.test.mine@1 hit=mk1
-      fx look.shake@1 hit=mk2
+      fx kernel.fx@1 op=bloom mix=0.5
   track A1 audio
     clip music media=m1 src=0f at=0f dur=4s
   marker mk1 at=30f
@@ -463,59 +445,13 @@ sequence s1 name="Beats" rate=30 size=1080x1920
 "#;
 
 fn beats_preset() -> String {
-    let catalog = with_mine();
-    let original = parse_document(BEATS, &catalog).unwrap().project;
-    preset::export(&original, &catalog, &Id::new("s1").unwrap(), "Beats").unwrap()
+    let catalog = Catalog::builtin();
+    let original = parse_document(BEATS, catalog).unwrap().project;
+    preset::export(&original, catalog, &Id::new("s1").unwrap(), "Beats").unwrap()
 }
 
 #[test]
-fn a_preset_carries_the_looks_kerf_does_not_bundle() {
-    let document = beats_preset();
-    // The project's look travels, indented under its `look` line; the
-    // bundled shake does not.
-    assert!(
-        document.contains("\nlook look.test.mine version=1")
-            && document.contains("\n  set x={$hit:0"),
-        "{document}"
-    );
-    assert!(!document.contains("look look.shake"), "{document}");
-    // It reads where the look is not installed, and its time still names
-    // the marker.
-    assert!(Catalog::builtin().look("look.test.mine", 1).is_none());
-    let read = preset::parse(&document, Catalog::builtin()).unwrap();
-    assert_eq!(read.looks.len(), 1);
-    assert!(read.catalog.look("look.test.mine", 1).is_some());
-    assert!(document.contains("hit=mk1"), "{document}");
-    // Where the look is installed already, it must be the same one.
-    preset::parse(&document, &with_mine()).unwrap();
-    let changed = document.replace("$hit+2f:0.1", "$hit+2f:0.5");
-    let error = preset::parse(&changed, &with_mine()).unwrap_err();
-    assert!(error.contains("is not the one in mine.kerflook"), "{error}");
-    // A look the pattern does not use is not carried.
-    let unused = format!(
-        "{document}{}",
-        MINE.replace("kerf-look 1\n", "")
-            .replace("look.test.mine", "look.test.unused")
-            .replace("\nset", "\n  set")
-    );
-    let error = preset::parse(&unused, Catalog::builtin()).unwrap_err();
-    assert!(
-        error.contains("`look.test.unused@1`, which it does not use"),
-        "{error}"
-    );
-    // Errors in a carried look name the preset's own line.
-    let broken = document.replace("param hit time", "param hit sometimes");
-    let line = broken
-        .lines()
-        .position(|line| line.contains("param hit sometimes"))
-        .unwrap()
-        + 1;
-    let error = preset::parse(&broken, Catalog::builtin()).unwrap_err();
-    assert!(error.starts_with(&format!("preset:{line}:")), "{error}");
-}
-
-#[test]
-fn markers_land_on_the_new_music_s_beats_and_looks_follow_them() {
+fn markers_land_on_the_new_music_s_beats() {
     let document = beats_preset();
     let read = preset::parse(&document, Catalog::builtin()).unwrap();
     let slot = |audio: bool| {
@@ -582,37 +518,6 @@ sequence target rate=30 size=1080x1920
             .map(|m| rate.frames_round(m.at))
             .collect::<Vec<_>>(),
         [36, 102]
-    );
-    // The looks hit the markers they name, by their new ids.
-    let expanded = kerf_model::look::expand(&applied, &read.catalog).unwrap();
-    let clip = expanded
-        .sequence("target")
-        .unwrap()
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .find(|c| c.props.contains_key("x"))
-        .unwrap();
-    let kerf_model::Param::Animated(keys) = &clip.props["x"] else {
-        panic!("x animates")
-    };
-    let frames: Vec<_> = keys.iter().map(|k| rate.frames_round(k.at)).collect();
-    assert!(
-        frames.contains(&36) && frames.contains(&102) && frames[0] == 36,
-        "{frames:?}"
-    );
-    let first = applied
-        .sequence("target")
-        .unwrap()
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .flat_map(|c| &c.effects)
-        .find(|e| e.fx == "look.test.mine")
-        .unwrap();
-    assert_eq!(
-        first.params["hit"],
-        kerf_model::Param::Static(kerf_model::Value::Text(markers[0].id.to_string()))
     );
 }
 
@@ -762,7 +667,7 @@ fn a_moved_layer_travels_with_the_matte_and_plate_it_is_made_of() {
     assert!(!target.tracks[2].enabled);
     assert_eq!(
         target.tracks[1].clips[0].effects[0].fx.as_str(),
-        "key.trackmatte"
+        "kernel.fx"
     );
 
     // A made media takes no binding.
@@ -891,6 +796,6 @@ fn what_a_preset_cannot_make_is_refused() {
     .is_err());
     // A slot a step reads and no clip plays is used.
     let plate_only = walk
-        .replace("    clip mover media=slot1 src=00:00:00:00 at=00:00:00:00 dur=00:00:02:08\n      set x=0.25 scale=1.5\n      fx key.trackmatte@1 matte=V3 composite=matte-luma\n", "");
+        .replace("    clip mover media=slot1 src=00:00:00:00 at=00:00:00:00 dur=00:00:02:08\n      set x=0.25 scale=1.5\n      fx kernel.fx@1 stdlib=\"matte.luma\"\n", "");
     preset::parse(&plate_only, Catalog::builtin()).unwrap();
 }

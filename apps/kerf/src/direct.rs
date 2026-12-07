@@ -133,7 +133,7 @@ pub(crate) struct BundleArgs {
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct CatalogArgs {
-    /// Exact catalog id (e.g. `color.lumetri`, `particles`, `neon-wipe`) or search keyword.
+    /// Exact catalog id (e.g. `kernel.fx`, `kernel.transition`, `particles`) or search keyword.
     pub(crate) query: Option<String>,
     /// Filter by kind: `effect`, `transition`, `generator`, `prop`, or `macro`.
     #[arg(long)]
@@ -582,7 +582,7 @@ pub(crate) fn run_check(
             .map_err(|error| anyhow!("reading {}: {error}", path.display()))?
     };
     let folder = project_folder(&path);
-    let catalog = kerf_model::look::load_project_catalog(folder).map_err(anyhow::Error::msg)?;
+    let catalog = Catalog::builtin();
     kerf_engine::render::still::install_project_fonts(folder);
 
     let mut applied_scripts: Vec<String> = Vec::new();
@@ -591,7 +591,7 @@ pub(crate) fn run_check(
 
     if apply_fixes
         && let Ok((proj, errors, warnings)) =
-            kerf_lang::parse_document_relaxed(&current_text, &catalog)
+            kerf_lang::parse_document_relaxed(&current_text, catalog)
     {
         let mut all_diags = errors;
         all_diags.extend(warnings);
@@ -603,7 +603,7 @@ pub(crate) fn run_check(
                 let Some(script) = fix.get("script").and_then(Value::as_str) else {
                     continue;
                 };
-                match kerf_lang::apply_script(&working, &catalog, script) {
+                match kerf_lang::apply_script(&working, catalog, script) {
                     Ok(applied) => {
                         working = applied.project;
                         applied_scripts.push(script.to_owned());
@@ -620,7 +620,7 @@ pub(crate) fn run_check(
             if changed {
                 let updated = kerf_lang::print_document(
                     &working,
-                    &catalog,
+                    catalog,
                     kerf_lang::PrintOptions::default(),
                 );
                 std::fs::write(&path, &updated)?;
@@ -629,13 +629,13 @@ pub(crate) fn run_check(
         }
     }
 
-    match kerf_lang::parse_document(&current_text, &catalog) {
+    match kerf_lang::parse_document(&current_text, catalog) {
         Ok(mut parsed) => {
             let fixes = extract_suggested_scripts(&parsed.warnings);
             // As the document writes it: before its paths are made the folder's.
             let read =
-                view.then(|| document_view(&parsed.project, &catalog, &current_text, view_fps));
-            parsed.project.resolve_paths(&catalog, folder);
+                view.then(|| document_view(&parsed.project, catalog, &current_text, view_fps));
+            parsed.project.resolve_paths(catalog, folder);
             let missing_media: Vec<Value> = parsed
                 .project
                 .media
@@ -714,9 +714,9 @@ pub(crate) fn run_check(
             // a program that would mend it: what it holds, beside why it is not taken.
             if view
                 && let Ok((project, _)) =
-                    kerf_lang::parse_document_as_far_as_read(&current_text, &catalog)
+                    kerf_lang::parse_document_as_far_as_read(&current_text, catalog)
             {
-                out["view"] = document_view(&project, &catalog, &current_text, view_fps);
+                out["view"] = document_view(&project, catalog, &current_text, view_fps);
             }
             crate::say!("{}", serde_json::to_string(&out)?);
             bail!("{} validation error(s) in {}", errors.len(), path.display());
@@ -922,7 +922,7 @@ pub(crate) fn run_edit(
             .map_err(|error| anyhow!("reading {}: {error}", args.script.display()))?
     };
     let folder = project_folder(&path);
-    let catalog = kerf_model::look::load_project_catalog(folder).map_err(anyhow::Error::msg)?;
+    let catalog = Catalog::builtin();
 
     let (runtime, base_revision, before_text) = if args.propose {
         let canonical_doc = folder.join("project.kerf");
@@ -944,7 +944,7 @@ pub(crate) fn run_edit(
         (None, None, text)
     };
 
-    let parsed = kerf_lang::parse_document(&before_text, &catalog).map_err(|errs| {
+    let parsed = kerf_lang::parse_document(&before_text, catalog).map_err(|errs| {
         anyhow!(
             "parsing {}: {}",
             path.display(),
@@ -966,7 +966,7 @@ pub(crate) fn run_edit(
         })?;
     let facts = kerf_runtime::CachedFacts::new(folder);
     let applied =
-        kerf_lang::apply_script_expanded_with(&parsed.project, &catalog, &facts, &expanded)
+        kerf_lang::apply_script_expanded_with(&parsed.project, catalog, &facts, &expanded)
             .map_err(|errs| {
                 anyhow!(
                     "edit script failed: {}",
@@ -978,10 +978,10 @@ pub(crate) fn run_edit(
             })?;
     let after_text = kerf_lang::print_document(
         &applied.project,
-        &catalog,
+        catalog,
         kerf_lang::PrintOptions::default(),
     );
-    let post_warnings: Vec<String> = kerf_model::validate(&applied.project, &catalog)
+    let post_warnings: Vec<String> = kerf_model::validate(&applied.project, catalog)
         .into_iter()
         .filter(|d| d.severity == kerf_model::Severity::Warning)
         .map(|d| d.to_string())
@@ -1062,7 +1062,7 @@ pub(crate) fn run_edit(
         payload["expanded"] = json!(expanded);
     }
     if args.view {
-        payload["view"] = document_view(&applied.project, &catalog, &after_text, args.view_fps);
+        payload["view"] = document_view(&applied.project, catalog, &after_text, args.view_fps);
         payload["sets"] = json!(script_sets(&applied, &expanded));
     }
     crate::say!("{}", serde_json::to_string_pretty(&payload)?);

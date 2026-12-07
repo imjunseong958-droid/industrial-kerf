@@ -1181,10 +1181,6 @@ fn lower(project: &Project, catalog: &Catalog, op: &EditOp) -> Result<Vec<Op>, R
             index: *index,
             to: *to,
         },
-        EditOp::FxFlatten { clip, index } => Op::FxFlatten {
-            clip: edit_id(clip)?,
-            index: *index,
-        },
         EditOp::TransitionAdd { .. } => lower_transition_add(project, catalog, op)?,
         EditOp::TransitionSet {
             id,

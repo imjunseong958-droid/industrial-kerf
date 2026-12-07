@@ -19,15 +19,14 @@ pub(crate) fn run_load(directory: &Path, kerfd: Option<&Path>, yes: bool) -> Res
     let text =
         fs::read_to_string(&file).with_context(|| format!("cannot read {}", file.display()))?;
     // Read here first, so what is wrong with it is said with its lines and nothing is asked.
-    let catalog = kerf_model::look::load_project_catalog(directory)
-        .unwrap_or_else(|_| Catalog::bundled_arc());
-    let project = kerf_runtime::parse_document_with_catalog(&text, &catalog).map_err(|error| {
+    let catalog = Catalog::builtin();
+    let project = kerf_runtime::parse_document_with_catalog(&text, catalog).map_err(|error| {
         crate::coded(
             &error.code,
             format!("{} does not read: {}", file.display(), error.message),
         )
     })?;
-    let printed = kerf_lang::print_document(&project, &catalog, kerf_lang::PrintOptions::default());
+    let printed = kerf_lang::print_document(&project, catalog, kerf_lang::PrintOptions::default());
     let changes = kerf_lang::diff_text(&state.document, &printed);
     if changes.is_empty() && state.projection_status == ProjectionStatus::Current {
         println!(

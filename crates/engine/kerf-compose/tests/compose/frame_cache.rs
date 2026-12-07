@@ -7,7 +7,7 @@ use std::path::Path;
 
 fn document() -> Project {
     parse_document(
-        "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=160x90 audio=48000\n  track V1 video\n    clip g1 gen=solid@1 at=0f dur=12f\n      set color=#336699\n      fx color.tint amount=40\n    clip g2 gen=solid@1 at=12f dur=12f\n      set color=#996633\n",
+        "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=160x90 audio=48000\n  track V1 video\n    clip g1 gen=solid@1 at=0f dur=12f\n      set color=#336699\n      fx kernel.fx@1 stdlib=\"grade.basic\" p0=0.25\n    clip g2 gen=solid@1 at=12f dur=12f\n      set color=#996633\n",
         Catalog::builtin(),
     )
     .unwrap_or_else(|errors| panic!("{errors:?}"))
@@ -98,9 +98,9 @@ fn a_scale_and_a_depth_are_different_frames() {
 #[test]
 fn a_frame_that_reads_what_the_document_does_not_hold_is_not_kept() {
     let dir = tempfile::tempdir().expect("a folder");
-    // Another track's picture, through a matte, can come from anywhere.
+    // An environment light wrapping another track depends on what that track draws.
     let project = parse_document(
-        "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=160x90 audio=48000\n  track V1 video\n    clip g1 gen=solid@1 at=0f dur=12f\n      set color=#336699\n      fx key.trackmatte@1 matte=V2\n  track V2 video\n    clip g2 gen=solid@1 at=0f dur=12f\n      set color=#ffffff\n",
+        "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=160x90 audio=48000\n  track V1 video\n    clip g1 gen=solid@1 at=0f dur=12f\n      set color=#336699 three_d=true\n  track V2 video enabled=false\n    clip g2 gen=solid@1 at=0f dur=12f\n      set color=#ffffff\n  track V3 video\n    clip l1 gen=light@1 at=0f dur=12f\n      set kind=environment image=V2\n",
         Catalog::builtin(),
     )
     .unwrap_or_else(|errors| panic!("{errors:?}"))
