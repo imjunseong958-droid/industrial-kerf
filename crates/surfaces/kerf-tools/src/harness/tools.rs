@@ -259,7 +259,9 @@ pub(super) struct LookInput {
     /// Zero-model GRIC SO(3)/SE(3) moving-camera tracker → `gen=camera@1` keyframes. See `help: "track"`.
     #[serde(rename = "trackCamera")]
     pub(super) track_camera: Option<TrackCameraInput>,
-    /// Read the project's compact `< 4 KB` Sovereign 4D World Matrix Sheet (`kerf.world.sheet.v1`, from `project.kerf` + `.glb` extras). Use alone with `true`.
+    /// O(1) hard-edged `Pass::Ids` pixel pick at normalized `{x, y, at?}` returning the hit clip id.
+    pub(super) pick: Option<PickInput>,
+    /// Read the project's compact `< 4 KB` Sovereign 4D World Matrix Sheet (`kerf.world.sheet.v1`, from `project.kerf` + `.glb` extras). Accepts optional `at` (single time), `sequence`, and `proposal`.
     #[serde(default)]
     pub(super) world: Option<bool>,
 }
@@ -316,6 +318,7 @@ pub(super) struct CutsWith {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct EyeWith {
+    /// Map of generated shot media id to the guide clip id the eye tracks in that shot.
     #[serde(default, deserialize_with = "given")]
     pub(super) subjects: Option<BTreeMap<String, String>>,
 }
@@ -332,7 +335,9 @@ fn given<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RestoreInput {
+    /// Generated media id whose take steps should be restored.
     pub(super) media: String,
+    /// 1-based kept take number to restore.
     #[schemars(range(min = 1))]
     pub(super) take: u32,
 }
@@ -341,11 +346,11 @@ pub(super) struct RestoreInput {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(super) struct HeldInput {
-    // The media whose picture is the take.
+    /// Generated take media id to evaluate.
     pub(super) take: String,
-    // The media whose picture is the take's depth, as a model read it back.
+    /// Estimated depth media id corresponding to `take`.
     pub(super) depth: String,
-    // The guide's clips that are its subjects, which the take is held to by their place.
+    /// Guide sequence clip ids to score for spatial alignment.
     pub(super) clips: Vec<String>,
 }
 
@@ -353,39 +358,60 @@ pub(super) struct HeldInput {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(super) struct PlacedInput {
-    // The media whose picture is the take.
+    /// Generated take media id to inspect.
     pub(super) take: String,
-    // The clip of the guide whose subject is looked for.
+    /// Guide sequence clip id whose subject to locate in `take`.
     pub(super) clip: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
+pub(super) struct PickInput {
+    /// Normalized horizontal viewport coordinate in `0.0..=1.0` (left to right).
+    pub(super) x: f64,
+    /// Normalized vertical viewport coordinate in `0.0..=1.0` (top to bottom).
+    pub(super) y: f64,
+    /// Sequence position to sample (default: `0f`).
+    pub(super) at: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = fields_unsaid)]
 pub(super) struct MeshInput {
+    /// Target `gen=mesh@1` clip id.
     pub(super) clip: String,
-    // A camera of the file, by its name or its number.
+    /// Embedded glTF camera name or 0-based index to extract as keyframes.
     pub(super) camera: Option<CameraName>,
-    // A file that says where a camera the mesh's file does not hold was.
+    /// External camera-path file (relative to project folder) to import onto `clip`.
     pub(super) from: Option<String>,
-    // Which frame of `from` the mesh was rebuilt from.
+    /// 0-based origin frame index of `from` matching the mesh reconstruction.
     pub(super) frame: Option<usize>,
-    // How many frames of `from` a second has.
+    /// Frame rate (fps) of the external camera path `from`.
     #[schemars(extend("exclusiveMinimum" = 0))]
     pub(super) rate: Option<f64>,
-    // How much of the mesh's file one of `from`'s units is.
+    /// Scale factor converting one unit of `from` into the mesh file's units.
     #[schemars(extend("exclusiveMinimum" = 0))]
     pub(super) scale: Option<f64>,
-    // Another mesh clip whose file is in the same space, to be put in it with.
+    /// Another mesh clip id in the same reconstructed space to align beside.
     pub(super) beside: Option<String>,
-    // The media `from` is the camera of, to find `scale` from.
+    /// Footage media id that `from` tracks, used to solve metric `scale`.
     pub(super) fits: Option<String>,
-    // The lens the camera gets, degrees down the picture, in place of the one `from` has.
+    /// Override vertical field-of-view in degrees (`0 < lens < 180`).
     #[schemars(extend("exclusiveMinimum" = 0, "exclusiveMaximum" = 180))]
     pub(super) lens: Option<f64>,
-    // The camera clip its keys are written on.
+    /// Camera clip id to write extracted camera keyframes onto.
     #[serde(rename = "as")]
     pub(super) onto: Option<String>,
+    /// Return posed world-space skin/cage joint handles (`index`, `name`, `world`, `axes`).
+    #[serde(default)]
+    pub(super) handles: bool,
+    /// Sequence position at which to evaluate `handles` (default: clip start).
+    pub(super) at: Option<String>,
+    /// Stage the generated edit script immediately as a reviewable proposal.
+    #[serde(default)]
+    pub(super) stage: bool,
 }
 
 /// A camera of a mesh's file, by its name or its number, as text: a number is read as the
@@ -420,49 +446,80 @@ impl JsonSchema for CameraName {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(crate) struct MatchGradeInput {
+    /// Clip id to solve an ASC CDL grade for.
     pub(crate) clip: String,
+    /// Sequence position of `clip` to sample (default: clip midpoint).
     pub(crate) at: Option<String>,
+    /// Sequence position of the reference look to match.
     #[serde(rename = "targetAt")]
     pub(crate) target_at: Option<String>,
+    /// Reference media id whose color palette to match.
     #[serde(rename = "targetMedia")]
     pub(crate) target_media: Option<String>,
+    /// Stage the generated `fx color.asccdl` script immediately as a proposal.
+    #[serde(default)]
+    pub(crate) stage: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(crate) struct DirectInput {
+    /// Moving 3D clip id for ballistic/physics trajectory solving.
     pub(crate) clip: Option<String>,
+    /// World-space `[x, y, z]` target position at `at`.
     pub(crate) target: Option<[f64; 3]>,
+    /// Sequence position at which `clip` should reach `target`.
     pub(crate) at: Option<String>,
+    /// Target 3D clip id for a tracking camera to follow.
     pub(crate) follow: Option<String>,
+    /// Procedural camera rig motion (`orbit`, `crane`, or `whip`).
     #[serde(rename = "cameraPath")]
     #[schemars(extend("enum" = ["orbit", "crane", "whip"]))]
     pub(crate) camera_path: Option<String>,
+    /// Angular sweep in degrees for `cameraPath` (`orbit` / `whip`).
     pub(crate) degrees: Option<f64>,
+    /// Vertical lift distance for `cameraPath: "crane"`.
     pub(crate) rise: Option<f64>,
+    /// Focus distance from camera for `cameraPath`.
     #[serde(rename = "focusDepth")]
     pub(crate) focus_depth: Option<f64>,
+    /// Clip ids to separate via collision-avoidance steering.
     #[serde(default)]
     pub(crate) separate: Vec<String>,
+    /// Collision avoidance radius per separated actor.
     pub(crate) radius: Option<f64>,
+    /// Extra safety clearance margin between separated actors.
     pub(crate) margin: Option<f64>,
+    /// Control barrier function stiffness gain `gamma` for `separate`.
     pub(crate) gamma: Option<f64>,
+    /// Camera clip id to write generated camera keyframes onto (default: `"cam"`).
     pub(crate) camera: Option<String>,
+    /// World-space `[dx, dy, dz]` camera offset when following `follow`.
     pub(crate) offset: Option<[f64; 3]>,
+    /// Temporal smoothing factor for tracking camera motion.
     pub(crate) smoothing: Option<f64>,
+    /// Vertical field-of-view in degrees for generated camera keyframes.
     pub(crate) fov: Option<f64>,
+    /// Keyframe sampling stride in frames (minimum 1).
     #[schemars(range(min = 1))]
     pub(crate) every: Option<u32>,
+    /// Stage the generated edit script immediately as a reviewable proposal.
+    #[serde(default)]
+    pub(crate) stage: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(crate) struct LiftObsInput {
+    /// 0-based sequence frame index of the 2D observation.
     pub(crate) frame: i64,
+    /// Normalized horizontal image coordinate `[0, 1]`.
     pub(crate) u: f64,
+    /// Normalized vertical image coordinate `[0, 1]`.
     pub(crate) v: f64,
+    /// Optional observed vertical screen height fraction `[0, 1]`.
     #[serde(rename = "heightShare")]
     pub(crate) height_share: Option<f64>,
 }
@@ -471,11 +528,16 @@ pub(crate) struct LiftObsInput {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(crate) struct LiftInput {
+    /// 3D proxy clip id to lift from 2D observations into world space.
     pub(crate) clip: String,
+    /// Multi-frame 2D contact/centroid observations to lift.
     pub(crate) points: Vec<LiftObsInput>,
+    /// World-space ground plane Y elevation (default: `0.55`).
     #[serde(rename = "groundY")]
     pub(crate) ground_y: Option<f64>,
+    /// Trajectory smoothness regularization weight.
     pub(crate) smooth: Option<f64>,
+    /// Known real-world height of the object in world units.
     pub(crate) height: Option<f64>,
 }
 
@@ -483,31 +545,45 @@ pub(crate) struct LiftInput {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(crate) struct AutoBlockInput {
+    /// Procedural 3D proxy primitive kind (`car`, `human`, `box`, or `room`).
     #[schemars(extend("enum" = ["car", "human", "box", "room"]))]
     pub(crate) kind: Option<String>,
+    /// Target clip id for the generated 3D proxy block.
     pub(crate) clip: Option<String>,
+    /// Normalized `[x, y]` foreground seed points inside the subject.
     #[serde(default)]
     #[schemars(with = "Vec<Vec<f64>>")]
     pub(crate) inside: Vec<[f64; 2]>,
+    /// Normalized `[x, y]` background seed points outside the subject.
     #[serde(default)]
     #[schemars(with = "Vec<Vec<f64>>")]
     pub(crate) outside: Vec<[f64; 2]>,
+    /// Normalized `[x0, y0, x1, y1]` subject bounding box.
     #[serde(rename = "box")]
     #[schemars(with = "Option<Vec<f64>>")]
     pub(crate) bbox: Option<[f64; 4]>,
+    /// Range start position for tracking and blocking.
     pub(crate) from: Option<String>,
+    /// Range end position for tracking and blocking.
     pub(crate) to: Option<String>,
+    /// World-space ground plane Y elevation.
     #[serde(rename = "groundY")]
     pub(crate) ground_y: Option<f64>,
+    /// Trajectory smoothness regularization weight.
     pub(crate) smooth: Option<f64>,
+    /// Number of trajectory spline knots (`2..=6`).
     #[schemars(range(min = 2, max = 6))]
     pub(crate) knots: Option<usize>,
+    /// Run Reynolds-Transport adjoint refinement after initial lifting.
     pub(crate) refine: Option<bool>,
+    /// Also synthesize an enclosing room/stage proxy clip.
     #[serde(rename = "addRoom")]
     #[serde(default)]
     pub(crate) add_room: bool,
+    /// Project-relative output path for the extracted matte video.
     #[serde(rename = "matteOut")]
     pub(crate) matte_out: Option<String>,
+    /// Project-relative output path for the per-pixel trust map video.
     #[serde(rename = "trustOut")]
     pub(crate) trust_out: Option<String>,
 }
@@ -516,39 +592,60 @@ pub(crate) struct AutoBlockInput {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(crate) struct ProxyInput {
+    /// Project-relative matte video or media id to compare proxies against.
     pub(crate) matte: Option<String>,
+    /// Subset of 3D proxy clip ids to evaluate (default: all 3D clips).
     #[serde(default)]
     pub(crate) clips: Vec<String>,
+    /// Compute proxy-vs-matte silhouette coverage and IoU metrics.
     #[serde(default)]
     pub(crate) coverage: bool,
+    /// Estimate camera horizon pitch/roll from footage vanishing geometry.
     #[serde(default)]
     pub(crate) horizon: bool,
+    /// Single sequence position to inspect or fit at.
     pub(crate) at: Option<String>,
+    /// Reference depth plane for single-frame projection checks.
     #[serde(rename = "focusDepth")]
     pub(crate) focus_depth: Option<f64>,
+    /// Single proxy clip id to fit statically to `matte` at `at`.
     pub(crate) fit: Option<String>,
+    /// Proxy clip id to fit as a multi-knot 4D trajectory across `matte`.
     #[serde(rename = "fitTrack")]
     pub(crate) fit_track: Option<String>,
+    /// Number of trajectory spline knots (`2..=6`) for `fitTrack`.
     #[schemars(range(min = 2, max = 6))]
     pub(crate) knots: Option<usize>,
+    /// Lift 2D frame observations of a clip into a 3D world trajectory.
     pub(crate) lift: Option<LiftInput>,
+    /// End-to-end zero-model roto + 3D proxy blocking pipeline.
     #[serde(rename = "autoBlock")]
     pub(crate) auto_block: Option<AutoBlockInput>,
+    /// Number of evenly spaced frames to sample (`1..=24`).
     #[schemars(range(min = 1, max = 24))]
     pub(crate) frames: Option<usize>,
+    /// Select N diverse reference frames (`1..=16`) covering motion/viewpoints.
     #[schemars(range(min = 1, max = 16))]
     pub(crate) refs: Option<usize>,
+    /// Source media id to sample for `refs` or `horizon`.
     pub(crate) media: Option<String>,
+    /// Project-relative output path for the trust map video.
     #[serde(rename = "trustOut")]
     pub(crate) trust_out: Option<String>,
+    /// Stage the generated edit script immediately as a reviewable proposal.
+    #[serde(default)]
+    pub(crate) stage: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(super) struct SignalInput {
+    /// Audio clip id whose beat/onset envelope to analyze.
     pub(super) of: String,
+    /// Target `gen=signal@1` clip id to receive the generated keyframes.
     pub(super) clip: String,
+    /// Minimum hold duration in frames between consecutive peaks.
     #[schemars(range(min = 1))]
     pub(super) hold: Option<i64>,
 }
@@ -557,24 +654,31 @@ pub(super) struct SignalInput {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(super) struct TrackInput {
+    /// Normalized horizontal seed coordinate `[0, 1]` for point tracking.
     pub(super) x: Option<f64>,
+    /// Normalized vertical seed coordinate `[0, 1]` for point tracking.
     pub(super) y: Option<f64>,
-    // The schemas of these four say lists of numbers; the reading takes four pairs
-    // (`corners`), pairs (`inside`, `outside`), and four (`box`).
+    /// Four normalized `[x, y]` quad corners for planar homography tracking.
     #[schemars(with = "Option<Vec<Vec<f64>>>")]
     pub(super) corners: Option<[[f64; 2]; 4]>,
+    /// Normalized `[x, y]` foreground seed points for zero-model roto tracking.
     #[serde(default)]
     #[schemars(with = "Vec<Vec<f64>>")]
     pub(super) inside: Vec<[f64; 2]>,
+    /// Normalized `[x, y]` background seed points for zero-model roto tracking.
     #[serde(default)]
     #[schemars(with = "Vec<Vec<f64>>")]
     pub(super) outside: Vec<[f64; 2]>,
+    /// Normalized `[x0, y0, x1, y1]` bounding box for roto segmentation.
     #[serde(rename = "box")]
     #[schemars(with = "Option<Vec<f64>>")]
     pub(super) bbox: Option<[f64; 4]>,
+    /// Run 3D camera solve over `from`–`to`.
     #[serde(default)]
     pub(super) camera: bool,
+    /// Override vertical field-of-view in degrees for camera tracking.
     pub(super) fov: Option<f64>,
+    /// Target clip id to bind tracked keyframes onto.
     pub(super) clip: Option<String>,
 }
 
@@ -659,29 +763,43 @@ pub(super) struct RenderInput {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(crate) struct AdjointFitInput {
+    /// Target `gen=mesh@1` clip id to optimize in 7-DoF / 4D space.
     pub(crate) clip: String,
+    /// Project-relative matte video or media id defining the target silhouette.
     pub(crate) matte: Option<String>,
+    /// Normalized `[x0, y0, x1, y1]` target box on raw footage when `matte` is omitted.
     #[serde(rename = "box")]
     #[schemars(with = "Option<Vec<f64>>")]
     pub(crate) bbox: Option<[f64; 4]>,
+    /// Normalized `[x, y]` foreground seed points for raw-footage silhouette extraction.
     #[serde(default)]
     #[schemars(with = "Vec<Vec<f64>>")]
     pub(crate) inside: Vec<[f64; 2]>,
+    /// Normalized `[x, y]` background seed points for raw-footage silhouette extraction.
     #[serde(default)]
     #[schemars(with = "Vec<Vec<f64>>")]
     pub(crate) outside: Vec<[f64; 2]>,
+    /// Single sequence position for static 7-DoF fitting.
     pub(crate) at: Option<String>,
+    /// Trajectory start position for multi-keyframe 4D fitting.
     pub(crate) from: Option<String>,
+    /// Trajectory end position for multi-keyframe 4D fitting.
     pub(crate) to: Option<String>,
+    /// Number of 4D trajectory keyframes to solve (`1..=16`).
     #[schemars(range(min = 1, max = 16))]
     pub(crate) keyframes: Option<usize>,
+    /// Permit non-zero pitch/roll rotation during rigid fitting.
     #[serde(rename = "allowTiltRoll")]
     pub(crate) allow_tilt_roll: Option<bool>,
+    /// Maximum adjoint optimization iterations (`5..=160`).
     #[schemars(range(min = 5, max = 160))]
     pub(crate) iterations: Option<usize>,
     /// Fit the handles of a clip whose file has a cage as well, so the mesh bends: the
     /// script then sets `handles` with the pose.
     pub(crate) cage: Option<bool>,
+    /// Stage the solved pose/handles edit script immediately as a reviewable proposal.
+    #[serde(default)]
+    pub(crate) stage: bool,
 }
 
 // Single-batch multi-pass lossless `.kpb` G-buffer bundle export.
@@ -689,16 +807,25 @@ pub(crate) struct AdjointFitInput {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(crate) struct BundleInput {
+    /// Project-relative `.kpb` output file path.
     pub(crate) out: String,
+    /// G-buffer passes to pack (`clay`, `depth`, `normals`, `ids`, `motion`).
     #[serde(default)]
     pub(crate) passes: Vec<String>,
+    /// Output width in pixels.
     pub(crate) width: Option<u32>,
+    /// Output height in pixels.
     pub(crate) height: Option<u32>,
+    /// Output frame rate in fps.
     pub(crate) fps: Option<u32>,
+    /// Total number of frames to export.
     pub(crate) frames: Option<usize>,
+    /// Single sequence position for a 1-frame still bundle.
     pub(crate) at: Option<String>,
+    /// Include the clean background video plate (`guide_bg`) inside the bundle.
     #[serde(rename = "includeBg")]
     pub(crate) include_bg: Option<bool>,
+    /// Synthesize a ghost-free inpainted clean plate behind moving foreground meshes.
     #[serde(rename = "cleanPlate")]
     pub(crate) clean_plate: Option<bool>,
 }
@@ -708,23 +835,36 @@ pub(crate) struct BundleInput {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(crate) struct TrackCameraInput {
+    /// Sequence range start position to track.
     pub(crate) from: Option<String>,
+    /// Sequence range end position to track.
     pub(crate) to: Option<String>,
+    /// Maximum frames sampled for visual odometry (`3..=240`).
     #[serde(rename = "maxFrames")]
     #[schemars(range(min = 3, max = 240))]
     pub(crate) max_frames: Option<usize>,
+    /// Override vertical field-of-view in degrees.
     pub(crate) fov: Option<f64>,
+    /// Normalized `[x0, y0, x1, y1]` foreground box excluded from background feature tracking.
     #[serde(rename = "excludeBox")]
     pub(crate) exclude_box: Option<[f64; 4]>,
+    /// Target video track id (defaults to existing camera track or `"V_cam"`).
     pub(crate) track: Option<String>,
+    /// Target camera clip id (defaults to next free non-retired `cam{N}`).
     pub(crate) clip: Option<String>,
+    /// Working image width in pixels for optical flow (`160..=640`).
     #[serde(rename = "workWidth")]
     #[schemars(range(min = 160, max = 640))]
     pub(crate) work_width: Option<u32>,
+    /// Strip existing `gen=mesh`/`gen=camera` overlays before tracking (default: true on video footage).
     #[serde(rename = "backgroundOnly")]
     pub(crate) background_only: Option<bool>,
+    /// Automatically split editorial cuts and solve each shot independently (default: true).
     #[serde(rename = "splitCuts")]
     pub(crate) split_cuts: Option<bool>,
+    /// Stage the generated camera edit script immediately as a reviewable proposal.
+    #[serde(default)]
+    pub(crate) stage: bool,
 }
 
 // Synchronous low-latency neural preview (`POST /v1/preview`, requires `auto` permissions).
@@ -732,39 +872,62 @@ pub(crate) struct TrackCameraInput {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(crate) struct PreviewInput {
+    /// Specific generated media id whose `generate` step seeds this preview (multi-shot projects).
+    pub(crate) media: Option<String>,
+    /// Override text prompt for neural lookdev rendering.
     pub(crate) prompt: Option<String>,
+    /// Override generation model id from `generation.json`.
     pub(crate) model: Option<String>,
+    /// Render a single still frame (`true`, default) or a short video clip (`false`).
     pub(crate) still: Option<bool>,
+    /// Sequence position for `still: true` lookdev (default: `0f`).
     pub(crate) at: Option<String>,
+    /// Preview clip duration in seconds for `still: false` (`0.25..=2.0`).
     pub(crate) seconds: Option<f64>,
+    /// Latent decode path (`vae` for quality or `surrogate` for low-latency).
     #[schemars(extend("enum" = ["vae", "surrogate"]))]
     pub(crate) decode: Option<String>,
+    /// Preserve original background pixels via clean-background conditioning.
     #[serde(rename = "bgPreserve")]
     pub(crate) bg_preserve: Option<bool>,
+    /// Inpaint clean plate behind foreground proxies for video previews.
     #[serde(rename = "cleanPlate")]
     pub(crate) clean_plate: Option<bool>,
+    /// Override Frame 0 anchor image (media id, `media@anchor`, or relative path).
     pub(crate) first: Option<String>,
+    /// Reference image paths or `media@anchor` specs for identity/style locking.
     #[serde(default, deserialize_with = "one_or_many_strings")]
     pub(crate) refs: Vec<String>,
+    /// Deterministic RNG seed.
     pub(crate) seed: Option<u64>,
+    /// Continuation-homotopy edit strength `lambda` in `0.0..=1.0`.
     #[serde(rename = "editLambda")]
     pub(crate) edit_lambda: Option<f64>,
+    /// Per-clip/region edit lambda overrides string passed to the generator.
     #[serde(rename = "regionLambdas")]
     pub(crate) region_lambdas: Option<String>,
+    /// Comma-separated diffusion step indices to checkpoint.
     #[serde(rename = "checkpointSteps")]
     pub(crate) checkpoint_steps: Option<String>,
+    /// Branch identifier to fork from a checkpointed denoising trajectory.
     #[serde(rename = "forkBranch")]
     pub(crate) fork_branch: Option<String>,
+    /// Denoising step index at which to re-enter a forked branch.
     #[serde(rename = "reentryStep")]
     pub(crate) reentry_step: Option<u32>,
+    /// Run code/latent-only dry pass without full pixel decode when supported.
     #[serde(rename = "codeOnly")]
     pub(crate) code_only: Option<bool>,
+    /// Named episodic visual memory bank identifier (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`).
     #[serde(rename = "memoryBank")]
     pub(crate) memory_bank: Option<String>,
+    /// Write this preview's latent features into `memoryBank`.
     #[serde(rename = "memoryWrite")]
     pub(crate) memory_write: Option<bool>,
+    /// Memory conditioning strength in `0.0..=1.0`.
     #[serde(rename = "memoryStrength")]
     pub(crate) memory_strength: Option<f64>,
+    /// Optional project-relative `.png` (still) or `.mp4` (clip) path to save the preview.
     pub(crate) out: Option<String>,
 }
 

@@ -140,11 +140,24 @@ pub fn sheet_at(path: &Path) -> Result<Value> {
 /// The sheet of the world in `folder`, whose document is `project`. None where the folder
 /// holds no world: no camera, light, mesh or 3D title in the document's first sequence.
 pub fn sheet_of(project: &Project, folder: &Path) -> Result<Option<Value>> {
-    project
-        .sequences
-        .first()
-        .filter(|sequence| clips_of(sequence).any(|(clip, _)| is_world_clip(clip)))
-        .map(|sequence| World::of(sequence, folder).sheet())
+    sheet_of_at(project, folder, None, Time::ZERO)
+}
+
+/// The sheet of the world in `folder` for `sequence` (or the first sequence when `None`),
+/// evaluated at sequence time `at`.
+pub fn sheet_of_at(
+    project: &Project,
+    folder: &Path,
+    sequence: Option<&str>,
+    at: Time,
+) -> Result<Option<Value>> {
+    let at = if at.is_negative() { Time::ZERO } else { at };
+    let seq = match sequence {
+        Some(id) => project.sequences.iter().find(|s| s.id.as_str() == id),
+        None => project.sequences.first(),
+    };
+    seq.filter(|sequence| clips_of(sequence).any(|(clip, _)| is_world_clip(clip)))
+        .map(|sequence| World::of(sequence, folder).sheet(at))
         .transpose()
 }
 
@@ -257,7 +270,7 @@ impl<'a> World<'a> {
         }
     }
 
-    fn sheet(&self) -> Result<Value> {
+    fn sheet(&self, at: Time) -> Result<Value> {
         let anchor = self.anchor()?;
         let mut objects = Vec::new();
         let mut lights = Vec::new();
@@ -266,10 +279,10 @@ impl<'a> World<'a> {
                 continue;
             }
             if is_object(clip) {
-                objects.push(self.object(clip, shows, &anchor)?);
+                objects.push(self.object(clip, shows, &anchor, at)?);
             } else if generator(clip) == Some("light") && shows {
                 // A light that does not show is not one of the world's, as `World.load` has it.
-                lights.push((self.light(clip), self.light_in_full(clip)));
+                lights.push((self.light(clip, at), self.light_in_full(clip, at)));
             }
         }
         let in_full: Vec<&Value> = lights.iter().map(|(_, in_full)| in_full).collect();
@@ -289,7 +302,10 @@ impl<'a> World<'a> {
             "duration_s".into(),
             json!(rounded(self.duration(&anchor), 3)),
         );
-        sheet.insert("camera".into(), self.camera(&anchor));
+        if at != Time::ZERO {
+            sheet.insert("at_s".into(), json!(rounded(at.seconds(), 3)));
+        }
+        sheet.insert("camera".into(), self.camera(&anchor, at));
         sheet.insert("objects".into(), Value::Array(objects));
         sheet.insert("lights".into(), Value::Array(lights));
         if let Some(probe) = anchor.probe() {
@@ -354,7 +370,7 @@ impl<'a> World<'a> {
     }
 
     /// The world's camera: the clip `cam`, or the first camera, or one at rest.
-    fn camera(&self, anchor: &Anchor) -> Value {
+    fn camera(&self, anchor: &Anchor, at: Time) -> Value {
         let is_camera = |clip: &&Clip| generator(clip) == Some("camera");
         let clip = self
             .clips
@@ -377,10 +393,39 @@ impl<'a> World<'a> {
             } = Lens::RESTING;
             [at[0], at[1], at[2], pan, tilt, roll, fov]
         };
-        let (keys, first): (Vec<LensKey>, [f64; 7]) = match clip {
-            None => (vec![(0.0, resting)], resting),
+        let active_at_time = if at == Time::ZERO {
+            None
+        } else {
+            self.sequence
+                .tracks
+                .iter()
+                .rev()
+                .filter(|t| t.enabled)
+                .flat_map(|t| t.clips.iter().rev())
+                .find(|c| {
+                    c.enabled && generator(c) == Some("camera") && c.start <= at && at < c.end()
+                })
+        };
+        let (keys, first, sampled, sampled_clip_id): (
+            Vec<LensKey>,
+            [f64; 7],
+            [f64; 7],
+            Option<&str>,
+        ) = match clip {
+            None => (vec![(0.0, resting)], resting, resting, None),
             Some(clip) => {
                 let first = lens_at(clip, clip.time_at(Time::ZERO));
+                let (sampled, active_id) = if at == Time::ZERO {
+                    (first, None)
+                } else if let Some(active) = active_at_time {
+                    let differs = active.id != clip.id;
+                    (
+                        lens_at(active, active.time_at(at)),
+                        differs.then_some(active.id.as_str()),
+                    )
+                } else {
+                    (lens_at(clip, clip.time_at(at)), None)
+                };
                 let times = key_times(clip, &LENS);
                 let keys = if times.is_empty() {
                     vec![(0.0, first)]
@@ -390,7 +435,7 @@ impl<'a> World<'a> {
                         .map(|time| (clip.sequence_time(time).seconds(), lens_at(clip, time)))
                         .collect()
                 };
-                (keys, first)
+                (keys, first, sampled, active_id)
             }
         };
         // A delta is applied where the anchor keeps the keys from before it and the document's
@@ -403,11 +448,8 @@ impl<'a> World<'a> {
                 let base: Vec<LensKey> = base.iter().map(lens_key_of).collect();
                 !same_keys(&base, &keys)
             });
-        let [x, y, z, pan, tilt, roll, fov] = first;
-        json!({
-            "keys": keys.len(),
-            "delta_applied": delta_applied,
-            "t0": {
+        let pose_obj = |[x, y, z, pan, tilt, roll, fov]: [f64; 7]| {
+            json!({
                 "x": rounded(x, 3),
                 "y": rounded(y, 3),
                 "z": rounded(z, 3),
@@ -415,21 +457,33 @@ impl<'a> World<'a> {
                 "tilt": rounded(tilt, 2),
                 "roll": rounded(roll, 2),
                 "fov": rounded(fov, 2),
-            },
-        })
+            })
+        };
+        let mut out = Map::new();
+        out.insert("keys".into(), json!(keys.len()));
+        out.insert("delta_applied".into(), json!(delta_applied));
+        out.insert("t0".into(), pose_obj(first));
+        if at != Time::ZERO {
+            let mut at_pose = pose_obj(sampled);
+            if let Some(id) = sampled_clip_id {
+                at_pose["clip"] = json!(id);
+            }
+            out.insert("at".into(), at_pose);
+        }
+        Value::Object(out)
     }
 
-    fn light(&self, clip: &Clip) -> Value {
-        let time = clip.time_at(Time::ZERO);
+    fn light(&self, clip: &Clip, at: Time) -> Value {
+        let time = clip.time_at(at);
         let kind = words(clip, "kind", time);
-        let at = [
+        let pos = [
             number(clip, "x", time) * self.aspect,
             number(clip, "y", time),
             number(clip, "z", time),
         ];
         let mut light = Map::new();
         light.insert("id".into(), json!(clip.id.as_str()));
-        light.insert("pos".into(), places(at));
+        light.insert("pos".into(), places(pos));
         light.insert("color".into(), json!(words(clip, "color", time)));
         light.insert(
             "intensity".into(),
@@ -448,8 +502,8 @@ impl<'a> World<'a> {
 
     /// Everything a light clip says, as the anchor says it of a light the SDK wrote on its own
     /// (`auto_lights_said`): what the sheet leaves out or rounds is here as it is.
-    fn light_in_full(&self, clip: &Clip) -> Value {
-        let time = clip.time_at(Time::ZERO);
+    fn light_in_full(&self, clip: &Clip, at: Time) -> Value {
+        let time = clip.time_at(at);
         let coeffs = words(clip, "sh_coeffs", time);
         let sh: Option<Vec<f64>> = is_sh9(&coeffs).then(|| {
             coeffs
@@ -502,7 +556,7 @@ impl<'a> World<'a> {
         pose
     }
 
-    fn object(&self, clip: &Clip, shows: bool, anchor: &Anchor) -> Result<Value> {
+    fn object(&self, clip: &Clip, shows: bool, anchor: &Anchor, at: Time) -> Result<Value> {
         let title = generator(clip) == Some("title");
         let (file, missing) = match self.file_of(clip).filter(|_| !title) {
             None => (None, false),
@@ -516,8 +570,8 @@ impl<'a> World<'a> {
         };
         let file = file.unwrap_or_default();
         let record = anchor.object(clip.id.as_str());
-        let time = clip.time_at(Time::ZERO);
-        let pose = self.pose(clip, Time::ZERO);
+        let time = clip.time_at(at);
+        let pose = self.pose(clip, at);
         let (rotate_x, rotate_y, rotation) = pose.rot.to_euler_yxz_deg();
         let height = if title {
             number(clip, "size", time)

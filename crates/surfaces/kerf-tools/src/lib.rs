@@ -10,11 +10,13 @@ pub mod harness;
 mod making;
 mod media_facts;
 mod mesh_camera;
+pub mod neural_preview;
 pub use kerf_protocol::permissions;
 mod presets;
 pub mod script;
 mod set_scale;
 mod stands;
+pub mod three_d;
 
 pub use making::{kept_ask, MakingAsk, MakingEvent, MakingWatcher};
 pub use presets::{

@@ -2,10 +2,11 @@
 //! a model found and wrote to a file, as a camera clip's keys; or the place that puts the file
 //! where another mesh's of the same space is.
 
-use super::resolve_project_source_path;
 use super::tools::MeshInput;
+use super::{program_position, resolve_project_source_path};
 use crate::{KerfMcpRouter, McpCode, McpError};
 use kerf_compose::{CameraPlace, Compositor, MeshFile};
+use kerf_lang::Clock;
 use kerf_model::{ClipAt, Content, Project, Sequence};
 use serde_json::{json, Value};
 
@@ -63,6 +64,44 @@ impl KerfMcpRouter {
             ))
         })?;
         let mut result = file_said(revision, &input.clip, &file);
+        if input.at.is_some() && !input.handles {
+            return Err(invalid(
+                "`mesh.at` evaluates posed skin/cage `handles`: pass `handles: true` too"
+                    .to_owned(),
+            ));
+        }
+        if input.handles {
+            let clock = Clock::of_sequence(sequence);
+            let time = match input.at.as_deref() {
+                Some(raw) => {
+                    let t = program_position(&resolved, sequence, raw)?;
+                    if t < clip.start || t >= clip.end() {
+                        return Err(invalid(format!(
+                            "`mesh.at` `{raw}` is outside `{}` ({}..{})",
+                            input.clip,
+                            clock.print_position(clip.start),
+                            clock.print_position(clip.end()),
+                        )));
+                    }
+                    t
+                }
+                None => clip.start,
+            };
+            let handles: Vec<Value> = compositor
+                .mesh_handles(&input.clip, time)
+                .into_iter()
+                .map(|handle| {
+                    json!({
+                        "index": handle.index,
+                        "name": handle.name,
+                        "world": handle.world.map(rounded),
+                        "axes": handle.axes.map(|axis| axis.map(rounded)),
+                    })
+                })
+                .collect();
+            result["handlesAt"] = json!(clock.print_position(time));
+            result["handles"] = json!(handles);
+        }
         // Where the camera is on each frame of the mesh's clip.
         let rate = sequence.rate;
         let (first, length) = (

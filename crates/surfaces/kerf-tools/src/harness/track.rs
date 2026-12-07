@@ -4,10 +4,8 @@
 use super::tools::{LookInput, TrackCameraInput};
 use super::{program, program_position, SCOPE_WIDTH};
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
-use kerf_engine::analysis::camera_track::{track_sequence_camera, CameraTrackSpec};
-use kerf_model::{Clip, Content, Project, Sequence, TrackKind};
+use kerf_model::{Clip, Project, Sequence};
 use serde_json::{json, Value};
-use std::borrow::Cow;
 
 /// The most frames one `track` follows.
 const MAX_TRACK_FRAMES: i64 = kerf_shots::tracks::MOST_FRAMES;
@@ -319,65 +317,31 @@ impl KerfMcpRouter {
             .as_deref()
             .map(|raw| program_position(&resolved, seq, raw))
             .transpose()?;
-        let reserved_ids: Vec<String> = resolved
-            .ids()
-            .map(|id| id.as_str().to_owned())
-            .chain(resolved.retired.iter().map(|id| id.as_str().to_owned()))
-            .collect();
-        let mut spec = CameraTrackSpec {
+        let params = crate::three_d::TrackCameraParams {
             from,
             to,
+            max_frames: tc.max_frames,
             fov: tc.fov,
             exclude_bbox: tc.exclude_box,
+            track: tc.track.clone(),
+            clip: tc.clip.clone(),
+            work_width: tc.work_width,
             split_cuts: tc.split_cuts.unwrap_or(true),
-            project_dir: Some(self.dir.clone()),
-            catalog: Some(std::sync::Arc::clone(&catalog)),
-            reserved_ids,
-            ..CameraTrackSpec::default()
+            strip_policy: match tc.background_only {
+                Some(bg) => crate::three_d::CameraStripPolicy::Explicit(bg),
+                None => crate::three_d::CameraStripPolicy::AutoVideoMedia,
+            },
         };
-        if let Some(m) = tc.max_frames {
-            spec.max_frames = m;
-        }
-        if let Some(ref tr) = tc.track {
-            spec.track_id = tr.clone();
-        }
-        if let Some(ref cl) = tc.clip {
-            spec.clip_id = cl.clone();
-        }
-        if let Some(ww) = tc.work_width {
-            spec.work_width = ww;
-        }
-        // Strip existing `gen=mesh` / `gen=camera` overlays on real-footage sequences so
-        // camera visual odometry tracks the untouched background plate (matching the editor's
-        // Track Cam button), while preserving synthetic pure-3D sequences by default.
-        let has_video_media = seq.tracks.iter().any(|track| {
-            track.kind == TrackKind::Video
-                && track.clips.iter().any(|clip| {
-                    matches!(&clip.content, Content::Media { media, .. }
-                        if resolved.media(media.as_str()).is_some_and(|m| m.video.is_some()))
-                })
-        });
-        let bg_only = tc.background_only.unwrap_or(has_video_media);
-        let track_project: Cow<'_, Project> = if bg_only {
-            let mut stripped = resolved.clone();
-            if let Some(s) = stripped
-                .sequences
-                .iter_mut()
-                .find(|s| s.id.as_str() == seq_id)
-            {
-                for track in &mut s.tracks {
-                    track.clips.retain(|c| {
-                        !matches!(&c.content, Content::Generator { fx, .. }
-                            if fx == "mesh" || fx == "camera")
-                    });
-                }
-            }
-            Cow::Owned(stripped)
-        } else {
-            Cow::Borrowed(&resolved)
-        };
-        let res =
-            track_sequence_camera(&track_project, Some(seq_id), &spec).map_err(engine_error)?;
+        let outcome = crate::three_d::plan_track_camera_resolved(
+            &resolved,
+            std::sync::Arc::clone(&catalog),
+            &self.dir,
+            Some(seq_id),
+            &params,
+        )
+        .map_err(engine_error)?;
+        let bg_only = outcome.background_only;
+        let res = outcome.result;
         let r4 = |v: f64| (v * 10_000.0).round() / 10_000.0 + 0.0;
         let r2 = |v: f64| (v * 100.0).round() / 100.0 + 0.0;
         let fmt_kfs = |kfs: &[kerf_engine::analysis::camera_track::CameraKeyframe]| -> Vec<Value> {

@@ -103,7 +103,7 @@ impl KerfMcpRouter {
                 format!("{error}; the person mends their own permissions file"),
             )
         })?;
-        if permissions.mode != crate::permissions::Mode::Auto {
+        if !permissions.runs_scripts() {
             return Ok(json!({
                 "status": kerf_providers::status::ASKED,
                 "script": shown,
@@ -111,8 +111,8 @@ impl KerfMcpRouter {
                     "The script is saved but was not run: a script runs as the person, so \
                      it is theirs to start. Tell the user they can run it by sending \
                      `{PERSON_RUNS} {shown}` in the chat (you are then given what it did), \
-                     switch the chat to Auto and ask again, or run `kerf run {shown}` in a \
-                     terminal."
+                     switch the chat to Auto (or set `\"runs\": true` in ~/.kerf/agent.json) \
+                     and ask again, or run `kerf run {shown}` in a terminal."
                 ),
             }));
         }

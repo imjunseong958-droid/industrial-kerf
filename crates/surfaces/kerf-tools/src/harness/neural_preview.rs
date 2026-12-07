@@ -1,93 +1,28 @@
 //! Synchronous low-latency neural lookdev preview (`POST /v1/preview`, `auto` permissions)
-//! for `make(preview=...)`.
+//! for `make(preview=...)`, delegating shared shot discovery and multi-pass guide preparation
+//! to [`crate::neural_preview`].
 
 use super::tools::PreviewInput;
 use super::{
     cannot_said, inline_image, no_model_said, program, program_position,
     resolve_project_source_path,
 };
-use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
-use kerf_compose::{ComposeOptions, Compositor, Pass};
-use kerf_engine::recipe::model::{Generation, Generator as _};
-use kerf_engine::render::still::{
-    extract_anchor_frame, write_guide_mp4_with_catalog, write_multipass_bundle_with_catalog,
-    write_png, MultipassBundleSpec,
+use crate::neural_preview::{
+    prepare_preview_request, preview_shot_spec, PreviewPrepareArgs, TempDirGuard,
+    DEFAULT_PREVIEW_SECONDS, PREVIEW_FPS,
 };
+use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
+use kerf_engine::recipe::model::{Generation, Generator as _};
+use kerf_engine::render::still::extract_anchor_frame;
 use kerf_engine::CancellationToken;
-use kerf_generate::api::{GenerateRequest, REQUEST_VERSION};
-use kerf_model::making::{FrameAnchor, Source, Step};
-use kerf_model::{Content, Project, Sequence, Time, TrackKind};
+use kerf_model::making::FrameAnchor;
+use kerf_model::{Project, Sequence, Time};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const PREVIEW_WIDTH: u32 = 320;
-const PREVIEW_HEIGHT: u32 = 192;
-const PREVIEW_FPS: u32 = 16;
-const DEFAULT_PREVIEW_SECONDS: f64 = 0.5;
-const DEFAULT_PREVIEW_PROMPT: &str =
-    "photorealistic cinema scene faithful to the first frame lighting and 3D proxy layout";
 static PREVIEW_RUN_ID: AtomicU64 = AtomicU64::new(0);
-
-/// RAII cleanup for per-call temporary preview work folders.
-struct TempDirGuard(PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-struct PreviewShotSpec {
-    pass: Pass,
-    model: Option<String>,
-    prompt: Option<String>,
-    first: Option<Source>,
-    references: Vec<Source>,
-    guides: Vec<(String, Source)>,
-    seed: Option<u64>,
-    trust_mode: Option<String>,
-}
-
-fn preview_shot_spec(project: &Project) -> PreviewShotSpec {
-    for media in &project.media {
-        for step in &media.steps {
-            if let Step::Generate(ask) = step {
-                let mut guide_pass = Pass::Clay;
-                if let Some(guide_name) = ask.guide.as_ref().and_then(Source::made) {
-                    for earlier in &media.steps {
-                        if let Step::Render { to, pass, .. } = earlier
-                            && to == guide_name
-                        {
-                            guide_pass = *pass;
-                        }
-                    }
-                }
-                return PreviewShotSpec {
-                    pass: guide_pass,
-                    model: (!ask.model.is_empty()).then(|| ask.model.clone()),
-                    prompt: (!ask.prompt.trim().is_empty()).then(|| ask.prompt.clone()),
-                    first: ask.first.clone(),
-                    references: ask.references.clone(),
-                    guides: ask.guides.clone(),
-                    seed: ask.seed,
-                    trust_mode: ask.more.get("trust_mode").cloned(),
-                };
-            }
-        }
-    }
-    PreviewShotSpec {
-        pass: Pass::Clay,
-        model: None,
-        prompt: None,
-        first: None,
-        references: Vec::new(),
-        guides: Vec::new(),
-        seed: None,
-        trust_mode: None,
-    }
-}
 
 fn safe_project_output(dir: &Path, field: &str, rel: &str) -> Result<PathBuf, McpError> {
     let path = Path::new(rel);
@@ -102,22 +37,6 @@ fn safe_project_output(dir: &Path, field: &str, rel: &str) -> Result<PathBuf, Mc
         ));
     }
     Ok(dir.join(path))
-}
-
-fn resolve_step_source(dir: &Path, src: &Source, work_dir: &Path, tag: &str) -> Option<String> {
-    let raw = src.file()?;
-    let path = resolve_project_source_path(dir, raw);
-    if !path.is_file() {
-        return None;
-    }
-    match src.anchor() {
-        None => Some(path.to_string_lossy().into_owned()),
-        Some(anchor) => {
-            let out_png = work_dir.join(format!("{tag}.png"));
-            extract_anchor_frame(&path, anchor, &out_png).ok()?;
-            Some(out_png.to_string_lossy().into_owned())
-        }
-    }
 }
 
 fn resolve_preview_source(
@@ -185,9 +104,23 @@ impl KerfMcpRouter {
         if let Ok(expanded) = kerf_model::look::expand(&resolved, &catalog) {
             resolved = expanded;
         }
-        let seq = program(&resolved, sequence)?;
+        let explicit_spec = if pv.media.is_some() && sequence.is_none() {
+            Some(
+                preview_shot_spec(&resolved, None, pv.media.as_deref())
+                    .map_err(|msg| McpError::new(McpCode::InvalidArguments, msg))?,
+            )
+        } else {
+            None
+        };
+        let target_seq = sequence.or_else(|| {
+            explicit_spec
+                .as_ref()
+                .and_then(|s| s.sequence.as_deref())
+                .filter(|sid| resolved.sequence(sid).is_some())
+        });
+        let seq = program(&resolved, target_seq)?;
         let seq_id = seq.id.as_str();
-        let preview = self.run_neural_preview(&resolved, seq, pv)?;
+        let preview = self.run_neural_preview(&resolved, seq, pv, explicit_spec)?;
         let mut out = json!({
             "sequence": seq_id,
             "revision": revision,
@@ -204,6 +137,7 @@ impl KerfMcpRouter {
         resolved: &Project,
         seq: &Sequence,
         pv: &PreviewInput,
+        explicit_spec: Option<crate::neural_preview::PreviewShotSpec>,
     ) -> Result<Value, McpError> {
         let seq_id = seq.id.as_str();
         let still = pv.still.unwrap_or(true);
@@ -269,20 +203,91 @@ impl KerfMcpRouter {
             None => None,
         };
 
+        let mut extra_more = BTreeMap::new();
+        if let Some(lam) = pv.edit_lambda {
+            if !lam.is_finite() || !(0.0..=1.0).contains(&lam) {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`make.preview.editLambda` must be in 0.0..=1.0",
+                ));
+            }
+            extra_more.insert("edit_lambda".to_owned(), format!("{lam:.4}"));
+        }
+        if let Some(ref rl) = pv.region_lambdas
+            && !rl.trim().is_empty()
+        {
+            extra_more.insert("region_lambdas".to_owned(), rl.trim().to_owned());
+        }
+        if let Some(ref cs) = pv.checkpoint_steps
+            && !cs.trim().is_empty()
+        {
+            extra_more.insert("checkpoint_steps".to_owned(), cs.trim().to_owned());
+        }
+        if let Some(ref fb) = pv.fork_branch
+            && !fb.trim().is_empty()
+        {
+            extra_more.insert("fork_branch".to_owned(), fb.trim().to_owned());
+        }
+        if let Some(rs) = pv.reentry_step {
+            extra_more.insert("reentry_step".to_owned(), rs.to_string());
+        }
+        if pv.code_only.unwrap_or(false) {
+            extra_more.insert("code_only".to_owned(), "true".to_owned());
+        }
+        if let Some(ref mb) = pv.memory_bank
+            && !mb.trim().is_empty()
+        {
+            let bank = mb.trim();
+            let valid_bank = !bank.is_empty()
+                && bank.len() <= 64
+                && bank != "."
+                && bank != ".."
+                && bank
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                && bank
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+            if !valid_bank {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`make.preview.memoryBank` must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`",
+                ));
+            }
+            extra_more.insert("memory_bank".to_owned(), bank.to_owned());
+        }
+        if let Some(mw) = pv.memory_write {
+            extra_more.insert("memory_write".to_owned(), mw.to_string());
+        }
+        if let Some(ms) = pv.memory_strength {
+            if !ms.is_finite() || !(0.0..=1.0).contains(&ms) {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`make.preview.memoryStrength` must be in 0.0..=1.0",
+                ));
+            }
+            extra_more.insert("memory_strength".to_owned(), format!("{ms:.4}"));
+        }
+
         // Fail fast before loading models or rendering G-buffers if session permissions disallow
-        // autonomous generation calls.
+        // autonomous preview calls.
         self.authorize_preview(false)?;
 
         let generator = kerf_generate::Generator::load()
             .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
-        let spec = preview_shot_spec(resolved);
+        let spec = match explicit_spec {
+            Some(spec) => spec,
+            None => preview_shot_spec(resolved, Some(seq_id), pv.media.as_deref())
+                .map_err(|msg| McpError::new(McpCode::InvalidArguments, msg))?,
+        };
         let model = pv
             .model
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
-            .or(spec.model)
+            .or_else(|| spec.model.clone())
             .or_else(|| generator.neural_preview_model())
             .ok_or_else(|| {
                 McpError::new(
@@ -320,340 +325,70 @@ impl KerfMcpRouter {
             None => cache_dir.join(format!("{stamp}.{}", if still { "png" } else { "mp4" })),
         };
 
-        let model_reads = generator.model_reads(&model);
-        let use_bundle = model_reads.iter().any(|r| r == "guide_bundle");
-        let clean_plate_active = clean_plate_req && !still && frames >= 3 && use_bundle;
-
-        let mut guides: Vec<(String, String)> = spec
-            .guides
-            .iter()
-            .filter_map(|(name, src)| {
-                let path =
-                    resolve_step_source(&self.dir, src, &work_dir, &format!("shot_guide_{name}"))?;
-                Some((name.clone(), path))
-            })
-            .collect();
-        let mut bundle_report = None;
-
-        let (guide_path, req_seconds) = if use_bundle {
-            let bundle_path = work_dir.join("passes.kpb");
-            let mut pass_list: Vec<(&str, Pass)> = vec![
-                ("clay", Pass::Clay),
-                ("depth", Pass::Depth),
-                ("normals", Pass::Normals),
-                ("ids", Pass::Ids),
-            ];
-            if !still {
-                pass_list.push(("motion", Pass::Motion));
-            }
-            let catalog = self.catalog();
-            let rep = write_multipass_bundle_with_catalog(
-                resolved,
-                &catalog,
-                &MultipassBundleSpec {
-                    sequence: Some(seq_id),
-                    passes: &pass_list,
-                    size: (PREVIEW_WIDTH, PREVIEW_HEIGHT),
-                    fps: PREVIEW_FPS,
-                    frame_count: frames,
-                    still_at,
-                    include_clean_bg: bg_preserve && model_reads.iter().any(|r| r == "guide_bg"),
-                    clean_plate: clean_plate_active,
-                },
-                &bundle_path,
-            )
-            .map_err(engine_error)?;
-            bundle_report = Some(rep);
-            guides.push((
-                "bundle".to_owned(),
-                bundle_path.to_string_lossy().into_owned(),
-            ));
-            (bundle_path, (!still).then_some(seconds))
-        } else if still {
-            let guide_png = work_dir.join("guide.png");
-            let catalog = self.catalog();
-            let comp = Compositor::new(
-                resolved,
-                &catalog,
-                &ComposeOptions {
-                    sequence: Some(seq_id.to_owned()),
-                    pass: spec.pass,
-                    captions: false,
-                    ..ComposeOptions::default()
-                },
-            )
-            .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
-            let scale = (f64::from(PREVIEW_WIDTH) / f64::from(seq.width.max(1)))
-                .max(f64::from(PREVIEW_HEIGHT) / f64::from(seq.height.max(1)))
-                .min(1.0);
-            let frame = comp.frame(still_at.unwrap_or(Time::ZERO), scale);
-            write_png(&frame, &guide_png).map_err(engine_error)?;
-            (guide_png, None)
-        } else {
-            let guide_mp4 = work_dir.join("guide.mp4");
-            let catalog = self.catalog();
-            write_guide_mp4_with_catalog(
-                resolved,
-                &catalog,
-                Some(seq_id),
-                spec.pass,
-                (PREVIEW_WIDTH, PREVIEW_HEIGHT),
-                PREVIEW_FPS,
-                frames,
-                &guide_mp4,
-            )
-            .map_err(engine_error)?;
-            (guide_mp4, Some(seconds))
-        };
-
-        // Resolve Frame 0 anchor (`first`), references, and legacy auxiliary passes.
-        let has_media_at_zero = seq.tracks.iter().any(|track| {
-            track.kind == TrackKind::Video
-                && track.clips.iter().any(|clip| {
-                    matches!(clip.content, Content::Media { .. })
-                        && clip.start == Time::ZERO
-                        && clip.duration > Time::ZERO
-                })
-        });
-        let first = if let Some(ref raw_first) = pv.first {
-            Some(resolve_preview_source(
+        let first_override = match pv.first.as_deref() {
+            Some(raw) => Some(resolve_preview_source(
                 resolved,
                 &self.dir,
                 "preview.first",
-                raw_first,
+                raw,
                 &work_dir,
                 "first",
-            )?)
-        } else {
-            spec.first
-                .as_ref()
-                .and_then(|s| resolve_step_source(&self.dir, s, &work_dir, "first"))
-                .or_else(|| {
-                    if !has_media_at_zero {
-                        return None;
-                    }
-                    let png = work_dir.join("first.png");
-                    let catalog = self.catalog();
-                    let comp = Compositor::new(
-                        resolved,
-                        &catalog,
-                        &ComposeOptions {
-                            sequence: Some(seq_id.to_owned()),
-                            pass: Pass::Picture,
-                            captions: false,
-                            ..ComposeOptions::default()
-                        },
-                    )
-                    .ok()?;
-                    let scale = (f64::from(PREVIEW_WIDTH) / f64::from(seq.width.max(1)))
-                        .max(f64::from(PREVIEW_HEIGHT) / f64::from(seq.height.max(1)))
-                        .min(1.0);
-                    let frame0 = comp.frame(Time::ZERO, scale);
-                    write_png(&frame0, &png).ok()?;
-                    Some(png.to_string_lossy().into_owned())
-                })
+            )?),
+            None => None,
         };
-
-        let mut references: Vec<String> = Vec::new();
+        let mut extra_references = Vec::with_capacity(pv.refs.len());
         for (i, raw_ref) in pv.refs.iter().enumerate() {
-            let resolved_ref = resolve_preview_source(
+            extra_references.push(resolve_preview_source(
                 resolved,
                 &self.dir,
                 "preview.refs",
                 raw_ref,
                 &work_dir,
                 &format!("arg_ref_{i}"),
-            )?;
-            if !references.iter().any(|existing| existing == &resolved_ref) {
-                references.push(resolved_ref);
-            }
-        }
-        for (i, s) in spec.references.iter().enumerate() {
-            if let Some(resolved_ref) =
-                resolve_step_source(&self.dir, s, &work_dir, &format!("shot_ref_{i}"))
-                && !references.iter().any(|existing| existing == &resolved_ref)
-            {
-                references.push(resolved_ref);
-            }
+            )?);
         }
 
-        if !use_bundle {
-            let catalog = self.catalog();
-            let aux_passes: [(&str, &str, Pass, bool); 4] = [
-                ("guide_depth", "depth", Pass::Depth, true),
-                ("guide_normals", "normals", Pass::Normals, true),
-                ("guide_ids", "ids", Pass::Ids, true),
-                ("guide_motion", "motion", Pass::Motion, false),
-            ];
-            for (read_key, guide_name, aux_pass, allow_still) in aux_passes {
-                if !model_reads.iter().any(|r| r == read_key)
-                    || guides.iter().any(|(existing, _)| existing == guide_name)
-                    || aux_pass == spec.pass
-                    || (still && !allow_still)
-                {
-                    continue;
-                }
-                if still {
-                    let aux_png = work_dir.join(format!("guide_{guide_name}.png"));
-                    if let Ok(comp) = Compositor::new(
-                        resolved,
-                        &catalog,
-                        &ComposeOptions {
-                            sequence: Some(seq_id.to_owned()),
-                            pass: aux_pass,
-                            hard_edges: aux_pass == Pass::Ids,
-                            captions: false,
-                            ..ComposeOptions::default()
-                        },
-                    ) {
-                        let scale = (f64::from(PREVIEW_WIDTH) / f64::from(seq.width.max(1)))
-                            .max(f64::from(PREVIEW_HEIGHT) / f64::from(seq.height.max(1)))
-                            .min(1.0);
-                        let fr = comp.frame(still_at.unwrap_or(Time::ZERO), scale);
-                        if write_png(&fr, &aux_png).is_ok() {
-                            guides.push((
-                                guide_name.to_owned(),
-                                aux_png.to_string_lossy().into_owned(),
-                            ));
-                        }
-                    }
-                } else {
-                    let aux_mp4 = work_dir.join(format!("guide_{guide_name}.mp4"));
-                    if write_guide_mp4_with_catalog(
-                        resolved,
-                        &catalog,
-                        Some(seq_id),
-                        aux_pass,
-                        (PREVIEW_WIDTH, PREVIEW_HEIGHT),
-                        PREVIEW_FPS,
-                        frames,
-                        &aux_mp4,
-                    )
-                    .is_ok()
-                    {
-                        guides.push((
-                            guide_name.to_owned(),
-                            aux_mp4.to_string_lossy().into_owned(),
-                        ));
-                    }
-                }
-            }
-        }
-
-        let session_tag = format!("{}:{seq_id}", self.dir.display());
-        let mut more = BTreeMap::new();
-        more.insert("preview".to_owned(), "true".to_owned());
-        more.insert("warm_start".to_owned(), "true".to_owned());
-        more.insert("steps".to_owned(), "4".to_owned());
-        more.insert("warm_steps".to_owned(), "2".to_owned());
-        more.insert("decode".to_owned(), decode.clone());
-        more.insert("bg_preserve".to_owned(), bg_preserve.to_string());
-        more.insert("session".to_owned(), session_tag);
-        if let Some(tm) = spec.trust_mode {
-            more.insert("trust_mode".to_owned(), tm);
-        }
-        if let Some(lam) = pv.edit_lambda {
-            if !lam.is_finite() || !(0.0..=1.0).contains(&lam) {
-                return Err(McpError::new(
-                    McpCode::InvalidArguments,
-                    "`make.preview.editLambda` must be in 0.0..=1.0",
-                ));
-            }
-            more.insert("edit_lambda".to_owned(), format!("{lam:.4}"));
-        }
-        if let Some(ref rl) = pv.region_lambdas
-            && !rl.trim().is_empty()
-        {
-            more.insert("region_lambdas".to_owned(), rl.trim().to_owned());
-        }
-        if let Some(ref cs) = pv.checkpoint_steps
-            && !cs.trim().is_empty()
-        {
-            more.insert("checkpoint_steps".to_owned(), cs.trim().to_owned());
-        }
-        if let Some(ref fb) = pv.fork_branch
-            && !fb.trim().is_empty()
-        {
-            more.insert("fork_branch".to_owned(), fb.trim().to_owned());
-        }
-        if let Some(rs) = pv.reentry_step {
-            more.insert("reentry_step".to_owned(), rs.to_string());
-        }
-        if pv.code_only.unwrap_or(false) {
-            more.insert("code_only".to_owned(), "true".to_owned());
-        }
-        if let Some(ref mb) = pv.memory_bank
-            && !mb.trim().is_empty()
-        {
-            let bank = mb.trim();
-            let valid_bank = !bank.is_empty()
-                && bank.len() <= 64
-                && bank != "."
-                && bank != ".."
-                && bank
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_alphanumeric)
-                && bank
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-            if !valid_bank {
-                return Err(McpError::new(
-                    McpCode::InvalidArguments,
-                    "`make.preview.memoryBank` must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`",
-                ));
-            }
-            more.insert("memory_bank".to_owned(), bank.to_owned());
-        }
-        if let Some(mw) = pv.memory_write {
-            more.insert("memory_write".to_owned(), mw.to_string());
-        }
-        if let Some(ms) = pv.memory_strength {
-            if !ms.is_finite() || !(0.0..=1.0).contains(&ms) {
-                return Err(McpError::new(
-                    McpCode::InvalidArguments,
-                    "`make.preview.memoryStrength` must be in 0.0..=1.0",
-                ));
-            }
-            more.insert("memory_strength".to_owned(), format!("{ms:.4}"));
-        }
-
-        let prompt = pv
+        let model_reads = generator.model_reads(&model);
+        let catalog = self.catalog();
+        let prompt_override = pv
             .prompt
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or(spec.prompt)
-            .unwrap_or_else(|| DEFAULT_PREVIEW_PROMPT.to_owned());
+            .map(ToOwned::to_owned);
+        let prepared = prepare_preview_request(PreviewPrepareArgs {
+            project: resolved,
+            catalog: &catalog,
+            dir: &self.dir,
+            seq,
+            spec: &spec,
+            model: &model,
+            model_reads: &model_reads,
+            still,
+            still_at,
+            seconds,
+            frames,
+            decode: &decode,
+            bg_preserve,
+            clean_plate: clean_plate_req,
+            prompt_override,
+            first_override,
+            extra_references,
+            seed_override: pv.seed,
+            extra_more,
+            work_dir: &work_dir,
+            out_path: &out_path,
+            cancellation: None,
+        })
+        .map_err(engine_error)?;
 
-        let request = GenerateRequest {
-            version: REQUEST_VERSION,
-            model: model.clone(),
-            prompt,
-            guide: Some(guide_path.to_string_lossy().into_owned()),
-            guides,
-            first,
-            last: None,
-            references,
-            seconds: req_seconds,
-            size: Some([PREVIEW_WIDTH, PREVIEW_HEIGHT]),
-            seed: Some(pv.seed.or(spec.seed).unwrap_or(7)),
-            signals: Vec::new(),
-            moves: Vec::new(),
-            regions: Vec::new(),
-            more,
-            out: out_path.to_string_lossy().into_owned(),
-            from: None,
-        };
-
-        // Reserve one generation slot right before invoking the external/local preview model.
+        // Reserve one preview slot right before invoking the external/local preview model.
         self.authorize_preview(true)?;
 
         let request_file = work_dir.join("request.json");
         let token = CancellationToken::new();
         let generation = Generation {
-            request: &request,
+            request: &prepared.request,
             file: &request_file,
             directory: &self.dir,
             cancellation: &token,
@@ -686,14 +421,14 @@ impl KerfMcpRouter {
             "still": still,
             "decode": decode_mode,
             "bgPreserve": bg_preserve,
-            "cleanPlate": clean_plate_active,
+            "cleanPlate": prepared.clean_plate_active,
             "elapsedMs": round2(preview_res.elapsed_ms),
             "warmStarted": warm_started,
         });
         if let Some(rel) = saved_rel {
             preview_json["savedTo"] = json!(rel);
         }
-        if let Some(ref rep) = bundle_report {
+        if let Some(ref rep) = prepared.bundle_report {
             preview_json["bundlePasses"] = json!(rep.passes);
             if let Some(gr) = rep.clean_plate_ghost_reduction {
                 preview_json["cleanPlateGhostReduction"] = json!(gr);

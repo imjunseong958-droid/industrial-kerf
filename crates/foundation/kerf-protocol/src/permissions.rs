@@ -32,9 +32,17 @@ use std::path::{Path, PathBuf};
 /// does not say.
 pub const DEFAULT_MAKES: u32 = 5;
 
+/// How many low-latency neural previews an agent runs on its own in one session
+/// when the file does not say (kept independent of full [`DEFAULT_MAKES`]).
+pub const DEFAULT_PREVIEWS: u32 = 30;
+
 /// The variable that names a mode in place of the file's: the editor sets it
 /// for the `kerf-mcp` a chat turn on another program (Claude Code, Codex) starts.
 pub const MODE_VARIABLE: &str = "KERF_AGENT_PERMISSIONS";
+
+/// Optional environment override (`1`/`true`/`0`/`false`) allowing or denying Python `run`
+/// script execution independently of `makes` / `Mode::Auto`.
+pub const RUN_SCRIPTS_VARIABLE: &str = "KERF_AGENT_RUN_SCRIPTS";
 
 /// What an agent may do without a person saying yes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -108,6 +116,10 @@ pub struct Permissions {
     pub mode: Mode,
     /// The most makings an agent runs on its own in one session.
     pub makes: u32,
+    /// The most neural previews an agent runs on its own in one session.
+    pub previews: u32,
+    /// Optional explicit override for Python `run` scripts (`None` follows `mode == Mode::Auto`).
+    pub runs: Option<bool>,
     /// The file they were read from, there or not.
     pub file: PathBuf,
 }
@@ -117,6 +129,8 @@ impl Default for Permissions {
         Self {
             mode: Mode::Ask,
             makes: DEFAULT_MAKES,
+            previews: DEFAULT_PREVIEWS,
+            runs: None,
             file: PathBuf::new(),
         }
     }
@@ -127,6 +141,8 @@ impl Default for Permissions {
 struct File {
     permissions: Option<String>,
     makes: Option<u32>,
+    previews: Option<u32>,
+    runs: Option<bool>,
 }
 
 impl Permissions {
@@ -139,22 +155,46 @@ impl Permissions {
             .or_else(|| kerf_paths::user_dir().map(|folder| folder.join("agent.json")))
             .unwrap_or_else(|| PathBuf::from("agent.json"));
         let chosen = std::env::var_os(MODE_VARIABLE).filter(|name| !name.is_empty());
-        Self::read(&file)?.in_mode(
-            chosen
-                .as_ref()
-                .map(|name| name.to_string_lossy())
-                .as_deref(),
-        )
+        let runs_env = std::env::var_os(RUN_SCRIPTS_VARIABLE).filter(|v| !v.is_empty());
+        Self::read(&file)?
+            .in_mode(
+                chosen
+                    .as_ref()
+                    .map(|name| name.to_string_lossy())
+                    .as_deref(),
+            )?
+            .with_runs_env(runs_env.as_ref().map(|v| v.to_string_lossy()).as_deref())
     }
 
     /// These permissions in the mode `chosen` names, the one the editor set
     /// for a turn, or as they are with none. A name that is no mode is an
-    /// error, never taken as one that lets more through.
+    /// error, never taken as one that lets more through. Explicitly choosing
+    /// `ask` also clears a file-level `runs: true` override so downgrading a
+    /// turn to `ask` cannot silently execute scripts without confirmation.
     pub fn in_mode(mut self, chosen: Option<&str>) -> Result<Self, String> {
         if let Some(name) = chosen {
             self.mode = Mode::named(name).ok_or_else(|| {
                 format!("{MODE_VARIABLE} is ask, accept-edits, or auto, not {name:?}")
             })?;
+            if self.mode == Mode::Ask {
+                self.runs = None;
+            }
+        }
+        Ok(self)
+    }
+
+    /// Apply an optional `KERF_AGENT_RUN_SCRIPTS` environment override (`true`/`false`/`1`/`0`).
+    pub fn with_runs_env(mut self, raw: Option<&str>) -> Result<Self, String> {
+        if let Some(text) = raw {
+            self.runs = Some(match text.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                _ => {
+                    return Err(format!(
+                        "{RUN_SCRIPTS_VARIABLE} is true/false or 1/0, not {text:?}"
+                    ));
+                }
+            });
         }
         Ok(self)
     }
@@ -186,6 +226,8 @@ impl Permissions {
         Ok(Self {
             mode,
             makes: read.makes.unwrap_or(DEFAULT_MAKES),
+            previews: read.previews.unwrap_or(DEFAULT_PREVIEWS),
+            runs: read.runs,
             file: file.to_path_buf(),
         })
     }
@@ -199,6 +241,18 @@ impl Permissions {
     /// session.
     pub fn runs_makings(&self, made: u32) -> bool {
         self.mode == Mode::Auto && made < self.makes
+    }
+
+    /// Whether a neural preview an agent asks for runs, when it has run `previewed` this
+    /// session (tracked independently of full [`Self::runs_makings`]).
+    pub fn runs_previews(&self, previewed: u32) -> bool {
+        self.mode == Mode::Auto && previewed < self.previews
+    }
+
+    /// Whether an agent's `run` Python script executes without asking: explicit `runs`
+    /// setting when present, otherwise `mode == Mode::Auto`.
+    pub fn runs_scripts(&self) -> bool {
+        self.runs.unwrap_or(self.mode == Mode::Auto)
     }
 }
 
@@ -263,5 +317,41 @@ mod tests {
         );
         assert!(read(r#"{"permission": "auto"}"#).is_err());
         assert!(read("not json").is_err());
+    }
+
+    #[test]
+    fn previews_and_runs_are_independent_of_makes() {
+        let edits_with_runs = read(r#"{"permissions": "accept-edits", "runs": true}"#).unwrap();
+        assert!(edits_with_runs.accepts_edits());
+        assert!(edits_with_runs.runs_scripts());
+        assert!(!edits_with_runs.runs_makings(0));
+        assert!(!edits_with_runs.runs_previews(0));
+
+        let auto =
+            read(r#"{"permissions": "auto", "makes": 1, "previews": 4, "runs": false}"#).unwrap();
+        assert!(auto.runs_makings(0));
+        assert!(!auto.runs_makings(1));
+        assert!(auto.runs_previews(3));
+        assert!(!auto.runs_previews(4));
+        assert!(!auto.runs_scripts());
+        assert_eq!(
+            read(r#"{"permissions": "auto"}"#).unwrap().previews,
+            DEFAULT_PREVIEWS
+        );
+
+        // Explicitly downgrading a turn to `ask` clears file-level `runs: true`,
+        // while `KERF_AGENT_RUN_SCRIPTS` can override explicitly and rejects invalid values.
+        let downgraded = edits_with_runs.clone().in_mode(Some("ask")).unwrap();
+        assert!(!downgraded.runs_scripts());
+        assert!(downgraded
+            .clone()
+            .with_runs_env(Some("true"))
+            .unwrap()
+            .runs_scripts());
+        assert!(!edits_with_runs
+            .with_runs_env(Some("0"))
+            .unwrap()
+            .runs_scripts());
+        assert!(downgraded.with_runs_env(Some("maybe")).is_err());
     }
 }
