@@ -9,6 +9,8 @@
 //! configured, Kerf Cloud reports itself unavailable and people use their own
 //! API key (Settings → Chat).
 
+pub mod updates;
+
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;

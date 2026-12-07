@@ -16,7 +16,7 @@
 //! [`PreviewStatus::Other`]) is never sent.
 
 use crate::{CommandName, ShotOf};
-use kerf_agent::as_said;
+use kerf_providers::as_said;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};

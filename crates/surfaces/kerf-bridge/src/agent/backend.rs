@@ -1,11 +1,11 @@
 //! The one place a backend is chosen by name. What a backend is, and the agent CLIs that
-//! are one, are `kerf-backends`'; Kerf's own loop is [`super::native`].
+//! are one, are `kerf-providers`'; Kerf's own loop is [`super::native`].
 
 use super::native::native_agent;
 use super::Agent;
 use crate::wake::Outbox;
 use crate::{AgentSettings, ChatProvider, Shared};
-use kerf_backends::{claude_code, codex};
+use kerf_providers::{claude_code, codex};
 use std::path::Path;
 use std::sync::Arc;
 

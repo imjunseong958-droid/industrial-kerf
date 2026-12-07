@@ -2307,7 +2307,7 @@ impl Session {
     }
 
     /// What the command registry needs to know to say what is available
-    /// and to resolve a command (kerf-commands' `Context`).
+    /// and to resolve a command (the command registry's `Context`).
     pub fn command_context(&self) -> Value {
         let timeline = self.timeline();
         let count = |kind| {
@@ -2391,31 +2391,19 @@ impl Session {
 
     /// [`Session::run_command`], true when its request went to the bridge.
     fn request_command(&mut self, id: &str, params: Value) -> bool {
-        let invocation =
-            json!({"command": id, "context": self.command_context(), "params": params});
-        let answer = kerf_bridge::commands_run(&invocation);
-        // The registry writes its request as JSON; one that does not read
-        // as a command is refused, as the bridge refused it.
-        if let Some(request) = answer.get("request").filter(|request| request.is_object()) {
-            match serde_json::from_value::<Command>(request.clone()) {
-                Ok(command) => {
-                    let preview = matches!(command, Command::Preview { .. });
-                    let sent = self.send(command);
-                    if sent && preview {
-                        self.activity.push("preview", "Rendering preview");
-                    }
-                    sent
+        match kerf_bridge::commands_resolve(id, &self.command_context(), &params) {
+            Ok(command) => {
+                let preview = matches!(command, Command::Preview { .. });
+                let sent = self.send(command);
+                if sent && preview {
+                    self.activity.push("preview", "Rendering preview");
                 }
-                Err(_) => {
-                    let kind = request["type"].as_str().unwrap_or_default();
-                    self.may_send(&CommandName::from_name(kind)) && self.refused()
-                }
+                sent
             }
-        } else {
-            if let Some(error) = answer["error"].as_str() {
-                self.state.notify(error, true);
+            Err(error) => {
+                self.state.notify(&error, true);
+                false
             }
-            false
         }
     }
 
@@ -3022,7 +3010,7 @@ fn timeline_end(timeline: &Timeline) -> f64 {
 }
 
 /// What the command registry is told of the media chosen in the bin
-/// (kerf-commands' `SourceRange`): the whole of it, from its first frame,
+/// (the command registry's `SourceRange`): the whole of it, from its first frame,
 /// in frames at `rate`; a still, which has no length of its own, for
 /// [`editor_state::model::STILL_SECONDS`], as long as a source edit places it.
 pub fn source_range(source: &editor_state::model::Source, rate: f64) -> Value {
@@ -3031,7 +3019,7 @@ pub fn source_range(source: &editor_state::model::Source, rate: f64) -> Value {
 }
 
 /// What the command registry is told of the proposal its commands act on
-/// (kerf-commands' `ProposalState`): its id, and `blocked: "stale"` once
+/// (the command registry's `ProposalState`): its id, and `blocked: "stale"` once
 /// the edit has changed under it, so Accept says to bring it forward and
 /// Bring Proposal Forward can run. [`Session::command_context`] sends it.
 pub fn proposal_context(proposal: &editor_state::model::Proposal) -> Value {
@@ -3255,25 +3243,7 @@ pub fn render_image_scaled(
 
 /// The kerfd beside the editor, else the checkout's build, else the PATH's.
 pub fn discover_kerfd() -> PathBuf {
-    if let Some(path) = std::env::var_os("KERFD_BIN").filter(|path| !path.is_empty()) {
-        return path.into();
-    }
-    let name = if cfg!(windows) { "kerfd.exe" } else { "kerfd" };
-    if let Some(beside) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|folder| folder.join(name)))
-        .filter(|path| path.is_file())
-    {
-        return beside;
-    }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
-    for profile in ["debug", "release"] {
-        let built = root.join("target").join(profile).join(name);
-        if built.is_file() {
-            return built;
-        }
-    }
-    PathBuf::from(name)
+    kerf_paths::find_kerfd_or_default(None)
 }
 
 /// The kerfd the editor was started with (its argument, or `KERFD_BIN`).

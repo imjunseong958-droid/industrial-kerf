@@ -2035,7 +2035,7 @@ fn look_shows_no_more_frames_than_a_model_receives() {
     let Some((_directory, router)) = router() else {
         return;
     };
-    let at = (0..=kerf_agent::MAX_TOOL_RESULT_IMAGES)
+    let at = (0..=kerf_providers::MAX_TOOL_RESULT_IMAGES)
         .map(|frame| format!("{frame}f"))
         .collect::<Vec<_>>();
     let refused = error(&router, "look", json!({"media": "m1", "at": at}));
@@ -2047,7 +2047,7 @@ fn look_shows_no_more_frames_than_a_model_receives() {
     );
     assert_eq!(
         accepted["frames"].as_array().unwrap().len(),
-        kerf_agent::MAX_TOOL_RESULT_IMAGES
+        kerf_providers::MAX_TOOL_RESULT_IMAGES
     );
 }
 
@@ -6358,7 +6358,7 @@ fn proxy_horizon_and_auto_block_sketch_from_footage_in_one_call() {
 /// picks submodular multi-view references, and wires the `wan-vace` `spectral_rms` shot recipe.
 #[test]
 fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_spectral_render() {
-    use kerf_agent::{
+    use kerf_providers::{
         AgentSession, LlmProvider, OpenAiApiMode, ProviderChunk, ProviderError, ProviderName,
         ProviderRequest,
     };
@@ -8025,13 +8025,13 @@ fn tool_schemas_are_openai_compatible_and_advertise_3d_4d_features() {
 
     for tool in &tools {
         assert_no_boolean_items(&tool.input_schema, &tool.name);
-        let normalized = kerf_agent::NormalizedTool {
+        let normalized = kerf_providers::NormalizedTool {
             name: tool.name.clone(),
             description: tool.description.clone(),
             input_schema: tool.input_schema.clone(),
         };
-        let chat_schema = kerf_agent::to_openai_tool(&normalized);
-        let resp_schema = kerf_agent::to_openai_responses_tool(&normalized);
+        let chat_schema = kerf_providers::to_openai_tool(&normalized);
+        let resp_schema = kerf_providers::to_openai_responses_tool(&normalized);
         assert_no_boolean_items(&chat_schema, &format!("openai_chat.{}", tool.name));
         assert_no_boolean_items(&resp_schema, &format!("openai_responses.{}", tool.name));
     }
@@ -8669,9 +8669,9 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     assert!(!pv["imageBase64"].as_str().unwrap().is_empty());
     assert!(dir.path().join("assets/lookdev.png").is_file());
 
-    // Confirm `kerf_agent::take_inline_images` extracts the preview image for multimodal LLMs.
+    // Confirm `kerf_providers::take_inline_images` extracts the preview image for multimodal LLMs.
     let mut for_agent = still_res.clone();
-    let extracted = kerf_agent::take_inline_images(&mut for_agent, "imageIndex");
+    let extracted = kerf_providers::take_inline_images(&mut for_agent, "imageIndex");
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].media_type, "image/png");
 

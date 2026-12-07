@@ -2,9 +2,9 @@
 
 use crate::{open_router, print_snapshot};
 use anyhow::Result;
-use kerf_agent::{AgentEvent, AgentSession, AgentTargetSummary};
-use kerf_mcp::KerfMcpRouter;
+use kerf_providers::{AgentEvent, AgentSession, AgentTargetSummary};
 use kerf_skills::Skill;
+use kerf_tools::KerfMcpRouter;
 use std::io::{self, Write};
 use std::path::Path;
 

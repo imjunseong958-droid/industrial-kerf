@@ -17,6 +17,7 @@ editor_state = { path = "../editor_state" }
 editor_ui = { path = "../editor_ui" }
 kerf-bridge = { path = "../../../../crates/surfaces/kerf-bridge" }
 kerf-generate = { path = "../../../../crates/surfaces/kerf-generate" }
+kerf-paths = { path = "../../../../crates/foundation/kerf-paths" }
 kerf-sidecar = { path = "../../../../crates/foundation/kerf-sidecar" }
 gpui.workspace = true
 image.workspace = true

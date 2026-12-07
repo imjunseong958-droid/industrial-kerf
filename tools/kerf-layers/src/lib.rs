@@ -41,15 +41,15 @@ pub fn allowed(from: &str, to: &str) -> bool {
 /// on none in its row or after.
 ///
 /// kerfd and the services come first and know none of the others, so that none of them comes
-/// to need what is built on it. Then what is built on one or two of them, then the MCP server,
-/// which gathers those, then the agent programs that reach Kerf through that server, and
-/// last the editor's bridge and the `kerf` command, which gather them all: no other crate of
-/// `surfaces` is built on those two.
+/// to need what is built on it. Next come the provider/QC/shot crates (`kerf-providers`,
+/// `kerf-shots`, `kerf-qc`), then `kerf-tools` (which gathers tool implementations), then the
+/// thin `kerf-mcp` server, and last the editor's bridge and the `kerf` command, which gather
+/// them all: no other crate of `surfaces` is built on those two.
 pub const SURFACES: [&[&str]; 5] = [
     &["kerf-cloud", "kerf-generate", "kerf-runtime", "kerf-skills"],
-    &["kerf-agent", "kerf-commands", "kerf-shots"],
+    &["kerf-providers", "kerf-shots", "kerf-qc"],
+    &["kerf-tools"],
     &["kerf-mcp"],
-    &["kerf-backends"],
     &["kerf-bridge", "kerf-cli"],
 ];
 
@@ -297,7 +297,7 @@ pub fn violations(crates: &BTreeMap<String, (String, String)>) -> Vec<String> {
     found
 }
 
-/// Heavy dependencies that lightweight crates (`foundation/*`, `kerf-backends`, `kerf-generate`,
+/// Heavy dependencies that lightweight crates (`foundation/*`, `kerf-providers`, `kerf-generate`,
 /// `kerf-gpu`) must never pull through `[dependencies]` or `[build-dependencies]`.
 const FOUNDATION_FORBIDDEN: &[&str] = &[
     "ffmpeg-next",
@@ -311,8 +311,10 @@ const FOUNDATION_FORBIDDEN: &[&str] = &[
     "ureq",
 ];
 
-const BACKENDS_FORBIDDEN: &[&str] = &[
+const PROVIDERS_FORBIDDEN: &[&str] = &[
     "kerf-engine",
+    "kerf-qc",
+    "kerf-tools",
     "kerf-mcp",
     "kerf-compose",
     "kerf-runtime",
@@ -404,8 +406,8 @@ pub fn heavy_dep_violations(crates: &BTreeMap<String, (String, String)>) -> Vec<
         let deps = direct_dependencies(&manifest);
         let forbidden: &[&str] = if folder == "foundation" {
             FOUNDATION_FORBIDDEN
-        } else if name == "kerf-backends" {
-            BACKENDS_FORBIDDEN
+        } else if name == "kerf-providers" {
+            PROVIDERS_FORBIDDEN
         } else if name == "kerf-generate" {
             GENERATE_FORBIDDEN
         } else {
@@ -651,13 +653,13 @@ mod tests {
     fn a_surface_may_depend_only_on_those_before_it() {
         let crates = BTreeMap::from([
             krate("kerf-skills", "surfaces", &[]),
-            krate("kerf-agent", "surfaces", &["../kerf-skills"]),
+            krate("kerf-providers", "surfaces", &["../kerf-skills"]),
             // kerfd comes to need what is built on it.
-            krate("kerf-runtime", "surfaces", &["../kerf-agent"]),
+            krate("kerf-runtime", "surfaces", &["../kerf-providers"]),
             krate(
                 "kerf-bridge",
                 "surfaces",
-                &["../kerf-runtime", "../kerf-agent"],
+                &["../kerf-runtime", "../kerf-providers"],
             ),
             // One of the last row is built on the other.
             krate("kerf-cli", "surfaces", &["../kerf-bridge"]),
@@ -668,7 +670,7 @@ mod tests {
             [
                 "kerf-cli may not depend on kerf-bridge, which is not before it in SURFACES",
                 "kerf-new (surfaces) is in no row of SURFACES; give it one in kerf-layers",
-                "kerf-runtime may not depend on kerf-agent, which is not before it in SURFACES",
+                "kerf-runtime may not depend on kerf-providers, which is not before it in SURFACES",
             ]
         );
     }
@@ -739,7 +741,7 @@ mod tests {
                 ),
             ),
             (
-                "kerf-backends".to_owned(),
+                "kerf-providers".to_owned(),
                 (
                     "surfaces".to_owned(),
                     "[dependencies]\nkerf-engine = { path = \"../../engine/kerf-engine\", default-features = false }\n"
@@ -775,11 +777,11 @@ mod tests {
         assert_eq!(
             found,
             [
-                "kerf-backends (surfaces) may not depend on heavy crate `kerf-engine`",
                 "kerf-generate (surfaces) may not depend on heavy crate `kerf-compose`",
                 "kerf-gpu may not enable `kerf-draw`'s `text` feature",
                 "kerf-gpu may not depend on `kerf-text`",
                 "kerf-protocol (foundation) may not depend on heavy crate `ffmpeg-next`",
+                "kerf-providers (surfaces) may not depend on heavy crate `kerf-engine`",
                 "kerf-runtime must take `kerf-engine` with `default-features = false` so it does not pull `clap`/`mimalloc`",
             ]
         );

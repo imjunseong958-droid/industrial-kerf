@@ -13,11 +13,11 @@ struct Options {
 
 fn main() {
     kerf_runtime::logging::to_stderr();
-    kerf_engine::process::sidecar::forward_termination_signals();
+    kerf_sidecar::forward_termination_signals();
     let served = run();
     // A tool that drew in this process, scopes or a still, may have had the GPU brought up on
     // a thread of its own, which the client closing its end does not wait for.
-    kerf_engine::render::settle_gpu("kerf-mcp");
+    kerf_tools::settle_gpu("kerf-mcp");
     if let Err(error) = served {
         eprintln!("kerf-mcp: {error}");
         std::process::exit(1);
@@ -85,24 +85,5 @@ fn client_config(executable: &Path, cwd: &Path, options: &Options) -> Result<Str
 }
 
 fn discover_kerfd() -> Option<PathBuf> {
-    if let Some(path) = env::var_os("KERFD_BIN").or_else(|| env::var_os("KERF_RUNTIME_BIN")) {
-        return Some(path.into());
-    }
-    if let Ok(executable) = env::current_exe()
-        && let Some(parent) = executable.parent()
-    {
-        let candidate = parent.join(binary_name("kerfd"));
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    Some(PathBuf::from(binary_name("kerfd")))
-}
-
-fn binary_name(name: &str) -> String {
-    if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.into()
-    }
+    Some(kerf_paths::find_kerfd_or_default(None))
 }

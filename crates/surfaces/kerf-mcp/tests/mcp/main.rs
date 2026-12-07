@@ -5,15 +5,12 @@
 
 #[cfg(unix)]
 mod carry;
-mod cut_edges;
 #[cfg(unix)]
 mod document_steps;
 mod harness;
 mod preset_looks;
 #[cfg(unix)]
 mod preset_steps;
-mod qc;
-mod qc_full;
 mod shot_graph;
 #[cfg(feature = "bin")]
 mod stdio;

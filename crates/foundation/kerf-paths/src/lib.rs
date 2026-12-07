@@ -154,6 +154,103 @@ pub fn program_path(program: &Path, paths: Option<&OsStr>) -> Option<PathBuf> {
         .filter(|path| path.is_file())
 }
 
+/// The file name a compiled executable carries on this system (`<name>.exe` on Windows, `<name>`
+/// elsewhere).
+pub fn binary_name(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Where the `kerfd` runtime daemon executable is, tried in order:
+/// 1. `explicit` (when given and non-empty),
+/// 2. `KERFD_BIN` or `KERF_RUNTIME_BIN` (ignoring empty values),
+/// 3. beside the running executable,
+/// 4. the checkout's `target/{debug,release}` build (before `PATH` when the current executable
+///    lives in the checkout, and after `PATH` otherwise),
+/// 5. `PATH` lookup via [`program_path`].
+pub fn find_kerfd(explicit: Option<&Path>) -> Option<PathBuf> {
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3);
+    let current_exe = std::env::current_exe().ok();
+    find_kerfd_with(
+        explicit,
+        |name| std::env::var_os(name),
+        current_exe.as_deref(),
+        checkout,
+        |path| path.is_file(),
+    )
+}
+
+/// [`find_kerfd`], falling back to the bare executable name (`kerfd` / `kerfd.exe`) for
+/// `std::process::Command` to resolve if none of the known locations exist yet.
+pub fn find_kerfd_or_default(explicit: Option<&Path>) -> PathBuf {
+    find_kerfd(explicit).unwrap_or_else(|| PathBuf::from(binary_name("kerfd")))
+}
+
+fn find_kerfd_with(
+    explicit: Option<&Path>,
+    var: impl Fn(&str) -> Option<OsString>,
+    current_exe: Option<&Path>,
+    checkout: Option<&Path>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit.filter(|path| !path.as_os_str().is_empty()) {
+        return Some(path.to_path_buf());
+    }
+    for name in ["KERFD_BIN", "KERF_RUNTIME_BIN"] {
+        if let Some(value) = var(name).filter(|value| !value.is_empty()) {
+            return Some(PathBuf::from(value));
+        }
+    }
+
+    let bin = binary_name("kerfd");
+    if let Some(sibling) = current_exe
+        .and_then(Path::parent)
+        .map(|parent| parent.join(&bin))
+        && exists(&sibling)
+    {
+        return Some(sibling);
+    }
+
+    let from_checkout = current_exe
+        .zip(checkout)
+        .is_some_and(|(exe, root)| exe.starts_with(root));
+    let built = |root: &Path| {
+        [
+            root.join("target").join("debug").join(&bin),
+            root.join("target").join("release").join(&bin),
+        ]
+    };
+    let on_path = || {
+        let paths = var("PATH")?;
+        std::env::split_paths(&paths)
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .map(|folder| folder.join(&bin))
+            .find(|path| exists(path))
+            .map(|path| std::path::absolute(&path).unwrap_or(path))
+    };
+
+    if from_checkout {
+        if let Some(found) = checkout
+            .into_iter()
+            .flat_map(built)
+            .find(|path| exists(path))
+        {
+            return Some(found);
+        }
+        on_path()
+    } else {
+        on_path().or_else(|| {
+            checkout
+                .into_iter()
+                .flat_map(built)
+                .find(|path| exists(path))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,6 +299,95 @@ mod tests {
         );
         assert_eq!(
             cache_dir_on(System::Windows, env(&[("LOCALAPPDATA", "")])),
+            None
+        );
+    }
+
+    #[test]
+    fn find_kerfd_prefers_explicit_then_env_then_sibling_then_checkout_or_path() {
+        let bin = binary_name("kerfd");
+        let root = PathBuf::from("/repo");
+        let debug_bin = root.join("target").join("debug").join(&bin);
+        let path_bin = PathBuf::from("/usr/local/bin").join(&bin);
+        let sibling_bin = PathBuf::from("/opt/kerf/bin").join(&bin);
+        let no_env = |_: &str| None;
+
+        // Explicit path wins even over env vars.
+        assert_eq!(
+            find_kerfd_with(
+                Some(Path::new("/custom/kerfd")),
+                |_| Some(OsString::from("/env/kerfd")),
+                None,
+                Some(&root),
+                |_| false,
+            ),
+            Some(PathBuf::from("/custom/kerfd"))
+        );
+
+        // Empty KERFD_BIN falls through to KERF_RUNTIME_BIN.
+        let env_fallback = |key: &str| match key {
+            "KERFD_BIN" => Some(OsString::new()),
+            "KERF_RUNTIME_BIN" => Some(OsString::from("/runtime/kerfd")),
+            _ => None,
+        };
+        assert_eq!(
+            find_kerfd_with(None, env_fallback, None, Some(&root), |_| false),
+            Some(PathBuf::from("/runtime/kerfd"))
+        );
+
+        // Sibling wins over PATH and checkout.
+        let installed_exe = PathBuf::from("/opt/kerf/bin/kerf");
+        assert_eq!(
+            find_kerfd_with(
+                None,
+                |key| (key == "PATH").then(|| OsString::from("/usr/local/bin")),
+                Some(&installed_exe),
+                Some(&root),
+                |p| p == sibling_bin || p == path_bin || p == debug_bin,
+            ),
+            Some(sibling_bin)
+        );
+
+        // Executable inside checkout prefers target/debug over PATH.
+        let checkout_exe = root.join("target/debug/deps/test_bin");
+        assert_eq!(
+            find_kerfd_with(
+                None,
+                |key| (key == "PATH").then(|| OsString::from("/usr/local/bin")),
+                Some(&checkout_exe),
+                Some(&root),
+                |p| p == path_bin || p == debug_bin,
+            ),
+            Some(debug_bin.clone())
+        );
+
+        // Installed executable without sibling prefers PATH over checkout.
+        assert_eq!(
+            find_kerfd_with(
+                None,
+                |key| (key == "PATH").then(|| OsString::from("/usr/local/bin")),
+                Some(&installed_exe),
+                Some(&root),
+                |p| p == path_bin || p == debug_bin,
+            ),
+            Some(path_bin)
+        );
+
+        // Empty PATH segments never match relative `./kerfd`.
+        assert_eq!(
+            find_kerfd_with(
+                None,
+                |key| (key == "PATH").then(|| OsString::from("")),
+                None,
+                Some(&root),
+                |p| p == Path::new(&bin),
+            ),
+            None
+        );
+
+        // Returns None when nothing exists.
+        assert_eq!(
+            find_kerfd_with(None, no_env, None, Some(&root), |_| false),
             None
         );
     }

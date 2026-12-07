@@ -15,14 +15,14 @@ kerf-compose = { path = "../../engine/kerf-compose" }
 kerf-lang = { path = "../../foundation/kerf-lang" }
 kerf-model = { path = "../../foundation/kerf-model" }
 kerf-paths = { path = "../../foundation/kerf-paths" }
+kerf-protocol = { path = "../../foundation/kerf-protocol" }
 kerf-runtime = { path = "../../surfaces/kerf-runtime" }
 kerf-playback = { path = "../../engine/kerf-playback" }
-kerf-agent = { path = "../../surfaces/kerf-agent" }
-# What an agent behind a chat answers, and the agent CLIs that do.
-kerf-backends = { path = "../../surfaces/kerf-backends" }
+kerf-providers = { path = "../../surfaces/kerf-providers" }
 kerf-cloud = { path = "../../surfaces/kerf-cloud" }
 kerf-collab = { path = "../../edit/kerf-collab" }
-kerf-commands = { path = "../../surfaces/kerf-commands" }
+kerf-qc = { path = "../../surfaces/kerf-qc" }
+kerf-tools = { path = "../../surfaces/kerf-tools" }
 kerf-mcp = { path = "../../surfaces/kerf-mcp", default-features = false }
 kerf-engine = { path = "../../engine/kerf-engine", default-features = false }
 # What reaches the person's models: the providers of their generation.json.
@@ -38,9 +38,6 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 # Why a command was refused, kept as its kind until an `error` says it (error.rs).
 thiserror.workspace = true
-# Asking GitHub for Kerf's releases (updates.rs), trusting the system's
-# certificates, so a network that inspects TLS with its own CA still works.
-ureq = { workspace = true, features = ["json", "platform-verifier"] }
 
 [dev-dependencies]
 hex.workspace = true
