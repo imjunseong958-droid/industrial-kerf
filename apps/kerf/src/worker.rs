@@ -115,7 +115,7 @@ fn answer(line: &str) -> serde_json::Value {
         return failure(
             2,
             &serde_json::json!({
-                "error": { "code": "USAGE", "message": "a worker's request has no `args`" }
+                "error": { "code": crate::USAGE, "message": "a worker's request has no `args`" }
             }),
         );
     };
@@ -130,7 +130,7 @@ fn answer(line: &str) -> serde_json::Value {
             return failure(
                 2,
                 &serde_json::json!({
-                    "error": { "code": "USAGE", "message": unread.to_string() }
+                    "error": { "code": crate::USAGE, "message": unread.to_string() }
                 }),
             )
         }
@@ -138,18 +138,27 @@ fn answer(line: &str) -> serde_json::Value {
         Err(_) => return serde_json::json!({ "unsupported": true }),
     };
     let requested = requested_project(&args, std::env::var_os("KERF_PROJECT_DIR"));
-    let command: Box<dyn FnOnce() -> Result<()> + '_> = match &args.command {
-        Some(Command::Scene { spec }) => Box::new(|| direct::run_scene(spec)),
-        Some(Command::Picture { spec }) => Box::new(|| direct::run_picture(spec)),
-        Some(Command::Index { media, flash_luma }) => {
-            Box::new(|| direct::run_index(media, *flash_luma, requested.as_deref()))
-        }
+    let supported = match &args.command {
+        Some(
+            Command::Scene { .. }
+            | Command::Picture { .. }
+            | Command::Index { .. }
+            | Command::Catalog(_)
+            | Command::Inspect(_),
+        ) => true,
         // A world's `bake` may read its spec from the input, which here is the requests'.
-        Some(Command::World(world)) if !matches!(world.action, WorldAction::Bake { .. }) => {
-            Box::new(|| direct::run_world(world, requested.as_deref()))
+        Some(Command::World(world)) => !matches!(world.action, WorldAction::Bake { .. }),
+        // Direct file-based `edit` (not `--propose` and not stdin `-`) needs neither stdin nor kerfd.
+        Some(Command::Edit(edit)) => !edit.propose && edit.script.as_os_str() != "-",
+        // File-based `check` (not stdin `-`) runs in-process when the project has no custom font dirs.
+        Some(Command::Check { project, .. }) => {
+            project.as_deref() != Some(std::path::Path::new("-"))
         }
-        _ => return serde_json::json!({ "unsupported": true }),
+        _ => false,
     };
+    if !supported {
+        return serde_json::json!({ "unsupported": true });
+    }
     if let Some(cwd) = &cwd
         && let Err(error) = std::env::set_current_dir(cwd)
     {
@@ -158,8 +167,46 @@ fn answer(line: &str) -> serde_json::Value {
             &error_json(&anyhow::anyhow!("entering {}: {error}", cwd.display())),
         );
     }
+    // Check after entering `cwd` so relative paths resolve against the caller's directory:
+    // projects with custom font directories stay isolated in a fresh process so registered
+    // fonts never leak across projects in a long-lived worker.
+    let font_project = match &args.command {
+        Some(Command::Check { project, .. }) => Some(project.as_deref()),
+        Some(Command::Inspect(inspect)) => Some(inspect.project.as_deref()),
+        _ => None,
+    };
+    if let Some(project) = font_project
+        && direct::has_project_fonts(project, requested.as_deref())
+    {
+        return serde_json::json!({ "unsupported": true });
+    }
     SAID.with(|said| *said.borrow_mut() = Some(String::new()));
-    let ran = command();
+    let ran = match &args.command {
+        Some(Command::Scene { spec }) => direct::run_scene(spec),
+        Some(Command::Picture { spec }) => direct::run_picture(spec),
+        Some(Command::Index { media, flash_luma }) => {
+            direct::run_index(media, *flash_luma, requested.as_deref())
+        }
+        Some(Command::World(world)) => direct::run_world(world, requested.as_deref()),
+        Some(Command::Catalog(catalog)) => direct::run_catalog(catalog),
+        Some(Command::Inspect(inspect)) => direct::run_inspect(inspect, requested.as_deref()),
+        Some(Command::Edit(edit)) => {
+            direct::run_edit(edit, requested.as_deref(), args.kerfd.as_deref())
+        }
+        Some(Command::Check {
+            project,
+            fix,
+            view,
+            view_fps,
+        }) => direct::run_check(
+            project.as_deref(),
+            requested.as_deref(),
+            *fix,
+            *view,
+            *view_fps,
+        ),
+        _ => unreachable!("checked supported above"),
+    };
     let said = SAID
         .with(|said| said.borrow_mut().take())
         .unwrap_or_default();

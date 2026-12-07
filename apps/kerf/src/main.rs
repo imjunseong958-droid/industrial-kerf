@@ -515,7 +515,7 @@ fn run() -> Result<()> {
             if unread.use_stderr() && asks_for_json_errors(&words) {
                 eprintln!(
                     "{}",
-                    serde_json::json!({ "error": { "code": "USAGE", "message": unread.to_string() } })
+                    serde_json::json!({ "error": { "code": USAGE, "message": unread.to_string() } })
                 );
                 std::process::exit(2);
             }
@@ -673,7 +673,7 @@ fn run() -> Result<()> {
             action: CacheAction::Clean,
         }) => return direct::run_cache_clean(),
         Some(Command::Contract) => {
-            println!("{}", contract());
+            crate::say!("{}", contract());
             return Ok(());
         }
         Some(Command::Worker) => return worker::run(),
@@ -965,6 +965,8 @@ enum ErrorFormat {
 
 /// The code of a failure that is no refusal of kerfd's.
 const FAILED: &str = "FAILED";
+/// The code of an invalid CLI argument or spec input.
+pub(crate) const USAGE: &str = "USAGE";
 
 /// A failure as `--errors json` writes it. `code` is kerfd's own where the failure is a
 /// refusal of kerfd's or of reaching it (`IPC_CONNECT_ERROR`, `REVISION_CONFLICT`, ...),
