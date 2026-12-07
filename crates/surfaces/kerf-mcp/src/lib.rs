@@ -199,7 +199,7 @@ impl Serialize for McpCode {
 struct McpError {
     code: McpCode,
     message: String,
-    details: Option<Value>,
+    details: Option<Box<Value>>,
     /// What a refused script named that is not there, as the language and the model said it
     /// ([`kerf_model::Missing`]): for the harness to act on, and not sent.
     missing: Vec<kerf_model::Missing>,
@@ -216,7 +216,7 @@ impl McpError {
     }
 
     fn with_details(mut self, details: Value) -> Self {
-        self.details = Some(details);
+        self.details = Some(Box::new(details));
         self
     }
 
@@ -224,7 +224,7 @@ impl McpError {
         McpErrorShape {
             code: self.code,
             message: self.message.clone(),
-            details: self.details.clone(),
+            details: self.details.as_deref().cloned(),
         }
     }
 }

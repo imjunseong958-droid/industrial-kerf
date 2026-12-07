@@ -61,7 +61,7 @@ mkdir -p "$stage/bin" "$stage/lib"
 
 # Optimized: the editor's live preview and its exports draw frames in kerf-bridge, which it
 # links. The FFmpeg in FFMPEG_DIR is the one they all link (ffmpeg-sys-next reads it).
-cargo build --release --manifest-path apps/kerf-editor/Cargo.toml
+cargo build --release -p kerf-editor --bin kerf-editor
 cargo build --release -p kerf-runtime --bin kerfd
 cargo build --release -p kerf-cli --bin kerf
 cargo build --release -p kerf-mcp --bin kerf-mcp

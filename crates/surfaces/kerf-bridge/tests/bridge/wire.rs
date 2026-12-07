@@ -45,13 +45,33 @@ use std::collections::BTreeSet;
 /// as the bridge answered a session that asked for one.
 const SAMPLES: &str = include_str!("wire_samples.jsonl");
 
+fn canonical_json(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(canonical_json).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let sorted: std::collections::BTreeMap<String, serde_json::Value> = map
+                .into_iter()
+                .map(|(k, v)| (k, canonical_json(v)))
+                .collect();
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other,
+    }
+}
+
 #[test]
 fn what_the_editor_was_sent_reads_as_events_that_write_the_same_text() {
     for line in SAMPLES.lines() {
         let event: Event =
             serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {line}"));
         assert_ne!(event, Event::Unknown, "{line}");
-        let written = serde_json::to_value(&event).unwrap();
+        let written = canonical_json(serde_json::to_value(&event).unwrap());
         assert_eq!(serde_json::to_string(&written).unwrap(), line);
     }
 }
@@ -1343,7 +1363,9 @@ fn each_command_of_the_wire_as_filed_reads_as_its_kind_and_writes_the_same_text(
         let command: Command =
             serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {line}"));
         assert_eq!(command.kind(), kind, "{line}");
-        let written = serde_json::to_string(&serde_json::to_value(&command).unwrap()).unwrap();
+        let written =
+            serde_json::to_string(&canonical_json(serde_json::to_value(&command).unwrap()))
+                .unwrap();
         if written != line {
             differ.push(format!("filed:   {line}\nwritten: {written}"));
         }
@@ -1384,7 +1406,8 @@ fn each_event_of_the_wire_as_filed_reads_as_its_kind_and_writes_the_same_text() 
         let event: Event =
             serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {line}"));
         assert_ne!(event, Event::Unknown, "{line}");
-        let written = serde_json::to_string(&serde_json::to_value(&event).unwrap()).unwrap();
+        let written =
+            serde_json::to_string(&canonical_json(serde_json::to_value(&event).unwrap())).unwrap();
         if written != line {
             differ.push(format!("filed:   {line}\nwritten: {written}"));
         }
@@ -1903,7 +1926,13 @@ fn each_value_a_command_of_the_wire_holds_is_filed() {
         ],
         Said::Shape,
         as_read,
-        edit_param_name,
+        |param: &EditParam| {
+            if param.keys().is_some() {
+                "keyed"
+            } else {
+                edit_param_name(param)
+            }
+        },
         EDIT_PARAMS,
     );
     every_value_is_filed(

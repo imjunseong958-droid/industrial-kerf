@@ -443,6 +443,40 @@ pub enum EditOp {
     },
 }
 
+impl EditOp {
+    /// Canonicalize all embedded `serde_json::Value` / [`EditParam`] maps in place so
+    /// `serde_json::to_string` produces identical bytes whether `serde_json/preserve_order`
+    /// is enabled or not, without altering Rust struct field declaration order.
+    pub fn canonicalize_json(&mut self) {
+        let canonicalize_map = |map: &mut BTreeMap<String, EditParam>| {
+            for param in map.values_mut() {
+                param.canonicalize_json();
+            }
+        };
+        match self {
+            Self::Set { props, .. } => canonicalize_map(props),
+            Self::FxAdd { params, .. }
+            | Self::FxSet { params, .. }
+            | Self::TransitionAdd { params, .. }
+            | Self::TransitionSet { params, .. }
+            | Self::BusSet { params, .. }
+            | Self::BusFxAdd { params, .. }
+            | Self::BusFxSet { params, .. }
+            | Self::MaskAdd { params, .. }
+            | Self::MaskSet { params, .. } => canonicalize_map(params),
+            Self::Insert {
+                generator: Some(generator),
+                ..
+            }
+            | Self::Overwrite {
+                generator: Some(generator),
+                ..
+            } => canonicalize_map(&mut generator.params),
+            _ => {}
+        }
+    }
+}
+
 /// One keyframe of a speed ramp in [`EditOp::Speed`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpeedKeySpec {
@@ -537,6 +571,20 @@ impl EditParam {
             Self::Default => None,
             Self::Keyed(keys) => Some(Cow::Borrowed(keys)),
             Self::Value(value) => read_keys(value).map(Cow::Owned),
+        }
+    }
+
+    /// Canonicalize any embedded JSON objects in place so serialized bytes do not depend on
+    /// `serde_json/preserve_order`.
+    pub fn canonicalize_json(&mut self) {
+        match self {
+            Self::Default => {}
+            Self::Keyed(_) => {
+                let mut json = self.to_json();
+                crate::canonicalize_json(&mut json);
+                *self = Self::Value(json);
+            }
+            Self::Value(value) => crate::canonicalize_json(value),
         }
     }
 }

@@ -10,10 +10,10 @@
 //! `surfaces` is the one folder whose crates keep an order among themselves
 //! as well ([`SURFACES`]): it holds kerfd, and the programs built on kerfd.
 //!
-//! The editor, a workspace of its own outside `crates`, is held to one door
-//! ([`EDITOR_MAY_NAME`]): the bridge. What it shows and what it asks for pass
-//! through `kerf-bridge`'s commands and events, so the window could be written
-//! again, in this language or another, against those alone.
+//! The editor (`apps/kerf-editor` and its crates under `apps/kerf-editor/crates`), a member
+//! of the unified workspace outside `crates/`, is held to one door ([`EDITOR_MAY_NAME`]):
+//! the bridge. What it shows and what it asks for pass through `kerf-bridge`'s commands and
+//! events, so the window could be written again, in this language or another, against those alone.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -170,14 +170,18 @@ pub fn workspace(crates: &Path) -> std::io::Result<BTreeMap<String, (String, Str
 /// clip or a folder is, not what is done with them.
 pub const EDITOR_MAY_NAME: [&str; 2] = ["kerf-bridge", "kerf-generate"];
 
-/// Every crate under `crates` the editor's workspace names that it may not
-/// ([`EDITOR_MAY_NAME`]), in words. `manifest` is `apps/kerf-editor/Cargo.toml`, whose
-/// `[workspace.dependencies]` is where the editor's crates take Kerf's from.
-pub fn editor_violations(manifest: &str) -> Result<Vec<String>, toml::de::Error> {
+/// Every crate under `crates` an editor manifest names that it may not ([`EDITOR_MAY_NAME`]),
+/// in words. `from` is the manifest's directory relative to the repository root (e.g.
+/// `&["apps", "kerf-editor"]` or `&["apps", "kerf-editor", "crates", "editor_ui"]`).
+pub fn editor_violations_at(manifest: &str, from: &[&str]) -> Result<Vec<String>, toml::de::Error> {
     let manifest: Table = manifest.parse()?;
-    // Every table a manifest names crates in: the workspace's, the package's own of each
-    // kind, and those kinds again under each `[target.<which>]`.
-    let kinds = ["dependencies", "dev-dependencies", "build-dependencies"];
+    let kinds = [
+        "dependencies",
+        "dev-dependencies",
+        "build-dependencies",
+        "dev_dependencies",
+        "build_dependencies",
+    ];
     let own = |table: &Table| -> Vec<Table> {
         kinds
             .iter()
@@ -198,20 +202,33 @@ pub fn editor_violations(manifest: &str) -> Result<Vec<String>, toml::de::Error>
         let Some(path) = dependency.get("path").and_then(Value::as_str) else {
             continue;
         };
-        // From `apps/kerf-editor`: only a path into `crates/<folder>/<name>` is Kerf's.
-        // A folder gone into and come out of again (`crates/../crates`) is no part of it.
-        let mut parts: Vec<&str> = Vec::new();
-        for part in path
-            .split(['/', '\\'])
-            .filter(|part| !matches!(*part, "" | "."))
-        {
-            if part == ".." && parts.last().is_some_and(|last| *last != "..") {
-                parts.pop();
-            } else {
-                parts.push(part);
+        if Path::new(path).has_root() {
+            found.push(format!(
+                "the editor may not use an absolute path dependency ({path})"
+            ));
+            continue;
+        }
+        let mut at: Vec<&str> = from.to_vec();
+        let mut escaped = false;
+        for part in path.split(['/', '\\']) {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    if at.pop().is_none() {
+                        escaped = true;
+                        break;
+                    }
+                }
+                part => at.push(part),
             }
         }
-        let ["..", "..", "crates", folder, name] = parts.as_slice() else {
+        if escaped {
+            found.push(format!(
+                "the editor path dependency ({path}) leaves the repository"
+            ));
+            continue;
+        }
+        let ["crates", folder, name] = at.as_slice() else {
             continue;
         };
         if *folder != "foundation" && !EDITOR_MAY_NAME.contains(name) {
@@ -221,6 +238,11 @@ pub fn editor_violations(manifest: &str) -> Result<Vec<String>, toml::de::Error>
         }
     }
     Ok(found)
+}
+
+/// [`editor_violations_at`] for `apps/kerf-editor/Cargo.toml`.
+pub fn editor_violations(manifest: &str) -> Result<Vec<String>, toml::de::Error> {
+    editor_violations_at(manifest, &["apps", "kerf-editor"])
 }
 
 /// Every break of the rule, in words.
@@ -489,22 +511,13 @@ mod tests {
             "the editor's manifest no longer names the bridge where this test looks"
         );
         let mut found = editor_violations(&manifest).expect("the editor's manifest reads");
-        // Its own crates take Kerf's from that manifest, where the rule reads them: one that
-        // named a path of its own would be past it.
         let members = workspace(&root.join("apps/kerf-editor")).expect("the editor's crates read");
         assert!(members.len() > 5, "found {} editor crates", members.len());
-        for (name, (_, member)) in &members {
-            for path in path_dependencies(member).expect("an editor crate's manifest reads") {
-                if path
-                    .split(['/', '\\'])
-                    .any(|part| part == "surfaces" || part == "engine")
-                    || path.contains("../../../..")
-                {
-                    found.push(format!(
-                        "{name} names {path} itself; the editor's manifest gives Kerf's crates"
-                    ));
-                }
-            }
+        for (name, (folder, member)) in &members {
+            found.extend(
+                editor_violations_at(member, &["apps", "kerf-editor", folder, name])
+                    .expect("an editor crate's manifest reads"),
+            );
         }
         assert!(found.is_empty(), "{}", found.join("\n"));
 
@@ -534,6 +547,31 @@ mod tests {
                 "the editor may not depend on kerf-engine (engine): it reaches the engine through kerf-bridge",
                 "the editor may not depend on kerf-mcp (surfaces): it reaches the engine through kerf-bridge",
                 "the editor may not depend on kerf-track (vfx): it reaches the engine through kerf-bridge",
+            ]
+        );
+
+        let subcrate_reaching_past = r#"
+            [dependencies]
+            kerf-bridge = { path = "../../../../crates/surfaces/kerf-bridge" }
+            kerf-engine = { path = "../../../../crates/engine/kerf-engine" }
+            abs = { path = "/opt/kerf-engine" }
+            out = { path = "../../../../../outside" }
+            [dev_dependencies]
+            kerf-mcp = { path = "../../../../crates/surfaces/kerf-mcp" }
+        "#;
+        let mut sub_found = editor_violations_at(
+            subcrate_reaching_past,
+            &["apps", "kerf-editor", "crates", "editor_ui"],
+        )
+        .expect("subcrate manifest reads");
+        sub_found.sort();
+        assert_eq!(
+            sub_found,
+            [
+                "the editor may not depend on kerf-engine (engine): it reaches the engine through kerf-bridge",
+                "the editor may not depend on kerf-mcp (surfaces): it reaches the engine through kerf-bridge",
+                "the editor may not use an absolute path dependency (/opt/kerf-engine)",
+                "the editor path dependency (../../../../../outside) leaves the repository",
             ]
         );
     }

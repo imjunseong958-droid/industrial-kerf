@@ -13,7 +13,7 @@ path = "src/editor_ui.rs"
 test = false
 
 [dependencies]
-editor_state.workspace = true
+editor_state = { path = "../editor_state" }
 gpui.workspace = true
 log.workspace = true
 unicode-segmentation.workspace = true

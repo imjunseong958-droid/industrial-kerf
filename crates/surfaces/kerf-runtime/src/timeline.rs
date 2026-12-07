@@ -14,9 +14,12 @@ use kerf_model::{
 use serde_json::{json, Value as Json};
 use std::collections::BTreeMap;
 
-/// The view as the JSON a snapshot carries.
+/// The view as the JSON a snapshot carries, with keys in canonical sorted order so
+/// `StateSnapshot::timeline` serializes identically regardless of `serde_json/preserve_order`.
 pub(crate) fn to_json(view: &TimelineView) -> Json {
-    serde_json::to_value(view).unwrap_or_default()
+    let mut value = serde_json::to_value(view).unwrap_or_default();
+    kerf_protocol::canonicalize_json(&mut value);
+    value
 }
 
 /// [`timeline_view_for_with_catalog`] with each source's takes and the cast and styles it shows.

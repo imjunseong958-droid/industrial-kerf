@@ -438,9 +438,39 @@ pub(crate) fn preserve_previous_state(directory: &Path) -> Result<(), RuntimeErr
     Ok(())
 }
 
+fn canonicalize_snapshot(snapshot: &mut Option<Arc<StateSnapshot>>) {
+    if let Some(arc) = snapshot {
+        kerf_protocol::canonicalize_json(&mut Arc::make_mut(arc).timeline);
+    }
+}
+
+fn canonicalize_proposal(proposal: &mut ProposalRecord) {
+    if let Some(receipt) = &mut proposal.receipt {
+        kerf_protocol::canonicalize_json(&mut Arc::make_mut(&mut receipt.snapshot).timeline);
+    }
+}
+
+fn canonicalize_journal_record(record: &mut JournalRecord) {
+    if let Some(op) = &mut record.operation {
+        canonicalize_snapshot(&mut op.record.snapshot);
+    }
+    if let Some(import) = &mut record.import {
+        canonicalize_snapshot(&mut import.record.snapshot);
+    }
+    if let Some(proposal) = &mut record.proposal {
+        canonicalize_proposal(proposal);
+    }
+    if let Some(proposals) = &mut record.proposals {
+        for proposal in proposals {
+            canonicalize_proposal(proposal);
+        }
+    }
+}
+
 pub(crate) fn seal_journal_record(
     mut record: JournalRecord,
 ) -> Result<JournalRecord, RuntimeError> {
+    canonicalize_journal_record(&mut record);
     record.checksum.clear();
     let bytes = serde_json::to_vec(&record)
         .map_err(|error| RuntimeError::new(ErrorCode::SerializeError, error.to_string()))?;
@@ -459,6 +489,7 @@ fn verify_journal_record(record: &JournalRecord) -> Result<(), RuntimeError> {
         ));
     }
     let mut unsigned = record.clone();
+    canonicalize_journal_record(&mut unsigned);
     let checksum = unsigned.checksum.clone();
     unsigned.checksum.clear();
     let bytes = serde_json::to_vec(&unsigned)

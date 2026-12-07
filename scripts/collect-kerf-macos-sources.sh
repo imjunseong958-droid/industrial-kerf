@@ -22,11 +22,9 @@ stage="$out/$name"
 rm -rf "$out"
 mkdir -p "$stage/homebrew"
 
-# Kerf, and the crates its two Cargo.lock files name: the repository's, and the editor's,
-# which is a workspace of its own (apps/kerf-editor) that cargo vendors only when told of it.
-# Without it the archive had none of the 400 crates only the editor takes, GPUI among them.
+# Kerf, and every crate its unified Cargo.lock names (the runtime, CLI, and GPUI editor).
 git -C "$root" archive --format=tar --prefix=kerf/ HEAD | tar -x -C "$stage"
-(cd "$stage/kerf" && cargo vendor --locked --versioned-dirs --sync apps/kerf-editor/Cargo.toml vendor > cargo-vendor-config.toml)
+(cd "$stage/kerf" && cargo vendor --locked --versioned-dirs vendor > cargo-vendor-config.toml)
 
 # FFmpeg itself (built as LGPLv3 shared by kerf/scripts/build-ffmpeg-macos-lgpl.sh).
 curl -fsSL --retry 8 --retry-all-errors --retry-delay 15 -o "$stage/ffmpeg-$commit_ffmpeg.tar.gz" \

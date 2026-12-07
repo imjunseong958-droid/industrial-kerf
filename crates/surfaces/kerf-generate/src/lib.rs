@@ -74,7 +74,7 @@ impl Generator {
                 ProviderSettings::Command { run, takes } => models.push(CatalogModel {
                     provider: provider.to_owned(),
                     name: provider.to_owned(),
-                    spec: takes.clone(),
+                    spec: takes.as_deref().cloned(),
                     by: command::shown(run),
                 }),
                 ProviderSettings::Endpoint { url } => {
@@ -205,7 +205,7 @@ impl Generator {
                 command::generate(
                     &generation.request.model,
                     run,
-                    takes.as_ref(),
+                    takes.as_deref(),
                     generation,
                     on_line,
                 )?;
@@ -254,7 +254,7 @@ impl kerf_generate_api::Generator for Generator {
             ProviderSettings::Command { run, takes } => command::generate(
                 &generation.request.model,
                 run,
-                takes.as_ref(),
+                takes.as_deref(),
                 generation,
                 on_line,
             ),

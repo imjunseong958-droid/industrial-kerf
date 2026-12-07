@@ -12,21 +12,16 @@ or Wayland.
 From the repository root, with kerfd beside it:
 
 ```sh
-cargo build --manifest-path apps/kerf-editor/Cargo.toml
+cargo build -p kerf-editor --bin kerf-editor
 cargo build -p kerf-runtime --bin kerfd
 ```
 
-The editor is a Cargo workspace of its own, not a member of the repository's: GPUI turns
-on serde_json's `preserve_order`, and in one workspace that feature would reach every
-program built beside the editor, kerfd among them, whose journal is checksummed over JSON
-it writes again. So it is built, tested and linted with `--manifest-path apps/kerf-editor/Cargo.toml`
-(`cargo test --manifest-path apps/kerf-editor/Cargo.toml --workspace`, `cargo clippy --manifest-path apps/kerf-editor/Cargo.toml --workspace --all-targets`), into the
-repository's `target` (`.cargo/config.toml`), and its version is the repository's
-(`tests/editor/version.rs`). Its parts are crates of that workspace, so that a change
-rebuilds its own crate and those above it rather than the whole editor, and the program is
-the package at its root: without `--workspace` a test or a lint covers that package alone.
-`tests/editor/layers.rs` keeps the crates, and the modules in them, to their layers. It
-links FFmpeg through the bridge, found as kerfd finds it (`FFMPEG_DIR`, or `pkg-config`).
+The editor and its crates under `crates/` are members of the repository's unified Cargo
+workspace, so `cargo fmt --all`, `cargo clippy --workspace --all-targets`, and
+`cargo test --workspace` cover them alongside the engine and runtime. Its parts are split
+into crates so a change rebuilds its own crate and those above it rather than the whole
+editor; `tests/editor/layers.rs` keeps the crates and modules to their layers. It links
+FFmpeg through the bridge, found as kerfd finds it (`FFMPEG_DIR`, or `pkg-config`).
 Build it with `--release` to judge playback: the live preview draws its frames in the
 bridge.
 
@@ -126,7 +121,7 @@ takes a window by its id.
 ## Packaging
 
 `packaging/` holds what the packages carry beside the programs; the scripts in
-`scripts/` build the editor with `cargo build --release --manifest-path apps/kerf-editor/Cargo.toml` and put it with
+`scripts/` build the editor with `cargo build --release -p kerf-editor --bin kerf-editor` and put it with
 `kerfd`, `kerf`, `kerf-mcp`, `ffmpeg` and `ffprobe`:
 
 - **Windows** (`scripts/package-kerf-windows.ps1`): a zip with `kerf-editor.exe`, the

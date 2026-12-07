@@ -13,12 +13,12 @@ path = "src/editor_stage.rs"
 test = false
 
 [dependencies]
-editor_state.workspace = true
-editor_ui.workspace = true
-editor_session.workspace = true
-kerf-bridge.workspace = true
-kerf-geom.workspace = true
-kerf-model.workspace = true
+editor_state = { path = "../editor_state" }
+editor_ui = { path = "../editor_ui" }
+editor_session = { path = "../editor_session" }
+kerf-bridge = { path = "../../../../crates/surfaces/kerf-bridge" }
+kerf-geom = { path = "../../../../crates/foundation/kerf-geom" }
+kerf-model = { path = "../../../../crates/foundation/kerf-model" }
 gpui.workspace = true
 log.workspace = true
 serde_json.workspace = true

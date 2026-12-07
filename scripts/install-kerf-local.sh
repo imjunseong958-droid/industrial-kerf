@@ -27,7 +27,7 @@ build_cli() {
 }
 
 build_editor() {
-    cargo build --release --manifest-path apps/kerf-editor/Cargo.toml
+    cargo build --release -p kerf-editor --bin kerf-editor
 }
 
 # Copy a file over whatever is at the destination, including an older

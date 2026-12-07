@@ -192,7 +192,9 @@ What the person is asked, and what an agent does next, is said in the conversati
         let annotations = serde_json::to_string(&tool.annotations)?;
         let _ = writeln!(output, "- Annotations: `{annotations}`\n");
         output.push_str("```json\n");
-        output.push_str(&serde_json::to_string_pretty(&tool.input_schema)?);
+        output.push_str(&serde_json::to_string_pretty(
+            &kerf_protocol::canonical_json(&tool.input_schema),
+        )?);
         output.push_str("\n```\n\n");
     }
     Ok(output)
@@ -204,7 +206,8 @@ fn tools_json(metadata: &Value, tools: &[ToolDefinition]) -> Result<String, Docs
         .cloned()
         .ok_or_else(|| DocsError::InvalidProject("generated metadata is not an object".into()))?;
     document.insert("tools".into(), serde_json::to_value(tools)?);
-    let mut output = serde_json::to_string_pretty(&Value::Object(document))?;
+    let canonical = kerf_protocol::canonical_json(&Value::Object(document));
+    let mut output = serde_json::to_string_pretty(&canonical)?;
     output.push('\n');
     Ok(output)
 }

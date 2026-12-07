@@ -62,10 +62,8 @@
 
 ## Editor
 
-`apps/kerf-editor` is a Cargo workspace of its own (its manifest says why), so the
-root's workspace-wide `cargo` commands leave it out: check, test and lint it with
-`--manifest-path apps/kerf-editor/Cargo.toml --workspace`. Its root is a package as well,
-so without `--workspace` they cover only that package, not the editor's crates.
+`apps/kerf-editor` and `apps/kerf-editor/crates/*` are members of the root Cargo workspace,
+so workspace-wide `cargo` commands cover them too (`-p kerf-editor` builds the desktop app).
 To launch, drive, or screenshot the editor in a real window, follow
 `.agents/skills/run-kerf-editor/SKILL.md`.
 

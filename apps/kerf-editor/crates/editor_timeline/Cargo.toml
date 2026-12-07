@@ -10,12 +10,12 @@ description = "The editor's timeline"
 path = "src/editor_timeline.rs"
 
 [dependencies]
-editor_state.workspace = true
-editor_ui.workspace = true
-editor_session.workspace = true
-editor_making.workspace = true
-editor_stage.workspace = true
-kerf-bridge.workspace = true
+editor_state = { path = "../editor_state" }
+editor_ui = { path = "../editor_ui" }
+editor_session = { path = "../editor_session" }
+editor_making = { path = "../editor_making" }
+editor_stage = { path = "../editor_stage" }
+kerf-bridge = { path = "../../../../crates/surfaces/kerf-bridge" }
 gpui.workspace = true
 log.workspace = true
 serde_json.workspace = true

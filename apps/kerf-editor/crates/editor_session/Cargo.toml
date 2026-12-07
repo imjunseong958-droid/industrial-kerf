@@ -13,11 +13,11 @@ path = "src/editor_session.rs"
 test = false
 
 [dependencies]
-editor_state.workspace = true
-editor_ui.workspace = true
-kerf-bridge.workspace = true
-kerf-generate.workspace = true
-kerf-sidecar.workspace = true
+editor_state = { path = "../editor_state" }
+editor_ui = { path = "../editor_ui" }
+kerf-bridge = { path = "../../../../crates/surfaces/kerf-bridge" }
+kerf-generate = { path = "../../../../crates/surfaces/kerf-generate" }
+kerf-sidecar = { path = "../../../../crates/foundation/kerf-sidecar" }
 gpui.workspace = true
 image.workspace = true
 log.workspace = true
