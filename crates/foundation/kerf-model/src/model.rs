@@ -935,10 +935,10 @@ impl MaskShape {
         let before = keys.iter().rev().find(|key| key.at <= at);
         let after = keys.iter().find(|key| key.at > at);
         let interp = before.map_or(Interp::Linear, |key| key.interp);
-        let cut = match (before, after, interp.as_curve()) {
-            (Some(left), Some(right), Some(curve)) if left.at < at => {
+        let cut = match (before, after) {
+            (Some(left), Some(right)) if left.at < at => {
                 let span = (right.at - left.at).flicks() as f64;
-                curve.split((at - left.at).flicks() as f64 / span)
+                Some(interp.split((at - left.at).flicks() as f64 / span))
             }
             _ => None,
         };
@@ -949,11 +949,11 @@ impl MaskShape {
         };
         let mut left: Vec<_> = keys.iter().filter(|key| key.at < at).cloned().collect();
         if let (Some((head, _)), Some(last)) = (cut, left.last_mut()) {
-            last.interp = Interp::Bezier(head);
+            last.interp = head;
         }
         left.push(boundary(at, interp));
-        let interp = cut.map_or(interp, |(_, tail)| Interp::Bezier(tail));
-        let mut right = vec![boundary(Time::ZERO, interp)];
+        let tail_interp = cut.map_or(interp, |(_, tail)| tail);
+        let mut right = vec![boundary(Time::ZERO, tail_interp)];
         right.extend(keys.iter().filter(|key| key.at > at).map(|key| OutlineKey {
             at: key.at - at,
             ..key.clone()
@@ -1587,5 +1587,32 @@ mod tests {
             tail.masks[0].params["feather"].value_at(frames(24)),
             Value::Number(18.0)
         );
+    }
+
+    #[test]
+    fn split_preserves_curved_mask_shape_across_repeated_cuts() {
+        let shape = MaskShape::Moving(vec![
+            OutlineKey {
+                at: frames(0),
+                shape: MaskShape::Rect([0.0, 0.0, 0.2, 0.2]),
+                interp: Interp::parse("0.3,1.3,0.7,0.9").unwrap(),
+            },
+            OutlineKey {
+                at: frames(56),
+                shape: MaskShape::Rect([0.5, 0.5, 1.0, 1.0]),
+                interp: Interp::Linear,
+            },
+        ]);
+        let (_, mid) = shape.split(frames(35));
+        let (_, tail) = mid.split(frames(16));
+        let MaskShape::Rect(was) = shape.at(frames(55)).into_owned() else {
+            unreachable!()
+        };
+        let MaskShape::Rect(is) = tail.at(frames(4)).into_owned() else {
+            unreachable!()
+        };
+        for (a, b) in was.into_iter().zip(is) {
+            assert!((a - b).abs() < 1e-3, "rect mismatch: {was:?} vs {is:?}");
+        }
     }
 }
