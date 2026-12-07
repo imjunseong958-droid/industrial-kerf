@@ -23,6 +23,7 @@ mod kernel;
 pub mod logging;
 #[cfg(windows)]
 mod named_pipe;
+pub mod projection;
 mod render;
 mod runtime;
 mod store;
@@ -47,6 +48,10 @@ pub use kerf_protocol::{
 pub use kernel::{
     resolve_media_paths, resolve_media_paths_with_catalog, use_proxies, CachedFacts,
     RATE_NEEDS_EMPTY,
+};
+pub use projection::{
+    describe_param, document_view, extract_suggested_scripts, format_value, fx_json, param_json,
+    pose_keys, pose_names, script_sets, CATALOG_MACROS,
 };
 pub use render::{render_cancel_path, run_render_job};
 pub use timeline::{

@@ -3379,6 +3379,95 @@ fn kerf_worker_answers_commands_as_they_answer_by_themselves() {
     assert!(worker.wait().unwrap().success());
 }
 
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test starts the worker it speaks to, and waits for it to end"
+)]
+fn kerf_worker_handles_check_catalog_inspect_edit_and_isolates_project_fonts() {
+    use std::io::{BufRead, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("project.kerf");
+    std::fs::write(
+        &doc,
+        "kerf 1\nproject name=\"WorkerCheck\"\nsequence s1 name=\"Main\" rate=24 size=320x180 audio=48000 start=00:00:00:00\n  track V1 video\n    clip c1 gen=solid@1 at=00:00:00:00 dur=00:00:02:00\n      set color=#112233\n",
+    )
+    .unwrap();
+    let script = dir.path().join("edit.kerf");
+    std::fs::write(&script, "set c1 color=#445566\n").unwrap();
+
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_kerf"))
+        .args(["--errors", "json", "worker"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("kerf runs");
+    let mut to_worker = worker.stdin.take().unwrap();
+    let mut from_worker = std::io::BufReader::new(worker.stdout.take().unwrap());
+    let mut ask = |args: &[&str], cwd: Option<&Path>| -> serde_json::Value {
+        let mut request = serde_json::json!({ "args": args });
+        if let Some(cwd) = cwd {
+            request["cwd"] = cwd.to_str().unwrap().into();
+        }
+        writeln!(to_worker, "{request}").unwrap();
+        to_worker.flush().unwrap();
+        let mut line = String::new();
+        from_worker.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}"))
+    };
+
+    // catalog --kind macro --json matches standalone output.
+    let (alone_cat, _, ok) = kerf_direct(&["catalog", "--kind", "macro", "--json"]);
+    assert!(ok);
+    let worker_cat = ask(&["catalog", "--kind", "macro", "--json"], None);
+    assert_eq!(worker_cat["code"], 0, "{worker_cat}");
+    assert_eq!(worker_cat["stdout"].as_str().unwrap(), alone_cat);
+
+    // check --view matches standalone output.
+    let (alone_check, _, ok) = kerf_direct_in(Some(dir.path()), &["check", "--view"]);
+    assert!(ok);
+    let worker_check = ask(&["check", "--view"], Some(dir.path()));
+    assert_eq!(worker_check["code"], 0, "{worker_check}");
+    assert_eq!(worker_check["stdout"].as_str().unwrap(), alone_check);
+
+    // inspect --at 0f matches standalone output.
+    let (alone_inspect, _, ok) = kerf_direct_in(Some(dir.path()), &["inspect", "--at", "0f"]);
+    assert!(ok);
+    let worker_inspect = ask(&["inspect", "--at", "0f"], Some(dir.path()));
+    assert_eq!(worker_inspect["code"], 0, "{worker_inspect}");
+    assert_eq!(worker_inspect["stdout"].as_str().unwrap(), alone_inspect);
+
+    // direct file-based edit runs in-process; --propose and stdin `-` stay unsupported.
+    let worker_edit = ask(
+        &["edit", "--script", "edit.kerf", "--view"],
+        Some(dir.path()),
+    );
+    assert_eq!(worker_edit["code"], 0, "{worker_edit}");
+    assert!(std::fs::read_to_string(&doc).unwrap().contains("#445566"));
+    for words in [
+        &["edit", "--script", "-"][..],
+        &["edit", "--script", "edit.kerf", "--propose"][..],
+    ] {
+        assert_eq!(
+            ask(words, Some(dir.path())),
+            serde_json::json!({ "unsupported": true })
+        );
+    }
+
+    // Projects with custom font dirs fall back to standalone so fonts never leak across projects.
+    std::fs::create_dir_all(dir.path().join("fonts")).unwrap();
+    for words in [&["check", "--view"][..], &["inspect", "--at", "0f"][..]] {
+        assert_eq!(
+            ask(words, Some(dir.path())),
+            serde_json::json!({ "unsupported": true })
+        );
+    }
+
+    drop(to_worker);
+    assert!(worker.wait().unwrap().success());
+}
+
 /// `kerf world build`: a disc that slides right over a flat background, with no depth
 /// measured, comes out as the background's shell and the disc as a body in front of it that
 /// moves right; the files it names hold the meshes it counts.

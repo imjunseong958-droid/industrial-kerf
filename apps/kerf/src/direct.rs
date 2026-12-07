@@ -15,7 +15,11 @@ use kerf_engine::render::still::{
     MultipassBundleSpec,
 };
 use kerf_engine::CancellationToken;
-use kerf_model::{Catalog, Domain, FxDef, FxKind, ParamDef, ParamType};
+use kerf_model::{Catalog, Domain, FxDef, FxKind, ParamDef};
+use kerf_runtime::{
+    describe_param, document_view, extract_suggested_scripts, fx_json, param_json, script_sets,
+    CATALOG_MACROS,
+};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -540,292 +544,15 @@ pub(crate) fn run_bundle(args: &BundleArgs, requested_dir: Option<&Path>) -> Res
     Ok(())
 }
 
-fn extract_suggested_scripts(diags: &[kerf_model::Diagnostic]) -> Vec<Value> {
-    let mut fixes = Vec::new();
-    for diag in diags {
-        let entity = diag.entity.as_ref().map(kerf_model::Id::as_str);
-        if diag.code == "pattern.occluded" || diag.code == "pattern.overlap" {
-            if let (Some(clip), Some(rest)) = (entity, diag.message.split("try `fill_line=").nth(1))
-                && let Some(val) = rest.split('`').next()
-            {
-                fixes.push(json!({
-                    "code": diag.code,
-                    "entity": clip,
-                    "script": format!("set {clip} fill_line={val}"),
-                }));
-            }
-        } else if diag.code == "transition.handles" {
-            // Collect backticked `slip ...` suggestions directly from the validator message.
-            let mut rest = diag.message.as_str();
-            let mut scripts = Vec::new();
-            while let Some(idx) = rest.find("`slip ") {
-                let after = &rest[idx + 1..];
-                if let Some(end) = after.find('`') {
-                    scripts.push(after[..end].to_owned());
-                    rest = &after[end + 1..];
-                } else {
-                    break;
-                }
-            }
-            if !scripts.is_empty() {
-                fixes.push(json!({
-                    "code": diag.code,
-                    "entity": entity,
-                    "script": scripts.join("\n"),
-                }));
-            }
-        } else if diag.code == "shape.pillarbox"
-            && let (Some(clip), Some((_, rest))) = (entity, diag.message.split_once("set `"))
-            && let Some(cmd) = rest.split('`').next()
-        {
-            let script = if cmd.starts_with(clip) {
-                format!("set {cmd}")
-            } else {
-                format!("set {clip} {cmd}")
-            };
-            fixes.push(json!({
-                "code": diag.code,
-                "entity": clip,
-                "script": script,
-            }));
-        }
-    }
-    fixes
-}
-
-/// The parameters that place a clip, in the order a clip that moves along one path
-/// (`geodesic=true`) looks to them for how it eases from a key, and then those keyed on the
-/// same frames with them.
-fn pose_names(
-    clip: &kerf_protocol::ViewClip,
-) -> (&'static [&'static str], &'static [&'static str]) {
-    if clip.kind == "generator" && clip.fx.as_deref() == Some("camera") {
-        (&["pan", "tilt", "roll", "x", "y", "z"], &["fov"])
-    } else {
-        (&["rotate_x", "rotate_y", "rotation", "x", "y", "z"], &[])
-    }
-}
-
-/// A clip's keyed pose numbers, each with a key on every frame where any of them has one, as
-/// `{parameter: [[frame, value, easing], …]}`: for a program that keeps a pose per frame (a
-/// world) and writes each back as it read it. A key a parameter did not have is where its
-/// curve was at that frame, and the curve is cut there in two that draw it as before
-/// ([`kerf_model::Param::keyed_at`]). A clip on one path eases every number alike, as the
-/// first of `lead` with a key on the frame says, and that is the easing told for all of
-/// them. None for a clip with no keyed pose number.
-///
-/// Frames are the sequence's, or with `fps` those of that rate: a key is then on the frame
-/// nearest it (a half going to the later one), where two keys meet the first's value and
-/// the last's easing stand, and a frame is `frame / fps` seconds. A number that is not
-/// part of the one path (a camera's `fov`) keeps its own easing on it. A clip that is not
-/// a camera with a key before its first frame or past its last has one on that frame too.
-fn pose_keys(
-    clip: &kerf_protocol::ViewClip,
-    rate: kerf_model::Rate,
-    fps: Option<f64>,
-) -> Option<Value> {
-    use kerf_model::{Interp, Keyframe, Param, Time};
-    let (lead, others) = pose_names(clip);
-    let frame_of = |key: &kerf_protocol::ViewKey| match fps {
-        Some(fps) => (key.at * fps + 0.5).floor() as i64,
-        None => key.frame,
+/// Whether the resolved project folder defines custom project-local font directories
+/// (`fonts/` or `.kerf/fonts/`), which `run_check` and `run_inspect` register into the
+/// process-global font table.
+pub(crate) fn has_project_fonts(project: Option<&Path>, requested_dir: Option<&Path>) -> bool {
+    let Ok(path) = resolve_document(project, requested_dir) else {
+        return false;
     };
-    let time_of = |frame: i64| match fps {
-        Some(fps) => Time::from_seconds(frame as f64 / fps),
-        None => Some(rate.time_of(frame)),
-    };
-    let keyed: Vec<(&str, &[kerf_protocol::ViewKey])> = lead
-        .iter()
-        .chain(others)
-        .filter_map(|name| Some((*name, clip.props.get(*name)?.keys())))
-        .filter(|(_, keys)| !keys.is_empty() && keys.iter().all(|key| key.value.is_number()))
-        .collect();
-    if keyed.is_empty() {
-        return None;
-    }
-    let mut frames: std::collections::BTreeSet<i64> = keyed
-        .iter()
-        .flat_map(|(_, keys)| keys.iter().map(frame_of))
-        .collect();
-    // A world keeps an object's keys within its clip: one past either end is told on the
-    // clip's first or last frame too, where its curve is then.
-    if others.is_empty() {
-        let last = match fps {
-            Some(fps) => (clip.duration * fps).round() as i64 - 1,
-            None => clip.duration_frames - 1,
-        };
-        if last >= 0 && frames.iter().any(|frame| *frame > last) {
-            frames.insert(last);
-        }
-        if frames.iter().any(|frame| *frame < 0) {
-            frames.insert(0);
-        }
-    }
-    let one_path = matches!(
-        clip.props.get("geodesic").and_then(|param| param.value()),
-        Some(Value::Bool(true))
-    );
-    // Keys one to a frame, told on every frame of the clip's pose: the value the keys come
-    // to there, and the easing from there once their curves are cut at the frames they had
-    // no key on. The value is the uncut curve's, which a cut only draws to four places.
-    let on_frames = |own: &std::collections::BTreeMap<i64, (f64, Interp)>| {
-        let placed: Vec<Keyframe> = own
-            .iter()
-            .map(|(frame, (value, interp))| {
-                Some(Keyframe {
-                    at: time_of(*frame)?,
-                    value: kerf_model::Value::Number(*value),
-                    interp: *interp,
-                })
-            })
-            .collect::<Option<_>>()?;
-        let times: Vec<Time> = frames
-            .iter()
-            .map(|frame| time_of(*frame))
-            .collect::<Option<_>>()?;
-        let uncut = Param::Animated(placed);
-        let Param::Animated(cut) = uncut.keyed_at(&times) else {
-            return None;
-        };
-        times
-            .iter()
-            .map(|at| {
-                let easing = cut.iter().find(|key| key.at == *at)?.interp;
-                Some((uncut.value_at(*at).as_number()?, easing))
-            })
-            .collect::<Option<Vec<(f64, Interp)>>>()
-    };
-    let keys_by_frame = |keys: &[kerf_protocol::ViewKey]| {
-        let mut own: std::collections::BTreeMap<i64, (f64, Interp)> = Default::default();
-        for key in keys {
-            // Where two keys meet on a frame the first's value and the last's easing stand.
-            own.entry(frame_of(key))
-                .and_modify(|(_, interp)| *interp = key.interp)
-                .or_insert((key.value.as_f64().unwrap_or_default(), key.interp));
-        }
-        own
-    };
-    // A clip on one path eases all of `lead` alike from a key: as the first of them with a
-    // key on that frame says. Those easings are a curve of their own, cut like any other
-    // where only another parameter has a key.
-    let leading = one_path
-        .then(|| {
-            let mut own: std::collections::BTreeMap<i64, (f64, Interp)> = Default::default();
-            for name in lead.iter().rev() {
-                if let Some((_, keys)) = keyed.iter().find(|(keyed, _)| keyed == name) {
-                    for (frame, (_, interp)) in keys_by_frame(keys) {
-                        own.insert(frame, (0.0, interp));
-                    }
-                }
-            }
-            (!own.is_empty()).then(|| on_frames(&own)).flatten()
-        })
-        .flatten();
-    let mut said = serde_json::Map::new();
-    for (name, keys) in &keyed {
-        let told = on_frames(&keys_by_frame(keys))?;
-        let listed: Vec<Value> = frames
-            .iter()
-            .zip(told.iter().enumerate())
-            .map(|(frame, (index, (value, interp)))| {
-                let interp = match &leading {
-                    Some(leading) if lead.contains(name) => leading[index].1,
-                    _ => *interp,
-                };
-                json!([frame, value, interp.name()])
-            })
-            .collect();
-        said.insert((*name).to_owned(), Value::Array(listed));
-    }
-    Some(Value::Object(said))
-}
-
-/// `project` as the engine reads it, for a program that would otherwise read the text
-/// itself: each sequence's timeline view (the one the editor draws from), the media as
-/// written and the retired ids. A clip's keyed parameters are also there as `text` writes
-/// them (`written`), for a program that writes the document back, and its pose numbers
-/// keyed frame by frame (`poseKeys`, [`pose_keys`]): on the sequence's frames, or on those
-/// of `pose_fps` in a sequence of another rate, which then says so (`poseFps`).
-fn document_view(
-    project: &kerf_model::Project,
-    catalog: &kerf_model::Catalog,
-    text: &str,
-    pose_fps: Option<f64>,
-) -> Value {
-    let written = kerf_lang::keyed_as_written(text);
-    let sequences: Vec<Value> = project
-        .sequences
-        .iter()
-        .map(|sequence| {
-            let view = kerf_runtime::timeline_view_for_with_catalog(
-                project,
-                catalog,
-                Some(sequence.id.as_str()),
-            );
-            // A rate a program holds as a number is the sequence's where the document's own
-            // words for that number come to it: `29.97` is 30000/1001.
-            let pose_fps = pose_fps.filter(|fps| {
-                // Up to the fastest rate a sequence may have, where two frames are two times.
-                kerf_model::Rate::from_fps(*fps).is_ok()
-                    && kerf_model::Rate::parse(&fps.to_string()).ok() != Some(sequence.rate)
-            });
-            let pose: std::collections::HashMap<&str, Value> = view
-                .tracks
-                .iter()
-                .flat_map(|track| &track.clips)
-                .filter_map(|clip| {
-                    Some((clip.id.as_str(), pose_keys(clip, sequence.rate, pose_fps)?))
-                })
-                .collect();
-            let mut tracks = json!(view.tracks);
-            for clip in tracks
-                .as_array_mut()
-                .into_iter()
-                .flatten()
-                .filter_map(|track| track.get_mut("clips")?.as_array_mut())
-                .flatten()
-            {
-                let id = clip["id"].as_str().unwrap_or_default().to_owned();
-                if let Some(pose) = pose.get(id.as_str()) {
-                    clip["poseKeys"] = pose.clone();
-                }
-                let as_written: serde_json::Map<String, Value> = written
-                    .iter()
-                    .filter(|w| w.sequence == sequence.id.as_str() && w.clip == id)
-                    .map(|w| (w.param.clone(), json!(w.text)))
-                    .collect();
-                if !as_written.is_empty() {
-                    clip["written"] = Value::Object(as_written);
-                }
-            }
-            let mut said = json!({
-                "id": sequence.id.as_str(),
-                "rate": view.rate,
-                "fps": view.fps,
-                "dropFrame": view.drop_frame,
-                "width": sequence.width,
-                "height": sequence.height,
-                "start": view.start,
-                "duration": view.duration,
-                "tracks": tracks,
-            });
-            if let Some(fps) = pose_fps {
-                said["poseFps"] = json!(fps);
-            }
-            said
-        })
-        .collect();
-    json!({
-        "media": project
-            .media
-            .iter()
-            .map(|media| json!({"id": media.id.as_str(), "path": media.path}))
-            .collect::<Vec<_>>(),
-        "retired": project.retired.iter().map(kerf_model::Id::as_str).collect::<Vec<_>>(),
-        "sequences": sequences,
-        // Each line's words as `[key, said]`, for what the view above leaves unsaid.
-        "lines": kerf_lang::words_as_lexed(text),
-    })
+    let folder = project_folder(&path);
+    folder.join("fonts").is_dir() || folder.join(".kerf").join("fonts").is_dir()
 }
 
 pub(crate) fn run_check(
@@ -1026,7 +753,7 @@ pub(crate) fn run_picture(spec: &Path) -> Result<()> {
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let parsed: kerf_engine::analysis::picture::PictureSpec = serde_json::from_str(&raw)
-        .map_err(|e| crate::coded("USAGE", format!("parsing PictureSpec JSON: {e}")))?;
+        .map_err(|e| crate::coded(crate::USAGE, format!("parsing PictureSpec JSON: {e}")))?;
     let report = kerf_engine::analysis::picture::run_picture_spec(&parsed, &base)
         .map_err(|e| anyhow!("{e}"))?;
     crate::say!("{}", serde_json::to_string(&report)?);
@@ -1042,7 +769,7 @@ pub(crate) fn run_scene(spec: &Path) -> Result<()> {
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let parsed: kerf_engine::analysis::scene_glb::SceneRequest = serde_json::from_str(&raw)
-        .map_err(|e| crate::coded("USAGE", format!("parsing the scene spec's JSON: {e}")))?;
+        .map_err(|e| crate::coded(crate::USAGE, format!("parsing the scene spec's JSON: {e}")))?;
     let said = kerf_engine::analysis::scene_glb::run_scene_request(&parsed, &base)
         .map_err(|e| anyhow!("{e}"))?;
     crate::say!("{said}");
@@ -1066,14 +793,14 @@ pub(crate) fn run_index(
         ));
     }
     if flash_luma.is_some_and(|luma| !(0.0..=255.0).contains(&luma)) {
-        return Err(crate::coded("USAGE", "--flash-luma is from 0 to 255"));
+        return Err(crate::coded(crate::USAGE, "--flash-luma is from 0 to 255"));
     }
     // In the project's cache with a project, else in Kerf's own (`kerf cache clean` empties it).
     let cache = match requested_dir {
         Some(directory) if directory.is_dir() => DerivativeCache::new(directory),
         Some(directory) => {
             return Err(crate::coded(
-                "USAGE",
+                crate::USAGE,
                 format!("--dir {} is no folder", directory.display()),
             ));
         }
@@ -1174,58 +901,6 @@ pub(crate) fn run_inspect(args: &InspectArgs, requested_dir: Option<&Path>) -> R
         );
     }
     Ok(())
-}
-
-/// What a script's operations set of clips, in the order it did: for each `set`, the clip,
-/// the names of what was set, which of those were put back to what they are unsaid
-/// (`cleared`), and the keyed values as that line of `expanded` writes them; for each clip
-/// put on the timeline under an id, that it is there `whole`.
-fn script_sets(applied: &kerf_lang::Applied, expanded: &str) -> Vec<Value> {
-    use kerf_model::{ClipChange, Op};
-    let written = kerf_lang::keyed_as_a_script_writes(expanded);
-    let mut sets = Vec::new();
-    for (op, line) in applied.ops.iter().zip(&applied.lines) {
-        match op {
-            Op::Insert { targets, .. } | Op::Overwrite { targets, .. } => {
-                sets.extend(
-                    targets
-                        .iter()
-                        .filter_map(|(_, clip)| clip.id.as_ref())
-                        .map(|id| json!({"clip": id.as_str(), "whole": true})),
-                );
-            }
-            Op::Set { clip, changes } => {
-                let (mut names, mut cleared) = (Vec::new(), Vec::new());
-                for change in changes {
-                    let (name, unsaid) = match change {
-                        ClipChange::Param(name, value) => (name.as_str(), value.is_none()),
-                        ClipChange::Enabled(_) => ("enabled", false),
-                        ClipChange::Parent(parent) => ("parent", parent.is_none()),
-                        _ => continue,
-                    };
-                    names.push(name);
-                    if unsaid {
-                        cleared.push(name);
-                    }
-                }
-                let as_written: serde_json::Map<String, Value> = written
-                    .iter()
-                    .filter(|(at, of, param, _)| {
-                        at == line && of == clip.as_str() && names.contains(&param.as_str())
-                    })
-                    .map(|(_, _, param, text)| (param.clone(), json!(text)))
-                    .collect();
-                sets.push(json!({
-                    "clip": clip.as_str(),
-                    "params": names,
-                    "cleared": cleared,
-                    "written": as_written,
-                }));
-            }
-            _ => {}
-        }
-    }
-    sets
 }
 
 pub(crate) fn run_edit(
@@ -1467,7 +1142,7 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
                 .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
             let parsed: kerf_engine::analysis::world_build::WorldBuildSpec =
                 serde_json::from_str(&raw).map_err(|e| {
-                    crate::coded("USAGE", format!("parsing WorldBuildSpec JSON: {e}"))
+                    crate::coded(crate::USAGE, format!("parsing WorldBuildSpec JSON: {e}"))
                 })?;
             let report = kerf_engine::analysis::world_build::run_world_build_spec(&parsed, &base)
                 .map_err(|e| anyhow!("{e}"))?;
@@ -1483,7 +1158,7 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
                 .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
             let parsed: kerf_engine::analysis::world_observe::WorldObserveSpec =
                 serde_json::from_str(&raw).map_err(|e| {
-                    crate::coded("USAGE", format!("parsing WorldObserveSpec JSON: {e}"))
+                    crate::coded(crate::USAGE, format!("parsing WorldObserveSpec JSON: {e}"))
                 })?;
             let report =
                 kerf_engine::analysis::world_observe::run_world_observe_spec(&parsed, &base)
@@ -1500,7 +1175,7 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
                 .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
             let parsed: kerf_engine::analysis::world_cage::WorldCageSpec =
                 serde_json::from_str(&raw).map_err(|e| {
-                    crate::coded("USAGE", format!("parsing WorldCageSpec JSON: {e}"))
+                    crate::coded(crate::USAGE, format!("parsing WorldCageSpec JSON: {e}"))
                 })?;
             let report = kerf_engine::analysis::world_cage::run_world_cage_spec(&parsed, &base)
                 .map_err(|e| anyhow!("{e}"))?;
@@ -1518,17 +1193,19 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
                 .split_once('x')
                 .and_then(|(w, h)| Some((w.parse::<usize>().ok()?, h.parse::<usize>().ok()?)))
                 .filter(|(w, h)| *w > 0 && *h > 0)
-                .ok_or_else(|| crate::coded("USAGE", "--size is WIDTHxHEIGHT, in pixels"))?;
+                .ok_or_else(|| crate::coded(crate::USAGE, "--size is WIDTHxHEIGHT, in pixels"))?;
             let pixels = width
                 .checked_mul(height)
                 .filter(|pixels| pixels.checked_mul(4).is_some())
-                .ok_or_else(|| crate::coded("USAGE", "--size is more pixels than a map has"))?;
+                .ok_or_else(|| {
+                    crate::coded(crate::USAGE, "--size is more pixels than a map has")
+                })?;
             let read = |path: &Path, each: usize| -> Result<Vec<u8>> {
                 let bytes =
                     std::fs::read(path).map_err(|e| anyhow!("reading {}: {e}", path.display()))?;
                 if bytes.len() != pixels * each {
                     return Err(crate::coded(
-                        "USAGE",
+                        crate::USAGE,
                         format!(
                             "{} holds {} bytes, and {width}x{height} is {}",
                             path.display(),
@@ -1564,7 +1241,7 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
             let aspect = match frame_size {
                 Some(size) => {
                     let (w, h) = parse_size(size).map_err(|_| {
-                        crate::coded("USAGE", "--frame-size is WIDTHxHEIGHT, in pixels")
+                        crate::coded(crate::USAGE, "--frame-size is WIDTHxHEIGHT, in pixels")
                     })?;
                     Some(f64::from(w) / f64::from(h))
                 }
@@ -1585,7 +1262,7 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
                         .collect();
                     Some(times.ok_or_else(|| {
                         crate::coded(
-                            "USAGE",
+                            crate::USAGE,
                             "--sample-at is times in seconds, with commas between",
                         )
                     })?)
@@ -1756,13 +1433,7 @@ pub(crate) fn run_catalog(args: &CatalogArgs) -> Result<()> {
     let needle = args.query.as_deref().map(str::to_ascii_lowercase);
 
     if kind_filter == Some("macro") {
-        let macros = [
-            ("let", "let <var> = <expr>", "Pure immutable scalar/time binding (`let step = 24f`)."),
-            ("for", "for <var> in <start>..<end> | [...] ... end", "Total bounded loop (<=256 iters) with `${expr}` interpolation and tuple destructuring."),
-            ("grid", "grid rows=<R> cols=<C> at=<t> dur=<d> on=V1,... items=seq:s1,... [gap=0.02] [prefix=quad]", "Idempotent N-way split-screen layout with deterministic provenance IDs."),
-            ("pills", "pills on=V2,V3 prefix=sub y=0.38 bg=#161624 color=#fff size=0.05 [prune=true] ... end", "Idempotent Lens-reconciled subtitle pill + title pairs (`0f..48f \"Text\"`)."),
-        ];
-        let matched: Vec<_> = macros
+        let matched: Vec<_> = CATALOG_MACROS
             .iter()
             .copied()
             .filter(|(n, s, d)| {
@@ -1867,78 +1538,6 @@ pub(crate) fn run_catalog(args: &CatalogArgs) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn fx_json(def: &FxDef, include_params: bool) -> Value {
-    let mut obj = json!({
-        "id": def.id.as_str(),
-        "ref": format!("{}@{}", def.id, def.version),
-        "kind": def.kind.name(),
-        "domain": def.domain.name(),
-        "category": def.category,
-        "doc": def.doc,
-    });
-    if include_params {
-        obj["params"] = Value::Array(def.params.iter().map(|p| param_json(p, None)).collect());
-    }
-    obj
-}
-
-fn format_value(value: &kerf_model::Value) -> String {
-    match value {
-        kerf_model::Value::Number(v) => {
-            if v.fract() == 0.0 && v.abs() < 1e12 {
-                format!("{v:.0}")
-            } else {
-                format!("{v}")
-            }
-        }
-        kerf_model::Value::Bool(v) => v.to_string(),
-        kerf_model::Value::Text(v) | kerf_model::Value::Enum(v) => v.clone(),
-        kerf_model::Value::Color(c) => c.to_string(),
-    }
-}
-
-fn param_json(p: &ParamDef, domain: Option<&str>) -> Value {
-    let mut obj = json!({
-        "name": p.name,
-        "type": p.ty.name(),
-        "default": format_value(&p.default),
-        "animatable": p.animatable,
-        "doc": p.doc,
-    });
-    if let Some(domain) = domain {
-        obj["domain"] = json!(domain);
-    }
-    if let Some(min) = p.min {
-        obj["min"] = json!(min);
-    }
-    if let Some(max) = p.max {
-        obj["max"] = json!(max);
-    }
-    if let Some(unit) = &p.unit {
-        obj["unit"] = json!(unit);
-    }
-    if let ParamType::Enum(options) = &p.ty {
-        obj["options"] = json!(options);
-    }
-    obj
-}
-
-fn describe_param(p: &ParamDef) -> String {
-    let mut parts = vec![format!("{}={}", p.ty.name(), format_value(&p.default))];
-    if let (Some(min), Some(max)) = (p.min, p.max) {
-        parts.push(format!("{min}..{max}"));
-    } else if let ParamType::Enum(options) = &p.ty {
-        parts.push(options.join("|"));
-    }
-    if let Some(unit) = &p.unit {
-        parts.push(format!("({unit})"));
-    }
-    if !p.doc.is_empty() {
-        parts.push(format!("— {}", p.doc));
-    }
-    parts.join(" ")
 }
 
 fn print_fx_detail(def: &FxDef) {
