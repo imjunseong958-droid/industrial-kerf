@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 /// How often a running project task is asked how it is getting on.
-pub(super) const TASK_POLL: Duration = Duration::from_millis(100);
+pub(super) const TASK_POLL: Duration = theme::motion::TASK_POLL;
 
 impl LauncherView {
     /// What Create asks for, as the form says it.

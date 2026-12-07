@@ -221,13 +221,13 @@ impl Collab {
     /// it for the whole window (a project.kerf changed on disk holds back
     /// Sync and the branches); while a sync runs, that.
     pub(super) fn reasons(&self, cx: &App) -> impl Fn(&str) -> Result<(), SharedString> + use<> {
-        let states = kerf_bridge::commands_states(&self.session.read(cx).command_context());
+        let states = self.session.read(cx).commands_states_typed();
         let busy = self.busy();
         move |id: &str| {
             if busy && id != "collab.live" {
                 return Err("A sync is running".into());
             }
-            match editor_session::palette::unavailable(&states, id) {
+            match editor_session::palette::unavailable_typed(&states, id) {
                 Some(reason) => Err(reason.to_owned().into()),
                 None => Ok(()),
             }

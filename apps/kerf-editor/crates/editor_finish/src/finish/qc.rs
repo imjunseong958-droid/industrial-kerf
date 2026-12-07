@@ -135,9 +135,9 @@ impl FinishView {
         let reason = if running.is_some() {
             Some("A check is running".to_owned())
         } else if !self.connected(cx) {
-            let states = kerf_bridge::commands_states(&self.session.read(cx).command_context());
+            let states = self.session.read(cx).commands_states_typed();
             Some(
-                editor_session::palette::unavailable(&states, "qc.run")
+                editor_session::palette::unavailable_typed(&states, "qc.run")
                     .unwrap_or("Kerf is not connected")
                     .to_owned(),
             )

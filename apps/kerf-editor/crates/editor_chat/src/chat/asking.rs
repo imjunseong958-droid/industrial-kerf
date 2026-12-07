@@ -143,9 +143,13 @@ pub fn refusal(
 /// `access` (`noKey`, or a Kerf account's standing such as `signedOut`),
 /// whatever else holds; None for `ready`.
 pub fn access_reason(access: &str) -> Option<String> {
-    let states =
-        kerf_bridge::commands_states(&serde_json::json!({"connected": true, "aiAccess": access}));
-    states["ai.ask"].as_str().map(str::to_owned)
+    let context = kerf_bridge::CommandContext {
+        connected: true,
+        ai_access: Some(access.to_owned()),
+        ..Default::default()
+    };
+    let states = kerf_bridge::commands_states_typed(&context);
+    editor_session::palette::unavailable_typed(&states, "ai.ask").map(str::to_owned)
 }
 
 impl ChatView {

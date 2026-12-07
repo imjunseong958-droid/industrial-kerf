@@ -581,9 +581,16 @@ pub mod motion {
     /// The system's Reduce motion setting is read again when a motion
     /// starts and the last read is older than this.
     pub const SYSTEM_POLL: Duration = ms(1000);
-    /// The most the first motion waits for the first read of it, made as
-    /// the editor starts.
-    pub const SYSTEM_FIRST_WAIT: Duration = ms(300);
+    /// Guard window so clicking a menu button that just closed its menu
+    /// does not immediately reopen it.
+    pub const MENU_REOPEN_GUARD: Duration = ms(500);
+    /// How often a running project task is polled for progress.
+    pub const TASK_POLL: Duration = ms(100);
+    /// How long a dropped timeline clip, mask, or motion path waits in place
+    /// for kerfd's updated snapshot.
+    pub const DROP_HOLD: Duration = ms(1500);
+    /// How long a skinned-mesh cage request waits before retrying the bridge.
+    pub const CAGE_RETRY: Duration = ms(2000);
 
     /// The light once round a cut's card while Kerf makes it, and its
     /// tail, a share of the way round.

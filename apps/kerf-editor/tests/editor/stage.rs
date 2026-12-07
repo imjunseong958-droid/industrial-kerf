@@ -4407,3 +4407,55 @@ fn a_cage_s_joint_dragged_on_the_stage_is_one_edit_that_puts_it_under_the_pointe
         staged_props(session, "keyed").0 == handles
     });
 }
+
+#[test]
+fn typed_transport_reasons_match_json_and_scale_cache_is_deterministic() {
+    assert_eq!(
+        kerf_editor::stage::WIDE_FROM,
+        kerf_editor::theme::layout::WIDE
+    );
+
+    // Typed transport_reasons_typed must match JSON transport_reasons across states.
+    for (connected, preview_required, preview_renderable) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let json_ctx = json!({
+            "connected": connected,
+            "previewRequired": preview_required,
+            "previewRenderable": preview_renderable,
+        });
+        let typed_ctx = kerf_bridge::CommandContext {
+            connected,
+            preview_required,
+            preview_renderable,
+            ..Default::default()
+        };
+        assert_eq!(
+            kerf_editor::stage::transport_reasons_typed(&typed_ctx),
+            kerf_editor::stage::transport_reasons(&json_ctx),
+            "connected={connected} preview_required={preview_required} preview_renderable={preview_renderable}"
+        );
+    }
+
+    // Exercise AxisWeights LRU cache across >32 distinct target sizes and verify
+    // cache hits and post-eviction rebuilds return bit-exact identical pixels.
+    let (sw, sh) = (96u32, 64u32);
+    let mut rgba = vec![0u8; (sw * sh * 4) as usize];
+    for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        px[0] = ((i * 13) % 256) as u8;
+        px[1] = ((i * 29) % 256) as u8;
+        px[2] = ((i * 47) % 256) as u8;
+        px[3] = 255;
+    }
+    let baseline = resample_bgra(&rgba, sw, sh, 48, 32).expect("baseline");
+    for d in 10u32..48 {
+        let _ = resample_bgra(&rgba, sw, sh, d, d).expect("evict");
+    }
+    let after_eviction = resample_bgra(&rgba, sw, sh, 48, 32).expect("after eviction");
+    let cache_hit = resample_bgra(&rgba, sw, sh, 48, 32).expect("cache hit");
+    assert_eq!(baseline, after_eviction);
+    assert_eq!(baseline, cache_hit);
+}

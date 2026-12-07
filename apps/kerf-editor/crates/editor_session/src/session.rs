@@ -2383,6 +2383,119 @@ impl Session {
         context
     }
 
+    /// Typed command-registry context built directly from editor state without
+    /// JSON serialization overhead.
+    pub fn command_context_typed(&self) -> kerf_bridge::CommandContext {
+        let timeline = self.timeline();
+        let count = |kind| {
+            u32::try_from(
+                timeline
+                    .tracks
+                    .iter()
+                    .filter(|track| track.kind == kind)
+                    .count(),
+            )
+            .unwrap_or(u32::MAX)
+        };
+        let selection =
+            self.selection
+                .first()
+                .and_then(|id| timeline.clip(id))
+                .map(|(track, clip)| {
+                    let kind = match track.kind {
+                        editor_state::model::TrackKind::Video => "video",
+                        editor_state::model::TrackKind::Audio => "audio",
+                        editor_state::model::TrackKind::Subtitle => "subtitle",
+                    };
+                    kerf_bridge::CommandSelection {
+                        clip: clip.id.clone(),
+                        track: kind.to_owned(),
+                        start_frame: clip.start_frame,
+                        duration_frames: clip.duration_frames,
+                        follows: clip.follows.clone(),
+                        shot: shot_of(timeline, &track.id, clip.start_frame),
+                    }
+                });
+        let collab = self
+            .state
+            .collab
+            .as_ref()
+            .map(|collab| kerf_bridge::CommandCollabState {
+                repository: collab.git.repository,
+                branch: collab.git.branch.clone(),
+                upstream: collab.git.upstream.clone(),
+                remote: collab.git.remote.clone(),
+                ahead: collab.git.ahead,
+                behind: collab.git.behind,
+                changed: collab.git.changed,
+                conflicted: collab.git.conflicted,
+                branches: collab.git.branches.clone(),
+                live: collab.live,
+                busy: collab.busy,
+                external_media: u32::try_from(self.state.media_status.external.len())
+                    .unwrap_or(u32::MAX),
+            });
+        let snapshot = &self.state.snapshot;
+        let proposal = self
+            .pinned_proposal
+            .as_deref()
+            .and_then(|pinned| {
+                snapshot
+                    .proposals
+                    .iter()
+                    .find(|proposal| proposal.proposal_id == pinned && proposal.is_pending())
+            })
+            .or_else(|| snapshot.pending())
+            .map(|proposal| kerf_bridge::CommandProposalState {
+                id: proposal.proposal_id.clone(),
+                blocked: proposal.is_stale().then(|| "stale".to_owned()),
+            });
+        let (source, source_targets) = match self
+            .chosen_media
+            .as_deref()
+            .and_then(|id| timeline.source(id))
+        {
+            Some(source) => (
+                Some(kerf_bridge::CommandSourceRange {
+                    media: source.id.clone(),
+                    in_frame: 0,
+                    duration_frames: (source.placed_seconds() * timeline.rate()).round() as i64,
+                }),
+                editor_state::model::source_targets(
+                    timeline,
+                    source,
+                    self.source_targets.as_deref(),
+                ),
+            ),
+            None => (None, Vec::new()),
+        };
+        kerf_bridge::CommandContext {
+            connected: self.state.connection == editor_state::store::Connection::Connected,
+            revision: self.revision(),
+            can_undo: self.state.snapshot.can_undo,
+            can_redo: self.state.snapshot.can_redo,
+            selection,
+            playhead_frame: timeline.frame_at(self.state.position),
+            preview_required: self.state.play_waits(),
+            preview_renderable: self.state.preview_renderable(),
+            video_tracks: count(editor_state::model::TrackKind::Video),
+            audio_tracks: count(editor_state::model::TrackKind::Audio),
+            source,
+            source_targets,
+            proposal,
+            agent_busy: self.state.work.busy(),
+            ai_access: None,
+            projection_status: Some(self.state.snapshot.projection_status.clone()),
+            sequence: self.state.snapshot.timeline.sequence.clone(),
+            collab,
+        }
+    }
+
+    /// Typed unavailability map for every registry command (zero JSON roundtrip).
+    pub fn commands_states_typed(&self) -> BTreeMap<&'static str, Option<&'static str>> {
+        kerf_bridge::commands_states_typed(&self.command_context_typed())
+    }
+
     /// Runs an engine command of the registry: the request it resolves to
     /// goes to the bridge; why it cannot run is said.
     pub fn run_command(&mut self, id: &str, params: Value) {
@@ -2391,7 +2504,7 @@ impl Session {
 
     /// [`Session::run_command`], true when its request went to the bridge.
     fn request_command(&mut self, id: &str, params: Value) -> bool {
-        match kerf_bridge::commands_resolve(id, &self.command_context(), &params) {
+        match kerf_bridge::commands_resolve_typed(id, &self.command_context_typed(), &params) {
             Ok(command) => {
                 let preview = matches!(command, Command::Preview { .. });
                 let sent = self.send(command);
@@ -2438,11 +2551,7 @@ impl Session {
     pub fn kept_secret(&self, name: &str) -> Option<String> {
         let in_keychain = keychain()
             .entry(name.to_owned())
-            .or_insert_with(|| {
-                kerf_bridge::secret(&json!({"op": "get", "name": name}))["value"]
-                    .as_str()
-                    .map(str::to_owned)
-            })
+            .or_insert_with(|| kerf_bridge::secret_get(name).ok().flatten())
             .clone();
         in_keychain
             .or_else(|| self.prefs.kept_keys.get(name).cloned())
@@ -2466,21 +2575,20 @@ impl Session {
     /// to what asks the server, which reads the keychain alone.
     pub fn keep_secret(&mut self, name: &str, key: &str) -> Result<KeyKept, String> {
         let key = key.trim();
-        let request = if key.is_empty() {
-            json!({"op": "delete", "name": name})
+        let outcome = if key.is_empty() {
+            kerf_bridge::secret_delete(name)
         } else {
-            json!({"op": "set", "name": name, "value": key})
+            kerf_bridge::secret_set(name, key)
         };
-        let answer = kerf_bridge::secret(&request);
-        let kept = match answer["error"].as_str() {
-            None => {
+        let kept = match outcome {
+            Ok(()) => {
                 // Kept in the keychain: no copy stays in the file.
                 if self.prefs.kept_keys.remove(name).is_some() {
                     self.prefs.save();
                 }
                 KeyKept::Keychain
             }
-            Some(error) => {
+            Err(error) => {
                 if key.is_empty() {
                     self.prefs.kept_keys.remove(name);
                 } else {
@@ -2576,6 +2684,16 @@ impl Session {
             context["aiAccess"] = json!(access);
         }
         kerf_bridge::commands_states(&context)
+    }
+
+    /// Typed unavailability map for all registry commands including `aiAccess`.
+    pub fn command_states_typed(
+        &self,
+        cloud: Option<&CloudStatus>,
+    ) -> BTreeMap<&'static str, Option<&'static str>> {
+        let mut context = self.command_context_typed();
+        context.ai_access = self.ai_access(cloud);
+        kerf_bridge::commands_states_typed(&context)
     }
 
     /// Asks the bridge for what has to be known again: Kerf's account

@@ -359,11 +359,11 @@ impl Workspace {
         let session = self.session.read(cx);
         let states = if id == "ai.ask" {
             let cloud = editor_session::session::cloud(cx).cloned();
-            session.command_states(cloud.as_ref())
+            session.command_states_typed(cloud.as_ref())
         } else {
-            kerf_bridge::commands_states(&session.command_context())
+            session.commands_states_typed()
         };
-        editor_session::palette::unavailable(&states, id).map(str::to_owned)
+        editor_session::palette::unavailable_typed(&states, id).map(str::to_owned)
     }
 
     /// Carries out a command by its id: what the window does itself, else

@@ -106,7 +106,7 @@ pub struct Workspace {
     /// window, and how many times one has been opened.
     modal: Option<(AnyView, u64)>,
     modals_opened: u64,
-    export: Option<Entity<ExportView>>,
+    export: Option<(Entity<ExportView>, Subscription)>,
     focus_handle: FocusHandle,
     sidebar_open: bool,
     sidebar_shown: Tween,
@@ -575,9 +575,10 @@ impl Render for Workspace {
         .text_color(theme::ink())
         .child(self.sidebar_slot(&regions))
         .child(self.main_column(&regions, bars, shows, window, cx))
-        .when_some(self.export.clone(), |root, export| {
-            root.child(export_popover(export))
-        })
+        .when_some(
+            self.export.as_ref().map(|(export, _)| export.clone()),
+            |root, export| root.child(export_popover(export)),
+        )
         .when_some(self.title_menu.clone(), |root, menu| {
             root.child(under_title(regions.title_left, menu))
         })

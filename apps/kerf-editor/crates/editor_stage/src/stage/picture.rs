@@ -95,7 +95,7 @@ pub fn wide(aspect: f32) -> bool {
 }
 
 /// Where a picture's aspect starts to be wide.
-pub const WIDE_FROM: f32 = 1.2;
+pub const WIDE_FROM: f32 = editor_ui::theme::layout::WIDE;
 
 /// Snaps `bounds` onto whole device pixels at `scale` device pixels to the
 /// point so a pre-filtered video frame draws 1:1 with no sub-pixel blur or

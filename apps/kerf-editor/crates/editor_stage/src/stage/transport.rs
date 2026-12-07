@@ -260,21 +260,33 @@ pub fn transport_reasons(context: &Value) -> HashMap<&'static str, String> {
         .collect()
 }
 
+/// Zero-JSON typed variant of [`transport_reasons`].
+pub fn transport_reasons_typed(
+    context: &kerf_bridge::CommandContext,
+) -> HashMap<&'static str, String> {
+    let states = kerf_bridge::commands_states_typed(context);
+    TRANSPORT
+        .iter()
+        .filter_map(|(id, _, _)| {
+            let reason = editor_session::palette::unavailable_typed(&states, id)?;
+            Some((*id, reason.to_owned()))
+        })
+        .collect()
+}
+
 impl StageView {
     /// Why each transport control cannot run now (no kerfd; a preview to
     /// render first): asked of the registry again only when what it is
     /// asked about changes, not on every frame played.
     pub(super) fn follow_transport(&mut self, cx: &mut Context<Self>) {
-        let mut context = self.session.read(cx).command_context();
-        if let Some(context) = context.as_object_mut() {
-            context.remove("playheadFrame");
-        }
+        let mut context = self.session.read(cx).command_context_typed();
+        context.playhead_frame = 0;
         if self
             .transport_asked
             .as_ref()
             .is_none_or(|(asked, _)| *asked != context)
         {
-            let reasons = transport_reasons(&context);
+            let reasons = transport_reasons_typed(&context);
             self.transport_asked = Some((context, reasons));
         }
     }

@@ -27,7 +27,7 @@ const SNAP: f32 = 6.0;
 /// Points a press moves before it drags.
 const DRAG_START: f32 = 3.0;
 /// How long a dropped clip waits where it was dropped for kerfd's answer.
-pub(super) const PENDING: Duration = Duration::from_millis(1500);
+pub(super) const PENDING: Duration = editor_ui::theme::motion::DROP_HOLD;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Zone {

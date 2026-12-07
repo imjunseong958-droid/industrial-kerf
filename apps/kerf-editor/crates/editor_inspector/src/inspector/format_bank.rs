@@ -43,14 +43,16 @@ pub fn format_index(width: u32, height: u32) -> Option<usize> {
 pub struct FormatBank {
     session: Entity<Session>,
     focus: gpui::FocusHandle,
+    _subscription: gpui::Subscription,
 }
 
 impl FormatBank {
     pub fn new(session: Entity<Session>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        cx.observe(&session, |_, _, cx| cx.notify()).detach();
+        let subscription = cx.observe(&session, |_, _, cx| cx.notify());
         Self {
             session,
             focus: cx.focus_handle().tab_stop(true),
+            _subscription: subscription,
         }
     }
 
