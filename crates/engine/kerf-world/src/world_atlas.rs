@@ -3981,7 +3981,7 @@ fn solve_linear<const N: usize>(mut a: [[f64; N]; N], mut b: [f64; N]) -> Option
 
 /// Exact partial-pivoting Gaussian elimination on a $4 \times 4$ linear system.
 fn solve_4x4(a: [[f64; 4]; 4], b: [f64; 4]) -> Option<[f64; 4]> {
-    solve_linear(a, b)
+    kerf_geom::mat4::solve_4x4(a, b)
 }
 
 /// Exact partial-pivoting Gaussian elimination on a $9 \times 9$ linear system.

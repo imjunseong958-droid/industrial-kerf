@@ -3839,7 +3839,6 @@ dependencies = [
  "kerf-color",
  "kerf-core",
  "kerf-draw",
- "kerf-fx",
  "kerf-model",
  "kerf-paths",
  "kerf-raster",
@@ -3907,7 +3906,6 @@ dependencies = [
  "kerf-render",
  "kerf-sidecar",
  "kerf-solve",
- "kerf-track",
  "kerf-world",
  "mimalloc",
  "serde",
@@ -4426,6 +4424,7 @@ version = "0.1.7"
 dependencies = [
  "kerf-geom",
  "kerf-media",
+ "kerf-oracle",
  "kerf-raster",
  "png 0.18.1",
  "rayon",

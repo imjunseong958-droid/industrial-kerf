@@ -1,15 +1,20 @@
-//! Kerf media engine facade: media, world, render, recipe, and 4D solvers.
+//! Kerf media engine facade: media, compositor, world, render, recipe, and 4D solvers.
 //!
 //! Each subsystem lives in its own focused crate under `crates/engine/`
 //! (`kerf-media`, `kerf-decode`, `kerf-world`, `kerf-compose`, `kerf-render`,
 //! `kerf-recipe`, `kerf-solve`), alongside core oracle contracts (`kerf-oracle`),
-//! and is re-exported here for a single coherent API.
+//! and is re-exported here for a single coherent API. (Live hardware audio/video playback
+//! stays in `kerf-playback` so headless CLI/MCP builds never pull audio drivers.)
 
+pub use kerf_compose as compose;
 pub use kerf_core::{overlay, program};
 pub use kerf_media::{error, media, process};
 pub use kerf_oracle as oracle;
 pub use kerf_recipe as recipe;
 pub use kerf_render as render;
+pub use kerf_world::oracle::{
+    default_world_registry, AnalyticalDepthOracle, AnalyticalMatteOracle,
+};
 pub mod analysis;
 
 pub use analysis::loudness::{measure_file, measure_program, Loudness};

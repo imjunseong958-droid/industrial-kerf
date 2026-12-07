@@ -26,6 +26,7 @@ pub mod blur;
 pub mod color;
 pub mod correct;
 pub mod effect;
+pub mod flow;
 pub mod image;
 pub mod mask;
 pub mod source;

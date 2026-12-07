@@ -364,9 +364,7 @@ impl Pictures {
         let to_pic = self.whole(clip, first + 1, size)?;
         let along = f32::from(between) / 64.0;
         let picture = match clip.retime {
-            Retime::Flow => Arc::new(kerf_fx::transitions::flow::interpolate(
-                &from_pic, &to_pic, along,
-            )),
+            Retime::Flow => Arc::new(kerf_draw::flow::interpolate(&from_pic, &to_pic, along)),
             _ => {
                 if from_pic.w != to_pic.w || from_pic.h != to_pic.h {
                     if along < 0.5 {
