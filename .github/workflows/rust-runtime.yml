@@ -27,7 +27,7 @@ on:
       - ".cargo/**"
       - "crates/**"
       - "tools/**"
-      - "apps/kerf-editor/**"
+      - "apps/**"
       # Built into kerf-skills, and read by the tests.
       - "skills/**"
       - "fixtures/**"
@@ -110,7 +110,7 @@ jobs:
             }
             if has_diff \
               Cargo.toml Cargo.lock deny.toml rust-toolchain.toml rustfmt.toml \
-              .cargo/ crates/ tools/ skills/ fixtures/ \
+              .cargo/ crates/ tools/ apps/kerf/ apps/kerfd/ apps/kerf-mcp/ skills/ fixtures/ \
               .github/workflows/rust-runtime.yml .github/actions/; then
               workspace=true
             else
@@ -310,7 +310,7 @@ jobs:
           shared-key: linux-editor
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the editor and the daemon
-        run: cargo build --locked -p kerf-runtime --bin kerfd -p kerf-editor --bin kerf-editor
+        run: cargo build --locked -p kerfd --bin kerfd -p kerf-editor --bin kerf-editor
       # It has to open its window and quit on its own when asked to. Xvfb
       # needs the Composite extension, or the editor's Vulkan frames come
       # out black.
@@ -354,12 +354,12 @@ jobs:
             scripts/smoke-editor-close.sh target/debug/kerf-editor "$RUNNER_TEMP/smoke-project"
       - name: Lint the editor
         run: cargo clippy $EDITOR_PKGS --all-targets --no-deps -- -D warnings
-      # Test all 12 editor crates alongside kerf-protocol, kerf-runtime,
+      # Test all 12 editor crates alongside kerf-protocol, kerf-runtime, kerfd,
       # kerf-bridge, and kerf-generate-api in one invocation so GPUI's
       # `serde_json/preserve_order` unification is exercised against journal
       # sealing/verification, edit fingerprinting, and golden wire/contract tests.
       - name: Test the editor (and runtime/bridge/contract under preserve_order)
-        run: cargo test --locked $EDITOR_PKGS -p kerf-protocol -p kerf-runtime -p kerf-bridge -p kerf-generate-api
+        run: cargo test --locked $EDITOR_PKGS -p kerf-protocol -p kerf-runtime -p kerfd -p kerf-bridge -p kerf-generate-api
 
   windows-runtime:
     needs: changes
@@ -382,26 +382,25 @@ jobs:
       # Build kerfd and every Windows-tested package together in a single Cargo
       # invocation so shared crates (kerf-compose, kerf-fx, kerf-engine, etc.)
       # are not compiled twice across separate feature sets. Cargo builds
-      # target/debug/kerfd.exe automatically alongside kerf-runtime's integration
-      # tests.
+      # target/debug/kerfd.exe automatically alongside kerfd's integration tests.
       - name: Build daemon and Windows tests
         shell: pwsh
         run: |
-          cargo nextest run --no-run --locked -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerf-sidecar -p kerf-engine -p kerf-bridge
+          cargo nextest run --no-run --locked -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerfd -p kerf-sidecar -p kerf-engine -p kerf-bridge
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path target\debug\kerfd.exe)) { throw "target\debug\kerfd.exe was not built" }
       # The kernel, durable runtime (starting real kerfd daemons over the named
       # pipe), and sidecar supervision (job objects).
       - name: Test kernel, runtime, and sidecars
         shell: pwsh
-        run: cargo nextest run --no-fail-fast -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerf-sidecar -p kerf-engine -p kerf-bridge -E 'package(kerf-model) | package(kerf-lang) | package(kerf-interchange) | package(kerf-runtime) | package(kerf-sidecar) | (package(kerf-engine) & kind(lib) & test(sidecar::))'
+        run: cargo nextest run --no-fail-fast -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerfd -p kerf-sidecar -p kerf-engine -p kerf-bridge -E 'package(kerf-model) | package(kerf-lang) | package(kerf-interchange) | package(kerf-runtime) | package(kerfd) | package(kerf-sidecar) | (package(kerf-engine) & kind(lib) & test(sidecar::))'
       # The real store API keys and the Kerf Cloud token go to, which every
       # other test replaces with one in memory: here Credential Manager, which
       # also refuses a value over 1280 UTF-16 units.
       - name: Test the system keychain
         if: ${{ !cancelled() }}
         shell: pwsh
-        run: cargo nextest run -j 1 -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerf-sidecar -p kerf-engine -p kerf-bridge --run-ignored only -E 'package(kerf-bridge) & kind(lib) & test(real_keychain)'
+        run: cargo nextest run -j 1 -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerfd -p kerf-sidecar -p kerf-engine -p kerf-bridge --run-ignored only -E 'package(kerf-bridge) & kind(lib) & test(real_keychain)'
       # The editor's bridge starts kerfd and edits through the pipe beside
       # another client. On Windows it also fails on any access violation,
       # handled or not; it runs a few times, since a crash once came and
@@ -412,7 +411,7 @@ jobs:
         shell: pwsh
         run: |
           for ($run = 1; $run -le 5; $run++) {
-            cargo nextest run --no-capture -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerf-sidecar -p kerf-engine -p kerf-bridge -E 'package(kerf-bridge) & binary(connection)'
+            cargo nextest run --no-capture -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerfd -p kerf-sidecar -p kerf-engine -p kerf-bridge -E 'package(kerf-bridge) & binary(connection)'
             if ($LASTEXITCODE -ne 0) { "failed on run $run"; exit 1 }
           }
       # Clippy as linux-lint runs it, for what only Windows compiles and so

@@ -1,55 +1,51 @@
 [workspace]
 members = [
-    # foundation
-    "crates/foundation/kerf-model",
-    "crates/foundation/kerf-paths",
-    "crates/foundation/kerf-protocol",
-    "crates/foundation/kerf-lang",
-    "crates/foundation/kerf-geom",
-    "crates/foundation/kerf-color",
-    "crates/foundation/kerf-text",
-    "crates/foundation/kerf-sidecar",
-    "crates/foundation/kerf-secrets",
-    "crates/foundation/kerf-generate-api",
-    # render
-    "crates/render/kerf-raster",
-    "crates/render/kerf-draw",
-    "crates/render/kerf-gpu",
-    "crates/render/kerf-gpu-cl",
-    "crates/render/kerf-kernel",
-    # edit
-    "crates/edit/kerf-interchange",
-    "crates/edit/kerf-collab",
-    # effects
-    "crates/effects/kerf-fx",
-    "crates/effects/kerf-raster-fx",
-    # color
-    "crates/color/kerf-scopes",
-    # motion
-    "crates/motion/kerf-motion",
-    "crates/motion/kerf-sim",
-    # vfx
-    "crates/vfx/kerf-track",
-    # image
-    "crates/image/kerf-image",
-    # engine
-    "crates/engine/kerf-core",
+    # core (Layer 0: pure IR, 4D math, color, text, paths, protocol, secrets, sidecar, interchange, collab)
+    "crates/core/kerf-model",
+    "crates/core/kerf-paths",
+    "crates/core/kerf-protocol",
+    "crates/core/kerf-lang",
+    "crates/core/kerf-core",
+    "crates/core/kerf-geom",
+    "crates/core/kerf-color",
+    "crates/core/kerf-text",
+    "crates/core/kerf-sidecar",
+    "crates/core/kerf-secrets",
+    "crates/core/kerf-generate-api",
+    "crates/core/kerf-interchange",
+    "crates/core/kerf-collab",
+    # compute (Layer 1: CPU/GPU kernels, rasterizers, physics, tracking, effects, scopes, image)
+    "crates/compute/kerf-kernel",
+    "crates/compute/kerf-raster",
+    "crates/compute/kerf-draw",
+    "crates/compute/kerf-gpu-cl",
+    "crates/compute/kerf-sim",
+    "crates/compute/kerf-gpu",
+    "crates/compute/kerf-raster-fx",
+    "crates/compute/kerf-fx",
+    "crates/compute/kerf-motion",
+    "crates/compute/kerf-track",
+    "crates/compute/kerf-image",
+    "crates/compute/kerf-scopes",
+    # engine (Layer 2: 4D compositor, playback, render/analysis/recipe engine)
     "crates/engine/kerf-compose",
     "crates/engine/kerf-playback",
     "crates/engine/kerf-engine",
-    # surfaces
-    "crates/surfaces/kerf-runtime",
-    "crates/surfaces/kerf-providers",
-    "crates/surfaces/kerf-qc",
-    "crates/surfaces/kerf-tools",
-    "crates/surfaces/kerf-mcp",
-    "crates/surfaces/kerf-skills",
-    "crates/surfaces/kerf-cli",
-    "crates/surfaces/kerf-bridge",
-    "crates/surfaces/kerf-cloud",
-    "crates/surfaces/kerf-shots",
-    "crates/surfaces/kerf-generate",
-    # apps
+    # agent (Layer 3: runtime library, providers, QC, shots, tools, MCP server library, bridge)
+    "crates/agent/kerf-cloud",
+    "crates/agent/kerf-generate",
+    "crates/agent/kerf-runtime",
+    "crates/agent/kerf-skills",
+    "crates/agent/kerf-providers",
+    "crates/agent/kerf-shots",
+    "crates/agent/kerf-qc",
+    "crates/agent/kerf-tools",
+    "crates/agent/kerf-mcp-server",
+    "crates/agent/kerf-bridge",
+    # apps (Layer 4: shipped binaries and desktop editor)
+    "apps/kerf",
+    "apps/kerfd",
+    "apps/kerf-mcp",
     "apps/kerf-editor",
     "apps/kerf-editor/crates/*",
     # tools

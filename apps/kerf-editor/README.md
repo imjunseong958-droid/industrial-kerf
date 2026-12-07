@@ -2,7 +2,7 @@
 
 The native desktop editor for Kerf: one Rust program, `kerf-editor`, drawn with
 [GPUI](https://www.gpui.rs), the UI framework Zed is built on. It keeps the project in
-`kerfd` through `kerf-bridge` (`crates/surfaces/kerf-bridge`), which it links; the
+`kerfd` through `kerf-bridge` (`crates/agent/kerf-bridge`), which it links; the
 window keeps no second editable copy of the project, and draws what the bridge's events
 leave. It draws with Metal on macOS, DirectX 11 on Windows, and Vulkan on Linux, on X11
 or Wayland.
@@ -13,7 +13,7 @@ From the repository root, with kerfd beside it:
 
 ```sh
 cargo build -p kerf-editor --bin kerf-editor
-cargo build -p kerf-runtime --bin kerfd
+cargo build -p kerfd --bin kerfd
 ```
 
 The editor and its crates under `crates/` are members of the repository's unified Cargo

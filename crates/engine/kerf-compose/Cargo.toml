@@ -7,18 +7,18 @@ publish.workspace = true
 description = "Kerf's compositor: a sequence drawn frame by frame in linear light, with footage decoded by libav"
 
 [dependencies]
-kerf-color = { path = "../../foundation/kerf-color" }
-kerf-core = { path = "../../engine/kerf-core" }
-kerf-draw = { path = "../../render/kerf-draw" }
-kerf-fx = { path = "../../effects/kerf-fx" }
-kerf-geom = { path = "../../foundation/kerf-geom" }
-kerf-gpu = { path = "../../render/kerf-gpu" }
-kerf-image = { path = "../../image/kerf-image" }
-kerf-model = { path = "../../foundation/kerf-model" }
-kerf-motion = { path = "../../motion/kerf-motion" }
-kerf-sim = { path = "../../motion/kerf-sim" }
-kerf-paths = { path = "../../foundation/kerf-paths" }
-kerf-raster = { path = "../../render/kerf-raster" }
+kerf-color = { path = "../../core/kerf-color" }
+kerf-core = { path = "../../core/kerf-core" }
+kerf-draw = { path = "../../compute/kerf-draw" }
+kerf-fx = { path = "../../compute/kerf-fx" }
+kerf-geom = { path = "../../core/kerf-geom" }
+kerf-gpu = { path = "../../compute/kerf-gpu" }
+kerf-image = { path = "../../compute/kerf-image" }
+kerf-model = { path = "../../core/kerf-model" }
+kerf-motion = { path = "../../compute/kerf-motion" }
+kerf-sim = { path = "../../compute/kerf-sim" }
+kerf-paths = { path = "../../core/kerf-paths" }
+kerf-raster = { path = "../../compute/kerf-raster" }
 ffmpeg-next = { workspace = true, features = [
     "codec",
     "filter",
@@ -33,8 +33,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-kerf-text = { path = "../../foundation/kerf-text" }
-kerf-lang = { path = "../../foundation/kerf-lang" }
+kerf-text = { path = "../../core/kerf-text" }
+kerf-lang = { path = "../../core/kerf-lang" }
 tempfile.workspace = true
 
 [lints]

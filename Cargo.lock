@@ -3716,7 +3716,7 @@ dependencies = [
  "kerf-engine",
  "kerf-generate",
  "kerf-lang",
- "kerf-mcp",
+ "kerf-mcp-server",
  "kerf-model",
  "kerf-paths",
  "kerf-playback",
@@ -3748,7 +3748,7 @@ dependencies = [
  "kerf-generate",
  "kerf-interchange",
  "kerf-lang",
- "kerf-mcp",
+ "kerf-mcp-server",
  "kerf-model",
  "kerf-paths",
  "kerf-protocol",
@@ -4038,6 +4038,20 @@ dependencies = [
 name = "kerf-mcp"
 version = "0.1.7"
 dependencies = [
+ "kerf-mcp-server",
+ "kerf-paths",
+ "kerf-runtime",
+ "kerf-sidecar",
+ "kerf-tools",
+ "mimalloc",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "kerf-mcp-server"
+version = "0.1.7"
+dependencies = [
  "base64 0.23.1",
  "hex",
  "kerf-compose",
@@ -4058,7 +4072,6 @@ dependencies = [
  "kerf-tools",
  "kerf-track",
  "libc",
- "mimalloc",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4182,7 +4195,6 @@ dependencies = [
  "kerf-protocol",
  "libc",
  "log",
- "proptest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4302,6 +4314,22 @@ dependencies = [
  "kerf-geom",
  "kerf-raster",
  "rayon",
+]
+
+[[package]]
+name = "kerfd"
+version = "0.1.7"
+dependencies = [
+ "kerf-collab",
+ "kerf-engine",
+ "kerf-lang",
+ "kerf-model",
+ "kerf-protocol",
+ "kerf-runtime",
+ "kerf-sidecar",
+ "proptest",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -13,8 +13,8 @@ path = "src/editor_state.rs"
 test = false
 
 [dependencies]
-kerf-bridge = { path = "../../../../crates/surfaces/kerf-bridge" }
-kerf-paths = { path = "../../../../crates/foundation/kerf-paths" }
+kerf-bridge = { path = "../../../../crates/agent/kerf-bridge" }
+kerf-paths = { path = "../../../../crates/core/kerf-paths" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 idna.workspace = true

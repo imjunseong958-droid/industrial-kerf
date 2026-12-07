@@ -18,7 +18,7 @@ editor_ui = { path = "../editor_ui" }
 editor_session = { path = "../editor_session" }
 editor_making = { path = "../editor_making" }
 editor_sidebar = { path = "../editor_sidebar" }
-kerf-bridge = { path = "../../../../crates/surfaces/kerf-bridge" }
+kerf-bridge = { path = "../../../../crates/agent/kerf-bridge" }
 gpui.workspace = true
 serde_json.workspace = true
 

@@ -4017,14 +4017,14 @@ fn a_cage_is_asked_for_where_the_picture_is_the_program_s_and_once_for_a_moment(
 
 // ------------------------------------------------------------ The cage, dragged on the stage
 
-/// kerfd as it is built beside the editor: `cargo build -p kerf-runtime --bin kerfd`.
+/// kerfd as it is built beside the editor: `cargo build -p kerfd --bin kerfd`.
 fn kerfd() -> PathBuf {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/debug")
         .join(format!("kerfd{}", std::env::consts::EXE_SUFFIX));
     assert!(
         path.is_file(),
-        "build kerfd first: cargo build -p kerf-runtime --bin kerfd"
+        "build kerfd first: cargo build -p kerfd --bin kerfd"
     );
     path
 }

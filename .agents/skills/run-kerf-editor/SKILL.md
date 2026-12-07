@@ -17,7 +17,7 @@ Each as its own command, with nothing heavy alongside on a small machine:
 
 ```bash
 cargo build -q -p kerf-editor --bin kerf-editor
-cargo build -q -p kerf-runtime --bin kerfd
+cargo build -q -p kerfd --bin kerfd
 ```
 
 Use `--release` for both to judge playback: the live preview draws its frames in `kerf-bridge`,
