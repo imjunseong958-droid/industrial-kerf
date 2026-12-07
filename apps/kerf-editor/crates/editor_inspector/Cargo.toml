@@ -13,7 +13,7 @@ path = "src/editor_inspector.rs"
 editor_state = { path = "../editor_state" }
 editor_ui = { path = "../editor_ui" }
 editor_session = { path = "../editor_session" }
-kerf-bridge = { path = "../../../../crates/surfaces/kerf-bridge" }
+kerf-bridge = { path = "../../../../crates/agent/kerf-bridge" }
 gpui.workspace = true
 serde_json.workspace = true
 

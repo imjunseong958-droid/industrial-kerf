@@ -1,15 +1,17 @@
 //! The rule that keeps Kerf's areas apart, read from where a crate lives:
 //! `crates/<folder>/<crate>`.
 //!
-//! A crate may depend on crates in its own folder and in any lower layer.
-//! Domains share a layer and may not depend on each other, so one can be
-//! rewritten without touching the rest; what several domains need moves
-//! down to `render` or `foundation`. Only `engine` and `surfaces` see them
-//! all. The rule holds for every kind of dependency, tests' included.
+//! Four tiers live under `crates/`:
+//! - `core` (layer 0): pure 4D spacetime primitives, model, DSL, geometry, color, interchange,
+//!   collab, protocol, paths, secrets, sidecar, text, and generation API.
+//! - `compute` (layer 1): low-level GPU/CPU/OpenCL kernels, rasterizer, draw, physics (`Base`),
+//!   and isolated media domains (`effects`, `motion`, `vfx`, `image`, `color`) that may not
+//!   depend on each other.
+//! - `engine` (layer 2): compositor, playback, and the high-level engine.
+//! - `agent` (layer 3): runtime, services, providers, QC, tools, MCP server library, and bridge,
+//!   ordered in rows ([`AGENT_ROWS`]).
 //!
-//! `surfaces` is the one folder whose crates keep an order among themselves
-//! as well ([`SURFACES`]): it holds kerfd, and the programs built on kerfd.
-//!
+//! Thin binary shells live under `apps/` (`kerf`, `kerfd`, `kerf-mcp`, `kerf-editor`).
 //! The editor (`apps/kerf-editor` and its crates under `apps/kerf-editor/crates`), a member
 //! of the unified workspace outside `crates/`, is held to one door ([`EDITOR_MAY_NAME`]):
 //! the bridge. What it shows and what it asks for pass through `kerf-bridge`'s commands and
@@ -23,11 +25,10 @@ use toml::{Table, Value};
 /// A folder's layer, or `None` for a folder this table does not know yet.
 pub fn layer(folder: &str) -> Option<u8> {
     match folder {
-        "foundation" => Some(0),
-        "render" => Some(1),
-        "edit" | "effects" | "color" | "motion" | "vfx" | "image" => Some(2),
-        "engine" => Some(3),
-        "surfaces" => Some(4),
+        "core" => Some(0),
+        "compute" => Some(1),
+        "engine" => Some(2),
+        "agent" => Some(3),
         _ => None,
     }
 }
@@ -37,25 +38,122 @@ pub fn allowed(from: &str, to: &str) -> bool {
     from == to || matches!((layer(from), layer(to)), (Some(f), Some(t)) if t < f)
 }
 
-/// The crates of `surfaces`, in rows: one may depend on those in the rows before its own, and
+/// The tier/domain slot of a crate inside `crates/compute/`.
+///
+/// Base crates provide shared primitives (`Base(0)` → `Base(1)`); domain crates may depend on
+/// base crates and on lower-ranked crates within their own domain, never across peer domains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComputeSlot {
+    Base(u8),
+    Domain { domain: &'static str, rank: u8 },
+}
+
+/// Every crate under `crates/compute/` mapped to its [`ComputeSlot`].
+pub const COMPUTE_SLOTS: &[(&str, ComputeSlot)] = &[
+    // Base tier 0: leaf compute primitives (independent of each other).
+    ("kerf-kernel", ComputeSlot::Base(0)),
+    ("kerf-raster", ComputeSlot::Base(0)),
+    ("kerf-draw", ComputeSlot::Base(0)),
+    ("kerf-gpu-cl", ComputeSlot::Base(0)),
+    // Base tier 1: GPU runtime built on Base(0).
+    ("kerf-gpu", ComputeSlot::Base(1)),
+    // Isolated domains: may depend on Base(*) and lower rank in the same domain only.
+    (
+        "kerf-raster-fx",
+        ComputeSlot::Domain {
+            domain: "effects",
+            rank: 0,
+        },
+    ),
+    (
+        "kerf-fx",
+        ComputeSlot::Domain {
+            domain: "effects",
+            rank: 1,
+        },
+    ),
+    (
+        "kerf-sim",
+        ComputeSlot::Domain {
+            domain: "motion",
+            rank: 0,
+        },
+    ),
+    (
+        "kerf-motion",
+        ComputeSlot::Domain {
+            domain: "motion",
+            rank: 1,
+        },
+    ),
+    (
+        "kerf-track",
+        ComputeSlot::Domain {
+            domain: "vfx",
+            rank: 0,
+        },
+    ),
+    (
+        "kerf-image",
+        ComputeSlot::Domain {
+            domain: "image",
+            rank: 0,
+        },
+    ),
+    (
+        "kerf-scopes",
+        ComputeSlot::Domain {
+            domain: "color",
+            rank: 0,
+        },
+    ),
+];
+
+/// Look up a `crates/compute/` crate's [`ComputeSlot`].
+pub fn compute_slot(name: &str) -> Option<ComputeSlot> {
+    COMPUTE_SLOTS
+        .iter()
+        .find_map(|(k, slot)| (*k == name).then_some(*slot))
+}
+
+/// Whether `from` may depend on `to` inside `crates/compute/`.
+pub fn compute_allowed(from: ComputeSlot, to: ComputeSlot) -> bool {
+    match (from, to) {
+        (ComputeSlot::Base(a), ComputeSlot::Base(b)) => b < a,
+        (ComputeSlot::Domain { .. }, ComputeSlot::Base(_)) => true,
+        (
+            ComputeSlot::Domain {
+                domain: d_from,
+                rank: r_from,
+            },
+            ComputeSlot::Domain {
+                domain: d_to,
+                rank: r_to,
+            },
+        ) => d_from == d_to && r_to < r_from,
+        (ComputeSlot::Base(_), ComputeSlot::Domain { .. }) => false,
+    }
+}
+
+/// The crates of `agent`, in rows: one may depend on those in the rows before its own, and
 /// on none in its row or after.
 ///
-/// kerfd and the services come first and know none of the others, so that none of them comes
-/// to need what is built on it. Next come the provider/QC/shot crates (`kerf-providers`,
+/// The daemon runtime and services come first and know none of the others, so that none of them
+/// comes to need what is built on it. Next come the provider/QC/shot crates (`kerf-providers`,
 /// `kerf-shots`, `kerf-qc`), then `kerf-tools` (which gathers tool implementations), then the
-/// thin `kerf-mcp` server, and last the editor's bridge and the `kerf` command, which gather
-/// them all: no other crate of `surfaces` is built on those two.
-pub const SURFACES: [&[&str]; 5] = [
+/// thin `kerf-mcp-server` library, and last the editor's bridge (`kerf-bridge`), which gathers
+/// them all. Thin executable shells (`kerf`, `kerfd`, `kerf-mcp`) live under `apps/`.
+pub const AGENT_ROWS: [&[&str]; 5] = [
     &["kerf-cloud", "kerf-generate", "kerf-runtime", "kerf-skills"],
     &["kerf-providers", "kerf-shots", "kerf-qc"],
     &["kerf-tools"],
-    &["kerf-mcp"],
-    &["kerf-bridge", "kerf-cli"],
+    &["kerf-mcp-server"],
+    &["kerf-bridge"],
 ];
 
-/// The row of [`SURFACES`] a crate is in.
-pub fn surface_row(name: &str) -> Option<usize> {
-    SURFACES.iter().position(|row| row.contains(&name))
+/// The row of [`AGENT_ROWS`] a crate is in.
+pub fn agent_row(name: &str) -> Option<usize> {
+    AGENT_ROWS.iter().position(|row| row.contains(&name))
 }
 
 /// The paths a manifest names its dependencies by, as written: under `[dependencies]`,
@@ -164,11 +262,15 @@ pub fn workspace(crates: &Path) -> std::io::Result<BTreeMap<String, (String, Str
     Ok(found)
 }
 
-/// The crates of `surfaces`, `engine` and the domains the editor may name: the bridge, which
-/// is its one way to the engine, and `kerf-generate`, for the person's own file of models and
-/// keys that Settings edits. Any crate of `foundation` it may name as well: what a point, a
-/// clip or a folder is, not what is done with them.
+/// The crates outside `core` that the editor may name: the bridge, which is its one way to the
+/// engine, and `kerf-generate`, for the person's own file of models and keys that Settings edits.
+/// Pure data/primitive crates of `core` it may name as well, except the document-mutation and
+/// interchange crates in [`EDITOR_FORBIDDEN_CORE`].
 pub const EDITOR_MAY_NAME: [&str; 2] = ["kerf-bridge", "kerf-generate"];
+
+/// Crates inside `crates/core/` that mutate documents, collaborate, or perform interchange;
+/// the editor reaches those through `kerf-bridge` alone.
+pub const EDITOR_FORBIDDEN_CORE: [&str; 3] = ["kerf-core", "kerf-collab", "kerf-interchange"];
 
 /// Every crate under `crates` an editor manifest names that it may not ([`EDITOR_MAY_NAME`]),
 /// in words. `from` is the manifest's directory relative to the repository root (e.g.
@@ -228,10 +330,17 @@ pub fn editor_violations_at(manifest: &str, from: &[&str]) -> Result<Vec<String>
             ));
             continue;
         }
+        if let ["apps", other, ..] = at.as_slice() {
+            if *other != "kerf-editor" {
+                found.push(format!("the editor may not depend on app {other}"));
+            }
+            continue;
+        }
         let ["crates", folder, name] = at.as_slice() else {
             continue;
         };
-        if *folder != "foundation" && !EDITOR_MAY_NAME.contains(name) {
+        let allowed_core = *folder == "core" && !EDITOR_FORBIDDEN_CORE.contains(name);
+        if !allowed_core && !EDITOR_MAY_NAME.contains(name) {
             found.push(format!(
                 "the editor may not depend on {name} ({folder}): it reaches the engine through kerf-bridge"
             ));
@@ -254,9 +363,14 @@ pub fn violations(crates: &BTreeMap<String, (String, String)>) -> Vec<String> {
                 "crates/{folder}/{name}: `{folder}` is not a known folder; give it a layer in kerf-layers"
             ));
         }
-        if folder == "surfaces" && surface_row(name).is_none() {
+        if folder == "compute" && compute_slot(name).is_none() {
             found.push(format!(
-                "{name} (surfaces) is in no row of SURFACES; give it one in kerf-layers"
+                "{name} (compute) has no slot in COMPUTE_SLOTS; give it one in kerf-layers"
+            ));
+        }
+        if folder == "agent" && agent_row(name).is_none() {
+            found.push(format!(
+                "{name} (agent) is in no row of AGENT_ROWS; give it one in kerf-layers"
             ));
         }
         let paths = match path_dependencies(manifest) {
@@ -283,13 +397,29 @@ pub fn violations(crates: &BTreeMap<String, (String, String)>) -> Vec<String> {
                 found.push(format!(
                     "{name} ({folder}) may not depend on {dependency} ({to})"
                 ));
-            } else if folder == "surfaces"
-                && to == "surfaces"
-                && let (Some(from), Some(to)) = (surface_row(name), surface_row(&dependency))
+            } else if to == "core"
+                && EDITOR_FORBIDDEN_CORE.contains(&dependency.as_str())
+                && matches!(folder.as_str(), "core" | "compute")
+            {
+                found.push(format!(
+                    "{name} ({folder}) may not depend on {dependency} (core): edit/document-mutation crates sit above pure primitives and compute"
+                ));
+            } else if folder == "compute"
+                && to == "compute"
+                && let (Some(from_slot), Some(to_slot)) =
+                    (compute_slot(name), compute_slot(&dependency))
+                && !compute_allowed(from_slot, to_slot)
+            {
+                found.push(format!(
+                    "{name} (compute) may not depend on {dependency} (compute): violates COMPUTE_SLOTS domain isolation"
+                ));
+            } else if folder == "agent"
+                && to == "agent"
+                && let (Some(from), Some(to)) = (agent_row(name), agent_row(&dependency))
                 && to >= from
             {
                 found.push(format!(
-                    "{name} may not depend on {dependency}, which is not before it in SURFACES"
+                    "{name} may not depend on {dependency}, which is not before it in AGENT_ROWS"
                 ));
             }
         }
@@ -297,9 +427,9 @@ pub fn violations(crates: &BTreeMap<String, (String, String)>) -> Vec<String> {
     found
 }
 
-/// Heavy dependencies that lightweight crates (`foundation/*`, `kerf-providers`, `kerf-generate`,
-/// `kerf-gpu`) must never pull through `[dependencies]` or `[build-dependencies]`.
-const FOUNDATION_FORBIDDEN: &[&str] = &[
+/// Heavy dependencies that lightweight crates (`core/*`, `kerf-providers`, `kerf-generate`,
+/// `kerf-mcp-server`, `kerf-gpu`) must never pull through `[dependencies]` or `[build-dependencies]`.
+const CORE_FORBIDDEN: &[&str] = &[
     "ffmpeg-next",
     "wgpu",
     "opencl3",
@@ -315,7 +445,7 @@ const PROVIDERS_FORBIDDEN: &[&str] = &[
     "kerf-engine",
     "kerf-qc",
     "kerf-tools",
-    "kerf-mcp",
+    "kerf-mcp-server",
     "kerf-compose",
     "kerf-runtime",
     "kerf-shots",
@@ -345,6 +475,8 @@ const GENERATE_FORBIDDEN: &[&str] = &[
     "clap",
     "mimalloc",
 ];
+
+const MCP_SERVER_FORBIDDEN: &[&str] = &["clap", "mimalloc", "gpui"];
 
 /// Direct `[dependencies]` and `[build-dependencies]` (including under `[target.*]`) of a
 /// manifest, returning `(declared_key, real_package_name, raw_toml_value)`.
@@ -404,12 +536,14 @@ pub fn heavy_dep_violations(crates: &BTreeMap<String, (String, String)>) -> Vec<
             continue;
         };
         let deps = direct_dependencies(&manifest);
-        let forbidden: &[&str] = if folder == "foundation" {
-            FOUNDATION_FORBIDDEN
+        let forbidden: &[&str] = if folder == "core" {
+            CORE_FORBIDDEN
         } else if name == "kerf-providers" {
             PROVIDERS_FORBIDDEN
         } else if name == "kerf-generate" {
             GENERATE_FORBIDDEN
+        } else if name == "kerf-mcp-server" {
+            MCP_SERVER_FORBIDDEN
         } else {
             &[]
         };
@@ -453,18 +587,113 @@ pub fn heavy_dep_violations(crates: &BTreeMap<String, (String, String)>) -> Vec<
                     ));
                 }
             }
-            if dep == "kerf-mcp" {
-                if value.get("default-features").and_then(Value::as_bool) != Some(false) {
-                    found.push(format!(
-                        "{name} must take `kerf-mcp` with `default-features = false` so it does not pull `mimalloc`"
-                    ));
-                }
-                if declared_features(value).contains(&"bin")
-                    || forwards_feature(&manifest, key, "bin")
-                {
-                    found.push(format!("{name} may not enable `kerf-mcp`'s `bin` feature"));
+        }
+    }
+    found
+}
+
+/// Every dependency declared in `[dependencies]`, `[dev-dependencies]`, or `[build-dependencies]`
+/// (including under `[target.*]`), returning `(declared_key, real_package_name, is_dev, value)`.
+fn all_dependencies(manifest: &Table) -> Vec<(String, String, bool, Value)> {
+    let for_one_target = manifest
+        .get("target")
+        .and_then(Value::as_table)
+        .into_iter()
+        .flat_map(|targets| targets.values().filter_map(Value::as_table));
+    let mut found = Vec::new();
+    for table in std::iter::once(manifest).chain(for_one_target) {
+        for (kind, is_dev) in [
+            ("dependencies", false),
+            ("build-dependencies", false),
+            ("dev-dependencies", true),
+            ("build_dependencies", false),
+            ("dev_dependencies", true),
+        ] {
+            if let Some(deps) = table.get(kind).and_then(Value::as_table) {
+                for (key, value) in deps {
+                    let package = value
+                        .get("package")
+                        .and_then(Value::as_str)
+                        .unwrap_or(key.as_str())
+                        .to_owned();
+                    found.push((key.clone(), package, is_dev, value.clone()));
                 }
             }
+        }
+    }
+    found
+}
+
+/// Non-editor thin executable shells under `apps/`.
+pub const THIN_APPS: [&str; 3] = ["kerf", "kerfd", "kerf-mcp"];
+
+const KERFD_FORBIDDEN: &[&str] = &[
+    "kerf-providers",
+    "kerf-shots",
+    "kerf-qc",
+    "kerf-tools",
+    "kerf-mcp-server",
+    "kerf-cli",
+    "mimalloc",
+    "clap",
+];
+
+/// Every boundary violation of a non-editor thin app under `apps/<app>`.
+pub fn thin_app_violations(app: &str, manifest_text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    if !THIN_APPS.contains(&app) {
+        found.push(format!(
+            "apps/{app} is not listed in THIN_APPS; classify it in kerf-layers"
+        ));
+        return found;
+    }
+    let manifest: Table = match manifest_text.parse() {
+        Ok(table) => table,
+        Err(error) => {
+            found.push(format!("apps/{app}'s manifest does not read: {error}"));
+            return found;
+        }
+    };
+    for (key, dep, is_dev, value) in all_dependencies(&manifest) {
+        if dep == "gpui" || dep == "kerf-editor" || dep.starts_with("editor_") {
+            found.push(format!("apps/{app} may not depend on GUI crate `{dep}`"));
+        }
+        if dep == "kerf-bridge" {
+            found.push(format!(
+                "apps/{app} may not depend on `kerf-bridge` (reserved for the desktop editor)"
+            ));
+        }
+        if dep == "kerf-engine" {
+            if value.get("default-features").and_then(Value::as_bool) != Some(false) {
+                found.push(format!(
+                    "apps/{app} must take `kerf-engine` with `default-features = false` so it does not pull `clap`/`mimalloc`"
+                ));
+            }
+            if declared_features(&value).contains(&"cli")
+                || forwards_feature(&manifest, &key, "cli")
+            {
+                found.push(format!(
+                    "apps/{app} may not enable `kerf-engine`'s `cli` feature"
+                ));
+            }
+        }
+        if app == "kerfd"
+            && KERFD_FORBIDDEN.contains(&dep.as_str())
+            && (!is_dev
+                || matches!(
+                    dep.as_str(),
+                    "kerf-providers"
+                        | "kerf-shots"
+                        | "kerf-qc"
+                        | "kerf-tools"
+                        | "kerf-mcp-server"
+                        | "kerf-cli"
+                ))
+        {
+            found.push(format!("apps/kerfd may not depend on `{dep}`"));
+        }
+        if app == "kerf-mcp" && dep == "kerf-cli" {
+            found.push("apps/kerf-mcp may not depend on `kerf-cli`".to_owned());
         }
     }
     found
@@ -481,15 +710,30 @@ mod tests {
         assert!(crates.len() > 20, "found {} crates", crates.len());
         let mut found = violations(&crates);
         found.extend(heavy_dep_violations(&crates));
-        let rows = SURFACES.iter().copied().flatten();
-        for name in rows.clone() {
-            if !matches!(crates.get(*name), Some((folder, _)) if folder == "surfaces") {
+        for (name, _) in COMPUTE_SLOTS {
+            if !matches!(crates.get(*name), Some((folder, _)) if folder == "compute") {
                 found.push(format!(
-                    "SURFACES names {name}, which is not a crate of surfaces"
+                    "COMPUTE_SLOTS names {name}, which is not a crate of compute"
+                ));
+            }
+            if COMPUTE_SLOTS
+                .iter()
+                .filter(|(other, _)| other == name)
+                .count()
+                > 1
+            {
+                found.push(format!("COMPUTE_SLOTS names {name} in two places"));
+            }
+        }
+        let rows = AGENT_ROWS.iter().copied().flatten();
+        for name in rows.clone() {
+            if !matches!(crates.get(*name), Some((folder, _)) if folder == "agent") {
+                found.push(format!(
+                    "AGENT_ROWS names {name}, which is not a crate of agent"
                 ));
             }
             if rows.clone().filter(|other| *other == name).count() > 1 {
-                found.push(format!("SURFACES names {name} in two places"));
+                found.push(format!("AGENT_ROWS names {name} in two places"));
             }
         }
         let manifest = fs::read_to_string(root.join("Cargo.toml")).expect("the workspace reads");
@@ -502,6 +746,55 @@ mod tests {
     }
 
     #[test]
+    fn thin_apps_keep_their_boundaries() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut seen = Vec::new();
+        let mut found = Vec::new();
+        for entry in fs::read_dir(root.join("apps")).expect("the apps folder reads") {
+            let entry = entry.expect("apps entry reads");
+            if !entry.file_type().expect("apps entry type").is_dir() {
+                continue;
+            }
+            let app = entry.file_name().to_string_lossy().into_owned();
+            if app == "kerf-editor" {
+                continue;
+            }
+            let manifest = entry.path().join("Cargo.toml");
+            if !manifest.is_file() {
+                continue;
+            }
+            seen.push(app.clone());
+            let text = fs::read_to_string(manifest).expect("app manifest reads");
+            found.extend(thin_app_violations(&app, &text));
+        }
+        seen.sort();
+        assert_eq!(seen, ["kerf", "kerf-mcp", "kerfd"]);
+        assert!(found.is_empty(), "{}", found.join("\n"));
+
+        let bad_kerfd = r#"
+            [dependencies]
+            kerf-bridge = { path = "../../crates/agent/kerf-bridge" }
+            kerf-tools = { path = "../../crates/agent/kerf-tools" }
+            mimalloc = "0.1"
+            [dev-dependencies]
+            editor_ui = { path = "../kerf-editor/crates/editor_ui" }
+            kerf-engine = { path = "../../crates/engine/kerf-engine" }
+        "#;
+        let mut bad = thin_app_violations("kerfd", bad_kerfd);
+        bad.sort();
+        assert_eq!(
+            bad,
+            [
+                "apps/kerfd may not depend on GUI crate `editor_ui`",
+                "apps/kerfd may not depend on `kerf-bridge` (reserved for the desktop editor)",
+                "apps/kerfd may not depend on `kerf-tools`",
+                "apps/kerfd may not depend on `mimalloc`",
+                "apps/kerfd must take `kerf-engine` with `default-features = false` so it does not pull `clap`/`mimalloc`",
+            ]
+        );
+    }
+
+    #[test]
     fn the_editor_reaches_the_engine_through_the_bridge_alone() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let manifest = fs::read_to_string(root.join("apps/kerf-editor/Cargo.toml"))
@@ -509,7 +802,7 @@ mod tests {
         let named = path_dependencies(&manifest).expect("the editor's manifest reads");
         assert!(
             named.iter().any(|path| path.ends_with("kerf-bridge"))
-                || manifest.contains("crates/surfaces/kerf-bridge"),
+                || manifest.contains("crates/agent/kerf-bridge"),
             "the editor's manifest no longer names the bridge where this test looks"
         );
         let mut found = editor_violations(&manifest).expect("the editor's manifest reads");
@@ -527,15 +820,16 @@ mod tests {
             [workspace.dependencies]
             gpui = "0.2"
             editor_ui = { path = "crates/editor_ui" }
-            kerf-bridge = { path = "../../crates/surfaces/kerf-bridge" }
-            kerf-model = { path = "../../crates/foundation/kerf-model" }
+            kerf-bridge = { path = "../../crates/agent/kerf-bridge" }
+            kerf-model = { path = "../../crates/core/kerf-model" }
+            kerf-core = { path = "../../crates/core/kerf-core" }
             kerf-compose = { path = "../../crates/engine/kerf-compose" }
 
             [dependencies]
-            kerf-mcp = { path = "../../crates/surfaces/kerf-mcp" }
+            kerf-mcp-server = { path = "../../crates/agent/kerf-mcp-server" }
 
             [dev-dependencies]
-            kerf-track = { path = "../../crates/../crates/vfx/kerf-track" }
+            kerf-track = { path = "../../crates/../crates/compute/kerf-track" }
 
             [target.'cfg(unix)'.build-dependencies]
             kerf-engine = { path = "../../crates/engine/kerf-engine" }
@@ -546,20 +840,21 @@ mod tests {
             found,
             [
                 "the editor may not depend on kerf-compose (engine): it reaches the engine through kerf-bridge",
+                "the editor may not depend on kerf-core (core): it reaches the engine through kerf-bridge",
                 "the editor may not depend on kerf-engine (engine): it reaches the engine through kerf-bridge",
-                "the editor may not depend on kerf-mcp (surfaces): it reaches the engine through kerf-bridge",
-                "the editor may not depend on kerf-track (vfx): it reaches the engine through kerf-bridge",
+                "the editor may not depend on kerf-mcp-server (agent): it reaches the engine through kerf-bridge",
+                "the editor may not depend on kerf-track (compute): it reaches the engine through kerf-bridge",
             ]
         );
 
         let subcrate_reaching_past = r#"
             [dependencies]
-            kerf-bridge = { path = "../../../../crates/surfaces/kerf-bridge" }
+            kerf-bridge = { path = "../../../../crates/agent/kerf-bridge" }
             kerf-engine = { path = "../../../../crates/engine/kerf-engine" }
             abs = { path = "/opt/kerf-engine" }
             out = { path = "../../../../../outside" }
             [dev_dependencies]
-            kerf-mcp = { path = "../../../../crates/surfaces/kerf-mcp" }
+            kerf-mcp-server = { path = "../../../../crates/agent/kerf-mcp-server" }
         "#;
         let mut sub_found = editor_violations_at(
             subcrate_reaching_past,
@@ -571,7 +866,7 @@ mod tests {
             sub_found,
             [
                 "the editor may not depend on kerf-engine (engine): it reaches the engine through kerf-bridge",
-                "the editor may not depend on kerf-mcp (surfaces): it reaches the engine through kerf-bridge",
+                "the editor may not depend on kerf-mcp-server (agent): it reaches the engine through kerf-bridge",
                 "the editor may not use an absolute path dependency (/opt/kerf-engine)",
                 "the editor path dependency (../../../../../outside) leaves the repository",
             ]
@@ -586,8 +881,8 @@ mod tests {
 
             [dependencies]
             serde = "1"
-            kerf-model = { path = "../../foundation/kerf-model" }
-            # kerf-lang = { path = "../../foundation/kerf-lang" }
+            kerf-model = { path = "../../core/kerf-model" }
+            # kerf-lang = { path = "../../core/kerf-lang" }
             inside = { path = "vendor/inside" }
 
             [dependencies.kerf-engine]
@@ -595,24 +890,24 @@ mod tests {
 
             [build-dependencies.drawing]
             package = "kerf-draw"
-            path = "../../render/kerf-draw"
+            path = "../../compute/kerf-draw"
 
             [target.'cfg(windows)'.dev-dependencies]
-            kerf-gpu = { path = "../../render/kerf-gpu" }
+            kerf-gpu = { path = "../../compute/kerf-gpu" }
 
             [target.'cfg(unix)'.dependencies.kerf-fx]
-            path = "../../effects/kerf-fx"
+            path = "../../compute/kerf-fx"
         "#;
         let mut found = path_dependencies(manifest).expect("the manifest reads");
         found.sort();
         assert_eq!(
             found,
             [
-                "../../effects/kerf-fx",
+                "../../compute/kerf-draw",
+                "../../compute/kerf-fx",
+                "../../compute/kerf-gpu",
+                "../../core/kerf-model",
                 "../../engine/kerf-engine",
-                "../../foundation/kerf-model",
-                "../../render/kerf-draw",
-                "../../render/kerf-gpu",
                 "vendor/inside",
             ]
         );
@@ -622,14 +917,14 @@ mod tests {
     fn a_path_the_workspace_gives_is_found() {
         let root = r#"
             [workspace]
-            members = ["crates/foundation/kerf-model"]
+            members = ["crates/core/kerf-model"]
 
             [workspace.dependencies]
             serde = { version = "1", features = ["derive"] }
             kerf-engine = { path = "crates/engine/kerf-engine" }
 
             [workspace.dependencies.kerf-gpu]
-            path = "crates/render/kerf-gpu"
+            path = "crates/compute/kerf-gpu"
         "#;
         assert_eq!(
             inherited_paths(root).expect("the manifest reads"),
@@ -650,27 +945,70 @@ mod tests {
     }
 
     #[test]
-    fn a_surface_may_depend_only_on_those_before_it() {
+    fn compute_domains_stay_isolated() {
         let crates = BTreeMap::from([
-            krate("kerf-skills", "surfaces", &[]),
-            krate("kerf-providers", "surfaces", &["../kerf-skills"]),
-            // kerfd comes to need what is built on it.
-            krate("kerf-runtime", "surfaces", &["../kerf-providers"]),
-            krate(
-                "kerf-bridge",
-                "surfaces",
-                &["../kerf-runtime", "../kerf-providers"],
-            ),
-            // One of the last row is built on the other.
-            krate("kerf-cli", "surfaces", &["../kerf-bridge"]),
-            krate("kerf-new", "surfaces", &["../kerf-skills"]),
+            krate("kerf-draw", "compute", &[]),
+            krate("kerf-gpu", "compute", &["../kerf-draw", "../kerf-sim"]),
+            krate("kerf-raster-fx", "compute", &[]),
+            krate("kerf-fx", "compute", &["../kerf-raster-fx", "../kerf-gpu"]),
+            // Illegal cross-domain edge: motion depending on vfx (while motion -> sim is legal).
+            krate("kerf-track", "compute", &["../kerf-draw"]),
+            krate("kerf-motion", "compute", &["../kerf-sim", "../kerf-track"]),
+            // Illegal rank reversal within motion: rank 0 depending on rank 1.
+            krate("kerf-sim", "compute", &["../kerf-motion"]),
+            // Unknown compute crate.
+            krate("kerf-new", "compute", &["../kerf-draw"]),
         ]);
         assert_eq!(
             violations(&crates),
             [
-                "kerf-cli may not depend on kerf-bridge, which is not before it in SURFACES",
-                "kerf-new (surfaces) is in no row of SURFACES; give it one in kerf-layers",
-                "kerf-runtime may not depend on kerf-providers, which is not before it in SURFACES",
+                "kerf-gpu (compute) may not depend on kerf-sim (compute): violates COMPUTE_SLOTS domain isolation",
+                "kerf-motion (compute) may not depend on kerf-track (compute): violates COMPUTE_SLOTS domain isolation",
+                "kerf-new (compute) has no slot in COMPUTE_SLOTS; give it one in kerf-layers",
+                "kerf-sim (compute) may not depend on kerf-motion (compute): violates COMPUTE_SLOTS domain isolation",
+            ]
+        );
+    }
+
+    #[test]
+    fn core_edit_crates_stay_above_primitives_and_compute() {
+        let crates = BTreeMap::from([
+            krate("kerf-core", "core", &[]),
+            krate("kerf-collab", "core", &[]),
+            krate("kerf-model", "core", &["../kerf-core"]),
+            krate("kerf-draw", "compute", &["../../core/kerf-collab"]),
+        ]);
+        assert_eq!(
+            violations(&crates),
+            [
+                "kerf-draw (compute) may not depend on kerf-collab (core): edit/document-mutation crates sit above pure primitives and compute",
+                "kerf-model (core) may not depend on kerf-core (core): edit/document-mutation crates sit above pure primitives and compute",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_agent_crate_may_depend_only_on_those_before_it() {
+        let crates = BTreeMap::from([
+            krate("kerf-skills", "agent", &[]),
+            krate("kerf-providers", "agent", &["../kerf-skills"]),
+            // kerf-runtime comes to need what is built on it.
+            krate("kerf-runtime", "agent", &["../kerf-providers"]),
+            krate(
+                "kerf-bridge",
+                "agent",
+                &["../kerf-runtime", "../kerf-providers"],
+            ),
+            // Same row cannot depend on itself/peer.
+            krate("kerf-qc", "agent", &["../kerf-providers"]),
+            krate("kerf-new", "agent", &["../kerf-skills"]),
+        ]);
+        assert_eq!(
+            violations(&crates),
+            [
+                "kerf-new (agent) is in no row of AGENT_ROWS; give it one in kerf-layers",
+                "kerf-qc may not depend on kerf-providers, which is not before it in AGENT_ROWS",
+                "kerf-runtime may not depend on kerf-providers, which is not before it in AGENT_ROWS",
             ]
         );
     }
@@ -681,7 +1019,7 @@ mod tests {
             krate("kerf-engine", "engine", &[]),
             krate(
                 "kerf-model",
-                "foundation",
+                "core",
                 &[
                     // Its own folder, which the rule is not about.
                     "vendor/inside",
@@ -703,10 +1041,10 @@ mod tests {
         assert_eq!(
             violations(&crates),
             [
-                "kerf-model (foundation) may not depend on kerf-engine (engine)",
-                "kerf-model (foundation) may not depend on kerf-engine (engine)",
-                "kerf-model (foundation) may not depend on kerf-engine (engine)",
-                "kerf-model (foundation) may not depend on kerf-engine (engine)",
+                "kerf-model (core) may not depend on kerf-engine (engine)",
+                "kerf-model (core) may not depend on kerf-engine (engine)",
+                "kerf-model (core) may not depend on kerf-engine (engine)",
+                "kerf-model (core) may not depend on kerf-engine (engine)",
                 "kerf-model names ../../../vendor/kerf-engine, which is not a crate",
                 "kerf-model names ../../engine/kerf-engine/src, which is not a crate",
                 "kerf-model names ../../../../elsewhere, which is not a crate",
@@ -719,7 +1057,7 @@ mod tests {
     fn a_manifest_that_does_not_read_is_said() {
         let crates = BTreeMap::from([(
             "kerf-model".to_owned(),
-            ("foundation".to_owned(), "[dependencies".to_owned()),
+            ("core".to_owned(), "[dependencies".to_owned()),
         )]);
         let found = violations(&crates);
         assert_eq!(found.len(), 1, "{found:?}");
@@ -735,7 +1073,7 @@ mod tests {
             (
                 "kerf-protocol".to_owned(),
                 (
-                    "foundation".to_owned(),
+                    "core".to_owned(),
                     "[dependencies]\nff = { package = \"ffmpeg-next\", version = \"9\" }\n"
                         .to_owned(),
                 ),
@@ -743,7 +1081,7 @@ mod tests {
             (
                 "kerf-providers".to_owned(),
                 (
-                    "surfaces".to_owned(),
+                    "agent".to_owned(),
                     "[dependencies]\nkerf-engine = { path = \"../../engine/kerf-engine\", default-features = false }\n"
                         .to_owned(),
                 ),
@@ -751,7 +1089,7 @@ mod tests {
             (
                 "kerf-generate".to_owned(),
                 (
-                    "surfaces".to_owned(),
+                    "agent".to_owned(),
                     "[build-dependencies]\nkerf-compose = { path = \"../../engine/kerf-compose\" }\n"
                         .to_owned(),
                 ),
@@ -759,15 +1097,22 @@ mod tests {
             (
                 "kerf-gpu".to_owned(),
                 (
-                    "render".to_owned(),
-                    "[dependencies]\ndraw = { package = \"kerf-draw\", path = \"../kerf-draw\", default-features = false }\nkerf-text = { path = \"../../foundation/kerf-text\" }\n[features]\nweird = [\"draw/text\"]\n"
+                    "compute".to_owned(),
+                    "[dependencies]\ndraw = { package = \"kerf-draw\", path = \"../kerf-draw\", default-features = false }\nkerf-text = { path = \"../../core/kerf-text\" }\n[features]\nweird = [\"draw/text\"]\n"
                         .to_owned(),
+                ),
+            ),
+            (
+                "kerf-mcp-server".to_owned(),
+                (
+                    "agent".to_owned(),
+                    "[dependencies]\nmimalloc = \"0.1\"\n".to_owned(),
                 ),
             ),
             (
                 "kerf-runtime".to_owned(),
                 (
-                    "surfaces".to_owned(),
+                    "agent".to_owned(),
                     "[dependencies]\nkerf-engine = { path = \"../../engine/kerf-engine\" }\n"
                         .to_owned(),
                 ),
@@ -777,11 +1122,12 @@ mod tests {
         assert_eq!(
             found,
             [
-                "kerf-generate (surfaces) may not depend on heavy crate `kerf-compose`",
+                "kerf-generate (agent) may not depend on heavy crate `kerf-compose`",
                 "kerf-gpu may not enable `kerf-draw`'s `text` feature",
                 "kerf-gpu may not depend on `kerf-text`",
-                "kerf-protocol (foundation) may not depend on heavy crate `ffmpeg-next`",
-                "kerf-providers (surfaces) may not depend on heavy crate `kerf-engine`",
+                "kerf-mcp-server (agent) may not depend on heavy crate `mimalloc`",
+                "kerf-protocol (core) may not depend on heavy crate `ffmpeg-next`",
+                "kerf-providers (agent) may not depend on heavy crate `kerf-engine`",
                 "kerf-runtime must take `kerf-engine` with `default-features = false` so it does not pull `clap`/`mimalloc`",
             ]
         );

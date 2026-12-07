@@ -36,12 +36,13 @@ off. The next request starts it again.
 what is written, warnings and errors otherwise; `kerfd` takes it from the
 environment it starts with.
 
-A crate's folder under `crates/` says what it may depend on, and the areas may
-not depend on each other, so each can be rewritten alone; `tools/kerf-layers`
-fails the tests otherwise. The crates of `surfaces` keep an order among
-themselves there as well: `kerfd` and the services know none of the others,
-and the editor's bridge and the `kerf` command, which gather them all, come
-last.
+A crate's folder under `crates/` (`core`, `compute`, `engine`, `agent`) says
+what it may depend on, and compute domains (`effects`, `motion`, `vfx`, `image`,
+`color`) may not depend on each other, so each can be rewritten alone;
+`tools/kerf-layers` fails the tests otherwise. The crates of `agent` keep an
+order among themselves there as well (`kerf-runtime` and the services first,
+`kerf-bridge` last), while thin executable shells (`kerf`, `kerfd`, `kerf-mcp`,
+`kerf-editor`) live under `apps/`.
 
 Renders, previews, and playback all draw from the same document, with media
 paths resolved against the project, and sound crossfades play across their cuts
@@ -97,7 +98,7 @@ playbooks are data in `skills/*/SKILL.md`.
 ## Build and run
 
 ```bash
-cargo build --release -p kerf-runtime --bin kerfd
+cargo build --release -p kerfd --bin kerfd
 cargo build --release -p kerf-editor --bin kerf-editor
 cargo build --release -p kerf-cli --bin kerf
 cargo build --release -p kerf-mcp --bin kerf-mcp
@@ -600,12 +601,12 @@ Neither file has been opened in those editors yet: the `.otio` is checked
 against OpenTimelineIO 0.18.1 itself, which reads it as the timeline
 written and holds it equal to the one its own writer makes, and the
 `.fcpxml` against Apple's DTD for version 1.9 and the format's rules
-(`crates/edit/kerf-interchange/tests`). Treat a first import as a check, and
+(`crates/core/kerf-interchange/tests`). Treat a first import as a check, and
 read the list.
 
 Kerf writes no other OpenTimelineIO format (`otioz`, or an adapter plugin's)
 and runs no Python. The check against OpenTimelineIO itself runs in the tests,
-through `crates/edit/kerf-interchange/tests/interchange/otio_bridge.py`, with
+through `crates/core/kerf-interchange/tests/interchange/otio_bridge.py`, with
 a Python that has `opentimelineio` (`KERF_OTIO_PYTHON`, else `python3`);
 without one, that check is skipped.
 

@@ -1566,7 +1566,7 @@ mod tests {
             let folder = dir.path().join(folder);
             fs::create_dir_all(&folder).unwrap();
             let font = folder.join("font.ttf");
-            let inter = include_bytes!("../../../../foundation/kerf-text/fonts/Inter-Medium.ttf");
+            let inter = include_bytes!("../../../../core/kerf-text/fonts/Inter-Medium.ttf");
             fs::write(&font, inter).unwrap();
             let sheet = folder.join("sheet.jpg");
             create_labelled_contact_sheet(&paths, &sheet, 2, &labels, &font).unwrap();

@@ -142,7 +142,7 @@ try {
         Write-Host "GPUI's shaders are compiled with $env:GPUI_FXC_PATH"
         Invoke-Tool cargo build --release -p kerf-editor --bin kerf-editor
         Invoke-Tool cargo build --release -p kerf-cli --bin kerf
-        Invoke-Tool cargo build --release -p kerf-runtime --bin kerfd
+        Invoke-Tool cargo build --release -p kerfd --bin kerfd
         Invoke-Tool cargo build --release -p kerf-mcp --bin kerf-mcp
     }
 

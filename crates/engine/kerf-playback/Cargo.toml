@@ -16,10 +16,10 @@ native-audio = ["dep:cpal", "dep:windows-sys"]
 
 [dependencies]
 cpal = { version = "0.15.3", optional = true }
-kerf-compose = { path = "../../engine/kerf-compose" }
-kerf-core = { path = "../../engine/kerf-core" }
-kerf-fx = { path = "../../effects/kerf-fx" }
-kerf-model = { path = "../../foundation/kerf-model" }
+kerf-compose = { path = "../kerf-compose" }
+kerf-core = { path = "../../core/kerf-core" }
+kerf-fx = { path = "../../compute/kerf-fx" }
+kerf-model = { path = "../../core/kerf-model" }
 ffmpeg-next = { workspace = true, features = [
     "codec",
     "filter",
@@ -34,8 +34,8 @@ thiserror.workspace = true
 windows-sys = { workspace = true, optional = true, features = ["Win32_System_Com"] }
 
 [dev-dependencies]
-kerf-lang = { path = "../../foundation/kerf-lang" }
-kerf-model = { path = "../../foundation/kerf-model" }
+kerf-lang = { path = "../../core/kerf-lang" }
+kerf-model = { path = "../../core/kerf-model" }
 tempfile.workspace = true
 
 [lints]

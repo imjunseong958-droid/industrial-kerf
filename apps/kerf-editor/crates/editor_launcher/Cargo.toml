@@ -16,9 +16,9 @@ test = false
 editor_state = { path = "../editor_state" }
 editor_ui = { path = "../editor_ui" }
 editor_session = { path = "../editor_session" }
-kerf-bridge = { path = "../../../../crates/surfaces/kerf-bridge" }
-kerf-generate = { path = "../../../../crates/surfaces/kerf-generate" }
-kerf-paths = { path = "../../../../crates/foundation/kerf-paths" }
+kerf-bridge = { path = "../../../../crates/agent/kerf-bridge" }
+kerf-generate = { path = "../../../../crates/agent/kerf-generate" }
+kerf-paths = { path = "../../../../crates/core/kerf-paths" }
 gpui.workspace = true
 log.workspace = true
 serde_json.workspace = true

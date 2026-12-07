@@ -22,7 +22,7 @@ mode="${1:-all}"
 
 build_cli() {
     cargo build --release -p kerf-cli --bin kerf
-    cargo build --release -p kerf-runtime --bin kerfd
+    cargo build --release -p kerfd --bin kerfd
     cargo build --release -p kerf-mcp --bin kerf-mcp
 }
 

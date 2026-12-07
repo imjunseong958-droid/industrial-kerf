@@ -2,7 +2,7 @@
 //!
 //! The supervision itself is `kerf_sidecar`'s, re-exported here: the process group or job
 //! each sidecar runs in, how a cancelled one is asked to end and then killed, and the
-//! termination signals passed on to them. It lives in `foundation` so that crates below the
+//! termination signals passed on to them. It lives in `core` so that crates below the
 //! engine run theirs through the same list of running sidecars.
 //!
 //! `run` runs one to its end, reading its stderr. A program that is
