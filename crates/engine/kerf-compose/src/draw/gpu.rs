@@ -3389,13 +3389,23 @@ impl Drawing {
                 // A frame as it decoded, in linear light. Another clip that shows the same frame
                 // takes the bytes that went up for this one.
                 let alpha = decoded.alpha;
-                let mut taken = |held: &Arc<ffmpeg_next::frame::Video>| {
+                let mut taken = |held: &Arc<crate::footage::VideoFrame>| {
                     frame.decoded(held, |rgba| {
                         if (rgba.width(), rgba.height()) != size {
                             return None;
                         }
                         let stride = rgba.stride(0) as u32;
-                        Some(match (decoded.deep, crate::footage::yuv_of(rgba)) {
+                        let yuv = crate::footage::yuv_of(rgba).map(|p| kerf_gpu::Yuv {
+                            planes: p.planes,
+                            strides: p.strides,
+                            size: p.size,
+                            chroma_shift: p.chroma_shift,
+                            bits: p.bits,
+                            matrix: p.matrix,
+                            full_range: p.full_range,
+                            chroma_smooth: p.chroma_smooth,
+                        });
+                        Some(match (decoded.deep, yuv) {
                             (Some(input), Some(yuv)) => AsDecoded::Yuv16(yuv, input),
                             (None, Some(yuv)) => AsDecoded::Yuv(yuv),
                             (Some(input), None) => AsDecoded::Rgba16 {

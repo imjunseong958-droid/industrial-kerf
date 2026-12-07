@@ -27,8 +27,8 @@ Default resource limits:
 
 A render encodes its picture a stretch of about four seconds at a time and keeps the stretches,
 and its sound beside them (each clip's decoded, and the AAC in pieces of 22 seconds), so rendering
-again after an edit encodes only what the edit touched and joins the rest (`src/render/sections.rs`,
-`src/render/kept_sound.rs`). `KERF_SECTION_CACHE` names their folder, or `off` encodes every render
+again after an edit encodes only what the edit touched and joins the rest (`../kerf-render/src/sections.rs`,
+`../kerf-render/src/kept_sound.rs`). `KERF_SECTION_CACHE` names their folder, or `off` encodes every render
 whole; `KERF_SECTION_CACHE_GB` is how much they may take, 10 unless told. `cargo run --release
 --example export_bench` says where a render's time goes.
 

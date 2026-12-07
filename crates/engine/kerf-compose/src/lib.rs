@@ -8,30 +8,14 @@ mod alone;
 mod disk;
 mod domains;
 mod draw;
-mod footage;
+pub(crate) use kerf_decode::footage;
 mod frames;
-pub mod ramps;
-mod sound;
+pub use kerf_decode::ramps;
+pub(crate) use kerf_decode::sound;
 
 use kerf_model::{Catalog, Project, Rate, Time};
 
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum ComposeError {
-    #[error("{0}")]
-    Invalid(String),
-    #[error("{entity}: {what} cannot be drawn yet")]
-    Unsupported { entity: String, what: String },
-}
-
-impl ComposeError {
-    /// The clip, transition, or sequence the error is about.
-    pub fn entity(&self) -> Option<&str> {
-        match self {
-            Self::Unsupported { entity, .. } => Some(entity),
-            Self::Invalid(_) => None,
-        }
-    }
-}
+pub use kerf_core::ComposeError;
 
 /// Where frames are drawn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

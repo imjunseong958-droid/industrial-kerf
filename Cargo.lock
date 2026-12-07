@@ -3801,6 +3801,7 @@ dependencies = [
  "ffmpeg-next",
  "kerf-color",
  "kerf-core",
+ "kerf-decode",
  "kerf-draw",
  "kerf-fx",
  "kerf-geom",
@@ -3810,7 +3811,6 @@ dependencies = [
  "kerf-model",
  "kerf-motion",
  "kerf-paths",
- "kerf-raster",
  "kerf-sim",
  "kerf-text",
  "log",
@@ -3819,7 +3819,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3830,6 +3829,22 @@ dependencies = [
  "kerf-model",
  "serde",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "kerf-decode"
+version = "0.1.7"
+dependencies = [
+ "ffmpeg-next",
+ "kerf-color",
+ "kerf-core",
+ "kerf-draw",
+ "kerf-fx",
+ "kerf-model",
+ "kerf-paths",
+ "kerf-raster",
+ "log",
+ "tempfile",
 ]
 
 [[package]]
@@ -3881,30 +3896,22 @@ version = "0.1.7"
 dependencies = [
  "anyhow",
  "clap",
- "hex",
  "kerf-color",
  "kerf-compose",
  "kerf-core",
- "kerf-generate-api",
- "kerf-geom",
  "kerf-lang",
+ "kerf-media",
  "kerf-model",
- "kerf-paths",
- "kerf-raster",
+ "kerf-recipe",
+ "kerf-render",
  "kerf-sidecar",
- "kerf-text",
+ "kerf-solve",
  "kerf-track",
- "log",
+ "kerf-world",
  "mimalloc",
- "png 0.18.1",
- "rayon",
- "regex",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
- "thiserror 2.0.21",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4079,6 +4086,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "kerf-media"
+version = "0.1.7"
+dependencies = [
+ "hex",
+ "kerf-core",
+ "kerf-generate-api",
+ "kerf-lang",
+ "kerf-model",
+ "kerf-paths",
+ "kerf-sidecar",
+ "log",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "kerf-model"
 version = "0.1.7"
 dependencies = [
@@ -4181,6 +4209,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "kerf-recipe"
+version = "0.1.7"
+dependencies = [
+ "hex",
+ "kerf-compose",
+ "kerf-core",
+ "kerf-generate-api",
+ "kerf-lang",
+ "kerf-media",
+ "kerf-model",
+ "kerf-render",
+ "log",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
+name = "kerf-render"
+version = "0.1.7"
+dependencies = [
+ "hex",
+ "kerf-color",
+ "kerf-compose",
+ "kerf-core",
+ "kerf-lang",
+ "kerf-media",
+ "kerf-model",
+ "kerf-paths",
+ "kerf-sidecar",
+ "kerf-text",
+ "kerf-track",
+ "log",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "kerf-runtime"
 version = "0.1.7"
 dependencies = [
@@ -4260,6 +4330,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "kerf-solve"
+version = "0.1.7"
+dependencies = [
+ "kerf-color",
+ "kerf-compose",
+ "kerf-core",
+ "kerf-geom",
+ "kerf-lang",
+ "kerf-media",
+ "kerf-model",
+ "kerf-raster",
+ "kerf-render",
+ "kerf-sidecar",
+ "kerf-track",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "kerf-text"
 version = "0.1.7"
 dependencies = [
@@ -4314,6 +4405,18 @@ dependencies = [
  "kerf-geom",
  "kerf-raster",
  "rayon",
+]
+
+[[package]]
+name = "kerf-world"
+version = "0.1.7"
+dependencies = [
+ "kerf-geom",
+ "kerf-media",
+ "png 0.18.1",
+ "rayon",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

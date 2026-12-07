@@ -9,6 +9,7 @@ description = "Kerf's compositor: a sequence drawn frame by frame in linear ligh
 [dependencies]
 kerf-color = { path = "../../core/kerf-color" }
 kerf-core = { path = "../../core/kerf-core" }
+kerf-decode = { path = "../kerf-decode" }
 kerf-draw = { path = "../../compute/kerf-draw" }
 kerf-fx = { path = "../../compute/kerf-fx" }
 kerf-geom = { path = "../../core/kerf-geom" }
@@ -18,21 +19,19 @@ kerf-model = { path = "../../core/kerf-model" }
 kerf-motion = { path = "../../compute/kerf-motion" }
 kerf-sim = { path = "../../compute/kerf-sim" }
 kerf-paths = { path = "../../core/kerf-paths" }
-kerf-raster = { path = "../../compute/kerf-raster" }
+log.workspace = true
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
+rayon.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+[dev-dependencies]
 ffmpeg-next = { workspace = true, features = [
     "codec",
     "filter",
     "format",
     "software-scaling",
 ] }
-log.workspace = true
-lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
-rayon.workspace = true
-serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
-thiserror.workspace = true
-
-[dev-dependencies]
 kerf-text = { path = "../../core/kerf-text" }
 kerf-lang = { path = "../../core/kerf-lang" }
 tempfile.workspace = true

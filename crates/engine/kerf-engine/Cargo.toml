@@ -4,11 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Kerf media engine: probe, encode, compile, render, proxy, and transcription"
+description = "Kerf media engine facade: media, world, render, recipe, and 4D solvers"
 
 [features]
 default = ["cli"]
-cli = ["dep:anyhow", "dep:clap", "dep:mimalloc"]
+cli = ["dep:anyhow", "dep:clap", "dep:mimalloc", "dep:serde"]
 
 [lib]
 name = "kerf_engine"
@@ -22,36 +22,23 @@ required-features = ["cli"]
 [dependencies]
 anyhow = { workspace = true, optional = true }
 clap = { workspace = true, features = ["derive"], optional = true }
-kerf-color = { path = "../../core/kerf-color" }
-kerf-compose = { path = "../kerf-compose" }
-# What a model is asked, as the Kerf generation API says it.
-kerf-generate-api = { path = "../../core/kerf-generate-api" }
 kerf-core = { path = "../../core/kerf-core" }
-kerf-geom = { path = "../../core/kerf-geom" }
-kerf-lang = { path = "../../core/kerf-lang" }
+kerf-media = { path = "../kerf-media" }
 kerf-model = { path = "../../core/kerf-model" }
-kerf-paths = { path = "../../core/kerf-paths" }
-kerf-raster = { path = "../../compute/kerf-raster" }
-kerf-sidecar = { path = "../../core/kerf-sidecar" }
-kerf-text = { path = "../../core/kerf-text" }
+kerf-recipe = { path = "../kerf-recipe" }
+kerf-render = { path = "../kerf-render" }
+kerf-solve = { path = "../kerf-solve" }
 kerf-track = { path = "../../compute/kerf-track" }
-hex.workspace = true
-log.workspace = true
+kerf-world = { path = "../kerf-world" }
 mimalloc = { workspace = true, optional = true }
-rayon.workspace = true
-# Textures a scene script asks for are written as PNG (`kerf scene`).
-png = "0.18"
-regex = "1"
-serde = { workspace = true, features = ["derive"] }
-# Specs carry numbers that are read back to the bit (`kerf world cage`, `world track`).
+serde = { workspace = true, optional = true }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
-sha2.workspace = true
-thiserror.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [dev-dependencies]
+kerf-color = { path = "../../core/kerf-color" }
+kerf-compose = { path = "../kerf-compose" }
+kerf-lang = { path = "../../core/kerf-lang" }
+kerf-sidecar = { path = "../../core/kerf-sidecar" }
 tempfile.workspace = true
 
 [lints]
