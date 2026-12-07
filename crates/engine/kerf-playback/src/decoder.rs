@@ -9,33 +9,66 @@ use ffmpeg_next as ffmpeg;
 use ffmpeg_next::format::context::Input;
 use ffmpeg_next::util::format::Pixel;
 use ffmpeg_next::{decoder, filter, media};
-use kerf_fx::RasterStack;
-use kerf_model::{Rate, Time};
+use kerf_model::{Mask, Rate, Time};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// A clip's masks and raster effects, run on each picture before it is
-/// letterboxed into the frame: the masks cut it as the compositor cuts a
-/// layer, and the effects run as a render's bake runs them.
+/// A clip's masks, run on each picture before it is letterboxed into the frame:
+/// the masks cut it as the compositor cuts a layer over black.
 struct Live {
-    stack: RasterStack,
-    fps: f64,
+    masks: Vec<Mask>,
+    layer_size: [f64; 2],
 }
 
 impl Live {
-    fn for_clip(clip: &PlaybackClip, fps: f64) -> Result<Option<Self>, PlaybackError> {
+    fn for_clip(clip: &PlaybackClip) -> Option<Self> {
         let (width, height) = clip.layer;
         if width == 0 || height == 0 {
-            return Ok(None);
+            return None;
         }
-        let stack = RasterStack::new(&clip.effects, width, height, clip.seed)
-            .map_err(PlaybackError::InvalidProject)?
-            .with_masks(&clip.masks);
-        if stack.is_empty() {
-            return Ok(None);
+        let masks: Vec<Mask> = clip
+            .masks
+            .iter()
+            .filter(|mask| kerf_draw::mask::cuts(mask))
+            .cloned()
+            .collect();
+        if masks.is_empty() {
+            return None;
         }
-        Ok(Some(Self { stack, fps }))
+        Some(Self {
+            masks,
+            layer_size: [f64::from(width), f64::from(height)],
+        })
+    }
+
+    fn apply(&self, rgba: &mut [u8], width: u32, height: u32, at: Time) {
+        let scale = f64::from(width) / self.layer_size[0];
+        kerf_cut(rgba, width, height, &self.masks, self.layer_size, scale, at);
+    }
+}
+
+/// Cut opaque straight RGBA by `masks` as Kerf's renderer cuts a picture
+/// over black: each pixel's light weighed by its coverage.
+fn kerf_cut(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    masks: &[Mask],
+    layer_size: [f64; 2],
+    scale: f64,
+    at: Time,
+) {
+    let flat = kerf_draw::mask::prepare(masks, (layer_size[0], layer_size[1]), scale, at);
+    let Some(coverage) = kerf_draw::mask::coverage(&flat, width as usize, height as usize) else {
+        return;
+    };
+    let decode = kerf_draw::color::decode_table();
+    for (pixel, covered) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(coverage) {
+        for channel in &mut pixel[..3] {
+            *channel = kerf_draw::color::encode(decode[usize::from(*channel)] * covered);
+        }
+        pixel[3] = 255;
     }
 }
 
@@ -174,7 +207,7 @@ impl VideoDecoder {
             served: 0,
             epoch,
             serve_epoch,
-            live: Live::for_clip(clip, timeline.fps)?,
+            live: Live::for_clip(clip),
         };
         decoder.aim(timeline, timeline_time);
         let graph = match decoder.build_filter(timeline, source) {
@@ -234,7 +267,7 @@ impl VideoDecoder {
         self.release_early = release_early;
         self.preview_graph = release_early;
         self.serve_epoch = serve_epoch;
-        self.live = Live::for_clip(clip, timeline.fps)?;
+        self.live = Live::for_clip(clip);
         let was_eof = self.eof;
         let sought = self.aim(timeline, timeline_time);
         if was_eof && !sought {
@@ -488,7 +521,7 @@ impl VideoDecoder {
             ) => {
                 let mut rgba = rgba.clone();
                 if let Some(live) = live {
-                    live.stack.apply(&mut rgba, *width, *height, at, live.fps);
+                    live.apply(&mut rgba, *width, *height, at);
                 }
                 letterbox(&rgba, *width, *height, self.width, self.height).into()
             }

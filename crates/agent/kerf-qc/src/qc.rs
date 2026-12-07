@@ -433,9 +433,7 @@ pub(crate) const EMPTY_SEQUENCE: &str = "sequence.empty";
 /// and what an editor would catch in the cut. `project` has its media paths
 /// resolved; `dir` is the project, whose transcripts show where words are.
 pub fn check(project: &Project, dir: &Path) -> CheckReport {
-    let catalog =
-        kerf_model::look::load_project_catalog(dir).unwrap_or_else(|_| Catalog::bundled_arc());
-    check_with_catalog(project, &catalog, dir)
+    check_with_catalog(project, Catalog::builtin(), dir)
 }
 
 /// [`check`] using an explicit project-scoped `catalog`.

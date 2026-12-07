@@ -446,8 +446,7 @@ fn render(
 ) -> Result<(), RuntimeError> {
     let encoding = Encoding::of(job, draft)?;
     let draft = draft && encoding.preset == RenderPreset::Standard;
-    let catalog = kerf_model::look::load_project_catalog(directory)
-        .unwrap_or_else(|_| kerf_model::Catalog::bundled_arc());
+    let catalog = kerf_model::Catalog::builtin_arc();
     let mut project = kernel::parse(document, &catalog)?;
     if draft {
         kernel::use_proxies(&mut project, directory);

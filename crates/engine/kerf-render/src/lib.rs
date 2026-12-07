@@ -224,19 +224,15 @@ pub struct RenderOptions {
     pub frame_cache: CacheFolder,
     /// Where the stretches encoded are kept, and joined again where nothing in them changed.
     pub section_cache: CacheFolder,
-    /// Project-scoped catalog (with project-local looks) to expand and render with.
-    /// When `None`, loads looks from `project_dir` if set, otherwise uses [`Catalog::bundled_arc`].
+    /// Catalog to render with. When `None`, uses [`kerf_model::Catalog::builtin_arc`].
     pub catalog: Option<Arc<kerf_model::Catalog>>,
 }
 
 impl RenderOptions {
     pub fn resolved_catalog(&self) -> Arc<kerf_model::Catalog> {
-        self.catalog.clone().unwrap_or_else(|| {
-            self.project_dir
-                .as_deref()
-                .and_then(|dir| kerf_model::look::load_project_catalog(dir).ok())
-                .unwrap_or_else(kerf_model::Catalog::bundled_arc)
-        })
+        self.catalog
+            .clone()
+            .unwrap_or_else(kerf_model::Catalog::builtin_arc)
     }
 }
 

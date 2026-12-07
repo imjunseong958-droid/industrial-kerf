@@ -1,7 +1,7 @@
 //! Edits that move a clip's edges or what it shows of its source: trims, rolls, slips, slides,
 //! and changes of speed, which keep the source range and change the duration.
 
-use super::{fail, keep_looks, Edge, Editor, Outcome};
+use super::{fail, Edge, Editor, Outcome};
 use crate::id::Id;
 use crate::model::{Clip, Content};
 use crate::speed::Speed;
@@ -84,7 +84,6 @@ impl Editor<'_> {
                 }
             }
         }
-        let (rate, catalog) = (self.project.sequences[s].rate, self.catalog);
         for id in &members {
             let member = self.find(id);
             let found = self.project.clip_at_mut(member);
@@ -92,7 +91,6 @@ impl Editor<'_> {
                 Edge::Out => found.move_tail(delta),
                 Edge::In => {
                     found.move_head(delta);
-                    keep_looks(found, delta, rate, catalog);
                     if ripple {
                         found.start -= delta;
                     }
@@ -189,10 +187,8 @@ impl Editor<'_> {
             self.project.clip_at_mut(a).move_tail(delta);
             self.check_source(a)?;
             let b = self.find(&incoming);
-            let (rate, catalog) = (self.project.sequences[b.sequence].rate, self.catalog);
             let found = self.project.clip_at_mut(b);
             found.move_head(delta);
-            keep_looks(found, delta, rate, catalog);
             self.check_source(b)?;
             self.mark_clip_layout_changed(&outgoing);
             self.mark_clip_layout_changed(&incoming);
@@ -311,13 +307,9 @@ impl Editor<'_> {
                 continue;
             }
             let n = self.find(&neighbor);
-            let (rate, catalog) = (self.project.sequences[n.sequence].rate, self.catalog);
             let found = self.project.clip_at_mut(n);
             match edge {
-                Edge::In => {
-                    found.move_head(delta);
-                    keep_looks(found, delta, rate, catalog);
-                }
+                Edge::In => found.move_head(delta),
                 Edge::Out => found.move_tail(delta),
             }
             self.check_source(n)?;

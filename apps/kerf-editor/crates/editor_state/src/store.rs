@@ -735,8 +735,6 @@ pub struct EditorState {
     /// The preset file last read (`preset_inspect`): its path, and what it
     /// holds.
     pub inspected_preset: Option<(String, PresetInspection)>,
-    /// Saved effects looks from `presets/looks/` (`preset_library`).
-    pub looks: Vec<event::LookEntry>,
     /// Latest HDR/SDR scope signal status (`scope_signal`).
     pub scope_status: Option<event::SignalStatus>,
     /// The last `media_status`.
@@ -1535,29 +1533,6 @@ impl EditorState {
                 self.preset_exists = None;
                 self.notify(&format!("Saved preset {path}"), false);
                 self.log("preset", path);
-                Change::Notice
-            }
-            Event::PresetLibrary(library) => {
-                self.looks = library.looks.clone();
-                Change::Other
-            }
-            Event::LookSaved { id, path, .. } => {
-                let shown = if id.is_empty() {
-                    path.as_str()
-                } else {
-                    id.as_str()
-                };
-                self.notify(&format!("Saved look “{shown}”"), false);
-                self.log("look", path);
-                Change::Notice
-            }
-            Event::LookApplied { fx, path, .. } => {
-                let shown = if fx.is_empty() {
-                    path.as_str()
-                } else {
-                    fx.as_str()
-                };
-                self.notify(&format!("Applied look “{shown}”"), false);
                 Change::Notice
             }
             Event::ScopeSignal { status } => {

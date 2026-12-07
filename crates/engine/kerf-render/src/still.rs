@@ -243,9 +243,8 @@ pub fn missing_glyph_warnings(project: &Project) -> Vec<String> {
     warnings
 }
 
-/// Parse a `.kerf` document from disk, load its project-local looks into a scoped `Arc<Catalog>`
-/// and register project fonts, and resolve relative media and effect file paths against the
-/// document's absolute folder.
+/// Parse a `.kerf` document from disk with the built-in catalog, register project fonts,
+/// and resolve relative media and effect file paths against the document's absolute folder.
 pub fn load_project_document_with_catalog(
     path: &Path,
 ) -> Result<(Project, Arc<Catalog>, Vec<kerf_model::Diagnostic>)> {
@@ -256,7 +255,7 @@ pub fn load_project_document_with_catalog(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let catalog = kerf_model::look::load_project_catalog(folder).map_err(EngineError::msg)?;
+    let catalog = Catalog::builtin_arc();
     install_project_fonts(folder);
     let mut document = kerf_lang::parse_document(&text, &catalog).map_err(|errors| {
         let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();

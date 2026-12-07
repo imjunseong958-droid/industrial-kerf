@@ -5,8 +5,8 @@ use kerf_core::program::{
     compile_program, program_sequence, program_sound, ProgramError, ProgramOptions, ProgramSound,
 };
 use kerf_model::{
-    Catalog, Clip, Content, Domain, Effect, Id, Mask, Param, ParamType, Project, Rate, Sequence,
-    Time, TimeChain, TimeMap, TrackKind, Value,
+    Catalog, Clip, Content, Domain, Effect, Id, Mask, Param, Project, Rate, Sequence, Time,
+    TimeChain, TimeMap, TrackKind, Value,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -222,19 +222,15 @@ impl PlaybackTimeline {
         project: &Project,
         sequence_id: Option<&str>,
     ) -> Result<Self, PlaybackError> {
-        Self::from_project_sequence_with_catalog(project, Catalog::bundled(), sequence_id)
+        Self::from_project_sequence_with_catalog(project, Catalog::builtin(), sequence_id)
     }
 
-    /// [`Self::from_project_sequence`] using an explicit project-scoped `catalog`.
+    /// [`Self::from_project_sequence`] using an explicit `catalog`.
     pub fn from_project_sequence_with_catalog(
         project: &Project,
         catalog: &Catalog,
         sequence_id: Option<&str>,
     ) -> Result<Self, PlaybackError> {
-        // Looks play as the built-ins they stand for.
-        let expanded =
-            kerf_model::look::expand(project, catalog).map_err(PlaybackError::InvalidProject)?;
-        let project = &expanded;
         let sequence = sequence_id
             .and_then(|id| project.sequence(id))
             .or_else(|| project.sequences.first());
@@ -431,15 +427,6 @@ impl PlaybackTimeline {
     }
 }
 
-/// Whether an effect is a raster effect, which playback runs itself.
-fn raster(effect: &Effect) -> bool {
-    kerf_fx::is_raster(effect.fx.as_str())
-}
-
-/// Raster effect categories playback cannot run on the one picture it holds,
-/// as keys and mattes make parts of it transparent.
-const NOT_LIVE: &[&str] = &["Keying", "Matte"];
-
 /// Lays the clips of a sequence, and of the sequences nested in it, on the
 /// program timeline.
 struct Flattener<'a> {
@@ -499,16 +486,9 @@ impl Flattener<'_> {
                             .media(media.as_str())
                             .and_then(|media| media.video)
                             .filter(|_| kind == ClipKind::Video);
-                        let (effects, masks) = match video {
-                            Some(_) => (
-                                clip.effects
-                                    .iter()
-                                    .filter(|effect| effect.enabled && raster(effect))
-                                    .cloned()
-                                    .collect(),
-                                clip.masks.clone(),
-                            ),
-                            None => (Vec::new(), Vec::new()),
+                        let masks = match video {
+                            Some(_) => clip.masks.clone(),
+                            None => Vec::new(),
                         };
                         self.clips.push(PlaybackClip {
                             id: clip.id.to_string(),
@@ -519,7 +499,7 @@ impl Flattener<'_> {
                             duration: (hi - lo).seconds(),
                             volume: 10f64.powf(gain / 20.0) as f32,
                             track_muted: muted || track.muted,
-                            effects,
+                            effects: Vec::new(),
                             masks,
                             layer: video.map_or((0, 0), |video| (video.width, video.height)),
                             seed: kerf_core::raster::seed(clip.id.as_str()),
@@ -560,31 +540,15 @@ pub fn preview_plan(project: &Project) -> PreviewPlan {
 
 /// How the viewer plays `sequence_id` (or the first sequence when `None`).
 pub fn preview_plan_for(project: &Project, sequence_id: Option<&str>) -> PreviewPlan {
-    preview_plan_for_with_catalog(project, Catalog::bundled(), sequence_id)
+    preview_plan_for_with_catalog(project, Catalog::builtin(), sequence_id)
 }
 
-/// [`preview_plan_for`] using an explicit project-scoped `catalog`.
+/// [`preview_plan_for`] using an explicit `catalog`.
 pub fn preview_plan_for_with_catalog(
     project: &Project,
     catalog: &Catalog,
     sequence_id: Option<&str>,
 ) -> PreviewPlan {
-    let expanded = match kerf_model::look::expand(project, catalog) {
-        Ok(expanded) => expanded,
-        Err(message) => {
-            return plan(
-                PreviewMode::Unavailable,
-                vec![reason(
-                    "compiler_rejected_feature",
-                    None,
-                    None,
-                    message,
-                    FindingSeverity::Error,
-                )],
-            )
-        }
-    };
-    let project = &expanded;
     let sequence = match program_sequence(project, sequence_id) {
         Ok(sequence) => sequence,
         Err(ProgramError::Invalid(message) | ProgramError::Unsupported { what: message, .. }) => {
@@ -785,38 +749,15 @@ impl NativeCheck<'_> {
             return (nested && !clip.speed().is_one())
                 .then_some("a speed change on a nested sequence");
         }
-        // Raster effects on a media picture run live, unless they make it
-        // transparent, read its other frames, read another track, or read
-        // the clip's masks, which only the compositor hands them.
-        let live = |effect: &Effect| {
-            kind == TrackKind::Video
-                && matches!(clip.content, Content::Media { .. })
-                && Catalog::builtin().fx(effect.fx.as_str()).is_some_and(|fx| {
-                    let reads_a_track = fx.params.iter().any(|param| {
-                        matches!(param.ty, ParamType::Track | ParamType::Sound)
-                            && matches!(effect.params.get(&param.name), Some(Param::Static(Value::Text(track))) if !track.is_empty())
-                    });
-                    let reads_a_mask = !clip.masks.is_empty()
-                        && fx.params.iter().any(|param| param.ty == ParamType::Mask);
-                    kerf_fx::is_raster(effect.fx.as_str())
-                        && !NOT_LIVE.contains(&fx.category.as_str())
-                        && !kerf_fx::reads_other_frames(effect.fx.as_str())
-                        && !reads_a_track
-                        && !reads_a_mask
-                })
-        };
-        if clip
-            .effects
-            .iter()
-            .any(|effect| effect.enabled && !live(effect))
-        {
+        if clip.effects.iter().any(|effect| effect.enabled) {
             return Some("effects");
         }
         if clip.angle.is_some() {
             return Some("a multicam angle");
         }
         // Masks cut a media picture live, but not a nested sequence's.
-        if matches!(clip.content, Content::Sequence { .. }) && clip.masks.iter().any(kerf_fx::cuts)
+        if matches!(clip.content, Content::Sequence { .. })
+            && clip.masks.iter().any(kerf_draw::mask::cuts)
         {
             return Some("masks on a nested sequence");
         }

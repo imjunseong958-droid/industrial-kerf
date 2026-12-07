@@ -36,7 +36,7 @@ pub(crate) fn read(
     tx: &Outbox,
 ) {
     let directory = shared.directory.clone();
-    let catalog = shared.catalog.refresh_or_current();
+    let catalog = shared.catalog();
     let asked = client
         .get_document(false)
         .and_then(|(revision, text)| {

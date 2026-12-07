@@ -18,7 +18,7 @@ native-audio = ["dep:cpal", "dep:windows-sys"]
 cpal = { version = "0.15.3", optional = true }
 kerf-compose = { path = "../kerf-compose" }
 kerf-core = { path = "../../core/kerf-core" }
-kerf-fx = { path = "../../compute/kerf-fx" }
+kerf-draw = { path = "../../compute/kerf-draw" }
 kerf-model = { path = "../../core/kerf-model" }
 ffmpeg-next = { workspace = true, features = [
     "codec",

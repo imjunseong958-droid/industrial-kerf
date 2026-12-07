@@ -277,7 +277,7 @@ Measures temporal instability over `from`–`to` (default full sequence, up to `
 `look(matchSensor={\"clip\": \"<id>\", \"at\"?, \"targetAt\"?, \"targetMedia\"?, \"stage\"?})`:
 - Automatically selects non-clipped flat blocks (zero manual boxes) and coherent slanted edges on both source and target at native resolution.
 - Measures high-frequency/midband luma & R−B chroma noise, Gaussian-ACF grain correlation length, heteroscedastic Poisson–Gaussian NLF (`readSigmaU8`, `shotGainU8`, `zoneSigmaU8`), and 10–90% edge PSF sigma + halo overshoot.
-- Solves closed-form `blur.gaussian@1` (Gaussian semigroup), `blur.unsharp@2`, and `noise.addgrain@1` (`tweaking/intensity`, `tweaking/size`, `color/saturation`, tonal weights) and returns a ready-to-apply `script` (pair with `matchGrade` for complete L3–L5 CG-to-footage matching).",
+- Solves closed-form `kernel.fx@1` (`op=blur` Gaussian semigroup, `op=unsharp`, and `stdlib=\"grade.film_grain\"` strength/size/monochrome) and returns a ready-to-apply `script` (pair with `matchGrade` for complete L3–L5 CG-to-footage matching).",
     },
 ];
 
@@ -289,7 +289,7 @@ pub(crate) fn list_topics() -> Value {
         .collect();
     topics.push(json!({
         "topic": "reference",
-        "summary": "Complete `.kerf` language reference including every FilmCraft, Look, and Raster effect id.",
+        "summary": "Complete `.kerf` language reference including every generator, audio effect, and unified `kernel.fx` / `kernel.transition` id.",
     }));
     json!({
         "topics": topics,

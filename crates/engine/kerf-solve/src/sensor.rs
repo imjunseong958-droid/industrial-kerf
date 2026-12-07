@@ -15,14 +15,13 @@
 //! 2. **Quantum-optics heteroscedastic Poisson–Gaussian Noise Level Function (NLF)**:
 //!    Fits $\sigma^2(u) = \sigma_{\text{read}}^2 + \alpha_{\text{shot}} u$ ($u \in [0,1]$) via
 //!    IRLS Huber regression with exact 2-variable KKT projection onto $\mathbb{R}_{\ge 0}^2$,
-//!    mapping measured tonal noise directly onto `noise.addgrain@1`'s `application/shadows`,
-//!    `midtones`, and `highlights`.
+//!    characterizing tonal noise across shadows, midtones, and highlights for `grade.film_grain`.
 //! 3. **Exact chroma-to-luma variance-ratio bijection & Fourier-optics Gaussian PSF semigroup**:
-//!    Inverts `noise.addgrain@1`'s saturation mixing law analytically from
+//!    Inverts the grain chroma-saturation mixing law analytically from
 //!    $\rho = \sigma_{R-B}/\sigma_Y$, and extracts automatic ISO 12233 slanted-edge 10–90% PSF
 //!    width ($\sigma_{\text{PSF}} = w_{10\text{--}90} / (2\sqrt{2}\,\text{erf}^{-1}(0.8))$) and
-//!    bright/dark halo overshoot to drive `blur.gaussian@1` ($\sigma_{\text{add}} =
-//!    \sqrt{\max(0, \sigma_{\text{dst}}^2 - \sigma_{\text{src}}^2)}$) or `blur.unsharp@2`.
+//!    bright/dark halo overshoot to drive `kernel.fx@1` `op=blur` ($\sigma_{\text{add}} =
+//!    \sqrt{\max(0, \sigma_{\text{dst}}^2 - \sigma_{\text{src}}^2)}$) or `op=unsharp`.
 
 use std::fmt::Write as _;
 
@@ -35,7 +34,7 @@ const REC709_W2_MINUS_THIRD: f64 = 0.2126 * 0.2126 + 0.7152 * 0.7152 + 0.0722 * 
 /// `1 / sqrt(12)`: exact standard deviation of `Uniform(-0.5, 0.5)`.
 const UNIFORM_UNIT_SIGMA: f64 = 0.288_675_134_594_812_9;
 /// Perlin quintic fade (`6t^5 - 15t^4 + 10t^3`) 2D value-noise std: `181 / (231 * sqrt(12))`
-/// matching `kerf_raster_fx::generate::fade` for fractional grain sizes `s > 1`.
+/// for smooth fractional grain sizes `s > 1`.
 const VALUE_NOISE_SMOOTH_SIGMA: f64 = 181.0 / 231.0 * UNIFORM_UNIT_SIGMA;
 /// Minimum Gaussian blur sigma (`boxes_for_gauss` rounds to `[0, 0, 0]` below `sqrt(1/3)`).
 const MIN_EFFECTIVE_GAUSS_SIGMA: f64 = 0.58;
@@ -104,15 +103,15 @@ pub struct SensorMatchSolution {
     pub target: SensorFingerprint,
     /// Additional optical Gaussian PSF $\sigma$ (px) via semigroup law $\sqrt{\max(0, \sigma_{\text{dst}}^2 - \sigma_{\text{src}}^2)}$.
     pub add_blur_sigma_px: f64,
-    /// Recommended `blur.unsharp@2` amount (`0` when no sharpening needed).
+    /// Recommended unsharp mask amount in percent (`0` when no sharpening needed; emitted as `p0 = amount / 100`).
     pub add_unsharp_amount: f64,
-    /// Recommended `blur.unsharp@2` radius in pixels.
+    /// Recommended unsharp mask radius/sigma in pixels (`p1` on `kernel.fx@1 op=unsharp`).
     pub add_unsharp_radius: f64,
-    /// Calibrated `noise.addgrain@1` `tweaking/intensity` (`0` when target is cleaner than source).
+    /// Calibrated film grain intensity (`0` when target is cleaner than source; emitted as `p0` strength on `grade.film_grain`).
     pub grain_intensity: f64,
-    /// Calibrated `noise.addgrain@1` `tweaking/size` in pixels.
+    /// Calibrated film grain cell size in pixels (`p1` on `grade.film_grain`).
     pub grain_size: f64,
-    /// Analytically inverted `noise.addgrain@1` `color/saturation`.
+    /// Analytically inverted grain chroma saturation (mapped to `p2 = 1 - sat` monochrome on `grade.film_grain`).
     pub grain_saturation: f64,
     /// Relative tonal weights `[shadows, midtones, highlights]` from target Poisson–Gaussian NLF.
     pub grain_tones: [f64; 3],
@@ -148,7 +147,7 @@ fn median_f64(values: &[f64]) -> f64 {
     }
 }
 
-/// Invert `noise.addgrain@1`'s exact chroma-to-luma variance-ratio bijection:
+/// Invert the grain chroma-to-luma variance-ratio bijection:
 /// $\rho^2(s) = \frac{2 s^2}{1/3 + s^2 (\sum w_k^2 - 1/3)}$.
 pub fn invert_grain_saturation(chroma_luma_ratio: f64) -> f64 {
     if !chroma_luma_ratio.is_finite() || chroma_luma_ratio <= 0.02 {
@@ -894,7 +893,7 @@ pub fn measure_fingerprint(rgba: &[u8], width: usize, height: usize) -> SensorFi
     }
 }
 
-/// Solve closed-form optical (Gaussian PSF / Unsharp Mask) and grain (`noise.addgrain@1`)
+/// Solve closed-form optical (Gaussian PSF / Unsharp Mask) and grain (`grade.film_grain`)
 /// parameters to match `source` clip to `target` camera footage, emitting a Kerf edit script.
 pub fn solve_sensor_match(
     clip_id: &str,
@@ -919,7 +918,7 @@ pub fn solve_sensor_match(
         let over_excess = (dst_e.overshoot_ratio - src_e.overshoot_ratio).max(0.0);
         let sharp_excess = (src_e.psf_sigma_px - dst_e.psf_sigma_px).max(0.0);
         if over_excess > 0.02 || (add_blur_sigma == 0.0 && sharp_excess > 0.20) {
-            // `blur.unsharp@2` applies `p + (amount / 100) * (p - blur_r(p))`; on an optically
+            // Unsharp mask applies `p + g * (p - blur_r(p))`; on an optically
             // blurred step edge, g = 1.0 (amount = 100) yields ~5.5% overshoot.
             add_unsharp_amount = (over_excess * 1800.0 + sharp_excess * 35.0).clamp(10.0, 220.0);
             // Respect `boxes_for_gauss` minimum effective radius (`>= 0.60` px).
@@ -941,9 +940,9 @@ pub fn solve_sensor_match(
         let rho = sigma_rb_add / sigma_y_add;
         let sat = invert_grain_saturation(rho);
         // Map Gaussian-ACF correlation length ell smoothly from `0.35` px (above finite-sample
-        // white-noise jitter) to `noise.addgrain@1` `tweaking/size`.
+        // white-noise jitter) to grain cell size in pixels.
         let size = (1.0 + 1.35 * (target.correlation_length_px - 0.35).max(0.0)).clamp(1.0, 8.0);
-        // Exact analytical variance inversion for `GrainLook` (`add` mode, `amp = intensity * 0.25`):
+        // Exact analytical variance inversion (`amp = intensity * 0.25`):
         // sigma_plane interpolates from `1/sqrt(12)` at size=1.0 to `181/(231*sqrt(12))` for size>=1.5.
         let t_frac = ((size - 1.0) / 0.5).clamp(0.0, 1.0);
         let sigma_plane = (1.0 - t_frac) * UNIFORM_UNIT_SIGMA + t_frac * VALUE_NOISE_SMOOTH_SIGMA;
@@ -966,31 +965,32 @@ pub fn solve_sensor_match(
         (0.0, 1.0, 0.0, [1.0, 1.0, 1.0])
     };
 
-    // 3. Emit ready-to-apply Kerf edit script matching Kerf's catalog versions & parameter keys.
+    // 3. Emit ready-to-apply Kerf edit script targeting unified `kernel.fx@1`.
     let mut script = String::new();
     if add_blur_sigma >= MIN_EFFECTIVE_GAUSS_SIGMA {
-        // `blur.gaussian@1` uses `sigma = radius * 0.5`, so `radius = 2 * sigma_add`.
         let _ = writeln!(
             script,
-            "fx {clip_id} add blur.gaussian@1 radius={}",
-            round3(2.0 * add_blur_sigma)
+            "fx {clip_id} add kernel.fx@1 op=blur p0={}",
+            round3(add_blur_sigma)
         );
     }
     if add_unsharp_amount >= 10.0 {
         let _ = writeln!(
             script,
-            "fx {clip_id} add blur.unsharp@2 amount={} radius={} threshold=0",
-            round3(add_unsharp_amount),
+            "fx {clip_id} add kernel.fx@1 op=unsharp p0={} p1={}",
+            round3(add_unsharp_amount / 100.0),
             round3(add_unsharp_radius)
         );
     }
     if grain_intensity >= 0.01 {
+        let strength = (grain_intensity * 0.25).clamp(0.0, 1.0);
+        let monochrome = (1.0 - grain_saturation).clamp(0.0, 1.0);
         let _ = writeln!(
             script,
-            "fx {clip_id} add noise.addgrain@1 tweaking/intensity={} tweaking/size={} color/saturation={} application/blendingMode=add application/shadows={} application/midtones={} application/highlights={}",
-            round4(grain_intensity),
+            "fx {clip_id} add kernel.fx@1 stdlib=\"grade.film_grain\" p0={} p1={} p2={} p3={} p4={} p5={}",
+            round4(strength),
             round3(grain_size),
-            round3(grain_saturation),
+            round3(monochrome),
             round3(grain_tones[0]),
             round3(grain_tones[1]),
             round3(grain_tones[2]),
@@ -1139,8 +1139,10 @@ mod tests {
         assert!(sol.add_blur_sigma_px > 1.1 && sol.add_blur_sigma_px < 1.9);
         assert!(sol.grain_intensity > 0.15 && sol.grain_intensity < 0.65);
         assert!(sol.grain_saturation > 0.45 && sol.grain_saturation < 0.95);
-        assert!(sol.script.contains("fx cg1 add blur.gaussian@1 radius="));
-        assert!(sol.script.contains("fx cg1 add noise.addgrain@1"));
+        assert!(sol.script.contains("fx cg1 add kernel.fx@1 op=blur p0="));
+        assert!(sol
+            .script
+            .contains("fx cg1 add kernel.fx@1 stdlib=\"grade.film_grain\" p0="));
     }
 
     #[test]

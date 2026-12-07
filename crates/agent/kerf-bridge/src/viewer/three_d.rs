@@ -225,10 +225,9 @@ pub fn plan_track_camera_in_sequence(
     sequence: Option<&str>,
     req: &TrackCameraRequest,
 ) -> Result<TrackCameraPlan, String> {
-    let catalog =
-        kerf_model::look::load_project_catalog(dir).unwrap_or_else(|_| Catalog::bundled_arc());
+    let catalog = Catalog::builtin();
     let mut resolved = project.clone();
-    kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, dir);
+    kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, catalog, dir);
     let params = kerf_tools::three_d::TrackCameraParams {
         from: req
             .from
@@ -247,9 +246,14 @@ pub fn plan_track_camera_in_sequence(
         split_cuts: true,
         strip_policy: kerf_tools::three_d::CameraStripPolicy::EditorBackground,
     };
-    let outcome =
-        kerf_tools::three_d::plan_track_camera_resolved(&resolved, catalog, dir, sequence, &params)
-            .map_err(|e| e.to_string())?;
+    let outcome = kerf_tools::three_d::plan_track_camera_resolved(
+        &resolved,
+        std::sync::Arc::new(catalog.clone()),
+        dir,
+        sequence,
+        &params,
+    )
+    .map_err(|e| e.to_string())?;
     let res = outcome.result;
     Ok(TrackCameraPlan {
         camera_clips: outcome.camera_clips,

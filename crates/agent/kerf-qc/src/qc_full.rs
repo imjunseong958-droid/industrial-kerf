@@ -182,9 +182,8 @@ pub fn check_full_with(
     cancel: &CancellationToken,
     mut on_progress: impl FnMut(f64),
 ) -> Result<CheckReport, EngineError> {
-    let catalog =
-        kerf_model::look::load_project_catalog(dir).unwrap_or_else(|_| Catalog::bundled_arc());
-    let mut findings = crate::qc::check_with_catalog(project, &catalog, dir).findings;
+    let catalog = Catalog::builtin();
+    let mut findings = crate::qc::check_with_catalog(project, catalog, dir).findings;
     let target = match sequence {
         Some(id) => project.sequence(id),
         None => project.sequences.first(),
@@ -207,7 +206,7 @@ pub fn check_full_with(
     let sound = match sound {
         Ok(sound) => {
             findings.extend(loudness_findings(
-                project, &catalog, target, dir, &sound, limits, cancel,
+                project, catalog, target, dir, &sound, limits, cancel,
             )?);
             Some(sound)
         }
@@ -254,7 +253,7 @@ pub fn check_full_with(
 
     crate::text_lint::contrast_of(
         project,
-        &catalog,
+        catalog,
         target,
         whole(target),
         |done| {

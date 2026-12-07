@@ -179,11 +179,10 @@ pub fn picture_qc_with_progress(
             target.id
         )));
     }
-    let catalog = kerf_model::look::load_project_catalog(dir)
-        .unwrap_or_else(|_| kerf_model::Catalog::bundled_arc());
+    let catalog = kerf_model::Catalog::builtin();
     let compositor = Compositor::new(
         project,
-        &catalog,
+        catalog,
         &ComposeOptions {
             sequence: sequence.map(str::to_owned),
             captions: true,

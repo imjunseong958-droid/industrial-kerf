@@ -354,6 +354,33 @@ pub fn kernel_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
+/// The bind group layout of an AOV optical kernel that reads `src`, `aux`, `aov_depth`,
+/// `aov_normal`, `aov_velocity`, and `aov_ids`, and writes a working picture through its uniforms.
+pub fn aov_kernel_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("kerf-aov-kernel"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            texture_entry(1),
+            storage_entry(2, WORKING_FORMAT),
+            texture_entry(3),
+            texture_entry(4),
+            texture_entry(5),
+            texture_entry(6),
+            texture_entry(7),
+        ],
+    })
+}
+
 /// The device to draw on and its queue: the GPU wgpu reaches, and where it reaches none that
 /// works, the machine's OpenCL GPU (kerf-gpu-cl), which is how an accelerator with no graphics
 /// queue draws. `KERF_GPU=opencl` asks for OpenCL's whatever wgpu reaches, and `KERF_GPU=software`
@@ -1543,6 +1570,98 @@ impl<'a> Frame<'a> {
             .encoder
             .begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("kerf-kernel"),
+                timestamp_writes: None,
+            });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(groups.0, groups.1, 1);
+    }
+
+    /// Run `pipeline` of an 8-binding AOV kernel reading `src`, optional `aux`, and optional
+    /// 3D AOV textures (`depth`, `normal`, `velocity`, `ids`) into `dst`.
+    pub fn dispatch_aov(
+        &mut self,
+        pipeline: &wgpu::ComputePipeline,
+        layout: &wgpu::BindGroupLayout,
+        uniforms: &[u8],
+        views: (
+            &wgpu::TextureView,
+            &wgpu::TextureView,
+            Option<&wgpu::TextureView>,
+        ),
+        aovs: (
+            Option<&wgpu::TextureView>,
+            Option<&wgpu::TextureView>,
+            Option<&wgpu::TextureView>,
+            Option<&wgpu::TextureView>,
+        ),
+        groups: (u32, u32),
+    ) {
+        let (src, dst, aux) = views;
+        let (depth, normal, velocity, ids) = aovs;
+        let buffer = self
+            .gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kerf-aov-uniforms"),
+                contents: uniforms,
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let group = self
+            .gpu
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("kerf-aov-kernel"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(src),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(dst),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(
+                            aux.unwrap_or(&self.gpu.dummy),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(
+                            depth.unwrap_or(&self.gpu.dummy),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(
+                            normal.unwrap_or(&self.gpu.dummy),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(
+                            velocity.unwrap_or(&self.gpu.dummy),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(
+                            ids.unwrap_or(&self.gpu.dummy),
+                        ),
+                    },
+                ],
+            });
+        let mut pass = self
+            .encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("kerf-aov-kernel"),
                 timestamp_writes: None,
             });
         pass.set_pipeline(pipeline);

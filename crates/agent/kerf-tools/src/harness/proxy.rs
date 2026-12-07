@@ -103,9 +103,6 @@ impl KerfMcpRouter {
         let catalog = self.catalog();
         let mut resolved = project.clone();
         kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
-        if let Ok(expanded) = kerf_model::look::expand(&resolved, &catalog) {
-            resolved = expanded;
-        }
 
         let mut out = json!({
             "sequence": seq_id,
@@ -427,9 +424,6 @@ impl KerfMcpRouter {
         let catalog = self.catalog();
         let mut resolved = project.clone();
         kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
-        if let Ok(expanded) = kerf_model::look::expand(&resolved, &catalog) {
-            resolved = expanded;
-        }
         let seq = program(&resolved, sequence)?;
         let seq_id = seq.id.as_str();
 

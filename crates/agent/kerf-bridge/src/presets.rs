@@ -3,7 +3,7 @@
 //! here without kerfd, and the program is saved into the library.
 
 use crate::collab::git_text;
-use crate::event::{Event, LookEntry, PresetEntry, PresetLibrary, PresetMade, PresetSlot};
+use crate::event::{Event, PresetEntry, PresetLibrary, PresetMade, PresetSlot};
 use kerf_collab::scaffold::PRESETS_DIR;
 use kerf_lang::preset::{self, Preset};
 use kerf_mcp::PRESET_FOLDERS;
@@ -40,8 +40,7 @@ pub(crate) fn library_files(directory: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// The `preset_library` event for the project in `directory`: the
-/// presets, and the effects presets saved in `presets/looks/`.
+/// The `preset_library` event for the project in `directory`.
 pub(crate) fn library(directory: &Path, catalog: &Catalog) -> Event {
     let presets = library_files(directory)
         .iter()
@@ -50,75 +49,7 @@ pub(crate) fn library(directory: &Path, catalog: &Catalog) -> Event {
     Event::PresetLibrary(PresetLibrary {
         directory: directory.join(PRESETS_DIR).to_string_lossy().into_owned(),
         presets,
-        looks: looks(directory),
     })
-}
-
-/// The effects presets in `presets/looks/`, in name order: `{path, name,
-/// id, version, effects, author?, updated?}`, or `{path, name, error}` for
-/// one that does not read.
-fn looks(directory: &Path) -> Vec<LookEntry> {
-    let folder = directory.join(crate::looks::LOOKS_DIR);
-    let Ok(entries) = fs::read_dir(&folder) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| {
-            path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("kerflook")
-        })
-        .collect();
-    files.sort();
-    files.truncate(MAX_LISTED);
-    files
-        .iter()
-        .map(|file| {
-            let name = file
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let path = format!(
-                "{}/{}",
-                crate::looks::LOOKS_DIR,
-                file.file_name().unwrap_or_default().to_string_lossy()
-            );
-            let read = fs::read_to_string(file)
-                .map_err(|error| error.to_string())
-                .and_then(|text| kerf_model::look::read(&text, &path).map_err(|e| e.to_string()));
-            let mut entry = match read {
-                Ok(look) => {
-                    let effects = look
-                        .lines
-                        .iter()
-                        .filter(|line| matches!(line, kerf_model::look::Line::Fx { .. }))
-                        .count();
-                    LookEntry {
-                        path: path.clone(),
-                        name: look.name,
-                        id: Some(look.id.as_str().to_owned()),
-                        version: Some(look.version),
-                        effects: Some(effects),
-                        ..LookEntry::default()
-                    }
-                }
-                Err(message) => LookEntry {
-                    path: path.clone(),
-                    name,
-                    error: Some(message),
-                    ..LookEntry::default()
-                },
-            };
-            if let Some(line) = git_text(
-                directory,
-                &["log", "-1", "--format=%an%x1f%cI", "--", &path],
-            ) && let Some((author, updated)) = line.split_once('\u{1f}')
-            {
-                entry.author = Some(author.to_owned());
-                entry.updated = Some(updated.to_owned());
-            }
-            entry
-        })
-        .collect()
 }
 
 /// One library entry: what the preset needs, and who last changed it when

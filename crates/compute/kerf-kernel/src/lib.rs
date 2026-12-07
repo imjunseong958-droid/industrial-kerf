@@ -7,10 +7,34 @@ pub mod dual;
 pub mod egraph;
 pub mod fusion;
 pub mod ir;
+pub mod program;
 pub mod spatial;
+pub mod stdlib;
 
 use std::cell::{Cell, RefCell};
 use std::ops::{Add, Div, Mul, Neg, Sub};
+
+/// Bit-exact cross-architecture integer lattice hash in `[0, 1)`, matching WGSL `khash21`
+/// identically across CPU (`x86_64`/`aarch64`), Vulkan, Apple Metal, and DX12.
+#[inline(always)]
+pub(crate) fn hash21_bits(x: f32, y: f32) -> f32 {
+    let xi = if x.is_finite() {
+        (x + 1e-4).floor() as i32 as u32
+    } else {
+        0
+    };
+    let yi = if y.is_finite() {
+        (y + 1e-4).floor() as i32 as u32
+    } else {
+        0
+    };
+    let mut h = xi
+        .wrapping_mul(374_761_393)
+        .wrapping_add(yi.wrapping_mul(668_265_263));
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h ^= h >> 16;
+    ((h >> 8) as f32) * (1.0 / 16_777_216.0)
+}
 
 /// What a kernel does with a number.
 pub trait Num:
@@ -32,7 +56,16 @@ pub trait Num:
     /// This to a power the kernel is told, where [`Num::pow`] takes one it is written with.
     fn powf(self, power: Self) -> Self;
     fn exp(self) -> Self;
+    fn ln(self) -> Self;
     fn log10(self) -> Self;
+    fn sin(self) -> Self;
+    fn cos(self) -> Self;
+    fn tan(self) -> Self;
+    fn atan2(self, x: Self) -> Self;
+    /// Deterministic bit-exact integer lattice hash in `[0, 1)`, invariant across CPU/Vulkan/Metal/DX12.
+    fn hash21(self, y: Self) -> Self;
+    fn floor(self) -> Self;
+    fn fract(self) -> Self;
     /// What is left of this once `by`, which is above 0, is taken from it as often as it goes.
     fn rem_euclid(self, by: Self) -> Self;
     /// `yes` where this is at most `limit`, else `no`. The CPU works out the one it takes, and WGSL both.
@@ -120,8 +153,40 @@ impl Num for f32 {
         f32::exp(self)
     }
     #[inline(always)]
+    fn ln(self) -> f32 {
+        f32::ln(self)
+    }
+    #[inline(always)]
     fn log10(self) -> f32 {
         f32::log10(self)
+    }
+    #[inline(always)]
+    fn sin(self) -> f32 {
+        f32::sin(self)
+    }
+    #[inline(always)]
+    fn cos(self) -> f32 {
+        f32::cos(self)
+    }
+    #[inline(always)]
+    fn tan(self) -> f32 {
+        f32::tan(self)
+    }
+    #[inline(always)]
+    fn atan2(self, x: f32) -> f32 {
+        f32::atan2(self, x)
+    }
+    #[inline(always)]
+    fn hash21(self, y: f32) -> f32 {
+        hash21_bits(self, y)
+    }
+    #[inline(always)]
+    fn floor(self) -> f32 {
+        f32::floor(self)
+    }
+    #[inline(always)]
+    fn fract(self) -> f32 {
+        self - self.floor()
     }
     #[inline(always)]
     fn rem_euclid(self, by: f32) -> f32 {
@@ -254,6 +319,9 @@ impl Num for Traced {
     fn exp(self) -> Traced {
         Traced::of(&format!("exp({})", self.name()))
     }
+    fn ln(self) -> Traced {
+        Traced::of(&format!("log({})", self.name()))
+    }
     fn log10(self) -> Traced {
         // WGSL has the logarithm to 2 and none to 10.
         Traced::of(&format!(
@@ -261,6 +329,27 @@ impl Num for Traced {
             self.name(),
             std::f32::consts::LOG10_2
         ))
+    }
+    fn sin(self) -> Traced {
+        Traced::of(&format!("sin({})", self.name()))
+    }
+    fn cos(self) -> Traced {
+        Traced::of(&format!("cos({})", self.name()))
+    }
+    fn tan(self) -> Traced {
+        Traced::of(&format!("tan({})", self.name()))
+    }
+    fn atan2(self, x: Traced) -> Traced {
+        Traced::of(&format!("atan2({}, {})", self.name(), x.name()))
+    }
+    fn hash21(self, y: Traced) -> Traced {
+        Traced::of(&format!("khash21({}, {})", self.name(), y.name()))
+    }
+    fn floor(self) -> Traced {
+        Traced::of(&format!("floor({})", self.name()))
+    }
+    fn fract(self) -> Traced {
+        Traced::of(&format!("fract({})", self.name()))
     }
     fn rem_euclid(self, by: Traced) -> Traced {
         let (a, b) = (self.name(), by.name());

@@ -35,7 +35,7 @@ fn crossfades_use_handles_and_fade_both_sides() {
          \x20 track V1 video\n\
          \x20   clip c1 media=m1 src=00:00:02:00 at=0f dur=48f\n\
          \x20   clip c2 media=m2 src=00:00:02:00 at=48f dur=48f\n\
-         \x20   transition t1 from=c1 to=c2 fx=dissolve dur=12f\n\
+         \x20   transition t1 from=c1 to=c2 fx=kernel.transition dur=12f\n\
          \x20 track A1 audio\n\
          \x20   clip a1 media=m1 src=00:00:02:00 at=0f dur=48f\n\
          \x20   clip a2 media=m2 src=00:00:02:00 at=48f dur=48f\n\

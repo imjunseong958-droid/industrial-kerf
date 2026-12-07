@@ -249,28 +249,20 @@ fn shown_most(clip: &Clip, rate: kerf_model::Rate) -> Time {
 /// [`PREVIEW_FRAMES`] of them at most, in order: the generators' frames, as a
 /// title's first and last frame may show none of it, and the earliest of the
 /// rest.
-fn preview_times(side: &Project, other: &Project, catalog: &Catalog, sequence: &str) -> Vec<Time> {
+fn preview_times(side: &Project, other: &Project, _catalog: &Catalog, sequence: &str) -> Vec<Time> {
     let Some(sequence) = side.sequence(sequence) else {
         return Vec::new();
     };
     let old = other.sequence(sequence.id.as_str());
     let rate = sequence.rate;
-    // How much a generator shows is of what is drawn: a look as the keys it
-    // stands for. One that does not expand is read as it is.
-    let drawn = kerf_model::look::expand(side, catalog).ok();
-    let drawn = drawn
-        .as_ref()
-        .and_then(|drawn| drawn.sequence(sequence.id.as_str()));
     let mut times = Vec::new();
     let mut cut = |at: Time| times.extend([at - rate.frame_duration(), at]);
     let mut middles = Vec::new();
     let mut most = Vec::new();
     for track in &sequence.tracks {
         let previous = old.and_then(|old| old.track(track.id.as_str()));
-        let drawn = drawn.and_then(|drawn| drawn.track(track.id.as_str()));
         let mut show_most = |clip: &Clip| {
-            let drawn = drawn.and_then(|drawn| drawn.clip(clip.id.as_str()));
-            most.push(shown_most(drawn.unwrap_or(clip), rate));
+            most.push(shown_most(clip, rate));
         };
         for clip in &track.clips {
             match previous.and_then(|previous| previous.clip(clip.id.as_str())) {

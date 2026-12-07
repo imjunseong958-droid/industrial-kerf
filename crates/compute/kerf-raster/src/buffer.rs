@@ -19,6 +19,18 @@ pub enum ColorEncoding {
     SrgbEncoded,
 }
 
+/// Borrowed planes of a 10- or 12-bit little-endian planar Y'CbCr frame.
+#[derive(Clone, Copy)]
+pub struct Yuv16Planes<'a> {
+    pub planes: [&'a [u8]; 3],
+    pub strides: [usize; 3],
+    pub size: (usize, usize),
+    pub chroma_shift: (u32, u32),
+    pub bits: u8,
+    pub matrix: kerf_color::Matrix,
+    pub full_range: bool,
+}
+
 /// The single canonical CPU pixel buffer across Kerf's compute and engine crates.
 ///
 /// Always stores premultiplied RGBA `f32` in row-major order (`px.len() == w * h * 4`).
@@ -411,6 +423,65 @@ impl FrameBuffer {
                     let a = if alpha { code(6) } else { 1.0 };
                     let [r, g, b] = convert([code(0), code(2), code(4)]);
                     pixel.copy_from_slice(&[r * a, g * a, b * a, a]);
+                }
+            });
+        image
+    }
+
+    /// Deep (10- or 12-bit little-endian) planar Y'CbCr frames decoded directly to linear light
+    /// using ITU-R BT.601 / BT.709 / BT.2020 coefficients matching `planes.wgsl::planes_codes`.
+    ///
+    /// Decoding planar 10/12-bit YUV directly avoids `libswscale`'s ~255/256 limited-range
+    /// 10-to-16-bit scaling bias and yields bit-exact CPU/GPU parity on HDR PQ/HLG footage.
+    pub fn from_yuv16(yuv: Yuv16Planes<'_>, convert: impl Fn([f32; 3]) -> [f32; 3] + Sync) -> Self {
+        let (w, h) = yuv.size;
+        let mut image = Self::new(w, h);
+        if w == 0 || h == 0 {
+            return image;
+        }
+        let (kr, kb) = yuv.matrix.kr_kb();
+        let kg = 1.0 - kr - kb;
+        let step = 2f32.powi(i32::from(yuv.bits) - 8);
+        let top = 2f32.powi(i32::from(yuv.bits)) - 1.0;
+        let (luma_from, luma_span, chroma_span) = if yuv.full_range {
+            (0.0, top, top)
+        } else {
+            (16.0 * step, 219.0 * step, 224.0 * step)
+        };
+        let chroma_mid = 128.0 * step;
+        let mix_rv = 2.0 * (1.0 - kr);
+        let mix_gu = 2.0 * (1.0 - kb) * kb / kg;
+        let mix_gv = 2.0 * (1.0 - kr) * kr / kg;
+        let mix_bu = 2.0 * (1.0 - kb);
+        let (across, down) = yuv.chroma_shift;
+        let [py, pcb, pcr] = yuv.planes;
+        let [sy, scb, scr] = yuv.strides;
+
+        let read_u16 = |plane: &[u8], off: usize| -> f32 {
+            f32::from(u16::from_le_bytes([plane[off], plane[off + 1]]))
+        };
+
+        image
+            .px
+            .par_chunks_mut(w * 4)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let y_off = y * sy;
+                let cy = y >> down;
+                let cb_off = cy * scb;
+                let cr_off = cy * scr;
+                for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let cx = x >> across;
+                    let lv = (read_u16(py, y_off + x * 2) - luma_from) / luma_span;
+                    let bv = (read_u16(pcb, cb_off + cx * 2) - chroma_mid) / chroma_span;
+                    let rv = (read_u16(pcr, cr_off + cx * 2) - chroma_mid) / chroma_span;
+                    let r = (lv + mix_rv * rv).clamp(0.0, 1.0);
+                    let g = (lv - mix_gu * bv - mix_gv * rv).clamp(0.0, 1.0);
+                    let b = (lv + mix_bu * bv).clamp(0.0, 1.0);
+                    // Match `planes.wgsl::planes_codes` (`round(rgb * 65535.0) / 65535.0`).
+                    let quant = |v: f32| (v * 65535.0).round() / 65535.0;
+                    let [lr, lg, lb] = convert([quant(r), quant(g), quant(b)]);
+                    pixel.copy_from_slice(&[lr, lg, lb, 1.0]);
                 }
             });
         image

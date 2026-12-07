@@ -10,17 +10,11 @@ pub(super) struct SequencePlan {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) rate: Rate,
-    /// Timecode of the first frame.
-    pub(super) start: Time,
     pub(super) drop_frame: bool,
     pub(super) duration: Time,
     pub(super) tracks: Vec<TrackPlan>,
-    /// Its picture tracks' ids, from the lowest, for effects that read one.
-    pub(super) track_ids: Vec<String>,
-    /// Its sound tracks, for effects that draw their sound, and their ids
-    /// in order.
+    /// Its sound tracks, for effects that draw their sound.
     pub(super) sounds: Vec<SoundPlan>,
-    pub(super) sound_ids: Vec<String>,
     pub(super) captions: Vec<CaptionPlan>,
     /// The clips other clips move with.
     pub(super) rigs: HashMap<Id, Rig>,
@@ -55,7 +49,6 @@ pub(super) struct TrackPlan {
     /// it.
     pub(super) shows: bool,
     pub(super) shown: Vec<Shown>,
-    pub(super) dips: Vec<Dip>,
     pub(super) pairs: Vec<Pair>,
 }
 
@@ -73,32 +66,9 @@ pub(super) struct Pair {
     pub(super) end: Time,
 }
 
-/// A clip as its track shows it: its span with transition handles, and
-/// how it enters.
+/// A clip as its track shows it: its span with transition handles.
 pub(super) struct Shown {
     pub(super) plan: ClipPlan,
-    pub(super) from: Time,
-    pub(super) to: Time,
-    pub(super) reveal: Option<Entrance>,
-}
-
-/// How a clip enters over the one before it, and from when to when.
-pub(super) type Entrance = (Reveal, Time, Time);
-
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Reveal {
-    Dissolve,
-    Wipe {
-        angle: f64,
-        softness: f64,
-    },
-    /// Over the outgoing clip as it is: a look's transition draws it.
-    Over,
-}
-
-/// A dip's color between the two clips of its cut.
-pub(super) struct Dip {
-    pub(super) color: Rgba,
     pub(super) from: Time,
     pub(super) to: Time,
 }
@@ -142,6 +112,25 @@ impl SequencePlan {
     pub(super) fn moved_by_parents(&self, clip: &Clip, at: Time) -> Affine {
         self.taken_by_parents(clip, at).moved
     }
+
+    /// Topmost showing `gen=camera` clip at `at`, matching [`three_d::Scene`]'s camera selection.
+    pub(super) fn active_camera(&self, at: Time) -> Option<&ClipPlan> {
+        let mut active = None;
+        for track in self.tracks.iter().filter(|track| track.shows) {
+            for shown in &track.shown {
+                if !shown.shows(at) {
+                    continue;
+                }
+                if matches!(
+                    &shown.plan.clip.content,
+                    Content::Generator { fx, .. } if fx == "camera"
+                ) {
+                    active = Some(&shown.plan);
+                }
+            }
+        }
+        active
+    }
 }
 
 impl Rig {
@@ -163,8 +152,6 @@ impl Rig {
 
 pub(super) struct ClipPlan {
     pub(super) clip: Clip,
-    /// Its name, or its media's file or nested sequence's name.
-    pub(super) name: String,
     pub(super) source: Source,
     /// The source's size in its own pixels.
     pub(super) size: (u32, u32),
@@ -264,15 +251,13 @@ impl TrackPlan {
         }
     }
 
-    /// Whether it puts nothing on the canvas at `at`: no dip, and no clip but those that draw
+    /// Whether it puts nothing on the canvas at `at`: no clip but those that draw
     /// nothing.
     pub(super) fn idle(&self, at: Time) -> bool {
-        !self.dips.iter().any(|dip| dip.shows(at))
-            && self
-                .shown
-                .iter()
-                .filter(|shown| shown.shows(at))
-                .all(|shown| matches!(shown.plan.source, Source::Nothing))
+        self.shown
+            .iter()
+            .filter(|shown| shown.shows(at))
+            .all(|shown| matches!(shown.plan.source, Source::Nothing))
     }
 
     /// The transition mixing its clip `index` at `at`.
@@ -282,8 +267,8 @@ impl TrackPlan {
         })
     }
 
-    /// The one clip in depth it shows at `at`, drawing a picture of its own: not in a transition or a
-    /// dip, whose mixes are of whole pictures, which cannot be cut.
+    /// The one clip in depth it shows at `at`, drawing a picture of its own: not in a transition,
+    /// whose mixes are of whole pictures, which cannot be cut.
     pub(super) fn lone_in_depth(&self, at: Time) -> Option<&Shown> {
         let mut showing = self
             .shown
@@ -291,7 +276,7 @@ impl TrackPlan {
             .enumerate()
             .filter(|(_, shown)| shown.shows(at));
         let (index, shown) = showing.next()?;
-        let mixed = self.dips.iter().any(|dip| dip.shows(at)) || self.pair_at(index, at).is_some();
+        let mixed = self.pair_at(index, at).is_some();
         let drawn = !matches!(shown.plan.source, Source::Nothing | Source::Adjustment);
         (showing.next().is_none() && shown.plan.three_d && drawn && !mixed).then_some(shown)
     }
@@ -332,12 +317,6 @@ pub(super) fn only_filmed(sequence: &mut SequencePlan, id: &Id) -> Result<()> {
         Err(ComposeError::Invalid(format!(
             "only the clips a model films are to be drawn, and sequence `{id}` has none: a clip says so with `filmed=true`"
         )))
-    }
-}
-
-impl Dip {
-    pub(super) fn shows(&self, at: Time) -> bool {
-        self.from <= at && at < self.to
     }
 }
 

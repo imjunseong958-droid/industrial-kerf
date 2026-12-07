@@ -10,7 +10,7 @@ use crate::disk;
 /// of or more says how far they go, as if they covered it all, and one they cover less of says
 /// nothing: left as it is drawn, a pixel part covered over nothing is a darker color, which reads
 /// as something going up and to the left.
-fn whole_or_nothing(image: &mut Image) {
+pub(super) fn whole_or_nothing(image: &mut Image) {
     image.px.par_chunks_mut(4).for_each(|pixel| {
         let covered = pixel[3];
         if covered >= 0.5 {
@@ -615,15 +615,6 @@ impl Drawing {
         }
     }
 
-    /// What effects are told the picture is.
-    pub(crate) fn working(&self) -> WorkingSpace {
-        match &self.hdr {
-            Some(output) if output.pq => WorkingSpace::Rec2100Pq,
-            Some(_) => WorkingSpace::Rec2100Hlg,
-            None => WorkingSpace::Rec709,
-        }
-    }
-
     pub(super) fn draw_frame(&self, at: Time, scale: f64) -> Frame {
         if scale >= 1.0
             && self.hdr.is_none()
@@ -793,9 +784,15 @@ impl Drawing {
         if self.pass != Pass::Picture {
             self.pass.hash(&mut hash);
         }
-        // A motion pass is of how far things go in a frame, however long that is, by the
-        // height of what the file keeps of it.
-        if self.pass == Pass::Motion {
+        // A motion pass (or a Picture pass whose active camera optics read velocity AOV) depends
+        // on how far things go in a frame and the height of what the file keeps of it.
+        let camera_reads_velocity = self.pass == Pass::Picture
+            && self.sequences[0].active_camera(at).is_some_and(|cam| {
+                !cam.effects.is_empty()
+                    && kernel::required_inputs(&cam.effects)
+                        .contains(kerf_kernel::program::InputMask::VELOCITY)
+            });
+        if self.pass == Pass::Motion || camera_reads_velocity {
             self.step.flicks().hash(&mut hash);
             self.kept.to_bits().hash(&mut hash);
         }
@@ -856,10 +853,6 @@ impl Drawing {
                 self.hash_shown(hash, plan, shown, at)?;
                 hash_pairs(hash, track, place, at);
             }
-            for dip in track.dips.iter().filter(|dip| dip.shows(at)) {
-                (dip.color.r, dip.color.g, dip.color.b, dip.color.a).hash(hash);
-                progress(at, dip.from, dip.to).to_bits().hash(hash);
-            }
         }
         if self.captions {
             for caption in plan.captions.iter().filter(|caption| caption.shows(at)) {
@@ -870,7 +863,7 @@ impl Drawing {
     }
 
     /// Hash everything clip `shown` of sequence `plan` at its time `at` draws from, but for the
-    /// transitions that mix it: the clip, its parents, how it enters, and a sequence it nests.
+    /// transitions that mix it: the clip, its parents, and a sequence it nests.
     fn hash_shown(
         &self,
         hash: &mut DefaultHasher,
@@ -891,10 +884,6 @@ impl Drawing {
         }
         if clip.reads_sequence_time {
             at.flicks().hash(hash);
-        }
-        if let Some((reveal, start, end)) = shown.reveal {
-            format!("{reveal:?}").hash(hash);
-            progress(at, start, end).to_bits().hash(hash);
         }
         if let Source::Nested {
             sequence: nested,
@@ -920,12 +909,8 @@ impl Drawing {
             .tracks
             .iter()
             .filter(|track| track.shows)
-            .flat_map(|track| {
-                let shown = track.shown.iter().filter(|shown| shown.shows(at)).map(Some);
-                let dips = track.dips.iter().filter(|dip| dip.shows(at)).map(|_| None);
-                shown.chain(dips)
-            });
-        let shown = showing.next()??;
+            .flat_map(|track| track.shown.iter().filter(|shown| shown.shows(at)));
+        let shown = showing.next()?;
         if showing.next().is_some() || !shown.plan.plain {
             return None;
         }
@@ -949,6 +934,9 @@ fn hash_pairs(hash: &mut DefaultHasher, track: &TrackPlan, place: usize, at: Tim
         format!("{}{:?}", pair.def.id, pair.params).hash(hash);
         (pair.from == place, pair.from_nothing).hash(hash);
         progress(at, pair.start, pair.end).to_bits().hash(hash);
+        if pair.def.id.as_str() == kernel::KERNEL_TRANSITION {
+            at.flicks().hash(hash);
+        }
     }
 }
 

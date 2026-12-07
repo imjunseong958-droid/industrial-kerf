@@ -29,21 +29,15 @@ type Indexed = HashMap<Id, Option<Breaks>>;
 /// Findings for every sequence of `project`, whose media paths are
 /// resolved. `facts` knows what transcripts and indexes already made of its
 /// media heard and found; nothing is analysed for a check.
-pub(crate) fn findings(project: &Project, catalog: &Catalog, facts: &dyn Facts) -> Vec<Finding> {
+pub(crate) fn findings(project: &Project, _catalog: &Catalog, facts: &dyn Facts) -> Vec<Finding> {
     let mut findings = Vec::new();
     let mut indexed = Indexed::new();
-    // What is laid over what is read as it is drawn: a look as the keys and effects it stands
-    // for. One that does not expand is left as the effect it is, of which nothing is known.
-    let drawn = kerf_model::look::expand(project, catalog).ok();
-    let drawn = drawn.as_ref().unwrap_or(project);
     for sequence in &project.sequences {
         let said = picture(project, sequence, &mut findings);
         flash_frames(sequence, &mut findings);
         slivers(project, sequence, facts, &mut indexed, &mut findings);
         transitions_into_other_shots(project, sequence, facts, &mut indexed, &mut findings);
-        if let Some(sequence) = drawn.sequence(sequence.id.as_str()) {
-            picture_flashes(drawn, sequence, facts, &mut indexed, &said, &mut findings);
-        }
+        picture_flashes(project, sequence, facts, &mut indexed, &said, &mut findings);
         out_of_step(project, sequence, &mut findings);
         let mut known = Known::new(facts);
         cuts_in_sound(project, sequence, &mut known, &mut findings);
@@ -772,20 +766,25 @@ fn transitions_into_other_shots(
 /// What a picture that shows for a frame or two between what is over it and a cut is called.
 pub(crate) const PICTURE_FLASH: &str = "picture.flash";
 
-/// The categories of the catalog whose effects leave a picture as whole and as opaque as it
-/// was: a grade, a blur, grain, a finish, a burn-in. Any other may cut it, key it, or move it.
-const KEEPS_WHOLE: [&str; 5] = [
-    "Color Correction",
-    "Blur & Sharpen",
-    "Noise & Grain",
-    "Stylize",
-    "Text",
-];
-
-/// Effects that only take away from a picture or draw at its edge: a keyer, a choker, a feather. A
-/// picture that does not cover the frame without them does not with them. The first two are
-/// categories of the catalog.
-const TRIMS: [&str; 3] = ["Keying", "Matte", "utility.edgefeather"];
+/// Whether an enabled effect leaves a picture's bounds and opacity whole (pure grades and
+/// local blur/unsharp). Spatial distortions (`optics.lens_distort`), bloom/bokeh/outline
+/// expansions, keyers (`matte.luma`), and arbitrary inline `code` may move pixels or cut alpha.
+fn effect_keeps_whole(effect: &kerf_model::Effect) -> bool {
+    if effect.fx != "kernel.fx" {
+        return false;
+    }
+    let text_param = |name: &str| match effect.params.get(name) {
+        Some(Param::Static(Value::Text(s) | Value::Enum(s))) => s.as_str(),
+        _ => "",
+    };
+    match text_param("op") {
+        "blur" | "unsharp" => true,
+        "" | "map" => {
+            text_param("code").trim().is_empty() && text_param("stdlib").starts_with("grade.")
+        }
+        _ => false,
+    }
+}
 
 /// How a clip lies over what is under it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1144,23 +1143,17 @@ fn over_at(project: &Project, sequence: &Sequence, clip: &Clip, at: Time) -> Ove
         || ["path", "anchor_x", "anchor_y"]
             .iter()
             .any(|name| prop(name).is_some());
-    let effects_of = |kinds: &[&str]| {
-        clip.effects
-            .iter()
-            .filter(|effect| effect.enabled)
-            .all(|effect| {
-                kinds.contains(&effect.fx.as_str())
-                    || Catalog::builtin()
-                        .fx(effect.fx.as_str())
-                        .is_some_and(|fx| kinds.contains(&fx.category.as_str()))
-            })
-    };
-    let whole = clip.masks.is_empty() && effects_of(&KEEPS_WHOLE);
+    let keeps_whole = clip
+        .effects
+        .iter()
+        .filter(|effect| effect.enabled)
+        .all(effect_keeps_whole);
+    let whole = clip.masks.is_empty() && keeps_whole;
     match placed_over(sequence, clip, size, at) {
         _ if moved => Over::Unknown,
         Some(true) if whole => Over::Hides,
         Some(false) if media && whole && padded(clip) => Over::Hides,
-        Some(false) if effects_of(&[KEEPS_WHOLE.as_slice(), &TRIMS].concat()) => Over::Shows,
+        Some(false) if keeps_whole => Over::Shows,
         _ => Over::Unknown,
     }
 }
@@ -2084,7 +2077,7 @@ sequence s1 rate=24 size=1920x1080
             cuts: cuts.to_vec(),
             ..Known::default()
         };
-        findings(&project, Catalog::bundled(), &known)
+        findings(&project, Catalog::builtin(), &known)
             .into_iter()
             .map(|finding| (finding.code, finding.message))
             .collect()
@@ -2118,25 +2111,24 @@ sequence s1 rate=24 size=1920x1080
         let turned = flashes(&format!("{o1}{over}set o2 rotation=180"));
         assert!(turned.is_empty(), "{turned:?}");
         // In a corner it leaves c1 showing, and the flash is seen beside it, whatever is cut
-        // from it there: a feathered edge, a mask, and a key take nothing off c1.
+        // from it there: a mask takes nothing off c1.
         let corner = format!("{o1}{over}set o2 scale=0.5\n");
         assert_eq!(flashes(&corner).len(), 1);
-        let dressed = flashes(&format!(
-            "{corner}fx o2 add utility.edgefeather\nfx o2 add key.luma\n\
-             mask o2 add m ellipse=0.5,0.5,0.4,0.4"
-        ));
+        let dressed = flashes(&format!("{corner}mask o2 add m ellipse=0.5,0.5,0.4,0.4"));
         assert_eq!(dressed.len(), 1, "{dressed:?}");
         // An effect that may move it or draw it larger may put it over c1 again.
-        let moved = flashes(&format!("{corner}fx o2 add distort.lens"));
+        let moved = flashes(&format!(
+            "{corner}fx o2 add kernel.fx@1 stdlib=\"optics.lens_distort\""
+        ));
         assert!(moved.is_empty(), "{moved:?}");
-        // Nor is it known while such a picture is dissolved into, before its own first frame:
+        // Nor is it known while such a picture is mixed into, before its own first frame:
         // o1 on the top track ends two frames before the cut, and on the track between a
         // picture that hides c1 is by then mixing into one that is turned over.
         let mixed = "track add V3 video\n\
                      overwrite media=m2 at=00:00:02:00 dur=00:00:01:22 on=V3 as=o1\n\
                      overwrite media=m2 src=00:00:10:00 at=00:00:01:00 dur=00:00:03:02 on=V2 as=o2\n\
                      overwrite media=m2 src=00:00:30:00 at=00:00:04:02 dur=00:00:02:00 on=V2 as=o3\n\
-                     transition add from=o2 to=o3 fx=dissolve dur=12f\n";
+                     transition add from=o2 to=o3 fx=kernel.transition@1 dur=12f\n";
         let turned = flashes(&format!("{mixed}set o3 rotation=180"));
         assert!(turned.is_empty(), "{turned:?}");
         // Mixing into one in a corner, it lets c1 through, and those two frames are seen.

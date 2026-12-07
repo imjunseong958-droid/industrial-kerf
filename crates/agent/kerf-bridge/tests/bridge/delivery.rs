@@ -145,7 +145,7 @@ fn a_master_renders_in_the_queue_and_its_paperwork_follows() {
          sequence s1 rate=24 size=160x90 audio=48000\n\
          \x20 track V1 video\n\
          \x20   clip c1 media=m1 src=0f at=0f dur=24f\n\
-         \x20     fx color.basic@1 exposure=0.3\n\
+         \x20     fx kernel.fx@1 stdlib=\"grade.basic\" p0=0.3\n\
          \x20   clip c2 media=m1 src=24f at=24f dur=24f\n\
          \x20 track A1 audio\n\
          \x20   clip a1 media=m1 src=0f at=0f dur=48f\n\
@@ -297,38 +297,6 @@ fn a_master_renders_in_the_queue_and_its_paperwork_follows() {
     });
     assert_eq!(kept["revision"], measured["revision"]);
     assert_eq!(kept["integrated"], measured["integrated"]);
-
-    // An effects preset from c1, put on c2.
-    assert!(editor.send(json!({"type": "look_save", "clip": "c1", "name": "Harbor warm"})));
-    let saved = editor.expect("the saved preset", |event| {
-        event["type"] == "look_saved" || event["command"] == "look_save"
-    });
-    assert_eq!(
-        saved["path"], "presets/looks/Harbor warm.kerflook",
-        "{saved}"
-    );
-    assert!(project
-        .0
-        .join("presets/looks/Harbor warm.kerflook")
-        .is_file());
-    assert!(editor.send(json!({"type": "look_apply", "clip": "c2", "path": saved["path"]})));
-    let applied = editor.expect("the applied preset", |event| {
-        event["type"] == "look_applied" || event["command"] == "look_apply"
-    });
-    assert_eq!(applied["fx"], "look.harbor_warm", "{applied}");
-    let snapshot = editor.state("c2 with the look", |snapshot| {
-        snapshot["document"]
-            .as_str()
-            .is_some_and(|document| document.contains("fx look.harbor_warm@1"))
-    });
-    assert!(snapshot["document"]
-        .as_str()
-        .unwrap()
-        .contains("look.harbor_warm"));
-    assert!(project
-        .0
-        .join(".kerf/looks/look.harbor_warm@1.kerflook")
-        .is_file());
 }
 
 /// The signal frame `scope_signal` drew, once it has: its curve, width, height, and first red code.

@@ -42,7 +42,15 @@ pub(crate) enum Op {
     PowConst(u32, f32),
     Pow(u32, u32),
     Exp(u32),
+    Ln(u32),
     Log10(u32),
+    Sin(u32),
+    Cos(u32),
+    Tan(u32),
+    Atan2(u32, u32),
+    Hash21(u32, u32),
+    Floor(u32),
+    Fract(u32),
     RemEuclid(u32, u32),
     LinearToSrgb(u32),
     LinearToSrgbExact(u32),
@@ -51,6 +59,14 @@ pub(crate) enum Op {
         x: u32,
         channel: u8,
         row: u16,
+    },
+    /// Bilinear clamped 2D image/AOV sample on slot `tex` (`0=src/a`, `1=aux/b`, `2=depth`,
+    /// `3=normal`, `4=velocity`, `5=ids`) at normalized UV `(u, v)`, extracting `channel` in `0..4`.
+    Sample2D {
+        tex: u8,
+        u: u32,
+        v: u32,
+        channel: u8,
     },
     SelectAtMost {
         lhs: u32,
@@ -77,12 +93,21 @@ enum OpKey {
     PowConst(u32, u32),
     Pow(u32, u32),
     Exp(u32),
+    Ln(u32),
     Log10(u32),
+    Sin(u32),
+    Cos(u32),
+    Tan(u32),
+    Atan2(u32, u32),
+    Hash21(u32, u32),
+    Floor(u32),
+    Fract(u32),
     RemEuclid(u32, u32),
     LinearToSrgb(u32),
     LinearToSrgbExact(u32),
     SrgbToLinear(u32),
     Lut1D(u32, u8, u16),
+    Sample2D(u8, u32, u32, u8),
     SelectAtMost(u32, u32, u32, u32),
 }
 
@@ -111,19 +136,28 @@ fn op_key(op: &Op) -> OpKey {
         Op::PowConst(a, p) => OpKey::PowConst(*a, canon_bits(*p)),
         Op::Pow(a, b) => OpKey::Pow(*a, *b),
         Op::Exp(a) => OpKey::Exp(*a),
+        Op::Ln(a) => OpKey::Ln(*a),
         Op::Log10(a) => OpKey::Log10(*a),
+        Op::Sin(a) => OpKey::Sin(*a),
+        Op::Cos(a) => OpKey::Cos(*a),
+        Op::Tan(a) => OpKey::Tan(*a),
+        Op::Atan2(a, b) => OpKey::Atan2(*a, *b),
+        Op::Hash21(a, b) => OpKey::Hash21(*a, *b),
+        Op::Floor(a) => OpKey::Floor(*a),
+        Op::Fract(a) => OpKey::Fract(*a),
         Op::RemEuclid(a, b) => OpKey::RemEuclid(*a, *b),
         Op::LinearToSrgb(a) => OpKey::LinearToSrgb(*a),
         Op::LinearToSrgbExact(a) => OpKey::LinearToSrgbExact(*a),
         Op::SrgbToLinear(a) => OpKey::SrgbToLinear(*a),
         Op::Lut1D { x, channel, row } => OpKey::Lut1D(*x, *channel, *row),
+        Op::Sample2D { tex, u, v, channel } => OpKey::Sample2D(*tex, *u, *v, *channel),
         Op::SelectAtMost { lhs, rhs, yes, no } => OpKey::SelectAtMost(*lhs, *rhs, *yes, *no),
     }
 }
 
 /// Format an `f32` literal safely for WGSL (always has a decimal point or exponent, never NaN/inf).
 pub(crate) fn fmt_f32(v: f32) -> String {
-    let v = if v == 0.0 { 0.0 } else { v };
+    let v = if !v.is_finite() || v == 0.0 { 0.0 } else { v };
     let text = format!("{v:?}");
     if text.contains('.') || text.contains('e') || text.contains('E') {
         text
@@ -156,6 +190,15 @@ impl Graph {
     /// Reference an external WGSL expression (e.g., `"c.x"` or `"u.p[0u].x"`).
     pub fn input(expr: impl Into<String>) -> Sym {
         ACTIVE.with(|cell| cell.borrow_mut().intern_node(Op::Input(expr.into())))
+    }
+
+    /// Sample 4 channels from 2D image/AOV slot `tex` (`0=src/a`, `1=aux/b`, `2=depth`, `3=normal`,
+    /// `4=velocity`) at normalized UV `(u, v)`.
+    pub fn sample_2d(tex: u8, u: Sym, v: Sym) -> [Sym; 4] {
+        ACTIVE.with(|cell| {
+            let mut graph = cell.borrow_mut();
+            std::array::from_fn(|ch| graph.sample_2d_channel(tex, u.0, v.0, ch as u8))
+        })
     }
 
     pub fn stats(&self) -> GraphStats {
@@ -213,7 +256,13 @@ impl Graph {
                 | Op::Abs(a)
                 | Op::PowConst(a, _)
                 | Op::Exp(a)
+                | Op::Ln(a)
                 | Op::Log10(a)
+                | Op::Sin(a)
+                | Op::Cos(a)
+                | Op::Tan(a)
+                | Op::Floor(a)
+                | Op::Fract(a)
                 | Op::LinearToSrgb(a)
                 | Op::LinearToSrgbExact(a)
                 | Op::SrgbToLinear(a)
@@ -226,7 +275,10 @@ impl Graph {
                 | Op::Max(a, b)
                 | Op::Hypot(a, b)
                 | Op::Pow(a, b)
-                | Op::RemEuclid(a, b) => {
+                | Op::Atan2(a, b)
+                | Op::RemEuclid(a, b)
+                | Op::Hash21(a, b)
+                | Op::Sample2D { u: a, v: b, .. } => {
                     stack.push(*a);
                     stack.push(*b);
                 }
@@ -251,7 +303,12 @@ impl Graph {
     fn is_non_negative(&self, id: u32) -> bool {
         match &self.nodes[id as usize] {
             Op::Lit(v) => *v >= 0.0,
-            Op::Abs(_) | Op::Sqrt(_) | Op::Hypot(_, _) | Op::Exp(_) => true,
+            Op::Abs(_)
+            | Op::Sqrt(_)
+            | Op::Hypot(_, _)
+            | Op::Exp(_)
+            | Op::Fract(_)
+            | Op::Hash21(_, _) => true,
             Op::Max(a, b) => self.is_non_negative(*a) || self.is_non_negative(*b),
             Op::Min(a, b) => self.is_non_negative(*a) && self.is_non_negative(*b),
             Op::Add(a, b) | Op::Mul(a, b) | Op::Div(a, b) => {
@@ -317,8 +374,11 @@ impl Graph {
     fn add(&mut self, a: u32, b: u32) -> Sym {
         self.stats.raw_ops += 1;
         if let (Some(x), Some(y)) = (self.as_lit(a), self.as_lit(b)) {
-            self.stats.folded_constants += 1;
-            return self.lit(x + y);
+            let v = x + y;
+            if v.is_finite() {
+                self.stats.folded_constants += 1;
+                return self.lit(v);
+            }
         }
         if self.as_lit(a) == Some(0.0) {
             self.stats.algebraic_rewrites += 1;
@@ -338,12 +398,16 @@ impl Graph {
         if let Some(c2) = self.as_lit(b)
             && let Op::Add(l, r) = self.nodes[a as usize]
         {
-            if let Some(c1) = self.as_lit(r) {
+            if let Some(c1) = self.as_lit(r)
+                && (c1 + c2).is_finite()
+            {
                 self.stats.algebraic_rewrites += 1;
                 let c = self.lit(c1 + c2).0;
                 return self.add(l, c);
             }
-            if let Some(c1) = self.as_lit(l) {
+            if let Some(c1) = self.as_lit(l)
+                && (c1 + c2).is_finite()
+            {
                 self.stats.algebraic_rewrites += 1;
                 let c = self.lit(c1 + c2).0;
                 return self.add(r, c);
@@ -352,12 +416,16 @@ impl Graph {
         if let Some(c1) = self.as_lit(a)
             && let Op::Add(l, r) = self.nodes[b as usize]
         {
-            if let Some(c2) = self.as_lit(r) {
+            if let Some(c2) = self.as_lit(r)
+                && (c1 + c2).is_finite()
+            {
                 self.stats.algebraic_rewrites += 1;
                 let c = self.lit(c1 + c2).0;
                 return self.add(l, c);
             }
-            if let Some(c2) = self.as_lit(l) {
+            if let Some(c2) = self.as_lit(l)
+                && (c1 + c2).is_finite()
+            {
                 self.stats.algebraic_rewrites += 1;
                 let c = self.lit(c1 + c2).0;
                 return self.add(r, c);
@@ -370,8 +438,11 @@ impl Graph {
     fn sub(&mut self, a: u32, b: u32) -> Sym {
         self.stats.raw_ops += 1;
         if let (Some(x), Some(y)) = (self.as_lit(a), self.as_lit(b)) {
-            self.stats.folded_constants += 1;
-            return self.lit(x - y);
+            let v = x - y;
+            if v.is_finite() {
+                self.stats.folded_constants += 1;
+                return self.lit(v);
+            }
         }
         if a == b {
             self.stats.algebraic_rewrites += 1;
@@ -391,8 +462,11 @@ impl Graph {
     fn mul(&mut self, a: u32, b: u32) -> Sym {
         self.stats.raw_ops += 1;
         if let (Some(x), Some(y)) = (self.as_lit(a), self.as_lit(b)) {
-            self.stats.folded_constants += 1;
-            return self.lit(x * y);
+            let v = x * y;
+            if v.is_finite() {
+                self.stats.folded_constants += 1;
+                return self.lit(v);
+            }
         }
         if self.as_lit(a) == Some(0.0) || self.as_lit(b) == Some(0.0) {
             self.stats.algebraic_rewrites += 1;
@@ -427,12 +501,16 @@ impl Graph {
         if let Some(c2) = self.as_lit(b)
             && let Op::Mul(l, r) = self.nodes[a as usize]
         {
-            if let Some(c1) = self.as_lit(r) {
+            if let Some(c1) = self.as_lit(r)
+                && (c1 * c2).is_finite()
+            {
                 self.stats.algebraic_rewrites += 1;
                 let c = self.lit(c1 * c2).0;
                 return self.mul(l, c);
             }
-            if let Some(c1) = self.as_lit(l) {
+            if let Some(c1) = self.as_lit(l)
+                && (c1 * c2).is_finite()
+            {
                 self.stats.algebraic_rewrites += 1;
                 let c = self.lit(c1 * c2).0;
                 return self.mul(r, c);
@@ -441,12 +519,16 @@ impl Graph {
         if let Some(c1) = self.as_lit(a)
             && let Op::Mul(l, r) = self.nodes[b as usize]
         {
-            if let Some(c2) = self.as_lit(r) {
+            if let Some(c2) = self.as_lit(r)
+                && (c1 * c2).is_finite()
+            {
                 self.stats.algebraic_rewrites += 1;
                 let c = self.lit(c1 * c2).0;
                 return self.mul(l, c);
             }
-            if let Some(c2) = self.as_lit(l) {
+            if let Some(c2) = self.as_lit(l)
+                && (c1 * c2).is_finite()
+            {
                 self.stats.algebraic_rewrites += 1;
                 let c = self.lit(c1 * c2).0;
                 return self.mul(r, c);
@@ -458,11 +540,18 @@ impl Graph {
 
     fn div(&mut self, a: u32, b: u32) -> Sym {
         self.stats.raw_ops += 1;
+        if self.as_lit(b) == Some(0.0) {
+            self.stats.folded_constants += 1;
+            return self.lit(0.0);
+        }
         if let (Some(x), Some(y)) = (self.as_lit(a), self.as_lit(b))
             && y != 0.0
         {
-            self.stats.folded_constants += 1;
-            return self.lit(x / y);
+            let v = x / y;
+            if v.is_finite() {
+                self.stats.folded_constants += 1;
+                return self.lit(v);
+            }
         }
         if self.as_lit(b) == Some(1.0) {
             self.stats.algebraic_rewrites += 1;
@@ -576,8 +665,11 @@ impl Graph {
     fn hypot(&mut self, a: u32, b: u32) -> Sym {
         self.stats.raw_ops += 1;
         if let (Some(x), Some(y)) = (self.as_lit(a), self.as_lit(b)) {
-            self.stats.folded_constants += 1;
-            return self.lit(x.hypot(y));
+            let v = x.hypot(y);
+            if v.is_finite() {
+                self.stats.folded_constants += 1;
+                return self.lit(v);
+            }
         }
         let (x, y) = if a <= b { (a, b) } else { (b, a) };
         self.intern_node(Op::Hypot(x, y))
@@ -586,8 +678,11 @@ impl Graph {
     fn pow_const(&mut self, a: u32, p: f32) -> Sym {
         self.stats.raw_ops += 1;
         if let Some(x) = self.as_lit(a) {
-            self.stats.folded_constants += 1;
-            return self.lit(x.powf(p));
+            let v = x.powf(p);
+            if v.is_finite() {
+                self.stats.folded_constants += 1;
+                return self.lit(v);
+            }
         }
         if p == 0.0 {
             self.stats.algebraic_rewrites += 1;
@@ -628,10 +723,27 @@ impl Graph {
     fn exp(&mut self, a: u32) -> Sym {
         self.stats.raw_ops += 1;
         if let Some(x) = self.as_lit(a) {
-            self.stats.folded_constants += 1;
-            return self.lit(x.exp());
+            let v = x.exp();
+            if v.is_finite() {
+                self.stats.folded_constants += 1;
+                return self.lit(v);
+            }
         }
         self.intern_node(Op::Exp(a))
+    }
+
+    fn ln(&mut self, a: u32) -> Sym {
+        self.stats.raw_ops += 1;
+        if let Some(x) = self.as_lit(a)
+            && x > 0.0
+        {
+            let v = x.ln();
+            if v.is_finite() {
+                self.stats.folded_constants += 1;
+                return self.lit(v);
+            }
+        }
+        self.intern_node(Op::Ln(a))
     }
 
     fn log10(&mut self, a: u32) -> Sym {
@@ -639,21 +751,97 @@ impl Graph {
         if let Some(x) = self.as_lit(a)
             && x > 0.0
         {
-            self.stats.folded_constants += 1;
-            return self.lit(x.log10());
+            let v = x.log10();
+            if v.is_finite() {
+                self.stats.folded_constants += 1;
+                return self.lit(v);
+            }
         }
         self.intern_node(Op::Log10(a))
     }
 
+    fn sin(&mut self, a: u32) -> Sym {
+        self.stats.raw_ops += 1;
+        if let Some(x) = self.as_lit(a) {
+            self.stats.folded_constants += 1;
+            return self.lit(x.sin());
+        }
+        self.intern_node(Op::Sin(a))
+    }
+
+    fn cos(&mut self, a: u32) -> Sym {
+        self.stats.raw_ops += 1;
+        if let Some(x) = self.as_lit(a) {
+            self.stats.folded_constants += 1;
+            return self.lit(x.cos());
+        }
+        self.intern_node(Op::Cos(a))
+    }
+
+    fn tan(&mut self, a: u32) -> Sym {
+        self.stats.raw_ops += 1;
+        if let Some(x) = self.as_lit(a) {
+            let v = x.tan();
+            if v.is_finite() {
+                self.stats.folded_constants += 1;
+                return self.lit(v);
+            }
+        }
+        self.intern_node(Op::Tan(a))
+    }
+
+    fn atan2(&mut self, a: u32, b: u32) -> Sym {
+        self.stats.raw_ops += 1;
+        if let (Some(y), Some(x)) = (self.as_lit(a), self.as_lit(b)) {
+            self.stats.folded_constants += 1;
+            return self.lit(y.atan2(x));
+        }
+        self.intern_node(Op::Atan2(a, b))
+    }
+
+    fn floor(&mut self, a: u32) -> Sym {
+        self.stats.raw_ops += 1;
+        if let Some(x) = self.as_lit(a) {
+            self.stats.folded_constants += 1;
+            return self.lit(x.floor());
+        }
+        self.intern_node(Op::Floor(a))
+    }
+
+    fn fract(&mut self, a: u32) -> Sym {
+        self.stats.raw_ops += 1;
+        if let Some(x) = self.as_lit(a) {
+            self.stats.folded_constants += 1;
+            return self.lit(x - x.floor());
+        }
+        self.intern_node(Op::Fract(a))
+    }
+
     fn rem_euclid(&mut self, a: u32, b: u32) -> Sym {
         self.stats.raw_ops += 1;
+        if self.as_lit(b) == Some(0.0) {
+            self.stats.folded_constants += 1;
+            return self.lit(0.0);
+        }
         if let (Some(x), Some(y)) = (self.as_lit(a), self.as_lit(b))
             && y > 0.0
         {
-            self.stats.folded_constants += 1;
-            return self.lit(x.rem_euclid(y));
+            let v = x.rem_euclid(y);
+            if v.is_finite() {
+                self.stats.folded_constants += 1;
+                return self.lit(v);
+            }
         }
         self.intern_node(Op::RemEuclid(a, b))
+    }
+
+    fn hash21(&mut self, a: u32, b: u32) -> Sym {
+        self.stats.raw_ops += 1;
+        if let (Some(x), Some(y)) = (self.as_lit(a), self.as_lit(b)) {
+            self.stats.folded_constants += 1;
+            return self.lit(crate::hash21_bits(x, y));
+        }
+        self.intern_node(Op::Hash21(a, b))
     }
 
     fn linear_to_srgb(&mut self, a: u32) -> Sym {
@@ -702,6 +890,11 @@ impl Graph {
         self.intern_node(Op::Lut1D { x, channel, row })
     }
 
+    fn sample_2d_channel(&mut self, tex: u8, u: u32, v: u32, channel: u8) -> Sym {
+        self.stats.raw_ops += 1;
+        self.intern_node(Op::Sample2D { tex, u, v, channel })
+    }
+
     fn select_at_most(&mut self, lhs: u32, rhs: u32, yes: u32, no: u32) -> Sym {
         self.stats.raw_ops += 1;
         if yes == no {
@@ -723,9 +916,77 @@ impl Graph {
         self.intern_node(Op::SelectAtMost { lhs, rhs, yes, no })
     }
 
+    /// Evaluate the SSA graph generically over any [`Num`] (`f32` for CPU execution, `Dual` for
+    /// exact forward-mode AD), given callbacks for named inputs and 2D texture/AOV sampling.
+    pub fn eval_generic<N: Num>(
+        &self,
+        roots: &[Sym],
+        input: impl Fn(&str) -> N,
+        sample: impl Fn(u8, N, N) -> [N; 4],
+    ) -> Vec<N> {
+        let live = self.live_mask(roots);
+        let mut vals = vec![N::lit(0.0); self.nodes.len()];
+        let mut sample_cache: HashMap<(u8, u32, u32), [N; 4]> = HashMap::new();
+        for (idx, op) in self.nodes.iter().enumerate() {
+            if !live[idx] {
+                continue;
+            }
+            vals[idx] = match op {
+                Op::Lit(v) => N::lit(*v),
+                Op::Input(name) => input(name),
+                Op::Add(a, b) => vals[*a as usize] + vals[*b as usize],
+                Op::Sub(a, b) => vals[*a as usize] - vals[*b as usize],
+                Op::Mul(a, b) => vals[*a as usize] * vals[*b as usize],
+                Op::Div(a, b) => vals[*a as usize] / vals[*b as usize],
+                Op::Neg(a) => -vals[*a as usize],
+                Op::Min(a, b) => vals[*a as usize].min(vals[*b as usize]),
+                Op::Max(a, b) => vals[*a as usize].max(vals[*b as usize]),
+                Op::Sqrt(a) => vals[*a as usize].sqrt(),
+                Op::Abs(a) => vals[*a as usize].abs(),
+                Op::Hypot(a, b) => vals[*a as usize].hypot(vals[*b as usize]),
+                Op::PowConst(a, p) => vals[*a as usize].pow(*p),
+                Op::Pow(a, b) => vals[*a as usize].powf(vals[*b as usize]),
+                Op::Exp(a) => vals[*a as usize].exp(),
+                Op::Ln(a) => vals[*a as usize].ln(),
+                Op::Log10(a) => vals[*a as usize].log10(),
+                Op::Sin(a) => vals[*a as usize].sin(),
+                Op::Cos(a) => vals[*a as usize].cos(),
+                Op::Tan(a) => vals[*a as usize].tan(),
+                Op::Atan2(a, b) => vals[*a as usize].atan2(vals[*b as usize]),
+                Op::Floor(a) => vals[*a as usize].floor(),
+                Op::Fract(a) => vals[*a as usize].fract(),
+                Op::RemEuclid(a, b) => vals[*a as usize].rem_euclid(vals[*b as usize]),
+                Op::Hash21(a, b) => vals[*a as usize].hash21(vals[*b as usize]),
+                Op::LinearToSrgb(a) => vals[*a as usize].linear_to_srgb(),
+                Op::LinearToSrgbExact(a) => vals[*a as usize].linear_to_srgb_exact(),
+                Op::SrgbToLinear(a) => vals[*a as usize].srgb_to_linear(),
+                Op::Lut1D { x, channel, row } => {
+                    vals[*x as usize].sample_lut1d(None, *channel as usize, *row)
+                }
+                Op::Sample2D { tex, u, v, channel } => {
+                    let key = (*tex, *u, *v);
+                    let px = *sample_cache
+                        .entry(key)
+                        .or_insert_with(|| sample(*tex, vals[*u as usize], vals[*v as usize]));
+                    px[(*channel as usize).min(3)]
+                }
+                Op::SelectAtMost { lhs, rhs, yes, no } => {
+                    let [out] = vals[*lhs as usize].if_at_most(
+                        vals[*rhs as usize],
+                        || [vals[*yes as usize]],
+                        || [vals[*no as usize]],
+                    );
+                    out
+                }
+            };
+        }
+        roots.iter().map(|s| vals[s.0 as usize]).collect()
+    }
+
     /// Emit dead-code-eliminated WGSL statements computing `roots`, returning `(body, root_exprs, stats)`.
     /// Expects `kpow`, `lin_to_srgb`, and `srgb_to_lin` helpers in scope (plus `sample_lut1d_{r,g,b}`
-    /// when any `ToneLut1D` op is present).
+    /// when any `ToneLut1D` op is present, and `sample_2d_{src,aux,depth,normal,velocity}` when
+    /// `Sample2D` ops are present).
     pub fn emit_wgsl_body(&self, roots: &[Sym], indent: &str) -> (String, Vec<String>, GraphStats) {
         let live = self.live_mask(roots);
 
@@ -739,6 +1000,7 @@ impl Graph {
 
         let mut body = String::new();
         let mut live_nodes = 0usize;
+        let mut sample_vars: HashMap<(u8, u32, u32), String> = HashMap::new();
         for (idx, op) in self.nodes.iter().enumerate() {
             if !live[idx] {
                 continue;
@@ -758,6 +1020,7 @@ impl Graph {
                 Op::PowConst(a, p) => format!("kpow({}, {})", atom(*a), fmt_f32(*p)),
                 Op::Pow(a, b) => format!("kpow({}, {})", atom(*a), atom(*b)),
                 Op::Exp(a) => format!("exp({})", atom(*a)),
+                Op::Ln(a) => format!("log({})", atom(*a)),
                 Op::Log10(a) => {
                     format!(
                         "log2({}) * {}",
@@ -765,10 +1028,17 @@ impl Graph {
                         fmt_f32(std::f32::consts::LOG10_2)
                     )
                 }
+                Op::Sin(a) => format!("sin({})", atom(*a)),
+                Op::Cos(a) => format!("cos({})", atom(*a)),
+                Op::Tan(a) => format!("tan({})", atom(*a)),
+                Op::Atan2(a, b) => format!("atan2({}, {})", atom(*a), atom(*b)),
+                Op::Floor(a) => format!("floor({})", atom(*a)),
+                Op::Fract(a) => format!("fract({})", atom(*a)),
                 Op::RemEuclid(a, b) => {
                     let (sa, sb) = (atom(*a), atom(*b));
                     format!("{sa} - {sb} * floor({sa} / {sb})")
                 }
+                Op::Hash21(a, b) => format!("khash21({}, {})", atom(*a), atom(*b)),
                 Op::LinearToSrgb(a) | Op::LinearToSrgbExact(a) => {
                     format!("lin_to_srgb({})", atom(*a))
                 }
@@ -780,6 +1050,37 @@ impl Graph {
                         _ => "b",
                     };
                     format!("sample_lut1d_{suffix}({}, {row})", atom(*x))
+                }
+                Op::Sample2D { tex, u, v, channel } => {
+                    let key = (*tex, *u, *v);
+                    let tex_var = if let Some(existing) = sample_vars.get(&key) {
+                        existing.clone()
+                    } else {
+                        let name = format!("t{}", sample_vars.len());
+                        let helper = match tex {
+                            0 => "sample_2d_src",
+                            1 => "sample_2d_aux",
+                            2 => "sample_2d_depth",
+                            3 => "sample_2d_normal",
+                            4 => "sample_2d_velocity",
+                            _ => "sample_2d_ids",
+                        };
+                        body.push_str(indent);
+                        body.push_str(&format!(
+                            "let {name}: vec4<f32> = {helper}({}, {});\n",
+                            atom(*u),
+                            atom(*v)
+                        ));
+                        sample_vars.insert(key, name.clone());
+                        name
+                    };
+                    let comp = match channel {
+                        0 => "x",
+                        1 => "y",
+                        2 => "z",
+                        _ => "w",
+                    };
+                    format!("{tex_var}.{comp}")
                 }
                 Op::SelectAtMost { lhs, rhs, yes, no } => format!(
                     "select({}, {}, {} <= {})",
@@ -863,11 +1164,35 @@ impl Num for Sym {
     fn exp(self) -> Self {
         ACTIVE.with(|cell| cell.borrow_mut().exp(self.0))
     }
+    fn ln(self) -> Self {
+        ACTIVE.with(|cell| cell.borrow_mut().ln(self.0))
+    }
     fn log10(self) -> Self {
         ACTIVE.with(|cell| cell.borrow_mut().log10(self.0))
     }
+    fn sin(self) -> Self {
+        ACTIVE.with(|cell| cell.borrow_mut().sin(self.0))
+    }
+    fn cos(self) -> Self {
+        ACTIVE.with(|cell| cell.borrow_mut().cos(self.0))
+    }
+    fn tan(self) -> Self {
+        ACTIVE.with(|cell| cell.borrow_mut().tan(self.0))
+    }
+    fn atan2(self, x: Self) -> Self {
+        ACTIVE.with(|cell| cell.borrow_mut().atan2(self.0, x.0))
+    }
+    fn floor(self) -> Self {
+        ACTIVE.with(|cell| cell.borrow_mut().floor(self.0))
+    }
+    fn fract(self) -> Self {
+        ACTIVE.with(|cell| cell.borrow_mut().fract(self.0))
+    }
     fn rem_euclid(self, by: Self) -> Self {
         ACTIVE.with(|cell| cell.borrow_mut().rem_euclid(self.0, by.0))
+    }
+    fn hash21(self, y: Self) -> Self {
+        ACTIVE.with(|cell| cell.borrow_mut().hash21(self.0, y.0))
     }
     fn linear_to_srgb(self) -> Self {
         ACTIVE.with(|cell| cell.borrow_mut().linear_to_srgb(self.0))

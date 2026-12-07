@@ -136,7 +136,7 @@ fn a_master_keeps_the_depth_of_its_footage() {
     assert!(status.success());
     let render = |fields: &str, preset: kerf_engine::render::RenderPreset, name: &str| {
         let document = format!(
-            "kerf 1\nproject name=\"t\"\nmedia m path=\"{}\" rate=24 dur=24f video=320x180{fields}\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip c1 media=m src=0f at=0f dur=24f\n      fx color.levels in_white=48\n",
+            "kerf 1\nproject name=\"t\"\nmedia m path=\"{}\" rate=24 dur=24f video=320x180{fields}\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip c1 media=m src=0f at=0f dur=24f\n      fx kernel.fx@1 code=\"vec4(srgb_to_lin(clamp(lin_to_srgb(color.xyz) * 5.3125, vec3(0.0), vec3(1.0))), color.w)\"\n",
             ramp.display()
         );
         let project = kerf_lang::parse_document(&document, kerf_model::Catalog::builtin())

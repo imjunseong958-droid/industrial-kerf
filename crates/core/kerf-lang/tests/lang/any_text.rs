@@ -10,7 +10,7 @@ use kerf_lang::{
     apply_script, apply_script_with, bring_forward, parse_document, preset, print_document,
     print_ops, Breaks, Facts, PrintOptions, Speech, Word,
 };
-use kerf_model::{look, Catalog, Id, Media, Project};
+use kerf_model::{Catalog, Id, Media, Project};
 use proptest::prelude::*;
 use proptest::sample::Index;
 use std::collections::BTreeMap;
@@ -31,9 +31,9 @@ sequence s1 name="Main Edit" rate=23.976 size=1920x1080 audio=48000 start=01:00:
   track V1 video
     clip c1 media=m1 src=14:22:35:00 at=01:00:00:00 dur=00:00:06:12 link=L1
       set x=0.1 scale={0f:1 48f:1.1:ease} opacity=0.9
-      fx color.basic@1 exposure=0.3 saturation=1.2
+      fx kernel.fx@1 p0=0.3 p1=1.2
     clip c2 media=m1 src=14:23:02:00 at=01:00:06:12 dur=00:00:03:00 speed=-1.5
-    transition t1 from=c1 to=c2 fx=dip@1 dur=00:00:00:12 align=start color=#ffffff
+    transition t1 from=c1 to=c2 fx=kernel.transition@1 dur=00:00:00:12 align=start c0=#ffffff
   track V2 video name="Titles"
     clip c3 gen=title@1 at=01:00:01:00 dur=00:00:02:00
       set y=0.3 text="Day One" size=0.1
@@ -56,16 +56,16 @@ insert media=m1 src=14:24:00:00 dur=36f at=c2.end on=V1,A1 as=c4,a4 opacity=0.8 
 overwrite gen=title text="Later" dur=48f at=01:00:04:00 on=V2 y=0.3 as=c5
 slip c4 +6f
 split c4 at=01:00:10:00 as=c4b
-fx c4 add color.basic saturation=1.2
-fx c4 set color.basic exposure=0.2
-fx c4 add blur.gaussian
+fx c4 add kernel.fx p0=1.2
+fx c4 set kernel.fx p1=0.2
+fx c4 add kernel.fx op=blur
 fx c4 move 2 to=1
 set c4 scale={0f:1 24f:1.2:ease} reset=opacity
 set c1 rotation=(t*90)
 mask c1 add m rect=0.1,0.1,0.9,0.9 feather=4
 mask c1 set m inverted=true
 mask c1 add p points="0,0 0.5,0 0.5,0.5" closed=false mode=none
-transition add from=c4 to=c4b fx=dissolve dur=6f as=t9
+transition add from=c4 to=c4b fx=kernel.transition dur=6f as=t9
 transition set t9 dur=4f
 marker add at=01:00:01:00 dur=12f name="note" note="check" color=blue as=mk2
 marker set mk2 name="checked"
@@ -102,7 +102,7 @@ step m3 set 2 seed=8
 const TIDY: &str = r#"use s1
 transition remove t9
 marker remove mk2
-fx c4 remove blur.gaussian
+fx c4 remove 1
 mask c1 remove m
 track remove V3
 delete c7 cap1
@@ -130,18 +130,6 @@ set snow_arm_l handles={0f:0:0,0,0 12f:0:0.1,0,0,0,0,10;top:0,0.2,0:ease 24f:top
 set snow_arm_r handles="0:0.1,0,0 top:0,0.2,0"
 split snow_arm_l at=6f as=snow_arm_l2
 "#;
-
-const LOOKS: [&str; 9] = [
-    include_str!("../../../kerf-model/looks/whip.kerflook"),
-    include_str!("../../../kerf-model/looks/zoom-through@2.kerflook"),
-    include_str!("../../../kerf-model/looks/pop-in.kerflook"),
-    include_str!("../../../kerf-model/looks/shake.kerflook"),
-    include_str!("../../../kerf-model/looks/film.kerflook"),
-    include_str!("../../../kerf-model/looks/slow-push.kerflook"),
-    include_str!("../../../kerf-model/looks/wobble.kerflook"),
-    include_str!("../../../kerf-model/looks/grade-boost-vibrance.kerflook"),
-    include_str!("../../../kerf-model/looks/grade-silver-retention.kerflook"),
-];
 
 /// Values a line may hold where another was meant.
 const ODD: &[&str] = &[
@@ -291,7 +279,6 @@ struct Seeds {
     /// Each script with the document, by index, it applies to.
     scripts: Vec<(usize, String)>,
     presets: Vec<String>,
-    looks: Vec<String>,
     lines: Vec<String>,
     words: Vec<String>,
 }
@@ -348,16 +335,10 @@ fn seeds() -> &'static Seeds {
         }
         presets.dedup();
         assert!(presets.len() >= 4, "only {} presets export", presets.len());
-        // A project's own looks: the bundled ones are in the catalog already.
-        let looks: Vec<String> = LOOKS
-            .iter()
-            .map(|look| look.replacen("look look.", "look look.mine.", 1))
-            .collect();
         let texts = documents
             .iter()
             .chain(scripts.iter().map(|(_, script)| script))
-            .chain(&presets)
-            .chain(&looks);
+            .chain(&presets);
         let lines: Vec<String> = texts
             .flat_map(|text| text.lines())
             .map(str::to_owned)
@@ -375,7 +356,6 @@ fn seeds() -> &'static Seeds {
             projects,
             scripts,
             presets,
-            looks,
             lines,
             words,
         }
@@ -544,10 +524,6 @@ fn presets(seeds: &Seeds) -> Vec<&str> {
     seeds.presets.iter().map(String::as_str).collect()
 }
 
-fn looks(seeds: &Seeds) -> Vec<&str> {
-    seeds.looks.iter().map(String::as_str).collect()
-}
-
 /// Read, print and read again whatever reads.
 fn read_document(text: &str, catalog: &Catalog) {
     if let Ok(document) = parse_document(text, catalog) {
@@ -632,41 +608,6 @@ proptest! {
             let (bindings, texts) = (BTreeMap::new(), BTreeMap::new());
             let project = &seeds().projects[0];
             let _script = preset::instantiate(project, catalog, &text, &target, &bindings, &texts);
-        }
-    }
-
-    #[test]
-    fn reading_any_look_never_panics(text in text(looks)) {
-        let Ok(look) = look::read(&text, "any.kerflook") else {
-            return Ok(());
-        };
-        let mut catalog = Catalog::bundled().clone();
-        let fx = format!("{}@{}", look.id, look.version);
-        if catalog.define_look(look).is_ok() {
-            // On a clip, on a title, and between two clips.
-            let uses = [
-                format!(
-                    "    clip c1 media=m1 src=00:00:00:00 at=00:00:00:00 dur=00:00:02:00\n      \
-                     fx {fx}\n"
-                ),
-                format!("    clip c1 gen=title@1 at=00:00:00:00 dur=00:00:02:00\n      fx {fx}\n"),
-                format!(
-                    "    clip c1 media=m1 src=00:00:01:00 at=00:00:00:00 dur=00:00:02:00\n    \
-                     clip c2 media=m1 src=00:00:05:00 at=00:00:02:00 dur=00:00:02:00\n    \
-                     transition t1 from=c1 to=c2 fx={fx} dur=00:00:00:12\n"
-                ),
-            ];
-            for clips in uses {
-                let text = format!(
-                    "kerf 1\nproject name=\"\"\n\n\
-                     media m1 path=\"a.mov\" rate=24 dur=00:00:10:00 video=1920x1080\n\n\
-                     sequence s1 name=\"\" rate=24 size=1920x1080 audio=48000 start=00:00:00:00\n  \
-                     track V1 video\n{clips}"
-                );
-                if let Ok(document) = parse_document(&text, &catalog) {
-                    let _expanded = look::expand(&document.project, &catalog);
-                }
-            }
         }
     }
 }

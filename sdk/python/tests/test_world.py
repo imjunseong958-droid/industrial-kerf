@@ -1997,7 +1997,7 @@ class WithKerf(WorldCase):
         self.need_kerf()
         user = (
             'kerf 1\nproject name="UserEdit"\nsequence main rate=30 size=640x360\n  track V1 video\n'
-            "    clip user_bg gen=solid@1 at=0f dur=48f\n      set color=#112233\n      fx color.basic@1 exposure=0.25\n"
+            "    clip user_bg gen=solid@1 at=0f dur=48f\n      set color=#112233\n      fx kernel.fx@1 p0=0.25\n"
             '  track V_title video\n    clip user_title gen=title@1 at=0f dur=24f\n      set text="Keep Me"\n'
         )
         (self.tmp / "project.kerf").write_text(user, encoding="utf-8")
@@ -2008,7 +2008,7 @@ class WithKerf(WorldCase):
 
         w.save()
         doc = (self.tmp / "project.kerf").read_text(encoding="utf-8")
-        for kept in ('project name="UserEdit"', "clip user_bg", "exposure=0.25", "clip user_title", 'text="Keep Me"'):
+        for kept in ('project name="UserEdit"', "clip user_bg", "p0=0.25", "clip user_title", 'text="Keep Me"'):
             self.assertIn(kept, doc)
         self.assertTrue(json.loads(self.kerf("check", str(self.tmp)))["ok"])
         loaded = World.load(self.tmp)

@@ -75,7 +75,7 @@ pub(crate) fn make(
     tx: &Outbox,
 ) {
     let directory = shared.directory.as_path();
-    let catalog = shared.catalog.refresh_or_current();
+    let catalog = shared.catalog();
     let planned = client
         .get_document(false)
         .and_then(|(_, text)| kerf_runtime::parse_document_with_catalog(&text, &catalog))
@@ -311,7 +311,7 @@ pub(crate) fn cast(
         })
         .collect();
     // The shots that want making as the cast stands, so a change to it says what it costs.
-    let catalog = shared.catalog.refresh_or_current();
+    let catalog = shared.catalog();
     let to_make: Vec<CastToMake> = client
         .get_document(false)
         .and_then(|(_, text)| kerf_runtime::parse_document_with_catalog(&text, &catalog))

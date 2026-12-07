@@ -7,7 +7,7 @@ use kerf_bridge::event::{
     AgentState, AgentUpdate, CaptionsExport, Check, CheckSummary, ClipReading, CloudAccess,
     CloudAccount, CloudStatus, CollabSync, ConnectionStatus, ConversationSummary, ErrorCode,
     ErrorEvent, Export, ExportStatus, InspectedMade, InspectedSlot, Kept, ListedModel,
-    LoudnessEvent, MeshHandle, MeterReading, PresetInspection, PresetLook, Preview, PreviewStatus,
+    LoudnessEvent, MeshHandle, MeterReading, PresetInspection, Preview, PreviewStatus,
     QueuedRender, RenderCodec, RenderExport, RenderQuality, RenderStatus, SlotClip, SlotFit,
     Snapshot, SyncCommit, SyncConflict, SyncReport, TakeRead, TimelineView, ToolState,
     TrackCameraEvent, TrackCameraStatus, ViewParamDef,
@@ -483,19 +483,14 @@ fn preset_inspect() -> impl Strategy<Value = Event> {
             steps,
             clips,
         });
-    let look = (text(), any::<u32>(), text()).prop_map(|(id, version, name)| PresetLook {
-        id,
-        version,
-        name,
-    });
     (
         text(),
         (text(), text(), text(), text()),
         (vec(slot, 0..3), vec(made, 0..3)),
-        (btree_map(text(), text(), 0..3), vec(look, 0..3)),
+        btree_map(text(), text(), 0..3),
     )
         .prop_map(
-            |(path, (preset, name, document, sequence), (slots, made), (text_slots, looks))| {
+            |(path, (preset, name, document, sequence), (slots, made), text_slots)| {
                 Event::PresetInspect {
                     path,
                     preset: PresetInspection {
@@ -506,7 +501,6 @@ fn preset_inspect() -> impl Strategy<Value = Event> {
                         slots,
                         made,
                         text_slots,
-                        looks,
                     },
                 }
             },
@@ -1451,8 +1445,6 @@ fn event_kind(event: &Event) -> Option<&'static str> {
         Event::MediaInfo { .. } => "media_info",
         Event::MediaIndex(_) => "media_index",
         Event::ScopeSignal { .. } => "scope_signal",
-        Event::LookSaved { .. } => "look_saved",
-        Event::LookApplied { .. } => "look_applied",
         Event::Cloud(_) => "cloud",
         Event::PresetExport { .. } => "preset_export",
         Event::PresetInspect { .. } => "preset_inspect",
@@ -1515,8 +1507,6 @@ const EVENT_KINDS: &[&str] = &[
     "media_info",
     "media_index",
     "scope_signal",
-    "look_saved",
-    "look_applied",
     "cloud",
     "preset_export",
     "preset_inspect",
@@ -1736,7 +1726,6 @@ wire_names! {
         EditOp::FxSet { .. } => "fx-set",
         EditOp::FxRemove { .. } => "fx-remove",
         EditOp::FxMove { .. } => "fx-move",
-        EditOp::FxFlatten { .. } => "fx-flatten",
         EditOp::TransitionAdd { .. } => "transition-add",
         EditOp::TransitionSet { .. } => "transition-set",
         EditOp::TransitionRemove { .. } => "transition-remove",

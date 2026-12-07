@@ -26,12 +26,11 @@ pub(super) struct Builder<'a> {
     pub(super) hdr: bool,
 }
 
-/// A clip's span on its track, from when to when it shows with its transitions' handles, how it
-/// enters, and whether a transition takes it out.
-type Span = (Time, Time, Option<Entrance>, bool);
+/// A clip's span on its track, from when to when it shows with its transitions' handles.
+type Span = (Time, Time);
 
-/// A FilmCraft transition on a track: the places on the track of the clips it leaves and enters,
-/// what it is with its parameters, and from when to when.
+/// A video transition (`kernel.transition`) on a track: the places on the track of the clips it
+/// leaves and enters, what it is with its parameters, and from when to when.
 type Mix = (usize, usize, FxDef, Params, Time, Time);
 
 /// What a clip draws from, the source's size in its own pixels, whether it is fitted to the
@@ -62,7 +61,6 @@ impl<'a> Builder<'a> {
                             id: track.id.clone(),
                             shows: false,
                             shown: Vec::new(),
-                            dips: Vec::new(),
                             pairs: Vec::new(),
                         }),
                     }
@@ -86,12 +84,9 @@ impl<'a> Builder<'a> {
             width,
             height,
             rate: sequence.rate,
-            start: sequence.start,
             drop_frame: sequence.drop_frame,
             duration: sequence.duration(),
-            track_ids: tracks.iter().map(|track| track.id.to_string()).collect(),
             tracks,
-            sound_ids: sounds.iter().map(|sound| sound.id.clone()).collect(),
             sounds,
             captions,
         })
@@ -131,10 +126,8 @@ impl<'a> Builder<'a> {
         let mut spans: Vec<Span> = track
             .clips
             .iter()
-            .map(|clip| (clip.start, clip.end(), None, false))
+            .map(|clip| (clip.start, clip.end()))
             .collect();
-        let mut dips = Vec::new();
-        // FilmCraft's transitions, by the track's clips they join.
         let mut mixes = Vec::new();
         for transition in &track.transitions {
             let (Some(from), Some(to)) = (
@@ -146,36 +139,21 @@ impl<'a> Builder<'a> {
             let cut = track.clips[from].end();
             let (before, after) = transition.split_at_cut(rate);
             let (start, end) = (cut - before, cut + after);
-            let reveal = match transition.fx.as_str() {
-                "dip" => {
-                    let middle = start + Time::from_flicks((end - start).flicks() / 2);
-                    spans[from].1 = middle;
-                    spans[to].0 = middle;
-                    dips.push(self.dip(transition, start, end)?);
-                    continue;
-                }
-                "dissolve" | "crossfade" => Reveal::Dissolve,
-                kerf_model::look::STACK => Reveal::Over,
-                "wipe" => self.wipe(transition)?,
-                other if kerf_fx::transitions::filmcraft_id(other).is_some() => {
-                    let def = self.catalog.fx(other).ok_or_else(|| {
-                        ComposeError::Invalid(format!("unknown transition `{other}`"))
-                    })?;
-                    // Both clips show through the transition, which mixes them.
-                    spans[from].1 = end;
-                    spans[from].3 = true;
-                    spans[to].0 = start;
-                    mixes.push((from, to, def.clone(), transition.params.clone(), start, end));
-                    continue;
-                }
-                other => {
-                    return Err(unsupported(&transition.id, format!("transition `{other}`")));
-                }
-            };
+            let fx = transition.fx.as_str();
+            if fx != kernel::KERNEL_TRANSITION {
+                return Err(unsupported(&transition.id, format!("transition `{fx}`")));
+            }
+            let def = self
+                .catalog
+                .fx(fx)
+                .ok_or_else(|| ComposeError::Invalid(format!("unknown transition `{fx}`")))?;
+            let (src, _) = kernel::resolve_transition_source(&transition.params)
+                .map_err(ComposeError::Invalid)?;
+            kernel::compile_cached(&[src]).map_err(ComposeError::Invalid)?;
+            // Both clips show through the transition, which mixes them.
             spans[from].1 = end;
-            spans[from].3 = true;
             spans[to].0 = start;
-            spans[to].2 = Some((reveal, start, end));
+            mixes.push((from, to, def.clone(), transition.params.clone(), start, end));
         }
         let (shown, places) = self.shown(sequence, track, spans, &mixes)?;
         let pairs = pairs(mixes, &places);
@@ -183,48 +161,12 @@ impl<'a> Builder<'a> {
             id: track.id.clone(),
             shows: track.enabled,
             shown,
-            dips,
             pairs,
         })
     }
 
-    /// A dip's color between the two clips of its cut, from `start` to `end`.
-    fn dip(&self, transition: &kerf_model::Transition, start: Time, end: Time) -> Result<Dip> {
-        Ok(Dip {
-            color: color(
-                self.catalog,
-                &transition.id,
-                &transition.params,
-                "dip",
-                "color",
-            )?,
-            from: start,
-            to: end,
-        })
-    }
-
-    /// A wipe's front, at the angle and with the softness its transition has.
-    fn wipe(&self, transition: &kerf_model::Transition) -> Result<Reveal> {
-        Ok(Reveal::Wipe {
-            angle: static_number(
-                self.catalog,
-                &transition.id,
-                &transition.params,
-                "wipe",
-                "angle",
-            )?,
-            softness: static_number(
-                self.catalog,
-                &transition.id,
-                &transition.params,
-                "wipe",
-                "softness",
-            )?,
-        })
-    }
-
     /// The clips of `track` it shows, each over its span of `spans` as the graph clamps it, and
-    /// each one's place among them, by its place on the track. `mixes` are the track's FilmCraft
+    /// each one's place among them, by its place on the track. `mixes` are the track's video
     /// transitions.
     fn shown(
         &mut self,
@@ -236,16 +178,14 @@ impl<'a> Builder<'a> {
         let mut shown = Vec::new();
         // Each clip's place in `shown`, by its place on the track.
         let mut places = HashMap::new();
-        for (index, (clip, (from, to, reveal, fades_out))) in
-            track.clips.iter().zip(spans).enumerate()
-        {
+        for (index, (clip, (from, to))) in track.clips.iter().zip(spans).enumerate() {
             if !clip.enabled || matches!(clip.content, Content::Caption { .. }) {
                 continue;
             }
             let adjustment =
                 matches!(&clip.content, Content::Generator { fx, .. } if fx == "adjustment");
             let mixed = mixes.iter().any(|mix| mix.0 == index || mix.1 == index);
-            if adjustment && (reveal.is_some() || fades_out || mixed) {
+            if adjustment && mixed {
                 return Err(unsupported(&clip.id, "a transition on an adjustment layer"));
             }
             let (from, to) = if adjustment {
@@ -256,17 +196,11 @@ impl<'a> Builder<'a> {
                     None => continue,
                 }
             };
-            let Some(plan) = self.clip(sequence, clip, from, to, reveal.is_none() && !mixed)?
-            else {
+            let Some(plan) = self.clip(sequence, clip, from, to, !mixed)? else {
                 continue;
             };
             places.insert(index, shown.len());
-            shown.push(Shown {
-                plan,
-                from,
-                to,
-                reveal,
-            });
+            shown.push(Shown { plan, from, to });
         }
         Ok((shown, places))
     }
@@ -306,17 +240,16 @@ impl<'a> Builder<'a> {
         entering: bool,
     ) -> Result<Option<ClipPlan>> {
         let canvas = canvas(sequence);
-        let mut name = clip.name.clone().unwrap_or_else(|| clip.id.to_string());
         let (source, size, fit, alpha) = match &clip.content {
             Content::Media { media, .. } => {
-                let Some(sourced) = self.media_source(clip, media, &mut name)? else {
+                let Some(sourced) = self.media_source(clip, media)? else {
                     return Ok(None);
                 };
                 sourced
             }
             Content::Sequence {
                 sequence: nested, ..
-            } => self.nested_source(clip, nested, &mut name)?,
+            } => self.nested_source(clip, nested)?,
             Content::Generator { fx, params, .. } => {
                 self.generator_source(clip, fx.as_str(), params, canvas)?
             }
@@ -344,13 +277,9 @@ impl<'a> Builder<'a> {
             _ => None,
         };
         let digest = clip_digest(clip, self.catalog, media);
-        let reads_sequence_time = effects
-            .iter()
-            .any(|effect| effect.fx.as_str().starts_with("text."));
         let path = motion_path(clip, canvas);
         let mut plan = ClipPlan {
             clip: clip.clone(),
-            name,
             source,
             size,
             fit,
@@ -365,7 +294,7 @@ impl<'a> Builder<'a> {
             effects,
             path,
             digest,
-            reads_sequence_time,
+            reads_sequence_time: false,
         };
         let largest = largest_shown(clip, &plan, sequence.rate, (lo, hi), canvas, animated)?;
         if matches!(plan.source, Source::Media { .. }) {
@@ -389,24 +318,14 @@ impl<'a> Builder<'a> {
     }
 
     /// What a media clip draws from: its media's picture, decoded as the clip plays it. Nothing
-    /// for media without one. `name` becomes the file's, for a clip without a name of its own.
-    fn media_source(
-        &mut self,
-        clip: &Clip,
-        media: &Id,
-        name: &mut String,
-    ) -> Result<Option<Sourced>> {
+    /// for media without one.
+    fn media_source(&mut self, clip: &Clip, media: &Id) -> Result<Option<Sourced>> {
         let media = self.project.media(media.as_str()).ok_or_else(|| {
             ComposeError::Invalid(format!("clip `{}` uses missing media", clip.id))
         })?;
         let Some(video) = media.video else {
             return Ok(None);
         };
-        if clip.name.is_none()
-            && let Some(file) = std::path::Path::new(&media.path).file_name()
-        {
-            *name = file.to_string_lossy().into_owned();
-        }
         self.clips.push(ClipSource {
             path: media.path.clone(),
             rate: media.rate,
@@ -431,9 +350,8 @@ impl<'a> Builder<'a> {
     }
 
     /// What a clip holding sequence `nested` draws from: that sequence, planned once however many
-    /// clips hold it, and refused nested too deep or in itself. `name` becomes the sequence's, for
-    /// a clip without a name of its own.
-    fn nested_source(&mut self, clip: &Clip, nested: &Id, name: &mut String) -> Result<Sourced> {
+    /// clips hold it, and refused nested too deep or in itself.
+    fn nested_source(&mut self, clip: &Clip, nested: &Id) -> Result<Sourced> {
         if self.nesting.len() >= MAX_NESTING || self.nesting.contains(nested) {
             return Err(unsupported(&clip.id, "sequences nested this deep"));
         }
@@ -443,9 +361,6 @@ impl<'a> Builder<'a> {
                 clip.id
             ))
         })?;
-        if clip.name.is_none() {
-            *name = inner.name.clone();
-        }
         let index = match self.built.get(nested) {
             Some(index) => *index,
             None => {
@@ -915,24 +830,6 @@ pub(super) fn untouched(plan: &ClipPlan) -> bool {
         && ["scale", "scale_x", "scale_y", "opacity"]
             .iter()
             .all(|name| is(name, 1.0))
-}
-
-pub(super) fn static_number(
-    catalog: &Catalog,
-    entity: &Id,
-    params: &kerf_model::Params,
-    fx: &str,
-    name: &str,
-) -> Result<f64> {
-    match params.get(name) {
-        None => Ok(catalog
-            .fx(fx)
-            .and_then(|def| def.find(name))
-            .and_then(|def| def.default.as_number())
-            .unwrap_or(0.0)),
-        Some(Param::Static(Value::Number(n))) => Ok(*n),
-        Some(_) => Err(unsupported(entity, format!("animated `{name}`"))),
-    }
 }
 
 pub(super) fn color(

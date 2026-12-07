@@ -87,13 +87,9 @@ pub struct InspectorView {
     choice_armed: Option<Field>,
     adding: Option<Adding>,
     addings_opened: u64,
-    /// Inline "Save Look" name input while saving the clip's effects stack as a reusable look.
-    saving_look: Option<(Entity<TextInput>, Subscription)>,
-    /// Open "Apply Look" menu listing saved looks from `presets/looks/`.
-    look_menu: Option<(Entity<ui::Menu>, Subscription)>,
     /// Batch key of the active `Command::EffectPreviews` request for `Add Effect…`.
     fx_preview_key: Option<String>,
-    /// Decoded live effect preview thumbnails keyed by effect id (`color.basic`, `blur`, etc.).
+    /// Decoded live effect preview thumbnails keyed by effect id (`kernel.fx`, etc.).
     fx_thumbs: HashMap<String, Arc<RenderImage>>,
     /// The body's scroll, back at the top for each clip chosen.
     scroll: ScrollHandle,
@@ -166,8 +162,6 @@ impl InspectorView {
             choice_armed: None,
             adding: None,
             addings_opened: 0,
-            saving_look: None,
-            look_menu: None,
             fx_preview_key: None,
             fx_thumbs: HashMap::new(),
             scroll: ScrollHandle::new(),
@@ -319,8 +313,6 @@ impl InspectorView {
         self.close_choice(window, cx);
         self.choice_bounds.borrow_mut().clear();
         self.adding = None;
-        self.saving_look = None;
-        self.look_menu = None;
         self.fx_preview_key = None;
         self.fx_thumbs.clear();
         self.folded.clear();

@@ -3803,10 +3803,9 @@ dependencies = [
  "kerf-core",
  "kerf-decode",
  "kerf-draw",
- "kerf-fx",
  "kerf-geom",
  "kerf-gpu",
- "kerf-image",
+ "kerf-kernel",
  "kerf-lang",
  "kerf-model",
  "kerf-motion",
@@ -3915,21 +3914,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kerf-fx"
-version = "0.1.7"
-dependencies = [
- "kerf-color",
- "kerf-draw",
- "kerf-geom",
- "kerf-gpu",
- "kerf-kernel",
- "kerf-model",
- "kerf-raster-fx",
- "kerf-text",
- "rayon",
-]
-
-[[package]]
 name = "kerf-generate"
 version = "0.1.7"
 dependencies = [
@@ -3999,16 +3983,6 @@ name = "kerf-icon"
 version = "0.1.7"
 dependencies = [
  "resvg 0.49.0",
-]
-
-[[package]]
-name = "kerf-image"
-version = "0.1.7"
-dependencies = [
- "kerf-draw",
- "kerf-model",
- "kerf-raster",
- "rayon",
 ]
 
 [[package]]
@@ -4151,7 +4125,7 @@ dependencies = [
  "ffmpeg-next",
  "kerf-compose",
  "kerf-core",
- "kerf-fx",
+ "kerf-draw",
  "kerf-lang",
  "kerf-model",
  "log",
@@ -4210,15 +4184,6 @@ version = "0.1.7"
 dependencies = [
  "kerf-color",
  "kerf-geom",
- "rayon",
-]
-
-[[package]]
-name = "kerf-raster-fx"
-version = "0.1.7"
-dependencies = [
- "kerf-color",
- "kerf-raster",
  "rayon",
 ]
 

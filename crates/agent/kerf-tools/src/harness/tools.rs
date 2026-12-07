@@ -251,7 +251,7 @@ pub(super) struct LookInput {
     pub(super) direct: Option<DirectInput>,
     /// 4D proxy-scene tools (`autoBlock`, `horizon`, `matte`, `coverage`, `lift`, `fit`/`fitTrack`, `refs`, `trustOut`). See `help: "proxy"`.
     pub(super) proxy: Option<ProxyInput>,
-    /// Differentiable ASC CDL auto-grade solver (`clip`, `targetAt`/`targetMedia`) → `fx color.asccdl` script.
+    /// Differentiable ASC CDL auto-grade solver (`clip`, `targetAt`/`targetMedia`) → `fx kernel.fx@1 stdlib="grade.cdl"` script.
     #[serde(rename = "matchGrade")]
     pub(super) match_grade: Option<MatchGradeInput>,
     /// L5 optical PSF & grain matcher (`clip`, `targetAt`/`targetMedia`) → `fx` script. See `help: "stability"`.
@@ -463,7 +463,7 @@ pub(crate) struct MatchGradeInput {
     /// Reference media id whose color palette to match.
     #[serde(rename = "targetMedia")]
     pub(crate) target_media: Option<String>,
-    /// Stage the generated `fx color.asccdl` script immediately as a proposal.
+    /// Stage the generated `fx kernel.fx@1 stdlib="grade.cdl"` script immediately as a proposal.
     #[serde(default)]
     pub(crate) stage: bool,
 }

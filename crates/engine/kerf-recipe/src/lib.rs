@@ -1214,8 +1214,7 @@ impl Making<'_> {
         if said.is_empty() {
             return Ok(Vec::new());
         }
-        let catalog = kerf_model::look::load_project_catalog(self.directory)
-            .unwrap_or_else(|_| kerf_model::Catalog::bundled_arc());
+        let catalog = kerf_model::Catalog::builtin_arc();
         let mut resolved = self.project.clone();
         resolved.resolve_paths(&catalog, self.directory);
         let range = part_of(&resolved, sequence, *from, *seconds)?;
@@ -1281,8 +1280,7 @@ impl Making<'_> {
                     seconds,
                     ..
                 } => {
-                    let catalog = kerf_model::look::load_project_catalog(self.directory)
-                        .unwrap_or_else(|_| kerf_model::Catalog::bundled_arc());
+                    let catalog = kerf_model::Catalog::builtin_arc();
                     let target_path = self.file_for(to);
                     if is_kpb_path(&target_path) {
                         if self.cancellation.is_cancelled() {
@@ -1417,10 +1415,9 @@ impl Making<'_> {
                         Vec::new()
                     } else {
                         // Where a clip is is read from the frame, which wants its media.
-                        let catalog = kerf_model::look::load_project_catalog(self.directory)
-                            .unwrap_or_else(|_| kerf_model::Catalog::bundled_arc());
+                        let catalog = kerf_model::Catalog::builtin();
                         let mut resolved = self.project.clone();
-                        resolved.resolve_paths(&catalog, self.directory);
+                        resolved.resolve_paths(catalog, self.directory);
                         on_line("reading where what moves goes");
                         ask.moves
                             .iter()
@@ -1429,7 +1426,7 @@ impl Making<'_> {
                                 // model films.
                                 let only_filmed = Moves::sequence_of(&resolved, clip)
                                     .is_ok_and(|sequence| recipe.only_filmed(&sequence));
-                                Moves::read_with_catalog(&resolved, &catalog, clip, only_filmed)
+                                Moves::read_with_catalog(&resolved, catalog, clip, only_filmed)
                             })
                             .collect::<std::result::Result<Vec<_>, _>>()
                             .map_err(EngineError::msg)?

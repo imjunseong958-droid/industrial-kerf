@@ -13,7 +13,6 @@ pub(crate) fn shared(directory: &Path) -> Shared {
         closed: AtomicBool::new(false),
         revision: AtomicU64::new(0),
         directory: directory.to_owned(),
-        catalog: kerf_model::ProjectCatalog::new(directory),
         model: Mutex::new(None),
         selected_sequence: Mutex::new(None),
         agent: Default::default(),

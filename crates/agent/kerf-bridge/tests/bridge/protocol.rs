@@ -836,7 +836,7 @@ fn titles_go_in_as_generators_on_a_sequence_whose_rate_was_set_while_empty() {
 
     // Refused: an effect as a generator, and a rate once there are clips.
     editor.send(json!({"type": "edit", "revision": solid["revision"], "ops": [
-        {"op": "insert", "generator": {"fx": "color.basic"}, "at": 0, "frames": 25, "tracks": ["V2"]}]}));
+        {"op": "insert", "generator": {"fx": "kernel.fx"}, "at": 0, "frames": 25, "tracks": ["V2"]}]}));
     let refused = editor.expect("an effect refused", |event| event["type"] == "error");
     assert!(
         refused["message"]
@@ -931,7 +931,7 @@ fn an_effects_preview_is_of_the_frame_of_the_media_the_program_shows() {
             "clip": "c1",
             "at": f64::from(frame) / 30.0,
             "width": 320,
-            "effects": ["channel.invert"],
+            "effects": ["kernel.fx"],
             "key": key,
         }));
         let preview = editor.expect("the preview", |event| {
@@ -944,9 +944,9 @@ fn an_effects_preview_is_of_the_frame_of_the_media_the_program_shows() {
             preview["width"].as_u64().unwrap() as usize,
             preview["height"].as_u64().unwrap() as usize,
         );
-        // Inverted, so frame `n` is `16 + 18 n` under white.
+        // Identity kernel.fx, so frame `n` is `16 + 18 n`.
         let light = f64::from(rgba[(height / 2 * width + width / 2) * 4 + 1]);
-        let shown = ((239.0 - light) / 18.0).round() as i64;
+        let shown = ((light - 16.0) / 18.0).round() as i64;
         assert_eq!(
             shown, shows,
             "on frame {frame} of the sequence, {light} light"

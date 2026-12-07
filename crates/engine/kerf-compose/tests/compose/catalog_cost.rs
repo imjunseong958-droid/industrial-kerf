@@ -1,14 +1,12 @@
-//! Who draws what the catalog offers: every effect and generator at its defaults, every look and
-//! grade, and every transition, each on a clip of footage, asked of `why_on_cpu`; and what of it the
-//! looks, grades, and transitions reach. Looks, grades, and transitions all stay on the GPU but Morph
-//! Cut, which the test holds; the rest it lists.
+//! Who draws what the catalog offers: every video effect, generator, and transition in the
+//! catalog, plus every `kernel.fx@1` operator and stdlib transition, asked of `why_on_cpu`.
 //!
-//! `KERF_GPU=software cargo test -p kerf-compose --test compose -- catalog_cost:: --nocapture` prints the list
-//! with no GPU but Mesa's llvmpipe, as CI runs it; with no GPU at all it says so and passes.
+//! `KERF_GPU=software cargo test -p kerf-compose --test compose -- catalog_cost:: --nocapture`
+//! runs with Mesa's llvmpipe, as CI runs it; with no GPU at all it says so and passes.
 
 use kerf_compose::{Accel, ComposeOptions, Compositor};
+use kerf_kernel::stdlib::{self, StdlibKind};
 use kerf_lang::parse_document;
-use kerf_model::look::{Line, On};
 use kerf_model::{Catalog, Domain, FxKind, Rate};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -65,7 +63,7 @@ fn what_the_catalog_sends_to_the_cpu() {
     );
     let probe = why(
         &media,
-        &format!("{CLIP}      fx color.basic exposure=0.3\n"),
+        &format!("{CLIP}      fx kernel.fx@1 stdlib=\"grade.basic\" p0=0.3\n"),
     )
     .expect("a frame");
     if probe.iter().any(|line| line == "no GPU on this machine") {
@@ -79,21 +77,11 @@ fn what_the_catalog_sends_to_the_cpu() {
         return;
     }
     let catalog = Catalog::builtin();
-    // What sends a frame to the CPU, by id, and why.
     let mut on_cpu: BTreeMap<String, String> = BTreeMap::new();
     let mut unread = Vec::new();
-    let title_looks: Vec<String> = catalog
-        .looks()
-        .filter(|look| look.on == On::Title)
-        .map(|look| look.id.to_string())
-        .collect();
     for def in catalog.all().filter(|def| def.domain == Domain::Video) {
         let id = format!("{}@{}", def.id, def.version);
         let body = match def.kind {
-            // Titles' own looks go on a title, and an outline on a shape.
-            FxKind::Effect if title_looks.contains(&def.id.to_string()) => format!(
-                "  track V1 video\n    clip g1 gen=title@1 at=0f dur=24f\n      set text=\"Kerf\"\n      fx {id}\n"
-            ),
             FxKind::Effect if def.id.as_str() == "shape.outline" => format!(
                 "  track V1 video\n    clip g1 gen=shape@1 at=0f dur=24f\n      set kind=ellipse width=0.6 height=0.9 fill=#ff8000\n      fx {id}\n"
             ),
@@ -109,61 +97,60 @@ fn what_the_catalog_sends_to_the_cpu() {
             Err(error) => unread.push(format!("{id}: {error}")),
         }
     }
-    // Every look and grade, as it is applied, and what each reaches of the CPU's.
-    let mut looks_on_cpu = Vec::new();
-    let mut reached: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
-    for look in catalog.looks() {
-        let grade = look.id.as_str().starts_with("look.grade.");
-        let body = match look.on {
-            On::Clip => format!("{CLIP}      fx {}\n", look.id),
-            On::Title => format!("  track V1 video\n    clip g1 gen=title@1 at=0f dur=24f\n      set text=\"Kerf\"\n      fx {}\n", look.id),
-            On::Transition => format!("{CUT}    transition t1 from=c1 to=c2 fx={} dur=12f\n", look.id),
-        };
+    // Every `kernel.fx@1` operator must stay on GPU.
+    for (label, line) in [
+        ("kernel.fx:map", "fx kernel.fx@1 stdlib=\"grade.filmic\""),
+        ("kernel.fx:blur", "fx kernel.fx@1 op=blur p0=8"),
+        (
+            "kernel.fx:unsharp",
+            "fx kernel.fx@1 op=unsharp p0=1.2 p1=2.0",
+        ),
+        (
+            "kernel.fx:bloom",
+            "fx kernel.fx@1 op=bloom p0=0.8 p2=0.8 p3=20",
+        ),
+        ("kernel.fx:bokeh", "fx kernel.fx@1 op=bokeh p0=6 p1=6"),
+        (
+            "kernel.fx:sdf_outline",
+            "fx kernel.fx@1 op=sdf_outline p0=4 c0=#ffffff",
+        ),
+    ] {
+        match why(&media, &format!("{CLIP}      {line}\n")) {
+            Ok(why) if why.is_empty() => {}
+            Ok(why) => {
+                on_cpu.insert(label.to_owned(), why.join("; "));
+            }
+            Err(error) => unread.push(format!("{label}: {error}")),
+        }
+    }
+    // Every stdlib transition must stay on GPU.
+    for entry in stdlib::ALL
+        .iter()
+        .filter(|e| e.kind == StdlibKind::Transition)
+    {
+        let body = format!(
+            "{CUT}    transition t1 from=c1 to=c2 fx=kernel.transition@1 dur=12f stdlib=\"{}\"\n",
+            entry.id
+        );
         match why(&media, &body) {
             Ok(why) if why.is_empty() => {}
-            Ok(why) => looks_on_cpu.push(format!("{}: {}", look.id, why.join("; "))),
-            Err(error) => unread.push(format!("{}: {error}", look.id)),
-        }
-        for line in &look.lines {
-            if let Line::Fx { fx, .. } = line
-                && on_cpu.contains_key(fx.as_str())
-            {
-                let entry = reached.entry(fx.to_string()).or_default();
-                if grade { &mut entry.1 } else { &mut entry.0 }.push(look.id.to_string());
+            Ok(why) => {
+                on_cpu.insert(entry.id.to_owned(), why.join("; "));
             }
+            Err(error) => unread.push(format!("{}: {error}", entry.id)),
         }
     }
     let video = catalog
         .all()
         .filter(|def| def.domain == Domain::Video)
         .count();
-    println!("{} of {video} video effects, generators, and transitions send a frame to the CPU at their defaults:", on_cpu.len());
-    for (id, why) in &on_cpu {
-        let (looks, grades) = reached.get(id).cloned().unwrap_or_default();
-        println!(
-            "  {id}: reached by {} looks {looks:?}, {} grades {grades:?}; {why}",
-            looks.len(),
-            grades.len()
-        );
-    }
     println!(
-        "{} of {} looks and grades go to the CPU: {looks_on_cpu:?}",
-        looks_on_cpu.len(),
-        catalog.looks().count()
+        "{} of {video} video catalog entries (+ kernel ops & transitions) send a frame to the CPU:",
+        on_cpu.len()
     );
+    for (id, why) in &on_cpu {
+        println!("  {id}: {why}");
+    }
     assert!(unread.is_empty(), "{}", unread.join("\n"));
-    assert!(looks_on_cpu.is_empty(), "{}", looks_on_cpu.join("\n"));
-    let transitions: Vec<&String> = on_cpu
-        .keys()
-        .filter(|id| {
-            catalog
-                .all()
-                .any(|def| def.kind == FxKind::Transition && def.id.as_str() == id.as_str())
-        })
-        .collect();
-    assert!(
-        transitions.is_empty(),
-        "transitions on the CPU: {transitions:?}"
-    );
-    assert!(reached.is_empty(), "looks reach the CPU: {reached:?}");
+    assert!(on_cpu.is_empty(), "sent to CPU: {on_cpu:?}");
 }

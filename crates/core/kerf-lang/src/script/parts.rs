@@ -675,17 +675,13 @@ impl Script<'_, '_> {
                 }
             }
             "remove" => Op::FxRemove { clip, index },
-            "flatten" => Op::FxFlatten { clip, index },
             "move" => Op::FxMove {
                 clip,
                 index,
                 to: required(&mut fields, "to", position_index)?,
             },
             other => {
-                return Err(line.error(
-                    1,
-                    format!("fx {other}? use add, set, remove, move, or flatten"),
-                ))
+                return Err(line.error(1, format!("fx {other}? use add, set, remove, or move")))
             }
         };
         fields.finish(4)?;

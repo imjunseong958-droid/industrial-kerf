@@ -8,7 +8,6 @@ mod carry;
 #[cfg(unix)]
 mod document_steps;
 mod harness;
-mod preset_looks;
 #[cfg(unix)]
 mod preset_steps;
 mod shot_graph;

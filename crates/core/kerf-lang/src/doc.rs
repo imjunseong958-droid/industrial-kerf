@@ -2133,9 +2133,9 @@ sequence s1 name="Main Edit" rate=23.976 size=1920x1080 audio=48000 start=01:00:
   track V1 video
     clip c1 media=m1 src=14:22:35:00 at=01:00:00:00 dur=00:00:06:12 link=L1
       set x=0.1 scale={0f:1 48f:1.1:ease} opacity=0.9
-      fx color.basic@1 exposure=0.3 saturation=1.2
+      fx kernel.fx@1 p0=0.3 p1=1.2
     clip c2 media=m1 src=14:23:02:00 at=01:00:06:12 dur=00:00:03:00 speed=-1.5
-    transition t1 from=c1 to=c2 fx=dip@1 dur=00:00:00:12 align=start color=#ffffff
+    transition t1 from=c1 to=c2 fx=kernel.transition@1 dur=00:00:00:12 align=start c0=#ffffff
   track V2 video name="Titles"
     clip c3 gen=title@1 at=01:00:01:00 dur=00:00:02:00
       set y=0.3 text="Day One" size=0.1
@@ -2259,7 +2259,7 @@ sequence s1 name="Main Edit" rate=23.976 size=1920x1080 audio=48000 start=01:00:
             "{errors:#?}"
         );
 
-        let unknown = SAMPLE.replace("fx color.basic", "fx color.fancy");
+        let unknown = SAMPLE.replace("fx kernel.fx", "fx color.fancy");
         assert!(parse_document(&unknown, Catalog::builtin()).unwrap_err()[0]
             .message
             .contains("color.fancy"));

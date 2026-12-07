@@ -155,7 +155,6 @@ impl Runtime {
                             kerf_collab::git::undo_switch(&directory, &previous)
                         }
                     };
-                    self.refresh_looks();
                     if undone.is_ok() {
                         self.refresh_projection_status();
                     }
@@ -198,8 +197,6 @@ impl Runtime {
                 operation: Some(operation),
             },
         )?;
-        // A checkpoint now keeps a later start from replaying documents that
-        // use looks a branch switch has since taken away.
         if self.projection_status == ProjectionStatus::Current && self.persist_checkpoint().is_ok()
         {
             truncate_after_checkpoint(&self.journal_path);
@@ -211,9 +208,8 @@ impl Runtime {
         })
     }
 
-    /// `project.kerf` as it is on disk, read with the looks now beside it.
+    /// `project.kerf` as it is on disk.
     fn read_projection(&self) -> Result<Project, RuntimeError> {
-        self.refresh_looks();
         let catalog = self.catalog();
         let text = fs::read_to_string(&self.project_path).map_err(io_error)?;
         kernel::parse(&text, &catalog)

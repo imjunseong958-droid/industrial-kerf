@@ -97,7 +97,7 @@ fn run(
     cancel: &CancellationToken,
 ) -> Result<Event, RuntimeError> {
     let (_, document) = client.get_document(false)?;
-    let catalog = shared.catalog.refresh_or_current();
+    let catalog = shared.catalog();
     let mut project = kerf_runtime::parse_document_with_catalog(&document, &catalog)?;
     if let Some(id) = sequence
         && !project.sequences.iter().any(|candidate| candidate.id == id)

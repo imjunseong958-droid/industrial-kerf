@@ -1027,7 +1027,7 @@ fn a_document_kerfd_cannot_read_is_what_the_client_is_told() {
     fs::create_dir_all(&directory).unwrap();
     fs::write(
         directory.join("project.kerf"),
-        "kerf 1\nproject name=\"Bad\"\nsequence s1 rate=24 size=1920x1080 audio=48000\n  track V1 video\n    clip c1 gen=solid@1 at=0f dur=24f\n      fx color.lumetri@2 no_such_thing=1\n",
+        "kerf 1\nproject name=\"Bad\"\nsequence s1 rate=24 size=1920x1080 audio=48000\n  track V1 video\n    clip c1 gen=solid@1 at=0f dur=24f\n      fx kernel.fx@1 no_such_thing=1\n",
     )
     .unwrap();
     let started = std::time::Instant::now();

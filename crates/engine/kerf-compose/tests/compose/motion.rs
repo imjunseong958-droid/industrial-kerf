@@ -759,12 +759,12 @@ fn the_gpu_draws_them_as_the_cpu_does() {
             &format!(r#"text="III I" font="{TEST_FONT}" size=0.3 wght={{0f:100 24f:900}} wdth=150"#),
         ),
         format!(
-            "{}      fx blur.gaussian@1 radius=4\n",
+            "{}      fx kernel.fx@1 op=blur p0=4\n",
             clip("shape", "width=0.4 height=0.4 x=0.1 rotation=20")
         ),
         // Outlines, an offset, and a taper, with what follows them on the picture.
         format!(
-            "{}      fx shape.outline@1 mode=subtract kind=ellipse width=0.3 height=0.3 x={{0f:0 24f:0.1}}\n      fx shape.outline@1 mode=add kind=star width=0.5 height=0.5 x=0.4 rotation={{0f:0 24f:90}}\n      fx blur.gaussian@1 radius=2\n",
+            "{}      fx shape.outline@1 mode=subtract kind=ellipse width=0.3 height=0.3 x={{0f:0 24f:0.1}}\n      fx shape.outline@1 mode=add kind=star width=0.5 height=0.5 x=0.4 rotation={{0f:0 24f:90}}\n      fx kernel.fx@1 op=blur p0=2\n",
             clip(
                 "shape",
                 "kind=rect width=0.6 height=0.6 offset={0f:0 24f:0.03} stroke=#ff0000 stroke_width=0.02 taper_start=0.3 taper_end=0.2 trim_end={0f:0.5 24f:1}"

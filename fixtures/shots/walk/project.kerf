@@ -23,7 +23,7 @@ sequence s1 rate=16 size=832x480
       set text="WALK" size=0.4 color=#ffffff y=0.1
   track V3 video
     clip front media=walk src=0f at=0f dur=81f
-      fx key.trackmatte@1 matte=V4 composite=matte-luma
+      fx kernel.fx@1 stdlib="matte.luma"
   track V4 video enabled=false
     clip cut media=man src=0f at=0f dur=81f
 sequence s2 rate=16 size=832x480
@@ -32,7 +32,7 @@ sequence s2 rate=16 size=832x480
   track V2 video
     clip mover media=walk src=0f at=0f dur=81f
       set x=0.25 scale=1.5
-      fx key.trackmatte@1 matte=V3 composite=matte-luma
+      fx kernel.fx@1 stdlib="matte.luma"
   track V3 video enabled=false
     clip moves media=man src=0f at=0f dur=81f
       set x=0.25 scale=1.5

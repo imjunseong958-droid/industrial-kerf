@@ -5,8 +5,7 @@
 //! drifts from what the kernel accepts.
 
 use crate::text::{number, print_value};
-use kerf_model::{Catalog, Domain, Engine, FxDef, FxKind, MarkerColor, ParamDef, ParamType};
-use std::collections::BTreeMap;
+use kerf_model::{Catalog, Domain, FxDef, FxKind, MarkerColor, ParamDef, ParamType};
 use std::fmt::Write as _;
 
 const GRAMMAR: &str = r#"# Kerf edit script
@@ -119,20 +118,29 @@ step <media> set <n> <step>  ·  step <media> set <n> <name>=<value> …
 `make` runs them. Each making is a take: `look` with `media` lists each with the `media replace` line that chooses it.
 
 Masks combine in order by `mode` (add, subtract, intersect, lighten,
-darken, difference); `mode=none` cuts nothing and leaves a path that
-effects such as `image.fill path=<name>` read. Linked clips (a picture
-and its sound) move, trim, split, slip, and delete together. Ripple edits act on every unlocked track so sync holds; lock one
+darken, difference); `mode=none` cuts nothing and leaves a path.
+Linked clips (a picture and its sound) move, trim, split, slip, and delete together.
+Ripple edits act on every unlocked track so sync holds; lock one
 to leave it out. An edit that would cut through another track's clip is
 refused, naming it.
 "#;
 
-/// Compact Turn-0 language reference for agents: keeps the complete edit script
-/// grammar, core clip properties, and graph generators/effects inline while
-/// summarizing the large FilmCraft, Look, and Raster catalogs by category so
-/// agents query exact effects on demand via `look` (`effects:` / `effect:`) or
-/// read the full catalog from `kerf://reference` / `look(help="reference")`.
+const COMPACT_GRAMMAR: &str = r#"# Kerf edit script
+
+One operation per line, in order, all or none. Full grammar & docs: `kerf://reference` or `look(help="reference")`.
+
+- Positions: timecode (`01:00:04:12`), offset (`96f`, `4.5s`), or anchor (`end`, `c3.start`, `c3.end`, `beat1`, `c3@00:12:04:10`) + optional `±delta`.
+- Keyframes: `{0f:0 12f:1:ease}` (`linear|hold|ease-in|ease-out|ease|x1,y1,x2,y2`); expr `(t*90)` with math + `audio/bass/mid/high/onset(A1[,dt])`.
+- 3D/4D: `three_d=true z=0.5 rotate_y=30` under `gen=camera@1` and `gen=light@1`; `parent=c1`; `retime=flow|blend`; macros `let`, `for`, `grid`, `pills`.
+- Commands: `use`, `insert`/`overwrite` (`media=|seq=|gen=|caption=`), `delete`, `ripple-delete`, `lift`, `extract`, `trim`, `roll`, `slip`, `slide`, `split`, `blade`, `move`, `set`, `speed`, `fx <c> add|set|remove|move`, `mask <c> add|set|remove`, `transition add|set|remove`, `marker add|set|remove`, `captions`, `link`/`unlink`, `attach`/`detach`, `track add|set|remove`, `bus add|set|remove`, `bus fx`, `media add|replace|relink|remove|sync`, `sequence add|set|remove`, `step`.
+"#;
+
+/// Compact Turn-0 language reference for agents: keeps the edit script summary,
+/// core clip properties, 3D/4D generators, audio DSP, and unified `kernel.fx@1` /
+/// `kernel.transition@1` surface inline while directing full parameter docs to
+/// `look(effect="...")` or `kerf://reference`.
 pub fn reference_compact(catalog: &Catalog) -> String {
-    let mut out = String::from(GRAMMAR);
+    let mut out = String::from(COMPACT_GRAMMAR);
     let colors: Vec<&str> = MarkerColor::ALL.iter().map(|c| c.name()).collect();
     writeln!(out, "\nMarker colors: {}.", colors.join(", "))
         .expect("writing to a String cannot fail");
@@ -146,7 +154,7 @@ pub fn reference_compact(catalog: &Catalog) -> String {
             names.push(format!("`{}={}`", param.name, print_value(&param.default)));
         }
         let extra = if domain == Domain::Video {
-            "\n- Physics/PBR/cel/ink/border props (`vel_x..z`, `mass`, `restitution`, `friction`, `world_gravity`, `linear_drag`, `pin_distance`, `roughness`, `metallic`, `emissive`, `cel_bands`, `ink`, `ink_color`, `border_mode`) and full docs: `look(effect=\"<prop>\")`."
+            "\n- Physics/PBR/cel/ink/border props (`vel_x..z`, `mass`, `restitution`, `friction`, `world_gravity`, `linear_drag`, `pin_distance`, `roughness`, `metallic`, `emissive`, `cel_bands`, `ink`, `ink_color`, `border_mode`): `look(effect=\"<prop>\")`."
         } else {
             ""
         };
@@ -159,77 +167,63 @@ pub fn reference_compact(catalog: &Catalog) -> String {
         .expect("writing to a String cannot fail");
     }
 
-    for (kind, title) in [
-        (FxKind::Effect, "Core effects"),
-        (FxKind::Transition, "Core transitions"),
-        (FxKind::Generator, "Generators"),
-    ] {
-        writeln!(out, "\n## {title}").expect("writing to a String cannot fail");
-        for fx in catalog.all().filter(|fx| {
-            fx.kind == kind && fx.engine == Engine::Graph && fx.id != kerf_model::SHAPE_OUTLINE
-        }) {
-            let kept = BRIEF
-                .iter()
-                .find(|(id, _)| *id == fx.id.as_str())
-                .map(|(_, list)| *list);
-            let params: Vec<String> = fx
-                .params
-                .iter()
-                .filter(|p| kept.is_none_or(|list| list.contains(&p.name.as_str())))
-                .map(|p| format!("{}={}", p.name, print_value(&p.default)))
-                .collect();
-            let more = fx.params.len().saturating_sub(params.len());
-            if more > 0 {
-                writeln!(
-                    out,
-                    "- `{}@{}`: {} (+{more} via `look(effect=\"{}\")`)",
-                    fx.id,
-                    fx.version,
-                    params.join(", "),
-                    fx.id
-                )
-                .expect("writing to a String cannot fail");
-            } else if params.is_empty() {
-                writeln!(out, "- `{}@{}`", fx.id, fx.version)
-                    .expect("writing to a String cannot fail");
-            } else {
-                writeln!(out, "- `{}@{}`: {}", fx.id, fx.version, params.join(", "))
-                    .expect("writing to a String cannot fail");
-            }
-        }
-    }
-
     writeln!(
         out,
-        "\n## Extended catalog (search on demand)\n\
-         Search by look or intent with `look(effects=\"<words>\"[, area=\"edit|color|motion|vfx|image\"])`, inspect all parameters with `look(effect=\"<id>\")`, or read `kerf://reference` / `look(help=\"reference\")`."
+        "\n## Unified programmable kernels\n\
+         - `kernel.fx@1` (video): `op=map|blur|unsharp|bloom|bokeh|sdf_outline`, `stdlib`, `code`, `p0..p7`, `c0`, `c1`, `mix`. E-Graph-fused DSL (`map`) reads 3D scene AOVs `depth`, `normal`, `velocity`, `ids` on `gen=camera@1`.\n\
+         - `kernel.transition@1` (video): `stdlib=transition.dissolve`, `code`, `p0..p7`, `c0`, `c1` mixing `a`, `b`, and progress `u`."
     )
     .expect("writing to a String cannot fail");
-    for (label, engine, kind_filter) in [
-        (
-            "FilmCraft transitions",
-            Engine::Kerf,
-            Some(FxKind::Transition),
-        ),
-        ("FilmCraft effects", Engine::Kerf, Some(FxKind::Effect)),
-        ("Looks (`look.*` & `look.grade.*`)", Engine::Look, None),
-        ("EffectCraft raster effects", Engine::Raster, None),
-    ] {
-        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut total = 0usize;
-        for fx in catalog
-            .all()
-            .filter(|fx| fx.engine == engine && kind_filter.is_none_or(|kind| fx.kind == kind))
-        {
-            *counts.entry(fx.category.as_str()).or_default() += 1;
-            total += 1;
-        }
-        let summary: Vec<String> = counts
-            .into_iter()
-            .map(|(cat, n)| format!("{cat} ({n})"))
+
+    let audio_fx: Vec<String> = catalog
+        .all()
+        .filter(|fx| fx.domain == Domain::Audio && fx.kind == FxKind::Effect)
+        .map(|fx| format!("`{}@{}`", fx.id, fx.version))
+        .collect();
+    let audio_tr: Vec<String> = catalog
+        .all()
+        .filter(|fx| fx.domain == Domain::Audio && fx.kind == FxKind::Transition)
+        .map(|fx| format!("`{}@{}`", fx.id, fx.version))
+        .collect();
+    writeln!(
+        out,
+        "\n## Audio DSP\n- Effects: {}\n- Transitions: {}",
+        audio_fx.join(", "),
+        audio_tr.join(", ")
+    )
+    .expect("writing to a String cannot fail");
+
+    writeln!(out, "\n## 3D/4D generators").expect("writing to a String cannot fail");
+    for fx in catalog
+        .all()
+        .filter(|fx| fx.kind == FxKind::Generator && fx.id != kerf_model::SHAPE_OUTLINE)
+    {
+        let kept = BRIEF
+            .iter()
+            .find(|(id, _)| *id == fx.id.as_str())
+            .map(|(_, list)| *list);
+        let params: Vec<String> = fx
+            .params
+            .iter()
+            .filter(|p| kept.is_none_or(|list| list.contains(&p.name.as_str())))
+            .map(|p| format!("{}={}", p.name, print_value(&p.default)))
             .collect();
-        writeln!(out, "- {label} [{total}]: {}", summary.join(", "))
+        let more = fx.params.len().saturating_sub(params.len());
+        if more > 0 {
+            writeln!(
+                out,
+                "- `{}@{}`: {} (+{more})",
+                fx.id,
+                fx.version,
+                params.join(", ")
+            )
             .expect("writing to a String cannot fail");
+        } else if params.is_empty() {
+            writeln!(out, "- `{}@{}`", fx.id, fx.version).expect("writing to a String cannot fail");
+        } else {
+            writeln!(out, "- `{}@{}`: {}", fx.id, fx.version, params.join(", "))
+                .expect("writing to a String cannot fail");
+        }
     }
     out
 }
@@ -242,115 +236,40 @@ pub fn reference(catalog: &Catalog) -> String {
     for domain in [Domain::Video, Domain::Audio] {
         writeln!(out, "\n## {} clip properties", capitalized(domain.name()))
             .expect("writing to a String cannot fail");
-        let mut omitted = 0usize;
         for param in catalog.props(domain) {
-            if domain == Domain::Video && BRIEF_PHYSICS_PROPS.contains(&param.name.as_str()) {
-                omitted += 1;
-                continue;
-            }
             writeln!(out, "- {}", describe(param)).expect("writing to a String cannot fail");
         }
-        if omitted > 0 {
-            writeln!(
-                out,
-                "- {omitted} more physics/PBR/cel/ink/border props (`vel_x..z`, `mass`, `restitution`, `friction`, `world_gravity`, `linear_drag`, `pin_distance`, `roughness`, `metallic`, `emissive`, `cel_bands`, `ink`, `ink_color`, `border_mode`): `look`"
-            )
-            .expect("writing to a String cannot fail");
+    }
+
+    writeln!(out, "\n{UNIFIED_KERNELS}").expect("writing to a String cannot fail");
+    for id in ["kernel.fx", "kernel.transition"] {
+        if let Some(fx) = catalog.fx(id) {
+            out.push_str(&fx_reference(fx));
         }
     }
-    for (kind, title) in [
-        (FxKind::Effect, "Effects"),
-        (FxKind::Transition, "Transitions"),
-        (FxKind::Generator, "Generators"),
-    ] {
-        writeln!(out, "\n## {title}").expect("writing to a String cannot fail");
-        for fx in catalog.all().filter(|fx| {
-            fx.kind == kind && fx.engine == Engine::Graph && fx.id != kerf_model::SHAPE_OUTLINE
-        }) {
-            out.push_str(&fx_listed(fx));
-        }
+
+    writeln!(out, "\n## Audio effects & transitions").expect("writing to a String cannot fail");
+    for fx in catalog.all().filter(|fx| fx.domain == Domain::Audio) {
+        out.push_str(&fx_listed(fx));
     }
-    for (kind, text) in [
-        (FxKind::Transition, KERF_TRANSITIONS),
-        (FxKind::Effect, KERF_EFFECTS),
-    ] {
-        writeln!(out, "\n{text}").expect("writing to a String cannot fail");
-        let mut categories: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-        for fx in catalog
-            .all()
-            .filter(|fx| fx.engine == Engine::Kerf && fx.kind == kind)
-        {
-            categories
-                .entry(fx.category.as_str())
-                .or_default()
-                .push(format!("`{}@{}`", fx.id, fx.version));
-        }
-        for (category, ids) in categories {
-            writeln!(out, "- {category}: {}", ids.join(", "))
-                .expect("writing to a String cannot fail");
-        }
-    }
-    writeln!(out, "\n{LOOKS}").expect("writing to a String cannot fail");
-    let mut categories: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for fx in catalog.all().filter(|fx| fx.engine == Engine::Look) {
-        categories
-            .entry(fx.category.as_str())
-            .or_default()
-            .push(format!("`{}@{}`", fx.id, fx.version));
-    }
-    for (category, ids) in categories {
-        writeln!(out, "- {category}: {}", ids.join(", ")).expect("writing to a String cannot fail");
-    }
-    writeln!(out, "\n{RASTER}").expect("writing to a String cannot fail");
-    let mut categories: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for fx in catalog.all().filter(|fx| fx.engine == Engine::Raster) {
-        categories
-            .entry(fx.category.as_str())
-            .or_default()
-            .push(fx.id.as_str());
-    }
-    for (category, ids) in categories {
-        let ids: Vec<String> = ids.iter().map(|id| format!("`{id}`")).collect();
-        writeln!(out, "- {category}: {}", ids.join(", ")).expect("writing to a String cannot fail");
+
+    writeln!(out, "\n## 3D/4D generators").expect("writing to a String cannot fail");
+    for fx in catalog
+        .all()
+        .filter(|fx| fx.kind == FxKind::Generator && fx.id != kerf_model::SHAPE_OUTLINE)
+    {
+        out.push_str(&fx_listed(fx));
     }
     out
 }
 
-const KERF_TRANSITIONS: &str = "## Transitions from FilmCraft
-Drawn from both clips across the cut, and written
-like any transition (`transition add from=c1 to=c2 fx=push@2 dur=12f
-direction=from-east`). A direction names the side the incoming clip enters
-from, and a center is `center_x`/`center_y` in fractions of the frame.";
-
-const KERF_EFFECTS: &str = "## Effects from FilmCraft
-Run in stack order on a clip's picture after its
-masks. A move is the clip's own: keyframes, an expression, or a look.
-Written like any effect (`fx c1 add color.lumetri@2 exposure=0.5`); `look`
-with `effect: \"<id>\"` lists the parameters of one, or of a transition. A
-point is `<name>_x`/`<name>_y` across the picture (0 to 1), an offset is in pixels, a curve is text of `x,y` points from 0 to 1, a LUT
-is a quoted `.cube` or `.3dl` path, and another track is its id
-(`matte=V2`), read even while it is hidden. Sizes are the clip's source
-pixels. An id at version 2 was an EffectCraft effect that FilmCraft's
-replaced; version 1 of it no longer reads.";
-
-const LOOKS: &str = "## Looks
-Playful effects written in the Kerf language from the effects above, behind
-a few parameters. A clip takes one like any effect (`fx c1
-add look.shake@1 intensity=0.7 hit=12f`), a title the Titles ones, and a cut
-the Transitions ones like any transition. A time parameter is a time in the
-clip (`12f`, `0.5s`). The document keeps the one line; `fx c1 flatten 1`
-replaces the look at that place with what it expands to. A project's own
-looks are `.kerf/looks/*.kerflook` files.
-
-Grades (`look.grade.*`) stack as `fx` lines, each on what the line above drew,
-so order matters, and each with its own `amount`, which animates
-(`amount={0f:0 24f:1:ease}`). At 0 a grade is not there, to the byte.";
-
-const RASTER: &str = "## Effects kept from EffectCraft
-Restoration (grain, dust, rolling shutter, lens, upscaling), key/matte clean-up, curves, and blurs/distortions. Run in stack order beside FilmCraft's effects; use `look` (`effects:` / `effect:`) to search or inspect parameters.";
+const UNIFIED_KERNELS: &str = "## Unified programmable kernels
+All visual effects and video transitions run through `kernel.fx@1` and `kernel.transition@1`:
+- `kernel.fx@1` provides the 5-operator basis via `op`: `map` (E-Graph-fused pure Kernel DSL reading color plus 3D scene `depth`, `normal`, `velocity`, and `ids` AOVs on `gen=camera@1`), `blur` (multiscale Dual-Kawase pyramid blur), `unsharp` (pyramid unsharp mask), `bloom` (multiscale HDR anamorphic bloom), `bokeh` (SVD low-rank polygonal optical bokeh), and `sdf_outline` (JFA distance-field outline).
+- `kernel.transition@1` mixes outgoing `a` and incoming `b` by progress `u` (0..1) using `stdlib` (default `transition.dissolve`) or inline `code`.";
 
 /// Secondary 3D physics, PBR material, and outline-border properties summarized on one line in
-/// [`reference`] (full descriptions remain available via `look` / `kerf catalog --kind prop`).
+/// [`reference_compact`] (full descriptions remain in [`reference`] and `look`).
 const BRIEF_PHYSICS_PROPS: &[&str] = &[
     "mass",
     "restitution",
@@ -372,8 +291,7 @@ const BRIEF_PHYSICS_PROPS: &[&str] = &[
 
 /// The generators with the most parameters, each with the ones the reference keeps: those a
 /// first line of one is written with. `look` with `effect` lists them all, as it does for
-/// every effect, so the reference has room for what every edit is written by. A reference
-/// with no room left could not say what an agent was found to guess at.
+/// every effect, so the reference has room for what every edit is written by.
 const BRIEF: &[(&str, &[&str])] = &[
     ("camera", &["pan", "tilt", "roll", "fov"]),
     (
@@ -524,20 +442,21 @@ mod tests {
         let catalog = Catalog::builtin();
         let text = reference(catalog);
         for fx in catalog.all() {
-            let listed = match fx.engine {
-                Engine::Graph | Engine::Kerf | Engine::Look => {
-                    format!("`{}@{}`", fx.id, fx.version)
-                }
-                Engine::Raster => format!("`{}`", fx.id),
-            };
+            let listed = format!("`{}@{}`", fx.id, fx.version);
             assert!(text.contains(&listed), "{}", fx.id);
         }
         assert!(text.contains("`opacity=1` (0..1, animatable) Layer opacity."));
         assert!(text.contains("`blend=normal` (normal|add|multiply"));
         assert!(text.contains("`gain=0` (-96..24, dB, animatable)"));
-        // Kept effects are listed by id; their parameters come from `look`.
-        assert!(text.contains("- Blur & Sharpen: `blur.bilateral`"));
-        assert!(!text.contains("Blend With Original"));
+        assert!(text.contains("`kernel.fx@1`"));
+        assert!(text.contains("`kernel.transition@1`"));
+        assert!(text.contains("map|blur|unsharp|bloom|bokeh|sdf_outline"));
+        for aov in ["`depth`", "`normal`", "`velocity`", "`ids`"] {
+            assert!(text.contains(aov), "missing AOV {aov}");
+        }
+        assert!(!text.contains("## Looks"));
+        assert!(!text.contains("## Restoration & raster effects"));
+        assert!(!text.contains("color.basic"));
         assert!(text.len() < 24 * 1024, "{}", text.len());
     }
 
@@ -547,7 +466,8 @@ mod tests {
         let full = reference(catalog);
         let compact = reference_compact(catalog);
         assert!(compact.contains("# Kerf edit script"));
-        assert!(compact.contains("`color.basic@1`"));
+        assert!(compact.contains("`kernel.fx@1`"));
+        assert!(compact.contains("`kernel.transition@1`"));
         assert!(compact.contains("`title@1`"));
         assert!(compact.contains("`mesh@1`"));
         assert!(compact.contains("kerf://reference"));

@@ -1,8 +1,7 @@
 //! Kerf's compositor: a sequence drawn frame by frame from Kerf's model, in
-//! linear light, with the drawing carried from FilmCraft (`kerf-draw`), the
-//! transitions and effects carried from FilmCraft and the EffectCraft
-//! effects Kerf keeps (`kerf-fx`), and media decoded by libav. `draw` says
-//! how each part of a sequence is drawn.
+//! linear light, with 2D/3D primitives (`kerf-draw`), unified programmable
+//! kernels and 4-AOV camera optics (`kerf-kernel` / `kerf-gpu`), and media
+//! decoded by libav. `draw` says how each part of a sequence is drawn.
 
 mod alone;
 mod disk;

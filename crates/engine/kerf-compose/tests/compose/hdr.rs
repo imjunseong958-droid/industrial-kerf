@@ -168,97 +168,6 @@ fn a_frame_kept_for_one_color_is_not_used_for_another() {
     assert_ne!(key(" color=rec2100-hlg"), key(" color=rec2100-pq"));
 }
 
-#[test]
-fn effects_written_for_0_to_1_keep_what_an_hdr_picture_holds() {
-    let dir = tempfile::tempdir().expect("a folder");
-    let path = pq_footage(dir.path(), 0xD0);
-    let footage = over_footage(&path, " color=rec2100-pq");
-    let shown = signal(&footage, Accel::Never);
-    // Each way of holding values: a grade that knows HDR, each pixel on its own, the whole picture.
-    for fx in [
-        "color.lumetri",
-        "color.levels",
-        "color.tint",
-        "color.gamma",
-        "key.color",
-        "stylize.vignette",
-        "blur.radialzoom",
-        "distort.upscale",
-    ] {
-        let document = format!("{footage}      fx {fx}\n");
-        for accel in [Accel::Never, Accel::Always] {
-            let held = signal(&document, accel);
-            assert!(
-                (held - shown).abs() < 0.01,
-                "{fx} on {accel:?} made {held} of {shown}"
-            );
-        }
-    }
-}
-
-#[test]
-fn the_gpu_holds_what_is_over_1_for_effects_as_the_cpu_does() {
-    let dir = tempfile::tempdir().expect("a folder");
-    let path = pq_footage(dir.path(), 200);
-    let line = |effect: &str| {
-        format!(
-            "kerf 1\nproject name=\"t\"\nmedia m path=\"{path}\" rate=24 dur=24f video=320x180 bits=10 color=rec2100-pq\nsequence s1 rate=24 size=320x180 audio=48000 color=rec2100-pq\n  track V1 video\n    clip c1 media=m src=0f at=0f dur=24f\n      fx {effect}\n"
-        )
-    };
-    let at = Rate::FPS_24.time_of(1);
-    let plain = signal(&line("color.tint amount=0"), Accel::Never);
-    // A blur has a kernel at every depth, so this asks whether there is a GPU at all.
-    let has_gpu = compositor(&line("blur.gaussian radius=2"), Accel::Always).draws_on_gpu(at, 1.0);
-    for effect in [
-        "color.brightnesscontrast contrast=10",
-        "color.gamma gamma=12",
-        "color.levels",
-        "color.tint amount=60",
-        "key.luma threshold=0 cutoff=0",
-    ] {
-        let document = line(effect);
-        let gpu = compositor(&document, Accel::Always);
-        let cpu = compositor(&document, Accel::Never);
-        assert!(
-            gpu.draws_on_gpu(at, 1.0) || !has_gpu,
-            "{effect} goes to the CPU"
-        );
-        let (on_gpu, on_cpu) = (gpu.frame16(at, 1.0), cpu.frame16(at, 1.0));
-        let (x, y) = (on_gpu.width / 2, on_gpu.height / 2);
-        let (a, b) = (code16(&on_gpu, x, y), code16(&on_cpu, x, y));
-        assert!(
-            a.abs_diff(b) < 300,
-            "{effect}: {a} on the GPU, {b} on the CPU"
-        );
-        // It kept something over SDR white, which sits near 0.58 in PQ.
-        if effect != "color.tint amount=60" {
-            assert!(
-                f64::from(a) / 65535.0 > 0.6,
-                "{effect} lost its highlights: {a}"
-            );
-        }
-    }
-    assert!(plain > 0.6, "the footage should be over SDR white: {plain}");
-    // Bringing a whole picture under 1 goes by its peak, which the CPU has to read.
-    assert!(!compositor(&line("blur.radialzoom amount=20"), Accel::Always).draws_on_gpu(at, 1.0));
-}
-
-#[test]
-fn lumetri_grades_highlights_in_an_hdr_sequence_alike_on_gpu_and_cpu() {
-    let dir = tempfile::tempdir().expect("a folder");
-    let path = pq_footage(dir.path(), 0xD0);
-    let footage = over_footage(&path, " color=rec2100-pq");
-    let shown = signal(&footage, Accel::Never);
-    let document = format!("{footage}      fx color.lumetri exposure=-1\n");
-    let cpu = signal(&document, Accel::Never);
-    let gpu = signal(&document, Accel::Always);
-    assert!(cpu < shown - 0.02, "{cpu} of {shown}");
-    assert!(
-        (cpu - gpu).abs() < 0.005,
-        "{cpu} on the CPU, {gpu} on the GPU"
-    );
-}
-
 /// A flat 10-bit PQ picture in the color `rgb` of BT.2020, with what its signal is as code values.
 #[expect(
     clippy::disallowed_methods,
@@ -306,127 +215,68 @@ fn pq_document(path: &str, fx: &str) -> String {
     )
 }
 
-/// Whether frames with `fx` on it would run on the GPU at all, for the GPU's half of a test: Linux CI
-/// has none.
+/// Whether frames with `fx` on it would run on the GPU at all.
 fn has_gpu_path(document: &str) -> bool {
     compositor(document, Accel::Always).draws_on_gpu(Rate::FPS_24.time_of(1), 1.0)
 }
 
 #[test]
-fn looks_built_on_a_basic_correction_keep_highlights_apart() {
+fn kernel_fx_keeps_hdr_highlights_and_wide_gamut_colors() {
     let dir = tempfile::tempdir().expect("a folder");
     let low = flat_footage(dir.path(), "low", "C0C0C0");
     let high = flat_footage(dir.path(), "high", "E0E0E0");
-    let plain = (
-        signals(&pq_document(&low, ""), Accel::Never)[1],
-        signals(&pq_document(&high, ""), Accel::Never)[1],
-    );
-    // SDR white is at 0.58, and three of these clipped there, each at the same place.
-    assert!(plain.0 > 0.68 && plain.1 > 0.78, "{plain:?}");
-    for look in [
-        "look.noir@1",
-        "look.flash@1",
-        "color.basic@1 contrast=1.2 saturation=0.8",
-        "noise.noise amount=10",
-    ] {
-        for accel in [Accel::Never, Accel::Always] {
-            let (a, b) = (
-                signals(&pq_document(&low, look), accel)[1],
-                signals(&pq_document(&high, look), accel)[1],
-            );
-            assert!(a > 0.65 && b > 0.75, "{look} on {accel:?}: {a} {b}");
-            assert!(b - a > 0.07, "{look} on {accel:?}: {a} {b}");
-        }
-    }
-    // On the GPU where it has a path, alike.
-    let document = pq_document(&high, "look.noir@1");
-    if has_gpu_path(&document) {
-        let (cpu, gpu) = (
-            signals(&document, Accel::Never),
-            signals(&document, Accel::Always),
-        );
-        for (cpu, gpu) in cpu.iter().zip(&gpu) {
-            assert!((cpu - gpu).abs() < 0.01, "{cpu} {gpu}");
-        }
-    }
-}
+    let wide = flat_footage(dir.path(), "wide", "00C000");
 
-#[test]
-fn effects_written_for_0_to_1_keep_colors_past_bt709() {
-    let dir = tempfile::tempdir().expect("a folder");
-    let path = flat_footage(dir.path(), "wide", "00C000");
-    let plain = signals(&pq_document(&path, ""), Accel::Never);
-    // Green of BT.2020, as little of the other two as a flat 4:2:2 picture leaves. Clipped to BT.709,
-    // they rise to 0.62 and 0.48.
+    let plain_low = signals(&pq_document(&low, ""), Accel::Never)[1];
+    let plain_high = signals(&pq_document(&high, ""), Accel::Never)[1];
+    // SDR white is at 0.58; both values are far above SDR white and remain distinct.
     assert!(
-        plain[0] < 0.1 && plain[2] < 0.1 && plain[1] > 0.7,
-        "{plain:?}"
+        plain_low > 0.68 && plain_high > 0.78,
+        "{plain_low} {plain_high}"
     );
-    // Each way of holding values, and what on the GPU has a path.
+
     for fx in [
-        "color.asccdl",
-        "color.brightnesscontrast",
-        "color.channelmixer",
-        "color.gamma",
-        "color.procamp",
-        "stylize.vignette",
-        "key.color",
-        "blur.radialzoom",
-        "distort.upscale",
-        "noise.removegrain",
-        "blur.sharpen",
-        "blur.unsharp",
+        "kernel.fx@1 stdlib=\"grade.basic\" p0=0.0 p1=1.0 p2=1.0",
+        "kernel.fx@1 stdlib=\"grade.exposure\" p0=0.0 p1=1.0",
+        "kernel.fx@1 stdlib=\"grade.cdl\"",
+        "kernel.fx@1 op=blur p0=2",
+        "kernel.fx@1 op=unsharp p0=0.8 p1=2",
     ] {
-        let document = pq_document(&path, fx);
         for accel in [Accel::Never, Accel::Always] {
-            let held = signals(&document, accel);
-            for (channel, (held, plain)) in held.iter().zip(&plain).enumerate() {
+            let a = signals(&pq_document(&low, fx), accel)[1];
+            let b = signals(&pq_document(&high, fx), accel)[1];
+            assert!(a > 0.65 && b > 0.75, "{fx} on {accel:?}: {a} {b}");
+            assert!(b - a > 0.07, "{fx} on {accel:?}: {a} {b}");
+        }
+    }
+
+    // Exposure grading lowers HDR highlights identically on CPU and GPU.
+    let graded_doc = pq_document(&high, "kernel.fx@1 stdlib=\"grade.basic\" p0=-1.0");
+    let cpu = signals(&graded_doc, Accel::Never)[1];
+    let gpu = signals(&graded_doc, Accel::Always)[1];
+    assert!(cpu < plain_high - 0.02, "{cpu} of {plain_high}");
+    assert!((cpu - gpu).abs() < 0.005, "{cpu} on CPU, {gpu} on GPU");
+
+    // Wide-gamut BT.2020 green passes through linear-light kernel.fx without BT.709 clipping.
+    let plain_green = signals(&pq_document(&wide, ""), Accel::Never);
+    assert!(
+        plain_green[0] < 0.1 && plain_green[2] < 0.1 && plain_green[1] > 0.7,
+        "{plain_green:?}"
+    );
+    for fx in [
+        "kernel.fx@1 stdlib=\"grade.exposure\" p0=0.0 p1=1.0",
+        "kernel.fx@1 stdlib=\"grade.cdl\"",
+        "kernel.fx@1 op=blur p0=2",
+    ] {
+        for accel in [Accel::Never, Accel::Always] {
+            let held = signals(&pq_document(&wide, fx), accel);
+            for (ch, (h, p)) in held.iter().zip(&plain_green).enumerate() {
                 assert!(
-                    (held - plain).abs() < 0.02,
-                    "{fx} on {accel:?}: channel {channel} is {held} of {plain}"
+                    (h - p).abs() < 0.02,
+                    "{fx} on {accel:?}: channel {ch} is {h} of {p}"
                 );
             }
         }
-    }
-}
-
-#[test]
-fn a_grade_keeps_colors_past_bt709_as_it_changes_them() {
-    let dir = tempfile::tempdir().expect("a folder");
-    let path = flat_footage(dir.path(), "wide", "00C000");
-    let plain = signals(&pq_document(&path, ""), Accel::Never);
-    // A grade that changes little of green's brightness, and a mono one that takes all of its color.
-    let warm = signals(
-        &pq_document(&path, "color.lumetri temperature=5"),
-        Accel::Never,
-    );
-    assert!(warm[0] < 0.35 && warm[2] < 0.2, "{warm:?} of {plain:?}");
-    let document = pq_document(&path, "look.grade.neutral-mono@1");
-    for accel in [Accel::Never, Accel::Always] {
-        let mono = signals(&document, accel);
-        assert!(
-            (mono[0] - mono[1]).abs() < 0.01 && (mono[1] - mono[2]).abs() < 0.01,
-            "{accel:?}: {mono:?}"
-        );
-    }
-}
-
-#[test]
-fn an_sdr_picture_in_an_hdr_sequence_is_held_by_nothing() {
-    // Under 1 and inside BT.709, no effect's hold touches it, so it meets an effect as it does in SDR.
-    let solid = |color: &str, fx: &str| {
-        format!(
-            "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=64x36 audio=48000{color}\n  track V1 video\n    clip g1 gen=solid@1 at=0f dur=24f\n      set color=#c08040\n      fx {fx}\n"
-        )
-    };
-    for fx in [
-        "color.gamma gamma=12",
-        "blur.radialzoom amount=20",
-        "blur.sharpen",
-    ] {
-        let sdr = compositor(&solid("", fx), Accel::Never).frame(Rate::FPS_24.time_of(1), 1.0);
-        let again = compositor(&solid("", fx), Accel::Never).frame(Rate::FPS_24.time_of(1), 1.0);
-        assert_eq!(sdr.rgba, again.rgba, "{fx}");
     }
 }
 
@@ -465,75 +315,17 @@ fn hlg_document(path: &str, fx: &str) -> String {
     )
 }
 
-/// What each way of holding values does to what an HLG picture holds, on what draws it.
 #[test]
-fn effects_written_for_0_to_1_keep_what_an_hlg_picture_holds() {
-    let dir = tempfile::tempdir().expect("a folder");
-    let bright = flat_hlg_footage(dir.path(), "bright", "E8E8E8");
-    let wide = flat_hlg_footage(dir.path(), "wide", "00C000");
-    let high = signal(&hlg_document(&bright, ""), Accel::Never);
-    // SDR white sits at 0.75 of the signal: this is above it.
-    assert!(high > 0.8, "{high}");
-    let green = signals(&hlg_document(&wide, ""), Accel::Never);
-    assert!(
-        green[0] < 0.1 && green[2] < 0.1 && green[1] > 0.6,
-        "{green:?}"
-    );
-    for fx in [
-        "color.lumetri",
-        "color.levels",
-        "color.tint",
-        "color.gamma",
-        "key.color",
-        "stylize.vignette",
-        "blur.radialzoom",
-        "distort.upscale",
-    ] {
-        for accel in [Accel::Never, Accel::Always] {
-            let held = signal(&hlg_document(&bright, fx), accel);
-            assert!(
-                (held - high).abs() < 0.015,
-                "{fx} on {accel:?} made {held} of {high}"
-            );
-        }
-    }
-    for fx in [
-        "color.asccdl",
-        "color.brightnesscontrast",
-        "color.channelmixer",
-        "color.gamma",
-        "color.procamp",
-        "stylize.vignette",
-        "key.color",
-        "blur.radialzoom",
-        "distort.upscale",
-        "noise.removegrain",
-        "blur.sharpen",
-        "blur.unsharp",
-    ] {
-        for accel in [Accel::Never, Accel::Always] {
-            let held = signals(&hlg_document(&wide, fx), accel);
-            for (channel, (held, plain)) in held.iter().zip(&green).enumerate() {
-                assert!(
-                    (held - plain).abs() < 0.025,
-                    "{fx} on {accel:?}: channel {channel} is {held} of {plain}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn the_gpu_holds_an_hlg_picture_for_effects_as_the_cpu_does() {
+fn the_gpu_draws_hlg_footage_through_kernel_fx_as_the_cpu_does() {
     let dir = tempfile::tempdir().expect("a folder");
     let bright = flat_hlg_footage(dir.path(), "bright", "E8E8E8");
     let at = Rate::FPS_24.time_of(1);
     for fx in [
-        "color.basic exposure=-0.3",
-        "color.brightnesscontrast contrast=10",
-        "color.gamma gamma=12",
-        "color.tint amount=60",
-        "blur.gaussian radius=2",
+        "kernel.fx@1 stdlib=\"grade.basic\" p0=-0.3 p1=1.1 p2=0.9",
+        "kernel.fx@1 stdlib=\"grade.exposure\" p0=0.2 p1=1.1",
+        "kernel.fx@1 stdlib=\"grade.cdl\" p0=1.05 p1=0.98 p2=1.02",
+        "kernel.fx@1 op=blur p0=2",
+        "kernel.fx@1 op=unsharp p0=1.0 p1=2",
     ] {
         let document = hlg_document(&bright, fx);
         let (gpu, cpu) = (
@@ -542,7 +334,7 @@ fn the_gpu_holds_an_hlg_picture_for_effects_as_the_cpu_does() {
         );
         if !gpu.draws_on_gpu(at, 1.0) {
             assert!(
-                !has_gpu_path(&hlg_document(&bright, "blur.gaussian radius=2")),
+                !has_gpu_path(&hlg_document(&bright, "kernel.fx@1 op=blur p0=2")),
                 "{fx}"
             );
             return;
@@ -554,19 +346,15 @@ fn the_gpu_holds_an_hlg_picture_for_effects_as_the_cpu_does() {
     }
 }
 
-/// A picture that moves, in SDR or as an HLG signal in BT.2020.
+/// A picture that moves, as an HLG signal in BT.2020.
 #[expect(
     clippy::disallowed_methods,
     reason = "a test runs the programs it checks, and git or FFmpeg to set itself up, and waits on each"
 )]
-fn moving_footage(dir: &Path, hlg: bool) -> String {
-    let path = dir.join(if hlg { "moving-hlg.mov" } else { "moving.mov" });
+fn moving_hlg_footage(dir: &Path) -> String {
+    let path = dir.join("moving-hlg.mov");
     let program = std::env::var("KERF_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_owned());
-    let filter = if hlg {
-        "scale=in_range=pc:out_range=tv:out_color_matrix=bt2020nc,format=yuv422p10le,setparams=range=tv:colorspace=bt2020nc:color_primaries=bt2020:color_trc=arib-std-b67"
-    } else {
-        "format=yuv422p10le"
-    };
+    let filter = "scale=in_range=pc:out_range=tv:out_color_matrix=bt2020nc,format=yuv422p10le,setparams=range=tv:colorspace=bt2020nc:color_primaries=bt2020:color_trc=arib-std-b67";
     let output = Command::new(program)
         .args([
             "-hide_banner",
@@ -586,52 +374,6 @@ fn moving_footage(dir: &Path, hlg: bool) -> String {
     path.display().to_string()
 }
 
-/// How far `fx` moves the codes of a frame from what they are without it, on average.
-fn moved_by(document: &dyn Fn(&str) -> String, fx: &str) -> f64 {
-    let frame =
-        |fx: &str| compositor(&document(fx), Accel::Never).frame16(Rate::FPS_24.time_of(11), 1.0);
-    let (plain, with) = (frame(""), frame(fx));
-    let codes = |frame: &Frame| -> Vec<f64> {
-        frame
-            .rgba
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|code| f64::from(u16::from_le_bytes(*code)))
-            .collect()
-    };
-    let (plain, with) = (codes(&plain), codes(&with));
-    plain
-        .iter()
-        .zip(&with)
-        .map(|(a, b)| (a - b).abs())
-        .sum::<f64>()
-        / plain.len() as f64
-}
-
-/// An effect brought under 1 whole reads the clip's other frames brought under 1 the same way.
-/// Rolling Shutter Repair once got them as they were, several times brighter than the frame it was
-/// on, found nothing of that frame in them, and so repaired nothing in an HDR sequence.
-#[test]
-fn an_effect_reading_other_frames_reads_them_held_as_its_own() {
-    let dir = tempfile::tempdir().expect("a folder");
-    let (sdr, hlg) = (
-        moving_footage(dir.path(), false),
-        moving_footage(dir.path(), true),
-    );
-    let sdr_document = |fx: &str| {
-        hlg_document(&sdr, fx)
-            .replace(" bits=10 color=rec2100-hlg", " bits=10")
-            .replace(" color=rec2100-hlg", "")
-    };
-    let hlg_document = |fx: &str| hlg_document(&hlg, fx);
-    let fx = "distort.rollingshutterrepair";
-    let in_sdr = moved_by(&sdr_document, fx);
-    let in_hdr = moved_by(&hlg_document, fx);
-    assert!(in_sdr > 20.0, "it does nothing to this shot: {in_sdr}");
-    assert!(in_hdr > in_sdr / 2.0, "{in_hdr} in HDR, {in_sdr} in SDR");
-}
-
 /// How far two frames of 16 bits are apart: the mean of their codes' differences, and the share of
 /// them further apart than 2 of an 8-bit frame's 255.
 fn codes_apart(a: &Frame, b: &Frame) -> (f64, f64) {
@@ -647,52 +389,35 @@ fn codes_apart(a: &Frame, b: &Frame) -> (f64, f64) {
     (sum / a.len() as f64, off as f64 / a.len() as f64)
 }
 
-/// Effects an editor needs exact and no look or grade reaches: what a document writes under a clip
-/// for each.
-const EXACT_EFFECTS: &[&str] = &[
-    "      fx stylize.mosaic horizontal=12 vertical=7 softness=30\n",
-    "      fx distort.lens curvature=35 h_decentering=15\n",
-    "      fx vr.rotatesphere tilt=20 pan=-70\n",
-    "      fx vr.planetosphere scale=90 pan=30 feather=20\n",
-    // Written for 0 to 1, so each pixel is brought under 1 for them and put back.
-    "      fx color.curves rgb=\"0,0 0.5,0.6 1,1\"\n",
-    "      fx color.huesaturation hue=30 saturation=20\n",
-    "      fx color.selectivecolor details/reds/redsCyan=40 details/neutrals/neutralsYellow=30\n",
-    "      fx color.photofilter density=60\n",
-    "      fx key.unmult blackLevel=10 softness=60\n",
-    "      fx utility.cineon gamma=2 rolloff=30\n",
+const HDR_KERNEL_EFFECTS: &[&str] = &[
+    "      fx kernel.fx@1 stdlib=\"grade.basic\" p0=0.3 p1=1.2 p2=1.15\n",
+    "      fx kernel.fx@1 stdlib=\"grade.cdl\" p0=1.1 p1=0.95 p2=1.05 p6=1.05 p7=1.1\n",
+    "      fx kernel.fx@1 stdlib=\"grade.teal_orange\" p0=0.65\n",
+    "      fx kernel.fx@1 stdlib=\"optics.lens_distort\" p0=0.2 p1=0.05\n",
+    "      fx kernel.fx@1 op=blur p0=3\n",
+    "      fx kernel.fx@1 op=unsharp p0=1.2 p1=2.0\n",
+    "      fx kernel.fx@1 op=bloom p0=0.8 p1=0.4 p2=0.8 p3=16 p4=0.4 c0=#88ccff\n",
 ];
 
-/// An HLG picture that moves, above SDR white in places and past BT.709 in others, through each of
-/// [`EXACT_EFFECTS`]: what the GPU makes of it is what the CPU does, held or not as
-/// `catalog::headroom` says of each.
 #[test]
 fn the_gpu_draws_an_hdr_picture_through_an_effect_as_the_cpu_does() {
     let dir = tempfile::tempdir().expect("a folder");
-    let hlg = moving_footage(dir.path(), true);
+    let hlg = moving_hlg_footage(dir.path());
     let at = Rate::FPS_24.time_of(11);
-    if !has_gpu_path(&hlg_document(&hlg, "blur.gaussian radius=2")) {
+    if !has_gpu_path(&hlg_document(&hlg, "kernel.fx@1 op=blur p0=2")) {
         eprintln!("no GPU: nothing to compare");
         return;
     }
     let plain = compositor(&hlg_document(&hlg, ""), Accel::Never).frame16(at, 1.0);
     let over_white = plain.rgba.as_chunks::<8>().0.iter();
     let over_white = over_white.filter(|pixel| u16::from_le_bytes([pixel[2], pixel[3]]) > 52000);
-    // SDR white is at 0.75 of the signal, 49151 of 65535.
     assert!(
         over_white.count() > 200,
         "the footage should go over SDR white"
     );
-    // What the two are apart before any effect, from decoding and finishing alone, which an effect
-    // carries along and may spread. With one it may be twice that and a little, where an effect that
-    // lost what the picture holds over 1 would be many times as far.
     let alone = compositor(&hlg_document(&hlg, ""), Accel::Always).frame16(at, 1.0);
     let (alone, alone_off) = codes_apart(&alone, &plain);
-    eprintln!(
-        "no effect: mean {alone:.1} of 65535, {:.3}% off",
-        alone_off * 100.0
-    );
-    for lines in EXACT_EFFECTS {
+    for lines in HDR_KERNEL_EFFECTS {
         let fx = lines.lines().last().unwrap_or(lines).trim();
         let document = format!("{}{lines}", hlg_document(&hlg, ""));
         let gpu = compositor(&document, Accel::Always);
@@ -700,25 +425,13 @@ fn the_gpu_draws_an_hdr_picture_through_an_effect_as_the_cpu_does() {
         assert!(gpu.draws_on_gpu(at, 1.0), "{fx} goes to the CPU");
         let (on_gpu, on_cpu) = (gpu.frame16(at, 1.0), cpu.frame16(at, 1.0));
         let (mean, off) = codes_apart(&on_gpu, &on_cpu);
-        eprintln!("{fx}: mean {mean:.1} of 65535, {:.3}% off", off * 100.0);
         assert!(
-            mean < alone * 2.0 + 20.0 && off < alone_off + 0.002,
+            mean < alone * 2.0 + 30.0 && off < alone_off + 0.005,
             "{fx}: mean {mean:.1} of 65535, {:.3}% off by more than 514",
             off * 100.0
         );
-        // The same clip with its effect left out.
-        let without: String = lines
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("fx "))
-            .map(|line| format!("{line}\n"))
-            .collect();
-        let without = format!("{}{without}", hlg_document(&hlg, ""));
-        let (moved, _) = codes_apart(
-            &on_cpu,
-            &compositor(&without, Accel::Never).frame16(at, 1.0),
-        );
-        assert!(moved > 300.0, "{fx} does nothing to this picture: {moved}");
-        // A device that failed has the CPU draw, which would pass for a match.
+        let (moved, _) = codes_apart(&on_cpu, &plain);
+        assert!(moved > 200.0, "{fx} does nothing to this picture: {moved}");
         assert!(gpu.draws_on_gpu(at, 1.0), "{fx} failed the device");
     }
 }

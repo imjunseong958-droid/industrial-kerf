@@ -524,7 +524,7 @@ impl Collab {
                 .and_then(|client| client.get_document(false).ok())
                 .map(|(_, document)| document),
         };
-        let catalog = self.shared.catalog.refresh_or_current();
+        let catalog = self.shared.catalog();
         if let Some(project) = document
             .and_then(|text| kerf_runtime::parse_document_with_catalog(&text, &catalog).ok())
         {
@@ -535,7 +535,7 @@ impl Collab {
     /// A commit message describing how the project differs from the last
     /// commit.
     fn describe_changes(&mut self) -> String {
-        let catalog = self.shared.catalog.refresh_or_current();
+        let catalog = self.shared.catalog();
         let current = self
             .client()
             .ok()
@@ -702,7 +702,7 @@ impl Collab {
         let (_, document) = client
             .get_document(false)
             .map_err(|error| self.lost(error))?;
-        let catalog = self.shared.catalog.refresh_or_current();
+        let catalog = self.shared.catalog();
         let project = kerf_runtime::parse_document_with_catalog(&document, &catalog)
             .map_err(|error| error.message)?;
         let result = media::consolidate(&project, &self.directory, media::probe);

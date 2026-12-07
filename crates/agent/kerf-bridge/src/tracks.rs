@@ -80,7 +80,7 @@ fn opened(
     ),
     String,
 > {
-    let catalog = shared.catalog.refresh_or_current();
+    let catalog = shared.catalog();
     let (revision, text) = client.get_document(false).map_err(|error| error.message)?;
     let mut project = kerf_runtime::parse_document_with_catalog(&text, &catalog)
         .map_err(|error| error.message)?;

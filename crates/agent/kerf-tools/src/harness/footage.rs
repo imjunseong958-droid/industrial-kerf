@@ -40,16 +40,8 @@ const AT_ITS_SIZE: [&str; 10] = [
     "Time",
     "Utility",
 ];
-/// The transitions Kerf draws itself, each picture where it lands and at its size: a dissolve,
-/// a dip through a color, a wipe, and a look's incoming clip over the outgoing one. The others
-/// are FilmCraft's, which mix the two pictures and may move or grow them.
-const REVEALS: [&str; 5] = [
-    "dissolve",
-    "crossfade",
-    "dip",
-    "wipe",
-    kerf_model::look::STACK,
-];
+/// Transitions that reveal each picture where it lands and at its size.
+const REVEALS: [&str; 2] = ["crossfade", "kernel.transition"];
 
 /// The cues of `transcript`, `offset` seconds later, on `clock`; with
 /// `words`, each word's time too.

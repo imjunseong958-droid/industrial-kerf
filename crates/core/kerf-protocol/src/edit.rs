@@ -143,11 +143,6 @@ pub enum EditOp {
         index: usize,
         to: usize,
     },
-    /// Replace the look at `index` among `clip`'s effects with its expanded built-in effects.
-    FxFlatten {
-        clip: String,
-        index: usize,
-    },
     /// Add a transition between two adjacent clips `from` and `to`.
     TransitionAdd {
         #[serde(default, skip_serializing_if = "Option::is_none")]

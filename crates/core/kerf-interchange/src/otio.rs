@@ -341,7 +341,18 @@ pub(crate) fn lost(code: &str, message: String, path: &str) -> InterchangeIssue 
 
 /// Whether another editor's cross dissolve is what `transition` is.
 pub(crate) fn is_dissolve(transition: &Transition) -> bool {
-    matches!(transition.fx.as_str(), "dissolve" | "crossfade") && transition.params.is_empty()
+    match transition.fx.as_str() {
+        "crossfade" => transition.params.is_empty(),
+        "kernel.transition" => transition.params.iter().all(|(name, value)| {
+            name == "stdlib"
+                && matches!(
+                    value,
+                    kerf_model::Param::Static(kerf_model::Value::Text(id))
+                        if id.is_empty() || id == "transition.dissolve"
+                )
+        }),
+        _ => false,
+    }
 }
 
 /// What a caption track is to a file that takes none of it.
@@ -639,10 +650,19 @@ pub fn from_timeline(
                         match track.clips.last() {
                             Some(from) if from.end() == clip.start => {
                                 let fx = if kind == TrackKind::Video {
-                                    "dissolve"
+                                    "kernel.transition"
                                 } else {
                                     "crossfade"
                                 };
+                                let mut params = Params::new();
+                                if kind == TrackKind::Video {
+                                    params.insert(
+                                        "stdlib".into(),
+                                        kerf_model::Param::Static(kerf_model::Value::Text(
+                                            "transition.dissolve".into(),
+                                        )),
+                                    );
+                                }
                                 let transition = Transition {
                                     id: claim(id, "t"),
                                     from: from.id.clone(),
@@ -650,7 +670,7 @@ pub fn from_timeline(
                                     fx: Id::new(fx).expect("both are valid ids"),
                                     version: Catalog::builtin()
                                         .fx(fx)
-                                        .expect("the bundled catalog defines both")
+                                        .expect("the built-in catalog defines both")
                                         .version,
                                     duration: rate.time_of(before + after),
                                     align: match (before, after) {
@@ -658,7 +678,7 @@ pub fn from_timeline(
                                         (_, 0) => Align::End,
                                         _ => Align::Center,
                                     },
-                                    params: Params::new(),
+                                    params,
                                 };
                                 if transition.split_at_cut(rate)
                                     != (rate.time_of(before), rate.time_of(after))

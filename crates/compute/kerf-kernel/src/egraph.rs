@@ -1888,12 +1888,21 @@ enum ScalarNode {
     PowConst(EClassId, u32),
     Pow(EClassId, EClassId),
     Exp(EClassId),
+    Ln(EClassId),
     Log10(EClassId),
+    Sin(EClassId),
+    Cos(EClassId),
+    Tan(EClassId),
+    Atan2(EClassId, EClassId),
+    Hash21(EClassId, EClassId),
+    Floor(EClassId),
+    Fract(EClassId),
     RemEuclid(EClassId, EClassId),
     LinearToSrgb(EClassId),
     LinearToSrgbExact(EClassId),
     SrgbToLinear(EClassId),
     Lut1D(EClassId, u8, u16),
+    Sample2D(u8, EClassId, EClassId, u8),
     SelectAtMost(EClassId, EClassId, EClassId, EClassId),
 }
 
@@ -1906,7 +1915,13 @@ impl ENode for ScalarNode {
             | Self::Abs(a)
             | Self::PowConst(a, _)
             | Self::Exp(a)
+            | Self::Ln(a)
             | Self::Log10(a)
+            | Self::Sin(a)
+            | Self::Cos(a)
+            | Self::Tan(a)
+            | Self::Floor(a)
+            | Self::Fract(a)
             | Self::LinearToSrgb(a)
             | Self::LinearToSrgbExact(a)
             | Self::SrgbToLinear(a)
@@ -1926,7 +1941,13 @@ impl ENode for ScalarNode {
                     *b = fa;
                 }
             }
-            Self::Sub(a, b) | Self::Div(a, b) | Self::Pow(a, b) | Self::RemEuclid(a, b) => {
+            Self::Sub(a, b)
+            | Self::Div(a, b)
+            | Self::Pow(a, b)
+            | Self::Atan2(a, b)
+            | Self::Hash21(a, b)
+            | Self::RemEuclid(a, b)
+            | Self::Sample2D(_, a, b, _) => {
                 *a = f(*a);
                 *b = f(*b);
             }
@@ -1947,7 +1968,13 @@ impl ENode for ScalarNode {
             | Self::Abs(a)
             | Self::PowConst(a, _)
             | Self::Exp(a)
+            | Self::Ln(a)
             | Self::Log10(a)
+            | Self::Sin(a)
+            | Self::Cos(a)
+            | Self::Tan(a)
+            | Self::Floor(a)
+            | Self::Fract(a)
             | Self::LinearToSrgb(a)
             | Self::LinearToSrgbExact(a)
             | Self::SrgbToLinear(a)
@@ -1960,7 +1987,10 @@ impl ENode for ScalarNode {
             | Self::Max(a, b)
             | Self::Hypot(a, b)
             | Self::Pow(a, b)
-            | Self::RemEuclid(a, b) => {
+            | Self::Atan2(a, b)
+            | Self::Hash21(a, b)
+            | Self::RemEuclid(a, b)
+            | Self::Sample2D(_, a, b, _) => {
                 f(a);
                 f(b);
             }
@@ -1995,9 +2025,11 @@ fn class_non_negative(eg: &EGraph<ScalarNode>, id: EClassId, depth: u8) -> bool 
     }
     eg.nodes(id).iter().any(|n| match *n {
         ScalarNode::Lit(bits) => f32::from_bits(bits) >= 0.0,
-        ScalarNode::Abs(_) | ScalarNode::Sqrt(_) | ScalarNode::Hypot(_, _) | ScalarNode::Exp(_) => {
-            true
-        }
+        ScalarNode::Abs(_)
+        | ScalarNode::Sqrt(_)
+        | ScalarNode::Hypot(_, _)
+        | ScalarNode::Exp(_)
+        | ScalarNode::Fract(_) => true,
         ScalarNode::Lut1D(_, _, _) => true,
         ScalarNode::Max(a, b) => {
             class_non_negative(eg, a, depth - 1) || class_non_negative(eg, b, depth - 1)
@@ -2085,7 +2117,19 @@ pub(crate) fn saturate_ir_graph(
                 ScalarNode::Pow(id_map[*a as usize].unwrap(), id_map[*b as usize].unwrap())
             }
             IrOp::Exp(a) => ScalarNode::Exp(id_map[*a as usize].unwrap()),
+            IrOp::Ln(a) => ScalarNode::Ln(id_map[*a as usize].unwrap()),
             IrOp::Log10(a) => ScalarNode::Log10(id_map[*a as usize].unwrap()),
+            IrOp::Sin(a) => ScalarNode::Sin(id_map[*a as usize].unwrap()),
+            IrOp::Cos(a) => ScalarNode::Cos(id_map[*a as usize].unwrap()),
+            IrOp::Tan(a) => ScalarNode::Tan(id_map[*a as usize].unwrap()),
+            IrOp::Atan2(a, b) => {
+                ScalarNode::Atan2(id_map[*a as usize].unwrap(), id_map[*b as usize].unwrap())
+            }
+            IrOp::Hash21(a, b) => {
+                ScalarNode::Hash21(id_map[*a as usize].unwrap(), id_map[*b as usize].unwrap())
+            }
+            IrOp::Floor(a) => ScalarNode::Floor(id_map[*a as usize].unwrap()),
+            IrOp::Fract(a) => ScalarNode::Fract(id_map[*a as usize].unwrap()),
             IrOp::RemEuclid(a, b) => {
                 ScalarNode::RemEuclid(id_map[*a as usize].unwrap(), id_map[*b as usize].unwrap())
             }
@@ -2097,6 +2141,12 @@ pub(crate) fn saturate_ir_graph(
             IrOp::Lut1D { x, channel, row } => {
                 ScalarNode::Lut1D(id_map[*x as usize].unwrap(), *channel, *row)
             }
+            IrOp::Sample2D { tex, u, v, channel } => ScalarNode::Sample2D(
+                *tex,
+                id_map[*u as usize].unwrap(),
+                id_map[*v as usize].unwrap(),
+                *channel,
+            ),
             IrOp::SelectAtMost { lhs, rhs, yes, no } => ScalarNode::SelectAtMost(
                 id_map[*lhs as usize].unwrap(),
                 id_map[*rhs as usize].unwrap(),
@@ -2421,7 +2471,10 @@ pub(crate) fn saturate_ir_graph(
         let c = |id: EClassId| -> Option<u64> { map.get(&eg.find(id)).map(|(v, _)| *v) };
         match *node {
             ScalarNode::Lit(_) | ScalarNode::Input(_) => Some(1),
-            ScalarNode::Neg(a) | ScalarNode::Abs(a) => Some(c(a)? + 1),
+            ScalarNode::Neg(a)
+            | ScalarNode::Abs(a)
+            | ScalarNode::Floor(a)
+            | ScalarNode::Fract(a) => Some(c(a)? + 1),
             ScalarNode::Add(a, b)
             | ScalarNode::Sub(a, b)
             | ScalarNode::Mul(a, b)
@@ -2431,9 +2484,15 @@ pub(crate) fn saturate_ir_graph(
             ScalarNode::Sqrt(a) => Some(c(a)? + 6),
             ScalarNode::Hypot(a, b) => Some(c(a)? + c(b)? + 8),
             ScalarNode::Lut1D(a, _, _) => Some(c(a)? + 6),
-            ScalarNode::PowConst(a, _) | ScalarNode::Exp(a) | ScalarNode::Log10(a) => {
-                Some(c(a)? + 14)
-            }
+            ScalarNode::Sample2D(_, u, v, _) => Some(c(u)? + c(v)? + 12),
+            ScalarNode::Sin(a) | ScalarNode::Cos(a) => Some(c(a)? + 10),
+            ScalarNode::Tan(a) => Some(c(a)? + 12),
+            ScalarNode::Atan2(a, b) => Some(c(a)? + c(b)? + 14),
+            ScalarNode::Hash21(a, b) => Some(c(a)? + c(b)? + 8),
+            ScalarNode::PowConst(a, _)
+            | ScalarNode::Exp(a)
+            | ScalarNode::Ln(a)
+            | ScalarNode::Log10(a) => Some(c(a)? + 14),
             ScalarNode::Pow(a, b) => Some(c(a)? + c(b)? + 16),
             ScalarNode::LinearToSrgb(a)
             | ScalarNode::LinearToSrgbExact(a)
@@ -2474,7 +2533,15 @@ pub(crate) fn saturate_ir_graph(
                 ScalarNode::PowConst(a, p) => IrOp::PowConst(self.emit(a)?.0, f32::from_bits(p)),
                 ScalarNode::Pow(a, b) => IrOp::Pow(self.emit(a)?.0, self.emit(b)?.0),
                 ScalarNode::Exp(a) => IrOp::Exp(self.emit(a)?.0),
+                ScalarNode::Ln(a) => IrOp::Ln(self.emit(a)?.0),
                 ScalarNode::Log10(a) => IrOp::Log10(self.emit(a)?.0),
+                ScalarNode::Sin(a) => IrOp::Sin(self.emit(a)?.0),
+                ScalarNode::Cos(a) => IrOp::Cos(self.emit(a)?.0),
+                ScalarNode::Tan(a) => IrOp::Tan(self.emit(a)?.0),
+                ScalarNode::Atan2(a, b) => IrOp::Atan2(self.emit(a)?.0, self.emit(b)?.0),
+                ScalarNode::Hash21(a, b) => IrOp::Hash21(self.emit(a)?.0, self.emit(b)?.0),
+                ScalarNode::Floor(a) => IrOp::Floor(self.emit(a)?.0),
+                ScalarNode::Fract(a) => IrOp::Fract(self.emit(a)?.0),
                 ScalarNode::RemEuclid(a, b) => IrOp::RemEuclid(self.emit(a)?.0, self.emit(b)?.0),
                 ScalarNode::LinearToSrgb(a) => IrOp::LinearToSrgb(self.emit(a)?.0),
                 ScalarNode::LinearToSrgbExact(a) => IrOp::LinearToSrgbExact(self.emit(a)?.0),
@@ -2483,6 +2550,12 @@ pub(crate) fn saturate_ir_graph(
                     x: self.emit(a)?.0,
                     channel,
                     row,
+                },
+                ScalarNode::Sample2D(tex, u, v, channel) => IrOp::Sample2D {
+                    tex,
+                    u: self.emit(u)?.0,
+                    v: self.emit(v)?.0,
+                    channel,
                 },
                 ScalarNode::SelectAtMost(l, r, y, n) => IrOp::SelectAtMost {
                     lhs: self.emit(l)?.0,

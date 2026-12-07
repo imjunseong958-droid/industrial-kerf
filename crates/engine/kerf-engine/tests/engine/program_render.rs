@@ -141,7 +141,7 @@ fn cuts_transitions_and_ranges_render_frame_exact() {
          \x20 track V1 video\n\
          \x20   clip c1 media=red src=12f at=0f dur=48f\n\
          \x20   clip c2 media=blue src=12f at=48f dur=48f\n\
-         \x20   transition t1 from=c1 to=c2 fx=dissolve@1 dur=12f\n\
+         \x20   transition t1 from=c1 to=c2 fx=kernel.transition@1 dur=12f stdlib=\"transition.dissolve\"\n\
          \x20 track A1 audio\n\
          \x20   clip a1 media=red src=12f at=0f dur=48f\n\
          \x20   clip a2 media=blue src=12f at=48f dur=48f\n\
@@ -379,7 +379,7 @@ fn raster_effects_follow_their_keyframes() {
         "sequence s1 rate=24 size=160x90 audio=48000\n\
          \x20 track V1 video\n\
          \x20   clip c1 media=red src=0f at=0f dur=48f\n\
-         \x20     fx color.huesaturation lightness={0f:100 47f:-100}\n",
+         \x20     fx kernel.fx@1 code=\"vec4(vec3(p0), color.w)\" p0={0f:1 47f:0}\n",
     );
     let output = dir.path().join("lightened.mp4");
     let options = RenderOptions {
@@ -389,7 +389,7 @@ fn raster_effects_follow_their_keyframes() {
         ..RenderOptions::default()
     };
     render_program::<fn(f64)>(&project, None, None, &options, None).expect("renders");
-    // Red at full lightness is white, and at none black.
+    // Animated p0 goes from white at frame 0 to black at frame 47.
     assert!(
         is(pixel(&output, 0), [255, 255, 255]),
         "{:?}",
@@ -415,7 +415,7 @@ fn transparency_from_raster_effects_shows_the_track_below() {
              \x20   clip c1 media=red src=0f at=0f dur=24f\n\
              \x20 track V2 video\n\
              \x20   clip c2 media=black src=0f at=0f dur=24f\n\
-             \x20     fx key.unmult\n"
+             \x20     fx kernel.fx@1 code=\"vec4(color.xyz, max(color.x, max(color.y, color.z)))\"\n"
         ),
     );
     let output = dir.path().join("keyed.mp4");
@@ -426,7 +426,7 @@ fn transparency_from_raster_effects_shows_the_track_below() {
         ..RenderOptions::default()
     };
     render_program::<fn(f64)>(&project, None, None, &options, None).expect("renders");
-    // Unmult keys black out, so the red clip beneath shows through.
+    // Unmult kernel keys black out, so the red clip beneath shows through.
     assert!(
         is(pixel(&output, 12), [255, 0, 0]),
         "{:?}",
@@ -455,9 +455,9 @@ fn filmcraft_transitions_render_from_one_clip_to_the_next() {
          \x20 track V1 video\n\
          \x20   clip c1 media=red src=0f at=0f dur=24f\n\
          \x20   clip c2 media=blue src=24f at=24f dur=24f\n\
-         \x20   transition t1 from=c1 to=c2 fx=push@2 dur=12f motion_blur=0\n",
+         \x20   transition t1 from=c1 to=c2 fx=kernel.transition@1 dur=12f stdlib=\"transition.wipe\"\n",
     );
-    let output = dir.path().join("push.mp4");
+    let output = dir.path().join("wipe.mp4");
     let options = RenderOptions {
         output: output.to_string_lossy().into_owned(),
         force_software: true,
@@ -477,7 +477,7 @@ fn filmcraft_transitions_render_from_one_clip_to_the_next() {
         "{:?}",
         pixel_at(&output, 31, 80)
     );
-    // Halfway, the push has moved half the picture.
+    // Halfway, the wipe has crossed half the picture.
     let (left, right) = (pixel_at(&output, 24, 10), pixel_at(&output, 24, 150));
     assert!(
         (is(left, red) && is(right, blue)) || (is(left, blue) && is(right, red)),
@@ -492,7 +492,7 @@ fn titles_solids_and_nested_sequences_take_effects() {
         "\x20 track V2 video\n\
          \x20   clip t1 gen=title@1 at=24f dur=24f\n\
          \x20     set text=\"Hi\" size=0.5\n\
-         \x20     fx channel.invert\n"
+         \x20     fx kernel.fx@1 code=\"vec4(vec3(color.w) - color.xyz, color.w)\"\n"
     } else {
         ""
     };
@@ -502,11 +502,11 @@ fn titles_solids_and_nested_sequences_take_effects() {
             "sequence s1 rate=24 size=160x90 audio=48000\n\
              \x20 track V1 video\n\
              \x20   clip n1 seq=s2 src=0f at=0f dur=24f\n\
-             \x20     fx channel.invert\n\
+             \x20     fx kernel.fx@1 code=\"vec4(vec3(color.w) - color.xyz, color.w)\"\n\
              \x20   clip c1 media=red src=0f at=24f dur=24f\n\
              \x20   clip g1 gen=solid@1 at=48f dur=24f\n\
              \x20     set color=#ff0000\n\
-             \x20     fx channel.invert\n\
+             \x20     fx kernel.fx@1 code=\"vec4(vec3(color.w) - color.xyz, color.w)\"\n\
              {title}\
              sequence s2 rate=24 size=160x90 audio=48000\n\
              \x20 track V1 video\n\

@@ -915,7 +915,7 @@ mod tests {
                 "  track V1 video\n",
                 "    clip c1 gen=solid@1 at=0f dur=48f\n",
                 "      set color=#406080 scale=(0.4+onset(A1)*0.45)\n",
-                "      fx color.basic@1 exposure=(onset(A1)*1.5)\n",
+                "      fx kernel.fx@1 stdlib=\"grade.basic\" p0=(onset(A1)*1.5)\n",
                 "  track A1 audio\n",
                 "    clip a1 media=m1 at=0f dur=48f\n"
             ),

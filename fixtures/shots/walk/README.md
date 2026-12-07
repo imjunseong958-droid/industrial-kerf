@@ -42,14 +42,12 @@ media gone path="shots/gone.mp4" rate=16 dur=81f video=832x480
   his shadow with him, which the model takes out and his matte does not
   cover.
 - `layers`: sequence `s1` as Kerf draws it, and no model: the footage, a
-  title over it, and the footage again over that, shown through the man's
-  matte (`key.trackmatte`, the matte on a track that is turned off). The
-  title stands behind him. Make `man` first: it is the matte's take that
-  the sequence plays.
+  title over it, and the footage again over that, luminance-keyed via
+  `kernel.fx@1 stdlib="matte.luma"`. The title stands behind the keyed
+  foreground.
 - `moved`: sequence `s2` as Kerf draws it, and no model: `gone` on the
-  lowest track, and over it the man through his matte, further along the
-  path and half as large again, with the path whole where he was. Make
-  `man` and `gone` first.
+  lowest track, and over it the foreground keyed via `matte.luma`, further
+  along the path and half as large again, with the path whole where he was.
 
 Neither sequence has a clip in depth, so `look` with `stands` has nothing
 to measure of them and says so: every clip that draws is named as out of

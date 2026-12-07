@@ -6,8 +6,8 @@ use crate::event::{ConnectionStatus, Snapshot};
 use crate::viewer::preview::{self, install_project, preview_unstarted};
 use crate::wake::Outbox;
 use crate::{
-    analysis, emit, error, key, looks, media, paperwork, presets, queue, recipes, takes, tracks,
-    Command, CommandName, Event, MediaProject, Shared,
+    analysis, emit, error, key, media, paperwork, presets, queue, recipes, takes, tracks, Command,
+    CommandName, Event, MediaProject, Shared,
 };
 use kerf_mcp::{KerfMcpRouter, PresetInspection, ToolError};
 use kerf_runtime::{RuntimeClient, StateSnapshot};
@@ -82,7 +82,7 @@ fn publish_snapshot(
         .and_then(Value::as_str);
     let project_changed =
         prev_doc != Some(state.document.as_str()) || prev_seq != active_seq.as_deref();
-    let catalog = shared.catalog.refresh_or_current();
+    let catalog = shared.catalog();
     if project_changed {
         match kerf_runtime::parse_document_with_catalog(&state.document, &catalog) {
             Ok(mut project) => {
@@ -399,11 +399,6 @@ impl Worker {
             Command::ExportCaptions(request) => {
                 paperwork::export_captions(active_client, &self.shared, &request, &self.tx)
             }
-            Command::LookSave {
-                clip,
-                name,
-                replace,
-            } => looks::save_from(active_client, &self.shared, &clip, &name, replace, &self.tx),
             command => return Some(command),
         };
         match result {
@@ -535,9 +530,6 @@ impl Worker {
                 active_client.import_projection_request("ui", operation, state.revision)
             }),
             Command::ProjectionRepair => active_client.repair_projection(),
-            Command::LookApply { clip, path } => {
-                return self.look_apply(active_client, operation, clip, path);
-            }
             Command::Edit { ops, revision } => {
                 active_client.apply_ops_request("ui", operation, ops, revision)
             }
@@ -593,48 +585,6 @@ impl Worker {
         Some(Answer {
             result,
             then: None,
-            refusal,
-        })
-    }
-
-    /// `look_apply`: the look at `path` put on `clip` as one edit, with the event that says
-    /// so to follow its state; `None` once a look that does not apply is refused.
-    fn look_apply(
-        &self,
-        active_client: &RuntimeClient,
-        operation: &str,
-        clip: String,
-        path: String,
-    ) -> Option<Answer> {
-        // What follows the state, and the command a refusal names.
-        let mut then: Option<Event> = None;
-        let mut refusal: Option<CommandName> = None;
-        let catalog = self.shared.catalog.refresh_or_current();
-        let opened = active_client
-            .get_document(false)
-            .and_then(|(revision, text)| {
-                kerf_runtime::parse_document_with_catalog(&text, &catalog)
-                    .map(|project| (revision, project))
-            });
-        let result = match opened {
-            Ok((revision, project)) => {
-                match looks::apply(&self.shared.catalog, &project, &clip, &path) {
-                    Ok((ops, event)) => {
-                        then = Some(event);
-                        refusal = Some(CommandName::LookApply);
-                        active_client.apply_ops_request("ui", operation, ops, revision)
-                    }
-                    Err(message) => {
-                        looks::refused(&self.tx, CommandName::LookApply, &message);
-                        return None;
-                    }
-                }
-            }
-            Err(error) => Err(error),
-        };
-        Some(Answer {
-            result,
-            then,
             refusal,
         })
     }
@@ -709,7 +659,7 @@ impl Worker {
         use crate::event::{Fit3dEvent, Fit3dStatus};
 
         crate::viewer::three_d::emit_running(&self.tx, spec.clip);
-        let catalog = self.shared.catalog.refresh_or_current();
+        let catalog = self.shared.catalog();
         let opened = active_client
             .get_document(false)
             .and_then(|(revision, text)| {
@@ -810,7 +760,7 @@ impl Worker {
         use crate::event::{TrackCameraEvent, TrackCameraStatus};
 
         crate::viewer::three_d::emit_track_camera_running(&self.tx);
-        let catalog = self.shared.catalog.refresh_or_current();
+        let catalog = self.shared.catalog();
         let opened = active_client
             .get_document(false)
             .and_then(|(revision, text)| {
@@ -897,7 +847,7 @@ impl Worker {
         clip: String,
         of: String,
     ) -> Option<Result<StateSnapshot, kerf_runtime::RuntimeError>> {
-        let catalog = self.shared.catalog.refresh_or_current();
+        let catalog = self.shared.catalog();
         let opened = active_client
             .get_document(false)
             .and_then(|(revision, text)| {
@@ -925,7 +875,7 @@ impl Worker {
 
     /// `preset_save`: the program saved as the project's preset `name`.
     fn preset_save(&self, active_client: &RuntimeClient, name: String, replace: bool) {
-        let catalog = self.shared.catalog.refresh_or_current();
+        let catalog = self.shared.catalog();
         let saved = active_client
             .get_document(false)
             .and_then(|(_, text)| kerf_runtime::parse_document_with_catalog(&text, &catalog))
@@ -940,7 +890,7 @@ impl Worker {
 
     /// `preset_export`: the program as a preset document, for the editor to write to `path`.
     fn preset_export(&self, active_client: &RuntimeClient, path: String) {
-        let catalog = self.shared.catalog.refresh_or_current();
+        let catalog = self.shared.catalog();
         match active_client
             .get_document(false)
             .and_then(|(_, text)| kerf_runtime::parse_document_with_catalog(&text, &catalog))

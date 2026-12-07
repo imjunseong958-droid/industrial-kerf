@@ -474,10 +474,6 @@ impl Place<'_> {
                 clip: self.clip(clip)?.0,
                 index: *index,
             },
-            Op::FxFlatten { clip, index } => Op::FxFlatten {
-                clip: self.clip(clip)?.0,
-                index: *index,
-            },
             Op::FxMove { clip, index, to } => Op::FxMove {
                 clip: self.clip(clip)?.0,
                 index: *index,

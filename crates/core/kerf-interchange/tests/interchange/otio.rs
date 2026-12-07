@@ -25,7 +25,7 @@ sequence cut name="Main Edit" rate=23.976 size=1080x1920 audio=48000 start=01:00
     clip c1 media=m1 src=01:00:10:00 at=01:00:00:00 dur=00:00:02:00
     clip c2 media=m1 src=01:00:20:00 at=01:00:02:00 dur=00:00:03:00 name="Wide"
     clip c3 media=m1 src=01:00:30:00 at=01:00:06:00 dur=00:00:02:00 speed=2
-    transition t1 from=c1 to=c2 fx=dissolve@1 dur=00:00:00:12
+    transition t1 from=c1 to=c2 fx=kernel.transition@1 dur=00:00:00:12 stdlib="transition.dissolve"
   track V2 video enabled=false
     clip c4 media=m1 src=01:00:40:00 at=01:00:01:00 dur=00:00:01:00 enabled=false
   track A1 audio
@@ -52,8 +52,8 @@ sequence s1 name="Main Edit" rate=23.976 size=1920x1080 audio=48000 start=01:00:
       set opacity=0.5
     clip c3 media=m1 src=14:23:00:00 at=01:00:10:12 dur=00:00:02:00 speed=-2
     clip c4 media=m1 src=14:23:10:00 at=01:00:12:12 dur=00:00:02:00
-    transition t1 from=c1 to=c2 fx=dissolve@1 dur=00:00:00:12
-    transition t2 from=c3 to=c4 fx=wipe@1 dur=00:00:00:08
+    transition t1 from=c1 to=c2 fx=kernel.transition@1 dur=00:00:00:12
+    transition t2 from=c3 to=c4 fx=kernel.transition@1 dur=00:00:00:08 stdlib="transition.luma_wipe"
   track V2 video role=titles
     clip t9 gen=title@1 at=01:00:01:00 dur=00:00:02:00 name="Lower third"
       set text="Day One"
@@ -152,7 +152,7 @@ fn a_program_matches_the_golden_otio_file_and_lists_what_it_leaves_out() {
     };
     assert_eq!(
         said("transition_not_exported"),
-        "`wipe` was exported as a dissolve"
+        "`kernel.transition` was exported as a dissolve"
     );
     assert_eq!(
         said("properties_not_exported"),
@@ -453,7 +453,10 @@ fn a_file_from_another_editor_is_read_with_what_it_loses() {
         "{text}"
     );
     assert!(text.contains("speed=0.5"), "{text}");
-    assert!(text.contains("fx=dissolve@1 dur=00:00:00:10"), "{text}");
+    assert!(
+        text.contains("fx=kernel.transition@1 dur=00:00:00:10 stdlib=\"transition.dissolve\""),
+        "{text}"
+    );
     assert!(issues.iter().any(|issue| issue.code == "canvas_assumed"));
 }
 

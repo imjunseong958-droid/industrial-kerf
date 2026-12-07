@@ -104,7 +104,6 @@ mod command;
 mod conversations;
 mod error;
 pub mod event;
-mod looks;
 mod media;
 mod meter;
 mod paperwork;
@@ -202,8 +201,6 @@ struct Shared {
     /// The project directory, which relative media paths are resolved
     /// against.
     directory: PathBuf,
-    /// Project-scoped catalog holding built-ins plus this project's `.kerflook`s.
-    catalog: kerf_model::ProjectCatalog,
     /// The project as edited, its media paths resolved.
     model: Mutex<Option<Project>>,
     /// The sequence selected in the editor (`None` means the project's first sequence).
@@ -249,7 +246,7 @@ impl Shared {
     }
 
     pub(crate) fn catalog(&self) -> Arc<kerf_model::Catalog> {
-        self.catalog.current()
+        kerf_model::Catalog::builtin_arc()
     }
 }
 
@@ -430,10 +427,6 @@ impl Bridge {
         let directory = project_directory.to_path_buf();
         let project_folder = directory.clone();
         let binary = kerfd_binary.to_path_buf();
-        // The project's own looks, for its previews; kerfd reports any that do
-        // not read.
-        let catalog = kerf_model::ProjectCatalog::new(&directory);
-        let _ = catalog.reload();
         kerf_engine::render::still::install_project_fonts(&directory);
         let (commands, rx) = mpsc::sync_channel(32);
         let (media, media_rx) = mpsc::sync_channel(32);
@@ -445,7 +438,6 @@ impl Bridge {
             closed: AtomicBool::new(false),
             revision: AtomicU64::new(0),
             directory: directory.clone(),
-            catalog,
             model: Mutex::new(None),
             selected_sequence: Mutex::new(None),
             agent: Default::default(),

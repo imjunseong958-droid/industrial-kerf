@@ -375,23 +375,6 @@ pub enum Command {
     MediaIndex {
         media: String,
     },
-    /// Keep a clip's enabled picture effects as a look in `presets/looks/<name>.kerflook`,
-    /// refusing an existing file unless `replace`: `look_saved`, or `error {message,
-    /// command: look_save}`.
-    LookSave {
-        clip: String,
-        name: String,
-        #[serde(default)]
-        replace: bool,
-    },
-    /// Put a look on a clip as one effect, keeping it in the project's
-    /// `.kerf/looks/<id>@<version>.kerflook` (one that differs from a kept look of its id
-    /// becomes its next version): the `state`, then `look_applied`, or `error {message,
-    /// command: look_apply}`.
-    LookApply {
-        clip: String,
-        path: String,
-    },
     /// The program as a `.kerfpreset` document for the editor to write: `preset_export
     /// {path, document}`, or an `error`.
     PresetExport {
@@ -637,8 +620,6 @@ impl Command {
             Self::ScopeSignal { .. } => &CommandName::ScopeSignal,
             Self::MediaInfo { .. } => &CommandName::MediaInfo,
             Self::MediaIndex { .. } => &CommandName::MediaIndex,
-            Self::LookSave { .. } => &CommandName::LookSave,
-            Self::LookApply { .. } => &CommandName::LookApply,
             Self::PresetExport { .. } => &CommandName::PresetExport,
             Self::PresetInspect { .. } => &CommandName::PresetInspect,
             Self::PresetApply { .. } => &CommandName::PresetApply,
@@ -747,8 +728,6 @@ kerf_runtime::named! {
         ScopeSignal = "scope_signal",
         MediaInfo = "media_info",
         MediaIndex = "media_index",
-        LookSave = "look_save",
-        LookApply = "look_apply",
         PresetExport = "preset_export",
         PresetInspect = "preset_inspect",
         PresetApply = "preset_apply",

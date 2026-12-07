@@ -184,15 +184,15 @@ fn a_colour_change_on_one_clip_gets_a_line_of_its_own() {
         colour_change(&program, &proposed, &changes),
         Some(("B003_C011 · Hue vs hue".into(), "Hue −9, Sat −6".into()))
     );
-    // A colour effect added says all it sets.
+    // A colour effect added via kernel.fx stdlib says its grade name and changed params.
     let bare = timeline(&[clip_with_effects("A", json!([]))]);
     let graded = timeline(&[clip_with_effects(
         "A",
-        json!([{"fx": "color.white_balance", "params": {"temperature": 0.125}}]),
+        json!([{"fx": "kernel.fx", "params": {"stdlib": "grade.basic", "p0": 0.125}}]),
     )]);
     assert_eq!(
         colour_change(&bare, &graded, &clip_changes(&bare, &graded)),
-        Some(("A · White balance".into(), "Temperature 0.125".into()))
+        Some(("A · Basic".into(), "P0 0.125".into()))
     );
 }
 
@@ -205,7 +205,7 @@ fn only_a_lone_colour_change_is_said_so() {
     let blurred = timeline(&[
         clip_with_effects(
             "A",
-            json!([{"fx": "blur.gaussian", "params": {"radius": 4}}]),
+            json!([{"fx": "kernel.fx", "params": {"op": "blur", "p0": 4}}]),
         ),
         clip_with_effects("B", json!([])),
     ]);
@@ -214,14 +214,20 @@ fn only_a_lone_colour_change_is_said_so() {
         None
     );
     let both = timeline(&[
-        clip_with_effects("A", json!([{"fx": "color.lift", "params": {"r": 0.1}}])),
-        clip_with_effects("B", json!([{"fx": "color.lift", "params": {"r": 0.1}}])),
+        clip_with_effects(
+            "A",
+            json!([{"fx": "kernel.fx", "params": {"stdlib": "grade.cdl", "p0": 1.1}}]),
+        ),
+        clip_with_effects(
+            "B",
+            json!([{"fx": "kernel.fx", "params": {"stdlib": "grade.cdl", "p0": 1.1}}]),
+        ),
     ]);
     assert_eq!(
         colour_change(&program, &both, &clip_changes(&program, &both)),
         None
     );
-    assert_eq!(effect_label("color.white_balance"), "White balance");
+    assert_eq!(effect_label("grade.film_grain"), "Film grain");
     assert_eq!(effect_label("sat"), "Sat");
 }
 
@@ -746,12 +752,12 @@ fn a_script_line_reads_in_words_where_no_timeline_says_more() {
         ("Change fisher-close’s opacity".into(), "".into())
     );
     assert_eq!(
-        say("fx c1 add color.basic"),
-        ("Add basic to fisher-close".into(), "".into())
+        say("fx c1 add kernel.fx@1"),
+        ("Add fx to fisher-close".into(), "".into())
     );
     assert_eq!(
-        say("transition c1 fx=dissolve dur=12f"),
-        ("Add a dissolve".into(), "0.5 s".into())
+        say("transition c1 fx=kernel.transition@1 dur=12f"),
+        ("Add a transition".into(), "0.5 s".into())
     );
     assert_eq!(
         say("ripple everything"),
@@ -769,7 +775,7 @@ fn a_script_line_reads_in_words_where_no_timeline_says_more() {
 
 #[test]
 fn a_proposal_says_the_transitions_and_properties_it_changes() {
-    let fade = |id: &str, start: f64, fx: &str| json!({"id": id, "from": "a", "to": "b", "fx": fx, "start": start, "end": start + 1.0});
+    let fade = |id: &str, to: &str, start: f64, fx: &str| json!({"id": id, "from": "a", "to": to, "fx": fx, "start": start, "end": start + 1.0});
     let with = |clips: Vec<Value>, fades: Vec<Value>| {
         Timeline::from_value(&json!({"name": "Cut", "fps": 25.0, "duration": 30.0,
             "tracks": [{"id": "V1", "type": "video", "name": "V1", "enabled": true,
@@ -777,10 +783,16 @@ fn a_proposal_says_the_transitions_and_properties_it_changes() {
     };
     let mut lifted = clip("a", 0.0, 4.0);
     lifted["props"] = json!({"opacity": 0.5});
-    let program = with(vec![clip("a", 0.0, 4.0)], vec![fade("x", 3.5, "dissolve")]);
+    let program = with(
+        vec![clip("a", 0.0, 4.0)],
+        vec![fade("x", "b", 3.5, "kernel.transition@1")],
+    );
     let proposed = with(
         vec![lifted],
-        vec![fade("x", 3.5, "wipe"), fade("y", 8.0, "dissolve")],
+        vec![
+            fade("x", "c", 3.5, "kernel.transition@1"),
+            fade("y", "b", 8.0, "kernel.transition@1"),
+        ],
     );
     let changes = clip_changes(&program, &proposed);
     let rows: Vec<(String, String, String)> =

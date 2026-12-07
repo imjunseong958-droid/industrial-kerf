@@ -40,7 +40,7 @@ sequence s2 rate=16 size=160x90
   track V2 video
     clip mover media=walk src=0f at=0f dur=16f
       set x=0.25 scale=1.5
-      fx key.trackmatte@1 matte=V3 composite=matte-luma
+      fx kernel.fx@1 stdlib=\"grade.basic\" p0=0.2
   track V3 video enabled=false
     clip moves media=man src=0f at=0f dur=16f
       set x=0.25 scale=1.5
@@ -292,10 +292,7 @@ fn a_preset_carries_how_its_media_are_made_and_they_are_made_where_it_is_applied
     }
     let main = now.sequence("main").unwrap();
     assert!(!main.tracks[2].enabled);
-    assert_eq!(
-        main.tracks[1].clips[0].effects[0].fx.as_str(),
-        "key.trackmatte"
-    );
+    assert_eq!(main.tracks[1].clips[0].effects[0].fx.as_str(), "kernel.fx");
 
     // Made there: each model is handed the other footage.
     for media in [&man, &gone] {

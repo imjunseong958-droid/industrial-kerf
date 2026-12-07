@@ -195,17 +195,6 @@ impl Editor<'_> {
         Ok(())
     }
 
-    pub(super) fn fx_flatten(&mut self, clip: &Id, index: usize) -> Outcome {
-        let at = self.editable(clip)?;
-        self.effect(at, index)?;
-        let sequence = &self.project.sequences[at.sequence];
-        let (rate, markers) = (sequence.rate, sequence.markers.clone());
-        let catalog = self.catalog;
-        let clip = self.project.clip_at_mut(at);
-        crate::look::flatten_into(clip, index, rate, &markers, catalog)
-            .map_err(|message| fail("look.flatten", message))
-    }
-
     pub(super) fn fx_move(&mut self, clip: &Id, index: usize, to: usize) -> Outcome {
         let at = self.editable(clip)?;
         self.effect(at, index)?;

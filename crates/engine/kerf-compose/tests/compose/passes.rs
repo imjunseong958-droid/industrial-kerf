@@ -54,7 +54,7 @@ const SCENE: &str = concat!(
     "  track V6 video\n    clip cam gen=camera@1 at=0f dur=24f\n",
     "      set focus=0 aperture=0.05\n",
     "  track V7 video\n    clip grade gen=adjustment@1 at=0f dur=24f\n",
-    "      fx color.basic@1 exposure=2\n",
+    "      fx kernel.fx@1 stdlib=\"grade.basic\" p0=2\n",
 );
 
 #[test]
@@ -413,7 +413,7 @@ fn an_ids_pass_drawn_hard_gives_every_pixel_to_one_clip() {
         "      set scale=0.5 opacity=0.8\n      mask k1 rect=0.2,0.2,0.8,0.8 feather=30\n",
         "  track V5 video\n    clip glow gen=solid@1 at=0f dur=12f\n      set scale=0.3 x=-0.3\n",
         "    clip spark gen=solid@1 at=12f dur=12f\n      set scale=0.2 x=-0.3 rotation=20\n",
-        "    transition t1 from=glow to=spark fx=dissolve@1 dur=8f\n",
+        "    transition t1 from=glow to=spark fx=kernel.transition@1 dur=8f\n",
         "  track V6 video\n    clip shot seq=s1 src=0f at=0f dur=24f\n      set x=0.3 y=-0.2\n",
     );
     let project = parse_document(
@@ -660,20 +660,20 @@ fn a_guide_of_only_what_a_model_films_keeps_what_a_hidden_track_is_read_for() {
             },
         )
     };
-    // A matte on a hidden track cuts a clip a model films, and no model films the matte:
-    // it draws nothing itself, and is still read.
-    let matted = concat!(
+    // A hidden track read by an environment light draws nothing itself, and is still read for a
+    // clip a model films even with `only_filmed=true`.
+    let lit = concat!(
         "  track V1 video\n    clip g1 gen=solid@1 at=0f dur=24f\n",
-        "      set color=#ff0000 filmed=true\n",
-        "      fx key.trackmatte@1 matte=V2 composite=matte-luma\n",
-        "  track V2 video enabled=false\n    clip m1 gen=solid@1 at=0f dur=24f\n",
-        "      set color=#ffffff scale=0.5\n",
+        "      set color=#ff0000 three_d=true filmed=true\n",
+        "  track V2 video enabled=false\n    clip env gen=solid@1 at=0f dur=24f\n",
+        "      set color=#ffffff\n",
+        "  track V3 video\n    clip l1 gen=light@1 at=0f dur=24f\n",
+        "      set kind=environment image=V2\n",
     );
-    let frame = drawn(matted)
+    let frame = drawn(lit)
         .expect("composes")
         .frame(Rate::FPS_24.time_of(3), 1.0);
-    assert_eq!(pixel(&frame, 160, 90), [255, 0, 0]);
-    assert_eq!(pixel(&frame, 10, 10), [0, 0, 0]);
+    assert!(pixel(&frame, 160, 90)[0] > 100);
     // A camera draws nothing, whatever it says: with no clip that draws a model's, such a
     // guide is of nothing.
     let camera = concat!(
@@ -1004,11 +1004,11 @@ fn passes_drawn_together_are_each_as_drawn_alone() {
         "  track V4 video\n    clip disc gen=shape@1 at=0f dur=24f\n",
         "      set kind=ellipse width=0.5 height=0.3 fill=#20c020 three_d=true rotate_y=50 x=0.2\n",
         "  track V5 video\n    clip graded gen=solid@1 at=0f dur=24f\n",
-        "      set scale=0.2 x=0.35 y=-0.3 three_d=true rotate_y=20\n      fx color.basic@1 exposure=1\n",
+        "      set scale=0.2 x=0.35 y=-0.3 three_d=true rotate_y=20\n      fx kernel.fx@1 stdlib=\"grade.basic\" p0=1\n",
         "  track V6 video\n    clip glow gen=solid@1 at=0f dur=12f\n",
         "      set scale=0.3 x=-0.3 three_d=true z=0.2\n      mask k1 ellipse=0.5,0.5,0.4,0.4 feather=12\n",
         "    clip spark gen=solid@1 at=12f dur=12f\n      set scale=0.2 x=-0.3 three_d=true\n",
-        "    transition t1 from=glow to=spark fx=dissolve@1 dur=8f\n",
+        "    transition t1 from=glow to=spark fx=kernel.transition@1 dur=8f\n",
         "  track V7 video\n    clip shot seq=s2 src=0f at=0f dur=24f\n      set scale=0.4 x=-0.3 y=-0.3\n",
         "  track V8 video\n    clip sun gen=light@1 at=0f dur=24f\n",
         "      set kind=point x=0.2 y=-0.6 z=0.2 shadow=0.8 size=0.1\n",
@@ -1089,14 +1089,14 @@ fn guide_passes_on_gpu_hold_to_the_cpu() {
         "      mask k1 ellipse=0.5,0.5,0.4,0.4 feather=14\n",
         "  track V7 video\n    clip glow gen=solid@1 at=0f dur=12f\n      set scale=0.25 x=-0.3 y=0.25\n",
         "    clip spark gen=solid@1 at=12f dur=12f\n      set scale=0.2 x=-0.3 y=0.25 rotation=25\n",
-        "    transition t1 from=glow to=spark fx=dissolve@1 dur=8f\n",
+        "    transition t1 from=glow to=spark fx=kernel.transition@1 dur=8f\n",
         "  track V8 video\n    clip shot seq=s2 src=0f at=0f dur=24f\n      set scale=0.35 x=0.3 y=-0.25\n",
         "  track V9 video\n    clip sun gen=light@1 at=0f dur=24f\n",
         "      set kind=directional x=0.3 y=0.6 z=1 shadow=0.9\n",
         "  track V10 video\n    clip cam gen=camera@1 at=0f dur=24f\n",
         "      set z={0f:-0.3 23f:0.15} pan={0f:-5 23f:5} focus=0.5 aperture=0.04\n",
         "  track V11 video\n    clip grade gen=adjustment@1 at=0f dur=24f\n",
-        "      fx color.basic@1 exposure=2\n",
+        "      fx kernel.fx@1 stdlib=\"grade.basic\" p0=2\n",
         "sequence s2 rate=24 size=640x360 audio=48000\n",
         "  track V1 video\n    clip inner gen=solid@1 at=0f dur=24f\n",
         "      set color=#40c040 three_d=true scale=0.6 rotate_x=30\n",
