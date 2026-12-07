@@ -3,7 +3,7 @@
 //!
 //! Four tiers live under `crates/`:
 //! - `core` (layer 0): pure 4D spacetime primitives, model, DSL, geometry, color, interchange,
-//!   collab, protocol, paths, secrets, sidecar, text, and generation API.
+//!   collab, protocol, paths, secrets, sidecar, text, generation API, and oracle contracts.
 //! - `compute` (layer 1): low-level GPU/CPU/OpenCL kernels, rasterizer, draw, physics (`Base`),
 //!   and isolated media domains (`effects`, `motion`, `vfx`, `image`, `color`) that may not
 //!   depend on each other.

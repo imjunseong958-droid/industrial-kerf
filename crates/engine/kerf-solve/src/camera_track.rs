@@ -242,7 +242,7 @@ fn fallback_dense_2d_zoom_pan(
     let f_px = 0.5 * dh as f64 / half_tan0;
     // Anchor frame-0 eye at `z_world = -f_norm` so the `z = 0` plane fills the frame for any
     // `base_fov != 40°` (matching `gric.rs` and `static_fallback_shot`).
-    let rest_dist = 0.5 / (KERF_RESTING_FOV_DEG.to_radians() * 0.5).tan();
+    let rest_dist = kerf_geom::place::Camera::resting_distance_norm();
     let f_norm = 0.5 / half_tan0;
     let z_origin = rest_dist - f_norm;
     let scale_to_work = h as f64 / dh.max(1) as f64;
@@ -614,7 +614,7 @@ struct SolvedShotUnit {
 fn static_fallback_shot(timestamps_secs: &[f64], fov: Option<f64>) -> SolvedShotUnit {
     let fov_deg = fov.unwrap_or(KERF_RESTING_FOV_DEG).clamp(15.0, 120.0);
     let f_px = 0.5 / (fov_deg.to_radians() * 0.5).tan();
-    let rest = 0.5 / (KERF_RESTING_FOV_DEG.to_radians() * 0.5).tan();
+    let rest = kerf_geom::place::Camera::resting_distance_norm();
     let z_origin = rest - f_px;
     let keyframes = timestamps_secs
         .iter()

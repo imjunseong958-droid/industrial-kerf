@@ -440,7 +440,7 @@ fn plan_camera_path(
 
     // Match `kerf_geom::place::Camera::of`: the eye always rests at `-distance(RESTING_FOV)`
     // regardless of the lens `fov`, keeping the `z = 0` plane invariant for non-40° cameras.
-    let z_rest = 0.5 / (kerf_geom::place::Camera::RESTING_FOV.to_radians() * 0.5).tan();
+    let z_rest = kerf_geom::place::Camera::resting_distance_norm();
     let rad_pan = bpan.to_radians();
     let rad_tilt = btilt.to_radians();
     let fwd0 = [

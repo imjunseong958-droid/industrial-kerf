@@ -7,19 +7,23 @@
 //!   $SO(3) \times \mathbb{R}^3$ center-of-mass sub-step interpolation.
 //! - [`cache`]: [`WorldTimeline`] temporal checkpoint cache with causal invalidation, guaranteeing
 //!   bit-identical random-access seeking vs sequential stepping.
-//! - [`director`]: inverse goal-constraint shooting solver and smooth $SE(3)$ tracking-camera
-//!   planner for agent-directed scenes.
+//! - [`director`]: inverse goal-constraint shooting solver (exact 1-pass `Jet64<3>` AD) and
+//!   smooth $SE(3)$ tracking-camera planner for agent-directed scenes.
+//! - [`variational`]: incremental-potential formulation bridging `WorldSpec` to pluggable
+//!   [`kerf_oracle::PhysicsOptimizer`] solvers (including NeDO-compatible guarded minimizers).
 
 pub mod avoid;
 pub mod cache;
 pub mod director;
 pub mod solver;
+pub mod variational;
 pub mod world;
 
 pub use avoid::{solve_cbf_avoidance, ActorTrack, AvoidanceResult, CbfConfig};
 pub use cache::WorldTimeline;
 pub use director::{plan_tracking_camera, solve_launch_velocity, LaunchSolution, TrajectoryGoal};
-pub use solver::{interpolate_state, step_world};
+pub use solver::{interpolate_state, rollout_position_and_jacobian_v0, step_world};
+pub use variational::{build_variational_problem, step_world_variational, WorldVariationalEnergy};
 pub use world::{
     Collider, Constraint, ParticleFieldSpec, RigidBody, SimParticle, TriangleMeshCollider,
     WorldSpec, WorldState, DEFAULT_STEP_FLICKS, MAX_SIM_PARTICLES,

@@ -1141,15 +1141,18 @@ fn parse_handles(text: &str, inv_scale: f64) -> Vec<super::gltf::HandleOverride>
         .map(|handle| {
             let [dx, dy, dz] = handle.by;
             let delta_rot = match handle.turn {
-                Some([rx, ry, rz]) => {
-                    let q = kerf_geom::lie::Quat::from_euler_yxz_deg(rx, ry, rz);
-                    [q.x, -q.y, -q.z, q.w]
-                }
+                Some([rx, ry, rz]) => kerf_geom::lie::Quat::from_euler_yxz_deg(rx, ry, rz)
+                    .conjugate_gltf_world()
+                    .to_xyzw(),
                 None => [0.0, 0.0, 0.0, 1.0],
             };
             super::gltf::HandleOverride {
                 target: handle.target,
-                delta_trans: [dx * inv_scale, -dy * inv_scale, -dz * inv_scale],
+                delta_trans: kerf_geom::space::flip_yz([
+                    dx * inv_scale,
+                    dy * inv_scale,
+                    dz * inv_scale,
+                ]),
                 delta_rot,
             }
         })

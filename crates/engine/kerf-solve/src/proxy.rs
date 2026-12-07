@@ -653,7 +653,7 @@ fn project_with_perturbed_camera(
 
     // In Kerf world coordinates (frame heights), a camera at `z = 0` ALWAYS rests at
     // `z_world = -z_rest` anchored to `RESTING_FOV = 40°` (~1.3737), independent of `bfov`.
-    let z_rest = 0.5 / (kerf_geom::place::Camera::RESTING_FOV.to_radians() / 2.0).tan();
+    let z_rest = kerf_geom::place::Camera::resting_distance_norm();
     let [_, _, fwd] = base_pose.rot.to_basis();
     let eye_h = base_pose.trans;
     let radius = (focus_z - eye_h[2]).max(0.3);

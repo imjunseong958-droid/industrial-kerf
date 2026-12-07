@@ -21,8 +21,13 @@
 use serde::{Deserialize, Serialize};
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub};
 
+pub mod dual;
 pub mod lie;
+pub mod mat4;
 pub mod place;
+pub mod space;
+
+pub use mat4::Mat4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Vec2 {

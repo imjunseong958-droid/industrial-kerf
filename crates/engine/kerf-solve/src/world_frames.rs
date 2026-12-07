@@ -17,7 +17,7 @@ pub const MOST_LAYER_FRAMES: usize = crate::world_segment::MOST_FRAMES;
 const FEWEST_LAYER_FRAMES: usize = crate::world_segment::FEWEST_FRAMES;
 
 /// The vertical field of view at which a clip at z = 0 is its flat self, in degrees.
-const RESTING_FOV_DEG: f64 = 40.0;
+const RESTING_FOV_DEG: f64 = kerf_geom::place::Camera::RESTING_FOV;
 
 /// `count` frames of a video of `in_video`, by number, from its first to its last and as
 /// evenly between as whole frames allow: the frames `kerf world segment` reads for the same
@@ -439,7 +439,7 @@ struct Pose {
 
 /// The distance at which a clip at z = 0 is its flat self, in frame heights.
 fn resting_distance() -> f64 {
-    0.5 / (RESTING_FOV_DEG.to_radians() * 0.5).tan()
+    kerf_geom::place::Camera::resting_distance_norm()
 }
 
 fn mul(a: &Mat3, b: &Mat3) -> Mat3 {

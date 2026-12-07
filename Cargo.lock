@@ -3902,6 +3902,7 @@ dependencies = [
  "kerf-lang",
  "kerf-media",
  "kerf-model",
+ "kerf-oracle",
  "kerf-recipe",
  "kerf-render",
  "kerf-sidecar",
@@ -4128,6 +4129,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kerf-oracle"
+version = "0.1.7"
+dependencies = [
+ "kerf-generate-api",
+ "kerf-geom",
+ "kerf-sidecar",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kerf-paths"
 version = "0.1.7"
 
@@ -4319,6 +4331,7 @@ version = "0.1.7"
 dependencies = [
  "kerf-geom",
  "kerf-model",
+ "kerf-oracle",
  "proptest",
 ]
 
@@ -4413,6 +4426,7 @@ version = "0.1.7"
 dependencies = [
  "kerf-geom",
  "kerf-media",
+ "kerf-raster",
  "png 0.18.1",
  "rayon",
  "serde",

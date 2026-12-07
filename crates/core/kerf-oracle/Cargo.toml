@@ -1,0 +1,21 @@
+[package]
+name = "kerf-oracle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pluggable neural and zero-model oracle contracts for 4D depth, matting, variational physics optimization (NeDO-compatible), neural rendering, and spatial audio"
+
+[features]
+default = ["render"]
+render = ["dep:kerf-generate-api", "dep:kerf-sidecar"]
+
+[dependencies]
+kerf-generate-api = { path = "../kerf-generate-api", optional = true }
+kerf-geom = { path = "../kerf-geom" }
+kerf-sidecar = { path = "../kerf-sidecar", optional = true }
+serde = { workspace = true, features = ["derive"] }
+thiserror.workspace = true
+
+[lints]
+workspace = true

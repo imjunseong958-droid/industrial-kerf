@@ -566,7 +566,7 @@ fn sheet_mesh(
                     .map(|d| f64::from(*d))
                     .collect()
             } else {
-                let rest = 0.5 / (Camera::RESTING_FOV.to_radians() / 2.0).tan();
+                let rest = Camera::resting_distance_norm();
                 depth_past_the_frame(depth, w, h, reach, gw, gh, rest)
             };
             bounds = reach;

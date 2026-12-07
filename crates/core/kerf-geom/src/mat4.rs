@@ -1,0 +1,368 @@
+//! Row-major 4×4 homogeneous matrix (`Mat4`) in `f64` with lossless column-major `f32` glTF/WGSL
+//! bridges, exact Gaussian-elimination inverse, and 4×4 linear solver.
+
+use crate::lie::{Se3, Sim3};
+use crate::Affine3;
+use serde::{Deserialize, Serialize};
+use std::ops::Mul;
+
+/// Row-major 4×4 matrix acting on column vectors `[x, y, z, w]^T`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Mat4(pub [[f64; 4]; 4]);
+
+impl Default for Mat4 {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl From<Affine3> for Mat4 {
+    #[inline]
+    fn from(a: Affine3) -> Self {
+        Self::from_affine3(&a)
+    }
+}
+
+impl From<Se3> for Mat4 {
+    #[inline]
+    fn from(t: Se3) -> Self {
+        Self::from_se3(&t)
+    }
+}
+
+impl From<Sim3> for Mat4 {
+    #[inline]
+    fn from(s: Sim3) -> Self {
+        Self::from_sim3(&s)
+    }
+}
+
+impl Mat4 {
+    pub const IDENTITY: Self = Self([
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+
+    #[inline]
+    pub const fn from_affine3(a: &Affine3) -> Self {
+        Self([
+            [a.x[0], a.y[0], a.z[0], a.t[0]],
+            [a.x[1], a.y[1], a.z[1], a.t[1]],
+            [a.x[2], a.y[2], a.z[2], a.t[2]],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+    }
+
+    #[inline]
+    pub fn from_se3(t: &Se3) -> Self {
+        Self::from_affine3(&t.to_affine3())
+    }
+
+    #[inline]
+    pub fn from_sim3(s: &Sim3) -> Self {
+        let a = Se3::from_rotation(s.rot).to_affine3();
+        let k = s.scale;
+        Self([
+            [a.x[0] * k, a.y[0] * k, a.z[0] * k, s.trans[0]],
+            [a.x[1] * k, a.y[1] * k, a.z[1] * k, s.trans[1]],
+            [a.x[2] * k, a.y[2] * k, a.z[2] * k, s.trans[2]],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+    }
+
+    /// Construct from a column-major 16-float array (glTF 2.0 / WGSL / OpenGL layout).
+    #[inline]
+    pub fn from_col_major_f32(c: [f32; 16]) -> Self {
+        Self([
+            [
+                f64::from(c[0]),
+                f64::from(c[4]),
+                f64::from(c[8]),
+                f64::from(c[12]),
+            ],
+            [
+                f64::from(c[1]),
+                f64::from(c[5]),
+                f64::from(c[9]),
+                f64::from(c[13]),
+            ],
+            [
+                f64::from(c[2]),
+                f64::from(c[6]),
+                f64::from(c[10]),
+                f64::from(c[14]),
+            ],
+            [
+                f64::from(c[3]),
+                f64::from(c[7]),
+                f64::from(c[11]),
+                f64::from(c[15]),
+            ],
+        ])
+    }
+
+    /// Export as a column-major 16-float array for glTF 2.0 / WGSL uniforms.
+    #[inline]
+    pub fn to_col_major_f32(&self) -> [f32; 16] {
+        let m = &self.0;
+        [
+            m[0][0] as f32,
+            m[1][0] as f32,
+            m[2][0] as f32,
+            m[3][0] as f32,
+            m[0][1] as f32,
+            m[1][1] as f32,
+            m[2][1] as f32,
+            m[3][1] as f32,
+            m[0][2] as f32,
+            m[1][2] as f32,
+            m[2][2] as f32,
+            m[3][2] as f32,
+            m[0][3] as f32,
+            m[1][3] as f32,
+            m[2][3] as f32,
+            m[3][3] as f32,
+        ]
+    }
+
+    /// Extract the upper-left 3×4 block as an [`Affine3`] (discarding the projective bottom row).
+    #[inline]
+    pub const fn to_affine3(&self) -> Affine3 {
+        let m = &self.0;
+        Affine3 {
+            x: [m[0][0], m[1][0], m[2][0]],
+            y: [m[0][1], m[1][1], m[2][1]],
+            z: [m[0][2], m[1][2], m[2][2]],
+            t: [m[0][3], m[1][3], m[2][3]],
+        }
+    }
+
+    #[inline]
+    pub const fn transpose(&self) -> Self {
+        let m = &self.0;
+        Self([
+            [m[0][0], m[1][0], m[2][0], m[3][0]],
+            [m[0][1], m[1][1], m[2][1], m[3][1]],
+            [m[0][2], m[1][2], m[2][2], m[3][2]],
+            [m[0][3], m[1][3], m[2][3], m[3][3]],
+        ])
+    }
+
+    /// Multiply by a homogeneous 4-vector `[x, y, z, w]`.
+    #[inline]
+    pub fn mul_vec4(&self, v: [f64; 4]) -> [f64; 4] {
+        let m = &self.0;
+        [0, 1, 2, 3].map(|r| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2] + m[r][3] * v[3])
+    }
+
+    /// Transform a 3D point `[x, y, z, 1]` with perspective divide (`None` if `|w| <= 1e-15`).
+    #[inline]
+    pub fn mul_point(&self, p: [f64; 3]) -> Option<[f64; 3]> {
+        let [x, y, z, w] = self.mul_vec4([p[0], p[1], p[2], 1.0]);
+        if !w.is_finite() || w.abs() <= 1e-15 {
+            return None;
+        }
+        if w == 1.0 {
+            Some([x, y, z])
+        } else {
+            let inv = 1.0 / w;
+            Some([x * inv, y * inv, z * inv])
+        }
+    }
+
+    /// Transform a 3D direction vector `[x, y, z, 0]`.
+    #[inline]
+    pub fn mul_vec(&self, v: [f64; 3]) -> [f64; 3] {
+        let m = &self.0;
+        [0, 1, 2].map(|r| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2])
+    }
+
+    /// General 4×4 matrix inverse via Gauss-Jordan elimination with partial pivoting.
+    /// Returns `None` if the matrix is singular (`|pivot| <= 1e-15`) or non-finite.
+    pub fn inverse(&self) -> Option<Self> {
+        let mut aug = [[0.0; 8]; 4];
+        for r in 0..4 {
+            for c in 0..4 {
+                aug[r][c] = self.0[r][c];
+            }
+            aug[r][4 + r] = 1.0;
+        }
+        for col in 0..4 {
+            let mut pivot_row = col;
+            let mut best = aug[col][col].abs();
+            for (r, row) in aug.iter().enumerate().skip(col + 1) {
+                let v = row[col].abs();
+                if v > best {
+                    best = v;
+                    pivot_row = r;
+                }
+            }
+            if !best.is_finite() || best <= 1e-15 {
+                return None;
+            }
+            if pivot_row != col {
+                aug.swap(col, pivot_row);
+            }
+            let inv_pivot = 1.0 / aug[col][col];
+            for val in &mut aug[col] {
+                *val *= inv_pivot;
+            }
+            for r in 0..4 {
+                if r == col {
+                    continue;
+                }
+                let factor = aug[r][col];
+                if factor == 0.0 {
+                    continue;
+                }
+                for c in 0..8 {
+                    aug[r][c] -= factor * aug[col][c];
+                }
+            }
+        }
+        let mut out = [[0.0; 4]; 4];
+        for r in 0..4 {
+            for c in 0..4 {
+                let v = aug[r][4 + c];
+                if !v.is_finite() {
+                    return None;
+                }
+                out[r][c] = v;
+            }
+        }
+        Some(Self(out))
+    }
+}
+
+impl Mul for Mat4 {
+    type Output = Self;
+
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        let mut out = [[0.0; 4]; 4];
+        for r in 0..4 {
+            for c in 0..4 {
+                out[r][c] = self.0[r][0] * rhs.0[0][c]
+                    + self.0[r][1] * rhs.0[1][c]
+                    + self.0[r][2] * rhs.0[2][c]
+                    + self.0[r][3] * rhs.0[3][c];
+            }
+        }
+        Self(out)
+    }
+}
+
+/// Solve a 4×4 linear system $A x = b$ via Gaussian elimination with partial pivoting.
+/// Returns `None` if singular (`|pivot| <= 1e-15`) or non-finite.
+pub fn solve_4x4(mut a: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
+    for col in 0..4 {
+        let mut pivot_row = col;
+        let mut best = a[col][col].abs();
+        for (r, row) in a.iter().enumerate().skip(col + 1) {
+            let v = row[col].abs();
+            if v > best {
+                best = v;
+                pivot_row = r;
+            }
+        }
+        if !best.is_finite() || best <= 1e-15 {
+            return None;
+        }
+        if pivot_row != col {
+            a.swap(col, pivot_row);
+            b.swap(col, pivot_row);
+        }
+        let pivot = a[col][col];
+        for r in (col + 1)..4 {
+            let factor = a[r][col] / pivot;
+            a[r][col] = 0.0;
+            for c in (col + 1)..4 {
+                a[r][c] -= factor * a[col][c];
+            }
+            b[r] -= factor * b[col];
+        }
+    }
+    let mut x = [0.0; 4];
+    for r in (0..4).rev() {
+        let mut sum = b[r];
+        for c in (r + 1)..4 {
+            sum -= a[r][c] * x[c];
+        }
+        let val = sum / a[r][r];
+        if !val.is_finite() {
+            return None;
+        }
+        x[r] = val;
+    }
+    Some(x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lie::Quat;
+
+    proptest::proptest! {
+        #[test]
+        fn mat4_se3_homomorphism_and_inverse_hold(
+            r1 in proptest::array::uniform3(-2.5f64..2.5),
+            t1 in proptest::array::uniform3(-10.0f64..10.0),
+            r2 in proptest::array::uniform3(-2.5f64..2.5),
+            t2 in proptest::array::uniform3(-10.0f64..10.0),
+            p in proptest::array::uniform3(-5.0f64..5.0),
+        ) {
+            let s1 = Se3::new(Quat::exp(r1), t1);
+            let s2 = Se3::new(Quat::exp(r2), t2);
+            let m1 = Mat4::from_se3(&s1);
+            let m2 = Mat4::from_se3(&s2);
+            let composed = Mat4::from_se3(&s1.compose(&s2));
+            let prod = m1 * m2;
+            for r in 0..4 {
+                for c in 0..4 {
+                    proptest::prop_assert!((composed.0[r][c] - prod.0[r][c]).abs() < 1e-11);
+                }
+            }
+
+            let inv = m1.inverse().expect("SE(3) matrix is invertible");
+            let id = m1 * inv;
+            for (r, row) in id.0.iter().enumerate() {
+                for (c, &val) in row.iter().enumerate() {
+                    let want = if r == c { 1.0 } else { 0.0 };
+                    proptest::prop_assert!((val - want).abs() < 1e-10);
+                }
+            }
+
+            let q = m1.mul_point(p).expect("affine w=1");
+            let back = inv.mul_point(q).expect("affine w=1");
+            for k in 0..3 {
+                proptest::prop_assert!((back[k] - p[k]).abs() < 1e-10);
+            }
+
+            // Column-major f32 roundtrip matches to f32 precision.
+            let round = Mat4::from_col_major_f32(m1.to_col_major_f32());
+            for r in 0..4 {
+                for c in 0..4 {
+                    proptest::prop_assert!((round.0[r][c] - m1.0[r][c]).abs() < 1e-5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn solve_4x4_recovers_solution() {
+        let a = [
+            [4.0, 1.0, 0.0, 0.5],
+            [1.0, 3.0, -1.0, 0.0],
+            [0.0, -1.0, 5.0, 2.0],
+            [0.5, 0.0, 2.0, 6.0],
+        ];
+        let want = [1.5, -2.0, 0.25, 3.0];
+        let b = Mat4(a).mul_vec4(want);
+        let got = solve_4x4(a, b).expect("well-conditioned system solves");
+        for k in 0..4 {
+            assert!((got[k] - want[k]).abs() < 1e-12);
+        }
+    }
+}
