@@ -102,7 +102,7 @@ pub struct WorldCageReport {
 
 /// A world's point in the `.glb`'s frame about `mid`.
 pub fn in_file_frame(p: [f64; 3], mid: [f64; 3]) -> [f64; 3] {
-    [p[0] - mid[0], -(p[1] - mid[1]), -(p[2] - mid[2])]
+    kerf_geom::space::flip_yz([p[0] - mid[0], p[1] - mid[1], p[2] - mid[2]])
 }
 
 /// The matrix that takes a vertex to the frame of a joint resting at `anchor`: the shift

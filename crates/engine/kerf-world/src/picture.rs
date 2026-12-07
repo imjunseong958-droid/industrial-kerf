@@ -296,7 +296,7 @@ fn largest_piece(mask: &[bool], (w, h): (usize, usize)) -> Vec<bool> {
 
 /// What of a picture is further than `threshold` from the middle colour of its border, with
 /// lone specks smoothed away: a thing in front of a plain backdrop.
-fn not_the_border(
+pub(crate) fn not_the_border(
     rgb: &[u8],
     (w, h): (usize, usize),
     border_frac: f64,

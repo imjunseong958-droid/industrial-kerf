@@ -1684,17 +1684,10 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
     // Each mesh a node holds: the mesh, where the node puts it, and the skin the node gives it.
     let mut mesh_instances: Vec<(usize, [f64; 16], Option<u64>)> = Vec::new();
     let mul_mat4 = |a: [f64; 16], b: [f64; 16]| -> [f64; 16] {
-        let mut out = [0.0f64; 16];
-        for col in 0..4 {
-            for row in 0..4 {
-                out[col * 4 + row] = (0..4).map(|k| a[k * 4 + row] * b[col * 4 + k]).sum::<f64>();
-            }
-        }
-        out
+        (kerf_geom::Mat4::from_col_major_f64(a) * kerf_geom::Mat4::from_col_major_f64(b))
+            .to_col_major_f64()
     };
-    let ident4 = [
-        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-    ];
+    let ident4 = kerf_geom::Mat4::IDENTITY.to_col_major_f64();
     let local_mat4 = |node: &Value| -> [f64; 16] {
         if let Some(m) = node["matrix"].as_array()
             && m.len() == 16
@@ -1729,34 +1722,8 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
                 a.get(2).and_then(Value::as_f64).unwrap_or(1.0),
             ]
         });
-        let (x, y, z, w) = (r[0], r[1], r[2], r[3]);
-        let r00 = 1.0 - 2.0 * (y * y + z * z);
-        let r01 = 2.0 * (x * y - z * w);
-        let r02 = 2.0 * (x * z + y * w);
-        let r10 = 2.0 * (x * y + z * w);
-        let r11 = 1.0 - 2.0 * (x * x + z * z);
-        let r12 = 2.0 * (y * z - x * w);
-        let r20 = 2.0 * (x * z - y * w);
-        let r21 = 2.0 * (y * z + x * w);
-        let r22 = 1.0 - 2.0 * (x * x + y * y);
-        [
-            r00 * s[0],
-            r10 * s[0],
-            r20 * s[0],
-            0.0,
-            r01 * s[1],
-            r11 * s[1],
-            r21 * s[1],
-            0.0,
-            r02 * s[2],
-            r12 * s[2],
-            r22 * s[2],
-            0.0,
-            t[0],
-            t[1],
-            t[2],
-            1.0,
-        ]
+        let rot = kerf_geom::lie::Quat::new(r[3], r[0], r[1], r[2]).normalized();
+        kerf_geom::Mat4::from_trs(t, rot, s).to_col_major_f64()
     };
     if let Some(nodes) = nodes
         && !nodes.is_empty()

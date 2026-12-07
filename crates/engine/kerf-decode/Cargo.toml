@@ -10,7 +10,6 @@ description = "libav video, audio, speed-ramp, and embedded-image decoding for K
 kerf-color = { path = "../../core/kerf-color" }
 kerf-core = { path = "../../core/kerf-core" }
 kerf-draw = { path = "../../compute/kerf-draw", default-features = false }
-kerf-fx = { path = "../../compute/kerf-fx" }
 kerf-model = { path = "../../core/kerf-model" }
 kerf-paths = { path = "../../core/kerf-paths" }
 kerf-raster = { path = "../../compute/kerf-raster" }

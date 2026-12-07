@@ -469,48 +469,14 @@ fn about(k: &Mat3, k2: &Mat3, a: f64, b: f64) -> Mat3 {
     })
 }
 
-/// Shepperd's rotation matrix to unit quaternion `(x, y, z, w)`.
+/// Shepperd's rotation matrix to unit quaternion `(x, y, z, w)`, delegated to `kerf_geom::lie::Quat`.
 pub(crate) fn quaternion_of(r: &Mat3) -> [f64; 4] {
-    let trace = r[0][0] + r[1][1] + r[2][2];
-    let root = |under: f64| (if under > 1e-18 { under } else { 1e-18 }).sqrt() * 2.0;
-    let q = if trace > 0.0 {
-        let s = root(trace + 1.0);
-        [
-            (r[2][1] - r[1][2]) / s,
-            (r[0][2] - r[2][0]) / s,
-            (r[1][0] - r[0][1]) / s,
-            0.25 * s,
-        ]
-    } else if r[0][0] > r[1][1] && r[0][0] > r[2][2] {
-        let s = root(1.0 + r[0][0] - r[1][1] - r[2][2]);
-        [
-            0.25 * s,
-            (r[0][1] + r[1][0]) / s,
-            (r[0][2] + r[2][0]) / s,
-            (r[2][1] - r[1][2]) / s,
-        ]
-    } else if r[1][1] > r[2][2] {
-        let s = root(1.0 + r[1][1] - r[0][0] - r[2][2]);
-        [
-            (r[0][1] + r[1][0]) / s,
-            0.25 * s,
-            (r[1][2] + r[2][1]) / s,
-            (r[0][2] - r[2][0]) / s,
-        ]
-    } else {
-        let s = root(1.0 + r[2][2] - r[0][0] - r[1][1]);
-        [
-            (r[0][2] + r[2][0]) / s,
-            (r[1][2] + r[2][1]) / s,
-            0.25 * s,
-            (r[1][0] - r[0][1]) / s,
-        ]
-    };
-    let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-    if n <= 1e-15 {
-        return [0.0, 0.0, 0.0, 1.0];
-    }
-    [q[0] / n, q[1] / n, q[2] / n, q[3] / n]
+    let q = kerf_geom::lie::Quat::from_basis(
+        [r[0][0], r[1][0], r[2][0]],
+        [r[0][1], r[1][1], r[2][1]],
+        [r[0][2], r[1][2], r[2][2]],
+    );
+    [q.x, q.y, q.z, q.w]
 }
 
 fn turn_log(r: &Mat3) -> [f64; 3] {

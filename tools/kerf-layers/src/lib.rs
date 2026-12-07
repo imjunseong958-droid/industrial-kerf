@@ -611,7 +611,20 @@ const MEDIA_FORBIDDEN: &[&str] = &[
 
 const COMPOSE_FORBIDDEN: &[&str] = &["ffmpeg-next", "gpui", "clap", "mimalloc"];
 
-const DECODE_FORBIDDEN: &[&str] = &["gpui", "cpal", "clap", "mimalloc"];
+const DECODE_FORBIDDEN: &[&str] = &[
+    "gpui",
+    "cpal",
+    "clap",
+    "mimalloc",
+    "wgpu",
+    "opencl3",
+    "naga",
+    "kerf-fx",
+    "kerf-gpu",
+    "kerf-gpu-cl",
+    "kerf-raster-fx",
+    "kerf-kernel",
+];
 
 const ENGINE_HEAVY_FORBIDDEN: &[&str] = &["ffmpeg-next", "gpui", "cpal", "clap", "mimalloc"];
 

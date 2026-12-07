@@ -72,59 +72,49 @@ impl Mat4 {
         ])
     }
 
+    /// Construct from a column-major 16-float array (`f64`, glTF 2.0 layout).
+    #[inline]
+    pub const fn from_col_major_f64(c: [f64; 16]) -> Self {
+        Self([
+            [c[0], c[4], c[8], c[12]],
+            [c[1], c[5], c[9], c[13]],
+            [c[2], c[6], c[10], c[14]],
+            [c[3], c[7], c[11], c[15]],
+        ])
+    }
+
+    /// Export as a column-major 16-float array (`f64`, glTF 2.0 layout).
+    #[inline]
+    pub const fn to_col_major_f64(&self) -> [f64; 16] {
+        let m = &self.0;
+        [
+            m[0][0], m[1][0], m[2][0], m[3][0], m[0][1], m[1][1], m[2][1], m[3][1], m[0][2],
+            m[1][2], m[2][2], m[3][2], m[0][3], m[1][3], m[2][3], m[3][3],
+        ]
+    }
+
+    /// Construct from translation `t`, unit quaternion `rot`, and per-axis scale `s` (`T * R * S`).
+    #[inline]
+    pub fn from_trs(t: [f64; 3], rot: crate::lie::Quat, s: [f64; 3]) -> Self {
+        let [bx, by, bz] = rot.to_basis();
+        Self([
+            [bx[0] * s[0], by[0] * s[1], bz[0] * s[2], t[0]],
+            [bx[1] * s[0], by[1] * s[1], bz[1] * s[2], t[1]],
+            [bx[2] * s[0], by[2] * s[1], bz[2] * s[2], t[2]],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+    }
+
     /// Construct from a column-major 16-float array (glTF 2.0 / WGSL / OpenGL layout).
     #[inline]
     pub fn from_col_major_f32(c: [f32; 16]) -> Self {
-        Self([
-            [
-                f64::from(c[0]),
-                f64::from(c[4]),
-                f64::from(c[8]),
-                f64::from(c[12]),
-            ],
-            [
-                f64::from(c[1]),
-                f64::from(c[5]),
-                f64::from(c[9]),
-                f64::from(c[13]),
-            ],
-            [
-                f64::from(c[2]),
-                f64::from(c[6]),
-                f64::from(c[10]),
-                f64::from(c[14]),
-            ],
-            [
-                f64::from(c[3]),
-                f64::from(c[7]),
-                f64::from(c[11]),
-                f64::from(c[15]),
-            ],
-        ])
+        Self::from_col_major_f64(c.map(f64::from))
     }
 
     /// Export as a column-major 16-float array for glTF 2.0 / WGSL uniforms.
     #[inline]
     pub fn to_col_major_f32(&self) -> [f32; 16] {
-        let m = &self.0;
-        [
-            m[0][0] as f32,
-            m[1][0] as f32,
-            m[2][0] as f32,
-            m[3][0] as f32,
-            m[0][1] as f32,
-            m[1][1] as f32,
-            m[2][1] as f32,
-            m[3][1] as f32,
-            m[0][2] as f32,
-            m[1][2] as f32,
-            m[2][2] as f32,
-            m[3][2] as f32,
-            m[0][3] as f32,
-            m[1][3] as f32,
-            m[2][3] as f32,
-            m[3][3] as f32,
-        ]
+        self.to_col_major_f64().map(|v| v as f32)
     }
 
     /// Extract the upper-left 3×4 block as an [`Affine3`] (discarding the projective bottom row).
@@ -297,6 +287,30 @@ pub fn solve_4x4(mut a: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
         x[r] = val;
     }
     Some(x)
+}
+
+/// Invert a row-major 3×3 matrix via exact cofactors (`None` if singular or non-finite).
+pub fn invert_3x3(m: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
+    let c01 = -(m[1][0] * m[2][2] - m[1][2] * m[2][0]);
+    let c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
+    let det = m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02;
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let c10 = -(m[0][1] * m[2][2] - m[0][2] * m[2][1]);
+    let c11 = m[0][0] * m[2][2] - m[0][2] * m[2][0];
+    let c12 = -(m[0][0] * m[2][1] - m[0][1] * m[2][0]);
+    let c20 = m[0][1] * m[1][2] - m[0][2] * m[1][1];
+    let c21 = -(m[0][0] * m[1][2] - m[0][2] * m[1][0]);
+    let c22 = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    let out = [
+        [c00 * inv_det, c10 * inv_det, c20 * inv_det],
+        [c01 * inv_det, c11 * inv_det, c21 * inv_det],
+        [c02 * inv_det, c12 * inv_det, c22 * inv_det],
+    ];
+    out.iter().flatten().all(|v| v.is_finite()).then_some(out)
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@ description = "Zero-model 4D spacetime atlas, depth/observation, picture framing
 [dependencies]
 kerf-geom = { path = "../../core/kerf-geom" }
 kerf-media = { path = "../kerf-media" }
+kerf-oracle = { path = "../../core/kerf-oracle" }
 kerf-raster = { path = "../../compute/kerf-raster" }
 png = "0.18"
 rayon.workspace = true

@@ -22,6 +22,7 @@ required-features = ["cli"]
 [dependencies]
 anyhow = { workspace = true, optional = true }
 clap = { workspace = true, features = ["derive"], optional = true }
+kerf-compose = { path = "../kerf-compose" }
 kerf-core = { path = "../../core/kerf-core" }
 kerf-media = { path = "../kerf-media" }
 kerf-model = { path = "../../core/kerf-model" }
@@ -29,7 +30,6 @@ kerf-oracle = { path = "../../core/kerf-oracle" }
 kerf-recipe = { path = "../kerf-recipe" }
 kerf-render = { path = "../kerf-render" }
 kerf-solve = { path = "../kerf-solve" }
-kerf-track = { path = "../../compute/kerf-track" }
 kerf-world = { path = "../kerf-world" }
 mimalloc = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
@@ -37,7 +37,6 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 
 [dev-dependencies]
 kerf-color = { path = "../../core/kerf-color" }
-kerf-compose = { path = "../kerf-compose" }
 kerf-lang = { path = "../../core/kerf-lang" }
 kerf-sidecar = { path = "../../core/kerf-sidecar" }
 tempfile.workspace = true

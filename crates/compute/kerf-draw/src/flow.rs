@@ -26,7 +26,7 @@
 
 use rayon::prelude::*;
 
-use kerf_draw::Image;
+use crate::Image;
 /// A grey picture, row by row: the luma optical flow tracks (FilmCraft's `track::Gray`).
 #[derive(Clone)]
 struct Gray {

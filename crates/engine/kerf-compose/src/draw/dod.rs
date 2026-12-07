@@ -283,25 +283,7 @@ pub(super) fn homography_backward_box(
 }
 
 fn invert_3x3(m: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
-    let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
-    let c01 = -(m[1][0] * m[2][2] - m[1][2] * m[2][0]);
-    let c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
-    let det = m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02;
-    if !det.is_finite() || det.abs() < 1e-12 {
-        return None;
-    }
-    let inv_det = 1.0 / det;
-    let c10 = -(m[0][1] * m[2][2] - m[0][2] * m[2][1]);
-    let c11 = m[0][0] * m[2][2] - m[0][2] * m[2][0];
-    let c12 = -(m[0][0] * m[2][1] - m[0][1] * m[2][0]);
-    let c20 = m[0][1] * m[1][2] - m[0][2] * m[1][1];
-    let c21 = -(m[0][0] * m[1][2] - m[0][2] * m[1][0]);
-    let c22 = m[0][0] * m[1][1] - m[0][1] * m[1][0];
-    Some([
-        [c00 * inv_det, c10 * inv_det, c20 * inv_det],
-        [c01 * inv_det, c11 * inv_det, c21 * inv_det],
-        [c02 * inv_det, c12 * inv_det, c22 * inv_det],
-    ])
+    kerf_geom::mat4::invert_3x3(m)
 }
 
 /// Exact conservative pixel DoD of cutting [`MaskSpec`]s inside `frame`.

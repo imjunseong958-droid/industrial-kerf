@@ -127,35 +127,24 @@ pub fn inverse(m: &Matrix) -> Option<Matrix> {
     Some(scaled(&adjugate, 1.0 / det))
 }
 
-/// The rotation of an axis scaled by its angle (Rodrigues' formula).
+/// The rotation of an axis scaled by its angle (Rodrigues' formula), delegated to `kerf_geom::lie::Quat`.
 pub fn rotation(axis: Vector) -> Matrix {
-    let angle = length(axis);
-    let k = skew(axis);
-    if angle < 1e-12 {
-        return plus_scaled(&IDENTITY, &k, 1.0);
-    }
-    let a = angle.sin() / angle;
-    let b = (1.0 - angle.cos()) / (angle * angle);
-    plus_scaled(&plus_scaled(&IDENTITY, &k, a), &product(&k, &k), b)
+    let [bx, by, bz] = kerf_geom::lie::Quat::exp(axis).to_basis();
+    [
+        [bx[0], by[0], bz[0]],
+        [bx[1], by[1], bz[1]],
+        [bx[2], by[2], bz[2]],
+    ]
 }
 
-/// The axis scaled by its angle of a rotation, the inverse of [`rotation`].
+/// The axis scaled by its angle of a rotation, the inverse of [`rotation`], delegated to `kerf_geom::lie::Quat`.
 pub fn axis_of(r: &Matrix) -> Vector {
-    let cosine = ((r[0][0] + r[1][1] + r[2][2] - 1.0) * 0.5).clamp(-1.0, 1.0);
-    let angle = cosine.acos();
-    let v = [r[2][1] - r[1][2], r[0][2] - r[2][0], r[1][0] - r[0][1]];
-    if angle < 1e-9 {
-        return times(v, 0.5);
-    }
-    if std::f64::consts::PI - angle < 1e-6 {
-        // Near half a turn the axis is the largest column of R + I.
-        let b = plus_scaled(r, &IDENTITY, 1.0);
-        let j = (0..3)
-            .max_by(|a, c| b[*a][*a].total_cmp(&b[*c][*c]))
-            .unwrap_or(0);
-        return times(unit(column(&b, j)), angle);
-    }
-    times(v, angle / (2.0 * angle.sin()))
+    kerf_geom::lie::Quat::from_basis(
+        [r[0][0], r[1][0], r[2][0]],
+        [r[0][1], r[1][1], r[2][1]],
+        [r[0][2], r[1][2], r[2][2]],
+    )
+    .log()
 }
 
 /// The rotation nearest `m`.

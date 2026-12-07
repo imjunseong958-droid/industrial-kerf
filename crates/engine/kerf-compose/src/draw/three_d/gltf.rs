@@ -143,33 +143,25 @@ fn decompose_yaw_y(q: [f64; 4]) -> (f64, [f64; 4]) {
 }
 
 fn quat_from_yaw_y(yaw: f64) -> [f64; 4] {
-    let (s, c) = (yaw * 0.5).sin_cos();
-    [0.0, s, 0.0, c]
+    let q = kerf_geom::lie::Quat::from_axis_angle([0.0, 1.0, 0.0], yaw);
+    [q.x, q.y, q.z, q.w]
 }
 
 fn quat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
-    [
-        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
-        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
-        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
-        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
-    ]
+    let qa = kerf_geom::lie::Quat::new(a[3], a[0], a[1], a[2]);
+    let qb = kerf_geom::lie::Quat::new(b[3], b[0], b[1], b[2]);
+    let q = qa * qb;
+    [q.x, q.y, q.z, q.w]
 }
 
 fn quat_rotate(q: [f64; 4], v: Vector) -> Vector {
-    let [qx, qy, qz, qw] = q;
-    let tx = 2.0 * (qy * v[2] - qz * v[1]);
-    let ty = 2.0 * (qz * v[0] - qx * v[2]);
-    let tz = 2.0 * (qx * v[1] - qy * v[0]);
-    [
-        v[0] + qw * tx + (qy * tz - qz * ty),
-        v[1] + qw * ty + (qz * tx - qx * tz),
-        v[2] + qw * tz + (qx * ty - qy * tx),
-    ]
+    kerf_geom::lie::Quat::new(q[3], q[0], q[1], q[2]).rotate_vec(v)
 }
 
 fn quat_inv_rotate(q: [f64; 4], v: Vector) -> Vector {
-    quat_rotate([-q[0], -q[1], -q[2], q[3]], v)
+    kerf_geom::lie::Quat::new(q[3], q[0], q[1], q[2])
+        .inverse()
+        .rotate_vec(v)
 }
 
 #[inline]
