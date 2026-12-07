@@ -156,9 +156,11 @@ pub use queue::ExportRequest;
 pub use recipes::Edit as RecipeEdit;
 pub use serve::{hello, serve, serve_stdio, Ended};
 pub use standalone::{
-    about, clip_properties, commands_catalog, commands_resolve, commands_run, commands_states,
-    crash_install, crash_reports, ffmpeg_bin, forward_termination_signals, fx_catalog_all,
-    keychain_off, preset_inspect, project_inspect, secret, serve_mcp, update_check, About,
+    about, clip_properties, commands_catalog, commands_resolve, commands_resolve_typed,
+    commands_run, commands_states, commands_states_typed, crash_install, crash_reports, ffmpeg_bin,
+    forward_termination_signals, fx_catalog_all, keychain_off, mask_properties, preset_inspect,
+    project_inspect, secret, secret_delete, secret_get, secret_set, serve_mcp, update_check, About,
+    CommandCollabState, CommandContext, CommandProposalState, CommandSelection, CommandSourceRange,
     CrashReport, CrashReports, UpdateCheck, REPOSITORY,
 };
 pub use tasks::{CheckedFile, PresetCheck, ProjectInfo, Task, TaskDone, TaskStatus};

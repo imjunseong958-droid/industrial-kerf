@@ -29,10 +29,20 @@ class Job:
 
 
 class Jobs:
-    def __init__(self):
+    def __init__(self, max_history=1000):
         self._lock = threading.Condition()
         self._jobs = {}
         self._queue = collections.deque()
+        self._finished = collections.deque()
+        self._max_history = max(1, int(max_history))
+
+    def _record_finished(self, job_id):
+        self._finished.append(job_id)
+        while len(self._finished) > self._max_history:
+            oldest = self._finished.popleft()
+            old = self._jobs.get(oldest)
+            if old is not None and old.finished():
+                self._jobs.pop(oldest, None)
 
     def submit(self, request):
         """Queue `request` and give back its id."""
@@ -59,6 +69,7 @@ class Jobs:
             if job.state["state"] == QUEUED:
                 self._queue.remove(job)
                 job.state = {"state": CANCELLED}
+                self._record_finished(job.id)
             elif job.state["state"] == RUNNING:
                 job.stop.set()
             return dict(job.state)
@@ -101,3 +112,4 @@ class Jobs:
             job = self._jobs[job_id]
             if job.state["state"] == RUNNING:
                 job.state = state
+                self._record_finished(job_id)

@@ -35,10 +35,7 @@ pub(crate) type Agent = Box<dyn Backend>;
 /// The person's permissions with the mode they chose in the editor in place
 /// of their file's: how many makings run on their own stays the file's say.
 fn chosen_permissions(mode: Mode) -> Permissions {
-    Permissions {
-        mode,
-        ..Permissions::load().unwrap_or_default()
-    }
+    Permissions::load().unwrap_or_default().with_mode(mode)
 }
 
 /// Where a tool call is working, for the timeline and picture to follow.

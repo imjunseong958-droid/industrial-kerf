@@ -50,8 +50,8 @@ pub use kernel::{
 };
 pub use render::{render_cancel_path, run_render_job};
 pub use timeline::{
-    clip_properties, fx_catalog_all, fx_catalog_all_with_catalog, timeline_view_for,
-    timeline_view_for_with_catalog,
+    clip_properties, fx_catalog_all, fx_catalog_all_with_catalog, mask_properties,
+    timeline_view_for, timeline_view_for_with_catalog,
 };
 
 use kerf_model::{Catalog, Project};

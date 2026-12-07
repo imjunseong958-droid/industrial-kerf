@@ -319,3 +319,213 @@ pub fn plan_track_camera_resolved(
         shot_groups,
     })
 }
+
+/// Result of planning a zero-model drag-box 4D rigid fit on a sequence.
+#[derive(Clone, Debug)]
+pub struct Fit3dPlan {
+    pub mesh_clip: String,
+    pub full_script: String,
+    pub mean_iou: f64,
+    pub homography_stabilized: bool,
+    pub interior_flow_active: bool,
+    pub elapsed_ms: f64,
+}
+
+/// Request parameters for zero-model drag-box 4D rigid fitting on a sequence.
+#[derive(Clone, Debug)]
+pub struct Fit3dSpec<'a> {
+    pub clip: &'a str,
+    pub bbox: [f64; 4],
+    pub mesh: Option<&'a str>,
+    pub keyframes: Option<usize>,
+    pub from: Option<f64>,
+    pub to: Option<f64>,
+}
+
+fn sanitize_mesh_kind(mesh: Option<&str>) -> &'static str {
+    match mesh.map(str::trim).unwrap_or("box") {
+        "ball" | "sphere" => "ball",
+        "cylinder" => "cylinder",
+        "car" => "car",
+        "human" | "humanoid" => "human",
+        _ => "box",
+    }
+}
+
+fn next_mesh_clip_id(project: &Project) -> String {
+    let existing: HashSet<&str> = project
+        .ids()
+        .map(|id| id.as_str())
+        .chain(project.retired.iter().map(|id| id.as_str()))
+        .collect();
+    for i in 1..10_000 {
+        let candidate = format!("m3d{i}");
+        if !existing.contains(candidate.as_str()) {
+            return candidate;
+        }
+    }
+    "m3d_fit".to_owned()
+}
+
+/// Plan a zero-model drag-box 4D rigid fit on `project` (with relative media paths resolved
+/// against `dir`). If `spec.clip` is already a `gen=mesh` clip, refits that clip directly;
+/// otherwise spawns a fresh `gen=mesh@1` proxy clip on `V_3d` spanning the clip and solves its
+/// 4D trajectory.
+pub fn plan_fit_3d(
+    project: &Project,
+    dir: &Path,
+    spec: &Fit3dSpec<'_>,
+) -> Result<Fit3dPlan, String> {
+    plan_fit_3d_in_sequence(project, dir, None, spec)
+}
+
+/// Multi-sequence variant of [`plan_fit_3d`] targeting `sequence` (or the first sequence when `None`).
+pub fn plan_fit_3d_in_sequence(
+    project: &Project,
+    dir: &Path,
+    sequence: Option<&str>,
+    spec: &Fit3dSpec<'_>,
+) -> Result<Fit3dPlan, String> {
+    use kerf_engine::analysis::adjoint_fit::{
+        fit_clip_rigid_4d, ClipRigid4dSpec, VideoTargetSource,
+    };
+
+    let Fit3dSpec {
+        clip,
+        bbox,
+        mesh,
+        keyframes,
+        from,
+        to,
+    } = *spec;
+    if bbox.iter().any(|v| !v.is_finite()) {
+        return Err("fit_3d bounding box coordinates must be finite".to_owned());
+    }
+    let x0 = bbox[0].min(bbox[2]).clamp(0.0, 1.0);
+    let y0 = bbox[1].min(bbox[3]).clamp(0.0, 1.0);
+    let x1 = bbox[0].max(bbox[2]).clamp(0.0, 1.0);
+    let y1 = bbox[1].max(bbox[3]).clamp(0.0, 1.0);
+    if (x1 - x0) < 0.015 || (y1 - y0) < 0.015 {
+        return Err("drag a larger box over the subject to fit 3D".to_owned());
+    }
+    let clean_box = [x0, y0, x1, y1];
+
+    let catalog =
+        kerf_model::look::load_project_catalog(dir).unwrap_or_else(|_| Catalog::bundled_arc());
+    let mut resolved = project.clone();
+    kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, dir);
+    let seq = sequence
+        .and_then(|sid| resolved.sequences.iter().find(|s| s.id.as_str() == sid))
+        .or_else(|| resolved.sequences.first())
+        .ok_or_else(|| "project has no sequence".to_owned())?;
+    let seq_id = seq.id.as_str().to_owned();
+    let is_non_first_seq = resolved
+        .sequences
+        .first()
+        .is_some_and(|first| first.id.as_str() != seq_id);
+
+    let found_clip = seq
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Video)
+        .flat_map(|t| &t.clips)
+        .find(|c| c.id.as_str() == clip)
+        .ok_or_else(|| format!("clip `{clip}` not found on a video track"))?;
+
+    let clip_start = found_clip.start.seconds();
+    let clip_end = (found_clip.start + found_clip.duration).seconds();
+    if clip_end <= clip_start {
+        return Err(format!("clip `{clip}` has zero duration"));
+    }
+    let from_s = from
+        .filter(|v| v.is_finite())
+        .unwrap_or(clip_start)
+        .clamp(clip_start, (clip_end - 0.02).max(clip_start));
+    let default_to = (from_s + 1.5).min(clip_end);
+    let to_s = to
+        .filter(|v| v.is_finite())
+        .unwrap_or(default_to)
+        .clamp(from_s, clip_end);
+    let span = (to_s - from_s).max(0.0);
+    let kfs = keyframes
+        .unwrap_or(if span > 0.15 { 5 } else { 1 })
+        .clamp(1, 9);
+
+    let is_mesh =
+        matches!(&found_clip.content, Content::Generator { fx, .. } if fx.as_str() == "mesh");
+
+    let (mesh_clip_id, prepend_script, working_project) = if is_mesh {
+        let prefix = if is_non_first_seq {
+            format!("use {seq_id}")
+        } else {
+            String::new()
+        };
+        (clip.to_owned(), prefix, resolved)
+    } else {
+        let new_id = next_mesh_clip_id(&resolved);
+        let track_id = "V_3d";
+        let kind = sanitize_mesh_kind(mesh);
+        let mut lines = Vec::new();
+        if is_non_first_seq {
+            lines.push(format!("use {seq_id}"));
+        }
+        if !seq.tracks.iter().any(|t| t.id.as_str() == track_id) {
+            lines.push(format!("track add {track_id} video"));
+        }
+        let dur_s = (clip_end - clip_start).max(0.1);
+        lines.push(format!(
+            "overwrite gen=mesh@1 at={clip_start:.4}s dur={dur_s:.4}s on={track_id} as={new_id}"
+        ));
+        lines.push(format!(
+            "set {new_id} kind={kind} width=0.55 height=0.55 length=0.55 z=2.5"
+        ));
+        let spawn_script = lines.join("\n");
+        let applied =
+            kerf_lang::apply_script(&resolved, &catalog, &spawn_script).map_err(|diags| {
+                diags
+                    .into_iter()
+                    .map(|d| d.message)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })?;
+        let mut next_proj = applied.project;
+        kerf_runtime::resolve_media_paths_with_catalog(&mut next_proj, &catalog, dir);
+        (new_id, spawn_script, next_proj)
+    };
+    let working_project =
+        kerf_model::look::expand(&working_project, &catalog).unwrap_or(working_project);
+
+    let res = fit_clip_rigid_4d(
+        &working_project,
+        Some(&seq_id),
+        &ClipRigid4dSpec {
+            clip_id: &mesh_clip_id,
+            source: VideoTargetSource::DirectBox {
+                bbox: clean_box,
+                inside: &[],
+                outside: &[],
+            },
+            from: Time::from_seconds(from_s).unwrap_or(Time::ZERO),
+            to: Time::from_seconds(to_s).unwrap_or(Time::ZERO),
+            keyframes: kfs,
+            allow_tilt_roll: true,
+            iterations: 40,
+        },
+    )
+    .map_err(|err| err.to_string())?;
+
+    let full_script = if prepend_script.is_empty() {
+        res.script
+    } else {
+        format!("{prepend_script}\n{}", res.script)
+    };
+
+    Ok(Fit3dPlan {
+        mesh_clip: mesh_clip_id,
+        full_script,
+        mean_iou: res.mean_after_iou,
+        homography_stabilized: res.homography_stabilized,
+        interior_flow_active: res.interior_flow_active,
+        elapsed_ms: res.elapsed_ms as f64,
+    })
+}

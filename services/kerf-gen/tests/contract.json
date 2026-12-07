@@ -28,6 +28,13 @@
       }
     ]
   },
+  "preview": {
+    "elapsed_ms": 42.5,
+    "out": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "stats": {
+      "warm_started": true
+    }
+  },
   "request": {
     "first": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
     "from": 4.0,

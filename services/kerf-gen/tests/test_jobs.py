@@ -77,6 +77,21 @@ class JobsTest(unittest.TestCase):
                     elif expected in J.FINISHED:
                         ended[job_id] = state
 
+    def test_finished_history_is_bounded_without_evicting_active_jobs(self):
+        jobs = J.Jobs(max_history=3)
+        active = jobs.submit({"n": 0})
+        finished = []
+        for i in range(1, 7):
+            jid = jobs.submit({"n": i})
+            jobs.cancel(jid)
+            finished.append(jid)
+        # Active queued job is never evicted; oldest finished jobs past max_history are evicted.
+        self.assertEqual(jobs.state(active), {"state": J.QUEUED})
+        for old in finished[:3]:
+            self.assertIsNone(jobs.state(old))
+        for kept in finished[3:]:
+            self.assertEqual(jobs.state(kept), {"state": J.CANCELLED})
+
 
 if __name__ == "__main__":
     unittest.main()

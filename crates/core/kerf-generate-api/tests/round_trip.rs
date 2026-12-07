@@ -138,7 +138,11 @@ fn state() -> impl Strategy<Value = GenerationState> {
                     line,
                 }
             }),
-        sha256().prop_map(|out| GenerationState::Done { out }),
+        sha256().prop_map(|out| GenerationState::Done {
+            out,
+            prompt_id: None,
+            prompt_meta: None,
+        }),
         ".{0,20}".prop_map(|message| GenerationState::Failed { message }),
         Just(GenerationState::Cancelled),
     ]

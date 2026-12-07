@@ -147,7 +147,7 @@ pub struct AgentTool {
     executor: Arc<ToolExecutor>,
 }
 
-type ToolExecutor = dyn Fn(Value, &AtomicBool) -> Result<Value, String> + Send + Sync;
+type ToolExecutor = dyn Fn(Value, &Arc<AtomicBool>) -> Result<Value, String> + Send + Sync;
 
 impl AgentTool {
     pub fn new(
@@ -174,11 +174,25 @@ impl AgentTool {
             name: name.into(),
             description: description.into(),
             input_schema,
+            executor: Arc::new(move |input, cancelled| executor(input, cancelled)),
+        }
+    }
+
+    pub fn cancellable_flag(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        input_schema: Value,
+        executor: impl Fn(Value, &Arc<AtomicBool>) -> Result<Value, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            input_schema,
             executor: Arc::new(executor),
         }
     }
 
-    fn execute(&self, input: Value, cancelled: &AtomicBool) -> Result<Value, String> {
+    fn execute(&self, input: Value, cancelled: &Arc<AtomicBool>) -> Result<Value, String> {
         (self.executor)(input, cancelled)
     }
 }

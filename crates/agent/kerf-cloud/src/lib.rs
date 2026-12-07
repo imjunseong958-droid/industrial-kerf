@@ -51,11 +51,21 @@ impl Store {
         }
         let text = serde_json::to_string_pretty(self)
             .expect("a store is two optional strings, which always make JSON");
-        // Write beside, then rename, so a crash never leaves half a token.
-        let temporary = path.with_extension("json.tmp");
-        fs::write(&temporary, text).map_err(CloudError::io)?;
-        restrict(&temporary);
-        fs::rename(&temporary, path).map_err(CloudError::io)
+        // Write beside to a unique file created mode 0600 from birth, then rename, so concurrent
+        // saves never collide, stale temp files from reused PIDs are skipped, and a token is never
+        // briefly readable by other local users or left behind on partial write failure.
+        static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("cloud.json");
+        let temporary = write_private_unique(path, file_name, text.as_bytes(), &NEXT_TMP)
+            .map_err(CloudError::io)?;
+        if let Err(error) = fs::rename(&temporary, path) {
+            let _ = fs::remove_file(&temporary);
+            return Err(CloudError::io(error));
+        }
+        Ok(())
     }
 
     /// The service URL: the environment override, else the stored one.
@@ -74,20 +84,46 @@ impl Store {
     }
 }
 
-#[cfg(unix)]
-fn restrict(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    // The session is saved all the same, readable by more than its owner.
-    if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
-        log::warn!(
-            "{}: the session token is not kept to its owner: {error}",
-            path.display()
-        );
+fn open_private_new(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    options.open(path)
 }
 
-#[cfg(not(unix))]
-fn restrict(_: &Path) {}
+fn write_private_unique(
+    target: &Path,
+    file_name: &str,
+    bytes: &[u8],
+    next_serial: &std::sync::atomic::AtomicU64,
+) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    for _ in 0..64 {
+        let serial = next_serial.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate =
+            target.with_file_name(format!(".{file_name}.{}.{serial}.tmp", std::process::id()));
+        match open_private_new(&candidate) {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                    drop(file);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(error);
+                }
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique temporary file for cloud store",
+    ))
+}
 
 /// What the service reports about the signed-in account.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -137,6 +137,21 @@ pub fn secret(request: &Value) -> Value {
     secrets::request(request)
 }
 
+/// Read a named secret from the system keychain without JSON round-tripping.
+pub fn secret_get(name: &str) -> Result<Option<String>, String> {
+    secrets::get(name)
+}
+
+/// Write a named secret to the system keychain without JSON round-tripping.
+pub fn secret_set(name: &str, value: &str) -> Result<(), String> {
+    secrets::set(name, value)
+}
+
+/// Delete a named secret from the system keychain without JSON round-tripping.
+pub fn secret_delete(name: &str) -> Result<(), String> {
+    secrets::delete(name)
+}
+
 /// Keep this process out of the system keychain from here on, as `KERF_SECRETS=off` does, without
 /// changing its environment: [`secret`] then refuses everything, and the agent and Kerf Cloud keep
 /// their keys and token as they do where there is no keychain.
@@ -160,6 +175,12 @@ pub fn preset_inspect(path: &Path, files: &[PathBuf]) -> Result<PresetCheck, Str
 
 // ---- command registry ----------------------------------------------------------
 
+pub use registry::{
+    CollabState as CommandCollabState, Context as CommandContext,
+    ProposalState as CommandProposalState, Selection as CommandSelection,
+    SourceRange as CommandSourceRange,
+};
+
 fn command_context(value: &Value) -> registry::Context {
     serde_json::from_value(value.clone()).unwrap_or_default()
 }
@@ -177,9 +198,25 @@ pub fn commands_states(context: &Value) -> Value {
     registry::states(&command_context(context))
 }
 
+/// Typed in-process version of [`commands_states`] avoiding `serde_json::Value` allocations.
+pub fn commands_states_typed(
+    context: &CommandContext,
+) -> BTreeMap<&'static str, Option<&'static str>> {
+    registry::states_typed(context)
+}
+
 /// Resolve an engine command directly into a typed [`Command`] without a JSON round-trip.
 pub fn commands_resolve(id: &str, context: &Value, params: &Value) -> Result<Command, String> {
     registry::run(id, &command_context(context), params)
+}
+
+/// Typed in-process version of [`commands_resolve`] taking [`CommandContext`] directly.
+pub fn commands_resolve_typed(
+    id: &str,
+    context: &CommandContext,
+    params: &Value,
+) -> Result<Command, String> {
+    registry::run(id, context, params)
 }
 
 /// Resolve `{command, params, context}` to `{request}`, the command for
@@ -203,4 +240,9 @@ pub fn fx_catalog_all() -> Vec<ViewFxDef> {
 /// `video` and `audio`, as a timeline's `properties` carries them.
 pub fn clip_properties() -> BTreeMap<String, Vec<ViewParamDef>> {
     kerf_runtime::clip_properties()
+}
+
+/// The built-in mask properties as `Catalog::mask_props()` defines them.
+pub fn mask_properties() -> Vec<ViewParamDef> {
+    kerf_runtime::mask_properties()
 }

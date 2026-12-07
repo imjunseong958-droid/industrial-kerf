@@ -166,21 +166,32 @@ impl Permissions {
             .with_runs_env(runs_env.as_ref().map(|v| v.to_string_lossy()).as_deref())
     }
 
+    /// These permissions in `mode`, clearing a file-level `runs: true` override when
+    /// downgrading to `Mode::Ask` so choosing `ask` cannot silently execute scripts without
+    /// confirmation.
+    pub fn with_mode(mut self, mode: Mode) -> Self {
+        self.mode = mode;
+        if self.mode == Mode::Ask && self.runs == Some(true) {
+            self.runs = None;
+        }
+        self
+    }
+
     /// These permissions in the mode `chosen` names, the one the editor set
     /// for a turn, or as they are with none. A name that is no mode is an
     /// error, never taken as one that lets more through. Explicitly choosing
     /// `ask` also clears a file-level `runs: true` override so downgrading a
     /// turn to `ask` cannot silently execute scripts without confirmation.
-    pub fn in_mode(mut self, chosen: Option<&str>) -> Result<Self, String> {
-        if let Some(name) = chosen {
-            self.mode = Mode::named(name).ok_or_else(|| {
-                format!("{MODE_VARIABLE} is ask, accept-edits, or auto, not {name:?}")
-            })?;
-            if self.mode == Mode::Ask {
-                self.runs = None;
+    pub fn in_mode(self, chosen: Option<&str>) -> Result<Self, String> {
+        match chosen {
+            Some(name) => {
+                let mode = Mode::named(name).ok_or_else(|| {
+                    format!("{MODE_VARIABLE} is ask, accept-edits, or auto, not {name:?}")
+                })?;
+                Ok(self.with_mode(mode))
             }
+            None => Ok(self),
         }
-        Ok(self)
     }
 
     /// Apply an optional `KERF_AGENT_RUN_SCRIPTS` environment override (`true`/`false`/`1`/`0`).
@@ -343,6 +354,17 @@ mod tests {
         // while `KERF_AGENT_RUN_SCRIPTS` can override explicitly and rejects invalid values.
         let downgraded = edits_with_runs.clone().in_mode(Some("ask")).unwrap();
         assert!(!downgraded.runs_scripts());
+        assert!(!edits_with_runs.clone().with_mode(Mode::Ask).runs_scripts());
+        assert!(edits_with_runs
+            .clone()
+            .with_mode(Mode::AcceptEdits)
+            .runs_scripts());
+        // Explicit `runs: false` opt-out must survive an Ask -> Auto round-trip.
+        assert!(!auto
+            .clone()
+            .with_mode(Mode::Ask)
+            .with_mode(Mode::Auto)
+            .runs_scripts());
         assert!(downgraded
             .clone()
             .with_runs_env(Some("true"))

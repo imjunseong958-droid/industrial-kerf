@@ -449,6 +449,7 @@ pub(crate) fn preview(
         out: made,
         elapsed_ms,
         stats,
+        ..
     } = response.body_mut().read_json().map_err(|error| {
         failed(format!(
             "{url} answered /v1/preview in a way Kerf does not read: {error}"
@@ -535,7 +536,7 @@ pub(crate) fn generate(
                 (None, Some(line)) => line,
                 (None, None) => format!("making at {provider}"),
             },
-            GenerationState::Done { out: made } => {
+            GenerationState::Done { out: made, .. } => {
                 on_line(&format!("fetching what {provider} made"));
                 return asking.fetch(&made, out);
             }

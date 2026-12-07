@@ -277,11 +277,11 @@ impl<F> GenerateRequest<F> {
 }
 
 impl<F: Serialize> GenerateRequest<F> {
-    /// The request as its file holds it. Made a JSON object first, so that its keys are in
-    /// the order every object the build writes is: sorted, or, where serde_json keeps order
-    /// (the editor's build), the order of the fields above.
+    /// The request as its file holds it, with keys canonically sorted regardless of whether
+    /// `serde_json/preserve_order` is enabled in the workspace.
     pub fn file(&self) -> serde_json::Result<Vec<u8>> {
-        serde_json::to_vec_pretty(&serde_json::to_value(self)?)
+        let canonical = kerf_protocol::canonical_json(&serde_json::to_value(self)?);
+        serde_json::to_vec_pretty(&canonical)
     }
 }
 
@@ -537,7 +537,7 @@ pub struct Created {
 }
 
 /// What `POST /v1/preview` answers: the preview asset's SHA-256, server timing, and optional
-/// cache/homotopy telemetry.
+/// cache/homotopy telemetry and prompt sidecar metadata.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreviewResponse {
     pub out: Sha256,
@@ -545,6 +545,10 @@ pub struct PreviewResponse {
     pub elapsed_ms: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_meta: Option<Value>,
 }
 
 /// How a request is going, as `GET /v1/generations/{id}` answers it. Once it is done, has
@@ -561,8 +565,14 @@ pub enum GenerationState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         line: Option<String>,
     },
-    /// Made: the file, by its SHA-256.
-    Done { out: Sha256 },
+    /// Made: the file, by its SHA-256, plus optional prompt sidecar metadata.
+    Done {
+        out: Sha256,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_meta: Option<Value>,
+    },
     /// It could not be made, and why.
     Failed { message: String },
     /// Stopped when asked to.

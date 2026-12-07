@@ -14,7 +14,6 @@ use crate::neural_preview::{
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
 use kerf_engine::recipe::model::{Generation, Generator as _};
 use kerf_engine::render::still::extract_anchor_frame;
-use kerf_engine::CancellationToken;
 use kerf_model::making::FrameAnchor;
 use kerf_model::{Project, Sequence, Time};
 use serde_json::{json, Value};
@@ -378,7 +377,7 @@ impl KerfMcpRouter {
             extra_more,
             work_dir: &work_dir,
             out_path: &out_path,
-            cancellation: None,
+            cancellation: Some(&self.cancel),
         })
         .map_err(engine_error)?;
 
@@ -386,19 +385,22 @@ impl KerfMcpRouter {
         self.authorize_preview(true)?;
 
         let request_file = work_dir.join("request.json");
-        let token = CancellationToken::new();
         let generation = Generation {
             request: &prepared.request,
             file: &request_file,
             directory: &self.dir,
-            cancellation: &token,
+            cancellation: &self.cancel,
         };
         let preview_res = generator
             .preview(&generation, &mut |_| {})
             .map_err(|error| {
+                let engine_err: kerf_engine::EngineError = error.into();
+                if matches!(engine_err, kerf_engine::EngineError::Cancelled) {
+                    return engine_error(engine_err);
+                }
                 McpError::new(
                     McpCode::HandlerFailed,
-                    cannot_said(error.into(), Some(&generator)),
+                    cannot_said(engine_err, Some(&generator)),
                 )
             })?;
 

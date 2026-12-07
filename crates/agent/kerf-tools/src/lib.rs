@@ -265,6 +265,9 @@ pub struct KerfMcpRouter {
     /// Who is asked before anything here begins, shared by every copy; see
     /// [`KerfMcpRouter::draw_through`].
     drawing: Arc<Mutex<Option<DrawingGate>>>,
+    /// Cooperative cancellation token for synchronous tool calls (scripts, neural previews,
+    /// indexing, transcription, loudness).
+    cancel: kerf_engine::CancellationToken,
 }
 
 /// What a router is about to begin, for the host it runs in to let or refuse
@@ -329,7 +332,16 @@ impl KerfMcpRouter {
             permissions: Arc::default(),
             author: Arc::new(Mutex::new(Author::kerf())),
             drawing: Arc::default(),
+            cancel: kerf_engine::CancellationToken::new(),
         })
+    }
+
+    /// Return a cloned router sharing this connection and state but bound to `cancel` for
+    /// cooperative cancellation of synchronous tool calls.
+    pub fn with_cancellation(&self, cancel: kerf_engine::CancellationToken) -> Self {
+        let mut next = self.clone();
+        next.cancel = cancel;
+        next
     }
 
     /// Current snapshot of this project's scoped catalog (built-ins plus project `.kerflook`s).
@@ -531,13 +543,20 @@ impl KerfMcpRouter {
             let router = self.clone();
             tools.insert(
                 (*name).to_owned(),
-                AgentTool::new(
+                AgentTool::cancellable_flag(
                     *name,
                     definition.description,
                     definition.input_schema,
-                    move |input| {
-                        let _ = router.catalog.refresh();
-                        router
+                    move |input, cancelled| {
+                        let token =
+                            kerf_engine::CancellationToken::from_flag(Arc::clone(cancelled));
+                        if token.is_cancelled() {
+                            return Err(McpError::new(McpCode::Cancelled, "operation cancelled")
+                                .to_string());
+                        }
+                        let scoped = router.with_cancellation(token);
+                        let _ = scoped.catalog.refresh();
+                        scoped
                             .call_base(name, input)
                             .map_err(|error| error.to_string())
                     },
@@ -609,6 +628,9 @@ impl KerfMcpRouter {
     }
 
     fn call_base(&self, name: &str, arguments: Value) -> Result<Value, McpError> {
+        if self.cancel.is_cancelled() {
+            return Err(McpError::new(McpCode::Cancelled, "operation cancelled"));
+        }
         let _drawing = self.begin_drawing(Begins::Call)?;
         match name {
             "look" => self.look(arguments),

@@ -169,11 +169,7 @@ impl KerfMcpRouter {
             }
             result["takes"] = takes;
         }
-        let index = kerf_engine::media_index(
-            &path,
-            &DerivativeCache::new(&self.dir),
-            &kerf_engine::CancellationToken::new(),
-        );
+        let index = kerf_engine::media_index(&path, &DerivativeCache::new(&self.dir), &self.cancel);
         let index_for_facts = index.as_ref().ok().cloned();
         match index {
             Ok(index) => {
@@ -234,6 +230,7 @@ impl KerfMcpRouter {
                     }
                 }
             }
+            Err(error @ kerf_engine::EngineError::Cancelled) => return Err(engine_error(error)),
             // A media its steps make has no file until it is made, which is no fault of its line.
             Err(_) if (!media.steps.is_empty() || media.recipe.is_some()) && !path.is_file() => {
                 result["analysis"] = json!(match kerf_engine::recipe::uncarried(media) {
@@ -571,7 +568,7 @@ impl KerfMcpRouter {
             &path.to_string_lossy(),
             &DerivativeCache::new(&self.dir),
             &kerf_engine::TranscriptionOptions::new(range),
-            &kerf_engine::CancellationToken::new(),
+            &self.cancel,
             |_| {},
         )
         .map_err(engine_error)?;
@@ -629,7 +626,7 @@ impl KerfMcpRouter {
                 Some((from, to)),
                 kerf_engine::TRANSCRIPTION_SAMPLE_RATE,
                 &sound,
-                &kerf_engine::CancellationToken::new(),
+                &self.cancel,
             )
             .map_err(engine_error)?;
             entry.mark_complete(&["sound.wav"]).map_err(engine_error)?;
@@ -645,7 +642,7 @@ impl KerfMcpRouter {
             &sound.to_string_lossy(),
             &DerivativeCache::new(&self.dir),
             &kerf_engine::TranscriptionOptions::new(range),
-            &kerf_engine::CancellationToken::new(),
+            &self.cancel,
             |_| {},
         )
         .map_err(engine_error)?;

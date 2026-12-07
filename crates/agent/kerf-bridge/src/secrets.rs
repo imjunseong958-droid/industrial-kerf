@@ -14,6 +14,18 @@ pub(crate) fn request(request: &Value) -> Value {
     request_with(request, !kerf_secrets::off())
 }
 
+pub(crate) fn get(name: &str) -> Result<Option<String>, String> {
+    SystemKeychain::enabled(!kerf_secrets::off()).get(name)
+}
+
+pub(crate) fn set(name: &str, value: &str) -> Result<(), String> {
+    SystemKeychain::enabled(!kerf_secrets::off()).set(name, value)
+}
+
+pub(crate) fn delete(name: &str) -> Result<(), String> {
+    SystemKeychain::enabled(!kerf_secrets::off()).delete(name)
+}
+
 fn request_with(request: &Value, enabled: bool) -> Value {
     let name = request["name"].as_str().unwrap_or_default();
     let keychain = SystemKeychain::enabled(enabled);

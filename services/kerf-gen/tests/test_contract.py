@@ -46,6 +46,11 @@ class ContractTest(unittest.TestCase):
         third = jobs.submit({})
         jobs.cancel(third)
         self.assertEqual(jobs.state(third), cancelled)
+        preview = CONTRACT["preview"]
+        self.assertIsInstance(preview["out"], str)
+        self.assertEqual(len(preview["out"]), 64)
+        self.assertIsInstance(preview["elapsed_ms"], (int, float))
+        self.assertIn("stats", preview)
 
     def test_each_model_says_what_it_takes_in_the_words_kerf_reads(self):
         said = CONTRACT["models"]["models"][0]

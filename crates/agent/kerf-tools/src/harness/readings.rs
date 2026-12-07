@@ -464,9 +464,10 @@ impl KerfMcpRouter {
             if kerf_engine::cached_media_index(&path, &cache).is_none() {
                 // One that cannot be read is said by the report, as not measured, and why
                 // it could not be is logged.
-                if let Err(error) =
-                    kerf_engine::media_index(&path, &cache, &kerf_engine::CancellationToken::new())
-                {
+                if let Err(error) = kerf_engine::media_index(&path, &cache, &self.cancel) {
+                    if matches!(error, kerf_engine::EngineError::Cancelled) {
+                        return Err(engine_error(error));
+                    }
                     log::warn!("{} was not indexed for its cuts: {error}", path.display());
                 }
             }
@@ -521,7 +522,7 @@ impl KerfMcpRouter {
                 &resolved,
                 Some(sequence.id.as_str()),
                 &self.dir,
-                &kerf_engine::CancellationToken::new(),
+                &self.cancel,
             )
             .map_err(engine_error)?;
             entry
