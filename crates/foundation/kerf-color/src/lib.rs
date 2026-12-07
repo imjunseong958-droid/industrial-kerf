@@ -1,6 +1,6 @@
 //! Colour science for Kerf's renderer and effects: YUV matrices, transfer functions, camera log
 //! curves, gamuts, colour-managed input transforms (tone and gamut mapping), colour metadata,
-//! LUTs, and the After Effects blend modes ([`blend`]) the raster effects composite with.
+//! and LUTs.
 //!
 //! The compositor works in **linear-light, premultiplied RGBA f32** in the sequence working space
 //! (Rec.709 primaries by default). Decoded frames carry their colour description so conversions
@@ -21,14 +21,12 @@
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
-pub mod blend;
 pub mod grade;
 pub mod log;
 pub mod lut;
 pub mod spaces;
 pub mod transform;
 
-pub use blend::{blend_pixel, BlendMode};
 pub use grade::GradeSpace;
 pub use lut::{Lut, Lut1d, Lut3d, LutFormat};
 pub use spaces::{ColorPipeline, ColorSpace, Curve, Gamut, WorkingSpace};

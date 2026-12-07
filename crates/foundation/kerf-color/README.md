@@ -2,7 +2,7 @@
 
 Colour science for Kerf's renderer and effects, carried from FilmCraft (no workspace
 dependencies): Y'CbCr matrices, transfer functions, camera log curves, RGB gamuts, colour-managed
-input transforms with tone and gamut mapping, LUT files, and EffectCraft's blend modes.
+input transforms with tone and gamut mapping, and LUT files.
 
 ## Working units
 

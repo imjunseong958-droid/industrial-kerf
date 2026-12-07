@@ -1653,7 +1653,12 @@ class Project:
             else:
                 cmd.extend(["--size", f"{int(size[0])}x{int(size[1])}"])
         if fps is not None:
-            cmd.extend(["--fps", _fmt_num(fps)])
+            if isinstance(fps, bool):
+                raise ValueError(f"fps must be >= 1, got {fps!r}")
+            fps_val = float(fps)
+            if not math.isfinite(fps_val) or fps_val < 1.0:
+                raise ValueError(f"fps must be >= 1, got {fps!r}")
+            cmd.extend(["--fps", str(round(fps_val))])
         if frames is not None:
             cmd.extend(["--frames", str(int(frames))])
         if at is not None:
@@ -1667,8 +1672,7 @@ class Project:
                 passes_csv = ",".join(str(p).strip() for p in passes if str(p).strip())
             if passes_csv:
                 cmd.extend(["--passes", passes_csv])
-        if include_bg:
-            cmd.append("--include-bg")
+        cmd.append("--include-bg=true" if include_bg else "--include-bg=false")
         if clean_plate:
             cmd.append("--clean-plate")
         res = self._run_kerf(cmd, kerf_bin=kerf_bin)

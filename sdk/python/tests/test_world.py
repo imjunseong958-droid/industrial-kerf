@@ -2156,6 +2156,40 @@ class WithKerf(WorldCase):
         vacated = (np.abs((gx - 0.35) / 0.07) <= 1.0) & (np.abs((gy - 0.52) / 0.14) <= 1.0)
         self.assertGreater(psnr(moved[vacated], background[vacated].astype(np.float64)), 36.0)  # the clean plate behind it
 
+    def test_export_bundle_respects_include_bg_false_and_float_fps(self) -> None:
+        kerf_bin = self.need_kerf()
+        root = self.tmp / "bundle-flags"
+        root.mkdir(parents=True, exist_ok=True)
+        proj = kerf.Project("BundleFlags", dir=root, rate=24, size=(160, 90))
+        seq = proj.sequence("main", rate=24, size=(160, 90))
+        seq.shape("bg1", track="V1", at=0.0, dur="12f", width=1.0, height=1.0, fill="#223344")
+        seq.mesh("b1", kind="box", track="V2", at=0.0, dur="12f", z=2.0)
+        rep_with = proj.export_bundle(
+            root / "with_bg.kpb",
+            size=(160, 90),
+            fps=23.976,
+            frames=1,
+            passes=["clay", "depth"],
+            include_bg=True,
+            kerf_bin=kerf_bin,
+        )
+        self.assertEqual(rep_with["fps"], 24)
+        self.assertIn("bg", rep_with["passes"])
+        rep_without = proj.export_bundle(
+            root / "without_bg.kpb",
+            size=(160, 90),
+            fps=23.976,
+            frames=1,
+            passes=["clay", "depth"],
+            include_bg=False,
+            kerf_bin=kerf_bin,
+        )
+        self.assertEqual(rep_without["fps"], 24)
+        self.assertNotIn("bg", rep_without["passes"])
+        for bad_fps in (0, -1, 0.4, float("inf"), float("nan"), True):
+            with self.subTest(bad_fps=bad_fps), self.assertRaises(ValueError):
+                proj.export_bundle(root / "bad.kpb", fps=bad_fps, kerf_bin=kerf_bin)
+
 
 class EngineContract(WorldCase):
     def test_the_kerf_found_speaks_what_this_package_was_written_against(self) -> None:

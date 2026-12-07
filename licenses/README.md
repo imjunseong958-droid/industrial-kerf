@@ -21,14 +21,14 @@ on, and Kerf does not follow upstream.
 | Where | What it carries |
 |---|---|
 | `crates/effects/kerf-raster-fx` | The 22 EffectCraft effects Kerf keeps, with the tracking and plane code they run on; Add Grain's arithmetic is also in WGSL, in `crates/effects/kerf-fx/src/video/vfx/kernels.wgsl` |
-| `crates/render/kerf-raster` | EffectCraft's raster images, warps, and blurs, the feature tracker, and optical flow |
+| `crates/render/kerf-raster` | EffectCraft's raster images, blurs, the feature tracker, and optical flow |
 | `crates/image/kerf-image/src/fill.rs` | EffectCraft's hole filling |
 | `crates/vfx/kerf-track/src/planar.rs` | EffectCraft's homography fit and RANSAC |
 | `crates/vfx/kerf-track/src/roto.rs` and `roto/` | EffectCraft's graph cut, colour models, and matte propagation |
 | `crates/vfx/kerf-track/src/camera.rs` and `camera/` | EffectCraft's camera tracker (`track/src/camtrack`): its linear algebra, two-view geometry, bundle adjustment, and solve, with no lens distortion, zoom, or stored tracks |
 | `crates/color/kerf-scopes` | FilmCraft's scope summaries, reduced to what an agent reads |
 | `crates/foundation/kerf-model/looks/grade-*.kerflook` | FilmCraft's Lumetri presets, as looks |
-| `crates/foundation/kerf-color` | FilmCraft's color science and EffectCraft's blend modes |
+| `crates/foundation/kerf-color` | FilmCraft's color science |
 | `crates/foundation/kerf-geom` | FilmCraft's and EffectCraft's 2D geometry |
 | `crates/foundation/kerf-text` | FilmCraft's text engine |
 | `crates/render/kerf-draw` | FilmCraft's renderer, in Kerf's terms |

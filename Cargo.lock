@@ -2105,8 +2105,6 @@ dependencies = [
 name = "kerf-raster"
 version = "0.1.7"
 dependencies = [
- "kerf-color",
- "kerf-geom",
  "rayon",
 ]
 

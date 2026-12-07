@@ -81,6 +81,10 @@ class ServerTest(unittest.TestCase):
         self.assertIn("has been sent", said["error"])
         status, _ = self.ask("POST", "/v1/generations", self.request(guide=sha256))
         self.assertEqual(status, 201)
+        for bad_out in (".", "..", ".\n", "..\n", "out.mp4\n", "a" * 201 + ".mp4"):
+            status, said = self.ask("POST", "/v1/generations", self.request(out=bad_out))
+            self.assertEqual(status, 400, f"expected 400 for out={bad_out!r}")
+            self.assertIn("`out`", said["error"])
 
     def test_a_request_stopped_while_it_runs_ends_cancelled_and_stays_so(self):
         status, created = self.ask("POST", "/v1/generations", self.request(more={"hold": "30"}))
