@@ -246,6 +246,7 @@ pub(crate) fn runtime_worker(
         shared,
         previous,
         client,
+        router: None,
     };
     // Hold kerfd for as long as the editor is open; it exits on its own
     // once the editor and every other client are gone.
@@ -278,6 +279,7 @@ pub(crate) fn runtime_worker(
 /// locals and arguments dropped in before they were gathered here: kerfd's client first.
 struct Worker {
     client: Option<RuntimeClient>,
+    router: Option<KerfMcpRouter>,
     previous: Option<Value>,
     shared: Arc<Shared>,
     tx: Outbox,
@@ -329,6 +331,7 @@ impl Worker {
         let _ = self.media.try_send(Command::Pause);
         connection_event(&self.tx, ConnectionStatus::Disconnected, Some(message));
         self.client = None;
+        self.router = None;
     }
 
     /// `reconnect`: reach kerfd again, pausing playback first while it was reached.
@@ -337,6 +340,7 @@ impl Worker {
             // As in `disconnect`: never waits on the media worker.
             let _ = self.media.try_send(Command::Pause);
         }
+        self.router = None;
         self.client = connect_runtime(
             &self.directory,
             &self.binary,
@@ -638,7 +642,7 @@ impl Worker {
     /// Carry out a command that answers with events of its own, never a state: makings, the
     /// cast, recipes, shots and takes, and presets saved, exported or read. Any
     /// other command is let go.
-    fn on_its_own(&self, command: Command, active_client: &RuntimeClient) {
+    fn on_its_own(&mut self, command: Command, active_client: &RuntimeClient) {
         match command {
             Command::MediaMake {
                 media,
@@ -949,11 +953,22 @@ impl Worker {
         }
     }
 
+    /// Lazily construct and reuse one [`KerfMcpRouter`] across preset inspections and applies so
+    /// skills, catalogs, and runtime clients are not rebuilt on every UI click.
+    fn router(&mut self) -> Result<KerfMcpRouter, String> {
+        if let Some(router) = &self.router {
+            return Ok(router.clone());
+        }
+        let router = KerfMcpRouter::new(&self.directory, Some(&self.binary))?;
+        crate::tools::begin_on_drawers(&router, &self.shared);
+        self.router = Some(router.clone());
+        Ok(router)
+    }
+
     /// `preset_inspect`: what the preset at `path` holds, as kerf-mcp's `look` reads it.
-    fn preset_inspect(&self, path: String) {
-        match KerfMcpRouter::new(&self.directory, Some(&self.binary)) {
+    fn preset_inspect(&mut self, path: String) {
+        match self.router() {
             Ok(router) => {
-                crate::tools::begin_on_drawers(&router, &self.shared);
                 match router.call_as::<PresetInspection>("look", json!({"preset":path})) {
                     Ok(preset) => emit(&self.tx, Event::PresetInspect { path, preset }),
                     Err(ToolError::Refused(refusal)) => error(&self.tx, refusal.message),
@@ -969,7 +984,7 @@ impl Worker {
     /// `preset_apply`: the preset at `path` staged as a proposal with kerf-mcp's `edit`,
     /// while the project is still at `revision`. The state to publish either way.
     fn preset_apply(
-        &self,
+        &mut self,
         active_client: &RuntimeClient,
         path: String,
         bindings: Value,
@@ -977,30 +992,27 @@ impl Worker {
         revision: u64,
     ) -> Result<StateSnapshot, kerf_runtime::RuntimeError> {
         match active_client.get_state() {
-            Ok(state) if state.revision == revision => {
-                match KerfMcpRouter::new(&self.directory, Some(&self.binary)) {
-                    Ok(router) => {
-                        crate::tools::begin_on_drawers(&router, &self.shared);
-                        match router.call_as::<Staged>(
-                            "edit",
-                            json!({"preset":path,"bindings":bindings,"texts":texts}),
-                        ) {
-                            Ok(staged) => emit(
-                                &self.tx,
-                                Event::PresetApplied {
-                                    path,
-                                    proposal: staged.proposal.into(),
-                                },
-                            ),
-                            Err(ToolError::Refused(refusal)) => error(&self.tx, refusal.message),
-                            Err(ToolError::Unread(why)) => {
-                                error(&self.tx, format!("cannot apply preset: {why}"));
-                            }
+            Ok(state) if state.revision == revision => match self.router() {
+                Ok(router) => {
+                    match router.call_as::<Staged>(
+                        "edit",
+                        json!({"preset":path,"bindings":bindings,"texts":texts}),
+                    ) {
+                        Ok(staged) => emit(
+                            &self.tx,
+                            Event::PresetApplied {
+                                path,
+                                proposal: staged.proposal.into(),
+                            },
+                        ),
+                        Err(ToolError::Refused(refusal)) => error(&self.tx, refusal.message),
+                        Err(ToolError::Unread(why)) => {
+                            error(&self.tx, format!("cannot apply preset: {why}"));
                         }
                     }
-                    Err(message) => error(&self.tx, message),
                 }
-            }
+                Err(message) => error(&self.tx, message),
+            },
             Ok(_) => error(
                 &self.tx,
                 "The project changed while choosing preset media. Apply the preset again.",

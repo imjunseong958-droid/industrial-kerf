@@ -8640,11 +8640,13 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     );
     assert_eq!(mixed["code"], "INVALID_ARGUMENTS", "{mixed}");
 
-    // Invariant 2: Auto mode with `makes: 1` runs 1 still preview, uploads a real KPB1 bundle,
-    // returns an inline PNG image, saves to `out`, and blocks the 2nd call when quota is reached.
+    // Invariant 2: Auto mode with `previews: 1` (independent of `makes`) runs 1 still preview,
+    // uploads a real KPB1 bundle, returns an inline PNG image, saves to `out`, and blocks the
+    // 2nd call when preview quota is reached.
     router.set_permissions(Some(Permissions {
         mode: Mode::Auto,
-        makes: 1,
+        makes: 0,
+        previews: 1,
         ..Permissions::default()
     }));
     let still_res = ok(
@@ -8694,7 +8696,7 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
         );
     }
 
-    // Quota exhaustion: 2nd preview with `makes: 1` MUST be refused without hitting `/v1/preview`.
+    // Quota exhaustion: 2nd preview with `previews: 1` MUST be refused without hitting `/v1/preview`.
     let quota_resp = router.call("make", json!({"preview": {"prompt": "second"}}));
     assert_eq!(quota_resp["ok"], false, "{quota_resp}");
     assert_eq!(quota_resp["error"]["code"], "PERMISSIONS", "{quota_resp}");
@@ -8704,7 +8706,7 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     // KPB1 bundle with clean-plate `bg` + `mask` and returns extracted inline PNG frames.
     router.set_permissions(Some(Permissions {
         mode: Mode::Auto,
-        makes: 3,
+        previews: 3,
         ..Permissions::default()
     }));
     let clip_res = ok(
@@ -9032,9 +9034,11 @@ fn look_world_reads_compact_matrix_sheet_and_keeps_tool_names_locked() {
     let absent = ok(&router, "look", json!({"world": true}));
     assert_eq!(absent, json!({"exists": false}));
 
-    // Combining `world: true` with another argument is refused cleanly.
-    let bad = error(&router, "look", json!({"world": true, "at": ["0f"]}));
-    assert_eq!(bad["code"], "INVALID_ARGUMENTS", "{bad}");
+    // Combining `world: true` with unrelated arguments or multiple `at` timestamps is refused cleanly.
+    let bad_multi = error(&router, "look", json!({"world": true, "at": ["0f", "12f"]}));
+    assert_eq!(bad_multi["code"], "INVALID_ARGUMENTS", "{bad_multi}");
+    let bad_extra = error(&router, "look", json!({"world": true, "transcript": true}));
+    assert_eq!(bad_extra["code"], "INVALID_ARGUMENTS", "{bad_extra}");
 
     // A `world.json` manifest, which a world was saved as before its document held it, is
     // not read: the folder still holds no world.
@@ -9399,4 +9403,262 @@ fn a_script_the_person_runs_stops_when_they_stop_it() {
     ] {
         assert_eq!(asked_by_person(words), None, "{words}");
     }
+}
+
+#[test]
+fn wave3b_agent_4d_sovereignty_world_pick_handles_stage_and_schema_docs() {
+    let doc = concat!(
+        "kerf 1\n",
+        "project name=\"wave3b_4d\"\n",
+        "sequence s1 rate=24 size=320x180 audio=48000\n",
+        "  track V_cam video\n",
+        "    clip cam gen=camera@1 at=0f dur=24f\n",
+        "      set x={0f:0 12f:0.5} y=0 z=0 fov=45\n",
+        "  track V_obj video\n",
+        "    clip box1 gen=mesh@1 at=0f dur=24f\n",
+        "      set kind=box x=0 y=0 z=2.0 width=0.5 height=0.5 length=0.5\n",
+        "sequence s2 rate=24 size=320x180 audio=48000\n",
+        "  track V_s2 video\n",
+        "    clip box2 gen=mesh@1 at=0f dur=24f\n",
+        "      set kind=box x=0 y=0 z=2.0 width=0.5 height=0.5 length=0.5\n",
+    );
+    let (dir, router) = open_test_doc(doc);
+
+    // 1. Nested JSON Schema fields carry concise descriptions for every 4D solver & tool.
+    let tools = router.list_tools();
+    let look_props = &tools
+        .iter()
+        .find(|t| t.name == "look")
+        .unwrap()
+        .input_schema["properties"];
+    assert!(
+        look_props["pick"]["properties"]["x"]["description"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "pick.x must have a description"
+    );
+    assert!(
+        look_props["fit"]["properties"]["stage"]["description"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "fit.stage must have a description"
+    );
+    assert!(
+        look_props["trackCamera"]["properties"]["stage"]["description"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "trackCamera.stage must have a description"
+    );
+    assert!(
+        look_props["mesh"]["properties"]["handles"]["description"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "mesh.handles must have a description"
+    );
+    let make_props = &tools
+        .iter()
+        .find(|t| t.name == "make")
+        .unwrap()
+        .input_schema["properties"];
+    assert!(
+        make_props["preview"]["properties"]["media"]["description"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "make.preview.media must have a description"
+    );
+
+    // 2. `look(world=true)` supports `at`, `sequence`, and `proposal`.
+    let w0 = ok(&router, "look", json!({"world": true}));
+    assert!(w0.get("at_s").is_none(), "Time::ZERO omits at_s: {w0}");
+    assert_eq!(w0["camera"]["t0"]["x"], json!(0.0));
+
+    let w12 = ok(&router, "look", json!({"world": true, "at": "12f"}));
+    assert_eq!(w12["at_s"], json!(0.5), "{w12}");
+    assert_eq!(w12["camera"]["at"]["x"], json!(0.5), "{w12}");
+
+    let w_s2 = ok(&router, "look", json!({"world": true, "sequence": "s2"}));
+    assert_eq!(w_s2["objects"][0]["id"], json!("box2"), "{w_s2}");
+
+    // 3. `look(pick={x, y, at?})` hits the centered 3D mesh and returns null on empty corner.
+    let hit = ok(
+        &router,
+        "look",
+        json!({"pick": {"x": 0.5, "y": 0.5, "at": "0f"}}),
+    );
+    assert_eq!(hit["clip"], json!("box1"), "{hit}");
+    let miss = ok(&router, "look", json!({"pick": {"x": 0.02, "y": 0.02}}));
+    assert!(miss["clip"].is_null(), "{miss}");
+
+    // 4. `stage: true` on a 4D solver (`direct`) stages a reviewable proposal automatically,
+    //    and `look(world=true, proposal=...)` inspects that staged proposal!
+    let staged_direct = ok(
+        &router,
+        "look",
+        json!({
+            "direct": {
+                "cameraPath": "orbit",
+                "degrees": 30.0,
+                "camera": "cam",
+                "every": 6,
+                "stage": true
+            }
+        }),
+    );
+    let proposal_id = staged_direct["staged"]["proposal"]
+        .as_str()
+        .expect("direct stage:true must return staged proposal id");
+    let w_prop = ok(
+        &router,
+        "look",
+        json!({"world": true, "proposal": proposal_id, "at": "12f"}),
+    );
+    assert_eq!(w_prop["at_s"], json!(0.5), "{w_prop}");
+    assert_ne!(
+        w_prop["camera"]["at"], w12["camera"]["at"],
+        "proposal world sheet must reflect staged orbit camera keys"
+    );
+
+    // 5. `look(mesh={clip, handles: true, at})` returns posed world-space skin handles.
+    let mut skinned_gltf = json!({
+        "asset": { "version": "2.0" },
+        "scene": 0,
+        "scenes": [{ "nodes": [0, 1] }],
+        "nodes": [
+            { "name": "mesh_node", "mesh": 0, "skin": 0 },
+            { "name": "root_joint", "translation": [0.0, 0.0, 0.0], "children": [2] },
+            { "name": "tip_joint", "translation": [0.0, 1.0, 0.0] }
+        ],
+        "skins": [{ "joints": [1, 2], "inverseBindMatrices": 4 }],
+        "meshes": [{
+            "primitives": [{
+                "attributes": { "POSITION": 0, "JOINTS_0": 2, "WEIGHTS_0": 3 },
+                "indices": 1
+            }]
+        }],
+        "buffers": [{ "byteLength": 0 }],
+        "bufferViews": [],
+        "accessors": []
+    });
+    let mut bin: Vec<u8> = Vec::new();
+    let push_bytes = |bin: &mut Vec<u8>, data: &[u8]| -> (usize, usize) {
+        let off = bin.len();
+        bin.extend_from_slice(data);
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        (off, data.len())
+    };
+    let positions: [[f32; 3]; 3] = [[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let pos_bytes: Vec<u8> = positions
+        .iter()
+        .flat_map(|p| p.iter().flat_map(|v| v.to_le_bytes()))
+        .collect();
+    let (pos_off, pos_len) = push_bytes(&mut bin, &pos_bytes);
+    let idx_bytes: Vec<u8> = [0u16, 1, 2].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let (idx_off, idx_len) = push_bytes(&mut bin, &idx_bytes);
+    let joints_bytes: Vec<u8> = [[0u8, 0, 0, 0], [0, 0, 0, 0], [1, 0, 0, 0]]
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    let (jnt_off, jnt_len) = push_bytes(&mut bin, &joints_bytes);
+    let weights_bytes: Vec<u8> = [[1.0f32, 0.0, 0.0, 0.0]; 3]
+        .iter()
+        .flat_map(|w| w.iter().flat_map(|v| v.to_le_bytes()))
+        .collect();
+    let (wgt_off, wgt_len) = push_bytes(&mut bin, &weights_bytes);
+    let id_mat: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let ibm_bytes: Vec<u8> = [id_mat, id_mat]
+        .iter()
+        .flat_map(|m| m.iter().flat_map(|v| v.to_le_bytes()))
+        .collect();
+    let (ibm_off, ibm_len) = push_bytes(&mut bin, &ibm_bytes);
+    skinned_gltf["buffers"][0]["byteLength"] = json!(bin.len());
+    skinned_gltf["bufferViews"] = json!([
+        { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len },
+        { "buffer": 0, "byteOffset": idx_off, "byteLength": idx_len },
+        { "buffer": 0, "byteOffset": jnt_off, "byteLength": jnt_len },
+        { "buffer": 0, "byteOffset": wgt_off, "byteLength": wgt_len },
+        { "buffer": 0, "byteOffset": ibm_off, "byteLength": ibm_len },
+    ]);
+    skinned_gltf["accessors"] = json!([
+        { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-0.5, 0.0, 0.0], "max": [0.5, 1.0, 0.0] },
+        { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" },
+        { "bufferView": 2, "componentType": 5121, "count": 3, "type": "VEC4" },
+        { "bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC4" },
+        { "bufferView": 4, "componentType": 5126, "count": 2, "type": "MAT4" },
+    ]);
+    world_glb(&dir.path().join("rig.glb"), &skinned_gltf, &bin);
+    let rig_prop = ok(
+        &router,
+        "edit",
+        json!({
+            "script": "use s1\noverwrite gen=mesh@1 at=0f dur=24f on=V_obj as=rig1\nset rig1 file=\"rig.glb\" z=2.0"
+        }),
+    );
+    let rig_pid = rig_prop["proposal"].as_str().unwrap();
+    let mesh_handles = ok(
+        &router,
+        "look",
+        json!({"proposal": rig_pid, "mesh": {"clip": "rig1", "handles": true, "at": "0f"}}),
+    );
+    let handles = mesh_handles["handles"].as_array().expect("handles array");
+    assert_eq!(handles.len(), 2, "{mesh_handles}");
+    assert_eq!(handles[0]["name"], json!("root_joint"));
+    assert_eq!(handles[1]["name"], json!("tip_joint"));
+    assert!(handles[0]["world"].as_array().is_some_and(|w| w.len() == 3));
+    assert!(handles[0]["axes"].as_array().is_some_and(|a| a.len() == 3));
+
+    // `mesh.at` without `handles: true` or outside clip bounds is refused cleanly.
+    let bad_at = error(
+        &router,
+        "look",
+        json!({"proposal": rig_pid, "mesh": {"clip": "rig1", "at": "0f"}}),
+    );
+    assert_eq!(bad_at["code"], "INVALID_ARGUMENTS", "{bad_at}");
+    let out_of_range = error(
+        &router,
+        "look",
+        json!({"proposal": rig_pid, "mesh": {"clip": "rig1", "handles": true, "at": "rig1.end"}}),
+    );
+    assert_eq!(out_of_range["code"], "INVALID_ARGUMENTS", "{out_of_range}");
+
+    // Negative `at` on `world` and `pick` returns INVALID_ARGUMENTS.
+    let neg_world = error(
+        &router,
+        "look",
+        json!({"world": true, "at": "box1.start-2f"}),
+    );
+    assert_eq!(neg_world["code"], "INVALID_ARGUMENTS", "{neg_world}");
+    let neg_pick = error(
+        &router,
+        "look",
+        json!({"pick": {"x": 0.5, "y": 0.5, "at": "box1.start-2f"}}),
+    );
+    assert_eq!(neg_pick["code"], "INVALID_ARGUMENTS", "{neg_pick}");
+
+    // Staging a no-op solver script (re-running identical orbit keys on the staged proposal)
+    // records `staged.status == "unchanged"` without discarding the solved `script`.
+    let nonfatal = ok(
+        &router,
+        "look",
+        json!({
+            "proposal": proposal_id,
+            "direct": {
+                "cameraPath": "orbit",
+                "degrees": 30.0,
+                "camera": "cam",
+                "every": 6,
+                "stage": true
+            }
+        }),
+    );
+    assert!(nonfatal["script"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(
+        nonfatal["staged"]["status"],
+        json!("unchanged"),
+        "{nonfatal}"
+    );
 }

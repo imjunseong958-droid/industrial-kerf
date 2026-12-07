@@ -1,11 +1,11 @@
 //! `look`: which reading its arguments ask for, refused where they do not go together, and
 //! what it reads beside the project: the catalog's effects and clip properties, and fonts.
 
-use super::tools::{input, strip_top_level_nulls, CutsWith, EyeWith, LookInput, Toggle};
-use super::{program, MAX_LOOK_FRAMES, MAX_SHEET_FRAMES};
+use super::tools::{input, strip_top_level_nulls, CutsWith, EyeWith, LookInput, PickInput, Toggle};
+use super::{program, program_position, MAX_LOOK_FRAMES, MAX_SHEET_FRAMES};
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
-use kerf_lang::{print_document, PrintOptions};
-use kerf_model::Project;
+use kerf_lang::{print_document, Clock, PrintOptions};
+use kerf_model::{Project, Time};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -37,6 +37,16 @@ impl KerfMcpRouter {
                 )
             })
         });
+        let beside_world = arguments.as_object().is_some_and(|given| {
+            given
+                .keys()
+                .all(|name| matches!(name.as_str(), "world" | "at" | "sequence" | "proposal"))
+        });
+        let beside_pick = arguments.as_object().is_some_and(|given| {
+            given
+                .keys()
+                .all(|name| matches!(name.as_str(), "pick" | "sequence" | "proposal"))
+        });
         let only_area_beside = arguments.as_object().is_some_and(|o| o.len() == 2);
         let input: LookInput = input(arguments)?;
         if let Some(found) = self.look_up(&input, preset_only, only_area_beside)? {
@@ -55,7 +65,7 @@ impl KerfMcpRouter {
                 "`pass` draws program frames or a contact sheet (`at` or `sheet`), not with named analysis queries",
             ));
         }
-        if let Some(read) = self.look_named(&input, beside_eye)? {
+        if let Some(read) = self.look_named(&input, beside_eye, beside_world, beside_pick)? {
             return Ok(read);
         }
         asked_together(&input)?;
@@ -145,12 +155,6 @@ impl KerfMcpRouter {
             }
             return self.look_at_file(file).map(Some);
         }
-        if input.world == Some(true) {
-            if !preset_only {
-                return Err(McpError::new(McpCode::InvalidArguments, "use world alone"));
-            }
-            return self.look_world().map(Some);
-        }
         if input.preset.is_some() || input.presets {
             if !preset_only {
                 return Err(McpError::new(
@@ -173,7 +177,46 @@ impl KerfMcpRouter {
     /// sequence, proposal, or range: where the eye is across cuts, what frames cost, a
     /// signal's keys from a sound, a take held to its guide, a shot, a mesh's file, what shows
     /// and what stands, and recordings lined up. None where none of them is asked for.
-    fn look_named(&self, input: &LookInput, beside_eye: bool) -> Result<Option<Value>, McpError> {
+    fn look_named(
+        &self,
+        input: &LookInput,
+        beside_eye: bool,
+        beside_world: bool,
+        beside_pick: bool,
+    ) -> Result<Option<Value>, McpError> {
+        if input.world == Some(true) {
+            if !beside_world {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`world` is used alone, or with a single `at`, `sequence`, or `proposal`",
+                ));
+            }
+            if input.at.len() > 1 {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`world` takes at most one `at` position",
+                ));
+            }
+            return self.look_world(input).map(Some);
+        }
+        if let Some(pick) = &input.pick {
+            if !beside_pick {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`pick` is used alone, or with `sequence` or `proposal`",
+                ));
+            }
+            let (revision, project) = self.project_at(input.proposal.as_deref())?;
+            return self
+                .look_pick(
+                    &project,
+                    input.sequence.as_deref(),
+                    revision,
+                    input.proposal.as_deref(),
+                    pick,
+                )
+                .map(Some);
+        }
         if let Some(subjects) = eye_subjects(input.eye.as_ref())? {
             if !beside_eye {
                 return Err(McpError::new(
@@ -261,7 +304,22 @@ impl KerfMcpRouter {
                 ));
             }
             let (revision, project) = self.project_at(input.proposal.as_deref())?;
-            return self.mesh_file(&project, revision, mesh).map(Some);
+            let mut out = self.mesh_file(&project, revision, mesh)?;
+            if mesh.stage
+                && let Some(script) = out.get("script").and_then(Value::as_str).map(str::to_owned)
+            {
+                let clip_seq = project
+                    .locate(&mesh.clip)
+                    .map(|at| project.sequences[at.sequence].id.as_str());
+                self.stage_solver_script(
+                    &mut out,
+                    &script,
+                    &project,
+                    clip_seq,
+                    input.proposal.as_deref(),
+                )?;
+            }
+            return Ok(Some(out));
         }
         if input.shows || input.stands {
             return self.look_shows(input).map(Some);
@@ -274,9 +332,20 @@ impl KerfMcpRouter {
                 ));
             }
             let (revision, project) = self.project_at(input.proposal.as_deref())?;
-            return self
-                .direct_scene(&project, input.sequence.as_deref(), revision, direct)
-                .map(Some);
+            let mut out =
+                self.direct_scene(&project, input.sequence.as_deref(), revision, direct)?;
+            if direct.stage
+                && let Some(script) = out.get("script").and_then(Value::as_str).map(str::to_owned)
+            {
+                self.stage_solver_script(
+                    &mut out,
+                    &script,
+                    &project,
+                    input.sequence.as_deref(),
+                    input.proposal.as_deref(),
+                )?;
+            }
+            return Ok(Some(out));
         }
         if let Some(proxy) = &input.proxy {
             if input.media.is_some() || !input.at.is_empty() {
@@ -286,9 +355,27 @@ impl KerfMcpRouter {
                 ));
             }
             let (revision, project) = self.project_at(input.proposal.as_deref())?;
-            return self
-                .look_proxy(&project, input.sequence.as_deref(), revision, proxy)
-                .map(Some);
+            let mut out = self.look_proxy(&project, input.sequence.as_deref(), revision, proxy)?;
+            if proxy.stage {
+                let scripts: Vec<String> = ["autoBlock", "lift", "fitTrack", "fit"]
+                    .iter()
+                    .filter_map(|k| out.get(*k)?.get("script")?.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
+                if !scripts.is_empty() {
+                    let combined = scripts.join("\n");
+                    self.stage_solver_script(
+                        &mut out,
+                        &combined,
+                        &project,
+                        input.sequence.as_deref(),
+                        input.proposal.as_deref(),
+                    )?;
+                }
+            }
+            return Ok(Some(out));
         }
         if let Some(match_grade) = &input.match_grade {
             if input.media.is_some() || !input.at.is_empty() {
@@ -298,9 +385,20 @@ impl KerfMcpRouter {
                 ));
             }
             let (revision, project) = self.project_at(input.proposal.as_deref())?;
-            return self
-                .match_grade_clip(&project, input.sequence.as_deref(), revision, match_grade)
-                .map(Some);
+            let mut out =
+                self.match_grade_clip(&project, input.sequence.as_deref(), revision, match_grade)?;
+            if match_grade.stage
+                && let Some(script) = out.get("script").and_then(Value::as_str).map(str::to_owned)
+            {
+                self.stage_solver_script(
+                    &mut out,
+                    &script,
+                    &project,
+                    input.sequence.as_deref(),
+                    input.proposal.as_deref(),
+                )?;
+            }
+            return Ok(Some(out));
         }
         if let Some(fit) = &input.fit {
             if input.media.is_some() || !input.at.is_empty() || input.track_camera.is_some() {
@@ -310,15 +408,29 @@ impl KerfMcpRouter {
                 ));
             }
             let (revision, project) = self.project_at(input.proposal.as_deref())?;
-            return self
-                .look_fit(
+            let mut out = self.look_fit(
+                &project,
+                input.sequence.as_deref(),
+                revision,
+                input.proposal.as_deref(),
+                fit,
+            )?;
+            if fit.stage
+                && let Some(script) = out
+                    .get("fit")
+                    .and_then(|v| v.get("script"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            {
+                self.stage_solver_script(
+                    &mut out,
+                    &script,
                     &project,
                     input.sequence.as_deref(),
-                    revision,
                     input.proposal.as_deref(),
-                    fit,
-                )
-                .map(Some);
+                )?;
+            }
+            return Ok(Some(out));
         }
         if let Some(tc) = &input.track_camera {
             if input.media.is_some() || !input.at.is_empty() {
@@ -328,15 +440,29 @@ impl KerfMcpRouter {
                 ));
             }
             let (revision, project) = self.project_at(input.proposal.as_deref())?;
-            return self
-                .look_track_camera(
+            let mut out = self.look_track_camera(
+                &project,
+                input.sequence.as_deref(),
+                revision,
+                input.proposal.as_deref(),
+                tc,
+            )?;
+            if tc.stage
+                && let Some(script) = out
+                    .get("trackCamera")
+                    .and_then(|v| v.get("script"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            {
+                self.stage_solver_script(
+                    &mut out,
+                    &script,
                     &project,
                     input.sequence.as_deref(),
-                    revision,
                     input.proposal.as_deref(),
-                    tc,
-                )
-                .map(Some);
+                )?;
+            }
+            return Ok(Some(out));
         }
         if !input.sync.is_empty() {
             let (revision, project) = self.project_at(input.proposal.as_deref())?;
@@ -474,12 +600,140 @@ impl KerfMcpRouter {
     /// The project's compact `< 4 KB` Sovereign 4D World Matrix Sheet, as `kerf world sheet`
     /// prints it for the project's folder and from the same reading
     /// ([`kerf_engine::analysis::world_sheet`]): of the document's camera, lights, meshes and 3D
-    /// titles and the `.glb` files they name. `{"exists": false}` where the folder holds no world.
-    fn look_world(&self) -> Result<Value, McpError> {
-        let (_, project) = self.project_at(None)?;
-        let sheet = kerf_engine::analysis::world_sheet::sheet_of(&project, &self.dir)
-            .map_err(engine_error)?;
+    /// titles and the `.glb` files they name, evaluated at `at` (default `Time::ZERO`) on
+    /// `sequence` (default first sequence) of the accepted project or `proposal`.
+    /// `{"exists": false}` where the folder holds no world.
+    fn look_world(&self, input: &LookInput) -> Result<Value, McpError> {
+        let (_, project) = self.project_at(input.proposal.as_deref())?;
+        let (seq_id, at) = if input.sequence.is_some() || !input.at.is_empty() {
+            let seq = program(&project, input.sequence.as_deref())?;
+            let at = match input.at.first() {
+                Some(raw) => {
+                    let t = program_position(&project, seq, raw)?;
+                    if t.is_negative() {
+                        return Err(McpError::new(
+                            McpCode::InvalidArguments,
+                            format!("`world` `at` position `{raw}` is before 0"),
+                        ));
+                    }
+                    t
+                }
+                None => Time::ZERO,
+            };
+            (Some(seq.id.as_str()), at)
+        } else {
+            (None, Time::ZERO)
+        };
+        let sheet =
+            kerf_engine::analysis::world_sheet::sheet_of_at(&project, &self.dir, seq_id, at)
+                .map_err(engine_error)?;
         Ok(sheet.unwrap_or_else(|| json!({ "exists": false })))
+    }
+
+    /// O(1) hard-edged `Pass::Ids` pixel pick at normalized `{x, y, at?}` returning the hit clip id.
+    fn look_pick(
+        &self,
+        project: &Project,
+        sequence: Option<&str>,
+        revision: u64,
+        proposal: Option<&str>,
+        pick: &PickInput,
+    ) -> Result<Value, McpError> {
+        if !pick.x.is_finite()
+            || !pick.y.is_finite()
+            || !(0.0..=1.0).contains(&pick.x)
+            || !(0.0..=1.0).contains(&pick.y)
+        {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                "`pick.x` and `pick.y` must be finite normalized coordinates in 0.0..=1.0",
+            ));
+        }
+        let catalog = self.catalog();
+        let mut resolved = project.clone();
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
+        let seq = program(&resolved, sequence)?;
+        let time = match pick.at.as_deref() {
+            Some(raw) => {
+                let t = program_position(&resolved, seq, raw)?;
+                if t.is_negative() {
+                    return Err(McpError::new(
+                        McpCode::InvalidArguments,
+                        format!("`pick.at` position `{raw}` is before 0"),
+                    ));
+                }
+                t
+            }
+            None => Time::ZERO,
+        };
+        let clip = crate::three_d::pick_clip_at_sequence_with_catalog(
+            &resolved,
+            &catalog,
+            Some(seq.id.as_str()),
+            time.seconds(),
+            pick.x,
+            pick.y,
+        )
+        .map_err(|why| McpError::new(McpCode::RenderFailed, why))?;
+        let clock = Clock::of_sequence(seq);
+        let mut out = json!({
+            "sequence": seq.id.as_str(),
+            "revision": revision,
+            "at": clock.print_position(time),
+            "x": pick.x,
+            "y": pick.y,
+            "clip": clip,
+        });
+        if let Some(id) = proposal {
+            out["proposal"] = json!(id);
+        }
+        Ok(out)
+    }
+
+    /// Stage a solver-generated `.kerf` edit script as a reviewable proposal (extending
+    /// `proposal` when given) and attach the outcome under `"staged"`.
+    ///
+    /// Staging failures (such as `NO_CHANGE` when the clip already matches the solved pose, or
+    /// `PROPOSAL_PENDING` when another proposal is open) are recorded inside `"staged"` rather
+    /// than discarding the computed solver metrics and `script`.
+    fn stage_solver_script(
+        &self,
+        out: &mut Value,
+        script: &str,
+        project: &Project,
+        sequence: Option<&str>,
+        proposal: Option<&str>,
+    ) -> Result<(), McpError> {
+        let trimmed = script.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let target_seq = sequence.or_else(|| project.sequences.first().map(|s| s.id.as_str()));
+        let needs_use = project.sequences.len() > 1
+            && target_seq.is_some()
+            && !trimmed
+                .lines()
+                .next()
+                .is_some_and(|line| line.trim_start().starts_with("use "));
+        let effective = if needs_use {
+            format!("use {}\n{trimmed}", target_seq.expect("checked"))
+        } else {
+            trimmed.to_owned()
+        };
+        let mut args = json!({ "script": effective });
+        if let Some(id) = proposal {
+            args["extend"] = json!(id);
+        }
+        out["staged"] = match self.edit(args) {
+            Ok(staged) => staged,
+            Err(err) if err.code == McpCode::NoChange => json!({ "status": "unchanged" }),
+            Err(err) => json!({
+                "status": "failed",
+                "code": err.code.as_str(),
+                "error": err.message,
+            }),
+        };
+        Ok(())
     }
 
     /// Load a bundled or project playbook on demand, or list all skills when `name` is empty.
@@ -605,7 +859,9 @@ fn parse_pass(given: Option<&str>) -> Result<kerf_model::Pass, McpError> {
 
 /// Whether `input` asks for one of the named analysis queries handled by [`KerfMcpRouter::look_named`].
 fn has_named_reading(input: &LookInput) -> bool {
-    !matches!(input.eye, None | Some(Toggle::Off))
+    input.world == Some(true)
+        || input.pick.is_some()
+        || !matches!(input.eye, None | Some(Toggle::Off))
         || input.cost
         || input.signal.is_some()
         || input.follows.is_some()

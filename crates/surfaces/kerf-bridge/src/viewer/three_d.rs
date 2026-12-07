@@ -13,22 +13,12 @@ use crate::event::{
 };
 use crate::wake::Outbox;
 use crate::{emit, Shared};
-use kerf_compose::{Accel, ComposeOptions, Compositor, Pass};
+use kerf_compose::{Accel, ComposeOptions, Compositor};
 use kerf_engine::analysis::adjoint_fit::{fit_clip_rigid_4d, ClipRigid4dSpec, VideoTargetSource};
-use kerf_engine::analysis::camera_track::{
-    track_sequence_camera, CameraTrackRegime, CameraTrackSpec,
-};
+use kerf_engine::analysis::camera_track::CameraTrackRegime;
 use kerf_model::{Catalog, Content, Project, Time, TrackKind};
 use std::path::Path;
 use std::sync::Arc;
-
-/// Maximum pick buffer width in pixels; fast enough for interactive clicks (<15 ms) while
-/// preserving crisp hard-edge silhouettes for 3D meshes.
-const PICK_MAX_WIDTH: f64 = 320.0;
-
-/// Maximum per-channel sum RGB distance when matching a sampled `Pass::Ids` pixel to a clip ID
-/// color (`ID_COLORS` are widely separated in RGB space, so `<= 6` prevents false hits).
-const ID_MATCH_TOLERANCE: i32 = 6;
 
 /// O(1) pixel picking in the active sequence at `at` seconds using Kerf's hard-edged `Pass::Ids`
 /// pass. `x_norm` and `y_norm` are normalized `[0.0, 1.0]` canvas coordinates (top-left origin).
@@ -61,80 +51,9 @@ pub fn pick_clip_at_sequence_with_catalog(
     x_norm: f64,
     y_norm: f64,
 ) -> Result<Option<String>, String> {
-    if !at.is_finite() || at < 0.0 || !x_norm.is_finite() || !y_norm.is_finite() {
-        return Err("pick coordinates and time must be finite (at >= 0)".to_owned());
-    }
-    let Some(seq) = sequence
-        .and_then(|id| project.sequence(id))
-        .or_else(|| project.sequences.first())
-    else {
-        return Ok(None);
-    };
-    let options = ComposeOptions {
-        sequence: Some(seq.id.as_str().to_owned()),
-        pass: Pass::Ids,
-        hard_edges: true,
-        accel: Accel::Never,
-        ..ComposeOptions::default()
-    };
-    let compositor = Compositor::new(project, catalog, &options).map_err(|err| err.to_string())?;
-    let id_colors = compositor.ids();
-    if id_colors.is_empty() {
-        return Ok(None);
-    }
-    let (cw, _) = compositor.size();
-    let scale = (PICK_MAX_WIDTH / f64::from(cw.max(1))).min(1.0);
-    let frame = compositor.frame(Time::from_seconds(at.max(0.0)).unwrap_or(Time::ZERO), scale);
-    if frame.width == 0 || frame.height == 0 || frame.rgba.len() < 4 {
-        return Ok(None);
-    }
-
-    let cx = ((x_norm.clamp(0.0, 1.0) * f64::from(frame.width - 1)).round() as i32)
-        .clamp(0, frame.width as i32 - 1);
-    let cy = ((y_norm.clamp(0.0, 1.0) * f64::from(frame.height - 1)).round() as i32)
-        .clamp(0, frame.height as i32 - 1);
-
-    // Sample center pixel first, then 8-connected neighbors in case the click landed on a 1px
-    // quantization boundary between two meshes or at the silhouette edge.
-    const OFFSETS: [(i32, i32); 9] = [
-        (0, 0),
-        (-1, 0),
-        (1, 0),
-        (0, -1),
-        (0, 1),
-        (-1, -1),
-        (1, -1),
-        (-1, 1),
-        (1, 1),
-    ];
-    for (dx, dy) in OFFSETS {
-        let px = cx + dx;
-        let py = cy + dy;
-        if px < 0 || py < 0 || px >= frame.width as i32 || py >= frame.height as i32 {
-            continue;
-        }
-        let idx = ((py as u32 * frame.width + px as u32) as usize) * 4;
-        if idx + 3 >= frame.rgba.len() {
-            continue;
-        }
-        let rgb = [frame.rgba[idx], frame.rgba[idx + 1], frame.rgba[idx + 2]];
-        if rgb[0] < 8 && rgb[1] < 8 && rgb[2] < 8 {
-            continue;
-        }
-        let matched = id_colors
-            .iter()
-            .filter_map(|(id, color)| {
-                let dist = (i32::from(rgb[0]) - i32::from(color[0])).abs()
-                    + (i32::from(rgb[1]) - i32::from(color[1])).abs()
-                    + (i32::from(rgb[2]) - i32::from(color[2])).abs();
-                (dist <= ID_MATCH_TOLERANCE).then_some((dist, id))
-            })
-            .min_by_key(|(dist, _)| *dist);
-        if let Some((_, id)) = matched {
-            return Ok(Some(id.clone()));
-        }
-    }
-    Ok(None)
+    kerf_tools::three_d::pick_clip_at_sequence_with_catalog(
+        project, catalog, sequence, at, x_norm, y_norm,
+    )
 }
 
 /// Spawn a non-blocking `Pass::Ids` pixel pick on a bridge worker thread and emit
@@ -492,41 +411,6 @@ impl TrackCameraPlan {
     }
 }
 
-fn summarize_shots(
-    shots: &[kerf_engine::analysis::camera_track::CameraShotResult],
-) -> (Vec<String>, usize) {
-    let mut ordered: Vec<&kerf_engine::analysis::camera_track::CameraShotResult> =
-        shots.iter().collect();
-    ordered.sort_by(|a, b| {
-        a.start_secs
-            .total_cmp(&b.start_secs)
-            .then_with(|| a.index.cmp(&b.index))
-    });
-    let camera_clips = ordered.iter().map(|s| s.clip_id.clone()).collect();
-    let shot_groups = ordered
-        .iter()
-        .map(|s| s.shot_group)
-        .collect::<std::collections::BTreeSet<_>>()
-        .len();
-    (camera_clips, shot_groups)
-}
-
-fn next_camera_clip_id(project: &Project) -> String {
-    let taken: std::collections::HashSet<&str> = project
-        .ids()
-        .map(|id| id.as_str())
-        .chain(project.retired.iter().map(|id| id.as_str()))
-        .collect();
-    let mut n = 1usize;
-    loop {
-        let cand = format!("cam{n}");
-        if !taken.contains(cand.as_str()) {
-            return cand;
-        }
-        n += 1;
-    }
-}
-
 /// Plan a zero-model visual odometry camera track on the first sequence, producing an atomic
 /// `.kerf` edit script adding a keyframed `gen=camera@1` clip on `V_cam`.
 pub fn plan_track_camera(
@@ -548,33 +432,7 @@ pub fn plan_track_camera_in_sequence(
         kerf_model::look::load_project_catalog(dir).unwrap_or_else(|_| Catalog::bundled_arc());
     let mut resolved = project.clone();
     kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, dir);
-    let seq = sequence
-        .and_then(|sid| resolved.sequences.iter().find(|s| s.id.as_str() == sid))
-        .or_else(|| resolved.sequences.first())
-        .ok_or_else(|| "project has no sequence".to_owned())?;
-    let seq_id = seq.id.as_str().to_owned();
-
-    // Reuse an existing camera track if present, but ALWAYS allocate a fresh non-retired clip id
-    // so `overwrite gen=camera@1 ... as=<id>` cleanly replaces any prior camera clip without
-    // colliding on `id.taken` / `id.retired` on re-track.
-    let existing_cam = seq
-        .tracks
-        .iter()
-        .flat_map(|t| t.clips.iter().map(move |c| (t.id.as_str(), c)))
-        .find(
-            |(_, c)| matches!(&c.content, Content::Generator { fx, .. } if fx.as_str() == "camera"),
-        );
-    let track_id = existing_cam
-        .map(|(tid, _)| tid.to_owned())
-        .unwrap_or_else(|| "V_cam".to_owned());
-    let clip_id = next_camera_clip_id(&resolved);
-    let reserved_ids: Vec<String> = resolved
-        .ids()
-        .map(|id| id.as_str().to_owned())
-        .chain(resolved.retired.iter().map(|id| id.as_str().to_owned()))
-        .collect();
-
-    let mut spec = CameraTrackSpec {
+    let params = kerf_tools::three_d::TrackCameraParams {
         from: req
             .from
             .filter(|v| v.is_finite() && *v >= 0.0)
@@ -583,45 +441,23 @@ pub fn plan_track_camera_in_sequence(
             .to
             .filter(|v| v.is_finite() && *v >= 0.0)
             .and_then(Time::from_seconds),
+        max_frames: req.max_frames,
         fov: req.fov.filter(|v| v.is_finite()),
         exclude_bbox: req.exclude_bbox,
-        track_id,
-        clip_id,
-        project_dir: Some(dir.to_path_buf()),
-        catalog: Some(catalog),
-        reserved_ids,
-        ..CameraTrackSpec::default()
+        track: None,
+        clip: None,
+        work_width: None,
+        split_cuts: true,
+        strip_policy: kerf_tools::three_d::CameraStripPolicy::EditorBackground,
     };
-    if let Some(m) = req.max_frames {
-        spec.max_frames = m.clamp(3, 240);
-    }
-
-    // Track the raw background footage without existing 3D mesh/camera overlays, except on pure-3D
-    // scenes (no video media/shape/solid background) where only `camera` is stripped.
-    let has_non_mesh_visual = seq.tracks.iter().any(|t| {
-        t.kind == TrackKind::Video
-            && t.clips.iter().any(|c| {
-                !matches!(&c.content, Content::Generator { fx, .. } if fx == "mesh" || fx == "camera" || fx == "light")
-            })
-    });
-    let mut bg_only = resolved.clone();
-    if let Some(s) = bg_only
-        .sequences
-        .iter_mut()
-        .find(|s| s.id.as_str() == seq_id)
-    {
-        for track in &mut s.tracks {
-            track.clips.retain(|c| {
-                !matches!(&c.content, Content::Generator { fx, .. } if fx == "camera" || (has_non_mesh_visual && fx == "mesh"))
-            });
-        }
-    }
-    let res = track_sequence_camera(&bg_only, Some(&seq_id), &spec).map_err(|e| e.to_string())?;
-    let (camera_clips, shot_groups) = summarize_shots(&res.shots);
+    let outcome =
+        kerf_tools::three_d::plan_track_camera_resolved(&resolved, catalog, dir, sequence, &params)
+            .map_err(|e| e.to_string())?;
+    let res = outcome.result;
     Ok(TrackCameraPlan {
-        camera_clips,
+        camera_clips: outcome.camera_clips,
         shots: res.shots.len(),
-        shot_groups,
+        shot_groups: outcome.shot_groups,
         cuts_detected: res.cuts_detected,
         full_script: res.script,
         regime: res.regime,
@@ -911,7 +747,7 @@ mod tests {
             mk(0, "cam1", 0.0, 0),
             mk(1, "cam2", 1.0, 1),
         ];
-        let (clips, groups) = summarize_shots(&shots);
+        let (clips, groups) = kerf_tools::three_d::summarize_shots(&shots);
         assert_eq!(clips, vec!["cam1", "cam2", "cam3"]);
         assert_eq!(groups, 2);
 

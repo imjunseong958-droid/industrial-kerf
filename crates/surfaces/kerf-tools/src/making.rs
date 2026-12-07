@@ -187,8 +187,10 @@ pub type MakingWatcher = Arc<dyn Fn(MakingEvent) + Send + Sync>;
 /// The makings this session started, shared by every copy of the router.
 #[derive(Default)]
 pub(crate) struct Makings {
-    /// How many it ran without asking, which the person's limit counts.
+    /// How many full makings it ran without asking, which `permissions.makes` counts.
     started: u32,
+    /// How many low-latency neural previews it ran without asking, which `permissions.previews` counts.
+    previews: u32,
     jobs: Vec<Job>,
     /// Who is told what they do.
     watcher: Option<MakingWatcher>,
@@ -748,9 +750,9 @@ impl KerfMcpRouter {
             .watcher = Some(watcher);
     }
 
-    /// Check whether this session's permissions allow running a generation call (such as
-    /// `make.preview`) without asking. When `reserve` is true, consumes one slot of the
-    /// session's `makes` allowance.
+    /// Check whether this session's permissions allow running a neural preview without asking.
+    /// When `reserve` is true, consumes one slot of the session's `previews` allowance (kept
+    /// independent of full `makes`).
     pub(crate) fn authorize_preview(&self, reserve: bool) -> Result<(), McpError> {
         let permissions = self.permissions().map_err(|error| {
             McpError::new(
@@ -759,11 +761,11 @@ impl KerfMcpRouter {
             )
         })?;
         let mut makings = self.makings.lock().unwrap_or_else(PoisonError::into_inner);
-        if !permissions.runs_makings(makings.started) {
+        if !permissions.runs_previews(makings.previews) {
             let message = if permissions.mode == crate::permissions::Mode::Auto {
                 format!(
-                    "this session has already run the {} generations its person lets an agent run on its own",
-                    permissions.makes
+                    "this session has already run the {} previews its person lets an agent run on its own",
+                    permissions.previews
                 )
             } else {
                 "neural preview invokes the configured generation model and requires `auto` \
@@ -774,7 +776,7 @@ impl KerfMcpRouter {
             return Err(McpError::new(McpCode::Permissions, message));
         }
         if reserve {
-            makings.started += 1;
+            makings.previews += 1;
         }
         Ok(())
     }

@@ -8,26 +8,20 @@ use crate::event::{NeuralPreview, NeuralPreviewStatus};
 use crate::viewer::preview::{discard_preview, install_project, rendered_video_only_preview};
 use crate::wake::Outbox;
 use crate::{emit, Event, MediaProject, Shared};
-use kerf_compose::{ComposeOptions, Compositor, Pass};
 use kerf_engine::recipe::model::Generation;
 use kerf_engine::CancellationToken;
-use kerf_generate::api::{GenerateRequest, REQUEST_VERSION};
-use kerf_model::making::{Source, Step};
 use kerf_model::{Project, Time};
+use kerf_tools::neural_preview::{
+    DEFAULT_PREVIEW_SECONDS as DEFAULT_SECONDS, PREVIEW_FPS, PREVIEW_HEIGHT, PREVIEW_WIDTH,
+};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const PREVIEW_WIDTH: u32 = 320;
-const PREVIEW_HEIGHT: u32 = 192;
-const PREVIEW_FPS: u32 = 16;
-const DEFAULT_SECONDS: f64 = 0.5;
 const EDIT_DEBOUNCE: Duration = Duration::from_millis(150);
 const DEBOUNCE_SLICE: Duration = Duration::from_millis(15);
-const DEFAULT_PROMPT: &str =
-    "photorealistic cinema scene faithful to the first frame lighting and 3D proxy layout";
 
 #[derive(Clone, Debug)]
 struct NeuralConfig {
@@ -379,88 +373,6 @@ struct NeuralDone {
     model: String,
 }
 
-struct ShotSpec {
-    sequence: Option<String>,
-    pass: Pass,
-    model: Option<String>,
-    prompt: Option<String>,
-    first: Option<Source>,
-    references: Vec<Source>,
-    guides: Vec<(String, Source)>,
-    seed: Option<u64>,
-    trust_mode: Option<String>,
-}
-
-/// Inspect the project for an existing `generate` shot so neural preview automatically picks up its
-/// prompt, model, first/reference frames, and guide pass when available.
-fn shot_spec_from_project(project: &Project) -> ShotSpec {
-    for media in &project.media {
-        for step in &media.steps {
-            if let Step::Generate(ask) = step {
-                let mut guide_seq = None;
-                let mut guide_pass = Pass::Clay;
-                if let Some(guide_name) = ask.guide.as_ref().and_then(Source::made) {
-                    for earlier in &media.steps {
-                        if let Step::Render {
-                            sequence, to, pass, ..
-                        } = earlier
-                            && to == guide_name
-                        {
-                            guide_seq = Some(sequence.clone());
-                            guide_pass = *pass;
-                        }
-                    }
-                }
-                return ShotSpec {
-                    sequence: guide_seq,
-                    pass: guide_pass,
-                    model: (!ask.model.is_empty()).then(|| ask.model.clone()),
-                    prompt: (!ask.prompt.trim().is_empty()).then(|| ask.prompt.clone()),
-                    first: ask.first.clone(),
-                    references: ask.references.clone(),
-                    guides: ask.guides.clone(),
-                    seed: ask.seed,
-                    trust_mode: ask.more.get("trust_mode").cloned(),
-                };
-            }
-        }
-    }
-    ShotSpec {
-        sequence: None,
-        pass: Pass::Clay,
-        model: None,
-        prompt: None,
-        first: None,
-        references: Vec::new(),
-        guides: Vec::new(),
-        seed: None,
-        trust_mode: None,
-    }
-}
-
-fn resolve_source_file(dir: &Path, src: &Source, work_dir: &Path, tag: &str) -> Option<String> {
-    let raw = src.file()?;
-    let path = {
-        let p = Path::new(raw);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            dir.join(p)
-        }
-    };
-    if !path.is_file() {
-        return None;
-    }
-    match src.anchor() {
-        None => Some(path.to_string_lossy().into_owned()),
-        Some(anchor) => {
-            let out_png = work_dir.join(format!("{tag}.png"));
-            kerf_engine::render::still::extract_anchor_frame(&path, anchor, &out_png).ok()?;
-            Some(out_png.to_string_lossy().into_owned())
-        }
-    }
-}
-
 fn run_once(
     shared: &Shared,
     cfg: &NeuralConfig,
@@ -477,18 +389,19 @@ fn run_once(
         .clone()
         .ok_or_else(|| "no project loaded yet".to_owned())?;
     let generator = kerf_generate::Generator::load().map_err(|e| e.to_string())?;
-    let spec = shot_spec_from_project(&project);
+    let active_seq = shared.active_sequence();
+    let spec =
+        kerf_tools::neural_preview::preview_shot_spec(&project, active_seq.as_deref(), None)?;
     let model = cfg
         .model
         .clone()
-        .or(spec.model)
+        .or_else(|| spec.model.clone())
         .or_else(|| generator.neural_preview_model())
         .ok_or_else(|| {
             "No neural preview model configured. Set up a generation server in Settings ▸ Generation."
                 .to_owned()
         })?;
 
-    let active_seq = shared.active_sequence();
     let seq = active_seq
         .as_deref()
         .and_then(|sid| project.sequences.iter().find(|s| s.id.as_str() == sid))
@@ -500,7 +413,6 @@ fn run_once(
         })
         .or_else(|| project.sequences.first())
         .ok_or_else(|| "project has no sequence to preview".to_owned())?;
-    let seq_id = seq.id.as_str();
     let seconds = cfg
         .seconds
         .min(seq.duration().seconds().max(0.25))
@@ -516,327 +428,75 @@ fn run_once(
     );
     let work_dir = std::env::temp_dir().join(&stamp);
     std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
-    let model_reads = generator.model_reads(&model);
-    let use_bundle = model_reads.iter().any(|r| r == "guide_bundle");
+    let _work_guard = kerf_tools::neural_preview::TempDirGuard(work_dir.clone());
 
-    let mut guides: Vec<(String, String)> = spec
-        .guides
-        .iter()
-        .filter_map(|(name, s)| {
-            resolve_source_file(&shared.directory, s, &work_dir, &format!("guide_{name}"))
-                .map(|p| (name.clone(), p))
-        })
-        .collect();
-
-    let (guide_path, out_path, req_seconds, preview_dur) = if use_bundle {
-        // Single-batch multi-pass lossless `.kpb` G-buffer bundle: shares ONE GPU scene/mesh grid
-        // and source video decode across all passes, skips FFmpeg libx264 entirely, and keeps full
-        // 16-bit depth + exact nearest-neighbor IDs.
-        let bundle_path = work_dir.join("bundle.kpb");
-        let seq_dur = seq.duration().seconds().max(0.0);
-        let frame_step = (1.0 / seq.rate.fps().max(1.0)).min(seq_dur);
-        let max_at = (seq_dur - frame_step).max(0.0);
-        let still_at = cfg.still.then(|| {
-            let at_secs = shared.neural.playhead().clamp(0.0, max_at);
-            Time::from_seconds(at_secs).unwrap_or(Time::ZERO)
-        });
-        let mut pass_list: Vec<(&str, Pass)> = vec![("clay", spec.pass)];
-        let aux_candidates: [(&str, &str, Pass, bool); 4] = [
-            ("guide_depth", "depth", Pass::Depth, true),
-            ("guide_normals", "normals", Pass::Normals, true),
-            ("guide_ids", "ids", Pass::Ids, true),
-            ("guide_motion", "motion", Pass::Motion, false),
-        ];
-        for (read_key, guide_name, aux_pass, allow_still) in aux_candidates {
-            if model_reads.iter().any(|r| r == read_key)
-                && !guides.iter().any(|(existing, _)| existing == guide_name)
-                && aux_pass != spec.pass
-                && (!cfg.still || allow_still)
-            {
-                pass_list.push((guide_name, aux_pass));
-            }
-        }
-        let catalog = shared.catalog();
-        kerf_engine::render::still::write_multipass_bundle_with_catalog(
-            &project,
-            &catalog,
-            &kerf_engine::render::still::MultipassBundleSpec {
-                sequence: Some(seq_id),
-                passes: &pass_list,
-                size: (PREVIEW_WIDTH, PREVIEW_HEIGHT),
-                fps: PREVIEW_FPS,
-                frame_count: frames,
-                still_at,
-                include_clean_bg: cfg.bg_preserve && model_reads.iter().any(|r| r == "guide_bg"),
-                clean_plate: cfg.bg_preserve
-                    && !cfg.still
-                    && frames >= 3
-                    && model_reads.iter().any(|r| r == "guide_bg"),
-            },
-            &bundle_path,
-        )
-        .map_err(|e| {
-            let _ = std::fs::remove_dir_all(&work_dir);
-            e.to_string()
-        })?;
-        guides.push((
-            "bundle".to_owned(),
-            bundle_path.to_string_lossy().into_owned(),
-        ));
-        if cfg.still {
-            let out_png = std::env::temp_dir().join(format!("{stamp}-out.png"));
-            let hold_dur = seq
-                .duration()
-                .max(Time::from_seconds(DEFAULT_SECONDS).unwrap_or(Time::ZERO));
-            (bundle_path, out_png, None, hold_dur)
-        } else {
-            let out_mp4 = std::env::temp_dir().join(format!("{stamp}-out.mp4"));
-            let clip_dur = Time::from_seconds(seconds).unwrap_or(seq.duration());
-            (bundle_path, out_mp4, Some(seconds), clip_dur)
-        }
-    } else if cfg.still {
-        // Legacy 1-frame Still Lookdev PNG path for models without `guide_bundle` support.
-        let guide_png = work_dir.join("guide.png");
-        let out_png = std::env::temp_dir().join(format!("{stamp}-out.png"));
-        let catalog = shared.catalog();
-        let comp = Compositor::new(
-            &project,
-            &catalog,
-            &ComposeOptions {
-                sequence: Some(seq_id.to_owned()),
-                pass: spec.pass,
-                captions: false,
-                ..ComposeOptions::default()
-            },
-        )
-        .map_err(|e| {
-            let _ = std::fs::remove_dir_all(&work_dir);
-            e.to_string()
-        })?;
-        let seq_dur = seq.duration().seconds().max(0.0);
-        let frame_step = (1.0 / seq.rate.fps().max(1.0)).min(seq_dur);
-        let max_at = (seq_dur - frame_step).max(0.0);
+    let seq_dur = seq.duration().seconds().max(0.0);
+    let frame_step = (1.0 / seq.rate.fps().max(1.0)).min(seq_dur);
+    let max_at = (seq_dur - frame_step).max(0.0);
+    let still_at = cfg.still.then(|| {
         let at_secs = shared.neural.playhead().clamp(0.0, max_at);
-        let at = Time::from_seconds(at_secs).unwrap_or(Time::ZERO);
-        let scale = (f64::from(PREVIEW_WIDTH) / f64::from(seq.width.max(1)))
-            .max(f64::from(PREVIEW_HEIGHT) / f64::from(seq.height.max(1)))
-            .min(1.0);
-        let frame = comp.frame(at, scale);
-        kerf_engine::render::still::write_png(&frame, &guide_png).map_err(|e| {
-            let _ = std::fs::remove_dir_all(&work_dir);
-            e.to_string()
-        })?;
+        Time::from_seconds(at_secs).unwrap_or(Time::ZERO)
+    });
+
+    let (out_path, preview_dur) = if cfg.still {
+        let out_png = std::env::temp_dir().join(format!("{stamp}-out.png"));
         let hold_dur = seq
             .duration()
             .max(Time::from_seconds(DEFAULT_SECONDS).unwrap_or(Time::ZERO));
-        (guide_png, out_png, None, hold_dur)
+        (out_png, hold_dur)
     } else {
-        // Legacy short clip MP4 path for models without `guide_bundle` support.
-        let guide_mp4 = work_dir.join("guide.mp4");
         let out_mp4 = std::env::temp_dir().join(format!("{stamp}-out.mp4"));
-        let catalog = shared.catalog();
-        kerf_engine::render::still::write_guide_mp4_with_catalog(
-            &project,
-            &catalog,
-            Some(seq_id),
-            spec.pass,
-            (PREVIEW_WIDTH, PREVIEW_HEIGHT),
-            PREVIEW_FPS,
-            frames,
-            &guide_mp4,
-        )
-        .map_err(|e| {
-            let _ = std::fs::remove_dir_all(&work_dir);
-            e.to_string()
-        })?;
         let clip_dur = Time::from_seconds(seconds).unwrap_or(seq.duration());
-        (guide_mp4, out_mp4, Some(seconds), clip_dur)
+        (out_mp4, clip_dur)
     };
 
-    if token.is_cancelled() {
-        let _ = std::fs::remove_dir_all(&work_dir);
-        return Err("cancelled".to_owned());
-    }
-
-    // 2. Resolve Frame 0 anchor (`first`), references, and optional trust guide.
-    // Only synthesize a Frame 0 `Pass::Picture` fallback when the sequence actually displays
-    // real photographic `Content::Media` at frame 0; feeding untextured flat-colored 3D proxy
-    // blocks as `first` would force the diffusion model to preserve cartoon proxy shading instead
-    // of rendering photorealistic materials from the `Pass::Clay` guide + prompt.
-    let has_media_at_zero = seq.tracks.iter().any(|track| {
-        track.clips.iter().any(|clip| {
-            matches!(clip.content, kerf_model::Content::Media { .. })
-                && clip.start == Time::ZERO
-                && clip.duration > Time::ZERO
-        })
-    });
-    let first = spec
-        .first
-        .as_ref()
-        .and_then(|s| resolve_source_file(&shared.directory, s, &work_dir, "first"))
-        .or_else(|| {
-            if !has_media_at_zero {
-                return None;
-            }
-            let png = work_dir.join("first.png");
-            let catalog = shared.catalog();
-            let comp = Compositor::new(
-                &project,
-                &catalog,
-                &ComposeOptions {
-                    sequence: Some(seq_id.to_owned()),
-                    pass: Pass::Picture,
-                    captions: false,
-                    ..ComposeOptions::default()
-                },
-            )
-            .ok()?;
-            let scale = (f64::from(PREVIEW_WIDTH) / f64::from(seq.width.max(1)))
-                .max(f64::from(PREVIEW_HEIGHT) / f64::from(seq.height.max(1)))
-                .min(1.0);
-            let frame0 = comp.frame(Time::ZERO, scale);
-            kerf_engine::render::still::write_png(&frame0, &png).ok()?;
-            Some(png.to_string_lossy().into_owned())
-        });
-    let mut references: Vec<String> = spec
-        .references
-        .iter()
-        .enumerate()
-        .filter_map(|(i, s)| {
-            resolve_source_file(&shared.directory, s, &work_dir, &format!("ref_{i}"))
-        })
-        .collect();
+    let mut extra_references = Vec::new();
     if let Some(ref_raw) = cfg.reference.as_deref() {
-        let p = Path::new(ref_raw);
-        let resolved = if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            shared.directory.join(p)
-        };
+        let resolved = kerf_tools::neural_preview::resolve_source_path(&shared.directory, ref_raw);
         if !resolved.is_file() {
-            let _ = std::fs::remove_dir_all(&work_dir);
             return Err(format!("Reference image not found: {}", resolved.display()));
         }
-        let resolved_str = resolved.to_string_lossy().into_owned();
-        if !references.iter().any(|existing| existing == &resolved_str) {
-            references.insert(0, resolved_str);
-        }
+        extra_references.push(resolved.to_string_lossy().into_owned());
     }
-    // Legacy per-pass auxiliary rendering when model does not advertise `guide_bundle`.
-    let aux_passes: [(&str, &str, Pass, bool); 4] = [
-        ("guide_depth", "depth", Pass::Depth, true),
-        ("guide_normals", "normals", Pass::Normals, true),
-        ("guide_ids", "ids", Pass::Ids, true),
-        ("guide_motion", "motion", Pass::Motion, false),
-    ];
+
+    let model_reads = generator.model_reads(&model);
     let catalog = shared.catalog();
-    for (read_key, guide_name, aux_pass, allow_still) in aux_passes {
-        if use_bundle
-            || !model_reads.iter().any(|r| r == read_key)
-            || guides.iter().any(|(existing, _)| existing == guide_name)
-            || aux_pass == spec.pass
-            || (cfg.still && !allow_still)
-        {
-            continue;
-        }
-        if cfg.still {
-            let aux_png = work_dir.join(format!("guide_{guide_name}.png"));
-            if let Ok(comp) = Compositor::new(
-                &project,
-                &catalog,
-                &ComposeOptions {
-                    sequence: Some(seq_id.to_owned()),
-                    pass: aux_pass,
-                    hard_edges: aux_pass == Pass::Ids,
-                    captions: false,
-                    ..ComposeOptions::default()
-                },
-            ) {
-                let seq_dur = seq.duration().seconds().max(0.0);
-                let frame_step = (1.0 / seq.rate.fps().max(1.0)).min(seq_dur);
-                let max_at = (seq_dur - frame_step).max(0.0);
-                let at_secs = shared.neural.playhead().clamp(0.0, max_at);
-                let at = Time::from_seconds(at_secs).unwrap_or(Time::ZERO);
-                let scale = (f64::from(PREVIEW_WIDTH) / f64::from(seq.width.max(1)))
-                    .max(f64::from(PREVIEW_HEIGHT) / f64::from(seq.height.max(1)))
-                    .min(1.0);
-                let fr = comp.frame(at, scale);
-                if kerf_engine::render::still::write_png(&fr, &aux_png).is_ok() {
-                    guides.push((
-                        guide_name.to_owned(),
-                        aux_png.to_string_lossy().into_owned(),
-                    ));
-                }
-            }
-        } else {
-            let aux_mp4 = work_dir.join(format!("guide_{guide_name}.mp4"));
-            if kerf_engine::render::still::write_guide_mp4_with_catalog(
-                &project,
-                &catalog,
-                Some(seq_id),
-                aux_pass,
-                (PREVIEW_WIDTH, PREVIEW_HEIGHT),
-                PREVIEW_FPS,
-                frames,
-                &aux_mp4,
-            )
-            .is_ok()
-            {
-                guides.push((
-                    guide_name.to_owned(),
-                    aux_mp4.to_string_lossy().into_owned(),
-                ));
-            }
-        }
-    }
-
-    let session_tag = format!("{}:{seq_id}", shared.directory.display());
-    let mut more = BTreeMap::new();
-    more.insert("preview".to_owned(), "true".to_owned());
-    more.insert("warm_start".to_owned(), "true".to_owned());
-    more.insert("steps".to_owned(), "4".to_owned());
-    more.insert("warm_steps".to_owned(), "2".to_owned());
-    more.insert("decode".to_owned(), cfg.decode.clone());
-    more.insert("bg_preserve".to_owned(), cfg.bg_preserve.to_string());
-    more.insert("session".to_owned(), session_tag);
-    if let Some(tm) = spec.trust_mode {
-        more.insert("trust_mode".to_owned(), tm);
-    }
-
-    let request = GenerateRequest {
-        version: REQUEST_VERSION,
-        model: model.clone(),
-        prompt: cfg
-            .prompt
-            .clone()
-            .or(spec.prompt)
-            .unwrap_or_else(|| DEFAULT_PROMPT.to_owned()),
-        guide: Some(guide_path.to_string_lossy().into_owned()),
-        guides,
-        first,
-        last: None,
-        references,
-        seconds: req_seconds,
-        size: Some([PREVIEW_WIDTH, PREVIEW_HEIGHT]),
-        seed: Some(spec.seed.unwrap_or(7)),
-        signals: Vec::new(),
-        moves: Vec::new(),
-        regions: Vec::new(),
-        more,
-        out: out_path.to_string_lossy().into_owned(),
-        from: None,
-    };
+    let prepared = kerf_tools::neural_preview::prepare_preview_request(
+        kerf_tools::neural_preview::PreviewPrepareArgs {
+            project: &project,
+            catalog: &catalog,
+            dir: &shared.directory,
+            seq,
+            spec: &spec,
+            model: &model,
+            model_reads: &model_reads,
+            still: cfg.still,
+            still_at,
+            seconds,
+            frames,
+            decode: &cfg.decode,
+            bg_preserve: cfg.bg_preserve,
+            clean_plate: cfg.bg_preserve && model_reads.iter().any(|r| r == "guide_bg"),
+            prompt_override: cfg.prompt.clone(),
+            first_override: None,
+            extra_references,
+            seed_override: None,
+            extra_more: BTreeMap::new(),
+            work_dir: &work_dir,
+            out_path: &out_path,
+            cancellation: Some(token),
+        },
+    )
+    .map_err(|e| e.to_string())?;
 
     let request_file = work_dir.join("request.json");
     let generation = Generation {
-        request: &request,
+        request: &prepared.request,
         file: &request_file,
         directory: &shared.directory,
         cancellation: token,
     };
-    let preview_res = generator.preview(&generation, &mut |_| {});
-    let _ = std::fs::remove_dir_all(&work_dir);
-    let preview_res = preview_res.map_err(|e| {
+    let preview_res = generator.preview(&generation, &mut |_| {}).map_err(|e| {
         let _ = std::fs::remove_file(&out_path);
         e.to_string()
     })?;
@@ -880,9 +540,11 @@ fn run_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kerf_compose::{ComposeOptions, Compositor, Pass};
     use kerf_playback::{PlaybackConfig, PlaybackEvent, PlaybackSession};
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::path::Path;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
